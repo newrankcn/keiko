@@ -67,8 +67,12 @@ internal sealed class GatewayJob : IDisposable
         }
         catch
         {
-            try { Input?.Dispose(); Output?.Dispose(); stdin?.Dispose(); stdout?.Dispose(); }
-            finally { job.Dispose(); process?.Dispose(); }
+            try { Input?.Dispose(); } catch { }
+            try { Output?.Dispose(); } catch { }
+            try { stdin?.Dispose(); } catch { }
+            try { stdout?.Dispose(); } catch { }
+            try { process?.Dispose(); }
+            finally { job.Dispose(); }
             throw;
         }
         finally
@@ -100,10 +104,13 @@ internal sealed class GatewayJob : IDisposable
         }
     }
     internal void ForceCleanup() { if (!Native.TerminateJobObject(job, 1)) throw new Win32Exception(); }
+    /// <summary>释放管道、进程与 Job 句柄；子进程先关闭管道时忽略流刷写异常，确保内核句柄完整收口。</summary>
     public void Dispose()
     {
-        try { Input.Dispose(); }
-        finally { try { Output.Dispose(); } finally { process.Dispose(); job.Dispose(); } }
+        try { Input.Dispose(); } catch { }
+        try { Output.Dispose(); } catch { }
+        try { process.Dispose(); }
+        finally { job.Dispose(); }
     }
 
     /// <summary>按 Win32 argv 规则引用参数，不经过 cmd、PowerShell 或 ShellExecute。</summary>
