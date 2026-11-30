@@ -1,0 +1,66 @@
+name: PR Auto Labeler
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - edited
+      - reopened
+
+permissions:
+  pull-requests: write
+
+jobs:
+  label-from-title:
+    name: Label PR from Conventional Title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync labels from PR title prefix
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (!pr || typeof pr.title !== 'string') return;
+
+            const typeMap = {
+              feat: 'feat',
+              fix: 'bug',
+              docs: 'documentation',
+              perf: 'perf',
+              refactor: 'refactor',
+              ci: 'ci',
+              build: 'build',
+              test: 'test',
+              chore: 'chore',
+              revert: 'chore',
+            };
+            const managed = new Set([...Object.values(typeMap), 'breaking-change']);
+            const match = /^([a-z]+)(?:\([^)]+\))?(!)?:\s+/i.exec(pr.title.trim());
+            if (!match) return;
+
+            const type = match[1].toLowerCase();
+            const isBreaking = Boolean(match[2]);
+            const desired = new Set();
+            if (typeMap[type]) desired.add(typeMap[type]);
+            if (isBreaking) desired.add('breaking-change');
+
+            const current = new Set((pr.labels || []).map((label) => label.name));
+            const toAdd = [...desired].filter((name) => !current.has(name));
+            const toRemove = [...current].filter((name) => managed.has(name) && !desired.has(name));
+
+            if (toAdd.length > 0) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                labels: toAdd,
+              });
+            }
+            for (const name of toRemove) {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                name,
+              }).catch(() => {});
+            }

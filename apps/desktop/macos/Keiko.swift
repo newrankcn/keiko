@@ -112,8 +112,9 @@ private func spawnGateway(_ context: Object) throws -> (pid_t, FileHandle, FileH
     posix_spawn_file_actions_adddup2(&actions, STDERR_FILENO, STDERR_FILENO)
     posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
     posix_spawnattr_setpgroup(&attributes, 0)
-    let argv = [node, cli, "__desktop-gateway"].map { strdup($0) } + [nil]
-    let envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+    let rawArgv: [String] = [node, cli, "__desktop-gateway"]
+    let argv: [UnsafeMutablePointer<CChar>?] = rawArgv.map { strdup($0) } + [nil]
+    let envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
     defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
     var pid: pid_t = 0
     let result = argv.withUnsafeBufferPointer { args in envp.withUnsafeBufferPointer { env in
