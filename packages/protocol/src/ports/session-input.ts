@@ -1,0 +1,12 @@
+import type { SessionInputRecord } from '../domain/session-input.js'
+
+/** Pi 与宿主持久输入协调器之间的控制端口；正式提交仍走 SessionStore 的原子消息事务。 */
+export interface SessionInputRuntimePort {
+  claimSteer(runId: string, inputRef: string, revision: number): Promise<SessionInputRecord>
+  get(runId: string, inputRef: string): Promise<SessionInputRecord>
+  release(runId: string, inputRef: string): Promise<void>
+  /** 准备阶段退出也可能解除占用；只唤醒，不在回调中访问存储。 */
+  available(sessionId: string): void
+  /** 执行器和全部投影退出后唤醒；停机期间只收口未送达引导，不新建 Run。 */
+  settled(sessionId: string, runId: string): Promise<void>
+}

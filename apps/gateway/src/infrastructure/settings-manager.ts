@@ -1,0 +1,1089 @@
+import { isThinkingLevel, isValidMaxOutputTokens, getModelThinkingLevels, type ThinkingLevel } from '@keiko/protocol'
+import fs from 'node:fs'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import type {
+  AgentDefinition,
+  AgentLimits,
+  ChannelBinding,
+  DmScope,
+  McpCatalogLimits,
+  ModelCapability,
+  ModelProviderApi,
+  SystemTimeZone,
+  SessionRoutingSettings,
+  ResolvedSessionRoutingSettings,
+} from '@keiko/protocol'
+import {
+  DEFAULT_SESSION_ROUTING_SETTINGS,
+  isValidAgentId,
+  normalizeAgentId,
+  STORAGE_ERROR_CODES,
+  KeikoStorageError,
+} from '@keiko/protocol'
+import { expandTilde } from './storage-path.js'
+import { canonicalJsonValue, isExtensionId, validateExtensionSetting, validateExtensionToolSelection, type ExtensionSetting } from '@keiko/protocol/extension/host'
+import type {
+  ChannelBindingSetting,
+  ChannelSettings,
+  GatewayAccessSettings,
+} from '@keiko/protocol/gateway'
+import { parseGatewayAccessSettings } from '@keiko/protocol/gateway'
+
+export type {
+  ChannelBindingSetting,
+  ChannelSettings,
+  WecomChannelAccountSetting,
+  WecomChannelSetting,
+  WecomDmPolicy,
+  WecomGroupPolicy,
+  WecomGroupSetting,
+  WecomReasoningDisplay,
+} from '@keiko/protocol/gateway'
+
+/** Gateway 诊断日志配置偏好。 */
+export interface LoggingSettings {
+  /** 日志最低记录级别；省略时为 info，修改后重启 Gateway 生效。 */
+  level?: 'debug' | 'info' | 'warn' | 'error'
+  maxHistoryDays?: number
+  maxTotalSizeMb?: number
+}
+
+/** 模型供应商的非敏感宿主配置。 */
+export interface ModelProviderSetting {
+  id: string
+  name: string
+  api: ModelProviderApi
+  baseUrl: string
+  enabled: boolean
+  models: ModelSetting[]
+}
+
+/** 可被 Agent `modelId` 引用的非敏感模型配置。 */
+export interface ModelSetting {
+  id: string
+  name: string
+  enabled: boolean
+  capabilities: ModelCapability[]
+  contextWindow?: number
+  /** 单次响应最大输出 Token 上限；存量配置文件可省略，由服务按兼容默认值补齐。 */
+  maxOutputTokens?: number
+  /** 允许用户选择的思考等级；缺省或空列表关闭应用控制的思考。 */
+  thinkingLevels?: ThinkingLevel[]
+  /** Claude 原生 API 的自适应或预算模式。 */
+  thinkingMode?: import('@keiko/protocol').ThinkingMode
+  defaultThinkingLevel?: ThinkingLevel
+}
+
+/**
+ * Gateway 版本化非敏感设置。
+ * 该配置属于宿主应用，不作为 Agent SDK 的领域契约。
+ */
+export interface KeikoSettings {
+  version: 1
+  /** Gateway 监听端口、绑定地址和 Web 来源；手工修改后重启生效。 */
+  gateway?: GatewayAccessSettings
+  /** 全局扩展期望状态；安装事实由全局 SQLite 管理，正式扩展通过显式生命周期操作在线应用。 */
+  extensions?: Record<string, ExtensionSetting>
+  /** Agent 时间上下文和 Gateway 生成内容使用的时区；省略时跟随系统。 */
+  timeZone?: SystemTimeZone
+  defaultAgentId?: string
+  /** 多 Agent 声明；缺失时装配默认 Agent，手工修改须重启，管理 API 可在线增删及更新。 */
+  agents?: AgentDefinition[]
+  defaultModelId?: string
+  limits?: Partial<AgentLimits>
+  modelProviders?: ModelProviderSetting[]
+  /** MCP 发现与运行期 Catalog 校验的宿主硬上限。 */
+  mcpCatalogLimits?: Partial<McpCatalogLimits>
+  /** 系统观察配置；省略时本地采集开启、按首次落盘时间保留 7 天。 */
+  telemetry?: import('@keiko/protocol').TelemetrySettings
+  logging?: LoggingSettings
+  /** 会话归并默认值；省略时仅在内存中使用内置 main。 */
+  session?: SessionRoutingSettings
+  channels?: ChannelSettings
+  bindings?: ChannelBindingSetting[]
+}
+
+/**
+ * Gateway 默认空应用设置
+ */
+export const DEFAULT_SETTINGS: KeikoSettings = {
+  version: 1,
+}
+const KNOWN_SETTINGS_KEYS = new Set([
+  'gateway',
+  'extensions',
+  'version',
+  'timeZone',
+  'defaultAgentId',
+  'agents',
+  'defaultModelId',
+  'limits',
+  'modelProviders',
+  'mcpCatalogLimits',
+  'logging',
+  'telemetry',
+  'session',
+  'channels',
+  'bindings',
+])
+
+const KNOWN_LIMIT_KEYS = new Set([
+  'toolTimeoutMs',
+  'modelTimeoutMs',
+  'modelIdleTimeoutMs',
+  'maxModelTurns',
+  'maxTotalTokens',
+  'maxToolExecutions',
+  'approvalTimeoutMs',
+  'maxToolOutputBytes',
+])
+
+const KNOWN_MCP_CATALOG_LIMIT_KEYS = new Set([
+  'maxMessageBytes',
+  'maxPages',
+  'maxTools',
+  'maxCatalogBytes',
+  'maxToolSchemaBytes',
+  'maxToolDescriptionBytes',
+  'maxSchemaDepth',
+])
+
+const KNOWN_NON_CREDENTIAL_KEYS = new Set([
+  'mainKey',
+  'maxOutputTokens',
+  'maxTotalTokens',
+])
+
+const SENSITIVE_PATTERNS = [
+  'key',
+  'token',
+  'secret',
+  'password',
+  'passwd',
+  'auth',
+  'bearer',
+  'credential',
+  'cert',
+  'private',
+]
+
+/**
+ * 递归拒绝凭据字段，仅允许已知配置路径中的非敏感引用。
+ */
+export function assertNoCredentials(obj: any, pathPrefix = ''): void {
+  if (!obj || typeof obj !== 'object') return
+
+  for (const key of Object.keys(obj)) {
+    // extensions 的动态键是已单独校验的完整包名，不是凭据字段；config 内仍递归拒绝敏感键。
+    if (pathPrefix === 'extensions.') {
+      assertNoCredentials(obj[key], `${pathPrefix}${key}.`)
+      continue
+    }
+    // 已知非敏感字段（会话名称、Token 数量限额）不是凭据；若误传对象仍递归校验其子键。
+    if (KNOWN_NON_CREDENTIAL_KEYS.has(key)) {
+      if (typeof obj[key] === 'object' && obj[key] !== null) {
+        assertNoCredentials(obj[key], `${pathPrefix}${key}.`)
+      }
+      continue
+    }
+    // 扩展的路径或名称引用可入配置；正文、对象和相对路径不能绕过敏感键检查。
+    if (/^extensions\..+\.config\.$/.test(pathPrefix) && typeof obj[key] === 'string' &&
+        ((/(?:File|Path)$/.test(key) && path.isAbsolute(obj[key]) && !/[\u0000-\u001f\u007f]/.test(obj[key])) ||
+         (/Name$/.test(key) && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(obj[key])))) {
+      continue
+    }
+    const normalized = key.toLowerCase().replace(/[-_]/g, '')
+    for (const pattern of SENSITIVE_PATTERNS) {
+      if (normalized.includes(pattern)) {
+        throw new KeikoStorageError(
+          STORAGE_ERROR_CODES.SETTINGS_INVALID,
+          `Forbidden credential key "${pathPrefix}${key}" detected. Credentials must NOT be stored in keiko.json.`,
+        )
+      }
+    }
+    if (typeof obj[key] === 'object' && obj[key] !== null) {
+      assertNoCredentials(obj[key], `${pathPrefix}${key}.`)
+    }
+  }
+}
+
+/**
+ * 严格校验设置对象的数据类型与未知字段（规格 8.1 节、8.2 节）
+ * maxModelTurns 必须为非负安全整数，0 表示不限轮数；其他限额沿用非负数约束。
+ */
+export function validateSettingsSchema(obj: any): void {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    throw new KeikoStorageError(
+      STORAGE_ERROR_CODES.SETTINGS_INVALID,
+      'Settings root must be a JSON object',
+    )
+  }
+
+  // 1. 优先校验严禁凭据（规格 8.1 节、9.1 节）
+  assertNoCredentials(obj)
+
+  // 2. 根级别未知字段校验
+  for (const key of Object.keys(obj)) {
+    if (!KNOWN_SETTINGS_KEYS.has(key)) {
+      throw new KeikoStorageError(
+        STORAGE_ERROR_CODES.SETTINGS_INVALID,
+        `Unknown field in keiko.json: "${key}"`,
+      )
+    }
+  }
+
+  // 3. 版本字段必须为 1
+  if (obj.version !== 1) {
+    throw new KeikoStorageError(
+      STORAGE_ERROR_CODES.SETTINGS_INVALID,
+      `Unsupported settings version: ${obj.version}. Only version 1 is supported.`,
+    )
+  }
+
+  try {
+    parseGatewayAccessSettings(obj.gateway)
+  } catch (error) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, (error as Error).message)
+  }
+
+  // 3. 基础字段类型校验
+  if (obj.timeZone !== undefined && obj.timeZone !== 'UTC' && obj.timeZone !== 'system') {
+    throw new KeikoStorageError(
+      STORAGE_ERROR_CODES.SETTINGS_INVALID,
+      'timeZone must be either "UTC" or "system"',
+    )
+  }
+  if (obj.defaultAgentId !== undefined && typeof obj.defaultAgentId !== 'string') {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'defaultAgentId must be a string')
+  }
+  if (obj.defaultAgentId !== undefined) {
+    try {
+      normalizeAgentId(obj.defaultAgentId)
+    } catch {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'defaultAgentId is invalid')
+    }
+  }
+  if (obj.defaultModelId !== undefined && typeof obj.defaultModelId !== 'string') {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'defaultModelId must be a string')
+  }
+
+  // Agent 声明只保存非敏感配置；稳定 id 不带路由前缀，重复声明和无效默认项拒绝加载。
+  if (obj.agents !== undefined) {
+    if (!Array.isArray(obj.agents) || obj.agents.length === 0) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'agents must be a non-empty array')
+    }
+    const ids = new Set<string>()
+    for (const agent of obj.agents) {
+      if (!agent || typeof agent !== 'object' || Array.isArray(agent)) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Each agent must be an object')
+      }
+      if (agent.extensionTools !== undefined) validateExtensionToolSelection(agent.extensionTools)
+      for (const key of Object.keys(agent)) {
+        if (!['id', 'name', 'modelId', 'workspace', 'limits', 'accessMode', 'extensionTools'].includes(key)) {
+          throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, `Unknown agent field: "${key}"`)
+        }
+      }
+      let normalizedId: string
+      try {
+        normalizedId = normalizeAgentId(agent.id)
+      } catch {
+        normalizedId = ''
+      }
+      if (!normalizedId || ids.has(normalizedId)) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Agent id must be unique and contain only letters, digits, underscores or hyphens')
+      }
+      ids.add(normalizedId)
+      if (agent.name !== undefined && (typeof agent.name !== 'string' || !agent.name.trim())) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Agent name must be a non-empty string')
+      }
+      if (agent.modelId !== undefined && (typeof agent.modelId !== 'string' || !agent.modelId.trim())) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Agent modelId must be a non-empty string')
+      }
+      if (
+        agent.workspace !== undefined &&
+        (typeof agent.workspace !== 'string' ||
+          !path.isAbsolute(expandTilde(agent.workspace)) ||
+          agent.workspace.includes('\0'))
+      ) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Agent workspace must be an absolute path or start with ~/')
+      }
+      if (agent.accessMode !== undefined && agent.accessMode !== 'auto' && agent.accessMode !== 'full') {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Agent accessMode must be either "auto" or "full"')
+      }
+      validateSettingsSchema({ version: 1, limits: agent.limits })
+    }
+    if (obj.defaultAgentId !== undefined && !ids.has(normalizeAgentId(obj.defaultAgentId))) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'defaultAgentId must identify a configured agent')
+    }
+  }
+
+  // 4. limits 校验
+  if (obj.limits !== undefined) {
+    if (typeof obj.limits !== 'object' || obj.limits === null || Array.isArray(obj.limits)) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'limits must be an object')
+    }
+    for (const key of Object.keys(obj.limits)) {
+      if (!KNOWN_LIMIT_KEYS.has(key)) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, `Unknown limit key: "${key}"`)
+      }
+      const val = obj.limits[key]
+      if (key === 'modelIdleTimeoutMs' && (!Number.isSafeInteger(val) || val < 0 || val > 2_147_483_647)) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Limit "modelIdleTimeoutMs" must be an integer between 0 and 2147483647')
+      }
+      if (key === 'maxModelTurns' && (!Number.isSafeInteger(val) || val < 0)) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Limit "maxModelTurns" must be a non-negative safe integer')
+      }
+      if (key === 'toolTimeoutMs' && !Number.isFinite(val)) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Limit "toolTimeoutMs" must be a finite non-negative number')
+      }
+      if (typeof val !== 'number' || isNaN(val) || val < 0) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, `Limit "${key}" must be a non-negative number`)
+      }
+    }
+  }
+
+  if (obj.mcpCatalogLimits !== undefined) {
+    if (typeof obj.mcpCatalogLimits !== 'object' || obj.mcpCatalogLimits === null || Array.isArray(obj.mcpCatalogLimits)) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'mcpCatalogLimits must be an object')
+    }
+    for (const [key, value] of Object.entries(obj.mcpCatalogLimits)) {
+      if (!KNOWN_MCP_CATALOG_LIMIT_KEYS.has(key)) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, `Unknown MCP Catalog limit: "${key}"`)
+      }
+      if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, `MCP Catalog limit "${key}" must be a positive integer`)
+      }
+    }
+  }
+
+  // 5. 模型提供商只保存非敏感调用信息；模型 ID 在同一 Provider 内唯一。
+  if (obj.modelProviders !== undefined) {
+    validateModelProviders(obj.modelProviders)
+  }
+
+  if (obj.extensions !== undefined) {
+    if (!isPlainObject(obj.extensions)) throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'extensions must be an object')
+    for (const [id, setting] of Object.entries(obj.extensions)) {
+      if (!isExtensionId(id)) throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Invalid extension id')
+      validateExtensionSetting(setting)
+    }
+  }
+  validateSessionRoutingSettings(obj.session)
+  validateChannelConfiguration(obj.channels, obj.bindings)
+
+  // 6. logging 校验
+  if (obj.logging !== undefined) {
+    if (typeof obj.logging !== 'object' || obj.logging === null || Array.isArray(obj.logging)) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'logging must be an object')
+    }
+    if (obj.logging.level !== undefined && !['debug', 'info', 'warn', 'error'].includes(obj.logging.level)) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, `Invalid logging level: "${obj.logging.level}"`)
+    }
+    if (obj.logging.maxHistoryDays !== undefined && (typeof obj.logging.maxHistoryDays !== 'number' || obj.logging.maxHistoryDays <= 0)) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'logging.maxHistoryDays must be a positive number')
+    }
+    if (obj.logging.maxTotalSizeMb !== undefined && (typeof obj.logging.maxTotalSizeMb !== 'number' || obj.logging.maxTotalSizeMb <= 0)) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'logging.maxTotalSizeMb must be a positive number')
+    }
+  }
+
+  // 观察只接受已实现的本地开关与时间保留字段。
+  if (obj.telemetry !== undefined) {
+    const telemetry = obj.telemetry
+    const invalid = () => { throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'telemetry.traces only supports enabled and positive safe-integer maxHistoryDays') }
+    if (!isPlainObject(telemetry) || Object.keys(telemetry).some((key) => key !== 'traces')) invalid()
+    if (telemetry.traces !== undefined) {
+      const traces = telemetry.traces
+      if (!isPlainObject(traces) || Object.keys(traces).some((key) => !['enabled', 'maxHistoryDays'].includes(key))) invalid()
+      if (traces.enabled !== undefined && typeof traces.enabled !== 'boolean') invalid()
+      if (traces.maxHistoryDays !== undefined && (!Number.isSafeInteger(traces.maxHistoryDays) || traces.maxHistoryDays <= 0)) invalid()
+    }
+  }
+
+  // 7. 凭据敏感词校验
+  assertNoCredentials(obj)
+}
+
+const ACCOUNT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/
+const WECOM_DEFAULT_ENDPOINT = 'wss://openws.work.weixin.qq.com/'
+
+/** 将企业微信 endpoint 规范化为稳定身份域；非法 URL 抛出渠道配置错误。 */
+export function normalizeWecomEndpoint(value?: string): string {
+  if (value === undefined) return WECOM_DEFAULT_ENDPOINT
+  if (typeof value !== 'string' || !value || value.trim() !== value) {
+    throw channelConfigInvalid('WeCom endpoint must be a non-empty canonical string')
+  }
+  let endpoint: URL
+  try {
+    endpoint = new URL(value)
+  } catch {
+    throw channelConfigInvalid('WeCom endpoint must be a valid URL')
+  }
+  if (
+    endpoint.protocol !== 'wss:' ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.search ||
+    endpoint.hash
+  ) {
+    throw channelConfigInvalid('WeCom endpoint must be a credential-free wss URL without query or fragment')
+  }
+  endpoint.pathname ||= '/'
+  return endpoint.toString()
+}
+
+/** 严格校验 channels/accounts/bindings 的结构与全局无歧义约束。 */
+function validateChannelConfiguration(channels: unknown, bindings: unknown): void {
+  if (channels === undefined && bindings === undefined) return
+  if (!isPlainObject(channels)) {
+    throw channelConfigInvalid('channels must be an object')
+  }
+  for (const channelType of Object.keys(channels)) {
+    if (channelType !== 'wecom') {
+      throw channelConfigInvalid(`Unsupported channel type: ${channelType}`)
+    }
+  }
+
+  const configuredAccounts = new Set<string>()
+  const enabledAccounts = new Set<string>()
+  const providerIdentities = new Set<string>()
+  const wecom = channels.wecom
+  if (wecom !== undefined) {
+    if (!isPlainObject(wecom)) throw channelConfigInvalid('channels.wecom must be an object')
+    assertKnownFields(wecom, ['enabled', 'accounts'], 'channels.wecom')
+    assertOptionalBoolean(wecom.enabled, 'channels.wecom.enabled')
+    if (!isPlainObject(wecom.accounts)) {
+      throw channelConfigInvalid('channels.wecom.accounts must be an object')
+    }
+    for (const [accountId, account] of Object.entries(wecom.accounts)) {
+      if (!ACCOUNT_ID_PATTERN.test(accountId)) {
+        throw channelConfigInvalid(`Invalid channel accountId: ${accountId}`)
+      }
+      if (!isPlainObject(account)) {
+        throw channelConfigInvalid(`Channel account ${accountId} must be an object`)
+      }
+      configuredAccounts.add(`wecom\u0000${accountId}`)
+      if (account.enabled === true) enabledAccounts.add(`wecom\u0000${accountId}`)
+      validateWecomAccount(accountId, account)
+      if (typeof account.botId === 'string') {
+        const identity = `${normalizeWecomEndpoint(account.endpoint as string | undefined)}\u0000${account.botId}`
+        if (providerIdentities.has(identity)) {
+          throw channelConfigInvalid('The same WeCom provider identity cannot belong to multiple accounts')
+        }
+        providerIdentities.add(identity)
+      }
+    }
+  }
+
+  const entries = bindings ?? []
+  if (!Array.isArray(entries)) throw channelConfigInvalid('bindings must be an array')
+  const bindingKeys = new Set<string>()
+  for (const binding of entries) {
+    if (!isPlainObject(binding)) throw channelConfigInvalid('Each channel binding must be an object')
+    assertKnownFields(binding, ['agentId', 'match', 'session'], 'binding')
+    if (!isValidAgentId(binding.agentId)) {
+      throw channelConfigInvalid('Channel binding agentId is invalid')
+    }
+    if (!isPlainObject(binding.match)) throw channelConfigInvalid('Channel binding match must be an object')
+    assertKnownFields(binding.match, ['channel', 'accountId', 'userIds', 'groupIds'], 'binding.match')
+    if (binding.match.channel !== 'wecom') {
+      throw channelConfigInvalid('Channel binding references an unsupported channel')
+    }
+    if (typeof binding.match.accountId !== 'string' || !ACCOUNT_ID_PATTERN.test(binding.match.accountId)) {
+      throw channelConfigInvalid('Channel binding accountId is invalid')
+    }
+    const accountKey = `${binding.match.channel}\u0000${binding.match.accountId}`
+    if (!configuredAccounts.has(accountKey)) {
+      throw channelConfigInvalid('Channel binding references an undeclared account')
+    }
+
+    const hasUserIds = Object.prototype.hasOwnProperty.call(binding.match, 'userIds')
+    const hasGroupIds = Object.prototype.hasOwnProperty.call(binding.match, 'groupIds')
+    if (hasUserIds && hasGroupIds) {
+      throw channelConfigInvalid('Channel binding match cannot contain both userIds and groupIds')
+    }
+    validateBindingSession(binding.session, hasGroupIds)
+    const kind = hasUserIds ? 'direct' : hasGroupIds ? 'group' : undefined
+    if (kind) {
+      const ids = validateChannelIdList(
+        binding.match[kind === 'direct' ? 'userIds' : 'groupIds'],
+        `binding.match.${kind === 'direct' ? 'userIds' : 'groupIds'}`,
+      )
+      for (const id of ids) {
+        const peerBindingKey = `${accountKey}\u0000${kind}\u0000${id}`
+        if (bindingKeys.has(peerBindingKey)) {
+          throw channelConfigInvalid('Channel bindings contain a duplicate match condition')
+        }
+        bindingKeys.add(peerBindingKey)
+      }
+      continue
+    }
+    if (bindingKeys.has(accountKey)) {
+      throw channelConfigInvalid('Channel bindings contain a duplicate match condition')
+    }
+    bindingKeys.add(accountKey)
+  }
+  for (const key of enabledAccounts) {
+    if (!bindingKeys.has(key)) throw channelConfigInvalid('Enabled channel account requires a default Agent route')
+  }
+}
+
+function validateChannelIdList(value: unknown, label: string): string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw channelConfigInvalid(`${label} must be a non-empty array`)
+  }
+  const ids = new Set<string>()
+  for (const id of value) {
+    assertStableChannelId(id, label)
+    if (ids.has(id)) throw channelConfigInvalid(`${label} must contain unique identifiers`)
+    ids.add(id)
+  }
+  return [...ids]
+}
+
+/**
+ * 将配置层用户/群列表展开为运行时单 Peer Binding。
+ * @param bindings 已通过结构与冲突校验的配置层绑定。
+ * @returns 可直接交给 ChannelRouter 的单 Peer 绑定；未配置时返回 undefined。
+ */
+export function expandChannelBindings(bindings: unknown): ChannelBinding[] | undefined {
+  if (bindings === undefined) return undefined
+  const expanded: ChannelBinding[] = []
+  const configured = bindings as ChannelBindingSetting[]
+  for (const binding of configured) {
+    const { userIds, groupIds } = binding.match
+    const ids = userIds ?? groupIds
+    if (!ids) {
+      expanded.push({
+        agentId: binding.agentId,
+        match: { channel: binding.match.channel, accountId: binding.match.accountId },
+        ...(binding.session?.dmScope
+          ? { session: { dmScope: binding.session.dmScope } }
+          : {}),
+      })
+      continue
+    }
+    for (const id of ids) {
+      expanded.push({
+        agentId: binding.agentId,
+        match: {
+          channel: binding.match.channel,
+          accountId: binding.match.accountId,
+          peer: { kind: userIds ? 'direct' : 'group', id },
+        },
+        ...(binding.session?.dmScope
+          ? { session: { dmScope: binding.session.dmScope } }
+          : {}),
+      })
+    }
+  }
+  return expanded
+}
+
+/** 将可选根配置解析为完整启动快照，不向配置文件补写默认字段；兼容忽略已废弃的 mainKey 与 per-peer。 */
+export function resolveSessionRoutingSettings(
+  settings?: SessionRoutingSettings,
+): ResolvedSessionRoutingSettings {
+  validateSessionRoutingSettings(settings)
+  const rawScope = (settings as { dmScope?: string } | undefined)?.dmScope
+  const dmScope: DmScope = rawScope === 'per-peer'
+    ? 'per-channel-peer'
+    : (rawScope as DmScope | undefined) ?? DEFAULT_SESSION_ROUTING_SETTINGS.dmScope
+  return {
+    dmScope,
+    historyCleanup: {
+      ...DEFAULT_SESSION_ROUTING_SETTINGS.historyCleanup,
+      ...settings?.historyCleanup,
+    },
+  }
+}
+
+function validateSessionRoutingSettings(settings: unknown): void {
+  if (settings === undefined) return
+  if (!isPlainObject(settings)) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'session must be an object')
+  }
+  for (const key of Object.keys(settings)) {
+    if (key !== 'mainKey' && key !== 'dmScope' && key !== 'historyCleanup') {
+      throw new KeikoStorageError(
+        STORAGE_ERROR_CODES.SETTINGS_INVALID,
+        `Unknown session field: "${key}"`,
+      )
+    }
+  }
+  if (
+    settings.dmScope !== undefined &&
+    settings.dmScope !== 'per-peer' &&
+    !isDmScope(settings.dmScope)
+  ) {
+    throw new KeikoStorageError(
+      STORAGE_ERROR_CODES.SETTINGS_INVALID,
+      'session.dmScope is invalid',
+    )
+  }
+  if (settings.historyCleanup !== undefined) {
+    const cleanup = settings.historyCleanup
+    if (!isPlainObject(cleanup) ||
+        Object.keys(cleanup).some((key) => key !== 'enabled' && key !== 'retentionDays') ||
+        (cleanup.enabled !== undefined && typeof cleanup.enabled !== 'boolean') ||
+        (cleanup.retentionDays !== undefined &&
+          (!Number.isSafeInteger(cleanup.retentionDays) || (cleanup.retentionDays as number) <= 0))) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID,
+        'session.historyCleanup requires boolean enabled and positive safe integer retentionDays')
+    }
+  }
+}
+
+function validateBindingSession(session: unknown, pureGroup: boolean): void {
+  if (session === undefined) return
+  if (!isPlainObject(session)) throw channelConfigInvalid('binding.session must be an object')
+  assertKnownFields(session, ['dmScope'], 'binding.session')
+  if (session.dmScope !== undefined && !isDmScope(session.dmScope)) {
+    throw channelConfigInvalid('binding.session.dmScope is invalid')
+  }
+  if (pureGroup && session.dmScope !== undefined) {
+    throw channelConfigInvalid('A group-only binding cannot configure session.dmScope')
+  }
+}
+
+function isDmScope(value: unknown): value is DmScope {
+  return value === 'main' ||
+    value === 'per-channel-peer' || value === 'per-account-channel-peer'
+}
+
+function validateWecomAccount(accountId: string, account: Record<string, unknown>): void {
+  if (accountId === 'shared') {
+    throw channelConfigInvalid('WeCom accountId "shared" is reserved')
+  }
+  assertKnownFields(
+    account,
+    [
+      'enabled', 'botId', 'endpoint', 'welcomeMessage', 'reasoningDisplay',
+      'dmPolicy', 'allowFrom', 'groupPolicy', 'groupAllowFrom', 'groups',
+    ],
+    `channels.wecom.accounts.${accountId}`,
+  )
+  assertOptionalBoolean(account.enabled, `channels.wecom.accounts.${accountId}.enabled`)
+  assertReasoningDisplay(
+    account.reasoningDisplay,
+    `channels.wecom.accounts.${accountId}.reasoningDisplay`,
+  )
+  if (account.botId !== undefined) assertStableChannelId(account.botId, 'WeCom botId')
+  if (account.endpoint !== undefined) normalizeWecomEndpoint(account.endpoint as string)
+  if (account.welcomeMessage !== undefined) {
+    if (
+      typeof account.welcomeMessage !== 'string' ||
+      !account.welcomeMessage ||
+      account.welcomeMessage.trim() !== account.welcomeMessage ||
+      Buffer.byteLength(account.welcomeMessage, 'utf8') > 1_000
+    ) {
+      throw channelConfigInvalid('WeCom welcomeMessage must be non-empty and at most 1000 UTF-8 bytes')
+    }
+  }
+  assertAccessPolicy(account.dmPolicy, ['open', 'allowlist', 'disabled'], 'WeCom dmPolicy')
+  assertAccessPolicy(
+    account.groupPolicy,
+    ['open', 'allowlist', 'disabled'],
+    'WeCom groupPolicy',
+  )
+  validatePolicyAllowlist(account.dmPolicy, account.allowFrom, 'allowFrom')
+  const allowedGroups = validatePolicyAllowlist(
+    account.groupPolicy,
+    account.groupAllowFrom,
+    'groupAllowFrom',
+  )
+  if (account.groups === undefined) return
+  if (!isPlainObject(account.groups)) {
+    throw channelConfigInvalid('WeCom groups must be an object')
+  }
+  if ((account.groupPolicy ?? 'disabled') === 'disabled' && Object.keys(account.groups).length > 0) {
+    throw channelConfigInvalid('WeCom groups require groupPolicy to be open or allowlist')
+  }
+  for (const [groupId, group] of Object.entries(account.groups)) {
+    assertStableChannelId(groupId, 'WeCom groups group ID')
+    if (!isPlainObject(group)) {
+      throw channelConfigInvalid(`WeCom group ${groupId} must be an object`)
+    }
+    assertKnownFields(group, ['allowFrom', 'reasoningDisplay'], `groups.${groupId}`)
+    assertReasoningDisplay(group.reasoningDisplay, `groups.${groupId}.reasoningDisplay`)
+    if (group.allowFrom !== undefined) {
+      validateChannelIdList(group.allowFrom, `groups.${groupId}.allowFrom`)
+    }
+    if (account.groupPolicy === 'allowlist' && !allowedGroups.has(groupId)) {
+      throw channelConfigInvalid(`WeCom group ${groupId} is not listed in groupAllowFrom`)
+    }
+  }
+}
+
+function assertAccessPolicy(
+  value: unknown,
+  options: readonly string[],
+  label: string,
+): void {
+  if (value !== undefined && !options.includes(value as string)) {
+    throw channelConfigInvalid(`${label} must be one of ${options.join(', ')}`)
+  }
+}
+
+function validatePolicyAllowlist(
+  policy: unknown,
+  value: unknown,
+  label: string,
+): Set<string> {
+  if (policy !== 'allowlist') {
+    if (value !== undefined) {
+      throw channelConfigInvalid(`${label} is only valid when its policy is allowlist`)
+    }
+    return new Set()
+  }
+  return new Set(validateChannelIdList(value, label))
+}
+
+function assertReasoningDisplay(value: unknown, label: string): void {
+  if (value !== undefined && value !== 'off' && value !== 'summary') {
+    throw channelConfigInvalid(`${label} must be "off" or "summary"`)
+  }
+}
+
+function assertStableChannelId(value: unknown, label: string): asserts value is string {
+  if (
+    typeof value !== 'string' ||
+    !value ||
+    value === '*' ||
+    value.trim() !== value ||
+    /[\u0000-\u001f\u007f]/.test(value) ||
+    Buffer.byteLength(value, 'utf8') > 512
+  ) {
+    throw channelConfigInvalid(`${label} must be a canonical identifier of at most 512 UTF-8 bytes`)
+  }
+}
+
+function assertOptionalBoolean(value: unknown, label: string): void {
+  if (value !== undefined && typeof value !== 'boolean') {
+    throw channelConfigInvalid(`${label} must be a boolean`)
+  }
+}
+
+function assertKnownFields(
+  value: Record<string, unknown>,
+  knownFields: readonly string[],
+  label: string,
+): void {
+  const known = new Set(knownFields)
+  for (const key of Object.keys(value)) {
+    if (!known.has(key)) throw channelConfigInvalid(`Unknown ${label} field: "${key}"`)
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function channelConfigInvalid(message: string): Error & { code: 'CHANNEL_CONFIG_INVALID' } {
+  return Object.assign(new Error(message), { code: 'CHANNEL_CONFIG_INVALID' as const })
+}
+
+function validateModelProviders(value: unknown): void {
+  if (!Array.isArray(value)) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'modelProviders must be an array')
+  }
+  const providerIds = new Set<string>()
+  for (const provider of value) {
+    if (!provider || typeof provider !== 'object' || Array.isArray(provider)) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Each model provider must be an object')
+    }
+    for (const key of Object.keys(provider)) {
+      if (!['id', 'name', 'api', 'baseUrl', 'enabled', 'models'].includes(key)) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, `Unknown model provider field: "${key}"`)
+      }
+    }
+    if (
+      typeof provider.id !== 'string' ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(provider.id) ||
+      providerIds.has(provider.id)
+    ) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model provider id must be unique and contain only letters, digits, underscores or hyphens')
+    }
+    providerIds.add(provider.id)
+    if (typeof provider.name !== 'string' || !provider.name.trim()) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model provider name must be non-empty')
+    }
+    if (!['openai-responses', 'openai-chat-completions', 'anthropic-messages', 'google-generative-ai'].includes(provider.api)) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model provider api is unsupported')
+    }
+    if (typeof provider.baseUrl !== 'string' || !isHttpUrl(provider.baseUrl)) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model provider baseUrl must be an HTTP(S) URL')
+    }
+    if (typeof provider.enabled !== 'boolean' || !Array.isArray(provider.models)) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model provider enabled/models is invalid')
+    }
+
+    const modelIds = new Set<string>()
+    for (const model of provider.models) {
+      validateModelSetting(model, modelIds, provider.api)
+    }
+  }
+}
+
+function validateModelSetting(model: any, modelIds: Set<string>, api: ModelProviderApi): void {
+  if (!model || typeof model !== 'object' || Array.isArray(model)) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Each model must be an object')
+  }
+  for (const key of Object.keys(model)) {
+    if (!['id', 'name', 'enabled', 'capabilities', 'contextWindow', 'maxOutputTokens', 'thinkingLevels', 'defaultThinkingLevel', 'thinkingMode'].includes(key)) {
+      throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, `Unknown model field: "${key}"`)
+    }
+  }
+  if (
+    typeof model.id !== 'string' ||
+    !/^\S{1,200}$/.test(model.id) ||
+    modelIds.has(model.id)
+  ) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model id must be unique within its provider')
+  }
+  modelIds.add(model.id)
+  if (typeof model.name !== 'string' || !model.name.trim()) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model name must be non-empty')
+  }
+  if (typeof model.enabled !== 'boolean') {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model enabled must be boolean')
+  }
+  if (
+    !Array.isArray(model.capabilities) ||
+    new Set(model.capabilities).size !== model.capabilities.length ||
+    model.capabilities.some((item: unknown) => !['vision', 'reasoning', 'tools'].includes(String(item)))
+  ) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model capabilities are invalid')
+  }
+  if (model.thinkingLevels !== undefined && (
+    !Array.isArray(model.thinkingLevels) || model.thinkingLevels.length > 7 ||
+    new Set(model.thinkingLevels).size !== model.thinkingLevels.length ||
+    !model.thinkingLevels.every(isThinkingLevel)
+  )) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model thinkingLevels are invalid')
+  }
+  if (model.thinkingMode !== undefined && (
+    api !== 'anthropic-messages' || !['adaptive', 'budget'].includes(model.thinkingMode)
+  )) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Thinking mode requires Anthropic API and must be adaptive or budget')
+  }
+  if (model.defaultThinkingLevel !== undefined && (
+    !isThinkingLevel(model.defaultThinkingLevel) || !getModelThinkingLevels(model).includes(model.defaultThinkingLevel)
+  )) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model defaultThinkingLevel must be a supported thinking level')
+  }
+  if (
+    model.contextWindow !== undefined &&
+    (!Number.isInteger(model.contextWindow) || model.contextWindow <= 0)
+  ) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model contextWindow must be a positive integer')
+  }
+  if (
+    model.maxOutputTokens !== undefined &&
+    !isValidMaxOutputTokens(model.maxOutputTokens)
+  ) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Model maxOutputTokens must be a positive integer')
+  }
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value)
+    return (
+      (url.protocol === 'http:' || url.protocol === 'https:') &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      !url.hash
+    )
+  } catch {
+    return false
+  }
+}
+
+/** 非敏感应用设置管理器：严格校验配置，以原子文件替换保存 keiko.json。 */
+export class SettingsManager {
+  private readonly settingsFilePath: string
+
+  constructor(settingsFilePath: string) {
+    this.settingsFilePath = settingsFilePath
+  }
+
+  /**
+   * 加载并严格校验当前配置，不转换或自动回写历史字段。
+   * createIfMissing 默认为 true；只读预检传 false，文件缺失时仅返回默认值。
+   * @throws KeikoStorageError(SETTINGS_INVALID) 当文件格式非法、未知字段或包含凭据时
+   */
+  loadSettings(options: { createIfMissing?: boolean } = {}): KeikoSettings {
+    if (!fs.existsSync(this.settingsFilePath)) {
+      const defaults = { ...DEFAULT_SETTINGS }
+      if (options.createIfMissing !== false) this.writeSettingsFile(defaults)
+      return defaults
+    }
+
+    let content: string
+    try {
+      content = fs.readFileSync(this.settingsFilePath, 'utf8')
+    } catch (error) {
+      throw new KeikoStorageError(
+        STORAGE_ERROR_CODES.SETTINGS_INVALID,
+        `Cannot read settings file at ${this.settingsFilePath}: ${(error as NodeJS.ErrnoException).code ?? 'unknown error'}`,
+      )
+    }
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(content)
+    } catch (error) {
+      throw settingsJsonSyntaxError(this.settingsFilePath, content, error)
+    }
+
+    // 兼容忽略历史配置中的已废弃 uiComposition 字段，不自动回写磁盘。
+    const normalized = isPlainObject(parsed) && Object.hasOwn(parsed, 'uiComposition')
+      ? Object.fromEntries(Object.entries(parsed).filter(([key]) => key !== 'uiComposition'))
+      : parsed
+
+    try {
+      validateSettingsSchema(normalized)
+    } catch (error) {
+      if (error instanceof KeikoStorageError) {
+        throw new KeikoStorageError(error.code, `Invalid settings file at ${this.settingsFilePath}: ${error.message}`)
+      }
+      throw error
+    }
+    return normalized as KeikoSettings
+  }
+
+  /**
+   * 原子保存设置到磁盘（临时文件 + renameSync）
+   * @throws KeikoStorageError(SETTINGS_INVALID) 当尝试写入未知字段或敏感凭据时
+   */
+  saveSettings(patch: Partial<KeikoSettings>): KeikoSettings {
+    const current = this.loadSettings()
+
+    const merged: any = {
+      ...current,
+      ...patch,
+      version: 1, // 保证版本固定为 1
+    }
+
+    validateSettingsSchema(merged)
+    this.writeSettingsFile(merged as KeikoSettings)
+    return merged as KeikoSettings
+  }
+
+  /** 整份文件内容修订；空白变化不冲突，其他设置变化同样导致扩展配置更新冲突。 */
+  revision(): string {
+    if (!fs.existsSync(this.settingsFilePath)) return 'absent'
+    return hashCanonicalRevision(this.loadSettings())
+  }
+
+  /** 同步读-核验-合并-写与其他保存入口共享事件循环门禁，不覆盖可检测的外部修改。 */
+  replaceExtension(id: string, setting: ExtensionSetting | undefined, expectedRevision: string): string {
+    const revision = this.revision()
+    if (revision !== expectedRevision) throw Object.assign(new Error('配置已变更，请重新读取并合并'), { code: 'CONFIG_REVISION_CONFLICT', settingsRevision: revision })
+    const current = this.loadSettings()
+    const extensions = { ...current.extensions }
+    if (setting) extensions[id] = setting
+    else delete extensions[id]
+    const next = { ...current, extensions }
+    validateSettingsSchema(next)
+    this.writeSettingsFile(next)
+    return this.revision()
+  }
+
+  /** 将已校验的 Gateway 配置原子写入 keiko.json，并限制为当前用户可读写。 */
+  private writeSettingsFile(settings: KeikoSettings): void {
+    const dir = path.dirname(this.settingsFilePath)
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    }
+
+    const tmpFileName = `.${path.basename(this.settingsFilePath)}.tmp.${Date.now()}.${crypto.randomUUID().slice(0, 8)}`
+    const tmpFilePath = path.join(dir, tmpFileName)
+
+    try {
+      fs.writeFileSync(tmpFilePath, JSON.stringify(settings, null, 2), {
+        mode: 0o600,
+        encoding: 'utf8',
+      })
+      if (process.platform !== 'win32') {
+        try {
+          fs.chmodSync(tmpFilePath, 0o600)
+        } catch {
+          // 忽略
+        }
+      }
+      // Windows 刷盘需要可写句柄；r+ 保留临时文件内容且不截断。
+      const descriptor = fs.openSync(tmpFilePath, 'r+')
+      try { fs.fsyncSync(descriptor) } finally { fs.closeSync(descriptor) }
+      // 原子替换目标文件
+      fs.renameSync(tmpFilePath, this.settingsFilePath)
+      if (process.platform !== 'win32') {
+        const directory = fs.openSync(dir, 'r')
+        try { fs.fsyncSync(directory) } finally { fs.closeSync(directory) }
+      }
+    } catch (err: any) {
+      if (fs.existsSync(tmpFilePath)) {
+        try {
+          fs.rmSync(tmpFilePath, { force: true })
+        } catch {
+          // 忽略
+        }
+      }
+      throw new KeikoStorageError(
+        STORAGE_ERROR_CODES.SETTINGS_INVALID,
+        `Failed to atomically save settings file: ${err.message}`,
+      )
+    }
+  }
+}
+
+/** 提取解析器可提供的行列或偏移；不回显配置片段，避免语法错误携带文件中的敏感内容。 */
+function settingsJsonSyntaxError(filePath: string, content: string, error: unknown): KeikoStorageError {
+  const message = error instanceof Error ? error.message : ''
+  const coordinates = /\(line (\d+) column (\d+)\)/.exec(message)
+  const offset = /at position (\d+)/.exec(message)
+  const position = offset ? Number(offset[1])
+    : message === 'Unexpected end of JSON input' ? content.length : undefined
+  let location = ''
+  if (coordinates) {
+    location = `:${coordinates[1]}:${coordinates[2]}`
+  } else if (position !== undefined) {
+    const before = content.slice(0, position)
+    const line = before.split('\n').length
+    const column = position - before.lastIndexOf('\n')
+    location = `:${line}:${column}`
+  }
+  // V8 的 Unexpected token / is not valid JSON 诊断可能嵌入原文，其余诊断保留语法说明。
+  const reason = message.startsWith('Unexpected token') || message.includes('is not valid JSON')
+    ? 'Unexpected token in JSON'
+    : message.replace(/ at position \d+[\s\S]*$/, '') || 'Invalid JSON syntax'
+  return new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID,
+    `Invalid JSON in settings file ${filePath}${location}: ${reason}. Check commas, double quotes and matching brackets.`)
+}
+
+/** 基于规范化 JSON 计算稳定的分域内容修订令牌（sha256:<hex>），空白或键顺序差异不引发伪冲突。 */
+export function hashCanonicalRevision(value: unknown): string {
+  return `sha256:${crypto.createHash('sha256').update(canonicalJsonValue(value)).digest('hex')}`
+}
+
+/** 计算单个 Agent 有效配置的规范化分域修订号，供列表、详情、资料更新及模型/权限切换共用。 */
+export function computeAgentRevision(agent: {
+  id: string
+  name?: string
+  modelId: string
+  workspace?: string
+  accessMode?: 'auto' | 'full'
+  extensionTools?: unknown
+}): string {
+  return hashCanonicalRevision({
+    id: agent.id,
+    name: agent.name ?? null,
+    modelId: agent.modelId,
+    workspace: agent.workspace ?? null,
+    accessMode: agent.accessMode ?? 'auto',
+    extensionTools: agent.extensionTools ?? {},
+  })
+}

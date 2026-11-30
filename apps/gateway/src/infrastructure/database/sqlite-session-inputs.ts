@@ -1,0 +1,263 @@
+import { stringifyStorageJson } from './sqlite-value-validation.js'
+import crypto from 'node:crypto'
+import type Database from 'better-sqlite3'
+import {
+  assertSessionRecord, assertSessionInputTransition, conversationRecordId,
+  parseSessionInputPayload, parseSessionInputQueueState, parseSessionInputRecord, CHAT_IMAGE_LIMITS,
+  type ImageAttachment, type Message, type SessionInputRecord, type SessionInputQueueState,
+  type SessionInputSnapshot, type SubmitSessionInput,
+} from '@keiko/protocol'
+
+interface InputRow { id: string; sessionId: string; runId: string | null; seq: number | null; type: string; timestamp: string; data: string }
+
+/** 同一 Agent 连接上的队列事实；所有写入由调用方的业务事务包裹，不另开数据库。 */
+export class SqliteSessionInputs {
+  constructor(private readonly db: Database.Database) {}
+
+  get(inputRef: string, sessionId?: string): { id: string; sessionId: string; record: SessionInputRecord } {
+    const row = this.db.prepare("SELECT CAST(id AS TEXT) AS id, session_id AS sessionId, run_id AS runId, seq, type, timestamp, data_id AS dataId, data FROM run_events WHERE id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.delivered','session.input.cancelled','session.input.failed')")
+      .get(conversationRecordId(inputRef)) as InputRow | undefined
+    if (!row || sessionId !== undefined && row.sessionId !== sessionId) throw conflict('待发送消息不存在或会话已变化')
+    const data: unknown = JSON.parse(row.data)
+    assertSessionRecord({ ...row, data })
+    const record = parseSessionInputRecord(data)
+    if (record.runId && !this.db.prepare('SELECT 1 FROM runs WHERE id = ? AND session_id = ?').get(record.runId, row.sessionId)) throw corrupt('输入 Run 归属损坏')
+    if (record.targetEventRef && !this.db.prepare("SELECT 1 FROM run_events WHERE id = ? AND session_id = ? AND run_id = ? AND type IN ('run.created','run.reopened') AND seq IS NOT NULL").get(conversationRecordId(record.targetEventRef), row.sessionId, record.runId)) throw corrupt('引导执行段引用损坏')
+    if (record.commitEventRef && !this.db.prepare("SELECT 1 FROM run_events WHERE id = ? AND session_id = ? AND run_id = ? AND type = ? AND json_extract(data, '$.inputRef') = ? AND json_extract(data, '$.messageCommit.role') = 'user'").get(conversationRecordId(record.commitEventRef), row.sessionId, record.runId, 'message.committed', inputRef)) throw corrupt('输入正式提交引用损坏')
+    return { id: row.id, sessionId: row.sessionId, record }
+  }
+
+  /** 统一读取待发送原文或已提交的用户正文；送达后仅沿正式提交引用读取，不保留载荷副本。 */
+  readInput(inputRef: string, sessionId: string): string | null {
+    const { record } = this.get(inputRef, sessionId)
+    if (record.input !== null) return record.input
+    if (record.state !== 'delivered') return null
+    const row = this.db.prepare(`SELECT body.data FROM run_events committed JOIN run_events body
+      ON body.id = CAST(json_extract(committed.data, '$.messageCommit.sourceRef') AS INTEGER)
+        AND body.session_id = committed.session_id AND body.run_id = committed.run_id
+      WHERE committed.id = ? AND committed.session_id = ? AND committed.run_id = ?
+        AND body.type = 'custom.host_message'`).get(conversationRecordId(record.commitEventRef!), sessionId, record.runId) as { data: string } | undefined
+    const entry = row ? JSON.parse(row.data) as { data?: { role?: string; content?: string } } : null
+    if (entry?.data?.role !== 'user' || typeof entry.data.content !== 'string') throw corrupt('输入正式正文缺失或归属损坏')
+    return entry.data.content
+  }
+
+  queue(sessionId: string): SessionInputQueueState | null {
+    const rows = this.db.prepare("SELECT session_id AS sessionId, run_id AS runId, seq, type, timestamp, data FROM run_events WHERE session_id = ? AND type = 'session.input_queue' LIMIT 2").all(sessionId) as InputRow[]
+    if (rows.length > 1) throw corrupt('会话队列控制记录重复')
+    const row = rows[0]
+    if (!row) return null
+    const data: unknown = JSON.parse(row.data)
+    assertSessionRecord({ ...row, data })
+    return parseSessionInputQueueState(data)
+  }
+
+  snapshot(sessionId: string): SessionInputSnapshot {
+    const queue = this.queue(sessionId)
+    const statement = this.db.prepare(`SELECT CAST(id AS TEXT) AS id FROM run_events e WHERE session_id = ? AND type = ?
+      AND NOT EXISTS(SELECT 1 FROM channel_messages c WHERE c.direction = 0 AND c.kind = 'text' AND c.event_id = CAST(e.id AS TEXT)) ORDER BY id LIMIT 21`)
+    const rows = ['queued', 'dispatching', 'failed'].flatMap((state) =>
+      statement.all(sessionId, `session.input.${state}`) as { id: string }[])
+      .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : BigInt(a.id) > BigInt(b.id) ? 1 : 0)
+
+    if (rows.length > 20) throw Object.assign(new Error('会话输入队列超过存储上限'), { code: 'STORAGE_CONSISTENCY_ERROR' })
+    const active = this.db.prepare("SELECT id FROM runs WHERE session_id = ? AND status IN ('pending','running','waiting_approval','waiting_input','interrupted','cancelling')").get(sessionId) as { id: string } | undefined
+    return { sessionId, revision: queue?.revision ?? 0, pausedReason: queue?.pausedReason ?? null, activeRunId: active?.id ?? null,
+      inputs: rows.map(({ id }) => {
+        const { record } = this.get(id, sessionId)
+        return { id, revision: record.revision, state: record.state, delivery: record.delivery,
+          input: record.input ?? '', references: record.references, attachments: this.attachments(id, record.attachmentIds), errorCode: record.errorCode }
+      }) }
+  }
+
+  /** 渠道复用相同输入事实；容量由入口决定，默认沿用 Web 的 20 条限制。 */
+  enqueue(sessionId: string, value: SubmitSessionInput, idempotencyKey: string, limit = 20): string {
+    this.assertTransaction()
+    if (!idempotencyKey.trim()) throw conflict('发送消息需要幂等键')
+    const payload = parseSessionInputPayload(value)
+    const keyHash = hash(idempotencyKey)
+    const requestHash = hash(JSON.stringify([payload.input, payload.attachmentIds, payload.references]))
+    const matches = this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.delivered','session.input.cancelled','session.input.failed') AND data_id = ?").all(sessionId, keyHash) as { id: string }[]
+    if (matches.length > 1) throw corrupt('输入幂等身份重复')
+    const previous = matches[0]
+    if (previous) {
+      if (this.get(previous.id, sessionId).record.requestHash !== requestHash) throw conflict('同一提交键对应了不同消息')
+      return previous.id
+    }
+    const count = this.db.prepare("SELECT count(*) AS count FROM run_events WHERE session_id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.failed')").get(sessionId) as { count: number }
+    if (count.count >= limit) throw conflict(`每个会话最多保留 ${limit} 条待发送消息，请先处理队列`)
+    this.ensureQueue(sessionId)
+    const now = new Date().toISOString()
+    const record: SessionInputRecord = { version: 1, revision: 1, state: 'queued', delivery: 'queue', keyHash, requestHash,
+      ...payload, runId: null, targetEventRef: null, commitEventRef: null, errorCode: null, finishedAt: null, updatedAt: now }
+    assertSessionRecord({ sessionId, runId: null, seq: null, type: 'session.input', timestamp: now, data: record })
+    const row = this.db.prepare("INSERT INTO run_events(session_id, run_id, seq, type, data_id, timestamp, data) VALUES (?,NULL,NULL,'session.input.queued',?,?,?) RETURNING CAST(id AS TEXT) AS id").get(sessionId, keyHash, now, stringifyStorageJson(record)) as { id: string }
+    this.validateAttachments(sessionId, payload.attachmentIds)
+    this.touch(sessionId)
+    return conversationRecordId(row.id).toString()
+  }
+
+  edit(sessionId: string, inputRef: string, revision: number, value: SubmitSessionInput): void {
+    const { record } = this.get(inputRef, sessionId)
+    if (record.state !== 'queued' || record.revision !== revision) throw conflict('消息已经开始发送或已被编辑')
+    const payload = parseSessionInputPayload(value)
+    this.validateAttachments(sessionId, payload.attachmentIds)
+    this.update(inputRef, { ...record, ...payload, revision: record.revision + 1, updatedAt: new Date().toISOString() })
+  }
+
+  cancel(sessionId: string, inputRef: string, revision: number): void {
+    const { record } = this.get(inputRef, sessionId)
+    if (record.state === 'cancelled' && record.revision === revision + 1) return
+    if (!['queued', 'failed'].includes(record.state) || record.revision !== revision) throw conflict('消息已经开始发送或已变化')
+    const now = new Date().toISOString()
+    this.update(inputRef, { ...record, state: 'cancelled', input: null, attachmentIds: [], references: [], errorCode: null,
+      finishedAt: now, updatedAt: now, revision: record.revision + 1 })
+  }
+
+  claim(inputRef: string, revision: number, target?: { runId: string; eventRef: string }): SessionInputRecord {
+    const { record } = this.get(inputRef)
+    if (record.state !== 'queued' || record.revision !== revision) throw conflict('消息已经开始发送或已变化')
+    const next: SessionInputRecord = { ...record, state: 'dispatching', delivery: target ? 'steer' : 'queue',
+      runId: target?.runId ?? null, targetEventRef: target?.eventRef ?? null, revision: record.revision + 1, updatedAt: new Date().toISOString() }
+    this.update(inputRef, next)
+    return next
+  }
+
+  release(inputRef: string, reason: SessionInputQueueState['pausedReason'] = null): void {
+    const { sessionId, record } = this.get(inputRef)
+    if (record.state !== 'dispatching') return
+    this.update(inputRef, { ...record, state: 'queued', delivery: 'queue', runId: null, targetEventRef: null,
+      revision: record.revision + 1, updatedAt: new Date().toISOString() })
+    if (reason) this.pause(sessionId, reason)
+  }
+
+  /** 准备失败保留载荷；明确恢复时才将失败项重新放回原 FIFO 位置。 */
+  fail(inputRef: string, errorCode: string): void {
+    const { sessionId, record } = this.get(inputRef)
+    if (record.state !== 'dispatching') return
+    const now = new Date().toISOString()
+    this.update(inputRef, { ...record, state: 'failed', delivery: 'queue', runId: null, targetEventRef: null,
+      errorCode, finishedAt: now, updatedAt: now, revision: record.revision + 1 })
+    this.pause(sessionId, 'INPUT_FAILED')
+  }
+
+  resume(sessionId: string): void {
+    const rows = this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type = 'session.input.failed'").all(sessionId) as { id: string }[]
+    for (const row of rows) {
+      const { record } = this.get(row.id, sessionId)
+      this.update(row.id, { ...record, state: 'queued', errorCode: null, finishedAt: null,
+        revision: record.revision + 1, updatedAt: new Date().toISOString() })
+    }
+    this.pause(sessionId, null)
+  }
+
+  /** 正文、Entry 与送达事实共用外层事务；附件仅校验 Session 和清单，不转移所有权。 */
+  consume(inputRef: string, message: Message, eventRef: string): void {
+    const { sessionId, record } = this.get(inputRef, message.sessionId)
+    if (record.state !== 'dispatching' || record.runId !== null && record.runId !== message.runId ||
+        message.role !== 'user' || message.content !== record.input ||
+        JSON.stringify(message.references ?? []) !== JSON.stringify(record.references) ||
+        JSON.stringify(message.attachments?.map((image) => image.id) ?? []) !== JSON.stringify(record.attachmentIds)) throw conflict('正式消息与已认领输入不一致')
+    const event = this.db.prepare('SELECT session_id AS sessionId, run_id AS runId, type, data FROM run_events WHERE id = ?').get(conversationRecordId(eventRef)) as { sessionId: string; runId: string; type: string; data: string } | undefined
+    const data = event ? JSON.parse(event.data) as { inputRef?: string; messageCommit?: { role?: string; messageId?: string } } : null
+    if (!event || event.sessionId !== sessionId || event.runId !== message.runId || data?.inputRef !== inputRef ||
+        data?.messageCommit?.role !== 'user' || data.messageCommit.messageId !== message.id ||
+        event.type !== ('message.committed')) throw conflict('输入没有对应的正式提交')
+    if (record.targetEventRef) {
+      if (!this.db.prepare("SELECT 1 FROM run_events WHERE session_id = ? AND run_id = ? AND type = 'custom.user_input' AND data_id = ?").get(sessionId, message.runId, inputRef)) throw corrupt('正式引导缺少原生上下文记录')
+      const segment = this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND run_id = ? AND seq IS NOT NULL AND type IN ('run.created','run.reopened') ORDER BY seq DESC LIMIT 1").get(sessionId, message.runId) as { id: string } | undefined
+      if (segment?.id !== record.targetEventRef) throw conflict('引导目标执行段已变化')
+    }
+    const attachments = this.validateAttachments(sessionId, record.attachmentIds)
+    if (JSON.stringify(attachments) !== JSON.stringify(message.attachments ?? [])) throw conflict('队列图片清单已变化')
+    const now = new Date().toISOString()
+    this.update(inputRef, { ...record, state: 'delivered', input: null, references: [], attachmentIds: [], runId: message.runId,
+      commitEventRef: eventRef, finishedAt: now, updatedAt: now, revision: record.revision + 1 })
+  }
+
+  hasPending(sessionId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM run_events WHERE session_id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.failed') LIMIT 1").get(sessionId))
+  }
+
+  head(sessionId: string): string | null {
+    return (this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type = 'session.input.queued' ORDER BY run_events.id LIMIT 1").get(sessionId) as { id: string } | undefined)?.id ?? null
+  }
+
+  pause(sessionId: string, reason: SessionInputQueueState['pausedReason']): void {
+    this.ensureQueue(sessionId)
+    this.touch(sessionId, reason)
+  }
+
+  /** 只在执行器退出后回收未送达认领；已送达记录永远不重新排队。 */
+  releaseRun(runId: string): void {
+    const run = this.db.prepare('SELECT session_id AS sessionId FROM runs WHERE id = ?').get(runId) as { sessionId: string } | undefined
+    if (!run) return
+    const rows = this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type = 'session.input.dispatching' AND json_extract(data, '$.runId') = ?").all(run.sessionId, runId) as { id: string }[]
+    for (const row of rows) this.release(row.id, 'INPUT_FAILED')
+  }
+
+  recover(): void {
+    const sessions = this.db.prepare('SELECT id FROM sessions').all() as { id: string }[]
+    const rows = sessions.flatMap(({ id }) => this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type = 'session.input.dispatching'").all(id) as { id: string }[])
+    for (const row of rows) this.release(row.id, 'INPUT_FAILED')
+  }
+
+  attachments(inputRef: string, ids: readonly string[]): readonly ImageAttachment[] {
+    const { sessionId } = this.get(inputRef)
+    return this.validateAttachments(sessionId, ids)
+  }
+
+  /** 队列载荷保存自己的附件清单；同 Session 的 ready 文件可被多项复用。 */
+  private validateAttachments(sessionId: string, ids: readonly string[]): readonly ImageAttachment[] {
+    const attachments = ids.map((id) => {
+      const row = this.db.prepare("SELECT metadata FROM attachments WHERE id = ? AND session_id = ? AND state = 'ready'")
+        .get(id, sessionId) as { metadata: string } | undefined
+      if (!row) throw conflict('图片不存在或尚未就绪')
+      const attachment = JSON.parse(row.metadata) as ImageAttachment
+      if (attachment.kind !== 'image' || !(CHAT_IMAGE_LIMITS.mimeTypes as readonly string[]).includes(attachment.mimeType) ||
+          !Number.isInteger(attachment.width) || !Number.isInteger(attachment.height) || attachment.width <= 0 || attachment.height <= 0 ||
+          attachment.byteSize <= 0 || attachment.byteSize > CHAT_IMAGE_LIMITS.maxFileBytes || attachment.width * attachment.height > CHAT_IMAGE_LIMITS.maxPixels) {
+        throw conflict('附件不符合聊天图片输入要求')
+      }
+      return attachment
+    })
+    if (attachments.reduce((sum, attachment) => sum + attachment.byteSize, 0) > CHAT_IMAGE_LIMITS.maxTotalBytes) throw conflict('每条消息图片不能超过 20 MiB')
+    return attachments
+  }
+
+  private update(inputRef: string, next: SessionInputRecord): void {
+    this.assertTransaction()
+    const { sessionId, record } = this.get(inputRef)
+    assertSessionInputTransition(record, next)
+    const result = this.db.prepare("UPDATE run_events SET type = ?, data = ? WHERE id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.delivered','session.input.cancelled','session.input.failed') AND json_extract(data, '$.revision') = ? AND json_extract(data, '$.state') = ?").run(`session.input.${next.state}`, stringifyStorageJson(next), conversationRecordId(inputRef), record.revision, record.state)
+    if (result.changes !== 1) throw conflict('消息已变化')
+    this.touch(sessionId)
+  }
+
+  private ensureQueue(sessionId: string): void {
+    this.assertTransaction()
+    if (this.queue(sessionId)) return
+    const now = new Date().toISOString()
+    const state: SessionInputQueueState = { version: 1, revision: 1, pausedReason: null, updatedAt: now }
+    assertSessionRecord({ sessionId, runId: null, seq: null, type: 'session.input_queue', timestamp: now, data: state })
+    this.db.prepare("INSERT INTO run_events(session_id, type, timestamp, data) VALUES (?,'session.input_queue',?,?)").run(sessionId, now, stringifyStorageJson(state))
+  }
+
+  private touch(sessionId: string, reason?: SessionInputQueueState['pausedReason']): void {
+    this.assertTransaction()
+    const previous = this.queue(sessionId)
+    if (!previous) throw conflict('会话队列控制记录缺失')
+    const next: SessionInputQueueState = { ...previous, revision: previous.revision + 1, updatedAt: new Date().toISOString(),
+      ...(reason !== undefined ? { pausedReason: reason } : {}) }
+    parseSessionInputQueueState(next)
+    if (this.db.prepare("UPDATE run_events SET data = ? WHERE session_id = ? AND type = 'session.input_queue' AND json_extract(data, '$.revision') = ?").run(stringifyStorageJson(next), sessionId, previous.revision).changes !== 1) throw conflict('会话队列已变化')
+  }
+
+  private assertTransaction(): void {
+    if (!this.db.inTransaction) throw Object.assign(new Error('输入队列写入必须在业务事务内'), { code: 'STORAGE_CONSISTENCY_ERROR' })
+  }
+}
+
+function corrupt(message: string): Error { return Object.assign(new Error(message), { code: 'STORAGE_CONSISTENCY_ERROR' }) }
+function hash(value: string): string { return crypto.createHash('sha256').update(value).digest('hex') }
+function conflict(message: string): Error { return Object.assign(new Error(message), { code: 'IDEMPOTENCY_CONFLICT' }) }

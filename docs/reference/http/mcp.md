@@ -1,0 +1,387 @@
+# MCP 管理接口
+
+> HTTP/SSE 与私有宿主管理传输参考。Extension 作者使用 [类型化 API](../../extensions/README.md)；本文不作为模块导入或路由拼接教程。
+
+本文普通 JSON 响应统一为 `code / data / msg`，成功 `code = 0`。下方响应对象与历史字段说明均指 `data` 内部；[公共对象字段](./schemas.md)与[数字错误码](./errors.md)可直接跳转查阅。
+
+MCP Server 配置和凭据统一保存在 `<dataRoot>/mcp.json`。Gateway 启动时加载文件到内存，并为已启用 Server 重新发现 Tool Catalog；不再维护 SQLite 配置镜像或工具目录表。MCP 依赖在每次新建或恢复执行时装配到内存，不持久化为 Run 配置快照。调用状态、审批与结果引用保存在各 Agent SQLite，工具参数、完整结果及 Pi 执行上下文保存在 Session JSONL。API 永不返回凭据明文。文件和父目录在 POSIX 平台分别保持 `0600` 和 `0700`。
+
+底层统一使用 Pi MCP Client 与 stdio / Streamable HTTP Transport。Keiko 负责配置、目录快照、审批、调用落库和恢复约束；不读取 Pi 用户或项目 MCP 配置，也不自动加载 Pi MCP Extension。当前凭据仍通过 `env` / `headers` 配置，尚未开放 OAuth 登录。
+
+## 配置格式
+
+`mcp.json` 首版格式号为 `version: 1`，只接受当前扁平结构；其他版本及 `transport`、`credentials`、`agentBindings`、Server `version` 等字段均拒绝加载，不自动转换旧文件。`enabled` 缺省为 `true`，`name` 缺省为 Server ID。
+
+```json
+{
+  "version": 1,
+  "mcpServers": {
+    "context7": {
+      "url": "https://mcp.context7.com/mcp",
+      "headers": {
+        "CONTEXT7_API_KEY": "your key"
+      }
+    },
+    "example-data-fetch": {
+      "url": "https://mcp.example.com/api/mcp/data-fetch",
+      "headers": {
+        "Authorization": "Bearer your-token",
+        "X-App-Key": "your-app-key"
+      }
+    },
+    "example-streamable-http": {
+      "url": "https://mcp.example.com/api/mcp/streamable",
+      "type": "streamable_http",
+      "headers": {
+        "Authorization": "Bearer your-token",
+        "X-App-Key": "your-app-key"
+      }
+    },
+    "example-stdio-server": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"],
+      "env": {
+        "EXAMPLE_ACCESS_TOKEN": "your-token"
+      }
+    }
+  }
+}
+```
+
+HTTP Server 使用 `url`、可选的 `type: "streamable_http"` 和 `headers`。stdio Server 使用 `command`、可选的 `args` 和 `env`。`url` 与 `command` 必须且只能出现一个，未知字段直接拒绝。
+
+## 访问与加载
+
+Server 是唯一 MCP 访问边界：`enabled: true` 时其完整 Catalog 对所有 Agent 可用，`enabled: false` 时全部 Tool 不可用。MCP 不配置 Agent 绑定、Tool 白名单或逐 Tool 策略。
+
+每次 Gateway 启动时，全部 Server 的内存 Catalog 从 missing 开始；已启用 Server 会尽力重新发现，单个连接失败只记录告警，不阻塞 Gateway，失败的 Server 工具暂不可用。Run 恢复时从当前配置与目录重新装配 MCP 依赖，不比较旧 Run 的配置或 Schema 指纹；已分发但结果未知的远端调用仍禁止重放。通过管理 API 启用或修改已启用 Server 的连接配置时，也会自动刷新 Catalog。禁用 Server 不会自动连接。
+
+每次新建或恢复执行时，在内存中固定所有已启用、Catalog 为 `fresh` 的 Server 及其完整 Tool 身份，但初始模型上下文只暴露本地只读工具 `mcp_search`。Agent 搜索后最多激活 8 个匹配 Tool；只有被激活 Tool 的完整 Schema 会进入后续模型上下文。搜索不连接远端，真实调用仍校验本次执行固定的 Server、Catalog、配置指纹和 Schema，并经过现有审批、调用落库与恢复边界。
+
+模型侧 `mcp_search` 结果包含 `modelToolName`，例如 `mcp__context7__resolve_library_id`，后续直接调用及 Code Mode 使用该名称。`canonicalName` 仍为 `mcp/<serverId>/<原始工具名>`，用于内部激活和审计；上游 MCP 请求使用原始工具名。所有模型入口采用相同[命名规则](../../configuration.md#agent-工具与启动)。
+
+MCP 工具支持逐次审批的保险库 `secretBindings`，渠道来源调用须在 Keiko Web 控制台查看完整参数后批准。运行时对文本、结构化结果和异常在首次截断前按完整秘密、各个非空行及其 JSON 转义形式脱敏。检测与替换共用原文和单层 JSON 字符转义解码规则，覆盖 `\/`、`\uXXXX`（含十六进制大小写、代理对）及混合转义；文本整体无需是合法 JSON，无效转义保留原文。解码命中映射回原始文本的完整区间，与原文命中合并交叉重叠、自重叠和相邻区间后一次替换，未命中的内容保持原样。当前 stdio 依赖逐块解码 stderr，宿主不对这些已解码文本尝试跨块秘密匹配：有连接凭据的连接从建立时屏蔽诊断，携带秘密绑定的调用在分发前永久屏蔽该连接诊断，迟到输出或关闭失败也不会恢复诊断；无凭据且从未注入秘密的连接仍保留单连接最多 8 KiB 的诊断。
+
+所有结果文本块（包括 `structuredContent` 的文本投影）在首次截断前检查三种视图：按原始顺序拼接的原文、拼接后整体单层 JSON 解码的文本，以及各块独立单层 JSON 解码后再拼接的文本。最后一种视图保留各块独立的转义语义，同时识别分散在多块中的秘密，拼接后不再二次解码；整体解码视图继续覆盖转义序列本身跨块的情况。图片及其占位符不构成联合匹配的边界。各视图命中换算为联合原文的偏移，统一合并后再映射回各文本块，每个被覆盖的非空片段分别替换为脱敏标记，避免先替换破坏交叉命中；保留未命中文本和内容顺序，结果正文和模型内容使用同一份脱敏片段。
+
+携带秘密绑定的调用在分发前将当前连接标记为退役，stdio 和 Streamable HTTP 均在调用结束时关闭，成功、工具报错和取消均执行清理。HTTP 关闭后不再复用本地的远端会话身份，并由 Transport 尽力发送 DELETE 终止远端会话；后续调用建立新连接和新 MCP 会话，避免跨调用或跨 Keiko 会话继承已注入秘密的远端状态。本地关闭失败时，旧连接继续保持退役且不可复用，后续调用先重试关闭，关闭成功前不放行。无秘密绑定的普通调用继续沿用既有连接缓存。
+
+## 管理 API
+
+Extension 通过 [类型化 API](../../extensions/api/resources.md) 访问相应业务；权限由 package.json.keiko.permissions 声明并逐次核验，沿用本页的业务修订、生命周期及脱敏规则。
+
+所有接口需要 Bearer Token；JSON 请求使用 `Content-Type: application/json`。下列 `McpServerView` 包含 Server 配置、`version`、凭据/Catalog/生命周期状态、`hasCredentials` 和 `connectionStatus`，不返回凭据值；完整字段见 [MCP 协议](../../../packages/protocol/src/domain/mcp.ts) 和 [Gateway DTO](../../../packages/protocol/src/gateway/index.ts)。`McpToolDescriptor` 包含 `serverId`、`name`、`canonicalName`、可选 `title`、`description`、`inputSchema`、`schemaHash`、可选 `annotations`、`discoveredAt`。
+
+### 查询 Server 列表
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers` |
+| method | `GET` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 200 |
+| request body/params | 见下表；路径和查询值须 URL 编码 |
+| response body | `{ code: 0, data, msg: "success" }`；data 字段见下表 |
+
+**请求字段**
+
+| 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
+| --- | --- | --- | --- | --- |
+| body | `—` | `—` | 否 | 无请求体 |
+
+**响应字段**
+
+| 字段 | 类型 | 必返 | 说明 |
+| --- | --- | --- | --- |
+| `code` | number | 是 | 成功固定为 0；失败为[数字业务码](./errors.md) |
+| `msg` | string | 是 | 成功为 success；错误时为可读说明 |
+| `data` | `object` | 是 | 业务对象，字段如下 |
+| `data.servers` | `McpServerView[]` | 是 | 脱敏Server摘要 [McpServerView](./schemas.md#mcpserverview) |
+
+**完整响应示例**
+
+```json
+{
+  "code": 0,
+  "data": {
+    "servers": []
+  },
+  "msg": "success"
+}
+```
+
+data / 行为说明：`200 OK`，返回 `{ servers: McpServerView[] }`。
+
+### 创建 Server
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers` |
+| method | `POST` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 201 |
+| request body/params | 见下表；路径和查询值须 URL 编码 |
+| response body | `{ code: 0, data, msg: "success" }`；data 字段见下表 |
+
+**请求字段**
+
+| 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
+| --- | --- | --- | --- | --- |
+| header | `Content-Type` | `string` | 是 | application/json |
+| body | `id` | `string` | 是 | 稳定唯一标识 |
+| body | `name` | `string` | 是 | 显示名称或资源名称 |
+| body | `transport` | `McpTransportConfig` | 是 | MCP 传输配置；凭据仅通过 credentials 单独更新 |
+
+完整请求结构：[CreateMcpServerInput](./schemas.md#createmcpserverinput)。
+
+**响应字段**
+
+| 字段 | 类型 | 必返 | 说明 |
+| --- | --- | --- | --- |
+| `code` | number | 是 | 成功固定为 0；失败为[数字业务码](./errors.md) |
+| `msg` | string | 是 | 成功为 success；错误时为可读说明 |
+| `data` | `object` | 是 | 业务对象，字段如下 |
+| `data.server` | `McpServerView` | 是 | 默认禁用的新Server [McpServerView](./schemas.md#mcpserverview) |
+
+data / 行为说明：`201 Created`，返回 `{ server: McpServerView }`，默认禁用，创建不建立外部连接。
+
+```json
+{
+  "id": "context7",
+  "name": "Context7",
+  "transport": {
+    "type": "streamable-http",
+    "url": "https://mcp.context7.com/mcp",
+    "headerKeys": ["CONTEXT7_API_KEY"]
+  }
+}
+```
+
+### 查询 Server 详情
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers/:serverId` |
+| method | `GET` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 200 |
+| request body/params | 见下表；路径和查询值须 URL 编码 |
+| response body | `{ code: 0, data, msg: "success" }`；data 字段见下表 |
+
+**请求字段**
+
+| 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
+| --- | --- | --- | --- | --- |
+| path | `serverId` | `string` | 是 | 路由目标标识 |
+| body | `—` | `—` | 否 | 无请求体 |
+
+**响应字段**
+
+| 字段 | 类型 | 必返 | 说明 |
+| --- | --- | --- | --- |
+| `code` | number | 是 | 成功固定为 0；失败为[数字业务码](./errors.md) |
+| `msg` | string | 是 | 成功为 success；错误时为可读说明 |
+| `data` | `object` | 是 | 业务对象，字段如下 |
+| `data.server` | `McpServerView` | 是 | Server摘要 [McpServerView](./schemas.md#mcpserverview) |
+| `data.tools` | `McpToolDescriptor[]` | 是 | 缓存工具 [McpToolDescriptor](./schemas.md#mcptooldescriptor) |
+
+data / 行为说明：`200 OK`，返回 `{ server: McpServerView, tools: McpToolDescriptor[] }`。
+
+### 更新 Server
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers/:serverId` |
+| method | `POST` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 200 |
+| request body/params | 见下表；路径和查询值须 URL 编码 |
+| response body | `{ code: 0, data, msg: "success" }`；data 字段见下表 |
+
+**请求字段**
+
+| 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
+| --- | --- | --- | --- | --- |
+| header | `Content-Type` | `string` | 是 | application/json |
+| path | `serverId` | `string` | 是 | 路由目标标识 |
+| body | `expectedVersion` | `number` | 是 | 期望资源版本；必须使用最新读取值 |
+| body | `name` | `string` | 否 | 显示名称或资源名称 |
+| body | `enabled` | `boolean` | 否 | 是否启用 |
+| body | `transport` | `McpTransportConfig` | 否 | MCP 传输配置；凭据仅通过 credentials 单独更新 |
+| body | `credentials` | `Readonly<Record<string, string>> \| null` | 否 | 凭据名称/版本摘要或请求中的凭据映射，具体见模块说明 |
+
+完整请求结构：[UpdateMcpServerInput](./schemas.md#updatemcpserverinput)。
+
+**响应字段**
+
+| 字段 | 类型 | 必返 | 说明 |
+| --- | --- | --- | --- |
+| `code` | number | 是 | 成功固定为 0；失败为[数字业务码](./errors.md) |
+| `msg` | string | 是 | 成功为 success；错误时为可读说明 |
+| `data` | `object` | 是 | 业务对象，字段如下 |
+| `data.server` | `McpServerView` | 是 | 最新Server版本 [McpServerView](./schemas.md#mcpserverview) |
+
+data / 行为说明：`200 OK`，返回 `{ server: McpServerView }`；客户端应保存返回的最新 `version`。
+
+### 删除 Server
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers/:serverId` |
+| method | `DELETE` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 200 |
+| request body/params | 见下表；路径和查询值须 URL 编码 |
+| response body | `{ code: 0, data, msg: "success" }`；data 字段见下表 |
+
+**请求字段**
+
+| 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
+| --- | --- | --- | --- | --- |
+| path | `serverId` | `string` | 是 | 路由目标标识 |
+| query | `expectedVersion` | `integer` | 是 | 读取取得的正整数版本 |
+| body | `—` | `—` | 否 | 无请求体 |
+
+**响应字段**
+
+| 字段 | 类型 | 必返 | 说明 |
+| --- | --- | --- | --- |
+| `code` | number | 是 | 成功固定为 0；失败为[数字业务码](./errors.md) |
+| `msg` | string | 是 | 成功为 success；错误时为可读说明 |
+| `data` | `null` | 是 | 无返回数据 |
+
+**完整响应示例**
+
+```json
+{
+  "code": 0,
+  "data": null,
+  "msg": "success"
+}
+```
+
+data / 行为说明：`200 OK`，data 为 null；被活动 Run 引用时拒绝删除。
+
+### 测试连接
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers/:serverId/test` |
+| method | `POST` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 200 |
+| request body/params | 见下表；路径和查询值须 URL 编码 |
+| response body | `{ code: 0, data, msg: "success" }`；data 字段见下表 |
+
+**请求字段**
+
+| 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
+| --- | --- | --- | --- | --- |
+| path | `serverId` | `string` | 是 | 路由目标标识 |
+| body | `—` | `—` | 否 | 无请求体 |
+
+**响应字段**
+
+| 字段 | 类型 | 必返 | 说明 |
+| --- | --- | --- | --- |
+| `code` | number | 是 | 成功固定为 0；失败为[数字业务码](./errors.md) |
+| `msg` | string | 是 | 成功为 success；错误时为可读说明 |
+| `data` | `object` | 是 | 业务对象，字段如下 |
+| `data.connection` | `{ protocolVersion: string; serverName?: string }` | 是 | 连接初始化结果  |
+
+data / 行为说明：`200 OK`，返回 `{ connection }`；连接初始化结果为 `{ protocolVersion: string, serverName?: string }`。
+
+### 刷新 Tool Catalog
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers/:serverId/discover` |
+| method | `POST` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 200 |
+| request body/params | 见下表；路径和查询值须 URL 编码 |
+| response body | `{ code: 0, data, msg: "success" }`；data 字段见下表 |
+
+**请求字段**
+
+| 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
+| --- | --- | --- | --- | --- |
+| path | `serverId` | `string` | 是 | 路由目标标识 |
+| body | `—` | `—` | 否 | 无请求体 |
+
+**响应字段**
+
+| 字段 | 类型 | 必返 | 说明 |
+| --- | --- | --- | --- |
+| `code` | number | 是 | 成功固定为 0；失败为[数字业务码](./errors.md) |
+| `msg` | string | 是 | 成功为 success；错误时为可读说明 |
+| `data` | `object` | 是 | 业务对象，字段如下 |
+| `data.tools` | `McpToolDescriptor[]` | 是 | 完整刷新后的工具目录 [McpToolDescriptor](./schemas.md#mcptooldescriptor) |
+| `data.warnings` | `string[]` | 是 | 脱敏发现告警  |
+
+data / 行为说明：`200 OK`，返回 `{ tools: McpToolDescriptor[], warnings: string[] }`，成功发现后原子替换 Catalog。
+
+### 查询缓存 Tool
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers/:serverId/tools` |
+| method | `GET` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 200 |
+| request body/params | 见下表；路径和查询值须 URL 编码 |
+| response body | `{ code: 0, data, msg: "success" }`；data 字段见下表 |
+
+**请求字段**
+
+| 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
+| --- | --- | --- | --- | --- |
+| path | `serverId` | `string` | 是 | 路由目标标识 |
+| body | `—` | `—` | 否 | 无请求体 |
+
+**响应字段**
+
+| 字段 | 类型 | 必返 | 说明 |
+| --- | --- | --- | --- |
+| `code` | number | 是 | 成功固定为 0；失败为[数字业务码](./errors.md) |
+| `msg` | string | 是 | 成功为 success；错误时为可读说明 |
+| `data` | `object` | 是 | 业务对象，字段如下 |
+| `data.catalogStatus` | `"missing" \| "fresh" \| "stale"` | 是 | 目录有效性  |
+| `data.tools` | `McpToolDescriptor[]` | 是 | 缓存工具 [McpToolDescriptor](./schemas.md#mcptooldescriptor) |
+
+data / 行为说明：`200 OK`，返回 `{ catalogStatus: "missing" | "fresh" | "stale", tools: McpToolDescriptor[] }`，不触发远端发现。
+
+## Transport 与版本校验
+
+管理 API 内部仍使用 `McpTransportConfig`：`stdio` 包含 `command`、`args`、`environmentKeys`；`streamable-http` 包含 HTTPS 或回环 HTTP `url`、`headerKeys`。创建不接收凭据，凭据通过更新接口的 `credentials` 写入同一个 `mcp.json`。
+
+管理 API 在共享 Run 准入内原子替换 mcp.json，成功后发布新的内存配置；文件提交失败时保留原配置，不存在 updating/deleting 的持久化恢复阶段。手工编辑文件需重启生效，运行中不监视或混用磁盘的新值；通过 API 修改配置立即生效。凭据更新仍不得与名称、Transport 或启用状态混合提交。
+
+version 是配置内容摘要的数值编码，credentialVersion 是凭据内容摘要的数值编码，均仅用于相等性比较，不再是递增计数；本次执行使用完整 configFingerprint 摘要，包含凭据变化，依赖中不包含凭据明文。createdAt/updatedAt 为当前进程状态，不跨重启保留。删除仍在共享准入内检查活动执行的 MCP 引用，存在引用时拒绝。准备至最终准入间配置变化返回 `MCP_VERSION_CONFLICT`；后续恢复按当前配置重新装配，不因旧 Run 指纹不同而拒绝整个 Run，原审批的版本与目标约束以及未知副作用不可重放规则继续生效。
+
+管理错误使用稳定错误码：`MCP_CONFIG_INVALID`（400）、`MCP_SERVER_NOT_FOUND`/`MCP_TOOL_NOT_FOUND`（404）、`MCP_SERVER_CONFLICT`、`MCP_SERVER_IN_USE`、`MCP_VERSION_CONFLICT`（409）、`MCP_CREDENTIALS_UNAVAILABLE`（500）、`MCP_CONNECTION_FAILED`、`MCP_INITIALIZE_FAILED`、`MCP_DISCOVERY_FAILED`、`MCP_CATALOG_LIMIT_EXCEEDED`、`MCP_PROTOCOL_ERROR`、`MCP_SERVER_UNAVAILABLE`（502）和 `MCP_TIMEOUT`（504）。
+
+## HTTP 数字错误码对照
+
+文中的大写标识用于描述内部语义，HTTP 外层 `code` 返回下列数字。通用请求错误、未知异常及全部固定编号见[完整字典](./errors.md)。查询到的任务、工具或扩展对象自身的失败原因仍保留字符串。
+
+| code | HTTP | 内部标识 | 含义 |
+| --- | --- | --- | --- |
+| 50002 | 400 | `INVALID_ARGUMENTS` | 请求参数不合法 |
+| 50101 | 401 | `GATEWAY_AUTH_REQUIRED` | 缺少 Gateway Token |
+| 50102 | 401 | `GATEWAY_AUTH_INVALID` | Gateway Token 无效 |
+| 50201 | 503 | `GATEWAY_NOT_READY` | Gateway 尚未就绪或正在排空 |
+| 50901 | 404 | `MCP_SERVER_NOT_FOUND` | MCP Server 不存在 |
+| 50902 | 409 | `MCP_SERVER_CONFLICT` | MCP Server 标识冲突 |
+| 50903 | 409 | `MCP_SERVER_IN_USE` | MCP Server 被活动任务引用 |
+| 50906 | 400 | `MCP_CONFIG_INVALID` | MCP 配置不合法 |
+| 50907 | 409 | `MCP_VERSION_CONFLICT` | MCP 配置或目录版本冲突 |
+| 50909 | 500 | `MCP_CREDENTIALS_UNAVAILABLE` | MCP 凭据不可读写 |
+| 50910 | 502 | `MCP_CONNECTION_FAILED` | MCP 连接失败 |
+| 50911 | 502 | `MCP_INITIALIZE_FAILED` | MCP 初始化失败 |
+| 50912 | 502 | `MCP_DISCOVERY_FAILED` | MCP 工具发现失败 |
+| 50913 | 502 | `MCP_CATALOG_LIMIT_EXCEEDED` | MCP Catalog 超过限制 |
+| 50916 | 404 | `MCP_TOOL_NOT_FOUND` | MCP Tool 不存在 |
+| 50918 | 502 | `MCP_SERVER_UNAVAILABLE` | MCP Server 不可用 |
+| 50919 | 502 | `MCP_PROTOCOL_ERROR` | MCP 协议响应不合法 |
+| 50920 | 504 | `MCP_TIMEOUT` | MCP 请求超时 |

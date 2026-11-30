@@ -1,0 +1,46 @@
+{
+  "name": "@keiko-example/keiko-extension-task-board",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "files": [
+    "backend.js",
+    "state.js",
+    "client.js",
+    "view.js",
+    "styles.css"
+  ],
+  "description": "本地任务看板示例",
+  "exports": {
+    ".": "./backend.js",
+    "./client": "./client.js"
+  },
+  "engines": {
+    "keiko": ">=0.2.0-alpha.8 <0.3.0"
+  },
+  "devDependencies": {
+    "@keiko/extension-api": "1.0.0-alpha.1"
+  },
+  "keiko": {
+    "manifestVersion": 1,
+    "api": "^1.0.0-alpha.1",
+    "activationEvents": { "host": [], "client": ["onView:sidebar.right.tab"] },
+    "permissions": [],
+    "contributes": {
+      "commands": [
+        {
+          "id": "list",
+          "title": "读取任务"
+        },
+        {
+          "id": "create",
+          "title": "创建任务"
+        },
+        {
+          "id": "update",
+          "title": "变更状态"
+        }
+      ]
+    }
+  }
+}

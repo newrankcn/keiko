@@ -1,0 +1,88 @@
+import type { RunAccessPolicy, RunCancelReason, RunExecutionConfig, RunExecutionSnapshot, RunHandle } from '../domain/session.js'
+import type { SkillResourceDescription } from '../domain/skill.js'
+import type { ModelRequestFinishedEventData } from '../domain/event.js'
+import type { RunAccessControl } from './access-policy.js'
+
+/** 创建并启动一次 Run 所需的稳定输入。 */
+export interface StartRunInput {
+  sessionId: string
+  /** 仅可信宿主传入的已认领队列记录；HTTP 创建 Run 不接受此字段。 */
+  inputRef?: string
+  input: string
+  /** 已上传到同一会话的有序图片 ID；与文本共同参与幂等判断。 */
+  attachmentIds?: readonly string[]
+  /** 用户提交的有序引用快照，与正文共同参与幂等判断。 */
+  references?: readonly import('../domain/content-reference.js').ContentReference[]
+  /** 当前 Gateway 进程内、Session 维度的创建幂等键；成功记录最多保留 1 小时及 1000 条。 */
+  idempotencyKey: string
+  /** 由可信宿主提供；HTTP 客户端不得直接传入。 */
+  execution: RunExecutionSnapshot
+}
+
+/** 用户显式重开最后一个本地 Run；编辑替换输入，继续保留原始输入。 */
+export type ReopenRunInput =
+  | { kind: 'edit'; input: string; attachmentIds?: readonly string[]; references?: readonly import('../domain/content-reference.js').ContentReference[]; idempotencyKey: string }
+  | { kind: 'continue'; idempotencyKey: string }
+
+/** 工具策略与执行器共享的单次 Run 上下文。 */
+export interface RunContext {
+  runId: string
+  sessionId: string
+  config: RunExecutionConfig
+  /** 单次授权捕获的权限；进入执行边界后固定，不能由模型或客户端指定。 */
+  accessPolicy?: RunAccessPolicy
+  /** 同会话工具和 Code Mode 子调用共享；实际执行只读取内存权限，不逐次查询会话偏好。 */
+  accessControl?: RunAccessControl
+  /** 与 accessPolicy 同时捕获，分发前用于拒绝过时授权。 */
+  accessPolicyRevision?: number
+  signal: AbortSignal
+  /** 宿主为本次工具调用计算的绝对截止时间；重判权限时沿用，审批结束重新分发时重新计算。 */
+  toolDeadline?: string
+  /** 仅宿主从 Pi 可信事件注入，用于子调用审计；不能由工具参数指定。 */
+  parentToolCallId?: string
+  /** 本次执行配置解析出的受信 Skill 资源，仅用于运行期授权与读取。 */
+  skillResources?: readonly SkillResourceDescription[]
+  /** 判断任意已发布 Skill Bundle 路径，用于不依赖当前 Run 的写保护。 */
+  skillBundlePathGuard?: (target: string) => boolean
+}
+
+/** 宿主失败诊断；run.failed 仅在终态提交后报告，run.error 表示失败收口本身异常，不是 SSE 事件。 */
+export interface RunFailureDiagnostic {
+  type: 'run.failed' | 'run.error'
+  runId: string
+  sessionId: string
+  /** 存储不可读时可能无法取得配置；不得为诊断补造模型或 Agent。 */
+  agentId?: string
+  modelId?: string
+  modelTurns?: number
+  errorReason: string
+  /** 已脱敏的错误详情；不得包含模型凭据或完整请求上下文。 */
+  errorDetails?: string
+}
+
+/** 模型请求结束后的脱敏耗时诊断；仅含标识、耗时、用量和结束原因，不记录生成内容。 */
+export interface ModelRequestDiagnostic extends ModelRequestFinishedEventData {
+  type: 'model.request_finished'
+  runId: string
+  sessionId: string
+  agentId: string
+  modelId: string
+}
+
+/** Gateway 控制 Task 生命周期的端口；具体推理和工具循环由 Pi SDK 实现。 */
+export interface TaskRuntime {
+  /** 原子创建 Run 并在后台启动 Pi AgentSession；同键并发共享创建结果，幂等记录不跨进程保留。 */
+  start(input: StartRunInput): Promise<RunHandle>
+  /** 仅用户显式操作可重开最后一个 Run；旧执行器未退出时拒绝，重试按操作键幂等。 */
+  reopen(runId: string, input: ReopenRunInput): Promise<RunHandle>
+  /** 从安全检查点接管 Run，并按当前 Agent 访问模式重判尚未执行的操作。 */
+  resume(runId: string): Promise<RunHandle>
+  /** 等待当前执行段及在途工具物理收口；无活跃执行器时立即返回，不改变 Run 状态。 */
+  waitForExecution(runId: string): Promise<void>
+  /** 持久化取消原因并中止 Pi AgentSession；不保证物理执行已退出。 */
+  cancel(runId: string, reason?: RunCancelReason): Promise<RunHandle>
+  /** 认领并投递到当前执行段的安全边界，不中止模型或工具。 */
+  steer(runId: string, inputRef: string, revision: number): Promise<void>
+  /** 停止接收执行并等待所有活跃会话退出。 */
+  stop(): Promise<void>
+}

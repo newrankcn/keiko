@@ -1,0 +1,38 @@
+{
+  "name": "@keiko-example/keiko-extension-project-tree",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "按 Agent 分组的项目树、项目动作与受管模型工具",
+  "files": [
+    "host.js",
+    "client.js"
+  ],
+  "exports": {
+    ".": {
+      "node": "./host.js"
+    },
+    "./client": {
+      "browser": "./client.js"
+    }
+  },
+  "engines": {
+    "keiko": ">=0.2.6-alpha <0.3.0"
+  },
+  "keiko": {
+    "manifestVersion": 1,
+    "api": "^1.0.0-alpha.1",
+    "activationEvents": { "host": [] },
+    "permissions": [
+      "projects.read"
+    ],
+    "contributes": {
+      "tools": [{
+        "id": "count_projects",
+        "description": "统计在 Keiko 中保存的项目数量",
+        "effect": "read",
+        "parameters": { "type": "object", "additionalProperties": false }
+      }]
+    }
+  }
+}

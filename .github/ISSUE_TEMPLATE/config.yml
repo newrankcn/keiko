@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Discussions / 问答与交流
+    url: https://github.com/newrankcn/keiko/discussions
+    about: Ask questions, share ideas, or discuss usage / 提问、交流使用经验或讨论设计想法
+  - name: Documentation / 文档导航
+    url: https://github.com/newrankcn/keiko/blob/main/docs/README.md
+    about: Browse architecture specs, HTTP APIs, configuration, and extension guides / 查阅架构设计、接口、配置与扩展开发文档
+  - name: Security Vulnerability / 安全漏洞上报
+    url: https://github.com/newrankcn/keiko/blob/main/SECURITY.md
+    about: Do not disclose security vulnerabilities in public issues / 请勿在公开 Issue 中披露安全漏洞

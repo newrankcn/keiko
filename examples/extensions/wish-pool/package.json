@@ -1,0 +1,40 @@
+{
+  "name": "@keiko-example/keiko-extension-wish-pool",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "files": [
+    "backend.js",
+    "state.js",
+    "client.js"
+  ],
+  "description": "本地许愿池示例",
+  "exports": {
+    ".": "./backend.js",
+    "./client": "./client.js"
+  },
+  "engines": {
+    "keiko": ">=0.2.0-alpha.8 <0.3.0"
+  },
+  "devDependencies": {
+    "@keiko/extension-api": "1.0.0-alpha.1"
+  },
+  "keiko": {
+    "manifestVersion": 1,
+    "api": "^1.0.0-alpha.1",
+    "activationEvents": { "host": [], "client": ["onView:settings.section"] },
+    "permissions": [],
+    "contributes": {
+      "commands": [
+        {
+          "id": "list",
+          "title": "读取愿望"
+        },
+        {
+          "id": "create",
+          "title": "添加愿望"
+        }
+      ]
+    }
+  }
+}

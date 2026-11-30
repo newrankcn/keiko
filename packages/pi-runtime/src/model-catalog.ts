@@ -1,0 +1,338 @@
+import { THINKING_LEVELS, type ThinkingLevel, type ThinkingMode } from '@keiko/protocol'
+import { findPiThinkingModel } from './model-thinking.js'
+import { DEFAULT_USER_AGENT } from '@keiko/protocol/http'
+import crypto from 'node:crypto'
+import path from 'node:path'
+import {
+  clampThinkingLevel,
+  hasApi,
+  type Api,
+  type AssistantMessageEventStream,
+  type Model,
+  type SimpleStreamOptions,
+  type TranscriptContext,
+} from '@earendil-works/pi-ai'
+import { streamSimple as googleStreamSimple } from '@earendil-works/pi-ai/api/google-generative-ai'
+import { usesGoogleThinkingLevel } from '@earendil-works/pi-ai/api/google-shared'
+import { ModelRuntime } from '@earendil-works/pi-coding-agent'
+
+/** Keiko 模型配置投影到 Pi ModelRuntime 所需的稳定模型声明。 */
+export interface PiModelDefinition {
+  /** Agent 使用的复合模型 ID，Provider 模型格式为 `providerId/modelId`。 */
+  modelId: string
+  /** Provider 内部实际发送给远端的模型 ID。 */
+  providerModelId: string
+  name: string
+  reasoning: boolean
+  thinkingLevels?: ThinkingLevel[]
+  /** Claude 原生思考协议模式。 */
+  thinkingMode?: ThinkingMode
+  defaultThinkingLevel?: ThinkingLevel
+  input: ('text' | 'image')[]
+  /** 显式上下文上限；省略时不施加本地限制，也不触发自动压缩。 */
+  contextWindow?: number
+  maxTokens: number
+}
+
+/** 单个已启用 Provider 的 Pi 注册快照；凭据只在内存中短暂存在。 */
+export interface PiProviderDefinition {
+  id: string
+  name: string
+  api: Api
+  baseUrl: string
+  apiKey?: string
+  models: PiModelDefinition[]
+}
+
+/** 一次 Run 解析得到的 Pi Runtime 与模型快照。 */
+export interface PiModelSelection {
+  runtime: ModelRuntime
+  model: Model<Api>
+  modelId: string
+  modelConfigFingerprint: string
+}
+
+/** TaskRuntime 使用的模型目录边界，返回同一快照中的 Pi Runtime 与 Model。 */
+export interface PiModelResolver {
+  hasModel(modelId: string): boolean
+  /** 返回显式上下文上限；未设置上限或模型不存在时返回 undefined。 */
+  getContextWindow(modelId: string): number | undefined
+  /** 固化新 Run 的默认思考等级；不支持时关闭。 */
+  getDefaultThinkingLevel?(modelId: string): ThinkingLevel
+  /** 返回不含凭据的模型运行配置指纹；模型不存在时返回 undefined。 */
+  getModelConfigFingerprint(modelId: string): string | undefined
+  resolve(modelId: string): Promise<PiModelSelection>
+}
+
+/** 从 Keiko 非敏感配置和独立凭据快照创建原生 Pi ModelRuntime。 */
+export class PiModelCatalog implements PiModelResolver {
+  constructor(
+    private readonly agentDir: string,
+    private readonly loadProviders: () => readonly PiProviderDefinition[],
+  ) {}
+
+  hasModel(modelId: string): boolean {
+    return Boolean(this.findModel(modelId))
+  }
+
+  getContextWindow(modelId: string): number | undefined {
+    return this.findModel(modelId)?.model.contextWindow
+  }
+
+  getModelConfigFingerprint(modelId: string): string | undefined {
+    const found = this.findModel(modelId)
+    return found ? fingerprintProviderModel(found.provider, found.model) : undefined
+  }
+
+  getDefaultThinkingLevel(modelId: string): ThinkingLevel {
+    const model = this.findModel(modelId)?.model
+    if (!model?.reasoning) return 'off'
+    const levels = model.thinkingLevels ?? THINKING_LEVELS.slice(0, 5)
+    return model.defaultThinkingLevel ?? (levels.includes('medium') ? 'medium' : levels[0] ?? 'off')
+  }
+
+  async resolve(modelId: string): Promise<PiModelSelection> {
+    const providers = this.loadProviders()
+    const found = findModel(providers, modelId)
+    if (!found) throw modelNotFound(modelId)
+
+    const runtime = await ModelRuntime.create({
+      authPath: path.join(this.agentDir, 'auth.json'),
+      modelsPath: null,
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+    })
+    for (const provider of providers) {
+      runtime.registerProvider(provider.id, {
+        name: provider.name,
+        api: provider.api,
+        baseUrl: provider.baseUrl,
+        headers: { 'User-Agent': DEFAULT_USER_AGENT },
+        apiKey: provider.apiKey ?? 'keiko-provider-without-api-key',
+        // Anthropic 和 Gemini SDK 使用原生 API Key 鉴权，不额外注入 Bearer 头。
+        authHeader: (provider.api === 'openai-responses' || provider.api === 'openai-completions') && Boolean(provider.apiKey),
+        ...(provider.api === 'google-generative-ai' ? { streamSimple: streamGoogleSimple } : {}),
+        models: provider.models.map((model) => ({
+          id: model.providerModelId,
+          name: model.name,
+          reasoning: model.reasoning,
+          thinkingLevelMap: createThinkingLevelMap(
+            model.thinkingLevels,
+            findPiThinkingModel(provider.api, model.providerModelId, provider.baseUrl)?.thinkingLevelMap,
+            provider.api,
+          ),
+          input: [...model.input],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          // Pi 的原生请求预算以 0 表示不按上下文窗口裁减；对外仍保留省略语义。
+          contextWindow: model.contextWindow ?? 0,
+          maxTokens: model.maxTokens,
+          // 自定义 Chat Completions 端点统一使用 system，避免被误判为支持 developer。
+          compat: provider.api === 'openai-completions'
+            ? { supportsDeveloperRole: false }
+            : provider.api === 'anthropic-messages' && model.thinkingMode
+              ? { forceAdaptiveThinking: model.thinkingMode === 'adaptive' }
+              : undefined,
+        })),
+      })
+    }
+    const model = runtime.getModel(found.provider.id, found.model.providerModelId)
+    if (!model) throw modelNotFound(modelId)
+    return {
+      runtime,
+      model,
+      modelId,
+      modelConfigFingerprint: fingerprintProviderModel(found.provider, found.model),
+    }
+  }
+
+  private findModel(modelId: string) {
+    return findModel(this.loadProviders(), modelId)
+  }
+}
+
+/** 允许宿主注入自定义 Pi 流实现的模型声明，主要用于离线模型与测试。 */
+export interface CustomPiModelDefinition extends PiModelDefinition {
+  /** 接收 Pi 规范化后的消息上下文；系统提示与工具声明均从 system 消息读取。 */
+  streamSimple(
+    model: Model<Api>,
+    context: TranscriptContext,
+    options?: SimpleStreamOptions,
+  ): AssistantMessageEventStream
+}
+
+/** 注册遵守 Pi 流协议的宿主模型，主要用于离线模型和确定性测试。 */
+export class CustomPiModelCatalog implements PiModelResolver {
+  private readonly definitions = new Map<string, CustomPiModelDefinition>()
+
+  constructor(private readonly agentDir: string, definitions: readonly CustomPiModelDefinition[]) {
+    for (const definition of definitions) this.definitions.set(definition.modelId, definition)
+  }
+
+  hasModel(modelId: string): boolean {
+    return this.definitions.has(modelId)
+  }
+
+  getContextWindow(modelId: string): number | undefined {
+    return this.definitions.get(modelId)?.contextWindow
+  }
+
+  getModelConfigFingerprint(modelId: string): string | undefined {
+    const definition = this.definitions.get(modelId)
+    return definition ? fingerprintCustomModel(definition) : undefined
+  }
+
+  getDefaultThinkingLevel(modelId: string): ThinkingLevel {
+    const model = this.definitions.get(modelId)
+    if (!model?.reasoning) return 'off'
+    const levels = model.thinkingLevels ?? THINKING_LEVELS.slice(0, 5)
+    return model.defaultThinkingLevel ?? (levels.includes('medium') ? 'medium' : levels[0] ?? 'off')
+  }
+
+  async resolve(modelId: string): Promise<PiModelSelection> {
+    const definition = this.definitions.get(modelId)
+    if (!definition) throw modelNotFound(modelId)
+    const runtime = await ModelRuntime.create({
+      authPath: path.join(this.agentDir, 'auth.json'),
+      modelsPath: null,
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+    })
+    runtime.registerProvider(`keiko-custom-${modelId}`, {
+      api: 'keiko-custom',
+      baseUrl: 'http://keiko.invalid',
+      apiKey: 'keiko-custom-provider',
+      streamSimple: definition.streamSimple,
+      models: [{
+        id: definition.providerModelId,
+        name: definition.name,
+        reasoning: definition.reasoning,
+        thinkingLevelMap: createThinkingLevelMap(definition.thinkingLevels),
+        input: [...definition.input],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        // 与普通 Provider 一致，未声明窗口时关闭 Pi 的上下文预算裁减。
+        contextWindow: definition.contextWindow ?? 0,
+        maxTokens: definition.maxTokens,
+      }],
+    })
+    const model = runtime.getModel(`keiko-custom-${modelId}`, definition.providerModelId)
+    if (!model) throw modelNotFound(modelId)
+    return {
+      runtime,
+      model,
+      modelId,
+      modelConfigFingerprint: fingerprintCustomModel(definition),
+    }
+  }
+}
+
+/** 普通等级保留 Pi 的协议映射，只声明扩展等级与明确不支持的等级。 */
+function createThinkingLevelMap(
+  levels?: readonly ThinkingLevel[],
+  native?: Model<Api>['thinkingLevelMap'],
+  api?: Api,
+): Model<Api>['thinkingLevelMap'] {
+  if (!levels) return native
+  const enabled = levels.length ? levels : ['off']
+  return Object.fromEntries(THINKING_LEVELS
+    .filter((level) => !enabled.includes(level) || typeof native?.[level] === 'string' || level === 'xhigh' || level === 'max')
+    .map((level) => {
+      if (!enabled.includes(level)) return [level, null]
+      if (typeof native?.[level] === 'string') return [level, native[level]]
+      // Pi 原生 Google 适配仅校验 minimal/low/medium/high；扩展档位先占位映射为 high，离散模型再由 streamGoogleSimple 透传实际值。
+      if (api === 'google-generative-ai' && (level === 'xhigh' || level === 'max')) return [level, 'high']
+      return [level, level]
+    }))
+}
+
+/** 允许 Gemini 离散思考等级模型透传扩展档位（xhigh/max），避免被 Pi 内置固定枚举拦截。 */
+function streamGoogleSimple(
+  model: Model<Api>,
+  context: TranscriptContext,
+  options?: SimpleStreamOptions,
+): AssistantMessageEventStream {
+  if (!hasApi(model, 'google-generative-ai')) {
+    throw new Error(`Expected google-generative-ai model, received: ${model.api}`)
+  }
+  const requested = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined
+  if ((requested !== 'xhigh' && requested !== 'max') || !usesGoogleThinkingLevel(model)) {
+    return googleStreamSimple(model, context, options)
+  }
+  const wireLevel = requested.toUpperCase()
+  return googleStreamSimple(model, context, {
+    ...options,
+    onPayload: async (payload, currentModel) => {
+      const patched = patchGoogleThinkingLevel(payload, wireLevel)
+      const next = await options?.onPayload?.(patched, currentModel)
+      return next !== undefined ? next : patched
+    },
+  })
+}
+
+function patchGoogleThinkingLevel(payload: unknown, thinkingLevel: string): unknown {
+  if (!payload || typeof payload !== 'object') return payload
+  const params = payload as { config?: { thinkingConfig?: Record<string, unknown> } }
+  const thinkingConfig = params.config?.thinkingConfig
+  if (!thinkingConfig || typeof thinkingConfig !== 'object' || !('thinkingLevel' in thinkingConfig)) return payload
+  return {
+    ...params,
+    config: {
+      ...params.config,
+      thinkingConfig: { ...thinkingConfig, thinkingLevel },
+    },
+  }
+}
+
+function findModel(providers: readonly PiProviderDefinition[], modelId: string) {
+  const separator = modelId.indexOf('/')
+  if (separator <= 0 || separator === modelId.length - 1) return undefined
+  const providerId = modelId.slice(0, separator)
+  const provider = providers.find((candidate) => candidate.id === providerId)
+  if (!provider) return undefined
+  const model = provider.models.find((candidate) => candidate.modelId === modelId)
+  return model ? { provider, model } : undefined
+}
+
+function modelNotFound(modelId: string): Error {
+  return Object.assign(new Error(`Model is not configured: ${modelId}`), {
+    code: 'MODEL_NOT_FOUND',
+  })
+}
+
+function fingerprintProviderModel(
+  provider: PiProviderDefinition,
+  model: PiModelDefinition,
+): string {
+  return fingerprint({
+    kind: 'provider',
+    providerId: provider.id,
+    api: provider.api,
+    baseUrl: provider.baseUrl,
+    modelId: model.modelId,
+    providerModelId: model.providerModelId,
+    reasoning: model.reasoning,
+    ...(model.thinkingLevels !== undefined || model.defaultThinkingLevel !== undefined || model.thinkingMode !== undefined
+      ? { thinkingLevels: model.thinkingLevels, defaultThinkingLevel: model.defaultThinkingLevel, thinkingMode: model.thinkingMode } : {}),
+    input: model.input,
+    contextWindow: model.contextWindow,
+    maxTokens: model.maxTokens,
+  })
+}
+
+function fingerprintCustomModel(model: CustomPiModelDefinition): string {
+  return fingerprint({
+    kind: 'custom',
+    modelId: model.modelId,
+    providerModelId: model.providerModelId,
+    reasoning: model.reasoning,
+    ...(model.thinkingLevels !== undefined || model.defaultThinkingLevel !== undefined || model.thinkingMode !== undefined
+      ? { thinkingLevels: model.thinkingLevels, defaultThinkingLevel: model.defaultThinkingLevel, thinkingMode: model.thinkingMode } : {}),
+    input: model.input,
+    contextWindow: model.contextWindow,
+    maxTokens: model.maxTokens,
+  })
+}
+
+function fingerprint(value: unknown): string {
+  const digest = crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex')
+  return `sha256:${digest}`
+}

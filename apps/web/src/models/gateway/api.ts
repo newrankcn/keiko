@@ -1,0 +1,721 @@
+import { GatewayConnectionError, KeikoGatewayClient } from '@keiko/gateway-client'
+import { GATEWAY_ERROR_CODES, normalizeGatewayBasePath } from '@keiko/protocol/gateway'
+import type {
+  AccessMode,
+  Approval,
+  ApprovalDecision,
+  Project,
+  CreateProjectInput,
+  UpdateProjectInput,
+  Run,
+  RunEvent,
+  RunHandle,
+  Session,
+  SessionKey,
+  VaultApprovalInput,
+  VaultPasswordChangeInput,
+  VaultView,
+} from '@keiko/protocol/domain'
+import type {
+  AgentListResponse,
+  AgentLocalSkillListResponse,
+  AgentSummary,
+  CreateSessionOptions,
+  GatewayStatusResponse,
+  GitStatus,
+  GlobalSkillListResponse,
+  SessionListItem,
+  SessionMessageView,
+  SessionRouteResponse,
+  SkillDetailResponse,
+  SkillInstallCommitInput,
+  SkillInstallCommitResponse,
+  SkillInstallStageResponse,
+  SkillInstallTarget,
+  SkillListResponse,
+  SkillSource,
+  ConversationPageInput,
+  ConversationSnapshot,
+} from '@keiko/protocol/gateway'
+import type {
+  AgentConfigurationView,
+  AgentInstructionsDocument,
+  UpdateAgentInstructionsInput,
+  AgentDeletionPreview, DeleteAgentInput, DeleteAgentResponse, JobSummary, JobListInput,
+  CreateAgentInput,
+  UpdateAgentConfigurationInput,
+  SystemSettings,
+  UpdateSystemSettingsInput,
+  KeikoUpdateCheckResult,
+  KeikoUpdateStatus,
+  ApplyKeikoUpdateInput,
+  BackupStatusResponse,
+  BackupUploadInitResponse,
+  BackupRestoreInspectInput,
+  BackupRestoreInspection,
+  BackupRestoreApplyInput,
+  ListSystemDirectoriesInput,
+  SystemDirectoryList,
+  ListDirectoryInput,
+  DirectoryListing,
+  FileSearchInput,
+  FileSearchResult,
+  ReadFileInput,
+  FileDocument,
+  FileWriteInput,
+  FileWriteResult,
+  CreateDirectoryInput,
+  FileEntry,
+  RenameFileEntryInput,
+  RenameFileEntryResult,
+  DeleteFileEntryInput,
+  DeleteFileEntryResult,
+  ChannelAccountSummary,
+  WecomChannelConfiguration,
+  UpdateWecomChannelConfigurationInput,
+  UpdateWecomChannelCredentialInput,
+  UpdateWecomChannelCredentialResult,
+  CreateModelConfigInput,
+  CreateModelProviderInput,
+  DiscoveredModel,
+  ModelConfigView,
+  ModelProviderView,
+  UpdateModelConfigInput,
+  UpdateModelProviderInput,
+  CreateMcpServerInput,
+  McpServerView,
+  UpdateMcpServerInput,
+  MemoryRecallAudit, RecallGetInput, MemoryFragment, HistorySearchInput, HistoryGetInput, HistorySearchResult, HistoryFragment, RecallSearchInput, RecallSearchResult, MemoryExplainInput, MemoryExplanation, CreateCurationInput, ApplyCurationInput, CurationJobSummary,
+  MemoryInfo,
+  MemoryDocument,
+  MemoryDocumentSummary,
+  MemoryMutationResult,
+  WriteMemoryDocumentInput,
+} from '@keiko/protocol/gateway'
+import type { McpToolDescriptor } from '@keiko/protocol/domain'
+
+export interface DesktopGatewayRuntimeConfig {
+  baseUrl?: string
+  token?: string
+  /** Local 模式由原生 Desktop 宿主注入的幂等操作；Web UI 不直接执行系统服务命令。 */
+  ensureRunning?: () => void | Promise<void>
+  mode?: 'local' | 'remote'
+}
+
+const runtimeConfig = (globalThis as typeof globalThis & {
+  __KEIKO_GATEWAY__?: DesktopGatewayRuntimeConfig
+}).__KEIKO_GATEWAY__
+
+/** Gateway 页面注入的公开挂载路径；独立 Web 与开发页面默认使用根路径。 */
+export const webBasePath = normalizeGatewayBasePath(document.querySelector<HTMLMetaElement>('meta[name="keiko-base-path"]')?.content)
+/** 当前客户端使用的 Gateway 地址；同源部署沿用页面前缀，显式地址须包含远端前缀。 */
+export const gatewayBaseUrl = (runtimeConfig?.baseUrl ?? import.meta.env.VITE_KEIKO_GATEWAY_URL ??
+  (webBasePath === '/' ? '' : webBasePath)).replace(/\/+$/, '')
+/** 凭据仍按连接地址隔离，认证前不根据缓存的实例 ID 向其他地址转交 Token。 */
+const gatewayAddress = new URL(gatewayBaseUrl || '/', window.location.href).href.replace(/\/$/, '')
+const tokenStorageKey = `keiko.gateway.token.v2:${gatewayAddress}`
+const logoutStorageKey = `keiko.gateway.logged-out.v2:${gatewayAddress}`
+let gatewayInstanceId: string | undefined
+let extensionDocumentUsed = false
+let bootstrapLoggedOut = typeof location !== 'undefined' && new URL(location.href).searchParams.get('keiko_logout') === '1'
+try {
+  bootstrapLoggedOut ||= globalThis.sessionStorage?.getItem(logoutStorageKey) === 'true'
+} catch { /* 存储禁用时只使用本页内存凭据。 */ }
+// 生产构建移除开发 Token 分支，公开页面资源中不嵌入服务凭据。
+const developmentToken = import.meta.env.DEV ? import.meta.env.VITE_KEIKO_GATEWAY_TOKEN : undefined
+let gatewayToken = bootstrapLoggedOut ? undefined : runtimeConfig?.token ?? developmentToken ?? readSessionToken()
+// 页面初始化即从地址栏移除一次性授权码；StrictMode 的重复挂载共用一次兑换。
+const desktopAuthorizationCode = takeDesktopAuthorizationCode()
+let desktopConnection: Promise<void> | undefined
+
+/** 首次扩展导入前须已认证并固定本页面的实例身份；其他页面可以连接同源的不同实例。 */
+export function markExtensionDocumentUsed(): void {
+  if (!gatewayInstanceId) throw new Error('EXTENSION_CLIENT_CONTEXT_REQUIRED：请先认证并确认 Gateway 实例身份')
+  extensionDocumentUsed = true
+}
+
+/** 仅返回本页面通过认证状态接口确认的实例 ID；连接前不读取其他页面的归属记录。 */
+export function getGatewayInstanceId(): string | undefined {
+  return gatewayInstanceId
+}
+
+/** 页面只属于一个持久实例；同地址切换到其他实例时清除凭据并重建整个文档。 */
+function bindGatewayInstance(instanceId: string): void {
+  if (typeof instanceId !== 'string' || !instanceId.trim()) throw new Error('Gateway 未返回有效的实例身份')
+  if (gatewayInstanceId && gatewayInstanceId !== instanceId) {
+    if (!clearGatewayToken()) window.location.reload()
+    throw new Error('EXTENSION_CLIENT_CONTEXT_REQUIRED：Gateway 实例已变化，正在重建连接页面')
+  }
+  gatewayInstanceId = instanceId
+}
+
+/** Web 共用的客户端；每次 HTTP/SSE 请求读取当前 Token，不将凭据写入 URL。 */
+export const gatewayClient = new KeikoGatewayClient({
+  baseUrl: gatewayBaseUrl,
+  credentialProvider: { getGatewayToken: () => gatewayToken },
+  clientId: 'web',
+})
+
+/** 恢复桌面发起的单次授权；只向当前页面对应的同源 Gateway 兑换，不转交给覆盖配置中的其他地址。 */
+export function restoreDesktopGatewayConnection(): Promise<void> {
+  return desktopConnection ??= (async () => {
+    if (!desktopAuthorizationCode) return
+    const target = new URL(gatewayAddress)
+    if (window.location.protocol !== 'http:' || target.origin !== window.location.origin ||
+        normalizeGatewayBasePath(target.pathname) !== webBasePath) {
+      throw new Error('桌面自动连接必须使用当前页面的本机 Gateway。')
+    }
+    const credential = await gatewayClient.redeemBrowserAuthorization({ code: desktopAuthorizationCode })
+    bindGatewayInstance(credential.instanceId)
+    await connectGateway(credential.token)
+  })()
+}
+
+/** 读取内存中的当前 Token；未注入或尚未连接时返回 undefined。 */
+export function getGatewayToken(): string | undefined {
+  return gatewayToken
+}
+
+/** 验证用户输入后启用 Token；失败不保存，成功仅保留在当前标签页会话中。 */
+export async function connectGateway(token: string): Promise<void> {
+  if (extensionDocumentUsed) { clearGatewayToken(); throw new Error('EXTENSION_CLIENT_CONTEXT_REQUIRED：正在重建连接页面') }
+  const normalizedToken = token.trim()
+  if (!normalizedToken) throw new Error('请输入 Gateway token')
+  const status = await new KeikoGatewayClient({
+    baseUrl: gatewayBaseUrl,
+    token: normalizedToken,
+    clientId: 'web',
+  }).status()
+  bindGatewayInstance(status.instanceId)
+  gatewayToken = normalizedToken
+  const connectedUrl = new URL(window.location.href)
+  connectedUrl.searchParams.delete('keiko_logout')
+  window.history.replaceState(window.history.state, '', connectedUrl)
+  try {
+    globalThis.sessionStorage?.setItem(tokenStorageKey, normalizedToken)
+    globalThis.sessionStorage?.removeItem(logoutStorageKey)
+  } catch {
+    // 浏览器禁用会话存储时仍允许连接，刷新后需重新输入。
+  }
+}
+
+/** 清除当前连接凭据；不会停止 Gateway 或取消服务端任务。 */
+export function clearGatewayToken(): boolean {
+  gatewayToken = undefined
+  try {
+    globalThis.sessionStorage?.removeItem(tokenStorageKey)
+    globalThis.sessionStorage?.setItem(logoutStorageKey, 'true')
+  } catch {
+    // 存储不可用时仍清除内存凭据。
+  }
+  if (extensionDocumentUsed) {
+    // 旧文档不能展示、验证或保存下一连接凭据；清理超时也不回退到原文档。
+    const disconnectedUrl = new URL(window.location.href)
+    disconnectedUrl.searchParams.set('keiko_logout', '1')
+    window.location.replace(disconnectedUrl.href)
+    return true
+  }
+  return false
+}
+
+/** 仅将稳定鉴权错误识别为需要重新输入 Token，网络故障不清除凭据。 */
+export function isGatewayAuthenticationError(error: unknown): boolean {
+  return error instanceof GatewayConnectionError && (
+    error.code === GATEWAY_ERROR_CODES.GATEWAY_AUTH_REQUIRED ||
+    error.code === GATEWAY_ERROR_CODES.GATEWAY_AUTH_INVALID
+  )
+}
+
+/** fragment 不发送给服务器；读取后立即移除，刷新、路由跳转或退出连接均不重用授权码。 */
+function takeDesktopAuthorizationCode(): string | undefined {
+  const address = new URL(window.location.href)
+  if (!address.hash.startsWith('#keiko_pair=')) return undefined
+  const code = address.hash.slice('#keiko_pair='.length)
+  address.hash = ''
+  window.history.replaceState(window.history.state, '', address)
+  return /^[A-Za-z0-9_-]{43}$/.test(code) ? code : undefined
+}
+
+function readSessionToken(): string | undefined {
+  try {
+    return globalThis.sessionStorage?.getItem(tokenStorageKey) || undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 在 Desktop 初始化连接前确保 Local Gateway 可用。
+ * Remote 模式不启动本地服务；未注入宿主能力时按普通 Web 客户端处理。
+ */
+export async function prepareGatewayConnection(
+  config: DesktopGatewayRuntimeConfig | undefined = runtimeConfig,
+): Promise<void> {
+  if (config?.mode === 'remote') return
+  await config?.ensureRunning?.()
+}
+
+/** 检查 Gateway 进程和就绪状态。 */
+export function checkHealth(): Promise<{ status: string; service: string; ready: boolean }> {
+  return gatewayClient.health()
+}
+
+/** 获取认证状态并核对本页面的持久实例归属；实例变化要求重建文档。 */
+export async function getGatewayStatus(signal?: AbortSignal): Promise<GatewayStatusResponse> {
+  const status = await gatewayClient.status(signal)
+  bindGatewayInstance(status.instanceId)
+  return status
+}
+
+/** 读取 Gateway 版本与持久化更新偏好，不访问发布源。 */
+export function getSystemSettings(signal?: AbortSignal): Promise<SystemSettings> {
+  return gatewayClient.getSystemSettings(signal)
+}
+
+/** 保存系统更新通道；失败不改变页面当前已确认的设置，携带 expectedRevision 时发送 If-Match。 */
+export function updateSystemSettings(
+  input: UpdateSystemSettingsInput,
+  signal?: AbortSignal,
+  expectedRevision?: string,
+): Promise<SystemSettings> {
+  return gatewayClient.updateSystemSettings(input, signal, expectedRevision)
+}
+
+/** 手动查询服务端已保存通道的最新版本。 */
+export function checkForUpdates(signal?: AbortSignal): Promise<KeikoUpdateCheckResult> {
+  return gatewayClient.checkForUpdates(signal)
+}
+
+/** 查询或恢复最近一次页面更新，不以网络断开推断更新失败。 */
+export function getUpdateStatus(signal?: AbortSignal): Promise<KeikoUpdateStatus> {
+  return gatewayClient.getUpdateStatus(signal)
+}
+
+/** 使用同一幂等键与目标快照重试响应未知的提交；服务端不接收任意命令参数。 */
+export function applyUpdate(idempotencyKey: string, input: ApplyKeikoUpdateInput, signal?: AbortSignal): Promise<KeikoUpdateStatus> {
+  return gatewayClient.applyUpdate(idempotencyKey, input, signal)
+}
+
+/** 从 Gateway 读取已授权目录的 Git 状态，切换目录时可取消请求。 */
+export function getGitStatus(agentId: string, path: string, signal?: AbortSignal, access?: import('@keiko/protocol/gateway').DirectoryAccessContext): Promise<GitStatus> {
+  return gatewayClient.getGitStatus(agentId, path, signal, access)
+}
+
+/** 查询可归组会话的项目。 */
+export function listProjects(agentId?: string): Promise<Project[]> {
+  return gatewayClient.listProjects(agentId)
+}
+
+/** 登记已有项目目录，项目归属在新建会话时指定。 */
+export function createProject(input: CreateProjectInput): Promise<Project> {
+  return gatewayClient.createProject(input)
+}
+
+/** 读取单个项目资料及最新 revision。 */
+export function getProject(projectId: string): Promise<Project> {
+  return gatewayClient.getProject(projectId)
+}
+
+/** 仅修改传入字段，服务端负责目录和引用约束；携带 expectedRevision 时发送 If-Match。 */
+export function updateProject(projectId: string, input: UpdateProjectInput, expectedRevision?: string): Promise<Project> {
+  return gatewayClient.updateProject(projectId, input, expectedRevision)
+}
+
+/** 删除项目资料及归属会话；会话仍在执行时由服务端拒绝。不删除本地文件夹。 */
+export function deleteProject(projectId: string, expectedRevision?: string): Promise<void> {
+  return gatewayClient.deleteProject(projectId, expectedRevision)
+}
+
+/** 从 Gateway 加载可选择的智能体及默认目标。 */
+export function listAgents(): Promise<AgentListResponse> {
+  return gatewayClient.listAgents()
+}
+
+/** 在线创建智能体，省略配置时继承应用默认值。 */
+export function createAgent(input: CreateAgentInput): Promise<AgentConfigurationView> {
+  return gatewayClient.createAgent(input)
+}
+
+/** 读取智能体的有效结构化配置，供编辑表单使用。 */
+export function getAgentConfiguration(agentId: string): Promise<AgentConfigurationView> {
+  return gatewayClient.getAgentConfiguration(agentId)
+}
+
+/** 仅更新表单中实际修改的字段，成功后供后续任务使用；携带 expectedRevision 时发送 If-Match。 */
+export function updateAgentConfiguration(
+  agentId: string,
+  input: UpdateAgentConfigurationInput,
+  expectedRevision?: string,
+): Promise<AgentConfigurationView> {
+  return gatewayClient.updateAgentConfiguration(agentId, input, expectedRevision)
+}
+
+/** 读取智能体默认工作约定的完整 Markdown 和版本。 */
+export function getAgentInstructions(agentId: string, signal?: AbortSignal): Promise<AgentInstructionsDocument> {
+  return gatewayClient.getAgentInstructions(agentId, signal)
+}
+
+/** 按读取版本保存默认工作约定，失败由编辑器保留草稿。 */
+export function updateAgentInstructions(agentId: string, input: UpdateAgentInstructionsInput): Promise<AgentInstructionsDocument> {
+  return gatewayClient.updateAgentInstructions(agentId, input)
+}
+
+/** 移除无引用的非默认智能体配置，保留其磁盘数据。 */
+export function deleteAgent(agentId: string, input: DeleteAgentInput): Promise<DeleteAgentResponse> {
+  return gatewayClient.deleteAgent(agentId, input)
+}
+export function getAgentDeletionPreview(agentId: string): Promise<AgentDeletionPreview> { return gatewayClient.getAgentDeletionPreview(agentId) }
+export function listJobs(input: JobListInput = {}) { return gatewayClient.listJobs(input) }
+export function getJob(id: string): Promise<JobSummary> { return gatewayClient.getJob(id) }
+export function retryJob(id: string): Promise<JobSummary> { return gatewayClient.retryJob(id) }
+export function findAgentDeletion(agentId: string, key: string): Promise<JobSummary | null> { return gatewayClient.findAgentDeletion(agentId, key) }
+
+/** 查询当前目录的技能预览；省略目录沿用 Agent 默认值，null 表示不使用目录。 */
+export function listAgentSkills(agentId: string, directory?: string | null, signal?: AbortSignal, access?: import('@keiko/protocol/gateway').DirectoryAccessContext): Promise<SkillListResponse> {
+  return gatewayClient.listAgentSkills(agentId, directory, signal, access)
+}
+
+/** 查询全局技能管理列表（~/.agents/skills 与只读 builtin）。 */
+export function listGlobalSkills(signal?: AbortSignal): Promise<GlobalSkillListResponse> {
+  return gatewayClient.listGlobalSkills(signal)
+}
+
+/** 查询指定 Agent 的本地专属技能列表。 */
+export function listAgentLocalSkills(agentId: string, signal?: AbortSignal): Promise<AgentLocalSkillListResponse> {
+  return gatewayClient.listAgentLocalSkills(agentId, signal)
+}
+
+/** 获取单个技能详情、文件清单与 SKILL.md 正文。 */
+export function getSkillDetail(
+  target: SkillInstallTarget,
+  name: string,
+  options?: { source?: Extract<SkillSource, 'agent' | 'user' | 'builtin'>; signal?: AbortSignal },
+): Promise<SkillDetailResponse> {
+  return gatewayClient.getSkillDetail(target, name, options)
+}
+
+/** 卸载指定目标下的可写技能。 */
+export function removeSkill(target: SkillInstallTarget, name: string, signal?: AbortSignal): Promise<void> {
+  return gatewayClient.removeSkill(target, name, signal)
+}
+
+/** 上传本地技能归档或 SKILL.md 并进入预检（大文件自动分片）。 */
+export function stageSkillFile(
+  file: Blob & { name?: string },
+  options?: { fileName?: string; onProgress?: (loaded: number, total: number) => void; signal?: AbortSignal },
+): Promise<SkillInstallStageResponse> {
+  return gatewayClient.stageSkillFile(file, options)
+}
+
+/** 从公网 HTTP(S) 地址拉取技能来源并预检。 */
+export function stageSkillFromHttp(url: string, signal?: AbortSignal): Promise<SkillInstallStageResponse> {
+  return gatewayClient.stageSkillFromHttp(url, signal)
+}
+
+/** 提交确认安装（按 copy 模式原子落盘）。 */
+export function commitSkillInstall(input: SkillInstallCommitInput, signal?: AbortSignal): Promise<SkillInstallCommitResponse> {
+  return gatewayClient.commitSkillInstall(input, signal)
+}
+
+/** 放弃待确认预检并清理暂存目录。 */
+export function discardSkillStage(stageId: string): Promise<void> {
+  return gatewayClient.discardSkillStage(stageId)
+}
+
+/** 以下操作只管理当前 Agent 的记忆文件，不提供通用文件编辑。 */
+export function getMemoryInfo(agentId: string, signal?: AbortSignal): Promise<MemoryInfo> {
+  return gatewayClient.getMemoryInfo(agentId, signal)
+}
+
+/** 获取合法记忆文件摘要。 */
+export function listMemoryDocuments(agentId: string, signal?: AbortSignal): Promise<MemoryDocumentSummary[]> {
+  return gatewayClient.listMemoryDocuments(agentId, signal)
+}
+
+/** 读取源文件全文，编辑时保留服务端 revision。 */
+export function getMemoryDocument(agentId: string, path: string, signal?: AbortSignal): Promise<MemoryDocument> {
+  return gatewayClient.getMemoryDocument(agentId, path, signal)
+}
+
+/** 完整保存文件；版本冲突交由用户重新加载。 */
+export function writeMemoryDocument(agentId: string, input: WriteMemoryDocumentInput): Promise<MemoryMutationResult> {
+  return gatewayClient.writeMemoryDocument(agentId, input)
+}
+
+/** 按 revision 删除文件，不隐式清理其他文件中的副本。 */
+export function deleteMemoryDocument(agentId: string, path: string, revision: string): Promise<MemoryMutationResult> {
+  return gatewayClient.deleteMemoryDocument(agentId, path, revision)
+}
+
+/** 召回与维护请求均可随视图销毁取消；结果不会跨 Agent 回填。 */
+export const getMemoryRecallAudit = (agentId: string, runId: string, signal?: AbortSignal): Promise<MemoryRecallAudit> => gatewayClient.getMemoryRecallAudit(agentId, runId, signal)
+export const getMemoryFragment = (agentId: string, input: RecallGetInput, signal?: AbortSignal): Promise<MemoryFragment | HistoryFragment> => gatewayClient.getMemoryFragment(agentId, input, signal)
+export const searchMemory = (agentId: string, input: RecallSearchInput, signal?: AbortSignal): Promise<RecallSearchResult> => gatewayClient.searchMemory(agentId, input, signal)
+export const searchMemoryHistory = (agentId: string, input: HistorySearchInput, signal?: AbortSignal): Promise<HistorySearchResult> => gatewayClient.searchMemoryHistory(agentId, input, signal)
+export const getMemoryHistory = (agentId: string, input: HistoryGetInput, signal?: AbortSignal): Promise<HistoryFragment> => gatewayClient.getMemoryHistory(agentId, input, signal)
+export const explainMemory = (agentId: string, input: MemoryExplainInput, signal?: AbortSignal): Promise<MemoryExplanation> => gatewayClient.explainMemory(agentId, input, signal)
+export const createMemoryCuration = (agentId: string, input: CreateCurationInput, signal?: AbortSignal): Promise<CurationJobSummary> => gatewayClient.createMemoryCuration(agentId, input, signal)
+export const listMemoryCurations = (agentId: string, signal?: AbortSignal) => gatewayClient.listMemoryCurations(agentId, signal)
+export const previewMemoryCuration = (agentId: string, jobId: string, signal?: AbortSignal) => gatewayClient.previewMemoryCuration(agentId, jobId, signal)
+export const applyMemoryCuration = (agentId: string, jobId: string, input: ApplyCurationInput, signal?: AbortSignal) => gatewayClient.applyMemoryCuration(agentId, jobId, input, signal)
+export const updateMemoryCuration = (agentId: string, jobId: string, action: 'cancel' | 'discard', expectedRevision: string, signal?: AbortSignal) => gatewayClient.updateMemoryCuration(agentId, jobId, action, expectedRevision, signal)
+export const rebaselineMemoryCurations = (agentId: string, signal?: AbortSignal) => gatewayClient.rebaselineMemoryCurations(agentId, signal)
+
+/** 将模型分配给 Agent，后续新 Run 使用新的 modelId；携带 expectedRevision 时发送 If-Match。 */
+export function updateAgentModel(agentId: string, modelId: string, expectedRevision?: string): Promise<AgentSummary> {
+  return gatewayClient.updateAgentModel(agentId, modelId, expectedRevision)
+}
+
+/** 保存当前 Agent 的共享访问模式，后续新 Run 生效；携带 expectedRevision 时发送 If-Match。 */
+export function updateAgentAccessMode(agentId: string, accessMode: AccessMode, expectedRevision?: string): Promise<AgentSummary> {
+  return gatewayClient.updateAgentAccessMode(agentId, accessMode, expectedRevision)
+}
+
+/** 读取企业微信已保存配置与运行中的账号状态。 */
+export const getWecomChannelConfiguration = (signal?: AbortSignal): Promise<WecomChannelConfiguration> => gatewayClient.getWecomChannelConfiguration(signal)
+export const listChannels = (signal?: AbortSignal): Promise<ChannelAccountSummary[]> => gatewayClient.listChannels(signal)
+/** 普通配置和 Secret 分别保存，均在重启 Gateway 后重新建立连接。 */
+export const updateWecomChannelConfiguration = (input: UpdateWecomChannelConfigurationInput): Promise<WecomChannelConfiguration> => gatewayClient.updateWecomChannelConfiguration(input)
+export const updateWecomChannelCredential = (accountId: string, input: UpdateWecomChannelCredentialInput): Promise<UpdateWecomChannelCredentialResult> => gatewayClient.updateWecomChannelCredential(accountId, input)
+
+/** 查询 MCP 摘要；菜单关闭或切换上下文时可取消。 */
+export const listMcpServers = (signal?: AbortSignal): Promise<McpServerView[]> => gatewayClient.listMcpServers(signal)
+export const createMcpServer = (input: CreateMcpServerInput): Promise<McpServerView> => gatewayClient.createMcpServer(input)
+export const updateMcpServer = (serverId: string, input: UpdateMcpServerInput): Promise<McpServerView> => gatewayClient.updateMcpServer(serverId, input)
+export const deleteMcpServer = (serverId: string, expectedVersion: number): Promise<void> => gatewayClient.deleteMcpServer(serverId, expectedVersion)
+export const testMcpServer = (serverId: string): Promise<{ protocolVersion: string; serverName?: string }> => gatewayClient.testMcpServer(serverId)
+export const discoverMcpTools = (serverId: string): Promise<{ tools: McpToolDescriptor[]; warnings: string[] }> => gatewayClient.discoverMcpTools(serverId)
+export const listMcpTools = (serverId: string): Promise<{ catalogStatus: McpServerView['catalogStatus']; tools: McpToolDescriptor[] }> => gatewayClient.listMcpTools(serverId)
+/** 查询脱敏后的模型供应商与模型列表。 */
+export function listModelProviders(): Promise<ModelProviderView[]> {
+  return gatewayClient.listModelProviders()
+}
+
+/** 保存模型供应商与可选 API Key。 */
+export function createModelProvider(input: CreateModelProviderInput): Promise<ModelProviderView> {
+  return gatewayClient.createModelProvider(input)
+}
+
+/** 更新模型供应商配置；API Key 省略时保持不变，携带 expectedRevision 时发送 If-Match。 */
+export function updateModelProvider(
+  providerId: string,
+  input: UpdateModelProviderInput,
+  expectedRevision?: string,
+): Promise<ModelProviderView> {
+  return gatewayClient.updateModelProvider(providerId, input, expectedRevision)
+}
+
+/** 删除未被 Agent 使用的模型供应商；携带 expectedRevision 时发送 If-Match。 */
+export function deleteModelProvider(providerId: string, expectedRevision?: string): Promise<void> {
+  return gatewayClient.deleteModelProvider(providerId, expectedRevision)
+}
+
+/** 从供应商发现尚未保存的模型。 */
+export function discoverModels(providerId: string): Promise<DiscoveredModel[]> {
+  return gatewayClient.discoverModels(providerId)
+}
+
+/** 新增可被 Agent 引用的模型配置。 */
+export function createModel(
+  providerId: string,
+  input: CreateModelConfigInput,
+): Promise<ModelConfigView> {
+  return gatewayClient.createModel(providerId, input)
+}
+
+/** 更新模型展示元数据；携带 expectedRevision 时发送 If-Match。 */
+export function updateModel(
+  providerId: string,
+  modelId: string,
+  input: UpdateModelConfigInput,
+  expectedRevision?: string,
+): Promise<ModelConfigView> {
+  return gatewayClient.updateModel(providerId, modelId, input, expectedRevision)
+}
+
+/** 删除未被 Agent 使用的模型配置；携带 expectedRevision 时发送 If-Match。 */
+export function deleteModel(providerId: string, modelId: string, expectedRevision?: string): Promise<void> {
+  return gatewayClient.deleteModel(providerId, modelId, expectedRevision)
+}
+
+/** 创建绑定智能体及可选项目的本地会话，可保存后续执行的目录偏好。 */
+export function createSession(options?: string | CreateSessionOptions): Promise<Session> {
+  return gatewayClient.createSession(options)
+}
+
+/** 从 Gateway 加载全局 Session 列表，结果与工作目录选择解耦。 */
+export function listSessions(): Promise<SessionListItem[]> {
+  return gatewayClient.listSessions()
+}
+
+/** 删除没有未结束 Run 的会话及其关联历史；携带 expectedRevision 时发送 If-Match。 */
+export function deleteSession(sessionId: string, expectedRevision?: string): Promise<void> {
+  return gatewayClient.deleteSession(sessionId, expectedRevision)
+}
+
+/** 更新会话偏好与显示标题；携带 expectedRevision 时发送 If-Match。 */
+export function updateSession(
+  sessionId: string,
+  input: import('@keiko/protocol/domain').UpdateSessionInput,
+  expectedRevision?: string,
+): Promise<Session> {
+  return gatewayClient.updateSession(sessionId, input, expectedRevision)
+}
+
+/** 获取 Session 详情及当前活跃 Run。 */
+export function getSession(sessionId: string): Promise<SessionRouteResponse> {
+  return gatewayClient.getSession(sessionId)
+}
+
+/** 按稳定 SessionKey 获取 Session 详情及当前活跃 Run。 */
+export function getSessionByKey(sessionKey: SessionKey): Promise<SessionRouteResponse> {
+  return gatewayClient.getSessionByKey(sessionKey)
+}
+
+/** 获取同一事务捕获的会话快照与历史过程，允许取消已失效的页面请求。 */
+export function getConversation(sessionId: string, input: ConversationPageInput = {}, signal?: AbortSignal): Promise<ConversationSnapshot> {
+  return gatewayClient.getConversation(sessionId, input, signal)
+}
+
+/** 获取 Session 消息列表。 */
+export function getMessages(sessionId: string, afterId = '0', limit = 100): Promise<SessionMessageView[]> {
+  return gatewayClient.getMessages(sessionId, afterId, limit)
+}
+
+/** 发起幂等 Run，执行偏好由当前会话提供。 */
+export function startRun(
+  sessionId: string,
+  input: string,
+  idempotencyKey = `key_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+  attachmentIds?: readonly string[],
+  references?: readonly import('@keiko/protocol/domain').ContentReference[],
+): Promise<RunHandle> {
+  return gatewayClient.startRun(sessionId, input, idempotencyKey, attachmentIds, references)
+}
+
+/** 获取 Run 快照和待处理审批。 */
+export function getRun(runId: string): Promise<{ run: Run; pendingApproval: Approval | null }> {
+  return gatewayClient.getRun(runId)
+}
+
+/** 取消活动 Run。 */
+export function cancelRun(runId: string): Promise<RunHandle> {
+  return gatewayClient.cancelRun(runId)
+}
+
+/** 恢复中断 Run。 */
+export function resumeRun(runId: string): Promise<RunHandle> {
+  return gatewayClient.resumeRun(runId)
+}
+
+/** 提交审批决定。 */
+export function resolveApproval(approvalId: string, decision: ApprovalDecision, vault?: VaultApprovalInput): Promise<Approval> {
+  return gatewayClient.resolveApproval(approvalId, decision, vault)
+}
+
+export function getVault(signal?: AbortSignal): Promise<VaultView> {
+  return gatewayClient.getVault(signal)
+}
+
+export function initializeVault(password: string): Promise<VaultView> {
+  return gatewayClient.initializeVault({ password })
+}
+
+export function unlockVault(password: string): Promise<VaultView> {
+  return gatewayClient.unlockVault({ password })
+}
+
+export function lockVault(): Promise<VaultView> {
+  return gatewayClient.lockVault()
+}
+
+export function changeVaultPassword(input: VaultPasswordChangeInput): Promise<VaultView> {
+  return gatewayClient.changeVaultPassword(input)
+}
+
+export function getBackupStatus(signal?: AbortSignal): Promise<BackupStatusResponse> {
+  return gatewayClient.getBackupStatus(signal)
+}
+
+export function exportBackupStream(passphrase?: string, signal?: AbortSignal): Promise<Response> {
+  return gatewayClient.exportBackup(passphrase, signal)
+}
+
+export function uploadBackupArchive(
+  file: Blob,
+  fileName: string,
+  options?: { signal?: AbortSignal; onProgress?: (uploadedBytes: number, totalBytes: number) => void },
+): Promise<BackupUploadInitResponse> {
+  return gatewayClient.uploadBackupArchive(file, fileName, options)
+}
+
+export function abortBackupUpload(uploadId: string): Promise<void> {
+  return gatewayClient.abortBackupUpload(uploadId)
+}
+
+export function inspectBackupRestore(
+  input: BackupRestoreInspectInput,
+  signal?: AbortSignal,
+): Promise<BackupRestoreInspection> {
+  return gatewayClient.inspectBackupRestore(input, signal)
+}
+
+export function applyBackupRestore(
+  restoreId: string,
+  input: BackupRestoreApplyInput,
+  idempotencyKey: string,
+): Promise<BackupStatusResponse> {
+  return gatewayClient.applyBackupRestore(restoreId, input, idempotencyKey)
+}
+
+export function cancelPendingBackupRestore(): Promise<BackupStatusResponse> {
+  return gatewayClient.cancelPendingBackupRestore()
+}
+
+/** 浏览 Gateway 所在机器的文件夹，远程部署时路径属于服务器。 */
+export function listSystemDirectories(input: ListSystemDirectoriesInput = {}, signal?: AbortSignal): Promise<SystemDirectoryList> {
+  return gatewayClient.listSystemDirectories(input, signal)
+}
+
+/** 懒加载列出单个目录下的直属条目（目录、文件、只读符号链接）。 */
+export function listDirectory(input: ListDirectoryInput, signal?: AbortSignal): Promise<DirectoryListing> {
+  return gatewayClient.listDirectory(input, signal)
+}
+
+/** 跨多个根目录按文件名与相对路径搜索。 */
+export function searchFiles(input: FileSearchInput, signal?: AbortSignal): Promise<FileSearchResult> {
+  return gatewayClient.searchFiles(input, signal)
+}
+
+/** 读取单文件 UTF-8 文本与 SHA-256 修订令牌。 */
+export function readFile(input: ReadFileInput, signal?: AbortSignal): Promise<FileDocument> {
+  return gatewayClient.readFile(input, signal)
+}
+
+/** 按单文件 ETag 乐观锁新建或保存文本文件。 */
+export function writeFile(input: FileWriteInput): Promise<FileWriteResult> {
+  return gatewayClient.writeFile(input)
+}
+
+/** 在指定根目录下新建目录。 */
+export function createDirectory(input: CreateDirectoryInput): Promise<FileEntry> {
+  return gatewayClient.createDirectory(input)
+}
+
+/** 在同一根目录内重命名或移动文件/目录。 */
+export function renameFileEntry(input: RenameFileEntryInput): Promise<RenameFileEntryResult> {
+  return gatewayClient.renameFileEntry(input)
+}
+
+/** 删除文件或目录。 */
+export function deleteFileEntry(input: DeleteFileEntryInput): Promise<DeleteFileEntryResult> {
+  return gatewayClient.deleteFileEntry(input)
+}
+
+/** 使用 Gateway 客户端读取 Run SSE，并将去重后的事件交给调用方。 */
+export function consumeRunEvents(
+  runId: string,
+  options: { after?: number; signal?: AbortSignal; onEvent: (event: RunEvent) => void },
+): Promise<void> {
+  return gatewayClient.consumeRunEvents(runId, options)
+}

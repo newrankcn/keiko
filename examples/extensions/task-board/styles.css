@@ -1,0 +1,3 @@
+.keiko-example-board { font: inherit; color: inherit; display: grid; gap: 1rem; }
+.keiko-example-board form, .keiko-example-board div > div { display: flex; gap: .75rem; justify-content: space-between; padding: .5rem 0; }
+.keiko-example-board input, .keiko-example-board select, .keiko-example-board button { border: 1px solid currentColor; border-radius: .35rem; padding: .35rem .6rem; background: transparent; color: inherit; }

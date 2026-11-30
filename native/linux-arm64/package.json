@@ -1,0 +1,26 @@
+{
+  "name": "@keiko/native-linux-arm64",
+  "version": "0.2.0-alpha.12",
+  "description": "Keiko native Gateway for linux-arm64",
+  "type": "module",
+  "exports": {
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "artifact"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/native/check-package.mjs"
+  },
+  "publishConfig": {
+    "os": [
+      "linux"
+    ],
+    "cpu": [
+      "arm64"
+    ],
+    "libc": [
+      "glibc"
+    ]
+  }
+}

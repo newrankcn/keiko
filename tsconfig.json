@@ -1,0 +1,14 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/protocol" },
+    { "path": "./packages/extension-runtime" },
+    { "path": "./packages/workspace" },
+    { "path": "./packages/mcp-runtime" },
+    { "path": "./packages/pi-runtime" },
+    { "path": "./packages/testkit" },
+    { "path": "./packages/gateway-client" },
+    { "path": "./apps/gateway" },
+    { "path": "./apps/web" }
+  ]
+}

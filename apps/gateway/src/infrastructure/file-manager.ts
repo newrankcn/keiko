@@ -1,0 +1,861 @@
+import crypto from 'node:crypto'
+import { constants, type Stats } from 'node:fs'
+import { chmod, lstat, mkdir, open, opendir, realpath, rename, rm, rmdir, unlink } from 'node:fs/promises'
+import path from 'node:path'
+import {
+  FILE_MANAGER_MAX_BYTES,
+  type DeleteFileEntryResult,
+  type DirectoryListing,
+  type FileDocument,
+  type FileEntry,
+  type FileSearchMatch,
+  type FileSearchResult,
+  type FileSearchRootError,
+  type FileWriteResult,
+  type RenameFileEntryResult,
+} from '@keiko/protocol/gateway'
+import { resourceVersionConflict } from '../transport/http/concurrency.js'
+
+const MAX_LIST_SCANNED = 2000
+const MAX_LIST_ENTRIES = 1000
+const STAT_CONCURRENCY = 16
+const SEARCH_DEADLINE_MS = 2000
+const SEARCH_MAX_SCANNED_PER_ROOT = 10_000
+const SEARCH_MAX_DIRS_PER_ROOT = 500
+const SEARCH_DEFAULT_LIMIT = 100
+const SEARCH_MAX_LIMIT = 200
+const SEARCH_SKIPPED_DIRECTORIES = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  'coverage',
+  '.next',
+  '.nuxt',
+  '.cache',
+  '.turbo',
+])
+const WINDOWS_ILLEGAL_NAME = /[<>:"|?*]/
+
+/** 按路径段判断目录包含关系，避免相似前缀绕过目录边界。 */
+export function isPathWithinRoot(root: string, target: string): boolean {
+  const relative = path.relative(root, target)
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+}
+
+function isExcludedPath(target: string, excludedRoots: readonly string[]): boolean {
+  return excludedRoots.some((excluded) => isPathWithinRoot(excluded, target))
+}
+
+function hashBytes(bytes: Buffer): string {
+  return crypto.createHash('sha256').update(bytes).digest('hex')
+}
+
+function fileError(code: string, message: string, cause?: unknown): Error & { code: string } {
+  return Object.assign(new Error(message), cause === undefined ? { code } : { code, cause })
+}
+
+/**
+ * 校验并拆分相对路径段（统一按 POSIX `/` 表达）。
+ * 禁止空字节、控制字符、绝对路径、`.` / `..` 以及超长路径；新建路径在 Windows 下额外拦截非法文件名字符。
+ */
+export function normalizeRelativePath(
+  raw: string,
+  options: { allowEmpty?: boolean; forCreation?: boolean } = {},
+): string[] {
+  const { allowEmpty = false, forCreation = false } = options
+  if (typeof raw !== 'string' || raw.length > 4096 || raw.includes('\0') || /[\u0000-\u001f\u007f]/.test(raw)) {
+    throw fileError('INVALID_ARGUMENTS', '文件路径包含非法字符或超过长度限制')
+  }
+  const normalized = raw.replaceAll('\\', '/').replace(/\/+$/, '')
+  if (!normalized) {
+    if (allowEmpty) return []
+    throw fileError('INVALID_ARGUMENTS', '文件路径不能为空')
+  }
+  if (normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) {
+    throw fileError('INVALID_ARGUMENTS', '路径必须为根目录内的相对路径')
+  }
+  const segments = normalized.split('/')
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..') {
+      throw fileError('INVALID_ARGUMENTS', '路径不能包含空段、"." 或 ".."')
+    }
+    if (Buffer.byteLength(segment, 'utf8') > 255) {
+      throw fileError('INVALID_ARGUMENTS', '单段文件名不能超过 255 字节')
+    }
+    if (forCreation && process.platform === 'win32' && (WINDOWS_ILLEGAL_NAME.test(segment) || /[. ]$/.test(segment))) {
+      throw fileError('INVALID_ARGUMENTS', '文件名包含当前系统不支持的字符')
+    }
+  }
+  return segments
+}
+
+/** 校验根目录本身未被替换为符号链接且不在宿主敏感排除目录内。 */
+async function assertRootClean(root: string, excludedRoots: readonly string[]): Promise<void> {
+  if (isExcludedPath(root, excludedRoots)) {
+    throw fileError('PATH_ESCAPE', '目标根目录位于受保护的排除范围内')
+  }
+  let real: string
+  try {
+    real = await realpath(root)
+  } catch (cause) {
+    const code = (cause as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw fileError('DIRECTORY_NOT_FOUND', '根目录不存在或已被移除', cause)
+    }
+    throw fileError('INVALID_PATH', '无法访问根目录，请检查路径与系统权限', cause)
+  }
+  if (real !== root || isExcludedPath(real, excludedRoots)) {
+    throw fileError('PATH_ESCAPE', '根目录已变化或超出授权范围')
+  }
+}
+
+/**
+ * 从已校验的 root 逐段验证已存在路径链，拒绝任何符号链接与排除目录。
+ * 当 allowMissingLeaf 为 true 时，允许末段尚不存在并返回 `stat: null`。
+ */
+async function walkExistingChain(
+  root: string,
+  segments: readonly string[],
+  excludedRoots: readonly string[],
+  options: { allowMissingLeaf?: boolean } = {},
+): Promise<{ targetPath: string; stat: Stats | null }> {
+  await assertRootClean(root, excludedRoots)
+  let current = root
+  if (segments.length === 0) {
+    const rootStat = await lstat(root)
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+      throw fileError('DIRECTORY_NOT_FOUND', '根目录不可用')
+    }
+    return { targetPath: root, stat: rootStat }
+  }
+  for (let index = 0; index < segments.length; index++) {
+    const isLeaf = index === segments.length - 1
+    current = path.join(current, segments[index]!)
+    if (!isPathWithinRoot(root, current) || isExcludedPath(current, excludedRoots)) {
+      throw fileError('PATH_ESCAPE', '目标路径超出可访问范围')
+    }
+    try {
+      const stat = await lstat(current)
+      if (stat.isSymbolicLink()) {
+        throw fileError('PATH_ESCAPE', '不支持通过符号链接访问或修改文件')
+      }
+      if (!isLeaf && !stat.isDirectory()) {
+        throw fileError('INVALID_PATH', '路径中的上级节点不是目录')
+      }
+      if (isLeaf) return { targetPath: current, stat }
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') {
+        if (isLeaf && options.allowMissingLeaf) {
+          return { targetPath: current, stat: null }
+        }
+        throw fileError(
+          isLeaf ? 'FILE_NOT_FOUND' : 'PARENT_DIRECTORY_NOT_FOUND',
+          isLeaf ? '目标文件或目录不存在' : '父目录不存在',
+          cause,
+        )
+      }
+      if (code === 'ENOTDIR') {
+        throw fileError('INVALID_PATH', '路径中的上级节点不是目录', cause)
+      }
+      if (code === 'EACCES' || code === 'EPERM') {
+        throw fileError('PATH_FORBIDDEN', '服务账号无权访问此路径', cause)
+      }
+      throw cause
+    }
+  }
+  return { targetPath: current, stat: null }
+}
+
+/** 逐层确保父目录存在（不跟随符号链接，不进入排除目录）。 */
+async function ensureParentDirectories(
+  root: string,
+  parentSegments: readonly string[],
+  excludedRoots: readonly string[],
+): Promise<string> {
+  await assertRootClean(root, excludedRoots)
+  let current = root
+  for (const segment of parentSegments) {
+    current = path.join(current, segment)
+    if (!isPathWithinRoot(root, current) || isExcludedPath(current, excludedRoots)) {
+      throw fileError('PATH_ESCAPE', '目标路径超出可访问范围')
+    }
+    let existing: Stats | null = null
+    try {
+      existing = await lstat(current)
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw mapFsError(cause, '无法创建父目录')
+    }
+    if (!existing) {
+      try {
+        await mkdir(current)
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw mapFsError(cause, '无法创建父目录')
+      }
+      existing = await lstat(current)
+    }
+    if (existing.isSymbolicLink()) {
+      throw fileError('PATH_ESCAPE', '不支持通过符号链接创建目录')
+    }
+    if (!existing.isDirectory()) {
+      throw fileError('INVALID_PATH', '目标路径的上级已存在同名文件')
+    }
+  }
+  return current
+}
+
+/** 有界读取普通 UTF-8 文件原始字节并生成 SHA-256 修订与权限位，读取前后复核 inode 防 TOCTOU。 */
+async function readRegularUtf8File(
+  root: string,
+  targetPath: string,
+  entryStat: Stats,
+  excludedRoots: readonly string[],
+): Promise<{ content: string; bytes: Buffer; mtimeMs: number; mode: number; dev: number; ino: number; revision: string }> {
+  if (!entryStat.isFile() || entryStat.isSymbolicLink()) {
+    throw fileError('FILE_NOT_TEXT', '仅支持打开普通文本文件')
+  }
+  if (entryStat.size > FILE_MANAGER_MAX_BYTES) {
+    throw fileError('FILE_TOO_LARGE', `文件超过 ${Math.floor(FILE_MANAGER_MAX_BYTES / 1024)} KiB 读写限制`)
+  }
+  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0)
+  let handle: Awaited<ReturnType<typeof open>>
+  try {
+    handle = await open(targetPath, flags)
+  } catch (cause) {
+    throw mapFsError(cause, '无法打开文件，请检查路径与系统权限')
+  }
+  try {
+    const before = await handle.stat()
+    if (!before.isFile() || before.dev !== entryStat.dev || before.ino !== entryStat.ino) {
+      throw fileError('INVALID_PATH', '文件路径在读取期间发生变化，请刷新后重试')
+    }
+    const real = await realpath(targetPath)
+    if (real !== targetPath || !isPathWithinRoot(root, real) || isExcludedPath(real, excludedRoots)) {
+      throw fileError('PATH_ESCAPE', '文件路径超出可访问范围')
+    }
+    if (before.size > FILE_MANAGER_MAX_BYTES) {
+      throw fileError('FILE_TOO_LARGE', `文件超过 ${Math.floor(FILE_MANAGER_MAX_BYTES / 1024)} KiB 读写限制`)
+    }
+    const buffer = Buffer.alloc(FILE_MANAGER_MAX_BYTES + 1)
+    let length = 0
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length)
+      if (!bytesRead) break
+      length += bytesRead
+    }
+    const after = await handle.stat()
+    if (
+      length > FILE_MANAGER_MAX_BYTES ||
+      length !== after.size ||
+      before.size !== after.size ||
+      before.mtimeMs !== after.mtimeMs ||
+      await realpath(targetPath) !== targetPath
+    ) {
+      throw fileError('INVALID_PATH', '文件在读取期间发生变化或超限，请刷新后重试')
+    }
+    const bytes = buffer.subarray(0, length)
+    const content = bytes.toString('utf8')
+    if (bytes.includes(0) || !Buffer.from(content, 'utf8').equals(bytes)) {
+      throw fileError('FILE_NOT_TEXT', '此文件不是可编辑的 UTF-8 文本文件')
+    }
+    return {
+      content,
+      bytes,
+      mtimeMs: after.mtimeMs,
+      mode: after.mode & 0o7777,
+      dev: after.dev,
+      ino: after.ino,
+      revision: hashBytes(bytes),
+    }
+  } finally {
+    await handle.close()
+  }
+}
+
+/** 懒加载列出单个目录的直属子项；完整展示普通目录/文件并将符号链接标为只读占位。 */
+export async function listDirectory(
+  root: string,
+  relativeDir: string,
+  excludedRoots: readonly string[],
+): Promise<DirectoryListing> {
+  const segments = normalizeRelativePath(relativeDir, { allowEmpty: true })
+  const { targetPath, stat } = await walkExistingChain(root, segments, excludedRoots)
+  if (!stat?.isDirectory()) {
+    throw fileError('INVALID_PATH', '目标路径不是目录')
+  }
+  const normalizedDir = segments.join('/')
+  const rawItems: { name: string; relativePath: string; fullPath: string; kind: FileEntry['kind'] }[] = []
+  let scanned = 0
+  let truncated = false
+  try {
+    const dir = await opendir(targetPath)
+    for await (const dirent of dir) {
+      if (scanned >= MAX_LIST_SCANNED || rawItems.length >= MAX_LIST_ENTRIES) {
+        truncated = true
+        break
+      }
+      scanned += 1
+      const kind: FileEntry['kind'] | null = dirent.isSymbolicLink()
+        ? 'symlink'
+        : dirent.isDirectory()
+          ? 'directory'
+          : dirent.isFile()
+            ? 'file'
+            : null
+      if (!kind) continue
+      const fullPath = path.join(targetPath, dirent.name)
+      if (!isPathWithinRoot(root, fullPath) || isExcludedPath(fullPath, excludedRoots)) continue
+      const relativePath = normalizedDir ? `${normalizedDir}/${dirent.name}` : dirent.name
+      rawItems.push({ name: dirent.name, relativePath, fullPath, kind })
+    }
+  } catch (cause) {
+    throw mapFsError(cause, '无法读取目录内容，请检查权限')
+  }
+
+  const entries: FileEntry[] = []
+  for (let start = 0; start < rawItems.length; start += STAT_CONCURRENCY) {
+    const batch = rawItems.slice(start, start + STAT_CONCURRENCY)
+    const resolved = await Promise.all(
+      batch.map(async (item): Promise<FileEntry | null> => {
+        try {
+          const info = await lstat(item.fullPath)
+          return {
+            name: item.name,
+            relativePath: item.relativePath,
+            path: item.fullPath,
+            kind: item.kind,
+            ...(item.kind === 'file' ? { size: info.size } : {}),
+            mtimeMs: info.mtimeMs,
+          }
+        } catch {
+          return null
+        }
+      }),
+    )
+    for (const item of resolved) if (item) entries.push(item)
+  }
+
+  entries.sort(compareEntries)
+  return {
+    root,
+    relativePath: normalizedDir,
+    directory: targetPath,
+    entries,
+    truncated,
+  }
+}
+
+/**
+ * 跨多个根目录按文件名与相对路径搜索。
+ * 单个根目录不可访问时记入 rootErrors，不中断其余可用根目录；跳过常见依赖和构建产物目录。
+ */
+export async function searchFiles(
+  roots: readonly { root: string; excludedRoots: readonly string[] }[],
+  initialErrors: readonly FileSearchRootError[],
+  rawQuery: string,
+  limit = SEARCH_DEFAULT_LIMIT,
+  signal?: AbortSignal,
+): Promise<FileSearchResult> {
+  const query = rawQuery.trim()
+  if (!query || query.length > 256) {
+    throw fileError('INVALID_ARGUMENTS', '搜索词长度须在 1 到 256 个字符之间')
+  }
+  const maxResults = Math.max(1, Math.min(SEARCH_MAX_LIMIT, Math.floor(limit)))
+  const tokens = query.replaceAll('\\', '/').toLowerCase().split(/\s+/).filter(Boolean)
+  const primaryQuery = query.replaceAll('\\', '/').toLowerCase()
+  const deadline = Date.now() + SEARCH_DEADLINE_MS
+
+  const scored: { match: FileSearchMatch; score: number }[] = []
+  const rootErrors: FileSearchRootError[] = [...initialErrors]
+  let truncated = false
+
+  for (const { root, excludedRoots } of roots) {
+    if (signal?.aborted) break
+    if (Date.now() >= deadline) {
+      truncated = true
+      break
+    }
+    try {
+      await assertRootClean(root, excludedRoots)
+    } catch (cause) {
+      const err = cause as Error & { code?: string }
+      rootErrors.push({ root, code: err.code ?? 'INVALID_PATH', message: err.message })
+      continue
+    }
+
+    const queue = [root]
+    let scanned = 0
+    for (let index = 0; index < queue.length; index++) {
+      if (signal?.aborted) break
+      if (Date.now() >= deadline || scanned >= SEARCH_MAX_SCANNED_PER_ROOT) {
+        truncated = true
+        break
+      }
+      const current = queue[index]!
+      try {
+        if (await realpath(current) !== current) {
+          truncated = true
+          continue
+        }
+        const handle = await opendir(current)
+        for await (const dirent of handle) {
+          if (signal?.aborted) break
+          if (++scanned > SEARCH_MAX_SCANNED_PER_ROOT || Date.now() >= deadline) {
+            truncated = true
+            break
+          }
+          if (dirent.isSymbolicLink() || (!dirent.isFile() && !dirent.isDirectory())) continue
+          const isDir = dirent.isDirectory()
+          if (isDir && SEARCH_SKIPPED_DIRECTORIES.has(dirent.name)) continue
+          const fullPath = path.join(current, dirent.name)
+          if (!isPathWithinRoot(root, fullPath) || isExcludedPath(fullPath, excludedRoots)) continue
+          const relativePath = path.relative(root, fullPath).split(path.sep).join('/')
+          const lowerRelative = relativePath.toLowerCase()
+          if (tokens.every((token) => lowerRelative.includes(token))) {
+            scored.push({
+              match: { root, name: dirent.name, relativePath, path: fullPath, kind: isDir ? 'directory' : 'file' },
+              score: scoreSearchMatch(dirent.name.toLowerCase(), lowerRelative, primaryQuery, tokens),
+            })
+            if (scored.length >= maxResults * 4) {
+              truncated = true
+              break
+            }
+          }
+          if (isDir) {
+            if (queue.length < SEARCH_MAX_DIRS_PER_ROOT) queue.push(fullPath)
+            else truncated = true
+          }
+        }
+      } catch (cause) {
+        if (index === 0) {
+          const err = mapFsError(cause, '无法读取目录')
+          rootErrors.push({ root, code: err.code, message: err.message })
+        } else {
+          truncated = true
+        }
+      }
+      if (scored.length >= maxResults * 4) break
+    }
+  }
+
+  scored.sort(
+    (left, right) =>
+      left.score - right.score ||
+      left.match.relativePath.length - right.match.relativePath.length ||
+      left.match.relativePath.localeCompare(right.match.relativePath, undefined, { numeric: true, sensitivity: 'base' }),
+  )
+  if (scored.length > maxResults) truncated = true
+  return {
+    query,
+    matches: scored.slice(0, maxResults).map((item) => item.match),
+    truncated,
+    ...(rootErrors.length ? { rootErrors } : {}),
+  }
+}
+
+/** 读取单文件 UTF-8 文本与 SHA-256 修订令牌；兼容 root 内的绝对路径或相对路径。 */
+export async function readFileDocument(
+  root: string,
+  rawFilePath: string,
+  excludedRoots: readonly string[],
+): Promise<FileDocument> {
+  const relativePathInput = resolveInputRelativePath(root, rawFilePath)
+  const segments = normalizeRelativePath(relativePathInput)
+  const { targetPath, stat } = await walkExistingChain(root, segments, excludedRoots)
+  if (!stat) throw fileError('FILE_NOT_FOUND', '文件不存在或已被移动')
+  const file = await readRegularUtf8File(root, targetPath, stat, excludedRoots)
+  return {
+    root,
+    relativePath: segments.join('/'),
+    path: targetPath,
+    content: file.content,
+    format: /\.(md|markdown|mdown)$/i.test(targetPath) ? 'markdown' : 'text',
+    bytes: file.bytes.length,
+    mtimeMs: file.mtimeMs,
+    revision: file.revision,
+  }
+}
+
+/**
+ * 新建或按单文件 ETag 乐观锁原子保存文本文件。
+ * expectedRevision === null 时独占新建不覆盖；为修订串时核对单文件完整字节哈希后原子替换并保留原权限位。
+ */
+export async function writeFileDocument(
+  root: string,
+  rawFilePath: string,
+  content: string,
+  expectedRevision: string | null,
+  excludedRoots: readonly string[],
+  options: { createParents?: boolean } = {},
+): Promise<{ result: FileWriteResult; created: boolean }> {
+  const payload = Buffer.from(content, 'utf8')
+  if (payload.length > FILE_MANAGER_MAX_BYTES) {
+    throw fileError('FILE_TOO_LARGE', `文件正文超过 ${Math.floor(FILE_MANAGER_MAX_BYTES / 1024)} KiB 上限`)
+  }
+  const segments = normalizeRelativePath(rawFilePath, { forCreation: expectedRevision === null })
+  const relativePath = segments.join('/')
+  const parentSegments = segments.slice(0, -1)
+  const fileName = segments[segments.length - 1]!
+
+  if (expectedRevision === null) {
+    const parentDir = options.createParents
+      ? await ensureParentDirectories(root, parentSegments, excludedRoots)
+      : (await walkExistingChain(root, parentSegments, excludedRoots)).targetPath
+    const targetPath = path.join(parentDir, fileName)
+    if (!isPathWithinRoot(root, targetPath) || isExcludedPath(targetPath, excludedRoots)) {
+      throw fileError('PATH_ESCAPE', '目标路径超出可访问范围')
+    }
+    const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW
+    let handle: Awaited<ReturnType<typeof open>>
+    try {
+      handle = await open(targetPath, flags, 0o666)
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException).code
+      if (code === 'EEXIST') throw fileError('FILE_ALREADY_EXISTS', '目标文件或目录已存在', cause)
+      throw mapFsError(cause, '无法创建文件，请检查目录权限')
+    }
+    try {
+      await handle.writeFile(payload)
+      await handle.sync()
+      const stat = await handle.stat()
+      return {
+        created: true,
+        result: {
+          root,
+          relativePath,
+          path: targetPath,
+          bytes: payload.length,
+          mtimeMs: stat.mtimeMs,
+          revision: hashBytes(payload),
+        },
+      }
+    } finally {
+      await handle.close()
+    }
+  }
+
+  let targetPath: string
+  let targetStat: Stats | null
+  try {
+    const walked = await walkExistingChain(root, segments, excludedRoots, { allowMissingLeaf: true })
+    targetPath = walked.targetPath
+    targetStat = walked.stat
+  } catch (cause) {
+    if ((cause as { code?: string }).code === 'PARENT_DIRECTORY_NOT_FOUND') {
+      throw resourceVersionConflict('文件所在目录已被删除或移动，本次保存未生效。')
+    }
+    throw cause
+  }
+  if (!targetStat) {
+    throw resourceVersionConflict('文件已被外部删除或移动，本次保存未生效。')
+  }
+  const current = await readRegularUtf8File(root, targetPath, targetStat, excludedRoots)
+  if (current.revision !== expectedRevision) {
+    throw resourceVersionConflict('文件已被外部或运行中的任务修改，本次保存未生效。请刷新最新内容后再合并。', current.revision)
+  }
+
+  const tempPath = path.join(path.dirname(targetPath), `.keiko-edit-${crypto.randomUUID()}.tmp`)
+  let committed = false
+  try {
+    const tempHandle = await open(
+      tempPath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      current.mode || 0o666,
+    )
+    try {
+      await tempHandle.writeFile(payload)
+      await tempHandle.sync()
+    } finally {
+      await tempHandle.close()
+    }
+    if (process.platform !== 'win32' && current.mode) {
+      await chmod(tempPath, current.mode)
+    }
+    const latestStat = await lstat(targetPath)
+    if (
+      latestStat.isSymbolicLink() ||
+      !latestStat.isFile() ||
+      latestStat.dev !== current.dev ||
+      latestStat.ino !== current.ino ||
+      latestStat.size !== current.bytes.length ||
+      latestStat.mtimeMs !== current.mtimeMs
+    ) {
+      let latestRevision: string | undefined
+      try {
+        latestRevision = (await readRegularUtf8File(root, targetPath, latestStat, excludedRoots)).revision
+      } catch {
+        // 读取最新修订失败时不掩盖版本冲突事实。
+      }
+      throw resourceVersionConflict('文件在保存前被外部修改，本次保存未生效。请刷新最新内容后再合并。', latestRevision)
+    }
+    await rename(tempPath, targetPath)
+    committed = true
+    const finalStat = await lstat(targetPath)
+    return {
+      created: false,
+      result: {
+        root,
+        relativePath,
+        path: targetPath,
+        bytes: payload.length,
+        mtimeMs: finalStat.mtimeMs,
+        revision: hashBytes(payload),
+      },
+    }
+  } catch (cause) {
+    if ((cause as { code?: string }).code === 'RESOURCE_VERSION_CONFLICT') throw cause
+    throw mapFsError(cause, '保存文件失败，请检查磁盘空间与权限')
+  } finally {
+    if (!committed) {
+      await unlink(tempPath).catch(() => undefined)
+    }
+  }
+}
+
+/** 在指定根目录下新建目录（支持嵌套路径），禁止覆盖已有文件、目录或符号链接。 */
+export async function createDirectoryEntry(
+  root: string,
+  rawDirPath: string,
+  excludedRoots: readonly string[],
+): Promise<FileEntry> {
+  const segments = normalizeRelativePath(rawDirPath, { forCreation: true })
+  const relativePath = segments.join('/')
+  const parentDir = await ensureParentDirectories(root, segments.slice(0, -1), excludedRoots)
+  const name = segments[segments.length - 1]!
+  const targetPath = path.join(parentDir, name)
+  if (!isPathWithinRoot(root, targetPath) || isExcludedPath(targetPath, excludedRoots)) {
+    throw fileError('PATH_ESCAPE', '目标路径超出可访问范围')
+  }
+  try {
+    await mkdir(targetPath)
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw fileError('FILE_ALREADY_EXISTS', '目标文件或目录已存在', cause)
+    }
+    throw mapFsError(cause, '无法创建文件夹，请检查权限')
+  }
+  const stat = await lstat(targetPath)
+  return {
+    name,
+    relativePath,
+    path: targetPath,
+    kind: 'directory',
+    mtimeMs: stat.mtimeMs,
+  }
+}
+
+/**
+ * 在同一根目录内重命名或移动文件/目录；不覆盖已有目标。
+ * 兼容 macOS / Windows 大小写不敏感文件系统上的纯大小写重命名。
+ */
+export async function renameFileEntry(
+  root: string,
+  rawSourcePath: string,
+  rawTargetPath: string,
+  excludedRoots: readonly string[],
+): Promise<RenameFileEntryResult> {
+  const sourceSegments = normalizeRelativePath(rawSourcePath)
+  const targetSegments = normalizeRelativePath(rawTargetPath, { forCreation: true })
+  const oldRelativePath = sourceSegments.join('/')
+  const relativePath = targetSegments.join('/')
+  const { targetPath: sourcePath, stat: sourceStat } = await walkExistingChain(root, sourceSegments, excludedRoots)
+  if (!sourceStat) throw fileError('FILE_NOT_FOUND', '源文件或目录不存在')
+  const kind: 'file' | 'directory' = sourceStat.isDirectory() ? 'directory' : sourceStat.isFile() ? 'file' : (() => {
+    throw fileError('INVALID_PATH', '仅支持重命名普通文件或文件夹')
+  })()
+
+  if (kind === 'directory') {
+    if (relativePath.startsWith(`${oldRelativePath}/`)) {
+      throw fileError('INVALID_ARGUMENTS', '不能将文件夹移动到其自身子目录中')
+    }
+    if (excludedRoots.some((excluded) => isPathWithinRoot(sourcePath, excluded))) {
+      throw fileError('PATH_FORBIDDEN', '该目录包含受保护的排除目录，不能重命名或移动')
+    }
+  }
+
+  const { targetPath: targetParentPath, stat: parentStat } = await walkExistingChain(
+    root,
+    targetSegments.slice(0, -1),
+    excludedRoots,
+  )
+  if (!parentStat?.isDirectory()) {
+    throw fileError('PARENT_DIRECTORY_NOT_FOUND', '目标父目录不存在')
+  }
+  const name = targetSegments[targetSegments.length - 1]!
+  const targetPath = path.join(targetParentPath, name)
+  if (!isPathWithinRoot(root, targetPath) || isExcludedPath(targetPath, excludedRoots)) {
+    throw fileError('PATH_ESCAPE', '目标路径超出可访问范围')
+  }
+
+  if (oldRelativePath === relativePath) {
+    return { root, oldRelativePath, oldPath: sourcePath, relativePath, path: targetPath, name, kind }
+  }
+
+  let existingTarget: Stats | null = null
+  try {
+    existingTarget = await lstat(targetPath)
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw mapFsError(cause, '无法检查目标路径')
+  }
+
+  const isCaseOnlyRename = Boolean(
+    existingTarget &&
+    existingTarget.dev === sourceStat.dev &&
+    existingTarget.ino === sourceStat.ino &&
+    oldRelativePath.toLowerCase() === relativePath.toLowerCase(),
+  )
+  if (existingTarget && !isCaseOnlyRename) {
+    throw fileError('FILE_ALREADY_EXISTS', '目标名称已被其他文件或文件夹占用')
+  }
+
+  try {
+    if (isCaseOnlyRename) {
+      const bridgePath = path.join(path.dirname(sourcePath), `.keiko-rename-${crypto.randomUUID()}`)
+      await rename(sourcePath, bridgePath)
+      try {
+        await rename(bridgePath, targetPath)
+      } catch (cause) {
+        await rename(bridgePath, sourcePath).catch(() => undefined)
+        throw cause
+      }
+    } else {
+      await rename(sourcePath, targetPath)
+    }
+  } catch (cause) {
+    throw mapFsError(cause, '重命名失败，请检查权限或文件占用状态')
+  }
+
+  return { root, oldRelativePath, oldPath: sourcePath, relativePath, path: targetPath, name, kind }
+}
+
+/**
+ * 删除指定根目录内的普通文件或目录；禁止删除根目录本身及包含排除目录的祖先目录。
+ * 非空目录未显式确认 recursive 时返回 DIRECTORY_NOT_EMPTY。
+ */
+export async function deleteFileEntry(
+  root: string,
+  rawTargetPath: string,
+  excludedRoots: readonly string[],
+  options: { recursive?: boolean; expectedRevision?: string } = {},
+): Promise<DeleteFileEntryResult> {
+  const segments = normalizeRelativePath(rawTargetPath)
+  const relativePath = segments.join('/')
+  const { targetPath, stat } = await walkExistingChain(root, segments, excludedRoots)
+  if (!stat) throw fileError('FILE_NOT_FOUND', '目标文件或目录不存在')
+
+  if (stat.isFile()) {
+    if (options.expectedRevision !== undefined) {
+      const current = await readRegularUtf8File(root, targetPath, stat, excludedRoots)
+      if (current.revision !== options.expectedRevision) {
+        throw resourceVersionConflict('文件已被外部修改，本次删除未生效。请刷新确认后重试。', current.revision)
+      }
+    }
+    try {
+      await unlink(targetPath)
+    } catch (cause) {
+      throw mapFsError(cause, '删除文件失败，请检查权限')
+    }
+    return { root, relativePath, path: targetPath, kind: 'file' }
+  }
+
+  if (stat.isDirectory()) {
+    if (excludedRoots.some((excluded) => isPathWithinRoot(targetPath, excluded))) {
+      throw fileError('PATH_FORBIDDEN', '该目录包含受保护的排除目录，禁止删除')
+    }
+    const nonEmpty = await isDirectoryNonEmpty(targetPath)
+    if (nonEmpty && !options.recursive) {
+      throw fileError('DIRECTORY_NOT_EMPTY', '目录非空，请确认后递归删除')
+    }
+    try {
+      if (nonEmpty) await rm(targetPath, { recursive: true, force: false })
+      else await rmdir(targetPath)
+    } catch (cause) {
+      throw mapFsError(cause, '删除文件夹失败，请检查权限或文件占用状态')
+    }
+    return { root, relativePath, path: targetPath, kind: 'directory' }
+  }
+
+  throw fileError('INVALID_PATH', '仅支持删除普通文件或文件夹')
+}
+
+async function isDirectoryNonEmpty(directory: string): Promise<boolean> {
+  const dir = await opendir(directory)
+  try {
+    const first = await dir.read()
+    return first !== null
+  } finally {
+    await dir.close()
+  }
+}
+
+function resolveInputRelativePath(root: string, rawFilePath: string): string {
+  if (typeof rawFilePath !== 'string' || !rawFilePath.trim() || rawFilePath.length > 8192 || rawFilePath.includes('\0')) {
+    throw fileError('INVALID_ARGUMENTS', '文件路径不合法')
+  }
+  const trimmed = rawFilePath.trim()
+  if (path.isAbsolute(trimmed)) {
+    const resolved = path.resolve(trimmed)
+    if (!isPathWithinRoot(root, resolved)) {
+      throw fileError('PATH_ESCAPE', '文件不在所选根目录内')
+    }
+    const rel = path.relative(root, resolved).split(path.sep).join('/')
+    if (!rel) throw fileError('INVALID_PATH', '目标路径是目录而非文件')
+    return rel
+  }
+  return trimmed
+}
+
+function compareEntries(left: FileEntry, right: FileEntry): number {
+  const rank = (kind: FileEntry['kind']) => (kind === 'directory' ? 0 : kind === 'file' ? 1 : 2)
+  return rank(left.kind) - rank(right.kind) || left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: 'base' })
+}
+
+function scoreSearchMatch(
+  lowerName: string,
+  lowerRelative: string,
+  primaryQuery: string,
+  tokens: readonly string[],
+): number {
+  if (lowerName === primaryQuery) return 0
+  if (lowerName.startsWith(primaryQuery)) return 1
+  if (lowerName.includes(primaryQuery)) return 2
+  if (tokens.length > 1 && tokens.every((token) => lowerName.includes(token))) return 2
+  if (lowerRelative.startsWith(primaryQuery)) return 3
+  if (tokens.some((token) => lowerName.includes(token))) return 3
+  return 4
+}
+
+function mapFsError(cause: unknown, fallbackMessage: string): Error & { code: string } {
+  const existing = cause as Error & { code?: string }
+  if (
+    existing.code &&
+    [
+      'INVALID_ARGUMENTS',
+      'INVALID_PATH',
+      'PATH_ESCAPE',
+      'PATH_FORBIDDEN',
+      'DIRECTORY_NOT_FOUND',
+      'FILE_NOT_FOUND',
+      'PARENT_DIRECTORY_NOT_FOUND',
+      'FILE_ALREADY_EXISTS',
+      'FILE_TOO_LARGE',
+      'FILE_NOT_TEXT',
+      'DIRECTORY_NOT_EMPTY',
+      'RESOURCE_VERSION_CONFLICT',
+    ].includes(existing.code)
+  ) {
+    return existing as Error & { code: string }
+  }
+  const errno = (cause as NodeJS.ErrnoException).code
+  if (errno === 'ENOENT') return fileError('FILE_NOT_FOUND', '文件或目录不存在', cause)
+  if (errno === 'ENOTDIR') return fileError('INVALID_PATH', '路径中的节点不是目录', cause)
+  if (errno === 'EEXIST') return fileError('FILE_ALREADY_EXISTS', '目标文件或目录已存在', cause)
+  if (errno === 'EACCES' || errno === 'EPERM' || errno === 'EROFS') {
+    return fileError('PATH_FORBIDDEN', '服务账号无权操作该路径或文件系统为只读', cause)
+  }
+  if (errno === 'EBUSY' || errno === 'ENOTEMPTY') {
+    return fileError('DIRECTORY_NOT_EMPTY', '目录正在被占用或非空，无法完成操作', cause)
+  }
+  return fileError('INVALID_PATH', fallbackMessage, cause)
+}

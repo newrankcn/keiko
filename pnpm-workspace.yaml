@@ -1,0 +1,27 @@
+packages:
+  - 'apps/*'
+  - 'packages/*'
+  - 'native/*'
+# 构建端保留六目标的 esbuild 等可选资源；业务构建与按目标服务装配分别执行。
+supportedArchitectures:
+  os: ['current', 'darwin', 'linux', 'win32']
+  cpu: ['current', 'x64', 'arm64']
+  libc: ['current', 'glibc']
+# pnpm 11 的重复安装缓存不比较 supportedArchitectures；重新安装时必须核对平台可选依赖。
+optimisticRepeatInstall: false
+# Google SDK 仅输出提示，protobufjs 仅检查版本声明；esbuild 需要准备平台二进制。
+allowBuilds:
+  '@google/genai': false
+  better-sqlite3: false
+  esbuild: true
+  protobufjs: false
+# pnpm 为本次 Pi 升级生成的精确版本例外；后续升级需重新核对。
+minimumReleaseAgeExclude:
+  - '@earendil-works/pi-agent-core@1.5.2'
+  - '@earendil-works/pi-ai@1.5.2'
+  - '@earendil-works/pi-codemode@1.5.2'
+  - '@earendil-works/pi-coding-agent@1.5.2'
+  - '@earendil-works/pi-mcp@1.5.2'
+  - '@earendil-works/pi-schema@1.5.2'
+  - '@earendil-works/pi-telemetry@1.5.2'
+  - '@earendil-works/pi-tui@1.5.2'

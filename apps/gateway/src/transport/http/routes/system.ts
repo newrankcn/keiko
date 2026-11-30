@@ -1,0 +1,169 @@
+import { homedir } from 'node:os'
+import type { FastifyInstance, FastifyRequest } from 'fastify'
+import type { AccessMode, AgentCatalog, AgentConfig, SessionStore } from '@keiko/protocol'
+import { normalizeAgentId } from '@keiko/protocol'
+import type { WorkspaceService } from '@keiko/workspace'
+import type { ApplyKeikoUpdateInput, UpdateSystemSettingsInput } from '@keiko/protocol/gateway'
+import { compareKeikoVersions } from '@keiko/protocol/gateway'
+import type { SystemSettingsService } from '../../../infrastructure/system-settings-service.js'
+import type { WebUpdateService } from '../../../infrastructure/web-update-service.js'
+import { readGitStatus } from '../../../infrastructure/git-status.js'
+import { pickDirectoryNative } from '../../../infrastructure/native-directory-picker.js'
+import { listSystemDirectories } from '../../../infrastructure/system-directories.js'
+import { listFileMentions } from '../../../infrastructure/file-mentions.js'
+import { readFilePreview } from '../../../infrastructure/file-preview.js'
+import { resolveDirectoryAccessMode } from '../directory-access.js'
+import { parseIfMatch, setEntityTag } from '../concurrency.js'
+
+/** 注册由 Gateway 宿主提供的跨平台系统能力。 */
+export function registerSystemRoutes(app: FastifyInstance, dependencies: {
+  workspaceService: WorkspaceService
+  agentConfig: AgentConfig
+  store: SessionStore
+  agents?: AgentCatalog
+  systemSettings?: SystemSettingsService
+  systemUpdates?: WebUpdateService
+}): void {
+  const settings = () => {
+    if (!dependencies.systemSettings) {
+      throw Object.assign(new Error('当前 Gateway 未提供系统设置。'), { code: 'SYSTEM_SETTINGS_UNAVAILABLE' })
+    }
+    return dependencies.systemSettings
+  }
+
+  app.get('/v1/system/updates/status', async (_request, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    if (!dependencies.systemUpdates) return { supported: false, active: false, operation: null, reason: '当前服务不支持页面更新。' }
+    return dependencies.systemUpdates.status()
+  })
+  app.post('/v1/system/updates/apply', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    const input = request.body as ApplyKeikoUpdateInput
+    if (!input || Array.isArray(input) || typeof input !== 'object' || ![3, 4].includes(Object.keys(input).length) ||
+        Object.keys(input).some((key) => !['targetVersion', 'channel', 'registry', 'candidate'].includes(key)) ||
+        typeof input.targetVersion !== 'string' || typeof input.channel !== 'string' || !input.channel || input.channel.length > 128 ||
+        typeof input.registry !== 'string' || !input.registry || input.registry.length > 2048) {
+      throw Object.assign(new Error('更新请求必须包含完整的目标版本、通道和检查源快照。'), { code: 'INVALID_ARGUMENTS' })
+    }
+    try { compareKeikoVersions(input.targetVersion, input.targetVersion) }
+    catch { throw Object.assign(new Error('目标版本必须为完整 SemVer。'), { code: 'INVALID_ARGUMENTS' }) }
+    if (!dependencies.systemUpdates) throw Object.assign(new Error('当前安装不支持页面更新。'), { code: 'KEIKO_UPDATE_UNSUPPORTED_INSTALLATION' })
+    const key = request.headers['idempotency-key']
+    if (typeof key !== 'string') throw Object.assign(new Error('必须提供 Idempotency-Key。'), { code: 'INVALID_ARGUMENTS' })
+    return reply.status(202).send(await dependencies.systemUpdates.apply(key, input))
+  })
+
+  app.get('/v1/system/settings', async (_request, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    const current = settings().getSettings()
+    setEntityTag(reply, current.revision)
+    return current
+  })
+  app.put('/v1/system/settings', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    const updated = settings().updateSettings(request.body as UpdateSystemSettingsInput, parseIfMatch(request))
+    setEntityTag(reply, updated.revision)
+    return updated
+  })
+  app.post('/v1/system/updates/check', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    const service = settings()
+    const controller = new AbortController()
+    const onAborted = () => controller.abort()
+    const onClosed = () => { if (!reply.raw.writableFinished) controller.abort() }
+    request.raw.once('aborted', onAborted)
+    reply.raw.once('close', onClosed)
+    try { return await service.checkForUpdates(controller.signal) }
+    finally {
+      request.raw.removeListener('aborted', onAborted)
+      reply.raw.removeListener('close', onClosed)
+    }
+  })
+
+  // Web 目录选择直接浏览宿主文件夹，无需服务器具备图形桌面。
+  app.get('/v1/system/directories', async (request: FastifyRequest, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    const query = request.query as { path?: unknown; agentId?: unknown; sessionId?: unknown; permissionMode?: unknown }
+    if (
+      (query.path !== undefined && (typeof query.path !== 'string' || !query.path.trim() || query.path.length > 8192 || query.path.includes('\0'))) ||
+      (query.agentId !== undefined && (typeof query.agentId !== 'string' || !query.agentId.trim())) ||
+      (query.agentId === undefined && (query.sessionId !== undefined || query.permissionMode !== undefined))
+    ) {
+      throw Object.assign(new Error('path 必须为有效绝对路径，权限上下文须同时提供 agentId。'), { code: 'INVALID_ARGUMENTS' })
+    }
+    let mode: AccessMode = 'auto'
+    if (typeof query.agentId === 'string') {
+      const agentId = normalizeAgentId(query.agentId)
+      const agent = dependencies.agents?.get(agentId) ??
+        (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
+      if (!agent) throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
+      mode = await resolveDirectoryAccessMode(agent, dependencies.store, query)
+    }
+    return listSystemDirectories(dependencies.workspaceService, typeof query.path === 'string' ? query.path : homedir(), mode)
+  })
+
+  app.post('/v1/system/pick-directory', async (request: FastifyRequest) => {
+    const body = (request.body || {}) as { prompt?: string }
+    return pickDirectoryNative(body.prompt)
+  })
+
+  app.get('/v1/system/file-mentions', async (request: FastifyRequest, reply) => {
+    const query = request.query as { agentId?: unknown; path?: unknown; query?: unknown; sessionId?: unknown; permissionMode?: unknown }
+    if (
+      typeof query.agentId !== 'string' || !query.agentId.trim() ||
+      typeof query.path !== 'string' || !query.path.trim() ||
+      (query.query !== undefined && (typeof query.query !== 'string' || query.query.length > 256))
+    ) {
+      throw Object.assign(new Error('agentId/path must be non-empty strings and query at most 256 characters'), { code: 'INVALID_ARGUMENTS' })
+    }
+    const agentId = normalizeAgentId(query.agentId)
+    const agent = dependencies.agents?.get(agentId) ??
+      (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
+    if (!agent) throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
+    const mode = await resolveDirectoryAccessMode(agent, dependencies.store, query)
+    const directory = dependencies.workspaceService.resolveWorkingDirectory(query.path, mode)
+    const excludedRoots = mode === 'full' ? [] : dependencies.workspaceService.getResourceAccessScope(directory).excludedRoots
+    reply.header('Cache-Control', 'no-store')
+    return listFileMentions(directory, typeof query.query === 'string' ? query.query : '', excludedRoots)
+  })
+
+  app.get('/v1/system/file-preview', async (request: FastifyRequest, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    const query = request.query as { agentId?: unknown; directory?: unknown; path?: unknown; sessionId?: unknown; permissionMode?: unknown }
+    if (
+      typeof query.agentId !== 'string' || !query.agentId.trim() ||
+      typeof query.directory !== 'string' || !query.directory.trim() ||
+      typeof query.path !== 'string' || !query.path.trim() || query.path.length > 8192 || query.path.includes('\0')
+    ) {
+      throw Object.assign(new Error('agentId/directory/path must be non-empty strings with a valid file path'), { code: 'INVALID_ARGUMENTS' })
+    }
+    const agentId = normalizeAgentId(query.agentId)
+    const agent = dependencies.agents?.get(agentId) ??
+      (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
+    if (!agent) throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
+    const mode = await resolveDirectoryAccessMode(agent, dependencies.store, query)
+    const directory = dependencies.workspaceService.resolveWorkingDirectory(query.directory, mode)
+    const excludedRoots = mode === 'full' ? [] : dependencies.workspaceService.getResourceAccessScope(directory).excludedRoots
+    return readFilePreview(directory, query.path, excludedRoots)
+  })
+
+  app.get('/v1/system/git-status', async (request: FastifyRequest, reply) => {
+    const query = request.query as { agentId?: unknown; path?: unknown; sessionId?: unknown; permissionMode?: unknown }
+    if (
+      typeof query.agentId !== 'string' || !query.agentId.trim() ||
+      typeof query.path !== 'string' || !query.path.trim()
+    ) {
+      throw Object.assign(new Error('agentId and path must be non-empty strings'), { code: 'INVALID_ARGUMENTS' })
+    }
+    const agentId = normalizeAgentId(query.agentId)
+    const agent = dependencies.agents?.get(agentId) ??
+      (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
+    if (!agent) {
+      throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
+    }
+    const mode = await resolveDirectoryAccessMode(agent, dependencies.store, query)
+    const directory = dependencies.workspaceService.resolveWorkingDirectory(query.path, mode)
+    reply.header('Cache-Control', 'no-store')
+    return readGitStatus(directory)
+  })
+}

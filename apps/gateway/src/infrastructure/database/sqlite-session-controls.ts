@@ -1,0 +1,52 @@
+import type Database from 'better-sqlite3'
+import { isRunTerminalStatus, parseQuestionItems, type RunCancelReason, type RunQuestion, type RunStatus, type Session } from '@keiko/protocol'
+import { assertStoredRecord } from './sqlite-record-validation.js'
+import { stringifyStorageJson } from './sqlite-value-validation.js'
+import { SqliteSessionInputs } from './sqlite-session-inputs.js'
+
+/** Web 与渠道共用的会话切换；必须和接收/排重处于同一事务，旧指针不匹配时拒绝覆盖。 */
+export function replaceSessionRoute(db: Database.Database, expectedSessionId: string | null, session: Session): void {
+  assertTransaction(db)
+  const route = db.prepare('SELECT current_session_id AS id FROM session_routes WHERE session_key = ?')
+    .get(session.sessionKey) as { id: string | null } | undefined
+  if ((route?.id ?? null) !== expectedSessionId) throw Object.assign(new Error('Session route has changed'), { code: 'SESSION_ROUTE_CHANGED' })
+  if (expectedSessionId) db.prepare("UPDATE sessions SET status = 'archived' WHERE id = ? AND status = 'active'").run(expectedSessionId)
+  db.prepare('INSERT INTO sessions (id, session_key, agent_id, created_at) VALUES (?, ?, ?, ?)')
+    .run(session.id, session.sessionKey, session.agentId, session.createdAt)
+  db.prepare(`INSERT INTO session_routes (session_key, current_session_id, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(session_key) DO UPDATE SET current_session_id = excluded.current_session_id, updated_at = excluded.updated_at`)
+    .run(session.sessionKey, session.id, session.createdAt)
+}
+
+/** 统一登记取消意图及问题关闭；重复调用保留首次事实，执行器通过 Runtime.cancel 完成中断收口。 */
+export function requestRunCancellation(db: Database.Database, runId: string, timestamp: string, reason: RunCancelReason,
+  fromStatuses?: readonly RunStatus[]): boolean {
+  assertTransaction(db)
+  const run = db.prepare('SELECT session_id AS sessionId, status FROM runs WHERE id = ?').get(runId) as { sessionId: string; status: RunStatus } | undefined
+  if (!run || isRunTerminalStatus(run.status) || run.status === 'cancelling' || fromStatuses && !fromStatuses.includes(run.status)) return false
+  db.prepare("UPDATE runs SET status = 'cancelling', result_code = ?, updated_at = ? WHERE id = ?").run(reason, timestamp, runId)
+  const inputs = new SqliteSessionInputs(db)
+  if (inputs.queue(run.sessionId)) inputs.pause(run.sessionId, 'USER_CANCELLED')
+  let seq = (db.prepare('SELECT coalesce(max(seq),0) AS seq FROM run_events WHERE session_id = ? AND run_id = ? AND seq IS NOT NULL')
+    .get(run.sessionId, runId) as { seq: number }).seq
+  const append = (type: 'question.resolved' | 'run.cancel_requested', data: unknown) => {
+    const record = { sessionId: run.sessionId, runId, seq: ++seq, type, timestamp, data }
+    assertStoredRecord(db, record)
+    db.prepare('INSERT INTO run_events (session_id, run_id, seq, type, timestamp, data) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(run.sessionId, runId, seq, type, timestamp, stringifyStorageJson(data))
+  }
+  const questions = db.prepare("SELECT id, tool_call_id AS toolCallId, questions, created_at AS createdAt FROM run_questions WHERE run_id = ? AND status = 'pending'")
+    .all(runId) as { id: string; toolCallId: string; questions: string; createdAt: string }[]
+  for (const row of questions) {
+    const question: RunQuestion = { id: row.id, runId, toolCallId: row.toolCallId, questions: parseQuestionItems({ questions: JSON.parse(row.questions) }),
+      status: 'cancelled', answers: null, createdAt: row.createdAt, resolvedAt: timestamp }
+    db.prepare("UPDATE run_questions SET status = 'cancelled', resolved_at = ? WHERE id = ?").run(timestamp, row.id)
+    append('question.resolved', { question })
+  }
+  append('run.cancel_requested', { reason })
+  return true
+}
+
+function assertTransaction(db: Database.Database): void {
+  if (!db.inTransaction) throw Object.assign(new Error('Session controls require a business transaction'), { code: 'STORAGE_CONSISTENCY_ERROR' })
+}

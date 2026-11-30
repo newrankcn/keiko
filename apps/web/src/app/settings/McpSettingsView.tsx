@@ -1,0 +1,1060 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { createUuid } from '../../ui/uuid.js'
+import type {
+  McpServerView,
+} from '@keiko/protocol/gateway'
+import type {
+  McpToolDescriptor,
+  McpTransportConfig,
+} from '@keiko/protocol/domain'
+import {
+  AlertTriangle,
+  Eye,
+  EyeOff,
+  Globe,
+  Pencil,
+  Plus,
+  Power,
+  RefreshCw,
+  Server,
+  ShieldCheck,
+  Terminal,
+  TestTube2,
+  Trash2,
+} from 'lucide-react'
+import { Button } from '../../ui/button.js'
+import { isVersionConflictError, notifyVersionConflict } from '../../models/gateway/version-conflict.js'
+import { Input } from '../../ui/input.js'
+import { IconButton } from '../../ui/icon-button.js'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '../../ui/dialog.js'
+import {
+  createMcpServer,
+  deleteMcpServer,
+  discoverMcpTools,
+  listMcpServers,
+  listMcpTools,
+  testMcpServer,
+  updateMcpServer,
+} from '../../models/gateway/api.js'
+import { toast } from 'sonner'
+
+export interface McpSettingsViewProps {
+  searchQuery?: string
+}
+
+type TransportType = McpTransportConfig['type']
+
+/** MCP 环境变量或请求头键值对配置项 */
+interface McpVariableItem {
+  id: string
+  key: string
+  value: string
+  isExisting?: boolean
+  showPlaintext?: boolean
+}
+
+export type McpServerEditor =
+  | { mode: 'create' }
+  | { mode: 'edit'; server: McpServerView }
+
+/**
+ * MCP 服务管理视图（三栏设计规范）
+ *
+ * 中间栏：MCP Server 列表（支持搜索、状态卡片、快捷编辑/删除、新增）
+ * 右侧主区域：选中 Server 的运行状态指标、传输配置概览、凭据操作与 Tool Catalog
+ */
+export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
+  const [servers, setServers] = useState<McpServerView[]>([])
+  const [selectedId, setSelectedId] = useState<string>()
+  const [tools, setTools] = useState<McpToolDescriptor[]>([])
+  const [busy, setBusy] = useState(false)
+  const [serverEditor, setServerEditor] = useState<McpServerEditor | null>(null)
+
+  const selected = useMemo(
+    () => servers.find((server) => server.id === selectedId) ?? servers[0],
+    [servers, selectedId],
+  )
+
+  const refreshServers = useCallback(async () => {
+    const loaded = await listMcpServers()
+    setServers(loaded)
+    setSelectedId((current) =>
+      current && loaded.some((server) => server.id === current) ? current : loaded[0]?.id,
+    )
+  }, [])
+
+  useEffect(() => {
+    refreshServers().catch((error) => toast.error(error.message))
+  }, [refreshServers])
+
+  useEffect(() => {
+    let cancelled = false
+    if (!selected) {
+      setTools([])
+      return
+    }
+    listMcpTools(selected.id)
+      .then((result) => {
+        if (!cancelled) setTools(result.tools)
+      })
+      .catch(() => {
+        if (!cancelled) setTools([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selected])
+
+  const filteredServers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!q) return servers
+    return servers.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.id.toLowerCase().includes(q) ||
+        s.transport.type.toLowerCase().includes(q),
+    )
+  }, [servers, searchQuery])
+
+  const runBusy = async (operation: () => Promise<void>) => {
+    setBusy(true)
+    try {
+      await operation()
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error)
+      toast.error(formatMcpErrorMessage(raw))
+      await refreshServers().catch(() => undefined)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleServerSaved = (server: McpServerView) => {
+    setServers((current) => {
+      const index = current.findIndex((item) => item.id === server.id)
+      if (index < 0) return [...current, server]
+      const next = [...current]
+      next[index] = server
+      return next
+    })
+    setSelectedId(server.id)
+  }
+
+  const clearCredentials = async () => {
+    if (!selected) return
+    if (!window.confirm('确认清除此服务的所有已保存凭据？')) return
+    await runBusy(async () => {
+      const updated = await updateMcpServer(selected.id, {
+        expectedVersion: selected.version,
+        credentials: null,
+      })
+      handleServerSaved(updated)
+      toast.success('凭据已清除')
+    })
+  }
+
+  const testConnection = async () => {
+    if (!selected) return
+    await runBusy(async () => {
+      const result = await testMcpServer(selected.id)
+      toast.success(`连接成功（协议版本 ${result.protocolVersion}）`)
+      await refreshServers()
+    })
+  }
+
+  const discover = async () => {
+    if (!selected) return
+    await runBusy(async () => {
+      const result = await discoverMcpTools(selected.id)
+      setTools(result.tools)
+      await refreshServers()
+      if (result.warnings.length > 0) {
+        toast.warning(`已发现 ${result.tools.length} 个 Tool，存在告警`)
+      } else {
+        toast.success(`已发现 ${result.tools.length} 个 Tool`)
+      }
+    })
+  }
+
+  const toggle = async () => {
+    if (!selected) return
+    if (
+      selected.enabled &&
+      !window.confirm('禁用后，尚未发送的 MCP 调用会立即被拒绝。确认禁用？')
+    )
+      return
+
+    await runBusy(async () => {
+      let currentTarget = selected
+
+      // 若处于未启用状态且尚未完成 Tool 探测或配置已失效，启用时自动先行探测刷新
+      if (!selected.enabled && selected.catalogStatus !== 'fresh') {
+        toast.info('启用前需要探测 Tool 目录，正在连接并刷新...')
+        const discResult = await discoverMcpTools(selected.id)
+        setTools(discResult.tools)
+        if (discResult.warnings.length > 0) {
+          toast.warning(`Tool 探测完成（发现 ${discResult.tools.length} 个 Tool），存在告警`)
+        } else {
+          toast.success(`Tool 探测成功（发现 ${discResult.tools.length} 个 Tool）`)
+        }
+
+        const reloaded = await listMcpServers()
+        setServers(reloaded)
+        const updatedTarget = reloaded.find((s) => s.id === selected.id)
+        if (updatedTarget) {
+          currentTarget = updatedTarget
+        }
+      }
+
+      const updated = await updateMcpServer(currentTarget.id, {
+        expectedVersion: currentTarget.version,
+        enabled: !selected.enabled,
+      })
+      handleServerSaved(updated)
+      toast.success(updated.enabled ? 'MCP 服务已启用' : 'MCP 服务已禁用')
+    })
+  }
+
+  const remove = async (serverToRemove: McpServerView) => {
+    if (!window.confirm(`确认删除「${serverToRemove.name}」？此操作将清理 Server 配置与 Tool 缓存。`))
+      return
+    await runBusy(async () => {
+      await deleteMcpServer(serverToRemove.id, serverToRemove.version)
+      setServers((items) => items.filter((item) => item.id !== serverToRemove.id))
+      if (selectedId === serverToRemove.id) {
+        setSelectedId(undefined)
+      }
+      toast.success(`已删除「${serverToRemove.name}」`)
+    })
+  }
+
+  const selectedCredentialKeys = selected
+    ? selected.transport.type === 'stdio'
+      ? selected.transport.environmentKeys
+      : selected.transport.headerKeys
+    : []
+
+  return (
+    <div className="flex h-full min-h-0 flex-1 overflow-hidden bg-background">
+      {/* 中间栏：MCP Server 列表 */}
+      <div className="flex w-[310px] shrink-0 flex-col border-r border-border bg-card/60">
+        <div className="flex h-[48px] shrink-0 items-center justify-between border-b border-border px-4">
+          <span className="text-[14px] font-semibold text-foreground">MCP 服务</span>
+          <IconButton
+            aria-label="新增 MCP Server"
+            tooltip="新增 MCP Server"
+            size="icon-sm"
+            onClick={() => setServerEditor({ mode: 'create' })}
+          >
+            <Plus className="h-4 w-4" />
+          </IconButton>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto p-2 space-y-1">
+          {filteredServers.length === 0 ? (
+            <div className="p-4 text-center">
+              <p className="text-[12px] text-muted-foreground">
+                {searchQuery ? '未找到匹配的 MCP 服务' : '暂无 MCP Server'}
+              </p>
+              {!searchQuery && (
+                <button
+                  type="button"
+                  className="mt-3 flex h-16 w-full items-center justify-center gap-2 rounded-lg border border-dashed border-border text-[12px] text-muted-foreground transition hover:bg-accent/60"
+                  onClick={() => setServerEditor({ mode: 'create' })}
+                >
+                  <Plus className="h-4 w-4" />
+                  新增 Server
+                </button>
+              )}
+            </div>
+          ) : (
+            filteredServers.map((server) => {
+              const isSelected = selected?.id === server.id
+              return (
+                <div
+                  key={server.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setSelectedId(server.id)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') setSelectedId(server.id)
+                  }}
+                  className={`group relative flex min-h-[72px] cursor-pointer items-center justify-between rounded-lg px-3 py-2.5 transition-all outline-none ${
+                    isSelected
+                      ? 'bg-accent text-accent-foreground shadow-xs'
+                      : 'hover:bg-secondary/70 text-foreground'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1 pr-2">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate text-[13px] font-semibold">{server.id}</span>
+                      {!server.enabled && (
+                        <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                          已禁用
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 truncate text-[11px] text-muted-foreground">
+                      {server.transport.type} · {server.enabled ? '已启用' : '已禁用'} ·{' '}
+                      {server.connectionStatus === 'connected' ? '已连接' : '未连接'}
+                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-0.5 opacity-90 transition group-hover:opacity-100">
+                    <IconButton
+                      aria-label={`编辑${server.id}`}
+                      tooltip="编辑配置"
+                      size="icon-sm"
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        setServerEditor({ mode: 'edit', server })
+                      }}
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </IconButton>
+                    <IconButton
+                      aria-label={`删除${server.id}`}
+                      tooltip="删除 Server"
+                      size="icon-sm"
+                      className="text-destructive hover:text-destructive"
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        void remove(server)
+                      }}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </IconButton>
+                  </div>
+                </div>
+              )
+            })
+          )}
+        </div>
+      </div>
+
+      {/* 右侧主区域：选中的 Server 详情与工具管理 */}
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+        {selected ? (
+          <>
+            {/* 顶栏：标题与快捷操作栏 */}
+            <div className="flex h-[48px] shrink-0 items-center justify-between border-b border-border px-6">
+              <div className="min-w-0 flex items-center gap-3">
+                <h2 className="truncate text-[14px] font-semibold text-foreground">
+                  {selected.id}
+                </h2>
+                <span className="rounded bg-secondary px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                  {selected.transport.type}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 gap-1.5 text-xs text-foreground hover:text-primary"
+                  onClick={() => setServerEditor({ mode: 'edit', server: selected })}
+                  disabled={busy}
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  编辑配置
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 gap-1.5 text-xs text-foreground hover:text-primary"
+                  onClick={testConnection}
+                  disabled={busy}
+                >
+                  <TestTube2 className="h-3.5 w-3.5" />
+                  测试连接
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 gap-1.5 text-xs text-foreground hover:text-primary"
+                  onClick={discover}
+                  disabled={busy}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                  刷新 Tool
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 gap-1.5 text-xs text-foreground"
+                  onClick={toggle}
+                  disabled={busy}
+                >
+                  <Power className="h-3.5 w-3.5" />
+                  {selected.enabled ? '禁用' : '启用'}
+                </Button>
+              </div>
+            </div>
+
+            {/* 滚动详情内容区 */}
+            <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 space-y-6">
+              {/* 1. 基本状态指标 */}
+              <div className="rounded-lg border border-border bg-card p-4 space-y-2">
+                <h3 className="text-[13px] font-semibold text-foreground">运行状态</h3>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-[12px]">
+                  <div>
+                    <span className="text-muted-foreground">Catalog 状态：</span>
+                    <span className="font-medium ml-1">
+                      {formatCatalogStatus(selected.catalogStatus)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground">连接状态：</span>
+                    <span className="font-medium ml-1">
+                      {formatConnectionStatus(selected.connectionStatus)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground">凭据状态：</span>
+                    <span className="font-medium text-foreground ml-1">
+                      {selected.hasCredentials ? '已配置' : '未配置'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. 传输连接配置概览 */}
+              <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+                <div className="flex items-center justify-between border-b border-border pb-3">
+                  <div>
+                    <h3 className="text-[13px] font-semibold text-foreground">连接传输设置</h3>
+                    <p className="text-[11px] text-muted-foreground">
+                      {selected.transport.type === 'stdio'
+                        ? '本机子进程 (stdio)'
+                        : '远程 HTTP 服务 (Streamable HTTP)'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 gap-1 text-[11px]"
+                      onClick={() => setServerEditor({ mode: 'edit', server: selected })}
+                      disabled={busy}
+                    >
+                      <Pencil className="h-3 w-3" />
+                      编辑配置
+                    </Button>
+                    {selected.hasCredentials && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 gap-1 text-[11px] text-destructive hover:text-destructive"
+                        onClick={clearCredentials}
+                        disabled={busy}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        清除凭据
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-3 text-[12px]">
+                  <div>
+                    <span className="text-[11px] font-medium text-muted-foreground block mb-1">
+                      {selected.transport.type === 'stdio' ? '可执行命令 (Command)' : 'Streamable HTTP URL'}
+                    </span>
+                    <div className="flex items-center gap-2 rounded-md border border-border bg-secondary/40 px-3 py-1.5 font-mono text-[12px] text-foreground break-all">
+                      {selected.transport.type === 'stdio' ? (
+                        <Terminal className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <Globe className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                      )}
+                      <span>{selected.transport.type === 'stdio' ? selected.transport.command : selected.transport.url}</span>
+                    </div>
+                  </div>
+
+                  {selected.transport.type === 'stdio' && selected.transport.args.length > 0 && (
+                    <div>
+                      <span className="text-[11px] font-medium text-muted-foreground block mb-1">
+                        启动参数 (Args)
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {selected.transport.args.map((arg, idx) => (
+                          <span
+                            key={idx}
+                            className="rounded bg-secondary px-2 py-0.5 font-mono text-[11px] text-foreground"
+                          >
+                            {arg}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-border/60">
+                    <span className="text-[11px] font-medium text-muted-foreground block mb-1.5">
+                      {selected.transport.type === 'stdio' ? '环境变量 (Environment Variables)' : '请求头与密钥 (Headers)'}
+                    </span>
+                    {selectedCredentialKeys.length === 0 ? (
+                      <p className="text-[11px] text-muted-foreground">未配置环境变量或 Header</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {selectedCredentialKeys.map((key) => (
+                          <div
+                            key={key}
+                            className="flex items-center gap-1.5 rounded-md border border-border bg-secondary/30 px-2.5 py-1 text-[11px]"
+                          >
+                            <span className="font-mono font-medium text-foreground">{key}</span>
+                            {selected.hasCredentials && (
+                              <span className="flex items-center gap-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
+                                <ShieldCheck className="h-3 w-3" />
+                                已配置
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* 3. Tool Catalog */}
+              <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+                  <div>
+                    <h3 className="text-[13px] font-semibold text-foreground">
+                      Tool 目录
+                    </h3>
+                    <p className="text-[11px] text-muted-foreground">
+                      Agent 可按需搜索并激活已启用 Server 的 Tool
+                    </p>
+                  </div>
+                </div>
+
+                {selected.catalogStatus !== 'fresh' && (
+                  <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-[12px] text-amber-900 dark:text-amber-200">
+                    <div className="flex items-center gap-2">
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <span>
+                        {selected.catalogStatus === 'missing'
+                          ? '当前服务尚未探测 Tool 目录。点击「启用」或右侧「立即探测」即可自动探测并加载工具。'
+                          : '服务配置已发生变更，需重新探测 Tool 目录以确保工具清单最新。'}
+                      </span>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 shrink-0 text-xs border-amber-500/40 bg-background hover:bg-amber-500/20"
+                      onClick={discover}
+                      disabled={busy}
+                    >
+                      <RefreshCw className={`h-3 w-3 mr-1 ${busy ? 'animate-spin' : ''}`} />
+                      立即探测 Tool
+                    </Button>
+                  </div>
+                )}
+
+                <div className="divide-y divide-border">
+                  {tools.length === 0 ? (
+                    <div className="py-8 text-center text-[12px] text-muted-foreground">
+                      尚未探测到 Tool，请点击右上角「刷新 Tool」
+                    </div>
+                  ) : (
+                    tools.map((tool) => (
+                      <div key={tool.name} className="py-3 first:pt-0 space-y-1.5">
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="font-semibold text-[13px] text-foreground break-all">
+                            {tool.title ?? tool.name}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-muted-foreground">
+                          {tool.description || '无详细描述'}
+                        </p>
+                      </div>
+                    ))
+                  )}
+
+                </div>
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="flex flex-1 flex-col items-center justify-center text-[13px] text-muted-foreground">
+            <Server className="mb-2 h-8 w-8 stroke-[1.5]" />
+            <span>请在左侧选择或新增 MCP 服务</span>
+          </div>
+        )}
+      </section>
+
+      {/* 统一 MCP Server 新增/编辑模态弹窗 */}
+      <McpDialog
+        editor={serverEditor}
+        onOpenChange={(open) => !open && setServerEditor(null)}
+        onSaved={handleServerSaved}
+      />
+    </div>
+  )
+}
+
+/** MCP Server 新增与编辑弹窗组件 */
+function McpDialog({
+  editor,
+  onOpenChange,
+  onSaved,
+}: {
+  editor: McpServerEditor | null
+  onOpenChange: (open: boolean) => void
+  onSaved: (server: McpServerView) => void
+}) {
+  const editing = editor?.mode === 'edit' ? editor.server : null
+  const [type, setType] = useState<TransportType>('streamable-http')
+  const [id, setId] = useState('')
+  const [endpoint, setEndpoint] = useState('https://')
+  const [args, setArgs] = useState('')
+  const [variables, setVariables] = useState<McpVariableItem[]>([])
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    if (!editor) return
+    if (editor.mode === 'create') {
+      setType('streamable-http')
+      setId('')
+      setEndpoint('https://')
+      setArgs('')
+      setVariables([])
+    } else {
+      const server = editor.server
+      setType(server.transport.type)
+      setId(server.id)
+      setEndpoint(server.transport.type === 'stdio' ? server.transport.command : server.transport.url)
+      setArgs(server.transport.type === 'stdio' ? server.transport.args.join('\n') : '')
+      const keys =
+        server.transport.type === 'stdio'
+          ? server.transport.environmentKeys
+          : server.transport.headerKeys
+      setVariables(
+        keys.map((k) => ({
+          id: createUuid(),
+          key: k,
+          value: '',
+          isExisting: server.hasCredentials,
+          showPlaintext: false,
+        })),
+      )
+    }
+  }, [editor])
+
+  const addVariable = () => {
+    setVariables((list) => [
+      ...list,
+      { id: createUuid(), key: '', value: '', isExisting: false, showPlaintext: false },
+    ])
+  }
+
+  const removeVariable = (varId: string) => {
+    setVariables((list) => list.filter((item) => item.id !== varId))
+  }
+
+  const updateVariable = (varId: string, field: 'key' | 'value', val: string) => {
+    setVariables((list) =>
+      list.map((item) => (item.id === varId ? { ...item, [field]: val } : item)),
+    )
+  }
+
+  const toggleVariableVisibility = (varId: string) => {
+    setVariables((list) =>
+      list.map((item) =>
+        item.id === varId ? { ...item, showPlaintext: !item.showPlaintext } : item,
+      ),
+    )
+  }
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (saving) return
+
+    const cleanId = id.trim()
+    const cleanEndpoint = endpoint.trim()
+    if (!cleanId || !cleanEndpoint) return
+
+    const validVars = variables
+      .map((item) => ({
+        key: item.key.trim(),
+        value: item.value.trim(),
+        isExisting: item.isExisting,
+      }))
+      .filter((item) => item.key.length > 0 || item.value.length > 0)
+
+    const keyPattern =
+      type === 'stdio'
+        ? /^[A-Za-z_][A-Za-z0-9_]*$/
+        : /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+
+    for (const v of validVars) {
+      if (!v.key) {
+        toast.error('存在未填写名称的变量项')
+        return
+      }
+      if (!keyPattern.test(v.key)) {
+        toast.error(
+          type === 'stdio'
+            ? `环境变量名「${v.key}」不合法，只允许字母、数字和下划线，且不能以数字开头`
+            : `Header 名「${v.key}」不合法`,
+        )
+        return
+      }
+      if (!v.isExisting && !v.value) {
+        toast.error(`请为新变量「${v.key}」输入变量值`)
+        return
+      }
+      if (v.isExisting && editing && !editing.hasCredentials && !v.value) {
+        toast.error(`变量「${v.key}」尚未设置凭据值，请输入`)
+        return
+      }
+    }
+
+    const normalizedKeys =
+      type === 'stdio'
+        ? validVars.map((v) => v.key)
+        : validVars.map((v) => v.key.toLowerCase())
+    if (new Set(normalizedKeys).size !== validVars.length) {
+      toast.error('存在重复的变量名，请检查')
+      return
+    }
+
+    setSaving(true)
+    try {
+      const keys = validVars.map((v) => v.key)
+      const newTransport: McpTransportConfig =
+        type === 'stdio'
+          ? {
+              type: 'stdio',
+              command: cleanEndpoint,
+              args: splitLines(args),
+              environmentKeys: keys,
+            }
+          : {
+              type: 'streamable-http',
+              url: cleanEndpoint,
+              headerKeys: keys,
+            }
+
+      if (!editing) {
+        let server = await createMcpServer({
+          id: cleanId,
+          name: cleanId,
+          transport: newTransport,
+        })
+
+        if (keys.length > 0) {
+          const credentials: Record<string, string> = {}
+          for (const v of validVars) {
+            if (v.value) credentials[v.key] = v.value
+          }
+          if (Object.keys(credentials).length > 0) {
+            server = await updateMcpServer(server.id, {
+              expectedVersion: server.version,
+              credentials,
+            })
+          }
+        }
+
+        onSaved(server)
+        onOpenChange(false)
+        toast.success(`MCP 服务「${server.id}」已添加`)
+      } else {
+        let currentServer = editing
+        const transportChanged =
+          JSON.stringify(newTransport) !== JSON.stringify(editing.transport)
+
+        if (transportChanged) {
+          currentServer = await updateMcpServer(editing.id, {
+            expectedVersion: currentServer.version,
+            transport: newTransport,
+          })
+        }
+
+        const credentialUpdates: Record<string, string> = {}
+        for (const v of validVars) {
+          if (v.value) {
+            credentialUpdates[v.key] = v.value
+          }
+        }
+
+        if (keys.length === 0 && editing.hasCredentials) {
+          currentServer = await updateMcpServer(editing.id, {
+            expectedVersion: currentServer.version,
+            credentials: null,
+          })
+        } else if (Object.keys(credentialUpdates).length > 0) {
+          currentServer = await updateMcpServer(editing.id, {
+            expectedVersion: currentServer.version,
+            credentials: credentialUpdates,
+          })
+        }
+
+        onSaved(currentServer)
+        onOpenChange(false)
+        toast.success(`MCP 服务「${currentServer.id}」配置已更新`)
+      }
+    } catch (error) {
+      if (isVersionConflictError(error)) {
+        notifyVersionConflict({
+          resourceLabel: 'MCP 服务配置',
+          onRefresh: () => {
+            onOpenChange(false)
+            window.dispatchEvent(new Event('focus'))
+          },
+        })
+      } else {
+        toast.error(`保存失败: ${(error as Error).message}`)
+      }
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open={Boolean(editor)} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[calc(100vh-32px)] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>{editing ? `编辑 MCP 服务 (${editing.id})` : '新增 MCP 服务'}</DialogTitle>
+          <DialogDescription>
+            {editing
+              ? '修改 MCP 服务的连接传输参数及环境变量/Header 密钥'
+              : '配置 Model Context Protocol 扩展工具服务'}
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={submit} className="space-y-4">
+          <div className="grid grid-cols-2 gap-1 rounded-md border border-input p-1">
+            <Button
+              type="button"
+              size="sm"
+              variant={type === 'streamable-http' ? 'secondary' : 'ghost'}
+              onClick={() => {
+                setType('streamable-http')
+                if (!editing) setEndpoint('https://')
+              }}
+            >
+              Streamable HTTP
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={type === 'stdio' ? 'secondary' : 'ghost'}
+              onClick={() => {
+                setType('stdio')
+                if (!editing) setEndpoint('')
+              }}
+            >
+              stdio 本机进程
+            </Button>
+          </div>
+
+          <div>
+            <label className="text-[12px] font-medium text-foreground mb-1 block">
+              Server 唯一标识 (ID)
+            </label>
+            <Input
+              placeholder="例如: github-tools"
+              value={id}
+              onChange={(e) => setId(e.target.value)}
+              disabled={Boolean(editing)}
+              required
+            />
+            {editing && (
+              <p className="mt-1 text-[10px] text-muted-foreground">服务标识创建后不可更改</p>
+            )}
+          </div>
+
+          <div>
+            <label className="text-[12px] font-medium text-foreground mb-1 block">
+              {type === 'stdio' ? '可执行命令 (Command)' : 'Streamable HTTP URL'}
+            </label>
+            <Input
+              placeholder={type === 'stdio' ? '例如: npx' : 'https://mcp.example.com/sse'}
+              value={endpoint}
+              onChange={(e) => setEndpoint(e.target.value)}
+              required
+            />
+          </div>
+
+          {type === 'stdio' && (
+            <div>
+              <label className="text-[12px] font-medium text-foreground mb-1 block">
+                运行参数（每行一个）
+              </label>
+              <textarea
+                className="min-h-16 w-full rounded-md border border-input bg-card p-2 text-[12px] font-mono outline-none focus:ring-2 focus:ring-ring"
+                placeholder="-y&#10;@modelcontextprotocol/server-github"
+                value={args}
+                onChange={(e) => setArgs(e.target.value)}
+              />
+            </div>
+          )}
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <div>
+                <label className="text-[12px] font-medium text-foreground block">
+                  {type === 'stdio' ? '环境变量 (Environment Variables)' : '请求头与密钥 (Headers)'}
+                </label>
+                <p className="text-[10px] text-muted-foreground">
+                  可选配置：服务运行所需的环境变量或请求头及对应值
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1 text-[11px]"
+                onClick={addVariable}
+              >
+                <Plus className="h-3 w-3" />
+                {type === 'stdio' ? '添加变量' : '添加 Header'}
+              </Button>
+            </div>
+
+            {variables.length === 0 ? (
+              <div className="rounded-md border border-dashed border-border py-3 text-center text-[12px] text-muted-foreground">
+                暂未配置{type === 'stdio' ? '环境变量' : '请求头'}（可选）
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="grid grid-cols-[1fr_1fr_32px] gap-2 px-1 text-[10px] font-medium text-muted-foreground">
+                  <span>{type === 'stdio' ? '变量名' : 'Header 名称'}</span>
+                  <span>{type === 'stdio' ? '变量值 / 凭据' : 'Header 密钥值'}</span>
+                  <span />
+                </div>
+                {variables.map((item) => (
+                  <div key={item.id} className="grid grid-cols-[1fr_1fr_32px] items-center gap-2">
+                    <Input
+                      placeholder={type === 'stdio' ? '如 GITHUB_TOKEN' : '如 Authorization'}
+                      value={item.key}
+                      onChange={(e) => updateVariable(item.id, 'key', e.target.value)}
+                      className="h-8 font-mono text-[12px]"
+                    />
+                    <div className="relative">
+                      <Input
+                        type={item.showPlaintext ? 'text' : 'password'}
+                        autoComplete="off"
+                        placeholder={
+                          item.isExisting && !item.value
+                            ? '已安全保存（留空保持不变）'
+                            : '输入变量值'
+                        }
+                        value={item.value}
+                        onChange={(e) => updateVariable(item.id, 'value', e.target.value)}
+                        className="h-8 pr-8 font-mono text-[12px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => toggleVariableVisibility(item.id)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                        tabIndex={-1}
+                        title={item.showPlaintext ? '隐藏明文' : '显示明文'}
+                      >
+                        {item.showPlaintext ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                    <IconButton
+                      aria-label="删除变量"
+                      type="button"
+                      size="icon-sm"
+                      tooltip="删除"
+                      className="text-muted-foreground hover:text-destructive"
+                      onClick={() => removeVariable(item.id)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </IconButton>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            <Button
+              type="submit"
+              disabled={saving || !id.trim() || !endpoint.trim()}
+            >
+              {saving ? '保存中...' : editing ? '保存配置' : '确认添加'}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function splitLines(value: string): string[] {
+  return value
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+/** 格式化 MCP Catalog 状态标签 */
+function formatCatalogStatus(status: McpServerView['catalogStatus']) {
+  switch (status) {
+    case 'fresh':
+      return <span className="text-emerald-600 dark:text-emerald-400">已就绪</span>
+    case 'stale':
+      return <span className="text-amber-600 dark:text-amber-400">需重新探测</span>
+    case 'missing':
+    default:
+      return <span className="text-orange-600 dark:text-orange-400">未探测 Tool</span>
+  }
+}
+
+/** 格式化 MCP 连接状态标签 */
+function formatConnectionStatus(status?: string) {
+  switch (status) {
+    case 'connected':
+      return <span className="text-emerald-600 dark:text-emerald-400">已连接</span>
+    case 'connecting':
+      return <span className="text-blue-600 dark:text-blue-400">连接中</span>
+    case 'retrying':
+      return <span className="text-amber-600 dark:text-amber-400">重试中</span>
+    case 'disconnected':
+    default:
+      return <span className="text-muted-foreground">未连接</span>
+  }
+}
+
+/** 将 Gateway MCP 错误转换为通俗易懂的中文指引 */
+function formatMcpErrorMessage(message: string): string {
+  if (message.includes('MCP tool discovery is required')) {
+    return '启用服务前必须先完成 Tool 探测，请点击「刷新 Tool」或「立即探测」'
+  }
+  if (message.includes('MCP server configuration changed after discovery')) {
+    return '服务配置在探测后发生变动，请先点击「刷新 Tool」更新工具目录'
+  }
+  if (message.includes('MCP credentials are still updating')) {
+    return '凭据更新尚未完成，请先确认凭据更新'
+  }
+  if (message.includes('Required MCP credentials are missing')) {
+    return '缺少必需的环境变量或凭据，请先在传输设置中配置凭据'
+  }
+  if (message.includes('MCP connection failed') || message.includes('ECONNREFUSED')) {
+    return `MCP 服务连接失败：${message}`
+  }
+  if (message.includes('MCP server is being deleted')) {
+    return 'MCP 服务正在删除中，无法执行该操作'
+  }
+  if (message.includes('MCP server version conflict')) {
+    return '服务版本冲突，配置可能已被更新，已自动刷新最新状态'
+  }
+  return message
+}

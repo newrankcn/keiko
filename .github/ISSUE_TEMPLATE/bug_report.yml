@@ -1,0 +1,79 @@
+name: Bug Report / 缺陷反馈
+description: Report a bug or unexpected behavior in Keiko / 反馈 Keiko 中的缺陷或异常行为
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! Please provide enough context so maintainers can reproduce it quickly.
+        感谢反馈问题！请尽可能补充复现信息以便定位。
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component / 所属模块
+      options:
+        - Gateway & CLI (apps/gateway)
+        - Web Console (apps/web)
+        - Pi Runtime (packages/pi-runtime)
+        - MCP Runtime (packages/mcp-runtime)
+        - Workspace & Worktrees (packages/workspace)
+        - Extension System (packages/extension-*)
+        - Protocol (packages/protocol)
+        - Desktop Launcher (apps/desktop)
+        - Build / Docs / Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Keiko Version / 版本号
+      description: Output of `keiko --version` or commit hash / `keiko --version` 输出或 Commit 哈希
+      placeholder: e.g. 0.2.12
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / 运行环境
+      description: OS, CPU arch, Node.js version, pnpm version, and browser (if Web) / 操作系统、架构、Node.js 版本、pnpm 版本及浏览器信息
+      placeholder: |
+        - OS: macOS 15.x (arm64)
+        - Node.js: 24.18.0
+        - pnpm: 11.10.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Steps to Reproduce / 问题描述与复现步骤
+      description: Clear steps to reproduce the issue / 请列出可复现的操作步骤
+      placeholder: |
+        1. Start Gateway with ...
+        2. Run ...
+        3. Observe error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior / 预期行为与实际表现
+      placeholder: |
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots / 日志或截图（请先脱敏）
+      description: Please redact Gateway tokens, API keys, and private paths before pasting / 粘贴前请移除 Token、API Key 等敏感信息
+      render: shell
+    validations:
+      required: false

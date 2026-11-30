@@ -1,0 +1,283 @@
+import { parseContentReferences, parseImageAttachmentIds, parseQuestionResolution } from '@keiko/protocol'
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
+import type {
+  SessionStore,
+  TaskRuntime,
+} from '@keiko/protocol'
+import { isRunTerminalStatus, parseSessionKey } from '@keiko/protocol'
+import type { RunEventPage } from '@keiko/protocol/gateway'
+import { isAllowedOrigin } from '../security.js'
+
+/** 注册 Run 控制、状态查询与可续读 SSE；额外来源与 HTTP 共用已解析的启动白名单。 */
+export function registerRunRoutes(
+  app: FastifyInstance,
+  dependencies: {
+    store: SessionStore
+    runtime: TaskRuntime
+  },
+  allowedOrigins: readonly string[] = [],
+): void {
+  const { store, runtime } = dependencies
+  let closing = false
+  const streams = new Set<() => void>()
+  app.addHook('preClose', async () => {
+    closing = true
+    for (const close of streams) close()
+  })
+
+  app.post('/v1/sessions/:sessionId/runs', async (request: FastifyRequest, reply: FastifyReply) => {
+    const { sessionId } = request.params as { sessionId: string }
+    const idempotencyKey = request.headers['idempotency-key'] as string
+    if (!idempotencyKey) {
+      const err = new Error('Idempotency-Key header is required')
+      ;(err as Error & { code: string }).code = 'MISSING_IDEMPOTENCY_KEY'
+      throw err
+    }
+
+    const body = request.body as { input?: unknown; attachmentIds?: unknown; references?: unknown } | undefined
+    if (
+      !body || typeof body !== 'object' || Array.isArray(body) ||
+      Object.keys(body).some((key) => key !== 'input' && key !== 'attachmentIds' && key !== 'references') ||
+      typeof body.input !== 'string'
+    ) {
+      const err = new Error('input string is required in request body')
+      ;(err as Error & { code: string }).code = 'INVALID_ARGUMENTS'
+      throw err
+    }
+
+    const attachmentIds = parseImageAttachmentIds(body.attachmentIds)
+    const references = parseContentReferences(body.references)
+    if (!body.input.trim() && !attachmentIds.length && !references.length) throw Object.assign(new Error('请输入文字、添加图片或引用内容'), { code: 'INVALID_ARGUMENTS' })
+    const session = await store.getSession(sessionId)
+    if (!session) {
+      throw Object.assign(new Error(`Session not found: ${sessionId}`), {
+        code: 'SESSION_NOT_FOUND',
+      })
+    }
+    const sessionParts = parseSessionKey(session.sessionKey)
+    await store.assertSessionUsable(session.id)
+    if (sessionParts.kind !== 'local') {
+      throw Object.assign(new Error('HTTP clients cannot drive external channel Sessions'), {
+        code: 'SESSION_CHANNEL_MISMATCH',
+      })
+    }
+
+    const baseSessionKey = session.sessionKey
+    const runHandle = await runtime.start({
+      sessionId,
+      input: body.input,
+      attachmentIds,
+      references,
+      idempotencyKey,
+      execution: {
+        version: 1,
+        runtimeKey: baseSessionKey,
+        baseSessionKey,
+        origin: { kind: 'local' },
+      },
+    })
+
+    reply.status(202).send({ run: runHandle })
+  })
+
+  app.post('/v1/runs/:runId/input', async (request: FastifyRequest, reply: FastifyReply) => {
+    const { runId } = request.params as { runId: string }
+    const idempotencyKey = requireOperationKey(request)
+    const body = request.body as { input?: unknown; attachmentIds?: unknown; references?: unknown } | undefined
+    if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.input !== 'string' ||
+        Object.keys(body).some((key) => key !== 'input' && key !== 'attachmentIds' && key !== 'references')) {
+      throw Object.assign(new Error('input string is required'), { code: 'INVALID_ARGUMENTS' })
+    }
+    const handle = await runtime.reopen(runId, { kind: 'edit', input: body.input, idempotencyKey,
+      ...(body.attachmentIds !== undefined ? { attachmentIds: parseImageAttachmentIds(body.attachmentIds) } : {}),
+      ...(body.references !== undefined ? { references: parseContentReferences(body.references) } : {}) })
+    return reply.status(202).send({ run: handle })
+  })
+
+  app.post('/v1/runs/:runId/continue', async (request: FastifyRequest, reply: FastifyReply) => {
+    const { runId } = request.params as { runId: string }
+    const idempotencyKey = requireOperationKey(request)
+    if (request.body !== undefined && (!request.body || typeof request.body !== 'object' || Array.isArray(request.body) || Object.keys(request.body).length)) {
+      throw Object.assign(new Error('Continue accepts no input body'), { code: 'INVALID_ARGUMENTS' })
+    }
+    return reply.status(202).send({ run: await runtime.reopen(runId, { kind: 'continue', idempotencyKey }) })
+  })
+
+  app.get('/v1/runs/:runId', async (request: FastifyRequest) => {
+    const { runId } = request.params as { runId: string }
+    const run = await store.getRun(runId)
+    if (!run) {
+      const err = new Error(`Run not found: ${runId}`)
+      ;(err as Error & { code: string }).code = 'RUN_NOT_FOUND'
+      throw err
+    }
+
+    const pendingApproval =
+      run.status === 'waiting_approval' ? await store.getPendingApprovalByRun(runId) : null
+    const pendingQuestion = run.status === 'waiting_input' ? await store.getPendingQuestionByRun(runId) : null
+    return { run, pendingApproval, pendingQuestion }
+  })
+
+  app.post('/v1/runs/:runId/questions/:questionId/answer', async (request: FastifyRequest) => {
+    const { runId, questionId } = request.params as { runId: string; questionId: string }
+    const question = await store.getQuestion(runId, questionId)
+    if (!question) throw Object.assign(new Error('问题不存在'), { code: 'QUESTION_NOT_FOUND' })
+    const resolution = parseQuestionResolution(question, request.body)
+    return { question: await store.resolveQuestionAtomic(runId, questionId, resolution) }
+  })
+
+  app.post('/v1/runs/:runId/cancel', async (request: FastifyRequest) => {
+    const { runId } = request.params as { runId: string }
+    const handle = await runtime.cancel(runId)
+    return { run: handle }
+  })
+
+  app.post('/v1/runs/:runId/resume', async (request: FastifyRequest) => {
+    const { runId } = request.params as { runId: string }
+    const handle = await runtime.resume(runId)
+    return { run: handle }
+  })
+
+  app.get('/v1/runs/:runId/events', async (request: FastifyRequest, reply: FastifyReply) => {
+    const { runId } = request.params as { runId: string }
+    const query = request.query as { after?: string; limit?: string }
+
+    const run = await store.getRunState(runId)
+    if (!run) {
+      const err = new Error(`Run not found: ${runId}`)
+      ;(err as Error & { code: string }).code = 'RUN_NOT_FOUND'
+      throw err
+    }
+
+    const lastEventIdHeader = request.headers['last-event-id'] as string | undefined
+    const afterSeq = parseEventCursor(lastEventIdHeader || query.after)
+    const lastEventSeq = await store.getLastEventSeq(runId)
+    if (afterSeq > lastEventSeq) {
+      const err = new Error(`Event cursor ${afterSeq} is beyond the latest event ${lastEventSeq}`)
+      ;(err as Error & { code: string }).code = 'INVALID_ARGUMENTS'
+      throw err
+    }
+
+    // 同一事件端点支持短请求分页，后台适配器不必持有 SSE 长连接或另一份投递事实。
+    if (request.headers.accept === 'application/json') {
+      const limit = query.limit === undefined ? 50 : Number(query.limit)
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+        throw Object.assign(new Error('limit must be an integer from 1 to 100'), { code: 'INVALID_ARGUMENTS' })
+      }
+      const events = await store.getEvents(runId, afterSeq, limit)
+      const nextCursor = events.at(-1)?.seq ?? afterSeq
+      const current = await store.getRunState(runId)
+      const page: RunEventPage = {
+        events,
+        tools: await store.listToolInvocationsByRun(runId),
+        nextCursor,
+        done: Boolean(current && isRunTerminalStatus(current.status) && nextCursor >= await store.getLastEventSeq(runId)),
+      }
+      reply.header('Cache-Control', 'no-store')
+      return page
+    }
+
+    const originHeader = request.headers.origin as string | undefined
+    const sseHeaders: Record<string, string> = {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    }
+    if (originHeader && isAllowedOrigin(originHeader, allowedOrigins)) {
+      sseHeaders['Access-Control-Allow-Origin'] = originHeader
+    }
+
+    if (closing) {
+      throw Object.assign(new Error('Gateway is closing'), { code: 'GATEWAY_NOT_READY' })
+    }
+    reply.raw.writeHead(200, sseHeaders)
+
+    let currentCursor = afterSeq
+    let isClientClosed = false
+    let notified = false
+    let wake: (() => void) | undefined
+    // 注册先于首次补读；事务提交只唤醒，数据仍从持久游标读取。
+    const unsubscribe = store.subscribeEvents(run.agentId, () => { notified = true; wake?.() })
+    const closeStream = () => {
+      isClientClosed = true
+      wake?.()
+      reply.raw.end()
+    }
+    streams.add(closeStream)
+    reply.raw.once('close', closeStream)
+
+    try {
+      while (!isClientClosed) {
+        notified = false
+        const events = await store.getEvents(runId, currentCursor, 50)
+        for (const event of events) {
+          if (isClientClosed) return
+          await writeSseEvent(reply, event)
+          currentCursor = event.seq
+        }
+
+        if (isClientClosed) return
+        const currentRunState = await store.getRunState(runId)
+        if (isClientClosed) return
+        if (currentRunState && isRunTerminalStatus(currentRunState.status)) {
+          // 终态可能在读取本批次期间提交；继续排空全部已持久化事件，不能截断续读。
+          const latestSeq = await store.getLastEventSeq(runId)
+          if (currentCursor < latestSeq) continue
+          reply.raw.end()
+          return
+        }
+
+        if (events.length === 50 || notified) continue
+        await new Promise<void>((resolve) => {
+          const done = () => { clearTimeout(timer); wake = undefined; resolve() }
+          const timer = setTimeout(done, 2_000)
+          wake = done
+          if (notified || isClientClosed) done()
+        })
+      }
+    } finally {
+      unsubscribe()
+      wake?.()
+      streams.delete(closeStream)
+      reply.raw.removeListener('close', closeStream)
+    }
+  })
+}
+
+async function writeSseEvent(
+  reply: FastifyReply,
+  event: { runId: string; seq: number; type: string; timestamp: string; data: unknown },
+): Promise<void> {
+  if (reply.raw.destroyed || reply.raw.writableEnded) return
+  if (reply.raw.write(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)) return
+  // 慢客户端只保留当前事件的发送缓冲；断开和关闭都会释放等待。
+  await new Promise<void>((resolve) => {
+    const done = () => { reply.raw.removeListener('drain', done); reply.raw.removeListener('close', done); resolve() }
+    reply.raw.once('drain', done)
+    reply.raw.once('close', done)
+    if (reply.raw.destroyed || reply.raw.writableEnded) done()
+  })
+}
+
+function parseEventCursor(value: string | undefined): number {
+  if (value === undefined || value === '') return 0
+  if (!/^(0|[1-9]\d*)$/.test(value)) {
+    const err = new Error(`Invalid event cursor: ${value}`)
+    ;(err as Error & { code: string }).code = 'INVALID_ARGUMENTS'
+    throw err
+  }
+  const cursor = Number(value)
+  if (!Number.isSafeInteger(cursor)) {
+    const err = new Error(`Event cursor is out of range: ${value}`)
+    ;(err as Error & { code: string }).code = 'INVALID_ARGUMENTS'
+    throw err
+  }
+  return cursor
+}
+
+/** 显式重开操作必须带独立幂等键，避免网络重试重复清理或执行。 */
+function requireOperationKey(request: FastifyRequest): string {
+  const key = request.headers['idempotency-key']
+  if (typeof key !== 'string' || !key.trim()) throw Object.assign(new Error('Idempotency-Key header is required'), { code: 'MISSING_IDEMPOTENCY_KEY' })
+  return key
+}

@@ -1,0 +1,35 @@
+{
+  "name": "@keiko/gateway-client",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/newrankcn/keiko#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/newrankcn/keiko.git",
+    "directory": "packages/gateway-client"
+  },
+  "bugs": {
+    "url": "https://github.com/newrankcn/keiko/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc"
+  },
+  "dependencies": {
+    "@keiko/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@keiko/typescript-config": "workspace:*",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}
