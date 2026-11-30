@@ -170,7 +170,7 @@ internal static class Guardian
         if (!info.Exists) info.Create();
         if ((info.Attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException("lease 不能经链接访问。");
         var current = info.GetAccessControl();
-        if (current.GetOwner(typeof(SecurityIdentifier)).Value != sid.Value) throw new InvalidOperationException("lease 目录归属不符。");
+        if (current.GetOwner(typeof(SecurityIdentifier))?.Value != sid.Value) throw new InvalidOperationException("lease 目录归属不符。");
         var security = new DirectorySecurity(); security.SetOwner(sid); security.SetAccessRuleProtection(true, false);
         foreach (var identity in new[] { sid, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null) })
             security.AddAccessRule(new FileSystemAccessRule(identity, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));

@@ -235,7 +235,7 @@ async function buildWindows(value, record, work, identity, sourceRoot) {
   const hostFilesBytes = jsonBytes(hostFiles);
   fs.writeFileSync(path.join(payload, 'resources/keiko-desktop-files.json'), hostFilesBytes);
   const output = path.join(work, 'output'); fs.mkdirSync(output);
-  await run(value.iscc ?? 'ISCC.exe', [`/DAppVersion=${value.appVersion}`, `/DTargetArch=${value.target.split('-')[1]}`,
+  await run(value.iscc ?? 'ISCC.exe', ['/Q', `/DAppVersion=${value.appVersion}`, `/DTargetArch=${value.target.split('-')[1]}`,
     `/DSourceDir=${payload}`, `/DOutputPath=${output}`,
     ...(value.certificate ? [`/DSignCertificate=${value.certificate}`, `/Skeiko=signtool.exe sign /sha1 ${value.certificate} /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $f`] : []),
     path.join(sourceRoot, 'apps/desktop/windows/installer.iss')]);
