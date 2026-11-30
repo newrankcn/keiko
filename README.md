@@ -2,52 +2,78 @@
 
 English | [简体中文](./README.zh-CN.md)
 
+[![CI](https://github.com/newrankcn/keiko/actions/workflows/ci.yml/badge.svg)](https://github.com/newrankcn/keiko/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/newrankcn/keiko?include_prereleases)](https://github.com/newrankcn/keiko/releases)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D24.18.0-339933.svg)](./.nvmrc)
 [![pnpm](https://img.shields.io/badge/pnpm-11.10.0-F69220.svg)](./package.json)
 
-**Keiko** is a local-first AI Agent service and control plane for coding and automation workflows. It pairs a deterministic execution runtime (`Pi AgentSession`) with strict human-in-the-loop side-effect approvals, SQLite persistence, resumable SSE streaming, MCP tool integration, and a typed Host/Client extension architecture.
+**Keiko** is a local-first AI Agent service and control plane for coding and automation workflows. Built on the Pi `AgentSession` runtime, it combines strict human-in-the-loop side-effect approvals, SQLite persistence with crash recovery, resumable SSE streaming, MCP tool integration, and a typed Host/Client extension architecture.
+
+[Highlights](#highlights) · [Getting Started](#getting-started) · [Architecture](#architecture-overview) · [Extensions](#extensions--examples) · [Documentation](#documentation) · [Contributing](#contributing)
 
 ---
 
 ## Highlights
 
-- **Deterministic Local Execution**: Built around Pi `AgentSession` with explicit `Agent → Session → Run` lifecycle management, SQLite-backed persistence, and safe crash recovery.
+- **Deterministic Local Execution & Safe Recovery**: Manages explicit `Agent → Session → Run` lifecycles over Fastify + SQLite (Drizzle ORM), enforcing at most one active Run per Session (`409 WORKSPACE_BUSY`) while allowing concurrent runs across sessions and safe restart recovery.
 - **Strict Side-Effect & Path Safety**: Read-only tools (`read`, `grep`, `find`, `ls`) and mutating/shell tools (`edit`, `write`, `bash`, `powershell`) pass through Keiko's `allow` / `ask` / `deny` policy layer with pre-dispatch intent persistence, approval snapshots, and excluded-root protection.
-- **Projects, Multi-Agent Routing & Git Worktrees**: Organize sessions under projects with primary and additional folders, route independent agents, and isolate concurrent work using Git worktrees — with at most one active Run per Session (`409 WORKSPACE_BUSY`).
-- **MCP, Skills & Extension Ecosystem**: Connect stdio or Streamable HTTP MCP servers with tool discovery caching, manage reusable Skills, and build standalone Host/Client plugins via [`@keiko/extension-api`](./packages/extension-api).
-- **Web Console & CLI**: Includes a React 19 + Vite Web Console (supporting slash commands, `@` file references, inline Mermaid rendering, approval cards, and dark/light themes), a `keiko` CLI / service manager, and native desktop launcher scaffolding.
+- **Multi-Provider Models & Interactive Console**: Configure OpenAI (Responses / Chat Completions), Anthropic Messages, or Google Gemini providers in the React 19 + Vite Web Console. Includes `/plan` planning mode, `/compact` context compaction, `@` file references, inline selection quoting, Mermaid rendering, and dark/light themes.
+- **Projects, Git Worktrees & Built-in File Editor**: Organize sessions under multi-folder projects, isolate concurrent tasks with Git worktrees, and browse or edit files across workspace roots using the built-in CodeMirror 6 editor with per-file `ETag` optimistic locking.
+- **MCP, Skills & Typed Extension Ecosystem**: Connect stdio or Streamable HTTP MCP servers with tool discovery caching, manage reusable Skills, and build standalone Host/Client plugins via [`@keiko/extension-api`](./packages/extension-api) without touching core internals.
+- **Flexible Deployment**: Run via the native desktop launcher (macOS menu bar / Windows system tray), install as a self-contained CLI and background service (no local Node.js required), or develop directly from source.
 
 ---
 
-## Architecture Overview
+## Getting Started
 
-```text
-  Web Console (apps/web)   ·   CLI (keiko)   ·   External Extensions
-                              │  HTTP / Resumable SSE
-                              ▼
-             Gateway Service (apps/gateway · Fastify + SQLite)
-        ┌──────────────┬───────────────┬──────────────────┐
-        ▼              ▼               ▼                  ▼
-   pi-runtime     mcp-runtime     workspace        extension-runtime
-        └──────────────┴───────────────┴──────────────────┘
-                              │  Single source of truth
-                              ▼
-                     @keiko/protocol
+Keiko supports **macOS**, **Windows**, and **Linux (glibc)** on both `x64` and `arm64`. Choose the setup that best fits your workflow:
+
+### Option 1: Desktop App (macOS & Windows)
+
+Download the latest installer from [GitHub Releases](https://github.com/newrankcn/keiko/releases):
+
+- **macOS**: `Keiko-<version>-darwin-arm64.dmg` (Apple Silicon) or `Keiko-<version>-darwin-x64.dmg` (Intel)
+- **Windows**: `Keiko-<version>-win32-x64-setup.exe` or `Keiko-<version>-win32-arm64-setup.exe`
+
+Launch **Keiko** to start the local Gateway automatically and open the Web Console from the menu bar or system tray.
+
+> **Note**: Pre-built desktop installers are currently unsigned. See [Gateway Installation & Desktop Guide](./docs/gateway-installation.md) for platform launch details and update instructions.
+
+### Option 2: CLI & Service Installer (No Node.js Required)
+
+Install the self-contained service bundle and `keiko` CLI directly from GitHub Releases:
+
+**macOS / Linux (glibc)** — run as your normal user (do not wrap the installer with `sudo`):
+
+```sh
+curl -fsSL https://github.com/newrankcn/keiko/releases/download/channels/install.sh | bash
 ```
 
-Workspace dependencies strictly flow one way: `apps/*` → `packages/*` → `packages/protocol`.
+**Windows (PowerShell 5.1+)**:
 
----
+```powershell
+irm https://github.com/newrankcn/keiko/releases/download/channels/install.ps1 | iex
+```
 
-## Quick Start (From Source)
+Common service management commands after installation:
 
-### Prerequisites
+```sh
+keiko gateway status    # Check running status and endpoint
+keiko update            # Update to the latest release in your configured channel
+keiko uninstall --json  # Uninstall the managed program (preserves user data by default)
+```
 
-- **Node.js**: `>= 24.18.0` (see [`.nvmrc`](./.nvmrc))
-- **pnpm**: `11.10.0` (do not use `npm` or `yarn`)
+For custom data directories, Linux system-scope services, or self-hosted HTTPS mirrors, see [Gateway Installation & Service Management](./docs/gateway-installation.md).
 
-### Run Locally in Development Mode
+### Option 3: Run From Source (Developers)
+
+#### Prerequisites
+
+- **Node.js**: `>= 24.18.0` (exact baseline in [`.nvmrc`](./.nvmrc))
+- **pnpm**: `11.10.0` (do **not** use `npm` or `yarn`)
+
+#### Clone & Start Development Servers
 
 ```sh
 git clone https://github.com/newrankcn/keiko.git
@@ -57,26 +83,43 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-`pnpm dev` builds the Gateway, Gateway Client, and workspace dependencies, then launches both the Gateway and Web Console:
+`pnpm dev` builds the Gateway, Gateway Client, and required workspace dependencies, then launches both services in parallel:
 
 - **Gateway (dev)**: `http://127.0.0.1:16370` (production default: `16369`, override via `PORT`)
 - **Web Console (dev)**: `http://127.0.0.1:16270`
-- **Gateway Token**: automatically loaded or generated in dev mode (default file `~/.keiko/config/gateway-token`, override via `KEIKO_GATEWAY_TOKEN` or `KEIKO_GATEWAY_TOKEN_FILE`)
+- **Gateway Token**: automatically read or generated in dev mode (default `~/.keiko/config/gateway-token`, override via `KEIKO_GATEWAY_TOKEN` or `KEIKO_GATEWAY_TOKEN_FILE`)
 
-Press `Ctrl+C` to stop all development processes.
+Press `Ctrl+C` to stop all local development processes cleanly.
 
-### Common Workspace Commands
+### First-Run Configuration
 
-| Command | Purpose |
-| --- | --- |
-| `pnpm dev` | Build required packages and start Gateway + Web dev servers |
-| `pnpm build:source` | Compile all workspace packages in topological order |
-| `pnpm run check` | Run full acceptance gate (`check:arch` + `build:source` + `lint` + `test`) |
-| `pnpm run lint` | Run ESLint across all workspace TypeScript / React sources |
-| `pnpm run test` | Run Vitest unit test suite |
-| `pnpm --filter keiko build` | Build a single workspace package (rebuild `packages/*` before running dependents) |
+Once the Web Console opens:
 
-For service installation, packaging, and release workflows, see [Gateway Installation](./docs/gateway-installation.md) and [Build & Release](./docs/build-and-release.md).
+1. Open **Settings → Model Providers** from the top-right corner.
+2. Add a provider (OpenAI Responses / Chat Completions, Anthropic Messages, or Google Gemini) with your Base URL, API Key, and model IDs.
+3. Create or select a project folder and start your first Agent session.
+
+For local verification and workspace commands (`pnpm run check`, single-package builds, testing), see the [Contributing Guide](./CONTRIBUTING.md#2-development-setup).
+
+---
+
+## Architecture Overview
+
+```text
+  Web Console (apps/web) · Desktop Launcher (apps/desktop) · CLI (keiko) · Extensions
+                               │  HTTP / Resumable SSE (@keiko/gateway-client)
+                               ▼
+              Gateway Service (apps/gateway · Fastify + SQLite)
+         ┌──────────────┬───────────────┬──────────────────┐
+         ▼              ▼               ▼                  ▼
+    pi-runtime     mcp-runtime     workspace        extension-runtime
+         └──────────────┴───────────────┴──────────────────┘
+                               │  Single source of truth
+                               ▼
+                      @keiko/protocol
+```
+
+Workspace dependencies strictly flow one way: `apps/*` → `packages/*` → `packages/protocol` (enforced by `pnpm run check:arch`).
 
 ---
 
@@ -94,14 +137,12 @@ Extend Keiko without modifying core runtime internals by publishing standard ESM
 
 Full documentation lives under [`docs/`](./docs/README.md) (currently primarily in Chinese):
 
-- [Product Overview & Console Guide](./docs/product/overview.md)
-- [Architecture Specification](./docs/architecture/agent-service.md)
-- [Configuration Reference](./docs/configuration.md)
-- [HTTP & SSE API Reference](./docs/reference/http/README.md)
-- [Database Schema & Migrations](./docs/database-schema.md)
-- [Gateway Installation & Service Management](./docs/gateway-installation.md)
-- [Build & Release Guide](./docs/build-and-release.md)
-- [Project Roadmap](./docs/project/roadmap.md)
+| Category | Documents |
+| --- | --- |
+| **Product & Setup** | [Product Overview & Console Guide](./docs/product/overview.md) · [Configuration Reference](./docs/configuration.md) · [Gateway Installation & Service Management](./docs/gateway-installation.md) |
+| **Architecture & APIs** | [Architecture Specification](./docs/architecture/agent-service.md) · [HTTP & SSE API Reference](./docs/reference/http/README.md) · [Database Schema & Migrations](./docs/database-schema.md) |
+| **Extensions** | [Extension Development Guide](./docs/extension-development.md) · [Extension Reference](./docs/extensions/README.md) · [Extension Examples](./examples/extensions/README.md) |
+| **Build & Project** | [Build & Release Guide](./docs/build-and-release.md) · [Project Roadmap](./docs/project/roadmap.md) · [Changelog](./docs/release/CHANGELOG.md) |
 
 ---
 
@@ -109,9 +150,9 @@ Full documentation lives under [`docs/`](./docs/README.md) (currently primarily 
 
 Contributions of all kinds — bug reports, documentation, extensions, and core pull requests — are warmly welcome!
 
-- Read the **[Contributing Guide](./CONTRIBUTING.md)** ([简体中文](./CONTRIBUTING.zh-CN.md)) to get started.
-- Review our [Code of Conduct](./CODE_OF_CONDUCT.md).
-- Report security issues privately following [SECURITY.md](./SECURITY.md).
+- Read the **[Contributing Guide](./CONTRIBUTING.md)** ([简体中文](./CONTRIBUTING.zh-CN.md)) before opening a PR.
+- Follow our [Code of Conduct](./CODE_OF_CONDUCT.md) in all community spaces.
+- Report security vulnerabilities privately per [SECURITY.md](./SECURITY.md).
 
 ---
 

@@ -2,52 +2,78 @@
 
 [English](./README.md) | 简体中文
 
+[![CI](https://github.com/newrankcn/keiko/actions/workflows/ci.yml/badge.svg)](https://github.com/newrankcn/keiko/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/newrankcn/keiko?include_prereleases)](https://github.com/newrankcn/keiko/releases)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D24.18.0-339933.svg)](./.nvmrc)
 [![pnpm](https://img.shields.io/badge/pnpm-11.10.0-F69220.svg)](./package.json)
 
 **Keiko** 是一个本地优先的 AI Agent 服务与控制系统，面向本地编码与自动化任务场景。它以 Pi `AgentSession` 为唯一执行内核，结合人在回路的副作用工具审批、SQLite 持久化与断点恢复、可续读 SSE 流式事件、MCP 工具集成以及类型化的 Host/Client 扩展体系，提供可控、可审计的本地 Agent 运行体验。
 
+[核心特性](#核心特性) · [快速开始](#快速开始) · [架构概览](#架构概览) · [扩展与示例](#扩展开发与示例) · [文档导航](#文档导航) · [参与贡献](#参与贡献)
+
 ---
 
 ## 核心特性
 
-- **确定性本地执行与崩溃恢复**：围绕 `Agent → Session → Run` 模型构建，基于 Fastify 与 SQLite（Drizzle ORM）持久化状态，支持中断安全恢复。
+- **确定性本地执行与安全恢复**：围绕 `Agent → Session → Run` 生命周期构建，基于 Fastify 与 SQLite（Drizzle ORM）持久化状态；同一 Session 同时最多一个未结束 Run（冲突返回 `409 WORKSPACE_BUSY`），不同 Session 可并发运行并支持崩溃安全恢复。
 - **严格的副作用与路径安全边界**：只读工具（`read`、`grep`、`find`、`ls`）与写入/命令工具（`edit`、`write`、`bash`、`powershell`）统一经过 Keiko 权限策略层（`allow` / `ask` / `deny`），分发前持久化意图并校验工作区授权快照与宿主敏感目录排除。
-- **多 Agent、项目归组与 Git 工作树**：支持多个独立 Agent 路由、项目多文件夹管理与 Git Worktree 隔离；同一 Session 同时最多一个未结束 Run（冲突返回 `409 WORKSPACE_BUSY`），不同 Session 可并发运行。
-- **MCP、Skills 与扩展生态**：原生集成 stdio / Streamable HTTP MCP Server（带工具发现缓存与按需激活），支持可复用 Skill 管理与基于 [`@keiko/extension-api`](./packages/extension-api) 的独立 Host/Client 扩展开发。
-- **Web 控制台与 CLI 服务管理**：内置 React 19 + Vite 控制台（支持 `/` 斜杠命令、`@` 文件引用、Mermaid 图表渲染、审批交互与明暗主题），提供 `keiko` CLI 服务托管命令及原生桌面启动器源码。
+- **多模型供应商与交互式控制台**：内置 React 19 + Vite Web 控制台，支持配置 OpenAI（Responses / Chat Completions）、Anthropic Messages、Google Gemini 供应商；提供 `/plan` 计划模式、`/compact` 上下文压缩、`@` 文件引用、消息选区引用、Mermaid 图表渲染与明暗主题。
+- **多文件夹项目、Git 工作树与内置文件编辑**：按多文件夹项目组织会话，支持 Git Worktree 隔离并行开发，并内置基于 CodeMirror 6 的多根文件管理器与在线编辑器（单文件 `ETag` 乐观锁防静默覆盖）。
+- **MCP、Skills 与类型化扩展生态**：原生集成 stdio / Streamable HTTP MCP Server（带工具发现缓存与按需激活），支持可复用 Skill 管理与基于 [`@keiko/extension-api`](./packages/extension-api) 的独立 Host/Client 扩展开发。
+- **灵活部署方式**：提供原生桌面启动器（macOS 菜单栏 / Windows 系统托盘）、免 Node.js 完整 CLI / 后台服务一键安装脚本，也支持从源码直接启动开发。
 
 ---
 
-## 架构概览
+## 快速开始
 
-```text
-  Web 控制台 (apps/web)   ·   CLI (keiko)   ·   外部扩展 (Extensions)
-                              │  HTTP / 可续读 SSE
-                              ▼
-             Gateway 服务 (apps/gateway · Fastify + SQLite)
-        ┌──────────────┬───────────────┬──────────────────┐
-        ▼              ▼               ▼                  ▼
-   pi-runtime     mcp-runtime     workspace        extension-runtime
-        └──────────────┴───────────────┴──────────────────┘
-                              │  领域与协议唯一真相源
-                              ▼
-                     @keiko/protocol
+Keiko 支持 **macOS**、**Windows** 与 **Linux (glibc)**（均支持 `x64` 与 `arm64`）。请按使用场景选择对应方式：
+
+### 方式一：桌面应用（macOS & Windows）
+
+前往 [GitHub Releases](https://github.com/newrankcn/keiko/releases) 下载对应平台安装包：
+
+- **macOS**：`Keiko-<version>-darwin-arm64.dmg`（Apple Silicon）或 `Keiko-<version>-darwin-x64.dmg`（Intel）
+- **Windows**：`Keiko-<version>-win32-x64-setup.exe` 或 `Keiko-<version>-win32-arm64-setup.exe`
+
+启动 **Keiko** 后将自动拉起本地 Gateway，并可通过菜单栏或系统托盘打开 Web 控制台。
+
+> **说明**：当前预构建桌面安装包为未签名（unsigned）构建，首次启动注意事项与更新说明请查阅 [Gateway 安装与桌面指南](./docs/gateway-installation.md)。
+
+### 方式二：CLI 与后台服务一键安装（无需预装 Node.js）
+
+直接从 GitHub Releases 下载并安装包含内置运行时的完整服务包与 `keiko` CLI：
+
+**macOS / Linux (glibc)**（请使用普通服务账号执行，勿整体使用 `sudo`）：
+
+```sh
+curl -fsSL https://github.com/newrankcn/keiko/releases/download/channels/install.sh | bash
 ```
 
-工作区严格保持单向依赖：`apps/*` → `packages/*` → `packages/protocol`。
+**Windows（PowerShell 5.1+）**：
 
----
+```powershell
+irm https://github.com/newrankcn/keiko/releases/download/channels/install.ps1 | iex
+```
 
-## 快速开始（从源码运行）
+安装完成后常用管理命令：
 
-### 环境要求
+```sh
+keiko gateway status    # 查看服务运行状态与访问地址
+keiko update            # 按当前更新通道升级至最新版本
+keiko uninstall --json  # 卸载受管程序（默认保留业务数据）
+```
 
-- **Node.js**：`>= 24.18.0`（见 [`.nvmrc`](./.nvmrc)）
+如需自定义数据目录、注册 Linux 系统级服务或使用自建 HTTPS 镜像源，请查阅 [Gateway 安装与服务管理](./docs/gateway-installation.md)。
+
+### 方式三：从源码运行（开发者）
+
+#### 环境要求
+
+- **Node.js**：`>= 24.18.0`（精确基线见 [`.nvmrc`](./.nvmrc)）
 - **pnpm**：`11.10.0`（请勿使用 `npm` 或 `yarn`）
 
-### 启动本地开发环境
+#### 克隆并启动本地开发环境
 
 ```sh
 git clone https://github.com/newrankcn/keiko.git
@@ -57,7 +83,7 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-`pnpm dev` 会先构建 Gateway、Gateway Client 及相关依赖包，然后并行启动 Gateway 与 Web 开发服务：
+`pnpm dev` 会先编译 Gateway、Gateway Client 及相关工作区依赖，随后并行启动本地开发服务：
 
 - **Gateway 开发端口**：`http://127.0.0.1:16370`（生产默认 `16369`，可通过 `PORT` 覆盖）
 - **Web 控制台开发端口**：`http://127.0.0.1:16270`
@@ -65,18 +91,35 @@ pnpm dev
 
 按 `Ctrl+C` 即可优雅停止全部本地开发进程。
 
-### 常用研发命令
+### 首次配置
 
-| 命令 | 作用 |
-| --- | --- |
-| `pnpm dev` | 构建依赖并并行启动 Gateway 与 Web 开发服务 |
-| `pnpm build:source` | 按拓扑顺序全量编译所有工作区包源码 |
-| `pnpm run check` | 运行全套验收门禁（`check:arch` + `build:source` + `lint` + `test`） |
-| `pnpm run lint` | 运行全仓 ESLint 静态检查 |
-| `pnpm run test` | 运行 Vitest 单元测试 |
-| `pnpm --filter keiko build` | 编译单个包（修改 `packages/*` 后须先重新编译再运行下游包） |
+打开 Web 控制台后：
 
-服务安装、完整打包与分发说明请查阅 [Gateway 安装与服务管理](./docs/gateway-installation.md) 与 [构建与发布](./docs/build-and-release.md)。
+1. 点击右上角 **设置 → 模型供应商**。
+2. 添加模型供应商（OpenAI Responses / Chat Completions、Anthropic Messages 或 Google Gemini），填写 Base URL、API Key 与模型 ID。
+3. 创建或选择一个项目文件夹，即可发起你的第一个 Agent 会话。
+
+更多研发命令、单包编译与本地验收门禁（`pnpm run check`）请见 [贡献指南](./CONTRIBUTING.zh-CN.md#2-本地开发环境搭建)。
+
+---
+
+## 架构概览
+
+```text
+  Web 控制台 (apps/web) · 桌面宿主 (apps/desktop) · CLI (keiko) · 外部扩展 (Extensions)
+                               │  HTTP / 可续读 SSE (@keiko/gateway-client)
+                               ▼
+              Gateway 服务 (apps/gateway · Fastify + SQLite)
+         ┌──────────────┬───────────────┬──────────────────┐
+         ▼              ▼               ▼                  ▼
+    pi-runtime     mcp-runtime     workspace        extension-runtime
+         └──────────────┴───────────────┴──────────────────┘
+                               │  领域与协议唯一真相源
+                               ▼
+                      @keiko/protocol
+```
+
+工作区严格保持单向依赖：`apps/*` → `packages/*` → `packages/protocol`（由 `pnpm run check:arch` 自动校验）。
 
 ---
 
@@ -94,14 +137,12 @@ pnpm dev
 
 完整技术文档位于 [`docs/`](./docs/README.md)：
 
-- [产品功能全景与控制台指南](./docs/product/overview.md)
-- [架构设计规格书](./docs/architecture/agent-service.md)
-- [Gateway 配置参考](./docs/configuration.md)
-- [HTTP 接口与 SSE 规范](./docs/reference/http/README.md)
-- [数据库模式与 DDL 维护](./docs/database-schema.md)
-- [Gateway 安装与服务管理](./docs/gateway-installation.md)
-- [构建与发布流程](./docs/build-and-release.md)
-- [项目规划与路线图](./docs/project/roadmap.md)
+| 分类 | 文档入口 |
+| --- | --- |
+| **产品与上手** | [产品功能全景与控制台指南](./docs/product/overview.md) · [Gateway 配置参考](./docs/configuration.md) · [Gateway 安装与服务管理](./docs/gateway-installation.md) |
+| **架构与接口** | [架构设计规格书](./docs/architecture/agent-service.md) · [HTTP 接口与 SSE 规范](./docs/reference/http/README.md) · [数据库模式与 DDL 维护](./docs/database-schema.md) |
+| **扩展开发** | [Keiko 插件开发指南](./docs/extension-development.md) · [扩展开发参考](./docs/extensions/README.md) · [官方扩展源码示例](./examples/extensions/README.md) |
+| **构建与规划** | [构建与发布流程](./docs/build-and-release.md) · [项目规划与路线图](./docs/project/roadmap.md) · [版本发布记录](./docs/release/CHANGELOG.md) |
 
 ---
 

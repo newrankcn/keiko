@@ -2,20 +2,22 @@
 
 English | [简体中文](./CONTRIBUTING.zh-CN.md)
 
-Thank you for your interest in contributing to **Keiko**! Whether you are fixing a bug, improving documentation, building an extension, or proposing a new feature, we welcome your participation.
+Thank you for your interest in contributing to **Keiko**! Whether you are reporting a bug, improving documentation, building an extension, or submitting a core pull request, we welcome your help.
 
-Please read our [Code of Conduct](./CODE_OF_CONDUCT.md) before participating, and see [SECURITY.md](./SECURITY.md) if you are reporting a security issue.
+Please read our [Code of Conduct](./CODE_OF_CONDUCT.md) before participating, and follow [SECURITY.md](./SECURITY.md) if you discover a security vulnerability.
+
+**Contents**: [1. Ways to Contribute](#1-ways-to-contribute) · [2. Development Setup](#2-development-setup) · [3. Repository Map](#3-repository-map) · [4. Architecture & Standards](#4-architecture-rules--coding-standards) · [5. Workflow & CI](#5-contribution-workflow--ci-checks) · [6. Extensions & Skills](#6-contributing-extensions--skills) · [7. Getting Help](#7-getting-help--license)
 
 ---
 
 ## 1. Ways to Contribute
 
-You can contribute at any level of familiarity with the codebase:
+You can contribute regardless of how familiar you are with the codebase:
 
-- **Report Bugs & Request Features**: Open a structured [Issue](https://github.com/newrankcn/keiko/issues) with clear reproduction steps or use cases.
-- **Improve Documentation**: Fix typos, clarify setup steps, translate docs, or add examples under [`docs/`](./docs/README.md).
-- **Build Extensions & Skills (Lowest Friction)**: Many integrations (external platforms, custom UI views, domain workflows) work best as standalone extensions using `@keiko/extension-api` instead of modifying the core runtime. See the [Extension Development Guide](./docs/extension-development.md) and [`examples/extensions/`](./examples/extensions/README.md).
-- **Contribute Code**: Fix issues labeled `good first issue` or `help wanted`, improve the Web Console (`apps/web`), or contribute to Gateway / Runtime packages.
+- **Report Bugs & Request Features**: Open a structured [GitHub Issue](https://github.com/newrankcn/keiko/issues) with clear reproduction steps or concrete use cases.
+- **Improve Documentation**: Fix typos, clarify setup steps, translate docs, or expand guides under [`docs/`](./docs/README.md).
+- **Build Extensions & Skills (Lowest Friction)**: External platform integrations, custom UI panels, and domain workflows belong in standalone extensions built with `@keiko/extension-api` rather than modifying the core runtime. See the [Extension Development Guide](./docs/extension-development.md) and [`examples/extensions/`](./examples/extensions/README.md).
+- **Contribute Core Code**: Pick up issues labeled `good first issue` or `help wanted`, improve the Web Console (`apps/web`), or contribute to Gateway and Runtime packages.
 
 ---
 
@@ -24,10 +26,10 @@ You can contribute at any level of familiarity with the codebase:
 ### Prerequisites
 
 - **Node.js**: `>= 24.18.0` (exact baseline in [`.nvmrc`](./.nvmrc))
-- **pnpm**: `11.10.0` (managed via `packageManager` in [`package.json`](./package.json); do **not** use `npm` or `yarn`)
+- **pnpm**: `11.10.0` (pinned via `packageManager` in [`package.json`](./package.json); run `corepack enable` if needed, and do **not** use `npm` or `yarn`)
 - **Git**
 
-### Clone, Install & Run
+### Fork, Clone & Run Locally
 
 ```sh
 # 1. Fork the repository on GitHub, then clone your fork
@@ -45,21 +47,23 @@ Development defaults:
 
 - **Gateway (dev)**: `http://127.0.0.1:16370` (override with `PORT`)
 - **Web Console (dev)**: `http://127.0.0.1:16270`
-- **Gateway Token**: automatically read or generated in dev mode (override with `KEIKO_GATEWAY_TOKEN` or `KEIKO_GATEWAY_TOKEN_FILE`)
+- **Gateway Token**: automatically read or generated in dev mode (default `~/.keiko/config/gateway-token`, override with `KEIKO_GATEWAY_TOKEN` or `KEIKO_GATEWAY_TOKEN_FILE`)
 - Press `Ctrl+C` to stop all development processes cleanly.
 
-### Building Individual Packages
+### Common Development Commands
 
-Workspace packages resolve cross-package imports through `exports` pointing to each package's `dist/` output. After editing code under `packages/*`, rebuild the modified package (or run `pnpm build:source`) before running downstream apps:
+| Command | Purpose |
+| --- | --- |
+| `pnpm dev` | Build required packages and start Gateway + Web Console dev servers |
+| `pnpm build:source` | Compile all workspace packages in topological order |
+| `pnpm --filter <pkg> build` | Rebuild a single package (e.g. `@keiko/protocol`, `@keiko/pi-runtime`, `keiko`, `@keiko/web`) |
+| `pnpm run check` | Run the full local acceptance gate (`check:arch` + `build:source` + `lint` + `test`) |
+| `pnpm run lint` | Run ESLint v9 across TypeScript and React sources |
+| `pnpm run test` | Run the full Vitest unit test suite |
+| `pnpm run test -- <path>` | Run a specific test file (e.g. `pnpm run test -- packages/workspace/tests/...`) |
+| `pnpm run test:watch` | Run Vitest in interactive watch mode |
 
-```sh
-pnpm build:source
-# Or build a single package:
-pnpm --filter @keiko/protocol build
-pnpm --filter @keiko/pi-runtime build
-pnpm --filter keiko build
-pnpm --filter @keiko/web build
-```
+> **Important (Cross-Package Imports)**: Workspace packages resolve cross-package imports via `exports` pointing to each package's `dist/` output. After modifying code under `packages/*`, rebuild the modified package (or run `pnpm build:source`) before running downstream apps or tests.
 
 ---
 
@@ -75,46 +79,52 @@ pnpm --filter @keiko/web build
 | `packages/extension-runtime` | Trusted extension activation, scoped lifecycle, Cordis context, and IPC bridge |
 | `packages/gateway-client` | Typed HTTP/SSE client and credential provider boundary |
 | `packages/testkit` | Deterministic test doubles |
+| `packages/*-config` | Shared workspace configs (`eslint-config`, `typescript-config`, `vitest-config`) |
 | `apps/gateway` | Fastify HTTP/SSE server, CLI, Drizzle/SQLite persistence, settings, logging, and instance locking |
 | `apps/web` | React 19 + Vite Web Console (`@keiko/web`, builds into `apps/gateway/dist/web/`) |
 | `apps/desktop` | Native desktop launcher & guardian (Swift/AppKit for macOS, WinForms for Windows) |
 | `examples/extensions` | Reference standalone Host/Client extension examples |
-| `docs/` | Architecture specification, HTTP/SSE references, configuration, and extension guides |
+| `scripts/` | CI architecture checks (`scripts/ci`), installers (`scripts/distribution`), and build/release tooling (`scripts/release`) |
+| `docs/` | Architecture specification, HTTP/SSE references, configuration, database schema, and extension guides |
 
-For deeper design details, see [`docs/architecture/agent-service.md`](./docs/architecture/agent-service.md) and [`docs/README.md`](./docs/README.md).
+For deeper design details, see [`docs/architecture/agent-service.md`](./docs/architecture/agent-service.md), [`docs/coding-guidelines.md`](./docs/coding-guidelines.md), and [`docs/README.md`](./docs/README.md).
 
 ---
 
 ## 4. Architecture Rules & Coding Standards
 
-Please keep the following invariants intact — violations will fail CI or block PR review:
+Please keep these invariants intact — violations will fail CI or block PR review:
 
 1. **Unidirectional Dependencies** (enforced by `pnpm run check:arch`):
    `apps/*` → `packages/*` → `packages/protocol`
-   No reverse dependencies, no sibling `apps/*` dependencies, and no cycles.
-2. **Contract First**: Shared domain types, ports, and Gateway/Extension contracts must live in `packages/protocol`. If you modify `packages/protocol/src/extension/business.ts`, run `pnpm --filter @keiko/protocol build` and commit the updated `packages/protocol/src/extension/operation-schemas.ts`.
+   No reverse dependencies, no sibling `apps/*` dependencies, and no package-level cycles.
+2. **Contract First & Generated Schemas**:
+   - Shared domain types, ports, and Gateway/Extension contracts must live in `packages/protocol`.
+   - If you modify `packages/protocol/src/extension/business.ts`, run `pnpm --filter @keiko/protocol build` and commit the regenerated `packages/protocol/src/extension/operation-schemas.ts` (verified automatically by CI). If extension reference docs are affected, also run `pnpm --filter @keiko/protocol docs:extension`.
 3. **Strict TypeScript ESM**:
    - All packages use `"type": "module"` and strict TypeScript (`NodeNext`).
-   - Use `.js` extensions on relative ESM imports in backend/package code.
+   - Include `.js` extensions on relative ESM imports in backend and `packages/*` source files.
    - Use `import type` for type-only imports (enforced by ESLint).
-   - Add concise, meaningful JSDoc/semantic comments on public APIs, core business functions, interfaces, and invariants (purpose, constraints, and error boundaries).
+   - Add concise, meaningful comments on public APIs, core business functions, interfaces, and invariants (purpose, constraints, and error boundaries).
 4. **Execution & Safety Invariants**:
    - Pi's default auto-wired tools and working-directory extensions remain disabled; all side-effecting tools must pass through Keiko's `allow` / `ask` / `deny` policy and persist intent before dispatch.
    - At most one unfinished Run per Session (enforced by SQLite partial unique index, returning `409 WORKSPACE_BUSY`).
-   - Tool calls execute only after a complete model response is committed — never from malformed or interrupted streams.
+   - Tool calls execute only after a complete model response is committed — never from malformed JSON or interrupted streams.
+   - Record unavailable model token usage as `null` rather than `0`, and use stable error codes (`MODEL_EMPTY_RESPONSE`, `TOOL_TIMEOUT`, `TOOL_SKIPPED`, etc.).
 5. **Configuration & Database Sync**:
    - Changing configuration keys, defaults, validation, or reload behavior requires updating [`docs/configuration.md`](./docs/configuration.md).
-   - Changing SQLite tables or indexes requires Drizzle SQL migrations (`pnpm --filter keiko db:generate:global` / `db:generate:agent` / `db:generate:telemetry`) that preserve existing user data along the upgrade chain. See [`docs/database-schema.md`](./docs/database-schema.md).
-6. **Release & Version Boundaries**:
-   - Do **not** bump package versions, edit release changelog entries under released tags, or touch release artifacts in feature/bugfix PRs.
+   - Changing SQLite tables or indexes requires Drizzle SQL migrations (`pnpm --filter keiko db:generate:global` / `db:generate:agent` / `db:generate:telemetry`) that preserve existing user data along the upgrade chain. Enforce business ownership and state rules in storage-layer transactions rather than SQLite triggers. See [`docs/database-schema.md`](./docs/database-schema.md).
+6. **Release, License & Repository Hygiene**:
+   - Do **not** bump package versions, edit released changelog entries, or commit release artifacts in feature/bugfix PRs.
+   - Keep `Apache-2.0` license metadata consistent across all workspace `package.json` manifests, and never commit private registry URLs or auth tokens in a root `.npmrc` (use your local `~/.npmrc` instead).
 
 ---
 
-## 5. Contribution Workflow
+## 5. Contribution Workflow & CI Checks
 
 ### Discuss Large Changes First
 
-- **Small fixes** (typos, docs, clear localized bug fixes): Feel free to open a PR directly.
+- **Small fixes** (typos, docs, localized bug fixes): Feel free to open a PR directly.
 - **Non-trivial changes** (new features, `packages/protocol` contract changes, SQLite schema changes, runtime/approval behavior changes): Open a Feature Request Issue or Discussion first to align on design before writing code.
 
 ### Branch & Commit Conventions
@@ -124,17 +134,18 @@ Please keep the following invariants intact — violations will fail CI or block
    git checkout -b feat/my-feature
    # or fix/session-recovery-edge-case, docs/extension-guide
    ```
-2. Follow [Conventional Commits](https://www.conventionalcommits.org/) for commit messages and PR titles (validated automatically in CI):
-   - Format: `<type>(<optional-scope>): <summary>`
+2. Follow [Conventional Commits](https://www.conventionalcommits.org/) for commit messages and PR titles:
+   - Format: `<type>(<optional-scope>): <summary>` (add `!` before `:` for breaking changes)
    - Allowed types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`
    - Examples:
      - `feat(gateway): add optimistic concurrency check for projects`
      - `fix(workspace): reject symlink escape under excluded roots`
      - `docs(extensions): clarify client panel disposal lifecycle`
+   - GitHub Actions automatically validates PR titles (`PR Title Check`) and applies labels based on the commit prefix (`PR Auto Labeler`, including `breaking-change` for `!`).
 
 ### Mandatory Local Acceptance Gate
 
-Before opening or updating a PR, run the unified acceptance check locally (this runs the exact same pipeline as GitHub Actions CI):
+Before opening or updating a PR, run the unified acceptance gate locally:
 
 ```sh
 pnpm run check
@@ -144,22 +155,26 @@ pnpm run check
 
 | Command | Purpose |
 | --- | --- |
-| `pnpm run check:arch` | Verifies unidirectional dependencies, license/release manifest consistency, and repository hygiene |
+| `pnpm run check:arch` | Verifies unidirectional dependencies, no cycles, `Apache-2.0` license & release manifest alignment, and clean `.npmrc` hygiene |
 | `pnpm run build:source` | Compiles all workspace packages in topological order (`tsc`, protocol schema generation, Web Vite build) |
 | `pnpm run lint` | Runs ESLint v9 across TypeScript and React sources |
 | `pnpm run test` | Runs Vitest unit tests (`packages/*/tests/**/*.test.ts`, `apps/*/tests/**/*.test.ts`) |
 
-#### Adding Unit Tests
+GitHub Actions (`CI`) runs `pnpm run check` and additionally verifies `git diff --exit-code packages/protocol/src/extension/operation-schemas.ts` to ensure generated schemas are committed.
 
-Place unit tests in a sibling `tests/` directory (e.g., `packages/<pkg>/tests/*.test.ts` or `apps/<app>/tests/*.test.ts`) rather than inside `src/`, so compiled `dist/` publish artifacts remain clean. Use `pnpm run test:watch` for interactive local development.
+#### Unit Test Placement
+
+Place unit tests in a sibling `tests/` directory (e.g. `packages/<pkg>/tests/*.test.ts` or `apps/<app>/tests/*.test.ts`) rather than inside `src/`, so compiled `dist/` publish artifacts stay clean.
 
 ### Submitting a Pull Request
 
 1. Push your branch to your fork and open a PR against `main`.
-2. Fill out the PR template completely (summary, linked issue, verification steps, checklist).
-3. Keep each PR focused on a single logical change to make review fast and reliable.
+2. Complete the [PR template](./.github/PULL_REQUEST_TEMPLATE.md) (summary, related issue, verification steps, checklist).
+3. Keep each PR focused on a single logical change to keep review fast and thorough.
 4. Ensure all CI checks (`CI` and `PR Title Check`) pass before requesting review.
-5. Maintainers review PRs for correctness, architecture alignment, and test coverage, and merge using **Squash & Merge**.
+5. Maintainers review PRs for correctness, architecture alignment, and test coverage, and merge via **Squash & Merge**.
+
+> **Using Coding Agents**: If you use an AI coding assistant on this repository, please follow the repository constraints and execution boundaries documented in [`AGENTS.md`](./AGENTS.md).
 
 ---
 
@@ -169,13 +184,14 @@ If you want to integrate Keiko with external services, issue trackers, chat plat
 
 - Start with [`docs/extension-development.md`](./docs/extension-development.md) and [`docs/extensions/README.md`](./docs/extensions/README.md).
 - Inspect working references under [`examples/extensions/`](./examples/extensions/README.md).
-- Publish your extension as an independent ESM npm package (`@your-scope/keiko-extension-*`) or share it in GitHub Discussions.
+- Publish your extension as an independent ESM npm package (e.g. `@your-scope/keiko-extension-*`) and share it in GitHub Discussions.
 
 ---
 
-## 7. Getting Help
+## 7. Getting Help & License
 
 - **Questions & Ideas**: [GitHub Discussions](https://github.com/newrankcn/keiko/discussions)
-- **Bugs & Proposals**: [GitHub Issues](https://github.com/newrankcn/keiko/issues)
+- **Bugs & Feature Requests**: [GitHub Issues](https://github.com/newrankcn/keiko/issues)
 - **Security Issues**: Follow [`SECURITY.md`](./SECURITY.md) (do not open a public issue)
+- **Code of Conduct**: Follow [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md)
 - **License**: By contributing to Keiko, you agree that your contributions will be licensed under the [Apache License 2.0](./LICENSE).
