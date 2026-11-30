@@ -219,7 +219,7 @@ pnpm release:desktop --target win32-arm64
 
 构建机需要 .NET 10.0 或更高版本的正式版 SDK，以及 Inno Setup 6 的 ISCC.exe；可用 `--iscc <绝对路径>` 选择安装器编译器。`apps/desktop/windows/global.json` 以首个 10.0 正式版 SDK `10.0.100` 为最低基线，通过 `latestMajor` 选择已安装且不低于该基线的最高正式版 SDK，允许跨主/次版本（例如 11.x），不接受预览版；规则见[微软 SDK 版本选择文档](https://learn.microsoft.com/en-us/dotnet/core/tools/global-json#rollforward)。补齐服务包前先在工程目录执行 `dotnet --version` 预检，实际发布继续使用源码快照内的同一版本配置；不修改系统环境或临时生成另一份 SDK 版本策略。
 
-SDK 是编译工具，自包含运行时仍独立固定为 10.0.0。此链会在构建端准备固定 .NET 运行时包，并显式保留其许可和第三方声明；用户不需要预装 .NET 或 Node。不同兼容 SDK 可能生成不同产物；运行时升级通过修改固定声明、重新打包并验证完整应用完成，本地打包不强制提高应用版本。输出 EXE 为当前用户安装，版本程序位于 `%LOCALAPPDATA%/KeikoDesktop/releases/<应用版本>/`；快捷方式指向该版本。安装/卸载遇到仍运行的宿主或 guardian 会要求先正常退出，不按进程名强杀，业务数据默认保留。SDK 选择已做只读预检，实际桌面打包仍待验收。
+SDK 是编译工具，自包含运行时仍独立固定为 10.0.0。此链会在构建端准备固定 .NET 运行时包，并显式保留其许可和第三方声明；用户不需要预装 .NET 或 Node。不同兼容 SDK 可能生成不同产物；运行时升级通过修改固定声明、重新打包并验证完整应用完成，本地打包不强制提高应用版本。输出 EXE 为当前用户安装，版本程序位于 `%LOCALAPPDATA%/Programs/Keiko/releases/<应用版本>/`；快捷方式指向该版本。安装/卸载遇到仍运行的宿主或 guardian 会要求先正常退出，不按进程名强杀，业务数据默认保留。SDK 选择已做只读预检，实际桌面打包仍待验收。
 
 正式 Windows 签名可加 `--windows-certificate <当前证书存储中的40位SHA-1指纹>`，需 signtool.exe。应用 EXE、安装器及卸载器使用 SHA-256 与时间戳签名；不接受私钥文件或口令。省略时清单为 unsigned。
 
