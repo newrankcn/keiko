@@ -7,10 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: 'Service targets: "all" or comma-separated targets (e.g. linux-x64,darwin-arm64)'
+        description: 'Targets: "all" or comma-separated targets (linux-x64,linux-arm64,darwin-arm64,darwin-x64,win32-x64,win32-arm64)'
         required: true
         default: 'all'
         type: string
+      desktop:
+        description: 'Build macOS (.dmg/.zip) and Windows (-setup.exe) desktop installers alongside service bundles'
+        required: true
+        default: true
+        type: boolean
       publish:
         description: 'Publish artifacts to GitHub Releases (leave unchecked for dry-run)'
         required: true
@@ -25,22 +30,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-service-bundles:
-    name: Build & Assemble Service Bundles
+  build-core:
+    name: Build Core Packages
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      linux_targets: ${{ steps.meta.outputs.linux_targets }}
+      macos_targets: ${{ steps.meta.outputs.macos_targets }}
+      windows_targets: ${{ steps.meta.outputs.windows_targets }}
+      build_desktop: ${{ steps.meta.outputs.build_desktop }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Install cross-assembly toolchains (LLVM & unzip for win32 service launcher)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld llvm unzip
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -54,52 +58,293 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Resolve version and validate tag alignment
+      - name: Resolve version, validate tag alignment, and partition platform targets
         id: meta
+        env:
+          INPUT_TARGETS: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || 'all' }}
+          INPUT_DESKTOP: ${{ github.event_name == 'workflow_dispatch' && inputs.desktop || 'true' }}
         run: |
-          VERSION=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")
-          TAG="v${VERSION}"
-          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "${TAG}" ]]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match package.json version ${VERSION}" >&2
-            exit 1
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs'
+          const allTargets = ['linux-x64', 'linux-arm64', 'darwin-arm64', 'darwin-x64', 'win32-x64', 'win32-arm64']
+          const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version
+          const tag = `v${version}`
+          if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME !== tag) {
+            console.error(`Tag ${process.env.GITHUB_REF_NAME} does not match package.json version ${version}`)
+            process.exit(1)
+          }
+          const raw = (process.env.INPUT_TARGETS || 'all').trim()
+          const selected = raw === 'all'
+            ? allTargets
+            : [...new Set(raw.split(',').map((s) => s.trim()).filter(Boolean))]
+          for (const target of selected) {
+            if (!allTargets.includes(target)) {
+              console.error(`Unsupported target: ${target}`)
+              process.exit(1)
+            }
+          }
+          if (selected.length === 0) {
+            console.error('At least one target must be selected')
+            process.exit(1)
+          }
+          const out = [
+            `version=${version}`,
+            `tag=${tag}`,
+            `linux_targets=${selected.filter((t) => t.startsWith('linux-')).join(',')}`,
+            `macos_targets=${selected.filter((t) => t.startsWith('darwin-')).join(',')}`,
+            `windows_targets=${selected.filter((t) => t.startsWith('win32-')).join(',')}`,
+            `build_desktop=${process.env.INPUT_DESKTOP === 'false' ? 'false' : 'true'}`,
+          ].join('\n') + '\n'
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, out)
+          console.log(out.trim())
+          NODE
 
       - name: Run full acceptance check
         run: pnpm run check
 
-      - name: Build business packages and production snapshot
+      - name: Build core packages and production snapshot
         run: pnpm build
 
-      - name: Assemble complete service bundles
-        env:
-          INPUT_TARGETS: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || 'all' }}
-        run: |
-          if [[ "${INPUT_TARGETS}" == "all" ]]; then
-            pnpm release:service --all
-          else
-            IFS=',' read -ra TARGET_LIST <<< "${INPUT_TARGETS}"
-            ARGS=()
-            for target in "${TARGET_LIST[@]}"; do
-              trimmed=$(echo "$target" | xargs)
-              [[ -n "$trimmed" ]] && ARGS+=(--target "$trimmed")
-            done
-            pnpm release:service "${ARGS[@]}"
-          fi
-
-      - name: Upload staged release directory
+      - name: Upload core build snapshot
         uses: actions/upload-artifact@v4
         with:
-          name: keiko-release-${{ steps.meta.outputs.version }}
-          path: release/
+          name: keiko-core-${{ steps.meta.outputs.version }}
+          include-hidden-files: true
+          path: |
+            .keiko-release/release.json
+            .keiko-release/packages/
+            .keiko-release/production/
+          if-no-files-found: error
+          retention-days: 3
+
+  build-linux:
+    name: Build Linux
+    needs: build-core
+    if: needs.build-core.outputs.linux_targets != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download core build snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: keiko-core-${{ needs.build-core.outputs.version }}
+          path: .keiko-release
+
+      - name: Assemble Linux service bundles
+        env:
+          TARGETS: ${{ needs.build-core.outputs.linux_targets }}
+        run: |
+          IFS=',' read -ra LIST <<< "$TARGETS"
+          ARGS=()
+          for target in "${LIST[@]}"; do
+            ARGS+=(--target "$target")
+          done
+          pnpm release:service "${ARGS[@]}"
+
+      - name: Clean shared installer duplicates before upload
+        run: rm -f release/install.sh release/install.ps1
+
+      - name: Upload Linux release outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: keiko-release-linux-${{ needs.build-core.outputs.version }}
+          path: release
           if-no-files-found: error
           retention-days: 7
 
-  publish-github-release:
-    name: Publish to GitHub Releases
-    needs: build-service-bundles
-    if: github.event_name == 'push' || inputs.publish == true
+  build-macos:
+    name: Build macOS
+    needs: build-core
+    if: needs.build-core.outputs.macos_targets != ''
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download core build snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: keiko-core-${{ needs.build-core.outputs.version }}
+          path: .keiko-release
+
+      - name: Assemble macOS service bundles
+        env:
+          TARGETS: ${{ needs.build-core.outputs.macos_targets }}
+        run: |
+          IFS=',' read -ra LIST <<< "$TARGETS"
+          ARGS=()
+          for target in "${LIST[@]}"; do
+            ARGS+=(--target "$target")
+          done
+          pnpm release:service "${ARGS[@]}"
+
+      - name: Build unsigned macOS desktop installers (.dmg & update .zip)
+        if: needs.build-core.outputs.build_desktop == 'true'
+        env:
+          TARGETS: ${{ needs.build-core.outputs.macos_targets }}
+        run: |
+          IFS=',' read -ra LIST <<< "$TARGETS"
+          for target in "${LIST[@]}"; do
+            pnpm release:desktop --target "$target"
+          done
+
+      - name: Clean shared installer duplicates before upload
+        run: rm -f release/install.sh release/install.ps1
+
+      - name: Upload macOS release outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: keiko-release-macos-${{ needs.build-core.outputs.version }}
+          path: release
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    name: Build Windows
+    needs: build-core
+    if: needs.build-core.outputs.windows_targets != ''
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - name: Setup .NET 10 SDK (for desktop host)
+        if: needs.build-core.outputs.build_desktop == 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Ensure LLVM (for win32-arm64 service launcher) and Inno Setup 6.3+
+        id: win_tools
+        env:
+          BUILD_DESKTOP: ${{ needs.build-core.outputs.build_desktop }}
+        run: |
+          Write-Host "tar source: $((Get-Command tar).Source)"
+          if (Test-Path 'C:\Program Files\LLVM\bin\clang.exe') {
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue) -or -not (Get-Command lld-link -ErrorAction SilentlyContinue)) {
+            choco install llvm --yes --no-progress
+            if (Test-Path 'C:\Program Files\LLVM\bin\clang.exe') {
+              Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+            }
+          }
+          if ($env:BUILD_DESKTOP -eq 'true') {
+            $candidates = @(
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe'
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            $needInstall = $true
+            if ($iscc) {
+              $ver = [version]((Get-Item $iscc).VersionInfo.ProductVersion.Trim().Split(' ')[0])
+              Write-Host "Found Inno Setup $ver at $iscc"
+              if ($ver -ge [version]'6.3.0') { $needInstall = $false }
+            }
+            if ($needInstall) {
+              choco upgrade innosetup --yes --no-progress
+              $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            }
+            if (-not $iscc) { throw 'ISCC.exe not found after Inno Setup installation' }
+            $finalVer = [version]((Get-Item $iscc).VersionInfo.ProductVersion.Trim().Split(' ')[0])
+            Write-Host "Using Inno Setup $finalVer at $iscc"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "iscc=$iscc"
+          }
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download core build snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: keiko-core-${{ needs.build-core.outputs.version }}
+          path: .keiko-release
+
+      - name: Assemble Windows service bundles
+        env:
+          TARGETS: ${{ needs.build-core.outputs.windows_targets }}
+        run: |
+          $argsList = @()
+          foreach ($target in ($env:TARGETS -split ',')) {
+            if ($target) { $argsList += @('--target', $target) }
+          }
+          pnpm release:service @argsList
+
+      - name: Build unsigned Windows desktop installers (-setup.exe)
+        if: needs.build-core.outputs.build_desktop == 'true'
+        env:
+          TARGETS: ${{ needs.build-core.outputs.windows_targets }}
+          ISCC_PATH: ${{ steps.win_tools.outputs.iscc }}
+        run: |
+          foreach ($target in ($env:TARGETS -split ',')) {
+            if ($target) {
+              pnpm release:desktop --target $target --iscc $env:ISCC_PATH
+            }
+          }
+
+      - name: Clean shared installer duplicates before upload
+        run: Remove-Item -Force -ErrorAction SilentlyContinue release/install.sh, release/install.ps1
+
+      - name: Upload Windows release outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: keiko-release-windows-${{ needs.build-core.outputs.version }}
+          path: release
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish Release
+    needs:
+      - build-core
+      - build-linux
+      - build-macos
+      - build-windows
+    if: >-
+      always() &&
+      needs.build-core.result == 'success' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (github.event_name == 'push' || inputs.publish == true)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -119,11 +364,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Download staged release directory
+      - name: Download platform release outputs
         uses: actions/download-artifact@v4
         with:
-          name: keiko-release-${{ needs.build-service-bundles.outputs.version }}
+          pattern: keiko-release-*-${{ needs.build-core.outputs.version }}
           path: release/
+          merge-multiple: true
 
       - name: Fetch existing rolling channel pointers (if present)
         env:
@@ -140,7 +386,7 @@ jobs:
       - name: Stage flat GitHub Releases assets
         run: |
           pnpm run release:export:github \
-            --version "${{ needs.build-service-bundles.outputs.version }}" \
+            --version "${{ needs.build-core.outputs.version }}" \
             --merge-channels-dir .keiko-release/existing-channels
 
       - name: Publish version release assets
