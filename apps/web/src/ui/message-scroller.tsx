@@ -1,0 +1,122 @@
+import type { ComponentProps } from 'react'
+import {
+  MessageScroller as MessageScrollerPrimitive,
+  useMessageScroller,
+  useMessageScrollerScrollable,
+  useMessageScrollerVisibility,
+} from '@shadcn/react/message-scroller'
+import { ArrowDown } from 'lucide-react'
+import { Button } from './button.js'
+import { cn } from './utils.js'
+
+/** 对话滚动上下文，统一管理流式吸底、脱离跟随与历史前插锚定。 */
+export function MessageScrollerProvider(
+  props: ComponentProps<typeof MessageScrollerPrimitive.Provider>,
+) {
+  return <MessageScrollerPrimitive.Provider {...props} />
+}
+
+/** 对话滚动根容器。 */
+export function MessageScroller({
+  className,
+  ...props
+}: ComponentProps<typeof MessageScrollerPrimitive.Root>) {
+  return (
+    <MessageScrollerPrimitive.Root
+      data-slot="message-scroller"
+      className={cn(
+        'group/message-scroller relative flex min-h-0 flex-1 flex-col overflow-hidden bg-background',
+        className,
+      )}
+      {...props}
+    />
+  )
+}
+
+/** 实际滚动视口；支持传入 ref 供选区引用等宿主能力挂载。 */
+export function MessageScrollerViewport({
+  className,
+  ...props
+}: ComponentProps<typeof MessageScrollerPrimitive.Viewport>) {
+  return (
+    <MessageScrollerPrimitive.Viewport
+      data-slot="message-scroller-viewport"
+      className={cn(
+        'min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain scrollbar-thin focus:outline-none data-pending-scroll:invisible',
+        className,
+      )}
+      {...props}
+    />
+  )
+}
+
+/** 消息列表内容容器，仅承载带 messageId 的消息项以确保前插锚定准确。 */
+export function MessageScrollerContent({
+  className,
+  ...props
+}: ComponentProps<typeof MessageScrollerPrimitive.Content>) {
+  return (
+    <MessageScrollerPrimitive.Content
+      data-slot="message-scroller-content"
+      className={cn('flex min-w-0 flex-col gap-6', className)}
+      {...props}
+    />
+  )
+}
+
+/** 单条对话轮次容器。 */
+export function MessageScrollerItem({
+  className,
+  scrollAnchor = false,
+  ...props
+}: ComponentProps<typeof MessageScrollerPrimitive.Item>) {
+  return (
+    <MessageScrollerPrimitive.Item
+      data-slot="message-scroller-item"
+      scrollAnchor={scrollAnchor}
+      className={cn('min-w-0 shrink-0', className)}
+      {...props}
+    />
+  )
+}
+
+/** 离开底部或顶部时浮现的快捷跳转按钮。 */
+export function MessageScrollerButton({
+  direction = 'end',
+  className,
+  children,
+  render,
+  variant = 'outline',
+  size = 'icon',
+  ...props
+}: ComponentProps<typeof MessageScrollerPrimitive.Button> &
+  Pick<ComponentProps<typeof Button>, 'variant' | 'size'>) {
+  const defaultLabel = direction === 'end' ? '回到最新' : '回到顶部'
+  return (
+    <MessageScrollerPrimitive.Button
+      data-slot="message-scroller-button"
+      data-direction={direction}
+      direction={direction}
+      title={props.title ?? defaultLabel}
+      aria-label={props['aria-label'] ?? defaultLabel}
+      className={cn(
+        'absolute left-1/2 -translate-x-1/2 rounded-full border border-border bg-popover/95 backdrop-blur-md shadow-[var(--shadow-keiko-float)] transition-[transform,translate,scale,opacity,background-color] duration-200 ease-[var(--ease-keiko-out)] hover:-translate-y-0.5 active:scale-95 motion-reduce:transition-none',
+        'data-[active=false]:pointer-events-none data-[active=false]:scale-95 data-[active=false]:opacity-0',
+        'data-[active=true]:translate-y-0 data-[active=true]:scale-100 data-[active=true]:opacity-100',
+        'data-[direction=end]:bottom-4 data-[direction=end]:data-[active=false]:translate-y-4',
+        'data-[direction=start]:top-4 data-[direction=start]:data-[active=false]:-translate-y-4 data-[direction=start]:[&_svg]:rotate-180',
+        className,
+      )}
+      render={render ?? <Button variant={variant} size={size} />}
+      {...props}
+    >
+      {children ?? <ArrowDown aria-hidden="true" className="h-4 w-4" />}
+    </MessageScrollerPrimitive.Button>
+  )
+}
+
+export {
+  useMessageScroller,
+  useMessageScrollerScrollable,
+  useMessageScrollerVisibility,
+}

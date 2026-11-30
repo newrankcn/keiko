@@ -1,0 +1,1586 @@
+import { RUN_EVENT_TYPES } from '@keiko/protocol/domain'
+import type {
+  AccessMode,
+  ContentReference,
+  Approval,
+  ApprovalDecision,
+  CreateProjectInput,
+  CreateProjectWorktreeInput,
+  GitWorktree,
+  ProjectWorktrees,
+  RemoveProjectWorktreeInput,
+  WorktreeRemovalPreview,
+  UpdateSessionInput,
+  UpdateProjectInput,
+  Project,
+  McpToolDescriptor,
+  Run,
+  RunEvent,
+  RunHandle,
+  RunQuestion,
+  ResolveQuestionInput,
+  Session,
+  SessionPlanDocument,
+  SessionPlanSummary,
+  SessionKey,
+  SkillDiagnostic,
+  VaultApprovalInput,
+  VaultPasswordChangeInput,
+  VaultPasswordInput,
+  VaultView,
+} from '@keiko/protocol/domain'
+import type {
+  GatewayErrorData,
+  AgentDeletionPreview, DeleteAgentInput, DeleteAgentResponse, JobSummary, JobListInput,
+  SystemSettings,
+  UpdateSystemSettingsInput,
+  KeikoUpdateCheckResult,
+  KeikoUpdateStatus,
+  ApplyKeikoUpdateInput,
+  BackupStatusResponse,
+  BackupUploadInitResponse,
+  BackupUploadChunkResponse,
+  BackupRestoreInspectInput,
+  BackupRestoreInspection,
+  BackupRestoreApplyInput,
+  AgentListResponse,
+  AgentSummary,
+  AgentConfigurationView,
+  AgentInstructionsDocument,
+  UpdateAgentInstructionsInput,
+  CreateAgentInput,
+  UpdateAgentConfigurationInput,
+  ChannelAccountListResponse,
+  ChannelAccountSummary,
+  WecomChannelConfiguration,
+  UpdateWecomChannelConfigurationInput,
+  UpdateWecomChannelCredentialInput,
+  UpdateWecomChannelCredentialResult,
+  CreateModelConfigInput,
+  CreateModelProviderInput,
+  CreateMcpServerInput,
+  CreateSessionOptions,
+  StartRunRequest,
+  EditRunRequest,
+  DiscoveredModel,
+  GatewayStatusResponse,
+  GatewayBrowserCredential,
+  RedeemGatewayBrowserAuthorizationInput,
+  GitStatus,
+  GitChanges,
+  GitDirectoryInput,
+  GitFileDiffInput,
+  GitFileDiff,
+  CreateGitCommitInput,
+  GitCommitResult,
+  PushGitBranchInput,
+  GitPushResult,
+  GenerateGitCommitMessageInput,
+  GitCommitMessageResult,
+  FileMentionList,
+  ListSystemDirectoriesInput,
+  SystemDirectoryList,
+  DirectoryAccessContext,
+  FilePreview,
+  ListDirectoryInput,
+  DirectoryListing,
+  FileSearchInput,
+  FileSearchResult,
+  ReadFileInput,
+  FileDocument,
+  FileWriteInput,
+  FileWriteResult,
+  CreateDirectoryInput,
+  FileEntry,
+  RenameFileEntryInput,
+  RenameFileEntryResult,
+  DeleteFileEntryInput,
+  DeleteFileEntryResult,
+  ModelConfigView,
+  ModelProviderView,
+  McpServerView,
+  UpdateMcpServerInput,
+  UpdateModelConfigInput,
+  UpdateModelProviderInput,
+  SkillListResponse,
+  GlobalSkillListResponse,
+  AgentLocalSkillListResponse,
+  SkillDetailResponse,
+  SkillInstallTarget,
+  SkillInstallStageResponse,
+  SkillInstallCommitInput,
+  SkillInstallCommitResponse,
+  SkillUploadInitResponse,
+  SkillSource,
+  SessionRouteResponse,
+  SessionListItem,
+  SessionSummaryItem,
+  SessionMessageView,
+  TelemetryTracePage, TelemetrySpanPage, TelemetryEventPage, TelemetryQuery, TelemetryStatus,
+  ConversationSnapshot,
+  ConversationPageInput,
+  MemoryRecallAudit, RecallGetInput, MemoryFragment, HistorySearchInput, HistoryGetInput, HistorySearchResult, HistoryFragment, RecallSearchInput, RecallSearchResult, MemoryExplainInput, MemoryExplanation, CreateCurationInput, ApplyCurationInput, CurationJobSummary, CurationPreview, CurationControlSummary,
+  MemoryInfo,
+  MemoryDocument,
+  MemoryDocumentSummary,
+  MemoryMutationResult,
+  WriteMemoryDocumentInput,
+} from '@keiko/protocol/gateway'
+import type { SessionInputSnapshot, SubmitSessionInput } from '@keiko/protocol/domain'
+import type { EditSessionInputRequest, SessionInputResponse, SteerSessionInputRequest } from '@keiko/protocol/gateway'
+import type { ExtensionClientCallRequest, ExtensionClientCallResponse, ExtensionClientCatalog, ExtensionInstallPreview, ExtensionInstallRequest, ExtensionListResponse, ExtensionRemoveRequest, ExtensionSettingsPatch, ExtensionSettingsPatchResponse, ExtensionHostOperation, ExtensionHostRestartRequest, ExtensionHostOperationResponse, ExtensionHostStatus } from '@keiko/protocol/extension/host'
+import { GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, SKILL_UPLOAD_LIMITS, getGatewayHttpErrorName, isGatewayResponse } from '@keiko/protocol/gateway'
+
+/** Gateway HTTP 端点和客户端身份。 */
+export interface GatewayEndpoint {
+  /** Gateway 基础 URL，例如 `http://127.0.0.1:16369`。 */
+  baseUrl: string
+  /** 期望使用的协议版本；仅用于宿主发现和兼容性提示。 */
+  protocolVersion?: number
+  /** Gateway Bearer Token；不放入 URL。 */
+  token?: string
+  /** 可选凭据提供器；适用于 Desktop 宿主的 OS 凭据存储。 */
+  credentialProvider?: CredentialProvider
+  /** `X-Keiko-Client` 客户端标识。 */
+  clientId?: 'web' | 'adapter' | 'test'
+}
+
+/**
+ * Gateway 凭据读取边界。
+ * 实现可以来自 OS credential store、测试内存存储或宿主注入环境；客户端不持久化 Token。
+ */
+export interface CredentialProvider {
+  /** 读取当前 Gateway Token；缺失时返回 undefined。 */
+  getGatewayToken(): string | undefined | Promise<string | undefined>
+}
+
+/** Gateway 连接或稳定 HTTP 错误。 */
+export class GatewayConnectionError extends Error {
+  readonly code: string
+  readonly status?: number
+  readonly diagnostics?: readonly SkillDiagnostic[]
+  /** HTTP 响应中的固定数字业务码；网络或本地凭据错误没有该值。 */
+  readonly responseCode?: number
+  /** 配置修订冲突时由服务端返回，调用方须重新读取并合并。 */
+  readonly settingsRevision?: string
+  /** 乐观锁冲突时服务端返回的最新资源修订令牌。 */
+  readonly currentRevision?: string
+  readonly job?: JobSummary
+  readonly extensionError?: import('@keiko/protocol/extension').KeikoErrorDetails
+  /** 与 Gateway 文件日志一致的请求标识；网络失败时可能不存在。 */
+  readonly requestId?: string
+  /** 服务端已建立的宿主操作标识，与业务调用的幂等键无关。 */
+  readonly operationId?: string
+
+  constructor(
+    message: string,
+    code = 'GATEWAY_CONNECTION_FAILED',
+    status?: number,
+    diagnostics?: readonly SkillDiagnostic[],
+    responseCode?: number,
+    settingsRevision?: string,
+    job?: JobSummary,
+    extensionError?: import('@keiko/protocol/extension').KeikoErrorDetails,
+    requestId?: string,
+    operationId?: string,
+    currentRevision?: string,
+  ) {
+    super(message)
+    this.name = 'GatewayConnectionError'
+    this.code = code
+    this.status = status
+    this.diagnostics = diagnostics
+    this.responseCode = responseCode
+    this.settingsRevision = settingsRevision
+    this.currentRevision = currentRevision
+    this.job = job
+    this.extensionError = extensionError
+    this.requestId = requestId
+    this.operationId = operationId
+  }
+}
+
+export interface RunEventStreamOptions {
+  /** 从该序号之后开始续读。 */
+  after?: number
+  /** 取消读取的信号。 */
+  signal?: AbortSignal
+  /** 收到按序去重后的事件回调。 */
+  onEvent: (event: RunEvent) => void
+}
+
+/** 服务端计算的 Session 入口能力；不属于可变 Session 实体。 */
+/**
+ * Gateway HTTP/SSE 客户端。
+ * 该类只封装协议，不依赖 Gateway 宿主、SQLite、Pi Runtime 或具体工具实现。
+ */
+export class KeikoGatewayClient {
+  /** 扩展管理请求固定到此客户端的 Gateway，不在调用时重新绑定页面连接。 */
+  listExtensions(signal?: AbortSignal): Promise<ExtensionListResponse> { return this.request('/v1/extensions', { signal }) }
+  extensionCatalog(signal?: AbortSignal): Promise<ExtensionClientCatalog> { return this.request('/v1/extensions/client-catalog', { signal }) }
+  installExtension(input: ExtensionInstallRequest): Promise<ExtensionInstallPreview> {
+    const { expectedRevision, ...body } = input
+    return this.request('/v1/extensions/install', {
+      method: 'POST',
+      headers: ifMatchHeaders(expectedRevision),
+      body: JSON.stringify(body),
+    })
+  }
+  /** 通过 POST + If-Match 保存期望设置及可选只写输入；正文不进入普通配置，Host 变更须重启扩展生效。 */
+  patchExtension(id: string, input: ExtensionSettingsPatch): Promise<ExtensionSettingsPatchResponse> {
+    const { expectedRevision, ...body } = input
+    return this.request(`/v1/extensions/${encodeURIComponent(id)}/settings`, {
+      method: 'POST',
+      headers: ifMatchHeaders(expectedRevision),
+      body: JSON.stringify(body),
+    })
+  }
+  /** 宿主状态给出当前最新配置的目标指纹，重启操作不自动重试。 */
+  extensionHost(signal?: AbortSignal): Promise<ExtensionHostStatus> { return this.request('/v1/extension-host', { signal }) }
+  restartExtensionHost(input: ExtensionHostRestartRequest): Promise<ExtensionHostOperationResponse> {
+    const { expectedRevision, ...body } = input
+    return this.request('/v1/extension-host/restart', {
+      method: 'POST',
+      headers: ifMatchHeaders(expectedRevision),
+      body: JSON.stringify(body),
+    })
+  }
+  extensionHostOperation(operationId: string): Promise<ExtensionHostOperation> { return this.request(`/v1/extension-host/operations/${encodeURIComponent(operationId)}`) }
+  removeExtension(id: string, input: ExtensionRemoveRequest): Promise<void> {
+    return this.request(`/v1/extensions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: ifMatchHeaders(input.expectedRevision),
+    })
+  }
+  /** 显式调用扩展命令，不自动重试；signal 取消 fetch，不承诺外部写入回滚。 */
+  callExtension(id: string, localId: string, input: ExtensionClientCallRequest, signal?: AbortSignal): Promise<ExtensionClientCallResponse> {
+    return this.request(`/v1/extensions/${encodeURIComponent(id)}/commands/${encodeURIComponent(localId)}`, { method: 'POST', body: JSON.stringify(input), signal })
+  }
+  private readonly endpoint: GatewayEndpoint
+
+  constructor(endpoint: GatewayEndpoint) {
+    this.endpoint = {
+      ...endpoint,
+      baseUrl: endpoint.baseUrl.replace(/\/$/, ''),
+      clientId: endpoint.clientId ?? 'web',
+      protocolVersion: endpoint.protocolVersion ?? GATEWAY_PROTOCOL_VERSION,
+    }
+  }
+
+  async health(): Promise<{ status: string; service: string; ready: boolean }> {
+    return this.request('/health', { auth: false })
+  }
+
+  /** 以同源 POST 单次兑换桌面授权码；无需预先持有 Token，失败后由用户重新打开控制台。 */
+  redeemBrowserAuthorization(input: RedeemGatewayBrowserAuthorizationInput): Promise<GatewayBrowserCredential> {
+    return this.request('/v1/gateway/browser-authorizations/redeem', {
+      method: 'POST', body: JSON.stringify(input), auth: false, redirect: 'error', credentials: 'omit', cache: 'no-store',
+    })
+  }
+
+  async status(signal?: AbortSignal): Promise<GatewayStatusResponse> {
+    const status = await this.request<GatewayStatusResponse>('/v1/gateway/status', { signal })
+    if (
+      this.endpoint.protocolVersion !== undefined &&
+      status.protocolVersion !== this.endpoint.protocolVersion
+    ) {
+      throw new GatewayConnectionError(
+        `Gateway protocol version ${status.protocolVersion} is incompatible with ${this.endpoint.protocolVersion}`,
+        GATEWAY_ERROR_CODES.GATEWAY_PROTOCOL_MISMATCH,
+      )
+    }
+    return status
+  }
+
+  /** 读取连接的 Gateway 版本与更新偏好，不访问发布源。 */
+  getSystemSettings(signal?: AbortSignal): Promise<SystemSettings> {
+    return this.request('/v1/system/settings', { signal })
+  }
+
+  /** 读取当前待重启恢复事务与最近一次启动期恢复结果。 */
+  getBackupStatus(signal?: AbortSignal): Promise<BackupStatusResponse> {
+    return this.request('/v1/system/backups/status', { signal })
+  }
+
+  /** 发起全资产在线备份并返回原始二进制响应流；提供口令时启用加密，省略则导出未加密归档。 */
+  exportBackup(passphrase?: string, signal?: AbortSignal): Promise<Response> {
+    const payload = passphrase ? { passphrase } : {}
+    return this.rawRequest('/v1/system/backups/export', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    })
+  }
+
+  /** 以 ≤ 768 KiB 分片顺序上传加密备份文件；失败或取消时自动清理服务端临时会话。 */
+  async uploadBackupArchive(
+    file: Blob,
+    fileName: string,
+    options?: { signal?: AbortSignal; onProgress?: (uploadedBytes: number, totalBytes: number) => void },
+  ): Promise<BackupUploadInitResponse> {
+    const total = file.size
+    const session = await this.request<BackupUploadInitResponse>('/v1/system/backups/restore/uploads', {
+      method: 'POST',
+      body: JSON.stringify({ fileName, totalBytes: total }),
+      signal: options?.signal,
+    })
+    const chunkSize = session.chunkSize
+    const totalChunks = session.totalChunks
+    let uploaded = 0
+    options?.onProgress?.(0, total)
+    try {
+      for (let index = 0; index < totalChunks; index++) {
+        options?.signal?.throwIfAborted()
+        const start = index * chunkSize
+        const end = Math.min(total, start + chunkSize)
+        const slice = file.slice(start, end)
+        await this.request<BackupUploadChunkResponse>(
+          `/v1/system/backups/restore/uploads/${encodeURIComponent(session.uploadId)}/chunks/${index}`,
+          {
+            method: 'PUT',
+            body: slice,
+            signal: options?.signal,
+            headers: { 'Content-Type': 'application/octet-stream' },
+          },
+        )
+        uploaded = end
+        options?.onProgress?.(uploaded, total)
+      }
+      return session
+    } catch (error) {
+      await this.abortBackupUpload(session.uploadId).catch(() => undefined)
+      throw error
+    }
+  }
+
+  /** 取消并清理未完成的备份上传会话。 */
+  abortBackupUpload(uploadId: string): Promise<void> {
+    return this.request(`/v1/system/backups/restore/uploads/${encodeURIComponent(uploadId)}`, {
+      method: 'DELETE',
+    })
+  }
+
+  /** 使用备份口令解密已上传归档到隔离暂存区并执行底线预检。 */
+  inspectBackupRestore(input: BackupRestoreInspectInput, signal?: AbortSignal): Promise<BackupRestoreInspection> {
+    return this.request('/v1/system/backups/restore/inspect', {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    })
+  }
+
+  /** 提交待重启生效的恢复事务；数据将在下次启动持锁后、开库前原子切换。 */
+  applyBackupRestore(
+    restoreId: string,
+    input: BackupRestoreApplyInput,
+    idempotencyKey: string,
+  ): Promise<BackupStatusResponse> {
+    return this.request(`/v1/system/backups/restore/${encodeURIComponent(restoreId)}/apply`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(input),
+    })
+  }
+
+  /** 撤销已提交但尚未重启生效的待恢复标记。 */
+  cancelPendingBackupRestore(): Promise<BackupStatusResponse> {
+    return this.request('/v1/system/backups/restore/pending', { method: 'DELETE' })
+  }
+
+  /** 即时保存页面选择的更新通道，保留服务端其他偏好；携带 expectedRevision 时通过 If-Match 校验乐观锁。 */
+  updateSystemSettings(input: UpdateSystemSettingsInput, signal?: AbortSignal, expectedRevision?: string): Promise<SystemSettings> {
+    return this.request('/v1/system/settings', {
+      method: 'PUT',
+      headers: ifMatchHeaders(expectedRevision),
+      body: JSON.stringify(input),
+      signal,
+    })
+  }
+
+  /** 按已保存通道手动检查新版本，不安装更新；离开页面可取消请求。 */
+  checkForUpdates(signal?: AbortSignal): Promise<KeikoUpdateCheckResult> {
+    return this.request('/v1/system/updates/check', { method: 'POST', signal })
+  }
+
+  /** 查询独立更新执行器及最近结果，Gateway 重启后仍可恢复读取。 */
+  getUpdateStatus(signal?: AbortSignal): Promise<KeikoUpdateStatus> {
+    return this.request('/v1/system/updates/status', { signal })
+  }
+
+  /** 提交一次更新；固定页面已确认的版本，响应未知的重试必须复用同一键与快照。 */
+  applyUpdate(idempotencyKey: string, input: ApplyKeikoUpdateInput, signal?: AbortSignal): Promise<KeikoUpdateStatus> {
+    return this.request('/v1/system/updates/apply', { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(input), signal })
+  }
+
+  /** 查询宿主目录的 Git 状态；可按会话或未提交草稿的权限偏好解析。 */
+  getGitStatus(agentId: string, path: string, signal?: AbortSignal, access?: DirectoryAccessContext): Promise<GitStatus> {
+    const query = new URLSearchParams({ agentId, path })
+    if (access?.sessionId) query.set('sessionId', access.sessionId)
+    if (access?.permissionMode != null) query.set('permissionMode', access.permissionMode)
+    return this.request(`/v1/system/git-status?${query}`, { signal })
+  }
+
+  /** 读取已授权目录的未提交改动摘要；只读，不修改暂存区。 */
+  getGitChanges(input: GitDirectoryInput, signal?: AbortSignal): Promise<GitChanges> {
+    const query = new URLSearchParams({ agentId: input.agentId, path: input.path })
+    if (input.sessionId) query.set('sessionId', input.sessionId)
+    if (input.permissionMode != null) query.set('permissionMode', input.permissionMode)
+    return this.request(`/v1/system/git-changes?${query}`, { signal })
+  }
+
+  /** 读取单个未提交文件相对 HEAD 的差异；只读，受保护目录内的文件会被拒绝。 */
+  getGitFileDiff(input: GitFileDiffInput, signal?: AbortSignal): Promise<GitFileDiff> {
+    const query = new URLSearchParams({ agentId: input.agentId, path: input.path, file: input.file })
+    if (input.sessionId) query.set('sessionId', input.sessionId)
+    if (input.permissionMode != null) query.set('permissionMode', input.permissionMode)
+    return this.request(`/v1/system/git-diff?${query}`, { signal })
+  }
+
+  /** 在仓库根目录创建一次本地提交；不自动重试，结果未知时由调用方刷新改动核对。 */
+  createGitCommit(input: CreateGitCommitInput): Promise<GitCommitResult> {
+    return this.request('/v1/system/git-commit', { method: 'POST', body: JSON.stringify(input) })
+  }
+
+  /** 推送当前分支到已配置上游或指定的已有远端；不使用 force。 */
+  pushGitBranch(input: PushGitBranchInput): Promise<GitPushResult> {
+    return this.request('/v1/system/git-push', { method: 'POST', body: JSON.stringify(input) })
+  }
+
+  /** 使用会话（或草稿指定）模型生成提交信息；只返回文本，不写入仓库，signal 可取消生成。 */
+  async generateGitCommitMessage(input: GenerateGitCommitMessageInput, signal?: AbortSignal): Promise<string> {
+    return (await this.request<GitCommitMessageResult>('/v1/system/git-commit-message', {
+      method: 'POST', body: JSON.stringify(input), signal,
+    })).message
+  }
+
+  /** 列出或搜索 Gateway 宿主目录中的文件引用候选；不读取文件正文。 */
+  listFileMentions(agentId: string, path: string, query = '', signal?: AbortSignal, access?: DirectoryAccessContext): Promise<FileMentionList> {
+    const parameters = new URLSearchParams({ agentId, path, query })
+    if (access?.sessionId) parameters.set('sessionId', access.sessionId)
+    if (access?.permissionMode != null) parameters.set('permissionMode', access.permissionMode)
+    return this.request(`/v1/system/file-mentions?${parameters}`, { signal })
+  }
+
+  /** 读取指定 Agent 已授权目录内文件的当前正文；仅用于只读预览，可取消请求。 */
+  getFilePreview(agentId: string, directory: string, path: string, signal?: AbortSignal, access?: DirectoryAccessContext): Promise<FilePreview> {
+    const parameters = new URLSearchParams({ agentId, directory, path })
+    if (access?.sessionId) parameters.set('sessionId', access.sessionId)
+    if (access?.permissionMode != null) parameters.set('permissionMode', access.permissionMode)
+    return this.request(`/v1/system/file-preview?${parameters}`, { signal })
+  }
+
+  /** 懒加载列出单个目录下的直属条目（含目录、文件与只读符号链接占位），支持取消。 */
+  listDirectory(input: ListDirectoryInput, signal?: AbortSignal): Promise<DirectoryListing> {
+    const parameters = new URLSearchParams({ root: input.root })
+    if (input.path) parameters.set('path', input.path)
+    return this.request(`/v1/file-manager/tree?${parameters}`, { signal })
+  }
+
+  /** 跨多个根目录按文件名与相对路径搜索，支持随时取消。 */
+  searchFiles(input: FileSearchInput, signal?: AbortSignal): Promise<FileSearchResult> {
+    return this.request('/v1/file-manager/search', {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    })
+  }
+
+  /** 读取单文件 UTF-8 正文与 SHA-256 修订令牌，供预览与在线编辑使用。 */
+  readFile(input: ReadFileInput, signal?: AbortSignal): Promise<FileDocument> {
+    const parameters = new URLSearchParams({ root: input.root, path: input.path })
+    return this.request(`/v1/file-manager/content?${parameters}`, { signal })
+  }
+
+  /**
+   * 新建或保存单个文本文件；不自动重试。
+   * expectedRevision 为 null 发送 If-None-Match: *（仅新建），非空发送 If-Match 按单文件版本校验。
+   */
+  writeFile(input: FileWriteInput): Promise<FileWriteResult> {
+    const { expectedRevision, ...body } = input
+    const headers: Record<string, string> = expectedRevision === null
+      ? { 'If-None-Match': '*' }
+      : { 'If-Match': `"${expectedRevision}"` }
+    return this.request('/v1/file-manager/content', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(body),
+    })
+  }
+
+  /** 在指定根目录下新建目录（支持嵌套路径，不覆盖已有项）。 */
+  createDirectory(input: CreateDirectoryInput): Promise<FileEntry> {
+    return this.request('/v1/file-manager/directories', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+  }
+
+  /** 在同一根目录内重命名或移动文件/目录；不覆盖已有目标。 */
+  renameFileEntry(input: RenameFileEntryInput): Promise<RenameFileEntryResult> {
+    return this.request('/v1/file-manager/rename', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+  }
+
+  /** 删除文件或目录；非空目录须显式传 recursive: true，已打开文件可附带 If-Match。 */
+  deleteFileEntry(input: DeleteFileEntryInput): Promise<DeleteFileEntryResult> {
+    const parameters = new URLSearchParams({ root: input.root, path: input.path })
+    if (input.recursive) parameters.set('recursive', 'true')
+    return this.request(`/v1/file-manager/entry?${parameters}`, {
+      method: 'DELETE',
+      headers: ifMatchHeaders(input.expectedRevision),
+    })
+  }
+
+  /** 列出会话专属计划；读取不依赖项目目录，可取消页面请求。 */
+  async listSessionPlans(sessionId: string, signal?: AbortSignal): Promise<SessionPlanSummary[]> {
+    return (await this.request<{ plans: SessionPlanSummary[] }>(`/v1/sessions/${encodeURIComponent(sessionId)}/plans`, { signal })).plans
+  }
+
+  /** 读取计划当前正文；ID 必须归属指定会话。 */
+  async getSessionPlan(sessionId: string, planId: string, signal?: AbortSignal): Promise<SessionPlanDocument> {
+    return (await this.request<{ plan: SessionPlanDocument }>(`/v1/sessions/${encodeURIComponent(sessionId)}/plans/${encodeURIComponent(planId)}`, { signal })).plan
+  }
+
+  /** 下载原始 Markdown；Token 仅放在请求头，不附加到文档链接。 */
+  async downloadSessionPlan(sessionId: string, planId: string, signal?: AbortSignal): Promise<Blob> {
+    const response = await this.rawRequest(`/v1/sessions/${encodeURIComponent(sessionId)}/plans/${encodeURIComponent(planId)}/download`, { signal })
+    return response.blob()
+  }
+
+  /** 查询可归组会话的项目；项目资料不暴露版本字段。 */
+  async listProjects(agentId?: string): Promise<Project[]> {
+    const query = agentId ? `?${new URLSearchParams({ agentId })}` : ''
+    return (await this.request<{ projects: Project[] }>(`/v1/projects${query}`)).projects
+  }
+
+  /** 查询项目的 Git 工作树；读取不创建目录，可随页面退出取消。 */
+  listProjectWorktrees(projectId: string, signal?: AbortSignal): Promise<ProjectWorktrees> {
+    return this.request(`/v1/projects/${encodeURIComponent(projectId)}/worktrees`, { signal })
+  }
+
+  /** 显式创建新分支及工作树；失败后由调用方刷新列表，不自动重试。 */
+  async createProjectWorktree(projectId: string, input: CreateProjectWorktreeInput): Promise<GitWorktree> {
+    return (await this.request<{ worktree: GitWorktree }>(`/v1/projects/${encodeURIComponent(projectId)}/worktrees`, {
+      method: 'POST', body: JSON.stringify(input),
+    })).worktree
+  }
+
+  /** 读取目录引用、本地文件与删除状态的当前修订。 */
+  async previewWorktreeRemoval(projectId: string, path: string): Promise<WorktreeRemovalPreview> {
+    return (await this.request<{ preview: WorktreeRemovalPreview }>(`/v1/projects/${encodeURIComponent(projectId)}/worktrees/removal-preview`, {
+      method: 'POST', body: JSON.stringify({ path }),
+    })).preview
+  }
+
+  /** 按预览修订删除干净且无引用的工作树；不会强制删除或移除分支。 */
+  async removeProjectWorktree(projectId: string, input: RemoveProjectWorktreeInput): Promise<void> {
+    await this.request(`/v1/projects/${encodeURIComponent(projectId)}/worktrees`, { method: 'DELETE', body: JSON.stringify(input) })
+  }
+
+  /** 读取项目资料；不存在时返回 Gateway 的 PROJECT_NOT_FOUND 错误。 */
+  async getProject(projectId: string): Promise<Project> {
+    return (await this.request<{ project: Project }>(`/v1/projects/${encodeURIComponent(projectId)}`)).project
+  }
+
+  /** 登记现有目录，不创建磁盘资源。 */
+  async createProject(input: CreateProjectInput): Promise<Project> {
+    return (await this.request<{ project: Project }>('/v1/projects', {
+      method: 'POST', body: JSON.stringify(input),
+    })).project
+  }
+
+  /** 仅提交需改变的字段；有关联会话时禁止改变 Agent 范围，携带 expectedRevision 时发送 If-Match。 */
+  async updateProject(projectId: string, input: UpdateProjectInput, expectedRevision?: string): Promise<Project> {
+    return (await this.request<{ project: Project }>(`/v1/projects/${encodeURIComponent(projectId)}`, {
+      method: 'POST',
+      headers: ifMatchHeaders(expectedRevision),
+      body: JSON.stringify(input),
+    })).project
+  }
+
+  /** 一并删除空闲的归属会话；仍有进行中的会话时返回 SESSION_BUSY。不删除物理目录。 */
+  async deleteProject(projectId: string, expectedRevision?: string): Promise<void> {
+    await this.request(`/v1/projects/${encodeURIComponent(projectId)}`, {
+      method: 'DELETE',
+      headers: ifMatchHeaders(expectedRevision),
+    })
+  }
+
+  /** 获取可选择的 Agent 与默认目标，不包含提示词或模型凭据。 */
+  async listAgents(): Promise<AgentListResponse> {
+    return this.request('/v1/agents')
+  }
+
+  /** 创建并立即登记 Agent；省略配置继承应用默认值，不改变默认目标。 */
+  async createAgent(input: CreateAgentInput): Promise<AgentConfigurationView> {
+    const response = await this.request<{ agent: AgentConfigurationView }>('/v1/agents',
+      { method: 'POST', body: JSON.stringify(input) })
+    return response.agent
+  }
+
+  /** 获取永久删除影响范围，供用户核对后提交删除。 */
+  async getAgentDeletionPreview(agentId: string): Promise<AgentDeletionPreview> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/deletion-preview`)
+  }
+
+  /** 同步等待清理完成；断线不取消服务端执行，原幂等身份可用于核对结果。 */
+  async deleteAgent(agentId: string, input: DeleteAgentInput): Promise<DeleteAgentResponse> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE',
+      headers: { 'If-Match': input.impactRevision, 'Idempotency-Key': input.idempotencyKey } })
+  }
+
+  /** 智能体移除后仍能查询原操作；不会对内部 args 进行反序列化投影。 */
+  async getJob(id: string): Promise<JobSummary> {
+    return (await this.request<{ job: JobSummary }>(`/v1/jobs/${encodeURIComponent(id)}`)).job
+  }
+  /** 按类型/状态有界分页，before 使用上一页末项 ID。 */
+  async listJobs(input: JobListInput = {}): Promise<{ jobs: JobSummary[]; nextCursor: string | null }> {
+    const query = new URLSearchParams(Object.entries(input).map<[string, string]>(([key, value]) => [key, String(value)]))
+    return this.request(`/v1/jobs?${query}`)
+  }
+  /** 异常连接时按原请求身份查询；普通删除流程不轮询。 */
+  async findAgentDeletion(agentId: string, idempotencyKey: string): Promise<JobSummary | null> {
+    const query = new URLSearchParams({ type: 'agent.delete', agentId, idempotencyKey })
+    const result = await this.request<{ jobs: JobSummary[] }>(`/v1/jobs?${query}`)
+    return result.jobs[0] ?? null
+  }
+  /** 使用原参数重新执行；Agent 删除重试同步返回最终结果。 */
+  async retryJob(id: string): Promise<JobSummary> {
+    return (await this.request<{ job: JobSummary }>(`/v1/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST' })).job
+  }
+  /** 仅业务核验可安全撤销时生效，配置已移除的删除不可取消。 */
+  async cancelJob(id: string): Promise<JobSummary> {
+    return (await this.request<{ job: JobSummary }>(`/v1/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' })).job
+  }
+
+  /** 读取既有 Agent 的有效结构化配置，不包含档案或模型凭据。 */
+  async getAgentConfiguration(agentId: string): Promise<AgentConfigurationView> {
+    const response = await this.request<{ agent: AgentConfigurationView }>(`/v1/agents/${encodeURIComponent(agentId)}`)
+    return response.agent
+  }
+
+  /** 原子保存 Agent 的部分配置；省略项保持不变，携带 expectedRevision 时发送 If-Match。 */
+  async updateAgentConfiguration(
+    agentId: string,
+    input: UpdateAgentConfigurationInput,
+    expectedRevision?: string,
+  ): Promise<AgentConfigurationView> {
+    const response = await this.request<{ agent: AgentConfigurationView }>(`/v1/agents/${encodeURIComponent(agentId)}`, {
+      method: 'POST',
+      headers: ifMatchHeaders(expectedRevision),
+      body: JSON.stringify(input),
+    })
+    return response.agent
+  }
+
+  /** 读取 Agent 专属 AGENTS.md 的完整正文和版本，不返回工作区规则。 */
+  async getAgentInstructions(agentId: string, signal?: AbortSignal): Promise<AgentInstructionsDocument> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/instructions`, { signal })
+  }
+
+  /** 基于读取版本通过 If-Match 保存完整工作约定；版本冲突或结果未知时不自动重试。 */
+  async updateAgentInstructions(agentId: string, input: UpdateAgentInstructionsInput): Promise<AgentInstructionsDocument> {
+    const { expectedRevision, ...body } = input
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/instructions`, {
+      method: 'PUT',
+      headers: ifMatchHeaders(expectedRevision),
+      body: JSON.stringify(body),
+    })
+  }
+
+  /** 查询技能预览；目录省略时使用 Agent 默认值，null 显式不使用目录。 */
+  async listAgentSkills(agentId: string, directory?: string | null, signal?: AbortSignal, access?: DirectoryAccessContext): Promise<SkillListResponse> {
+    const query = new URLSearchParams()
+    if (directory !== undefined) query.set('path', directory ?? '')
+    if (access?.sessionId) query.set('sessionId', access.sessionId)
+    if (access?.permissionMode != null) query.set('permissionMode', access.permissionMode)
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/skills${query.size ? `?${query}` : ''}`, { signal })
+  }
+
+  /** 查询全局技能管理列表（~/.agents/skills 与只读 builtin）。 */
+  async listGlobalSkills(signal?: AbortSignal): Promise<GlobalSkillListResponse> {
+    return this.request('/v1/skills/global', { signal })
+  }
+
+  /** 查询指定 Agent 的本地专属技能列表。 */
+  async listAgentLocalSkills(agentId: string, signal?: AbortSignal): Promise<AgentLocalSkillListResponse> {
+    return this.request(`/v1/skills/agents/${encodeURIComponent(agentId)}`, { signal })
+  }
+
+  /** 读取单个技能详情、文件清单与 SKILL.md 正文。 */
+  async getSkillDetail(
+    target: SkillInstallTarget,
+    name: string,
+    options?: { source?: Extract<SkillSource, 'agent' | 'user' | 'builtin'>; signal?: AbortSignal },
+  ): Promise<SkillDetailResponse> {
+    const query = new URLSearchParams({ scope: target.scope, name })
+    if (target.scope === 'agent') query.set('agentId', target.agentId)
+    if (options?.source) query.set('source', options.source)
+    return this.request(`/v1/skills/detail?${query.toString()}`, { signal: options?.signal })
+  }
+
+  /** 卸载指定目标下的可写技能并同步清理锁记录。 */
+  async removeSkill(target: SkillInstallTarget, name: string, signal?: AbortSignal): Promise<void> {
+    await this.request('/v1/skills', {
+      method: 'DELETE',
+      body: JSON.stringify({ target, name }),
+      signal,
+    })
+  }
+
+  /**
+   * 上传本地技能文件（.zip / .tar.gz / .tgz / SKILL.md）并执行预检。
+   * 文件 ≤ 512 KiB 单次直传；超过 512 KiB 自动分片上传以适配默认 1 MiB 反向代理限制。
+   */
+  async stageSkillFile(
+    file: Blob & { name?: string },
+    options?: { fileName?: string; onProgress?: (loaded: number, total: number) => void; signal?: AbortSignal },
+  ): Promise<SkillInstallStageResponse> {
+    const fileName = options?.fileName ?? file.name ?? 'skill.zip'
+    const total = file.size
+    if (total <= 0) {
+      throw new GatewayConnectionError('所选文件为空', GATEWAY_ERROR_CODES.SKILL_ARCHIVE_INVALID)
+    }
+    if (total > SKILL_UPLOAD_LIMITS.maxUploadBytes) {
+      throw new GatewayConnectionError(
+        `文件超过 ${Math.floor(SKILL_UPLOAD_LIMITS.maxUploadBytes / (1024 * 1024))} MiB 大小限制`,
+        GATEWAY_ERROR_CODES.SKILL_CATALOG_TOO_LARGE,
+      )
+    }
+
+    if (total <= SKILL_UPLOAD_LIMITS.chunkBytes) {
+      options?.onProgress?.(0, total)
+      const staged = await this.request<SkillInstallStageResponse>('/v1/skills/install/stage/upload', {
+        method: 'POST',
+        body: file,
+        signal: options?.signal,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Keiko-File-Name': encodeURIComponent(fileName),
+        },
+      })
+      options?.onProgress?.(total, total)
+      return staged
+    }
+
+    const session = await this.request<SkillUploadInitResponse>('/v1/skills/install/uploads', {
+      method: 'POST',
+      body: JSON.stringify({ fileName, totalBytes: total }),
+      signal: options?.signal,
+    })
+    const chunkSize = session.chunkSize
+    const totalChunks = Math.ceil(total / chunkSize)
+    let uploaded = 0
+    options?.onProgress?.(0, total)
+    try {
+      for (let index = 0; index < totalChunks; index++) {
+        options?.signal?.throwIfAborted()
+        const start = index * chunkSize
+        const end = Math.min(total, start + chunkSize)
+        const slice = file.slice(start, end)
+        await this.request<{ receivedBytes: number }>(
+          `/v1/skills/install/uploads/${encodeURIComponent(session.uploadId)}/chunks/${index}`,
+          {
+            method: 'PUT',
+            body: slice,
+            signal: options?.signal,
+            headers: { 'Content-Type': 'application/octet-stream' },
+          },
+        )
+        uploaded = end
+        options?.onProgress?.(uploaded, total)
+      }
+      return await this.request<SkillInstallStageResponse>(
+        `/v1/skills/install/uploads/${encodeURIComponent(session.uploadId)}/complete`,
+        { method: 'POST', signal: options?.signal },
+      )
+    } catch (error) {
+      await this.request(`/v1/skills/install/uploads/${encodeURIComponent(session.uploadId)}`, {
+        method: 'DELETE',
+      }).catch(() => undefined)
+      throw error
+    }
+  }
+
+  /** 从公网 HTTP(S) 地址拉取技能来源并执行预检发现。 */
+  async stageSkillFromHttp(url: string, signal?: AbortSignal): Promise<SkillInstallStageResponse> {
+    return this.request('/v1/skills/install/stage/http', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+      signal,
+    })
+  }
+
+  /** 提交确认安装：按选定技能子集与目标列表执行 copy 模式原子落盘。 */
+  async commitSkillInstall(input: SkillInstallCommitInput, signal?: AbortSignal): Promise<SkillInstallCommitResponse> {
+    return this.request('/v1/skills/install/commit', {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    })
+  }
+
+  /** 放弃待确认的预检暂存会话并清理服务端临时目录。 */
+  async discardSkillStage(stageId: string): Promise<void> {
+    await this.request(`/v1/skills/install/stages/${encodeURIComponent(stageId)}`, { method: 'DELETE' })
+  }
+
+  /** 返回内置常开记忆的有效时区和容量，不提供设置修改入口。 */
+  async getMemoryInfo(agentId: string, signal?: AbortSignal): Promise<MemoryInfo> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/info`, { signal })
+  }
+
+  /** 列出记忆源文件摘要，不自动读取全部详情正文。 */
+  async listMemoryDocuments(agentId: string, signal?: AbortSignal): Promise<MemoryDocumentSummary[]> {
+    const response = await this.request<{ documents: MemoryDocumentSummary[] }>(
+      `/v1/agents/${encodeURIComponent(agentId)}/memory/documents`, { signal },
+    )
+    return response.documents
+  }
+
+  /** 获取指定记忆文件原文与 revision，供完整编辑。 */
+  async getMemoryDocument(agentId: string, path: string, signal?: AbortSignal): Promise<MemoryDocument> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/document?${new URLSearchParams({ path })}`, { signal })
+  }
+
+  /** 保存完整 Markdown；新建发送 If-None-Match: *，更新发送 If-Match，不自动重放写入。 */
+  async writeMemoryDocument(agentId: string, input: WriteMemoryDocumentInput): Promise<MemoryMutationResult> {
+    const { path, expectedRevision, content } = input
+    const headers: Record<string, string> = expectedRevision === null
+      ? { 'If-None-Match': '*' }
+      : { 'If-Match': `"${expectedRevision}"` }
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/document?${new URLSearchParams({ path })}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ content }),
+    })
+  }
+
+  /** 通过 If-Match 删除当前 revision 的源文件；其他摘要和索引引用需分别处理。 */
+  async deleteMemoryDocument(agentId: string, path: string, expectedRevision: string): Promise<MemoryMutationResult> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/document?${new URLSearchParams({ path })}`, {
+      method: 'DELETE',
+      headers: ifMatchHeaders(expectedRevision),
+    })
+  }
+
+  /** 管理诊断按需查看现有执行事实，引用不代表正确性。 */
+  getMemoryRecallAudit(agentId: string, runId: string, signal?: AbortSignal): Promise<MemoryRecallAudit> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/recall-audit?${new URLSearchParams({ runId })}`, { signal })
+  }
+  /** 混合召回仅返回定位片段；正文必须继续 get，signal 用于切换 Agent 时取消。 */
+  searchMemory(agentId: string, input: RecallSearchInput, signal?: AbortSignal): Promise<RecallSearchResult> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/search`, { method: 'POST', body: JSON.stringify(input), signal })
+  }
+  /** 文件/历史统一有界下钻，不能拼接不同 revision。 */
+  getMemoryFragment(agentId: string, input: RecallGetInput, signal?: AbortSignal): Promise<MemoryFragment | HistoryFragment> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/get`, { method: 'POST', body: JSON.stringify(input), signal })
+  }
+  /** 每次读取重新验证原历史，续读绑定同一 revision。 */
+  getMemoryHistory(agentId: string, input: HistoryGetInput, signal?: AbortSignal): Promise<HistoryFragment> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/history/get`, { method: 'POST', body: JSON.stringify(input), signal })
+  }
+  /** 显式历史搜索，不将片段或助手回答视为当前确认。 */
+  searchMemoryHistory(agentId: string, input: HistorySearchInput, signal?: AbortSignal): Promise<HistorySearchResult> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/history/search`, { method: 'POST', body: JSON.stringify(input), signal })
+  }
+  /** 解释当前段落的时间和可读依据，缺失来源不会补缓存正文。 */
+  explainMemory(agentId: string, input: MemoryExplainInput, signal?: AbortSignal): Promise<MemoryExplanation> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/explain`, { method: 'POST', body: JSON.stringify(input), signal })
+  }
+  /** 只创建维护意图，不自动接受模型推导。 */
+  createMemoryCuration(agentId: string, input: CreateCurationInput, signal?: AbortSignal): Promise<CurationJobSummary> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/curations`, { method: 'POST', body: JSON.stringify(input), signal })
+  }
+  /** 列表不预载候选正文。 */
+  listMemoryCurations(agentId: string, signal?: AbortSignal): Promise<{ jobs: CurationJobSummary[]; nextCursor: string | null; control: CurationControlSummary }> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/curations`, { signal })
+  }
+  /** 预览重新验证来源、起点和目标版本。 */
+  previewMemoryCuration(agentId: string, jobId: string, signal?: AbortSignal): Promise<CurationPreview> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/curations/${encodeURIComponent(jobId)}`, { signal })
+  }
+  /** 逐文件接受，不在请求中断后自动重放；通过 If-Match 校验任务版本。 */
+  applyMemoryCuration(agentId: string, jobId: string, input: ApplyCurationInput, signal?: AbortSignal): Promise<CurationPreview> {
+    const { expectedRevision, ...body } = input
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/curations/${encodeURIComponent(jobId)}/apply`, {
+      method: 'POST',
+      headers: ifMatchHeaders(expectedRevision),
+      body: JSON.stringify(body),
+      signal,
+    })
+  }
+  /** 取消生成或丢弃未接受内容；通过 If-Match 校验任务版本，已保存正文独立保留。 */
+  updateMemoryCuration(agentId: string, jobId: string, action: 'cancel' | 'discard', expectedRevision: string, signal?: AbortSignal): Promise<CurationJobSummary> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/curations/${encodeURIComponent(jobId)}/${action}`, {
+      method: 'POST',
+      headers: ifMatchHeaders(expectedRevision),
+      signal,
+    })
+  }
+  /** 外部编辑后显式从现在继续，不回扫被放弃的旧输入。 */
+  rebaselineMemoryCurations(agentId: string, signal?: AbortSignal): Promise<CurationControlSummary> {
+    return this.request(`/v1/agents/${encodeURIComponent(agentId)}/memory/curations/rebaseline`, { method: 'POST', signal })
+  }
+
+  /** 查询消息渠道账号的脱敏连接、积压与投递状态。 */
+  async listChannels(signal?: AbortSignal): Promise<ChannelAccountSummary[]> {
+    const response = await this.request<ChannelAccountListResponse>('/v1/channels', { signal })
+    return response.accounts
+  }
+
+  /** 读取企业微信配置和凭据存在性；不会取得 Secret 正文。 */
+  getWecomChannelConfiguration(signal?: AbortSignal): Promise<WecomChannelConfiguration> {
+    return this.request('/v1/channels/wecom/config', { signal })
+  }
+
+  /** 按 If-Match 修订保存并在线应用企业微信配置和路由；applyErrorCode 表示已保存但应用失败。 */
+  updateWecomChannelConfiguration(input: UpdateWecomChannelConfigurationInput): Promise<WecomChannelConfiguration> {
+    const { expectedRevision, ...body } = input
+    return this.request('/v1/channels/wecom/config', {
+      method: 'PUT',
+      headers: ifMatchHeaders(expectedRevision),
+      body: JSON.stringify(body),
+    })
+  }
+
+  /** 通过 If-Match 写入或移除已保存账号的独立 Secret 并在线重建连接，不回显正文。 */
+  updateWecomChannelCredential(accountId: string, input: UpdateWecomChannelCredentialInput): Promise<UpdateWecomChannelCredentialResult> {
+    const { expectedRevision, ...body } = input
+    return this.request(`/v1/channels/wecom/accounts/${encodeURIComponent(accountId)}/credentials`, {
+      method: 'PUT',
+      headers: ifMatchHeaders(expectedRevision),
+      body: JSON.stringify(body),
+    })
+  }
+
+  /** 将已配置模型分配给 Agent；后续新 Run 使用新的 modelId，携带 expectedRevision 时发送 If-Match。 */
+  async updateAgentModel(agentId: string, modelId: string, expectedRevision?: string): Promise<AgentSummary> {
+    const response = await this.request<{ agent: AgentSummary }>(
+      `/v1/agents/${encodeURIComponent(agentId)}/model`,
+      { method: 'PUT', headers: ifMatchHeaders(expectedRevision), body: JSON.stringify({ modelId }) },
+    )
+    return response.agent
+  }
+
+  /** 保存 Agent 共享的访问模式，后续新 Run 使用新策略；携带 expectedRevision 时发送 If-Match。 */
+  async updateAgentAccessMode(agentId: string, accessMode: AccessMode, expectedRevision?: string): Promise<AgentSummary> {
+    const response = await this.request<{ agent: AgentSummary }>(
+      `/v1/agents/${encodeURIComponent(agentId)}/access-mode`,
+      { method: 'PUT', headers: ifMatchHeaders(expectedRevision), body: JSON.stringify({ accessMode }) },
+    )
+    return response.agent
+  }
+
+  /** 查询全部 MCP Server；响应只包含凭据存在性和字段名。 */
+  async listMcpServers(signal?: AbortSignal): Promise<McpServerView[]> {
+    const response = await this.request<{ servers: McpServerView[] }>('/v1/mcp/servers', { signal })
+    return response.servers
+  }
+
+  /** 创建默认禁用且不含凭据的 MCP Server。 */
+  async createMcpServer(input: CreateMcpServerInput): Promise<McpServerView> {
+    const response = await this.request<{ server: McpServerView }>('/v1/mcp/servers', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+    return response.server
+  }
+
+  /** 查询 MCP Server 详情与缓存 Tool。 */
+  async getMcpServer(serverId: string): Promise<{ server: McpServerView; tools: McpToolDescriptor[] }> {
+    return this.request(`/v1/mcp/servers/${encodeURIComponent(serverId)}`)
+  }
+
+  /** 通过 If-Match 更新 Server 配置或独立凭据载荷。 */
+  async updateMcpServer(serverId: string, input: UpdateMcpServerInput): Promise<McpServerView> {
+    const { expectedVersion, ...body } = input
+    const response = await this.request<{ server: McpServerView }>(`/v1/mcp/servers/${encodeURIComponent(serverId)}`, {
+      method: 'POST',
+      headers: ifMatchHeaders(expectedVersion),
+      body: JSON.stringify(body),
+    })
+    return response.server
+  }
+
+  /** 通过 If-Match 删除未被活动 Run 引用的 MCP Server。 */
+  async deleteMcpServer(serverId: string, expectedVersion: number): Promise<void> {
+    await this.request(`/v1/mcp/servers/${encodeURIComponent(serverId)}`, {
+      method: 'DELETE',
+      headers: ifMatchHeaders(expectedVersion),
+    })
+  }
+
+  /** 测试 Transport 与 MCP 初始化，不刷新 Tool Catalog。 */
+  async testMcpServer(serverId: string): Promise<{ protocolVersion: string; serverName?: string }> {
+    const response = await this.request<{ connection: { protocolVersion: string; serverName?: string } }>(
+      `/v1/mcp/servers/${encodeURIComponent(serverId)}/test`,
+      { method: 'POST' },
+    )
+    return response.connection
+  }
+
+  /** 显式发现并刷新 Server 的 Tool Catalog。 */
+  async discoverMcpTools(serverId: string): Promise<{ tools: McpToolDescriptor[]; warnings: string[] }> {
+    return this.request(`/v1/mcp/servers/${encodeURIComponent(serverId)}/discover`, { method: 'POST' })
+  }
+
+  /** 查询持久化的 Tool Catalog 与当前有效性状态。 */
+  async listMcpTools(serverId: string): Promise<{ catalogStatus: McpServerView['catalogStatus']; tools: McpToolDescriptor[] }> {
+    return this.request(`/v1/mcp/servers/${encodeURIComponent(serverId)}/tools`)
+  }
+
+  /** 查询脱敏后的模型供应商配置。 */
+  async listModelProviders(): Promise<ModelProviderView[]> {
+    const response = await this.request<{ providers: ModelProviderView[] }>('/v1/model-providers')
+    return response.providers
+  }
+
+  /** 新建模型供应商；API Key 只通过受认证请求传递。 */
+  async createModelProvider(input: CreateModelProviderInput): Promise<ModelProviderView> {
+    const response = await this.request<{ provider: ModelProviderView }>('/v1/model-providers', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+    return response.provider
+  }
+
+  /** 更新模型供应商的非敏感配置及可选凭据；携带 expectedRevision 时发送 If-Match。 */
+  async updateModelProvider(
+    providerId: string,
+    input: UpdateModelProviderInput,
+    expectedRevision?: string,
+  ): Promise<ModelProviderView> {
+    const response = await this.request<{ provider: ModelProviderView }>(
+      `/v1/model-providers/${encodeURIComponent(providerId)}`,
+      { method: 'POST', headers: ifMatchHeaders(expectedRevision), body: JSON.stringify(input) },
+    )
+    return response.provider
+  }
+
+  /** 删除未被 Agent 引用的供应商及其模型；携带 expectedRevision 时发送 If-Match。 */
+  async deleteModelProvider(providerId: string, expectedRevision?: string): Promise<void> {
+    await this.request(`/v1/model-providers/${encodeURIComponent(providerId)}`, {
+      method: 'DELETE',
+      headers: ifMatchHeaders(expectedRevision),
+    })
+  }
+
+  /** 从供应商的 OpenAI 兼容 `/models` 端点发现模型。 */
+  async discoverModels(providerId: string): Promise<DiscoveredModel[]> {
+    const response = await this.request<{ models: DiscoveredModel[] }>(
+      `/v1/model-providers/${encodeURIComponent(providerId)}/discover-models`,
+      { method: 'POST' },
+    )
+    return response.models
+  }
+
+  /** 在指定供应商下创建一个全局唯一的 modelId。 */
+  async createModel(
+    providerId: string,
+    input: CreateModelConfigInput,
+  ): Promise<ModelConfigView> {
+    const response = await this.request<{ model: ModelConfigView }>(
+      `/v1/model-providers/${encodeURIComponent(providerId)}/models`,
+      { method: 'POST', body: JSON.stringify(input) },
+    )
+    return response.model
+  }
+
+  /** 更新模型的远端名称、展示元数据或启用状态；携带 expectedRevision 时发送 If-Match。 */
+  async updateModel(
+    providerId: string,
+    modelId: string,
+    input: UpdateModelConfigInput,
+    expectedRevision?: string,
+  ): Promise<ModelConfigView> {
+    const response = await this.request<{ model: ModelConfigView }>(
+      `/v1/model-providers/${encodeURIComponent(providerId)}/models/${encodeURIComponent(modelId)}`,
+      { method: 'POST', headers: ifMatchHeaders(expectedRevision), body: JSON.stringify(input) },
+    )
+    return response.model
+  }
+
+  /** 删除未被 Agent 引用的模型配置；携带 expectedRevision 时发送 If-Match。 */
+  async deleteModel(providerId: string, modelId: string, expectedRevision?: string): Promise<void> {
+    await this.request(
+      `/v1/model-providers/${encodeURIComponent(providerId)}/models/${encodeURIComponent(modelId)}`,
+      { method: 'DELETE', headers: ifMatchHeaders(expectedRevision) },
+    )
+  }
+
+  /** 创建本地 Desktop 会话；外部渠道 Session 只能由对应入站事务创建。 */
+  async createSession(options?: string | CreateSessionOptions): Promise<Session> {
+    const params = typeof options === 'string' ? { sessionKey: options } : options
+    const response = await this.request<{ session: Session }>('/v1/sessions', {
+      method: 'POST',
+      ...(params !== undefined ? { body: JSON.stringify(params) } : {}),
+    })
+    return response.session
+  }
+
+  /** 按稳定 SessionKey 获取本地或外部来源会话。 */
+  async getSessionByKey(sessionKey: SessionKey): Promise<SessionRouteResponse> {
+    const query = new URLSearchParams({ sessionKey })
+    return this.request(`/v1/sessions/by-key?${query.toString()}`)
+  }
+
+  /** 获取全部 Session；列表与 Run 的工作目录选择解耦。 */
+  async listSessions(projectId?: string): Promise<SessionListItem[]> {
+    const query = projectId === undefined ? '' : `?${new URLSearchParams({ projectId })}`
+    const response = await this.request<{ sessions: SessionListItem[] }>(`/v1/sessions${query}`)
+    return response.sessions
+  }
+
+  /** 读取按最近活动排序的 Session 实体摘要，默认仅返回当前路由。 */
+  async listSessionSummaries(options: { all?: boolean; limit?: number; projectId?: string } = {}): Promise<SessionSummaryItem[]> {
+    const query = new URLSearchParams({
+      scope: options.all ? 'all' : 'current',
+      limit: String(options.limit ?? 100),
+      ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
+    })
+    const response = await this.request<{ sessions: SessionSummaryItem[] }>(
+      `/v1/sessions/summary?${query.toString()}`,
+    )
+    return response.sessions
+  }
+
+  /** 删除没有未结束 Run 的 Session 及其关联历史；携带 expectedRevision 时发送 If-Match。 */
+  async deleteSession(sessionId: string, expectedRevision?: string): Promise<void> {
+    await this.request(`/v1/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+      headers: ifMatchHeaders(expectedRevision),
+    })
+  }
+
+  /** 局部更新会话标题、工作树或工作模式；目录与模式只能在会话空闲时切换，携带 expectedRevision 时发送 If-Match。 */
+  async updateSession(sessionId: string, input: UpdateSessionInput, expectedRevision?: string): Promise<Session> {
+    const response = await this.request<{ session: Session }>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'POST',
+        headers: ifMatchHeaders(expectedRevision),
+        body: JSON.stringify(input),
+      },
+    )
+    return response.session
+  }
+
+  async getSession(sessionId: string): Promise<SessionRouteResponse> {
+    return this.request(`/v1/sessions/${encodeURIComponent(sessionId)}`)
+  }
+
+  /** 系统观察与业务 Run 解耦，筛选游标由服务器核验。 */
+  listSystemTraces(input: TelemetryQuery = {}, signal?: AbortSignal): Promise<TelemetryTracePage> {
+    const query = new URLSearchParams()
+    for (const [key, value] of Object.entries(input)) if (value !== undefined) query.set(key, String(value))
+    return this.request(`/v1/system/traces?${query}`, { signal })
+  }
+
+  /** 一个 Run 可有多个执行段；Run 必须仍可访问。 */
+  listRunTraces(runId: string, input: { cursor?: string; limit?: number } = {}, signal?: AbortSignal): Promise<TelemetryTracePage> {
+    const query = new URLSearchParams()
+    for (const [key, value] of Object.entries(input)) if (value !== undefined) query.set(key, String(value))
+    return this.request(`/v1/runs/${encodeURIComponent(runId)}/traces?${query}`, { signal })
+  }
+
+  /** runId 限定返回关联 Span 与必要祖先骨架。 */
+  getSystemTrace(traceId: string, input: { cursor?: string; limit?: number; runId?: string } = {}, signal?: AbortSignal): Promise<TelemetrySpanPage> {
+    const query = new URLSearchParams()
+    for (const [key, value] of Object.entries(input)) if (value !== undefined) query.set(key, String(value))
+    return this.request(`/v1/system/traces/${encodeURIComponent(traceId)}?${query}`, { signal })
+  }
+
+  /** Event 游标为原始数组位置，首条下标是 0。 */
+  getTelemetryEvents(traceId: string, spanId: string, input: { after?: number; limit?: number } = {}, signal?: AbortSignal): Promise<TelemetryEventPage> {
+    const query = new URLSearchParams()
+    for (const [key, value] of Object.entries(input)) if (value !== undefined && !(key === 'after' && value === -1)) query.set(key, String(value))
+    return this.request(`/v1/system/traces/${encodeURIComponent(traceId)}/spans/${encodeURIComponent(spanId)}/events?${query}`, { signal })
+  }
+
+  getTelemetryStatus(signal?: AbortSignal): Promise<TelemetryStatus> { return this.request('/v1/system/telemetry', { signal }) }
+
+  /** 明确清除当前已接纳观察；不改变业务记录或取消执行。 */
+  clearSystemTraces(): Promise<void> { return this.request('/v1/system/traces', { method: 'DELETE' }) }
+
+  /** 读取事务一致的对话快照；before 仅接受同一 Session 返回的 nextCursor。 */
+  getConversation(sessionId: string, input: ConversationPageInput = {}, signal?: AbortSignal): Promise<ConversationSnapshot> {
+    const query = new URLSearchParams()
+    if (input.before !== undefined) query.set('before', input.before)
+    if (input.limit !== undefined) query.set('limit', String(input.limit))
+    return this.request(`/v1/sessions/${encodeURIComponent(sessionId)}/conversation?${query.toString()}`, { signal })
+  }
+
+  /** 按正式提交记录 ID 续读消息；after 使用精确十进制字符串，起点为 "0"。 */
+  async getMessages(sessionId: string, after = '0', limit = 100): Promise<SessionMessageView[]> {
+    const query = new URLSearchParams({ after: String(after), limit: String(limit) })
+    const response = await this.request<{ messages: SessionMessageView[] }>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/messages?${query.toString()}`,
+    )
+    return response.messages
+  }
+
+  /** 从服务端 Pi 内置目录获取模型思考默认值，不发起远端模型请求。 */
+  async getModelThinkingDefaults(providerId: string, modelId: string, signal?: AbortSignal): Promise<import('@keiko/protocol/gateway').ModelThinkingDefaults> {
+    return this.request<import('@keiko/protocol/gateway').ModelThinkingDefaults>(`/v1/model-providers/${encodeURIComponent(providerId)}/model-thinking-defaults?modelId=${encodeURIComponent(modelId)}`, { signal })
+  }
+
+  /** 创建本地任务；创建幂等仅在 Gateway 进程内保留，成功记录最多 1 小时及 1000 条。 */
+  async startRun(
+    sessionId: string,
+    input: string,
+    idempotencyKey: string,
+    attachmentIds?: readonly string[],
+    references?: readonly ContentReference[],
+  ): Promise<RunHandle> {
+    const body: StartRunRequest = { input,
+      ...(attachmentIds?.length ? { attachmentIds } : {}),
+      ...(references?.length ? { references } : {}) }
+    const response = await this.request<{ run: RunHandle }>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/runs`,
+      {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idempotencyKey },
+        body: JSON.stringify(body),
+      },
+    )
+    return response.run
+  }
+
+  /** 覆盖最后一轮原始输入并重新生成；保留原 runId，不保存编辑版本。 */
+  async editRun(runId: string, input: string, idempotencyKey: string, attachmentIds?: readonly string[], references?: readonly ContentReference[]): Promise<RunHandle> {
+    const body: EditRunRequest = { input, ...(attachmentIds !== undefined ? { attachmentIds } : {}),
+      ...(references !== undefined ? { references } : {}) }
+    const response = await this.request<{ run: RunHandle }>(`/v1/runs/${encodeURIComponent(runId)}/input`, {
+      method: 'POST', headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(body),
+    })
+    return response.run
+  }
+
+  /** 显式继续最后一个失败或停止的 Run；不创建 Run 或用户消息。 */
+  async continueRun(runId: string, idempotencyKey: string): Promise<RunHandle> {
+    const response = await this.request<{ run: RunHandle }>(`/v1/runs/${encodeURIComponent(runId)}/continue`, {
+      method: 'POST', headers: { 'Idempotency-Key': idempotencyKey },
+    })
+    return response.run
+  }
+
+  /** 上传单张原始图片；重试由草稿保留已取得的附件 ID。 */
+  async uploadImage(sessionId: string, file: Blob, fileName: string, signal?: AbortSignal): Promise<import('@keiko/protocol/domain').ImageAttachment> {
+    const result = await this.request<{ attachment: import('@keiko/protocol/domain').ImageAttachment }>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/attachments`, {
+        method: 'POST', body: file, signal,
+        headers: { 'Content-Type': file.type, 'X-Keiko-File-Name': encodeURIComponent(fileName) },
+      })
+    return result.attachment
+  }
+
+  /** 返回带鉴权的图片 Blob，不能把 Token 嵌入 img URL。 */
+  async getImage(sessionId: string, attachmentId: string, signal?: AbortSignal): Promise<Blob> {
+    const response = await this.rawRequest(`/v1/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}/content`, { signal })
+    return response.blob()
+  }
+
+  /** 读取宿主当前的图片类型及大小限制。 */
+  async getImageLimits(signal?: AbortSignal): Promise<typeof import('@keiko/protocol/domain').CHAT_IMAGE_LIMITS> {
+    const result = await this.request<{ limits: typeof import('@keiko/protocol/domain').CHAT_IMAGE_LIMITS }>('/v1/attachments/limits', { signal })
+    return result.limits
+  }
+
+  async getRun(runId: string): Promise<{ run: Run; pendingApproval: Approval | null; pendingQuestion?: RunQuestion | null }> {
+    return this.request(`/v1/runs/${encodeURIComponent(runId)}`)
+  }
+
+  /** 向原问题提交完整答案或跳过；相同答复重试幂等，不创建新 Run。 */
+  async resolveQuestion(runId: string, questionId: string, input: ResolveQuestionInput, signal?: AbortSignal): Promise<RunQuestion> {
+    const response = await this.request<{ question: RunQuestion }>(`/v1/runs/${encodeURIComponent(runId)}/questions/${encodeURIComponent(questionId)}/answer`, { method: 'POST', body: JSON.stringify(input), signal })
+    return response.question
+  }
+
+  async cancelRun(runId: string): Promise<RunHandle> {
+    const response = await this.request<{ run: RunHandle }>(
+      `/v1/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: 'POST' },
+    )
+    return response.run
+  }
+
+  async resumeRun(runId: string): Promise<RunHandle> {
+    const response = await this.request<{ run: RunHandle }>(
+      `/v1/runs/${encodeURIComponent(runId)}/resume`,
+      { method: 'POST' },
+    )
+    return response.run
+  }
+
+  async resolveApproval(approvalId: string, decision: ApprovalDecision, vault?: VaultApprovalInput): Promise<Approval> {
+    const response = await this.request<{ approval: Approval }>(
+      `/v1/approvals/${encodeURIComponent(approvalId)}/decision`,
+      { method: 'POST', body: JSON.stringify({ decision, ...(vault ? { vault } : {}) }) },
+    )
+    return response.approval
+  }
+
+  /** 保险库设置只返回状态与元数据；口令和秘密值均为只写输入。 */
+  async getVault(signal?: AbortSignal): Promise<VaultView> {
+    return (await this.request<{ vault: VaultView }>('/v1/vault', { signal })).vault
+  }
+
+  async initializeVault(input: VaultPasswordInput): Promise<VaultView> {
+    return (await this.request<{ vault: VaultView }>('/v1/vault/initialize', { method: 'POST', body: JSON.stringify(input) })).vault
+  }
+
+  async unlockVault(input: VaultPasswordInput): Promise<VaultView> {
+    return (await this.request<{ vault: VaultView }>('/v1/vault/unlock', { method: 'POST', body: JSON.stringify(input) })).vault
+  }
+
+  async lockVault(): Promise<VaultView> {
+    return (await this.request<{ vault: VaultView }>('/v1/vault/lock', { method: 'POST' })).vault
+  }
+
+  async changeVaultPassword(input: VaultPasswordChangeInput): Promise<VaultView> {
+    return (await this.request<{ vault: VaultView }>('/v1/vault/password', { method: 'POST', body: JSON.stringify(input) })).vault
+  }
+
+  /** 浏览 Gateway 宿主的真实文件夹；支持远程和无桌面部署，取消请求不会改变目录。 */
+  async listSystemDirectories(input: ListSystemDirectoriesInput = {}, signal?: AbortSignal): Promise<SystemDirectoryList> {
+    const query = new URLSearchParams()
+    if (input.path !== undefined) query.set('path', input.path)
+    if (input.agentId !== undefined) query.set('agentId', input.agentId)
+    if (input.sessionId !== undefined) query.set('sessionId', input.sessionId)
+    if (input.permissionMode != null) query.set('permissionMode', input.permissionMode)
+    return this.request(`/v1/system/directories?${query.toString()}`, { signal })
+  }
+
+  /** 在 Gateway 宿主弹出原生目录窗口；仅适用于具备交互式桌面的本机连接。 */
+  async pickDirectory(prompt: string): Promise<{ path?: string; cancelled?: boolean }> {
+    return this.request('/v1/system/pick-directory', {
+      method: 'POST',
+      body: JSON.stringify({ prompt }),
+    })
+  }
+
+  /**
+   * 使用 fetch + ReadableStream 读取 Run SSE，避免原生 EventSource 无法设置认证头。
+   * 连接断开时由调用方根据最后序号重新调用以续读。
+   */
+  async consumeRunEvents(runId: string, options: RunEventStreamOptions): Promise<void> {
+    const after = options.after ?? 0
+    const query = new URLSearchParams({ after: String(after) })
+    const response = await this.rawRequest(
+      `/v1/runs/${encodeURIComponent(runId)}/events?${query.toString()}`,
+      { signal: options.signal, headers: { Accept: 'text/event-stream' } },
+    )
+    if (!response.body) {
+      throw new GatewayConnectionError('Gateway returned an empty SSE body', 'SSE_EMPTY_BODY')
+    }
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let eventName = 'message'
+    let eventId = ''
+    let dataLines: string[] = []
+    let lastSeq = after
+
+    const dispatch = () => {
+      if (dataLines.length === 0) return
+      const rawData = dataLines.join('\n')
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(rawData)
+      } catch {
+        throw new GatewayConnectionError('Gateway emitted invalid SSE JSON', 'SSE_INVALID_JSON')
+      }
+      const event = parseRunEvent(parsed, runId, eventName, eventId)
+      if (event.seq <= lastSeq) {
+        eventName = 'message'
+        eventId = ''
+        dataLines = []
+        return
+      }
+      lastSeq = event.seq
+      options.onEvent(event)
+      eventName = 'message'
+      eventId = ''
+      dataLines = []
+    }
+
+    const processLine = (line: string) => {
+      if (line === '') {
+        dispatch()
+      } else if (line.startsWith('event:')) {
+        eventName = line.slice('event:'.length).trim()
+      } else if (line.startsWith('id:')) {
+        eventId = line.slice('id:'.length).trim()
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice('data:'.length).trimStart())
+      }
+    }
+
+    while (true) {
+      const chunk = await reader.read()
+      buffer += decoder.decode(chunk.value ?? new Uint8Array(), { stream: !chunk.done })
+      const lines = buffer.split(/\r?\n/)
+      buffer = lines.pop() ?? ''
+      for (const line of lines) {
+        processLine(line)
+      }
+      if (chunk.done) {
+        // SSE 发送方通常以空行结束事件，但兼容最后一行没有换行符的实现。
+        if (buffer.length > 0) {
+          processLine(buffer)
+          buffer = ''
+        }
+        dispatch()
+        return
+      }
+    }
+  }
+
+  /** 读取服务端受理队列；正文只包含尚未送达的输入。 */
+  async getSessionInputs(sessionId: string, signal?: AbortSignal): Promise<SessionInputSnapshot> {
+    return (await this.request<{ queue: SessionInputSnapshot }>(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs`, { signal })).queue
+  }
+  submitSessionInput(sessionId: string, input: SubmitSessionInput, key: string): Promise<SessionInputResponse> {
+    return this.request(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs`, { method: 'POST', headers: { 'Idempotency-Key': key }, body: JSON.stringify(input) })
+  }
+  /** 按 revision 编辑尚未送达的本地输入，状态或版本冲突时拒绝更新。 */
+  async editSessionInput(sessionId: string, ref: string, input: EditSessionInputRequest): Promise<SessionInputSnapshot> {
+    return (await this.request<{ queue: SessionInputSnapshot }>(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs/${encodeURIComponent(ref)}`, { method: 'POST', body: JSON.stringify(input) })).queue
+  }
+  async cancelSessionInput(sessionId: string, ref: string, revision: number): Promise<SessionInputSnapshot> {
+    return (await this.request<{ queue: SessionInputSnapshot }>(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs/${encodeURIComponent(ref)}`, { method: 'DELETE', body: JSON.stringify({ revision }) })).queue
+  }
+  async steerSessionInput(sessionId: string, ref: string, input: SteerSessionInputRequest): Promise<SessionInputSnapshot> {
+    return (await this.request<{ queue: SessionInputSnapshot }>(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs/${encodeURIComponent(ref)}/steer`, { method: 'POST', body: JSON.stringify(input) })).queue
+  }
+  async resumeSessionInputs(sessionId: string): Promise<SessionInputSnapshot> {
+    return (await this.request<{ queue: SessionInputSnapshot }>(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs/resume`, { method: 'POST' })).queue
+  }
+
+  /** 同一会话的有界全量快照流；断线后重新连接即取得当前状态，不重放业务输入。 */
+  async consumeSessionInputs(sessionId: string, onSnapshot: (snapshot: SessionInputSnapshot) => void, signal?: AbortSignal): Promise<void> {
+    const response = await this.rawRequest(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs`, { signal, headers: { Accept: 'text/event-stream' } })
+    if (!response.body) throw new GatewayConnectionError('Gateway returned an empty SSE body', 'SSE_EMPTY_BODY')
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    try {
+      for (;;) {
+        const chunk = await reader.read()
+        buffer += decoder.decode(chunk.value ?? new Uint8Array(), { stream: !chunk.done })
+        if (buffer.length > 32 * 1024 * 1024) throw new GatewayConnectionError('Session input snapshot exceeds limit', 'SSE_INVALID_JSON')
+        const frames = buffer.split(/\r?\n\r?\n/)
+        buffer = frames.pop() ?? ''
+        for (const frame of frames) {
+          const data = frame.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n')
+          if (!data) continue
+          const value = JSON.parse(data) as SessionInputSnapshot
+          if (value.sessionId !== sessionId || !Number.isSafeInteger(value.revision) || value.revision < 0 || !Array.isArray(value.inputs) || value.inputs.length > 20) throw new GatewayConnectionError('Invalid session input snapshot', 'SSE_INVALID_JSON')
+          onSnapshot(value)
+        }
+        if (chunk.done) return
+      }
+    } finally { await reader.cancel().catch(() => undefined); reader.releaseLock() }
+  }
+
+  private async request<T>(path: string, init: RequestInit & { auth?: boolean } = {}): Promise<T> {
+    const { auth = true, ...requestInit } = init
+    const response = await this.rawRequest(path, { ...requestInit, auth })
+    return this.readJsonResponse<T>(response)
+  }
+
+  /** JSON 接口只接受统一包络；非零业务码即使搭配 2xx 也不能作为成功数据。 */
+  private async readJsonResponse<T>(response: Response): Promise<T> {
+    let payload: unknown
+    try {
+      payload = await response.json()
+    } catch {
+      throw new GatewayConnectionError('Gateway returned invalid JSON', 'GATEWAY_INVALID_JSON', response.status)
+    }
+    if (!isGatewayResponse(payload)) {
+      throw new GatewayConnectionError('Gateway returned an incompatible response envelope', GATEWAY_ERROR_CODES.GATEWAY_PROTOCOL_MISMATCH, response.status)
+    }
+    if (!response.ok || payload.code !== 0) {
+      const data = payload.data as GatewayErrorData | null
+      throw new GatewayConnectionError(
+        payload.msg || `Gateway request failed with HTTP ${response.status}`,
+        getGatewayHttpErrorName(payload.code) ?? 'GATEWAY_HTTP_ERROR',
+        response.status,
+        data?.diagnostics,
+        payload.code,
+        data?.settingsRevision,
+        data?.job,
+        data?.extensionError,
+        typeof data?.requestId === 'string' ? data.requestId : response.headers.get('X-Keiko-Request-Id') ?? undefined,
+        typeof data?.operationId === 'string' ? data.operationId : undefined,
+        typeof data?.currentRevision === 'string' ? data.currentRevision : undefined,
+      )
+    }
+    return (payload.data === null ? undefined : payload.data) as T
+  }
+
+  private async rawRequest(path: string, init: RequestInit & { auth?: boolean } = {}): Promise<Response> {
+    const { auth = true, headers: inputHeaders, ...requestInit } = init
+    const headers = new Headers(inputHeaders)
+    if (requestInit.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json')
+    }
+    headers.set('X-Keiko-Client', this.endpoint.clientId ?? 'web')
+    if (auth) {
+      let token: string | undefined
+      try {
+        token = await this.resolveGatewayToken()
+      } catch (error) {
+        throw new GatewayConnectionError(
+          error instanceof Error ? error.message : 'Gateway credential provider failed',
+          GATEWAY_ERROR_CODES.GATEWAY_CREDENTIALS_UNAVAILABLE,
+        )
+      }
+      if (token) headers.set('Authorization', `Bearer ${token}`)
+    }
+
+    let response: Response
+    try {
+      response = await fetch(`${this.endpoint.baseUrl}${path}`, { ...requestInit, headers })
+    } catch (error) {
+      throw new GatewayConnectionError(
+        error instanceof Error ? error.message : 'Gateway request failed',
+      )
+    }
+    if (!response.ok) await this.readJsonResponse<never>(response)
+    return response
+  }
+
+  private async resolveGatewayToken(): Promise<string | undefined> {
+    if (this.endpoint.credentialProvider) {
+      return this.endpoint.credentialProvider.getGatewayToken()
+    }
+    return this.endpoint.token
+  }
+}
+
+/** SSE 元数据必须与完整 RunEvent 一致；格式错误时拒绝补造事件事实。 */
+function parseRunEvent(value: unknown, runId: string, eventName: string, eventId: string): RunEvent {
+  const event = value as Partial<RunEvent> | null
+  if (!event || typeof event !== 'object' || Array.isArray(event) || event.runId !== runId ||
+      !Number.isSafeInteger(event.seq) || Number(event.seq) <= 0 || String(event.seq) !== eventId ||
+      event.type !== eventName || !(RUN_EVENT_TYPES as readonly unknown[]).includes(event.type) ||
+      typeof event.timestamp !== 'string' || !Number.isFinite(Date.parse(event.timestamp)) || !Object.hasOwn(event, 'data')) {
+    throw new GatewayConnectionError('Gateway emitted an invalid Run event', 'SSE_INVALID_EVENT')
+  }
+  return event as RunEvent
+}
+
+export const LOCAL_CLIENT_VERSION = '0.1.0'
+
+/** 构造 RFC 9110 强 ETag 格式的 If-Match 请求头；缺失修订号时返回 undefined。 */
+function ifMatchHeaders(revision: string | number | undefined): Record<string, string> | undefined {
+  if (revision === undefined || revision === '') return undefined
+  return { 'If-Match': `"${String(revision)}"` }
+}

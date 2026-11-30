@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX `vault_items_name_unique` ON `vault_items` (`name`);

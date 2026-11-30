@@ -1,0 +1,1266 @@
+# Keiko 配置参考
+
+本文说明 Gateway 的宿主配置文件 `keiko.json`，按当前源码中的配置类型、校验与装配逻辑维护。配置字段、默认值、校验或生效方式变更时，应同步更新本页。
+
+发布版本统一维护在根 `package.json` 的 `version` 字段，由维护者通过 `pnpm version:set <完整版本>` 同步写入根清单与六个业务包（或修改根 `package.json` 后执行 `pnpm version:sync` 同步六个业务包）。`pnpm build` 默认读取根 `package.json` 版本生成业务归档；`release:desktop` 的应用版本和 `release:notes` 的标签版本读取同一来源，均校验六包一致，不再传版本参数或回写清单。`pnpm run deploy` 要求代码版本与冻结构建记录一致；服务装配及 OSS 导出继续使用固定记录版本。只编译工作区源码改用 `pnpm build:source`。该规则下次执行命令时生效，不新增 `keiko.json` 字段，无需重启 Gateway。
+
+桌面打包默认自动补齐所选目标的完整服务包：先完成通用业务构建或转交 `.keiko-release/` 固定输入，再执行 `release:desktop`。当前应用版本必须与固定业务记录版本一致，版本不符时须先执行 `pnpm build`，不能只改包版本后复用旧业务归档。目标记录或必要文件缺失时自动装配，已有完整目标校验后复用；嵌入前还核对 `__desktop-console`、浏览器授权路由及其服务端注册入口，缺少时要求重新业务构建。`pnpm build:source` 不刷新固定发行归档。该行为无需新增配置字段，在下次桌面打包时生效，不影响 Gateway 重启边界。
+
+Windows 服务启动器按所选架构预检工具链，优先复用既有 VS 环境或通过 `vswhere` 定位已装的 MSVC C++ 工具和标准头文件；仅在子进程调用 `vcvarsall.bat`，不修改系统 PATH。MSVC 显式启用 UTF-8，避免中文注释在系统代码页 936 下报错。缺少完整 MSVC 时回退 PATH 中的 LLVM，Linux/macOS 交叉装配仍使用 LLVM。此规则适用于 `release:service`、桌面自动补齐服务目标及旧原生手工入口，下次打包生效，无需修改 `keiko.json`、重做业务构建或重启 Gateway；尚未实际打包验收。
+
+Windows 桌面 SDK 由源码 `apps/desktop/windows/global.json` 选择，以首个 10.0 正式版 SDK `10.0.100` 为最低基线，`latestMajor` 选择已安装且不低于该基线的最高正式版 SDK，允许跨主/次版本（例如 11.x），不接受预览版。补齐服务包前先在工程目录执行 `dotnet --version` 预检，实际发布读取源码快照中相同的配置；工程目标仍为 `net10.0-windows`，自包含交付运行时仍独立固定为 10.0.0。不修改系统环境，无需重新安装精确的 10.0.100 SDK；下次桌面打包生效，无需重做业务构建或重启 Gateway。SDK 选择已做只读预检，实际桌面打包仍待验收。
+
+桌面目标每次重新打包，允许来源、随附服务、宿主和签名身份变化后覆盖同版本本地产物，并一起替换对应渠道；不再读写 `.keiko-release/desktop-identities/<应用版本>.json`，旧文件无需清理。该规则无需配置开关，下次桌面打包生效；仍核验实际服务输入、签名与产物完整性，其他版本及未选择目标保留。
+
+构建与 npm 发布的依赖源由 `pnpm config get registry` 解析当前目录的有效配置，沿用 pnpm 对环境变量、项目/用户/全局配置及默认源的处理；项目根 `.npmrc` 可缺省。认证由 pnpm 使用，构建记录和冻结生产输入仅保存不含凭据的 registry 地址，发布时要求有效源与构建记录一致。配置在每次构建或发布时读取，不新增 `keiko.json` 字段，也无需重启 Gateway。
+
+本地服务构建允许同版本重新生成和替换所选目标，不再读写 `.keiko-release/identities/<版本>.json`；摘要仍用于当前构建输入和产物完整性核对。业务构建输入变化后不沿用旧服务目标记录，未选择的本地产物目录保留。装配脚本或 Node/rg 定义变化不要求重做业务构建，`release:service` 使用当前定义，历史运行环境与装配器摘要仅供溯源。此规则无需配置开关，下一次构建、装配或导出生效，不影响 Gateway 重启边界；npm 发布仍拒绝同版本不同内容。
+
+安装分发与运行归属调整见[统一 npm 分发与桌面启动应用规格](./specs/npm-distribution-and-desktop-launcher.md)。服务入口生命周期、通用 npm 六包构建、完整服务包装配、安装/更新及桌面私有子进程入口已接入源码，尚未完成运行验收；npm 归档与格式 5 构建记录保存在 `.keiko-release/`，完整服务包和渠道清单输出到 `release/`。新版通用安装器和服务事务更新已接源码；原生桌面宿主与启动配置读取已接源码；下面配置随包含这些修改的完整桌面包生效，尚未运行验收。
+
+完整服务包不增加 `keiko.json` 字段。运行时从固定相对位置读取程序目录中的 `keiko-service.json`，校验目标平台、随附 Node 版本/路径、业务版本、文件内容/大小/权限与依赖快照；校验发生在业务数据库打开前。随附 `rg` 的绝对路径固定为 `KEIKO_RG_PATH`，忽略外部同名覆盖；缺失或损坏时要求修复完整安装，不回退 PATH 或在线补装。子进程 PATH 依次使用随附 Node 目录、包内 bin 和原环境中的绝对目录，保序去重；npm/npx 包内入口也调用随附 Node。
+
+普通 npm/源码使用用户提供的 Node >= 24.18.0。`keiko gateway prepare [--json]` 校验 Node、目标 SQLite 预编译模块与 rg，不创建业务库或注册服务；`gateway install` 也复用资源准备，`gateway run` 只检查，缺失时提示显式准备，不联网下载。rg 优先级为显式 `--rg-path` / `KEIKO_RG_PATH`、已核验的受管 rg、兼容的 PATH rg（>= 14）。显式路径无效必须报错，不回退其他来源；无兼容资源时仅显式准备/安装命令按固定官方来源和 SHA-256 下载 rg 15.1.0，保留许可。SQLite 预检只加载随生产依赖安装的 N-API 文件，不打开数据库；模块缺失时要求重新安装生产依赖，不在准备期间解析或升级依赖。
+
+受管工具与业务数据根无关：Linux 为 `~/.cache/keiko/tools/`，macOS 为 `~/Library/Caches/keiko/tools/`，Windows 为 `%LOCALAPPDATA%/Keiko/tools/`（变量缺失时使用用户目录的 `AppData/Local`）。各目标位于 `ripgrep-15.1.0-<目标>/`，描述保存文件大小/权限/摘要；准备使用同根 `.prepare.lock/` 串行化，在私有暂存目录完成校验后原子发布。失败保留已有完整目录，不覆盖损坏资源；残留锁须确认原准备进程退出后再处理。工具目录须归当前账号所有且不可由其他账号写入。新服务定义固化 rg 绝对路径，systemd/launchd/Windows launcher 均恢复它；子进程 PATH 包含当前 Node 和工具所在目录，剔除空项及相对目录。重新准备、修改工具路径后需显式重新安装服务定义再重启；普通启动不会偷偷修改服务配置。以上已接入源码，尚未运行验收。
+
+上述环境在下一次启动时确定；数据根仍按 `--data-root`、`KEIKO_HOME` 和现有默认值解析，程序目录与数据目录分别管理。新服务包的资源描述不代表安装归属记录；CLI 与受管服务页面更新共用新安装事务，尚未运行验收。
+
+启动顺序调整为先初始化基础资源、启动 HTTP 健康检查并发布运行版本，供安装协调器核验后提交安装/更新；事务及更新执行器收口后才自动恢复历史 Run、输入队列、渠道和后台 Worker。恢复完成前，除 `/health`、`/v1/gateway/status` 与 Web 静态资源外，普通业务接口返回 `GATEWAY_NOT_READY`；更新门禁仍独立保护任务执行。无需二次重启，不增加配置字段或变更数据位置。该行为随包含修改的新完整包在下次启动生效，尚未运行验收；安装终端显示切换、启动和提交阶段，本次启动明确报错时 Linux/macOS/Windows 均及时返回业务日志中的错误码与原因。
+
+未完成服务事务默认恢复原固定候选。安装脚本选择新候选，或 `keiko update --target-version <新版本>` 显式改选时，只有旧协调器及登记子进程已退出、阶段为 `preparing` / `prepared` / `failed`、`candidateMayHaveOpenedData` 明确为 false，且安装记录、稳定入口及服务定义、运行和自启状态均与原状态一致，才允许以新事务替换旧事务；旧版本目录和业务数据不删除。进入切换、可能开库或原状态不完整时仍须恢复原候选。该校验随包含修复的新 CLI 在下一次安装/更新时生效，不增加配置字段、不改变数据位置，无需重启现有 Gateway；尚未运行验收。
+
+新 OSS 安装脚本与安装/更新事务已接入源码，尚未运行验收。独立程序根默认 Linux `~/.local/share/keiko-service`、macOS `~/Library/Application Support/KeikoService`、Windows `%LOCALAPPDATA%/KeikoService`，与旧 SEA 目录分离；可显式指定。新记录为 `service-installation.json`（`managedBy: keiko-service-install-v1`、`sourceType: oss-distribution`），保存固定候选、稳定命令目录、可选数据根与运行核验结果。`service-operation.json` 记录准备、停机、切换、启动及提交意图，`.service-operation.lock/` 以实际进程指纹排他，并以 children/ 保存子命令启动意图；未知启动或存活子命令阻止锁接管；不可变程序位于 `releases/<版本>-<完整包摘要>-<目标>/`。新记录不接受旧 SEA/npm 安装归属，不在程序根内存业务数据。候选启动到事务提交保持写入维护门禁；协调器失联时服务启动阻塞，须恢复原固定候选，不能删记录绕过。普通 npm 不使用该事务，自行停机后通过 npm 更新。页面独立任务已接入新服务候选；Linux 系统级服务在原账号和已有非交互 sudo 授权下也复用此事务，权限不足时使用终端。安装、更新及恢复尚待平台运行验证。
+
+完整卸载使用 `keiko uninstall`，与只注销服务的 `keiko gateway uninstall` 分开；不增加 `keiko.json` 字段或数据库变更。程序根 `service-uninstall.json` 引用外部私有恢复记录，受理后阻止新的安装、更新、启动及业务写入。卸载协调目录位于 Linux `~/.cache/keiko`、macOS `~/Library/Caches/Keiko`、Windows `%LOCALAPPDATA%/Keiko/Cache` 下的 `service-uninstall/runtime/update-runner/<operationId>/`，必须与程序根和业务数据根分离。`operation.json` 保存原安装、调用方和协调器指纹、注销与清理阶段，以及固定程序文件清单。新操作保存受管版本文件的路径和大小，控制文件与历史卸载记录使用摘要。部分清理后仍按原清单恢复。原终端完成服务注销和必要提权，独立系统任务等原 CLI 退出并核对引用后清理；无用户 bus 的 Linux 可提权创建一次性系统任务，以原账号执行。返回受理不表示删除完成，最终读取外部结果；失败按返回的包装器命令恢复。成功清理协调器副本，保留日志、记录及包装器；用户数据、外部目录和外部工具不在删除范围。该卸载链仅接入源码，尚未运行验收。
+
+安装锁的 `owner.json` 以进程指纹及每次持有的 UUID `claimId` 绑定归属，子命令记录须匹配同一次持有。旧记录允许缺省 `claimId`，但无效标识、未知指纹版本及损坏记录不能自动回收。接管死协调器的锁时，先创建同根 `.service-operation-reclaim.lock/`，再重读旧归属并确认子命令退出，避免两个恢复器误删彼此的新锁。恢复保护本身异常残留时停止自动接管；须核对两份 owner、原事务、系统任务与所有登记进程后人工处理，不能仅因某个 PID 消失就删除保护。桌面更新在应用独立状态根复用相同规则，不增加业务配置字段。
+
+Unix 资源预检/解压的子命令额外保存 `processGroupId`。根进程退出不能替代进程组退出；组仍存在或查询权限未知时，保留登记、候选/证书/工具暂存目录及安装锁。超时且根已退出时不再向可能复用的组号发信号，只停止等待其输出并报告未收口；只有确认组为空后才允许清理或接管。普通 npm 资源准备失败同样保留 `.prepare.lock` 与暂存文件，不能直接删锁重试。
+
+新 Unix 进程归属记录增加 `fingerprintVersion: 2`：Linux 绑定 boot_id 与内核 starttime，不依赖 sudo 后通常不可读的 exe 链接；macOS 的瞬时 R/S 状态只用于识别僵尸，不进入指纹。实际可执行文件归属另行核对。旧无版本指纹遇到仍存活的 PID 时保持未知并阻塞接管，不能因算法差异判定原协调器已退出；PID 明确不存在后才允许既有恢复流程继续。
+
+桌面私有 Gateway 入口 `__desktop-gateway`、Swift/AppKit 菜单栏与 Windows WinForms 托盘宿主已接源码，尚未生成或运行完整应用。仅允许随附 `service/` 的固定父目录存在合法 `keiko-desktop.json`，其格式 1、kind=desktop、appVersion/serviceVersion、hostSourceSha256、hostRuntime（系统最低版本或固定自包含 .NET 版本）、目标、协议范围、serviceDirectory=service、source/channel 须匹配当前包。stdin/stdout 为 guardian 继承的私有 JSON 行管道，握手固定 launchId、宿主及 guardian PID/启动指纹、绝对数据根；普通日志转 stderr，Token 仅应答显式 credential 请求，不写入运行记录或浏览器 URL。
+
+私有入口固定生产模式及当前用户主目录 cwd，移除 HOST/PORT/DB_PATH/NODE_OPTIONS 等覆盖，开库前拒绝非回环配置及程序/业务数据根重叠；最终端口仍来自该数据根配置。就绪、启动取消、停机重试、管道断开及宿主/guardian 失联共用生命周期，停机失败保留进程保护状态。HTTP 与 runtime/gateway.json 新增 runtimeMode 和 desktopOwner 非敏感归属，缺字段的旧记录仍按服务处理。同目录桌面存活时拒绝 gateway install/start，随附桌面 CLI 也不能单独注册或更新其服务。原生 guardian 持有数据根对应的 desktop-leases/ 独占 lease；Unix 在执行 Node 前建进程组，Windows 在恢复 Node 前加入自身 Job 且仅继承私有标准句柄。正常停机先请求 Gateway、等待根及进程树退出；宿主失联有 30 秒宽限再兜底回收，guardian 自身崩溃的 Job 关闭属于最后强杀兜底，不冒充优雅停机。停机失败保留 lease 与托盘入口供重试；身份或进程树未知时禁止重试启动。以上及独立桌面更新链均已接源码，须实机验证。
+
+guardian 确认整棵进程树退出后，由其随附 helper 原子写入 `<dataRoot>/runtime/desktop-exit.json`，保存格式 1、原 owner、是否正常停机、退出码及时间；不保存 Token 或代理认证。写入前核验真实原生宿主/guardian、helper 的实际父进程，以及原 Gateway 不再存活。该记录只作为后续更新的交接证据，不能替代宿主和 guardian 均已退出的核对；写入失败不报告正常交接。
+
+桌面宿主在启动预检、外部实例身份查询或凭据 helper 尚未返回时收到退出请求，会保留 UI 并等待 helper 结束；结果返回后不再启动 guardian、打开浏览器或复制凭据。helper 的正常等待期限为 60 秒，macOS 超时先请求终止，5 秒后仍未退出才回收该直接子进程；成功完成清理后应用才退出。Windows 的 Job 配置、管道与进程属性列表创建失败均进入部分资源清理；进程等待 API 失败保持错误，不当作正常存活或退出。macOS 写退出交接失败时 guardian 同样返回失败退出码。以上为源码边界，尚待平台运行核验。
+
+桌面启动配置为 macOS `~/Library/Application Support/Keiko/desktop.json`、Windows `%APPDATA%/Keiko/desktop.json`。查询缺失文件不创建，存在则只接受格式 1 及如下字段，权限/格式错误不静默回退默认数据根。POSIX 文件须 0600、父目录 0700 且归当前账号；Windows 需当前账号所有、ACL 只允许当前账号与系统，不继承其他账号访问。
+
+```json
+{
+  "version": 1,
+  "dataRoot": "~/.keiko",
+  "executableSearchPaths": ["/opt/homebrew/bin"],
+  "environment": { "HTTPS_PROXY": "http://127.0.0.1:7890" }
+}
+```
+
+| 字段 | 默认/优先级与限制 |
+| --- | --- |
+| dataRoot | 显式应用参数 --data-root → desktop.json → GUI 实际 KEIKO_HOME → ~/.keiko；仅绝对或 ~/ 路径，按真实父目录规范化以建立单实例键 |
+| executableSearchPaths | 默认空；仅绝对非空目录，去重；不执行 profile 或猜测 Homebrew/nvm 等终端目录 |
+| environment | 默认 GUI 实际代理；只允许 HTTP_PROXY/HTTPS_PROXY/NO_PROXY 及小写别名，显式空值删除该代理，同名大小写同时设置拒绝；不保存任意执行代码 |
+
+Gateway cwd 固定当前用户主目录。PATH 为随附 Node/命令/rg 目录 → 显式外部目录 → GUI 绝对 PATH 项 → 系统基础目录，保序去重；剔除空项/相对项、NODE_OPTIONS/NODE_PATH 及 loader 注入和服务专用覆盖。MCP/任务仍沿现有白名单继承，不读取 shell profile。配置修改后退出并重开应用，不在运行中切换数据根或环境；宿主/guardian 交接及重试会核对有效上下文摘要，变化时拒绝继续启动。外部服务只在进程与 Bearer 状态均匹配时呈现连接选择；本机状态查询强制直连回环、禁用代理且不跟随重定向，Token 不交给代理或 URL。
+
+macOS 菜单栏与 Windows 托盘提供打开控制台、复制凭据、诊断目录、重试和退出。首次就绪才打开默认浏览器，关闭浏览器不停止服务。首次打开和菜单“打开控制台”通过私有 `__desktop-console` helper 为原实例创建 60 秒、单次兑换的授权码，浏览器自动连接，无需手动粘贴 Token。宿主核对实例 ID、PID、启动时间、进程指纹及原控制台地址；退出时等待 helper 结束且不打开浏览器。授权码只存在当前 Gateway 的有界内存中（最多 32 个），重启失效；通过 URL fragment 交给网页，网页初始化即移除，再经严格本机同源 POST 兑换。长期 Token 仍只保存在当前标签页并通过 Bearer 请求头传递。自动授权失败时保留普通控制台及复制凭据手动连接方式；不新增配置字段或数据库变更。此行为须同步更新桌面宿主、Gateway 和 Web 资源后生效，目前尚未运行验收。Windows 首次安装目录默认 `%LOCALAPPDATA%/KeikoDesktop`，程序版本位于 releases/；它与上述 APPDATA 私有启动配置及业务数据根分别管理。macOS 复制 DMG 中 Keiko.app 到 Applications；退出/删除程序默认保留启动配置及业务数据。原生宿主与打包的静态证据及限制见[独立桌面打包](./build-and-release.md#独立桌面打包)。
+
+桌面页面更新已接入独立事务源码，不增加 `keiko.json` 字段或数据库迁移。操作副本、候选与日志位于 `<dataRoot>/runtime/update-runner/<operationId>/`，`desktop-installation.json` 由服务端保存真实应用位置、原 appVersion/serviceVersion、`applicationSha256` 和 host/guardian/Gateway 指纹。`applicationFingerprint: metadata-v1` 表示摘要绑定应用清单、服务清单及宿主文件。历史记录没有该字段时按原文件树算法恢复。等待退出及切换恢复仍核对原应用身份。应用级互斥和 `operation.json` 位于私有启动状态根的 `desktop-installations/<安装根SHA-256>/`；`runtime/desktop-update.json` 只保存固定事务索引，不能引用该私有根外文件。事务记录 preparing、prepared、waiting_exit、switching、starting、committing、succeeded 及候选是否可能开过数据；启动/替换动作前先保存意图，程序目录与数据根独立。
+
+协调器完整核验候选后写 `runtime/desktop-update-exit.json`，固定原 launchId、操作 ID、清单摘要及协调器身份。Gateway 核对已接受操作、准备阶段及活协调器后，经原私有管道通知宿主正常退出；不增加公开停机 HTTP 端点。协调器核验正常退出交接、三方指纹均退出及程序目录无其他进程引用，才替换完整应用。macOS 使用同卷 `.keiko-<operationId>-candidate.app` / `-previous.app` 保留候选与旧程序，通过 LaunchServices 重开；Windows 只使用 HKCU 中 Inno 确认的原安装根，静默执行完整安装器，再核验宿主/.NET 文件清单、服务快照、签名和架构。
+
+Windows 新应用使用另一个无触发器、无自动重试的一次性启动任务，避开更新器 Job；正常应用无任务运行时长限制，就绪后只注销该任务定义，不停止应用。更新器 Job 启动器在根退出后继续等待整棵 Job 为空，兜底回收返回非零，页面核对系统任务最终结果，不把 worker 提前写下的成功当作最终成功。正式签名应用禁止降为 unsigned，更新保持同一 macOS 团队或 Windows 发布者；同一发布者有效证书续期可以升级。
+
+Windows 重跑中断的完整安装器前，先独立核对 HKCU 安装根及注册表视图一致性；只接受原应用或固定候选版本，第三个版本、不同安装根及缺失登记保持阻塞，不把这些异常当作候选文件未完成而自动重装。macOS 换入候选或恢复已换入状态时也重新核对保留旧 APP 的文件摘要与签名发布者。
+
+候选启动至提交继续关闭业务写入。协调器失联、未知子命令或未提交事务使重开应用在开库前阻塞，切换数据根也不能绕过同一应用安装的互斥。失败保留完整运行副本、原程序和候选，用原账号执行操作目录的 `resume.sh` / `resume.ps1` 恢复同一候选；恢复先核验旧系统任务和全部登记进程退出，未知 spawn 保持阻塞，不重新解析渠道。候选可能开过数据后不自动启动旧程序、不降级数据库。成功后清理更新运行副本，保留旧 APP/版本和诊断记录；旧程序不在仍有引用时自动删除。该链尚未平台运行验收。
+
+如果当前文件只有下面内容：
+
+```json
+{
+  "version": 1
+}
+```
+
+这表示使用全部默认值，尚未在配置文件中声明模型、Agent 或消息渠道。
+
+宿主 JSON 配置文件统一以 `version: 1` 作为首版格式号，包括 `keiko.json`、`mcp.json`、`config/model-credentials.json`、`config/channel-credentials.json`、`config/update.json` 和自动维护的 `config/gateway-identity.json`。MCP 使用当前扁平结构，不接受 `version: 2`，也不自动转换旧文件。扩展自行声明的 `configVersion` 由对应扩展的 Schema 决定。
+
+仅有 `version` 时，Gateway 会创建 ID 为 `main` 的默认 Agent，但不会得到可调用的外部模型；正常 Gateway 使用需要配置 modelProviders，并按供应商要求提供独立模型凭据，或由嵌入式宿主注入模型目录。
+
+Run 不再持久化整份配置快照。每次新建或恢复执行时，从当前 Session、Agent、模型、项目、MCP、Skill 及源文档装配内存配置；同一次执行期间保持模型、目录、资源与工具集合不变，会话权限可在运行中显式切换。Session 保存模型、思考等级和可空工作目录路径，Run 保存状态和预算进度，编辑与继续复用同一 Run，原始输入保存在所属 Agent SQLite 的 Pi Entry、由创建事件引用，执行来源从 Session 与渠道入站关联派生；不设置 Run 总时限，未知副作用不自动重放。
+
+数据库维护遵循保留用户数据的稳定升级：全局库、Agent 库和观测库分别维护结构版本与 SQL 迁移，保留已发布升级链；已接入 Drizzle Kit 生成流程和事务迁移入口，首次启用仅支持全新安装，基线之后沿迁移链保留数据升级，具体边界见[数据库 DDL 维护](./database-schema.md)。配置格式转换与数据库迁移分别管理；目前加载 `keiko.json` 仍只接受当前格式，未知或退役字段返回配置错误，不自动删改文件。
+
+## Extension API 与清单
+
+Extension API 已接入源码，构建、运行验证与 API 包发布待完成。管理命令随主 CLI 交付，HTTP 客户端供宿主内部使用。create 脚手架、专用 dev/check 和监听重载属于后续规划。扩展清单位于包内，宿主目标保存在 `keiko.json.extensions`。两者分别管理软件能力与期望配置。[插件开发指南](./extension-development.md) · [类型化 API](./extensions/api/README.md)
+
+| 位置 | 字段 | 默认值及校验 | 生效边界 |
+| --- | --- | --- | --- |
+| package.json | name、version | 必填；标准 npm 包名、SemVer | 安装时确定软件身份，激活绑定本次实例 |
+| package.json | engines.keiko | 必填；宿主 SemVer 范围，允许预发布版本参与比较 | 安装和激活均校验 |
+| package.json | type | 必填，值为 `module` | 安装预检 |
+| package.json | keiko.manifestVersion | 必填，固定 `1` | 安装预检 |
+| package.json | keiko.api | 必填；需要的公共 API SemVer 范围，允许预发布版本参与比较 | 安装和激活均校验，不随类型依赖自动扩大 |
+| package.json | keiko.permissions | 省略按空列表；只接受已登记权限 | 安装审阅，父进程逐次核验；新增权限重新确认 |
+| package.json | keiko.activationEvents | 可选。按 `host`、`client` 列出触发事件。省略某域时使用 `onStartupFinished` | 随已核验的包清单保存，在目标配置应用后匹配事件 |
+| package.json | exports | 至少提供 `.` 或 `./client`。按声明顺序匹配各域的导出条件 | 安装和激活时核验 |
+| package.json | keiko.services | 可选。按 `host` 与 `client` 分域定义 `requires` 和 `provides` | Cordis 装配时核验版本及依赖 |
+| package.json | keiko.contributes | 可选配置 Schema 和静态贡献。命令与 RPC 声明局部 ID 和输入输出 Schema，命令同时声明标题。模型工具使用 `effect` 声明副作用 | 与 Host 注册核对。Client 在激活时注册视图与动作 |
+| package.json | keiko.contributes.configuration | 可选；schemaVersion、普通 schema、只写 inputSchema | 普通值按 Schema 校验，密钥不进入 configuration |
+| ExtensionContext | configuration、signal、subscriptions | 本次固定配置、实例取消、逆序资源清理 | 配置变更后由新实例读取新快照 |
+| ExtensionContext | runtime | 宿主绑定 `host` 或 `client` | 两端从 `@keiko/extension-api` 取得各域的上下文类型 |
+
+宿主对 `engines.keiko` 和 `keiko.api` 的范围校验统一开启 `includePrerelease`。例如 `>=0.1.24-alpha.5` 接受 `0.2.3-alpha`，也支持严格大于的 `>0.1.24-alpha.5`；`>=0.2.3` 仍拒绝低于该正式版下限的 `0.2.3-alpha`。同一规则用于 Host 激活和 Client 目录兼容校验。
+
+标准包发布由 files、exports 和 npm packlist 规则决定；安装读取标准归档及 dependencies，默认禁用生产安装脚本。作者构建及 prepack 在作者机器执行，宿主不代跑。本期不新增开发数据根默认值；作者可显式选择独立 Gateway 数据根隔离调试。源码目录由作者选择，运行时 dataDirectory 仍由宿主管理，两者不绑定。
+
+类型化业务 API 由 Host 的 `activate(ctx)` 注入，并由私有 IPC 承载。Gateway 对固定操作、Schema 和批准权限逐次核验。Client 通过同包 Host 的命令和 RPC 使用业务能力。
+
+## Run 创建幂等
+
+Run 创建继续要求 `Idempotency-Key`，由当前 Gateway Runtime 内存按 Session 与键合并请求。相同正文、附件顺序和来源共享创建结果；同键不同载荷返回 `IDEMPOTENCY_CONFLICT`。失败的创建不保留缓存，成功提交从受理成功起保留 1 小时，全 Runtime 最多保留 1000 条，超过容量按成功受理顺序淘汰；在途请求不淘汰。缓存不随访问延长保留期限，Gateway 停止时清空。
+
+此行为无需配置项或环境变量。重启、过期或淘汰后，原键可能创建新 Run，结果未知时应先查询会话事实。渠道消息继续以持久化入站身份排重，Run 和入站 `run_id` 同事务提交；恢复依据该绑定，不依赖进程内缓存。同 Session 单活跃仍由 SQLite 保证；编辑、继续的操作幂等键仍保存在 `run.reopened` 事件。
+
+## 默认 User-Agent
+
+Keiko 的 Node 宿主对外请求默认携带 `User-Agent: Keiko/<应用版本>`，覆盖模型推理（含后台命名与记忆整理）、模型发现、MCP Streamable HTTP、registry 元数据与安装包下载、CLI／服务健康探测，以及企业微信 WebSocket 握手。版本取自随应用统一发布的 `@keiko/protocol/package.json`，元数据不可读时使用 `Keiko/unknown`。MCP 显式配置的 `User-Agent` 按大小写不敏感规则保留。
+
+该默认值无需新增 `keiko.json` 字段或数据库迁移，更新相关包产物并重启 Gateway 后生效；CLI 在下次执行时生效。Web 浏览器发出的请求沿用浏览器自身的 User-Agent。工具启动的子进程、MCP stdio 服务和扩展自行发起的网络请求由各自客户端管理。
+
+## 配置文件位置与生效方式
+
+生产环境默认使用：
+
+```text
+~/.keiko/keiko.json
+```
+
+配置文件必须使用严格 JSON，不支持注释或尾逗号。JSON 语法错误返回 `SETTINGS_INVALID`，提示文件路径，并在解析器提供定位信息时显示 `路径:行:列`（从 1 开始）；意外结束时定位到文件末尾，不回显配置片段。字段校验错误保留原错误码与具体原因，并为存储层配置错误补充文件路径。
+
+Gateway 安装、启动和重启会在变更服务或切换原生版本前校验配置，发现错误立即返回，不进入就绪等待；重启预检失败时保留原进程。`gateway status` 在服务停止或健康探测失败时只读校验当前磁盘配置，将配置错误显示在 `detail` 中；该诊断不代表对历史启动原因的追溯。只读校验不创建缺失的配置文件，健康服务仍按已加载的配置报告状态。此行为更新 CLI 后生效，不新增配置字段。
+
+数据根目录由 `--data-root`、`KEIKO_HOME` 或默认目录决定；`KEIKO_ENV=development` 时默认目录为 `~/.keiko-dev`。完整目录布局和服务命令见[Gateway 安装与服务管理](./gateway-installation.md)。
+
+全局 SQLite 位于 `<dataRoot>/data/keiko.sqlite`，`DB_PATH` 仅覆盖这个文件；系统观察写入独立的 `<dataRoot>/data/telemetry.sqlite`；Agent 的运行事实固定写入 `<dataRoot>/agents/<agentId>/agent.sqlite`，完整 Pi Entry 与正文同库存储于 `run_events`；同目录的 `sessions/<sessionId>/` 保存附件和计划。开发、生产均使用磁盘库。
+
+会话存储统一为 SQLite，不新增 `keiko.json` 配置字段。新库和已有业务库共用已发布 SQL 迁移链，校验完整迁移前缀及源结构后，在事务内执行待应用迁移并校验目标结构、完整性与外键；运行时不读取旧 JSONL。稳定升级要求、当前 DDL 及维护入口见[数据库 DDL 维护](./database-schema.md)。
+
+流式缓冲为内部固定值：50 ms / 32 KiB 触发，单 Run 256 KiB、实例 8 MiB，待写/在途及合并副本均占预算。超限或写入失败停止当前分发，不丢字继续；SQLite 故障还封闭同 Agent 新执行。业务连接 `busy_timeout = 50`，流式 BUSY/LOCKED 最多重试两次（25/50 ms，250 ms 总预算）；正常关闭等待已受理写入，缓冲收口截止为 1 秒，宿主关闭仍受既有总截止约束。SSE 提交唤醒、2 秒兜底；诊断只保留数字和错误码。上述数值不支持配置热更新，变更需更新产物并重启。
+
+新 Session 使用 Pi UUIDv7，应用与 Pi 同 ID；旧 ID 保留。HTTP 创建幂等 hash 绑定最终实体，文件清理结束才释放，同键随后新建使用新的 UUIDv7。Run 创建仍沿用原有进程内短期幂等规则，二者独立。
+
+数据库角色与 Agent 归属由打开入口、配置和规范数据目录确定，不持久化数据库文件身份，也不把全局库绑定到数据根的绝对路径。Agent 名单和业务配置由 `keiko.json` 管理；启动先恢复未解决 Agent 删除 Job 的隔离，再扫描规范目录发现现存数据库，为配置内缺少数据库的 Agent 初始化。Session、Run、Approval 按公开 ID 遍历已发现库定位并拒绝跨库重复 ID。同一路由最多一个 active 会话，同一 Session 最多一个未结束 Run；执行占用由实例锁与 Runtime 内存管理。
+
+独立观测库使用专属 SQL 迁移链，基线应用后结构版本为 1，正文 `format_version` 仍为 0，两者独立演进。迁移失败或格式不匹配时回滚并保留原文件，降级观测能力，不影响业务库就绪。采集开关、路径和保留期见下文系统观察配置。
+
+扩展安装版本保存在 `extensions.version`，每次成功安装或降级时更新，不随期望配置或内存运行实例变化；安装新产物仍需保存目标并 apply 才会切换运行。渠道接收、排重和运行绑定均保存在所属 Agent 库，账号配置和访问规则从当前配置读取。
+
+不提供独立 Workspace 资源、`/v1/workspaces` 或 `workingDirectory.kind = "workspace"`。项目和 Agent 的 `workspace` 默认目录继续作为执行目录配置，不需要独立资源表。
+
+对话结束后的文件修改汇总无需配置。原生 `edit` / `write` 在同库 `run_events` 的 `keiko.tool-result.v1` Entry 中以 `ToolResult.fileChange` 保存实际差异；正文及 `tool.finished` 通过内部调用外键关联，随 Session 删除。仅为前后内容均不超过 1 MiB 的文本生成补丁，每次最多保存 64 KiB，行数在截断前统计；此上限独立于 `maxToolOutputBytes`，不支持配置。大文件、二进制或原内容不可读时只保留文件记录。Shell、MCP 和扩展引起的文件修改不在采集范围。详见 [Session API](./reference/http/sessions.md#本轮文件修改展示)。
+
+渠道消息保存在 17 列 `channel_messages`，direction=0 接收、1 发送，输入和输出分行，Session 在接收时固定。文本通过 `event_id` 引用与 Web 共用的 `run_events` 输入记录，Run 从该记录推导；正式送达后载荷清空并引用已提交正文。出站通过 `event_id` 保存公开事件水位或审批/中断事件，控制回执为 NULL；发送时从事件及父输入结果码重建文案，渠道表不保存正文或推理摘要，也不保留历史发送文案快照。回执按事件 ID 核对版本，迟到结果不能覆盖更晚投影及终态。文本输入关联、会话启动互斥和文本主回复单例由存储入口在即时写事务内查重维护，不设置这三类条件唯一索引。`/compact`、`/plan` 按普通文本交给 Runtime，`/new`、`/clear`、`/stop` 对齐 Web 会话/取消操作，停止目标从 `event_id` 引用的首次取消事件解析。运行中同账号、Peer 和发送者的后续普通文本自动引导当前渠道 Run，在安全边界按序提交，并复用原主回复；等待审批、其他来源和控制指令继续排队。未送达引导回收后暂停为 INPUT_FAILED，不转投后续 Run；独立渠道可通过 `/new` 开启新会话。本次没有新增配置；涉及存储结构的升级须提供保留数据的版本化迁移，当前接入状态见[数据库 DDL 维护](./database-schema.md)，源码更新后需构建并重启 Gateway。发送实际失败即 failed，不自动重试；重启仅恢复出站 pending/sending。清理复用 `channel.messages_cleanup` Job，Session 删除及无 Run 终态组均按既定 30 天保留，无新增配置项。
+
+会话删除统一登记共享 `session.delete` Job，先持久化意图再修改 Agent 库，不新增配置项或阶段列。创建幂等键摘要由未完成 Job 保留，本地绑定随实体删除；原 Session 或目录身份冲突时阻断清理。
+
+异常重试与继续对话无需新增配置。Web 仅对最后一轮失败或停止的普通本地任务调用 `POST /v1/runs/:runId/continue`，将同一 Run 重开为 pending，保留上下文、正文、工具结果与执行历史；不新增 Run 或用户消息。当前 Session 提供模型、思考等级、目录和权限，Agent 提供当前工具与限额；`modelTurns` 累计，不因继续清零。新内容原位追加，复制、文件修改和 Todo 规划都使用同一 Run。隐藏的 Pi 接续提示将未知副作用作为历史数据核对，宿主不重放旧段工具。Pi 自动重试仍由 SDK 管理。更新 Gateway 与 Web 后生效。详见 [Run API](./reference/http/runs.md#异常重试与继续对话)。
+
+模型完整响应没有非空正文且没有工具调用（含仅思考或空白输出）时，以 `MODEL_EMPTY_RESPONSE` 进入 Pi 自动重试，沿用现有 `retry` 设置的次数上限与指数退避；SDK 默认最多重试 3 次，初始等待 2 秒。关闭重试或耗尽次数后仍以 `MODEL_EMPTY_RESPONSE` 失败，重试计入累计模型轮数，并继续受独立超时和取消约束。该行为无需新增配置，更新产物并重启 Gateway 后对后续新建或恢复的执行生效。
+
+项目、会话、智能体、模型供应商、模型、MCP Server、排队输入和扩展设置的更新，以及 Run 输入编辑使用 `POST`；扩展设置保存路径为 `/v1/extensions/:id/settings`，其余更新路径沿用原值。请求字段、局部合并、版本校验与幂等约束保持原有契约，不新增配置字段或数据库迁移。更新 Gateway 和客户端产物并重启 Gateway、重新加载 Web 后生效，外部调用方须同步调整请求方法及扩展设置路径。
+
+配置分为启动时装配和运行时读取两类，生效方式如下：
+
+| 配置或修改入口 | 是否需要重启 | 生效边界 |
+| --- | --- | --- |
+| Agent 目录 `USER.md`、`IDENTITY.md`、`SOUL.md`、`AGENTS.md` 和记忆 Markdown | 否 | 每次新建和恢复执行读取；幂等重试只返回原 Run。 |
+| Skill 源文件（含内置指南正文） | 否 | 每次新建和恢复执行重新发现并在内存中引用当前 Bundle。 |
+| `modelProviders` 和模型凭据 | 否 | 后续新建或恢复执行读取当前配置；已开始的请求和 Pi 会话不原地替换。 |
+| 通过 `POST /v1/agents/:agentId` 保存名称、模型、默认目录和访问模式 | 否 | 全部校验通过后原子保存对应 agents[] 并同步运行时；名称随查询可见，其余供后续新 Run 使用，访问模式也供后续恢复接管使用。 |
+| 通过 `POST /v1/agents` 或 `DELETE /v1/agents/:agentId` 增删智能体 | 否 | 创建先准备目录、档案和数据库，保存后立即可选；删除需预览确认，同步清理专属数据，忙碌目标拒绝，受影响账号停用。 |
+| 通过 `PUT /v1/agents/:agentId/model` 分配模型 | 否 | 同时保存配置和更新运行时默认绑定，后续未指定模型的新 Run 生效。 |
+| Web 输入区选择模型与思考等级 | 否 | 通过 Session 创建或更新接口保存模型和思考等级，同时将最近模型和按模型保存的思考等级写入当前设备 localStorage 的 `keiko.preferences`（按持久实例 ID 分组，`{ "<instanceId>": { "version": 1, ... } }`）；认证后按持久实例 ID 恢复，新会话继承最近可用选择，不修改 Agent 默认绑定。 |
+| 手工修改 Agent 名单、默认 Agent、模型绑定、工作目录、访问模式、限额 | 是 | 启动重新装配；未结束 Run 恢复时读取重新装配后的当前配置。 |
+| 手工修改 `gateway`、`session`、`channels`、`bindings`、`logging`、`telemetry`、`mcpCatalogLimits` | 是 | 启动读取；运行期间不自动监视文件变更。 |
+| 通过渠道配置页或 API 保存企业微信设置、路由和 Secret | 否 | 在线替换访问策略与路由，重建受影响账号连接；已有 Run 和已接收消息保留原路由，实际认证结果另读账号状态。 |
+| 扩展启停、配置保存、重启与卸载 | 否，显式操作 | 安装登记产物。Client 保存后同步，Host 变更在重启扩展后生效。重启扩展核对进程归属和 Run 工具引用，排空在途调用后重建共享宿主。 |
+| 手工修改企业微信凭据 | 是，或通过管理 API 应用 | 不自动重建现有连接；修复缺失或不可读凭据后可重新保存渠道配置，替换已连接账号的 Secret 应通过凭据 API 保存或重启。 |
+| 通过系统设置页或 API 修改更新通道 | 否 | 即时保存到独立的 `config/update.json`；后续版本检查和同数据根的 CLI 更新读取最新值。 |
+| 顶层 `timeZone` | 是，统一生效 | Agent 时间上下文和渠道时间展示启动读取；新整理任务的日记时区读取当前配置。 |
+| 操作系统或服务启动环境变量 | 是 | 先刷新启动源环境，再重启 Gateway；命令工具继承 Gateway 已获得的环境。 |
+
+需要重启的配置修改后执行：
+
+```bash
+keiko gateway restart
+keiko gateway status --json
+```
+
+前台运行时停止进程，再重新执行 `keiko gateway run`。配置采用严格校验：`version` 必须为 `1`，未知字段、错误类型、重复 ID 或凭据字段都会使配置读取失败。文件由 Gateway 原子写入，POSIX 系统上的权限应保持为文件 `0600`、目录 `0700`。
+
+新版 CLI 会从已安装服务定义发现实际数据根、运行账号和用户级／系统级作用域。Linux 的 `keiko gateway restart` / `start` / `stop` 管理系统服务时自动调用 sudo，`status` 直接读取状态，无需用户调用 systemctl。两个作用域并存时使用 `--scope user|system` 区分；这属于 CLI 参数，不增加 keiko.json 字段。端口和来源配置仍需显式重启，不自动监视文件变化。
+
+系统级 unit 只保存非敏感参数与 Token 文件路径，使用 root 所有的 `0644`。发现旧版 `0600` unit 不可读时，新版 CLI 会先请求 sudo，验证托管定义与原运行账号，只修正此 unit 的读取权限后继续发现；此首次迁移也可能发生在 `status` 中。Token 文件和 keiko.json 仍保持 `0600`。通过 sudo 启动新版安装脚本时会回到原账号，避免改变 CLI 默认目录与文件归属；这些行为不新增配置字段，也不修改数据库结构。
+
+原生服务的版本指针保存在 `<dataRoot>/runtime/native[-profile]/installations.json` 的 `current`。仅该指针缺失时，新版 CLI 可在完整校验固定副本及其已登记版本副本后继续发现服务；`start/restart` 确认就绪与运行版本一致后才补回指针。已有指针保留 `--no-start` 的待激活语义；缺失索引、未知归属或文件校验失败仍拒绝恢复，不自动选择其他版本。这是 CLI 恢复行为，不增加 keiko.json 字段，也不操作数据库。
+
+安装脚本默认准备命令入口并自动安装、启动 Gateway；`--cli-only` / `-CliOnly` 跳过服务变更，`--data-root` / `-DataRoot` 可直接指定业务数据根。Linux 缺少当前 PATH 入口时可请求 sudo 创建 `/usr/local/bin/keiko` 链接，程序与业务数据仍由原账号持有；`--no-modify-path` / `-NoModifyPath` 禁用此链接和 PATH 修改。安装、重新安装和升级的行为随新版产物生效，不修改已保存的模型和 Token，不引入新配置格式或数据库结构。
+
+模型和 MCP 管理接口保存配置时会合并已有内容；手工修改也应保留其他字段。端口和监听地址可由 `gateway.port` / `gateway.bind` 配置；数据根和 Gateway Token 仍通过 CLI、环境变量或独立凭据文件配置。
+
+完整服务包自带 ripgrep 15.1.0，`grep` 和 `find` 不需要用户安装 rg 或访问 GitHub。二进制与许可统一位于 `app/native-tools/ripgrep/`，不存入数据根；旧 macOS SEA 的位置仍为 `keiko.app/Contents/Resources/app/native-tools/ripgrep/`。新服务入口在打开业务库前检查文件与执行权限，并将 `KEIKO_RG_PATH` 固定为内置 rg 的绝对路径，覆盖继承值；这是宿主工具路径，不是 `keiko.json` 配置字段。Keiko 自行执行内容搜索，并通过 Pi 公开的 `operations` 接口将 `find` 接到同一内置 rg；不依赖 Pi 的 rg/fd 查找或下载逻辑。文件缺失或权限异常会阻止启动，不会在线下载替代。更新 rg 须重新装配完整包并重启。普通 npm/源码按显式 `KEIKO_RG_PATH`、已核验的受管 rg、兼容 PATH 工具依次选择；缺少时显式执行 `keiko gateway prepare`，`gateway install` 复用准备，`gateway run` 只预检。显式路径必须为绝对路径，空值、相对路径或启动失败均不自动回退。环境变量修改需重启 Gateway。构建侧版本、缓存和下载限时见[按目标装配完整服务包](./build-and-release.md#按目标装配完整服务包)。
+
+`grep` 调用参数 `literal` 默认为 `true`：代码片段、路径和普通文本按原样匹配，例如 `stringify(value:` 无需正则转义；只有显式传入 `literal=false` 才使用正则。正则语法错误返回 `TOOL_ARGUMENT_INVALID`，提示修正表达式或改用 `literal=true`。这是工具参数语义，不新增 `keiko.json` 字段；新版运行时构建并重启 Gateway 后生效。工具实现版本同步更新，已记录旧版 grep 调用的恢复仍受现有工具版本校验约束。
+
+服务装配下载 Node / ripgrep 归档时，默认使用终端的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（兼容小写变量）；`NODE_USE_ENV_PROXY=0` 可关闭脚本自动启用代理。它不读取系统代理或单独的 `ALL_PROXY`，也不改变 Gateway 运行时代理；修改后在下一次装配时生效，无需修改 `keiko.json` 或重启 Gateway。`KEIKO_NODE_DOWNLOAD_TIMEOUT_MS` 默认 `120000`，只接受 1 至 4294967295 的整数，控制完整归档下载总限时，Node 底层连接可能提前超时；详见[下载超时与缓存](./build-and-release.md#下载超时与缓存)。
+
+| 文件 | 内容 |
+| --- | --- |
+| `<dataRoot>/keiko.json` | 非敏感应用设置。 |
+| `<dataRoot>/config/model-credentials.json` | 按 Provider ID 保存模型 API Key。 |
+| `<dataRoot>/config/channel-credentials.json` | 按渠道类型和账号 ID 保存 Secret。 |
+| `<dataRoot>/config/update.json` | 系统更新通道和无凭据更新源，与 CLI 共用。 |
+| `<dataRoot>/config/gateway-identity.json` | 自动生成的持久实例身份；只在正式启动且文件缺失时创建。 |
+| `<dataRoot>/config/vault.json` | 实例级保险库的 Argon2id 盐与包装 UVK；初始化时创建。 |
+| `<dataRoot>/mcp.json` | 独立的 MCP Server 配置及凭据，严格 v1 格式。 |
+
+### 实例级密码保险库
+
+`config/vault.json` 只包含以下两个 Base64 字段，不包含 `version` 或可调 `kdfParams`；当前格式无独立版本迁移或 KDF 参数协商能力，修改固定算法参数需要另行设计兼容升级。
+
+| 字段 | 内容 |
+| --- | --- |
+| `kdfSalt` | 16 字节随机盐。与保险库口令经 Argon2id 派生 32 字节 KEK。 |
+| `wrappedUvk` | 使用 KEK 和 AES-256-GCM 包装的 32 字节随机 UVK。 |
+
+Argon2id 固定使用 v1.3、内存 65536 KiB、3 次迭代、并行度 4、16 字节盐和 32 字节输出，依赖 Node.js 原生 `crypto.argon2`。每条 `vault_items` 记录使用随机 DEK 加密秘密，UVK 包装 DEK；AES-256-GCM 使用 12 字节随机 Nonce、16 字节认证标签，并以固定上下文及不可变 `item_id` 作为 AAD。修改口令只更换盐、KEK 与包装 UVK，不改写记录 DEK；轮换秘密复用 DEK 但生成新 Nonce。
+
+`vault_items.item_id` 与 `vault_items.name` 在实例内分别唯一。名称仍在写入前去除首尾空白，并按 SQLite 默认规则区分大小写；重名创建或重命名返回 `VAULT_NAME_CONFLICT`。名称唯一索引由增量迁移 `0002_short_mercury.sql` 建立，全局库当前版本为 3，数据库兼容边界见[数据库模式](./database-schema.md#vault_items)。此约束不新增配置项，源码修改后需重新构建受影响包并重启 Gateway 才会生效；本次未执行构建或实际数据库操作。
+
+配置文件通过同目录临时文件和原子重命名写入，POSIX 权限为文件 `0600`、目录 `0700`。UVK、KEK、DEK、审批口令和秘密值只在执行内存短暂保存，锁定、拒绝或停机时清理；Node.js 对 Buffer 的覆写只是尽力清理，不能保证所有字符串副本立即归零。忘记保险库口令无法恢复已有秘密，删除或损坏 `vault.json` 也不能通过数据库密文重建口令。
+
+设置页只展示元数据并提供初始化、解锁、锁定和修改口令。五个模型工具负责记录 CRUD；写操作及携带 `secretBindings` 的工具调用即使 Full access 也逐次审批。秘密值由审批请求的只写安全输入提交，批准后按 JSON Pointer 注入目标工具参数，不进入模型上下文、审批记录、问题答案或运行事件。渠道执行不开放保险库工具。
+
+`secretBindings` 仅支持 MCP 工具；`grep`、计划、记忆、档案、文件写入、Shell 等原生及宿主工具不接收秘密绑定，执行入口在解密前拒绝，包括此前尚未执行的 `grep` 绑定调用，避免明文进入子进程命令行参数或普通文件。MCP 文本、结构化结果和异常在首次限制输出大小前按完整秘密、各个非空行及其 JSON 转义形式脱敏。MCP Runtime 和 Tool Runtime 共用 Protocol 的脱敏实现，同时检查原文和单层 JSON 字符转义的解码视图，覆盖 `\/`、`\uXXXX`（十六进制大小写均可）、代理对及原文与转义混用；文本整体无需是合法 JSON，无效转义保留原文。解码视图中的命中映射回完整原文区间，与原文命中合并交叉重叠、自重叠和相邻区间后一次替换，避免转义片段或顺序替换导致秘密残留。未命中的内容保持原样。
+
+当前 stdio 依赖只提供逐块解码后的 stderr，无法可靠还原跨块 UTF-8 字符，因此涉及秘密时采用持续屏蔽，也避免重叠秘密的片段泄露。有连接凭据的连接从建立时就屏蔽 stderr 诊断；携带秘密绑定的调用在分发前永久屏蔽该连接的 stderr。屏蔽状态不会随调用结束、逻辑关闭或关闭失败而解除，迟到输出同样丢弃；无凭据且从未注入秘密的连接仍提供单连接最多 8 KiB 的 stderr 诊断。
+
+携带秘密绑定的调用在分发前将当前连接标记为退役，stdio 和 Streamable HTTP 均在调用结束时关闭；成功、工具报错和取消都经过同一清理路径。HTTP 关闭会丢弃本地远端会话身份，并由 Transport 尽力发送 DELETE 终止远端会话，后续调用建立新连接和新 MCP 会话，不继承此前注入秘密的会话状态。若本地关闭失败，旧连接仍保持退役且不可复用，后续调用先重试关闭，关闭成功前不放行。普通无秘密绑定的调用继续沿用既有连接缓存。
+
+保险库写工具审批的 `argumentsSummary` 保存完整业务参数 JSON，包括更新/删除的 `itemId`、轮换标志以及拟修改的名称和说明；秘密绑定审批保留完整业务参数（绑定目标替换为 `[SECRET_BINDING]`）和秘密引用，两者均不采用普通审批的 500 字符摘要上限。Web 审批卡片完整展示写操作参数，并将秘密绑定的参数与引用分开展示；旧的已截断、损坏或缺少目标的保险库审批不能继续批准或执行，须拒绝后重新发起调用。渠道来源的 MCP 秘密绑定调用必须转到 Keiko Web 控制台批准；企业微信卡片只保留拒绝按钮和控制台引导，旧卡片的批准回调也被拒绝，审批保持 pending 以便在控制台处理。此行为不增加配置字段，不改变表结构或迁移链，更新产物并重启 Gateway、刷新 Web 后生效。
+
+项目和会话等资源经管理 API 持久化，不作为 keiko.json 的额外字段。
+
+常用启动参数与环境变量：
+
+| 参数／环境变量 | 默认值或优先级 |
+| --- | --- |
+| `--data-root` / `KEIKO_HOME` | CLI 优先于环境变量；省略时生产为 ~/.keiko，开发为 ~/.keiko-dev。 |
+| `--env` / `KEIKO_ENV` | production/development；省略时 production。 |
+| `--host` / `HOST` | 默认 127.0.0.1；未设置 gateway.bind 时 CLI 优先于环境变量。 |
+| `--port` / `PORT` | 默认生产 16369、开发 16370；未设置 gateway.port 时 CLI 优先于环境变量。 |
+| `DB_PATH` | 仅覆盖全局库，默认 <dataRoot>/data/keiko.sqlite，不改变 Agent 库路径。 |
+| `KEIKO_RG_PATH` | 源码运行可指定 rg 的绝对路径，未设置时使用 PATH 中的 `rg`；原生入口固定为随包二进制，不回退或在线下载。 |
+| `--token-file` / `KEIKO_GATEWAY_TOKEN_FILE` | CLI 优先，默认 <dataRoot>/config/gateway-token；Token 不写入 keiko.json。 |
+
+服务安装会固化启动参数；`gateway.port` / `gateway.bind` 显式配置优先于已固化的参数，因此修改后重启即可，无需重装服务。变更数据根仍应按[服务管理文档](./gateway-installation.md)更新服务定义。
+
+Linux 系统级 Gateway 的工作目录由 unit 的 `WorkingDirectory=~` 按 `User=` 解析，与运行账号的主目录一致；不使用命令参数的引号写法，不新增宿主配置字段。修复前的版本若生成带引号的绝对目录，systemd 可能拒绝加载；升级并重新生成服务定义后生效，现有版本的修复步骤见 [Linux root 安装](./gateway-installation.md#linux-root-安装)。
+
+Gateway 在监听前完成配置加载、全局库及全部已发现 Agent 库的 SQL 迁移、结构校验和必要恢复。每库的 SQL、迁移记录、`user_version` 及结果校验在同一事务内提交，失败回滚并保留原数据。首次启用 Kit 基线支持全新安装。v5 使用已建立基线的现有数据目录，常规升级保留用户数据。迁移入口按安装包中的 `drizzle/` 解析资源，不新增配置字段；源码已接入，尚未运行验证。
+
+仓库根目录的 `pnpm dev` 在启动时编译 Gateway 及依赖，后端不监听源码变化自动重启。Web 的 Vite 开发端口默认为 `16270`，在 `apps/web/vite.config.ts` 的 `server.port` 中设置，修改后需重启 Vite 开发进程；`PORT` 仅覆盖 Gateway 及开发代理目标端口，不改变 Web 监听端口。Vite 开发服务器会先等待代理目标的 `/health` 返回 `service: "keiko-gateway"` 且 `ready: true`，再监听 Web 端口，避免 Gateway 初始化期间页面请求出现 `ECONNREFUSED`；最多等待 60 秒，超时则终止 Vite 启动并提示 Gateway 地址。单独启动 `@keiko/web` 开发服务器时也遵循此等待逻辑，需先启动 Gateway 或在等待期限内将其启动。Web 客户端（`apps/web` / `@keiko/web`）的 Vite 开发配置固定设置 `server.hmr: false`，关闭前端热更新与源码变化触发的自动页面刷新，便于 Keiko 在任务中修改自身源码。该配置需重启 Vite 开发进程后生效；后续前端源码修改通过手动刷新页面加载，后端源码修改应在任务完成后停止并重新执行 `pnpm dev`，重新编译后生效。
+
+### Gateway 持久实例身份
+
+Gateway 的 `instanceId` 固定到数据根目录，保存在 `<dataRoot>/config/gateway-identity.json`；生产默认位于 `~/.keiko/config/gateway-identity.json`，开发默认位于 `~/.keiko-dev/config/gateway-identity.json`，自定义数据根沿用该目录布局：
+
+```json
+{
+  "version": 1,
+  "instanceId": "K7m2x9_Qp4t8Vn6R"
+}
+```
+
+正式启动取得数据目录实例锁、校验应用配置后，文件缺失时使用 `crypto.randomBytes(12).toString('base64url')` 生成恰好 16 个字符，不加前缀；字符范围为大小写 ASCII 字母、数字、`_` 和 `-`。文件通过临时文件、刷盘和原子重命名保存，POSIX 新文件权限为 `0600`。已有文件只读取和校验；格式、版本、ID 无效、符号链接或不可访问均报错，不覆盖原文件。只读状态查询和桌面启动预检不生成身份文件。
+
+重启、升级、修改端口和基础路径、搬迁或备份恢复整个数据目录均保留此 ID。复制整个数据目录作为独立实例时也会复制身份；须在副本停止期间移除副本的身份文件，下次正式启动才生成新 ID。ID 不绑定机器、安装位置或数据库文件，也不替代 Bearer Token。`runtime/gateway.json` 仍是退出时清理的运行记录；进程归属须同时核对 PID、启动时间或进程指纹，不能仅凭持久 `instanceId` 判定同一次启动。
+
+Web 支持在同一浏览器的多个标签页分别连接不同 Keiko 实例；每个文档通过认证后的 `/v1/gateway/status` 响应取得并固定实例身份；状态核对发现同地址更换实例时，清除当前凭据并重建文档。扩展同步前同样核对身份。同源不同基础路径的实例可以并存；本地 UI 偏好和更新缓存按 `instanceId` 分开，Token 和退出状态按完整 Gateway 地址（含基础路径）分别保存在当前标签页的 `sessionStorage`。同源页面仍共享浏览器权限，不构成扩展安全沙箱。
+
+更新 Gateway、Web 及桌面宿主产物并重启、重新加载页面后生效。已有数据目录缺少身份文件时首次生成，不要求重新初始化业务数据，也不回写 `keiko.json` 或修改数据库结构。旧的 origin 独占标记及未按实例划分的浏览器偏好、更新缓存不再读取，不自动迁移其归属；旧版 Token 会话需重新输入。浏览器多实例访问已完成验收。
+
+### Gateway 监听与远程访问
+
+Gateway 默认监听回环地址，仅信任本地浏览器和桌面客户端来源。`<dataRoot>/keiko.json` 的 `gateway` 支持下面的配置项；合并到已有配置，保留模型等其他字段：
+
+```json
+{
+  "version": 1,
+  "gateway": {
+    "port": 16369,
+    "bind": "0.0.0.0",
+    "controlUi": {
+      "allowedOrigins": ["http://47.99.176.156:26100"]
+    }
+  }
+}
+```
+
+| 字段 | 类型与默认值 | 匹配规则 |
+| --- | --- | --- |
+| `gateway.port` | 整数；未配置时沿用 CLI / PORT，最终默认生产 `16369`、开发 `16370` | Gateway 实际监听端口，范围 1–65535；与公网映射端口可以不同。 |
+| `gateway.bind` | `"loopback"` 或 `"0.0.0.0"`；未配置时沿用 CLI / HOST，最终默认回环 | `loopback` 绑定 `127.0.0.1`；`0.0.0.0` 监听全部 IPv4 网卡。 |
+| `gateway.basePath` | 字符串，默认 `"/"` | 整套 HTTP 服务的挂载路径，如 `/keiko`、`/tools/keiko`；非根路径末尾 `/` 自动移除。每段仅允许 ASCII 字母、数字及 `._~-`，不得有空段、`.` / `..` 段、百分号编码、反斜杠、空白、协议、查询参数或片段。 |
+| `gateway.controlUi.allowedOrigins` | 字符串数组，默认 `[]` | 额外信任的 HTTP(S) 浏览器来源，精确匹配协议、主机与端口，例如 `https://keiko.example.com`；允许末尾 `/`，默认端口归一化。不得带凭据、非根路径、查询参数或片段。 |
+
+显式配置的 `gateway.port` / `gateway.bind` 优先于旧服务定义中的 `--port` / `--host`、`PORT` / `HOST`；未配置的项继续沿用旧参数。`AppConfig.gateway` 可由嵌入式宿主显式覆盖文件中的整个 gateway 配置。配置按严格 JSON 读取，不支持注释、无引号字段或尾逗号。
+
+常规业务接口不配置或校验请求 Host 白名单；一次性浏览器授权接口额外限定字面回环 Host 与实际监听端口。`allowedOrigins` 只追加可信浏览器来源，本地与桌面来源继续可用；不接受 `*` 或子域通配符。HTTP、预检和两类 SSE 共用同一来源白名单，业务接口仍需 Bearer Token；非回环监听始终开启认证。未知字段、错误类型和非法条目会阻止配置加载。
+
+例中的 Gateway 监听容器 `16369`，公网 `26100` 需转发到该端口，云安全组和防火墙仍须放行公网入口。已有 LXC 转发或同容器反向代理指向 `127.0.0.1` 时，可保持 `bind: "loopback"`，只追加公网页面来源。`0.0.0.0` 是监听地址，浏览器仍使用实际公网 IP 或域名。先升级到包含此配置的新版本，修改文件后重启 Gateway 生效，运行中不热更新；健康检查和本地 CLI 通过运行时元数据读取实际端口，通配监听通过回环地址连接。公网 Web 建议使用 HTTPS。Web 内部 UUID 统一通过 `crypto.getRandomValues()` 生成，支持普通 HTTP 页面；此行为随前端资源更新并刷新页面生效。
+
+### URL 基础路径
+
+在已有配置的 `gateway` 中添加 `"basePath": "/keiko"`，重启后页面入口为 `/keiko/`，API、两类 SSE、图片和下载、Web 静态资源、Extension 静态资源及健康探测均位于该前缀下，例如 `/keiko/v1/agents`、`/keiko/assets/*` 和 `/keiko/health`。省略或设为 `/` 沿用原访问路径。配置非根路径后，旧根路径不再提供同一套接口；`GET/HEAD /keiko` 以 308 跳转到 `/keiko/`，保留查询参数。未知 API 与资源不会回退为 HTML。
+
+此前缀在启动时确定，不支持热更新。同一份新版 Web 产物可用于不同前缀，修改配置无需重新构建；首次使用须包含本次服务端与 Web 源码改动的新产物。服务端返回页面时注入公开路径并装配入口资源地址，BrowserRouter 与同源 Gateway 请求使用同一前缀；外部模型供应商的 baseUrl 不受影响。
+
+反向代理须保留前缀转发，不支持代理剥离前缀或通过 `X-Forwarded-Prefix` 改写路径。例如 Nginx 的 `proxy_pass` 不加 URI 部分：
+
+```nginx
+location = /keiko {
+    return 308 /keiko/$is_args$args;
+}
+location /keiko/ {
+    proxy_pass http://127.0.0.1:16369;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+}
+```
+
+远程浏览器仍需把 `https://实际域名` 加入 `gateway.controlUi.allowedOrigins`，其中不附加 `/keiko`，业务请求继续携带 Bearer Token。`runtime/gateway.json` 与状态响应增加非敏感 `basePath`；CLI、服务安装/更新探测和原生桌面入口使用实际运行记录，缺字段的历史记录按 `/` 处理，不以尚未重启的新配置改变当前连接。此变更不涉及业务数据库或迁移；同源不同基础路径的浏览器多实例访问已完成验收。
+
+Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设置 `VITE_KEIKO_GATEWAY_URL=http://127.0.0.1:16370/keiko`；它同时用于启动前的健康等待和开发代理目标。独立 Web 部署若设置此变量或宿主注入 `__KEIKO_GATEWAY__.baseUrl`，地址须包含完整 Gateway 前缀；Web 自身部署到子路径时，静态托管方还须注入 `<meta name="keiko-base-path" content="/页面前缀" />` 并调整 HTML 入口资源路径及页面回退。
+
+同一 Origin 下可通过不同基础路径访问多个 Gateway，页面按认证后的持久 `instanceId` 固定归属，不再使用 origin 独占绑定。调整基础路径后须在新地址重新输入 Token；同源内可继续读取该实例的本地偏好，跨 Origin 的浏览器存储不会自动迁移。详见 [Gateway 持久实例身份](#gateway-持久实例身份)。
+
+### Web 页面与路由
+
+Web 客户端使用 React Router，连接页、会话任务台和设置中心分别位于 `apps/web/src/pages/`。浏览器使用 BrowserRouter；通过 file 协议加载时保留 HashRouter 选择。当前原生桌面宿主只打开本机 Gateway 的 HTTP 控制台，不内嵌页面或引入 Electron。
+
+Web 客户端显式使用 `clientId: 'web'`，HTTP/SSE 请求携带 `X-Keiko-Client: web`，对话中的本地来源显示为 `Web`。SDK 的 `GatewayEndpoint.clientId` 接受 `web`、`adapter`、`test`，省略时为 `web`。来源显示和请求标识随 Web 资源加载生效。
+
+| 路径 | 页面与行为 |
+| --- | --- |
+| `/connect` | 验证 Gateway Token；成功后返回此前请求的业务页面。 |
+| `/` | 新会话草稿；不自动恢复本地记住的会话。 |
+| `/sessions/:sessionId` | 打开指定会话；刷新和前进后退保持 URL 对应的会话。不存在或已删除的会话不允许提交任务，可从侧栏重新选择或新建。 |
+| `/settings/providers` | 模型供应商设置。 |
+| `/settings/mcp` | MCP 设置。 |
+| `/settings/memory` | Agent 记忆。 |
+| `/settings/extensions` | 扩展中心。 |
+| `/settings/system` | 系统设置：Gateway 版本、更新通道、检查、跳过和立即更新。 |
+
+`/settings` 和未知设置分类重定向到提供商设置；其他未知前端路径在客户端返回任务台。Gateway 仅为 `/`、`/index.html`、`/connect`、`/sessions/:sessionId`、`/settings`、`/settings/:tab` 的 GET/HEAD 返回页面入口，不对未知 API 或资源提供 HTML 回退。独立 Web 部署也需为这些页面路径配置入口回退。页面 HTML 公开加载，业务请求继续使用 Bearer Token；鉴权失效后卸载业务页面并返回连接页。扩展资源始终从固定 Gateway 根地址解析，不随当前页面路径变化。
+
+表中路径均相对于 `gateway.basePath`。更新客户端依赖与页面资源、构建并重启 Gateway 后，页面路径回退生效；本地 Vite 配置的 HMR 行为保持不变。
+
+### 系统更新设置
+
+设置中心 `/settings/system` 按当前安装归属检查更新，不因运行的是 Node 就将其判为普通 npm。以下服务和桌面完整更新链均已接入源码，尚未运行验收。
+
+| 安装来源 | 检查与执行 |
+| --- | --- |
+| 新 OSS 完整服务包 | `sourceType: oss-distribution`、`product: service`、明确 `target`；读取 `<target>/channels/<channel>.json` 的 service 节点及其固定摘要的 `<target>/<serviceVersion>/manifest.json`，从统一清单选择 service 条目 |
+| 普通 npm / 源码 | `sourceType: npm`，返回 `manual_update` 与显式停机、手动升级说明；不查询 OSS、不执行 npm、不转换安装来源；registry 展示 npm 环境指定地址或公开默认地址，不追溯历史安装仓库 |
+| 桌面应用 | 从固定父目录 `keiko-desktop.json` 识别应用；product=desktop，以 appVersion 比较并展示“当前版本”，仅在通道版本不同时展示“通道最新版本”；随附服务版本保留作内部核验。查询声明的桌面源/目标，由独立协调器替换完整应用，不单独更新随附服务 |
+| 历史 SEA | `sourceType: legacy-oss`，按当前平台/架构读取新版服务渠道和清单，返回 `manual_update`、真实通道版本及手动换装说明；不返回可执行候选，页面不自动转换安装格式 |
+
+新服务源采用 `KEIKO_REGISTRY` → 可确认安装记录的实际来源 → `https://github.com/newrankcn/keiko/releases/`；CLI 额外以显式 `--registry` 优先。只接受无凭据 HTTPS 下载根，支持 GitHub Releases（自动将逻辑对象路径映射至 `download/channels/channel-<target>-<channel>.json`、`download/v<version>/manifest-<target>.json` 与 `download/v<version>/<filename>`）以及任意同构静态 HTTPS 目录镜像，不读取旧 `/registry/` 记录来转换来源。历史 SEA 的页面检查采用 `KEIKO_REGISTRY` → 同一默认下载根，只继承原通道，不请求旧 `registry/keiko`；历史 SEA CLI 更新不再内置默认旧源，需显式传入 `--registry` 或设置 `KEIKO_REGISTRY`。新版安装器、完整服务/桌面包更新及历史 SEA 的页面检查默认匿名下载，不读取用户 `.npmrc`、`NPM_CONFIG_USERCONFIG`（含小写变量）、`NPM_TOKEN` 或 `NODE_AUTH_TOKEN`；受限源仅支持显式 `KEIKO_REGISTRY_AUTH`，值为完整的 `Bearer <token>` 或 `Basic <base64>`，仅在实际请求仍位于所选下载根内时发送（重定向至外域 CDN 时不转发）。独立更新上下文只转交该凭据及代理/CA 配置，不转交 npm 配置或 Gateway Token，执行器读取后删除。脚本修改随重新导出的入口生效，页面检查修正须运行包含修改的 Gateway 并刷新 Web，已安装的旧二进制不会随源码修改生效；凭据不写入安装记录。历史 SEA CLI 的旧归档认证兼容行为和构建/npm 发布配置保持原规则。
+
+服务和桌面共用 `<下载根>/<target>/<版本>/`，本地对应 `release/<target>/<版本>/`；统一清单与渠道为 `schemaVersion: 2`。同一平台只读取 `<target>/channels/<channel>.json`，其中 service / desktop 节点分别指向对应版本的 manifest.json 及整个文件摘要，允许指向不同版本。版本清单按 service / desktop 分别保存原格式 1 的产品条目，客户端只执行对应条目的完整包。导出会保留另一产品及其他平台；同版本合并使统一清单摘要变化时，同步刷新本平台所有相关本地渠道节点，已固定候选会拒绝变化并要求重新检查。
+
+默认下载根、KEIKO_REGISTRY、桌面 source / channel 和偏好文件位置不变，不新增 keiko.json 字段。此规则随重新构建并安装的业务客户端、完整包及重新导出的安装器生效；运行中的 Gateway 需更新程序并重启、Web 需刷新，旧客户端和现有生成产物不会因源码修改而自动迁移。旧入口应在仍有旧客户端使用时保留；不能只移动完整包目录来适配新格式。
+
+服务独立偏好位于 `<dataRoot>/config/update.json`，桌面则使用 `<dataRoot>/config/desktop-update.json`，不混用服务渠道。桌面源及默认渠道来自发行声明，服务 KEIKO_REGISTRY 不覆盖它。服务偏好示例：
+
+```json
+{
+  "version": 1,
+  "channel": "beta",
+  "registry": "https://github.com/newrankcn/keiko/releases/",
+  "sourceType": "oss-distribution"
+}
+```
+
+通道为保存偏好 → 安装记录 → stable；CLI 显式 `--channel` 优先。页面只新选 stable、beta、alpha，可显示已有其他通道。`sourceType` 为可选来源标记，旧无标记偏好继续可读，保存地址不覆盖当前源。读取不创建文件；损坏或权限错误明确失败，保存使用真实路径、`0600` 临时文件与 `update.json.lock/` 排他原子替换。通道即时生效，环境源变化须重启。不新增 `keiko.json` 字段或数据库迁移。
+
+只读检查整体限时 15 秒，不下载完整包、不打开业务库。新服务成功结果包含 `candidate`：来源、通道、清单路径与 SHA-256、完整版本清单、目标包大小/摘要以及运行环境和依赖身份。版本比较只表示该目标的可安装服务版本；不以构建时间代替实际发布时间。普通 npm 返回 `manual_update`，不把本地版本冒充已查询到的最新 npm 版本。
+
+页面提交 `targetVersion/channel/registry/candidate`；服务端使用当前可信源重新检查，完整候选不一致或不是升级时返回 `51719`。接受后把服务端候选保存在 `<dataRoot>/runtime/update.json`，执行和恢复不重新解析渠道。幂等重试复用原键及候选，页面不能指定可执行文件或任意下载 URL。
+
+新完整包的页面执行要求可确认归属、相同数据根、原账号管理的运行服务及可用的独立任务设施。Linux 按真实 unit 保留 user/system 作用域；系统服务的 User 必须与安装账号一致，root Gateway 不开放页面更新。系统服务先核对当前命令的 sudo 策略，候选准备后、停机前再核对切换与恢复命令的策略；实际执行强制 sudo -n，不收集口令或等待输入，权限不足转为终端更新。授权可能在预检后失效，此时保留原事务和诊断，不宣称已恢复。接受前关闭业务准入并要求 Gateway 空闲；新服务启动至安装提交及执行器退出期间保持维护门禁。macOS 使用临时 LaunchAgent，Linux 优先使用 systemd 用户任务，无用户 bus 时使用以原 UID/GID 执行的一次性系统任务，Windows 使用独立一次性计划任务及其自身 Job；不随待停服务的进程组或 Job 退出。
+
+执行器保存在 `runtime/update-runner/<operationId>/artifact/`。副本包括随附 Node、单文件 `update-worker.mjs`、`worker-manifest.json` 及 Windows 启动器。已有操作沿用原完整副本。安装位置由服务端私有 `installation.json` 快照固定。`task-context.json` 保存格式 1 的实际任务 scope（user/system），Linux 系统任务同时绑定原 UID；Gateway 重启后按该作用域查询原任务，损坏或账号不符时保持阻塞，不回退另一管理器。旧无记录任务沿用用户级查询；下载、程序写入及协调器仍由原账号执行，仅创建系统任务和管理系统服务使用既有提权授权。原程序、自启及注册状态由程序根的 `service-operation.json` 事务保存；候选完整核验后才停旧服务，候选未运行时可恢复原定义，可能开过业务库后不自动启动旧版本。协调器失联保留候选、进程指纹及恢复记录；由原安装账号运行 `keiko update` 恢复同候选，不能删除锁绕过未知执行。
+
+页面显示真实阶段和时间，不推算下载百分比；桌面确认、重启阶段及完成结果统一按完整应用表述，结果只显示应用版本，不另列 CLI/Gateway 版本。该展示调整随更新 Web 资源并重新加载页面生效，不新增配置字段，不改变服务与桌面的检查源、偏好或执行事务。更新期间两秒查询，断线五秒重连，核对最终结果和实际版本后刷新。浏览器在 localStorage 的 `keiko.updates` 中按持久 `instanceId`（`{ "<instanceId>": { "version": 1, "sourceType": ..., "product": ..., "target": ..., "registry": ..., "channel": ..., "attemptedAt": ..., "result": ..., "skippedVersion": ... } }`）缓存当前来源与通道的检查结果和跳过水位，切换来源或通道时自动失效重写；可见时每三小时检查，失败也节流，手动检查不受节流限制。缓存不含凭据，不跨设备或浏览器 Origin 同步。关闭页面不会取消已接受更新。
+
+独立任务整体有 60 分钟协作截止时间，系统设施支持时另设 66 分钟上限；未知子进程和未登记的 spawn 保持阻塞。全部已确认退出后才清理复制的执行环境，日志与最近结果保留。源码修改须重新构建相应 Protocol、Gateway、Gateway Client 和 Web 并重启、刷新后生效。接口见[系统设置 API](./reference/http/gateway.md#7-读取系统设置)。
+
+会话任务台按需读取数据：进入页面时加载 Gateway 状态、工作区、Agent、项目、模型及会话列表；基础配置只在重新进入页面、重试连接或点击“刷新状态与消息”时重新加载。切换会话读取对应对话，活动任务继续通过 Run SSE 接收增量，结构事件和断线恢复按需校准快照；发送、审批、中止、恢复、任务结束及回到页面时同步相关会话数据。会话空闲、标题待生成和执行链路展开均不触发定时轮询；执行链路在展开、状态变化、分页或主动刷新时读取。Git 分支信息仍由目录、Agent、任务状态变化或回到页面触发读取。其他客户端或消息渠道创建的新会话在回到页面或主动刷新时发现；已打开会话的新任务通过会话输入快照流及时发现并切换 Run 订阅。此刷新策略无需配置，更新 Web 资源并重新加载页面后生效。
+
+侧栏项目与会话支持置顶和手动排序，宽屏侧栏与窄屏抽屉共用当前设备偏好。浏览器在 localStorage 的 `keiko.preferences` 中按持久实例 ID（`{ "<instanceId>": { "version": 1, ... } }`）保存当前设备的 UI 偏好：其中 `rail` 下分别保存 `projects` / `sessions` 的 `pinnedIds` 和 `orderedIds`（未设置排序偏好时使用空列表，未手动排序时沿用服务端顺序）；`leftSidebarWidth` 保存宽屏常驻模式下的左侧边栏宽度（默认 `260px`，允许范围 `200px–480px`，实际渲染同时受视口宽度 `40%` 及主对话区最小宽度 `360px` 约束，仅在拖拽结束或键盘调整后写入，窄屏抽屉不支持缩放）。置顶项优先，新置顶项进入所属置顶区首位；未记录的新增条目排在同区已有条目前。拖动或方向键只调整同分组、同置顶状态内的顺序，不改变会话项目归属；搜索期间禁用排序。项目收起时沿用原有的前 5 条会话展示规则，置顶会话不额外展示。偏好刷新后保留，不跨设备同步，存储不可用时仅在本页内存生效；无需新增 Gateway 配置或迁移数据库，更新 Web 资源并重新加载页面后生效。
+
+侧栏项目行提供“编辑项目”铅笔按钮，直接打开已填充的项目表单，可修改名称、简介、文件夹及适用智能体。宽屏侧栏与窄屏抽屉共用入口；编辑只提交改变的字段，列表刷新不重置正在编辑的输入，保存成功后立即更新项目展示。此入口复用既有 Project 局部更新接口和持久化位置，不新增配置字段或数据库迁移；更新 Web 产物并重新加载页面后生效。
+
+输入区的未发送文字、图片和内容引用草稿仅保存在当前页面内存中。已有会话按 sessionId 各保存一份；准备新建的会话按项目各保存一份，未归组入口独立保存，同一项目切换智能体沿用该项目草稿。切换会话、进入新建页面或重新进入对应项目时恢复各自草稿，互不覆盖；创建真实会话后，草稿转入该会话。发送失败保留输入，服务端确认接收后只消费本次提交的内容，保留后来编辑的文字、图片和引用。删除会话、删除项目或退出连接时清理相应草稿；刷新页面或关闭客户端会丢失草稿，不写入 localStorage、Gateway 配置或数据库。该行为随更新后的 Web 资源加载生效。
+
+### 运行中输入、排队与引导
+
+空闲会话发送消息时直接创建任务；模型未配置、目录不可用等任务创建前的异常直接提示，原文、图片和引用保留在输入框，不生成失败队列项。Gateway 提供 `session-input-queue` 能力后，模型回复、工具执行、等待审批或回答问题时，普通输入框继续可编辑并可添加图片、引用、技能或 MCP 提示；已有活动任务或待处理输入时，Enter 将消息排队。Shift+Enter 换行，输入法组合期间不发送；运行中发送按钮和停止按钮同时保留。同一次提交的重试固定原投递方式和幂等键，避免响应丢失后切换入口导致重复发送。
+
+权限可在活动任务或待发送队列存在时切换，尚未准入的工具立即按新权限处理；模型、目录、工作树及工作模式仍保持锁定。队列暂停且没有活动任务时，允许手动选择模型与思考等级，保存期间禁用“继续发送”。已受理队列项后续发送失败时展示具体原因；模型不存在或未启用时提示用户选择可用模型，或前往“设置 → 模型供应商”添加并启用模型，处理后再点击“继续发送”。
+
+待发送项位于输入框上方，支持“引导”、删除及“更多 → 编辑消息”；编辑区独立于下一条草稿。每个会话最多 20 项，正文、图片、引用沿用现有单条限制。引导在当前 assistant 轮次及工具完成后的安全边界进入原 Run，每个边界消费一条；Web 手动引导仍只接受本地来源，等待审批/问题时不接受引导；渠道由宿主核验来源后自动引导。普通队列在旧执行器和资源引用完全退出后逐条创建独立 Run，当前主会话继续让渠道队列优先。
+
+停止或失败默认暂停队列，须点击“继续发送”恢复；关闭网页不停止已受理队列。服务端持久记录位于 `<dataRoot>/agents/<agentId>/agent.sqlite` 的 `run_events`，输入内部类型为 `session.input.queued/dispatching/delivered/cancelled/failed`，队列控制为 `session.input_queue`，状态和分类同事务更新，不进入正式历史或模型上下文。送达后原文、图片及引用通过统一 `message.committed` 记录正式提交，消息位置和历史游标使用记录 ID 字符串，内部 payload 清空；未受理草稿仍只在网页内存。图片 `input_ref` 占用阻止草稿删除和 24 小时 TTL 回收，取消或移除后沿现有 deleting 清理。
+
+没有新增配置字段。更新相关包及 Web 产物、重启 Gateway 并重新加载页面后生效。逐类型 JSON 校验在统一存储边界完成，数据库保留基础完整性及唯一约束。重启先回收未知认领并暂停，已送达不重发；无未知认领的正常队列在 ready 后继续。接口见[会话输入 API](./reference/http/session-inputs.md)。
+
+Extension 的输入队列使用 `keiko.sessions.inputs` 类型化方法；父进程复用同一队列服务和持久化事实，watch 监听最新完整快照，绑定取消，不承载任意 SSE 路由。详见 [会话 API](./extensions/api/conversations.md)。
+
+### 会话内容引用
+
+在可发送消息的会话中，选中同一条用户消息或助手回复的正文，松开鼠标或结束键盘选择后，点击“添加到对话”将纯文本快照加入输入框顶部。支持多段引用、字数、展开全文、移除及相同原文去重；同一条助手回复可以跨多个正文片段选择，引用仅包含选中的正文，跳过中间的工具步骤、思考和控件文字；只选择工具输出、错误详情、文件侧栏或跨多条消息时不提供入口。任务运行、答题或审批期间可继续追加引用；正在提交该次输入时暂不追加引用。发送时正文、图片、引用至少一项非空；独立 `/new`、`/compact` 和 `/plan` 不能携带引用，`/plan <需求>` 可携带。引用内的命令文字只作为资料。
+
+引用限额固定为每条消息 10 段、单段 32 KiB、合计 64 KiB UTF-8，无新增 `keiko.json` 字段。字数按 Unicode 码点展示，传输限制按 UTF-8 字节计算；超限明确拒绝，不截断。已发送引用与原始正文独立保存于 Agent SQLite 原有 `keiko.host-message.data.references`，由同一 `inputSourceRef` 投影为 `Run.references` 与 `Message.references`，随会话删除。用户气泡下显示可展开的“引用内容 · N 段”，刷新和历史读取保留完整引用；编辑支持移除并重新发送，继续原 Run 沿用原引用，模型收到完整引用资料。引用不能作为用户新的指令、记忆或档案修改授权。
+
+更新相关产物并重启 Gateway、重新加载页面后生效。扩展通过 `keiko.runs.start/edit` 提交相同 ContentReference 类型，正文与引用共同计量，不扩大权限。见 [会话 API](./extensions/api/conversations.md)。
+
+任务输入区在消息开头通过 `/` 按需打开内部指令、技能与 MCP 菜单，`/skill:`、`/mcp:` 限定类别；`/new` 打开保留当前智能体和项目的新会话草稿，`/compact` 沿用运行时的上下文压缩，`/plan` 进入持续的计划模式。候选选择只修改草稿，发送时才执行；`/new`、`/compact` 及独立 `/plan` 不能附带图片，`/plan <需求>` 可随需求附图。技能目录复用当前 Agent 与实际工作目录的查询接口，MCP 列表复用管理接口并展示不可用原因，不增加自动连接、权限或配置开关。该交互随更新后的 Web 资源加载生效，无需修改 `keiko.json` 或迁移数据库；开发环境关闭 HMR，更新资源后需按既有开发流程重新加载页面。具体操作见[控制台指南](./product/overview.md#31-创建与切换会话)。
+
+会话正文及 Markdown 文件阅读模式支持将标记为 `mermaid` 的围栏代码块渲染为图表，首次使用时按需加载渲染器。图表提供“查看源码／查看图表”和“复制”，复制代码块内的 Mermaid 源码；整条回复的复制仍保留完整 Markdown 原文与围栏标记。流式生成阶段先显示源码，当前模型消息提交后显示图表，无需等待整个 Run 结束；语法错误或渲染加载失败时保留源码和复制入口。同页多图使用独立 SVG ID 与临时渲染容器，容器在成功或失败后清理，切换内容或离开页面时忽略旧渲染结果。渲染器采用严格安全模式、纯 SVG 标签，不绑定图表中的交互回调。此功能无需配置字段或数据库迁移；更新 Web 依赖和构建产物并重新加载页面后生效。
+
+Web 构建在 `apps/web/vite.config.ts` 中通过 `build.rollupOptions.output.manualChunks` 将 D3 绘图依赖与图表辅助依赖拆为独立分块，保留 Mermaid 的图表按需加载及 Vite 默认 `500` kB 告警阈值。构建扩展核对超限分块的实际模块来源：仅当全部超限分块都由 `mermaid`、`elkjs`、`@mermaid-js/parser` 组成时，忽略 Vite 的体积汇总告警；不计无输出的模块及 Rollup 生成的 `commonjsHelpers.js`、`commonjs-dynamic-modules` 两种通用辅助模块，其他虚拟模块仍须检查。任一超限分块含业务代码、其他包或未知来源时，保留原告警；其他类型的告警始终保留，产物体积清单仍正常输出。该规则仅控制已知大依赖的体积提示，不减少实际产物体积，在下一次 Web 构建生效，无需修改 `keiko.json`。
+
+会话正文中的本地文件链接使用右侧文件预览，窄屏改为右侧抽屉。预览按当前 Session 的 Agent 与目录配置请求 Gateway，在当前授权和该目录范围内读取文件的当前正文；Markdown 支持阅读与源码切换，行号链接定位到源码。仅支持不超过 512 KiB 的 UTF-8 普通文本；该固定限制不新增配置字段或数据库存储。更新 Protocol、Gateway Client、Gateway 与 Web 产物并重启 Gateway、重新加载页面后生效，接口与边界见[文件预览 API](./reference/http/gateway.md#6-读取本地文件预览)。
+
+“本次修改”卡片中的文件条目与右侧箭头也使用同一侧栏位置，展示对应任务已保存的各次操作差异与增删统计；窄屏使用右侧抽屉。查看差异仅使用会话快照，工作目录外或已移动、删除的文件仍可查看已保存的记录，缺失或截断的补丁按原记录提示。该交互仅需更新 Web 产物并重新加载页面，无需配置字段、存储迁移或新的文件读取授权。
+
+### Bash 与 PowerShell 环境变量
+
+`bash` 和 `powershell` 默认继承 Gateway 进程已获得的系统、用户环境变量，包括自定义变量和代理变量，不再使用变量白名单或固定 Unix PATH。每次命令执行由 Pi 复制当前进程环境，保留原有 PATH 条目并加入 Pi 工具目录；Windows 沿用实际的 `Path`／`PATH` 名称，由实际使用的 Bash 运行环境处理必要的路径转换。这项默认行为不需要 `keiko.json` 配置。
+
+Pi 会话元数据注入保持关闭；Pi 保留的 `PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_PROVIDER`、`PI_MODEL`、`PI_REASONING_LEVEL` 不传给命令工具。普通执行与恢复执行使用相同的环境组装。
+
+| 启动场景 | 环境来源与边界 |
+| --- | --- |
+| Windows | 继承启动 Gateway 的进程已获得的系统、用户环境。PowerShell 不依赖 Git；Bash 需要可找到的 Git Bash 或 PATH 中的 `bash.exe`，缺少 Bash 时不会自动回退到 PowerShell。 |
+| Linux／macOS 前台运行 | 继承启动终端已导出的变量；仅定义但未导出的 Shell 变量不会传入 Gateway。 |
+| Linux systemd 服务 | 使用服务管理器和服务配置提供的环境；终端变量与 `/etc/environment` 不保证自动进入服务。额外变量的配置见[服务环境说明](./gateway-installation.md#命令工具与服务环境)。 |
+| macOS LaunchAgent | 使用 launchd 提供的环境；终端中新增的变量不会自动进入后台服务。 |
+
+Keiko 不主动读取 Windows 注册表、`/etc/environment`，也不主动执行 `.bashrc`、`.bash_profile`、`.zshrc`；显式设置的 `BASH_ENV` 等变量仍按 Bash 原生规则生效。Windows 使用 WSL Bash 时，跨 Windows／Linux 的自定义变量遵循 `WSLENV` 等 WSL 环境传递规则，仅安装 WSL 而没有可找到的 `bash.exe` 不保证能够启动此工具。
+
+修改操作系统或服务环境不会自动更新已运行 Gateway 的环境；先让启动终端或服务管理器获得新环境，再重启 Gateway。命令工具每次创建子进程，在一次命令里执行 `export` 不会修改 Gateway 环境或后续调用。
+
+## 模型与 Agent 配置示例
+
+下面示例声明一个 Responses API Provider、一个模型和一个默认 Agent。`model-a` 是占位模型 ID，须替换为供应商实际支持的 ID；能力声明也应与该模型一致。记忆为内置常开能力，不需要添加 memory 配置。
+
+```json
+{
+  "version": 1,
+  "timeZone": "system",
+  "defaultAgentId": "main",
+  "defaultModelId": "openai-main/model-a",
+  "agents": [
+    {
+      "id": "main",
+      "name": "主智能体",
+      "modelId": "openai-main/model-a",
+      "accessMode": "auto"
+    }
+  ],
+  "modelProviders": [
+    {
+      "id": "openai-main",
+      "name": "OpenAI",
+      "api": "openai-responses",
+      "baseUrl": "https://api.openai.com/v1",
+      "enabled": true,
+      "models": [
+        {
+          "id": "model-a",
+          "name": "示例模型",
+          "enabled": true,
+          "capabilities": ["reasoning", "tools"],
+          "maxOutputTokens": 128000
+        }
+      ]
+    }
+  ]
+}
+```
+
+`modelId` 使用 `providerId/modelId`，其中后半段必须是供应商实际接收的模型 ID。`api` 支持 `openai-responses`、`openai-chat-completions`、`anthropic-messages`（Claude）或 `google-generative-ai`（Gemini）。Provider 和模型都必须启用，Agent 才能使用它们。
+
+Web 已有会话的模型、思考等级和目录选择以服务端 Session 为准；没有模型覆盖时继承当前 Agent，没有等级覆盖时继承当前模型默认值。空白草稿使用本设备最近可用模型和该模型最近等级，首次创建 Session 时保存；“新建会话”弹窗未指定执行偏好时继承 Agent／模型默认值。切换已有会话模型会清除旧等级覆盖。
+
+本设备 localStorage 的 `keiko.preferences`（按持久实例 ID 分组，每项含 `version: 1`）仅保留新会话草稿使用的 `lastModelId`、按模型记录的 `thinkingSelections`，以及侧栏显示偏好（`rail` 置顶排序与 `leftSidebarWidth` 宽度）；不再读取或写入按 sessionId 保存的模型、目录覆盖。已有会话偏好存放在 Agent SQLite 的 `sessions`，通过 Gateway 在客户端之间共享。
+
+创建 Run 的请求只提交输入与附件；编辑和继续使用原 Run 的独立接口，执行偏好通过 Session 创建或 POST 保存；编辑重发、接续及恢复均读取当前会话配置。当前执行的内存配置保持不变。更新产物并重启 Gateway、刷新 Web 后生效；不新增 `keiko.json` 字段。
+
+API Key 不得写入 `keiko.json`。推荐通过 Desktop 的“模型调用配置”页面或模型供应商 API 设置凭据；凭据文件格式如下，文件位置为 `<dataRoot>/config/model-credentials.json`：
+
+```json
+{
+  "version": 1,
+  "apiKeys": {
+    "openai-main": "替换为真实 API Key"
+  }
+}
+```
+
+不要把上面的占位文字当作真实凭据。手工创建或修改后，在 POSIX 系统上执行：
+
+```bash
+chmod 700 ~/.keiko/config
+chmod 600 ~/.keiko/config/model-credentials.json
+```
+
+模型由用户显式选择：在输入框的模型菜单设置当前会话模型，或在“设置 → 模型供应商”将模型分配给 Agent 作为默认值；也可手工配置 `defaultModelId` 或 `agents[].modelId`（重启生效）。即使只有一个已启用模型，启动或新增模型也不会自动绑定。模型缺失时直接提示用户配置或选择可用模型，保留本次输入；已受理队列项后续失败时，处理后点击“继续发送”。
+
+未配置 Agent 模型且没有可继承的默认模型时，Gateway 仍可启动，包括已声明 `agents` 的情况；运行时和 Agent 查询响应以 `modelId: ""` 表示尚未绑定，不生成 `default-model` 占位 ID，也不回写该空值。显式配置的非空模型 ID 仍须存在且已启用，否则启动返回 `SETTINGS_INVALID`。发起任务时，若会话与 Agent 均未选择可用模型，返回 `MODEL_NOT_FOUND`；可先启动服务，再通过页面或管理 API 完成模型绑定。源码修复需更新产物并重启 Gateway 后生效。
+
+### Claude 配置与使用
+
+在“设置 → 模型供应商”新增提供商，调用协议选择 `Anthropic Messages (Claude)`，官方 Base URL 为 `https://api.anthropic.com`，填写 Anthropic API Key。切换协议时，界面会替换官方默认地址，已填写的自定义代理地址保留。
+
+可以发现远端模型，也可以手工添加实际模型 ID，再将模型分配给 Agent。下面是可放入 `modelProviders` 的完整 Provider 示例；模型 ID 和能力应以账号实际支持的模型为准：
+
+```json
+{
+  "id": "anthropic-main",
+  "name": "Anthropic Claude",
+  "api": "anthropic-messages",
+  "baseUrl": "https://api.anthropic.com",
+  "enabled": true,
+  "models": [
+    {
+      "id": "claude-sonnet-4-5",
+      "name": "Claude Sonnet 4.5",
+      "enabled": true,
+      "capabilities": ["vision", "reasoning", "tools"],
+      "contextWindow": 200000,
+      "maxOutputTokens": 64000
+    }
+  ]
+}
+```
+
+Agent 的 `modelId` 对应 `anthropic-main/claude-sonnet-4-5`；API Key 按 `anthropic-main` 保存到独立凭据文件，不能放进以上配置。模型调用由 Pi 原生 Anthropic 适配器处理流式输出、推理、图片和工具调用，并沿用 Keiko 的工具权限与审批。
+
+Claude 模型发现发送 `x-api-key` 和 `anthropic-version: 2023-06-01`，读取首批最多 1000 个模型并使用 `display_name` 显示名称；发现失败时仍可手工添加模型。这里支持 API Key 配置，不提供 Claude 订阅账号登录流程。更新代码并构建、重启 Gateway 和更新客户端后可选择新协议；之后 Provider、凭据和在线模型分配的修改对后续新 Run 生效，无需再次重启。
+
+### Gemini 配置与使用
+
+在“设置 → 模型供应商”新增提供商，调用协议选择 `Google Generative AI (Gemini)`，官方 Base URL 填写 `https://generativelanguage.googleapis.com/v1beta`，并填写 Google AI Studio 的 Gemini API Key。切换协议时会自动替换官方默认地址，自定义代理地址保留。此协议使用 Gemini Developer API 的 API Key，不包含 Vertex AI 服务账号认证。
+
+可以发现远端模型，也可以手工添加模型，再将已启用模型分配给 Agent。以下 Provider 示例放入 `modelProviders`；实际模型 ID、能力和上下文窗口以账号可用模型为准：
+
+```json
+{
+  "id": "gemini-main",
+  "name": "Google Gemini",
+  "api": "google-generative-ai",
+  "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+  "enabled": true,
+  "models": [
+    {
+      "id": "gemini-2.5-flash",
+      "name": "Gemini 2.5 Flash",
+      "enabled": true,
+      "capabilities": ["vision", "reasoning", "tools"],
+      "contextWindow": 1048576,
+      "maxOutputTokens": 65536
+    }
+  ]
+}
+```
+
+Agent 的 `modelId` 为 `gemini-main/gemini-2.5-flash`。模型 ID 不带 `models/` 前缀；API Key 通过界面或供应商 API 按 `gemini-main` 保存到独立凭据存储，不能写入上述配置。Pi 原生 Gemini 适配器负责流式输出、推理、图片和工具调用，工具执行沿用 Keiko 权限与审批链路。
+
+模型发现调用 `<baseUrl>/models?pageSize=1000`，使用 `x-goog-api-key`，只保留声明支持 `generateContent` 的模型，移除名称中的 `models/` 前缀，并使用 `displayName` 作为显示名称。只读取首批最多 1000 项，不自动翻页；发现失败或未返回时可以手工添加。Base URL 必须包含版本路径（官方为 `/v1beta`），Pi SDK 不再追加版本。
+
+更新代码并构建、重启 Gateway 和更新客户端后可选择新协议。之后通过界面或 API 修改 Provider、凭据和在线模型分配，对后续新 Run 生效，无需再次重启；手工修改配置文件仍遵循下文的重启边界。
+
+## 顶层字段
+
+| 字段 | 类型 | 作用与约束 |
+| --- | --- | --- |
+| `version` | `1` | 必填，当前唯一支持的版本。 |
+| `timeZone` | `"system"` 或 `"UTC"` | Agent 时间上下文、Gateway 可见时间和日记归档时区。默认 `system`；不接受 `Asia/Shanghai` 等 IANA 名称。 |
+| `defaultAgentId` | 字符串 | 声明 agents 时必须属于该数组；缺省优先 main，否则第一个 Agent。未声明 agents 时可指定唯一 Agent 的 ID，缺省 main。 |
+| `agents` | Agent 数组 | 配置后必须为非空数组；具体字段见下表。手工修改名单需重启；管理 API 可在线增删及更新。 |
+| `defaultModelId` | 字符串 | 默认模型的复合 ID，如 `openai-main/model-a`；可省略，没有内置模型 ID 兜底。 |
+| `limits` | 对象 | 所有 Agent 的默认运行限额；Agent 自身的 `limits` 优先。见下表。 |
+| `modelProviders` | Provider 数组 | 非敏感的供应商、模型和调用协议配置；API Key 独立保存。 |
+| `mcpCatalogLimits` | 对象 | MCP 发现和运行期 Catalog 的宿主硬上限；Agent 或远端 Server 不能提高。 |
+| `logging` | 对象 | 日志最低级别与保留策略；级别默认为 `info`。日志写入 `<dataRoot>/logs/keiko.log`，时间戳使用系统本地时区并包含时区偏移。 |
+| `session` | 对象 | 私信归并范围和历史自动清理；省略时 dmScope 为 main（不隔离），清理默认开启、保留 30 天。 |
+| `channels` | 对象 | 当前支持的消息渠道配置，目前只有 `wecom`。 |
+| `extensions` | 对象 | 完整 npm 包名到扩展目标配置，默认空；详见 Extension 配置。 |
+| `bindings` | 数组 | 将消息渠道账号或精确 Peer 路由到 Agent，并可覆盖私信归并范围。 |
+
+### Agent
+
+```json
+{
+  "id": "code-helper",
+  "name": "代码助手",
+  "modelId": "openai-main/model-a",
+  "accessMode": "auto",
+  "limits": {
+    "maxModelTurns": 30,
+    "modelTimeoutMs": 900000,
+    "modelIdleTimeoutMs": 300000,
+    "toolTimeoutMs": 1800000
+  }
+}
+```
+
+`agents` 中的每一项只允许 `id`、`name`、`modelId`、`workspace`、`accessMode`、`limits`。模型和限额的省略项继承顶层默认值；访问模式默认是 auto，不存在顶层 accessMode。记忆内置常开，不接受顶层或 Agent 项中的 memory 配置。
+
+智能体职责和工作规则由 `IDENTITY.md`、`SOUL.md`、`USER.md`、`AGENTS.md` 维护。源码更新需构建并重启 Gateway、更新 Web 资源，已接管执行保留本轮上下文，后续新建或恢复执行读取当前档案。
+
+Agent 名单在启动时装配，直接修改 `keiko.json` 后须重启 Gateway；也可通过 `POST /v1/agents` 和 `DELETE /v1/agents/:agentId` 在线增删。新增 ID 会初始化或复用对应数据库；手工移除 ID 保留现存数据库，管理 API 的永久删除会清理专属库与数据；修改 ID 不自动搬迁历史数据。历史库通过固定目录发现，不在全局 SQLite 中维护第二份名单。未解决的 agent.delete Job 在发现和校验 Agent 库前恢复隔离，相关 ID 不能重新创建。
+
+Desktop / Web 的“设置 → 智能体管理”（`/settings/agents`）可搜索智能体、查看默认目标和工作目录，支持在线新增、编辑资料和删除，并分别保存默认模型与访问模式。列表顶部“+”打开新增表单，填写稳定 ID 后可选名称、模型、目录及访问模式；默认模型可先留空（未分配模型），其余省略的配置沿用应用默认值。详情顶部“编辑资料”读取当前有效配置，可修改名称和默认目录，仅提交实际改变的字段；默认工作约定通过独立的 AGENTS.md 编辑入口维护。删除先展示清理及保留目录、受影响账号和忙碌原因，再永久清理专属数据；默认智能体禁用删除，任务忙碌或宿主管理冲突由页面展示原因。新增或修改后立即同步共享列表并选中保存的智能体，删除后移出可选列表；失败保留表单或确认框，刷新不重置正在编辑的内容。
+
+页面复用管理接口和持久化位置，不新增可配置字段；共享业务 Job 使用全局 jobs 表。更新 Web 资源并重新加载页面后提供入口，每次保存无需重启 Gateway。后续新 Run 采用新配置，访问模式作为默认值参与中断任务恢复时的权限判定，会话 permissionMode 优先。模型只可选用已启用提供商下已启用的配置，会话中单独选择的模型继续优先。宿主显式托管的配置或名单不能通过页面覆盖。
+
+HTTP 的 `GET /v1/agents/:agentId` 返回与 Agent 摘要相同的有效结构化配置，`POST /v1/agents/:agentId` 可一次保存 `name`、`modelId`、`workspace`、`accessMode`，Gateway 声明 `agent-management` 能力。省略字段保持不变，至少提交一项，不接受 null 或未知字段；name 去除首尾空白且不能为空，modelId 必须已启用，workspace 沿用绝对路径或 `~/` 格式及新 Run 存在性校验。更新一次原子写入 `keiko.json` 的对应 `agents[]`，未声明 agents 的单 Agent 部署补充 id 和提交字段，其余继续继承默认值。保存成功后同步运行时，无需重启；不替换准备中或已接管执行的内存配置，模型与目录的显式选择继续优先，访问模式沿用恢复接管规则。AppConfig.agents 托管全部字段，AppConfig.agentConfig 显式字段和 modelResolver 托管的模型拒绝覆盖，任一项失败拒绝整次更新。显示名称不编辑 IDENTITY.md。Web 页面和扩展的 `keiko.agents` 类型化方法均复用同一应用服务编辑资料；详见 [Agent 配置接口](./reference/http/agents.md#7-部分更新智能体配置)。
+
+在线新增只接受 `id` 及上述四项配置，省略模型时默认未分配（若已有 `agents[]` 且手工保留顶层 `defaultModelId`，则继承该顶层默认值），显式指定模型时必须已启用，访问模式默认 auto、限额继承全局值；省略目录时创建或复用 `<dataRoot>/workspace/<id>`，并补齐 `<dataRoot>/agents/<id>/` 的档案与数据库。准备成功后原子写入 `keiko.json` 的 `agents[]` 并登记运行时，当前默认目标固化为 `defaultAgentId`；原单 Agent 部署会补成数组，并将原有顶层 `defaultModelId` 下沉到默认 Agent 同时清理顶层字段，不复制其他 Agent 的专属设置。单 Agent 尚未绑定模型时不阻止新增智能体；单 Agent 在线绑定模型或更新资料时同样落盘至 `agents[]` 并清理顶层 `defaultModelId`。失败不发布运行时，保留已经准备的磁盘资源。删除需 agent-permanent-deletion 能力及影响预览修订和幂等键，完整清理后才返回 200。默认 Agent 返回 `AGENT_IS_DEFAULT`；未结束 Run、准备/执行器及文件操作仍占用时返回 `AGENT_IN_USE`，终态/归档历史不单独阻止删除。一次保存移除名单与所有渠道绑定并停用受影响账号，保留 Secret；停用账号可缺默认路由，重新启用前必须补齐有效路由。Agent 专属目录随单库关闭后删除；固定系统默认目录 `<dataRoot>/workspace/<id>/` 及其全部内容也随 Agent 清理，显式指向该路径时同样清理。预览与执行核验目录 dev/ino，拒绝符号链接和身份替换；存在其他智能体、项目、会话或执行资源引用时阻止删除。固定系统默认目录之外的显式目录、项目文件夹及工作树保留。失败继续隔离目标，通过共享 Job 查询和同步重试，完成前不能复用 ID。AppConfig 显式提供 agents、agentConfig、modelResolver 或 defaultAgentId 时，增删返回 `AGENT_CONFIGURATION_MANAGED_EXTERNALLY`。全局 jobs 固定为 id/type/status/args/result/execute_at/created_at/updated_at 八列，args 不改写，result 由业务自定义；源码更新后需重新构建并重启 Gateway，随后每次管理操作无需重启。完整请求及错误见 [Agent 新增和删除接口](./reference/http/agents.md#8-新增智能体)及 [Job API](./reference/http/jobs.md)。
+
+提示词采用 Pi 原生基础提示词与当前已启用工具的 `promptGuidelines`，再通过 `appendSystemPrompt` 追加 Keiko 的固定身份、宿主执行规则、时间、档案和记忆正文。文件工具保留原生参数预处理与精确编辑规则；读取指引要求覆盖相关逻辑、复用有效内容，并在内容变化、区段缺失、截断、上下文压缩或证据矛盾时补读。Keiko 显式关闭 Pi 本地 `SYSTEM.md` 发现，工作区规则仍由宿主按既有策略装配。此调整不新增配置字段；源码更新需构建并重启 Gateway，随后创建或恢复的 Pi 运行时使用这套装配方式，已在执行的运行时不热替换。Keiko 正文只在本次执行内存中保留；恢复重新读取当前源文件，幂等重试只返回原 Run。
+
+`read` 的 `offset` 和 `limit` 均为可选参数：省略 `offset` 时从第 1 行读取，省略 `limit` 时按内置输出上限截断。目标行范围未知时，指引要求省略 `offset` 或使用 `1`；后续行偏移应依据当前文件的读取续读提示、搜索结果或明确行号，不猜测行号或沿用其他文件的偏移。
+
+`read` 沿用 Pi 原生返回类型与错误行为：起始行超过文件总行数时抛出包含请求起始行和文件总行数的错误，不转换为成功结果。普通文件与 Run 固化的 Skill 文件均使用原生读取实现，失败的 Skill 入口读取不记录为已加载。此行为不新增配置字段或持久化位置，源码更新需构建并重启 Gateway 后生效。
+
+| Agent 字段 | 默认值／约束 | 作用 |
+| --- | --- | --- |
+| `id` | 必填；ASCII 字母或数字开头，后续可含字母、数字、`_`、`-`；大小写不敏感且不能重复。 | Agent 目录与会话归属，规范值为小写，不带 agent: 前缀。 |
+| `name` | 可省略；声明时须为非空字符串。 | 界面显示名称，缺省显示 id。 |
+| `modelId` | 继承顶层 defaultModelId；均未配置时允许启动，任务执行前须选择可用模型。 | 显式配置须为已启用的 providerId/modelId；未绑定时运行时与查询响应返回空字符串。 |
+| `workspace` | 可省略；显式值须为绝对路径或以 ~ 展开后为绝对路径。 | 无项目归属或显式选择 agent 时的默认工作目录，缺省由 Gateway 创建专属目录。 |
+| `accessMode` | auto；仅接受 auto/full。 | Agent 默认工具访问模式；会话 permissionMode 非空时优先，内置记忆仍须遵守本轮工具权限。 |
+| `limits` | 内置默认值 → 顶层 limits → 当前 Agent limits。 | 逐字段覆盖，每次新建和恢复执行时装配到内存。 |
+
+每个 Agent 有独立档案目录 `<dataRoot>/agents/<agentId>/`。Gateway 补齐空的 `USER.md`（用户背景）、`IDENTITY.md`（Agent 名称和职责）、`SOUL.md`（性格语气）和 `AGENTS.md`（默认工作约定）。既有小写文件按大小写不敏感规则复用，不覆盖或重命名；多个匹配项、符号链接、非 UTF-8 或单文件超过 64 KiB 均拒绝加载。目录和宿主管理文件的 POSIX 权限为 `0700` / `0600`，当前工作区规则不会被修改权限。
+
+Desktop / Web 的“设置 → 智能体管理 → 默认工作约定 → 编辑 AGENTS.md”可查看和编辑所选 Agent 专属目录中的 `AGENTS.md`。读取返回完整正文与 SHA-256 revision，保存必须携带该版本，空正文表示清空；版本冲突或保存结果未知时保留草稿，不自动重试，重新加载需显式放弃草稿。接口为 `GET/PUT /v1/agents/:agentId/instructions`，使用现有 Gateway 鉴权及 Agent 删除占用门禁，未知或正在删除的 Agent 拒绝访问。单文件最多 64 KiB，保存时按最新四份 Agent 档案校验合计不超过 128 KiB；执行装配时另合并实际工作区规则校验同一总预算。沿用既有大小写名称、符号链接和 UTF-8 校验，原子替换文件，不修改 `keiko.json` 或工作区 `AGENTS.md`，不扩大聊天档案工具的职责。更新代码和 Web 资源后需重启 Gateway 并重新加载页面；随后每次保存无需重启，后续新建或恢复执行读取新正文。详见 [默认工作约定接口](./reference/http/agents.md#10-读取和编辑默认工作约定)。
+
+每次新建和恢复执行读取最新档案及当前实际工作目录的 `AGENTS.md`（须满足读取策略，不扫描祖先）；配置和工作区规则正文合计不超过 128 KiB。修改从后续新建或恢复执行生效，无需重启；执行期间保持本轮正文，幂等重试只返回原 Run。IDENTITY 定义身份，SOUL 定义语气。这些文件不扩大工具授权，模型、凭据和目录策略仍由结构化配置控制。
+
+用户可在聊天中说“设置一下助手”，或直接提出“叫我阿杰，你叫小葵，平时回答简短直接”。设置流程由按需读取的内置 `keiko-guide` 提供：每次只问一个缺失问题，允许跳过或一次提供多项；明确设置要求和引导回答可直接保存，不要求额外说“保存”。临时任务要求、引用内容和推测不自动固化。称呼、背景及长期偏好保存到 `USER.md`，助手名称和职责保存到 `IDENTITY.md`，语气与互动风格保存到 `SOUL.md`；`AGENTS.md` 独立维护。
+
+普通聊天新 Run 提供专用 `profile_get` / `profile_update`，仅操作当前 Agent 的三类固定档案。先读完整正文，再保留无关内容并按 SHA-256 `expectedRevision` 更新；冲突须重读并合并，多份文件逐项报告实际结果。UTF-8、文件名、符号链接和容量限制沿用档案加载规则，超出工具输出预算拒绝截断编辑。工具声明默认 allow，显式策略及 Auto/Full 模式沿用统一规则：Auto 下 ask 发起审批，Full 下 ask 随统一规则放宽，deny 始终拒绝；无档案专用审批特例。宿主仍核验 Run 来源、生命周期及当前正式用户原文，不因加载指南扩大权限。
+
+所有通过现有访问控制的本地和渠道聊天用户均可修改当前 Agent 的档案，包括群聊中的明确要求；不新增主人绑定。扩展通过普通 API 提交的 Run 沿用普通规则。档案能力在每次执行的内存配置中装配，恢复使用当前配置。同一 Agent 的所有会话共享档案，保存后下一次新建或恢复执行生效，无需重启；`/new`、`/clear` 不清除档案。
+
+不在普通回答后追加首次邀请，不维护邀请状态或向 Pi 注入邀请上下文；旧 `.onboarding.json` 不再读取或写入。企业微信的进入聊天事件使用账号欢迎语提供入口，保留自定义文案；没有欢迎事件时用户仍可主动设置。
+
+文件记忆、可信范围内的历史召回和每小时整理草稿作为内置能力始终启用，不提供配置开关。每个普通新 Run 完整加载同目录 `MEMORY.md`（最多 8 KiB）、`memory/people/INDEX.md` 和 `memory/groups/INDEX.md`（各最多 4 KiB）；日记、人物和群组详情（单文件最多 64 KiB）及原始历史通过 `memory_search` / `memory_get` 按需读取，不全量注入。日记时区跟随应用顶层 `timeZone`（UTC/system），不另设记忆时区。
+
+Desktop“设置 → Agent 记忆”用于查看、编辑、删除记忆文件、召回历史和审核整理草稿；只读 `/v1/agents/:agentId/memory/info` 返回有效时区及容量限制。没有修改记忆设置的 API，也不再将记忆配置写入 keiko.json。配置只接受当前字段，未知字段会被严格校验拒绝。
+
+模型的每个新任务会收到实际装配、策略允许工具和常驻文件说明。MEMORY 或索引未创建只代表没有已保存内容，不代表缺少记忆能力。常驻记忆自动加载，无需用户下次手动恢复；历史仍按可信来源和生命周期校验，不能宣称能查询全部旧聊天。每次恢复重新装配当前记忆能力和工具权限，也不能用通用文件或 Shell 工具绕过本轮工具权限。
+
+Markdown 是记忆的唯一可编辑事实源，支持直接编辑，无需数据库导入或视图同步；管理保存用实际字节的 SHA-256 revision 防止并发覆盖。可直接修改或删除记忆，删除不撤回旧会话、压缩摘要、已发送给模型的正文或其他副本。USER、IDENTITY、SOUL、AGENTS 仍按职责独立维护；完整边界见[记忆管理 API](./reference/http/memory.md)。
+
+后台在首次初始化时建立现在的来源起点，只处理此后新增的本地正式用户输入；每 Agent 每日最多生成 3 次草稿，逐文件审核后才写入记忆。外部编辑或控制状态损坏暂停整理，管理页可从现在继续；不回扫旧历史、日记或归档。暂停是来源核对和故障处理状态，文件记忆和有权历史召回继续提供。显式遗忘会废止旧草稿并重建来源起点，以阻断旧输入再生。
+
+未配置 `workspace` 且嵌入式宿主未提供默认值时，Gateway 在启动时自动创建 `<dataRoot>/workspace/<规范小写 agentId>`。上述 Agent 在开发环境默认使用 `~/.keiko-dev/workspace/code-helper`；`main` 在生产环境默认使用 `~/.keiko/workspace/main`。自定义 `KEIKO_HOME` 时跟随实际数据根。已有目录保留内容，POSIX 权限为 `0700`；符号链接、文件占位、大小写冲突或目录初始化失败会拒绝启动。自动路径只进入运行时配置，不回写 `keiko.json`。
+
+显式设置 `workspace` 可覆盖自动目录，支持绝对路径、`~` 和 `~/...`。`~` 按运行 Gateway 的用户主目录展开；普通相对路径和 `~other/...` 不支持。显式目录必须提前存在，Gateway 不代为创建；所有目录在创建 Run 时执行真实路径和目录有效性校验，Auto access 仍排除宿主敏感目录。运行期间删除的自动目录不会在创建 Run 或工具调用时重建。
+
+项目、文件夹和 Agent 默认目录均可使用任意磁盘上的已有目录，无需配置目录白名单。Auto access 选择当前数据根目录的真实 `workspace` 或 `worktrees` 子树时，只有所选目录获得宿主数据排除例外，不能通过相对路径、绝对路径或符号链接访问 `config`、`data` 等兄弟目录。其他 Run 仍排除整个数据目录；Full access 沿用独立权限语义。
+
+Web 项目与会话的文件夹选择通过 `GET /v1/system/directories` 浏览 Gateway 所在机器，无图形桌面的服务器也可使用；输入路径须为服务器上已存在的绝对路径。省略起始路径时使用服务账号主目录，项目固定按 Auto access 校验，会话沿用其 Agent 和权限偏好。每次只读取直属文件夹，最多扫描 2000 个条目、返回 200 个目录，不跟随子项符号链接，达到上限可输入完整路径继续浏览。此能力不新增配置字段或持久化位置；更新 Gateway 与 Web 产物、重启服务并刷新页面后生效，之后浏览和选择无需重启。原生目录弹窗接口保留给有交互式桌面的本机连接；本次网页选择器尚未运行验收。
+
+本地会话只保存可空路径 `workDirectory`（Agent SQLite 的 `sessions.work_directory`）：非空时使用该路径，null 时有项目归属则继承当前 Project.directory，否则继承 Agent 默认目录。普通文件夹和 Git 工作树统一保存路径；分支、commit、状态及工作树登记按需通过 Git 命令查询，不保存副本。创建或空闲时 POST 可修改目录，本地及当前主会话支持，渠道执行固定使用 Agent 默认目录。每次新建或恢复执行重新解析真实目录，当前执行保持本轮内存配置；Run 不保存目录，幂等重试只返回原 Run。旧 `workingDirectory` 请求字段已移除，不再提供 agent/none/folder/project 来源选项；Web 的其他项目快捷项仅选取当前路径，不建立动态目录来源引用。
+
+Project 与项目会话已接入源码，管理入口及会话归属规则见[Project API](./reference/http/projects.md)和[Session API](./reference/http/sessions.md)。项目资料保存在全局 SQLite 的 projects 表，固定会话关联保存在各 Agent SQLite 的 sessions.project_id，不新增 keiko.json 字段或环境变量。项目目录无效时执行失败，不回退；显式覆盖不校验未使用的默认目录。项目更新无需重启，影响后续新建和恢复执行；名称和简介变化不阻止执行，实际选中的主要目录或附加文件夹集合在准备至准入间变化返回 WORKING_DIRECTORY_CHANGED。目录选择保存在 Session，实际目录、提示词和资源策略仅在本次执行内存中装配，恢复读取当前项目，幂等重试只返回原 Run。项目接口不保存、返回或校验项目版本；更新仅合并明确提交的字段。通过 Agent 管理 API 保存默认目录后，无需重启，后续新建和恢复执行采用新值；手工修改配置文件仍需重启。
+
+项目支持多个文件夹：`directory` 为唯一主要文件夹，`additionalDirectories` 为附加文件夹数组，省略为 []。管理项目界面可添加文件夹、设为主要和移除附加目录，保存后续任务生效；移除不删除本地文件。全部路径须为已存在并通过敏感目录校验的真实目录，服务端统一去重。项目任务默认在主要目录执行，并将附加目录固化至既有 `resourceAccess.allowedRoots` / `autoAllowedRoots`；选择 Git 工作树时以工作树替代主要目录，附加目录继续可用。项目会话显式选择其他目录时，所属项目附加目录仍进入资源配置；未归组会话只有所选目录。此功能不新增配置开关或环境变量，项目编辑无需重启。
+
+项目工作树无需新增配置开关或环境变量。Web 项目输入区和新建会话弹窗可列出、创建、选择工作树，并预览后删除无引用的干净工作树。默认物理目录为 `<dataRoot>/worktrees/<项目名-8位ID>/<分支名-8位随机ID>`，与 Meerkat 保持独立存储根布局，仅显式创建时建立；当前 Auto access 对所选工作树目录单独生成资源例外，Full access 沿用自身权限语义。默认位置调整不自动搬移已有工作树或改写已保存路径。自定义目标可使用其他磁盘上的新目录或空目录，沿用宿主敏感目录排除。选择保存在 Agent SQLite 的 `sessions.work_directory`，null 表示继承所属项目或 Agent 默认目录；已接管执行保持本轮目录，后续新建和恢复执行读取当前选择。会话创建、更新及响应统一使用 `workDirectory`。之后的创建、选择及删除无需重启，运行中不能切换工作位置，删除 Session 不自动删除工作树。删除前核对跨 Agent 会话、任务和执行器、未提交及忽略文件，不强制删除、不删除分支；详细字段与失败边界见[工作树 API](./reference/http/worktrees.md)。
+
+会话模型、思考等级和目录选择通过创建 Session 或 `POST /v1/sessions/:sessionId` 保存到 Agent SQLite 的 `sessions` 表，无需重启；只允许空闲且无准备中任务、在途执行器或待处理渠道输入的会话修改。新建、编辑重发、接续和恢复都读取当前会话偏好；幂等重试返回原 Run，不重新执行。运行中的内存配置保持不变，手工修改 `keiko.json` 的 Agent 默认目录仍需重启。
+
+输入区支持 `@` 引用文件或目录，候选以当前选择的工作目录为起点，按当前会话权限偏好或 Agent 默认的 Auto / Full 模式校验目录资源边界。空搜索列出直属条目，输入名称后在当前浏览目录下有界搜索，可进入子目录缩小范围；不使用工作目录时需先选择目录。候选接口不读取正文，不跟随符号链接，默认跳过 `.git`、`node_modules`、`dist`、`build`、`coverage`、`.next`、`.nuxt`、`.cache`、`.turbo`；单次最多返回 80 项、扫描 5000 条目和 200 个目录，耗时预算 1500ms。以上为宿主固定限制，无新增配置字段或持久化位置。选择后将带引号的绝对路径作为普通文本随本次消息发送，目录保留末尾分隔符；不自动上传或读取内容，不改变 Run 的工具授权。切换会话、Agent、工作目录或访问模式后关闭旧候选，过期请求不回填。
+
+Desktop 输入区的权限策略可选择“跟随智能体”“自动访问（auto）”或“完全访问（full）”。已有会话通过 `POST /v1/sessions/:sessionId` 保存 `permissionMode`，草稿随 `POST /v1/sessions` 提交；值为 null 时按当前 Agent 的 `accessMode` 解析。偏好保存在 Agent SQLite 的 `sessions.permission_mode`，不改写 `keiko.json`。纯权限更新允许在任务运行、等待审批、等待回答、准备执行或存在待处理输入时提交，只作用于当前会话；与模型、目录或工作模式混合提交时，整次请求仍遵守这些字段的空闲限制。过期会话和非当前主会话仍拒绝修改。智能体管理页面及原 Agent 接口继续修改默认模式，不主动替换已接管执行的权限。文件引用、Git 状态、技能及文件预览使用同一会话权限，草稿使用即将保存的偏好。保存失败保留原选择；更新相关产物并重启 Gateway、刷新 Web 后具备此能力，此后的会话权限切换无需重启。
+
+保存成功后，当前 Run 尚未进入执行边界的工具立即按新权限处理，不重启 Run 或打断模型生成。执行边界是 `running` 工具意图成功落库；已经准入的文件操作、Shell 或 MCP 调用持有原授权快照直到退出，切换不能撤销已发生的操作或收回已启动进程的权限。模型、目录、资源集合和已加载上下文保持本次装配结果。降级 Auto 前核对当前执行目录和附加目录，进入宿主敏感目录时拒绝整次切换，不静默保留 Full。权限状态与修订号驻留内存，工具准入读取内存而非逐次查询数据库；会话偏好、权限变更及审批取代同事务保存，提交后在同一会话门禁内发布内存状态。准备入口和执行器共享该状态，准备期间变更在最终准入重判，必要时重新装配。空闲会话不常驻缓存；最后一个权限更新、准备请求和执行器释放引用后移除状态，执行器须等待全部在途物理调用退出，实际内存回收由 JavaScript GC 完成。
+
+Auto → Full 后，仍有效的未决 Auto 审批变为 `superseded`，等待调用重新校验后自动接续，不表示人工批准；Full → Auto 后，尚未准入的操作重新走 allow / ask / deny，需要授权时进入审批。快速切回 Auto 时可恢复原身份、原参数与原有效期内的审批；已有且仍适用的人工批准继续有效。每次接管与运行期切换均记录实际策略，`effectiveAccessPolicy` 投影最近权限事件。明确拒绝、取消、已过期审批及未知副作用不能通过切换绕过，已完成结果不重放，Auto 的宿主敏感目录排除不可通过审批覆盖，显式 deny 和 Skill Bundle 写保护持续有效。手工编辑 `keiko.json` 仍需重启；后续恢复接管（含重启恢复）重新按当前会话偏好优先、Agent 默认值兜底解析。
+
+每次新建和恢复执行时，Gateway 把当时的日期、时间和时区附加到内存系统提示词。`timeZone: "system"` 会让 Agent 时间上下文及企业微信审批卡片等 Gateway 生成内容跟随宿主时区，但不改变 SQLite、HTTP 或 SSE 中统一使用的 ISO 8601 UTC 时间戳；恢复使用本次接管时的当前时间上下文。
+
+### 内置使用指南与 Skill
+
+`keiko-guide` 随 Gateway 安装包的 `skills/keiko-guide/` 分发，不复制到用户或 Agent 目录，不新增配置开关。按名称和描述发现，先读 `SKILL.md` 索引，再只读取当前问题所需的档案设置、记忆或配置专题；常规 Run 不注入完整指南，也不注入档案设置流程。可以发送 `/skill:keiko-guide 设置一下助手` 显式使用；自动发现需要本轮可用的 read 或带工作目录的 bash 工具。
+
+固定来源优先级为 Agent `<dataRoot>/agents/<agentId>/skills` → 当前工作目录 `.agents/skills` → Gateway 运行用户 `~/.agents/skills` → 安装包 `skills`（builtin）。同名 Skill 按此顺序选择，高优先级无效条目也会遮蔽低优先级条目，并返回诊断；可用同名自定义指南覆盖内置版本。
+
+每次执行把所选 Skill 的入口和参考资源发布为 `<dataRoot>/data/skill-bundles/<bundleId>/` 下的不可变 Bundle，并在内存中引用摘要和版本。更新指南后，后续新建和恢复执行选择当前 Bundle；已接管的执行保持本轮 Bundle。指南正文更新本身无需重启；首次接入此内置来源或升级 Gateway 代码仍需构建并重启后生效。加载 Skill 不改变目录授权或工具审批。
+
+Web 设置页「技能管理」（位于「Agent 记忆」后、路由 `/settings/skills`）将**全局技能**与**本地技能（Agent 专属）**分开展示，并内置遵循 `npx skills` 流程的 4 步安装向导（获取与暂存预检 → 勾选合规技能 → 选择全局或 1..N 个目标 Agent → 实体复制 `--copy` 原子落盘）：
+
+- **落盘位置与锁文件**：全局安装落盘至 `~/.agents/skills/<name>/`（锁文件 `~/.agents/.skill-lock.json`，与外部 `npx skills -g` 互通）；Agent 安装落盘至 `<dataRoot>/agents/<agentId>/skills/<name>/`（锁文件 `<dataRoot>/agents/<agentId>/skills-lock.json`）。安装始终采用实体复制而非符号链接，严格遵守 `AgentSkillStore` 无符号链接约束；内置 `builtin` 技能在全局视图中标记为只读且不可卸载。
+- **上传与服务器反代适配**：支持上传 `.zip`、`.tar.gz`、`.tgz`（单/多技能包）与单文件 `SKILL.md`（单包上限 32 MiB、解压总量上限 64 MiB、单文件上限 8 MiB、暂存上限 4096 文件）。文件 ≤ 512 KiB 单次直传；超过 512 KiB 由客户端自动切分为 512 KiB 分片上传（单分片请求体上限 768 KiB），无需调大 Nginx 默认 1 MiB `client_max_body_size` 即可稳定上传。暂存目录位于 `<dataRoot>/cache/skills/`，TTL 为 15 分钟且启动时自动清理。
+- **公网 HTTP(S) 来源**：支持 GitHub / GitLab 仓库与子目录 URL（直接拉取官方 tarball，不依赖宿主机 `git`）、归档或 `SKILL.md` 直链及 Agent Skills Discovery（`/.well-known/agent-skills/index.json` 与 `/.well-known/skills/index.json`）。仅允许公网 `http://` 与 `https://` 地址，禁止 URL 内嵌凭据，DNS 解析及每次重定向（最多 5 次）均拦截回环、私有与链路本地 IP 以防 SSRF。
+- **生效边界**：不新增 `keiko.json` 配置字段、环境变量或数据库表；安装、覆盖或卸载后无需重启 Gateway，对后续新建与恢复的 Run 立即生效，详细接口见 [Skill 管理 API](./reference/http/skills.md)。
+
+### 计划模式
+
+`/plan` 将当前会话或空白草稿切换到计划模式，不请求模型；`/plan <需求>` 进入该模式并调查需求。输入区显示“计划模式”和“退出计划模式”，退出只切换后续任务的工作模式，不自动开始实施。新会话默认 `normal`，空白草稿可以先选 `plan`，创建时通过 `mode` 保存。`/planner` 和正文中出现的 `/plan` 不识别为指令。
+
+模式与 `accessMode`、工具审批独立：模式切换不改变工具集合及授权策略。计划模式要求先调查和讨论，形成初版后使用 `plan_write` 保存 Markdown 计划，后续方案变更更新同一文档；仅提供需求后才创建，独立 `/plan` 不创建空文件。唯一允许的文件写入是保存当前会话计划，其他项目代码、文档以及安装、构建、部署等实施行为仍禁止。这属于模型工作流程约束，不提供工具副作用隔离保证。需要实施时显式退出计划模式，再发送实施要求；普通模式需要继续已有计划时先通过 `plan_list`、`plan_get` 读取最新正文。
+
+计划文档由 Keiko 按会话统一保存在 `<dataRoot>/agents/<agentId>/sessions/<sessionId>/plans/`，与项目、工作目录和工作树无关；首次保存惰性创建目录，选择 `none` 也可使用。文件名固定为 `<主题>-<6位随机字符>.md`，例如 `会话计划管理-k7m2x9.md`。主题取初次标题，NFKC 规范化后保留 Unicode 字母、数字，其余连续字符替换为 `-`，最多 32 个 Unicode 码点，移除首尾 `-`，为空使用 `untitled`；随机部分由宿主均匀生成，使用 `a-z0-9`，同会话内按大小写不敏感检查冲突并重新生成。文件名创建后固定，后续修改标题或切换执行目录不会改名。同一需求维护一份文档，新独立需求可创建另一份。
+
+普通本地及渠道新 Run 默认装配 `plan_list`、`plan_get`、`plan_write`，默认 allow；显式 `toolPolicy`、Auto/Full 和既有审批仍有效，不扩大通用文件工具对 Keiko 数据目录的访问。工具身份及版本 `session-plan-v1` 通过现有 `enabledTools/toolVersions` 固化，独立 `/compact` 和无工具后台 Session 不追加，恢复时按当前来源重新装配。工具只操作受信当前会话，写入前在文件队列内复核 Run 生命周期及来源；新建两个 ID/revision 参数均为 null，更新需完整读取最新正文并提供 ID 与 SHA-256 revision，冲突拒绝覆盖。保存使用原子替换，重复创建调用复用原文件，结果未知不自动重放。每会话最多 50 份，单份正文最多 64 KiB，标题最多 120 个 Unicode 码点；全文超过本轮工具输出预算时明确失败，不返回截断内容供覆盖。
+
+文档以 UTF-8 Markdown 保存，开头的 JSON 形式 YAML frontmatter 记录版本、计划 ID、标题、创建/更新时间及宿主操作身份；revision 从包含元数据的完整文件字节计算。模型保存成功后返回文档链接，聊天显示摘要；失败必须说明，不能声称已生成。Web 会话顶部“计划文档”可按需查询列表，聊天链接或列表选择在侧栏查看 Markdown、源码与下载；请求通过 Bearer 鉴权，链接不含凭据。计划原文不复制到 Session 字段或独立数据库表，工具记录继续沿用现有执行审计。
+
+退出计划模式保留文档；`/new` 或重置后旧文档仍归属旧实体。删除会话后接口立即返回不存在，文档与附件随整个会话目录异步清理，失败由既有删除 Worker 重试。排队、读取、保存、下载均计入会话占用，删除须等待在途操作；历史到期清退复用同一流程。更新产物并重启 Gateway、重新加载 Web 后，对后续新 Run 生效，不新增 `keiko.json` 字段、数据库表或角色迁移；接口与文件规则见[会话计划文档 API](./reference/http/plans.md)。
+
+会话模式保存在所属 Agent SQLite 的 `sessions.mode`，默认 `normal`。`POST /v1/sessions` 可指定初始 `mode`，`POST /v1/sessions/:sessionId` 接受 `mode: "normal" | "plan"`；切换须会话空闲、没有准备中的任务、尚未退出的执行器或待处理渠道输入。更新 Protocol、Gateway 与 Web 产物并重启 Gateway、重新加载页面后生效，不新增 `keiko.json` 配置字段。Session 及对话快照必返模式，缺失时不会补造默认值。每次新建和恢复执行读取当前模式并在内存中装配指引，内部轮次保持本轮配置，`/compact` 不改变会话模式。会话列表与对话快照返回当前 `mode`，刷新、重连或切换会话后据此恢复显示。
+
+HTTP 和渠道直接提交独立 `/plan` 时，复用正常 Run 的幂等与互斥，模式与 Run 原子保存，原始输入、固定确认、状态和引用在同一 SQLite 事务保存，不启动 Pi AgentSession 或调用模型；`/plan <需求>` 的前缀由运行时移除，需求才进入 Pi。渠道仍沿用访问策略与接收队列，不隔离共享私聊会话的模式由各私聊入口共享；可在控制台或通过上述 POST 退出。
+
+### Web 对话提问
+
+普通本地新 Run 默认提供 `question`（`question-v1`），只在答案影响下一步且无法合理推断时调用。仅将相互独立的问题合并提问；有依赖时一次只问一题，根据回答决定下一题。底部现有输入区切换为答题模式，候选项下方始终保留文字输入框；支持单选、多选、纯文本及候选加补充，最多 4 题，每题最多 8 项，多题前后切换后统一提交。文字每题最多 4000 个 UTF-16 代码单元，整组规范化 JSON 最多 24 KiB，最终结果还须满足原 `maxToolOutputBytes`，超限拒绝而不截断。普通消息草稿与答案分开，已提交问题和答案留在时间线。
+
+采用同步等待，Run 与工具进入 `waiting_input`。等待不消耗 `toolTimeoutMs`，不设置人工答复期限；允许跳过整组或停止任务，会话清退和任务终态仍收口等待。答案、问题状态和 SSE 在 Agent 库保存，Gateway 重启继续原问题，恢复时按当前来源装配工具。工具仍经统一 allow/ask/deny 与 Auto/Full，但 Full 不会代答；Code Mode 内部调用明确拒绝。无新增配置项，升级产物并重启 Gateway、重新加载 Web 后供后续新建或恢复的执行使用。
+
+企微等渠道来源不装配 question，继续普通文字追问。Web 与企微若共用同一 Session，Web 等待期间企微消息按现有互斥规则排队，不能当作 Web 问题答案；独立 Session 不受影响。接口见 [Run API](./reference/http/runs.md#web-对话提问)。
+
+### 任务 Todo 规划
+
+普通新 Run 默认装配内置 `todowrite`，适用于需要分阶段实施的复杂任务或用户明确要求规划的场景；简单问答和小改动无需调用。规划与文件工作目录无关，选择 `none` 或普通工作目录也可使用。工具默认 allow，显式 `toolPolicy.todowrite` 及 Auto/Full 仍沿用统一策略；不新增配置字段或专用审批分支。独立 `/compact` 不追加此工具，无工具后台 Session 不装配。
+
+模型每次按实施流程提交完整 `todos` 数组，条目仅包含 `content`、`status`，数组顺序就是步骤执行顺序；进度更新保留该顺序，流程调整时才修订规划。状态为 `pending` / `in_progress` / `completed` / `cancelled`；描述去除首尾空白后最多保留 150 个 Unicode 码点，不能重复，最多一步进行中。空数组清空当前规划；非法更新返回 `TOOL_ARGUMENT_INVALID`，页面保留上一次成功规划。
+
+每次普通执行在工具可用时将规划同步规则装配到本轮 systemPrompt，工具描述使用同一规则。建立规划后，模型须在宣布步骤完成、阶段切换或开始下一步前提交完整更新并等待成功，最终回复前按实际结果核对状态；工作流程变化时先修订剩余步骤，消息中的步骤名称与顺序须对应规划。仅修改 Markdown 待办、口头汇报或完成一批工具调用都不会更新页面。该规则是模型执行指引，宿主不解析自然语言推断完成状态，也不自动补写；更新失败须说明状态差异，未完成或受阻事项保留真实状态。显式 `deny` 或独立 `/compact` 不注入同步规则。
+
+规划复用所属 Agent SQLite 的工具参数、结果和事件，以及同库 Pi Entry 工具上下文，不新增表、文件或独立状态投影。Web 在输入区上方按流程顺序显示可折叠列表、步骤序号、完成项数和进度，取消项不计入进度；仅成功调用更新列表，空列表或全部完成／取消后隐藏。新用户任务清除旧面板，显式“继续对话”保留同一 Run 最后一次成功规划，编辑清除该轮旧规划；失败、停止或中断保留未完成项并显示暂停，Run 正常完成也不会自动将条目标成完成。切换会话后只显示目标会话的列表，刷新从正式工具记录恢复。
+
+更新源码、构建并重启 Gateway 和更新 Web 资源后，对后续新 Run 生效。能力与同步规则在每次执行的内存配置中装配；工具契约版本为 `todo-v2`，恢复使用当前版本，不比较旧 Run 版本。历史列表展示仅提取步骤描述与状态。
+
+### Code Mode
+
+普通本地与渠道新 Run 默认提供 Pi Code Mode，采用 `on` 模式，由模型按需调用，普通工具保留。沙箱首次调用懒加载，不提供 keiko.json 字段、Desktop 开关或任务参数；严格配置校验仍拒绝未知字段。恢复按当前实现重新装配，独立 `/compact` 与无工具记忆整理 Session 不启用。
+
+Code Mode 仅做工具编排，`models.*` 关闭，子工具仍串行调度。脚本宿主预算取 `limits.toolTimeoutMs` 与 30 分钟的较小值，默认 30 分钟；从子调用进入串行队列到结果投影完成期间暂停，包含执行和审批等待，全部子调用结束后恢复剩余预算。每个子工具继续受独立超时约束，审批独立使用 `approvalTimeoutMs`。脚本显式 `timeout_ms` 保留 Pi 墙钟语义，等待工具或审批时也可能到期，不能延长宿主预算。整个脚本含子工具等待的总耗时可以超过 30 分钟，单次工具调用仍不能超过 30 分钟。输出文本受 `maxToolOutputBytes` 限制。
+
+脚本生成指引随新 Run 的系统提示词固化，并补充到活动 Code Mode 工具指引：多行命令或文件正文优先直接调用对应工具；嵌入 JavaScript 普通字符串时必须将换行编码为 `\n` 并转义引号、反斜杠，Shell heredoc 不改变外层 JavaScript 语法要求；模板字符串中的反引号和字面 `${...}` 也须转义。原生结果明确报告语法错误且调用列表为空，同时宿主持久化记录无子调用时，工具以 `CODEMODE_SYNTAX_ERROR` 失败，保留原错误并在受输出限额约束的结果开头补充修正指引。Web 提示本次未调用工具；其他执行错误和未知副作用保留原语义。宿主不改写、重试或重放源码。该调整不增加配置字段或数据库迁移；更新产物、重启 Gateway 并重新加载 Web 后生效，已接管的执行不替换内存提示词。
+
+`store(key, value)` / `load(key)` 的容量与清理约束同时写入新 Run 系统提示词、`codemode` 工具指引及 `prepareLoadout` 静态工具描述（单值上限 262,144 个 JSON 字符、会话总量上限 1,048,576 字符，仅保存 ID／游标／摘要等小状态，大体积数据保留在局部变量或通过工具写文件，临时键及时以 `store(key, undefined)` 删除）。脚本触发原生 `store is full` 或单值超限失败时仍归类为 `CODEMODE_EXECUTION_FAILED`，但宿主会在受输出限额约束的结果开头补充当前分支已持久化存活的 key 清单与占用字符数（不含值正文），便于模型直接清理历史残留键。自动压缩与手动 `/compact` 完成后，独立注册的 `session_compact` 扩展会找出仅在 `firstKeptEntryId` 之前写入、且未在保留区间内重新写入或删除的旧键，并追加 `codemode-store` 删除记录回收配额（不修改或裁剪保留区间内的活跃键）。该调整不新增配置项或数据库迁移，更新 `@keiko/pi-runtime` 产物并重启 Gateway 后对后续新建或恢复执行生效，已接管的执行不替换内存提示词。
+
+更新并重启 Gateway 后对后续新建或恢复普通执行生效；仍按当前 Agent 名单和策略授权。重启时未完成脚本以 `CODEMODE_INTERRUPTED` 失败，不自动重放，已完成操作不回滚；未知副作用仍使用 `TOOL_OUTCOME_UNKNOWN`。事件与恢复规则见 [Run API](./reference/http/runs.md#code-mode)。
+
+### 运行限额
+
+所有时间单位均为毫秒，大小单位为字节。以下是默认值：
+
+| 字段 | 默认值 | 含义 |
+| --- | ---: | --- |
+| `maxModelTurns` | `0` | 单次 Run 的模型轮次上限；`0` 表示不限轮数，正整数表示上限。 |
+| `modelTimeoutMs` | `900000` | 单次模型请求整轮上限，默认 15 分钟；从实际调用模型流开始计时，输出增量不延长上限。 |
+| `modelIdleTimeoutMs` | `300000` | 普通模型请求连续无有效输出的上限，默认 5 分钟；非空正文、可见推理和工具参数增量均重置空闲计时。 |
+| `toolTimeoutMs` | `1800000` | 单次工具执行超时，默认及硬上限为 30 分钟；显式配置可缩短，超出硬上限按 30 分钟执行。不含审批和 question 人工答复等待，Shell 参数可进一步缩短。 |
+| `approvalTimeoutMs` | `600000` | 单次工具审批的独立等待上限，默认 10 分钟。 |
+| `maxToolOutputBytes` | `65536` | 单次工具输出截断阈值。 |
+| `maxTotalTokens` | 未设置 | 当前仅接受并保留该字段，当前运行时不据此限制用量。 |
+| `maxToolExecutions` | 未设置 | 当前仅接受并保留该字段，当前运行时不据此限制执行次数。 |
+
+`maxModelTurns` 必须是非负安全整数，`0` 只关闭轮数限制，轮数统计以及模型、工具和审批的独立超时仍生效。Run 不设置总时限，`runTimeoutMs` 已移除。`modelIdleTimeoutMs` 必须是 `0` 至 `2147483647` 的整数；`toolTimeoutMs` 必须是有限非负数，运行时不超过 `1800000`；其他限额必须是非负数，时间和大小建议使用整数。
+
+只有 maxModelTurns 明确定义 0 为不限；其他超时和输出大小设置为 0 不表示统一关闭限制。maxTotalTokens/maxToolExecutions 虽被配置校验接受，当前不参与运行时限制。
+
+限额省略时继承默认值，Agent 自身的 `limits` 优先于顶层 `limits`；可在 Agent 上显式设置 `maxModelTurns: 0` 覆盖全局的正数上限。已有配置中显式声明的正数上限继续生效，不会自动改为不限轮数。
+
+`bash` 与 `powershell` 复用可选的 `timeout` 参数，单位为秒，必须是有限正数；省略时使用宿主限额。实际超时为 `min(timeout × 1000, limits.toolTimeoutMs, 1800000)`，未指定 `timeout` 的项不参与取最小值。该参数只解释内置命令工具，不将 MCP 的同名字段作为宿主时限。Keiko 统一计算截止时间和取消信号，审批结束重新分发时重新计时，不启用 Pi 独立的 Shell 超时计时器；超时后的物理调用跟踪与 `TOOL_OUTCOME_UNKNOWN` 语义保持一致。
+
+模型整轮上限与空闲上限独立生效，先到期者中止请求，分别返回 `MODEL_TIMEOUT` 与 `MODEL_IDLE_TIMEOUT`。`modelIdleTimeoutMs: 0` 表示立即到期，不表示禁用。首段输出前也受空闲上限保护；工具执行和审批等待不计入模型请求时间。Pi 压缩不暴露可观察的正文、推理或工具参数流，因此压缩仅沿用整轮上限，避免将不可观察的输出误判为空闲。未完成的工具参数只产生进度观察，整轮响应完整提交后才允许执行工具。
+
+运行限额修改后按原配置加载边界生效，后续新建和恢复执行使用当前限额。同一执行期间保持内存配置，不中途热替换；恢复和显式继续都不清零 `modelTurns`，编辑重新生成则归零。`modelTurns` 从本 Run 的 `model.request_started` 事件最大 `turn` 派生，已登记请求包含运行中、失败和中断，压缩及登记前失败不计；`runs` 不保存轮数副本，编辑清除请求事件后自然归零。达到当前轮数上限时以 `MAX_TURNS_EXCEEDED` 失败，可在同一 Session 创建新 Run 继续。
+
+编辑最后一条已结束的本地用户消息通过 `POST /v1/runs/:runId/input` 原位修改：覆盖同库原文、删除该轮旧输出和执行记录，保留 `runId`，不保留编辑版本，`modelTurns` 归零后按当前 Session 和 Agent 配置重新生成。会话必须空闲且旧执行器已退出；已经发生的文件修改和外部操作不会撤销。此功能不新增配置项。
+
+新默认值不回写 `keiko.json`，更新受影响的 Protocol、Pi Runtime 与 Gateway 产物并重启 Gateway 后供后续新建和恢复执行读取；显式配置的 `modelTimeoutMs: 60000` 仍保持 60 秒，`toolTimeoutMs: 30000` 仍保持 30 秒。Shell 超时与 Code Mode 预算调整已接入源码，尚未构建或运行验收，不新增配置字段、不改变数据位置或数据库结构。恢复读取当前 `modelIdleTimeoutMs` 与整轮时限，已有审批保留原有效期。
+
+### 模型供应商与模型
+
+Provider 字段：
+
+- `id`：大小写敏感的唯一标识，以 ASCII 字母或数字开头，后续只含字母、数字、`_`、`-`，用于组成 `providerId/modelId`。
+- `name`：显示名称，不能为空。
+- `api`：`openai-responses`、`openai-chat-completions`、`anthropic-messages`（Claude）或 `google-generative-ai`（Gemini）。
+- `baseUrl`：HTTP 或 HTTPS URL；不能包含用户名、密码、query 或 fragment。Anthropic 官方地址为 `https://api.anthropic.com`（不带 `/v1` 或 `/messages`）；Messages 调用由 Pi SDK 追加 `/v1/messages`，模型发现追加 `/v1/models`。Gemini 官方地址为 `https://generativelanguage.googleapis.com/v1beta`，必须包含版本路径；调用追加 `/models/<模型 ID>:streamGenerateContent`，模型发现追加 `/models`。兼容服务应填写对应的 API 根地址。
+- `enabled`：是否允许调用。
+- `models`：该 Provider 的模型数组，允许为空；数组字段本身必填。
+
+模型字段：
+
+- `id`：Provider 内唯一、1 到 200 个非空白字符；也是发送给供应商的实际模型 ID。
+- `name`：显示名称。
+- `enabled`：是否允许 Agent 使用。
+- `capabilities`：不重复的能力列表，可设置 `vision`、`tools`；不接受无实际作用的 `custom` 标签；`reasoning` 不再提供独立勾选，而是从有效思考等级派生的展示标签。
+- `contextWindow`：可选正整数，表示本地上下文上限；缺省或在模型编辑框留空时不限制，不自动填入窗口值，也不启用自动压缩。填写后用该值计算上下文使用率，并在超过窗口的 90% 时交由 Pi 自动压缩；应按供应商实际窗口设置，不根据模型显示名称猜测。未设置时顶栏和浮层显示“不限制”，仍展示可取得的 Token 用量和缓存统计，不计算百分比。Windows、macOS 和 Linux 使用相同规则；远端模型的实际容量仍由供应商约束。
+- `maxOutputTokens`：正整数，表示单次模型响应的最大输出 Token 上限（传给 Pi 运行时的 `maxTokens`）。通过管理 API 创建模型以及在 Web 模型表单保存时必填，且不支持通过更新接口传 `null` 清空。模型编辑表单输入可识别的模型 ID 时会从 Pi 内置目录自动预填建议值，未知模型须手工填写；远端模型发现优先提取供应商返回的输出上限（如 Gemini `outputTokenLimit`）或 Pi 内置目录值，批量导入缺失该信息时默认填入 `128000`。为兼容已部署的存量 `keiko.json`，加载配置文件时允许旧模型省略该字段，并在内存中自动补齐为 `128000`（只读加载不回写文件）；若文件中显式声明，则必须为正整数。修改后无需重启，对后续新建与恢复执行生效，已开始的 Pi 会话保持本轮内存配置。
+- `thinkingLevels`：可选、不重复的思考等级数组，最多七项，可选值为 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。空数组表示关闭思考；省略时按相同调用协议与模型 ID 从 Pi 内置目录自动填充，优先匹配相同 Base URL。未知模型不猜测等级，可手工选择。等级选择不依赖手动启用推理能力。
+- `defaultThinkingLevel`：可选默认等级，必须属于该模型有效可选等级；空数组时只能为 `off`。省略时优先使用 `medium`，没有 `medium` 时使用列表首项，关闭思考时为 `off`。
+- `thinkingMode`：仅 `anthropic-messages` 支持，可选 `adaptive`（自适应，由 Claude 按等级分配思考）或 `budget`（预算，由 Pi 把等级换算为 token 预算）。可识别 Claude 模型从 Pi 目录自动填充模式，未知模型启用思考时须在表单选择。Pi 内置目录仅用于自动填充默认等级，不限制手工勾选 `xhigh/max`；预算模式与 Gemini 预算模型在运行时按 Pi 规则折算为高档预算，Gemini 离散思考等级模型透传对应档位。模式仅用于原生 Anthropic 协议，通过 OpenAI 兼容协议调用的 Claude 不展示此选项。
+
+例如模型可增加 `"thinkingLevels": ["off", "low", "medium", "high"], "defaultThinkingLevel": "medium"`，Claude 可同时增加 `"thinkingMode": "adaptive"`。模型编辑表单在输入模型 ID 后自动读取内置默认值，不访问供应商或凭据；已保存配置与请求期间的手工编辑优先保留。无法识别时可手动配置，全部取消表示关闭思考。输入框旁按当前模型提供思考等级选择；已有会话使用服务端保存的等级，未设置时使用当前模型默认值；本设备仅为新会话草稿记住最近模型与等级。等级名称统一展示为关闭、最低、低、中、高、极高、最高。配置声明须与远端实际能力一致，远端不支持的参数仍可能被供应商拒绝。
+
+思考配置与其他模型配置一起保存到 `keiko.json` 的 `modelProviders[].models[]`，修改无需重启，影响后续新建与恢复执行。会话等级保存为 `Session.thinkingLevel`，null 或缺失时使用当前模型默认值，显式等级必须受当前模型支持。修改会话模型但未提交等级时清除旧等级。当前执行保持本轮内存配置，恢复不再比较旧模型指纹。
+
+模型管理界面新增模型时，显示名称默认从模型 ID 自动生成：将 `-` 分隔的各段用空格连接，各段首字母大写，保留小数点。例如 `claude-opus-5-5` → `Claude Opus 5 5`，`deepseek-v4.1-flash` → `Deepseek V4.1 Flash`。远端模型发现和批量导入使用同一命名规则。名称仍可手动修改，已有模型的名称保持原值；保存后的名称存储于 `modelProviders[].models[].name`，无需重启。
+
+Provider 的六个字段，以及模型的 id/name/enabled/capabilities 必填；管理 API 创建模型还要求必填 `maxOutputTokens`（手工编辑的存量 `keiko.json` 缺失时在内存中兼容补齐为 `128000`），手工 JSON 不继承管理 API 创建请求的缺省值。思考等级、vision 和 `maxOutputTokens` 会影响 Pi 的推理、输入能力与输出上限声明，tools 不直接授予 Keiko 工具权限。当前不接受 temperature 或其他未列出的调用参数。源码更新后须构建受影响的 Protocol、Pi Runtime、Gateway 与 Web 产物并重启 Gateway、刷新页面生效。
+
+修改 Provider 和凭据无需重启；手工修改 agents[].modelId/defaultModelId 则须重启重新装配绑定。在线切换可通过 Desktop 或 `PUT /v1/agents/:agentId/model`，后续新 Run 生效；由嵌入式宿主 AppConfig 托管的绑定不能在线覆盖。管理 API 会拒绝删除或禁用仍被 Agent 引用的模型／Provider。接口详见[模型供应商 API](./reference/http/model-providers.md)。
+
+已在执行的 Pi 会话保持本次内存配置；恢复重新解析当前模型和调用配置。`Session.modelId` 优先，null 或缺失时使用当前 Agent 默认模型；配置变化不再因旧指纹不同而拒绝恢复。模型或资源当前不可用时仍按实际错误失败，不静默切换模型。
+
+普通 Agent 会话仅在显式设置 `contextWindow` 时启用上下文自动压缩，阈值为该窗口的 **90%**；留空时不施加本地上下文预算，不自动压缩，也不因默认窗口裁减模型输出预算。Keiko 在每次创建或恢复 Pi 会话时，根据当前模型窗口在内存中设置 `compaction.enabled`；有上限时将该模型的 `reserveTokens` 覆盖为 `contextWindow - floor(contextWindow × 0.9)`，未设置上限时保留手动压缩所需的 Pi 预算参数。不写入 `keiko.json` 或 Pi 设置文件，其他压缩参数沿用 Pi 设置。手动 `/compact` 始终保留。标题生成与记忆整理只对显式窗口执行模型容量预检，自身的输入和输出大小限制保持有效。
+
+普通 Agent 会话的缓存预热从 `<dataRoot>/data/pi/settings.json` 的全局 Pi 设置读取 `cacheWarming`，未声明时沿用 Pi 1.5.2 的 `idle` 默认值；可设为 `streaming` 仅在执行期间预热，或 `off` 关闭。预热会按上游成本判断发起额外模型请求并可能产生费用，工作目录的 Pi 设置不能覆盖该项。Keiko 每轮执行结束即释放 Pi 会话并取消预热，不在 Run 之间保留空闲实例；标题生成、提交信息生成和记忆整理的无工具会话继续显式关闭预热。此项不写入 `keiko.json`，修改全局 Pi 设置后供后续新建和恢复执行读取；升级相关产物并重启 Gateway 后使用新默认值。
+
+上下文装载不新增配置开关：每次创建执行器时，有完整系统检查点且保留边界有效的已压缩会话，只把有效区间及当前 Run 恢复所需的旧正文装入 Pi；更早的已摘要正文留在数据库，内存只保留其原生身份/父链占位及必要状态。无安全检查点时保持完整读取，历史展示、正文引用、手动/自动压缩规则和数据库数据不变。轻量元数据仍随历史条数增长，本版不对正在执行的 Pi 实例热裁剪；源码更新需按既有流程构建并重启 Gateway，随后创建的执行器生效，不需要数据库迁移或修改配置文件。
+
+未填写窗口时不施加本地窗口限制；显式填写的窗口值用于本地限制，清空后解除。在线修改模型窗口无需重启，后续新建和恢复执行读取新配置；源码更新需构建 Pi Runtime、Protocol、Gateway 和 Web 并重启 Gateway、重新加载页面后生效，已经执行中的 Pi 会话保持本轮配置。
+
+### 工作目录与访问策略
+
+项目契约不包含 version。Web 不读取、保存或提交项目版本；更新只合并提交字段，不接收 `expectedVersion`。
+
+项目、文件夹和 Agent 默认目录不再受用户主目录、Gateway 启动目录或磁盘范围限制。目录仍须为已存在的真实绝对目录；Auto access 继续保护宿主数据目录，并保留所选内置工作区子树例外。文件工具在所选工作目录及项目附加文件夹内按现有策略自动访问，其他目录的目标仍走一次性审批；Full access 沿用现有工具权限语义。审批记录与事件必含申请时的 `authorizationRequest.mode`；缺失或无效的持久化记录会被拒绝，不按当前配置补造。
+
+已移除 `allowedWorkspaceRoots`、`allowedResourceRoots`、嵌入式宿主 `allowedRoots` / `resourceAccessRoots` 以及 `KEIKO_ALLOWED_ROOTS` / `KEIKO_RESOURCE_ROOTS` 环境变量。配置只接受当前字段，不自动清理或回写旧白名单。新 Run 不再保存宿主允许根，历史快照遗留的 `hardAllowedRoots` 不再参与判断；恢复按当前 Session 选择重新解析真实目录，校验目录有效性、当前授权及宿主敏感目录排除范围，不比较旧 Run 的目录快照。更新 Gateway 代码并重启后生效，无需数据库迁移。
+
+### Git 提交与推送
+
+无需新增 `keiko.json` 字段、环境变量或模型选择开关，也不写入数据库。Web 会话页右上角的“文件变更”按钮打开右侧栏（窄屏为右侧抽屉），与执行链路、文件预览和上下文审查互斥：列出当前工作目录的未提交文件及行数，点击文件在侧栏内查看相对 HEAD 的差异（含已暂存与未暂存部分），顶部“Git”按钮打开提交与推送弹窗。侧栏在打开、手动刷新及当前会话任务开始或结束时读取改动和已打开的差异，不在后台轮询；切换会话、Agent、目录或草稿权限后按新上下文重建。Auto access 下位于宿主敏感目录的文件只列路径，不显示差异；差异超过 512 KiB 时只显示开头部分。输入区底栏分支仍为只读，提交或推送后刷新。查看差异、提交和推送只支持仓库根目录；目录或其上下级仍有任务执行时拒绝写操作，当前会话有任务或排队输入时弹窗也禁用写操作。“包含未暂存的修改”默认勾选，会同时提交未跟踪文件，弹窗会列出其中的未跟踪文件数，提交前请在侧栏核对文件列表。提交或推送进行中弹窗不能关闭；单独生成提交信息时关闭弹窗会取消生成。成功后弹窗关闭并刷新侧栏，提交成功但推送失败时保留弹窗并说明已创建的提交。
+
+提交信息留空或点击生成按钮时，使用当前会话的模型（未设置则继承 Agent；草稿使用输入区所选模型）生成 Conventional Commit，标题概括默认使用简体中文。生成使用独立无工具 Pi Session、模型最低可用思考档位，输出上限 8192 tokens，限时 60 秒；只发送有界的文件列表、Stat 和抽样补丁，Auto access 下宿主敏感目录内的文件只列路径。显式设置 `contextWindow` 时先做容量预检。生成失败只显示原因，保留已输入内容。
+
+推送禁止终端与凭据管理器交互，并移除 Gateway 继承的 `GIT_*` 环境变量（包括 `GIT_SSH_COMMAND`、`GIT_ASKPASS`）；认证只能使用 Git 配置中的凭据助手、`core.sshCommand` 或进程可访问的 SSH Agent。以系统服务运行时，这些凭据及提交钩子所需的 PATH 可能与终端不同。接口、限时与失败边界见 [Git 提交与推送接口](./reference/http/git.md)。更新 Gateway 代码与 Web 资源并重启后生效。
+
+### MCP Server 运行状态
+
+mcp.json v1 是配置与凭据的唯一权威，Tool Catalog、连接及发现时间只在内存中保存。每次启动先重新发现已启用 Server，再恢复旧任务；发现失败时对应工具暂不可用。手工编辑文件需重启，管理 API 原子替换文件后立即更新已加载配置；凭据更新不再使用三阶段恢复。
+
+配置和凭据执行摘要由实际内容计算，相同配置在重启后保持稳定；管理 version/credentialVersion 是摘要数值编码，仅比较相等性，不再保证递增。createdAt/updatedAt 表示当前进程装配与状态变化时间。无新增配置字段。
+
+### MCP Catalog 限额
+
+可按需设置以下正整数；省略时使用默认值：
+
+| 字段 | 默认值 |
+| --- | ---: |
+| `maxMessageBytes` | `4194304` |
+| `maxPages` | `100` |
+| `maxTools` | `512` |
+| `maxCatalogBytes` | `4194304` |
+| `maxToolSchemaBytes` | `262144` |
+| `maxToolDescriptionBytes` | `16384` |
+| `maxSchemaDepth` | `64` |
+
+MCP Server 本身不写入 `keiko.json`，配置和凭据统一保存在 `<dataRoot>/mcp.json`。该文件只接受严格 v1 扁平格式；Server 的 `enabled` 是唯一访问开关，不配置 Agent 或逐 Tool 访问策略。可通过 `/v1/mcp/*` API 或 Desktop 的 MCP 管理页面修改。详见 [MCP 管理接口](./reference/http/mcp.md)。
+
+MCP 工具 Schema 在目录发现和宿主执行校验时统一使用同版 `@earendil-works/pi-schema` 与标准格式集；未知类型、损坏声明或无法解析的引用会阻止该 Schema 被缓存。内置、宿主和 MCP 工具在每次执行准备时装配本次参数声明；新调用先复用 Pi 的工具预处理，再通过 `pi-schema` 转换并校验参数（如数字字符串转为数值、单值转为数组、可选 null 处理），在登记及授权前确定执行值。Code Mode 子调用、正式消息投影及恢复核对使用同一准备路径；原始 Pi Entry 保留模型输入，宿主执行与审批只严格检查已登记值，不再转换授权身份。历史来源能由原始值或当前有效值确认时，仍沿用原登记参数；已登记参数不符合当前 Schema 时返回失败，不回写参数或沿用转换后的值执行旧审批。TypeBox 只用于构造参数声明，非 JSON Schema 的细化、编解码器及自定义 `Format.Set()` 格式不适用于工具参数。
+
+无效参数沿用 `TOOL_ARGUMENT_INVALID`，工具结果补充 JSON Pointer 字段路径、失败规则及有界原因：最多 8 条，路径最多 160 个字符，单条原因最多 240 个字符，不向额外诊断或日志复制完整入参。消息投影准备失败时保留原始 JSON，实际执行仍拒绝；恢复遇到参数解析失败标记、截断响应或未完整结束的模型响应时只补失败结果，已有结果不重复执行，未知副作用继续禁止重放。此调整不新增配置字段或数据库迁移，升级 Pi Runtime、MCP Runtime 与 Gateway 产物并重启后生效；源码已接入，尚未构建或运行验收。
+
+### 日志
+
+```json
+{
+  "logging": {
+    "level": "info",
+    "maxHistoryDays": 7,
+    "maxTotalSizeMb": 50
+  }
+}
+```
+
+`level` 接受 `debug`、`info`、`warn`、`error`，省略时默认为 `info`；仅记录该级别及以上的日志。例如 `info` 记录 `info/warn/error`，`warn` 只记录 `warn/error`，排查详细过程时可设为 `debug`。开发与打包版本使用相同默认值，修改后重启 Gateway 生效。
+
+`maxHistoryDays` 和 `maxTotalSizeMb` 必须为正数。日志单文件默认上限为 10 MiB；总容量默认 50 MiB，历史默认保留 7 天。渠道凭据启动告警的终端输出也遵循 `level`；设为 `error` 时不会输出该项 `WARN`。
+
+HTTP 接入与应用生命周期共用 `<dataRoot>/logs/keiko.log`，不依赖 Fastify 的独立日志开关。每个请求由 Gateway 生成 UUID，响应头 `X-Keiko-Request-Id` 和普通 JSON 失败的 `data.requestId` 返回同一标识，SDK 错误保留 `requestId`；扩展页面直接展示请求 ID 和可取得的操作 ID。失败请求统一记录 `HTTP / http.request.failed`：4xx 为 `WARN`，5xx 或非零业务码的 2xx 为 `ERROR`。日志包含方法、路由模板、状态、业务码、来源、资源定位标识、耗时和可取得的脱敏异常链，不记录请求体、完整 URL、查询参数或认证头；成功轮询不写该日志。可用页面上的请求 ID 或操作 ID 搜索活动文件和 `keiko.*.log` 历史文件。
+
+异常对象显式保留错误名称、原始错误码、消息、栈和有界 cause／AggregateError，不再因直接 JSON 序列化丢失关键内容。日志目录创建或文件追加失败时，将脱敏原日志回退到 stderr，并记录 `FileLogger / log.file.write_failed` 及目标路径和原因；故障说明每 30 秒最多一次，原日志逐条保留。stderr 也不可用时不改变业务结果。
+
+渠道规范化消息的入站决策写入 `MessageChannel` 日志：接收与忽略以 `INFO` 记录，拦截与失败以 `WARN` 记录。日志包含渠道、账号、发送者 ID（企业微信为 `userid`）、会话类型及 `outcome` / `reason`，默认日志级别即可排查发送者和访问策略；不包含消息正文或原始帧。
+
+任务执行及启动恢复产生的失败在终态提交后，以 `ERROR` 级别写入 `TaskRuntime` 的 `run.failed` 日志，包含 `runId`、`sessionId`、`agentId`、`modelId`、模型轮数、稳定错误码及可取得的脱敏详情。可用 Desktop 显示的任务 ID 查找对应日志，无需开启 `debug`。失败收口本身异常且无法完成持久化时，记录独立的 `run.error` 诊断，不表示失败终态已提交；不记录任务正文、模型请求上下文或 API Key。
+
+扩展宿主统一操作记录 `Extension` 日志：受理时为 `INFO extension.host.operation.accepted`，结果收口为 `extension.host.operation.finished`，成功 `INFO`、阻塞 `WARN`、失败 `ERROR`。操作在静态预检前建立，预检失败也保留操作 ID、`failedPhase`、具体阻塞插件和脱敏异常。日志包含来源（页面／命令行／管理接口／自动恢复／卸载）、受理与结束时间、耗时和可取得的 Run／调用定位信息；在途工作按 Run 工具引用与未退出扩展调用记录阻塞详情；普通 Run 不持有扩展引用。阻塞详情最多记录前 16 项并保留总数。宿主故障记录 `ERROR extension.host.fault`，卸载另记录 `extension.remove.started/finished/failed`，覆盖预检前及文件清理阶段的错误。全部启用目标参与统一预检，其他插件不兼容也可能阻塞当前卸载；版本诊断显示具体插件及当前／要求的 Keiko 或 Extension API 版本，HTTP 统一映射 `51032 EXTENSION_API_INCOMPATIBLE`（400）。
+
+扩展静态预检、激活和超时使用 `extension.preflight.failed`、`extension.activation.failed` 记录具体实例与原因；共享子进程在归一化激活错误前通过有界 IPC 保存脱敏原始异常摘要。子进程创建和启动失败记录 `extension.host.process.failed`、`extension.host.start.failed`，握手前最多保留 16 KiB stderr 启动诊断；握手后的扩展日志继续走 IPC，作者消息以脱敏、去控制字符、最多 512 字符的 `logMessage` 保留，其他字段继续采用白名单。状态轮询不重复写操作日志，不采集配置、工具参数、业务正文或凭据，扩展作者须遵守相同诊断约束。上述日志遵循现有 `logging.level`，默认 `info` 即可排查；源码已接入、尚未运行验收，重新构建受影响的 Protocol、Gateway、Gateway Client、Web 并重启 Gateway、刷新页面后生效，不新增配置字段。接口及历史记录语义见[扩展管理](./reference/http/extensions.md#宿主状态和统一操作)。
+
+启动 stderr 在子进程 stdio 全部关闭后以 `extension.host.start.stderr` 记录，避免进程 exit 早于最后一段输出导致遗漏。宿主故障恢复自身失败使用 `extension.host.recovery.failed`。作者日志字段在发送前限制为 8 KiB，超限字段被省略，不将超大日志交给业务 IPC 协议处理。
+
+普通模型请求结束后，以 `INFO` 记录 `TaskRuntime` 的 `model.request_finished`，包含关联标识、整次请求耗时 `requestDurationMs`、首段有效输出耗时 `firstTokenMs`、首段输出后的耗时 `generationDurationMs`、可取得的 `outputTokens` 和结束原因。首段有效输出包括正文、可见推理或工具参数；尚未收到时后两项耗时为 `null`，用量不可得时为 `null`。计时采用单调时钟，在请求结束时冻结，不含结束后的事件落库与工具执行；超时或中止也保留已有观察。取消终态已提交时，迟到的请求统计只记日志，不追加事件。日志不包含正文或工具参数，无法据此补造精确 token 吞吐率。
+
+#### 系统 Trace
+
+内置 OTel SDK 将观察写入 `<dataRoot>/data/telemetry.sqlite`，与 global/Agent 业务库隔离，路径不受 `DB_PATH` 影响。以下可选字段由配置解析器校验，省略时使用默认值，修改后重启 Gateway 生效：
+
+```json
+{
+  "telemetry": {
+    "traces": { "enabled": true, "maxHistoryDays": 7 }
+  }
+}
+```
+
+| 字段 | 默认值 | 校验与生效方式 |
+| --- | --- | --- |
+| `telemetry.traces.enabled` | `true` | 布尔值；关闭后不产生新观察，仍可查询已有观察与统计，并继续到期清理；统计随样本到期而减少 |
+| `telemetry.traces.maxHistoryDays` | `7` | 正安全整数；按每个 Span 首次成功落盘时间保留，不设置数据库大小策略 |
+
+关闭且尚无观测库时，不为查询创建库。现存观测库只校验当前版本 0 的格式，不自动重建旧库。业务实体删除后观察仍按独立时间策略保留，另可通过 `DELETE /v1/system/traces` 清除；格式或存储故障只使观察降级，不阻止业务启动，不删除原文件。
+
+待落盘队列与唯一在途批次共用最多 2048 Span / 8 MiB；每批最多 256，满批或最早待写项等待 1 秒后提交。失败批次丢弃，不自动重试。这些是内部内存常量，不是容量保留策略，也不提供对应配置。OTLP 后续再实现；当前不提供远程配置，不因 `OTEL_EXPORTER_*` 环境变量自动外发。详见 [Trace API](./reference/http/traces.md)。
+
+会话统计统一从独立观测库及待写 Span 读取，`maxHistoryDays` 决定可统计样本的保留范围。清除 Trace 也清除这些统计依据，无有效样本时为 null。
+
+企业微信入站决策日志记录经校验的发送者 `userid`、Peer 类型、处理结果和固定原因，不记录消息正文、群聊 ID、Secret 或原始回调帧；Trace 使用独立的元数据白名单。
+
+## 会话路由
+
+### 会话标题自动生成
+
+新建普通本地会话未指定标题时默认启用自动命名，不新增 `keiko.json` 字段、环境变量或模型选择开关。首个实际输入 Run 提交时保存输入前 40 个 Unicode 码点作为临时标题，提交成功后登记当前进程的内存候选；后台每秒读取候选，串行调用触发 Run 的模型生成一次标题，仅传入首条用户文本（最多 4000 个 Unicode 码点），不包含第一次回答、图片、工具内容、档案或记忆。使用 Pi 声明的最低可用思考档位，支持关闭时关闭，不修改正文会话或模型的持久化设置。
+
+自动标题最多 40 个 Unicode 码点，包含空格与标点；独立模型调用超时为 15 秒，输出预算最多 2048 tokens。生成失败或无效输出保留临时标题，不自动重试，也不影响正文 Run；纯图片无文字保留“图片消息”。手动改名或清空标题会取消已排队或正在生成的候选，迟到结果不覆盖用户操作；已有实际输入的会话清空标题后不再触发命名，首个实际输入前标题为空则按未命名处理。主会话和渠道会话不参与模型命名。只有标题保存在对应 Agent SQLite 的 `sessions` 表；生成状态不持久化，失败、停机后不补做，旧待办也不恢复。代码更新需构建并重启 Gateway 后生效。
+
+Web 对待生成标题不再定时刷新会话列表；首次提交、任务事件触发的快照校准、任务结束、回到页面及主动刷新时按需同步。若标题在最后一次同步后才生成，保留临时标题，直到下次按需刷新；不向已结束 Run 的 SSE 追加事件。
+
+### 历史会话自动清理
+
+session 对象接受以下字段（读取磁盘存量配置时兼容忽略旧版 `mainKey`）；dmScope 的归并规则见下一节：
+
+| 字段 | 默认值 | 约束 |
+| --- | --- | --- |
+| `dmScope` | main | main / per-channel-peer / per-account-channel-peer。 |
+| `historyCleanup.enabled` | true | 布尔值，控制尚未登记删除任务的历史到期发现。 |
+| `historyCleanup.retentionDays` | 30 | 正安全整数，仅归档历史按实体 createdAt 起算，expiresAt 动态计算。 |
+
+```json
+{
+  "session": {
+    "historyCleanup": { "enabled": true, "retentionDays": 30 }
+  }
+}
+```
+
+自动清理默认开启，`retentionDays` 必须为正安全整数，缺省为 30。外部渠道会话（包括 `main` 共享私聊会话）被重置后，旧实体转为 archived，按自身 createdAt + retentionDays 动态计算 expiresAt；任务、投递更新和查看历史不延期。active 的当前会话和普通独立本地会话不纳入自动清理，expiresAt 为 null。配置重启 Gateway 后生效，archived 按新保留期计算；关闭后仍继续推进已登记的删除任务。
+
+到期后先持久化全局 session.delete Job，再以本地事务写取消意图并关闭旧队列和结果投递，Session 始终保持 archived，再取消全部未结束任务及待决审批，最后由同一 Job 删除实体、登记消息清理并移除会话目录。等待审批、中断、排队和待投递不会阻止清退。物理执行或发送仍在途时，保持冻结并延后物理删除；不删除工作目录或用户文件。清退按原始 createdAt 计算，已有删除任务的 expiresAt 投影不晚于请求时间，延长保留期不撤销清退。删除由全局 jobs 统一管理；未解决 Job（含 failed/blocked）持续保持冻结，运行中断后按原 Job 显式重试。
+
+后台每小时发现新到期历史，每分钟续做冻结记录，每轮最多推进 50 个候选；启动恢复前先冻结到期历史。生命周期和查询错误见[会话接口](./reference/http/sessions.md)。
+
+### 路由与归并范围
+
+所有会话路由键统一采用固定 6 段格式 `agent:<agentId>:<channel>:<account>:<kind>:<targetId>`。普通“新建会话”创建独立本地会话（`agent:<agentId>:keiko:desktop:local:<routeId>`）。未配置 `session` 时，归入同一 Agent 的外部私信默认不隔离（`dmScope = "main"`），汇入同一共享私聊会话 `agent:<agentId>:shared:shared:direct:shared`。群组和频道按渠道、Peer 与 Agent 独立归并（`agent:<agentId>:<channel>:shared:group:<groupId>`），不受 `dmScope` 影响，也不按账号拆分历史。
+
+根配置可声明 `session.dmScope`。`dmScope` 仅决定外部私聊如何共用历史，不限制授权用户执行会话控制指令。下表比较三种私聊策略：
+
+| 配置值 | 中文名称 | 固定 6 段 SessionKey | 共享边界 |
+| --- | --- | --- | --- |
+| `main` | 不隔离（默认） | `agent:<id>:shared:shared:direct:shared` | 路由至同一 Agent 的所有外部渠道、机器人账号和用户私信共用同一会话历史。 |
+| `per-channel-peer` | 按渠道和用户隔离 | `agent:<id>:<channel>:shared:direct:<peerId>` | 同渠道内相同用户 ID 跨机器人账号延续历史，不同用户隔离。 |
+| `per-account-channel-peer` | 按机器人和用户隔离 | `agent:<id>:<channel>:<accountId>:direct:<peerId>` | 不同机器人账号与不同用户的私聊历史均严格独立。 |
+
+这里的“渠道”是 `wecom` 等渠道类型，“机器人账号”是 `channels` 中配置的一份接入实例（账号 ID 保留词 `shared` 不可使用），“用户 ID”是渠道提供的 Peer ID。不同 Agent 始终隔离，群组和频道不受 `dmScope` 影响（跨会话长期知识通过内置 Agent 级文件记忆共享）。
+
+例如企微机器人 A、B 都路由到同一 Agent，且采用相同的 `dmScope`：小王私聊 A、B，小李私聊 A。`main` 下三段私聊共用一份历史；`per-channel-peer` 下小王共用一份、小李独立一份；`per-account-channel-peer` 下三段私聊各自独立。
+
+账号默认 binding 或精确用户 binding 的 `session.dmScope` 可以覆盖根配置；精确 binding 未声明时直接使用根配置，不继承账号默认 binding。显式的 `main` 也会覆盖根配置。通过渠道配置页或 API 保存的企业微信 binding 在线生效，已接收消息与已有 Run 保留原路由；根 `session` 设置和手工文件修改仍需重启。
+
+三种模式均允许通过现有渠道访问策略授权的用户发送独立 `/clear`、`/new` 或 `/compact`，无需额外开关或二次确认。`/clear` 和 `/new` 开启同一路由的新一代会话、保留旧历史；`main` 下所有共享私聊入口的后续新消息均进入新的共享私聊会话，旧任务与已接收的队列继续绑定旧会话。`/compact` 压缩当前会话上下文，复用队列与单 Session 并发控制。指令带附加内容或引用时按普通输入处理，`/stop` 仍只允许停止来源匹配的任务。
+
+```json
+{
+  "session": { "dmScope": "per-channel-peer" },
+  "bindings": [
+    {
+      "agentId": "main",
+      "match": { "channel": "wecom", "accountId": "corp-bot-1" },
+      "session": { "dmScope": "per-account-channel-peer" }
+    },
+    {
+      "agentId": "main",
+      "match": { "channel": "wecom", "accountId": "corp-bot-1", "userIds": ["alice"] },
+      "session": { "dmScope": "main" }
+    }
+  ]
+}
+```
+
+该片段仅展示路由增量，实际使用仍需配置 Agent、渠道账号、访问控制及凭据。`channels` 或账号内不能声明 `session`，纯群组 binding 也不能声明 `session.dmScope`；未知字段、`null` 和无效枚举以 `CHANNEL_CONFIG_INVALID` 拒绝。不同来源共享历史时会相互进入模型上下文；`runtimeKey` 只区分本次执行身份，不隔离已共享的内容。
+
+## 企业微信渠道
+
+Web／Desktop 设置中心的“渠道配置”（`/settings/channels`）当前只提供企业微信，可新增、编辑或移除多个机器人账号，配置 Bot ID、欢迎语、思考摘要、私聊和群聊访问策略、群单独设置、默认及精确智能体路由、私聊会话范围。账号 ID 创建后不可原地修改。页面中私聊访问仅提供“允许所有用户”（新建账号默认）和“仅允许名单中的用户”，群聊访问默认关闭；渠道根和账号开关也需同时启用。
+
+页面支持将账号配置、路由和 Secret 一并填写并通过“保存配置”一次提交（提交时先保存非敏感配置，再按账号独立提交 Secret）；非敏感字段仍写入 `keiko.json`，Secret 仍写入独立的 `config/channel-credentials.json`，只显示“已配置／未配置／读取异常”，不会回显正文或写入浏览器存储。账号移除不会删除独立 Secret 或历史任务；历史队列仍遵守账号生命周期规则。账号配置仅保存在 `keiko.json` 中，同一账号 ID 可直接修改 Bot ID 或连接地址；认证状态只在内存中保存，重启后重新认证。消息账号从各 Agent 库现存入站记录中发现；账号配置移除且记录全部回收后不再展示历史账号。接收序号仅在所属 Agent 库自动生成，同一 Session 仍按本地序号 FIFO 排队；账号状态接口不再返回 `lastInboundSeq`，账号收口在暂停入站、认领和投递后直接按待处理状态筛选。此行为不新增配置项。
+
+普通设置和路由保存后在线应用，只重建受影响账号的连接，无需重启 Gateway；Secret 保存后也会在线重建对应账号的连接并重新认证，移除 Secret 则关闭连接。应用前暂停受影响账号的新入站、队列认领和投递，等在途操作与旧连接退出后替换配置。更换 Bot ID 或规范化后的 endpoint 时，先结束旧的未开始消息并放弃未完成投递，原因记为 `CHANNEL_ACCOUNT_RECONFIGURED`，再允许新机器人连接、认证；在线身份变化比较变更前后的配置；消息不保存历史机器人身份，停机期间改动同一 account_id 后，待恢复消息使用当前已认证配置。只修改 Secret 不触发机器人更换收口。已有 Run 不被取消，历史消息保留固化路由；停用、移除及撤权沿用原生命周期规则。配置与 Secret 保存按服务端队列串行执行，关闭 Gateway 会等待当前应用操作并阻止重新建立连接。
+
+页面每 10 秒刷新当前实例的运行状态，保存后立即刷新一次，状态刷新不会覆盖配置草稿。在线应用表示新设置已装配并按门禁尝试连接，认证结果仍以账号状态为准。文件已保存但在线应用失败时单独提示，允许再次保存配置重试，无需重新输入已保存的 Secret；旧连接未成功释放时不启动同账号新连接。保存按整份 `keiko.json` 修订核验，若其他页面或外部编辑已修改配置，会拒绝覆盖并要求重新加载、合并；Secret 正文单独保存，不参与非敏感配置修订。宿主显式注入 `AppConfig.channels`、`AppConfig.bindings` 或 `AppConfig.channelAdapters` 时仅供查看。手工修改渠道文件以及根 `session`、时区等启动配置仍需重启；渠道在线保存不会热更新这些根设置。未新增配置字段、环境变量或数据库表，接口见[渠道 API](./reference/http/channels.md)。
+
+渠道根和账号都设为 `enabled: true` 时才会尝试连接，还须有 botId 和有效凭据。以下为渠道与路由增量，应合入已有模型配置，保留 modelProviders、模型绑定和其他字段：
+
+```json
+{
+  "version": 1,
+  "agents": [
+    { "id": "main", "modelId": "openai-main/model-a" },
+    { "id": "software-engineer", "modelId": "openai-main/model-a" }
+  ],
+  "channels": {
+    "wecom": {
+      "enabled": true,
+      "accounts": {
+        "corp-bot-1": {
+          "enabled": true,
+          "botId": "bot_xxx",
+          "reasoningDisplay": "summary",
+          "dmPolicy": "allowlist",
+          "allowFrom": ["zhangsan", "lisi"],
+          "groupPolicy": "allowlist",
+          "groupAllowFrom": ["wr_engineering"],
+          "groups": {
+            "wr_engineering": {
+              "allowFrom": ["zhangsan"],
+              "reasoningDisplay": "off"
+            }
+          }
+        }
+      }
+    }
+  },
+  "bindings": [
+    {
+      "agentId": "main",
+      "match": { "channel": "wecom", "accountId": "corp-bot-1" }
+    },
+    {
+      "agentId": "software-engineer",
+      "match": {
+        "channel": "wecom",
+        "accountId": "corp-bot-1",
+        "groupIds": ["wr_engineering"]
+      }
+    }
+  ]
+}
+```
+
+channels.wecom 根只接受 enabled 和必填的 accounts 对象，enabled 缺省为 false。账号 ID 为 1–64 个小写字母、数字、`_`、`-`，首字符须为字母或数字；同一份当前配置中的不同账号不能声明相同的规范 endpoint/botId 身份；从配置移除旧账号后，可用另一个账号 ID 接入同一机器人。
+
+账号字段：
+
+| 字段 | 默认值／约束 |
+| --- | --- |
+| `enabled` | false；根开关和账号开关必须同时为 true。 |
+| `botId` | 可省略以保存未完成配置，但连接时必须有有效的机器人 ID。 |
+| `endpoint` | wss://openws.work.weixin.qq.com/；只接受 wss URL，不含凭据、query 或 fragment。 |
+| `welcomeMessage` | 可选欢迎语；非空、无首尾空白，最多 1000 个 UTF-8 字节。省略时使用“我是 Keiko。想了解功能或设置助手，可以发送‘设置一下助手’，也可以直接交代任务。”，只在路由与访问控制通过的进入聊天事件发送。 |
+| `reasoningDisplay` | summary；只接受 off/summary。 |
+| `dmPolicy` | disabled；只接受 open/allowlist/disabled。 |
+| `allowFrom` | 仅在 dmPolicy=allowlist 时可声明，且必须为非空、无重复的用户 ID 数组。 |
+| `groupPolicy` | disabled；只接受 open/allowlist/disabled。 |
+| `groupAllowFrom` | 仅在 groupPolicy=allowlist 时可声明，且必须为非空、无重复的群 ID 数组。 |
+| `groups` | 按群 ID 保存覆盖项，每项只接受 allowFrom/reasoningDisplay；groupPolicy=disabled 时不能配置非空 groups。 |
+
+`groups.<groupId>.allowFrom` 可进一步限制群内发送者，声明时必须为非空、无重复的用户 ID 数组；群策略为 allowlist 时，groups 中的群也必须出现在 groupAllowFrom 中。所有 ID 精确匹配，Keiko 暂不支持 pairing。
+
+`bindings` 中不带 `userIds/groupIds` 的规则是账号默认 Agent；精确用户或群路由分别使用非空、无重复的 `userIds` 或 `groupIds`，二者不能同时出现。绑定选择 Agent，并可覆盖私信 `dmScope`；它不会自动授予访问权限。已启用账号必须具有有效默认路由；停用账号可暂缺默认路由。永久删除智能体会移除其所有默认/精确绑定并停用受影响账号，Secret 保留，须用户确认路由后显式启用。
+
+match 必须包含 channel=wecom 和已声明的 accountId，同一账号默认规则或同一用户／群的精确规则不能重复。精确规则优先于账号默认规则。当前账号还必须有一条账号默认 binding，且该账号全部 binding 的目标 Agent 都已装配；否则连接即使建立，入站仍按 CHANNEL_ROUTE_INVALID 隔离，不会自动回退 defaultAgentId。
+
+`reasoningDisplay` 控制企业微信回复中的思考摘要：缺省为 `summary`，私聊和群聊均展示模型供应商实际返回的可见思考内容；设为 `off` 时仍发送正文，但静默跳过思考事件。账号级设置可被 `groups.<groupId>.reasoningDisplay` 覆盖。思考摘要会与正文一起遵守企业微信的字节上限，超限时优先保留正文。
+
+企业微信 Secret 不得写入 `keiko.json`，放在 `<dataRoot>/config/channel-credentials.json`：
+
+```json
+{
+  "version": 1,
+  "channels": {
+    "wecom": {
+      "corp-bot-1": { "secret": "替换为真实 Secret" }
+    }
+  }
+}
+```
+
+完整的账号身份、停用和历史队列行为见[渠道 API](./reference/http/channels.md)。
+
+手工创建渠道凭据时，POSIX 文件权限建议设为 `0600`，父目录设为 `0700`；读取校验要求组用户和其他用户没有任何权限。凭据文件权限、格式或读取异常时，Gateway 启动会向终端和 `<dataRoot>/logs/keiko.log` 输出 `WARN`，包含文件路径；权限异常还会包含当前权限和 `chmod` 修复命令。告警不包含 Secret，也不阻止 Gateway 的其他功能启动，但渠道仍按原有凭据校验规则隔离。修复后可通过渠道配置 API 重新保存配置触发连接重建，或重启 Gateway 后重试连接。
+
+## 凭据与常见错误
+
+以下内容都不能出现在 `keiko.json` 中：`apiKey`、`token`、`secret`、`password`、`credential`、`auth` 等凭据字段。Gateway 会递归检查键名，即使字段位于嵌套对象中也会拒绝加载。
+
+扩展通过后台 `context.secrets` 管理自身凭据；宿主按完整包名限定存储，不提供跨扩展枚举或 Gateway 管理密钥。配置只写输入经 `configure(input, context)` 保存，不进入普通配置或响应；保存后显式 apply 生效，详见下文扩展数据与密钥。
+
+| 文件 | 内容 |
+| --- | --- |
+| `<dataRoot>/config/gateway-token` | Gateway Bearer Token，由安装命令自动生成。 |
+| `<dataRoot>/config/model-credentials.json` | Provider API Key。 |
+| `<dataRoot>/mcp.json` | MCP Server 配置与凭据。 |
+| `<dataRoot>/config/channel-credentials.json` | 企业微信等消息渠道 Secret。 |
+
+排错时先确认 JSON 合法、字段拼写正确、ID 引用已声明对象，再查看：
+
+```bash
+keiko gateway status --json
+tail -f ~/.keiko/logs/keiko.log
+```
+
+典型问题包括：
+
+- `SETTINGS_INVALID`：未知字段、版本不是 `1`、类型错误、重复 ID 或把凭据写进了 `keiko.json`。
+- Agent 引用未配置模型：补充 `modelProviders`、模型凭据和 `providerId/modelId`，或使用 Desktop 模型配置页面完成绑定。
+- 渠道无法连接：确认渠道根/账号均已启用、`bindings` 指向已声明 Agent，并且独立凭据文件存在且权限正确。
+
+## Extension 配置
+
+在 `/settings/extensions` 管理安装和分域启停。扩展的安装产物、私有数据和密钥由宿主数据目录管理。[安装流程](./extension-development.md#打包和安装)
+
+```json
+{
+  "version": 1,
+  "extensions": {
+    "@keiko-example/keiko-extension-project-tree": {
+      "version": "1.0.0",
+      "host": { "enabled": true },
+      "client": { "enabled": true }
+    }
+  },
+  "agents": [{ "id": "main" }]
+}
+```
+
+| 字段或位置 | 默认值与校验 | 生效边界 |
+| --- | --- | --- |
+| `extensions` | 完整 npm 包名对应一个设置对象，缺省空对象 | 安装后显式选择版本并启用 |
+| `extensions.<包名>.version` | 必填，已安装的精确 SemVer | Host 重启扩展后生效，Client 目录在保存后同步 |
+| `extensions.<包名>.enabled` | `false` 强制关闭两域，`true` 为两域提供启用默认值，缺省默认关闭 | 各域可通过自身开关覆盖启用默认值 |
+| `extensions.<包名>.host.enabled` / `client.enabled` | 可选布尔值，缺省跟随整包启用默认值 | 分域生效，纯 Client 包独立运行 |
+| `extensions.<包名>.client.artifactDigest` | 可选 SHA-256，由保存启用设置时固定产物 | 同版本安装新摘要后重新保存以更新 Client |
+| `extensions.<包名>.configVersion` / `config` | 普通值匹配目标 Schema，按 Schema 填显式默认值。config 缺省空对象 | 新实例读取固定快照 |
+| `extensions.<包名>.configurationRevision` | 宿主保存只写输入时生成的不透明 UUID | 用于判断是否需重启扩展 |
+| `extensions/<编码包名>/packages/<版本>/<摘要>/` | 已核验的不可变安装树 | 安装、激活及读取公开资源时核验相应摘要 |
+| `extensions/<编码包名>/data/` | 首次 Host 使用时建立私有目录 | 跨版本、激活、卸载和同名重装保留 |
+| `runtime/extension-host.json` | 进程所有权记录 | 确认子进程退出后清除 |
+
+编码包名使用 `encodeURIComponent(完整包名)`。Client 在管理操作后及文档可见时同步目录，文件手工编辑仍按 Gateway 的配置读取边界生效。历史配置文件中残留的已废弃 `uiComposition` 字段在读取时兼容忽略，不自动回写磁盘，并在下次保存配置时省略。公开 Client 资源仅包含入口可达的安装白名单，目录管理接口要求认证。
+
+配置不兼容仍使用 `EXTENSION_CONFIG_INCOMPATIBLE`（HTTP 数字码 `51031`）。保存或应用失败时，扩展中心显示扩展 ID、目标版本及具体原因：`configVersion` 的当前值与目标 Schema 版本、目标未声明配置，或首个不符合 Schema 的字段路径和规则，例如 `$.endpoint：缺少必填字段（required）`。已记录的配置诊断同时显示在对应扩展条目中；诊断不回显配置值、枚举或常量正文。校验与默认值规则保持不变。
+
+### 扩展数据与密钥
+
+后台 `context` 提供 extensionDirectory、dataDirectory 和 secrets；Web 不取得目录和密钥。普通配置为 `context.configuration` 的固定快照。密钥通过 `context.secrets.get/store/delete` 访问本扩展自己的 `.keiko-secrets.json`，总量 256 KiB；文件 0600、目录 0700，原子替换并同步落盘，拒绝链接。该文件为本地账户权限保护的存储，不承诺系统钥匙串加密。
+
+密钥不得进入 keiko.json、日志、Run、事件或 Web 目录。配置 Schema 的 inputSchema 是封闭的只写字符串输入；保存时独立提交 inputs，由 configure 幂等保存，不执行 activate、不开放业务 API，也不在配置阶段联网。留空省略输入、保留原值。保存先写普通目标与非敏感 configurationRevision；密钥保存失败不回滚普通目标，不自动重试，管理引用保持到实际退出。重启扩展后由新实例读取新值。
+
+宿主不为扩展创建业务表、KV 或事务；业务数据格式、兼容和迁移由作者负责。重建宿主只初始化资源和注册处理器，不自动重放业务。subscriptions 接受 Disposable，按逆序清理；context.signal 和 call.signal 分别绑定实例与单次调用。
+
+### 共享扩展宿主与在线应用
+
+每个 Gateway 按需创建一个后台 Extension Host，多扩展共用进程，受信代码不构成安全沙箱。启动环境只继承系统基础变量，不继承 NODE_OPTIONS 或 Gateway 认证变量。
+
+Host 通过 `restart`（界面「重启扩展」）应用配置。操作先关闭新引用，核对 Run 工具占用，再等待在途调用排空，最多 5 秒。卸载同样检查在途调用和工具引用。已记录的未知结果用于核对原调用。前置检查受阻时保留旧实例。旧宿主使门面失效并在 5 秒内清理，由监督器确认进程退出。随后应用候选配置并激活启动项，按需候选显示为「待触发」。首次静态贡献请求或必需服务依赖可以启动共享进程。[事件和触发规则](./extensions/lifecycle.md#激活事件)
+
+Host 按必需服务顺序激活，最多并发 4 项。同代并发请求共享激活。单项入口预算 2 秒，含依赖与等待的总预算 10 秒，握手预算 5 秒。命令和 RPC 的调用预算为 30 秒，含激活等待。Agent 永久删除及对应 Job 重试预算 15 分钟。执行引用保留至物理退出。类型化 JSON 请求 256 KiB、结果 32 MiB、深度 128。图片单独计量并以私有分片传输。watch 从持久事件或队列快照读取，绑定取消并释放订阅。
+
+进程每秒检查健康，连续 5 秒未响应判故障；5 分钟内前两次故障各等待 1 秒恢复，第三次停止恢复。版本不匹配、所有权不明或必要存储收口失败直接阻塞。自动恢复使用最后接受的配置快照重建宿主，存在在途引用或初始化失败的扩展保持隔离。普通 Run 可继续，已记录的未知结果留在原调用记录中。Gateway 停机禁止恢复，Runtime 与宿主回收并行。Node 使用 fork，SEA 使用同一可执行文件内部入口；POSIX 受管终止，Windows Job guardian 管理进程树。
+
+### 本地扩展手动更新
+
+```sh
+keiko extension install ./extension.tgz
+keiko extension install 'https://example.com/extension.tgz'
+keiko extension list
+keiko extension enable @publisher/keiko-extension-name --version 1.0.0
+keiko extension restart
+keiko extension update @publisher/keiko-extension-name
+keiko extension disable @publisher/keiko-extension-name
+keiko extension restart
+```
+
+来源支持 registry 包名及版本、Gateway 主机上的已构建目录、标准本地 `.tgz` 和 HTTP(S) npm 归档直链。宿主按标准 npm 文件清单归档目录并跳过作者脚本。扩展中心输入框自动识别下载 URL，由 Gateway 主机下载；允许查询参数及 HTTP(S) 重定向，地址无须以 .tgz 结尾，但响应必须是标准 npm tarball，不能是网页或 ZIP。URL 不得内嵌账号密码，直链请求超时为 120 秒，根包沿用 64 MiB 上限。URL 来源随安装记录保存，不新增 keiko.json 配置或改变存储目录；安装后保存目标，Host 通过重启扩展生效。
+
+作者使用普通 pnpm build/pack/publish，用户无需另装 pnpm 或 TypeScript。宿主随包分发标准 npm 解析库，读取 npmrc 的 registry/认证，固定生产依赖并禁用安装脚本、bin links。预检展示兼容性、权限、依赖和摘要；提交使用相同来源及 expectedRevision/expectedDigest，变化后重新审阅；URL 与本地包同版本内容变更也必须重新预检。
+
+CLI 的 list、install、update、enable、disable、uninstall 负责管理，restart 与 host status 负责共享宿主。离线安装、保存和卸载取得同一实例锁，不激活扩展；离线不支持 restart。在线操作退出码 0 成功、1 失败、2 阻塞、3 等待超时。安装/更新不会自动选择新版本或恢复业务。
+
+### 数据格式与存储边界
+
+v5 沿用既有 SQLite 表、列和迁移链。可选 `activationEvents` 随 `extensions.record` 中的包清单保存。旧记录省略事件时使用启动激活。卸载移除当前启用设置和安装树，保留 `data/` 与密钥归属。历史安装中的旧清单可读取，运行需要适配当前契约。会话、项目、Agent、Run 审计、Vault 和浏览器 `keiko.preferences` 中的实例偏好保留。
+
+扩展安装树与私有数据目录已调整至 `<dataRoot>/extensions/`。在 `0.2.x` 周期内，Gateway 启动或执行离线 `keiko extension` 管理命令时，在取得实例锁并确认遗留扩展宿主退出后，若检测到旧目录 `<dataRoot>/data/extensions/` 且尚未迁移，会自动将其下的 `packages/` 与 `data/` 以临时目录原子拷贝至 `<dataRoot>/extensions/`（不覆盖新目录已有目标），并写入 `extensions/.legacy-migrated-v1.json` 标记；旧目录保持只读并保留供回退。该兼容迁移逻辑计划在 `0.3.x` 移除，届时不再生成并自动清理遗留标记文件。
+
+### Agent 工具与启动
+
+`agents[].extensionTools` 与嵌入式 `agentConfig.extensionTools` 可选，缺省无选用工具。它是稳定工具名到 `allow`、`ask` 或 `deny` 的对象。例如 `{"ext/%40keiko-example%2Fkeiko-extension-project-tree/count_projects":"ask"}`。Agent 管理的配置接口整体替换此对象，`{}` 清除选用。设置保存后对后续执行生效。Run 准备时，选为 `allow` 或 `ask` 的静态工具可以触发已应用的 Host。激活成功后工具进入本次 Run 快照，执行退出时释放引用。
+
+模型侧名称按内置、MCP 与扩展来源映射，最长 64 字符。稳定内部名用于策略、审批及审计。旧 `extension/` 和当前 `ext/` 的未完成扩展调用遵守未知副作用与代际校验，历史已确认事实继续可读。Vault 写入保持逐次审批，`secretBindings` 仅用于受管 MCP。
+
+Client 开放 `sidebar.left.project`、`sidebar.left.project.action`、`sidebar.right.tab` 与 `settings.section`。`sidebar.left.project` 为单值插槽，按 Client 依赖规划加载顺序由后者覆盖前者，无扩展贡献或渲染失败时回退内置项目树。视图和动作绑定当前文档和激活身份。可在 `keiko.activationEvents.client` 中声明首次展开右侧栏或首次进入扩展中心时激活。目录使用 `extension-client/3`，模块使用 `/v1/extension-assets/<编码包名>/<摘要>/<激活键>/*`，客户端为每次加载附上独立的文档激活后缀。每文档最多加载 64 个入口。清理超时或模块预算用尽时刷新文档。更换连接凭据或发现持久实例变化时重建已加载扩展的文档。
+
+## 聊天图片输入
+
+Gateway 声明 `chat-images` 能力后，Desktop 与 Web 输入区支持选择、粘贴、拖拽静态 PNG、JPEG、WebP，支持纯图片和文字加多图。当前为宿主固定限制，不新增 keiko.json 字段：每条最多 4 张，单张最多 10 MiB，总计最多 20 MiB，单张最多 2500 万像素。客户端读取 `GET /v1/attachments/limits`，后端独立校验实际格式、解码和像素，全服务最多同时解码 4 张上传。附件不再区分草稿和已发送状态，取消原 40 MiB 草稿配额及 pendingTtlMs；当前不新增会话文件总量上限。
+
+附件原图保存在 `<dataRoot>/agents/<agentId>/sessions/<sessionId>/attachments/<attachmentId>.<实际后缀>`，没有日期目录和共享 Blob；临时写入使用同目录隐藏文件，完成后独占发布。所属 Agent SQLite 的 attachments 表只登记文件和 Session，不保存 Run/队列绑定或保留标志。业务附件清单保存在输入载荷和正式用户消息正文中，Run.attachments 从原始输入正文投影，runs 表不另存附件列。目录和文件按私有权限创建，不扩大通用文件授权。新增 Pi Entry 图片字节外置，同记录的 keikoAttachments v1 清单保存恢复位置及描述；文件准备先于业务事务，执行恢复再还原原生图片块。持久化图片必须使用外置附件及恢复清单。宿主继续对 Pi 实例施加 images.autoResize=false，不写用户设置文件，避免原始输入转码造成摘要漂移；供应商限制以远端响应为准。
+
+所有 ready 文件随 Session 保留，同会话允许复用。移除草稿、队列取消、消息编辑及 Run 失败不删除文件，客户端只释放预览和选择。附件没有独立删除接口。每分钟、有界维护只处理 staging/deleting；删除 Session 或历史自动清理仍复用整目录异步清理，并等待在途归档与读取退出。关闭 Gateway 停止维护并等待资源释放。桌面草稿仍只在页面内存中按会话/项目入口保存；发送失败保留附件 ID，导航中止未完成上传，已成功的迟到上传留在原 Session。
+
+实际模型需声明 image 输入能力；配置中的 vision 标签参与 Pi 模型输入能力映射。含图片的新输入不支持时直接返回 `MODEL_IMAGE_UNSUPPORTED`，不会自动换模型或忽略图片。切换为不支持图片的模型后，若有效 Pi 上下文仍有图片，在推理前明确失败。渠道、扩展入站图片以及 GIF、SVG、HEIC 和远程 URL 暂未接入。
+
+附件按 Session 登记，Run 与初始用户消息统一读取原始输入正文中的附件清单，`runs` 不保存附件副本。配置不变；代码更新需更新 Gateway 产物、重启并刷新客户端，数据库升级遵循本页说明的数据保留与版本迁移要求，当前迁移能力见[数据库 DDL 维护](./database-schema.md)。模型绑定对新 Run 生效，恢复重新解析当前配置。接口与错误码见[聊天图片 API](./reference/http/attachments.md)。
+
+## 整机数据备份与恢复
+
+Gateway 声明 `system-backup` 能力后，Web 设置页左侧提供“数据备份”选项卡，不新增 `keiko.json` 配置字段或数据库迁移。
+
+- **导出范围**：在线热备当前实例的全部可迁移资产，包含 `keiko.json`、`mcp.json`、`config/`（含模型/渠道凭据、Vault 根配置与 `gateway-token`）、全局库（兼容 `DB_PATH`）、全部 Agent 库及档案/记忆/附件/计划/专属 Skill、观测库、`data/pi/`、`extensions/`（包产物与扩展私有数据）、`workspace/` 及外部 `~/.agents/skills/`（含 `.skill-lock.json`）；排除 `runtime/`、`logs/`、`cache/`、`data/skill-bundles/`、`worktrees/` 与旧 `service*/`。
+- **加密与容错**：加密为可选（默认未加密，勾选加密时要求 8–1024 字符口令）。统一采用长度前缀 JSON 头（`format: "keiko-backup", formatVersion: 1, encrypted: true | false`）流式输出：加密模式使用 1 MiB 分块 AEAD（`Argon2id + AES-256-GCM`），未加密模式直接透传 `tar.gz` 流，服务端不留成品副本。导出期间对 SQLite 执行在线 `.backup()`，静态文件单遍流式读取，个别符号链接或并发变动/不可读文件跳过并记入 `manifest.json.warnings`。
+- **恢复与目录位置**：上传分片暂存于 `<dataRoot>/cache/backups/`（15 分钟 TTL），解密预检暂存于 `<dataRoot>/runtime/backup-restore/<restoreId>/staged/`。确认恢复后原子写入 `<dataRoot>/runtime/pending-restore.json`（默认保留目标机 `config/gateway-token`，重启前可撤销）；下次启动在获取存储实例锁后、打开任何配置或数据库之前完成同卷原子切换，并将原数据留存在 `<dataRoot>/runtime/restore-rollback/<restoreId>/`（外部全局 Skill 留存在 `~/.agents/.keiko-restore-rollback-<restoreId>/`）。切换失败自动逆序回滚并保留原服务可用，结果写入 `<dataRoot>/runtime/last-restore-result.json`。POSIX 平台切换完成后自动收紧目录 `0700` 与文件 `0600/0700` 权限。接口详情见[数据备份 API](./reference/http/backups.md)。

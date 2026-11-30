@@ -1,0 +1,5 @@
+{
+  "extends": "@keiko/typescript-config/base.json",
+  "compilerOptions": { "outDir": "dist", "rootDir": "src", "tsBuildInfoFile": "dist/.tsbuildinfo" },
+  "include": ["src/**/*.ts"]
+}

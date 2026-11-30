@@ -1,0 +1,1221 @@
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
+import { useNavigate, useParams } from 'react-router'
+import type { AccessMode, SessionMode } from '@keiko/protocol'
+import { getDefaultThinkingLevel, getModelThinkingLevels, isRunTerminalStatus } from '@keiko/protocol/domain'
+import type { DeleteFileEntryResult, RenameFileEntryResult, SessionCapabilities, ModelProviderView, ConversationRunView } from '@keiko/protocol/gateway'
+import type { Project, Run, RunStatus } from '../../models/types.js'
+import { appStore, selectCurrentAgent, selectSessionWorkingDirectory } from '../../models/workspace/app-store.js'
+import { useStore } from 'zustand'
+import {
+  listProjects,
+  createProject,
+  getGatewayStatus,
+  listAgents,
+  listSessions,
+  deleteSession,
+  updateSession,
+  cancelRun,
+  resumeRun,
+  prepareGatewayConnection,
+  isGatewayAuthenticationError,
+  listModelProviders,
+} from '../../models/gateway/api.js'
+import { isVersionConflictError, notifyVersionConflict } from '../../models/gateway/version-conflict.js'
+import { getNewSessionDraftKey, promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
+import { useConversation } from '../../features/conversation/useConversation.js'
+import { useConversationSubmission } from '../../features/conversation/useConversationSubmission.js'
+import { useSessionInputs } from '../../features/conversation/useSessionInputs.js'
+import { SessionInputQueue } from '../../features/conversation/SessionInputQueue.js'
+import { ContextInspector } from '../../features/context-inspector/ContextInspector.js'
+import { ExecutionTracePanel } from '../../features/execution-trace/ExecutionTracePanel.js'
+import { SessionPlansDialog } from '../../features/plan/SessionPlansDialog.js'
+import { GitChangesPanel } from '../../features/git/GitChangesPanel.js'
+import { FileEditorPanel } from '../../features/file-manager/FileEditorPanel.js'
+import { FileManagerPanel } from '../../features/file-manager/FileManagerPanel.js'
+import {
+  findMatchingFileRoot,
+  localFileManagerAdapter,
+  type FileRootDescriptor,
+} from '../../features/file-manager/adapter.js'
+import { FilePreviewPanel } from '../../features/file-preview/FilePreviewPanel.js'
+import { RunFileChangePanel } from '../../features/conversation/RunFileChanges.js'
+import { MessageTimeline } from '../../features/conversation/MessageTimeline.js'
+import { SessionTodoList } from '../../features/conversation/SessionTodoList.js'
+import { QuestionComposer, type QuestionDraft } from '../../features/conversation/QuestionComposer.js'
+import { PromptComposer, type AvailableModelOption } from '../../features/conversation/PromptComposer.js'
+import { CreateSessionDialog } from '../../features/conversation/CreateSessionDialog.js'
+import { ProjectManager } from '../../features/project/ProjectManager.js'
+import { SystemDirectoryPicker } from '../../features/directory-picker/SystemDirectoryPicker.js'
+import { ProjectWorktreePicker } from '../../features/project/ProjectWorktreePicker.js'
+import { toast } from 'sonner'
+import { getSessionSource } from '../../models/workspace/session-source.js'
+import { parseLocalFileLink } from '../../ui/file-links.js'
+import { parseSessionPlanLink } from '../../models/workspace/plan-link.js'
+
+import type { SidebarProjectHostActions, SidebarProjectSnapshot } from '@keiko/protocol/extension'
+import { FolderGit2 } from 'lucide-react'
+import { InternalRegion, ProjectSlot } from '../../runtime/slot-renderer.js'
+import { AppFrame } from '../../features/layout/AppFrame.js'
+import { SidebarResizeHandle } from '../../features/layout/SidebarResizeHandle.js'
+import { LeftSidebar } from '../../features/sidebar-left/LeftSidebar.js'
+import { useSidebarRows } from '../../features/sidebar-left/useSidebarRows.js'
+import { RightSidebar, type RenderableRightSidebarTab } from '../../features/sidebar-right/RightSidebar.js'
+import { ProjectTree } from '../../features/project/ProjectTree.js'
+import { SaveProjectDialog } from '../../features/project/SaveProjectDialog.js'
+import { ConversationList } from '../../features/conversation/ConversationList.js'
+import { ConversationHeader } from '../../features/conversation/ConversationHeader.js'
+import { ConversationPane } from '../../features/conversation/ConversationPane.js'
+import { SessionDialogs } from '../../features/conversation/SessionDialogs.js'
+import {
+  closeFileTabsForPath,
+  closeRightSidebar,
+  closeRightSidebarTab,
+  createInitialRightSidebarState,
+  getActiveBuiltinPage,
+  getDiffTabId,
+  getFileTabId,
+  getSidebarPathFileName,
+  hasDirtyFileTabsUnderPath,
+  navigateFileTab,
+  openNewTab,
+  openOrFocusTab,
+  reconcileRightSidebarExtensions,
+  reconcileRightSidebarForSession,
+  renameFileTabsForPath,
+  selectPageFromNewTab,
+  setActiveRightSidebarTab,
+  setFileTabDirty,
+  toggleBuiltinShortcutTab,
+  toggleRightSidebarOpen,
+  updateFileTabLabel,
+  type BuiltinSidebarPageId,
+  type RightSidebarExtensionDescriptor,
+  type SelectableRightSidebarPage,
+} from '../../models/layout/right-sidebar.js'
+import { resolveWorkspaceRoots } from '../../models/workspace/workspace-roots.js'
+import { subscribeViewport, getViewportWidth, LEFT_SIDEBAR_MIN_WIDTH, RIGHT_SIDEBAR_MIN_WIDTH } from '../../models/layout/viewport.js'
+import { RIGHT_SIDEBAR_DEFAULT_WIDTH, resolveSidebarLayoutWidths } from '../../models/layout/sidebar-width.js'
+
+/** 工作台路由装配入口，连接会话模型与各区域的固定操作。 */
+export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
+  /** 鉴权失效时卸载任务台，交回 Token 输入页。 */
+  onAuthenticationRequired?: () => void
+  /** 仅退出客户端连接，服务端任务继续运行。 */
+  onDisconnect?: () => void
+}) {
+  const alive = useRef(false)
+  useEffect(() => {
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
+  const navigate = useNavigate()
+  const { sessionId } = useParams<{ sessionId: string }>()
+  const windowWidth = useSyncExternalStore(subscribeViewport, getViewportWidth)
+  const [sessionDrawerOpen, setSessionDrawerOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [rightSidebar, setRightSidebar] = useState(createInitialRightSidebarState)
+  const rightSidebarRef = useRef(rightSidebar)
+  rightSidebarRef.current = rightSidebar
+  const [plansSessionId, setPlansSessionId] = useState<string | null>(null)
+  const [gitRefreshKey, setGitRefreshKey] = useState(0)
+  const [fileTreeRefreshKey, setFileTreeRefreshKey] = useState(0)
+  const [lastFocusedFilePath, setLastFocusedFilePath] = useState<string | null>(null)
+  const [draggingLeftWidth, setDraggingLeftWidth] = useState<number | null>(null)
+  const [filePanelWidth, setFilePanelWidth] = useState(RIGHT_SIDEBAR_DEFAULT_WIDTH)
+  const fileManagerRootsRef = useRef<readonly FileRootDescriptor[]>([])
+  useEffect(() => {
+    setPlansSessionId(null)
+    setRightSidebar((current) => reconcileRightSidebarForSession(current, sessionId ?? null))
+  }, [sessionId])
+  useEffect(() => {
+    const active = rightSidebar.tabs.find((tab) => tab.id === rightSidebar.activeTabId)
+    if (active?.kind === 'file' && !active.planId) {
+      setLastFocusedFilePath(active.path)
+    }
+  }, [rightSidebar.tabs, rightSidebar.activeTabId])
+  const previewDirectory = useStore(appStore, (state) => selectSessionWorkingDirectory(state, sessionId))
+  const handleOpenFile = useCallback((href: string, run: Run) => {
+    const plan = parseSessionPlanLink(href)
+    if (plan) {
+      if (plan.sessionId !== run.sessionId) return
+      setRightSidebar((current) =>
+        openOrFocusTab(current, {
+          id: getFileTabId(href, { sessionId: plan.sessionId, planId: plan.planId }),
+          kind: 'file',
+          sessionId: plan.sessionId,
+          agentId: run.agentId,
+          path: href,
+          planId: plan.planId,
+        }),
+      )
+      return
+    }
+    const link = parseLocalFileLink(href)
+    if (!link) return
+    const matchedRoot = findMatchingFileRoot(link.path, fileManagerRootsRef.current)?.path
+    setRightSidebar((current) =>
+      openOrFocusTab(current, {
+        id: getFileTabId(link.path),
+        kind: 'file',
+        path: link.path,
+        root: matchedRoot,
+        line: link.line,
+      }),
+    )
+  }, [])
+  const handleOpenFileChange = useCallback((path: string, views: readonly ConversationRunView[]) => {
+    const view = views[views.length - 1]
+    if (!view) return
+    setRightSidebar((current) =>
+      openOrFocusTab(current, {
+        id: getDiffTabId(view.run.sessionId, path, views),
+        kind: 'diff',
+        sessionId: view.run.sessionId,
+        agentId: view.run.agentId,
+        path,
+        changeViews: views,
+      }),
+    )
+  }, [])
+  const handleSelectRightTab = useCallback((tabId: string) => {
+    setRightSidebar((current) => setActiveRightSidebarTab(current, tabId))
+  }, [])
+  const handleCloseRightTab = useCallback((tabId: string) => {
+    const target = rightSidebarRef.current.tabs.find((tab) => tab.id === tabId)
+    if (
+      target?.kind === 'file' &&
+      target.dirty &&
+      !window.confirm('该文件有未保存的修改，关闭标签将丢弃未保存内容，确定关闭？')
+    ) {
+      return
+    }
+    setRightSidebar((current) => closeRightSidebarTab(current, tabId))
+  }, [])
+  const handleNewRightTab = useCallback(() => {
+    setRightSidebar(openNewTab)
+  }, [])
+  const handleSelectRightPage = useCallback((page: SelectableRightSidebarPage) => {
+    setRightSidebar((current) => selectPageFromNewTab(current, page))
+  }, [])
+  const handleSyncRightExtensions = useCallback((extensions: readonly RightSidebarExtensionDescriptor[]) => {
+    setRightSidebar((current) => reconcileRightSidebarExtensions(current, extensions))
+  }, [])
+  const handleCloseRightSidebar = useCallback(() => {
+    setRightSidebar(closeRightSidebar)
+  }, [])
+  const handleToggleBuiltinTab = useCallback((pageId: BuiltinSidebarPageId) => {
+    setRightSidebar((current) => toggleBuiltinShortcutTab(current, pageId))
+  }, [])
+  const handleToggleRightSidebar = useCallback(() => {
+    setRightSidebar(toggleRightSidebarOpen)
+  }, [])
+  const handleNavigateFileTab = useCallback((tabId: string, path: string, line?: number) => {
+    const matchedRoot = findMatchingFileRoot(path, fileManagerRootsRef.current)?.path
+    setRightSidebar((current) => navigateFileTab(current, tabId, path, line, matchedRoot, sessionId ?? null))
+  }, [sessionId])
+  const handleFileTabTitleResolved = useCallback((tabId: string, label: string) => {
+    setRightSidebar((current) => updateFileTabLabel(current, tabId, label))
+  }, [])
+  const handleFileTabDirtyChange = useCallback((tabId: string, dirty: boolean) => {
+    setRightSidebar((current) => setFileTabDirty(current, tabId, dirty))
+  }, [])
+  const handleFileEntryRenamed = useCallback((result: RenameFileEntryResult) => {
+    setRightSidebar((current) =>
+      renameFileTabsForPath(current, { oldPath: result.oldPath, newPath: result.path, kind: result.kind }),
+    )
+    setLastFocusedFilePath((current) => (current === result.oldPath ? result.path : current))
+  }, [])
+  const handleFileEntryDeleted = useCallback((result: DeleteFileEntryResult) => {
+    setRightSidebar((current) =>
+      closeFileTabsForPath(current, { path: result.path, kind: result.kind }),
+    )
+    setLastFocusedFilePath((current) => (current === result.path ? null : current))
+  }, [])
+  const hasDirtyTabsUnderPath = useCallback((_rootPath: string, _relativePath: string, absolutePath: string) => (
+    hasDirtyFileTabsUnderPath(rightSidebarRef.current, absolutePath, 'directory') ||
+    hasDirtyFileTabsUnderPath(rightSidebarRef.current, absolutePath, 'file')
+  ), [])
+  const [modelProviders, setModelProviders] = useState<ModelProviderView[]>([])
+  const [isRefreshingGateway, setIsRefreshingGateway] = useState(false)
+  const gatewayInitRequest = useRef<{ promise: Promise<void>; verified: boolean } | null>(null)
+  const sessionListRequest = useRef<Promise<void> | null>(null)
+  const sessionListRefreshAgain = useRef(false)
+  const [isUpdatingPermission, setIsUpdatingPermission] = useState(false)
+  const [draftAgentId, setDraftAgentId] = useState<string>('')
+  const [draftPermissionMode, setDraftPermissionMode] = useState<AccessMode | null>(null)
+  useEffect(() => { setDraftPermissionMode(null) }, [draftAgentId, sessionId])
+  const [draftProjectId, setDraftProjectId] = useState<string | null>(null)
+  const [draftSessionMode, setDraftSessionMode] = useState<SessionMode>('normal')
+  const [isUpdatingSessionMode, setIsUpdatingSessionMode] = useState(false)
+  const [draftWorkDirectory, setDraftWorkDirectory] = useState<string | null>(null)
+  const [isUpdatingWorktree, setIsUpdatingWorktree] = useState(false)
+  useEffect(() => { setDraftWorkDirectory(null) }, [draftProjectId, draftAgentId, sessionId])
+  const [createSessionDialogOpen, setCreateSessionDialogOpen] = useState(false)
+  const [isPickingRunDirectory, setIsPickingRunDirectory] = useState(false)
+  const [projectFilter, setProjectFilter] = useState('all')
+  const [projectManagerOpen, setProjectManagerOpen] = useState(false)
+  const [projectToEdit, setProjectToEdit] = useState<Project | null>(null)
+  const [projectAction, setProjectAction] = useState<'edit' | 'delete'>('edit')
+  const [createProjectDialogOpen, setCreateProjectDialogOpen] = useState(false)
+  const [newProjectName, setNewProjectName] = useState('')
+  const [newProjectDescription, setNewProjectDescription] = useState('')
+  const [isCreatingProject, setIsCreatingProject] = useState(false)
+  const [workspaceBusyReason, setWorkspaceBusyReason] = useState<string | null>(null)
+  const [sessionCapabilities, setSessionCapabilities] = useState<Record<string, SessionCapabilities>>({})
+  const [sessionRunStatuses, setSessionRunStatuses] = useState<Record<string, RunStatus | null>>({})
+
+  const isWide = windowWidth >= RIGHT_SIDEBAR_MIN_WIDTH
+  const isNarrow = windowWidth < LEFT_SIDEBAR_MIN_WIDTH
+  useEffect(() => {
+    if (isNarrow) setDraggingLeftWidth(null)
+  }, [isNarrow])
+
+  // Zustand Store Selectors
+  const isGatewayHealthy = useStore(appStore, (state) => state.isGatewayHealthy)
+  const sessions = useStore(appStore, (state) => state.sessions)
+  const lastModelId = useStore(appStore, (state) => state.lastModelId)
+  const thinkingSelections = useStore(appStore, (state) => state.thinkingSelections)
+  const defaultAgentId = useStore(appStore, (state) => state.defaultAgentId)
+  const projects = useStore(appStore, (state) => state.projects)
+  const railPreferences = useStore(appStore, (state) => state.railPreferences)
+  const setRailPreferences = useStore(appStore, (state) => state.setRailPreferences)
+  const leftSidebarWidth = useStore(appStore, (state) => state.leftSidebarWidth)
+  const setLeftSidebarWidth = useStore(appStore, (state) => state.setLeftSidebarWidth)
+
+  // 为主对话区保留最小空间；视口缩小或双侧栏展开时动态限制实际渲染宽度，不覆盖用户偏好。
+  const {
+    leftMin: minLeftSidebarWidth,
+    leftMax: maxLeftSidebarWidth,
+    visibleLeftWidth,
+    rightMin: minFilePanelWidth,
+    rightMax: maxFilePanelWidth,
+    visibleRightWidth: visibleFilePanelWidth,
+  } = resolveSidebarLayoutWidths({
+    windowWidth,
+    isWide,
+    rightOpen: rightSidebar.open,
+    leftWidth: draggingLeftWidth ?? leftSidebarWidth,
+    rightWidth: filePanelWidth,
+  })
+
+  const agents = useStore(appStore, (state) => state.agents)
+  const currentSession = sessions.find((session) => session.id === sessionId) ?? null
+  const currentSessionExpired = Boolean(currentSession?.expiresAt && Date.parse(currentSession.expiresAt) <= Date.now())
+  const currentSessionSource = currentSession
+    ? getSessionSource(currentSession.sessionKey)
+    : null
+  const currentSessionCapabilities = currentSession
+    ? sessionCapabilities[currentSession.id]
+    : undefined
+  const currentAgent = useStore(appStore, selectCurrentAgent)
+  const activeRun = useStore(appStore, (state) => state.activeRun)
+  const conversationSessionId = useStore(appStore, (state) => state.conversationSessionId)
+  const pendingApproval = useStore(appStore, (state) => state.pendingApproval)
+  const pendingQuestion = useStore(appStore, (state) => state.conversationSessionId === state.currentSessionId ? state.pendingQuestion : null)
+  const questionDrafts = useRef(new Map<string, QuestionDraft>())
+
+  // 只同步当前已加载会话，切换时清空的快照不能清除上一会话的运行标记。
+  useEffect(() => {
+    if (!conversationSessionId || conversationSessionId !== currentSession?.id) return
+    setSessionRunStatuses((current) => ({
+      ...current,
+      [conversationSessionId]: activeRun?.status ?? null,
+    }))
+  }, [conversationSessionId, currentSession?.id, activeRun?.status])
+
+  const visibleSessionRunStatuses = useMemo(() => (
+    conversationSessionId && conversationSessionId === currentSession?.id
+      ? { ...sessionRunStatuses, [conversationSessionId]: activeRun?.status ?? null }
+      : sessionRunStatuses
+  ), [sessionRunStatuses, conversationSessionId, currentSession?.id, activeRun?.status])
+
+  // Store Actions
+  const setGatewayHealthy = useStore(appStore, (state) => state.setGatewayHealthy)
+  const setAgents = useStore(appStore, (state) => state.setAgents)
+  const setProjects = useStore(appStore, (state) => state.setProjects)
+  const setSessions = useStore(appStore, (state) => state.setSessions)
+  const addSession = useStore(appStore, (state) => state.addSession)
+  const updateSessionInStore = useStore(appStore, (state) => state.updateSessionInStore)
+  const removeSession = useStore(appStore, (state) => state.removeSession)
+  const selectStoredSession = useStore(appStore, (state) => state.selectSession)
+  // URL 是会话选择的来源；相同 ID 不重置正在展示的 Run 与提交占位。
+  useLayoutEffect(() => {
+    const id = sessionId ?? null
+    if (appStore.getState().currentSessionId !== id) selectStoredSession(id)
+  }, [sessionId, selectStoredSession])
+  const selectSession = (id: string | null) => {
+    if (appStore.getState().currentSessionId !== id) selectStoredSession(id)
+    navigate(id ? `/sessions/${encodeURIComponent(id)}` : '/')
+  }
+  /** 持久化会话目录路径；失败保留服务端当前选择，冲突时提示一键刷新。 */
+  const setWorkDirectory = async (id: string, workDirectory: string | null) => {
+    setIsUpdatingWorktree(true)
+    const expectedRevision = appStore.getState().sessions.find((item) => item.id === id)?.revision
+    try {
+      const updated = await updateSession(id, { workDirectory }, expectedRevision)
+      if (alive.current) updateSessionInStore(updated)
+    } catch (cause) {
+      if (isVersionConflictError(cause)) {
+        notifyVersionConflict({ resourceLabel: '会话配置', onRefresh: () => refreshSessionData() })
+      } else {
+        toast.error(`切换工作目录失败：${(cause as Error).message}`)
+      }
+    }
+    finally { if (alive.current) setIsUpdatingWorktree(false) }
+  }
+
+  // 计算当前有效 Agent、项目与目录（支持会话态与未建会话的草稿态）
+  const effectiveAgentId = currentSession ? currentSession.agentId : (draftAgentId || defaultAgentId || agents[0]?.id || '')
+  const effectiveAgent = agents.find((a) => a.id === effectiveAgentId) || currentAgent || null
+  const effectiveProjectId = currentSession ? currentSession.projectId : draftProjectId
+  const effectiveProject = projects.find((p) => p.id === effectiveProjectId)
+  const effectiveWorkDirectory = currentSession ? currentSession.workDirectory ?? null : draftWorkDirectory
+
+  // 选择器只服务于打开时的会话和权限上下文，切换后销毁并取消旧目录请求。
+  useEffect(() => { setIsPickingRunDirectory(false) }, [
+    effectiveAgentId, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, draftPermissionMode, isGatewayHealthy,
+  ])
+
+  // 计算所有启用的可用模型选项
+  const availableModels: AvailableModelOption[] = useMemo(() => {
+    const options: AvailableModelOption[] = []
+    for (const provider of modelProviders) {
+      if (!provider.enabled) continue
+      for (const model of provider.models) {
+        if (!model.enabled) continue
+        options.push({
+          compositeId: `${provider.id}/${model.id}`,
+          label: model.name || model.id,
+          providerName: provider.name || provider.id,
+          supportsImages: model.capabilities.includes('vision'),
+          capabilities: model.capabilities,
+          thinkingLevels: model.thinkingLevels,
+          defaultThinkingLevel: model.defaultThinkingLevel,
+        })
+      }
+    }
+    return options
+  }, [modelProviders])
+
+  // 已有会话使用服务端偏好，草稿才沿用设备上次使用的模型。
+  const lastAvailableModelId = availableModels.some((model) => model.compositeId === lastModelId) ? lastModelId : undefined
+  const effectiveModelId = currentSession ? currentSession.modelId ?? effectiveAgent?.modelId : lastAvailableModelId ?? effectiveAgent?.modelId
+  const effectiveModel = availableModels.find((model) => model.compositeId === effectiveModelId)
+  const rememberedThinkingLevel = currentSession ? currentSession.thinkingLevel ?? undefined
+    : effectiveModelId ? thinkingSelections[effectiveModelId] : undefined
+  const effectiveThinkingLevel = effectiveModel
+    ? rememberedThinkingLevel !== undefined && getModelThinkingLevels(effectiveModel).includes(rememberedThinkingLevel)
+      ? rememberedThinkingLevel : getDefaultThinkingLevel(effectiveModel)
+    : undefined
+
+  /** 按需同步会话元数据；合并并发读取，写入及终态变化要求在途请求结束后重新读取。 */
+  const refreshSessions = useCallback((invalidate = false): Promise<void> => {
+    if (sessionListRequest.current) {
+      sessionListRefreshAgain.current ||= invalidate
+      return sessionListRequest.current
+    }
+    sessionListRequest.current = (async () => {
+      do {
+        sessionListRefreshAgain.current = false
+        const items = await listSessions()
+        if (!alive.current) return
+        if (sessionListRefreshAgain.current) continue
+        setSessions(items)
+        setSessionRunStatuses(Object.fromEntries(
+          items.map((session) => [session.id, session.activeRunStatus ?? null]),
+        ))
+        setSessionCapabilities(Object.fromEntries(
+          items.map((session) => [session.id, session.capabilities]),
+        ))
+      } while (sessionListRefreshAgain.current)
+    })().catch((error: unknown) => {
+      if (alive.current && isGatewayAuthenticationError(error)) onAuthenticationRequired?.()
+      throw error
+    }).finally(() => { sessionListRequest.current = null })
+    return sessionListRequest.current
+  }, [setSessions, onAuthenticationRequired])
+
+  /**
+   * 同步工作台基础配置与会话列表；合并同类在途请求，避免 StrictMode 重复挂载或连点触发冗余请求。
+   * 首次进入已由 App 完成鉴权和状态校验时跳过前置 status 探测，手动刷新或重试连接时显式重新校验。
+   */
+  const initGatewayData = useCallback((options: { verifyGateway?: boolean } = {}): Promise<void> => {
+    const verifyGateway = options.verifyGateway ?? true
+    if (gatewayInitRequest.current && (!verifyGateway || gatewayInitRequest.current.verified)) {
+      return gatewayInitRequest.current.promise
+    }
+    const request = { promise: Promise.resolve(), verified: verifyGateway }
+    gatewayInitRequest.current = request
+    request.promise = (async () => {
+      setIsRefreshingGateway(true)
+      try {
+        if (verifyGateway) {
+          await getGatewayStatus()
+          if (!alive.current || gatewayInitRequest.current !== request) return
+        }
+        setGatewayHealthy(true)
+        const [agentList, loadedProjects, loadedProviders] = await Promise.all([
+          listAgents(),
+          listProjects(),
+          listModelProviders().catch(() => []),
+          refreshSessions(verifyGateway),
+        ])
+        if (!alive.current || gatewayInitRequest.current !== request) return
+        setAgents(agentList.agents, agentList.defaultAgentId)
+        setProjects(loadedProjects)
+        setModelProviders(loadedProviders)
+      } catch (err) {
+        if (!alive.current || gatewayInitRequest.current !== request) return
+        setGatewayHealthy(false)
+        if (isGatewayAuthenticationError(err)) {
+          onAuthenticationRequired?.()
+          return
+        }
+        console.warn('Gateway health check / data sync error:', err)
+      } finally {
+        if (gatewayInitRequest.current === request) {
+          gatewayInitRequest.current = null
+          if (alive.current) setIsRefreshingGateway(false)
+        }
+      }
+    })()
+    return request.promise
+  }, [setGatewayHealthy, setProjects, setAgents, refreshSessions, onAuthenticationRequired])
+
+  const prepareGatewayAndInitialize = useCallback(async () => {
+    try {
+      await prepareGatewayConnection()
+    } catch {
+      setGatewayHealthy(false)
+      return
+    }
+    await initGatewayData({ verifyGateway: true })
+  }, [initGatewayData, setGatewayHealthy])
+
+  useEffect(() => {
+    void initGatewayData({ verifyGateway: false })
+  }, [initGatewayData])
+
+  useEffect(() => {
+    const refreshVisible = () => {
+      if (document.visibilityState === 'visible') void refreshSessions().catch(() => undefined)
+    }
+    // Run 终态会关闭 SSE，此时同步列表状态与后台生成的标题。
+    const unsubscribe = appStore.subscribe((state, previous) => {
+      if (state.conversationSessionId === previous.conversationSessionId && previous.activeRun && !state.activeRun) {
+        void refreshSessions(true).catch(() => undefined)
+      }
+    })
+    window.addEventListener('focus', refreshVisible)
+    document.addEventListener('visibilitychange', refreshVisible)
+    return () => {
+      unsubscribe()
+      window.removeEventListener('focus', refreshVisible)
+      document.removeEventListener('visibilitychange', refreshVisible)
+    }
+  }, [refreshSessions])
+
+  const conversation = useConversation(currentSession?.id ?? null, isGatewayHealthy, (sessionId, capabilities) => {
+    setSessionCapabilities((current) => ({ ...current, [sessionId]: capabilities }))
+    void refreshSessions().catch(() => undefined)
+  })
+  const inputQueue = useSessionInputs(currentSession?.id ?? null,
+    isGatewayHealthy && Boolean(currentSessionCapabilities?.canStartRun), conversation.refresh)
+  const hasQueuedInputs = Boolean(inputQueue.snapshot?.inputs.length)
+  const isRefreshing = conversation.isRefreshing || isRefreshingGateway
+  const refreshSessionData = useCallback(async () => {
+    await Promise.all([conversation.refresh(), refreshSessions(true)])
+  }, [conversation.refresh, refreshSessions])
+  const refreshCurrentData = useCallback(() => {
+    setWorkspaceBusyReason(null)
+    void refreshSessionData().catch(() => undefined)
+  }, [refreshSessionData])
+  const handleRefreshGateway = useCallback(() => {
+    setWorkspaceBusyReason(null)
+    void initGatewayData({ verifyGateway: true })
+    void conversation.refresh().catch(() => undefined)
+  }, [initGatewayData, conversation.refresh])
+  const submission = useConversationSubmission({
+    session: currentSession, agentId: effectiveAgentId || null, projectId: draftProjectId,
+    workDirectory: currentSession ? currentSession.workDirectory : draftWorkDirectory,
+    sessionMode: currentSession?.mode ?? draftSessionMode,
+    permissionMode: currentSession ? currentSession.permissionMode : draftPermissionMode,
+    modelId: effectiveModelId,
+    thinkingLevel: effectiveThinkingLevel,
+    canStartRun: currentSessionCapabilities?.canStartRun ?? false,
+    queueInputs: hasQueuedInputs || Boolean(inputQueue.snapshot?.activeRunId) || Boolean(activeRun && !isRunTerminalStatus(activeRun.status)),
+    refresh: refreshSessionData,
+    onCreated: (id) => {
+      setSessionCapabilities((current) => ({
+        ...current, [id]: { canStartRun: true },
+      }))
+      navigate(`/sessions/${encodeURIComponent(id)}`)
+    },
+    onBusy: setWorkspaceBusyReason,
+  })
+
+  /** 重命名会话，若 title 为空则重置；携带 revision 防并发覆盖。 */
+  const handleRenameSession = async (sessionId: string, title: string | null) => {
+    const expectedRevision = appStore.getState().sessions.find((item) => item.id === sessionId)?.revision
+    try {
+      const updated = await updateSession(sessionId, { title }, expectedRevision)
+      updateSessionInStore(updated)
+      toast.success(title ? '会话已重命名' : '已重置会话标题')
+    } catch (err) {
+      if (isVersionConflictError(err)) {
+        notifyVersionConflict({ resourceLabel: '会话标题', onRefresh: () => refreshSessions(true) })
+      } else {
+        toast.error(`重命名失败: ${(err as Error).message}`)
+      }
+    }
+  }
+
+  /** 进入新会话输入区，支持指定项目或目标智能体恢复尚未发送的草稿。 */
+  const handleStartNewSession = (projectId?: string | null, agentId?: string) => {
+    setDraftSessionMode('normal')
+    setDraftPermissionMode(null)
+    setDraftProjectId(projectId ?? null)
+    setDraftWorkDirectory(null)
+    if (agentId) {
+      setDraftAgentId(agentId)
+    } else if (projectId) {
+      const prj = projects.find((p) => p.id === projectId)
+      if (prj?.agentId) {
+        setDraftAgentId(prj.agentId)
+      }
+    }
+    selectSession(null)
+  }
+
+  /** 空白草稿只更新选择；已有会话在服务端成功切换后更新状态，不自动开始实施。 */
+  const handleSelectSessionMode = async (mode: SessionMode): Promise<boolean> => {
+    if (isUpdatingSessionMode || isRunActive || submission.pending) return false
+    if (!currentSession) { setDraftSessionMode(mode); return true }
+    setIsUpdatingSessionMode(true)
+    try {
+      const updated = await updateSession(currentSession.id, { mode }, currentSession.revision)
+      if (!alive.current) return false
+      updateSessionInStore(updated)
+      void refreshSessionData().catch(() => undefined)
+      return true
+    } catch (cause) {
+      if (isVersionConflictError(cause)) {
+        notifyVersionConflict({ resourceLabel: '会话工作模式', onRefresh: () => refreshSessionData() })
+      } else {
+        toast.error(`切换工作模式失败：${(cause as Error).message}`)
+      }
+      void refreshSessionData().catch(() => undefined)
+      return false
+    } finally { if (alive.current) setIsUpdatingSessionMode(false) }
+  }
+
+  /** 模型与等级属于会话；切换模型时清除旧等级，随后继承新模型默认值。 */
+  const handleSelectModel = async (modelId: string) => {
+    if (!effectiveAgentId || isUpdatingPermission) return
+    if (!currentSession) { appStore.getState().setLastModelSelection(modelId); return }
+    setIsUpdatingPermission(true)
+    try {
+      const updated = await updateSession(currentSession.id, { modelId, thinkingLevel: null }, currentSession.revision)
+      if (alive.current) updateSessionInStore(updated)
+      appStore.getState().setLastModelSelection(modelId)
+    } catch (cause) {
+      if (isVersionConflictError(cause)) {
+        notifyVersionConflict({ resourceLabel: '会话模型', onRefresh: () => refreshSessionData() })
+      } else {
+        toast.error(`切换模型失败：${(cause as Error).message}`)
+      }
+    }
+    finally { if (alive.current) setIsUpdatingPermission(false) }
+  }
+
+  /** 只在服务端保存成功后显示新的会话思考等级。 */
+  const handleSelectThinkingLevel = async (thinkingLevel: import('@keiko/protocol/domain').ThinkingLevel) => {
+    if (!effectiveModelId || isUpdatingPermission) return
+    if (!currentSession) { appStore.getState().setLastModelSelection(effectiveModelId, thinkingLevel); return }
+    setIsUpdatingPermission(true)
+    try {
+      const updated = await updateSession(currentSession.id, { thinkingLevel }, currentSession.revision)
+      if (alive.current) updateSessionInStore(updated)
+    } catch (cause) {
+      if (isVersionConflictError(cause)) {
+        notifyVersionConflict({ resourceLabel: '会话思考等级', onRefresh: () => refreshSessionData() })
+      } else {
+        toast.error(`切换思考等级失败：${(cause as Error).message}`)
+      }
+    }
+    finally { if (alive.current) setIsUpdatingPermission(false) }
+  }
+
+  /** 保存当前会话的权限偏好；草稿随创建提交，null 恢复继承 Agent。 */
+  const handleSelectPermissionMode = async (permissionMode: AccessMode | null) => {
+    if (!effectiveAgent || isUpdatingPermission) return
+    if (!currentSession) { setDraftPermissionMode(permissionMode); return }
+    if ((currentSession.permissionMode ?? null) === permissionMode) return
+    setIsUpdatingPermission(true)
+    try {
+      const updated = await updateSession(currentSession.id, { permissionMode }, currentSession.revision)
+      if (!alive.current) return
+      appStore.getState().updateSessionInStore(updated)
+      toast.success(`${permissionMode === null ? '当前会话已恢复跟随智能体权限' : `当前会话已切换为${permissionMode === 'full' ? '完全访问' : '自动访问'}`}，尚未开始执行的工具操作立即生效`)
+    } catch (err) {
+      if (isVersionConflictError(err)) {
+        notifyVersionConflict({ resourceLabel: '会话权限', onRefresh: () => refreshSessionData() })
+      } else {
+        toast.error(`切换会话权限失败: ${(err as Error).message}`)
+      }
+    } finally {
+      if (alive.current) setIsUpdatingPermission(false)
+    }
+  }
+
+  /** 中止当前正在运行的任务。 */
+  const handleCancelRun = async () => {
+    const runId = activeRun?.id ?? submission.pending?.runId
+    if (!runId) return
+    try {
+      await cancelRun(runId)
+      toast.info('已请求中止任务')
+      refreshCurrentData()
+    } catch (err) {
+      toast.error(`中止任务失败: ${(err as Error).message}`)
+    }
+  }
+
+  /** 恢复已中断的任务。 */
+  const handleResumeRun = async () => {
+    if (!activeRun) return
+    try {
+      await resumeRun(activeRun.id)
+      toast.success('已请求恢复任务执行')
+      refreshCurrentData()
+    } catch (err) {
+      toast.error(`恢复执行失败: ${(err as Error).message}`)
+    }
+  }
+
+  /** 删除没有活动 Run 的会话；携带 revision 防止误删已被并发修改的会话。 */
+  const handleDeleteSession = async (sessionId: string) => {
+    const expectedRevision = appStore.getState().sessions.find((item) => item.id === sessionId)?.revision
+    try {
+      await deleteSession(sessionId, expectedRevision)
+      if (!alive.current) return
+      removeSession(sessionId)
+      if (sessionId === currentSession?.id) {
+        selectSession(appStore.getState().currentSessionId)
+      }
+    } catch (err) {
+      if (isVersionConflictError(err)) {
+        notifyVersionConflict({ resourceLabel: '会话', onRefresh: () => refreshSessions(true) })
+        return
+      }
+      throw err
+    }
+  }
+
+  /** 通过网页选择 Gateway 主机上的目录，无图形桌面的远程服务同样可用。 */
+  const handlePickRunDirectory = async () => {
+    if (isPickingRunDirectory || !isGatewayHealthy || !effectiveAgent) return
+    setIsPickingRunDirectory(true)
+  }
+
+  /** 共用新建、编辑和删除确认入口；固定项目初值并关闭窄屏抽屉。 */
+  const handleOpenProjectManager = (projectId?: string, action: 'edit' | 'delete' = 'edit') => {
+    const project = projectId ? projects.find((item) => item.id === projectId) : null
+    if (projectId && !project) return
+    setProjectToEdit(project ?? null)
+    setProjectAction(action)
+    setSessionDrawerOpen(false)
+    setProjectManagerOpen(true)
+  }
+
+  /** 删除成功后清理项目、归属会话、目录选择与本地草稿，防止后续提交引用已删除项目。 */
+  const handleProjectDeleted = (projectId: string) => {
+    const state = appStore.getState()
+    const removedCurrent = state.sessions.some((session) => session.id === state.currentSessionId && session.projectId === projectId)
+    setProjects(state.projects.filter((item) => item.id !== projectId))
+    setProjectFilter((current) => current === projectId ? 'all' : current)
+    setDraftProjectId((current) => current === projectId ? null : current)
+    setProjectToEdit((current) => current?.id === projectId ? null : current)
+    for (const session of state.sessions) {
+      if (session.projectId === projectId) removeSession(session.id)
+    }
+    if (removedCurrent) selectSession(appStore.getState().currentSessionId)
+    void refreshSessions(true).catch(() => undefined)
+  }
+
+  const handleOpenCreateProject = () => {
+    const dir = effectiveWorkDirectory
+    if (!dir) return
+    const segments = dir.split(/[\\/]/).filter(Boolean)
+    setNewProjectName(segments.at(-1) || '新项目')
+    setNewProjectDescription('')
+    setCreateProjectDialogOpen(true)
+  }
+
+  /** 保存当前文件夹为项目目录选择；不改变当前会话的项目归属。 */
+  const handleCreateProject = async (event: React.FormEvent) => {
+    event.preventDefault()
+    const dir = effectiveWorkDirectory
+    if (
+      !dir ||
+      !newProjectName.trim() ||
+      isCreatingProject
+    ) return
+
+    setIsCreatingProject(true)
+    try {
+      const project = await createProject({
+        name: newProjectName.trim(),
+        ...(newProjectDescription.trim()
+          ? { description: newProjectDescription.trim() }
+          : {}),
+        directory: dir,
+        agentId: effectiveAgentId,
+      })
+      setProjects([project, ...projects.filter((item) => item.id !== project.id)])
+      if (!currentSession) {
+        setDraftProjectId(project.id)
+        setDraftWorkDirectory(null)
+      }
+      setCreateProjectDialogOpen(false)
+      toast.success(`项目「${project.name}」已保存，可在项目列表中新建会话`)
+    } catch (error) {
+      toast.error(`保存项目失败: ${(error as Error).message}`)
+    } finally {
+      setIsCreatingProject(false)
+    }
+  }
+
+  // 计算输入框禁用原因
+  let promptDisabledReason: string | undefined
+  if (conversation.isLoading) {
+    promptDisabledReason = '正在同步会话状态，请稍候'
+  } else if (sessionId && !currentSession) {
+    promptDisabledReason = '会话不存在或已删除，请从侧栏选择会话或新建会话'
+  } else if (conversation.error) {
+    promptDisabledReason = '会话同步失败，请刷新后重试'
+  } else if (isUpdatingPermission) {
+    promptDisabledReason = '正在保存会话权限，请稍候'
+  } else if (!isGatewayHealthy) {
+    promptDisabledReason = '服务未连接，请先确保本地 Keiko Gateway 已启动'
+  } else if (currentSession && currentSessionExpired) {
+    promptDisabledReason = '会话已过期，正在清理，请打开当前会话或新建会话'
+  } else if (currentSession && !currentSessionCapabilities?.canStartRun) {
+    promptDisabledReason = currentSessionSource?.isExternal
+      ? '外部渠道会话只能由原消息渠道追加新任务'
+      : '当前会话暂不可发起任务'
+  } else if (workspaceBusyReason) {
+    promptDisabledReason = workspaceBusyReason
+  }
+
+  const isRunActive =
+    Boolean(submission.pending?.runId) ||
+    activeRun?.status === 'running' ||
+    activeRun?.status === 'pending' ||
+    activeRun?.status === 'waiting_approval' ||
+    activeRun?.status === 'waiting_input' ||
+    activeRun?.status === 'cancelling' ||
+    activeRun?.status === 'interrupted'
+
+
+  // 将当前项目/工作目录投影为通用文件管理器根目录列表（与 Agent / Session 权限状态解耦）。
+  const fileManagerRoots = useMemo(
+    () => resolveWorkspaceRoots({ session: currentSession, effectiveProject, effectiveWorkDirectory, effectiveAgent }),
+    [currentSession, effectiveProject, effectiveWorkDirectory, effectiveAgent],
+  )
+  fileManagerRootsRef.current = fileManagerRoots
+  const gitDirectory = effectiveWorkDirectory ?? effectiveProject?.directory ?? effectiveAgent?.workspace ?? null
+  const gitAccess = useMemo(
+    () => (currentSession ? { sessionId: currentSession.id } : { permissionMode: draftPermissionMode }),
+    [currentSession, draftPermissionMode],
+  )
+  const fileManagerAvailable = fileManagerRoots.length > 0
+  const gitAvailable = Boolean(gitDirectory && effectiveAgent)
+  const handleOpenFileManagerFile = useCallback((target: { root: string; path: string; initialMode?: 'edit' | 'preview' }) => {
+    setRightSidebar((current) =>
+      openOrFocusTab(current, {
+        id: getFileTabId(target.path),
+        kind: 'file',
+        path: target.path,
+        root: target.root,
+        initialMode: target.initialMode,
+      }),
+    )
+  }, [])
+
+  const promptInputRef = useRef<HTMLTextAreaElement>(null)
+  const promptDraftKey = sessionId ? `session:${sessionId}` : getNewSessionDraftKey(draftProjectId)
+  const canAddReference = Boolean(currentSession && currentSessionCapabilities?.canStartRun) &&
+    isGatewayHealthy && !currentSessionExpired && !conversation.isLoading && !conversation.error &&
+    !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode &&
+    !submission.pending
+  const handleAddReference = useCallback((content: string) => {
+    if (appStore.getState().currentSessionId !== sessionId || !promptInputRef.current || promptInputRef.current.disabled) return
+    try {
+      const added = promptDraftStore.getState().addReference(promptDraftKey, content)
+      if (!added) toast.info('该内容已在引用中')
+      promptInputRef.current.focus()
+    } catch (cause) { toast.error((cause as Error).message) }
+  }, [sessionId, promptDraftKey])
+
+  const sidebarSnapshot: SidebarProjectSnapshot = useMemo(() => readonlySnapshot({ projects, sessions, agents,
+    currentSessionId: currentSession?.id ?? null, draftProjectId, searchQuery,
+    capabilities: sessionCapabilities, runStatuses: visibleSessionRunStatuses,
+    preferences: { projects: railPreferences.projects, conversations: railPreferences.sessions },
+  }), [projects, sessions, agents, currentSession?.id, draftProjectId, searchQuery, sessionCapabilities, visibleSessionRunStatuses, railPreferences])
+  const sidebarActions: SidebarProjectHostActions = {
+    selectSession: (id) => { selectSession(id); setSessionDrawerOpen(false) },
+    startNewSession: (id, agentId) => { handleStartNewSession(id, agentId); setSessionDrawerOpen(false) },
+    openCreateProject: () => handleOpenProjectManager(),
+    openEditProject: handleOpenProjectManager,
+    openDeleteProject: (id) => handleOpenProjectManager(id, 'delete'),
+    renameSession: handleRenameSession, deleteSession: handleDeleteSession,
+    updateProjectPreferences: (v) => setRailPreferences('projects', { pinnedIds: [...v.pinnedIds], orderedIds: [...v.orderedIds] }),
+    updateConversationPreferences: (v) => setRailPreferences('sessions', { pinnedIds: [...v.pinnedIds], orderedIds: [...v.orderedIds] }),
+  }
+  const rows = useSidebarRows(sidebarSnapshot, sidebarActions)
+  const left = <InternalRegion slot="sidebar.left" fallback={LeftSidebar} props={{
+    narrow: isNarrow, open: sessionDrawerOpen, onOpenChange: setSessionDrawerOpen,
+    width: visibleLeftWidth,
+    resizeHandle: (
+      <SidebarResizeHandle
+        side="left"
+        label="调整左侧边栏宽度"
+        value={visibleLeftWidth}
+        min={minLeftSidebarWidth}
+        max={maxLeftSidebarWidth}
+        onChange={setDraggingLeftWidth}
+        onCommit={(width) => {
+          setDraggingLeftWidth(null)
+          setLeftSidebarWidth(width)
+        }}
+        onCancel={() => setDraggingLeftWidth(null)}
+      />
+    ),
+    searchQuery, setSearchQuery,
+    onOpenSettings: () => { navigate('/settings', { state: { returnTo: sessionId ? `/sessions/${encodeURIComponent(sessionId)}` : '/' } }); setSessionDrawerOpen(false) },
+    onCreateSession: () => { setSessionDrawerOpen(false); setCreateSessionDialogOpen(true) }, onDisconnect,
+    children: <><ProjectSlot snapshot={sidebarSnapshot} actions={sidebarActions} fallback={(props) =>
+      <InternalRegion slot="sidebar.left.project" fallback={ProjectTree} props={{ ...props, ...rows }} />}
+    /><InternalRegion slot="sidebar.left.conversation" fallback={ConversationList} props={{ snapshot: sidebarSnapshot,
+      activeAgentId: effectiveAgentId,
+      onStartNewSession: sidebarActions.startNewSession, renderSessionItem: rows.renderSessionItem }} /></>,
+  }} />
+
+  const header = <ConversationHeader key={sessionId ?? 'draft'} isNarrow={isNarrow} onOpenSidebar={() => setSessionDrawerOpen(true)}
+    currentSession={currentSession} activeRun={activeRun} effectiveProject={effectiveProject} onRename={handleRenameSession}
+    handleResumeRun={handleResumeRun} isGatewayHealthy={isGatewayHealthy} prepareGatewayAndInitialize={prepareGatewayAndInitialize}
+    isRunActive={isRunActive} contextWindow={modelProviders.flatMap((provider) => provider.models
+      .filter((model) => `${provider.id}/${model.id}` === effectiveModelId))[0]?.contextWindow}
+    handleRefreshGateway={handleRefreshGateway} isRefreshing={isRefreshing} onOpenPlans={() => setPlansSessionId(currentSession?.id ?? null)}
+    fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} rightSidebarOpen={rightSidebar.open} activeBuiltinPage={getActiveBuiltinPage(rightSidebar)}
+    onToggleBuiltinTab={handleToggleBuiltinTab} onToggleDetails={handleToggleRightSidebar} />
+  const timeline = (
+  <MessageTimeline
+    key={`timeline:${currentSession?.id ?? 'draft'}`}
+    sessionId={currentSession?.id ?? null}
+    pendingInput={submission.pending}
+    isLoading={conversation.isLoading}
+    isLoadingHistory={conversation.isLoadingHistory}
+    loadingError={conversation.error}
+    onLoadHistory={conversation.loadOlder}
+    onRetry={refreshCurrentData}
+    onApprovalResolved={refreshCurrentData}
+    onOpenFile={handleOpenFile}
+    onOpenFileChange={handleOpenFileChange}
+    currentAgent={effectiveAgent}
+    hideApproval={currentSessionExpired}
+    onAddReference={canAddReference ? handleAddReference : undefined}
+    canEditMessages={isGatewayHealthy && !hasQueuedInputs && !isUpdatingPermission && !currentSessionExpired && !!currentSessionCapabilities?.canStartRun}
+    onContinue={submission.continueRun}
+    onResend={(run, input, references) => submission.submit(input, effectiveWorkDirectory,
+      [], undefined, undefined, undefined, references, run)}
+  />
+  )
+  const composer = <>
+  <div hidden={Boolean(pendingQuestion)}>
+    <SessionTodoList key={`todos:${currentSession?.id ?? 'draft'}`} sessionId={currentSession?.id ?? null} pendingInput={submission.pending} />
+  </div>
+
+  {/* 底部任务 Prompt 输入区 */}
+  <PromptComposer
+    queueContent={<SessionInputQueue key={currentSession?.id ?? 'draft'}
+      snapshot={inputQueue.snapshot} error={inputQueue.error} onSnapshot={inputQueue.accept}
+      disabled={!isGatewayHealthy || currentSessionExpired || !currentSessionCapabilities?.canStartRun || isUpdatingPermission}
+      canSteer={activeRun?.status === 'running' && activeRun.execution.origin.kind === 'local' && !pendingApproval && !pendingQuestion} />}
+    questionContent={pendingQuestion ? <QuestionComposer key={`${pendingQuestion.runId}:${pendingQuestion.id}`}
+      question={pendingQuestion} drafts={questionDrafts.current}
+      disabled={!isGatewayHealthy || currentSessionExpired || conversation.isLoading}
+      onResolved={conversation.refresh} onStop={() => void handleCancelRun()} /> : undefined}
+    draftKey={promptDraftKey}
+    inputRef={promptInputRef}
+    supportsImages
+    sessionMode={currentSession ? currentSession.mode : draftSessionMode}
+    onSelectSessionMode={handleSelectSessionMode}
+    canSelectSessionMode={isGatewayHealthy && !currentSessionExpired && !conversation.isLoading &&
+      !isUpdatingSessionMode && !isUpdatingWorktree && !isUpdatingPermission && !submission.pending && !hasQueuedInputs}
+    modelId={effectiveModelId}
+    modelSupportsImages={effectiveModel?.supportsImages}
+    disabled={
+      isUpdatingPermission || isUpdatingWorktree || isUpdatingSessionMode ||
+      conversation.isLoading ||
+      !!conversation.error ||
+      !isGatewayHealthy ||
+      (currentSession ? (currentSessionExpired || !currentSessionCapabilities?.canStartRun) : false)
+    }
+    disabledReason={promptDisabledReason}
+    isRunning={isRunActive || hasQueuedInputs}
+    isGatewayHealthy={isGatewayHealthy}
+    onRetryHealthCheck={prepareGatewayAndInitialize}
+    onCancelRun={isRunActive ? handleCancelRun : undefined}
+    onNewSession={() => {
+      setDraftAgentId(effectiveAgentId)
+      handleStartNewSession(currentSession ? currentSession.projectId : draftProjectId)
+    }}
+    agents={agents}
+    currentAgent={effectiveAgent}
+    defaultAgentId={defaultAgentId}
+    onSelectAgent={(agentId) => {
+      if (!currentSession) {
+        setDraftAgentId(agentId)
+        if (draftProjectId) {
+          const prj = projects.find((p) => p.id === draftProjectId)
+          if (prj?.agentId && prj.agentId !== agentId) {
+            setDraftProjectId(null)
+            setDraftWorkDirectory(null)
+          }
+        }
+      } else {
+        setDraftAgentId(agentId)
+        setDraftProjectId(currentSession.projectId ?? null)
+        setDraftWorkDirectory(null)
+        selectSession(null)
+        toast.info(`已切换至智能体 ${agents.find((a) => a.id === agentId)?.name || agentId}，可直接输入开始新会话`)
+      }
+    }}
+    availableModels={availableModels}
+    canSelectModelSettings={!isRunActive && !inputQueue.snapshot?.activeRunId && (!hasQueuedInputs || Boolean(inputQueue.snapshot?.pausedReason))}
+    onSelectModel={handleSelectModel}
+    thinkingLevel={effectiveThinkingLevel}
+    onSelectThinkingLevel={handleSelectThinkingLevel}
+    sessionId={currentSession?.id}
+    permissionMode={currentSession ? currentSession.permissionMode : draftPermissionMode}
+    effectiveAccessMode={isRunActive ? activeRun?.effectiveAccessPolicy?.mode : undefined}
+    canSelectPermissionMode={isGatewayHealthy && !currentSessionExpired && !conversation.isLoading && !conversation.error &&
+      !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode && !submission.pending}
+    onSelectPermissionMode={handleSelectPermissionMode}
+    projects={projects.filter(
+      (project) => !project.agentId || project.agentId === effectiveAgentId,
+    )}
+    workDirectory={effectiveWorkDirectory}
+    project={effectiveProject}
+    worktreeControl={effectiveProject && (!currentSession || currentSessionCapabilities?.canStartRun) && (
+      <ProjectWorktreePicker key={`${currentSession?.id ?? 'draft'}:${effectiveProject.id}:${effectiveAgentId}`}
+        project={effectiveProject} selectedPath={currentSession ? currentSession.workDirectory : draftWorkDirectory}
+        disabled={!isGatewayHealthy || isRunActive || hasQueuedInputs || isUpdatingWorktree || !!submission.pending || conversation.isLoading || currentSessionExpired}
+        onSelect={async (path) => {
+          if (!currentSession) {
+            setDraftWorkDirectory(path)
+            return
+          }
+          setIsUpdatingWorktree(true)
+          try {
+            const updated = await updateSession(currentSession.id, { workDirectory: path }, currentSession.revision)
+            if (!alive.current) return
+            updateSessionInStore(updated)
+            void refreshSessions(true).catch(() => undefined)
+          } catch (cause) {
+            if (isVersionConflictError(cause)) {
+              notifyVersionConflict({ resourceLabel: '会话目录', onRefresh: () => refreshSessionData() })
+            } else {
+              throw cause
+            }
+          } finally { if (alive.current) setIsUpdatingWorktree(false) }
+        }} />
+    )}
+    workspace={effectiveAgent?.workspace}
+    gitRefreshKey={gitRefreshKey}
+    isPickingDirectory={isPickingRunDirectory}
+    onWorkDirectoryChange={(path, projectId) => {
+      if (currentSession) {
+        void setWorkDirectory(currentSession.id, path)
+      } else if (projectId) {
+        setDraftProjectId(projectId)
+        setDraftWorkDirectory(null)
+      } else {
+        setDraftWorkDirectory(path)
+      }
+    }}
+    onPickDirectory={handlePickRunDirectory}
+    onSaveProject={handleOpenCreateProject}
+    onSubmit={submission.submit}
+  />
+  </>
+  const main = <InternalRegion slot="main" fallback={ConversationPane} props={{ header, timeline, composer }} />
+  const renderRightTabContent = (tab: RenderableRightSidebarTab, active: boolean) => {
+    if (tab.kind === 'builtin') {
+      if (tab.pageId === 'file-manager') {
+        return <InternalRegion slot="sidebar.right.tab" id="file-manager" fallback={FileManagerPanel}
+          props={{
+            roots: fileManagerRoots,
+            adapter: localFileManagerAdapter,
+            activeFilePath: lastFocusedFilePath,
+            autoRefreshSignal: isRunActive || hasQueuedInputs,
+            refreshKey: fileTreeRefreshKey,
+            hasDirtyTabsUnderPath,
+            onOpenFile: handleOpenFileManagerFile,
+            onEntryRenamed: handleFileEntryRenamed,
+            onEntryDeleted: handleFileEntryDeleted,
+            onMutated: () => setGitRefreshKey((value) => value + 1),
+          }} />
+      }
+      if (tab.pageId === 'context') {
+        return <InternalRegion slot="sidebar.right.tab" id="context" fallback={ContextInspector}
+          props={{ session: currentSession, agent: effectiveAgent, activeRun }} />
+      }
+      if (tab.pageId === 'trace') {
+        return <InternalRegion slot="sidebar.right.tab" id="trace" fallback={ExecutionTracePanel}
+          key={currentSession?.id ?? 'draft'} props={{
+            sessionId: currentSession?.id ?? null, loading: conversation.isLoading,
+            loadingHistory: conversation.isLoadingHistory, error: conversation.error,
+            onLoadHistory: conversation.loadOlder, onRefresh: conversation.refresh,
+          }} />
+      }
+      if (!gitDirectory || !effectiveAgent) {
+        return (
+          <aside aria-label="文件变更" className="flex h-full min-h-0 w-full flex-col items-center justify-center gap-2 bg-card p-6 text-center text-[12px] text-muted-foreground">
+            <FolderGit2 aria-hidden="true" className="h-5 w-5" />
+            <p>当前会话未指定工作目录，暂无法查看 Git 文件变更。</p>
+          </aside>
+        )
+      }
+      // 上下文变化时按 key 重建侧栏，避免沿用旧目录的改动、差异或提交信息。
+      return <InternalRegion slot="sidebar.right.tab" id="git" fallback={GitChangesPanel}
+        key={JSON.stringify([effectiveAgent.id, gitDirectory, gitAccess])} props={{
+          agentId: effectiveAgent.id, directory: gitDirectory, access: gitAccess, modelId: effectiveModelId ?? undefined,
+          isRunning: isRunActive || hasQueuedInputs, onChanged: () => setGitRefreshKey((value) => value + 1),
+        }} />
+    }
+    if (tab.kind === 'file') {
+      if (!tab.planId) {
+        const matchedRoot = fileManagerRoots.find((item) => item.path === tab.root) ?? findMatchingFileRoot(tab.path, fileManagerRoots)
+        const targetRoot = tab.root ?? matchedRoot?.path ?? previewDirectory ?? gitDirectory ?? null
+        const rootInCurrentSet = targetRoot ? fileManagerRoots.find((item) => item.path === targetRoot) : undefined
+        const rootLabel = rootInCurrentSet
+          ? (fileManagerRoots.length > 1 ? (rootInCurrentSet.qualifier ?? rootInCurrentSet.label) : undefined)
+          : targetRoot
+            ? getSidebarPathFileName(targetRoot)
+            : undefined
+        return <InternalRegion key={tab.instanceKey ?? tab.id} slot="sidebar.right.tab" id="file-editor" fallback={FileEditorPanel} props={{
+          root: targetRoot,
+          rootLabel,
+          path: tab.path,
+          adapter: localFileManagerAdapter,
+          line: tab.line,
+          initialMode: tab.initialMode,
+          isActive: active,
+          onNavigate: (nextPath, nextLine) => handleNavigateFileTab(tab.id, nextPath, nextLine),
+          onDirtyChange: (dirty) => handleFileTabDirtyChange(tab.id, dirty),
+          onSaved: () => {
+            setGitRefreshKey((value) => value + 1)
+            setFileTreeRefreshKey((value) => value + 1)
+          },
+        }} />
+      }
+      if ((tab.sessionId ?? null) !== (sessionId ?? null)) return null
+      return <InternalRegion key={tab.instanceKey ?? tab.id} slot="sidebar.right.tab" id="file" fallback={FilePreviewPanel} props={{
+        sessionId: tab.sessionId ?? null,
+        planId: tab.planId,
+        path: tab.path,
+        line: tab.line,
+        isActive: active,
+        onNavigate: (nextPath, nextLine) => handleNavigateFileTab(tab.id, nextPath, nextLine),
+        onTitleResolved: (title) => handleFileTabTitleResolved(tab.id, title),
+      }} />
+    }
+    if (tab.sessionId !== (sessionId ?? null)) return null
+    return <InternalRegion key={tab.id} slot="sidebar.right.tab" id="diff" fallback={RunFileChangePanel} props={{
+      views: tab.changeViews, path: tab.path,
+    }} />
+  }
+  const right = <InternalRegion slot="sidebar.right" fallback={RightSidebar} props={{
+    wide: isWide, open: rightSidebar.open, tabs: rightSidebar.tabs, activeTabId: rightSidebar.activeTabId,
+    fileManagerAvailable, gitAvailable, gitDirectory, sessionId: currentSession?.id ?? null, agentId: effectiveAgent?.id ?? null,
+    width: visibleFilePanelWidth, onSelectTab: handleSelectRightTab, onCloseTab: handleCloseRightTab,
+    onNewTab: handleNewRightTab, onSelectPage: handleSelectRightPage, onSyncExtensions: handleSyncRightExtensions,
+    onCloseSidebar: handleCloseRightSidebar, renderTabContent: renderRightTabContent,
+    resizeHandle: (
+      <SidebarResizeHandle
+        side="right"
+        label="调整文件侧栏宽度"
+        value={visibleFilePanelWidth}
+        min={minFilePanelWidth}
+        max={maxFilePanelWidth}
+        onChange={setFilePanelWidth}
+      />
+    ),
+  }} />
+  const overlay = <>
+    <InternalRegion slot="overlay" id="session-edit" fallback={SessionDialogs} props={rows.dialogs} />
+    {currentSession && plansSessionId === currentSession.id && <InternalRegion key={currentSession.id} slot="overlay" id="plan" fallback={SessionPlansDialog} props={{
+      sessionId: currentSession.id, onClose: () => setPlansSessionId(null), onSelect: (plan) => {
+        setRightSidebar((current) =>
+          openOrFocusTab(current, {
+            id: getFileTabId(plan.fileName, { sessionId: currentSession.id, planId: plan.id }),
+            kind: 'file',
+            sessionId: currentSession.id,
+            agentId: currentSession.agentId,
+            path: plan.fileName,
+            planId: plan.id,
+            label: plan.fileName,
+          }),
+        )
+        setPlansSessionId(null)
+      },
+    }} />}
+    <InternalRegion slot="overlay" id="create-session" fallback={CreateSessionDialog} props={{
+      open: createSessionDialogOpen, onOpenChange: setCreateSessionDialogOpen, agents, projects, WorktreePicker: ProjectWorktreePicker,
+      defaultAgentId: effectiveAgentId || undefined,
+      defaultProjectId: projectFilter !== 'all' && projectFilter !== 'ungrouped' ? projectFilter : null,
+      onSessionCreated: (session) => {
+        if (!alive.current) return
+        promptDraftStore.getState().moveDraft(getNewSessionDraftKey(session.projectId ?? null), `session:${session.id}`)
+        addSession(session)
+        navigate(`/sessions/${encodeURIComponent(session.id)}`)
+        setProjectFilter(session.projectId || 'ungrouped')
+        setCreateSessionDialogOpen(false)
+      }, isGatewayHealthy,
+    }} />
+    {isPickingRunDirectory && isGatewayHealthy && effectiveAgent && <InternalRegion slot="overlay" id="directory" fallback={SystemDirectoryPicker}
+      key={JSON.stringify([effectiveAgent.id, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, draftPermissionMode])} props={{
+        title: '选择会话工作目录', initialPath: effectiveWorkDirectory ?? effectiveProject?.directory ?? effectiveAgent.workspace,
+        context: { agentId: effectiveAgent.id, ...(currentSession ? { sessionId: currentSession.id } : { permissionMode: draftPermissionMode }) },
+        onSelect: async (path: string) => {
+          if (currentSession) await setWorkDirectory(currentSession.id, path)
+          else setDraftWorkDirectory(path)
+        },
+        onClose: () => setIsPickingRunDirectory(false),
+      }} />}
+    <InternalRegion slot="overlay" id="project" fallback={ProjectManager} props={{
+      open: projectManagerOpen, onOpenChange: setProjectManagerOpen, initialProject: projectToEdit, initialAction: projectAction,
+      agents, sessions, runStatuses: visibleSessionRunStatuses, DirectoryPicker: SystemDirectoryPicker,
+      onSaved: (project) => setProjects([project, ...appStore.getState().projects.filter((item) => item.id !== project.id)]),
+      onDeleted: handleProjectDeleted,
+    }} />
+    <InternalRegion slot="overlay" id="project-save" fallback={SaveProjectDialog} props={{
+      createProjectDialogOpen, setCreateProjectDialogOpen, handleCreateProject, newProjectName, setNewProjectName,
+      newProjectDescription, setNewProjectDescription, effectiveWorkDirectory, isCreatingProject,
+    }} />
+  </>
+  return <InternalRegion slot="root" fallback={AppFrame} props={{ left, main, right, overlay }} />
+}
+
+/** 插件收到独立只读投影，原 Store 保持宿主所有。 */
+function readonlySnapshot(snapshot: SidebarProjectSnapshot): SidebarProjectSnapshot {
+  const freeze = (value: unknown): void => {
+    if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value) }
+  }
+  const copy = structuredClone(snapshot)
+  freeze(copy)
+  return copy
+}

@@ -1,0 +1,55 @@
+import { useEffect, useState } from 'react'
+import type { DirectoryAccessContext, McpServerView, SkillSummary } from '@keiko/protocol/gateway'
+import { listAgentSkills, listMcpServers } from '../../models/gateway/api.js'
+
+/** 按管理状态判断 MCP 是否可选；任务执行时仍由 Runtime 复核目录与授权。 */
+export function getMcpUnavailableReason(server: McpServerView): string | null {
+  if (!server.enabled) return '未启用'
+  if (server.catalogStatus !== 'fresh' || !server.catalogHash) return '工具列表未就绪'
+  return null
+}
+
+/**
+ * 为输入区菜单按需读取技能与 MCP 目录；关闭或切换上下文时取消请求。
+ * 结果只用于草稿选择，不建立连接、不执行工具，也不改变任务权限。
+ */
+export function usePromptCatalog({ open, agentId, directoryAccess, directory, contextKey }: {
+  open: boolean
+  agentId?: string
+  directoryAccess?: DirectoryAccessContext
+  directory: string | null
+  contextKey: string
+}) {
+  const [revision, setRevision] = useState(0)
+  const key = JSON.stringify([agentId, directoryAccess, directory, contextKey, revision])
+  const [catalog, setCatalog] = useState<{
+    key: string
+    skills: readonly SkillSummary[]
+    servers: McpServerView[]
+    skillError: boolean
+    mcpError: boolean
+  } | null>(null)
+
+  useEffect(() => {
+    if (!open || !agentId) return
+    const controller = new AbortController()
+    setCatalog(null)
+    void Promise.allSettled([
+      listAgentSkills(agentId, directory, controller.signal, directoryAccess),
+      listMcpServers(controller.signal),
+    ]).then(([skills, servers]) => {
+      if (controller.signal.aborted) return
+      setCatalog({
+        key,
+        skills: skills.status === 'fulfilled' ? skills.value.skills : [],
+        servers: servers.status === 'fulfilled' ? servers.value : [],
+        skillError: skills.status === 'rejected',
+        mcpError: servers.status === 'rejected',
+      })
+    })
+    return () => controller.abort()
+  }, [open, key])
+
+  const current = catalog?.key === key ? catalog : null
+  return { current, loading: Boolean(open && agentId && !current), retry: () => setRevision((value) => value + 1) }
+}

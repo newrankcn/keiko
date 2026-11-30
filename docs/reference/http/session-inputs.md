@@ -1,0 +1,159 @@
+# 会话输入队列与引导
+
+> HTTP/SSE 与私有宿主管理传输参考。Extension 作者使用 [类型化 API](../../extensions/README.md)；本文不作为模块导入或路由拼接教程。
+
+Gateway 声明 `session-input-queue` 能力后，本地会话可在任务运行时提交下一条输入。HTTP 协议仍为 v2，普通 JSON 沿用 `{ code, data, msg }`，所有端点要求 Bearer、Origin 和既有就绪门禁。待发送项不是正式用户消息，也不构成模型授权。渠道输入通过 channel_messages.event_id 复用相同持久记录，Web 队列快照及编辑/取消/引导端点只管理本地会话输入。渠道宿主可将同账号、Peer 和发送者的后续普通文本自动引导当前 running 渠道 Run，正式提交后复用原主回复；该能力不放开 Web 端点的来源限制。
+
+## 1. 受理待发送输入
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/sessions/:sessionId/inputs` |
+| method | `POST` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 202 |
+| 请求体 | `SubmitSessionInput`，见下表 |
+| 响应 | `{ code: 0, data: { inputRef, queue: SessionInputSnapshot }, msg: "success" }` |
+
+| 位置 | 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- | --- |
+| path | `sessionId` | string | 是 | 普通本地会话 |
+| header | `Idempotency-Key` | string | 是 | 同一次提交的不确定重试复用原值 |
+| body | `input` | string | 是 | 原始正文，可为空；正文、图片、引用至少一项非空 |
+| body | `attachmentIds` | string[] | 否 | 同会话 ready 图片，最多 4 张；顺序保留，可在不同输入复用 |
+| body | `references` | ContentReference[] | 否 | 原有引用结构与限额，省略为空 |
+
+```json
+{
+  "input": "继续核对错误处理",
+  "attachmentIds": [],
+  "references": []
+}
+```
+
+```json
+{
+  "code": 0,
+  "data": {
+    "inputRef": "1201",
+    "queue": {
+      "sessionId": "sess_123",
+      "revision": 2,
+      "pausedReason": null,
+      "activeRunId": "run_123",
+      "inputs": [{ "id": "1201", "revision": 1, "state": "queued", "delivery": "queue", "input": "继续核对错误处理", "references": [], "attachments": [], "errorCode": null }]
+    }
+  },
+  "msg": "success"
+}
+```
+
+服务端在同一 Agent 事务受理并核对 Session 附件清单，不写入附件表占用；空闲时立即尝试创建 Run，已有任务时等待旧执行器、投影、工具和扩展引用全部退出。Web 默认每个会话最多 20 条 queued/dispatching/failed 输入；按数据库整数 ID 的数值顺序逐项创建独立 Run 执行。
+
+幂等键和首次载荷摘要持久保存于内部记录。同键同原始载荷返回原 inputRef 的现状；同键不同原始载荷返回冲突；不同键相同文字允许独立发送。队列编辑和送达清理不改变首次摘要，延迟重试不会撤销编辑。`inputRef` 是 SQLite INTEGER 的规范十进制字符串，不能经 JavaScript Number 中转。正文和引用的既有命令校验仍适用。
+
+## 2. 读取快照
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/sessions/:sessionId/inputs` |
+| method | `GET` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 200 |
+| 请求体 | 无；path 的 sessionId 必填 |
+| 响应 | `{ code: 0, data: { queue: SessionInputSnapshot }, msg: "success" }` |
+
+`SessionInputSnapshot` 包含 sessionId、独立单调 revision、pausedReason、activeRunId 和至多 20 项 inputs。pausedReason 为 null、USER_CANCELLED、RUN_FAILED 或 INPUT_FAILED。每项返回 id、revision、state、delivery、input、references、attachments、errorCode，不公开幂等摘要。已送达/取消项不出现在列表。对话 `/conversation` 的 `inputQueue` 也在同一读事务捕获。
+
+## 3. 订阅快照更新
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/sessions/:sessionId/inputs` |
+| method | `GET` |
+| header | `Accept: text/event-stream`；Bearer Token 必填 |
+| 成功 HTTP 状态 | 200 |
+| 请求体 | 无；path 的 sessionId 必填 |
+| 响应 | `session.inputs` SSE，每条 data 为完整 SessionInputSnapshot |
+
+```text
+event: session.inputs
+data: {"sessionId":"sess_123","revision":2,"pausedReason":null,"activeRunId":"run_123","inputs":[]}
+
+```
+
+订阅先于首次快照读取，提交唤醒时比较 revision 与 activeRunId；相同状态不重复发送。空闲时每 15 秒发送注释保活，不轮询数据库。重连读取当前完整状态，不要求续读游标；内部输入不占 Run SSE seq。Web 在 activeRunId 变化时刷新对话并切换 Run 订阅，关闭页面不停止服务端队列。
+
+## 4. 编辑待发送项
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/sessions/:sessionId/inputs/:inputRef` |
+| method | `POST` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 200 |
+| 请求体 | `{ revision: number, input: string, attachmentIds?: string[], references?: ContentReference[] }` |
+| 响应 | `{ code: 0, data: { queue: SessionInputSnapshot }, msg: "success" }` |
+
+sessionId/inputRef 为必填路径参数，revision 为读取到的正整数版本。仅 queued 可编辑，保留位置；正文、引用、附件为完整替换清单，省略列表表示空列表。事务内 CAS 核对当前状态和版本，不能覆盖已被认领的正文。移除图片只更新本项清单，已上传文件仍保存到 Session 删除。Web 使用独立编辑区，可修改文字、移除图片及引用，不覆盖主输入框草稿。
+
+## 5. 删除待发送项
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/sessions/:sessionId/inputs/:inputRef` |
+| method | `DELETE` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 200 |
+| 请求体 | `{ revision: number }`；Content-Type: application/json |
+| 响应 | `{ code: 0, data: { queue: SessionInputSnapshot }, msg: "success" }` |
+
+sessionId/inputRef 为必填路径参数。仅 queued/failed 可以取消。重复取消同一个已成功的 revision 操作返回当前快照；其他版本或已认领项返回冲突。取消清空 payload 及本项图片清单，保留幂等墓碑；文件继续随 Session 保存，不删除正式历史。
+
+## 6. 将待发送项转为引导
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/sessions/:sessionId/inputs/:inputRef/steer` |
+| method | `POST` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 202 |
+| 请求体 | `{ revision: number, runId: string }` |
+| 响应 | `{ code: 0, data: { queue: SessionInputSnapshot }, msg: "success" }` |
+
+sessionId/inputRef 为必填路径参数。仅当前 running 的本地 Run 和 queued 项可被认领；目标同时绑定最近一次 run.created/run.reopened 执行段。waiting_approval、waiting_input、cancelling、interrupted、已终态、手动压缩及其他来源不接受引导。`/new`、`/compact`、`/plan` 控制指令只能走其原有入口或普通队列。
+
+宿主使用公开 Pi `sendCustomMessage(..., { deliverAs: 'steer' })`，不打断当前模型/工具，每个安全边界消费一条。被 Pi 接收后显示 dispatching+steer，不再允许编辑或撤回。正式用户原文、具体图片/引用、原生上下文 Entry、提交事件及 delivered 状态在同一事务提交，下一次模型请求等待该屏障。认领后目标结束或投递准备失败，输入回到 queued，队列暂停为 INPUT_FAILED；不会转投下一个 Run。
+
+已送达项从卡片移除，在助手内容之间按真实提交顺序显示。Run.input 保留初始原文。只有本 Run 已正式提交的用户原文或原有正式问答可以作为记忆/档案来源；队列、引用及原生 custom 内容不能授权。含引导的 Run 首版不支持旧的整轮编辑，仍可按既有规则继续。
+
+## 7. 恢复自动发送
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/sessions/:sessionId/inputs/resume` |
+| method | `POST` |
+| 鉴权 | Bearer Token |
+| 成功 HTTP 状态 | 200 |
+| 请求体 | 无或空对象；path 的 sessionId 必填 |
+| 响应 | `{ code: 0, data: { queue: SessionInputSnapshot }, msg: "success" }` |
+
+停止/取消与失败会持久化暂停，下一项不会抵消用户停止。恢复将 failed 项按原位置变回 queued 并清空暂停原因；仍有未结束 Run 时继续等待，不能绕过审批/问题或自动接管 interrupted Run。重启先回收未送达认领并暂停为 INPUT_FAILED，已送达项不会重发。没有未知认领的正常持久队列在 Gateway ready 后自动衔接。
+
+## 8. 扩展 IPC
+
+Extension 通过 [类型化 API](../../extensions/api/conversations.md) 访问相应业务；权限由 package.json.keiko.permissions 声明并逐次核验，沿用本页的业务修订、生命周期及脱敏规则。
+
+IPC 固定返回 JSON，不提供此页的 SSE 订阅；可按需读取队列快照，实时客户端继续使用普通 HTTP SSE。调用预算、select、取消和未知结果规则见[扩展会话端口](./extensions.md#输入队列与引导的-ipc-字段)。
+
+## 9. 错误与生效边界
+
+| 数字码 | HTTP | 内部标识 | 触发条件 |
+| --- | --- | --- | --- |
+| 50002 | 400 | INVALID_ARGUMENTS | 参数、正文、图片/引用列表或 revision 无效 |
+| 50501 | 404 | SESSION_NOT_FOUND | 会话不存在 |
+| 50602 | 409 | IDEMPOTENCY_CONFLICT | 同键异载荷、版本/状态冲突、输入不存在或队列容量超限 |
+| 50603 | 400 | MISSING_IDEMPOTENCY_KEY | 受理时缺少提交键 |
+| 51410 | 500 | STORAGE_CONSISTENCY_ERROR | 持久记录结构、版本或引用事实损坏 |
+
+来源不符、主会话路由切换、历史过期、执行占用、图片与模型能力等错误继续使用[现有错误字典](./errors.md)。更新 Protocol、Pi Runtime、Gateway Client、Gateway 和 Web 后，重启 Gateway 并重新加载 Web 生效；无新增配置开关。队列与附件的当前存储结构见[数据库 DDL 维护](../../database-schema.md)。

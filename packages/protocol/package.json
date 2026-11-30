@@ -1,0 +1,69 @@
+{
+  "name": "@keiko/protocol",
+  "version": "0.2.13",
+  "description": "Shared domain and gateway contracts for Keiko",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/newrankcn/keiko#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/newrankcn/keiko.git",
+    "directory": "packages/protocol"
+  },
+  "bugs": {
+    "url": "https://github.com/newrankcn/keiko/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.18.0"
+  },
+  "exports": {
+    "./extension": {
+      "types": "./dist/extension/index.d.ts",
+      "import": "./dist/extension/index.js"
+    },
+    "./extension/host": {
+      "types": "./dist/extension/host.d.ts",
+      "import": "./dist/extension/host.js"
+    },
+    "./http": {
+      "types": "./dist/http.d.ts",
+      "import": "./dist/http.js"
+    },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./domain": {
+      "types": "./dist/domain/index.d.ts",
+      "import": "./dist/domain/index.js"
+    },
+    "./ports": {
+      "types": "./dist/ports/index.d.ts",
+      "import": "./dist/ports/index.js"
+    },
+    "./gateway": {
+      "types": "./dist/gateway/index.d.ts",
+      "import": "./dist/gateway/index.js"
+    }
+  },
+  "scripts": {
+    "build": "node scripts/extension-schemas.mjs && tsc",
+    "docs:extension": "node scripts/extension-reference.mjs"
+  },
+  "dependencies": {
+    "ajv": "8.20.0",
+    "semver": "7.8.5"
+  },
+  "devDependencies": {
+    "@keiko/typescript-config": "workspace:*",
+    "@types/node": "^24.0.0",
+    "@types/semver": "7.7.1",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

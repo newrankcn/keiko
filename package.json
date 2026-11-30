@@ -1,0 +1,52 @@
+{
+  "name": "keiko-root",
+  "version": "0.2.13",
+  "private": true,
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/newrankcn/keiko#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/newrankcn/keiko.git"
+  },
+  "bugs": {
+    "url": "https://github.com/newrankcn/keiko/issues"
+  },
+  "packageManager": "pnpm@11.10.0",
+  "engines": {
+    "node": ">=24.18.0"
+  },
+  "scripts": {
+    "build": "node scripts/release/build.mjs",
+    "build:source": "pnpm -r run build",
+    "check:arch": "node scripts/ci/check-arch.mjs",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "pnpm run check:arch && pnpm run build:source && pnpm run lint && pnpm run test",
+    "deploy": "node scripts/release/deploy.mjs",
+    "release:notes": "node scripts/release/notes.mjs",
+    "release:export:oss": "node scripts/release/export-oss.mjs",
+    "release:export:github": "node scripts/release/export-github.mjs",
+    "release:service": "node scripts/release/service.mjs",
+    "release:desktop": "node scripts/release/desktop.mjs",
+    "release:installers": "node scripts/release/installers.mjs",
+    "version:set": "node scripts/release/version.mjs set",
+    "version:sync": "node scripts/release/version.mjs sync",
+    "keiko": "node apps/gateway/dist/cli.js",
+    "dev": "pnpm --filter keiko... --filter @keiko/gateway-client... build && node scripts/dev.mjs",
+    "native:pack": "node scripts/native/pack.mjs",
+    "native:pack:all": "node scripts/native/pack.mjs --all",
+    "native:check": "node scripts/native/check-package.mjs --all",
+    "native:check:current": "node scripts/native/check-package.mjs --current"
+  },
+  "devDependencies": {
+    "@keiko/eslint-config": "workspace:*",
+    "@keiko/vitest-config": "workspace:*",
+    "@types/node": "^24.0.0",
+    "eslint": "^9.25.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8",
+    "postject": "1.0.0-alpha.6",
+    "yaml": "2.9.0"
+  }
+}

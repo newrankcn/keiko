@@ -1,0 +1,51 @@
+name: Feature Request / 功能建议
+description: Propose a new feature, improvement, or architectural RFC / 提出新功能建议、体验改进或架构讨论
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For changes affecting `packages/protocol`, database schemas, or core execution invariants, please discuss the design here before opening a PR.
+        涉及 `packages/protocol` 契约、数据库结构或核心执行不变量的变更，建议先在此讨论方案再提交 PR。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / 背景与痛点
+      description: What problem are you trying to solve or what workflow is missing? / 你希望解决什么问题或补充什么场景？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / 建议方案
+      description: Describe the desired behavior, API, or UX / 描述期望的行为、接口或交互方式
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: impact
+    attributes:
+      label: Potential Impact / 可能影响范围
+      options:
+        - label: Modifies shared contracts in `packages/protocol` / 涉及 `packages/protocol` 契约变更
+        - label: Modifies SQLite schema or migrations / 涉及 SQLite 表结构或迁移
+        - label: Modifies configuration options (`docs/configuration.md`) / 涉及配置项变更
+        - label: Can be implemented as an external Extension instead / 可作为独立扩展（Extension）实现
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered / 备选方案
+      description: Any alternative designs or workarounds you considered / 是否考虑过其他实现方式
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution / 贡献意愿
+      options:
+        - label: I would like to implement this feature via a PR / 我愿意在方案确认后提交 PR 实现

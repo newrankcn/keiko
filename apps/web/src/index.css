@@ -1,0 +1,375 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+@source "../node_modules/streamdown/dist";
+@source "../node_modules/@streamdown/mermaid/dist/*.js";
+
+/* 启用基于根元素 .dark 类的手动/系统联动暗黑变体 */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    /* 1. Keiko 虎鲸黑白主题（浅色 · 冰川白昼） */
+    --background: #FFFFFF;
+    --foreground: #0D1015;
+    --sidebar: #F5F7FA;
+    --card: #FFFFFF;
+    --card-foreground: #0D1015;
+    --popover: #FFFFFF;
+    --popover-foreground: #0D1015;
+    --primary: #0F131A;
+    --primary-foreground: #FFFFFF;
+    --secondary: #F1F3F7;
+    --secondary-foreground: #0D1015;
+    --muted: #F1F3F7;
+    --muted-foreground: #626B79;
+    --accent: #E6EAF0;
+    --accent-foreground: #0D1015;
+    --destructive: #D9383A;
+    --destructive-foreground: #FFFFFF;
+    --border: #E5E8EF;
+    --border-strong: #CDD4E0;
+    --input: #D5DCE6;
+    --ring: #0F131A;
+    --radius: 0.75rem;
+
+    /* 2. 语义与表面扩展 Token */
+    --primary-muted: #EEF1F6;
+    --brand-accent: #0EA5B7;
+    --success: #0F8A5F;
+    --success-muted: #E9F7F1;
+    --warning: #B86E00;
+    --warning-muted: #FFF6E5;
+    --destructive-muted: #FDEEEE;
+    --code-background: #F6F8FB;
+    --overlay: rgba(11, 14, 20, 0.36);
+
+    /* 3. 柔和弥散阴影与动效曲线 */
+    --shadow-keiko-sm: 0 1px 2px rgba(13, 16, 21, 0.04), 0 1px 3px rgba(13, 16, 21, 0.03);
+    --shadow-keiko-md: 0 4px 16px -4px rgba(13, 16, 21, 0.08), 0 2px 6px -2px rgba(13, 16, 21, 0.04);
+    --shadow-keiko-float: 0 14px 36px -10px rgba(13, 16, 21, 0.14), 0 4px 12px -4px rgba(13, 16, 21, 0.06);
+    --ease-keiko-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --ease-keiko-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+    /* 4. 字体 Token */
+    --font-sans: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont,
+      "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  }
+
+  .dark {
+    /* 1. Keiko 虎鲸黑白主题（深色 · 深海暗黑） */
+    --background: #0B0D11;
+    --foreground: #F2F5F9;
+    --sidebar: #11141B;
+    --card: #151922;
+    --card-foreground: #F2F5F9;
+    --popover: #191E29;
+    --popover-foreground: #F2F5F9;
+    --primary: #F4F7FB;
+    --primary-foreground: #0B0D11;
+    --secondary: #1A1F2A;
+    --secondary-foreground: #F2F5F9;
+    --muted: #181D27;
+    --muted-foreground: #8F99AA;
+    --accent: #232938;
+    --accent-foreground: #F2F5F9;
+    --destructive: #F87171;
+    --destructive-foreground: #0B0D11;
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.18);
+    --input: rgba(255, 255, 255, 0.14);
+    --ring: #E2E8F0;
+
+    /* 2. 深色语义与表面扩展 Token */
+    --primary-muted: #1E2430;
+    --brand-accent: #38BDF8;
+    --success: #34D399;
+    --success-muted: rgba(52, 211, 153, 0.14);
+    --warning: #FBBF24;
+    --warning-muted: rgba(251, 191, 36, 0.14);
+    --destructive-muted: rgba(248, 113, 113, 0.15);
+    --code-background: #10141C;
+    --overlay: rgba(0, 0, 0, 0.62);
+
+    /* 3. 深色层级阴影（微顶光 + 深投影） */
+    --shadow-keiko-sm: 0 1px 2px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.03);
+    --shadow-keiko-md: 0 8px 24px -6px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    --shadow-keiko-float: 0 18px 42px -10px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+
+  * {
+    border-color: var(--border);
+  }
+
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    margin: 0;
+    padding: 0;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+@theme {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-sidebar: var(--sidebar);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  --color-primary-muted: var(--primary-muted);
+  --color-brand-accent: var(--brand-accent);
+  --color-success: var(--success);
+  --color-success-muted: var(--success-muted);
+  --color-warning: var(--warning);
+  --color-warning-muted: var(--warning-muted);
+  --color-destructive-muted: var(--destructive-muted);
+  --color-code-background: var(--code-background);
+  --color-overlay: var(--overlay);
+
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+
+  /* 统一圆润几何阶梯 */
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 4px);
+  --radius-xl: calc(var(--radius) + 8px);
+
+  /* Keiko 原生框架动效 */
+  --ease-keiko-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-keiko-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  --animate-run-dot-bounce: keiko-dot-wave 1.15s var(--ease-keiko-out) infinite;
+  --animate-keiko-overlay-in: keiko-overlay-in 180ms var(--ease-keiko-out) forwards;
+  --animate-keiko-overlay-out: keiko-overlay-out 150ms ease-in forwards;
+  --animate-keiko-dialog-in: keiko-dialog-in 220ms var(--ease-keiko-out) forwards;
+  --animate-keiko-dialog-out: keiko-dialog-out 160ms ease-in forwards;
+  --animate-keiko-popover-in: keiko-popover-in 180ms var(--ease-keiko-out) forwards;
+  --animate-keiko-popover-out: keiko-popover-out 130ms ease-in forwards;
+  --animate-keiko-sheet-in-left: keiko-sheet-in-left 240ms var(--ease-keiko-out) forwards;
+  --animate-keiko-sheet-out-left: keiko-sheet-out-left 180ms ease-in forwards;
+  --animate-keiko-sheet-in-right: keiko-sheet-in-right 240ms var(--ease-keiko-out) forwards;
+  --animate-keiko-sheet-out-right: keiko-sheet-out-right 180ms ease-in forwards;
+  --animate-keiko-sheet-in-top: keiko-sheet-in-top 240ms var(--ease-keiko-out) forwards;
+  --animate-keiko-sheet-out-top: keiko-sheet-out-top 180ms ease-in forwards;
+  --animate-keiko-sheet-in-bottom: keiko-sheet-in-bottom 240ms var(--ease-keiko-out) forwards;
+  --animate-keiko-sheet-out-bottom: keiko-sheet-out-bottom 180ms ease-in forwards;
+  --animate-keiko-collapsible-down: keiko-collapsible-down 220ms var(--ease-keiko-out);
+  --animate-keiko-collapsible-up: keiko-collapsible-up 180ms var(--ease-keiko-out);
+  --animate-keiko-flow-dash: keiko-flow-dash 1.2s linear infinite;
+
+  /* 圆润流畅的三点波浪，围绕中线柔缓起伏并伴随轻透明度变化。 */
+  @keyframes keiko-dot-wave {
+    0%, 100% {
+      transform: translateY(0) scale(0.85);
+      opacity: 0.45;
+    }
+    40% {
+      transform: translateY(-3.5px) scale(1.1);
+      opacity: 1;
+    }
+    70% {
+      transform: translateY(1.5px) scale(0.92);
+      opacity: 0.65;
+    }
+  }
+
+  @keyframes keiko-overlay-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  @keyframes keiko-overlay-out {
+    from { opacity: 1; }
+    to { opacity: 0; }
+  }
+
+  /* 仅变换 transform，与 Tailwind v4 独立的 translate: -50% -50% 居中属性安全叠加。 */
+  @keyframes keiko-dialog-in {
+    from {
+      opacity: 0;
+      transform: scale(0.95) translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+  }
+
+  @keyframes keiko-dialog-out {
+    from {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+    to {
+      opacity: 0;
+      transform: scale(0.96) translateY(4px);
+    }
+  }
+
+  @keyframes keiko-popover-in {
+    from {
+      opacity: 0;
+      transform: scale(0.96) translateY(3px);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+  }
+
+  @keyframes keiko-popover-out {
+    from {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+    to {
+      opacity: 0;
+      transform: scale(0.97) translateY(2px);
+    }
+  }
+
+  @keyframes keiko-sheet-in-left {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(0); }
+  }
+
+  @keyframes keiko-sheet-out-left {
+    from { transform: translateX(0); }
+    to { transform: translateX(-100%); }
+  }
+
+  @keyframes keiko-sheet-in-right {
+    from { transform: translateX(100%); }
+    to { transform: translateX(0); }
+  }
+
+  @keyframes keiko-sheet-out-right {
+    from { transform: translateX(0); }
+    to { transform: translateX(100%); }
+  }
+
+  @keyframes keiko-sheet-in-top {
+    from { transform: translateY(-100%); }
+    to { transform: translateY(0); }
+  }
+
+  @keyframes keiko-sheet-out-top {
+    from { transform: translateY(0); }
+    to { transform: translateY(-100%); }
+  }
+
+  @keyframes keiko-sheet-in-bottom {
+    from { transform: translateY(100%); }
+    to { transform: translateY(0); }
+  }
+
+  @keyframes keiko-sheet-out-bottom {
+    from { transform: translateY(0); }
+    to { transform: translateY(100%); }
+  }
+
+  @keyframes keiko-collapsible-down {
+    from {
+      height: 0;
+      opacity: 0;
+    }
+    to {
+      height: var(--radix-collapsible-content-height);
+      opacity: 1;
+    }
+  }
+
+  @keyframes keiko-collapsible-up {
+    from {
+      height: var(--radix-collapsible-content-height);
+      opacity: 1;
+    }
+    to {
+      height: 0;
+      opacity: 0;
+    }
+  }
+
+  @keyframes keiko-flow-dash {
+    from {
+      stroke-dashoffset: 16;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+}
+
+/* 遵循系统“减弱动态效果”偏好，安全降级所有自定义入场/展开动画。 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+  }
+}
+
+/* 细滚动条轻柔圆角外观 */
+.scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.scrollbar-thin::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.scrollbar-thin::-webkit-scrollbar-track {
+  background: transparent;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  border-radius: 9999px;
+  background-color: var(--border);
+}
+.scrollbar-thin::-webkit-scrollbar-thumb:hover {
+  background-color: var(--border-strong);
+}
+
+/* 对话 Markdown 的块级排版；代码与表格在自身区域横向滚动。 */
+.conversation-markdown p { margin: .5rem 0; }
+.conversation-markdown .markdown-code-block { max-width: 100%; margin: .75rem 0; border-radius: .75rem; background: var(--code-background); }
+.conversation-markdown > :first-child { margin-top: 0; }
+.conversation-markdown > :last-child { margin-bottom: 0; }
+.conversation-markdown h1, .conversation-markdown h2, .conversation-markdown h3,
+.conversation-markdown h4, .conversation-markdown h5, .conversation-markdown h6 {
+  margin: 1rem 0 .5rem; font-weight: 600; line-height: 1.5;
+}
+.conversation-markdown h1 { font-size: 1.25rem; }
+.conversation-markdown h2 { font-size: 1.125rem; }
+.conversation-markdown h3 { font-size: 1rem; }
+.conversation-markdown ul { margin: .5rem 0; padding-left: 1.5rem; list-style: disc; }
+.conversation-markdown ol { margin: .5rem 0; padding-left: 1.5rem; list-style: decimal; }
+.conversation-markdown li > p { margin: .25rem 0; }
+.conversation-markdown a { text-decoration: underline; text-underline-offset: 3px; transition: opacity 150ms var(--ease-keiko-out); }
+.conversation-markdown a:hover { opacity: 0.78; }
+.conversation-markdown blockquote { margin: .75rem 0; border-left: 2px solid var(--border-strong); padding-left: .875rem; color: var(--muted-foreground); }
+.conversation-markdown pre { max-width: 100%; overflow-x: auto; margin: .75rem 0; padding: .75rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--code-background); font-size: 12px; line-height: 1.6; }
+.conversation-markdown .markdown-code-block pre { margin: 0; border: 0; background: transparent; }
+.conversation-markdown :not(pre) > code { padding: .15rem .4rem; border-radius: .375rem; background: var(--muted); font-size: .88em; }
+.conversation-markdown table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.conversation-markdown th, .conversation-markdown td { border: 1px solid var(--border); padding: .45rem .65rem; text-align: left; vertical-align: top; }
+.conversation-markdown th { background: var(--muted); font-weight: 600; }
+.conversation-markdown .katex-display { max-width: 100%; overflow-x: auto; overflow-y: hidden; padding-block: .25rem; }
+.conversation-markdown hr { margin: 1rem 0; border-top: 1px solid var(--border); }

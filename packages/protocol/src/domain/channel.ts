@@ -1,0 +1,318 @@
+import type { ApprovalDecision, ApprovalStatus } from './approval.js'
+
+/** 外部消息渠道支持的稳定对端形态。 */
+export type PeerKind = 'direct' | 'group' | 'channel'
+
+/** 对话目标身份：私聊为用户、群聊为群；与本条消息的发送者独立，展示名称不得用于寻址。 */
+export interface ChannelPeer {
+  kind: PeerKind
+  id: string
+}
+
+/**
+ * 外部私聊历史的归并范围，始终按 Agent 隔离，仅控制私聊会话（群组和频道固定按对端独立会话）。
+ * - main：默认不隔离，路由到同一 Agent 的所有渠道、机器人账号和用户的私信汇入同一共享私聊会话。
+ * - per-channel-peer：按渠道和用户隔离，同渠道内不同机器人账号之间延续该用户历史。
+ * - per-account-channel-peer：按机器人和用户严格隔离，包含渠道类型和机器人账号维度。
+ */
+export type DmScope =
+  | 'main'
+  | 'per-channel-peer'
+  | 'per-account-channel-peer'
+
+/** 根会话配置；缺失字段由宿主分别解析为内置默认值。 */
+export interface SessionRoutingSettings {
+  dmScope?: DmScope
+  /** 历史代际的自动清退策略；关闭后仍继续已标记过期的清理。 */
+  historyCleanup?: Partial<SessionHistoryCleanupSettings>
+}
+
+/** 仅归档历史参与清退；保留期从实体创建时间起算，不因任务或投递活动延长。 */
+export interface SessionHistoryCleanupSettings {
+  enabled: boolean
+  retentionDays: number
+}
+
+/** 已解析的会话配置，供 Router 使用稳定启动快照。 */
+export interface ResolvedSessionRoutingSettings {
+  dmScope: DmScope
+  historyCleanup: SessionHistoryCleanupSettings
+}
+
+/** 未声明会话配置时使用的内置值；宿主不得据此回写配置文件。 */
+export const DEFAULT_SESSION_ROUTING_SETTINGS: Readonly<ResolvedSessionRoutingSettings> = {
+  dmScope: 'main',
+  historyCleanup: { enabled: true, retentionDays: 30 },
+}
+
+/** 已通过结构校验的消息身份；所有分支仍须经过宿主访问控制。 */
+export interface ChannelInboundBase {
+  channelType: string
+  accountId: string
+  externalMessageId: string
+  peer: ChannelPeer
+  senderId: string
+  occurredAt?: string
+}
+
+/**
+ * 渠道支持的宿主指令，不交给模型生成回答。
+ * 授权用户可在共享会话重置或压缩上下文；stop 仍须匹配活动 Run 的原来源。
+ */
+export type ChannelCommand = 'new' | 'clear' | 'stop'
+
+/** 渠道输入沿用 Web 文本语义；仅会话重置和停止映射为宿主控制操作。 */
+export type ChannelInboundMessage = ChannelInboundBase & (
+  | { kind: 'input'; input: string }
+  | { kind: 'command'; command: ChannelCommand }
+  | {
+      kind: 'ignored'
+      reason:
+        | 'CHANNEL_INPUT_EMPTY'
+        | 'CHANNEL_MESSAGE_UNSUPPORTED'
+    }
+  | { kind: 'rejected'; reason: 'CHANNEL_INPUT_TOO_LARGE' }
+)
+
+/** 宿主持久化入站结果后的回执；不表示已经向供应商发送回复。 */
+export interface ChannelInboundReceipt {
+  readonly retainReplyContext: boolean
+}
+
+export type ChannelInboundConsumer = (
+  message: ChannelInboundMessage,
+) => Promise<ChannelInboundReceipt>
+
+/** 卡片回调的审批请求；身份必须来自已认证渠道，宿主另行核验原始任务发起人。 */
+export interface ChannelApprovalRequest {
+  channelType: string
+  accountId: string
+  peer: ChannelPeer
+  senderId: string
+  approvalId: string
+  decision: ApprovalDecision
+}
+
+/** 渠道审批处理结果；forbidden 不暴露记录，unavailable 表示本次无法在渠道决策，秘密批准须转控制台。 */
+export interface ChannelApprovalResult {
+  status: Exclude<ApprovalStatus, 'pending'> | 'forbidden' | 'unavailable'
+  /** 身份核验通过后可返回持久化摘要；unavailable 也可携带待控制台审批的上下文。 */
+  approval?: ChannelApprovalPrompt
+  resolvedAt?: string | null
+}
+
+/** 持久化审批前须复核 isCurrent，拒绝断线、关闭或超时后的迟到回调。 */
+export type ChannelApprovalConsumer = (
+  request: ChannelApprovalRequest,
+  isCurrent: () => boolean,
+) => Promise<ChannelApprovalResult>
+
+/** 卡片展示所需的审批信息；适配器负责展示限长，秘密审批须引导到控制台查看完整参数。 */
+export interface ChannelApprovalPrompt {
+  id: string
+  toolName: string
+  /** 持久化参数摘要；秘密绑定可能是完整快照，不得依据卡片截断内容批准。 */
+  argumentsSummary: string
+  expiresAt: string
+}
+
+/** 已认证连接对应的非敏感供应商身份。 */
+export interface ChannelAccountIdentity {
+  channelType: string
+  accountId: string
+  providerScope: string
+  providerAccountId: string
+}
+
+/** 本次认证身份须与当前 JSON 配置一致；认证状态仅保留在宿主内存中。 */
+export type ChannelIdentityVerifier = (
+  identity: ChannelAccountIdentity,
+) => Promise<void>
+
+export type ChannelDeliveryMode = 'passive' | 'active' | 'skipped'
+
+/** 单次渠道发送结果；实际失败后宿主将该消息终结，不自动重试。 */
+export interface ChannelDeliveryReceipt {
+  readonly success: boolean
+  readonly mode: ChannelDeliveryMode
+  readonly externalReceiptId?: string
+  readonly errorCode?: string
+}
+
+export type ChannelAccountStatus =
+  | 'disabled'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'degraded'
+  | 'misconfigured'
+  | 'stopped'
+
+/** 适配器公开的非敏感连接状态快照。 */
+export interface ChannelAdapterStatus {
+  readonly status: ChannelAccountStatus
+  readonly lastConnectedAt?: string
+  readonly lastErrorCode?: string
+  readonly lastErrorAt?: string
+}
+
+/** 单个渠道账号的连接、接收与投递边界。 */
+export interface ChannelAdapter {
+  readonly channelType: string
+  readonly accountId: string
+  start(
+    consumer: ChannelInboundConsumer,
+    verifyIdentity: ChannelIdentityVerifier,
+  ): Promise<void>
+  beginDrain(): Promise<void>
+  deliver(message: ChannelOutboundMessage): Promise<ChannelDeliveryReceipt>
+  stop(): Promise<void>
+  getStatus(): ChannelAdapterStatus
+}
+
+export type ChannelDeliveryPolicy = 'passive_only' | 'active_allowed'
+
+/** 渠道投递共享的稳定寻址与流标识。 */
+export interface ChannelOutboundBase {
+  channelType: string
+  accountId: string
+  externalMessageId: string
+  peer: ChannelPeer
+  messageId: string
+  /** 仅文本主回复使用原输入的被动回调；审批/状态独立主动发送。 */
+  replyContext: boolean
+  /** 截至当前事件的完整可见文本，而不是单个增量。 */
+  content: string
+  /** 模型供应商返回的可见推理内容；适配器应在字节预算内优先保留正式正文。 */
+  reasoning?: string
+}
+
+/** 判别联合从类型层禁止流更新主动推送或未结束的终态回复。 */
+export type ChannelOutboundMessage =
+  | (ChannelOutboundBase & {
+      kind: 'stream_update'
+      deliveryPolicy: 'passive_only'
+      finish: false
+    })
+  | (ChannelOutboundBase & {
+      kind: 'status'
+      deliveryPolicy: ChannelDeliveryPolicy
+      finish: boolean
+      /** 支持交互审批的适配器可显示卡片，其他适配器沿用 content 提示。 */
+      approval?: ChannelApprovalPrompt
+    })
+  | (ChannelOutboundBase & {
+      kind: 'terminal'
+      deliveryPolicy: 'active_allowed'
+      finish: true
+    })
+
+/** 启动配置中的精确 Agent 选择规则；peer 缺省表示账号默认路由。 */
+export interface ChannelBinding {
+  agentId: string
+  match: {
+    channel: string
+    accountId: string
+    peer?: ChannelPeer
+  }
+  /** 显式覆盖仅作用于该 binding 命中的私信。 */
+  session?: {
+    dmScope: DmScope
+  }
+}
+
+/** 入站接收时固化的路由事实；后续不得重新解析 bindings。 */
+export interface ChannelRoute {
+  channelType: string
+  accountId: string
+  agentId: string
+  peer: ChannelPeer
+  baseSessionKey: string
+  runtimeKey: string
+  /** 私信必填；群组和频道不使用私信归并范围。 */
+  dmScope?: DmScope
+}
+
+/** 基于已校验配置选路；无法确定唯一 Agent 时抛出稳定路由错误。 */
+export interface ChannelRouter {
+  resolve(
+    channelType: string,
+    accountId: string,
+    peer: ChannelPeer,
+  ): ChannelRoute
+}
+
+/** 入站处理与出站发送分居独立消息行，Run 状态由原运行事实提供。 */
+export type ChannelIngestStatus = 'queued' | 'starting' | 'processed' | 'ignored' | 'rejected' | 'failed'
+export type ChannelDeliveryStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'skipped' | 'cancelled'
+
+/** 发送时由事件生成的临时展示内容，不持久化到渠道消息表。 */
+export interface ChannelMessageContent {
+  text: string
+  reasoning?: string
+  approvalId?: string
+}
+
+/** 收发消息共有的稳定身份；Session 只保存在输入行，输出从父输入读取。 */
+interface ChannelMessageBase {
+  seq: number
+  id: string
+  channelType: string
+  accountId: string
+  messageId: string
+  peer: ChannelPeer
+  resultCode: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ChannelReceivedMessage extends ChannelMessageBase {
+  direction: 0
+  kind: 'text' | 'command'
+  replyToId: null
+  senderId: string
+  sessionId: string | null
+  /** 同库事件记录 ID：文本引用统一输入，停止指令引用首次取消事件；不随路由变化。 */
+  eventId: string | null
+  status: ChannelIngestStatus
+}
+
+export interface ChannelSentMessage extends ChannelMessageBase {
+  direction: 1
+  kind: 'text' | 'status' | 'approval'
+  replyToId: string
+  senderId: null
+  sessionId: null
+  /** 本次投影的公开事件水位；固定控制回执为 null，正文在发送时重建。 */
+  eventId: string | null
+  status: ChannelDeliveryStatus
+}
+
+/** 一条逻辑消息一行；流式更新复用出站 messageId。 */
+export type ChannelMessage = ChannelReceivedMessage | ChannelSentMessage
+
+/** 入站事实的执行视图；路由键从原 Session 读取，Session 删除后不再恢复执行。 */
+export interface ChannelInboundRecord extends ChannelReceivedMessage {
+  /** 仅从已送达的普通队列输入推导创建结果；引导和控制消息不作为 Run 创建来源。 */
+  runId: string | null
+  /** 统一输入当前版本，供自动引导原子认领；控制操作和已删除会话为 null。 */
+  inputRevision: number | null
+  agentId: string
+  baseSessionKey: string
+  runtimeKey: string
+  dmScope: DmScope | null
+  sessionKey: string
+  /** 从统一输入记录或其正式提交正文读取，不在渠道表保存副本。 */
+  input: string | null
+}
+
+/** 判断关联是否由该输入创建，避免将 stop 的目标当成其执行结果。 */
+export function isChannelRunSource(record: Pick<ChannelInboundRecord, 'runId'>): boolean {
+  return record.runId !== null
+}
+
+/** 待发出站及其原始发起人；输出不重复保存执行归属。 */
+export interface ChannelDeliveryRecord {
+  message: ChannelSentMessage
+  source: ChannelInboundRecord
+}

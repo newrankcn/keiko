@@ -1,0 +1,173 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Service targets: "all" or comma-separated targets (e.g. linux-x64,darwin-arm64)'
+        required: true
+        default: 'all'
+        type: string
+      publish:
+        description: 'Publish artifacts to GitHub Releases (leave unchecked for dry-run)'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-service-bundles:
+    name: Build & Assemble Service Bundles
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install cross-assembly toolchains (LLVM & unzip for win32 service launcher)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm unzip
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Resolve version and validate tag alignment
+        id: meta
+        run: |
+          VERSION=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")
+          TAG="v${VERSION}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "${TAG}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package.json version ${VERSION}" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Run full acceptance check
+        run: pnpm run check
+
+      - name: Build business packages and production snapshot
+        run: pnpm build
+
+      - name: Assemble complete service bundles
+        env:
+          INPUT_TARGETS: ${{ github.event_name == 'workflow_dispatch' && inputs.targets || 'all' }}
+        run: |
+          if [[ "${INPUT_TARGETS}" == "all" ]]; then
+            pnpm release:service --all
+          else
+            IFS=',' read -ra TARGET_LIST <<< "${INPUT_TARGETS}"
+            ARGS=()
+            for target in "${TARGET_LIST[@]}"; do
+              trimmed=$(echo "$target" | xargs)
+              [[ -n "$trimmed" ]] && ARGS+=(--target "$trimmed")
+            done
+            pnpm release:service "${ARGS[@]}"
+          fi
+
+      - name: Upload staged release directory
+        uses: actions/upload-artifact@v4
+        with:
+          name: keiko-release-${{ steps.meta.outputs.version }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-github-release:
+    name: Publish to GitHub Releases
+    needs: build-service-bundles
+    if: github.event_name == 'push' || inputs.publish == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download staged release directory
+        uses: actions/download-artifact@v4
+        with:
+          name: keiko-release-${{ needs.build-service-bundles.outputs.version }}
+          path: release/
+
+      - name: Fetch existing rolling channel pointers (if present)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p .keiko-release/existing-channels
+          if gh release view channels >/dev/null 2>&1; then
+            gh release download channels \
+              --pattern 'channel-*.json' \
+              --dir .keiko-release/existing-channels \
+              --clobber || true
+          fi
+
+      - name: Stage flat GitHub Releases assets
+        run: |
+          pnpm run release:export:github \
+            --version "${{ needs.build-service-bundles.outputs.version }}" \
+            --merge-channels-dir .keiko-release/existing-channels
+
+      - name: Publish version release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=$(node -p "JSON.parse(require('node:fs').readFileSync('.keiko-release/github-release/summary.json','utf8')).tag")
+          PRERELEASE=$(node -p "JSON.parse(require('node:fs').readFileSync('.keiko-release/github-release/summary.json','utf8')).prerelease ? 'true' : 'false'")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" .keiko-release/github-release/version/* --clobber
+          else
+            CREATE_ARGS=(--title "Keiko ${TAG}" --generate-notes)
+            if [[ "$PRERELEASE" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" .keiko-release/github-release/version/* "${CREATE_ARGS[@]}"
+          fi
+
+      - name: Update rolling channels release and installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view channels >/dev/null 2>&1; then
+            gh release create channels \
+              --title "Keiko Release Channels" \
+              --notes "Rolling channel pointers and universal installers for Keiko. Always keep latest release pointed at versioned tags." \
+              --latest=false \
+              --target "${GITHUB_SHA}"
+          fi
+          gh release upload channels .keiko-release/github-release/channels/* --clobber

@@ -1,0 +1,1456 @@
+import crypto from 'node:crypto'
+import { keikoFetch as fetch } from '@keiko/protocol/http'
+import {
+  JSON_RPC_ERROR_CODES,
+  McpClient,
+  McpError,
+  McpTimeoutError,
+  StdioTransport,
+  StreamableHttpTransport,
+  type ListToolsResult,
+  type McpTransport,
+} from '@earendil-works/pi-mcp'
+import type {
+  McpCatalogLimits,
+  McpCredentialStore,
+  McpExecutionResult,
+  McpRunSnapshot,
+  McpServer,
+  McpSnapshotProvider,
+  McpStore,
+  McpToolDescriptor,
+  McpToolHandle,
+  McpToolSearchResult,
+  PreparedMcpCall,
+  ToolCatalogPort,
+  ToolContext,
+} from '@keiko/protocol'
+import { DEFAULT_MCP_CATALOG_LIMITS, deriveMcpToolVersion, containsSecretValue as containsSecret, redactSecretText as redactSecrets, redactSecretTextParts } from '@keiko/protocol'
+
+interface CatalogResult {
+  tools: McpToolDescriptor[]
+  catalogHash: string
+  warnings: string[]
+}
+
+interface CatalogRequestOptions {
+  signal?: AbortSignal
+  timeout?: number
+  deadline?: string
+  secrets?: readonly string[]
+}
+
+interface ConnectionGeneration {
+  client: McpClient
+  close: () => Promise<void>
+  protocolVersion: string
+  validationState: 'unvalidated' | 'validated'
+  validatedCatalogHash?: string
+  catalogIdentity: Readonly<Pick<McpServer, 'catalogConfigFingerprint' | 'catalogHash'>>
+  catalogGeneration: string
+  /** 仅缓存当前连接的握手能力，不作为 Server 持久化状态。 */
+  toolListChangedSupported: boolean
+  ready: boolean
+  inFlight: number
+  /** 所有传输均禁止复用退役连接；关闭失败时保留该标记，供后续清理重试。 */
+  retiring: boolean
+  /** stdio 一旦接触秘密就永久屏蔽该连接的 stderr，直到物理关闭也不恢复输出。 */
+  suppressDiagnostics?: () => void
+  getTransportError?: () => Error | undefined
+}
+
+export interface McpRuntimeOptions {
+  catalogLimits?: Partial<McpCatalogLimits>
+  queueLimit?: number
+  connectTimeoutMs?: number
+  requestTimeoutMs?: number
+  /** 使用 Pi 当前参数校验器拒绝无法完整解释的输入 Schema。 */
+  assertSchemaSupported?: (schema: Record<string, unknown>) => void
+  /** 接收单连接最多 8 KiB 的 stdio stderr；有连接凭据或注入过秘密的连接不投递诊断。 */
+  onDiagnostic?: (serverId: string, message: string) => void
+}
+
+/** Pi MCP 客户端的业务适配器；保留审批前后校验、Run 快照与调用落库边界。 */
+export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
+  private readonly limits: McpCatalogLimits
+  private readonly queueLimit: number
+  private readonly connectTimeoutMs: number
+  private readonly requestTimeoutMs: number
+  private readonly assertSchemaSupported?: (schema: Record<string, unknown>) => void
+  private readonly onDiagnostic?: (serverId: string, message: string) => void
+  private readonly connections = new Map<string, ConnectionGeneration>()
+  private readonly transientConnections = new Map<string, Set<ConnectionGeneration>>()
+  private readonly catalogInvalidations = new Map<string, Set<string>>()
+  private readonly queues = new Map<string, SerialQueue>()
+
+  constructor(
+    private readonly store: McpStore,
+    private readonly credentials: Pick<McpCredentialStore, 'get'>,
+    options: McpRuntimeOptions = {},
+  ) {
+    this.limits = { ...DEFAULT_MCP_CATALOG_LIMITS, ...options.catalogLimits }
+    assertLimits(this.limits)
+    this.queueLimit = options.queueLimit ?? 32
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
+    this.assertSchemaSupported = options.assertSchemaSupported
+    this.onDiagnostic = options.onDiagnostic
+  }
+
+  /** 测试 Transport 与 initialize；不读取或修改 Tool Catalog。 */
+  async test(server: McpServer, values: Readonly<Record<string, string>>): Promise<{ protocolVersion: string; serverName?: string }> {
+    const connection = await this.openConnection(server, values, 'MCP_TIMEOUT', {}, true, false)
+    let failed = false
+    try {
+      const version = connection.client.serverInfo
+      return {
+        protocolVersion: connection.protocolVersion,
+        ...(version?.name ? { serverName: redactSecrets(version.name, Object.values(values)) } : {}),
+      }
+    } catch (error) {
+      failed = true
+      throw error
+    } finally {
+      try {
+        await this.closeTransientConnection(server.id, connection)
+      } catch (error) {
+        if (!failed) {
+          // eslint-disable-next-line no-unsafe-finally -- 仅在主流程未失败时暴露瞬时连接关闭异常
+          throw normalizeError(
+            error,
+            'MCP_CONNECTION_FAILED',
+            'MCP_TIMEOUT',
+            Object.values(values),
+          )
+        }
+      }
+    }
+  }
+
+  /** 显式发现 Tool，成功结果由 Gateway 在共享准入内替换内存目录。 */
+  async discover(server: McpServer, values: Readonly<Record<string, string>>): Promise<{
+    tools: readonly McpToolDescriptor[]
+    catalogHash: string
+    warnings: readonly string[]
+  }> {
+    const connection = await this.openConnection(server, values, 'MCP_TIMEOUT', {}, true)
+    let failed = false
+    try {
+      const catalog = await this.readCatalog(connection.client, server.id, {
+        secrets: Object.values(values),
+      })
+      this.invalidateServerConnections(server.id)
+      return catalog
+    } catch (error) {
+      failed = true
+      throw normalizeError(
+        connection.getTransportError?.() ?? error,
+        'MCP_DISCOVERY_FAILED',
+        'MCP_TIMEOUT',
+        Object.values(values),
+        true,
+      )
+    } finally {
+      try {
+        await this.closeTransientConnection(server.id, connection)
+      } catch (error) {
+        if (!failed) {
+          // eslint-disable-next-line no-unsafe-finally -- 仅在主流程未失败时暴露瞬时连接关闭异常
+          throw normalizeError(
+            error,
+            'MCP_CONNECTION_FAILED',
+            'MCP_TIMEOUT',
+            Object.values(values),
+          )
+        }
+      }
+    }
+  }
+
+  /** 退役指定 Server 的连接；有在途调用时等待调用自身收口后关闭。 */
+  async retire(serverId: string): Promise<void> {
+    const closing: Array<{ key: string; connection: ConnectionGeneration }> = []
+    for (const [key, connection] of this.connections) {
+      if (!key.startsWith(`${serverId}:`)) continue
+      connection.retiring = true
+      if (connection.inFlight === 0) closing.push({ key, connection })
+    }
+    const transient = [...(this.transientConnections.get(serverId) ?? [])]
+    for (const connection of transient) connection.retiring = true
+    const results = await Promise.allSettled([
+      ...closing.map(({ connection }) => connection.close()),
+      ...transient.map((connection) => connection.close()),
+    ])
+    let failure: unknown
+    let failed = false
+    results.forEach((result) => {
+      if (result.status === 'rejected' && !failed) {
+        failed = true
+        failure = result.reason
+      }
+    })
+    closing.forEach(({ key, connection }, index) => {
+      if (results[index]?.status === 'fulfilled' && this.connections.get(key) === connection) {
+        this.connections.delete(key)
+      }
+    })
+    transient.forEach((connection, index) => {
+      if (results[closing.length + index]?.status === 'fulfilled') {
+        this.removeTransientConnection(serverId, connection)
+      }
+    })
+    if (failed) throw failure
+  }
+
+  /** 关闭全部连接代际及其所属 Transport；调用方必须先停止活动 Run。 */
+  async close(): Promise<void> {
+    const entries = [...this.connections.entries()]
+    const transientEntries = [...this.transientConnections.entries()]
+      .flatMap(([serverId, connections]) => [...connections].map((connection) => ({ serverId, connection })))
+    for (const [, connection] of entries) connection.retiring = true
+    for (const { connection } of transientEntries) connection.retiring = true
+    const results = await Promise.allSettled([
+      ...entries.map(([, connection]) => connection.close()),
+      ...transientEntries.map(({ connection }) => connection.close()),
+    ])
+    let failure: unknown
+    let failed = false
+    results.forEach((result) => {
+      if (result.status === 'rejected' && !failed) {
+        failed = true
+        failure = result.reason
+      }
+    })
+    entries.forEach(([key, connection], index) => {
+      if (results[index]?.status === 'fulfilled' && this.connections.get(key) === connection) {
+        this.connections.delete(key)
+      }
+    })
+    transientEntries.forEach(({ serverId, connection }, index) => {
+      if (results[entries.length + index]?.status === 'fulfilled') {
+        this.removeTransientConnection(serverId, connection)
+      }
+    })
+    if (failed) throw failure
+  }
+
+  /** 返回是否存在仍接收新请求的连接代际，不把 retiring 连接视为可用。 */
+  getConnectionStatus(serverId: string): 'disconnected' | 'connected' {
+    const sharedConnected = [...this.connections.entries()].some(([key, connection]) =>
+      key.startsWith(`${serverId}:`) && connection.ready && !connection.retiring,
+    )
+    const transientConnected = [...(this.transientConnections.get(serverId) ?? [])]
+      .some((connection) => connection.ready && !connection.retiring)
+    return sharedConnected || transientConnected ? 'connected' : 'disconnected'
+  }
+
+  /** 将所有启用 MCP 的完整 Catalog 固化为 Run 依赖；模型是否看到具体 Tool 由 Pi 运行时按需激活。 */
+  async createSnapshot(): Promise<McpRunSnapshot | undefined> {
+    const servers: McpRunSnapshot['servers'][number][] = []
+    for (const server of await this.store.listServers()) {
+      if (!server || !server.enabled || server.catalogStatus !== 'fresh' || !server.catalogHash) continue
+      const configFingerprint = fingerprintServer(server)
+      if (server.catalogConfigFingerprint !== configFingerprint) continue
+      const toolsByName = new Map((await this.store.listTools(server.id)).map((tool) => [tool.name, tool]))
+      const confirmedServer = await this.store.getServer(server.id)
+      if (
+        !confirmedServer ||
+        confirmedServer.version !== server.version ||
+        confirmedServer.updatedAt !== server.updatedAt
+      ) {
+        continue
+      }
+      const tools = [...toolsByName.values()].map((descriptor) => ({
+        name: descriptor.name,
+        canonicalName: descriptor.canonicalName,
+        schemaHash: descriptor.schemaHash,
+      }))
+      if (tools.length > 0) servers.push({ serverId: server.id, configFingerprint, tools })
+    }
+    return servers.length > 0 ? { version: 1, servers } : undefined
+  }
+
+  /** 在本地 Catalog 中按名称、标题和描述检索 Tool，不建立远端连接。 */
+  async search(snapshot: McpRunSnapshot, query: string, limit = 8): Promise<readonly McpToolSearchResult[]> {
+    const normalizedQuery = query.trim().toLocaleLowerCase()
+    if (!normalizedQuery) return []
+    const terms = normalizedQuery.split(/\s+/u).filter(Boolean)
+    const results: Array<McpToolSearchResult & { score: number }> = []
+    for (const serverSnapshot of snapshot.servers) {
+      const snapshotTools = new Map(serverSnapshot.tools.map((tool) => [tool.name, tool]))
+      for (const descriptor of await this.store.listTools(serverSnapshot.serverId)) {
+        const snapshotTool = snapshotTools.get(descriptor.name)
+        if (
+          !snapshotTool ||
+          snapshotTool.canonicalName !== descriptor.canonicalName ||
+          snapshotTool.schemaHash !== descriptor.schemaHash
+        ) continue
+        const haystack = [descriptor.name, descriptor.title ?? '', descriptor.description].join(' ').toLocaleLowerCase()
+        const matchedTerms = terms.filter((term) => haystack.includes(term)).length
+        if (matchedTerms === 0) continue
+        const exactName = descriptor.name.toLocaleLowerCase() === normalizedQuery
+        const score = matchedTerms * 10 + (exactName ? 100 : 0) + (descriptor.name.toLocaleLowerCase().includes(normalizedQuery) ? 20 : 0)
+        results.push({
+          serverId: descriptor.serverId,
+          name: descriptor.name,
+          canonicalName: descriptor.canonicalName,
+          ...(descriptor.title ? { title: descriptor.title } : {}),
+          description: descriptor.description,
+          score,
+        })
+      }
+    }
+    results.sort((left, right) => right.score - left.score || left.canonicalName.localeCompare(right.canonicalName))
+    return results.slice(0, Math.max(1, Math.min(limit, 8))).map(({ score: _score, ...result }) => result)
+  }
+
+  /** 从当前进程目录重建仍匹配 Schema Hash 的工具句柄，不建立远端连接。 */
+  async listForRun(snapshot: McpRunSnapshot): Promise<readonly McpToolHandle[]> {
+    const handles: McpToolHandle[] = []
+    for (const serverSnapshot of snapshot.servers) {
+      for (const toolSnapshot of serverSnapshot.tools) {
+        const descriptor = await this.store.getTool(serverSnapshot.serverId, toolSnapshot.name)
+        if (!descriptor || descriptor.schemaHash !== toolSnapshot.schemaHash) continue
+        handles.push(this.createHandle(snapshot, serverSnapshot.configFingerprint, descriptor))
+      }
+    }
+    return handles
+  }
+
+  /** 离线派生当前工具版本，供恢复校验使用；依赖缺失时返回 null。 */
+  async deriveVersion(serverId: string, toolName: string): Promise<string | null> {
+    const [server, tool] = await Promise.all([this.store.getServer(serverId), this.store.getTool(serverId, toolName)])
+    if (!server || !tool || !server.enabled || server.catalogStatus !== 'fresh' ||
+        server.catalogConfigFingerprint !== server.configFingerprint) return null
+    return deriveMcpToolVersion(fingerprintServer(server), tool.schemaHash)
+  }
+
+  /** 执行前校验 Run 快照、Server 状态与 Tool Schema。 */
+  async validateForCall(snapshot: McpRunSnapshot, canonicalName: string): Promise<void> {
+    const entry = findSnapshotTool(snapshot, canonicalName)
+    if (!entry) throw runtimeError('MCP_TOOL_NOT_FOUND', 'MCP tool is not present in the Run snapshot')
+    const { server, tool } = await this.store.getLiveToolState(entry.server.serverId, entry.tool.name)
+    if (!server) throw runtimeError('MCP_TOOL_NOT_FOUND', 'MCP server no longer exists')
+    if (!server.enabled) throw runtimeError('MCP_SERVER_DISABLED', 'MCP server is disabled')
+    if (fingerprintServer(server) !== entry.server.configFingerprint) throw runtimeError('MCP_TOOL_CHANGED', 'MCP server configuration changed')
+    const invalidations = this.catalogInvalidations.get(server.id)
+    if (invalidations?.has(catalogGeneration(server))) {
+      throw runtimeError('MCP_TOOL_CATALOG_STALE', 'MCP tool catalog is stale')
+    }
+    if (invalidations) this.catalogInvalidations.delete(server.id)
+    if (
+      server.catalogStatus !== 'fresh' ||
+      !server.catalogHash ||
+      server.catalogConfigFingerprint !== fingerprintServer(server)
+    ) {
+      throw runtimeError('MCP_TOOL_CATALOG_STALE', 'MCP tool catalog is stale')
+    }
+    if (!tool) throw runtimeError('MCP_TOOL_NOT_FOUND', 'MCP tool no longer exists')
+    if (tool.schemaHash !== entry.tool.schemaHash) throw runtimeError('MCP_TOOL_CHANGED', 'MCP tool schema changed')
+  }
+
+  private createHandle(snapshot: McpRunSnapshot, configFingerprint: string, descriptor: McpToolDescriptor): McpToolHandle {
+    return {
+      definition: { name: descriptor.canonicalName, description: descriptor.description, parameters: descriptor.inputSchema, effect: 'execute' },
+      version: deriveMcpToolVersion(configFingerprint, descriptor.schemaHash),
+      descriptor,
+      prepare: async (input, context) => this.prepare(snapshot, configFingerprint, descriptor, input, context),
+    }
+  }
+
+  private async prepare(snapshot: McpRunSnapshot, expectedFingerprint: string, descriptor: McpToolDescriptor, input: unknown, context: ToolContext): Promise<PreparedMcpCall> {
+    await this.validateForCall(snapshot, descriptor.canonicalName)
+    const release = await this.queue(descriptor.serverId).acquire(context.signal)
+    let connection: ConnectionGeneration | undefined
+    let owned = true
+    let secrets: readonly string[] = []
+    try {
+      // 排队期间 Server 或 Catalog 可能变化；读取凭据或建立连接前必须重新校验。
+      await this.validateForCall(snapshot, descriptor.canonicalName)
+      const server = await this.store.getServer(descriptor.serverId)
+      if (!server || fingerprintServer(server) !== expectedFingerprint) throw runtimeError('MCP_TOOL_CHANGED', 'MCP server configuration changed')
+      const values = await this.credentials.get(server.id, expectedFingerprint) ?? {}
+      secrets = Object.values(values)
+      connection = await this.getConnection(server, values, expectedFingerprint, context)
+      connection.inFlight += 1
+      // 连接建立期间 retire() 可能尚未看到这一代；登记后立即重验并在变化时退役。
+      await this.validateForCall(snapshot, descriptor.canonicalName)
+      const activeServer = await this.store.getServer(descriptor.serverId)
+      if (!activeServer || fingerprintServer(activeServer) !== expectedFingerprint) throw runtimeError('MCP_TOOL_CHANGED', 'MCP server configuration changed')
+      await this.validateCatalog(connection, activeServer, context, secrets)
+      await this.validateForCall(snapshot, descriptor.canonicalName)
+      return {
+        serverId: activeServer.id,
+        credentialVersion: activeServer.credentialVersion,
+        configFingerprint: expectedFingerprint,
+        dispose: async () => {
+          if (!owned) return
+          owned = false
+          await this.releaseConnection(descriptor.serverId, expectedFingerprint, connection!)
+          release()
+        },
+        dispatch: async (outputSecrets: readonly string[] = []): Promise<McpExecutionResult> => {
+          if (!owned) throw runtimeError('MCP_SERVER_UNAVAILABLE', 'Prepared MCP call was already released')
+          owned = false
+          const resultSecrets = [...secrets, ...outputSecrets]
+          if (outputSecrets.length > 0) connection!.suppressDiagnostics?.()
+          try {
+            try {
+              // 审批已在 running 提交前完成；此处只复核物理依赖，不追溯已开始的调用。
+              await this.validateForCall(snapshot, descriptor.canonicalName)
+            } catch (error) {
+              return failedExecution(
+                context.toolCallId,
+                error instanceof Error ? error.message : String(error),
+                (error as { code?: string }).code ?? 'MCP_SERVER_UNAVAILABLE',
+                false,
+              )
+            }
+            if (connection!.retiring) {
+              return failedExecution(
+                context.toolCallId,
+                'MCP connection was retired before dispatch',
+                'MCP_TOOL_CHANGED',
+                false,
+              )
+            }
+            if (connection!.validationState !== 'validated') {
+              return failedExecution(
+                context.toolCallId,
+                'MCP tool catalog became stale before dispatch',
+                'MCP_TOOL_CATALOG_STALE',
+                false,
+              )
+            }
+            if (context.signal.aborted) {
+              const aborted = abortedToolError(context.signal)
+              return failedExecution(
+                context.toolCallId,
+                aborted.message,
+                aborted.code,
+                false,
+              )
+            }
+            let timeout: number
+            try {
+              timeout = boundedTimeout(context.deadline, this.requestTimeoutMs)
+            } catch (error) {
+              return failedExecution(
+                context.toolCallId,
+                error instanceof Error ? error.message : String(error),
+                (error as { code?: string }).code ?? 'TOOL_TIMEOUT',
+                false,
+              )
+            }
+            let response: Awaited<ReturnType<McpClient['callTool']>>
+            try {
+              // 所有传输接触秘密后均退役，避免后续调用继承 HTTP 会话内的秘密；stdio 诊断持续屏蔽。
+              if (outputSecrets.length > 0) {
+                connection!.retiring = true
+              }
+              response = await connection!.client.callTool(
+                descriptor.name,
+                input as Record<string, unknown>,
+                { signal: context.signal, timeoutMs: timeout },
+              )
+            } catch (error) {
+              if (isServerMcpError(error)) {
+                connection!.validationState = 'unvalidated'
+                const output = truncateUtf8(
+                  sanitizeMessage(error.message, resultSecrets),
+                  context.maxOutputBytes,
+                )
+                return {
+                  result: {
+                    toolCallId: context.toolCallId,
+                    status: 'failed',
+                    output: output.value,
+                    errorCode: 'MCP_TOOL_ERROR',
+                    isTruncated: output.truncated,
+                    durationMs: 0,
+                  },
+                  content: output.value ? [{ type: 'text' as const, text: output.value }] : [],
+                  dispatched: true,
+                }
+              }
+              connection!.retiring = true
+              throw normalizeError(error, 'MCP_SERVER_UNAVAILABLE', undefined, resultSecrets, true)
+            }
+            return {
+              ...projectResult(
+                context.toolCallId,
+                response,
+                context.maxOutputBytes,
+                resultSecrets,
+                outputSecrets.length > 0,
+              ),
+              dispatched: true,
+            }
+          } finally {
+            try {
+              await this.releaseConnection(descriptor.serverId, expectedFingerprint, connection!)
+            } finally {
+              release()
+            }
+          }
+        },
+      }
+    } catch (error) {
+      if (connection) {
+        const code = (error as { code?: string }).code
+        if (
+          connection.getTransportError?.() ||
+          code !== 'MCP_TOOL_CATALOG_STALE' &&
+          code !== 'MCP_CATALOG_LIMIT_EXCEEDED' &&
+          code !== 'MCP_DISCOVERY_FAILED'
+        ) {
+          connection.retiring = true
+        }
+        await this.releaseConnection(descriptor.serverId, expectedFingerprint, connection)
+      }
+      release()
+      if (context.signal.aborted) throw abortedToolError(context.signal)
+      throw normalizeError(
+        connection?.getTransportError?.() ?? error,
+        'MCP_SERVER_UNAVAILABLE',
+        'TOOL_TIMEOUT',
+        secrets,
+        true,
+      )
+    }
+  }
+
+  private async validateCatalog(
+    connection: ConnectionGeneration,
+    server: McpServer,
+    context: ToolContext,
+    secrets: readonly string[],
+  ): Promise<void> {
+    if (connection.toolListChangedSupported && connection.validationState === 'validated' && connection.validatedCatalogHash === server.catalogHash) return
+    connection.validationState = 'unvalidated'
+    let catalog: CatalogResult
+    try {
+      catalog = await this.readCatalog(connection.client, server.id, {
+        signal: context.signal,
+        timeout: boundedTimeout(context.deadline, this.requestTimeoutMs),
+        deadline: context.deadline,
+        secrets,
+      })
+    } catch (error) {
+      const observedError = connection.getTransportError?.() ?? error
+      if ((observedError as { code?: string }).code === 'MCP_CATALOG_LIMIT_EXCEEDED') {
+        this.invalidateCatalogGeneration(server.id, catalogGeneration(server))
+        await this.store.markCatalogStale(server.id, catalogIdentity(server))
+      }
+      if (isServerMcpError(observedError)) {
+        throw runtimeError('MCP_DISCOVERY_FAILED', observedError.message)
+      }
+      throw observedError
+    }
+    if (!server.catalogHash || catalog.catalogHash !== server.catalogHash) {
+      this.invalidateCatalogGeneration(server.id, catalogGeneration(server))
+      await this.store.markCatalogStale(server.id, catalogIdentity(server))
+      throw runtimeError('MCP_TOOL_CATALOG_STALE', 'MCP tool catalog changed')
+    }
+    connection.validationState = 'validated'
+    connection.validatedCatalogHash = catalog.catalogHash
+    connection.catalogIdentity = catalogIdentity(server)
+    connection.catalogGeneration = catalogGeneration(server)
+  }
+
+  private async getConnection(
+    server: McpServer,
+    values: Readonly<Record<string, string>>,
+    configFingerprint: string,
+    context: ToolContext,
+  ): Promise<ConnectionGeneration> {
+    const key = `${server.id}:${configFingerprint}`
+    const existing = this.connections.get(key)
+    if (existing && !existing.retiring) return existing
+    if (existing && existing.inFlight > 0) {
+      throw runtimeError('MCP_SERVER_UNAVAILABLE', 'Previous MCP connection is still retiring')
+    }
+    if (existing && existing.inFlight === 0) {
+      try {
+        await existing.close()
+      } catch {
+        throw runtimeError('MCP_SERVER_UNAVAILABLE', 'Previous MCP connection could not be closed')
+      }
+      if (this.connections.get(key) === existing) this.connections.delete(key)
+    }
+    const connection = await this.openConnection(
+      server,
+      values,
+      'TOOL_TIMEOUT',
+      { signal: context.signal, timeout: boundedTimeout(context.deadline, this.connectTimeoutMs) },
+    )
+    this.connections.set(key, connection)
+    return connection
+  }
+
+  private async openConnection(
+    server: McpServer,
+    values: Readonly<Record<string, string>>,
+    timeoutCode: string,
+    requestOptions: CatalogRequestOptions = {},
+    transient = false,
+    handleListChanges = true,
+  ): Promise<ConnectionGeneration> {
+    assertRequiredCredentials(server, values)
+    const secrets = Object.values(values)
+    const connectTimeoutMs = requestOptions.timeout ?? this.connectTimeoutMs
+    let generation: ConnectionGeneration | undefined
+    let transportError: Error | undefined
+    const client = new McpClient({
+      name: 'keiko',
+      version: '0.1.0',
+      capabilities: {},
+      requestTimeoutMs: connectTimeoutMs,
+    })
+    const diagnostics = createDiagnosticSink(
+      (message) => this.onDiagnostic?.(server.id, message),
+      secrets,
+      8 * 1024,
+    )
+    const transport = server.transport.type === 'stdio'
+      ? new StdioTransport({
+          command: server.transport.command,
+          args: [...server.transport.args],
+          env: { ...stdioEnvironment(), ...pick(values, server.transport.environmentKeys) },
+          inheritEnv: false,
+          stderr: 'pipe',
+          onStderr: diagnostics.write,
+          maxMessageBytes: this.limits.maxMessageBytes,
+          maxStderrBytes: 8 * 1024,
+        })
+      : new StreamableHttpTransport({
+          url: server.transport.url,
+          headers: pick(values, server.transport.headerKeys),
+          fetch: sameOriginFetch(new URL(server.transport.url), this.limits.maxMessageBytes),
+          maxMessageBytes: this.limits.maxMessageBytes,
+          reconnect: { maxDelayMs: 1_000, initialDelayMs: 250, maxRetries: 0 },
+        })
+    let transportStarted = false
+    const startTransport = transport.start.bind(transport)
+    transport.start = async () => {
+      await startTransport()
+      transportStarted = true
+    }
+    // Pi initialize 失败会自行关闭；与宿主取消/退役共享关闭 Promise，但 stdio Promise 不保证管道已排空。
+    const closeTransport = transport.close.bind(transport)
+    let transportClosePromise: Promise<void> | undefined
+    transport.close = () => {
+      transportClosePromise ??= closeTransport().catch((error: unknown) => {
+        transportClosePromise = undefined
+        throw error
+      })
+      return transportClosePromise
+    }
+    let closed = false
+    let closePromise: Promise<void> | undefined
+    // 直接监听 Transport：stdio 只在子进程 close、管道已排空后通知；客户端可提前逻辑关闭。
+    transport.onClose(diagnostics.end)
+    const connected: ConnectionGeneration = generation = {
+      client,
+      close: async () => {
+        if (closed) return
+        // Pi close() 先清除客户端的 Transport 引用；保留直接引用供失败清理重试。
+        closePromise ??= (async () => {
+          try {
+            await client.close()
+          } finally {
+            await transport.close()
+            if (server.transport.type !== 'stdio') diagnostics.end()
+          }
+          closed = true
+        })().finally(() => { closePromise = undefined })
+        await closePromise
+      },
+      protocolVersion: 'unknown',
+      validationState: 'unvalidated',
+      catalogIdentity: catalogIdentity(server),
+      catalogGeneration: catalogGeneration(server),
+      toolListChangedSupported: false,
+      ready: false,
+      inFlight: 0,
+      retiring: false,
+      ...(server.transport.type === 'stdio' ? {
+        suppressDiagnostics: diagnostics.suppress,
+      } : {}),
+      getTransportError: () => transportError,
+    }
+    client.onClose(() => {
+      connected.ready = false
+      connected.retiring = true
+    })
+    client.onError((error) => {
+      transportError ??= normalizeError(error, 'MCP_SERVER_UNAVAILABLE', undefined, secrets, true)
+      connected.retiring = true
+      // Pi 只报告 Transport 错误；关闭连接才能立即拒绝在途请求，避免继续使用坏帧。
+      void connected.close().catch(() => {})
+    })
+    client.onNotification('notifications/tools/list_changed', () => {
+      if (!generation || !handleListChanges) return
+      const current = generation
+      current.validationState = 'unvalidated'
+      this.invalidateCatalogGeneration(server.id, current.catalogGeneration)
+      // Pi 通知监听器不等待 Promise；内存失效标记先阻止后续发送，目录更新失败时退役连接。
+      void this.store.markCatalogStale(server.id, current.catalogIdentity).catch((error: unknown) => {
+        transportError ??= normalizeError(error, 'MCP_SERVER_UNAVAILABLE', undefined, secrets)
+        current.retiring = true
+        void current.close().catch(() => {})
+      })
+    })
+    if (transient) this.addTransientConnection(server.id, connected)
+    try {
+      await connectPiClient(client, transport, connectTimeoutMs, requestOptions.signal)
+    } catch (error) {
+      const closedCleanly = await connected.close().then(() => true, () => false)
+      if (transient && closedCleanly) this.removeTransientConnection(server.id, connected)
+      throw normalizeError(
+        transportError ?? error,
+        transportStarted && !isLowLevelConnectionError(error)
+          ? 'MCP_INITIALIZE_FAILED'
+          : 'MCP_CONNECTION_FAILED',
+        timeoutCode,
+        secrets,
+      )
+    }
+    if (connected.retiring) {
+      await connected.close()
+      if (transient) this.removeTransientConnection(server.id, connected)
+      throw runtimeError('MCP_SERVER_UNAVAILABLE', 'MCP connection was retired during initialization')
+    }
+    connected.protocolVersion = client.protocolVersion ?? 'unknown'
+    connected.toolListChangedSupported = client.serverCapabilities?.tools?.listChanged === true
+    connected.ready = true
+    return connected
+  }
+
+  private async readCatalog(
+    client: McpClient,
+    serverId: string,
+    options: CatalogRequestOptions = {},
+  ): Promise<CatalogResult> {
+    const cursors = new Set<string>()
+    const seen = new Set<string>()
+    const tools: McpToolDescriptor[] = []
+    const warnings: string[] = []
+    const discoveredAt = new Date().toISOString()
+    let rawToolCount = 0
+    let catalogBytes = 0
+    let cursor: string | undefined
+    for (let page = 1; ; page += 1) {
+      if (page > this.limits.maxPages) throw runtimeError('MCP_CATALOG_LIMIT_EXCEEDED', 'MCP catalog page limit exceeded')
+      const timeout = options.deadline
+        ? boundedTimeout(options.deadline, options.timeout ?? this.requestTimeoutMs)
+        : options.timeout ?? this.requestTimeoutMs
+      // Pi listTools() 自动遍历全部页面；逐页 request 才能在获取下一页前执行宿主硬上限。
+      const response = await client.request<ListToolsResult>('tools/list', cursor ? { cursor } : undefined, {
+        timeoutMs: timeout,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      assertToolCatalogPage(response)
+      const nextCursor = response.nextCursor || undefined
+      if (nextCursor && cursors.has(nextCursor)) throw runtimeError('MCP_CATALOG_LIMIT_EXCEEDED', 'MCP catalog cursor loop detected')
+      rawToolCount += response.tools.length
+      if (rawToolCount > this.limits.maxTools) throw runtimeError('MCP_CATALOG_LIMIT_EXCEEDED', 'MCP catalog tool limit exceeded')
+      for (const raw of response.tools) {
+        if (seen.has(raw.name)) throw runtimeError('MCP_DISCOVERY_FAILED', `Duplicate MCP tool name: ${raw.name}`)
+        seen.add(raw.name)
+        const description = raw.description ?? ''
+        const serializedSchema = stableStringifyLimited(
+          raw.inputSchema,
+          this.limits.maxToolSchemaBytes,
+        )
+        const schemaBytes = Buffer.byteLength(serializedSchema)
+        const descriptionBytes = Buffer.byteLength(description)
+        const canonicalName = `mcp/${serverId}/${raw.name}`
+        catalogBytes += Buffer.byteLength(canonicalName) + schemaBytes + descriptionBytes
+        if (descriptionBytes > this.limits.maxToolDescriptionBytes || catalogBytes > this.limits.maxCatalogBytes || schemaDepth(raw.inputSchema, 0, this.limits.maxSchemaDepth) > this.limits.maxSchemaDepth) {
+          throw runtimeError('MCP_CATALOG_LIMIT_EXCEEDED', 'MCP catalog size or depth limit exceeded')
+        }
+        const catalogFields = [
+          raw.name,
+          raw.title ?? '',
+          description,
+          serializedSchema,
+          stableStringify(raw.annotations),
+        ]
+        const containsCredential = catalogFields.some(
+          (value) => containsSecret(value, options.secrets ?? []),
+        ) || containsSecret(catalogFields.join(''), options.secrets ?? [])
+        if (containsCredential) {
+          warnings.push('Skipped a Tool definition containing credential material')
+          continue
+        }
+        if (!raw.inputSchema || typeof raw.inputSchema !== 'object' || Array.isArray(raw.inputSchema)) {
+          warnings.push(`Skipped ${raw.name}: input schema is not an object`)
+          continue
+        }
+        let inputSchema: Record<string, unknown>
+        try {
+          inputSchema = normalizeInputSchema(raw.inputSchema)
+          this.assertSchemaSupported?.(inputSchema)
+        } catch (error) {
+          warnings.push(`Skipped ${raw.name}: ${error instanceof Error ? error.message : String(error)}`)
+          continue
+        }
+        const normalizedSchema = stableStringifyLimited(
+          inputSchema,
+          this.limits.maxToolSchemaBytes,
+        )
+        if (schemaDepth(inputSchema, 0, this.limits.maxSchemaDepth) > this.limits.maxSchemaDepth) {
+          throw runtimeError('MCP_CATALOG_LIMIT_EXCEEDED', 'MCP normalized schema depth limit exceeded')
+        }
+        const schemaHash = hash(stableStringifyLimited(
+          { name: raw.name, description, inputSchema },
+          Buffer.byteLength(JSON.stringify(raw.name)) +
+            Buffer.byteLength(JSON.stringify(description)) +
+            Buffer.byteLength(normalizedSchema) +
+            128,
+        ))
+        tools.push({ serverId, name: raw.name, canonicalName, ...(raw.title ? { title: raw.title } : {}), description, inputSchema, schemaHash, ...(raw.annotations ? { annotations: { ...raw.annotations } } : {}), discoveredAt })
+      }
+      cursor = nextCursor
+      if (!cursor) break
+      cursors.add(cursor)
+    }
+    tools.sort((left, right) => compareText(left.name, right.name))
+    return { tools, warnings, catalogHash: hash(stableStringify(tools.map(({ canonicalName, description, schemaHash }) => ({ canonicalName, description, schemaHash })))) }
+  }
+
+  private invalidateServerConnections(serverId: string): void {
+    for (const [key, connection] of this.connections) if (key.startsWith(`${serverId}:`)) connection.validationState = 'unvalidated'
+  }
+
+  private queue(serverId: string): SerialQueue {
+    let queue = this.queues.get(serverId)
+    if (!queue) { queue = new SerialQueue(this.queueLimit); this.queues.set(serverId, queue) }
+    return queue
+  }
+
+  private invalidateCatalogGeneration(serverId: string, generation: string): void {
+    let invalidations = this.catalogInvalidations.get(serverId)
+    if (!invalidations) {
+      invalidations = new Set()
+      this.catalogInvalidations.set(serverId, invalidations)
+    }
+    invalidations.add(generation)
+  }
+
+  private addTransientConnection(serverId: string, connection: ConnectionGeneration): void {
+    let connections = this.transientConnections.get(serverId)
+    if (!connections) {
+      connections = new Set()
+      this.transientConnections.set(serverId, connections)
+    }
+    connections.add(connection)
+  }
+
+  private removeTransientConnection(serverId: string, connection: ConnectionGeneration): void {
+    const connections = this.transientConnections.get(serverId)
+    if (!connections) return
+    connections.delete(connection)
+    if (connections.size === 0) this.transientConnections.delete(serverId)
+  }
+
+  private async closeTransientConnection(
+    serverId: string,
+    connection: ConnectionGeneration,
+  ): Promise<void> {
+    connection.retiring = true
+    await connection.close()
+    this.removeTransientConnection(serverId, connection)
+  }
+
+  private async releaseConnection(serverId: string, configFingerprint: string, connection: ConnectionGeneration): Promise<void> {
+    connection.inFlight = Math.max(0, connection.inFlight - 1)
+    if (connection.retiring && connection.inFlight === 0) {
+      // 单次调用的清理失败不得阻塞串行队列；全局 close() 仍保留失败上抛。
+      try {
+        await connection.close()
+        const key = `${serverId}:${configFingerprint}`
+        if (this.connections.get(key) === connection) this.connections.delete(key)
+      } catch {
+        // 保留失败连接，供后续调用或 Gateway stop 重试关闭。
+      }
+    }
+  }
+}
+
+class SerialQueue {
+  private active = false
+  private readonly waiting: Array<{
+    resolve: (release: () => void) => void
+    reject: (error: unknown) => void
+    signal: AbortSignal
+    onAbort: () => void
+  }> = []
+
+  constructor(private readonly limit: number) {}
+
+  acquire(signal: AbortSignal): Promise<() => void> {
+    if (signal.aborted) return Promise.reject(abortedToolError(signal))
+    if (!this.active) { this.active = true; return Promise.resolve(() => this.release()) }
+    if (this.waiting.length >= this.limit) return Promise.reject(runtimeError('MCP_SERVER_UNAVAILABLE', 'MCP server queue is full'))
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        const index = this.waiting.indexOf(entry)
+        if (index >= 0) this.waiting.splice(index, 1)
+        reject(abortedToolError(signal))
+      }
+      const entry = { resolve, reject, signal, onAbort }
+      this.waiting.push(entry)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  private release(): void {
+    while (this.waiting.length > 0) {
+      const next = this.waiting.shift()!
+      next.signal.removeEventListener('abort', next.onAbort)
+      if (!next.signal.aborted) { next.resolve(() => this.release()); return }
+    }
+    this.active = false
+  }
+}
+
+/** Pi connect() 不接收取消参数；为启动和 initialize 共用总时限，失败清理由调用方负责。 */
+async function connectPiClient(
+  client: McpClient,
+  transport: McpTransport,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) throw abortedToolError(signal)
+  let timer: NodeJS.Timeout | undefined
+  let onAbort: (() => void) | undefined
+  try {
+    const interrupted = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new McpTimeoutError(timeoutMs)), timeoutMs)
+      onAbort = () => reject(abortedToolError(signal!))
+      signal?.addEventListener('abort', onAbort, { once: true })
+      if (signal?.aborted) onAbort()
+    })
+    await Promise.race([client.connect(transport), interrupted])
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+/** 沿用原有 stdio 继承白名单，显式禁止 Pi 默认继承 Gateway 的全部环境与凭据。 */
+function stdioEnvironment(): Record<string, string> {
+  const keys = process.platform === 'win32'
+    ? ['APPDATA', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'PATH', 'PROCESSOR_ARCHITECTURE', 'SYSTEMDRIVE', 'SYSTEMROOT', 'TEMP', 'USERNAME', 'USERPROFILE', 'PROGRAMFILES']
+    : ['HOME', 'LOGNAME', 'PATH', 'SHELL', 'TERM', 'USER']
+  return Object.fromEntries(keys.flatMap((key) => {
+    const value = process.env[key]
+    return value === undefined || value.startsWith('()') ? [] : [[key, value]]
+  }))
+}
+
+/** Pi request() 只校验 JSON-RPC；逐页目录在计算大小、Hash 或读取字段前校验响应形状。 */
+function assertToolCatalogPage(value: unknown): asserts value is ListToolsResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw runtimeError('MCP_PROTOCOL_ERROR', 'MCP tools/list result must be an object')
+  }
+  const page = value as Record<string, unknown>
+  if (
+    !Array.isArray(page.tools) ||
+    (page.nextCursor !== undefined && page.nextCursor !== null && typeof page.nextCursor !== 'string')
+  ) {
+    throw runtimeError('MCP_PROTOCOL_ERROR', 'MCP tools/list result has invalid tools or cursor')
+  }
+  for (const tool of page.tools) {
+    if (
+      !tool || typeof tool !== 'object' || Array.isArray(tool) ||
+      typeof tool.name !== 'string' ||
+      !tool.inputSchema || typeof tool.inputSchema !== 'object' || Array.isArray(tool.inputSchema) ||
+      (tool.title !== undefined && typeof tool.title !== 'string') ||
+      (tool.description !== undefined && typeof tool.description !== 'string') ||
+      (tool.annotations !== undefined && (!tool.annotations || typeof tool.annotations !== 'object' || Array.isArray(tool.annotations)))
+    ) {
+      throw runtimeError('MCP_PROTOCOL_ERROR', 'MCP tools/list result contains an invalid tool')
+    }
+  }
+}
+
+function findSnapshotTool(snapshot: McpRunSnapshot, canonicalName: string) {
+  for (const server of snapshot.servers) {
+    const tool = server.tools.find((item) => item.canonicalName === canonicalName)
+    if (tool) return { server, tool }
+  }
+  return undefined
+}
+
+function fingerprintServer(server: McpServer): string {
+  return server.configFingerprint
+}
+
+function catalogIdentity(
+  server: McpServer,
+): Readonly<Pick<McpServer, 'catalogConfigFingerprint' | 'catalogHash'>> {
+  return {
+    catalogConfigFingerprint: server.catalogConfigFingerprint,
+    catalogHash: server.catalogHash,
+  }
+}
+
+function catalogGeneration(server: McpServer): string {
+  return stableStringify({
+    catalogConfigFingerprint: server.catalogConfigFingerprint ?? null,
+    catalogHash: server.catalogHash ?? null,
+    updatedAt: server.updatedAt,
+  })
+}
+
+/** 从实际配置和凭据计算跨重启稳定的执行摘要；只允许摘要进入 Run 快照。 */
+export function fingerprintMcpServerConfig(
+  transport: McpServer['transport'],
+  credentials: Readonly<Record<string, string>>,
+): string {
+  const normalized = transport.type === 'stdio'
+    ? { type: transport.type, command: transport.command, args: [...transport.args], environmentKeys: [...transport.environmentKeys].sort() }
+    : { type: transport.type, url: new URL(transport.url).toString(), headerKeys: [...transport.headerKeys].sort() }
+  return hash(stableStringify({ transport: normalized, credentials }))
+}
+
+/** 将 Pi MCP 结果脱敏并限制大小；文本与图片供模型消费，不支持的内容返回稳定错误。 */
+function projectResult(
+  toolCallId: string,
+  response: Awaited<ReturnType<McpClient['callTool']>>,
+  maxOutputBytes: number,
+  secrets: readonly string[],
+  suppressImages: boolean,
+): Pick<McpExecutionResult, 'result' | 'content'> {
+  if ('toolResult' in response) throw runtimeError('MCP_RESULT_UNSUPPORTED', 'Task-based MCP tool results are not supported')
+  if (response.isError !== undefined && typeof response.isError !== 'boolean') {
+    throw runtimeError('MCP_PROTOCOL_ERROR', 'MCP result isError must be a boolean')
+  }
+  const items: NonNullable<McpExecutionResult['content']>[number][] = []
+  for (const item of response.content) {
+    if (!item || typeof item !== 'object') {
+      throw runtimeError('MCP_RESULT_UNSUPPORTED', 'MCP result content must be an object')
+    }
+    if (item.type === 'text') {
+      if (typeof item.text !== 'string') throw runtimeError('MCP_RESULT_UNSUPPORTED', 'MCP text content must contain a string')
+      items.push({ type: 'text', text: item.text })
+    } else if (item.type === 'image') {
+      if (typeof item.data !== 'string' || typeof item.mimeType !== 'string') {
+        throw runtimeError('MCP_RESULT_UNSUPPORTED', 'MCP image content must contain string data and mimeType')
+      }
+      items.push({ type: 'image', data: item.data, mimeType: item.mimeType })
+    } else {
+      throw runtimeError('MCP_RESULT_UNSUPPORTED', `Unsupported MCP result content: ${redactSecrets(String(item.type), secrets)}`)
+    }
+  }
+  // Pi 接受任意 JSON structuredContent；null、false 和 0 也必须进入文本投影。
+  if (response.structuredContent !== undefined) {
+    items.push({ type: 'text', text: stableStringify(redactStructuredSecrets(response.structuredContent, secrets)) })
+  }
+  // 图片和其占位符不打断秘密匹配；先跨所有文本块脱敏，再按原始顺序投影与截断。
+  const safeTextParts = redactSecretTextParts(items.flatMap((item) => item.type === 'text' ? [item.text] : []), secrets)
+  let textIndex = 0
+  const output: string[] = []
+  const content: NonNullable<McpExecutionResult['content']>[number][] = []
+  let remainingContentBytes = maxOutputBytes
+  let isTruncated = false
+
+  const appendTextContent = (value: string) => {
+    const limited = truncateUtf8(value, remainingContentBytes)
+    if (limited.value) content.push({ type: 'text', text: limited.value })
+    remainingContentBytes -= limited.bytes
+    isTruncated ||= limited.truncated
+  }
+
+  for (const item of items) {
+    if (item.type === 'text') {
+      const text = safeTextParts[textIndex++]!
+      output.push(text)
+      appendTextContent(text)
+    } else if (item.type === 'image') {
+      const safeMimeType = redactSecrets(item.mimeType, secrets)
+      const placeholder = `[image:${safeMimeType}]`
+      output.push(placeholder)
+      const redactImage = suppressImages || safeMimeType !== item.mimeType || containsSecret(item.data, secrets)
+      const imageBytes = Buffer.byteLength(item.data, 'utf8')
+      if (!redactImage && imageBytes <= remainingContentBytes) {
+        content.push({ type: 'image', data: item.data, mimeType: item.mimeType })
+        remainingContentBytes -= imageBytes
+      } else {
+        if (!redactImage) isTruncated = true
+        appendTextContent(redactImage ? '[REDACTED]' : placeholder)
+      }
+    }
+  }
+  const projection = truncateUtf8(output.join('\n'), maxOutputBytes)
+  return {
+    result: {
+      toolCallId,
+      status: response.isError ? 'failed' : 'succeeded',
+      output: projection.value,
+      ...(response.isError ? { errorCode: 'MCP_TOOL_ERROR' } : {}),
+      isTruncated: isTruncated || projection.truncated,
+      durationMs: 0,
+    },
+    content,
+  }
+}
+
+function failedExecution(
+  toolCallId: string,
+  output: string,
+  errorCode: string,
+  dispatched: boolean,
+): McpExecutionResult {
+  return {
+    result: {
+      toolCallId,
+      status: 'failed',
+      output,
+      errorCode,
+      isTruncated: false,
+      durationMs: 0,
+    },
+    content: output ? [{ type: 'text', text: output }] : [],
+    dispatched,
+  }
+}
+
+function truncateUtf8(value: string, maxBytes: number): { value: string; bytes: number; truncated: boolean } {
+  const source = Buffer.from(value, 'utf8')
+  if (source.byteLength <= maxBytes) return { value, bytes: source.byteLength, truncated: false }
+  let boundary = Math.max(0, maxBytes)
+  while (boundary > 0 && (source[boundary] & 0xc0) === 0x80) boundary--
+  return {
+    value: source.subarray(0, boundary).toString('utf8'),
+    bytes: boundary,
+    truncated: true,
+  }
+}
+
+function sameOriginFetch(origin: URL, maxBytes: number) {
+  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    let current = new URL(input instanceof Request ? input.url : input.toString(), origin)
+    for (let redirect = 0; redirect <= 5; redirect += 1) {
+      if (current.origin !== origin.origin) throw runtimeError('MCP_CONNECTION_FAILED', 'Cross-origin MCP redirect is forbidden')
+      const response = await fetch(current, { ...init, redirect: 'manual' })
+      const headerBytes = [...response.headers].reduce(
+        (total, [name, value]) => total + Buffer.byteLength(`${name}:${value}\r\n`),
+        0,
+      )
+      if (headerBytes > maxBytes) {
+        await response.body?.cancel()
+        throw runtimeError('MCP_CATALOG_LIMIT_EXCEEDED', 'MCP response headers exceed the message limit')
+      }
+      if (response.status < 300 || response.status >= 400) {
+        const length = Number(response.headers.get('content-length'))
+        if (Number.isFinite(length) && length > maxBytes) {
+          await response.body?.cancel()
+          throw runtimeError('MCP_CATALOG_LIMIT_EXCEEDED', 'MCP response exceeds the message limit')
+        }
+        if (!response.body) return response
+        let received = 0
+        const reader = response.body.getReader()
+        const limitedBody = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            const chunk = await reader.read()
+            if (chunk.done) {
+              controller.close()
+              return
+            }
+            received += chunk.value.byteLength
+            if (received > maxBytes) {
+              await reader.cancel()
+              controller.error(runtimeError('MCP_CATALOG_LIMIT_EXCEEDED', 'MCP response exceeds the message limit'))
+              return
+            }
+            controller.enqueue(chunk.value)
+          },
+          async cancel(reason) { await reader.cancel(reason) },
+        })
+        return new Response(limitedBody, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+        })
+      }
+      const location = response.headers.get('location')
+      if (!location) return response
+      await response.body?.cancel()
+      current = new URL(location, current)
+    }
+    throw runtimeError('MCP_CONNECTION_FAILED', 'MCP redirect limit exceeded')
+  }
+}
+
+function boundedTimeout(deadline: string, configured: number): number {
+  const remaining = Date.parse(deadline) - Date.now()
+  if (remaining <= 1) throw runtimeError('TOOL_TIMEOUT', 'MCP tool deadline exceeded')
+  return Math.min(configured, remaining - 1)
+}
+
+function abortedToolError(signal: AbortSignal): Error & { code: string } {
+  const timedOut = signal.reason === 'tool-timeout'
+  return runtimeError(
+    timedOut ? 'TOOL_TIMEOUT' : 'TOOL_CANCELLED',
+    timedOut ? 'MCP tool preparation timed out' : 'MCP call was cancelled',
+  )
+}
+
+/** Pi 仅提供逐块解码的 stderr，无法安全匹配跨块秘密；接触秘密后永久屏蔽该连接诊断。 */
+function createDiagnosticSink(
+  emit: (message: string) => void,
+  secretValues: readonly string[],
+  maxBytes: number,
+): {
+  write: (chunk: string) => void
+  end: () => void
+  suppress: () => void
+} {
+  let suppressed = secretValues.some((value) => value.length > 0)
+  let emittedBytes = 0
+  let ended = false
+
+  return {
+    write: (chunk) => {
+      if (ended || suppressed || emittedBytes >= maxBytes) return
+      const limited = truncateUtf8(chunk, Math.max(0, maxBytes - emittedBytes))
+      emittedBytes += limited.bytes
+      if (limited.value) emit(limited.value)
+    },
+    end: () => { ended = true },
+    suppress: () => { suppressed = true },
+  }
+}
+
+function pick(values: Readonly<Record<string, string>>, keys: readonly string[]): Record<string, string> {
+  return Object.fromEntries(keys.flatMap((key) => values[key] === undefined ? [] : [[key, values[key]]]))
+}
+
+function assertRequiredCredentials(
+  server: McpServer,
+  values: Readonly<Record<string, string>>,
+): void {
+  const keys = server.transport.type === 'stdio'
+    ? server.transport.environmentKeys
+    : server.transport.headerKeys
+  if (keys.some((key) => !Object.hasOwn(values, key) || typeof values[key] !== 'string' || values[key].length === 0)) {
+    throw runtimeError('MCP_CONFIG_INVALID', 'Required MCP credentials are missing')
+  }
+}
+
+function hash(value: string): string { return crypto.createHash('sha256').update(value).digest('hex') }
+
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`
+  if (value && typeof value === 'object') return `{${Object.entries(value as Record<string, unknown>).sort(([left], [right]) => compareText(left, right)).map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`).join(',')}}`
+  return JSON.stringify(value) ?? 'null'
+}
+
+function stableStringifyLimited(value: unknown, maxBytes: number): string {
+  const chunks: string[] = []
+  let bytes = 0
+  const append = (chunk: string) => {
+    bytes += Buffer.byteLength(chunk)
+    if (bytes > maxBytes) {
+      throw runtimeError('MCP_CATALOG_LIMIT_EXCEEDED', 'MCP schema size limit exceeded')
+    }
+    chunks.push(chunk)
+  }
+  const visit = (item: unknown) => {
+    if (Array.isArray(item)) {
+      append('[')
+      item.forEach((value, index) => {
+        if (index > 0) append(',')
+        visit(value)
+      })
+      append(']')
+      return
+    }
+    if (item && typeof item === 'object') {
+      append('{')
+      Object.entries(item as Record<string, unknown>)
+        .sort(([left], [right]) => compareText(left, right))
+        .forEach(([key, value], index) => {
+          if (index > 0) append(',')
+          append(`${JSON.stringify(key)}:`)
+          visit(value)
+        })
+      append('}')
+      return
+    }
+    append(JSON.stringify(item) ?? 'null')
+  }
+  visit(value)
+  return chunks.join('')
+}
+
+function compareText(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
+function schemaDepth(value: unknown, depth = 0, limit = Number.POSITIVE_INFINITY): number {
+  if (!value || typeof value !== 'object') return depth
+  if (depth > limit) return depth
+  let maximum = depth
+  for (const item of Object.values(value as Record<string, unknown>)) {
+    maximum = Math.max(maximum, schemaDepth(item, depth + 1, limit))
+    if (maximum > limit) return maximum
+  }
+  return maximum
+}
+
+/** 把本地 JSON Pointer `$ref` 展开为当前 TypeBox Value 校验器可直接消费的 Schema。 */
+function normalizeInputSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const resolvedReferences = new Map<string, unknown>()
+  const resolve = (value: unknown, refs: readonly string[]): unknown => {
+    if (Array.isArray(value)) return value.map((item) => resolve(item, refs))
+    if (!value || typeof value !== 'object') return value
+    const object = value as Record<string, unknown>
+    if ('$dynamicRef' in object || '$recursiveRef' in object) {
+      throw new Error('dynamic or recursive references are not supported')
+    }
+    if ('$ref' in object) {
+      if (typeof object.$ref !== 'string' || !object.$ref.startsWith('#/')) {
+        throw new Error('only local JSON Pointer references are supported')
+      }
+      if (refs.includes(object.$ref)) throw new Error('circular JSON Schema reference is not supported')
+      let resolvedTarget = resolvedReferences.get(object.$ref)
+      if (!resolvedTarget) {
+        const target = resolveJsonPointer(schema, object.$ref)
+        if (!target || typeof target !== 'object' || Array.isArray(target)) {
+          throw new Error(`unresolved JSON Schema reference: ${object.$ref}`)
+        }
+        resolvedTarget = resolve(target, [...refs, object.$ref])
+        resolvedReferences.set(object.$ref, resolvedTarget)
+      }
+      const siblings = Object.fromEntries(Object.entries(object).filter(([key]) => key !== '$ref'))
+      if (Object.keys(siblings).length === 0) return resolvedTarget
+      return { allOf: [resolvedTarget, resolve(siblings, refs)] }
+    }
+    return Object.fromEntries(Object.entries(object).map(([key, item]) => [key, resolve(item, refs)]))
+  }
+  const normalized = resolve(schema, [])
+  if (!normalized || typeof normalized !== 'object' || Array.isArray(normalized)) {
+    throw new Error('input schema is not an object')
+  }
+  return normalized as Record<string, unknown>
+}
+
+function resolveJsonPointer(root: Record<string, unknown>, pointer: string): unknown {
+  let current: unknown = root
+  for (const rawSegment of pointer.slice(2).split('/')) {
+    let segment: string
+    try {
+      segment = decodeURIComponent(rawSegment).replaceAll('~1', '/').replaceAll('~0', '~')
+    } catch {
+      return undefined
+    }
+    if (Array.isArray(current)) {
+      if (!/^(0|[1-9][0-9]*)$/.test(segment) || Number(segment) >= current.length) return undefined
+      current = current[Number(segment)]
+      continue
+    }
+    if (!current || typeof current !== 'object' || !Object.hasOwn(current, segment)) return undefined
+    current = (current as Record<string, unknown>)[segment]
+  }
+  return current
+}
+
+function assertLimits(limits: McpCatalogLimits): void {
+  if (Object.values(limits).some((value) => !Number.isInteger(value) || value <= 0)) throw runtimeError('MCP_CONFIG_INVALID', 'MCP catalog limits must be positive integers')
+}
+
+function normalizeError(
+  error: unknown,
+  fallbackCode: string,
+  timeoutCode?: string,
+  secrets: readonly string[] = [],
+  mapProtocolErrors = false,
+): Error & { code: string } {
+  const message = sanitizeMessage(error instanceof Error ? error.message : String(error), secrets)
+  const stableCode = findStableErrorCode(error)
+  if (stableCode) return runtimeError(stableCode, message)
+  if (/^MCP (?:stdio message|SSE event) exceeds \d+ bytes$/i.test(message)) {
+    return runtimeError('MCP_CATALOG_LIMIT_EXCEEDED', message)
+  }
+  if (mapProtocolErrors && isProtocolShapeError(error)) {
+    return runtimeError('MCP_PROTOCOL_ERROR', message)
+  }
+  if (timeoutCode && (error instanceof McpTimeoutError || /timed?\s*out|timeout/i.test(message))) {
+    return runtimeError(timeoutCode, message)
+  }
+  return runtimeError(fallbackCode, message)
+}
+
+function findStableErrorCode(error: unknown): string | undefined {
+  let current = error
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
+    const code = (current as { code?: unknown }).code
+    if (typeof code === 'string' && (code.startsWith('MCP_') || code.startsWith('TOOL_'))) return code
+    current = (current as { cause?: unknown }).cause
+  }
+  return undefined
+}
+
+function isProtocolShapeError(error: unknown): boolean {
+  return error instanceof SyntaxError || (
+    error instanceof McpError && [
+      JSON_RPC_ERROR_CODES.parseError,
+      JSON_RPC_ERROR_CODES.invalidRequest,
+    ].some((code) => error.code === code)
+  ) || (
+    error instanceof Error && (
+      error.name === 'ZodError' ||
+      Array.isArray((error as Error & { issues?: unknown }).issues) ||
+      /invalid (?:MCP |json-rpc|response)|(?:unexpected|unsupported MCP response) content type/i.test(error.message)
+    )
+  )
+}
+
+function isLowLevelConnectionError(error: unknown): boolean {
+  let current = error
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
+    const code = (current as { code?: unknown }).code
+    if (
+      typeof code === 'string' &&
+      ['ENOENT', 'EACCES', 'ECONNREFUSED', 'ECONNRESET', 'ENETUNREACH', 'EHOSTUNREACH', 'EPIPE'].includes(code)
+    ) {
+      return true
+    }
+    if (current instanceof TypeError && /fetch failed/i.test(current.message)) return true
+    current = (current as { cause?: unknown }).cause
+  }
+  return false
+}
+
+function isServerMcpError(error: unknown): error is McpError {
+  // Pi 把本地超时、取消和连接关闭分为独立异常；协议形状错误仍按通信失败处理。
+  return error instanceof McpError && !isProtocolShapeError(error)
+}
+
+function sanitizeMessage(message: string, secrets: readonly string[]): string {
+  const sanitized = redactSecrets(message, secrets)
+  return truncateUtf8(sanitized, 2 * 1024).value
+}
+
+function redactStructuredSecrets(value: unknown, secrets: readonly string[]): unknown {
+  if (typeof value === 'string') return redactSecrets(value, secrets)
+  if (Array.isArray(value)) return value.map((item) => redactStructuredSecrets(item, secrets))
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+      redactSecrets(key, secrets),
+      redactStructuredSecrets(item, secrets),
+    ]))
+  }
+  return value
+}
+
+function runtimeError(code: string, message: string): Error & { code: string } {
+  const error = new Error(message) as Error & { code: string }
+  error.code = code
+  return error
+}

@@ -1,0 +1,67 @@
+{
+  "name": "keiko",
+  "version": "0.2.13",
+  "description": "Keiko local agent service and CLI",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/newrankcn/keiko#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/newrankcn/keiko.git",
+    "directory": "apps/gateway"
+  },
+  "bugs": {
+    "url": "https://github.com/newrankcn/keiko/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "keiko": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "native",
+    "drizzle"
+  ],
+  "engines": {
+    "node": ">=24.18.0"
+  },
+  "scripts": {
+    "build": "tsc && node scripts/bundle-update-worker.mjs",
+    "keiko": "node ./dist/cli.js",
+    "gateway": "node ./dist/cli.js gateway",
+    "dev": "node ./dist/cli.js gateway run --env development",
+    "db:generate:global": "drizzle-kit generate --config=drizzle.global.config.ts",
+    "db:generate:agent": "drizzle-kit generate --config=drizzle.agent.config.ts",
+    "db:generate:telemetry": "drizzle-kit generate --config=drizzle.telemetry.config.ts"
+  },
+  "dependencies": {
+    "npm": "11.19.1",
+    "@fastify/cors": "^10.1.0",
+    "@keiko/mcp-runtime": "workspace:*",
+    "@keiko/pi-runtime": "workspace:*",
+    "@keiko/extension-runtime": "workspace:*",
+    "@keiko/protocol": "workspace:*",
+    "@keiko/workspace": "workspace:*",
+    "@opentelemetry/api": "1.9.0",
+    "@opentelemetry/context-async-hooks": "2.12.0",
+    "@opentelemetry/core": "2.12.0",
+    "@opentelemetry/resources": "2.12.0",
+    "@opentelemetry/sdk-trace": "2.12.0",
+    "@wecom/aibot-node-sdk": "1.0.7",
+    "better-sqlite3": "^13.0.3",
+    "drizzle-orm": "^0.45.2",
+    "fastify": "^5.2.1",
+    "typescript": "^5.8.2"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.5.2",
+    "@keiko/typescript-config": "workspace:*",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^24.0.0",
+    "drizzle-kit": "^0.31.10",
+    "esbuild": "0.28.2",
+    "vitest": "^3.0.8"
+  }
+}
