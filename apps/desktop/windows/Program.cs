@@ -303,7 +303,8 @@ internal sealed class DesktopApplication : ApplicationContext
             SystemEvents.SessionEnding -= SessionEnding;
             SystemEvents.UserPreferenceChanged -= UserPreferenceChanged;
             // 这里只关闭宿主句柄；guardian 失联后仍有宽限期，不从 UI 直接 Kill Gateway。
-            guardian?.StandardInput.Close(); broker?.Dispose(); broker = null;
+            try { guardian?.StandardInput.Close(); } catch { }
+            broker?.Dispose(); broker = null;
             icon.Visible = false; icon.Dispose(); trayIcon.Dispose(); menu.Dispose(); dispatcher.Dispose();
         }
         base.Dispose(disposing);
