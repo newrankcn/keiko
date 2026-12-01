@@ -160,7 +160,7 @@ export function registerSessionRoutes(
       ...statistics?.contextUsage, contextWindow: snapshot.contextWindow }
     const performance = statistics?.performance ?? { averageFirstTokenMs: null, tokensPerSecond: null }
     return { sessionId, mode: snapshot.session.mode, runs: snapshot.runs.map((source) => projectConversationRun(source, snapshot.session)),
-      activeRunId: snapshot.activeRunId, inputQueue: snapshot.inputQueue, nextCursor: snapshot.nextCursor, contextUsage, performance,
+      activeRunId: snapshot.activeRunId, inputQueue: snapshot.inputQueue, currentTaskGroup: snapshot.currentTaskGroup, nextCursor: snapshot.nextCursor, contextUsage, performance,
       capabilities: capabilities(snapshot.session) }
   })
 

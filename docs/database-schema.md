@@ -9,7 +9,7 @@ Extension v5 使用既有的 `extensions` 表和 Agent 库中的工具审计记�
 | 数据库 | 默认位置 | 业务表 | 显式索引 |
 | --- | --- | ---: | ---: |
 | 全局业务库 | `<dataRoot>/data/keiko.sqlite`，可由 `DB_PATH` 覆盖 | 4 | 6 |
-| Agent 事实库 | `<dataRoot>/agents/<agentId>/agent.sqlite`，每个 Agent 独立一份 | 9 | 29 |
+| Agent 事实库 | `<dataRoot>/agents/<agentId>/agent.sqlite`，每个 Agent 独立一份 | 10 | 32 |
 | 独立观测库 | `<dataRoot>/data/telemetry.sqlite` | 4 | 3 |
 
 每个库另有一张 `__drizzle_migrations` 表，保存连续迁移序号、SQL SHA-256 与 Kit journal 时间。`PRAGMA user_version` 等于该库已应用迁移的数量，首个 `0000_baseline.sql` 应用后为 1；各角色随后独立演进。观测正文的 `telemetry_metadata.format_version` 仍为 0，与 SQL 结构版本分开管理。
@@ -249,6 +249,36 @@ CREATE TABLE `run_questions` (
 CREATE UNIQUE INDEX `idx_run_questions_pending` ON `run_questions` (`run_id`) WHERE "run_questions"."status" = 'pending';
 
 CREATE UNIQUE INDEX `run_questions_call_unique` ON `run_questions` (`run_id`,`tool_call_id`);
+```
+
+#### `session_task_groups`
+
+迁移 `0003_session_task_groups.sql` 在 Agent 事实库新增 `session_task_groups` 表，用于跨消息与跨 Run 持久化会话任务组投影（不修改或回填历史聊天数据）。单会话至多一个 `active` 组由条件唯一索引硬保证；内部状态变更同步追加 `run_events.type = 'session.task_group.state'`（`seq = NULL`），用于 `edit` 重开精准回滚与分页游标水位校验。
+
+```sql
+CREATE TABLE `session_task_groups` (
+	`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+	`group_id` text NOT NULL,
+	`session_id` text NOT NULL,
+	`title` text NOT NULL,
+	`status` text NOT NULL,
+	`todos` text NOT NULL,
+	`last_run_id` text,
+	`revision` integer NOT NULL,
+	`created_at` text NOT NULL,
+	`updated_at` text NOT NULL,
+	FOREIGN KEY (`session_id`) REFERENCES `sessions`(`id`) ON UPDATE no action ON DELETE cascade,
+	FOREIGN KEY (`last_run_id`) REFERENCES `runs`(`id`) ON UPDATE no action ON DELETE set null,
+	CONSTRAINT "chk_session_task_groups_status" CHECK("session_task_groups"."status" IN ('active', 'paused', 'completed', 'cancelled')),
+	CONSTRAINT "chk_session_task_groups_revision" CHECK("session_task_groups"."revision" > 0),
+	CONSTRAINT "chk_session_task_groups_todos" CHECK(json_valid("session_task_groups"."todos") AND json_type("session_task_groups"."todos") = 'array' AND json_array_length("session_task_groups"."todos") > 0)
+);
+
+CREATE UNIQUE INDEX `idx_session_task_groups_identity` ON `session_task_groups` (`session_id`,`group_id`);
+
+CREATE UNIQUE INDEX `idx_session_task_groups_active` ON `session_task_groups` (`session_id`) WHERE "session_task_groups"."status" = 'active';
+
+CREATE INDEX `idx_session_task_groups_recent` ON `session_task_groups` (`session_id`,`updated_at`,`group_id`);
 ```
 
 #### `run_approvals`

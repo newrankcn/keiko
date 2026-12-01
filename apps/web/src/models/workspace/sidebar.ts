@@ -9,6 +9,13 @@ export interface SidebarAgentGroup {
   sessions: Session[]
 }
 
+/** 独立置顶区域展示的会话项及其来源归属信息。 */
+export interface SidebarPinnedSession {
+  session: Session
+  ownerKind: 'project' | 'agent'
+  ownerLabel: string
+}
+
 /** 获取会话在侧栏与顶栏中的人类可读标题（渠道来源通过独立标签展示）。 */
 export function getSessionDisplayTitle(session: Session): string {
   const custom = session.title?.trim()
@@ -16,10 +23,14 @@ export function getSessionDisplayTitle(session: Session): string {
   return '未命名对话'
 }
 
-/** 按设备偏好与搜索词投影侧栏（上半区项目树 + 下半区智能体对话树），源数据保持不变。 */
+/**
+ * 按设备偏好与搜索词投影侧栏（顶部置顶会话区 + 项目树 + 智能体对话树），源数据保持不变。
+ * 已置顶会话移出原项目/智能体列表，避免重复展示与排序组冲突。
+ */
 export function groupSidebarSessions({ projects, sessions, agents, searchQuery, preferences }: SidebarProjectSnapshot) {
   const normalizedQuery = searchQuery.trim().toLowerCase()
   const railPreferences = { projects: preferences.projects, sessions: preferences.conversations }
+  const pinnedSessionIds = new Set(railPreferences.sessions.pinnedIds)
   const matchesSearch = (sess: Session, groupName?: string) => {
     if (!normalizedQuery) return true
     const title = getSessionDisplayTitle(sess).toLowerCase()
@@ -32,8 +43,10 @@ export function groupSidebarSessions({ projects, sessions, agents, searchQuery, 
     )
   }
 
+  const projectMap = new Map<string, (typeof projects)[number]>()
   const byProject = new Map<string, Session[]>()
   for (const project of projects) {
+    projectMap.set(project.id, project)
     byProject.set(project.id, [])
   }
 
@@ -44,28 +57,40 @@ export function groupSidebarSessions({ projects, sessions, agents, searchQuery, 
     byAgent.set(agent.id, [])
   }
 
+  const pinnedSessions: SidebarPinnedSession[] = []
+
   for (const sess of sortRailItems(sessions, railPreferences.sessions)) {
-    if (sess.projectId && byProject.has(sess.projectId)) {
-      const project = projects.find((p) => p.id === sess.projectId)
-      if (matchesSearch(sess, project?.name)) {
-        byProject.get(sess.projectId)!.push(sess)
+    const project = sess.projectId ? projectMap.get(sess.projectId) : undefined
+    if (project) {
+      if (!matchesSearch(sess, project.name)) continue
+      if (pinnedSessionIds.has(sess.id)) {
+        pinnedSessions.push({ session: sess, ownerKind: 'project', ownerLabel: project.name })
+      } else {
+        byProject.get(project.id)!.push(sess)
       }
       continue
     }
-    const resolvedOwner: AgentSummary = knownAgents.get(sess.agentId) ?? {
-      id: sess.agentId,
-      name: sess.agentId,
-      modelId: '',
-      accessMode: 'auto',
+
+    const existingAgent = knownAgents.get(sess.agentId)
+    const agentDisplayName = existingAgent ? (existingAgent.name || existingAgent.id) : sess.agentId
+    if (!matchesSearch(sess, agentDisplayName)) continue
+
+    if (pinnedSessionIds.has(sess.id)) {
+      pinnedSessions.push({ session: sess, ownerKind: 'agent', ownerLabel: agentDisplayName })
+      continue
     }
-    if (!knownAgents.has(sess.agentId)) {
+
+    if (!existingAgent) {
+      const resolvedOwner: AgentSummary = {
+        id: sess.agentId,
+        name: sess.agentId,
+        modelId: '',
+        accessMode: 'auto',
+      }
       knownAgents.set(sess.agentId, resolvedOwner)
       byAgent.set(sess.agentId, [])
     }
-    const agentDisplayName = resolvedOwner.name || resolvedOwner.id
-    if (matchesSearch(sess, agentDisplayName)) {
-      byAgent.get(sess.agentId)!.push(sess)
-    }
+    byAgent.get(sess.agentId)!.push(sess)
   }
 
   const projectGroups = sortRailItems(projects, railPreferences.projects)
@@ -93,5 +118,5 @@ export function groupSidebarSessions({ projects, sessions, agents, searchQuery, 
 
   const ungroupedSessions = agentGroups.flatMap((group) => group.sessions)
 
-  return { projectGroups, agentGroups, ungroupedSessions }
+  return { pinnedSessions, projectGroups, agentGroups, ungroupedSessions }
 }

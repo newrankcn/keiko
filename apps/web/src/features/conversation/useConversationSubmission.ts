@@ -47,24 +47,25 @@ export function useConversationSubmission(options: SubmissionOptions) {
   const inFlight = useRef(false)
   const uploadController = useRef<AbortController | null>(null)
   const creating = useRef(false)
-  const navigation = useRef(0)
+  const navigation = useRef({ epoch: 0 })
   const alive = useRef(true)
   const selection = useRef({ agentId: options.agentId, projectId: options.projectId, workDirectory: options.workDirectory, permissionMode: options.permissionMode })
   selection.current = { agentId: options.agentId, projectId: options.projectId, workDirectory: options.workDirectory, permissionMode: options.permissionMode }
   const [pending, setPending] = useState<PendingConversationInput | null>(null)
   useEffect(() => {
+    const nav = navigation.current
     alive.current = true
     const unsubscribe = appStore.subscribe((state, previous) => {
       if (state.currentSessionId !== previous.currentSessionId) {
         if (!creating.current) uploadController.current?.abort()
-        navigation.current++
+        nav.epoch += 1
         setPending(null)
       } else if (state.conversationRuns !== previous.conversationRuns) {
         setPending((current) => current?.runId && state.conversationRuns.some((view) => view.run.id === current.runId)
           ? null : current)
       }
     })
-    return () => { alive.current = false; navigation.current++; uploadController.current?.abort(); unsubscribe() }
+    return () => { alive.current = false; nav.epoch += 1; uploadController.current?.abort(); unsubscribe() }
   }, [])
 
   const submit = async (input: string, workDirectory: string | null, images: readonly DraftImage[] = [], onProgress?: ImageProgress, onSessionCreated?: (id: string) => void, thinkingLevel?: import('@keiko/protocol/domain').ThinkingLevel, contentReferences?: readonly ContentReference[], editedRun?: Run, continuedRun?: Run): Promise<boolean> => {
@@ -78,10 +79,10 @@ export function useConversationSubmission(options: SubmissionOptions) {
     inFlight.current = true
     const controller = new AbortController()
     uploadController.current = controller
-    let epoch = navigation.current
+    let epoch = navigation.current.epoch
     const selectedThinkingLevel = thinkingLevel ?? options.thinkingLevel
     let target = options.session
-    const isCurrent = () => alive.current && navigation.current === epoch &&
+    const isCurrent = () => alive.current && navigation.current.epoch === epoch &&
       appStore.getState().currentSessionId === (target?.id ?? null) &&
       (target !== null || (selection.current.agentId === options.agentId && selection.current.projectId === options.projectId && selection.current.workDirectory === options.workDirectory && selection.current.permissionMode === options.permissionMode))
     options.onBusy(null)
@@ -100,7 +101,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
         creating.current = true
         try { appStore.getState().addSession(created) } finally { creating.current = false }
         target = created
-        epoch = navigation.current
+        epoch = navigation.current.epoch
         options.onCreated(created.id)
         setPending({ sessionId: created.id, input, references, isControl: true })
       } else if (!options.canStartRun) {

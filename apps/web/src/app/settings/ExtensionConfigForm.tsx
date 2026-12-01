@@ -125,8 +125,8 @@ export interface ExtensionConfigFormProps {
  * 不静默丢字段：表单模式下保留未在 properties 中声明的键，交由宿主判定。
  */
 export function ExtensionConfigForm({ schema, value, onChange, disabled = false, sensitive = false, idPrefix = 'extension-config' }: ExtensionConfigFormProps) {
-  const schemaKey = JSON.stringify(schema)
-  const model = useMemo(() => parseModel(schema), [schemaKey])
+  const schemaKey = schema ? JSON.stringify(schema) : ''
+  const model = useMemo(() => (schemaKey ? parseModel(JSON.parse(schemaKey) as JsonSchema) : undefined), [schemaKey])
   const [jsonMode, setJsonMode] = useState(model === undefined)
   const valueKey = sensitive ? '' : JSON.stringify(value, null, 2)
   const [text, setText] = useState(valueKey)

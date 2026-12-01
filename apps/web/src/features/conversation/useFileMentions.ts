@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
 import type { DirectoryAccessContext, FileMentionEntry, FileMentionList } from '@keiko/protocol/gateway'
 import { gatewayClient } from '../../models/gateway/api.js'
@@ -36,11 +36,21 @@ export function useFileMentions(options: {
   const [result, setResult] = useState<{ key: string; data?: FileMentionList; error?: string } | null>(null)
   const selectionFrame = useRef<number | null>(null)
   const listId = useId()
+  const accessSessionId = directoryAccess?.sessionId
+  const accessPermissionMode = directoryAccess?.permissionMode
+  const stableDirectoryAccess = useMemo<DirectoryAccessContext | undefined>(() => {
+    if (accessSessionId === undefined && accessPermissionMode === undefined) return undefined
+    return {
+      ...(accessSessionId !== undefined ? { sessionId: accessSessionId } : {}),
+      ...(accessPermissionMode !== undefined ? { permissionMode: accessPermissionMode } : {}),
+    }
+  }, [accessSessionId, accessPermissionMode])
   const currentMention = !disabled && mention?.contextKey === contextKey ? mention : null
+  const mentionQuery = currentMention?.query
   const open = currentMention !== null
   const browseDirectory = directories.at(-1) ?? directory
-  const requestKey = open && agentId && browseDirectory
-    ? JSON.stringify([agentId, browseDirectory, currentMention.query, contextKey, revision]) : null
+  const requestKey = open && agentId && browseDirectory && mentionQuery !== undefined
+    ? JSON.stringify([agentId, browseDirectory, mentionQuery, stableDirectoryAccess, contextKey, revision]) : null
   const current = result?.key === requestKey ? result : null
   const entries = current?.data?.entries ?? []
   const activeEntry = entries[activeIndex]
@@ -55,20 +65,20 @@ export function useFileMentions(options: {
   }, [])
 
   useEffect(() => {
-    if (!requestKey || !agentId || !browseDirectory || !currentMention) return
+    if (!requestKey || !agentId || !browseDirectory || mentionQuery === undefined) return
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
-      void gatewayClient.listFileMentions(agentId, browseDirectory, currentMention.query, controller.signal, directoryAccess).then(
+      void gatewayClient.listFileMentions(agentId, browseDirectory, mentionQuery, controller.signal, stableDirectoryAccess).then(
         (data) => { if (!controller.signal.aborted) setResult({ key: requestKey, data }) },
         () => { if (!controller.signal.aborted) setResult({ key: requestKey, error: '无法加载文件，请检查目录权限或重试' }) },
       )
     }, 150)
     return () => { window.clearTimeout(timer); controller.abort() }
-  }, [requestKey])
+  }, [requestKey, agentId, browseDirectory, mentionQuery, stableDirectoryAccess])
 
   useEffect(() => {
     if (open && activeEntry) document.getElementById(`${listId}-${activeIndex}`)?.scrollIntoView({ block: 'nearest' })
-  }, [open, activeIndex, current, listId])
+  }, [open, activeIndex, activeEntry, listId])
 
   const focusAt = (position: number) => {
     if (selectionFrame.current !== null) cancelAnimationFrame(selectionFrame.current)

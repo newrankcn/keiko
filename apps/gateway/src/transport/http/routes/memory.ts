@@ -4,7 +4,7 @@ import type { AgentMemoryPort, MemoryRecallPort, HistorySearchInput, HistoryGetI
 import { managementMemoryGuard } from '../../../infrastructure/agent-history-service.js'
 import { readMemoryRecallAudit } from '../../../infrastructure/memory-recall-audit.js'
 import { normalizeAgentId } from '@keiko/protocol'
-import { resolveDocumentPrecondition, resolveIfMatch, setEntityTag } from '../concurrency.js'
+import { parseIfMatch, resolveDocumentPrecondition, setEntityTag } from '../concurrency.js'
 
 /** Agent 记忆管理仅访问固定 Markdown 来源，不提供任意路径浏览或档案配置写入。 */
 export function registerMemoryRoutes(app: FastifyInstance, memory: AgentMemoryPort, recall?: MemoryRecallPort, facts?: SessionStore & HistoryStoragePort): void {
@@ -61,9 +61,9 @@ export function registerMemoryRoutes(app: FastifyInstance, memory: AgentMemoryPo
     reply.header('Cache-Control', 'no-store')
     const { path } = request.query as { path?: string }
     if (typeof path !== 'string') throw invalid('path 参数必填')
-    const input = requireBody<Partial<Omit<WriteMemoryDocumentInput, 'path'>>>(request.body, ['content', 'expectedRevision'])
-    const expectedRevision = resolveDocumentPrecondition(request, input.expectedRevision, true)
-    if (typeof input.content !== 'string' || expectedRevision === undefined) throw invalid('content 与版本前置条件必填')
+    const input = requireBody<Pick<WriteMemoryDocumentInput, 'content'>>(request.body, ['content'])
+    const expectedRevision = resolveDocumentPrecondition(request)
+    if (typeof input.content !== 'string') throw invalid('content 参数必填')
     const result = await memory.write((request.params as { agentId: string }).agentId, {
       content: input.content,
       expectedRevision,
@@ -74,11 +74,11 @@ export function registerMemoryRoutes(app: FastifyInstance, memory: AgentMemoryPo
   })
   app.delete('/v1/agents/:agentId/memory/document', async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
-    const { path, expectedRevision: queryRevision } = request.query as { path?: string; expectedRevision?: string }
-    if (typeof path !== 'string') throw invalid('path 参数必填')
-    const expectedRevision = resolveIfMatch(request, queryRevision, true)
-    if (typeof expectedRevision !== 'string') throw invalid('If-Match 或 expectedRevision 参数必填')
-    return memory.delete((request.params as { agentId: string }).agentId, { path, expectedRevision })
+    const query = request.query as { path?: string; expectedRevision?: unknown }
+    if (typeof query.path !== 'string') throw invalid('path 参数必填')
+    if (query.expectedRevision !== undefined) throw invalid('expectedRevision 查询参数已移除，请通过 If-Match 请求头传递版本')
+    const expectedRevision = parseIfMatch(request)
+    return memory.delete((request.params as { agentId: string }).agentId, { path: query.path, expectedRevision })
   })
 }
 

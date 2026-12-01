@@ -327,7 +327,7 @@ export function PromptComposer({
       const newHeight = Math.min(textareaRef.current.scrollHeight, 180)
       textareaRef.current.style.height = `${Math.max(newHeight, 64)}px`
     }
-  }, [input, hasQuestion])
+  }, [input, hasQuestion, textareaRef])
 
   const placeholderText = disabled
     ? disabledReason || '当前状态下不可输入...'

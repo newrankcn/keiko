@@ -28,7 +28,7 @@ export interface DesktopPreferences {
   lastModelId?: string
   /** 按模型保存最近选择的思考等级，使用前仍须核对模型支持范围。 */
   thinkingSelections: Record<string, ThinkingLevel>
-  /** 项目与会话分别排序；会话仍在原项目或未归组列表内展示。 */
+  /** 项目与会话分别排序；已置顶会话在顶部独立置顶区展示与排序，未置顶会话留在原项目或智能体列表内。 */
   rail: Record<'projects' | 'sessions', RailListPreferences>
   /** 宽屏模式下左侧边栏的用户偏好宽度（px）。 */
   leftSidebarWidth?: number

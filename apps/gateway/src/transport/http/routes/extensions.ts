@@ -2,10 +2,10 @@ import { isKeikoError } from '@keiko/protocol/extension'
 import { gatewaySuccess } from '@keiko/protocol/gateway'
 import { performance } from 'node:perf_hooks'
 import type { FastifyInstance } from 'fastify'
-import { assertJsonValue, type ExtensionClientCallRequest, type ExtensionInstallRequest, type ExtensionRemoveRequest, type ExtensionSettingsPatch, type ExtensionHostRestartRequest } from '@keiko/protocol/extension/host'
+import { assertJsonValue, type ExtensionClientCallRequest, type ExtensionInstallRequest, type ExtensionSettingsPatch, type ExtensionHostRestartRequest } from '@keiko/protocol/extension/host'
 import type { ExtensionManager } from '../../../infrastructure/extension-manager.js'
 import { extensionError } from '../../../infrastructure/extension-artifacts.js'
-import { resolveIfMatch, setEntityTag } from '../concurrency.js'
+import { parseIfMatch, setEntityTag } from '../concurrency.js'
 
 /** 管理和业务桥均保持 Bearer 认证；只有准确资源路由标为 publicExtensionAsset。 */
 export function registerExtensionRoutes(app: FastifyInstance, manager: ExtensionManager): void {
@@ -24,10 +24,9 @@ export function registerExtensionRoutes(app: FastifyInstance, manager: Extension
     return { extension, settingsRevision: list.settingsRevision }
   })
   app.post('/v1/extensions/install', async (request) => {
-    const raw = body<Partial<ExtensionInstallRequest>>(request.body, ['extensionId', 'source', 'dryRun', 'expectedDigest', 'expectedRevision'])
-    const expectedRevision = resolveIfMatch(request, raw.expectedRevision)
-    const { expectedRevision: _legacy, ...rest } = raw
-    return manager.install({ ...rest, ...(expectedRevision !== undefined ? { expectedRevision } : {}) } as ExtensionInstallRequest)
+    const raw = body<Omit<ExtensionInstallRequest, 'expectedRevision'>>(request.body, ['extensionId', 'source', 'dryRun', 'expectedDigest'])
+    const expectedRevision = parseIfMatch(request)
+    return manager.install({ ...raw, expectedRevision } as ExtensionInstallRequest)
   })
   // 设置子路径避免合法扩展 ID install 与安装端点重叠。
   app.post('/v1/extensions/:id/settings', async (request, reply) => {
@@ -35,9 +34,9 @@ export function registerExtensionRoutes(app: FastifyInstance, manager: Extension
     const close = () => { if (!reply.raw.writableFinished) controller.abort('connection-closed') }
     reply.raw.once('close', close)
     try {
-      const raw = body<Partial<ExtensionSettingsPatch>>(request.body, ['expectedRevision', 'settings', 'inputs'])
-      const expectedRevision = resolveIfMatch(request, raw.expectedRevision, true) ?? ''
-      const patched = await manager.patch((request.params as { id: string }).id, { ...raw, expectedRevision } as ExtensionSettingsPatch, controller.signal)
+      const raw = body<Omit<ExtensionSettingsPatch, 'expectedRevision'>>(request.body, ['settings', 'inputs'])
+      const expectedRevision = parseIfMatch(request)
+      const patched = await manager.patch((request.params as { id: string }).id, { ...raw, expectedRevision }, controller.signal)
       setEntityTag(reply, patched.settingsRevision)
       return patched
     }
@@ -49,17 +48,17 @@ export function registerExtensionRoutes(app: FastifyInstance, manager: Extension
     return status
   })
   app.post('/v1/extension-host/restart', async (request, reply) => {
-    const raw = body<Partial<ExtensionHostRestartRequest>>(request.body, ['expectedRevision', 'expectedTargetFingerprint'])
-    const expectedRevision = resolveIfMatch(request, raw.expectedRevision, true)
-    if (typeof expectedRevision !== 'string' || typeof raw.expectedTargetFingerprint !== 'string') throw extensionError('INVALID_ARGUMENTS')
+    const raw = body<Omit<ExtensionHostRestartRequest, 'expectedRevision'>>(request.body, ['expectedTargetFingerprint'])
+    const expectedRevision = parseIfMatch(request)
+    if (typeof raw.expectedTargetFingerprint !== 'string') throw extensionError('INVALID_ARGUMENTS')
     const client = request.headers['x-keiko-client']
     const source = client === 'web' ? 'web' : client === 'cli' ? 'cli' : 'api'
     return reply.status(202).send(await manager.restart({ expectedRevision, expectedTargetFingerprint: raw.expectedTargetFingerprint }, source))
   })
   app.get('/v1/extension-host/operations/:operationId', (request) => manager.hostOperation((request.params as { operationId: string }).operationId))
   app.delete('/v1/extensions/:id', async (request, reply) => {
-    const raw = request.body === undefined ? {} : body<Partial<ExtensionRemoveRequest>>(request.body, ['expectedRevision'])
-    const expectedRevision = resolveIfMatch(request, raw.expectedRevision, true) ?? ''
+    if (request.body !== undefined) body(request.body, [])
+    const expectedRevision = parseIfMatch(request)
     await manager.remove((request.params as { id: string }).id, { expectedRevision })
     return reply.status(200).send(gatewaySuccess(null))
   })

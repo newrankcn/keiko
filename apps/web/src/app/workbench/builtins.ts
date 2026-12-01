@@ -1,6 +1,7 @@
 import type { ClientCordisHost } from '../../runtime/cordis-host.js'
 import { AppFrame } from '../../features/layout/AppFrame.js'
 import { LeftSidebar } from '../../features/sidebar-left/LeftSidebar.js'
+import { PinnedSessionList } from '../../features/sidebar-left/PinnedSessionList.js'
 import { RightSidebar } from '../../features/sidebar-right/RightSidebar.js'
 import { ProjectTree } from '../../features/project/ProjectTree.js'
 import { ProjectManager } from '../../features/project/ProjectManager.js'
@@ -54,6 +55,7 @@ export async function registerWorkbenchBuiltins(host: ClientCordisHost): Promise
     }),
     host.useBuiltin('keiko.conversation', (slots) => {
       const dispose = [slots.registerInternal('main', 'conversation', ConversationPane),
+        slots.registerInternal('sidebar.left.pinned', 'pinned-session-list', PinnedSessionList),
         slots.registerInternal('sidebar.left.conversation', 'conversation-list', ConversationList),
         slots.registerInternal('overlay', 'session-edit', SessionDialogs), slots.registerInternal('overlay', 'create-session', CreateSessionDialog)]
       return () => { for (const release of dispose.reverse()) release() }

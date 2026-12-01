@@ -52,6 +52,7 @@ import type { SessionInputService } from '../../infrastructure/session-input-ser
 import { registerAttachmentRoutes } from './routes/attachments.js'
 import type { ImageAttachmentService } from '../../infrastructure/image-attachment-service.js'
 import { registerPlanRoutes } from './routes/plans.js'
+import { registerTaskGroupRoutes } from './routes/task-groups.js'
 import type { SessionPlanService } from '../../infrastructure/session-plan-service.js'
 import { registerSessionRoutes } from './routes/sessions.js'
 import { registerSystemRoutes } from './routes/system.js'
@@ -386,6 +387,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     registerProjectRoutes(app, deps)
     if (deps.worktrees) registerWorktreeRoutes(app, deps.worktrees)
     registerSessionRoutes(app, deps)
+    registerTaskGroupRoutes(app, deps.store)
     if (deps.plans) registerPlanRoutes(app, deps.plans)
     if (deps.attachments) await registerAttachmentRoutes(app, deps.attachments)
     registerRunRoutes(app, deps, allowedOrigins)

@@ -41,6 +41,7 @@ import { FilePreviewPanel } from '../../features/file-preview/FilePreviewPanel.j
 import { RunFileChangePanel } from '../../features/conversation/RunFileChanges.js'
 import { MessageTimeline } from '../../features/conversation/MessageTimeline.js'
 import { SessionTodoList } from '../../features/conversation/SessionTodoList.js'
+import { SessionTaskGroupsDialog } from '../../features/conversation/SessionTaskGroupsDialog.js'
 import { QuestionComposer, type QuestionDraft } from '../../features/conversation/QuestionComposer.js'
 import { PromptComposer, type AvailableModelOption } from '../../features/conversation/PromptComposer.js'
 import { CreateSessionDialog } from '../../features/conversation/CreateSessionDialog.js'
@@ -58,6 +59,7 @@ import { InternalRegion, ProjectSlot } from '../../runtime/slot-renderer.js'
 import { AppFrame } from '../../features/layout/AppFrame.js'
 import { SidebarResizeHandle } from '../../features/layout/SidebarResizeHandle.js'
 import { LeftSidebar } from '../../features/sidebar-left/LeftSidebar.js'
+import { PinnedSessionList } from '../../features/sidebar-left/PinnedSessionList.js'
 import { useSidebarRows } from '../../features/sidebar-left/useSidebarRows.js'
 import { RightSidebar, type RenderableRightSidebarTab } from '../../features/sidebar-right/RightSidebar.js'
 import { ProjectTree } from '../../features/project/ProjectTree.js'
@@ -118,6 +120,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const rightSidebarRef = useRef(rightSidebar)
   rightSidebarRef.current = rightSidebar
   const [plansSessionId, setPlansSessionId] = useState<string | null>(null)
+  const [taskGroupsSessionId, setTaskGroupsSessionId] = useState<string | null>(null)
+  const currentTaskGroup = useStore(appStore, (state) => state.currentTaskGroup)
   const [gitRefreshKey, setGitRefreshKey] = useState(0)
   const [focusedGitRoot, setFocusedGitRoot] = useState<{ path: string; nonce: number } | null>(null)
   const [fileTreeRefreshKey, setFileTreeRefreshKey] = useState(0)
@@ -127,6 +131,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const fileManagerRootsRef = useRef<readonly FileRootDescriptor[]>([])
   useEffect(() => {
     setPlansSessionId(null)
+    setTaskGroupsSessionId(null)
     setRightSidebar((current) => reconcileRightSidebarForSession(current, sessionId ?? null))
   }, [sessionId])
   useEffect(() => {
@@ -531,13 +536,14 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     setSessionCapabilities((current) => ({ ...current, [sessionId]: capabilities }))
     void refreshSessions().catch(() => undefined)
   })
+  const refreshConversation = conversation.refresh
   const inputQueue = useSessionInputs(currentSession?.id ?? null,
-    isGatewayHealthy && Boolean(currentSessionCapabilities?.canStartRun), conversation.refresh)
+    isGatewayHealthy && Boolean(currentSessionCapabilities?.canStartRun), refreshConversation)
   const hasQueuedInputs = Boolean(inputQueue.snapshot?.inputs.length)
   const isRefreshing = conversation.isRefreshing || isRefreshingGateway
   const refreshSessionData = useCallback(async () => {
-    await Promise.all([conversation.refresh(), refreshSessions(true)])
-  }, [conversation.refresh, refreshSessions])
+    await Promise.all([refreshConversation(), refreshSessions(true)])
+  }, [refreshConversation, refreshSessions])
   const refreshCurrentData = useCallback(() => {
     setWorkspaceBusyReason(null)
     void refreshSessionData().catch(() => undefined)
@@ -545,8 +551,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const handleRefreshGateway = useCallback(() => {
     setWorkspaceBusyReason(null)
     void initGatewayData({ verifyGateway: true })
-    void conversation.refresh().catch(() => undefined)
-  }, [initGatewayData, conversation.refresh])
+    void refreshConversation().catch(() => undefined)
+  }, [initGatewayData, refreshConversation])
   const submission = useConversationSubmission({
     session: currentSession, agentId: effectiveAgentId || null, projectId: draftProjectId,
     workDirectory: currentSession ? currentSession.workDirectory : draftWorkDirectory,
@@ -907,10 +913,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     searchQuery, setSearchQuery,
     onOpenSettings: () => { navigate('/settings', { state: { returnTo: sessionId ? `/sessions/${encodeURIComponent(sessionId)}` : '/' } }); setSessionDrawerOpen(false) },
     onCreateSession: () => { setSessionDrawerOpen(false); setCreateSessionDialogOpen(true) }, onDisconnect,
-    children: <><ProjectSlot snapshot={sidebarSnapshot} actions={sidebarActions} fallback={(props) =>
+    children: <><InternalRegion slot="sidebar.left.pinned" fallback={PinnedSessionList} props={{
+      snapshot: sidebarSnapshot, renderPinnedSessionItem: rows.renderPinnedSessionItem,
+    }} /><ProjectSlot snapshot={sidebarSnapshot} actions={sidebarActions} fallback={(props) =>
       <InternalRegion slot="sidebar.left.project" fallback={ProjectTree} props={{ ...props, ...rows }} />}
     /><InternalRegion slot="sidebar.left.conversation" fallback={ConversationList} props={{ snapshot: sidebarSnapshot,
-      activeAgentId: effectiveAgentId,
+      activeAgentId: draftAgentId || undefined,
       onStartNewSession: sidebarActions.startNewSession, renderSessionItem: rows.renderSessionItem }} /></>,
   }} />
 
@@ -919,7 +927,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     handleResumeRun={handleResumeRun} isGatewayHealthy={isGatewayHealthy} prepareGatewayAndInitialize={prepareGatewayAndInitialize}
     isRunActive={isRunActive} contextWindow={modelProviders.flatMap((provider) => provider.models
       .filter((model) => `${provider.id}/${model.id}` === effectiveModelId))[0]?.contextWindow}
-    handleRefreshGateway={handleRefreshGateway} isRefreshing={isRefreshing} onOpenPlans={() => setPlansSessionId(currentSession?.id ?? null)}
+    handleRefreshGateway={handleRefreshGateway} isRefreshing={isRefreshing}
+    onOpenTaskGroups={() => setTaskGroupsSessionId(currentSession?.id ?? null)}
+    hasPendingTaskGroup={Boolean(currentSession && currentTaskGroup?.sessionId === currentSession.id &&
+      (currentTaskGroup.status === 'active' || currentTaskGroup.status === 'paused'))}
+    onOpenPlans={() => setPlansSessionId(currentSession?.id ?? null)}
     fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} rightSidebarOpen={rightSidebar.open} activeBuiltinPage={getActiveBuiltinPage(rightSidebar)}
     onToggleBuiltinTab={handleToggleBuiltinTab} onToggleDetails={handleToggleRightSidebar} />
   const timeline = (
@@ -1173,6 +1185,23 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   }} />
   const overlay = <>
     <InternalRegion slot="overlay" id="session-edit" fallback={SessionDialogs} props={rows.dialogs} />
+    {currentSession && taskGroupsSessionId === currentSession.id && <SessionTaskGroupsDialog
+      key={`task-groups:${currentSession.id}`}
+      sessionId={currentSession.id}
+      activeRunId={activeRun?.id ?? null}
+      isRunActive={isRunActive}
+      canResume={isGatewayHealthy && !currentSessionExpired && Boolean(currentSessionCapabilities?.canStartRun)}
+      onClose={() => setTaskGroupsSessionId(null)}
+      onResume={(group) => {
+        const prompt = `请继续任务「${group.title}」（任务组：${group.groupId}）。请先读取最新任务进度，再从中断处继续。`
+        promptDraftStore.getState().updateDraft(promptDraftKey, (draft) => ({
+          ...draft,
+          input: [draft.input.trimEnd(), prompt].filter(Boolean).join('\n\n'),
+        }))
+        setTaskGroupsSessionId(null)
+        requestAnimationFrame(() => promptInputRef.current?.focus())
+      }}
+    />}
     {currentSession && plansSessionId === currentSession.id && <InternalRegion key={currentSession.id} slot="overlay" id="plan" fallback={SessionPlansDialog} props={{
       sessionId: currentSession.id, onClose: () => setPlansSessionId(null), onSelect: (plan) => {
         setRightSidebar((current) =>

@@ -68,7 +68,9 @@ import {
   BUILTIN_TOOL_NAMES,
   MEMORY_TOOL_NAMES,
   PLAN_TOOL_NAMES,
+  TASK_GROUP_TOOL_NAMES,
   TODO_WRITE_TOOL_NAME,
+  parseWriteTaskGroupInput,
   DEFAULT_AGENT_LIMITS,
   KeikoStorageError,
   STORAGE_ERROR_CODES,
@@ -90,7 +92,8 @@ import { MCP_SEARCH_TOOL_NAME, supportsSecretBindings, type PiToolRuntime, type 
 import { createToolNameMap, type ToolNameMap } from './tool-name-map.js'
 import { isPiBuiltinTool, type PiBuiltinTool, toToolResult } from './pi-tools.js'
 import { assertToolArgumentsValid, prepareToolArguments, toolArgumentErrorMessage, type ToolArgumentDefinition } from './tool-arguments.js'
-import { TODO_WRITE_SYSTEM_RULES } from './todo-write-tool.js'
+import { getTaskGroupToolPromptMeta, TODO_WRITE_SYSTEM_RULES } from './todo-write-tool.js'
+import { createTaskContextExtension } from './task-context-extension.js'
 import { renderSessionModeRules } from './planning.js'
 import { formatErrorDetails, reportRunFailure } from './diagnostics.js'
 import { assertContextDocuments } from './context-documents.js'
@@ -858,7 +861,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     // 每次执行装配当前规划、记忆和宿主工具；手工压缩不追加。
     scope.resourceAccess.enabledTools = [...new Set([
       ...scope.resourceAccess.enabledTools.filter((name) => name !== QUESTION_TOOL_NAME && !MEMORY_TOOL_NAMES.includes(name as (typeof MEMORY_TOOL_NAMES)[number])),
-      ...(!isManualCompaction && this.tools.get(TODO_WRITE_TOOL_NAME) ? [TODO_WRITE_TOOL_NAME] : []),
+      ...(!isManualCompaction ? TASK_GROUP_TOOL_NAMES.filter((name) => Boolean(this.tools.get(name))) : []),
       ...(contextDocuments?.memoryEnabled ? MEMORY_TOOL_NAMES : []),
       ...(!isManualCompaction ? this.options.additionalTools?.(input.execution) ?? [] : []),
     ])]
@@ -1605,6 +1608,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       extensionFactories: [
         // 独立于 config.codemode 装配，确保手动 /compact 与自动压缩都能回收旧 store key。
         createCodemodeStoreCompactionExtension(),
+        ...(isToolAvailable(config.resourceAccess, TODO_WRITE_TOOL_NAME)
+          ? [createTaskContextExtension(this.store, run.sessionId, run.id)]
+          : []),
         ...(config.codemode ? [createManagedCodemodeExtension((definition) => {
           execution.argumentDefinitions.set(CODEMODE_TOOL_NAME, definition)
           return {
@@ -2200,10 +2206,14 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         : await this.invokeWithApproval(call, context)
       if (dispatch.type !== 'result') throw new Error('Approval did not resolve')
       const result = dispatch.result
-      await this.store.saveToolResultAtomic({
+      const taskGroupWrite = call.name === TODO_WRITE_TOOL_NAME && result.status === 'succeeded'
+        ? parseWriteTaskGroupInput(JSON.parse(call.arguments))
+        : undefined
+      const committed = await this.store.saveToolResultAtomic({
         runId: context.runId,
         toolCallId: call.toolCallId,
         result,
+        taskGroupWrite,
         toolMessage: {
           id: `msg_${crypto.randomUUID().slice(0, 8)}`,
           sessionId: context.sessionId,
@@ -2227,10 +2237,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         },
       })
       manager.appendMessage(
-        toPiToolResult(call.toolCallId, call.providerName, result.output, result.status === 'failed'),
+        toPiToolResult(call.toolCallId, call.providerName, committed.output, committed.status === 'failed'),
       )
-      if (result.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
-        throw Object.assign(new Error(result.output), { code: 'TOOL_OUTCOME_UNKNOWN' })
+      if (committed.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
+        throw Object.assign(new Error(committed.output), { code: 'TOOL_OUTCOME_UNKNOWN' })
       }
     }
   }
@@ -2247,11 +2257,13 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const nativeDefinition = isPiBuiltinTool(tool as Tool)
         ? (tool as PiBuiltinTool).getPiDefinition(cwd)
         : undefined
+      const promptMeta = nativeDefinition ? undefined : getTaskGroupToolPromptMeta(tool.definition.name)
       const definition = nativeDefinition ?? {
         name: tool.definition.name,
         label: tool.definition.name,
         description: tool.definition.description,
         parameters: tool.definition.parameters as TSchema,
+        ...(promptMeta ? { promptSnippet: promptMeta.promptSnippet, promptGuidelines: promptMeta.promptGuidelines } : {}),
       }
       const parameters = withSecretBindings(
         definition.parameters as TSchema,
@@ -2334,31 +2346,34 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
               session.setActiveToolsByName([...new Set([...session.getActiveToolNames(), ...activated])])
             }
           }
+          const taskGroupWrite = call.name === TODO_WRITE_TOOL_NAME && result.status === 'succeeded'
+            ? parseWriteTaskGroupInput(params)
+            : undefined
           const toolMessage = { id: `msg_${crypto.randomUUID().slice(0, 8)}`, sessionId: context.sessionId, runId: context.runId, recordId: '0', role: 'tool' as const, content: result.output, toolCallId, createdAt: new Date().toISOString() }
-          await this.store.saveToolResultAtomic({ runId: context.runId, toolCallId, result, ...(parentToolCallId ? {} : { toolMessage }), event: { runId: context.runId, seq: 0, type: 'tool.finished', timestamp: new Date().toISOString(), data: { toolCallId, parentToolCallId, status: result.status, errorCode: result.errorCode, durationMs: result.durationMs } } })
-          if (call.name === 'read' && result.status === 'succeeded') {
+          const committed = await this.store.saveToolResultAtomic({ runId: context.runId, toolCallId, result, taskGroupWrite, ...(parentToolCallId ? {} : { toolMessage }), event: { runId: context.runId, seq: 0, type: 'tool.finished', timestamp: new Date().toISOString(), data: { toolCallId, parentToolCallId, status: result.status, errorCode: result.errorCode, durationMs: result.durationMs } } })
+          if (call.name === 'read' && committed.status === 'succeeded') {
             await this.projectModelSkillLoaded(context, params, toolCallId)
           }
-          if (result.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
+          if (committed.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
             await this.fail(context.runId, 'TOOL_OUTCOME_UNKNOWN')
             const execution = this.active.get(context.runId)
             execution?.controller.abort('tool-outcome-unknown')
             void execution?.session?.abort().catch(() => undefined)
           }
-          if (result.errorCode === 'RUN_DEPENDENCY_CHANGED') {
+          if (committed.errorCode === 'RUN_DEPENDENCY_CHANGED') {
             await this.fail(context.runId, 'RUN_DEPENDENCY_CHANGED')
             const execution = this.active.get(context.runId)
             execution?.controller.abort('dependency-changed')
             void execution?.session?.abort().catch(() => undefined)
           }
-          if (result.status === 'failed') {
-            throw Object.assign(new Error(result.output), { code: result.errorCode })
+          if (committed.status === 'failed') {
+            throw Object.assign(new Error(committed.output), { code: committed.errorCode })
           }
           return nativeResult && !hasSecretBindings ? nativeResult : {
-            content: dispatch.content
+            content: dispatch.content && !taskGroupWrite
               ? [...dispatch.content]
-              : [{ type: 'text', text: result.output }],
-            details: result,
+              : [{ type: 'text', text: committed.output }],
+            details: committed,
           }
         }),
       }

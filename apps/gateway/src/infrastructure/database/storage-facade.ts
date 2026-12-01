@@ -27,7 +27,6 @@ import {
   type Message,
   type Run,
   type RunEvent,
-  type RunStatus,
   type Session,
   type SessionTitleJob,
   type SessionTitleStore,
@@ -930,13 +929,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   }
 
   /** 按 Run 归属转发状态与事件提交；最终结果仅通过完成事件保存和投影。 */
-  async transitionRunStatus(params: {
-    runId: string
-    fromStatuses: readonly RunStatus[]
-    toStatus: RunStatus
-    patch?: Partial<Pick<Run, 'errorReason'>>
-    event?: RunEvent
-  }): Promise<boolean> {
+  async transitionRunStatus(params: Parameters<SessionStore['transitionRunStatus']>[0]): Promise<boolean> {
     const run = await this.resolveRunState(params.runId)
     return run ? this.agent(run.agentId).transitionRunStatus(params) : false
   }
@@ -1103,19 +1096,39 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     await this.agent(run.agentId).recordToolInvocation(record, event)
   }
 
-  async saveToolResultAtomic(params: {
-    runId: string
-    toolCallId: string
-    result: ToolResult
-    toolMessage?: Message
-    event: RunEvent
-  }): Promise<void> {
+  async saveToolResultAtomic(params: Parameters<SessionStore['saveToolResultAtomic']>[0]): Promise<ToolResult> {
     const run = await this.resolveRunState(params.runId)
-    if (!run) return
+    if (!run) {
+      return params.taskGroupWrite
+        ? { ...params.result, status: 'failed', errorCode: 'TOOL_CANCELLED', output: 'TOOL_CANCELLED: Run is no longer executable' }
+        : params.result
+    }
     if (params.toolMessage && params.toolMessage.sessionId !== run.sessionId) {
       throw consistencyError('Tool result message belongs to another Session')
     }
-    await this.agent(run.agentId).saveToolResultAtomic(params)
+    return this.agent(run.agentId).saveToolResultAtomic(params)
+  }
+
+  getCurrentTaskGroup(sessionId: string): ReturnType<SessionStore['getCurrentTaskGroup']> {
+    return this.coordinator.withAdmission(async () => {
+      const session = await this.resolveSession(sessionId)
+      return session ? this.agent(session.agentId).getCurrentTaskGroup(sessionId) : null
+    })
+  }
+
+  getTaskGroup(sessionId: string, groupId: string): ReturnType<SessionStore['getTaskGroup']> {
+    return this.coordinator.withAdmission(async () => {
+      const session = await this.resolveSession(sessionId)
+      return session ? this.agent(session.agentId).getTaskGroup(sessionId, groupId) : null
+    })
+  }
+
+  listTaskGroups(sessionId: string, cursor?: string): ReturnType<SessionStore['listTaskGroups']> {
+    return this.coordinator.withAdmission(async () => {
+      const session = await this.resolveSession(sessionId)
+      if (!session) throw Object.assign(new Error(`Session not found: ${sessionId}`), { code: 'SESSION_NOT_FOUND' })
+      return this.agent(session.agentId).listTaskGroups(sessionId, cursor)
+    })
   }
 
   async getToolInvocation(

@@ -8,6 +8,7 @@ import type {
 } from './session.js'
 import type { ApprovalDecision } from './approval.js'
 import type { RunQuestion } from './question.js'
+import type { SessionTaskGroup, TaskGroupChangeReason } from './todo.js'
 
 /**
  * Run 事件类型枚举
@@ -31,6 +32,7 @@ export const RUN_EVENT_TYPES = [
   'tool.started',
   'tool.authorization',
   'tool.finished',
+  'task_group.updated',
   'skill.loaded',
   'approval.requested',
   'approval.resolved',
@@ -192,6 +194,14 @@ export interface ToolFinishedEventData {
   result?: import('./tool.js').ToolResult
 }
 
+/** 会话任务组变更事件载荷；由存储层在写事务内同批提交，供客户端实时同步当前任务组。 */
+export interface TaskGroupUpdatedEventData {
+  reason: TaskGroupChangeReason
+  group: SessionTaskGroup
+  /** 变更后当前会话应优先展示的任务组（active 优先，否则最近 paused，否则 null）。 */
+  currentTaskGroup: SessionTaskGroup | null
+}
+
 /** Skill 入口开始向模型披露的事实；不包含正文或参数。 */
 export interface SkillLoadedEventData {
   name: string
@@ -291,6 +301,7 @@ export type TypedRunEvent =
   | (RunEvent<ToolStartedEventData> & { type: 'tool.started' })
   | (RunEvent<ToolAuthorizationEventData> & { type: 'tool.authorization' })
   | (RunEvent<ToolFinishedEventData> & { type: 'tool.finished' })
+  | (RunEvent<TaskGroupUpdatedEventData> & { type: 'task_group.updated' })
   | (RunEvent<SkillLoadedEventData> & { type: 'skill.loaded' })
   | (RunEvent<ApprovalRequestedEventData> & { type: 'approval.requested' })
   | (RunEvent<ApprovalResolvedEventData> & { type: 'approval.resolved' })

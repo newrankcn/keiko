@@ -8,5 +8,6 @@ export {
   channelSessionRoutes,
   runApprovals,
   runQuestions,
+  sessionTaskGroups,
 } from './schema.js'
 export { agentChannelMessages } from './storage-schema.js'

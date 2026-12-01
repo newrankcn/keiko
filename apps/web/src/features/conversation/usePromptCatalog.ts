@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { DirectoryAccessContext, McpServerView, SkillSummary } from '@keiko/protocol/gateway'
 import { listAgentSkills, listMcpServers } from '../../models/gateway/api.js'
 
@@ -20,8 +20,17 @@ export function usePromptCatalog({ open, agentId, directoryAccess, directory, co
   directory: string | null
   contextKey: string
 }) {
+  const accessSessionId = directoryAccess?.sessionId
+  const accessPermissionMode = directoryAccess?.permissionMode
+  const stableDirectoryAccess = useMemo<DirectoryAccessContext | undefined>(() => {
+    if (accessSessionId === undefined && accessPermissionMode === undefined) return undefined
+    return {
+      ...(accessSessionId !== undefined ? { sessionId: accessSessionId } : {}),
+      ...(accessPermissionMode !== undefined ? { permissionMode: accessPermissionMode } : {}),
+    }
+  }, [accessSessionId, accessPermissionMode])
   const [revision, setRevision] = useState(0)
-  const key = JSON.stringify([agentId, directoryAccess, directory, contextKey, revision])
+  const key = JSON.stringify([agentId, stableDirectoryAccess, directory, contextKey, revision])
   const [catalog, setCatalog] = useState<{
     key: string
     skills: readonly SkillSummary[]
@@ -35,7 +44,7 @@ export function usePromptCatalog({ open, agentId, directoryAccess, directory, co
     const controller = new AbortController()
     setCatalog(null)
     void Promise.allSettled([
-      listAgentSkills(agentId, directory, controller.signal, directoryAccess),
+      listAgentSkills(agentId, directory, controller.signal, stableDirectoryAccess),
       listMcpServers(controller.signal),
     ]).then(([skills, servers]) => {
       if (controller.signal.aborted) return
@@ -48,7 +57,7 @@ export function usePromptCatalog({ open, agentId, directoryAccess, directory, co
       })
     })
     return () => controller.abort()
-  }, [open, key])
+  }, [open, key, agentId, directory, stableDirectoryAccess])
 
   const current = catalog?.key === key ? catalog : null
   return { current, loading: Boolean(open && agentId && !current), retry: () => setRevision((value) => value + 1) }

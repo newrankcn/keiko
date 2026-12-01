@@ -360,6 +360,10 @@ export const GATEWAY_HTTP_ERRORS = {
   BACKUP_VERSION_INCOMPATIBLE: { code: 52105, status: 409, message: '备份由更新版本的 Keiko 或不兼容数据库结构生成，无法导入当前版本' },
   BACKUP_SESSION_NOT_FOUND: { code: 52106, status: 404, message: '备份上传或预检会话不存在或已过期' },
   BACKUP_FAILED: { code: 52107, status: 500, message: '备份导出或恢复准备失败' },
+  // 52200–52299：会话任务组
+  TASK_GROUP_NOT_FOUND: { code: 52201, status: 404, message: '任务组不存在或不属于当前会话' },
+  TASK_GROUP_CONFLICT: { code: 52202, status: 409, message: '任务组状态已变化或已结束，无法继续修改' },
+  TASK_GROUP_CURSOR_INVALID: { code: 52203, status: 409, message: '任务列表已变化，请重新读取第一页' },
 } as const satisfies Record<string, GatewayHttpErrorDefinition>
 
 export type GatewayHttpErrorName = keyof typeof GATEWAY_HTTP_ERRORS

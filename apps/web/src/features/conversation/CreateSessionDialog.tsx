@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import type { AgentSummary, Project, Session } from '../../models/types.js'
 import { Bot, CheckCircle2, Loader2, Sparkles } from 'lucide-react'
 import {
@@ -47,7 +47,11 @@ export function CreateSessionDialog({
   const [workDirectory, setWorkDirectory] = useState<string | null>(null)
   useEffect(() => { setWorkDirectory(null) }, [open, selectedProjectId])
   const project = projects.find((item) => item.id === selectedProjectId)
-  const availableAgents = project?.agentId ? agents.filter((agent) => agent.id === project.agentId) : agents
+  const projectAgentId = project?.agentId
+  const availableAgents = useMemo(
+    () => (projectAgentId ? agents.filter((agent) => agent.id === projectAgentId) : agents),
+    [agents, projectAgentId],
+  )
 
   useEffect(() => {
     if (open) setSelectedProjectId(defaultProjectId ?? '')
@@ -61,7 +65,7 @@ export function CreateSessionDialog({
     ) {
       setSelectedAgentId(availableAgents.find((agent) => agent.id === defaultAgentId)?.id || availableAgents[0]?.id || '')
     }
-  }, [open, agents, defaultAgentId, selectedAgentId, project?.agentId])
+  }, [open, availableAgents, defaultAgentId, selectedAgentId])
 
   const handleCreateSession = async () => {
     if (!selectedAgentId) {

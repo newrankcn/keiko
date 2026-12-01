@@ -1,8 +1,7 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import { Ban, Check, Circle, ListTodo, Loader2 } from 'lucide-react'
 import type { TodoItem } from '@keiko/protocol/domain'
 import type { PendingConversationInput } from './useConversationSubmission.js'
-import { latestConversationTodos } from '../../models/conversation/conversation-todos.js'
 import { appStore } from '../../models/workspace/app-store.js'
 import { Trace } from '../../ui/trace.js'
 import { useStore } from 'zustand'
@@ -11,34 +10,49 @@ const STATUS_LABELS: Record<TodoItem['status'], string> = {
   pending: '待办', in_progress: '进行中', completed: '已完成', cancelled: '已取消',
 }
 
-/** 当前任务的固定规划面板；复用 Trace 折叠行，保留原实施顺序与进度条常驻展示。 */
+/**
+ * 当前活跃 Run 接管的任务组实时进度面板；直接消费服务端任务组投影。
+ * 停止、结束或无关 Run 期间自动收起，历史与暂停任务统一由顶栏“任务规划”入口查看。
+ */
 export function SessionTodoList({ sessionId, pendingInput }: {
   sessionId: string | null
   pendingInput: PendingConversationInput | null
 }) {
   const storedSessionId = useStore(appStore, (state) => state.conversationSessionId)
-  const runs = useStore(appStore, (state) => state.conversationRuns)
-  const plan = useMemo(() => latestConversationTodos(runs), [runs])
+  const currentTaskGroup = useStore(appStore, (state) => state.currentTaskGroup)
+  const activeRun = useStore(appStore, (state) => state.activeRun)
   const [expanded, setExpanded] = useState(true)
-  if (!sessionId || storedSessionId !== sessionId || !plan || plan.run.sessionId !== sessionId ||
-      (pendingInput?.sessionId === sessionId && !pendingInput.isControl)) return null
-  const { run, todos } = plan
+
+  if (
+    !sessionId ||
+    storedSessionId !== sessionId ||
+    !currentTaskGroup ||
+    currentTaskGroup.sessionId !== sessionId ||
+    currentTaskGroup.status !== 'active' ||
+    !activeRun ||
+    activeRun.sessionId !== sessionId ||
+    currentTaskGroup.lastRunId !== activeRun.id ||
+    activeRun.status === 'cancelling' ||
+    (pendingInput?.sessionId === sessionId && !pendingInput.isControl)
+  ) {
+    return null
+  }
+
+  const { todos, title } = currentTaskGroup
   if (!todos.length || todos.every((todo) => todo.status === 'completed' || todo.status === 'cancelled')) return null
 
   const total = todos.filter((todo) => todo.status !== 'cancelled').length
   const completed = todos.filter((todo) => todo.status === 'completed').length
   const percentage = total ? Math.round(completed / total * 100) : 0
-  const running = run.status === 'running' || run.status === 'cancelling'
-  const paused = run.status === 'interrupted' || run.status === 'failed' || run.status === 'cancelled'
-  const stateLabel = paused ? '已暂停' : run.status === 'cancelling' ? '停止中'
-    : run.status === 'waiting_approval' ? '等待审批'
-    : run.status === 'waiting_input' ? '等待回答'
-    : run.status === 'completed' ? '仍有未完成项' : null
+  const running = activeRun.status === 'running'
+  const stateLabel = activeRun.status === 'waiting_approval' ? '等待审批'
+    : activeRun.status === 'waiting_input' ? '等待回答'
+    : activeRun.status === 'pending' ? '等待执行' : null
 
   return <section aria-label="任务规划" className="shrink-0 px-4 pt-2">
     <div className="mx-auto max-w-[780px] rounded-lg border border-border/70 bg-card px-2 py-1.5">
       <Trace
-        label="任务规划"
+        label={title ? `任务规划 · ${title}` : '任务规划'}
         icon={ListTodo}
         open={expanded}
         onOpenChange={setExpanded}
@@ -60,7 +74,7 @@ export function SessionTodoList({ sessionId, pendingInput }: {
           {todos.map((todo, index) => {
             const Icon = todo.status === 'completed' ? Check : todo.status === 'cancelled' ? Ban
               : todo.status === 'in_progress' ? Loader2 : Circle
-            const status = todo.status === 'in_progress' && !running ? '未完成' : STATUS_LABELS[todo.status]
+            const status = todo.status === 'in_progress' && !running ? '等待中' : STATUS_LABELS[todo.status]
             return <li key={`${index}:${todo.content}`} className="flex min-w-0 items-start gap-2 py-0.5">
               <span aria-hidden="true" className="w-5 shrink-0 text-right text-muted-foreground tabular-nums">{index + 1}.</span>
               <Icon aria-hidden="true" className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${todo.status === 'completed' ? 'text-emerald-600 dark:text-emerald-400'

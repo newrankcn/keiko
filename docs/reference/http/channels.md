@@ -68,13 +68,12 @@ Extension 通过 [类型化 API](../../extensions/api/management.md) 访问相�
 | 位置 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- | --- |
 | header | `Content-Type` | string | 是 | application/json |
-| body | `expectedRevision` | string | 是 | 读取配置时取得的 settingsRevision |
+| header | `If-Match` | string | 是 | 强 ETag 格式，值为读取配置时取得的 `settingsRevision`；缺失返回 `428 PRECONDITION_REQUIRED` |
 | body | `configuration` | WecomChannelSetting | 是 | 完整替换企业微信根设置与账号；不得包含 Secret |
 | body | `bindings` | ChannelBindingSetting[] | 是 | 完整替换企业微信路由；每个已启用账号必须有有效默认路由，目标 Agent 必须已装配；停用账号可暂缺默认路由 |
 
 ```json
 {
-  "expectedRevision": "sha256:...",
   "configuration": {
     "enabled": true,
     "accounts": {
@@ -109,12 +108,12 @@ Extension 通过 [类型化 API](../../extensions/api/management.md) 访问相�
 | 位置 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- | --- |
 | header | `Content-Type` | string | 是 | application/json |
+| header | `If-Match` | string | 是 | 强 ETag 格式，值为当前配置修订；账号配置须先保存，缺失返回 `428 PRECONDITION_REQUIRED` |
 | path | `accountId` | string | 是 | 已保存的企业微信账号 ID |
-| body | `expectedRevision` | string | 是 | 当前配置修订；账号配置须先保存 |
 | body | `secret` | string / null | 是 | 非空、无首尾空白的 Secret；null 显式删除 |
 
 ```json
-{ "expectedRevision": "sha256:...", "secret": "替换为真实 Secret" }
+{ "secret": "替换为真实 Secret" }
 ```
 
 ```json

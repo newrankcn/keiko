@@ -8,11 +8,11 @@
 | --- | --- |
 | GET /v1/extensions | `{ settingsRevision, extensions, trustNotice }` |
 | GET /v1/extensions/:id | `{ extension, settingsRevision }` |
-| POST /v1/extensions/install | 预检或提交标准包安装，返回 ExtensionInstallPreview |
-| POST /v1/extensions/:id/settings | `{ expectedRevision, settings, inputs? }`，返回 `{ settingsRevision, pendingChanges }` |
-| DELETE /v1/extensions/:id | `{ expectedRevision }`，成功 data 为 null |
+| POST /v1/extensions/install | 需携带 `If-Match: "<settingsRevision>"`，预检或提交标准包安装，返回 ExtensionInstallPreview |
+| POST /v1/extensions/:id/settings | 需携带 `If-Match: "<settingsRevision>"`，请求体 `{ settings, inputs? }`，返回 `{ settingsRevision, pendingChanges }` |
+| DELETE /v1/extensions/:id | 需携带 `If-Match: "<settingsRevision>"`（无请求体），成功 data 为 null |
 | GET /v1/extension-host | 共享 Host 状态及当前目标指纹 |
-| POST /v1/extension-host/restart | `{ expectedRevision, expectedTargetFingerprint }`，HTTP 202，返回 `{ operation }`。按最新已保存配置重建共享宿主 |
+| POST /v1/extension-host/restart | 需携带 `If-Match: "<settingsRevision>"`，请求体 `{ expectedTargetFingerprint }`，HTTP 202，返回 `{ operation }`。按最新已保存配置重建共享宿主 |
 | GET /v1/extension-host/operations/:operationId | 本次 Gateway 当前记录的宿主操作，过期 ID 返回 404 |
 | GET /v1/extensions/client-catalog | `{ keikoVersion, viewProtocolVersion, settingsRevision, extensions }` |
 | POST /v1/extensions/:id/commands/:local | 调用 Host 命令，静态声明可按需激活 |
@@ -20,9 +20,9 @@
 
 ### 安装与分域设置
 
-安装请求为 `{ extensionId?, source, dryRun?, expectedDigest?, expectedRevision? }`。`source` 是 registry 的 `{ kind: 'registry', spec }`、本地 `{ kind: 'local', path }` 或直链 `{ kind: 'url', url }`。本地来源为 Gateway 主机上的已构建目录或标准 `.tgz`。目录按 npm 规则归档并跳过作者脚本。远端为无内嵌凭据的 HTTP(S) npm tarball，允许查询参数和重定向。Gateway 下载归档，根包上限 64 MiB，直链超时 120 秒。
+安装请求需携带 `If-Match: "<settingsRevision>"` 请求头，请求体为 `{ extensionId?, source, dryRun?, expectedDigest? }`。`source` 是 registry 的 `{ kind: 'registry', spec }`、本地 `{ kind: 'local', path }` 或直链 `{ kind: 'url', url }`。本地来源为 Gateway 主机上的已构建目录或标准 `.tgz`。目录按 npm 规则归档并跳过作者脚本。远端为无内嵌凭据的 HTTP(S) npm tarball，允许查询参数和重定向。Gateway 下载归档，根包上限 64 MiB，直链超时 120 秒。
 
-预检返回真实包名、标准包字段、内容摘要、兼容性、权限、依赖版本及完整性。安装提交须匹配 `expectedDigest`，已有设置变更须匹配 `expectedRevision`。关闭安装脚本和 bin links。安装仅登记不可变产物。同版本本地或 URL 新摘要也须重新审阅。
+预检返回真实包名、标准包字段、内容摘要、兼容性、权限、依赖版本及完整性。安装提交须匹配 `expectedDigest`，并须通过 `If-Match` 匹配当前配置修订（缺失返回 `428 PRECONDITION_REQUIRED`）。关闭安装脚本和 bin links。安装仅登记不可变产物。同版本本地或 URL 新摘要也须重新审阅。
 
 `ExtensionView` 分别返回 `hostStatus`、`clientStatus`、诊断和已应用的 `hostTools`（模型工具已对外封口，当前为空）。Host 处于 `registered` 时，候选已应用并等待触发。Client 状态表示 Gateway 目录资格，实际激活诊断由当前文档提供。`version` 是最近一次成功安装的版本，`settings.version` 是期望版本，`activeSettings` 是 Host 已应用配置。每个安装版本只返回最新摘要，活动实例持有原摘要。
 
