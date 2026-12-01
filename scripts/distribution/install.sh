@@ -78,7 +78,7 @@ keiko_target="$keiko_platform-$keiko_arch"
 keiko_resolve_preset() {
   case $1 in
     github) printf '%s' 'https://github.com/newrankcn/keiko/releases/' ;;
-    newrankcn) printf '%s' 'https://open-obj.newrank.cn/keiko/releases/' ;;
+    newrankcn) printf '%s' 'https://niop-github-obj.newrank.cn/keiko/releases/' ;;
     *) return 1 ;;
   esac
 }
