@@ -1,6 +1,6 @@
 {
   "name": "keiko",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "description": "Keiko local agent service and CLI",
   "license": "Apache-2.0",
   "homepage": "https://github.com/newrankcn/keiko#readme",
