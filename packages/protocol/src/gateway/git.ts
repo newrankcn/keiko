@@ -1,4 +1,4 @@
-import type { DirectoryAccessContext } from './index.js'
+import type { DirectoryAccessContext, GitStatus } from './index.js'
 
 /** Git 改动类别；未跟踪文件按 added 展示，冲突优先于其他类别。 */
 export type GitChangeKind = 'added' | 'modified' | 'deleted' | 'renamed' | 'copied' | 'conflicted'
@@ -119,4 +119,39 @@ export interface GenerateGitCommitMessageInput extends GitDirectoryInput {
 /** 经过格式校验的 Conventional Commit 提交信息；不会自动写入仓库。 */
 export interface GitCommitMessageResult {
   message: string
+}
+
+/**
+ * 多文件夹批量只读 Git 查询定位。
+ * paths 为 1~32 个宿主绝对目录；共享同一 Agent 与会话/草稿权限上下文。
+ */
+export interface BatchGitDirectoriesInput extends DirectoryAccessContext {
+  agentId: string
+  paths: readonly string[]
+}
+
+/** 批量改动查询中单个目录的结果；单个目录读取失败不影响其余目录返回。 */
+export interface GitChangesBatchItem {
+  path: string
+  changes: GitChanges | null
+  error: {
+    code: string
+    message: string
+  } | null
+}
+
+/** 多目录未提交改动摘要批量返回结果；条目顺序与请求去重后的路径顺序一致。 */
+export interface GitChangesBatchResult {
+  items: GitChangesBatchItem[]
+}
+
+/** 批量分支状态查询中单个目录的结果；目录不可访问或命令失败时 status 为 unavailable。 */
+export interface GitStatusBatchItem {
+  path: string
+  status: GitStatus
+}
+
+/** 多目录只读 Git 分支状态批量返回结果；条目顺序与请求去重后的路径顺序一致。 */
+export interface GitStatusBatchResult {
+  items: GitStatusBatchItem[]
 }

@@ -4,8 +4,9 @@ import { PromptModelMenu } from './PromptModelMenu.js'
 import { appStore } from '../../models/workspace/app-store.js'
 import { useStore } from 'zustand'
 import { EMPTY_PROMPT_DRAFT, promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
-import React, { useState, useRef, useEffect } from 'react'
+import React, { useState, useRef, useEffect, useMemo } from 'react'
 import type { CHAT_IMAGE_LIMITS } from '@keiko/protocol/domain'
+import type { GitStatus } from '@keiko/protocol/gateway'
 import type { DraftImage, ImageProgress } from '../../models/conversation/chat-images.js'
 import { createUuid } from '../../ui/uuid.js'
 import { gatewayClient } from '../../models/gateway/api.js'
@@ -24,7 +25,8 @@ import {
 } from 'lucide-react'
 import type { AgentSummary, Project } from '../../models/types.js'
 import type { AccessMode } from '@keiko/protocol/domain'
-import { useGitStatus } from './useGitStatus.js'
+import type { FileRootDescriptor } from '../file-manager/adapter.js'
+import { useGitStatuses } from './useGitStatus.js'
 import { useFileMentions } from './useFileMentions.js'
 import { FileMentionMenu } from './FileMentionMenu.js'
 import { useSlashCommands } from './useSlashCommands.js'
@@ -32,6 +34,7 @@ import { SlashCommandMenu } from './SlashCommandMenu.js'
 import { PromptAddMenu } from './PromptAddMenu.js'
 import { Attachment, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentGroup, AttachmentMedia, AttachmentTitle } from '../../ui/attachment.js'
 import type { AttachmentState } from '../../ui/attachment.js'
+import { Badge } from '../../ui/badge.js'
 import { ImagePreview } from '../../ui/ImagePreview.js'
 import { Textarea } from '../../ui/textarea.js'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../ui/tooltip.js'
@@ -99,6 +102,10 @@ interface PromptComposerProps {
   workDirectory: string | null
   /** 展示 Agent 默认目录 */
   workspace?: string
+  /** 当前项目或会话的全部文件夹（主目录 + 附加目录），用于多仓库分支概览。 */
+  workspaceRoots?: readonly FileRootDescriptor[]
+  /** 点击多仓分支概览中的某个文件夹时，打开并定位到右侧 Git 侧栏对应仓库。 */
+  onFocusGitRoot?: (rootPath: string) => void
   /** 外部 Git 写操作完成后递增，用于刷新分支显示。 */
   gitRefreshKey?: number
   isPickingDirectory?: boolean
@@ -106,6 +113,16 @@ interface PromptComposerProps {
   onPickDirectory: () => Promise<void>
   onSaveProject?: () => void
   onSubmit: (text: string, workDirectory: string | null, images?: readonly DraftImage[], onProgress?: ImageProgress, onSessionCreated?: (id: string) => void, thinkingLevel?: ThinkingLevel, references?: readonly ContentReference[]) => Promise<boolean>
+}
+
+/** 将只读 Git 状态格式化为底部状态栏展示文案。 */
+function formatGitStatusLabel(directory: string | null, status: GitStatus | null, ready: boolean): string {
+  if (!directory) return '无工作目录'
+  if (!ready) return '分支不可用'
+  if (!status) return '读取分支中…'
+  if (status.status === 'branch') return status.branch
+  if (status.status === 'detached') return `${status.commit}（分离 HEAD）`
+  return status.status === 'not_repository' ? '非 Git 仓库' : '分支不可用'
 }
 
 /** 提取路径最后一段目录名用于紧凑展示。 */
@@ -167,6 +184,8 @@ export function PromptComposer({
   worktreeControl,
   workDirectory,
   workspace,
+  workspaceRoots,
+  onFocusGitRoot,
   gitRefreshKey = 0,
   isPickingDirectory = false,
   onWorkDirectoryChange,
@@ -356,18 +375,37 @@ export function PromptComposer({
     fileMentions.sync(textarea.value, textarea.selectionStart, textarea.selectionEnd)
     slashCommands.sync(textarea.value, textarea.selectionStart, textarea.selectionEnd)
   }
-  const gitStatus = useGitStatus(currentAgent?.id, workingDirectoryPath, isGatewayHealthy, isRunning, directoryAccess, gitRefreshKey)
-  const gitBranchLabel = !workingDirectoryPath
-    ? '无工作目录'
-    : !isGatewayHealthy || !currentAgent
-      ? '分支不可用'
-      : !gitStatus
-        ? '读取分支中…'
-        : gitStatus.status === 'branch'
-          ? gitStatus.branch
-          : gitStatus.status === 'detached'
-            ? `${gitStatus.commit}（分离 HEAD）`
-            : gitStatus.status === 'not_repository' ? '非 Git 仓库' : '分支不可用'
+  const effectiveWorkspaceRoots = useMemo<readonly FileRootDescriptor[]>(() => {
+    if (workspaceRoots && workspaceRoots.length > 0) return workspaceRoots
+    if (!workingDirectoryPath) return []
+    return [{ path: workingDirectoryPath, label: formatDirectoryBasename(workingDirectoryPath) ?? workingDirectoryPath }]
+  }, [workspaceRoots, workingDirectoryPath])
+  const gitRootPaths = useMemo(() => effectiveWorkspaceRoots.map((root) => root.path), [effectiveWorkspaceRoots])
+  const gitRootPathsKey = JSON.stringify(gitRootPaths)
+  const gitStatuses = useGitStatuses(currentAgent?.id, gitRootPaths, isGatewayHealthy, isRunning, directoryAccess, gitRefreshKey)
+  const primaryGitPath = effectiveWorkspaceRoots[0]?.path ?? workingDirectoryPath
+  const gitStatus = primaryGitPath && gitStatuses ? (gitStatuses[primaryGitPath] ?? null) : null
+  const gitBranchLabel = formatGitStatusLabel(primaryGitPath, gitStatus, isGatewayHealthy && Boolean(currentAgent))
+  const hasMultipleWorkspaceRoots = effectiveWorkspaceRoots.length > 1
+  const [branchMenuOpen, setBranchMenuOpen] = useState(false)
+  const branchMenuRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => { setBranchMenuOpen(false) }, [draftKey, gitRootPathsKey])
+  useEffect(() => {
+    if (!branchMenuOpen) return
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!branchMenuRef.current?.contains(event.target as Node)) setBranchMenuOpen(false)
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setBranchMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [branchMenuOpen])
 
   const selectedProject = workDirectory ? projects.find((item) => item.directory === workDirectory) : undefined
   const currentDirectoryLabel = selectedProject?.name ?? formatDirectoryBasename(workDirectory) ??
@@ -673,15 +711,83 @@ export function PromptComposer({
               </button>
             )}
 
-            {/* 当前工作目录的只读 Git 分支状态 */}
-            <div
-              className="inline-flex h-7 min-w-0 max-w-[200px] items-center gap-1.5 px-1 text-muted-foreground"
-              title={gitBranchLabel}
-              aria-label={`Git 分支：${gitBranchLabel}`}
-            >
-              <GitBranch className="h-4 w-4 shrink-0" />
-              <span className="truncate">{gitBranchLabel}</span>
-            </div>
+            {/* 当前工作目录（或多文件夹项目）的只读 Git 分支状态 */}
+            {hasMultipleWorkspaceRoots ? (
+              <div ref={branchMenuRef} className="relative min-w-0">
+                <button
+                  type="button"
+                  aria-expanded={branchMenuOpen}
+                  aria-haspopup="menu"
+                  title={`${gitBranchLabel}（共 ${effectiveWorkspaceRoots.length} 个项目文件夹，点击查看全部分支）`}
+                  aria-label={`Git 分支：${gitBranchLabel}，共 ${effectiveWorkspaceRoots.length} 个项目文件夹`}
+                  onClick={() => setBranchMenuOpen((open) => !open)}
+                  className="inline-flex h-7 max-w-[240px] min-w-0 items-center gap-1.5 rounded-lg px-2 text-muted-foreground transition-colors hover:bg-secondary/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                >
+                  <GitBranch className="h-4 w-4 shrink-0" />
+                  <span className="truncate">{gitBranchLabel}</span>
+                  <Badge variant="default" className="shrink-0 px-1.5 py-0 font-mono text-[10px] tabular-nums">
+                    +{effectiveWorkspaceRoots.length - 1}
+                  </Badge>
+                  <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${branchMenuOpen ? 'rotate-180' : ''}`} />
+                </button>
+                {branchMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="项目文件夹 Git 分支列表"
+                    className="absolute bottom-9 left-0 z-30 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-[var(--shadow-keiko-lg)]"
+                  >
+                    <div className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] text-muted-foreground">
+                      <span className="font-medium text-foreground">项目文件夹分支</span>
+                      {onFocusGitRoot && <span>点击查看变更</span>}
+                    </div>
+                    <div className="max-h-64 space-y-0.5 overflow-y-auto">
+                      {effectiveWorkspaceRoots.map((root) => {
+                        const status = gitStatuses?.[root.path] ?? null
+                        const statusText = formatGitStatusLabel(root.path, status, isGatewayHealthy && Boolean(currentAgent))
+                        const isRepo = status?.status === 'branch' || status?.status === 'detached'
+                        const label = root.qualifier ?? root.label
+                        return (
+                          <button
+                            key={root.path}
+                            type="button"
+                            role="menuitem"
+                            title={`${root.path} · ${statusText}`}
+                            onClick={() => {
+                              setBranchMenuOpen(false)
+                              onFocusGitRoot?.(root.path)
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent/70 focus-visible:bg-accent/70 focus-visible:outline-none"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  aria-hidden="true"
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${isRepo ? 'bg-primary' : 'bg-muted-foreground/50'}`}
+                                />
+                                <span className="truncate text-[12px] font-medium text-foreground">{label}</span>
+                                {root.badge && (
+                                  <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px]">{root.badge}</Badge>
+                                )}
+                              </div>
+                              <div className="truncate pl-3 font-mono text-[11px] text-muted-foreground">{statusText}</div>
+                            </div>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div
+                className="inline-flex h-7 min-w-0 max-w-[200px] items-center gap-1.5 px-1 text-muted-foreground"
+                title={gitBranchLabel}
+                aria-label={`Git 分支：${gitBranchLabel}`}
+              >
+                <GitBranch className="h-4 w-4 shrink-0" />
+                <span className="truncate">{gitBranchLabel}</span>
+              </div>
+            )}
           </div>
 
           {/* 右侧：首 token 平均与平均速度指标位 */}

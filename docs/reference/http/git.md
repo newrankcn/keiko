@@ -11,6 +11,7 @@
 | 方法 | 路径 | 输入 | data / 成功状态 |
 | --- | --- | --- | --- |
 | GET | `/v1/system/git-changes` | query：目录定位字段 | `GitChanges` / 200 |
+| POST | `/v1/system/git-changes/batch` | body：批量目录定位字段（`paths` 1～32 项） | `GitChangesBatchResult` / 200 |
 | GET | `/v1/system/git-diff` | query：目录定位字段 + `file` | `GitFileDiff` / 200 |
 | POST | `/v1/system/git-commit` | 目录定位字段 + `message`、`includeUnstaged` | `GitCommitResult` / 200 |
 | POST | `/v1/system/git-push` | 目录定位字段 + `remote` | `GitPushResult` / 200 |
@@ -48,6 +49,8 @@
 `GitChangeFile` 包含 `path`、`previousPath`（重命名或复制的原路径）、`kind`（added / modified / deleted / renamed / copied / conflicted）、`additions`、`deletions`、`staged`、`unstaged`、`untracked`。二进制文件、超过 1 MiB 的新文件或无法读取的文件行数为 null，不以 0 代替未知。
 
 查询只读：不修改暂存区，使用 `GIT_OPTIONAL_LOCKS=0`，不执行外部 diff 驱动或 textconv，单次 Git 命令限时 10 秒，输出上限 8 MiB。改动过多导致状态输出超限时返回 `503 GIT_UNAVAILABLE`。
+
+多文件夹项目可调用 `POST /v1/system/git-changes/batch`，请求体使用 `agentId`、`paths`（1～32 个非空宿主绝对目录，服务端按请求顺序去重）及可选 `sessionId` / `permissionMode`。服务端以受控并发（上限 4）分别查询各目录，返回 `{ items: Array<{ path, changes, error }> }`；单个目录解析或读取失败时写入该条目的 `error: { code, message }`（`changes: null`），不中断其余目录返回。写操作（提交、推送与生成提交信息）仍通过单目录接口逐仓库执行。
 
 ## 单文件差异
 

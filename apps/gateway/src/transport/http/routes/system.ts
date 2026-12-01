@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { AccessMode, AgentCatalog, AgentConfig, SessionStore } from '@keiko/protocol'
 import { normalizeAgentId } from '@keiko/protocol'
 import type { WorkspaceService } from '@keiko/workspace'
-import type { ApplyKeikoUpdateInput, UpdateSystemSettingsInput } from '@keiko/protocol/gateway'
+import type { ApplyKeikoUpdateInput, GitStatusBatchItem, GitStatusBatchResult, UpdateSystemSettingsInput } from '@keiko/protocol/gateway'
 import { compareKeikoVersions } from '@keiko/protocol/gateway'
 import type { SystemSettingsService } from '../../../infrastructure/system-settings-service.js'
 import type { WebUpdateService } from '../../../infrastructure/web-update-service.js'
@@ -165,5 +165,55 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
     const directory = dependencies.workspaceService.resolveWorkingDirectory(query.path, mode)
     reply.header('Cache-Control', 'no-store')
     return readGitStatus(directory)
+  })
+
+  /** 批量查询多个目录的只读 Git 分支状态；受控并发执行，单目录不可访问时返回 unavailable。 */
+  app.post('/v1/system/git-status/batch', async (request: FastifyRequest, reply): Promise<GitStatusBatchResult> => {
+    const raw = request.body
+    const allowed = ['agentId', 'paths', 'sessionId', 'permissionMode']
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some((key) => !allowed.includes(key))) {
+      throw Object.assign(new Error('请求包含不支持的字段。'), { code: 'INVALID_ARGUMENTS' })
+    }
+    const body = raw as { agentId?: unknown; paths?: unknown; sessionId?: unknown; permissionMode?: unknown }
+    if (typeof body.agentId !== 'string' || !body.agentId.trim()) {
+      throw Object.assign(new Error('agentId must be a non-empty string'), { code: 'INVALID_ARGUMENTS' })
+    }
+    if (!Array.isArray(body.paths) || body.paths.length === 0 || body.paths.length > 32) {
+      throw Object.assign(new Error('paths must contain 1 to 32 directory paths'), { code: 'INVALID_ARGUMENTS' })
+    }
+    const uniquePaths: string[] = []
+    const seen = new Set<string>()
+    for (const item of body.paths) {
+      if (typeof item !== 'string' || !item.trim() || item.length > 8192 || item.includes('\0')) {
+        throw Object.assign(new Error('paths entries must be non-empty directory strings'), { code: 'INVALID_ARGUMENTS' })
+      }
+      if (!seen.has(item)) {
+        seen.add(item)
+        uniquePaths.push(item)
+      }
+    }
+    const agentId = normalizeAgentId(body.agentId)
+    const agent = dependencies.agents?.get(agentId) ??
+      (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
+    if (!agent) {
+      throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
+    }
+    const mode = await resolveDirectoryAccessMode(agent, dependencies.store, body)
+    reply.header('Cache-Control', 'no-store')
+
+    const items = new Array<GitStatusBatchItem>(uniquePaths.length)
+    let next = 0
+    await Promise.all(Array.from({ length: Math.min(4, uniquePaths.length) }, async () => {
+      for (let index = next++; index < uniquePaths.length; index = next++) {
+        const path = uniquePaths[index]!
+        try {
+          const directory = dependencies.workspaceService.resolveWorkingDirectory(path, mode)
+          items[index] = { path, status: await readGitStatus(directory) }
+        } catch {
+          items[index] = { path, status: { status: 'unavailable' } }
+        }
+      }
+    }))
+    return { items }
   })
 }

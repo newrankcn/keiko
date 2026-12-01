@@ -72,6 +72,7 @@ import {
   closeRightSidebarTab,
   createInitialRightSidebarState,
   getActiveBuiltinPage,
+  getBuiltinTabId,
   getDiffTabId,
   getFileTabId,
   getSidebarPathFileName,
@@ -118,6 +119,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   rightSidebarRef.current = rightSidebar
   const [plansSessionId, setPlansSessionId] = useState<string | null>(null)
   const [gitRefreshKey, setGitRefreshKey] = useState(0)
+  const [focusedGitRoot, setFocusedGitRoot] = useState<{ path: string; nonce: number } | null>(null)
   const [fileTreeRefreshKey, setFileTreeRefreshKey] = useState(0)
   const [lastFocusedFilePath, setLastFocusedFilePath] = useState<string | null>(null)
   const [draggingLeftWidth, setDraggingLeftWidth] = useState<number | null>(null)
@@ -205,6 +207,16 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   }, [])
   const handleToggleBuiltinTab = useCallback((pageId: BuiltinSidebarPageId) => {
     setRightSidebar((current) => toggleBuiltinShortcutTab(current, pageId))
+  }, [])
+  const handleFocusGitRoot = useCallback((rootPath: string) => {
+    setRightSidebar((current) =>
+      openOrFocusTab(current, {
+        id: getBuiltinTabId('git'),
+        kind: 'builtin',
+        pageId: 'git',
+      }),
+    )
+    setFocusedGitRoot((current) => ({ path: rootPath, nonce: (current?.nonce ?? 0) + 1 }))
   }, [])
   const handleToggleRightSidebar = useCallback(() => {
     setRightSidebar(toggleRightSidebarOpen)
@@ -1034,6 +1046,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
         }} />
     )}
     workspace={effectiveAgent?.workspace}
+    workspaceRoots={fileManagerRoots}
+    onFocusGitRoot={gitAvailable ? handleFocusGitRoot : undefined}
     gitRefreshKey={gitRefreshKey}
     isPickingDirectory={isPickingRunDirectory}
     onWorkDirectoryChange={(path, projectId) => {
@@ -1089,11 +1103,13 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
           </aside>
         )
       }
-      // 上下文变化时按 key 重建侧栏，避免沿用旧目录的改动、差异或提交信息。
+      // 上下文变化时按 key 重建侧栏，避免沿用旧会话的改动、差异或提交信息；项目文件夹增删由内部增量同步。
       return <InternalRegion slot="sidebar.right.tab" id="git" fallback={GitChangesPanel}
-        key={JSON.stringify([effectiveAgent.id, gitDirectory, gitAccess])} props={{
-          agentId: effectiveAgent.id, directory: gitDirectory, access: gitAccess, modelId: effectiveModelId ?? undefined,
-          isRunning: isRunActive || hasQueuedInputs, onChanged: () => setGitRefreshKey((value) => value + 1),
+        key={JSON.stringify([effectiveAgent.id, gitAccess])} props={{
+          agentId: effectiveAgent.id, directory: gitDirectory, roots: fileManagerRoots, access: gitAccess,
+          modelId: effectiveModelId ?? undefined, isRunning: isRunActive || hasQueuedInputs,
+          refreshKey: gitRefreshKey, focusedRootPath: focusedGitRoot?.path ?? null, focusedRootNonce: focusedGitRoot?.nonce ?? 0,
+          onChanged: () => setGitRefreshKey((value) => value + 1),
         }} />
     }
     if (tab.kind === 'file') {
@@ -1140,7 +1156,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   }
   const right = <InternalRegion slot="sidebar.right" fallback={RightSidebar} props={{
     wide: isWide, open: rightSidebar.open, tabs: rightSidebar.tabs, activeTabId: rightSidebar.activeTabId,
-    fileManagerAvailable, gitAvailable, gitDirectory, sessionId: currentSession?.id ?? null, agentId: effectiveAgent?.id ?? null,
+    fileManagerAvailable, gitAvailable, gitDirectory, gitRootCount: fileManagerRoots.length, sessionId: currentSession?.id ?? null, agentId: effectiveAgent?.id ?? null,
     width: visibleFilePanelWidth, onSelectTab: handleSelectRightTab, onCloseTab: handleCloseRightTab,
     onNewTab: handleNewRightTab, onSelectPage: handleSelectRightPage, onSyncExtensions: handleSyncRightExtensions,
     onCloseSidebar: handleCloseRightSidebar, renderTabContent: renderRightTabContent,

@@ -29,6 +29,7 @@ export interface RightSidebarTabBarProps {
   tabs: readonly RightSidebarTab[]
   activeTabId: string | null
   gitDirectory: string | null
+  gitRootCount?: number
   onSelectTab: (tabId: string) => void
   onCloseTab: (tabId: string) => void
   onNewTab: () => void
@@ -40,6 +41,7 @@ export function RightSidebarTabBar({
   tabs,
   activeTabId,
   gitDirectory,
+  gitRootCount = 0,
   onSelectTab,
   onCloseTab,
   onNewTab,
@@ -75,7 +77,7 @@ export function RightSidebarTabBar({
           {tabs.map((tab, index) => {
             const isActive = tab.id === activeTabId
             const closable = !(tabs.length === 1 && tab.kind === 'new-tab')
-            const { label, tooltip } = resolveTabLabels(tab, gitDirectory)
+            const { label, tooltip } = resolveTabLabels(tab, gitDirectory, gitRootCount)
 
             return (
               <div
@@ -193,14 +195,16 @@ function TabIcon({ tab }: { tab: RightSidebarTab }) {
 function resolveTabLabels(
   tab: RightSidebarTab,
   gitDirectory: string | null,
+  gitRootCount: number,
 ): { label: string; tooltip: string } {
   switch (tab.kind) {
     case 'new-tab':
       return { label: '新建标签页', tooltip: '新建标签页 · 选择功能页面' }
     case 'builtin': {
       const meta = BUILTIN_META[tab.pageId]
-      if (tab.pageId === 'git' && gitDirectory) {
-        return { label: meta.title, tooltip: `${meta.tooltip} · ${gitDirectory}` }
+      if (tab.pageId === 'git') {
+        if (gitRootCount > 1) return { label: meta.title, tooltip: `${meta.tooltip} · ${gitRootCount} 个文件夹` }
+        if (gitDirectory) return { label: meta.title, tooltip: `${meta.tooltip} · ${gitDirectory}` }
       }
       return { label: meta.title, tooltip: meta.tooltip }
     }

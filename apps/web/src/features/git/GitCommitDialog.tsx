@@ -3,6 +3,7 @@ import type { GitChanges, GitDirectoryInput } from '@keiko/protocol/gateway'
 import { AlertCircle, CloudUpload, GitBranch, GitCommitHorizontal, Loader2, Sparkles, type LucideIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { gatewayClient } from '../../models/gateway/api.js'
+import { Badge } from '../../ui/badge.js'
 import { Button } from '../../ui/button.js'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../ui/dialog.js'
 import { IconButton } from '../../ui/icon-button.js'
@@ -14,9 +15,11 @@ type GitAction = 'commit' | 'commit-push' | 'push'
  * 提交与推送弹窗；改动摘要由文件变更侧栏传入，成功后由侧栏重新读取。
  * 留空提交信息时先用当前会话模型生成；提交或推送进行中不能关闭，单独生成可随关闭取消。
  */
-export function GitCommitDialog({ location, changes, modelId, isRunning, onClose, onChanged }: {
+export function GitCommitDialog({ location, changes, repositoryLabel, modelId, isRunning, onClose, onChanged }: {
   location: GitDirectoryInput
   changes: GitChanges
+  /** 多文件夹场景下的目标仓库展示名，用于在标题与提示中区分不同仓库。 */
+  repositoryLabel?: string
   /** 草稿使用的模型；已有会话由服务端读取会话模型。 */
   modelId?: string
   /** 当前会话仍有任务或排队输入时禁止写操作。 */
@@ -96,11 +99,12 @@ export function GitCommitDialog({ location, changes, modelId, isRunning, onClose
       if (!text) return
       const result = await gatewayClient.createGitCommit({ ...location, message: text, includeUnstaged })
       committed = result.shortHash
+      const prefix = repositoryLabel ? `${repositoryLabel} ` : ''
       if (pushAfter) {
         const pushed = await gatewayClient.pushGitBranch({ ...location, remote: pushRemote })
-        toast.success(`已提交 ${result.shortHash} 并推送到 ${pushed.upstream}`)
+        toast.success(`${prefix}已提交 ${result.shortHash} 并推送到 ${pushed.upstream}`)
       } else {
-        toast.success(`已提交 ${result.shortHash}`)
+        toast.success(`${prefix}已提交 ${result.shortHash}`)
       }
       finished = true
     } catch (cause) {
@@ -126,7 +130,8 @@ export function GitCommitDialog({ location, changes, modelId, isRunning, onClose
     let finished = false
     try {
       const result = await gatewayClient.pushGitBranch({ ...location, remote: pushRemote })
-      toast.success(`已推送到 ${result.upstream}`)
+      const prefix = repositoryLabel ? `${repositoryLabel} ` : ''
+      toast.success(`${prefix}已推送到 ${result.upstream}`)
       finished = true
     } catch (cause) {
       report(errorMessage(cause, '推送失败'))
@@ -151,7 +156,13 @@ export function GitCommitDialog({ location, changes, modelId, isRunning, onClose
     <DialogContent className="flex max-h-[calc(100vh-3rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
       <DialogHeader className="flex-row items-center gap-2 space-y-0 border-b border-border py-3 pl-5 pr-12">
         <GitBranch aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />
-        <DialogTitle className="min-w-0 flex-1 truncate text-[15px]">{changes.branch ?? 'HEAD'}</DialogTitle>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            {repositoryLabel && <Badge variant="default" className="shrink-0 rounded-md px-1.5 py-0 text-[11px]">{repositoryLabel}</Badge>}
+            <DialogTitle className="min-w-0 flex-1 truncate text-[15px]">{changes.branch ?? 'HEAD'}</DialogTitle>
+          </div>
+          {repositoryLabel && <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={location.path}>{location.path}</p>}
+        </div>
       </DialogHeader>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">

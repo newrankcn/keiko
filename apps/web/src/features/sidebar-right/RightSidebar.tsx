@@ -25,6 +25,7 @@ export interface RightSidebarProps {
   fileManagerAvailable: boolean
   gitAvailable: boolean
   gitDirectory: string | null
+  gitRootCount?: number
   sessionId: string | null
   agentId: string | null
   width: number
@@ -47,6 +48,7 @@ export function RightSidebar({
   fileManagerAvailable,
   gitAvailable,
   gitDirectory,
+  gitRootCount,
   sessionId,
   agentId,
   width,
@@ -99,6 +101,7 @@ export function RightSidebar({
         tabs={tabs}
         activeTabId={resolvedActiveId}
         gitDirectory={gitDirectory}
+        gitRootCount={gitRootCount}
         onSelectTab={onSelectTab}
         onCloseTab={onCloseTab}
         onNewTab={onNewTab}
