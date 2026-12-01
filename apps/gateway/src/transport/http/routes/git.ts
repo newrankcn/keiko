@@ -1,12 +1,15 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type { AccessMode, AgentCatalog, AgentConfig, SessionStore } from '@keiko/protocol'
 import { normalizeAgentId } from '@keiko/protocol'
-import type { GitChanges, GitCommitMessageResult, GitCommitResult, GitFileDiff, GitPushResult } from '@keiko/protocol/gateway'
+import type { GitChanges, GitChangesBatchItem, GitChangesBatchResult, GitCommitMessageResult, GitCommitResult, GitFileDiff, GitPushResult } from '@keiko/protocol/gateway'
 import type { WorkspaceService } from '@keiko/workspace'
 import type { GitCommitService } from '../../../infrastructure/git-commit-service.js'
 import { resolveDirectoryAccessMode } from '../directory-access.js'
 
 const LOCATION_FIELDS = ['agentId', 'path', 'sessionId', 'permissionMode']
+const BATCH_LOCATION_FIELDS = ['agentId', 'paths', 'sessionId', 'permissionMode']
+const MAX_BATCH_DIRECTORIES = 32
+const BATCH_CONCURRENCY = 4
 
 /**
  * 注册用户显式发起的 Git 改动查询、提交、推送与提交信息生成接口。
@@ -39,6 +42,39 @@ export function registerGitRoutes(app: FastifyInstance, dependencies: {
     reply.header('Cache-Control', 'no-store')
     const { directory } = await target(fields(request.query, LOCATION_FIELDS))
     return gitCommits.changes(directory)
+  })
+
+  /** 批量读取多个已授权目录的只读改动摘要；受控并发执行，单目录失败不影响其他目录返回。 */
+  app.post('/v1/system/git-changes/batch', async (request, reply): Promise<GitChangesBatchResult> => {
+    reply.header('Cache-Control', 'no-store')
+    const body = fields(request.body, BATCH_LOCATION_FIELDS)
+    if (typeof body.agentId !== 'string' || !body.agentId.trim()) {
+      throw invalid('agentId 必须为非空字符串。')
+    }
+    const paths = parseBatchPaths(body.paths)
+    const agentId = normalizeAgentId(body.agentId)
+    const agent = dependencies.agents?.get(agentId) ??
+      (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
+    if (!agent) throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
+    const mode = await resolveDirectoryAccessMode(agent, store, body)
+
+    const items = await mapWithConcurrency(paths, BATCH_CONCURRENCY, async (path): Promise<GitChangesBatchItem> => {
+      try {
+        const directory = workspaceService.resolveWorkingDirectory(path, mode)
+        return { path, changes: await gitCommits.changes(directory), error: null }
+      } catch (cause) {
+        const error = cause as { code?: unknown; message?: unknown } | null
+        return {
+          path,
+          changes: null,
+          error: {
+            code: typeof error?.code === 'string' && error.code ? error.code : 'GIT_UNAVAILABLE',
+            message: typeof error?.message === 'string' && error.message ? error.message : '无法读取 Git 改动。',
+          },
+        }
+      }
+    })
+    return { items }
   })
 
   app.get('/v1/system/git-diff', async (request, reply): Promise<GitFileDiff> => {
@@ -113,6 +149,39 @@ function fields(value: unknown, allowed: readonly string[]): Record<string, unkn
     throw invalid('请求包含不支持的字段。')
   }
   return value as Record<string, unknown>
+}
+
+function parseBatchPaths(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_BATCH_DIRECTORIES) {
+    throw invalid(`paths 必须为包含 1 到 ${MAX_BATCH_DIRECTORIES} 个宿主绝对目录的数组。`)
+  }
+  const unique: string[] = []
+  const seen = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string' || !item.trim() || item.length > 8192 || item.includes('\0')) {
+      throw invalid('paths 中每项必须为非空宿主绝对目录。')
+    }
+    if (!seen.has(item)) {
+      seen.add(item)
+      unique.push(item)
+    }
+  }
+  return unique
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (let index = next++; index < items.length; index = next++) {
+      results[index] = await worker(items[index]!)
+    }
+  }))
+  return results
 }
 
 function invalid(message: string): Error & { code: string } {

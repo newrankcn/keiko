@@ -11,6 +11,7 @@ import { SessionDialogs } from '../../features/conversation/SessionDialogs.js'
 import { CreateSessionDialog } from '../../features/conversation/CreateSessionDialog.js'
 import { SystemDirectoryPicker } from '../../features/directory-picker/SystemDirectoryPicker.js'
 import { SessionPlansDialog } from '../../features/plan/SessionPlansDialog.js'
+import { GitBatchCommitDialog } from '../../features/git/GitBatchCommitDialog.js'
 import { GitCommitDialog } from '../../features/git/GitCommitDialog.js'
 import { GitChangesPanel } from '../../features/git/GitChangesPanel.js'
 import { ContextInspector } from '../../features/context-inspector/ContextInspector.js'
@@ -30,7 +31,8 @@ export async function registerWorkbenchBuiltins(host: ClientCordisHost): Promise
     host.useBuiltin('keiko.git', (slots) => {
       const releaseTab = slots.registerInternal('sidebar.right.tab', 'git', GitChangesPanel)
       const releaseDialog = slots.registerInternal('overlay', 'git-commit', GitCommitDialog)
-      return () => { releaseDialog(); releaseTab() }
+      const releaseBatchDialog = slots.registerInternal('overlay', 'git-batch-commit', GitBatchCommitDialog)
+      return () => { releaseBatchDialog(); releaseDialog(); releaseTab() }
     }),
     host.useBuiltin('keiko.context-inspector', (slots) => slots.registerInternal('sidebar.right.tab', 'context', ContextInspector)),
     host.useBuiltin('keiko.execution-trace', (slots) => slots.registerInternal('sidebar.right.tab', 'trace', ExecutionTracePanel)),
