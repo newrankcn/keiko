@@ -193,7 +193,7 @@ Gateway 安装、启动和重启会在变更服务或切换原生版本前校验
 | 通过渠道配置页或 API 保存企业微信设置、路由和 Secret | 否 | 在线替换访问策略与路由，重建受影响账号连接；已有 Run 和已接收消息保留原路由，实际认证结果另读账号状态。 |
 | 扩展启停、配置保存、重启与卸载 | 否，显式操作 | 安装登记产物。Client 保存后同步，Host 变更在重启扩展后生效。重启扩展核对进程归属和 Run 工具引用，排空在途调用后重建共享宿主。 |
 | 手工修改企业微信凭据 | 是，或通过管理 API 应用 | 不自动重建现有连接；修复缺失或不可读凭据后可重新保存渠道配置，替换已连接账号的 Secret 应通过凭据 API 保存或重启。 |
-| 通过系统设置页或 API 修改更新通道 | 否 | 即时保存到独立的 `config/update.json`；后续版本检查和同数据根的 CLI 更新读取最新值。 |
+| 通过系统设置页或 API 修改更新通道或更新源 | 否 | 即时保存到独立的 `config/update.json`（桌面为 `config/desktop-update.json`）；后续版本检查和同数据根的 CLI 更新读取最新值。 |
 | 顶层 `timeZone` | 是，统一生效 | Agent 时间上下文和渠道时间展示启动读取；新整理任务的日记时区读取当前配置。 |
 | 操作系统或服务启动环境变量 | 是 | 先刷新启动源环境，再重启 Gateway；命令工具继承 Gateway 已获得的环境。 |
 
@@ -386,24 +386,25 @@ Web 客户端显式使用 `clientId: 'web'`，HTTP/SSE 请求携带 `X-Keiko-Cli
 | 桌面应用 | 从固定父目录 `keiko-desktop.json` 识别应用；product=desktop，以 appVersion 比较并展示“当前版本”，仅在通道版本不同时展示“通道最新版本”；随附服务版本保留作内部核验。查询声明的桌面源/目标，由独立协调器替换完整应用，不单独更新随附服务 |
 | 历史 SEA | `sourceType: legacy-oss`，按当前平台/架构读取新版服务渠道和清单，返回 `manual_update`、真实通道版本及手动换装说明；不返回可执行候选，页面不自动转换安装格式 |
 
-新服务源采用 `KEIKO_REGISTRY` → 可确认安装记录的实际来源 → `https://github.com/newrankcn/keiko/releases/`；CLI 额外以显式 `--registry` 优先。只接受无凭据 HTTPS 下载根，支持 GitHub Releases（自动将逻辑对象路径映射至 `download/channels/channel-<target>-<channel>.json`、`download/v<version>/manifest-<target>.json` 与 `download/v<version>/<filename>`）以及任意同构静态 HTTPS 目录镜像，不读取旧 `/registry/` 记录来转换来源。历史 SEA 的页面检查采用 `KEIKO_REGISTRY` → 同一默认下载根，只继承原通道，不请求旧 `registry/keiko`；历史 SEA CLI 更新不再内置默认旧源，需显式传入 `--registry` 或设置 `KEIKO_REGISTRY`。新版安装器、完整服务/桌面包更新及历史 SEA 的页面检查默认匿名下载，不读取用户 `.npmrc`、`NPM_CONFIG_USERCONFIG`（含小写变量）、`NPM_TOKEN` 或 `NODE_AUTH_TOKEN`；受限源仅支持显式 `KEIKO_REGISTRY_AUTH`，值为完整的 `Bearer <token>` 或 `Basic <base64>`，仅在实际请求仍位于所选下载根内时发送（重定向至外域 CDN 时不转发）。独立更新上下文只转交该凭据及代理/CA 配置，不转交 npm 配置或 Gateway Token，执行器读取后删除。脚本修改随重新导出的入口生效，页面检查修正须运行包含修改的 Gateway 并刷新 Web，已安装的旧二进制不会随源码修改生效；凭据不写入安装记录。历史 SEA CLI 的旧归档认证兼容行为和构建/npm 发布配置保持原规则。
+新服务源采用 `KEIKO_REGISTRY` → `KEIKO_SOURCE` → `config/update.json` 显式保存的官方预置源 `source` → 可确认安装记录的实际来源 → 默认 `github`（`https://github.com/newrankcn/keiko/releases/`）；CLI 额外以显式 `--source` 或 `--registry` 优先（两者互斥）。官方内置两个预置发行源：`github`（`https://github.com/newrankcn/keiko/releases/`，自动将逻辑对象路径映射至 `download/channels/channel-<target>-<channel>.json`、`download/v<version>/manifest-<target>.json` 与 `download/v<version>/<filename>`）和 `newrankcn`（`https://open-obj.newrank.cn/keiko/releases/`，标准 OSS 嵌套目录布局，国内网络环境推荐）；`--registry` / `KEIKO_REGISTRY` 同时接受上述预设名与任意无凭据静态 HTTPS 目录镜像，不读取旧 `/registry/` 记录来转换来源。历史 SEA 的页面检查采用 `KEIKO_REGISTRY` → `KEIKO_SOURCE` → `config/update.json` 的 `source` → 默认 `github`，只继承原通道，不请求旧 `registry/keiko`；历史 SEA CLI 更新不再内置默认旧源，需显式传入 `--registry` 或设置 `KEIKO_REGISTRY`。新版安装器、完整服务/桌面包更新及历史 SEA 的页面检查默认匿名下载，不读取用户 `.npmrc`、`NPM_CONFIG_USERCONFIG`（含小写变量）、`NPM_TOKEN` 或 `NODE_AUTH_TOKEN`；受限源仅支持显式 `KEIKO_REGISTRY_AUTH`，值为完整的 `Bearer <token>` 或 `Basic <base64>`，仅在实际请求仍位于所选下载根内时发送（重定向至外域 CDN 时不转发）。独立更新上下文只转交该凭据及代理/CA 配置，不转交 npm 配置或 Gateway Token，执行器读取后删除。脚本修改随重新导出的入口生效，页面检查修正须运行包含修改的 Gateway 并刷新 Web，已安装的旧二进制不会随源码修改生效；凭据不写入安装记录。历史 SEA CLI 的旧归档认证兼容行为和构建/npm 发布配置保持原规则。
 
 服务和桌面共用 `<下载根>/<target>/<版本>/`，本地对应 `release/<target>/<版本>/`；统一清单与渠道为 `schemaVersion: 2`。同一平台只读取 `<target>/channels/<channel>.json`，其中 service / desktop 节点分别指向对应版本的 manifest.json 及整个文件摘要，允许指向不同版本。版本清单按 service / desktop 分别保存原格式 1 的产品条目，客户端只执行对应条目的完整包。导出会保留另一产品及其他平台；同版本合并使统一清单摘要变化时，同步刷新本平台所有相关本地渠道节点，已固定候选会拒绝变化并要求重新检查。
 
-默认下载根、KEIKO_REGISTRY、桌面 source / channel 和偏好文件位置不变，不新增 keiko.json 字段。此规则随重新构建并安装的业务客户端、完整包及重新导出的安装器生效；运行中的 Gateway 需更新程序并重启、Web 需刷新，旧客户端和现有生成产物不会因源码修改而自动迁移。旧入口应在仍有旧客户端使用时保留；不能只移动完整包目录来适配新格式。
+默认下载根为 `github`（`https://github.com/newrankcn/keiko/releases/`），另内置国内镜像 `newrankcn`（`https://open-obj.newrank.cn/keiko/releases/`），不新增 `keiko.json` 字段。此规则随重新构建并安装的业务客户端、完整包及重新导出的安装器生效；运行中的 Gateway 需更新程序并重启、Web 需刷新，旧客户端和现有生成产物不会因源码修改而自动迁移。旧入口应在仍有旧客户端使用时保留；不能只移动完整包目录来适配新格式。
 
-服务独立偏好位于 `<dataRoot>/config/update.json`，桌面则使用 `<dataRoot>/config/desktop-update.json`，不混用服务渠道。桌面源及默认渠道来自发行声明，服务 KEIKO_REGISTRY 不覆盖它。服务偏好示例：
+服务独立偏好位于 `<dataRoot>/config/update.json`，桌面则使用 `<dataRoot>/config/desktop-update.json`，不混用服务渠道。桌面源优先使用 `config/desktop-update.json` 中显式保存的官方预置 `source`（`github` 或 `newrankcn`），省略时回退至发行声明的默认源；服务环境变量 `KEIKO_REGISTRY` / `KEIKO_SOURCE` 仍不覆盖桌面。服务偏好示例：
 
 ```json
 {
   "version": 1,
   "channel": "beta",
-  "registry": "https://github.com/newrankcn/keiko/releases/",
+  "source": "newrankcn",
+  "registry": "https://open-obj.newrank.cn/keiko/releases/",
   "sourceType": "oss-distribution"
 }
 ```
 
-通道为保存偏好 → 安装记录 → stable；CLI 显式 `--channel` 优先。页面只新选 stable、beta、alpha，可显示已有其他通道。`sourceType` 为可选来源标记，旧无标记偏好继续可读，保存地址不覆盖当前源。读取不创建文件；损坏或权限错误明确失败，保存使用真实路径、`0600` 临时文件与 `update.json.lock/` 排他原子替换。通道即时生效，环境源变化须重启。不新增 `keiko.json` 字段或数据库迁移。
+通道为保存偏好 → 安装记录 → stable；CLI 显式 `--channel` 优先。页面只新选 `stable`、`beta`、`alpha` 通道，以及 `github` / `newrankcn` 两个受控官方更新源（普通 npm / 源码模式禁止切换 OSS 更新源），可显示已有其他自定义通道或自定义镜像地址。`source` 与 `sourceType` 均为可选字段：旧版无 `source` 字段的偏好文件继续可读且不会以旧 `registry` 快照覆盖当前源。读取不创建文件；损坏或权限错误明确失败，保存使用真实路径、`0600` 临时文件与 `update.json.lock/` 排他原子替换。通过页面保存的通道与预置源即时生效，环境变量源变化须重启。不新增 `keiko.json` 字段或数据库迁移。
 
 只读检查整体限时 15 秒，不下载完整包、不打开业务库。新服务成功结果包含 `candidate`：来源、通道、清单路径与 SHA-256、完整版本清单、目标包大小/摘要以及运行环境和依赖身份。版本比较只表示该目标的可安装服务版本；不以构建时间代替实际发布时间。普通 npm 返回 `manual_update`，不把本地版本冒充已查询到的最新 npm 版本。
 

@@ -5,7 +5,9 @@ set -f
 umask 077
 export LC_ALL=C
 unset TAR_OPTIONS NODE_OPTIONS NODE_PATH NODE_REPL_EXTERNAL_MODULE
-keiko_registry=${KEIKO_REGISTRY:-https://github.com/newrankcn/keiko/releases/}
+keiko_source=
+keiko_registry_arg=
+keiko_registry=
 keiko_channel=stable
 keiko_version=
 keiko_install_dir=
@@ -28,21 +30,23 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --help|-h)
       cat <<'HELP'
-Keiko service installer v1 (distribution manifest v1)
-Usage: bash install.sh [--version <version>] [--channel <channel>] [--registry <https-root>]
-  [--install-dir <path>] [--bin-dir <path>] [--data-root <path>] [--scope user|system]
-  [--cli-only] [--no-modify-path]
+Keiko service installer v2 (distribution manifest v2)
+Usage: bash install.sh [--source github|newrankcn] [--version <version>] [--channel <channel>]
+  [--registry <preset-or-https-root>] [--install-dir <path>] [--bin-dir <path>]
+  [--data-root <path>] [--scope user|system] [--cli-only] [--no-modify-path]
+Sources: github (default, GitHub Releases), newrankcn (Aliyun OSS mirror for China).
 Requires Bash, curl, tar, awk and OpenSSL; does not require an installed Node/npm.
 HELP
       exit 0 ;;
     --cli-only) keiko_cli_only=1; shift ;;
     --no-modify-path) keiko_modify_path=0; shift ;;
-    --version|--channel|--registry|--install-dir|--bin-dir|--data-root|--scope)
+    --source|--version|--channel|--registry|--install-dir|--bin-dir|--data-root|--scope)
       [[ $# -gt 1 && -n $2 && $2 != --* ]] || keiko_die "Missing value for $1"
       case $1 in
+        --source) keiko_source=$2 ;;
         --version) keiko_version=$2 ;;
         --channel) keiko_channel=$2 ;;
-        --registry) keiko_registry=$2 ;;
+        --registry) keiko_registry_arg=$2 ;;
         --install-dir) keiko_install_dir=$2 ;;
         --bin-dir) keiko_bin_dir=$2 ;;
         --data-root) keiko_data_root=$2 ;;
@@ -71,6 +75,27 @@ keiko_target="$keiko_platform-$keiko_arch"
 [[ -z $keiko_scope || ( $keiko_platform == linux && ( $keiko_scope == user || $keiko_scope == system ) ) ]] || keiko_die 'Invalid service scope'
 [[ $keiko_channel =~ ^[A-Za-z][A-Za-z0-9._-]{0,127}$ ]] || keiko_die 'Invalid channel'
 [[ $keiko_channel != latest ]] || keiko_channel=stable
+keiko_resolve_preset() {
+  case $1 in
+    github) printf '%s' 'https://github.com/newrankcn/keiko/releases/' ;;
+    newrankcn) printf '%s' 'https://open-obj.newrank.cn/keiko/releases/' ;;
+    *) return 1 ;;
+  esac
+}
+if [[ -n $keiko_source && -n $keiko_registry_arg ]]; then
+  keiko_die 'Cannot specify both --source and --registry'
+fi
+if [[ -n $keiko_source ]]; then
+  keiko_registry=$(keiko_resolve_preset "$keiko_source") || keiko_die "Unknown source: $keiko_source (supported: github, newrankcn)"
+elif [[ -n $keiko_registry_arg ]]; then
+  keiko_registry=$(keiko_resolve_preset "$keiko_registry_arg") || keiko_registry=$keiko_registry_arg
+elif [[ -n ${KEIKO_REGISTRY:-} ]]; then
+  keiko_registry=$(keiko_resolve_preset "$KEIKO_REGISTRY") || keiko_registry=$KEIKO_REGISTRY
+elif [[ -n ${KEIKO_SOURCE:-} ]]; then
+  keiko_registry=$(keiko_resolve_preset "$KEIKO_SOURCE") || keiko_die "Unknown KEIKO_SOURCE: $KEIKO_SOURCE (supported: github, newrankcn)"
+else
+  keiko_registry='https://github.com/newrankcn/keiko/releases/'
+fi
 keiko_registry=${keiko_registry%/}/
 keiko_parent=$(dirname -- "$keiko_install_dir")
 if [[ -d $keiko_parent && -w $keiko_parent && ! -L $keiko_parent ]]; then

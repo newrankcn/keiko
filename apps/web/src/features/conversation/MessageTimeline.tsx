@@ -1,5 +1,5 @@
 import { isPlanModeOnlyRun, isRunTerminalStatus } from '@keiko/protocol/domain'
-import { useMemo, useRef } from 'react'
+import { useLayoutEffect, useMemo, useRef } from 'react'
 import type { ContentReference, Run } from '@keiko/protocol/domain'
 import type { AgentSummary, ConversationRunView } from '@keiko/protocol/gateway'
 import type { PendingConversationInput } from './useConversationSubmission.js'
@@ -14,12 +14,14 @@ import {
   MessageScrollerItem,
   MessageScrollerProvider,
   MessageScrollerViewport,
+  useMessageScroller,
 } from '../../ui/message-scroller.js'
 import { ConversationRun } from './ConversationRun.js'
 import { MessageReferences } from './ContentReferences.js'
 import { SelectionReferenceMenu } from './SelectionReferenceMenu.js'
 import { MessageImages } from './MessageImages.js'
 import { groupConversationRuns } from '../../models/conversation/conversation-timeline.js'
+import { shouldScrollToBottomForPendingInput } from '../../models/conversation/message-scroll.js'
 
 const EMPTY_RUNS: readonly ConversationRunView[] = []
 
@@ -40,6 +42,32 @@ interface MessageTimelineProps {
   onAddReference?: (content: string) => void
   onResend: (run: Run, input: string, references: readonly ContentReference[]) => Promise<boolean>
   onContinue: (run: Run) => Promise<boolean>
+}
+
+/** 发送消息产生新的待提交快照时，同步将时间线滚到底部并恢复吸底跟随。 */
+function MessageTimelineScrollSync({
+  sessionId,
+  pendingInput,
+}: {
+  sessionId: string | null
+  pendingInput: PendingConversationInput | null
+}) {
+  const { scrollToEnd } = useMessageScroller()
+  const previousPendingRef = useRef<PendingConversationInput | null>(null)
+
+  useLayoutEffect(() => {
+    const shouldScroll = shouldScrollToBottomForPendingInput(
+      pendingInput,
+      previousPendingRef.current,
+      sessionId,
+    )
+    previousPendingRef.current = pendingInput
+    if (shouldScroll) {
+      scrollToEnd({ behavior: 'auto' })
+    }
+  }, [pendingInput, sessionId, scrollToEnd])
+
+  return null
 }
 
 /**
@@ -66,6 +94,7 @@ export function MessageTimeline({ sessionId, pendingInput, isLoading, isLoadingH
       defaultScrollPosition="end"
       scrollEdgeThreshold={48}
     >
+      <MessageTimelineScrollSync sessionId={sessionId} pendingInput={pendingInput} />
       <MessageScroller>
         <MessageScrollerViewport
           ref={viewport}

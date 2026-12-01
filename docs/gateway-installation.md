@@ -46,7 +46,7 @@ Windows 使用新脚本：
 powershell.exe -NoProfile -File scripts/distribution/install.ps1 -Version <完整服务版本> -DataRoot C:\KeikoData
 ```
 
-脚本支持渠道及显式下载源，Unix 为 `--channel` / `--registry`，Windows 为 `-Channel` / `-Registry`；默认 `stable`，默认新格式发行源为 GitHub Releases（`https://github.com/newrankcn/keiko/releases/`），同时兼容任意同构静态 HTTPS 镜像根。`--cli-only` / `-CliOnly` 只登记程序和命令，不注册或启动服务。安装目录默认 Linux `~/.local/share/keiko-service`、macOS `~/Library/Application Support/KeikoService`、Windows `%LOCALAPPDATA%/KeikoService`；业务数据独立保留。
+脚本支持渠道、预置源及显式下载源，Unix 为 `--channel` / `--source` / `--registry`，Windows 为 `-Channel` / `-Source` / `-Registry`（`--source` 与 `--registry` 互斥）。通道默认 `stable`，官方内置两个预置发行源：`github`（默认，`https://github.com/newrankcn/keiko/releases/`）与 `newrankcn`（国内阿里云 OSS 镜像，`https://open-obj.newrank.cn/keiko/releases/`）；`install.sh` / `install.ps1` 安装脚本本身仅托管于 GitHub Releases，安装时通过 `--source newrankcn`（或环境变量 `KEIKO_SOURCE=newrankcn`）即可从阿里云 OSS 下载大体积完整包与渠道清单，同时也兼容通过 `--registry` / `KEIKO_REGISTRY` 传入预设名或任意同构静态 HTTPS 镜像根。`--cli-only` / `-CliOnly` 只登记程序和命令，不注册或启动服务。安装目录默认 Linux `~/.local/share/keiko-service`、macOS `~/Library/Application Support/KeikoService`、Windows `%LOCALAPPDATA%/KeikoService`；业务数据独立保留。
 
 安装器核对原始归档的大小和 SHA-256，检查归档路径及类型，并解压到私有目录。安装时核对落盘文件清单及元数据，启动时核对版本和核心入口。完整包的资源预检实际执行随包 `rg --version`。安装锁、进程身份和进程组协调失败保留原错误码；工具检查失败显示具体路径及脱敏原因。若随包 rg 或独立资源预检成功、安装时失败，应检查安装事务中的子进程调用，不能仅凭旧版“rg 路径不可执行或版本不兼容”提示认定工具损坏或清空业务数据。短命子进程登记与退出清理已在源码分开，尚未运行验收；既有完整包须重新构建分发后才包含修复。
 
@@ -56,9 +56,13 @@ powershell.exe -NoProfile -File scripts/distribution/install.ps1 -Version <完�
 
 ```sh
 keiko update --channel alpha
+# 切换至国内阿里云 OSS 镜像源更新：
+keiko update --source newrankcn
 # 也可固定完整版本：
 keiko update --target-version <完整服务版本>
 ```
+
+Web 控制台「系统设置 → 版本与更新」也支持在 `GitHub（官方源）` 与 `Newrank（国内镜像）` 之间即时切换（同时适用于受管服务包与桌面应用），保存后立即作用于后续检查更新、页面一键更新与同数据根下的 `keiko update`。
 
 固定完整候选后，CLI 在下载时校验归档 SHA-256，并在启动新版本前完成解包和提交。Unix 服务更新只解压一次。同盘候选目录通过原子重命名提交，跨卷交接先复制到同盘暂存目录。更新日志报告下载进度，连接等待和正文无进展均有超时。原本运行才启动新版本，原本停止保持停止，未注册保持未注册，自启状态保留。可能运行过新版本后不自动回退旧数据库；中断后原账号重跑 keiko update 恢复原候选，不删除事务锁。
 

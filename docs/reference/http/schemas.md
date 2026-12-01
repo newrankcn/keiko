@@ -1931,6 +1931,7 @@ Gateway 对客户端公开的能力标识。
 | `channel` | string | 是 | 默认 stable；兼容 CLI 保存的其他 dist-tag |
 | `currentVersion` | string | 是 | 当前 Gateway 版本，元数据不可读时为 unknown |
 | `registry` | string | 是 | 实际检查源，不含凭据 |
+| `source` | `"github" \| "newrankcn"` | 否 | 命中官方预置源时返回对应标识；自定义镜像或普通 npm 安装省略 |
 | `sourceType` | oss-distribution / legacy-oss / npm | 新源码返回 | 完整包、历史 SEA 或用户手动安装 |
 | `product` / `target` | service / desktop；目标字符串 | 按来源 | 完整包及历史 SEA 的 OSS 检查提供明确目标 |
 
@@ -1938,7 +1939,8 @@ Gateway 对客户端公开的能力标识。
 
 | 字段 | 类型 | 必有 | 说明 |
 | --- | --- | --- | --- |
-| `channel` | `"stable" \| "beta" \| "alpha"` | 是 | 唯一可提交字段，OSS 使用同名渠道指针 |
+| `channel` | `"stable" \| "beta" \| "alpha"` | 否（与 `source` 至少提供一项） | OSS 使用同名渠道指针 |
+| `source` | `"github" \| "newrankcn"` | 否（与 `channel` 至少提供一项） | 受控官方预置更新源；普通 npm/源码模式拒绝提交 |
 
 ## KeikoUpdateCheckResult
 

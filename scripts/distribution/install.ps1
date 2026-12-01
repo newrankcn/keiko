@@ -2,9 +2,10 @@
 <# 新格式服务安装器 v2：读取平台共用渠道/清单，只下载完整包后交给随附 Node/CLI。 #>
 [CmdletBinding()]
 param(
+    [string] $Source,
     [string] $Version,
     [string] $Channel = 'stable',
-    [string] $Registry = $(if ($env:KEIKO_REGISTRY) { $env:KEIKO_REGISTRY } else { 'https://github.com/newrankcn/keiko/releases/' }),
+    [string] $Registry,
     [string] $InstallDir = $(Join-Path $env:LOCALAPPDATA 'KeikoService'),
     [string] $BinDir,
     [string] $DataRoot,
@@ -31,6 +32,14 @@ function Assert-KeikoVersion([string] $Value) {
         foreach ($part in $prerelease.Split('.')) {
             if ($part -match '^\d+$' -and $part.Length -gt 1 -and $part.StartsWith('0')) { throw 'Numeric prerelease identifiers must not have leading zeros' }
         }
+    }
+}
+
+function Resolve-KeikoPresetSource([string] $Name) {
+    switch -CaseSensitive ($Name) {
+        'github' { return 'https://github.com/newrankcn/keiko/releases/' }
+        'newrankcn' { return 'https://open-obj.newrank.cn/keiko/releases/' }
+        default { return $null }
     }
 }
 
@@ -141,6 +150,24 @@ function Test-KeikoArchive([string] $Archive, [string] $Prefix = '') {
 try {
     if ($env:OS -ne 'Windows_NT') { throw 'Use install.sh on macOS or Linux' }
     if (-not (Get-Command tar.exe -ErrorAction SilentlyContinue)) { throw 'Windows tar.exe is required' }
+    if ($Source -and $Registry) { throw 'Cannot specify both -Source and -Registry' }
+    if ($Source) {
+        $resolved = Resolve-KeikoPresetSource $Source
+        if (-not $resolved) { throw ('Unknown source: ' + $Source + ' (supported: github, newrankcn)') }
+        $Registry = $resolved
+    } elseif ($Registry) {
+        $resolved = Resolve-KeikoPresetSource $Registry
+        if ($resolved) { $Registry = $resolved }
+    } elseif ($env:KEIKO_REGISTRY) {
+        $resolved = Resolve-KeikoPresetSource $env:KEIKO_REGISTRY
+        $Registry = if ($resolved) { $resolved } else { $env:KEIKO_REGISTRY }
+    } elseif ($env:KEIKO_SOURCE) {
+        $resolved = Resolve-KeikoPresetSource $env:KEIKO_SOURCE
+        if (-not $resolved) { throw ('Unknown KEIKO_SOURCE: ' + $env:KEIKO_SOURCE + ' (supported: github, newrankcn)') }
+        $Registry = $resolved
+    } else {
+        $Registry = 'https://github.com/newrankcn/keiko/releases/'
+    }
     $Registry = $Registry.TrimEnd('/') + '/'
     $uri = [Uri] $Registry
     if ($uri.Scheme -ne 'https' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or -not $uri.Host) { throw 'Invalid HTTPS distribution root' }

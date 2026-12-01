@@ -47,21 +47,30 @@ Install the self-contained service bundle and `keiko` CLI directly from GitHub R
 **macOS / Linux (glibc)** — run as your normal user (do not wrap the installer with `sudo`):
 
 ```sh
+# Default (GitHub Releases)
 curl -fsSL https://github.com/newrankcn/keiko/releases/download/channels/install.sh | bash
+
+# China mirror (Aliyun OSS bundles; installer script still fetched from GitHub)
+curl -fsSL https://github.com/newrankcn/keiko/releases/download/channels/install.sh | bash -s -- --source newrankcn
 ```
 
 **Windows (PowerShell 5.1+)**:
 
 ```powershell
+# Default (GitHub Releases)
 irm https://github.com/newrankcn/keiko/releases/download/channels/install.ps1 | iex
+
+# China mirror (Aliyun OSS bundles)
+& ([scriptblock]::Create((irm https://github.com/newrankcn/keiko/releases/download/channels/install.ps1))) -Source newrankcn
 ```
 
 Common service management commands after installation:
 
 ```sh
-keiko gateway status    # Check running status and endpoint
-keiko update            # Update to the latest release in your configured channel
-keiko uninstall --json  # Uninstall the managed program (preserves user data by default)
+keiko gateway status               # Check running status and endpoint
+keiko update                       # Update from your configured source and channel
+keiko update --source newrankcn    # Switch to the China Aliyun OSS mirror and update
+keiko uninstall --json             # Uninstall the managed program (preserves user data by default)
 ```
 
 For custom data directories, Linux system-scope services, or self-hosted HTTPS mirrors, see [Gateway Installation & Service Management](./docs/gateway-installation.md).

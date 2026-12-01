@@ -1,6 +1,6 @@
 import { createUuid } from '../../ui/uuid.js'
 import { compareKeikoVersions, isKeikoRelease } from '@keiko/protocol/gateway'
-import type { ApplyKeikoUpdateInput, KeikoUpdateChannel, KeikoUpdateCheckResult, KeikoUpdateStatus, SystemSettings } from '@keiko/protocol/gateway'
+import type { ApplyKeikoUpdateInput, KeikoDistributionSourceId, KeikoUpdateChannel, KeikoUpdateCheckResult, KeikoUpdateStatus, SystemSettings } from '@keiko/protocol/gateway'
 import { applyUpdate, checkForUpdates, getGatewayInstanceId, getGatewayStatus, getSystemSettings, getUpdateStatus,
   isGatewayAuthenticationError, updateSystemSettings } from './api.js'
 
@@ -178,6 +178,16 @@ export async function saveSystemUpdateChannel(channel: KeikoUpdateChannel, signa
   emit({ saving: true, error: '' })
   try {
     const settings = await updateSystemSettings({ channel }, signal, snapshot.settings?.revision)
+    if (!signal?.aborted) receiveSettings(settings)
+  } finally { emit({ saving: false }); window.dispatchEvent(new Event(WAKE)) }
+}
+
+/** 更新源即时保存后按新来源切换检查缓存；仅允许在官方预置发行源间切换，携带 revision 防并发覆盖。 */
+export async function saveSystemUpdateSource(source: KeikoDistributionSourceId, signal?: AbortSignal): Promise<void> {
+  if (snapshot.status?.active || snapshot.submitting || snapshot.checking || snapshot.saving) return
+  emit({ saving: true, error: '' })
+  try {
+    const settings = await updateSystemSettings({ source }, signal, snapshot.settings?.revision)
     if (!signal?.aborted) receiveSettings(settings)
   } finally { emit({ saving: false }); window.dispatchEvent(new Event(WAKE)) }
 }
