@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import type { GatewayInstalledConfiguration, KeikoSelectedDistribution, KeikoServiceInstallation, KeikoServiceInstallTransaction } from '@keiko/protocol/gateway'
-import { compareKeikoVersions } from '@keiko/protocol/gateway'
+import { compareKeikoVersions, identifyKeikoDistributionSource } from '@keiko/protocol/gateway'
 import { prepareServiceDistribution, assertSelectedDistribution } from './distribution-client.js'
 import { prepareServiceInstallDirectory, assertServiceInstallation, assertServiceNotUninstalling, commitServiceRelease,
   readServiceInstallation, saveServiceInstallation, serviceCommandPath, serviceCommandText, serviceReleaseDirectory, switchServiceCommand } from './service-installation.js'
@@ -169,8 +169,14 @@ export async function applyServiceDistribution(candidate: KeikoSelectedDistribut
     stage('committing')
     assertStableCommand(record, transaction.previous)
     saveServiceInstallation(record)
+    const presetSource = identifyKeikoDistributionSource(candidate.source)
     if (record.dataRoot) changeUpdatePreferences(path.join(record.dataRoot, 'config/update.json'), (preferences) => ({
-      version: 1, channel: preferences?.channel ?? candidate.channel, registry: candidate.source, sourceType: 'oss-distribution' }))
+      version: 1,
+      channel: preferences?.channel ?? candidate.channel,
+      registry: candidate.source,
+      ...(presetSource ? { source: presetSource } : {}),
+      sourceType: 'oss-distribution',
+    }))
     stage('succeeded')
     return record
   } catch (error) {
