@@ -71,16 +71,24 @@ function loadExistingOssChannels(directory) {
  * 将本地 `release/` 整理为可直接按两阶段上传至阿里云 OSS 的目录树（不联网、不上传）：
  * - `immutable/<target>/<version>/*`：经清单校验后的不可变版本产物、`manifest.json` 与 `SHA256SUMS`；
  * - `channels/<target>/channels/<channel>.json`：与远端已有 OSS 渠道合并后的渠道指针；
- * - 显式排除 `install.sh` / `install.ps1`（安装脚本仅在 GitHub Releases 分发）。
+ * - `channels/install.sh` 与 `channels/install.ps1`：默认发行源已设为 `newrankcn` 的国内镜像安装脚本，
+ *   支持国内环境全程零 GitHub 访问，并仍可通过 `--source github` / `-Source github` 切换。
  * @param {{
  *   version: string,
  *   releaseDir: string,
  *   outputDir: string,
  *   mergeChannelsDir?: string,
+ *   installersFallbackDir?: string,
  * }} options 整理参数
  */
 export function stageOssReleaseAssets(options) {
-  const { version, releaseDir, outputDir, mergeChannelsDir } = options;
+  const {
+    version,
+    releaseDir,
+    outputDir,
+    mergeChannelsDir,
+    installersFallbackDir = path.join(repo, 'scripts/distribution'),
+  } = options;
   if (!isKeikoDistributionVersion(version)) {
     throw new Error(`发行版本号无效：${version}`);
   }
@@ -145,7 +153,7 @@ export function stageOssReleaseAssets(options) {
     throw new Error(`在 ${releaseDir} 下未找到版本 ${version} 的任何平台产物，请先执行 pnpm release:service 或 pnpm release:desktop`);
   }
 
-  // 合并已有远端 OSS 渠道指针与本次本地导出的渠道指针；不导出 install.sh / install.ps1。
+  // 合并已有远端 OSS 渠道指针与本次本地导出的渠道指针。
   const mergedChannels = loadExistingOssChannels(mergeChannelsDir);
   for (const target of KEIKO_DISTRIBUTION_TARGETS) {
     const localChannelsDir = path.join(releaseDir, target, 'channels');
@@ -188,6 +196,38 @@ export function stageOssReleaseAssets(options) {
     channelFiles.push(relative);
   }
 
+  // 随 channels 目录导出默认指向 newrankcn 镜像的通用安装脚本，并随 no-cache 策略同步至 OSS 根。
+  const installerRewrites = [
+    {
+      name: 'install.sh',
+      from: 'keiko_default_source=github',
+      to: 'keiko_default_source=newrankcn',
+      mode: 0o755,
+    },
+    {
+      name: 'install.ps1',
+      from: "$script:KeikoDefaultSource = 'github'",
+      to: "$script:KeikoDefaultSource = 'newrankcn'",
+      mode: 0o644,
+    },
+  ];
+  for (const { name, from, to, mode } of installerRewrites) {
+    const candidate = path.join(releaseDir, name);
+    const fallback = path.join(installersFallbackDir, name);
+    const source = fs.existsSync(candidate) ? candidate : fallback;
+    if (!fs.existsSync(source)) {
+      throw new Error(`缺少通用安装脚本：${name}`);
+    }
+    const content = fs.readFileSync(source, 'utf8');
+    const occurrences = content.split(from).length - 1;
+    if (occurrences !== 1) {
+      throw new Error(`安装脚本 ${name} 缺少唯一默认源声明（${from}），无法生成 OSS 镜像版脚本`);
+    }
+    const destination = path.join(channelsOut, name);
+    fs.writeFileSync(destination, content.replace(from, to), { mode });
+    channelFiles.push(name);
+  }
+
   const summary = {
     version,
     channel,
@@ -204,7 +244,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const options = parseArgs(process.argv.slice(2));
     const summary = stageOssReleaseAssets(options);
     console.log(
-      `已整理阿里云 OSS 发布资产：v${summary.version}（${summary.targets.length} 个平台，${summary.immutableFiles.length} 个不可变文件，${summary.channelFiles.length} 个渠道文件；不含 install 脚本）→ ${options.outputDir}；尚未上传。`,
+      `已整理阿里云 OSS 发布资产：v${summary.version}（${summary.targets.length} 个平台，${summary.immutableFiles.length} 个不可变文件，${summary.channelFiles.length} 个渠道与安装脚本文件）→ ${options.outputDir}；尚未上传。`,
     );
   }));
 }

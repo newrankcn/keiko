@@ -47,21 +47,21 @@ Install the self-contained service bundle and `keiko` CLI directly from GitHub R
 **macOS / Linux (glibc)** — run as your normal user (do not wrap the installer with `sudo`):
 
 ```sh
-# Default (GitHub Releases)
+# Global (GitHub Releases)
 curl -fsSL https://github.com/newrankcn/keiko/releases/download/channels/install.sh | bash
 
-# China mirror (Aliyun OSS bundles; installer script still fetched from GitHub)
-curl -fsSL https://github.com/newrankcn/keiko/releases/download/channels/install.sh | bash -s -- --source newrankcn
+# China mirror (Aliyun OSS end-to-end, no GitHub access required)
+curl -fsSL https://niop-github-obj.newrank.cn/keiko/releases/install.sh | bash
 ```
 
 **Windows (PowerShell 5.1+)**:
 
 ```powershell
-# Default (GitHub Releases)
+# Global (GitHub Releases)
 irm https://github.com/newrankcn/keiko/releases/download/channels/install.ps1 | iex
 
-# China mirror (Aliyun OSS bundles)
-& ([scriptblock]::Create((irm https://github.com/newrankcn/keiko/releases/download/channels/install.ps1))) -Source newrankcn
+# China mirror (Aliyun OSS end-to-end, no GitHub access required)
+irm https://niop-github-obj.newrank.cn/keiko/releases/install.ps1 | iex
 ```
 
 Common service management commands after installation:
