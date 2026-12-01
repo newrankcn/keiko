@@ -61,7 +61,8 @@ function parseTagNotes(message, version, tag) {
     }
     if (!kind) { summary.push(line); continue; }
     const bullet = /^[-*]\s+(.+)$/.exec(line);
-    if (bullet) changes.push({ id: `${kind}-${changes.length + 1}`, kind, text: bullet[1] });
+    // 变更标识须符合 isKeikoReleaseChange 的 `[a-z0-9-]` 约束，known_issue 的下划线需转成连字符。
+    if (bullet) changes.push({ id: `${kind.replaceAll('_', '-')}-${changes.length + 1}`, kind, text: bullet[1] });
     else if (/^\s{2,}\S/.test(rawLine) && changes.at(-1)?.kind === kind) changes.at(-1).text += '\n' + line;
     else throw new Error('分类正文必须使用 - 或 * 列表；续行至少缩进两个空格');
   }
