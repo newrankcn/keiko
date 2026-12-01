@@ -4,7 +4,7 @@ import type { KeikoDesktopHostRuntime } from './desktop.js'
 /** 官方预置发行源；默认使用 GitHub Releases，国内环境可切换至 Newrank 阿里云 OSS 镜像。 */
 export const KEIKO_DISTRIBUTION_SOURCES = {
   github: 'https://github.com/newrankcn/keiko/releases/',
-  newrankcn: 'https://open-obj.newrank.cn/keiko/releases/',
+  newrankcn: 'https://niop-github-obj.newrank.cn/keiko/releases/',
 } as const
 
 /** 官方预置发行源标识列表。 */

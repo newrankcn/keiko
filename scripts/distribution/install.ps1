@@ -38,7 +38,7 @@ function Assert-KeikoVersion([string] $Value) {
 function Resolve-KeikoPresetSource([string] $Name) {
     switch -CaseSensitive ($Name) {
         'github' { return 'https://github.com/newrankcn/keiko/releases/' }
-        'newrankcn' { return 'https://open-obj.newrank.cn/keiko/releases/' }
+        'newrankcn' { return 'https://niop-github-obj.newrank.cn/keiko/releases/' }
         default { return $null }
     }
 }

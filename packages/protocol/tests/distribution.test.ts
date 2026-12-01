@@ -78,7 +78,7 @@ describe('@keiko/protocol GitHub Releases distribution resolver', () => {
     expect(KEIKO_DISTRIBUTION_SOURCE_IDS).toEqual(['github', 'newrankcn'])
     expect(KEIKO_DISTRIBUTION_SOURCES).toEqual({
       github: 'https://github.com/newrankcn/keiko/releases/',
-      newrankcn: 'https://open-obj.newrank.cn/keiko/releases/',
+      newrankcn: 'https://niop-github-obj.newrank.cn/keiko/releases/',
     })
 
     expect(isKeikoDistributionSourceId('github')).toBe(true)
@@ -87,25 +87,25 @@ describe('@keiko/protocol GitHub Releases distribution resolver', () => {
     expect(isKeikoDistributionSourceId(null)).toBe(false)
 
     expect(resolveKeikoDistributionSource('github')).toBe('https://github.com/newrankcn/keiko/releases/')
-    expect(resolveKeikoDistributionSource('newrankcn')).toBe('https://open-obj.newrank.cn/keiko/releases/')
+    expect(resolveKeikoDistributionSource('newrankcn')).toBe('https://niop-github-obj.newrank.cn/keiko/releases/')
     expect(resolveKeikoDistributionSource('https://mirror.example.com/keiko/')).toBe('https://mirror.example.com/keiko/')
 
     expect(identifyKeikoDistributionSource('https://github.com/newrankcn/keiko/releases')).toBe('github')
     expect(identifyKeikoDistributionSource('https://github.com/newrankcn/keiko/releases/')).toBe('github')
-    expect(identifyKeikoDistributionSource('https://open-obj.newrank.cn/keiko/releases')).toBe('newrankcn')
-    expect(identifyKeikoDistributionSource('https://open-obj.newrank.cn/keiko/releases/')).toBe('newrankcn')
+    expect(identifyKeikoDistributionSource('https://niop-github-obj.newrank.cn/keiko/releases')).toBe('newrankcn')
+    expect(identifyKeikoDistributionSource('https://niop-github-obj.newrank.cn/keiko/releases/')).toBe('newrankcn')
     expect(identifyKeikoDistributionSource('https://mirror.example.com/keiko/releases/')).toBeUndefined()
-    expect(identifyKeikoDistributionSource('http://open-obj.newrank.cn/keiko/releases/')).toBeUndefined()
+    expect(identifyKeikoDistributionSource('http://niop-github-obj.newrank.cn/keiko/releases/')).toBeUndefined()
     expect(identifyKeikoDistributionSource('not-a-url')).toBeUndefined()
 
     expect(resolveKeikoDistributionUrl(KEIKO_DISTRIBUTION_SOURCES.newrankcn, 'linux-x64/channels/stable.json')).toBe(
-      'https://open-obj.newrank.cn/keiko/releases/linux-x64/channels/stable.json',
+      'https://niop-github-obj.newrank.cn/keiko/releases/linux-x64/channels/stable.json',
     )
     expect(resolveKeikoDistributionUrl(KEIKO_DISTRIBUTION_SOURCES.newrankcn, 'linux-x64/0.2.14/manifest.json')).toBe(
-      'https://open-obj.newrank.cn/keiko/releases/linux-x64/0.2.14/manifest.json',
+      'https://niop-github-obj.newrank.cn/keiko/releases/linux-x64/0.2.14/manifest.json',
     )
     expect(resolveKeikoDistributionUrl(KEIKO_DISTRIBUTION_SOURCES.newrankcn, 'linux-x64/0.2.14/keiko-0.2.14-linux-x64.tar.gz')).toBe(
-      'https://open-obj.newrank.cn/keiko/releases/linux-x64/0.2.14/keiko-0.2.14-linux-x64.tar.gz',
+      'https://niop-github-obj.newrank.cn/keiko/releases/linux-x64/0.2.14/keiko-0.2.14-linux-x64.tar.gz',
     )
   })
 })
