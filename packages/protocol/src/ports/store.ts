@@ -6,6 +6,7 @@ import type { Approval, ApprovalDecision, AuthorizationDecision } from '../domai
 import type { RunEvent, RunCancelRequestedEventData, RunReopenedEventData } from '../domain/event.js'
 import type { SkillLoadedEventData } from '../domain/event.js'
 import type { SessionKey } from '../domain/session-key.js'
+import type { SessionTaskGroup, SessionTaskGroupPage, TaskGroupChangeReason, WriteTaskGroupInput } from '../domain/todo.js'
 
 /** 高频状态/归属查询不加载输入正文、结果或模型上下文。 */
 export type RunState = Pick<Run, 'id' | 'sessionId' | 'agentId' | 'status' | 'errorReason'>
@@ -94,6 +95,8 @@ export interface ConversationReadSnapshot {
   nextCursor: string | null
   /** 同一读事务内的待发送状态。 */
   inputQueue: import('../domain/session-input.js').SessionInputSnapshot
+  /** 同一读事务内的当前任务组（active 优先，否则最近 paused，否则 null）。 */
+  currentTaskGroup: SessionTaskGroup | null
 }
 
 /**
@@ -212,6 +215,8 @@ export interface SessionStore {
     toStatus: RunStatus
     patch?: Partial<Pick<Run, 'errorReason'>>
     event?: RunEvent
+    /** 终态/取消转换需要暂停关联任务组时的原因覆写（如启动恢复传 restarted）。 */
+    taskGroupPauseReason?: Extract<TaskGroupChangeReason, 'run_ended' | 'stopped' | 'failed' | 'restarted'>
   }): Promise<boolean>
 
   // --- Message ---
@@ -251,14 +256,24 @@ export interface SessionStore {
     authorization?: AuthorizationDecision | null
   }, event?: RunEvent): Promise<void>
 
-  /** 完整结果、结果引用、消息提交身份和事件在同一事务提交；子调用不进入主对话。 */
+  /** 完整结果、结果引用、消息提交身份和事件在同一事务提交；子调用不进入主对话。返回最终实际落库的结果。 */
   saveToolResultAtomic(params: {
     runId: string
     toolCallId: string
     result: ToolResult
     toolMessage?: Message
     event: RunEvent
-  }): Promise<void>
+    /** todowrite 成功执行时的任务组写入意向；由存储层在同一 SQLite 写事务内校验并提交。 */
+    taskGroupWrite?: WriteTaskGroupInput
+  }): Promise<ToolResult>
+
+  // --- Session Task Groups ---
+  /** 读取当前会话优先任务组（active 优先，否则最近 paused，否则 null）。 */
+  getCurrentTaskGroup(sessionId: string): Promise<SessionTaskGroup | null>
+  /** 按业务 groupId 读取指定会话的完整任务组；不存在返回 null。 */
+  getTaskGroup(sessionId: string, groupId: string): Promise<SessionTaskGroup | null>
+  /** 按更新时间倒序分页读取会话任务组摘要；游标水位失效抛出 TASK_GROUP_CURSOR_INVALID。 */
+  listTaskGroups(sessionId: string, cursor?: string): Promise<SessionTaskGroupPage>
 
   getToolInvocation(runId: string, toolCallId: string): Promise<ToolInvocationRecord | null>
   /** 可按 Run 事件边界仅返回本执行段登记的工具；省略时返回全部事实。 */

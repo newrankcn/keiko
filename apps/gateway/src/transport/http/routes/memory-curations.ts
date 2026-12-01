@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import { gatewayRoutePath } from '../request-path.js'
 import { normalizeAgentId } from '@keiko/protocol'
 import type { ApplyCurationInput, CreateCurationInput, MemoryCurationPort } from '@keiko/protocol'
-import { resolveIfMatch, setEntityTag } from '../concurrency.js'
+import { parseIfMatch, setEntityTag } from '../concurrency.js'
 
 /** 管理鉴权由 Server 统一执行；审核应用的授权来自当前 HTTP 动作。 */
 export function registerMemoryCurationRoutes(app: FastifyInstance, service: MemoryCurationPort): void {
@@ -20,18 +20,18 @@ export function registerMemoryCurationRoutes(app: FastifyInstance, service: Memo
     return preview
   })
   app.post<{ Params: { agentId: string; jobId: string } }>(`${root}/:jobId/apply`, async (request, reply) => {
-    const raw = object<Partial<ApplyCurationInput>>(request.body, ['expectedRevision', 'indices'])
-    const expectedRevision = resolveIfMatch(request, raw.expectedRevision, true) ?? ''
+    const raw = object<Omit<ApplyCurationInput, 'expectedRevision'>>(request.body, ['indices'])
+    const expectedRevision = parseIfMatch(request)
     const result = await service.apply(normalizeAgentId(request.params.agentId), request.params.jobId, {
       ...raw,
       expectedRevision,
-    } as ApplyCurationInput)
+    })
     setEntityTag(reply, result.job.revision)
     return result
   })
   for (const action of ['cancel', 'discard'] as const) app.post<{ Params: { agentId: string; jobId: string } }>(`${root}/:jobId/${action}`, async (request, reply) => {
-    const raw = request.body === undefined ? {} : object<{ expectedRevision?: string }>(request.body, ['expectedRevision'])
-    const expectedRevision = resolveIfMatch(request, raw.expectedRevision, true) ?? ''
+    if (request.body !== undefined) object(request.body, [])
+    const expectedRevision = parseIfMatch(request)
     const result = await service[action](normalizeAgentId(request.params.agentId), request.params.jobId, expectedRevision)
     setEntityTag(reply, result.revision)
     return result

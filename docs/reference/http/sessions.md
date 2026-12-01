@@ -418,6 +418,12 @@ Web 在 Run 完成、失败或取消后，在回复末尾展示“本次修改�
 
 仅对前后内容均不超过 1 MiB 的文本生成差异；二进制、过大或旧内容不可读取时保留文件记录，行数和补丁为 null。完整差异统计后将每次补丁限制为 64 KiB，截断时明确提示。查看历史只读取已持久化结果，不重新读取磁盘、不执行工具。新记录无需依赖 Git，也不会混入工作区已有的其他修改。
 
+## 会话任务组只读查询
+
+- `GET /v1/sessions/:sessionId/task-groups`：可选查询参数 `cursor`，按 `updatedAt DESC, groupId DESC` 每页最多返回 20 条 `SessionTaskGroupSummary`（不含 `todos` 正文）与 `nextCursor`；游标绑定的会话或任务状态水位变化时返回 `409 TASK_GROUP_CURSOR_INVALID`，客户端须重新读取第一页。
+- `GET /v1/sessions/:sessionId/task-groups/:groupId`：返回 `{ taskGroup: SessionTaskGroup }`（含完整 `todos`）；会话或任务组不存在分别返回 `404 SESSION_NOT_FOUND`、`404 TASK_GROUP_NOT_FOUND`。
+- `GET /v1/sessions/:sessionId/conversation` 同步返回同一读事务捕获的 `currentTaskGroup`（优先 `active`，否则最近 `paused`，否则 `null`）。
+
 ## 删除 Session
 
 仅 archived 历史会话参与自动清理，expiresAt 由 createdAt + retentionDays（默认 30 天）动态计算，保留期不随业务活动更新。active 当前会话和普通独立本地会话不因创建时间较早而被清理。到期后先持久化全局 `session.delete` Job，再以本地事务写取消意图并关闭队列和投递，Session 保持 archived，禁止创建、认领、恢复、审批和工具分发，随后取消未结束 Run 及待决审批，以 SESSION_EXPIRED 关闭旧队列并放弃未完成投递。创建任务、恢复或审批返回 `409 SESSION_EXPIRED`；实际删除后沿用相应实体的 `404`。关闭自动清理不会撤销已登记的删除任务；延长保留期也不重新启用会话，expiresAt 投影不晚于删除请求时间。任务取消及执行器退出后，以本地事务删除实体及创建键绑定，随后由同一 Job 清理文件并登记消息清理任务。

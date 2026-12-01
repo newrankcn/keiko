@@ -1,14 +1,16 @@
 import { useState, type FormEvent, type MouseEvent } from 'react'
 import type { SidebarProjectSnapshot, SidebarProjectHostActions } from '@keiko/protocol/extension'
 import type { Session } from '@keiko/protocol/domain'
-import { GripVertical, Loader2, Pencil, Pin, PinOff, Trash2 } from 'lucide-react'
+import { Bot, Folder, GripVertical, Loader2, Pencil, Pin, PinOff, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '../../ui/badge.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { useRailSorting } from '../../ui/useRailSorting.js'
-import { getSessionDisplayTitle } from '../../models/workspace/sidebar.js'
+import { getSessionDisplayTitle, type SidebarPinnedSession } from '../../models/workspace/sidebar.js'
 import { getSessionChannelLabel } from '../../models/workspace/session-source.js'
 import { moveRailItem, toggleRailPin } from '../../models/workspace/rail-order.js'
+
+const PINNED_SESSIONS_SORT_GROUP = JSON.stringify(['sessions', 'pinned'])
 
 /** 共享行交互和排序，实现与槽位选择、左右布局生命周期独立。 */
 export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: SidebarProjectHostActions) {
@@ -30,11 +32,14 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
   const pinnedSessions = new Set(railPreferences.sessions.pinnedIds)
   const projectIds = new Set(projects.map((project) => project.id))
   const projectSortGroup = (id: string) => `projects:${pinnedProjects.has(id)}`
-  const sessionSortGroup = (session: Session) => JSON.stringify([
-    'sessions',
-    projectIds.has(session.projectId ?? '') ? session.projectId : `agent:${session.agentId}`,
-    pinnedSessions.has(session.id),
-  ])
+  // 所有已置顶会话归入同一排序组，允许在顶部置顶区内跨项目/智能体调整顺序。
+  const sessionSortGroup = (session: Session) => pinnedSessions.has(session.id)
+    ? PINNED_SESSIONS_SORT_GROUP
+    : JSON.stringify([
+      'sessions',
+      projectIds.has(session.projectId ?? '') ? session.projectId : `agent:${session.agentId}`,
+      false,
+    ])
   const sorting = useRailSorting((sourceId, targetId, placement, group) => {
     // 搜索结果不是完整列表，禁止在筛选视图中改写隐藏条目的相对顺序。
     if (normalizedQuery) return
@@ -116,15 +121,53 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
     }
   }
 
+  const renderSessionActions = (sess: Session, isRunning: boolean) => (
+    <div className="group/actions relative flex shrink-0 items-center [@media(hover:none)]:gap-0.5">
+      {isRunning && (
+        <span
+          role="status"
+          className="pointer-events-none absolute inset-y-0 right-0 my-auto flex h-5 w-5 items-center justify-center text-muted-foreground opacity-100 transition-opacity group-hover:opacity-0 [@media(hover:hover)]:group-focus-within/actions:opacity-0 [@media(hover:none)]:static"
+        >
+          <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+          <span className="sr-only">会话运行中</span>
+        </span>
+      )}
+      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity">
+        {renderPinButton('sessions', sess.id)}
+        <IconButton
+          aria-label="重命名会话"
+          size="icon-sm"
+          className="h-5 w-5 text-muted-foreground hover:text-foreground"
+          onClick={(event) => handleOpenRename(sess, event)}
+        >
+          <Pencil className="h-3 w-3" />
+        </IconButton>
+        <IconButton
+          aria-label="删除会话"
+          size="icon-sm"
+          className="h-5 w-5 text-muted-foreground hover:text-destructive"
+          onClick={(event) => {
+            event.stopPropagation()
+            setDeleteTarget(sess)
+          }}
+        >
+          <Trash2 className="h-3 w-3" />
+        </IconButton>
+      </div>
+    </div>
+  )
+
+  const getSessionRowMeta = (sess: Session) => ({
+    isSelected: currentSessionId === sess.id,
+    title: getSessionDisplayTitle(sess),
+    channelLabel: getSessionChannelLabel(sess),
+    isRunning: runStatuses[sess.id] === 'pending' || runStatuses[sess.id] === 'running' ||
+      runStatuses[sess.id] === 'cancelling',
+    expired: Boolean(sess.expiresAt && Date.parse(sess.expiresAt) <= Date.now()),
+  })
+
   const renderSessionItem = (sess: Session, indented = false) => {
-    const isSelected = currentSessionId === sess.id
-    const title = getSessionDisplayTitle(sess)
-    const channelLabel = getSessionChannelLabel(sess)
-    const isRunning = runStatuses[sess.id] === 'pending' || runStatuses[sess.id] === 'running' ||
-      runStatuses[sess.id] === 'cancelling'
-    const expired = Boolean(
-      sess.expiresAt && Date.parse(sess.expiresAt) <= Date.now(),
-    )
+    const { isSelected, title, channelLabel, isRunning, expired } = getSessionRowMeta(sess)
 
     return (
       <div
@@ -144,7 +187,6 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
           title={channelLabel ? `${title} · ${channelLabel}` : title}
         >
           {renderSortHandle(sess.id, sessionSortGroup(sess), title)}
-          {pinnedSessions.has(sess.id) && <Pin aria-label="已置顶" className="h-3 w-3 shrink-0 text-muted-foreground" />}
           <span className="min-w-0 truncate leading-snug">{title}</span>
           {channelLabel && (
             <Badge
@@ -156,43 +198,60 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
           )}
         </span>
 
-        <div className="group/actions relative flex shrink-0 items-center [@media(hover:none)]:gap-0.5">
-          {isRunning && (
+        {renderSessionActions(sess, isRunning)}
+      </div>
+    )
+  }
+
+  /** 渲染独立「置顶会话」区域的双行条目（首行标题与状态，次行所属项目或智能体）。 */
+  const renderPinnedSessionItem = ({ session: sess, ownerKind, ownerLabel }: SidebarPinnedSession) => {
+    const { isSelected, title, channelLabel, isRunning, expired } = getSessionRowMeta(sess)
+
+    return (
+      <div
+        key={sess.id}
+        {...sorting.getItemProps(sess.id, sessionSortGroup(sess))}
+        onClick={() => onSelectSession(sess.id)}
+        className={`group relative flex items-start gap-1.5 rounded-xl px-2.5 py-2 text-[13px] transition-[transform,background-color,color,box-shadow] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.985] motion-reduce:active:scale-100 cursor-pointer ${
+          isSelected
+            ? 'bg-card text-foreground font-medium shadow-[var(--shadow-keiko-sm)] ring-1 ring-border/70 dark:bg-accent dark:ring-border'
+            : 'text-foreground/75 hover:bg-accent/60 hover:text-foreground'
+        } ${expired ? 'opacity-50' : ''}`}
+      >
+        <span className="mt-0.5 shrink-0">{renderSortHandle(sess.id, sessionSortGroup(sess), title)}</span>
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex items-center justify-between gap-1.5">
             <span
-              role="status"
-              className="pointer-events-none absolute inset-y-0 right-0 my-auto flex h-5 w-5 items-center justify-center text-muted-foreground opacity-100 transition-opacity group-hover:opacity-0 [@media(hover:hover)]:group-focus-within/actions:opacity-0 [@media(hover:none)]:static"
+              className="flex min-w-0 flex-1 items-center gap-1.5"
+              title={channelLabel ? `${title} · ${channelLabel}` : title}
             >
-              <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
-              <span className="sr-only">会话运行中</span>
+              <span className="min-w-0 truncate leading-snug">{title}</span>
+              {channelLabel && (
+                <Badge
+                  variant="outline"
+                  className="shrink-0 rounded-md px-1.5 py-0 h-[18px] text-[10px] leading-none font-normal text-muted-foreground bg-muted/50 border-border/70"
+                >
+                  {channelLabel}
+                </Badge>
+              )}
             </span>
-          )}
-          <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity">
-            {renderPinButton('sessions', sess.id)}
-            <IconButton
-              aria-label="重命名会话"
-              size="icon-sm"
-              className="h-5 w-5 text-muted-foreground hover:text-foreground"
-              onClick={(event) => handleOpenRename(sess, event)}
-            >
-              <Pencil className="h-3 w-3" />
-            </IconButton>
-            <IconButton
-              aria-label="删除会话"
-              size="icon-sm"
-              className="h-5 w-5 text-muted-foreground hover:text-destructive"
-              onClick={(event) => {
-                event.stopPropagation()
-                setDeleteTarget(sess)
-              }}
-            >
-              <Trash2 className="h-3 w-3" />
-            </IconButton>
+            {renderSessionActions(sess, isRunning)}
+          </div>
+          <div
+            className="flex min-w-0 items-center gap-1 text-[12px] font-normal text-muted-foreground"
+            title={ownerLabel}
+          >
+            {ownerKind === 'project'
+              ? <Folder aria-hidden="true" className="h-3 w-3 shrink-0" />
+              : <Bot aria-hidden="true" className="h-3 w-3 shrink-0" />}
+            <span className="min-w-0 truncate leading-snug">{ownerLabel}</span>
           </div>
         </div>
       </div>
     )
   }
-  return { projectSortGroup, sorting, renderPinButton, renderSortHandle, renderSessionItem, pinnedProjects,
+
+  return { projectSortGroup, sorting, renderPinButton, renderSortHandle, renderSessionItem, renderPinnedSessionItem, pinnedProjects,
     dialogs: { renameTarget, setRenameTarget, isRenaming, handleRenameSubmit, renameValue, setRenameValue,
       deleteTarget, setDeleteTarget, isDeleting, handleDeleteSession } }
 }

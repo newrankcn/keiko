@@ -239,7 +239,7 @@ export class PiRecoveryService {
   private async fail(run: Run, errorReason: string): Promise<void> {
     await this.store.cancelPendingApprovalsAtomic(run.id, new Date().toISOString())
     await this.reconcileDanglingToolInvocations(run, false, errorReason)
-    const transitioned = await this.store.transitionRunStatus({ runId: run.id, fromStatuses: [run.status], toStatus: 'failed', patch: { errorReason }, event: { runId: run.id, seq: 0, type: 'run.failed', timestamp: new Date().toISOString(), data: { errorReason } } })
+    const transitioned = await this.store.transitionRunStatus({ runId: run.id, fromStatuses: [run.status], toStatus: 'failed', patch: { errorReason }, taskGroupPauseReason: 'restarted', event: { runId: run.id, seq: 0, type: 'run.failed', timestamp: new Date().toISOString(), data: { errorReason } } })
     if (transitioned) {
       reportRunFailure(this.onDiagnostic, {
         type: 'run.failed',
@@ -262,6 +262,7 @@ export class PiRecoveryService {
       fromStatuses: [run.status],
       toStatus: 'cancelled',
       patch: { errorReason: getRunCancelReason(run) },
+      taskGroupPauseReason: 'restarted',
       event: {
         runId: run.id,
         seq: 0,

@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm'
 import {
+  check,
   index,
   integer,
   sqliteTable,
@@ -18,6 +19,8 @@ import type {
   SessionStatus,
   AccessMode,
   ToolInvocationStatus,
+  TaskGroupStatus,
+  TodoItem,
 } from '@keiko/protocol'
 
 /** 实例级保险库记录；业务 ID 与名称各自唯一，密文与包装 DEK 绑定不可变 ID，明文秘密只短暂驻留内存。 */
@@ -167,6 +170,27 @@ export const runQuestions = sqliteTable('run_questions', {
 }, (table) => [
   unique('run_questions_call_unique').on(table.runId, table.toolCallId),
   uniqueIndex('idx_run_questions_pending').on(table.runId).where(sql`${table.status} = 'pending'`),
+])
+
+/** 会话级持久化任务组；单 active 条件唯一索引硬保证每会话至多一组处于活跃态，标题创建后固定。 */
+export const sessionTaskGroups = sqliteTable('session_task_groups', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  groupId: text('group_id').notNull(),
+  sessionId: text('session_id').notNull().references(() => sessions.id, { onDelete: 'cascade' }),
+  title: text('title').notNull(),
+  status: text('status').$type<TaskGroupStatus>().notNull(),
+  todos: text('todos', { mode: 'json' }).$type<readonly TodoItem[]>().notNull(),
+  lastRunId: text('last_run_id').references(() => runs.id, { onDelete: 'set null' }),
+  revision: integer('revision').notNull(),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+}, (table) => [
+  uniqueIndex('idx_session_task_groups_identity').on(table.sessionId, table.groupId),
+  uniqueIndex('idx_session_task_groups_active').on(table.sessionId).where(sql`${table.status} = 'active'`),
+  index('idx_session_task_groups_recent').on(table.sessionId, table.updatedAt, table.groupId),
+  check('chk_session_task_groups_status', sql`${table.status} IN ('active', 'paused', 'completed', 'cancelled')`),
+  check('chk_session_task_groups_revision', sql`${table.revision} > 0`),
+  check('chk_session_task_groups_todos', sql`json_valid(${table.todos}) AND json_type(${table.todos}) = 'array' AND json_array_length(${table.todos}) > 0`),
 ])
 
 /** 单次工具调用的审批事实；Run、工具名称和版本通过调用记录投影。 */

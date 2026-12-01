@@ -193,11 +193,11 @@ Web 对最后一轮失败或停止任务提供“重试”或“继续对话”�
 
 `question.requested` / `question.resolved` 均携带 `{ question: RunQuestion }`，resolved 区分 answered/skipped/cancelled/expired。`run.status_changed` 可附 questionId。对话视图增加 `questions` 和 `pendingQuestion`；刷新从已持久事件恢复，SSE 使用相同投影。重启复用原问题及答案，已完成工具结果只补齐 Pi 缺失上下文；终态不会被迟到回答推进。首版只允许顶层直接调用，Code Mode 内返回 QUESTION_FORBIDDEN。
 
-### 任务 Todo 规划
+### 任务 Todo 规划（会话任务组）
 
-普通新 Run 通过内置 `todowrite` 提交 `{ todos: [{ content, status }] }`，数组按实施流程排列；模型依序推进步骤，状态更新保留顺序，流程变更时才调整规划。每次成功调用代表完整列表，空数组清空。状态为 `pending/in_progress/completed/cancelled`；重复描述、空白描述、非法状态或多步进行中返回 `TOOL_ARGUMENT_INVALID`。描述按 150 个 Unicode 码点规范化，工具结果为 `{ todos }` 的 JSON 文本，仍存入现有工具调用结果。
+普通新 Run 通过内置 `todowrite` / `todoread`（契约版本 `task-group-v1`）管理会话级持久化任务组。新建传 `{ groupId: null, title, status, todos }`（`title` 创建后固定），更新传 `{ groupId, title: null, status, todos }`；`todos` 至少一条，按实施流程排列，状态为 `pending/in_progress/completed/cancelled`，描述按 150 个 Unicode 码点规范化且去重，至多一条 `in_progress`。`todowrite` 写入与工具结果在 `saveToolResultAtomic` 同事务落库到 `session_task_groups`，并同步发出公开 SSE 事件 `task_group.updated`（携带 `{ reason, group, currentTaskGroup }`）。
 
-无需新增 HTTP 接口、SSE 类型或任务表。实时页面在 `tool.finished.status = succeeded` 后，使用该调用已提交的参数和工具相同的规范化逻辑展示规划；刷新、历史及 Code Mode 子调用均从 `/conversation` 的 `tools` 正式记录恢复。待执行、失败、审批中或未知调用不覆盖上次成功列表。Web 输入区上方按步骤顺序显示可折叠列表、序号及进度，空数组或全部解决后隐藏；新消息隔离旧任务，继续同一 Run 保留最后一次成功规划，编辑则清除该轮旧规划。任务终态不自动改变条目，失败／停止／中断保留暂停展示。默认装配、策略与升级生效方式见[配置参考](../../configuration.md#任务-todo-规划)。
+`GET /v1/sessions/:sessionId/conversation` 返回 `currentTaskGroup`（优先 `active`，否则最近 `paused`，否则 `null`）。只读查询端点 `GET /v1/sessions/:sessionId/task-groups?cursor=...`（每页最多 20 条摘要，游标水位失效返回 `409 TASK_GROUP_CURSOR_INVALID`）与 `GET /v1/sessions/:sessionId/task-groups/:groupId` 供客户端按需浏览历史与暂停任务组。Run 结束、停止、失败或启动恢复时同事务将所接管的未完成 `active` 组收敛为 `paused`；`edit` 重开精准回滚本轮变更，`continue` 保留暂停现场。错误码 `52201–52203` 见[错误表](./errors.md#52200)，默认策略与上下文尾注见[配置参考](../../configuration.md#任务-todo-规划)。
 
 ### Code Mode
 

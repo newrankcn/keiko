@@ -1,6 +1,7 @@
 import { RUN_EVENT_TYPES, type RunEventType } from './event.js'
 import { parseToolExecutionContext } from './tool-execution-context.js'
 import { parseSessionInputQueueState, parseSessionInputRecord, type SessionInputRecord } from './session-input.js'
+import { parseTaskGroupStateRecord, TASK_GROUP_STATE_RECORD_TYPE } from './todo.js'
 
 /** 内置正文分类固定登记；外部 Custom 使用固定 Pi 类别，保留原始 JSON。 */
 export const CUSTOM_ENTRY_RECORD_TYPES = {
@@ -26,7 +27,7 @@ export const SESSION_INPUT_RECORD_TYPES = SESSION_INPUT_STATES.map((state) => `s
 export const TOOL_CONTEXT_RECORD_TYPES = ['tool.execution_context.definition', 'tool.execution_context.dispatch', 'tool.execution_context.authorization'] as const
 /** 物理分类与公开事件分类分开；内部记录不占 Run 序号。 */
 export type SessionRecordType = RunEventType | PiEntryRecordType | `session.input.${SessionInputRecord['state']}`
-  | 'session.input_queue' | 'session.idempotency' | typeof TOOL_CONTEXT_RECORD_TYPES[number]
+  | 'session.input_queue' | 'session.idempotency' | typeof TASK_GROUP_STATE_RECORD_TYPE | typeof TOOL_CONTEXT_RECORD_TYPES[number]
 
 /** 存储边界接收逻辑类别，并在同一正文快照上生成全部查询投影。 */
 export interface SessionRecordEnvelope {
@@ -63,6 +64,7 @@ export function sessionRecordMetadata(record: SessionRecordEnvelope): {
     type = `session.input.${data.state as SessionInputRecord['state']}`
     dataId = data.keyHash as string
   } else if (record.type === 'session.idempotency') dataId = data.keyHash as string
+  else if (record.type === TASK_GROUP_STATE_RECORD_TYPE) dataId = (data.group as { groupId: string }).groupId
   else if (record.type === 'tool.execution_context' || isToolContextRecordType(record.type)) {
     type = `tool.execution_context.${data.phase}` as typeof TOOL_CONTEXT_RECORD_TYPES[number]
   } else if (record.type === 'message.committed') dataId = (data.messageCommit as { messageId: string }).messageId
@@ -106,6 +108,9 @@ export function assertSessionRecord(record: SessionRecordEnvelope): void {
   } else if (record.type === 'session.idempotency') {
     if (record.sessionId !== null || record.runId !== null || record.seq !== null ||
         typeof data.keyHash !== 'string' || !/^[a-f0-9]{64}$/.test(data.keyHash) || !text(data.targetSessionId)) fail('idempotency')
+  } else if (record.type === TASK_GROUP_STATE_RECORD_TYPE) {
+    if (!text(record.sessionId) || record.seq !== null) fail('task group envelope')
+    parseTaskGroupStateRecord(data)
   } else if (record.type === 'session.input' || isSessionInputRecordType(record.type) || record.type === 'session.input_queue') {
     if (!text(record.sessionId) || record.runId !== null || record.seq !== null) fail('input envelope')
     if (record.type === 'session.input_queue') parseSessionInputQueueState(data)

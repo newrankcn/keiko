@@ -1,8 +1,9 @@
 import type Database from 'better-sqlite3'
-import { isRunTerminalStatus, parseQuestionItems, type RunCancelReason, type RunQuestion, type RunStatus, type Session } from '@keiko/protocol'
+import { isRunTerminalStatus, parseQuestionItems, type RunCancelReason, type RunQuestion, type RunStatus, type Session, type TaskGroupUpdatedEventData } from '@keiko/protocol'
 import { assertStoredRecord } from './sqlite-record-validation.js'
 import { stringifyStorageJson } from './sqlite-value-validation.js'
 import { SqliteSessionInputs } from './sqlite-session-inputs.js'
+import { SqliteTaskGroups } from './sqlite-task-groups.js'
 
 /** Web 与渠道共用的会话切换；必须和接收/排重处于同一事务，旧指针不匹配时拒绝覆盖。 */
 export function replaceSessionRoute(db: Database.Database, expectedSessionId: string | null, session: Session): void {
@@ -29,7 +30,7 @@ export function requestRunCancellation(db: Database.Database, runId: string, tim
   if (inputs.queue(run.sessionId)) inputs.pause(run.sessionId, 'USER_CANCELLED')
   let seq = (db.prepare('SELECT coalesce(max(seq),0) AS seq FROM run_events WHERE session_id = ? AND run_id = ? AND seq IS NOT NULL')
     .get(run.sessionId, runId) as { seq: number }).seq
-  const append = (type: 'question.resolved' | 'run.cancel_requested', data: unknown) => {
+  const append = (type: 'question.resolved' | 'task_group.updated' | 'run.cancel_requested', data: unknown) => {
     const record = { sessionId: run.sessionId, runId, seq: ++seq, type, timestamp, data }
     assertStoredRecord(db, record)
     db.prepare('INSERT INTO run_events (session_id, run_id, seq, type, timestamp, data) VALUES (?, ?, ?, ?, ?, ?)')
@@ -42,6 +43,12 @@ export function requestRunCancellation(db: Database.Database, runId: string, tim
       status: 'cancelled', answers: null, createdAt: row.createdAt, resolvedAt: timestamp }
     db.prepare("UPDATE run_questions SET status = 'cancelled', resolved_at = ? WHERE id = ?").run(timestamp, row.id)
     append('question.resolved', { question })
+  }
+  const paused = new SqliteTaskGroups(db).pauseForRun({ sessionId: run.sessionId, runId, reason: 'stopped', now: timestamp })
+  if (paused) {
+    append('task_group.updated', {
+      reason: paused.reason, group: paused.group, currentTaskGroup: paused.currentTaskGroup,
+    } satisfies TaskGroupUpdatedEventData)
   }
   append('run.cancel_requested', { reason })
   return true

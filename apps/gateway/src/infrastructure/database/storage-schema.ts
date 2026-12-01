@@ -14,6 +14,7 @@ import type {
 import {
   runApprovals,
   runQuestions,
+  sessionTaskGroups,
   channelSessionRoutes,
   attachments,
   projects,
@@ -92,6 +93,7 @@ export const agentDatabaseSchema = {
   toolInvocations,
   runApprovals,
   runQuestions,
+  sessionTaskGroups,
   runEvents,
   channelSessionRoutes,
   agentChannelMessages,

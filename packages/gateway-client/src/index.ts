@@ -22,6 +22,8 @@ import type {
   Session,
   SessionPlanDocument,
   SessionPlanSummary,
+  SessionTaskGroup,
+  SessionTaskGroupPage,
   SessionKey,
   SkillDiagnostic,
   VaultApprovalInput,
@@ -1225,6 +1227,23 @@ export class KeikoGatewayClient {
     if (input.before !== undefined) query.set('before', input.before)
     if (input.limit !== undefined) query.set('limit', String(input.limit))
     return this.request(`/v1/sessions/${encodeURIComponent(sessionId)}/conversation?${query.toString()}`, { signal })
+  }
+
+  /** 分页读取当前会话任务组摘要；游标失效时服务端返回 TASK_GROUP_CURSOR_INVALID。 */
+  listSessionTaskGroups(sessionId: string, cursor?: string, signal?: AbortSignal): Promise<SessionTaskGroupPage> {
+    const query = new URLSearchParams()
+    if (cursor !== undefined) query.set('cursor', cursor)
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return this.request(`/v1/sessions/${encodeURIComponent(sessionId)}/task-groups${suffix}`, { signal })
+  }
+
+  /** 读取当前会话指定任务组的完整步骤列表与状态。 */
+  async getSessionTaskGroup(sessionId: string, groupId: string, signal?: AbortSignal): Promise<SessionTaskGroup> {
+    const response = await this.request<{ taskGroup: SessionTaskGroup }>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/task-groups/${encodeURIComponent(groupId)}`,
+      { signal },
+    )
+    return response.taskGroup
   }
 
   /** 按正式提交记录 ID 续读消息；after 使用精确十进制字符串，起点为 "0"。 */
