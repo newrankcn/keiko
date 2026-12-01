@@ -151,6 +151,16 @@ jobs:
           name: keiko-core-${{ needs.build-core.outputs.version }}
           path: .keiko-release
 
+      - name: Cache Node.js and ripgrep archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/keiko/node-archives
+            ~/.cache/keiko/ripgrep-archives
+          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-${{ needs.build-core.outputs.linux_targets }}
+          restore-keys: |
+            keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-
+
       - name: Assemble Linux service bundles
         env:
           TARGETS: ${{ needs.build-core.outputs.linux_targets }}
@@ -201,6 +211,16 @@ jobs:
         with:
           name: keiko-core-${{ needs.build-core.outputs.version }}
           path: .keiko-release
+
+      - name: Cache Node.js and ripgrep archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/keiko/node-archives
+            ~/Library/Caches/keiko/ripgrep-archives
+          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-${{ needs.build-core.outputs.macos_targets }}
+          restore-keys: |
+            keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-
 
       - name: Assemble macOS service bundles
         env:
@@ -309,6 +329,16 @@ jobs:
         with:
           name: keiko-core-${{ needs.build-core.outputs.version }}
           path: .keiko-release
+
+      - name: Cache Node.js and ripgrep archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/keiko/cache/node-archives
+            ~/AppData/Local/keiko/cache/ripgrep-archives
+          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-${{ needs.build-core.outputs.windows_targets }}
+          restore-keys: |
+            keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-
 
       - name: Assemble Windows service bundles
         env:
@@ -512,13 +542,15 @@ jobs:
           OSS_ENDPOINT_OVERRIDE: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
         run: |
           export OSS_ENDPOINT="${OSS_ENDPOINT_OVERRIDE:-oss-${OSS_REGION}.aliyuncs.com}"
-          # 1. 先上传不可变版本产物、manifest.json 与 SHA256SUMS，确认全部成功后再推进渠道指针。
+          # 1. 先上传不可变版本产物、manifest.json 与 SHA256SUMS，确认全部成功后再推进渠道指针；对象显式设为公共读。
           ossutil cp -r -f \
             .keiko-release/oss-release/immutable/ \
             "oss://${OSS_BUCKET}/keiko/releases/" \
+            --acl public-read \
             --cache-control "public, max-age=31536000, immutable"
-          # 2. 最后上传各平台渠道指针，设置 no-cache 确保客户端及时发现新版本。
+          # 2. 最后上传各平台渠道指针，设置公共读与 no-cache 确保客户端及时发现新版本。
           ossutil cp -r -f \
             .keiko-release/oss-release/channels/ \
             "oss://${OSS_BUCKET}/keiko/releases/" \
+            --acl public-read \
             --cache-control "no-cache"

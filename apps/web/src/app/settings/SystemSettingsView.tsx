@@ -21,7 +21,7 @@ const channels: { value: KeikoUpdateChannel; label: string; description: string 
 ]
 const sources: { value: KeikoDistributionSourceId; label: string; description: string }[] = [
   { value: 'github', label: 'GitHub（官方源）', description: '从 GitHub Releases 检查与下载完整安装包，适合海外或已配置代理的网络环境。' },
-  { value: 'newrankcn', label: 'Newrank（国内镜像）', description: '从阿里云 OSS（open-obj.newrank.cn）检查与下载完整安装包，适合国内网络环境。' },
+  { value: 'newrankcn', label: 'Newrank（国内镜像）', description: '从阿里云 OSS（niop-github-obj.newrank.cn）检查与下载完整安装包，适合国内网络环境。' },
 ]
 const resultLabels = {
   update_available: '发现新版本', up_to_date: '已是最新版本', current_ahead: '当前版本高于该通道最新版本',
