@@ -97,9 +97,10 @@ Uninstall:
   both preserve business data; uninstall acceptance is not the final removal result
 
 Update options:
+  --source <name>       Use an official distribution source: github (default) or newrankcn
   --channel <tag>       Remember an OSS channel after success; stable maps to latest
   --target-version <v>  Install an exact update version without resolving the channel again
-  --registry <url>      Use and remember an update registry after success
+  --registry <url>      Use and remember a preset name or custom HTTPS update registry after success
                        Updates the managed CLI and existing Gateway; downgrades are refused`
 
 /**

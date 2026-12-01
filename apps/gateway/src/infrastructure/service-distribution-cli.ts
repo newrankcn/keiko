@@ -1,14 +1,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { KeikoSelectedDistribution, KeikoServiceInstallTransaction , KEIKO_DISTRIBUTION_TARGETS } from '@keiko/protocol/gateway'
-import { isKeikoDistributionVersion } from '@keiko/protocol/gateway'
+import { isKeikoDistributionSourceId, isKeikoDistributionVersion, KEIKO_DISTRIBUTION_SOURCES } from '@keiko/protocol/gateway'
 import { currentServiceBundle } from './service-bundle.js'
 import { currentServiceInstallation, serviceInstallDefaults } from './service-installation.js'
 import { assertSelectedDistribution, DEFAULT_DISTRIBUTION_SOURCE, selectDistribution } from './distribution-client.js'
 import { applyServiceDistribution } from './service-install-transaction.js'
 import { resolveStoragePaths } from './storage-path.js'
 import { readUpdateJson, assertUpdatePath } from './web-update-state.js'
-import { normalizeDirectChannel, directRegistry } from './registry-download.js'
+import { normalizeDirectChannel, directRegistry, environmentDistributionSource } from './registry-download.js'
 import { updateError } from './update-error.js'
 import { readUpdatePreferences } from './update-preferences.js'
 import { currentDesktopBundle } from './desktop-bundle.js'
@@ -61,8 +61,11 @@ export async function runServiceBundleUpdate(argv: readonly string[]): Promise<n
   if (currentDesktopBundle()) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '桌面随附服务只能随完整应用更新，不能单独运行 keiko update 替换。')
   const installation = currentServiceInstallation()
   if (!installation) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '当前不是受管完整服务包；普通 npm 安装请显式停机后使用 npm 升级。')
-  let source = process.env.KEIKO_REGISTRY ?? installation.current.source ?? DEFAULT_DISTRIBUTION_SOURCE
   const preferences = installation.dataRoot ? readUpdatePreferences(path.join(installation.dataRoot, 'config/update.json')) : undefined
+  const preferredSource = preferences?.source ? KEIKO_DISTRIBUTION_SOURCES[preferences.source] : undefined
+  let source = environmentDistributionSource() ?? preferredSource ?? installation.current.source ?? DEFAULT_DISTRIBUTION_SOURCE
+  let explicitSource = false
+  let explicitRegistry = false
   let channel = preferences?.channel ?? installation.current.channel
   let version: string | undefined
   let scope: 'user' | 'system' | undefined
@@ -73,12 +76,23 @@ export async function runServiceBundleUpdate(argv: readonly string[]): Promise<n
     if (option === '--json') { json = true; continue }
     const value = argv[++index]
     if (!value || value.startsWith('--')) throw updateError('KEIKO_CLI_INVALID_ARGUMENTS', '更新选项缺少值。')
-    if (option === '--registry') source = directRegistry(value)
+    if (option === '--source') {
+      if (!isKeikoDistributionSourceId(value)) throw updateError('KEIKO_CLI_INVALID_ARGUMENTS', `未知更新源：${value}（仅支持 github 或 newrankcn）。`)
+      explicitSource = true
+      source = KEIKO_DISTRIBUTION_SOURCES[value]
+    }
+    else if (option === '--registry') {
+      explicitRegistry = true
+      source = directRegistry(value)
+    }
     else if (option === '--channel') channel = normalizeDirectChannel(value)
     else if (option === '--target-version' && isKeikoDistributionVersion(value)) version = value
     else if (option === '--data-root') dataRoot = path.resolve(value)
     else if (option === '--scope' && process.platform === 'linux' && ['user', 'system'].includes(value)) scope = value as 'user' | 'system'
     else throw updateError('KEIKO_CLI_INVALID_ARGUMENTS', `未知或无效的更新选项：${option}`)
+  }
+  if (explicitSource && explicitRegistry) {
+    throw updateError('KEIKO_CLI_INVALID_ARGUMENTS', '--source 与 --registry 不能同时指定。')
   }
   const controller = new AbortController()
   const abort = () => controller.abort()

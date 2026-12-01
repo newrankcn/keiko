@@ -1,8 +1,50 @@
 import type { KeikoRelease } from './release.js'
 import type { KeikoDesktopHostRuntime } from './desktop.js'
 
+/** 官方预置发行源；默认使用 GitHub Releases，国内环境可切换至 Newrank 阿里云 OSS 镜像。 */
+export const KEIKO_DISTRIBUTION_SOURCES = {
+  github: 'https://github.com/newrankcn/keiko/releases/',
+  newrankcn: 'https://open-obj.newrank.cn/keiko/releases/',
+} as const
+
+/** 官方预置发行源标识列表。 */
+export const KEIKO_DISTRIBUTION_SOURCE_IDS = ['github', 'newrankcn'] as const
+export type KeikoDistributionSourceId = typeof KEIKO_DISTRIBUTION_SOURCE_IDS[number]
+
 /** 默认发行源（GitHub Releases）；仍支持通过显式配置切换到任意兼容静态 HTTPS 目录根。 */
-export const DEFAULT_KEIKO_DISTRIBUTION_SOURCE = 'https://github.com/newrankcn/keiko/releases/'
+export const DEFAULT_KEIKO_DISTRIBUTION_SOURCE = KEIKO_DISTRIBUTION_SOURCES.github
+
+/** 判断给定值是否为受控的官方预置发行源标识。 */
+export function isKeikoDistributionSourceId(value: unknown): value is KeikoDistributionSourceId {
+  return typeof value === 'string' && (KEIKO_DISTRIBUTION_SOURCE_IDS as readonly string[]).includes(value)
+}
+
+/**
+ * 将发行源参数解析为规范地址：命中官方预设名（`github` / `newrankcn`）时映射为对应 HTTPS 根，
+ * 其余值原样返回，交由调用方按 HTTPS URL 规则校验。
+ */
+export function resolveKeikoDistributionSource(value: string): string {
+  return isKeikoDistributionSourceId(value) ? KEIKO_DISTRIBUTION_SOURCES[value] : value
+}
+
+/**
+ * 反查指定发行源 URL 对应的官方预置源标识；规范化尾部斜杠后按精确 URL 匹配，
+ * 自定义第三方镜像或非法 URL 返回 `undefined`。
+ */
+export function identifyKeikoDistributionSource(source: string): KeikoDistributionSourceId | undefined {
+  let normalized: string
+  try {
+    const url = new URL(source)
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return undefined
+    normalized = `${url.href.replace(/\/+$/, '')}/`
+  } catch {
+    return undefined
+  }
+  for (const id of KEIKO_DISTRIBUTION_SOURCE_IDS) {
+    if (KEIKO_DISTRIBUTION_SOURCES[id] === normalized) return id
+  }
+  return undefined
+}
 
 /** 服务和桌面发行共同使用的目标；Linux 仅支持 glibc。 */
 export const KEIKO_DISTRIBUTION_TARGETS = [
