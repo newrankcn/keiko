@@ -535,7 +535,7 @@ jobs:
               --include '*.json' || true
           done
 
-      - name: Stage Aliyun OSS release assets (excluding installers)
+      - name: Stage Aliyun OSS release assets
         if: steps.oss_meta.outputs.enabled == 'true'
         run: |
           pnpm run release:stage:oss \
@@ -558,7 +558,7 @@ jobs:
             "oss://${OSS_BUCKET}/keiko/releases/" \
             --acl public-read \
             --cache-control "public, max-age=31536000, immutable"
-          # 2. 最后上传各平台渠道指针，设置公共读与 no-cache 确保客户端及时发现新版本。
+          # 2. 最后上传各平台渠道指针与国内镜像版安装脚本，设置公共读与 no-cache 确保客户端及时发现新版本。
           ossutil cp -r -f \
             .keiko-release/oss-release/channels/ \
             "oss://${OSS_BUCKET}/keiko/releases/" \

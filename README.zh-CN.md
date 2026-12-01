@@ -47,21 +47,21 @@ Keiko 支持 **macOS**、**Windows** 与 **Linux (glibc)**（均支持 `x64` 与
 **macOS / Linux (glibc)**（请使用普通服务账号执行，勿整体使用 `sudo`）：
 
 ```sh
-# 默认（GitHub Releases）
+# 国际源（GitHub Releases）
 curl -fsSL https://github.com/newrankcn/keiko/releases/download/channels/install.sh | bash
 
-# 国内镜像源（脚本仍从 GitHub 拉取，大体积安装包从阿里云 OSS 下载）
-curl -fsSL https://github.com/newrankcn/keiko/releases/download/channels/install.sh | bash -s -- --source newrankcn
+# 国内镜像源（阿里云 OSS 全链路，全程无需访问 GitHub）
+curl -fsSL https://niop-github-obj.newrank.cn/keiko/releases/install.sh | bash
 ```
 
 **Windows（PowerShell 5.1+）**：
 
 ```powershell
-# 默认（GitHub Releases）
+# 国际源（GitHub Releases）
 irm https://github.com/newrankcn/keiko/releases/download/channels/install.ps1 | iex
 
-# 国内镜像源（大体积安装包从阿里云 OSS 下载）
-& ([scriptblock]::Create((irm https://github.com/newrankcn/keiko/releases/download/channels/install.ps1))) -Source newrankcn
+# 国内镜像源（阿里云 OSS 全链路，全程无需访问 GitHub）
+irm https://niop-github-obj.newrank.cn/keiko/releases/install.ps1 | iex
 ```
 
 安装完成后常用管理命令：

@@ -14,6 +14,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $keikoWork = $null
+$script:KeikoDefaultSource = 'github'
 $script:KeikoDownloadLimit = 16777216L
 
 function Get-KeikoAuthorization([Uri] $Address) {
@@ -166,7 +167,9 @@ try {
         if (-not $resolved) { throw ('Unknown KEIKO_SOURCE: ' + $env:KEIKO_SOURCE + ' (supported: github, newrankcn)') }
         $Registry = $resolved
     } else {
-        $Registry = 'https://github.com/newrankcn/keiko/releases/'
+        $resolved = Resolve-KeikoPresetSource $script:KeikoDefaultSource
+        if (-not $resolved) { throw ('Unknown default source: ' + $script:KeikoDefaultSource) }
+        $Registry = $resolved
     }
     $Registry = $Registry.TrimEnd('/') + '/'
     $uri = [Uri] $Registry

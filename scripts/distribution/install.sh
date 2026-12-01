@@ -5,6 +5,7 @@ set -f
 umask 077
 export LC_ALL=C
 unset TAR_OPTIONS NODE_OPTIONS NODE_PATH NODE_REPL_EXTERNAL_MODULE
+keiko_default_source=github
 keiko_source=
 keiko_registry_arg=
 keiko_registry=
@@ -29,12 +30,12 @@ fi
 while [[ $# -gt 0 ]]; do
   case $1 in
     --help|-h)
-      cat <<'HELP'
+      cat <<HELP
 Keiko service installer v2 (distribution manifest v2)
 Usage: bash install.sh [--source github|newrankcn] [--version <version>] [--channel <channel>]
   [--registry <preset-or-https-root>] [--install-dir <path>] [--bin-dir <path>]
   [--data-root <path>] [--scope user|system] [--cli-only] [--no-modify-path]
-Sources: github (default, GitHub Releases), newrankcn (Aliyun OSS mirror for China).
+Sources: github (GitHub Releases), newrankcn (Aliyun OSS mirror for China); default: $keiko_default_source.
 Requires Bash, curl, tar, awk and OpenSSL; does not require an installed Node/npm.
 HELP
       exit 0 ;;
@@ -94,7 +95,7 @@ elif [[ -n ${KEIKO_REGISTRY:-} ]]; then
 elif [[ -n ${KEIKO_SOURCE:-} ]]; then
   keiko_registry=$(keiko_resolve_preset "$KEIKO_SOURCE") || keiko_die "Unknown KEIKO_SOURCE: $KEIKO_SOURCE (supported: github, newrankcn)"
 else
-  keiko_registry='https://github.com/newrankcn/keiko/releases/'
+  keiko_registry=$(keiko_resolve_preset "$keiko_default_source") || keiko_die "Unknown default source: $keiko_default_source"
 fi
 keiko_registry=${keiko_registry%/}/
 keiko_parent=$(dirname -- "$keiko_install_dir")

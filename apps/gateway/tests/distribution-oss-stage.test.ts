@@ -29,7 +29,7 @@ afterEach(() => {
 })
 
 describe('Aliyun OSS release staging', () => {
-  it('stages verified immutable artifacts and merged channels while excluding install scripts', () => {
+  it('stages verified immutable artifacts, merged channels, and newrankcn-default installers', () => {
     const workspace = createTempDir()
     const releaseDir = path.join(workspace, 'release')
     const outputDir = path.join(workspace, 'out')
@@ -43,10 +43,6 @@ describe('Aliyun OSS release staging', () => {
     const targetVersionDir = path.join(releaseDir, target, version)
     fs.mkdirSync(targetVersionDir, { recursive: true })
     fs.writeFileSync(path.join(targetVersionDir, archiveName), archiveBytes)
-
-    // 即使 release/ 根下存在安装脚本，整理阶段也必须排除它们（脚本仅留 GitHub Releases）。
-    fs.writeFileSync(path.join(releaseDir, 'install.sh'), '#!/usr/bin/env bash\n')
-    fs.writeFileSync(path.join(releaseDir, 'install.ps1'), '# installer\n')
 
     const versionManifest = {
       schemaVersion: 2,
@@ -136,6 +132,8 @@ describe('Aliyun OSS release staging', () => {
     expect(summary.channelFiles).toEqual([
       'darwin-arm64/channels/beta.json',
       `${target}/channels/stable.json`,
+      'install.sh',
+      'install.ps1',
     ])
 
     // 不可变产物内容与清单字节完全一致。
@@ -143,11 +141,15 @@ describe('Aliyun OSS release staging', () => {
     expect(sha256(stagedManifest)).toBe(manifestDigest)
     expect(fs.readFileSync(path.join(outputDir, 'immutable', target, version, archiveName))).toEqual(archiveBytes)
 
-    // 安装脚本绝不能进入 OSS 输出目录。
+    // 安装脚本仅输出至 channels/（配合 no-cache 策略）且默认源切换为 newrankcn，不进入 immutable/。
     expect(fs.existsSync(path.join(outputDir, 'immutable', 'install.sh'))).toBe(false)
     expect(fs.existsSync(path.join(outputDir, 'immutable', 'install.ps1'))).toBe(false)
-    expect(fs.existsSync(path.join(outputDir, 'channels', 'install.sh'))).toBe(false)
-    expect(fs.existsSync(path.join(outputDir, 'channels', 'install.ps1'))).toBe(false)
+    const stagedSh = fs.readFileSync(path.join(outputDir, 'channels', 'install.sh'), 'utf8')
+    const stagedPs1 = fs.readFileSync(path.join(outputDir, 'channels', 'install.ps1'), 'utf8')
+    expect(stagedSh).toContain('keiko_default_source=newrankcn')
+    expect(stagedSh).not.toContain('keiko_default_source=github')
+    expect(stagedPs1).toContain("$script:KeikoDefaultSource = 'newrankcn'")
+    expect(stagedPs1).not.toContain("$script:KeikoDefaultSource = 'github'")
   })
 
   it('rejects tampered artifacts whose digest does not match manifest.json', () => {
