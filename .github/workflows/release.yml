@@ -44,6 +44,9 @@ jobs:
       linux_targets: ${{ steps.meta.outputs.linux_targets }}
       macos_targets: ${{ steps.meta.outputs.macos_targets }}
       windows_targets: ${{ steps.meta.outputs.windows_targets }}
+      linux_targets_key: ${{ steps.meta.outputs.linux_targets_key }}
+      macos_targets_key: ${{ steps.meta.outputs.macos_targets_key }}
+      windows_targets_key: ${{ steps.meta.outputs.windows_targets_key }}
       build_desktop: ${{ steps.meta.outputs.build_desktop }}
     steps:
       - name: Checkout repository
@@ -92,12 +95,19 @@ jobs:
             console.error('At least one target must be selected')
             process.exit(1)
           }
+          const linuxTargets = selected.filter((t) => t.startsWith('linux-'))
+          const macosTargets = selected.filter((t) => t.startsWith('darwin-'))
+          const windowsTargets = selected.filter((t) => t.startsWith('win32-'))
+          const cacheKey = (list) => [...list].sort().join('_')
           const out = [
             `version=${version}`,
             `tag=${tag}`,
-            `linux_targets=${selected.filter((t) => t.startsWith('linux-')).join(',')}`,
-            `macos_targets=${selected.filter((t) => t.startsWith('darwin-')).join(',')}`,
-            `windows_targets=${selected.filter((t) => t.startsWith('win32-')).join(',')}`,
+            `linux_targets=${linuxTargets.join(',')}`,
+            `macos_targets=${macosTargets.join(',')}`,
+            `windows_targets=${windowsTargets.join(',')}`,
+            `linux_targets_key=${cacheKey(linuxTargets)}`,
+            `macos_targets_key=${cacheKey(macosTargets)}`,
+            `windows_targets_key=${cacheKey(windowsTargets)}`,
             `build_desktop=${process.env.INPUT_DESKTOP === 'false' ? 'false' : 'true'}`,
           ].join('\n') + '\n'
           fs.appendFileSync(process.env.GITHUB_OUTPUT, out)
@@ -157,7 +167,7 @@ jobs:
           path: |
             ~/.cache/keiko/node-archives
             ~/.cache/keiko/ripgrep-archives
-          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-${{ needs.build-core.outputs.linux_targets }}
+          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-${{ needs.build-core.outputs.linux_targets_key }}
           restore-keys: |
             keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-
 
@@ -218,7 +228,7 @@ jobs:
           path: |
             ~/Library/Caches/keiko/node-archives
             ~/Library/Caches/keiko/ripgrep-archives
-          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-${{ needs.build-core.outputs.macos_targets }}
+          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-${{ needs.build-core.outputs.macos_targets_key }}
           restore-keys: |
             keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-
 
@@ -336,7 +346,7 @@ jobs:
           path: |
             ~/AppData/Local/keiko/cache/node-archives
             ~/AppData/Local/keiko/cache/ripgrep-archives
-          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-${{ needs.build-core.outputs.windows_targets }}
+          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-${{ needs.build-core.outputs.windows_targets_key }}
           restore-keys: |
             keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-
 
