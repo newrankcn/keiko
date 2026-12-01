@@ -23,6 +23,8 @@ import type {
   CreateSessionOptions,
   GatewayStatusResponse,
   GitStatus,
+  GitStatusBatchResult,
+  BatchGitDirectoriesInput,
   GlobalSkillListResponse,
   SessionListItem,
   SessionMessageView,
@@ -299,6 +301,11 @@ export function applyUpdate(idempotencyKey: string, input: ApplyKeikoUpdateInput
 /** 从 Gateway 读取已授权目录的 Git 状态，切换目录时可取消请求。 */
 export function getGitStatus(agentId: string, path: string, signal?: AbortSignal, access?: import('@keiko/protocol/gateway').DirectoryAccessContext): Promise<GitStatus> {
   return gatewayClient.getGitStatus(agentId, path, signal, access)
+}
+
+/** 批量读取多个已授权目录的只读 Git 状态，切换上下文时可取消请求。 */
+export function getGitStatusBatch(input: BatchGitDirectoriesInput, signal?: AbortSignal): Promise<GitStatusBatchResult> {
+  return gatewayClient.getGitStatusBatch(input, signal)
 }
 
 /** 查询可归组会话的项目。 */

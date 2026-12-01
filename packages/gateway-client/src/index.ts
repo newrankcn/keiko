@@ -67,7 +67,10 @@ import type {
   GatewayBrowserCredential,
   RedeemGatewayBrowserAuthorizationInput,
   GitStatus,
+  GitStatusBatchResult,
   GitChanges,
+  GitChangesBatchResult,
+  BatchGitDirectoriesInput,
   GitDirectoryInput,
   GitFileDiffInput,
   GitFileDiff,
@@ -421,12 +424,22 @@ export class KeikoGatewayClient {
     return this.request(`/v1/system/git-status?${query}`, { signal })
   }
 
+  /** 批量查询多个目录的只读 Git 分支状态；单目录不可访问时返回 unavailable。 */
+  getGitStatusBatch(input: BatchGitDirectoriesInput, signal?: AbortSignal): Promise<GitStatusBatchResult> {
+    return this.request('/v1/system/git-status/batch', { method: 'POST', body: JSON.stringify(input), signal })
+  }
+
   /** 读取已授权目录的未提交改动摘要；只读，不修改暂存区。 */
   getGitChanges(input: GitDirectoryInput, signal?: AbortSignal): Promise<GitChanges> {
     const query = new URLSearchParams({ agentId: input.agentId, path: input.path })
     if (input.sessionId) query.set('sessionId', input.sessionId)
     if (input.permissionMode != null) query.set('permissionMode', input.permissionMode)
     return this.request(`/v1/system/git-changes?${query}`, { signal })
+  }
+
+  /** 批量读取多个已授权目录的未提交改动摘要；单目录失败不影响其余目录返回。 */
+  getGitChangesBatch(input: BatchGitDirectoriesInput, signal?: AbortSignal): Promise<GitChangesBatchResult> {
+    return this.request('/v1/system/git-changes/batch', { method: 'POST', body: JSON.stringify(input), signal })
   }
 
   /** 读取单个未提交文件相对 HEAD 的差异；只读，受保护目录内的文件会被拒绝。 */
