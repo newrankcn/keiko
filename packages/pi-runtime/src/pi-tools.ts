@@ -25,7 +25,6 @@ import {
 import { executeTrackedFileTool, getToolFileChange } from './file-change-tracking.js'
 import { createLocalEditDefinition } from './edit-tool.js'
 import { createLocalFindDefinition, createLocalGrepDefinition } from './search-tools.js'
-import { createTodoWriteTool } from './todo-write-tool.js'
 import { isShellTool } from './tool-timeout.js'
 import type { SkillResourceDescription, Tool, ToolContext, ToolEffect, ToolResult } from '@keiko/protocol'
 
@@ -152,19 +151,16 @@ function createKeikoGrepDefinition(cwd: string, redactSecrets?: (value: string) 
 }
 
 /**
- * 创建由 Keiko 策略层管控的 Pi 契约工具与任务规划工具。
+ * 创建由 Keiko 策略层管控的 Pi 原生文件与命令工具。
  * 命令工具沿用 Pi 的宿主环境继承与跨平台 PATH 处理，但不注入 Pi 会话元数据。
  * 工厂统一提供描述与简介，保证注册目录和模型声明使用相同文案。
  */
 export function createPiTools(): Tool[] {
-  return [
-    ...factories.map(({ effect, create, description, promptSnippet }) => new PiBuiltinTool(effect, (cwd) => ({
-      ...create(cwd),
-      description,
-      promptSnippet,
-    }))),
-    createTodoWriteTool(),
-  ]
+  return factories.map(({ effect, create, description, promptSnippet }) => new PiBuiltinTool(effect, (cwd) => ({
+    ...create(cwd),
+    description,
+    promptSnippet,
+  })))
 }
 
 /** Pi 工具契约适配器；在 Keiko 授权与持久化边界内装配原生操作及宿主维护的搜索、编辑实现。 */

@@ -5,7 +5,7 @@ import type {
   UpdateMcpServerInput,
 } from '@keiko/protocol/gateway'
 import type { McpServerService } from '../../../infrastructure/mcp-server-service.js'
-import { parsePositiveVersion, resolveIfMatch, setEntityTag } from '../concurrency.js'
+import { parseIfMatch, parsePositiveVersion, setEntityTag } from '../concurrency.js'
 
 /** 注册 MCP Server 与 Tool Catalog 管理端点。 */
 export function registerMcpRoutes(app: FastifyInstance, service: McpServerService): void {
@@ -26,10 +26,10 @@ export function registerMcpRoutes(app: FastifyInstance, service: McpServerServic
 
   app.post('/v1/mcp/servers/:serverId', async (request, reply) => {
     const { serverId } = request.params as { serverId: string }
-    const raw = requireBody<Partial<UpdateMcpServerInput>>(request.body)
-    const expected = resolveIfMatch(request, raw.expectedVersion, true)
-    const expectedVersion = expected !== undefined ? parsePositiveVersion(expected) : null
-    if (expectedVersion === null) throw invalidArguments('If-Match 或 expectedVersion 必须是正整数')
+    const raw = requireBody<Record<string, unknown>>(request.body)
+    if ('expectedVersion' in raw) throw invalidArguments('expectedVersion 请求体字段已移除，请通过 If-Match 请求头传递版本')
+    const expectedVersion = parsePositiveVersion(parseIfMatch(request))
+    if (expectedVersion === null) throw invalidArguments('If-Match 必须是正整数')
     const server = await service.updateServer(serverId, { ...raw, expectedVersion } as UpdateMcpServerInput)
     setEntityTag(reply, server.version)
     return { server }
@@ -37,10 +37,10 @@ export function registerMcpRoutes(app: FastifyInstance, service: McpServerServic
 
   app.delete('/v1/mcp/servers/:serverId', async (request, reply) => {
     const { serverId } = request.params as { serverId: string }
-    const { expectedVersion: queryVersion } = request.query as { expectedVersion?: string }
-    const expected = resolveIfMatch(request, queryVersion, true)
-    const version = expected !== undefined ? parsePositiveVersion(expected) : null
-    if (version === null) throw invalidArguments('If-Match 或 expectedVersion 必须是正整数')
+    const query = request.query as Record<string, unknown>
+    if (query.expectedVersion !== undefined) throw invalidArguments('expectedVersion 查询参数已移除，请通过 If-Match 请求头传递版本')
+    const version = parsePositiveVersion(parseIfMatch(request))
+    if (version === null) throw invalidArguments('If-Match 必须是正整数')
     await service.deleteServer(serverId, version)
     return reply.status(200).send(gatewaySuccess(null))
   })

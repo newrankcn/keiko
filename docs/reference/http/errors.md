@@ -96,6 +96,8 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 50006 | `UNSUPPORTED_MEDIA_TYPE` | 415 | 不支持的请求内容类型 |
 | 50007 | `HTTP_REQUEST_ERROR` | 400 | HTTP 请求不合法 |
 | 50008 | `SETTINGS_INVALID` | 400 | 配置不合法 |
+| 50009 | `RESOURCE_VERSION_CONFLICT` | 409 | 资源已被其他操作修改，请刷新后重试 |
+| 50010 | `PRECONDITION_REQUIRED` | 428 | 本次写入缺少版本标识，请刷新后重试 |
 
 <a id="50100"></a>
 
@@ -547,3 +549,15 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 52107 | `BACKUP_FAILED` | 500 | 备份导出或恢复准备失败 |
 
 接口契约与目录边界见[整机数据备份与导入恢复 API](./backups.md)。错误消息与诊断日志不得包含备份口令、凭据或密钥材料。
+
+<a id="52200"></a>
+
+## 会话任务组
+
+| code | 内部标识 | HTTP | 默认说明 |
+| --- | --- | --- | --- |
+| 52201 | `TASK_GROUP_NOT_FOUND` | 404 | 任务组不存在或不属于当前会话 |
+| 52202 | `TASK_GROUP_CONFLICT` | 409 | 任务组状态已变化或已结束，无法继续修改 |
+| 52203 | `TASK_GROUP_CURSOR_INVALID` | 409 | 任务列表已变化，请重新读取第一页 |
+
+任务组工具与查询接口见 [Run API](./runs.md#任务-todo-规划会话任务组) 与 [Session API](./sessions.md#会话任务组只读查询)。

@@ -203,8 +203,8 @@ data / 行为说明：`200 OK`，返回 `{ server: McpServerView, tools: McpTool
 | 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
 | --- | --- | --- | --- | --- |
 | header | `Content-Type` | `string` | 是 | application/json |
+| header | `If-Match` | `string` | 是 | 强 ETag 格式的正整数版本号（例如 `"1"`），必须使用最新读取值；缺失返回 `428 PRECONDITION_REQUIRED` |
 | path | `serverId` | `string` | 是 | 路由目标标识 |
-| body | `expectedVersion` | `number` | 是 | 期望资源版本；必须使用最新读取值 |
 | body | `name` | `string` | 否 | 显示名称或资源名称 |
 | body | `enabled` | `boolean` | 否 | 是否启用 |
 | body | `transport` | `McpTransportConfig` | 否 | MCP 传输配置；凭据仅通过 credentials 单独更新 |
@@ -238,8 +238,8 @@ data / 行为说明：`200 OK`，返回 `{ server: McpServerView }`；客户端�
 
 | 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
 | --- | --- | --- | --- | --- |
+| header | `If-Match` | `string` | 是 | 强 ETag 格式的正整数版本号（例如 `"1"`）；缺失返回 `428 PRECONDITION_REQUIRED` |
 | path | `serverId` | `string` | 是 | 路由目标标识 |
-| query | `expectedVersion` | `integer` | 是 | 读取取得的正整数版本 |
 | body | `—` | `—` | 否 | 无请求体 |
 
 **响应字段**

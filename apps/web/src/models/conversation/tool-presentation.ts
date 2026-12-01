@@ -14,6 +14,7 @@ interface ToolKind {
 const TOOL_KINDS: Readonly<Record<string, ToolKind>> = {
   codemode: { category: '脚本编排', running: '正在执行脚本', completed: '脚本', targetKey: '', icon: 'terminal' },
   todowrite: { category: '任务规划', running: '正在更新任务规划', completed: '已更新任务规划', targetKey: '', icon: 'plan' },
+  todoread: { category: '任务读取', running: '正在读取任务规划', completed: '已读取任务规划', targetKey: '', icon: 'plan' },
   plan_list: { category: '计划列表', running: '正在查询计划文档', completed: '已查询计划文档', targetKey: '', icon: 'plan' },
   plan_get: { category: '计划读取', running: '正在读取计划文档', completed: '已读取计划文档', targetKey: 'planId', icon: 'plan' },
   plan_write: { category: '计划保存', running: '正在保存计划文档', completed: '已保存计划文档', targetKey: 'title', icon: 'plan' },

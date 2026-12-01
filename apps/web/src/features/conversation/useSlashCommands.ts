@@ -70,9 +70,10 @@ export function useSlashCommands(options: {
   useEffect(() => () => {
     if (selectionFrame.current !== null) cancelAnimationFrame(selectionFrame.current)
   }, [])
+  const activeEntryId = activeEntry?.id
   useEffect(() => {
-    if (open && activeEntry) document.getElementById(`${listId}-${activeIndex}`)?.scrollIntoView({ block: 'nearest' })
-  }, [open, activeEntry?.id, activeIndex, listId])
+    if (open && activeEntryId) document.getElementById(`${listId}-${activeIndex}`)?.scrollIntoView({ block: 'nearest' })
+  }, [open, activeEntryId, activeIndex, listId])
 
   const sync = (value: string, start: number, end: number) => {
     if (disabled) { close(); return }

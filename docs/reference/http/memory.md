@@ -149,9 +149,9 @@ data / 行为说明：`200 OK`，返回 `MemoryDocument`：`{ agentId, path, rev
 | 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
 | --- | --- | --- | --- | --- |
 | header | `Content-Type` | `string` | 是 | application/json |
+| header | `If-Match` / `If-None-Match` | `string` | 是 | 更新传 `If-Match: "<revision>"`，独占新建传 `If-None-Match: *`；两者互斥，均缺失返回 `428 PRECONDITION_REQUIRED` |
 | path | `agentId` | `string` | 是 | 所属或目标 Agent ID，规范小写 |
 | query | `path` | `string` | 是 | 合法相对路径或资源路径，具体范围见模块约束 |
-| body | `expectedRevision` | `string \| null` | 是 | 期望修订；与服务端当前版本不符时拒绝更新 |
 | body | `content` | `string` | 是 | 完整正文 |
 
 完整请求结构：[WriteMemoryDocumentInput](./schemas.md#writememorydocumentinput)。
@@ -185,9 +185,9 @@ data / 行为说明：`200 OK`，返回 `{ agentId, path, revision, result }`；
 
 | 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
 | --- | --- | --- | --- | --- |
+| header | `If-Match` | `string` | 是 | 强 ETag 格式的期望修订；缺失返回 `428 PRECONDITION_REQUIRED`，与服务端当前版本不符时拒绝删除 |
 | path | `agentId` | `string` | 是 | 所属或目标 Agent ID，规范小写 |
 | query | `path` | `string` | 是 | 合法相对路径或资源路径，具体范围见模块约束 |
-| query | `expectedRevision` | `string` | 是 | 期望修订；与服务端当前版本不符时拒绝更新 |
 | body | `—` | `—` | 否 | 无请求体 |
 
 **响应字段**
@@ -626,9 +626,9 @@ data / 行为说明：`200 OK`，返回 `CurationPreview`：`{ job, candidates: 
 | 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
 | --- | --- | --- | --- | --- |
 | header | `Content-Type` | `string` | 是 | application/json |
+| header | `If-Match` | `string` | 是 | 强 ETag 格式的任务期望修订；缺失返回 `428 PRECONDITION_REQUIRED` |
 | path | `agentId` | `string` | 是 | 所属或目标 Agent ID，规范小写 |
 | path | `jobId` | `string` | 是 | 路由目标标识 |
-| body | `expectedRevision` | `string` | 是 | 期望修订；与服务端当前版本不符时拒绝更新 |
 | body | `indices` | `number[]` | 是 | 要接受的候选 index 数组，非空、不重复，最多 5 项 |
 
 完整请求结构：[ApplyCurationInput](./schemas.md#applycurationinput)。
@@ -660,10 +660,10 @@ data / 行为说明：`200 OK`，返回更新后的 `CurationPreview`：`{ job, 
 
 | 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
 | --- | --- | --- | --- | --- |
-| header | `Content-Type` | `string` | 是 | application/json |
+| header | `If-Match` | `string` | 是 | 强 ETag 格式的任务期望修订；缺失返回 `428 PRECONDITION_REQUIRED` |
 | path | `agentId` | `string` | 是 | 所属或目标 Agent ID，规范小写 |
 | path | `jobId` | `string` | 是 | 路由目标标识 |
-| body | `expectedRevision` | `string` | 是 | 期望修订；与服务端当前版本不符时拒绝更新 |
+| body | `—` | `—` | 否 | 无请求体 |
 
 **响应字段**
 
@@ -710,10 +710,10 @@ data / 行为说明：`200 OK`，直接返回更新后的 `CurationJobSummary`�
 
 | 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
 | --- | --- | --- | --- | --- |
-| header | `Content-Type` | `string` | 是 | application/json |
+| header | `If-Match` | `string` | 是 | 强 ETag 格式的任务期望修订；缺失返回 `428 PRECONDITION_REQUIRED` |
 | path | `agentId` | `string` | 是 | 所属或目标 Agent ID，规范小写 |
 | path | `jobId` | `string` | 是 | 路由目标标识 |
-| body | `expectedRevision` | `string` | 是 | 期望修订；与服务端当前版本不符时拒绝更新 |
+| body | `—` | `—` | 否 | 无请求体 |
 
 **响应字段**
 

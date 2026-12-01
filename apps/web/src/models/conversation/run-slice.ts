@@ -1,5 +1,5 @@
 import type { StateCreator } from 'zustand/vanilla'
-import type { Run, Approval, RunEvent, RunQuestion } from '@keiko/protocol/domain'
+import type { Run, Approval, RunEvent, RunQuestion, SessionTaskGroup, TaskGroupUpdatedEventData } from '@keiko/protocol/domain'
 import { isRunTerminalStatus } from '@keiko/protocol/domain'
 import { reduceConversationEvent } from '@keiko/protocol/gateway'
 import type { SessionPerformance, ConversationContextUsage, ConversationRunView, ConversationSnapshot } from '@keiko/protocol/gateway'
@@ -12,6 +12,7 @@ export const EMPTY_RUN_STATE = {
   conversationCursor: null as string | null,
   contextUsage: null as ConversationContextUsage | null,
   performance: null as SessionPerformance | null,
+  currentTaskGroup: null as SessionTaskGroup | null,
   activeRun: null as Run | null,
   pendingApproval: null as Approval | null,
   pendingQuestion: null as RunQuestion | null,
@@ -24,6 +25,7 @@ export interface RunSlice {
   conversationCursor: string | null
   contextUsage: ConversationContextUsage | null
   performance: SessionPerformance | null
+  currentTaskGroup: SessionTaskGroup | null
   activeRun: Run | null
   pendingApproval: Approval | null
   pendingQuestion: RunQuestion | null
@@ -55,9 +57,17 @@ export const createRunSlice: StateCreator<AppStore, [], [], RunSlice> = (set) =>
       byId.set(incoming.run.id, prior?.lastEventSeq === incoming.lastEventSeq &&
         JSON.stringify(prior) === JSON.stringify(incoming) ? prior : incoming)
     }
+    let currentTaskGroup = prepend && sameSession ? state.currentTaskGroup : (snapshot.currentTaskGroup ?? null)
     for (const event of replay) {
       const view = byId.get(event.runId)
-      if (view) byId.set(event.runId, reduceConversationEvent(view, event))
+      if (!view) continue
+      const next = reduceConversationEvent(view, event)
+      if (next !== view) {
+        byId.set(event.runId, next)
+        if (event.type === 'task_group.updated') {
+          currentTaskGroup = (event.data as TaskGroupUpdatedEventData).currentTaskGroup
+        }
+      }
     }
     const views = [...byId.values()].sort((a, b) => a.run.createdAt !== b.run.createdAt
       ? a.run.createdAt < b.run.createdAt ? -1 : 1 : a.run.id === b.run.id ? 0 : a.run.id < b.run.id ? -1 : 1)
@@ -72,17 +82,28 @@ export const createRunSlice: StateCreator<AppStore, [], [], RunSlice> = (set) =>
       } : {}),
       contextUsage: prepend && sameSession ? state.contextUsage : snapshot.contextUsage ?? null,
       performance: prepend && sameSession ? state.performance : snapshot.performance ?? null,
+      currentTaskGroup,
       conversationCursor: prepend || !hasOlder || !overlaps ? snapshot.nextCursor : state.conversationCursor,
       ...executionState(views) }
   }),
   applyRunEvents: (events) => set((state) => {
     if (state.conversationSessionId !== state.currentSessionId) return state
     let changed = false
+    let currentTaskGroup = state.currentTaskGroup
     const views = state.conversationRuns.map((view) => {
-      const next = events.reduce(reduceConversationEvent, view)
-      changed ||= next !== view
-      return next
+      let current = view
+      for (const event of events) {
+        const next = reduceConversationEvent(current, event)
+        if (next !== current) {
+          changed = true
+          current = next
+          if (event.type === 'task_group.updated') {
+            currentTaskGroup = (event.data as TaskGroupUpdatedEventData).currentTaskGroup
+          }
+        }
+      }
+      return current
     })
-    return changed ? { conversationRuns: views, ...executionState(views) } : state
+    return changed ? { conversationRuns: views, currentTaskGroup, ...executionState(views) } : state
   }),
 })

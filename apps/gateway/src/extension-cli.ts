@@ -47,8 +47,18 @@ export async function runExtensionCli(argv: readonly string[]): Promise<number> 
     }
     try { await offline.reconcileOfflineExtensions() } catch (error) { await offline.stop(); throw error }
   }
-  const api = async <T>(method: string, route: string, body?: unknown): Promise<T> => {
-    const response = await fetch(`${base}${route}`, { method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Keiko-Client': 'cli' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(route === '/v1/extensions/install' ? 120_000 : 30_000) })
+  const api = async <T>(method: string, route: string, body?: unknown, ifMatch?: string): Promise<T> => {
+    const response = await fetch(`${base}${route}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(ifMatch === undefined ? {} : { 'If-Match': `"${ifMatch}"` }),
+        'X-Keiko-Client': 'cli',
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(route === '/v1/extensions/install' ? 120_000 : 30_000),
+    })
     const result: unknown = await response.json().catch(() => null)
     if (!isGatewayResponse(result)) throw extensionError('GATEWAY_PROTOCOL_MISMATCH', 'Gateway 响应包络不兼容')
     if (!response.ok || result.code !== 0) {
@@ -66,8 +76,8 @@ export async function runExtensionCli(argv: readonly string[]): Promise<number> 
       const status = await api<ExtensionHostStatus>('GET', '/v1/extension-host')
       if (command === 'host') { print(status); return 0 }
       const accepted = await api<ExtensionHostOperationResponse>('POST', '/v1/extension-host/restart', {
-        expectedRevision: status.settingsRevision, expectedTargetFingerprint: status.targetFingerprint,
-      })
+        expectedTargetFingerprint: status.targetFingerprint,
+      }, status.settingsRevision)
       let operation = accepted.operation
       const deadline = Date.now() + 30000
       while (!['committed', 'blocked', 'failed'].includes(operation.phase)) {
@@ -85,8 +95,11 @@ export async function runExtensionCli(argv: readonly string[]): Promise<number> 
       const local = command === 'install' && (id.endsWith('.tgz') || path.isAbsolute(id) || /^\.\.?(?:[/\\]|$)/.test(id))
       const source = /^https?:\/\//i.test(id) ? { kind: 'url' as const, url: id } :
         local ? { kind: 'local' as const, path: path.resolve(id) } : { kind: 'registry' as const, spec: id }
-      const request: ExtensionInstallRequest = { ...(command === 'update' ? { extensionId: id } : {}), source, dryRun: true, expectedRevision: state.settingsRevision }
-      const preview = offline ? await offline.extensions.install(request) : await api<Awaited<ReturnType<ExtensionManager['install']>>>('POST', '/v1/extensions/install', request)
+      const payload = { ...(command === 'update' ? { extensionId: id } : {}), source, dryRun: true as const }
+      const request: ExtensionInstallRequest = { ...payload, expectedRevision: state.settingsRevision }
+      const preview = offline
+        ? await offline.extensions.install(request)
+        : await api<Awaited<ReturnType<ExtensionManager['install']>>>('POST', '/v1/extensions/install', payload, state.settingsRevision)
       print({ current, preview, affectsActiveExtension: current?.status === 'active' })
       if (flags.has('--dry-run')) return 0
       const expectedDigest = flags.get('--expected-digest') as string | undefined
@@ -94,8 +107,9 @@ export async function runExtensionCli(argv: readonly string[]): Promise<number> 
       console.log(EXTENSION_TRUST_NOTICE)
       console.log('安装保留同名扩展的配置与数据目录。启用 Host 后执行 keiko extension restart，Client 设置保存后同步。')
       if (!flags.has('--yes') && !await confirm('信任此扩展代码并安装已预检的版本和摘要？')) return 0
-      const commit: ExtensionInstallRequest = { ...request, extensionId: preview.extensionId, dryRun: false, expectedDigest: preview.candidate.digest }
-      print(offline ? await offline.extensions.install(commit) : await api('POST', '/v1/extensions/install', commit))
+      const commitPayload = { ...payload, extensionId: preview.extensionId, dryRun: false as const, expectedDigest: preview.candidate.digest }
+      const commit: ExtensionInstallRequest = { ...commitPayload, expectedRevision: state.settingsRevision }
+      print(offline ? await offline.extensions.install(commit) : await api('POST', '/v1/extensions/install', commitPayload, state.settingsRevision))
     } else if (command === 'enable' || command === 'disable') {
       const requestedVersion = flags.has('--version') ? String(flags.get('--version')) : current?.settings?.version
       const installed = requestedVersion ? current?.installed.find((item) => item.version === requestedVersion) : current?.installed.at(-1)
@@ -104,13 +118,17 @@ export async function runExtensionCli(argv: readonly string[]): Promise<number> 
       const setting = current?.settings ?? { version: installed.version, ...(schemaVersion === undefined ? {} : { configVersion: schemaVersion }) }
       const enabled = command === 'enable'
       // CLI 启停针对整包。开启时恢复包内各入口的默认启用值。
-      const input = { expectedRevision: state.settingsRevision, settings: { ...setting, version: installed.version, enabled,
-        ...(enabled ? { host: undefined, client: undefined } : {}) } }
-      print({ result: offline ? await offline.extensions.patch(id, input) : await api('POST', `${route}/settings`, input), message: '设置已保存。Client 将同步，Host 变更通过 keiko extension restart 生效。' })
+      const settings = { ...setting, version: installed.version, enabled, ...(enabled ? { host: undefined, client: undefined } : {}) }
+      print({
+        result: offline
+          ? await offline.extensions.patch(id, { expectedRevision: state.settingsRevision, settings })
+          : await api('POST', `${route}/settings`, { settings }, state.settingsRevision),
+        message: '设置已保存。Client 将同步，Host 变更通过 keiko extension restart 生效。',
+      })
     } else {
       if (!flags.has('--yes') && !await confirm('卸载扩展并移除安装产物与启用设置？私有数据和密钥将保留。')) return 0
-      const input = { expectedRevision: state.settingsRevision }
-      if (offline) await offline.extensions.remove(id, input); else await api('DELETE', route, input)
+      if (offline) await offline.extensions.remove(id, { expectedRevision: state.settingsRevision })
+      else await api('DELETE', route, undefined, state.settingsRevision)
       print({ removed: id })
     }
     return 0

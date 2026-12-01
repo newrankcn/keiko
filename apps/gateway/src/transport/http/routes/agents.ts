@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { type CreateAgentInput, type UpdateAgentConfigurationInput, type UpdateAgentInstructionsInput } from '@keiko/protocol/gateway'
 import type { AgentConfigurationService } from '../../../infrastructure/agent-configuration-service.js'
-import { parseIfMatch, resolveIfMatch, setEntityTag } from '../concurrency.js'
+import { parseIfMatch, setEntityTag } from '../concurrency.js'
 
 /** 智能体增删、结构化配置及默认工作约定共用宿主管理服务。 */
 export function registerAgentConfigurationRoutes(app: FastifyInstance, service: AgentConfigurationService): void {
@@ -33,15 +33,16 @@ export function registerAgentConfigurationRoutes(app: FastifyInstance, service: 
     setEntityTag(reply, document.revision)
     return document
   })
-  app.put<{ Params: { agentId: string }; Body: Partial<UpdateAgentInstructionsInput> }>('/v1/agents/:agentId/instructions', (request, reply) => {
+  app.put<{ Params: { agentId: string }; Body: Omit<UpdateAgentInstructionsInput, 'expectedRevision'> }>('/v1/agents/:agentId/instructions', (request, reply) => {
     reply.header('Cache-Control', 'no-store')
-    const rawBody = request.body
-    const legacy = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) && typeof rawBody.expectedRevision === 'string'
-      ? rawBody.expectedRevision : undefined
-    const expectedRevision = resolveIfMatch(request, legacy, true) ?? ''
+    const rawBody = request.body as Record<string, unknown> | undefined
+    if (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) && 'expectedRevision' in rawBody) {
+      throw Object.assign(new Error('expectedRevision 请求体字段已移除，请通过 If-Match 请求头传递版本'), { code: 'INVALID_ARGUMENTS' })
+    }
+    const expectedRevision = parseIfMatch(request)
     const payload = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
       ? { ...rawBody, expectedRevision } as UpdateAgentInstructionsInput
-      : rawBody as UpdateAgentInstructionsInput
+      : rawBody as unknown as UpdateAgentInstructionsInput
     const document = service.updateInstructions(request.params.agentId, payload)
     setEntityTag(reply, document.revision)
     return document

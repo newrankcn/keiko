@@ -118,13 +118,32 @@ export default defineConfig(({ mode }) => {
       emptyOutDir: true,
       rollupOptions: {
         output: {
-          // 拆出绘图基础依赖，避免合并进 Mermaid 核心；图表类型仍由 Mermaid 按需加载。
+          // 拆分基础框架、Markdown/KaTeX 渲染依赖与绘图依赖，避免入口与工作台共享分块膨胀；图表类型仍由 Mermaid 按需加载。
           manualChunks(id) {
+            // 将公共虚拟辅助模块固定到首屏已加载的 react-vendor，避免入口反向静态依赖懒加载的 Markdown/Mermaid 分块。
+            if (id === '\0vite/preload-helper.js' || id === '\0commonjsHelpers.js') {
+              return 'react-vendor'
+            }
             const moduleId = id.replaceAll('\\', '/')
+            if (/\/node_modules\/(?:react|react-dom|scheduler|react-router|clsx)\//.test(moduleId)) {
+              return 'react-vendor'
+            }
+            if (/\/node_modules\/katex\//.test(moduleId)) {
+              return 'markdown-katex'
+            }
+            if (/\/node_modules\/(?:parse5|entities)\//.test(moduleId)) {
+              return 'markdown-html'
+            }
+            if (/\/node_modules\/(?:streamdown|@streamdown\/(?:cjk|math)|remend|micromark(?:-[^/]+)?|mdast-[^/]+|hast-[^/]+|hastscript|unist-[^/]+|remark-[^/]+|rehype-[^/]+|unified|vfile(?:-[^/]+)?|property-information|markdown-table|trough|zwitch|bail|ccount|longest-streak|devlop|decode-named-character-reference|character-entities(?:-[^/]+)?|stringify-entities|comma-separated-tokens|space-separated-tokens|web-namespaces|html-void-elements|trim-lines)\//.test(moduleId)) {
+              return 'markdown-engine'
+            }
+            if (/\/node_modules\/mermaid\/dist\/(?:mermaid\.core\.mjs|chunks\/mermaid\.core\/chunk-[^/]+\.mjs)$/.test(moduleId)) {
+              return 'diagram-mermaid'
+            }
             if (/\/node_modules\/(?:d3(?:-[^/]+)?|internmap|delaunator|robust-predicates)\//.test(moduleId)) {
               return 'diagram-d3'
             }
-            if (/\/node_modules\/(?:es-toolkit|khroma|stylis|dompurify|roughjs|ts-dedent|dayjs|@braintree\/sanitize-url)\//.test(moduleId)) {
+            if (/\/node_modules\/(?:es-toolkit|khroma|stylis|dompurify|roughjs|ts-dedent|dayjs|@braintree\/sanitize-url|lodash-es|marked|dagre-d3-es|@iconify\/utils|fastdom)\//.test(moduleId)) {
               return 'diagram-utils'
             }
           },

@@ -126,12 +126,7 @@ export function registerFileManagerRoutes(
       if (body.createParents !== undefined && typeof body.createParents !== 'boolean') {
         throw invalid('createParents 必须为布尔值。')
       }
-      const expectedRevision = resolveDocumentPrecondition(request, undefined, true)
-      if (expectedRevision === undefined) {
-        throw Object.assign(new Error('保存或新建文件必须携带 If-Match 或 If-None-Match: * 版本前置条件。'), {
-          code: 'PRECONDITION_REQUIRED',
-        })
-      }
+      const expectedRevision = resolveDocumentPrecondition(request)
       const { root, excludedRoots } = resolveRootContext(body.root)
       const { result, created } = await writeFileDocument(root, body.path, body.content, expectedRevision, excludedRoots, {
         createParents: body.createParents === true,

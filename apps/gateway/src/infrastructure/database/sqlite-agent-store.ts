@@ -2,10 +2,11 @@ import { saveChannelOutput, updateChannelMessages } from './sqlite-channel-messa
 import { replaceSessionRoute, requestRunCancellation } from './sqlite-session-controls.js'
 import { assertStorageEnum, stringifyStorageJson } from './sqlite-value-validation.js'
 import { SqliteSessionInputs } from './sqlite-session-inputs.js'
+import { SqliteTaskGroups, type TaskGroupMutationOutcome } from './sqlite-task-groups.js'
 import { assertStoredRecord, insertStoredRecord, bindToolEntry } from './sqlite-record-validation.js'
 import { projectToolContexts, recordToolContexts, resolveToolOrigin, type ToolContextSelection } from './sqlite-tool-context.js'
 import { parsePositiveVersion, resourceVersionConflict } from '../../transport/http/concurrency.js'
-import { assertSessionRecord, conversationRecordId, TOOL_CONTEXT_RECORD_TYPES } from '@keiko/protocol'
+import { assertSessionRecord, conversationRecordId, TASK_GROUP_STATE_RECORD_TYPE, TOOL_CONTEXT_RECORD_TYPES } from '@keiko/protocol'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { QUESTION_TOOL_NAME, QUESTION_LIMITS, parseQuestionItems, parseQuestionResolution, questionResultOutput, type RunQuestion, type QuestionItem, type ResolveQuestionInput } from '@keiko/protocol'
@@ -67,6 +68,11 @@ import {
   type ToolInvocationRecord,
   type ToolResult,
   type ConversationReadSnapshot,
+  type SessionTaskGroup,
+  type SessionTaskGroupPage,
+  type TaskGroupChangeReason,
+  type TaskGroupUpdatedEventData,
+  type WriteTaskGroupInput,
 } from '@keiko/protocol'
 import {
   ACTIVE_RUN_STATUSES,
@@ -151,6 +157,7 @@ export class SqliteAgentStore {
   private readonly database: AgentDatabase
   private deltaInsert?: Database.Statement
   readonly inputs: SqliteSessionInputs
+  readonly taskGroups: SqliteTaskGroups
 
   constructor(manager: AgentStoreManager, agentId: string,
     private readonly historyCleanup: SessionHistoryCleanupSettings = DEFAULT_SESSION_ROUTING_SETTINGS.historyCleanup,
@@ -160,6 +167,7 @@ export class SqliteAgentStore {
     this.agentId = normalizeAgentId(agentId)
     this.sqlite = manager.getDatabase(this.agentId)
     this.inputs = new SqliteSessionInputs(this.sqlite)
+    this.taskGroups = new SqliteTaskGroups(this.sqlite)
     this.database = drizzle(this.sqlite, { schema: agentDatabaseSchema })
   }
 
@@ -836,9 +844,10 @@ export class SqliteAgentStore {
           if (!row || !isDeepStrictEqual(JSON.parse(row.metadata), attachment)) throw storageConflict('图片不属于当前会话或尚未就绪', 'ATTACHMENT_INVALID')
         }
         transaction.delete(runQuestions).where(eq(runQuestions.runId, run.id)).run()
-        transaction.delete(runEvents).where(and(this.eventRunScope(run.id), inArray(runEvents.type, [...TOOL_CONTEXT_RECORD_TYPES]))).run()
+        transaction.delete(runEvents).where(and(this.eventRunScope(run.id), inArray(runEvents.type, [...TOOL_CONTEXT_RECORD_TYPES, TASK_GROUP_STATE_RECORD_TYPE]))).run()
         transaction.delete(toolInvocations).where(eq(toolInvocations.runId, run.id)).run()
         transaction.delete(runEvents).where(and(this.eventRunScope(run.id), isNotNull(runEvents.seq), sql`${runEvents.type} <> 'run.created' AND NOT (${runEvents.type} = 'message.committed' AND json_extract(${runEvents.data}, '$.messageCommit.sourceRef') = ${reference})`)).run()
+        this.taskGroups.rebuildForSession(run.sessionId)
         this.content.replaceInput(mapSession(session), run.id, reference, params.input.input, params.input.references, params.attachments ?? [])
         const plan = parsePlanCommand(params.input.input)
         if (plan !== null) transaction.update(sessions).set({ mode: 'plan' }).where(eq(sessions.id, run.sessionId)).run()
@@ -957,8 +966,9 @@ export class SqliteAgentStore {
     toStatus: RunStatus
     patch?: Partial<Pick<Run, 'errorReason'>>
     event?: RunEvent
+    taskGroupPauseReason?: Extract<TaskGroupChangeReason, 'run_ended' | 'stopped' | 'failed' | 'restarted'>
   }): Promise<boolean> {
-    const { runId, fromStatuses, toStatus, patch, event } = params
+    const { runId, fromStatuses, toStatus, patch, event, taskGroupPauseReason } = params
     if (event && event.runId !== runId) {
       throw storageConflict('Run status event belongs to another Run', 'INVALID_ARGUMENTS')
     }
@@ -1006,6 +1016,18 @@ export class SqliteAgentStore {
           mapQuestion(resolved)
           transaction.update(runQuestions).set({ status: resolved.status, resolvedAt: resolved.resolvedAt }).where(eq(runQuestions.id, question.id)).run()
           this.insertEvent({ runId, seq: 0, type: 'question.resolved', timestamp: updates.updatedAt!, data: { question: resolved } }, database)
+        }
+        const pauseReason = taskGroupPauseReason ?? (
+          toStatus === 'completed' ? 'run_ended' : toStatus === 'failed' ? 'failed' : 'stopped'
+        )
+        const paused = this.taskGroups.pauseForRun({
+          sessionId: current.sessionId, runId, reason: pauseReason, now: updates.updatedAt!,
+        })
+        if (paused) {
+          this.insertEvent({
+            runId, seq: 0, type: 'task_group.updated', timestamp: updates.updatedAt!,
+            data: { reason: paused.reason, group: paused.group, currentTaskGroup: paused.currentTaskGroup } satisfies TaskGroupUpdatedEventData,
+          }, database)
         }
       }
       if (event) this.insertEvent(event, transaction as unknown as AgentDatabase)
@@ -1156,6 +1178,7 @@ export class SqliteAgentStore {
         session: { ...mapSession(sessionRow), expiresAt: this.sessionExpiresAt(sessionRow) }, activeRunId: active?.id ?? null,
         modelId: currentModel?.modelId ?? null, contextWindow: currentModel?.contextWindow ?? null,
         inputQueue: this.inputs.snapshot(sessionId),
+        currentTaskGroup: this.taskGroups.current(sessionId),
         nextCursor: hasMore && selected[0] ? Buffer.from(JSON.stringify([sessionId, selected[0].id])).toString('base64url') : null,
         runs: selected.map((row) => ({
           run: this.readRun(row, this.database, contents),
@@ -1306,8 +1329,9 @@ export class SqliteAgentStore {
     result: ToolResult
     toolMessage?: Message
     event: RunEvent
-  }): Promise<void> {
-    const { runId, toolCallId, result, toolMessage, event } = params
+    taskGroupWrite?: WriteTaskGroupInput
+  }): Promise<ToolResult> {
+    const { runId, toolCallId, result, toolMessage, event, taskGroupWrite } = params
     if (result.toolCallId !== toolCallId || event.runId !== runId || event.type !== 'tool.finished' ||
         (event.data as { toolCallId?: string }).toolCallId !== toolCallId ||
         (toolMessage && (toolMessage.runId !== runId ||
@@ -1315,10 +1339,14 @@ export class SqliteAgentStore {
       throw storageConflict('Tool result facts do not share one Run and call', 'INVALID_ARGUMENTS')
     }
     await this.prepareRun(runId)
-    await this.writeTransaction((transaction) => {
+    return this.writeTransaction((transaction) => {
       const run = transaction.select({ sessionId: runs.sessionId, status: runs.status })
         .from(runs).where(eq(runs.id, runId)).get()
-      if (!run || isRunTerminalStatus(run.status)) return
+      if (!run || isRunTerminalStatus(run.status)) {
+        return taskGroupWrite
+          ? { ...result, status: 'failed', errorCode: 'TOOL_CANCELLED', output: 'TOOL_CANCELLED: Run is no longer executable' }
+          : result
+      }
       if (toolMessage && toolMessage.sessionId !== run.sessionId) {
         throw storageConflict('Tool message belongs to another Session', 'INVALID_ARGUMENTS')
       }
@@ -1335,15 +1363,37 @@ export class SqliteAgentStore {
       const rootId = invocation.parentToolCallId ?? toolCallId
       const previousResult = mapToolInvocation(invocation, this.readContentIndex(run.sessionId, database)).result
       if (invocation.resultRef) {
-        if (!isDeepStrictEqual(JSON.parse(JSON.stringify(previousResult)), JSON.parse(JSON.stringify(result)))) {
+        if (!taskGroupWrite && !isDeepStrictEqual(JSON.parse(JSON.stringify(previousResult)), JSON.parse(JSON.stringify(result)))) {
           throw storageConflict('Tool result identity changed', 'TOOL_CALL_CONFLICT')
         }
         this.finishToolTree(runId, rootId, now, database)
-        return
+        return previousResult ?? result
       }
       const session = transaction.select().from(sessions).where(eq(sessions.id, run.sessionId)).get()
       if (!session) throw storageConflict('Tool result has no Session', 'STORAGE_CONSISTENCY_ERROR')
-      const resultRef = this.content.persistToolResult(mapSession(session), runId, result)
+
+      let effectiveResult: ToolResult = result
+      let taskGroupMutation: TaskGroupMutationOutcome | undefined
+      if (taskGroupWrite) {
+        if (isRunCancelPending(run)) {
+          effectiveResult = { ...result, status: 'failed', errorCode: 'TOOL_CANCELLED', output: 'TOOL_CANCELLED: Run cancellation is pending' }
+        } else {
+          try {
+            taskGroupMutation = this.taskGroups.applyWrite({ sessionId: run.sessionId, runId, input: taskGroupWrite, now })
+            effectiveResult = { ...result, status: 'succeeded', errorCode: undefined, output: JSON.stringify({ taskGroup: taskGroupMutation.group }) }
+          } catch (error: unknown) {
+            const code = (error as { code?: string } | null)?.code
+            if (code === 'TASK_GROUP_NOT_FOUND' || code === 'TASK_GROUP_CONFLICT' || code === 'TOOL_ARGUMENT_INVALID') {
+              const message = error instanceof Error ? error.message : String(error)
+              effectiveResult = { ...result, status: 'failed', errorCode: code, output: `${code}: ${message}` }
+            } else {
+              throw error
+            }
+          }
+        }
+      }
+
+      const resultRef = this.content.persistToolResult(mapSession(session), runId, effectiveResult)
       // 按刚提交的稳定引用核对完整结果与调用归属，不通过历史扫描猜测结果。
       const persisted = this.readContentIndex(run.sessionId, database).get(resultRef)
       const confirmed = persisted?.toolResult
@@ -1354,6 +1404,18 @@ export class SqliteAgentStore {
       const finishedEvent = { ...event, data: { ...(event.data as Record<string, unknown>), resultSourceRef: resultRef,
         status: confirmed.status, errorCode: confirmed.errorCode, durationMs: confirmed.durationMs } }
       this.insertEvent(finishedEvent, database)
+      if (taskGroupMutation) {
+        if (taskGroupMutation.switchedGroup) {
+          this.insertEvent({
+            runId, seq: 0, type: 'task_group.updated', timestamp: now,
+            data: { reason: 'switched', group: taskGroupMutation.switchedGroup, currentTaskGroup: taskGroupMutation.currentTaskGroup } satisfies TaskGroupUpdatedEventData,
+          }, database)
+        }
+        this.insertEvent({
+          runId, seq: 0, type: 'task_group.updated', timestamp: now,
+          data: { reason: taskGroupMutation.reason, group: taskGroupMutation.group, currentTaskGroup: taskGroupMutation.currentTaskGroup } satisfies TaskGroupUpdatedEventData,
+        }, database)
+      }
       if (toolMessage) this.insertEvent(this.withMessageCommit({ runId, seq: 0, type: 'message.committed', timestamp: toolMessage.createdAt, data: {} },
         { ...toolMessage, content: confirmed.output }, database, resultRef), database)
       transaction.update(toolInvocations).set({
@@ -1363,7 +1425,20 @@ export class SqliteAgentStore {
         eq(toolInvocations.runId, runId), eq(toolInvocations.toolCallId, toolCallId),
       )).returning(TOOL_STATE_SELECTION).all().forEach(assertToolInvocationState)
       this.finishToolTree(runId, rootId, now, database)
+      return confirmed
     })
+  }
+
+  async getCurrentTaskGroup(sessionId: string): Promise<SessionTaskGroup | null> {
+    return this.taskGroups.current(sessionId)
+  }
+
+  async getTaskGroup(sessionId: string, groupId: string): Promise<SessionTaskGroup | null> {
+    return this.taskGroups.get(sessionId, groupId)
+  }
+
+  async listTaskGroups(sessionId: string, cursor?: string): Promise<SessionTaskGroupPage> {
+    return this.taskGroups.page(sessionId, cursor)
   }
 
   /** 根结果与全部直接子结果均已提交后完成整树；重复收口保持原时间。 */

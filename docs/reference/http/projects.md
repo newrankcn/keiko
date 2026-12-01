@@ -22,7 +22,7 @@ Gateway capability `projects` 表示支持本接口、会话项目归属、项�
 | `agentId` | 可选适用 Agent；缺失表示共享，规范化为小写 |
 | `createdAt` / `updatedAt` | ISO 8601 UTC 时间 |
 
-新 Project 响应没有 `version`，更新无需 `expectedVersion`。相同目录及父子目录可以登记为不同项目。
+Project 响应包含乐观锁修订令牌 `revision`（单资源响应同时输出强 `ETag`）；HTTP 更新与删除必须通过 `If-Match` 请求头携带当前 `revision`（缺失返回 `428 PRECONDITION_REQUIRED`，版本冲突返回 `409 RESOURCE_VERSION_CONFLICT`）。相同目录及父子目录可以登记为不同项目。
 
 ## 查询项目列表
 

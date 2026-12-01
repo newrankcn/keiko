@@ -10,7 +10,7 @@ export const UI_SLOTS = Object.freeze({
 } as const)
 
 export type InternalSlot = 'root' | 'sidebar.left' | 'main' | 'sidebar.right' | 'overlay' |
-  'sidebar.left.project' | 'sidebar.left.conversation' | 'sidebar.right.tab'
+  'sidebar.left.pinned' | 'sidebar.left.project' | 'sidebar.left.conversation' | 'sidebar.right.tab'
 type InternalRegion = ComponentType<never>
 type Contribution = ExtensionViewRegistration | ExtensionActionRegistration
 /** 同一贡献 ID 可以跨插件复用，激活 ID 区分同一插件的多次装配。 */

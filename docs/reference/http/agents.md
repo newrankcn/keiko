@@ -362,12 +362,12 @@ GET 无请求体，返回完整正文和基于原始 UTF-8 字节计算的 SHA-2
 }
 ```
 
-PUT 使用 `Content-Type: application/json`，请求体为 [UpdateAgentInstructionsInput](./schemas.md#updateagentinstructionsinput)，只接受以下两个必填字段，不接受 null：
+PUT 使用 `Content-Type: application/json`，必须携带强 ETag `If-Match: "<revision>"` 请求头，请求体只接受必填字段 `content`（不再接受请求体内的 `expectedRevision`）：
 
-| 字段 | 类型 | 约束 |
-| --- | --- | --- |
-| `content` | string | 完整 UTF-8 Markdown，最多 64 KiB；允许空字符串，保留首尾空白 |
-| `expectedRevision` | string | 最近读取的 64 位小写十六进制 SHA-256；文件缺失或版本变化时拒绝覆盖 |
+| 位置 | 字段 | 类型 | 约束 |
+| --- | --- | --- | --- |
+| header | `If-Match` | string | 必填，最近读取的 64 位小写十六进制 SHA-256（强 ETag）；缺失返回 `428 PRECONDITION_REQUIRED`，文件缺失或版本变化时拒绝覆盖 |
+| body | `content` | string | 完整 UTF-8 Markdown，最多 64 KiB；允许空字符串，保留首尾空白，不接受 null |
 
 保存时重新读取最新四份 Agent 档案，校验修改后的总量不超过 128 KiB，随后核对文件版本并在同目录原子替换。复用既有大小写文件名，拒绝多个名称匹配、符号链接和非 UTF-8 文件。成功返回 [AgentInstructionsDocument](./schemas.md#agentinstructionsdocument)，其中 content 为提交原文、revision 为保存后的字节版本；正文未变化仍需版本一致。执行装配时再合并实际工作区 AGENTS.md 校验总预算。
 

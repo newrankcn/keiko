@@ -76,6 +76,8 @@ export interface ConversationSnapshot {
   contextUsage: ConversationContextUsage
   performance: SessionPerformance
   inputQueue: import('../domain/session-input.js').SessionInputSnapshot
+  /** 当前会话优先展示的任务组（active 优先，否则最近 paused，否则 null）。 */
+  currentTaskGroup: import('../domain/todo.js').SessionTaskGroup | null
 }
 
 /** 按水位归并事件；终态只接受显式重开，其余迟到事件不改变展示内容。 */

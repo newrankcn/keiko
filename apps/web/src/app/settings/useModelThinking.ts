@@ -13,6 +13,8 @@ export function useModelThinking(provider: ModelProviderView | undefined, modelI
   const [error, setError] = useState<string | null>(null)
   const edited = useRef(false)
   const maxOutputTokensEdited = useRef(false)
+  const providerId = provider?.id
+  const providerApi = provider?.api
   useEffect(() => {
     const saved = editing?.id === modelId ? editing : null
     setLevels(saved ? getModelThinkingLevels(saved) : [])
@@ -20,7 +22,7 @@ export function useModelThinking(provider: ModelProviderView | undefined, modelI
     setMode(saved?.thinkingMode)
     setError(null)
     edited.current = false
-    if (!provider) {
+    if (!providerId || !providerApi) {
       setMaxOutputTokens('')
       maxOutputTokensEdited.current = false
       setLoading(false)
@@ -36,7 +38,7 @@ export function useModelThinking(provider: ModelProviderView | undefined, modelI
     const controller = new AbortController()
     setLoading(true)
     const timer = setTimeout(() => {
-      void gatewayClient.getModelThinkingDefaults(provider.id, modelId.trim(), controller.signal).then((defaults) => {
+      void gatewayClient.getModelThinkingDefaults(providerId, modelId.trim(), controller.signal).then((defaults) => {
         if (controller.signal.aborted) return
         if (!edited.current) {
           if (!saved?.thinkingLevels) {
@@ -53,7 +55,7 @@ export function useModelThinking(provider: ModelProviderView | undefined, modelI
       }).finally(() => { if (!controller.signal.aborted) setLoading(false) })
     }, 250)
     return () => { clearTimeout(timer); controller.abort() }
-  }, [provider?.id, provider?.api, modelId, editing])
+  }, [providerId, providerApi, modelId, editing])
   return {
     levels, defaultLevel, mode, maxOutputTokens, loading, error,
     onChange(next: ThinkingLevel[], value: ThinkingLevel) {
