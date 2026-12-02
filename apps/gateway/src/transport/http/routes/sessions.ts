@@ -1,12 +1,15 @@
 import { updateSessionSettings } from '../../../infrastructure/session-update.js'
 import { parseIfMatch, setEntityTag } from '../concurrency.js'
 import { createLocalSession } from '../../../infrastructure/session-creation.js'
-import { gatewaySuccess } from '@keiko/protocol/gateway'
+import { principalHasPermission } from '../../../infrastructure/rbac/auth-service.js'
+import { GATEWAY_ERROR_CODES, gatewaySuccess } from '@keiko/protocol/gateway'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import {
+  normalizeAgentId,
   parseSessionKey,
   assertRunExecutionSessionBinding,
   projectConversationRun,
+  resolveSessionPermissionMode,
   type AgentConfig,
   type AgentCatalog,
   type SessionStore,
@@ -37,15 +40,65 @@ export function registerSessionRoutes(
     }
   }
 
+  const resolveAgent = (agentId: string): AgentConfig | undefined =>
+    dependencies.agents?.get(agentId) ?? (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
+
+  /** 校验新建会话时的有效权限模式：无论显式传 full 还是经 null/省略继承 full 智能体，均须具备 chat:full_access。 */
+  const assertCreateFullAccessPermission = (request: FastifyRequest, body: unknown): void => {
+    if (request.authPrincipal && principalHasPermission(request.authPrincipal, 'chat:full_access')) return
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return
+    const input = body as { permissionMode?: unknown; agentId?: unknown; sessionKey?: unknown }
+    if (input.permissionMode === 'full') {
+      throw Object.assign(new Error('当前账号缺少切换免审批 Full 模式的权限（chat:full_access）'), {
+        code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
+      })
+    }
+    if (input.permissionMode !== undefined && input.permissionMode !== null) return
+    let targetAgentId = dependencies.agentConfig.id
+    if (typeof input.agentId === 'string' && input.agentId.trim()) {
+      try { targetAgentId = normalizeAgentId(input.agentId.trim()) } catch { return }
+    } else if (typeof input.sessionKey === 'string' && input.sessionKey.trim()) {
+      try { targetAgentId = parseSessionKey(input.sessionKey).agentId } catch { return }
+    }
+    const targetAgent = resolveAgent(targetAgentId)
+    if (targetAgent && resolveSessionPermissionMode({ permissionMode: null }, targetAgent) === 'full') {
+      throw Object.assign(new Error('目标智能体默认为免审批 Full 模式，当前账号缺少 chat:full_access 权限，请显式指定 permissionMode=auto'), {
+        code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
+      })
+    }
+  }
+
+  /** 校验更新会话权限时的有效模式：显式切 full 或置 null 恢复继承 full 智能体均须具备 chat:full_access。 */
+  const assertUpdateFullAccessPermission = async (request: FastifyRequest, sessionId: string, body: unknown): Promise<void> => {
+    if (request.authPrincipal && principalHasPermission(request.authPrincipal, 'chat:full_access')) return
+    if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.hasOwn(body, 'permissionMode')) return
+    const permissionMode = (body as { permissionMode?: unknown }).permissionMode
+    if (permissionMode === 'full') {
+      throw Object.assign(new Error('当前账号缺少切换免审批 Full 模式的权限（chat:full_access）'), {
+        code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
+      })
+    }
+    if (permissionMode !== null) return
+    const existing = await store.getSession(sessionId)
+    if (!existing) return
+    const targetAgent = resolveAgent(existing.agentId)
+    if (targetAgent && resolveSessionPermissionMode({ permissionMode: null }, targetAgent) === 'full') {
+      throw Object.assign(new Error('当前智能体默认为免审批 Full 模式，账号缺少 chat:full_access 权限，无法恢复跟随智能体权限'), {
+        code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
+      })
+    }
+  }
+
   /** 传输适配只解析请求，业务创建与 Extension 使用相同服务。 */
   const createSession = async (request: FastifyRequest, reply: FastifyReply) => {
+    assertCreateFullAccessPermission(request, request.body)
     const result = await createLocalSession(dependencies, request.body as import('@keiko/protocol/gateway').CreateSessionOptions,
       { idempotencyKey: request.headers['idempotency-key'] as string | undefined })
     setEntityTag(reply, result.session.revision)
     return reply.status(result.created ? 201 : 200).send({ session: result.session, capabilities: capabilities(result.session) })
   }
 
-  app.get('/v1/sessions', async (request: FastifyRequest) => {
+  app.get('/v1/sessions', { config: { authenticatedOnly: true } }, async (request: FastifyRequest) => {
     const items = await store.listSessions(parseProjectFilter(request.query))
     return {
       sessions: await Promise.all(items.map(async (session) => ({
@@ -57,7 +110,7 @@ export function registerSessionRoutes(
   })
 
   /** 当前路由默认可见；显式 all 才返回可按 ID 清理的历史会话。 */
-  app.get('/v1/sessions/summary', async (request: FastifyRequest) => {
+  app.get('/v1/sessions/summary', { config: { authenticatedOnly: true } }, async (request: FastifyRequest) => {
     const query = request.query as { scope?: unknown; limit?: unknown }
     if (query.scope !== undefined && query.scope !== 'current' && query.scope !== 'all') {
       throw Object.assign(new Error('scope must be current or all'), { code: 'INVALID_ARGUMENTS' })
@@ -75,11 +128,11 @@ export function registerSessionRoutes(
     }
   })
 
-  app.post('/v1/sessions', async (request: FastifyRequest, reply: FastifyReply) =>
+  app.post('/v1/sessions', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest, reply: FastifyReply) =>
     createSession(request, reply),
   )
 
-  app.get('/v1/sessions/by-key', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.get('/v1/sessions/by-key', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const query = request.query as { sessionKey?: unknown }
     if (typeof query.sessionKey !== 'string' || !query.sessionKey.trim()) {
       const err = new Error('sessionKey query parameter must be a non-empty string')
@@ -102,7 +155,7 @@ export function registerSessionRoutes(
     }
   })
 
-  app.get('/v1/sessions/:sessionId', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.get('/v1/sessions/:sessionId', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { sessionId } = request.params as { sessionId: string }
     const session = await store.getSession(sessionId)
     if (!session) {
@@ -120,8 +173,9 @@ export function registerSessionRoutes(
     }
   })
 
-  app.post('/v1/sessions/:sessionId', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/v1/sessions/:sessionId', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { sessionId } = request.params as { sessionId: string }
+    await assertUpdateFullAccessPermission(request, sessionId, request.body)
     const expectedRevision = parseIfMatch(request)
     const session = await updateSessionSettings(store, sessionId, request.body, expectedRevision)
     if (!session) {
@@ -131,7 +185,7 @@ export function registerSessionRoutes(
     return { session }
   })
 
-  app.delete('/v1/sessions/:sessionId', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.delete('/v1/sessions/:sessionId', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { sessionId } = request.params as { sessionId: string }
     const expectedRevision = parseIfMatch(request)
     const deleted = await store.deleteSession(sessionId, expectedRevision)
@@ -143,7 +197,7 @@ export function registerSessionRoutes(
     return reply.status(200).send(gatewaySuccess(null))
   })
 
-  app.get('/v1/sessions/:sessionId/conversation', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.get('/v1/sessions/:sessionId/conversation', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply) => {
     reply.header('Cache-Control', 'no-store')
     const { sessionId } = request.params as { sessionId: string }
     const query = request.query as { before?: unknown; limit?: unknown }
@@ -164,7 +218,7 @@ export function registerSessionRoutes(
       capabilities: capabilities(snapshot.session) }
   })
 
-  app.get('/v1/sessions/:sessionId/messages', async (request: FastifyRequest) => {
+  app.get('/v1/sessions/:sessionId/messages', { config: { authenticatedOnly: true } }, async (request: FastifyRequest) => {
     const { sessionId } = request.params as { sessionId: string }
     const query = request.query as { after?: string; limit?: string }
     const afterId = query.after ?? '0'

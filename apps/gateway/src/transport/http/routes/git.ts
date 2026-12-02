@@ -4,6 +4,7 @@ import { normalizeAgentId } from '@keiko/protocol'
 import type { GitChanges, GitChangesBatchItem, GitChangesBatchResult, GitCommitMessageResult, GitCommitResult, GitFileDiff, GitPushResult } from '@keiko/protocol/gateway'
 import type { WorkspaceService } from '@keiko/workspace'
 import type { GitCommitService } from '../../../infrastructure/git-commit-service.js'
+import type { AuthPrincipal } from '../../../infrastructure/rbac/auth-service.js'
 import { resolveDirectoryAccessMode } from '../directory-access.js'
 
 const LOCATION_FIELDS = ['agentId', 'path', 'sessionId', 'permissionMode']
@@ -24,8 +25,11 @@ export function registerGitRoutes(app: FastifyInstance, dependencies: {
 }): void {
   const { gitCommits, workspaceService, store } = dependencies
 
-  /** 按会话或草稿权限解析真实目录；会话归属和到期规则与目录预览一致。 */
-  const target = async (input: Record<string, unknown>): Promise<{ agent: AgentConfig; directory: string; mode: AccessMode }> => {
+  /** 按会话或草稿权限解析真实目录；会话归属、到期与主体 full 权限边界与目录预览一致。 */
+  const target = async (
+    input: Record<string, unknown>,
+    principal?: AuthPrincipal | null,
+  ): Promise<{ agent: AgentConfig; directory: string; mode: AccessMode }> => {
     if (typeof input.agentId !== 'string' || !input.agentId.trim() || typeof input.path !== 'string' || !input.path.trim() ||
         input.path.length > 8192 || input.path.includes('\0')) {
       throw invalid('agentId 和 path 必须为非空字符串，path 为宿主绝对目录。')
@@ -34,18 +38,21 @@ export function registerGitRoutes(app: FastifyInstance, dependencies: {
     const agent = dependencies.agents?.get(agentId) ??
       (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
     if (!agent) throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
-    const mode = await resolveDirectoryAccessMode(agent, store, input)
+    const mode = await resolveDirectoryAccessMode(agent, store, input, {
+      principal,
+      enforcePrincipal: true,
+    })
     return { agent, directory: workspaceService.resolveWorkingDirectory(input.path, mode), mode }
   }
 
-  app.get('/v1/system/git-changes', async (request, reply): Promise<GitChanges> => {
+  app.get('/v1/system/git-changes', { config: { authenticatedOnly: true } }, async (request, reply): Promise<GitChanges> => {
     reply.header('Cache-Control', 'no-store')
-    const { directory } = await target(fields(request.query, LOCATION_FIELDS))
+    const { directory } = await target(fields(request.query, LOCATION_FIELDS), request.authPrincipal)
     return gitCommits.changes(directory)
   })
 
   /** 批量读取多个已授权目录的只读改动摘要；受控并发执行，单目录失败不影响其他目录返回。 */
-  app.post('/v1/system/git-changes/batch', async (request, reply): Promise<GitChangesBatchResult> => {
+  app.post('/v1/system/git-changes/batch', { config: { authenticatedOnly: true } }, async (request, reply): Promise<GitChangesBatchResult> => {
     reply.header('Cache-Control', 'no-store')
     const body = fields(request.body, BATCH_LOCATION_FIELDS)
     if (typeof body.agentId !== 'string' || !body.agentId.trim()) {
@@ -56,7 +63,10 @@ export function registerGitRoutes(app: FastifyInstance, dependencies: {
     const agent = dependencies.agents?.get(agentId) ??
       (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
     if (!agent) throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
-    const mode = await resolveDirectoryAccessMode(agent, store, body)
+    const mode = await resolveDirectoryAccessMode(agent, store, body, {
+      principal: request.authPrincipal,
+      enforcePrincipal: true,
+    })
 
     const items = await mapWithConcurrency(paths, BATCH_CONCURRENCY, async (path): Promise<GitChangesBatchItem> => {
       try {
@@ -77,7 +87,7 @@ export function registerGitRoutes(app: FastifyInstance, dependencies: {
     return { items }
   })
 
-  app.get('/v1/system/git-diff', async (request, reply): Promise<GitFileDiff> => {
+  app.get('/v1/system/git-diff', { config: { authenticatedOnly: true } }, async (request, reply): Promise<GitFileDiff> => {
     reply.header('Cache-Control', 'no-store')
     const query = fields(request.query, [...LOCATION_FIELDS, 'file'])
     const file = query.file
@@ -85,12 +95,12 @@ export function registerGitRoutes(app: FastifyInstance, dependencies: {
         /^[a-zA-Z]:[\\/]/.test(file) || file.split(/[\\/]/).includes('..')) {
       throw invalid('file 必须为改动列表返回的仓库相对路径。')
     }
-    const { directory, mode } = await target(query)
+    const { directory, mode } = await target(query, request.authPrincipal)
     const excludedRoots = mode === 'full' ? [] : workspaceService.getResourceAccessScope(directory).excludedRoots
     return gitCommits.diff(directory, file, excludedRoots)
   })
 
-  app.post('/v1/system/git-commit', async (request): Promise<GitCommitResult> => {
+  app.post('/v1/system/git-commit', { config: { requiredPermission: 'workspace:write' } }, async (request): Promise<GitCommitResult> => {
     const body = fields(request.body, [...LOCATION_FIELDS, 'message', 'includeUnstaged'])
     if (typeof body.message !== 'string' || typeof body.includeUnstaged !== 'boolean') {
       throw invalid('message 必须为字符串，includeUnstaged 必须为布尔值。')
@@ -98,22 +108,22 @@ export function registerGitRoutes(app: FastifyInstance, dependencies: {
     const message = body.message.trim()
     if (!message || message.length > 10_000 || message.includes('\0')) throw invalid('提交信息不能为空，最多 10000 字符。')
     const includeUnstaged = body.includeUnstaged
-    const { directory } = await target(body)
+    const { directory } = await target(body, request.authPrincipal)
     return gitCommits.commit(directory, { message, includeUnstaged })
   })
 
-  app.post('/v1/system/git-push', async (request): Promise<GitPushResult> => {
+  app.post('/v1/system/git-push', { config: { requiredPermission: 'workspace:write' } }, async (request): Promise<GitPushResult> => {
     const body = fields(request.body, [...LOCATION_FIELDS, 'remote'])
     const remote = body.remote
     if (remote !== null && (typeof remote !== 'string' || !remote || remote.length > 256 || remote.startsWith('-') ||
         /[\u0000-\u001f\u007f]/.test(remote))) {
       throw invalid('remote 必须为已有远端名称或 null。')
     }
-    const { directory } = await target(body)
+    const { directory } = await target(body, request.authPrincipal)
     return gitCommits.push(directory, remote)
   })
 
-  app.post('/v1/system/git-commit-message', async (request, reply): Promise<GitCommitMessageResult> => {
+  app.post('/v1/system/git-commit-message', { config: { requiredPermission: 'workspace:write' } }, async (request, reply): Promise<GitCommitMessageResult> => {
     reply.header('Cache-Control', 'no-store')
     const body = fields(request.body, [...LOCATION_FIELDS, 'includeUnstaged', 'modelId'])
     if (typeof body.includeUnstaged !== 'boolean') throw invalid('includeUnstaged 必须为布尔值。')
@@ -121,7 +131,7 @@ export function registerGitRoutes(app: FastifyInstance, dependencies: {
       throw invalid('modelId 必须为非空字符串。')
     }
     const includeUnstaged = body.includeUnstaged
-    const { agent, directory, mode } = await target(body)
+    const { agent, directory, mode } = await target(body, request.authPrincipal)
     // 有会话时使用会话模型（未设置则继承 Agent），忽略请求中的 modelId；草稿使用显式模型或 Agent 默认值。
     const session = typeof body.sessionId === 'string' ? await store.getSession(body.sessionId) : null
     const modelId = session ? session.modelId ?? agent.modelId : (body.modelId as string | undefined) ?? agent.modelId

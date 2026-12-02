@@ -28,9 +28,9 @@ export function registerTelemetryRoutes(app: FastifyInstance, telemetry: Telemet
     if (route?.startsWith('/v1/system/traces') || route === '/v1/system/telemetry' || route === '/v1/runs/:runId/traces') reply.header('Cache-Control', 'no-store')
     return payload
   })
-  app.get('/v1/system/telemetry', async () => telemetry.status())
-  app.get('/v1/system/traces', async (request) => telemetry.list(parseQuery(request.query)))
-  app.get('/v1/system/traces/:traceId', async (request) => {
+  app.get('/v1/system/telemetry', { config: { authenticatedOnly: true } }, async () => telemetry.status())
+  app.get('/v1/system/traces', { config: { authenticatedOnly: true } }, async (request) => telemetry.list(parseQuery(request.query)))
+  app.get('/v1/system/traces/:traceId', { config: { authenticatedOnly: true } }, async (request) => {
     const { traceId } = request.params as { traceId: string }
     const input = parseQuery(request.query, ['cursor', 'limit', 'runId'])
     if (input.runId) await requireRun(store, input.runId)
@@ -38,7 +38,7 @@ export function registerTelemetryRoutes(app: FastifyInstance, telemetry: Telemet
     if (!page) throw Object.assign(new Error('Trace not found'), { code: 'TRACE_NOT_FOUND' })
     return page
   })
-  app.get('/v1/system/traces/:traceId/spans/:spanId/events', async (request) => {
+  app.get('/v1/system/traces/:traceId/spans/:spanId/events', { config: { authenticatedOnly: true } }, async (request) => {
     const { traceId, spanId } = request.params as { traceId: string; spanId: string }
     const query = request.query as Record<string, unknown>
     if (Object.keys(query).some((key) => key !== 'after' && key !== 'limit')) invalid()
@@ -46,12 +46,12 @@ export function registerTelemetryRoutes(app: FastifyInstance, telemetry: Telemet
     if (!page) throw Object.assign(new Error('Span not found'), { code: 'TRACE_NOT_FOUND' })
     return page
   })
-  app.get('/v1/runs/:runId/traces', async (request) => {
+  app.get('/v1/runs/:runId/traces', { config: { authenticatedOnly: true } }, async (request) => {
     const { runId } = request.params as { runId: string }
     await requireRun(store, runId)
     return telemetry.list({ ...parseQuery(request.query, ['cursor', 'limit']), runId })
   })
-  app.delete('/v1/system/traces', async () => { await telemetry.clear(); return null })
+  app.delete('/v1/system/traces', { config: { requiredPermission: 'system:manage' } }, async () => { await telemetry.clear(); return null })
 }
 
 function parseQuery(value: unknown, allowed = ['from', 'to', 'agentId', 'sessionId', 'runId', 'modelAttemptId', 'toolCallId', 'extensionId', 'extensionRequestId', 'spanName', 'errorsOnly', 'cursor', 'limit']): TelemetryQuery {
