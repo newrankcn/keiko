@@ -1,11 +1,15 @@
-import { parseContentReferences, parseImageAttachmentIds, parseQuestionResolution } from '@keiko/protocol'
+import { parseContentReferences, parseImageAttachmentIds, parseQuestionResolution, resolveSessionPermissionMode } from '@keiko/protocol'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type {
+  AgentCatalog,
+  AgentConfig,
+  Session,
   SessionStore,
   TaskRuntime,
 } from '@keiko/protocol'
 import { isRunTerminalStatus, parseSessionKey } from '@keiko/protocol'
-import type { RunEventPage } from '@keiko/protocol/gateway'
+import { GATEWAY_ERROR_CODES, type RunEventPage } from '@keiko/protocol/gateway'
+import { principalHasPermission } from '../../../infrastructure/rbac/auth-service.js'
 import { isAllowedOrigin } from '../security.js'
 
 /** 注册 Run 控制、状态查询与可续读 SSE；额外来源与 HTTP 共用已解析的启动白名单。 */
@@ -14,10 +18,32 @@ export function registerRunRoutes(
   dependencies: {
     store: SessionStore
     runtime: TaskRuntime
+    agentConfig?: AgentConfig
+    agents?: AgentCatalog
   },
   allowedOrigins: readonly string[] = [],
 ): void {
   const { store, runtime } = dependencies
+
+  /** 阻止无 chat:full_access 的主体在有效模式为 full 的既有会话上发起或恢复执行。 */
+  const assertSessionFullAccessAllowed = (request: FastifyRequest, session: Session): void => {
+    if (request.authPrincipal && principalHasPermission(request.authPrincipal, 'chat:full_access')) return
+    const agent = dependencies.agents?.get(session.agentId)
+      ?? (dependencies.agentConfig?.id === session.agentId ? dependencies.agentConfig : undefined)
+    if (agent && resolveSessionPermissionMode(session, agent) === 'full') {
+      throw Object.assign(new Error('当前会话处于免审批 Full 模式，账号缺少 chat:full_access 权限，请先将权限模式切换为自动访问'), {
+        code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
+      })
+    }
+  }
+
+  /** 按 Run 反查所属会话并复用 Full 模式执行校验，覆盖编辑、继续与中断恢复入口。 */
+  const assertRunFullAccessAllowed = async (request: FastifyRequest, runId: string): Promise<void> => {
+    const existingRun = await store.getRun(runId)
+    if (!existingRun) return
+    const session = await store.getSession(existingRun.sessionId)
+    if (session) assertSessionFullAccessAllowed(request, session)
+  }
   let closing = false
   const streams = new Set<() => void>()
   app.addHook('preClose', async () => {
@@ -25,7 +51,7 @@ export function registerRunRoutes(
     for (const close of streams) close()
   })
 
-  app.post('/v1/sessions/:sessionId/runs', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/v1/sessions/:sessionId/runs', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { sessionId } = request.params as { sessionId: string }
     const idempotencyKey = request.headers['idempotency-key'] as string
     if (!idempotencyKey) {
@@ -54,6 +80,7 @@ export function registerRunRoutes(
         code: 'SESSION_NOT_FOUND',
       })
     }
+    assertSessionFullAccessAllowed(request, session)
     const sessionParts = parseSessionKey(session.sessionKey)
     await store.assertSessionUsable(session.id)
     if (sessionParts.kind !== 'local') {
@@ -80,7 +107,7 @@ export function registerRunRoutes(
     reply.status(202).send({ run: runHandle })
   })
 
-  app.post('/v1/runs/:runId/input', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/v1/runs/:runId/input', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { runId } = request.params as { runId: string }
     const idempotencyKey = requireOperationKey(request)
     const body = request.body as { input?: unknown; attachmentIds?: unknown; references?: unknown } | undefined
@@ -88,22 +115,24 @@ export function registerRunRoutes(
         Object.keys(body).some((key) => key !== 'input' && key !== 'attachmentIds' && key !== 'references')) {
       throw Object.assign(new Error('input string is required'), { code: 'INVALID_ARGUMENTS' })
     }
+    await assertRunFullAccessAllowed(request, runId)
     const handle = await runtime.reopen(runId, { kind: 'edit', input: body.input, idempotencyKey,
       ...(body.attachmentIds !== undefined ? { attachmentIds: parseImageAttachmentIds(body.attachmentIds) } : {}),
       ...(body.references !== undefined ? { references: parseContentReferences(body.references) } : {}) })
     return reply.status(202).send({ run: handle })
   })
 
-  app.post('/v1/runs/:runId/continue', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/v1/runs/:runId/continue', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { runId } = request.params as { runId: string }
     const idempotencyKey = requireOperationKey(request)
     if (request.body !== undefined && (!request.body || typeof request.body !== 'object' || Array.isArray(request.body) || Object.keys(request.body).length)) {
       throw Object.assign(new Error('Continue accepts no input body'), { code: 'INVALID_ARGUMENTS' })
     }
+    await assertRunFullAccessAllowed(request, runId)
     return reply.status(202).send({ run: await runtime.reopen(runId, { kind: 'continue', idempotencyKey }) })
   })
 
-  app.get('/v1/runs/:runId', async (request: FastifyRequest) => {
+  app.get('/v1/runs/:runId', { config: { authenticatedOnly: true } }, async (request: FastifyRequest) => {
     const { runId } = request.params as { runId: string }
     const run = await store.getRun(runId)
     if (!run) {
@@ -118,7 +147,7 @@ export function registerRunRoutes(
     return { run, pendingApproval, pendingQuestion }
   })
 
-  app.post('/v1/runs/:runId/questions/:questionId/answer', async (request: FastifyRequest) => {
+  app.post('/v1/runs/:runId/questions/:questionId/answer', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest) => {
     const { runId, questionId } = request.params as { runId: string; questionId: string }
     const question = await store.getQuestion(runId, questionId)
     if (!question) throw Object.assign(new Error('问题不存在'), { code: 'QUESTION_NOT_FOUND' })
@@ -126,19 +155,20 @@ export function registerRunRoutes(
     return { question: await store.resolveQuestionAtomic(runId, questionId, resolution) }
   })
 
-  app.post('/v1/runs/:runId/cancel', async (request: FastifyRequest) => {
+  app.post('/v1/runs/:runId/cancel', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest) => {
     const { runId } = request.params as { runId: string }
     const handle = await runtime.cancel(runId)
     return { run: handle }
   })
 
-  app.post('/v1/runs/:runId/resume', async (request: FastifyRequest) => {
+  app.post('/v1/runs/:runId/resume', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest) => {
     const { runId } = request.params as { runId: string }
+    await assertRunFullAccessAllowed(request, runId)
     const handle = await runtime.resume(runId)
     return { run: handle }
   })
 
-  app.get('/v1/runs/:runId/events', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.get('/v1/runs/:runId/events', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { runId } = request.params as { runId: string }
     const query = request.query as { after?: string; limit?: string }
 
