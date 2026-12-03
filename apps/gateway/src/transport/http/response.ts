@@ -83,7 +83,9 @@ export function registerGatewayResponses(app: FastifyInstance, logger?: Pick<Fil
       logger?.log(status >= 500 || status < 400 ? 'error' : 'warn', 'HTTP', 'http.request.failed', {
         requestId: request.id, method: request.method, route: gatewayRoutePath(request) ?? '(unmatched)', status,
         responseCode: responseCode ?? null, code: responseCode === undefined ? null : getGatewayHttpErrorName(responseCode) ?? null,
-        source: client === 'web' || client === 'cli' ? client : 'api', resourceIds,
+        source: client === 'web' || client === 'cli' ? client : 'api',
+        actorId: request.authPrincipal?.userId ?? null,
+        resourceIds,
         durationMs: Math.max(0, performance.now() - (startedAt.get(request) ?? performance.now())),
         ...(cause ? { error: describeLogError(cause) } : {}),
       })

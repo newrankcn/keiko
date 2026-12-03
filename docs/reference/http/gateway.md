@@ -465,6 +465,7 @@ Web 正文中的本地文件链接在右侧预览，窄屏使用右侧抽屉；�
     "channel": "alpha",
     "currentVersion": "0.2.0-alpha.12",
     "registry": "https://github.com/newrankcn/keiko/releases/",
+    "source": "github",
     "sourceType": "oss-distribution",
     "product": "service",
     "target": "linux-x64"
@@ -473,17 +474,17 @@ Web 正文中的本地文件链接在右侧预览，窄屏使用右侧抽屉；�
 }
 ```
 
-新完整服务包按 `KEIKO_REGISTRY`、已核验安装来源、默认 OSS 静态根选择；通道按保存偏好、安装记录、stable 选择。普通 npm/源码返回 `sourceType: npm`，不会把 OSS 作为 npm registry 或自动转换来源。历史 SEA 返回 `legacy-oss` 及当前平台目标，检查源采用 `KEIKO_REGISTRY` 或同一默认 OSS 根，不沿用旧 `/registry/` 来源。
+新完整服务包按 `KEIKO_REGISTRY` → `KEIKO_SOURCE` → `config/update.json` 的 `source` → 已核验安装来源 → 默认 `github` 选择；桌面应用按 `config/desktop-update.json` 的 `source` → 发行声明默认源选择；通道按保存偏好、安装记录、stable 选择。普通 npm/源码返回 `sourceType: npm`，不会把 OSS 作为 npm registry 或自动转换来源。历史 SEA 返回 `legacy-oss` 及当前平台目标，检查源采用 `KEIKO_REGISTRY`、`KEIKO_SOURCE`、保存偏好 `source` 或默认 `github`，不沿用旧 `/registry/` 来源。
 
 ## 8. 保存系统设置
 
-`PUT /v1/system/settings`，Bearer Token 鉴权，HTTP 200，禁止缓存。请求只接受：
+`PUT /v1/system/settings`，Bearer Token 鉴权，HTTP 200，禁止缓存。请求接受 `channel`、`source` 中的至少一项：
 
 ```json
-{ "channel": "beta" }
+{ "channel": "beta", "source": "newrankcn" }
 ```
 
-`channel` 为 stable、beta、alpha，其他字段拒绝。保存即时生效，原子合并通道、当前实际源及来源类型到 `<dataRoot>/config/update.json`；不修改业务配置或程序安装记录，不验证远端渠道。响应为 SystemSettings。非法参数 `50002`、偏好损坏 `51702`、保存冲突 `51703`、写入失败 `51704`。
+`channel` 为 `stable`、`beta`、`alpha`；`source` 为官方预置源 `github` 或 `newrankcn`（普通 npm / 源码安装不允许切换 `source`），其他字段拒绝。保存即时生效，原子合并通道、预置源、当前实际源及来源类型到 `<dataRoot>/config/update.json`（桌面为 `config/desktop-update.json`）；不修改业务配置或程序安装记录，不验证远端渠道。响应为 SystemSettings。非法参数 `50002`、偏好损坏 `51702`、保存冲突 `51703`、写入失败 `51704`。
 
 ## 9. 手动检查更新
 

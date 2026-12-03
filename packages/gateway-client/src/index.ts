@@ -130,6 +130,22 @@ import type {
   MemoryDocumentSummary,
   MemoryMutationResult,
   WriteMemoryDocumentInput,
+  AuthModeResponse,
+  AuthPrincipalView,
+  BootstrapAdminInput,
+  ChangeMyPasswordInput,
+  ChangeMyPasswordResponse,
+  CreateRoleInput,
+  CreateUserInput,
+  LoginInput,
+  LoginResponse,
+  LogoutInput,
+  PermissionCatalogResponse,
+  ResetUserPasswordInput,
+  RoleView,
+  UpdateRoleInput,
+  UpdateUserInput,
+  UserView,
 } from '@keiko/protocol/gateway'
 import type { SessionInputSnapshot, SubmitSessionInput } from '@keiko/protocol/domain'
 import type { EditSessionInputRequest, SessionInputResponse, SteerSessionInputRequest } from '@keiko/protocol/gateway'
@@ -1519,6 +1535,141 @@ export class KeikoGatewayClient {
         if (chunk.done) return
       }
     } finally { await reader.cancel().catch(() => undefined); reader.releaseLock() }
+  }
+
+  /** 免鉴权探测当前实例的 RBAC 认证模式与登录入口配置。 */
+  getAuthMode(signal?: AbortSignal): Promise<AuthModeResponse> {
+    return this.request<AuthModeResponse>('/v1/auth/mode', { auth: false, signal })
+  }
+
+  /** 使用用户名及密码登录，返回标准 HS256 JWT 与当前主体权限快照。 */
+  login(input: LoginInput, signal?: AbortSignal): Promise<LoginResponse> {
+    return this.request<LoginResponse>('/v1/auth/login', {
+      method: 'POST',
+      auth: false,
+      body: JSON.stringify(input),
+      signal,
+    })
+  }
+
+  /** 使用 Gateway Token 初始化首个管理员账号并启用团队用户管理。 */
+  bootstrapAdmin(input: BootstrapAdminInput, signal?: AbortSignal): Promise<LoginResponse> {
+    return this.request<LoginResponse>('/v1/auth/bootstrap', {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    })
+  }
+
+  /** 查询当前已认证主体的身份、角色与实时有效权限集合。 */
+  async getCurrentUser(signal?: AbortSignal): Promise<AuthPrincipalView> {
+    return (await this.request<{ principal: AuthPrincipalView }>('/v1/auth/me', { signal })).principal
+  }
+
+  /** 退出当前登录；revokeAll 为 true 时使当前用户所有已签发 JWT 立即失效。 */
+  async logout(input: LogoutInput = {}): Promise<void> {
+    await this.request<void>('/v1/auth/logout', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+  }
+
+  /** 当前真实用户修改本人密码；服务端递增 token_version 并返回新 JWT 以保持本页在线。 */
+  changeMyPassword(input: ChangeMyPasswordInput): Promise<ChangeMyPasswordResponse> {
+    return this.request<ChangeMyPasswordResponse>('/v1/auth/password', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+  }
+
+  /** 读取全量权限点与分组目录。 */
+  getRbacPermissions(signal?: AbortSignal): Promise<PermissionCatalogResponse> {
+    return this.request<PermissionCatalogResponse>('/v1/permissions', { signal })
+  }
+
+  /** 列出全部角色及绑定人数。 */
+  async listRoles(signal?: AbortSignal): Promise<RoleView[]> {
+    return (await this.request<{ roles: RoleView[] }>('/v1/roles', { signal })).roles
+  }
+
+  /** 查询单个角色详情。 */
+  async getRole(roleId: string, signal?: AbortSignal): Promise<RoleView> {
+    return (await this.request<{ role: RoleView }>(`/v1/roles/${encodeURIComponent(roleId)}`, { signal })).role
+  }
+
+  /** 创建自定义角色。 */
+  async createRole(input: CreateRoleInput): Promise<RoleView> {
+    return (await this.request<{ role: RoleView }>('/v1/roles', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })).role
+  }
+
+  /** 更新角色名称、说明或权限集合（支持 If-Match 乐观锁）。 */
+  async updateRole(roleId: string, input: UpdateRoleInput, expectedRevision?: string): Promise<RoleView> {
+    return (await this.request<{ role: RoleView }>(`/v1/roles/${encodeURIComponent(roleId)}`, {
+      method: 'PUT',
+      headers: ifMatchHeaders(expectedRevision),
+      body: JSON.stringify(input),
+    })).role
+  }
+
+  /** 删除自定义角色（支持 If-Match 乐观锁）。 */
+  async deleteRole(roleId: string, expectedRevision?: string): Promise<void> {
+    await this.request<void>(`/v1/roles/${encodeURIComponent(roleId)}`, {
+      method: 'DELETE',
+      headers: ifMatchHeaders(expectedRevision),
+    })
+  }
+
+  /** 列出全部内置用户。 */
+  async listUsers(signal?: AbortSignal): Promise<UserView[]> {
+    return (await this.request<{ users: UserView[] }>('/v1/users', { signal })).users
+  }
+
+  /** 查询单个用户详情。 */
+  async getUser(userId: string, signal?: AbortSignal): Promise<UserView> {
+    return (await this.request<{ user: UserView }>(`/v1/users/${encodeURIComponent(userId)}`, { signal })).user
+  }
+
+  /** 创建新用户并分配角色。 */
+  async createUser(input: CreateUserInput): Promise<UserView> {
+    return (await this.request<{ user: UserView }>('/v1/users', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })).user
+  }
+
+  /** 更新用户用户名、昵称、启用状态或角色分配（支持 If-Match 乐观锁）。 */
+  async updateUser(userId: string, input: UpdateUserInput, expectedRevision?: string): Promise<UserView> {
+    return (await this.request<{ user: UserView }>(`/v1/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      headers: ifMatchHeaders(expectedRevision),
+      body: JSON.stringify(input),
+    })).user
+  }
+
+  /** 管理员重置用户密码并立即使该用户旧 JWT 失效。 */
+  async resetUserPassword(userId: string, input: ResetUserPasswordInput): Promise<UserView> {
+    return (await this.request<{ user: UserView }>(`/v1/users/${encodeURIComponent(userId)}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })).user
+  }
+
+  /** 强制下线指定用户全部设备上的已签发 JWT。 */
+  async revokeUserSessions(userId: string): Promise<UserView> {
+    return (await this.request<{ user: UserView }>(`/v1/users/${encodeURIComponent(userId)}/revoke-sessions`, {
+      method: 'POST',
+    })).user
+  }
+
+  /** 删除用户（支持 If-Match 乐观锁）。 */
+  async deleteUser(userId: string, expectedRevision?: string): Promise<void> {
+    await this.request<void>(`/v1/users/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+      headers: ifMatchHeaders(expectedRevision),
+    })
   }
 
   private async request<T>(path: string, init: RequestInit & { auth?: boolean } = {}): Promise<T> {

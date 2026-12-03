@@ -42,7 +42,7 @@ export function registerFileManagerRoutes(
     return { root, excludedRoots }
   }
 
-  app.get('/v1/file-manager/tree', async (request: FastifyRequest, reply: FastifyReply): Promise<DirectoryListing> => {
+  app.get('/v1/file-manager/tree', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply): Promise<DirectoryListing> => {
     reply.header('Cache-Control', 'no-store')
     const query = fields(request.query, ['root', 'path'])
     if (query.path !== undefined && typeof query.path !== 'string') {
@@ -52,7 +52,7 @@ export function registerFileManagerRoutes(
     return listDirectory(root, typeof query.path === 'string' ? query.path : '', excludedRoots)
   })
 
-  app.post('/v1/file-manager/search', async (request: FastifyRequest, reply: FastifyReply): Promise<FileSearchResult> => {
+  app.post('/v1/file-manager/search', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply): Promise<FileSearchResult> => {
     reply.header('Cache-Control', 'no-store')
     const body = fields(request.body, ['roots', 'query', 'limit'])
     if (
@@ -99,7 +99,7 @@ export function registerFileManagerRoutes(
     )
   })
 
-  app.get('/v1/file-manager/content', async (request: FastifyRequest, reply: FastifyReply): Promise<FileDocument> => {
+  app.get('/v1/file-manager/content', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply): Promise<FileDocument> => {
     reply.header('Cache-Control', 'no-store')
     const query = fields(request.query, ['root', 'path'])
     if (typeof query.path !== 'string' || !query.path.trim()) {
@@ -113,7 +113,7 @@ export function registerFileManagerRoutes(
 
   app.put(
     '/v1/file-manager/content',
-    { bodyLimit: 2 * 1024 * 1024 },
+    { bodyLimit: 2 * 1024 * 1024, config: { requiredPermission: 'workspace:write' } },
     async (request: FastifyRequest, reply: FastifyReply): Promise<FileWriteResult> => {
       reply.header('Cache-Control', 'no-store')
       const body = fields(request.body, ['root', 'path', 'content', 'createParents'])
@@ -136,7 +136,7 @@ export function registerFileManagerRoutes(
     },
   )
 
-  app.post('/v1/file-manager/directories', async (request: FastifyRequest, reply: FastifyReply): Promise<FileEntry> => {
+  app.post('/v1/file-manager/directories', { config: { requiredPermission: 'workspace:write' } }, async (request: FastifyRequest, reply: FastifyReply): Promise<FileEntry> => {
     reply.header('Cache-Control', 'no-store')
     const body = fields(request.body, ['root', 'path'])
     if (typeof body.path !== 'string' || !body.path.trim()) {
@@ -147,7 +147,7 @@ export function registerFileManagerRoutes(
     return reply.status(201).send(created)
   })
 
-  app.post('/v1/file-manager/rename', async (request: FastifyRequest, reply: FastifyReply): Promise<RenameFileEntryResult> => {
+  app.post('/v1/file-manager/rename', { config: { requiredPermission: 'workspace:write' } }, async (request: FastifyRequest, reply: FastifyReply): Promise<RenameFileEntryResult> => {
     reply.header('Cache-Control', 'no-store')
     const body = fields(request.body, ['root', 'path', 'newPath'])
     if (typeof body.path !== 'string' || !body.path.trim() || typeof body.newPath !== 'string' || !body.newPath.trim()) {
@@ -157,7 +157,7 @@ export function registerFileManagerRoutes(
     return renameFileEntry(root, body.path, body.newPath, excludedRoots)
   })
 
-  app.delete('/v1/file-manager/entry', async (request: FastifyRequest, reply: FastifyReply): Promise<DeleteFileEntryResult> => {
+  app.delete('/v1/file-manager/entry', { config: { requiredPermission: 'workspace:write' } }, async (request: FastifyRequest, reply: FastifyReply): Promise<DeleteFileEntryResult> => {
     reply.header('Cache-Control', 'no-store')
     const query = fields(request.query, ['root', 'path', 'recursive'])
     if (typeof query.path !== 'string' || !query.path.trim()) {

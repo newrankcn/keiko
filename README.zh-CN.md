@@ -47,21 +47,30 @@ Keiko 支持 **macOS**、**Windows** 与 **Linux (glibc)**（均支持 `x64` 与
 **macOS / Linux (glibc)**（请使用普通服务账号执行，勿整体使用 `sudo`）：
 
 ```sh
+# 国际源（GitHub Releases）
 curl -fsSL https://github.com/newrankcn/keiko/releases/download/channels/install.sh | bash
+
+# 国内镜像源（阿里云 OSS 全链路，全程无需访问 GitHub）
+curl -fsSL https://niop-github-obj.newrank.cn/keiko/releases/install.sh | bash
 ```
 
 **Windows（PowerShell 5.1+）**：
 
 ```powershell
+# 国际源（GitHub Releases）
 irm https://github.com/newrankcn/keiko/releases/download/channels/install.ps1 | iex
+
+# 国内镜像源（阿里云 OSS 全链路，全程无需访问 GitHub）
+irm https://niop-github-obj.newrank.cn/keiko/releases/install.ps1 | iex
 ```
 
 安装完成后常用管理命令：
 
 ```sh
-keiko gateway status    # 查看服务运行状态与访问地址
-keiko update            # 按当前更新通道升级至最新版本
-keiko uninstall --json  # 卸载受管程序（默认保留业务数据）
+keiko gateway status               # 查看服务运行状态与访问地址
+keiko update                       # 按当前更新源与通道升级至最新版本
+keiko update --source newrankcn    # 切换至国内阿里云 OSS 镜像源并升级
+keiko uninstall --json             # 卸载受管程序（默认保留业务数据）
 ```
 
 如需自定义数据目录、注册 Linux 系统级服务或使用自建 HTTPS 镜像源，请查阅 [Gateway 安装与服务管理](./docs/gateway-installation.md)。

@@ -6,10 +6,10 @@ export function registerGatewayRoutes(
   app: FastifyInstance,
   getGatewayStatus: () => GatewayStatusResponse,
 ): void {
-  app.get('/health', async () => {
+  app.get('/health', { config: { publicAuth: true } }, async () => {
     const status = getGatewayStatus()
     return { status: 'ok', service: 'keiko-gateway', ready: status.state === 'ready' }
   })
 
-  app.get('/v1/gateway/status', async () => getGatewayStatus())
+  app.get('/v1/gateway/status', { config: { authenticatedOnly: true } }, async () => getGatewayStatus())
 }

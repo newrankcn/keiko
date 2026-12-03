@@ -1,5 +1,7 @@
 import { ExtensionApplication } from './infrastructure/extension-application.js'
 import { VaultService } from './infrastructure/vault-service.js'
+import { RbacStore } from './infrastructure/rbac/rbac-store.js'
+import { AuthService } from './infrastructure/rbac/auth-service.js'
 import { createVaultTools } from './infrastructure/vault-tools.js'
 import { SqliteConversationEntries } from './infrastructure/database/sqlite-conversation-entries.js'
 import { JobRunner } from './infrastructure/job-runner.js'
@@ -214,6 +216,8 @@ export class KeikoApp {
   readonly gitCommits: GitCommitService
   readonly workspaceService: WorkspaceService
   readonly vault!: VaultService
+  readonly rbacStore!: RbacStore
+  readonly authService!: AuthService
   readonly toolRuntime: PiToolRuntime
   readonly taskRuntime: PiTaskRuntime
   readonly recoveryService: PiRecoveryService
@@ -601,6 +605,15 @@ export class KeikoApp {
         new PiCommitMessageGenerator(modelResolver, this.paths.configPath),
         (code) => this.logger?.log('warn', 'GitCommitMessage', code))
       this.vault = new VaultService(this.paths.vaultConfigFilePath, this.globalStore.getDatabase())
+      this.rbacStore = new RbacStore(this.globalStore.getDatabase())
+      this.authService = new AuthService({
+        store: this.rbacStore,
+        instanceId: this.instanceId,
+        gatewayToken: this.gatewayToken,
+        allowGatewayTokenWebLogin: this.gatewayAccess.auth?.allowGatewayTokenWebLogin,
+        sessionTtlHours: this.gatewayAccess.auth?.sessionTtlHours,
+        logger: this.logger,
+      })
       this.extensions = new ExtensionManager(this.paths, this.settingsManager, this.globalStore, {
           info: (message, fields) => this.logger?.log('info', typeof fields?.extensionId === 'string' ? `Extension:${fields.extensionId}` : 'Extension', message, fields),
           warn: (message, fields) => this.logger?.log('warn', typeof fields?.extensionId === 'string' ? `Extension:${fields.extensionId}` : 'Extension', message, fields),
@@ -954,6 +967,7 @@ export class KeikoApp {
         gitCommits: this.gitCommits,
         runtime: this.taskRuntime,
         vault: this.vault,
+        authService: this.authService,
         attachments: this.imageAttachments,
         inputs: this.sessionInputs,
         plans: this.sessionPlans,
@@ -1145,6 +1159,7 @@ export class KeikoApp {
         ...(this.modelProviderService ? ['model-providers' as const] : []),
         'mcp-management',
         'secret-vault',
+        'rbac',
         'message-channels',
       ],
     }

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { KeikoDesktopExitRecord, KeikoDesktopInstallation, KeikoDesktopUpdateTransaction, KeikoUpdateOperation, KeikoUpdateResult } from '@keiko/protocol/gateway'
-import { compareKeikoVersions } from '@keiko/protocol/gateway'
+import { compareKeikoVersions, identifyKeikoDistributionSource } from '@keiko/protocol/gateway'
 import { assertDesktopSignerContinuity, prepareDesktopDistribution, verifyMacDesktopApplication,
   verifyPreparedDesktopDistribution, verifyWindowsDesktopSignature } from './desktop-distribution.js'
 import { verifyDesktopBundleDirectory } from './desktop-bundle.js'
@@ -134,8 +134,14 @@ export async function applyDesktopDistributionOperation(dataRoot: string, direct
     reportUpdateStage('verifying')
     await waitForCandidate(transaction, signal)
     transaction.stage = 'committing'; transaction.error = undefined; saveDesktopUpdateTransaction(transaction)
-    changeUpdatePreferences(path.join(dataRoot, 'config/desktop-update.json'), () => ({ version: 1, channel: candidate.channel,
-      registry: candidate.source, sourceType: 'oss-distribution' }))
+    const presetSource = identifyKeikoDistributionSource(candidate.source)
+    changeUpdatePreferences(path.join(dataRoot, 'config/desktop-update.json'), () => ({
+      version: 1,
+      channel: candidate.channel,
+      registry: candidate.source,
+      ...(presetSource ? { source: presetSource } : {}),
+      sourceType: 'oss-distribution',
+    }))
     if (process.platform === 'win32') await removeApplicationStartTask(transaction)
     transaction.stage = 'succeeded'; saveDesktopUpdateTransaction(transaction)
     return result(transaction)

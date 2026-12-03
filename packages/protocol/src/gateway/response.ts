@@ -364,6 +364,22 @@ export const GATEWAY_HTTP_ERRORS = {
   TASK_GROUP_NOT_FOUND: { code: 52201, status: 404, message: '任务组不存在或不属于当前会话' },
   TASK_GROUP_CONFLICT: { code: 52202, status: 409, message: '任务组状态已变化或已结束，无法继续修改' },
   TASK_GROUP_CURSOR_INVALID: { code: 52203, status: 409, message: '任务列表已变化，请重新读取第一页' },
+  // 52300–52399：RBAC 认证、用户与角色管理
+  PERMISSION_DENIED: { code: 52301, status: 403, message: '当前账号缺少执行此操作的权限' },
+  AUTH_INVALID_CREDENTIALS: { code: 52302, status: 401, message: '账号或密码不正确' },
+  USER_DISABLED: { code: 52303, status: 403, message: '当前账号已被禁用' },
+  AUTH_RATE_LIMITED: { code: 52304, status: 429, message: '登录尝试过于频繁，请稍后再试' },
+  RBAC_ALREADY_INITIALIZED: { code: 52305, status: 409, message: '用户管理已经初始化，无法重复初始化' },
+  RBAC_NOT_INITIALIZED: { code: 52306, status: 409, message: '用户管理尚未初始化，请先创建首个管理员' },
+  USER_NOT_FOUND: { code: 52307, status: 404, message: '用户不存在' },
+  USER_ID_CONFLICT: { code: 52308, status: 409, message: '用户 ID 已存在或与其他用户标识冲突' },
+  USERNAME_CONFLICT: { code: 52309, status: 409, message: '用户名已存在或与其他用户标识冲突' },
+  ROLE_NOT_FOUND: { code: 52310, status: 404, message: '角色不存在' },
+  ROLE_NAME_CONFLICT: { code: 52311, status: 409, message: '角色名称已存在' },
+  ROLE_ADMIN_PROTECTED: { code: 52312, status: 409, message: '内置管理员角色受系统保护，不可删除或修改权限' },
+  ROLE_IN_USE: { code: 52313, status: 409, message: '该角色仍有绑定用户，无法删除' },
+  LAST_ADMIN_PROTECTED: { code: 52314, status: 409, message: '至少需要保留一名启用状态的管理员账号' },
+  PASSWORD_POLICY_VIOLATION: { code: 52315, status: 400, message: '密码长度需在 8 到 128 个字符之间且不能包含控制字符' },
 } as const satisfies Record<string, GatewayHttpErrorDefinition>
 
 export type GatewayHttpErrorName = keyof typeof GATEWAY_HTTP_ERRORS

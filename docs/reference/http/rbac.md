@@ -1,0 +1,52 @@
+# RBAC 认证、用户与角色管理 API
+
+面向团队共享部署的内置用户认证（标准 HS256 JWT）与自定义角色权限管理接口。所有业务接口统一沿用 `Authorization: Bearer <token>` 请求头与 `{ code, data, msg }` 响应包络。
+
+## 1. 认证接口（`/v1/auth/*`）
+
+| 方法与路径 | 访问级别 | 说明 |
+| --- | --- | --- |
+| `GET /v1/auth/mode` | 公开免鉴权 | 返回 `{ rbacEnabled, initialized, allowGatewayTokenWebLogin }` |
+| `POST /v1/auth/login` | 公开免鉴权 | 使用 `{ username, password }`（仅支持用户名，服务端忽略大小写匹配）登录，返回 `{ token, expiresAt, principal }` |
+| `POST /v1/auth/bootstrap` | 仅 `gateway-token` | 仅在尚未创建任何用户时初始化首个 `admin` 账号（`{ username, nickname, password }`，用户 ID 由系统自动生成 `usr_<12位小写字母数字>`）并返回新管理员 JWT |
+| `GET /v1/auth/me` | 已认证用户 | 返回当前主体身份、角色列表与实时有效权限点集合 `{ principal }` |
+| `POST /v1/auth/logout` | 已认证用户 | 退出登录；可选请求体 `{ revokeAll: true }` 递增 `users.token_version` 使该用户全部设备旧 JWT 失效 |
+| `POST /v1/auth/password` | 已认证真实用户 | 校验 `{ currentPassword, newPassword }`，更新密码并递增 `token_version`，返回刷新后的 `{ token, expiresAt }` |
+
+### 登录防爆破限流与反向代理部署说明
+
+`POST /v1/auth/login` 内置进程内存滑动窗口限流（窗口 15 分钟，未锁定/已锁定双表分离防桶洪泛淘汰，重启后重置），命中后返回 HTTP `429`（业务码 `52304` `AUTH_RATE_LIMITED`）：
+
+- **单 IP + 单账号维度（默认 10 次 / 15 分钟）**：限流键为 `<remoteAddress>:user:<userId>`（不存在账号为 `<remoteAddress>:raw:<username>`）。同一来源 IP 下，已存在账号无论大小写或后续修改用户名均归一至稳定 `userId` 计数键，登录成功后清零。按「来源 IP + 账号」组合限流可防止外部攻击者从其他 IP 恶意锁死合法用户的账号，但这也意味着轮换多个 IP 的分布式撞库对同一账号在每个 IP 下仍各有 10 次尝试机会（不设全局单账号锁定上限）。
+- **单 IP 聚合维度（默认 30 次 / 15 分钟）**：同一来源 IP 对任意账号（含不存在账号）累计失败 30 次后锁定该 IP 15 分钟，用于抑制单源密码喷洒。
+- **反向代理部署限制**：Gateway 直接读取底层 TCP 连接的 `socket.remoteAddress`，**不会解析或信任 `X-Forwarded-For` / `Forwarded` 等转发头**（防止无代理或代理配置不当时客户端伪造来源 IP 绕过限流）。因此，若团队共享部署将 Gateway 置于 Nginx、Caddy、云负载均衡等反向代理之后，所有经代理转发的登录请求在 Gateway 侧都会共享同一个代理 IP：
+  - 任意外部攻击或团队成员累计 30 次密码错误，会触发该代理 IP 的 15 分钟聚合锁定，**导致所有经该代理访问的用户在 15 分钟内均无法登录**；
+  - 同一代理 IP 下针对同一账号的 10 次失败计数也会跨用户共享。
+  - **部署建议**：经反向代理对外或向多用户团队暴露时，务必在反向代理 / WAF 层按真实客户端 IP 对 `POST /v1/auth/login` 单独实施速率限制与异常封禁，避免暴力尝试穿透至 Gateway 触发共享代理 IP 锁定。
+
+## 2. 用户、角色与权限目录接口（`/v1/users`、`/v1/roles`、`/v1/permissions`）
+
+以下全部接口均需具备 **`rbac:manage`** 权限（内置 `admin` 角色自动拥有全部权限）；用户与角色的更新/删除支持 `If-Match` 乐观锁校验。
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /v1/permissions` | 返回 2 大分组与 14 项原子权限点定义目录 |
+| `GET /v1/roles` | 列出全部角色及绑定人数（`admin` 置顶） |
+| `GET /v1/roles/:roleId` | 查询单个角色详情并设置 `ETag` |
+| `POST /v1/roles` | 创建自定义角色（`{ id?, name, description?, permissions }`） |
+| `PUT /v1/roles/:roleId` | 更新角色名称、说明或权限（`admin` 禁止修改权限集） |
+| `DELETE /v1/roles/:roleId` | 删除未被任何用户绑定的自定义角色（`admin` 不可删除） |
+| `GET /v1/users` | 列出全部内置用户及角色摘要 |
+| `GET /v1/users/:userId` | 查询单个用户详情并设置 `ETag` |
+| `POST /v1/users` | 创建用户（`{ username, nickname, password, roleIds, status? }`）；用户 ID 由系统自动生成（`usr_` + 12 位小写字母数字）；`username` 仅允许 2–32 位小写字母或数字且全局唯一（禁用保留字 `system`）；`nickname` 为 1–32 字符（按字素簇计，支持 Emoji，禁止控制字符、`<` `>` 及连续多空格） |
+| `PATCH /v1/users/:userId` | 更新 `username`、`nickname`、`status` 或 `roleIds`（保护最后一位活跃 `admin`；禁用账号同步递增 `token_version`） |
+| `POST /v1/users/:userId/reset-password` | 重置用户密码并立即作废其全部旧 JWT |
+| `POST /v1/users/:userId/revoke-sessions` | 递增 `token_version` 强制下线该用户全部设备 |
+| `DELETE /v1/users/:userId` | 删除用户（保护最后一位活跃 `admin`） |
+
+## 3. 原子权限点目录（14 项）
+
+所有已认证用户默认具备工作台基础只读浏览能力（查看会话、对话、项目、工作树、文件浏览、Git 差异、智能体、技能与脱敏模型列表）；以下 14 项权限控制写操作与后台管理边界：
+
+- **工作台操作（5 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`projects:write`、`workspace:write`
+- **设置与系统管理（9 项）**：`agents:manage`、`providers:manage`（含查看明文 `apiKey`）、`mcp:manage`、`channels:manage`、`memory:manage`、`extensions:manage`（高危）、`vault:manage`（高危）、`system:manage`（高危）、`rbac:manage`（高危）
