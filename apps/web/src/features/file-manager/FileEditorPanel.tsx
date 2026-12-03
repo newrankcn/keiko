@@ -131,14 +131,16 @@ export function FileEditorPanel({
       root &&
       dirtyRef.current &&
       loadedTargetRef.current &&
-      loadedTargetRef.current.root === root &&
       loadedTargetRef.current.reloadNonce === reloadNonce
     ) {
-      // 文件或上级目录在保留未保存草稿期间被重命名：仅同步目标路径，不丢失编辑器草稿。
+      // 文件、上级目录或当前根目录在保留未保存草稿期间被重命名：仅同步目标路径与根目录，不丢失编辑器草稿。
       const nextRelative = toRelativeFilePath(root, path)
-      if (nextRelative && nextRelative !== loadedTargetRef.current.relativePath) {
+      if (
+        nextRelative &&
+        (loadedTargetRef.current.root !== root || nextRelative !== loadedTargetRef.current.relativePath)
+      ) {
         loadedTargetRef.current = { root, relativePath: nextRelative, reloadNonce }
-        setDocument((current) => (current ? { ...current, relativePath: nextRelative, path } : current))
+        setDocument((current) => (current ? { ...current, root, relativePath: nextRelative, path } : current))
         return
       }
     }

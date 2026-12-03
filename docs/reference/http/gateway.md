@@ -97,6 +97,7 @@
 | `data` | `GatewayStatusResponse` | 是 | [GatewayStatusResponse](./schemas.md#gatewaystatusresponse) |
 | `data.state` | `GatewayState` | 是 | 当前生命周期状态。 [GatewayState](./schemas.md#gatewaystate) |
 | `data.dataRoot` | `string` | 是 | Gateway 使用的数据根目录。  |
+| `data.homeDirectory` | `string` | 新源码返回 | Gateway 服务账号的用户主目录真实路径（`~` 展开结果），供客户端默认起点与路径展示使用。 |
 | `data.capabilities` | `readonly GatewayCapability[]` | 是 | 当前服务支持的能力。 [GatewayCapability](./schemas.md#gatewaycapability) |
 | `data.instanceId` | `string` | 是 | 数据目录的持久实例 ID，16 个 URL 安全随机字符；重启和迁移保持不变。 |
 | `data.pid` | `number` | 是 | Gateway 进程 ID。  |
@@ -440,17 +441,17 @@ Web 正文中的本地文件链接在右侧预览，窄屏使用右侧抽屉；�
 
 ## 6.1 通用文件管理器与在线编辑
 
-能力标识：`file-manager`，全部接口位于 `/v1/file-manager/*`，与 Agent、Session 及工作区完全解耦，仅按 `root` / `roots` 绝对目录路径寻址。所有接口需 Bearer Token 鉴权并设置 `Cache-Control: no-store`，服务端统一强制校验真实根目录存在性、排除宿主敏感目录（固定沿用 Auto 排除范围）并逐段拒绝符号链接逃逸。
+能力标识：`file-manager`，全部接口位于 `/v1/file-manager/*`，与 Agent、Session 及工作区策略完全解耦，按 `root` / `roots` 目录路径寻址（支持宿主机绝对路径与 `~` / `~/...` 展开）。所有接口设置 `Cache-Control: no-store`，不设应用层特权目录或排除目录，读写边界分别由独立 RBAC 权限点 **`file_manager:read`**（读接口同时允许 `file_manager:write`）与 **`file_manager:write`** 控制，相对路径操作仍逐段拒绝符号链接穿越。
 
-| 接口 | 方法 | 说明 |
-| --- | --- | --- |
-| `/v1/file-manager/tree` | `GET` | 懒加载列出单个 `root` 下可选相对 `path` 的直属子项（最多扫描 2000 项、返回 1000 项）；完整展示普通目录与文件，符号链接标记为 `symlink` 只读占位 |
-| `/v1/file-manager/search` | `POST` | 跨 `roots`（1~32 个根目录）按空白分词 AND 匹配相对路径，支持 `limit`（1~200，默认 100）；默认跳过 `.git`、`node_modules`、`dist`、`build` 等目录；单根异常记入 `rootErrors` 不阻断其余根目录 |
-| `/v1/file-manager/content` | `GET` | 有界读取 512 KiB 以内 UTF-8 普通文本，返回 `FileDocument`（含原始字节 SHA-256 `revision`）及强 `ETag` |
-| `/v1/file-manager/content` | `PUT` | 强条件头保存单个文本文件（路由 `bodyLimit` 为 2 MiB，原文上限 512 KiB）：`If-None-Match: *` 独占新建（支持 `createParents` 自动创建缺失父目录，HTTP 201）；`If-Match: "<rev>"` 按单文件当前字节哈希原子替换并保留原权限位（HTTP 200）；缺失条件头返回 `50010 PRECONDITION_REQUIRED`，内容已变返回 `50009 RESOURCE_VERSION_CONFLICT` |
-| `/v1/file-manager/directories` | `POST` | 在 `root` 下按相对路径新建目录（支持嵌套路径），目标已存在返回 `50414 FILE_ALREADY_EXISTS` |
-| `/v1/file-manager/rename` | `POST` | 同一 `root` 内重命名/移动文件或目录；禁止重命名根目录本身或移入自身子目录，不覆盖已有目标，兼容 macOS/Windows 纯大小写重命名 |
-| `/v1/file-manager/entry` | `DELETE` | 删除 `root` 内文件或目录；禁止删除根目录本身或包含排除目录的祖先目录；非空目录未传 `recursive=true` 返回 `50417 DIRECTORY_NOT_EMPTY`；删除已打开单文件时可选携带 `If-Match` |
+| 接口 | 方法 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `/v1/file-manager/tree` | `GET` | `file_manager:read` 或 `file_manager:write` | 懒加载列出单个 `root` 下可选相对 `path` 的直属子项（最多扫描 2000 项、返回 1000 项）与上级目录 `parentDirectory`；完整展示普通目录与文件，符号链接标记为 `symlink` 只读占位 |
+| `/v1/file-manager/search` | `POST` | `file_manager:read` 或 `file_manager:write` | 跨 `roots`（1~32 个根目录）按空白分词 AND 匹配相对路径，支持 `limit`（1~200，默认 100）；默认跳过 `.git`、`node_modules`、`dist`、`build` 等目录；单根异常记入 `rootErrors` 不阻断其余根目录 |
+| `/v1/file-manager/content` | `GET` | `file_manager:read` 或 `file_manager:write` | 有界读取 512 KiB 以内 UTF-8 普通文本，返回 `FileDocument`（含原始字节 SHA-256 `revision`）及强 `ETag` |
+| `/v1/file-manager/content` | `PUT` | `file_manager:write` | 强条件头保存单个文本文件（路由 `bodyLimit` 为 2 MiB，原文上限 512 KiB）：`If-None-Match: *` 独占新建（支持 `createParents` 自动创建缺失父目录，HTTP 201）；`If-Match: "<rev>"` 按单文件当前字节哈希原子替换并保留原权限位（HTTP 200）；缺失条件头返回 `50010 PRECONDITION_REQUIRED`，内容已变返回 `50009 RESOURCE_VERSION_CONFLICT` |
+| `/v1/file-manager/directories` | `POST` | `file_manager:write` | 在 `root` 下按相对路径新建目录（支持嵌套路径），目标已存在返回 `50414 FILE_ALREADY_EXISTS` |
+| `/v1/file-manager/rename` | `POST` | `file_manager:write` | 重命名/移动文件或目录；`path` 为空字符串 `""` 时支持重命名或移动当前挂载的根目录本身（文件系统根除外，且不能移入自身子目录），不覆盖已有目标，兼容 macOS/Windows 纯大小写重命名 |
+| `/v1/file-manager/entry` | `DELETE` | `file_manager:write` | 删除 `root` 内文件或目录；`path` 为空字符串 `""` 时支持删除当前根目录本身（文件系统根除外）；非空目录未传 `recursive=true` 返回 `50417 DIRECTORY_NOT_EMPTY`；删除已打开单文件时可选携带 `If-Match` |
 
 字段定义见 [schemas.md](./schemas.md#directorylisting)。
 

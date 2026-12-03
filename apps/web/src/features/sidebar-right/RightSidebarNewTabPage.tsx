@@ -45,6 +45,7 @@ const BUILTIN_PAGE_OPTIONS: readonly BuiltinPageOption[] = [
 export interface RightSidebarNewTabPageProps {
   openTabIds: ReadonlySet<string>
   fileManagerAvailable: boolean
+  fileManagerUnavailableReason?: 'no-permission' | 'no-root'
   gitAvailable: boolean
   extensions: readonly RightSidebarExtensionDescriptor[]
   onSelectPage: (page: SelectableRightSidebarPage) => void
@@ -54,6 +55,7 @@ export interface RightSidebarNewTabPageProps {
 export function RightSidebarNewTabPage({
   openTabIds,
   fileManagerAvailable,
+  fileManagerUnavailableReason,
   gitAvailable,
   extensions,
   onSelectPage,
@@ -90,7 +92,9 @@ export function RightSidebarNewTabPage({
                     <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
                       {disabled
                         ? option.pageId === 'file-manager'
-                          ? '当前暂无可浏览的目录，暂不可用'
+                          ? fileManagerUnavailableReason === 'no-permission'
+                            ? '当前账号缺少文件管理器查看权限，暂不可用'
+                            : '当前暂无可浏览的目录，暂不可用'
                           : '当前会话未选择工作目录，暂不可用'
                         : option.description}
                     </span>
@@ -102,7 +106,11 @@ export function RightSidebarNewTabPage({
                   )}
                   {disabled && (
                     <Badge variant="outline" className="shrink-0 text-[11px]">
-                      {option.pageId === 'file-manager' ? '无目录' : '需工作目录'}
+                      {option.pageId === 'file-manager'
+                        ? fileManagerUnavailableReason === 'no-permission'
+                          ? '无权限'
+                          : '无目录'
+                        : '需工作目录'}
                     </Badge>
                   )}
                 </button>

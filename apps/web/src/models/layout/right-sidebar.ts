@@ -398,7 +398,21 @@ export function hasDirtyFileTabsUnderPath(
   return state.tabs.some((tab) => isTabUnderPath(tab, normalizedTarget, kind) && Boolean(tab.dirty))
 }
 
-/** 文件或目录重命名后同步更新所有受影响的已打开文件标签路径与 ID，保留未保存草稿实例键。 */
+function rewritePathPrefix(
+  value: string,
+  oldNorm: string,
+  newPath: string,
+  kind: 'file' | 'directory',
+): string | null {
+  const norm = normalizeSidebarPath(value)
+  if (norm === oldNorm) return newPath
+  if (kind === 'directory' && norm.startsWith(`${oldNorm}/`)) {
+    return `${newPath.replace(/[\\/]+$/, '')}${norm.slice(oldNorm.length)}`
+  }
+  return null
+}
+
+/** 文件或目录重命名后同步更新所有受影响的已打开文件标签路径、根目录与 ID，保留未保存草稿实例键。 */
 export function renameFileTabsForPath(
   state: RightSidebarState,
   options: { oldPath: string; newPath: string; kind: 'file' | 'directory' },
@@ -413,17 +427,24 @@ export function renameFileTabsForPath(
   const nextTabs: RightSidebarTab[] = []
 
   for (const tab of state.tabs) {
-    if (!isTabUnderPath(tab, oldNorm, options.kind)) {
+    if (tab.kind !== 'file' || tab.planId) {
       if (!seenIds.has(tab.id)) {
         seenIds.add(tab.id)
         nextTabs.push(tab)
       }
       continue
     }
-    const tabNorm = normalizeSidebarPath(tab.path)
-    const updatedPath = tabNorm === oldNorm
-      ? options.newPath
-      : `${options.newPath.replace(/[\\/]+$/, '')}${tabNorm.slice(oldNorm.length)}`
+    const rewrittenPath = rewritePathPrefix(tab.path, oldNorm, options.newPath, options.kind)
+    const rewrittenRoot = tab.root ? rewritePathPrefix(tab.root, oldNorm, options.newPath, options.kind) : null
+    if (rewrittenPath === null && rewrittenRoot === null) {
+      if (!seenIds.has(tab.id)) {
+        seenIds.add(tab.id)
+        nextTabs.push(tab)
+      }
+      continue
+    }
+    const updatedPath = rewrittenPath ?? tab.path
+    const updatedRoot = rewrittenRoot ?? tab.root
     const updatedId = getFileTabId(updatedPath)
     changed = true
     if (nextActiveId === tab.id) nextActiveId = updatedId
@@ -433,7 +454,8 @@ export function renameFileTabsForPath(
         ...tab,
         id: updatedId,
         path: updatedPath,
-        label: undefined,
+        ...(updatedRoot !== undefined ? { root: updatedRoot } : {}),
+        label: rewrittenPath !== null ? undefined : tab.label,
         instanceKey: tab.instanceKey ?? tab.id,
       })
     }

@@ -266,6 +266,16 @@ export function expandTilde(inputPath: string): string {
   return inputPath
 }
 
+/** 解析当前服务账号的用户主目录真实路径；无法解析符号链接时回退原始 homedir。 */
+export function resolveHomeDirectory(): string {
+  const home = os.homedir()
+  try {
+    return fs.realpathSync(home)
+  } catch {
+    return home
+  }
+}
+
 /**
  * 确保目录存在并在 POSIX 平台施加 0700 权限
  */

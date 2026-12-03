@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type {
   DeleteFileEntryResult,
   FileEntry,
@@ -9,21 +9,35 @@ import type {
 } from '@keiko/protocol/gateway'
 import {
   AlertCircle,
+  ArrowUp,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
+  CornerDownLeft,
+  Ellipsis,
   FilePlus,
   Folder,
   FolderOpen,
   FolderPlus,
   FolderTree,
+  Home,
   Loader2,
+  Pencil,
   RefreshCw,
+  RotateCcw,
   Search,
+  Trash2,
   X,
 } from 'lucide-react'
+import { formatDisplayRootPath } from '../../models/workspace/workspace-roots.js'
 import { Badge } from '../../ui/badge.js'
 import { Button } from '../../ui/button.js'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '../../ui/dropdown-menu.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Input } from '../../ui/input.js'
 import {
@@ -42,6 +56,12 @@ export interface FileManagerPanelProps {
   adapter?: FileManagerAdapter
   /** 面板标题，默认「文件管理器」。 */
   title?: string
+  /** Gateway 宿主机用户主目录真实路径（`~` 展开结果），用于「回到 ~」与紧凑路径展示。 */
+  homeDirectory?: string | null
+  /** 当前是否处于用户手动切换后的自定义根目录态（为 true 时提供一键恢复默认入口）。 */
+  isCustomRoot?: boolean
+  /** 「恢复默认」按钮提示文案。 */
+  defaultRootTooltip?: string
   /** 当前外部激活展示的文件绝对路径（用于树节点高亮）。 */
   activeFilePath: string | null
   /** 外部写操作（如保存编辑器）递增版本号，驱动已展开目录按需同步。 */
@@ -50,12 +70,18 @@ export interface FileManagerPanelProps {
   autoRefreshSignal?: boolean
   /** 判断即将删除的目标是否覆盖了已打开且未保存的编辑标签。 */
   hasDirtyTabsUnderPath?: (rootPath: string, relativePath: string, absolutePath: string) => boolean
+  /** 切换当前浏览根目录；传 null 恢复上下文默认起点。 */
+  onChangeRoot?: (nextRoot: string | null) => void
   /** 打开或聚焦文件编辑标签。 */
   onOpenFile: (target: { root: string; path: string; initialMode?: 'edit' | 'preview' }) => void
   /** 文件或目录重命名成功后同步已打开标签。 */
   onEntryRenamed?: (result: RenameFileEntryResult) => void
+  /** 当前挂载根目录本身重命名成功后回调。 */
+  onRootRenamed?: (result: RenameFileEntryResult) => void
   /** 文件或目录删除成功后关闭受影响标签。 */
   onEntryDeleted?: (result: DeleteFileEntryResult) => void
+  /** 当前挂载根目录本身删除成功后回调，附带删除前已知的上级目录路径。 */
+  onRootDeleted?: (result: DeleteFileEntryResult, parentDirectory: string | null) => void
   /** 写操作完成后通知外层按需联动刷新其他视图（例如 Git 状态）。 */
   onMutated?: () => void
   onClose?: () => void
@@ -70,21 +96,33 @@ function parentRelative(relativePath: string): string {
   return index >= 0 ? relativePath.slice(0, index) : ''
 }
 
+function getPathBasename(dirPath: string): string {
+  const segments = dirPath.replaceAll('\\', '/').replace(/\/+$/, '').split('/').filter(Boolean)
+  return segments.at(-1) || dirPath
+}
+
 /**
  * 通用多根目录文件管理器面板。
- * 支持多根目录折叠懒加载、跨根目录文件名/相对路径搜索，以及按适配器能力动态启用的新建、重命名与删除操作。
+ * 支持根目录路径切换（回到 `~` / 上级目录 / 路径输入 / 子目录设为根目录）、多根折叠懒加载、
+ * 跨根目录文件名搜索，以及按适配器能力动态启用的新建、重命名与删除（含根目录修改）。
  */
 export function FileManagerPanel({
   roots,
   adapter = localFileManagerAdapter,
   title = '文件管理器',
+  homeDirectory = null,
+  isCustomRoot = false,
+  defaultRootTooltip = '恢复默认起点',
   activeFilePath,
   refreshKey = 0,
   autoRefreshSignal = false,
   hasDirtyTabsUnderPath,
+  onChangeRoot,
   onOpenFile,
   onEntryRenamed,
+  onRootRenamed,
   onEntryDeleted,
+  onRootDeleted,
   onMutated,
   onClose,
 }: FileManagerPanelProps) {
@@ -95,10 +133,16 @@ export function FileManagerPanel({
   const [searchLoading, setSearchLoading] = useState(false)
   const [searchError, setSearchError] = useState('')
   const [searchNonce, setSearchNonce] = useState(0)
+  const [pathInput, setPathInput] = useState(() => (
+    roots.length === 1 ? formatDisplayRootPath(roots[0]!.path, homeDirectory) : ''
+  ))
+  const [navigatingRoot, setNavigatingRoot] = useState(false)
+  const [navigationError, setNavigationError] = useState('')
   const [dialog, setDialog] = useState<FileManagerDialogState | null>(null)
   const [refreshingAll, setRefreshingAll] = useState(false)
 
   const controllersRef = useRef(new Map<string, AbortController>())
+  const navControllerRef = useRef<AbortController | null>(null)
   const expandedRef = useRef(expandedDirs)
   expandedRef.current = expandedDirs
   const previousAutoRefreshRef = useRef(autoRefreshSignal)
@@ -114,13 +158,19 @@ export function FileManagerPanel({
   )
   const canSearch = Boolean(adapter.searchFiles)
   const rootsKey = useMemo(() => JSON.stringify(roots.map((root) => root.path)), [roots])
+  const singleRoot = roots.length === 1 ? roots[0]! : null
+  const singleRootCache = singleRoot ? dirCache.get(makeDirKey(singleRoot.path, '')) : undefined
+  const singleRootParent = singleRootCache?.listing?.parentDirectory ?? null
 
   const abortAllDirectoryRequests = useCallback(() => {
     for (const controller of controllersRef.current.values()) controller.abort()
     controllersRef.current.clear()
   }, [])
 
-  useEffect(() => () => { abortAllDirectoryRequests() }, [abortAllDirectoryRequests])
+  useEffect(() => () => {
+    abortAllDirectoryRequests()
+    navControllerRef.current?.abort()
+  }, [abortAllDirectoryRequests])
 
   const loadDirectory = useCallback(async (rootPath: string, relativePath: string) => {
     const key = makeDirKey(rootPath, relativePath)
@@ -182,9 +232,13 @@ export function FileManagerPanel({
     }
   }, [roots, loadDirectory])
 
-  // 当根目录集合或适配器切换时重置缓存并默认展开全部根目录。
+  // 当根目录集合或适配器切换时重置缓存、同步路径栏并默认展开全部根目录。
   useEffect(() => {
     abortAllDirectoryRequests()
+    navControllerRef.current?.abort()
+    setNavigatingRoot(false)
+    setNavigationError('')
+    setPathInput(roots.length === 1 ? formatDisplayRootPath(roots[0]!.path, homeDirectory) : '')
     const initialExpanded = new Set(roots.map((root) => makeDirKey(root.path, '')))
     setExpandedDirs(initialExpanded)
     setDirCache(new Map())
@@ -194,7 +248,7 @@ export function FileManagerPanel({
       void loadDirectory(root.path, '')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 按稳定序列化键监听根目录与适配器变化，避免数组引用变化触发抖动。
-  }, [rootsKey, adapter])
+  }, [rootsKey, adapter, homeDirectory])
 
   // 外部写操作或外部忙状态结束时同步刷新当前展开目录。
   useEffect(() => {
@@ -249,6 +303,65 @@ export function FileManagerPanel({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 依赖稳定键 rootsKey 避免不必要重复请求。
   }, [trimmedQuery, rootsKey, adapter, canSearch, searchNonce])
+
+  const handleNavigateSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!onChangeRoot) return
+    const trimmed = pathInput.trim()
+    if (!trimmed) return
+    navControllerRef.current?.abort()
+    const controller = new AbortController()
+    navControllerRef.current = controller
+    setNavigatingRoot(true)
+    setNavigationError('')
+    try {
+      const listing = await adapter.listDirectory({ root: trimmed }, controller.signal)
+      if (controller.signal.aborted) return
+      setPathInput(formatDisplayRootPath(listing.root, homeDirectory))
+      if (singleRoot && listing.root === singleRoot.path) {
+        setDirCache((previous) => {
+          const next = new Map(previous)
+          next.set(makeDirKey(listing.root, ''), { listing, loading: false })
+          return next
+        })
+      } else {
+        onChangeRoot(listing.root)
+      }
+    } catch (cause) {
+      if (!controller.signal.aborted) {
+        setNavigationError(cause instanceof Error ? cause.message : '无法切换到目标目录')
+      }
+    } finally {
+      if (navControllerRef.current === controller) {
+        navControllerRef.current = null
+        setNavigatingRoot(false)
+      }
+    }
+  }
+
+  const handleGoHome = () => {
+    if (!onChangeRoot) return
+    setNavigationError('')
+    const target = homeDirectory ?? '~'
+    if (singleRoot && singleRoot.path === target && !isCustomRoot) {
+      void loadDirectory(singleRoot.path, '')
+      return
+    }
+    onChangeRoot(target)
+  }
+
+  const handleGoParent = () => {
+    if (!onChangeRoot || !singleRootParent) return
+    setNavigationError('')
+    onChangeRoot(singleRootParent)
+  }
+
+  const handleSetDirectoryAsRoot = (_root: FileRootDescriptor, entry: FileEntry) => {
+    if (!onChangeRoot || entry.kind !== 'directory') return
+    setNavigationError('')
+    setSearchQuery('')
+    onChangeRoot(entry.path)
+  }
 
   const toggleDirectory = (root: FileRootDescriptor, relativePath: string) => {
     const key = makeDirKey(root.path, relativePath)
@@ -316,6 +429,12 @@ export function FileManagerPanel({
   }
 
   const handleEntryRenamed = (rootPath: string, result: RenameFileEntryResult) => {
+    if (result.oldRelativePath === '') {
+      onRootRenamed?.(result)
+      onEntryRenamed?.(result)
+      onMutated?.()
+      return
+    }
     const parentDir = parentRelative(result.relativePath)
     // 清理被重命名目录及其子目录的旧展开键和缓存，避免残留脏子树。
     if (result.kind === 'directory') {
@@ -358,6 +477,13 @@ export function FileManagerPanel({
   }
 
   const handleEntryDeleted = (rootPath: string, result: DeleteFileEntryResult) => {
+    if (result.relativePath === '') {
+      const parentDirectory = dirCache.get(makeDirKey(rootPath, ''))?.listing?.parentDirectory ?? null
+      onRootDeleted?.(result, parentDirectory)
+      onEntryDeleted?.(result)
+      onMutated?.()
+      return
+    }
     const parentDir = parentRelative(result.relativePath)
     if (result.kind === 'directory') {
       const deletedPrefix = `${result.relativePath}/`
@@ -435,6 +561,81 @@ export function FileManagerPanel({
         )}
       </header>
 
+      {/* 根目录路径导航栏：支持回到 ~、进入上级目录、路径回车跳转与恢复默认 */}
+      {onChangeRoot && (
+        <div className="shrink-0 space-y-1.5 border-b border-border/70 px-3 py-2">
+          <form onSubmit={(event) => { void handleNavigateSubmit(event) }} className="flex items-center gap-1">
+            <IconButton
+              type="button"
+              size="icon-sm"
+              aria-label="回到用户主目录 (~)"
+              tooltip="回到用户主目录 (~)"
+              disabled={navigatingRoot}
+              onClick={handleGoHome}
+              className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+            >
+              <Home className="h-3.5 w-3.5" />
+            </IconButton>
+            <IconButton
+              type="button"
+              size="icon-sm"
+              aria-label="进入上级目录"
+              tooltip={singleRootParent ? `进入上级目录 (${formatDisplayRootPath(singleRootParent, homeDirectory)})` : '已达根目录或多目录模式'}
+              disabled={navigatingRoot || !singleRootParent}
+              onClick={handleGoParent}
+              className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+            >
+              <ArrowUp className="h-3.5 w-3.5" />
+            </IconButton>
+            <div className="relative flex min-w-0 flex-1 items-center">
+              <Input
+                type="text"
+                value={pathInput}
+                disabled={navigatingRoot}
+                onChange={(event) => {
+                  setPathInput(event.target.value)
+                  if (navigationError) setNavigationError('')
+                }}
+                aria-label="切换浏览根目录路径"
+                title={singleRoot?.path ?? '输入绝对路径或 ~/路径 后回车切换'}
+                placeholder={roots.length > 1 ? '输入绝对路径或 ~/路径 切换目录…' : '输入绝对路径或 ~/路径…'}
+                className="h-7 pr-7 font-mono text-[11px]"
+              />
+              <button
+                type="submit"
+                aria-label="跳转到该目录"
+                title="跳转到该目录"
+                disabled={navigatingRoot || !pathInput.trim()}
+                className="absolute right-1.5 inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:text-foreground disabled:opacity-40"
+              >
+                {navigatingRoot ? <Loader2 className="h-3 w-3 animate-spin" /> : <CornerDownLeft className="h-3 w-3" />}
+              </button>
+            </div>
+            {isCustomRoot && (
+              <IconButton
+                type="button"
+                size="icon-sm"
+                aria-label={defaultRootTooltip}
+                tooltip={defaultRootTooltip}
+                disabled={navigatingRoot}
+                onClick={() => {
+                  setNavigationError('')
+                  onChangeRoot(null)
+                }}
+                className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </IconButton>
+            )}
+          </form>
+          {navigationError && (
+            <p role="alert" className="break-words px-0.5 text-[11px] text-destructive">
+              {navigationError}
+            </p>
+          )}
+        </div>
+      )}
+
       {/* 多根路径搜索框 */}
       {canSearch && roots.length > 0 && (
         <div className="shrink-0 border-b border-border/70 px-3 py-2">
@@ -472,7 +673,7 @@ export function FileManagerPanel({
       {roots.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-[12px] text-muted-foreground">
           <p className="font-medium text-foreground">暂无可浏览的目录</p>
-          <p>请先选择或关联至少一个目录。</p>
+          <p>请先选择或输入至少一个宿主机目录。</p>
         </div>
       ) : canSearch && trimmedQuery ? (
         <FileSearchResults
@@ -492,14 +693,25 @@ export function FileManagerPanel({
               const rootKey = makeDirKey(root.path, '')
               const isExpanded = expandedDirs.has(rootKey)
               const rootCache = dirCache.get(rootKey)
+              const canModifyRoot =
+                (capabilities.canRename || capabilities.canDelete) &&
+                Boolean(rootCache?.listing && rootCache.listing.parentDirectory !== null)
+              const rootEntry: FileEntry | null = rootCache?.listing
+                ? {
+                    name: getPathBasename(rootCache.listing.directory),
+                    relativePath: '',
+                    path: rootCache.listing.directory,
+                    kind: 'directory',
+                  }
+                : null
 
               return (
                 <section key={root.path} aria-label={root.label} className="space-y-0.5">
-                  {/* 根目录标题行：单根与多根统一提供直观路径标识及按能力显示的根目录新建入口 */}
+                  {/* 根目录标题行：单根与多根统一提供直观路径标识及按能力显示的根目录操作入口 */}
                   <div className="group flex h-8 min-w-0 items-center gap-1 rounded-lg bg-secondary/45 px-1.5 text-[12px] font-medium text-foreground">
                     <button
                       type="button"
-                      title={root.path}
+                      title={rootCache?.listing?.directory ?? root.path}
                       onClick={() => toggleDirectory(root, '')}
                       className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
                     >
@@ -522,7 +734,7 @@ export function FileManagerPanel({
                         </Badge>
                       )}
                     </button>
-                    {(capabilities.canCreateFile || capabilities.canCreateDirectory) && (
+                    {(capabilities.canCreateFile || capabilities.canCreateDirectory || canModifyRoot) && (
                       <div className="flex shrink-0 items-center gap-0.5">
                         {capabilities.canCreateFile && (
                           <IconButton
@@ -547,6 +759,43 @@ export function FileManagerPanel({
                           >
                             <FolderPlus className="h-3.5 w-3.5" />
                           </IconButton>
+                        )}
+                        {canModifyRoot && rootEntry && (
+                          <DropdownMenu modal={false}>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                aria-label={`管理根目录 ${root.label}`}
+                                title="更多目录操作"
+                                className="h-6 w-6 text-muted-foreground hover:text-foreground"
+                              >
+                                <Ellipsis className="h-3.5 w-3.5" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent
+                              align="end"
+                              className="w-40"
+                              onCloseAutoFocus={(event) => event.preventDefault()}
+                            >
+                              {capabilities.canRename && (
+                                <DropdownMenuItem onSelect={() => setDialog({ kind: 'rename', root, entry: rootEntry })}>
+                                  <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
+                                  <span>重命名根目录</span>
+                                </DropdownMenuItem>
+                              )}
+                              {capabilities.canDelete && (
+                                <DropdownMenuItem
+                                  onSelect={() => setDialog({ kind: 'delete', root, entry: rootEntry })}
+                                  className="text-destructive data-highlighted:bg-destructive-muted data-highlighted:text-destructive"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  <span>删除根目录</span>
+                                </DropdownMenuItem>
+                              )}
+                            </DropdownMenuContent>
+                          </DropdownMenu>
                         )}
                       </div>
                     )}
@@ -593,6 +842,7 @@ export function FileManagerPanel({
                                 onToggleDir={toggleDirectory}
                                 onRetryDir={(targetRoot, rel) => void loadDirectory(targetRoot.path, rel)}
                                 onOpenFile={handleOpenTreeFile}
+                                onSetAsRoot={onChangeRoot ? handleSetDirectoryAsRoot : undefined}
                                 onCreateFile={(targetRoot, parentRelativePath) =>
                                   setDialog({ kind: 'create-file', root: targetRoot, parentRelativePath })
                                 }

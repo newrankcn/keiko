@@ -177,7 +177,7 @@ export class RbacStore {
         `).run(
           DEFAULT_MEMBER_ROLE_ID,
           '普通成员',
-          '团队日常协作默认角色，支持对话执行、审批、项目管理、工作区文件编辑与 Git 提交，不含系统高危管理权限。',
+          '团队日常协作默认角色，支持对话执行、审批、项目管理与 Git 提交，不含文件管理器及系统高危管理权限。',
           JSON.stringify(DEFAULT_MEMBER_PERMISSIONS),
           now,
           now,
