@@ -3,6 +3,7 @@ import {
   check,
   index,
   integer,
+  primaryKey,
   sqliteTable,
   text,
   unique,
@@ -34,6 +35,56 @@ export const vaultItems = sqliteTable('vault_items', {
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 })
+
+/** 内置 RBAC 用户；id 由系统自动生成（usr_ + 12 位小写字母数字），username 仅允许小写字母与数字且全局唯一，token_version 用于安全变更即时撤销旧 JWT。 */
+export const users = sqliteTable(
+  'users',
+  {
+    id: text('id').primaryKey(),
+    username: text('username').notNull(),
+    nickname: text('nickname').notNull(),
+    passwordHash: text('password_hash').notNull(),
+    status: text('status').$type<import('@keiko/protocol/gateway').UserStatus>().notNull().default('active'),
+    tokenVersion: integer('token_version').notNull().default(1),
+    lastLoginAt: text('last_login_at'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+    version: integer('version').notNull().default(1),
+  },
+  (table) => [uniqueIndex('idx_users_username_unique').on(table.username)],
+)
+
+/** 内置 RBAC 角色；仅代码层固定识别 id='admin' 为全量管理员角色，不设特殊库表标志列。 */
+export const roles = sqliteTable(
+  'roles',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    description: text('description'),
+    permissions: text('permissions', { mode: 'json' })
+      .$type<readonly import('@keiko/protocol/gateway').PermissionCode[]>()
+      .notNull()
+      .default(sql`'[]'`),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+    version: integer('version').notNull().default(1),
+  },
+  (table) => [uniqueIndex('idx_roles_name_unique').on(table.name)],
+)
+
+/** 用户与角色多对多关联表；删除用户级联清理绑定，删除仍在使用的角色由外键与业务层双重拒绝。 */
+export const userRoles = sqliteTable(
+  'user_roles',
+  {
+    userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    roleId: text('role_id').notNull().references(() => roles.id, { onDelete: 'restrict' }),
+    assignedAt: text('assigned_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.roleId] }),
+    index('idx_user_roles_role_id').on(table.roleId),
+  ],
+)
 
 /** 项目资料与文件夹；更新只合并提交字段，并通过递增 version 支持乐观锁。 */
 export const projects = sqliteTable(

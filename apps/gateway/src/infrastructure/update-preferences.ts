@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { KeikoUpdatePreferences } from '@keiko/protocol/gateway'
+import { isKeikoDistributionSourceId } from '@keiko/protocol/gateway'
 import { normalizeUpdateRegistry, updateError } from './update-support.js'
 import { normalizeDirectChannel } from './registry-download.js'
 
@@ -53,13 +54,16 @@ export function changeUpdatePreferences(
 function validatePreferences(value: unknown): KeikoUpdatePreferences {
   const input = value as KeikoUpdatePreferences | null
   if (!input || Array.isArray(input) || input.version !== 1 || typeof input.channel !== 'string' ||
-    typeof input.registry !== 'string' || input.sourceType !== undefined && !['oss-distribution', 'legacy-oss', 'npm'].includes(input.sourceType)) {
+    typeof input.registry !== 'string' ||
+    input.source !== undefined && !isKeikoDistributionSourceId(input.source) ||
+    input.sourceType !== undefined && !['oss-distribution', 'legacy-oss', 'npm'].includes(input.sourceType)) {
     throw updateError('KEIKO_UPDATE_PREFERENCES_INVALID', '更新偏好格式无效。')
   }
   return {
     version: 1,
     channel: normalizeDirectChannel(input.channel),
     registry: normalizeUpdateRegistry(input.registry),
+    ...(input.source ? { source: input.source } : {}),
     ...(input.sourceType ? { sourceType: input.sourceType } : {}),
   }
 }

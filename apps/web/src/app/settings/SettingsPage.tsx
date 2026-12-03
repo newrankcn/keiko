@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { Navigate, useLocation, useNavigate, useParams } from 'react-router'
+import { ShieldAlert } from 'lucide-react'
 import { useStore } from 'zustand'
 import { GlobalHeader } from './GlobalHeader.js'
-import { DEFAULT_SETTINGS_TAB, SettingsShell, SETTINGS_NAV_ITEMS } from './SettingsShell.js'
+import { SettingsShell, SETTINGS_NAV_ITEMS } from './SettingsShell.js'
+import { useAuth } from '../../features/auth/usePermission.js'
+import { Button } from '../../ui/button.js'
+import { EmptyState } from '../../ui/empty-state.js'
 import { Toaster } from '../../ui/sonner.js'
 import { TooltipProvider } from '../../ui/tooltip.js'
 import { getGatewayStatus, isGatewayAuthenticationError, listAgents, prepareGatewayConnection } from '../../models/gateway/api.js'
@@ -14,11 +18,12 @@ const SETTINGS_TOAST_OFFSET = { top: 104 }
 /** 独立设置页面；选项卡由 URL 控制，仅在进入页面或主动刷新时拉取智能体摘要。 */
 export function SettingsPage({ onAuthenticationRequired, onDisconnect }: {
   onAuthenticationRequired: () => void
-  onDisconnect: () => void
+  onDisconnect: (options?: { revokeAll?: boolean }) => void
 }) {
   const { tab } = useParams<{ tab?: string }>()
   const location = useLocation()
   const navigate = useNavigate()
+  const { hasPermission } = useAuth()
   const agents = useStore(appStore, (state) => state.agents)
   const defaultAgentId = useStore(appStore, (state) => state.defaultAgentId)
   const isGatewayHealthy = useStore(appStore, (state) => state.isGatewayHealthy)
@@ -27,7 +32,8 @@ export function SettingsPage({ onAuthenticationRequired, onDisconnect }: {
   const [agentsError, setAgentsError] = useState('')
   const agentRevision = useRef(0)
   const mounted = useRef(false)
-  const activeTab = SETTINGS_NAV_ITEMS.find((item) => item.id === tab)?.id
+  const allowedNavItems = SETTINGS_NAV_ITEMS.filter((item) => hasPermission(item.requiredPermission))
+  const activeTab = allowedNavItems.find((item) => item.id === tab)?.id
   const hasValidTab = Boolean(activeTab)
   const previousPath: unknown = location.state?.returnTo
   const returnTo = typeof previousPath === 'string' && /^\/sessions\/[^/?#]+$/.test(previousPath)
@@ -74,7 +80,33 @@ export function SettingsPage({ onAuthenticationRequired, onDisconnect }: {
     return () => { disposed = true }
   }, [hasValidTab, onAuthenticationRequired, retry])
 
-  if (!activeTab) return <Navigate to={`/settings/${DEFAULT_SETTINGS_TAB}`} replace state={location.state} />
+  if (allowedNavItems.length === 0) {
+    return (
+      <TooltipProvider delayDuration={200}>
+        <div className="flex h-screen w-screen flex-col overflow-hidden bg-background text-foreground font-sans antialiased">
+          <GlobalHeader
+            isGatewayHealthy={isGatewayHealthy}
+            onRetryHealthCheck={() => setRetry((value) => value + 1)}
+            onDisconnect={onDisconnect}
+            onOpenSettings={close}
+            isSettingsView
+          />
+          <main className="flex flex-1 items-center justify-center p-6">
+            <div className="flex flex-col items-center gap-4">
+              <EmptyState
+                icon={ShieldAlert}
+                title="暂无设置中心管理权限"
+                description="当前账号仅具备工作台访问权限，如需调整系统配置请联系管理员分配对应角色。"
+              />
+              <Button variant="outline" onClick={close}>返回任务台</Button>
+            </div>
+          </main>
+        </div>
+      </TooltipProvider>
+    )
+  }
+
+  if (!activeTab) return <Navigate to={`/settings/${allowedNavItems[0]!.id}`} replace state={location.state} />
 
   return (
     <TooltipProvider delayDuration={200}>

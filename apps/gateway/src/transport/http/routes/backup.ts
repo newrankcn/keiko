@@ -33,10 +33,12 @@ export async function registerBackupRoutes(app: FastifyInstance, backups: Backup
     }
   })
 
-  app.get('/v1/system/backups/status', () => backups.getStatus())
+  const manage = { config: { requiredPermission: 'system:manage' as const } }
+
+  app.get('/v1/system/backups/status', manage, () => backups.getStatus())
 
   // 在线尽力导出：单接口流式返回 .keiko-backup 归档（加密可选），不留服务端成品副本。
-  app.post('/v1/system/backups/export', async (request, reply) => {
+  app.post('/v1/system/backups/export', manage, async (request, reply) => {
     const rawBody = request.body === undefined || request.body === null ? {} : request.body
     const body = requireJsonObject<Partial<BackupExportInput>>(rawBody, ['passphrase'])
     const controller = new AbortController()
@@ -58,7 +60,7 @@ export async function registerBackupRoutes(app: FastifyInstance, backups: Backup
   })
 
   // 分片上传（单片 ≤ 768 KiB，适配默认 1 MiB Nginx 反向代理）
-  app.post('/v1/system/backups/restore/uploads', async (request, reply) => {
+  app.post('/v1/system/backups/restore/uploads', manage, async (request, reply) => {
     const body = requireJsonObject<{ fileName?: unknown; totalBytes?: unknown }>(request.body, ['fileName', 'totalBytes'])
     if (typeof body.fileName !== 'string' || !body.fileName.trim() || typeof body.totalBytes !== 'number') {
       throw invalid('fileName 与 totalBytes 参数必填')
@@ -74,7 +76,7 @@ export async function registerBackupRoutes(app: FastifyInstance, backups: Backup
     )
     chunkScope.put<{ Params: { uploadId: string; index: string } }>(
       '/v1/system/backups/restore/uploads/:uploadId/chunks/:index',
-      { bodyLimit: BACKUP_LIMITS.maxChunkRequestBytes },
+      { bodyLimit: BACKUP_LIMITS.maxChunkRequestBytes, config: { requiredPermission: 'system:manage' } },
       async (request) => {
         if (!Buffer.isBuffer(request.body)) throw invalid('分片内容必须为 application/octet-stream 二进制')
         if (!/^\d+$/.test(request.params.index)) throw invalid('分片序号必须为非负整数')
@@ -83,13 +85,13 @@ export async function registerBackupRoutes(app: FastifyInstance, backups: Backup
     )
   })
 
-  app.delete<{ Params: { uploadId: string } }>('/v1/system/backups/restore/uploads/:uploadId', async (request, reply) => {
+  app.delete<{ Params: { uploadId: string } }>('/v1/system/backups/restore/uploads/:uploadId', manage, async (request, reply) => {
     backups.abortUpload(request.params.uploadId)
     return reply.status(200).send(gatewaySuccess(null))
   })
 
   // 解密解包与 3 项底线预检
-  app.post('/v1/system/backups/restore/inspect', async (request, reply) => {
+  app.post('/v1/system/backups/restore/inspect', manage, async (request, reply) => {
     const body = requireJsonObject<Partial<BackupRestoreInspectInput>>(request.body, ['uploadId', 'passphrase'])
     if (typeof body.uploadId !== 'string' || !body.uploadId.trim()) {
       throw invalid('uploadId 参数必填')
@@ -107,7 +109,7 @@ export async function registerBackupRoutes(app: FastifyInstance, backups: Backup
   })
 
   // 提交待重启恢复标记
-  app.post<{ Params: { restoreId: string } }>('/v1/system/backups/restore/:restoreId/apply', async (request, reply) => {
+  app.post<{ Params: { restoreId: string } }>('/v1/system/backups/restore/:restoreId/apply', manage, async (request, reply) => {
     const rawBody = request.body === undefined || request.body === null ? {} : request.body
     const body = requireJsonObject<Partial<BackupRestoreApplyInput>>(rawBody, ['preserveGatewayToken'])
     if (body.preserveGatewayToken !== undefined && typeof body.preserveGatewayToken !== 'boolean') {
@@ -122,5 +124,5 @@ export async function registerBackupRoutes(app: FastifyInstance, backups: Backup
   })
 
   // 重启前撤销待生效的恢复标记（方案 A）
-  app.delete('/v1/system/backups/restore/pending', () => backups.cancelPendingRestore())
+  app.delete('/v1/system/backups/restore/pending', manage, () => backups.cancelPendingRestore())
 }

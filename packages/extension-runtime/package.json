@@ -1,6 +1,6 @@
 {
   "name": "@keiko/extension-runtime",
-  "version": "0.2.14",
+  "version": "0.2.15",
   "description": "Scoped trusted extension lifecycle for Keiko",
   "license": "Apache-2.0",
   "homepage": "https://github.com/newrankcn/keiko#readme",

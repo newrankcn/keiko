@@ -1,4 +1,4 @@
-import type { ComponentProps } from 'react'
+import type { ComponentProps, KeyboardEvent, WheelEvent } from 'react'
 import {
   MessageScroller as MessageScrollerPrimitive,
   useMessageScroller,
@@ -6,8 +6,31 @@ import {
   useMessageScrollerVisibility,
 } from '@shadcn/react/message-scroller'
 import { ArrowDown } from 'lucide-react'
+import {
+  isViewportAtBottom,
+  shouldRestoreFollowBottomOnKeyDown,
+  shouldRestoreFollowBottomOnWheel,
+} from '../models/conversation/message-scroll.js'
 import { Button } from './button.js'
 import { cn } from './utils.js'
+
+function hasVerticalScrollableAncestor(target: EventTarget | null, boundary: HTMLElement): boolean {
+  let node = target instanceof HTMLElement ? target : target instanceof Node ? target.parentElement : null
+  while (node && node !== boundary) {
+    const { overflowY } = window.getComputedStyle(node)
+    if ((overflowY === 'auto' || overflowY === 'scroll') && node.scrollHeight > node.clientHeight + 1) {
+      return true
+    }
+    node = node.parentElement
+  }
+  return false
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  const element = target instanceof HTMLElement ? target : target instanceof Node ? target.parentElement : null
+  if (!element) return false
+  return element.isContentEditable || element.tagName === 'TEXTAREA' || element.tagName === 'INPUT' || element.tagName === 'SELECT'
+}
 
 /** 对话滚动上下文，统一管理流式吸底、脱离跟随与历史前插锚定。 */
 export function MessageScrollerProvider(
@@ -33,11 +56,33 @@ export function MessageScroller({
   )
 }
 
-/** 实际滚动视口；支持传入 ref 供选区引用等宿主能力挂载。 */
+/** 实际滚动视口；支持传入 ref 供选区引用等宿主能力挂载，并防止触底向下滚轮/按键误脱离吸底。 */
 export function MessageScrollerViewport({
   className,
+  onWheel,
+  onKeyDown,
   ...props
 }: ComponentProps<typeof MessageScrollerPrimitive.Viewport>) {
+  const { scrollToEnd } = useMessageScroller()
+
+  const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
+    onWheel?.(event)
+    if (hasVerticalScrollableAncestor(event.target, event.currentTarget)) return
+    const atBottom = isViewportAtBottom(event.currentTarget)
+    if (shouldRestoreFollowBottomOnWheel({ deltaY: event.deltaY, atBottom })) {
+      scrollToEnd({ behavior: 'auto' })
+    }
+  }
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    onKeyDown?.(event)
+    if (event.defaultPrevented || isEditableTarget(event.target)) return
+    const atBottom = isViewportAtBottom(event.currentTarget)
+    if (shouldRestoreFollowBottomOnKeyDown({ key: event.key, atBottom })) {
+      scrollToEnd({ behavior: 'auto' })
+    }
+  }
+
   return (
     <MessageScrollerPrimitive.Viewport
       data-slot="message-scroller-viewport"
@@ -45,6 +90,8 @@ export function MessageScrollerViewport({
         'min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain scrollbar-thin focus:outline-none data-pending-scroll:invisible',
         className,
       )}
+      onWheel={handleWheel}
+      onKeyDown={handleKeyDown}
       {...props}
     />
   )
