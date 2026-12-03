@@ -75,7 +75,7 @@ export function GitChangesPanel({
   }, [roots, directory])
 
   const sessionId = access.sessionId
-  const canWriteWorkspace = usePermission('workspace:write')
+  const canWriteGit = usePermission('git:write')
   const permissionMode = access.permissionMode
   const stableAccess = useMemo<DirectoryAccessContext>(() => ({
     ...(sessionId !== undefined ? { sessionId } : {}),
@@ -328,7 +328,7 @@ export function GitChangesPanel({
         </Badge>}
       </div>
 
-      {canWriteWorkspace && (isMulti ? (
+      {canWriteGit && (isMulti ? (
         <Button variant="outline" size="sm" className="h-7 gap-1 px-2"
           disabled={batchActionableCount === 0}
           title={batchActionableCount > 0 ? '批量提交或推送多个仓库' : '当前没有可批量提交的仓库改动'}
@@ -453,7 +453,7 @@ function MultiRootChangesView({
   onSelectFile: (rootPath: string, filePath: string) => void
   onRetry: () => void
 }) {
-  const canWriteWorkspace = usePermission('workspace:write')
+  const canWriteGit = usePermission('git:write')
   const hasAnyResult = roots.some((root) => Boolean(resultsByPath[root.path]))
   if (loading && !hasAnyResult) {
     return <div className="space-y-2.5 p-3" role="status" aria-label="正在读取全部文件夹的文件变更">
@@ -513,7 +513,7 @@ function MultiRootChangesView({
 
             <div className="flex shrink-0 items-center gap-1.5">
               <RepoHeaderStatus changes={changes} error={error} />
-              {canWriteWorkspace && isRepoRoot && (
+              {canWriteGit && isRepoRoot && (
                 <Button variant="outline" size="sm" className="h-7 gap-1 px-2"
                   title={`对 ${displayName} 提交和推送`}
                   onClick={() => onOpenCommitDialog(root.path)}>
@@ -541,7 +541,7 @@ function MultiRootChangesView({
                   <span>
                     没有未提交的改动{changes.ahead ? `，本地领先远端 ${changes.ahead} 个提交` : ''}。
                   </span>
-                  {changes.ahead ? (
+                  {canWriteGit && changes.ahead ? (
                     <button type="button" className="shrink-0 font-medium text-primary hover:underline"
                       onClick={() => onOpenCommitDialog(root.path)}>
                       去推送

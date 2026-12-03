@@ -10,7 +10,7 @@ export function registerWorktreeRoutes(app: FastifyInstance, worktrees: ProjectW
     reply.header('Cache-Control', 'no-store')
     return worktrees.list(request.params.projectId)
   })
-  app.post<{ Params: { projectId: string } }>('/v1/projects/:projectId/worktrees', { config: { requiredPermission: 'projects:write' } }, async (request, reply) => {
+  app.post<{ Params: { projectId: string } }>('/v1/projects/:projectId/worktrees', { config: { requiredPermission: 'project:write' } }, async (request, reply) => {
     const body = object(request.body, ['branch', 'startPoint', 'targetPath', 'worktreePath'])
     const worktree = await worktrees.create(request.params.projectId, {
       branch: string(body.branch, 'branch', 256),
@@ -20,12 +20,12 @@ export function registerWorktreeRoutes(app: FastifyInstance, worktrees: ProjectW
     })
     return reply.status(201).send({ worktree })
   })
-  app.post<{ Params: { projectId: string } }>('/v1/projects/:projectId/worktrees/removal-preview', { config: { requiredPermission: 'projects:write' } }, async (request, reply) => {
+  app.post<{ Params: { projectId: string } }>('/v1/projects/:projectId/worktrees/removal-preview', { config: { requiredPermission: 'project:write' } }, async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     const body = object(request.body, ['path'])
     return { preview: await worktrees.preview(request.params.projectId, path(body.path)) }
   })
-  app.delete<{ Params: { projectId: string } }>('/v1/projects/:projectId/worktrees', { config: { requiredPermission: 'projects:write' } }, async (request) => {
+  app.delete<{ Params: { projectId: string } }>('/v1/projects/:projectId/worktrees', { config: { requiredPermission: 'project:write' } }, async (request) => {
     const body = object(request.body, ['path', 'revision', 'confirmIgnoredFiles'])
     if (typeof body.revision !== 'string' || !/^[a-f0-9]{64}$/.test(body.revision) ||
         body.confirmIgnoredFiles !== undefined && typeof body.confirmIgnoredFiles !== 'boolean') throw worktreeError('删除需要有效的 revision 和可选的 confirmIgnoredFiles。')

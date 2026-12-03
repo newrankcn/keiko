@@ -100,7 +100,7 @@ export function registerGitRoutes(app: FastifyInstance, dependencies: {
     return gitCommits.diff(directory, file, excludedRoots)
   })
 
-  app.post('/v1/system/git-commit', { config: { requiredPermission: 'workspace:write' } }, async (request): Promise<GitCommitResult> => {
+  app.post('/v1/system/git-commit', { config: { requiredPermission: 'git:write' } }, async (request): Promise<GitCommitResult> => {
     const body = fields(request.body, [...LOCATION_FIELDS, 'message', 'includeUnstaged'])
     if (typeof body.message !== 'string' || typeof body.includeUnstaged !== 'boolean') {
       throw invalid('message 必须为字符串，includeUnstaged 必须为布尔值。')
@@ -112,7 +112,7 @@ export function registerGitRoutes(app: FastifyInstance, dependencies: {
     return gitCommits.commit(directory, { message, includeUnstaged })
   })
 
-  app.post('/v1/system/git-push', { config: { requiredPermission: 'workspace:write' } }, async (request): Promise<GitPushResult> => {
+  app.post('/v1/system/git-push', { config: { requiredPermission: 'git:write' } }, async (request): Promise<GitPushResult> => {
     const body = fields(request.body, [...LOCATION_FIELDS, 'remote'])
     const remote = body.remote
     if (remote !== null && (typeof remote !== 'string' || !remote || remote.length > 256 || remote.startsWith('-') ||
@@ -123,7 +123,7 @@ export function registerGitRoutes(app: FastifyInstance, dependencies: {
     return gitCommits.push(directory, remote)
   })
 
-  app.post('/v1/system/git-commit-message', { config: { requiredPermission: 'workspace:write' } }, async (request, reply): Promise<GitCommitMessageResult> => {
+  app.post('/v1/system/git-commit-message', { config: { requiredPermission: 'git:write' } }, async (request, reply): Promise<GitCommitMessageResult> => {
     reply.header('Cache-Control', 'no-store')
     const body = fields(request.body, [...LOCATION_FIELDS, 'includeUnstaged', 'modelId'])
     if (typeof body.includeUnstaged !== 'boolean') throw invalid('includeUnstaged 必须为布尔值。')

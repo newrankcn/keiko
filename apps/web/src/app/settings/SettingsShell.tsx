@@ -49,9 +49,9 @@ export const SETTINGS_NAV_GROUPS: readonly [SettingsNavGroup, ...SettingsNavGrou
     id: 'agent',
     label: '智能体与能力',
     items: [
-      { id: 'agents', label: '智能体管理', icon: Bot, requiredPermission: 'agents:manage' },
-      { id: 'providers', label: '提供商管理', icon: ServerCog, requiredPermission: 'providers:manage' },
-      { id: 'skills', label: '技能管理', icon: Sparkles, requiredPermission: 'agents:manage' },
+      { id: 'agents', label: '智能体管理', icon: Bot, requiredPermission: 'agent:manage' },
+      { id: 'providers', label: '提供商管理', icon: ServerCog, requiredPermission: 'provider:manage' },
+      { id: 'skills', label: '技能管理', icon: Sparkles, requiredPermission: 'agent:manage' },
       { id: 'memory', label: 'Agent 记忆', icon: Brain, requiredPermission: 'memory:manage' },
     ],
   },
@@ -60,16 +60,16 @@ export const SETTINGS_NAV_GROUPS: readonly [SettingsNavGroup, ...SettingsNavGrou
     label: '连接与扩展',
     items: [
       { id: 'mcp', label: 'MCP 服务', icon: Plug, requiredPermission: 'mcp:manage' },
-      { id: 'channels', label: '渠道配置', icon: MessageSquare, requiredPermission: 'channels:manage' },
-      { id: 'extensions', label: '扩展中心', icon: Puzzle, requiredPermission: 'extensions:manage' },
+      { id: 'channels', label: '渠道配置', icon: MessageSquare, requiredPermission: 'channel:manage' },
+      { id: 'extensions', label: '扩展中心', icon: Puzzle, requiredPermission: 'extension:manage' },
     ],
   },
   {
     id: 'access',
     label: '安全与访问',
     items: [
-      { id: 'users', label: '用户管理', icon: Users, requiredPermission: 'rbac:manage' },
-      { id: 'roles', label: '角色权限', icon: Shield, requiredPermission: 'rbac:manage' },
+      { id: 'users', label: '用户管理', icon: Users, requiredPermission: 'user:manage' },
+      { id: 'roles', label: '角色权限', icon: Shield, requiredPermission: 'role:manage' },
       { id: 'vault', label: '密码保险库', icon: KeyRound, requiredPermission: 'vault:manage' },
     ],
   },

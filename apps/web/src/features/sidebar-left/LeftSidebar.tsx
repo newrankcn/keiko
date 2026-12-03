@@ -19,15 +19,16 @@ import {
 } from '../../ui/dropdown-menu.js'
 
 const SETTINGS_ACCESS_PERMISSIONS: readonly PermissionCode[] = [
-  'agents:manage',
-  'providers:manage',
+  'agent:manage',
+  'provider:manage',
   'mcp:manage',
-  'channels:manage',
+  'channel:manage',
   'memory:manage',
-  'extensions:manage',
+  'extension:manage',
   'vault:manage',
   'system:manage',
-  'rbac:manage',
+  'user:manage',
+  'role:manage',
 ]
 
 /** 搜索词、项目区和智能体对话在两种布局中共用，底栏始终由宿主提供；宽屏下支持传入动态宽度与拖拽手柄。 */

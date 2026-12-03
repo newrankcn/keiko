@@ -9,6 +9,7 @@ import type { WorkspaceService } from '@keiko/workspace'
 import { migrateStorage } from '../src/infrastructure/database/storage-initialization.js'
 import { AuthService } from '../src/infrastructure/rbac/auth-service.js'
 import { RbacStore } from '../src/infrastructure/rbac/rbac-store.js'
+import type { GitCommitService } from '../src/infrastructure/git-commit-service.js'
 import type { ModelProviderService } from '../src/infrastructure/model-provider-service.js'
 import type { SessionInputService } from '../src/infrastructure/session-input-service.js'
 import type { VaultService } from '../src/infrastructure/vault-service.js'
@@ -162,6 +163,36 @@ function createFakeDeps(options: { allowGatewayTokenWebLogin?: boolean } = {}) {
     resumeQueue: async () => undefined,
   } as unknown as SessionInputService
 
+  const gitCommits = {
+    changes: async () => ({
+      repository: 'root',
+      hasHead: true,
+      branch: 'main',
+      remotes: ['origin'],
+      upstream: 'origin/main',
+      upstreamRemote: 'origin',
+      ahead: 0,
+      behind: 0,
+      hasStagedChanges: false,
+      hasUnstagedChanges: false,
+      hasConflicts: false,
+      totalFiles: 0,
+      truncated: false,
+      additions: 0,
+      deletions: 0,
+      files: [],
+    }),
+    diff: async (_directory: string, file: string) => ({ path: file, patch: '', binary: false, truncated: false }),
+    commit: async (_directory: string, input: { message: string }) => ({
+      hash: '1234567890abcdef1234567890abcdef12345678',
+      shortHash: '1234567890ab',
+      branch: 'main',
+      message: input.message,
+    }),
+    push: async () => ({ branch: 'main', remote: 'origin', upstream: 'origin/main' }),
+    generateMessage: async () => 'chore: update',
+  } as unknown as GitCommitService
+
   return {
     dir,
     secretDir,
@@ -173,6 +204,7 @@ function createFakeDeps(options: { allowGatewayTokenWebLogin?: boolean } = {}) {
       workspaceService,
       runtime,
       inputs,
+      gitCommits,
       agentConfig,
       agents,
       vault,
@@ -231,7 +263,6 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     const modeBefore = await app.inject({ method: 'GET', url: '/v1/auth/mode' })
     expect(modeBefore.statusCode).toBe(200)
     expect(modeBefore.json().data).toEqual({
-      rbacEnabled: false,
       initialized: false,
       allowGatewayTokenWebLogin: true,
     })
@@ -248,7 +279,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     const adminJwt = bootRes.json().data.token as string
     expect(adminJwt.split('.')).toHaveLength(3)
 
-    // 3. 管理员创建自定义角色（含 chat:write，不含 chat:full_access 与 providers:manage）与普通成员
+    // 3. 管理员创建自定义角色（含 chat:write，不含 chat:full_access 与 provider:manage）与普通成员
     const roleRes = await app.inject({
       method: 'POST',
       url: '/v1/roles',
@@ -694,5 +725,205 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     const response = await app.inject({ method: 'GET', url: '/setup' })
     expect(response.statusCode).not.toBe(401)
     expect(response.statusCode).not.toBe(404)
+  })
+
+  it('decouples workspace:write (file-manager) from git:write (git commit/push/message)', async () => {
+    const env = createFakeDeps()
+    const app = await buildServer(env.serverDeps)
+    cleanups.push(async () => {
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+    })
+
+    const bootRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/bootstrap',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}` },
+      payload: { username: 'admin', nickname: '管理员', password: 'AdminPassword123' },
+    })
+    expect(bootRes.statusCode).toBe(201)
+    const adminJwt = bootRes.json().data.token as string
+
+    const workspaceRoleRes = await app.inject({
+      method: 'POST',
+      url: '/v1/roles',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { name: '仅文件编辑', permissions: ['workspace:write'] },
+    })
+    expect(workspaceRoleRes.statusCode).toBe(201)
+    const workspaceRoleId = workspaceRoleRes.json().data.role.id as string
+
+    const gitRoleRes = await app.inject({
+      method: 'POST',
+      url: '/v1/roles',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { name: '仅 Git 提交', permissions: ['git:write'] },
+    })
+    expect(gitRoleRes.statusCode).toBe(201)
+    const gitRoleId = gitRoleRes.json().data.role.id as string
+
+    await app.inject({
+      method: 'POST',
+      url: '/v1/users',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { username: 'editor01', nickname: '文件编辑员', password: 'EditorPassword123', roleIds: [workspaceRoleId] },
+    })
+    await app.inject({
+      method: 'POST',
+      url: '/v1/users',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { username: 'committer01', nickname: 'Git 提交员', password: 'CommitterPassword123', roleIds: [gitRoleId] },
+    })
+
+    const editorJwt = (await app.inject({
+      method: 'POST',
+      url: '/v1/auth/login',
+      payload: { username: 'editor01', password: 'EditorPassword123' },
+    })).json().data.token as string
+
+    const committerJwt = (await app.inject({
+      method: 'POST',
+      url: '/v1/auth/login',
+      payload: { username: 'committer01', password: 'CommitterPassword123' },
+    })).json().data.token as string
+
+    // 仅含 workspace:write：文件写入放行，Git 写操作全部返回 403
+    const editorWriteFile = await app.inject({
+      method: 'PUT',
+      url: '/v1/file-manager/content',
+      headers: { authorization: `Bearer ${editorJwt}`, 'if-none-match': '*' },
+      payload: { root: env.dir, path: 'hello.txt', content: 'hi' },
+    })
+    expect(editorWriteFile.statusCode).toBe(201)
+
+    for (const [url, payload] of [
+      ['/v1/system/git-commit', { agentId: 'main', path: env.dir, message: 'feat: test', includeUnstaged: true }],
+      ['/v1/system/git-push', { agentId: 'main', path: env.dir, remote: null }],
+      ['/v1/system/git-commit-message', { agentId: 'main', path: env.dir, includeUnstaged: true }],
+    ] as const) {
+      const denied = await app.inject({
+        method: 'POST',
+        url,
+        headers: { authorization: `Bearer ${editorJwt}` },
+        payload,
+      })
+      expect(denied.statusCode).toBe(403)
+      expect(denied.json().code).toBe(52301)
+    }
+
+    // 仅含 git:write：文件写入返回 403，Git 写操作全部放行
+    const committerWriteFile = await app.inject({
+      method: 'PUT',
+      url: '/v1/file-manager/content',
+      headers: { authorization: `Bearer ${committerJwt}`, 'if-none-match': '*' },
+      payload: { root: env.dir, path: 'blocked.txt', content: 'no' },
+    })
+    expect(committerWriteFile.statusCode).toBe(403)
+    expect(committerWriteFile.json().code).toBe(52301)
+
+    const commitRes = await app.inject({
+      method: 'POST',
+      url: '/v1/system/git-commit',
+      headers: { authorization: `Bearer ${committerJwt}` },
+      payload: { agentId: 'main', path: env.dir, message: 'feat: test', includeUnstaged: true },
+    })
+    expect(commitRes.statusCode).toBe(200)
+
+    const pushRes = await app.inject({
+      method: 'POST',
+      url: '/v1/system/git-push',
+      headers: { authorization: `Bearer ${committerJwt}` },
+      payload: { agentId: 'main', path: env.dir, remote: null },
+    })
+    expect(pushRes.statusCode).toBe(200)
+
+    const messageRes = await app.inject({
+      method: 'POST',
+      url: '/v1/system/git-commit-message',
+      headers: { authorization: `Bearer ${committerJwt}` },
+      payload: { agentId: 'main', path: env.dir, includeUnstaged: true },
+    })
+    expect(messageRes.statusCode).toBe(200)
+  })
+
+  it('decouples user:manage and role:manage while letting user:manage list roles', async () => {
+    const env = createFakeDeps()
+    const app = await buildServer(env.serverDeps)
+    cleanups.push(async () => {
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+    })
+
+    const bootRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/bootstrap',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}` },
+      payload: { username: 'admin', nickname: '管理员', password: 'AdminPassword123' },
+    })
+    expect(bootRes.statusCode).toBe(201)
+    const adminJwt = bootRes.json().data.token as string
+
+    const userMgrRoleId = (await app.inject({
+      method: 'POST',
+      url: '/v1/roles',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { name: '仅用户管理', permissions: ['user:manage'] },
+    })).json().data.role.id as string
+
+    const roleMgrRoleId = (await app.inject({
+      method: 'POST',
+      url: '/v1/roles',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { name: '仅角色管理', permissions: ['role:manage'] },
+    })).json().data.role.id as string
+
+    await app.inject({
+      method: 'POST',
+      url: '/v1/users',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { username: 'usermgr', nickname: '用户管理员', password: 'UserMgrPassword123', roleIds: [userMgrRoleId] },
+    })
+    await app.inject({
+      method: 'POST',
+      url: '/v1/users',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { username: 'rolemgr', nickname: '角色管理员', password: 'RoleMgrPassword123', roleIds: [roleMgrRoleId] },
+    })
+
+    const userMgrJwt = (await app.inject({
+      method: 'POST',
+      url: '/v1/auth/login',
+      payload: { username: 'usermgr', password: 'UserMgrPassword123' },
+    })).json().data.token as string
+
+    const roleMgrJwt = (await app.inject({
+      method: 'POST',
+      url: '/v1/auth/login',
+      payload: { username: 'rolemgr', password: 'RoleMgrPassword123' },
+    })).json().data.token as string
+
+    // 仅含 user:manage：可管理用户与读取角色列表，但不能读取权限目录或编辑角色
+    expect((await app.inject({ method: 'GET', url: '/v1/users', headers: { authorization: `Bearer ${userMgrJwt}` } })).statusCode).toBe(200)
+    expect((await app.inject({ method: 'GET', url: '/v1/roles', headers: { authorization: `Bearer ${userMgrJwt}` } })).statusCode).toBe(200)
+    expect((await app.inject({ method: 'GET', url: '/v1/permissions', headers: { authorization: `Bearer ${userMgrJwt}` } })).statusCode).toBe(403)
+    expect((await app.inject({
+      method: 'POST',
+      url: '/v1/roles',
+      headers: { authorization: `Bearer ${userMgrJwt}` },
+      payload: { name: '无权创建', permissions: [] },
+    })).statusCode).toBe(403)
+
+    // 仅含 role:manage：可读取权限目录与管理角色，但不能访问用户接口
+    expect((await app.inject({ method: 'GET', url: '/v1/permissions', headers: { authorization: `Bearer ${roleMgrJwt}` } })).statusCode).toBe(200)
+    expect((await app.inject({ method: 'GET', url: '/v1/roles', headers: { authorization: `Bearer ${roleMgrJwt}` } })).statusCode).toBe(200)
+    expect((await app.inject({ method: 'GET', url: '/v1/users', headers: { authorization: `Bearer ${roleMgrJwt}` } })).statusCode).toBe(403)
+    expect((await app.inject({
+      method: 'POST',
+      url: '/v1/users',
+      headers: { authorization: `Bearer ${roleMgrJwt}` },
+      payload: { username: 'blocked01', nickname: '被拒', password: 'BlockedPassword123', roleIds: ['viewer'] },
+    })).statusCode).toBe(403)
   })
 })

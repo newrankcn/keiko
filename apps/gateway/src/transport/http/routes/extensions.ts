@@ -10,7 +10,7 @@ import { parseIfMatch, setEntityTag } from '../concurrency.js'
 /** 管理和业务桥均保持 Bearer 认证；只有准确资源路由标为 publicExtensionAsset。 */
 export function registerExtensionRoutes(app: FastifyInstance, manager: ExtensionManager): void {
   const receivedAt = new WeakMap<object, number>()
-  const manage = { config: { requiredPermission: 'extensions:manage' as const } }
+  const manage = { config: { requiredPermission: 'extension:manage' as const } }
   app.get('/v1/extensions', manage, (_request, reply) => {
     const list = manager.list()
     setEntityTag(reply, list.settingsRevision)

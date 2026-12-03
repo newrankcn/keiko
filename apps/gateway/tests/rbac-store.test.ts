@@ -76,7 +76,7 @@ describe('RbacStore & JWT', () => {
 
     // 不允许重复 bootstrap
     expect(captureCode(() => store.bootstrapAdmin({ username: 'u2', nickname: '二号' }, hash)))
-      .toBe(GATEWAY_ERROR_CODES.RBAC_ALREADY_INITIALIZED)
+      .toBe(GATEWAY_ERROR_CODES.AUTH_ALREADY_INITIALIZED)
 
     // 用户名仅允许 2-32 位小写字母与数字且禁用保留字 system
     expect(captureCode(() => store.createUser({ username: 'Alice', nickname: '张三', roleIds: ['member'] }, hash)))

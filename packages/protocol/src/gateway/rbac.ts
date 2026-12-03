@@ -17,7 +17,7 @@ export const USERNAME_PATTERN = /^[a-z0-9]{2,32}$/
 export const RESERVED_USERNAMES: ReadonlySet<string> = new Set(['system'])
 
 /** 角色自定义 ID 的规范格式：仅允许小写 ASCII 字母、数字及 ._-，长度 2–64。 */
-export const RBAC_IDENTIFIER_PATTERN = /^[a-z0-9][a-z0-9._-]{1,63}$/
+export const ROLE_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{1,63}$/
 
 /** 昵称允许的最大视觉字符数（按 Unicode 字素簇计数，兼容复合 Emoji）。 */
 export const NICKNAME_MAX_GRAPHEMES = 32
@@ -52,7 +52,7 @@ export interface PermissionGroupDefinition {
 }
 
 /** 权限点分组清单。 */
-export const RBAC_PERMISSION_GROUPS: readonly PermissionGroupDefinition[] = [
+export const PERMISSION_GROUPS: readonly PermissionGroupDefinition[] = [
   {
     id: 'workbench',
     label: '工作台操作',
@@ -65,8 +65,8 @@ export const RBAC_PERMISSION_GROUPS: readonly PermissionGroupDefinition[] = [
   },
 ] as const
 
-/** 全量原子权限点定义表（14 项，按需演进扩展）。 */
-export const RBAC_PERMISSIONS = [
+/** 全量原子权限点定义表（16 项，按需演进扩展）。 */
+export const PERMISSIONS = [
   {
     code: 'chat:write',
     group: 'workbench',
@@ -87,7 +87,7 @@ export const RBAC_PERMISSIONS = [
     highRisk: true,
   },
   {
-    code: 'projects:write',
+    code: 'project:write',
     group: 'workbench',
     label: '项目与工作树管理',
     description: '新建、编辑、删除项目，以及创建和删除项目 Git 工作树。',
@@ -95,17 +95,23 @@ export const RBAC_PERMISSIONS = [
   {
     code: 'workspace:write',
     group: 'workbench',
-    label: '文件编辑与 Git 提交',
-    description: '在文件管理器中保存、新建、重命名、删除文件，唤起目录选择器，以及执行 Git 提交与推送。',
+    label: '工作区文件编辑',
+    description: '在文件管理器中保存、新建、重命名、删除文件与目录，以及唤起目录选择器。',
   },
   {
-    code: 'agents:manage',
+    code: 'git:write',
+    group: 'workbench',
+    label: 'Git 提交与推送',
+    description: '对 Git 仓库执行提交、推送至远端，以及调用模型生成提交信息。',
+  },
+  {
+    code: 'agent:manage',
     group: 'settings',
     label: '智能体与技能管理',
     description: '新增、编辑、删除智能体，修改智能体访问模式、模型绑定与默认工作约定，以及安装/卸载技能。',
   },
   {
-    code: 'providers:manage',
+    code: 'provider:manage',
     group: 'settings',
     label: '模型提供商管理',
     description: '新增、编辑、删除模型提供商与模型，拉取远端模型列表，以及查看/修改明文 API Key。',
@@ -117,7 +123,7 @@ export const RBAC_PERMISSIONS = [
     description: '新增、编辑、删除、连通性测试与发现 MCP Server。',
   },
   {
-    code: 'channels:manage',
+    code: 'channel:manage',
     group: 'settings',
     label: '消息渠道管理',
     description: '查看并修改企业微信等外部消息渠道配置及账号凭据 Secret。',
@@ -129,7 +135,7 @@ export const RBAC_PERMISSIONS = [
     description: '查看、编辑、删除 Agent 文件记忆与召回审计，以及发起和应用记忆整理草稿。',
   },
   {
-    code: 'extensions:manage',
+    code: 'extension:manage',
     group: 'settings',
     label: '扩展中心管理',
     description: '查看扩展完整管理信息，安装、配置、重启共享扩展宿主与卸载扩展。',
@@ -150,19 +156,26 @@ export const RBAC_PERMISSIONS = [
     highRisk: true,
   },
   {
-    code: 'rbac:manage',
+    code: 'user:manage',
     group: 'settings',
-    label: '用户与角色管理',
-    description: '管理用户账号、重置密码、强制下线、创建与编辑自定义角色及勾选权限点。',
+    label: '用户管理',
+    description: '创建、编辑、禁用、删除用户账号，分配用户角色，以及重置密码与强制下线。',
+    highRisk: true,
+  },
+  {
+    code: 'role:manage',
+    group: 'settings',
+    label: '角色与权限管理',
+    description: '查看权限点目录，创建、编辑、删除自定义角色并配置角色权限点。',
     highRisk: true,
   },
 ] as const
 
 /** 合法的权限点字符串联合类型。 */
-export type PermissionCode = (typeof RBAC_PERMISSIONS)[number]['code']
+export type PermissionCode = (typeof PERMISSIONS)[number]['code']
 
 /** 所有已登记权限点代码列表。 */
-export const ALL_PERMISSION_CODES: readonly PermissionCode[] = RBAC_PERMISSIONS.map((item) => item.code)
+export const ALL_PERMISSION_CODES: readonly PermissionCode[] = PERMISSIONS.map((item) => item.code)
 
 const permissionCodeSet = new Set<string>(ALL_PERMISSION_CODES)
 
@@ -170,8 +183,9 @@ const permissionCodeSet = new Set<string>(ALL_PERMISSION_CODES)
 export const DEFAULT_MEMBER_PERMISSIONS: readonly PermissionCode[] = [
   'chat:write',
   'chat:approve',
-  'projects:write',
+  'project:write',
   'workspace:write',
+  'git:write',
 ]
 
 /** 首次初始化时预置 `viewer` 角色的默认权限集合（基础读视图默认对已登录成员开放）。 */
@@ -183,8 +197,8 @@ export function isPermissionCode(value: unknown): value is PermissionCode {
 }
 
 /** 校验自定义角色 ID 是否满足纯小写规范。 */
-export function isValidRbacIdentifier(value: unknown): value is string {
-  return typeof value === 'string' && RBAC_IDENTIFIER_PATTERN.test(value)
+export function isValidRoleId(value: unknown): value is string {
+  return typeof value === 'string' && ROLE_ID_PATTERN.test(value)
 }
 
 /** 校验系统生成的用户 ID 格式（`usr_` + 12 位小写字母或数字）。 */
@@ -203,7 +217,7 @@ export function isValidUsername(value: unknown): value is string {
  * - 禁止控制字符、换行/制表/全角及不间断空白、连续多空格、`<` `>`、BiDi 双向覆盖符及非 Emoji 零宽字符；
  * - 保留 `\u200d` / `\ufe0e` / `\ufe0f` 以支持复合 Emoji，但拒绝首尾裸 ZWJ 或无可见字符的隐身昵称。
  */
-export function isValidRbacNickname(value: unknown): value is string {
+export function isValidNickname(value: unknown): value is string {
   if (typeof value !== 'string') return false
   const trimmed = value.trim()
   if (!trimmed || trimmed.length > NICKNAME_MAX_CODE_UNITS) return false
@@ -222,7 +236,7 @@ export function isValidRbacNickname(value: unknown): value is string {
 }
 
 /** 校验密码强度基线（8–128 字符，非全空白，不允许控制字符）。 */
-export function isValidRbacPassword(value: unknown): value is string {
+export function isValidPassword(value: unknown): value is string {
   return (
     typeof value === 'string' &&
     value.length >= 8 &&
@@ -283,11 +297,9 @@ export interface AuthPrincipalView {
 
 /** 免鉴权探测当前实例的认证模式与登录入口可用性。 */
 export interface AuthModeResponse {
-  /** 是否已存在至少一个内置用户（为 true 时开启团队 RBAC 模式）。 */
-  rbacEnabled: boolean
-  /** 是否已完成首个管理员初始化（与 rbacEnabled 一致）。 */
+  /** 是否已完成首个管理员初始化（为 true 时启用账号密码登录与角色权限校验）。 */
   initialized: boolean
-  /** 启用 RBAC 后，Web 端是否允许折叠切换使用 Gateway Token 登录。 */
+  /** 启用内置用户认证后，Web 端是否允许折叠切换使用 Gateway Token 登录。 */
   allowGatewayTokenWebLogin: boolean
 }
 

@@ -108,7 +108,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
 }) {
   const canWriteChat = usePermission('chat:write')
   const canFullAccess = usePermission('chat:full_access')
-  const canWriteProjects = usePermission('projects:write')
+  const canWriteProjects = usePermission('project:write')
   const canWriteWorkspace = usePermission('workspace:write')
   const effectiveFileManagerAdapter = useMemo(
     () => (canWriteWorkspace
