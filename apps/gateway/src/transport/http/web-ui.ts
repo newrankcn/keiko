@@ -21,7 +21,7 @@ const assetTypes: Record<string, string> = {
 }
 
 /** 浏览器可直接访问的页面路由；仅这些模板公开 HTML，不对未知 API 做通配回退。 */
-const pageRoutes = ['/', '/index.html', '/connect', '/sessions/:sessionId', '/settings', '/settings/:tab'] as const
+const pageRoutes = ['/', '/index.html', '/connect', '/setup', '/sessions/:sessionId', '/settings', '/settings/:tab'] as const
 
 /** 按 Fastify 已匹配的路由模板公开 GET/HEAD 页面资源，避免路径前缀误放行业务 API。 */
 export function isWebUiRequest(method: string, routePath: string | undefined): boolean {

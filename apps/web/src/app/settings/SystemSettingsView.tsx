@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
-import type { KeikoUpdateChannel } from '@keiko/protocol/gateway'
+import { identifyKeikoDistributionSource } from '@keiko/protocol/gateway'
+import type { KeikoDistributionSourceId, KeikoUpdateChannel } from '@keiko/protocol/gateway'
 import { AlertCircle, ArrowUpCircle, CheckCircle2, Loader2, RefreshCw, Settings2 } from 'lucide-react'
 import { isGatewayAuthenticationError } from '../../models/gateway/api.js'
 import { getVersionConflictMessage, isVersionConflictError } from '../../models/gateway/version-conflict.js'
 import { checkSystemUpdates, isSystemUpdateSkipped, refreshSystemUpdates, saveSystemUpdateChannel,
-  skipSystemUpdate, submitSystemUpdate } from '../../models/gateway/system-updates.js'
+  saveSystemUpdateSource, skipSystemUpdate, submitSystemUpdate } from '../../models/gateway/system-updates.js'
 import { useSystemUpdates } from '../useSystemUpdates.js'
 import { Button } from '../../ui/button.js'
 import { EmptyState } from '../../ui/empty-state.js'
@@ -18,6 +19,10 @@ const channels: { value: KeikoUpdateChannel; label: string; description: string 
   { value: 'beta', label: 'Beta', description: '预发布版本，可提前体验即将发布的功能。' },
   { value: 'alpha', label: 'Alpha', description: '早期预览版本，功能和稳定性仍在完善。' },
 ]
+const sources: { value: KeikoDistributionSourceId; label: string; description: string }[] = [
+  { value: 'github', label: 'GitHub（官方源）', description: '从 GitHub Releases 检查与下载完整安装包，适合海外或已配置代理的网络环境。' },
+  { value: 'newrankcn', label: 'Newrank（国内镜像）', description: '从阿里云 OSS（niop-github-obj.newrank.cn）检查与下载完整安装包，适合国内网络环境。' },
+]
 const resultLabels = {
   update_available: '发现新版本', up_to_date: '已是最新版本', current_ahead: '当前版本高于该通道最新版本',
   manual_update: '当前安装由用户手动管理',
@@ -29,7 +34,7 @@ export function SystemSettingsView({ onAuthenticationRequired }: { onAuthenticat
   const { settings, result, status } = state
   const [loading, setLoading] = useState(!settings)
   const [error, setError] = useState('')
-  const [saved, setSaved] = useState(false)
+  const [savedNotice, setSavedNotice] = useState('')
   const [reload, setReload] = useState(0)
 
   useEffect(() => {
@@ -42,14 +47,18 @@ export function SystemSettingsView({ onAuthenticationRequired }: { onAuthenticat
     return () => controller.abort()
   }, [reload, onAuthenticationRequired])
 
-  const perform = async (action: 'save' | 'check' | 'apply', channel?: KeikoUpdateChannel) => {
+  const perform = async (
+    action: 'save-channel' | 'save-source' | 'check' | 'apply',
+    value?: KeikoUpdateChannel | KeikoDistributionSourceId,
+  ) => {
     if (state.saving || state.checking || state.submitting || status?.active) return
     if (action === 'apply' && !window.confirm(settings?.product === 'desktop'
       ? '将更新整个 Keiko 应用，并自动退出和重新打开。请确认没有未结束的任务。是否立即更新？'
       : '将更新 CLI 与 Gateway，并短暂停止服务。请确认没有未结束的任务。是否立即更新？')) return
-    setError(''); setSaved(false)
+    setError(''); setSavedNotice('')
     try {
-      if (action === 'save' && channel) { await saveSystemUpdateChannel(channel); setSaved(true) }
+      if (action === 'save-channel' && value) { await saveSystemUpdateChannel(value as KeikoUpdateChannel); setSavedNotice('更新通道已保存') }
+      else if (action === 'save-source' && value) { await saveSystemUpdateSource(value as KeikoDistributionSourceId); setSavedNotice('更新源已保存') }
       else if (action === 'check') await checkSystemUpdates()
       else if (action === 'apply') await submitSystemUpdate()
     } catch (failure) {
@@ -66,6 +75,10 @@ export function SystemSettingsView({ onAuthenticationRequired }: { onAuthenticat
 
   const busy = state.checking || state.saving || state.submitting || Boolean(status?.active)
   const selected = channels.find((item) => item.value === settings.channel)
+  const activeSourceId = settings.source ?? identifyKeikoDistributionSource(settings.registry)
+  const selectedSource = sources.find((item) => item.value === activeSourceId)
+  const resultSourceId = result ? (result.source ?? identifyKeikoDistributionSource(result.registry)) : undefined
+  const resultSourceLabel = sources.find((item) => item.value === resultSourceId)?.label ?? result?.registry
   const ResultIcon = result?.status === 'update_available' ? ArrowUpCircle : CheckCircle2
   const operation = status?.operation
   const desktop = settings.product === 'desktop'
@@ -98,20 +111,39 @@ export function SystemSettingsView({ onAuthenticationRequired }: { onAuthenticat
             </Button>
           </div>
           <p className="text-[12px] text-muted-foreground">当前{desktop ? '应用' : 'Gateway'}版本：<span className="font-mono">{settings.currentVersion}</span></p>
-          <div className="space-y-2 border-t border-border pt-5">
-            <label htmlFor="system-update-channel" className="block text-[13px] font-medium">更新通道</label>
-            <select id="system-update-channel" value={settings.channel} disabled={busy}
-              aria-describedby="system-channel-description"
-              onChange={(event) => { void perform('save', event.target.value as KeikoUpdateChannel) }}
-              className="h-9 w-full rounded-md border border-input bg-card px-3 text-[13px] disabled:opacity-50">
-              {!selected && <option value={settings.channel}>自定义通道：{settings.channel}</option>}
-              {channels.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-            </select>
-            <p id="system-channel-description" className="text-[12px] text-muted-foreground">
-              {selected?.description ?? '这是 CLI 保存的自定义通道，可继续检查，或切换为稳定版、Beta、Alpha。'}</p>
-            <p className="text-[12px] text-muted-foreground">选择后立即保存；{settings.product === 'desktop' ? '应用整体更新' : '受管完整服务包的后续更新'}使用此通道。</p>
-            <div className="min-h-4 text-[12px] text-muted-foreground" role="status" aria-live="polite">
-              {state.saving ? '正在保存通道…' : saved ? '更新通道已保存' : ''}</div>
+          <div className="space-y-4 border-t border-border pt-5">
+            {settings.sourceType !== 'npm' && (
+              <div className="space-y-2">
+                <label htmlFor="system-update-source" className="block text-[13px] font-medium">更新源</label>
+                <select id="system-update-source" value={selectedSource ? selectedSource.value : '__custom__'} disabled={busy}
+                  aria-describedby="system-source-description"
+                  onChange={(event) => {
+                    const next = event.target.value
+                    if (next === 'github' || next === 'newrankcn') { void perform('save-source', next) }
+                  }}
+                  className="h-9 w-full rounded-md border border-input bg-card px-3 text-[13px] disabled:opacity-50">
+                  {!selectedSource && <option value="__custom__">自定义源：{settings.registry}</option>}
+                  {sources.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+                </select>
+                <p id="system-source-description" className="text-[12px] text-muted-foreground">
+                  {selectedSource?.description ?? '当前由自定义镜像地址提供更新，可保留现状或切换回官方预置更新源。'}</p>
+              </div>
+            )}
+            <div className="space-y-2">
+              <label htmlFor="system-update-channel" className="block text-[13px] font-medium">更新通道</label>
+              <select id="system-update-channel" value={settings.channel} disabled={busy}
+                aria-describedby="system-channel-description"
+                onChange={(event) => { void perform('save-channel', event.target.value as KeikoUpdateChannel) }}
+                className="h-9 w-full rounded-md border border-input bg-card px-3 text-[13px] disabled:opacity-50">
+                {!selected && <option value={settings.channel}>自定义通道：{settings.channel}</option>}
+                {channels.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+              </select>
+              <p id="system-channel-description" className="text-[12px] text-muted-foreground">
+                {selected?.description ?? '这是 CLI 保存的自定义通道，可继续检查，或切换为稳定版、Beta、Alpha。'}</p>
+              <p className="text-[12px] text-muted-foreground">选择后立即保存；{settings.product === 'desktop' ? '应用整体更新' : '受管完整服务包的后续更新'}使用此配置。</p>
+              <div className="min-h-4 text-[12px] text-muted-foreground" role="status" aria-live="polite">
+                {state.saving ? '正在保存设置…' : savedNotice}</div>
+            </div>
           </div>
           {failure === '__CONFLICT__'
             ? <VersionConflictBanner
@@ -130,6 +162,7 @@ export function SystemSettingsView({ onAuthenticationRequired }: { onAuthenticat
               {skipped && <span className="text-[12px] font-normal text-muted-foreground">已跳过主动提醒</span>}
             </div>
             <dl className="grid grid-cols-[auto_1fr] gap-x-5 gap-y-2 text-[12px]">
+              <dt className="text-muted-foreground">检查源</dt><dd>{resultSourceLabel}</dd>
               <dt className="text-muted-foreground">检查通道</dt><dd>{channels.find((item) => item.value === result.channel)?.label ?? result.channel}</dd>
               {(result.status !== 'manual_update' || result.sourceType === 'legacy-oss') &&
                 (result.product !== 'desktop' || result.latestVersion !== result.currentVersion) && <><dt className="text-muted-foreground">通道最新版本</dt><dd className="font-mono">{result.latestVersion}</dd></>}
@@ -146,7 +179,9 @@ export function SystemSettingsView({ onAuthenticationRequired }: { onAuthenticat
               </div>
               {status && !status.supported && <p className="text-[12px] text-muted-foreground">{status.reason}</p>}
               {result.product !== 'desktop' && <><p className="text-[12px] text-muted-foreground">也可在 Gateway 所在设备的终端执行：</p>
-              <code className="block overflow-x-auto rounded bg-background px-3 py-2 text-[12px]">keiko update --channel {result.channel}</code></>}
+              <code className="block overflow-x-auto rounded bg-background px-3 py-2 text-[12px]">
+                {resultSourceId === 'newrankcn' ? `keiko update --source newrankcn --channel ${result.channel}` : `keiko update --channel ${result.channel}`}
+              </code></>}
             </div>}
           </div>}
           {(operation || state.connectionLost) && <div className="space-y-2 rounded-md border border-border p-4 text-[12px]" role="status" aria-live="polite">

@@ -1,15 +1,31 @@
 import { isAccessMode, resolveSessionPermissionMode, type AccessMode, type AgentConfig, type SessionStore } from '@keiko/protocol'
-import type { DirectoryAccessContext } from '@keiko/protocol/gateway'
+import { GATEWAY_ERROR_CODES, type DirectoryAccessContext } from '@keiko/protocol/gateway'
+import { principalHasPermission, type AuthPrincipal } from '../../infrastructure/rbac/auth-service.js'
 
-/** 预览沿用所属会话的权限偏好；草稿尚无会话时使用显式选择或 Agent 默认值。 */
+/** 目录权限解析附加选项；HTTP 路由统一开启主体权限收口，防止绕过敏感目录排除。 */
+export interface DirectoryAccessResolveOptions {
+  principal?: AuthPrincipal | null
+  enforcePrincipal?: boolean
+}
+
+/** 预览沿用所属会话的权限偏好；草稿尚无会话时使用显式选择或 Agent 默认值，并按主体权限收口 full 模式。 */
 export async function resolveDirectoryAccessMode(
   agent: AgentConfig,
   store: SessionStore,
   context: Partial<Record<keyof DirectoryAccessContext, unknown>>,
+  options?: DirectoryAccessResolveOptions,
 ): Promise<AccessMode> {
   if (context.permissionMode != null && !isAccessMode(context.permissionMode)) {
     throw Object.assign(new Error('permissionMode must be auto, full or null'), { code: 'INVALID_ARGUMENTS' })
   }
+  const canFullAccess = !options?.enforcePrincipal
+    || Boolean(options.principal && principalHasPermission(options.principal, 'chat:full_access'))
+  if (context.permissionMode === 'full' && !canFullAccess) {
+    throw Object.assign(new Error('当前账号缺少以完全访问模式浏览目录的权限（chat:full_access）'), {
+      code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
+    })
+  }
+  let resolved: AccessMode
   if (context.sessionId !== undefined) {
     if (typeof context.sessionId !== 'string' || !context.sessionId.trim()) {
       throw Object.assign(new Error('sessionId must be a non-empty string'), { code: 'INVALID_ARGUMENTS' })
@@ -22,7 +38,13 @@ export async function resolveDirectoryAccessMode(
     if (session.expiresAt && Date.parse(session.expiresAt) <= Date.now()) {
       throw Object.assign(new Error('Session history has expired'), { code: 'SESSION_EXPIRED' })
     }
-    return resolveSessionPermissionMode(session, agent)
+    resolved = resolveSessionPermissionMode(session, agent)
+  } else {
+    resolved = context.permissionMode ?? agent.accessMode ?? 'auto'
   }
-  return context.permissionMode ?? agent.accessMode ?? 'auto'
+  // 无 chat:full_access 主体浏览已有 full 会话或 full 智能体目录时降级为 auto，强制保留 excludedRoots。
+  if (resolved === 'full' && !canFullAccess) {
+    return 'auto'
+  }
+  return resolved
 }

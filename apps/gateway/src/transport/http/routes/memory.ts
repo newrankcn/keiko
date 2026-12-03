@@ -8,48 +8,49 @@ import { parseIfMatch, resolveDocumentPrecondition, setEntityTag } from '../conc
 
 /** Agent 记忆管理仅访问固定 Markdown 来源，不提供任意路径浏览或档案配置写入。 */
 export function registerMemoryRoutes(app: FastifyInstance, memory: AgentMemoryPort, recall?: MemoryRecallPort, facts?: SessionStore & HistoryStoragePort): void {
+  const memoryManage = { config: { requiredPermission: 'memory:manage' as const } }
   app.addHook('onSend', async (request, reply) => { if (gatewayRoutePath(request)?.includes('/memory')) reply.header('Cache-Control', 'no-store') })
-  if (facts) app.get<{ Params: { agentId: string }; Querystring: { runId: string } }>('/v1/agents/:agentId/memory/recall-audit', (request) => {
+  if (facts) app.get<{ Params: { agentId: string }; Querystring: { runId: string } }>('/v1/agents/:agentId/memory/recall-audit', memoryManage, (request) => {
     if (typeof request.query.runId !== 'string' || !request.query.runId) throw invalid('runId 必填')
     return readMemoryRecallAudit(facts, normalizeAgentId(request.params.agentId), request.query.runId)
   })
   if (recall) {
-    app.post<{ Params: { agentId: string } }>('/v1/agents/:agentId/memory/search', async (request) => {
+    app.post<{ Params: { agentId: string } }>('/v1/agents/:agentId/memory/search', memoryManage, async (request) => {
       const input = requireBody<import('@keiko/protocol').RecallSearchInput>(request.body, ['query', 'sources', 'scope', 'sessionId', 'from', 'to', 'currentWorkspaceOnly', 'type', 'entity', 'cursor'])
       return recall.search({ agentId: normalizeAgentId(request.params.agentId), runtimeKey: null, workingDirectory: null }, input, managementMemoryGuard())
     })
     const prefix = '/v1/agents/:agentId/memory'
-    app.post(`${prefix}/get`, (request) => recall.get({ agentId: normalizeAgentId((request.params as { agentId: string }).agentId), runtimeKey: null, workingDirectory: null },
+    app.post(`${prefix}/get`, memoryManage, (request) => recall.get({ agentId: normalizeAgentId((request.params as { agentId: string }).agentId), runtimeKey: null, workingDirectory: null },
       requireBody<import('@keiko/protocol').RecallGetInput>(request.body, ['path', 'sourceRef', 'expectedRevision', 'cursor', 'startLine', 'lines']), managementMemoryGuard()))
-    app.post(`${prefix}/history/search`, async (request, reply) => {
+    app.post(`${prefix}/history/search`, memoryManage, async (request, reply) => {
       reply.header('Cache-Control', 'no-store')
       const agentId = normalizeAgentId((request.params as { agentId: string }).agentId)
       const input = requireBody<HistorySearchInput>(request.body, ['query', 'sessionId', 'from', 'to', 'currentWorkspaceOnly', 'type', 'entity', 'cursor'])
       return recall.searchHistory({ agentId, runtimeKey: null, workingDirectory: null }, input, managementMemoryGuard())
     })
-    app.post(`${prefix}/history/get`, async (request, reply) => {
+    app.post(`${prefix}/history/get`, memoryManage, async (request, reply) => {
       reply.header('Cache-Control', 'no-store')
       const agentId = normalizeAgentId((request.params as { agentId: string }).agentId)
       const input = requireBody<HistoryGetInput>(request.body, ['sourceRef', 'cursor', 'startLine', 'lines', 'expectedRevision'])
       return recall.getHistory({ agentId, runtimeKey: null, workingDirectory: null }, input, managementMemoryGuard())
     })
-    app.post(`${prefix}/explain`, async (request, reply) => {
+    app.post(`${prefix}/explain`, memoryManage, async (request, reply) => {
       reply.header('Cache-Control', 'no-store')
       const agentId = normalizeAgentId((request.params as { agentId: string }).agentId)
       const input = requireBody<MemoryExplainInput>(request.body, ['path', 'sourceRef', 'expectedRevision', 'startLine', 'lines'])
       return recall.explain({ agentId, runtimeKey: null, workingDirectory: null }, input, managementMemoryGuard())
     })
   }
-  app.get('/v1/agents/:agentId/memory/info', async (request, reply) => {
+  app.get('/v1/agents/:agentId/memory/info', memoryManage, async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     return memory.getInfo((request.params as { agentId: string }).agentId)
   })
-  app.get('/v1/agents/:agentId/memory/documents', async (request, reply) => {
+  app.get('/v1/agents/:agentId/memory/documents', memoryManage, async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     const agentId = normalizeAgentId((request.params as { agentId: string }).agentId)
     return { agentId, documents: await memory.listDocuments(agentId) }
   })
-  app.get('/v1/agents/:agentId/memory/document', async (request, reply) => {
+  app.get('/v1/agents/:agentId/memory/document', memoryManage, async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     const { path } = request.query as { path?: string }
     if (typeof path !== 'string') throw invalid('path 参数必填')
@@ -57,7 +58,7 @@ export function registerMemoryRoutes(app: FastifyInstance, memory: AgentMemoryPo
     setEntityTag(reply, document.revision)
     return document
   })
-  app.put('/v1/agents/:agentId/memory/document', async (request, reply) => {
+  app.put('/v1/agents/:agentId/memory/document', memoryManage, async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     const { path } = request.query as { path?: string }
     if (typeof path !== 'string') throw invalid('path 参数必填')
@@ -72,7 +73,7 @@ export function registerMemoryRoutes(app: FastifyInstance, memory: AgentMemoryPo
     setEntityTag(reply, result.revision)
     return result
   })
-  app.delete('/v1/agents/:agentId/memory/document', async (request, reply) => {
+  app.delete('/v1/agents/:agentId/memory/document', memoryManage, async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     const query = request.query as { path?: string; expectedRevision?: unknown }
     if (typeof query.path !== 'string') throw invalid('path 参数必填')

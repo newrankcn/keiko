@@ -12,6 +12,13 @@ export interface GatewayAccessSettings {
     /** 额外信任的 HTTP(S) 浏览器来源，精确到协议、主机与端口；省略时不追加来源。 */
     allowedOrigins?: readonly string[]
   }
+  /** RBAC 与 JWT 认证配置；手工修改后重启生效。 */
+  auth?: {
+    /** 开启 RBAC 后是否允许 Web 端折叠切换使用 Gateway Token 登录；默认 true。 */
+    allowGatewayTokenWebLogin?: boolean
+    /** 用户 JWT 有效期（小时），范围 1–720，默认 168（7 天）。 */
+    sessionTtlHours?: number
+  }
 }
 
 /** 规范化部署前缀；省略为根路径，移除非根路径末尾的 /，非法路径抛出 TypeError。 */
@@ -49,7 +56,9 @@ export function parseGatewayAccessSettings(value: unknown): GatewayAccessSetting
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('gateway must be an object')
   const settings = value as Record<string, unknown>
   for (const field of Object.keys(settings)) {
-    if (field !== 'port' && field !== 'bind' && field !== 'basePath' && field !== 'controlUi') throw new TypeError(`Unknown field: gateway.${field}`)
+    if (field !== 'port' && field !== 'bind' && field !== 'basePath' && field !== 'controlUi' && field !== 'auth') {
+      throw new TypeError(`Unknown field: gateway.${field}`)
+    }
   }
   const result: GatewayAccessSettings = {}
   if (settings.basePath !== undefined) result.basePath = normalizeGatewayBasePath(settings.basePath)
@@ -77,6 +86,31 @@ export function parseGatewayAccessSettings(value: unknown): GatewayAccessSetting
         if (normalized === undefined) throw new TypeError(`Invalid gateway.controlUi.allowedOrigins[${index}]: expected an exact HTTP(S) origin`)
         return normalized
       })
+    }
+  }
+  if (settings.auth !== undefined) {
+    if (!settings.auth || typeof settings.auth !== 'object' || Array.isArray(settings.auth)) {
+      throw new TypeError('gateway.auth must be an object')
+    }
+    const auth = settings.auth as Record<string, unknown>
+    for (const field of Object.keys(auth)) {
+      if (field !== 'allowGatewayTokenWebLogin' && field !== 'sessionTtlHours') {
+        throw new TypeError(`Unknown field: gateway.auth.${field}`)
+      }
+    }
+    result.auth = {}
+    if (auth.allowGatewayTokenWebLogin !== undefined) {
+      if (typeof auth.allowGatewayTokenWebLogin !== 'boolean') {
+        throw new TypeError('gateway.auth.allowGatewayTokenWebLogin must be a boolean')
+      }
+      result.auth.allowGatewayTokenWebLogin = auth.allowGatewayTokenWebLogin
+    }
+    if (auth.sessionTtlHours !== undefined) {
+      if (typeof auth.sessionTtlHours !== 'number' || !Number.isInteger(auth.sessionTtlHours) ||
+          auth.sessionTtlHours < 1 || auth.sessionTtlHours > 720) {
+        throw new TypeError('gateway.auth.sessionTtlHours must be an integer from 1 to 720')
+      }
+      result.auth.sessionTtlHours = auth.sessionTtlHours
     }
   }
   return result

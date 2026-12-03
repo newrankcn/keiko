@@ -1,14 +1,35 @@
-import { parseSessionInputPayload, type SessionStore } from '@keiko/protocol'
-import type { FastifyInstance } from 'fastify'
+import { parseSessionInputPayload, resolveSessionPermissionMode, type AgentCatalog, type AgentConfig, type SessionStore } from '@keiko/protocol'
+import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
+import type { FastifyInstance, FastifyRequest } from 'fastify'
+import { principalHasPermission } from '../../../infrastructure/rbac/auth-service.js'
 import type { SessionInputService } from '../../../infrastructure/session-input-service.js'
 import { isAllowedOrigin } from '../security.js'
 
 /** 输入 SSE 订阅先于快照读取，重连获得完整状态；额外来源共用 HTTP 启动白名单。 */
-export function registerSessionInputRoutes(app: FastifyInstance, inputs: SessionInputService, store: SessionStore, allowedOrigins: readonly string[] = []): void {
+export function registerSessionInputRoutes(
+  app: FastifyInstance,
+  inputs: SessionInputService,
+  store: SessionStore,
+  allowedOrigins: readonly string[] = [],
+  agentSource?: { agentConfig?: AgentConfig; agents?: AgentCatalog },
+): void {
+  /** 阻止无 chat:full_access 的主体在有效模式为 full 的既有会话上投递、编辑、引导或恢复排队执行。 */
+  const assertSessionFullAccessAllowed = async (request: FastifyRequest, sessionId: string): Promise<void> => {
+    if (request.authPrincipal && principalHasPermission(request.authPrincipal, 'chat:full_access')) return
+    const session = await store.getSession(sessionId)
+    if (!session) return
+    const agent = agentSource?.agents?.get(session.agentId)
+      ?? (agentSource?.agentConfig?.id === session.agentId ? agentSource.agentConfig : undefined)
+    if (agent && resolveSessionPermissionMode(session, agent) === 'full') {
+      throw Object.assign(new Error('当前会话处于免审批 Full 模式，账号缺少 chat:full_access 权限，请先将权限模式切换为自动访问'), {
+        code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
+      })
+    }
+  }
   let closing = false
   const streams = new Set<() => void>()
   app.addHook('preClose', async () => { closing = true; for (const close of streams) close() })
-  app.get('/v1/sessions/:sessionId/inputs', async (request, reply) => {
+  app.get('/v1/sessions/:sessionId/inputs', { config: { authenticatedOnly: true } }, async (request, reply) => {
     const { sessionId } = request.params as { sessionId: string }
     const snapshot = await inputs.snapshot(sessionId)
     if (!request.headers.accept?.includes('text/event-stream')) return { queue: snapshot }
@@ -54,36 +75,40 @@ export function registerSessionInputRoutes(app: FastifyInstance, inputs: Session
     } catch { close() }
     finally { unsubscribe(); streams.delete(close); reply.raw.removeListener('close', close); wake?.() }
   })
-  app.post('/v1/sessions/:sessionId/inputs', async (request, reply) => {
+  app.post('/v1/sessions/:sessionId/inputs', { config: { requiredPermission: 'chat:write' } }, async (request, reply) => {
     const { sessionId } = request.params as { sessionId: string }
     const key = request.headers['idempotency-key']
     if (typeof key !== 'string' || !key.trim()) throw Object.assign(new Error('Idempotency-Key is required'), { code: 'MISSING_IDEMPOTENCY_KEY' })
+    await assertSessionFullAccessAllowed(request, sessionId)
     const inputRef = await inputs.submit(sessionId, parseSessionInputPayload(request.body), key)
     return reply.status(202).send({ inputRef, queue: await inputs.snapshot(sessionId) })
   })
-  app.post('/v1/sessions/:sessionId/inputs/:inputRef', async (request) => {
+  app.post('/v1/sessions/:sessionId/inputs/:inputRef', { config: { requiredPermission: 'chat:write' } }, async (request) => {
     const { sessionId, inputRef } = request.params as { sessionId: string; inputRef: string }
     const body = object(request.body, ['revision', 'input', 'attachmentIds', 'references'])
     const { revision, ...payload } = body
+    await assertSessionFullAccessAllowed(request, sessionId)
     await inputs.edit(sessionId, inputRef, version(revision), parseSessionInputPayload(payload))
     return { queue: await inputs.snapshot(sessionId) }
   })
-  app.delete('/v1/sessions/:sessionId/inputs/:inputRef', async (request) => {
+  app.delete('/v1/sessions/:sessionId/inputs/:inputRef', { config: { requiredPermission: 'chat:write' } }, async (request) => {
     const { sessionId, inputRef } = request.params as { sessionId: string; inputRef: string }
     const body = object(request.body, ['revision'])
     await inputs.cancel(sessionId, inputRef, version(body.revision))
     return { queue: await inputs.snapshot(sessionId) }
   })
-  app.post('/v1/sessions/:sessionId/inputs/:inputRef/steer', async (request, reply) => {
+  app.post('/v1/sessions/:sessionId/inputs/:inputRef/steer', { config: { requiredPermission: 'chat:write' } }, async (request, reply) => {
     const { sessionId, inputRef } = request.params as { sessionId: string; inputRef: string }
     const body = object(request.body, ['revision', 'runId'])
     if (typeof body.runId !== 'string' || !body.runId) throw invalid()
+    await assertSessionFullAccessAllowed(request, sessionId)
     await inputs.steer(sessionId, inputRef, version(body.revision), body.runId)
     return reply.status(202).send({ queue: await inputs.snapshot(sessionId) })
   })
-  app.post('/v1/sessions/:sessionId/inputs/resume', async (request) => {
+  app.post('/v1/sessions/:sessionId/inputs/resume', { config: { requiredPermission: 'chat:write' } }, async (request) => {
     const { sessionId } = request.params as { sessionId: string }
     if (request.body !== undefined) object(request.body, [])
+    await assertSessionFullAccessAllowed(request, sessionId)
     await inputs.resumeQueue(sessionId)
     return { queue: await inputs.snapshot(sessionId) }
   })

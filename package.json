@@ -1,6 +1,6 @@
 {
   "name": "keiko-root",
-  "version": "0.2.14",
+  "version": "0.2.15",
   "private": true,
   "license": "Apache-2.0",
   "homepage": "https://github.com/newrankcn/keiko#readme",
@@ -26,6 +26,7 @@
     "deploy": "node scripts/release/deploy.mjs",
     "release:notes": "node scripts/release/notes.mjs",
     "release:export:oss": "node scripts/release/export-oss.mjs",
+    "release:stage:oss": "node scripts/release/stage-oss.mjs",
     "release:export:github": "node scripts/release/export-github.mjs",
     "release:service": "node scripts/release/service.mjs",
     "release:desktop": "node scripts/release/desktop.mjs",

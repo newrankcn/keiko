@@ -5,6 +5,7 @@ import { isTaskGroupId, type SessionStore } from '@keiko/protocol'
 export function registerTaskGroupRoutes(app: FastifyInstance, store: SessionStore): void {
   app.get<{ Params: { sessionId: string }; Querystring: { cursor?: unknown } }>(
     '/v1/sessions/:sessionId/task-groups',
+    { config: { authenticatedOnly: true } },
     async (request, reply) => {
       reply.header('Cache-Control', 'no-store')
       const { sessionId } = request.params
@@ -18,6 +19,7 @@ export function registerTaskGroupRoutes(app: FastifyInstance, store: SessionStor
 
   app.get<{ Params: { sessionId: string; groupId: string } }>(
     '/v1/sessions/:sessionId/task-groups/:groupId',
+    { config: { authenticatedOnly: true } },
     async (request, reply) => {
       reply.header('Cache-Control', 'no-store')
       const { sessionId, groupId } = request.params
