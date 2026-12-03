@@ -247,37 +247,52 @@ function MarkdownCode({ node, className, children, ...props }: ComponentProps<'c
   const language = /(?:^|\s)language-([^\s]+)/.exec(className ?? '')?.[1]
   if (language?.toLowerCase() === 'mermaid') {
     return (
-      <div data-reference-excluded="">
+      <div data-reference-excluded="" className="markdown-breakout markdown-breakout-wide">
         <DefaultCode {...props} node={node} className="language-mermaid">{children}</DefaultCode>
       </div>
     )
   }
   const source = typeof children === 'string' ? children
     : node?.children.map((child) => child.type === 'text' ? child.value : '').join('') ?? ''
-  return <CodeBlock code={source} language={language} incomplete={incomplete} lineNumbers maxHeight="none" className="markdown-code-block" />
+  return (
+    <div className="markdown-breakout markdown-breakout-fit my-3">
+      <CodeBlock code={source} language={language} incomplete={incomplete} lineNumbers maxHeight="none" className="markdown-code-block markdown-breakout-inner" />
+    </div>
+  )
 }
 
 const components: Components = {
   a: MarkdownLink,
   code: MarkdownCode,
-  table: ({ children }) => <div className="my-3 max-w-full overflow-x-auto rounded-xl border border-border"><table>{children}</table></div>,
+  table: ({ children }) => (
+    <div className="markdown-breakout markdown-breakout-fit my-3">
+      <div className="markdown-breakout-inner max-w-full overflow-x-auto rounded-xl border border-border scrollbar-thin">
+        <table>{children}</table>
+      </div>
+    </div>
+  ),
   img: ({ src, alt }) => src
     ? <img src={src} alt={alt ?? ''} loading="lazy" className="my-2 max-h-80 max-w-full rounded-xl border border-border" />
     : alt ? <span>{alt}</span> : null,
 }
 
 /** 以增量模式显示草稿，正式消息和侧栏共用静态排版。原始 HTML 不进入 DOM，本地路径由宿主预览。 */
-export const MarkdownContent = memo(function MarkdownContent({ text, onOpenFile, provisional = false, referenceSource = false }: {
+export const MarkdownContent = memo(function MarkdownContent({ text, onOpenFile, provisional = false, referenceSource = false, wideBlocks = false }: {
   text: string
   onOpenFile?: (href: string) => void
   provisional?: boolean
   /** 仅会话正文允许选中添加引用。 */
   referenceSource?: boolean
+  /** 仅主对话宽屏视口下允许顶层表格、代码块和 Mermaid 突破正文列宽自适应扩展。 */
+  wideBlocks?: boolean
 }) {
   const { resolvedTheme } = useTheme()
   const content = useMemo(() => normalizeLatexMathDelimiters(text), [text])
   return <OpenFileContext.Provider value={onOpenFile}>
-    <div data-reference-source={referenceSource ? '' : undefined} className="conversation-markdown min-w-0 break-words text-[13px] leading-6">
+    <div
+      data-reference-source={referenceSource ? '' : undefined}
+      className={`conversation-markdown${wideBlocks ? ' conversation-markdown-wide' : ''} min-w-0 break-words text-[13px] leading-6`}
+    >
       <Streamdown mode={provisional ? 'streaming' : 'static'} isAnimating={provisional} parseIncompleteMarkdown={provisional}
         className="space-y-0" controls={controls} translations={translations} plugins={pluginsByTheme[resolvedTheme]} remend={remend} components={components}
         skipHtml rehypePlugins={rehypePlugins} remarkPlugins={remarkPlugins} urlTransform={onOpenFile ? filterUrlWithFilePreview : filterUrl}>
