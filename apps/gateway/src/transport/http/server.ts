@@ -8,8 +8,26 @@ import type { FastifyCorsOptions } from '@fastify/cors'
 import { registerExtensionRoutes } from './routes/extensions.js'
 import type { ExtensionManager } from '../../infrastructure/extension-manager.js'
 import type { FileLogger } from '../../infrastructure/file-logger.js'
+import {
+  createGatewayTokenPrincipal,
+  principalHasPermission,
+  type AuthPrincipal,
+  type AuthService,
+} from '../../infrastructure/rbac/auth-service.js'
+import { registerAuthRoutes } from './routes/auth.js'
+import { registerRbacRoutes } from './routes/rbac.js'
 
-declare module 'fastify' { interface FastifyContextConfig { publicExtensionAsset?: boolean } }
+declare module 'fastify' {
+  interface FastifyContextConfig {
+    publicExtensionAsset?: boolean
+    publicAuth?: boolean
+    authenticatedOnly?: boolean
+    requiredPermission?: import('@keiko/protocol/gateway').PermissionCode | readonly import('@keiko/protocol/gateway').PermissionCode[]
+  }
+  interface FastifyRequest {
+    authPrincipal?: AuthPrincipal
+  }
+}
 import fastify, {
   type FastifyInstance,
   type FastifyRequest,
@@ -108,6 +126,8 @@ export interface ServerDependencies {
   gitCommits?: GitCommitService
   runtime: TaskRuntime
   vault?: VaultService
+  /** 内置 RBAC 与 JWT 认证服务；内存测试服务器可省略，省略时仅保留 gateway-token 超级主体。 */
+  authService?: AuthService
   agentConfig: AgentConfig
   /** 已装配的多 Agent 集合。 */
   agents?: AgentCatalog
@@ -158,7 +178,7 @@ function safeTokenEqual(actual: string, expected: string): boolean {
 
 function createDefaultGatewayStatus(deps: Pick<
   ServerDependencies,
-  'modelProviderService' | 'agentConfiguration' | 'jobs' | 'agentDeletion' | 'mcpServerService' | 'channelManager' | 'memory' | 'attachments' | 'inputs' | 'worktrees' | 'gitCommits' | 'plans' | 'systemSettings' | 'systemUpdates' | 'systemBackups' | 'telemetry' | 'vault' | 'skillManagement'
+  'modelProviderService' | 'agentConfiguration' | 'jobs' | 'agentDeletion' | 'mcpServerService' | 'channelManager' | 'memory' | 'attachments' | 'inputs' | 'worktrees' | 'gitCommits' | 'plans' | 'systemSettings' | 'systemUpdates' | 'systemBackups' | 'telemetry' | 'vault' | 'authService' | 'skillManagement'
 >): GatewayStatusResponse {
   return {
     instanceId: 'test-instance',
@@ -176,6 +196,7 @@ function createDefaultGatewayStatus(deps: Pick<
       'sse',
       'approvals',
       ...(deps.vault ? ['secret-vault' as const] : []),
+      ...(deps.authService ? ['rbac' as const] : []),
       'recovery',
       'agents',
       ...(deps.agentConfiguration ? ['agent-management' as const] : []),
@@ -245,7 +266,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
           if (isAllowedOrigin(origin, allowedOrigins)) done(null, true)
           else done(new Error('CORS Not Allowed'), false)
         },
-        methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
         exposedHeaders: ['X-Keiko-Request-Id', 'Content-Disposition', 'ETag'],
         allowedHeaders: [
           'Content-Type',
@@ -267,13 +288,35 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     })
 
     app.addHook('onRequest', async (request) => {
+      const routePath = gatewayRoutePath(request)
+      const config = request.routeOptions.config
       if (
-        !requireAuth ||
-        gatewayRoutePath(request) === '/health' ||
-        (request.method === 'POST' && gatewayRoutePath(request) === '/v1/gateway/browser-authorizations/redeem') ||
-        isWebUiRequest(request.method, gatewayRoutePath(request)) ||
-        request.routeOptions.config.publicExtensionAsset
+        config.publicAuth ||
+        routePath === '/health' ||
+        (request.method === 'POST' && routePath === '/v1/gateway/browser-authorizations/redeem') ||
+        isWebUiRequest(request.method, routePath) ||
+        config.publicExtensionAsset
       ) return
+
+      if (!requireAuth) {
+        const authorization = request.headers.authorization
+        if (deps.authService && authorization?.startsWith('Bearer ')) {
+          const token = authorization.slice('Bearer '.length).trim()
+          const principal = token
+            ? deps.authService.authenticateBearerToken(token, {
+                remoteAddress: request.raw.socket.remoteAddress,
+                clientId: typeof request.headers['x-keiko-client'] === 'string' ? request.headers['x-keiko-client'] : undefined,
+              })
+            : null
+          if (!principal) {
+            throw Object.assign(new Error('Gateway authentication token is invalid'), { code: GATEWAY_ERROR_CODES.GATEWAY_AUTH_INVALID })
+          }
+          request.authPrincipal = principal
+          return
+        }
+        request.authPrincipal = createGatewayTokenPrincipal()
+        return
+      }
 
       const authorization = request.headers.authorization
       if (!authorization || !authorization.startsWith('Bearer ')) {
@@ -281,15 +324,39 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       }
 
       const token = authorization.slice('Bearer '.length).trim()
-      if (!token || !safeTokenEqual(token, deps.gatewayToken!)) {
+      if (!token) {
         throw Object.assign(new Error('Gateway authentication token is invalid'), { code: GATEWAY_ERROR_CODES.GATEWAY_AUTH_INVALID })
       }
+
+      if (deps.authService) {
+        const principal = deps.authService.authenticateBearerToken(token, {
+          remoteAddress: request.raw.socket.remoteAddress,
+          clientId: typeof request.headers['x-keiko-client'] === 'string' ? request.headers['x-keiko-client'] : undefined,
+        })
+        if (!principal) {
+          throw Object.assign(new Error('Gateway authentication token is invalid'), { code: GATEWAY_ERROR_CODES.GATEWAY_AUTH_INVALID })
+        }
+        request.authPrincipal = principal
+        return
+      }
+
+      if (!safeTokenEqual(token, deps.gatewayToken!)) {
+        throw Object.assign(new Error('Gateway authentication token is invalid'), { code: GATEWAY_ERROR_CODES.GATEWAY_AUTH_INVALID })
+      }
+      request.authPrincipal = createGatewayTokenPrincipal()
     })
 
     app.addHook('onRequest', async (request) => {
       if (request.routeOptions.config.publicExtensionAsset) return
       const requestPath = gatewayRoutePath(request) ?? ''
-      if (!requestPath.startsWith('/v1/') || requestPath === '/v1/gateway/status') return
+      if (
+        !requestPath.startsWith('/v1/') ||
+        requestPath === '/v1/gateway/status' ||
+        requestPath === '/v1/auth/mode' ||
+        requestPath === '/v1/auth/login' ||
+        requestPath === '/v1/auth/me' ||
+        requestPath === '/v1/auth/logout'
+      ) return
 
       const state = getGatewayStatus().state
       if (state === 'ready' && deps.isBusinessReady?.() === false) {
@@ -303,6 +370,21 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       if (state === 'ready' || (state === 'draining' && allowedWhileDraining)) return
 
       throw Object.assign(new Error(`Keiko Gateway is ${state}`), { code: GATEWAY_ERROR_CODES.GATEWAY_NOT_READY })
+    })
+
+    // Default-Deny 路由级权限守卫：所有 /v1/* 业务路由必须显式声明 publicAuth / authenticatedOnly / requiredPermission。
+    app.addHook('preHandler', async (request) => {
+      const requestPath = gatewayRoutePath(request)
+      if (!requestPath || !requestPath.startsWith('/v1/')) return
+      const config = request.routeOptions.config
+      if (config.publicAuth || config.publicExtensionAsset) return
+      const principal = request.authPrincipal
+      if (!principal) {
+        throw Object.assign(new Error('Gateway authentication token is required'), { code: GATEWAY_ERROR_CODES.GATEWAY_AUTH_REQUIRED })
+      }
+      if (config.authenticatedOnly) return
+      if (config.requiredPermission && principalHasPermission(principal, config.requiredPermission)) return
+      throw Object.assign(new Error('当前账号缺少执行此操作的权限'), { code: GATEWAY_ERROR_CODES.PERMISSION_DENIED })
     })
 
     const agentOperations = new WeakMap<FastifyRequest, () => void>()
@@ -321,6 +403,10 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     if (deps.telemetry) registerTelemetryRoutes(app, deps.telemetry, deps.store)
     registerWebUiRoutes(app, basePath)
     registerGatewayRoutes(app, getGatewayStatus)
+    if (deps.authService) {
+      registerAuthRoutes(app, deps.authService)
+      registerRbacRoutes(app, deps.authService)
+    }
     if (requireAuth && deps.gatewayToken) registerBrowserAuthorizationRoutes(app, getGatewayStatus, deps.gatewayToken)
     registerSystemRoutes(app, deps)
     registerFileManagerRoutes(app, { workspaceService: deps.workspaceService })
@@ -331,7 +417,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       })
     }
     // 仅公开选路所需的摘要，避免把提示词或模型实例暴露给客户端。
-    app.get('/v1/agents', async (): Promise<AgentListResponse> => ({
+    app.get('/v1/agents', { config: { authenticatedOnly: true } }, async (): Promise<AgentListResponse> => ({
       defaultAgentId: deps.agentConfig.id,
       agents: (deps.agents ? [...deps.agents.values()] : [deps.agentConfig])
         .filter((agent) => !deps.agentDeletion?.isDeleting(agent.id))
@@ -345,7 +431,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
         })),
     }))
     if (deps.agentConfiguration) registerAgentConfigurationRoutes(app, deps.agentConfiguration)
-    app.put('/v1/agents/:agentId/access-mode', async (request, reply) => {
+    app.put('/v1/agents/:agentId/access-mode', { config: { requiredPermission: 'agents:manage' } }, async (request, reply) => {
       const agentId = normalizeAgentId((request.params as { agentId: string }).agentId)
       const body = request.body as Partial<UpdateAgentAccessModeInput> | undefined
       if (
@@ -364,7 +450,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       setEntityTag(reply, agent.revision)
       return { agent }
     })
-    app.get('/v1/agents/:agentId/skills', async (request) => {
+    app.get('/v1/agents/:agentId/skills', { config: { authenticatedOnly: true } }, async (request) => {
       const agentId = normalizeAgentId((request.params as { agentId: string }).agentId)
       const agent = deps.agents?.get(agentId) ?? (deps.agentConfig.id === agentId ? deps.agentConfig : undefined)
       if (!agent) {
@@ -374,7 +460,10 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       if (query.path !== undefined && typeof query.path !== 'string') {
         throw Object.assign(new Error('path must be a string'), { code: 'INVALID_ARGUMENTS' })
       }
-      const mode = await resolveDirectoryAccessMode(agent, deps.store, query)
+      const mode = await resolveDirectoryAccessMode(agent, deps.store, query, {
+        principal: request.authPrincipal,
+        enforcePrincipal: true,
+      })
       const directorySelection = query.path === undefined ? 'agent' : 'current'
       const directory = query.path === undefined ? agent.workspace : query.path
       const workingDirectory = directory
@@ -391,7 +480,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     if (deps.plans) registerPlanRoutes(app, deps.plans)
     if (deps.attachments) await registerAttachmentRoutes(app, deps.attachments)
     registerRunRoutes(app, deps, allowedOrigins)
-    if (deps.inputs) registerSessionInputRoutes(app, deps.inputs, deps.store, allowedOrigins)
+    if (deps.inputs) registerSessionInputRoutes(app, deps.inputs, deps.store, allowedOrigins, deps)
     registerApprovalRoutes(app, deps)
     if (deps.vault) registerVaultRoutes(app, deps.vault)
     if (deps.modelProviderService) {

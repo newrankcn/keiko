@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { usePermission } from '../auth/usePermission.js'
 import { GatewayConnectionError } from '@keiko/gateway-client'
 import type { DirectoryAccessContext, GitChangeFile, GitChanges, GitChangesBatchItem, GitFileDiff } from '@keiko/protocol/gateway'
 import {
@@ -74,6 +75,7 @@ export function GitChangesPanel({
   }, [roots, directory])
 
   const sessionId = access.sessionId
+  const canWriteWorkspace = usePermission('workspace:write')
   const permissionMode = access.permissionMode
   const stableAccess = useMemo<DirectoryAccessContext>(() => ({
     ...(sessionId !== undefined ? { sessionId } : {}),
@@ -326,7 +328,7 @@ export function GitChangesPanel({
         </Badge>}
       </div>
 
-      {isMulti ? (
+      {canWriteWorkspace && (isMulti ? (
         <Button variant="outline" size="sm" className="h-7 gap-1 px-2"
           disabled={batchActionableCount === 0}
           title={batchActionableCount > 0 ? '批量提交或推送多个仓库' : '当前没有可批量提交的仓库改动'}
@@ -339,7 +341,7 @@ export function GitChangesPanel({
           onClick={() => { if (singleRoot) setSingleDialogRootPath(singleRoot.path) }}>
           <GitCommitHorizontal className="h-3.5 w-3.5" />Git
         </Button>
-      )}
+      ))}
 
       {isMulti && (
         <IconButton aria-label={allExpanded ? '折叠全部文件夹' : '展开全部文件夹'}
@@ -451,6 +453,7 @@ function MultiRootChangesView({
   onSelectFile: (rootPath: string, filePath: string) => void
   onRetry: () => void
 }) {
+  const canWriteWorkspace = usePermission('workspace:write')
   const hasAnyResult = roots.some((root) => Boolean(resultsByPath[root.path]))
   if (loading && !hasAnyResult) {
     return <div className="space-y-2.5 p-3" role="status" aria-label="正在读取全部文件夹的文件变更">
@@ -510,7 +513,7 @@ function MultiRootChangesView({
 
             <div className="flex shrink-0 items-center gap-1.5">
               <RepoHeaderStatus changes={changes} error={error} />
-              {isRepoRoot && (
+              {canWriteWorkspace && isRepoRoot && (
                 <Button variant="outline" size="sm" className="h-7 gap-1 px-2"
                   title={`对 ${displayName} 提交和推送`}
                   onClick={() => onOpenCommitDialog(root.path)}>

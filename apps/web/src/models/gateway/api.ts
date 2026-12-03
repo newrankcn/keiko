@@ -93,6 +93,22 @@ import type {
   MemoryDocumentSummary,
   MemoryMutationResult,
   WriteMemoryDocumentInput,
+  AuthModeResponse,
+  AuthPrincipalView,
+  BootstrapAdminInput,
+  ChangeMyPasswordInput,
+  ChangeMyPasswordResponse,
+  CreateRoleInput,
+  CreateUserInput,
+  LoginInput,
+  LoginResponse,
+  LogoutInput,
+  PermissionCatalogResponse,
+  ResetUserPasswordInput,
+  RoleView,
+  UpdateRoleInput,
+  UpdateUserInput,
+  UserView,
 } from '@keiko/protocol/gateway'
 import type { McpToolDescriptor } from '@keiko/protocol/domain'
 
@@ -220,12 +236,33 @@ export function clearGatewayToken(): boolean {
   return false
 }
 
-/** 仅将稳定鉴权错误识别为需要重新输入 Token，网络故障不清除凭据。 */
+/** 仅将稳定鉴权错误识别为需要重新输入 Token，网络故障与 403 权限不足不清除凭据。 */
 export function isGatewayAuthenticationError(error: unknown): boolean {
   return error instanceof GatewayConnectionError && (
     error.code === GATEWAY_ERROR_CODES.GATEWAY_AUTH_REQUIRED ||
     error.code === GATEWAY_ERROR_CODES.GATEWAY_AUTH_INVALID
   )
+}
+
+/** 识别 403 权限不足错误；页面应提示无权限并保持当前登录态，不退回登录页。 */
+export function isGatewayPermissionError(error: unknown): boolean {
+  return error instanceof GatewayConnectionError && (
+    error.code === GATEWAY_ERROR_CODES.PERMISSION_DENIED ||
+    (error.status === 403 && error.code !== 'FORBIDDEN_CORS')
+  )
+}
+
+/** 原位替换当前标签页的内存与 sessionStorage Token（用于修改本人密码后的无缝续签）。 */
+export function replaceSessionToken(nextToken: string): void {
+  const normalized = nextToken.trim()
+  if (!normalized) return
+  gatewayToken = normalized
+  try {
+    globalThis.sessionStorage?.setItem(tokenStorageKey, normalized)
+    globalThis.sessionStorage?.removeItem(logoutStorageKey)
+  } catch {
+    // 浏览器禁用会话存储时仅保留内存凭据。
+  }
 }
 
 /** fragment 不发送给服务器；读取后立即移除，刷新、路由跳转或退出连接均不重用授权码。 */
@@ -725,4 +762,91 @@ export function consumeRunEvents(
   options: { after?: number; signal?: AbortSignal; onEvent: (event: RunEvent) => void },
 ): Promise<void> {
   return gatewayClient.consumeRunEvents(runId, options)
+}
+
+/** 免鉴权探测当前实例是否已启用 RBAC 及登录模式。 */
+export async function getAuthMode(signal?: AbortSignal): Promise<AuthModeResponse> {
+  try {
+    return await gatewayClient.getAuthMode(signal)
+  } catch (error) {
+    if (error instanceof GatewayConnectionError && error.status === 404) {
+      return { rbacEnabled: false, initialized: false, allowGatewayTokenWebLogin: true }
+    }
+    throw error
+  }
+}
+
+/** 使用用户名及密码登录，绑定实例身份并持久化当前标签页会话 JWT。 */
+export async function loginWithPassword(input: LoginInput, signal?: AbortSignal): Promise<LoginResponse> {
+  const result = await gatewayClient.login(input, signal)
+  await connectGateway(result.token)
+  return result
+}
+
+/** 使用当前 Gateway Token 初始化首个管理员，并无缝切换为新管理员 JWT。 */
+export async function bootstrapAdminAccount(input: BootstrapAdminInput): Promise<LoginResponse> {
+  const result = await gatewayClient.bootstrapAdmin(input)
+  replaceSessionToken(result.token)
+  return result
+}
+
+/** 读取当前已认证主体的身份与最新权限快照。 */
+export function getCurrentUser(signal?: AbortSignal): Promise<AuthPrincipalView> {
+  return gatewayClient.getCurrentUser(signal)
+}
+
+/** 退出登录；revokeAll 为 true 时使当前用户所有设备旧 JWT 立即失效。 */
+export function logoutSession(input: LogoutInput = {}): Promise<void> {
+  return gatewayClient.logout(input)
+}
+
+/** 修改当前真实用户密码，并自动以新 JWT 刷新当前标签页会话。 */
+export async function changeMyPassword(input: ChangeMyPasswordInput): Promise<ChangeMyPasswordResponse> {
+  const result = await gatewayClient.changeMyPassword(input)
+  replaceSessionToken(result.token)
+  return result
+}
+
+export function getRbacPermissions(signal?: AbortSignal): Promise<PermissionCatalogResponse> {
+  return gatewayClient.getRbacPermissions(signal)
+}
+
+export function listRoles(signal?: AbortSignal): Promise<RoleView[]> {
+  return gatewayClient.listRoles(signal)
+}
+
+export function createRole(input: CreateRoleInput): Promise<RoleView> {
+  return gatewayClient.createRole(input)
+}
+
+export function updateRole(roleId: string, input: UpdateRoleInput, expectedRevision?: string): Promise<RoleView> {
+  return gatewayClient.updateRole(roleId, input, expectedRevision)
+}
+
+export function deleteRole(roleId: string, expectedRevision?: string): Promise<void> {
+  return gatewayClient.deleteRole(roleId, expectedRevision)
+}
+
+export function listUsers(signal?: AbortSignal): Promise<UserView[]> {
+  return gatewayClient.listUsers(signal)
+}
+
+export function createUser(input: CreateUserInput): Promise<UserView> {
+  return gatewayClient.createUser(input)
+}
+
+export function updateUser(userId: string, input: UpdateUserInput, expectedRevision?: string): Promise<UserView> {
+  return gatewayClient.updateUser(userId, input, expectedRevision)
+}
+
+export function resetUserPassword(userId: string, input: ResetUserPasswordInput): Promise<UserView> {
+  return gatewayClient.resetUserPassword(userId, input)
+}
+
+export function revokeUserSessions(userId: string): Promise<UserView> {
+  return gatewayClient.revokeUserSessions(userId)
+}
+
+export function deleteUser(userId: string, expectedRevision?: string): Promise<void> {
+  return gatewayClient.deleteUser(userId, expectedRevision)
 }

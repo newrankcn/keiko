@@ -33,8 +33,11 @@ export function registerBrowserAuthorizationRoutes(
   const authorizations = new Map<string, { origin: string; expiresAt: number }>()
   app.addHook('onClose', async () => { authorizations.clear() })
 
-  app.post('/v1/gateway/browser-authorizations', async (request, reply): Promise<GatewayBrowserAuthorization> => {
+  app.post('/v1/gateway/browser-authorizations', { config: { authenticatedOnly: true } }, async (request, reply): Promise<GatewayBrowserAuthorization> => {
     reply.header('Cache-Control', 'no-store')
+    if (request.authPrincipal && request.authPrincipal.kind !== 'gateway-token') {
+      throw Object.assign(new Error('浏览器自动连接授权码仅限本机桌面凭据创建。'), { code: 'PERMISSION_DENIED' })
+    }
     const status = getGatewayStatus()
     const origin = localRequestOrigin(request, status.port)
     if (request.headers.origin && request.headers.origin !== origin) {
@@ -54,7 +57,7 @@ export function registerBrowserAuthorizationRoutes(
 
   app.post<{ Body: RedeemGatewayBrowserAuthorizationInput }>(
     '/v1/gateway/browser-authorizations/redeem',
-    { bodyLimit: 1024 },
+    { bodyLimit: 1024, config: { publicAuth: true } },
     async (request, reply): Promise<GatewayBrowserCredential> => {
       reply.header('Cache-Control', 'no-store')
       const status = getGatewayStatus()

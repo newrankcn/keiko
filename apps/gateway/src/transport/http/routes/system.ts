@@ -31,12 +31,12 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
     return dependencies.systemSettings
   }
 
-  app.get('/v1/system/updates/status', async (_request, reply) => {
+  app.get('/v1/system/updates/status', { config: { requiredPermission: 'system:manage' } }, async (_request, reply) => {
     reply.header('Cache-Control', 'no-store')
     if (!dependencies.systemUpdates) return { supported: false, active: false, operation: null, reason: '当前服务不支持页面更新。' }
     return dependencies.systemUpdates.status()
   })
-  app.post('/v1/system/updates/apply', async (request, reply) => {
+  app.post('/v1/system/updates/apply', { config: { requiredPermission: 'system:manage' } }, async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     const input = request.body as ApplyKeikoUpdateInput
     if (!input || Array.isArray(input) || typeof input !== 'object' || ![3, 4].includes(Object.keys(input).length) ||
@@ -53,19 +53,19 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
     return reply.status(202).send(await dependencies.systemUpdates.apply(key, input))
   })
 
-  app.get('/v1/system/settings', async (_request, reply) => {
+  app.get('/v1/system/settings', { config: { requiredPermission: 'system:manage' } }, async (_request, reply) => {
     reply.header('Cache-Control', 'no-store')
     const current = settings().getSettings()
     setEntityTag(reply, current.revision)
     return current
   })
-  app.put('/v1/system/settings', async (request, reply) => {
+  app.put('/v1/system/settings', { config: { requiredPermission: 'system:manage' } }, async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     const updated = settings().updateSettings(request.body as UpdateSystemSettingsInput, parseIfMatch(request))
     setEntityTag(reply, updated.revision)
     return updated
   })
-  app.post('/v1/system/updates/check', async (request, reply) => {
+  app.post('/v1/system/updates/check', { config: { requiredPermission: 'system:manage' } }, async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     const service = settings()
     const controller = new AbortController()
@@ -81,7 +81,7 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
   })
 
   // Web 目录选择直接浏览宿主文件夹，无需服务器具备图形桌面。
-  app.get('/v1/system/directories', async (request: FastifyRequest, reply) => {
+  app.get('/v1/system/directories', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply) => {
     reply.header('Cache-Control', 'no-store')
     const query = request.query as { path?: unknown; agentId?: unknown; sessionId?: unknown; permissionMode?: unknown }
     if (
@@ -97,17 +97,20 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
       const agent = dependencies.agents?.get(agentId) ??
         (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
       if (!agent) throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
-      mode = await resolveDirectoryAccessMode(agent, dependencies.store, query)
+      mode = await resolveDirectoryAccessMode(agent, dependencies.store, query, {
+        principal: request.authPrincipal,
+        enforcePrincipal: true,
+      })
     }
     return listSystemDirectories(dependencies.workspaceService, typeof query.path === 'string' ? query.path : homedir(), mode)
   })
 
-  app.post('/v1/system/pick-directory', async (request: FastifyRequest) => {
+  app.post('/v1/system/pick-directory', { config: { requiredPermission: ['workspace:write', 'projects:write', 'agents:manage'] } }, async (request: FastifyRequest) => {
     const body = (request.body || {}) as { prompt?: string }
     return pickDirectoryNative(body.prompt)
   })
 
-  app.get('/v1/system/file-mentions', async (request: FastifyRequest, reply) => {
+  app.get('/v1/system/file-mentions', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply) => {
     const query = request.query as { agentId?: unknown; path?: unknown; query?: unknown; sessionId?: unknown; permissionMode?: unknown }
     if (
       typeof query.agentId !== 'string' || !query.agentId.trim() ||
@@ -120,14 +123,17 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
     const agent = dependencies.agents?.get(agentId) ??
       (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
     if (!agent) throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
-    const mode = await resolveDirectoryAccessMode(agent, dependencies.store, query)
+    const mode = await resolveDirectoryAccessMode(agent, dependencies.store, query, {
+      principal: request.authPrincipal,
+      enforcePrincipal: true,
+    })
     const directory = dependencies.workspaceService.resolveWorkingDirectory(query.path, mode)
     const excludedRoots = mode === 'full' ? [] : dependencies.workspaceService.getResourceAccessScope(directory).excludedRoots
     reply.header('Cache-Control', 'no-store')
     return listFileMentions(directory, typeof query.query === 'string' ? query.query : '', excludedRoots)
   })
 
-  app.get('/v1/system/file-preview', async (request: FastifyRequest, reply) => {
+  app.get('/v1/system/file-preview', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply) => {
     reply.header('Cache-Control', 'no-store')
     const query = request.query as { agentId?: unknown; directory?: unknown; path?: unknown; sessionId?: unknown; permissionMode?: unknown }
     if (
@@ -141,13 +147,16 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
     const agent = dependencies.agents?.get(agentId) ??
       (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
     if (!agent) throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
-    const mode = await resolveDirectoryAccessMode(agent, dependencies.store, query)
+    const mode = await resolveDirectoryAccessMode(agent, dependencies.store, query, {
+      principal: request.authPrincipal,
+      enforcePrincipal: true,
+    })
     const directory = dependencies.workspaceService.resolveWorkingDirectory(query.directory, mode)
     const excludedRoots = mode === 'full' ? [] : dependencies.workspaceService.getResourceAccessScope(directory).excludedRoots
     return readFilePreview(directory, query.path, excludedRoots)
   })
 
-  app.get('/v1/system/git-status', async (request: FastifyRequest, reply) => {
+  app.get('/v1/system/git-status', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply) => {
     const query = request.query as { agentId?: unknown; path?: unknown; sessionId?: unknown; permissionMode?: unknown }
     if (
       typeof query.agentId !== 'string' || !query.agentId.trim() ||
@@ -161,14 +170,17 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
     if (!agent) {
       throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
     }
-    const mode = await resolveDirectoryAccessMode(agent, dependencies.store, query)
+    const mode = await resolveDirectoryAccessMode(agent, dependencies.store, query, {
+      principal: request.authPrincipal,
+      enforcePrincipal: true,
+    })
     const directory = dependencies.workspaceService.resolveWorkingDirectory(query.path, mode)
     reply.header('Cache-Control', 'no-store')
     return readGitStatus(directory)
   })
 
   /** 批量查询多个目录的只读 Git 分支状态；受控并发执行，单目录不可访问时返回 unavailable。 */
-  app.post('/v1/system/git-status/batch', async (request: FastifyRequest, reply): Promise<GitStatusBatchResult> => {
+  app.post('/v1/system/git-status/batch', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply): Promise<GitStatusBatchResult> => {
     const raw = request.body
     const allowed = ['agentId', 'paths', 'sessionId', 'permissionMode']
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some((key) => !allowed.includes(key))) {
@@ -198,7 +210,10 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
     if (!agent) {
       throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
     }
-    const mode = await resolveDirectoryAccessMode(agent, dependencies.store, body)
+    const mode = await resolveDirectoryAccessMode(agent, dependencies.store, body, {
+      principal: request.authPrincipal,
+      enforcePrincipal: true,
+    })
     reply.header('Cache-Control', 'no-store')
 
     const items = new Array<GitStatusBatchItem>(uniquePaths.length)

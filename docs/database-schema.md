@@ -8,7 +8,7 @@ Extension v5 使用既有的 `extensions` 表和 Agent 库中的工具审计记�
 
 | 数据库 | 默认位置 | 业务表 | 显式索引 |
 | --- | --- | ---: | ---: |
-| 全局业务库 | `<dataRoot>/data/keiko.sqlite`，可由 `DB_PATH` 覆盖 | 4 | 6 |
+| 全局业务库 | `<dataRoot>/data/keiko.sqlite`，可由 `DB_PATH` 覆盖 | 7 | 9 |
 | Agent 事实库 | `<dataRoot>/agents/<agentId>/agent.sqlite`，每个 Agent 独立一份 | 10 | 32 |
 | 独立观测库 | `<dataRoot>/data/telemetry.sqlite` | 4 | 3 |
 
@@ -106,7 +106,53 @@ CREATE UNIQUE INDEX `vault_items_name_unique` ON `vault_items` (`name`);
 
 `item_id` 与 `name` 在实例内分别唯一，名称按 SQLite 默认比较规则区分大小写；创建和更新沿用应用层去除名称首尾空白的规则。重名创建或重命名返回 `VAULT_NAME_CONFLICT`，更新记录自身的名称保持不变时允许提交。
 
-Vault 建表迁移 `0001_naive_tattoo.sql` 只建立 `item_id` 唯一索引；`0002_short_mercury.sql` 追加 `name` 唯一索引，全局库应用当前迁移链后的 `user_version` 为 3。已应用原 `0001` 的数据库保留记录并增量升级，已发布 SQL 与快照不再改写；若存量名称重复，`0002` 在同一事务内失败回滚，需先处理重名记录后重试。本次仅生成并审查迁移源码，未操作实际数据库或运行建库验收。
+Vault 建表迁移 `0001_naive_tattoo.sql` 只建立 `item_id` 唯一索引；`0002_short_mercury.sql` 追加 `name` 唯一索引。
+
+#### `users` / `roles` / `user_roles`
+
+迁移 `0005_mysterious_nuke.sql` 在全局业务库新增内置 RBAC 的 3 张表（`user_version` 升至 6），不触碰既有业务表或 Agent 事实库：
+
+```sql
+CREATE TABLE `users` (
+	`id` text PRIMARY KEY NOT NULL,
+	`username` text NOT NULL,
+	`nickname` text NOT NULL,
+	`password_hash` text NOT NULL,
+	`status` text DEFAULT 'active' NOT NULL,
+	`token_version` integer DEFAULT 1 NOT NULL,
+	`last_login_at` text,
+	`created_at` text NOT NULL,
+	`updated_at` text NOT NULL,
+	`version` integer DEFAULT 1 NOT NULL
+);
+
+CREATE UNIQUE INDEX `idx_users_username_unique` ON `users` (`username`);
+
+CREATE TABLE `roles` (
+	`id` text PRIMARY KEY NOT NULL,
+	`name` text NOT NULL,
+	`description` text,
+	`permissions` text DEFAULT '[]' NOT NULL,
+	`created_at` text NOT NULL,
+	`updated_at` text NOT NULL,
+	`version` integer DEFAULT 1 NOT NULL
+);
+
+CREATE UNIQUE INDEX `idx_roles_name_unique` ON `roles` (`name`);
+
+CREATE TABLE `user_roles` (
+	`user_id` text NOT NULL,
+	`role_id` text NOT NULL,
+	`assigned_at` text NOT NULL,
+	PRIMARY KEY(`user_id`, `role_id`),
+	FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON UPDATE no action ON DELETE cascade,
+	FOREIGN KEY (`role_id`) REFERENCES `roles`(`id`) ON UPDATE no action ON DELETE restrict
+);
+
+CREATE INDEX `idx_user_roles_role_id` ON `user_roles` (`role_id`);
+```
+
+`users.id` 与 `users.username` 仅允许小写 ASCII 标识且应用层跨列查重；`users.token_version` 在改密、重置密码、禁用账号与强制下线时递增，用于使旧 HS256 JWT 立即失效；`roles` 表不设特殊标志列，应用层固定按 `id = 'admin'` 识别内置管理员全量角色并保护最后一位活跃管理员。
 
 ### 2.2 Agent 事实库
 

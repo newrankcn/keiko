@@ -94,6 +94,8 @@ interface PromptComposerProps {
   effectiveAccessMode?: AccessMode
   /** 权限与发消息能力独立，渠道会话也可以调整正在执行的权限。 */
   canSelectPermissionMode?: boolean
+  /** 当前账号是否允许将会话切换为免审批 Full 模式（chat:full_access）。 */
+  allowFullAccess?: boolean
   onSelectPermissionMode?: (permissionMode: AccessMode | null) => Promise<void>
   projects?: Project[]
   /** 当前会话或草稿归属的项目 */
@@ -178,6 +180,7 @@ export function PromptComposer({
   permissionMode,
   effectiveAccessMode,
   canSelectPermissionMode = !composerDisabled,
+  allowFullAccess = true,
   onSelectPermissionMode,
   projects = [],
   project,
@@ -563,10 +566,20 @@ export function PromptComposer({
                           : 'border-border bg-secondary/60 text-foreground/85 hover:border-border-strong hover:bg-secondary'
                       }`}
                     >
-                      <option value="inherit">跟随智能体（{permissionMode == null && effectiveAccessMode ? '本次' : ''}{
-                        (permissionMode == null ? accessMode : currentAgent?.accessMode) === 'full' ? '完全访问' : '自动访问'}）</option>
+                      <option
+                        value="inherit"
+                        disabled={!allowFullAccess && currentAgent?.accessMode === 'full'}
+                      >
+                        跟随智能体（{permissionMode == null && effectiveAccessMode ? '本次' : ''}{
+                          (permissionMode == null ? accessMode : currentAgent?.accessMode) === 'full'
+                            ? (allowFullAccess ? '完全访问' : '完全访问・无权限')
+                            : '自动访问'
+                        }）
+                      </option>
                       <option value="auto">自动访问</option>
-                      <option value="full">完全访问</option>
+                      <option value="full" disabled={!allowFullAccess}>
+                        {allowFullAccess ? '完全访问' : '完全访问（无权限）'}
+                      </option>
                     </select>
                     <ChevronDown className="h-3 w-3 absolute right-2 pointer-events-none opacity-60" />
                   </div>

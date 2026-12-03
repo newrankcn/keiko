@@ -9,22 +9,23 @@ import { parseIfMatch, parsePositiveVersion, setEntityTag } from '../concurrency
 
 /** 注册 MCP Server 与 Tool Catalog 管理端点。 */
 export function registerMcpRoutes(app: FastifyInstance, service: McpServerService): void {
-  app.get('/v1/mcp/servers', async () => ({ servers: await service.listServers() }))
+  const manage = { config: { requiredPermission: 'mcp:manage' as const } }
+  app.get('/v1/mcp/servers', { config: { authenticatedOnly: true } }, async () => ({ servers: await service.listServers() }))
 
-  app.post('/v1/mcp/servers', async (request, reply) => {
+  app.post('/v1/mcp/servers', manage, async (request, reply) => {
     const server = await service.createServer(requireBody<CreateMcpServerInput>(request.body))
     setEntityTag(reply, server.version)
     return reply.status(201).send({ server })
   })
 
-  app.get('/v1/mcp/servers/:serverId', async (request, reply) => {
+  app.get('/v1/mcp/servers/:serverId', { config: { authenticatedOnly: true } }, async (request, reply) => {
     const { serverId } = request.params as { serverId: string }
     const result = await service.getServer(serverId)
     setEntityTag(reply, result.server.version)
     return result
   })
 
-  app.post('/v1/mcp/servers/:serverId', async (request, reply) => {
+  app.post('/v1/mcp/servers/:serverId', manage, async (request, reply) => {
     const { serverId } = request.params as { serverId: string }
     const raw = requireBody<Record<string, unknown>>(request.body)
     if ('expectedVersion' in raw) throw invalidArguments('expectedVersion 请求体字段已移除，请通过 If-Match 请求头传递版本')
@@ -35,7 +36,7 @@ export function registerMcpRoutes(app: FastifyInstance, service: McpServerServic
     return { server }
   })
 
-  app.delete('/v1/mcp/servers/:serverId', async (request, reply) => {
+  app.delete('/v1/mcp/servers/:serverId', manage, async (request, reply) => {
     const { serverId } = request.params as { serverId: string }
     const query = request.query as Record<string, unknown>
     if (query.expectedVersion !== undefined) throw invalidArguments('expectedVersion 查询参数已移除，请通过 If-Match 请求头传递版本')
@@ -45,17 +46,17 @@ export function registerMcpRoutes(app: FastifyInstance, service: McpServerServic
     return reply.status(200).send(gatewaySuccess(null))
   })
 
-  app.post('/v1/mcp/servers/:serverId/test', async (request) => {
+  app.post('/v1/mcp/servers/:serverId/test', manage, async (request) => {
     const { serverId } = request.params as { serverId: string }
     return { connection: await service.testServer(serverId) }
   })
 
-  app.post('/v1/mcp/servers/:serverId/discover', async (request) => {
+  app.post('/v1/mcp/servers/:serverId/discover', manage, async (request) => {
     const { serverId } = request.params as { serverId: string }
     return service.discoverServer(serverId)
   })
 
-  app.get('/v1/mcp/servers/:serverId/tools', async (request) => {
+  app.get('/v1/mcp/servers/:serverId/tools', { config: { authenticatedOnly: true } }, async (request) => {
     const { serverId } = request.params as { serverId: string }
     return service.listTools(serverId)
   })

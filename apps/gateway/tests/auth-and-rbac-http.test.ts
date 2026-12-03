@@ -1,0 +1,698 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import Database from 'better-sqlite3'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { AccessMode, AgentCatalog, AgentConfig, Session, SessionStore, TaskRuntime } from '@keiko/protocol'
+import { GATEWAY_ERROR_CODES, isValidUserId, type ModelProviderView } from '@keiko/protocol/gateway'
+import type { WorkspaceService } from '@keiko/workspace'
+import { migrateStorage } from '../src/infrastructure/database/storage-initialization.js'
+import { AuthService } from '../src/infrastructure/rbac/auth-service.js'
+import { RbacStore } from '../src/infrastructure/rbac/rbac-store.js'
+import type { ModelProviderService } from '../src/infrastructure/model-provider-service.js'
+import type { SessionInputService } from '../src/infrastructure/session-input-service.js'
+import type { VaultService } from '../src/infrastructure/vault-service.js'
+import { buildServer } from '../src/transport/http/server.js'
+import { isWebUiRequest } from '../src/transport/http/web-ui.js'
+
+const GATEWAY_TOKEN = 'test-super-gateway-token-1234567890'
+
+function createFakeDeps(options: { allowGatewayTokenWebLogin?: boolean } = {}) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-rbac-http-')))
+  const db = new Database(path.join(dir, 'keiko.sqlite'))
+  migrateStorage(db, 'global')
+  const rbacStore = new RbacStore(db)
+  const authService = new AuthService({
+    store: rbacStore,
+    instanceId: 'inst-rbac-test',
+    gatewayToken: GATEWAY_TOKEN,
+    allowGatewayTokenWebLogin: options.allowGatewayTokenWebLogin,
+  })
+
+  const sessions = new Map<string, Session>()
+  const runs = new Map<string, { id: string; sessionId: string; status: string }>()
+  let runSeq = 0
+  const secretDir = path.join(dir, 'secret-data')
+  fs.mkdirSync(secretDir, { recursive: true })
+  fs.writeFileSync(path.join(secretDir, 'gateway-token'), GATEWAY_TOKEN, 'utf8')
+  const agentConfig: AgentConfig = {
+    id: 'main',
+    name: 'Main Agent',
+    modelId: 'openai/gpt-5',
+    workspace: dir,
+    accessMode: 'auto',
+    systemPrompt: '',
+    maxModelTurns: 0,
+    toolTimeoutMs: 30_000,
+    approvalTimeoutMs: 60_000,
+  }
+  const fullAgentConfig: AgentConfig = {
+    ...agentConfig,
+    id: 'full-agent',
+    name: 'Full Agent',
+    accessMode: 'full',
+  }
+  const agentMap = new Map<string, AgentConfig>([
+    [agentConfig.id, agentConfig],
+    [fullAgentConfig.id, fullAgentConfig],
+  ])
+  const agents = {
+    get: (id: string) => agentMap.get(id),
+    has: (id: string) => agentMap.has(id),
+    list: () => [...agentMap.values()],
+  } as unknown as AgentCatalog
+
+  const store = {
+    listSessions: async () => [...sessions.values()],
+    listSessionSummaries: async () => [],
+    getSession: async (id: string) => sessions.get(id) ?? null,
+    getSessionByKey: async () => null,
+    getSessionByCreationKey: async () => null,
+    getOrCreateSessionByKey: async (input: { session: Session }) => {
+      const saved = { ...input.session, revision: '1' }
+      sessions.set(saved.id, saved)
+      return { session: saved, created: true }
+    },
+    getActiveRunBySession: async () => null,
+    getRun: async (id: string) => runs.get(id) ?? null,
+    createSession: async (session: Session) => {
+      const saved = { ...session, revision: '1' }
+      sessions.set(saved.id, saved)
+      return saved
+    },
+    updateSession: async (id: string, patch: Partial<Session>) => {
+      const current = sessions.get(id)
+      if (!current) return null
+      const updated = { ...current, ...patch, revision: String(Number(current.revision ?? 1) + 1) }
+      sessions.set(id, updated)
+      return updated
+    },
+    deleteSession: async (id: string) => sessions.delete(id),
+    listProjects: async () => [],
+    getProject: async () => null,
+    createProject: async () => { throw new Error('unused') },
+    updateProject: async () => null,
+    deleteProject: async () => false,
+    assertSessionUsable: async () => undefined,
+  } as unknown as SessionStore
+
+  const providers: ModelProviderView[] = [
+    {
+      id: 'openai',
+      name: 'OpenAI',
+      api: 'openai-responses',
+      baseUrl: 'https://api.openai.com/v1',
+      enabled: true,
+      hasApiKey: true,
+      apiKey: 'sk-secret-value-should-be-redacted',
+      models: [],
+    },
+  ]
+
+  const modelProviderService = {
+    listProviders: () => providers,
+    getThinkingDefaults: () => ({ recognized: false, thinkingLevels: [], defaultThinkingLevel: 'off' }),
+  } as unknown as ModelProviderService
+
+  const workspaceService = {
+    resolveWorkingDirectory: (p: string, mode: AccessMode = 'auto') => {
+      const resolved = fs.existsSync(p) ? fs.realpathSync(p) : path.resolve(p)
+      if (mode !== 'full' && (resolved === secretDir || resolved.startsWith(`${secretDir}${path.sep}`))) {
+        throw Object.assign(new Error('Directory is excluded'), { code: 'PATH_ESCAPE' })
+      }
+      return resolved
+    },
+    getResourceAccessScope: () => ({ excludedRoots: [secretDir] }),
+  } as unknown as WorkspaceService
+
+  const vault = {
+    getView: () => ({
+      initialized: true,
+      unlocked: false,
+      items: [{
+        id: 'vault_1',
+        name: 'prod-secret',
+        description: '生产密钥',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      }],
+    }),
+    lock: () => ({ initialized: true, unlocked: false, items: [] }),
+  } as unknown as VaultService
+
+  const runtime = {
+    start: async (input: { sessionId: string }) => {
+      const id = `run_test_${++runSeq}`
+      const run = { id, sessionId: input.sessionId, status: 'pending' }
+      runs.set(id, run)
+      return run
+    },
+    resume: async (runId: string) => {
+      const existing = runs.get(runId)
+      return existing ? { ...existing, status: 'running' } : { id: runId, status: 'running' }
+    },
+  } as unknown as TaskRuntime
+
+  const inputs = {
+    snapshot: async (sessionId: string) => ({ sessionId, revision: 1, activeRunId: null, pausedReason: null, items: [] }),
+    submit: async () => 'input_test_1',
+    edit: async () => undefined,
+    cancel: async () => undefined,
+    steer: async () => undefined,
+    resumeQueue: async () => undefined,
+  } as unknown as SessionInputService
+
+  return {
+    dir,
+    secretDir,
+    db,
+    rbacStore,
+    authService,
+    serverDeps: {
+      store,
+      workspaceService,
+      runtime,
+      inputs,
+      agentConfig,
+      agents,
+      vault,
+      gatewayToken: GATEWAY_TOKEN,
+      requireAuth: true,
+      authService,
+      modelProviderService,
+    },
+  }
+}
+
+describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
+  const cleanups: Array<() => Promise<void> | void> = []
+
+  afterEach(async () => {
+    while (cleanups.length) await cleanups.pop()?.()
+  })
+
+  it('declares explicit auth/permission config on every registered /v1/* route', async () => {
+    const env = createFakeDeps()
+    const missingConfigRoutes: string[] = []
+    const app = await buildServer(env.serverDeps, (created) => {
+      created.addHook('onRoute', (route) => {
+        const routePath = route.routePath || route.url
+        if (!routePath.startsWith('/v1/')) return
+        const config = route.config as {
+          publicAuth?: boolean
+          publicExtensionAsset?: boolean
+          authenticatedOnly?: boolean
+          requiredPermission?: unknown
+        } | undefined
+        if (!config?.publicAuth && !config?.publicExtensionAsset && !config?.authenticatedOnly && !config?.requiredPermission) {
+          missingConfigRoutes.push(`${String(route.method)} ${routePath}`)
+        }
+      })
+    })
+    cleanups.push(async () => {
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+    })
+    await app.ready()
+    expect(missingConfigRoutes).toEqual([])
+  })
+
+  it('supports bootstrap, HS256 JWT login, immediate revocation, API key redaction, and full_access guard', async () => {
+    const env = createFakeDeps()
+    const app = await buildServer(env.serverDeps)
+    cleanups.push(async () => {
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+    })
+
+    // 1. 单机初始态
+    const modeBefore = await app.inject({ method: 'GET', url: '/v1/auth/mode' })
+    expect(modeBefore.statusCode).toBe(200)
+    expect(modeBefore.json().data).toEqual({
+      rbacEnabled: false,
+      initialized: false,
+      allowGatewayTokenWebLogin: true,
+    })
+
+    // 2. 使用 gateway-token 初始化首个 admin（系统自动生成 usr_ 用户 ID）
+    const bootRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/bootstrap',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}` },
+      payload: { username: 'admin', nickname: '主管理员', password: 'AdminPassword123' },
+    })
+    expect(bootRes.statusCode).toBe(201)
+    expect(isValidUserId(bootRes.json().data.principal.userId)).toBe(true)
+    const adminJwt = bootRes.json().data.token as string
+    expect(adminJwt.split('.')).toHaveLength(3)
+
+    // 3. 管理员创建自定义角色（含 chat:write，不含 chat:full_access 与 providers:manage）与普通成员
+    const roleRes = await app.inject({
+      method: 'POST',
+      url: '/v1/roles',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { name: '受限开发', description: '仅对话', permissions: ['chat:write'] },
+    })
+    expect(roleRes.statusCode).toBe(201)
+    const customRoleId = roleRes.json().data.role.id as string
+
+    const createUserRes = await app.inject({
+      method: 'POST',
+      url: '/v1/users',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: {
+        username: 'dev01',
+        nickname: '研发一号 🚀',
+        password: 'DevPassword123',
+        roleIds: [customRoleId],
+      },
+    })
+    expect(createUserRes.statusCode).toBe(201)
+    const devUserId = createUserRes.json().data.user.id as string
+    expect(isValidUserId(devUserId)).toBe(true)
+
+    // 4. 仅支持用户名登录（忽略大小写），传入 userId 必须被拒绝
+    const loginByUserId = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/login',
+      payload: { username: devUserId, password: 'DevPassword123' },
+    })
+    expect(loginByUserId.statusCode).toBe(401)
+
+    const loginByUsername = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/login',
+      payload: { username: 'dev01', password: 'DevPassword123' },
+    })
+    expect(loginByUsername.statusCode).toBe(200)
+    const devJwt = loginByUsername.json().data.token as string
+
+    const loginByUpperUsername = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/login',
+      payload: { username: 'DEV01', password: 'DevPassword123' },
+    })
+    expect(loginByUpperUsername.statusCode).toBe(200)
+
+    // 5. 普通成员读取模型供应商时，必须脱敏剥离明文 apiKey；管理员仍可见
+    const devProviders = await app.inject({
+      method: 'GET',
+      url: '/v1/model-providers',
+      headers: { authorization: `Bearer ${devJwt}` },
+    })
+    expect(devProviders.statusCode).toBe(200)
+    expect(devProviders.json().data.providers[0].hasApiKey).toBe(true)
+    expect(devProviders.json().data.providers[0].apiKey).toBeUndefined()
+
+    const adminProviders = await app.inject({
+      method: 'GET',
+      url: '/v1/model-providers',
+      headers: { authorization: `Bearer ${adminJwt}` },
+    })
+    expect(adminProviders.statusCode).toBe(200)
+    expect(adminProviders.json().data.providers[0].apiKey).toBe('sk-secret-value-should-be-redacted')
+
+    // 6. 普通成员无权访问 RBAC 管理接口（403 PERMISSION_DENIED）
+    const forbiddenRbac = await app.inject({
+      method: 'GET',
+      url: '/v1/users',
+      headers: { authorization: `Bearer ${devJwt}` },
+    })
+    expect(forbiddenRbac.statusCode).toBe(403)
+    expect(forbiddenRbac.json().code).toBe(52301)
+
+    // 7. 普通成员无 chat:full_access，创建 permissionMode='full' 会话被 403 拦截；创建 auto 会话成功
+    const fullSessionRes = await app.inject({
+      method: 'POST',
+      url: '/v1/sessions',
+      headers: { authorization: `Bearer ${devJwt}` },
+      payload: { agentId: 'main', permissionMode: 'full' },
+    })
+    expect(fullSessionRes.statusCode).toBe(403)
+
+    const autoSessionRes = await app.inject({
+      method: 'POST',
+      url: '/v1/sessions',
+      headers: { authorization: `Bearer ${devJwt}` },
+      payload: { agentId: 'main', permissionMode: 'auto' },
+    })
+    expect(autoSessionRes.statusCode).toBe(201)
+
+    // 8. 修改密码返回新 JWT，旧 JWT 立即失效
+    const changePwdRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/password',
+      headers: { authorization: `Bearer ${devJwt}` },
+      payload: { currentPassword: 'DevPassword123', newPassword: 'NewDevPassword456' },
+    })
+    expect(changePwdRes.statusCode).toBe(200)
+    const refreshedJwt = changePwdRes.json().data.token as string
+
+    const staleMe = await app.inject({
+      method: 'GET',
+      url: '/v1/auth/me',
+      headers: { authorization: `Bearer ${devJwt}` },
+    })
+    expect(staleMe.statusCode).toBe(401)
+
+    const freshMe = await app.inject({
+      method: 'GET',
+      url: '/v1/auth/me',
+      headers: { authorization: `Bearer ${refreshedJwt}` },
+    })
+    expect(freshMe.statusCode).toBe(200)
+    expect(freshMe.json().data.principal.userId).toBe(devUserId)
+
+    // 9. 管理员强制下线后，最新 JWT 也立即失效
+    const revokeRes = await app.inject({
+      method: 'POST',
+      url: `/v1/users/${devUserId}/revoke-sessions`,
+      headers: { authorization: `Bearer ${adminJwt}` },
+    })
+    expect(revokeRes.statusCode).toBe(200)
+
+    const revokedMe = await app.inject({
+      method: 'GET',
+      url: '/v1/auth/me',
+      headers: { authorization: `Bearer ${refreshedJwt}` },
+    })
+    expect(revokedMe.statusCode).toBe(401)
+  })
+
+  it('blocks web gateway-token access when allowGatewayTokenWebLogin is false while allowing loopback non-web CLI', async () => {
+    const env = createFakeDeps({ allowGatewayTokenWebLogin: false })
+    const app = await buildServer(env.serverDeps)
+    cleanups.push(async () => {
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+    })
+
+    // 初始化首个管理员（使用 CLI 客户端身份）
+    const bootRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/bootstrap',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}`, 'x-keiko-client': 'cli' },
+      payload: { username: 'admin', nickname: '管理员', password: 'AdminPassword123' },
+    })
+    expect(bootRes.statusCode).toBe(201)
+
+    // Web 客户端携带 gateway-token 被拒 401
+    const webAttempt = await app.inject({
+      method: 'GET',
+      url: '/v1/gateway/status',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}`, 'x-keiko-client': 'web' },
+    })
+    expect(webAttempt.statusCode).toBe(401)
+    expect(webAttempt.json().code).toBe(50102)
+
+    // 本机回环 CLI 客户端仍可用 gateway-token
+    const cliAttempt = await app.inject({
+      method: 'GET',
+      url: '/v1/gateway/status',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}`, 'x-keiko-client': 'cli' },
+    })
+    expect(cliAttempt.statusCode).toBe(200)
+    expect(GATEWAY_ERROR_CODES.PERMISSION_DENIED).toBe('PERMISSION_DENIED')
+  })
+
+  it('blocks P0-1 directory/file-preview full bypass, P1-1 Agent full inheritance bypass, and allows P1-3 vault status read', async () => {
+    const env = createFakeDeps()
+    const app = await buildServer(env.serverDeps)
+    cleanups.push(async () => {
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+    })
+
+    const bootRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/bootstrap',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}` },
+      payload: { username: 'admin', nickname: '管理员', password: 'AdminPassword123' },
+    })
+    expect(bootRes.statusCode).toBe(201)
+    const adminJwt = bootRes.json().data.token as string
+
+    // 创建零权限 viewer 和仅 chat:write + chat:approve 的 member
+    const createViewer = await app.inject({
+      method: 'POST',
+      url: '/v1/users',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { username: 'viewer01', nickname: '只读访客', password: 'ViewerPassword123', roleIds: ['viewer'] },
+    })
+    expect(createViewer.statusCode).toBe(201)
+
+    const createMember = await app.inject({
+      method: 'POST',
+      url: '/v1/users',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { username: 'member01', nickname: '普通成员', password: 'MemberPassword123', roleIds: ['member'] },
+    })
+    expect(createMember.statusCode).toBe(201)
+
+    const viewerJwt = (await app.inject({
+      method: 'POST',
+      url: '/v1/auth/login',
+      payload: { username: 'viewer01', password: 'ViewerPassword123' },
+    })).json().data.token as string
+
+    const memberJwt = (await app.inject({
+      method: 'POST',
+      url: '/v1/auth/login',
+      payload: { username: 'member01', password: 'MemberPassword123' },
+    })).json().data.token as string
+
+    // P0-1a: viewer 显式传 permissionMode=full 读取敏感目录被 403 拦截
+    const previewExplicitFull = await app.inject({
+      method: 'GET',
+      url: `/v1/system/file-preview?agentId=main&directory=${encodeURIComponent(env.secretDir)}&path=gateway-token&permissionMode=full`,
+      headers: { authorization: `Bearer ${viewerJwt}` },
+    })
+    expect(previewExplicitFull.statusCode).toBe(403)
+    expect(previewExplicitFull.json().code).toBe(52301)
+
+    const dirExplicitFull = await app.inject({
+      method: 'GET',
+      url: `/v1/system/directories?agentId=main&path=${encodeURIComponent(env.secretDir)}&permissionMode=full`,
+      headers: { authorization: `Bearer ${viewerJwt}` },
+    })
+    expect(dirExplicitFull.statusCode).toBe(403)
+
+    // P0-1b: viewer 试图借助 accessMode=full 的 Agent 省略 permissionMode 读取敏感目录时，自动降级为 auto 并命中排除目录 PATH_ESCAPE 拦截
+    const previewInheritedFull = await app.inject({
+      method: 'GET',
+      url: `/v1/system/file-preview?agentId=full-agent&directory=${encodeURIComponent(env.secretDir)}&path=gateway-token`,
+      headers: { authorization: `Bearer ${viewerJwt}` },
+    })
+    expect(previewInheritedFull.statusCode).toBe(400)
+    expect(previewInheritedFull.body).not.toContain(GATEWAY_TOKEN)
+
+    // P0-1c: 管理员（含 chat:full_access）显式 full 访问仍正常工作
+    const adminPreviewFull = await app.inject({
+      method: 'GET',
+      url: `/v1/system/file-preview?agentId=main&directory=${encodeURIComponent(env.secretDir)}&path=gateway-token&permissionMode=full`,
+      headers: { authorization: `Bearer ${adminJwt}` },
+    })
+    expect(adminPreviewFull.statusCode).toBe(200)
+
+    // P1-1a: member 无 chat:full_access，省略 permissionMode 或传 null 绑定 full-agent 均被 403 拦截
+    const inheritCreateOmitted = await app.inject({
+      method: 'POST',
+      url: '/v1/sessions',
+      headers: { authorization: `Bearer ${memberJwt}` },
+      payload: { agentId: 'full-agent' },
+    })
+    expect(inheritCreateOmitted.statusCode).toBe(403)
+    expect(inheritCreateOmitted.json().code).toBe(52301)
+
+    const inheritCreateNull = await app.inject({
+      method: 'POST',
+      url: '/v1/sessions',
+      headers: { authorization: `Bearer ${memberJwt}` },
+      payload: { agentId: 'full-agent', permissionMode: null },
+    })
+    expect(inheritCreateNull.statusCode).toBe(403)
+
+    // P1-1b: member 显式指定 permissionMode=auto 创建会话允许，但后续置 null 恢复继承 full-agent 被 403 拦截
+    const explicitAutoCreate = await app.inject({
+      method: 'POST',
+      url: '/v1/sessions',
+      headers: { authorization: `Bearer ${memberJwt}` },
+      payload: { agentId: 'full-agent', permissionMode: 'auto' },
+    })
+    expect(explicitAutoCreate.statusCode).toBe(201)
+    const memberSessionId = explicitAutoCreate.json().data.session.id as string
+
+    const revertToInherit = await app.inject({
+      method: 'POST',
+      url: `/v1/sessions/${memberSessionId}`,
+      headers: { authorization: `Bearer ${memberJwt}` },
+      payload: { permissionMode: null },
+    })
+    expect(revertToInherit.statusCode).toBe(403)
+
+    // P1-1c: 管理员创建的 full-agent 继承会话，无 chat:full_access 的 member 无法直接发起 Run、恢复 Run 或恢复输入队列
+    const adminFullSession = await app.inject({
+      method: 'POST',
+      url: '/v1/sessions',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { agentId: 'full-agent' },
+    })
+    expect(adminFullSession.statusCode).toBe(201)
+    const adminFullSessionId = adminFullSession.json().data.session.id as string
+
+    const memberRunOnFull = await app.inject({
+      method: 'POST',
+      url: `/v1/sessions/${adminFullSessionId}/runs`,
+      headers: { authorization: `Bearer ${memberJwt}`, 'idempotency-key': 'idem-full-run-1' },
+      payload: { input: 'hello' },
+    })
+    expect(memberRunOnFull.statusCode).toBe(403)
+    expect(memberRunOnFull.json().code).toBe(52301)
+
+    const adminRunOnFull = await app.inject({
+      method: 'POST',
+      url: `/v1/sessions/${adminFullSessionId}/runs`,
+      headers: { authorization: `Bearer ${adminJwt}`, 'idempotency-key': 'idem-full-run-admin-1' },
+      payload: { input: 'hello' },
+    })
+    expect(adminRunOnFull.statusCode).toBe(202)
+    const adminFullRunId = adminRunOnFull.json().data.run.id as string
+
+    const memberResumeRunOnFull = await app.inject({
+      method: 'POST',
+      url: `/v1/runs/${adminFullRunId}/resume`,
+      headers: { authorization: `Bearer ${memberJwt}` },
+    })
+    expect(memberResumeRunOnFull.statusCode).toBe(403)
+    expect(memberResumeRunOnFull.json().code).toBe(52301)
+
+    const adminResumeRunOnFull = await app.inject({
+      method: 'POST',
+      url: `/v1/runs/${adminFullRunId}/resume`,
+      headers: { authorization: `Bearer ${adminJwt}` },
+    })
+    expect(adminResumeRunOnFull.statusCode).toBe(200)
+
+    const memberResumeInputsOnFull = await app.inject({
+      method: 'POST',
+      url: `/v1/sessions/${adminFullSessionId}/inputs/resume`,
+      headers: { authorization: `Bearer ${memberJwt}` },
+    })
+    expect(memberResumeInputsOnFull.statusCode).toBe(403)
+    expect(memberResumeInputsOnFull.json().code).toBe(52301)
+
+    const adminResumeInputsOnFull = await app.inject({
+      method: 'POST',
+      url: `/v1/sessions/${adminFullSessionId}/inputs/resume`,
+      headers: { authorization: `Bearer ${adminJwt}` },
+    })
+    expect(adminResumeInputsOnFull.statusCode).toBe(200)
+
+    // P1-3: member 可读取保险库初始化/解锁状态（审批流必需），但不暴露 items 列表且写操作仍 403
+    const memberVaultView = await app.inject({
+      method: 'GET',
+      url: '/v1/vault',
+      headers: { authorization: `Bearer ${memberJwt}` },
+    })
+    expect(memberVaultView.statusCode).toBe(200)
+    expect(memberVaultView.json().data.vault).toEqual({
+      initialized: true,
+      unlocked: false,
+      items: [],
+    })
+
+    const memberVaultLock = await app.inject({
+      method: 'POST',
+      url: '/v1/vault/lock',
+      headers: { authorization: `Bearer ${memberJwt}` },
+    })
+    expect(memberVaultLock.statusCode).toBe(403)
+
+    const adminVaultView = await app.inject({
+      method: 'GET',
+      url: '/v1/vault',
+      headers: { authorization: `Bearer ${adminJwt}` },
+    })
+    expect(adminVaultView.statusCode).toBe(200)
+    expect(adminVaultView.json().data.vault.items).toHaveLength(1)
+  })
+
+  it('enforces P1-2 login rate limits across case variants, resists bucket flooding, and caps per-IP spraying', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-rbac-rate-'))
+    const db = new Database(path.join(dir, 'keiko.sqlite'))
+    migrateStorage(db, 'global')
+    const rbacStore = new RbacStore(db)
+    const authService = new AuthService({
+      store: rbacStore,
+      instanceId: 'inst-rate-test',
+      gatewayToken: GATEWAY_TOKEN,
+      rateLimit: {
+        windowMs: 15 * 60 * 1000,
+        maxAccountFailures: 3,
+        maxIpFailures: 6,
+        maxBuckets: 4,
+      },
+    })
+    cleanups.push(() => {
+      db.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    })
+
+    const booted = await authService.bootstrapAdmin(
+      { username: 'rootadmin', nickname: '管理员', password: 'AdminPassword123' },
+      'system:gateway',
+    )
+    const adminUserId = booted.principal.userId
+
+    // 1. 同一来源 IP 下，同一账号不同大小写交替失败 3 次即触发「IP+账号」锁定，但其他来源 IP 不受跨 IP 锁号影响
+    await expect(authService.login('rootadmin', 'wrong-1', '10.0.0.1')).rejects.toMatchObject({ code: GATEWAY_ERROR_CODES.AUTH_INVALID_CREDENTIALS })
+    await expect(authService.login('ROOTADMIN', 'wrong-2', '10.0.0.1')).rejects.toMatchObject({ code: GATEWAY_ERROR_CODES.AUTH_INVALID_CREDENTIALS })
+    await expect(authService.login('RootAdmin', 'wrong-3', '10.0.0.1')).rejects.toMatchObject({ code: GATEWAY_ERROR_CODES.AUTH_INVALID_CREDENTIALS })
+    await expect(authService.login('rootadmin', 'AdminPassword123', '10.0.0.1')).rejects.toMatchObject({ code: GATEWAY_ERROR_CODES.AUTH_RATE_LIMITED })
+    await expect(authService.login('rootadmin', 'AdminPassword123', '10.0.0.2')).resolves.toMatchObject({
+      principal: { userId: adminUserId },
+    })
+
+    // 2. 桶洪泛（远超 maxBuckets=4 的噪声账号失败）无法淘汰已锁定桶
+    for (let i = 0; i < 12; i += 1) {
+      await expect(authService.login(`ghost${i}`, 'bad', `10.1.0.${i + 1}`)).rejects.toMatchObject({
+        code: GATEWAY_ERROR_CODES.AUTH_INVALID_CREDENTIALS,
+      })
+    }
+    await expect(authService.login('rootadmin', 'AdminPassword123', '10.0.0.1')).rejects.toMatchObject({
+      code: GATEWAY_ERROR_CODES.AUTH_RATE_LIMITED,
+    })
+
+    // 3. 单 IP 密码喷洒聚合上限：同一 IP 对 6 个不同不存在账号各失败 1 次后，第 7 次直接触发 IP 限流
+    for (let i = 0; i < 6; i += 1) {
+      await expect(authService.login(`spray${i}`, 'bad', '10.0.0.99')).rejects.toMatchObject({
+        code: GATEWAY_ERROR_CODES.AUTH_INVALID_CREDENTIALS,
+      })
+    }
+    await expect(authService.login('rootadmin', 'AdminPassword123', '10.0.0.99')).rejects.toMatchObject({
+      code: GATEWAY_ERROR_CODES.AUTH_RATE_LIMITED,
+    })
+  })
+
+  it('exposes /setup as a public Web UI page route without requiring bearer auth', async () => {
+    expect(isWebUiRequest('GET', '/setup')).toBe(true)
+    expect(isWebUiRequest('HEAD', '/setup')).toBe(true)
+    expect(isWebUiRequest('POST', '/setup')).toBe(false)
+
+    const env = createFakeDeps()
+    const app = await buildServer(env.serverDeps)
+    cleanups.push(async () => {
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+    })
+
+    const response = await app.inject({ method: 'GET', url: '/setup' })
+    expect(response.statusCode).not.toBe(401)
+    expect(response.statusCode).not.toBe(404)
+  })
+})

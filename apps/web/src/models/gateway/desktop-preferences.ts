@@ -32,6 +32,8 @@ export interface DesktopPreferences {
   rail: Record<'projects' | 'sessions', RailListPreferences>
   /** 宽屏模式下左侧边栏的用户偏好宽度（px）。 */
   leftSidebarWidth?: number
+  /** 当前实例尚未启用内置用户时，是否已明确选择跳过初始化向导、暂以单机模式继续。 */
+  setupSkipped?: boolean
 }
 
 const DEFAULT_DESKTOP_PREFERENCES: DesktopPreferences = {
@@ -46,8 +48,8 @@ const DEFAULT_DESKTOP_PREFERENCES: DesktopPreferences = {
 /** 加载当前实例的本地偏好；尚未认证、存储不可用或内容损坏时返回空偏好。 */
 export function loadDesktopPreferences(
   storage: DesktopPreferenceStorage | undefined = resolveBrowserStorage(),
+  instanceId: string | undefined = getGatewayInstanceId(),
 ): DesktopPreferences {
-  const instanceId = getGatewayInstanceId()
   if (!storage || !instanceId) return createDefaultPreferences()
 
   const map = readPreferencesMap(storage)
@@ -77,6 +79,7 @@ export function loadDesktopPreferences(
       sessions: normalizeRailListPreferences(isRecord(parsed.rail) ? parsed.rail.sessions : undefined),
     },
     leftSidebarWidth: normalizeLeftSidebarWidth(parsed.leftSidebarWidth),
+    setupSkipped: parsed.setupSkipped === true ? true : undefined,
   }
 }
 
@@ -132,6 +135,22 @@ export function rememberLeftSidebarWidth(
   saveDesktopPreferences(preferences, storage)
 }
 
+/** 记录或清除当前实例「跳过管理员初始化、以单机模式继续」的本地偏好。 */
+export function rememberSetupSkipped(
+  skipped: boolean,
+  storage: DesktopPreferenceStorage | undefined = resolveBrowserStorage(),
+  instanceId: string | undefined = getGatewayInstanceId(),
+): void {
+  if (!storage || !instanceId) return
+  const preferences = loadDesktopPreferences(storage, instanceId)
+  if (skipped) {
+    preferences.setupSkipped = true
+  } else {
+    delete preferences.setupSkipped
+  }
+  saveDesktopPreferences(preferences, storage, instanceId)
+}
+
 /** 删除 Session 后清理侧栏偏好和失效的活跃选择。 */
 export function forgetSessionPreferences(
   sessionId: string,
@@ -161,8 +180,8 @@ function readPreferencesMap(storage: DesktopPreferenceStorage): Record<string, u
 function saveDesktopPreferences(
   preferences: DesktopPreferences,
   storage: DesktopPreferenceStorage,
+  instanceId: string | undefined = getGatewayInstanceId(),
 ): void {
-  const instanceId = getGatewayInstanceId()
   if (!instanceId) return
   try {
     const nextMap: Record<string, unknown> = {
