@@ -18,12 +18,14 @@ import {
 } from '../src/gateway/index.js'
 
 describe('Auth & permission protocol contracts', () => {
-  it('exposes 16 unique permission codes grouped into workbench and settings', () => {
+  it('exposes 17 unique permission codes grouped into workbench and settings', () => {
     expect(ADMIN_ROLE_ID).toBe('admin')
-    expect(PERMISSIONS).toHaveLength(16)
-    expect(new Set(ALL_PERMISSION_CODES).size).toBe(16)
+    expect(PERMISSIONS).toHaveLength(17)
+    expect(new Set(ALL_PERMISSION_CODES).size).toBe(17)
     expect(isPermissionCode('project:write')).toBe(true)
-    expect(isPermissionCode('workspace:write')).toBe(true)
+    expect(isPermissionCode('file_manager:read')).toBe(true)
+    expect(isPermissionCode('file_manager:write')).toBe(true)
+    expect(isPermissionCode('workspace:write')).toBe(false)
     expect(isPermissionCode('git:write')).toBe(true)
     expect(isPermissionCode('agent:manage')).toBe(true)
     expect(isPermissionCode('provider:manage')).toBe(true)
@@ -33,8 +35,9 @@ describe('Auth & permission protocol contracts', () => {
     expect(isPermissionCode('role:manage')).toBe(true)
     expect(isPermissionCode('rbac:manage')).toBe(false)
     expect(DEFAULT_MEMBER_PERMISSIONS).toContain('project:write')
-    expect(DEFAULT_MEMBER_PERMISSIONS).toContain('workspace:write')
     expect(DEFAULT_MEMBER_PERMISSIONS).toContain('git:write')
+    expect(DEFAULT_MEMBER_PERMISSIONS).not.toContain('file_manager:read')
+    expect(DEFAULT_MEMBER_PERMISSIONS).not.toContain('file_manager:write')
     const groupIds = new Set(PERMISSION_GROUPS.map((group) => group.id))
     for (const item of PERMISSIONS) {
       expect(groupIds.has(item.group)).toBe(true)
