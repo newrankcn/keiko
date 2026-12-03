@@ -100,7 +100,7 @@ export function MessageTimeline({ sessionId, pendingInput, isLoading, isLoadingH
           ref={viewport}
           aria-label="对话消息"
           preserveScrollOnPrepend
-          className="px-4 pt-6"
+          className="conversation-scroll-viewport px-4 pt-6"
         >
           <div className="mx-auto max-w-[780px] space-y-6">
             {loadingError && <div role="alert" className="flex items-center justify-between gap-3 rounded-2xl border border-destructive/30 bg-destructive-muted p-3.5 text-[12px] text-destructive">

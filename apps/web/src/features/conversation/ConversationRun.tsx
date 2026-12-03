@@ -137,7 +137,7 @@ const ConversationRunContent = memo(function ConversationRunContent({ view, onOp
   const openFile = useCallback((href: string) => onOpenFile(href, view.run), [onOpenFile, view.run])
   return <div data-conversation-segment={view.run.id} className="space-y-3">
     {items.map((item) => item.type === 'text'
-      ? <MarkdownContent referenceSource key={item.block.id} text={item.block.text} provisional={item.block.provisional} onOpenFile={openFile} />
+      ? <MarkdownContent referenceSource wideBlocks key={item.block.id} text={item.block.text} provisional={item.block.provisional} onOpenFile={openFile} />
       : item.type === 'user'
         ? <div key={item.id} className="ml-auto flex w-[85%] flex-col items-end">
             {view.messages.filter((message) => message.id === item.messageId).map((message) =>
@@ -150,7 +150,7 @@ const ConversationRunContent = memo(function ConversationRunContent({ view, onOp
         ? <ProcessGroup key={item.id} items={item.items} view={view} />
         : <div key={item.id} className="flex items-center gap-2 text-[12px] text-muted-foreground"><BookOpen className="h-3.5 w-3.5" />加载技能：{item.name}</div>)}
     {view.interruptedText && (view.run.status === 'failed' || view.run.status === 'cancelled') && <div className="space-y-1">
-      <MarkdownContent referenceSource text={view.interruptedText} onOpenFile={openFile} />
+      <MarkdownContent referenceSource wideBlocks text={view.interruptedText} onOpenFile={openFile} />
       {showInterruption && <p className="text-[11px] text-muted-foreground">回复中断，以上为已保存的部分内容。</p>}
     </div>}
   </div>

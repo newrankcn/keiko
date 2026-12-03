@@ -347,9 +347,16 @@
   background-color: var(--border-strong);
 }
 
+/* 主对话滚动视口作为容器查询基准，100cqi 精确反映扣除内边距和滚动条后的实际可用宽。 */
+.conversation-scroll-viewport {
+  container-type: inline-size;
+  container-name: conversation-viewport;
+}
+
 /* 对话 Markdown 的块级排版；代码与表格在自身区域横向滚动。 */
 .conversation-markdown p { margin: .5rem 0; }
 .conversation-markdown .markdown-code-block { max-width: 100%; margin: .75rem 0; border-radius: .75rem; background: var(--code-background); }
+.conversation-markdown .markdown-breakout > .markdown-code-block { margin: 0; }
 .conversation-markdown > :first-child { margin-top: 0; }
 .conversation-markdown > :last-child { margin-bottom: 0; }
 .conversation-markdown h1, .conversation-markdown h2, .conversation-markdown h3,
@@ -373,3 +380,39 @@
 .conversation-markdown th { background: var(--muted); font-weight: 600; }
 .conversation-markdown .katex-display { max-width: 100%; overflow-x: auto; overflow-y: hidden; padding-block: .25rem; }
 .conversation-markdown hr { margin: 1rem 0; border-top: 1px solid var(--border); }
+
+/*
+ * 宽屏主对话流下，顶层表格、代码块和 Mermaid 突破 780px 阅读列自适应扩展：
+ * - 扣除 3rem 安全余量覆盖助手回复 pl-7（1.75rem）偏移，避免撑出视口横向滚动条；
+ * - 表格与代码块按内容宽度按需扩展（fit-content），窄内容仍与正文（780px - 1.75rem）精确对齐；
+ * - 嵌套在列表、引用或表格内部时自动回退至父容器宽度，避免遮挡缩进标记。
+ */
+@container conversation-viewport (min-width: 820px) {
+  .conversation-markdown-wide .markdown-breakout {
+    --markdown-breakout-width: max(100%, min(calc(100cqi - 3rem), 1440px));
+    width: var(--markdown-breakout-width);
+    margin-inline-start: calc(50% - var(--markdown-breakout-width) / 2);
+  }
+
+  .conversation-markdown-wide .markdown-breakout-wide {
+    --markdown-breakout-width: max(100%, min(calc(100cqi - 3rem), 1200px));
+  }
+
+  .conversation-markdown-wide .markdown-breakout-fit > .markdown-breakout-inner {
+    width: fit-content;
+    min-width: min(100%, calc(780px - 1.75rem));
+    max-width: 100%;
+    margin-inline: auto;
+  }
+
+  .conversation-markdown-wide :is(blockquote, li, td, th) .markdown-breakout {
+    width: 100%;
+    margin-inline-start: 0;
+  }
+
+  .conversation-markdown-wide :is(blockquote, li, td, th) .markdown-breakout-fit > .markdown-breakout-inner {
+    width: 100%;
+    min-width: 0;
+    margin-inline: 0;
+  }
+}
