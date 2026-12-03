@@ -19,6 +19,9 @@ import {
   attachments,
   projects,
   vaultItems,
+  users,
+  roles,
+  userRoles,
   runEvents,
   runs,
   sessions,
@@ -81,6 +84,9 @@ export const extensions = sqliteTable('extensions', {
 export const globalDatabaseSchema = {
   projects,
   vaultItems,
+  users,
+  roles,
+  userRoles,
   jobs,
   extensions,
 }

@@ -561,3 +561,27 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 52203 | `TASK_GROUP_CURSOR_INVALID` | 409 | 任务列表已变化，请重新读取第一页 |
 
 任务组工具与查询接口见 [Run API](./runs.md#任务-todo-规划会话任务组) 与 [Session API](./sessions.md#会话任务组只读查询)。
+
+<a id="52300"></a>
+
+## RBAC 认证、用户与角色管理
+
+| code | 内部标识 | HTTP | 默认说明 |
+| --- | --- | --- | --- |
+| 52301 | `PERMISSION_DENIED` | 403 | 当前账号缺少执行此操作的权限 |
+| 52302 | `AUTH_INVALID_CREDENTIALS` | 401 | 账号或密码不正确 |
+| 52303 | `USER_DISABLED` | 403 | 当前账号已被禁用 |
+| 52304 | `AUTH_RATE_LIMITED` | 429 | 登录尝试过于频繁，请稍后再试 |
+| 52305 | `RBAC_ALREADY_INITIALIZED` | 409 | 用户管理已经初始化，无法重复初始化 |
+| 52306 | `RBAC_NOT_INITIALIZED` | 409 | 用户管理尚未初始化，请先创建首个管理员 |
+| 52307 | `USER_NOT_FOUND` | 404 | 用户不存在 |
+| 52308 | `USER_ID_CONFLICT` | 409 | 用户 ID 已存在或与其他用户标识冲突 |
+| 52309 | `USERNAME_CONFLICT` | 409 | 用户名已存在或与其他用户标识冲突 |
+| 52310 | `ROLE_NOT_FOUND` | 404 | 角色不存在 |
+| 52311 | `ROLE_NAME_CONFLICT` | 409 | 角色名称已存在 |
+| 52312 | `ROLE_ADMIN_PROTECTED` | 409 | 内置管理员角色受系统保护，不可删除或修改权限 |
+| 52313 | `ROLE_IN_USE` | 409 | 该角色仍有绑定用户，无法删除 |
+| 52314 | `LAST_ADMIN_PROTECTED` | 409 | 至少需要保留一名启用状态的管理员账号 |
+| 52315 | `PASSWORD_POLICY_VIOLATION` | 400 | 密码长度需在 8 到 128 个字符之间且不能包含控制字符 |
+
+完整接口契约与权限点目录见 [RBAC 认证与用户角色管理 API](./rbac.md)。

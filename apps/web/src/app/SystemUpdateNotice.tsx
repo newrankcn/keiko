@@ -8,7 +8,7 @@ import { Button } from '../ui/button.js'
 export function SystemUpdateNotice() {
   const state = useSystemUpdates()
   const location = useLocation()
-  if (location.pathname === '/connect' || location.pathname === '/settings/system') return null
+  if (location.pathname === '/connect' || location.pathname === '/setup' || location.pathname === '/settings/system') return null
   if (!state.status?.active && !shouldNotifyUpdate()) return null
   const topClass = location.pathname.startsWith('/settings') ? 'top-[104px]' : 'top-14'
   return (

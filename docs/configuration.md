@@ -321,6 +321,8 @@ Gateway 默认监听回环地址，仅信任本地浏览器和桌面客户端来
 | `gateway.bind` | `"loopback"` 或 `"0.0.0.0"`；未配置时沿用 CLI / HOST，最终默认回环 | `loopback` 绑定 `127.0.0.1`；`0.0.0.0` 监听全部 IPv4 网卡。 |
 | `gateway.basePath` | 字符串，默认 `"/"` | 整套 HTTP 服务的挂载路径，如 `/keiko`、`/tools/keiko`；非根路径末尾 `/` 自动移除。每段仅允许 ASCII 字母、数字及 `._~-`，不得有空段、`.` / `..` 段、百分号编码、反斜杠、空白、协议、查询参数或片段。 |
 | `gateway.controlUi.allowedOrigins` | 字符串数组，默认 `[]` | 额外信任的 HTTP(S) 浏览器来源，精确匹配协议、主机与端口，例如 `https://keiko.example.com`；允许末尾 `/`，默认端口归一化。不得带凭据、非根路径、查询参数或片段。 |
+| `gateway.auth.allowGatewayTokenWebLogin` | 布尔值，默认 `true` | 开启内置 RBAC 用户管理后，是否允许 Web 端折叠切换使用 `gateway-token` 登录。设为 `false` 时，Web 隐藏该入口且服务端拒绝 Web 或非回环地址使用 `gateway-token`，本机回环 CLI 与原生 Desktop 不受影响。修改后重启生效。 |
+| `gateway.auth.sessionTtlHours` | 整数，范围 1–720，默认 `168`（7 天） | 账号密码登录后签发的标准 HS256 JWT 有效期（小时）。修改后重启生效，对后续新签发 JWT 生效。 |
 
 显式配置的 `gateway.port` / `gateway.bind` 优先于旧服务定义中的 `--port` / `--host`、`PORT` / `HOST`；未配置的项继续沿用旧参数。`AppConfig.gateway` 可由嵌入式宿主显式覆盖文件中的整个 gateway 配置。配置按严格 JSON 读取，不支持注释、无引号字段或尾逗号。
 

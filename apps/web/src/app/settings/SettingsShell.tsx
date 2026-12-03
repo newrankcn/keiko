@@ -1,6 +1,7 @@
 import React, { lazy, Suspense, useState } from 'react'
-import type { AgentSummary } from '@keiko/protocol/gateway'
-import { Archive, ArrowLeft, Bot, Brain, KeyRound, Loader2, MessageSquare, Plug, Search, ServerCog, Settings2, Sparkles } from 'lucide-react'
+import type { AgentSummary, PermissionCode } from '@keiko/protocol/gateway'
+import { Archive, ArrowLeft, Bot, Brain, KeyRound, Loader2, MessageSquare, Plug, Puzzle, Search, ServerCog, Settings2, Shield, Sparkles, Users } from 'lucide-react'
+import { useAuth } from '../../features/auth/usePermission.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Input } from '../../ui/input.js'
 
@@ -22,38 +23,71 @@ const ExtensionSettingsView = lazy(() => import('./ExtensionSettingsView.js').th
 const VaultSettingsView = lazy(() => import('./VaultSettingsView.js').then((module) => ({ default: module.VaultSettingsView })))
 const BackupSettingsView = lazy(() => import('./BackupSettingsView.js').then((module) => ({ default: module.BackupSettingsView })))
 const SystemSettingsView = lazy(() => import('./SystemSettingsView.js').then((module) => ({ default: module.SystemSettingsView })))
+const UserSettingsView = lazy(() => import('./UserSettingsView.js').then((module) => ({ default: module.UserSettingsView })))
+const RoleSettingsView = lazy(() => import('./RoleSettingsView.js').then((module) => ({ default: module.RoleSettingsView })))
 
-export type SettingsTab = 'agents' | 'providers' | 'mcp' | 'channels' | 'memory' | 'skills' | 'extensions' | 'vault' | 'backup' | 'system'
+export type SettingsTab = 'agents' | 'providers' | 'mcp' | 'channels' | 'memory' | 'skills' | 'extensions' | 'vault' | 'backup' | 'system' | 'users' | 'roles'
 
-interface SettingsNavItem {
+export type SettingsNavGroupId = 'agent' | 'integrations' | 'access' | 'system'
+
+export interface SettingsNavItem {
   id: SettingsTab
   label: string
   icon: React.ComponentType<{ className?: string }>
+  requiredPermission: PermissionCode
 }
 
-export const SETTINGS_NAV_ITEMS: readonly [SettingsNavItem, ...SettingsNavItem[]] = [
-  { id: 'agents', label: '智能体管理', icon: Bot },
+export interface SettingsNavGroup {
+  id: SettingsNavGroupId
+  label: string
+  items: readonly [SettingsNavItem, ...SettingsNavItem[]]
+}
+
+/** 设置侧栏的分组导航目录；分组间以分隔线和小标题区分，空分组会在权限或搜索过滤后自动隐藏。 */
+export const SETTINGS_NAV_GROUPS: readonly [SettingsNavGroup, ...SettingsNavGroup[]] = [
   {
-    id: 'providers',
-    label: '提供商管理',
-    icon: ServerCog,
+    id: 'agent',
+    label: '智能体与能力',
+    items: [
+      { id: 'agents', label: '智能体管理', icon: Bot, requiredPermission: 'agents:manage' },
+      { id: 'providers', label: '提供商管理', icon: ServerCog, requiredPermission: 'providers:manage' },
+      { id: 'skills', label: '技能管理', icon: Sparkles, requiredPermission: 'agents:manage' },
+      { id: 'memory', label: 'Agent 记忆', icon: Brain, requiredPermission: 'memory:manage' },
+    ],
   },
   {
-    id: 'mcp',
-    label: 'MCP 服务',
-    icon: Plug,
+    id: 'integrations',
+    label: '连接与扩展',
+    items: [
+      { id: 'mcp', label: 'MCP 服务', icon: Plug, requiredPermission: 'mcp:manage' },
+      { id: 'channels', label: '渠道配置', icon: MessageSquare, requiredPermission: 'channels:manage' },
+      { id: 'extensions', label: '扩展中心', icon: Puzzle, requiredPermission: 'extensions:manage' },
+    ],
   },
-  { id: 'channels', label: '渠道配置', icon: MessageSquare },
-  { id: 'memory', label: 'Agent 记忆', icon: Brain },
-  { id: 'skills', label: '技能管理', icon: Sparkles },
-  { id: 'extensions', label: '扩展中心', icon: Plug },
-  { id: 'vault', label: '密码保险库', icon: KeyRound },
-  { id: 'backup', label: '数据备份', icon: Archive },
-  { id: 'system', label: '系统设置', icon: Settings2 },
+  {
+    id: 'access',
+    label: '安全与访问',
+    items: [
+      { id: 'users', label: '用户管理', icon: Users, requiredPermission: 'rbac:manage' },
+      { id: 'roles', label: '角色权限', icon: Shield, requiredPermission: 'rbac:manage' },
+      { id: 'vault', label: '密码保险库', icon: KeyRound, requiredPermission: 'vault:manage' },
+    ],
+  },
+  {
+    id: 'system',
+    label: '系统运维',
+    items: [
+      { id: 'system', label: '系统设置', icon: Settings2, requiredPermission: 'system:manage' },
+      { id: 'backup', label: '数据备份', icon: Archive, requiredPermission: 'system:manage' },
+    ],
+  },
 ]
 
+/** 展平后的全部设置导航项清单，供路由权限核对与默认页重定向复用。 */
+export const SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = SETTINGS_NAV_GROUPS.flatMap((group) => group.items)
+
 /** 设置页默认选中的选项卡，始终与左侧导航列表首项保持一致。 */
-export const DEFAULT_SETTINGS_TAB: SettingsTab = SETTINGS_NAV_ITEMS[0].id
+export const DEFAULT_SETTINGS_TAB: SettingsTab = SETTINGS_NAV_GROUPS[0].items[0].id
 
 export interface SettingsShellProps {
   activeTab: SettingsTab
@@ -93,10 +127,20 @@ export function SettingsShell({
   onAgentBindingsChanged,
 }: SettingsShellProps) {
   const [searchQuery, setSearchQuery] = useState('')
+  const { hasPermission } = useAuth()
+  const normalizedQuery = searchQuery.trim().toLowerCase()
 
-  const filteredNavItems = SETTINGS_NAV_ITEMS.filter((item) =>
-    item.label.toLowerCase().includes(searchQuery.trim().toLowerCase()),
-  )
+  const filteredNavGroups = SETTINGS_NAV_GROUPS
+    .map((group) => {
+      const groupMatched = normalizedQuery.length > 0 && group.label.toLowerCase().includes(normalizedQuery)
+      const items = group.items.filter(
+        (item) =>
+          hasPermission(item.requiredPermission) &&
+          (!normalizedQuery || groupMatched || item.label.toLowerCase().includes(normalizedQuery)),
+      )
+      return { ...group, items }
+    })
+    .filter((group) => group.items.length > 0)
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
@@ -129,33 +173,50 @@ export function SettingsShell({
           </div>
         </div>
 
-        {/* 菜单导航列表 */}
-        <nav className="min-h-0 flex-1 overflow-y-auto px-2.5 py-1 space-y-1">
-          {filteredNavItems.length === 0 ? (
+        {/* 分组菜单导航列表 */}
+        <nav aria-label="设置导航" className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-4 pt-1">
+          {filteredNavGroups.length === 0 ? (
             <div className="px-3 py-4 text-center text-[12px] text-muted-foreground">
               未找到相关设置项
             </div>
           ) : (
-            filteredNavItems.map((item) => {
-              const Icon = item.icon
-              const isActive = activeTab === item.id
-
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => onTabChange(item.id)}
-                  className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-medium transition-[transform,background-color,color,box-shadow] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.98] motion-reduce:active:scale-100 cursor-pointer ${
-                    isActive
-                      ? 'bg-card text-foreground font-semibold shadow-[var(--shadow-keiko-sm)] ring-1 ring-border/70 dark:bg-accent dark:ring-border'
-                      : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
-                  }`}
+            filteredNavGroups.map((group, groupIndex) => (
+              <section
+                key={group.id}
+                aria-labelledby={`settings-nav-group-${group.id}`}
+                className={groupIndex > 0 ? 'mt-3 border-t border-border/70 pt-3' : 'pt-1'}
+              >
+                <div
+                  id={`settings-nav-group-${group.id}`}
+                  className="px-3 pb-1.5 text-[11px] font-semibold tracking-wide text-muted-foreground/85"
                 >
-                  <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-foreground' : 'text-muted-foreground'}`} />
-                  <span className="truncate">{item.label}</span>
-                </button>
-              )
-            })
+                  {group.label}
+                </div>
+                <div className="space-y-0.5">
+                  {group.items.map((item) => {
+                    const Icon = item.icon
+                    const isActive = activeTab === item.id
+
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        aria-current={isActive ? 'page' : undefined}
+                        onClick={() => onTabChange(item.id)}
+                        className={`relative flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-medium transition-[transform,background-color,color,box-shadow] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.98] motion-reduce:active:scale-100 cursor-pointer ${
+                          isActive
+                            ? 'bg-card text-foreground font-semibold shadow-[var(--shadow-keiko-sm)] ring-1 ring-border/70 dark:bg-accent dark:ring-border'
+                            : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+                        }`}
+                      >
+                        <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-foreground' : 'text-muted-foreground'}`} />
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </section>
+            ))
           )}
         </nav>
       </aside>
@@ -205,6 +266,12 @@ export function SettingsShell({
           {activeTab === 'vault' && <VaultSettingsView onAuthenticationRequired={onAuthenticationRequired} />}
           {activeTab === 'backup' && <BackupSettingsView onAuthenticationRequired={onAuthenticationRequired} />}
           {activeTab === 'system' && <SystemSettingsView onAuthenticationRequired={onAuthenticationRequired} />}
+          {activeTab === 'users' && (
+            <UserSettingsView searchQuery={searchQuery} onAuthenticationRequired={onAuthenticationRequired} />
+          )}
+          {activeTab === 'roles' && (
+            <RoleSettingsView searchQuery={searchQuery} onAuthenticationRequired={onAuthenticationRequired} />
+          )}
         </Suspense>
       </main>
     </div>
