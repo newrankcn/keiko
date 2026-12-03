@@ -364,13 +364,13 @@ export const GATEWAY_HTTP_ERRORS = {
   TASK_GROUP_NOT_FOUND: { code: 52201, status: 404, message: '任务组不存在或不属于当前会话' },
   TASK_GROUP_CONFLICT: { code: 52202, status: 409, message: '任务组状态已变化或已结束，无法继续修改' },
   TASK_GROUP_CURSOR_INVALID: { code: 52203, status: 409, message: '任务列表已变化，请重新读取第一页' },
-  // 52300–52399：RBAC 认证、用户与角色管理
+  // 52300–52399：用户认证、角色与权限管理
   PERMISSION_DENIED: { code: 52301, status: 403, message: '当前账号缺少执行此操作的权限' },
   AUTH_INVALID_CREDENTIALS: { code: 52302, status: 401, message: '账号或密码不正确' },
   USER_DISABLED: { code: 52303, status: 403, message: '当前账号已被禁用' },
   AUTH_RATE_LIMITED: { code: 52304, status: 429, message: '登录尝试过于频繁，请稍后再试' },
-  RBAC_ALREADY_INITIALIZED: { code: 52305, status: 409, message: '用户管理已经初始化，无法重复初始化' },
-  RBAC_NOT_INITIALIZED: { code: 52306, status: 409, message: '用户管理尚未初始化，请先创建首个管理员' },
+  AUTH_ALREADY_INITIALIZED: { code: 52305, status: 409, message: '用户管理已经初始化，无法重复初始化' },
+  AUTH_NOT_INITIALIZED: { code: 52306, status: 409, message: '用户管理尚未初始化，请先创建首个管理员' },
   USER_NOT_FOUND: { code: 52307, status: 404, message: '用户不存在' },
   USER_ID_CONFLICT: { code: 52308, status: 409, message: '用户 ID 已存在或与其他用户标识冲突' },
   USERNAME_CONFLICT: { code: 52309, status: 409, message: '用户名已存在或与其他用户标识冲突' },

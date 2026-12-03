@@ -22,7 +22,8 @@ describe('authStore permission helpers', () => {
       permissions: [],
     })
     let state = authStore.getState()
-    expect(hasPrincipalPermission(state.principal, state.permissions, 'rbac:manage')).toBe(true)
+    expect(hasPrincipalPermission(state.principal, state.permissions, 'user:manage')).toBe(true)
+    expect(hasPrincipalPermission(state.principal, state.permissions, 'role:manage')).toBe(true)
     expect(hasPrincipalPermission(state.principal, state.permissions, 'chat:full_access')).toBe(true)
 
     authStore.getState().setPrincipal({
@@ -32,12 +33,12 @@ describe('authStore permission helpers', () => {
       nickname: '研发',
       isAdmin: false,
       roles: [{ id: 'member', name: '普通成员' }],
-      permissions: ['chat:write', 'projects:write'],
+      permissions: ['chat:write', 'project:write'],
     })
     state = authStore.getState()
     expect(hasPrincipalPermission(state.principal, state.permissions, 'chat:write')).toBe(true)
     expect(hasPrincipalPermission(state.principal, state.permissions, 'chat:full_access')).toBe(false)
-    expect(hasAnyPrincipalPermission(state.principal, state.permissions, ['rbac:manage', 'projects:write'])).toBe(true)
-    expect(hasAnyPrincipalPermission(state.principal, state.permissions, ['rbac:manage', 'system:manage'])).toBe(false)
+    expect(hasAnyPrincipalPermission(state.principal, state.permissions, ['role:manage', 'project:write'])).toBe(true)
+    expect(hasAnyPrincipalPermission(state.principal, state.permissions, ['user:manage', 'system:manage'])).toBe(false)
   })
 })

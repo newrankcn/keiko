@@ -196,7 +196,7 @@ function createDefaultGatewayStatus(deps: Pick<
       'sse',
       'approvals',
       ...(deps.vault ? ['secret-vault' as const] : []),
-      ...(deps.authService ? ['rbac' as const] : []),
+      ...(deps.authService ? ['user-auth' as const] : []),
       'recovery',
       'agents',
       ...(deps.agentConfiguration ? ['agent-management' as const] : []),
@@ -431,7 +431,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
         })),
     }))
     if (deps.agentConfiguration) registerAgentConfigurationRoutes(app, deps.agentConfiguration)
-    app.put('/v1/agents/:agentId/access-mode', { config: { requiredPermission: 'agents:manage' } }, async (request, reply) => {
+    app.put('/v1/agents/:agentId/access-mode', { config: { requiredPermission: 'agent:manage' } }, async (request, reply) => {
       const agentId = normalizeAgentId((request.params as { agentId: string }).agentId)
       const body = request.body as Partial<UpdateAgentAccessModeInput> | undefined
       if (

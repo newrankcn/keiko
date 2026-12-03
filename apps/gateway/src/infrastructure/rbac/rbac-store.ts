@@ -9,8 +9,8 @@ import {
   DEFAULT_VIEWER_ROLE_ID,
   GATEWAY_ERROR_CODES,
   isPermissionCode,
-  isValidRbacIdentifier,
-  isValidRbacNickname,
+  isValidRoleId,
+  isValidNickname,
   isValidUsername,
   type AuthPrincipalView,
   type CreateRoleInput,
@@ -177,7 +177,7 @@ export class RbacStore {
         `).run(
           DEFAULT_MEMBER_ROLE_ID,
           '普通成员',
-          '团队日常协作默认角色，支持对话执行、审批、项目与工作区文件编辑，不含系统高危管理权限。',
+          '团队日常协作默认角色，支持对话执行、审批、项目管理、工作区文件编辑与 Git 提交，不含系统高危管理权限。',
           JSON.stringify(DEFAULT_MEMBER_PERMISSIONS),
           now,
           now,
@@ -250,7 +250,7 @@ export class RbacStore {
     const permissions = normalizePermissions(input.permissions)
     let id: string
     if (input.id !== undefined) {
-      if (!isValidRbacIdentifier(input.id)) {
+      if (!isValidRoleId(input.id)) {
         throw rbacError('INVALID_ARGUMENTS', '角色 ID 仅允许小写字母、数字及 ._-，长度 2–64 个字符')
       }
       if (input.id === ADMIN_ROLE_ID) {
@@ -452,7 +452,7 @@ export class RbacStore {
 
     return this.db.transaction(() => {
       if (this.hasUsers()) {
-        throw rbacError(GATEWAY_ERROR_CODES.RBAC_ALREADY_INITIALIZED, '用户管理已经初始化，无法重复初始化')
+        throw rbacError(GATEWAY_ERROR_CODES.AUTH_ALREADY_INITIALIZED, '用户管理已经初始化，无法重复初始化')
       }
       this.ensureDefaultRoles()
       const userId = this.allocateUserId()
@@ -506,7 +506,7 @@ export class RbacStore {
     if (hasUsername && !isValidUsername(input.username)) {
       throw rbacError('INVALID_ARGUMENTS', '用户名仅允许小写字母和数字，长度 2–32 个字符，且不能使用保留名')
     }
-    if (hasNickname && !isValidRbacNickname(input.nickname)) {
+    if (hasNickname && !isValidNickname(input.nickname)) {
       throw rbacError('INVALID_ARGUMENTS', '昵称长度需在 1 到 32 个字符之间，且不能包含控制字符、尖括号或连续多空格')
     }
     const nextStatus = hasStatus ? normalizeUserStatus(input.status) : undefined
@@ -629,7 +629,7 @@ export class RbacStore {
     if (!isValidUsername(username)) {
       throw rbacError('INVALID_ARGUMENTS', '用户名仅允许小写字母和数字，长度 2–32 个字符，且不能使用保留名')
     }
-    if (!isValidRbacNickname(nickname)) {
+    if (!isValidNickname(nickname)) {
       throw rbacError('INVALID_ARGUMENTS', '昵称长度需在 1 到 32 个字符之间，且不能包含控制字符、尖括号或连续多空格')
     }
   }

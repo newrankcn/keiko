@@ -20,7 +20,7 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, deletio
     const principal = request.authPrincipal
     if (!principal) return
     const allowed = jobType === 'agent.delete'
-      ? principalHasPermission(principal, ['system:manage', 'agents:manage'])
+      ? principalHasPermission(principal, ['system:manage', 'agent:manage'])
       : principalHasPermission(principal, 'system:manage')
     if (!allowed) {
       throw Object.assign(new Error('当前账号缺少操作该后台任务的权限'), {
@@ -55,7 +55,7 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, deletio
     reply.header('Cache-Control', 'no-store')
     return { job: jobs.summary(requireJob(request)) }
   })
-  app.post<{ Params: { jobId: string } }>('/v1/jobs/:jobId/retry', { config: { requiredPermission: ['system:manage', 'agents:manage'] } }, async (request, reply) => {
+  app.post<{ Params: { jobId: string } }>('/v1/jobs/:jobId/retry', { config: { requiredPermission: ['system:manage', 'agent:manage'] } }, async (request, reply) => {
     if (request.body !== undefined) throw Object.assign(new Error('重试不接受新的参数'), { code: 'INVALID_ARGUMENTS' })
     const job = requireJob(request)
     assertCanMutateJob(request, job.type)
@@ -64,7 +64,7 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, deletio
     if (job.type === 'agent.delete') await deletion.requireSuccess(summary)
     return { job: summary }
   })
-  app.post<{ Params: { jobId: string } }>('/v1/jobs/:jobId/cancel', { config: { requiredPermission: ['system:manage', 'agents:manage'] } }, async (request, reply) => {
+  app.post<{ Params: { jobId: string } }>('/v1/jobs/:jobId/cancel', { config: { requiredPermission: ['system:manage', 'agent:manage'] } }, async (request, reply) => {
     if (request.body !== undefined) throw Object.assign(new Error('取消不接受新的参数'), { code: 'INVALID_ARGUMENTS' })
     const job = requireJob(request)
     assertCanMutateJob(request, job.type)

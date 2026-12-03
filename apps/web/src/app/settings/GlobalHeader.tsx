@@ -16,15 +16,16 @@ import {
 } from '../../ui/dropdown-menu.js'
 
 const SETTINGS_ACCESS_PERMISSIONS: readonly PermissionCode[] = [
-  'agents:manage',
-  'providers:manage',
+  'agent:manage',
+  'provider:manage',
   'mcp:manage',
-  'channels:manage',
+  'channel:manage',
   'memory:manage',
-  'extensions:manage',
+  'extension:manage',
   'vault:manage',
   'system:manage',
-  'rbac:manage',
+  'user:manage',
+  'role:manage',
 ]
 
 interface GlobalHeaderProps {

@@ -1,4 +1,4 @@
-# RBAC 认证、用户与角色管理 API
+# 认证、用户与角色权限管理 API
 
 面向团队共享部署的内置用户认证（标准 HS256 JWT）与自定义角色权限管理接口。所有业务接口统一沿用 `Authorization: Bearer <token>` 请求头与 `{ code, data, msg }` 响应包络。
 
@@ -6,7 +6,7 @@
 
 | 方法与路径 | 访问级别 | 说明 |
 | --- | --- | --- |
-| `GET /v1/auth/mode` | 公开免鉴权 | 返回 `{ rbacEnabled, initialized, allowGatewayTokenWebLogin }` |
+| `GET /v1/auth/mode` | 公开免鉴权 | 返回 `{ initialized, allowGatewayTokenWebLogin }` |
 | `POST /v1/auth/login` | 公开免鉴权 | 使用 `{ username, password }`（仅支持用户名，服务端忽略大小写匹配）登录，返回 `{ token, expiresAt, principal }` |
 | `POST /v1/auth/bootstrap` | 仅 `gateway-token` | 仅在尚未创建任何用户时初始化首个 `admin` 账号（`{ username, nickname, password }`，用户 ID 由系统自动生成 `usr_<12位小写字母数字>`）并返回新管理员 JWT |
 | `GET /v1/auth/me` | 已认证用户 | 返回当前主体身份、角色列表与实时有效权限点集合 `{ principal }` |
@@ -26,27 +26,27 @@
 
 ## 2. 用户、角色与权限目录接口（`/v1/users`、`/v1/roles`、`/v1/permissions`）
 
-以下全部接口均需具备 **`rbac:manage`** 权限（内置 `admin` 角色自动拥有全部权限）；用户与角色的更新/删除支持 `If-Match` 乐观锁校验。
+用户管理接口要求 **`user:manage`** 权限，角色与权限目录接口要求 **`role:manage`** 权限（其中 `GET /v1/roles` 同时允许具备 `user:manage` 的主体调用，用于用户分配角色；内置 `admin` 角色自动拥有全部权限）；用户与角色的更新/删除支持 `If-Match` 乐观锁校验。
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /v1/permissions` | 返回 2 大分组与 14 项原子权限点定义目录 |
-| `GET /v1/roles` | 列出全部角色及绑定人数（`admin` 置顶） |
-| `GET /v1/roles/:roleId` | 查询单个角色详情并设置 `ETag` |
-| `POST /v1/roles` | 创建自定义角色（`{ id?, name, description?, permissions }`） |
-| `PUT /v1/roles/:roleId` | 更新角色名称、说明或权限（`admin` 禁止修改权限集） |
-| `DELETE /v1/roles/:roleId` | 删除未被任何用户绑定的自定义角色（`admin` 不可删除） |
-| `GET /v1/users` | 列出全部内置用户及角色摘要 |
-| `GET /v1/users/:userId` | 查询单个用户详情并设置 `ETag` |
-| `POST /v1/users` | 创建用户（`{ username, nickname, password, roleIds, status? }`）；用户 ID 由系统自动生成（`usr_` + 12 位小写字母数字）；`username` 仅允许 2–32 位小写字母或数字且全局唯一（禁用保留字 `system`）；`nickname` 为 1–32 字符（按字素簇计，支持 Emoji，禁止控制字符、`<` `>` 及连续多空格） |
-| `PATCH /v1/users/:userId` | 更新 `username`、`nickname`、`status` 或 `roleIds`（保护最后一位活跃 `admin`；禁用账号同步递增 `token_version`） |
-| `POST /v1/users/:userId/reset-password` | 重置用户密码并立即作废其全部旧 JWT |
-| `POST /v1/users/:userId/revoke-sessions` | 递增 `token_version` 强制下线该用户全部设备 |
-| `DELETE /v1/users/:userId` | 删除用户（保护最后一位活跃 `admin`） |
+| `GET /v1/permissions` | 返回 2 大分组与 16 项原子权限点定义目录（需 `role:manage`） |
+| `GET /v1/roles` | 列出全部角色及绑定人数，`admin` 置顶（需 `role:manage` 或 `user:manage`） |
+| `GET /v1/roles/:roleId` | 查询单个角色详情并设置 `ETag`（需 `role:manage`） |
+| `POST /v1/roles` | 创建自定义角色（`{ id?, name, description?, permissions }`，需 `role:manage`） |
+| `PUT /v1/roles/:roleId` | 更新角色名称、说明或权限，`admin` 禁止修改权限集（需 `role:manage`） |
+| `DELETE /v1/roles/:roleId` | 删除未被任何用户绑定的自定义角色，`admin` 不可删除（需 `role:manage`） |
+| `GET /v1/users` | 列出全部内置用户及角色摘要（需 `user:manage`） |
+| `GET /v1/users/:userId` | 查询单个用户详情并设置 `ETag`（需 `user:manage`） |
+| `POST /v1/users` | 创建用户（`{ username, nickname, password, roleIds, status? }`，需 `user:manage`）；用户 ID 由系统自动生成（`usr_` + 12 位小写字母数字）；`username` 仅允许 2–32 位小写字母或数字且全局唯一（禁用保留字 `system`）；`nickname` 为 1–32 字符（按字素簇计，支持 Emoji，禁止控制字符、`<` `>` 及连续多空格） |
+| `PATCH /v1/users/:userId` | 更新 `username`、`nickname`、`status` 或 `roleIds`（需 `user:manage`；保护最后一位活跃 `admin`；禁用账号同步递增 `token_version`） |
+| `POST /v1/users/:userId/reset-password` | 重置用户密码并立即作废其全部旧 JWT（需 `user:manage`） |
+| `POST /v1/users/:userId/revoke-sessions` | 递增 `token_version` 强制下线该用户全部设备（需 `user:manage`） |
+| `DELETE /v1/users/:userId` | 删除用户，保护最后一位活跃 `admin`（需 `user:manage`） |
 
-## 3. 原子权限点目录（14 项）
+## 3. 原子权限点目录（16 项）
 
-所有已认证用户默认具备工作台基础只读浏览能力（查看会话、对话、项目、工作树、文件浏览、Git 差异、智能体、技能与脱敏模型列表）；以下 14 项权限控制写操作与后台管理边界：
+所有已认证用户默认具备工作台基础只读浏览能力（查看会话、对话、项目、工作树、文件浏览、Git 差异、智能体、技能与脱敏模型列表）；以下 16 项权限控制写操作与后台管理边界：
 
-- **工作台操作（5 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`projects:write`、`workspace:write`
-- **设置与系统管理（9 项）**：`agents:manage`、`providers:manage`（含查看明文 `apiKey`）、`mcp:manage`、`channels:manage`、`memory:manage`、`extensions:manage`（高危）、`vault:manage`（高危）、`system:manage`（高危）、`rbac:manage`（高危）
+- **工作台操作（6 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`project:write`、`workspace:write`、`git:write`
+- **设置与系统管理（10 项）**：`agent:manage`、`provider:manage`（含查看明文 `apiKey`）、`mcp:manage`、`channel:manage`、`memory:manage`、`extension:manage`（高危）、`vault:manage`（高危）、`system:manage`（高危）、`user:manage`（高危）、`role:manage`（高危）
