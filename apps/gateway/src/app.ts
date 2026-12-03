@@ -49,6 +49,7 @@ import {
   createSessionStoragePathResolver,
   prepareAgentWorkingDirectory,
   expandTilde,
+  resolveHomeDirectory,
   initializeStorageDirectories,
   StorageInstanceLock,
   SettingsManager,
@@ -1128,6 +1129,7 @@ export class KeikoApp {
       state: this.gatewayState,
       startedAt: this.startedAt,
       dataRoot: this.paths.dataRoot,
+      homeDirectory: resolveHomeDirectory(),
       executable: process.argv[1] ?? process.execPath,
       capabilities: [
         'runs',

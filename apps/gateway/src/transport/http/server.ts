@@ -94,6 +94,7 @@ import type { ChannelManager } from '../../channels/channel-manager.js'
 import type { ChannelConfigurationService } from '../../infrastructure/channel-configuration-service.js'
 import { registerChannelRoutes } from './routes/channels.js'
 import { readKeikoVersion } from '../../infrastructure/keiko-version.js'
+import { resolveHomeDirectory } from '../../infrastructure/storage-path.js'
 import type { SystemSettingsService } from '../../infrastructure/system-settings-service.js'
 import type { WebUpdateService } from '../../infrastructure/web-update-service.js'
 import type { BackupService } from '../../infrastructure/backup/backup-service.js'
@@ -190,6 +191,7 @@ function createDefaultGatewayStatus(deps: Pick<
     state: 'ready',
     startedAt: new Date(0).toISOString(),
     dataRoot: '',
+    homeDirectory: resolveHomeDirectory(),
     executable: process.argv[1] ?? process.execPath,
     capabilities: [
       'runs',
@@ -409,7 +411,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     }
     if (requireAuth && deps.gatewayToken) registerBrowserAuthorizationRoutes(app, getGatewayStatus, deps.gatewayToken)
     registerSystemRoutes(app, deps)
-    registerFileManagerRoutes(app, { workspaceService: deps.workspaceService })
+    registerFileManagerRoutes(app)
     if (deps.gitCommits) {
       registerGitRoutes(app, {
         gitCommits: deps.gitCommits, workspaceService: deps.workspaceService, agentConfig: deps.agentConfig,
