@@ -50,15 +50,15 @@ jobs:
       build_desktop: ${{ steps.meta.outputs.build_desktop }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
@@ -121,7 +121,7 @@ jobs:
         run: pnpm build
 
       - name: Upload core build snapshot
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: keiko-core-${{ steps.meta.outputs.version }}
           include-hidden-files: true
@@ -139,15 +139,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
@@ -156,13 +156,13 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Download core build snapshot
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: keiko-core-${{ needs.build-core.outputs.version }}
           path: .keiko-release
 
       - name: Cache Node.js and ripgrep archives
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/keiko/node-archives
@@ -186,7 +186,7 @@ jobs:
         run: rm -f release/install.sh release/install.ps1
 
       - name: Upload Linux release outputs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: keiko-release-linux-${{ needs.build-core.outputs.version }}
           path: release
@@ -200,15 +200,15 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
@@ -217,13 +217,13 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Download core build snapshot
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: keiko-core-${{ needs.build-core.outputs.version }}
           path: .keiko-release
 
       - name: Cache Node.js and ripgrep archives
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/Library/Caches/keiko/node-archives
@@ -257,7 +257,7 @@ jobs:
         run: rm -f release/install.sh release/install.ps1
 
       - name: Upload macOS release outputs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: keiko-release-macos-${{ needs.build-core.outputs.version }}
           path: release
@@ -274,22 +274,22 @@ jobs:
         shell: pwsh
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
 
       - name: Setup .NET 10 SDK (for desktop host)
         if: needs.build-core.outputs.build_desktop == 'true'
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
@@ -335,13 +335,13 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Download core build snapshot
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: keiko-core-${{ needs.build-core.outputs.version }}
           path: .keiko-release
 
       - name: Cache Node.js and ripgrep archives
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/AppData/Local/keiko/cache/node-archives
@@ -376,7 +376,7 @@ jobs:
         run: Remove-Item -Force -ErrorAction SilentlyContinue release/install.sh, release/install.ps1
 
       - name: Upload Windows release outputs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: keiko-release-windows-${{ needs.build-core.outputs.version }}
           path: release
@@ -401,15 +401,15 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
@@ -418,7 +418,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Download platform release outputs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: keiko-release-*-${{ needs.build-core.outputs.version }}
           path: release/
@@ -509,7 +509,9 @@ jobs:
         if: steps.oss_meta.outputs.enabled == 'true'
         run: |
           OSSUTIL_VERSION="2.4.1"
-          curl -fsSL "https://gosspublic.alicdn.com/ossutil/v2/${OSSUTIL_VERSION}/ossutil-${OSSUTIL_VERSION}-linux-amd64.zip" -o /tmp/ossutil.zip
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 \
+            "https://gosspublic.alicdn.com/ossutil/v2/${OSSUTIL_VERSION}/ossutil-${OSSUTIL_VERSION}-linux-amd64.zip" \
+            -o /tmp/ossutil.zip
           unzip -q /tmp/ossutil.zip -d /tmp/ossutil-extract
           chmod 755 "/tmp/ossutil-extract/ossutil-${OSSUTIL_VERSION}-linux-amd64/ossutil"
           sudo mv "/tmp/ossutil-extract/ossutil-${OSSUTIL_VERSION}-linux-amd64/ossutil" /usr/local/bin/ossutil
@@ -526,13 +528,17 @@ jobs:
           OSS_ENDPOINT_OVERRIDE: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
         run: |
           export OSS_ENDPOINT="${OSS_ENDPOINT_OVERRIDE:-oss-${OSS_REGION}.aliyuncs.com}"
+          echo "Using OSS endpoint: ${OSS_ENDPOINT}"
           mkdir -p .keiko-release/existing-oss-channels
           for target in linux-x64 linux-arm64 darwin-arm64 darwin-x64 win32-x64 win32-arm64; do
             mkdir -p ".keiko-release/existing-oss-channels/${target}/channels"
             ossutil cp -r -f \
               "oss://${OSS_BUCKET}/keiko/releases/${target}/channels/" \
               ".keiko-release/existing-oss-channels/${target}/channels/" \
-              --include '*.json' || true
+              --include '*.json' \
+              --connect-timeout 30 \
+              --read-timeout 60 \
+              --retry-times 10 || true
           done
 
       - name: Stage Aliyun OSS release assets
@@ -552,15 +558,62 @@ jobs:
           OSS_ENDPOINT_OVERRIDE: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
         run: |
           export OSS_ENDPOINT="${OSS_ENDPOINT_OVERRIDE:-oss-${OSS_REGION}.aliyuncs.com}"
+          echo "Uploading to OSS endpoint: ${OSS_ENDPOINT}"
+
+          # 跨国公网链路下降低分片阈值与分片大小、适度提高并发并放宽读写超时，
+          # 配合独立 checkpoint 目录与外层重试实现断点续传；若 Bucket 已开启传输加速，
+          # 可将 ALIYUN_OSS_ENDPOINT 设为 oss-accelerate.aliyuncs.com 或 oss-accelerate-overseas.aliyuncs.com。
+          oss_cp_with_retry() {
+            local src="$1"
+            local dst="$2"
+            local checkpoint_dir="$3"
+            local cache_control="$4"
+            local max_attempts=3
+            local attempt=1
+            mkdir -p "$checkpoint_dir"
+            while (( attempt <= max_attempts )); do
+              local extra_args=()
+              if (( attempt > 1 )); then
+                # 重试轮次跳过已上传完成的较新对象，仅续传失败或未完成文件。
+                extra_args+=(--update)
+              fi
+              if ossutil cp -r -f \
+                "$src" \
+                "$dst" \
+                --acl public-read \
+                --cache-control "$cache_control" \
+                --bigfile-threshold 10485760 \
+                --part-size 4194304 \
+                --jobs 4 \
+                --parallel 6 \
+                --connect-timeout 30 \
+                --read-timeout 120 \
+                --retry-times 15 \
+                --checkpoint-dir "$checkpoint_dir" \
+                "${extra_args[@]}"; then
+                return 0
+              fi
+              if (( attempt == max_attempts )); then
+                echo "::error::ossutil upload failed after ${max_attempts} attempts for ${src}"
+                return 1
+              fi
+              local delay=$(( attempt * 5 ))
+              echo "::warning::ossutil upload attempt ${attempt}/${max_attempts} failed for ${src}; retrying in ${delay}s with checkpoint resume..."
+              sleep "$delay"
+              attempt=$(( attempt + 1 ))
+            done
+          }
+
           # 1. 先上传不可变版本产物、manifest.json 与 SHA256SUMS，确认全部成功后再推进渠道指针；对象显式设为公共读。
-          ossutil cp -r -f \
+          oss_cp_with_retry \
             .keiko-release/oss-release/immutable/ \
             "oss://${OSS_BUCKET}/keiko/releases/" \
-            --acl public-read \
-            --cache-control "public, max-age=31536000, immutable"
+            .keiko-release/oss-checkpoint/immutable \
+            "public, max-age=31536000, immutable"
+
           # 2. 最后上传各平台渠道指针与国内镜像版安装脚本，设置公共读与 no-cache 确保客户端及时发现新版本。
-          ossutil cp -r -f \
+          oss_cp_with_retry \
             .keiko-release/oss-release/channels/ \
             "oss://${OSS_BUCKET}/keiko/releases/" \
-            --acl public-read \
-            --cache-control "no-cache"
+            .keiko-release/oss-checkpoint/channels \
+            "no-cache"
