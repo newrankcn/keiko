@@ -3,7 +3,7 @@ import {
   ADMIN_ROLE_ID,
   ALL_PERMISSION_CODES,
   GATEWAY_ERROR_CODES,
-  isValidRbacPassword,
+  isValidPassword,
   type AuthModeResponse,
   type AuthPrincipalView,
   type BootstrapAdminInput,
@@ -212,7 +212,6 @@ export class AuthService {
   getAuthMode(): AuthModeResponse {
     const initialized = this.options.store.hasUsers()
     return {
-      rbacEnabled: initialized,
       initialized,
       allowGatewayTokenWebLogin: this.allowGatewayTokenWebLogin,
     }
@@ -225,8 +224,8 @@ export class AuthService {
 
     // 1. 优先核对实例 gateway-token（单机兼容、本机回环 CLI/Desktop 及允许时的 Web 应急入口）
     if (this.options.gatewayToken && safeTokenEqual(trimmed, this.options.gatewayToken)) {
-      const rbacEnabled = this.options.store.hasUsers()
-      if (rbacEnabled && !this.allowGatewayTokenWebLogin) {
+      const initialized = this.options.store.hasUsers()
+      if (initialized && !this.allowGatewayTokenWebLogin) {
         const isWebClient = context.clientId === 'web'
         if (isWebClient || !isLoopbackAddress(context.remoteAddress)) {
           return null
@@ -252,7 +251,7 @@ export class AuthService {
 
   /** 首次使用 gateway-token 初始化首个管理员并签发 JWT；用户 ID 由系统自动生成。 */
   async bootstrapAdmin(input: BootstrapAdminInput, actorId: string): Promise<LoginResponse> {
-    if (!isValidRbacPassword(input.password)) {
+    if (!isValidPassword(input.password)) {
       throw authError(GATEWAY_ERROR_CODES.PASSWORD_POLICY_VIOLATION, '密码长度需在 8 到 128 个字符之间且不能包含控制字符')
     }
     const passwordHash = await hashPassword(input.password)
@@ -339,7 +338,7 @@ export class AuthService {
     if (typeof currentPassword !== 'string' || !currentPassword) {
       throw authError('INVALID_ARGUMENTS', '请提供当前密码')
     }
-    if (!isValidRbacPassword(newPassword)) {
+    if (!isValidPassword(newPassword)) {
       throw authError(GATEWAY_ERROR_CODES.PASSWORD_POLICY_VIOLATION, '新密码长度需在 8 到 128 个字符之间且不能包含控制字符')
     }
     const record = this.options.store.getAuthRecordById(principal.userId)
@@ -399,7 +398,7 @@ export class AuthService {
   }
 
   async createUser(input: CreateUserInput, actorId: string): Promise<UserView> {
-    if (!isValidRbacPassword(input.password)) {
+    if (!isValidPassword(input.password)) {
       throw authError(GATEWAY_ERROR_CODES.PASSWORD_POLICY_VIOLATION, '密码长度需在 8 到 128 个字符之间且不能包含控制字符')
     }
     const passwordHash = await hashPassword(input.password)
@@ -423,7 +422,7 @@ export class AuthService {
   }
 
   async resetUserPassword(userId: string, newPassword: unknown, actorId: string): Promise<UserView> {
-    if (!isValidRbacPassword(newPassword)) {
+    if (!isValidPassword(newPassword)) {
       throw authError(GATEWAY_ERROR_CODES.PASSWORD_POLICY_VIOLATION, '新密码长度需在 8 到 128 个字符之间且不能包含控制字符')
     }
     const passwordHash = await hashPassword(newPassword)

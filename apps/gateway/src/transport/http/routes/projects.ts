@@ -49,7 +49,7 @@ export function registerProjectRoutes(
     return { project }
   })
 
-  app.post('/v1/projects', { config: { requiredPermission: 'projects:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/v1/projects', { config: { requiredPermission: 'project:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const input = parseCreateProjectInput(request.body)
     const agentId = input.agentId ? normalizeAgentId(input.agentId) : undefined
     assertAgentExists(agentId)
@@ -66,7 +66,7 @@ export function registerProjectRoutes(
     return reply.status(201).send({ project: created })
   })
 
-  app.post('/v1/projects/:projectId', { config: { requiredPermission: 'projects:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/v1/projects/:projectId', { config: { requiredPermission: 'project:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { projectId } = request.params as { projectId: string }
     const expectedRevision = parseIfMatch(request)
     const input = parseProjectUpdate(request.body)
@@ -80,7 +80,7 @@ export function registerProjectRoutes(
     return { project }
   })
 
-  app.delete('/v1/projects/:projectId', { config: { requiredPermission: 'projects:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
+  app.delete('/v1/projects/:projectId', { config: { requiredPermission: 'project:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { projectId } = request.params as { projectId: string }
     const expectedRevision = parseIfMatch(request)
     if (!await store.deleteProject(projectId, expectedRevision)) throw notFound(projectId)

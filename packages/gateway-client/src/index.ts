@@ -1537,7 +1537,7 @@ export class KeikoGatewayClient {
     } finally { await reader.cancel().catch(() => undefined); reader.releaseLock() }
   }
 
-  /** 免鉴权探测当前实例的 RBAC 认证模式与登录入口配置。 */
+  /** 免鉴权探测当前实例的认证模式与登录入口配置。 */
   getAuthMode(signal?: AbortSignal): Promise<AuthModeResponse> {
     return this.request<AuthModeResponse>('/v1/auth/mode', { auth: false, signal })
   }
@@ -1583,7 +1583,7 @@ export class KeikoGatewayClient {
   }
 
   /** 读取全量权限点与分组目录。 */
-  getRbacPermissions(signal?: AbortSignal): Promise<PermissionCatalogResponse> {
+  getPermissions(signal?: AbortSignal): Promise<PermissionCatalogResponse> {
     return this.request<PermissionCatalogResponse>('/v1/permissions', { signal })
   }
 

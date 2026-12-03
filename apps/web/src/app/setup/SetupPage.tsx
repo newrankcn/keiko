@@ -4,7 +4,7 @@ import { CheckCircle2, Eye, EyeOff, KeyRound, Loader2, ShieldCheck, UserPlus } f
 import { GatewayConnectionError } from '@keiko/gateway-client'
 import {
   GATEWAY_ERROR_CODES,
-  isValidRbacNickname,
+  isValidNickname,
   isValidUsername,
 } from '@keiko/protocol/gateway'
 import { authStore } from '../../models/auth/auth-store.js'
@@ -85,7 +85,7 @@ export function SetupPage({
       setError('用户名仅允许小写字母和数字，长度 2–32 个字符，且不能使用保留名。')
       return
     }
-    if (!isValidRbacNickname(trimmedNickname)) {
+    if (!isValidNickname(trimmedNickname)) {
       setError('昵称长度需在 1–32 个字符之间（支持 Emoji），不能包含控制字符、尖括号或连续多空格。')
       return
     }
@@ -115,7 +115,6 @@ export function SetupPage({
       const currentMode = authStore.getState().authMode
       authStore.getState().setPrincipal(result.principal)
       authStore.getState().setAuthMode({
-        rbacEnabled: true,
         initialized: true,
         allowGatewayTokenWebLogin: currentMode?.allowGatewayTokenWebLogin ?? true,
       })
@@ -130,12 +129,11 @@ export function SetupPage({
     } catch (cause) {
       if (
         cause instanceof GatewayConnectionError &&
-        cause.code === GATEWAY_ERROR_CODES.RBAC_ALREADY_INITIALIZED
+        cause.code === GATEWAY_ERROR_CODES.AUTH_ALREADY_INITIALIZED
       ) {
         const latestMode = await getAuthMode().catch(() => null)
         authStore.getState().setAuthMode(
           latestMode ?? {
-            rbacEnabled: true,
             initialized: true,
             allowGatewayTokenWebLogin: authStore.getState().authMode?.allowGatewayTokenWebLogin ?? true,
           },

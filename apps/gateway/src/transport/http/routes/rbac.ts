@@ -1,8 +1,8 @@
 import type { FastifyInstance } from 'fastify'
 import {
   gatewaySuccess,
-  RBAC_PERMISSION_GROUPS,
-  RBAC_PERMISSIONS,
+  PERMISSION_GROUPS,
+  PERMISSIONS,
   type CreateRoleInput,
   type CreateUserInput,
   type PermissionCatalogResponse,
@@ -29,28 +29,34 @@ function requireJsonObject<T>(value: unknown, allowedKeys: readonly string[]): T
   return value as T
 }
 
-/** 注册用户管理、自定义角色管理与权限点目录路由；统一受 rbac:manage 权限保护。 */
+/**
+ * 注册用户管理、自定义角色管理与权限点目录路由：
+ * - 角色与权限目录受 `role:manage` 保护（其中 `GET /v1/roles` 同时放行 `user:manage` 以支持用户分配角色）；
+ * - 用户生命周期管理受 `user:manage` 保护。
+ */
 export function registerRbacRoutes(app: FastifyInstance, authService: AuthService): void {
-  const manageConfig = { config: { requiredPermission: 'rbac:manage' as const } }
+  const roleManageConfig = { config: { requiredPermission: 'role:manage' as const } }
+  const roleListConfig = { config: { requiredPermission: ['role:manage', 'user:manage'] as const } }
+  const userManageConfig = { config: { requiredPermission: 'user:manage' as const } }
 
-  app.get('/v1/permissions', manageConfig, async (): Promise<PermissionCatalogResponse> => ({
-    groups: RBAC_PERMISSION_GROUPS,
-    permissions: RBAC_PERMISSIONS,
+  app.get('/v1/permissions', roleManageConfig, async (): Promise<PermissionCatalogResponse> => ({
+    groups: PERMISSION_GROUPS,
+    permissions: PERMISSIONS,
   }))
 
   // ---- 角色管理 ----
 
-  app.get('/v1/roles', manageConfig, async () => ({
+  app.get('/v1/roles', roleListConfig, async () => ({
     roles: authService.listRoles(),
   }))
 
-  app.get<{ Params: { roleId: string } }>('/v1/roles/:roleId', manageConfig, async (request, reply) => {
+  app.get<{ Params: { roleId: string } }>('/v1/roles/:roleId', roleManageConfig, async (request, reply) => {
     const role = authService.getRole(request.params.roleId)
     setEntityTag(reply, role.revision)
     return { role }
   })
 
-  app.post<{ Body: CreateRoleInput }>('/v1/roles', manageConfig, async (request, reply) => {
+  app.post<{ Body: CreateRoleInput }>('/v1/roles', roleManageConfig, async (request, reply) => {
     const body = requireJsonObject<Partial<CreateRoleInput>>(request.body, ['id', 'name', 'description', 'permissions'])
     const role = authService.createRole(
       {
@@ -65,7 +71,7 @@ export function registerRbacRoutes(app: FastifyInstance, authService: AuthServic
     return reply.status(201).send({ role })
   })
 
-  app.put<{ Params: { roleId: string }; Body: UpdateRoleInput }>('/v1/roles/:roleId', manageConfig, async (request, reply) => {
+  app.put<{ Params: { roleId: string }; Body: UpdateRoleInput }>('/v1/roles/:roleId', roleManageConfig, async (request, reply) => {
     const body = requireJsonObject<Partial<UpdateRoleInput>>(request.body, ['name', 'description', 'permissions'])
     const role = authService.updateRole(
       request.params.roleId,
@@ -77,24 +83,24 @@ export function registerRbacRoutes(app: FastifyInstance, authService: AuthServic
     return { role }
   })
 
-  app.delete<{ Params: { roleId: string } }>('/v1/roles/:roleId', manageConfig, async (request, reply) => {
+  app.delete<{ Params: { roleId: string } }>('/v1/roles/:roleId', roleManageConfig, async (request, reply) => {
     authService.deleteRole(request.params.roleId, parseIfMatch(request), request.authPrincipal!.userId)
     return reply.status(200).send(gatewaySuccess(null))
   })
 
   // ---- 用户管理 ----
 
-  app.get('/v1/users', manageConfig, async () => ({
+  app.get('/v1/users', userManageConfig, async () => ({
     users: authService.listUsers(),
   }))
 
-  app.get<{ Params: { userId: string } }>('/v1/users/:userId', manageConfig, async (request, reply) => {
+  app.get<{ Params: { userId: string } }>('/v1/users/:userId', userManageConfig, async (request, reply) => {
     const user = authService.getUser(request.params.userId)
     setEntityTag(reply, user.revision)
     return { user }
   })
 
-  app.post<{ Body: CreateUserInput }>('/v1/users', manageConfig, async (request, reply) => {
+  app.post<{ Body: CreateUserInput }>('/v1/users', userManageConfig, async (request, reply) => {
     const body = requireJsonObject<Partial<CreateUserInput>>(request.body, [
       'username',
       'nickname',
@@ -116,7 +122,7 @@ export function registerRbacRoutes(app: FastifyInstance, authService: AuthServic
     return reply.status(201).send({ user })
   })
 
-  app.patch<{ Params: { userId: string }; Body: UpdateUserInput }>('/v1/users/:userId', manageConfig, async (request, reply) => {
+  app.patch<{ Params: { userId: string }; Body: UpdateUserInput }>('/v1/users/:userId', userManageConfig, async (request, reply) => {
     const body = requireJsonObject<Partial<UpdateUserInput>>(request.body, ['username', 'nickname', 'status', 'roleIds'])
     const user = authService.updateUser(
       request.params.userId,
@@ -130,7 +136,7 @@ export function registerRbacRoutes(app: FastifyInstance, authService: AuthServic
 
   app.post<{ Params: { userId: string }; Body: ResetUserPasswordInput }>(
     '/v1/users/:userId/reset-password',
-    manageConfig,
+    userManageConfig,
     async (request, reply) => {
       const body = requireJsonObject<Partial<ResetUserPasswordInput>>(request.body, ['newPassword'])
       const user = await authService.resetUserPassword(
@@ -145,7 +151,7 @@ export function registerRbacRoutes(app: FastifyInstance, authService: AuthServic
 
   app.post<{ Params: { userId: string } }>(
     '/v1/users/:userId/revoke-sessions',
-    manageConfig,
+    userManageConfig,
     async (request, reply) => {
       const user = authService.revokeUserSessions(request.params.userId, request.authPrincipal!.userId)
       setEntityTag(reply, user.revision)
@@ -153,7 +159,7 @@ export function registerRbacRoutes(app: FastifyInstance, authService: AuthServic
     },
   )
 
-  app.delete<{ Params: { userId: string } }>('/v1/users/:userId', manageConfig, async (request, reply) => {
+  app.delete<{ Params: { userId: string } }>('/v1/users/:userId', userManageConfig, async (request, reply) => {
     authService.deleteUser(request.params.userId, parseIfMatch(request), request.authPrincipal!.userId)
     return reply.status(200).send(gatewaySuccess(null))
   })

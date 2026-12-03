@@ -764,13 +764,13 @@ export function consumeRunEvents(
   return gatewayClient.consumeRunEvents(runId, options)
 }
 
-/** 免鉴权探测当前实例是否已启用 RBAC 及登录模式。 */
+/** 免鉴权探测当前实例是否已初始化内置用户及登录模式。 */
 export async function getAuthMode(signal?: AbortSignal): Promise<AuthModeResponse> {
   try {
     return await gatewayClient.getAuthMode(signal)
   } catch (error) {
     if (error instanceof GatewayConnectionError && error.status === 404) {
-      return { rbacEnabled: false, initialized: false, allowGatewayTokenWebLogin: true }
+      return { initialized: false, allowGatewayTokenWebLogin: true }
     }
     throw error
   }
@@ -807,8 +807,8 @@ export async function changeMyPassword(input: ChangeMyPasswordInput): Promise<Ch
   return result
 }
 
-export function getRbacPermissions(signal?: AbortSignal): Promise<PermissionCatalogResponse> {
-  return gatewayClient.getRbacPermissions(signal)
+export function getPermissions(signal?: AbortSignal): Promise<PermissionCatalogResponse> {
+  return gatewayClient.getPermissions(signal)
 }
 
 export function listRoles(signal?: AbortSignal): Promise<RoleView[]> {

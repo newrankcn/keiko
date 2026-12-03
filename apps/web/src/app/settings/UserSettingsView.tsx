@@ -3,7 +3,7 @@ import { KeyRound, Loader2, LogOut, Plus, RefreshCw, ShieldCheck, Trash2, UserCh
 import { toast } from 'sonner'
 import {
   ADMIN_ROLE_ID,
-  isValidRbacNickname,
+  isValidNickname,
   isValidUsername,
   type RoleView,
   type UserView,
@@ -149,7 +149,7 @@ export function UserSettingsView({
       setBootError('用户名仅允许小写字母和数字，长度 2–32 个字符，且不能使用保留名。')
       return
     }
-    if (!isValidRbacNickname(nickname)) {
+    if (!isValidNickname(nickname)) {
       setBootError('昵称长度需在 1–32 个字符之间（支持 Emoji），不能包含控制字符、尖括号或连续多空格。')
       return
     }
@@ -167,7 +167,6 @@ export function UserSettingsView({
       const result = await bootstrapAdminAccount({ username, nickname, password: bootPassword })
       authStore.getState().setPrincipal(result.principal)
       authStore.getState().setAuthMode({
-        rbacEnabled: true,
         initialized: true,
         allowGatewayTokenWebLogin: authMode?.allowGatewayTokenWebLogin ?? true,
       })
@@ -192,7 +191,7 @@ export function UserSettingsView({
       setCreateError('用户名仅允许小写字母和数字，长度 2–32 个字符，且不能使用保留名。')
       return
     }
-    if (!isValidRbacNickname(nickname)) {
+    if (!isValidNickname(nickname)) {
       setCreateError('昵称长度需在 1–32 个字符之间（支持 Emoji），不能包含控制字符、尖括号或连续多空格。')
       return
     }
@@ -233,7 +232,7 @@ export function UserSettingsView({
       toast.error('用户名仅允许小写字母和数字，长度 2–32 个字符，且不能使用保留名')
       return
     }
-    if (!isValidRbacNickname(nickname)) {
+    if (!isValidNickname(nickname)) {
       toast.error('昵称长度需在 1–32 个字符之间（支持 Emoji），不能包含控制字符、尖括号或连续多空格')
       return
     }
@@ -349,7 +348,7 @@ export function UserSettingsView({
         <div className="mx-auto max-w-[540px] rounded-2xl border border-border bg-card p-6 shadow-[var(--shadow-keiko-sm)]">
           <div className="flex items-center gap-2.5 text-foreground">
             <ShieldCheck className="h-5 w-5 text-primary" aria-hidden="true" />
-            <h2 className="text-base font-semibold">启用团队用户管理与 RBAC 权限控制</h2>
+            <h2 className="text-base font-semibold">启用团队用户与权限管理</h2>
           </div>
           <p className="mt-2 text-sm leading-6 text-muted-foreground">
             当前实例运行在单机模式（仅使用 Gateway Token）。创建首个内置管理员账号后，系统将启用团队多用户登录与自定义角色分权，原有本机 CLI、Desktop 及折叠 Token 入口继续保持兼容。

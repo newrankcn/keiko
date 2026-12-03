@@ -3,8 +3,8 @@ import { Copy, Loader2, Lock, Plus, RefreshCw, Shield, ShieldAlert, Trash2 } fro
 import { toast } from 'sonner'
 import {
   ADMIN_ROLE_ID,
-  RBAC_PERMISSION_GROUPS,
-  RBAC_PERMISSIONS,
+  PERMISSION_GROUPS,
+  PERMISSIONS,
   type PermissionCode,
   type PermissionCatalogResponse,
   type RoleView,
@@ -12,7 +12,7 @@ import {
 import {
   createRole,
   deleteRole,
-  getRbacPermissions,
+  getPermissions,
   isGatewayAuthenticationError,
   listRoles,
   updateRole,
@@ -31,7 +31,7 @@ import { EmptyState } from '../../ui/empty-state.js'
 import { Input } from '../../ui/input.js'
 import { Textarea } from '../../ui/textarea.js'
 
-/** 自定义角色与权限点勾选视图；内置 admin 角色锁定全量权限，其余角色可自由勾选 14 项原子权限。 */
+/** 自定义角色与权限点勾选视图；内置 admin 角色锁定全量权限，其余角色可自由勾选各原子权限。 */
 export function RoleSettingsView({
   searchQuery = '',
   onAuthenticationRequired,
@@ -41,8 +41,8 @@ export function RoleSettingsView({
 }) {
   const [roles, setRoles] = useState<RoleView[]>([])
   const [catalog, setCatalog] = useState<PermissionCatalogResponse>({
-    groups: RBAC_PERMISSION_GROUPS,
-    permissions: RBAC_PERMISSIONS,
+    groups: PERMISSION_GROUPS,
+    permissions: PERMISSIONS,
   })
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
@@ -70,7 +70,7 @@ export function RoleSettingsView({
     try {
       const [roleList, permissionCatalog] = await Promise.all([
         listRoles(signal),
-        getRbacPermissions(signal),
+        getPermissions(signal),
       ])
       if (signal?.aborted) return
       setRoles(roleList)
@@ -456,7 +456,7 @@ export function RoleSettingsView({
         <DialogContent className="sm:max-w-[440px]">
           <DialogHeader>
             <DialogTitle>新建自定义角色</DialogTitle>
-            <DialogDescription>创建后可在右侧自由勾选 14 项原子权限点并分配给用户。</DialogDescription>
+            <DialogDescription>创建后可在右侧自由勾选 {catalog.permissions.length} 项原子权限点并分配给用户。</DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreateRole} className="space-y-4">
             <div className="space-y-1.5">

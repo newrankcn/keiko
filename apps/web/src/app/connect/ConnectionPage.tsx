@@ -65,9 +65,9 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
     return () => controller.abort()
   }, [])
 
-  const rbacEnabled = Boolean(authMode?.rbacEnabled)
-  const allowTokenFallback = !rbacEnabled || (authMode?.allowGatewayTokenWebLogin ?? true)
-  const showPasswordForm = rbacEnabled && !useTokenLogin
+  const authInitialized = Boolean(authMode?.initialized)
+  const allowTokenFallback = !authInitialized || (authMode?.allowGatewayTokenWebLogin ?? true)
+  const showPasswordForm = authInitialized && !useTokenLogin
 
   const handlePasswordSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -254,7 +254,7 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
                   {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
                   {submitting ? '连接中…' : '连接并进入'}
                 </Button>
-                {rbacEnabled ? (
+                {authInitialized ? (
                   <div className="pt-1 text-center">
                     <button
                       type="button"

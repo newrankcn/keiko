@@ -564,7 +564,7 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 
 <a id="52300"></a>
 
-## RBAC 认证、用户与角色管理
+## 认证、用户与角色权限管理
 
 | code | 内部标识 | HTTP | 默认说明 |
 | --- | --- | --- | --- |
@@ -572,8 +572,8 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 52302 | `AUTH_INVALID_CREDENTIALS` | 401 | 账号或密码不正确 |
 | 52303 | `USER_DISABLED` | 403 | 当前账号已被禁用 |
 | 52304 | `AUTH_RATE_LIMITED` | 429 | 登录尝试过于频繁，请稍后再试 |
-| 52305 | `RBAC_ALREADY_INITIALIZED` | 409 | 用户管理已经初始化，无法重复初始化 |
-| 52306 | `RBAC_NOT_INITIALIZED` | 409 | 用户管理尚未初始化，请先创建首个管理员 |
+| 52305 | `AUTH_ALREADY_INITIALIZED` | 409 | 用户管理已经初始化，无法重复初始化 |
+| 52306 | `AUTH_NOT_INITIALIZED` | 409 | 用户管理尚未初始化，请先创建首个管理员 |
 | 52307 | `USER_NOT_FOUND` | 404 | 用户不存在 |
 | 52308 | `USER_ID_CONFLICT` | 409 | 用户 ID 已存在或与其他用户标识冲突 |
 | 52309 | `USERNAME_CONFLICT` | 409 | 用户名已存在或与其他用户标识冲突 |
@@ -584,4 +584,4 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 52314 | `LAST_ADMIN_PROTECTED` | 409 | 至少需要保留一名启用状态的管理员账号 |
 | 52315 | `PASSWORD_POLICY_VIOLATION` | 400 | 密码长度需在 8 到 128 个字符之间且不能包含控制字符 |
 
-完整接口契约与权限点目录见 [RBAC 认证与用户角色管理 API](./rbac.md)。
+完整接口契约与权限点目录见 [认证、用户与角色权限管理 API](./rbac.md)。

@@ -1159,7 +1159,7 @@ export class KeikoApp {
         ...(this.modelProviderService ? ['model-providers' as const] : []),
         'mcp-management',
         'secret-vault',
-        'rbac',
+        'user-auth',
         'message-channels',
       ],
     }
