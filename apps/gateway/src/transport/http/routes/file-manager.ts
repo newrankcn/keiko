@@ -9,50 +9,38 @@ import type {
   FileWriteResult,
   RenameFileEntryResult,
 } from '@keiko/protocol/gateway'
-import type { WorkspaceService } from '@keiko/workspace'
 import {
   createDirectoryEntry,
   deleteFileEntry,
   listDirectory,
   readFileDocument,
   renameFileEntry,
+  resolveFileManagerRoot,
   searchFiles,
   writeFileDocument,
 } from '../../../infrastructure/file-manager.js'
 import { parseIfMatch, resolveDocumentPrecondition, setEntityTag } from '../concurrency.js'
 
 const MAX_SEARCH_ROOTS = 32
+const READ_PERMISSION = { requiredPermission: ['file_manager:read', 'file_manager:write'] as const }
+const WRITE_PERMISSION = { requiredPermission: 'file_manager:write' as const }
 
 /**
- * 注册通用文件管理器 HTTP 路由（`/v1/file-manager/*`），与 Agent、Session 及工作区完全解耦。
- * 统一受 Gateway Bearer Token 鉴权保护，并始终强制校验真实根目录、排除宿主敏感目录与拒绝符号链接逃逸。
+ * 注册通用文件管理器 HTTP 路由（`/v1/file-manager/*`），独立于 Agent、Session 与工作区策略。
+ * 读写边界分别由 `file_manager:read` / `file_manager:write` 控制，支持 `~` 展开且不设特权或排除目录。
  */
-export function registerFileManagerRoutes(
-  app: FastifyInstance,
-  dependencies: { workspaceService: WorkspaceService },
-): void {
-  const { workspaceService } = dependencies
-
-  const resolveRootContext = (rawRoot: unknown): { root: string; excludedRoots: readonly string[] } => {
-    if (typeof rawRoot !== 'string' || !rawRoot.trim() || rawRoot.length > 8192 || rawRoot.includes('\0')) {
-      throw invalid('root 必须为有效的宿主绝对目录路径。')
-    }
-    const root = workspaceService.resolveWorkingDirectory(rawRoot, 'auto')
-    const excludedRoots = workspaceService.getResourceAccessScope(root).excludedRoots
-    return { root, excludedRoots }
-  }
-
-  app.get('/v1/file-manager/tree', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply): Promise<DirectoryListing> => {
+export function registerFileManagerRoutes(app: FastifyInstance): void {
+  app.get('/v1/file-manager/tree', { config: READ_PERMISSION }, async (request: FastifyRequest, reply: FastifyReply): Promise<DirectoryListing> => {
     reply.header('Cache-Control', 'no-store')
     const query = fields(request.query, ['root', 'path'])
     if (query.path !== undefined && typeof query.path !== 'string') {
       throw invalid('path 必须为字符串。')
     }
-    const { root, excludedRoots } = resolveRootContext(query.root)
-    return listDirectory(root, typeof query.path === 'string' ? query.path : '', excludedRoots)
+    const root = await resolveFileManagerRoot(query.root)
+    return listDirectory(root, typeof query.path === 'string' ? query.path : '')
   })
 
-  app.post('/v1/file-manager/search', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply): Promise<FileSearchResult> => {
+  app.post('/v1/file-manager/search', { config: READ_PERMISSION }, async (request: FastifyRequest, reply: FastifyReply): Promise<FileSearchResult> => {
     reply.header('Cache-Control', 'no-store')
     const body = fields(request.body, ['roots', 'query', 'limit'])
     if (
@@ -61,7 +49,7 @@ export function registerFileManagerRoutes(
       body.roots.length > MAX_SEARCH_ROOTS ||
       body.roots.some((item) => typeof item !== 'string' || !item.trim() || item.length > 8192 || item.includes('\0'))
     ) {
-      throw invalid(`roots 必须为 1 至 ${MAX_SEARCH_ROOTS} 个有效绝对目录路径。`)
+      throw invalid(`roots 必须为 1 至 ${MAX_SEARCH_ROOTS} 个有效目录路径。`)
     }
     if (typeof body.query !== 'string' || !body.query.trim() || body.query.trim().length > 256) {
       throw invalid('query 必须为 1 至 256 个字符的非空字符串。')
@@ -71,27 +59,20 @@ export function registerFileManagerRoutes(
     }
 
     const seenRoots = new Set<string>()
-    const resolvedTargets: { root: string; excludedRoots: readonly string[] }[] = []
+    const resolvedTargets: string[] = []
     const rootErrors: FileSearchRootError[] = []
-    let allPathEscape = true
 
     for (const rawRoot of body.roots as string[]) {
       try {
-        const resolved = resolveRootContext(rawRoot)
-        allPathEscape = false
-        if (!seenRoots.has(resolved.root)) {
-          seenRoots.add(resolved.root)
+        const resolved = await resolveFileManagerRoot(rawRoot)
+        if (!seenRoots.has(resolved)) {
+          seenRoots.add(resolved)
           resolvedTargets.push(resolved)
         }
       } catch (cause) {
         const err = cause as Error & { code?: string }
-        if (err.code !== 'PATH_ESCAPE') allPathEscape = false
         rootErrors.push({ root: rawRoot, code: err.code ?? 'INVALID_PATH', message: err.message })
       }
-    }
-
-    if (resolvedTargets.length === 0 && allPathEscape && rootErrors.length > 0) {
-      throw Object.assign(new Error(rootErrors[0]!.message), { code: 'PATH_ESCAPE' })
     }
 
     return withAbort(request, reply, (signal) =>
@@ -99,21 +80,21 @@ export function registerFileManagerRoutes(
     )
   })
 
-  app.get('/v1/file-manager/content', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply): Promise<FileDocument> => {
+  app.get('/v1/file-manager/content', { config: READ_PERMISSION }, async (request: FastifyRequest, reply: FastifyReply): Promise<FileDocument> => {
     reply.header('Cache-Control', 'no-store')
     const query = fields(request.query, ['root', 'path'])
     if (typeof query.path !== 'string' || !query.path.trim()) {
       throw invalid('path 必须为非空文件路径。')
     }
-    const { root, excludedRoots } = resolveRootContext(query.root)
-    const document = await readFileDocument(root, query.path, excludedRoots)
+    const root = await resolveFileManagerRoot(query.root)
+    const document = await readFileDocument(root, query.path)
     setEntityTag(reply, document.revision)
     return document
   })
 
   app.put(
     '/v1/file-manager/content',
-    { bodyLimit: 2 * 1024 * 1024, config: { requiredPermission: 'workspace:write' } },
+    { bodyLimit: 2 * 1024 * 1024, config: WRITE_PERMISSION },
     async (request: FastifyRequest, reply: FastifyReply): Promise<FileWriteResult> => {
       reply.header('Cache-Control', 'no-store')
       const body = fields(request.body, ['root', 'path', 'content', 'createParents'])
@@ -127,8 +108,8 @@ export function registerFileManagerRoutes(
         throw invalid('createParents 必须为布尔值。')
       }
       const expectedRevision = resolveDocumentPrecondition(request)
-      const { root, excludedRoots } = resolveRootContext(body.root)
-      const { result, created } = await writeFileDocument(root, body.path, body.content, expectedRevision, excludedRoots, {
+      const root = await resolveFileManagerRoot(body.root)
+      const { result, created } = await writeFileDocument(root, body.path, body.content, expectedRevision, {
         createParents: body.createParents === true,
       })
       setEntityTag(reply, result.revision)
@@ -136,39 +117,39 @@ export function registerFileManagerRoutes(
     },
   )
 
-  app.post('/v1/file-manager/directories', { config: { requiredPermission: 'workspace:write' } }, async (request: FastifyRequest, reply: FastifyReply): Promise<FileEntry> => {
+  app.post('/v1/file-manager/directories', { config: WRITE_PERMISSION }, async (request: FastifyRequest, reply: FastifyReply): Promise<FileEntry> => {
     reply.header('Cache-Control', 'no-store')
     const body = fields(request.body, ['root', 'path'])
     if (typeof body.path !== 'string' || !body.path.trim()) {
       throw invalid('path 必须为非空相对目录路径。')
     }
-    const { root, excludedRoots } = resolveRootContext(body.root)
-    const created = await createDirectoryEntry(root, body.path, excludedRoots)
+    const root = await resolveFileManagerRoot(body.root)
+    const created = await createDirectoryEntry(root, body.path)
     return reply.status(201).send(created)
   })
 
-  app.post('/v1/file-manager/rename', { config: { requiredPermission: 'workspace:write' } }, async (request: FastifyRequest, reply: FastifyReply): Promise<RenameFileEntryResult> => {
+  app.post('/v1/file-manager/rename', { config: WRITE_PERMISSION }, async (request: FastifyRequest, reply: FastifyReply): Promise<RenameFileEntryResult> => {
     reply.header('Cache-Control', 'no-store')
     const body = fields(request.body, ['root', 'path', 'newPath'])
-    if (typeof body.path !== 'string' || !body.path.trim() || typeof body.newPath !== 'string' || !body.newPath.trim()) {
-      throw invalid('path 与 newPath 必须为非空相对路径。')
+    if (typeof body.path !== 'string' || typeof body.newPath !== 'string' || !body.newPath.trim()) {
+      throw invalid('path 必须为字符串（空字符串表示根目录本身），newPath 必须为非空字符串。')
     }
-    const { root, excludedRoots } = resolveRootContext(body.root)
-    return renameFileEntry(root, body.path, body.newPath, excludedRoots)
+    const root = await resolveFileManagerRoot(body.root)
+    return renameFileEntry(root, body.path, body.newPath)
   })
 
-  app.delete('/v1/file-manager/entry', { config: { requiredPermission: 'workspace:write' } }, async (request: FastifyRequest, reply: FastifyReply): Promise<DeleteFileEntryResult> => {
+  app.delete('/v1/file-manager/entry', { config: WRITE_PERMISSION }, async (request: FastifyRequest, reply: FastifyReply): Promise<DeleteFileEntryResult> => {
     reply.header('Cache-Control', 'no-store')
     const query = fields(request.query, ['root', 'path', 'recursive'])
-    if (typeof query.path !== 'string' || !query.path.trim()) {
-      throw invalid('path 必须为非空相对路径。')
+    if (typeof query.path !== 'string') {
+      throw invalid('path 必须为字符串（空字符串表示根目录本身）。')
     }
     if (query.recursive !== undefined && query.recursive !== 'true' && query.recursive !== 'false') {
       throw invalid('recursive 参数仅支持 true 或 false。')
     }
     const expectedRevision = parseIfMatch(request, false)
-    const { root, excludedRoots } = resolveRootContext(query.root)
-    return deleteFileEntry(root, query.path, excludedRoots, {
+    const root = await resolveFileManagerRoot(query.root)
+    return deleteFileEntry(root, query.path, {
       recursive: query.recursive === 'true',
       expectedRevision,
     })

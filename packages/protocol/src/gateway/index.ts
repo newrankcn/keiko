@@ -472,6 +472,8 @@ export interface GatewayStatusResponse extends GatewayRuntimeMetadata {
   state: GatewayState
   /** Gateway 使用的数据根目录。 */
   dataRoot: string
+  /** Gateway 服务账号的用户主目录真实路径（`~` 展开结果）；旧版本服务端可能省略。 */
+  homeDirectory?: string
   /** 当前服务支持的能力。 */
   capabilities: readonly GatewayCapability[]
 }

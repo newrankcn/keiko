@@ -23,6 +23,7 @@ export interface RightSidebarProps {
   tabs: readonly RightSidebarTab[]
   activeTabId: string | null
   fileManagerAvailable: boolean
+  fileManagerUnavailableReason?: 'no-permission' | 'no-root'
   gitAvailable: boolean
   gitDirectory: string | null
   gitRootCount?: number
@@ -46,6 +47,7 @@ export function RightSidebar({
   tabs,
   activeTabId,
   fileManagerAvailable,
+  fileManagerUnavailableReason,
   gitAvailable,
   gitDirectory,
   gitRootCount,
@@ -112,6 +114,7 @@ export function RightSidebar({
           <RightSidebarNewTabPage
             openTabIds={openTabIds}
             fileManagerAvailable={fileManagerAvailable}
+            fileManagerUnavailableReason={fileManagerUnavailableReason}
             gitAvailable={gitAvailable}
             extensions={extensions}
             onSelectPage={onSelectPage}
@@ -136,6 +139,7 @@ export function RightSidebar({
                   <RightSidebarNewTabPage
                     openTabIds={openTabIds}
                     fileManagerAvailable={fileManagerAvailable}
+                    fileManagerUnavailableReason={fileManagerUnavailableReason}
                     gitAvailable={gitAvailable}
                     extensions={extensions}
                     onSelectPage={onSelectPage}

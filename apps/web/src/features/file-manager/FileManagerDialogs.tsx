@@ -19,7 +19,7 @@ import {
 import { Input } from '../../ui/input.js'
 import type { FileManagerAdapter, FileRootDescriptor } from './adapter.js'
 
-/** 文件管理器支持的 4 类写操作弹窗状态。 */
+/** 文件管理器支持的 4 类写操作弹窗状态；entry.relativePath 为空字符串时表示操作根目录本身。 */
 export type FileManagerDialogState =
   | { kind: 'create-file'; root: FileRootDescriptor; parentRelativePath: string }
   | { kind: 'create-directory'; root: FileRootDescriptor; parentRelativePath: string }
@@ -69,14 +69,20 @@ export function FileManagerDialogs({
   onEntryDeleted,
 }: FileManagerDialogsProps) {
   const [inputValue, setInputValue] = useState('')
+  const [confirmRootName, setConfirmRootName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
+
+  const isRootOperation =
+    (dialog?.kind === 'rename' || dialog?.kind === 'delete') &&
+    dialog.entry.relativePath === ''
 
   useEffect(() => {
     if (!dialog) return
     setBusy(false)
     setError('')
+    setConfirmRootName('')
     if (dialog.kind === 'rename') {
       setInputValue(dialog.entry.name)
       requestAnimationFrame(() => {
@@ -90,6 +96,8 @@ export function FileManagerDialogs({
     } else if (dialog.kind === 'create-file' || dialog.kind === 'create-directory') {
       setInputValue('')
       requestAnimationFrame(() => inputRef.current?.focus())
+    } else if (dialog.kind === 'delete' && dialog.entry.relativePath === '') {
+      requestAnimationFrame(() => inputRef.current?.focus())
     }
   }, [dialog])
 
@@ -98,14 +106,21 @@ export function FileManagerDialogs({
     ? ''
     : dialog.kind === 'create-file' || dialog.kind === 'create-directory'
       ? dialog.parentRelativePath ? `${rootDisplay}/${dialog.parentRelativePath}` : rootDisplay
-      : `${rootDisplay}/${dialog.entry.relativePath}`
+      : dialog.entry.relativePath
+        ? `${rootDisplay}/${dialog.entry.relativePath}`
+        : dialog.entry.path
+
+  const deleteConfirmationSatisfied =
+    dialog?.kind !== 'delete' ||
+    !isRootOperation ||
+    confirmRootName.trim() === dialog.entry.name
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
     if (!dialog || busy) return
 
     if (dialog.kind === 'delete') {
-      if (!adapter.deleteEntry) return
+      if (!adapter.deleteEntry || !deleteConfirmationSatisfied) return
       setBusy(true)
       setError('')
       try {
@@ -159,15 +174,19 @@ export function FileManagerDialogs({
         onClose()
       } else if (dialog.kind === 'rename') {
         if (!adapter.renameEntry) return
-        const parentDir = dialog.entry.relativePath.includes('/')
-          ? dialog.entry.relativePath.slice(0, dialog.entry.relativePath.lastIndexOf('/'))
-          : ''
         const nextName = inputValue.trim()
         if (nextName === dialog.entry.name) {
           onClose()
           return
         }
-        const newPath = joinRelative(parentDir, nextName)
+        const newPath = isRootOperation
+          ? nextName
+          : joinRelative(
+              dialog.entry.relativePath.includes('/')
+                ? dialog.entry.relativePath.slice(0, dialog.entry.relativePath.lastIndexOf('/'))
+                : '',
+              nextName,
+            )
         const result = await adapter.renameEntry({
           root: dialog.root.path,
           path: dialog.entry.relativePath,
@@ -192,8 +211,18 @@ export function FileManagerDialogs({
             <DialogTitle className="flex items-center gap-2 text-[15px]">
               {dialog.kind === 'create-file' && <><FilePlus className="h-4 w-4 text-primary" />新建文件</>}
               {dialog.kind === 'create-directory' && <><FolderPlus className="h-4 w-4 text-primary" />新建文件夹</>}
-              {dialog.kind === 'rename' && <><Pencil className="h-4 w-4 text-primary" />重命名{dialog.entry.kind === 'directory' ? '文件夹' : '文件'}</>}
-              {dialog.kind === 'delete' && <><Trash2 className="h-4 w-4 text-destructive" />删除{dialog.entry.kind === 'directory' ? '文件夹' : '文件'}</>}
+              {dialog.kind === 'rename' && (
+                <>
+                  <Pencil className="h-4 w-4 text-primary" />
+                  {isRootOperation ? '重命名根目录' : `重命名${dialog.entry.kind === 'directory' ? '文件夹' : '文件'}`}
+                </>
+              )}
+              {dialog.kind === 'delete' && (
+                <>
+                  <Trash2 className="h-4 w-4 text-destructive" />
+                  {isRootOperation ? '删除当前根目录' : `删除${dialog.entry.kind === 'directory' ? '文件夹' : '文件'}`}
+                </>
+              )}
             </DialogTitle>
             <DialogDescription className="break-all font-mono text-[11px]">
               {parentDisplay}
@@ -204,18 +233,41 @@ export function FileManagerDialogs({
             {dialog.kind === 'delete' ? (
               <div className="space-y-2.5 text-[13px] leading-relaxed">
                 <p className="text-foreground">
-                  确认永久删除{dialog.entry.kind === 'directory' ? '文件夹' : '文件'}{' '}
+                  确认永久删除{isRootOperation ? '当前根目录' : dialog.entry.kind === 'directory' ? '文件夹' : '文件'}{' '}
                   <span className="font-mono font-semibold">{dialog.entry.name}</span>？
                 </p>
                 {dialog.entry.kind === 'directory' ? (
                   <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive-muted px-3 py-2 text-[12px] text-destructive">
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span>此操作将永久删除该文件夹及其内部所有子文件与子目录（不进入系统回收站），无法撤销。</span>
+                    <span className="break-all">
+                      {isRootOperation
+                        ? `此操作将永久删除宿主机目录 ${dialog.entry.path} 及其全部内容（不进入系统回收站），无法撤销。`
+                        : '此操作将永久删除该文件夹及其内部所有子文件与子目录（不进入系统回收站），无法撤销。'}
+                    </span>
                   </div>
                 ) : (
                   <p className="text-[12px] text-muted-foreground">
                     文件将直接从磁盘删除（不进入系统回收站），无法撤销。
                   </p>
+                )}
+                {isRootOperation && (
+                  <div className="space-y-1.5 pt-1">
+                    <label className="block text-xs font-medium text-foreground" htmlFor="file-manager-delete-root-confirm">
+                      请输入文件夹名称 <span className="font-mono font-semibold">{dialog.entry.name}</span> 以确认删除
+                    </label>
+                    <Input
+                      id="file-manager-delete-root-confirm"
+                      ref={inputRef}
+                      value={confirmRootName}
+                      disabled={busy}
+                      placeholder={dialog.entry.name}
+                      onChange={(event) => {
+                        setConfirmRootName(event.target.value)
+                        if (error) setError('')
+                      }}
+                      className="font-mono text-xs"
+                    />
+                  </div>
                 )}
                 {hasDirtyAffectedTabs && (
                   <div className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning-muted px-3 py-2 text-[12px] text-warning">
@@ -278,7 +330,10 @@ export function FileManagerDialogs({
                 type="submit"
                 size="sm"
                 variant={dialog.kind === 'delete' ? 'destructive' : 'default'}
-                disabled={busy || (dialog.kind !== 'delete' && !inputValue.trim())}
+                disabled={
+                  busy ||
+                  (dialog.kind === 'delete' ? !deleteConfirmationSatisfied : !inputValue.trim())
+                }
               >
                 {busy && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
                 {dialog.kind === 'delete' ? '确认永久删除' : dialog.kind === 'rename' ? '确认重命名' : '确认创建'}

@@ -15,6 +15,7 @@ import {
   clearGatewayToken,
   getAuthMode,
   getCurrentUser,
+  getGatewayHomeDirectory,
   getGatewayStatus,
   getGatewayToken,
   isGatewayAuthenticationError,
@@ -73,6 +74,7 @@ export function App() {
     setSetupSkipped(Boolean(preferences.setupSkipped))
     appStore.setState({
       isGatewayHealthy: true,
+      homeDirectory: getGatewayHomeDirectory(),
       lastModelId: preferences.lastModelId,
       thinkingSelections: preferences.thinkingSelections,
       railPreferences: preferences.rail,

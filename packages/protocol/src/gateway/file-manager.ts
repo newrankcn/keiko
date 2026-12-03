@@ -4,9 +4,9 @@ export const FILE_MANAGER_MAX_BYTES = 512 * 1024
 /** 目录树节点类型；符号链接仅作只读占位展示，不跟随遍历或修改。 */
 export type FileEntryKind = 'file' | 'directory' | 'symlink'
 
-/** 文件管理器单根定位输入；仅包含宿主机绝对根目录，与 Agent、Session 或工作区无关。 */
+/** 文件管理器单根定位输入；支持宿主机绝对路径或 `~` / `~/...`，独立于工作区策略且无特权目录。 */
 export interface FileRootLocation {
-  /** 根目录绝对路径。 */
+  /** 根目录路径（宿主机绝对路径或 `~` 开头路径）。 */
   root: string
 }
 
@@ -36,13 +36,15 @@ export interface DirectoryListing {
   relativePath: string
   /** 当前列出目录的宿主机真实绝对路径。 */
   directory: string
+  /** 当前列出目录的上级真实目录绝对路径；已达操作系统文件系统根目录时为 null。 */
+  parentDirectory?: string | null
   entries: FileEntry[]
   truncated: boolean
 }
 
 /** 跨多个根目录的文件名与相对路径搜索参数。 */
 export interface FileSearchInput {
-  /** 要搜索的根目录绝对路径列表（1~32 个，服务端规范化并去重）。 */
+  /** 要搜索的根目录路径列表（1~32 个，支持绝对路径或 `~` 开头路径，服务端规范化并去重）。 */
   roots: readonly string[]
   /** 非空搜索词（1~256 字符），空白分词按 AND 匹配相对路径。 */
   query: string
@@ -122,13 +124,16 @@ export interface CreateDirectoryInput extends FileRootLocation {
   path: string
 }
 
-/** 同一根目录内的文件或目录重命名/移动输入；禁止重命名根目录本身。 */
+/**
+ * 重命名或移动文件/目录输入。
+ * path 为空字符串 `""` 时表示重命名或移动当前根目录本身（此时 newPath 支持同父级单段新名称或绝对/`~/`路径）。
+ */
 export interface RenameFileEntryInput extends FileRootLocation {
   path: string
   newPath: string
 }
 
-/** 文件或目录重命名结果；供客户端同步已打开的文件编辑标签。 */
+/** 文件或目录重命名结果；供客户端同步当前根目录与已打开的文件编辑标签。 */
 export interface RenameFileEntryResult {
   root: string
   oldRelativePath: string
@@ -140,7 +145,7 @@ export interface RenameFileEntryResult {
 }
 
 /**
- * 删除文件或目录输入；禁止删除根目录本身或包含排除目录的祖先目录。
+ * 删除文件或目录输入；path 为空字符串 `""` 时表示删除当前根目录本身。
  * 非空目录必须由用户确认后显式传 recursive: true。
  */
 export interface DeleteFileEntryInput extends FileRootLocation {

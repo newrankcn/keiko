@@ -134,6 +134,7 @@ const gatewayAddress = new URL(gatewayBaseUrl || '/', window.location.href).href
 const tokenStorageKey = `keiko.gateway.token.v2:${gatewayAddress}`
 const logoutStorageKey = `keiko.gateway.logged-out.v2:${gatewayAddress}`
 let gatewayInstanceId: string | undefined
+let gatewayHomeDirectory: string | null = null
 let extensionDocumentUsed = false
 let bootstrapLoggedOut = typeof location !== 'undefined' && new URL(location.href).searchParams.get('keiko_logout') === '1'
 try {
@@ -155,6 +156,11 @@ export function markExtensionDocumentUsed(): void {
 /** 仅返回本页面通过认证状态接口确认的实例 ID；连接前不读取其他页面的归属记录。 */
 export function getGatewayInstanceId(): string | undefined {
   return gatewayInstanceId
+}
+
+/** 返回最近一次 Gateway 状态响应提供的宿主机用户主目录真实路径（`~`）。 */
+export function getGatewayHomeDirectory(): string | null {
+  return gatewayHomeDirectory
 }
 
 /** 页面只属于一个持久实例；同地址切换到其他实例时清除凭据并重建整个文档。 */
@@ -205,6 +211,7 @@ export async function connectGateway(token: string): Promise<void> {
     clientId: 'web',
   }).status()
   bindGatewayInstance(status.instanceId)
+  gatewayHomeDirectory = status.homeDirectory ?? null
   gatewayToken = normalizedToken
   const connectedUrl = new URL(window.location.href)
   connectedUrl.searchParams.delete('keiko_logout')
@@ -220,6 +227,7 @@ export async function connectGateway(token: string): Promise<void> {
 /** 清除当前连接凭据；不会停止 Gateway 或取消服务端任务。 */
 export function clearGatewayToken(): boolean {
   gatewayToken = undefined
+  gatewayHomeDirectory = null
   try {
     globalThis.sessionStorage?.removeItem(tokenStorageKey)
     globalThis.sessionStorage?.setItem(logoutStorageKey, 'true')
@@ -303,6 +311,7 @@ export function checkHealth(): Promise<{ status: string; service: string; ready:
 export async function getGatewayStatus(signal?: AbortSignal): Promise<GatewayStatusResponse> {
   const status = await gatewayClient.status(signal)
   bindGatewayInstance(status.instanceId)
+  if (status.homeDirectory) gatewayHomeDirectory = status.homeDirectory
   return status
 }
 
