@@ -7,19 +7,20 @@ import { parseIfMatch, setEntityTag } from '../concurrency.js'
 /** 管理鉴权由 Server 统一执行；审核应用的授权来自当前 HTTP 动作。 */
 export function registerMemoryCurationRoutes(app: FastifyInstance, service: MemoryCurationPort): void {
   const root = '/v1/agents/:agentId/memory/curations'
+  const memoryManage = { config: { requiredPermission: 'memory:manage' as const } }
   app.addHook('onSend', async (request, reply) => { if (gatewayRoutePath(request)?.startsWith(root)) reply.header('Cache-Control', 'no-store') })
-  app.post<{ Params: { agentId: string } }>(root, async (request, reply) => {
+  app.post<{ Params: { agentId: string } }>(root, memoryManage, async (request, reply) => {
     const body = object<CreateCurationInput>(request.body, ['requestId', 'mode', 'sessionId', 'from', 'to', 'query', 'paths'])
     return reply.code(202).send(await service.create(normalizeAgentId(request.params.agentId), body))
   })
-  app.get<{ Params: { agentId: string }; Querystring: { before?: string } }>(root, (request) => service.list(normalizeAgentId(request.params.agentId), request.query.before))
-  app.post<{ Params: { agentId: string } }>(`${root}/rebaseline`, (request) => service.rebaseline(normalizeAgentId(request.params.agentId)))
-  app.get<{ Params: { agentId: string; jobId: string } }>(`${root}/:jobId`, async (request, reply) => {
+  app.get<{ Params: { agentId: string }; Querystring: { before?: string } }>(root, memoryManage, (request) => service.list(normalizeAgentId(request.params.agentId), request.query.before))
+  app.post<{ Params: { agentId: string } }>(`${root}/rebaseline`, memoryManage, (request) => service.rebaseline(normalizeAgentId(request.params.agentId)))
+  app.get<{ Params: { agentId: string; jobId: string } }>(`${root}/:jobId`, memoryManage, async (request, reply) => {
     const preview = await service.preview(normalizeAgentId(request.params.agentId), request.params.jobId)
     setEntityTag(reply, preview.job.revision)
     return preview
   })
-  app.post<{ Params: { agentId: string; jobId: string } }>(`${root}/:jobId/apply`, async (request, reply) => {
+  app.post<{ Params: { agentId: string; jobId: string } }>(`${root}/:jobId/apply`, memoryManage, async (request, reply) => {
     const raw = object<Omit<ApplyCurationInput, 'expectedRevision'>>(request.body, ['indices'])
     const expectedRevision = parseIfMatch(request)
     const result = await service.apply(normalizeAgentId(request.params.agentId), request.params.jobId, {
@@ -29,7 +30,7 @@ export function registerMemoryCurationRoutes(app: FastifyInstance, service: Memo
     setEntityTag(reply, result.job.revision)
     return result
   })
-  for (const action of ['cancel', 'discard'] as const) app.post<{ Params: { agentId: string; jobId: string } }>(`${root}/:jobId/${action}`, async (request, reply) => {
+  for (const action of ['cancel', 'discard'] as const) app.post<{ Params: { agentId: string; jobId: string } }>(`${root}/:jobId/${action}`, memoryManage, async (request, reply) => {
     if (request.body !== undefined) object(request.body, [])
     const expectedRevision = parseIfMatch(request)
     const result = await service[action](normalizeAgentId(request.params.agentId), request.params.jobId, expectedRevision)

@@ -20,6 +20,7 @@ export * from './runtime-resources.js'
 export * from './service-installation.js'
 export * from './desktop.js'
 export * from './backup.js'
+export * from './rbac.js'
 
 export type { GatewayLaunchCommand, KeikoNativeManifest, KeikoNativeFile } from './native.js'
 export type {
@@ -69,6 +70,7 @@ export type GatewayCapability =
   | 'system-update'
   | 'system-backup'
   | 'secret-vault'
+  | 'rbac'
 
 /** Gateway 支持的模型调用协议；Claude 和 Gemini 使用各自原生 API。 */
 export type ModelProviderApi = 'openai-responses' | 'openai-chat-completions' | 'anthropic-messages' | 'google-generative-ai'
@@ -635,6 +637,21 @@ export const GATEWAY_ERROR_CODES = {
   FILE_TOO_LARGE: 'FILE_TOO_LARGE',
   FILE_NOT_TEXT: 'FILE_NOT_TEXT',
   DIRECTORY_NOT_EMPTY: 'DIRECTORY_NOT_EMPTY',
+  PERMISSION_DENIED: 'PERMISSION_DENIED',
+  AUTH_INVALID_CREDENTIALS: 'AUTH_INVALID_CREDENTIALS',
+  USER_DISABLED: 'USER_DISABLED',
+  AUTH_RATE_LIMITED: 'AUTH_RATE_LIMITED',
+  RBAC_ALREADY_INITIALIZED: 'RBAC_ALREADY_INITIALIZED',
+  RBAC_NOT_INITIALIZED: 'RBAC_NOT_INITIALIZED',
+  USER_NOT_FOUND: 'USER_NOT_FOUND',
+  USER_ID_CONFLICT: 'USER_ID_CONFLICT',
+  USERNAME_CONFLICT: 'USERNAME_CONFLICT',
+  ROLE_NOT_FOUND: 'ROLE_NOT_FOUND',
+  ROLE_NAME_CONFLICT: 'ROLE_NAME_CONFLICT',
+  ROLE_ADMIN_PROTECTED: 'ROLE_ADMIN_PROTECTED',
+  ROLE_IN_USE: 'ROLE_IN_USE',
+  LAST_ADMIN_PROTECTED: 'LAST_ADMIN_PROTECTED',
+  PASSWORD_POLICY_VIOLATION: 'PASSWORD_POLICY_VIOLATION',
 } as const
 
 export type GatewayErrorCode = (typeof GATEWAY_ERROR_CODES)[keyof typeof GATEWAY_ERROR_CODES]

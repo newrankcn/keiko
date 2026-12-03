@@ -4,6 +4,8 @@ import { normalizeAgentId, type JobListInput, type JobStatus } from '@keiko/prot
 import type { JobRunner } from '../../../infrastructure/job-runner.js'
 import type { AgentDeletionService } from '../../../infrastructure/agent-deletion-service.js'
 import { agentDeleteArgs } from '../../../infrastructure/job-arguments.js'
+import { principalHasPermission } from '../../../infrastructure/rbac/auth-service.js'
+import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
 
 /** 只开放查询及业务已证明安全的 retry/cancel，不提供任意 Job 创建入口。 */
 export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, deletion: AgentDeletionService): void {
@@ -14,7 +16,19 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, deletio
     }
     return job
   }
-  app.get<{ Querystring: { type?: string; status?: JobStatus; before?: string; limit?: string; agentId?: string; idempotencyKey?: string } }>('/v1/jobs', (request, reply) => {
+  const assertCanMutateJob = (request: FastifyRequest, jobType: string): void => {
+    const principal = request.authPrincipal
+    if (!principal) return
+    const allowed = jobType === 'agent.delete'
+      ? principalHasPermission(principal, ['system:manage', 'agents:manage'])
+      : principalHasPermission(principal, 'system:manage')
+    if (!allowed) {
+      throw Object.assign(new Error('当前账号缺少操作该后台任务的权限'), {
+        code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
+      })
+    }
+  }
+  app.get<{ Querystring: { type?: string; status?: JobStatus; before?: string; limit?: string; agentId?: string; idempotencyKey?: string } }>('/v1/jobs', { config: { authenticatedOnly: true } }, (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     const query = request.query
     const type = request.headers['x-keiko-job-type'] === 'agent.delete' ? 'agent.delete' : query.type
@@ -37,20 +51,23 @@ export function registerJobRoutes(app: FastifyInstance, jobs: JobRunner, deletio
     const rows = jobs.store.list(input)
     return { jobs: rows.map((job) => jobs.summary(job)), nextCursor: rows.length === limit ? rows.at(-1)!.id : null }
   })
-  app.get<{ Params: { jobId: string } }>('/v1/jobs/:jobId', (request, reply) => {
+  app.get<{ Params: { jobId: string } }>('/v1/jobs/:jobId', { config: { authenticatedOnly: true } }, (request, reply) => {
     reply.header('Cache-Control', 'no-store')
     return { job: jobs.summary(requireJob(request)) }
   })
-  app.post<{ Params: { jobId: string } }>('/v1/jobs/:jobId/retry', async (request, reply) => {
+  app.post<{ Params: { jobId: string } }>('/v1/jobs/:jobId/retry', { config: { requiredPermission: ['system:manage', 'agents:manage'] } }, async (request, reply) => {
     if (request.body !== undefined) throw Object.assign(new Error('重试不接受新的参数'), { code: 'INVALID_ARGUMENTS' })
     const job = requireJob(request)
+    assertCanMutateJob(request, job.type)
     const summary = await jobs.executeNow(job.id, true)
     reply.header('Cache-Control', 'no-store')
     if (job.type === 'agent.delete') await deletion.requireSuccess(summary)
     return { job: summary }
   })
-  app.post<{ Params: { jobId: string } }>('/v1/jobs/:jobId/cancel', async (request, reply) => {
+  app.post<{ Params: { jobId: string } }>('/v1/jobs/:jobId/cancel', { config: { requiredPermission: ['system:manage', 'agents:manage'] } }, async (request, reply) => {
     if (request.body !== undefined) throw Object.assign(new Error('取消不接受新的参数'), { code: 'INVALID_ARGUMENTS' })
-    return reply.header('Cache-Control', 'no-store').send({ job: await jobs.cancel(requireJob(request).id) })
+    const job = requireJob(request)
+    assertCanMutateJob(request, job.type)
+    return reply.header('Cache-Control', 'no-store').send({ job: await jobs.cancel(job.id) })
   })
 }

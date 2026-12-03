@@ -1,6 +1,9 @@
 import { execFileSync } from 'node:child_process'
 import { keikoFetch as fetch } from '@keiko/protocol/http'
-import { parseRegistryKeikoRelease, resolveKeikoDistributionUrl } from '@keiko/protocol/gateway'
+import {
+  isKeikoDistributionSourceId, KEIKO_DISTRIBUTION_SOURCES,
+  parseRegistryKeikoRelease, resolveKeikoDistributionSource, resolveKeikoDistributionUrl,
+} from '@keiko/protocol/gateway'
 import type { KeikoUpdateCheckResult } from '@keiko/protocol/gateway'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -27,13 +30,25 @@ export function normalizeDirectChannel(value: string): string {
   return value === 'latest' ? 'stable' : value
 }
 
-/** 直接下载仅接受不含内嵌凭据的 HTTPS registry，避免明文传输认证信息。 */
+/** 直接下载接受官方预置源名（github / newrankcn）或不含内嵌凭据的 HTTPS registry，避免明文传输认证信息。 */
 export function directRegistry(value: string): string {
-  const registry = normalizeUpdateRegistry(value)
+  const registry = normalizeUpdateRegistry(resolveKeikoDistributionSource(value))
   if (new URL(registry).protocol !== 'https:') {
     throw updateError('KEIKO_UPDATE_REGISTRY_INVALID', 'Direct installation requires an HTTPS registry')
   }
   return registry
+}
+
+/** 解析环境变量中的显式发行源；`KEIKO_REGISTRY` 优先于 `KEIKO_SOURCE`，两者皆未设置时返回 `undefined`。 */
+export function environmentDistributionSource(): string | undefined {
+  if (process.env.KEIKO_REGISTRY) return directRegistry(process.env.KEIKO_REGISTRY)
+  if (process.env.KEIKO_SOURCE) {
+    if (!isKeikoDistributionSourceId(process.env.KEIKO_SOURCE)) {
+      throw updateError('KEIKO_UPDATE_REGISTRY_INVALID', `无效的 KEIKO_SOURCE：${process.env.KEIKO_SOURCE}（仅支持 github 或 newrankcn）。`)
+    }
+    return KEIKO_DISTRIBUTION_SOURCES[process.env.KEIKO_SOURCE]
+  }
+  return undefined
 }
 
 /** 读取用户 npm 认证配置；仅选择 URL 最长匹配的主机/路径，不读取项目或全局 npmrc。 */

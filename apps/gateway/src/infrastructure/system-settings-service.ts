@@ -1,10 +1,13 @@
 import path from 'node:path'
 import { isSea } from 'node:sea'
 import type { KeikoUpdateCheckResult, SystemSettings, UpdateSystemSettingsInput } from '@keiko/protocol/gateway'
-import { getGatewayHttpError, KEIKO_DISTRIBUTION_TARGETS } from '@keiko/protocol/gateway'
+import {
+  getGatewayHttpError, identifyKeikoDistributionSource, isKeikoDistributionSourceId,
+  KEIKO_DISTRIBUTION_SOURCES, KEIKO_DISTRIBUTION_TARGETS,
+} from '@keiko/protocol/gateway'
 import { resolveDirectInstallation } from './direct-installation.js'
 import { updateError } from './update-support.js'
-import { directRegistry } from './registry-download.js'
+import { directRegistry, environmentDistributionSource } from './registry-download.js'
 import { compareVersions } from './semver.js'
 import { currentNativeArtifactRoot } from './service-manager/native-artifact.js'
 import { changeUpdatePreferences, readUpdatePreferences } from './update-preferences.js'
@@ -31,14 +34,26 @@ export class SystemSettingsService {
     return { ...snapshot, revision: computeSystemSettingsRevision(snapshot) }
   }
 
-  /** 页面只保存三个公开通道及当前检查源；排他锁内复核可选 expectedRevision 后原子落盘。 */
+  /** 页面保存公开通道和/或官方预置发行源；排他锁内复核可选 expectedRevision 后原子落盘。 */
   updateSettings(input: UpdateSystemSettingsInput, expectedRevision?: string): SystemSettings {
-    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== 1 ||
-      !['stable', 'beta', 'alpha'].includes(input.channel)) {
-      throw updateError('INVALID_ARGUMENTS', '更新通道只能是 stable、beta 或 alpha，且不能包含其他字段。')
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw updateError('INVALID_ARGUMENTS', '更新设置请求必须是包含 channel 或 source 的对象。')
+    }
+    const keys = Object.keys(input)
+    if (keys.length === 0 || keys.some((key) => key !== 'channel' && key !== 'source')) {
+      throw updateError('INVALID_ARGUMENTS', '更新设置只支持 channel 与 source 字段，且至少提供一项。')
+    }
+    if (input.channel !== undefined && !['stable', 'beta', 'alpha'].includes(input.channel)) {
+      throw updateError('INVALID_ARGUMENTS', '更新通道只能是 stable、beta 或 alpha。')
+    }
+    if (input.source !== undefined && !isKeikoDistributionSourceId(input.source)) {
+      throw updateError('INVALID_ARGUMENTS', '更新源只能是 github 或 newrankcn。')
     }
     // 保存前核对完整快照，避免配置已写入后才发现安装归属或更新源无效。
     const settings = this.getSettings()
+    if (input.source !== undefined && settings.sourceType === 'npm') {
+      throw updateError('INVALID_ARGUMENTS', '普通 npm 或源码安装不支持切换 OSS 更新源。')
+    }
     const next = changeUpdatePreferences(this.preferencesFile, (current) => {
       if (expectedRevision !== undefined) {
         const latestRevision = computeSystemSettingsRevision(this.resolveSnapshot(current))
@@ -46,24 +61,53 @@ export class SystemSettingsService {
           throw resourceVersionConflict('系统更新偏好已被其他操作修改，请刷新后重试', latestRevision)
         }
       }
+      const nextChannel = input.channel ?? current?.channel ?? settings.channel
+      const nextSource = input.source ?? current?.source
+      const nextRegistry = nextSource ? KEIKO_DISTRIBUTION_SOURCES[nextSource] : settings.registry
       return {
-        ...current, version: 1, channel: input.channel, registry: settings.registry, sourceType: settings.sourceType,
+        ...current,
+        version: 1,
+        channel: nextChannel,
+        registry: nextRegistry,
+        ...(nextSource ? { source: nextSource } : {}),
+        sourceType: settings.sourceType,
       }
     })
-    const updated = { ...settings, channel: next.channel }
+    const updated = this.resolveSnapshot(next)
     return { ...updated, revision: computeSystemSettingsRevision(updated) }
   }
 
   private resolveSnapshot(preferences: ReturnType<typeof readUpdatePreferences>): Omit<SystemSettings, 'revision'> {
     const desktop = currentDesktopBundle()
-    if (desktop) return { channel: preferences?.channel ?? desktop.channel, currentVersion: desktop.appVersion,
-      currentServiceVersion: this.currentVersion, registry: desktop.source, sourceType: 'oss-distribution', product: 'desktop', target: desktop.target }
+    if (desktop) {
+      const registry = preferences?.source ? KEIKO_DISTRIBUTION_SOURCES[preferences.source] : desktop.source
+      const source = identifyKeikoDistributionSource(registry)
+      return {
+        channel: preferences?.channel ?? desktop.channel,
+        currentVersion: desktop.appVersion,
+        currentServiceVersion: this.currentVersion,
+        registry,
+        ...(source ? { source } : {}),
+        sourceType: 'oss-distribution',
+        product: 'desktop',
+        target: desktop.target,
+      }
+    }
     const bundle = currentServiceBundle()
     if (bundle) {
       const installation = currentServiceInstallation()
-      return { channel: preferences?.channel ?? installation?.current.channel ?? 'stable', currentVersion: this.currentVersion,
-        registry: directRegistry(process.env.KEIKO_REGISTRY ?? installation?.current.source ?? DEFAULT_DISTRIBUTION_SOURCE),
-        sourceType: 'oss-distribution', product: 'service', target: bundle.manifest.target }
+      const preferred = preferences?.source ? KEIKO_DISTRIBUTION_SOURCES[preferences.source] : undefined
+      const registry = directRegistry(environmentDistributionSource() ?? preferred ?? installation?.current.source ?? DEFAULT_DISTRIBUTION_SOURCE)
+      const source = identifyKeikoDistributionSource(registry)
+      return {
+        channel: preferences?.channel ?? installation?.current.channel ?? 'stable',
+        currentVersion: this.currentVersion,
+        registry,
+        ...(source ? { source } : {}),
+        sourceType: 'oss-distribution',
+        product: 'service',
+        target: bundle.manifest.target,
+      }
     }
     if (!isSea()) return { channel: preferences?.channel ?? 'stable', currentVersion: this.currentVersion,
       registry: normalizeUpdateRegistry(process.env.npm_config_registry ?? process.env.NPM_CONFIG_REGISTRY ?? 'https://registry.npmjs.org/'),
@@ -71,11 +115,17 @@ export class SystemSettingsService {
     const direct = resolveDirectInstallation(currentNativeArtifactRoot())
     const target = KEIKO_DISTRIBUTION_TARGETS.find((value) => value === `${process.platform}-${process.arch}`)
     if (!target) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '当前平台没有可查询的完整服务包。')
+    const preferred = preferences?.source ? KEIKO_DISTRIBUTION_SOURCES[preferences.source] : undefined
+    const registry = directRegistry(environmentDistributionSource() ?? preferred ?? DEFAULT_DISTRIBUTION_SOURCE)
+    const source = identifyKeikoDistributionSource(registry)
     return {
       channel: preferences?.channel ?? direct?.channel ?? 'stable',
       currentVersion: this.currentVersion,
-      registry: directRegistry(process.env.KEIKO_REGISTRY ?? DEFAULT_DISTRIBUTION_SOURCE),
-      sourceType: 'legacy-oss', product: 'service', target,
+      registry,
+      ...(source ? { source } : {}),
+      sourceType: 'legacy-oss',
+      product: 'service',
+      target,
     }
   }
 

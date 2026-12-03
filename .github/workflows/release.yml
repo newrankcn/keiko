@@ -21,6 +21,11 @@ on:
         required: true
         default: false
         type: boolean
+      publish_oss:
+        description: 'Sync release artifacts and channels to Aliyun OSS when secrets are configured'
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -39,6 +44,9 @@ jobs:
       linux_targets: ${{ steps.meta.outputs.linux_targets }}
       macos_targets: ${{ steps.meta.outputs.macos_targets }}
       windows_targets: ${{ steps.meta.outputs.windows_targets }}
+      linux_targets_key: ${{ steps.meta.outputs.linux_targets_key }}
+      macos_targets_key: ${{ steps.meta.outputs.macos_targets_key }}
+      windows_targets_key: ${{ steps.meta.outputs.windows_targets_key }}
       build_desktop: ${{ steps.meta.outputs.build_desktop }}
     steps:
       - name: Checkout repository
@@ -87,12 +95,19 @@ jobs:
             console.error('At least one target must be selected')
             process.exit(1)
           }
+          const linuxTargets = selected.filter((t) => t.startsWith('linux-'))
+          const macosTargets = selected.filter((t) => t.startsWith('darwin-'))
+          const windowsTargets = selected.filter((t) => t.startsWith('win32-'))
+          const cacheKey = (list) => [...list].sort().join('_')
           const out = [
             `version=${version}`,
             `tag=${tag}`,
-            `linux_targets=${selected.filter((t) => t.startsWith('linux-')).join(',')}`,
-            `macos_targets=${selected.filter((t) => t.startsWith('darwin-')).join(',')}`,
-            `windows_targets=${selected.filter((t) => t.startsWith('win32-')).join(',')}`,
+            `linux_targets=${linuxTargets.join(',')}`,
+            `macos_targets=${macosTargets.join(',')}`,
+            `windows_targets=${windowsTargets.join(',')}`,
+            `linux_targets_key=${cacheKey(linuxTargets)}`,
+            `macos_targets_key=${cacheKey(macosTargets)}`,
+            `windows_targets_key=${cacheKey(windowsTargets)}`,
             `build_desktop=${process.env.INPUT_DESKTOP === 'false' ? 'false' : 'true'}`,
           ].join('\n') + '\n'
           fs.appendFileSync(process.env.GITHUB_OUTPUT, out)
@@ -146,6 +161,16 @@ jobs:
           name: keiko-core-${{ needs.build-core.outputs.version }}
           path: .keiko-release
 
+      - name: Cache Node.js and ripgrep archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/keiko/node-archives
+            ~/.cache/keiko/ripgrep-archives
+          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-${{ needs.build-core.outputs.linux_targets_key }}
+          restore-keys: |
+            keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-
+
       - name: Assemble Linux service bundles
         env:
           TARGETS: ${{ needs.build-core.outputs.linux_targets }}
@@ -196,6 +221,16 @@ jobs:
         with:
           name: keiko-core-${{ needs.build-core.outputs.version }}
           path: .keiko-release
+
+      - name: Cache Node.js and ripgrep archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/keiko/node-archives
+            ~/Library/Caches/keiko/ripgrep-archives
+          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-${{ needs.build-core.outputs.macos_targets_key }}
+          restore-keys: |
+            keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-
 
       - name: Assemble macOS service bundles
         env:
@@ -304,6 +339,16 @@ jobs:
         with:
           name: keiko-core-${{ needs.build-core.outputs.version }}
           path: .keiko-release
+
+      - name: Cache Node.js and ripgrep archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/keiko/cache/node-archives
+            ~/AppData/Local/keiko/cache/ripgrep-archives
+          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-${{ needs.build-core.outputs.windows_targets_key }}
+          restore-keys: |
+            keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-
 
       - name: Assemble Windows service bundles
         env:
@@ -429,3 +474,93 @@ jobs:
               --target "${GITHUB_SHA}"
           fi
           gh release upload channels .keiko-release/github-release/channels/* --clobber
+
+      - name: Check Aliyun OSS sync configuration
+        id: oss_meta
+        env:
+          SHOULD_PUBLISH_OSS: ${{ github.event_name == 'push' || inputs.publish_oss == true }}
+          OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          OSS_BUCKET: ${{ secrets.ALIYUN_OSS_BUCKET }}
+          OSS_REGION: ${{ secrets.ALIYUN_OSS_REGION }}
+        run: |
+          if [[ "$SHOULD_PUBLISH_OSS" != "true" ]]; then
+            echo "Aliyun OSS sync disabled for this workflow run."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          present=0
+          [[ -n "$OSS_ACCESS_KEY_ID" ]] && present=$((present + 1))
+          [[ -n "$OSS_ACCESS_KEY_SECRET" ]] && present=$((present + 1))
+          [[ -n "$OSS_BUCKET" ]] && present=$((present + 1))
+          [[ -n "$OSS_REGION" ]] && present=$((present + 1))
+          if [[ $present -eq 0 ]]; then
+            echo "Aliyun OSS secrets are not configured; skipping OSS mirror sync."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ $present -lt 4 ]]; then
+            echo "::error::Incomplete Aliyun OSS secrets: ALIYUN_OSS_ACCESS_KEY_ID, ALIYUN_OSS_ACCESS_KEY_SECRET, ALIYUN_OSS_BUCKET, and ALIYUN_OSS_REGION must all be set."
+            exit 1
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install Aliyun ossutil v2
+        if: steps.oss_meta.outputs.enabled == 'true'
+        run: |
+          OSSUTIL_VERSION="2.4.1"
+          curl -fsSL "https://gosspublic.alicdn.com/ossutil/v2/${OSSUTIL_VERSION}/ossutil-${OSSUTIL_VERSION}-linux-amd64.zip" -o /tmp/ossutil.zip
+          unzip -q /tmp/ossutil.zip -d /tmp/ossutil-extract
+          chmod 755 "/tmp/ossutil-extract/ossutil-${OSSUTIL_VERSION}-linux-amd64/ossutil"
+          sudo mv "/tmp/ossutil-extract/ossutil-${OSSUTIL_VERSION}-linux-amd64/ossutil" /usr/local/bin/ossutil
+          rm -rf /tmp/ossutil.zip /tmp/ossutil-extract
+          ossutil version
+
+      - name: Fetch existing Aliyun OSS channels
+        if: steps.oss_meta.outputs.enabled == 'true'
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          OSS_BUCKET: ${{ secrets.ALIYUN_OSS_BUCKET }}
+          OSS_REGION: ${{ secrets.ALIYUN_OSS_REGION }}
+          OSS_ENDPOINT_OVERRIDE: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
+        run: |
+          export OSS_ENDPOINT="${OSS_ENDPOINT_OVERRIDE:-oss-${OSS_REGION}.aliyuncs.com}"
+          mkdir -p .keiko-release/existing-oss-channels
+          for target in linux-x64 linux-arm64 darwin-arm64 darwin-x64 win32-x64 win32-arm64; do
+            mkdir -p ".keiko-release/existing-oss-channels/${target}/channels"
+            ossutil cp -r -f \
+              "oss://${OSS_BUCKET}/keiko/releases/${target}/channels/" \
+              ".keiko-release/existing-oss-channels/${target}/channels/" \
+              --include '*.json' || true
+          done
+
+      - name: Stage Aliyun OSS release assets
+        if: steps.oss_meta.outputs.enabled == 'true'
+        run: |
+          pnpm run release:stage:oss \
+            --version "${{ needs.build-core.outputs.version }}" \
+            --merge-channels-dir .keiko-release/existing-oss-channels
+
+      - name: Upload versioned artifacts and channels to Aliyun OSS
+        if: steps.oss_meta.outputs.enabled == 'true'
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          OSS_BUCKET: ${{ secrets.ALIYUN_OSS_BUCKET }}
+          OSS_REGION: ${{ secrets.ALIYUN_OSS_REGION }}
+          OSS_ENDPOINT_OVERRIDE: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
+        run: |
+          export OSS_ENDPOINT="${OSS_ENDPOINT_OVERRIDE:-oss-${OSS_REGION}.aliyuncs.com}"
+          # 1. 先上传不可变版本产物、manifest.json 与 SHA256SUMS，确认全部成功后再推进渠道指针；对象显式设为公共读。
+          ossutil cp -r -f \
+            .keiko-release/oss-release/immutable/ \
+            "oss://${OSS_BUCKET}/keiko/releases/" \
+            --acl public-read \
+            --cache-control "public, max-age=31536000, immutable"
+          # 2. 最后上传各平台渠道指针与国内镜像版安装脚本，设置公共读与 no-cache 确保客户端及时发现新版本。
+          ossutil cp -r -f \
+            .keiko-release/oss-release/channels/ \
+            "oss://${OSS_BUCKET}/keiko/releases/" \
+            --acl public-read \
+            --cache-control "no-cache"

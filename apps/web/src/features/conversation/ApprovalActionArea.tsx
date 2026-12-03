@@ -6,6 +6,7 @@ import { parseSecretBindingApprovalSummary, parseVaultWriteApprovalSummary } fro
 import { Check, Clock, Loader2, Lock, ShieldAlert, X } from 'lucide-react'
 import { Button } from '../../ui/button.js'
 import { getVault, resolveApproval } from '../../models/gateway/api.js'
+import { usePermission } from '../auth/usePermission.js'
 import { Input } from '../../ui/input.js'
 import { CodeBlock } from '../../ui/code-block.js'
 import { Trace } from '../../ui/trace.js'
@@ -89,6 +90,7 @@ export function ApprovalActionArea({
   approval,
   onResolved,
 }: ApprovalActionAreaProps) {
+  const canApprove = usePermission('chat:approve')
   const [submitting, setSubmitting] = useState<boolean>(false)
   const [vault, setVault] = useState<VaultView>()
   const [vaultError, setVaultError] = useState('')
@@ -219,12 +221,14 @@ export function ApprovalActionArea({
       title="需要授权"
       subtitle={<span className="font-mono text-[11px] font-normal text-muted-foreground">(ID: {approval.id.slice(0, 10)})</span>}
       expiresAt={approval.expiresAt}
-      footnote="本次允许仅对上述具体调用有效，不会永久修改工作区策略。"
+      footnote={canApprove
+        ? '本次允许仅对上述具体调用有效，不会永久修改工作区策略。'
+        : '当前账号缺少工具审批权限（chat:approve），请联系有权限的成员处理。'}
       actions={<>
         <Button
           variant="outline"
           size="sm"
-          disabled={submitting}
+          disabled={!canApprove || submitting}
           onClick={() => handleDecision('reject')}
           className="h-8 gap-1 border-border text-[12px] text-destructive hover:bg-card hover:text-destructive"
         >
@@ -235,7 +239,7 @@ export function ApprovalActionArea({
         <Button
           variant="default"
           size="sm"
-          disabled={submitting || incompleteVaultApproval || (needsVault && !vault)}
+          disabled={!canApprove || submitting || incompleteVaultApproval || (needsVault && !vault)}
           onClick={() => handleDecision('approve')}
           className="h-8 gap-1 text-[12px] shadow-xs"
         >

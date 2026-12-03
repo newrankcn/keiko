@@ -23,7 +23,7 @@ export function registerApprovalRoutes(
     }
   }
 
-  app.post('/v1/approvals/:approvalId/decision', async (request: FastifyRequest) => {
+  app.post('/v1/approvals/:approvalId/decision', { config: { requiredPermission: 'chat:approve' } }, async (request: FastifyRequest) => {
     const { approvalId } = request.params as { approvalId: string }
     return serializeDecision(approvalId, async () => {
       const body = request.body as { decision: ApprovalDecision; vault?: VaultApprovalInput }

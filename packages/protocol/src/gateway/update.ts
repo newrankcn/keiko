@@ -1,6 +1,6 @@
 import type { GatewayLaunchCommand } from './native.js'
 import type { KeikoRelease } from './release.js'
-import type { KeikoDistributionTarget, KeikoSelectedDistribution } from './distribution.js'
+import type { KeikoDistributionSourceId, KeikoDistributionTarget, KeikoSelectedDistribution } from './distribution.js'
 
 /** 直接安装 CLI 的归属记录；产物保持不可变，凭据不得写入本记录。 */
 export interface KeikoDirectInstallation {
@@ -24,6 +24,8 @@ export interface SystemSettings {
   currentVersion: string
   /** 实际检查源，不含凭据。 */
   registry: string
+  /** 命中的官方预置发行源标识；使用自定义第三方镜像或普通 npm 安装时省略。 */
+  source?: KeikoDistributionSourceId
   /** 更新归属独立于版本；普通 npm 不从 OSS 自动接管，旧 SEA 继续明确标识。 */
   sourceType?: 'oss-distribution' | 'legacy-oss' | 'npm'
   product?: 'service' | 'desktop'
@@ -34,9 +36,11 @@ export interface SystemSettings {
   revision?: string
 }
 
-/** 页面只允许保存公开支持的三种更新通道。 */
+/** 页面允许保存的更新偏好；至少提供通道或官方预置发行源其中一项。 */
 export interface UpdateSystemSettingsInput {
-  channel: KeikoUpdateChannel
+  channel?: KeikoUpdateChannel
+  /** 仅允许在官方预置发行源（github / newrankcn）之间切换；自定义镜像须通过 CLI 或环境变量配置。 */
+  source?: KeikoDistributionSourceId
 }
 
 /** 一次只读更新检查；完整包附带固定候选，旧 SEA 只查新版信息，普通 npm 不查询远端。 */
@@ -61,12 +65,14 @@ export interface ApplyKeikoUpdateInput {
   candidate?: KeikoSelectedDistribution
 }
 
-/** 更新偏好；页面即时保存通道，CLI 完整更新后保存，registry 记录当次实际源。 */
+/** 更新偏好；页面即时保存通道与预置源，CLI 完整更新后保存，registry 记录当次实际源。 */
 export interface KeikoUpdatePreferences {
   version: 1
   channel: string
   /** 当次源快照；旧值继续可读，但不覆盖环境或默认 OSS 源。 */
   registry: string
+  /** 显式选择的官方预置发行源；省略时兼容旧偏好文件并回退安装记录或默认源。 */
+  source?: KeikoDistributionSourceId
   sourceType?: SystemSettings['sourceType']
 }
 

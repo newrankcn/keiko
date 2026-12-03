@@ -10,26 +10,27 @@ import { parseIfMatch, setEntityTag } from '../concurrency.js'
 /** 管理和业务桥均保持 Bearer 认证；只有准确资源路由标为 publicExtensionAsset。 */
 export function registerExtensionRoutes(app: FastifyInstance, manager: ExtensionManager): void {
   const receivedAt = new WeakMap<object, number>()
-  app.get('/v1/extensions', (_request, reply) => {
+  const manage = { config: { requiredPermission: 'extensions:manage' as const } }
+  app.get('/v1/extensions', manage, (_request, reply) => {
     const list = manager.list()
     setEntityTag(reply, list.settingsRevision)
     return list
   })
-  app.get('/v1/extensions/client-catalog', () => manager.catalog())
-  app.get('/v1/extensions/:id', (request, reply) => {
+  app.get('/v1/extensions/client-catalog', { config: { authenticatedOnly: true } }, () => manager.catalog())
+  app.get('/v1/extensions/:id', manage, (request, reply) => {
     const { id } = request.params as { id: string }, list = manager.list()
     const extension = list.extensions.find((item) => item.extensionId === id)
     if (!extension) throw extensionError('EXTENSION_NOT_FOUND')
     setEntityTag(reply, list.settingsRevision)
     return { extension, settingsRevision: list.settingsRevision }
   })
-  app.post('/v1/extensions/install', async (request) => {
+  app.post('/v1/extensions/install', manage, async (request) => {
     const raw = body<Omit<ExtensionInstallRequest, 'expectedRevision'>>(request.body, ['extensionId', 'source', 'dryRun', 'expectedDigest'])
     const expectedRevision = parseIfMatch(request)
     return manager.install({ ...raw, expectedRevision } as ExtensionInstallRequest)
   })
   // 设置子路径避免合法扩展 ID install 与安装端点重叠。
-  app.post('/v1/extensions/:id/settings', async (request, reply) => {
+  app.post('/v1/extensions/:id/settings', manage, async (request, reply) => {
     const controller = new AbortController()
     const close = () => { if (!reply.raw.writableFinished) controller.abort('connection-closed') }
     reply.raw.once('close', close)
@@ -42,12 +43,12 @@ export function registerExtensionRoutes(app: FastifyInstance, manager: Extension
     }
     finally { reply.raw.removeListener('close', close) }
   })
-  app.get('/v1/extension-host', (_request, reply) => {
+  app.get('/v1/extension-host', manage, (_request, reply) => {
     const status = manager.hostStatus()
     setEntityTag(reply, status.settingsRevision)
     return status
   })
-  app.post('/v1/extension-host/restart', async (request, reply) => {
+  app.post('/v1/extension-host/restart', manage, async (request, reply) => {
     const raw = body<Omit<ExtensionHostRestartRequest, 'expectedRevision'>>(request.body, ['expectedTargetFingerprint'])
     const expectedRevision = parseIfMatch(request)
     if (typeof raw.expectedTargetFingerprint !== 'string') throw extensionError('INVALID_ARGUMENTS')
@@ -55,14 +56,14 @@ export function registerExtensionRoutes(app: FastifyInstance, manager: Extension
     const source = client === 'web' ? 'web' : client === 'cli' ? 'cli' : 'api'
     return reply.status(202).send(await manager.restart({ expectedRevision, expectedTargetFingerprint: raw.expectedTargetFingerprint }, source))
   })
-  app.get('/v1/extension-host/operations/:operationId', (request) => manager.hostOperation((request.params as { operationId: string }).operationId))
-  app.delete('/v1/extensions/:id', async (request, reply) => {
+  app.get('/v1/extension-host/operations/:operationId', manage, (request) => manager.hostOperation((request.params as { operationId: string }).operationId))
+  app.delete('/v1/extensions/:id', manage, async (request, reply) => {
     if (request.body !== undefined) body(request.body, [])
     const expectedRevision = parseIfMatch(request)
     await manager.remove((request.params as { id: string }).id, { expectedRevision })
     return reply.status(200).send(gatewaySuccess(null))
   })
-  app.post('/v1/extensions/:id/commands/:local', { onRequest: async (request) => { receivedAt.set(request, performance.now()) } }, async (request, reply) => {
+  app.post('/v1/extensions/:id/commands/:local', { config: { requiredPermission: 'chat:write' }, onRequest: async (request) => { receivedAt.set(request, performance.now()) } }, async (request, reply) => {
     const input = body<ExtensionClientCallRequest>(request.body, ['expectedActivationId', 'callId', 'input'])
     if (![input.expectedActivationId, input.callId].every((value) => typeof value === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value))) throw extensionError('INVALID_ARGUMENTS')
     assertJsonValue(input.input)
