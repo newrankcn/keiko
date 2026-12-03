@@ -9,6 +9,7 @@ import { useStore } from 'zustand'
 import {
   listProjects,
   createProject,
+  getGatewayHomeDirectory,
   getGatewayStatus,
   listAgents,
   listSessions,
@@ -53,7 +54,7 @@ import { parseLocalFileLink } from '../../ui/file-links.js'
 import { parseSessionPlanLink } from '../../models/workspace/plan-link.js'
 
 import type { SidebarProjectHostActions, SidebarProjectSnapshot } from '@keiko/protocol/extension'
-import { FolderGit2 } from 'lucide-react'
+import { FolderGit2, ShieldAlert } from 'lucide-react'
 import { InternalRegion, ProjectSlot } from '../../runtime/slot-renderer.js'
 import { AppFrame } from '../../features/layout/AppFrame.js'
 import { SidebarResizeHandle } from '../../features/layout/SidebarResizeHandle.js'
@@ -94,10 +95,10 @@ import {
   type RightSidebarExtensionDescriptor,
   type SelectableRightSidebarPage,
 } from '../../models/layout/right-sidebar.js'
-import { resolveWorkspaceRoots } from '../../models/workspace/workspace-roots.js'
+import { resolveFileManagerRoots, resolveWorkspaceRoots } from '../../models/workspace/workspace-roots.js'
 import { subscribeViewport, getViewportWidth, LEFT_SIDEBAR_MIN_WIDTH, RIGHT_SIDEBAR_MIN_WIDTH } from '../../models/layout/viewport.js'
 import { RIGHT_SIDEBAR_DEFAULT_WIDTH, resolveSidebarLayoutWidths } from '../../models/layout/sidebar-width.js'
-import { usePermission } from '../../features/auth/usePermission.js'
+import { useAnyPermission, usePermission } from '../../features/auth/usePermission.js'
 
 /** 工作台路由装配入口，连接会话模型与各区域的固定操作。 */
 export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
@@ -109,16 +110,17 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const canWriteChat = usePermission('chat:write')
   const canFullAccess = usePermission('chat:full_access')
   const canWriteProjects = usePermission('project:write')
-  const canWriteWorkspace = usePermission('workspace:write')
+  const canReadFileManager = useAnyPermission(['file_manager:read', 'file_manager:write'])
+  const canWriteFileManager = usePermission('file_manager:write')
   const effectiveFileManagerAdapter = useMemo(
-    () => (canWriteWorkspace
+    () => (canWriteFileManager
       ? localFileManagerAdapter
       : {
           listDirectory: localFileManagerAdapter.listDirectory,
           searchFiles: localFileManagerAdapter.searchFiles,
           readFile: localFileManagerAdapter.readFile,
         }),
-    [canWriteWorkspace],
+    [canWriteFileManager],
   )
   const alive = useRef(false)
   useEffect(() => {
@@ -139,6 +141,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const [gitRefreshKey, setGitRefreshKey] = useState(0)
   const [focusedGitRoot, setFocusedGitRoot] = useState<{ path: string; nonce: number } | null>(null)
   const [fileTreeRefreshKey, setFileTreeRefreshKey] = useState(0)
+  const [customFileManagerRoot, setCustomFileManagerRoot] = useState<string | null>(null)
   const [lastFocusedFilePath, setLastFocusedFilePath] = useState<string | null>(null)
   const [draggingLeftWidth, setDraggingLeftWidth] = useState<number | null>(null)
   const [filePanelWidth, setFilePanelWidth] = useState(RIGHT_SIDEBAR_DEFAULT_WIDTH)
@@ -173,6 +176,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     }
     const link = parseLocalFileLink(href)
     if (!link) return
+    if (!canReadFileManager) {
+      toast.error('当前账号缺少文件管理器查看权限（file_manager:read）')
+      return
+    }
     const matchedRoot = findMatchingFileRoot(link.path, fileManagerRootsRef.current)?.path
     setRightSidebar((current) =>
       openOrFocusTab(current, {
@@ -183,7 +190,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
         line: link.line,
       }),
     )
-  }, [])
+  }, [canReadFileManager])
   const handleOpenFileChange = useCallback((path: string, views: readonly ConversationRunView[]) => {
     const view = views[views.length - 1]
     if (!view) return
@@ -256,11 +263,17 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     )
     setLastFocusedFilePath((current) => (current === result.oldPath ? result.path : current))
   }, [])
+  const handleFileRootRenamed = useCallback((result: RenameFileEntryResult) => {
+    setCustomFileManagerRoot(result.path)
+  }, [])
   const handleFileEntryDeleted = useCallback((result: DeleteFileEntryResult) => {
     setRightSidebar((current) =>
       closeFileTabsForPath(current, { path: result.path, kind: result.kind }),
     )
     setLastFocusedFilePath((current) => (current === result.path ? null : current))
+  }, [])
+  const handleFileRootDeleted = useCallback((_result: DeleteFileEntryResult, parentDirectory: string | null) => {
+    setCustomFileManagerRoot(parentDirectory)
   }, [])
   const hasDirtyTabsUnderPath = useCallback((_rootPath: string, _relativePath: string, absolutePath: string) => (
     hasDirtyFileTabsUnderPath(rightSidebarRef.current, absolutePath, 'directory') ||
@@ -301,6 +314,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
 
   // Zustand Store Selectors
   const isGatewayHealthy = useStore(appStore, (state) => state.isGatewayHealthy)
+  const homeDirectory = useStore(appStore, (state) => state.homeDirectory)
   const sessions = useStore(appStore, (state) => state.sessions)
   const lastModelId = useStore(appStore, (state) => state.lastModelId)
   const thinkingSelections = useStore(appStore, (state) => state.thinkingSelections)
@@ -360,6 +374,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
 
   // Store Actions
   const setGatewayHealthy = useStore(appStore, (state) => state.setGatewayHealthy)
+  const setHomeDirectory = useStore(appStore, (state) => state.setHomeDirectory)
   const setAgents = useStore(appStore, (state) => state.setAgents)
   const setProjects = useStore(appStore, (state) => state.setProjects)
   const setSessions = useStore(appStore, (state) => state.setSessions)
@@ -407,6 +422,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   // 选择器只服务于打开时的会话和权限上下文，切换后销毁并取消旧目录请求。
   useEffect(() => { setIsPickingRunDirectory(false) }, [
     effectiveAgentId, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveDraftPermissionMode, isGatewayHealthy,
+  ])
+  // 切换会话、项目、智能体或显式工作目录后，文件管理器回归对应上下文的默认起点（智能体对话默认回到 ~）。
+  useEffect(() => { setCustomFileManagerRoot(null) }, [
+    currentSession?.id, effectiveProject?.id, effectiveWorkDirectory, effectiveAgent?.id,
   ])
 
   // 计算所有启用的可用模型选项
@@ -483,8 +502,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       setIsRefreshingGateway(true)
       try {
         if (verifyGateway) {
-          await getGatewayStatus()
+          const status = await getGatewayStatus()
           if (!alive.current || gatewayInitRequest.current !== request) return
+          setHomeDirectory(status.homeDirectory ?? getGatewayHomeDirectory())
+        } else {
+          const cachedHome = getGatewayHomeDirectory()
+          if (cachedHome) setHomeDirectory(cachedHome)
         }
         setGatewayHealthy(true)
         const [agentList, loadedProjects, loadedProviders] = await Promise.all([
@@ -513,7 +536,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       }
     })()
     return request.promise
-  }, [setGatewayHealthy, setProjects, setAgents, refreshSessions, onAuthenticationRequired])
+  }, [setGatewayHealthy, setHomeDirectory, setProjects, setAgents, refreshSessions, onAuthenticationRequired])
 
   const prepareGatewayAndInitialize = useCallback(async () => {
     try {
@@ -860,18 +883,42 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     activeRun?.status === 'interrupted'
 
 
-  // 将当前项目/工作目录投影为通用文件管理器根目录列表（与 Agent / Session 权限状态解耦）。
-  const fileManagerRoots = useMemo(
+  // 工作区目录集合专供 PromptComposer 多仓分支与 Git 变更面板使用，不随文件管理器起点或切换目录变化。
+  const workspaceRoots = useMemo(
     () => resolveWorkspaceRoots({ session: currentSession, effectiveProject, effectiveWorkDirectory, effectiveAgent }),
     [currentSession, effectiveProject, effectiveWorkDirectory, effectiveAgent],
   )
-  fileManagerRootsRef.current = fileManagerRoots
+  // 文件管理器根目录集合：项目会话挂载项目文件夹，智能体非项目对话默认直接从 ~ 开始并支持手动切根。
+  const fileManagerRoots = useMemo(
+    () => resolveFileManagerRoots({
+      session: currentSession,
+      effectiveProject,
+      effectiveWorkDirectory,
+      homeDirectory,
+      customRoot: customFileManagerRoot,
+    }),
+    [currentSession, effectiveProject, effectiveWorkDirectory, homeDirectory, customFileManagerRoot],
+  )
+  fileManagerRootsRef.current = useMemo(
+    () => [...fileManagerRoots, ...workspaceRoots],
+    [fileManagerRoots, workspaceRoots],
+  )
+  const defaultFileManagerRootTooltip = effectiveProject
+    ? '恢复项目文件夹'
+    : effectiveWorkDirectory
+      ? '恢复当前工作目录'
+      : '回到用户主目录 (~)'
   const gitDirectory = effectiveWorkDirectory ?? effectiveProject?.directory ?? effectiveAgent?.workspace ?? null
   const gitAccess = useMemo(
     () => (currentSession ? { sessionId: currentSession.id } : { permissionMode: effectiveDraftPermissionMode }),
     [currentSession, effectiveDraftPermissionMode],
   )
-  const fileManagerAvailable = fileManagerRoots.length > 0
+  const fileManagerAvailable = canReadFileManager && fileManagerRoots.length > 0
+  const fileManagerUnavailableReason = !canReadFileManager
+    ? ('no-permission' as const)
+    : fileManagerRoots.length === 0
+      ? ('no-root' as const)
+      : undefined
   const gitAvailable = Boolean(gitDirectory && effectiveAgent)
   const handleOpenFileManagerFile = useCallback((target: { root: string; path: string; initialMode?: 'edit' | 'preview' }) => {
     setRightSidebar((current) =>
@@ -1086,7 +1133,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
         }} />
     )}
     workspace={effectiveAgent?.workspace}
-    workspaceRoots={fileManagerRoots}
+    workspaceRoots={workspaceRoots}
     onFocusGitRoot={gitAvailable ? handleFocusGitRoot : undefined}
     gitRefreshKey={gitRefreshKey}
     isPickingDirectory={isPickingRunDirectory}
@@ -1109,17 +1156,31 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const renderRightTabContent = (tab: RenderableRightSidebarTab, active: boolean) => {
     if (tab.kind === 'builtin') {
       if (tab.pageId === 'file-manager') {
+        if (!canReadFileManager) {
+          return (
+            <aside aria-label="文件管理器" className="flex h-full min-h-0 w-full flex-col items-center justify-center gap-2 bg-card p-6 text-center text-[12px] text-muted-foreground">
+              <ShieldAlert aria-hidden="true" className="h-5 w-5" />
+              <p>当前账号缺少文件管理器查看权限（file_manager:read）。</p>
+            </aside>
+          )
+        }
         return <InternalRegion slot="sidebar.right.tab" id="file-manager" fallback={FileManagerPanel}
           props={{
             roots: fileManagerRoots,
             adapter: effectiveFileManagerAdapter,
+            homeDirectory,
+            isCustomRoot: customFileManagerRoot !== null,
+            defaultRootTooltip: defaultFileManagerRootTooltip,
             activeFilePath: lastFocusedFilePath,
             autoRefreshSignal: isRunActive || hasQueuedInputs,
             refreshKey: fileTreeRefreshKey,
             hasDirtyTabsUnderPath,
+            onChangeRoot: setCustomFileManagerRoot,
             onOpenFile: handleOpenFileManagerFile,
             onEntryRenamed: handleFileEntryRenamed,
+            onRootRenamed: handleFileRootRenamed,
             onEntryDeleted: handleFileEntryDeleted,
+            onRootDeleted: handleFileRootDeleted,
             onMutated: () => setGitRefreshKey((value) => value + 1),
           }} />
       }
@@ -1146,7 +1207,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       // 上下文变化时按 key 重建侧栏，避免沿用旧会话的改动、差异或提交信息；项目文件夹增删由内部增量同步。
       return <InternalRegion slot="sidebar.right.tab" id="git" fallback={GitChangesPanel}
         key={JSON.stringify([effectiveAgent.id, gitAccess])} props={{
-          agentId: effectiveAgent.id, directory: gitDirectory, roots: fileManagerRoots, access: gitAccess,
+          agentId: effectiveAgent.id, directory: gitDirectory, roots: workspaceRoots, access: gitAccess,
           modelId: effectiveModelId ?? undefined, isRunning: isRunActive || hasQueuedInputs,
           refreshKey: gitRefreshKey, focusedRootPath: focusedGitRoot?.path ?? null, focusedRootNonce: focusedGitRoot?.nonce ?? 0,
           onChanged: () => setGitRefreshKey((value) => value + 1),
@@ -1154,7 +1215,15 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     }
     if (tab.kind === 'file') {
       if (!tab.planId) {
-        const matchedRoot = fileManagerRoots.find((item) => item.path === tab.root) ?? findMatchingFileRoot(tab.path, fileManagerRoots)
+        if (!canReadFileManager) {
+          return (
+            <aside aria-label="文件查看" className="flex h-full min-h-0 w-full flex-col items-center justify-center gap-2 bg-card p-6 text-center text-[12px] text-muted-foreground">
+              <ShieldAlert aria-hidden="true" className="h-5 w-5" />
+              <p>当前账号缺少文件管理器查看权限（file_manager:read），无法查看或编辑本地文件。</p>
+            </aside>
+          )
+        }
+        const matchedRoot = fileManagerRoots.find((item) => item.path === tab.root) ?? findMatchingFileRoot(tab.path, fileManagerRootsRef.current)
         const targetRoot = tab.root ?? matchedRoot?.path ?? previewDirectory ?? gitDirectory ?? null
         const rootInCurrentSet = targetRoot ? fileManagerRoots.find((item) => item.path === targetRoot) : undefined
         const rootLabel = rootInCurrentSet
@@ -1196,7 +1265,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   }
   const right = <InternalRegion slot="sidebar.right" fallback={RightSidebar} props={{
     wide: isWide, open: rightSidebar.open, tabs: rightSidebar.tabs, activeTabId: rightSidebar.activeTabId,
-    fileManagerAvailable, gitAvailable, gitDirectory, gitRootCount: fileManagerRoots.length, sessionId: currentSession?.id ?? null, agentId: effectiveAgent?.id ?? null,
+    fileManagerAvailable, fileManagerUnavailableReason, gitAvailable, gitDirectory, gitRootCount: workspaceRoots.length, sessionId: currentSession?.id ?? null, agentId: effectiveAgent?.id ?? null,
     width: visibleFilePanelWidth, onSelectTab: handleSelectRightTab, onCloseTab: handleCloseRightTab,
     onNewTab: handleNewRightTab, onSelectPage: handleSelectRightPage, onSyncExtensions: handleSyncRightExtensions,
     onCloseSidebar: handleCloseRightSidebar, renderTabContent: renderRightTabContent,

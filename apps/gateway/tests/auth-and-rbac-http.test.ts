@@ -727,7 +727,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(response.statusCode).not.toBe(404)
   })
 
-  it('decouples workspace:write (file-manager) from git:write (git commit/push/message)', async () => {
+  it('decouples file_manager:read / file_manager:write from git:write and removes workspace:write', async () => {
     const env = createFakeDeps()
     const app = await buildServer(env.serverDeps)
     cleanups.push(async () => {
@@ -745,14 +745,42 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(bootRes.statusCode).toBe(201)
     const adminJwt = bootRes.json().data.token as string
 
-    const workspaceRoleRes = await app.inject({
+    // /v1/gateway/status 返回宿主机用户主目录 homeDirectory
+    const statusRes = await app.inject({
+      method: 'GET',
+      url: '/v1/gateway/status',
+      headers: { authorization: `Bearer ${adminJwt}` },
+    })
+    expect(statusRes.statusCode).toBe(200)
+    expect(typeof statusRes.json().data.homeDirectory).toBe('string')
+    expect((statusRes.json().data.homeDirectory as string).length).toBeGreaterThan(0)
+
+    // 旧权限码 workspace:write 已移除，创建角色时必须拒绝
+    const legacyRoleRes = await app.inject({
       method: 'POST',
       url: '/v1/roles',
       headers: { authorization: `Bearer ${adminJwt}` },
-      payload: { name: '仅文件编辑', permissions: ['workspace:write'] },
+      payload: { name: '旧工作区写角色', permissions: ['workspace:write'] },
     })
-    expect(workspaceRoleRes.statusCode).toBe(201)
-    const workspaceRoleId = workspaceRoleRes.json().data.role.id as string
+    expect(legacyRoleRes.statusCode).toBe(400)
+
+    const fmReadRoleRes = await app.inject({
+      method: 'POST',
+      url: '/v1/roles',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { name: '文件只读员', permissions: ['file_manager:read'] },
+    })
+    expect(fmReadRoleRes.statusCode).toBe(201)
+    const fmReadRoleId = fmReadRoleRes.json().data.role.id as string
+
+    const fmWriteRoleRes = await app.inject({
+      method: 'POST',
+      url: '/v1/roles',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { name: '文件管理员', permissions: ['file_manager:write'] },
+    })
+    expect(fmWriteRoleRes.statusCode).toBe(201)
+    const fmWriteRoleId = fmWriteRoleRes.json().data.role.id as string
 
     const gitRoleRes = await app.inject({
       method: 'POST',
@@ -767,7 +795,13 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       method: 'POST',
       url: '/v1/users',
       headers: { authorization: `Bearer ${adminJwt}` },
-      payload: { username: 'editor01', nickname: '文件编辑员', password: 'EditorPassword123', roleIds: [workspaceRoleId] },
+      payload: { username: 'fmreader', nickname: '文件只读', password: 'ReaderPassword123', roleIds: [fmReadRoleId] },
+    })
+    await app.inject({
+      method: 'POST',
+      url: '/v1/users',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { username: 'editor01', nickname: '文件编辑员', password: 'EditorPassword123', roleIds: [fmWriteRoleId] },
     })
     await app.inject({
       method: 'POST',
@@ -775,6 +809,12 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       headers: { authorization: `Bearer ${adminJwt}` },
       payload: { username: 'committer01', nickname: 'Git 提交员', password: 'CommitterPassword123', roleIds: [gitRoleId] },
     })
+
+    const readerJwt = (await app.inject({
+      method: 'POST',
+      url: '/v1/auth/login',
+      payload: { username: 'fmreader', password: 'ReaderPassword123' },
+    })).json().data.token as string
 
     const editorJwt = (await app.inject({
       method: 'POST',
@@ -788,7 +828,33 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       payload: { username: 'committer01', password: 'CommitterPassword123' },
     })).json().data.token as string
 
-    // 仅含 workspace:write：文件写入放行，Git 写操作全部返回 403
+    // 仅含 file_manager:read：可读取任意目录（含原 excludedRoots 内的 secretDir），但写操作返回 403
+    const readerTree = await app.inject({
+      method: 'GET',
+      url: `/v1/file-manager/tree?root=${encodeURIComponent(env.secretDir)}`,
+      headers: { authorization: `Bearer ${readerJwt}` },
+    })
+    expect(readerTree.statusCode).toBe(200)
+    expect(readerTree.json().data.parentDirectory).toBe(env.dir)
+    expect(readerTree.json().data.entries.some((entry: { name: string }) => entry.name === 'gateway-token')).toBe(true)
+
+    const readerWriteDenied = await app.inject({
+      method: 'PUT',
+      url: '/v1/file-manager/content',
+      headers: { authorization: `Bearer ${readerJwt}`, 'if-none-match': '*' },
+      payload: { root: env.dir, path: 'denied.txt', content: 'no' },
+    })
+    expect(readerWriteDenied.statusCode).toBe(403)
+    expect(readerWriteDenied.json().code).toBe(52301)
+
+    // 仅含 file_manager:write：读写文件管理器与根目录修改全部放行，Git 写操作全部返回 403
+    const editorReadTree = await app.inject({
+      method: 'GET',
+      url: `/v1/file-manager/tree?root=${encodeURIComponent(env.dir)}`,
+      headers: { authorization: `Bearer ${editorJwt}` },
+    })
+    expect(editorReadTree.statusCode).toBe(200)
+
     const editorWriteFile = await app.inject({
       method: 'PUT',
       url: '/v1/file-manager/content',
@@ -796,6 +862,27 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       payload: { root: env.dir, path: 'hello.txt', content: 'hi' },
     })
     expect(editorWriteFile.statusCode).toBe(201)
+
+    // 支持直接重命名和删除根目录本身（path: ""）
+    const rootToModify = path.join(env.dir, 'modifiable-root')
+    fs.mkdirSync(rootToModify)
+    const renameRootRes = await app.inject({
+      method: 'POST',
+      url: '/v1/file-manager/rename',
+      headers: { authorization: `Bearer ${editorJwt}` },
+      payload: { root: rootToModify, path: '', newPath: 'renamed-root' },
+    })
+    expect(renameRootRes.statusCode).toBe(200)
+    const renamedRootPath = renameRootRes.json().data.path as string
+    expect(renamedRootPath).toBe(path.join(env.dir, 'renamed-root'))
+
+    const deleteRootRes = await app.inject({
+      method: 'DELETE',
+      url: `/v1/file-manager/entry?root=${encodeURIComponent(renamedRootPath)}&path=&recursive=true`,
+      headers: { authorization: `Bearer ${editorJwt}` },
+    })
+    expect(deleteRootRes.statusCode).toBe(200)
+    expect(fs.existsSync(renamedRootPath)).toBe(false)
 
     for (const [url, payload] of [
       ['/v1/system/git-commit', { agentId: 'main', path: env.dir, message: 'feat: test', includeUnstaged: true }],
@@ -812,7 +899,15 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       expect(denied.json().code).toBe(52301)
     }
 
-    // 仅含 git:write：文件写入返回 403，Git 写操作全部放行
+    // 仅含 git:write：文件管理器读与写全部返回 403，Git 写操作全部放行
+    const committerReadTree = await app.inject({
+      method: 'GET',
+      url: `/v1/file-manager/tree?root=${encodeURIComponent(env.dir)}`,
+      headers: { authorization: `Bearer ${committerJwt}` },
+    })
+    expect(committerReadTree.statusCode).toBe(403)
+    expect(committerReadTree.json().code).toBe(52301)
+
     const committerWriteFile = await app.inject({
       method: 'PUT',
       url: '/v1/file-manager/content',

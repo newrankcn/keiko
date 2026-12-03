@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronRight,
+  CornerDownRight,
   Ellipsis,
   FilePlus,
   FileText,
@@ -51,6 +52,7 @@ export interface FileTreeNodeProps {
   onToggleDir: (root: FileRootDescriptor, relativePath: string) => void
   onRetryDir: (root: FileRootDescriptor, relativePath: string) => void
   onOpenFile: (root: FileRootDescriptor, entry: FileEntry) => void
+  onSetAsRoot?: (root: FileRootDescriptor, entry: FileEntry) => void
   onCreateFile: (root: FileRootDescriptor, parentRelativePath: string) => void
   onCreateDirectory: (root: FileRootDescriptor, parentRelativePath: string) => void
   onRename: (root: FileRootDescriptor, entry: FileEntry) => void
@@ -70,6 +72,7 @@ export function FileTreeNode({
   onToggleDir,
   onRetryDir,
   onOpenFile,
+  onSetAsRoot,
   onCreateFile,
   onCreateDirectory,
   onRename,
@@ -83,9 +86,10 @@ export function FileTreeNode({
   const isActiveFile = !isDirectory && activeFilePath === entry.path
   const paddingLeft = depth * 14 + 8
 
+  const hasNavigationActions = isDirectory && Boolean(onSetAsRoot)
   const hasCreateActions = isDirectory && (capabilities.canCreateFile || capabilities.canCreateDirectory)
   const hasModifyActions = capabilities.canRename || capabilities.canDelete
-  const hasMenuActions = !isSymlink && (hasCreateActions || hasModifyActions)
+  const hasMenuActions = !isSymlink && (hasNavigationActions || hasCreateActions || hasModifyActions)
 
   return (
     <li>
@@ -157,6 +161,15 @@ export function FileTreeNode({
               onClick={(event) => event.stopPropagation()}
               onCloseAutoFocus={(event) => event.preventDefault()}
             >
+              {hasNavigationActions && (
+                <>
+                  <DropdownMenuItem onSelect={() => onSetAsRoot?.(root, entry)}>
+                    <CornerDownRight className="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>设为当前根目录</span>
+                  </DropdownMenuItem>
+                  {(hasCreateActions || hasModifyActions) && <DropdownMenuSeparator />}
+                </>
+              )}
               {hasCreateActions && (
                 <>
                   {capabilities.canCreateFile && (
@@ -237,6 +250,7 @@ export function FileTreeNode({
                     onToggleDir={onToggleDir}
                     onRetryDir={onRetryDir}
                     onOpenFile={onOpenFile}
+                    onSetAsRoot={onSetAsRoot}
                     onCreateFile={onCreateFile}
                     onCreateDirectory={onCreateDirectory}
                     onRename={onRename}

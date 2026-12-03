@@ -65,7 +65,7 @@ export const PERMISSION_GROUPS: readonly PermissionGroupDefinition[] = [
   },
 ] as const
 
-/** 全量原子权限点定义表（16 项，按需演进扩展）。 */
+/** 全量原子权限点定义表（17 项，按需演进扩展）。 */
 export const PERMISSIONS = [
   {
     code: 'chat:write',
@@ -93,10 +93,18 @@ export const PERMISSIONS = [
     description: '新建、编辑、删除项目，以及创建和删除项目 Git 工作树。',
   },
   {
-    code: 'workspace:write',
+    code: 'file_manager:read',
     group: 'workbench',
-    label: '工作区文件编辑',
-    description: '在文件管理器中保存、新建、重命名、删除文件与目录，以及唤起目录选择器。',
+    label: '文件管理器查看',
+    description: '在文件管理器中浏览宿主机目录、搜索文件名路径及读取文件内容（无特权目录限制）。',
+    highRisk: true,
+  },
+  {
+    code: 'file_manager:write',
+    group: 'workbench',
+    label: '文件管理器编辑与修改',
+    description: '在文件管理器中新建、编辑保存、重命名、删除文件与目录（含根目录修改，无特权目录限制）。',
+    highRisk: true,
   },
   {
     code: 'git:write',
@@ -184,7 +192,6 @@ export const DEFAULT_MEMBER_PERMISSIONS: readonly PermissionCode[] = [
   'chat:write',
   'chat:approve',
   'project:write',
-  'workspace:write',
   'git:write',
 ]
 

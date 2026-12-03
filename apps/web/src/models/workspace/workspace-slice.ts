@@ -23,6 +23,8 @@ import { LEFT_SIDEBAR_DEFAULT_WIDTH, normalizeLeftSidebarWidth } from '../layout
 /** Desktop 的 Agent、Session 与可选目录来源状态。 */
 export interface WorkspaceSlice {
   isGatewayHealthy: boolean
+  /** Gateway 宿主机用户主目录真实路径（`~` 展开结果）。 */
+  homeDirectory: string | null
   agents: AgentSummary[]
   defaultAgentId: string
   /** 项目资料；会话归属以服务端 projectId 为准。 */
@@ -43,6 +45,7 @@ export interface WorkspaceSlice {
   setLeftSidebarWidth: (width: number) => void
 
   setGatewayHealthy: (isHealthy: boolean) => void
+  setHomeDirectory: (homeDirectory: string | null) => void
   setAgents: (agents: AgentSummary[], defaultAgentId?: string) => void
   setProjects: (projects: Project[]) => void
   setSessions: (sessions: Session[]) => void
@@ -54,6 +57,7 @@ export interface WorkspaceSlice {
 
 export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice> = (set, get) => ({
   isGatewayHealthy: false,
+  homeDirectory: null,
   agents: [],
   defaultAgentId: 'main',
   projects: [],
@@ -77,6 +81,8 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
   },
 
   setGatewayHealthy: (isGatewayHealthy) => set({ isGatewayHealthy }),
+
+  setHomeDirectory: (homeDirectory) => set({ homeDirectory }),
 
   setAgents: (agents, defaultAgentId) => {
     set({
