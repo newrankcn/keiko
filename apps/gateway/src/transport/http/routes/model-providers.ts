@@ -12,12 +12,12 @@ import type { ModelProviderService } from '../../../infrastructure/model-provide
 import { principalHasPermission } from '../../../infrastructure/rbac/auth-service.js'
 import { parseIfMatch, setEntityTag } from '../concurrency.js'
 
-/** 注册模型供应商、模型与远端发现管理接口；仅具备 providers:manage 权限时回显明文 API Key。 */
+/** 注册模型供应商、模型与远端发现管理接口；仅具备 provider:manage 权限时回显明文 API Key。 */
 export function registerModelProviderRoutes(
   app: FastifyInstance,
   service: ModelProviderService,
 ): void {
-  const manage = { config: { requiredPermission: 'providers:manage' as const } }
+  const manage = { config: { requiredPermission: 'provider:manage' as const } }
 
   app.get('/v1/model-providers/:providerId/model-thinking-defaults', { config: { authenticatedOnly: true } }, async (request) => {
     const { providerId } = request.params as { providerId: string }
@@ -29,7 +29,7 @@ export function registerModelProviderRoutes(
   })
 
   app.get('/v1/model-providers', { config: { authenticatedOnly: true } }, async (request) => {
-    const canViewApiKey = !request.authPrincipal || principalHasPermission(request.authPrincipal, 'providers:manage')
+    const canViewApiKey = !request.authPrincipal || principalHasPermission(request.authPrincipal, 'provider:manage')
     const providers = service.listProviders()
     if (canViewApiKey) return { providers }
     return {
@@ -37,7 +37,7 @@ export function registerModelProviderRoutes(
     }
   })
 
-  app.put('/v1/agents/:agentId/model', { config: { requiredPermission: 'agents:manage' } }, async (request, reply) => {
+  app.put('/v1/agents/:agentId/model', { config: { requiredPermission: 'agent:manage' } }, async (request, reply) => {
     const { agentId } = request.params as { agentId: string }
     const { modelId } = requireBody<UpdateAgentModelInput>(request.body)
     const agent = service.bindAgentModel(normalizeAgentId(agentId), modelId, parseIfMatch(request))

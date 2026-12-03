@@ -2,27 +2,41 @@ import { describe, expect, it } from 'vitest'
 import {
   ADMIN_ROLE_ID,
   ALL_PERMISSION_CODES,
+  DEFAULT_MEMBER_PERMISSIONS,
   GATEWAY_ERROR_CODES,
   GATEWAY_HTTP_ERRORS,
-  RBAC_PERMISSIONS,
-  RBAC_PERMISSION_GROUPS,
+  PERMISSIONS,
+  PERMISSION_GROUPS,
   getGatewayHttpError,
   isPermissionCode,
-  isValidRbacIdentifier,
-  isValidRbacNickname,
-  isValidRbacPassword,
+  isValidNickname,
+  isValidPassword,
+  isValidRoleId,
   isValidUserId,
   isValidUsername,
   parseGatewayAccessSettings,
 } from '../src/gateway/index.js'
 
-describe('RBAC protocol contracts', () => {
-  it('exposes 14 unique permission codes grouped into workbench and settings', () => {
+describe('Auth & permission protocol contracts', () => {
+  it('exposes 16 unique permission codes grouped into workbench and settings', () => {
     expect(ADMIN_ROLE_ID).toBe('admin')
-    expect(RBAC_PERMISSIONS).toHaveLength(14)
-    expect(new Set(ALL_PERMISSION_CODES).size).toBe(14)
-    const groupIds = new Set(RBAC_PERMISSION_GROUPS.map((group) => group.id))
-    for (const item of RBAC_PERMISSIONS) {
+    expect(PERMISSIONS).toHaveLength(16)
+    expect(new Set(ALL_PERMISSION_CODES).size).toBe(16)
+    expect(isPermissionCode('project:write')).toBe(true)
+    expect(isPermissionCode('workspace:write')).toBe(true)
+    expect(isPermissionCode('git:write')).toBe(true)
+    expect(isPermissionCode('agent:manage')).toBe(true)
+    expect(isPermissionCode('provider:manage')).toBe(true)
+    expect(isPermissionCode('channel:manage')).toBe(true)
+    expect(isPermissionCode('extension:manage')).toBe(true)
+    expect(isPermissionCode('user:manage')).toBe(true)
+    expect(isPermissionCode('role:manage')).toBe(true)
+    expect(isPermissionCode('rbac:manage')).toBe(false)
+    expect(DEFAULT_MEMBER_PERMISSIONS).toContain('project:write')
+    expect(DEFAULT_MEMBER_PERMISSIONS).toContain('workspace:write')
+    expect(DEFAULT_MEMBER_PERMISSIONS).toContain('git:write')
+    const groupIds = new Set(PERMISSION_GROUPS.map((group) => group.id))
+    for (const item of PERMISSIONS) {
       expect(groupIds.has(item.group)).toBe(true)
       expect(isPermissionCode(item.code)).toBe(true)
     }
@@ -50,29 +64,29 @@ describe('RBAC protocol contracts', () => {
     expect(isValidUsername('dev-01')).toBe(false)
     expect(isValidUsername('system')).toBe(false)
 
-    expect(isValidRbacIdentifier('role_dev-1.v2')).toBe(true)
-    expect(isValidRbacIdentifier('Admin')).toBe(false)
-    expect(isValidRbacIdentifier('_bad')).toBe(false)
+    expect(isValidRoleId('role_dev-1.v2')).toBe(true)
+    expect(isValidRoleId('Admin')).toBe(false)
+    expect(isValidRoleId('_bad')).toBe(false)
 
-    expect(isValidRbacNickname('张三')).toBe(true)
-    expect(isValidRbacNickname('研发一号 🚀')).toBe(true)
-    expect(isValidRbacNickname('👨‍👩‍👧‍👦'.repeat(32))).toBe(false)
-    expect(isValidRbacNickname('👨‍👩‍👧‍👦 张三 👩‍💻')).toBe(true)
-    expect(isValidRbacNickname('中'.repeat(32))).toBe(true)
-    expect(isValidRbacNickname('中'.repeat(33))).toBe(false)
-    expect(isValidRbacNickname('   ')).toBe(false)
-    expect(isValidRbacNickname('bad\nname')).toBe(false)
-    expect(isValidRbacNickname('a  b')).toBe(false)
-    expect(isValidRbacNickname('a\u00a0b')).toBe(false)
-    expect(isValidRbacNickname('<script>')).toBe(false)
-    expect(isValidRbacNickname('bad\u202ename')).toBe(false)
-    expect(isValidRbacNickname('\u200b')).toBe(false)
-    expect(isValidRbacNickname('\u200d')).toBe(false)
+    expect(isValidNickname('张三')).toBe(true)
+    expect(isValidNickname('研发一号 🚀')).toBe(true)
+    expect(isValidNickname('👨‍👩‍👧‍👦'.repeat(32))).toBe(false)
+    expect(isValidNickname('👨‍👩‍👧‍👦 张三 👩‍💻')).toBe(true)
+    expect(isValidNickname('中'.repeat(32))).toBe(true)
+    expect(isValidNickname('中'.repeat(33))).toBe(false)
+    expect(isValidNickname('   ')).toBe(false)
+    expect(isValidNickname('bad\nname')).toBe(false)
+    expect(isValidNickname('a  b')).toBe(false)
+    expect(isValidNickname('a\u00a0b')).toBe(false)
+    expect(isValidNickname('<script>')).toBe(false)
+    expect(isValidNickname('bad\u202ename')).toBe(false)
+    expect(isValidNickname('\u200b')).toBe(false)
+    expect(isValidNickname('\u200d')).toBe(false)
 
-    expect(isValidRbacPassword('12345678')).toBe(true)
-    expect(isValidRbacPassword('1234567')).toBe(false)
-    expect(isValidRbacPassword('        ')).toBe(false)
-    expect(isValidRbacPassword('pass\u0000word')).toBe(false)
+    expect(isValidPassword('12345678')).toBe(true)
+    expect(isValidPassword('1234567')).toBe(false)
+    expect(isValidPassword('        ')).toBe(false)
+    expect(isValidPassword('pass\u0000word')).toBe(false)
   })
 
   it('parses gateway.auth settings strictly', () => {

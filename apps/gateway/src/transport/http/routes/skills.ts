@@ -79,7 +79,7 @@ export async function registerSkillRoutes(app: FastifyInstance, skills: SkillMan
     return skills.getDetail(target, query.name, source)
   })
 
-  app.delete('/v1/skills', { config: { requiredPermission: 'agents:manage' } }, async (request, reply) => {
+  app.delete('/v1/skills', { config: { requiredPermission: 'agent:manage' } }, async (request, reply) => {
     const body = requireJsonObject<{ target: unknown; name: unknown }>(request.body, ['target', 'name'])
     if (typeof body.name !== 'string' || !body.name.trim()) throw invalid('name 必填')
     await skills.remove(parseTarget(body.target), body.name)
@@ -95,7 +95,7 @@ export async function registerSkillRoutes(app: FastifyInstance, skills: SkillMan
     )
     directScope.post(
       '/v1/skills/install/stage/upload',
-      { bodyLimit: SKILL_UPLOAD_LIMITS.maxDirectUploadBytes, config: { requiredPermission: 'agents:manage' } },
+      { bodyLimit: SKILL_UPLOAD_LIMITS.maxDirectUploadBytes, config: { requiredPermission: 'agent:manage' } },
       async (request, reply) => {
         if (!Buffer.isBuffer(request.body)) {
           throw Object.assign(new Error('请上传 .zip、.tar.gz、.tgz 或 SKILL.md 原始文件'), { code: 'SKILL_ARCHIVE_INVALID' })
@@ -115,7 +115,7 @@ export async function registerSkillRoutes(app: FastifyInstance, skills: SkillMan
   })
 
   // 大文件分片上传会话（单片 ≤ 768 KiB，天然适配默认 1 MiB Nginx 反向代理）
-  app.post('/v1/skills/install/uploads', { config: { requiredPermission: 'agents:manage' } }, async (request, reply) => {
+  app.post('/v1/skills/install/uploads', { config: { requiredPermission: 'agent:manage' } }, async (request, reply) => {
     const body = requireJsonObject<{ fileName: unknown; totalBytes: unknown }>(request.body, ['fileName', 'totalBytes'])
     if (typeof body.fileName !== 'string' || !body.fileName.trim() || typeof body.totalBytes !== 'number') {
       throw invalid('fileName 与 totalBytes 参数必填')
@@ -132,7 +132,7 @@ export async function registerSkillRoutes(app: FastifyInstance, skills: SkillMan
     )
     chunkScope.put<{ Params: { uploadId: string; index: string } }>(
       '/v1/skills/install/uploads/:uploadId/chunks/:index',
-      { bodyLimit: SKILL_UPLOAD_LIMITS.maxChunkRequestBytes, config: { requiredPermission: 'agents:manage' } },
+      { bodyLimit: SKILL_UPLOAD_LIMITS.maxChunkRequestBytes, config: { requiredPermission: 'agent:manage' } },
       async (request) => {
         if (!Buffer.isBuffer(request.body)) throw invalid('分片内容必须为 application/octet-stream 二进制')
         if (!/^\d+$/.test(request.params.index)) throw invalid('分片序号必须为非负整数')
@@ -141,7 +141,7 @@ export async function registerSkillRoutes(app: FastifyInstance, skills: SkillMan
     )
   })
 
-  app.post<{ Params: { uploadId: string } }>('/v1/skills/install/uploads/:uploadId/complete', { config: { requiredPermission: 'agents:manage' } }, async (request, reply) => {
+  app.post<{ Params: { uploadId: string } }>('/v1/skills/install/uploads/:uploadId/complete', { config: { requiredPermission: 'agent:manage' } }, async (request, reply) => {
     const controller = new AbortController()
     const onClose = () => { if (!reply.raw.writableFinished) controller.abort() }
     reply.raw.once('close', onClose)
@@ -153,13 +153,13 @@ export async function registerSkillRoutes(app: FastifyInstance, skills: SkillMan
     }
   })
 
-  app.delete<{ Params: { uploadId: string } }>('/v1/skills/install/uploads/:uploadId', { config: { requiredPermission: 'agents:manage' } }, async (request, reply) => {
+  app.delete<{ Params: { uploadId: string } }>('/v1/skills/install/uploads/:uploadId', { config: { requiredPermission: 'agent:manage' } }, async (request, reply) => {
     await skills.abortChunkedUpload(request.params.uploadId)
     return reply.status(200).send(gatewaySuccess(null))
   })
 
   // 公网 HTTP(S) 来源拉取并预检
-  app.post('/v1/skills/install/stage/http', { config: { requiredPermission: 'agents:manage' } }, async (request, reply) => {
+  app.post('/v1/skills/install/stage/http', { config: { requiredPermission: 'agent:manage' } }, async (request, reply) => {
     const body = requireJsonObject<{ url: unknown }>(request.body, ['url'])
     if (typeof body.url !== 'string' || !body.url.trim()) throw invalid('url 参数必填')
     const controller = new AbortController()
@@ -174,7 +174,7 @@ export async function registerSkillRoutes(app: FastifyInstance, skills: SkillMan
   })
 
   // 提交确认安装（--copy 原子落盘）
-  app.post('/v1/skills/install/commit', { config: { requiredPermission: 'agents:manage' } }, async (request, reply) => {
+  app.post('/v1/skills/install/commit', { config: { requiredPermission: 'agent:manage' } }, async (request, reply) => {
     const body = requireJsonObject<{
       stageId: unknown
       skillNames: unknown
@@ -207,7 +207,7 @@ export async function registerSkillRoutes(app: FastifyInstance, skills: SkillMan
     }
   })
 
-  app.delete<{ Params: { stageId: string } }>('/v1/skills/install/stages/:stageId', { config: { requiredPermission: 'agents:manage' } }, async (request, reply) => {
+  app.delete<{ Params: { stageId: string } }>('/v1/skills/install/stages/:stageId', { config: { requiredPermission: 'agent:manage' } }, async (request, reply) => {
     await skills.discardStage(request.params.stageId)
     return reply.status(200).send(gatewaySuccess(null))
   })

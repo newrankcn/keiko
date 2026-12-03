@@ -105,7 +105,7 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
     return listSystemDirectories(dependencies.workspaceService, typeof query.path === 'string' ? query.path : homedir(), mode)
   })
 
-  app.post('/v1/system/pick-directory', { config: { requiredPermission: ['workspace:write', 'projects:write', 'agents:manage'] } }, async (request: FastifyRequest) => {
+  app.post('/v1/system/pick-directory', { config: { requiredPermission: ['workspace:write', 'project:write', 'agent:manage'] } }, async (request: FastifyRequest) => {
     const body = (request.body || {}) as { prompt?: string }
     return pickDirectoryNative(body.prompt)
   })

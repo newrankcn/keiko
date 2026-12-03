@@ -14,7 +14,7 @@ export function registerChannelRoutes(
   manager: ChannelManager,
   configuration?: ChannelConfigurationService,
 ): void {
-  const manage = { config: { requiredPermission: 'channels:manage' as const } }
+  const manage = { config: { requiredPermission: 'channel:manage' as const } }
   if (configuration) {
     app.get('/v1/channels/wecom/config', manage, async (_request, reply) => {
       reply.header('Cache-Control', 'no-store')

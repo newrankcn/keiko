@@ -70,7 +70,7 @@ export type GatewayCapability =
   | 'system-update'
   | 'system-backup'
   | 'secret-vault'
-  | 'rbac'
+  | 'user-auth'
 
 /** Gateway 支持的模型调用协议；Claude 和 Gemini 使用各自原生 API。 */
 export type ModelProviderApi = 'openai-responses' | 'openai-chat-completions' | 'anthropic-messages' | 'google-generative-ai'
@@ -641,8 +641,8 @@ export const GATEWAY_ERROR_CODES = {
   AUTH_INVALID_CREDENTIALS: 'AUTH_INVALID_CREDENTIALS',
   USER_DISABLED: 'USER_DISABLED',
   AUTH_RATE_LIMITED: 'AUTH_RATE_LIMITED',
-  RBAC_ALREADY_INITIALIZED: 'RBAC_ALREADY_INITIALIZED',
-  RBAC_NOT_INITIALIZED: 'RBAC_NOT_INITIALIZED',
+  AUTH_ALREADY_INITIALIZED: 'AUTH_ALREADY_INITIALIZED',
+  AUTH_NOT_INITIALIZED: 'AUTH_NOT_INITIALIZED',
   USER_NOT_FOUND: 'USER_NOT_FOUND',
   USER_ID_CONFLICT: 'USER_ID_CONFLICT',
   USERNAME_CONFLICT: 'USERNAME_CONFLICT',
