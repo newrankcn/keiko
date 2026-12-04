@@ -584,7 +584,7 @@ jobs:
                 --cache-control "$cache_control" \
                 --bigfile-threshold 10485760 \
                 --part-size 4194304 \
-                --jobs 4 \
+                --job 4 \
                 --parallel 6 \
                 --connect-timeout 30 \
                 --read-timeout 120 \

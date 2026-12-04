@@ -1,6 +1,3 @@
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 import Database from 'better-sqlite3'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ADMIN_ROLE_ID, ALL_PERMISSION_CODES, GATEWAY_ERROR_CODES, isValidUserId } from '@keiko/protocol/gateway'
@@ -8,11 +5,11 @@ import { migrateStorage } from '../src/infrastructure/database/storage-initializ
 import { deriveJwtSecret, hashPassword, signJwt, verifyJwt, verifyPassword } from '../src/infrastructure/rbac/jwt.js'
 import { RbacStore } from '../src/infrastructure/rbac/rbac-store.js'
 
-function createTempDb(): { db: Database.Database; dir: string } {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-rbac-store-'))
-  const db = new Database(path.join(dir, 'keiko.sqlite'))
+/** 创建已执行 global 迁移的内存 SQLite 实例，避免测试期间受宿主机磁盘 fsync 抖动影响。 */
+function createMemoryDb(): Database.Database {
+  const db = new Database(':memory:')
   migrateStorage(db, 'global')
-  return { db, dir }
+  return db
 }
 
 function captureCode(fn: () => unknown): string | undefined {
@@ -32,8 +29,8 @@ describe('RbacStore & JWT', () => {
   })
 
   it('migrates global schema to user_version 6 and seeds admin/member/viewer roles', () => {
-    const { db, dir } = createTempDb()
-    cleanups.push(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }) })
+    const db = createMemoryDb()
+    cleanups.push(() => { db.close() })
 
     expect(db.pragma('user_version', { simple: true })).toBe(6)
     const store = new RbacStore(db)
@@ -63,8 +60,8 @@ describe('RbacStore & JWT', () => {
   })
 
   it('generates usr_ userIds, enforces username/nickname rules, optimistic locking, and last-admin protection', async () => {
-    const { db, dir } = createTempDb()
-    cleanups.push(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }) })
+    const db = createMemoryDb()
+    cleanups.push(() => { db.close() })
     const store = new RbacStore(db)
     const hash = await hashPassword('AdminPass123!')
 
