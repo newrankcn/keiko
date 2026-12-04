@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { getDefaultThinkingLevel, getModelThinkingLevels, type ThinkingLevel, type ThinkingMode } from '@keiko/protocol/domain'
+import { getDefaultThinkingLevel, getModelThinkingLevels, type ReasoningSummary, type ThinkingLevel, type ThinkingMode } from '@keiko/protocol/domain'
 import type { ModelConfigView, ModelProviderView } from '@keiko/protocol/gateway'
 import { gatewayClient } from '../../models/gateway/api.js'
 
@@ -8,6 +8,7 @@ export function useModelThinking(provider: ModelProviderView | undefined, modelI
   const [levels, setLevels] = useState<ThinkingLevel[]>([])
   const [defaultLevel, setDefaultLevel] = useState<ThinkingLevel>('off')
   const [mode, setMode] = useState<ThinkingMode | undefined>()
+  const [reasoningSummary, setReasoningSummary] = useState<ReasoningSummary>('off')
   const [maxOutputTokens, setMaxOutputTokens] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -20,6 +21,8 @@ export function useModelThinking(provider: ModelProviderView | undefined, modelI
     setLevels(saved ? getModelThinkingLevels(saved) : [])
     setDefaultLevel(saved ? getDefaultThinkingLevel(saved) : 'off')
     setMode(saved?.thinkingMode)
+    // 内置目录不提供推理摘要默认值，未保存时按关闭处理。
+    setReasoningSummary(saved?.reasoningSummary ?? 'off')
     setError(null)
     edited.current = false
     if (!providerId || !providerApi) {
@@ -57,7 +60,7 @@ export function useModelThinking(provider: ModelProviderView | undefined, modelI
     return () => { clearTimeout(timer); controller.abort() }
   }, [providerId, providerApi, modelId, editing])
   return {
-    levels, defaultLevel, mode, maxOutputTokens, loading, error,
+    levels, defaultLevel, mode, reasoningSummary, maxOutputTokens, loading, error,
     onChange(next: ThinkingLevel[], value: ThinkingLevel) {
       edited.current = true
       setLevels(next)
@@ -66,6 +69,9 @@ export function useModelThinking(provider: ModelProviderView | undefined, modelI
     onModeChange(value: ThinkingMode) {
       edited.current = true
       setMode(value)
+    },
+    onReasoningSummaryChange(value: ReasoningSummary) {
+      setReasoningSummary(value)
     },
     onMaxOutputTokensChange(value: string) {
       maxOutputTokensEdited.current = true

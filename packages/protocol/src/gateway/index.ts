@@ -106,6 +106,8 @@ export interface ModelConfigView {
   thinkingMode?: import('../domain/model.js').ThinkingMode
   /** 新任务未显式选择时使用的等级。 */
   defaultThinkingLevel?: import('../domain/model.js').ThinkingLevel
+  /** 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 */
+  reasoningSummary?: import('../domain/model.js').ReasoningSummary
   /** 单个模型配置的乐观锁修订令牌（不透明字符串，回传至 If-Match）。 */
   revision?: string
 }
@@ -159,6 +161,8 @@ export interface CreateModelConfigInput {
   thinkingMode?: import('../domain/model.js').ThinkingMode
   /** 新任务未显式选择时使用的等级。 */
   defaultThinkingLevel?: import('../domain/model.js').ThinkingLevel
+  /** 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 */
+  reasoningSummary?: import('../domain/model.js').ReasoningSummary
 }
 
 /** 模型 ID 不可原地修改；`contextWindow: null` 清除上限，省略保持原值；`maxOutputTokens` 必填字段不允许清空。 */
@@ -173,6 +177,8 @@ export interface UpdateModelConfigInput {
   thinkingMode?: import('../domain/model.js').ThinkingMode | null
   /** null 清除默认等级。 */
   defaultThinkingLevel?: import('../domain/model.js').ThinkingLevel | null
+  /** 仅 openai-responses 协议支持；null 清除显式值并回到默认关闭。 */
+  reasoningSummary?: import('../domain/model.js').ReasoningSummary | null
 }
 
 /** 模型供应商远端发现接口返回的最小模型信息。 */

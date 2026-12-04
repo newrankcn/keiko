@@ -117,3 +117,46 @@ describe('SettingsManager gateway.auth credential validation', () => {
     }))).toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
   })
 })
+
+describe('SettingsManager model reasoningSummary validation', () => {
+  function settingsWith(api: string, reasoningSummary: unknown) {
+    return {
+      version: 1 as const,
+      modelProviders: [{
+        id: 'openai',
+        name: 'OpenAI',
+        api,
+        baseUrl: 'https://api.openai.com/v1',
+        enabled: true,
+        models: [{
+          id: 'gpt-5.2',
+          name: 'GPT 5.2',
+          enabled: true,
+          capabilities: ['tools'],
+          maxOutputTokens: 128000,
+          reasoningSummary,
+        }],
+      }],
+    }
+  }
+
+  it('accepts off and auto for openai-responses models', () => {
+    expect(() => validateSettingsSchema(settingsWith('openai-responses', 'off'))).not.toThrow()
+    expect(() => validateSettingsSchema(settingsWith('openai-responses', 'auto'))).not.toThrow()
+  })
+
+  it('rejects unknown reasoning summary values', () => {
+    expect(captureCode(() => validateSettingsSchema(settingsWith('openai-responses', 'detailed'))))
+      .toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+    expect(captureCode(() => validateSettingsSchema(settingsWith('openai-responses', null))))
+      .toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+  })
+
+  it('rejects reasoning summary on protocols other than openai-responses', () => {
+    for (const api of ['openai-chat-completions', 'anthropic-messages', 'google-generative-ai']) {
+      expect(captureCode(() => validateSettingsSchema(settingsWith(api, 'off'))))
+        .toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+    }
+  })
+})
+

@@ -399,6 +399,7 @@ type ConversationQuery = ConversationPageInput
 | `contextUsage` | `ConversationContextUsage` |  |
 | `performance` | `SessionPerformance` |  |
 | `inputQueue` | `SessionInputSnapshot` |  |
+| `currentTaskGroup` | `SessionTaskGroup &#124; null` | 当前会话优先展示的任务组（active 优先，否则最近 paused，否则 null）。 |
 
 ### ConversationToolView
 
@@ -469,6 +470,7 @@ type ConversationQuery = ConversationPageInput
 | `thinkingLevels?` | `("off" &#124; "minimal" &#124; "low" &#124; "medium" &#124; "high" &#124; "xhigh" &#124; "max")[] &#124; undefined` | 可选择的 Pi 思考等级；空数组禁用思考控制。 |
 | `thinkingMode?` | `ThinkingMode &#124; undefined` | 仅 Claude 原生协议支持；省略时尝试读取内置目录。 |
 | `defaultThinkingLevel?` | `"off" &#124; "minimal" &#124; "low" &#124; "medium" &#124; "high" &#124; "xhigh" &#124; "max" &#124; undefined` | 新任务未显式选择时使用的等级。 |
+| `reasoningSummary?` | `ReasoningSummary &#124; undefined` | 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 |
 
 ### CreateModelProviderInput
 
@@ -1408,6 +1410,7 @@ type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string
 | `thinkingLevels?` | `("off" &#124; "minimal" &#124; "low" &#124; "medium" &#124; "high" &#124; "xhigh" &#124; "max")[] &#124; undefined` | 可选择的 Pi 思考等级；空数组禁用思考控制。 |
 | `thinkingMode?` | `ThinkingMode &#124; undefined` | 仅 Claude 原生协议支持；省略时尝试读取内置目录。 |
 | `defaultThinkingLevel?` | `"off" &#124; "minimal" &#124; "low" &#124; "medium" &#124; "high" &#124; "xhigh" &#124; "max" &#124; undefined` | 新任务未显式选择时使用的等级。 |
+| `reasoningSummary?` | `ReasoningSummary &#124; undefined` | 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 |
 | `revision?` | `string &#124; undefined` | 单个模型配置的乐观锁修订令牌（不透明字符串，回传至 If-Match）。 |
 
 ### ModelProviderView
@@ -2061,6 +2064,7 @@ type SetAgentAccessModeInput = UpdateAgentAccessModeInput
 | `thinkingLevels?` | `("off" &#124; "minimal" &#124; "low" &#124; "medium" &#124; "high" &#124; "xhigh" &#124; "max")[] &#124; undefined` |  |
 | `thinkingMode?` | `ThinkingMode &#124; null &#124; undefined` |  |
 | `defaultThinkingLevel?` | `"off" &#124; "minimal" &#124; "low" &#124; "medium" &#124; "high" &#124; "xhigh" &#124; "max" &#124; null &#124; undefined` | null 清除默认等级。 |
+| `reasoningSummary?` | `ReasoningSummary &#124; null &#124; undefined` | 仅 openai-responses 协议支持；null 清除显式值并回到默认关闭。 |
 
 ### UpdateModelProviderInput
 

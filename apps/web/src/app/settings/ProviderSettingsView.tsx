@@ -866,6 +866,7 @@ function ModelDialog({
   const [enabled, setEnabled] = useState(true)
   const [contextWindow, setContextWindow] = useState('')
   const thinking = useModelThinking(editor?.provider, id, editing)
+  const isOpenAIResponses = editor?.provider.api === 'openai-responses'
   const displayName = name || formatModelName(id)
   const parsedMaxOutputTokens = parsePositiveInteger(thinking.maxOutputTokens)
   const [capabilities, setCapabilities] = useState<Set<ModelCapability>>(new Set(['tools']))
@@ -898,6 +899,10 @@ function ModelDialog({
           thinkingLevels: thinking.levels,
           defaultThinkingLevel: thinking.defaultLevel,
           ...(thinking.mode ? { thinkingMode: thinking.mode } : {}),
+          // 仅在偏离已保存值时提交，未改动时保持配置与指纹稳定。
+          ...(isOpenAIResponses && thinking.reasoningSummary !== (editing.reasoningSummary ?? 'off')
+            ? { reasoningSummary: thinking.reasoningSummary === 'off' ? null : thinking.reasoningSummary }
+            : {}),
           contextWindow: parsedContextWindow ?? null,
         }, editing.revision)
       } else {
@@ -910,6 +915,7 @@ function ModelDialog({
           thinkingLevels: thinking.levels,
           defaultThinkingLevel: thinking.defaultLevel,
           ...(thinking.mode ? { thinkingMode: thinking.mode } : {}),
+          ...(isOpenAIResponses && thinking.reasoningSummary === 'auto' ? { reasoningSummary: 'auto' as const } : {}),
           ...(parsedContextWindow !== undefined ? { contextWindow: parsedContextWindow } : {}),
         })
       }
@@ -1008,7 +1014,9 @@ function ModelDialog({
           </div>
           <ModelThinkingFields levels={thinking.levels} defaultLevel={thinking.defaultLevel}
             mode={thinking.mode} isClaude={editor?.provider.api === 'anthropic-messages'}
-            loading={thinking.loading} error={thinking.error} onChange={thinking.onChange} onModeChange={thinking.onModeChange} />
+            reasoningSummary={thinking.reasoningSummary} isOpenAIResponses={isOpenAIResponses}
+            loading={thinking.loading} error={thinking.error} onChange={thinking.onChange} onModeChange={thinking.onModeChange}
+            onReasoningSummaryChange={thinking.onReasoningSummaryChange} />
           <CheckField checked={enabled} onChange={setEnabled} label="启用模型" />
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>

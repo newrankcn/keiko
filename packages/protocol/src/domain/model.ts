@@ -18,6 +18,17 @@ export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhig
 /** Claude 思考请求的原生协议模式。 */
 export type ThinkingMode = 'adaptive' | 'budget'
 
+/**
+ * OpenAI Responses 推理摘要请求模式；仅 `openai-responses` 协议生效。
+ * `off` 表示请求体省略 `reasoning.summary`，供应商不返回推理摘要；`auto` 交由 Pi 按现有逻辑请求摘要。
+ */
+export type ReasoningSummary = 'off' | 'auto'
+
+/** 校验外部输入的推理摘要模式；不接受未知字符串或空值。 */
+export function isReasoningSummary(value: unknown): value is ReasoningSummary {
+  return value === 'off' || value === 'auto'
+}
+
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number]
 
 /** 校验外部输入的思考等级；不接受未知字符串或空值。 */
