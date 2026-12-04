@@ -1,5 +1,5 @@
-﻿#requires -Version 5.1
-<# 安装完整 Windows 平台产物并启动 Gateway；CliOnly 保留仅安装命令的方式。 #>
+#requires -Version 5.1
+<# Legacy SEA Windows installer for Keiko; -CliOnly installs only the CLI without starting Gateway. #>
 [CmdletBinding()]
 param(
     [string] $Version,
@@ -15,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 $keikoWork = $null
 
 function Get-KeikoAuthorization([Uri] $Address) {
-    # 每次请求都按真实 URL 匹配用户 npmrc，重定向不会携带上一主机的 Authorization。
+    # Match user npmrc per target URL so redirects never forward Authorization headers to another host.
     if ($env:KEIKO_REGISTRY_AUTH -and $Address.AbsoluteUri.StartsWith($Registry, [StringComparison]::Ordinal)) {
         return $env:KEIKO_REGISTRY_AUTH
     }
@@ -65,7 +65,7 @@ function Assert-KeikoBase64([string] $Value) {
 }
 
 function Assert-KeikoVersion([string] $Value) {
-    # 与发布端相同的完整 SemVer 边界，不接受范围、构建元数据或数字前导零。
+    # Enforce the same strict SemVer grammar as the release pipeline (no ranges, build metadata, or leading numeric zeros).
     if ($Value.Length -gt 256 -or $Value -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') { throw 'Specify a complete SemVer without build metadata' }
     $prerelease = $Matches[4]
     if ($prerelease) {
@@ -126,7 +126,7 @@ function Read-KeikoJson([string] $File) {
 }
 
 function Test-KeikoArchive([string] $Archive, [string] $Prefix = '') {
-    # tar 的目录清单和类型清单均在写入文件前检查；不允许链接、盘符或父目录跳转。
+    # Validate archive paths and entry types before extraction; reject links, drive letters, and parent traversal.
     $entries = @(& tar.exe -tf $Archive)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect archive paths' }
     $seen = @{}
@@ -184,7 +184,7 @@ try {
     $metadataFile = Join-Path $keikoWork 'metadata.json'
     if (-not $Version) {
         $tag = if ($Channel -ceq 'stable') { 'latest' } else { $Channel }
-        # 从完整包元数据读取通道，兼容不提供 /包名/通道 查询的 registry。
+        # Read dist-tags from full package metadata for registries that do not serve /package/channel routes.
         Receive-KeikoFile ($Registry + 'keiko') $metadataFile
         $metadata = Read-KeikoJson $metadataFile
         if ($metadata.name -cne 'keiko' -or $metadata.'dist-tags' -isnot [PSCustomObject]) { throw 'Invalid Keiko version metadata' }
@@ -194,7 +194,7 @@ try {
         Assert-KeikoVersion $Version
     }
     $packageName = '@keiko/native-win32-' + $arch
-    # 平台包同样从 versions 中精确选取版本，下载地址与摘要必须来自同一条记录。
+    # Select the exact platform package version record so tarball URL and checksum come from the same entry.
     Receive-KeikoFile ($Registry + $packageName.Replace('/', '%2F')) $metadataFile
     $packageMetadata = Read-KeikoJson $metadataFile
     $metadata = $packageMetadata.versions.$Version

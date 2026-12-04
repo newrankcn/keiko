@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import type { CreateMcpServerInput, McpServerView } from '@keiko/protocol/gateway'
-import type { McpToolDescriptor, McpTransportConfig } from '@keiko/protocol/domain'
+import type { McpProtocolMode, McpToolDescriptor, McpTransportConfig } from '@keiko/protocol/domain'
 import { ArrowLeft, KeyRound, Plus, Power, RefreshCw, Save, TestTube2, Trash2 } from 'lucide-react'
 import { Button } from '../../ui/button.js'
 import { Input } from '../../ui/input.js'
@@ -25,12 +25,14 @@ export function McpManager({ onClose }: { onClose: () => void }) {
   const [tools, setTools] = useState<McpToolDescriptor[]>([])
   const [busy, setBusy] = useState(false)
   const [createType, setCreateType] = useState<TransportType>('streamable-http')
+  const [createProtocol, setCreateProtocol] = useState<McpProtocolMode>('auto')
   const [newId, setNewId] = useState('')
   const [newName, setNewName] = useState('')
   const [newEndpoint, setNewEndpoint] = useState('https://')
   const [newArgs, setNewArgs] = useState('')
   const [newCredentialKeys, setNewCredentialKeys] = useState('')
   const [editType, setEditType] = useState<TransportType>('streamable-http')
+  const [editProtocol, setEditProtocol] = useState<McpProtocolMode>('auto')
   const [editName, setEditName] = useState('')
   const [editEndpoint, setEditEndpoint] = useState('')
   const [editArgs, setEditArgs] = useState('')
@@ -59,6 +61,7 @@ export function McpManager({ onClose }: { onClose: () => void }) {
       return
     }
     setEditType(selected.transport.type)
+    setEditProtocol(selected.transport.protocol ?? 'auto')
     setEditName(selected.name)
     setEditEndpoint(selected.transport.type === 'stdio' ? selected.transport.command : selected.transport.url)
     setEditArgs(selected.transport.type === 'stdio' ? selected.transport.args.join('\n') : '')
@@ -88,13 +91,15 @@ export function McpManager({ onClose }: { onClose: () => void }) {
 
   const create = async () => runBusy(async () => {
     const credentialKeys = splitLines(newCredentialKeys)
+    const protocolOption = createProtocol === '2026-07-28' ? { protocol: createProtocol } : {}
     const transport: McpTransportConfig = createType === 'stdio'
-      ? { type: 'stdio', command: newEndpoint, args: splitLines(newArgs), environmentKeys: credentialKeys }
-      : { type: 'streamable-http', url: newEndpoint, headerKeys: credentialKeys }
+      ? { type: 'stdio', command: newEndpoint, args: splitLines(newArgs), environmentKeys: credentialKeys, ...protocolOption }
+      : { type: 'streamable-http', url: newEndpoint, headerKeys: credentialKeys, ...protocolOption }
     const input: CreateMcpServerInput = { id: newId, name: newName, transport }
     const server = await createMcpServer(input)
     setServers((items) => [...items, server])
     setSelectedId(server.id)
+    setCreateProtocol('auto')
     setNewId('')
     setNewName('')
     setNewEndpoint(createType === 'stdio' ? '' : 'https://')
@@ -106,9 +111,10 @@ export function McpManager({ onClose }: { onClose: () => void }) {
     if (!selected) return
     await runBusy(async () => {
       const credentialKeys = splitLines(editCredentialKeys)
+      const protocolOption = editProtocol === '2026-07-28' ? { protocol: editProtocol } : {}
       const transport: McpTransportConfig = editType === 'stdio'
-        ? { type: 'stdio', command: editEndpoint, args: splitLines(editArgs), environmentKeys: credentialKeys }
-        : { type: 'streamable-http', url: editEndpoint, headerKeys: credentialKeys }
+        ? { type: 'stdio', command: editEndpoint, args: splitLines(editArgs), environmentKeys: credentialKeys, ...protocolOption }
+        : { type: 'streamable-http', url: editEndpoint, headerKeys: credentialKeys, ...protocolOption }
       replaceServer(await updateMcpServer(selected.id, { expectedVersion: selected.version, name: editName, transport }))
       toast.success('连接配置已保存')
     })
@@ -147,7 +153,7 @@ export function McpManager({ onClose }: { onClose: () => void }) {
     if (!selected) return
     await runBusy(async () => {
       const result = await testMcpServer(selected.id)
-      toast.success(`连接成功${result.serverName ? `：${result.serverName}` : ''}`)
+      toast.success(`连接成功（协议版本 ${result.protocolVersion}${result.serverName ? ` · ${result.serverName}` : ''}）`)
       await refreshServers()
     })
   }
@@ -213,8 +219,12 @@ export function McpManager({ onClose }: { onClose: () => void }) {
               </div>
               <Input placeholder="Server ID" value={newId} onChange={(event) => setNewId(event.target.value)} />
               <Input placeholder="显示名称" value={newName} onChange={(event) => setNewName(event.target.value)} />
-              <Input placeholder={createType === 'stdio' ? '可执行命令' : 'Streamable HTTP URL'} value={newEndpoint} onChange={(event) => setNewEndpoint(event.target.value)} />
+              <Input placeholder={createType === 'stdio' ? '可执行命令（参数填在下方）' : 'Streamable HTTP URL'} value={newEndpoint} onChange={(event) => setNewEndpoint(event.target.value)} />
               {createType === 'stdio' && <textarea className="min-h-20 w-full rounded border bg-background p-2 text-sm" placeholder="参数，每行一个" value={newArgs} onChange={(event) => setNewArgs(event.target.value)} />}
+              <select aria-label="新增 MCP 协议版本" value={createProtocol} onChange={(event) => setCreateProtocol(event.target.value as McpProtocolMode)} className="h-9 w-full rounded border border-input bg-background px-2 text-sm">
+                <option value="auto">协议：自动协商（默认）</option>
+                <option value="2026-07-28">协议：MCP 2026-07-28（无状态）</option>
+              </select>
               <textarea className="min-h-16 w-full rounded border bg-background p-2 text-sm" placeholder={`${createType === 'stdio' ? '环境变量' : 'Header'} 字段名，每行一个`} value={newCredentialKeys} onChange={(event) => setNewCredentialKeys(event.target.value)} />
               <Button className="w-full" onClick={create} disabled={busy || !newId || !newName || !newEndpoint}><Plus className="h-4 w-4" />新增 Server</Button>
             </div>
@@ -242,6 +252,10 @@ export function McpManager({ onClose }: { onClose: () => void }) {
                   <Input value={editEndpoint} onChange={(event) => setEditEndpoint(event.target.value)} aria-label={editType === 'stdio' ? '命令' : 'URL'} />
                 </div>
                 {editType === 'stdio' && <textarea className="min-h-20 w-full rounded border bg-background p-2 text-sm" value={editArgs} onChange={(event) => setEditArgs(event.target.value)} aria-label="stdio 参数" />}
+                <select aria-label="编辑 MCP 协议版本" value={editProtocol} onChange={(event) => setEditProtocol(event.target.value as McpProtocolMode)} disabled={busy} className="h-9 w-full rounded border border-input bg-background px-2 text-sm">
+                  <option value="auto">协议：自动协商（默认）</option>
+                  <option value="2026-07-28">协议：MCP 2026-07-28（无状态）</option>
+                </select>
                 <textarea className="min-h-16 w-full rounded border bg-background p-2 text-sm" value={editCredentialKeys} onChange={(event) => setEditCredentialKeys(event.target.value)} aria-label="凭据字段名" />
                 <Button variant="outline" onClick={saveConfiguration} disabled={busy}><Save className="h-4 w-4" />保存连接配置</Button>
               </CardContent>

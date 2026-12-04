@@ -137,6 +137,8 @@ export class ModelProviderService {
       ...(input.thinkingMode !== undefined ? { thinkingMode: input.thinkingMode } : {}),
       ...(input.defaultThinkingLevel !== undefined ? { defaultThinkingLevel: input.defaultThinkingLevel } : {}),
       ...(input.reasoningSummary !== undefined ? { reasoningSummary: input.reasoningSummary } : {}),
+      ...(input.strictTools !== undefined ? { strictTools: input.strictTools } : {}),
+      ...(input.promptCacheKeyMode !== undefined ? { promptCacheKeyMode: input.promptCacheKeyMode } : {}),
       ...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
     }
     this.fillModelThinking(provider, model)
@@ -180,6 +182,10 @@ export class ModelProviderService {
     else if (input.defaultThinkingLevel !== undefined) updated.defaultThinkingLevel = input.defaultThinkingLevel
     if (input.reasoningSummary === null) delete updated.reasoningSummary
     else if (input.reasoningSummary !== undefined) updated.reasoningSummary = input.reasoningSummary
+    if (input.strictTools === null) delete updated.strictTools
+    else if (input.strictTools !== undefined) updated.strictTools = input.strictTools
+    if (input.promptCacheKeyMode === null) delete updated.promptCacheKeyMode
+    else if (input.promptCacheKeyMode !== undefined) updated.promptCacheKeyMode = input.promptCacheKeyMode
     if (input.contextWindow === null) {
       delete updated.contextWindow
     } else if (input.contextWindow !== undefined) {
@@ -365,8 +371,10 @@ export class ModelProviderService {
             name: model.name,
             reasoning: getModelThinkingLevels(model).some((level) => level !== 'off'),
             thinkingMode: model.thinkingMode,
-            // 仅显式配置时透传；缺省由 pi-runtime 按关闭处理，保持存量模型配置指纹稳定。
+            // 仅显式配置时透传；缺省由 pi-runtime 按默认处理，保持存量模型配置指纹稳定。
             ...(model.reasoningSummary !== undefined ? { reasoningSummary: model.reasoningSummary } : {}),
+            ...(model.strictTools !== undefined ? { strictTools: model.strictTools } : {}),
+            ...(model.promptCacheKeyMode !== undefined ? { promptCacheKeyMode: model.promptCacheKeyMode } : {}),
             ...(model.thinkingLevels !== undefined || model.defaultThinkingLevel !== undefined ? {
               thinkingLevels: getModelThinkingLevels(model),
               defaultThinkingLevel: getDefaultThinkingLevel(model),
@@ -524,6 +532,8 @@ function computeModelRevision(providerId: string, model: EffectiveModelSetting):
     thinkingMode: model.thinkingMode ?? null,
     defaultThinkingLevel: model.defaultThinkingLevel ?? null,
     reasoningSummary: model.reasoningSummary ?? null,
+    ...(model.strictTools !== undefined ? { strictTools: model.strictTools } : {}),
+    ...(model.promptCacheKeyMode !== undefined ? { promptCacheKeyMode: model.promptCacheKeyMode } : {}),
     contextWindow: model.contextWindow ?? null,
   })
 }

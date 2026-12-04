@@ -909,6 +909,8 @@ Session 内不可变文件描述：id、kind、fileName、mimeType、byteSize、
 | `thinkingMode` | `ThinkingMode` | 否 | 仅 Claude 原生协议支持；省略时尝试读取内置目录。 |
 | `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | 否 | 新任务未显式选择时使用的等级。 |
 | `reasoningSummary` | `"off" \| "auto"` | 否 | 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 |
+| `strictTools` | `boolean` | 否 | 仅 google-generative-ai / openai-responses / openai-chat-completions 支持；省略沿用 Pi 默认。 |
+| `promptCacheKeyMode` | `"auto" \| "enabled" \| "disabled"` | 否 | 仅 openai-responses / openai-chat-completions 支持；省略沿用 Pi 默认。 |
 
 关联类型：[ModelCapability](#modelcapability)、[ThinkingMode](#thinkingmode)。
 
@@ -991,6 +993,8 @@ Session 内不可变文件描述：id、kind、fileName、mimeType、byteSize、
 | `thinkingMode` | `ThinkingMode` | 否 | 仅 Claude 原生协议支持；省略时尝试读取内置目录。 |
 | `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | 否 | 新任务未显式选择时使用的等级。 |
 | `reasoningSummary` | `"off" \| "auto"` | 否 | 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 |
+| `strictTools` | `boolean` | 否 | 仅 google-generative-ai / openai-responses / openai-chat-completions 支持；省略沿用 Pi 默认。 |
+| `promptCacheKeyMode` | `"auto" \| "enabled" \| "disabled"` | 否 | 仅 openai-responses / openai-chat-completions 支持；省略沿用 Pi 默认。 |
 
 关联类型：[ModelCapability](#modelcapability)、[ThinkingMode](#thinkingmode)。
 
@@ -1011,6 +1015,8 @@ Session 内不可变文件描述：id、kind、fileName、mimeType、byteSize、
 | `thinkingMode` | `ThinkingMode \| null` | 否 | Anthropic 原生思考模式 adaptive/budget |
 | `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max" \| null` | 否 | null 清除默认等级。 |
 | `reasoningSummary` | `"off" \| "auto" \| null` | 否 | 仅 openai-responses 协议支持；null 清除显式值并回到默认关闭。 |
+| `strictTools` | `boolean \| null` | 否 | 仅 google-generative-ai / openai-responses / openai-chat-completions 支持；null 清除显式覆盖。 |
+| `promptCacheKeyMode` | `"auto" \| "enabled" \| "disabled" \| null` | 否 | 仅 openai-responses / openai-chat-completions 支持；null 清除显式覆盖。 |
 
 关联类型：[ModelCapability](#modelcapability)、[ThinkingMode](#thinkingmode)。
 
@@ -1066,7 +1072,7 @@ MCP Server 管理 API 的非敏感视图与请求 DTO。
 MCP Server 支持的传输配置；凭据值只存在于凭据存储，不进入此类型。
 
 ```ts
-| { type: 'stdio' command: string args: readonly string[] environmentKeys: readonly string[] } | { type: 'streamable-http' url: string headerKeys: readonly string[] }
+| { type: 'stdio'; command: string; args: readonly string[]; environmentKeys: readonly string[]; protocol?: 'auto' | '2026-07-28' } | { type: 'streamable-http'; url: string; headerKeys: readonly string[]; protocol?: 'auto' | '2026-07-28' }
 ```
 
 源码：[McpTransportConfig](../../../packages/protocol/src/domain/mcp.ts)。

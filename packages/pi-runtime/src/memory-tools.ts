@@ -48,7 +48,7 @@ export function createMemoryTools(memory: AgentMemoryPort, store: SessionStore, 
     },
   }
   return MEMORY_TOOL_NAMES.map((name): Tool => ({
-    version: name === 'memory_write' || name === 'memory_delete' ? 'file-memory-v1' : 'file-memory-v2',
+    version: 'builtin',
     definition: {
       name, description: schemas[name].description,
       effect: name === 'memory_write' || name === 'memory_delete' ? 'write' : 'read',

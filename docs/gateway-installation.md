@@ -88,6 +88,27 @@ keiko uninstall --scope system --json
 
 ## 桌面应用（源码已接，尚未运行验收）
 
+### 桌面安装包下载与首次启动
+
+桌面应用提供 macOS 与 Windows 原生安装包（内含随附服务与运行时，无需预装 Node.js 或 .NET；Linux 请使用上方 CLI/服务安装方式）：
+
+- **国际源（GitHub Releases）**：在 [GitHub Releases](https://github.com/newrankcn/keiko/releases) 选择目标版本并下载对应安装包。
+- **国内镜像源（阿里云 OSS）**：按 `https://niop-github-obj.newrank.cn/keiko/releases/<target>/<version>/<filename>` 下载；对应平台当前最新稳定版本号可从 `https://niop-github-obj.newrank.cn/keiko/releases/<target>/channels/stable.json` 的 `desktop.appVersion` 字段读取。
+
+| 平台 | `<target>` | 安装包文件名（`<filename>`） |
+| --- | --- | --- |
+| macOS（Apple Silicon） | `darwin-arm64` | `Keiko-<version>-darwin-arm64.dmg` |
+| macOS（Intel） | `darwin-x64` | `Keiko-<version>-darwin-x64.dmg` |
+| Windows（x64） | `win32-x64` | `Keiko-<version>-win32-x64-setup.exe` |
+| Windows（ARM64） | `win32-arm64` | `Keiko-<version>-win32-arm64-setup.exe` |
+
+安装与未签名首次启动放行说明：
+
+- **macOS**：双击 `.dmg` 并将 `Keiko.app` 拖入「应用程序（Applications）」后启动。当前预构建包为未签名（unsigned）构建，如首次启动被系统 Gatekeeper 拦截，可前往 **系统设置 → 隐私与安全性** 点击「仍要打开」，或在终端执行 `xattr -dr com.apple.quarantine /Applications/Keiko.app` 后重新打开。
+- **Windows**：双击运行 `-setup.exe` 完成当前用户安装。如触发 Windows SmartScreen 提示，点击「更多信息 → 仍要运行」继续安装。
+
+### 运行机制与更新事务
+
 桌面由独立 `pnpm release:desktop --target <目标>` 消费已完成的固定服务包构建，应用版本读取代码清单，见[独立桌面打包](./build-and-release.md#独立桌面打包)。macOS 载体为 DMG 内的 Keiko.app，复制到 Applications 后打开；Windows 为当前用户 EXE 安装器，程序和快捷方式不要求终端、外部 Node 或 .NET。缺少正式签名身份的产物明确为 unsigned，不能据此宣称已具备正式分发体验。
 
 打开应用只在本次 Gateway 就绪后打开默认浏览器，关闭浏览器不停止服务；菜单栏/托盘可再次打开控制台或复制 Token。Token 只进入显式剪贴板操作，不在 URL 中传递。选择退出会等待所属服务与进程树退出，停机失败可重试；不以隐藏图标表示退出完成。已有同目录服务时先核验归属，用户可选择连接，退出此时只关闭启动应用。

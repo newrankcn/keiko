@@ -273,6 +273,8 @@ Gemini 模型发现使用 `<baseUrl>/models?pageSize=1000` 和 `x-goog-api-key` 
 | body | `thinkingMode` | `ThinkingMode` | 否 | 仅 Claude 原生协议支持；省略时尝试读取内置目录。 |
 | body | `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | 否 | 新任务未显式选择时使用的等级。 |
 | body | `reasoningSummary` | `"off" \| "auto"` | 否 | 仅 openai-responses 协议支持；省略按关闭处理，请求不携带 reasoning.summary。 |
+| body | `strictTools` | `boolean` | 否 | 仅 google-generative-ai / openai-responses / openai-chat-completions 支持；省略沿用 Pi 默认。 |
+| body | `promptCacheKeyMode` | `"auto" \| "enabled" \| "disabled"` | 否 | 仅 openai-responses / openai-chat-completions 支持；省略沿用 Pi 默认。 |
 
 完整请求结构：[CreateModelConfigInput](./schemas.md#createmodelconfiginput)。
 
@@ -311,6 +313,8 @@ data / 行为说明：`201 Created`，返回 `{ model: ModelConfigView }`，包�
 
 `reasoningSummary` 仅 `openai-responses` 协议支持，取值 `off` 或 `auto`：省略或 `off` 时请求体不带 `reasoning.summary`，供应商不返回推理摘要；`auto` 沿用 Pi 现有行为请求摘要。其他协议声明该字段会以 `SETTINGS_INVALID` 拒绝。模型更新请求中 `reasoningSummary: null` 清除显式值并回到默认关闭；显式声明时参与模型配置指纹。
 
+`strictTools` 仅 `google-generative-ai`、`openai-responses` 与 `openai-chat-completions` 协议支持（布尔值），映射到 Pi `compat.supportsStrictMode`；`promptCacheKeyMode` 仅 `openai-responses` 与 `openai-chat-completions` 协议支持（`"auto" | "enabled" | "disabled"`），映射到 Pi `compat.promptCacheKeyMode`。二者省略时沿用 Pi 默认判断且不改变存量配置指纹，更新请求传 `null` 清除显式覆盖；不支持的协议声明上述字段以 `SETTINGS_INVALID` 拒绝。
+
 默认值接口返回 `{ recognized, thinkingLevels, defaultThinkingLevel, thinkingMode?, maxOutputTokens? }`；未知模型 `recognized: false`、`thinkingLevels: []`、`defaultThinkingLevel: "off"`，不猜测模式或输出上限。Provider 查询返回补齐后的有效思考配置与 `maxOutputTokens`（存量 `keiko.json` 缺失时默认补齐为 `128000`）；新增和更新模型时把有效配置保存到普通设置。
 
 ### 更新模型
@@ -340,6 +344,8 @@ data / 行为说明：`201 Created`，返回 `{ model: ModelConfigView }`，包�
 | body | `thinkingMode` | `ThinkingMode \| null` | 否 | Anthropic 原生思考模式 adaptive/budget |
 | body | `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max" \| null` | 否 | null 清除默认等级。 |
 | body | `reasoningSummary` | `"off" \| "auto" \| null` | 否 | 仅 openai-responses 协议支持；null 清除显式值并回到默认关闭 |
+| body | `strictTools` | `boolean \| null` | 否 | 仅 google-generative-ai / openai-responses / openai-chat-completions 支持；null 清除显式覆盖 |
+| body | `promptCacheKeyMode` | `"auto" \| "enabled" \| "disabled" \| null` | 否 | 仅 openai-responses / openai-chat-completions 支持；null 清除显式覆盖 |
 
 完整请求结构：[UpdateModelConfigInput](./schemas.md#updatemodelconfiginput)。
 
