@@ -33,6 +33,24 @@ export const interruptionSignal = interruption.signal;
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 export const archiveName = (name, version) => `${name.replace('@', '').replace('/', '-')}-${version}.tgz`;
 
+/**
+ * 校验 Windows PowerShell 安装脚本字节内容必须无 UTF-8 BOM 且仅含纯 ASCII：
+ * 1. HTTP 响应缺少 charset 时，Windows PowerShell 5.1 的 `irm | iex` 会把 UTF-8 BOM（EF BB BF）解码为 `ï»¿` 并拼在第 1 行前，导致头部 `[CmdletBinding()]/param(...)` 语法解析失败；
+ * 2. 无 BOM 的 `.ps1` 在本地 `-File` 执行时会按系统 ANSI 代码页（中文 Windows 为 GBK/CP936）解码，非 ASCII 字节可能产生乱码或吞掉后续符号。
+ * @param {Buffer | Uint8Array} bytes 安装脚本原始字节
+ * @param {string} label 用于报错定位的文件路径或名称
+ */
+export function assertPowerShellInstallerBytes(bytes, label) {
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    throw new Error(`PowerShell 安装脚本不得包含 UTF-8 BOM（会破坏 irm | iex 解析）：${label}`);
+  }
+  for (let index = 0; index < bytes.length; index++) {
+    if (bytes[index] > 0x7f) {
+      throw new Error(`PowerShell 安装脚本必须保持纯 ASCII（字节偏移 ${index} 存在非 ASCII 字节 0x${bytes[index].toString(16)}）：${label}`);
+    }
+  }
+}
+
 /** 在最后一次异步操作后、提交完整记录前仍检查中断，防止取消后标记构建成功。 */
 export function checkInterrupted() {
   if (interrupted) throw new Error(`操作被 ${interrupted} 中断`);

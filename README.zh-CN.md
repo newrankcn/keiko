@@ -31,18 +31,25 @@ Keiko 支持 **macOS**、**Windows** 与 **Linux (glibc)**（均支持 `x64` 与
 
 ### 方式一：桌面应用（macOS & Windows）
 
-前往 [GitHub Releases](https://github.com/newrankcn/keiko/releases) 下载对应平台安装包：
+按平台下载桌面安装包即可开箱使用（无需预装 Node.js，也无需命令行操作）：
 
-- **macOS**：`Keiko-<version>-darwin-arm64.dmg`（Apple Silicon）或 `Keiko-<version>-darwin-x64.dmg`（Intel）
-- **Windows**：`Keiko-<version>-win32-x64-setup.exe` 或 `Keiko-<version>-win32-arm64-setup.exe`
+- **国际源（GitHub Releases）**：前往 [GitHub Releases](https://github.com/newrankcn/keiko/releases) 下载对应版本安装包
+- **国内镜像源（阿里云 OSS）**：`https://niop-github-obj.newrank.cn/keiko/releases/<target>/<version>/<filename>`（当前最新稳定版本号可查看 `https://niop-github-obj.newrank.cn/keiko/releases/<target>/channels/stable.json`）
 
-启动 **Keiko** 后将自动拉起本地 Gateway，并可通过菜单栏或系统托盘打开 Web 控制台。
+| 平台 | 目标目录（`<target>`） | 安装包文件名（`<filename>`） | 安装方式 |
+| --- | --- | --- | --- |
+| macOS（Apple Silicon） | `darwin-arm64` | `Keiko-<version>-darwin-arm64.dmg` | 打开 `.dmg` 并将 `Keiko.app` 拖入「应用程序」 |
+| macOS（Intel） | `darwin-x64` | `Keiko-<version>-darwin-x64.dmg` | 打开 `.dmg` 并将 `Keiko.app` 拖入「应用程序」 |
+| Windows（x64） | `win32-x64` | `Keiko-<version>-win32-x64-setup.exe` | 双击运行当前用户安装程序 |
+| Windows（ARM64） | `win32-arm64` | `Keiko-<version>-win32-arm64-setup.exe` | 双击运行当前用户安装程序 |
 
-> **说明**：当前预构建桌面安装包为未签名（unsigned）构建，首次启动注意事项与更新说明请查阅 [Gateway 安装与桌面指南](./docs/gateway-installation.md)。
+启动 **Keiko** 后将自动拉起本地 Gateway，并可通过菜单栏或系统托盘打开 Web 控制台；后续可在控制台 **设置 → 版本与更新** 中切换更新源（`GitHub` / `Newrank`）并在线更新桌面应用。（Linux 暂无桌面安装包，请使用下方方式二。）
+
+> **说明**：当前预构建桌面安装包为未签名（unsigned）构建。首次启动若被系统拦截：macOS 可在 **系统设置 → 隐私与安全性** 点击「仍要打开」（或执行 `xattr -dr com.apple.quarantine /Applications/Keiko.app`）；Windows 若弹出 SmartScreen 提示，点击「更多信息 → 仍要运行」。更多说明请查阅 [Gateway 安装与桌面指南](./docs/gateway-installation.md)。
 
 ### 方式二：CLI 与后台服务一键安装（无需预装 Node.js）
 
-直接从 GitHub Releases 下载并安装包含内置运行时的完整服务包与 `keiko` CLI：
+直接从 GitHub Releases 或国内阿里云 OSS 镜像下载并安装包含内置运行时的完整服务包与 `keiko` CLI：
 
 **macOS / Linux (glibc)**（请使用普通服务账号执行，勿整体使用 `sudo`）：
 
@@ -67,6 +74,9 @@ irm https://niop-github-obj.newrank.cn/keiko/releases/install.ps1 | iex
 安装完成后常用管理命令：
 
 ```sh
+keiko gateway start                # 启动后台 Gateway 服务
+keiko gateway stop                 # 停止后台 Gateway 服务
+keiko gateway restart              # 重启后台 Gateway 服务
 keiko gateway status               # 查看服务运行状态与访问地址
 keiko update                       # 按当前更新源与通道升级至最新版本
 keiko update --source newrankcn    # 切换至国内阿里云 OSS 镜像源并升级

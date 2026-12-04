@@ -31,18 +31,25 @@ Keiko supports **macOS**, **Windows**, and **Linux (glibc)** on both `x64` and `
 
 ### Option 1: Desktop App (macOS & Windows)
 
-Download the latest installer from [GitHub Releases](https://github.com/newrankcn/keiko/releases):
+Download the desktop installer for your platform (no local Node.js or terminal setup required):
 
-- **macOS**: `Keiko-<version>-darwin-arm64.dmg` (Apple Silicon) or `Keiko-<version>-darwin-x64.dmg` (Intel)
-- **Windows**: `Keiko-<version>-win32-x64-setup.exe` or `Keiko-<version>-win32-arm64-setup.exe`
+- **Global (GitHub Releases)**: download from the [GitHub Releases](https://github.com/newrankcn/keiko/releases) page
+- **China mirror (Aliyun OSS)**: `https://niop-github-obj.newrank.cn/keiko/releases/<target>/<version>/<filename>` (check the latest stable `<version>` in `https://niop-github-obj.newrank.cn/keiko/releases/<target>/channels/stable.json`)
 
-Launch **Keiko** to start the local Gateway automatically and open the Web Console from the menu bar or system tray.
+| Platform | Target (`<target>`) | Installer (`<filename>`) | How to Install |
+| --- | --- | --- | --- |
+| macOS (Apple Silicon) | `darwin-arm64` | `Keiko-<version>-darwin-arm64.dmg` | Open the `.dmg` and drag `Keiko.app` into **Applications** |
+| macOS (Intel) | `darwin-x64` | `Keiko-<version>-darwin-x64.dmg` | Open the `.dmg` and drag `Keiko.app` into **Applications** |
+| Windows (x64) | `win32-x64` | `Keiko-<version>-win32-x64-setup.exe` | Run the per-user installer |
+| Windows (ARM64) | `win32-arm64` | `Keiko-<version>-win32-arm64-setup.exe` | Run the per-user installer |
 
-> **Note**: Pre-built desktop installers are currently unsigned. See [Gateway Installation & Desktop Guide](./docs/gateway-installation.md) for platform launch details and update instructions.
+Launch **Keiko** to start the local Gateway automatically and open the Web Console from the menu bar or system tray. You can switch update sources (`GitHub` / `Newrank`) and update the desktop app directly in **Settings → Version & Updates**. (Linux has no desktop installer; use Option 2 below.)
+
+> **Note**: Pre-built desktop installers are currently unsigned. On macOS, if blocked on first launch, allow it via **System Settings → Privacy & Security → Open Anyway** (or run `xattr -dr com.apple.quarantine /Applications/Keiko.app`); on Windows SmartScreen, choose **More info → Run anyway**. See [Gateway Installation & Desktop Guide](./docs/gateway-installation.md) for details.
 
 ### Option 2: CLI & Service Installer (No Node.js Required)
 
-Install the self-contained service bundle and `keiko` CLI directly from GitHub Releases:
+Install the self-contained service bundle and `keiko` CLI directly from GitHub Releases or the Aliyun OSS mirror:
 
 **macOS / Linux (glibc)** — run as your normal user (do not wrap the installer with `sudo`):
 
@@ -67,10 +74,13 @@ irm https://niop-github-obj.newrank.cn/keiko/releases/install.ps1 | iex
 Common service management commands after installation:
 
 ```sh
+keiko gateway start                # Start the background Gateway service
+keiko gateway stop                 # Stop the background Gateway service
+keiko gateway restart              # Restart the background Gateway service
 keiko gateway status               # Check running status and endpoint
 keiko update                       # Update from your configured source and channel
 keiko update --source newrankcn    # Switch to the China Aliyun OSS mirror and update
-keiko uninstall --json             # Uninstall the managed program (preserves user data by default)
+keiko uninstall --json             # Uninstall managed program (keeps user data)
 ```
 
 For custom data directories, Linux system-scope services, or self-hosted HTTPS mirrors, see [Gateway Installation & Service Management](./docs/gateway-installation.md).
