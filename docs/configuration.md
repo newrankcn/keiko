@@ -841,6 +841,7 @@ Provider 字段：
 - `thinkingLevels`：可选、不重复的思考等级数组，最多七项，可选值为 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。空数组表示关闭思考；省略时按相同调用协议与模型 ID 从 Pi 内置目录自动填充，优先匹配相同 Base URL。未知模型不猜测等级，可手工选择。等级选择不依赖手动启用推理能力。
 - `defaultThinkingLevel`：可选默认等级，必须属于该模型有效可选等级；空数组时只能为 `off`。省略时优先使用 `medium`，没有 `medium` 时使用列表首项，关闭思考时为 `off`。
 - `thinkingMode`：仅 `anthropic-messages` 支持，可选 `adaptive`（自适应，由 Claude 按等级分配思考）或 `budget`（预算，由 Pi 把等级换算为 token 预算）。可识别 Claude 模型从 Pi 目录自动填充模式，未知模型启用思考时须在表单选择。Pi 内置目录仅用于自动填充默认等级，不限制手工勾选 `xhigh/max`；预算模式与 Gemini 预算模型在运行时按 Pi 规则折算为高档预算，Gemini 离散思考等级模型透传对应档位。模式仅用于原生 Anthropic 协议，通过 OpenAI 兼容协议调用的 Claude 不展示此选项。
+- `reasoningSummary`：仅 `openai-responses` 支持，可选 `off`（关闭）或 `auto`（自动）。`off` 表示请求体省略 `reasoning.summary`，供应商不返回推理摘要，可减少 Token 与延迟；`auto` 沿用 Pi 现有行为请求摘要。省略时按 `off` 处理，存量配置无需迁移；其他协议声明该字段会以 `SETTINGS_INVALID` 拒绝。显式声明时参与模型配置指纹。修改后无需重启，对后续新建与恢复执行生效，已开始的 Pi 会话保持本轮内存配置。
 
 例如模型可增加 `"thinkingLevels": ["off", "low", "medium", "high"], "defaultThinkingLevel": "medium"`，Claude 可同时增加 `"thinkingMode": "adaptive"`。模型编辑表单在输入模型 ID 后自动读取内置默认值，不访问供应商或凭据；已保存配置与请求期间的手工编辑优先保留。无法识别时可手动配置，全部取消表示关闭思考。输入框旁按当前模型提供思考等级选择；已有会话使用服务端保存的等级，未设置时使用当前模型默认值；本设备仅为新会话草稿记住最近模型与等级。等级名称统一展示为关闭、最低、低、中、高、极高、最高。配置声明须与远端实际能力一致，远端不支持的参数仍可能被供应商拒绝。
 

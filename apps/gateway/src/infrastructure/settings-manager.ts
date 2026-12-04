@@ -1,4 +1,4 @@
-import { isThinkingLevel, isValidMaxOutputTokens, getModelThinkingLevels, type ThinkingLevel } from '@keiko/protocol'
+import { isReasoningSummary, isThinkingLevel, isValidMaxOutputTokens, getModelThinkingLevels, type ThinkingLevel } from '@keiko/protocol'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -73,6 +73,8 @@ export interface ModelSetting {
   /** Claude 原生 API 的自适应或预算模式。 */
   thinkingMode?: import('@keiko/protocol').ThinkingMode
   defaultThinkingLevel?: ThinkingLevel
+  /** 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 */
+  reasoningSummary?: import('@keiko/protocol').ReasoningSummary
 }
 
 /**
@@ -843,7 +845,7 @@ function validateModelSetting(model: any, modelIds: Set<string>, api: ModelProvi
     throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Each model must be an object')
   }
   for (const key of Object.keys(model)) {
-    if (!['id', 'name', 'enabled', 'capabilities', 'contextWindow', 'maxOutputTokens', 'thinkingLevels', 'defaultThinkingLevel', 'thinkingMode'].includes(key)) {
+    if (!['id', 'name', 'enabled', 'capabilities', 'contextWindow', 'maxOutputTokens', 'thinkingLevels', 'defaultThinkingLevel', 'thinkingMode', 'reasoningSummary'].includes(key)) {
       throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, `Unknown model field: "${key}"`)
     }
   }
@@ -879,6 +881,11 @@ function validateModelSetting(model: any, modelIds: Set<string>, api: ModelProvi
     api !== 'anthropic-messages' || !['adaptive', 'budget'].includes(model.thinkingMode)
   )) {
     throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Thinking mode requires Anthropic API and must be adaptive or budget')
+  }
+  if (model.reasoningSummary !== undefined && (
+    api !== 'openai-responses' || !isReasoningSummary(model.reasoningSummary)
+  )) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Reasoning summary requires OpenAI Responses API and must be off or auto')
   }
   if (model.defaultThinkingLevel !== undefined && (
     !isThinkingLevel(model.defaultThinkingLevel) || !getModelThinkingLevels(model).includes(model.defaultThinkingLevel)
