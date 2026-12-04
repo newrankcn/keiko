@@ -145,11 +145,69 @@ describe('Aliyun OSS release staging', () => {
     expect(fs.existsSync(path.join(outputDir, 'immutable', 'install.sh'))).toBe(false)
     expect(fs.existsSync(path.join(outputDir, 'immutable', 'install.ps1'))).toBe(false)
     const stagedSh = fs.readFileSync(path.join(outputDir, 'channels', 'install.sh'), 'utf8')
-    const stagedPs1 = fs.readFileSync(path.join(outputDir, 'channels', 'install.ps1'), 'utf8')
+    const stagedPs1Bytes = fs.readFileSync(path.join(outputDir, 'channels', 'install.ps1'))
+    const stagedPs1 = stagedPs1Bytes.toString('utf8')
     expect(stagedSh).toContain('keiko_default_source=newrankcn')
     expect(stagedSh).not.toContain('keiko_default_source=github')
     expect(stagedPs1).toContain("$script:KeikoDefaultSource = 'newrankcn'")
     expect(stagedPs1).not.toContain("$script:KeikoDefaultSource = 'github'")
+    // Windows PowerShell 5.1 irm | iex 不能含 UTF-8 BOM，本地 -File 在 GBK 代码页下需纯 ASCII。
+    expect(Array.from(stagedPs1Bytes.subarray(0, 3))).not.toEqual([0xef, 0xbb, 0xbf])
+    expect(stagedPs1Bytes.every((byte) => byte <= 0x7f)).toBe(true)
+  })
+
+  it('rejects PowerShell installer containing a UTF-8 BOM', () => {
+    const workspace = createTempDir()
+    const releaseDir = path.join(workspace, 'release')
+    const outputDir = path.join(workspace, 'out')
+    const version = '0.2.14'
+    const target = 'linux-x64'
+    const archiveName = `keiko-${version}-${target}.tar.gz`
+    const archiveBytes = Buffer.from('synthetic-oss-service-bundle-payload')
+    const archiveDigest = sha256(archiveBytes)
+
+    const targetVersionDir = path.join(releaseDir, target, version)
+    fs.mkdirSync(targetVersionDir, { recursive: true })
+    fs.writeFileSync(path.join(targetVersionDir, archiveName), archiveBytes)
+    fs.writeFileSync(
+      path.join(targetVersionDir, 'manifest.json'),
+      JSON.stringify({
+        schemaVersion: 2,
+        target,
+        version,
+        service: {
+          schemaVersion: 1,
+          kind: 'service',
+          serviceVersion: version,
+          target,
+          sourceSha256: DIGEST_A,
+          businessSha256: DIGEST_B,
+          dependencySnapshotSha256: DIGEST_C,
+          controlProtocol: { minimum: 1, maximum: 1 },
+          node: { version: '24.21.0', archiveSha256: DIGEST_D },
+          ripgrep: { version: '15.1.0', archiveSha256: DIGEST_E },
+          artifacts: [
+            {
+              path: `${target}/${version}/${archiveName}`,
+              size: archiveBytes.length,
+              sha256: archiveDigest,
+              purpose: ['install', 'update'],
+            },
+          ],
+          signing: { status: 'unsigned' },
+          licenses: 'Apache-2.0',
+        },
+      }),
+    )
+    fs.writeFileSync(
+      path.join(releaseDir, 'install.ps1'),
+      Buffer.concat([
+        Buffer.from([0xef, 0xbb, 0xbf]),
+        Buffer.from("#requires -Version 5.1\n$script:KeikoDefaultSource = 'github'\n", 'utf8'),
+      ]),
+    )
+
+    expect(() => stageOssReleaseAssets({ version, releaseDir, outputDir })).toThrow(/UTF-8 BOM/)
   })
 
   it('rejects tampered artifacts whose digest does not match manifest.json', () => {
