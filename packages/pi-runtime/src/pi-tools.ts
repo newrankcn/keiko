@@ -11,7 +11,6 @@ import type {
 import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
-  VERSION,
   createBashToolDefinition,
   createFindToolDefinition,
   createLsToolDefinition,
@@ -24,7 +23,7 @@ import {
 } from '@earendil-works/pi-coding-agent'
 import { executeTrackedFileTool, getToolFileChange } from './file-change-tracking.js'
 import { createLocalEditDefinition } from './edit-tool.js'
-import { createLocalFindDefinition, createLocalGrepDefinition } from './search-tools.js'
+import { createLocalFindDefinition, createLocalGrepDefinition, normalizeFindPattern } from './search-tools.js'
 import { isShellTool } from './tool-timeout.js'
 import type { SkillResourceDescription, Tool, ToolContext, ToolEffect, ToolResult } from '@keiko/protocol'
 
@@ -173,11 +172,8 @@ export class PiBuiltinTool implements Tool {
     private readonly createDefinition: PiToolFactory,
   ) {
     const definition = createDefinition(process.cwd())
-    // 实现迁移后使用独立工具版本，旧 Run 恢复时不可静默切换编辑或搜索规则。
-    this.version = definition.name === 'edit' ? `pi-${VERSION}-edit-unique-v2`
-      : definition.name === 'grep' ? `pi-${VERSION}-grep-rg-v3`
-      : definition.name === 'find' ? `pi-${VERSION}-find-rg-v1`
-      : `pi-${VERSION}`
+    // 内置工具统一使用稳定标识，避免升级 Pi 或调整实现时手工维护版本后缀。
+    this.version = 'builtin'
     this.definition = {
       name: definition.name,
       description: definition.description,
@@ -396,6 +392,20 @@ function createSkillLsOperations(resource: SkillResourceDescription): LsOperatio
   }
 }
 
+/** 对齐 Pi 1.6.0+ find 语义：剥离前导 `./`，不含 `/` 匹配任意深度文件名，含 `/` 锚定相对搜索目录。 */
+export function matchesSkillFindPattern(
+  relative: string,
+  pattern: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const effectivePattern = normalizeFindPattern(pattern, platform)
+  if (!effectivePattern) return false
+  if (!effectivePattern.includes('/')) {
+    return path.matchesGlob(relative, effectivePattern) || path.matchesGlob(relative, `**/${effectivePattern}`)
+  }
+  return path.matchesGlob(relative, effectivePattern)
+}
+
 function createSkillFindOperations(resource: SkillResourceDescription): FindOperations {
   const directories = skillDirectories(resource)
   return {
@@ -412,7 +422,7 @@ function createSkillFindOperations(resource: SkillResourceDescription): FindOper
       return resource.files.flatMap((file) => {
         if (!file.path.startsWith(prefix)) return []
         const relative = file.path.slice(prefix.length)
-        if (!path.matchesGlob(relative, pattern)) return []
+        if (!matchesSkillFindPattern(relative, pattern)) return []
         if (options.ignore.some((ignored) => path.matchesGlob(relative, ignored))) return []
         return [path.join(cwd, ...relative.split('/'))]
       }).slice(0, options.limit)

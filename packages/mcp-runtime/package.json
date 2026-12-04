@@ -31,7 +31,7 @@
     "build": "tsc"
   },
   "dependencies": {
-    "@earendil-works/pi-mcp": "1.5.2",
+    "@earendil-works/pi-mcp": "1.8.0",
     "@keiko/protocol": "workspace:*"
   },
   "devDependencies": {

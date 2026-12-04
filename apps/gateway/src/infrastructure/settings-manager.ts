@@ -1,4 +1,4 @@
-import { isReasoningSummary, isThinkingLevel, isValidMaxOutputTokens, getModelThinkingLevels, type ThinkingLevel } from '@keiko/protocol'
+import { isPromptCacheKeyMode, isReasoningSummary, isThinkingLevel, isValidMaxOutputTokens, getModelThinkingLevels, type ThinkingLevel } from '@keiko/protocol'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -75,6 +75,10 @@ export interface ModelSetting {
   defaultThinkingLevel?: ThinkingLevel
   /** 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 */
   reasoningSummary?: import('@keiko/protocol').ReasoningSummary
+  /** 工具严格 Schema 校验开关；仅 google-generative-ai / openai-responses / openai-chat-completions 支持，省略时沿用 Pi 默认。 */
+  strictTools?: boolean
+  /** 提示词缓存键发送策略；仅 openai-responses / openai-chat-completions 支持，省略时沿用 Pi 默认。 */
+  promptCacheKeyMode?: import('@keiko/protocol').PromptCacheKeyMode
 }
 
 /**
@@ -192,6 +196,13 @@ export function assertNoCredentials(obj: any, pathPrefix = ''): void {
     }
     // gateway.auth.allowGatewayTokenWebLogin 为布尔开关（非凭据），非布尔值仍走敏感词校验拦截。
     if (fullPath === 'gateway.auth.allowGatewayTokenWebLogin' && (obj[key] === undefined || typeof obj[key] === 'boolean')) {
+      continue
+    }
+    // modelProviders[].models[].promptCacheKeyMode 为协议兼容枚举开关（非凭据），非法值或置于他处仍走敏感词校验拦截。
+    if (
+      /^modelProviders\.\d+\.models\.\d+\.promptCacheKeyMode$/.test(fullPath) &&
+      (obj[key] === undefined || isPromptCacheKeyMode(obj[key]))
+    ) {
       continue
     }
     // 已知非敏感字段（会话名称、Token 数量限额）不是凭据；若误传对象仍递归校验其子键。
@@ -845,7 +856,7 @@ function validateModelSetting(model: any, modelIds: Set<string>, api: ModelProvi
     throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Each model must be an object')
   }
   for (const key of Object.keys(model)) {
-    if (!['id', 'name', 'enabled', 'capabilities', 'contextWindow', 'maxOutputTokens', 'thinkingLevels', 'defaultThinkingLevel', 'thinkingMode', 'reasoningSummary'].includes(key)) {
+    if (!['id', 'name', 'enabled', 'capabilities', 'contextWindow', 'maxOutputTokens', 'thinkingLevels', 'defaultThinkingLevel', 'thinkingMode', 'reasoningSummary', 'strictTools', 'promptCacheKeyMode'].includes(key)) {
       throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, `Unknown model field: "${key}"`)
     }
   }
@@ -886,6 +897,16 @@ function validateModelSetting(model: any, modelIds: Set<string>, api: ModelProvi
     api !== 'openai-responses' || !isReasoningSummary(model.reasoningSummary)
   )) {
     throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Reasoning summary requires OpenAI Responses API and must be off or auto')
+  }
+  if (model.strictTools !== undefined && (
+    !['google-generative-ai', 'openai-responses', 'openai-chat-completions'].includes(api) || typeof model.strictTools !== 'boolean'
+  )) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'strictTools requires google-generative-ai, openai-responses or openai-chat-completions API and must be boolean')
+  }
+  if (model.promptCacheKeyMode !== undefined && (
+    !['openai-responses', 'openai-chat-completions'].includes(api) || !isPromptCacheKeyMode(model.promptCacheKeyMode)
+  )) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'promptCacheKeyMode requires openai-responses or openai-chat-completions API and must be auto, enabled or disabled')
   }
   if (model.defaultThinkingLevel !== undefined && (
     !isThinkingLevel(model.defaultThinkingLevel) || !getModelThinkingLevels(model).includes(model.defaultThinkingLevel)

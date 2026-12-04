@@ -31,9 +31,9 @@
     "build": "tsc"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-coding-agent": "1.5.2",
-    "@earendil-works/pi-schema": "1.5.2",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-schema": "1.8.0",
     "@keiko/protocol": "workspace:*",
     "typebox": "1.3.27"
   },

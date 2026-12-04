@@ -1,5 +1,16 @@
 import { useModelThinking } from './useModelThinking.js'
 import { ModelThinkingFields } from './ModelThinkingFields.js'
+import {
+  ModelCompatFields,
+  fromPromptCacheKeyOption,
+  fromStrictToolsOption,
+  supportsPromptCacheKeyOption,
+  supportsStrictToolsOption,
+  toPromptCacheKeyOption,
+  toStrictToolsOption,
+  type PromptCacheKeyOption,
+  type StrictToolsOption,
+} from './ModelCompatFields.js'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { DEFAULT_MODEL_MAX_OUTPUT_TOKENS, formatModelName, isValidMaxOutputTokens } from '@keiko/protocol'
 import {
@@ -870,6 +881,8 @@ function ModelDialog({
   const displayName = name || formatModelName(id)
   const parsedMaxOutputTokens = parsePositiveInteger(thinking.maxOutputTokens)
   const [capabilities, setCapabilities] = useState<Set<ModelCapability>>(new Set(['tools']))
+  const [strictTools, setStrictTools] = useState<StrictToolsOption>('default')
+  const [promptCacheKeyMode, setPromptCacheKeyMode] = useState<PromptCacheKeyOption>('default')
   const [saving, setSaving] = useState(false)
   const [versionConflict, setVersionConflict] = useState(false)
 
@@ -880,6 +893,8 @@ function ModelDialog({
     setEnabled(editing?.enabled ?? true)
     setContextWindow(editing?.contextWindow ? String(editing.contextWindow) : '')
     setCapabilities(new Set((editing?.capabilities ?? ['tools']).filter((capability) => capability !== 'reasoning')))
+    setStrictTools(toStrictToolsOption(editing?.strictTools))
+    setPromptCacheKeyMode(toPromptCacheKeyOption(editing?.promptCacheKeyMode))
     setVersionConflict(false)
   }, [editor, editing, suggestedModelId])
 
@@ -889,6 +904,10 @@ function ModelDialog({
         (editor.provider.api === 'anthropic-messages' && thinking.levels.some((level) => level !== 'off') && !thinking.mode)) return
     setSaving(true)
     const parsedContextWindow = contextWindow ? Number(contextWindow) : undefined
+    const nextStrictTools = fromStrictToolsOption(strictTools)
+    const nextPromptCacheKeyMode = fromPromptCacheKeyOption(promptCacheKeyMode)
+    const allowStrictTools = supportsStrictToolsOption(editor.provider.api)
+    const allowPromptCacheKey = supportsPromptCacheKeyOption(editor.provider.api)
     try {
       if (editing) {
         await updateModel(editor.provider.id, editing.id, {
@@ -903,6 +922,12 @@ function ModelDialog({
           ...(isOpenAIResponses && thinking.reasoningSummary !== (editing.reasoningSummary ?? 'off')
             ? { reasoningSummary: thinking.reasoningSummary === 'off' ? null : thinking.reasoningSummary }
             : {}),
+          ...(allowStrictTools && nextStrictTools !== editing.strictTools
+            ? { strictTools: nextStrictTools ?? null }
+            : {}),
+          ...(allowPromptCacheKey && nextPromptCacheKeyMode !== editing.promptCacheKeyMode
+            ? { promptCacheKeyMode: nextPromptCacheKeyMode ?? null }
+            : {}),
           contextWindow: parsedContextWindow ?? null,
         }, editing.revision)
       } else {
@@ -916,6 +941,8 @@ function ModelDialog({
           defaultThinkingLevel: thinking.defaultLevel,
           ...(thinking.mode ? { thinkingMode: thinking.mode } : {}),
           ...(isOpenAIResponses && thinking.reasoningSummary === 'auto' ? { reasoningSummary: 'auto' as const } : {}),
+          ...(allowStrictTools && nextStrictTools !== undefined ? { strictTools: nextStrictTools } : {}),
+          ...(allowPromptCacheKey && nextPromptCacheKeyMode !== undefined ? { promptCacheKeyMode: nextPromptCacheKeyMode } : {}),
           ...(parsedContextWindow !== undefined ? { contextWindow: parsedContextWindow } : {}),
         })
       }
@@ -1017,6 +1044,15 @@ function ModelDialog({
             reasoningSummary={thinking.reasoningSummary} isOpenAIResponses={isOpenAIResponses}
             loading={thinking.loading} error={thinking.error} onChange={thinking.onChange} onModeChange={thinking.onModeChange}
             onReasoningSummaryChange={thinking.onReasoningSummaryChange} />
+          <ModelCompatFields
+            api={editor?.provider.api}
+            strictTools={strictTools}
+            promptCacheKeyMode={promptCacheKeyMode}
+            disabled={saving || thinking.loading}
+            defaultOpen={Boolean(editing && (editing.strictTools !== undefined || editing.promptCacheKeyMode !== undefined))}
+            onStrictToolsChange={setStrictTools}
+            onPromptCacheKeyModeChange={setPromptCacheKeyMode}
+          />
           <CheckField checked={enabled} onChange={setEnabled} label="启用模型" />
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>

@@ -48,7 +48,7 @@ MCP Server 配置和凭据统一保存在 `<dataRoot>/mcp.json`。Gateway 启动
 }
 ```
 
-HTTP Server 使用 `url`、可选的 `type: "streamable_http"` 和 `headers`。stdio Server 使用 `command`、可选的 `args` 和 `env`。`url` 与 `command` 必须且只能出现一个，未知字段直接拒绝。
+HTTP Server 使用 `url`、可选的 `type: "streamable_http"`、`protocol` 和 `headers`。stdio Server 使用 `command`、可选的 `args`、`protocol` 和 `env`。`protocol` 仅接受 `"auto"`（默认，先发 `initialize`，被拒时自动回退无状态 MCP `2026-07-28`；stdio Server 拒绝 `initialize` 后退出时自动以 `2026-07-28` 重启重连一次）或 `"2026-07-28"`（直接使用无状态协议，序列化时仅写入非默认 `"2026-07-28"`）。Windows 下 stdio `command` 必须与参数拆分，不要将参数拼在 `command` 中。`url` 与 `command` 必须且只能出现一个，未知字段直接拒绝。
 
 ## 访问与加载
 
@@ -353,7 +353,7 @@ data / 行为说明：`200 OK`，返回 `{ catalogStatus: "missing" | "fresh" | 
 
 ## Transport 与版本校验
 
-管理 API 内部仍使用 `McpTransportConfig`：`stdio` 包含 `command`、`args`、`environmentKeys`；`streamable-http` 包含 HTTPS 或回环 HTTP `url`、`headerKeys`。创建不接收凭据，凭据通过更新接口的 `credentials` 写入同一个 `mcp.json`。
+管理 API 内部仍使用 `McpTransportConfig`：`stdio` 包含 `command`、`args`、`environmentKeys` 及可选 `protocol`（`"auto" | "2026-07-28"`）；`streamable-http` 包含 HTTPS 或回环 HTTP `url`、`headerKeys` 及可选 `protocol`。无状态协议下通过 `subscriptions/listen` 追踪目录变更（未确认或订阅断开时回退为每次调用前重验目录），跳过不支持的 `x-mcp-header` 参数绑定工具，且不隐式重放 `-32020` 调用。创建不接收凭据，凭据通过更新接口的 `credentials` 写入同一个 `mcp.json`。
 
 管理 API 在共享 Run 准入内原子替换 mcp.json，成功后发布新的内存配置；文件提交失败时保留原配置，不存在 updating/deleting 的持久化恢复阶段。手工编辑文件需重启生效，运行中不监视或混用磁盘的新值；通过 API 修改配置立即生效。凭据更新仍不得与名称、Transport 或启用状态混合提交。
 

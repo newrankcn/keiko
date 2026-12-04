@@ -160,3 +160,56 @@ describe('SettingsManager model reasoningSummary validation', () => {
   })
 })
 
+describe('SettingsManager model compat fields validation', () => {
+  function settingsWithModel(api: string, extra: Record<string, unknown>) {
+    return {
+      version: 1 as const,
+      modelProviders: [{
+        id: 'provider-1',
+        name: 'Provider 1',
+        api,
+        baseUrl: 'https://proxy.example.com/v1',
+        enabled: true,
+        models: [{
+          id: 'custom-model',
+          name: 'Custom Model',
+          enabled: true,
+          capabilities: ['tools'],
+          maxOutputTokens: 128000,
+          ...extra,
+        }],
+      }],
+    }
+  }
+
+  it('accepts strictTools on google-generative-ai, openai-responses and openai-chat-completions', () => {
+    for (const api of ['google-generative-ai', 'openai-responses', 'openai-chat-completions']) {
+      expect(() => validateSettingsSchema(settingsWithModel(api, { strictTools: true }))).not.toThrow()
+      expect(() => validateSettingsSchema(settingsWithModel(api, { strictTools: false }))).not.toThrow()
+    }
+  })
+
+  it('rejects strictTools on anthropic-messages or non-boolean values', () => {
+    expect(captureCode(() => validateSettingsSchema(settingsWithModel('anthropic-messages', { strictTools: true }))))
+      .toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+    expect(captureCode(() => validateSettingsSchema(settingsWithModel('google-generative-ai', { strictTools: 'true' }))))
+      .toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+  })
+
+  it('accepts promptCacheKeyMode on openai-responses and openai-chat-completions and rejects elsewhere', () => {
+    for (const api of ['openai-responses', 'openai-chat-completions']) {
+      for (const mode of ['auto', 'enabled', 'disabled']) {
+        expect(() => validateSettingsSchema(settingsWithModel(api, { promptCacheKeyMode: mode }))).not.toThrow()
+      }
+    }
+    expect(captureCode(() => validateSettingsSchema(settingsWithModel('anthropic-messages', { promptCacheKeyMode: 'enabled' }))))
+      .toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+    expect(captureCode(() => validateSettingsSchema(settingsWithModel('google-generative-ai', { promptCacheKeyMode: 'enabled' }))))
+      .toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+    expect(captureCode(() => validateSettingsSchema(settingsWithModel('openai-responses', { promptCacheKeyMode: 'always' }))))
+      .toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+    expect(captureCode(() => assertNoCredentials({ version: 1, promptCacheKeyMode: 'enabled' })))
+      .toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+  })
+})
+
