@@ -908,6 +908,7 @@ Session 内不可变文件描述：id、kind、fileName、mimeType、byteSize、
 | `thinkingLevels` | `("off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max")[]` | 否 | 可选择的 Pi 思考等级；空数组禁用思考控制。 |
 | `thinkingMode` | `ThinkingMode` | 否 | 仅 Claude 原生协议支持；省略时尝试读取内置目录。 |
 | `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | 否 | 新任务未显式选择时使用的等级。 |
+| `reasoningSummary` | `"off" \| "auto"` | 否 | 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 |
 
 关联类型：[ModelCapability](#modelcapability)、[ThinkingMode](#thinkingmode)。
 
@@ -989,6 +990,7 @@ Session 内不可变文件描述：id、kind、fileName、mimeType、byteSize、
 | `thinkingLevels` | `("off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max")[]` | 否 | 可选择的 Pi 思考等级；空数组禁用思考控制。 |
 | `thinkingMode` | `ThinkingMode` | 否 | 仅 Claude 原生协议支持；省略时尝试读取内置目录。 |
 | `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | 否 | 新任务未显式选择时使用的等级。 |
+| `reasoningSummary` | `"off" \| "auto"` | 否 | 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 |
 
 关联类型：[ModelCapability](#modelcapability)、[ThinkingMode](#thinkingmode)。
 
@@ -1008,6 +1010,7 @@ Session 内不可变文件描述：id、kind、fileName、mimeType、byteSize、
 | `thinkingLevels` | `("off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max")[]` | 否 | 允许选择的思考等级；空数组关闭思考 |
 | `thinkingMode` | `ThinkingMode \| null` | 否 | Anthropic 原生思考模式 adaptive/budget |
 | `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max" \| null` | 否 | null 清除默认等级。 |
+| `reasoningSummary` | `"off" \| "auto" \| null` | 否 | 仅 openai-responses 协议支持；null 清除显式值并回到默认关闭。 |
 
 关联类型：[ModelCapability](#modelcapability)、[ThinkingMode](#thinkingmode)。
 

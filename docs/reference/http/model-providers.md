@@ -272,6 +272,7 @@ Gemini 模型发现使用 `<baseUrl>/models?pageSize=1000` 和 `x-goog-api-key` 
 | body | `thinkingLevels` | `("off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max")[]` | 否 | 可选择的 Pi 思考等级；空数组禁用思考控制。 |
 | body | `thinkingMode` | `ThinkingMode` | 否 | 仅 Claude 原生协议支持；省略时尝试读取内置目录。 |
 | body | `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | 否 | 新任务未显式选择时使用的等级。 |
+| body | `reasoningSummary` | `"off" \| "auto"` | 否 | 仅 openai-responses 协议支持；省略按关闭处理，请求不携带 reasoning.summary。 |
 
 完整请求结构：[CreateModelConfigInput](./schemas.md#createmodelconfiginput)。
 
@@ -308,6 +309,8 @@ data / 行为说明：`201 Created`，返回 `{ model: ModelConfigView }`，包�
 
 `thinkingMode` 仅 Anthropic 原生协议支持，取值 `adaptive` 或 `budget`；可识别模型自动填充，未知 Claude 模型在表单启用思考时须手动选择。Pi 内置目录仅用于自动填充默认值，不再限制手工配置 `xhigh/max`。模型更新请求中 `thinkingMode: null` 清除覆盖并重新读取目录模式。思考模式通过 Pi `compat.forceAdaptiveThinking` 生效，参与模型配置指纹。
 
+`reasoningSummary` 仅 `openai-responses` 协议支持，取值 `off` 或 `auto`：省略或 `off` 时请求体不带 `reasoning.summary`，供应商不返回推理摘要；`auto` 沿用 Pi 现有行为请求摘要。其他协议声明该字段会以 `SETTINGS_INVALID` 拒绝。模型更新请求中 `reasoningSummary: null` 清除显式值并回到默认关闭；显式声明时参与模型配置指纹。
+
 默认值接口返回 `{ recognized, thinkingLevels, defaultThinkingLevel, thinkingMode?, maxOutputTokens? }`；未知模型 `recognized: false`、`thinkingLevels: []`、`defaultThinkingLevel: "off"`，不猜测模式或输出上限。Provider 查询返回补齐后的有效思考配置与 `maxOutputTokens`（存量 `keiko.json` 缺失时默认补齐为 `128000`）；新增和更新模型时把有效配置保存到普通设置。
 
 ### 更新模型
@@ -336,6 +339,7 @@ data / 行为说明：`201 Created`，返回 `{ model: ModelConfigView }`，包�
 | body | `thinkingLevels` | `("off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max")[]` | 否 | 允许选择的思考等级；空数组关闭思考 |
 | body | `thinkingMode` | `ThinkingMode \| null` | 否 | Anthropic 原生思考模式 adaptive/budget |
 | body | `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max" \| null` | 否 | null 清除默认等级。 |
+| body | `reasoningSummary` | `"off" \| "auto" \| null` | 否 | 仅 openai-responses 协议支持；null 清除显式值并回到默认关闭 |
 
 完整请求结构：[UpdateModelConfigInput](./schemas.md#updatemodelconfiginput)。
 

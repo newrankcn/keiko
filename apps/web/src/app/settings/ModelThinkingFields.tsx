@@ -1,17 +1,20 @@
-import { THINKING_LEVELS, type ThinkingLevel, type ThinkingMode } from '@keiko/protocol/domain'
+import { THINKING_LEVELS, type ReasoningSummary, type ThinkingLevel, type ThinkingMode } from '@keiko/protocol/domain'
 
 import { THINKING_LEVEL_LABELS } from '../../models/gateway/thinking-labels.js'
 
-/** 编辑可选思考等级；Claude 的协议模式独立于等级选择。 */
-export function ModelThinkingFields({ levels, defaultLevel, mode, isClaude, loading, error, onChange, onModeChange }: {
+/** 编辑可选思考等级；Claude 的协议模式与 OpenAI 推理摘要各自独立于等级选择。 */
+export function ModelThinkingFields({ levels, defaultLevel, mode, isClaude, reasoningSummary, isOpenAIResponses, loading, error, onChange, onModeChange, onReasoningSummaryChange }: {
   levels: ThinkingLevel[]
   defaultLevel: ThinkingLevel
   mode?: ThinkingMode
   isClaude: boolean
+  reasoningSummary: ReasoningSummary
+  isOpenAIResponses: boolean
   loading: boolean
   error: string | null
   onChange: (levels: ThinkingLevel[], defaultLevel: ThinkingLevel) => void
   onModeChange: (mode: ThinkingMode) => void
+  onReasoningSummaryChange: (summary: ReasoningSummary) => void
 }) {
   const available: readonly ThinkingLevel[] = levels.length ? levels : ['off']
   return (
@@ -25,6 +28,17 @@ export function ModelThinkingFields({ levels, defaultLevel, mode, isClaude, load
             <option value="" disabled>请选择思考模式</option>
             <option value="adaptive">自适应（Adaptive）</option>
             <option value="budget">预算（Budget）</option>
+          </select>
+        </label>
+      )}
+      {isOpenAIResponses && (
+        <label className="flex items-center gap-2 text-xs">
+          推理摘要
+          <select aria-label="OpenAI 推理摘要" value={reasoningSummary} disabled={loading}
+            onChange={(event) => onReasoningSummaryChange(event.target.value as ReasoningSummary)}
+            className="rounded border border-border bg-background px-2 py-1">
+            <option value="off">关闭</option>
+            <option value="auto">自动</option>
           </select>
         </label>
       )}

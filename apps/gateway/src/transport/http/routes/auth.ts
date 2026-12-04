@@ -118,4 +118,16 @@ export function registerAuthRoutes(app: FastifyInstance, authService: AuthServic
       return authService.changeMyPassword(principal, body.currentPassword, body.newPassword)
     },
   )
+
+  app.post(
+    '/v1/auth/gateway-token-web-login/disable',
+    { config: { requiredPermission: 'system:manage' }, bodyLimit: 1024 },
+    async (request, reply): Promise<AuthModeResponse> => {
+      reply.header('Cache-Control', 'no-store')
+      if (request.body !== undefined && request.body !== null) {
+        requireJsonObject(request.body, [])
+      }
+      return authService.disableGatewayTokenWebLogin(request.authPrincipal!.userId)
+    },
+  )
 }

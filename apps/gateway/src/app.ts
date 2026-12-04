@@ -269,7 +269,7 @@ export class KeikoApp {
   private stopPromise?: Promise<void>
   private readonly gatewayRuntime: GatewayRuntimeMetadataStore
   private readonly requireAuth: boolean
-  private readonly gatewayAccess: GatewayAccessSettings
+  private gatewayAccess: GatewayAccessSettings
   private readonly version = readKeikoVersion()
   private gatewayState: GatewayState = 'starting'
   /** 健康与版本可先供安装器核验；普通业务须等安装提交和历史恢复完成。 */
@@ -612,6 +612,27 @@ export class KeikoApp {
         instanceId: this.instanceId,
         gatewayToken: this.gatewayToken,
         allowGatewayTokenWebLogin: this.gatewayAccess.auth?.allowGatewayTokenWebLogin,
+        persistDisableGatewayTokenWebLogin: () => {
+          if (this.settingsManager) {
+            const current = this.settingsManager.loadSettings()
+            this.settingsManager.saveSettings({
+              gateway: {
+                ...current.gateway,
+                auth: {
+                  ...current.gateway?.auth,
+                  allowGatewayTokenWebLogin: false,
+                },
+              },
+            })
+          }
+          this.gatewayAccess = {
+            ...this.gatewayAccess,
+            auth: {
+              ...this.gatewayAccess.auth,
+              allowGatewayTokenWebLogin: false,
+            },
+          }
+        },
         sessionTtlHours: this.gatewayAccess.auth?.sessionTtlHours,
         logger: this.logger,
       })

@@ -1,0 +1,162 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { STORAGE_ERROR_CODES } from '@keiko/protocol'
+import {
+  assertNoCredentials,
+  SettingsManager,
+  validateSettingsSchema,
+} from '../src/infrastructure/settings-manager.js'
+
+const tempDirs: string[] = []
+
+function createTempDir(): string {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-settings-manager-test-')))
+  tempDirs.push(dir)
+  return dir
+}
+
+function captureCode(fn: () => unknown): string | undefined {
+  try {
+    fn()
+    return undefined
+  } catch (error) {
+    return (error as { code?: string }).code
+  }
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+describe('SettingsManager gateway.auth credential validation', () => {
+  it('allows valid gateway.auth settings in schema validation and disk persistence', () => {
+    const settings = {
+      version: 1 as const,
+      gateway: {
+        auth: {
+          allowGatewayTokenWebLogin: false,
+          sessionTtlHours: 24,
+        },
+      },
+    }
+
+    expect(() => assertNoCredentials(settings)).not.toThrow()
+    expect(() => validateSettingsSchema(settings)).not.toThrow()
+
+    const dir = createTempDir()
+    const file = path.join(dir, 'keiko.json')
+    fs.writeFileSync(file, JSON.stringify(settings, null, 2), 'utf8')
+
+    const manager = new SettingsManager(file)
+    expect(manager.loadSettings()).toEqual(settings)
+
+    const updated = manager.saveSettings({
+      gateway: {
+        auth: {
+          allowGatewayTokenWebLogin: true,
+          sessionTtlHours: 168,
+        },
+      },
+    })
+    expect(updated.gateway?.auth).toEqual({
+      allowGatewayTokenWebLogin: true,
+      sessionTtlHours: 168,
+    })
+  })
+
+  it('still rejects credential keys inside gateway.auth or non-boolean/non-object values', () => {
+    expect(captureCode(() => validateSettingsSchema({
+      version: 1,
+      gateway: { auth: { secret: 'top-secret' } },
+    }))).toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+
+    expect(captureCode(() => validateSettingsSchema({
+      version: 1,
+      gateway: { auth: { gatewayToken: 'tok-123' } },
+    }))).toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+
+    expect(captureCode(() => assertNoCredentials({
+      version: 1,
+      gateway: { auth: 'raw-token' },
+    }))).toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+
+    expect(captureCode(() => assertNoCredentials({
+      version: 1,
+      gateway: { auth: { allowGatewayTokenWebLogin: 'raw-token' } },
+    }))).toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+
+    expect(captureCode(() => assertNoCredentials({
+      version: 1,
+      gateway: { auth: { allowGatewayTokenWebLogin: { secret: 'x' } } },
+    }))).toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+  })
+
+  it('still rejects auth and allowGatewayTokenWebLogin outside gateway.auth', () => {
+    expect(captureCode(() => assertNoCredentials({
+      version: 1,
+      auth: { allowGatewayTokenWebLogin: false },
+    }))).toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+
+    expect(captureCode(() => assertNoCredentials({
+      version: 1,
+      logging: { auth: 'token' },
+    }))).toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+
+    expect(captureCode(() => assertNoCredentials({
+      version: 1,
+      extensions: {
+        '@acme/demo': {
+          enabled: true,
+          config: { auth: 'secret' },
+        },
+      },
+    }))).toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+  })
+})
+
+describe('SettingsManager model reasoningSummary validation', () => {
+  function settingsWith(api: string, reasoningSummary: unknown) {
+    return {
+      version: 1 as const,
+      modelProviders: [{
+        id: 'openai',
+        name: 'OpenAI',
+        api,
+        baseUrl: 'https://api.openai.com/v1',
+        enabled: true,
+        models: [{
+          id: 'gpt-5.2',
+          name: 'GPT 5.2',
+          enabled: true,
+          capabilities: ['tools'],
+          maxOutputTokens: 128000,
+          reasoningSummary,
+        }],
+      }],
+    }
+  }
+
+  it('accepts off and auto for openai-responses models', () => {
+    expect(() => validateSettingsSchema(settingsWith('openai-responses', 'off'))).not.toThrow()
+    expect(() => validateSettingsSchema(settingsWith('openai-responses', 'auto'))).not.toThrow()
+  })
+
+  it('rejects unknown reasoning summary values', () => {
+    expect(captureCode(() => validateSettingsSchema(settingsWith('openai-responses', 'detailed'))))
+      .toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+    expect(captureCode(() => validateSettingsSchema(settingsWith('openai-responses', null))))
+      .toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+  })
+
+  it('rejects reasoning summary on protocols other than openai-responses', () => {
+    for (const api of ['openai-chat-completions', 'anthropic-messages', 'google-generative-ai']) {
+      expect(captureCode(() => validateSettingsSchema(settingsWith(api, 'off'))))
+        .toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+    }
+  })
+})
+

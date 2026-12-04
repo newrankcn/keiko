@@ -125,6 +125,8 @@ export interface AuthServiceOptions {
   instanceId: string
   gatewayToken?: string
   allowGatewayTokenWebLogin?: boolean
+  /** 在线关闭 Web 端 Gateway Token 登录时同步写入 keiko.json 的回调；失败将中断切换以保证内存与磁盘一致。 */
+  persistDisableGatewayTokenWebLogin?: () => void
   sessionTtlHours?: number
   rateLimit?: LoginRateLimitOptions
   logger?: Pick<FileLogger, 'log'>
@@ -185,7 +187,7 @@ export function principalHasPermission(
  */
 export class AuthService {
   private readonly jwtSecret: Buffer
-  private readonly allowGatewayTokenWebLogin: boolean
+  private allowGatewayTokenWebLogin: boolean
   private readonly sessionTtlSeconds: number
   private readonly accountLimiter: SlidingWindowRateLimiter
   private readonly ipLimiter: SlidingWindowRateLimiter
@@ -215,6 +217,27 @@ export class AuthService {
       initialized,
       allowGatewayTokenWebLogin: this.allowGatewayTokenWebLogin,
     }
+  }
+
+  /**
+   * 在线单向关闭 Web 端 Gateway Token 登录入口并立即生效。
+   * 前置要求已初始化且至少存在一名活跃管理员，先落盘至 keiko.json 再更新内存状态；
+   * 应急恢复需由宿主机管理员修改 keiko.json 中的 gateway.auth.allowGatewayTokenWebLogin 为 true 并重启 Gateway。
+   */
+  disableGatewayTokenWebLogin(actorId: string): AuthModeResponse {
+    if (!this.options.store.hasUsers() || !this.options.store.hasActiveAdmin()) {
+      throw authError(
+        GATEWAY_ERROR_CODES.LAST_ADMIN_PROTECTED,
+        '请先创建至少一名启用状态的管理员账号，再关闭 Web 端 Gateway Token 登录',
+      )
+    }
+    if (!this.allowGatewayTokenWebLogin) {
+      return this.getAuthMode()
+    }
+    this.options.persistDisableGatewayTokenWebLogin?.()
+    this.allowGatewayTokenWebLogin = false
+    this.audit('auth.gateway_token_web_login.disabled', actorId)
+    return this.getAuthMode()
   }
 
   /** 校验 Bearer Token（支持 gateway-token 与标准 HS256 JWT）；无效或被禁用返回 null。 */

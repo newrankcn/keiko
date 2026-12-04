@@ -207,6 +207,17 @@ export class RbacStore {
     return this.countUsers() > 0
   }
 
+  /** 返回是否至少存在一名处于启用状态的内置管理员账号（用于关闭 Token 登录前防锁死校验）。 */
+  hasActiveAdmin(): boolean {
+    const count = (this.db.prepare(`
+      SELECT count(DISTINCT u.id) AS total
+      FROM users u
+      INNER JOIN user_roles ur ON ur.user_id = u.id
+      WHERE u.status = 'active' AND ur.role_id = ?
+    `).get(ADMIN_ROLE_ID) as { total: number }).total
+    return count > 0
+  }
+
   /** 列出所有角色及各自绑定人数，内置 admin 固定置顶。 */
   listRoles(): RoleView[] {
     const rows = this.db.prepare(`

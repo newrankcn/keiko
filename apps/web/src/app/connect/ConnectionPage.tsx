@@ -5,6 +5,7 @@ import { GatewayConnectionError } from '@keiko/gateway-client'
 import { GATEWAY_ERROR_CODES, type AuthModeResponse } from '@keiko/protocol/gateway'
 import { authStore } from '../../models/auth/auth-store.js'
 import {
+  clearGatewayToken,
   connectGateway,
   gatewayBaseUrl,
   getAuthMode,
@@ -55,6 +56,11 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
         if (controller.signal.aborted) return
         authStore.getState().setAuthMode(mode)
         setAuthMode(mode)
+        if (mode.initialized && !mode.allowGatewayTokenWebLogin) {
+          setUseTokenLogin(false)
+          setToken('')
+          if (getGatewayToken()) clearGatewayToken()
+        }
       } catch {
         // 服务暂时不可达时默认展示 Gateway Token 输入，提交时再给出明确网络错误提示。
       } finally {

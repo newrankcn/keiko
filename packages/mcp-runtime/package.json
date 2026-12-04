@@ -1,6 +1,6 @@
 {
   "name": "@keiko/mcp-runtime",
-  "version": "0.2.18",
+  "version": "0.2.19",
   "description": "MCP runtime integration for Keiko",
   "license": "Apache-2.0",
   "homepage": "https://github.com/newrankcn/keiko#readme",

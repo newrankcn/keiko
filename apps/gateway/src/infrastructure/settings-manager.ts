@@ -1,4 +1,4 @@
-import { isThinkingLevel, isValidMaxOutputTokens, getModelThinkingLevels, type ThinkingLevel } from '@keiko/protocol'
+import { isReasoningSummary, isThinkingLevel, isValidMaxOutputTokens, getModelThinkingLevels, type ThinkingLevel } from '@keiko/protocol'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -73,6 +73,8 @@ export interface ModelSetting {
   /** Claude 原生 API 的自适应或预算模式。 */
   thinkingMode?: import('@keiko/protocol').ThinkingMode
   defaultThinkingLevel?: ThinkingLevel
+  /** 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 */
+  reasoningSummary?: import('@keiko/protocol').ReasoningSummary
 }
 
 /**
@@ -175,15 +177,27 @@ export function assertNoCredentials(obj: any, pathPrefix = ''): void {
   if (!obj || typeof obj !== 'object') return
 
   for (const key of Object.keys(obj)) {
+    const fullPath = `${pathPrefix}${key}`
     // extensions 的动态键是已单独校验的完整包名，不是凭据字段；config 内仍递归拒绝敏感键。
     if (pathPrefix === 'extensions.') {
-      assertNoCredentials(obj[key], `${pathPrefix}${key}.`)
+      assertNoCredentials(obj[key], `${fullPath}.`)
+      continue
+    }
+    // gateway.auth 为认证策略配置对象（非凭据），仅放行 undefined 或普通对象并递归校验其子键。
+    if (fullPath === 'gateway.auth' && (obj[key] === undefined || isPlainObject(obj[key]))) {
+      if (obj[key] !== undefined) {
+        assertNoCredentials(obj[key], `${fullPath}.`)
+      }
+      continue
+    }
+    // gateway.auth.allowGatewayTokenWebLogin 为布尔开关（非凭据），非布尔值仍走敏感词校验拦截。
+    if (fullPath === 'gateway.auth.allowGatewayTokenWebLogin' && (obj[key] === undefined || typeof obj[key] === 'boolean')) {
       continue
     }
     // 已知非敏感字段（会话名称、Token 数量限额）不是凭据；若误传对象仍递归校验其子键。
     if (KNOWN_NON_CREDENTIAL_KEYS.has(key)) {
       if (typeof obj[key] === 'object' && obj[key] !== null) {
-        assertNoCredentials(obj[key], `${pathPrefix}${key}.`)
+        assertNoCredentials(obj[key], `${fullPath}.`)
       }
       continue
     }
@@ -198,12 +212,12 @@ export function assertNoCredentials(obj: any, pathPrefix = ''): void {
       if (normalized.includes(pattern)) {
         throw new KeikoStorageError(
           STORAGE_ERROR_CODES.SETTINGS_INVALID,
-          `Forbidden credential key "${pathPrefix}${key}" detected. Credentials must NOT be stored in keiko.json.`,
+          `Forbidden credential key "${fullPath}" detected. Credentials must NOT be stored in keiko.json.`,
         )
       }
     }
     if (typeof obj[key] === 'object' && obj[key] !== null) {
-      assertNoCredentials(obj[key], `${pathPrefix}${key}.`)
+      assertNoCredentials(obj[key], `${fullPath}.`)
     }
   }
 }
@@ -831,7 +845,7 @@ function validateModelSetting(model: any, modelIds: Set<string>, api: ModelProvi
     throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Each model must be an object')
   }
   for (const key of Object.keys(model)) {
-    if (!['id', 'name', 'enabled', 'capabilities', 'contextWindow', 'maxOutputTokens', 'thinkingLevels', 'defaultThinkingLevel', 'thinkingMode'].includes(key)) {
+    if (!['id', 'name', 'enabled', 'capabilities', 'contextWindow', 'maxOutputTokens', 'thinkingLevels', 'defaultThinkingLevel', 'thinkingMode', 'reasoningSummary'].includes(key)) {
       throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, `Unknown model field: "${key}"`)
     }
   }
@@ -867,6 +881,11 @@ function validateModelSetting(model: any, modelIds: Set<string>, api: ModelProvi
     api !== 'anthropic-messages' || !['adaptive', 'budget'].includes(model.thinkingMode)
   )) {
     throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Thinking mode requires Anthropic API and must be adaptive or budget')
+  }
+  if (model.reasoningSummary !== undefined && (
+    api !== 'openai-responses' || !isReasoningSummary(model.reasoningSummary)
+  )) {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Reasoning summary requires OpenAI Responses API and must be off or auto')
   }
   if (model.defaultThinkingLevel !== undefined && (
     !isThinkingLevel(model.defaultThinkingLevel) || !getModelThinkingLevels(model).includes(model.defaultThinkingLevel)

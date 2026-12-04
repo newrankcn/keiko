@@ -40,9 +40,11 @@ import { Input } from '../../ui/input.js'
 export function UserSettingsView({
   searchQuery = '',
   onAuthenticationRequired,
+  onOpenSystemSettings,
 }: {
   searchQuery?: string
   onAuthenticationRequired: () => void
+  onOpenSystemSettings?: () => void
 }) {
   const { authMode, principal } = useAuth()
   const [users, setUsers] = useState<UserView[]>([])
@@ -454,6 +456,21 @@ export function UserSettingsView({
 
         <div className="min-h-0 flex-1 overflow-y-auto p-2 space-y-1">
           {error && <p className="px-2 py-2 text-xs text-destructive">{error}</p>}
+          {authMode?.allowGatewayTokenWebLogin && onOpenSystemSettings && (
+            <div className="mb-1.5 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3 py-2.5 text-[11px] leading-4 text-muted-foreground">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-foreground">Web Token 登录仍开启</span>
+                <button
+                  type="button"
+                  onClick={onOpenSystemSettings}
+                  className="shrink-0 font-medium text-primary hover:underline cursor-pointer"
+                >
+                  前往关闭
+                </button>
+              </div>
+              <p className="mt-1">可在「系统设置」中手动关闭，仅保留账号密码登录。</p>
+            </div>
+          )}
           {filteredUsers.map((user) => {
             const active = user.id === selectedUserId
             return (
