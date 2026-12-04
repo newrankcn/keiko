@@ -4,7 +4,7 @@ export type { PiTaskRuntimeOptions } from './task-runtime.js'
 export { PiRecoveryService } from './recovery.js'
 export type { PiRecoveryReport } from './recovery.js'
 export { getPiThinkingDefaults } from './model-thinking.js'
-export { CustomPiModelCatalog, PiModelCatalog } from './model-catalog.js'
+export { CustomPiModelCatalog, PiModelCatalog, stripReasoningSummary } from './model-catalog.js'
 export type {
   CustomPiModelDefinition,
   PiModelDefinition,

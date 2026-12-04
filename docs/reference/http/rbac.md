@@ -12,6 +12,7 @@
 | `GET /v1/auth/me` | 已认证用户 | 返回当前主体身份、角色列表与实时有效权限点集合 `{ principal }` |
 | `POST /v1/auth/logout` | 已认证用户 | 退出登录；可选请求体 `{ revokeAll: true }` 递增 `users.token_version` 使该用户全部设备旧 JWT 失效 |
 | `POST /v1/auth/password` | 已认证真实用户 | 校验 `{ currentPassword, newPassword }`，更新密码并递增 `token_version`，返回刷新后的 `{ token, expiresAt }` |
+| `POST /v1/auth/gateway-token-web-login/disable` | 需 `system:manage` | 单向在线关闭 Web 端 Gateway Token 登录入口（前提：已完成初始化且至少存在一名活跃 `admin`），先原子写入 `keiko.json` 的 `gateway.auth.allowGatewayTokenWebLogin: false` 再立即生效，返回最新 `AuthModeResponse`。不提供在线重新开启接口；应急恢复需在宿主机修改 `keiko.json` 为 `true`（或删除该字段）并重启 Gateway |
 
 ### 登录防爆破限流与反向代理部署说明
 

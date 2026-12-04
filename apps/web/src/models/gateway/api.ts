@@ -1,5 +1,6 @@
 import { GatewayConnectionError, KeikoGatewayClient } from '@keiko/gateway-client'
 import { GATEWAY_ERROR_CODES, normalizeGatewayBasePath } from '@keiko/protocol/gateway'
+import { broadcastGatewayTokenWebLoginDisabled } from '../auth/auth-policy-sync.js'
 import type {
   AccessMode,
   Approval,
@@ -142,7 +143,12 @@ try {
 } catch { /* 存储禁用时只使用本页内存凭据。 */ }
 // 生产构建移除开发 Token 分支，公开页面资源中不嵌入服务凭据。
 const developmentToken = import.meta.env.DEV ? import.meta.env.VITE_KEIKO_GATEWAY_TOKEN : undefined
-let gatewayToken = bootstrapLoggedOut ? undefined : runtimeConfig?.token ?? developmentToken ?? readSessionToken()
+/**
+ * 当前页面使用的凭据：桌面注入 Token 优先，其次沿用本标签页已保存的会话凭据（含用户登录 JWT），
+ * 最后才回落到开发模式注入的 Gateway Token。
+ * 会话凭据优先可避免开发模式下已登录用户的 JWT 被 Gateway Token 覆盖而被迫重新登录。
+ */
+let gatewayToken = bootstrapLoggedOut ? undefined : runtimeConfig?.token ?? readSessionToken() ?? developmentToken
 // 页面初始化即从地址栏移除一次性授权码；StrictMode 的重复挂载共用一次兑换。
 const desktopAuthorizationCode = takeDesktopAuthorizationCode()
 let desktopConnection: Promise<void> | undefined
@@ -156,6 +162,11 @@ export function markExtensionDocumentUsed(): void {
 /** 仅返回本页面通过认证状态接口确认的实例 ID；连接前不读取其他页面的归属记录。 */
 export function getGatewayInstanceId(): string | undefined {
   return gatewayInstanceId
+}
+
+/** 返回当前标签页绑定的完整 Gateway 基地址（含协议、主机、端口与规范化基础路径）。 */
+export function getGatewayAddress(): string {
+  return gatewayAddress
 }
 
 /** 返回最近一次 Gateway 状态响应提供的宿主机用户主目录真实路径（`~`）。 */
@@ -814,6 +825,18 @@ export async function changeMyPassword(input: ChangeMyPasswordInput): Promise<Ch
   const result = await gatewayClient.changeMyPassword(input)
   replaceSessionToken(result.token)
   return result
+}
+
+/** 在线单向关闭 Web 端 Gateway Token 登录入口，立即生效并持久化至 keiko.json，同时通知同实例其他标签页清理残留 Token。 */
+export async function disableGatewayTokenWebLogin(signal?: AbortSignal): Promise<AuthModeResponse> {
+  const mode = await gatewayClient.disableGatewayTokenWebLogin(signal)
+  if (!mode.allowGatewayTokenWebLogin && gatewayInstanceId) {
+    broadcastGatewayTokenWebLoginDisabled({
+      gatewayAddress,
+      instanceId: gatewayInstanceId,
+    })
+  }
+  return mode
 }
 
 export function getPermissions(signal?: AbortSignal): Promise<PermissionCatalogResponse> {

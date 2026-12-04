@@ -136,6 +136,7 @@ export class ModelProviderService {
       ...(input.thinkingLevels !== undefined ? { thinkingLevels: input.thinkingLevels } : {}),
       ...(input.thinkingMode !== undefined ? { thinkingMode: input.thinkingMode } : {}),
       ...(input.defaultThinkingLevel !== undefined ? { defaultThinkingLevel: input.defaultThinkingLevel } : {}),
+      ...(input.reasoningSummary !== undefined ? { reasoningSummary: input.reasoningSummary } : {}),
       ...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
     }
     this.fillModelThinking(provider, model)
@@ -177,6 +178,8 @@ export class ModelProviderService {
     else if (input.thinkingMode !== undefined) updated.thinkingMode = input.thinkingMode
     if (input.defaultThinkingLevel === null) delete updated.defaultThinkingLevel
     else if (input.defaultThinkingLevel !== undefined) updated.defaultThinkingLevel = input.defaultThinkingLevel
+    if (input.reasoningSummary === null) delete updated.reasoningSummary
+    else if (input.reasoningSummary !== undefined) updated.reasoningSummary = input.reasoningSummary
     if (input.contextWindow === null) {
       delete updated.contextWindow
     } else if (input.contextWindow !== undefined) {
@@ -362,6 +365,8 @@ export class ModelProviderService {
             name: model.name,
             reasoning: getModelThinkingLevels(model).some((level) => level !== 'off'),
             thinkingMode: model.thinkingMode,
+            // 仅显式配置时透传；缺省由 pi-runtime 按关闭处理，保持存量模型配置指纹稳定。
+            ...(model.reasoningSummary !== undefined ? { reasoningSummary: model.reasoningSummary } : {}),
             ...(model.thinkingLevels !== undefined || model.defaultThinkingLevel !== undefined ? {
               thinkingLevels: getModelThinkingLevels(model),
               defaultThinkingLevel: getDefaultThinkingLevel(model),
@@ -518,6 +523,7 @@ function computeModelRevision(providerId: string, model: EffectiveModelSetting):
     thinkingLevels: model.thinkingLevels ?? null,
     thinkingMode: model.thinkingMode ?? null,
     defaultThinkingLevel: model.defaultThinkingLevel ?? null,
+    reasoningSummary: model.reasoningSummary ?? null,
     contextWindow: model.contextWindow ?? null,
   })
 }

@@ -1,4 +1,4 @@
-import { THINKING_LEVELS, type ThinkingLevel, type ThinkingMode } from '@keiko/protocol'
+import { THINKING_LEVELS, type ReasoningSummary, type ThinkingLevel, type ThinkingMode } from '@keiko/protocol'
 import { findPiThinkingModel } from './model-thinking.js'
 import { DEFAULT_USER_AGENT } from '@keiko/protocol/http'
 import crypto from 'node:crypto'
@@ -13,6 +13,7 @@ import {
   type TranscriptContext,
 } from '@earendil-works/pi-ai'
 import { streamSimple as googleStreamSimple } from '@earendil-works/pi-ai/api/google-generative-ai'
+import { streamSimple as openaiResponsesStreamSimple } from '@earendil-works/pi-ai/api/openai-responses'
 import { usesGoogleThinkingLevel } from '@earendil-works/pi-ai/api/google-shared'
 import { ModelRuntime } from '@earendil-works/pi-coding-agent'
 
@@ -28,6 +29,8 @@ export interface PiModelDefinition {
   /** Claude 原生思考协议模式。 */
   thinkingMode?: ThinkingMode
   defaultThinkingLevel?: ThinkingLevel
+  /** OpenAI Responses 推理摘要模式；省略时按关闭处理，请求不携带 reasoning.summary。 */
+  reasoningSummary?: ReasoningSummary
   input: ('text' | 'image')[]
   /** 显式上下文上限；省略时不施加本地限制，也不触发自动压缩。 */
   contextWindow?: number
@@ -112,6 +115,9 @@ export class PiModelCatalog implements PiModelResolver {
         // Anthropic 和 Gemini SDK 使用原生 API Key 鉴权，不额外注入 Bearer 头。
         authHeader: (provider.api === 'openai-responses' || provider.api === 'openai-completions') && Boolean(provider.apiKey),
         ...(provider.api === 'google-generative-ai' ? { streamSimple: streamGoogleSimple } : {}),
+        ...(provider.api === 'openai-responses'
+          ? { streamSimple: createOpenAIResponsesStreamSimple(new Map(provider.models.map((model) => [model.providerModelId, model.reasoningSummary ?? 'off']))) }
+          : {}),
         models: provider.models.map((model) => ({
           id: model.providerModelId,
           name: model.name,
@@ -268,6 +274,45 @@ function streamGoogleSimple(
   })
 }
 
+/**
+ * 移除 OpenAI Responses 请求体中的 reasoning.summary；保留 effort 与 include 等其余字段。
+ * 非对象、无 reasoning 或已不含 summary 时原样返回，不修改入参。
+ */
+export function stripReasoningSummary(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload
+  const params = payload as { reasoning?: Record<string, unknown> }
+  const reasoning = params.reasoning
+  if (!reasoning || typeof reasoning !== 'object' || !('summary' in reasoning)) return payload
+  const next = { ...reasoning }
+  delete next.summary
+  return { ...params, reasoning: next }
+}
+
+/**
+ * 为 openai-responses 供应商生成按模型配置改写请求体的 Pi 流实现。
+ * 关闭推理摘要的模型省略 reasoning.summary；自动模式完全沿用 Pi 原始请求。
+ * summaries 以 Provider 内实际模型 ID 为键，缺省按关闭处理。
+ */
+function createOpenAIResponsesStreamSimple(
+  summaries: ReadonlyMap<string, ReasoningSummary>,
+): (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => AssistantMessageEventStream {
+  return (model, context, options) => {
+    if (!hasApi(model, 'openai-responses')) {
+      throw new Error(`Expected openai-responses model, received: ${model.api}`)
+    }
+    if (summaries.get(model.id) === 'auto') return openaiResponsesStreamSimple(model, context, options)
+    return openaiResponsesStreamSimple(model, context, {
+      ...options,
+      onPayload: async (payload, currentModel) => {
+        // 先剥离摘要，再委托 Pi Agent 自身的 onPayload，避免丢失其改写。
+        const patched = stripReasoningSummary(payload)
+        const next = await options?.onPayload?.(patched, currentModel)
+        return next !== undefined ? next : patched
+      },
+    })
+  }
+}
+
 function patchGoogleThinkingLevel(payload: unknown, thinkingLevel: string): unknown {
   if (!payload || typeof payload !== 'object') return payload
   const params = payload as { config?: { thinkingConfig?: Record<string, unknown> } }
@@ -312,6 +357,7 @@ function fingerprintProviderModel(
     reasoning: model.reasoning,
     ...(model.thinkingLevels !== undefined || model.defaultThinkingLevel !== undefined || model.thinkingMode !== undefined
       ? { thinkingLevels: model.thinkingLevels, defaultThinkingLevel: model.defaultThinkingLevel, thinkingMode: model.thinkingMode } : {}),
+    ...(model.reasoningSummary !== undefined ? { reasoningSummary: model.reasoningSummary } : {}),
     input: model.input,
     contextWindow: model.contextWindow,
     maxTokens: model.maxTokens,
@@ -326,6 +372,7 @@ function fingerprintCustomModel(model: CustomPiModelDefinition): string {
     reasoning: model.reasoning,
     ...(model.thinkingLevels !== undefined || model.defaultThinkingLevel !== undefined || model.thinkingMode !== undefined
       ? { thinkingLevels: model.thinkingLevels, defaultThinkingLevel: model.defaultThinkingLevel, thinkingMode: model.thinkingMode } : {}),
+    ...(model.reasoningSummary !== undefined ? { reasoningSummary: model.reasoningSummary } : {}),
     input: model.input,
     contextWindow: model.contextWindow,
     maxTokens: model.maxTokens,

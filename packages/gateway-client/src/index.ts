@@ -1582,6 +1582,14 @@ export class KeikoGatewayClient {
     })
   }
 
+  /** 在线单向关闭 Web 端 Gateway Token 登录入口（立即生效并持久化，应急需修改 keiko.json 并重启）。 */
+  disableGatewayTokenWebLogin(signal?: AbortSignal): Promise<AuthModeResponse> {
+    return this.request<AuthModeResponse>('/v1/auth/gateway-token-web-login/disable', {
+      method: 'POST',
+      signal,
+    })
+  }
+
   /** 读取全量权限点与分组目录。 */
   getPermissions(signal?: AbortSignal): Promise<PermissionCatalogResponse> {
     return this.request<PermissionCatalogResponse>('/v1/permissions', { signal })
