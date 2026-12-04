@@ -9,6 +9,7 @@ import type { WorkspaceService } from '@keiko/workspace'
 import { migrateStorage } from '../src/infrastructure/database/storage-initialization.js'
 import { AuthService } from '../src/infrastructure/rbac/auth-service.js'
 import { RbacStore } from '../src/infrastructure/rbac/rbac-store.js'
+import { SettingsManager } from '../src/infrastructure/settings-manager.js'
 import type { GitCommitService } from '../src/infrastructure/git-commit-service.js'
 import type { ModelProviderService } from '../src/infrastructure/model-provider-service.js'
 import type { SessionInputService } from '../src/infrastructure/session-input-service.js'
@@ -18,7 +19,10 @@ import { isWebUiRequest } from '../src/transport/http/web-ui.js'
 
 const GATEWAY_TOKEN = 'test-super-gateway-token-1234567890'
 
-function createFakeDeps(options: { allowGatewayTokenWebLogin?: boolean } = {}) {
+function createFakeDeps(options: {
+  allowGatewayTokenWebLogin?: boolean
+  persistDisableGatewayTokenWebLogin?: () => void
+} = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-rbac-http-')))
   // 业务表使用内存库以消除 CI 虚拟盘 fsync 抖动；dir 仍保留供工作区排除目录与文件管理器路由测试使用。
   const db = new Database(':memory:')
@@ -29,6 +33,7 @@ function createFakeDeps(options: { allowGatewayTokenWebLogin?: boolean } = {}) {
     instanceId: 'inst-rbac-test',
     gatewayToken: GATEWAY_TOKEN,
     allowGatewayTokenWebLogin: options.allowGatewayTokenWebLogin,
+    persistDisableGatewayTokenWebLogin: options.persistDisableGatewayTokenWebLogin,
   })
 
   const sessions = new Map<string, Session>()
@@ -1019,5 +1024,203 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       headers: { authorization: `Bearer ${roleMgrJwt}` },
       payload: { username: 'blocked01', nickname: '被拒', password: 'BlockedPassword123', roleIds: ['viewer'] },
     })).statusCode).toBe(403)
+  })
+
+  it('supports one-way online disabling of gateway-token web login with keiko.json persistence and emergency JSON recovery', async () => {
+    const settingsDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-auth-policy-')))
+    const settingsFile = path.join(settingsDir, 'keiko.json')
+    fs.writeFileSync(settingsFile, JSON.stringify({
+      version: 1,
+      gateway: {
+        port: 16369,
+        auth: {
+          allowGatewayTokenWebLogin: true,
+          sessionTtlHours: 48,
+        },
+      },
+    }, null, 2), 'utf8')
+    const settingsManager = new SettingsManager(settingsFile)
+
+    let persistCalls = 0
+    let shouldFailPersist = false
+    const env = createFakeDeps({
+      allowGatewayTokenWebLogin: true,
+      persistDisableGatewayTokenWebLogin: () => {
+        persistCalls += 1
+        if (shouldFailPersist) throw new Error('disk full')
+        const current = settingsManager.loadSettings()
+        settingsManager.saveSettings({
+          gateway: {
+            ...current.gateway,
+            auth: {
+              ...current.gateway?.auth,
+              allowGatewayTokenWebLogin: false,
+            },
+          },
+        })
+      },
+    })
+    const app = await buildServer(env.serverDeps)
+    cleanups.push(async () => {
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+      fs.rmSync(settingsDir, { recursive: true, force: true })
+    })
+
+    // 1. 未初始化任何内置用户前禁止关闭 Web 端 Token 登录
+    const beforeBoot = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/gateway-token-web-login/disable',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}`, 'x-keiko-client': 'web' },
+    })
+    expect(beforeBoot.statusCode).toBe(409)
+    expect(persistCalls).toBe(0)
+
+    // 2. 初始化管理员并创建仅含 user:manage 的角色，确认其无权修改全局认证策略
+    const bootRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/bootstrap',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}`, 'x-keiko-client': 'web' },
+      payload: { username: 'admin', nickname: '管理员', password: 'AdminPassword123' },
+    })
+    expect(bootRes.statusCode).toBe(201)
+    const adminJwt = bootRes.json().data.token as string
+
+    const userMgrRoleId = (await app.inject({
+      method: 'POST',
+      url: '/v1/roles',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { name: '仅用户管理', permissions: ['user:manage'] },
+    })).json().data.role.id as string
+    await app.inject({
+      method: 'POST',
+      url: '/v1/users',
+      headers: { authorization: `Bearer ${adminJwt}` },
+      payload: { username: 'usermgr2', nickname: '成员管理员', password: 'UserMgrPassword123', roleIds: [userMgrRoleId] },
+    })
+    const userMgrJwt = (await app.inject({
+      method: 'POST',
+      url: '/v1/auth/login',
+      payload: { username: 'usermgr2', password: 'UserMgrPassword123' },
+    })).json().data.token as string
+
+    const forbiddenRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/gateway-token-web-login/disable',
+      headers: { authorization: `Bearer ${userMgrJwt}`, 'x-keiko-client': 'web' },
+    })
+    expect(forbiddenRes.statusCode).toBe(403)
+    expect(persistCalls).toBe(0)
+
+    // 3. 拒绝包含未知字段的请求体
+    const badBodyRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/gateway-token-web-login/disable',
+      headers: { authorization: `Bearer ${adminJwt}`, 'x-keiko-client': 'web' },
+      payload: { allowGatewayTokenWebLogin: true },
+    })
+    expect(badBodyRes.statusCode).toBe(400)
+    expect(persistCalls).toBe(0)
+
+    // 4. 写盘失败时不得提前修改内存状态
+    shouldFailPersist = true
+    const failedPersistRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/gateway-token-web-login/disable',
+      headers: { authorization: `Bearer ${adminJwt}`, 'x-keiko-client': 'web' },
+    })
+    expect(failedPersistRes.statusCode).toBe(500)
+    expect((await app.inject({ method: 'GET', url: '/v1/auth/mode' })).json().data).toEqual({
+      initialized: true,
+      allowGatewayTokenWebLogin: true,
+    })
+
+    // 5. 正常关闭：立即生效并原子落盘，保留 gateway 下其他字段
+    shouldFailPersist = false
+    const disableRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/gateway-token-web-login/disable',
+      headers: { authorization: `Bearer ${adminJwt}`, 'x-keiko-client': 'web' },
+    })
+    expect(disableRes.statusCode).toBe(200)
+    expect(disableRes.json().data).toEqual({
+      initialized: true,
+      allowGatewayTokenWebLogin: false,
+    })
+
+    const savedSettings = settingsManager.loadSettings()
+    expect(savedSettings.gateway).toEqual({
+      port: 16369,
+      auth: {
+        allowGatewayTokenWebLogin: false,
+        sessionTtlHours: 48,
+      },
+    })
+
+    expect((await app.inject({ method: 'GET', url: '/v1/auth/mode' })).json().data).toEqual({
+      initialized: true,
+      allowGatewayTokenWebLogin: false,
+    })
+
+    // 关闭后立即拒绝 Web 端及非回环 gateway-token，同时保留本机回环 CLI 与管理员 JWT
+    expect((await app.inject({
+      method: 'GET',
+      url: '/v1/gateway/status',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}`, 'x-keiko-client': 'web' },
+    })).statusCode).toBe(401)
+    expect((await app.inject({
+      method: 'GET',
+      url: '/v1/gateway/status',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}`, 'x-keiko-client': 'cli' },
+    })).statusCode).toBe(200)
+    expect((await app.inject({
+      method: 'GET',
+      url: '/v1/auth/me',
+      headers: { authorization: `Bearer ${adminJwt}`, 'x-keiko-client': 'web' },
+    })).statusCode).toBe(200)
+
+    // 重复调用幂等，不再重复触发写盘
+    const callsBeforeRepeat = persistCalls
+    const repeatRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/gateway-token-web-login/disable',
+      headers: { authorization: `Bearer ${adminJwt}`, 'x-keiko-client': 'web' },
+    })
+    expect(repeatRes.statusCode).toBe(200)
+    expect(persistCalls).toBe(callsBeforeRepeat)
+
+    // 6. 应急恢复：管理员手工修改 keiko.json 改回 true 并重启实例后，Web 端 Token 登录恢复可用
+    fs.writeFileSync(settingsFile, JSON.stringify({
+      ...savedSettings,
+      gateway: {
+        ...savedSettings.gateway,
+        auth: {
+          ...savedSettings.gateway?.auth,
+          allowGatewayTokenWebLogin: true,
+        },
+      },
+    }, null, 2), 'utf8')
+    const recoveredSettings = settingsManager.loadSettings()
+    expect(recoveredSettings.gateway?.auth?.allowGatewayTokenWebLogin).toBe(true)
+
+    const restartedAuthService = new AuthService({
+      store: new RbacStore(env.db),
+      instanceId: 'inst-rbac-test',
+      gatewayToken: GATEWAY_TOKEN,
+      allowGatewayTokenWebLogin: recoveredSettings.gateway?.auth?.allowGatewayTokenWebLogin,
+    })
+    const restartedApp = await buildServer({ ...env.serverDeps, authService: restartedAuthService })
+    cleanups.push(async () => { await restartedApp.close() })
+
+    expect((await restartedApp.inject({ method: 'GET', url: '/v1/auth/mode' })).json().data).toEqual({
+      initialized: true,
+      allowGatewayTokenWebLogin: true,
+    })
+    expect((await restartedApp.inject({
+      method: 'GET',
+      url: '/v1/gateway/status',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}`, 'x-keiko-client': 'web' },
+    })).statusCode).toBe(200)
   })
 })

@@ -1,5 +1,6 @@
 import { GatewayConnectionError, KeikoGatewayClient } from '@keiko/gateway-client'
 import { GATEWAY_ERROR_CODES, normalizeGatewayBasePath } from '@keiko/protocol/gateway'
+import { broadcastGatewayTokenWebLoginDisabled } from '../auth/auth-policy-sync.js'
 import type {
   AccessMode,
   Approval,
@@ -156,6 +157,11 @@ export function markExtensionDocumentUsed(): void {
 /** 仅返回本页面通过认证状态接口确认的实例 ID；连接前不读取其他页面的归属记录。 */
 export function getGatewayInstanceId(): string | undefined {
   return gatewayInstanceId
+}
+
+/** 返回当前标签页绑定的完整 Gateway 基地址（含协议、主机、端口与规范化基础路径）。 */
+export function getGatewayAddress(): string {
+  return gatewayAddress
 }
 
 /** 返回最近一次 Gateway 状态响应提供的宿主机用户主目录真实路径（`~`）。 */
@@ -814,6 +820,18 @@ export async function changeMyPassword(input: ChangeMyPasswordInput): Promise<Ch
   const result = await gatewayClient.changeMyPassword(input)
   replaceSessionToken(result.token)
   return result
+}
+
+/** 在线单向关闭 Web 端 Gateway Token 登录入口，立即生效并持久化至 keiko.json，同时通知同实例其他标签页清理残留 Token。 */
+export async function disableGatewayTokenWebLogin(signal?: AbortSignal): Promise<AuthModeResponse> {
+  const mode = await gatewayClient.disableGatewayTokenWebLogin(signal)
+  if (!mode.allowGatewayTokenWebLogin && gatewayInstanceId) {
+    broadcastGatewayTokenWebLoginDisabled({
+      gatewayAddress,
+      instanceId: gatewayInstanceId,
+    })
+  }
+  return mode
 }
 
 export function getPermissions(signal?: AbortSignal): Promise<PermissionCatalogResponse> {

@@ -194,6 +194,7 @@ Gateway 安装、启动和重启会在变更服务或切换原生版本前校验
 | 扩展启停、配置保存、重启与卸载 | 否，显式操作 | 安装登记产物。Client 保存后同步，Host 变更在重启扩展后生效。重启扩展核对进程归属和 Run 工具引用，排空在途调用后重建共享宿主。 |
 | 手工修改企业微信凭据 | 是，或通过管理 API 应用 | 不自动重建现有连接；修复缺失或不可读凭据后可重新保存渠道配置，替换已连接账号的 Secret 应通过凭据 API 保存或重启。 |
 | 通过系统设置页或 API 修改更新通道或更新源 | 否 | 即时保存到独立的 `config/update.json`（桌面为 `config/desktop-update.json`）；后续版本检查和同数据根的 CLI 更新读取最新值。 |
+| 通过系统设置页或 `POST /v1/auth/gateway-token-web-login/disable` 关闭 Web 端 Token 登录 | 否 | 单向关闭：先原子写入 `keiko.json` 的 `gateway.auth.allowGatewayTokenWebLogin: false`，随后立即生效（Web 登录页隐藏 Token 入口，服务端拒绝 Web 与非回环 `gateway-token`）。应急重新开启需在宿主机手工修改 `keiko.json` 并重启 Gateway。 |
 | 顶层 `timeZone` | 是，统一生效 | Agent 时间上下文和渠道时间展示启动读取；新整理任务的日记时区读取当前配置。 |
 | 操作系统或服务启动环境变量 | 是 | 先刷新启动源环境，再重启 Gateway；命令工具继承 Gateway 已获得的环境。 |
 
@@ -321,7 +322,7 @@ Gateway 默认监听回环地址，仅信任本地浏览器和桌面客户端来
 | `gateway.bind` | `"loopback"` 或 `"0.0.0.0"`；未配置时沿用 CLI / HOST，最终默认回环 | `loopback` 绑定 `127.0.0.1`；`0.0.0.0` 监听全部 IPv4 网卡。 |
 | `gateway.basePath` | 字符串，默认 `"/"` | 整套 HTTP 服务的挂载路径，如 `/keiko`、`/tools/keiko`；非根路径末尾 `/` 自动移除。每段仅允许 ASCII 字母、数字及 `._~-`，不得有空段、`.` / `..` 段、百分号编码、反斜杠、空白、协议、查询参数或片段。 |
 | `gateway.controlUi.allowedOrigins` | 字符串数组，默认 `[]` | 额外信任的 HTTP(S) 浏览器来源，精确匹配协议、主机与端口，例如 `https://keiko.example.com`；允许末尾 `/`，默认端口归一化。不得带凭据、非根路径、查询参数或片段。 |
-| `gateway.auth.allowGatewayTokenWebLogin` | 布尔值，默认 `true` | 开启内置用户认证与权限管理后，是否允许 Web 端折叠切换使用 `gateway-token` 登录。设为 `false` 时，Web 隐藏该入口且服务端拒绝 Web 或非回环地址使用 `gateway-token`，本机回环 CLI 与原生 Desktop 不受影响。修改后重启生效。 |
+| `gateway.auth.allowGatewayTokenWebLogin` | 布尔值，默认 `true` | 开启内置用户认证与权限管理后，是否允许 Web 端折叠切换使用 `gateway-token` 登录。设为 `false` 时，Web 隐藏该入口且服务端拒绝 Web 或非回环地址使用 `gateway-token`，本机回环 CLI 与原生 Desktop 不受影响。支持在系统设置页或通过 `POST /v1/auth/gateway-token-web-login/disable` 单向在线关闭（立即生效并写入 `keiko.json`）；应急重新开启须在宿主机手工修改为 `true`（或删除该字段）并重启 Gateway。 |
 | `gateway.auth.sessionTtlHours` | 整数，范围 1–720，默认 `168`（7 天） | 账号密码登录后签发的标准 HS256 JWT 有效期（小时）。修改后重启生效，对后续新签发 JWT 生效。 |
 
 显式配置的 `gateway.port` / `gateway.bind` 优先于旧服务定义中的 `--port` / `--host`、`PORT` / `HOST`；未配置的项继续沿用旧参数。`AppConfig.gateway` 可由嵌入式宿主显式覆盖文件中的整个 gateway 配置。配置按严格 JSON 读取，不支持注释、无引号字段或尾逗号。

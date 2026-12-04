@@ -9,13 +9,16 @@ import { promptDraftStore } from '../models/conversation/prompt-draft-store.js'
 import { appStore } from '../models/workspace/app-store.js'
 import { loadDesktopPreferences } from '../models/gateway/desktop-preferences.js'
 import { LEFT_SIDEBAR_DEFAULT_WIDTH } from '../models/layout/sidebar-width.js'
+import { subscribeGatewayTokenWebLoginDisabled } from '../models/auth/auth-policy-sync.js'
 import { authStore } from '../models/auth/auth-store.js'
 import { useAuth, usePermission } from '../features/auth/usePermission.js'
 import {
   clearGatewayToken,
   getAuthMode,
   getCurrentUser,
+  getGatewayAddress,
   getGatewayHomeDirectory,
+  getGatewayInstanceId,
   getGatewayStatus,
   getGatewayToken,
   isGatewayAuthenticationError,
@@ -146,6 +149,26 @@ export function App() {
   useEffect(() => {
     if (connected && !needsSetup && canManageSystem) return startSystemUpdateMonitoring(requireAuthentication)
   }, [connected, needsSetup, canManageSystem, requireAuthentication])
+
+  // 同一实例在其他标签页关闭 Web 端 Token 登录时，立即同步状态并仅清理 gateway-token 会话，不影响 JWT 登录或其他实例。
+  useEffect(() => {
+    if (!connected) return
+    return subscribeGatewayTokenWebLoginDisabled(
+      () => ({
+        gatewayAddress: getGatewayAddress(),
+        instanceId: getGatewayInstanceId(),
+      }),
+      () => {
+        authStore.getState().setAuthMode({
+          initialized: true,
+          allowGatewayTokenWebLogin: false,
+        })
+        if (authStore.getState().principal?.kind === 'gateway-token') {
+          requireAuthentication()
+        }
+      },
+    )
+  }, [connected, requireAuthentication])
 
   useEffect(() => {
     let disposed = false

@@ -265,9 +265,18 @@ export function SettingsShell({
           {activeTab === 'extensions' && <ExtensionSettingsView />}
           {activeTab === 'vault' && <VaultSettingsView onAuthenticationRequired={onAuthenticationRequired} />}
           {activeTab === 'backup' && <BackupSettingsView onAuthenticationRequired={onAuthenticationRequired} />}
-          {activeTab === 'system' && <SystemSettingsView onAuthenticationRequired={onAuthenticationRequired} />}
+          {activeTab === 'system' && (
+            <SystemSettingsView
+              onAuthenticationRequired={onAuthenticationRequired}
+              onOpenUserSettings={hasPermission('user:manage') ? () => onTabChange('users') : undefined}
+            />
+          )}
           {activeTab === 'users' && (
-            <UserSettingsView searchQuery={searchQuery} onAuthenticationRequired={onAuthenticationRequired} />
+            <UserSettingsView
+              searchQuery={searchQuery}
+              onAuthenticationRequired={onAuthenticationRequired}
+              onOpenSystemSettings={hasPermission('system:manage') ? () => onTabChange('system') : undefined}
+            />
           )}
           {activeTab === 'roles' && (
             <RoleSettingsView searchQuery={searchQuery} onAuthenticationRequired={onAuthenticationRequired} />
