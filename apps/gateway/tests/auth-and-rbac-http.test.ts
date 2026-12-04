@@ -20,7 +20,8 @@ const GATEWAY_TOKEN = 'test-super-gateway-token-1234567890'
 
 function createFakeDeps(options: { allowGatewayTokenWebLogin?: boolean } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-rbac-http-')))
-  const db = new Database(path.join(dir, 'keiko.sqlite'))
+  // 业务表使用内存库以消除 CI 虚拟盘 fsync 抖动；dir 仍保留供工作区排除目录与文件管理器路由测试使用。
+  const db = new Database(':memory:')
   migrateStorage(db, 'global')
   const rbacStore = new RbacStore(db)
   const authService = new AuthService({
@@ -653,8 +654,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
   })
 
   it('enforces P1-2 login rate limits across case variants, resists bucket flooding, and caps per-IP spraying', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-rbac-rate-'))
-    const db = new Database(path.join(dir, 'keiko.sqlite'))
+    const db = new Database(':memory:')
     migrateStorage(db, 'global')
     const rbacStore = new RbacStore(db)
     const authService = new AuthService({
@@ -670,7 +670,6 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     })
     cleanups.push(() => {
       db.close()
-      fs.rmSync(dir, { recursive: true, force: true })
     })
 
     const booted = await authService.bootstrapAdmin(
