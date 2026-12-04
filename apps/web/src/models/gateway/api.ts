@@ -143,7 +143,12 @@ try {
 } catch { /* 存储禁用时只使用本页内存凭据。 */ }
 // 生产构建移除开发 Token 分支，公开页面资源中不嵌入服务凭据。
 const developmentToken = import.meta.env.DEV ? import.meta.env.VITE_KEIKO_GATEWAY_TOKEN : undefined
-let gatewayToken = bootstrapLoggedOut ? undefined : runtimeConfig?.token ?? developmentToken ?? readSessionToken()
+/**
+ * 当前页面使用的凭据：桌面注入 Token 优先，其次沿用本标签页已保存的会话凭据（含用户登录 JWT），
+ * 最后才回落到开发模式注入的 Gateway Token。
+ * 会话凭据优先可避免开发模式下已登录用户的 JWT 被 Gateway Token 覆盖而被迫重新登录。
+ */
+let gatewayToken = bootstrapLoggedOut ? undefined : runtimeConfig?.token ?? readSessionToken() ?? developmentToken
 // 页面初始化即从地址栏移除一次性授权码；StrictMode 的重复挂载共用一次兑换。
 const desktopAuthorizationCode = takeDesktopAuthorizationCode()
 let desktopConnection: Promise<void> | undefined
