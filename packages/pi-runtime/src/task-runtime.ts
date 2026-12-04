@@ -1396,7 +1396,27 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         throw Object.assign(new Error('Execution stopped before model dispatch'), { code: 'USER_CANCELLED' })
       }
       if (execution.controller.signal.aborted) throw Object.assign(new Error('Execution stopped before model dispatch'), { code: resolveModelFailureCode(execution.controller.signal) })
-      const stream = await (attempt?.span ? attempt.span.run(() => streamFunction(model, context, options)) : streamFunction(model, context, options))
+      const originalOnResponse = options?.onResponse
+      const spanForResponse = execution.compactionAttempt?.span ?? attempt?.span ?? execution.segment
+      const wrappedOptions = {
+        ...options,
+        onResponse: async (response: { status: number; headers: Record<string, string> }, responseModel: typeof model) => {
+          if (response.status >= 400) {
+            const rawRetryAfter = response.headers['retry-after'] ?? response.headers['Retry-After']
+            const retryAfter = typeof rawRetryAfter === 'string' && rawRetryAfter.trim()
+              ? rawRetryAfter.trim().slice(0, 64)
+              : undefined
+            spanForResponse?.addEvent('keiko.model.http_response', {
+              'http.response.status_code': response.status,
+              ...(retryAfter ? { 'http.response.retry_after': retryAfter } : {}),
+            })
+          }
+          await originalOnResponse?.(response, responseModel)
+        },
+      }
+      const stream = await (attempt?.span
+        ? attempt.span.run(() => streamFunction(model, context, wrappedOptions))
+        : streamFunction(model, context, wrappedOptions))
       return new RetryableModelResponseStream(stream)
     }
     try {

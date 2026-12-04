@@ -108,6 +108,10 @@ export interface ModelConfigView {
   defaultThinkingLevel?: import('../domain/model.js').ThinkingLevel
   /** 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 */
   reasoningSummary?: import('../domain/model.js').ReasoningSummary
+  /** 工具严格 Schema 校验开关；仅 google-generative-ai / openai-responses / openai-chat-completions 支持，省略时沿用 Pi 默认。 */
+  strictTools?: boolean
+  /** 提示词缓存键发送策略；仅 openai-responses / openai-chat-completions 支持，省略时沿用 Pi 默认。 */
+  promptCacheKeyMode?: import('../domain/model.js').PromptCacheKeyMode
   /** 单个模型配置的乐观锁修订令牌（不透明字符串，回传至 If-Match）。 */
   revision?: string
 }
@@ -163,6 +167,10 @@ export interface CreateModelConfigInput {
   defaultThinkingLevel?: import('../domain/model.js').ThinkingLevel
   /** 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 */
   reasoningSummary?: import('../domain/model.js').ReasoningSummary
+  /** 工具严格 Schema 校验开关；仅 google-generative-ai / openai-responses / openai-chat-completions 支持，省略时沿用 Pi 默认。 */
+  strictTools?: boolean
+  /** 提示词缓存键发送策略；仅 openai-responses / openai-chat-completions 支持，省略时沿用 Pi 默认。 */
+  promptCacheKeyMode?: import('../domain/model.js').PromptCacheKeyMode
 }
 
 /** 模型 ID 不可原地修改；`contextWindow: null` 清除上限，省略保持原值；`maxOutputTokens` 必填字段不允许清空。 */
@@ -179,6 +187,10 @@ export interface UpdateModelConfigInput {
   defaultThinkingLevel?: import('../domain/model.js').ThinkingLevel | null
   /** 仅 openai-responses 协议支持；null 清除显式值并回到默认关闭。 */
   reasoningSummary?: import('../domain/model.js').ReasoningSummary | null
+  /** 仅 google-generative-ai / openai-responses / openai-chat-completions 支持；null 清除显式值并回到默认。 */
+  strictTools?: boolean | null
+  /** 仅 openai-responses / openai-chat-completions 支持；null 清除显式值并回到默认。 */
+  promptCacheKeyMode?: import('../domain/model.js').PromptCacheKeyMode | null
 }
 
 /** 模型供应商远端发现接口返回的最小模型信息。 */

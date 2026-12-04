@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
-import type { McpCredentialStore, McpTransportConfig } from '@keiko/protocol'
+import { isMcpProtocolMode, type McpCredentialStore, type McpProtocolMode, type McpTransportConfig } from '@keiko/protocol'
 import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
 
 /** mcp.json 中单个 Server 的规范化结果；文件本身使用扁平传输结构。 */
@@ -181,21 +181,34 @@ function validateDocument(value: unknown): McpJsonDocument {
     const enabled = raw.enabled === undefined ? true : raw.enabled
     if (typeof name !== 'string' || !name.trim() || typeof enabled !== 'boolean') throw configError(`MCP Server ${serverId} name or enabled state is invalid`)
     if (hasUrl) {
-      assertOnlyKeys(raw, ['name', 'enabled', 'type', 'url', 'headers'], serverId)
+      assertOnlyKeys(raw, ['name', 'enabled', 'type', 'url', 'headers', 'protocol'], serverId)
       if (raw.type !== undefined && raw.type !== 'streamable_http') throw configError(`MCP Server ${serverId} type must be streamable_http`)
+      if (raw.protocol !== undefined && !isMcpProtocolMode(raw.protocol)) throw configError(`MCP Server ${serverId} protocol is invalid`)
       const headers = validateStringMap(raw.headers ?? {}, `headers for ${serverId}`)
-      const transport: McpTransportConfig = { type: 'streamable-http', url: raw.url as string, headerKeys: Object.keys(headers) }
+      const transport: McpTransportConfig = {
+        type: 'streamable-http',
+        url: raw.url as string,
+        headerKeys: Object.keys(headers),
+        ...(raw.protocol === '2026-07-28' ? { protocol: raw.protocol as McpProtocolMode } : {}),
+      }
       validateTransport(transport)
       servers[serverId] = { name: name.trim(), enabled, transport, credentials: headers }
       continue
     }
-    assertOnlyKeys(raw, ['name', 'enabled', 'command', 'args', 'env'], serverId)
+    assertOnlyKeys(raw, ['name', 'enabled', 'command', 'args', 'env', 'protocol'], serverId)
+    if (raw.protocol !== undefined && !isMcpProtocolMode(raw.protocol)) throw configError(`MCP Server ${serverId} protocol is invalid`)
     const args = raw.args ?? []
     if (typeof raw.command !== 'string' || !raw.command.trim() || !Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) {
       throw configError(`MCP Server ${serverId} stdio command or args is invalid`)
     }
     const env = validateStringMap(raw.env ?? {}, `env for ${serverId}`)
-    const transport: McpTransportConfig = { type: 'stdio', command: raw.command.trim(), args: [...args] as string[], environmentKeys: Object.keys(env) }
+    const transport: McpTransportConfig = {
+      type: 'stdio',
+      command: raw.command.trim(),
+      args: [...args] as string[],
+      environmentKeys: Object.keys(env),
+      ...(raw.protocol === '2026-07-28' ? { protocol: raw.protocol as McpProtocolMode } : {}),
+    }
     validateTransport(transport)
     servers[serverId] = { name: name.trim(), enabled, transport, credentials: env }
   }
@@ -219,7 +232,11 @@ function serializeDocument(document: McpJsonDocument): Record<string, unknown> {
   return {
     version: 1,
     mcpServers: Object.fromEntries(Object.entries(document.mcpServers).map(([serverId, server]) => {
-      const common = { ...(server.name === serverId ? {} : { name: server.name }), enabled: server.enabled }
+      const common = {
+        ...(server.name === serverId ? {} : { name: server.name }),
+        enabled: server.enabled,
+        ...(server.transport.protocol === '2026-07-28' ? { protocol: server.transport.protocol } : {}),
+      }
       return [serverId, server.transport.type === 'stdio'
         ? { ...common, command: server.transport.command, args: [...server.transport.args], env: { ...server.credentials } }
         : { ...common, type: 'streamable_http', url: server.transport.url, headers: { ...server.credentials } }]
@@ -232,6 +249,9 @@ function validateServerId(serverId: string): void {
 }
 
 function validateTransport(transport: McpTransportConfig): void {
+  if (transport.protocol !== undefined && !isMcpProtocolMode(transport.protocol)) {
+    throw configError('MCP protocol must be auto or 2026-07-28')
+  }
   if (transport.type === 'stdio') {
     if (!transport.command.trim() || transport.args.some((arg) => typeof arg !== 'string')) throw configError('MCP stdio transport is invalid')
     assertUniqueKeys(transport.environmentKeys, /^[A-Za-z_][A-Za-z0-9_]*$/)

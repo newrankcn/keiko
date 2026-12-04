@@ -840,8 +840,11 @@ Provider 字段：
 - `maxOutputTokens`：正整数，表示单次模型响应的最大输出 Token 上限（传给 Pi 运行时的 `maxTokens`）。通过管理 API 创建模型以及在 Web 模型表单保存时必填，且不支持通过更新接口传 `null` 清空。模型编辑表单输入可识别的模型 ID 时会从 Pi 内置目录自动预填建议值，未知模型须手工填写；远端模型发现优先提取供应商返回的输出上限（如 Gemini `outputTokenLimit`）或 Pi 内置目录值，批量导入缺失该信息时默认填入 `128000`。为兼容已部署的存量 `keiko.json`，加载配置文件时允许旧模型省略该字段，并在内存中自动补齐为 `128000`（只读加载不回写文件）；若文件中显式声明，则必须为正整数。修改后无需重启，对后续新建与恢复执行生效，已开始的 Pi 会话保持本轮内存配置。
 - `thinkingLevels`：可选、不重复的思考等级数组，最多七项，可选值为 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。空数组表示关闭思考；省略时按相同调用协议与模型 ID 从 Pi 内置目录自动填充，优先匹配相同 Base URL。未知模型不猜测等级，可手工选择。等级选择不依赖手动启用推理能力。
 - `defaultThinkingLevel`：可选默认等级，必须属于该模型有效可选等级；空数组时只能为 `off`。省略时优先使用 `medium`，没有 `medium` 时使用列表首项，关闭思考时为 `off`。
-- `thinkingMode`：仅 `anthropic-messages` 支持，可选 `adaptive`（自适应，由 Claude 按等级分配思考）或 `budget`（预算，由 Pi 把等级换算为 token 预算）。可识别 Claude 模型从 Pi 目录自动填充模式，未知模型启用思考时须在表单选择。Pi 内置目录仅用于自动填充默认等级，不限制手工勾选 `xhigh/max`；预算模式与 Gemini 预算模型在运行时按 Pi 规则折算为高档预算，Gemini 离散思考等级模型透传对应档位。模式仅用于原生 Anthropic 协议，通过 OpenAI 兼容协议调用的 Claude 不展示此选项。
+- `thinkingMode`：仅 `anthropic-messages` 支持，可选 `adaptive`（自适应，由 Claude 按等级分配思考）或 `budget`（预算，由 Pi 把等级换算为 token 预算）。可识别 Claude 模型从 Pi 目录自动填充模式，未知模型启用思考时须在表单选择。Pi 内置目录仅用于自动填充默认等级，不限制手工勾选 `xhigh/max`；预算模式与 Gemini 预算模型在运行时按 Pi 规则折算为高档预算，Gemini 离散思考等级模型由 Pi 1.8.0 原生支持 `xhigh` 并对 `max` 透传对应档位。模式仅用于原生 Anthropic 协议，通过 OpenAI 兼容协议调用的 Claude 不展示此选项。
 - `reasoningSummary`：仅 `openai-responses` 支持，可选 `off`（关闭）或 `auto`（自动）。`off` 表示请求体省略 `reasoning.summary`，供应商不返回推理摘要，可减少 Token 与延迟；`auto` 沿用 Pi 现有行为请求摘要。省略时按 `off` 处理，存量配置无需迁移；其他协议声明该字段会以 `SETTINGS_INVALID` 拒绝。显式声明时参与模型配置指纹。修改后无需重启，对后续新建与恢复执行生效，已开始的 Pi 会话保持本轮内存配置。
+- `strictTools`：可选布尔值，仅 `google-generative-ai`、`openai-responses` 与 `openai-chat-completions` 支持，映射到 Pi `compat.supportsStrictMode`。用于覆盖 Pi 默认的严格工具 Schema 校验判断（例如为无版本号别名的 Gemini 3+ 代理强制开启，或为不支持 `strict` 字段的兼容网关强制关闭）；省略时沿用 Pi 默认判断，不改变存量模型配置指纹。其他协议声明或传入非布尔值将以 `SETTINGS_INVALID` 拒绝；修改后无需重启，对后续新建与恢复执行生效。
+- `promptCacheKeyMode`：可选字符串，仅 `openai-responses` 与 `openai-chat-completions` 支持，取值 `auto`、`enabled`、`disabled`，映射到 Pi `compat.promptCacheKeyMode`。控制是否发送 `prompt_cache_key`（`auto` 仅官方域名发送、`enabled` 强制对兼容中转网关发送、`disabled` 强制省略）；省略时沿用 Pi 默认判断，不改变存量配置指纹。其他协议声明或传入非法值将以 `SETTINGS_INVALID` 拒绝；修改后无需重启，对后续新建与恢复执行生效。
+- 注：`openai-chat-completions` 协议在运行时默认同时启用 `compat.supportsDeveloperRole: false` 与 `compat.requiresNonNullAssistantContent: true`（纯工具调用助手消息发送 `content: ""` 而非 `null`，无需在配置中单独开关）。
 
 例如模型可增加 `"thinkingLevels": ["off", "low", "medium", "high"], "defaultThinkingLevel": "medium"`，Claude 可同时增加 `"thinkingMode": "adaptive"`。模型编辑表单在输入模型 ID 后自动读取内置默认值，不访问供应商或凭据；已保存配置与请求期间的手工编辑优先保留。无法识别时可手动配置，全部取消表示关闭思考。输入框旁按当前模型提供思考等级选择；已有会话使用服务端保存的等级，未设置时使用当前模型默认值；本设备仅为新会话草稿记住最近模型与等级。等级名称统一展示为关闭、最低、低、中、高、极高、最高。配置声明须与远端实际能力一致，远端不支持的参数仍可能被供应商拒绝。
 
@@ -857,7 +860,7 @@ Provider 的六个字段，以及模型的 id/name/enabled/capabilities 必填�
 
 普通 Agent 会话仅在显式设置 `contextWindow` 时启用上下文自动压缩，阈值为该窗口的 **90%**；留空时不施加本地上下文预算，不自动压缩，也不因默认窗口裁减模型输出预算。Keiko 在每次创建或恢复 Pi 会话时，根据当前模型窗口在内存中设置 `compaction.enabled`；有上限时将该模型的 `reserveTokens` 覆盖为 `contextWindow - floor(contextWindow × 0.9)`，未设置上限时保留手动压缩所需的 Pi 预算参数。不写入 `keiko.json` 或 Pi 设置文件，其他压缩参数沿用 Pi 设置。手动 `/compact` 始终保留。标题生成与记忆整理只对显式窗口执行模型容量预检，自身的输入和输出大小限制保持有效。
 
-普通 Agent 会话的缓存预热从 `<dataRoot>/data/pi/settings.json` 的全局 Pi 设置读取 `cacheWarming`，未声明时沿用 Pi 1.5.2 的 `idle` 默认值；可设为 `streaming` 仅在执行期间预热，或 `off` 关闭。预热会按上游成本判断发起额外模型请求并可能产生费用，工作目录的 Pi 设置不能覆盖该项。Keiko 每轮执行结束即释放 Pi 会话并取消预热，不在 Run 之间保留空闲实例；标题生成、提交信息生成和记忆整理的无工具会话继续显式关闭预热。此项不写入 `keiko.json`，修改全局 Pi 设置后供后续新建和恢复执行读取；升级相关产物并重启 Gateway 后使用新默认值。
+普通 Agent 会话的缓存预热从 `<dataRoot>/data/pi/settings.json` 的全局 Pi 设置读取 `cacheWarming`，未声明时沿用 Pi 1.8.0 的 `idle` 默认值；可设为 `streaming` 仅在执行期间预热，或 `off` 关闭。预热会按上游成本判断发起额外模型请求并可能产生费用，工作目录的 Pi 设置不能覆盖该项。Keiko 每轮执行结束即释放 Pi 会话并取消预热，不在 Run 之间保留空闲实例；标题生成、提交信息生成和记忆整理的无工具会话继续显式关闭预热。此项不写入 `keiko.json`，修改全局 Pi 设置后供后续新建和恢复执行读取；升级相关产物并重启 Gateway 后使用新默认值。
 
 上下文装载不新增配置开关：每次创建执行器时，有完整系统检查点且保留边界有效的已压缩会话，只把有效区间及当前 Run 恢复所需的旧正文装入 Pi；更早的已摘要正文留在数据库，内存只保留其原生身份/父链占位及必要状态。无安全检查点时保持完整读取，历史展示、正文引用、手动/自动压缩规则和数据库数据不变。轻量元数据仍随历史条数增长，本版不对正在执行的 Pi 实例热裁剪；源码更新需按既有流程构建并重启 Gateway，随后创建的执行器生效，不需要数据库迁移或修改配置文件。
 
@@ -899,7 +902,7 @@ mcp.json v1 是配置与凭据的唯一权威，Tool Catalog、连接及发现�
 | `maxToolDescriptionBytes` | `16384` |
 | `maxSchemaDepth` | `64` |
 
-MCP Server 本身不写入 `keiko.json`，配置和凭据统一保存在 `<dataRoot>/mcp.json`。该文件只接受严格 v1 扁平格式；Server 的 `enabled` 是唯一访问开关，不配置 Agent 或逐 Tool 访问策略。可通过 `/v1/mcp/*` API 或 Desktop 的 MCP 管理页面修改。详见 [MCP 管理接口](./reference/http/mcp.md)。
+MCP Server 本身不写入 `keiko.json`，配置和凭据统一保存在 `<dataRoot>/mcp.json`。该文件只接受严格 v1 扁平格式，支持可选字段 `protocol`（`"auto"` 或 `"2026-07-28"`，省略或 `"auto"` 时先执行 `initialize` 并在被拒时自动降级到无状态 MCP `2026-07-28`，设为 `"2026-07-28"` 时直接使用无状态协议并参与配置指纹；序列化时省略默认 `"auto"`）。Windows 下 stdio 的 `command` 仅填写可执行文件名或路径，参数须拆到 `args` 中填写（因 `cross-spawn@7.1.2` 安全修复，不再隐式拆分内嵌参数）。Server 的 `enabled` 是唯一访问开关，不配置 Agent 或逐 Tool 访问策略。可通过 `/v1/mcp/*` API 或 Desktop 的 MCP 管理页面修改。详见 [MCP 管理接口](./reference/http/mcp.md)。
 
 MCP 工具 Schema 在目录发现和宿主执行校验时统一使用同版 `@earendil-works/pi-schema` 与标准格式集；未知类型、损坏声明或无法解析的引用会阻止该 Schema 被缓存。内置、宿主和 MCP 工具在每次执行准备时装配本次参数声明；新调用先复用 Pi 的工具预处理，再通过 `pi-schema` 转换并校验参数（如数字字符串转为数值、单值转为数组、可选 null 处理），在登记及授权前确定执行值。Code Mode 子调用、正式消息投影及恢复核对使用同一准备路径；原始 Pi Entry 保留模型输入，宿主执行与审批只严格检查已登记值，不再转换授权身份。历史来源能由原始值或当前有效值确认时，仍沿用原登记参数；已登记参数不符合当前 Schema 时返回失败，不回写参数或沿用转换后的值执行旧审批。TypeBox 只用于构造参数声明，非 JSON Schema 的细化、编解码器及自定义 `Format.Set()` 格式不适用于工具参数。
 

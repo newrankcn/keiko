@@ -29,6 +29,18 @@ export function isReasoningSummary(value: unknown): value is ReasoningSummary {
   return value === 'off' || value === 'auto'
 }
 
+/**
+ * OpenAI 提示词缓存键（`prompt_cache_key`）发送策略；仅 `openai-responses` 与 `openai-chat-completions` 协议生效。
+ * `auto` 沿用 Pi 默认（仅官方域名自动发送），`enabled` 强制发送，`disabled` 强制省略。
+ */
+export const PROMPT_CACHE_KEY_MODES = ['auto', 'enabled', 'disabled'] as const
+export type PromptCacheKeyMode = (typeof PROMPT_CACHE_KEY_MODES)[number]
+
+/** 校验外部输入的提示词缓存键模式；不接受未知字符串或空值。 */
+export function isPromptCacheKeyMode(value: unknown): value is PromptCacheKeyMode {
+  return value === 'auto' || value === 'enabled' || value === 'disabled'
+}
+
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number]
 
 /** 校验外部输入的思考等级；不接受未知字符串或空值。 */
