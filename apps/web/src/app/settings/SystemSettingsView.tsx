@@ -1,13 +1,25 @@
 import { useEffect, useState } from 'react'
 import { identifyKeikoDistributionSource } from '@keiko/protocol/gateway'
 import type { KeikoDistributionSourceId, KeikoUpdateChannel } from '@keiko/protocol/gateway'
-import { AlertCircle, ArrowUpCircle, CheckCircle2, Loader2, RefreshCw, Settings2 } from 'lucide-react'
-import { isGatewayAuthenticationError } from '../../models/gateway/api.js'
+import { AlertCircle, ArrowUpCircle, CheckCircle2, KeyRound, Loader2, RefreshCw, Settings2, ShieldAlert, ShieldCheck } from 'lucide-react'
+import { toast } from 'sonner'
+import { authStore } from '../../models/auth/auth-store.js'
+import { useAuth } from '../../features/auth/usePermission.js'
+import { disableGatewayTokenWebLogin, getAuthMode, isGatewayAuthenticationError } from '../../models/gateway/api.js'
 import { getVersionConflictMessage, isVersionConflictError } from '../../models/gateway/version-conflict.js'
 import { checkSystemUpdates, isSystemUpdateSkipped, refreshSystemUpdates, saveSystemUpdateChannel,
   saveSystemUpdateSource, skipSystemUpdate, submitSystemUpdate } from '../../models/gateway/system-updates.js'
 import { useSystemUpdates } from '../useSystemUpdates.js'
+import { Badge } from '../../ui/badge.js'
 import { Button } from '../../ui/button.js'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '../../ui/dialog.js'
 import { EmptyState } from '../../ui/empty-state.js'
 import { ThemeModeSelector } from '../../ui/ThemeToggle.js'
 import { VersionConflictBanner } from '../../ui/version-conflict-banner.js'
@@ -28,24 +40,75 @@ const resultLabels = {
   manual_update: '当前安装由用户手动管理',
 }
 
-/** 按安装产品展示版本与更新状态；桌面只展示应用版本，离开页面不取消已提交的更新。 */
-export function SystemSettingsView({ onAuthenticationRequired }: { onAuthenticationRequired: () => void }) {
+const EMERGENCY_TOKEN_RECOVERY_SNIPPET = `{
+  "version": 1,
+  "gateway": {
+    "auth": {
+      "allowGatewayTokenWebLogin": true
+    }
+  }
+}`
+
+/** 按安装产品展示版本、更新状态与登录认证安全策略；桌面只展示应用版本，离开页面不取消已提交的更新。 */
+export function SystemSettingsView({
+  onAuthenticationRequired,
+  onOpenUserSettings,
+}: {
+  onAuthenticationRequired: () => void
+  onOpenUserSettings?: () => void
+}) {
+  const { authMode, principal } = useAuth()
   const state = useSystemUpdates()
   const { settings, result, status } = state
   const [loading, setLoading] = useState(!settings)
   const [error, setError] = useState('')
   const [savedNotice, setSavedNotice] = useState('')
   const [reload, setReload] = useState(0)
+  const [disableDialogOpen, setDisableDialogOpen] = useState(false)
+  const [disablingTokenLogin, setDisablingTokenLogin] = useState(false)
+  const [authSecurityError, setAuthSecurityError] = useState('')
 
   useEffect(() => {
     const controller = new AbortController()
-    void refreshSystemUpdates(controller.signal).catch((failure: Error) => {
+    void Promise.all([
+      refreshSystemUpdates(controller.signal),
+      getAuthMode(controller.signal)
+        .then((mode) => { if (!controller.signal.aborted) authStore.getState().setAuthMode(mode) })
+        .catch(() => undefined),
+    ]).catch((failure: Error) => {
       if (controller.signal.aborted) return
       setError(failure.message)
       if (isGatewayAuthenticationError(failure)) onAuthenticationRequired()
     }).finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
   }, [reload, onAuthenticationRequired])
+
+  const handleConfirmDisableTokenWebLogin = async () => {
+    if (disablingTokenLogin) return
+    setDisablingTokenLogin(true)
+    setAuthSecurityError('')
+    const loggedInWithToken = principal?.kind === 'gateway-token'
+    try {
+      const nextMode = await disableGatewayTokenWebLogin()
+      authStore.getState().setAuthMode(nextMode)
+      setDisableDialogOpen(false)
+      if (loggedInWithToken) {
+        toast.success('已关闭 Web 端 Gateway Token 登录，请使用管理员账号密码重新登录')
+        onAuthenticationRequired()
+      } else {
+        toast.success('已关闭 Web 端 Gateway Token 登录并写入 keiko.json')
+      }
+    } catch (failure) {
+      if (isGatewayAuthenticationError(failure)) {
+        setDisableDialogOpen(false)
+        onAuthenticationRequired()
+      } else {
+        setAuthSecurityError(failure instanceof Error ? failure.message : '关闭 Web 端 Token 登录失败，请稍后重试。')
+      }
+    } finally {
+      setDisablingTokenLogin(false)
+    }
+  }
 
   const perform = async (
     action: 'save-channel' | 'save-source' | 'check' | 'apply',
@@ -101,6 +164,74 @@ export function SystemSettingsView({ onAuthenticationRequired }: { onAuthenticat
             </div>
             <ThemeModeSelector />
           </div>
+        </section>
+        <section className="space-y-4 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-keiko-sm)]" aria-labelledby="system-auth-security-heading">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <h2 id="system-auth-security-heading" className="text-[14px] font-semibold">登录与认证安全</h2>
+                {!authMode?.initialized ? (
+                  <Badge variant="secondary" className="text-[11px]">单机 Token 模式</Badge>
+                ) : authMode.allowGatewayTokenWebLogin ? (
+                  <Badge variant="secondary" className="text-[11px]">Web Token 登录已开启</Badge>
+                ) : (
+                  <Badge variant="outline" className="gap-1 border-emerald-500/40 text-[11px] text-emerald-700 dark:text-emerald-400">
+                    <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                    Web Token 登录已关闭
+                  </Badge>
+                )}
+              </div>
+              <p className="text-[12px] leading-5 text-muted-foreground">
+                控制 Web 浏览器与非回环客户端是否允许使用 Gateway Token 登录；本机回环 CLI 与原生桌面宿主不受此限制。
+              </p>
+            </div>
+            {!authMode?.initialized ? (
+              onOpenUserSettings && (
+                <Button type="button" variant="outline" size="sm" onClick={onOpenUserSettings}>
+                  前往初始化管理员
+                </Button>
+              )
+            ) : authMode.allowGatewayTokenWebLogin ? (
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                className="gap-1.5"
+                disabled={disablingTokenLogin}
+                onClick={() => { setAuthSecurityError(''); setDisableDialogOpen(true) }}
+              >
+                <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                关闭 Web 端 Token 登录
+              </Button>
+            ) : null}
+          </div>
+
+          {!authMode?.initialized ? (
+            <p className="rounded-lg border border-border/80 bg-secondary/40 px-3.5 py-2.5 text-[12px] leading-5 text-muted-foreground">
+              当前实例尚未创建内置用户，仍仅支持通过 Gateway Token 登录。请先在「用户管理」中创建首个管理员账号，之后可在此关闭 Web 端 Token 登录入口。
+            </p>
+          ) : authMode.allowGatewayTokenWebLogin ? (
+            <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3.5 py-3 text-[12px] leading-5 text-muted-foreground">
+              <p className="font-medium text-foreground">建议在团队共享或公网部署时关闭 Web 端 Gateway Token 登录</p>
+              <p>
+                关闭后将立即生效并写入 <code className="font-mono text-foreground">keiko.json</code>，Web 登录页将隐藏 Token 切换入口，仅允许使用用户名和密码登录。
+                为防止误操作扩大暴露面，页面不提供重新开启按钮；应急场景下需由服务器管理员手动修改 <code className="font-mono text-foreground">keiko.json</code> 并重启 Gateway 恢复。
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5 rounded-lg border border-border/80 bg-secondary/40 px-3.5 py-3 text-[12px] leading-5 text-muted-foreground">
+              <p className="font-medium text-foreground">已仅允许账号密码登录（应急恢复指引）</p>
+              <p>
+                页面不支持在线重新开启 Web 端 Token 登录。如遇所有管理员忘记密码等应急情况，请在 Gateway 所在主机编辑
+                <code className="mx-1 font-mono text-foreground">&lt;dataRoot&gt;/keiko.json</code>，保留其他配置并将
+                <code className="mx-1 font-mono text-foreground">gateway.auth.allowGatewayTokenWebLogin</code>
+                改为 <code className="font-mono text-foreground">true</code>（或删除该字段），然后重启 Gateway（如 <code className="font-mono text-foreground">keiko gateway restart</code>）：
+              </p>
+              <pre className="overflow-x-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-[11px] leading-5 text-foreground">
+                {EMERGENCY_TOKEN_RECOVERY_SNIPPET}
+              </pre>
+            </div>
+          )}
         </section>
         <section className="space-y-5 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-keiko-sm)]" aria-labelledby="system-update-heading">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -207,6 +338,49 @@ export function SystemSettingsView({ onAuthenticationRequired }: { onAuthenticat
         </section>
         <div className="space-y-1.5 px-1 text-[12px] text-muted-foreground"><p>当前检查源</p><p className="break-all font-mono">{settings.registry}</p></div>
       </div>
+
+      <Dialog open={disableDialogOpen} onOpenChange={(open) => { if (!disablingTokenLogin) setDisableDialogOpen(open) }}>
+        <DialogContent className="sm:max-w-[480px]">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 text-destructive" aria-hidden="true" />
+              确认关闭 Web 端 Gateway Token 登录？
+            </DialogTitle>
+            <DialogDescription>
+              关闭后立即生效并持久化至 keiko.json，所有 Web 浏览器及非回环连接将只能使用账号密码登录。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 text-[13px] leading-6 text-muted-foreground">
+            <ul className="list-disc space-y-1 pl-5">
+              <li>本机回环的 CLI 命令与原生桌面客户端不受影响。</li>
+              <li>页面不提供重新开启入口；如需应急恢复，须在服务器修改 <code className="font-mono text-foreground">keiko.json</code> 中的 <code className="font-mono text-foreground">gateway.auth.allowGatewayTokenWebLogin</code> 为 <code className="font-mono text-foreground">true</code> 并重启 Gateway。</li>
+            </ul>
+            {principal?.kind === 'gateway-token' && (
+              <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-[12px] leading-5 text-destructive" role="alert">
+                当前标签页正通过 Gateway Token 登录，确认关闭后当前会话将立即失效并跳回账号密码登录页，请确认你已记住管理员用户名和密码。
+              </div>
+            )}
+            {authSecurityError && (
+              <p role="alert" className="text-xs text-destructive">{authSecurityError}</p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setDisableDialogOpen(false)} disabled={disablingTokenLogin}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={disablingTokenLogin}
+              onClick={() => { void handleConfirmDisableTokenWebLogin() }}
+              className="gap-1.5"
+            >
+              {disablingTokenLogin && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+              确认关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
