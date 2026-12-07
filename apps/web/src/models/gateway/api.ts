@@ -1,6 +1,17 @@
 import { GatewayConnectionError, KeikoGatewayClient } from '@keiko/gateway-client'
 import { GATEWAY_ERROR_CODES, normalizeGatewayBasePath } from '@keiko/protocol/gateway'
-import { broadcastGatewayTokenWebLoginDisabled } from '../auth/auth-policy-sync.js'
+import {
+  broadcastAuthCleared,
+  broadcastAuthUpdated,
+  broadcastGatewayTokenWebLoginDisabled,
+} from '../auth/auth-policy-sync.js'
+import {
+  clearStoredAuth,
+  hasAnyStoredAuth,
+  readStoredAuth,
+  writeStoredAuth,
+  type GatewayCredentialKind,
+} from '../auth/credential-storage.js'
 import type {
   AccessMode,
   Approval,
@@ -130,28 +141,40 @@ export const webBasePath = normalizeGatewayBasePath(document.querySelector<HTMLM
 /** 当前客户端使用的 Gateway 地址；同源部署沿用页面前缀，显式地址须包含远端前缀。 */
 export const gatewayBaseUrl = (runtimeConfig?.baseUrl ?? import.meta.env.VITE_KEIKO_GATEWAY_URL ??
   (webBasePath === '/' ? '' : webBasePath)).replace(/\/+$/, '')
-/** 凭据仍按连接地址隔离，认证前不根据缓存的实例 ID 向其他地址转交 Token。 */
+/** 当前客户端绑定的完整 Gateway 基地址；仅用于请求基址、桌面同源校验与历史遗留键清理。 */
 const gatewayAddress = new URL(gatewayBaseUrl || '/', window.location.href).href.replace(/\/$/, '')
-const tokenStorageKey = `keiko.gateway.token.v2:${gatewayAddress}`
-const logoutStorageKey = `keiko.gateway.logged-out.v2:${gatewayAddress}`
+const legacySessionTokenKey = `keiko.gateway.token.v2:${gatewayAddress}`
+const runtimeLogoutStorageKey = `keiko.gateway.logged-out.v2:${gatewayAddress}`
 let gatewayInstanceId: string | undefined
+let pendingAuthInstanceId: string | undefined
 let gatewayHomeDirectory: string | null = null
 let extensionDocumentUsed = false
-let bootstrapLoggedOut = typeof location !== 'undefined' && new URL(location.href).searchParams.get('keiko_logout') === '1'
+let runtimeLoggedOut = typeof location !== 'undefined' && new URL(location.href).searchParams.get('keiko_logout') === '1'
 try {
-  bootstrapLoggedOut ||= globalThis.sessionStorage?.getItem(logoutStorageKey) === 'true'
+  runtimeLoggedOut ||= globalThis.sessionStorage?.getItem(runtimeLogoutStorageKey) === 'true'
 } catch { /* 存储禁用时只使用本页内存凭据。 */ }
-// 生产构建移除开发 Token 分支，公开页面资源中不嵌入服务凭据。
-const developmentToken = import.meta.env.DEV ? import.meta.env.VITE_KEIKO_GATEWAY_TOKEN : undefined
-/**
- * 当前页面使用的凭据：桌面注入 Token 优先，其次沿用本标签页已保存的会话凭据（含用户登录 JWT），
- * 最后才回落到开发模式注入的 Gateway Token。
- * 会话凭据优先可避免开发模式下已登录用户的 JWT 被 Gateway Token 覆盖而被迫重新登录。
- */
-let gatewayToken = bootstrapLoggedOut ? undefined : runtimeConfig?.token ?? readSessionToken() ?? developmentToken
+const runtimeToken = normalizeToken(runtimeConfig?.token)
+/** 当前页面使用的内存凭据；常规 Web 与开发环境统一在启动探测 `/v1/auth/mode` 后按 instanceId 载入。 */
+let gatewayToken: string | undefined = !runtimeLoggedOut && runtimeToken ? runtimeToken : undefined
+let gatewayCredentialKind: GatewayCredentialKind | undefined = gatewayToken ? 'gateway-token' : undefined
+let gatewayUserId: string | undefined
 // 页面初始化即从地址栏移除一次性授权码；StrictMode 的重复挂载共用一次兑换。
 const desktopAuthorizationCode = takeDesktopAuthorizationCode()
 let desktopConnection: Promise<void> | undefined
+
+/** 清理当前连接凭据的选项。 */
+export interface ClearGatewayTokenOptions {
+  /** 是否同时移除本地持久化凭据；被动响应跨标签页退出通知时传 false，默认 true。 */
+  readonly clearStorage?: boolean
+  /** 指定要清理的持久实例 ID；默认使用当前已绑定或待校验的实例 ID。 */
+  readonly instanceId?: string
+  /** 仅当本地存储和内存仍持有该 Token 时才清理（CAS，防止晚到 401 误删刚续签的新 JWT）。 */
+  readonly expectedToken?: string
+  /** 仅当凭据类型匹配时才清理（如禁用 Web Token 登录时仅清理 gateway-token）。 */
+  readonly expectedKind?: GatewayCredentialKind
+  /** 是否向同一 instanceId 的其他标签页广播退出登录事件，默认 false。 */
+  readonly broadcastClear?: boolean
+}
 
 /** 首次扩展导入前须已认证并固定本页面的实例身份；其他页面可以连接同源的不同实例。 */
 export function markExtensionDocumentUsed(): void {
@@ -174,14 +197,15 @@ export function getGatewayHomeDirectory(): string | null {
   return gatewayHomeDirectory
 }
 
-/** 页面只属于一个持久实例；同地址切换到其他实例时清除凭据并重建整个文档。 */
+/** 页面只属于一个持久实例；同地址切换到其他实例时清除当前实例凭据并重建整个文档。 */
 function bindGatewayInstance(instanceId: string): void {
   if (typeof instanceId !== 'string' || !instanceId.trim()) throw new Error('Gateway 未返回有效的实例身份')
   if (gatewayInstanceId && gatewayInstanceId !== instanceId) {
-    if (!clearGatewayToken()) window.location.reload()
+    if (!clearGatewayToken({ clearStorage: false })) window.location.reload()
     throw new Error('EXTENSION_CLIENT_CONTEXT_REQUIRED：Gateway 实例已变化，正在重建连接页面')
   }
   gatewayInstanceId = instanceId
+  pendingAuthInstanceId = instanceId
 }
 
 /** Web 共用的客户端；每次 HTTP/SSE 请求读取当前 Token，不将凭据写入 URL。 */
@@ -201,7 +225,6 @@ export function restoreDesktopGatewayConnection(): Promise<void> {
       throw new Error('桌面自动连接必须使用当前页面的本机 Gateway。')
     }
     const credential = await gatewayClient.redeemBrowserAuthorization({ code: desktopAuthorizationCode })
-    bindGatewayInstance(credential.instanceId)
     await connectGateway(credential.token)
   })()
 }
@@ -211,9 +234,83 @@ export function getGatewayToken(): string | undefined {
   return gatewayToken
 }
 
-/** 验证用户输入后启用 Token；失败不保存，成功仅保留在当前标签页会话中。 */
+/** 返回当前内存凭据的类型（用户 JWT 或 Gateway Token）；未连接时返回 undefined。 */
+export function getGatewayCredentialKind(): GatewayCredentialKind | undefined {
+  return gatewayCredentialKind
+}
+
+/** 记录当前已认证用户主体的 userId，供本人改密续签同步使用。 */
+export function rememberAuthenticatedPrincipal(principal: AuthPrincipalView | null): void {
+  if (principal?.kind === 'user') {
+    gatewayCredentialKind = 'user'
+    gatewayUserId = principal.userId
+  } else if (principal?.kind === 'gateway-token') {
+    gatewayCredentialKind = 'gateway-token'
+    gatewayUserId = undefined
+  }
+}
+
+/** 检测当前浏览器源中是否存在至少一条未过期的持久化登录凭据（用于网关重启瞬断重连判断）。 */
+export function hasPersistentAuth(): boolean {
+  return hasAnyStoredAuth()
+}
+
+/**
+ * 按持久 instanceId 从本地存储载入登录凭据到内存。
+ * 若服务端已启用用户管理并关闭 Web 端 Gateway Token 登录，遇到本地 gateway-token 会立即移除并返回 false。
+ */
+export function activateStoredAuth(instanceId: string | undefined, mode?: AuthModeResponse): boolean {
+  const normalizedId = normalizeToken(instanceId)
+  if (!normalizedId) return false
+  const stored = readStoredAuth(normalizedId)
+  if (!stored) return false
+
+  if (stored.kind === 'gateway-token' && mode?.initialized && mode.allowGatewayTokenWebLogin === false) {
+    clearStoredAuth(normalizedId, { expectedKind: 'gateway-token' })
+    return false
+  }
+
+  gatewayToken = stored.token
+  gatewayCredentialKind = stored.kind
+  gatewayUserId = stored.userId
+  pendingAuthInstanceId = normalizedId
+  return true
+}
+
+/** 仅清理指定实例本地已禁用的 gateway-token，绝不影响用户密码登录 JWT。 */
+export function clearDisabledGatewayTokenAuth(instanceId: string | undefined): boolean {
+  const normalizedId = normalizeToken(instanceId ?? gatewayInstanceId ?? pendingAuthInstanceId)
+  const removed = normalizedId
+    ? clearStoredAuth(normalizedId, { expectedKind: 'gateway-token' })
+    : false
+  if (gatewayCredentialKind === 'gateway-token') {
+    gatewayToken = undefined
+    gatewayCredentialKind = undefined
+    gatewayUserId = undefined
+    pendingAuthInstanceId = undefined
+  }
+  return removed
+}
+
+/** 从本地持久化存储同步当前实例最新用户 JWT（用于同实例其他标签页改密后的无缝续签）。 */
+export function syncUserAuthFromStorage(expectedUserId?: string): boolean {
+  const targetInstanceId = gatewayInstanceId ?? pendingAuthInstanceId
+  if (!targetInstanceId) return false
+  const stored = readStoredAuth(targetInstanceId)
+  if (!stored || stored.kind !== 'user') return false
+  if (expectedUserId && stored.userId && stored.userId !== expectedUserId) return false
+  gatewayToken = stored.token
+  gatewayCredentialKind = 'user'
+  gatewayUserId = stored.userId ?? gatewayUserId
+  return true
+}
+
+/** 验证 Gateway Token 后启用并按 instanceId 持久化；验证失败不写入、不覆盖已有凭据。 */
 export async function connectGateway(token: string): Promise<void> {
-  if (extensionDocumentUsed) { clearGatewayToken(); throw new Error('EXTENSION_CLIENT_CONTEXT_REQUIRED：正在重建连接页面') }
+  if (extensionDocumentUsed) {
+    clearGatewayToken({ clearStorage: false })
+    throw new Error('EXTENSION_CLIENT_CONTEXT_REQUIRED：正在重建连接页面')
+  }
   const normalizedToken = token.trim()
   if (!normalizedToken) throw new Error('请输入 Gateway token')
   const status = await new KeikoGatewayClient({
@@ -224,38 +321,64 @@ export async function connectGateway(token: string): Promise<void> {
   bindGatewayInstance(status.instanceId)
   gatewayHomeDirectory = status.homeDirectory ?? null
   gatewayToken = normalizedToken
-  const connectedUrl = new URL(window.location.href)
-  connectedUrl.searchParams.delete('keiko_logout')
-  window.history.replaceState(window.history.state, '', connectedUrl)
-  try {
-    globalThis.sessionStorage?.setItem(tokenStorageKey, normalizedToken)
-    globalThis.sessionStorage?.removeItem(logoutStorageKey)
-  } catch {
-    // 浏览器禁用会话存储时仍允许连接，刷新后需重新输入。
-  }
+  gatewayCredentialKind = 'gateway-token'
+  gatewayUserId = undefined
+  clearLogoutMarkers()
+  writeStoredAuth(status.instanceId, {
+    kind: 'gateway-token',
+    token: normalizedToken,
+  })
 }
 
 /** 清除当前连接凭据；不会停止 Gateway 或取消服务端任务。 */
-export function clearGatewayToken(): boolean {
+export function clearGatewayToken(options: ClearGatewayTokenOptions = {}): boolean {
+  const expectedToken = normalizeToken(options.expectedToken)
+  const expectedKind = options.expectedKind
+  const targetInstanceId = normalizeToken(options.instanceId ?? gatewayInstanceId ?? pendingAuthInstanceId)
+
+  const matchesMemoryToken = !expectedToken || gatewayToken === expectedToken
+  const matchesMemoryKind = !expectedKind || gatewayCredentialKind === expectedKind
+
+  if (options.clearStorage !== false && targetInstanceId) {
+    clearStoredAuth(targetInstanceId, {
+      expectedToken,
+      expectedKind,
+    })
+  }
+
+  // 若内存已切换为更新的凭据（如其他标签页刚完成改密续签），忽略迟到旧请求的清理。
+  if (!matchesMemoryToken || !matchesMemoryKind) {
+    return false
+  }
+
   gatewayToken = undefined
+  gatewayCredentialKind = undefined
+  gatewayUserId = undefined
   gatewayHomeDirectory = null
-  try {
-    globalThis.sessionStorage?.removeItem(tokenStorageKey)
-    globalThis.sessionStorage?.setItem(logoutStorageKey, 'true')
-  } catch {
-    // 存储不可用时仍清除内存凭据。
+  pendingAuthInstanceId = undefined
+  clearLegacySessionToken()
+  if (runtimeToken) {
+    try {
+      globalThis.sessionStorage?.setItem(runtimeLogoutStorageKey, 'true')
+    } catch {
+      // 存储不可用时依赖重载参数阻止嵌入式宿主静态 Token 重连。
+    }
+  }
+  if (options.broadcastClear && targetInstanceId) {
+    broadcastAuthCleared({ instanceId: targetInstanceId })
   }
   if (extensionDocumentUsed) {
     // 旧文档不能展示、验证或保存下一连接凭据；清理超时也不回退到原文档。
     const disconnectedUrl = new URL(window.location.href)
-    disconnectedUrl.searchParams.set('keiko_logout', '1')
+    if (runtimeToken) disconnectedUrl.searchParams.set('keiko_logout', '1')
+    else disconnectedUrl.searchParams.delete('keiko_logout')
     window.location.replace(disconnectedUrl.href)
     return true
   }
   return false
 }
 
-/** 仅将稳定鉴权错误识别为需要重新输入 Token，网络故障与 403 权限不足不清除凭据。 */
+/** 仅将稳定鉴权错误识别为需要重新登录，网络故障与 403 权限不足不清除凭据。 */
 export function isGatewayAuthenticationError(error: unknown): boolean {
   return error instanceof GatewayConnectionError && (
     error.code === GATEWAY_ERROR_CODES.GATEWAY_AUTH_REQUIRED ||
@@ -271,19 +394,6 @@ export function isGatewayPermissionError(error: unknown): boolean {
   )
 }
 
-/** 原位替换当前标签页的内存与 sessionStorage Token（用于修改本人密码后的无缝续签）。 */
-export function replaceSessionToken(nextToken: string): void {
-  const normalized = nextToken.trim()
-  if (!normalized) return
-  gatewayToken = normalized
-  try {
-    globalThis.sessionStorage?.setItem(tokenStorageKey, normalized)
-    globalThis.sessionStorage?.removeItem(logoutStorageKey)
-  } catch {
-    // 浏览器禁用会话存储时仅保留内存凭据。
-  }
-}
-
 /** fragment 不发送给服务器；读取后立即移除，刷新、路由跳转或退出连接均不重用授权码。 */
 function takeDesktopAuthorizationCode(): string | undefined {
   const address = new URL(window.location.href)
@@ -294,12 +404,31 @@ function takeDesktopAuthorizationCode(): string | undefined {
   return /^[A-Za-z0-9_-]{43}$/.test(code) ? code : undefined
 }
 
-function readSessionToken(): string | undefined {
-  try {
-    return globalThis.sessionStorage?.getItem(tokenStorageKey) || undefined
-  } catch {
-    return undefined
+function clearLogoutMarkers(): void {
+  const connectedUrl = new URL(window.location.href)
+  if (connectedUrl.searchParams.has('keiko_logout')) {
+    connectedUrl.searchParams.delete('keiko_logout')
+    window.history.replaceState(window.history.state, '', connectedUrl)
   }
+  clearLegacySessionToken()
+  try {
+    globalThis.sessionStorage?.removeItem(runtimeLogoutStorageKey)
+  } catch {
+    // 忽略存储受限异常。
+  }
+}
+
+function clearLegacySessionToken(): void {
+  try {
+    globalThis.sessionStorage?.removeItem(legacySessionTokenKey)
+  } catch {
+    // 忽略存储受限异常。
+  }
+}
+
+function normalizeToken(value: string | undefined): string | undefined {
+  const trimmed = value?.trim()
+  return trimmed ? trimmed : undefined
 }
 
 /**
@@ -796,17 +925,59 @@ export async function getAuthMode(signal?: AbortSignal): Promise<AuthModeRespons
   }
 }
 
-/** 使用用户名及密码登录，绑定实例身份并持久化当前标签页会话 JWT。 */
+/** 使用用户名及密码登录，校验并绑定实例身份后按 instanceId 持久化用户 JWT。 */
 export async function loginWithPassword(input: LoginInput, signal?: AbortSignal): Promise<LoginResponse> {
+  if (extensionDocumentUsed) {
+    clearGatewayToken({ clearStorage: false })
+    throw new Error('EXTENSION_CLIENT_CONTEXT_REQUIRED：正在重建连接页面')
+  }
   const result = await gatewayClient.login(input, signal)
-  await connectGateway(result.token)
+  const normalizedToken = result.token.trim()
+  const status = await new KeikoGatewayClient({
+    baseUrl: gatewayBaseUrl,
+    token: normalizedToken,
+    clientId: 'web',
+  }).status(signal)
+  bindGatewayInstance(status.instanceId)
+  gatewayHomeDirectory = status.homeDirectory ?? null
+  gatewayToken = normalizedToken
+  gatewayCredentialKind = 'user'
+  gatewayUserId = result.principal.userId
+  clearLogoutMarkers()
+  writeStoredAuth(status.instanceId, {
+    kind: 'user',
+    token: normalizedToken,
+    expiresAt: result.expiresAt,
+    userId: result.principal.userId,
+  })
   return result
 }
 
-/** 使用当前 Gateway Token 初始化首个管理员，并无缝切换为新管理员 JWT。 */
+/** 使用当前 Gateway Token 初始化首个管理员，并将该实例持久化凭据升级为新管理员 JWT。 */
 export async function bootstrapAdminAccount(input: BootstrapAdminInput): Promise<LoginResponse> {
   const result = await gatewayClient.bootstrapAdmin(input)
-  replaceSessionToken(result.token)
+  const normalizedToken = result.token.trim()
+  let targetInstanceId = gatewayInstanceId ?? pendingAuthInstanceId
+  if (!targetInstanceId) {
+    const status = await new KeikoGatewayClient({
+      baseUrl: gatewayBaseUrl,
+      token: normalizedToken,
+      clientId: 'web',
+    }).status()
+    bindGatewayInstance(status.instanceId)
+    gatewayHomeDirectory = status.homeDirectory ?? null
+    targetInstanceId = status.instanceId
+  }
+  gatewayToken = normalizedToken
+  gatewayCredentialKind = 'user'
+  gatewayUserId = result.principal.userId
+  clearLogoutMarkers()
+  writeStoredAuth(targetInstanceId, {
+    kind: 'user',
+    token: normalizedToken,
+    expiresAt: result.expiresAt,
+    userId: result.principal.userId,
+  })
   return result
 }
 
@@ -820,21 +991,42 @@ export function logoutSession(input: LogoutInput = {}): Promise<void> {
   return gatewayClient.logout(input)
 }
 
-/** 修改当前真实用户密码，并自动以新 JWT 刷新当前标签页会话。 */
+/** 修改当前真实用户密码，更新本地持久化 JWT 并广播通知同实例其他标签页无缝续签。 */
 export async function changeMyPassword(input: ChangeMyPasswordInput): Promise<ChangeMyPasswordResponse> {
   const result = await gatewayClient.changeMyPassword(input)
-  replaceSessionToken(result.token)
+  const normalizedToken = result.token.trim()
+  gatewayToken = normalizedToken
+  gatewayCredentialKind = 'user'
+  const targetInstanceId = gatewayInstanceId ?? pendingAuthInstanceId
+  if (targetInstanceId) {
+    writeStoredAuth(targetInstanceId, {
+      kind: 'user',
+      token: normalizedToken,
+      expiresAt: result.expiresAt,
+      userId: gatewayUserId,
+    })
+    if (gatewayUserId) {
+      broadcastAuthUpdated({
+        instanceId: targetInstanceId,
+        userId: gatewayUserId,
+      })
+    }
+  }
   return result
 }
 
-/** 在线单向关闭 Web 端 Gateway Token 登录入口，立即生效并持久化至 keiko.json，同时通知同实例其他标签页清理残留 Token。 */
+/** 在线单向关闭 Web 端 Gateway Token 登录入口，立即生效并持久化至 keiko.json，同时清理同实例本地残留 Token。 */
 export async function disableGatewayTokenWebLogin(signal?: AbortSignal): Promise<AuthModeResponse> {
   const mode = await gatewayClient.disableGatewayTokenWebLogin(signal)
-  if (!mode.allowGatewayTokenWebLogin && gatewayInstanceId) {
-    broadcastGatewayTokenWebLoginDisabled({
-      gatewayAddress,
-      instanceId: gatewayInstanceId,
-    })
+  if (!mode.allowGatewayTokenWebLogin) {
+    const targetInstanceId = mode.instanceId ?? gatewayInstanceId
+    clearDisabledGatewayTokenAuth(targetInstanceId)
+    if (targetInstanceId) {
+      broadcastGatewayTokenWebLoginDisabled({
+        gatewayAddress,
+        instanceId: targetInstanceId,
+      })
+    }
   }
   return mode
 }

@@ -1,6 +1,15 @@
 import type { ToolDefinition, ToolResult, ToolResultContent } from './tool.js'
 import type { ToolContext } from '../ports/tool.js'
 
+/** MCP 客户端协议协商模式；auto 先执行 initialize 并在被拒时降级 2026-07-28，2026-07-28 直接使用无状态协议。 */
+export const MCP_PROTOCOL_MODES = ['auto', '2026-07-28'] as const
+export type McpProtocolMode = (typeof MCP_PROTOCOL_MODES)[number]
+
+/** 校验外部输入的 MCP 协议模式；不接受未知字符串或空值。 */
+export function isMcpProtocolMode(value: unknown): value is McpProtocolMode {
+  return value === 'auto' || value === '2026-07-28'
+}
+
 /** MCP Server 支持的传输配置；凭据值只存在于凭据存储，不进入此类型。 */
 export type McpTransportConfig =
   | {
@@ -8,11 +17,15 @@ export type McpTransportConfig =
       command: string
       args: readonly string[]
       environmentKeys: readonly string[]
+      /** 协议协商模式；省略时等价 auto。 */
+      protocol?: McpProtocolMode
     }
   | {
       type: 'streamable-http'
       url: string
       headerKeys: readonly string[]
+      /** 协议协商模式；省略时等价 auto。 */
+      protocol?: McpProtocolMode
     }
 
 /** MCP Server 的非敏感管理状态。 */

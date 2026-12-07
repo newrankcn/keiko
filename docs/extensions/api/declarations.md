@@ -471,6 +471,8 @@ type ConversationQuery = ConversationPageInput
 | `thinkingMode?` | `ThinkingMode &#124; undefined` | 仅 Claude 原生协议支持；省略时尝试读取内置目录。 |
 | `defaultThinkingLevel?` | `"off" &#124; "minimal" &#124; "low" &#124; "medium" &#124; "high" &#124; "xhigh" &#124; "max" &#124; undefined` | 新任务未显式选择时使用的等级。 |
 | `reasoningSummary?` | `ReasoningSummary &#124; undefined` | 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 |
+| `strictTools?` | `boolean &#124; undefined` | 工具严格 Schema 校验开关；仅 google-generative-ai / openai-responses / openai-chat-completions 支持，省略时沿用 Pi 默认。 |
+| `promptCacheKeyMode?` | `"enabled" &#124; "auto" &#124; "disabled" &#124; undefined` | 提示词缓存键发送策略；仅 openai-responses / openai-chat-completions 支持，省略时沿用 Pi 默认。 |
 
 ### CreateModelProviderInput
 
@@ -1411,6 +1413,8 @@ type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string
 | `thinkingMode?` | `ThinkingMode &#124; undefined` | 仅 Claude 原生协议支持；省略时尝试读取内置目录。 |
 | `defaultThinkingLevel?` | `"off" &#124; "minimal" &#124; "low" &#124; "medium" &#124; "high" &#124; "xhigh" &#124; "max" &#124; undefined` | 新任务未显式选择时使用的等级。 |
 | `reasoningSummary?` | `ReasoningSummary &#124; undefined` | 仅 openai-responses 协议支持；省略时按关闭处理，请求不携带 reasoning.summary。 |
+| `strictTools?` | `boolean &#124; undefined` | 工具严格 Schema 校验开关；仅 google-generative-ai / openai-responses / openai-chat-completions 支持，省略时沿用 Pi 默认。 |
+| `promptCacheKeyMode?` | `"enabled" &#124; "auto" &#124; "disabled" &#124; undefined` | 提示词缓存键发送策略；仅 openai-responses / openai-chat-completions 支持，省略时沿用 Pi 默认。 |
 | `revision?` | `string &#124; undefined` | 单个模型配置的乐观锁修订令牌（不透明字符串，回传至 If-Match）。 |
 
 ### ModelProviderView
@@ -2065,6 +2069,8 @@ type SetAgentAccessModeInput = UpdateAgentAccessModeInput
 | `thinkingMode?` | `ThinkingMode &#124; null &#124; undefined` |  |
 | `defaultThinkingLevel?` | `"off" &#124; "minimal" &#124; "low" &#124; "medium" &#124; "high" &#124; "xhigh" &#124; "max" &#124; null &#124; undefined` | null 清除默认等级。 |
 | `reasoningSummary?` | `ReasoningSummary &#124; null &#124; undefined` | 仅 openai-responses 协议支持；null 清除显式值并回到默认关闭。 |
+| `strictTools?` | `boolean &#124; null &#124; undefined` | 仅 google-generative-ai / openai-responses / openai-chat-completions 支持；null 清除显式值并回到默认。 |
+| `promptCacheKeyMode?` | `"enabled" &#124; "auto" &#124; "disabled" &#124; null &#124; undefined` | 仅 openai-responses / openai-chat-completions 支持；null 清除显式值并回到默认。 |
 
 ### UpdateModelProviderInput
 

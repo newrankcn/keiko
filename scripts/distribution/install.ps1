@@ -1,5 +1,5 @@
-﻿#requires -Version 5.1
-<# 新格式服务安装器 v2：读取平台共用渠道/清单，只下载完整包后交给随附 Node/CLI。 #>
+#requires -Version 5.1
+<# Keiko service installer v2: resolves shared channel/manifest metadata and delegates installation to the bundled Node/CLI. #>
 [CmdletBinding()]
 param(
     [string] $Source,
@@ -18,7 +18,7 @@ $script:KeikoDefaultSource = 'github'
 $script:KeikoDownloadLimit = 16777216L
 
 function Get-KeikoAuthorization([Uri] $Address) {
-    # 仅显式 Keiko HTTP 凭据可用于下载根内的请求，不读取 npm 配置或向其他地址转发认证。
+    # Only explicit Keiko HTTP credentials apply to requests under the download root; never read npmrc or forward auth elsewhere.
     if ($env:KEIKO_REGISTRY_AUTH -and $Address.AbsoluteUri.StartsWith($Registry, [StringComparison]::Ordinal)) {
         return $env:KEIKO_REGISTRY_AUTH
     }
@@ -26,7 +26,7 @@ function Get-KeikoAuthorization([Uri] $Address) {
 }
 
 function Assert-KeikoVersion([string] $Value) {
-    # 与发布端相同的完整 SemVer 边界，不接受范围、构建元数据或数字前导零。
+    # Enforce the same strict SemVer grammar as the release pipeline (no ranges, build metadata, or leading numeric zeros).
     if ($Value.Length -gt 256 -or $Value -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') { throw 'Specify a complete SemVer without build metadata' }
     $prerelease = $Matches[4]
     if ($prerelease) {
@@ -121,7 +121,7 @@ function Read-KeikoJson([string] $File) {
 }
 
 function Test-KeikoArchive([string] $Archive, [string] $Prefix = '') {
-    # tar 的目录清单和类型清单均在写入文件前检查；使用原生循环替代管道 Where-Object，加速 10,000+ 条目核验。
+    # Validate archive paths and entry types before extraction; use native loops instead of Where-Object pipes for 10,000+ entries.
     $entries = @(& tar.exe -tf $Archive)
     if ($entries.Count -gt 100000) { throw 'Archive has too many paths' }
     if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect archive paths' }
@@ -188,7 +188,7 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $keikoWork = Join-Path ([IO.Path]::GetTempPath()) ('keiko-service-install-' + [Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($keikoWork) | Out-Null
-    # 临时下载和固定候选只允许当前账号访问。
+    # Restrict temporary downloads and pinned metadata to the current user account.
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $acl = New-Object Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false)
@@ -235,7 +235,7 @@ try {
     [IO.Directory]::CreateDirectory($root) | Out-Null
     & tar.exe -xf $archive -C $root
     if ($LASTEXITCODE -ne 0) { throw 'Complete archive extraction failed' }
-    # 单原始归档 SHA-256 已核验通过；此处仅核对清单身份与核心入口存在性，不再循环 12,000+ 文件调用 Get-FileHash。
+    # Archive SHA-256 is already verified; check bundle metadata identity and core entrypoints without hashing 12,000+ files individually.
     $bundleFile = Get-Item -LiteralPath (Join-Path $root 'keiko-service.json') -Force
     if ($bundleFile.PSIsContainer -or ($bundleFile.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $bundleFile.Length -gt 16777216) { throw 'Invalid complete bundle description' }
     $bundle = Read-KeikoJson $bundleFile.FullName

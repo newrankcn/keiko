@@ -114,7 +114,13 @@ jobs:
           console.log(out.trim())
           NODE
 
+      - name: Prepare Keiko ripgrep for tests
+        id: ripgrep
+        run: node scripts/ci/prepare-ripgrep.mjs
+
       - name: Run full acceptance check
+        env:
+          KEIKO_RG_PATH: ${{ steps.ripgrep.outputs.path }}
         run: pnpm run check
 
       - name: Build core packages and production snapshot

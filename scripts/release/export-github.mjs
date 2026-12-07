@@ -9,7 +9,7 @@ import {
   keikoDistributionDirectory,
   resolveGitHubReleasesAsset,
 } from '../../packages/protocol/src/gateway/distribution.ts';
-import { repo, releaseRoot, readJson, readReleaseVersion, releaseTag, main, timed } from './common.mjs';
+import { repo, releaseRoot, readJson, readReleaseVersion, releaseTag, assertPowerShellInstallerBytes, main, timed } from './common.mjs';
 import { jsonBytes, sha256 } from './dependency-snapshot.mjs';
 
 const USAGE = '用法：pnpm release:export:github [--version <完整版本>] [--release-dir <dir>] [--output-dir <dir>] [--merge-channels-dir <dir>]';
@@ -204,6 +204,9 @@ export function exportGitHubReleaseAssets(options) {
     const source = fs.existsSync(candidate) ? candidate : fallback;
     if (!fs.existsSync(source)) {
       throw new Error(`缺少通用安装脚本：${installer}`);
+    }
+    if (installer.endsWith('.ps1')) {
+      assertPowerShellInstallerBytes(fs.readFileSync(source), source);
     }
     const mapped = resolveGitHubReleasesAsset(installer);
     const destination = path.join(channelsOut, mapped.assetName);

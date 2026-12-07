@@ -14,7 +14,7 @@ const archiveCache = process.platform === 'darwin' ? path.join(os.homedir(), 'Li
   : process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA || os.homedir(), 'keiko/cache/ripgrep-archives')
   : path.join(os.homedir(), '.cache/keiko/ripgrep-archives');
 
-/** 获取固定版本的目标 rg 与许可；只在打包时下载，缓存逐次校验，不执行异平台程序。 */
+/** 获取固定版本的目标 rg 与许可，供打包和 CI 使用；缓存逐次校验，不执行异平台程序。 */
 export async function loadRipgrep(target, work, timeoutMs) {
   checkInterrupted();
   const config = targets[target];

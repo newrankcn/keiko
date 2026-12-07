@@ -171,6 +171,7 @@ export function UserSettingsView({
       authStore.getState().setAuthMode({
         initialized: true,
         allowGatewayTokenWebLogin: authMode?.allowGatewayTokenWebLogin ?? true,
+        ...(authMode?.instanceId ? { instanceId: authMode.instanceId } : {}),
       })
       rememberSetupSkipped(false)
       setBootPassword('')

@@ -8,7 +8,7 @@ import {
   isKeikoDistributionVersionManifest,
   keikoDistributionDirectory,
 } from '../../packages/protocol/src/gateway/distribution.ts';
-import { repo, releaseRoot, readJson, readReleaseVersion, releaseTag, main, timed } from './common.mjs';
+import { repo, releaseRoot, readJson, readReleaseVersion, releaseTag, assertPowerShellInstallerBytes, main, timed } from './common.mjs';
 import { jsonBytes, sha256 } from './dependency-snapshot.mjs';
 
 const USAGE = '用法：pnpm release:stage:oss [--version <完整版本>] [--release-dir <dir>] [--output-dir <dir>] [--merge-channels-dir <dir>]';
@@ -218,13 +218,21 @@ export function stageOssReleaseAssets(options) {
     if (!fs.existsSync(source)) {
       throw new Error(`缺少通用安装脚本：${name}`);
     }
-    const content = fs.readFileSync(source, 'utf8');
+    const rawBytes = fs.readFileSync(source);
+    if (name.endsWith('.ps1')) {
+      assertPowerShellInstallerBytes(rawBytes, source);
+    }
+    const content = rawBytes.toString('utf8');
     const occurrences = content.split(from).length - 1;
     if (occurrences !== 1) {
       throw new Error(`安装脚本 ${name} 缺少唯一默认源声明（${from}），无法生成 OSS 镜像版脚本`);
     }
+    const outputBytes = Buffer.from(content.replace(from, to), 'utf8');
+    if (name.endsWith('.ps1')) {
+      assertPowerShellInstallerBytes(outputBytes, name);
+    }
     const destination = path.join(channelsOut, name);
-    fs.writeFileSync(destination, content.replace(from, to), { mode });
+    fs.writeFileSync(destination, outputBytes, { mode });
     channelFiles.push(name);
   }
 

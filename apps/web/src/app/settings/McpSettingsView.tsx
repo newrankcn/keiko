@@ -4,6 +4,7 @@ import type {
   McpServerView,
 } from '@keiko/protocol/gateway'
 import type {
+  McpProtocolMode,
   McpToolDescriptor,
   McpTransportConfig,
 } from '@keiko/protocol/domain'
@@ -612,6 +613,7 @@ function McpDialog({
 }) {
   const editing = editor?.mode === 'edit' ? editor.server : null
   const [type, setType] = useState<TransportType>('streamable-http')
+  const [protocol, setProtocol] = useState<McpProtocolMode>('auto')
   const [id, setId] = useState('')
   const [endpoint, setEndpoint] = useState('https://')
   const [args, setArgs] = useState('')
@@ -622,6 +624,7 @@ function McpDialog({
     if (!editor) return
     if (editor.mode === 'create') {
       setType('streamable-http')
+      setProtocol('auto')
       setId('')
       setEndpoint('https://')
       setArgs('')
@@ -629,6 +632,7 @@ function McpDialog({
     } else {
       const server = editor.server
       setType(server.transport.type)
+      setProtocol(server.transport.protocol ?? 'auto')
       setId(server.id)
       setEndpoint(server.transport.type === 'stdio' ? server.transport.command : server.transport.url)
       setArgs(server.transport.type === 'stdio' ? server.transport.args.join('\n') : '')
@@ -729,6 +733,7 @@ function McpDialog({
     setSaving(true)
     try {
       const keys = validVars.map((v) => v.key)
+      const protocolOption = protocol === '2026-07-28' ? { protocol } : {}
       const newTransport: McpTransportConfig =
         type === 'stdio'
           ? {
@@ -736,11 +741,13 @@ function McpDialog({
               command: cleanEndpoint,
               args: splitLines(args),
               environmentKeys: keys,
+              ...protocolOption,
             }
           : {
               type: 'streamable-http',
               url: cleanEndpoint,
               headerKeys: keys,
+              ...protocolOption,
             }
 
       if (!editing) {
@@ -881,6 +888,11 @@ function McpDialog({
               onChange={(e) => setEndpoint(e.target.value)}
               required
             />
+            {type === 'stdio' && (
+              <p className="mt-1 text-[10px] text-muted-foreground">
+                请仅填写可执行文件名或完整路径，参数拆到下方「运行参数」中填写（不要把参数拼在命令里）。
+              </p>
+            )}
           </div>
 
           {type === 'stdio' && (
@@ -896,6 +908,24 @@ function McpDialog({
               />
             </div>
           )}
+
+          <div>
+            <label className="text-[12px] font-medium text-foreground mb-1 block">
+              协议版本 (Protocol)
+            </label>
+            <select
+              aria-label="MCP 协议版本"
+              value={protocol}
+              onChange={(e) => setProtocol(e.target.value as McpProtocolMode)}
+              className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-[12px] outline-none focus:ring-2 focus:ring-ring"
+            >
+              <option value="auto">自动协商（默认）</option>
+              <option value="2026-07-28">MCP 2026-07-28（无状态）</option>
+            </select>
+            <p className="mt-1 text-[10px] text-muted-foreground">
+              默认先执行 initialize 并在被拒时自动回退无状态协议；对同时支持两版的 Server 可显式固定 2026-07-28。
+            </p>
+          </div>
 
           <div className="space-y-2">
             <div className="flex items-center justify-between">
