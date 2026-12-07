@@ -5,10 +5,11 @@ import { GatewayConnectionError } from '@keiko/gateway-client'
 import { GATEWAY_ERROR_CODES, type AuthModeResponse } from '@keiko/protocol/gateway'
 import { authStore } from '../../models/auth/auth-store.js'
 import {
-  clearGatewayToken,
+  clearDisabledGatewayTokenAuth,
   connectGateway,
   gatewayBaseUrl,
   getAuthMode,
+  getGatewayCredentialKind,
   getGatewayToken,
   isGatewayAuthenticationError,
   loginWithPassword,
@@ -36,7 +37,7 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
 
-  const [token, setToken] = useState(getGatewayToken() ?? '')
+  const [token, setToken] = useState(getGatewayCredentialKind() === 'gateway-token' ? (getGatewayToken() ?? '') : '')
   const [showToken, setShowToken] = useState(false)
 
   const [submitting, setSubmitting] = useState(false)
@@ -59,7 +60,7 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
         if (mode.initialized && !mode.allowGatewayTokenWebLogin) {
           setUseTokenLogin(false)
           setToken('')
-          if (getGatewayToken()) clearGatewayToken()
+          clearDisabledGatewayTokenAuth(mode.instanceId)
         }
       } catch {
         // 服务暂时不可达时默认展示 Gateway Token 输入，提交时再给出明确网络错误提示。
@@ -213,6 +214,7 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
                     </button>
                   </div>
                 )}
+                <p className="text-xs leading-5 text-muted-foreground">登录状态在有效期内自动保持，不同实例独立管理。可随时在任务台左下角账号菜单中退出登录。</p>
               </form>
             </>
           ) : (
@@ -284,7 +286,7 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
                 <p id="token-help" className="text-xs leading-5 text-muted-foreground">
                   默认 token 位于 <code className="break-all">~/.keiko/config/gateway-token</code>；开发环境位于 <code className="break-all">~/.keiko-dev/config/gateway-token</code>。自定义配置请使用实际的 Token 文件或环境变量值。
                 </p>
-                <p className="text-xs leading-5 text-muted-foreground">凭据仅保留在当前标签页会话中，刷新无需重填。可在任务台左下角账号菜单中退出登录。</p>
+                <p className="text-xs leading-5 text-muted-foreground">连接凭据按实例保存在当前浏览器中，不同实例独立管理。如在公共设备上使用，请在任务台左下角账号菜单中退出登录。</p>
               </form>
             </>
           )}

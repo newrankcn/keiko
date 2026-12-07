@@ -6,13 +6,18 @@
 
 | 方法与路径 | 访问级别 | 说明 |
 | --- | --- | --- |
-| `GET /v1/auth/mode` | 公开免鉴权 | 返回 `{ initialized, allowGatewayTokenWebLogin }` |
+| `GET /v1/auth/mode` | 公开免鉴权 | 返回 `{ initialized, allowGatewayTokenWebLogin, instanceId }` |
 | `POST /v1/auth/login` | 公开免鉴权 | 使用 `{ username, password }`（仅支持用户名，服务端忽略大小写匹配）登录，返回 `{ token, expiresAt, principal }` |
 | `POST /v1/auth/bootstrap` | 仅 `gateway-token` | 仅在尚未创建任何用户时初始化首个 `admin` 账号（`{ username, nickname, password }`，用户 ID 由系统自动生成 `usr_<12位小写字母数字>`）并返回新管理员 JWT |
 | `GET /v1/auth/me` | 已认证用户 | 返回当前主体身份、角色列表与实时有效权限点集合 `{ principal }` |
 | `POST /v1/auth/logout` | 已认证用户 | 退出登录；可选请求体 `{ revokeAll: true }` 递增 `users.token_version` 使该用户全部设备旧 JWT 失效 |
 | `POST /v1/auth/password` | 已认证真实用户 | 校验 `{ currentPassword, newPassword }`，更新密码并递增 `token_version`，返回刷新后的 `{ token, expiresAt }` |
 | `POST /v1/auth/gateway-token-web-login/disable` | 需 `system:manage` | 单向在线关闭 Web 端 Gateway Token 登录入口（前提：已完成初始化且至少存在一名活跃 `admin`），先原子写入 `keiko.json` 的 `gateway.auth.allowGatewayTokenWebLogin: false` 再立即生效，返回最新 `AuthModeResponse`。不提供在线重新开启接口；应急恢复需在宿主机修改 `keiko.json` 为 `true`（或删除该字段）并重启 Gateway |
+
+### 登录态持久化、重启稳定性与多实例隔离
+
+- **重启 Gateway 免重登**：JWT 签名密钥由实例持久化的 `gateway-token` 与 `gateway-identity.json`（`instanceId`）确定性派生，用户状态与 `token_version` 持久化在 SQLite `global.db`。只要同一数据目录的 Gateway 重启时未轮换 `gateway-token`、且用户未被改密/禁用/吊销，有效期内既有 JWT 持续有效；若页面恰巧在 Gateway 重启瞬断期间打开或刷新，前端会保留本地凭据并自动退避重连恢复。
+- **跨浏览器持久化与多实例隔离**：Web 端启动先通过免鉴权 `GET /v1/auth/mode` 获取当前实例 `instanceId`，再从 `localStorage` 的 `keiko.auth:<instanceId>` 独立读取该实例凭据（支持账号密码 JWT 与 `gateway-token`），关闭浏览器重开及多实例并行访问均互不干扰。单向关闭 Web 端 Token 登录（`allowGatewayTokenWebLogin: false`）后，前端会自动移除本地保存的 `gateway-token` 而不影响账号密码 JWT。
 
 ### 登录防爆破限流与反向代理部署说明
 

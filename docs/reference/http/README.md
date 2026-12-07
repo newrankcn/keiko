@@ -40,7 +40,7 @@
   * Token 默认保存在 `<dataRoot>/config/gateway-token`，或通过环境变量 `KEIKO_GATEWAY_TOKEN` 注入。未提供或校验失败返回 `401 GATEWAY_AUTH_REQUIRED` 或 `401 GATEWAY_AUTH_INVALID`。
   * `GET/HEAD /`、`/index.html` 和 `/assets/*` 公开提供 Web 任务台页面及静态资源，仍受 Origin 校验。普通浏览器先显示 Token 输入页，通过 `GET /v1/gateway/status` 验证后才进入任务台；桌面打开可使用下述单次授权自动连接，业务接口鉴权不变。
   * 桌面以本机 Bearer 请求 `POST /v1/gateway/browser-authorizations` 创建 60 秒有效的授权码，经 URL fragment 交给网页。网页立即清除 fragment，使用 `POST /v1/gateway/browser-authorizations/redeem` 提交 `{ code }` 单次兑换 `{ token, instanceId }`；兑换无需已有 Bearer，但须直连回环地址，Host 为实际本机端口，Origin 与创建时的来源精确一致。授权码只保存在当前进程的有界内存中，重启失效；详情见 [Gateway 接口](./gateway.md#21-桌面浏览器自动连接)。
-  * 用户输入的 Token 只保留在当前标签页的 `sessionStorage` 中，HTTP/SSE 请求均通过 Bearer 请求头携带，不进入 URL 或 `localStorage`。顶部“退出连接”清除凭据，不停止 Gateway 或取消任务；鉴权失效时返回输入页。
+  * Web 端登录凭据（含账号密码登录 JWT 与 Gateway Token）统一按持久 `instanceId` 保存在浏览器的 `localStorage`（键 `keiko.auth:<instanceId>`，禁用时降级至 `sessionStorage`），HTTP/SSE 请求均通过 Bearer 请求头携带，不进入 URL 或 Cookie。多个 Keiko 实例登录态相互独立；重启 Gateway 或关闭浏览器重开后在有效期内无需重新登录。禁用 Web 端 Gateway Token 登录后会自动移除本地保存的 `gateway-token`；点击“退出登录”清除当前实例凭据并同步登出同实例其他标签页，不停止 Gateway 或取消任务；鉴权失效时返回登录页。
 * **安全域与跨域防护**：
   * 常规业务接口不校验请求 Host 白名单；一次性浏览器授权接口额外要求字面回环 Host 与实际监听端口。浏览器来源默认允许本地与桌面来源，通过 `gateway.controlUi.allowedOrigins` 追加远程来源，CORS 违规返回 `403 FORBIDDEN_CORS`。`gateway.bind` 默认回环，显式 `0.0.0.0` 监听全部 IPv4 网卡；业务接口仍使用 Bearer Token。
 
