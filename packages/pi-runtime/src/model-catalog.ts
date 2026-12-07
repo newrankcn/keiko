@@ -1,4 +1,4 @@
-import { THINKING_LEVELS, type ReasoningSummary, type ThinkingLevel, type ThinkingMode } from '@keiko/protocol'
+import { THINKING_LEVELS, type PromptCacheKeyMode, type ReasoningSummary, type ThinkingLevel, type ThinkingMode } from '@keiko/protocol'
 import { findPiThinkingModel } from './model-thinking.js'
 import { DEFAULT_USER_AGENT } from '@keiko/protocol/http'
 import crypto from 'node:crypto'
@@ -31,6 +31,10 @@ export interface PiModelDefinition {
   defaultThinkingLevel?: ThinkingLevel
   /** OpenAI Responses 推理摘要模式；省略时按关闭处理，请求不携带 reasoning.summary。 */
   reasoningSummary?: ReasoningSummary
+  /** 工具严格 Schema 校验开关；省略时沿用 Pi 默认判断。 */
+  strictTools?: boolean
+  /** OpenAI 提示词缓存键发送策略；省略时沿用 Pi 默认判断。 */
+  promptCacheKeyMode?: PromptCacheKeyMode
   input: ('text' | 'image')[]
   /** 显式上下文上限；省略时不施加本地限制，也不触发自动压缩。 */
   contextWindow?: number
@@ -132,12 +136,7 @@ export class PiModelCatalog implements PiModelResolver {
           // Pi 的原生请求预算以 0 表示不按上下文窗口裁减；对外仍保留省略语义。
           contextWindow: model.contextWindow ?? 0,
           maxTokens: model.maxTokens,
-          // 自定义 Chat Completions 端点统一使用 system，避免被误判为支持 developer。
-          compat: provider.api === 'openai-completions'
-            ? { supportsDeveloperRole: false }
-            : provider.api === 'anthropic-messages' && model.thinkingMode
-              ? { forceAdaptiveThinking: model.thinkingMode === 'adaptive' }
-              : undefined,
+          compat: buildModelCompat(provider.api, model),
         })),
       })
     }
@@ -231,8 +230,37 @@ export class CustomPiModelCatalog implements PiModelResolver {
   }
 }
 
+/** 按协议组装 Pi Model 的 compat 字段；openai-completions 默认禁用 developer 角色并发送非空助手工具消息内容。 */
+export function buildModelCompat(
+  api: Api,
+  model: Pick<PiModelDefinition, 'thinkingMode' | 'strictTools' | 'promptCacheKeyMode'>,
+): Model<Api>['compat'] {
+  if (api === 'openai-completions') {
+    return {
+      supportsDeveloperRole: false,
+      requiresNonNullAssistantContent: true,
+      ...(model.strictTools !== undefined ? { supportsStrictMode: model.strictTools } : {}),
+      ...(model.promptCacheKeyMode !== undefined ? { promptCacheKeyMode: model.promptCacheKeyMode } : {}),
+    }
+  }
+  if (api === 'openai-responses') {
+    const compat = {
+      ...(model.strictTools !== undefined ? { supportsStrictMode: model.strictTools } : {}),
+      ...(model.promptCacheKeyMode !== undefined ? { promptCacheKeyMode: model.promptCacheKeyMode } : {}),
+    }
+    return Object.keys(compat).length > 0 ? compat : undefined
+  }
+  if (api === 'google-generative-ai') {
+    return model.strictTools !== undefined ? { supportsStrictMode: model.strictTools } : undefined
+  }
+  if (api === 'anthropic-messages' && model.thinkingMode) {
+    return { forceAdaptiveThinking: model.thinkingMode === 'adaptive' }
+  }
+  return undefined
+}
+
 /** 普通等级保留 Pi 的协议映射，只声明扩展等级与明确不支持的等级。 */
-function createThinkingLevelMap(
+export function createThinkingLevelMap(
   levels?: readonly ThinkingLevel[],
   native?: Model<Api>['thinkingLevelMap'],
   api?: Api,
@@ -244,13 +272,13 @@ function createThinkingLevelMap(
     .map((level) => {
       if (!enabled.includes(level)) return [level, null]
       if (typeof native?.[level] === 'string') return [level, native[level]]
-      // Pi 原生 Google 适配仅校验 minimal/low/medium/high；扩展档位先占位映射为 high，离散模型再由 streamGoogleSimple 透传实际值。
-      if (api === 'google-generative-ai' && (level === 'xhigh' || level === 'max')) return [level, 'high']
+      // Pi 1.6.1+ 原生支持 Google xhigh，仅 max 仍超出 Google 固定枚举，占位映射为 high 再由 streamGoogleSimple 透传。
+      if (api === 'google-generative-ai' && level === 'max') return [level, 'high']
       return [level, level]
     }))
 }
 
-/** 允许 Gemini 离散思考等级模型透传扩展档位（xhigh/max），避免被 Pi 内置固定枚举拦截。 */
+/** 允许 Gemini 离散思考等级模型透传 max 档位；xhigh 已由 Pi 1.6.1+ 原生支持并直接透传。 */
 function streamGoogleSimple(
   model: Model<Api>,
   context: TranscriptContext,
@@ -260,7 +288,7 @@ function streamGoogleSimple(
     throw new Error(`Expected google-generative-ai model, received: ${model.api}`)
   }
   const requested = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined
-  if ((requested !== 'xhigh' && requested !== 'max') || !usesGoogleThinkingLevel(model)) {
+  if (requested !== 'max' || !usesGoogleThinkingLevel(model)) {
     return googleStreamSimple(model, context, options)
   }
   const wireLevel = requested.toUpperCase()
@@ -358,6 +386,8 @@ function fingerprintProviderModel(
     ...(model.thinkingLevels !== undefined || model.defaultThinkingLevel !== undefined || model.thinkingMode !== undefined
       ? { thinkingLevels: model.thinkingLevels, defaultThinkingLevel: model.defaultThinkingLevel, thinkingMode: model.thinkingMode } : {}),
     ...(model.reasoningSummary !== undefined ? { reasoningSummary: model.reasoningSummary } : {}),
+    ...(model.strictTools !== undefined ? { strictTools: model.strictTools } : {}),
+    ...(model.promptCacheKeyMode !== undefined ? { promptCacheKeyMode: model.promptCacheKeyMode } : {}),
     input: model.input,
     contextWindow: model.contextWindow,
     maxTokens: model.maxTokens,
@@ -373,6 +403,8 @@ function fingerprintCustomModel(model: CustomPiModelDefinition): string {
     ...(model.thinkingLevels !== undefined || model.defaultThinkingLevel !== undefined || model.thinkingMode !== undefined
       ? { thinkingLevels: model.thinkingLevels, defaultThinkingLevel: model.defaultThinkingLevel, thinkingMode: model.thinkingMode } : {}),
     ...(model.reasoningSummary !== undefined ? { reasoningSummary: model.reasoningSummary } : {}),
+    ...(model.strictTools !== undefined ? { strictTools: model.strictTools } : {}),
+    ...(model.promptCacheKeyMode !== undefined ? { promptCacheKeyMode: model.promptCacheKeyMode } : {}),
     input: model.input,
     contextWindow: model.contextWindow,
     maxTokens: model.maxTokens,

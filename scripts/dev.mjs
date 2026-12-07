@@ -26,7 +26,6 @@ const childEnvironment = {
   KEIKO_ENV: environment,
   KEIKO_GATEWAY_TOKEN: token,
   KEIKO_GATEWAY_TOKEN_FILE: tokenFile,
-  VITE_KEIKO_GATEWAY_TOKEN: token,
 }
 const packageManagerArguments = [
   '--parallel',

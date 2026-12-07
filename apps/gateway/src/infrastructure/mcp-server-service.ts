@@ -1,5 +1,5 @@
 import net from 'node:net'
-import type { McpServer, McpToolDescriptor, McpTransportConfig } from '@keiko/protocol'
+import { isMcpProtocolMode, type McpServer, type McpToolDescriptor, type McpTransportConfig } from '@keiko/protocol'
 import type { CreateMcpServerInput, McpServerView, UpdateMcpServerInput } from '@keiko/protocol/gateway'
 import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
 import type { McpServerRegistry } from './mcp-server-registry.js'
@@ -185,8 +185,11 @@ function assertName(name: string): void {
 
 function assertTransport(transport: McpTransportConfig): void {
   if (!transport || typeof transport !== 'object') throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP transport is invalid')
+  if (transport.protocol !== undefined && !isMcpProtocolMode(transport.protocol)) {
+    throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP protocol must be auto or 2026-07-28')
+  }
   if (transport.type === 'stdio') {
-    assertObjectKeys(transport, ['type', 'command', 'args', 'environmentKeys'])
+    assertObjectKeys(transport, ['type', 'command', 'args', 'environmentKeys', 'protocol'])
     if (typeof transport.command !== 'string' || !transport.command.trim() || !Array.isArray(transport.args) || transport.args.some((arg) => typeof arg !== 'string') || !Array.isArray(transport.environmentKeys)) throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP stdio command or arguments are invalid')
     assertCredentialKeys(transport.environmentKeys, /^[A-Za-z_][A-Za-z0-9_]*$/)
     return
@@ -194,7 +197,7 @@ function assertTransport(transport: McpTransportConfig): void {
   if (transport.type !== 'streamable-http' || typeof transport.url !== 'string' || !Array.isArray(transport.headerKeys)) {
     throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP HTTP transport is invalid')
   }
-  assertObjectKeys(transport, ['type', 'url', 'headerKeys'])
+  assertObjectKeys(transport, ['type', 'url', 'headerKeys', 'protocol'])
   let url: URL
   try { url = new URL(transport.url) } catch { throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP HTTP URL is invalid') }
   if (url.username || url.password || url.hash) throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP HTTP URL must not contain credentials or a fragment')
@@ -225,9 +228,10 @@ function assertCredentials(transport: McpTransportConfig, values: Readonly<Recor
 }
 
 function cloneTransport(transport: McpTransportConfig): McpTransportConfig {
+  const protocol = transport.protocol === '2026-07-28' ? { protocol: transport.protocol } : {}
   return transport.type === 'stdio'
-    ? { ...transport, args: [...transport.args], environmentKeys: [...transport.environmentKeys] }
-    : { ...transport, headerKeys: [...transport.headerKeys] }
+    ? { type: 'stdio', command: transport.command, args: [...transport.args], environmentKeys: [...transport.environmentKeys], ...protocol }
+    : { type: 'streamable-http', url: transport.url, headerKeys: [...transport.headerKeys], ...protocol }
 }
 
 function assertObjectKeys(value: object, allowed: readonly string[]): void {

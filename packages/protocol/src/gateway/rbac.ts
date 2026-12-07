@@ -308,6 +308,8 @@ export interface AuthModeResponse {
   initialized: boolean
   /** 启用内置用户认证后，Web 端是否允许折叠切换使用 Gateway Token 登录。 */
   allowGatewayTokenWebLogin: boolean
+  /** 当前 Gateway 的持久实例标识，用于 Web 端按实例独立定位本地登录态。 */
+  instanceId?: string
 }
 
 /** 账号密码登录请求体；仅支持通过用户名登录（服务端按小写匹配）。 */

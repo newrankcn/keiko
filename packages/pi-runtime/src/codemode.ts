@@ -1,4 +1,4 @@
-import { createCodemodeExtension, VERSION } from '@earendil-works/pi-coding-agent'
+import { createCodemodeExtension } from '@earendil-works/pi-coding-agent'
 import type {
   AgentToolResult,
   CodemodeStoreEntryData,
@@ -11,7 +11,7 @@ import type {
 } from '@earendil-works/pi-coding-agent'
 
 export const CODEMODE_TOOL_NAME = 'codemode'
-export const CODEMODE_TOOL_VERSION = `pi-${VERSION}`
+export const CODEMODE_TOOL_VERSION = 'builtin'
 const CODEMODE_STORE_ENTRY_TYPE = 'codemode-store'
 const CODEMODE_STORE_MAX_VALUE_CHARS = 256 * 1024
 const CODEMODE_STORE_MAX_TOTAL_CHARS = 1024 * 1024

@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  broadcastAuthCleared,
+  broadcastAuthUpdated,
   broadcastGatewayTokenWebLoginDisabled,
+  matchesAuthSyncInstance,
   matchesGatewayInstanceTarget,
+  subscribeAuthSync,
   subscribeGatewayTokenWebLoginDisabled,
 } from '../src/models/auth/auth-policy-sync.js'
 
@@ -107,6 +111,59 @@ describe('auth-policy-sync cross-tab instance isolation', () => {
       unsubSame()
       unsubOtherPath()
       unsubOtherId()
+    }
+  })
+
+  it('syncs auth-updated and auth-cleared strictly by instanceId without leaking tokens or affecting other instances', () => {
+    ;(globalThis as { BroadcastChannel?: unknown }).BroadcastChannel = FakeBroadcastChannel
+
+    const receivedPayloads: unknown[] = []
+    const originalPostMessage = FakeBroadcastChannel.prototype.postMessage
+    FakeBroadcastChannel.prototype.postMessage = function (data: unknown) {
+      receivedPayloads.push(data)
+      originalPostMessage.call(this, data)
+    }
+
+    const updatedUsers: string[] = []
+    let instACleared = 0
+    let instBCleared = 0
+    let instBUpdated = 0
+
+    expect(matchesAuthSyncInstance({ type: 'auth-updated', instanceId: 'inst-a', userId: 'usr_1' }, 'inst-a')).toBe(true)
+    expect(matchesAuthSyncInstance({ type: 'auth-updated', instanceId: 'inst-a', userId: 'usr_1' }, 'inst-b')).toBe(false)
+    expect(matchesAuthSyncInstance({ type: 'auth-cleared', instanceId: 'inst-a' }, undefined)).toBe(false)
+
+    const unsubA = subscribeAuthSync(
+      () => 'inst-a',
+      {
+        onAuthUpdated: (event) => { updatedUsers.push(event.userId) },
+        onAuthCleared: () => { instACleared += 1 },
+      },
+    )
+    const unsubB = subscribeAuthSync(
+      () => 'inst-b',
+      {
+        onAuthUpdated: () => { instBUpdated += 1 },
+        onAuthCleared: () => { instBCleared += 1 },
+      },
+    )
+
+    try {
+      broadcastAuthUpdated({ instanceId: 'inst-a', userId: 'usr_alice0000001' })
+      broadcastAuthCleared({ instanceId: 'inst-a' })
+
+      expect(updatedUsers).toEqual(['usr_alice0000001'])
+      expect(instACleared).toBe(1)
+      expect(instBUpdated).toBe(0)
+      expect(instBCleared).toBe(0)
+      // 确保广播载荷绝不含 token 字段
+      for (const payload of receivedPayloads) {
+        expect(Object.prototype.hasOwnProperty.call(payload, 'token')).toBe(false)
+      }
+    } finally {
+      FakeBroadcastChannel.prototype.postMessage = originalPostMessage
+      unsubA()
+      unsubB()
     }
   })
 })

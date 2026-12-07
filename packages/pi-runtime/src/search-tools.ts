@@ -12,6 +12,12 @@ import {
 } from '@earendil-works/pi-coding-agent'
 import { streamRipgrep } from './ripgrep.js'
 
+/** 规范化 find 路径模式：Windows 统一为 POSIX 分隔符，并剥离前导 `./` 对齐 Pi 1.6.0+ 语义。 */
+export function normalizeFindPattern(pattern: string, platform: NodeJS.Platform = process.platform): string {
+  const normalized = platform === 'win32' ? pattern.replaceAll('\\', '/') : pattern
+  return normalized.replace(/^(?:\.\/)+/, '')
+}
+
 /** 保留 Pi 的 find 契约和结果格式，通过公开 operations 接口使用宿主管理的 rg，避免 fd 下载。 */
 export function createLocalFindDefinition(cwd: string): ReturnType<typeof createFindToolDefinition> {
   const signals = new AsyncLocalStorage<AbortSignal | undefined>()
@@ -24,11 +30,13 @@ export function createLocalFindDefinition(cwd: string): ReturnType<typeof create
       }
     },
     glob: async (pattern, directory, options) => {
+      const effectivePattern = normalizeFindPattern(pattern)
+      if (!effectivePattern) return []
       const files: string[] = []
       let bytes = 0
       const limit = Math.max(1, Math.floor(options.limit))
       await streamRipgrep([
-        '--files', '--null', '--hidden', `--glob=${pattern}`,
+        '--files', '--null', '--hidden', `--glob=${effectivePattern}`,
         ...options.ignore.map((ignored) => `--glob=!${ignored}`), '.',
       ], directory, signals.getStore(), (file) => {
         const absolute = path.resolve(directory, file)

@@ -4,16 +4,21 @@ import {
   JSON_RPC_ERROR_CODES,
   McpClient,
   McpError,
+  McpInitializeRejectedError,
   McpTimeoutError,
+  STATELESS_PROTOCOL_VERSION,
   StdioTransport,
   StreamableHttpTransport,
+  type CallToolResult,
   type ListToolsResult,
+  type McpSubscription,
   type McpTransport,
 } from '@earendil-works/pi-mcp'
 import type {
   McpCatalogLimits,
   McpCredentialStore,
   McpExecutionResult,
+  McpProtocolMode,
   McpRunSnapshot,
   McpServer,
   McpSnapshotProvider,
@@ -40,6 +45,9 @@ interface CatalogRequestOptions {
   secrets?: readonly string[]
 }
 
+/** MCP 2026-07-28 无状态协议保留错误码：请求的 Mcp-* Header 与参数声明不匹配。 */
+const MCP_STATELESS_HEADER_MISMATCH_CODE = -32020
+
 interface ConnectionGeneration {
   client: McpClient
   close: () => Promise<void>
@@ -48,8 +56,10 @@ interface ConnectionGeneration {
   validatedCatalogHash?: string
   catalogIdentity: Readonly<Pick<McpServer, 'catalogConfigFingerprint' | 'catalogHash'>>
   catalogGeneration: string
-  /** 仅缓存当前连接的握手能力，不作为 Server 持久化状态。 */
+  /** 仅缓存当前连接的握手能力（2026-07-28 需在 subscriptions/listen 存活期间才为 true），不作为 Server 持久化状态。 */
   toolListChangedSupported: boolean
+  /** MCP 2026-07-28 的工具变更订阅流；关闭连接或订阅终止时失效目录复用。 */
+  subscription?: McpSubscription
   ready: boolean
   inFlight: number
   /** 所有传输均禁止复用退役连接；关闭失败时保留该标记，供后续清理重试。 */
@@ -448,12 +458,49 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
               if (outputSecrets.length > 0) {
                 connection!.retiring = true
               }
-              response = await connection!.client.callTool(
-                descriptor.name,
-                input as Record<string, unknown>,
-                { signal: context.signal, timeoutMs: timeout },
-              )
+              if (connection!.protocolVersion === STATELESS_PROTOCOL_VERSION) {
+                // 2026-07-28 走直接 request，避免 McpClient.callTool 在 -32020 时内部执行无上限 listTools 并隐式重放副作用调用。
+                const rawResponse = await connection!.client.request<CallToolResult>(
+                  'tools/call',
+                  { name: descriptor.name, arguments: input as Record<string, unknown> },
+                  { signal: context.signal, timeoutMs: timeout },
+                )
+                assertCallToolResult(rawResponse)
+                response = rawResponse
+              } else {
+                response = await connection!.client.callTool(
+                  descriptor.name,
+                  input as Record<string, unknown>,
+                  { signal: context.signal, timeoutMs: timeout },
+                )
+              }
             } catch (error) {
+              if (
+                connection!.protocolVersion === STATELESS_PROTOCOL_VERSION &&
+                error instanceof McpError &&
+                error.code === MCP_STATELESS_HEADER_MISMATCH_CODE
+              ) {
+                connection!.validationState = 'unvalidated'
+                connection!.retiring = true
+                this.invalidateCatalogGeneration(descriptor.serverId, connection!.catalogGeneration)
+                await this.store.markCatalogStale(descriptor.serverId, connection!.catalogIdentity).catch(() => undefined)
+                const output = truncateUtf8(
+                  sanitizeMessage(error.message, resultSecrets),
+                  context.maxOutputBytes,
+                )
+                return {
+                  result: {
+                    toolCallId: context.toolCallId,
+                    status: 'failed',
+                    output: output.value,
+                    errorCode: 'MCP_TOOL_CATALOG_STALE',
+                    isTruncated: output.truncated,
+                    durationMs: 0,
+                  },
+                  content: output.value ? [{ type: 'text' as const, text: output.value }] : [],
+                  dispatched: true,
+                }
+              }
               if (isServerMcpError(error)) {
                 connection!.validationState = 'unvalidated'
                 const output = truncateUtf8(
@@ -597,15 +644,47 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     handleListChanges = true,
   ): Promise<ConnectionGeneration> {
     assertRequiredCredentials(server, values)
-    const secrets = Object.values(values)
     const connectTimeoutMs = requestOptions.timeout ?? this.connectTimeoutMs
+    const startedAt = Date.now()
+    const configuredProtocol = server.transport.protocol
+    const allowStatelessRestart = server.transport.type === 'stdio' && configuredProtocol !== STATELESS_PROTOCOL_VERSION
+    return this.openSingleConnection(
+      server,
+      values,
+      timeoutCode,
+      requestOptions,
+      transient,
+      handleListChanges,
+      connectTimeoutMs,
+      startedAt,
+      configuredProtocol,
+      allowStatelessRestart,
+    )
+  }
+
+  /** 建立单次底层 MCP 连接；仅在 stdio 自动协商收到 McpInitializeRejectedError 时以 2026-07-28 重启一次。 */
+  private async openSingleConnection(
+    server: McpServer,
+    values: Readonly<Record<string, string>>,
+    timeoutCode: string,
+    requestOptions: CatalogRequestOptions,
+    transient: boolean,
+    handleListChanges: boolean,
+    connectTimeoutMs: number,
+    startedAt: number,
+    protocol: McpProtocolMode | undefined,
+    allowStatelessRestart: boolean,
+  ): Promise<ConnectionGeneration> {
+    const secrets = Object.values(values)
+    const attemptTimeoutMs = Math.max(1, connectTimeoutMs - (Date.now() - startedAt))
     let generation: ConnectionGeneration | undefined
     let transportError: Error | undefined
     const client = new McpClient({
       name: 'keiko',
       version: '0.1.0',
       capabilities: {},
-      requestTimeoutMs: connectTimeoutMs,
+      ...(protocol ? { protocol } : {}),
+      requestTimeoutMs: attemptTimeoutMs,
     })
     const diagnostics = createDiagnosticSink(
       (message) => this.onDiagnostic?.(server.id, message),
@@ -657,6 +736,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
         // Pi close() 先清除客户端的 Transport 引用；保留直接引用供失败清理重试。
         closePromise ??= (async () => {
           try {
+            connected.subscription?.close()
             await client.close()
           } finally {
             await transport.close()
@@ -682,6 +762,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     client.onClose(() => {
       connected.ready = false
       connected.retiring = true
+      connected.toolListChangedSupported = false
     })
     client.onError((error) => {
       transportError ??= normalizeError(error, 'MCP_SERVER_UNAVAILABLE', undefined, secrets, true)
@@ -703,12 +784,36 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     })
     if (transient) this.addTransientConnection(server.id, connected)
     try {
-      await connectPiClient(client, transport, connectTimeoutMs, requestOptions.signal)
+      await connectPiClient(client, transport, attemptTimeoutMs, requestOptions.signal)
     } catch (error) {
       const closedCleanly = await connected.close().then(() => true, () => false)
       if (transient && closedCleanly) this.removeTransientConnection(server.id, connected)
+      // 仅支持无状态协议的 stdio Server 拒绝 initialize 后可能退出进程；在剩余超时内以 2026-07-28 重启一次。
+      if (
+        allowStatelessRestart &&
+        closedCleanly &&
+        !requestOptions.signal?.aborted &&
+        error instanceof McpInitializeRejectedError &&
+        !(error.discoverError instanceof McpTimeoutError)
+      ) {
+        if (connectTimeoutMs - (Date.now() - startedAt) <= 1) {
+          throw normalizeError(new McpTimeoutError(connectTimeoutMs), 'MCP_CONNECTION_FAILED', timeoutCode, secrets)
+        }
+        return this.openSingleConnection(
+          server,
+          values,
+          timeoutCode,
+          requestOptions,
+          transient,
+          handleListChanges,
+          connectTimeoutMs,
+          startedAt,
+          STATELESS_PROTOCOL_VERSION,
+          false,
+        )
+      }
       throw normalizeError(
-        transportError ?? error,
+        withWindowsStdioCommandHint(transportError ?? error, server.transport),
         transportStarted && !isLowLevelConnectionError(error)
           ? 'MCP_INITIALIZE_FAILED'
           : 'MCP_CONNECTION_FAILED',
@@ -722,7 +827,41 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
       throw runtimeError('MCP_SERVER_UNAVAILABLE', 'MCP connection was retired during initialization')
     }
     connected.protocolVersion = client.protocolVersion ?? 'unknown'
-    connected.toolListChangedSupported = client.serverCapabilities?.tools?.listChanged === true
+    if (connected.protocolVersion === STATELESS_PROTOCOL_VERSION) {
+      connected.toolListChangedSupported = false
+      // 无状态协议必须建立并维持 subscriptions/listen 才接收 tools/list_changed；未确认或断开时退回每次校验目录。
+      if (!transient && handleListChanges && client.serverCapabilities?.tools?.listChanged === true) {
+        const remainingListenMs = connectTimeoutMs - (Date.now() - startedAt)
+        if (remainingListenMs > 1) {
+          try {
+            const subscription = await listenWithTimeout(
+              client,
+              { toolsListChanged: true },
+              remainingListenMs,
+              requestOptions.signal,
+            )
+            if (subscription.notifications.toolsListChanged === true) {
+              connected.subscription = subscription
+              connected.toolListChangedSupported = true
+              const onSubscriptionEnded = () => {
+                connected.toolListChangedSupported = false
+                connected.validationState = 'unvalidated'
+              }
+              void subscription.closed.then(onSubscriptionEnded, onSubscriptionEnded)
+            } else {
+              subscription.close()
+            }
+          } catch (error) {
+            if (requestOptions.signal?.aborted || connected.retiring) {
+              await connected.close().catch(() => {})
+              throw normalizeError(error, 'MCP_SERVER_UNAVAILABLE', timeoutCode, secrets)
+            }
+          }
+        }
+      }
+    } else {
+      connected.toolListChangedSupported = client.serverCapabilities?.tools?.listChanged === true
+    }
     connected.ready = true
     return connected
   }
@@ -786,6 +925,10 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
         }
         if (!raw.inputSchema || typeof raw.inputSchema !== 'object' || Array.isArray(raw.inputSchema)) {
           warnings.push(`Skipped ${raw.name}: input schema is not an object`)
+          continue
+        }
+        if (client.protocolVersion === STATELESS_PROTOCOL_VERSION && hasMcpHeaderAnnotation(raw.inputSchema)) {
+          warnings.push(`Skipped ${raw.name}: x-mcp-header parameter bindings are not supported`)
           continue
         }
         let inputSchema: Record<string, unknown>
@@ -916,6 +1059,73 @@ class SerialQueue {
   }
 }
 
+/** 在连接剩余超时内建立 MCP 2026-07-28 订阅流，超时或取消时中止挂起的 listen 请求。 */
+async function listenWithTimeout(
+  client: McpClient,
+  filter: { toolsListChanged: boolean },
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<McpSubscription> {
+  if (signal?.aborted) throw abortedToolError(signal)
+  const controller = new AbortController()
+  let timer: NodeJS.Timeout | undefined
+  let onAbort: (() => void) | undefined
+  try {
+    const interrupted = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        controller.abort()
+        reject(new McpTimeoutError(timeoutMs))
+      }, timeoutMs)
+      onAbort = () => {
+        controller.abort()
+        reject(abortedToolError(signal!))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+    return await Promise.race([client.listen(filter, { signal: controller.signal }), interrupted])
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (onAbort) signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+/** 校验直接 request('tools/call') 的响应结构，保持与 McpClient.callTool 一致的协议门禁。 */
+function assertCallToolResult(value: unknown): asserts value is CallToolResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw runtimeError('MCP_PROTOCOL_ERROR', 'MCP tools/call result must be an object')
+  }
+  const result = value as Record<string, unknown>
+  if (!('toolResult' in result) && !Array.isArray(result.content)) {
+    throw runtimeError('MCP_PROTOCOL_ERROR', 'MCP tools/call result must contain a content array')
+  }
+}
+
+/** 检测工具输入 Schema 是否声明了无状态协议的 x-mcp-header 参数绑定。 */
+function hasMcpHeaderAnnotation(schema: Record<string, unknown>): boolean {
+  const properties = schema.properties
+  if (!properties || typeof properties !== 'object' || Array.isArray(properties)) return false
+  return Object.values(properties).some((property) =>
+    Boolean(property && typeof property === 'object' && !Array.isArray(property) && 'x-mcp-header' in property),
+  )
+}
+
+/** Windows 下 cross-spawn@7.1.2 不再隐式拆分 command 中的参数；补充排查提示。 */
+function withWindowsStdioCommandHint(error: unknown, transport: McpServer['transport']): unknown {
+  if (
+    process.platform !== 'win32' ||
+    transport.type !== 'stdio' ||
+    transport.args.length > 0 ||
+    !/\s/.test(transport.command) ||
+    !isLowLevelConnectionError(error)
+  ) {
+    return error
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  const hint = 'On Windows, pass command arguments in args instead of embedding them in command.'
+  const enriched = new Error(message.includes(hint) ? message : `${message} (${hint})`, { cause: error })
+  return enriched
+}
+
 /** Pi connect() 不接收取消参数；为启动和 initialize 共用总时限，失败清理由调用方负责。 */
 async function connectPiClient(
   client: McpClient,
@@ -1011,9 +1221,10 @@ export function fingerprintMcpServerConfig(
   transport: McpServer['transport'],
   credentials: Readonly<Record<string, string>>,
 ): string {
+  const protocol = transport.protocol === STATELESS_PROTOCOL_VERSION ? { protocol: transport.protocol } : {}
   const normalized = transport.type === 'stdio'
-    ? { type: transport.type, command: transport.command, args: [...transport.args], environmentKeys: [...transport.environmentKeys].sort() }
-    : { type: transport.type, url: new URL(transport.url).toString(), headerKeys: [...transport.headerKeys].sort() }
+    ? { type: transport.type, command: transport.command, args: [...transport.args], environmentKeys: [...transport.environmentKeys].sort(), ...protocol }
+    : { type: transport.type, url: new URL(transport.url).toString(), headerKeys: [...transport.headerKeys].sort(), ...protocol }
   return hash(stableStringify({ transport: normalized, credentials }))
 }
 

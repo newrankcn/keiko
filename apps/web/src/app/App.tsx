@@ -1,6 +1,7 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router'
-import { Loader2 } from 'lucide-react'
+import { Loader2, LogOut, RefreshCw, WifiOff } from 'lucide-react'
+import type { AuthModeResponse } from '@keiko/protocol/gateway'
 import { ConnectionPage } from './connect/ConnectionPage.js'
 import { SetupPage } from './setup/SetupPage.js'
 import { SystemUpdateNotice } from './SystemUpdateNotice.js'
@@ -9,11 +10,18 @@ import { promptDraftStore } from '../models/conversation/prompt-draft-store.js'
 import { appStore } from '../models/workspace/app-store.js'
 import { loadDesktopPreferences } from '../models/gateway/desktop-preferences.js'
 import { LEFT_SIDEBAR_DEFAULT_WIDTH } from '../models/layout/sidebar-width.js'
-import { subscribeGatewayTokenWebLoginDisabled } from '../models/auth/auth-policy-sync.js'
+import {
+  subscribeAuthSync,
+  subscribeGatewayTokenWebLoginDisabled,
+} from '../models/auth/auth-policy-sync.js'
 import { authStore } from '../models/auth/auth-store.js'
 import { useAuth, usePermission } from '../features/auth/usePermission.js'
 import {
+  activateStoredAuth,
+  clearDisabledGatewayTokenAuth,
   clearGatewayToken,
+  gatewayBaseUrl,
+  gatewayClient,
   getAuthMode,
   getCurrentUser,
   getGatewayAddress,
@@ -21,19 +29,27 @@ import {
   getGatewayInstanceId,
   getGatewayStatus,
   getGatewayToken,
+  hasPersistentAuth,
   isGatewayAuthenticationError,
   logoutSession,
+  markExtensionDocumentUsed,
   prepareGatewayConnection,
+  rememberAuthenticatedPrincipal,
   restoreDesktopGatewayConnection,
-  gatewayClient, gatewayBaseUrl, markExtensionDocumentUsed,
+  syncUserAuthFromStorage,
 } from '../models/gateway/api.js'
 import { ClientCordisHost } from '../runtime/cordis-host.js'
 import { ClientHostContext } from '../runtime/slot-renderer.js'
+import { Button } from '../ui/button.js'
+import { ThemeToggleButton } from '../ui/ThemeToggle.js'
+import { TooltipProvider } from '../ui/tooltip.js'
 
 const WorkbenchHost = lazy(() => import('./workbench/WorkbenchHost.js')
   .then((module) => ({ default: module.WorkbenchHost })))
 const SettingsPage = lazy(() => import('./settings/SettingsPage.js')
   .then((module) => ({ default: module.SettingsPage })))
+
+const RECONNECT_BACKOFF_MS = [1000, 2000, 3000, 5000] as const
 
 /** 只允许返回应用内业务页面，避免凭据验证后跳到外部或形成连接页循环。 */
 function getReturnPath(value: unknown): string {
@@ -50,28 +66,54 @@ export function App() {
   const [connected, setConnected] = useState(false)
   const [setupSkipped, setSetupSkipped] = useState(false)
   const [checking, setChecking] = useState(true)
+  const [reconnectPending, setReconnectPending] = useState(false)
+  const [reconnecting, setReconnecting] = useState(false)
   const [connectionError, setConnectionError] = useState('')
   const [clientHost, setClientHost] = useState<ClientCordisHost>()
   const canManageSystem = usePermission('system:manage')
+  const mountedRef = useRef(true)
+  const restoreInFlightRef = useRef(false)
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const reconnectAttemptRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      clearTimeout(reconnectTimerRef.current)
+    }
+  }, [])
 
   // 认证并固定实例 ID 后同步主体权限并恢复本地偏好，避免业务页重复前置状态探测。
-  const finishConnection = useCallback(async (): Promise<boolean> => {
+  const finishConnection = useCallback(async (
+    options: { readonly propagateNetworkError?: boolean } = {},
+  ): Promise<boolean> => {
+    const attemptedToken = getGatewayToken()
     try {
       const [currentPrincipal, mode] = await Promise.all([
         getCurrentUser(),
         getAuthMode().catch(() => authStore.getState().authMode),
       ])
+      rememberAuthenticatedPrincipal(currentPrincipal)
       authStore.getState().setPrincipal(currentPrincipal)
       if (mode) authStore.getState().setAuthMode(mode)
     } catch (error) {
       if (isGatewayAuthenticationError(error)) {
-        clearGatewayToken()
+        const currentToken = getGatewayToken()
+        if (attemptedToken && currentToken && currentToken !== attemptedToken) {
+          return false
+        }
+        clearGatewayToken({ expectedToken: attemptedToken })
         authStore.getState().clearAuth()
         setConnected(false)
+        setReconnectPending(false)
         setSetupSkipped(false)
         setConnectionError('登录凭据已失效，请重新登录。')
         return false
       }
+      if (options.propagateNetworkError) throw error
+      setConnectionError('无法连接 Gateway，请确认服务已启动后重试。')
+      return false
     }
     const preferences = loadDesktopPreferences()
     setSetupSkipped(Boolean(preferences.setupSkipped))
@@ -83,11 +125,14 @@ export function App() {
       railPreferences: preferences.rail,
       leftSidebarWidth: preferences.leftSidebarWidth ?? LEFT_SIDEBAR_DEFAULT_WIDTH,
     })
+    setReconnectPending(false)
+    setConnectionError('')
     setConnected(true)
     return true
   }, [])
 
   const disconnect = useCallback((options?: { revokeAll?: boolean }) => {
+    clearTimeout(reconnectTimerRef.current)
     const currentPrincipal = authStore.getState().principal
     if (currentPrincipal?.kind === 'user') {
       void logoutSession({ revokeAll: options?.revokeAll }).catch(() => undefined)
@@ -96,31 +141,116 @@ export function App() {
     appStore.getState().setGatewayHealthy(false)
     authStore.getState().clearAuth()
     setSetupSkipped(false)
-    if (clearGatewayToken()) return
+    setReconnectPending(false)
+    if (clearGatewayToken({ broadcastClear: true })) return
     setConnected(false)
     setConnectionError('')
   }, [])
 
-  const requireAuthentication = useCallback(() => {
+  const requireAuthentication = useCallback((failedToken?: string) => {
+    const currentToken = getGatewayToken()
+    if (failedToken && currentToken && currentToken !== failedToken) {
+      // 其他标签页已完成续签（如修改密码），忽略迟到旧请求的 401。
+      return
+    }
+    clearTimeout(reconnectTimerRef.current)
     promptDraftStore.getState().clearDrafts()
     appStore.getState().setGatewayHealthy(false)
     authStore.getState().clearAuth()
     setSetupSkipped(false)
-    if (clearGatewayToken()) return
+    setReconnectPending(false)
+    if (clearGatewayToken({ expectedToken: failedToken })) return
     setConnected(false)
     setConnectionError('登录凭据已失效，请重新登录。')
   }, [])
 
   const handleSetupAlreadyInitialized = useCallback((message: string) => {
+    clearTimeout(reconnectTimerRef.current)
     promptDraftStore.getState().clearDrafts()
     appStore.getState().setGatewayHealthy(false)
     authStore.getState().clearAuth()
     clearGatewayToken()
     setConnected(false)
+    setReconnectPending(false)
     setSetupSkipped(false)
     setConnectionError(message)
     navigate('/connect', { replace: true })
   }, [navigate])
+
+  const attemptRestore = useCallback(async (
+    isDisposed: () => boolean,
+  ): Promise<'connected' | 'need-login' | 'retry' | 'stopped'> => {
+    if (restoreInFlightRef.current) return 'stopped'
+    restoreInFlightRef.current = true
+    setReconnecting(true)
+    try {
+      await prepareGatewayConnection()
+      try {
+        await restoreDesktopGatewayConnection()
+      } catch {
+        if (isDisposed()) return 'stopped'
+        // 桌面一次性授权码失效时仅清理当前内存态，不删除浏览器中已持久化的登录凭据。
+        clearGatewayToken({ clearStorage: false })
+        authStore.getState().clearAuth()
+        setReconnectPending(false)
+        setConnectionError('自动连接已失效或暂不可用，请从桌面菜单重新打开控制台，或使用账号/Token 登录。')
+        return 'need-login'
+      }
+
+      if (!getGatewayToken()) {
+        let mode: AuthModeResponse
+        try {
+          mode = await getAuthMode()
+        } catch {
+          if (isDisposed()) return 'stopped'
+          if (hasPersistentAuth()) {
+            setReconnectPending(true)
+            setConnectionError('Gateway 暂不可达或正在重启，服务恢复后将自动重新连接。')
+            return 'retry'
+          }
+          setReconnectPending(false)
+          return 'need-login'
+        }
+        if (isDisposed()) return 'stopped'
+        authStore.getState().setAuthMode(mode)
+        if (!activateStoredAuth(mode.instanceId, mode)) {
+          setReconnectPending(false)
+          return 'need-login'
+        }
+      }
+
+      const attemptedToken = getGatewayToken()
+      try {
+        await getGatewayStatus()
+        if (isDisposed()) return 'stopped'
+        const ok = await finishConnection({ propagateNetworkError: true })
+        return ok ? 'connected' : 'need-login'
+      } catch (error) {
+        if (isDisposed()) return 'stopped'
+        if (isGatewayAuthenticationError(error)) {
+          requireAuthentication(attemptedToken)
+          return 'need-login'
+        }
+        // 非 401 错误（网络中断 / Gateway 正在重启 / 503）：保留本地凭据并进入自动退避重连等待。
+        setReconnectPending(true)
+        setConnectionError('Gateway 暂不可达或正在重启，服务恢复后将自动重新连接。')
+        return 'retry'
+      }
+    } catch {
+      if (isDisposed()) return 'stopped'
+      if (getGatewayToken() || hasPersistentAuth()) {
+        setReconnectPending(true)
+        setConnectionError('Gateway 暂不可达或正在重启，服务恢复后将自动重新连接。')
+        return 'retry'
+      }
+      setReconnectPending(false)
+      setConnectionError('无法连接 Gateway，请确认服务已启动后重试。')
+      return 'need-login'
+    } finally {
+      restoreInFlightRef.current = false
+      if (!isDisposed()) setReconnecting(false)
+    }
+  }, [finishConnection, requireAuthentication])
 
   const isUninitialized = Boolean(authMode && !authMode.initialized)
   const needsSetup = Boolean(
@@ -131,9 +261,10 @@ export function App() {
     if (!connected || needsSetup) return
     let disposed = false
     const host = new ClientCordisHost(gatewayClient, gatewayBaseUrl, async (signal) => {
+      const attemptedToken = getGatewayToken()
       try { await getGatewayStatus(signal) }
       catch (cause) {
-        if (!signal.aborted && isGatewayAuthenticationError(cause)) requireAuthentication()
+        if (!signal.aborted && isGatewayAuthenticationError(cause)) requireAuthentication(attemptedToken)
         throw cause
       }
     }, markExtensionDocumentUsed)
@@ -150,64 +281,118 @@ export function App() {
     if (connected && !needsSetup && canManageSystem) return startSystemUpdateMonitoring(requireAuthentication)
   }, [connected, needsSetup, canManageSystem, requireAuthentication])
 
-  // 同一实例在其他标签页关闭 Web 端 Token 登录时，立即同步状态并仅清理 gateway-token 会话，不影响 JWT 登录或其他实例。
+  // 同一实例在其他标签页关闭 Web 端 Token 登录、改密续签或退出登录时，精准按实例同步状态，不影响其他 Keiko 实例。
   useEffect(() => {
     if (!connected) return
-    return subscribeGatewayTokenWebLoginDisabled(
+    const unsubscribePolicy = subscribeGatewayTokenWebLoginDisabled(
       () => ({
         gatewayAddress: getGatewayAddress(),
         instanceId: getGatewayInstanceId(),
       }),
       () => {
+        const instanceId = getGatewayInstanceId() ?? authStore.getState().authMode?.instanceId
         authStore.getState().setAuthMode({
           initialized: true,
           allowGatewayTokenWebLogin: false,
+          ...(instanceId ? { instanceId } : {}),
         })
+        clearDisabledGatewayTokenAuth(instanceId)
         if (authStore.getState().principal?.kind === 'gateway-token') {
           requireAuthentication()
         }
       },
     )
+    const unsubscribeAuth = subscribeAuthSync(
+      () => getGatewayInstanceId(),
+      {
+        onAuthUpdated: (event) => {
+          const currentPrincipal = authStore.getState().principal
+          if (currentPrincipal?.kind === 'user' && currentPrincipal.userId === event.userId) {
+            syncUserAuthFromStorage(event.userId)
+          }
+        },
+        onAuthCleared: () => {
+          clearTimeout(reconnectTimerRef.current)
+          promptDraftStore.getState().clearDrafts()
+          appStore.getState().setGatewayHealthy(false)
+          authStore.getState().clearAuth()
+          setSetupSkipped(false)
+          setReconnectPending(false)
+          if (clearGatewayToken({ clearStorage: false })) return
+          setConnected(false)
+          setConnectionError('')
+        },
+      },
+    )
+    return () => {
+      unsubscribePolicy()
+      unsubscribeAuth()
+    }
   }, [connected, requireAuthentication])
 
-  useEffect(() => {
-    let disposed = false
-    const restore = async () => {
-      try {
-        await prepareGatewayConnection()
-        try { await restoreDesktopGatewayConnection() }
-        catch {
-          if (disposed) return
-          clearGatewayToken()
-          authStore.getState().clearAuth()
-          setConnectionError('自动连接已失效或暂不可用，请从桌面菜单重新打开控制台，或使用账号/Token 登录。')
-          return
-        }
-        if (!getGatewayToken()) {
-          try {
-            const mode = await getAuthMode()
-            if (!disposed) authStore.getState().setAuthMode(mode)
-          } catch {
-            // 服务暂不可达时退回连接页，由连接页展示明确错误提示。
-          }
-          return
-        }
-        if (disposed) return
-        await getGatewayStatus()
-        if (!disposed) await finishConnection()
-      } catch (error) {
-        if (disposed) return
-        if (isGatewayAuthenticationError(error)) requireAuthentication()
-        else setConnectionError('无法连接 Gateway，请确认服务已启动后重试。')
-      } finally {
-        if (!disposed) setChecking(false)
-      }
+  const runRestoreLoop = useCallback(async (options: { readonly resetBackoff?: boolean } = {}) => {
+    if (!mountedRef.current || restoreInFlightRef.current) return
+    clearTimeout(reconnectTimerRef.current)
+    if (options.resetBackoff) reconnectAttemptRef.current = 0
+
+    const outcome = await attemptRestore(() => !mountedRef.current)
+    if (!mountedRef.current) return
+    setChecking(false)
+    if (outcome === 'retry') {
+      const delayIndex = Math.min(reconnectAttemptRef.current, RECONNECT_BACKOFF_MS.length - 1)
+      const delayMs = RECONNECT_BACKOFF_MS[delayIndex] ?? 5000
+      reconnectAttemptRef.current += 1
+      reconnectTimerRef.current = setTimeout(() => {
+        void runRestoreLoop()
+      }, delayMs)
+    } else {
+      reconnectAttemptRef.current = 0
+      clearTimeout(reconnectTimerRef.current)
     }
-    void restore()
-    return () => { disposed = true }
-  }, [requireAuthentication, finishConnection])
+  }, [attemptRestore])
+
+  useEffect(() => {
+    void runRestoreLoop({ resetBackoff: true })
+  }, [runRestoreLoop])
+
+  useEffect(() => {
+    if (!reconnectPending || connected) return
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return
+      void runRestoreLoop({ resetBackoff: true })
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [reconnectPending, connected, runRestoreLoop])
+
+  const handleManualReconnect = useCallback(() => {
+    void runRestoreLoop({ resetBackoff: true })
+  }, [runRestoreLoop])
+
+  const handleLeaveReconnectToLogin = useCallback(() => {
+    clearTimeout(reconnectTimerRef.current)
+    reconnectAttemptRef.current = 0
+    setReconnectPending(false)
+    clearGatewayToken({ clearStorage: Boolean(getGatewayToken()) })
+    authStore.getState().clearAuth()
+    setConnectionError('')
+    navigate('/connect', { replace: true })
+  }, [navigate])
 
   if (checking) return <PageLoading />
+
+  if (!connected && reconnectPending) {
+    return (
+      <GatewayReconnectView
+        message={connectionError}
+        reconnecting={reconnecting}
+        onRetry={handleManualReconnect}
+        onGoLogin={handleLeaveReconnectToLogin}
+      />
+    )
+  }
 
   if (!connected && location.pathname !== '/connect' && location.pathname !== '/setup') {
     return (
@@ -271,5 +456,56 @@ function PageLoading() {
     <main className="flex h-dvh items-center justify-center gap-2 bg-background text-sm text-muted-foreground" role="status">
       <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />正在加载 Keiko…
     </main>
+  )
+}
+
+/** 本地已有登录凭据但 Gateway 重启或短暂不可达时的自动重连等待页，避免误退回登录表单。 */
+function GatewayReconnectView({
+  message,
+  reconnecting,
+  onRetry,
+  onGoLogin,
+}: {
+  readonly message: string
+  readonly reconnecting: boolean
+  readonly onRetry: () => void
+  readonly onGoLogin: () => void
+}) {
+  const address = new URL(gatewayBaseUrl || '/', window.location.href).toString()
+  return (
+    <TooltipProvider delayDuration={200}>
+      <main className="relative flex h-dvh items-start justify-center overflow-y-auto bg-background px-5 py-6 text-foreground">
+        <div className="fixed right-4 top-4 z-10">
+          <ThemeToggleButton tooltipSide="left" className="h-9 w-9 border border-border bg-card/85 backdrop-blur-md shadow-[var(--shadow-keiko-sm)]" />
+        </div>
+        <section className="my-auto w-full max-w-[420px] rounded-3xl border border-border bg-card p-7 shadow-[var(--shadow-keiko-md)] sm:p-9" aria-labelledby="reconnect-title">
+          <div className="mb-8 flex items-center gap-2.5">
+            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-primary text-lg font-bold text-primary-foreground shadow-[var(--shadow-keiko-sm)]">K</span>
+            <span className="text-sm font-bold tracking-widest">KEIKO</span>
+          </div>
+          <WifiOff className="mb-4 h-6 w-6 text-primary" aria-hidden="true" />
+          <h1 id="reconnect-title" className="text-xl font-semibold">正在重新连接 Gateway</h1>
+          <p className="mt-2 text-sm leading-6 text-muted-foreground">
+            {message || 'Gateway 暂不可达或正在重启，服务恢复后将自动进入工作台，无需重新登录。'}
+          </p>
+          <div className="mt-5 rounded-xl bg-secondary px-3.5 py-2.5 text-xs text-muted-foreground">
+            <span className="mb-1 block">服务地址</span>
+            <span className="break-all font-mono text-foreground">{address}</span>
+          </div>
+          <div className="mt-6 space-y-2.5">
+            <Button type="button" size="lg" className="w-full gap-2" disabled={reconnecting} onClick={onRetry}>
+              {reconnecting
+                ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                : <RefreshCw className="h-4 w-4" aria-hidden="true" />}
+              {reconnecting ? '正在重新连接…' : '立即重试'}
+            </Button>
+            <Button type="button" variant="ghost" size="lg" className="w-full gap-2 text-muted-foreground" onClick={onGoLogin}>
+              <LogOut className="h-4 w-4" aria-hidden="true" />
+              返回登录页
+            </Button>
+          </div>
+        </section>
+      </main>
+    </TooltipProvider>
   )
 }

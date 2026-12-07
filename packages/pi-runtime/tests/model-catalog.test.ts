@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { stripReasoningSummary } from '../src/model-catalog.js'
+import {
+  PiModelCatalog,
+  buildModelCompat,
+  createThinkingLevelMap,
+  stripReasoningSummary,
+  type PiProviderDefinition,
+} from '../src/model-catalog.js'
+import { getPiThinkingDefaults } from '../src/model-thinking.js'
 
 describe('stripReasoningSummary', () => {
   it('removes reasoning.summary while keeping effort and include', () => {
@@ -39,5 +46,78 @@ describe('stripReasoningSummary', () => {
     expect(stripReasoningSummary(null)).toBeNull()
     expect(stripReasoningSummary('payload')).toBe('payload')
     expect(stripReasoningSummary([{ reasoning: { summary: 'auto' } }])).toEqual([{ reasoning: { summary: 'auto' } }])
+  })
+})
+
+describe('buildModelCompat', () => {
+  it('defaults openai-completions to non-developer role and non-null assistant content', () => {
+    expect(buildModelCompat('openai-completions', {})).toEqual({
+      supportsDeveloperRole: false,
+      requiresNonNullAssistantContent: true,
+    })
+    expect(buildModelCompat('openai-completions', { strictTools: true, promptCacheKeyMode: 'enabled' })).toEqual({
+      supportsDeveloperRole: false,
+      requiresNonNullAssistantContent: true,
+      supportsStrictMode: true,
+      promptCacheKeyMode: 'enabled',
+    })
+  })
+
+  it('maps optional compat overrides cleanly for openai-responses, google-generative-ai and anthropic-messages', () => {
+    expect(buildModelCompat('openai-responses', {})).toBeUndefined()
+    expect(buildModelCompat('openai-responses', { strictTools: false, promptCacheKeyMode: 'disabled' })).toEqual({
+      supportsStrictMode: false,
+      promptCacheKeyMode: 'disabled',
+    })
+    expect(buildModelCompat('google-generative-ai', {})).toBeUndefined()
+    expect(buildModelCompat('google-generative-ai', { strictTools: true })).toEqual({
+      supportsStrictMode: true,
+    })
+    expect(buildModelCompat('anthropic-messages', { thinkingMode: 'adaptive' })).toEqual({
+      forceAdaptiveThinking: true,
+    })
+  })
+})
+
+describe('createThinkingLevelMap and Pi 1.8.0 model defaults', () => {
+  it('maps Google xhigh natively while keeping max placeholder mapping', () => {
+    const map = createThinkingLevelMap(['off', 'low', 'medium', 'high', 'xhigh', 'max'], undefined, 'google-generative-ai')
+    expect(map).toEqual({
+      minimal: null,
+      xhigh: 'xhigh',
+      max: 'high',
+    })
+  })
+
+  it('recognizes Pi 1.8.0 built-in models in getPiThinkingDefaults', () => {
+    const gpt62 = getPiThinkingDefaults('openai-responses', 'gpt-6.2-sol', 'https://api.openai.com/v1')
+    expect(gpt62.recognized).toBe(true)
+    expect(gpt62.thinkingLevels.length).toBeGreaterThan(0)
+  })
+
+  it('keeps modelConfigFingerprint stable when compat options are omitted and changes when set', () => {
+    const baseProvider: PiProviderDefinition = {
+      id: 'proxy',
+      name: 'Proxy',
+      api: 'google-generative-ai',
+      baseUrl: 'https://proxy.example.com/v1beta',
+      models: [{
+        modelId: 'proxy/my-gemini',
+        providerModelId: 'my-gemini',
+        name: 'My Gemini',
+        reasoning: false,
+        input: ['text'],
+        maxTokens: 65536,
+      }],
+    }
+    const withStrict: PiProviderDefinition = {
+      ...baseProvider,
+      models: [{ ...baseProvider.models[0], strictTools: true }],
+    }
+    const baseCatalog = new PiModelCatalog('/tmp', () => [baseProvider])
+    const strictCatalog = new PiModelCatalog('/tmp', () => [withStrict])
+
+    expect(baseCatalog.getModelConfigFingerprint('proxy/my-gemini'))
+      .not.toBe(strictCatalog.getModelConfigFingerprint('proxy/my-gemini'))
   })
 })

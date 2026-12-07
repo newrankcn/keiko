@@ -210,12 +210,13 @@ export class AuthService {
     )
   }
 
-  /** 返回免鉴权认证模式快照，不暴露用户名单或内部状态。 */
+  /** 返回免鉴权认证模式快照（含持久 instanceId），不暴露用户名单或内部状态。 */
   getAuthMode(): AuthModeResponse {
     const initialized = this.options.store.hasUsers()
     return {
       initialized,
       allowGatewayTokenWebLogin: this.allowGatewayTokenWebLogin,
+      instanceId: this.options.instanceId,
     }
   }
 
