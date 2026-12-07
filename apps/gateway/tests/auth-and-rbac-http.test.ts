@@ -7,9 +7,13 @@ import type { AccessMode, AgentCatalog, AgentConfig, Session, SessionStore, Task
 import { GATEWAY_ERROR_CODES, isValidUserId, type ModelProviderView } from '@keiko/protocol/gateway'
 import type { WorkspaceService } from '@keiko/workspace'
 import { migrateStorage } from '../src/infrastructure/database/storage-initialization.js'
+import { GatewayCredentialStore } from '../src/infrastructure/gateway-credentials.js'
+import { loadOrCreateGatewayInstanceId } from '../src/infrastructure/gateway-identity.js'
+import { StorageInstanceLock } from '../src/infrastructure/instance-lock.js'
 import { AuthService } from '../src/infrastructure/rbac/auth-service.js'
 import { RbacStore } from '../src/infrastructure/rbac/rbac-store.js'
 import { SettingsManager } from '../src/infrastructure/settings-manager.js'
+import { initializeStorageDirectories, resolveStoragePaths } from '../src/infrastructure/storage-path.js'
 import type { GitCommitService } from '../src/infrastructure/git-commit-service.js'
 import type { ModelProviderService } from '../src/infrastructure/model-provider-service.js'
 import type { SessionInputService } from '../src/infrastructure/session-input-service.js'
@@ -271,6 +275,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(modeBefore.json().data).toEqual({
       initialized: false,
       allowGatewayTokenWebLogin: true,
+      instanceId: 'inst-rbac-test',
     })
 
     // 2. 使用 gateway-token 初始化首个 admin（系统自动生成 usr_ 用户 ID）
@@ -1134,6 +1139,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect((await app.inject({ method: 'GET', url: '/v1/auth/mode' })).json().data).toEqual({
       initialized: true,
       allowGatewayTokenWebLogin: true,
+      instanceId: 'inst-rbac-test',
     })
 
     // 5. 正常关闭：立即生效并原子落盘，保留 gateway 下其他字段
@@ -1147,6 +1153,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(disableRes.json().data).toEqual({
       initialized: true,
       allowGatewayTokenWebLogin: false,
+      instanceId: 'inst-rbac-test',
     })
 
     const savedSettings = settingsManager.loadSettings()
@@ -1161,6 +1168,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect((await app.inject({ method: 'GET', url: '/v1/auth/mode' })).json().data).toEqual({
       initialized: true,
       allowGatewayTokenWebLogin: false,
+      instanceId: 'inst-rbac-test',
     })
 
     // 关闭后立即拒绝 Web 端及非回环 gateway-token，同时保留本机回环 CLI 与管理员 JWT
@@ -1216,11 +1224,150 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect((await restartedApp.inject({ method: 'GET', url: '/v1/auth/mode' })).json().data).toEqual({
       initialized: true,
       allowGatewayTokenWebLogin: true,
+      instanceId: 'inst-rbac-test',
     })
     expect((await restartedApp.inject({
       method: 'GET',
       url: '/v1/gateway/status',
       headers: { authorization: `Bearer ${GATEWAY_TOKEN}`, 'x-keiko-client': 'web' },
     })).statusCode).toBe(200)
+  })
+
+  it('keeps issued user JWT valid across full Gateway restart on the same dataRoot while rejecting tokens from another instance', async () => {
+    const envA = createFakeDeps()
+    const envB = createFakeDeps()
+    const dataRootA = path.join(envA.dir, 'instance-a')
+    const dataRootB = path.join(envB.dir, 'instance-b')
+    cleanups.push(async () => {
+      envA.db.close()
+      envB.db.close()
+      fs.rmSync(envA.dir, { recursive: true, force: true })
+      fs.rmSync(envB.dir, { recursive: true, force: true })
+    })
+
+    const bootInstance = async (dataRoot: string, baseDeps: ReturnType<typeof createFakeDeps>['serverDeps']) => {
+      const paths = resolveStoragePaths({ dataRoot })
+      initializeStorageDirectories(paths)
+      const lock = new StorageInstanceLock(paths)
+      lock.acquire()
+      try {
+        const instanceId = loadOrCreateGatewayInstanceId(paths.configPath, lock)
+        const token = new GatewayCredentialStore(path.join(paths.configPath, 'gateway-token')).ensure()
+        const diskDb = new Database(paths.dbPath)
+        migrateStorage(diskDb, 'global')
+        const authService = new AuthService({
+          store: new RbacStore(diskDb),
+          instanceId,
+          gatewayToken: token,
+        })
+        const app = await buildServer({
+          ...baseDeps,
+          gatewayToken: token,
+          authService,
+          getGatewayStatus: () => ({
+            instanceId,
+            pid: process.pid,
+            version: '0.2.20',
+            protocolVersion: 3,
+            host: '127.0.0.1',
+            port: 16369,
+            state: 'ready',
+            startedAt: new Date(0).toISOString(),
+            dataRoot,
+            homeDirectory: envA.dir,
+            executable: process.execPath,
+            capabilities: ['runs', 'sse', 'approvals', 'user-auth'],
+          }),
+        })
+        return {
+          instanceId,
+          token,
+          app,
+          close: async () => {
+            await app.close()
+            diskDb.close()
+            lock.release()
+          },
+        }
+      } catch (error) {
+        lock.release()
+        throw error
+      }
+    }
+
+    // 第 1 轮启动：初始化管理员并创建普通用户后登录取得有效期内 JWT
+    const firstBoot = await bootInstance(dataRootA, envA.serverDeps)
+    let userJwt = ''
+    let firstInstanceId = ''
+    try {
+      firstInstanceId = firstBoot.instanceId
+      const bootRes = await firstBoot.app.inject({
+        method: 'POST',
+        url: '/v1/auth/bootstrap',
+        headers: { authorization: `Bearer ${firstBoot.token}` },
+        payload: { username: 'admin', nickname: '管理员', password: 'AdminPassword123' },
+      })
+      expect(bootRes.statusCode).toBe(201)
+      const adminJwt = bootRes.json().data.token as string
+
+      const createUserRes = await firstBoot.app.inject({
+        method: 'POST',
+        url: '/v1/users',
+        headers: { authorization: `Bearer ${adminJwt}` },
+        payload: { username: 'alice', nickname: 'Alice', password: 'AlicePassword123', roleIds: ['member'] },
+      })
+      expect(createUserRes.statusCode).toBe(201)
+
+      const loginRes = await firstBoot.app.inject({
+        method: 'POST',
+        url: '/v1/auth/login',
+        payload: { username: 'alice', password: 'AlicePassword123' },
+      })
+      expect(loginRes.statusCode).toBe(200)
+      userJwt = loginRes.json().data.token as string
+    } finally {
+      await firstBoot.close()
+    }
+
+    // 第 2 轮启动同一数据目录（模拟完整 Gateway 重启）
+    const restartedBoot = await bootInstance(dataRootA, envA.serverDeps)
+    cleanups.push(() => restartedBoot.close())
+    expect(restartedBoot.instanceId).toBe(firstInstanceId)
+
+    const modeAfterRestart = await restartedBoot.app.inject({ method: 'GET', url: '/v1/auth/mode' })
+    expect(modeAfterRestart.statusCode).toBe(200)
+    expect(modeAfterRestart.json().data).toEqual({
+      initialized: true,
+      allowGatewayTokenWebLogin: true,
+      instanceId: firstInstanceId,
+    })
+
+    const statusAfterRestart = await restartedBoot.app.inject({
+      method: 'GET',
+      url: '/v1/gateway/status',
+      headers: { authorization: `Bearer ${userJwt}`, 'x-keiko-client': 'web' },
+    })
+    expect(statusAfterRestart.statusCode).toBe(200)
+    expect(statusAfterRestart.json().data.instanceId).toBe(firstInstanceId)
+
+    const meAfterRestart = await restartedBoot.app.inject({
+      method: 'GET',
+      url: '/v1/auth/me',
+      headers: { authorization: `Bearer ${userJwt}`, 'x-keiko-client': 'web' },
+    })
+    expect(meAfterRestart.statusCode).toBe(200)
+    expect(meAfterRestart.json().data.principal.username).toBe('alice')
+
+    // 另一独立数据目录实例拥有不同 instanceId，必须拒绝原实例的 JWT
+    const secondInstance = await bootInstance(dataRootB, envB.serverDeps)
+    cleanups.push(() => secondInstance.close())
+    expect(secondInstance.instanceId).not.toBe(firstInstanceId)
+
+    const rejectedOnOtherInstance = await secondInstance.app.inject({
+      method: 'GET',
+      url: '/v1/gateway/status',
+      headers: { authorization: `Bearer ${userJwt}`, 'x-keiko-client': 'web' },
+    })
+    expect(rejectedOnOtherInstance.statusCode).toBe(401)
   })
 })

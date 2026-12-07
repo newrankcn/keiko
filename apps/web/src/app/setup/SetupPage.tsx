@@ -13,6 +13,7 @@ import {
   connectGateway,
   gatewayBaseUrl,
   getAuthMode,
+  getGatewayCredentialKind,
   getGatewayToken,
   isGatewayAuthenticationError,
   prepareGatewayConnection,
@@ -48,7 +49,7 @@ export function SetupPage({
   onSkipped,
   onAlreadyInitialized,
 }: SetupPageProps) {
-  const [token, setToken] = useState(getGatewayToken() ?? '')
+  const [token, setToken] = useState(getGatewayCredentialKind() === 'gateway-token' ? (getGatewayToken() ?? '') : '')
   const [showToken, setShowToken] = useState(false)
   const [tokenVerified, setTokenVerified] = useState(false)
 
@@ -117,6 +118,7 @@ export function SetupPage({
       authStore.getState().setAuthMode({
         initialized: true,
         allowGatewayTokenWebLogin: currentMode?.allowGatewayTokenWebLogin ?? true,
+        ...(currentMode?.instanceId ? { instanceId: currentMode.instanceId } : {}),
       })
       rememberSetupSkipped(false)
       setToken('')
@@ -136,6 +138,9 @@ export function SetupPage({
           latestMode ?? {
             initialized: true,
             allowGatewayTokenWebLogin: authStore.getState().authMode?.allowGatewayTokenWebLogin ?? true,
+            ...(authStore.getState().authMode?.instanceId
+              ? { instanceId: authStore.getState().authMode!.instanceId }
+              : {}),
           },
         )
         onAlreadyInitialized('该实例已由其他管理员完成初始化，请使用账号密码登录。')

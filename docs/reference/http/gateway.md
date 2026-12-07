@@ -159,7 +159,7 @@ data / 行为说明：`200 OK`，返回 `GatewayStatusResponse`：
 
 授权码为 32 字节随机数的 base64url 编码，60 秒有效，成功兑换前同步消费，不能重复使用。每个 HTTP 实例仅在内存中保留最多 32 个未兑换授权码；满额时最早的链接失效，服务关闭或重启清空。过期、已使用、未知授权码返回 `401 GATEWAY_AUTH_INVALID`；非本机或来源不匹配返回 `403 FORBIDDEN_CORS`，请求格式错误返回 `400 INVALID_ARGUMENTS`。
 
-桌面通过私有 helper 获得 `#keiko_pair=<code>` 地址，在打开浏览器前核对原实例的 ID、PID、启动时间、进程指纹和地址。网页初始化即清除 fragment，仅向当前页面对应的同源 Gateway 兑换，不跟随重定向，随后以返回的 Token 验证 `/v1/gateway/status`。长期 Token 不进入 URL、Cookie 或 `localStorage`，仍只在当前标签页 `sessionStorage` 保存，并通过 Bearer 请求头访问 HTTP/SSE。手动输入、复制凭据及退出连接继续可用；退出后不自动重用已消费的授权码。此链路已接源码，尚未运行验收。
+桌面通过私有 helper 获得 `#keiko_pair=<code>` 地址，在打开浏览器前核对原实例的 ID、PID、启动时间、进程指纹和地址。网页初始化即清除 fragment，仅向当前页面对应的同源 Gateway 兑换，不跟随重定向，随后以返回的 Token 验证 `/v1/gateway/status`。长期 Token 不进入 URL 或 Cookie，按实例保存在本地 `keiko.auth:<instanceId>`（禁用 Web 端 Token 登录时自动移除），并通过 Bearer 请求头访问 HTTP/SSE。手动输入、复制凭据及退出连接继续可用；退出后不自动重用已消费的授权码。此链路已接源码，尚未运行验收。
 
 ## 3. 唤起系统原生目录选择器 (Native Directory Picker)
 
