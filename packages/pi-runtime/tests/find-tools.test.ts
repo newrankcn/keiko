@@ -7,6 +7,8 @@ import { createMemoryTools } from '../src/memory-tools.js'
 import { createPiTools, matchesSkillFindPattern } from '../src/pi-tools.js'
 import { createLocalFindDefinition, normalizeFindPattern } from '../src/search-tools.js'
 
+// GitHub CI 必跑真实 rg；本地仅在显式提供路径时运行，不探测系统 PATH。
+const runRipgrepIntegration = process.env.GITHUB_ACTIONS === 'true' || process.env.KEIKO_RG_PATH !== undefined
 const tempDirs: string[] = []
 
 function createTempDir(): string {
@@ -37,7 +39,8 @@ describe('find pattern normalization and Skill bundle matching', () => {
     expect(matchesSkillFindPattern('nested/docs/guide.md', '**/docs/*.md')).toBe(true)
   })
 
-  it('finds ./src/*.ts and anchors src/*.ts relative to search root in createLocalFindDefinition', async () => {
+  it.runIf(runRipgrepIntegration)('matches rooted, recursive and basename patterns with real ripgrep', async () => {
+    expect(process.env.KEIKO_RG_PATH, '集成测试需要显式配置 Keiko 的 rg 路径（KEIKO_RG_PATH）').toBeTruthy()
     const dir = createTempDir()
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true })
     fs.mkdirSync(path.join(dir, 'pkg', 'src'), { recursive: true })
