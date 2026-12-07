@@ -160,7 +160,7 @@ pnpm run check
 | `pnpm run lint` | Runs ESLint v9 across TypeScript and React sources |
 | `pnpm run test` | Runs Vitest unit tests (`packages/*/tests/**/*.test.ts`, `apps/*/tests/**/*.test.ts`) |
 
-GitHub Actions (`CI`) runs `pnpm run check` and additionally verifies `git diff --exit-code packages/protocol/src/extension/operation-schemas.ts` to ensure generated schemas are committed.
+GitHub Actions (`CI`) runs `pnpm run check` and additionally verifies `git diff --exit-code packages/protocol/src/extension/operation-schemas.ts` to ensure generated schemas are committed. Both PR and pre-release checks run the `find` integration test with the same version and verified ripgrep archive used by the full service bundle, not the runner's system version. To run it locally, set `KEIKO_RG_PATH` to the absolute path of the bundled or managed `rg`; otherwise, only this integration test is skipped.
 
 #### Unit Test Placement
 

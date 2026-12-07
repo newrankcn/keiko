@@ -160,7 +160,7 @@ pnpm run check
 | `pnpm run lint` | 运行全仓 ESLint v9 静态代码与 React Hooks 检查 |
 | `pnpm run test` | 运行 Vitest 单元测试（`packages/*/tests/**/*.test.ts`、`apps/*/tests/**/*.test.ts`） |
 
-GitHub Actions（`CI`）在执行 `pnpm run check` 后，还会额外检查 `git diff --exit-code packages/protocol/src/extension/operation-schemas.ts`，确保自动生成的扩展操作 Schema 已提交。
+GitHub Actions（`CI`）在执行 `pnpm run check` 后，还会额外检查 `git diff --exit-code packages/protocol/src/extension/operation-schemas.ts`，确保自动生成的扩展操作 Schema 已提交。PR 检查和发布前检查均使用与完整服务包同版本、同归档校验的 `rg` 运行 `find` 集成用例，不依赖 runner 的系统版本。本地若要运行此用例，请将 `KEIKO_RG_PATH` 指向随包或受管 `rg` 的绝对路径；未设置时仅跳过此集成用例。
 
 #### 单元测试存放约定
 
