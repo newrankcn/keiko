@@ -1,6 +1,6 @@
 {
   "name": "@keiko/workspace",
-  "version": "0.2.21",
+  "version": "0.2.22",
   "description": "Working directory authorization and Git worktree support for Keiko",
   "license": "Apache-2.0",
   "homepage": "https://github.com/newrankcn/keiko#readme",
