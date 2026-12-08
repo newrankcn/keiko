@@ -3,6 +3,7 @@ import {
   ADMIN_ROLE_ID,
   ALL_PERMISSION_CODES,
   DEFAULT_MEMBER_PERMISSIONS,
+  EXTENSION_GRANTABLE_PERMISSION_CODES,
   GATEWAY_ERROR_CODES,
   GATEWAY_HTTP_ERRORS,
   PERMISSIONS,
@@ -16,6 +17,18 @@ import {
   isValidUsername,
   parseGatewayAccessSettings,
 } from '../src/gateway/index.js'
+import {
+  EXTENSION_API_VERSION,
+  EXTENSION_ENFORCE_PERMISSIONS,
+  EXTENSION_OPERATIONS,
+  EXTENSION_PERMISSIONS,
+  hasExtensionOperationPermission,
+  isAcceptedExtensionPermission,
+  isExtensionPermission,
+  normalizeExtensionPermissions,
+  validateExtensionPackage,
+  validateExtensionRecord,
+} from '../src/extension/host.js'
 
 describe('Auth & permission protocol contracts', () => {
   it('exposes 17 unique permission codes grouped into workbench and settings', () => {
@@ -111,5 +124,110 @@ describe('Auth & permission protocol contracts', () => {
     expect(GATEWAY_HTTP_ERRORS.PERMISSION_DENIED.status).toBe(403)
     expect(GATEWAY_HTTP_ERRORS.AUTH_INVALID_CREDENTIALS.status).toBe(401)
     expect(GATEWAY_HTTP_ERRORS.LAST_ADMIN_PROTECTED.status).toBe(409)
+  })
+
+  it('derives extension permissions from RBAC whitelist and keeps legacy transition compatibility', () => {
+    expect(EXTENSION_ENFORCE_PERMISSIONS).toBe(false)
+    expect(EXTENSION_PERMISSIONS).toEqual(EXTENSION_GRANTABLE_PERMISSION_CODES)
+    expect(EXTENSION_PERMISSIONS).toEqual([
+      'chat:write',
+      'chat:approve',
+      'chat:full_access',
+      'project:write',
+      'agent:manage',
+      'provider:manage',
+      'mcp:manage',
+      'channel:manage',
+      'memory:manage',
+    ])
+
+    for (const forbidden of [
+      'file_manager:read',
+      'file_manager:write',
+      'git:write',
+      'extension:manage',
+      'vault:manage',
+      'system:manage',
+      'user:manage',
+      'role:manage',
+    ]) {
+      expect(isExtensionPermission(forbidden)).toBe(false)
+      expect(isAcceptedExtensionPermission(forbidden)).toBe(false)
+    }
+
+    expect(isExtensionPermission('agent:manage')).toBe(true)
+    expect(isExtensionPermission('agents.write')).toBe(false)
+    expect(isAcceptedExtensionPermission('agents.write')).toBe(true)
+    expect(isAcceptedExtensionPermission('gateway.read')).toBe(true)
+
+    expect(normalizeExtensionPermissions(['agents.read', 'agents.write', 'agent:manage', 'gateway.read'])).toEqual([
+      'agent:manage',
+    ])
+    expect(hasExtensionOperationPermission(['agents.write'], ['agent:manage'], 'agent:manage')).toBe(true)
+    expect(hasExtensionOperationPermission(['project:write'], ['project:write'], ['chat:write', 'project:write', 'agent:manage'])).toBe(true)
+    expect(hasExtensionOperationPermission([], [], null)).toBe(true)
+
+    expect(EXTENSION_OPERATIONS['gateway.getStatus'].permission).toBeNull()
+    expect(EXTENSION_OPERATIONS['agents.list'].permission).toBeNull()
+    expect(EXTENSION_OPERATIONS['agents.create'].permission).toBe('agent:manage')
+    expect(EXTENSION_OPERATIONS['sessions.create'].permission).toBe('chat:write')
+    expect(EXTENSION_OPERATIONS['approvals.resolve'].permission).toBe('chat:approve')
+    expect(EXTENSION_OPERATIONS['projects.create'].permission).toBe('project:write')
+    expect(EXTENSION_OPERATIONS['worktrees.create'].permission).toBe('project:write')
+    expect(EXTENSION_OPERATIONS['workspace.pickDirectory'].permission).toEqual(['chat:write', 'project:write', 'agent:manage'])
+    expect(EXTENSION_OPERATIONS['models.create'].permission).toBe('provider:manage')
+    expect(EXTENSION_OPERATIONS['mcp.servers.create'].permission).toBe('mcp:manage')
+    expect(EXTENSION_OPERATIONS['memory.getInfo'].permission).toBe('memory:manage')
+    expect(EXTENSION_OPERATIONS['channels.accounts.list'].permission).toBe('channel:manage')
+
+    const basePkg = {
+      name: '@example/perm-check',
+      version: '1.0.0',
+      type: 'module',
+      engines: { keiko: '>=0.2.0 <0.3.0' },
+      exports: { '.': './host.js' },
+      keiko: {
+        manifestVersion: 1,
+        api: `^${EXTENSION_API_VERSION}`,
+      },
+    }
+
+    expect(() => validateExtensionPackage({
+      ...basePkg,
+      keiko: { ...basePkg.keiko, permissions: ['agent:manage', 'chat:write'] },
+    })).not.toThrow()
+    expect(() => validateExtensionPackage({
+      ...basePkg,
+      keiko: { ...basePkg.keiko, permissions: ['agents.read', 'agents.write'] },
+    })).not.toThrow()
+    expect(() => validateExtensionPackage({
+      ...basePkg,
+      keiko: { ...basePkg.keiko, permissions: ['user:manage'] },
+    })).toThrow()
+    expect(() => validateExtensionPackage({
+      ...basePkg,
+      keiko: { ...basePkg.keiko, permissions: ['extension:manage'] },
+    })).toThrow()
+
+    // 存量数据库记录允许保留旧权限名而不触发 STORAGE_CONSISTENCY_ERROR，但非白名单权限必须拒绝。
+    const digest = 'a'.repeat(64)
+    expect(() => validateExtensionRecord({
+      extensionId: '@example/perm-check',
+      version: '1.0.0',
+      approvedDigests: [digest],
+      installed: [{
+        version: '1.0.0',
+        digest,
+        packageName: '@example/perm-check',
+        package: { ...basePkg, keiko: { ...basePkg.keiko, permissions: ['projects.read'] } },
+        publicFiles: [],
+        installation: {
+          source: { kind: 'local', path: '/tmp/ext.tgz' },
+          packageIntegrity: 'sha512-test',
+          dependencies: [],
+          approvedPermissions: ['projects.read'],
+        },
+      }],
+    })).not.toThrow()
   })
 })

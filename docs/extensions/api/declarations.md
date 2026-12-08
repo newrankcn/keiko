@@ -8,109 +8,110 @@ API 版本：`1.0.0-alpha.1`。包未发布，尚未运行验收。下列类型�
 
 | 方法 | TypeScript 签名 | 说明 |
 | --- | --- | --- |
-| `Host ctx.api.agents.list` | `(query: AgentQuery, options?: RequestOptions): Promise<AgentList>` | agents.read；摘要和默认目标 |
-| `Host ctx.api.agents.get` | `(agentId: string, options?: RequestOptions): Promise<AgentConfigurationView>` | agents.read；结构化有效配置 |
-| `Host ctx.api.agents.create` | `(input: CreateAgentInput, options?: RequestOptions): Promise<AgentConfigurationView>` | agents.write；初始化后登记，可立即创建会话 |
-| `Host ctx.api.agents.update` | `(agentId: string, input: UpdateAgentConfigurationInput, options?: RequestOptions): Promise<AgentConfigurationView>` | agents.write；全量校验后原子保存提交字段 |
-| `Host ctx.api.agents.setModel` | `(agentId: string, input: AssignAgentModelInput, options?: RequestOptions): Promise<AgentSummary>` | agents.write；input.modelId 必须已启用 |
-| `Host ctx.api.agents.setAccessMode` | `(agentId: string, input: SetAgentAccessModeInput, options?: RequestOptions): Promise<AgentSummary>` | agents.write；input.accessMode 对后续执行生效 |
-| `Host ctx.api.agents.previewDeletion` | `(agentId: string, options?: RequestOptions): Promise<AgentDeletionPreview>` | agents.write；检查删除范围与影响修订 |
-| `Host ctx.api.agents.delete` | `(agentId: string, input: DeleteAgentConfirmation, options: IdempotentOptions): Promise<JobSummary>` | agents.write；input.impactRevision 必填，等待实际清理 |
-| `Host ctx.api.agents.instructions.get` | `(agentId: string, options?: RequestOptions): Promise<AgentInstructionsDocument>` | agents.read；Agent 专属 AGENTS.md |
-| `Host ctx.api.agents.instructions.update` | `(agentId: string, input: UpdateAgentInstructionsInput, options?: RequestOptions): Promise<AgentInstructionsDocument>` | agents.write；正文及 expectedRevision |
-| `Host ctx.api.sessions.list` | `(query: SessionQuery, options?: RequestOptions): Promise<ListResult<SessionListItem>>` | sessions.read；支持 Agent/项目筛选和有界分页 |
-| `Host ctx.api.sessions.listSummaries` | `(query: SessionSummaryQuery, options?: RequestOptions): Promise<ListResult<SessionSummaryItem>>` | sessions.read；摘要读取 |
-| `Host ctx.api.sessions.get` | `(sessionId: string, options?: RequestOptions): Promise<SessionRouteResponse>` | sessions.read；实体、路由和入口能力 |
-| `Host ctx.api.sessions.findByKey` | `(sessionKey: SessionKey, options?: RequestOptions): Promise<SessionRouteResponse>` | sessions.read；稳定逻辑寻址 |
-| `Host ctx.api.sessions.create` | `(input: CreateSessionInput, options: IdempotentOptions): Promise<Session>` | sessions.write；同次提交复用键 |
-| `Host ctx.api.sessions.update` | `(sessionId: string, input: UpdateSessionInput, options?: RequestOptions): Promise<Session>` | sessions.write；偏好及标题更新 |
-| `Host ctx.api.sessions.delete` | `(sessionId: string, options?: RequestOptions): Promise<void>` | sessions.write；关闭队列并按统一业务清理 |
-| `Host ctx.api.sessions.getConversation` | `(sessionId: string, input: ConversationQuery, options?: RequestOptions): Promise<ConversationSnapshot>` | sessions.read；历史展示快照 |
-| `Host ctx.api.sessions.listMessages` | `(sessionId: string, input: MessageQuery, options?: RequestOptions): Promise<ListResult<SessionMessageView>>` | sessions.read；精确字符串记录 ID 游标 |
-| `Host ctx.api.sessions.inputs.get` | `(sessionId: string, options?: RequestOptions): Promise<SessionInputSnapshot>` | sessions.read；完整队列快照 |
-| `Host ctx.api.sessions.inputs.enqueue` | `(sessionId: string, input: SubmitSessionInput, options: IdempotentOptions): Promise<SessionInputResponse>` | runs.write；inputRef 是字符串，可能立即送达 |
-| `Host ctx.api.sessions.inputs.edit` | `(sessionId: string, input: EditQueuedInput, options?: RequestOptions): Promise<SessionInputSnapshot>` | runs.write；inputRef、revision 和编辑字段 |
-| `Host ctx.api.sessions.inputs.cancel` | `(sessionId: string, input: CancelQueuedInput, options?: RequestOptions): Promise<SessionInputSnapshot>` | runs.write；inputRef、revision |
-| `Host ctx.api.sessions.inputs.steer` | `(sessionId: string, input: SteerQueuedInput, options?: RequestOptions): Promise<SessionInputSnapshot>` | runs.write；inputRef、revision、明确目标及原业务校验 |
-| `Host ctx.api.sessions.inputs.resume` | `(sessionId: string, options?: RequestOptions): Promise<SessionInputSnapshot>` | runs.write；恢复自动发送，不改变历史事实 |
-| `Host ctx.api.sessions.inputs.watch` | `(sessionId: string, options?: RequestOptions): AsyncIterable<SessionInputSnapshot>` | sessions.read；先交付快照，再合并最新变化 |
-| `Host ctx.api.runs.start` | `(input: StartRunInput, options: IdempotentOptions): Promise<RunHandle>` | runs.write；创建原 Session 的一轮执行 |
-| `Host ctx.api.runs.get` | `(runId: string, options?: RequestOptions): Promise<RunDetails>` | runs.read；状态、待审批及待答问题 |
-| `Host ctx.api.runs.edit` | `(runId: string, input: EditRunInput, options: IdempotentOptions): Promise<RunHandle>` | runs.write；编辑最后一轮并重新生成 |
-| `Host ctx.api.runs.continue` | `(runId: string, options: IdempotentOptions): Promise<RunHandle>` | runs.write；继续最后一轮失败/停止的原 Run |
-| `Host ctx.api.runs.cancel` | `(runId: string, options?: RequestOptions): Promise<RunHandle>` | runs.write；请求取消，等待状态变化核对 |
-| `Host ctx.api.runs.resume` | `(runId: string, options?: RequestOptions): Promise<RunHandle>` | runs.write；恢复可恢复的未结束执行，受原准入限制 |
-| `Host ctx.api.runs.listEvents` | `(runId: string, input: RunEventQuery, options?: RequestOptions): Promise<RunEventPage>` | runs.read；读取已持久化 JSON 事件页 |
-| `Host ctx.api.runs.watch` | `(runId: string, input: RunWatchInput, options?: RequestOptions): AsyncIterable<RunEvent>` | runs.read；从 seq 水位读取并监听到本次终态 |
-| `Host ctx.api.approvals.resolve` | `(approvalId: string, input: ApprovalDecision, options?: RequestOptions): Promise<Approval>` |  |
-| `Host ctx.api.questions.answer` | `(input: AnswerQuestionInput, options?: RequestOptions): Promise<RunQuestion>` |  |
-| `Host ctx.api.plans.list` | `(sessionId: string, options?: RequestOptions): Promise<ListResult<SessionPlanSummary>>` | sessions.read；会话计划目录 |
-| `Host ctx.api.plans.get` | `(sessionId: string, planId: string, options?: RequestOptions): Promise<SessionPlanDocument>` | sessions.read；Markdown 正文及修订 |
-| `Host ctx.api.plans.download` | `(sessionId: string, planId: string, options?: RequestOptions): Promise<BinaryContent>` | sessions.read；导出原 Markdown |
-| `Host ctx.api.attachments.getLimits` | `(options?: RequestOptions): Promise<ImageLimits>` | attachments.read；张数、字节、像素、格式 |
-| `Host ctx.api.attachments.upload` | `(sessionId: string, input: ImageUploadInput, options?: RequestOptions): Promise<ImageAttachment>` | attachments.write；二进制独立传输预算 |
-| `Host ctx.api.attachments.get` | `(sessionId: string, attachmentId: string, options?: RequestOptions): Promise<BinaryContent>` | attachments.read；按 Session 鉴权读取 |
-| `Host ctx.api.projects.list` | `(query: ProjectQuery, options?: RequestOptions): Promise<ListResult<Project>>` | projects.read；按 Agent 范围查询 |
-| `Host ctx.api.projects.get` | `(projectId: string, options?: RequestOptions): Promise<Project>` | projects.read |
-| `Host ctx.api.projects.create` | `(input: CreateProjectInput, options?: RequestOptions): Promise<Project>` | projects.write；登记目录与资料 |
-| `Host ctx.api.projects.update` | `(projectId: string, input: UpdateProjectInput, options?: RequestOptions): Promise<Project>` | projects.write；只合并提交字段 |
-| `Host ctx.api.projects.delete` | `(projectId: string, options?: RequestOptions): Promise<void>` | projects.write；归属会话受统一占用与删除规则约束 |
-| `Host ctx.api.worktrees.list` | `(projectId: string, options?: RequestOptions): Promise<ProjectWorktrees>` | workspace.read；包含支持状态、建议路径和工作树状态 |
-| `Host ctx.api.worktrees.create` | `(projectId: string, input: CreateProjectWorktreeInput, options?: RequestOptions): Promise<GitWorktree>` | workspace.write；新分支和目标目录校验 |
-| `Host ctx.api.worktrees.previewDeletion` | `(projectId: string, input: WorktreeTarget, options?: RequestOptions): Promise<WorktreeRemovalPreview>` | workspace.write；input.path 指向目标工作树 |
-| `Host ctx.api.worktrees.delete` | `(projectId: string, input: RemoveProjectWorktreeInput, options?: RequestOptions): Promise<void>` | workspace.write；确认预览修订后无 force 删除 |
-| `Host ctx.api.workspace.getGitStatus` | `(input: WorkspaceTarget, options?: RequestOptions): Promise<GitStatus>` | workspace.read |
-| `Host ctx.api.workspace.listFileMentions` | `(input: FileMentionQuery, options?: RequestOptions): Promise<FileMentionList>` | workspace.read；有界路径候选，不读取正文 |
-| `Host ctx.api.workspace.previewFile` | `(input: FilePreviewInput, options?: RequestOptions): Promise<FilePreview>` | workspace.read；目录和文件授权、大小及类型限制 |
-| `Host ctx.api.workspace.pickDirectory` | `(input: PickDirectoryInput, options?: RequestOptions): Promise<DirectoryPickResult>` | workspace.select；必须有明确用户交互 |
-| `Host ctx.api.skills.list` | `(agentId: string, input: SkillQuery, options?: RequestOptions): Promise<SkillListResponse>` |  |
-| `Host ctx.api.models.providers.list` | `(options?: RequestOptions): Promise<ListResult<ModelProviderView>>` | models.read；脱敏摘要 |
-| `Host ctx.api.models.providers.create` | `(input: CreateModelProviderInput, options?: RequestOptions): Promise<ModelProviderView>` | models.write |
-| `Host ctx.api.models.providers.update` | `(providerId: string, input: UpdateModelProviderInput, options?: RequestOptions): Promise<ModelProviderView>` | models.write；凭据只写，返回掩码/是否配置 |
-| `Host ctx.api.models.providers.delete` | `(providerId: string, options?: RequestOptions): Promise<void>` | models.write；受 Agent 引用约束 |
-| `Host ctx.api.models.providers.discover` | `(providerId: string, options?: RequestOptions): Promise<ListResult<DiscoveredModel>>` | models.write；连接远端供应商 |
-| `Host ctx.api.models.create` | `(providerId: string, input: CreateModelConfigInput, options?: RequestOptions): Promise<ModelConfigView>` | models.write |
-| `Host ctx.api.models.update` | `(providerId: string, modelId: string, input: UpdateModelConfigInput, options?: RequestOptions): Promise<ModelConfigView>` | models.write |
-| `Host ctx.api.models.delete` | `(providerId: string, modelId: string, options?: RequestOptions): Promise<void>` | models.write |
-| `Host ctx.api.models.getThinkingDefaults` | `(providerId: string, modelId: string, options?: RequestOptions): Promise<ModelThinkingDefaults>` | models.read |
-| `Host ctx.api.mcp.servers.list` | `(options?: RequestOptions): Promise<ListResult<McpServerView>>` | mcp.read；脱敏配置及状态 |
-| `Host ctx.api.mcp.servers.get` | `(serverId: string, options?: RequestOptions): Promise<McpServerDetails>` | mcp.read；配置与缓存工具摘要 |
-| `Host ctx.api.mcp.servers.create` | `(input: CreateMcpServerInput, options?: RequestOptions): Promise<McpServerView>` | mcp.write |
-| `Host ctx.api.mcp.servers.update` | `(serverId: string, input: UpdateMcpServerInput, options?: RequestOptions): Promise<McpServerView>` | mcp.write；expectedVersion、凭据只写 |
-| `Host ctx.api.mcp.servers.delete` | `(serverId: string, input: DeleteMcpServerInput, options?: RequestOptions): Promise<void>` | mcp.write；expectedVersion 及活动引用保护 |
-| `Host ctx.api.mcp.servers.test` | `(serverId: string, options?: RequestOptions): Promise<McpConnectionResult>` | mcp.write；有界连接测试 |
-| `Host ctx.api.mcp.tools.list` | `(serverId: string, options?: RequestOptions): Promise<McpToolCatalog>` | mcp.read；缓存目录与目录状态 |
-| `Host ctx.api.mcp.tools.refresh` | `(serverId: string, options?: RequestOptions): Promise<McpDiscoveryResult>` | mcp.write；远端发现、结果及警告 |
-| `Host ctx.api.memory.getInfo` | `(agentId: string, options?: RequestOptions): Promise<MemoryInfo>` | memory.read；有效能力、路径摘要、预算 |
-| `Host ctx.api.memory.documents.list` | `(agentId: string, options?: RequestOptions): Promise<ListResult<MemoryDocumentSummary>>` | memory.read |
-| `Host ctx.api.memory.documents.get` | `(agentId: string, path: string, options?: RequestOptions): Promise<MemoryDocument>` | memory.read；完整正文和 revision |
-| `Host ctx.api.memory.documents.write` | `(agentId: string, input: WriteMemoryDocumentInput, options?: RequestOptions): Promise<MemoryMutationResult>` | memory.write；expectedRevision、路径及字节限制 |
-| `Host ctx.api.memory.documents.delete` | `(agentId: string, input: DeleteMemoryDocumentInput, options?: RequestOptions): Promise<MemoryMutationResult>` | memory.write；path 和 expectedRevision |
-| `Host ctx.api.memory.search` | `(agentId: string, input: RecallSearchInput, options?: RequestOptions): Promise<RecallSearchResult>` | memory.read；记忆与正式历史召回 |
-| `Host ctx.api.memory.getFragment` | `(agentId: string, input: RecallGetInput, options?: RequestOptions): Promise<MemoryFragment &#124; HistoryFragment>` | memory.read；命名联合类型按来源缩窄 |
-| `Host ctx.api.memory.history.search` | `(agentId: string, input: HistorySearchInput, options?: RequestOptions): Promise<HistorySearchResult>` | memory.read |
-| `Host ctx.api.memory.history.get` | `(agentId: string, input: HistoryGetInput, options?: RequestOptions): Promise<HistoryFragment>` | memory.read |
-| `Host ctx.api.memory.explain` | `(agentId: string, input: MemoryExplainInput, options?: RequestOptions): Promise<MemoryExplanation>` | memory.read |
-| `Host ctx.api.memory.getRecallAudit` | `(agentId: string, runId: string, options?: RequestOptions): Promise<MemoryRecallAudit>` | memory.read；使用审计 |
-| `Host ctx.api.memory.curations.create` | `(agentId: string, input: CreateCurationInput, options?: RequestOptions): Promise<CurationJobSummary>` | memory.write；正文 requestId 识别同次维护请求 |
-| `Host ctx.api.memory.curations.list` | `(agentId: string, input: CurationQuery, options?: RequestOptions): Promise<CurationList>` | memory.read；分页并返回 control |
-| `Host ctx.api.memory.curations.preview` | `(agentId: string, jobId: string, options?: RequestOptions): Promise<CurationPreview>` | memory.read |
-| `Host ctx.api.memory.curations.apply` | `(agentId: string, jobId: string, input: ApplyCurationInput, options?: RequestOptions): Promise<CurationPreview>` | memory.write；审核后的候选及修订 |
-| `Host ctx.api.memory.curations.cancel` | `(agentId: string, jobId: string, input: CurationRevision, options?: RequestOptions): Promise<CurationJobSummary>` | memory.write；expectedRevision |
-| `Host ctx.api.memory.curations.discard` | `(agentId: string, jobId: string, input: CurationRevision, options?: RequestOptions): Promise<CurationJobSummary>` | memory.write；丢弃未接受内容 |
-| `Host ctx.api.memory.curations.rebaseline` | `(agentId: string, options?: RequestOptions): Promise<CurationControlSummary>` | memory.write；从当前正式历史重建来源起点 |
-| `Host ctx.api.channels.accounts.list` | `(options?: RequestOptions): Promise<ListResult<ChannelAccountSummary>>` |  |
-| `Host ctx.api.channels.wecom.getConfiguration` | `(options?: RequestOptions): Promise<WecomChannelConfiguration>` | channels.read；普通配置及 settingsRevision |
-| `Host ctx.api.channels.wecom.updateConfiguration` | `(input: UpdateWecomChannelConfigurationInput, options?: RequestOptions): Promise<WecomChannelConfigurationResult>` | channels.write；expectedRevision、账号、路由及访问策略 |
-| `Host ctx.api.channels.wecom.setCredential` | `(accountId: string, input: UpdateWecomChannelCredentialInput, options?: RequestOptions): Promise<UpdateWecomChannelCredentialResult>` | channels.credentials.write；保存 Secret 或显式 null 删除 |
-| `Host ctx.api.jobs.list` | `(input: JobListInput, options?: RequestOptions): Promise<ListResult<JobSummary>>` | agents.read；扩展仅能访问 agent.delete 类型 |
-| `Host ctx.api.jobs.get` | `(jobId: string, options?: RequestOptions): Promise<JobSummary>` | agents.read；同上，父进程核验类型 |
-| `Host ctx.api.jobs.findAgentDeletion` | `(agentId: string, idempotencyKey: string, options?: RequestOptions): Promise<JobSummary &#124; null>` | agents.read；核对原删除请求 |
-| `Host ctx.api.jobs.retry` | `(jobId: string, options?: RequestOptions): Promise<JobSummary>` | agents.write；显式重试 agent.delete，等待清理完成 |
-| `Host ctx.api.jobs.cancel` | `(jobId: string, options?: RequestOptions): Promise<JobSummary>` | agents.write；仅业务能证明安全撤销时允许 |
-| `Host ctx.api.telemetry.listRunTraces` | `(runId: string, input: TracePageQuery, options?: RequestOptions): Promise<TelemetryTracePage>` | telemetry.read；指定 Run 的链路引用 |
-| `Host ctx.api.telemetry.getRunTrace` | `(runId: string, traceId: string, input: SpanPageQuery, options?: RequestOptions): Promise<TelemetrySpanPage>` | telemetry.read；父进程裁剪其他 Run 的属性与事件 |
-| `Host ctx.api.telemetry.listRunSpanEvents` | `(runId: string, traceId: string, spanId: string, input: TelemetryEventQuery, options?: RequestOptions): Promise<TelemetryEventPage>` | telemetry.read；核验 Run/Trace/Span 关联 |
+| `Host ctx.api.agents.list` | `(query: AgentQuery, options?: RequestOptions): Promise<AgentList>` | 基础只读；摘要和默认目标 |
+| `Host ctx.api.agents.get` | `(agentId: string, options?: RequestOptions): Promise<AgentConfigurationView>` | 基础只读；结构化有效配置 |
+| `Host ctx.api.agents.create` | `(input: CreateAgentInput, options?: RequestOptions): Promise<AgentConfigurationView>` | agent:manage；初始化后登记，可立即创建会话 |
+| `Host ctx.api.agents.update` | `(agentId: string, input: UpdateAgentConfigurationInput, options?: RequestOptions): Promise<AgentConfigurationView>` | agent:manage；全量校验后原子保存提交字段 |
+| `Host ctx.api.agents.setModel` | `(agentId: string, input: AssignAgentModelInput, options?: RequestOptions): Promise<AgentSummary>` | agent:manage；input.modelId 必须已启用 |
+| `Host ctx.api.agents.setAccessMode` | `(agentId: string, input: SetAgentAccessModeInput, options?: RequestOptions): Promise<AgentSummary>` | agent:manage；input.accessMode 对后续执行生效 |
+| `Host ctx.api.agents.previewDeletion` | `(agentId: string, options?: RequestOptions): Promise<AgentDeletionPreview>` | agent:manage；检查删除范围与影响修订 |
+| `Host ctx.api.agents.delete` | `(agentId: string, input: DeleteAgentConfirmation, options: IdempotentOptions): Promise<JobSummary>` | agent:manage；input.impactRevision 必填，等待实际清理 |
+| `Host ctx.api.agents.instructions.get` | `(agentId: string, options?: RequestOptions): Promise<AgentInstructionsDocument>` | 基础只读；Agent 专属 AGENTS.md |
+| `Host ctx.api.agents.instructions.update` | `(agentId: string, input: UpdateAgentInstructionsInput, options?: RequestOptions): Promise<AgentInstructionsDocument>` | agent:manage；正文及 expectedRevision |
+| `Host ctx.api.sessions.list` | `(query: SessionQuery, options?: RequestOptions): Promise<ListResult<SessionListItem>>` | 基础只读；支持 Agent/项目筛选和有界分页 |
+| `Host ctx.api.sessions.listSummaries` | `(query: SessionSummaryQuery, options?: RequestOptions): Promise<ListResult<SessionSummaryItem>>` | 基础只读；摘要读取 |
+| `Host ctx.api.sessions.get` | `(sessionId: string, options?: RequestOptions): Promise<SessionRouteResponse>` | 基础只读；实体、路由和入口能力 |
+| `Host ctx.api.sessions.findByKey` | `(sessionKey: SessionKey, options?: RequestOptions): Promise<SessionRouteResponse>` | 基础只读；稳定逻辑寻址 |
+| `Host ctx.api.sessions.create` | `(input: CreateSessionInput, options: IdempotentOptions): Promise<Session>` | chat:write（启用或继承 full 模式另需 chat:full_access）；同次提交复用键 |
+| `Host ctx.api.sessions.update` | `(sessionId: string, input: UpdateSessionInput, options?: RequestOptions): Promise<Session>` | chat:write（启用或恢复继承 full 模式另需 chat:full_access）；偏好及标题更新 |
+| `Host ctx.api.sessions.delete` | `(sessionId: string, options?: RequestOptions): Promise<void>` | chat:write；关闭队列并按统一业务清理 |
+| `Host ctx.api.sessions.getConversation` | `(sessionId: string, input: ConversationQuery, options?: RequestOptions): Promise<ConversationSnapshot>` | 基础只读；历史展示快照 |
+| `Host ctx.api.sessions.listMessages` | `(sessionId: string, input: MessageQuery, options?: RequestOptions): Promise<ListResult<SessionMessageView>>` | 基础只读；精确字符串记录 ID 游标 |
+| `Host ctx.api.sessions.inputs.get` | `(sessionId: string, options?: RequestOptions): Promise<SessionInputSnapshot>` | 基础只读；完整队列快照 |
+| `Host ctx.api.sessions.inputs.enqueue` | `(sessionId: string, input: SubmitSessionInput, options: IdempotentOptions): Promise<SessionInputResponse>` | chat:write（full 会话另需 chat:full_access）；inputRef 是字符串，可能立即送达 |
+| `Host ctx.api.sessions.inputs.edit` | `(sessionId: string, input: EditQueuedInput, options?: RequestOptions): Promise<SessionInputSnapshot>` | chat:write（full 会话另需 chat:full_access）；inputRef、revision 和编辑字段 |
+| `Host ctx.api.sessions.inputs.cancel` | `(sessionId: string, input: CancelQueuedInput, options?: RequestOptions): Promise<SessionInputSnapshot>` | chat:write；inputRef、revision |
+| `Host ctx.api.sessions.inputs.steer` | `(sessionId: string, input: SteerQueuedInput, options?: RequestOptions): Promise<SessionInputSnapshot>` | chat:write（full 会话另需 chat:full_access）；inputRef、revision、明确目标及原业务校验 |
+| `Host ctx.api.sessions.inputs.resume` | `(sessionId: string, options?: RequestOptions): Promise<SessionInputSnapshot>` | chat:write（full 会话另需 chat:full_access）；恢复自动发送，不改变历史事实 |
+| `Host ctx.api.sessions.inputs.watch` | `(sessionId: string, options?: RequestOptions): AsyncIterable<SessionInputSnapshot>` | 基础只读；先交付快照，再合并最新变化 |
+| `Host ctx.api.runs.start` | `(input: StartRunInput, options: IdempotentOptions): Promise<RunHandle>` | chat:write（full 会话另需 chat:full_access）；创建原 Session 的一轮执行 |
+| `Host ctx.api.runs.get` | `(runId: string, options?: RequestOptions): Promise<RunDetails>` | 基础只读；状态、待审批及待答问题 |
+| `Host ctx.api.runs.edit` | `(runId: string, input: EditRunInput, options: IdempotentOptions): Promise<RunHandle>` | chat:write（full 会话另需 chat:full_access）；编辑最后一轮并重新生成 |
+| `Host ctx.api.runs.continue` | `(runId: string, options: IdempotentOptions): Promise<RunHandle>` | chat:write（full 会话另需 chat:full_access）；继续最后一轮失败/停止的原 Run |
+| `Host ctx.api.runs.cancel` | `(runId: string, options?: RequestOptions): Promise<RunHandle>` | chat:write；请求取消，等待状态变化核对 |
+| `Host ctx.api.runs.resume` | `(runId: string, options?: RequestOptions): Promise<RunHandle>` | chat:write（full 会话另需 chat:full_access）；恢复可恢复的未结束执行，受原准入限制 |
+| `Host ctx.api.runs.listEvents` | `(runId: string, input: RunEventQuery, options?: RequestOptions): Promise<RunEventPage>` | 基础只读；读取已持久化 JSON 事件页 |
+| `Host ctx.api.runs.watch` | `(runId: string, input: RunWatchInput, options?: RequestOptions): AsyncIterable<RunEvent>` | 基础只读；从 seq 水位读取并监听到本次终态 |
+| `Host ctx.api.approvals.resolve` | `(approvalId: string, input: ApprovalDecision, options?: RequestOptions): Promise<Approval>` | chat:approve；提交真实用户决定 |
+| `Host ctx.api.questions.answer` | `(input: AnswerQuestionInput, options?: RequestOptions): Promise<RunQuestion>` | chat:write；runId、questionId、答案或显式 skip |
+| `Host ctx.api.plans.list` | `(sessionId: string, options?: RequestOptions): Promise<ListResult<SessionPlanSummary>>` | 基础只读；会话计划目录 |
+| `Host ctx.api.plans.get` | `(sessionId: string, planId: string, options?: RequestOptions): Promise<SessionPlanDocument>` | 基础只读；Markdown 正文及修订 |
+| `Host ctx.api.plans.download` | `(sessionId: string, planId: string, options?: RequestOptions): Promise<BinaryContent>` | 基础只读；导出原 Markdown |
+| `Host ctx.api.attachments.getLimits` | `(options?: RequestOptions): Promise<ImageLimits>` | 基础只读；张数、字节、像素、格式 |
+| `Host ctx.api.attachments.upload` | `(sessionId: string, input: ImageUploadInput, options?: RequestOptions): Promise<ImageAttachment>` | chat:write；二进制独立传输预算 |
+| `Host ctx.api.attachments.get` | `(sessionId: string, attachmentId: string, options?: RequestOptions): Promise<BinaryContent>` | 基础只读；按 Session 鉴权读取 |
+| `Host ctx.api.projects.list` | `(query: ProjectQuery, options?: RequestOptions): Promise<ListResult<Project>>` | 基础只读；按 Agent 范围查询 |
+| `Host ctx.api.projects.get` | `(projectId: string, options?: RequestOptions): Promise<Project>` | 基础只读 |
+| `Host ctx.api.projects.create` | `(input: CreateProjectInput, options?: RequestOptions): Promise<Project>` | project:write；登记目录与资料 |
+| `Host ctx.api.projects.update` | `(projectId: string, input: UpdateProjectInput, options?: RequestOptions): Promise<Project>` | project:write；只合并提交字段 |
+| `Host ctx.api.projects.delete` | `(projectId: string, options?: RequestOptions): Promise<void>` | project:write；归属会话受统一占用与删除规则约束 |
+| `Host ctx.api.worktrees.list` | `(projectId: string, options?: RequestOptions): Promise<ProjectWorktrees>` | 基础只读；包含支持状态、建议路径和工作树状态 |
+| `Host ctx.api.worktrees.create` | `(projectId: string, input: CreateProjectWorktreeInput, options?: RequestOptions): Promise<GitWorktree>` | project:write；新分支和目标目录校验 |
+| `Host ctx.api.worktrees.previewDeletion` | `(projectId: string, input: WorktreeTarget, options?: RequestOptions): Promise<WorktreeRemovalPreview>` | project:write；input.path 指向目标工作树 |
+| `Host ctx.api.worktrees.delete` | `(projectId: string, input: RemoveProjectWorktreeInput, options?: RequestOptions): Promise<void>` | project:write；确认预览修订后无 force 删除 |
+| `Host ctx.api.workspace.getGitStatus` | `(input: WorkspaceTarget, options?: RequestOptions): Promise<GitStatus>` | 基础只读（以 full 模式浏览目录另需 chat:full_access） |
+| `Host ctx.api.workspace.listFileMentions` | `(input: FileMentionQuery, options?: RequestOptions): Promise<FileMentionList>` | 基础只读（以 full 模式浏览目录另需 chat:full_access）；有界路径候选，不读取正文 |
+| `Host ctx.api.workspace.previewFile` | `(input: FilePreviewInput, options?: RequestOptions): Promise<FilePreview>` | 基础只读（以 full 模式浏览目录另需 chat:full_access）；目录和文件授权、大小及类型限制 |
+| `Host ctx.api.workspace.pickDirectory` | `(input: PickDirectoryInput, options?: RequestOptions): Promise<DirectoryPickResult>` | chat:write &#124; project:write &#124; agent:manage；必须有明确用户交互 |
+| `Host ctx.api.skills.list` | `(agentId: string, input: SkillQuery, options?: RequestOptions): Promise<SkillListResponse>` | 基础只读（以 full 模式解析目录另需 chat:full_access）；只读摘要和诊断 |
+| `Host ctx.api.models.providers.list` | `(options?: RequestOptions): Promise<ListResult<ModelProviderView>>` | 基础只读；脱敏摘要 |
+| `Host ctx.api.models.providers.create` | `(input: CreateModelProviderInput, options?: RequestOptions): Promise<ModelProviderView>` | provider:manage |
+| `Host ctx.api.models.providers.update` | `(providerId: string, input: UpdateModelProviderInput, options?: RequestOptions): Promise<ModelProviderView>` | provider:manage；凭据只写，返回掩码/是否配置 |
+| `Host ctx.api.models.providers.delete` | `(providerId: string, options?: RequestOptions): Promise<void>` | provider:manage；受 Agent 引用约束 |
+| `Host ctx.api.models.providers.discover` | `(providerId: string, options?: RequestOptions): Promise<ListResult<DiscoveredModel>>` | provider:manage；连接远端供应商 |
+| `Host ctx.api.models.create` | `(providerId: string, input: CreateModelConfigInput, options?: RequestOptions): Promise<ModelConfigView>` | provider:manage |
+| `Host ctx.api.models.update` | `(providerId: string, modelId: string, input: UpdateModelConfigInput, options?: RequestOptions): Promise<ModelConfigView>` | provider:manage |
+| `Host ctx.api.models.delete` | `(providerId: string, modelId: string, options?: RequestOptions): Promise<void>` | provider:manage |
+| `Host ctx.api.models.getThinkingDefaults` | `(providerId: string, modelId: string, options?: RequestOptions): Promise<ModelThinkingDefaults>` | 基础只读 |
+| `Host ctx.api.mcp.servers.list` | `(options?: RequestOptions): Promise<ListResult<McpServerView>>` | 基础只读；脱敏配置及状态 |
+| `Host ctx.api.mcp.servers.get` | `(serverId: string, options?: RequestOptions): Promise<McpServerDetails>` | 基础只读；配置与缓存工具摘要 |
+| `Host ctx.api.mcp.servers.create` | `(input: CreateMcpServerInput, options?: RequestOptions): Promise<McpServerView>` | mcp:manage |
+| `Host ctx.api.mcp.servers.update` | `(serverId: string, input: UpdateMcpServerInput, options?: RequestOptions): Promise<McpServerView>` | mcp:manage；expectedVersion、凭据只写 |
+| `Host ctx.api.mcp.servers.delete` | `(serverId: string, input: DeleteMcpServerInput, options?: RequestOptions): Promise<void>` | mcp:manage；expectedVersion 及活动引用保护 |
+| `Host ctx.api.mcp.servers.test` | `(serverId: string, options?: RequestOptions): Promise<McpConnectionResult>` | mcp:manage；有界连接测试 |
+| `Host ctx.api.mcp.tools.list` | `(serverId: string, options?: RequestOptions): Promise<McpToolCatalog>` | 基础只读；缓存目录与目录状态 |
+| `Host ctx.api.mcp.tools.refresh` | `(serverId: string, options?: RequestOptions): Promise<McpDiscoveryResult>` | mcp:manage；远端发现、结果及警告 |
+| `Host ctx.api.memory.getInfo` | `(agentId: string, options?: RequestOptions): Promise<MemoryInfo>` | memory:manage；有效能力、路径摘要、预算 |
+| `Host ctx.api.memory.documents.list` | `(agentId: string, options?: RequestOptions): Promise<ListResult<MemoryDocumentSummary>>` | memory:manage |
+| `Host ctx.api.memory.documents.get` | `(agentId: string, path: string, options?: RequestOptions): Promise<MemoryDocument>` | memory:manage；完整正文和 revision |
+| `Host ctx.api.memory.documents.write` | `(agentId: string, input: WriteMemoryDocumentInput, options?: RequestOptions): Promise<MemoryMutationResult>` | memory:manage；expectedRevision、路径及字节限制 |
+| `Host ctx.api.memory.documents.delete` | `(agentId: string, input: DeleteMemoryDocumentInput, options?: RequestOptions): Promise<MemoryMutationResult>` | memory:manage；path 和 expectedRevision |
+| `Host ctx.api.memory.search` | `(agentId: string, input: RecallSearchInput, options?: RequestOptions): Promise<RecallSearchResult>` | memory:manage；记忆与正式历史召回 |
+| `Host ctx.api.memory.getFragment` | `(agentId: string, input: RecallGetInput, options?: RequestOptions): Promise<MemoryFragment &#124; HistoryFragment>` | memory:manage；命名联合类型按来源缩窄 |
+| `Host ctx.api.memory.history.search` | `(agentId: string, input: HistorySearchInput, options?: RequestOptions): Promise<HistorySearchResult>` | memory:manage |
+| `Host ctx.api.memory.history.get` | `(agentId: string, input: HistoryGetInput, options?: RequestOptions): Promise<HistoryFragment>` | memory:manage |
+| `Host ctx.api.memory.explain` | `(agentId: string, input: MemoryExplainInput, options?: RequestOptions): Promise<MemoryExplanation>` | memory:manage |
+| `Host ctx.api.memory.getRecallAudit` | `(agentId: string, runId: string, options?: RequestOptions): Promise<MemoryRecallAudit>` | memory:manage；使用审计 |
+| `Host ctx.api.memory.curations.create` | `(agentId: string, input: CreateCurationInput, options?: RequestOptions): Promise<CurationJobSummary>` | memory:manage；正文 requestId 识别同次维护请求 |
+| `Host ctx.api.memory.curations.list` | `(agentId: string, input: CurationQuery, options?: RequestOptions): Promise<CurationList>` | memory:manage；分页并返回 control |
+| `Host ctx.api.memory.curations.preview` | `(agentId: string, jobId: string, options?: RequestOptions): Promise<CurationPreview>` | memory:manage |
+| `Host ctx.api.memory.curations.apply` | `(agentId: string, jobId: string, input: ApplyCurationInput, options?: RequestOptions): Promise<CurationPreview>` | memory:manage；审核后的候选及修订 |
+| `Host ctx.api.memory.curations.cancel` | `(agentId: string, jobId: string, input: CurationRevision, options?: RequestOptions): Promise<CurationJobSummary>` | memory:manage；expectedRevision |
+| `Host ctx.api.memory.curations.discard` | `(agentId: string, jobId: string, input: CurationRevision, options?: RequestOptions): Promise<CurationJobSummary>` | memory:manage；丢弃未接受内容 |
+| `Host ctx.api.memory.curations.rebaseline` | `(agentId: string, options?: RequestOptions): Promise<CurationControlSummary>` | memory:manage；从当前正式历史重建来源起点 |
+| `Host ctx.api.channels.accounts.list` | `(options?: RequestOptions): Promise<ListResult<ChannelAccountSummary>>` | channel:manage；脱敏连接、认证和错误状态 |
+| `Host ctx.api.channels.wecom.getConfiguration` | `(options?: RequestOptions): Promise<WecomChannelConfiguration>` | channel:manage；普通配置及 settingsRevision |
+| `Host ctx.api.channels.wecom.updateConfiguration` | `(input: UpdateWecomChannelConfigurationInput, options?: RequestOptions): Promise<WecomChannelConfigurationResult>` | channel:manage；expectedRevision、账号、路由及访问策略 |
+| `Host ctx.api.channels.wecom.setCredential` | `(accountId: string, input: UpdateWecomChannelCredentialInput, options?: RequestOptions): Promise<UpdateWecomChannelCredentialResult>` | channel:manage；保存 Secret 或显式 null 删除 |
+| `Host ctx.api.jobs.list` | `(input: JobListInput, options?: RequestOptions): Promise<ListResult<JobSummary>>` | 基础只读；扩展仅能访问 agent.delete 类型 |
+| `Host ctx.api.jobs.get` | `(jobId: string, options?: RequestOptions): Promise<JobSummary>` | 基础只读；同上，父进程核验类型 |
+| `Host ctx.api.jobs.findAgentDeletion` | `(agentId: string, idempotencyKey: string, options?: RequestOptions): Promise<JobSummary &#124; null>` | 基础只读；核对原删除请求 |
+| `Host ctx.api.jobs.retry` | `(jobId: string, options?: RequestOptions): Promise<JobSummary>` | agent:manage；显式重试 agent.delete，等待清理完成 |
+| `Host ctx.api.jobs.cancel` | `(jobId: string, options?: RequestOptions): Promise<JobSummary>` | agent:manage；仅业务能证明安全撤销时允许 |
+| `Host ctx.api.telemetry.listRunTraces` | `(runId: string, input: TracePageQuery, options?: RequestOptions): Promise<TelemetryTracePage>` | 基础只读；指定 Run 的链路引用 |
+| `Host ctx.api.telemetry.getRunTrace` | `(runId: string, traceId: string, input: SpanPageQuery, options?: RequestOptions): Promise<TelemetrySpanPage>` | 基础只读；父进程裁剪其他 Run 的属性与事件 |
+| `Host ctx.api.telemetry.listRunSpanEvents` | `(runId: string, traceId: string, spanId: string, input: TelemetryEventQuery, options?: RequestOptions): Promise<TelemetryEventPage>` | 基础只读；核验 Run/Trace/Span 关联 |
+| `Host ctx.api.gateway.getStatus` | `(options?: RequestOptions): Promise<GatewayStatusSummary>` | 基础只读，读取当前 Gateway 的实例状态摘要。 |
 | `Host ctx.commands.register` | `(localId: string, handler: ExtensionHandler, options?: ExtensionCallableOptions): Disposable` |  |
 | `Host ctx.commands.execute` | `(localId: string, input: JsonValue, options?: RequestOptions): Promise<JsonValue>` |  |
 | `Host ctx.services.get` | `<T = unknown>(serviceId: string): T &#124; undefined` | 读取已声明依赖的服务；可选依赖缺失时返回 undefined。 |
@@ -808,7 +809,7 @@ type ExtensionHostActivationEvent = 'onStartupFinished' | `onCommand:${string}`
 | --- | --- | --- |
 | `manifestVersion` | `1` |  |
 | `api` | `string` |  |
-| `permissions?` | `("agents.read" &#124; "agents.write" &#124; "sessions.read" &#124; "sessions.write" &#124; "runs.read" &#124; "runs.write" &#124; "approvals.resolve" &#124; "questions.answer" &#124; "projects.read" &#124; "projects.write" &#124; "workspace.read" &#124; "workspace.write" &#124; "workspace.select" &#124; "skills.read" &#124; "models.read" &#124; "models.write" &#124; "mcp.read" &#124; "mcp.write" &#124; "memory.read" &#124; "memory.write" &#124; "channels.read" &#124; "channels.write" &#124; "channels.credentials.write" &#124; "attachments.read" &#124; "attachments.write" &#124; "telemetry.read")[] &#124; undefined` |  |
+| `permissions?` | `("chat:write" &#124; "chat:approve" &#124; "chat:full_access" &#124; "project:write" &#124; "agent:manage" &#124; "provider:manage" &#124; "mcp:manage" &#124; "channel:manage" &#124; "memory:manage")[] &#124; undefined` |  |
 | `activationEvents?` | `ExtensionActivationEvents &#124; undefined` |  |
 | `services?` | `ExtensionServicesDeclaration &#124; undefined` |  |
 | `contributes?` | `{ commands?: ExtensionCommandDeclaration[]; configuration?: ExtensionConfigurationDeclaration; } &#124; undefined` |  |
@@ -851,7 +852,7 @@ type ExtensionPackageExport = string | null | { [condition: string]: ExtensionPa
 [声明来源](../../../packages/protocol/src/extension/common.ts)。
 
 ```ts
-type ExtensionPermission = typeof EXTENSION_PERMISSIONS[number]
+type ExtensionPermission = (typeof EXTENSION_PERMISSIONS)[number]
 ```
 
 ### ExtensionServiceProvision
@@ -988,6 +989,16 @@ type ExtensionViewRegistration = {
 | `filePath` | `string` |  |
 | `sessionId?` | `string &#124; undefined` |  |
 | `permissionMode?` | `AccessMode &#124; null &#124; undefined` |  |
+
+### GatewayStatusSummary
+
+[声明来源](../../../packages/protocol/src/extension/business.ts)。Host 扩展可读取的当前 Gateway 实例状态摘要。
+
+| 字段 / 方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `instanceId` | `string` | 数据目录的持久实例 ID，重启后保持不变。 |
+| `version` | `string` | 当前运行的 Gateway 版本。 |
+| `state` | `GatewayState` | Gateway 进程的生命周期状态。 |
 
 ### GitStatus
 

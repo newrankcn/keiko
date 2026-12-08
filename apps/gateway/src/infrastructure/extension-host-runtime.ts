@@ -1,6 +1,9 @@
-import { EXTENSION_OPERATIONS, KeikoError, isKeikoError, type ExtensionOperationRequest } from '@keiko/protocol/extension/host'
+import { EXTENSION_ENFORCE_PERMISSIONS, EXTENSION_OPERATIONS, KeikoError, isKeikoError, hasExtensionOperationPermission,
+  type ExtensionOperationPermission, type ExtensionOperationRequest } from '@keiko/protocol/extension/host'
 import { getGatewayHttpError } from '@keiko/protocol/gateway'
 import type { SystemTelemetry } from './telemetry/service.js'
+import type { ExtensionOperationExecutionContext } from './extension-application.js'
+import { principalHasPermission, type AuthPrincipal } from './rbac/auth-service.js'
 import fs from 'node:fs'
 import crypto from 'node:crypto'
 import { performance } from 'node:perf_hooks'
@@ -32,14 +35,17 @@ export class ExtensionHostRuntime implements ExtensionToolPort {
   readonly initializationFailures = new Set<string>()
   private draining = false
   private closing = false
-  private operations?: (input: ExtensionOperationRequest, signal: AbortSignal) => Promise<JsonValue>
+  private operations?: (input: ExtensionOperationRequest, signal: AbortSignal, execution?: ExtensionOperationExecutionContext) => Promise<JsonValue>
+  private readonly activeCommands = new Map<string, { extensionId: string; activationId: string; principal?: AuthPrincipal }>()
+  private readonly bypassedPermissionWarnings = new Set<string>()
   private readonly gatewayWork = new Set<Promise<void>>()
   private readonly configurationWork = new Set<Promise<JsonValue>>()
   private readonly loading = new Set<Promise<void>>()
   private dependencies?: ReadonlyMap<string, readonly string[]>
   private accepting = false
   startupComplete = false
-  constructor(runtimeDirectory: string, private readonly logger: ExtensionLogger, onFault: (ids: string[], code: string) => void, telemetry?: SystemTelemetry) {
+  constructor(runtimeDirectory: string, private readonly logger: ExtensionLogger, onFault: (ids: string[], code: string) => void, telemetry?: SystemTelemetry,
+    private readonly enforcePermissions = EXTENSION_ENFORCE_PERMISSIONS) {
     this.process = new ExtensionHostProcess(runtimeDirectory, logger, (code) => {
       const ids = [...this.entries.values()].filter((entry) => entry.candidate.entryPath).map((entry) => entry.extensionId)
       for (const id of ids) { const entry = this.entries.get(id)!; if (entry.status === 'activating' && this.attempted.has(id)) this.initializationFailures.add(id); entry.status = 'failed'; entry.reason = code }
@@ -48,10 +54,11 @@ export class ExtensionHostRuntime implements ExtensionToolPort {
     (scope, method, input, signal, requestId, responseFinished) => this.requestGateway(scope, method, input, signal, requestId, responseFinished), telemetry)
   }
   /** 只绑定类型化操作；不再装配六类 URL 白名单或向扩展交付 Token。 */
-  bindOperations(request: (input: ExtensionOperationRequest, signal: AbortSignal) => Promise<JsonValue>): void { this.operations = request }
+  bindOperations(request: (input: ExtensionOperationRequest, signal: AbortSignal, execution?: ExtensionOperationExecutionContext) => Promise<JsonValue>): void { this.operations = request }
   /**
    * 反向调用持有引用直到业务与响应发送均退出；宿主退出本身不释放仍执行的父进程工作。
-   * 能力的实际授权以本次活动候选的 Manifest 为准，不信任子进程自行选择的方法名。
+   * 当调用由 Client 命令桥发起时，按父进程持有的在途主体严格核验用户 RBAC 权限；
+   * 扩展侧权限在过渡期默认放行并输出告警，启用严格校验后与清单及获批记录共同拦截。
    */
   private requestGateway(scope: ExtensionActivationIdentity, method: GatewayRequestMethod, input: ExtensionOperationRequest, signal: AbortSignal, requestId: string, responseFinished: Promise<void>): Promise<JsonValue> {
     const entry = this.entries.get(scope.extensionId)
@@ -63,16 +70,50 @@ export class ExtensionHostRuntime implements ExtensionToolPort {
     const initializingRead = definition.effect === 'read' && this.attempted.has(scope.extensionId) &&
       activation?.cutoff !== undefined && Date.now() < activation.cutoff && !activation.controller.signal.aborted
     this.ready(scope.extensionId, initializingRead)
-    if (!(entry.candidate.package.keiko.permissions ?? []).includes(definition.permission) || !entry.candidate.approvedPermissions.includes(definition.permission)) {
-      throw new KeikoError({ code: 'PERMISSION_DENIED', message: '未授权此操作', outcome: 'not-dispatched' })
+    let principal: AuthPrincipal | undefined
+    if (input.originCallId !== undefined) {
+      if (typeof input.originCallId !== 'string') {
+        throw new KeikoError({ code: 'PERMISSION_DENIED', message: '命令调用上下文无效或已结束', outcome: 'not-dispatched' })
+      }
+      const record = this.activeCommands.get(input.originCallId)
+      if (!record || record.extensionId !== scope.extensionId || record.activationId !== scope.activationId) {
+        throw new KeikoError({ code: 'PERMISSION_DENIED', message: '命令调用上下文无效、已结束或归属不匹配', outcome: 'not-dispatched' })
+      }
+      principal = record.principal
     }
+    if (principal && definition.permission !== null && !principalHasPermission(principal, definition.permission)) {
+      throw new KeikoError({ code: 'PERMISSION_DENIED', message: '当前账号缺少执行此操作的权限', outcome: 'not-dispatched' })
+    }
+    const assertExtensionPermission = (required: ExtensionOperationPermission): void => {
+      if (required === null) return
+      if (hasExtensionOperationPermission(entry.candidate.package.keiko.permissions, entry.candidate.approvedPermissions, required)) return
+      if (this.enforcePermissions) {
+        throw new KeikoError({ code: 'PERMISSION_DENIED', message: '未授权此操作', outcome: 'not-dispatched' })
+      }
+      const label = typeof required === 'string' ? required : required.join(' | ')
+      const warningKey = `${scope.extensionId}:${scope.activationId}:${input.operation}:${label}`
+      if (!this.bypassedPermissionWarnings.has(warningKey)) {
+        this.bypassedPermissionWarnings.add(warningKey)
+        this.logger.warn('extension.permission.bypassed', {
+          extensionId: scope.extensionId,
+          operation: input.operation,
+          requiredPermission: label,
+        })
+      }
+    }
+    assertExtensionPermission(definition.permission)
     if (signal.aborted) throw error('EXTENSION_CALL_TIMEOUT')
+    const { originCallId: _originCallId, ...cleanInput } = input
+    const execution: ExtensionOperationExecutionContext = {
+      ...(principal ? { principal } : {}),
+      assertExtensionPermission: (permission) => assertExtensionPermission(permission),
+    }
     entry.calls.add(requestId); entry.references++
     const work = (async () => {
       // 受管业务写入分发前记录意图，由本次调用核实结果后确认。
       if (definition.effect === 'write') entry.candidate.clientWrite?.(requestId, false)
       try {
-        const output = await this.operations!(input, signal)
+        const output = await this.operations!(cleanInput, signal, execution)
         if (definition.effect === 'write') entry.candidate.clientWrite?.(requestId, true)
         return output
       } catch (cause) {
@@ -379,12 +420,15 @@ export class ExtensionHostRuntime implements ExtensionToolPort {
     await this.process.stop()
     await Promise.allSettled(pending)
     this.attempted.clear()
+    this.activeCommands.clear()
+    this.bypassedPermissionWarnings.clear()
   }
   remove(id: string): void { if (this.hasReferences(id) || this.attempted.has(id)) throw error('EXTENSION_IN_USE'); this.entries.delete(id) }
   block(id: string, reason: string): void { const entry = this.entries.get(id); if (entry) { entry.status = 'blocked'; entry.reason = reason } }
   invalidateArtifact(id: string): void { const entry = this.entries.get(id); if (entry) { entry.status = 'failed'; entry.reason = 'EXTENSION_INTEGRITY_MISMATCH' } }
-  /** 固定同代候选和请求预算，目录确认后分发原 callId。 */
-  async call(id: string, local: string, request: ExtensionClientCallRequest, clientId: string, signal: AbortSignal, receivedAt = performance.now()): Promise<JsonValue> {
+  /** 固定同代候选和请求预算，目录确认后分发原 callId；调用者主体留在父进程核验。 */
+  async call(id: string, local: string, request: ExtensionClientCallRequest, clientId: string, signal: AbortSignal,
+    receivedAt = performance.now(), principal?: AuthPrincipal): Promise<JsonValue> {
     const remaining = receivedAt + EXTENSION_HOST_LIMITS.callMs - performance.now()
     const deadline = Date.now() + remaining
     const combined = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, Math.ceil(remaining)))])
@@ -405,7 +449,7 @@ export class ExtensionHostRuntime implements ExtensionToolPort {
       this.assertCurrent(entry)
       this.ready(id)
       if (combined.aborted || Date.now() >= deadline) throw error('EXTENSION_CALL_TIMEOUT')
-      return await waitFor(this.invoke(entry, local, request.input, request.callId, { clientId }, combined, deadline,
+      return await waitFor(this.invoke(entry, local, request.input, request.callId, { clientId, principal }, combined, deadline,
         () => { dispatched = true }), combined)
     } catch (cause) {
       if (isKeikoError(cause)) {
@@ -419,14 +463,15 @@ export class ExtensionHostRuntime implements ExtensionToolPort {
     }
   }
   private async invoke(entry: Entry, local: string, input: JsonValue, callId: string,
-    owner: { clientId: string }, signal: AbortSignal, deadline: number, onDispatch: () => void): Promise<JsonValue> {
+    owner: { clientId: string; principal?: AuthPrincipal }, signal: AbortSignal, deadline: number, onDispatch: () => void): Promise<JsonValue> {
     assertJsonValue(input, EXTENSION_HOST_LIMITS.gatewayRequestBytes, EXTENSION_HOST_LIMITS.gatewayResponseDepth)
     const declaration = entry.inventory?.commands.find((item) => item.id === local)
     if (!declaration) throw error('EXTENSION_METHOD_NOT_FOUND')
     if (entry.calls.has(callId)) throw error('EXTENSION_CALL_CONFLICT')
     entry.calls.add(callId); entry.references++
+    this.activeCommands.set(callId, { extensionId: entry.extensionId, activationId: entry.activationId, principal: owner.principal })
     try {
-      const output = await this.process.request('invoke', { kind: 'commands', localId: local, input, callId, ...owner }, this.identity(entry), () => {
+      const output = await this.process.request('invoke', { kind: 'commands', localId: local, input, callId, clientId: owner.clientId }, this.identity(entry), () => {
         this.assertAdmission(entry)
         this.ready(entry.extensionId)
         if (signal.aborted || Date.now() >= deadline) throw error('EXTENSION_CALL_TIMEOUT')
@@ -439,7 +484,7 @@ export class ExtensionHostRuntime implements ExtensionToolPort {
       }
       if (!['active', 'draining'].includes(entry.status)) throw new KeikoError({ code: 'EXTENSION_ACTIVATION_STALE', message: '扩展激活身份已失效', outcome: 'known' })
       return output
-    } finally { entry.calls.delete(callId); entry.references-- }
+    } finally { this.activeCommands.delete(callId); entry.calls.delete(callId); entry.references-- }
   }
   beginClose(): void { this.closing = true; this.draining = true }
   async close(): Promise<void> { this.beginClose(); await this.stopHost(); await Promise.allSettled([...this.gatewayWork, ...this.configurationWork]) }

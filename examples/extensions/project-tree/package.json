@@ -23,9 +23,7 @@
     "manifestVersion": 1,
     "api": "^1.0.0-alpha.1",
     "activationEvents": { "host": [] },
-    "permissions": [
-      "projects.read"
-    ],
+    "permissions": [],
     "contributes": {
       "tools": [{
         "id": "count_projects",

@@ -15,7 +15,7 @@
 | POST /v1/extension-host/restart | 需携带 `If-Match: "<settingsRevision>"`，请求体 `{ expectedTargetFingerprint }`，HTTP 202，返回 `{ operation }`。按最新已保存配置重建共享宿主 |
 | GET /v1/extension-host/operations/:operationId | 本次 Gateway 当前记录的宿主操作，过期 ID 返回 404 |
 | GET /v1/extensions/client-catalog | `{ keikoVersion, viewProtocolVersion, settingsRevision, extensions }` |
-| POST /v1/extensions/:id/commands/:local | 调用 Host 命令，静态声明可按需激活 |
+| POST /v1/extensions/:id/commands/:local | 调用 Host 命令（`authenticatedOnly`，按实际执行的 `ctx.api` 动态核验调用者 RBAC 权限）；静态声明可按需激活 |
 | GET/HEAD /v1/extension-assets/:id/:digest/:activationId/* | 静态资源白名单，允许公开读取 |
 
 ### 安装与分域设置

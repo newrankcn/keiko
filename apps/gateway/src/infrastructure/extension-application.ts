@@ -1,12 +1,14 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import crypto from 'node:crypto'
 import { normalizeAgentId, parseSessionKey, parseSessionInputPayload, parseQuestionResolution,
   parseImageAttachmentIds, parseContentReferences, isRunTerminalStatus, projectConversationRun, assertRunExecutionSessionBinding,
-  CHAT_IMAGE_LIMITS, type Session, type AgentConfig } from '@keiko/protocol'
+  resolveSessionPermissionMode, CHAT_IMAGE_LIMITS, type Session, type AgentConfig } from '@keiko/protocol'
 import { EXTENSION_OPERATIONS, KeikoError, isKeikoError, validateExtensionOperation, readExtensionResult, type ExtensionBusinessApi, type ExtensionOperationRequest,
-  type JsonValue, type ListResult } from '@keiko/protocol/extension/host'
+  type ExtensionPermission, type JsonValue, type ListResult } from '@keiko/protocol/extension/host'
 import { assertJsonValue } from '@keiko/protocol/extension/host'
 import type { ServerDependencies } from '../transport/http/server.js'
 import { resolveDirectoryAccessMode } from '../transport/http/directory-access.js'
+import { principalHasPermission, type AuthPrincipal } from './rbac/auth-service.js'
 import { parseCreateProjectInput, parseProjectUpdate } from './project-input.js'
 import { updateSessionSettings } from './session-update.js'
 import { createLocalSession } from './session-creation.js'
@@ -18,13 +20,26 @@ import { listFileMentions } from './file-mentions.js'
 import { readFilePreview } from './file-preview.js'
 import { pickDirectoryNative } from './native-directory-picker.js'
 
+/** 单次扩展业务操作的调用上下文；用于按触发用户 RBAC 与扩展白名单校验附加高危权限（如 chat:full_access）。 */
+export interface ExtensionOperationExecutionContext {
+  /** 由 Client 命令桥触发时的当前登录主体；后台自主触发时为 undefined。 */
+  principal?: AuthPrincipal
+  /** 核验扩展侧附加权限（如 chat:full_access）；严格模式下拒绝，过渡期告警放行。 */
+  assertExtensionPermission?: (permission: ExtensionPermission) => void
+}
+
 /** 类型化业务直接复用应用服务和事务，不经 HTTP 注入或六类路由白名单。 */
 export class ExtensionApplication {
   private readonly api: ExtensionBusinessApi
+  private readonly executionContext = new AsyncLocalStorage<ExtensionOperationExecutionContext>()
   constructor(private readonly deps: ServerDependencies) { this.api = this.createApi() }
 
-  /** 权限在父进程入口核验；此处核对操作、参数预算、就绪和 Agent 删除引用。 */
-  async invoke(input: ExtensionOperationRequest, signal: AbortSignal): Promise<JsonValue> {
+  /** 权限在父进程入口核验；此处核对操作、参数预算、就绪、附加高危权限和 Agent 删除引用。 */
+  async invoke(input: ExtensionOperationRequest, signal: AbortSignal, execution?: ExtensionOperationExecutionContext): Promise<JsonValue> {
+    return this.executionContext.run(execution ?? {}, () => this.invokeInternal(input, signal))
+  }
+
+  private async invokeInternal(input: ExtensionOperationRequest, signal: AbortSignal): Promise<JsonValue> {
     const definition = EXTENSION_OPERATIONS[input?.operation]
     assertJsonValue(input, definition?.binary === 'input' ? 16 * 1024 * 1024 : 256 * 1024, 128)
     if (!definition || !Array.isArray(input.args) || input.args.length !== definition.arguments ||
@@ -123,9 +138,72 @@ export class ExtensionApplication {
     const curations = () => required(d.curations)
     const jobs = () => required(d.jobs)
     const job = (id: string) => { const value = jobs().require(id); if (value.type !== 'agent.delete') throw error('JOB_NOT_FOUND'); return value }
+    const resolveAgent = (id: string): AgentConfig | undefined => {
+      try {
+        const normalized = normalizeAgentId(id)
+        return d.agents?.get(normalized) ?? (d.agentConfig.id === normalized ? d.agentConfig : undefined)
+      } catch { return undefined }
+    }
+    const assertFullAccess = (message: string): void => {
+      const ctx = this.executionContext.getStore()
+      if (ctx?.principal && !principalHasPermission(ctx.principal, 'chat:full_access')) {
+        throw new KeikoError({ code: 'PERMISSION_DENIED', message, outcome: 'not-dispatched' })
+      }
+      ctx?.assertExtensionPermission?.('chat:full_access')
+    }
+    const assertSessionFullAccess = (s: Session): void => {
+      const targetAgent = resolveAgent(s.agentId)
+      if (targetAgent && resolveSessionPermissionMode(s, targetAgent) === 'full') {
+        assertFullAccess('当前会话处于免审批 Full 模式，缺少 chat:full_access 权限')
+      }
+    }
+    const assertRunFullAccess = async (runId: string): Promise<void> => {
+      const existingRun = await store.getRun(runId)
+      if (!existingRun) return
+      const existingSession = await store.getSession(existingRun.sessionId)
+      if (existingSession) assertSessionFullAccess(existingSession)
+    }
+    const assertCreateSessionFullAccess = (input: import('@keiko/protocol/extension').CreateSessionInput): void => {
+      if (input.permissionMode === 'full') {
+        assertFullAccess('当前缺少切换免审批 Full 模式的权限（chat:full_access）')
+        return
+      }
+      if (input.permissionMode !== undefined && input.permissionMode !== null) return
+      let targetAgentId = d.agentConfig.id
+      if (typeof input.agentId === 'string' && input.agentId.trim()) {
+        try { targetAgentId = normalizeAgentId(input.agentId.trim()) } catch { return }
+      } else if (typeof input.sessionKey === 'string' && input.sessionKey.trim()) {
+        try { targetAgentId = parseSessionKey(input.sessionKey).agentId } catch { return }
+      }
+      const targetAgent = resolveAgent(targetAgentId)
+      if (targetAgent && resolveSessionPermissionMode({ permissionMode: null }, targetAgent) === 'full') {
+        assertFullAccess('目标智能体默认为免审批 Full 模式，缺少 chat:full_access 权限，请显式指定 permissionMode=auto')
+      }
+    }
+    const assertUpdateSessionFullAccess = async (sessionId: string, input: import('@keiko/protocol').UpdateSessionInput): Promise<void> => {
+      if (!Object.hasOwn(input, 'permissionMode')) return
+      if (input.permissionMode === 'full') {
+        assertFullAccess('当前缺少切换免审批 Full 模式的权限（chat:full_access）')
+        return
+      }
+      if (input.permissionMode !== null) return
+      const existing = await store.getSession(sessionId)
+      if (!existing) return
+      const targetAgent = resolveAgent(existing.agentId)
+      if (targetAgent && resolveSessionPermissionMode({ permissionMode: null }, targetAgent) === 'full') {
+        assertFullAccess('当前智能体默认为免审批 Full 模式，缺少 chat:full_access 权限，无法恢复跟随智能体权限')
+      }
+    }
+    const directoryAccessOptions = (permissionMode: import('@keiko/protocol').AccessMode | null | undefined) => {
+      const ctx = this.executionContext.getStore()
+      if (permissionMode === 'full' && (!ctx?.principal || principalHasPermission(ctx.principal, 'chat:full_access'))) {
+        ctx?.assertExtensionPermission?.('chat:full_access')
+      }
+      return ctx?.principal ? { principal: ctx.principal, enforcePrincipal: true } : undefined
+    }
     const access = (id: string) => ({ agentId: agent(id).id, runtimeKey: null, workingDirectory: null })
     const workspace = async (id: string, location: string, input: { sessionId?: string; permissionMode?: import('@keiko/protocol').AccessMode | null }) => {
-      const a = agent(id), mode = await resolveDirectoryAccessMode(a, store, input)
+      const a = agent(id), mode = await resolveDirectoryAccessMode(a, store, input, directoryAccessOptions(input.permissionMode))
       const directory = d.workspaceService.resolveWorkingDirectory(location, mode)
       return { directory, excluded: mode === 'full' ? [] : d.workspaceService.getResourceAccessScope(directory).excludedRoots }
     }
@@ -152,8 +230,14 @@ export class ExtensionApplication {
           (query.all || s.isCurrent) && (!query.agentId || s.agentId === normalizeAgentId(query.agentId))), query.cursor, query.limit),
         get: async (id) => route(await session(id)),
         findByKey: async (key) => route(required(await store.getSessionByKey(key), 'SESSION_NOT_FOUND')),
-        create: async (input, options) => (await createLocalSession(d, input, options)).session,
-        update: async (id, input) => required(await updateSessionSettings(store, id, input), 'SESSION_NOT_FOUND'),
+        create: async (input, options) => {
+          assertCreateSessionFullAccess(input)
+          return (await createLocalSession(d, input, options)).session
+        },
+        update: async (id, input) => {
+          await assertUpdateSessionFullAccess(id, input)
+          return required(await updateSessionSettings(store, id, input), 'SESSION_NOT_FOUND')
+        },
         delete: async (id) => { if (!await store.deleteSession(id)) throw error('SESSION_NOT_FOUND') },
         getConversation: async (id, input) => {
           const snapshot = required(await store.getConversationSnapshot(id, input.before, input.limit ?? 20), 'SESSION_NOT_FOUND')
@@ -178,17 +262,38 @@ export class ExtensionApplication {
         },
         inputs: {
           get: (id) => inputs().snapshot(id),
-          enqueue: async (id, input, options) => ({ inputRef: await inputs().submit(id, parseSessionInputPayload(input), options.idempotencyKey), queue: await inputs().snapshot(id) }),
-          edit: async (id, input) => { const { inputRef, revision, ...payload } = input; await inputs().edit(id, inputRef, revision, parseSessionInputPayload(payload)); return inputs().snapshot(id) },
+          enqueue: async (id, input, options) => {
+            const existing = await store.getSession(id)
+            if (existing) assertSessionFullAccess(existing)
+            return { inputRef: await inputs().submit(id, parseSessionInputPayload(input), options.idempotencyKey), queue: await inputs().snapshot(id) }
+          },
+          edit: async (id, input) => {
+            const existing = await store.getSession(id)
+            if (existing) assertSessionFullAccess(existing)
+            const { inputRef, revision, ...payload } = input
+            await inputs().edit(id, inputRef, revision, parseSessionInputPayload(payload))
+            return inputs().snapshot(id)
+          },
           cancel: async (id, input) => { await inputs().cancel(id, input.inputRef, input.revision); return inputs().snapshot(id) },
-          steer: async (id, input) => { await inputs().steer(id, input.inputRef, input.revision, input.runId); return inputs().snapshot(id) },
-          resume: async (id) => { await inputs().resumeQueue(id); return inputs().snapshot(id) },
+          steer: async (id, input) => {
+            const existing = await store.getSession(id)
+            if (existing) assertSessionFullAccess(existing)
+            await inputs().steer(id, input.inputRef, input.revision, input.runId)
+            return inputs().snapshot(id)
+          },
+          resume: async (id) => {
+            const existing = await store.getSession(id)
+            if (existing) assertSessionFullAccess(existing)
+            await inputs().resumeQueue(id)
+            return inputs().snapshot(id)
+          },
           watch: () => { throw error('FEATURE_UNSUPPORTED') },
         },
       },
       runs: {
         start: async (input, options) => {
           const s = await session(input.sessionId), parts = parseSessionKey(s.sessionKey)
+          assertSessionFullAccess(s)
           await store.assertSessionUsable(s.id)
           if (parts.kind !== 'local') throw error('SESSION_CHANNEL_MISMATCH')
           const payload = parseSessionInputPayload({ input: input.input, ...(input.attachmentIds ? { attachmentIds: input.attachmentIds } : {}), ...(input.references ? { references: input.references } : {}) })
@@ -197,11 +302,21 @@ export class ExtensionApplication {
         },
         get: async (id) => { const r = await run(id); return { run: r, pendingApproval: r.status === 'waiting_approval' ? await store.getPendingApprovalByRun(id) : null,
           pendingQuestion: r.status === 'waiting_input' ? await store.getPendingQuestionByRun(id) : null } },
-        edit: (id, input, options) => d.runtime.reopen(id, { kind: 'edit', input: input.input, idempotencyKey: options.idempotencyKey,
-          ...(input.attachmentIds !== undefined ? { attachmentIds: parseImageAttachmentIds(input.attachmentIds) } : {}),
-          ...(input.references !== undefined ? { references: parseContentReferences(input.references) } : {}) }),
-        continue: (id, options) => d.runtime.reopen(id, { kind: 'continue', idempotencyKey: options.idempotencyKey }),
-        cancel: (id) => d.runtime.cancel(id), resume: (id) => d.runtime.resume(id),
+        edit: async (id, input, options) => {
+          await assertRunFullAccess(id)
+          return d.runtime.reopen(id, { kind: 'edit', input: input.input, idempotencyKey: options.idempotencyKey,
+            ...(input.attachmentIds !== undefined ? { attachmentIds: parseImageAttachmentIds(input.attachmentIds) } : {}),
+            ...(input.references !== undefined ? { references: parseContentReferences(input.references) } : {}) })
+        },
+        continue: async (id, options) => {
+          await assertRunFullAccess(id)
+          return d.runtime.reopen(id, { kind: 'continue', idempotencyKey: options.idempotencyKey })
+        },
+        cancel: (id) => d.runtime.cancel(id),
+        resume: async (id) => {
+          await assertRunFullAccess(id)
+          return d.runtime.resume(id)
+        },
         listEvents: async (id, input) => {
           const r = required(await store.getRunState(id), 'RUN_NOT_FOUND'), after = input.after ?? 0
           if (!Number.isSafeInteger(after) || after < 0 || after > await store.getLastEventSeq(id)) throw error('INVALID_ARGUMENTS')
@@ -259,7 +374,7 @@ export class ExtensionApplication {
         pickDirectory: async (input) => { const result = await pickDirectoryNative(input.prompt); return { path: result.path ?? null, cancelled: result.cancelled ?? !result.path } },
       },
       skills: { list: async (id, input) => {
-        const a = agent(id), mode = await resolveDirectoryAccessMode(a, store, input)
+        const a = agent(id), mode = await resolveDirectoryAccessMode(a, store, input, directoryAccessOptions(input.permissionMode))
         const directorySelection = input.directory === undefined ? 'agent' : 'current', directory = input.directory === undefined ? a.workspace : input.directory
         const workingDirectory = directory ? d.workspaceService.resolveWorkingDirectory(directory, mode) : null
         return d.skillCatalog ? { ...await d.skillCatalog.list({ agentId: a.id, workingDirectory }), directorySelection }
@@ -304,6 +419,12 @@ export class ExtensionApplication {
           if (!owned) throw error('TRACE_NOT_FOUND')
           const page = required(await telemetry.getEvents(traceId, spanId, input.after, input.limit), 'TRACE_NOT_FOUND')
           return { ...page, events: page.events.filter((event) => !event.attributes['keiko.run.id'] || event.attributes['keiko.run.id'] === id) }
+        },
+      },
+      gateway: {
+        getStatus: async () => {
+          const { instanceId, version, state } = required(d.getGatewayStatus)()
+          return { instanceId, version, state }
         },
       },
     }
