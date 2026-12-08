@@ -1019,7 +1019,7 @@ export class KeikoApp {
         memoryFacts: this.store,
       } satisfies import('./transport/http/server.js').ServerDependencies
       const extensionApplication = new ExtensionApplication(serverDependencies)
-      this.extensions.runtime.bindOperations((input, signal) => extensionApplication.invoke(input, signal))
+      this.extensions.runtime.bindOperations((input, signal, execution) => extensionApplication.invoke(input, signal, execution))
       const server = await buildServer(serverDependencies, (created) => { this.serverInstance = created })
       signal.throwIfAborted()
 

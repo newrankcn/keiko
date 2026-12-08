@@ -1,4 +1,4 @@
-import { EXTENSION_PERMISSIONS } from './common.js'
+import { isAcceptedExtensionPermission } from './common.js'
 import { formatExtensionToolName, parseExtensionToolName } from './runtime.js'
 import type { ExtensionToolSelection } from '../domain/agent.js'
 import type { JsonValue, JsonSchema } from './common.js'
@@ -105,7 +105,7 @@ export function validateExtensionRecord(value: unknown): asserts value is Extens
       fields(dependency, ['path', 'name', 'version', 'integrity', 'resolved'], code)
       if (!validPath(dependency.path) || !isExtensionName(dependency.name) || !isExtensionVersion(dependency.version) || !text(dependency.integrity) || !text(dependency.resolved)) fail(code, '依赖记录无效')
     }
-    if (installation.approvedPermissions.some((permission) => !(EXTENSION_PERMISSIONS as readonly unknown[]).includes(permission))) fail(code, '授权记录无效')
+    if (installation.approvedPermissions.some((permission) => !isAcceptedExtensionPermission(permission))) fail(code, '授权记录无效')
     const pkg = item.package as ExtensionPackage
     if (pkg.name !== value.extensionId || pkg.name !== item.packageName || pkg.version !== item.version) fail(code, '扩展安装记录与包身份不一致')
   }
