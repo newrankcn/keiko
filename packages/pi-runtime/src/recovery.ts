@@ -83,7 +83,7 @@ export class PiRecoveryService {
       const currentCallIds = new Set(toolInvocations.map((tool) => tool.toolCallId))
       const currentApprovals = (await this.store.listApprovalsByRun(run.id))
         .filter((approval) => currentCallIds.has(approval.toolCallId))
-      const dangerous = toolInvocations.some((tool) =>
+      const dangerous = toolInvocations.find((tool) =>
         tool.result?.errorCode === 'TOOL_OUTCOME_UNKNOWN' || (tool.name !== CODEMODE_TOOL_NAME && (
           tool.status === 'running' ||
           tool.status === 'unknown'
@@ -93,7 +93,11 @@ export class PiRecoveryService {
         )),
       )
       if (dangerous) {
-        await this.fail(run, 'TOOL_OUTCOME_UNKNOWN')
+        await this.fail(
+          run,
+          'TOOL_OUTCOME_UNKNOWN',
+          `重启恢复时检测到工具 ${dangerous.name} 处于未确认完成状态，已中止自动接续。`,
+        )
         report.failedUnknownRuns.push(run.id)
         continue
       }
@@ -236,10 +240,23 @@ export class PiRecoveryService {
   }
 
   /** 恢复失败只在原子终态提交成功后报告，避免竞争或迟到处理产生重复错误日志。 */
-  private async fail(run: Run, errorReason: string): Promise<void> {
+  private async fail(run: Run, errorReason: string, errorDetails?: string): Promise<void> {
     await this.store.cancelPendingApprovalsAtomic(run.id, new Date().toISOString())
     await this.reconcileDanglingToolInvocations(run, false, errorReason)
-    const transitioned = await this.store.transitionRunStatus({ runId: run.id, fromStatuses: [run.status], toStatus: 'failed', patch: { errorReason }, taskGroupPauseReason: 'restarted', event: { runId: run.id, seq: 0, type: 'run.failed', timestamp: new Date().toISOString(), data: { errorReason } } })
+    const transitioned = await this.store.transitionRunStatus({
+      runId: run.id,
+      fromStatuses: [run.status],
+      toStatus: 'failed',
+      patch: { errorReason },
+      taskGroupPauseReason: 'restarted',
+      event: {
+        runId: run.id,
+        seq: 0,
+        type: 'run.failed',
+        timestamp: new Date().toISOString(),
+        data: { errorReason, ...(errorDetails ? { errorDetails } : {}) },
+      },
+    })
     if (transitioned) {
       reportRunFailure(this.onDiagnostic, {
         type: 'run.failed',
@@ -248,6 +265,7 @@ export class PiRecoveryService {
         agentId: run.agentId,
         modelTurns: run.modelTurns,
         errorReason,
+        ...(errorDetails ? { errorDetails } : {}),
       })
     }
   }

@@ -452,6 +452,14 @@ Web 正文中的本地文件链接在右侧预览，窄屏使用右侧抽屉；�
 | `/v1/file-manager/directories` | `POST` | `file_manager:write` | 在 `root` 下按相对路径新建目录（支持嵌套路径），目标已存在返回 `50414 FILE_ALREADY_EXISTS` |
 | `/v1/file-manager/rename` | `POST` | `file_manager:write` | 重命名/移动文件或目录；`path` 为空字符串 `""` 时支持重命名或移动当前挂载的根目录本身（文件系统根除外，且不能移入自身子目录），不覆盖已有目标，兼容 macOS/Windows 纯大小写重命名 |
 | `/v1/file-manager/entry` | `DELETE` | `file_manager:write` | 删除 `root` 内文件或目录；`path` 为空字符串 `""` 时支持删除当前根目录本身（文件系统根除外）；非空目录未传 `recursive=true` 返回 `50417 DIRECTORY_NOT_EMPTY`；删除已打开单文件时可选携带 `If-Match` |
+| `/v1/file-manager/uploads` | `POST` | `file_manager:write` | 单文件二进制直传；按条件新建或覆盖普通文件，返回 [FileUploadResult](./schemas.md#fileuploadresult) |
+
+上传使用查询参数 `root`、`directory`（可选）与 `path`（见 [FileUploadInput](./schemas.md#fileuploadinput)）。`directory` 是 `root` 下必须已存在的相对目录，省略或传空字符串表示根；`path` 是所选目录下的相对文件路径，只补齐该路径中缺失的子目录。正文以 `application/octet-stream` 传输原始字节，允许空文件，单文件最多 **10 MiB**（10,485,760 字节），不限制实际内容、扩展名或编码。缺少或错误的媒体类型返回 HTTP 415，超限返回 `50418 UPLOAD_TOO_LARGE`。
+
+- `If-None-Match: *`：独占新建，成功返回 HTTP 201。重名返回 `50414 FILE_ALREADY_EXISTS`；仅当目标是可覆盖的普通文件时提供 `data.currentRevision`。
+- `If-Match: "<revision>"`：按上传冲突提供的版本原子替换普通文件，成功返回 HTTP 200；旧版本或目标已消失返回 `50009 RESOURCE_VERSION_CONFLICT`，若仍是可覆盖的文件可返回新版本，客户端须重新确认。上传版本不是文本编辑的 ETag，不可互用。缺少条件头返回 `50010 PRECONDITION_REQUIRED`；不支持 `overwrite` 参数。
+- 单实例最多 3 个在途上传，满额在解析正文前返回 `50419 UPLOAD_BUSY`（HTTP 503），本次未写入。每个请求从准入起最多用 10 分钟接收正文；超时终止接收并返回 HTTP 408（连接仍可返回响应时），不写磁盘。完整接收后才准备目录和暂存文件，提交前取消或失败不会发布半个文件；批次不回滚已提交文件。新建依赖目标卷支持原子无覆盖发布（硬链接），不支持时拒绝新建。
+- 反向代理需允许至少 10 MiB 的请求体，接收超时由两端各自生效；代理拒绝时不一定返回 Gateway JSON 包络。
 
 字段定义见 [schemas.md](./schemas.md#directorylisting)。
 
@@ -551,5 +559,7 @@ operation.progress 记录实际进入阶段与开始时间，不推算下载量�
 | 50415 | 413 | `FILE_TOO_LARGE` | 文件超过 512 KiB 读写限制 |
 | 50416 | 415 | `FILE_NOT_TEXT` | 文件不是可编辑的 UTF-8 文本 |
 | 50417 | 409 | `DIRECTORY_NOT_EMPTY` | 目录非空，请确认后递归删除 |
+| 50418 | 413 | `UPLOAD_TOO_LARGE` | 上传文件超过 10 MiB 大小限制 |
+| 50419 | 503 | `UPLOAD_BUSY` | 文件上传繁忙，本次未写入 |
 | 50009 | 409 | `RESOURCE_VERSION_CONFLICT` | 单文件修订冲突，请刷新后合并 |
 | 50010 | 428 | `PRECONDITION_REQUIRED` | 缺少 If-Match 或 If-None-Match 版本前置条件 |

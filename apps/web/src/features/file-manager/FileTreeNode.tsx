@@ -14,6 +14,7 @@ import {
   Loader2,
   Pencil,
   Trash2,
+  Upload,
 } from 'lucide-react'
 import { Button } from '../../ui/button.js'
 import {
@@ -24,6 +25,7 @@ import {
   DropdownMenuTrigger,
 } from '../../ui/dropdown-menu.js'
 import type { FileRootDescriptor } from './adapter.js'
+import type { FileUploadSelectionKind } from './file-upload.js'
 
 /** 单个目录节点的缓存状态。 */
 export interface DirectoryCacheNode {
@@ -55,6 +57,8 @@ export interface FileTreeNodeProps {
   onSetAsRoot?: (root: FileRootDescriptor, entry: FileEntry) => void
   onCreateFile: (root: FileRootDescriptor, parentRelativePath: string) => void
   onCreateDirectory: (root: FileRootDescriptor, parentRelativePath: string) => void
+  /** 只在可上传的文件源上提供，目录节点传入自己的位置。 */
+  onUpload?: (root: FileRootDescriptor, directory: FileEntry, kind: FileUploadSelectionKind) => void
   onRename: (root: FileRootDescriptor, entry: FileEntry) => void
   onDelete: (root: FileRootDescriptor, entry: FileEntry) => void
 }
@@ -75,6 +79,7 @@ export function FileTreeNode({
   onSetAsRoot,
   onCreateFile,
   onCreateDirectory,
+  onUpload,
   onRename,
   onDelete,
 }: FileTreeNodeProps) {
@@ -87,7 +92,7 @@ export function FileTreeNode({
   const paddingLeft = depth * 14 + 8
 
   const hasNavigationActions = isDirectory && Boolean(onSetAsRoot)
-  const hasCreateActions = isDirectory && (capabilities.canCreateFile || capabilities.canCreateDirectory)
+  const hasCreateActions = isDirectory && (capabilities.canCreateFile || capabilities.canCreateDirectory || Boolean(onUpload))
   const hasModifyActions = capabilities.canRename || capabilities.canDelete
   const hasMenuActions = !isSymlink && (hasNavigationActions || hasCreateActions || hasModifyActions)
 
@@ -184,6 +189,18 @@ export function FileTreeNode({
                       <span>新建文件夹</span>
                     </DropdownMenuItem>
                   )}
+                  {onUpload && (
+                    <>
+                      <DropdownMenuItem onSelect={() => onUpload(root, entry, 'files')}>
+                        <Upload className="h-3.5 w-3.5 text-muted-foreground" />
+                        <span>上传文件</span>
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => onUpload(root, entry, 'folder')}>
+                        <Upload className="h-3.5 w-3.5 text-muted-foreground" />
+                        <span>上传文件夹</span>
+                      </DropdownMenuItem>
+                    </>
+                  )}
                   {hasModifyActions && <DropdownMenuSeparator />}
                 </>
               )}
@@ -253,6 +270,7 @@ export function FileTreeNode({
                     onSetAsRoot={onSetAsRoot}
                     onCreateFile={onCreateFile}
                     onCreateDirectory={onCreateDirectory}
+                    onUpload={onUpload}
                     onRename={onRename}
                     onDelete={onDelete}
                   />

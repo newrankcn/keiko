@@ -99,7 +99,12 @@ import { formatErrorDetails, reportRunFailure } from './diagnostics.js'
 import { assertContextDocuments } from './context-documents.js'
 import { ModelRequestMonitor } from './model-request-monitor.js'
 import { RetryableModelResponseStream } from './model-response-stream.js'
-import { resolveToolTimeoutMs } from './tool-timeout.js'
+import {
+  formatShellTimeoutOutput,
+  isShellTool,
+  resolveToolTimeoutMs,
+  SHELL_TIMEOUT_TERMINATION_GRACE_MS,
+} from './tool-timeout.js'
 import { resolveRunAccessPolicy, SessionAccessPolicies, type SessionAccessState } from './access-policy.js'
 import {
   CODEMODE_SYSTEM_RULES, CODEMODE_TOOL_NAME, CODEMODE_TOOL_VERSION,
@@ -587,7 +592,11 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       this.isSideEffectingInvocation(invocation),
     )
     if (unknownEffect) {
-      await this.fail(runId, 'TOOL_OUTCOME_UNKNOWN')
+      await this.fail(
+        runId,
+        'TOOL_OUTCOME_UNKNOWN',
+        formatUnknownOutcomeDetails(unknownEffect.name, unknownEffect.result?.output),
+      )
       return toHandle(await this.requireRun(runId))
     }
     if (!await this.matchesPersistedRunSource(run)) {
@@ -1805,11 +1814,15 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   private async reconcileCodemodeResults(manager: SessionManager, run: Run): Promise<void> {
     if (!this.configFor(run).codemode) return
     const invocations = await this.currentToolInvocations(run.id)
-    if (invocations.some((item) => item.parentToolCallId && (
+    const unknownNested = invocations.find((item) => item.parentToolCallId && (
       item.result?.errorCode === 'TOOL_OUTCOME_UNKNOWN' ||
       ((item.status === 'running' || item.status === 'unknown') && this.isSideEffectingInvocation(item))
-    ))) {
-      throw Object.assign(new Error('Nested tool outcome is unknown'), { code: 'TOOL_OUTCOME_UNKNOWN' })
+    ))
+    if (unknownNested) {
+      throw Object.assign(
+        new Error(formatUnknownOutcomeDetails(unknownNested.name, unknownNested.result?.output)),
+        { code: 'TOOL_OUTCOME_UNKNOWN' },
+      )
     }
     const branch = manager.getBranch()
     const marker = branch.findLastIndex((entry) => getRunMarkerId(entry) === run.id)
@@ -2197,9 +2210,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         ) &&
         this.isSideEffectingInvocation(invocation)
       ) {
-        throw Object.assign(new Error('Side-effecting tool outcome is unknown'), {
-          code: 'TOOL_OUTCOME_UNKNOWN',
-        })
+        throw Object.assign(
+          new Error(formatUnknownOutcomeDetails(call.name, invocation.result?.output)),
+          { code: 'TOOL_OUTCOME_UNKNOWN' },
+        )
       }
       if (call.name.startsWith(EXTENSION_TOOL_PREFIX) || call.name.startsWith('extension/')) {
         throw Object.assign(new Error('历史扩展调用无法绑定到本次激活'), { code: 'RUN_DEPENDENCY_CHANGED' })
@@ -2260,7 +2274,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         toPiToolResult(call.toolCallId, call.providerName, committed.output, committed.status === 'failed'),
       )
       if (committed.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
-        throw Object.assign(new Error(committed.output), { code: 'TOOL_OUTCOME_UNKNOWN' })
+        throw Object.assign(
+          new Error(formatUnknownOutcomeDetails(call.name, committed.output)),
+          { code: 'TOOL_OUTCOME_UNKNOWN' },
+        )
       }
     }
   }
@@ -2375,10 +2392,17 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
             await this.projectModelSkillLoaded(context, params, toolCallId)
           }
           if (committed.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
-            await this.fail(context.runId, 'TOOL_OUTCOME_UNKNOWN')
             const execution = this.active.get(context.runId)
-            execution?.controller.abort('tool-outcome-unknown')
-            void execution?.session?.abort().catch(() => undefined)
+            const abortReason = execution?.controller.signal.reason
+            if (abortReason !== 'cancelled' && abortReason !== 'shutdown') {
+              await this.fail(
+                context.runId,
+                'TOOL_OUTCOME_UNKNOWN',
+                formatUnknownOutcomeDetails(call.name, committed.output),
+              )
+              execution?.controller.abort('tool-outcome-unknown')
+              void execution?.session?.abort().catch(() => undefined)
+            }
           }
           if (committed.errorCode === 'RUN_DEPENDENCY_CHANGED') {
             await this.fail(context.runId, 'RUN_DEPENDENCY_CHANGED')
@@ -2455,6 +2479,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     execution.codemodeBudgets.set(toolCallId, budget)
     let nativeResult: AgentToolResult<any>
     let errorCode: string | undefined
+    let unknownDetails: string | undefined
     let hasNestedCalls = false
     try {
       await this.recordToolInvocation({ ...call, runId: run.id, status: 'running' })
@@ -2482,9 +2507,11 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       await execution.eventProjection
       const children = (await this.store.listToolInvocationsByRun(run.id)).filter((item) => item.parentToolCallId === toolCallId)
       hasNestedCalls = children.length > 0
-      if (children.some((item) => item.result?.errorCode === 'TOOL_OUTCOME_UNKNOWN' ||
-          (!item.result && (item.status === 'running' || item.status === 'unknown') && this.isSideEffectingInvocation(item)))) {
+      const unknownChild = children.find((item) => item.result?.errorCode === 'TOOL_OUTCOME_UNKNOWN' ||
+          (!item.result && (item.status === 'running' || item.status === 'unknown') && this.isSideEffectingInvocation(item)))
+      if (unknownChild) {
         errorCode = 'TOOL_OUTCOME_UNKNOWN'
+        unknownDetails = formatUnknownOutcomeDetails(unknownChild.name, unknownChild.result?.output)
       }
       if (children.some((item) => !item.result)) {
         await this.settleActiveToolInvocations(await this.requireRun(run.id), toolCallId)
@@ -2524,9 +2551,12 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         data: { toolCallId, status: result.status, errorCode, durationMs: result.durationMs } },
     })
     if (errorCode === 'TOOL_OUTCOME_UNKNOWN') {
-      await this.fail(run.id, errorCode)
-      execution.controller.abort('tool-outcome-unknown')
-      void execution.session?.abort().catch(() => undefined)
+      const abortReason = execution.controller.signal.reason
+      if (abortReason !== 'cancelled' && abortReason !== 'shutdown') {
+        await this.fail(run.id, errorCode, unknownDetails)
+        execution.controller.abort('tool-outcome-unknown')
+        void execution.session?.abort().catch(() => undefined)
+      }
     }
     return limited.result
   }
@@ -2687,7 +2717,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     call: ToolCall,
     context: RunContext,
     executor?: ToolExecutor,
-  ) {
+  ): Promise<ToolDispatch> {
     const execution = this.active.get(context.runId)
     if (!execution) {
       throw Object.assign(new Error(`Run is not active: ${context.runId}`), {
@@ -2759,6 +2789,51 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           },
         }
       }
+      if (timedOut && !context.signal.aborted && isShellTool(call.name)) {
+        const settled = await this.waitForShellTermination(invocation, context.signal)
+        if (settled?.type === 'result') {
+          if (settled.result.status === 'succeeded' || settled.result.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
+            return settled
+          }
+          const formatted = formatShellTimeoutOutput(
+            settled.result.output,
+            timeoutMs,
+            context.config.limits.maxToolOutputBytes,
+          )
+          return {
+            ...settled,
+            result: {
+              ...settled.result,
+              status: 'failed' as const,
+              output: formatted.output,
+              errorCode: 'TOOL_TIMEOUT',
+              isTruncated: settled.result.isTruncated || formatted.isTruncated,
+              durationMs: Math.max(settled.result.durationMs, timeoutMs),
+            },
+          }
+        }
+        if (settled) return settled
+        if (context.signal.aborted) {
+          return {
+            ...dispatch,
+            result: {
+              ...dispatch.result,
+              status: 'failed' as const,
+              output: 'Tool execution was cancelled after a side effect may have started; physical outcome is unknown',
+              errorCode: 'TOOL_OUTCOME_UNKNOWN',
+            },
+          }
+        }
+        return {
+          ...dispatch,
+          result: {
+            ...dispatch.result,
+            status: 'failed' as const,
+            output: `Tool execution timed out after ${timeoutMs}ms and did not exit within ${SHELL_TIMEOUT_TERMINATION_GRACE_MS}ms; physical outcome is unknown`,
+            errorCode: 'TOOL_OUTCOME_UNKNOWN',
+          },
+        }
+      }
       return {
         ...dispatch,
         result: {
@@ -2774,6 +2849,30 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       clearTimeout(timer)
       context.signal.removeEventListener('abort', onContextAbort)
       if (onToolAbort) controller.signal.removeEventListener('abort', onToolAbort)
+    }
+  }
+
+  /**
+   * 本地 Shell 超时发出中止信号后，等待进程树在短暂宽限期内退出并回收部分输出。
+   * 上游取消或停机时立即结束等待；宽限到期仍未退出时返回 undefined，交由调用方升级为 TOOL_OUTCOME_UNKNOWN。
+   */
+  private async waitForShellTermination(
+    invocation: Promise<ToolDispatch>,
+    signal: AbortSignal,
+  ): Promise<ToolDispatch | undefined> {
+    if (signal.aborted) return undefined
+    let timer: NodeJS.Timeout | undefined
+    let onAbort: (() => void) | undefined
+    const stopWaiting = new Promise<undefined>((resolve) => {
+      onAbort = () => resolve(undefined)
+      signal.addEventListener('abort', onAbort, { once: true })
+      timer = setTimeout(() => resolve(undefined), SHELL_TIMEOUT_TERMINATION_GRACE_MS)
+    })
+    try {
+      return await Promise.race([invocation, stopWaiting])
+    } finally {
+      clearTimeout(timer)
+      if (onAbort) signal.removeEventListener('abort', onAbort)
     }
   }
 
@@ -3192,24 +3291,28 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (!run || isRunTerminalStatus(run.status)) return
     const execution = this.active.get(runId)
     await this.flushBeforeTerminal(run.agentId, execution)
+    if (execution?.controller.signal.reason === 'cancelled' || execution?.controller.signal.reason === 'shutdown') return
     if (execution?.controller.signal.reason === 'storage-failure') errorReason = (execution.eventProjectionError as { code?: string })?.code ?? 'STORAGE_WRITE_FAILED'
     if (errorReason === 'RUN_DEPENDENCY_CHANGED') errorReason = await this.dependencyFailureReason(run)
     await this.store.cancelPendingApprovalsAtomic(runId, new Date().toISOString())
     // 终态前补齐悬空工具结果；副作用已开始的调用保留 OUTCOME_UNKNOWN。
     await this.settleActiveToolInvocations(run, undefined, errorReason)
-    if (isRunCancelPending(run)) {
+    const latest = await this.store.getRun(runId)
+    if (!latest || isRunTerminalStatus(latest.status)) return
+    if (execution?.controller.signal.reason === 'cancelled' || execution?.controller.signal.reason === 'shutdown') return
+    if (isRunCancelPending(latest)) {
       const cancelledAt = (await this.store.getRunCancelRequest(runId))?.timestamp ?? new Date().toISOString()
       await this.store.transitionRunStatus({
         runId,
-        fromStatuses: [run.status],
+        fromStatuses: [latest.status],
         toStatus: 'cancelled',
-        patch: { errorReason: getRunCancelReason(run) },
+        patch: { errorReason: getRunCancelReason(latest) },
         event: {
           runId,
           seq: 0,
           type: 'run.cancelled',
           timestamp: cancelledAt,
-          data: { reason: getRunCancelReason(run) },
+          data: { reason: getRunCancelReason(latest) },
         },
       })
       return
@@ -3563,6 +3666,14 @@ function isManualCompactionNoop(error: unknown): boolean {
 function withErrorCode(error: unknown, code: string): Error & { code: string } {
   const normalized = error instanceof Error ? error : new Error(String(error))
   return Object.assign(normalized, { code })
+}
+
+/** 提炼未知副作用失败摘要，避免 Run 级错误重复整段冗长工具输出。 */
+function formatUnknownOutcomeDetails(toolName: string, output?: string): string {
+  const summary = output?.trim().split(/\r?\n/, 1)[0]?.trim()
+  if (!summary) return `工具 ${toolName} 执行结果无法确认。`
+  const bounded = summary.length > 240 ? `${summary.slice(0, 240)}...` : summary
+  return `工具 ${toolName}：${bounded}`
 }
 
 /** 从受控的 mcp_search 结果中提取下一轮需要激活的稳定内部工具名。 */

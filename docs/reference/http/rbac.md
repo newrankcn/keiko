@@ -54,5 +54,5 @@
 
 所有已认证用户默认具备工作台基础只读浏览能力（查看会话、对话、项目、工作树、Git 差异、智能体、技能与脱敏模型列表）；以下 17 项权限控制写操作、文件管理器访问与后台管理边界：
 
-- **工作台操作（7 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`project:write`、`file_manager:read`（高危）、`file_manager:write`（高危）、`git:write`
+- **工作台操作（7 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`project:write`、`file_manager:read`（高危）、`file_manager:write`（高危，包含上传与按版本覆盖文件）、`git:write`
 - **设置与系统管理（10 项）**：`agent:manage`、`provider:manage`（含查看明文 `apiKey`）、`mcp:manage`、`channel:manage`、`memory:manage`、`extension:manage`（高危）、`vault:manage`（高危）、`system:manage`（高危）、`user:manage`（高危）、`role:manage`（高危）

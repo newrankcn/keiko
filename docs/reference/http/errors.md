@@ -171,6 +171,8 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 50415 | `FILE_TOO_LARGE` | 413 | 文件超过 512 KiB 读写限制 |
 | 50416 | `FILE_NOT_TEXT` | 415 | 文件不是可编辑的 UTF-8 文本 |
 | 50417 | `DIRECTORY_NOT_EMPTY` | 409 | 目录非空，请确认后递归删除 |
+| 50418 | `UPLOAD_TOO_LARGE` | 413 | 上传文件超过 10 MiB 大小限制 |
+| 50419 | `UPLOAD_BUSY` | 503 | 文件上传繁忙，本次未写入 |
 
 <a id="50500"></a>
 

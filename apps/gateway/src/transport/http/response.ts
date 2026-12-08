@@ -22,11 +22,13 @@ function failure(name: string, message?: string, data: GatewayErrorData | null =
   }
 }
 
-/** Fastify 请求解析错误归入固定通用码，图片体积限制保留附件专属语义。 */
+/** 将 Fastify 解析错误映射为固定业务码，并区分上传入口的大小限制。 */
 function errorName(error: FastifyError, request: FastifyRequest): string {
   if (error.message === 'CORS Not Allowed') return 'FORBIDDEN_CORS'
   if (error.code === 'FST_ERR_CTP_BODY_TOO_LARGE') {
-    return gatewayRoutePath(request) === '/v1/sessions/:sessionId/attachments' ? 'ATTACHMENT_TOO_LARGE' : 'REQUEST_TOO_LARGE'
+    const route = gatewayRoutePath(request)
+    if (route === '/v1/file-manager/uploads') return 'UPLOAD_TOO_LARGE'
+    return route === '/v1/sessions/:sessionId/attachments' ? 'ATTACHMENT_TOO_LARGE' : 'REQUEST_TOO_LARGE'
   }
   if (error.code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE') return 'UNSUPPORTED_MEDIA_TYPE'
   if (error.code === 'FST_ERR_VALIDATION') return 'INVALID_ARGUMENTS'
@@ -111,7 +113,8 @@ export function registerGatewayResponses(app: FastifyInstance, logger?: Pick<Fil
   app.setErrorHandler((error: FastifyError, request, reply) => {
     const name = errorName(error, request)
     const status = name === 'HTTP_REQUEST_ERROR' ? error.statusCode! : getGatewayHttpError(name).status
-    const response = failure(name, error.message, errorData(error as FastifyError & GatewayErrorData))
+    const message = name === 'UPLOAD_TOO_LARGE' ? getGatewayHttpError(name).message : error.message
+    const response = failure(name, message, errorData(error as FastifyError & GatewayErrorData))
     if (name === 'EXTENSION_CONFIG_INCOMPATIBLE' || name === 'EXTENSION_API_INCOMPATIBLE' || gatewayRoutePath(request) === '/v1/extensions/install' && name.startsWith('EXTENSION_')) {
       response.msg = extensionDiagnosticMessage(error, name)
     }
