@@ -2,7 +2,7 @@ import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { validateExtensionPackage, validateExtensionSource, type ExtensionSource, type ExtensionDependency,
+import { normalizeExtensionPermissions, validateExtensionPackage, validateExtensionSource, type ExtensionSource, type ExtensionDependency,
   type ExtensionInstallation } from '@keiko/protocol/extension/host'
 import { readKeikoVersion } from './keiko-version.js'
 import { readExtensionArtifact, extensionError, type ExtensionArtifactSnapshot } from './extension-artifacts.js'
@@ -74,7 +74,7 @@ export async function prepareExtensionPackage(source: ExtensionSource, cachePath
     validateExtensionPackage(installedPackage, { keikoVersion: readKeikoVersion() })
     if (installedPackage.name !== pkg.name || installedPackage.version !== pkg.version) throw extensionError('EXTENSION_INTEGRITY_MISMATCH')
     const installation: ExtensionInstallation = { source, packageIntegrity, dependencies,
-      approvedPermissions: [...(pkg.keiko.permissions ?? [])] }
+      approvedPermissions: normalizeExtensionPermissions(pkg.keiko.permissions) }
     const metadata = { version: 1, packagePath, installation }
     fs.writeFileSync(path.join(directory, '.keiko-install.json'), JSON.stringify(metadata), { mode: 0o600, flag: 'wx' })
     // 不包含 npm 的运行缓存和可重建文件，冻结后所有实际字节都进入内容摘要。

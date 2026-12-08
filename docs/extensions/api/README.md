@@ -14,7 +14,7 @@ Host 与 Client 共用类型入口，宿主通过 `activate(ctx)` 提供运行�
 | --- | --- |
 | [智能体、会话与运行](./conversations.md) | agents、sessions、runs、approvals、questions、输入队列、计划和图片 |
 | [项目、工作目录、模型与 MCP](./resources.md) | projects、worktrees、workspace、models、skills、mcp |
-| [记忆、渠道与业务操作](./management.md) | memory、channels、jobs |
+| [记忆、渠道与业务操作](./management.md) | memory、channels、jobs、gateway |
 | [Host 贡献与 Client 插槽](./contributions.md) | commands、ui、services |
 | [声明生成参考](./declarations.md) | 从公开源码派生的方法签名和类型字段 |
 | [权限与错误](./permissions-and-errors.md) | 权限字符串、KeikoError、未知结果、重试边界 |

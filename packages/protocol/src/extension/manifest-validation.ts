@@ -1,6 +1,6 @@
 import semver from 'semver'
 import { assertJsonValue, assertJsonSchema } from './json-validation.js'
-import { EXTENSION_API_VERSION, EXTENSION_PERMISSIONS, KeikoError } from './common.js'
+import { EXTENSION_API_VERSION, isAcceptedExtensionPermission, KeikoError } from './common.js'
 import { EXTENSION_CLIENT_VIEW_EVENTS, type ExtensionManifest, type ExtensionPackage, type ExtensionPackageExport } from './manifest.js'
 
 /** 包身份只使用完整 npm 包名；本地贡献 ID 允许常见的 camelCase 和点号。 */
@@ -68,7 +68,7 @@ export function validateExtensionPackage(value: unknown, options: { keikoVersion
     message: `${value.name}@${value.version}：${incompatible.join('；')}（版本不兼容）`, outcome: 'not-dispatched' })
   const permissions = manifest.permissions ?? []
   if (!Array.isArray(permissions) || new Set(permissions).size !== permissions.length ||
-    permissions.some((permission) => !(EXTENSION_PERMISSIONS as readonly unknown[]).includes(permission))) invalid('权限名称无效或重复')
+    permissions.some((permission) => !isAcceptedExtensionPermission(permission))) invalid('权限名称无效或重复')
   const pkg = value as unknown as ExtensionPackage
   const host = resolveExtensionEntry(pkg, 'host'), client = resolveExtensionEntry(pkg, 'client')
   if (!host && !client) invalid('至少声明一个 Host（"."）或 Client（"./client"）入口')

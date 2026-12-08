@@ -1,7 +1,8 @@
-import { EXTENSION_API_VERSION, EXTENSION_OPERATIONS, satisfiesExtensionVersion, KeikoError, isKeikoError,
+import { EXTENSION_API_VERSION, EXTENSION_ENFORCE_PERMISSIONS, EXTENSION_OPERATIONS, satisfiesExtensionVersion, KeikoError, isKeikoError,
+  isExtensionPermission, hasExtensionOperationPermission,
   type ExtensionHostEnvironment, type ExtensionBusinessApi, type ExtensionContext, type ExtensionHandler,
   type ExtensionModule, type Disposable, type JsonValue,
-  type ExtensionOperationId, type ExtensionOperationArguments, type ExtensionPermission, type RequestOptions,
+  type ExtensionOperationId, type ExtensionOperationArguments, type ExtensionOperationPermission, type ExtensionPermission, type RequestOptions,
   type ExtensionCallContext, type ExtensionCallableOptions, type ExtensionCommandDeclaration,
   type HostToolDescriptor, type ExtensionServiceRegistry,
   assertJsonValue, validateExtensionValue, isExtensionLocalId,
@@ -22,9 +23,11 @@ export class ExtensionInstance {
   private readonly iterators = new Set<AsyncIterator<unknown>>()
   private module?: ExtensionModule
   private disposal?: Promise<void>
+  private readonly enforcePermissions: boolean
 
   constructor(private readonly environment: ExtensionHostEnvironment) {
     if (!satisfiesExtensionVersion(EXTENSION_API_VERSION, environment.manifest.api)) throw failure('API_VERSION_UNSUPPORTED')
+    this.enforcePermissions = environment.enforcePermissions ?? EXTENSION_ENFORCE_PERMISSIONS
     const subscriptions = new Proxy<Disposable[]>([], { set: (target, key, value, receiver) => {
       if (/^\d+$/.test(String(key))) {
         this.assertValid()
@@ -174,8 +177,16 @@ export class ExtensionInstance {
   private assertEnvironment(runtime: 'host' | 'client'): void { if (this.environment.runtime !== runtime) throw failure('FEATURE_UNSUPPORTED') }
   private granted(permission: ExtensionPermission): boolean {
     this.assertValid()
-    return this.state !== 'configuring' && this.environment.runtime === 'host' && this.environment.approvedPermissions.includes(permission) &&
-      Boolean(this.environment.manifest.permissions?.includes(permission))
+    if (this.state === 'configuring' || this.environment.runtime !== 'host' || !isExtensionPermission(permission)) return false
+    if (!this.enforcePermissions) return true
+    return hasExtensionOperationPermission(this.environment.manifest.permissions, this.environment.approvedPermissions, permission)
+  }
+  private grantedOperation(permission: ExtensionOperationPermission): boolean {
+    this.assertValid()
+    if (this.state === 'configuring' || this.environment.runtime !== 'host') return false
+    if (permission === null) return true
+    if (!this.enforcePermissions) return true
+    return hasExtensionOperationPermission(this.environment.manifest.permissions, this.environment.approvedPermissions, permission)
   }
   private track<T>(work: Promise<T>): Promise<T> {
     this.work.add(work)
@@ -211,7 +222,7 @@ export class ExtensionInstance {
       namespace[name] = (...args: unknown[]) => {
         this.assertValid()
         if (this.state !== 'activating' || definition.effect !== 'read') this.assertActive()
-        if (!this.granted(definition.permission)) throw failure('PERMISSION_DENIED')
+        if (!this.grantedOperation(definition.permission)) throw failure('PERMISSION_DENIED')
         if (args.length < definition.arguments || args.length > definition.arguments + 1) throw failure('INVALID_ARGUMENTS')
         const options = args[definition.arguments] as RequestOptions | undefined
         checkOptions(options, definition.idempotent === true)
@@ -220,9 +231,9 @@ export class ExtensionInstance {
           args as ExtensionOperationArguments<ExtensionOperationId>, callOptions))
       }
     }
-    ;(api.runs as Record<string, unknown>).watch = (id: string, input: import('@keiko/protocol/extension').RunWatchInput, options?: RequestOptions) => this.watch('runs.read',
+    ;(api.runs as Record<string, unknown>).watch = (id: string, input: import('@keiko/protocol/extension').RunWatchInput, options?: RequestOptions) => this.watch(null,
       (signal) => this.environment.operations.watchRun(id, input, { signal }), options)
-    ;((api.sessions as Record<string, unknown>).inputs as Record<string, unknown>).watch = (id: string, options?: RequestOptions) => this.watch('sessions.read',
+    ;((api.sessions as Record<string, unknown>).inputs as Record<string, unknown>).watch = (id: string, options?: RequestOptions) => this.watch(null,
       (signal) => this.environment.operations.watchInputs(id, { signal }), options)
     return freeze(api) as unknown as Readonly<ExtensionBusinessApi>
   }
@@ -236,9 +247,9 @@ export class ExtensionInstance {
     return this.track(this.environment.call(id, input, { signal }))
   }
 
-  private watch<T>(permission: ExtensionPermission, open: (signal: AbortSignal) => AsyncIterable<T>, options?: RequestOptions): AsyncIterable<T> {
+  private watch<T>(permission: ExtensionOperationPermission, open: (signal: AbortSignal) => AsyncIterable<T>, options?: RequestOptions): AsyncIterable<T> {
     this.assertValid(); this.assertEnvironment('host'); this.assertActive()
-    if (!this.granted(permission)) throw failure('PERMISSION_DENIED')
+    if (!this.grantedOperation(permission)) throw failure('PERMISSION_DENIED')
     checkOptions(options, false)
     return { [Symbol.asyncIterator]: () => {
       this.assertActive()

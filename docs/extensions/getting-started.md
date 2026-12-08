@@ -46,7 +46,7 @@ package.json 完整示例见[包与分发](./packaging.md)。下面的 TypeScrip
 {
   "manifestVersion": 1,
   "api": "^1.0.0-alpha.1",
-  "permissions": ["agents.read"],
+  "permissions": [],
   "activationEvents": { "host": [] },
   "contributes": {
     "commands": [{

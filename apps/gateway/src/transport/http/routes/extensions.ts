@@ -63,7 +63,7 @@ export function registerExtensionRoutes(app: FastifyInstance, manager: Extension
     await manager.remove((request.params as { id: string }).id, { expectedRevision })
     return reply.status(200).send(gatewaySuccess(null))
   })
-  app.post('/v1/extensions/:id/commands/:local', { config: { requiredPermission: 'chat:write' }, onRequest: async (request) => { receivedAt.set(request, performance.now()) } }, async (request, reply) => {
+  app.post('/v1/extensions/:id/commands/:local', { config: { authenticatedOnly: true }, onRequest: async (request) => { receivedAt.set(request, performance.now()) } }, async (request, reply) => {
     const input = body<ExtensionClientCallRequest>(request.body, ['expectedActivationId', 'callId', 'input'])
     if (![input.expectedActivationId, input.callId].every((value) => typeof value === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value))) throw extensionError('INVALID_ARGUMENTS')
     assertJsonValue(input.input)
@@ -71,7 +71,7 @@ export function registerExtensionRoutes(app: FastifyInstance, manager: Extension
     const close = () => { if (!reply.raw.writableFinished) controller.abort('connection-closed') }
     reply.raw.once('close', close)
     const { id, local } = request.params as { id: string; local: string }
-    try { const output = await manager.runtime.call(id, local, input, String(request.headers['x-keiko-client'] ?? 'unknown'), controller.signal, receivedAt.get(request)); return { callId: input.callId, output } }
+    try { const output = await manager.runtime.call(id, local, input, String(request.headers['x-keiko-client'] ?? 'unknown'), controller.signal, receivedAt.get(request), request.authPrincipal); return { callId: input.callId, output } }
     catch (cause) {
       if (!isKeikoError(cause)) throw cause
       return reply.status(502).send({ code: 51019, msg: '扩展调用未完成', data: { extensionError: {

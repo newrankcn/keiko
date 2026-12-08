@@ -4,30 +4,27 @@
 
 ## 权限目录
 
+Host 扩展复用 Keiko 统一 RBAC 权限目录，通过**显式白名单机制**只开放以下 9 项业务权限点。未列入白名单的系统控制面与高危权限（`user:manage`、`role:manage`、`extension:manage`、`vault:manage`、`system:manage`、`file_manager:read`、`file_manager:write`、`git:write`）默认不可授予扩展；与 HTTP `authenticatedOnly` 对齐的基础只读操作（如 `gateway.getStatus`、`agents.list/get`、`sessions.list/get`、`runs.get/listEvents`、`projects.list/get`、`skills.list`、`models.providers.list`、`mcp.*.list/get`、`telemetry.*` 等）不设独立权限点。
+
 | 权限 | 覆盖范围 |
 | --- | --- |
-| agents.read / agents.write | Agent 摘要、配置、工作约定及相关 Agent 删除 Job；写能力包含创建、配置、删除 |
-| sessions.read / sessions.write | 会话、历史、计划与输入队列读取；会话创建、编辑、删除、主会话控制 |
-| runs.read / runs.write | Run 与事件读取；创建、编辑、继续、取消、恢复及输入队列控制 |
-| approvals.resolve | 提交真实用户的审批决定 |
-| questions.answer | 提交真实用户的答案或明确跳过 |
-| projects.read / projects.write | 项目资料读取及管理 |
-| workspace.read / workspace.write | 受授权目录的 Git 状态、路径候选、文本预览；工作树创建与删除 |
-| workspace.select | 用户发起的原生目录选择 |
-| skills.read | Agent 有效技能摘要及诊断 |
-| models.read / models.write | 模型供应商与模型的脱敏读取、管理和远端发现 |
-| mcp.read / mcp.write | MCP Server、缓存工具读取；配置、测试和发现 |
-| memory.read / memory.write | Agent 记忆及历史管理读取；Markdown、整理任务和来源控制 |
-| channels.read / channels.write | 渠道账号状态及普通配置读取；普通配置和在线应用 |
-| channels.credentials.write | 渠道凭据保存和删除，只写不回显 |
-| attachments.read / attachments.write | 图片限制及 Session 图片读取；受控上传 |
-| telemetry.read | 指定 Run 关联的观察数据，受原归属裁剪 |
+| `chat:write` | 会话创建/更新/删除、Run 启停/编辑/继续/取消/恢复、输入队列控制、回答提问、图片上传及原生目录选择 |
+| `chat:approve` | 提交真实用户的工具调用审批决定 |
+| `chat:full_access` | 新建/更新会话启用或继承免审批 Full 模式、在 Full 会话上发起或恢复执行及以 Full 模式访问目录（高危） |
+| `project:write` | 项目增删改、Git 工作树创建/预览/删除及原生目录选择 |
+| `agent:manage` | Agent 增删改、模型绑定、访问模式、工作约定、Agent 删除预览/执行/重试/取消及原生目录选择 |
+| `provider:manage` | 模型供应商与模型的增删改和远端发现 |
+| `mcp:manage` | MCP Server 增删改、连通性测试及工具目录刷新 |
+| `memory:manage` | Agent 记忆与历史读取、文档编辑/删除、召回审计及记忆整理（读写统一归此权限，与 HTTP RBAC 一致） |
+| `channel:manage` | 渠道账号状态查询、企业微信配置修改及凭据保存/删除（读写统一归此权限，与 HTTP RBAC 一致） |
 
-权限互不隐含；例如 runs.write 不授予 runs.read，models.write 不授予 agents.write，channels.write 不授予凭据写权限。安装器应明确展示缺少依赖读能力的功能约束，而不是静默补权限。
+权限互不隐含；例如 `agent:manage` 不授予 `provider:manage`，`chat:write` 不授予 `chat:approve` 或 `chat:full_access`。`workspace.pickDirectory` 与 HTTP 路由一致，满足 `chat:write`、`project:write` 或 `agent:manage` 任一即可。
 
-贡献注册、自己扩展的命令/RPC 桥和 SecretStorage 不使用任意资源权限，而按本扩展归属与清单核验。系统更新、全局 Trace 清除和 Extension 安装管理由认证后的管理 HTTP 接口及主 CLI 承担，不能通过导入后台 API 获取。
+> **过渡期适配说明**：为给现有插件留出权限名称迁移窗口，当前版本默认开启扩展侧宽容模式（`EXTENSION_ENFORCE_PERMISSIONS = false`）——白名单内的业务 API 默认放行并记录 `extension.permission.bypassed` 告警，`ctx.permissions.has()` 对白名单内权限返回 `true`；同时安装与存量记录校验暂兼容旧版权限别名（如 `agents.read`、`agents.write`、`gateway.read`），但白名单外的高危控制面权限始终在安装和运行两侧严格禁止。
 
-Host 与 Client 通过 `activate(ctx)` 获得本域能力。`ctx.permissions.has` 查询已批准的受管权限。宿主对缺少的权限返回 `PERMISSION_DENIED`，对当前环境未提供的能力返回 `FEATURE_UNSUPPORTED`。
+贡献注册、自己扩展的命令/RPC 桥和 SecretStorage 不使用任意资源权限，而按本扩展归属与清单核验。系统更新、全局 Trace 清除、保险库、用户/角色和 Extension 安装管理由认证后的管理 HTTP 接口及主 CLI 承担，不能通过导入后台 API 获取。
+
+Host 与 Client 通过 `activate(ctx)` 获得本域能力。`ctx.permissions.has` 仅在 Host 域查询已批准的白名单权限，Client 域无受管业务权限（恒返回 `false`）。当 Client 通过 `ctx.commands.execute` 调用同包 Host 命令时，HTTP 入口仅要求已登录（`authenticatedOnly`），父进程会按在途调用关联当前登录主体并**严格校验用户的 RBAC 权限**（含 `chat:full_access` 边界），缺少权限时返回 `PERMISSION_DENIED`；对当前环境未提供的能力返回 `FEATURE_UNSUPPORTED`。
 
 权限不覆盖业务检查：目录授权、当前 Session 来源、修订、占用、审批有效性及 Agent 删除范围仍由统一业务服务裁决。后台扩展与浏览器代码为受信代码，能力声明不等于操作系统沙箱。
 

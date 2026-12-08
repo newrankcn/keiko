@@ -473,7 +473,9 @@ export const EXTENSION_OPERATION_SCHEMAS = {
     "T469": {"type":"object","properties":{"context":{"$ref":"#/definitions/T172"},"attributes":{"$ref":"#/definitions/T461"},"droppedAttributesCount":{"type":"number"},"localDroppedAttributesCount":{"$ref":"#/definitions/T28"}},"required":["context","attributes","droppedAttributesCount"],"additionalProperties":false},
     "T470": {"type":"object","properties":{"attributes":{"type":"number"},"events":{"type":"number"},"links":{"type":"number"}},"required":["attributes","events","links"],"additionalProperties":false},
     "T471": {"type":"object","properties":{"after":{"$ref":"#/definitions/T28"},"limit":{"$ref":"#/definitions/T28"}},"additionalProperties":false},
-    "T472": {"type":"object","properties":{"events":{"$ref":"#/definitions/T466"},"nextCursor":{"$ref":"#/definitions/T96"}},"required":["events","nextCursor"],"additionalProperties":false}
+    "T472": {"type":"object","properties":{"events":{"$ref":"#/definitions/T466"},"nextCursor":{"$ref":"#/definitions/T96"}},"required":["events","nextCursor"],"additionalProperties":false},
+    "T473": {"type":"object","properties":{"instanceId":{"type":"string"},"version":{"type":"string"},"state":{"$ref":"#/definitions/T474"}},"required":["instanceId","version","state"],"additionalProperties":false},
+    "T474": {"anyOf":[{"const":"failed","type":"string"},{"const":"stopped","type":"string"},{"const":"ready","type":"string"},{"const":"starting","type":"string"},{"const":"draining","type":"string"}]}
   },
   operations: {
     "agents.list": {"input":{"type":"array","items":[{"$ref":"#/definitions/T0"}],"minItems":1,"maxItems":1},"output":{"$ref":"#/definitions/T1"}},
@@ -576,6 +578,7 @@ export const EXTENSION_OPERATION_SCHEMAS = {
     "jobs.cancel": {"input":{"type":"array","items":[{"type":"string"}],"minItems":1,"maxItems":1},"output":{"$ref":"#/definitions/T20"}},
     "telemetry.listRunTraces": {"input":{"type":"array","items":[{"type":"string"},{"$ref":"#/definitions/T447"}],"minItems":2,"maxItems":2},"output":{"$ref":"#/definitions/T448"}},
     "telemetry.getRunTrace": {"input":{"type":"array","items":[{"type":"string"},{"type":"string"},{"$ref":"#/definitions/T451"}],"minItems":3,"maxItems":3},"output":{"$ref":"#/definitions/T452"}},
-    "telemetry.listRunSpanEvents": {"input":{"type":"array","items":[{"type":"string"},{"type":"string"},{"type":"string"},{"$ref":"#/definitions/T471"}],"minItems":4,"maxItems":4},"output":{"$ref":"#/definitions/T472"}}
+    "telemetry.listRunSpanEvents": {"input":{"type":"array","items":[{"type":"string"},{"type":"string"},{"type":"string"},{"$ref":"#/definitions/T471"}],"minItems":4,"maxItems":4},"output":{"$ref":"#/definitions/T472"}},
+    "gateway.getStatus": {"input":{"type":"array","items":false,"minItems":0,"maxItems":0},"output":{"$ref":"#/definitions/T473"}}
   }
 } as const
