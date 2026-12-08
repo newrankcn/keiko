@@ -78,6 +78,8 @@ import type {
   FileDocument,
   FileWriteInput,
   FileWriteResult,
+  FileUploadInput,
+  FileUploadResult,
   CreateDirectoryInput,
   FileEntry,
   RenameFileEntryInput,
@@ -888,6 +890,11 @@ export function readFile(input: ReadFileInput, signal?: AbortSignal): Promise<Fi
 /** 按单文件 ETag 乐观锁新建或保存文本文件。 */
 export function writeFile(input: FileWriteInput): Promise<FileWriteResult> {
   return gatewayClient.writeFile(input)
+}
+
+/** 向所选宿主机目录直传单个文件；支持取消请求，覆盖须提供上传冲突返回的版本。 */
+export function uploadFile(input: FileUploadInput, file: Blob, signal?: AbortSignal): Promise<FileUploadResult> {
+  return gatewayClient.uploadFile(input, file, signal)
 }
 
 /** 在指定根目录下新建目录。 */
