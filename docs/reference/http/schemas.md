@@ -306,6 +306,33 @@ Agent Skill 查询预览；current 表示显式指定本次工作目录（包括
 
 关联与写操作契约（`FileSearchInput`、`FileSearchResult`、`FileWriteInput`、`FileWriteResult`、`CreateDirectoryInput`、`RenameFileEntryInput`、`DeleteFileEntryInput`）见源码：[file-manager.ts](../../../packages/protocol/src/gateway/file-manager.ts)。
 
+## FileUploadInput
+
+| 字段 | 类型 | 必有 | 说明 |
+| --- | --- | --- | --- |
+| `root` | `string` | 是 | 宿主机绝对根路径或 `~` 路径 |
+| `directory` | `string` | 否 | 必须已存在的根下相对目录，空字符串或省略表示根 |
+| `path` | `string` | 是 | 所选目录内的相对文件路径，使用 `/` 分隔 |
+| `expectedRevision` | `string \| null` | 是 | 客户端条件头输入：`null` 发送 `If-None-Match: *`；否则发送上传冲突版本作为 `If-Match` |
+
+路径字段在 URL 查询中编码，文件字节作为独立二进制正文传输。`expectedRevision` 不发送在路径或正文中。
+
+## FileUploadResult
+
+成功包络的 `data`。未确认提交时不返回此对象。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `string` | 文件名 |
+| `relativePath` | `string` | 相对 `root` 的 POSIX 路径 |
+| `path` | `string` | 文件的宿主机绝对路径 |
+| `kind` | `"file"` | 普通文件 |
+| `size` | `number` | 文件的原始字节数 |
+| `mtimeMs` | `number` | 最近修改时间戳（毫秒） |
+| `overwritten` | `boolean` | 是否按上传冲突版本替换了已有普通文件 |
+
+源码：[file-manager.ts](../../../packages/protocol/src/gateway/file-manager.ts)。
+
 ## Project
 
 项目资料与会话归组入口；主要文件夹用于默认执行，附加文件夹沿用既有工具策略。

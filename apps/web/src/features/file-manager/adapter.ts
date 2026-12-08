@@ -7,6 +7,8 @@ import type {
   FileEntry,
   FileSearchInput,
   FileSearchResult,
+  FileUploadInput,
+  FileUploadResult,
   FileWriteInput,
   FileWriteResult,
   ListDirectoryInput,
@@ -21,6 +23,7 @@ import {
   readFile,
   renameFileEntry,
   searchFiles,
+  uploadFile,
   writeFile,
 } from '../../models/gateway/api.js'
 
@@ -38,14 +41,15 @@ export interface FileRootDescriptor {
 
 /**
  * 文件管理器数据源适配器接口。
- * 省略可选方法（如 writeFile / createDirectory / renameEntry / deleteEntry / searchFiles）时，
- * 文件管理器与编辑器会自动隐藏对应入口并降级为只读模式，便于扩展接入任意文件源。
+ * 文件管理器与编辑器根据可选方法显示对应操作，支持接入只读或虚拟文件源。
  */
 export interface FileManagerAdapter {
   listDirectory(input: ListDirectoryInput, signal?: AbortSignal): Promise<DirectoryListing>
   searchFiles?(input: FileSearchInput, signal?: AbortSignal): Promise<FileSearchResult>
   readFile(input: ReadFileInput, signal?: AbortSignal): Promise<FileDocument>
   writeFile?(input: FileWriteInput): Promise<FileWriteResult>
+  /** 仅新建或按上传版本替换一个文件，省略时隐藏上传入口。 */
+  uploadFile?(input: FileUploadInput, file: Blob, signal?: AbortSignal): Promise<FileUploadResult>
   createDirectory?(input: CreateDirectoryInput): Promise<FileEntry>
   renameEntry?(input: RenameFileEntryInput): Promise<RenameFileEntryResult>
   deleteEntry?(input: DeleteFileEntryInput): Promise<DeleteFileEntryResult>
@@ -57,6 +61,7 @@ export const localFileManagerAdapter: FileManagerAdapter = {
   searchFiles,
   readFile,
   writeFile,
+  uploadFile,
   createDirectory,
   renameEntry: renameFileEntry,
   deleteEntry: deleteFileEntry,
