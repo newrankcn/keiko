@@ -36,7 +36,7 @@ keiko-extension-agent-count/
   "keiko": {
     "manifestVersion": 1,
     "api": "^1.0.0-alpha.1",
-    "permissions": ["agents.read"],
+    "permissions": [],
     "activationEvents": {
       "host": [],
       "client": ["onView:settings.section"]

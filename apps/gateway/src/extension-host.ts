@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { EXTENSION_OPERATIONS, KeikoError, isKeikoError, type ExtensionOperationPort, type ExtensionOperationRequest, type ExtensionOperationId, type ExtensionOperationArguments, type ExtensionOperationResult } from '@keiko/protocol/extension/host'
 import { NOOP_TELEMETRY, type TelemetryPort } from '@keiko/protocol'
 import { TelemetryObserver } from './infrastructure/telemetry/observer.js'
@@ -16,6 +17,8 @@ export function runExtensionHost(hostId: string): void {
   let ready = false, closing = false
   const controllers = new Map<string, AbortController>()
   const tasks = new Set<Promise<void>>()
+  /** 绑定当前命令处理器异步调用链的在途 callId，供父进程核验触发用户的 RBAC 权限。 */
+  const activeCommandCallId = new AsyncLocalStorage<string>()
   let observer: TelemetryObserver | undefined
   let lastTelemetryDiagnosticAt = 0
   const telemetry: TelemetryPort = {
@@ -64,8 +67,10 @@ export function runExtensionHost(hostId: string): void {
         if (!(value?.bytes instanceof Uint8Array) || value.bytes.byteLength > 10 * 1024 * 1024) throw new KeikoError({ code: 'ATTACHMENT_TOO_LARGE', message: '图片二进制无效或超限', outcome: 'not-dispatched' })
         wireArgs[1] = { ...value, bytes: Buffer.from(value.bytes).toString('base64') }
       }
+      const originCallId = activeCommandCallId.getStore()
       const input: ExtensionOperationRequest = { operation, args: wireArgs as JsonValue[],
-        ...(callOptions?.idempotencyKey ? { idempotencyKey: callOptions.idempotencyKey } : {}) }
+        ...(callOptions?.idempotencyKey ? { idempotencyKey: callOptions.idempotencyKey } : {}),
+        ...(originCallId ? { originCallId } : {}) }
       try { assertJsonValue(input, definition.binary === 'input' ? 16 * 1024 * 1024 : EXTENSION_HOST_LIMITS.gatewayRequestBytes, 128) }
       catch (cause) { throw new KeikoError({ code: (cause as { code?: string }).code === 'EXTENSION_PAYLOAD_TOO_LARGE' ? 'MESSAGE_TOO_LARGE' : 'INVALID_ARGUMENTS',
         message: '请求必须是预算内的有效 JSON', outcome: 'not-dispatched', operationId }) }
@@ -170,6 +175,11 @@ export function runExtensionHost(hostId: string): void {
       }
       const params = request.params as { kind: 'commands' | 'tools'; localId: string; input: JsonValue; callId: string; clientId?: string }
       if (!['commands', 'tools'].includes(params.kind) || typeof params.localId !== 'string' || typeof params.callId !== 'string') throw error('EXTENSION_HOST_PROTOCOL_MISMATCH')
+      if (params.kind === 'commands') {
+        return await activeCommandCallId.run(params.callId, () =>
+          runtime.invoke(scope, params.kind, params.localId, params.input, { ...params, signal: controller.signal }),
+        )
+      }
       return await runtime.invoke(scope, params.kind, params.localId, params.input, { ...params, signal: controller.signal })
     } catch (cause) { span.end('ERROR', (cause as { code?: string })?.code ?? 'EXTENSION_CALL_FAILED'); throw cause }
     finally { span.end(); if (timer) clearTimeout(timer); controllers.delete(request.requestId) }

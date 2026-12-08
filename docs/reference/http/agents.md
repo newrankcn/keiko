@@ -298,7 +298,7 @@ data / 行为说明：`200 OK`，返回 `{ agent: AgentSummary }`。
 
 `AppConfig.agents` 托管时拒绝全部更新；`AppConfig.agentConfig` 显式给出的对应字段拒绝覆盖；注入 `modelResolver` 时拒绝覆盖模型。名称或目录托管返回 `409 AGENT_CONFIGURATION_MANAGED_EXTERNALLY`，模型和访问模式分别沿用 `MODEL_BINDING_MANAGED_EXTERNALLY` 与 `AGENT_ACCESS_MODE_MANAGED_EXTERNALLY`。任一字段失败会拒绝整次更新。其他错误包括 `400 INVALID_ARGUMENTS`、`404 AGENT_NOT_FOUND` 和 `404 MODEL_NOT_FOUND`。接口不消费幂等键，写请求结果未知时先查询详情核对，不自动重试。
 
-扩展通过 `keiko.agents.get/update` 类型化方法调用同一应用服务，权限分别为 `agents.read/write`。Gateway Client 提供 `getAgentConfiguration(agentId)` 和 `updateAgentConfiguration(agentId, input)`，均返回解包后的配置对象。
+扩展通过 `ctx.api.agents.get/update` 类型化方法调用同一应用服务（`get` 为基础只读，`update` 对应统一权限 `agent:manage`）。Gateway Client 提供 `getAgentConfiguration(agentId)` 和 `updateAgentConfiguration(agentId, input)`，均返回解包后的配置对象。
 
 ## 8. 新增智能体
 

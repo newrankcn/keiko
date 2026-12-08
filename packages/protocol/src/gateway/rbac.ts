@@ -34,7 +34,7 @@ const graphemeSegmenter = new Intl.Segmenter('en', { granularity: 'grapheme' })
 /** 权限点分组标识。 */
 export type PermissionGroupId = 'workbench' | 'settings'
 
-/** 单个可勾选的原子权限点定义；前后端共用此目录作为唯一真相源。 */
+/** 单个可勾选的原子权限点定义；前后端与扩展白名单共用此目录作为唯一真相源。 */
 export interface PermissionDefinition {
   readonly code: PermissionCode
   readonly group: PermissionGroupId
@@ -42,6 +42,8 @@ export interface PermissionDefinition {
   readonly description: string
   /** 是否属于高危操作权限，用于管理界面风险标识。 */
   readonly highRisk?: boolean
+  /** 是否显式加入 Host 扩展权限白名单；未标注默认不可授予扩展。 */
+  readonly extensionGrantable?: true
 }
 
 /** 权限点分组描述，用于角色编辑界面的分组展示。 */
@@ -71,13 +73,15 @@ export const PERMISSIONS = [
     code: 'chat:write',
     group: 'workbench',
     label: '对话与任务执行',
-    description: '新建、修改、删除会话；发送、继续、编辑、取消、恢复任务；上传附件、管理输入队列、回答提问与调用扩展命令。',
+    description: '新建、修改、删除会话；发送、继续、编辑、取消、恢复任务；上传附件、管理输入队列与回答提问。',
+    extensionGrantable: true,
   },
   {
     code: 'chat:approve',
     group: 'workbench',
     label: '工具调用审批',
     description: '批准或拒绝 Agent 发起的文件写入、Shell 命令与 MCP 工具审批请求。',
+    extensionGrantable: true,
   },
   {
     code: 'chat:full_access',
@@ -85,12 +89,14 @@ export const PERMISSIONS = [
     label: '免审批 Full 模式',
     description: '允许在创建或修改会话时将访问模式切换为 Full（自动放行工具执行）。',
     highRisk: true,
+    extensionGrantable: true,
   },
   {
     code: 'project:write',
     group: 'workbench',
     label: '项目与工作树管理',
     description: '新建、编辑、删除项目，以及创建和删除项目 Git 工作树。',
+    extensionGrantable: true,
   },
   {
     code: 'file_manager:read',
@@ -117,30 +123,35 @@ export const PERMISSIONS = [
     group: 'settings',
     label: '智能体与技能管理',
     description: '新增、编辑、删除智能体，修改智能体访问模式、模型绑定与默认工作约定，以及安装/卸载技能。',
+    extensionGrantable: true,
   },
   {
     code: 'provider:manage',
     group: 'settings',
     label: '模型提供商管理',
     description: '新增、编辑、删除模型提供商与模型，拉取远端模型列表，以及查看/修改明文 API Key。',
+    extensionGrantable: true,
   },
   {
     code: 'mcp:manage',
     group: 'settings',
     label: 'MCP 服务管理',
     description: '新增、编辑、删除、连通性测试与发现 MCP Server。',
+    extensionGrantable: true,
   },
   {
     code: 'channel:manage',
     group: 'settings',
     label: '消息渠道管理',
     description: '查看并修改企业微信等外部消息渠道配置及账号凭据 Secret。',
+    extensionGrantable: true,
   },
   {
     code: 'memory:manage',
     group: 'settings',
     label: 'Agent 记忆管理',
     description: '查看、编辑、删除 Agent 文件记忆与召回审计，以及发起和应用记忆整理草稿。',
+    extensionGrantable: true,
   },
   {
     code: 'extension:manage',
@@ -182,8 +193,22 @@ export const PERMISSIONS = [
 /** 合法的权限点字符串联合类型。 */
 export type PermissionCode = (typeof PERMISSIONS)[number]['code']
 
+/** 显式开放给 Host 扩展申请的白名单权限点联合类型。 */
+export type ExtensionGrantablePermissionCode = Extract<
+  (typeof PERMISSIONS)[number],
+  { readonly extensionGrantable: true }
+>['code']
+
 /** 所有已登记权限点代码列表。 */
 export const ALL_PERMISSION_CODES: readonly PermissionCode[] = PERMISSIONS.map((item) => item.code)
+
+/** 显式开放给 Host 扩展申请的白名单权限点列表（未标注默认不可授予扩展）。 */
+export const EXTENSION_GRANTABLE_PERMISSION_CODES: readonly ExtensionGrantablePermissionCode[] = Object.freeze(
+  PERMISSIONS
+    .filter((item): item is Extract<(typeof PERMISSIONS)[number], { readonly extensionGrantable: true }> =>
+      'extensionGrantable' in item && item.extensionGrantable === true)
+    .map((item) => item.code),
+)
 
 const permissionCodeSet = new Set<string>(ALL_PERMISSION_CODES)
 
