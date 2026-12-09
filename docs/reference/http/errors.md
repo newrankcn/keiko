@@ -81,6 +81,7 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 51800–51899 | [共享业务操作](#51800) |
 | 51900–51999 | [Git 提交与推送](#51900) |
 | 52000–52099 | [实例级秘密保险库](#52000) |
+| 52400–52499 | [托管浏览器](#52400) |
 
 <a id="50000"></a>
 
@@ -585,3 +586,18 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 52315 | `PASSWORD_POLICY_VIOLATION` | 400 | 密码长度需在 8 到 128 个字符之间且不能包含控制字符 |
 
 完整接口契约与权限点目录见 [认证、用户与角色权限管理 API](./rbac.md)。
+
+<a id="52400"></a>
+
+## 托管浏览器
+
+| code | 内部标识 | HTTP | 默认说明 |
+| --- | --- | --- | --- |
+| 52401 | `BROWSER_NOT_AVAILABLE` | 503 | 托管浏览器环境不可用 |
+| 52402 | `BROWSER_NOT_RUNNING` | 409 | 托管浏览器尚未运行 |
+| 52403 | `BROWSER_BUSY` | 409 | 托管浏览器正在被接管或切换控制权 |
+| 52404 | `BROWSER_TAKEOVER_REQUIRED` | 403 | 当前连接未持有浏览器控制权 |
+| 52405 | `BROWSER_STREAM_TICKET_INVALID` | 401 | 画面连接票据无效或已过期 |
+| 52406 | `BROWSER_PAGE_CHANGED` | 409 | 浏览器页面已变化，请等待最新画面 |
+| 52407 | `BROWSER_PROCESS_FAILED` | 500 | 托管浏览器启动、运行或回收失败 |
+| 52408 | `BROWSER_STREAM_LIMIT` | 429 | 浏览器画面连接或票据已达上限 |

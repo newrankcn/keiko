@@ -155,6 +155,7 @@ export default defineConfig(({ mode }) => {
       hmr: false,
       port: 16270,
       proxy: {
+        '/v1/browser/stream': { target: gatewayTarget, ws: true, changeOrigin: true },
         '/v1': {
           target: gatewayTarget,
           changeOrigin: true,

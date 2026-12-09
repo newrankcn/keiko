@@ -67,7 +67,7 @@ export const PERMISSION_GROUPS: readonly PermissionGroupDefinition[] = [
   },
 ] as const
 
-/** 全量原子权限点定义表（17 项，按需演进扩展）。 */
+/** 全量原子权限点定义表。 */
 export const PERMISSIONS = [
   {
     code: 'chat:write',
@@ -117,6 +117,19 @@ export const PERMISSIONS = [
     group: 'workbench',
     label: 'Git 提交与推送',
     description: '对 Git 仓库执行提交、推送至远端，以及调用模型生成提交信息。',
+  },
+  {
+    code: 'browser:view',
+    group: 'workbench',
+    label: '观看托管浏览器',
+    description: '查看实例共享的浏览器状态、标签与画面，可能看到其他操作者打开的已登录页面。',
+  },
+  {
+    code: 'browser:operate',
+    group: 'workbench',
+    label: '操作托管浏览器',
+    description: '须同时具备观看权限；允许启停浏览器、接管控制权和操作共享的已登录网页。',
+    highRisk: true,
   },
   {
     code: 'agent:manage',

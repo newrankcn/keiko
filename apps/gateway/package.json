@@ -39,6 +39,7 @@
   "dependencies": {
     "npm": "11.19.1",
     "@fastify/cors": "^10.1.0",
+    "@fastify/websocket": "11.2.0",
     "@keiko/mcp-runtime": "workspace:*",
     "@keiko/pi-runtime": "workspace:*",
     "@keiko/extension-runtime": "workspace:*",
@@ -60,6 +61,7 @@
     "@keiko/typescript-config": "workspace:*",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^24.0.0",
+    "@types/ws": "8.18.1",
     "drizzle-kit": "^0.31.10",
     "esbuild": "0.28.2",
     "vitest": "^3.0.8"

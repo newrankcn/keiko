@@ -1,0 +1,48 @@
+import { describe, expect, it, vi } from 'vitest'
+import { sendBrowserPageInput } from '../src/infrastructure/browser/cdp-input.js'
+
+const sessionId = 'active-page'
+const point = { x: 10, y: 20.5, modifiers: 8 }
+
+function pipe() {
+  return { send: vi.fn(async <T>() => ({}) as T) }
+}
+
+describe('Browser CDP page input', () => {
+  it('maps pointer movement, press, release and scrolling to the current page', async () => {
+    const cdp = pipe()
+    await sendBrowserPageInput(cdp, sessionId, { kind: 'pointer', phase: 'move', buttons: 1, ...point })
+    await sendBrowserPageInput(cdp, sessionId, { kind: 'pointer', phase: 'down', button: 'right', buttons: 2, ...point })
+    await sendBrowserPageInput(cdp, sessionId, { kind: 'pointer', phase: 'up', button: 'right', buttons: 0, ...point })
+    await sendBrowserPageInput(cdp, sessionId, { kind: 'wheel', deltaX: 2, deltaY: -60, ...point })
+    expect(cdp.send.mock.calls).toEqual([
+      ['Input.dispatchMouseEvent', { type: 'mouseMoved', button: 'none', buttons: 1, ...point }, sessionId],
+      ['Input.dispatchMouseEvent', { type: 'mousePressed', button: 'right', buttons: 2, clickCount: 1, ...point }, sessionId],
+      ['Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'right', buttons: 0, clickCount: 1, ...point }, sessionId],
+      ['Input.dispatchMouseEvent', { type: 'mouseWheel', deltaX: 2, deltaY: -60, ...point }, sessionId],
+    ])
+  })
+
+  it('distinguishes printable input, modifier shortcuts and key release', async () => {
+    const cdp = pipe()
+    const key = { kind: 'key' as const, key: 'a', code: 'KeyA', keyCode: 65, modifiers: 0 }
+    await sendBrowserPageInput(cdp, sessionId, { ...key, phase: 'down', text: 'a' })
+    await sendBrowserPageInput(cdp, sessionId, { ...key, phase: 'down', modifiers: 2, repeat: true })
+    await sendBrowserPageInput(cdp, sessionId, { ...key, phase: 'up', modifiers: 2 })
+    expect(cdp.send.mock.calls).toEqual([
+      ['Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, text: 'a', modifiers: 0, isKeypad: false }, sessionId],
+      ['Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, autoRepeat: true, modifiers: 2, isKeypad: false }, sessionId],
+      ['Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 2, isKeypad: false }, sessionId],
+    ])
+  })
+
+  it('sends Unicode text and an empty prompt response using the dedicated CDP methods', async () => {
+    const cdp = pipe()
+    await sendBrowserPageInput(cdp, sessionId, { kind: 'text', text: '中文🍵' })
+    await sendBrowserPageInput(cdp, sessionId, { kind: 'dialog', accept: true, promptText: '' })
+    expect(cdp.send.mock.calls).toEqual([
+      ['Input.insertText', { text: '中文🍵' }, sessionId],
+      ['Page.handleJavaScriptDialog', { accept: true, promptText: '' }, sessionId],
+    ])
+  })
+})

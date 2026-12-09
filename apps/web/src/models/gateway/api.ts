@@ -148,6 +148,7 @@ const runtimeLogoutStorageKey = `keiko.gateway.logged-out.v2:${gatewayAddress}`
 let gatewayInstanceId: string | undefined
 let pendingAuthInstanceId: string | undefined
 let gatewayHomeDirectory: string | null = null
+let managedBrowserAvailable = false
 let extensionDocumentUsed = false
 let runtimeLoggedOut = typeof location !== 'undefined' && new URL(location.href).searchParams.get('keiko_logout') === '1'
 try {
@@ -195,6 +196,15 @@ export function getGatewayAddress(): string {
 /** 返回最近一次 Gateway 状态响应提供的宿主机用户主目录真实路径（`~`）。 */
 export function getGatewayHomeDirectory(): string | null {
   return gatewayHomeDirectory
+}
+
+/** 已验证的 Gateway 是否公开托管浏览器 API；宿主能否启动由浏览器状态单独报告。 */
+export function isManagedBrowserAvailable(): boolean { return managedBrowserAvailable }
+
+function rememberGatewayStatus(status: GatewayStatusResponse): void {
+  bindGatewayInstance(status.instanceId)
+  if (status.homeDirectory) gatewayHomeDirectory = status.homeDirectory
+  managedBrowserAvailable = status.capabilities.includes('managed-browser')
 }
 
 /** 页面只属于一个持久实例；同地址切换到其他实例时清除当前实例凭据并重建整个文档。 */
@@ -318,8 +328,7 @@ export async function connectGateway(token: string): Promise<void> {
     token: normalizedToken,
     clientId: 'web',
   }).status()
-  bindGatewayInstance(status.instanceId)
-  gatewayHomeDirectory = status.homeDirectory ?? null
+  rememberGatewayStatus(status)
   gatewayToken = normalizedToken
   gatewayCredentialKind = 'gateway-token'
   gatewayUserId = undefined
@@ -355,6 +364,7 @@ export function clearGatewayToken(options: ClearGatewayTokenOptions = {}): boole
   gatewayCredentialKind = undefined
   gatewayUserId = undefined
   gatewayHomeDirectory = null
+  managedBrowserAvailable = false
   pendingAuthInstanceId = undefined
   clearLegacySessionToken()
   if (runtimeToken) {
@@ -450,8 +460,7 @@ export function checkHealth(): Promise<{ status: string; service: string; ready:
 /** 获取认证状态并核对本页面的持久实例归属；实例变化要求重建文档。 */
 export async function getGatewayStatus(signal?: AbortSignal): Promise<GatewayStatusResponse> {
   const status = await gatewayClient.status(signal)
-  bindGatewayInstance(status.instanceId)
-  if (status.homeDirectory) gatewayHomeDirectory = status.homeDirectory
+  rememberGatewayStatus(status)
   return status
 }
 
@@ -938,8 +947,7 @@ export async function loginWithPassword(input: LoginInput, signal?: AbortSignal)
     token: normalizedToken,
     clientId: 'web',
   }).status(signal)
-  bindGatewayInstance(status.instanceId)
-  gatewayHomeDirectory = status.homeDirectory ?? null
+  rememberGatewayStatus(status)
   gatewayToken = normalizedToken
   gatewayCredentialKind = 'user'
   gatewayUserId = result.principal.userId
@@ -964,8 +972,7 @@ export async function bootstrapAdminAccount(input: BootstrapAdminInput): Promise
       token: normalizedToken,
       clientId: 'web',
     }).status()
-    bindGatewayInstance(status.instanceId)
-    gatewayHomeDirectory = status.homeDirectory ?? null
+    rememberGatewayStatus(status)
     targetInstanceId = status.instanceId
   }
   gatewayToken = normalizedToken

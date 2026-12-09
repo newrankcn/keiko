@@ -1,0 +1,311 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import type {
+  BrowserControlOwner, BrowserReleaseInput, BrowserStreamMode, BrowserStreamTicket,
+  BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult, GatewayHttpErrorName,
+} from '@keiko/protocol/gateway'
+
+const TICKET_TTL_MS = 30_000
+const RECONNECT_GRACE_MS = 10_000
+const MAX_TICKETS = 64
+const MAX_STREAMS = 8
+const MAX_QUEUED_INPUTS = 24
+
+/** 从受信认证入口构造；authenticationId 绑定当前凭据，permits 必须重新校验权限与有效期。 */
+export interface BrowserAccessActor {
+  readonly userId: string
+  readonly label: string
+  readonly authenticationId: string
+  readonly permits: (mode: BrowserStreamMode) => boolean
+}
+
+/** 已接入的流身份；模式和连接 ID 由服务端决定，不接受客户端自报。 */
+export interface BrowserStreamHandle {
+  readonly id: string
+  readonly mode: BrowserStreamMode
+}
+
+interface Lease {
+  readonly actor: BrowserAccessActor
+  readonly clientId: string
+  readonly epoch: number
+  readonly acquiredAt: string
+  streamId: string | null
+}
+
+interface Ticket {
+  readonly actor: BrowserAccessActor
+  readonly input: BrowserStreamTicketInput
+  readonly origin: string
+  readonly expiresAt: number
+}
+
+interface Stream extends BrowserStreamHandle {
+  readonly actor: BrowserAccessActor
+  readonly close: () => void
+}
+
+/** 以当前 Bearer 凭据定位该登录持有的画面连接与租约。 */
+export function browserAuthenticationId(token: string): string {
+  return createHash('sha256').update(token).digest('hex')
+}
+
+function hasAccess(actor: BrowserAccessActor, mode: BrowserStreamMode): boolean {
+  try { return actor.permits(mode) } catch { return false }
+}
+
+/** 固定业务错误不携带凭据、页面地址或输入内容。 */
+export class BrowserAccessError extends Error {
+  readonly code: GatewayHttpErrorName
+
+  constructor(code: GatewayHttpErrorName) {
+    super(code)
+    this.code = code
+  }
+}
+
+/** 实例内的租约、一次性票据和写入屏障；调试命令、Origin 白名单与传输由调用方负责。 */
+export class BrowserAccess {
+  private readonly tickets = new Map<string, Ticket>()
+  private readonly streams = new Map<string, Stream>()
+  private generation = 0
+  private running = false
+  private epoch: number
+  private lease: Lease | undefined
+  private leaseTimer: ReturnType<typeof setTimeout> | undefined
+  private transfer?: { readonly actor: BrowserAccessActor; revoked: boolean }
+  private inputTail = Promise.resolve()
+  private queuedInputs = 0
+  private dialogInput: Promise<void> | undefined
+  private inputDrain: Promise<void> | undefined
+  private readonly onChange: () => void
+  private readonly settleInput: (pending: Promise<void>) => Promise<void>
+
+  constructor(onChange: () => void, settleInput: (pending: Promise<void>) => Promise<void> = pending => pending, previousEpoch = 0) {
+    this.onChange = onChange
+    this.settleInput = settleInput
+    this.epoch = previousEpoch
+  }
+
+  /** 新进程准备就绪后启用；调用方须在上一代 deactivate 已收口后调用。 */
+  activate(): void {
+    if (this.running) return
+    this.generation++
+    this.running = true
+  }
+
+  /** 立即关闭准入、票据和连接；等在途命令收口后才允许调用方启动下一代。 */
+  async deactivate(): Promise<void> {
+    this.running = false
+    this.tickets.clear()
+    this.revokeLease()
+    for (const id of this.streams.keys()) this.dropStream(id)
+    this.onChange()
+    await this.drainInput()
+  }
+
+  get owner(): BrowserControlOwner {
+    const lease = this.lease
+    return lease
+      ? { kind: 'user', epoch: lease.epoch, userId: lease.actor.userId, label: lease.actor.label, acquiredAt: lease.acquiredAt }
+      : { kind: 'idle', epoch: this.epoch }
+  }
+
+  get viewerCount(): number { return this.streams.size }
+
+  /** 同一登录凭据和页面幂等接管；抢占先关闭旧写连接，再等已分发命令收口。 */
+  async takeover(actor: BrowserAccessActor, input: BrowserTakeoverInput): Promise<BrowserTakeoverResult> {
+    this.requireAccess(actor, 'control')
+    const generation = this.generation
+    this.sweep()
+    if (this.transfer) throw new BrowserAccessError('BROWSER_BUSY')
+    if (this.lease && this.ownsLease(actor, input.clientId)) return { leaseEpoch: this.lease.epoch }
+    if (this.lease && input.force !== true) throw new BrowserAccessError('BROWSER_BUSY')
+    const transfer = { actor, revoked: false }
+    this.transfer = transfer
+    try {
+      this.revokeLease()
+      await this.drainInput()
+      if (generation !== this.generation) throw new BrowserAccessError('BROWSER_NOT_RUNNING')
+      if (transfer.revoked) throw new BrowserAccessError('PERMISSION_DENIED')
+      this.requireAccess(actor, 'control')
+      this.lease = { actor, clientId: input.clientId, epoch: ++this.epoch, acquiredAt: new Date().toISOString(), streamId: null }
+      this.setLeaseTimer()
+      this.onChange()
+      return { leaseEpoch: this.epoch }
+    } finally {
+      this.transfer = undefined
+    }
+  }
+
+  /** 迟到的释放只能作用于持有者及其原始租约代际。 */
+  release(actor: BrowserAccessActor, input: BrowserReleaseInput): void {
+    this.requireAccess(actor, 'control')
+    if (!this.ownsLease(actor, input.clientId, input.leaseEpoch)) throw new BrowserAccessError('BROWSER_TAKEOVER_REQUIRED')
+    this.revokeLease()
+  }
+
+  /** Origin 必须由认证传输按白名单判定；票据只存内存，不携带长期凭据。 */
+  issue(actor: BrowserAccessActor, input: BrowserStreamTicketInput, origin: string): BrowserStreamTicket {
+    this.requireAccess(actor, input.mode)
+    if (!origin) throw new BrowserAccessError('FORBIDDEN_CORS')
+    if (input.mode === 'control' && !this.ownsLease(actor, input.clientId, input.leaseEpoch)) {
+      throw new BrowserAccessError('BROWSER_TAKEOVER_REQUIRED')
+    }
+    const now = Date.now()
+    for (const [value, ticket] of this.tickets) if (ticket.expiresAt <= now) this.tickets.delete(value)
+    if (this.tickets.size >= MAX_TICKETS) throw new BrowserAccessError('BROWSER_STREAM_LIMIT')
+    const ticket = randomBytes(32).toString('base64url')
+    const expiresAt = now + TICKET_TTL_MS
+    this.tickets.set(ticket, { actor, input: { ...input }, origin, expiresAt })
+    return { ticket, mode: input.mode, expiresAt: new Date(expiresAt).toISOString() }
+  }
+
+  /** 单次消费后即删除，即使升级被拒绝。回调由传输关闭 socket，不得重新开启准入。 */
+  connect(value: string, origin: string, close: () => void): BrowserStreamHandle {
+    const ticket = this.tickets.get(value)
+    this.tickets.delete(value)
+    if (!this.running || !ticket || ticket.expiresAt <= Date.now() || ticket.origin !== origin || !hasAccess(ticket.actor, ticket.input.mode)) {
+      throw new BrowserAccessError('BROWSER_STREAM_TICKET_INVALID')
+    }
+    const mode = ticket.input.mode
+    if (mode === 'control') {
+      if (ticket.input.mode !== 'control' || !this.ownsLease(ticket.actor, ticket.input.clientId, ticket.input.leaseEpoch)) {
+        throw new BrowserAccessError('BROWSER_STREAM_TICKET_INVALID')
+      }
+      if (this.lease?.streamId) throw new BrowserAccessError('BROWSER_BUSY')
+    }
+    if (this.streams.size >= MAX_STREAMS) throw new BrowserAccessError('BROWSER_STREAM_LIMIT')
+    const id = randomUUID()
+    this.streams.set(id, { id, mode, actor: ticket.actor, close })
+    if (mode === 'control' && this.lease) {
+      this.lease.streamId = id
+      this.clearLeaseTimer()
+    }
+    this.onChange()
+    return { id, mode }
+  }
+
+  /** 断线后给原页面短暂重连时间；只有仍持有该连接的租约会受影响。 */
+  disconnect(id: string): void {
+    if (!this.streams.delete(id)) return
+    if (this.lease?.streamId === id) {
+      this.lease.streamId = null
+      this.setLeaseTimer()
+    }
+    this.onChange()
+  }
+
+  /** 退出登录时撤销该凭据已签发的票据、画面连接和在途接管。 */
+  disconnectAuthentication(authenticationId: string): void {
+    if (this.transfer?.actor.authenticationId === authenticationId) this.transfer.revoked = true
+    for (const [value, ticket] of this.tickets) {
+      if (ticket.actor.authenticationId === authenticationId) this.tickets.delete(value)
+    }
+    if (this.lease?.actor.authenticationId === authenticationId) this.revokeLease()
+    let changed = false
+    for (const [id, stream] of this.streams) {
+      if (stream.actor.authenticationId !== authenticationId) continue
+      this.dropStream(id)
+      changed = true
+    }
+    if (changed) this.onChange()
+  }
+
+  /** 由流心跳及状态广播定期触发，清理权限失效的观察者和控制者。 */
+  sweep(): void {
+    if (this.lease && !hasAccess(this.lease.actor, 'control')) this.revokeLease()
+    for (const [id, stream] of this.streams) {
+      if (!hasAccess(stream.actor, stream.mode)) {
+        if (this.lease?.streamId === id) this.revokeLease()
+        else { this.dropStream(id); this.onChange() }
+      }
+    }
+  }
+
+  /** 输入有界、串行；真正分发前再次检查连接和权限。动作内须同步校验页面代际再发送命令。 */
+  async dispatch<T>(streamId: string, execute: () => Promise<T>): Promise<T> {
+    this.requireWriter(streamId)
+    if (this.queuedInputs >= MAX_QUEUED_INPUTS) throw new BrowserAccessError('BROWSER_BUSY')
+    this.queuedInputs++
+    const result = this.inputTail.then(() => {
+      this.requireWriter(streamId)
+      return execute()
+    })
+    const done = () => { this.queuedInputs-- }
+    this.inputTail = result.then(done, done)
+    return result
+  }
+
+  /** 对话框会阻塞触发它的输入命令。保留一个同样受租约校验的回复位置，由调用方限定在当前对话框。 */
+  async respondToDialog<T>(streamId: string, execute: () => Promise<T>): Promise<T> {
+    this.requireWriter(streamId)
+    if (this.dialogInput) throw new BrowserAccessError('BROWSER_BUSY')
+    const result = Promise.resolve().then(() => {
+      this.requireWriter(streamId)
+      return execute()
+    })
+    const done = () => { this.dialogInput = undefined }
+    this.dialogInput = result.then(done, done)
+    return result
+  }
+
+  private drainInput(): Promise<void> {
+    return this.inputDrain ??= this.settleDispatchedInput().finally(() => { this.inputDrain = undefined })
+  }
+
+  private async settleDispatchedInput(): Promise<void> {
+    await this.dialogInput
+    await this.settleInput(this.inputTail)
+  }
+
+  private requireAccess(actor: BrowserAccessActor, mode: BrowserStreamMode): void {
+    if (!hasAccess(actor, mode)) throw new BrowserAccessError('PERMISSION_DENIED')
+    if (!this.running) throw new BrowserAccessError('BROWSER_NOT_RUNNING')
+  }
+
+  private requireWriter(streamId: string): void {
+    const stream = this.streams.get(streamId)
+    if (!this.running || this.transfer || stream?.mode !== 'control' || this.lease?.streamId !== streamId) {
+      throw new BrowserAccessError('BROWSER_TAKEOVER_REQUIRED')
+    }
+    if (!hasAccess(stream.actor, 'control')) {
+      this.revokeLease()
+      throw new BrowserAccessError('PERMISSION_DENIED')
+    }
+  }
+
+  private ownsLease(actor: BrowserAccessActor, clientId: string, epoch?: number): boolean {
+    const lease = this.lease
+    return lease !== undefined && lease.clientId === clientId && lease.actor.userId === actor.userId &&
+      lease.actor.authenticationId === actor.authenticationId && (epoch === undefined || lease.epoch === epoch)
+  }
+
+  private clearLeaseTimer(): void {
+    clearTimeout(this.leaseTimer)
+    this.leaseTimer = undefined
+  }
+
+  private setLeaseTimer(): void {
+    this.clearLeaseTimer()
+    this.leaseTimer = setTimeout(() => this.revokeLease(), RECONNECT_GRACE_MS)
+    this.leaseTimer.unref()
+  }
+
+  private revokeLease(): void {
+    const lease = this.lease
+    if (!lease) return
+    this.lease = undefined
+    this.epoch++
+    this.clearLeaseTimer()
+    for (const [value, ticket] of this.tickets) if (ticket.input.mode === 'control') this.tickets.delete(value)
+    if (lease.streamId) this.dropStream(lease.streamId)
+    this.onChange()
+  }
+
+  private dropStream(id: string): void {
+    const stream = this.streams.get(id)
+    if (!stream) return
+    this.streams.delete(id)
+    try { stream.close() } catch { /* 传输收尾错误不阻塞撤权或其他连接回收。 */ }
+  }
+}
