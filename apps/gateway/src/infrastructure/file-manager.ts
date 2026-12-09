@@ -1,9 +1,11 @@
 import crypto from 'node:crypto'
-import { constants, type Stats } from 'node:fs'
-import { chmod, lstat, mkdir, open, opendir, realpath, rename, rm, rmdir, unlink } from 'node:fs/promises'
+import { constants, type BigIntStats, type Stats } from 'node:fs'
+import { chmod, link, lstat, mkdir, open, opendir, realpath, rename, rm, rmdir, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import {
   FILE_MANAGER_MAX_BYTES,
+  FILE_MANAGER_UPLOAD_MAX_BYTES,
+  getGatewayHttpError,
   type DeleteFileEntryResult,
   type DirectoryListing,
   type FileDocument,
@@ -11,6 +13,8 @@ import {
   type FileSearchMatch,
   type FileSearchResult,
   type FileSearchRootError,
+  type FileUploadInput,
+  type FileUploadResult,
   type FileWriteResult,
   type RenameFileEntryResult,
 } from '@keiko/protocol/gateway'
@@ -37,6 +41,22 @@ const SEARCH_SKIPPED_DIRECTORIES = new Set([
   '.turbo',
 ])
 const WINDOWS_ILLEGAL_NAME = /[<>:"|?*]/
+const WINDOWS_RESERVED_UPLOAD_NAME = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|$)/i
+const UPLOAD_OPEN_FLAGS = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW
+let pendingFileCommit: Promise<void> = Promise.resolve()
+
+/** 上传与文本替换共用提交锁；不按路径字符串分锁，以免同一卷的不同名称拼写绕过复核。 */
+async function withFileCommit<T>(commit: () => Promise<T>): Promise<T> {
+  const previous = pendingFileCommit
+  let release!: () => void
+  pendingFileCommit = new Promise<void>((resolve) => { release = resolve })
+  try {
+    await previous
+    return await commit()
+  } finally {
+    release()
+  }
+}
 
 /** 按路径段判断目录包含关系，避免相似前缀绕过目录边界。 */
 export function isPathWithinRoot(root: string, target: string): boolean {
@@ -68,7 +88,7 @@ function validateFileNameSegment(segment: string, forCreation: boolean): void {
  * 解析并校验文件管理器根目录；支持宿主机绝对路径与 `~` / `~/...` 展开。
  * 独立于工作区策略且不设特权或排除目录，仅校验目录真实存在且可访问。
  */
-export async function resolveFileManagerRoot(rawRoot: unknown): Promise<string> {
+export async function resolveFileManagerRoot(rawRoot: unknown, options: { preserveWhitespace?: boolean } = {}): Promise<string> {
   if (
     typeof rawRoot !== 'string' ||
     !rawRoot.trim() ||
@@ -78,7 +98,7 @@ export async function resolveFileManagerRoot(rawRoot: unknown): Promise<string> 
   ) {
     throw fileError('INVALID_ARGUMENTS', 'root 必须为有效的宿主绝对路径或 ~ 开头目录路径')
   }
-  const expanded = expandTilde(rawRoot.trim())
+  const expanded = expandTilde(options.preserveWhitespace ? rawRoot : rawRoot.trim())
   if (!path.isAbsolute(expanded)) {
     throw fileError('INVALID_PATH', 'root 必须为有效的宿主绝对路径或 ~ 开头目录路径')
   }
@@ -211,13 +231,14 @@ async function walkExistingChain(
   return { targetPath: current, stat: null }
 }
 
-/** 逐层确保父目录存在（不跟随符号链接）。 */
+/** 逐层确保父目录存在（不跟随符号链接）；baseDirectory 是已校验且不可自动重建的起点。 */
 async function ensureParentDirectories(
   root: string,
   parentSegments: readonly string[],
+  { baseDirectory = root, signal }: { baseDirectory?: string; signal?: AbortSignal } = {},
 ): Promise<string> {
   await assertRootClean(root)
-  let current = root
+  let current = baseDirectory
   for (const segment of parentSegments) {
     current = path.join(current, segment)
     if (!isPathWithinRoot(root, current)) {
@@ -230,6 +251,7 @@ async function ensureParentDirectories(
       if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw mapFsError(cause, '无法创建父目录')
     }
     if (!existing) {
+      signal?.throwIfAborted()
       try {
         await mkdir(current)
       } catch (cause) {
@@ -547,31 +569,27 @@ export async function writeFileDocument(
       throw fileError('PATH_ESCAPE', '目标路径超出当前根目录范围')
     }
     const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW
-    let handle: Awaited<ReturnType<typeof open>>
-    try {
-      handle = await open(targetPath, flags, 0o666)
-    } catch (cause) {
-      const code = (cause as NodeJS.ErrnoException).code
-      if (code === 'EEXIST') throw fileError('FILE_ALREADY_EXISTS', '目标文件或目录已存在', cause)
-      throw mapFsError(cause, '无法创建文件，请检查目录权限')
-    }
-    try {
-      await handle.writeFile(payload)
-      await handle.sync()
-      const stat = await handle.stat()
-      return {
-        created: true,
-        result: {
-          root,
-          relativePath,
-          path: targetPath,
-          bytes: payload.length,
-          mtimeMs: stat.mtimeMs,
-          revision: hashBytes(payload),
-        },
+    // 文本新建直接打开目标文件；写完前不允许上传替换这个仍在写入的 inode。
+    const stat = await withFileCommit(async () => {
+      let handle: Awaited<ReturnType<typeof open>>
+      try {
+        handle = await open(targetPath, flags, 0o666)
+      } catch (cause) {
+        const code = (cause as NodeJS.ErrnoException).code
+        if (code === 'EEXIST') throw fileError('FILE_ALREADY_EXISTS', '目标文件或目录已存在', cause)
+        throw mapFsError(cause, '无法创建文件，请检查目录权限')
       }
-    } finally {
-      await handle.close()
+      try {
+        await handle.writeFile(payload)
+        await handle.sync()
+        return await handle.stat()
+      } finally {
+        await handle.close()
+      }
+    })
+    return {
+      created: true,
+      result: { root, relativePath, path: targetPath, bytes: payload.length, mtimeMs: stat.mtimeMs, revision: hashBytes(payload) },
     }
   }
 
@@ -612,26 +630,31 @@ export async function writeFileDocument(
     if (process.platform !== 'win32' && current.mode) {
       await chmod(tempPath, current.mode)
     }
-    const latestStat = await lstat(targetPath)
-    if (
-      latestStat.isSymbolicLink() ||
-      !latestStat.isFile() ||
-      latestStat.dev !== current.dev ||
-      latestStat.ino !== current.ino ||
-      latestStat.size !== current.bytes.length ||
-      latestStat.mtimeMs !== current.mtimeMs
-    ) {
+    const outcome = await withFileCommit(async () => {
+      const latestStat = await lstat(targetPath)
+      if (
+        latestStat.isSymbolicLink() ||
+        !latestStat.isFile() ||
+        latestStat.dev !== current.dev ||
+        latestStat.ino !== current.ino ||
+        latestStat.size !== current.bytes.length ||
+        latestStat.mtimeMs !== current.mtimeMs
+      ) {
+        return { saved: false as const, stat: latestStat }
+      }
+      await rename(tempPath, targetPath)
+      committed = true
+      return { saved: true as const, stat: await lstat(targetPath) }
+    })
+    if (!outcome.saved) {
       let latestRevision: string | undefined
       try {
-        latestRevision = (await readRegularUtf8File(root, targetPath, latestStat)).revision
+        latestRevision = (await readRegularUtf8File(root, targetPath, outcome.stat)).revision
       } catch {
         // 读取最新修订失败时不掩盖版本冲突事实。
       }
       throw resourceVersionConflict('文件在保存前被外部修改，本次保存未生效。请刷新最新内容后再合并。', latestRevision)
     }
-    await rename(tempPath, targetPath)
-    committed = true
-    const finalStat = await lstat(targetPath)
     return {
       created: false,
       result: {
@@ -639,7 +662,7 @@ export async function writeFileDocument(
         relativePath,
         path: targetPath,
         bytes: payload.length,
-        mtimeMs: finalStat.mtimeMs,
+        mtimeMs: outcome.stat.mtimeMs,
         revision: hashBytes(payload),
       },
     }
@@ -650,6 +673,195 @@ export async function writeFileDocument(
     if (!committed) {
       await unlink(tempPath).catch(() => undefined)
     }
+  }
+}
+
+function normalizeUploadPath(raw: string, allowEmpty = false): string[] {
+  if (raw.includes('\\') || raw.endsWith('/')) {
+    throw fileError('INVALID_ARGUMENTS', '上传路径不能含反斜杠或空段')
+  }
+  const segments = normalizeRelativePath(raw, { allowEmpty, forCreation: true })
+  if (process.platform === 'win32' && segments.some((segment) => WINDOWS_RESERVED_UPLOAD_NAME.test(segment))) {
+    throw fileError('INVALID_ARGUMENTS', '上传路径包含系统保留名称')
+  }
+  return segments
+}
+
+async function uploadStat(targetPath: string): Promise<BigIntStats | undefined> {
+  try {
+    return await lstat(targetPath, { bigint: true })
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause
+    return undefined
+  }
+}
+
+async function uploadDirectory(root: string, segments: readonly string[]): Promise<{ path: string; stat: BigIntStats }> {
+  const { targetPath, stat } = await walkExistingChain(root, segments).catch((cause: unknown) => {
+    const code = (cause as NodeJS.ErrnoException).code
+    if (code === 'FILE_NOT_FOUND' || code === 'PARENT_DIRECTORY_NOT_FOUND') {
+      throw fileError('DIRECTORY_NOT_FOUND', '上传目录不存在', cause)
+    }
+    throw cause
+  })
+  const current = await uploadStat(targetPath)
+  if (!current) throw fileError('DIRECTORY_NOT_FOUND', '上传目录不存在')
+  if (current.isSymbolicLink()) throw fileError('PATH_ESCAPE', '不能通过符号链接上传')
+  if (!stat?.isDirectory() || !current.isDirectory()) throw fileError('INVALID_PATH', '上传目标不是目录')
+  if (stat.dev !== Number(current.dev) || stat.ino !== Number(current.ino)) {
+    throw fileError('INVALID_PATH', '上传目录已变化，请刷新后重试')
+  }
+  return { path: targetPath, stat: current }
+}
+
+function sameUploadEntry(left: BigIntStats, right: BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino
+}
+
+/** 上传版本只标识目标路径和元数据快照，不读取旧文件，也不与文本 ETag 互用。 */
+function uploadRevision(targetPath: string, parent: BigIntStats, stat: BigIntStats): string {
+  const snapshot = [
+    targetPath, parent.dev, parent.ino,
+    stat.dev, stat.ino, stat.birthtimeNs, stat.size, stat.mode, stat.mtimeNs, stat.ctimeNs,
+  ].join('\0')
+  return `upload-${crypto.createHash('sha256').update(snapshot).digest('hex')}`
+}
+
+function assertUploadPrecondition(
+  targetPath: string,
+  parent: BigIntStats,
+  current: BigIntStats | undefined,
+  expected: string | null,
+): void {
+  if (current?.isSymbolicLink()) throw fileError('PATH_ESCAPE', '不能覆盖符号链接')
+  if (current && !current.isFile()) throw fileError('FILE_ALREADY_EXISTS', '同名目标不是可覆盖的普通文件')
+  const revision = current && uploadRevision(targetPath, parent, current)
+  if (expected === null) {
+    if (revision) {
+      throw Object.assign(fileError('FILE_ALREADY_EXISTS', '已存在同名文件'), { currentRevision: revision })
+    }
+  } else if (revision !== expected) {
+    throw resourceVersionConflict('文件已被修改、移动或删除，本次上传未覆盖该文件', revision)
+  }
+}
+
+/** 原样提交单个文件：只补齐文件自己的子目录，完整暂存后再按版本发布；取消不回滚已发布文件。 */
+export async function uploadFile(
+  input: FileUploadInput,
+  bytes: Buffer,
+  signal?: AbortSignal,
+): Promise<FileUploadResult> {
+  if (bytes.length > FILE_MANAGER_UPLOAD_MAX_BYTES) {
+    throw fileError('UPLOAD_TOO_LARGE', getGatewayHttpError('UPLOAD_TOO_LARGE').message)
+  }
+  const directorySegments = normalizeUploadPath(input.directory ?? '', true)
+  const fileSegments = normalizeUploadPath(input.path)
+  const relativePath = [...directorySegments, ...fileSegments].join('/')
+  if (relativePath.length > 4096) throw fileError('INVALID_ARGUMENTS', '上传路径超过长度限制')
+  const nestedSegments = fileSegments.slice(0, -1)
+  const parentSegments = [...directorySegments, ...nestedSegments]
+  const name = fileSegments[fileSegments.length - 1]!
+  const overwritten = input.expectedRevision !== null
+  signal?.throwIfAborted()
+
+  try {
+    // 根行可能来自真实路径回显；不能把目录名末尾的空格裁成另一个宿主目录。
+    const root = await resolveFileManagerRoot(input.root, { preserveWhitespace: true })
+    const selected = await uploadDirectory(root, directorySegments)
+    if (!overwritten && nestedSegments.length) {
+      await ensureParentDirectories(root, nestedSegments, { baseDirectory: selected.path, signal })
+    }
+    const parent = nestedSegments.length ? await uploadDirectory(root, parentSegments) : selected
+    const targetPath = path.join(parent.path, name)
+    if (!isPathWithinRoot(selected.path, targetPath)) throw fileError('PATH_ESCAPE', '上传路径超出所选目录')
+    const current = await uploadStat(targetPath)
+    assertUploadPrecondition(targetPath, parent.stat, current, input.expectedRevision)
+
+    const verifyDirectories = async () => {
+      const latestSelected = await uploadDirectory(root, directorySegments)
+      const latestParent = nestedSegments.length ? await uploadDirectory(root, parentSegments) : latestSelected
+      if (!sameUploadEntry(selected.stat, latestSelected.stat) || !sameUploadEntry(parent.stat, latestParent.stat)) {
+        if (overwritten) throw resourceVersionConflict('上传目录已变化，本次上传未覆盖该文件')
+        throw fileError('INVALID_PATH', '上传目录已变化，请刷新后重试')
+      }
+    }
+    const tempPath = path.join(parent.path, `.keiko-upload-${crypto.randomUUID()}.tmp`)
+    let ownedTemp: BigIntStats | undefined
+    let renamed = false
+    try {
+      await verifyDirectories()
+      signal?.throwIfAborted()
+      const handle = await open(tempPath, UPLOAD_OPEN_FLAGS, 0o600)
+      let staged: BigIntStats
+      try {
+        ownedTemp = await handle.stat({ bigint: true })
+        signal?.throwIfAborted()
+        await handle.writeFile(bytes)
+        if (current && process.platform !== 'win32') await handle.chmod(Number(current.mode & 0o777n))
+        await handle.sync()
+        staged = await handle.stat({ bigint: true })
+      } finally {
+        await handle.close()
+      }
+
+      await withFileCommit(async () => {
+        signal?.throwIfAborted()
+        await verifyDirectories()
+        const liveTemp = await uploadStat(tempPath)
+        if (!liveTemp?.isFile() || !sameUploadEntry(staged, liveTemp) || liveTemp.size !== BigInt(bytes.length)
+          || liveTemp.mtimeNs !== staged.mtimeNs || liveTemp.ctimeNs !== staged.ctimeNs) {
+          throw fileError('INVALID_PATH', '上传暂存文件已变化，未提交')
+        }
+        const latest = await uploadStat(targetPath)
+        assertUploadPrecondition(targetPath, parent.stat, latest, input.expectedRevision)
+        signal?.throwIfAborted()
+        if (overwritten) {
+          await rename(tempPath, targetPath)
+          renamed = true
+          return
+        }
+        try {
+          // link 在目标已存在时原子失败；不能用可能覆盖目标的 rename 降级。
+          await link(tempPath, targetPath)
+        } catch (cause) {
+          const code = (cause as NodeJS.ErrnoException).code
+          if (code === 'EEXIST') {
+            assertUploadPrecondition(targetPath, parent.stat, await uploadStat(targetPath), null)
+            throw fileError('FILE_ALREADY_EXISTS', '目标名称刚被占用，请刷新后重试', cause)
+          }
+          if (code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS' || code === 'EXDEV') {
+            throw fileError('INVALID_PATH', '目标磁盘不支持安全新建文件，请选择其他位置', cause)
+          }
+          throw cause
+        }
+      })
+      return {
+        name,
+        relativePath,
+        path: targetPath,
+        kind: 'file',
+        size: bytes.length,
+        mtimeMs: Number(staged.mtimeNs) / 1e6,
+        overwritten,
+      }
+    } finally {
+      if (ownedTemp && !renamed) {
+        try {
+          await verifyDirectories()
+          const remaining = await uploadStat(tempPath)
+          if (remaining?.isFile() && sameUploadEntry(ownedTemp, remaining)) await unlink(tempPath)
+        } catch {
+          // 仅清理仍可确认归属的暂存文件；清理失败不改变发布结果或掩盖原始失败。
+        }
+      }
+    }
+  } catch (cause) {
+    signal?.throwIfAborted()
+    const error = mapFsError(cause, '上传文件未保存，请检查磁盘空间、权限或目标位置')
+    if (overwritten && ['FILE_NOT_FOUND', 'DIRECTORY_NOT_FOUND', 'PARENT_DIRECTORY_NOT_FOUND'].includes(error.code)) {
+      throw resourceVersionConflict('文件或所在目录已被移动或删除，本次上传未覆盖该文件')
+    }
+    throw error
   }
 }
 
@@ -903,6 +1115,7 @@ export async function deleteFileEntry(
   throw fileError('INVALID_PATH', '仅支持删除普通文件或文件夹')
 }
 
+
 async function isDirectoryNonEmpty(directory: string): Promise<boolean> {
   const dir = await opendir(directory)
   try {
@@ -964,6 +1177,7 @@ function mapFsError(cause: unknown, fallbackMessage: string): Error & { code: st
       'PARENT_DIRECTORY_NOT_FOUND',
       'FILE_ALREADY_EXISTS',
       'FILE_TOO_LARGE',
+      'UPLOAD_TOO_LARGE',
       'FILE_NOT_TEXT',
       'DIRECTORY_NOT_EMPTY',
       'RESOURCE_VERSION_CONFLICT',

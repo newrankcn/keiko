@@ -98,6 +98,8 @@ export const GATEWAY_HTTP_ERRORS = {
   FILE_TOO_LARGE: { code: 50415, status: 413, message: '文件超过 512 KiB 读写限制' },
   FILE_NOT_TEXT: { code: 50416, status: 415, message: '文件不是可编辑的 UTF-8 文本' },
   DIRECTORY_NOT_EMPTY: { code: 50417, status: 409, message: '目录非空，请确认后递归删除' },
+  UPLOAD_TOO_LARGE: { code: 50418, status: 413, message: '上传文件超过 10 MiB 大小限制' },
+  UPLOAD_BUSY: { code: 50419, status: 503, message: '文件上传繁忙，本次未写入' },
   // 50500–50599：Session
   SESSION_NOT_FOUND: { code: 50501, status: 404, message: '会话不存在' },
   SESSION_BUSY: { code: 50502, status: 409, message: '会话正在使用，不能删除' },

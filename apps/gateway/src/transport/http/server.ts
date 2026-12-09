@@ -447,7 +447,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       writesAllowed: () => getGatewayStatus().state === 'ready' && deps.isBusinessReady?.() !== false && !deps.systemUpdates?.isBlocked(),
     })
     registerSystemRoutes(app, deps)
-    registerFileManagerRoutes(app)
+    await registerFileManagerRoutes(app)
     if (deps.gitCommits) {
       registerGitRoutes(app, {
         gitCommits: deps.gitCommits, workspaceService: deps.workspaceService, agentConfig: deps.agentConfig,
