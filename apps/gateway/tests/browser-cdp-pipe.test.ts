@@ -1,0 +1,130 @@
+import { PassThrough } from 'node:stream'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { BrowserCdpPipe } from '../src/infrastructure/browser/cdp-pipe.js'
+
+function endpoint() {
+  const outgoing = new PassThrough()
+  const incoming = new PassThrough()
+  const sent: unknown[] = []
+  outgoing.on('data', (chunk: Buffer) => sent.push(JSON.parse(chunk.subarray(0, -1).toString('utf8'))))
+  const pipe = new BrowserCdpPipe(outgoing, incoming)
+  return { pipe, incoming, outgoing, sent }
+}
+
+const record = (message: unknown) => Buffer.from(JSON.stringify(message) + '\0')
+
+afterEach(() => { vi.useRealTimers() })
+
+describe('BrowserCdpPipe', () => {
+  it('handles split UTF-8, multiple messages per chunk and out-of-order replies', async () => {
+    const { pipe, incoming, sent } = endpoint()
+    const event = vi.fn()
+    pipe.subscribe(event)
+    const browser = pipe.send('Browser.getVersion')
+    const page = pipe.send('Page.enable', undefined, 'page-1')
+    expect(sent).toEqual([
+      { id: 1, method: 'Browser.getVersion' },
+      { id: 2, method: 'Page.enable', sessionId: 'page-1' },
+    ])
+    const frame = record({ method: 'Page.javascriptDialogOpening', sessionId: 'page-1', params: { message: '中文' } })
+    const split = frame.indexOf('中文') + 1
+    incoming.write(frame.subarray(0, split))
+    expect(event).not.toHaveBeenCalled()
+    incoming.write(Buffer.concat([frame.subarray(split), record({ id: 2, sessionId: 'page-1', result: {} }), record({ id: 1, result: { product: 'Chrome' } })]))
+    await expect(page).resolves.toEqual({})
+    await expect(browser).resolves.toEqual({ product: 'Chrome' })
+    expect(event).toHaveBeenCalledWith({ method: 'Page.javascriptDialogOpening', sessionId: 'page-1', params: { message: '中文' } })
+    pipe.close()
+  })
+
+  it('rejects browser error details without exposing incoming data or blocking other commands', async () => {
+    const { pipe, incoming } = endpoint()
+    const rejected = pipe.send('Input.insertText', { text: '敏感内容' }, 'page-1')
+    incoming.write(record({ id: 1, sessionId: 'page-1', error: { code: -32000, message: '敏感内容' } }))
+    await expect(rejected).rejects.toThrow('Chrome 拒绝了调试命令')
+    const next = pipe.send('Browser.getVersion')
+    incoming.write(record({ id: 2, result: {} }))
+    await expect(next).resolves.toEqual({})
+    pipe.close()
+  })
+
+  it('closes both pipe ends on a reply for the wrong target or a record above the bound', async () => {
+    for (const data of [record({ id: 1, sessionId: 'wrong', result: {} }), Buffer.alloc(8 * 1024 * 1024 + 1)]) {
+      // 用非 NUL 字节检查没有分隔符的超长记录。
+      if (data.length > 8 * 1024 * 1024) data.fill(0x61)
+      const { pipe, incoming, outgoing } = endpoint()
+      const pending = pipe.send('Page.enable', undefined, 'page-1')
+      incoming.write(data)
+      await expect(pending).rejects.toThrow('管道消息无效')
+      expect(incoming.destroyed).toBe(true)
+      expect(outgoing.destroyed).toBe(true)
+    }
+  })
+
+  it('suspends only the triggering page command while waiting for a human dialog response', async () => {
+    vi.useFakeTimers()
+    const { pipe, incoming, sent } = endpoint()
+    const click = pipe.send('Input.dispatchMouseEvent', { type: 'mouseReleased' }, 'page-1')
+    incoming.write(record({ method: 'Page.javascriptDialogOpening', sessionId: 'page-1', params: { type: 'prompt' } }))
+    await vi.advanceTimersByTimeAsync(9_000)
+
+    const response = pipe.send('Page.handleJavaScriptDialog', { accept: true, promptText: '确认' }, 'page-1')
+    expect(sent.at(-1)).toMatchObject({ id: 2, method: 'Page.handleJavaScriptDialog', sessionId: 'page-1' })
+    incoming.write(Buffer.concat([
+      record({ method: 'Page.javascriptDialogClosed', sessionId: 'page-1' }),
+      record({ id: 2, sessionId: 'page-1', result: {} }),
+      record({ id: 1, sessionId: 'page-1', result: {} }),
+    ]))
+    await expect(Promise.all([click, response])).resolves.toEqual([{}, {}])
+    pipe.close()
+  })
+
+  it('resumes input timeout on target detachment and never pauses unrelated commands', async () => {
+    vi.useFakeTimers()
+    for (const detach of [true, false]) {
+      const { pipe, incoming } = endpoint()
+      const click = expect(pipe.send('Input.dispatchMouseEvent', {}, 'page-1')).rejects.toThrow('命令超时')
+      incoming.write(record({ method: 'Page.javascriptDialogOpening', sessionId: 'page-1' }))
+      const unrelated = detach ? undefined : expect(pipe.send('Browser.getVersion')).rejects.toThrow('命令超时')
+      if (detach) {
+        incoming.write(record({ method: 'Target.detachedFromTarget', params: { sessionId: 'page-1' } }))
+      }
+      await vi.advanceTimersByTimeAsync(8_000)
+      await Promise.all([click, unrelated])
+    }
+  })
+
+  it('cancels a dialog that opens during handover and waits for the original input result', async () => {
+    const { pipe, incoming, sent } = endpoint()
+    const click = pipe.send('Input.dispatchMouseEvent', {}, 'page-1')
+    const settled = vi.fn()
+    const release = pipe.settlePageInput(click.then(() => undefined)).then(settled)
+    incoming.write(record({ method: 'Page.javascriptDialogOpening', sessionId: 'page-1' }))
+    expect(sent.at(-1)).toEqual({ id: 2, method: 'Page.handleJavaScriptDialog', params: { accept: false }, sessionId: 'page-1' })
+    incoming.write(Buffer.concat([
+      record({ method: 'Page.javascriptDialogClosed', sessionId: 'page-1' }),
+      record({ id: 2, sessionId: 'page-1', result: {} }),
+    ]))
+    await Promise.resolve()
+    expect(settled).not.toHaveBeenCalled()
+    incoming.write(record({ id: 1, sessionId: 'page-1', result: {} }))
+    await release
+    expect(settled).toHaveBeenCalledOnce()
+    pipe.close()
+  })
+
+  it('fails closed on timeouts and EOF so unresolved commands cannot share a replacement session', async () => {
+    vi.useFakeTimers()
+    const { pipe, outgoing } = endpoint()
+    const timedOut = expect(pipe.send('Browser.getVersion')).rejects.toThrow('命令超时')
+    await vi.advanceTimersByTimeAsync(8_000)
+    await timedOut
+    await expect(pipe.send('Browser.getVersion')).rejects.toThrow('命令超时')
+    expect(outgoing.destroyed).toBe(true)
+
+    const replacement = endpoint()
+    const pending = expect(replacement.pipe.send('Browser.getVersion')).rejects.toThrow('管道已关闭')
+    replacement.incoming.end()
+    await pending
+  })
+})

@@ -5,6 +5,7 @@ import { registerTelemetryRoutes } from './routes/telemetry.js'
 import crypto from 'node:crypto'
 import cors from '@fastify/cors'
 import type { FastifyCorsOptions } from '@fastify/cors'
+import websocket from '@fastify/websocket'
 import { registerExtensionRoutes } from './routes/extensions.js'
 import type { ExtensionManager } from '../../infrastructure/extension-manager.js'
 import type { FileLogger } from '../../infrastructure/file-logger.js'
@@ -21,6 +22,9 @@ declare module 'fastify' {
   interface FastifyContextConfig {
     publicExtensionAsset?: boolean
     publicAuth?: boolean
+    managedBrowserRoute?: boolean
+    /** 仅真 WebSocket 升级使用一次性浏览器票据认证。 */
+    managedBrowserUpgrade?: boolean
     authenticatedOnly?: boolean
     requiredPermission?: import('@keiko/protocol/gateway').PermissionCode | readonly import('@keiko/protocol/gateway').PermissionCode[]
   }
@@ -51,7 +55,7 @@ import type {
 } from '@keiko/protocol'
 import { normalizeAgentId } from '@keiko/protocol'
 import type { GatewayAccessSettings, GatewayStatusResponse, UpdateAgentAccessModeInput } from '@keiko/protocol/gateway'
-import { GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, parseGatewayAccessSettings } from '@keiko/protocol/gateway'
+import { BROWSER_CONTROL_MAX_BYTES, BROWSER_STREAM_PROTOCOL, GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, parseGatewayAccessSettings } from '@keiko/protocol/gateway'
 import type { WorkspaceService } from '@keiko/workspace'
 import { isAllowedOrigin } from './security.js'
 import { registerGatewayResponses } from './response.js'
@@ -64,6 +68,9 @@ import { registerVaultRoutes } from './routes/vault.js'
 import type { VaultService } from '../../infrastructure/vault-service.js'
 import { registerGatewayRoutes } from './routes/gateway.js'
 import { registerBrowserAuthorizationRoutes } from './routes/browser-authorization.js'
+import { registerManagedBrowserRoutes } from './routes/browser.js'
+import type { ManagedBrowser } from '../../infrastructure/browser/managed-browser.js'
+import { browserAuthenticationId } from '../../infrastructure/browser/access.js'
 import { registerRunRoutes } from './routes/runs.js'
 import { registerSessionInputRoutes } from './routes/session-inputs.js'
 import type { SessionInputService } from '../../infrastructure/session-input-service.js'
@@ -113,6 +120,8 @@ export interface ServerDependencies {
   attachments?: ImageAttachmentService
   inputs?: SessionInputService
   plans?: SessionPlanService
+  /** 当前 Gateway 实例共享的网页浏览器；缺失时不注册页面控制入口。 */
+  managedBrowser?: ManagedBrowser
   /** 独立更新偏好与只读版本检查；缺失时管理接口返回不可用。 */
   systemSettings?: SystemSettingsService
   /** 一次性更新协调与统一写入口门禁。 */
@@ -179,7 +188,7 @@ function safeTokenEqual(actual: string, expected: string): boolean {
 
 function createDefaultGatewayStatus(deps: Pick<
   ServerDependencies,
-  'modelProviderService' | 'agentConfiguration' | 'jobs' | 'agentDeletion' | 'mcpServerService' | 'channelManager' | 'memory' | 'attachments' | 'inputs' | 'worktrees' | 'gitCommits' | 'plans' | 'systemSettings' | 'systemUpdates' | 'systemBackups' | 'telemetry' | 'vault' | 'authService' | 'skillManagement'
+  'modelProviderService' | 'agentConfiguration' | 'jobs' | 'agentDeletion' | 'mcpServerService' | 'channelManager' | 'memory' | 'attachments' | 'inputs' | 'worktrees' | 'gitCommits' | 'plans' | 'systemSettings' | 'systemUpdates' | 'systemBackups' | 'telemetry' | 'vault' | 'authService' | 'skillManagement' | 'managedBrowser'
 >): GatewayStatusResponse {
   return {
     instanceId: 'test-instance',
@@ -216,6 +225,7 @@ function createDefaultGatewayStatus(deps: Pick<
       'conversation-history',
       ...(deps.telemetry ? ['system-traces' as const] : []),
       ...(deps.plans ? ['session-plans' as const] : []),
+      ...(deps.managedBrowser ? ['managed-browser' as const] : []),
       ...(deps.systemSettings ? ['system-settings' as const] : []),
       ...(deps.systemUpdates ? ['system-update' as const] : []),
       ...(deps.systemBackups ? ['system-backup' as const] : []),
@@ -253,10 +263,28 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     throw error
   }
 
+  if (deps.managedBrowser) {
+    const browser = deps.managedBrowser
+    await app.register(websocket, {
+      options: { maxPayload: BROWSER_CONTROL_MAX_BYTES, perMessageDeflate: false,
+        handleProtocols: protocols => protocols.has(BROWSER_STREAM_PROTOCOL) ? BROWSER_STREAM_PROTOCOL : false },
+      errorHandler: (_error, socket) => socket.terminate(),
+      preClose: async () => {
+        browser.beginDrain()
+        for (const socket of app.websocketServer.clients) socket.terminate()
+        await new Promise<void>((resolve, reject) => app.websocketServer.close(error => error ? reject(error) : resolve()))
+      },
+    })
+  }
+
   // 在同一 Fastify 作用域挂载全部入口，未带前缀的请求由根级 404 处理。
   await app.register(async (app) => {
     app.addHook('onRoute', (route) => {
       route.config = { ...route.config, gatewayRoutePath: route.routePath || '/' }
+    })
+    // 插件会关闭未通过校验的升级连接，明确告知客户端不可将该连接放回池中。
+    app.addHook('onRequest', async (request, reply) => {
+      if (request.ws) reply.header('Connection', 'close')
     })
     await app.register(cors, () => (request: FastifyRequest, callback: (error: Error | null, options: FastifyCorsOptions) => void) => {
       if (request.routeOptions.config.publicExtensionAsset) {
@@ -292,6 +320,10 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     app.addHook('onRequest', async (request) => {
       const routePath = gatewayRoutePath(request)
       const config = request.routeOptions.config
+      if (request.ws) {
+        if (config.managedBrowserUpgrade) return
+        throw Object.assign(new Error('此路由不支持 WebSocket 升级'), { code: 'ROUTE_NOT_FOUND' })
+      }
       if (
         config.publicAuth ||
         routePath === '/health' ||
@@ -364,11 +396,11 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       if (state === 'ready' && deps.isBusinessReady?.() === false) {
         throw Object.assign(new Error('Gateway 正在完成安装或恢复历史任务，请稍后重试。'), { code: GATEWAY_ERROR_CODES.GATEWAY_NOT_READY })
       }
-      if (deps.systemUpdates?.isBlocked() && request.method !== 'GET' &&
+      if (deps.systemUpdates?.isBlocked() && (request.method !== 'GET' || request.ws) &&
           !requestPath.endsWith('/cancel') && requestPath !== '/v1/system/updates/apply') {
         throw Object.assign(new Error('Gateway 正在更新，请稍后重试。'), { code: 'KEIKO_UPDATE_BUSY' })
       }
-      const allowedWhileDraining = request.method === 'GET' || requestPath.endsWith('/cancel')
+      const allowedWhileDraining = !request.ws && (request.method === 'GET' || requestPath.endsWith('/cancel'))
       if (state === 'ready' || (state === 'draining' && allowedWhileDraining)) return
 
       throw Object.assign(new Error(`Keiko Gateway is ${state}`), { code: GATEWAY_ERROR_CODES.GATEWAY_NOT_READY })
@@ -379,7 +411,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       const requestPath = gatewayRoutePath(request)
       if (!requestPath || !requestPath.startsWith('/v1/')) return
       const config = request.routeOptions.config
-      if (config.publicAuth || config.publicExtensionAsset) return
+      if (config.publicAuth || config.publicExtensionAsset || (request.ws && config.managedBrowserUpgrade)) return
       const principal = request.authPrincipal
       if (!principal) {
         throw Object.assign(new Error('Gateway authentication token is required'), { code: GATEWAY_ERROR_CODES.GATEWAY_AUTH_REQUIRED })
@@ -406,10 +438,14 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     registerWebUiRoutes(app, basePath)
     registerGatewayRoutes(app, getGatewayStatus)
     if (deps.authService) {
-      registerAuthRoutes(app, deps.authService)
+      registerAuthRoutes(app, deps.authService, token => deps.managedBrowser?.disconnectAuthentication(browserAuthenticationId(token)))
       registerRbacRoutes(app, deps.authService)
     }
     if (requireAuth && deps.gatewayToken) registerBrowserAuthorizationRoutes(app, getGatewayStatus, deps.gatewayToken)
+    if (deps.managedBrowser) registerManagedBrowserRoutes(app, deps.managedBrowser, {
+      authService: deps.authService, allowAnonymous: !requireAuth, allowedOrigins: allowedOrigins ?? [],
+      writesAllowed: () => getGatewayStatus().state === 'ready' && deps.isBusinessReady?.() !== false && !deps.systemUpdates?.isBlocked(),
+    })
     registerSystemRoutes(app, deps)
     registerFileManagerRoutes(app)
     if (deps.gitCommits) {

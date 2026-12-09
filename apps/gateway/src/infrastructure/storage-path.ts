@@ -29,6 +29,10 @@ export interface StoragePaths {
   cachePath: string
   /** 运行时目录 */
   runtimePath: string
+  /** 仅在启动受管浏览器时创建，不纳入业务备份。 */
+  browserProfilePath: string
+  /** 只保存本实例受管浏览器占用记录。 */
+  browserRuntimePath: string
   /** 全局 SQLite 数据库文件绝对路径。 */
   dbPath: string
   /** 应用配置文件路径 */
@@ -401,6 +405,8 @@ export function resolveStoragePaths(options: ResolveStorageOptions = {}): Storag
     logsPath,
     cachePath,
     runtimePath,
+    browserProfilePath: path.join(resolvedDataRoot, 'browser', 'profile'),
+    browserRuntimePath: path.join(runtimePath, 'browser'),
     dbPath: finalDbPath,
     settingsFilePath: path.join(resolvedDataRoot, 'keiko.json'),
     modelCredentialsFilePath: path.join(configPath, 'model-credentials.json'),

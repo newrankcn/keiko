@@ -25,6 +25,7 @@ export interface RightSidebarProps {
   fileManagerAvailable: boolean
   fileManagerUnavailableReason?: 'no-permission' | 'no-root'
   gitAvailable: boolean
+  browserAvailable?: boolean
   gitDirectory: string | null
   gitRootCount?: number
   sessionId: string | null
@@ -49,6 +50,7 @@ export function RightSidebar({
   fileManagerAvailable,
   fileManagerUnavailableReason,
   gitAvailable,
+  browserAvailable,
   gitDirectory,
   gitRootCount,
   sessionId,
@@ -116,6 +118,7 @@ export function RightSidebar({
             fileManagerAvailable={fileManagerAvailable}
             fileManagerUnavailableReason={fileManagerUnavailableReason}
             gitAvailable={gitAvailable}
+            browserAvailable={browserAvailable}
             extensions={extensions}
             onSelectPage={onSelectPage}
           />
@@ -141,6 +144,7 @@ export function RightSidebar({
                     fileManagerAvailable={fileManagerAvailable}
                     fileManagerUnavailableReason={fileManagerUnavailableReason}
                     gitAvailable={gitAvailable}
+                    browserAvailable={browserAvailable}
                     extensions={extensions}
                     onSelectPage={onSelectPage}
                   />

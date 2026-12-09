@@ -1,10 +1,15 @@
+import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
+import { request as httpRequest } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import Database from 'better-sqlite3'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AccessMode, AgentCatalog, AgentConfig, Session, SessionStore, TaskRuntime } from '@keiko/protocol'
-import { GATEWAY_ERROR_CODES, isValidUserId, type ModelProviderView } from '@keiko/protocol/gateway'
+import {
+  BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, decodeBrowserFrame, GATEWAY_ERROR_CODES,
+  isValidUserId, type BrowserStateView, type BrowserStreamTicket, type LoginResponse, type ModelProviderView, type PermissionCode,
+} from '@keiko/protocol/gateway'
 import type { WorkspaceService } from '@keiko/workspace'
 import { migrateStorage } from '../src/infrastructure/database/storage-initialization.js'
 import { GatewayCredentialStore } from '../src/infrastructure/gateway-credentials.js'
@@ -20,6 +25,7 @@ import type { SessionInputService } from '../src/infrastructure/session-input-se
 import type { VaultService } from '../src/infrastructure/vault-service.js'
 import { buildServer } from '../src/transport/http/server.js'
 import { isWebUiRequest } from '../src/transport/http/web-ui.js'
+import { createManagedBrowserFixture, fixtureJpeg } from './fixtures/managed-browser.js'
 
 const GATEWAY_TOKEN = 'test-super-gateway-token-1234567890'
 
@@ -226,6 +232,71 @@ function createFakeDeps(options: {
   }
 }
 
+function browserProtocols(ticket: BrowserStreamTicket): string[] {
+  return [BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX + ticket.ticket]
+}
+
+function rejectedBrowserUpgrade(url: string, ticket: BrowserStreamTicket, origin?: string): Promise<number | undefined> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(url, {
+      agent: false,
+      signal: AbortSignal.timeout(3000),
+      headers: {
+        ...(origin ? { origin } : {}), upgrade: 'websocket', connection: 'Upgrade',
+        'sec-websocket-key': randomBytes(16).toString('base64'), 'sec-websocket-version': '13',
+        'sec-websocket-protocol': browserProtocols(ticket).join(', '),
+      },
+    }, response => {
+      response.resume()
+      if (response.headers.connection !== 'close') return reject(new Error('Rejected WebSocket connections must close'))
+      resolve(response.statusCode)
+    })
+    request.once('upgrade', (_response, socket) => {
+      socket.destroy()
+      reject(new Error('Expected WebSocket upgrade rejection'))
+    })
+    request.once('error', error => reject(new Error(`Browser upgrade rejection returned no HTTP response (${new URL(url).pathname}, Origin ${origin ?? 'absent'})`, { cause: error })))
+    request.end()
+  })
+}
+
+function browserStatusReader(response: Response) {
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
+  let pending = ''
+  return async (): Promise<BrowserStateView | undefined> => {
+    for (;;) {
+      const end = pending.indexOf('\n\n')
+      if (end >= 0) {
+        const event = pending.slice(0, end)
+        pending = pending.slice(end + 2)
+        const prefix = 'event: state\ndata: '
+        if (event.startsWith(prefix)) return JSON.parse(event.slice(prefix.length)) as BrowserStateView
+        continue
+      }
+      const chunk = await reader.read()
+      if (chunk.done) return undefined
+      pending += chunk.value
+    }
+  }
+}
+
+function openBrowserSocket(url: string, ticket: BrowserStreamTicket, origin: string) {
+  const socket = new WebSocket(url, { protocols: browserProtocols(ticket), headers: { origin } })
+  socket.binaryType = 'arraybuffer'
+  const opened = Promise.withResolvers<void>()
+  const frame = Promise.withResolvers<NonNullable<ReturnType<typeof decodeBrowserFrame>>>()
+  const closed = new Promise<void>(resolve => socket.addEventListener('close', () => resolve(), { once: true }))
+  socket.addEventListener('open', () => opened.resolve(), { once: true })
+  socket.addEventListener('error', () => opened.reject(new Error('WebSocket handshake failed')), { once: true })
+  socket.addEventListener('message', event => {
+    if (event.data instanceof ArrayBuffer) {
+      const decoded = decodeBrowserFrame(new Uint8Array(event.data))
+      if (decoded) frame.resolve(decoded)
+    }
+  })
+  return { socket, opened: opened.promise, frame: frame.promise, closed }
+}
+
 describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
   const cleanups: Array<() => Promise<void> | void> = []
 
@@ -258,6 +329,155 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     })
     await app.ready()
     expect(missingConfigRoutes).toEqual([])
+  })
+
+  it('enforces managed-browser RBAC, one-use Origin-bound tickets, and status and frame shutdown under a nested prefix', async () => {
+    const env = createFakeDeps()
+    const prefix = '/tools/keiko'
+    const origin = 'https://console.example'
+    const otherOrigin = 'https://another.example'
+    const fixture = createManagedBrowserFixture()
+    cleanups.push(() => { env.db.close(); fs.rmSync(env.dir, { recursive: true, force: true }) })
+    const app = await buildServer({ ...env.serverDeps, managedBrowser: fixture.browser, gatewayAccess: {
+      basePath: prefix, controlUi: { allowedOrigins: [origin, otherOrigin] },
+    } })
+    cleanups.push(async () => { await app.close(); await fixture.browser.stop() })
+    const address = await app.listen({ host: '127.0.0.1', port: 0 })
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)])
+    cleanups.push(() => controller.abort())
+    const http = (name: string) => `${address}${prefix}/v1/browser/${name}`
+    const ws = http('stream').replace(/^http:/, 'ws:')
+    const request = (
+      name: string, method: 'GET' | 'POST', token: string, payload?: object, requestOrigin?: string,
+    ) => app.inject({
+      method, url: `${prefix}/v1/browser/${name}`, payload,
+      headers: { authorization: `Bearer ${token}`, 'x-keiko-client': 'web', ...(requestOrigin === undefined ? {} : { origin: requestOrigin }) },
+    })
+    const admin = await env.authService.bootstrapAdmin({ username: 'admin', nickname: '管理员', password: 'AdminPassword123!' }, 'system:gateway')
+    const account = async (username: string, permissions: PermissionCode[]) => {
+      const role = env.authService.createRole({ name: username, permissions }, admin.principal.userId)
+      await env.authService.createUser({ username, nickname: username, password: 'BrowserPassword123!', roleIds: [role.id] }, admin.principal.userId)
+      return { role, login: await env.authService.login(username, 'BrowserPassword123!') }
+    }
+    const observer = await account('observer', ['browser:view'])
+    const operator = await account('operator', ['browser:view', 'browser:operate'])
+    const writeOnly = await account('writeonly', ['browser:operate'])
+    const issue = async (login: LoginResponse, input: object) => {
+      const reply = await request('tickets', 'POST', login.token, input, origin)
+      expect(reply.statusCode).toBe(200)
+      expect(reply.headers['cache-control']).toBe('no-store')
+      return reply.json().data as BrowserStreamTicket
+    }
+    const view = { mode: 'view', clientId: 'viewer-window' }
+    const control = { mode: 'control', clientId: 'operator-window' }
+
+    const status = await app.inject({ method: 'GET', url: `${prefix}/v1/gateway/status`, headers: { authorization: `Bearer ${admin.token}` } })
+    expect(status.json().data.capabilities).toContain('managed-browser')
+    expect((await app.inject({ method: 'GET', url: '/v1/browser/status' })).statusCode).toBe(404)
+    expect((await app.inject({ method: 'GET', url: `${prefix}/v1/browser/status` })).statusCode).toBe(401)
+    expect((await request('status', 'GET', writeOnly.login.token)).statusCode).toBe(403)
+    expect((await request('open', 'POST', observer.login.token)).statusCode).toBe(403)
+    expect((await request('detect', 'POST', observer.login.token)).json().data.status).toBe('stopped')
+    expect(fixture.launch).not.toHaveBeenCalled()
+    expect((await request('tickets', 'POST', observer.login.token, view)).statusCode).toBe(403)
+    expect((await request('open', 'POST', operator.login.token)).json().data.status).toBe('running')
+
+    const events = await fetch(http('events'), { signal, headers: { authorization: `Bearer ${observer.login.token}`, origin } })
+    expect(events.headers.get('access-control-allow-origin')).toBe(origin)
+    expect(events.headers.get('content-type')).toContain('text/event-stream')
+    const nextStatus = browserStatusReader(events)
+    const snapshot = await nextStatus()
+    expect(snapshot).toMatchObject({ status: 'running', viewerCount: 0, page: { viewport: { width: 640, height: 480 } } })
+
+    const original = await issue(observer.login, view)
+    expect(await rejectedBrowserUpgrade(http('stream'), original)).toBe(403)
+    expect(await rejectedBrowserUpgrade(http('stream'), original, otherOrigin)).toBe(401)
+    expect(await rejectedBrowserUpgrade(http('stream'), original, origin)).toBe(401)
+    const shared = await issue(observer.login, view)
+    const secondFixture = createManagedBrowserFixture()
+    const second = await buildServer({ ...env.serverDeps, requireAuth: true, managedBrowser: secondFixture.browser,
+      gatewayAccess: { controlUi: { allowedOrigins: [origin] } },
+    })
+    cleanups.push(async () => { await second.close(); await secondFixture.browser.stop() })
+    const secondAddress = await second.listen({ host: '127.0.0.1', port: 0 })
+    const rootHttp = (name: string) => `${secondAddress}/v1/browser/${name}`
+    const rootOpen = await second.inject({ method: 'POST', url: '/v1/browser/open', headers: { authorization: `Bearer ${admin.token}` } })
+    expect(rootOpen.statusCode).toBe(200)
+    expect(await rejectedBrowserUpgrade(rootHttp('stream'), shared, origin)).toBe(401)
+
+    const rootHeaders = { authorization: `Bearer ${observer.login.token}`, origin: secondAddress }
+    const rootEvents = await fetch(rootHttp('events'), { signal, headers: rootHeaders })
+    expect(rootEvents.headers.get('content-type')).toContain('text/event-stream')
+    expect(await browserStatusReader(rootEvents)()).toMatchObject({ status: 'running', viewerCount: 0 })
+    const rootTicket = (origin: string) => fetch(rootHttp('tickets'), {
+      method: 'POST', signal, headers: { ...rootHeaders, origin, 'content-type': 'application/json' }, body: JSON.stringify(view),
+    })
+    const wrongPort = await rootTicket(address)
+    expect(wrongPort.status).toBe(403)
+    await wrongPort.json()
+    const rootTicketReply = await rootTicket(secondAddress)
+    expect(rootTicketReply.status).toBe(200)
+    const rootViewer = openBrowserSocket(rootHttp('stream').replace(/^http:/, 'ws:'), (await rootTicketReply.json()).data, secondAddress)
+    cleanups.push(() => rootViewer.socket.close())
+    await rootViewer.opened
+    expect((await rootViewer.frame).jpeg).toEqual(new Uint8Array(fixtureJpeg))
+    rootViewer.socket.close()
+    await rootViewer.closed
+
+    const viewer = openBrowserSocket(ws, shared, origin)
+    cleanups.push(() => viewer.socket.close())
+    await viewer.opened
+    expect(viewer.socket.protocol).toBe(BROWSER_STREAM_PROTOCOL)
+    const jpeg = await viewer.frame
+    expect(jpeg.jpeg).toEqual(new Uint8Array(fixtureJpeg))
+    expect(jpeg.pageEpoch).toBe(snapshot?.page.epoch)
+    expect(await rejectedBrowserUpgrade(http('stream'), shared, origin)).toBe(401)
+
+    const lease = await request('takeover', 'POST', operator.login.token, { clientId: control.clientId })
+    const leaseEpoch = lease.json().data.leaseEpoch as number
+    expect((await request('takeover', 'POST', operator.login.token, { clientId: 'other-window' })).statusCode).toBe(409)
+    const write = await issue(operator.login, { ...control, leaseEpoch })
+    const writer = openBrowserSocket(ws, write, origin)
+    cleanups.push(() => writer.socket.close())
+    await writer.opened
+    expect(await writer.frame).toEqual(jpeg)
+    expect(fixture.browser.state.viewerCount).toBe(2)
+
+    const sendText = (socket: WebSocket, text: string, pageEpoch = jpeg.pageEpoch) => socket.send(JSON.stringify({
+      pageEpoch, action: { kind: 'text', text },
+    }))
+    const stale = Promise.withResolvers<string>()
+    writer.socket.addEventListener('message', e => { if (typeof e.data === 'string') stale.resolve(e.data) })
+    sendText(writer.socket, '旧页面', jpeg.pageEpoch - 1)
+    expect(JSON.parse(await stale.promise)).toMatchObject({ type: 'error', code: 'BROWSER_PAGE_CHANGED' })
+    sendText(writer.socket, '中文纯文本')
+    await vi.waitFor(() => expect(fixture.commands.some(command => command.method === 'Input.insertText' &&
+      JSON.stringify(command.params) === JSON.stringify({ text: '中文纯文本' }))).toBe(true))
+    sendText(viewer.socket, '只读连接不得输入')
+    await viewer.closed
+    expect(fixture.commands.filter(command => command.method === 'Input.insertText')).toHaveLength(1)
+
+    env.authService.updateRole(operator.role.id, { permissions: ['browser:view'] }, undefined, admin.principal.userId)
+    await writer.closed
+    expect(fixture.browser.state.owner.kind).toBe('idle')
+    expect((await request('takeover', 'POST', operator.login.token, { clientId: control.clientId })).statusCode).toBe(403)
+
+    const after = await issue(observer.login, view)
+    const finalViewer = openBrowserSocket(ws, after, origin)
+    cleanups.push(() => finalViewer.socket.close())
+    await finalViewer.opened
+    const pending = await issue(observer.login, view)
+    const logout = await app.inject({ method: 'POST', url: `${prefix}/v1/auth/logout`,
+      headers: { authorization: `Bearer ${observer.login.token}` }, payload: {} })
+    expect(logout.statusCode).toBe(200)
+    await finalViewer.closed
+    expect(await rejectedBrowserUpgrade(http('stream'), pending, origin)).toBe(401)
+    while (await nextStatus().catch(() => undefined)) { /* 读完收口前已发的快照。 */ }
+    expect(signal.aborted).toBe(false)
+    expect(fixture.browser.state.viewerCount).toBe(0)
+    const stopped = await request('stop', 'POST', admin.token)
+    expect(stopped.json().data.status).toBe('stopped')
   })
 
   it('supports bootstrap, HS256 JWT login, immediate revocation, API key redaction, and full_access guard', async () => {

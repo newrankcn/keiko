@@ -78,7 +78,7 @@ export function deriveJwtSecret(gatewayToken: string | undefined, instanceId: st
   return crypto.randomBytes(32)
 }
 
-/** 签发标准三段式 HS256 JWT。 */
+/** 签发标准三段式 HS256 JWT。同一用户在同一秒发起的不同登录也具有独立凭据。 */
 export function signJwt(
   input: { sub: string; ver: number },
   secret: Buffer,
@@ -88,7 +88,7 @@ export function signJwt(
   const iat = Math.floor(nowMs / 1000)
   const exp = iat + Math.max(60, Math.floor(ttlSeconds))
   const payloadSegment = Buffer.from(
-    JSON.stringify({ sub: input.sub, ver: input.ver, iat, exp }),
+    JSON.stringify({ sub: input.sub, ver: input.ver, iat, exp, jti: crypto.randomUUID() }),
   ).toString('base64url')
   const signingInput = `${JWT_HEADER_SEGMENT}.${payloadSegment}`
   const signature = crypto.createHmac('sha256', secret).update(signingInput).digest('base64url')

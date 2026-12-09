@@ -12,6 +12,7 @@ export * from './response.js'
 export * from './jobs.js'
 export * from './git.js'
 export * from './file-manager.js'
+export * from './browser.js'
 export { compareKeikoVersions } from './semver.js'
 export { KEIKO_UPDATE_STAGES } from './update.js'
 export * from './release.js'
@@ -52,6 +53,7 @@ export type GatewayCapability =
   | 'projects'
   | 'project-worktrees'
   | 'file-manager'
+  | 'managed-browser'
   | 'git-commits'
   | 'model-providers'
   | 'mcp-management'
@@ -672,6 +674,14 @@ export const GATEWAY_ERROR_CODES = {
   ROLE_IN_USE: 'ROLE_IN_USE',
   LAST_ADMIN_PROTECTED: 'LAST_ADMIN_PROTECTED',
   PASSWORD_POLICY_VIOLATION: 'PASSWORD_POLICY_VIOLATION',
+  BROWSER_NOT_AVAILABLE: 'BROWSER_NOT_AVAILABLE',
+  BROWSER_NOT_RUNNING: 'BROWSER_NOT_RUNNING',
+  BROWSER_BUSY: 'BROWSER_BUSY',
+  BROWSER_TAKEOVER_REQUIRED: 'BROWSER_TAKEOVER_REQUIRED',
+  BROWSER_STREAM_TICKET_INVALID: 'BROWSER_STREAM_TICKET_INVALID',
+  BROWSER_PAGE_CHANGED: 'BROWSER_PAGE_CHANGED',
+  BROWSER_PROCESS_FAILED: 'BROWSER_PROCESS_FAILED',
+  BROWSER_STREAM_LIMIT: 'BROWSER_STREAM_LIMIT',
 } as const
 
 export type GatewayErrorCode = (typeof GATEWAY_ERROR_CODES)[keyof typeof GATEWAY_ERROR_CODES]

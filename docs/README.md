@@ -21,6 +21,7 @@
 - [Pi 文档参考](./architecture/pi-docs.md)
 - [Gateway 安装与服务管理](./gateway-installation.md)
 - [Gateway 配置参考](./configuration.md)
+- [托管浏览器使用指南](./managed-browser.md)
 - [构建与发布](./build-and-release.md)
 - [统一 npm 分发与桌面启动应用规格（业务构建与服务包装配已接入源码，安装更新及桌面待实施）](./specs/npm-distribution-and-desktop-launcher.md)
 - [编码规范](./coding-guidelines.md)

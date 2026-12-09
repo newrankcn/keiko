@@ -31,10 +31,10 @@ import {
 } from '../src/extension/host.js'
 
 describe('Auth & permission protocol contracts', () => {
-  it('exposes 17 unique permission codes grouped into workbench and settings', () => {
+  it('exposes 19 unique permission codes grouped into workbench and settings', () => {
     expect(ADMIN_ROLE_ID).toBe('admin')
-    expect(PERMISSIONS).toHaveLength(17)
-    expect(new Set(ALL_PERMISSION_CODES).size).toBe(17)
+    expect(PERMISSIONS).toHaveLength(19)
+    expect(new Set(ALL_PERMISSION_CODES).size).toBe(19)
     expect(isPermissionCode('project:write')).toBe(true)
     expect(isPermissionCode('file_manager:read')).toBe(true)
     expect(isPermissionCode('file_manager:write')).toBe(true)
@@ -58,6 +58,17 @@ describe('Auth & permission protocol contracts', () => {
     }
     expect(isPermissionCode('unknown:perm')).toBe(false)
     expect(isPermissionCode(null)).toBe(false)
+  })
+
+  it('requires explicit browser permissions and never grants them to extensions', () => {
+    const codes = ['browser:view', 'browser:operate'] as const
+    for (const code of codes) {
+      expect(isPermissionCode(code)).toBe(true)
+      expect(DEFAULT_MEMBER_PERMISSIONS).not.toContain(code)
+      expect(EXTENSION_GRANTABLE_PERMISSION_CODES).not.toContain(code)
+      expect(isAcceptedExtensionPermission(code)).toBe(false)
+    }
+    expect(PERMISSIONS.find(item => item.code === 'browser:operate')).toMatchObject({ group: 'workbench', highRisk: true })
   })
 
   it('validates userId, username, role identifier, emoji-friendly nickname, and password baselines', () => {
