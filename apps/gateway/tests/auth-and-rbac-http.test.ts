@@ -1,13 +1,14 @@
 import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
-import { request as httpRequest } from 'node:http'
+import { request as httpRequest, type ClientRequest } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { PassThrough, Readable } from 'node:stream'
 import Database from 'better-sqlite3'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AccessMode, AgentCatalog, AgentConfig, Session, SessionStore, TaskRuntime } from '@keiko/protocol'
 import {
-  BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, decodeBrowserFrame, GATEWAY_ERROR_CODES,
+  BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, decodeBrowserFrame, FILE_MANAGER_UPLOAD_MAX_BYTES, GATEWAY_ERROR_CODES,
   isValidUserId, type BrowserStateView, type BrowserStreamTicket, type LoginResponse, type ModelProviderView, type PermissionCode,
 } from '@keiko/protocol/gateway'
 import type { WorkspaceService } from '@keiko/workspace'
@@ -1076,6 +1077,16 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(readerWriteDenied.statusCode).toBe(403)
     expect(readerWriteDenied.json().code).toBe(52301)
 
+    const uploadUrl = `/v1/file-manager/uploads?${new URLSearchParams({ root: env.dir, path: 'photo' })}`
+    const uploadHeaders = { 'content-type': 'application/octet-stream', 'if-none-match': '*' }
+    const readerUpload = await app.inject({
+      method: 'POST', url: uploadUrl, headers: { ...uploadHeaders, authorization: `Bearer ${readerJwt}` },
+      payload: Buffer.alloc(FILE_MANAGER_UPLOAD_MAX_BYTES + 1),
+    })
+    expect(readerUpload.statusCode).toBe(403)
+    expect(readerUpload.json().code).toBe(52301)
+    expect(fs.existsSync(path.join(env.dir, 'photo'))).toBe(false)
+
     // 仅含 file_manager:write：读写文件管理器与根目录修改全部放行，Git 写操作全部返回 403
     const editorReadTree = await app.inject({
       method: 'GET',
@@ -1091,6 +1102,12 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       payload: { root: env.dir, path: 'hello.txt', content: 'hi' },
     })
     expect(editorWriteFile.statusCode).toBe(201)
+    const editorUpload = await app.inject({
+      method: 'POST', url: uploadUrl, headers: { ...uploadHeaders, authorization: `Bearer ${editorJwt}` }, payload: Buffer.of(0xff, 0),
+    })
+    expect(editorUpload.statusCode).toBe(201)
+    expect(editorUpload.json().data).toMatchObject({ name: 'photo', size: 2, overwritten: false })
+    expect(fs.readFileSync(path.join(env.dir, 'photo'))).toEqual(Buffer.of(0xff, 0))
 
     // 支持直接重命名和删除根目录本身（path: ""）
     const rootToModify = path.join(env.dir, 'modifiable-root')
@@ -1169,6 +1186,165 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       payload: { agentId: 'main', path: env.dir, includeUnstaged: true },
     })
     expect(messageRes.statusCode).toBe(200)
+  })
+
+  it('在基础路径下校验上传条件头、媒体类型与精确的二进制正文上限', async () => {
+    const env = createFakeDeps()
+    const app = await buildServer({ ...env.serverDeps, gatewayAccess: { basePath: '/workbench' } })
+    cleanups.push(async () => {
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+    })
+    const directory = 'uploads'
+    fs.mkdirSync(path.join(env.dir, directory))
+    const url = (relative: string) => `/workbench/v1/file-manager/uploads?${new URLSearchParams({ root: env.dir, directory, path: relative })}`
+    const headers = { 'content-type': 'application/octet-stream', 'if-none-match': '*', authorization: `Bearer ${GATEWAY_TOKEN}` }
+    const empty = Buffer.alloc(0)
+
+    const unauthenticated = await app.inject({ method: 'POST', url: url('unauthenticated'), payload: empty, headers: { ...headers, authorization: '' } })
+    expect(unauthenticated.statusCode).toBe(401)
+    const wrongType = await app.inject({ method: 'POST', url: url('wrong-type'), payload: 'not interpreted', headers: { ...headers, 'content-type': 'text/plain' } })
+    expect(wrongType.statusCode).toBe(415)
+    const missingType = await app.inject({ method: 'POST', url: url('missing-type'), headers: { authorization: headers.authorization, 'if-none-match': '*' } })
+    expect(missingType.statusCode).toBe(415)
+    const noCondition = await app.inject({ method: 'POST', url: url('no-condition'), payload: empty, headers: { authorization: headers.authorization, 'content-type': headers['content-type'] } })
+    expect(noCondition.statusCode).toBe(428)
+    for (const suffix of ['&path=duplicate', '&overwrite=true', '&directory=duplicate']) {
+      const invalid = await app.inject({ method: 'POST', url: url('invalid') + suffix, payload: empty, headers })
+      expect(invalid.statusCode).toBe(400)
+    }
+    const both = await app.inject({ method: 'POST', url: url('both'), payload: empty, headers: { ...headers, 'if-match': '"bad"' } })
+    expect(both.statusCode).toBe(400)
+
+    const emptyResult = await app.inject({ method: 'POST', url: url('empty'), payload: empty, headers })
+    expect(emptyResult.statusCode).toBe(201)
+    expect(emptyResult.headers['cache-control']).toBe('no-store')
+    expect(emptyResult.json().data).toMatchObject({ size: 0, relativePath: 'uploads/empty' })
+
+    const full = Buffer.alloc(FILE_MANAGER_UPLOAD_MAX_BYTES, 0xff)
+    const boundary = await app.inject({ method: 'POST', url: url('full'), payload: full, headers })
+    expect(boundary.statusCode).toBe(201)
+    expect(boundary.json().data.size).toBe(FILE_MANAGER_UPLOAD_MAX_BYTES)
+    expect(fs.readFileSync(path.join(env.dir, directory, 'full')).equals(full)).toBe(true)
+
+    const large = await app.inject({ method: 'POST', url: url('unused/oversized'), payload: Buffer.alloc(full.length + 1), headers })
+    expect(large.statusCode).toBe(413)
+    expect(large.json()).toMatchObject({ code: 50418, msg: expect.stringContaining('10 MiB') })
+    const chunked = await app.inject({ method: 'POST', url: url('unused/chunked'), payload: Readable.from([full, Buffer.of(1)]), headers })
+    expect(chunked.statusCode).toBe(413)
+    expect(chunked.json().code).toBe(50418)
+
+    const sameName = await app.inject({ method: 'POST', url: url('full'), payload: Buffer.of(1), headers })
+    expect(sameName.statusCode).toBe(409)
+    expect(sameName.json()).toMatchObject({ code: 50414, data: { currentRevision: expect.any(String) } })
+    const replaced = await app.inject({ method: 'POST', url: url('full'), payload: Buffer.of(1), headers: {
+      authorization: headers.authorization, 'content-type': headers['content-type'], 'if-match': `"${sameName.json().data.currentRevision}"`,
+    } })
+    expect(replaced.statusCode).toBe(200)
+    expect(replaced.json().data).toMatchObject({ overwritten: true, size: 1 })
+    expect(fs.readFileSync(path.join(env.dir, directory, 'full'))).toEqual(Buffer.of(1))
+    expect(fs.readdirSync(path.join(env.dir, directory)).sort()).toEqual(['empty', 'full'])
+  })
+
+  it('正文接收满额不写盘，超时后回收名额和未完成正文', async () => {
+    const env = createFakeDeps()
+    const admitted: Array<() => void> = []
+    const app = await buildServer(env.serverDeps, (server) => {
+      server.addHook('preParsing', async (request, _reply, payload) => {
+        if (request.routeOptions.config.gatewayRoutePath === '/v1/file-manager/uploads') admitted.shift()?.()
+        return payload
+      })
+    })
+    const streams: PassThrough[] = []
+    const pending: Array<Promise<unknown>> = []
+    cleanups.push(async () => {
+      vi.useRealTimers()
+      for (const stream of streams) stream.end()
+      await Promise.allSettled(pending)
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+    })
+    await app.ready()
+    const url = (relative: string) => `/v1/file-manager/uploads?${new URLSearchParams({ root: env.dir, path: relative })}`
+    const headers = { 'content-type': 'application/octet-stream', 'if-none-match': '*', authorization: `Bearer ${GATEWAY_TOKEN}` }
+    const target = path.join(env.dir, 'same')
+    fs.writeFileSync(target, 'old')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const start = (relative: string) => {
+      const payload = new PassThrough()
+      streams.push(payload)
+      const entered = new Promise<void>((resolve) => admitted.push(resolve))
+      const response = app.inject({ method: 'POST', url: url(relative), headers, payload }).then((result) => result)
+      pending.push(response)
+      payload.write(Buffer.of(1))
+      return { entered, response }
+    }
+    const uploads = ['same', 'incomplete/file', 'third'].map(start)
+    await Promise.all(uploads.map(({ entered }) => entered))
+    const busy = await app.inject({ method: 'POST', url: url('busy/file'), headers, payload: Buffer.of(2) })
+    expect(busy.statusCode).toBe(503)
+    expect(busy.json().code).toBe(50419)
+    expect(fs.readdirSync(env.dir).sort()).toEqual(['same', 'secret-data'])
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+    for (const { response } of uploads) {
+      const result = await response
+      expect(result.statusCode).toBe(408)
+      expect(result.headers.connection).toBe('close')
+      expect(result.json().code).toBe(50007)
+    }
+    expect(fs.readFileSync(target, 'utf8')).toBe('old')
+    expect(fs.readdirSync(env.dir).sort()).toEqual(['same', 'secret-data'])
+    const recovered = await app.inject({ method: 'POST', url: url('recovered'), headers, payload: Buffer.of(3) })
+    expect(recovered.statusCode).toBe(201)
+  })
+
+  it('真实 HTTP 连接中断后回收接收名额，不发布部分正文', async () => {
+    const env = createFakeDeps()
+    const entered: Array<() => void> = []
+    const closed: Array<() => void> = []
+    const requests: ClientRequest[] = []
+    const app = await buildServer(env.serverDeps, (server) => {
+      server.addHook('preParsing', async (request, reply, payload) => {
+        if (request.routeOptions.config.gatewayRoutePath === '/v1/file-manager/uploads') {
+          const notifyClosed = closed.shift()
+          if (notifyClosed) reply.raw.once('close', notifyClosed)
+          entered.shift()?.()
+        }
+        return payload
+      })
+    })
+    cleanups.push(async () => {
+      for (const request of requests) request.destroy()
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+    })
+    const host = await app.listen({ host: '127.0.0.1', port: 0 })
+    const url = (relative: string) => `${host}/v1/file-manager/uploads?${new URLSearchParams({ root: env.dir, path: relative })}`
+    const headers = { 'content-type': 'application/octet-stream', 'if-none-match': '*', authorization: `Bearer ${GATEWAY_TOKEN}` }
+    const start = (relative: string) => {
+      const admitted = new Promise<void>((resolve) => entered.push(resolve))
+      const settled = new Promise<void>((resolve) => closed.push(resolve))
+      const request = httpRequest(url(relative), { method: 'POST', headers: { ...headers, 'content-length': '16' } })
+      request.on('error', () => { /* 主动中断的连接不应干扰测试清理。 */ })
+      request.write(Buffer.of(0xff))
+      requests.push(request)
+      return { admitted, settled, request }
+    }
+    const uploads = ['aborted/file', 'waiting-a', 'waiting-b'].map(start)
+    await Promise.all(uploads.map(({ admitted }) => admitted))
+    const busy = await fetch(url('busy'), { method: 'POST', headers, body: new Uint8Array([1]) })
+    expect(busy.status).toBe(503)
+    expect(await busy.json()).toMatchObject({ code: 50419 })
+    uploads[0]!.request.destroy()
+    await uploads[0]!.settled
+    const next = await fetch(url('finished'), { method: 'POST', headers, body: new Uint8Array([0xff, 0, 1]) })
+    expect(next.status).toBe(201)
+    await next.json()
+    expect(fs.readFileSync(path.join(env.dir, 'finished'))).toEqual(Buffer.of(0xff, 0, 1))
+    expect(fs.readdirSync(env.dir).sort()).toEqual(['finished', 'secret-data'])
   })
 
   it('decouples user:manage and role:manage while letting user:manage list roles', async () => {

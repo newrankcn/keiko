@@ -95,6 +95,8 @@ import type {
   FileDocument,
   FileWriteInput,
   FileWriteResult,
+  FileUploadInput,
+  FileUploadResult,
   CreateDirectoryInput,
   FileEntry,
   RenameFileEntryInput,
@@ -608,6 +610,16 @@ export class KeikoGatewayClient {
       headers,
       body: JSON.stringify(body),
     })
+  }
+
+  /** 直传单个文件的原始字节；条件头限定仅新建或按上传版本覆盖，调用方负责重试。 */
+  uploadFile(input: FileUploadInput, file: Blob, signal?: AbortSignal): Promise<FileUploadResult> {
+    const parameters = new URLSearchParams({ root: input.root, path: input.path })
+    if (input.directory) parameters.set('directory', input.directory)
+    const headers = new Headers({ 'Content-Type': 'application/octet-stream' })
+    if (input.expectedRevision === null) headers.set('If-None-Match', '*')
+    else headers.set('If-Match', `"${input.expectedRevision}"`)
+    return this.request(`/v1/file-manager/uploads?${parameters}`, { method: 'POST', headers, body: file, signal })
   }
 
   /** 在指定根目录下新建目录（支持嵌套路径，不覆盖已有项）。 */

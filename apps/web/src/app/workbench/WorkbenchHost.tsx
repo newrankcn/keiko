@@ -1200,6 +1200,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
             isCustomRoot: customFileManagerRoot !== null,
             defaultRootTooltip: defaultFileManagerRootTooltip,
             activeFilePath: lastFocusedFilePath,
+            isActive: active,
             autoRefreshSignal: isRunActive || hasQueuedInputs,
             refreshKey: fileTreeRefreshKey,
             hasDirtyTabsUnderPath,

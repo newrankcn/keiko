@@ -1,6 +1,9 @@
 /** 文件管理器单文件读写 UTF-8 字节上限（512 KiB）。 */
 export const FILE_MANAGER_MAX_BYTES = 512 * 1024
 
+/** 文件管理器单文件二进制直传上限（10 MiB，允许空文件）。 */
+export const FILE_MANAGER_UPLOAD_MAX_BYTES = 10 * 1024 * 1024
+
 /** 目录树节点类型；符号链接仅作只读占位展示，不跟随遍历或修改。 */
 export type FileEntryKind = 'file' | 'directory' | 'symlink'
 
@@ -117,6 +120,25 @@ export interface FileWriteResult {
   bytes: number
   mtimeMs: number
   revision: string
+}
+
+/** 单文件直传的目标与条件；原始字节单独传输，不纳入 JSON。 */
+export interface FileUploadInput extends FileRootLocation {
+  /** 必须已存在的根下相对目录；省略或为空时使用根。 */
+  directory?: string
+  /** 相对于目标目录的文件路径；仅补齐此路径内缺失的父目录。 */
+  path: string
+  /** null 表示只新建；非空值必须为上传冲突返回的修订令牌，不能使用文本编辑修订。 */
+  expectedRevision: string | null
+}
+
+/** 上传提交后的文件元数据；失败或未确认提交不返回该结果。 */
+export interface FileUploadResult extends FileEntry {
+  kind: 'file'
+  size: number
+  mtimeMs: number
+  /** 是否按冲突版本替换了已存在的普通文件。 */
+  overwritten: boolean
 }
 
 /** 在指定根目录下新建目录（支持嵌套相对路径，不覆盖已有项）。 */

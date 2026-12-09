@@ -27,6 +27,7 @@ import {
   RotateCcw,
   Search,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react'
 import { formatDisplayRootPath } from '../../models/workspace/workspace-roots.js'
@@ -36,6 +37,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '../../ui/dropdown-menu.js'
 import { IconButton } from '../../ui/icon-button.js'
@@ -48,6 +50,13 @@ import {
 import { FileManagerDialogs, type FileManagerDialogState } from './FileManagerDialogs.js'
 import { FileSearchResults } from './FileSearchResults.js'
 import { FileTreeNode, type DirectoryCacheNode, type FileTreeCapabilities } from './FileTreeNode.js'
+import { FileUploadDialog, type FileUploadTarget } from './FileUploadDialog.js'
+import type { FileUploadOutcome, FileUploadSelectionKind } from './file-upload.js'
+
+interface PanelUploadTarget extends FileUploadTarget {
+  /** 与目录树缓存一致的挂载路径，可能与请求使用的真实根目录拼写不同。 */
+  treeRoot: string
+}
 
 export interface FileManagerPanelProps {
   /** 要挂载浏览的一个或多个根目录描述；不绑定项目、会话或 Agent。 */
@@ -64,6 +73,8 @@ export interface FileManagerPanelProps {
   defaultRootTooltip?: string
   /** 当前外部激活展示的文件绝对路径（用于树节点高亮）。 */
   activeFilePath: string | null
+  /** 工作台切走文件管理器时关闭上传弹窗并取消未完成批次。 */
+  isActive?: boolean
   /** 外部写操作（如保存编辑器）递增版本号，驱动已展开目录按需同步。 */
   refreshKey?: number
   /** 可选外部忙状态信号；由 true 变为 false 时自动刷新已展开目录。 */
@@ -104,7 +115,7 @@ function getPathBasename(dirPath: string): string {
 /**
  * 通用多根目录文件管理器面板。
  * 支持根目录路径切换（回到 `~` / 上级目录 / 路径输入 / 子目录设为根目录）、多根折叠懒加载、
- * 跨根目录文件名搜索，以及按适配器能力动态启用的新建、重命名与删除（含根目录修改）。
+ * 跨根目录文件名搜索，以及按适配器能力启用上传、新建、重命名与删除。
  */
 export function FileManagerPanel({
   roots,
@@ -114,6 +125,7 @@ export function FileManagerPanel({
   isCustomRoot = false,
   defaultRootTooltip = '恢复默认起点',
   activeFilePath,
+  isActive = true,
   refreshKey = 0,
   autoRefreshSignal = false,
   hasDirtyTabsUnderPath,
@@ -139,10 +151,12 @@ export function FileManagerPanel({
   const [navigatingRoot, setNavigatingRoot] = useState(false)
   const [navigationError, setNavigationError] = useState('')
   const [dialog, setDialog] = useState<FileManagerDialogState | null>(null)
+  const [uploadTarget, setUploadTarget] = useState<PanelUploadTarget | null>(null)
   const [refreshingAll, setRefreshingAll] = useState(false)
 
   const controllersRef = useRef(new Map<string, AbortController>())
   const navControllerRef = useRef<AbortController | null>(null)
+  const refreshAfterUpload = useRef<((target: PanelUploadTarget, results: readonly FileUploadOutcome[]) => void) | null>(null)
   const expandedRef = useRef(expandedDirs)
   expandedRef.current = expandedDirs
   const previousAutoRefreshRef = useRef(autoRefreshSignal)
@@ -168,9 +182,14 @@ export function FileManagerPanel({
   }, [])
 
   useEffect(() => () => {
+    refreshAfterUpload.current = null
     abortAllDirectoryRequests()
     navControllerRef.current?.abort()
   }, [abortAllDirectoryRequests])
+
+  useEffect(() => {
+    if (!isActive || !adapter.uploadFile) setUploadTarget(null)
+  }, [isActive, adapter])
 
   const loadDirectory = useCallback(async (rootPath: string, relativePath: string) => {
     const key = makeDirKey(rootPath, relativePath)
@@ -516,6 +535,42 @@ export function FileManagerPanel({
     onMutated?.()
   }
 
+  const handleOpenUpload = (root: FileRootDescriptor, entry: FileEntry, kind: FileUploadSelectionKind) => {
+    if (!adapter.uploadFile) return
+    const rootListing = dirCache.get(makeDirKey(root.path, ''))?.listing
+    setUploadTarget({
+      treeRoot: root.path,
+      destination: { root: rootListing?.root ?? root.path, directory: entry.relativePath },
+      kind,
+      displayPath: entry.path,
+    })
+  }
+
+  // 批次结束时读取当前树状态，只同步目标及受影响的已缓存目录。
+  refreshAfterUpload.current = (target, results) => {
+    const touched = results.filter((result) => result.status !== 'skipped')
+    if (touched.length === 0) return
+    const { treeRoot } = target
+    const directory = target.destination.directory ?? ''
+    if (roots.some((root) => root.path === treeRoot)) {
+      const toRefresh = new Set([directory])
+      for (const result of touched) {
+        const relativePath = result.status === 'uploaded'
+          ? result.entry.relativePath
+          : [directory, result.item.path].filter(Boolean).join('/')
+        let parent = parentRelative(relativePath)
+        while (parent && parent !== directory) {
+          const key = makeDirKey(treeRoot, parent)
+          if (dirCache.has(key) || expandedRef.current.has(key)) toRefresh.add(parent)
+          parent = parentRelative(parent)
+        }
+      }
+      for (const relativePath of toRefresh) void loadDirectory(treeRoot, relativePath)
+    }
+    if (trimmedQuery) setSearchNonce((value) => value + 1)
+    onMutated?.()
+  }
+
   const hasDirtyAffectedTabs = dialog?.kind === 'delete'
     ? (hasDirtyTabsUnderPath?.(dialog.root.path, dialog.entry.relativePath, dialog.entry.path) ?? false)
     : false
@@ -704,6 +759,7 @@ export function FileManagerPanel({
                     kind: 'directory',
                   }
                 : null
+              const canUploadHere = Boolean(adapter.uploadFile && rootEntry)
 
               return (
                 <section key={root.path} aria-label={root.label} className="space-y-0.5">
@@ -734,7 +790,7 @@ export function FileManagerPanel({
                         </Badge>
                       )}
                     </button>
-                    {(capabilities.canCreateFile || capabilities.canCreateDirectory || canModifyRoot) && (
+                    {(capabilities.canCreateFile || capabilities.canCreateDirectory || canModifyRoot || canUploadHere) && (
                       <div className="flex shrink-0 items-center gap-0.5">
                         {capabilities.canCreateFile && (
                           <IconButton
@@ -760,7 +816,7 @@ export function FileManagerPanel({
                             <FolderPlus className="h-3.5 w-3.5" />
                           </IconButton>
                         )}
-                        {canModifyRoot && rootEntry && (
+                        {(canModifyRoot || canUploadHere) && rootEntry && (
                           <DropdownMenu modal={false}>
                             <DropdownMenuTrigger asChild>
                               <Button
@@ -779,13 +835,26 @@ export function FileManagerPanel({
                               className="w-40"
                               onCloseAutoFocus={(event) => event.preventDefault()}
                             >
-                              {capabilities.canRename && (
+                              {canUploadHere && (
+                                <>
+                                  <DropdownMenuItem onSelect={() => handleOpenUpload(root, rootEntry, 'files')}>
+                                    <Upload className="h-3.5 w-3.5 text-muted-foreground" />
+                                    <span>上传文件</span>
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem onSelect={() => handleOpenUpload(root, rootEntry, 'folder')}>
+                                    <Upload className="h-3.5 w-3.5 text-muted-foreground" />
+                                    <span>上传文件夹</span>
+                                  </DropdownMenuItem>
+                                  {canModifyRoot && <DropdownMenuSeparator />}
+                                </>
+                              )}
+                              {canModifyRoot && capabilities.canRename && (
                                 <DropdownMenuItem onSelect={() => setDialog({ kind: 'rename', root, entry: rootEntry })}>
                                   <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
                                   <span>重命名根目录</span>
                                 </DropdownMenuItem>
                               )}
-                              {capabilities.canDelete && (
+                              {canModifyRoot && capabilities.canDelete && (
                                 <DropdownMenuItem
                                   onSelect={() => setDialog({ kind: 'delete', root, entry: rootEntry })}
                                   className="text-destructive data-highlighted:bg-destructive-muted data-highlighted:text-destructive"
@@ -849,6 +918,7 @@ export function FileManagerPanel({
                                 onCreateDirectory={(targetRoot, parentRelativePath) =>
                                   setDialog({ kind: 'create-directory', root: targetRoot, parentRelativePath })
                                 }
+                                onUpload={adapter.uploadFile ? handleOpenUpload : undefined}
                                 onRename={(targetRoot, targetEntry) =>
                                   setDialog({ kind: 'rename', root: targetRoot, entry: targetEntry })
                                 }
@@ -879,6 +949,14 @@ export function FileManagerPanel({
         </div>
       )}
 
+      {isActive && uploadTarget && adapter.uploadFile && (
+        <FileUploadDialog
+          target={uploadTarget}
+          upload={adapter.uploadFile}
+          onClose={() => setUploadTarget(null)}
+          onFinished={(results) => refreshAfterUpload.current?.(uploadTarget, results)}
+        />
+      )}
       <FileManagerDialogs
         dialog={dialog}
         adapter={adapter}
