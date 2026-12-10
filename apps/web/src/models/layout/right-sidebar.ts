@@ -264,7 +264,7 @@ export function selectPageFromNewTab(
   return { open: true, tabs, activeTabId: target.id }
 }
 
-/** 顶栏内置快捷入口（文件管理器 / Git / 执行链路）的切换动作：当前已展开且正激活该页时收起侧栏，否则打开或聚焦。 */
+/** 顶栏内置快捷入口（文件管理器 / Git / 浏览器 / 执行链路）的切换动作：当前已展开且正激活该页时收起侧栏，否则打开或聚焦。 */
 export function toggleBuiltinShortcutTab(
   state: RightSidebarState,
   pageId: BuiltinSidebarPageId,

@@ -1,52 +1,41 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
-import { ClipboardPaste, Globe, Maximize2, Minimize2, PanelRight, Plus, X } from 'lucide-react'
-import { BROWSER_INPUT_TEXT_MAX_BYTES, type BrowserControlAction, type BrowserEnvironmentIssue, type BrowserPageDialogView, type BrowserStateView } from '@keiko/protocol/gateway'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { KeyboardEvent, PointerEvent } from 'react'
+import { ClipboardPaste, Ellipsis, Globe, Link, Plus, Power } from 'lucide-react'
+import { BROWSER_INPUT_TEXT_MAX_BYTES } from '@keiko/protocol/gateway'
+import type { BrowserControlAction, BrowserPageDialogView } from '@keiko/protocol/gateway'
 import { Button } from '../../ui/button.js'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../../ui/dropdown-menu.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Input } from '../../ui/input.js'
 import { Textarea } from '../../ui/textarea.js'
+import { BrowserAddressPopover } from './BrowserAddressPopover.js'
+import { BrowserEnvironmentDetails, browserProcessLabels } from './BrowserDiagnostics.js'
+import { BrowserTabStrip } from './BrowserTabStrip.js'
+import { isCurrentBrowserAddressTarget } from './browser-address.js'
+import type { BrowserAddressTarget } from './browser-address.js'
 import { browserPagePoint, useBrowserCanvas } from './useBrowserCanvas.js'
+import { useBrowserTabShowFullUrl } from './useBrowserTabUrlPreference.js'
 import { useManagedBrowser } from './useManagedBrowser.js'
-
-/** 工作台中共享浏览器的三种摆放位置。 */
-export type BrowserPlacement = 'floating' | 'sidebar' | 'expanded'
-
-const platformNames = { darwin: 'macOS', win32: 'Windows', linux: 'Linux', other: '其他平台' }
-const processLabels: Record<BrowserStateView['status'], string> = {
-  unavailable: '环境不可用', stopped: '未启动', starting: '正在启动', running: '运行中', stopping: '正在关闭', error: '浏览器进程异常',
-}
-const issueLabels: Record<BrowserEnvironmentIssue, string> = {
-  'unsupported-platform': '当前宿主平台无法运行托管浏览器。',
-  'platform-unverified': '当前宿主组合待实机验证。',
-  'browser-not-found': 'Gateway 主机上未找到 Chrome。',
-  'executable-invalid': '请检查 Gateway 的 browser.executablePath。',
-  'browser-incompatible': 'Chrome 版本、签名或安装布局未通过校验。',
-  'interactive-session-required': '请从 Gateway 机器上当前登录用户的图形会话启动 Keiko。',
-  'display-unavailable': 'Gateway 主机的图形显示不可用。',
-  'virtual-display-missing': 'Gateway 主机缺少虚拟显示服务。',
-  'sandbox-unavailable': 'Chrome 沙箱未通过校验。',
-}
 
 function modifiers(event: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): number {
   return (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0)
 }
 
-/** 工作台只渲染一个受管网页视图。切换位置时由宿主移动整个面板。 */
-export function ManagedBrowserPanel({ placement, canOperate, onPlacement, onClose }: {
-  placement: BrowserPlacement
-  canOperate: boolean
-  onPlacement: (placement: BrowserPlacement) => void
-  onClose: () => void
-}) {
+/** 右栏浏览器标签，画面与网页操作共享当前 Gateway 的页面状态。 */
+export function ManagedBrowserPanel({ canOperate }: { canOperate: boolean }) {
+  const showFullTabUrl = useBrowserTabShowFullUrl()
   const { canvas, painted, onFrame, setPage } = useBrowserCanvas()
   const browser = useManagedBrowser(canOperate, onFrame)
   const { state, writer, connected, busy, error } = browser
+  const running = state?.status === 'running'
   const page = state?.page
   const tab = page?.tabs.find(item => item.id === page.activeTabId)
   const dialog = page?.dialog
-  const [address, setAddress] = useState('')
-  const [showPaste, setShowPaste] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [popover, setPopover] = useState<{ kind: 'address'; target: BrowserAddressTarget } | { kind: 'paste' }>()
   const [paste, setPaste] = useState('')
+  const moreButton = useRef<HTMLButtonElement>(null)
+  const focusPopover = useRef(false)
   const keyboard = useRef<HTMLTextAreaElement>(null)
   const composing = useRef(false)
   const motion = useRef<{ action: BrowserControlAction; epoch: number }>(undefined)
@@ -54,10 +43,17 @@ export function ManagedBrowserPanel({ placement, canOperate, onPlacement, onClos
   const primary = useRef<{ pointerId: number; button: 'left' | 'right' | 'middle'; clicks: number }>(undefined)
   const lastClick = useRef<{ time: number; x: number; y: number; button: number; clicks: number }>(undefined)
   const canSend = writer && connected && Boolean(page?.epoch)
-  const canPoint = canSend && !dialog && painted !== undefined && painted.pageEpoch === page?.epoch
+  const canNavigate = canSend && !dialog
+  const canPoint = canNavigate && painted !== undefined && painted.pageEpoch === page?.epoch
+  const addressTarget = popover?.kind === 'address' ? popover.target : undefined
+  const showAddress = isCurrentBrowserAddressTarget(addressTarget, page)
+  const showPaste = popover?.kind === 'paste' && canPoint
 
-  useLayoutEffect(() => { setPage(connected && state?.status === 'running' ? page?.epoch : undefined) }, [connected, page?.epoch, setPage, state?.status])
-  useEffect(() => setAddress(tab?.url === 'about:blank' ? '' : tab?.url ?? ''), [tab?.id, tab?.url])
+  useLayoutEffect(() => { setPage(connected && running ? page?.epoch : undefined) }, [connected, page?.epoch, running, setPage])
+  useLayoutEffect(() => {
+    if (!running) setMenuOpen(false)
+    if (popover && (!running || !showAddress && !showPaste)) setPopover(undefined)
+  }, [popover, running, showAddress, showPaste])
   useEffect(() => () => {
     if (animation.current !== undefined) cancelAnimationFrame(animation.current)
   }, [])
@@ -155,92 +151,118 @@ export function ManagedBrowserPanel({ placement, canOperate, onPlacement, onClos
     }, painted.pageEpoch)
   }
 
-  const navigate = () => {
-    const url = address.trim()
-    if (!/^https?:\/\//i.test(url)) return browser.setError('请输入以 http:// 或 https:// 开头的网址。')
-    try {
-      const target = new URL(url)
-      if (target.username || target.password || new TextEncoder().encode(target.href).length > 4096) throw new Error()
-      send({ kind: 'navigate', url: target.href })
-    } catch { browser.setError('网址无效。') }
+  const navigate = (url: string) => {
+    if (!canNavigate || !isCurrentBrowserAddressTarget(addressTarget, page)) return false
+    if (!send({ kind: 'navigate', url }, addressTarget.pageEpoch)) return false
+    setPopover(undefined)
+    return true
   }
 
-  return <section aria-label="托管浏览器" className="flex h-full min-h-0 w-full flex-col bg-card text-card-foreground">
-    <div className="flex min-h-10 shrink-0 items-center gap-1 border-b border-border px-2">
-      <Globe className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <span className="shrink-0 text-sm font-medium">托管浏览器</span>
-      <span className="flex-1 truncate text-xs text-muted-foreground" role="status">{state ? processLabels[state.status] : '连接状态'}</span>
-      {placement !== 'sidebar' && <IconButton aria-label="移至右侧栏" tooltip="移至右侧栏" size="icon-sm" onClick={() => onPlacement('sidebar')}><PanelRight className="size-4" /></IconButton>}
-      {placement !== 'floating' && <IconButton aria-label="缩至浮窗" tooltip="缩至浮窗" size="icon-sm" onClick={() => onPlacement('floating')}><Minimize2 className="size-4" /></IconButton>}
-      {placement !== 'expanded' && <IconButton aria-label="放大托管浏览器" tooltip="放大" size="icon-sm" onClick={() => onPlacement('expanded')}><Maximize2 className="size-4" /></IconButton>}
-      <IconButton aria-label="关闭浏览器面板" tooltip="关闭面板" size="icon-sm" onClick={onClose}><X className="size-4" /></IconButton>
-    </div>
-    {error && <div role="alert" className="flex shrink-0 items-center gap-2 border-b px-2 py-1 text-xs text-destructive">
-      <span className="min-w-0 flex-1 break-words">{error}</span>
-      {(!state || state.status === 'running' && !connected) && <Button variant="outline" size="sm" onClick={browser.reconnect}>重新连接</Button>}
-    </div>}
-    {state?.status === 'running' ? <>
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1 border-b px-2 py-1.5">
-        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-          {state.viewerCount} 路画面 · {writer ? '你正在接管' : state.owner.kind === 'user' ? `${state.owner.label} 正在接管` : '无人接管'}
-        </span>
-        {writer ? <Button variant="outline" size="sm" disabled={busy} onClick={() => void browser.release()}>释放控制</Button> : canOperate &&
-          <Button size="sm" disabled={!connected || busy} onClick={() => {
-            const force = state.owner.kind === 'user'
-            if (!force || window.confirm(`接管后将断开「${state.owner.kind === 'user' ? state.owner.label : ''}」的控制连接。确定接管？`)) void browser.takeOver(force)
-          }}>{state.owner.kind === 'user' ? '抢占控制' : '接管'}</Button>}
-        {canOperate && <Button variant="ghost" size="sm" disabled={busy} onClick={() => {
-          if (window.confirm('关闭 Gateway 上的共享浏览器？所有观看和控制连接将断开。')) void browser.stop()
-        }}>关闭实例</Button>}
-      </div>
-      <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1">
-        <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto" aria-label="网页标签">
-          {page?.tabs.map(item => <Button key={item.id} size="sm" variant={item.id === page.activeTabId ? 'secondary' : 'ghost'}
-            className="max-w-40 shrink-0" disabled={!canSend || Boolean(dialog)} aria-current={item.id === page.activeTabId || undefined}
-            title={item.title || item.url} onClick={() => send({ kind: 'activate-tab', tabId: item.id })}>
-            <span className="truncate">{item.title || (item.url === 'about:blank' ? '空白页' : item.url)}</span>
-          </Button>)}
-        </div>
-        <IconButton aria-label="新建网页标签" tooltip="新建网页标签" size="icon-sm" disabled={!canSend || Boolean(dialog)}
+  const restoreMenuFocus = () => {
+    if (document.activeElement === document.body) moreButton.current?.focus({ preventScroll: true })
+  }
+  const reconnect = (!state || state.status === 'running' && !connected) && error
+    ? <Button variant="outline" size="sm" onClick={browser.reconnect}>重新连接</Button> : null
+  let controlLabel = state?.owner.kind === 'user' ? `${state.owner.label} 正在操作` : '仅观看'
+  if (writer) {
+    controlLabel = connected ? '你正在操作' : error ? '控制连接未建立' : '正在连接控制…'
+  }
+
+  return <section aria-label="浏览器" className="flex h-full min-h-0 w-full flex-col bg-card text-card-foreground">
+    {running ? (
+      <div className="relative z-10 flex h-10 shrink-0 items-center gap-1 border-b border-border px-2">
+        <BrowserTabStrip page={state.page} canSwitchTab={canNavigate} showFullUrl={showFullTabUrl}
+          suppressPreview={menuOpen || showAddress || showPaste} onSwitchTab={tabId => send({ kind: 'activate-tab', tabId })} />
+        <IconButton aria-label="新建网页标签" type="button" size="icon-sm" tooltipSide="bottom" disabled={!canNavigate}
           onClick={() => send({ kind: 'new-tab' })}><Plus className="size-4" /></IconButton>
+        <span role="status" title={controlLabel} className="max-w-28 truncate px-0.5 text-xs text-muted-foreground">
+          {controlLabel}
+        </span>
+        {writer ? (
+          <Button type="button" variant="outline" size="sm" className="shrink-0 px-2" disabled={busy}
+            onClick={() => void browser.release()}>释放控制</Button>
+        ) : canOperate && (
+          <Button type="button" size="sm" className="shrink-0 px-2" disabled={!connected || busy} onClick={() => {
+            const owner = state.owner
+            if (owner.kind === 'idle') void browser.takeOver(false)
+            else if (window.confirm(`确定接管？这会断开「${owner.label}」的控制连接。`)) void browser.takeOver(true)
+          }}>接管</Button>
+        )}
+        <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+          <DropdownMenuTrigger asChild>
+            <IconButton ref={moreButton} aria-label="浏览器更多操作" tooltip="更多" type="button" size="icon-sm" tooltipSide="bottom">
+              <Ellipsis className="size-4" />
+            </IconButton>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" onCloseAutoFocus={event => {
+            if (focusPopover.current) {
+              event.preventDefault()
+              focusPopover.current = false
+            }
+          }}>
+            <DropdownMenuItem disabled={!tab} onSelect={() => {
+              if (!tab) return
+              focusPopover.current = true
+              setPopover({ kind: 'address', target: { tabId: tab.id, pageEpoch: state.page.epoch } })
+            }}><Link className="size-4" aria-hidden="true" />网页地址…</DropdownMenuItem>
+            {writer && <DropdownMenuItem disabled={!canPoint} onSelect={() => {
+              focusPopover.current = true
+              setPaste('')
+              setPopover({ kind: 'paste' })
+            }}><ClipboardPaste className="size-4" aria-hidden="true" />发送纯文本…</DropdownMenuItem>}
+            {canOperate && <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem className="text-destructive" disabled={busy} onSelect={() => {
+                if (window.confirm('确定停止 Gateway 上的共享浏览器？所有观看和控制连接将断开。')) void browser.stop()
+              }}><Power className="size-4" aria-hidden="true" />停止共享浏览器</DropdownMenuItem>
+            </>}
+          </DropdownMenuContent>
+        </DropdownMenu>
+        {showAddress && tab && <BrowserAddressPopover key={String(canNavigate)} url={tab.url} editable={canNavigate}
+          onNavigate={navigate} onClose={() => setPopover(undefined)} onRestoreFocus={restoreMenuFocus} />}
+        {showPaste && <form className="absolute inset-x-2 top-full z-20 ml-auto mt-1 max-w-96 space-y-2 rounded-xl border border-border bg-popover p-3 shadow-[var(--shadow-keiko-float)]"
+          aria-label="发送纯文本" onKeyDown={event => {
+            if (event.key === 'Escape') { event.stopPropagation(); setPopover(undefined); moreButton.current?.focus() }
+          }} onSubmit={event => {
+            event.preventDefault()
+            if (insertText(paste)) { setPopover(undefined); keyboard.current?.focus({ preventScroll: true }) }
+          }}>
+          <Textarea autoFocus value={paste} onChange={event => setPaste(event.target.value)} aria-label="待发送的纯文本" rows={2} className="min-h-10 text-xs" />
+          <div className="flex justify-end gap-2">
+            <Button type="button" size="sm" variant="outline" onClick={() => { setPopover(undefined); moreButton.current?.focus() }}>取消</Button>
+            <Button type="submit" size="sm" disabled={!paste}>发送</Button>
+          </div>
+        </form>}
       </div>
-      <form className="flex shrink-0 items-center gap-1 border-b px-2 py-1" onSubmit={event => { event.preventDefault(); navigate() }}>
-        <Input aria-label="网页地址" placeholder="https://…" className="h-7 min-w-0 flex-1 text-xs" value={address}
-          readOnly={!canSend || Boolean(dialog)} onChange={event => setAddress(event.target.value)} spellCheck={false} />
-        {writer && <>
-          <Button size="sm" type="submit" variant="secondary" disabled={!canSend || !tab || Boolean(dialog)}>转到</Button>
-          <IconButton type="button" aria-label="输入或粘贴纯文本" tooltip="输入或粘贴纯文本" size="icon-sm"
-            disabled={!canPoint} onClick={() => setShowPaste(value => !value)}><ClipboardPaste className="size-4" /></IconButton>
-        </>}
-      </form>
-      {showPaste && canPoint && <form className="flex shrink-0 items-end gap-2 border-b p-2" onSubmit={event => {
-        event.preventDefault()
-        if (insertText(paste)) { setPaste(''); setShowPaste(false); keyboard.current?.focus({ preventScroll: true }) }
-      }}>
-        <Textarea value={paste} onChange={event => setPaste(event.target.value)} aria-label="待发送的纯文本" rows={2} className="min-h-10 flex-1 text-xs" />
-        <Button type="submit" size="sm" disabled={!paste}>发送</Button>
-      </form>}
-    </> : <div className="flex-1 overflow-y-auto p-4 text-sm" aria-live="polite">
-      {!state ? <p className="text-muted-foreground">正在读取 Gateway 上的浏览器状态…</p> : <>
-        <p className="mb-1 font-medium">{state.environment ? `${platformNames[state.environment.platform]} · ${state.environment.arch}${state.environment.osVersion ? ` · ${state.environment.osVersion}` : ''}` : processLabels[state.status]}</p>
-        <p className="mb-3 text-xs text-muted-foreground">检测结果来自运行 Keiko Gateway 的机器。</p>
-        {state.status === 'unavailable' && !state.environment && <p className="mb-2">托管浏览器已关闭。可检查 Gateway 的 browser.enabled 设置。</p>}
-        {state.environment?.browser && <p className="mb-2 text-muted-foreground">Chrome {state.environment.browser.version}</p>}
-        {state.environment?.issues.map(issue => <p key={issue} className="mb-2">{issueLabels[issue]}</p>)}
-        {state.environment?.platform === 'darwin' && state.environment.issues.includes('browser-not-found') &&
-          <p className="mb-3 text-xs">在 Gateway 所在的 Mac 上打开 <a className="text-primary underline" href="https://www.google.com/chrome/" target="_blank" rel="noreferrer">Chrome 官方下载页</a>，将 Chrome 拖入「应用程序」，然后重新检测。</p>}
-        <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" disabled={busy || ['starting', 'stopping'].includes(state.status)} onClick={() => void browser.detect()}>重新检测</Button>
-          {canOperate && ['stopped', 'error'].includes(state.status) && <Button size="sm" disabled={busy} onClick={() => void browser.open()}>打开托管浏览器</Button>}
-          {canOperate && state.status === 'error' && <Button variant="outline" size="sm" disabled={busy} onClick={() => void browser.stop()}>重试回收</Button>}
-        </div>
-        {!canOperate && state.status === 'stopped' && <p className="mt-3 text-xs text-muted-foreground">等待有操作权限的用户启动浏览器。</p>}
-      </>}
+    ) : <div className="flex flex-1 flex-col items-center justify-center gap-3 overflow-y-auto p-5 text-center text-sm" aria-live="polite">
+      <Globe className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <p className="font-medium">{state?.status === 'unavailable' && !state.environment ? '浏览器已停用'
+        : state ? browserProcessLabels[state.status] : error ? '无法读取浏览器状态' : '正在读取浏览器状态…'}</p>
+      {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
+      {state?.status === 'stopped' && <div className="space-y-1 text-xs text-muted-foreground">
+        <p>浏览器运行在 Gateway 主机，授权用户共享网页和登录状态。</p>
+        {!canOperate && <p>请等待有操作权限的用户启动浏览器。</p>}
+      </div>}
+      {state && (state.status === 'unavailable' || state.status === 'error') && <div className="text-xs text-muted-foreground">
+        <BrowserEnvironmentDetails state={state} />
+      </div>}
+      <div className="flex flex-wrap justify-center gap-2">
+        {reconnect}
+        {state && ['stopped', 'unavailable', 'error'].includes(state.status) && <Button type="button" variant="outline" size="sm"
+          disabled={busy || state.status === 'unavailable' && !state.environment} onClick={() => void browser.detect()}>重新检测</Button>}
+        {canOperate && (state?.status === 'stopped' || state?.status === 'error') && <Button type="button" size="sm" disabled={busy}
+          onClick={() => void browser.startAndTakeOver()}>{state.status === 'error' ? '重试启动' : '启动并接管'}</Button>}
+        {canOperate && state?.status === 'error' && <Button type="button" variant="outline" size="sm" disabled={busy}
+          onClick={() => void browser.stop()}>重试回收</Button>}
+      </div>
     </div>}
     <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted/50 focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring"
-      hidden={state?.status !== 'running'} style={state?.status === 'running' ? undefined : { display: 'none' }}>
-      <div className="relative flex max-h-full max-w-full items-center justify-center">
-        <canvas ref={canvas} aria-label="共享网页画面" className="block max-h-[var(--browser-viewport-height,60dvh)] max-w-full object-contain touch-none"
+      hidden={!running} style={{ containerType: 'size', display: running ? undefined : 'none' }}>
+      <div className="relative shrink-0" style={painted ? {
+        width: `min(100cqw, ${100 * painted.width / painted.height}cqh)`,
+        aspectRatio: `${painted.width} / ${painted.height}`,
+      } : undefined}>
+        <canvas ref={canvas} aria-label="共享网页画面" className="absolute inset-0 size-full touch-none"
           style={{ visibility: painted && !dialog ? 'visible' : 'hidden' }}
           onPointerDown={event => pointer(event, 'down')} onPointerUp={event => pointer(event, 'up')}
           onPointerCancel={event => pointer(event, 'up')} onLostPointerCapture={event => pointer(event, 'up')}
@@ -255,8 +277,11 @@ export function ManagedBrowserPanel({ placement, canOperate, onPlacement, onClos
           }} onBlur={() => { composing.current = false; if (keyboard.current) keyboard.current.value = '' }}
           onPaste={event => { event.preventDefault(); if (canPoint) insertText(event.clipboardData.getData('text/plain')) }} />
       </div>
+      {error && <div role="alert" className="absolute inset-x-2 top-2 flex items-center gap-2 rounded-lg border border-border bg-popover p-2 text-xs text-destructive">
+        <span className="min-w-0 flex-1 break-words">{error}</span>{reconnect}
+      </div>}
       {dialog && page ? <PageDialog key={page.epoch} dialog={dialog} canRespond={canSend} respond={(accept, promptText) => send({ kind: 'dialog', accept, promptText })} /> :
-        !painted && <p className="absolute p-3 text-center text-xs text-muted-foreground" role="status">
+        !painted && (connected || !error) && <p className="absolute p-3 text-center text-xs text-muted-foreground" role="status">
           {!connected ? '正在连接画面…' : !tab ? '请选择或新建网页标签。' : '正在等待网页画面…'}
         </p>}
     </div>

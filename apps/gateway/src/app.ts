@@ -272,6 +272,7 @@ export class KeikoApp {
   private stopPromise?: Promise<void>
   private readonly gatewayRuntime: GatewayRuntimeMetadataStore
   private readonly requireAuth: boolean
+  private readonly isDevelopment: boolean
   private gatewayAccess: GatewayAccessSettings
   private readonly version = readKeikoVersion()
   private gatewayState: GatewayState = 'starting'
@@ -286,14 +287,16 @@ export class KeikoApp {
 
   constructor(config: AppConfig = {}) {
     this.desktopOwner = config.desktopOwner
+    const env = config.env ?? process.env.KEIKO_ENV
+    this.isDevelopment = env === 'development'
     // 1. 解析数据根目录与各实体路径（规格 5 节）
     this.paths = resolveStoragePaths({
       dataRoot: config.dataRoot,
       dbPath: config.dbPath,
-      env: config.env,
+      env,
     })
     this.systemSettings = new SystemSettingsService(this.paths.dataRoot, this.version)
-    this.gatewayPort = config.port ?? resolveDefaultGatewayPort(config.env)
+    this.gatewayPort = config.port ?? resolveDefaultGatewayPort(env)
     this.gatewayHost = config.host ?? '127.0.0.1'
     this.agentProfileStore = new AgentProfileStore(this.paths.agentsPath)
     this.gatewayRuntime = new GatewayRuntimeMetadataStore(this.paths.runtimePath)
@@ -998,6 +1001,7 @@ export class KeikoApp {
         inputs: this.sessionInputs,
         plans: this.sessionPlans,
         managedBrowser: this.managedBrowser,
+        allowLocalBrowserDevelopmentOrigins: this.isDevelopment && isLoopbackHost(host),
         systemSettings: this.systemSettings,
         systemUpdates: this.systemUpdates,
         systemBackups: this.systemBackups,

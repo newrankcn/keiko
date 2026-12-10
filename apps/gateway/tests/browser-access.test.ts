@@ -80,6 +80,26 @@ describe('BrowserAccess', () => {
     await expect(access.dispatch(control.id, async () => 'stale')).rejects.toMatchObject({ code: 'BROWSER_TAKEOVER_REQUIRED' })
   })
 
+  it('grants a sole writer when two pages request normal takeover concurrently', async () => {
+    const access = instance()
+    const other: BrowserAccessActor = { ...observer, permits: () => true }
+    const [first, second] = await Promise.allSettled([
+      access.takeover(operator, { clientId: 'operator-window', force: false }),
+      access.takeover(other, { clientId: 'other-window', force: false }),
+    ])
+    expect(first.status).toBe('fulfilled')
+    expect(second).toMatchObject({ status: 'rejected', reason: { code: 'BROWSER_BUSY' } })
+    if (first.status !== 'fulfilled') throw first.reason
+
+    const leaseEpoch = first.value.leaseEpoch
+    const writer = access.connect(controlTicket(access, leaseEpoch).ticket, origin, vi.fn())
+    const viewer = access.connect(viewTicket(access).ticket, origin, vi.fn())
+    expect(writer.mode).toBe('control')
+    expect(viewer.mode).toBe('view')
+    expect(access.owner).toMatchObject({ kind: 'user', epoch: leaseEpoch, userId: operator.userId })
+    await access.deactivate()
+  })
+
   it('drops undispatched input on force takeover and waits for the in-flight command', async () => {
     const access = instance()
     const { leaseEpoch } = await access.takeover(operator, { clientId: 'operator-window' })

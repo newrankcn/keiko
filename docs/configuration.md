@@ -355,6 +355,8 @@ location /keiko/ {
 
 Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设置 `VITE_KEIKO_GATEWAY_URL=http://127.0.0.1:16370/keiko`；它同时用于启动前的健康等待和开发代理目标。独立 Web 部署若设置此变量或宿主注入 `__KEIKO_GATEWAY__.baseUrl`，地址须包含完整 Gateway 前缀；Web 自身部署到子路径时，静态托管方还须注入 `<meta name="keiko-base-path" content="/页面前缀" />` 并调整 HTML 入口资源路径及页面回退。
 
+开发模式下，回环监听的 Gateway 为浏览器画面票据与 WebSocket 升级接受 Vite 默认端口 `16270` 的 HTTP 回环来源（`localhost`、`127.0.0.1`、`[::1]`）。使用其他端口或外部代理时，将页面的实际来源加入 `gateway.controlUi.allowedOrigins`，重启 Gateway 后生效。
+
 同一 Origin 下可通过不同基础路径访问多个 Gateway，页面按认证后的持久 `instanceId` 固定归属，不再使用 origin 独占绑定。调整基础路径后须在新地址重新输入 Token；同源内可继续读取该实例的本地偏好，跨 Origin 的浏览器存储不会自动迁移。详见 [Gateway 持久实例身份](#gateway-持久实例身份)。
 
 ### 托管浏览器
@@ -367,7 +369,9 @@ Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设
 | `browser.executablePath` | 省略 | 高级覆盖。填写 Gateway 主机上的绝对文件路径，路径须无控制字符。指定文件未通过探测时，修正配置并重启后再试。 |
 | `browser.idleShutdownMinutes` | `30` | 非负安全整数。最后一条画面连接和最后一个控制租约都释放后开始计时。`0` 禁用空闲回收。 |
 
-浏览器数据保存在 `<dataRoot>/browser/profile`，进程占用记录位于 `<dataRoot>/runtime/browser`。Profile 独立于日常 Chrome 的用户目录，也独立于 Keiko 整机备份。安装、反向代理和排障步骤见[托管浏览器使用指南](./managed-browser.md)。
+浏览器数据保存在 `<dataRoot>/browser/profile`，进程占用记录位于 `<dataRoot>/runtime/browser`。Profile 独立于日常 Chrome 的用户目录，也独立于 Keiko 整机备份。安装、反向代理和排障步骤见[浏览器使用指南](./managed-browser.md)。
+
+「设置 → 连接与扩展 → 浏览器」中的「在标签提示中显示完整网址」默认为关闭。关闭时，悬停卡展示网页站点和非默认端口。「更多 → 网页地址…」始终显示完整网址。此偏好保存在当前设备同源 Web 存储的 `keiko.preferences` 中，按已认证的 Gateway 实例 ID 隔离，保存后即时生效。
 
 ### Web 页面与路由
 
@@ -384,6 +388,7 @@ Web 客户端显式使用 `clientId: 'web'`，HTTP/SSE 请求携带 `X-Keiko-Cli
 | `/settings/mcp` | MCP 设置。 |
 | `/settings/memory` | Agent 记忆。 |
 | `/settings/extensions` | 扩展中心。 |
+| `/settings/browser` | 浏览器状态、宿主诊断、网页标签显示偏好和当前账号的浏览器权限。需要 Gateway 提供浏览器能力且账号拥有 `browser:view`。 |
 | `/settings/system` | 系统设置：Gateway 版本、更新通道、检查、跳过和立即更新。 |
 
 `/settings` 和未知设置分类重定向到提供商设置；其他未知前端路径在客户端返回任务台。Gateway 仅为 `/`、`/index.html`、`/connect`、`/sessions/:sessionId`、`/settings`、`/settings/:tab` 的 GET/HEAD 返回页面入口，不对未知 API 或资源提供 HTML 回退。独立 Web 部署也需为这些页面路径配置入口回退。页面 HTML 公开加载，业务请求继续使用 Bearer Token；鉴权失效后卸载业务页面并返回连接页。扩展资源始终从固定 Gateway 根地址解析，不随当前页面路径变化。
