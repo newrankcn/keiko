@@ -22,7 +22,7 @@
 
 SSE 在连接后发出 `event: state`，`data` 为当前全量快照，空闲时发心跳注释。重连读取新的快照。状态订阅不计入浏览器活跃时间。
 
-签发和升级均要求精确的 HTTP(S) Origin。直接访问允许 Gateway 监听端口的 HTTP 回环来源，反向代理或跨端口来源需显式配置。票据有效期 30 秒，绑定当前实例、浏览器代际、来源、模式、签发者凭据及客户端 ID。控制票据还绑定当前租约代际。升级请求的 `Sec-WebSocket-Protocol` 依次包含 `keiko-browser.v1` 与 `ticket.<ticket>`，服务端只协商前者。
+签发和升级均要求精确的 HTTP(S) Origin。默认允许 Gateway 监听端口的 HTTP 回环来源。开发模式且 Gateway 仅监听回环时，也允许 Vite 默认端口 `16270` 的 HTTP 回环来源（`localhost`、`127.0.0.1`、`[::1]`）。其他跨端口或反向代理来源需显式配置。票据有效期 30 秒，绑定当前实例、浏览器代际、来源、模式、签发者凭据及客户端 ID。控制票据还绑定当前租约代际。升级请求的 `Sec-WebSocket-Protocol` 依次包含 `keiko-browser.v1` 与 `ticket.<ticket>`，服务端只协商前者。
 
 ## 画面与人工输入
 

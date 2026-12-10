@@ -40,7 +40,7 @@ const BUILTIN_PAGE_OPTIONS: readonly BuiltinPageOption[] = [
     description: '审查智能体配置、工作目录、权限策略与运行标识',
     icon: Info,
   },
-  { pageId: 'browser', title: '托管浏览器', description: '观看或接管 Gateway 上的共享网页', icon: Globe },
+  { pageId: 'browser', title: '浏览器', description: '观看或接管 Gateway 上的共享网页', icon: Globe },
 ]
 
 export interface RightSidebarNewTabPageProps {

@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from 'react'
 import { KeyRound, LogOut, Search, Settings, ShieldAlert, ShieldCheck, X } from 'lucide-react'
-import type { PermissionCode } from '@keiko/protocol/gateway'
 import { useAuth } from '../auth/usePermission.js'
 import { ChangePasswordDialog } from '../auth/ChangePasswordDialog.js'
 import { UserAvatar, getPrincipalDisplayMeta } from '../auth/UserAvatar.js'
+import { canAccessSettings } from '../../models/gateway/settings-access.js'
 import { LEFT_SIDEBAR_DEFAULT_WIDTH } from '../../models/layout/sidebar-width.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { ScrollArea } from '../../ui/scroll-area.js'
@@ -17,19 +17,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '../../ui/dropdown-menu.js'
-
-const SETTINGS_ACCESS_PERMISSIONS: readonly PermissionCode[] = [
-  'agent:manage',
-  'provider:manage',
-  'mcp:manage',
-  'channel:manage',
-  'memory:manage',
-  'extension:manage',
-  'vault:manage',
-  'system:manage',
-  'user:manage',
-  'role:manage',
-]
 
 /** 搜索词、项目区和智能体对话在两种布局中共用，底栏始终由宿主提供；宽屏下支持传入动态宽度与拖拽手柄。 */
 export function LeftSidebar({
@@ -52,9 +39,9 @@ export function LeftSidebar({
   onOpenSetup?: () => void
   onDisconnect?: (options?: { revokeAll?: boolean }) => void
 }) {
-  const { authMode, principal, hasAnyPermission } = useAuth()
+  const { authMode, principal, hasPermission } = useAuth()
   const [changePasswordOpen, setChangePasswordOpen] = useState(false)
-  const canOpenSettings = hasAnyPermission(SETTINGS_ACCESS_PERMISSIONS)
+  const canOpenSettings = canAccessSettings(hasPermission)
   const displayMeta = principal ? getPrincipalDisplayMeta(principal, authMode?.initialized) : null
   const isStandaloneGateway = Boolean(
     principal?.kind === 'gateway-token' && authMode && !authMode.initialized,

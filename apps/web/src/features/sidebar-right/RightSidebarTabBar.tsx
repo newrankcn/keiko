@@ -24,7 +24,7 @@ const BUILTIN_META: Record<BuiltinSidebarPageId, { title: string; tooltip: strin
   git: { title: 'Git', tooltip: 'Git 文件变更' },
   trace: { title: '执行链路', tooltip: '执行链路' },
   context: { title: '上下文', tooltip: '上下文审查' },
-  browser: { title: '托管浏览器', tooltip: 'Gateway 共享网页' },
+  browser: { title: '浏览器', tooltip: 'Gateway 共享网页' },
 }
 
 export interface RightSidebarTabBarProps {

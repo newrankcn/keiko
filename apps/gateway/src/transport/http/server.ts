@@ -109,6 +109,9 @@ import { registerBackupRoutes } from './routes/backup.js'
 
 export { isAllowedOrigin } from './security.js'
 
+// Vite 的默认开发端口。浏览器票据仍绑定浏览器实际发送的 Origin。
+const LOCAL_BROWSER_DEVELOPMENT_ORIGINS = ['http://localhost:16270', 'http://127.0.0.1:16270', 'http://[::1]:16270']
+
 /** 构建 Gateway HTTP/SSE 接入层所需的显式依赖。 */
 export interface ServerDependencies {
   /** 与应用生命周期共用诊断日志；失败请求不依赖 Fastify 的独立日志开关。 */
@@ -122,6 +125,8 @@ export interface ServerDependencies {
   plans?: SessionPlanService
   /** 当前 Gateway 实例共享的网页浏览器；缺失时不注册页面控制入口。 */
   managedBrowser?: ManagedBrowser
+  /** 仅由开发模式且回环监听的宿主开启，允许默认 Vite 来源申请画面票据和升级。 */
+  allowLocalBrowserDevelopmentOrigins?: boolean
   /** 独立更新偏好与只读版本检查；缺失时管理接口返回不可用。 */
   systemSettings?: SystemSettingsService
   /** 一次性更新协调与统一写入口门禁。 */
@@ -443,7 +448,11 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     }
     if (requireAuth && deps.gatewayToken) registerBrowserAuthorizationRoutes(app, getGatewayStatus, deps.gatewayToken)
     if (deps.managedBrowser) registerManagedBrowserRoutes(app, deps.managedBrowser, {
-      authService: deps.authService, allowAnonymous: !requireAuth, allowedOrigins: allowedOrigins ?? [],
+      authService: deps.authService,
+      allowAnonymous: !requireAuth,
+      allowedOrigins: deps.allowLocalBrowserDevelopmentOrigins
+        ? [...(allowedOrigins ?? []), ...LOCAL_BROWSER_DEVELOPMENT_ORIGINS]
+        : allowedOrigins ?? [],
       writesAllowed: () => getGatewayStatus().state === 'ready' && deps.isBusinessReady?.() !== false && !deps.systemUpdates?.isBlocked(),
     })
     registerSystemRoutes(app, deps)

@@ -192,7 +192,7 @@ export function RightSidebar({
       >
         <SheetTitle className="sr-only">会话详情</SheetTitle>
         <SheetDescription className="sr-only">
-          管理并切换文件管理器、文件编辑器、Git 变更、执行链路、上下文与扩展标签页。
+          管理并切换文件管理器、文件编辑器、Git 变更、执行链路、上下文、浏览器与扩展标签页。
         </SheetDescription>
         {content}
       </SheetContent>

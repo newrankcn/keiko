@@ -58,9 +58,7 @@ import type { SidebarProjectHostActions, SidebarProjectSnapshot } from '@keiko/p
 import { FolderGit2, ShieldAlert } from 'lucide-react'
 import { InternalRegion, ProjectSlot } from '../../runtime/slot-renderer.js'
 import { AppFrame } from '../../features/layout/AppFrame.js'
-import { BrowserPanelPortal } from '../../features/managed-browser/BrowserPanelPortal.js'
-import type { BrowserPlacement } from '../../features/managed-browser/ManagedBrowserPanel.js'
-import { Dialog, DialogContent, DialogTitle } from '../../ui/dialog.js'
+import { ManagedBrowserPanel } from '../../features/managed-browser/ManagedBrowserPanel.js'
 import { SidebarResizeHandle } from '../../features/layout/SidebarResizeHandle.js'
 import { LeftSidebar } from '../../features/sidebar-left/LeftSidebar.js'
 import { PinnedSessionList } from '../../features/sidebar-left/PinnedSessionList.js'
@@ -118,6 +116,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const canWriteFileManager = usePermission('file_manager:write')
   const canViewBrowser = usePermission('browser:view')
   const canOperateBrowser = usePermission('browser:operate')
+  const isGatewayHealthy = useStore(appStore, (state) => state.isGatewayHealthy)
+  const browserAvailable = canViewBrowser && isGatewayHealthy && isManagedBrowserAvailable()
   const effectiveFileManagerAdapter = useMemo(
     () => (canWriteFileManager
       ? localFileManagerAdapter
@@ -141,9 +141,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const [sessionDrawerOpen, setSessionDrawerOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [rightSidebar, setRightSidebar] = useState(createInitialRightSidebarState)
-  const [browserPlacement, setBrowserPlacement] = useState<BrowserPlacement | null>(null)
-  const [sidebarBrowserHost, setSidebarBrowserHost] = useState<HTMLDivElement | null>(null)
-  const [overlayBrowserHost, setOverlayBrowserHost] = useState<HTMLDivElement | null>(null)
   const rightSidebarRef = useRef(rightSidebar)
   rightSidebarRef.current = rightSidebar
   const [plansSessionId, setPlansSessionId] = useState<string | null>(null)
@@ -234,21 +231,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     setRightSidebar(openNewTab)
   }, [])
   const handleSelectRightPage = useCallback((page: SelectableRightSidebarPage) => {
-    if (page.kind === 'builtin' && page.pageId === 'browser') {
-      if (!canViewBrowser || !isManagedBrowserAvailable()) return
-      setBrowserPlacement('sidebar')
-    }
+    if (page.kind === 'builtin' && page.pageId === 'browser' && !browserAvailable) return
     setRightSidebar((current) => selectPageFromNewTab(current, page))
-  }, [canViewBrowser])
-  const moveBrowser = useCallback((next: BrowserPlacement | null) => {
-    setBrowserPlacement(next)
-    setRightSidebar(current => {
-      const id = getBuiltinTabId('browser')
-      if (next === 'sidebar') return openOrFocusTab(current, { id, kind: 'builtin', pageId: 'browser' })
-      const remaining = closeRightSidebarTab(current, id)
-      return !isWide && current.activeTabId === id ? closeRightSidebar(remaining) : remaining
-    })
-  }, [isWide])
+  }, [browserAvailable])
   const handleSyncRightExtensions = useCallback((extensions: readonly RightSidebarExtensionDescriptor[]) => {
     setRightSidebar((current) => reconcileRightSidebarExtensions(current, extensions))
   }, [])
@@ -335,11 +320,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   }, [isNarrow])
 
   // Zustand Store Selectors
-  const isGatewayHealthy = useStore(appStore, (state) => state.isGatewayHealthy)
-  const browserAvailable = canViewBrowser && isGatewayHealthy && isManagedBrowserAvailable()
   const activeRightPage = getActiveBuiltinPage(rightSidebar)
-  const visibleBrowser = browserAvailable && (browserPlacement !== 'sidebar' || activeRightPage === 'browser')
-    ? browserPlacement : null
   const homeDirectory = useStore(appStore, (state) => state.homeDirectory)
   const sessions = useStore(appStore, (state) => state.sessions)
   const lastModelId = useStore(appStore, (state) => state.lastModelId)
@@ -1030,8 +1011,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     hasPendingTaskGroup={Boolean(currentSession && currentTaskGroup?.sessionId === currentSession.id &&
       (currentTaskGroup.status === 'active' || currentTaskGroup.status === 'paused'))}
     onOpenPlans={() => setPlansSessionId(currentSession?.id ?? null)}
-    fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} rightSidebarOpen={rightSidebar.open} activeBuiltinPage={activeRightPage}
-    browserOpen={visibleBrowser !== null} onToggleBrowser={browserAvailable ? () => moveBrowser(visibleBrowser ? null : 'floating') : undefined}
+    fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} browserAvailable={browserAvailable}
+    rightSidebarOpen={rightSidebar.open} activeBuiltinPage={activeRightPage}
     onToggleBuiltinTab={handleToggleBuiltinTab} onToggleDetails={handleToggleRightSidebar} />
   const timeline = (
   <MessageTimeline
@@ -1182,7 +1163,17 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const main = <InternalRegion slot="main" fallback={ConversationPane} props={{ header, timeline, composer }} />
   const renderRightTabContent = (tab: RenderableRightSidebarTab, active: boolean) => {
     if (tab.kind === 'builtin') {
-      if (tab.pageId === 'browser') return <div ref={setSidebarBrowserHost} className="h-full min-h-0 w-full" />
+      if (tab.pageId === 'browser') {
+        // 右栏会保留后台标签的容器，浏览器只在可见时订阅状态并持有接管租约。
+        if (!active) return null
+        if (browserAvailable) return <ManagedBrowserPanel canOperate={canOperateBrowser} />
+        return (
+          <div role="status" className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
+            {!canViewBrowser ? '当前账号没有观看浏览器的权限。' : !isGatewayHealthy
+              ? 'Gateway 当前无法连接，请重试连接。' : '当前 Gateway 未提供浏览器功能。'}
+          </div>
+        )
+      }
       if (tab.pageId === 'file-manager') {
         if (!canReadFileManager) {
           return (
@@ -1310,16 +1301,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     ),
   }} />
   const overlay = <>
-    {visibleBrowser === 'floating' && <div ref={setOverlayBrowserHost}
-      className="fixed bottom-4 right-4 z-30 h-[min(530px,76dvh)] w-[min(720px,calc(100vw-2rem))] overflow-hidden rounded-2xl border border-border shadow-xl" />}
-    {visibleBrowser === 'expanded' && <Dialog open onOpenChange={open => { if (!open) moveBrowser(null) }}>
-      <DialogContent aria-describedby={undefined} className="h-[90dvh] w-[calc(100vw-2rem)] max-w-[1500px] overflow-hidden p-0 [&>button]:hidden">
-        <DialogTitle className="sr-only">托管浏览器放大视图</DialogTitle>
-        <div ref={setOverlayBrowserHost} className="h-full min-h-0 w-full" />
-      </DialogContent>
-    </Dialog>}
-    {visibleBrowser && <BrowserPanelPortal target={visibleBrowser === 'sidebar' ? sidebarBrowserHost : overlayBrowserHost}
-      placement={visibleBrowser} canOperate={canOperateBrowser} onPlacement={moveBrowser} onClose={() => moveBrowser(null)} />}
     <InternalRegion slot="overlay" id="session-edit" fallback={SessionDialogs} props={rows.dialogs} />
     {currentSession && taskGroupsSessionId === currentSession.id && <SessionTaskGroupsDialog
       key={`task-groups:${currentSession.id}`}
