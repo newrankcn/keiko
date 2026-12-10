@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { GatewayConnectionError } from '@keiko/gateway-client'
 import type { BrowserFrame, BrowserFrameConnection } from '@keiko/gateway-client'
 import { getGatewayHttpError } from '@keiko/protocol/gateway'
-import type { BrowserControlAction, BrowserStateView } from '@keiko/protocol/gateway'
+import type { BrowserControlAction, BrowserStateView, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
 import { gatewayClient, getGatewayToken } from '../../models/gateway/api.js'
 import { createUuid } from '../../ui/uuid.js'
 import { startAndTakeOverBrowser } from './browser-takeover.js'
@@ -172,6 +172,7 @@ export function useManagedBrowser(canOperate: boolean, onFrame: (frame: BrowserF
   return {
     state, connected, busy: busy || checking, error, writer,
     detect: () => request(signal => gatewayClient.detectManagedBrowser(signal)),
+    select: (input: UpdateBrowserSelectionInput) => request(signal => gatewayClient.updateManagedBrowserSelection(input, signal)),
     startAndTakeOver: () => acquireControl({ start: true }),
     stop: () => request(signal => gatewayClient.stopManagedBrowser(signal)),
     takeOver: (force: boolean) => acquireControl({ force }),

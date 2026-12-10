@@ -365,13 +365,15 @@ Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设
 
 | 字段 | 默认值 | 约束与作用 |
 | --- | --- | --- |
-| `browser.enabled` | `true` | 布尔值。设为 `false` 时跳过浏览器探测和启动。 |
+| `browser.enabled` | `true` | 布尔值。设为 `false` 时跳过浏览器探测、连接和启动。 |
+| `browser.product` | 省略 | 可选 `'chrome'`、`'edge'` 或 `'chromium'`。指定静态默认浏览器产品；省略时优先匹配系统默认 Chromium 浏览器，并可由界面选择覆盖。 |
+| `browser.mode` | macOS 默认 `'attach'`，Linux 默认 `'managed'` | 可选 `'attach'` 或 `'managed'`。`attach` 零复制直连本机正在运行的浏览器复用用户数据；`managed` 以有界面方式启动独立托管实例（Linux 无桌面环境自动启动私有 `Xvfb`）并使用默认持久 Profile。指定 `executablePath` 时默认 `managed`。 |
 | `browser.executablePath` | 省略 | 高级覆盖。填写 Gateway 主机上的绝对文件路径，路径须无控制字符。指定文件未通过探测时，修正配置并重启后再试。 |
 | `browser.idleShutdownMinutes` | `30` | 非负安全整数。最后一条画面连接和最后一个控制租约都释放后开始计时。`0` 禁用空闲回收。 |
 
-浏览器数据保存在 `<dataRoot>/browser/profile`，进程占用记录位于 `<dataRoot>/runtime/browser`。Profile 独立于日常 Chrome 的用户目录，也独立于 Keiko 整机备份。安装、反向代理和排障步骤见[浏览器使用指南](./managed-browser.md)。
+在线界面中切换的默认浏览器与接入方式持久化保存在 `<dataRoot>/config/browser.json`，修改后即时生效且无需重启 Gateway。独立托管模式的数据分别保存在 `<dataRoot>/browser/profile`（Chrome）与 `<dataRoot>/browser/profile-edge`（Edge），进程占用记录位于 `<dataRoot>/runtime/browser`。直连模式绝不复制宿主机浏览器数据。安装、直连开启、反向代理和排障步骤见[浏览器使用指南](./managed-browser.md)。
 
-「设置 → 连接与扩展 → 浏览器」中的「在标签提示中显示完整网址」默认为关闭。关闭时，悬停卡展示网页站点和非默认端口。「更多 → 网页地址…」始终显示完整网址。此偏好保存在当前设备同源 Web 存储的 `keiko.preferences` 中，按已认证的 Gateway 实例 ID 隔离，保存后即时生效。
+「设置 → 连接与扩展 → 浏览器」中的「在标签提示中显示完整网址」默认为关闭。关闭时，悬停卡展示网页站点和非默认端口。常驻地址栏始终显示当前标签的完整网址。此偏好保存在当前设备同源 Web 存储的 `keiko.preferences` 中，按已认证的 Gateway 实例 ID 隔离，保存后即时生效。
 
 ### Web 页面与路由
 

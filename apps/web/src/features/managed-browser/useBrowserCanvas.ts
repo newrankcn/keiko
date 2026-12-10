@@ -19,7 +19,7 @@ export function useBrowserCanvas() {
   const canvas = useRef<HTMLCanvasElement>(null)
   const [painted, setPainted] = useState<BrowserFrameHeader>()
   const state = useRef({
-    generation: 0, pageEpoch: undefined as number | undefined,
+    generation: 0, pageEpoch: undefined as number | undefined, tabId: undefined as string | null | undefined,
     pending: undefined as BrowserFrame | undefined, drawing: false, sequence: 0,
   })
   const paint = useCallback(async function paintLatest(): Promise<void> {
@@ -65,16 +65,20 @@ export function useBrowserCanvas() {
     void paint()
   }, [paint])
 
-  const setPage = useCallback((pageEpoch: number | undefined) => {
+  const setPage = useCallback((pageEpoch: number | undefined, tabId?: string | null) => {
     const render = state.current
-    if (render.pageEpoch === pageEpoch) return
+    const tabChanged = tabId !== render.tabId
+    if (render.pageEpoch === pageEpoch && !tabChanged) return
     render.generation++
     render.pageEpoch = pageEpoch
+    render.tabId = tabId
     render.sequence = 0
     if (pageEpoch === undefined || render.pending && render.pending.pageEpoch < pageEpoch) render.pending = undefined
-    const node = canvas.current
-    node?.getContext('2d')?.clearRect(0, 0, node.width, node.height)
-    setPainted(undefined)
+    if (pageEpoch === undefined || tabChanged) {
+      const node = canvas.current
+      node?.getContext('2d')?.clearRect(0, 0, node.width, node.height)
+      setPainted(undefined)
+    }
     void paint()
   }, [paint])
 

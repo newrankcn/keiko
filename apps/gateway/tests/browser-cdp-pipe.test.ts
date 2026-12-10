@@ -48,6 +48,17 @@ describe('BrowserCdpPipe', () => {
     pipe.close()
   })
 
+  it('rejects a detached-session -32001 error without sessionId while keeping the pipe alive', async () => {
+    const { pipe, incoming } = endpoint()
+    const stale = pipe.send('Page.getNavigationHistory', undefined, 'detached-session')
+    incoming.write(record({ id: 1, error: { code: -32001, message: 'Session with given id not found.' } }))
+    await expect(stale).rejects.toThrow('Chrome 拒绝了调试命令')
+    const alive = pipe.send('Browser.getVersion')
+    incoming.write(record({ id: 2, result: { product: 'Chrome/158.0.0.0' } }))
+    await expect(alive).resolves.toEqual({ product: 'Chrome/158.0.0.0' })
+    pipe.close()
+  })
+
   it('closes both pipe ends on a reply for the wrong target or a record above the bound', async () => {
     for (const data of [record({ id: 1, sessionId: 'wrong', result: {} }), Buffer.alloc(8 * 1024 * 1024 + 1)]) {
       // 用非 NUL 字节检查没有分隔符的超长记录。

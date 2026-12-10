@@ -1,8 +1,9 @@
 import { useEffect, useId, useState } from 'react'
-import type { BrowserStateView } from '@keiko/protocol/gateway'
+import type { BrowserStateView, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
 import { Globe } from 'lucide-react'
 import { useAuth } from '../../features/auth/usePermission.js'
 import { BrowserEnvironmentDetails, browserProcessLabels } from '../../features/managed-browser/BrowserDiagnostics.js'
+import { BrowserSelector } from '../../features/managed-browser/BrowserSelector.js'
 import { setBrowserTabShowFullUrl, useBrowserTabShowFullUrl } from '../../features/managed-browser/useBrowserTabUrlPreference.js'
 import { gatewayClient, isGatewayAuthenticationError } from '../../models/gateway/api.js'
 import { Badge } from '../../ui/badge.js'
@@ -28,7 +29,12 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
       ? gatewayClient.detectManagedBrowser(controller.signal)
       : gatewayClient.getManagedBrowser(controller.signal)
     void request.then(snapshot => {
-      if (!controller.signal.aborted) setState(snapshot)
+      if (controller.signal.aborted) return
+      setState(snapshot)
+      if (!query.detect && snapshot.status === 'stopped' && snapshot.environment === null) {
+        setBusy(true)
+        setQuery({ detect: true })
+      }
     }).catch((cause: unknown) => {
       if (controller.signal.aborted) return
       setError(cause instanceof Error ? cause.message : '无法读取浏览器状态。')
@@ -43,6 +49,19 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
     setBusy(true)
     setError('')
     setQuery({ detect })
+  }
+  const updateSelection = async (input: UpdateBrowserSelectionInput) => {
+    setBusy(true)
+    setError('')
+    try {
+      const next = await gatewayClient.updateManagedBrowserSelection(input)
+      setState(next)
+    } catch (cause: unknown) {
+      setError(cause instanceof Error ? cause.message : '无法保存浏览器选择。')
+      if (isGatewayAuthenticationError(cause)) onAuthenticationRequired()
+    } finally {
+      setBusy(false)
+    }
   }
   const disabledByConfig = state?.status === 'unavailable' && !state.environment
   const canDetect = Boolean(state && !disabledByConfig && !['starting', 'running', 'stopping'].includes(state.status))
@@ -78,13 +97,32 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
         {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
       </section>
 
+      {state?.environment && state.environment.browsers.length > 0 && (
+        <section aria-label="默认浏览器与接入方式" className="space-y-3">
+          <div className="border-b border-border pb-3">
+            <h2 className="text-sm font-semibold">默认浏览器与接入方式</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              选择宿主机已安装的默认浏览器及接入方式；零复制直连复用当前浏览器数据，修改后即时生效。
+            </p>
+          </div>
+          <div className="rounded-xl border border-border bg-card p-4">
+            <BrowserSelector
+              state={state}
+              canOperate={canOperate}
+              busy={busy}
+              onSelect={input => void updateSelection(input)}
+            />
+          </div>
+        </section>
+      )}
+
       <section>
         <h2 className="border-b border-border pb-3 text-sm font-semibold">网页标签</h2>
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border py-4">
           <div className="min-w-0 flex-1 basis-48">
             <p id={preferenceId} className="text-sm font-medium">在标签提示中显示完整网址</p>
             <p id={`${preferenceId}-description`} className="mt-1 text-xs text-muted-foreground">
-              关闭后，鼠标悬停时显示站点和非默认端口。可在网页地址浮层查看完整网址。
+              关闭后，鼠标悬停时显示站点和非默认端口。地址栏始终显示当前标签的完整网址。
             </p>
           </div>
           <button type="button" role="switch" aria-checked={showFullUrl} aria-labelledby={preferenceId}

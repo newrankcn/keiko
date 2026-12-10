@@ -1,6 +1,6 @@
 # 托管浏览器一期平台验证
 
-macOS Apple Silicon 的 Gateway 托管浏览器已通过本机工作台联测。Windows 和 Ubuntu 的启动入口当前返回 `platform-unverified`。配置与反代说明见[托管浏览器使用指南](../managed-browser.md)。
+macOS Apple Silicon 的 Gateway 托管浏览器已通过本机工作台联测；Linux x64（Ubuntu 24.04 LTS amd64 等）已接入有头托管（私有 `Xvfb` + 默认持久 Profile）与单测验证，尚待目标 Linux/LXC 实机验收；Windows 启动入口当前返回 `platform-unverified`。配置与反代说明见[托管浏览器使用指南](../managed-browser.md)。
 
 ## 运行单机探针
 
@@ -35,6 +35,6 @@ node apps/gateway/scripts/probe-browser-cdp.mjs --gateway-session
 | --- | --- | --- |
 | macOS Apple Silicon，登录用户的 Aqua 会话 | macOS 27.2.1、Chrome 158.0.8127.108。标准安装发现、无效覆盖拒绝、生产启动与回收、单机探针和工作台联测已通过。单机探针的本地点击到新帧样本为 10–29 ms。 | 原生桌面启动宿主、系统中文输入法候选与剪贴板、宿主异常退出、代理和弱网下的端到端延迟、带宽与可读性。 |
 | Windows 11 x64，登录用户桌面 | 待实机。探针尝试通过标准 I/O 槽位 3、4 建立 CDP 管道，并检查根进程退出。 | 验证安装发现、私有管道句柄继承、Profile ACL 和进程树回收（含桌面宿主 Job 环境），并核对非交互会话的拒绝诊断。 |
-| Ubuntu 24.04 LTS amd64，普通账号 | 待实机。探针使用调用者的显示环境。 | 验证 Chrome 发现、私有 Xvfb、Chrome 沙箱、显示故障和进程组回收，以及 Nginx 下两个 Gateway 基础路径的隔离。目标机已有 `xvfb-run` 时，可用 `xvfb-run -a node apps/gateway/scripts/probe-browser-cdp.mjs` 做首轮取帧验证。 |
+| Ubuntu 24.04 LTS amd64，普通账号 | 已接入宿主发现、私有 `Xvfb`（`-displayfd` + `0600` Xauthority）、有头启动、默认持久 Profile 及双进程组回收，单测已通过；待目标 LXC 实机验证。 | 在目标 LXC 中用运行 Keiko 的普通账号执行 `xvfb-run -a node apps/gateway/scripts/probe-browser-cdp.mjs --gateway-session` 及正式 Gateway 联测，验证 Chrome 沙箱、私有 `Xvfb`、持久 Cookie/登录态保留和 Nginx 反向代理隔离。 |
 
 在 Windows 和 Ubuntu 上记录系统版本、CPU 架构、Chrome 版本、启动方式和图形会话。平台探针通过后，继续对应的 Gateway 启动监管与工作台联测。

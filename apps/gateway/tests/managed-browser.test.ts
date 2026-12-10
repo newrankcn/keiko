@@ -1,23 +1,28 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserDiscovery } from '../src/infrastructure/browser/environment.js'
-import type { ManagedBrowser } from '../src/infrastructure/browser/managed-browser.js'
+import { defaultBrowserConnectionMode, ManagedBrowser } from '../src/infrastructure/browser/managed-browser.js'
+import { resolveStoragePaths } from '../src/infrastructure/storage-path.js'
 import { createManagedBrowserFixture, fixtureExecutable } from './fixtures/managed-browser.js'
 
 const actor = { userId: 'test', label: '测试用户', authenticationId: 'auth', permits: () => true }
 const origin = 'https://example.com'
 
-function fixture(settings?: ConstructorParameters<typeof ManagedBrowser>[1]) {
-  const result = createManagedBrowserFixture(settings)
-  fixtures.add(result.browser)
+const fixtures = new Set<{ browser: ManagedBrowser; dispose: () => void }>()
+function fixture(
+  settings?: ConstructorParameters<typeof ManagedBrowser>[1],
+  options?: Parameters<typeof createManagedBrowserFixture>[1],
+) {
+  const result = createManagedBrowserFixture(settings, options)
+  fixtures.add({ browser: result.browser, dispose: result.dispose })
   return result
 }
 
-const fixtures = new Set<ManagedBrowser>()
 afterEach(async () => {
   try {
-    for (const browser of fixtures) {
-      browser.beginDrain()
-      await browser.stop()
+    for (const item of fixtures) {
+      item.browser.beginDrain()
+      await item.browser.stop()
+      item.dispose()
     }
   } finally {
     fixtures.clear()
@@ -36,7 +41,12 @@ describe('ManagedBrowser lifecycle', () => {
 
   it('keeps discovery independent of startup and passes the explicit override without fallback', async () => {
     const { browser, discover, launch, environment } = fixture({ executablePath: fixtureExecutable })
-    discover.mockResolvedValueOnce({ environment: { ...environment, browser: null, issues: ['executable-invalid'] } })
+    discover.mockResolvedValueOnce({
+      environment: { ...environment, browser: null, browsers: [], issues: ['executable-invalid'] },
+      candidates: [],
+      baseIssues: ['executable-invalid'],
+      interactive: true,
+    })
     expect(discover).not.toHaveBeenCalled()
     expect(await browser.detect()).toMatchObject({ status: 'unavailable', environment: { issues: ['executable-invalid'] } })
     expect(discover).toHaveBeenCalledWith(fixtureExecutable)
@@ -70,7 +80,12 @@ describe('ManagedBrowser lifecycle', () => {
     const rejected = expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
     await Promise.resolve()
     const stopped = browser.stop()
-    discovered.resolve({ environment, executable: fixtureExecutable })
+    discovered.resolve({
+      environment,
+      candidates: [{ view: environment.browsers[0]!, executable: fixtureExecutable }],
+      baseIssues: [],
+      interactive: true,
+    })
     await rejected
     await expect(stopped).resolves.toMatchObject({ status: 'stopped' })
     expect(launch).not.toHaveBeenCalled()
@@ -135,5 +150,113 @@ describe('ManagedBrowser lifecycle', () => {
     await vi.advanceTimersByTimeAsync(31 * 60_000)
     expect(browser.state.status).toBe('running')
     expect(await browser.stop()).toMatchObject({ status: 'stopped' })
+  })
+
+  it('supports selecting among multiple browsers, zero-copy attach mode and persisting preferences across restarts', async () => {
+    const edgeView = {
+      id: 'edge', product: 'edge' as const, name: 'Microsoft Edge', version: '158.0.4370.61',
+      isSystemDefault: true, attachReady: true, managedReady: true,
+    }
+    const chromeView = {
+      id: 'chrome', product: 'chrome' as const, name: 'Google Chrome', version: '158.0.8127.108',
+      isSystemDefault: false, attachReady: false, managedReady: true,
+    }
+    const multiDiscovery: BrowserDiscovery = {
+      environment: {
+        platform: 'darwin', arch: 'arm64', osVersion: '27.0',
+        browser: { product: 'edge', version: edgeView.version },
+        browsers: [edgeView, chromeView],
+        issues: [],
+      },
+      candidates: [
+        { view: edgeView, executable: '/example/Edge', attachEndpoint: { product: 'edge', port: 54321, wsPath: '/devtools/browser/abc' } },
+        { view: chromeView, executable: '/example/Chrome' },
+      ],
+      baseIssues: [],
+      interactive: true,
+    }
+
+    const first = fixture({ mode: 'attach' }, { discovery: multiDiscovery })
+    const detected = await first.browser.detect()
+    expect(detected.status).toBe('stopped')
+    expect(detected.selection).toEqual({ browserId: 'edge', mode: 'attach' })
+
+    // 直连模式启动走 attach，不调用 launch；停止仅关闭连接，绝不发 Browser.close。
+    const started = await first.browser.start()
+    expect(started.activeMode).toBe('attach')
+    expect(first.attach).toHaveBeenCalledTimes(1)
+    expect(first.launch).not.toHaveBeenCalled()
+    await expect(first.browser.select({ browserId: 'chrome' })).rejects.toMatchObject({ code: 'BROWSER_BUSY' })
+    await first.browser.stop()
+    expect(first.attachCleanup).toHaveBeenCalledTimes(1)
+    expect(first.commands.some(command => command.method === 'Browser.close')).toBe(false)
+
+    // 切换到 Chrome + attach（未开启远程调试）时状态变为 unavailable 并提示 remote-debugging-not-enabled。
+    const chromeAttach = await first.browser.select({ browserId: 'chrome', mode: 'attach' })
+    expect(chromeAttach.status).toBe('unavailable')
+    expect(chromeAttach.selection).toEqual({ browserId: 'chrome', mode: 'attach' })
+    expect(chromeAttach.environment?.issues).toContain('remote-debugging-not-enabled')
+
+    // 切换为 Chrome + managed 后持久化，同 dataRoot 重新装配仍沿用已保存选择。
+    const chromeManaged = await first.browser.select({ mode: 'managed' })
+    expect(chromeManaged.status).toBe('stopped')
+    expect(chromeManaged.selection).toEqual({ browserId: 'chrome', mode: 'managed' })
+    const restarted = fixture({ mode: 'attach' }, { dataRoot: first.dataRoot, discovery: multiDiscovery })
+    const reloaded = await restarted.browser.detect()
+    expect(reloaded.selection).toEqual({ browserId: 'chrome', mode: 'managed' })
+    await restarted.browser.start()
+    expect(restarted.launch).toHaveBeenCalledWith(expect.anything(), '/example/Chrome', 'chrome')
+  })
+
+  it('defaults to managed persistent profile mode on Linux and cleans up async launch overtaken by stop', async () => {
+    expect(defaultBrowserConnectionMode('linux')).toBe('managed')
+    expect(defaultBrowserConnectionMode('darwin')).toBe('attach')
+
+    const linuxChrome = {
+      id: 'chrome', product: 'chrome' as const, name: 'Google Chrome', version: '136.0.7103.92',
+      isSystemDefault: false, attachReady: false, attachIssue: 'not-enabled' as const, managedReady: true,
+    }
+    const linuxDiscovery: BrowserDiscovery = {
+      environment: {
+        platform: 'linux', arch: 'x64', osVersion: '6.8.0',
+        distribution: { id: 'ubuntu', versionId: '24.04' },
+        browser: { product: 'chrome', version: linuxChrome.version },
+        browsers: [linuxChrome],
+        issues: [],
+      },
+      candidates: [{ view: linuxChrome, executable: '/usr/bin/google-chrome-stable' }],
+      baseIssues: [],
+      interactive: true,
+    }
+
+    const base = fixture(undefined, { discovery: linuxDiscovery })
+    const closeAsync = vi.fn(async () => undefined)
+    const launchEntered = Promise.withResolvers<void>()
+    const pendingLaunch = Promise.withResolvers<Awaited<ReturnType<typeof base.launch>>>()
+    const linuxBrowser = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), {}, {
+      discover: async () => linuxDiscovery,
+      launch: () => {
+        launchEntered.resolve()
+        return pendingLaunch.promise
+      },
+      attach: base.attach,
+    })
+    fixtures.add({ browser: linuxBrowser, dispose: () => undefined })
+
+    // 未显式配置 browser.mode 时，Linux 自动选择 managed 默认持久 Profile 模式且立即就绪。
+    const detected = await linuxBrowser.detect()
+    expect(detected.status).toBe('stopped')
+    expect(detected.selection).toEqual({ browserId: 'chrome', mode: 'managed' })
+    expect(detected.environment?.distribution).toEqual({ id: 'ubuntu', versionId: '24.04' })
+
+    // 异步 launch（如私有 Xvfb 启动阶段）被 stop 抢先中断时，必须确认回收已生成的进程句柄。
+    const started = expect(linuxBrowser.start()).rejects.toMatchObject({ code: 'BROWSER_PROCESS_FAILED' })
+    await launchEntered.promise
+    const stopped = linuxBrowser.stop()
+    const launched = base.launch(resolveStoragePaths({ dataRoot: base.dataRoot }), '/usr/bin/google-chrome-stable', 'chrome')
+    pendingLaunch.resolve({ ...launched, close: async () => { await launched.close(); await closeAsync() } })
+    await started
+    await expect(stopped).resolves.toMatchObject({ status: 'stopped' })
+    expect(closeAsync).toHaveBeenCalledTimes(1)
   })
 })
