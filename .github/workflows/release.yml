@@ -41,6 +41,7 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      channel: ${{ steps.meta.outputs.channel }}
       linux_targets: ${{ steps.meta.outputs.linux_targets }}
       macos_targets: ${{ steps.meta.outputs.macos_targets }}
       windows_targets: ${{ steps.meta.outputs.windows_targets }}
@@ -74,8 +75,11 @@ jobs:
         run: |
           node --input-type=module <<'NODE'
           import fs from 'node:fs'
+          import { readReleaseVersion, releaseTag } from './scripts/release/common.mjs'
           const allTargets = ['linux-x64', 'linux-arm64', 'darwin-arm64', 'darwin-x64', 'win32-x64', 'win32-arm64']
-          const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version
+          const version = readReleaseVersion()
+          const rawTag = releaseTag(version)
+          const channel = rawTag === 'latest' ? 'stable' : rawTag
           const tag = `v${version}`
           if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME !== tag) {
             console.error(`Tag ${process.env.GITHUB_REF_NAME} does not match package.json version ${version}`)
@@ -102,6 +106,7 @@ jobs:
           const out = [
             `version=${version}`,
             `tag=${tag}`,
+            `channel=${channel}`,
             `linux_targets=${linuxTargets.join(',')}`,
             `macos_targets=${macosTargets.join(',')}`,
             `windows_targets=${windowsTargets.join(',')}`,
@@ -433,11 +438,12 @@ jobs:
       - name: Fetch existing rolling channel pointers (if present)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_CHANNEL: ${{ needs.build-core.outputs.channel }}
         run: |
           mkdir -p .keiko-release/existing-channels
           if gh release view channels >/dev/null 2>&1; then
             gh release download channels \
-              --pattern 'channel-*.json' \
+              --pattern "channel-*-${RELEASE_CHANNEL}.json" \
               --dir .keiko-release/existing-channels \
               --clobber || true
           fi
@@ -458,7 +464,7 @@ jobs:
             gh release upload "$TAG" .keiko-release/github-release/version/* --clobber
           else
             PREV_TAG=$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)
-            CREATE_ARGS=(--title "Keiko ${TAG}" --generate-notes)
+            CREATE_ARGS=(--title "Keiko ${TAG}" --target "${GITHUB_SHA}" --generate-notes)
             if [[ -n "$PREV_TAG" ]]; then
               CREATE_ARGS+=(--notes-start-tag "$PREV_TAG")
             fi
@@ -472,6 +478,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          CHANNEL=$(node -p "JSON.parse(require('node:fs').readFileSync('.keiko-release/github-release/summary.json','utf8')).channel")
+          if [[ "$CHANNEL" != "stable" ]]; then
+            # 预发布通道（alpha/beta 等）仅上传自身渠道指针，跳过共享安装脚本与其他通道，避免影响稳定版用户。
+            find .keiko-release/github-release/channels -maxdepth 1 -type f ! -name "channel-*-${CHANNEL}.json" -delete
+          else
+            find .keiko-release/github-release/channels -maxdepth 1 -type f \
+              ! -name 'channel-*-stable.json' ! -name 'install.sh' ! -name 'install.ps1' -delete
+          fi
+          shopt -s nullglob
+          CHANNEL_FILES=(.keiko-release/github-release/channels/*)
+          if [[ ${#CHANNEL_FILES[@]} -eq 0 ]]; then
+            echo "::error::No channel assets remained to upload for channel ${CHANNEL}."
+            exit 1
+          fi
           if ! gh release view channels >/dev/null 2>&1; then
             gh release create channels \
               --title "Keiko Release Channels" \
@@ -479,7 +499,7 @@ jobs:
               --latest=false \
               --target "${GITHUB_SHA}"
           fi
-          gh release upload channels .keiko-release/github-release/channels/* --clobber
+          gh release upload channels "${CHANNEL_FILES[@]}" --clobber
 
       - name: Check Aliyun OSS sync configuration
         id: oss_meta
@@ -527,6 +547,7 @@ jobs:
       - name: Fetch existing Aliyun OSS channels
         if: steps.oss_meta.outputs.enabled == 'true'
         env:
+          RELEASE_CHANNEL: ${{ needs.build-core.outputs.channel }}
           OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
           OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
           OSS_BUCKET: ${{ secrets.ALIYUN_OSS_BUCKET }}
@@ -541,7 +562,7 @@ jobs:
             ossutil cp -r -f \
               "oss://${OSS_BUCKET}/keiko/releases/${target}/channels/" \
               ".keiko-release/existing-oss-channels/${target}/channels/" \
-              --include '*.json' \
+              --include "${RELEASE_CHANNEL}.json" \
               --connect-timeout 30 \
               --read-timeout 60 \
               --retry-times 10 || true
@@ -617,7 +638,21 @@ jobs:
             .keiko-release/oss-checkpoint/immutable \
             "public, max-age=31536000, immutable"
 
-          # 2. 最后上传各平台渠道指针与国内镜像版安装脚本，设置公共读与 no-cache 确保客户端及时发现新版本。
+          # 2. 按通道隔离过滤：稳定版同步 stable.json 与国内镜像版安装脚本；预发布通道仅上传本通道 <channel>.json。
+          CHANNEL=$(node -p "JSON.parse(require('node:fs').readFileSync('.keiko-release/oss-release/summary.json','utf8')).channel")
+          if [[ "$CHANNEL" != "stable" ]]; then
+            find .keiko-release/oss-release/channels -type f ! -name "${CHANNEL}.json" -delete
+          else
+            find .keiko-release/oss-release/channels -type f \
+              ! -name 'stable.json' ! -name 'install.sh' ! -name 'install.ps1' -delete
+          fi
+          find .keiko-release/oss-release/channels -type d -empty -delete
+          if [[ -z "$(find .keiko-release/oss-release/channels -type f -name "${CHANNEL}.json")" ]]; then
+            echo "::error::No ${CHANNEL}.json channel pointer files remained for Aliyun OSS."
+            exit 1
+          fi
+
+          # 3. 最后上传过滤后的渠道指针（及稳定版安装脚本），设置公共读与 no-cache 确保客户端及时发现新版本。
           oss_cp_with_retry \
             .keiko-release/oss-release/channels/ \
             "oss://${OSS_BUCKET}/keiko/releases/" \
