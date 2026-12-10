@@ -1281,10 +1281,15 @@ Gateway 声明 `chat-images` 能力后，Desktop 与 Web 输入区支持选择�
 
 附件按 Session 登记，Run 与初始用户消息统一读取原始输入正文中的附件清单，`runs` 不保存附件副本。配置不变；代码更新需更新 Gateway 产物、重启并刷新客户端，数据库升级遵循本页说明的数据保留与版本迁移要求，当前迁移能力见[数据库 DDL 维护](./database-schema.md)。模型绑定对新 Run 生效，恢复重新解析当前配置。接口与错误码见[聊天图片 API](./reference/http/attachments.md)。
 
-## 整机数据备份与恢复
+## 数据备份与恢复
 
-Gateway 声明 `system-backup` 能力后，Web 设置页左侧提供“数据备份”选项卡，不新增 `keiko.json` 配置字段或数据库迁移。
+在「设置 → 数据备份」选择导出范围，默认选中「全部数据」。初始化新实例时，可以勾选提供商、插件、全局 Skill 和 MCP 服务中的任意组合。
 
-- **导出范围**：在线热备当前实例的全部可迁移资产，包含 `keiko.json`、`mcp.json`、`config/`（含模型/渠道凭据、Vault 根配置与 `gateway-token`）、全局库（兼容 `DB_PATH`）、全部 Agent 库及档案/记忆/附件/计划/专属 Skill、观测库、`data/pi/`、`extensions/`（包产物与扩展私有数据）、`workspace/` 及外部 `~/.agents/skills/`（含 `.skill-lock.json`）；排除 `runtime/`、`logs/`、`cache/`、`data/skill-bundles/`、`worktrees/` 与旧 `service*/`。
-- **加密与容错**：加密为可选（默认未加密，勾选加密时要求 8–1024 字符口令）。统一采用长度前缀 JSON 头（`format: "keiko-backup", formatVersion: 1, encrypted: true | false`）流式输出：加密模式使用 1 MiB 分块 AEAD（`Argon2id + AES-256-GCM`），未加密模式直接透传 `tar.gz` 流，服务端不留成品副本。导出期间对 SQLite 执行在线 `.backup()`，静态文件单遍流式读取，个别符号链接或并发变动/不可读文件跳过并记入 `manifest.json.warnings`。
-- **恢复与目录位置**：上传分片暂存于 `<dataRoot>/cache/backups/`（15 分钟 TTL），解密预检暂存于 `<dataRoot>/runtime/backup-restore/<restoreId>/staged/`。确认恢复后原子写入 `<dataRoot>/runtime/pending-restore.json`（默认保留目标机 `config/gateway-token`，重启前可撤销）；下次启动在获取存储实例锁后、打开任何配置或数据库之前完成同卷原子切换，并将原数据留存在 `<dataRoot>/runtime/restore-rollback/<restoreId>/`（外部全局 Skill 留存在 `~/.agents/.keiko-restore-rollback-<restoreId>/`）。切换失败自动逆序回滚并保留原服务可用，结果写入 `<dataRoot>/runtime/last-restore-result.json`。POSIX 平台切换完成后自动收紧目录 `0700` 与文件 `0600/0700` 权限。接口详情见[数据备份 API](./reference/http/backups.md)。
+- **全部数据**包含 `keiko.json`、`mcp.json`、`config/`（含模型/渠道凭据、Vault 根配置与 `gateway-token`）、全局库（兼容 `DB_PATH`）、全部 Agent 库及档案/记忆/附件/计划/专属 Skill、观测库、`data/pi/`、`extensions/`（包产物与扩展私有数据）、`workspace/` 及外部 `~/.agents/skills/`（含 `.skill-lock.json`）；排除 `runtime/`、`logs/`、`cache/`、`data/skill-bundles/`、`worktrees/` 与旧 `service*/`。
+- **按项导出**包含所选配置和资源。提供商包括模型及参数，默认模型在目标缺省且可解析时迁移。插件包括可核验的已安装包与普通配置。全局 Skill 来自 `~/.agents/skills/`，附带相应锁记录。MCP 服务保留连接定义和凭据字段名。目标实例的 API Key、插件密钥与 MCP 凭据在对应设置页补填，新导入的插件与 MCP 服务可按需启用。
+- **格式与加密**。全量归档使用 v1，按项归档使用 v2，需使用支持按项恢复的 Gateway。两种归档均可设置 8–1024 字符的口令，启用 Argon2id 派生密钥与 AES-256-GCM 分块加密。未加密归档封装 `tar.gz`。全量导出通过 SQLite 在线 `.backup()` 获取快照。导出跳过的文件或资产见 `manifest.json.warnings`。
+- **上传与预检**。上传分片暂存于 `<dataRoot>/cache/backups/`（15 分钟 TTL），预检内容存于 `<dataRoot>/runtime/backup-restore/<restoreId>/staged/`。确认后写入 `<dataRoot>/runtime/pending-restore.json`，可在重启前撤销。重启后的结果存于 `<dataRoot>/runtime/last-restore-result.json`。
+- **全量恢复**在获取实例锁后切换数据库和目录。默认保留目标的 `config/gateway-token`。原数据保留在 `<dataRoot>/runtime/restore-rollback/<restoreId>/`，原全局 Skill 保留在 `~/.agents/.keiko-restore-rollback-<restoreId>/`。
+- **按项恢复**在预检显示导出范围、预计新增和同名冲突。重启获取实例锁后再次核对，同名项以目标为准。插件安装记录写入目标全局库的 `extensions` 表，Skill 文件按名称加入全局目录，更换前的配置保存在该次恢复的回滚目录中。
+
+[数据备份 API](./reference/http/backups.md)

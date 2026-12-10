@@ -63,6 +63,7 @@ import type {
   KeikoUpdateCheckResult,
   KeikoUpdateStatus,
   ApplyKeikoUpdateInput,
+  BackupExportInput,
   BackupStatusResponse,
   BackupUploadInitResponse,
   BackupRestoreInspectInput,
@@ -781,6 +782,11 @@ export function getConversation(sessionId: string, input: ConversationPageInput 
   return gatewayClient.getConversation(sessionId, input, signal)
 }
 
+/** 获取当前会话的完整诊断 JSON，复用 Gateway 认证与会话历史分页。 */
+export function downloadSessionDiagnostics(sessionId: string, signal?: AbortSignal): Promise<Blob> {
+  return gatewayClient.downloadSessionDiagnostics(sessionId, signal)
+}
+
 /** 获取 Session 消息列表。 */
 export function getMessages(sessionId: string, afterId = '0', limit = 100): Promise<SessionMessageView[]> {
   return gatewayClient.getMessages(sessionId, afterId, limit)
@@ -841,8 +847,9 @@ export function getBackupStatus(signal?: AbortSignal): Promise<BackupStatusRespo
   return gatewayClient.getBackupStatus(signal)
 }
 
-export function exportBackupStream(passphrase?: string, signal?: AbortSignal): Promise<Response> {
-  return gatewayClient.exportBackup(passphrase, signal)
+/** 按所选范围请求二进制备份流。 */
+export function exportBackupStream(input: BackupExportInput, signal?: AbortSignal): Promise<Response> {
+  return gatewayClient.exportBackup(input, signal)
 }
 
 export function uploadBackupArchive(

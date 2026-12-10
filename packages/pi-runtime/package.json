@@ -1,6 +1,6 @@
 {
   "name": "@keiko/pi-runtime",
-  "version": "0.2.22",
+  "version": "0.2.23",
   "description": "Pi agent runtime integration for Keiko",
   "license": "Apache-2.0",
   "homepage": "https://github.com/newrankcn/keiko#readme",

@@ -2,7 +2,8 @@ import { updateSessionSettings } from '../../../infrastructure/session-update.js
 import { parseIfMatch, setEntityTag } from '../concurrency.js'
 import { createLocalSession } from '../../../infrastructure/session-creation.js'
 import { principalHasPermission } from '../../../infrastructure/rbac/auth-service.js'
-import { GATEWAY_ERROR_CODES, gatewaySuccess } from '@keiko/protocol/gateway'
+import { readKeikoVersion } from '../../../infrastructure/keiko-version.js'
+import { GATEWAY_ERROR_CODES, gatewaySuccess, type SessionDiagnosticPage, type SessionDiagnosticRun } from '@keiko/protocol/gateway'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import {
   normalizeAgentId,
@@ -14,11 +15,12 @@ import {
   type AgentCatalog,
   type SessionStore,
   type RunExecutionSnapshot,
+  type ConversationRunSource,
   type TraceQueryPort,
   type Session,
 } from '@keiko/protocol'
 
-/** 注册 Session 创建、查询、删除、正式消息与只读对话快照端点。 */
+/** 注册 Session 创建、查询、删除、正式消息、对话快照与只读诊断端点。 */
 export function registerSessionRoutes(
   app: FastifyInstance,
   dependencies: {
@@ -29,6 +31,7 @@ export function registerSessionRoutes(
   },
 ): void {
   const { store } = dependencies
+  const gatewayVersion = readKeikoVersion()
 
   function capabilities(session: Session) {
     if (session.expiresAt && Date.parse(session.expiresAt) <= Date.now()) {
@@ -197,8 +200,8 @@ export function registerSessionRoutes(
     return reply.status(200).send(gatewaySuccess(null))
   })
 
-  app.get('/v1/sessions/:sessionId/conversation', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply) => {
-    reply.header('Cache-Control', 'no-store')
+  /** 对话读取与诊断导出使用相同的会话归属、游标和提交水位。 */
+  async function readConversationPage(request: FastifyRequest) {
     const { sessionId } = request.params as { sessionId: string }
     const query = request.query as { before?: unknown; limit?: unknown }
     if ((query.before !== undefined && (typeof query.before !== 'string' || !query.before)) ||
@@ -208,6 +211,13 @@ export function registerSessionRoutes(
     const snapshot = await store.getConversationSnapshot(sessionId, query.before as string | undefined,
       query.limit === undefined ? 20 : Number(query.limit))
     if (!snapshot) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
+    return snapshot
+  }
+
+  app.get('/v1/sessions/:sessionId/conversation', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply) => {
+    reply.header('Cache-Control', 'no-store')
+    const snapshot = await readConversationPage(request)
+    const sessionId = snapshot.session.id
     const statistics = await dependencies.telemetry?.sessionStatistics(snapshot.session.agentId, sessionId, snapshot.modelId)
     const contextUsage = { contextTokens: null, measurement: null, inputTokens: null, cacheReadTokens: null,
       cacheWriteTokens: null, totalInputTokens: null, totalCacheReadTokens: null, modelCalls: 0,
@@ -216,6 +226,31 @@ export function registerSessionRoutes(
     return { sessionId, mode: snapshot.session.mode, runs: snapshot.runs.map((source) => projectConversationRun(source, snapshot.session)),
       activeRunId: snapshot.activeRunId, inputQueue: snapshot.inputQueue, currentTaskGroup: snapshot.currentTaskGroup, nextCursor: snapshot.nextCursor, contextUsage, performance,
       capabilities: capabilities(snapshot.session) }
+  })
+
+  app.get('/v1/sessions/:sessionId/diagnostics', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply): Promise<SessionDiagnosticPage> => {
+    reply.header('Cache-Control', 'no-store')
+    const snapshot = await readConversationPage(request)
+    const { session } = snapshot
+    const { id, agentId, projectId, title, status, mode, createdAt, channel } = session
+    const agent = resolveAgent(agentId)
+    const local = parseSessionKey(session.sessionKey).kind === 'local'
+    const workDirectory = session.workDirectory ?? null
+    const project = local && workDirectory === null && projectId ? await store.getProject(projectId) : null
+    const configuredWorkingDirectory = local
+      ? workDirectory ?? (projectId ? project?.directory : agent?.workspace) ?? null
+      : agent?.workspace ?? null
+    return {
+      version: 1, exportedAt: new Date().toISOString(), gatewayVersion,
+      session: {
+        id, agentId, projectId, title, status, mode, createdAt, channel, workDirectory, configuredWorkingDirectory,
+        permissionMode: session.permissionMode ?? null,
+        effectivePermissionMode: agent ? resolveSessionPermissionMode(session, agent) : session.permissionMode ?? null,
+        modelId: (session.modelId ?? agent?.modelId) || null,
+      },
+      activeRunId: snapshot.activeRunId, nextCursor: snapshot.nextCursor,
+      runs: snapshot.runs.map((source) => projectSessionDiagnosticRun(source, session)),
+    }
   })
 
   app.get('/v1/sessions/:sessionId/messages', { config: { authenticatedOnly: true } }, async (request: FastifyRequest) => {
@@ -258,6 +293,32 @@ export function registerSessionRoutes(
       }),
     }
   })
+}
+
+/** 按诊断字段白名单投影对话和调用，保留工具标识、授权及输出。 */
+function projectSessionDiagnosticRun(source: ConversationRunSource, session: Session): SessionDiagnosticRun {
+  const view = projectConversationRun(source, session)
+  const { id, status, modelTurns, createdAt, updatedAt, effectiveAccessPolicy, errorReason, errorDetails } = source.run
+  return {
+    run: { id, status, modelTurns, createdAt, updatedAt, effectiveAccessPolicy, errorReason, errorDetails },
+    origin: view.origin?.kind ?? null,
+    messages: source.messages.filter((message) => message.role !== 'tool').map(({ id, role, content, toolCalls, createdAt }) =>
+      ({ id, role, content, toolCalls, createdAt })),
+    reasoning: view.blocks.flatMap((block) => block.type === 'reasoning' && !block.provisional ? [block.text] : []),
+    interruptedText: view.interruptedText,
+    tools: source.tools.map((tool) => {
+      const { toolCallId, parentToolCallId, name, status, startedAt, finishedAt, mcpServerId, authorization, result } = tool
+      return {
+        toolCallId, parentToolCallId, name, status, startedAt, finishedAt, mcpServerId,
+        extensionId: tool.extensionProvider?.extensionId ?? null,
+        arguments: JSON.parse(tool.arguments) as unknown,
+        authorization: authorization ? { mode: authorization.mode, action: authorization.action,
+          source: authorization.source, reasons: authorization.reasons } : null,
+        result: result ? { status: result.status, output: result.output, errorCode: result.errorCode,
+          durationMs: result.durationMs, isTruncated: result.isTruncated } : null,
+      }
+    }),
+  }
 }
 
 /** 仅按持久化归属筛选，不从 Run 工作目录推断项目。 */

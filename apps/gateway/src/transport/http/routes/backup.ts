@@ -25,7 +25,7 @@ function requireJsonObject<T>(value: unknown, allowedKeys: readonly string[]): T
   return value as T
 }
 
-/** 注册整机加密备份导出与分片上传恢复路由；全部响应禁用缓存，复用外层 Bearer 鉴权。 */
+/** 注册备份导出与分片上传恢复路由。全部响应禁用缓存，权限由外层守卫校验。 */
 export async function registerBackupRoutes(app: FastifyInstance, backups: BackupService): Promise<void> {
   app.addHook('onSend', async (request, reply) => {
     if (gatewayRoutePath(request)?.startsWith('/v1/system/backups')) {
@@ -40,14 +40,14 @@ export async function registerBackupRoutes(app: FastifyInstance, backups: Backup
   // 在线尽力导出：单接口流式返回 .keiko-backup 归档（加密可选），不留服务端成品副本。
   app.post('/v1/system/backups/export', manage, async (request, reply) => {
     const rawBody = request.body === undefined || request.body === null ? {} : request.body
-    const body = requireJsonObject<Partial<BackupExportInput>>(rawBody, ['passphrase'])
+    const body = requireJsonObject<BackupExportInput>(rawBody, ['passphrase', 'scopes'])
     const controller = new AbortController()
     const onClose = () => {
       if (!reply.raw.writableFinished) controller.abort()
     }
     reply.raw.once('close', onClose)
     try {
-      const exported = await backups.createExportStream(body.passphrase, controller.signal)
+      const exported = await backups.createExportStream(body.passphrase, controller.signal, body.scopes)
       reply
         .header('Content-Type', 'application/octet-stream')
         .header('Content-Disposition', `attachment; filename="${exported.fileName}"`)

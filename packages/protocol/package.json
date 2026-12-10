@@ -1,6 +1,6 @@
 {
   "name": "@keiko/protocol",
-  "version": "0.2.22",
+  "version": "0.2.23",
   "description": "Shared domain and gateway contracts for Keiko",
   "license": "Apache-2.0",
   "homepage": "https://github.com/newrankcn/keiko#readme",

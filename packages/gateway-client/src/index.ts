@@ -39,6 +39,7 @@ import type {
   KeikoUpdateCheckResult,
   KeikoUpdateStatus,
   ApplyKeikoUpdateInput,
+  BackupExportInput,
   BackupStatusResponse,
   BackupUploadInitResponse,
   BackupUploadChunkResponse,
@@ -126,6 +127,7 @@ import type {
   TelemetryTracePage, TelemetrySpanPage, TelemetryEventPage, TelemetryQuery, TelemetryStatus,
   ConversationSnapshot,
   ConversationPageInput,
+  SessionDiagnosticPage,
   MemoryRecallAudit, RecallGetInput, MemoryFragment, HistorySearchInput, HistoryGetInput, HistorySearchResult, HistoryFragment, RecallSearchInput, RecallSearchResult, MemoryExplainInput, MemoryExplanation, CreateCurationInput, ApplyCurationInput, CurationJobSummary, CurationPreview, CurationControlSummary,
   MemoryInfo,
   MemoryDocument,
@@ -396,9 +398,9 @@ export class KeikoGatewayClient {
     return this.request('/v1/system/backups/status', { signal })
   }
 
-  /** 发起全资产在线备份并返回原始二进制响应流；提供口令时启用加密，省略则导出未加密归档。 */
-  exportBackup(passphrase?: string, signal?: AbortSignal): Promise<Response> {
-    const payload = passphrase ? { passphrase } : {}
+  /** 发起在线备份并返回二进制流；省略范围时导出全部数据，兼容原有仅传口令的调用。 */
+  exportBackup(input?: BackupExportInput | string, signal?: AbortSignal): Promise<Response> {
+    const payload = typeof input === 'string' ? { passphrase: input } : input ?? {}
     return this.rawRequest('/v1/system/backups/export', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -1326,6 +1328,31 @@ export class KeikoGatewayClient {
     if (input.before !== undefined) query.set('before', input.before)
     if (input.limit !== undefined) query.set('limit', String(input.limit))
     return this.request(`/v1/sessions/${encodeURIComponent(sessionId)}/conversation?${query.toString()}`, { signal })
+  }
+
+  /** 分页读取当前会话的诊断记录，按 Run 创建顺序组装 JSON。任一页失败则不返回文件。 */
+  async downloadSessionDiagnostics(sessionId: string, signal?: AbortSignal): Promise<Blob> {
+    const path = `/v1/sessions/${encodeURIComponent(sessionId)}/diagnostics`
+    const readPage = (before?: string) => this.request<SessionDiagnosticPage>(
+      before === undefined ? path : `${path}?${new URLSearchParams({ before })}`, { signal },
+    )
+    let page = await readPage()
+    const { version, exportedAt, gatewayVersion, session, activeRunId } = page
+    // 逐页序列化，长会话仅在内存中保留一页已解析的记录。
+    const batches: Blob[] = []
+    while (true) {
+      signal?.throwIfAborted()
+      if (page.runs.length) batches.push(new Blob([JSON.stringify(page.runs).slice(1, -1)]))
+      if (page.nextCursor === null) break
+      page = await readPage(page.nextCursor)
+    }
+    const header = JSON.stringify({ version, exportedAt, gatewayVersion, session, activeRunId })
+    const parts: (string | Blob)[] = [header.slice(0, -1), ',\n"runs":[\n']
+    for (const [index, batch] of batches.reverse().entries()) {
+      if (index > 0) parts.push(',\n')
+      parts.push(batch)
+    }
+    return new Blob([...parts, '\n]\n}\n'], { type: 'application/json' })
   }
 
   /** 分页读取当前会话任务组摘要；游标失效时服务端返回 TASK_GROUP_CURSOR_INVALID。 */
