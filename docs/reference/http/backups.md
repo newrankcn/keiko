@@ -1,25 +1,41 @@
-# 整机数据备份与导入恢复 API
+# 数据备份与恢复 API
 
-所有端点位于 `/v1/system/backups/*`，强制要求 Bearer 鉴权且响应头带 `Cache-Control: no-store`。口令仅通过请求体传递，不记录日志、不持久化、不回显。
+所有端点位于 `/v1/system/backups/*`，要求 Bearer 鉴权与 `system:manage` 权限，响应头带 `Cache-Control: no-store`。口令仅通过请求体传递，不记录日志、不持久化、不回显。
 
 ## 1. 端点一览
 
 | 路径 | 方法 | 成功状态 | 说明 |
 | --- | --- | --- | --- |
-| `/v1/system/backups/status` | `GET` | 200 | 查询当前 `runtimeMode`、待重启恢复事务（`pendingRestore`）及上次恢复结果（`lastResult`） |
-| `/v1/system/backups/export` | `POST` | 200 | 在线流式导出全资产备份（`{ passphrase?: string }`，加密可选），直接返回 `application/octet-stream`（`.keiko-backup`）下载流 |
+| `/v1/system/backups/status` | `GET` | 200 | 查询 `runtimeMode`、支持的按项范围（`supportedScopes`）、待重启事务（`pendingRestore`）及上次恢复结果（`lastResult`） |
+| `/v1/system/backups/export` | `POST` | 200 | 按 `{ scopes?: BackupScope[], passphrase?: string }` 在线导出，返回 `application/octet-stream`（`.keiko-backup`）下载流 |
 | `/v1/system/backups/restore/uploads` | `POST` | 201 | 初始化分片上传会话（`{ fileName, totalBytes }`，上限 8 GiB） |
 | `/v1/system/backups/restore/uploads/:uploadId/chunks/:index` | `PUT` | 200 | 上传单个二进制分片（`Content-Type: application/octet-stream`，单片 ≤ 768 KiB） |
 | `/v1/system/backups/restore/uploads/:uploadId` | `DELETE` | 200 | 取消并清理未完成的上传会话 |
-| `/v1/system/backups/restore/inspect` | `POST` | 200 | 传入 `{ uploadId, passphrase?: string }`，流式解包（加密归档先解密）到暂存目录并完成底线预检；缺口令或口令错误时保留 `uploadId` 供重试 |
-| `/v1/system/backups/restore/:restoreId/apply` | `POST` | 202 | 携带 `Idempotency-Key` 提交待重启恢复标记（`{ preserveGatewayToken?: boolean }`，默认 `true`） |
+| `/v1/system/backups/restore/inspect` | `POST` | 200 | 传入 `{ uploadId, passphrase?: string }`，解包到暂存目录并验证完整性。按项归档返回 `manifest.scopes` 和 `scopeSummary`，其中 `added` 是预计新增条目和字段数，`conflicts` 列出应保留的目标项。口令缺失或错误时可用同一 `uploadId` 重试 |
+| `/v1/system/backups/restore/:restoreId/apply` | `POST` | 202 | 携带 `Idempotency-Key` 提交待重启恢复标记。全量恢复可传 `preserveGatewayToken`（默认 `true`），按项恢复始终保留目标 Token |
 | `/v1/system/backups/restore/pending` | `DELETE` | 200 | 重启前撤销已提交的待恢复标记并清理暂存目录 |
 
 ## 2. 导出与恢复边界
 
-- **在线导出不中断业务**：通过 `better-sqlite3` 在线 `.backup()`（观测库经独立 Worker RPC）获取 SQLite 一致快照，其余静态资产单遍流式直读并封装为长度前缀 JSON 头（`encrypted: true | false`）的 `.keiko-backup` 容器；提供口令时采用 1 MiB 分块 AEAD（`Argon2id + AES-256-GCM`）流式加密，省略口令时直接透传 `tar.gz` 流，服务端不保留成品归档。
-- **单文件尽力容错**：读取期间若遇到符号链接、并发删除或不可读文件，自动跳过并记录在归档末尾的 `manifest.json.warnings` 中。
-- **启动期原子切换**：确认提交后仅原子写入 `<dataRoot>/runtime/pending-restore.json`；下次重启在获取存储实例锁后、打开配置与数据库前完成目录替换，原数据保留在 `<dataRoot>/runtime/restore-rollback/<restoreId>/`，任一步异常自动全量逆序回滚，POSIX 收紧 `0700/0600` 权限。
+- **在线导出**通过 `better-sqlite3` 的 `.backup()` 获取全量备份所需的 SQLite 快照，观测库快照由独立 Worker 提供。`.keiko-backup` 容器采用长度前缀 JSON 头。提供口令时，用 Argon2id 派生密钥，再通过 AES-256-GCM 加密每个 1 MiB 分块。省略口令时直接封装 `tar.gz` 流。
+- **导出警告**记录在 `manifest.json.warnings`，包括跳过的不可读文件和未通过校验的插件包或 Skill。
+- **全量恢复**在获取存储实例锁后、加载配置与数据库前切换目录和数据库。原数据保留在 `<dataRoot>/runtime/restore-rollback/<restoreId>/`。执行失败时逆序回滚。
+
+### 备份范围
+
+省略 `scopes` 时导出 v1 全量归档。提供 `scopes` 时至少选择一项，重复及未知值返回 `INVALID_ARGUMENTS`。新实例初始化可使用 `{"scopes":["providers","extensions","skills"]}`。
+
+| 值 | 导出内容 |
+| --- | --- |
+| `providers` | 提供商、模型参数和默认智能体使用的模型引用 |
+| `extensions` | 已安装包、版本、摘要、安装信息和普通配置 |
+| `skills` | 用户安装的全局 Skill 文件及对应锁记录 |
+| `mcp` | 服务连接定义与凭据字段名 |
+| `runtime` | 通过 API 选择，包含配置文件中的时区、智能体默认限额和 MCP 工具目录限额 |
+
+按项归档使用 v2 容器和清单，旧 Gateway 返回 `BACKUP_VERSION_INCOMPATIBLE`。扩展和 MCP 服务以禁用状态导入。API Key、插件密钥和 MCP 凭据由目标实例录入。
+
+导入按提供商 ID、扩展包名、Skill 名称和 MCP 服务 ID 保留目标同名项，并补齐缺失的运行设置。启动持实例锁时复核文件和目标冲突，扩展安装记录在目标全局库内事务提交。实际新增和跳过的条目见 `lastResult.scopeSummary`。
 
 ## 3. 错误码（52100–52199）
 

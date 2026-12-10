@@ -45,7 +45,7 @@ export class McpJsonConfigStore implements McpCredentialStore {
       if (!directoryStat.isDirectory() || (process.platform !== 'win32' && (directoryStat.mode & 0o077) !== 0)) {
         throw configError('MCP config directory is not private')
       }
-      this.document = validateDocument(JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as unknown)
+      this.document = parseMcpJsonDocument(JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as unknown)
       return cloneDocument(this.document)
     } catch (error) {
       if ((error as { code?: string }).code === GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID) throw error
@@ -128,7 +128,7 @@ export class McpJsonConfigStore implements McpCredentialStore {
     try {
       fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
       if (process.platform !== 'win32') fs.chmodSync(directory, 0o700)
-      fs.writeFileSync(temporaryPath, `${JSON.stringify(serializeDocument(normalized), null, 2)}\n`, {
+      fs.writeFileSync(temporaryPath, `${JSON.stringify(serializeMcpJsonDocument(normalized), null, 2)}\n`, {
         encoding: 'utf8', mode: 0o600, flag: 'wx',
       })
       if (process.platform !== 'win32') fs.chmodSync(temporaryPath, 0o600)
@@ -165,7 +165,8 @@ function emptyDocument(): McpJsonDocument {
   return { version: 1, mcpServers: Object.create(null) as McpJsonDocument['mcpServers'] }
 }
 
-function validateDocument(value: unknown): McpJsonDocument {
+/** 校验 mcp.json 磁盘结构，并转换为运行时分离凭据后的结构。 */
+export function parseMcpJsonDocument(value: unknown): McpJsonDocument {
   if (!isPlainObject(value) || value.version !== 1 || !isPlainObject(value.mcpServers)) {
     throw configError('mcp.json must contain version=1 and an mcpServers object')
   }
@@ -228,7 +229,8 @@ function validateNormalizedServer(serverId: string, server: McpJsonServerConfig)
   validateCredentials(server.transport, server.credentials, true)
 }
 
-function serializeDocument(document: McpJsonDocument): Record<string, unknown> {
+/** 将规范化连接定义编码为 mcp.json 磁盘结构。 */
+export function serializeMcpJsonDocument(document: McpJsonDocument): Record<string, unknown> {
   return {
     version: 1,
     mcpServers: Object.fromEntries(Object.entries(document.mcpServers).map(([serverId, server]) => {

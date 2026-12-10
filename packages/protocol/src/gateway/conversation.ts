@@ -3,11 +3,12 @@ export type { ConversationContextUsage } from '../domain/session.js'
 import { assertRunExecutionSessionBinding, isRunTerminalStatus } from '../domain/session.js'
 import type { ConversationContextUsage, Message, Run, RunExecutionSnapshot, Session } from '../domain/session.js'
 import type { RunQuestion } from '../domain/question.js'
-import type { Approval } from '../domain/approval.js'
+import type { Approval, AuthorizationDecision } from '../domain/approval.js'
+import type { AccessMode } from '../domain/agent.js'
 import type { RunEvent, TypedRunEvent } from '../domain/event.js'
 import type { ToolInvocationStatus, ToolResult } from '../domain/tool.js'
 export type { ToolFileChange } from '../domain/tool.js'
-import type { ConversationRunSource } from '../ports/store.js'
+import type { ConversationRunSource, ToolInvocationRecord } from '../ports/store.js'
 import type { SessionCapabilities } from './index.js'
 
 /** 对话内容的稳定展示单元；provisional 只表示尚未提交的模型输出。 */
@@ -78,6 +79,43 @@ export interface ConversationSnapshot {
   inputQueue: import('../domain/session-input.js').SessionInputSnapshot
   /** 当前会话优先展示的任务组（active 优先，否则最近 paused，否则 null）。 */
   currentTaskGroup: import('../domain/todo.js').SessionTaskGroup | null
+}
+
+/** 一轮诊断记录。工具保留 Code Mode 父子关系及已记录的授权结果。 */
+export interface SessionDiagnosticRun {
+  run: Pick<Run, 'id' | 'status' | 'modelTurns' | 'createdAt' | 'updatedAt' | 'effectiveAccessPolicy' | 'errorReason' | 'errorDetails'>
+  origin: RunExecutionSnapshot['origin']['kind'] | null
+  messages: readonly Pick<Message, 'id' | 'role' | 'content' | 'toolCalls' | 'createdAt'>[]
+  reasoning: readonly string[]
+  interruptedText?: string
+  tools: readonly (Pick<ToolInvocationRecord, 'toolCallId' | 'parentToolCallId' | 'name' | 'status' | 'startedAt' | 'finishedAt' | 'mcpServerId'> & {
+    extensionId: string | null
+    arguments: unknown
+    authorization: Pick<AuthorizationDecision, 'mode' | 'action' | 'source' | 'reasons'> | null
+    result: Pick<ToolResult, 'status' | 'output' | 'errorCode' | 'durationMs' | 'isTruncated'> | null
+  })[]
+}
+
+/** 浏览器下载的版本化会话诊断文件，记录首个导出页读取时的会话设置。 */
+export interface SessionDiagnosticExport {
+  version: 1
+  exportedAt: string
+  gatewayVersion: string
+  session: Pick<Session, 'id' | 'agentId' | 'projectId' | 'title' | 'status' | 'mode' | 'createdAt' | 'channel'> & {
+    workDirectory: string | null
+    /** 导出时按当前设置继承的目录。历史 Run 的实际目录只保留于执行内存。 */
+    configuredWorkingDirectory: string | null
+    permissionMode: AccessMode | null
+    effectivePermissionMode: AccessMode | null
+    modelId: string | null
+  }
+  activeRunId: string | null
+  runs: readonly SessionDiagnosticRun[]
+}
+
+/** 复用对话历史游标，从最新一页向更早历史遍历。每页内部按时间升序。 */
+export interface SessionDiagnosticPage extends SessionDiagnosticExport {
+  nextCursor: string | null
 }
 
 /** 按水位归并事件；终态只接受显式重开，其余迟到事件不改变展示内容。 */
