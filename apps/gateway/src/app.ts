@@ -110,6 +110,7 @@ import { getGatewayBaseUrl, parseGatewayAccessSettings, type GatewayAccessSettin
 import { SessionTitleWorker } from './infrastructure/session-title-worker.js'
 import { ChannelConfigurationService } from './infrastructure/channel-configuration-service.js'
 import { SessionPlanService } from './infrastructure/session-plan-service.js'
+import { ManagedBrowser } from './infrastructure/browser/managed-browser.js'
 import { ImageAttachmentService } from './infrastructure/image-attachment-service.js'
 import { SessionInputService } from './infrastructure/session-input-service.js'
 import { ProjectWorktreeService } from './infrastructure/project-worktree-service.js'
@@ -236,6 +237,8 @@ export class KeikoApp {
   readonly sessionInputs: SessionInputService
   /** 会话专属计划文档，与项目目录和通用文件工具授权独立。 */
   readonly sessionPlans: SessionPlanService
+  /** 按需探测和启动的实例级网页浏览器，不归属 Agent 或会话。 */
+  readonly managedBrowser: ManagedBrowser
   readonly sessionCleanupWorker: SessionCleanupWorker
   readonly sessionHistoryWorker: SessionHistoryWorker
   readonly sessionTitleWorker: SessionTitleWorker
@@ -269,6 +272,7 @@ export class KeikoApp {
   private stopPromise?: Promise<void>
   private readonly gatewayRuntime: GatewayRuntimeMetadataStore
   private readonly requireAuth: boolean
+  private readonly isDevelopment: boolean
   private gatewayAccess: GatewayAccessSettings
   private readonly version = readKeikoVersion()
   private gatewayState: GatewayState = 'starting'
@@ -283,14 +287,16 @@ export class KeikoApp {
 
   constructor(config: AppConfig = {}) {
     this.desktopOwner = config.desktopOwner
+    const env = config.env ?? process.env.KEIKO_ENV
+    this.isDevelopment = env === 'development'
     // 1. 解析数据根目录与各实体路径（规格 5 节）
     this.paths = resolveStoragePaths({
       dataRoot: config.dataRoot,
       dbPath: config.dbPath,
-      env: config.env,
+      env,
     })
     this.systemSettings = new SystemSettingsService(this.paths.dataRoot, this.version)
-    this.gatewayPort = config.port ?? resolveDefaultGatewayPort(config.env)
+    this.gatewayPort = config.port ?? resolveDefaultGatewayPort(env)
     this.gatewayHost = config.host ?? '127.0.0.1'
     this.agentProfileStore = new AgentProfileStore(this.paths.agentsPath)
     this.gatewayRuntime = new GatewayRuntimeMetadataStore(this.paths.runtimePath)
@@ -319,6 +325,7 @@ export class KeikoApp {
         readGatewayTokenFile(this.gatewayTokenFile)
       this.settingsManager = new SettingsManager(this.paths.settingsFilePath)
       settings = this.settingsManager.loadSettings()
+      this.managedBrowser = new ManagedBrowser(this.paths, settings.browser)
       this.gatewayAccess = parseGatewayAccessSettings(config.gateway ?? settings.gateway)
       if (this.desktopOwner && this.gatewayAccess.bind === '0.0.0.0') {
         throw Object.assign(new Error('桌面模式只允许本机回环监听；请调整 gateway.bind 或改用服务模式。'), { code: 'GATEWAY_SERVICE_CONFLICT' })
@@ -993,6 +1000,8 @@ export class KeikoApp {
         attachments: this.imageAttachments,
         inputs: this.sessionInputs,
         plans: this.sessionPlans,
+        managedBrowser: this.managedBrowser,
+        allowLocalBrowserDevelopmentOrigins: this.isDevelopment && isLoopbackHost(host),
         systemSettings: this.systemSettings,
         systemUpdates: this.systemUpdates,
         systemBackups: this.systemBackups,
@@ -1157,6 +1166,7 @@ export class KeikoApp {
         'chat-images',
         'session-input-queue',
         'session-plans',
+        'managed-browser',
         'questions',
         'system-settings',
         'system-update',
@@ -1217,6 +1227,7 @@ export class KeikoApp {
       // 先封闭所有调度入口，再等待尚未返回的启动工作；不能在等待期间继续认领或自动恢复。
       this.channelManager.closeAdmission()
       this.recoveryService.beginDrain()
+      this.managedBrowser.beginDrain()
       this.taskRuntime.beginDrain()
       this.jobs.beginDrain()
       this.sessionInputs.beginClose()
@@ -1300,6 +1311,7 @@ export class KeikoApp {
     await this.channelMaintenanceWorker.stop()
     await this.sessionHistoryWorker.stop()
     await this.sessionPlans.stop()
+    await this.managedBrowser.stop()
     await this.sessionInputs.stop()
     await this.imageAttachments.stop()
     await this.sessionCleanupWorker.stop()

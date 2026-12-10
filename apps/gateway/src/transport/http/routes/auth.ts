@@ -41,7 +41,7 @@ function toPrincipalView(principal: import('../../../infrastructure/rbac/auth-se
 }
 
 /** 注册登录、模式探测、首个管理员初始化、当前身份查询、改密与退出登录路由。 */
-export function registerAuthRoutes(app: FastifyInstance, authService: AuthService): void {
+export function registerAuthRoutes(app: FastifyInstance, authService: AuthService, onLogout?: (token: string) => void): void {
   app.get('/v1/auth/mode', { config: { publicAuth: true } }, async (_request, reply): Promise<AuthModeResponse> => {
     reply.header('Cache-Control', 'no-store')
     return authService.getAuthMode()
@@ -100,6 +100,8 @@ export function registerAuthRoutes(app: FastifyInstance, authService: AuthServic
       }
       if (request.authPrincipal) {
         authService.logout(request.authPrincipal, body.revokeAll)
+        const bearer = request.headers.authorization
+        if (onLogout && bearer?.startsWith('Bearer ')) onLogout(bearer.slice(7).trim())
       }
       return reply.status(200).send(gatewaySuccess(null))
     },

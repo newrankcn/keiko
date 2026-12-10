@@ -1,7 +1,8 @@
 import React, { lazy, Suspense, useState } from 'react'
 import type { AgentSummary, PermissionCode } from '@keiko/protocol/gateway'
-import { Archive, ArrowLeft, Bot, Brain, KeyRound, Loader2, MessageSquare, Plug, Puzzle, Search, ServerCog, Settings2, Shield, Sparkles, Users } from 'lucide-react'
+import { Archive, ArrowLeft, Bot, Brain, Globe, KeyRound, Loader2, MessageSquare, Plug, Puzzle, Search, ServerCog, Settings2, Shield, Sparkles, Users } from 'lucide-react'
 import { useAuth } from '../../features/auth/usePermission.js'
+import { canAccessBrowserSettings } from '../../models/gateway/settings-access.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Input } from '../../ui/input.js'
 
@@ -19,6 +20,7 @@ const MemorySettingsView = lazy(() => import('./MemorySettingsView.js')
 const SkillSettingsView = lazy(() => import('./SkillSettingsView.js')
   .then((module) => ({ default: module.SkillSettingsView })))
 const ExtensionSettingsView = lazy(() => import('./ExtensionSettingsView.js').then((module) => ({ default: module.ExtensionSettingsView })))
+const BrowserSettingsView = lazy(() => import('./BrowserSettingsView.js').then((module) => ({ default: module.BrowserSettingsView })))
 
 const VaultSettingsView = lazy(() => import('./VaultSettingsView.js').then((module) => ({ default: module.VaultSettingsView })))
 const BackupSettingsView = lazy(() => import('./BackupSettingsView.js').then((module) => ({ default: module.BackupSettingsView })))
@@ -26,7 +28,7 @@ const SystemSettingsView = lazy(() => import('./SystemSettingsView.js').then((mo
 const UserSettingsView = lazy(() => import('./UserSettingsView.js').then((module) => ({ default: module.UserSettingsView })))
 const RoleSettingsView = lazy(() => import('./RoleSettingsView.js').then((module) => ({ default: module.RoleSettingsView })))
 
-export type SettingsTab = 'agents' | 'providers' | 'mcp' | 'channels' | 'memory' | 'skills' | 'extensions' | 'vault' | 'backup' | 'system' | 'users' | 'roles'
+export type SettingsTab = 'agents' | 'providers' | 'mcp' | 'channels' | 'memory' | 'skills' | 'extensions' | 'browser' | 'vault' | 'backup' | 'system' | 'users' | 'roles'
 
 export type SettingsNavGroupId = 'agent' | 'integrations' | 'access' | 'system'
 
@@ -62,6 +64,7 @@ export const SETTINGS_NAV_GROUPS: readonly [SettingsNavGroup, ...SettingsNavGrou
       { id: 'mcp', label: 'MCP 服务', icon: Plug, requiredPermission: 'mcp:manage' },
       { id: 'channels', label: '渠道配置', icon: MessageSquare, requiredPermission: 'channel:manage' },
       { id: 'extensions', label: '扩展中心', icon: Puzzle, requiredPermission: 'extension:manage' },
+      { id: 'browser', label: '浏览器', icon: Globe, requiredPermission: 'browser:view' },
     ],
   },
   {
@@ -85,6 +88,11 @@ export const SETTINGS_NAV_GROUPS: readonly [SettingsNavGroup, ...SettingsNavGrou
 
 /** 展平后的全部设置导航项清单，供路由权限核对与默认页重定向复用。 */
 export const SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = SETTINGS_NAV_GROUPS.flatMap((group) => group.items)
+
+/** 直达路由与侧栏搜索共用设置分类的访问判定。 */
+export function canAccessSettingsNavItem(item: SettingsNavItem, hasPermission: (code: PermissionCode) => boolean): boolean {
+  return item.id === 'browser' ? canAccessBrowserSettings(hasPermission) : hasPermission(item.requiredPermission)
+}
 
 /** 设置页默认选中的选项卡，始终与左侧导航列表首项保持一致。 */
 export const DEFAULT_SETTINGS_TAB: SettingsTab = SETTINGS_NAV_GROUPS[0].items[0].id
@@ -135,7 +143,7 @@ export function SettingsShell({
       const groupMatched = normalizedQuery.length > 0 && group.label.toLowerCase().includes(normalizedQuery)
       const items = group.items.filter(
         (item) =>
-          hasPermission(item.requiredPermission) &&
+          canAccessSettingsNavItem(item, hasPermission) &&
           (!normalizedQuery || groupMatched || item.label.toLowerCase().includes(normalizedQuery)),
       )
       return { ...group, items }
@@ -145,7 +153,7 @@ export function SettingsShell({
   return (
     <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
       {/* 最左侧：设置一级导航栏 */}
-      <aside className="flex w-[216px] shrink-0 flex-col border-r border-border bg-sidebar select-none">
+      <aside className="flex w-[min(40vw,216px)] shrink-0 flex-col border-r border-border bg-sidebar select-none">
         {/* 顶部：返回任务台与标题 */}
         <div className="flex h-[48px] shrink-0 items-center gap-2 border-b border-border/70 px-3">
           <IconButton
@@ -263,6 +271,10 @@ export function SettingsShell({
             />
           )}
           {activeTab === 'extensions' && <ExtensionSettingsView />}
+          {activeTab === 'browser' && <BrowserSettingsView
+            onAuthenticationRequired={onAuthenticationRequired}
+            onOpenRoleSettings={hasPermission('role:manage') ? () => onTabChange('roles') : undefined}
+          />}
           {activeTab === 'vault' && <VaultSettingsView onAuthenticationRequired={onAuthenticationRequired} />}
           {activeTab === 'backup' && <BackupSettingsView onAuthenticationRequired={onAuthenticationRequired} />}
           {activeTab === 'system' && (

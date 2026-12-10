@@ -189,7 +189,7 @@ Gateway 安装、启动和重启会在变更服务或切换原生版本前校验
 | 通过 `PUT /v1/agents/:agentId/model` 分配模型 | 否 | 同时保存配置和更新运行时默认绑定，后续未指定模型的新 Run 生效。 |
 | Web 输入区选择模型与思考等级 | 否 | 通过 Session 创建或更新接口保存模型和思考等级，同时将最近模型和按模型保存的思考等级写入当前设备 localStorage 的 `keiko.preferences`（按持久实例 ID 分组，`{ "<instanceId>": { "version": 1, ... } }`）；认证后按持久实例 ID 恢复，新会话继承最近可用选择，不修改 Agent 默认绑定。 |
 | 手工修改 Agent 名单、默认 Agent、模型绑定、工作目录、访问模式、限额 | 是 | 启动重新装配；未结束 Run 恢复时读取重新装配后的当前配置。 |
-| 手工修改 `gateway`、`session`、`channels`、`bindings`、`logging`、`telemetry`、`mcpCatalogLimits` | 是 | 启动读取；运行期间不自动监视文件变更。 |
+| 手工修改 `gateway`、`browser`、`session`、`channels`、`bindings`、`logging`、`telemetry`、`mcpCatalogLimits` | 是 | 启动读取；运行期间不自动监视文件变更。 |
 | 通过渠道配置页或 API 保存企业微信设置、路由和 Secret | 否 | 在线替换访问策略与路由，重建受影响账号连接；已有 Run 和已接收消息保留原路由，实际认证结果另读账号状态。 |
 | 扩展启停、配置保存、重启与卸载 | 否，显式操作 | 安装登记产物。Client 保存后同步，Host 变更在重启扩展后生效。重启扩展核对进程归属和 Run 工具引用，排空在途调用后重建共享宿主。 |
 | 手工修改企业微信凭据 | 是，或通过管理 API 应用 | 不自动重建现有连接；修复缺失或不可读凭据后可重新保存渠道配置，替换已连接账号的 Secret 应通过凭据 API 保存或重启。 |
@@ -355,7 +355,25 @@ location /keiko/ {
 
 Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设置 `VITE_KEIKO_GATEWAY_URL=http://127.0.0.1:16370/keiko`；它同时用于启动前的健康等待和开发代理目标。独立 Web 部署若设置此变量或宿主注入 `__KEIKO_GATEWAY__.baseUrl`，地址须包含完整 Gateway 前缀；Web 自身部署到子路径时，静态托管方还须注入 `<meta name="keiko-base-path" content="/页面前缀" />` 并调整 HTML 入口资源路径及页面回退。
 
+开发模式下，回环监听的 Gateway 为浏览器画面票据与 WebSocket 升级接受 Vite 默认端口 `16270` 的 HTTP 回环来源（`localhost`、`127.0.0.1`、`[::1]`）。使用其他端口或外部代理时，将页面的实际来源加入 `gateway.controlUi.allowedOrigins`，重启 Gateway 后生效。
+
 同一 Origin 下可通过不同基础路径访问多个 Gateway，页面按认证后的持久 `instanceId` 固定归属，不再使用 origin 独占绑定。调整基础路径后须在新地址重新输入 Token；同源内可继续读取该实例的本地偏好，跨 Origin 的浏览器存储不会自动迁移。详见 [Gateway 持久实例身份](#gateway-持久实例身份)。
+
+### 托管浏览器
+
+顶层 `browser` 为可选对象。省略或设为 `{}` 时，工作台按需探测 Gateway 主机上的标准 Chrome 安装。配置在 Gateway 启动时读取，修改后需重启。浏览器不可用时，Gateway 的其他功能照常运行。
+
+| 字段 | 默认值 | 约束与作用 |
+| --- | --- | --- |
+| `browser.enabled` | `true` | 布尔值。设为 `false` 时跳过浏览器探测、连接和启动。 |
+| `browser.product` | 省略 | 可选 `'chrome'`、`'edge'` 或 `'chromium'`。指定静态默认浏览器产品；省略时优先匹配系统默认 Chromium 浏览器，并可由界面选择覆盖。 |
+| `browser.mode` | macOS 默认 `'attach'`，Linux 默认 `'managed'` | 可选 `'attach'` 或 `'managed'`。`attach` 零复制直连本机正在运行的浏览器复用用户数据；`managed` 以有界面方式启动独立托管实例（Linux 无桌面环境自动启动私有 `Xvfb`）并使用默认持久 Profile。指定 `executablePath` 时默认 `managed`。 |
+| `browser.executablePath` | 省略 | 高级覆盖。填写 Gateway 主机上的绝对文件路径，路径须无控制字符。指定文件未通过探测时，修正配置并重启后再试。 |
+| `browser.idleShutdownMinutes` | `30` | 非负安全整数。最后一条画面连接和最后一个控制租约都释放后开始计时。`0` 禁用空闲回收。 |
+
+在线界面中切换的默认浏览器与接入方式持久化保存在 `<dataRoot>/config/browser.json`，修改后即时生效且无需重启 Gateway。独立托管模式的数据分别保存在 `<dataRoot>/browser/profile`（Chrome）与 `<dataRoot>/browser/profile-edge`（Edge），进程占用记录位于 `<dataRoot>/runtime/browser`。直连模式绝不复制宿主机浏览器数据。安装、直连开启、反向代理和排障步骤见[浏览器使用指南](./managed-browser.md)。
+
+「设置 → 连接与扩展 → 浏览器」中的「在标签提示中显示完整网址」默认为关闭。关闭时，悬停卡展示网页站点和非默认端口。常驻地址栏始终显示当前标签的完整网址。此偏好保存在当前设备同源 Web 存储的 `keiko.preferences` 中，按已认证的 Gateway 实例 ID 隔离，保存后即时生效。
 
 ### Web 页面与路由
 
@@ -372,6 +390,7 @@ Web 客户端显式使用 `clientId: 'web'`，HTTP/SSE 请求携带 `X-Keiko-Cli
 | `/settings/mcp` | MCP 设置。 |
 | `/settings/memory` | Agent 记忆。 |
 | `/settings/extensions` | 扩展中心。 |
+| `/settings/browser` | 浏览器状态、宿主诊断、网页标签显示偏好和当前账号的浏览器权限。需要 Gateway 提供浏览器能力且账号拥有 `browser:view`。 |
 | `/settings/system` | 系统设置：Gateway 版本、更新通道、检查、跳过和立即更新。 |
 
 `/settings` 和未知设置分类重定向到提供商设置；其他未知前端路径在客户端返回任务台。Gateway 仅为 `/`、`/index.html`、`/connect`、`/sessions/:sessionId`、`/settings`、`/settings/:tab` 的 GET/HEAD 返回页面入口，不对未知 API 或资源提供 HTML 回退。独立 Web 部署也需为这些页面路径配置入口回退。页面 HTML 公开加载，业务请求继续使用 Bearer Token；鉴权失效后卸载业务页面并返回连接页。扩展资源始终从固定 Gateway 根地址解析，不随当前页面路径变化。
@@ -622,6 +641,7 @@ Agent 的 `modelId` 为 `gemini-main/gemini-2.5-flash`。模型 ID 不带 `model
 | `modelProviders` | Provider 数组 | 非敏感的供应商、模型和调用协议配置；API Key 独立保存。 |
 | `mcpCatalogLimits` | 对象 | MCP 发现和运行期 Catalog 的宿主硬上限；Agent 或远端 Server 不能提高。 |
 | `logging` | 对象 | 日志最低级别与保留策略；级别默认为 `info`。日志写入 `<dataRoot>/logs/keiko.log`，时间戳使用系统本地时区并包含时区偏移。 |
+| `browser` | 对象 | Gateway 主机的浏览器探测、启动和空闲回收设置。见[托管浏览器](#托管浏览器)。 |
 | `session` | 对象 | 私信归并范围和历史自动清理；省略时 dmScope 为 main（不隔离），清理默认开启、保留 30 天。 |
 | `channels` | 对象 | 当前支持的消息渠道配置，目前只有 `wecom`。 |
 | `extensions` | 对象 | 完整 npm 包名到扩展目标配置，默认空；详见 Extension 配置。 |

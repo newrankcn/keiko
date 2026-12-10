@@ -46,8 +46,10 @@ describe('RbacStore & JWT', () => {
     expect(await verifyPassword('WrongPass123!', hash)).toBe(false)
 
     const secret = deriveJwtSecret('test-gateway-token', 'inst-1')
-    const { token } = signJwt({ sub: 'alice', ver: 1 }, secret, 3600)
-    const verified = verifyJwt(token, secret)
+    const now = Date.now()
+    const { token } = signJwt({ sub: 'alice', ver: 1 }, secret, 3600, now)
+    expect(signJwt({ sub: 'alice', ver: 1 }, secret, 3600, now).token).not.toBe(token)
+    const verified = verifyJwt(token, secret, now)
     expect(verified?.sub).toBe('alice')
     expect(verified?.ver).toBe(1)
 
