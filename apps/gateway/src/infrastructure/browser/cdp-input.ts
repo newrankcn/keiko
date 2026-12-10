@@ -1,10 +1,10 @@
 import type { BrowserControlAction } from '@keiko/protocol/gateway'
-import type { BrowserCdpPipe } from './cdp-pipe.js'
+import type { BrowserCdpTransport } from './cdp-pipe.js'
 
 type PageInput = Extract<BrowserControlAction, { kind: 'pointer' | 'wheel' | 'key' | 'text' | 'dialog' }>
 
 /** 将已校验的人工操作翻译为绑定到当前页面的 CDP 命令。调用方在分发前核验租约和页面代际。 */
-export async function sendBrowserPageInput(cdp: Pick<BrowserCdpPipe, 'send'>, sessionId: string, action: PageInput): Promise<void> {
+export async function sendBrowserPageInput(cdp: Pick<BrowserCdpTransport, 'send'>, sessionId: string, action: PageInput): Promise<void> {
   switch (action.kind) {
     case 'pointer': {
       const type = action.phase === 'move' ? 'mouseMoved' : action.phase === 'down' ? 'mousePressed' : 'mouseReleased'

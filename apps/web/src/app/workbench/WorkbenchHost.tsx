@@ -58,7 +58,7 @@ import type { SidebarProjectHostActions, SidebarProjectSnapshot } from '@keiko/p
 import { FolderGit2, ShieldAlert } from 'lucide-react'
 import { InternalRegion, ProjectSlot } from '../../runtime/slot-renderer.js'
 import { AppFrame } from '../../features/layout/AppFrame.js'
-import { ManagedBrowserPanel } from '../../features/managed-browser/ManagedBrowserPanel.js'
+import { BrowserPanelPortal } from '../../features/managed-browser/BrowserPanelPortal.js'
 import { SidebarResizeHandle } from '../../features/layout/SidebarResizeHandle.js'
 import { LeftSidebar } from '../../features/sidebar-left/LeftSidebar.js'
 import { PinnedSessionList } from '../../features/sidebar-left/PinnedSessionList.js'
@@ -141,6 +141,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const [sessionDrawerOpen, setSessionDrawerOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [rightSidebar, setRightSidebar] = useState(createInitialRightSidebarState)
+  const [browserExpanded, setBrowserExpanded] = useState(false)
+  const [sidebarBrowserHost, setSidebarBrowserHost] = useState<HTMLDivElement | null>(null)
+  const [expandedBrowserHost, setExpandedBrowserHost] = useState<HTMLDivElement | null>(null)
   const rightSidebarRef = useRef(rightSidebar)
   rightSidebarRef.current = rightSidebar
   const [plansSessionId, setPlansSessionId] = useState<string | null>(null)
@@ -321,6 +324,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
 
   // Zustand Store Selectors
   const activeRightPage = getActiveBuiltinPage(rightSidebar)
+  const browserMounted = browserAvailable && rightSidebar.open && activeRightPage === 'browser'
+  useEffect(() => {
+    if (!browserMounted && browserExpanded) setBrowserExpanded(false)
+  }, [browserExpanded, browserMounted])
   const homeDirectory = useStore(appStore, (state) => state.homeDirectory)
   const sessions = useStore(appStore, (state) => state.sessions)
   const lastModelId = useStore(appStore, (state) => state.lastModelId)
@@ -1166,7 +1173,25 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       if (tab.pageId === 'browser') {
         // 右栏会保留后台标签的容器，浏览器只在可见时订阅状态并持有接管租约。
         if (!active) return null
-        if (browserAvailable) return <ManagedBrowserPanel canOperate={canOperateBrowser} />
+        if (browserAvailable) {
+          return (
+            <div className="relative h-full min-h-0 w-full">
+              <div ref={setSidebarBrowserHost} className="h-full min-h-0 w-full" />
+              {browserExpanded && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-card p-6 text-center text-xs text-muted-foreground">
+                  <p>浏览器已在展开大视图中显示。</p>
+                  <button
+                    type="button"
+                    onClick={() => setBrowserExpanded(false)}
+                    className="rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent cursor-pointer"
+                  >
+                    返回侧栏
+                  </button>
+                </div>
+              )}
+            </div>
+          )
+        }
         return (
           <div role="status" className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
             {!canViewBrowser ? '当前账号没有观看浏览器的权限。' : !isGatewayHealthy
@@ -1284,7 +1309,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     }} />
   }
   const right = <InternalRegion slot="sidebar.right" fallback={RightSidebar} props={{
-    wide: isWide, open: rightSidebar.open, tabs: rightSidebar.tabs, activeTabId: rightSidebar.activeTabId,
+    wide: isWide, open: rightSidebar.open && (isWide || !browserExpanded), tabs: rightSidebar.tabs, activeTabId: rightSidebar.activeTabId,
     fileManagerAvailable, fileManagerUnavailableReason, browserAvailable, gitAvailable, gitDirectory, gitRootCount: workspaceRoots.length, sessionId: currentSession?.id ?? null, agentId: effectiveAgent?.id ?? null,
     width: visibleFilePanelWidth, onSelectTab: handleSelectRightTab, onCloseTab: handleCloseRightTab,
     onNewTab: handleNewRightTab, onSelectPage: handleSelectRightPage, onSyncExtensions: handleSyncRightExtensions,
@@ -1301,6 +1326,30 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     ),
   }} />
   const overlay = <>
+    {browserMounted && browserExpanded && (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="托管浏览器大视图"
+        onClick={event => {
+          if (event.target === event.currentTarget) setBrowserExpanded(false)
+        }}
+        className="fixed inset-0 z-40 flex items-center justify-center bg-overlay/70 p-3 backdrop-blur-[2px]"
+      >
+        <div
+          ref={setExpandedBrowserHost}
+          className="h-full w-full max-w-[1600px] overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--shadow-keiko-float)]"
+        />
+      </div>
+    )}
+    {browserMounted && (
+      <BrowserPanelPortal
+        target={browserExpanded ? expandedBrowserHost : sidebarBrowserHost}
+        canOperate={canOperateBrowser}
+        expanded={browserExpanded}
+        onToggleExpanded={() => setBrowserExpanded(value => !value)}
+      />
+    )}
     <InternalRegion slot="overlay" id="session-edit" fallback={SessionDialogs} props={rows.dialogs} />
     {currentSession && taskGroupsSessionId === currentSession.id && <SessionTaskGroupsDialog
       key={`task-groups:${currentSession.id}`}

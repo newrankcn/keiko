@@ -6,7 +6,7 @@ import { assertBrowserControlPage, parseBrowserControlInput } from '../src/infra
 
 const page: BrowserPageView = {
   epoch: 5, activeTabId: 'tab-id', tabs: [{ id: 'tab-id', title: '测试', url: 'https://example.com/' }],
-  viewport: { width: 1280, height: 800 }, dialog: null,
+  viewport: { width: 1280, height: 800 }, dialog: null, loading: false, canGoBack: true, canGoForward: false,
 }
 const click = { kind: 'pointer', phase: 'down', x: 40.25, y: 100, button: 'left', buttons: 1, clickCount: 1, modifiers: 0 }
 const parse = (action: unknown, pageEpoch = page.epoch) => parseBrowserControlInput(JSON.stringify({ pageEpoch, action }))
@@ -50,9 +50,19 @@ describe('BrowserControlInput', () => {
     }
     expect(() => accept({ kind: 'activate-tab', tabId: 'tab-id' })).not.toThrow()
     expect(() => accept({ kind: 'activate-tab', tabId: 'missing' })).toThrow('BROWSER_PAGE_CHANGED')
+    expect(() => accept({ kind: 'close-tab', tabId: 'tab-id' })).not.toThrow()
+    expect(() => accept({ kind: 'close-tab', tabId: 'missing' })).toThrow('BROWSER_PAGE_CHANGED')
+    expect(() => parse({ kind: 'close-tab', tabId: 'bad id' })).toThrow('INVALID_ARGUMENTS')
+    for (const action of [{ kind: 'go-back' }, { kind: 'go-forward' }, { kind: 'reload' }, { kind: 'stop-loading' }]) {
+      expect(() => accept(action)).not.toThrow()
+      expect(() => accept(action, { ...page, viewport: null })).not.toThrow()
+      expect(() => parse({ ...action, extra: 1 })).toThrow('INVALID_ARGUMENTS')
+    }
     const empty = { ...page, activeTabId: null, tabs: [], viewport: null }
     expect(() => accept({ kind: 'new-tab' }, empty)).not.toThrow()
     expect(() => accept({ kind: 'navigate', url: 'https://example.com/' }, empty)).toThrow('BROWSER_PAGE_CHANGED')
+    expect(() => accept({ kind: 'go-back' }, empty)).toThrow('BROWSER_PAGE_CHANGED')
+    expect(() => accept({ kind: 'reload' }, empty)).toThrow('BROWSER_PAGE_CHANGED')
   })
 
   it('rejects stale page epochs, out-of-viewport clicks and actions blocked by a page dialog', () => {

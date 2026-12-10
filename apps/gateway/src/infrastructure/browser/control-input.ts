@@ -94,7 +94,16 @@ function parseAction(action: Fields): BrowserControlAction {
         return { kind, tabId: action.tabId }
       }
       break
+    case 'close-tab':
+      if (only(action, 'kind', 'tabId') && typeof action.tabId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(action.tabId)) {
+        return { kind, tabId: action.tabId }
+      }
+      break
     case 'new-tab':
+    case 'go-back':
+    case 'go-forward':
+    case 'reload':
+    case 'stop-loading':
       if (only(action, 'kind')) return { kind }
       break
     case 'dialog': {
@@ -120,7 +129,7 @@ export function assertBrowserControlPage(input: BrowserControlInput, page: Brows
   }
   if (page.dialog) throw new BrowserAccessError('BROWSER_BUSY')
   if (action.kind === 'new-tab') return
-  if (action.kind === 'activate-tab') {
+  if (action.kind === 'activate-tab' || action.kind === 'close-tab') {
     if (!page.tabs.some(tab => tab.id === action.tabId)) throw new BrowserAccessError('BROWSER_PAGE_CHANGED')
     return
   }

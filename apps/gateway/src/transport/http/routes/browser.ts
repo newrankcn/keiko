@@ -163,7 +163,19 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
   })
   app.get('/v1/browser/status', view, async () => browser.state)
   app.post('/v1/browser/detect', view, async () => browser.detect())
-  app.post('/v1/browser/open', view, async request => { operatorFor(request, authorization); return browser.start() })
+  app.put('/v1/browser/selection', view, async request => {
+    operatorFor(request, authorization)
+    const input = requireBody(request.body, ['browserId', 'mode'])
+    if (input.browserId === undefined && input.mode === undefined) throw new BrowserAccessError('INVALID_ARGUMENTS')
+    if (input.browserId !== undefined && typeof input.browserId !== 'string') throw new BrowserAccessError('INVALID_ARGUMENTS')
+    if (input.mode !== undefined && input.mode !== 'attach' && input.mode !== 'managed') throw new BrowserAccessError('INVALID_ARGUMENTS')
+    return browser.select({ browserId: input.browserId, mode: input.mode })
+  })
+  app.post('/v1/browser/open', view, async request => {
+    operatorFor(request, authorization)
+    const origin = normalizeGatewayOrigin(request.headers.origin)
+    return browser.start(origin ? { avoidOrigins: [origin] } : undefined)
+  })
   app.post('/v1/browser/stop', view, async request => { operatorFor(request, authorization); return browser.stop() })
   app.get('/v1/browser/events', view, async (request, reply) => {
     const actor = actorFor(request, authorization)

@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserStateView } from '@keiko/protocol/gateway'
-import { formatBrowserTabAddress, isCurrentBrowserAddressTarget, parseBrowserAddress } from '../src/features/managed-browser/browser-address.js'
+import {
+  formatBrowserTabAddress,
+  formatBrowserZoomLabel,
+  parseBrowserAddress,
+  resolveBrowserShortcut,
+  stepBrowserZoom,
+} from '../src/features/managed-browser/browser-address.js'
 import { createBrowserTabHover } from '../src/features/managed-browser/browser-tab-hover.js'
 import { startAndTakeOverBrowser } from '../src/features/managed-browser/browser-takeover.js'
 import { browserPagePoint } from '../src/features/managed-browser/useBrowserCanvas.js'
@@ -18,8 +24,13 @@ function runningBrowser(owner: BrowserStateView['owner'] = { kind: 'idle', epoch
   return {
     status: 'running',
     environment: null,
+    selection: { browserId: 'chrome', mode: 'managed' },
+    activeMode: 'managed',
     owner,
-    page: { epoch: 1, activeTabId: null, tabs: [], viewport: null, dialog: null },
+    page: {
+      epoch: 1, activeTabId: null, tabs: [], viewport: null, dialog: null,
+      loading: false, canGoBack: false, canGoForward: false,
+    },
     viewerCount: 0,
   }
 }
@@ -92,23 +103,50 @@ describe('网页地址', () => {
     expect(formatBrowserTabAddress('about:blank', false)).toBe('')
   })
 
-  it('将完整网址提交给浏览器并保留查询参数和片段', () => {
+  it('将完整网址提交给浏览器并保留查询参数和片段，同时智能补全域名和回环地址', () => {
     expect(parseBrowserAddress(`  ${fullUrl}  `)).toEqual({ url: fullUrl })
+    expect(parseBrowserAddress('example.com')).toEqual({ url: 'https://example.com/' })
+    expect(parseBrowserAddress('github.com/org/repo?tab=1#top')).toEqual({ url: 'https://github.com/org/repo?tab=1#top' })
+    expect(parseBrowserAddress('localhost:16270/settings')).toEqual({ url: 'http://localhost:16270/settings' })
+    expect(parseBrowserAddress('127.0.0.1:8080/health')).toEqual({ url: 'http://127.0.0.1:8080/health' })
+    expect(parseBrowserAddress('[::1]:3000')).toEqual({ url: 'http://[::1]:3000/' })
   })
 
   it.each([
-    'example.com', 'file:///example', 'https://', 'https://user:pass@example.com',
-    'https://example.com/invalid path', 'https://example.com/' + '界'.repeat(2000),
+    '', '   ', 'hello', '.example.com', 'example..com', 'file:///example', 'chrome://settings',
+    'javascript:alert(1)', 'data:text/html,hi', 'ftp://example.com', 'https://',
+    'https://user:pass@example.com', 'https://example.com/invalid path', 'https://example.com/' + '界'.repeat(2000),
   ])('拒绝无效的手工导航地址 %s', (input) => {
     expect(parseBrowserAddress(input)).toHaveProperty('error')
   })
 
-  it('拒绝旧网页或旧页面代际上的地址提交', () => {
-    const target = { tabId: 'tab-1', pageEpoch: 3 }
-    expect(isCurrentBrowserAddressTarget(target, { activeTabId: 'tab-1', epoch: 3 })).toBe(true)
-    expect(isCurrentBrowserAddressTarget(target, { activeTabId: 'tab-2', epoch: 3 })).toBe(false)
-    expect(isCurrentBrowserAddressTarget(target, { activeTabId: 'tab-1', epoch: 4 })).toBe(false)
-    expect(isCurrentBrowserAddressTarget(target, undefined)).toBe(false)
+  it('按预设档位步进前端画布缩放并格式化标签', () => {
+    expect(formatBrowserZoomLabel('fit')).toBe('适应')
+    expect(formatBrowserZoomLabel(1.25)).toBe('125%')
+    expect(stepBrowserZoom('fit', 'in', 0.42)).toBe(0.5)
+    expect(stepBrowserZoom('fit', 'in', 0.9)).toBe(1)
+    expect(stepBrowserZoom('fit', 'out', 0.9)).toBe(0.75)
+    expect(stepBrowserZoom(1, 'in')).toBe(1.25)
+    expect(stepBrowserZoom(2, 'in')).toBe(2)
+    expect(stepBrowserZoom(0.5, 'out')).toBe(0.5)
+  })
+
+  it('映射浏览器外壳快捷键而不干扰常规网页编辑键', () => {
+    const base = { key: '', code: '', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }
+    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'ArrowLeft', code: 'ArrowLeft' })).toBe('back')
+    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'ArrowRight', code: 'ArrowRight' })).toBe('forward')
+    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'r', code: 'KeyR' })).toBe('reload')
+    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'l', code: 'KeyL' })).toBe('focus-address')
+    expect(resolveBrowserShortcut({ ...base, metaKey: true, key: 'l', code: 'KeyL' })).toBe('focus-address')
+    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 't', code: 'KeyT' })).toBe('new-tab')
+    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'w', code: 'KeyW' })).toBe('close-tab')
+    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'f', code: 'KeyF' })).toBe('toggle-expand')
+    expect(resolveBrowserShortcut({ ...base, altKey: true, key: '=', code: 'Equal' })).toBe('zoom-in')
+    expect(resolveBrowserShortcut({ ...base, altKey: true, key: '-', code: 'Minus' })).toBe('zoom-out')
+    expect(resolveBrowserShortcut({ ...base, altKey: true, key: '0', code: 'Digit0' })).toBe('zoom-reset')
+    expect(resolveBrowserShortcut({ ...base, key: 'F5', code: 'F5' })).toBe('reload')
+    expect(resolveBrowserShortcut({ ...base, metaKey: true, key: 'c', code: 'KeyC' })).toBeNull()
+    expect(resolveBrowserShortcut({ ...base, ctrlKey: true, key: 'v', code: 'KeyV' })).toBeNull()
   })
 
   it('将缩放后的右栏画面坐标映射到 Chrome 的网页视口', () => {

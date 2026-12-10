@@ -1,16 +1,39 @@
-import type { BrowserSettings, BrowserStateView } from '@keiko/protocol/gateway'
+import type {
+  BrowserConnectionMode, BrowserProduct, BrowserSelectionView, BrowserSettings,
+  BrowserStateView, UpdateBrowserSelectionInput,
+} from '@keiko/protocol/gateway'
 import type { StoragePaths } from '../storage-path.js'
 import { BrowserAccessError } from './access.js'
-import { discoverManagedBrowser } from './environment.js'
+import { attachLocalBrowser, type LocalBrowserAttachEndpoint } from './attach.js'
+import { discoverManagedBrowser, resolveBrowserSelection } from './environment.js'
 import type { BrowserDiscovery } from './environment.js'
 import { BrowserPageSession } from './page-session.js'
-import { launchManagedChrome } from './process.js'
+import { readBrowserPreferences, resolveBrowserPreferencesFile, writeBrowserPreferences, type BrowserPreferences } from './preferences.js'
+import { launchManagedBrowser } from './process.js'
 import type { OwnedBrowserProcess } from './process.js'
 
 const MAX_STATUS_SUBSCRIBERS = 32
-const defaultHost = { discover: discoverManagedBrowser, launch: launchManagedChrome }
+const BROWSER_ID = /^[a-z0-9_-]{1,64}$/
+
+export interface ManagedBrowserHost {
+  readonly discover: (executablePath?: string) => Promise<BrowserDiscovery>
+  readonly launch: (paths: StoragePaths, executable: string, product?: BrowserProduct) => OwnedBrowserProcess | Promise<OwnedBrowserProcess>
+  readonly attach: (endpoint: LocalBrowserAttachEndpoint) => OwnedBrowserProcess | Promise<OwnedBrowserProcess>
+}
+
+/** 不同宿主机平台的默认接入方式：Linux 默认使用独立托管持久 Profile，桌面端默认零复制直连日常浏览器。 */
+export function defaultBrowserConnectionMode(platform: string = process.platform): BrowserConnectionMode {
+  return platform === 'linux' ? 'managed' : 'attach'
+}
+
+const defaultHost: ManagedBrowserHost = {
+  discover: discoverManagedBrowser,
+  launch: launchManagedBrowser,
+  attach: attachLocalBrowser,
+}
 
 interface BrowserSessionOwner {
+  readonly mode: BrowserConnectionMode
   readonly process: OwnedBrowserProcess
   readonly session: BrowserPageSession
   failed: boolean
@@ -22,10 +45,18 @@ interface StatusSubscriber {
   readonly close: () => void
 }
 
-/** 一个 Gateway 实例只拥有一个浏览器代际；探测、启动和关闭不依赖 HTTP，也不占用任务或会话。 */
+export interface StartBrowserOptions {
+  /** 直连模式下初始自动附加时优先避开的来源（例如发起请求的 Keiko 工作台 Origin）。 */
+  readonly avoidOrigins?: readonly string[]
+}
+
+/** 一个 Gateway 实例只拥有一个浏览器会话代际；支持多浏览器选择、零复制直连或独立托管。 */
 export class ManagedBrowser {
   private status: BrowserStateView['status']
   private environment: BrowserStateView['environment'] = null
+  private selection: BrowserSelectionView
+  private preferences: BrowserPreferences | null
+  private readonly preferencesFile: string
   private readonly subscribers = new Set<StatusSubscriber>()
   private readonly idleMs: number
   private idleTimer?: ReturnType<typeof setTimeout>
@@ -41,49 +72,101 @@ export class ManagedBrowser {
   constructor(
     private readonly paths: StoragePaths,
     private readonly settings: BrowserSettings = {},
-    private readonly host = defaultHost,
+    private readonly host: ManagedBrowserHost = defaultHost,
   ) {
     this.status = settings.enabled === false ? 'unavailable' : 'stopped'
     this.idleMs = (settings.idleShutdownMinutes ?? 30) * 60_000
+    this.preferencesFile = resolveBrowserPreferencesFile(paths.configPath)
+    this.preferences = readBrowserPreferences(this.preferencesFile)
+    const initialMode = this.defaultMode()
+    this.selection = {
+      browserId: this.preferences?.browserId ?? null,
+      mode: initialMode,
+    }
   }
 
-  /** 诊断快照不暴露宿主路径；进程未开放准入时不返回上一代页面数据。 */
+  /** 诊断快照不暴露宿主路径或调试端口；进程未开放准入时不返回上一代页面数据。 */
   get state(): BrowserStateView {
     const session = this.status === 'running' ? this.current?.session : undefined
     return {
-      status: this.status, environment: this.environment,
+      status: this.status,
+      environment: this.environment,
+      selection: this.selection,
+      activeMode: this.status === 'running' ? this.current?.mode ?? null : null,
       owner: session?.access.owner ?? { kind: 'idle', epoch: this.epochs.leaseEpoch },
-      page: session?.page ?? { epoch: 0, activeTabId: null, tabs: [], viewport: null, dialog: null },
+      page: session?.page ?? {
+        epoch: 0, activeTabId: null, tabs: [], viewport: null, dialog: null,
+        loading: false, canGoBack: false, canGoForward: false,
+      },
       viewerCount: session?.access.viewerCount ?? 0,
     }
   }
 
-  /** 重新检测不启动 Chrome；未通过的宿主仍可继续使用 Gateway 其他业务。 */
+  /** 重新检测不启动或连接浏览器；未通过的宿主仍可继续使用 Gateway 其他业务。 */
   async detect(): Promise<BrowserStateView> {
     if (this.draining) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
     if (this.settings.enabled === false || this.current || this.stopping) return this.state
     const found = await this.probe()
     if (!this.draining && !this.starting && !this.stopping && !this.current) {
-      this.status = found.executable ? 'stopped' : 'unavailable'
+      const resolved = this.applyDiscovery(found)
+      this.status = resolved.target ? 'stopped' : 'unavailable'
       this.publish()
     }
     return this.state
   }
 
-  /** 并发打开合并到同一次启动；必须先完成上一进程的回收。 */
-  async start(): Promise<BrowserStateView> {
+  /** 在线切换默认浏览器或接入模式并持久化，仅在未运行态允许修改。 */
+  async select(input: UpdateBrowserSelectionInput): Promise<BrowserStateView> {
+    if (this.draining || this.settings.enabled === false) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+    if (this.starting || this.stopping || this.current) throw new BrowserAccessError('BROWSER_BUSY')
+    if (input.browserId === undefined && input.mode === undefined) throw new BrowserAccessError('INVALID_ARGUMENTS')
+    if (input.browserId !== undefined && (typeof input.browserId !== 'string' || !BROWSER_ID.test(input.browserId))) {
+      throw new BrowserAccessError('INVALID_ARGUMENTS')
+    }
+    if (input.mode !== undefined && input.mode !== 'attach' && input.mode !== 'managed') {
+      throw new BrowserAccessError('INVALID_ARGUMENTS')
+    }
+
+    const found = await this.probe()
+    if (this.draining) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+    if (this.starting || this.stopping || this.current) throw new BrowserAccessError('BROWSER_BUSY')
+
+    if (input.browserId !== undefined && !found.candidates.some(item => item.view.id === input.browserId)) {
+      throw new BrowserAccessError('INVALID_ARGUMENTS')
+    }
+    const targetBrowserId = input.browserId ?? this.selection.browserId ?? found.candidates[0]?.view.id ?? undefined
+    const targetMode = input.mode ?? this.selection.mode
+    if (targetBrowserId === 'custom' && targetMode === 'attach') {
+      throw new BrowserAccessError('INVALID_ARGUMENTS')
+    }
+
+    const nextPreferences: BrowserPreferences = {
+      version: 1,
+      ...(targetBrowserId ? { browserId: targetBrowserId } : {}),
+      mode: targetMode,
+    }
+    writeBrowserPreferences(this.preferencesFile, nextPreferences)
+    this.preferences = nextPreferences
+    const resolved = this.applyDiscovery(found)
+    this.status = resolved.target ? 'stopped' : 'unavailable'
+    this.publish()
+    return this.state
+  }
+
+  /** 并发打开合并到同一次启动或直连；必须先完成上一会话的回收。 */
+  async start(options?: StartBrowserOptions): Promise<BrowserStateView> {
     if (this.draining || this.settings.enabled === false) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
     if (this.stopping) throw new BrowserAccessError('BROWSER_BUSY')
     if (this.starting) return this.starting
     if (this.status === 'running') return this.state
     if (this.current) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
     this.status = 'starting'
-    this.starting = Promise.resolve().then(() => this.open()).finally(() => { this.starting = undefined })
+    this.starting = Promise.resolve().then(() => this.open(options)).finally(() => { this.starting = undefined })
     this.publish()
     return this.starting
   }
 
-  /** 停止当前代际；未知退出状态保留进程所有权，并允许再次调用重试回收。 */
+  /** 停止或断开当前代际；托管模式未知退出状态保留进程所有权并允许重试回收，直连模式仅断开连接。 */
   async stop(): Promise<BrowserStateView> {
     return this.stopInstance(false)
   }
@@ -120,27 +203,58 @@ export class ManagedBrowser {
     void this.current?.session.close().catch(() => undefined)
   }
 
+  private defaultMode(platform?: string): BrowserConnectionMode {
+    if (this.settings.executablePath !== undefined) return 'managed'
+    return this.preferences?.mode ?? this.settings.mode ?? defaultBrowserConnectionMode(platform ?? this.environment?.platform ?? process.platform)
+  }
+
+  private preferredSelection(platform?: string) {
+    return {
+      browserId: this.preferences?.browserId,
+      product: this.settings.product,
+      mode: this.defaultMode(platform),
+    }
+  }
+
+  private applyDiscovery(found: BrowserDiscovery) {
+    const resolved = resolveBrowserSelection(found, this.preferredSelection(found.environment.platform))
+    this.environment = resolved.environment
+    this.selection = resolved.selection
+    return resolved
+  }
+
   private probe(): Promise<BrowserDiscovery> {
     return this.discovery ??= this.host.discover(this.settings.executablePath).then((found) => {
-      this.environment = found.environment
+      this.applyDiscovery(found)
       return found
     }).finally(() => { this.discovery = undefined })
   }
 
-  private async open(): Promise<BrowserStateView> {
+  private async open(options?: StartBrowserOptions): Promise<BrowserStateView> {
     try {
-      const { executable } = await this.probe()
-      if (!executable || this.draining || this.stopping) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-      const process = this.host.launch(this.paths, executable)
+      const found = await this.probe()
+      const resolved = this.applyDiscovery(found)
+      const target = resolved.target
+      if (!target || this.draining || this.stopping) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+      const process = target.mode === 'attach'
+        ? await this.host.attach(target.endpoint)
+        : await this.host.launch(this.paths, target.executable, target.product)
       const failed = () => {
         if (this.current !== owner) return
         owner.failed = true
         if (this.status === 'running') void this.stopInstance(true).catch(() => undefined)
       }
-      const session = new BrowserPageSession(process.cdp, () => this.publish(), failed, this.epochs)
-      const owner: BrowserSessionOwner = { process, session, failed: false }
+      const session = new BrowserPageSession(
+        process.cdp,
+        () => this.publish(),
+        failed,
+        this.epochs,
+        target.mode === 'attach' ? { avoidOrigins: options?.avoidOrigins } : undefined,
+      )
+      const owner: BrowserSessionOwner = { mode: target.mode, process, session, failed: false }
       this.current = owner
       process.cdp.signal.addEventListener('abort', failed, { once: true })
+      if (this.draining || this.stopping || owner.failed) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
       await process.verify()
       if (this.draining || this.stopping || owner.failed) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
       await session.start()
@@ -186,7 +300,7 @@ export class ManagedBrowser {
   private async releaseCurrent(): Promise<void> {
     const owner = this.current
     if (!owner) return
-    // CDP 断开后在途输入可能失败，仍须尝试回收，不把管道关闭当成进程退出证明。
+    // CDP 断开后在途输入可能失败，仍须尝试回收/关闭连接，不把管道关闭当成进程退出证明。
     await owner.session.close().catch(() => undefined)
     this.epochs = { pageEpoch: owner.session.page.epoch, leaseEpoch: owner.session.access.owner.epoch }
     await owner.process.close()

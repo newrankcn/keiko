@@ -342,7 +342,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     const app = await buildServer({ ...env.serverDeps, managedBrowser: fixture.browser, gatewayAccess: {
       basePath: prefix, controlUi: { allowedOrigins: [origin, otherOrigin] },
     } })
-    cleanups.push(async () => { await app.close(); await fixture.browser.stop() })
+    cleanups.push(async () => { await app.close(); await fixture.browser.stop(); fixture.dispose() })
     const address = await app.listen({ host: '127.0.0.1', port: 0 })
     const controller = new AbortController()
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)])
@@ -350,7 +350,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     const http = (name: string) => `${address}${prefix}/v1/browser/${name}`
     const ws = http('stream').replace(/^http:/, 'ws:')
     const request = (
-      name: string, method: 'GET' | 'POST', token: string, payload?: object, requestOrigin?: string,
+      name: string, method: 'GET' | 'POST' | 'PUT', token: string, payload?: object, requestOrigin?: string,
     ) => app.inject({
       method, url: `${prefix}/v1/browser/${name}`, payload,
       headers: { authorization: `Bearer ${token}`, 'x-keiko-client': 'web', ...(requestOrigin === undefined ? {} : { origin: requestOrigin }) },
@@ -380,6 +380,8 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect((await request('status', 'GET', writeOnly.login.token)).statusCode).toBe(403)
     expect((await request('open', 'POST', observer.login.token)).statusCode).toBe(403)
     expect((await request('detect', 'POST', observer.login.token)).json().data.status).toBe('stopped')
+    expect((await request('selection', 'PUT', observer.login.token, { mode: 'managed' })).statusCode).toBe(403)
+    expect((await request('selection', 'PUT', operator.login.token, { browserId: 'chrome', mode: 'managed' })).statusCode).toBe(200)
     expect(fixture.launch).not.toHaveBeenCalled()
     expect((await request('tickets', 'POST', observer.login.token, view)).statusCode).toBe(403)
     expect((await request('open', 'POST', operator.login.token)).json().data.status).toBe('running')
@@ -400,7 +402,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     const second = await buildServer({ ...env.serverDeps, requireAuth: true, managedBrowser: secondFixture.browser,
       gatewayAccess: { controlUi: { allowedOrigins: [origin] } },
     })
-    cleanups.push(async () => { await second.close(); await secondFixture.browser.stop() })
+    cleanups.push(async () => { await second.close(); await secondFixture.browser.stop(); secondFixture.dispose() })
     const secondAddress = await second.listen({ host: '127.0.0.1', port: 0 })
     const rootHttp = (name: string) => `${secondAddress}/v1/browser/${name}`
     const rootOpen = await second.inject({ method: 'POST', url: '/v1/browser/open', headers: { authorization: `Bearer ${admin.token}` } })

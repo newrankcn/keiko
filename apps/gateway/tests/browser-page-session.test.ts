@@ -198,4 +198,166 @@ describe('BrowserPageSession', () => {
       pipe.close()
     }
   })
+
+  it('tracks loading state, navigation history, reload and stop-loading including SPA transitions', async () => {
+    const { session, pipe, emit, commands, reply, connect, intercept } = browser()
+    let history = {
+      currentIndex: 1,
+      entries: [
+        { id: 10, url: 'https://example.com/start' },
+        { id: 11, url: 'https://example.com/' },
+        { id: 12, url: 'https://example.com/next' },
+      ],
+    }
+    intercept(command => {
+      if (command.method === 'Page.getFrameTree') {
+        reply(command, { frameTree: { frame: { id: 'main-frame' } } })
+        return true
+      }
+      if (command.method === 'Page.getNavigationHistory') {
+        reply(command, history)
+        return true
+      }
+      if (command.method === 'Page.navigateToHistoryEntry') {
+        const entryId = command.params?.entryId
+        const nextIndex = history.entries.findIndex(item => item.id === entryId)
+        if (nextIndex >= 0) history = { ...history, currentIndex: nextIndex }
+        reply(command)
+        return true
+      }
+      return false
+    })
+    try {
+      await session.start()
+      expect(session.page).toMatchObject({ loading: false, canGoBack: true, canGoForward: true })
+      const { control } = await connect('nav-client')
+
+      emit('Page.frameStartedLoading', { frameId: 'sub-frame' }, 'session-first')
+      expect(session.page.loading).toBe(false)
+      emit('Page.frameStartedLoading', { frameId: 'main-frame' }, 'session-first')
+      expect(session.page.loading).toBe(true)
+      await control({ kind: 'stop-loading' })
+      expect(commands).toContainEqual(expect.objectContaining({ method: 'Page.stopLoading', sessionId: 'session-first' }))
+      expect(session.page.loading).toBe(false)
+
+      await control({ kind: 'reload' })
+      expect(commands).toContainEqual(expect.objectContaining({ method: 'Page.reload', sessionId: 'session-first' }))
+      expect(session.page.loading).toBe(true)
+      emit('Page.frameStoppedLoading', { frameId: 'main-frame' }, 'session-first')
+      expect(session.page.loading).toBe(false)
+
+      await control({ kind: 'go-back' })
+      expect(commands).toContainEqual(expect.objectContaining({ method: 'Page.navigateToHistoryEntry', params: { entryId: 10 }, sessionId: 'session-first' }))
+      await vi.waitFor(() => expect(session.page).toMatchObject({ canGoBack: false, canGoForward: true }))
+
+      await control({ kind: 'go-forward' })
+      expect(commands).toContainEqual(expect.objectContaining({ method: 'Page.navigateToHistoryEntry', params: { entryId: 11 }, sessionId: 'session-first' }))
+      await vi.waitFor(() => expect(session.page).toMatchObject({ canGoBack: true, canGoForward: true }))
+
+      emit('Page.navigatedWithinDocument', { frameId: 'main-frame', url: 'https://example.com/spa' }, 'session-first')
+      expect(session.page.tabs.find(tab => tab.id === 'first')?.url).toBe('https://example.com/spa')
+    } finally {
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it('closes inactive, active and last remaining tabs safely without losing an active page', async () => {
+    const { session, pipe, commands, reply, connect, intercept } = browser()
+    let created = 0
+    intercept(command => {
+      if (command.method === 'Target.createTarget') {
+        reply(command, { targetId: `blank-${++created}` })
+        return true
+      }
+      if (command.method === 'Target.closeTarget') {
+        reply(command, { success: true })
+        return true
+      }
+      return false
+    })
+    try {
+      await session.start()
+      const { control } = await connect('tabs-client')
+
+      // 关闭非活跃标签时保持当前页不变。
+      await control({ kind: 'close-tab', tabId: 'second' })
+      expect(session.page.activeTabId).toBe('first')
+      expect(session.page.tabs.map(tab => tab.id)).toEqual(['first'])
+
+      // 关闭唯一剩余标签时先补空白页，再关闭旧标签。
+      await control({ kind: 'close-tab', tabId: 'first' })
+      expect(session.page.activeTabId).toBe('blank-1')
+      expect(session.page.tabs).toEqual([{ id: 'blank-1', title: '', url: 'about:blank' }])
+      expect(commands).toContainEqual(expect.objectContaining({ method: 'Target.closeTarget', params: { targetId: 'first' } }))
+
+      // 关闭当前活跃标签时自动切至相邻标签。
+      await control({ kind: 'new-tab' })
+      expect(session.page.activeTabId).toBe('blank-2')
+      await control({ kind: 'close-tab', tabId: 'blank-2' })
+      expect(session.page.activeTabId).toBe('blank-1')
+      expect(session.page.tabs.map(tab => tab.id)).toEqual(['blank-1'])
+    } finally {
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it('auto-follows a new popup tab opened from the active tab once its URL becomes valid', async () => {
+    const { session, pipe, emit } = browser()
+    try {
+      await session.start()
+      expect(session.page.activeTabId).toBe('first')
+      emit('Target.targetCreated', { targetInfo: { type: 'page', targetId: 'popup', openerId: 'first', url: '', title: '' } })
+      expect(session.page.activeTabId).toBe('first')
+      emit('Target.targetInfoChanged', { targetInfo: { type: 'page', targetId: 'popup', url: 'https://example.com/popup', title: '新窗口' } })
+      await vi.waitFor(() => expect(session.page.activeTabId).toBe('popup'))
+    } finally {
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it('avoids self-mirroring workbench tabs on initial attach and detaches cleanly on close', async () => {
+    const outgoing = new PassThrough()
+    const incoming = new PassThrough()
+    const commands: Command[] = []
+    const write = (value: object) => incoming.write(Buffer.from(JSON.stringify(value) + '\0'))
+    outgoing.on('data', (chunk: Buffer) => {
+      const command = JSON.parse(chunk.subarray(0, -1).toString('utf8')) as Command
+      commands.push(command)
+      queueMicrotask(() => {
+        if (command.method === 'Target.getTargets') {
+          write({
+            id: command.id,
+            result: {
+              targetInfos: [
+                { type: 'page', targetId: 'keiko-tab', url: 'http://localhost:16270/sessions/1', title: 'Keiko' },
+                { type: 'page', targetId: 'work-tab', url: 'https://docs.example.com/', title: '文档' },
+              ],
+            },
+          })
+        } else if (command.method === 'Target.attachToTarget') {
+          write({ id: command.id, result: { sessionId: `session-${command.params!.targetId}` } })
+        } else {
+          write({ id: command.id, sessionId: command.sessionId, result: {} })
+        }
+      })
+    })
+    const pipe = new BrowserCdpPipe(outgoing, incoming)
+    const session = new BrowserPageSession(pipe, () => undefined, vi.fn(), undefined, {
+      avoidOrigins: ['http://localhost:16270'],
+    })
+    try {
+      await session.start()
+      expect(session.page.activeTabId).toBe('work-tab')
+      await session.close()
+      expect(commands).toContainEqual(expect.objectContaining({
+        method: 'Target.detachFromTarget',
+        params: { sessionId: 'session-work-tab' },
+      }))
+    } finally {
+      pipe.close()
+    }
+  })
 })

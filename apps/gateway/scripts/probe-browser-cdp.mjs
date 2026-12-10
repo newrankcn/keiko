@@ -16,6 +16,7 @@ const fixture = `<!doctype html><meta charset="utf-8"><title>Keiko CDP probe</ti
 <style>body{min-height:200vh}input{caret-color:transparent}</style>
 <h1>Keiko 浏览器探针</h1><button id="change">改变画面</button><p><input id="text"></p>
 <button id="prompt">打开网页对话框</button>
+<a id="popup" href="/popup" target="_blank" rel="opener">打开新标签</a>
 <script>
   document.querySelector('#change').onclick = () => {
     document.body.dataset.clicked = 'yes'; document.body.style.background = '#9adfa4';
@@ -90,7 +91,9 @@ async function withChrome(executable, root, verify, onCleanup) {
     `--user-data-dir=${path.join(root, 'profile')}`, '--remote-debugging-pipe',
     '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
     '--disable-component-update', '--disable-sync', '--disable-breakpad', '--disable-background-mode',
-    '--window-size=1280,800', 'about:blank',
+    '--window-size=1280,800',
+    ...(platform === 'linux' ? ['--window-position=0,0', '--ozone-platform=x11', '--disable-dev-shm-usage', '--password-store=basic'] : []),
+    'about:blank',
   ], { cwd: root, shell: false, windowsHide: false, detached: platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] })
   onCleanup(false)
   let exited = false
@@ -99,7 +102,7 @@ async function withChrome(executable, root, verify, onCleanup) {
   const cdp = new BrowserCdpPipe(child.stdio[3], child.stdio[4])
   try {
     const { product } = await cdp.send('Browser.getVersion')
-    assert.match(product, /^(Chrome|Chromium)\/\d+(?:\.\d+){3}$/)
+    assert.match(product, /^(Chrome|Edg|Chromium)\/\d+(?:\.\d+){3}$/)
     return { browser: product, ...await verify(cdp) }
   } finally {
     await closeChrome(child, cdp, () => exited, onCleanup)
@@ -269,11 +272,46 @@ async function verifyGatewaySession(cdp, url) {
     assert.equal(await evaluate(cdp, inspector, 'document.body.dataset.prompt'), 'null')
     await assert.rejects(send({ kind: 'text', text: '过期控制者' }), { code: 'BROWSER_TAKEOVER_REQUIRED' })
     await next({ kind: 'new-tab' })
-    assert.notEqual(session.page.activeTabId, first)
+    const secondTab = session.page.activeTabId
+    assert(secondTab && secondTab !== first)
     await waitFor(frame, '新标签未出帧', abort.signal)
     await next({ kind: 'activate-tab', tabId: first })
     assert.equal(session.page.activeTabId, first)
     await waitFor(frame, '切回原标签后未出帧', abort.signal)
+
+    // 验证导航历史后退、前进、刷新与关闭标签（含关闭最后标签自动补空白页）。
+    const secondUrl = `${url}/page-2`
+    await next({ kind: 'navigate', url: secondUrl })
+    await waitFor(() => session.page.tabs.find(tab => tab.id === first)?.url === secondUrl && session.page.canGoBack, '二次导航后未更新可后退状态', abort.signal)
+    await waitFor(frame, '二次导航后未出帧', abort.signal)
+    await next({ kind: 'go-back' })
+    await waitFor(() => session.page.tabs.find(tab => tab.id === first)?.url === `${url}/` && session.page.canGoForward, '后退后未恢复原页与可前进状态', abort.signal)
+    await waitFor(frame, '后退后未出帧', abort.signal)
+    await next({ kind: 'go-forward' })
+    await waitFor(() => session.page.tabs.find(tab => tab.id === first)?.url === secondUrl, '前进后未到达目标页', abort.signal)
+    await waitFor(frame, '前进后未出帧', abort.signal)
+    await next({ kind: 'reload' })
+    await waitFor(() => evaluate(cdp, inspector, 'Boolean(document.querySelector("#popup"))'), '刷新后页面未就绪', abort.signal)
+    await waitFor(frame, '刷新后未出帧', abort.signal)
+
+    // 验证 target="_blank" 打开新标签时自动跟随。
+    await clickPage(cdp, inspector, '#popup', next)
+    await waitFor(() => session.page.activeTabId !== first && session.page.activeTabId !== secondTab &&
+      session.page.tabs.find(tab => tab.id === session.page.activeTabId)?.url === `${url}/popup`, '新窗口链接未自动跟随', abort.signal)
+    const popupTab = session.page.activeTabId
+    await waitFor(frame, '新窗口标签未出帧', abort.signal)
+
+    // 关闭多余标签，并验证关闭最后一个标签后自动创建并切换空白页。
+    await next({ kind: 'close-tab', tabId: popupTab })
+    await waitFor(frame, '关闭弹窗标签后相邻标签未出帧', abort.signal)
+    await next({ kind: 'close-tab', tabId: secondTab })
+    await waitFor(frame, '关闭第二标签后原标签未出帧', abort.signal)
+    assert.deepEqual(session.page.tabs.map(tab => tab.id), [first])
+    await next({ kind: 'close-tab', tabId: first })
+    assert.equal(session.page.tabs.length, 1)
+    assert.notEqual(session.page.activeTabId, first)
+    assert.equal(session.page.tabs[0].url, 'about:blank')
+    await waitFor(frame, '关闭最后一个标签后新空白页未出帧', abort.signal)
   } finally {
     await session.close()
   }
