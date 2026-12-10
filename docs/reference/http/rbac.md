@@ -36,7 +36,7 @@
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /v1/permissions` | 返回 2 大分组与 17 项原子权限点定义目录（需 `role:manage`） |
+| `GET /v1/permissions` | 返回 2 大分组与 19 项原子权限点定义目录（需 `role:manage`） |
 | `GET /v1/roles` | 列出全部角色及绑定人数，`admin` 置顶（需 `role:manage` 或 `user:manage`） |
 | `GET /v1/roles/:roleId` | 查询单个角色详情并设置 `ETag`（需 `role:manage`） |
 | `POST /v1/roles` | 创建自定义角色（`{ id?, name, description?, permissions }`，需 `role:manage`） |
@@ -50,9 +50,11 @@
 | `POST /v1/users/:userId/revoke-sessions` | 递增 `token_version` 强制下线该用户全部设备（需 `user:manage`） |
 | `DELETE /v1/users/:userId` | 删除用户，保护最后一位活跃 `admin`（需 `user:manage`） |
 
-## 3. 原子权限点目录（17 项）
+## 3. 原子权限点目录（19 项）
 
-所有已认证用户默认具备工作台基础只读浏览能力（查看会话、对话、项目、工作树、Git 差异、智能体、技能与脱敏模型列表）；以下 17 项权限控制写操作、文件管理器访问与后台管理边界：
+所有已认证用户默认具备工作台基础只读浏览能力（查看会话、对话、项目、工作树、Git 差异、智能体、技能与脱敏模型列表）；以下权限控制写操作、敏感读取与后台管理边界：
 
-- **工作台操作（7 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`project:write`、`file_manager:read`（高危）、`file_manager:write`（高危，包含上传与按版本覆盖文件）、`git:write`
+- **工作台操作（9 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`project:write`、`file_manager:read`（高危）、`file_manager:write`（高危，包含上传与按版本覆盖文件）、`git:write`、`browser:view`、`browser:operate`（高危）
 - **设置与系统管理（10 项）**：`agent:manage`、`provider:manage`（含查看明文 `apiKey`）、`mcp:manage`、`channel:manage`、`memory:manage`、`extension:manage`（高危）、`vault:manage`（高危）、`system:manage`（高危）、`user:manage`（高危）、`role:manage`（高危）
+
+托管浏览器启用后，观看状态、标签和画面须有 `browser:view`；启停、接管与操作须同时有 `browser:view` 和 `browser:operate`。观看者可能看到共享 Profile 中已登录的页面。两项权限均不加入普通角色默认权限，不回填存量角色，也不开放给扩展。

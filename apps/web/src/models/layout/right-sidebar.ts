@@ -5,7 +5,7 @@ import { parseSessionPlanLink } from '../workspace/plan-link.js'
 export const NEW_TAB_ID = 'new-tab'
 
 /** 可从「选择功能页面」手动添加的内置单实例功能页标识。 */
-export type BuiltinSidebarPageId = 'file-manager' | 'git' | 'trace' | 'context'
+export type BuiltinSidebarPageId = 'file-manager' | 'git' | 'trace' | 'context' | 'browser'
 
 /** 新建标签页，用于呈现「选择功能页面」列表。 */
 export interface RightSidebarNewTab {
@@ -264,7 +264,7 @@ export function selectPageFromNewTab(
   return { open: true, tabs, activeTabId: target.id }
 }
 
-/** 顶栏内置快捷入口（文件管理器 / Git / 执行链路）的切换动作：当前已展开且正激活该页时收起侧栏，否则打开或聚焦。 */
+/** 顶栏内置快捷入口（文件管理器 / Git / 浏览器 / 执行链路）的切换动作：当前已展开且正激活该页时收起侧栏，否则打开或聚焦。 */
 export function toggleBuiltinShortcutTab(
   state: RightSidebarState,
   pageId: BuiltinSidebarPageId,

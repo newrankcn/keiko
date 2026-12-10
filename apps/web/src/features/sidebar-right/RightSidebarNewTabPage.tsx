@@ -1,4 +1,4 @@
-import { Activity, FolderGit2, FolderTree, Info, Puzzle, type LucideIcon } from 'lucide-react'
+import { Activity, FolderGit2, FolderTree, Globe, Info, Puzzle, type LucideIcon } from 'lucide-react'
 import {
   getBuiltinTabId,
   getExtensionTabId,
@@ -40,6 +40,7 @@ const BUILTIN_PAGE_OPTIONS: readonly BuiltinPageOption[] = [
     description: '审查智能体配置、工作目录、权限策略与运行标识',
     icon: Info,
   },
+  { pageId: 'browser', title: '浏览器', description: '观看或接管 Gateway 上的共享网页', icon: Globe },
 ]
 
 export interface RightSidebarNewTabPageProps {
@@ -47,6 +48,7 @@ export interface RightSidebarNewTabPageProps {
   fileManagerAvailable: boolean
   fileManagerUnavailableReason?: 'no-permission' | 'no-root'
   gitAvailable: boolean
+  browserAvailable?: boolean
   extensions: readonly RightSidebarExtensionDescriptor[]
   onSelectPage: (page: SelectableRightSidebarPage) => void
 }
@@ -57,6 +59,7 @@ export function RightSidebarNewTabPage({
   fileManagerAvailable,
   fileManagerUnavailableReason,
   gitAvailable,
+  browserAvailable,
   extensions,
   onSelectPage,
 }: RightSidebarNewTabPageProps) {
@@ -66,7 +69,7 @@ export function RightSidebarNewTabPage({
         <section aria-label="内置功能页面" className="space-y-3">
           <h2 className="text-[14px] font-semibold text-foreground">选择功能页面</h2>
           <div className="flex flex-col gap-2.5">
-            {BUILTIN_PAGE_OPTIONS.map((option) => {
+            {BUILTIN_PAGE_OPTIONS.filter(option => option.pageId !== 'browser' || browserAvailable).map((option) => {
               const Icon = option.icon
               const tabId = getBuiltinTabId(option.pageId)
               const alreadyOpen = openTabIds.has(tabId)

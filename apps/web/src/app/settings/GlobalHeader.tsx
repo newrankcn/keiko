@@ -1,9 +1,9 @@
 import React, { useState } from 'react'
 import { RefreshCw, PanelLeft, PanelRight, Plus, Settings, Plug, LogOut, KeyRound, ShieldAlert } from 'lucide-react'
-import type { PermissionCode } from '@keiko/protocol/gateway'
 import { useAuth } from '../../features/auth/usePermission.js'
 import { ChangePasswordDialog } from '../../features/auth/ChangePasswordDialog.js'
 import { UserAvatar, getPrincipalDisplayMeta } from '../../features/auth/UserAvatar.js'
+import { canAccessSettings } from '../../models/gateway/settings-access.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Button } from '../../ui/button.js'
 import {
@@ -14,19 +14,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '../../ui/dropdown-menu.js'
-
-const SETTINGS_ACCESS_PERMISSIONS: readonly PermissionCode[] = [
-  'agent:manage',
-  'provider:manage',
-  'mcp:manage',
-  'channel:manage',
-  'memory:manage',
-  'extension:manage',
-  'vault:manage',
-  'system:manage',
-  'user:manage',
-  'role:manage',
-]
 
 interface GlobalHeaderProps {
   isGatewayHealthy: boolean
@@ -69,9 +56,9 @@ export function GlobalHeader({
   isModelProviderView = false,
   isMcpView = false,
 }: GlobalHeaderProps) {
-  const { authMode, principal, hasAnyPermission } = useAuth()
+  const { authMode, principal, hasPermission } = useAuth()
   const [changePasswordOpen, setChangePasswordOpen] = useState(false)
-  const canOpenSettings = isSettingsView || hasAnyPermission(SETTINGS_ACCESS_PERMISSIONS)
+  const canOpenSettings = isSettingsView || canAccessSettings(hasPermission)
   const displayMeta = principal ? getPrincipalDisplayMeta(principal, authMode?.initialized) : null
 
   return (

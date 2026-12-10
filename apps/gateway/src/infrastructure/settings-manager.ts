@@ -24,6 +24,7 @@ import {
 import { expandTilde } from './storage-path.js'
 import { canonicalJsonValue, isExtensionId, validateExtensionSetting, validateExtensionToolSelection, type ExtensionSetting } from '@keiko/protocol/extension/host'
 import type {
+  BrowserSettings,
   ChannelBindingSetting,
   ChannelSettings,
   GatewayAccessSettings,
@@ -89,6 +90,8 @@ export interface KeikoSettings {
   version: 1
   /** Gateway 监听端口、绑定地址和 Web 来源；手工修改后重启生效。 */
   gateway?: GatewayAccessSettings
+  /** 实例级托管浏览器；手工修改后重启生效。 */
+  browser?: BrowserSettings
   /** 全局扩展期望状态；安装事实由全局 SQLite 管理，正式扩展通过显式生命周期操作在线应用。 */
   extensions?: Record<string, ExtensionSetting>
   /** Agent 时间上下文和 Gateway 生成内容使用的时区；省略时跟随系统。 */
@@ -118,6 +121,7 @@ export const DEFAULT_SETTINGS: KeikoSettings = {
 }
 const KNOWN_SETTINGS_KEYS = new Set([
   'gateway',
+  'browser',
   'extensions',
   'version',
   'timeZone',
@@ -233,6 +237,34 @@ export function assertNoCredentials(obj: any, pathPrefix = ''): void {
   }
 }
 
+/** 仅校验宿主配置形状；可执行文件及图形会话的可用性不阻塞 Gateway 启动。 */
+function validateBrowserSettings(value: unknown): void {
+  if (value === undefined) return
+  const invalid = (message: string) => { throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, message) }
+  if (!isPlainObject(value)) return invalid('browser must be an object')
+  for (const key of Object.keys(value)) {
+    if (!['enabled', 'executablePath', 'product', 'mode', 'idleShutdownMinutes'].includes(key)) {
+      return invalid('Unknown field in browser settings')
+    }
+  }
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') return invalid('browser.enabled must be a boolean')
+  const executable = value.executablePath
+  if (executable !== undefined && (typeof executable !== 'string' || !path.isAbsolute(executable) ||
+      /[\u0000-\u001f\u007f]/.test(executable) || (process.platform === 'win32' && path.parse(executable).root.length === 1))) {
+    return invalid('browser.executablePath must be an absolute host path without control characters')
+  }
+  if (value.product !== undefined && !['chrome', 'edge', 'chromium'].includes(value.product as string)) {
+    return invalid('browser.product must be "chrome", "edge" or "chromium"')
+  }
+  if (value.mode !== undefined && value.mode !== 'attach' && value.mode !== 'managed') {
+    return invalid('browser.mode must be "attach" or "managed"')
+  }
+  const idle = value.idleShutdownMinutes
+  if (idle !== undefined && (typeof idle !== 'number' || !Number.isSafeInteger(idle) || idle < 0)) {
+    return invalid('browser.idleShutdownMinutes must be a non-negative safe integer')
+  }
+}
+
 /**
  * 严格校验设置对象的数据类型与未知字段（规格 8.1 节、8.2 节）
  * maxModelTurns 必须为非负安全整数，0 表示不限轮数；其他限额沿用非负数约束。
@@ -271,6 +303,8 @@ export function validateSettingsSchema(obj: any): void {
   } catch (error) {
     throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, (error as Error).message)
   }
+
+  validateBrowserSettings(obj.browser)
 
   // 3. 基础字段类型校验
   if (obj.timeZone !== undefined && obj.timeZone !== 'UTC' && obj.timeZone !== 'system') {

@@ -32,6 +32,25 @@ afterEach(() => {
   }
 })
 
+describe('SettingsManager browser settings', () => {
+  it('accepts omitted settings, automatic discovery and syntactically valid explicit overrides', () => {
+    for (const browser of [undefined, {}, { enabled: false, idleShutdownMinutes: 0 }, {
+      enabled: true, product: 'edge', mode: 'attach', idleShutdownMinutes: 30,
+    }, {
+      enabled: true, product: 'chrome', mode: 'managed', idleShutdownMinutes: 30,
+      executablePath: path.join(path.parse(process.cwd()).root, 'Not installed', 'Chrome'),
+    }]) expect(() => validateSettingsSchema({ version: 1, browser })).not.toThrow()
+  })
+
+  it.each([null, [], false, { enabled: 'false' }, { executablePath: './chrome' },
+    { executablePath: path.resolve('Chrome') + '\0' }, { product: 'safari' }, { mode: 'copy' },
+    { idleShutdownMinutes: -1 }, { idleShutdownMinutes: 0.5 },
+    { idleShutdownMinutes: Number.MAX_SAFE_INTEGER + 1 }, { headless: true },
+  ])('rejects invalid settings: %j', (browser) => {
+    expect(captureCode(() => validateSettingsSchema({ version: 1, browser }))).toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+  })
+})
+
 describe('SettingsManager gateway.auth credential validation', () => {
   it('allows valid gateway.auth settings in schema validation and disk persistence', () => {
     const settings = {

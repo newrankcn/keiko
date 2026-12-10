@@ -5,6 +5,7 @@ import {
   FileText,
   FolderGit2,
   FolderTree,
+  Globe,
   Info,
   PanelRightClose,
   Plus,
@@ -23,6 +24,7 @@ const BUILTIN_META: Record<BuiltinSidebarPageId, { title: string; tooltip: strin
   git: { title: 'Git', tooltip: 'Git 文件变更' },
   trace: { title: '执行链路', tooltip: '执行链路' },
   context: { title: '上下文', tooltip: '上下文审查' },
+  browser: { title: '浏览器', tooltip: 'Gateway 共享网页' },
 }
 
 export interface RightSidebarTabBarProps {
@@ -182,6 +184,7 @@ function TabIcon({ tab }: { tab: RightSidebarTab }) {
       if (tab.pageId === 'file-manager') return <FolderTree aria-hidden="true" className={className} />
       if (tab.pageId === 'git') return <FolderGit2 aria-hidden="true" className={className} />
       if (tab.pageId === 'trace') return <Activity aria-hidden="true" className={className} />
+      if (tab.pageId === 'browser') return <Globe aria-hidden="true" className={className} />
       return <Info aria-hidden="true" className={className} />
     case 'extension':
       return <Puzzle aria-hidden="true" className={className} />

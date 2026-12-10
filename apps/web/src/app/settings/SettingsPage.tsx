@@ -3,7 +3,7 @@ import { Navigate, useLocation, useNavigate, useParams } from 'react-router'
 import { ShieldAlert } from 'lucide-react'
 import { useStore } from 'zustand'
 import { GlobalHeader } from './GlobalHeader.js'
-import { SettingsShell, SETTINGS_NAV_ITEMS } from './SettingsShell.js'
+import { SettingsShell, SETTINGS_NAV_ITEMS, canAccessSettingsNavItem } from './SettingsShell.js'
 import { useAuth } from '../../features/auth/usePermission.js'
 import { Button } from '../../ui/button.js'
 import { EmptyState } from '../../ui/empty-state.js'
@@ -32,7 +32,7 @@ export function SettingsPage({ onAuthenticationRequired, onDisconnect }: {
   const [agentsError, setAgentsError] = useState('')
   const agentRevision = useRef(0)
   const mounted = useRef(false)
-  const allowedNavItems = SETTINGS_NAV_ITEMS.filter((item) => hasPermission(item.requiredPermission))
+  const allowedNavItems = SETTINGS_NAV_ITEMS.filter((item) => canAccessSettingsNavItem(item, hasPermission))
   const activeTab = allowedNavItems.find((item) => item.id === tab)?.id
   const hasValidTab = Boolean(activeTab)
   const previousPath: unknown = location.state?.returnTo
@@ -95,8 +95,8 @@ export function SettingsPage({ onAuthenticationRequired, onDisconnect }: {
             <div className="flex flex-col items-center gap-4">
               <EmptyState
                 icon={ShieldAlert}
-                title="暂无设置中心管理权限"
-                description="当前账号仅具备工作台访问权限，如需调整系统配置请联系管理员分配对应角色。"
+                title="暂无可访问的设置"
+                description="如需访问其他设置，请联系管理员确认当前实例提供的功能和账号权限。"
               />
               <Button variant="outline" onClick={close}>返回任务台</Button>
             </div>

@@ -155,6 +155,9 @@ import type { SessionInputSnapshot, SubmitSessionInput } from '@keiko/protocol/d
 import type { EditSessionInputRequest, SessionInputResponse, SteerSessionInputRequest } from '@keiko/protocol/gateway'
 import type { ExtensionClientCallRequest, ExtensionClientCallResponse, ExtensionClientCatalog, ExtensionInstallPreview, ExtensionInstallRequest, ExtensionListResponse, ExtensionRemoveRequest, ExtensionSettingsPatch, ExtensionSettingsPatchResponse, ExtensionHostOperation, ExtensionHostRestartRequest, ExtensionHostOperationResponse, ExtensionHostStatus } from '@keiko/protocol/extension/host'
 import { GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, SKILL_UPLOAD_LIMITS, getGatewayHttpErrorName, isGatewayResponse } from '@keiko/protocol/gateway'
+import type { BrowserReleaseInput, BrowserStateView, BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
+import { connectBrowserFrames, type BrowserFrameConnection, type BrowserFrameOptions } from './browser-stream.js'
+export type { BrowserFrame, BrowserFrameConnection, BrowserFrameOptions } from './browser-stream.js'
 
 /** Gateway HTTP 端点和客户端身份。 */
 export interface GatewayEndpoint {
@@ -301,6 +304,79 @@ export class KeikoGatewayClient {
     return this.request('/v1/gateway/browser-authorizations/redeem', {
       method: 'POST', body: JSON.stringify(input), auth: false, redirect: 'error', credentials: 'omit', cache: 'no-store',
     })
+  }
+
+  /** 读取共享页面和进程状态。首次探测由调用方按需触发。 */
+  getManagedBrowser(signal?: AbortSignal): Promise<BrowserStateView> {
+    return this.request('/v1/browser/status', { signal, cache: 'no-store' })
+  }
+
+  /** 重读 Gateway 宿主的浏览器环境，返回可启动性诊断。 */
+  detectManagedBrowser(signal?: AbortSignal): Promise<BrowserStateView> {
+    return this.request('/v1/browser/detect', { method: 'POST', signal })
+  }
+
+  /** 在线保存默认浏览器与接入模式选择，仅在未运行态生效。 */
+  updateManagedBrowserSelection(input: UpdateBrowserSelectionInput, signal?: AbortSignal): Promise<BrowserStateView> {
+    return this.request('/v1/browser/selection', { method: 'PUT', body: JSON.stringify(input), signal })
+  }
+
+  /** 启动本实例的共享浏览器，调用者须持有观看与操作权限。 */
+  openManagedBrowser(signal?: AbortSignal): Promise<BrowserStateView> {
+    return this.request('/v1/browser/open', { method: 'POST', signal })
+  }
+
+  /** 关闭本实例的共享浏览器及画面连接。 */
+  stopManagedBrowser(signal?: AbortSignal): Promise<BrowserStateView> {
+    return this.request('/v1/browser/stop', { method: 'POST', signal })
+  }
+
+  /** 为当前 Web 页面申请写租约，显式 force 才允许替换已有持有者。 */
+  takeOverManagedBrowser(input: BrowserTakeoverInput, signal?: AbortSignal): Promise<BrowserTakeoverResult> {
+    return this.request('/v1/browser/takeover', { method: 'POST', body: JSON.stringify(input), signal })
+  }
+
+  /** 仅释放当前页面绑定的指定租约代际。 */
+  releaseManagedBrowser(input: BrowserReleaseInput, signal?: AbortSignal): Promise<BrowserStateView> {
+    return this.request('/v1/browser/release', { method: 'POST', body: JSON.stringify(input), signal })
+  }
+
+  /** 用当前 Bearer 获取新票据并打开画面连接，已消费的票据不会重试或写入 URL。 */
+  async connectManagedBrowser(input: BrowserStreamTicketInput, options: BrowserFrameOptions, signal?: AbortSignal): Promise<BrowserFrameConnection> {
+    const page = (globalThis as { location?: { href: string } }).location
+    const endpoint = new URL(this.endpoint.baseUrl + '/v1/browser/stream', page?.href)
+    const ticket = await this.request<BrowserStreamTicket>('/v1/browser/tickets', {
+      method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
+    })
+    signal?.throwIfAborted()
+    if (ticket.mode !== input.mode) throw new GatewayConnectionError('Invalid browser stream mode', 'GATEWAY_PROTOCOL_MISMATCH')
+    return connectBrowserFrames(endpoint, ticket, options, signal)
+  }
+
+  /** 接收有界的浏览器状态全量快照；调用方控制重新订阅及退出。 */
+  async consumeManagedBrowser(onState: (state: BrowserStateView) => void, signal?: AbortSignal): Promise<void> {
+    const response = await this.rawRequest('/v1/browser/events', { signal, headers: { Accept: 'text/event-stream' }, cache: 'no-store' })
+    if (!response.body || !response.headers.get('Content-Type')?.startsWith('text/event-stream')) {
+      throw new GatewayConnectionError('Invalid managed browser status stream', 'SSE_EMPTY_BODY')
+    }
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    try {
+      for (;;) {
+        const chunk = await reader.read()
+        if (chunk.done) return
+        buffer += decoder.decode(chunk.value, { stream: true })
+        for (let end = buffer.indexOf('\n\n'); end >= 0; end = buffer.indexOf('\n\n')) {
+          if (end > 2 * 1024 * 1024) throw new GatewayConnectionError('Browser state exceeds limit', 'SSE_INVALID_JSON')
+          const event = buffer.slice(0, end)
+          buffer = buffer.slice(end + 2)
+          const prefix = 'event: state\ndata: '
+          if (event.startsWith(prefix)) onState(JSON.parse(event.slice(prefix.length)) as BrowserStateView)
+        }
+        if (buffer.length > 2 * 1024 * 1024) throw new GatewayConnectionError('Browser state exceeds limit', 'SSE_INVALID_JSON')
+      }
+    } finally { await reader.cancel().catch(() => undefined); reader.releaseLock() }
   }
 
   async status(signal?: AbortSignal): Promise<GatewayStatusResponse> {

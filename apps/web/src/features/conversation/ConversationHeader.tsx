@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { Project, Run, Session } from '@keiko/protocol/domain'
-import { FileText, ListTodo, PanelLeft, PanelRight, RefreshCw, Play, Pencil, Check, X, Activity, FolderGit2, FolderTree } from 'lucide-react'
+import { FileText, ListTodo, PanelLeft, PanelRight, RefreshCw, Play, Pencil, Check, X, Activity, FolderGit2, FolderTree, Globe } from 'lucide-react'
 import type { BuiltinSidebarPageId } from '../../models/layout/right-sidebar.js'
 import { getSessionDisplayTitle } from '../../models/workspace/sidebar.js'
 import { getSessionChannelLabel } from '../../models/workspace/session-source.js'
@@ -15,11 +15,13 @@ import { SessionActionsMenu } from './SessionActionsMenu.js'
 /** 会话标题、运行状态和详情导航由宿主固定装配。 */
 export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, activeRun, effectiveProject, onRename,
   handleResumeRun, isGatewayHealthy, prepareGatewayAndInitialize, isRunActive, contextWindow, handleRefreshGateway,
-  isRefreshing, onOpenTaskGroups, hasPendingTaskGroup, onOpenPlans, fileManagerAvailable, gitAvailable, rightSidebarOpen, activeBuiltinPage, onToggleBuiltinTab, onToggleDetails }: {
+  isRefreshing, onOpenTaskGroups, hasPendingTaskGroup, onOpenPlans, fileManagerAvailable, gitAvailable, browserAvailable,
+  rightSidebarOpen, activeBuiltinPage, onToggleBuiltinTab, onToggleDetails }: {
   isNarrow: boolean; onOpenSidebar: () => void; currentSession: Session | null; activeRun: Run | null; effectiveProject?: Project
   onRename: (id: string, title: string | null) => Promise<void>; handleResumeRun: () => void
   isGatewayHealthy: boolean; prepareGatewayAndInitialize: () => void; isRunActive: boolean; contextWindow?: number
   handleRefreshGateway: () => void; isRefreshing: boolean; onOpenTaskGroups: () => void; hasPendingTaskGroup: boolean; onOpenPlans: () => void; fileManagerAvailable: boolean; gitAvailable: boolean
+  browserAvailable: boolean
   rightSidebarOpen: boolean; activeBuiltinPage: BuiltinSidebarPageId | null
   onToggleBuiltinTab: (pageId: BuiltinSidebarPageId) => void; onToggleDetails: () => void
 }) {
@@ -214,6 +216,11 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ac
         aria-expanded={activeBuiltinPage === 'git'} onClick={() => onToggleBuiltinTab('git')}
         className={activeBuiltinPage === 'git' ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'}>
         <FolderGit2 className="h-4 w-4" />
+      </IconButton>}
+      {browserAvailable && <IconButton aria-label="浏览器" size="icon-sm"
+        aria-expanded={activeBuiltinPage === 'browser'} onClick={() => onToggleBuiltinTab('browser')}
+        className={activeBuiltinPage === 'browser' ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'}>
+        <Globe className="h-4 w-4" />
       </IconButton>}
       <IconButton aria-label="执行链路" tooltip="执行链路" size="icon-sm"
         aria-expanded={activeBuiltinPage === 'trace'} onClick={() => onToggleBuiltinTab('trace')}
