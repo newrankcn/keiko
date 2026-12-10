@@ -13,7 +13,7 @@ const KDF_LIMITS = Object.freeze({ maxMemory: 262144, maxPasses: 10, maxParallel
 /** 加密备份容器明文头部；仅承载解密所需的公开密码学参数。 */
 export interface BackupEncryptedHeader {
   format: 'keiko-backup'
-  formatVersion: 1
+  formatVersion: 1 | 2
   encrypted: true
   kdf: 'argon2id'
   kdfParams: {
@@ -31,7 +31,7 @@ export interface BackupEncryptedHeader {
 /** 未加密备份容器明文头部；头部之后直接跟随原始 tar.gz 字节流。 */
 export interface BackupPlainHeader {
   format: 'keiko-backup'
-  formatVersion: 1
+  formatVersion: 1 | 2
   encrypted: false
   createdAt: string
 }
@@ -65,18 +65,17 @@ export function normalizeOptionalBackupPassphrase(value: unknown): string | unde
 export async function createBackupContainerTransform(
   passphrase?: string,
   createdAt = new Date().toISOString(),
+  formatVersion: 1 | 2 = 1,
 ): Promise<Transform> {
-  if (!passphrase) {
-    return createBackupPlainTransform(createdAt)
-  }
-  return createBackupEncryptTransform(passphrase, createdAt)
+  if (!passphrase) return createBackupPlainTransform(createdAt, formatVersion)
+  return createBackupEncryptTransform(passphrase, createdAt, formatVersion)
 }
 
 /** 未加密容器转换流：在流首写入 `[HeaderLen(4B) | HeaderJSON(encrypted=false)]`，随后透传正文。 */
-function createBackupPlainTransform(createdAt: string): Transform {
+function createBackupPlainTransform(createdAt: string, formatVersion: 1 | 2): Transform {
   const header: BackupPlainHeader = {
     format: 'keiko-backup',
-    formatVersion: 1,
+    formatVersion,
     encrypted: false,
     createdAt,
   }
@@ -113,6 +112,7 @@ function createBackupPlainTransform(createdAt: string): Transform {
 export async function createBackupEncryptTransform(
   passphrase: string,
   createdAt = new Date().toISOString(),
+  formatVersion: 1 | 2 = 1,
 ): Promise<Transform> {
   const validPassphrase = validateBackupPassphrase(passphrase)
   const salt = crypto.randomBytes(SALT_BYTES)
@@ -121,7 +121,7 @@ export async function createBackupEncryptTransform(
 
   const header: BackupEncryptedHeader = {
     format: 'keiko-backup',
-    formatVersion: 1,
+    formatVersion,
     encrypted: true,
     kdf: 'argon2id',
     kdfParams: { ...KDF_DEFAULTS, salt: salt.toString('base64') },
@@ -329,7 +329,7 @@ function parseHeader(headerBytes: Buffer): BackupCryptoHeader {
   if (doc.format !== 'keiko-backup') {
     throw invalidArchive('文件不是有效的 Keiko 备份归档')
   }
-  if (doc.formatVersion !== BACKUP_LIMITS.formatVersion) {
+  if (doc.formatVersion !== 1 && doc.formatVersion !== 2) {
     throw backupError(
       GATEWAY_ERROR_CODES.BACKUP_VERSION_INCOMPATIBLE,
       `不支持的备份容器版本：${String(doc.formatVersion)}`,
@@ -342,7 +342,7 @@ function parseHeader(headerBytes: Buffer): BackupCryptoHeader {
   if (doc.encrypted === false) {
     return {
       format: 'keiko-backup',
-      formatVersion: 1,
+      formatVersion: doc.formatVersion,
       encrypted: false,
       createdAt: doc.createdAt,
     }
@@ -384,7 +384,7 @@ function parseHeader(headerBytes: Buffer): BackupCryptoHeader {
   }
   return {
     format: 'keiko-backup',
-    formatVersion: 1,
+    formatVersion: doc.formatVersion,
     encrypted: true,
     kdf: 'argon2id',
     kdfParams: {

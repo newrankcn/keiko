@@ -2,12 +2,15 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { BackupManifest, BackupRestoreResultRecord, PendingBackupRestoreSummary } from '@keiko/protocol/gateway'
-import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
 import { KeikoStorageError, STORAGE_ERROR_CODES } from '@keiko/protocol'
+import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
+import type { BackupManifest, BackupRestoreResultRecord, PendingBackupRestoreSummary } from '@keiko/protocol/gateway'
 import type { StorageInstanceLock } from '../instance-lock.js'
 import type { StoragePaths } from '../storage-path.js'
 import { GATEWAY_TOKEN_FILE_NAME } from '../gateway-credentials.js'
+import { parseBackupManifest, parseBackupScopes } from './backup-manifest.js'
+import { applyScopedBackup } from './backup-scoped-apply.js'
+import { readScopedBackup } from './backup-scoped.js'
 
 export const PENDING_RESTORE_FILE = 'pending-restore.json'
 export const LAST_RESTORE_RESULT_FILE = 'last-restore-result.json'
@@ -18,6 +21,8 @@ export const RESTORE_ROLLBACK_DIR = 'restore-rollback'
 export interface PendingBackupRestoreRecord extends PendingBackupRestoreSummary {
   version: 1
   stagedDirectory: string
+  /** 按项恢复必须与已通过预检的归档清单保持一致。 */
+  manifestSha256?: string
 }
 
 interface SwapMove {
@@ -40,6 +45,10 @@ export function readPendingBackupRestore(runtimePath: string): PendingBackupRest
       typeof parsed.preserveGatewayToken !== 'boolean'
     ) {
       return null
+    }
+    if (parsed.scopes !== undefined) {
+      parsed.scopes = parseBackupScopes(parsed.scopes)
+      if (typeof parsed.manifestSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(parsed.manifestSha256) || !parsed.preserveGatewayToken) return null
     }
     return parsed as PendingBackupRestoreRecord
   } catch {
@@ -79,10 +88,10 @@ export function writeRuntimeJsonAtomic(filePath: string, payload: unknown): void
 }
 
 /**
- * 启动期原子切换入口：必须在获取 StorageInstanceLock 之后、读取配置或打开任何数据库之前调用。
- * 切换前将现有资产移入 runtime/restore-rollback/<restoreId>/；任一步失败立即逆序回滚并保留原服务可用。
+ * 启动期恢复入口：持有 StorageInstanceLock 后、装配业务存储与配置前调用。
+ * 按项恢复在同一把锁下使用目标全局库登记扩展；全量恢复切换数据库与目录。
  */
-export function applyPendingBackupRestore(paths: StoragePaths, lock: StorageInstanceLock): BackupRestoreResultRecord | null {
+export function applyPendingBackupRestore(paths: StoragePaths, lock: StorageInstanceLock, userHome = os.homedir()): BackupRestoreResultRecord | null {
   if (!lock.acquired) {
     throw new KeikoStorageError(STORAGE_ERROR_CODES.STORAGE_LOCKED, '启动期恢复必须在持有存储实例锁后执行。')
   }
@@ -92,8 +101,17 @@ export function applyPendingBackupRestore(paths: StoragePaths, lock: StorageInst
 
   const expectedStaged = path.join(paths.runtimePath, BACKUP_RESTORE_DIR, pending.restoreId, 'staged')
   const rollbackRoot = path.join(paths.runtimePath, RESTORE_ROLLBACK_DIR, pending.restoreId)
+  if (pending.scopes) {
+    // 已落盘的结果优先，避免在删除待恢复标记失败时重复应用。
+    const previous = readLastBackupRestoreResult(paths.runtimePath)
+    if (previous?.restoreId === pending.restoreId) {
+      fs.rmSync(pendingFile, { force: true })
+      return previous
+    }
+  }
   const appliedMoves: SwapMove[] = []
   let preservedTokenContent: string | undefined
+  let scopedCommitted = false
 
   const recordResult = (result: BackupRestoreResultRecord): BackupRestoreResultRecord => {
     writeRuntimeJsonAtomic(path.join(paths.runtimePath, LAST_RESTORE_RESULT_FILE), result)
@@ -105,10 +123,42 @@ export function applyPendingBackupRestore(paths: StoragePaths, lock: StorageInst
     if (path.resolve(pending.stagedDirectory) !== path.resolve(expectedStaged)) {
       throw restoreError(GATEWAY_ERROR_CODES.BACKUP_ARCHIVE_INVALID, '待恢复暂存目录路径与记录不一致')
     }
-    assertRealDirectory(expectedStaged)
+    for (const directory of [path.join(paths.runtimePath, BACKUP_RESTORE_DIR), path.dirname(expectedStaged), expectedStaged]) {
+      assertRealDirectory(directory)
+    }
     const manifestPath = path.join(expectedStaged, 'manifest.json')
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as BackupManifest
+    const manifestStat = fs.lstatSync(manifestPath)
+    if (!manifestStat.isFile() || manifestStat.size > 64 * 1024 * 1024) {
+      throw restoreError(GATEWAY_ERROR_CODES.BACKUP_ARCHIVE_INVALID, '待恢复清单的文件类型或大小无效')
+    }
+    const manifestRaw = fs.readFileSync(manifestPath)
+    const manifest = parseBackupManifest(manifestRaw)
+    if (JSON.stringify(pending.scopes) !== JSON.stringify(manifest.scopes) ||
+        (manifest.scopes && crypto.createHash('sha256').update(manifestRaw).digest('hex') !== pending.manifestSha256)) {
+      throw restoreError(GATEWAY_ERROR_CODES.BACKUP_ARCHIVE_INVALID, '待恢复清单与预检记录不一致')
+    }
     verifyStagedFiles(expectedStaged, manifest)
+
+    if (manifest.scopes) {
+      const backup = readScopedBackup(expectedStaged, manifest)
+      const scopeSummary = applyScopedBackup(paths, lock, expectedStaged, rollbackRoot, userHome, backup)
+      scopedCommitted = true
+      const result = recordResult({
+        version: 1,
+        restoreId: pending.restoreId,
+        status: 'succeeded',
+        appliedAt: new Date().toISOString(),
+        sourceVersion: pending.sourceVersion,
+        sourceCreatedAt: pending.sourceCreatedAt,
+        preserveGatewayToken: true,
+        scopes: manifest.scopes,
+        scopeSummary,
+        rollbackDirectory: fs.existsSync(rollbackRoot) ? rollbackRoot : undefined,
+      })
+      try { fs.rmSync(path.dirname(expectedStaged), { recursive: true, force: true }) }
+      catch { /* 标记已提交，暂存目录由后续清理回收。 */ }
+      return result
+    }
 
     // 若保留当前 Gateway Token，先读取现有文件内容，待 config 目录替换完毕后回写。
     const targetTokenPath = path.join(paths.configPath, GATEWAY_TOKEN_FILE_NAME)
@@ -181,7 +231,7 @@ export function applyPendingBackupRestore(paths: StoragePaths, lock: StorageInst
     // 5. 外部全局 Skill（~/.agents/skills 与 ~/.agents/.skill-lock.json）
     const externalGlobalSkills = path.join(expectedStaged, 'external', 'global-skills')
     if (fs.existsSync(externalGlobalSkills)) {
-      const agentsHome = path.join(os.homedir(), '.agents')
+      const agentsHome = path.join(userHome, '.agents')
       fs.mkdirSync(agentsHome, { recursive: true, mode: 0o700 })
       const externalRollback = path.join(agentsHome, `.keiko-restore-rollback-${pending.restoreId}`)
       const srcSkillsDir = path.join(externalGlobalSkills, 'skills')
@@ -214,6 +264,7 @@ export function applyPendingBackupRestore(paths: StoragePaths, lock: StorageInst
       rollbackDirectory: rollbackRoot,
     })
   } catch (error) {
+    if (scopedCommitted) throw error
     // 任一步异常立即逆序回滚全部已替换路径，确保原实例数据完好。
     for (const move of [...appliedMoves].reverse()) {
       try {
@@ -234,6 +285,7 @@ export function applyPendingBackupRestore(paths: StoragePaths, lock: StorageInst
       sourceVersion: pending.sourceVersion,
       sourceCreatedAt: pending.sourceCreatedAt,
       preserveGatewayToken: pending.preserveGatewayToken,
+      ...(pending.scopes ? { scopes: pending.scopes } : {}),
       rollbackDirectory: fs.existsSync(rollbackRoot) ? rollbackRoot : undefined,
       errorCode: err.code ?? GATEWAY_ERROR_CODES.BACKUP_FAILED,
       errorMessage: err.message || '启动期数据恢复切换失败，已自动回滚原数据',
@@ -243,8 +295,38 @@ export function applyPendingBackupRestore(paths: StoragePaths, lock: StorageInst
 
 /** 复核暂存目录中 manifest 登记的全部文件与 SHA-256，防止重启间隙被篡改或缺失。 */
 function verifyStagedFiles(stagedDir: string, manifest: BackupManifest): void {
-  if (!manifest || manifest.format !== 'keiko-backup' || manifest.formatVersion !== 1 || !Array.isArray(manifest.files)) {
-    throw restoreError(GATEWAY_ERROR_CODES.BACKUP_ARCHIVE_INVALID, '待恢复清单格式无效')
+  if (manifest.scopes) {
+    const files = new Map(manifest.files.map((entry) => [entry.path, entry]))
+    const directories = new Set<string>()
+    for (const relative of files.keys()) {
+      let directory = path.posix.dirname(relative)
+      while (directory !== '.' && !directories.has(directory)) {
+        directories.add(directory)
+        directory = path.posix.dirname(directory)
+      }
+    }
+    const walk = (directory: string, prefix: string): void => {
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        const relative = prefix + entry.name
+        const absolute = path.join(directory, entry.name)
+        if (relative === 'manifest.json') continue
+        if (entry.isDirectory() && directories.has(relative)) {
+          walk(absolute, relative + '/')
+        } else {
+          const expected = files.get(relative)
+          const stat = fs.lstatSync(absolute)
+          if (!expected || !stat.isFile() || stat.nlink !== 1 || stat.size !== expected.bytes ||
+              (process.platform !== 'win32' && Boolean(stat.mode & 0o100) !== Boolean(expected.mode & 0o100)) ||
+              sha256File(absolute) !== expected.sha256) {
+            throw restoreError(GATEWAY_ERROR_CODES.BACKUP_ARCHIVE_INVALID, '按项待恢复文件与清单不一致：' + relative)
+          }
+          files.delete(relative)
+        }
+      }
+    }
+    walk(stagedDir, '')
+    if (files.size) throw restoreError(GATEWAY_ERROR_CODES.BACKUP_ARCHIVE_INVALID, '按项待恢复文件缺失')
+    return
   }
   for (const entry of manifest.files) {
     const target = path.join(stagedDir, entry.path)

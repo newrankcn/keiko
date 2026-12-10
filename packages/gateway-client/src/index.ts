@@ -39,6 +39,7 @@ import type {
   KeikoUpdateCheckResult,
   KeikoUpdateStatus,
   ApplyKeikoUpdateInput,
+  BackupExportInput,
   BackupStatusResponse,
   BackupUploadInitResponse,
   BackupUploadChunkResponse,
@@ -325,9 +326,9 @@ export class KeikoGatewayClient {
     return this.request('/v1/system/backups/status', { signal })
   }
 
-  /** 发起全资产在线备份并返回原始二进制响应流；提供口令时启用加密，省略则导出未加密归档。 */
-  exportBackup(passphrase?: string, signal?: AbortSignal): Promise<Response> {
-    const payload = passphrase ? { passphrase } : {}
+  /** 发起在线备份并返回二进制流；省略范围时导出全部数据，兼容原有仅传口令的调用。 */
+  exportBackup(input?: BackupExportInput | string, signal?: AbortSignal): Promise<Response> {
+    const payload = typeof input === 'string' ? { passphrase: input } : input ?? {}
     return this.rawRequest('/v1/system/backups/export', {
       method: 'POST',
       body: JSON.stringify(payload),

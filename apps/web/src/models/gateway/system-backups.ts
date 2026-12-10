@@ -1,3 +1,4 @@
+import type { BackupExportInput } from '@keiko/protocol/gateway'
 import { exportBackupStream } from './api.js'
 
 export interface BackupDownloadResult {
@@ -8,11 +9,11 @@ export interface BackupDownloadResult {
 /**
  * 发起在线备份（加密可选）并流式读取响应，实时回调已接收字节数，结束后触发浏览器保存 `.keiko-backup` 文件。
  */
-export async function downloadEncryptedBackup(
-  passphrase?: string,
+export async function downloadBackup(
+  input: BackupExportInput,
   options?: { signal?: AbortSignal; onProgress?: (receivedBytes: number) => void },
 ): Promise<BackupDownloadResult> {
-  const response = await exportBackupStream(passphrase, options?.signal)
+  const response = await exportBackupStream(input, options?.signal)
   const fileName = parseDownloadFileName(response.headers.get('Content-Disposition')) ?? defaultBackupFileName()
   const chunks: BlobPart[] = []
   let receivedBytes = 0

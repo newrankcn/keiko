@@ -691,10 +691,11 @@ export class SkillManagementService implements SkillManagementPort {
   }
 }
 
-/** 扫描单个 Skill 根目录，返回所有合法与非法候选及其诊断（与 AgentSkillStore 保持同口径校验）。 */
-async function scanSkillsDirectory(
+/** 按管理端规则扫描单个 Skill 根目录。备份可仅保留元数据，并在打包时重新核验文件。 */
+export async function scanSkillsDirectory(
   root: string,
   source: SkillSource,
+  options: { retainFiles?: boolean; signal?: AbortSignal } = {},
 ): Promise<{ validPackages: ScannedPackage[]; allPackages: ScannedPackage[]; diagnostics: SkillDiagnostic[] }> {
   const diagnostics: SkillDiagnostic[] = []
   let rootStat: fsSync.Stats
@@ -717,6 +718,7 @@ async function scanSkillsDirectory(
   const queue: Array<{ directory: string; depth: number }> = [{ directory: root, depth: 0 }]
   let scannedEntries = 0
   while (queue.length > 0) {
+    options.signal?.throwIfAborted()
     const current = queue.shift()!
     const entries = (await fs.readdir(current.directory, { withFileTypes: true }))
       .sort((a, b) => a.name.localeCompare(b.name))
@@ -750,10 +752,11 @@ async function scanSkillsDirectory(
   const byName = new Map<string, ScannedPackage[]>()
 
   for (const packageRoot of candidateRoots.sort()) {
+    options.signal?.throwIfAborted()
     const relativeRaw = path.relative(root, packageRoot).split(path.sep).join('/')
     const relativeDir = relativeRaw || '.'
     try {
-      const files = await collectPackageFiles(packageRoot)
+      const files = await collectPackageFiles(packageRoot, options.signal)
       const entry = files.find((file) => file.relativePath === 'SKILL.md')
       if (!entry) throw managementError('SKILL_INVALID', '缺少 SKILL.md')
       if (entry.bytes.byteLength > MAX_ENTRY_BYTES) throw managementError('SKILL_INVALID', 'SKILL.md 超过 64 KiB 上限')
@@ -789,7 +792,7 @@ async function scanSkillsDirectory(
         name: parsed.name,
         description: parsed.description,
         explicitOnly: parsed.explicitOnly,
-        files,
+        files: options.retainFiles === false ? [] : files,
         totalBytes,
         computedHash: computeSkillFilesHash(files),
         valid: true,
@@ -800,6 +803,7 @@ async function scanSkillsDirectory(
       list.push(pkg)
       byName.set(parsed.name, list)
     } catch (error) {
+      options.signal?.throwIfAborted()
       const code = (error as { code?: string }).code ?? 'SKILL_INVALID'
       const skillName = (error as { skillName?: string }).skillName
       const message = error instanceof Error ? error.message : 'Skill 定义不合法'
@@ -987,14 +991,22 @@ async function removeSkillPackageSafely(skillsRoot: string, packageRoot: string)
 async function readLockFile(lockFile: string): Promise<SkillLockDocument> {
   try {
     await assertNoSymlinkPath(lockFile)
-    const raw = await fs.readFile(lockFile, 'utf8')
+    return parseSkillLock(await fs.readFile(lockFile, 'utf8'))
+  } catch {
+    return { version: 2, skills: {} }
+  }
+}
+
+/** 统一解析管理和备份使用的技能锁记录，兼容旧版来源字段。 */
+export function parseSkillLock(raw: string): SkillLockDocument {
+  try {
     const parsed = JSON.parse(raw) as { skills?: Record<string, unknown> }
-    if (!parsed || typeof parsed !== 'object' || !parsed.skills || typeof parsed.skills !== 'object') {
+    if (!parsed || typeof parsed !== 'object' || !parsed.skills || typeof parsed.skills !== 'object' || Array.isArray(parsed.skills)) {
       return { version: 2, skills: {} }
     }
     const skills: Record<string, SkillLockEntry> = {}
     for (const [name, value] of Object.entries(parsed.skills)) {
-      if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+      if (name.length > 64 || !SKILL_NAME_PATTERN.test(name) || !value || typeof value !== 'object' || Array.isArray(value)) continue
       const record = value as Record<string, unknown>
       if (typeof record.source !== 'string' || typeof record.computedHash !== 'string') continue
       skills[name] = {

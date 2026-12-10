@@ -63,6 +63,7 @@ import type {
   KeikoUpdateCheckResult,
   KeikoUpdateStatus,
   ApplyKeikoUpdateInput,
+  BackupExportInput,
   BackupStatusResponse,
   BackupUploadInitResponse,
   BackupRestoreInspectInput,
@@ -832,8 +833,9 @@ export function getBackupStatus(signal?: AbortSignal): Promise<BackupStatusRespo
   return gatewayClient.getBackupStatus(signal)
 }
 
-export function exportBackupStream(passphrase?: string, signal?: AbortSignal): Promise<Response> {
-  return gatewayClient.exportBackup(passphrase, signal)
+/** 按所选范围请求二进制备份流。 */
+export function exportBackupStream(input: BackupExportInput, signal?: AbortSignal): Promise<Response> {
+  return gatewayClient.exportBackup(input, signal)
 }
 
 export function uploadBackupArchive(
