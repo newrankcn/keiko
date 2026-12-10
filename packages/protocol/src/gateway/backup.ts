@@ -1,5 +1,6 @@
 /** 备份容器、口令与分片上传的固定上限；单片 ≤ 768 KiB 以兼容默认 1 MiB 反向代理。 */
 export const BACKUP_LIMITS = Object.freeze({
+  /** 省略导出范围时使用的全量归档版本。 */
   formatVersion: 1,
   maxHeaderBytes: 16 * 1024,
   chunkSizeBytes: 1024 * 1024,
@@ -9,6 +10,16 @@ export const BACKUP_LIMITS = Object.freeze({
   minPassphraseLength: 8,
   maxPassphraseLength: 1024,
 })
+
+/** 可独立迁移的资源；省略范围表示整机备份。 */
+export const BACKUP_SCOPES = ['providers', 'extensions', 'skills', 'mcp', 'runtime'] as const
+export type BackupScope = (typeof BACKUP_SCOPES)[number]
+
+/** 按项预检或恢复的结果；同名目标永远优先。 */
+export interface BackupScopeSummary {
+  added: number
+  conflicts: { scope: BackupScope; id: string }[]
+}
 
 /** 导出或预检期间产生的非致命提示（如并发变动被跳过的临时文件或跨平台提示）。 */
 export interface BackupWarning {
@@ -39,7 +50,9 @@ export interface BackupFileManifestEntry {
 /** 归档末尾写入的完整自描述清单，用于解密后逐项核验。 */
 export interface BackupManifest {
   format: 'keiko-backup'
-  formatVersion: 1
+  formatVersion: 1 | 2
+  /** 仅 v2 按项归档包含范围，且不携带任何数据库快照。 */
+  scopes?: BackupScope[]
   keikoVersion: string
   sourcePlatform: string
   sourceArch: string
@@ -58,9 +71,10 @@ export interface BackupManifest {
   warnings: BackupWarning[]
 }
 
-/** 发起全资产备份导出的请求体；提供 passphrase 时启用口令加密，省略或留空则导出未加密归档。 */
+/** 省略 scopes 导出全部数据；提供 passphrase 时启用口令加密。 */
 export interface BackupExportInput {
   passphrase?: string
+  scopes?: readonly BackupScope[]
 }
 
 /** 初始化分片上传会话的响应。 */
@@ -97,8 +111,9 @@ export interface BackupRestoreInspection {
   expiresAt: string
   manifest: Pick<
     BackupManifest,
-    'formatVersion' | 'keikoVersion' | 'sourcePlatform' | 'sourceArch' | 'createdAt' | 'includesGlobalSkills' | 'counts' | 'warnings'
+    'formatVersion' | 'scopes' | 'keikoVersion' | 'sourcePlatform' | 'sourceArch' | 'createdAt' | 'includesGlobalSkills' | 'counts' | 'warnings'
   >
+  scopeSummary?: BackupScopeSummary
   canApply: boolean
   blockers: string[]
   warnings: BackupWarning[]
@@ -121,6 +136,7 @@ export interface PendingBackupRestoreSummary {
   sourceCreatedAt: string
   preserveGatewayToken: boolean
   counts: BackupManifest['counts']
+  scopes?: BackupScope[]
 }
 
 /** 最近一次启动期原子切换的结果记录；失败时自动保留原数据。 */
@@ -132,6 +148,8 @@ export interface BackupRestoreResultRecord {
   sourceVersion: string
   sourceCreatedAt: string
   preserveGatewayToken: boolean
+  scopes?: BackupScope[]
+  scopeSummary?: BackupScopeSummary
   rollbackDirectory?: string
   errorCode?: string
   errorMessage?: string
@@ -140,6 +158,7 @@ export interface BackupRestoreResultRecord {
 /** 当前实例的备份恢复状态，供 Web 页面展示待重启横幅与上次恢复结果。 */
 export interface BackupStatusResponse {
   runtimeMode: 'desktop' | 'service'
+  supportedScopes?: readonly BackupScope[]
   pendingRestore: PendingBackupRestoreSummary | null
   lastResult: BackupRestoreResultRecord | null
 }

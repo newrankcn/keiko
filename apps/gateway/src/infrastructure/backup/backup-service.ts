@@ -9,11 +9,13 @@ import Database from 'better-sqlite3'
 import { readMigrationFiles, type MigrationMeta } from 'drizzle-orm/migrator'
 import {
   BACKUP_LIMITS,
+  BACKUP_SCOPES,
   GATEWAY_ERROR_CODES,
   type BackupDatabaseManifestEntry,
   type BackupManifest,
   type BackupRestoreApplyInput,
   type BackupRestoreInspection,
+  type BackupScopeSummary,
   type BackupStatusResponse,
   type BackupUploadChunkResponse,
   type BackupUploadInitResponse,
@@ -29,6 +31,8 @@ import {
   normalizeOptionalBackupPassphrase,
 } from './backup-crypto.js'
 import { BackupTarWriter, extractBackupTarGz } from './backup-tar.js'
+import { invalidBackupArchive, parseBackupManifest, parseBackupScopes } from './backup-manifest.js'
+import { planScopedRestore, readScopedBackup, verifyScopedSkills, writeScopedBackup } from './backup-scoped.js'
 import {
   BACKUP_RESTORE_DIR,
   PENDING_RESTORE_FILE,
@@ -60,6 +64,7 @@ interface StagedRestoreSession {
   directory: string
   stagedDirectory: string
   inspection: BackupRestoreInspection
+  manifestSha256?: string
   expiresAtMs: number
 }
 
@@ -67,6 +72,7 @@ export interface BackupServiceDependencies {
   paths: StoragePaths
   globalStore: SqliteGlobalStore
   agentStores: AgentStoreManager
+  userHome?: string
   runtimeMode: 'desktop' | 'service'
   backupTelemetry?: (destinationPath: string) => Promise<boolean>
 }
@@ -79,9 +85,9 @@ export interface ExportBackupStreamResult {
 const migrationChains = new Map<'global' | 'agent' | 'telemetry', readonly MigrationMeta[]>()
 
 /**
- * 整机备份导出与恢复协调服务。
- * 导出采用 SQLite 在线快照 + 静态文件单遍流式直读（不停机、不阻塞业务）；
- * 恢复采用分片上传 + 口令解密底线预检 + 写入待重启切换标记（重启拿锁后开库前原子生效）。
+ * 全量与按项备份的导出及恢复协调服务。
+ * 在线导出流式打包，发布全量归档前先获取 SQLite 快照。
+ * 恢复先上传和预检，由下次启动持实例锁后应用。
  */
 export class BackupService {
   private readonly uploads = new Map<string, UploadSession>()
@@ -102,6 +108,7 @@ export class BackupService {
     const pending = readPendingBackupRestore(this.deps.paths.runtimePath)
     return {
       runtimeMode: this.deps.runtimeMode,
+      supportedScopes: BACKUP_SCOPES,
       pendingRestore: pending
         ? {
             restoreId: pending.restoreId,
@@ -111,6 +118,7 @@ export class BackupService {
             sourceCreatedAt: pending.sourceCreatedAt,
             preserveGatewayToken: pending.preserveGatewayToken,
             counts: pending.counts,
+            ...(pending.scopes ? { scopes: pending.scopes } : {}),
           }
         : null,
       lastResult: readLastBackupRestoreResult(this.deps.paths.runtimePath),
@@ -118,10 +126,11 @@ export class BackupService {
   }
 
   /**
-   * 创建在线全资产备份流；提供 passphrase 时启用口令加密，省略则导出明文容器。
-   * 口令校验（若启用）、密钥派生与 SQLite `.backup()` 均在返回流前完成，前置失败直接抛出标准错误。
+   * 创建在线备份流，省略范围时包括 SQLite 快照，提供口令时启用加密。
+   * 口令校验、密钥派生与全量备份的 SQLite 快照在返回流前完成。
    */
-  async createExportStream(passphrase?: unknown, signal?: AbortSignal): Promise<ExportBackupStreamResult> {
+  async createExportStream(passphrase?: unknown, signal?: AbortSignal, scopesInput?: unknown): Promise<ExportBackupStreamResult> {
+    const scopes = scopesInput === undefined ? undefined : parseBackupScopes(scopesInput)
     const validPassphrase = normalizeOptionalBackupPassphrase(passphrase)
     if (this.activeExport) {
       throw backupError(GATEWAY_ERROR_CODES.BACKUP_BUSY, '当前已有备份正在导出，请等待完成后重试')
@@ -134,25 +143,12 @@ export class BackupService {
       if (released) return
       released = true
       this.activeExport = false
-      fs.rmSync(tempDir, { recursive: true, force: true })
+      if (!scopes) fs.rmSync(tempDir, { recursive: true, force: true })
     }
 
     try {
-      fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 })
-      const containerTransform = await createBackupContainerTransform(validPassphrase, createdAt)
       signal?.throwIfAborted()
-
-      // 1. 紧邻读取 vault.json 与 SQLite 在线快照，尽量缩短跨介质时间窗口。
       let vaultSnapshot: Buffer | undefined
-      try {
-        const vaultStat = fs.lstatSync(this.deps.paths.vaultConfigFilePath)
-        if (vaultStat.isFile() && !vaultStat.isSymbolicLink()) {
-          vaultSnapshot = fs.readFileSync(this.deps.paths.vaultConfigFilePath)
-        }
-      } catch {
-        // 未初始化保险库时不存在 vault.json，跳过即可。
-      }
-
       const dbSnapshots: Array<{
         archivePath: string
         tempPath: string
@@ -161,47 +157,68 @@ export class BackupService {
         userVersion: number
       }> = []
 
-      const globalTemp = path.join(tempDir, 'global.sqlite')
-      await this.deps.globalStore.getDatabase().backup(globalTemp)
-      dbSnapshots.push({
-        archivePath: 'payload/data/keiko.sqlite',
-        tempPath: globalTemp,
-        role: 'global',
-        userVersion: readSqliteUserVersion(globalTemp),
-      })
-
-      for (const agentDb of this.deps.agentStores.listDatabases()) {
-        signal?.throwIfAborted()
-        const agentTemp = path.join(tempDir, `agent-${agentDb.agentId}.sqlite`)
-        await this.deps.agentStores.getDatabase(agentDb.agentId).backup(agentTemp)
-        dbSnapshots.push({
-          archivePath: `payload/agents/${agentDb.agentId}/agent.sqlite`,
-          tempPath: agentTemp,
-          role: 'agent',
-          agentId: agentDb.agentId,
-          userVersion: readSqliteUserVersion(agentTemp),
-        })
-      }
-
-      if (this.deps.backupTelemetry) {
-        const telemetryTemp = path.join(tempDir, 'telemetry.sqlite')
+      if (!scopes) {
+        fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 })
+        // 紧邻读取 vault.json 与 SQLite 快照，缩短跨介质时间窗口。
         try {
-          const backedUp = await this.deps.backupTelemetry(telemetryTemp)
-          if (backedUp && fs.existsSync(telemetryTemp)) {
-            dbSnapshots.push({
-              archivePath: 'payload/data/telemetry.sqlite',
-              tempPath: telemetryTemp,
-              role: 'telemetry',
-              userVersion: readSqliteUserVersion(telemetryTemp),
-            })
+          const vaultStat = fs.lstatSync(this.deps.paths.vaultConfigFilePath)
+          if (vaultStat.isFile() && !vaultStat.isSymbolicLink()) {
+            vaultSnapshot = fs.readFileSync(this.deps.paths.vaultConfigFilePath)
           }
         } catch {
-          // 观测库降级或不可用不阻断主业务备份。
+          // 未初始化保险库时不存在 vault.json，跳过即可。
         }
+
+        const globalTemp = path.join(tempDir, 'global.sqlite')
+        await this.deps.globalStore.getDatabase().backup(globalTemp)
+        dbSnapshots.push({
+          archivePath: 'payload/data/keiko.sqlite',
+          tempPath: globalTemp,
+          role: 'global',
+          userVersion: readSqliteUserVersion(globalTemp),
+        })
+
+        for (const agentDb of this.deps.agentStores.listDatabases()) {
+          signal?.throwIfAborted()
+          const agentTemp = path.join(tempDir, `agent-${agentDb.agentId}.sqlite`)
+          await this.deps.agentStores.getDatabase(agentDb.agentId).backup(agentTemp)
+          dbSnapshots.push({
+            archivePath: `payload/agents/${agentDb.agentId}/agent.sqlite`,
+            tempPath: agentTemp,
+            role: 'agent',
+            agentId: agentDb.agentId,
+            userVersion: readSqliteUserVersion(agentTemp),
+          })
+        }
+
+        if (this.deps.backupTelemetry) {
+          const telemetryTemp = path.join(tempDir, 'telemetry.sqlite')
+          try {
+            const backedUp = await this.deps.backupTelemetry(telemetryTemp)
+            if (backedUp && fs.existsSync(telemetryTemp)) {
+              dbSnapshots.push({
+                archivePath: 'payload/data/telemetry.sqlite',
+                tempPath: telemetryTemp,
+                role: 'telemetry',
+                userVersion: readSqliteUserVersion(telemetryTemp),
+              })
+            }
+          } catch {
+            // 观测库降级或不可用不阻断主业务备份。
+          }
+        }
+      }
+
+      signal?.throwIfAborted()
+      const containerTransform = await createBackupContainerTransform(validPassphrase, createdAt, scopes ? 2 : 1)
+      if (signal?.aborted) {
+        containerTransform.destroy()
+        signal.throwIfAborted()
       }
 
       const gzip = createGzip({ level: 6 })
       gzip.pipe(containerTransform)
+      gzip.on('error', (error) => containerTransform.destroy(error))
       const tarWriter = new BackupTarWriter(gzip)
       const onAbort = () => {
         gzip.destroy(new Error('Backup export aborted'))
@@ -209,9 +226,14 @@ export class BackupService {
       }
       signal?.addEventListener('abort', onAbort, { once: true })
 
-      // 2. 异步推送全部资产到 gzip -> containerTransform，浏览器可立即开始流式下载。
+      // 流式写入归档，浏览器可在归档完成前开始下载。
       void (async () => {
         try {
+          if (scopes) {
+            const scoped = await writeScopedBackup(tarWriter, this.deps.paths, this.deps.globalStore, this.deps.userHome ?? os.homedir(), scopes, signal)
+            await finishExport(tarWriter, createdAt, [], scoped, scopes)
+            return
+          }
           const dbManifest: BackupDatabaseManifestEntry[] = []
           const seenPaths = new Set<string>()
 
@@ -285,7 +307,7 @@ export class BackupService {
           })
 
           // 外部全局 Skill（~/.agents/skills 与 ~/.agents/.skill-lock.json）
-          const agentsHome = path.join(os.homedir(), '.agents')
+          const agentsHome = path.join(this.deps.userHome ?? os.homedir(), '.agents')
           const globalSkillsDir = path.join(agentsHome, 'skills')
           const globalSkillsLock = path.join(agentsHome, '.skill-lock.json')
           let includesGlobalSkills = false
@@ -308,30 +330,11 @@ export class BackupService {
             if (match?.[1]) extensionIds.add(match[1])
           }
 
-          const manifest: BackupManifest = {
-            format: 'keiko-backup',
-            formatVersion: 1,
-            keikoVersion: readKeikoVersion(),
-            sourcePlatform: process.platform,
-            sourceArch: process.arch,
-            createdAt,
+          await finishExport(tarWriter, createdAt, dbManifest, {
             includesGlobalSkills,
-            counts: {
-              files: tarWriter.manifestFiles.length,
-              bytes: tarWriter.manifestFiles.reduce((sum, item) => sum + item.bytes, 0),
-              agents: dbManifest.filter((item) => item.role === 'agent').length,
-              extensions: extensionIds.size,
-              hasVault: Boolean(vaultSnapshot),
-              hasTelemetry: dbManifest.some((item) => item.role === 'telemetry'),
-            },
-            databases: dbManifest,
-            files: [...tarWriter.manifestFiles],
-            warnings: [...tarWriter.skippedWarnings],
-          }
-
-          const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
-          await tarWriter.addBuffer('manifest.json', manifestBytes, 0o600, false)
-          await tarWriter.finish()
+            extensions: extensionIds.size,
+            hasVault: Boolean(vaultSnapshot),
+          })
         } catch (error) {
           const err = error instanceof Error ? error : new Error(String(error))
           gzip.destroy(err)
@@ -342,8 +345,11 @@ export class BackupService {
         }
       })()
 
-      containerTransform.once('close', release)
-      containerTransform.once('error', release)
+      containerTransform.once('close', () => {
+        if (!gzip.writableFinished) gzip.destroy(new Error('Backup export closed'))
+      })
+      // 消费方可能尚未订阅 error；保留原始流错误供下游读取。
+      containerTransform.on('error', () => undefined)
 
       const stamp = createdAt.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z').replace('T', '-')
       return {
@@ -448,10 +454,8 @@ export class BackupService {
   }
 
   /**
-   * 流式解包（已加密时先口令解密）已上传归档到隔离暂存区，执行 3 项底线预检：
-   * 1. 容器认证（若加密）+ manifest 逐文件 SHA-256 核对
-   * 2. SQLite integrity_check / foreign_key_check / user_version 防降级
-   * 3. Vault 记录与 vault.json 成对检查
+   * 流式解包至隔离暂存区并校验容器及文件。全量归档检查数据库和 Vault；
+   * 按项归档检查范围、资源和目标冲突。
    * 仅预检成功时清理上传文件；若因缺少口令或口令错误失败，保留 uploadId 供直接重试。
    */
   async inspectRestore(uploadId: string, passphrase?: unknown, signal?: AbortSignal): Promise<BackupRestoreInspection> {
@@ -491,11 +495,21 @@ export class BackupService {
       }
 
       const manifest = parseBackupManifest(extracted.manifestRaw)
+      if (manifest.formatVersion !== header.formatVersion) throw invalidBackupArchive('容器与清单的备份版本不一致')
       verifyExtractedAgainstManifest(extracted.files, manifest)
-      // 将已校验的 manifest 落盘到 staged/manifest.json，供启动期切换二次复核。
       fs.writeFileSync(path.join(stagedDir, 'manifest.json'), extracted.manifestRaw, { mode: 0o600 })
 
-      const { blockers, warnings } = verifyStagedDatabasesAndVault(stagedDir, manifest)
+      let scopeSummary: BackupScopeSummary | undefined
+      let blockers: string[] = []
+      let warnings: BackupWarning[]
+      if (manifest.scopes) {
+        const backup = readScopedBackup(stagedDir, manifest)
+        await verifyScopedSkills(stagedDir, backup, signal)
+        scopeSummary = planScopedRestore(this.deps.paths, this.deps.globalStore, this.deps.userHome ?? os.homedir(), backup).summary
+        warnings = backupPlatformWarnings(manifest)
+      } else {
+        ({ blockers, warnings } = verifyStagedDatabasesAndVault(stagedDir, manifest))
+      }
       const createdAt = new Date().toISOString()
       const expiresAtMs = Date.now() + STAGE_TTL_MS
       const inspection: BackupRestoreInspection = {
@@ -505,6 +519,7 @@ export class BackupService {
         expiresAt: new Date(expiresAtMs).toISOString(),
         manifest: {
           formatVersion: manifest.formatVersion,
+          ...(manifest.scopes ? { scopes: manifest.scopes } : {}),
           keikoVersion: manifest.keikoVersion,
           sourcePlatform: manifest.sourcePlatform,
           sourceArch: manifest.sourceArch,
@@ -513,6 +528,7 @@ export class BackupService {
           counts: manifest.counts,
           warnings: manifest.warnings,
         },
+        ...(scopeSummary ? { scopeSummary } : {}),
         canApply: blockers.length === 0,
         blockers,
         warnings,
@@ -524,6 +540,7 @@ export class BackupService {
         directory: restoreDir,
         stagedDirectory: stagedDir,
         inspection,
+        ...(manifest.scopes ? { manifestSha256: crypto.createHash('sha256').update(extracted.manifestRaw).digest('hex') } : {}),
         expiresAtMs,
       })
       // 解包校验完毕后立即清理上传原始加密文件，释放磁盘空间。
@@ -558,7 +575,8 @@ export class BackupService {
       )
     }
 
-    const preserveGatewayToken = input.preserveGatewayToken ?? true
+    const scopes = session.inspection.manifest.scopes
+    const preserveGatewayToken = scopes ? true : input.preserveGatewayToken ?? true
     const record: PendingBackupRestoreRecord = {
       version: 1,
       restoreId,
@@ -569,6 +587,7 @@ export class BackupService {
       sourceCreatedAt: session.inspection.manifest.createdAt,
       preserveGatewayToken,
       counts: session.inspection.manifest.counts,
+      ...(scopes ? { scopes, manifestSha256: session.manifestSha256 } : {}),
     }
     writeRuntimeJsonAtomic(path.join(this.deps.paths.runtimePath, PENDING_RESTORE_FILE), record)
     this.lastApplyKey = idempotencyKey
@@ -698,28 +717,34 @@ function readSqliteUserVersion(filePath: string): number {
   }
 }
 
-function parseBackupManifest(raw: Buffer): BackupManifest {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw))
-  } catch {
-    throw backupError(GATEWAY_ERROR_CODES.BACKUP_ARCHIVE_INVALID, '备份清单 manifest.json 格式无效')
+async function finishExport(
+  writer: BackupTarWriter, createdAt: string, databases: BackupDatabaseManifestEntry[],
+  assets: { includesGlobalSkills: boolean; extensions: number; hasVault?: boolean; warnings?: BackupWarning[] },
+  scopes?: BackupManifest['scopes'],
+): Promise<void> {
+  const manifest: BackupManifest = {
+    format: 'keiko-backup',
+    formatVersion: scopes ? 2 : 1,
+    ...(scopes ? { scopes } : {}),
+    keikoVersion: readKeikoVersion(),
+    sourcePlatform: process.platform,
+    sourceArch: process.arch,
+    createdAt,
+    includesGlobalSkills: assets.includesGlobalSkills,
+    counts: {
+      files: writer.manifestFiles.length,
+      bytes: writer.manifestFiles.reduce((sum, item) => sum + item.bytes, 0),
+      agents: databases.filter((item) => item.role === 'agent').length,
+      extensions: assets.extensions,
+      hasVault: assets.hasVault ?? false,
+      hasTelemetry: databases.some((item) => item.role === 'telemetry'),
+    },
+    files: [...writer.manifestFiles],
+    databases,
+    warnings: [...writer.skippedWarnings, ...(assets.warnings ?? [])],
   }
-  const doc = parsed as Partial<BackupManifest> | null
-  if (
-    !doc ||
-    typeof doc !== 'object' ||
-    Array.isArray(doc) ||
-    doc.format !== 'keiko-backup' ||
-    doc.formatVersion !== 1 ||
-    typeof doc.keikoVersion !== 'string' ||
-    typeof doc.createdAt !== 'string' ||
-    !Array.isArray(doc.files) ||
-    !Array.isArray(doc.databases)
-  ) {
-    throw backupError(GATEWAY_ERROR_CODES.BACKUP_ARCHIVE_INVALID, '备份清单结构不完整或版本不受支持')
-  }
-  return doc as BackupManifest
+  await writer.addBuffer('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8'), 0o600, false)
+  await writer.finish()
 }
 
 function verifyExtractedAgainstManifest(
@@ -731,10 +756,24 @@ function verifyExtractedAgainstManifest(
   }
   for (const expected of manifest.files) {
     const actual = extractedFiles.get(expected.path)
-    if (!actual || actual.bytes !== expected.bytes || actual.sha256 !== expected.sha256) {
+    if (!actual || actual.bytes !== expected.bytes || actual.sha256 !== expected.sha256 ||
+        (manifest.scopes && actual.mode !== expected.mode)) {
       throw backupError(GATEWAY_ERROR_CODES.BACKUP_ARCHIVE_INVALID, `归档文件完整性校验失败：${expected.path}`)
     }
   }
+}
+
+function backupPlatformWarnings(manifest: BackupManifest): BackupWarning[] {
+  const warnings = [...manifest.warnings]
+  if (manifest.sourcePlatform !== process.platform || manifest.sourceArch !== process.arch) {
+    warnings.push({
+      code: 'CROSS_PLATFORM_BACKUP',
+      message: manifest.scopes
+        ? '备份来源与当前系统平台或架构不同，请核对扩展原生依赖和 MCP 命令路径'
+        : `备份来源为 ${manifest.sourcePlatform}/${manifest.sourceArch}，当前设备为 ${process.platform}/${process.arch}；外部项目路径和含原生二进制的扩展可能需要在恢复后调整`,
+    })
+  }
+  return warnings
 }
 
 /** 3 项底线校验：SQLite 完整性与外键、迁移链防降级、Vault 密钥与密文成对检查。 */
@@ -743,14 +782,7 @@ function verifyStagedDatabasesAndVault(
   manifest: BackupManifest,
 ): { blockers: string[]; warnings: BackupWarning[] } {
   const blockers: string[] = []
-  const warnings: BackupWarning[] = [...manifest.warnings]
-
-  if (manifest.sourcePlatform !== process.platform || manifest.sourceArch !== process.arch) {
-    warnings.push({
-      code: 'CROSS_PLATFORM_BACKUP',
-      message: `备份来源为 ${manifest.sourcePlatform}/${manifest.sourceArch}，当前设备为 ${process.platform}/${process.arch}；外部项目路径和含原生二进制的扩展可能需要在恢复后调整`,
-    })
-  }
+  const warnings = backupPlatformWarnings(manifest)
 
   let hasGlobalDb = false
   for (const dbEntry of manifest.databases) {

@@ -105,7 +105,7 @@ HTTP 状态继续表示请求结果：创建为 201、异步受理为 202，异�
 | [**`traces.md`**](./traces.md) | 系统链路与性能统计 | • `GET /v1/system/telemetry`：状态<br/>• `GET /v1/system/traces`：系统链路列表<br/>• `GET /v1/runs/:runId/traces`：Run 多链路引用<br/>• `GET /v1/system/traces/:traceId`：Span 页<br/>• `GET /v1/system/traces/:traceId/spans/:spanId/events`：Event 页<br/>• `DELETE /v1/system/traces`：显式清除 |
 | [**`approvals.md`**](./approvals.md) | 人工审批介入 (Human-in-the-loop) | • `POST /v1/approvals/:approvalId/decision`：提交批准/拒绝决定、一次性保险库安全输入并异步唤醒驱动 |
 | [**`vault.md`**](./vault.md) | 实例级密码保险库 | • `GET /v1/vault`：状态与非敏感记录元数据<br/>• `POST /v1/vault/initialize`：初始化<br/>• `POST /v1/vault/unlock`、`POST /v1/vault/lock`：解锁与锁定<br/>• `POST /v1/vault/password`：修改口令 |
-| [**`backups.md`**](./backups.md) | 整机数据备份与导入恢复 | • `GET /v1/system/backups/status`：待重启恢复与上次恢复结果<br/>• `POST /v1/system/backups/export`：在线流式加密导出<br/>• `/v1/system/backups/restore/*`：分片上传、口令预检、提交与撤销 |
+| [**`backups.md`**](./backups.md) | 数据备份与恢复 | • `GET /v1/system/backups/status`：按项范围、待重启状态与恢复结果<br/>• `POST /v1/system/backups/export`：选择范围与口令加密<br/>• `/v1/system/backups/restore/*`：分片上传、口令预检、提交与撤销 |
 
 ---
 

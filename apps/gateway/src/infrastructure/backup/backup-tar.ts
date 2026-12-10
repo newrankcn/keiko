@@ -21,7 +21,9 @@ export function assertSafeBackupArchivePath(entryPath: string): string {
     normalized.endsWith('/') ||
     /[\\\0\r\n]/.test(normalized) ||
     /[\u0000-\u001f\u007f]/.test(normalized) ||
-    normalized.split('/').some((part) => !part || part === '.' || part === '..')
+    normalized.split('/').some((part) => !part || part === '.' || part === '..' ||
+      (process.platform === 'win32' && (/[<>:"|?*]|[ .]$/.test(part) ||
+        /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:[ .]|$)/i.test(part))))
   ) {
     throw archiveInvalid(`备份归档路径无效：${entryPath}`)
   }
@@ -51,6 +53,9 @@ export class BackupTarWriter {
   /** 将内存缓冲以常规文件写入 tar 流；`recordInManifest=false` 用于流尾 manifest.json。 */
   async addBuffer(archivePath: string, content: Buffer, mode = 0o600, recordInManifest = true): Promise<string> {
     const safePath = assertSafeBackupArchivePath(archivePath)
+    if (recordInManifest && (this.files.length >= BACKUP_LIMITS.maxFiles || this.totalBytes + content.length > BACKUP_LIMITS.maxArchiveBytes)) {
+      throw backupError(GATEWAY_ERROR_CODES.BACKUP_FAILED, '备份文件数量或总大小超出允许上限')
+    }
     const sha256 = crypto.createHash('sha256').update(content).digest('hex')
     await this.writeHeader(safePath, content.length, mode & 0o777, Date.now())
     if (content.length > 0) await writeStream(this.output, content)
@@ -169,8 +174,7 @@ export class BackupTarWriter {
     await writeStream(this.output, ZERO_BLOCK)
     await writeStream(this.output, ZERO_BLOCK)
     await new Promise<void>((resolve, reject) => {
-      this.output.once('error', reject)
-      this.output.end(() => resolve())
+      this.output.end((error?: Error | null) => error ? reject(error) : resolve())
     })
   }
 
@@ -470,22 +474,9 @@ function readCString(slice: Buffer): string {
 }
 
 function writeStream(output: Writable, chunk: Buffer): Promise<void> {
+  // 回调也会收到已销毁流的写入错误，避免取消后继续等待 drain。
   return new Promise((resolve, reject) => {
-    const onError = (error: Error) => {
-      output.off('drain', onDrain)
-      reject(error)
-    }
-    const onDrain = () => {
-      output.off('error', onError)
-      resolve()
-    }
-    output.once('error', onError)
-    if (output.write(chunk)) {
-      output.off('error', onError)
-      resolve()
-    } else {
-      output.once('drain', onDrain)
-    }
+    output.write(chunk, (error) => error ? reject(error) : resolve())
   })
 }
 

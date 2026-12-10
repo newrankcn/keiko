@@ -3,6 +3,8 @@ import {
   BACKUP_LIMITS,
   GATEWAY_ERROR_CODES,
   type BackupRestoreInspection,
+  type BackupScope,
+  type BackupScopeSummary,
   type BackupStatusResponse,
 } from '@keiko/protocol/gateway'
 import {
@@ -27,17 +29,44 @@ import {
   isGatewayAuthenticationError,
   uploadBackupArchive,
 } from '../../models/gateway/api.js'
-import { downloadEncryptedBackup, formatBackupBytes } from '../../models/gateway/system-backups.js'
+import { downloadBackup, formatBackupBytes } from '../../models/gateway/system-backups.js'
 import { Button } from '../../ui/button.js'
 import { EmptyState } from '../../ui/empty-state.js'
 import { Input } from '../../ui/input.js'
 import { createUuid } from '../../ui/uuid.js'
 
+const scopeLabels: Record<BackupScope, string> = {
+  providers: '提供商',
+  extensions: '插件',
+  skills: '全局 Skill',
+  mcp: 'MCP 服务',
+  runtime: '时区与运行限额',
+}
+
+/** 用于预检和实际恢复结果。启动时会重新检查同名项。 */
+function ScopeSummary({ summary, preview = false }: { summary: BackupScopeSummary; preview?: boolean }) {
+  return (
+    <div className="space-y-1">
+      <p>{preview ? '预计新增' : '已新增'} {summary.added} 项{preview ? '，将跳过' : '，已跳过'} {summary.conflicts.length} 项。</p>
+      {summary.conflicts.length > 0 && (
+        <details>
+          <summary className="cursor-pointer text-muted-foreground">同名项以目标实例为准</summary>
+          <ul className="mt-1 max-h-36 list-disc space-y-0.5 overflow-y-auto pl-4">
+            {summary.conflicts.map(({ scope, id }) => (
+              <li key={scope + '/' + id} className="break-all">{scopeLabels[scope]} · {id}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
+  )
+}
+
 function fileIdentity(file: File): string {
   return `${file.name}:${file.size}:${file.lastModified}`
 }
 
-/** 整机备份导出（可选加密）与上传恢复管理页面。 */
+/** 选择导出范围与加密选项，上传、预检并提交备份恢复。 */
 export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticationRequired: () => void }) {
   const [status, setStatus] = useState<BackupStatusResponse | null>(null)
   const [loading, setLoading] = useState(true)
@@ -45,6 +74,7 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
   const [reconnecting, setReconnecting] = useState(false)
 
   // 导出状态
+  const [exportScopes, setExportScopes] = useState<Exclude<BackupScope, 'runtime'>[]>()
   const [enableEncryption, setEnableEncryption] = useState(false)
   const [exportPassphrase, setExportPassphrase] = useState('')
   const [exportConfirm, setExportConfirm] = useState('')
@@ -67,6 +97,9 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
   const [cancellingPending, setCancellingPending] = useState(false)
   const restoreAbortRef = useRef<AbortController | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  // 导出菜单展示用户能在 Web 设置中管理的范围。
+  const supportedScopes = status?.supportedScopes?.filter((scope) => scope !== 'runtime')
+  const selectedScopes = exportScopes?.filter((scope) => supportedScopes?.includes(scope))
 
   const handleAuthError = useCallback(
     (error: unknown) => {
@@ -130,7 +163,7 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
   }
 
   const handleExport = async () => {
-    if (exporting) return
+    if (exporting || selectedScopes?.length === 0) return
     setExportError('')
     setExportSuccess('')
     if (enableEncryption) {
@@ -148,10 +181,10 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
     setExporting(true)
     setExportBytes(0)
     try {
-      const result = await downloadEncryptedBackup(enableEncryption ? exportPassphrase : undefined, {
-        signal: controller.signal,
-        onProgress: (bytes) => setExportBytes(bytes),
-      })
+      const result = await downloadBackup({
+        passphrase: enableEncryption ? exportPassphrase : undefined,
+        scopes: selectedScopes,
+      }, { signal: controller.signal, onProgress: setExportBytes })
       setExportPassphrase('')
       setExportConfirm('')
       setExportSuccess(
@@ -228,16 +261,17 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
 
   const handleApplyRestore = async () => {
     if (!inspection || !inspection.canApply || restorePhase !== 'idle') return
-    const confirmed = window.confirm(
-      '确认提交整机数据恢复吗？\n\n下次重启 Gateway 时将用此备份覆盖当前实例的配置、数据库、智能体、扩展与工作区（旧数据会保留在本地回滚目录 runtime/restore-rollback/）。',
-    )
+    const scoped = Boolean(inspection.manifest.scopes)
+    const confirmed = window.confirm(scoped
+      ? '确认提交恢复吗？重启 Gateway 后将补充所选范围内的配置和文件，同名项以目标实例为准。'
+      : '确认提交整机数据恢复吗？\n\n下次重启 Gateway 时将用此备份覆盖当前实例的配置、数据库、智能体、扩展与工作区（旧数据会保留在本地回滚目录 runtime/restore-rollback/）。')
     if (!confirmed) return
     setRestoreError('')
     setRestorePhase('applying')
     try {
       const next = await applyBackupRestore(
         inspection.restoreId,
-        { preserveGatewayToken },
+        scoped ? {} : { preserveGatewayToken },
         `backup-apply-${createUuid()}`,
       )
       setStatus(next)
@@ -307,7 +341,7 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
       <div className="border-b border-border px-6 py-4">
         <h1 className="text-[15px] font-semibold">数据备份</h1>
         <p className="mt-1 text-[12px] text-muted-foreground">
-          整机灾备与换机迁移：导出或恢复当前实例的全部配置、凭据、保险库、数据库、智能体、扩展与工作区。
+          备份全部数据，或为新实例导出所需的配置和资源。
         </p>
       </div>
 
@@ -316,13 +350,10 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
         <section className="space-y-4 rounded-lg border border-border bg-card p-5" aria-labelledby="backup-export-heading">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <h2 id="backup-export-heading" className="text-[14px] font-semibold">导出整机备份</h2>
-              <p className="mt-1 text-[12px] text-muted-foreground">
-                在线热备全部可迁移资产（配置、API Key/渠道凭据、Vault、全部 SQLite 库、智能体档案与记忆、附件/计划、扩展、受管工作区与全局技能），不中断运行中的服务。
-              </p>
+              <h2 id="backup-export-heading" className="text-[14px] font-semibold">导出备份</h2>
             </div>
             <div className="flex shrink-0 items-center gap-2">
-              <Button type="button" className="gap-2" disabled={exporting} onClick={() => { void handleExport() }}>
+              <Button type="button" className="gap-2" disabled={exporting || selectedScopes?.length === 0} onClick={() => { void handleExport() }}>
                 {exporting ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Download className="h-4 w-4" aria-hidden="true" />}
                 {exporting
                   ? `正在导出（${formatBackupBytes(exportBytes)}）…`
@@ -337,6 +368,45 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
               )}
             </div>
           </div>
+
+          {(Boolean(supportedScopes?.length) || exportScopes !== undefined) && (
+            <fieldset className="space-y-2" disabled={exporting}>
+              <legend className="text-[12px] font-medium">备份范围</legend>
+              <div className="flex flex-wrap gap-x-4 gap-y-2 text-[12px]">
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={selectedScopes === undefined}
+                    onChange={(event) => { setExportScopes(event.target.checked ? undefined : []) }}
+                  />
+                  全部数据
+                </label>
+                {supportedScopes?.map((scope) => (
+                  <label key={scope} className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={selectedScopes?.includes(scope) ?? false}
+                      onChange={(event) => {
+                        const current = selectedScopes ?? []
+                        setExportScopes(event.target.checked ? [...current, scope] : current.filter((item) => item !== scope))
+                      }}
+                    />
+                    {scopeLabels[scope]}
+                  </label>
+                ))}
+              </div>
+              <p className="text-[12px] text-muted-foreground">
+                {selectedScopes?.length === 0
+                  ? '请选择全部数据或至少一个项目。'
+                  : selectedScopes
+                    ? <>
+                        仅导出勾选项。
+                        {selectedScopes.some((scope) => scope === 'providers' || scope === 'extensions' || scope === 'mcp') && '独立管理的凭据在目标实例补填。'}
+                      </>
+                    : '包含配置、凭据、保险库、数据库、智能体和受管工作区等可迁移数据。'}
+              </p>
+            </fieldset>
+          )}
 
           <div className="space-y-3 border-t border-border pt-4">
             <label className="flex cursor-pointer items-start gap-2 text-[12px]">
@@ -359,7 +429,9 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
                 <span className="block text-muted-foreground">
                   {enableEncryption
                     ? '服务端不会保存备份口令，请妥善保管，遗忘将无法恢复。'
-                    : '未加密备份包含明文凭据（如 API Key、渠道与扩展凭据），请仅在可信环境保存或传输。'}
+                    : selectedScopes
+                      ? '备份可能含内部地址或自定义文件，请妥善保管。'
+                      : '未加密备份包含明文凭据（如 API Key、渠道与扩展凭据），请仅在可信环境保存或传输。'}
                 </span>
               </span>
             </label>
@@ -412,12 +484,12 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
           )}
         </section>
 
-        {/* 卡片 2：上传与整机恢复 */}
+        {/* 上传与恢复 */}
         <section className="space-y-4 rounded-lg border border-border bg-card p-5" aria-labelledby="backup-restore-heading">
           <div>
             <h2 id="backup-restore-heading" className="text-[14px] font-semibold">导入并恢复备份</h2>
             <p className="mt-1 text-[12px] text-muted-foreground">
-              上传 <code className="font-mono">.keiko-backup</code> 备份文件并完成完整性预检，确认后将在下次重启时原子切换数据（旧数据自动保留至本地回滚目录）。
+              上传 <code className="font-mono">.keiko-backup</code> 文件，查看预检结果，确认后重启生效。
             </p>
           </div>
 
@@ -572,6 +644,10 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
               </div>
 
               <dl className="grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3">
+                <div className="col-span-2 sm:col-span-3">
+                  <dt className="text-muted-foreground">备份范围</dt>
+                  <dd>{inspection.manifest.scopes?.map((scope) => scopeLabels[scope]).join('、') ?? '全部数据'}</dd>
+                </div>
                 <div>
                   <dt className="text-muted-foreground">备份时间</dt>
                   <dd>{new Date(inspection.manifest.createdAt).toLocaleString()}</dd>
@@ -584,10 +660,12 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
                   <dt className="text-muted-foreground">资产规模</dt>
                   <dd>{inspection.manifest.counts.files} 文件 / {formatBackupBytes(inspection.manifest.counts.bytes)}</dd>
                 </div>
-                <div>
-                  <dt className="text-muted-foreground">智能体数</dt>
-                  <dd>{inspection.manifest.counts.agents}</dd>
-                </div>
+                {!inspection.manifest.scopes && (
+                  <div>
+                    <dt className="text-muted-foreground">智能体数</dt>
+                    <dd>{inspection.manifest.counts.agents}</dd>
+                  </div>
+                )}
                 <div>
                   <dt className="text-muted-foreground">扩展数</dt>
                   <dd>{inspection.manifest.counts.extensions}</dd>
@@ -603,6 +681,8 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
                   </dd>
                 </div>
               </dl>
+
+              {inspection.scopeSummary && <ScopeSummary summary={inspection.scopeSummary} preview />}
 
               {inspection.blockers.length > 0 && (
                 <div className="space-y-1 rounded-md bg-destructive/10 p-3 text-destructive">
@@ -624,7 +704,7 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
                       </li>
                     ))}
                     {inspection.warnings.length > 10 && (
-                      <li>其余 {inspection.warnings.length - 10} 条跳过文件警告已省略</li>
+                      <li>另有 {inspection.warnings.length - 10} 条注意事项</li>
                     )}
                   </ul>
                 </div>
@@ -632,24 +712,26 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
 
               {inspection.canApply && (
                 <div className="space-y-3 border-t border-border pt-3">
-                  <label className="flex cursor-pointer items-start gap-2 text-[12px]">
-                    <input
-                      type="checkbox"
-                      checked={preserveGatewayToken}
-                      onChange={(event) => setPreserveGatewayToken(event.target.checked)}
-                      className="mt-0.5"
-                    />
-                    <span>
-                      <span className="font-medium text-foreground">保留当前设备的 Gateway 访问 Token（推荐）</span>
-                      <span className="block text-muted-foreground">
-                        恢复重启后当前浏览器可直接继续连接；取消勾选则会替换为备份源设备的 Token。
+                  {!inspection.manifest.scopes && (
+                    <label className="flex cursor-pointer items-start gap-2 text-[12px]">
+                      <input
+                        type="checkbox"
+                        checked={preserveGatewayToken}
+                        onChange={(event) => setPreserveGatewayToken(event.target.checked)}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        <span className="font-medium text-foreground">保留当前设备的 Gateway 访问 Token（推荐）</span>
+                        <span className="block text-muted-foreground">
+                          恢复重启后当前浏览器可直接继续连接；取消勾选则会替换为备份源设备的 Token。
+                        </span>
                       </span>
-                    </span>
-                  </label>
+                    </label>
+                  )}
 
                   <Button
                     type="button"
-                    variant="destructive"
+                    variant={inspection.manifest.scopes ? 'default' : 'destructive'}
                     className="gap-2"
                     disabled={restoreBusy}
                     onClick={() => { void handleApplyRestore() }}
@@ -671,7 +753,7 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
                 {reconnecting
                   ? <Loader2 className="h-4 w-4 animate-spin text-amber-600" aria-hidden="true" />
                   : <AlertTriangle className="h-4 w-4 text-amber-600" aria-hidden="true" />}
-                {reconnecting ? '正在等待服务重新启动并重连…' : '已提交整机恢复，重启后自动生效'}
+                {reconnecting ? '正在等待服务重新启动并重连…' : '已提交恢复，重启后自动生效'}
               </div>
               <Button
                 type="button"
@@ -686,8 +768,10 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
             </div>
             <p className="text-[12px] text-muted-foreground">
               来源备份版本 <span className="font-mono text-foreground">{pending.sourceVersion}</span>（创建于{' '}
-              {new Date(pending.sourceCreatedAt).toLocaleString()}），共 {pending.counts.files} 个文件、{pending.counts.agents} 个智能体；
-              {pending.preserveGatewayToken ? '将保留当前设备的 Gateway 访问 Token。' : '将同时覆盖 Gateway 访问 Token。'}
+              {new Date(pending.sourceCreatedAt).toLocaleString()}）。
+              {pending.scopes
+                ? '将恢复 ' + pending.scopes.map((scope) => scopeLabels[scope]).join('、') + '。'
+                : pending.preserveGatewayToken ? '将保留当前设备的 Gateway 访问 Token。' : '将同时覆盖 Gateway 访问 Token。'}
             </p>
             <p className="text-[12px] text-foreground">
               {desktop
@@ -711,12 +795,16 @@ export function BackupSettingsView({ onAuthenticationRequired }: { onAuthenticat
               {lastResult.status === 'succeeded'
                 ? <CheckCircle2 className="h-4 w-4 text-emerald-600" aria-hidden="true" />
                 : <AlertCircle className="h-4 w-4 text-destructive" aria-hidden="true" />}
-              {lastResult.status === 'succeeded' ? '最近一次整机恢复已完成' : '最近一次整机恢复失败，已自动回滚原数据'}
+              {lastResult.status === 'succeeded' ? '最近一次恢复已完成' : '最近一次恢复失败'}
             </div>
             <p className="text-muted-foreground">
               执行时间：{new Date(lastResult.appliedAt).toLocaleString()}；来源版本：
               <span className="font-mono"> {lastResult.sourceVersion}</span>
             </p>
+            {lastResult.scopeSummary && <ScopeSummary summary={lastResult.scopeSummary} />}
+            {lastResult.scopeSummary && lastResult.scopeSummary.added > 0 && lastResult.scopes?.some((scope) => scope === 'providers' || scope === 'extensions' || scope === 'mcp') && (
+              <p className="text-muted-foreground">请在相应的设置页补填凭据，并按需启用新导入的插件和 MCP 服务。</p>
+            )}
             {lastResult.errorMessage && <p className="text-destructive">{lastResult.errorMessage}</p>}
             {lastResult.rollbackDirectory && (
               <p className="break-all text-muted-foreground">

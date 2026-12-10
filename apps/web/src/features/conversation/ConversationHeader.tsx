@@ -10,6 +10,7 @@ import { Button } from '../../ui/button.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Badge } from '../../ui/badge.js'
 import { ContextUsageIndicator } from './ContextUsageIndicator.js'
+import { SessionActionsMenu } from './SessionActionsMenu.js'
 
 /** 会话标题、运行状态和详情导航由宿主固定装配。 */
 export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, activeRun, effectiveProject, onRename,
@@ -231,6 +232,7 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ac
         className={rightSidebarOpen ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'}>
         <PanelRight className="h-4 w-4" />
       </IconButton>
+      {currentSession && <SessionActionsMenu key={currentSession.id} sessionId={currentSession.id} isGatewayHealthy={isGatewayHealthy} />}
     </div>
   </header>
   )
