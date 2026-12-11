@@ -15,13 +15,13 @@ import { BrowserSelector } from './BrowserSelector.js'
 import { BrowserTabStrip } from './BrowserTabStrip.js'
 import { BROWSER_ZOOM_LEVELS, resolveBrowserShortcut, stepBrowserZoom } from './browser-address.js'
 import type { BrowserZoomMode } from './browser-address.js'
+import {
+  browserKeyModifiers, createPointerMoveThrottler, createWheelCoalescer,
+  isMacBrowserClient, resolveRemoteKeyboardAction, scaleWheelDelta,
+} from './browser-input.js'
 import { browserPagePoint, useBrowserCanvas } from './useBrowserCanvas.js'
 import { useBrowserTabShowFullUrl } from './useBrowserTabUrlPreference.js'
 import { useManagedBrowser } from './useManagedBrowser.js'
-
-function modifiers(event: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): number {
-  return (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0)
-}
 
 /** 托管浏览器面板，支持标签管理、常驻地址栏、前端画布缩放与大视图切换。 */
 export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpanded }: {
@@ -30,9 +30,12 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   onToggleExpanded?: () => void
 }) {
   const showFullTabUrl = useBrowserTabShowFullUrl()
-  const { canvas, painted, onFrame, setPage } = useBrowserCanvas()
+  const fallbackToJpegRef = useRef<() => void>(undefined)
+  const handleCodecFallback = useCallback(() => { fallbackToJpegRef.current?.() }, [])
+  const { canvas, painted, onFrame, setPage } = useBrowserCanvas(handleCodecFallback)
   const browser = useManagedBrowser(canOperate, onFrame)
-  const { state, writer, connected, busy, error } = browser
+  fallbackToJpegRef.current = browser.fallbackToJpeg
+  const { state, writer, connected, busy, error, cursor } = browser
   const running = state?.status === 'running'
   const page = state?.page
   const tab = page?.tabs.find(item => item.id === page.activeTabId)
@@ -43,13 +46,26 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   const [zoom, setZoom] = useState<BrowserZoomMode>('fit')
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 })
   const stageRef = useRef<HTMLDivElement>(null)
+  const canvasRectRef = useRef<DOMRect | null>(null)
   const addressBar = useRef<BrowserAddressBarHandle>(null)
   const moreButton = useRef<HTMLButtonElement>(null)
   const focusPopover = useRef(false)
   const keyboard = useRef<HTMLTextAreaElement>(null)
   const composing = useRef(false)
-  const motion = useRef<{ action: BrowserControlAction; epoch: number }>(undefined)
-  const animation = useRef<number>(undefined)
+  const compositionEndedAt = useRef(-Infinity)
+  const clientIsMac = useRef<boolean | undefined>(undefined)
+  clientIsMac.current ??= isMacBrowserClient()
+  const sendRef = useRef<(action: BrowserControlAction, epoch?: number) => boolean>(() => false)
+  const wheelCoalescer = useRef<ReturnType<typeof createWheelCoalescer>>(undefined)
+  wheelCoalescer.current ??= createWheelCoalescer(item => {
+    sendRef.current({
+      kind: 'wheel', x: item.x, y: item.y, deltaX: item.deltaX, deltaY: item.deltaY, modifiers: item.modifiers,
+    }, item.pageEpoch)
+  })
+  const pointerMoveThrottler = useRef<ReturnType<typeof createPointerMoveThrottler>>(undefined)
+  pointerMoveThrottler.current ??= createPointerMoveThrottler(item => {
+    sendRef.current(item.action, item.pageEpoch)
+  })
   const primary = useRef<{ pointerId: number; button: 'left' | 'right' | 'middle'; clicks: number }>(undefined)
   const lastClick = useRef<{ time: number; x: number; y: number; button: number; clicks: number }>(undefined)
   const canSend = writer && connected && Boolean(page?.epoch)
@@ -65,21 +81,26 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     if (showPaste && (!running || !canPoint)) setShowPaste(false)
   }, [canPoint, running, showPaste])
   useEffect(() => () => {
-    if (animation.current !== undefined) cancelAnimationFrame(animation.current)
+    wheelCoalescer.current?.cancel()
+    pointerMoveThrottler.current?.cancel()
   }, [])
   useEffect(() => {
     primary.current = undefined
-    motion.current = undefined
+    wheelCoalescer.current?.cancel()
+    pointerMoveThrottler.current?.cancel()
     lastClick.current = undefined
     composing.current = false
     if (!canPoint) keyboard.current?.blur()
   }, [canPoint, page?.epoch])
 
-  // 仅读取舞台尺寸用于从「适应」无缝步进到最近的前端缩放档位，不改动 Chrome 窗口尺寸。
+  // 仅读取舞台尺寸用于从「适应」无缝步进到最近的前端缩放档位，不改动 Chrome 窗口尺寸；同时作废画布坐标缓存。
   useEffect(() => {
+    canvasRectRef.current = null
     const node = stageRef.current
     if (!node || typeof ResizeObserver === 'undefined') return
+    const invalidateRect = () => { canvasRectRef.current = null }
     const update = () => {
+      canvasRectRef.current = null
       const rect = node.getBoundingClientRect()
       setStageSize(current =>
         Math.abs(current.width - rect.width) < 1 && Math.abs(current.height - rect.height) < 1
@@ -90,13 +111,29 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     update()
     const observer = new ResizeObserver(update)
     observer.observe(node)
-    return () => observer.disconnect()
-  }, [running, expanded])
+    if (canvas.current) observer.observe(canvas.current)
+    node.addEventListener('scroll', invalidateRect, { passive: true })
+    window.addEventListener('resize', invalidateRect, { passive: true })
+    return () => {
+      observer.disconnect()
+      node.removeEventListener('scroll', invalidateRect)
+      window.removeEventListener('resize', invalidateRect)
+    }
+  }, [canvas, running, expanded, zoom, painted])
+
+  const getCanvasRect = useCallback((node: HTMLCanvasElement): DOMRect => {
+    const cached = canvasRectRef.current
+    if (cached && cached.width > 0 && cached.height > 0) return cached
+    const fresh = node.getBoundingClientRect()
+    if (fresh.width > 0 && fresh.height > 0) canvasRectRef.current = fresh
+    return fresh
+  }, [])
 
   const send = useCallback((action: BrowserControlAction, epoch?: number) => {
     if (!canSend) return false
     return browser.send(action, epoch)
   }, [browser, canSend])
+  sendRef.current = send
 
   const insertText = (text: string) => {
     if (!text) return false
@@ -121,12 +158,16 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   wheel.current = event => {
     const node = canvas.current
     if (!canPoint || !painted || !node) return
-    const point = browserPagePoint(node.getBoundingClientRect(), painted, event.clientX, event.clientY)
+    const point = browserPagePoint(getCanvasRect(node), painted, event.clientX, event.clientY)
     if (!point) return
     event.preventDefault()
-    const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? painted.height : 1
-    const limit = (value: number) => Math.max(-10_000, Math.min(10_000, value))
-    send({ kind: 'wheel', ...point, deltaX: limit(event.deltaX * scale), deltaY: limit(event.deltaY * scale), modifiers: modifiers(event) }, painted.pageEpoch)
+    wheelCoalescer.current?.push({
+      ...point,
+      deltaX: scaleWheelDelta(event.deltaX, event.deltaMode, painted.height),
+      deltaY: scaleWheelDelta(event.deltaY, event.deltaMode, painted.height),
+      modifiers: browserKeyModifiers(event),
+      pageEpoch: painted.pageEpoch,
+    })
   }
   useEffect(() => {
     const element = canvas.current
@@ -137,21 +178,15 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
 
   const pointer = (event: PointerEvent<HTMLCanvasElement>, phase: 'down' | 'up' | 'move') => {
     if (!canPoint || !painted || !event.isPrimary) return
-    const point = browserPagePoint(event.currentTarget.getBoundingClientRect(), painted, event.clientX, event.clientY)
+    const point = browserPagePoint(getCanvasRect(event.currentTarget), painted, event.clientX, event.clientY)
     if (!point) return
     event.preventDefault()
-    const base = { kind: 'pointer' as const, ...point, modifiers: modifiers(event), buttons: event.buttons & 7 }
+    const base = { kind: 'pointer' as const, ...point, modifiers: browserKeyModifiers(event), buttons: event.buttons & 7 }
     if (phase === 'move') {
-      motion.current = { action: { ...base, phase }, epoch: painted.pageEpoch }
-      animation.current ??= requestAnimationFrame(() => {
-        animation.current = undefined
-        const pending = motion.current
-        motion.current = undefined
-        if (pending) browser.send(pending.action, pending.epoch)
-      })
+      pointerMoveThrottler.current?.push({ action: { ...base, phase }, pageEpoch: painted.pageEpoch })
       return
     }
-    motion.current = undefined
+    pointerMoveThrottler.current?.cancel()
     if (phase === 'down') {
       if (primary.current) return
       const button = event.button === 0 ? 'left' : event.button === 1 ? 'middle' : event.button === 2 ? 'right' : undefined
@@ -178,16 +213,33 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   }
 
   const key = (event: KeyboardEvent<HTMLTextAreaElement>, phase: 'down' | 'up') => {
-    if (!canPoint || !painted || composing.current || event.nativeEvent.isComposing || ['Process', 'Dead'].includes(event.key) || event.keyCode === 229) return
-    const modifierBits = modifiers(event)
-    if ((event.metaKey || event.ctrlKey) && event.code === 'KeyV') return
-    if (event.shiftKey && event.key === 'Escape') { event.currentTarget.blur(); return }
+    if (!canPoint || !painted) return
+    const resolved = resolveRemoteKeyboardAction({
+      key: event.key,
+      code: event.code,
+      keyCode: event.keyCode,
+      altKey: event.altKey,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      shiftKey: event.shiftKey,
+      repeat: event.repeat,
+      isComposing: event.nativeEvent.isComposing,
+    }, {
+      phase,
+      composing: composing.current,
+      clientIsMac: Boolean(clientIsMac.current),
+      remotePlatform: state?.environment?.platform,
+      sinceCompositionEndMs: performance.now() - compositionEndedAt.current,
+    })
+    if (resolved.kind === 'ignore') return
+    if (resolved.kind === 'blur') { event.currentTarget.blur(); return }
     event.preventDefault()
     event.stopPropagation()
-    const text = phase === 'down' && !(modifierBits & 7) && Array.from(event.key).length === 1 ? event.key : undefined
-    send({ kind: 'key', phase, key: event.key, code: event.code, keyCode: event.keyCode, modifiers: modifierBits,
-      ...(phase === 'down' ? { repeat: event.repeat, text } : {}),
-    }, painted.pageEpoch)
+    if (resolved.kind === 'copy') {
+      send({ kind: 'copy' }, painted.pageEpoch)
+      return
+    }
+    send(resolved.action, painted.pageEpoch)
   }
 
   const handlePanelKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -383,13 +435,10 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
                     {canOperate && <>
                       {writer && <DropdownMenuSeparator />}
                       <DropdownMenuItem className="text-destructive" disabled={busy} onSelect={() => {
-                        const message = state.activeMode === 'attach'
-                          ? '确定断开与本机浏览器的连接？所有观看和控制连接将关闭，不会关闭你正在运行的浏览器。'
-                          : '确定停止 Gateway 上的共享浏览器？所有观看和控制连接将断开。'
-                        if (window.confirm(message)) void browser.stop()
+                        if (window.confirm('确定停止 Gateway 上的共享浏览器？所有观看和控制连接将断开。')) void browser.stop()
                       }}>
                         <Power className="size-4" aria-hidden="true" />
-                        {state.activeMode === 'attach' ? '断开浏览器连接' : '停止共享浏览器'}
+                        停止共享浏览器
                       </DropdownMenuItem>
                     </>}
                   </DropdownMenuContent>
@@ -450,11 +499,6 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
           <Globe className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <p className="font-medium">{state?.status === 'unavailable' && !state.environment ? '浏览器已停用'
             : state ? browserProcessLabels[state.status] : error ? '无法读取浏览器状态' : '正在读取浏览器状态…'}</p>
-          {state?.status === 'starting' && state.selection.mode === 'attach' && (
-            <p className="max-w-sm text-xs text-muted-foreground">
-              正在连接本机浏览器…如浏览器弹出「允许远程调试」确认框，请点击允许。
-            </p>
-          )}
           {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
           {state && state.environment && state.environment.browsers.length > 0 && (
             <BrowserSelector
@@ -469,7 +513,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
             <p>浏览器运行在 Gateway 主机，授权用户共享网页和登录状态。</p>
             {!canOperate && <p>请等待有操作权限的用户启动浏览器。</p>}
           </div>}
-          {state && (state.status === 'unavailable' || state.status === 'error') && !state.environment?.browsers.length && <div className="text-xs text-muted-foreground">
+          {state && (state.status === 'unavailable' || state.status === 'error') && <div className="text-xs text-muted-foreground">
             <BrowserEnvironmentDetails state={state} />
           </div>}
           <div className="flex flex-wrap justify-center gap-2">
@@ -478,11 +522,9 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
               disabled={busy || state.status === 'unavailable' && !state.environment} onClick={() => void browser.detect()}>重新检测</Button>}
             {canOperate && (state?.status === 'stopped' || state?.status === 'error') && <Button type="button" size="sm" disabled={busy}
               onClick={() => void browser.startAndTakeOver()}>
-              {state.selection.mode === 'attach'
-                ? (state.status === 'error' ? '重试连接' : '连接并接管')
-                : (state.status === 'error' ? '重试启动' : '启动并接管')}
+              {state.status === 'error' ? '重试启动' : '启动并接管'}
             </Button>}
-            {canOperate && state?.status === 'error' && state.selection.mode === 'managed' && <Button type="button" variant="outline" size="sm" disabled={busy}
+            {canOperate && state?.status === 'error' && <Button type="button" variant="outline" size="sm" disabled={busy}
               onClick={() => void browser.stop()}>重试回收</Button>}
           </div>
         </div>
@@ -516,7 +558,10 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
             ref={canvas}
             aria-label="共享网页画面"
             className="absolute inset-0 size-full touch-none"
-            style={{ visibility: painted && !dialog ? 'visible' : 'hidden' }}
+            style={{
+              visibility: painted && !dialog ? 'visible' : 'hidden',
+              cursor: canPoint ? cursor : 'default',
+            }}
             onPointerDown={event => pointer(event, 'down')}
             onPointerUp={event => pointer(event, 'up')}
             onPointerCancel={event => pointer(event, 'up')}
@@ -536,6 +581,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
             onCompositionEnd={event => {
               if (composing.current && canPoint) insertText(event.data)
               composing.current = false
+              compositionEndedAt.current = performance.now()
               event.currentTarget.value = ''
             }}
             onBlur={() => { composing.current = false; if (keyboard.current) keyboard.current.value = '' }}

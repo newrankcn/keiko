@@ -21,7 +21,7 @@ export interface BrowserCdpSendOptions {
   readonly timeoutMs?: number
 }
 
-/** 管道与回环 WebSocket 共用的 CDP 传输契约；上层页面会话不关心底层承载方式。 */
+/** 私有管道的 CDP 传输契约；上层页面会话不关心底层 I/O 细节。 */
 export interface BrowserCdpTransport {
   readonly signal: AbortSignal
   send<T = unknown>(

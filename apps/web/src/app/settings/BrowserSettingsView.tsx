@@ -98,11 +98,11 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
       </section>
 
       {state?.environment && state.environment.browsers.length > 0 && (
-        <section aria-label="默认浏览器与接入方式" className="space-y-3">
+        <section aria-label="默认浏览器" className="space-y-3">
           <div className="border-b border-border pb-3">
-            <h2 className="text-sm font-semibold">默认浏览器与接入方式</h2>
+            <h2 className="text-sm font-semibold">默认浏览器</h2>
             <p className="mt-1 text-xs text-muted-foreground">
-              选择宿主机已安装的默认浏览器及接入方式；零复制直连复用当前浏览器数据，修改后即时生效。
+              选择 Gateway 宿主机已安装的默认浏览器，启动时使用独立持久 Profile，修改后即时生效。
             </p>
           </div>
           <div className="rounded-xl border border-border bg-card p-4">

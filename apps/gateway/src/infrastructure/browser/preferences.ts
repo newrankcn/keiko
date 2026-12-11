@@ -1,13 +1,11 @@
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import type { BrowserConnectionMode } from '@keiko/protocol/gateway'
 
-/** 持久化在 <dataRoot>/config/browser.json 的用户浏览器选择，不存放宿主机路径或调试端口。 */
+/** 持久化在 <dataRoot>/config/browser.json 的用户默认浏览器选择，不存放宿主机路径。 */
 export interface BrowserPreferences {
   readonly version: 1
   readonly browserId?: string
-  readonly mode?: BrowserConnectionMode
 }
 
 const BROWSER_ID = /^[a-z0-9_-]{1,64}$/
@@ -25,8 +23,7 @@ export function readBrowserPreferences(filePath: string): BrowserPreferences | n
     if (record.version !== 1) return null
     const browserId = typeof record.browserId === 'string' && BROWSER_ID.test(record.browserId)
       ? record.browserId : undefined
-    const mode = record.mode === 'attach' || record.mode === 'managed' ? record.mode : undefined
-    return { version: 1, ...(browserId ? { browserId } : {}), ...(mode ? { mode } : {}) }
+    return { version: 1, ...(browserId ? { browserId } : {}) }
   } catch {
     return null
   }

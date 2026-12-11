@@ -4,7 +4,6 @@ import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { vi } from 'vitest'
 import type { BrowserCandidateView, BrowserEnvironmentDiagnostics, BrowserProduct } from '@keiko/protocol/gateway'
-import type { LocalBrowserAttachEndpoint } from '../../src/infrastructure/browser/attach.js'
 import { BrowserCdpPipe } from '../../src/infrastructure/browser/cdp-pipe.js'
 import type { BrowserDiscovery } from '../../src/infrastructure/browser/environment.js'
 import { ManagedBrowser } from '../../src/infrastructure/browser/managed-browser.js'
@@ -20,8 +19,6 @@ const defaultCandidate: BrowserCandidateView = {
   name: 'Google Chrome',
   version: '158.0.0.0',
   isSystemDefault: true,
-  attachReady: false,
-  managedReady: true,
 }
 
 const environment: BrowserEnvironmentDiagnostics = {
@@ -75,32 +72,18 @@ export function createManagedBrowserFixture(
   const discover = vi.fn(async (): Promise<BrowserDiscovery> => defaultDiscovery)
   const cleanup = vi.fn(async (_cdp: BrowserCdpPipe) => undefined)
   const verify = vi.fn(async (_cdp: BrowserCdpPipe) => undefined)
-  const attachCleanup = vi.fn(async (_cdp: BrowserCdpPipe) => undefined)
   const commands: Array<{ id: number; method: string; sessionId?: string; params?: unknown }> = []
   const launch = vi.fn((_paths: unknown, _executable: string, _product?: BrowserProduct) => {
     const cdp = createMockCdpPipe(commands)
     return {
-      mode: 'managed' as const,
       cdp,
       verify: () => verify(cdp),
       close: async () => { cdp.close(); await cleanup(cdp) },
     }
   })
-  const attach = vi.fn((_endpoint: LocalBrowserAttachEndpoint) => {
-    const cdp = createMockCdpPipe(commands)
-    return {
-      mode: 'attach' as const,
-      cdp,
-      verify: () => verify(cdp),
-      close: async () => { cdp.close(); await attachCleanup(cdp) },
-    }
-  })
-  const effectiveSettings = settings?.mode !== undefined || settings?.executablePath !== undefined
-    ? settings
-    : { mode: 'managed' as const, ...settings }
-  const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot }), effectiveSettings, { discover, launch, attach })
+  const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot }), settings, { discover, launch })
   const dispose = () => {
     if (ownRoot) rmSync(ownRoot, { recursive: true, force: true })
   }
-  return { browser, discover, launch, attach, cleanup, attachCleanup, verify, commands, environment, dataRoot, dispose }
+  return { browser, discover, launch, cleanup, verify, commands, environment, dataRoot, dispose }
 }

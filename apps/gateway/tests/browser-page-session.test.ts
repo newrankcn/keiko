@@ -1,9 +1,10 @@
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
-import { decodeBrowserFrame } from '@keiko/protocol/gateway'
-import type { BrowserControlAction } from '@keiko/protocol/gateway'
+import { decodeBrowserFrame, decodeBrowserStreamFrame } from '@keiko/protocol/gateway'
+import type { BrowserControlAction, BrowserStreamServerMessage } from '@keiko/protocol/gateway'
 import { BrowserCdpPipe } from '../src/infrastructure/browser/cdp-pipe.js'
-import { BrowserPageSession } from '../src/infrastructure/browser/page-session.js'
+import { BrowserPageSession, type BrowserPageSessionOptions } from '../src/infrastructure/browser/page-session.js'
+import type { ParsedH264AccessUnit } from '../src/infrastructure/browser/video-stream.js'
 
 const primary = { type: 'page', targetId: 'first', url: 'https://example.com/', title: '主页' }
 const second = { type: 'page', targetId: 'second', url: 'about:blank', title: '新标签' }
@@ -13,7 +14,7 @@ const actor = { userId: 'user', label: '操作员', authenticationId: 'login', p
 
 type Command = { id: number; method: string; sessionId?: string; params?: Record<string, unknown> }
 
-function browser() {
+function browser(sessionOptions?: BrowserPageSessionOptions) {
   const commands: Command[] = []
   const outgoing = new PassThrough()
   const incoming = new PassThrough()
@@ -40,7 +41,7 @@ function browser() {
     })
   })
   const pipe = new BrowserCdpPipe(outgoing, incoming)
-  const session = new BrowserPageSession(pipe, () => undefined, fail)
+  const session = new BrowserPageSession(pipe, () => undefined, fail, undefined, sessionOptions)
   const frame = (sessionId: string, timestamp: number, deviceWidth = 1280) => emit('Page.screencastFrame', {
     data: jpeg, sessionId: 1, metadata: { timestamp, deviceWidth, deviceHeight: 800 },
   }, sessionId)
@@ -50,7 +51,7 @@ function browser() {
     const close = vi.fn()
     const stream = session.access.connect(ticket, origin, close)
     const control = (action: BrowserControlAction, pageEpoch = session.page.epoch) => session.control(stream.id, { pageEpoch, action })
-    return { control, close }
+    return { streamId: stream.id, control, close }
   }
   return { commands, emit, frame, reply, connect, pipe, session, fail, intercept: (fn: typeof intercept) => { intercept = fn } }
 }
@@ -318,45 +319,124 @@ describe('BrowserPageSession', () => {
     }
   })
 
-  it('avoids self-mirroring workbench tabs on initial attach and detaches cleanly on close', async () => {
-    const outgoing = new PassThrough()
-    const incoming = new PassThrough()
-    const commands: Command[] = []
-    const write = (value: object) => incoming.write(Buffer.from(JSON.stringify(value) + '\0'))
-    outgoing.on('data', (chunk: Buffer) => {
-      const command = JSON.parse(chunk.subarray(0, -1).toString('utf8')) as Command
-      commands.push(command)
-      queueMicrotask(() => {
-        if (command.method === 'Target.getTargets') {
-          write({
-            id: command.id,
-            result: {
-              targetInfos: [
-                { type: 'page', targetId: 'keiko-tab', url: 'http://localhost:16270/sessions/1', title: 'Keiko' },
-                { type: 'page', targetId: 'work-tab', url: 'https://docs.example.com/', title: '文档' },
-              ],
-            },
-          })
-        } else if (command.method === 'Target.attachToTarget') {
-          write({ id: command.id, result: { sessionId: `session-${command.params!.targetId}` } })
-        } else {
-          write({ id: command.id, sessionId: command.sessionId, result: {} })
-        }
-      })
-    })
-    const pipe = new BrowserCdpPipe(outgoing, incoming)
-    const session = new BrowserPageSession(pipe, () => undefined, vi.fn(), undefined, {
-      avoidOrigins: ['http://localhost:16270'],
-    })
+  it('detaches cleanly from the active page on close', async () => {
+    const { session, pipe, commands } = browser()
     try {
       await session.start()
-      expect(session.page.activeTabId).toBe('work-tab')
+      expect(session.page.activeTabId).toBe('first')
       await session.close()
       expect(commands).toContainEqual(expect.objectContaining({
         method: 'Target.detachFromTarget',
-        params: { sessionId: 'session-work-tab' },
+        params: { sessionId: 'session-first' },
       }))
     } finally {
+      pipe.close()
+    }
+  })
+
+  it('coalesces queued wheel deltas, emits clipboard text on copy and probes cursor styles out-of-band', async () => {
+    const { session, pipe, frame, commands, reply, connect, intercept } = browser({ hostPlatform: 'linux' })
+    let releaseFirstWheel: (() => void) | undefined
+    let wheelCalls = 0
+    intercept(command => {
+      if (command.method === 'Input.dispatchMouseEvent' && command.params?.type === 'mouseWheel') {
+        wheelCalls++
+        if (wheelCalls === 1) {
+          releaseFirstWheel = () => reply(command)
+          return true
+        }
+      }
+      if (command.method === 'Runtime.evaluate') {
+        const expr = String(command.params?.expression ?? '')
+        if (expr.includes('getSelection')) {
+          reply(command, { result: { value: '云端复制文本' } })
+          return true
+        }
+        if (expr.includes('elementFromPoint')) {
+          reply(command, { result: { value: 'pointer' } })
+          return true
+        }
+      }
+      return false
+    })
+    try {
+      await session.start()
+      frame('session-first', 100)
+      const { streamId, control } = await connect('ergonomics-client')
+      const events: BrowserStreamServerMessage[] = []
+      const unregister = session.registerControlEvents(streamId, message => events.push(message))
+      try {
+        const firstWheel = control({ kind: 'wheel', x: 100, y: 100, deltaX: 0, deltaY: 30, modifiers: 0 })
+        await vi.waitFor(() => expect(releaseFirstWheel).toBeDefined())
+        const secondWheel = control({ kind: 'wheel', x: 110, y: 120, deltaX: 5, deltaY: 40, modifiers: 0 })
+        const thirdWheel = control({ kind: 'wheel', x: 115, y: 130, deltaX: 10, deltaY: 60, modifiers: 0 })
+        releaseFirstWheel?.()
+        await Promise.all([firstWheel, secondWheel, thirdWheel])
+
+        const wheels = commands
+          .filter(command => command.method === 'Input.dispatchMouseEvent' && command.params?.type === 'mouseWheel')
+          .map(command => command.params)
+        expect(wheels).toEqual([
+          expect.objectContaining({ deltaX: 0, deltaY: 30 }),
+          expect.objectContaining({ x: 115, y: 130, deltaX: 15, deltaY: 100 }),
+        ])
+
+        await control({ kind: 'copy' })
+        expect(events).toContainEqual({ type: 'clipboard', text: '云端复制文本' })
+
+        await control({ kind: 'pointer', phase: 'move', x: 200, y: 200, buttons: 0, modifiers: 0 })
+        await vi.waitFor(() => expect(events).toContainEqual({ type: 'cursor', cursor: 'pointer' }))
+      } finally {
+        unregister()
+      }
+    } finally {
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it('starts Linux Xvfb H.264 capture on demand, skips CDP screencast until a JPEG viewer joins, and falls back safely on encoder exit', async () => {
+    let emitVideo!: (unit: ParsedH264AccessUnit) => void
+    let failVideo!: () => void
+    const setActive = vi.fn()
+    const closeCapture = vi.fn()
+    const { session, pipe, commands, fail } = browser({
+      videoSource: { display: ':99', xauthPath: '/tmp/x.auth', width: 1280, height: 800, ffmpegExecutable: '/usr/bin/ffmpeg' },
+      createVideoCapture: (_source, onFrame, onFailure) => {
+        emitVideo = onFrame
+        failVideo = onFailure
+        return { setActive, close: closeCapture }
+      },
+    })
+    try {
+      await session.start()
+      expect(session.supportsCodec('h264')).toBe(true)
+      expect(session.page.viewport).toEqual({ width: 1280, height: 800 })
+      // 具备 H.264 能力且无 JPEG 观众时，不主动开启 CDP Screencast。
+      expect(commands.some(command => command.method === 'Page.startScreencast')).toBe(false)
+
+      const videoPackets: Uint8Array[] = []
+      const h264Close = vi.fn()
+      session.frames.subscribe({ bufferedAmount: 0, send: packet => videoPackets.push(packet), close: h264Close }, 'h264')
+      expect(setActive).toHaveBeenCalledWith(true)
+
+      emitVideo({ keyFrame: true, data: Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x65, 0x88) })
+      expect(decodeBrowserStreamFrame(videoPackets[0]!)).toMatchObject({ codec: 'h264', keyFrame: true, width: 1280, height: 800 })
+
+      // 加入 JPEG 观众后才按需开启 CDP Screencast，离开后自动关闭。
+      const unsubJpeg = session.frames.subscribe({ bufferedAmount: 0, send: () => undefined, close: () => undefined }, 'jpeg')
+      await vi.waitFor(() => expect(commands.some(command => command.method === 'Page.startScreencast')).toBe(true))
+      unsubJpeg()
+      await vi.waitFor(() => expect(commands.some(command => command.method === 'Page.stopScreencast')).toBe(true))
+
+      // 编码进程异常退出时仅断开 H.264 连接促使其回退 JPEG，不熔断浏览器本身。
+      failVideo()
+      expect(session.supportsCodec('h264')).toBe(false)
+      expect(h264Close).toHaveBeenCalledOnce()
+      expect(fail).not.toHaveBeenCalled()
+      expect(closeCapture).toHaveBeenCalled()
+    } finally {
+      await session.close()
       pipe.close()
     }
   })

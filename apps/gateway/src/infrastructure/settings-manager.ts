@@ -243,7 +243,7 @@ function validateBrowserSettings(value: unknown): void {
   const invalid = (message: string) => { throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, message) }
   if (!isPlainObject(value)) return invalid('browser must be an object')
   for (const key of Object.keys(value)) {
-    if (!['enabled', 'executablePath', 'product', 'mode', 'idleShutdownMinutes'].includes(key)) {
+    if (!['enabled', 'executablePath', 'product', 'idleShutdownMinutes'].includes(key)) {
       return invalid('Unknown field in browser settings')
     }
   }
@@ -255,9 +255,6 @@ function validateBrowserSettings(value: unknown): void {
   }
   if (value.product !== undefined && !['chrome', 'edge', 'chromium'].includes(value.product as string)) {
     return invalid('browser.product must be "chrome", "edge" or "chromium"')
-  }
-  if (value.mode !== undefined && value.mode !== 'attach' && value.mode !== 'managed') {
-    return invalid('browser.mode must be "attach" or "managed"')
   }
   const idle = value.idleShutdownMinutes
   if (idle !== undefined && (typeof idle !== 'number' || !Number.isSafeInteger(idle) || idle < 0)) {
