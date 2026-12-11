@@ -1,22 +1,18 @@
 import { execFile } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, lstat, readFile, readlink, realpath, stat } from 'node:fs/promises'
-import { createConnection } from 'node:net'
+import { access, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir, release } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import type {
-  BrowserCandidateView, BrowserConnectionMode, BrowserEnvironmentDiagnostics,
+  BrowserCandidateView, BrowserEnvironmentDiagnostics,
   BrowserEnvironmentIssue, BrowserProduct, BrowserSelectionView,
 } from '@keiko/protocol/gateway'
-import type { LocalBrowserAttachEndpoint } from './attach.js'
 
 const executeFile = promisify(execFile)
-const DEVTOOLS_WS_PATH = /^\/devtools\/browser\/[A-Za-z0-9_-]{1,128}$/
-const MAX_ACTIVE_PORT_BYTES = 512
-const PORT_PROBE_TIMEOUT_MS = 250
 const MIN_CHROMIUM_MAJOR = 136
 const LINUX_XVFB_CANDIDATES = ['/usr/bin/Xvfb', '/usr/local/bin/Xvfb'] as const
+const LINUX_FFMPEG_CANDIDATES = ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'] as const
 const LOCAL_X11_DISPLAY = /^:(\d{1,5})(?:\.\d{1,3})?$/
 const LINUX_BROWSER_VERSION = /^(Google Chrome|Microsoft Edge|Chromium)\s+(\d+\.\d+\.\d+\.\d+)(?:\s|$)/i
 
@@ -28,7 +24,6 @@ interface MacBrowserCatalogEntry {
   readonly executableName: string
   readonly bundleIds: readonly string[]
   readonly signature: string
-  readonly userDataRelativePath: string
 }
 
 interface LinuxBrowserCatalogEntry {
@@ -37,7 +32,6 @@ interface LinuxBrowserCatalogEntry {
   readonly name: string
   readonly executablePaths: readonly string[]
   readonly desktopIds: readonly string[]
-  readonly userDataRelativePath: string
 }
 
 const LINUX_BROWSERS: readonly LinuxBrowserCatalogEntry[] = [
@@ -47,7 +41,6 @@ const LINUX_BROWSERS: readonly LinuxBrowserCatalogEntry[] = [
     name: 'Google Chrome',
     executablePaths: ['/usr/bin/google-chrome-stable', '/usr/bin/google-chrome'],
     desktopIds: ['google-chrome.desktop', 'google-chrome-stable.desktop'],
-    userDataRelativePath: path.join('.config', 'google-chrome'),
   },
   {
     id: 'edge',
@@ -55,7 +48,6 @@ const LINUX_BROWSERS: readonly LinuxBrowserCatalogEntry[] = [
     name: 'Microsoft Edge',
     executablePaths: ['/usr/bin/microsoft-edge-stable', '/usr/bin/microsoft-edge'],
     desktopIds: ['microsoft-edge.desktop', 'microsoft-edge-stable.desktop'],
-    userDataRelativePath: path.join('.config', 'microsoft-edge'),
   },
   {
     id: 'chromium',
@@ -63,7 +55,6 @@ const LINUX_BROWSERS: readonly LinuxBrowserCatalogEntry[] = [
     name: 'Chromium',
     executablePaths: ['/usr/bin/chromium', '/usr/bin/chromium-browser'],
     desktopIds: ['chromium.desktop', 'chromium-browser.desktop'],
-    userDataRelativePath: path.join('.config', 'chromium'),
   },
 ]
 
@@ -76,7 +67,6 @@ const MAC_BROWSERS: readonly MacBrowserCatalogEntry[] = [
     executableName: 'Google Chrome',
     bundleIds: ['com.google.chrome'],
     signature: 'identifier "com.google.Chrome" and anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV"',
-    userDataRelativePath: path.join('Google', 'Chrome'),
   },
   {
     id: 'edge',
@@ -86,32 +76,34 @@ const MAC_BROWSERS: readonly MacBrowserCatalogEntry[] = [
     executableName: 'Microsoft Edge',
     bundleIds: ['com.microsoft.edgemac'],
     signature: 'identifier "com.microsoft.edgemac" and anchor apple generic and certificate leaf[subject.OU] = "UBF8T346G9"',
-    userDataRelativePath: 'Microsoft Edge',
   },
 ]
 
-/** 单个已发现浏览器的内部完整元数据；executable 与 attachEndpoint 不经 HTTP 返回。 */
+/** 单个已发现浏览器的内部完整元数据；executable 不经 HTTP 返回。 */
 export interface DiscoveredBrowserCandidate {
   readonly view: BrowserCandidateView
   readonly executable: string
-  readonly attachEndpoint?: LocalBrowserAttachEndpoint
 }
 
-/** 内部探测结果：同时包含对外脱敏诊断与内部候选可执行/直连端点。 */
+/** 内部探测结果：同时包含对外脱敏诊断与内部候选可执行路径。 */
 export interface BrowserDiscovery {
   readonly environment: BrowserEnvironmentDiagnostics
   readonly candidates: readonly DiscoveredBrowserCandidate[]
   readonly baseIssues: readonly BrowserEnvironmentIssue[]
   readonly interactive: boolean
+  /** Linux 私有 Xvfb 可用的本地 ffmpeg 绝对路径（支持 x11grab + libx264）；绝不经 HTTP 暴露。 */
+  readonly ffmpegExecutable?: string
 }
 
-/** 根据当前探测结果与用户偏好解析出的生效选择与可执行目标。 */
+/** 根据当前探测结果与用户偏好解析出的生效选择与受管启动目标。 */
 export interface ResolvedBrowserSelection {
   readonly selection: BrowserSelectionView
   readonly environment: BrowserEnvironmentDiagnostics
-  readonly target?:
-    | { readonly mode: 'attach'; readonly endpoint: LocalBrowserAttachEndpoint; readonly candidate: DiscoveredBrowserCandidate }
-    | { readonly mode: 'managed'; readonly executable: string; readonly product: BrowserProduct; readonly candidate: DiscoveredBrowserCandidate }
+  readonly target?: {
+    readonly executable: string
+    readonly product: BrowserProduct
+    readonly candidate: DiscoveredBrowserCandidate
+  }
 }
 
 async function systemOutput(
@@ -174,108 +166,6 @@ export function parseLocalX11DisplayNumber(display: string | undefined): number 
   return Number.isInteger(value) && value >= 0 && value <= 65535 ? value : null
 }
 
-/** 解析 Chromium 写入的 DevToolsActivePort 两行文本，拒绝非法端口与路径。 */
-export function parseDevToolsActivePort(content: string): { readonly port: number; readonly wsPath: string } | null {
-  const lines = content.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
-  if (lines.length < 2) return null
-  const portText = lines[0]!
-  const wsPath = lines[1]!
-  if (!/^\d{1,5}$/.test(portText)) return null
-  const port = Number(portText)
-  if (!Number.isInteger(port) || port < 1 || port > 65535 || !DEVTOOLS_WS_PATH.test(wsPath)) return null
-  return { port, wsPath }
-}
-
-/** 仅向 127.0.0.1 发起短时 TCP 探活，确认端口处于监听且不触发 WebSocket 授权弹窗。 */
-async function isLoopbackPortListening(port: number): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    let settled = false
-    const finish = (value: boolean) => {
-      if (settled) return
-      settled = true
-      socket.destroy()
-      resolve(value)
-    }
-    const socket = createConnection({ host: '127.0.0.1', port })
-    socket.setTimeout(PORT_PROBE_TIMEOUT_MS, () => finish(false))
-    socket.once('connect', () => finish(true))
-    socket.once('error', () => finish(false))
-  })
-}
-
-/** 单个用户目录 DevToolsActivePort 探活结果：明确区分未开启与操作系统拒绝读取（如 macOS EPERM）。 */
-export type DevToolsActivePortProbeResult =
-  | { readonly status: 'ready'; readonly endpoint: LocalBrowserAttachEndpoint }
-  | { readonly status: 'permission-denied' }
-  | { readonly status: 'not-enabled' }
-
-/** 解析 Chromium 在用户目录创建的 SingletonLock 符号链接（格式 <hostname>-<pid>）。 */
-export function parseSingletonLockPid(target: string): number | null {
-  const match = /-(\d+)$/.exec(target.trim())
-  if (!match) return null
-  const pid = Number(match[1])
-  return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff ? pid : null
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
-/** 校验指定浏览器主进程 PID 确实正在 127.0.0.1:<port> 监听，避免不同浏览器的过期 DevToolsActivePort 撞端口误判。 */
-async function isBrowserPidListeningOnPort(userDataDir: string, port: number): Promise<boolean> {
-  if (process.platform === 'darwin' || process.platform === 'linux') {
-    let lockTarget: string
-    try {
-      lockTarget = await readlink(path.join(userDataDir, 'SingletonLock'))
-    } catch {
-      return false
-    }
-    const pid = parseSingletonLockPid(lockTarget)
-    if (!pid || !isProcessAlive(pid)) return false
-    if (process.platform === 'darwin') {
-      try {
-        const { stdout } = await executeFile('/usr/sbin/lsof', ['-nP', '-a', '-p', String(pid), `-iTCP:${port}`, '-sTCP:LISTEN'], {
-          encoding: 'utf8', timeout: 3000, maxBuffer: 32 * 1024,
-        })
-        return stdout.includes(`127.0.0.1:${port}`) || stdout.includes(`[::1]:${port}`) || stdout.includes(`*:${port}`)
-      } catch (error) {
-        // lsof 在目标进程未监听该端口时以退出码 1 结束；仅在命令不存在时才退回通用回环探测。
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false
-      }
-    }
-  }
-  return isLoopbackPortListening(port)
-}
-
-/** 读取并校验当前用户目录中的 DevToolsActivePort；不接触任何业务 Cookie 或 Profile 数据。 */
-export async function probeDevToolsActivePort(
-  userDataDir: string,
-  product: BrowserProduct,
-  checkPort: (port: number, dir: string) => Promise<boolean> = (port, dir) => isBrowserPidListeningOnPort(dir, port),
-): Promise<DevToolsActivePortProbeResult> {
-  const portFile = path.join(userDataDir, 'DevToolsActivePort')
-  try {
-    const status = await lstat(portFile)
-    const uid = process.getuid?.()
-    if (!status.isFile() || (uid !== undefined && status.uid !== uid) || status.size <= 0 || status.size > MAX_ACTIVE_PORT_BYTES) {
-      return { status: 'not-enabled' }
-    }
-    const parsed = parseDevToolsActivePort(await readFile(portFile, 'utf8'))
-    if (!parsed) return { status: 'not-enabled' }
-    if (!await checkPort(parsed.port, userDataDir)) return { status: 'not-enabled' }
-    return { status: 'ready', endpoint: { product, port: parsed.port, wsPath: parsed.wsPath } }
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    if (code === 'EPERM' || code === 'EACCES') return { status: 'permission-denied' }
-    return { status: 'not-enabled' }
-  }
-}
-
 /** 从 macOS LaunchServices 读取系统默认 HTTP(S) 浏览器 Bundle ID（小写）。 */
 export async function detectMacSystemDefaultBundleId(): Promise<string | undefined> {
   const plistPath = path.join(homedir(), 'Library', 'Preferences', 'com.apple.LaunchServices', 'com.apple.launchservices.secure.plist')
@@ -301,14 +191,13 @@ export function sortBrowserCandidates<T extends { readonly view: Pick<BrowserCan
   return [...candidates].sort((left, right) => Number(right.view.isSystemDefault) - Number(left.view.isSystemDefault))
 }
 
-/** 将探测结果与用户偏好合并为最终生效的浏览器选择、诊断和启动/直连目标。 */
+/** 将探测结果与用户偏好合并为最终生效的默认浏览器选择、诊断和受管启动目标。 */
 export function resolveBrowserSelection(
   discovery: BrowserDiscovery,
   preferred: {
     readonly browserId?: string
     readonly product?: BrowserProduct
-    readonly mode: BrowserConnectionMode
-  },
+  } = {},
 ): ResolvedBrowserSelection {
   const candidates = discovery.candidates
   const chosen = (preferred.browserId ? candidates.find(item => item.view.id === preferred.browserId) : undefined)
@@ -319,7 +208,7 @@ export function resolveBrowserSelection(
   const issues: BrowserEnvironmentIssue[] = [...discovery.baseIssues]
   if (!chosen) {
     return {
-      selection: { browserId: null, mode: preferred.mode },
+      selection: { browserId: null },
       environment: {
         ...discovery.environment,
         browser: null,
@@ -329,23 +218,12 @@ export function resolveBrowserSelection(
     }
   }
 
-  const effectiveMode: BrowserConnectionMode = chosen.view.id === 'custom' ? 'managed' : preferred.mode
-  let target: ResolvedBrowserSelection['target']
-  if (effectiveMode === 'attach') {
-    if (chosen.attachEndpoint) {
-      target = { mode: 'attach', endpoint: chosen.attachEndpoint, candidate: chosen }
-    } else {
-      const attachIssue: BrowserEnvironmentIssue = chosen.view.attachIssue === 'permission-denied'
-        ? 'remote-debugging-permission-denied'
-        : 'remote-debugging-not-enabled'
-      if (!issues.includes(attachIssue)) issues.push(attachIssue)
-    }
-  } else if (chosen.view.managedReady) {
-    target = { mode: 'managed', executable: chosen.executable, product: chosen.view.product, candidate: chosen }
-  }
+  const target = discovery.interactive
+    ? { executable: chosen.executable, product: chosen.view.product, candidate: chosen }
+    : undefined
 
   return {
-    selection: { browserId: chosen.view.id, mode: effectiveMode },
+    selection: { browserId: chosen.view.id },
     environment: {
       ...discovery.environment,
       browser: { product: chosen.view.product, version: chosen.view.version },
@@ -418,6 +296,34 @@ export async function detectLinuxDisplay(): Promise<
   return { kind: 'missing' }
 }
 
+/** 探测 Linux 可用于 Xvfb 零延迟 H.264 编码的本地 ffmpeg（需同时具备 x11grab 与 libx264）。 */
+export async function detectLinuxVideoEncoder(): Promise<string | undefined> {
+  const cleanEnv = {
+    HOME: homedir(),
+    LANG: 'C',
+    PATH: '/usr/local/bin:/usr/bin:/bin',
+  }
+  for (const candidate of LINUX_FFMPEG_CANDIDATES) {
+    let resolved: string
+    try {
+      resolved = await realpath(candidate)
+      const info = await stat(resolved)
+      if (!info.isFile() || (info.mode & 0o002) !== 0) continue
+      await access(resolved, constants.X_OK)
+    } catch {
+      continue
+    }
+    const [encoders, formats] = await Promise.all([
+      systemOutput(resolved, ['-hide_banner', '-encoders'], 256 * 1024, cleanEnv),
+      systemOutput(resolved, ['-hide_banner', '-formats'], 256 * 1024, cleanEnv),
+    ])
+    if (encoders && /\blibx264\b/.test(encoders) && formats && /\bx11grab\b/.test(formats)) {
+      return resolved
+    }
+  }
+  return undefined
+}
+
 async function hasSetuidChromeSandbox(executable: string): Promise<boolean> {
   try {
     const info = await stat(path.join(path.dirname(executable), 'chrome-sandbox'))
@@ -481,15 +387,17 @@ async function discoverLinuxBrowser(
   host: Pick<BrowserEnvironmentDiagnostics, 'platform' | 'arch' | 'osVersion'>,
   executablePath?: string,
 ): Promise<BrowserDiscovery> {
-  const [osReleaseRaw, display, defaultDesktopId] = await Promise.all([
+  const [osReleaseRaw, display, defaultDesktopId, ffmpegExecutable] = await Promise.all([
     readFile('/etc/os-release', 'utf8').catch(() => ''),
     detectLinuxDisplay(),
     detectLinuxSystemDefaultDesktopId(),
+    detectLinuxVideoEncoder(),
   ])
   const distribution = parseLinuxOsRelease(osReleaseRaw)
   const baseIssues: BrowserEnvironmentIssue[] = []
   const displayReady = display.kind !== 'missing'
   if (!displayReady) baseIssues.push('virtual-display-missing')
+  const videoEnabled = display.kind === 'xvfb' && ffmpegExecutable !== undefined
 
   const discovered: DiscoveredBrowserCandidate[] = []
   let incompatible = false
@@ -506,8 +414,6 @@ async function discoverLinuxBrowser(
           name: `${entry.name}（自定义路径）`,
           version: inspected.version,
           isSystemDefault: Boolean(defaultDesktopId && entry.desktopIds.includes(defaultDesktopId)),
-          attachReady: false,
-          managedReady: false,
         },
       })
     } else {
@@ -518,19 +424,14 @@ async function discoverLinuxBrowser(
       for (const candidatePath of entry.executablePaths) {
         const inspected = await inspectLinuxExecutable(candidatePath, [entry])
         if (inspected?.matched && inspected.version) {
-          const probe = await probeDevToolsActivePort(path.join(homedir(), entry.userDataRelativePath), entry.product)
           discovered.push({
             executable: inspected.executable,
-            ...(probe.status === 'ready' ? { attachEndpoint: probe.endpoint } : {}),
             view: {
               id: entry.id,
               product: entry.product,
               name: entry.name,
               version: inspected.version,
               isSystemDefault: Boolean(defaultDesktopId && entry.desktopIds.includes(defaultDesktopId)),
-              attachReady: probe.status === 'ready',
-              ...(probe.status !== 'ready' ? { attachIssue: probe.status } : {}),
-              managedReady: false,
             },
           })
           break
@@ -542,11 +443,8 @@ async function discoverLinuxBrowser(
 
   const sandboxReady = await isLinuxSandboxReady(discovered.map(item => item.executable))
   if (!sandboxReady) baseIssues.push('sandbox-unavailable')
-  const managedReady = displayReady && sandboxReady
-  const finalized = sortBrowserCandidates(discovered.map(item => ({
-    ...item,
-    view: { ...item.view, managedReady },
-  })))
+  const interactive = displayReady && sandboxReady
+  const finalized = sortBrowserCandidates(discovered)
 
   if (!finalized.length) {
     baseIssues.push(incompatible ? 'browser-incompatible' : executablePath === undefined ? 'browser-not-found' : 'executable-invalid')
@@ -558,15 +456,17 @@ async function discoverLinuxBrowser(
       ...(distribution ? { distribution } : {}),
       browser: primary ? { product: primary.view.product, version: primary.view.version } : null,
       browsers: finalized.map(item => item.view),
+      videoCodecs: videoEnabled ? ['h264', 'jpeg'] : ['jpeg'],
       issues: [...baseIssues],
     },
     candidates: finalized,
     baseIssues,
-    interactive: managedReady,
+    interactive,
+    ...(videoEnabled ? { ffmpegExecutable } : {}),
   }
 }
 
-/** 探测已支持的 macOS arm64 与 Linux x64 宿主机浏览器、系统默认项、有头显示与远程调试状态。 */
+/** 探测已支持的 macOS arm64 与 Linux x64 宿主机浏览器、系统默认项与有头显示环境。 */
 export async function discoverManagedBrowser(executablePath?: string): Promise<BrowserDiscovery> {
   const platform = process.platform === 'darwin' || process.platform === 'linux' || process.platform === 'win32' ? process.platform : 'other'
   const host: Pick<BrowserEnvironmentDiagnostics, 'platform' | 'arch' | 'osVersion'> = { platform, arch: process.arch, osVersion: release() }
@@ -593,7 +493,6 @@ export async function discoverManagedBrowser(executablePath?: string): Promise<B
 
   const discovered: DiscoveredBrowserCandidate[] = []
   let incompatible = false
-  const appSupport = path.join(homedir(), 'Library', 'Application Support')
 
   if (executablePath !== undefined) {
     const inspected = await inspectMacExecutable(executablePath, MAC_BROWSERS)
@@ -607,8 +506,6 @@ export async function discoverManagedBrowser(executablePath?: string): Promise<B
           name: `${entry.name}（自定义路径）`,
           version: inspected.version,
           isSystemDefault: Boolean(defaultBundleId && entry.bundleIds.includes(defaultBundleId)),
-          attachReady: false,
-          managedReady: interactive,
         },
       })
     } else {
@@ -623,19 +520,14 @@ export async function discoverManagedBrowser(executablePath?: string): Promise<B
       for (const candidatePath of paths) {
         const inspected = await inspectMacExecutable(candidatePath, [entry])
         if (inspected?.matched && inspected.version) {
-          const probe = await probeDevToolsActivePort(path.join(appSupport, entry.userDataRelativePath), entry.product)
           discovered.push({
             executable: inspected.executable,
-            ...(probe.status === 'ready' ? { attachEndpoint: probe.endpoint } : {}),
             view: {
               id: entry.id,
               product: entry.product,
               name: entry.name,
               version: inspected.version,
               isSystemDefault: Boolean(defaultBundleId && entry.bundleIds.includes(defaultBundleId)),
-              attachReady: probe.status === 'ready',
-              ...(probe.status !== 'ready' ? { attachIssue: probe.status } : {}),
-              managedReady: interactive,
             },
           })
           break
@@ -656,6 +548,7 @@ export async function discoverManagedBrowser(executablePath?: string): Promise<B
       osVersion: osVersion ?? host.osVersion,
       browser: primary ? { product: primary.view.product, version: primary.view.version } : null,
       browsers: sorted.map(item => item.view),
+      videoCodecs: ['jpeg'],
       issues: [...baseIssues],
     },
     candidates: sorted,

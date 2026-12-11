@@ -316,7 +316,7 @@ export class KeikoGatewayClient {
     return this.request('/v1/browser/detect', { method: 'POST', signal })
   }
 
-  /** 在线保存默认浏览器与接入模式选择，仅在未运行态生效。 */
+  /** 在线保存默认浏览器选择，仅在未运行态生效。 */
   updateManagedBrowserSelection(input: UpdateBrowserSelectionInput, signal?: AbortSignal): Promise<BrowserStateView> {
     return this.request('/v1/browser/selection', { method: 'PUT', body: JSON.stringify(input), signal })
   }
@@ -349,7 +349,9 @@ export class KeikoGatewayClient {
       method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
     })
     signal?.throwIfAborted()
-    if (ticket.mode !== input.mode) throw new GatewayConnectionError('Invalid browser stream mode', 'GATEWAY_PROTOCOL_MISMATCH')
+    if (ticket.mode !== input.mode || (ticket.codec !== undefined && ticket.codec !== 'jpeg' && ticket.codec !== 'h264')) {
+      throw new GatewayConnectionError('Invalid browser stream mode', 'GATEWAY_PROTOCOL_MISMATCH')
+    }
     return connectBrowserFrames(endpoint, ticket, options, signal)
   }
 

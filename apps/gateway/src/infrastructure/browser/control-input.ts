@@ -100,6 +100,7 @@ function parseAction(action: Fields): BrowserControlAction {
       }
       break
     case 'new-tab':
+    case 'copy':
     case 'go-back':
     case 'go-forward':
     case 'reload':

@@ -1,23 +1,50 @@
 import { setTimeout as sleep } from 'node:timers/promises'
-import type { BrowserControlInput, BrowserPageDialogView, BrowserPageView, BrowserTabView, BrowserViewport } from '@keiko/protocol/gateway'
+import type {
+  BrowserControlAction, BrowserControlInput, BrowserCursorStyle, BrowserPageDialogView,
+  BrowserPageView, BrowserStreamCodec, BrowserStreamServerMessage, BrowserTabView, BrowserViewport,
+} from '@keiko/protocol/gateway'
 import { BROWSER_FRAME_MAX_JPEG_BYTES } from '@keiko/protocol/gateway'
 import { BrowserAccess, BrowserAccessError } from './access.js'
 import type { BrowserCdpEvent, BrowserCdpTransport } from './cdp-pipe.js'
-import { sendBrowserPageInput } from './cdp-input.js'
+import { copyBrowserSelectionText, readBrowserCursorStyle, sendBrowserPageInput } from './cdp-input.js'
 import { assertBrowserControlPage } from './control-input.js'
-import { BrowserFrames } from './frames.js'
+import { BrowserFrames, type BrowserFrameSubscriberCounts } from './frames.js'
+import {
+  LinuxXvfbVideoCapture, type BrowserVideoCapture, type BrowserVideoSource, type ParsedH264AccessUnit,
+} from './video-stream.js'
 
 const MAX_TABS = 64
 const MAX_FRAME_BASE64_LENGTH = Math.ceil(BROWSER_FRAME_MAX_JPEG_BYTES / 3) * 4
 const DISCOVERY = { discover: true, filter: [{ type: 'page' }, { exclude: true }] }
-// 页面可能只绘制一帧。采集首帧和静态页末帧，下行频率由 BrowserFrames 限制。
-const CAPTURE = { format: 'jpeg', quality: 72, maxWidth: 1280, maxHeight: 800 }
+// 适度下调默认 JPEG 质量以减小单帧体积并加速编解码，兼顾文字清晰度与代理传输。
+const CAPTURE = { format: 'jpeg', quality: 62, maxWidth: 1280, maxHeight: 800 }
+const CURSOR_PROBE_INTERVAL_MS = 90
+const WHEEL_DELTA_LIMIT = 10_000
+
+/** 页面会话的可选运行时能力注入（Linux 私有 Xvfb 视频源与宿主平台）。 */
+export interface BrowserPageSessionOptions {
+  readonly videoSource?: BrowserVideoSource
+  readonly createVideoCapture?: (
+    source: BrowserVideoSource,
+    onFrame: (unit: ParsedH264AccessUnit) => void,
+    onFailure: () => void,
+  ) => BrowserVideoCapture
+  readonly hostPlatform?: NodeJS.Platform
+}
 
 interface AttachedPage {
   readonly tabId: string
   readonly sessionId: string
   mainFrameId?: string
+  screencastActive: boolean
   captureRefresh?: Promise<void>
+}
+
+interface CursorProbeTarget {
+  readonly streamId: string
+  readonly page: AttachedPage
+  readonly x: number
+  readonly y: number
 }
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -26,6 +53,10 @@ function object(value: unknown): Record<string, unknown> | undefined {
 
 function identifier(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
+}
+
+function clampWheelDelta(value: number): number {
+  return Math.max(-WHEEL_DELTA_LIMIT, Math.min(WHEEL_DELTA_LIMIT, value))
 }
 
 function pageUrl(value: unknown): string | undefined {
@@ -41,14 +72,17 @@ function pageUrl(value: unknown): string | undefined {
   }
 }
 
-/** 一个受管或直连浏览器的共享标签、画面与人工接管。调用方拥有进程或连接的关闭顺序。 */
+/** 一个受管浏览器的共享标签、双轨画面与人工接管。调用方拥有进程的关闭顺序。 */
 export class BrowserPageSession {
   readonly access: BrowserAccess
-  readonly frames = new BrowserFrames()
+  readonly frames: BrowserFrames
   private readonly cdp: BrowserCdpTransport
   private readonly onChange: () => void
   private readonly onFailure: () => void
-  private readonly avoidOrigins: ReadonlySet<string>
+  private readonly hostPlatform: NodeJS.Platform
+  private readonly videoSource?: BrowserVideoSource
+  private readonly videoCapture?: BrowserVideoCapture
+  private readonly controlEventSinks = new Map<string, (message: BrowserStreamServerMessage) => void>()
   private readonly tabs = new Map<string, BrowserTabView>()
   private readonly pendingOpeners = new Map<string, string>()
   private attached?: AttachedPage
@@ -62,20 +96,40 @@ export class BrowserPageSession {
   private followWork?: Promise<void>
   private epoch: number
   private sequence = 0
+  private videoSequence = 0
   private lastFrameTime = -Infinity
+  private videoFailed = false
+  private lastCursor: BrowserCursorStyle = 'default'
+  private lastCursorProbeAt = -Infinity
+  private pendingCursor?: CursorProbeTarget
+  private cursorTimer?: ReturnType<typeof setTimeout>
+  private cursorProbing = false
   private unsubscribe?: () => void
   private closed = false
   private closeWork?: Promise<void>
 
-  constructor(cdp: BrowserCdpTransport, onChange: () => void, onFailure: () => void,
+  constructor(
+    cdp: BrowserCdpTransport,
+    onChange: () => void,
+    onFailure: () => void,
     previous?: { pageEpoch: number; leaseEpoch: number },
-    options?: { readonly avoidOrigins?: readonly string[] },
+    options?: BrowserPageSessionOptions,
   ) {
     this.epoch = (previous?.pageEpoch ?? 0) + 1
     this.cdp = cdp
     this.onChange = onChange
     this.onFailure = onFailure
-    this.avoidOrigins = new Set(options?.avoidOrigins ?? [])
+    this.hostPlatform = options?.hostPlatform ?? process.platform
+    this.videoSource = options?.videoSource
+    this.frames = new BrowserFrames(counts => this.syncCaptureSources(counts))
+    if (this.videoSource) {
+      const factory = options?.createVideoCapture ?? ((source, onFrame, onFail) => new LinuxXvfbVideoCapture(source, onFrame, onFail))
+      this.videoCapture = factory(
+        this.videoSource,
+        unit => this.publishVideoFrame(unit),
+        () => this.handleVideoCaptureFailure(),
+      )
+    }
     this.access = new BrowserAccess(() => {
       this.frames.setControlling(this.access.owner.kind === 'user')
       this.onChange()
@@ -83,7 +137,23 @@ export class BrowserPageSession {
     this.frames.setPage(this.epoch)
   }
 
-  /** 发现并接入首个合适的网页目标（直连时尽量避开工作台自身标签防镜像套娃），待通道准备好才开放租约和票据。 */
+  /** 判断当前页面会话是否可向客户端提供指定画面编码。 */
+  supportsCodec(codec: BrowserStreamCodec): boolean {
+    if (codec === 'jpeg') return true
+    return codec === 'h264' && this.videoSource !== undefined && !this.videoFailed
+  }
+
+  /** 注册控制连接的下行文本事件回调（用于光标样式同步与主动复制回传）。 */
+  registerControlEvents(streamId: string, send: (message: BrowserStreamServerMessage) => void): () => void {
+    this.controlEventSinks.set(streamId, send)
+    this.lastCursor = 'default'
+    return () => {
+      if (this.controlEventSinks.get(streamId) === send) this.controlEventSinks.delete(streamId)
+      if (this.pendingCursor?.streamId === streamId) this.pendingCursor = undefined
+    }
+  }
+
+  /** 发现并接入首个合适的网页目标，待通道准备好才开放租约和票据。 */
   async start(): Promise<void> {
     if (this.closed || this.unsubscribe) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
     this.unsubscribe = this.cdp.subscribe(event => this.handleEvent(event))
@@ -102,6 +172,7 @@ export class BrowserPageSession {
       // 调用方回收或断开当前浏览器连接，避免重用不完整的启动状态。
       this.unsubscribe?.()
       this.unsubscribe = undefined
+      this.videoCapture?.close()
       throw error
     }
   }
@@ -114,16 +185,76 @@ export class BrowserPageSession {
     }
   }
 
-  /** 只向当前页面发送已通过解析的动作。页面代际与租约在出队时校验，对话框拥有独立的回复位置。 */
+  /**
+   * 只向当前页面发送已通过解析的动作。
+   * - 连续 pointer(move) 在队尾覆盖合并并允许满载淘汰；
+   * - 连续 wheel 在队尾累加 deltaX/deltaY 合并；
+   * - 页面代际与租约在出队时校验，对话框拥有独立的回复位置。
+   */
   async control(streamId: string, input: BrowserControlInput): Promise<void> {
+    const action = input.action
+    if (action.kind === 'pointer' && action.phase === 'move') {
+      type MoveInput = {
+        readonly pageEpoch: number
+        readonly action: Extract<BrowserControlAction, { kind: 'pointer' }> & { readonly phase: 'move' }
+      }
+      const moveInput: MoveInput = { pageEpoch: input.pageEpoch, action: { ...action, phase: 'move' } }
+      await this.access.dispatchCoalesced<MoveInput>(streamId, {
+        key: `move:${input.pageEpoch}:${action.buttons}:${action.modifiers}`,
+        droppable: true,
+        payload: moveInput,
+        merge: (_previous, next) => next,
+        run: async latest => {
+          assertBrowserControlPage(latest, this.page)
+          const page = this.attached
+          if (!page) throw new BrowserAccessError('BROWSER_PAGE_CHANGED')
+          await sendBrowserPageInput(this.cdp, page.sessionId, latest.action)
+          if (latest.action.buttons === 0 && !this.dialog) {
+            this.scheduleCursorProbe(streamId, page, latest.action.x, latest.action.y)
+          }
+        },
+      })
+      return
+    }
+    if (action.kind === 'wheel') {
+      type WheelInput = { readonly pageEpoch: number; readonly action: Extract<BrowserControlAction, { kind: 'wheel' }> }
+      const wheelInput: WheelInput = { pageEpoch: input.pageEpoch, action }
+      await this.access.dispatchCoalesced<WheelInput>(streamId, {
+        key: `wheel:${input.pageEpoch}:${action.modifiers}`,
+        droppable: false,
+        payload: wheelInput,
+        merge: (previous, next) => ({
+          pageEpoch: next.pageEpoch,
+          action: {
+            ...next.action,
+            deltaX: clampWheelDelta(previous.action.deltaX + next.action.deltaX),
+            deltaY: clampWheelDelta(previous.action.deltaY + next.action.deltaY),
+          },
+        }),
+        run: async merged => {
+          assertBrowserControlPage(merged, this.page)
+          const page = this.attached
+          if (!page) throw new BrowserAccessError('BROWSER_PAGE_CHANGED')
+          await sendBrowserPageInput(this.cdp, page.sessionId, merged.action)
+        },
+      })
+      return
+    }
+
     const execute = async () => {
       assertBrowserControlPage(input, this.page)
-      const action = input.action
       if (action.kind === 'new-tab') return this.openTab()
       if (action.kind === 'activate-tab') return this.attach(action.tabId)
       if (action.kind === 'close-tab') return this.closeTab(action.tabId)
       const page = this.attached
       if (!page) throw new BrowserAccessError('BROWSER_PAGE_CHANGED')
+      if (action.kind === 'copy') {
+        const text = await copyBrowserSelectionText(this.cdp, page.sessionId, this.hostPlatform)
+        if (text && !this.closed && this.attached === page) {
+          this.emitControlEvent(streamId, { type: 'clipboard', text })
+        }
+        return
+      }
       if (action.kind === 'navigate') {
         this.invalidatePage()
         const result = await this.cdp.send<{ errorText?: string }>('Page.navigate', { url: action.url }, page.sessionId)
@@ -156,16 +287,19 @@ export class BrowserPageSession {
       }
       await sendBrowserPageInput(this.cdp, page.sessionId, action)
     }
-    if (input.action.kind === 'dialog') {
+    if (action.kind === 'dialog') {
       await this.access.respondToDialog(streamId, execute)
     } else {
       await this.access.dispatch(streamId, execute)
     }
   }
 
-  /** 先撤销授权并结算已有输入，尽力解绑活跃页面会话以停止远端取帧，随后清空画面缓存。 */
+  /** 先撤销授权并结算已有输入，尽力解绑活跃页面会话以停止远端取帧，随后清空画面缓存与编码进程。 */
   close(): Promise<void> {
     this.closed = true
+    this.clearCursorProbe()
+    this.controlEventSinks.clear()
+    this.videoCapture?.close()
     return this.closeWork ??= this.access.deactivate().finally(async () => {
       const activeSessionId = this.attached?.sessionId
       this.attached = undefined
@@ -185,16 +319,100 @@ export class BrowserPageSession {
     })
   }
 
-  private isAvoidedTab(tab: BrowserTabView): boolean {
-    if (!this.avoidOrigins.size || tab.url === 'about:blank') return false
-    try { return this.avoidOrigins.has(new URL(tab.url).origin) }
-    catch { return false }
+  private emitControlEvent(streamId: string, message: BrowserStreamServerMessage): void {
+    const send = this.controlEventSinks.get(streamId)
+    if (!send) return
+    try { send(message) } catch { /* 下行事件发送失败不打断页面会话。 */ }
+  }
+
+  private clearCursorProbe(): void {
+    clearTimeout(this.cursorTimer)
+    this.cursorTimer = undefined
+    this.pendingCursor = undefined
+  }
+
+  private takePendingCursor(): CursorProbeTarget | undefined {
+    const target = this.pendingCursor
+    this.pendingCursor = undefined
+    return target
+  }
+
+  private scheduleCursorProbe(streamId: string, page: AttachedPage, x: number, y: number): void {
+    if (this.closed || !this.controlEventSinks.has(streamId)) return
+    this.pendingCursor = { streamId, page, x, y }
+    if (this.cursorProbing || this.cursorTimer) return
+    const wait = Math.max(0, this.lastCursorProbeAt + CURSOR_PROBE_INTERVAL_MS - performance.now())
+    if (wait === 0) {
+      void this.runCursorProbe()
+      return
+    }
+    this.cursorTimer = setTimeout(() => {
+      this.cursorTimer = undefined
+      void this.runCursorProbe()
+    }, Math.ceil(wait))
+    this.cursorTimer.unref()
+  }
+
+  private async runCursorProbe(): Promise<void> {
+    if (this.closed || this.cursorProbing) return
+    const target = this.takePendingCursor()
+    if (!target || this.dialog || this.attached !== target.page || !this.controlEventSinks.has(target.streamId)) return
+    this.cursorProbing = true
+    this.lastCursorProbeAt = performance.now()
+    try {
+      const cursor = await readBrowserCursorStyle(this.cdp, target.page.sessionId, target.x, target.y)
+      if (cursor && cursor !== this.lastCursor && !this.closed && !this.dialog && this.attached === target.page) {
+        this.lastCursor = cursor
+        this.emitControlEvent(target.streamId, { type: 'cursor', cursor })
+      }
+    } finally {
+      this.cursorProbing = false
+      const next = this.takePendingCursor()
+      if (next && !this.closed) {
+        this.scheduleCursorProbe(next.streamId, next.page, next.x, next.y)
+      }
+    }
+  }
+
+  private syncCaptureSources(counts: BrowserFrameSubscriberCounts): void {
+    if (this.closed) return
+    const videoActive = counts.h264 > 0 && !this.dialog && this.attached !== undefined && !this.videoFailed
+    this.videoCapture?.setActive(videoActive)
+    if (this.videoSource && this.attached) {
+      const shouldScreencast = counts.jpeg > 0
+      if (shouldScreencast !== this.attached.screencastActive) {
+        this.toggleScreencast(this.attached, shouldScreencast)
+      }
+    }
+  }
+
+  private toggleScreencast(page: AttachedPage, enable: boolean): void {
+    const isCurrent = () => !this.closed && this.attached === page
+    page.captureRefresh = (page.captureRefresh ?? Promise.resolve()).then(async () => {
+      if (!isCurrent() || page.screencastActive === enable) return
+      if (enable) {
+        await this.cdp.send('Page.startScreencast', CAPTURE, page.sessionId)
+        if (isCurrent()) page.screencastActive = true
+      } else {
+        await this.cdp.send('Page.stopScreencast', undefined, page.sessionId).catch(() => undefined)
+        if (isCurrent()) page.screencastActive = false
+      }
+    }).catch(() => {
+      if (isCurrent()) this.onFailure()
+    })
+  }
+
+  private handleVideoCaptureFailure(): void {
+    if (this.closed || this.videoFailed) return
+    this.videoFailed = true
+    this.videoCapture?.close()
+    // 仅断开 H.264 订阅连接促使其自动降级重连为 JPEG，不终止受管浏览器进程。
+    this.frames.disconnectCodec('h264')
   }
 
   private pickInitialTabId(): string | undefined {
     let fallbackBlank: string | undefined
     for (const tab of this.tabs.values()) {
-      if (this.isAvoidedTab(tab)) continue
       if (tab.url !== 'about:blank') return tab.id
       fallbackBlank ??= tab.id
     }
@@ -215,11 +433,7 @@ export class BrowserPageSession {
     const isActive = this.attached?.tabId === tabId
     if (isActive) {
       const index = ids.indexOf(tabId)
-      const candidates = [ids[index + 1], ids[index - 1], ...ids].filter((id): id is string => Boolean(id) && id !== tabId)
-      const neighborId = candidates.find(id => {
-        const tab = this.tabs.get(id)
-        return tab ? !this.isAvoidedTab(tab) : false
-      }) ?? candidates[0]
+      const neighborId = ids[index + 1] ?? ids[index - 1]
       if (neighborId) {
         // 先切换至相邻标签，再关闭原标签，避免画面出现无活跃页空窗。
         await this.attach(neighborId)
@@ -279,15 +493,26 @@ export class BrowserPageSession {
         return
       }
       this.assertTab(tabId)
-      const page: AttachedPage = { tabId, sessionId }
+      const page: AttachedPage = { tabId, sessionId, screencastActive: false }
       this.attached = page
       await this.syncAttachedPageMetadata(page)
       if (!isCurrentAttempt() || this.attached !== page) {
         await this.detach(sessionId)
         return
       }
+      if (this.videoSource && !this.videoFailed) {
+        this.viewport = { width: this.videoSource.width, height: this.videoSource.height }
+      }
       this.onChange()
-      await this.cdp.send('Page.startScreencast', CAPTURE, sessionId)
+      const counts = this.frames.subscriberCounts
+      const shouldStartScreencast = !this.videoSource || this.videoFailed || counts.jpeg > 0
+      if (shouldStartScreencast) {
+        await this.cdp.send('Page.startScreencast', CAPTURE, sessionId)
+        if (isCurrentAttempt() && this.attached === page) page.screencastActive = true
+      }
+      if (isCurrentAttempt() && this.attached === page) {
+        this.syncCaptureSources(this.frames.subscriberCounts)
+      }
     } catch (error) {
       if (this.attached?.sessionId === sessionId) {
         this.attached = undefined
@@ -400,12 +625,16 @@ export class BrowserPageSession {
     if (this.attached) this.lastFrameTime = Math.max(this.lastFrameTime, Date.now() / 1000)
     this.viewport = null
     this.dialog = null
+    this.lastCursor = 'default'
+    this.clearCursorProbe()
     this.advanceEpoch()
   }
 
   private advanceEpoch(): void {
     this.sequence = 0
+    this.videoSequence = 0
     this.frames.setPage(++this.epoch)
+    this.syncCaptureSources(this.frames.subscriberCounts)
     this.onChange()
   }
 
@@ -464,7 +693,7 @@ export class BrowserPageSession {
           this.onChange()
         }
         void this.syncNavigationHistory(this.attached)
-        if (this.sequence === 0 && !this.dialog) this.refreshCapture(this.attached)
+        if (this.sequence === 0 && !this.dialog && this.attached.screencastActive) this.refreshCapture(this.attached)
       }
     }
     if (method === 'Page.frameNavigated') {
@@ -503,14 +732,14 @@ export class BrowserPageSession {
       this.dialog = null
       this.lastFrameTime = Math.max(this.lastFrameTime, Date.now() / 1000)
       this.advanceEpoch()
-      this.refreshCapture(this.attached)
+      if (this.attached.screencastActive) this.refreshCapture(this.attached)
     }
   }
 
   /** 静态页关闭对话框后可能不重绘。按页面串行重启采集，切页时放弃旧会话的刷新。 */
   private refreshCapture(page: AttachedPage): void {
     const epoch = this.epoch
-    const isCurrent = () => !this.closed && this.attached === page
+    const isCurrent = () => !this.closed && this.attached === page && page.screencastActive
     page.captureRefresh = (page.captureRefresh ?? Promise.resolve()).then(async () => {
       if (!isCurrent() || this.epoch !== epoch || this.sequence > 0) return
       await this.cdp.send('Page.stopScreencast', undefined, page.sessionId)
@@ -528,7 +757,19 @@ export class BrowserPageSession {
       type, message: typeof params.message === 'string' ? params.message.slice(0, 4096) : '',
       ...(type === 'prompt' && typeof params.defaultPrompt === 'string' ? { defaultPrompt: params.defaultPrompt.slice(0, 4096) } : {}),
     }
+    this.clearCursorProbe()
     this.advanceEpoch()
+  }
+
+  private publishVideoFrame(unit: ParsedH264AccessUnit): void {
+    if (this.closed || this.dialog || !this.attached || !this.videoSource) return
+    if (this.videoSequence === 0 && !unit.keyFrame) return
+    const viewport = this.viewport ?? { width: this.videoSource.width, height: this.videoSource.height }
+    if (!this.viewport) {
+      this.viewport = viewport
+      this.onChange()
+    }
+    this.frames.publishVideo({ pageEpoch: this.epoch, sequence: ++this.videoSequence, ...viewport }, unit.data, unit.keyFrame)
   }
 
   private publishFrame(params: BrowserCdpEvent['params']): void {
@@ -543,12 +784,18 @@ export class BrowserPageSession {
         typeof capturedAt !== 'number' || !Number.isFinite(capturedAt) || capturedAt <= this.lastFrameTime ||
         typeof width !== 'number' || !Number.isFinite(width) || width < 1 || width > 65535 ||
         typeof height !== 'number' || !Number.isFinite(height) || height < 1 || height > 65535) return
-    const jpeg = Buffer.from(data, 'base64')
     const viewport = { width: Math.floor(width), height: Math.floor(height) }
+    const sameViewport = this.viewport?.width === viewport.width && this.viewport.height === viewport.height
+    // 无人订阅 JPEG 且当前代际已缓存首帧、视口未变时跳过 Base64 解码与封装，降低空闲开销。
+    if (this.frames.subscriberCounts.jpeg === 0 && this.frames.hasCachedJpeg && sameViewport) {
+      this.lastFrameTime = capturedAt
+      return
+    }
+    const jpeg = Buffer.from(data, 'base64')
     if (jpeg.length > BROWSER_FRAME_MAX_JPEG_BYTES || jpeg.length < 4 || jpeg.readUInt16BE(0) !== 0xffd8 ||
         jpeg.readUInt16BE(jpeg.length - 2) !== 0xffd9) return
     this.lastFrameTime = capturedAt
-    if (this.viewport?.width !== viewport.width || this.viewport.height !== viewport.height) {
+    if (!sameViewport) {
       this.viewport = viewport
       this.advanceEpoch()
     }

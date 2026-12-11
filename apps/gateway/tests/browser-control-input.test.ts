@@ -53,7 +53,7 @@ describe('BrowserControlInput', () => {
     expect(() => accept({ kind: 'close-tab', tabId: 'tab-id' })).not.toThrow()
     expect(() => accept({ kind: 'close-tab', tabId: 'missing' })).toThrow('BROWSER_PAGE_CHANGED')
     expect(() => parse({ kind: 'close-tab', tabId: 'bad id' })).toThrow('INVALID_ARGUMENTS')
-    for (const action of [{ kind: 'go-back' }, { kind: 'go-forward' }, { kind: 'reload' }, { kind: 'stop-loading' }]) {
+    for (const action of [{ kind: 'copy' }, { kind: 'go-back' }, { kind: 'go-forward' }, { kind: 'reload' }, { kind: 'stop-loading' }]) {
       expect(() => accept(action)).not.toThrow()
       expect(() => accept(action, { ...page, viewport: null })).not.toThrow()
       expect(() => parse({ ...action, extra: 1 })).toThrow('INVALID_ARGUMENTS')

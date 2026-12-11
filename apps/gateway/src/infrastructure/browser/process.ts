@@ -6,22 +6,31 @@ import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { setTimeout as sleep } from 'node:timers/promises'
-import type { BrowserConnectionMode, BrowserProduct } from '@keiko/protocol/gateway'
+import type { BrowserProduct } from '@keiko/protocol/gateway'
 import type { StoragePaths } from '../storage-path.js'
 import { BrowserAccessError } from './access.js'
 import { BrowserCdpPipe, type BrowserCdpTransport } from './cdp-pipe.js'
-import { detectLinuxDisplay } from './environment.js'
+import { detectLinuxDisplay, detectLinuxVideoEncoder } from './environment.js'
+import type { BrowserVideoSource } from './video-stream.js'
 
 const SUPPORTED_PRODUCT = /^(?:Chrome|Edg|Chromium)\/(\d+)(?:\.\d+){3}$/
 const XVFB_STARTUP_TIMEOUT_MS = 5000
+const XVFB_VIEWPORT_WIDTH = 1280
+const XVFB_VIEWPORT_HEIGHT = 800
 const XAUTH_PROTOCOL_NAME = Buffer.from('MIT-MAGIC-COOKIE-1', 'ascii')
 
-/** 托管进程或本机直连会话的统一所有者；托管模式确认整组退出后释放持久 Profile 占用，直连模式仅关闭连接。 */
+/** 托管进程所有者；确认整组退出后释放持久 Profile 占用。 */
 export interface OwnedBrowserProcess {
-  readonly mode?: BrowserConnectionMode
   readonly cdp: BrowserCdpTransport
+  /** 仅在 Linux 私有 Xvfb 且具备 ffmpeg 时提供，供按需 H.264 视频推流使用。 */
+  readonly videoSource?: BrowserVideoSource
   verify(): Promise<void>
   close(): Promise<void>
+}
+
+export interface LaunchManagedBrowserOptions {
+  /** 可选预探测的 ffmpeg 绝对路径；省略且启用私有 Xvfb 时自动按需探测一次。 */
+  readonly ffmpegExecutable?: string
 }
 
 interface PrivateDisplayOwner {
@@ -277,6 +286,7 @@ export async function launchManagedBrowser(
   paths: StoragePaths,
   executable: string,
   product: BrowserProduct = 'chrome',
+  options?: LaunchManagedBrowserOptions,
 ): Promise<OwnedBrowserProcess> {
   const supported = (process.platform === 'darwin' && process.arch === 'arm64')
     || (process.platform === 'linux' && process.arch === 'x64')
@@ -292,6 +302,7 @@ export async function launchManagedBrowser(
   claimProfile(markerPath)
 
   let privateDisplay: PrivateDisplayOwner | undefined
+  let videoSource: BrowserVideoSource | undefined
   const env: NodeJS.ProcessEnv = {
     HOME: homedir(),
     TMPDIR: tmpdir(),
@@ -315,6 +326,16 @@ export async function launchManagedBrowser(
         privateDisplay = await startPrivateXvfb(display.executable, paths.browserRuntimePath, xauthPath)
         env.DISPLAY = privateDisplay.display
         env.XAUTHORITY = privateDisplay.xauthPath
+        const ffmpegExecutable = options?.ffmpegExecutable ?? await detectLinuxVideoEncoder()
+        if (ffmpegExecutable) {
+          videoSource = {
+            display: privateDisplay.display,
+            xauthPath: privateDisplay.xauthPath,
+            width: XVFB_VIEWPORT_WIDTH,
+            height: XVFB_VIEWPORT_HEIGHT,
+            ffmpegExecutable,
+          }
+        }
       }
     }
   } catch (error) {
@@ -330,11 +351,17 @@ export async function launchManagedBrowser(
   const args = [
     `--user-data-dir=${profilePath}`, '--remote-debugging-pipe', '--no-first-run',
     '--no-default-browser-check', '--disable-sync', '--disable-breakpad', '--disable-background-mode',
-    // 滚轮派发需要合成器更新，即使受管窗口被宿主上的其他窗口遮挡。
-    '--disable-backgrounding-occluded-windows', '--window-size=1280,800',
+    // 防止有头窗口被遮挡或非聚焦时降频，保证滚轮/动画与合成器维持稳定帧率。
+    '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+    '--disable-background-timer-throttling', '--disable-ipc-flooding-protection',
+    `--window-size=${XVFB_VIEWPORT_WIDTH},${XVFB_VIEWPORT_HEIGHT}`,
     ...(process.platform === 'linux'
       // Linux 无桌面/LXC 下固定窗口位置、规避 64 MiB /dev/shm 限制并直接持久化 Cookie，绝不关闭沙箱或切换无头。
-      ? ['--window-position=0,0', '--ozone-platform=x11', '--disable-dev-shm-usage', '--password-store=basic']
+      ? [
+          '--window-position=0,0', '--ozone-platform=x11', '--disable-dev-shm-usage', '--password-store=basic',
+          // 启用 Xvfb H.264 抓屏时隐藏浏览器原生顶栏，使 1280×800 X11 帧缓冲与网页 CSS 视口 1:1 对齐。
+          ...(videoSource ? ['--kiosk'] : []),
+        ]
       : []),
     'about:blank',
   ]
@@ -366,8 +393,8 @@ export async function launchManagedBrowser(
   const exited = () => rootExited && (pid === undefined || !groupExists(pid))
 
   return {
-    mode: 'managed',
     cdp,
+    ...(videoSource ? { videoSource } : {}),
     async verify() {
       if (pid === undefined || privateDisplay?.exited()) throw processFailed()
       const claim = privateDisplay?.pid !== undefined

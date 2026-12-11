@@ -193,4 +193,54 @@ describe('BrowserAccess', () => {
     vi.advanceTimersByTime(10_000)
     expect(access.owner.kind).toBe('idle')
   })
+
+  it('coalesces consecutive queued inputs and evicts droppable moves to protect discrete events when full', async () => {
+    const access = instance()
+    const { leaseEpoch } = await access.takeover(operator, { clientId: 'operator-window' })
+    const control = access.connect(controlTicket(access, leaseEpoch).ticket, origin, vi.fn())
+    expect(control.codec).toBe('jpeg')
+
+    const blocker = Promise.withResolvers<void>()
+    const first = access.dispatch(control.id, () => blocker.promise)
+    await Promise.resolve()
+
+    const wheelResults: number[] = []
+    const w1 = access.dispatchCoalesced(control.id, {
+      key: 'wheel:1:0',
+      droppable: false,
+      payload: 10,
+      merge: (prev, next) => prev + next,
+      run: async total => { wheelResults.push(total) },
+    })
+    const w2 = access.dispatchCoalesced(control.id, {
+      key: 'wheel:1:0',
+      droppable: false,
+      payload: 25,
+      merge: (prev, next) => prev + next,
+      run: async total => { wheelResults.push(total) },
+    })
+
+    // 填满剩余队列（其中混入一个可淘汰的 pointer move），验证高优离散事件能挤出 move 而不触发 BROWSER_BUSY。
+    const moveResults: number[] = []
+    const moved = access.dispatchCoalesced(control.id, {
+      key: 'move:1:0:0',
+      droppable: true,
+      payload: 1,
+      merge: (_prev, next) => next,
+      run: async value => { moveResults.push(value) },
+    })
+    const fillers: Array<Promise<void>> = []
+    for (let i = 0; i < 21; i++) {
+      fillers.push(access.dispatch(control.id, async () => undefined))
+    }
+    const discreteUp = vi.fn(async () => 'up-ok')
+    const upPromise = access.dispatch(control.id, discreteUp)
+
+    blocker.resolve()
+    await Promise.all([first, w1, w2, moved, ...fillers, expect(upPromise).resolves.toBe('up-ok')])
+    expect(wheelResults).toEqual([35])
+    expect(moveResults).toEqual([])
+    expect(discreteUp).toHaveBeenCalledOnce()
+    await access.deactivate()
+  })
 })

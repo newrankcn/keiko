@@ -1,14 +1,11 @@
-import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  parseDevToolsActivePort,
   parseLinuxBrowserVersion,
   parseLinuxOsRelease,
   parseLocalX11DisplayNumber,
-  parseSingletonLockPid,
-  probeDevToolsActivePort,
   resolveBrowserSelection,
   sortBrowserCandidates,
   type BrowserDiscovery,
@@ -29,56 +26,19 @@ afterEach(() => {
 })
 
 describe('Browser environment discovery & preferences', () => {
-  it('parses valid DevToolsActivePort content and rejects malformed ports or paths', () => {
-    expect(parseDevToolsActivePort('54321\n/devtools/browser/abc_123-XYZ\n')).toEqual({
-      port: 54321,
-      wsPath: '/devtools/browser/abc_123-XYZ',
-    })
-    expect(parseDevToolsActivePort('0\n/devtools/browser/abc')).toBeNull()
-    expect(parseDevToolsActivePort('70000\n/devtools/browser/abc')).toBeNull()
-    expect(parseDevToolsActivePort('9222\n/devtools/page/abc')).toBeNull()
-    expect(parseDevToolsActivePort('9222\n')).toBeNull()
-  })
-
-  it('probes regular DevToolsActivePort files, verifies port reachability, reports permission denial and rejects symlinks', async () => {
-    const dir = makeTempDir()
-    writeFileSync(path.join(dir, 'DevToolsActivePort'), '51234\n/devtools/browser/edge-live\n', { mode: 0o600 })
-    await expect(probeDevToolsActivePort(dir, 'edge', async port => port === 51234)).resolves.toEqual({
-      status: 'ready',
-      endpoint: { product: 'edge', port: 51234, wsPath: '/devtools/browser/edge-live' },
-    })
-    await expect(probeDevToolsActivePort(dir, 'edge', async () => false)).resolves.toEqual({ status: 'not-enabled' })
-
-    const linkDir = makeTempDir()
-    symlinkSync(path.join(dir, 'DevToolsActivePort'), path.join(linkDir, 'DevToolsActivePort'))
-    await expect(probeDevToolsActivePort(linkDir, 'edge', async () => true)).resolves.toEqual({ status: 'not-enabled' })
-
-    expect(parseSingletonLockPid('Javed-Mac.local-995')).toBe(995)
-    expect(parseSingletonLockPid('invalid')).toBeNull()
-
-    const blockedDir = makeTempDir()
-    writeFileSync(path.join(blockedDir, 'DevToolsActivePort'), '51234\n/devtools/browser/edge-live\n', { mode: 0o000 })
-    try {
-      await expect(probeDevToolsActivePort(blockedDir, 'edge', async () => true)).resolves.toEqual({ status: 'permission-denied' })
-    } finally {
-      chmodSync(path.join(blockedDir, 'DevToolsActivePort'), 0o600)
-    }
-  })
-
-  it('sorts system default browser first and resolves attach vs managed readiness cleanly', () => {
+  it('sorts system default browser first and resolves managed launch target cleanly', () => {
     const chrome = {
       executable: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
       view: {
         id: 'chrome', product: 'chrome' as const, name: 'Google Chrome', version: '158.0.8127.108',
-        isSystemDefault: false, attachReady: false, managedReady: true,
+        isSystemDefault: false,
       },
     }
     const edge = {
       executable: '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-      attachEndpoint: { product: 'edge' as const, port: 61234, wsPath: '/devtools/browser/edge-1' },
       view: {
         id: 'edge', product: 'edge' as const, name: 'Microsoft Edge', version: '158.0.4370.61',
-        isSystemDefault: true, attachReady: true, managedReady: true,
+        isSystemDefault: true,
       },
     }
     const sorted = sortBrowserCandidates([chrome, edge])
@@ -96,38 +56,36 @@ describe('Browser environment discovery & preferences', () => {
       interactive: true,
     }
 
-    // 默认优先选择系统默认浏览器 Edge 的零复制直连模式。
-    const defaultAttach = resolveBrowserSelection(discovery, { mode: 'attach' })
-    expect(defaultAttach.selection).toEqual({ browserId: 'edge', mode: 'attach' })
-    expect(defaultAttach.target).toMatchObject({ mode: 'attach', endpoint: edge.attachEndpoint })
-    expect(defaultAttach.environment.issues).toEqual([])
+    // 默认优先选择系统默认浏览器 Edge 的独立托管实例。
+    const defaultSelected = resolveBrowserSelection(discovery)
+    expect(defaultSelected.selection).toEqual({ browserId: 'edge' })
+    expect(defaultSelected.target).toMatchObject({ product: 'edge', executable: edge.executable })
+    expect(defaultSelected.environment.issues).toEqual([])
 
-    // 显式选择 Chrome 的 attach 模式但未开启远程调试时，报告 remote-debugging-not-enabled。
-    const chromeAttach = resolveBrowserSelection(discovery, { browserId: 'chrome', mode: 'attach' })
-    expect(chromeAttach.selection).toEqual({ browserId: 'chrome', mode: 'attach' })
-    expect(chromeAttach.target).toBeUndefined()
-    expect(chromeAttach.environment.issues).toEqual(['remote-debugging-not-enabled'])
+    // 显式选择 Chrome 时解析对应可执行文件。
+    const chromeSelected = resolveBrowserSelection(discovery, { browserId: 'chrome' })
+    expect(chromeSelected.selection).toEqual({ browserId: 'chrome' })
+    expect(chromeSelected.target).toMatchObject({ product: 'chrome', executable: chrome.executable })
 
-    // 显式选择 Chrome 的 managed 模式可立即就绪。
-    const chromeManaged = resolveBrowserSelection(discovery, { browserId: 'chrome', mode: 'managed' })
-    expect(chromeManaged.selection).toEqual({ browserId: 'chrome', mode: 'managed' })
-    expect(chromeManaged.target).toMatchObject({ mode: 'managed', product: 'chrome', executable: chrome.executable })
-
-    // 操作系统拒绝读取 DevToolsActivePort 时明确上报权限诊断而非未开启调试。
-    const deniedDiscovery: BrowserDiscovery = {
+    // 宿主缺少图形会话或沙箱时保留选择但不生成启动目标。
+    const unavailable = resolveBrowserSelection({
       ...discovery,
-      candidates: [{ ...chrome, view: { ...chrome.view, attachIssue: 'permission-denied' } }],
-    }
-    const denied = resolveBrowserSelection(deniedDiscovery, { browserId: 'chrome', mode: 'attach' })
-    expect(denied.environment.issues).toEqual(['remote-debugging-permission-denied'])
+      baseIssues: ['virtual-display-missing'],
+      interactive: false,
+    }, { browserId: 'chrome' })
+    expect(unavailable.selection).toEqual({ browserId: 'chrome' })
+    expect(unavailable.target).toBeUndefined()
+    expect(unavailable.environment.issues).toEqual(['virtual-display-missing'])
   })
 
-  it('persists and reloads browser preferences atomically without failing on missing or corrupt files', () => {
+  it('persists and reloads browser preferences atomically, ignoring legacy mode fields and corrupt files', () => {
     const dir = makeTempDir()
     const file = resolveBrowserPreferencesFile(dir)
     expect(readBrowserPreferences(file)).toBeNull()
-    writeBrowserPreferences(file, { version: 1, browserId: 'edge', mode: 'attach' })
-    expect(readBrowserPreferences(file)).toEqual({ version: 1, browserId: 'edge', mode: 'attach' })
+    writeBrowserPreferences(file, { version: 1, browserId: 'edge' })
+    expect(readBrowserPreferences(file)).toEqual({ version: 1, browserId: 'edge' })
+    writeFileSync(file, JSON.stringify({ version: 1, browserId: 'chrome', mode: 'attach' }), 'utf8')
+    expect(readBrowserPreferences(file)).toEqual({ version: 1, browserId: 'chrome' })
     writeFileSync(file, '{broken', 'utf8')
     expect(readBrowserPreferences(file)).toBeNull()
   })

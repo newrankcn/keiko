@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserDiscovery } from '../src/infrastructure/browser/environment.js'
-import { defaultBrowserConnectionMode, ManagedBrowser } from '../src/infrastructure/browser/managed-browser.js'
+import { ManagedBrowser } from '../src/infrastructure/browser/managed-browser.js'
 import { resolveStoragePaths } from '../src/infrastructure/storage-path.js'
 import { createManagedBrowserFixture, fixtureExecutable } from './fixtures/managed-browser.js'
 
@@ -152,14 +152,14 @@ describe('ManagedBrowser lifecycle', () => {
     expect(await browser.stop()).toMatchObject({ status: 'stopped' })
   })
 
-  it('supports selecting among multiple browsers, zero-copy attach mode and persisting preferences across restarts', async () => {
+  it('supports selecting among multiple browsers and persisting preferences across restarts', async () => {
     const edgeView = {
       id: 'edge', product: 'edge' as const, name: 'Microsoft Edge', version: '158.0.4370.61',
-      isSystemDefault: true, attachReady: true, managedReady: true,
+      isSystemDefault: true,
     }
     const chromeView = {
       id: 'chrome', product: 'chrome' as const, name: 'Google Chrome', version: '158.0.8127.108',
-      isSystemDefault: false, attachReady: false, managedReady: true,
+      isSystemDefault: false,
     }
     const multiDiscovery: BrowserDiscovery = {
       environment: {
@@ -169,52 +169,39 @@ describe('ManagedBrowser lifecycle', () => {
         issues: [],
       },
       candidates: [
-        { view: edgeView, executable: '/example/Edge', attachEndpoint: { product: 'edge', port: 54321, wsPath: '/devtools/browser/abc' } },
+        { view: edgeView, executable: '/example/Edge' },
         { view: chromeView, executable: '/example/Chrome' },
       ],
       baseIssues: [],
       interactive: true,
     }
 
-    const first = fixture({ mode: 'attach' }, { discovery: multiDiscovery })
+    const first = fixture(undefined, { discovery: multiDiscovery })
     const detected = await first.browser.detect()
     expect(detected.status).toBe('stopped')
-    expect(detected.selection).toEqual({ browserId: 'edge', mode: 'attach' })
+    expect(detected.selection).toEqual({ browserId: 'edge' })
 
-    // 直连模式启动走 attach，不调用 launch；停止仅关闭连接，绝不发 Browser.close。
-    const started = await first.browser.start()
-    expect(started.activeMode).toBe('attach')
-    expect(first.attach).toHaveBeenCalledTimes(1)
-    expect(first.launch).not.toHaveBeenCalled()
+    // 默认按系统默认浏览器启动受管实例；运行中禁止在线切换默认浏览器。
+    await first.browser.start()
+    expect(first.launch).toHaveBeenCalledWith(expect.anything(), '/example/Edge', 'edge')
     await expect(first.browser.select({ browserId: 'chrome' })).rejects.toMatchObject({ code: 'BROWSER_BUSY' })
     await first.browser.stop()
-    expect(first.attachCleanup).toHaveBeenCalledTimes(1)
-    expect(first.commands.some(command => command.method === 'Browser.close')).toBe(false)
 
-    // 切换到 Chrome + attach（未开启远程调试）时状态变为 unavailable 并提示 remote-debugging-not-enabled。
-    const chromeAttach = await first.browser.select({ browserId: 'chrome', mode: 'attach' })
-    expect(chromeAttach.status).toBe('unavailable')
-    expect(chromeAttach.selection).toEqual({ browserId: 'chrome', mode: 'attach' })
-    expect(chromeAttach.environment?.issues).toContain('remote-debugging-not-enabled')
-
-    // 切换为 Chrome + managed 后持久化，同 dataRoot 重新装配仍沿用已保存选择。
-    const chromeManaged = await first.browser.select({ mode: 'managed' })
-    expect(chromeManaged.status).toBe('stopped')
-    expect(chromeManaged.selection).toEqual({ browserId: 'chrome', mode: 'managed' })
-    const restarted = fixture({ mode: 'attach' }, { dataRoot: first.dataRoot, discovery: multiDiscovery })
+    // 切换为 Chrome 后持久化，同 dataRoot 重新装配仍沿用已保存选择。
+    const chromeSelected = await first.browser.select({ browserId: 'chrome' })
+    expect(chromeSelected.status).toBe('stopped')
+    expect(chromeSelected.selection).toEqual({ browserId: 'chrome' })
+    const restarted = fixture(undefined, { dataRoot: first.dataRoot, discovery: multiDiscovery })
     const reloaded = await restarted.browser.detect()
-    expect(reloaded.selection).toEqual({ browserId: 'chrome', mode: 'managed' })
+    expect(reloaded.selection).toEqual({ browserId: 'chrome' })
     await restarted.browser.start()
     expect(restarted.launch).toHaveBeenCalledWith(expect.anything(), '/example/Chrome', 'chrome')
   })
 
-  it('defaults to managed persistent profile mode on Linux and cleans up async launch overtaken by stop', async () => {
-    expect(defaultBrowserConnectionMode('linux')).toBe('managed')
-    expect(defaultBrowserConnectionMode('darwin')).toBe('attach')
-
+  it('launches managed persistent profile on Linux and cleans up async launch overtaken by stop', async () => {
     const linuxChrome = {
       id: 'chrome', product: 'chrome' as const, name: 'Google Chrome', version: '136.0.7103.92',
-      isSystemDefault: false, attachReady: false, attachIssue: 'not-enabled' as const, managedReady: true,
+      isSystemDefault: false,
     }
     const linuxDiscovery: BrowserDiscovery = {
       environment: {
@@ -239,14 +226,13 @@ describe('ManagedBrowser lifecycle', () => {
         launchEntered.resolve()
         return pendingLaunch.promise
       },
-      attach: base.attach,
     })
     fixtures.add({ browser: linuxBrowser, dispose: () => undefined })
 
-    // 未显式配置 browser.mode 时，Linux 自动选择 managed 默认持久 Profile 模式且立即就绪。
+    // Linux 探测通过后直接就绪，启动独立持久 Profile 实例。
     const detected = await linuxBrowser.detect()
     expect(detected.status).toBe('stopped')
-    expect(detected.selection).toEqual({ browserId: 'chrome', mode: 'managed' })
+    expect(detected.selection).toEqual({ browserId: 'chrome' })
     expect(detected.environment?.distribution).toEqual({ id: 'ubuntu', versionId: '24.04' })
 
     // 异步 launch（如私有 Xvfb 启动阶段）被 stop 抢先中断时，必须确认回收已生成的进程句柄。

@@ -9,7 +9,12 @@ import {
 } from '../src/features/managed-browser/browser-address.js'
 import { createBrowserTabHover } from '../src/features/managed-browser/browser-tab-hover.js'
 import { startAndTakeOverBrowser } from '../src/features/managed-browser/browser-takeover.js'
-import { browserPagePoint } from '../src/features/managed-browser/useBrowserCanvas.js'
+import {
+  createPointerMoveThrottler, createWheelCoalescer, resolveRemoteKeyboardAction, scaleWheelDelta,
+} from '../src/features/managed-browser/browser-input.js'
+import {
+  browserPagePoint, detectPreferredBrowserCodec, extractAvcCodecString,
+} from '../src/features/managed-browser/useBrowserCanvas.js'
 import {
   closeRightSidebarTab,
   createInitialRightSidebarState,
@@ -24,8 +29,7 @@ function runningBrowser(owner: BrowserStateView['owner'] = { kind: 'idle', epoch
   return {
     status: 'running',
     environment: null,
-    selection: { browserId: 'chrome', mode: 'managed' },
-    activeMode: 'managed',
+    selection: { browserId: 'chrome' },
     owner,
     page: {
       epoch: 1, activeTabId: null, tabs: [], viewport: null, dialog: null,
@@ -187,5 +191,114 @@ describe('启动并接管', () => {
     active = false
     await startup
     expect(takeOver).not.toHaveBeenCalled()
+  })
+})
+
+describe('托管浏览器输入合并与编解码协商', () => {
+  afterEach(() => vi.useRealTimers())
+
+  it('首帧即时发送并按 16ms 窗口累加高频滚轮，同时修正行滚动步长', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const sent: Array<{ x: number; y: number; deltaX: number; deltaY: number; modifiers: number }> = []
+    const coalescer = createWheelCoalescer(item => sent.push(item))
+
+    expect(scaleWheelDelta(3, 1, 800)).toBe(120)
+    expect(scaleWheelDelta(1, 2, 800)).toBe(800)
+
+    coalescer.push({ x: 10, y: 20, deltaX: 0, deltaY: 15, modifiers: 0, pageEpoch: 1 })
+    expect(sent).toEqual([{ x: 10, y: 20, deltaX: 0, deltaY: 15, modifiers: 0, pageEpoch: 1 }])
+
+    vi.advanceTimersByTime(4)
+    coalescer.push({ x: 12, y: 22, deltaX: 2, deltaY: 10, modifiers: 0, pageEpoch: 1 })
+    vi.advanceTimersByTime(4)
+    coalescer.push({ x: 15, y: 25, deltaX: 3, deltaY: 20, modifiers: 0, pageEpoch: 1 })
+    expect(sent).toHaveLength(1)
+
+    vi.advanceTimersByTime(8)
+    expect(sent).toEqual([
+      { x: 10, y: 20, deltaX: 0, deltaY: 15, modifiers: 0, pageEpoch: 1 },
+      { x: 15, y: 25, deltaX: 5, deltaY: 30, modifiers: 0, pageEpoch: 1 },
+    ])
+
+    // 修饰键变化前先刷出旧批次。
+    vi.advanceTimersByTime(2)
+    coalescer.push({ x: 15, y: 25, deltaX: 0, deltaY: 12, modifiers: 0, pageEpoch: 1 })
+    coalescer.push({ x: 15, y: 25, deltaX: 0, deltaY: -8, modifiers: 2, pageEpoch: 1 })
+    expect(sent).toHaveLength(3)
+    expect(sent[2]).toMatchObject({ deltaY: 12, modifiers: 0 })
+    vi.advanceTimersByTime(16)
+    expect(sent[3]).toMatchObject({ deltaY: -8, modifiers: 2 })
+  })
+
+  it('按 16ms 限频指针移动并支持按下/松开时取消待发移动', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const sent: number[] = []
+    const throttler = createPointerMoveThrottler(item => sent.push(item.action.x))
+    const move = (x: number) => ({
+      action: { kind: 'pointer' as const, phase: 'move' as const, x, y: 10, buttons: 1, modifiers: 0 },
+      pageEpoch: 1,
+    })
+
+    throttler.push(move(10))
+    vi.advanceTimersByTime(5)
+    throttler.push(move(20))
+    vi.advanceTimersByTime(5)
+    throttler.push(move(30))
+    expect(sent).toEqual([10])
+    vi.advanceTimersByTime(6)
+    expect(sent).toEqual([10, 30])
+
+    vi.advanceTimersByTime(4)
+    throttler.push(move(40))
+    throttler.cancel()
+    vi.advanceTimersByTime(20)
+    expect(sent).toEqual([10, 30])
+  })
+
+  it('为纯 Enter 补齐回车字符、自动映射 Mac 到 Linux 快捷键、识别复制并屏蔽 IME 尾随回车', () => {
+    const base = { key: '', code: '', keyCode: 0, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }
+
+    expect(resolveRemoteKeyboardAction({ ...base, key: 'Enter', code: 'Enter', keyCode: 13 }, {
+      phase: 'down', composing: false, clientIsMac: true, remotePlatform: 'linux',
+    })).toEqual({
+      kind: 'key',
+      action: { kind: 'key', phase: 'down', key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 0, repeat: false, text: '\r' },
+    })
+
+    // IME 刚结束后的短窗回车应被忽略，避免误提交。
+    expect(resolveRemoteKeyboardAction({ ...base, key: 'Enter', code: 'Enter', keyCode: 13 }, {
+      phase: 'down', composing: false, clientIsMac: true, remotePlatform: 'linux', sinceCompositionEndMs: 20,
+    })).toEqual({ kind: 'ignore' })
+
+    // Mac 访问 Linux 容器时 Cmd+A 映射为 Ctrl+A，Cmd+C 转为远端复制。
+    expect(resolveRemoteKeyboardAction({ ...base, key: 'a', code: 'KeyA', keyCode: 65, metaKey: true }, {
+      phase: 'down', composing: false, clientIsMac: true, remotePlatform: 'linux',
+    })).toMatchObject({ kind: 'key', action: { modifiers: 2, text: undefined } })
+
+    expect(resolveRemoteKeyboardAction({ ...base, key: 'c', code: 'KeyC', keyCode: 67, metaKey: true }, {
+      phase: 'down', composing: false, clientIsMac: true, remotePlatform: 'linux',
+    })).toEqual({ kind: 'copy' })
+  })
+
+  it('非安全上下文（HTTP）自动降级为 jpeg，HTTPS 且 WebCodecs 支持时选用 h264 并从 SPS 解析编码串', async () => {
+    const mockDecoder = {
+      isConfigSupported: vi.fn(async () => ({ supported: true })),
+    } as unknown as typeof VideoDecoder
+    const mockChunk = function EncodedVideoChunk() {} as unknown as typeof EncodedVideoChunk
+
+    await expect(detectPreferredBrowserCodec(['h264', 'jpeg'], {
+      isSecureContext: false, VideoDecoder: mockDecoder, EncodedVideoChunk: mockChunk,
+    })).resolves.toBe('jpeg')
+
+    await expect(detectPreferredBrowserCodec(['h264', 'jpeg'], {
+      isSecureContext: true, VideoDecoder: mockDecoder, EncodedVideoChunk: mockChunk,
+    })).resolves.toBe('h264')
+
+    await expect(detectPreferredBrowserCodec(['jpeg'], {
+      isSecureContext: true, VideoDecoder: mockDecoder, EncodedVideoChunk: mockChunk,
+    })).resolves.toBe('jpeg')
+
+    expect(extractAvcCodecString(Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x28, 0x00))).toBe('avc1.42e028')
+    expect(extractAvcCodecString(Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x65, 0x88))).toBe('avc1.42e028')
   })
 })

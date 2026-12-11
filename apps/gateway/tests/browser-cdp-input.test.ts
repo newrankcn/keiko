@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { sendBrowserPageInput } from '../src/infrastructure/browser/cdp-input.js'
+import {
+  copyBrowserSelectionText, normalizeBrowserCursorStyle, readBrowserCursorStyle, sendBrowserPageInput,
+} from '../src/infrastructure/browser/cdp-input.js'
 
 const sessionId = 'active-page'
 const point = { x: 10, y: 20.5, modifiers: 8 }
@@ -44,5 +46,36 @@ describe('Browser CDP page input', () => {
       ['Input.insertText', { text: '中文🍵' }, sessionId],
       ['Page.handleJavaScriptDialog', { accept: true, promptText: '' }, sessionId],
     ])
+  })
+
+  it('fills carriage return text for plain Enter keys so forms and textareas work consistently', async () => {
+    const cdp = pipe()
+    await sendBrowserPageInput(cdp, sessionId, {
+      kind: 'key', phase: 'down', key: 'Enter', code: 'Enter', keyCode: 13, modifiers: 0,
+    })
+    expect(cdp.send.mock.calls[0]).toEqual([
+      'Input.dispatchKeyEvent',
+      {
+        type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13,
+        modifiers: 0, autoRepeat: undefined, text: '\r', unmodifiedText: '\r',
+        location: undefined, isKeypad: false,
+      },
+      sessionId,
+    ])
+  })
+
+  it('dispatches host-appropriate copy shortcut, bounds selected text and normalizes cursor styles', async () => {
+    const send = vi.fn(async (method: string) => {
+      if (method === 'Runtime.evaluate') return { result: { value: '已选文本\u0000测试' } }
+      return {}
+    })
+    const copied = await copyBrowserSelectionText({ send }, sessionId, 'linux')
+    expect(copied).toBe('已选文本测试')
+    expect(send.mock.calls[0]?.[1]).toMatchObject({ type: 'rawKeyDown', code: 'KeyC', modifiers: 2 })
+
+    const cursorSend = vi.fn(async () => ({ result: { value: 'e-resize' } }))
+    await expect(readBrowserCursorStyle({ send: cursorSend }, sessionId, 42.6, 18.2)).resolves.toBe('ew-resize')
+    expect(normalizeBrowserCursorStyle('grabbing')).toBe('grabbing')
+    expect(normalizeBrowserCursorStyle('url(evil), auto')).toBe('default')
   })
 })

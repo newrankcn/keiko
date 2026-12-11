@@ -3,7 +3,8 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { WebSocket } from '@fastify/websocket'
 import {
   BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, normalizeGatewayOrigin,
-  type BrowserStateView, type BrowserStreamError, type BrowserStreamTicketInput,
+  type BrowserStateView, type BrowserStreamCodec, type BrowserStreamError,
+  type BrowserStreamServerMessage, type BrowserStreamTicketInput,
 } from '@keiko/protocol/gateway'
 import { browserAuthenticationId, BrowserAccessError, type BrowserAccessActor, type BrowserStreamHandle } from '../../../infrastructure/browser/access.js'
 import { parseBrowserControlInput } from '../../../infrastructure/browser/control-input.js'
@@ -125,6 +126,10 @@ function subscribeStatus(response: ServerResponse, browser: ManagedBrowser, acto
 }
 
 function connectFrames(socket: WebSocket, session: BrowserPageSession, handle: BrowserStreamHandle): void {
+  if (!session.supportsCodec(handle.codec)) {
+    socket.terminate()
+    return
+  }
   let pong = true
   const ping = setInterval(() => {
     if (!pong || socket.readyState !== socket.OPEN) return socket.terminate()
@@ -132,15 +137,22 @@ function connectFrames(socket: WebSocket, session: BrowserPageSession, handle: B
     socket.ping(undefined, undefined, error => { if (error) socket.terminate() })
   }, HEARTBEAT_MS)
   ping.unref()
+  const sendText = (message: BrowserStreamServerMessage) => {
+    const maxBuffered = message.type === 'clipboard' ? 128 * 1024 : 0
+    if (socket.readyState !== socket.OPEN || socket.bufferedAmount > maxBuffered) return
+    socket.send(JSON.stringify(message), failure => { if (failure) socket.terminate() })
+  }
+  const unregisterControlEvents = handle.mode === 'control'
+    ? session.registerControlEvents(handle.id, sendText)
+    : undefined
   socket.on('pong', () => { pong = true })
   socket.on('message', (message, binary) => {
     if (handle.mode !== 'control' || binary || !Buffer.isBuffer(message)) return socket.terminate()
     try {
       const input = parseBrowserControlInput(message.toString('utf8'))
       void session.control(handle.id, input).catch(error => {
-        if (socket.readyState !== socket.OPEN || socket.bufferedAmount) return
         const response: BrowserStreamError = { type: 'error', code: error instanceof BrowserAccessError ? error.code : 'BROWSER_PROCESS_FAILED' }
-        socket.send(JSON.stringify(response), failure => { if (failure) socket.terminate() })
+        sendText(response)
       })
     } catch { socket.terminate() }
   })
@@ -150,9 +162,16 @@ function connectFrames(socket: WebSocket, session: BrowserPageSession, handle: B
       if (socket.readyState !== socket.OPEN) throw new BrowserAccessError('BROWSER_NOT_RUNNING')
       socket.send(packet, { binary: true }, error => { if (error) socket.terminate() })
     },
+    sendAsync(packet, onDone) {
+      if (socket.readyState !== socket.OPEN) throw new BrowserAccessError('BROWSER_NOT_RUNNING')
+      socket.send(packet, { binary: true }, error => {
+        if (error) socket.terminate()
+        else onDone()
+      })
+    },
     close: () => socket.terminate(),
-  })
-  socket.once('close', () => { clearInterval(ping); unsubscribe() })
+  }, handle.codec)
+  socket.once('close', () => { clearInterval(ping); unregisterControlEvents?.(); unsubscribe() })
 }
 
 /** 注册实例级管理与状态 API；只有专用升级路由使用 Origin 绑定的一次性票据。 */
@@ -165,17 +184,11 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
   app.post('/v1/browser/detect', view, async () => browser.detect())
   app.put('/v1/browser/selection', view, async request => {
     operatorFor(request, authorization)
-    const input = requireBody(request.body, ['browserId', 'mode'])
-    if (input.browserId === undefined && input.mode === undefined) throw new BrowserAccessError('INVALID_ARGUMENTS')
-    if (input.browserId !== undefined && typeof input.browserId !== 'string') throw new BrowserAccessError('INVALID_ARGUMENTS')
-    if (input.mode !== undefined && input.mode !== 'attach' && input.mode !== 'managed') throw new BrowserAccessError('INVALID_ARGUMENTS')
-    return browser.select({ browserId: input.browserId, mode: input.mode })
+    const input = requireBody(request.body, ['browserId'])
+    if (typeof input.browserId !== 'string') throw new BrowserAccessError('INVALID_ARGUMENTS')
+    return browser.select({ browserId: input.browserId })
   })
-  app.post('/v1/browser/open', view, async request => {
-    operatorFor(request, authorization)
-    const origin = normalizeGatewayOrigin(request.headers.origin)
-    return browser.start(origin ? { avoidOrigins: [origin] } : undefined)
-  })
+  app.post('/v1/browser/open', view, async request => { operatorFor(request, authorization); return browser.start() })
   app.post('/v1/browser/stop', view, async request => { operatorFor(request, authorization); return browser.stop() })
   app.get('/v1/browser/events', view, async (request, reply) => {
     const actor = actorFor(request, authorization)
@@ -201,13 +214,19 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
   })
   app.post('/v1/browser/tickets', view, async request => {
     const origin = requireOrigin(request, authorization.allowedOrigins)
-    const input = requireBody(request.body, ['clientId', 'mode', 'leaseEpoch'])
+    const input = requireBody(request.body, ['clientId', 'mode', 'leaseEpoch', 'codec'])
     const id = clientId(input.clientId)
+    if (input.codec !== undefined && input.codec !== 'jpeg' && input.codec !== 'h264') {
+      throw new BrowserAccessError('INVALID_ARGUMENTS')
+    }
+    const session = browser.requireSession()
+    const requested: BrowserStreamCodec = input.codec ?? 'jpeg'
+    const codec: BrowserStreamCodec = requested === 'h264' && session.supportsCodec('h264') ? 'h264' : 'jpeg'
     let ticket: BrowserStreamTicketInput
-    if (input.mode === 'view' && input.leaseEpoch === undefined) ticket = { mode: 'view', clientId: id }
-    else if (input.mode === 'control') ticket = { mode: 'control', clientId: id, leaseEpoch: leaseEpoch(input.leaseEpoch) }
+    if (input.mode === 'view' && input.leaseEpoch === undefined) ticket = { mode: 'view', clientId: id, codec }
+    else if (input.mode === 'control') ticket = { mode: 'control', clientId: id, leaseEpoch: leaseEpoch(input.leaseEpoch), codec }
     else throw new BrowserAccessError('INVALID_ARGUMENTS')
-    return browser.requireSession().access.issue(actorFor(request, authorization), ticket, origin)
+    return session.access.issue(actorFor(request, authorization), ticket, origin)
   })
 
   const upgrades = new WeakMap<FastifyRequest, { session: BrowserPageSession; handle: BrowserStreamHandle }>()

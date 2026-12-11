@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { BROWSER_FRAME_MAX_JPEG_BYTES, decodeBrowserFrame, encodeBrowserFrame } from '../src/gateway/browser.js'
+import {
+  BROWSER_FRAME_MAX_JPEG_BYTES, decodeBrowserFrame, decodeBrowserStreamFrame,
+  encodeBrowserFrame, encodeBrowserVideoFrame, isBrowserCursorStyle,
+} from '../src/gateway/browser.js'
 import { GATEWAY_HTTP_ERRORS, getGatewayHttpErrorName } from '../src/gateway/response.js'
 
 const header = { pageEpoch: 7, sequence: 11, width: 1280, height: 800 }
@@ -30,6 +33,28 @@ describe('Browser protocol', () => {
     expect(encodeBrowserFrame({ ...header, sequence: 0x100000000 }, jpeg)).toBeNull()
     expect(encodeBrowserFrame({ ...header, width: 0.5 }, jpeg)).toBeNull()
     expect(encodeBrowserFrame(header, new Uint8Array(BROWSER_FRAME_MAX_JPEG_BYTES + 1))).toBeNull()
+  })
+
+  it('encodes and decodes v2 H.264 video frames without copying payloads and validates flags and cursor allowlist', () => {
+    const payload = Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84)
+    const keyPacket = encodeBrowserVideoFrame(header, payload, true)!
+    expect([...keyPacket.slice(0, 14)]).toEqual([2, 1, 0, 0, 0, 7, 0, 0, 0, 11, 5, 0, 3, 32])
+    const decodedKey = decodeBrowserStreamFrame(keyPacket)!
+    expect(decodedKey).toEqual({ ...header, codec: 'h264', keyFrame: true, data: payload })
+    if (decodedKey.codec === 'h264') expect(decodedKey.data.buffer).toBe(keyPacket.buffer)
+
+    const deltaPacket = encodeBrowserVideoFrame(header, payload, false)!
+    expect(decodeBrowserStreamFrame(deltaPacket)).toMatchObject({ codec: 'h264', keyFrame: false })
+
+    const badFlags = deltaPacket.slice()
+    badFlags[1] = 2
+    expect(decodeBrowserStreamFrame(badFlags)).toBeNull()
+    expect(encodeBrowserVideoFrame(header, new Uint8Array(0), true)).toBeNull()
+    expect(decodeBrowserStreamFrame(encodeBrowserFrame(header, jpeg)!)).toEqual({ ...header, codec: 'jpeg', jpeg })
+
+    expect(isBrowserCursorStyle('pointer')).toBe(true)
+    expect(isBrowserCursorStyle('ew-resize')).toBe(true)
+    expect(isBrowserCursorStyle('url(https://evil.example/c.cur), auto')).toBe(false)
   })
 
   it('assigns stable numeric codes for lease conflicts, stale pages and rejected tickets', () => {

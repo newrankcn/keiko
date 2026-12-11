@@ -1,9 +1,6 @@
 /** 支持的 Chromium 浏览器产品标识。 */
 export type BrowserProduct = 'chrome' | 'edge' | 'chromium'
 
-/** 浏览器接入方式：attach 零复制直连本机运行浏览器；managed 启动独立隔离实例。 */
-export type BrowserConnectionMode = 'attach' | 'managed'
-
 /** 托管浏览器的可选宿主配置；省略时按系统默认与本机探测自动选择，修改后重启生效。 */
 export interface BrowserSettings {
   readonly enabled?: boolean
@@ -11,13 +8,11 @@ export interface BrowserSettings {
   readonly executablePath?: string
   /** 预设首选浏览器产品；省略时优先匹配系统默认 Chromium 浏览器。 */
   readonly product?: BrowserProduct
-  /** 预设接入模式；省略时 macOS 默认 attach（零复制直连），Linux 默认 managed（有头托管 + 默认持久 Profile）。 */
-  readonly mode?: BrowserConnectionMode
   /** 无画面连接及租约时的回收等待分钟数；默认 30，0 禁用空闲回收。 */
   readonly idleShutdownMinutes?: number
 }
 
-/** 托管实例的进程状态；环境就绪只表示可尝试启动或连接，不代表已运行。 */
+/** 托管实例的进程状态；环境就绪只表示可尝试启动，不代表已运行。 */
 export type BrowserProcessStatus = 'unavailable' | 'stopped' | 'starting' | 'running' | 'stopping' | 'error'
 
 /** 面向控制台的环境诊断原因，不包含命令行、任意宿主路径或原始浏览器错误。 */
@@ -31,10 +26,8 @@ export type BrowserEnvironmentIssue =
   | 'display-unavailable'
   | 'virtual-display-missing'
   | 'sandbox-unavailable'
-  | 'remote-debugging-not-enabled'
-  | 'remote-debugging-permission-denied'
 
-/** 宿主机已发现的兼容浏览器候选；不暴露可执行文件路径、用户目录或调试端口。 */
+/** 宿主机已发现的兼容浏览器候选；不暴露可执行文件路径或用户目录。 */
 export interface BrowserCandidateView {
   /** 稳定候选标识，如 edge / chrome / custom。 */
   readonly id: string
@@ -44,25 +37,17 @@ export interface BrowserCandidateView {
   readonly version: string
   /** 是否为宿主机操作系统当前的默认浏览器。 */
   readonly isSystemDefault: boolean
-  /** 是否已检测到本机可用的远程调试入口（DevToolsActivePort 已就绪）。 */
-  readonly attachReady: boolean
-  /** 直连不可用时的细化原因：未开启远程调试，或宿主系统拒绝读取浏览器调试文件（如 macOS 应用数据保护）。 */
-  readonly attachIssue?: 'not-enabled' | 'permission-denied'
-  /** 是否允许以独立隔离模式启动受管实例。 */
-  readonly managedReady: boolean
 }
 
-/** 当前持久化并生效的默认浏览器与接入模式选择。 */
+/** 当前持久化并生效的默认浏览器选择。 */
 export interface BrowserSelectionView {
   /** 当前选中的浏览器候选 ID；尚未探测或无可用候选时为 null。 */
   readonly browserId: string | null
-  readonly mode: BrowserConnectionMode
 }
 
-/** 在线切换默认浏览器或接入模式；仅在未运行态允许修改。 */
+/** 在线切换默认浏览器；仅在未运行态允许修改。 */
 export interface UpdateBrowserSelectionInput {
-  readonly browserId?: string
-  readonly mode?: BrowserConnectionMode
+  readonly browserId: string
 }
 
 /** Gateway 主机的探测快照；Linux 安装文案须同时匹配发行版、版本和架构。 */
@@ -74,6 +59,8 @@ export interface BrowserEnvironmentDiagnostics {
   readonly browser: { readonly product: BrowserProduct; readonly version: string } | null
   /** 宿主机已探测到的全部兼容 Chromium 浏览器（按系统默认优先排序）。 */
   readonly browsers: readonly BrowserCandidateView[]
+  /** 宿主机当前可用的画面视频编码（按优先级排序）；缺省按 ['jpeg'] 处理。 */
+  readonly videoCodecs?: readonly BrowserStreamCodec[]
   readonly issues: readonly BrowserEnvironmentIssue[]
 }
 
@@ -121,10 +108,8 @@ export interface BrowserPageView {
 export interface BrowserStateView {
   readonly status: BrowserProcessStatus
   readonly environment: BrowserEnvironmentDiagnostics | null
-  /** 当前持久化并生效的默认浏览器与接入模式选择。 */
+  /** 当前持久化并生效的默认浏览器选择。 */
   readonly selection: BrowserSelectionView
-  /** 运行中实例实际使用的接入模式（未运行时为 null）；用于区分断开连接与停止托管进程。 */
-  readonly activeMode: BrowserConnectionMode | null
   readonly owner: BrowserControlOwner
   readonly page: BrowserPageView
   readonly viewerCount: number
@@ -149,10 +134,30 @@ export interface BrowserReleaseInput extends BrowserTakeoverResult {
 /** 画面连接默认只读，写模式还须通过实时权限及租约校验。 */
 export type BrowserStreamMode = 'view' | 'control'
 
+/** 画面流支持的视频/图像编码；协商失败自动回退到 jpeg。 */
+export type BrowserStreamCodec = 'jpeg' | 'h264'
+
+/** 允许通过控制流同步到前端 Canvas 的 CSS 光标样式白名单。 */
+export const BROWSER_CURSOR_STYLES = [
+  'default', 'pointer', 'text', 'move', 'grab', 'grabbing', 'not-allowed',
+  'wait', 'progress', 'crosshair', 'ew-resize', 'ns-resize', 'nesw-resize',
+  'nwse-resize', 'col-resize', 'row-resize', 'zoom-in', 'zoom-out', 'help', 'copy', 'none',
+] as const
+
+/** 远端页面同步给前端 Canvas 的光标样式。 */
+export type BrowserCursorStyle = (typeof BROWSER_CURSOR_STYLES)[number]
+
+const browserCursorStyleSet = new Set<string>(BROWSER_CURSOR_STYLES)
+
+/** 校验并收窄 CSS 光标值，防止任意自定义字符串进入前端样式属性。 */
+export function isBrowserCursorStyle(value: unknown): value is BrowserCursorStyle {
+  return typeof value === 'string' && browserCursorStyleSet.has(value)
+}
+
 /** 申请一次性流票据；Origin 取自经过校验的请求头，不能由请求体指定。 */
 export type BrowserStreamTicketInput =
-  | { readonly mode: 'view'; readonly clientId: string }
-  | ({ readonly mode: 'control' } & BrowserReleaseInput)
+  | { readonly mode: 'view'; readonly clientId: string; readonly codec?: BrowserStreamCodec }
+  | ({ readonly mode: 'control'; readonly codec?: BrowserStreamCodec } & BrowserReleaseInput)
 
 /** 握手固定协商协议；一次性票据放在第二个子协议项，不进入 URL 或协商响应。 */
 export const BROWSER_STREAM_PROTOCOL = 'keiko-browser.v1'
@@ -162,6 +167,8 @@ export const BROWSER_TICKET_PROTOCOL_PREFIX = 'ticket.'
 export interface BrowserStreamTicket {
   readonly ticket: string
   readonly mode: BrowserStreamMode
+  /** 服务端协商确定的实际画面编码；旧服务端缺省时视作 jpeg。 */
+  readonly codec?: BrowserStreamCodec
   readonly expiresAt: string
 }
 
@@ -175,6 +182,7 @@ export type BrowserControlAction =
   | { readonly kind: 'key'; readonly phase: 'down' | 'up'; readonly key: string; readonly code: string;
       readonly keyCode: number; readonly modifiers: number; readonly repeat?: boolean; readonly text?: string }
   | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'copy' }
   | { readonly kind: 'navigate'; readonly url: string }
   | { readonly kind: 'activate-tab'; readonly tabId: string }
   | { readonly kind: 'new-tab' }
@@ -197,22 +205,37 @@ export interface BrowserStreamError {
   readonly code: string
 }
 
-/** 接管连接单条 JSON 消息与粘贴文本的 UTF-8 字节上限。 */
+/** 服务端经由画面 WebSocket 下发的轻量文本控制消息（错误、光标样式与主动复制结果）。 */
+export type BrowserStreamServerMessage =
+  | BrowserStreamError
+  | { readonly type: 'cursor'; readonly cursor: BrowserCursorStyle }
+  | { readonly type: 'clipboard'; readonly text: string }
+
+/** 接管连接单条 JSON 消息与粘贴/复制文本的 UTF-8 字节上限。 */
 export const BROWSER_CONTROL_MAX_BYTES = 32 * 1024
 export const BROWSER_INPUT_TEXT_MAX_BYTES = 8 * 1024
 
-/** 同一页面代际内的画面顺序与用于坐标映射的 viewport，JPEG 像素尺寸从图片解码获得。 */
+/** 同一页面代际内的画面顺序与用于坐标映射的 viewport，像素尺寸从解码帧获得。 */
 export interface BrowserFrameHeader extends BrowserViewport {
   readonly pageEpoch: number
   readonly sequence: number
 }
 
-/** WebSocket 单条 JPEG 画面有效载荷上限；Gateway 与 Web 解码共用。 */
+/** 画面二进制帧的统一解码视图，支持 v1 JPEG 与 v2 H.264（Annex-B Access Unit）。 */
+export type BrowserStreamFrame =
+  | (BrowserFrameHeader & { readonly codec: 'jpeg'; readonly jpeg: Uint8Array })
+  | (BrowserFrameHeader & { readonly codec: 'h264'; readonly keyFrame: boolean; readonly data: Uint8Array })
+
+/** WebSocket 单条画面有效载荷上限；Gateway 与 Web 解码共用。 */
 export const BROWSER_FRAME_MAX_JPEG_BYTES = 2 * 1024 * 1024
 
-// v1 数据包：版本 (u8)、页面代际 (u32)、序号 (u32)、CSS 宽高 (u16 × 2)，整数为大端，后接 JPEG。
+// v1 数据包：版本 (u8=1)、页面代际 (u32)、序号 (u32)、CSS 宽高 (u16 × 2)，整数为大端，后接 JPEG。
 const FRAME_VERSION = 1
 const FRAME_HEADER_BYTES = 13
+// v2 数据包：版本 (u8=2)、标志位 (u8, bit0=keyFrame)、页面代际 (u32)、序号 (u32)、CSS 宽高 (u16 × 2)，后接 Annex-B H.264 帧。
+const VIDEO_FRAME_VERSION = 2
+const VIDEO_FRAME_HEADER_BYTES = 14
+const VIDEO_FRAME_FLAG_KEYFRAME = 1
 
 function fits(value: number, max: number): boolean {
   return Number.isInteger(value) && value > 0 && value <= max
@@ -242,11 +265,44 @@ export function encodeBrowserFrame(header: BrowserFrameHeader, jpeg: Uint8Array)
   return bytes
 }
 
-/** 校验二进制包络；返回原数组的 JPEG 视图，不复制载荷，也不替代图片解码校验。 */
+/** 为单帧 Annex-B H.264 Access Unit 封装 v2 二进制头；空帧、超限或无效元数据时返回 null。 */
+export function encodeBrowserVideoFrame(header: BrowserFrameHeader, data: Uint8Array, keyFrame: boolean): Uint8Array | null {
+  if (!isFrameHeader(header) || data.length === 0 || data.length > BROWSER_FRAME_MAX_JPEG_BYTES) return null
+  const bytes = new Uint8Array(VIDEO_FRAME_HEADER_BYTES + data.length)
+  const view = new DataView(bytes.buffer)
+  view.setUint8(0, VIDEO_FRAME_VERSION)
+  view.setUint8(1, keyFrame ? VIDEO_FRAME_FLAG_KEYFRAME : 0)
+  view.setUint32(2, header.pageEpoch)
+  view.setUint32(6, header.sequence)
+  view.setUint16(10, header.width)
+  view.setUint16(12, header.height)
+  bytes.set(data, VIDEO_FRAME_HEADER_BYTES)
+  return bytes
+}
+
+/** 校验 v1 JPEG 二进制包络；返回原数组的 JPEG 视图，不复制载荷，也不替代图片解码校验。 */
 export function decodeBrowserFrame(bytes: Uint8Array): (BrowserFrameHeader & { readonly jpeg: Uint8Array }) | null {
   if (bytes.length < FRAME_HEADER_BYTES + 4 || bytes[0] !== FRAME_VERSION) return null
   const view = new DataView(bytes.buffer, bytes.byteOffset, FRAME_HEADER_BYTES)
   const header = { pageEpoch: view.getUint32(1), sequence: view.getUint32(5), width: view.getUint16(9), height: view.getUint16(11) }
   const jpeg = bytes.subarray(FRAME_HEADER_BYTES)
   return isFrameHeader(header) && isJpeg(jpeg) ? { ...header, jpeg } : null
+}
+
+/** 统一校验并解码 v1（JPEG）与 v2（H.264）画面二进制包络，均返回原数组零拷贝切片视图。 */
+export function decodeBrowserStreamFrame(bytes: Uint8Array): BrowserStreamFrame | null {
+  if (bytes.length < FRAME_HEADER_BYTES + 1) return null
+  const version = bytes[0]
+  if (version === FRAME_VERSION) {
+    const frame = decodeBrowserFrame(bytes)
+    return frame ? { ...frame, codec: 'jpeg' } : null
+  }
+  if (version !== VIDEO_FRAME_VERSION || bytes.length < VIDEO_FRAME_HEADER_BYTES + 1) return null
+  const flags = bytes[1]!
+  if ((flags & ~VIDEO_FRAME_FLAG_KEYFRAME) !== 0) return null
+  const view = new DataView(bytes.buffer, bytes.byteOffset, VIDEO_FRAME_HEADER_BYTES)
+  const header = { pageEpoch: view.getUint32(2), sequence: view.getUint32(6), width: view.getUint16(10), height: view.getUint16(12) }
+  const data = bytes.subarray(VIDEO_FRAME_HEADER_BYTES)
+  if (!isFrameHeader(header) || data.length === 0 || data.length > BROWSER_FRAME_MAX_JPEG_BYTES) return null
+  return { ...header, codec: 'h264', keyFrame: (flags & VIDEO_FRAME_FLAG_KEYFRAME) !== 0, data }
 }

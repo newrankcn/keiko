@@ -1,7 +1,8 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type {
-  BrowserControlOwner, BrowserReleaseInput, BrowserStreamMode, BrowserStreamTicket,
-  BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult, GatewayHttpErrorName,
+  BrowserControlOwner, BrowserReleaseInput, BrowserStreamCodec, BrowserStreamMode,
+  BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult,
+  GatewayHttpErrorName,
 } from '@keiko/protocol/gateway'
 
 const TICKET_TTL_MS = 30_000
@@ -18,10 +19,37 @@ export interface BrowserAccessActor {
   readonly permits: (mode: BrowserStreamMode) => boolean
 }
 
-/** 已接入的流身份；模式和连接 ID 由服务端决定，不接受客户端自报。 */
+/** 已接入的流身份；模式、编解码和连接 ID 由服务端决定，不接受客户端自报。 */
 export interface BrowserStreamHandle {
   readonly id: string
   readonly mode: BrowserStreamMode
+  readonly codec: BrowserStreamCodec
+}
+
+/** 可合并高频输入描述符；用于队尾合并连续 wheel 累加或 pointer(move) 覆盖。 */
+export interface BrowserInputCoalesce<P = unknown> {
+  /** 同键且相邻的队尾待执行项才允许合并（应含 pageEpoch 与修饰键等边界）。 */
+  readonly key: string
+  /** 队列满时允许被离散事件淘汰（仅用于 pointer move，防止阻塞 down/up/key）。 */
+  readonly droppable?: boolean
+  readonly payload: P
+  readonly merge: (previous: P, next: P) => P
+  readonly run: (payload: P) => Promise<void>
+}
+
+interface QueuedInput {
+  readonly streamId: string
+  execute: () => Promise<unknown>
+  readonly resolve: (value: unknown) => void
+  readonly reject: (error: unknown) => void
+  readonly promise: Promise<unknown>
+  readonly droppable: boolean
+  coalesce?: {
+    readonly key: string
+    payload: unknown
+    readonly merge: (previous: unknown, next: unknown) => unknown
+    readonly run: (payload: unknown) => Promise<void>
+  }
 }
 
 interface Lease {
@@ -73,8 +101,9 @@ export class BrowserAccess {
   private lease: Lease | undefined
   private leaseTimer: ReturnType<typeof setTimeout> | undefined
   private transfer?: { readonly actor: BrowserAccessActor; revoked: boolean }
-  private inputTail = Promise.resolve()
-  private queuedInputs = 0
+  private readonly pendingInputs: QueuedInput[] = []
+  private inputWorker: Promise<void> | undefined
+  private activeInputCount = 0
   private dialogInput: Promise<void> | undefined
   private inputDrain: Promise<void> | undefined
   private readonly onChange: () => void
@@ -156,8 +185,9 @@ export class BrowserAccess {
     if (this.tickets.size >= MAX_TICKETS) throw new BrowserAccessError('BROWSER_STREAM_LIMIT')
     const ticket = randomBytes(32).toString('base64url')
     const expiresAt = now + TICKET_TTL_MS
-    this.tickets.set(ticket, { actor, input: { ...input }, origin, expiresAt })
-    return { ticket, mode: input.mode, expiresAt: new Date(expiresAt).toISOString() }
+    const codec: BrowserStreamCodec = input.codec === 'h264' ? 'h264' : 'jpeg'
+    this.tickets.set(ticket, { actor, input: { ...input, codec }, origin, expiresAt })
+    return { ticket, mode: input.mode, codec, expiresAt: new Date(expiresAt).toISOString() }
   }
 
   /** 单次消费后即删除，即使升级被拒绝。回调由传输关闭 socket，不得重新开启准入。 */
@@ -168,6 +198,7 @@ export class BrowserAccess {
       throw new BrowserAccessError('BROWSER_STREAM_TICKET_INVALID')
     }
     const mode = ticket.input.mode
+    const codec: BrowserStreamCodec = ticket.input.codec === 'h264' ? 'h264' : 'jpeg'
     if (mode === 'control') {
       if (ticket.input.mode !== 'control' || !this.ownsLease(ticket.actor, ticket.input.clientId, ticket.input.leaseEpoch)) {
         throw new BrowserAccessError('BROWSER_STREAM_TICKET_INVALID')
@@ -176,13 +207,13 @@ export class BrowserAccess {
     }
     if (this.streams.size >= MAX_STREAMS) throw new BrowserAccessError('BROWSER_STREAM_LIMIT')
     const id = randomUUID()
-    this.streams.set(id, { id, mode, actor: ticket.actor, close })
+    this.streams.set(id, { id, mode, codec, actor: ticket.actor, close })
     if (mode === 'control' && this.lease) {
       this.lease.streamId = id
       this.clearLeaseTimer()
     }
     this.onChange()
-    return { id, mode }
+    return { id, mode, codec }
   }
 
   /** 断线后给原页面短暂重连时间；只有仍持有该连接的租约会受影响。 */
@@ -225,15 +256,32 @@ export class BrowserAccess {
   /** 输入有界、串行；真正分发前再次检查连接和权限。动作内须同步校验页面代际再发送命令。 */
   async dispatch<T>(streamId: string, execute: () => Promise<T>): Promise<T> {
     this.requireWriter(streamId)
-    if (this.queuedInputs >= MAX_QUEUED_INPUTS) throw new BrowserAccessError('BROWSER_BUSY')
-    this.queuedInputs++
-    const result = this.inputTail.then(() => {
-      this.requireWriter(streamId)
-      return execute()
-    })
-    const done = () => { this.queuedInputs-- }
-    this.inputTail = result.then(done, done)
-    return result
+    this.ensureInputCapacity(false)
+    return this.enqueueInput(streamId, execute, false) as Promise<T>
+  }
+
+  /**
+   * 投递可与队尾合并的高频输入（如连续 wheel 累加或 pointer move 覆盖），避免串行队列积压并保护离散事件。
+   */
+  async dispatchCoalesced<P>(streamId: string, spec: BrowserInputCoalesce<P>): Promise<void> {
+    this.requireWriter(streamId)
+    const tail = this.pendingInputs.at(-1)
+    if (tail?.coalesce && tail.streamId === streamId && tail.coalesce.key === spec.key) {
+      const merged = tail.coalesce.merge(tail.coalesce.payload, spec.payload)
+      tail.coalesce.payload = merged
+      tail.execute = () => tail.coalesce!.run(tail.coalesce!.payload)
+      await tail.promise
+      return
+    }
+    const droppable = Boolean(spec.droppable)
+    this.ensureInputCapacity(droppable)
+    const coalesce = {
+      key: spec.key,
+      payload: spec.payload as unknown,
+      merge: spec.merge as (previous: unknown, next: unknown) => unknown,
+      run: spec.run as (payload: unknown) => Promise<void>,
+    }
+    await this.enqueueInput(streamId, () => coalesce.run(coalesce.payload), droppable, coalesce)
   }
 
   /** 对话框会阻塞触发它的输入命令。保留一个同样受租约校验的回复位置，由调用方限定在当前对话框。 */
@@ -249,13 +297,79 @@ export class BrowserAccess {
     return result
   }
 
+  private ensureInputCapacity(incomingDroppable: boolean): void {
+    if (this.activeInputCount + this.pendingInputs.length < MAX_QUEUED_INPUTS) return
+    if (!incomingDroppable) {
+      const droppableIndex = this.pendingInputs.findIndex(item => item.droppable)
+      if (droppableIndex >= 0) {
+        const [evicted] = this.pendingInputs.splice(droppableIndex, 1)
+        // 被离散事件挤出的旧 pointer(move) 静默完成，避免向客户端回发误导性错误。
+        evicted?.resolve(undefined)
+        return
+      }
+    }
+    throw new BrowserAccessError('BROWSER_BUSY')
+  }
+
+  private enqueueInput(
+    streamId: string,
+    execute: () => Promise<unknown>,
+    droppable: boolean,
+    coalesce?: QueuedInput['coalesce'],
+  ): Promise<unknown> {
+    let resolve!: (value: unknown) => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise<unknown>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    const entry: QueuedInput = {
+      streamId,
+      execute,
+      resolve,
+      reject,
+      promise,
+      droppable,
+      coalesce,
+    }
+    this.pendingInputs.push(entry)
+    this.startInputWorker()
+    return promise
+  }
+
+  private startInputWorker(): void {
+    if (this.inputWorker) return
+    this.inputWorker = Promise.resolve().then(async () => {
+      try {
+        while (this.pendingInputs.length > 0) {
+          const entry = this.pendingInputs.shift()!
+          this.activeInputCount++
+          try {
+            this.requireWriter(entry.streamId)
+            const value = await entry.execute()
+            entry.resolve(value)
+          } catch (error) {
+            entry.reject(error)
+          } finally {
+            this.activeInputCount--
+          }
+        }
+      } finally {
+        this.inputWorker = undefined
+        if (this.pendingInputs.length > 0) this.startInputWorker()
+      }
+    })
+  }
+
   private drainInput(): Promise<void> {
     return this.inputDrain ??= this.settleDispatchedInput().finally(() => { this.inputDrain = undefined })
   }
 
   private async settleDispatchedInput(): Promise<void> {
     await this.dialogInput
-    await this.settleInput(this.inputTail)
+    while (this.inputWorker) {
+      await this.settleInput(this.inputWorker)
+    }
   }
 
   private requireAccess(actor: BrowserAccessActor, mode: BrowserStreamMode): void {

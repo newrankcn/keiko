@@ -1,43 +1,93 @@
-import { encodeBrowserFrame } from '@keiko/protocol/gateway'
-import type { BrowserFrameHeader } from '@keiko/protocol/gateway'
+import { encodeBrowserFrame, encodeBrowserVideoFrame } from '@keiko/protocol/gateway'
+import type { BrowserFrameHeader, BrowserStreamCodec } from '@keiko/protocol/gateway'
 
-const VIEW_FRAME_INTERVAL_MS = 100
-const CONTROL_FRAME_INTERVAL_MS = 50
-const CONGESTION_POLL_MS = 50
+const VIEW_FRAME_INTERVAL_MS = 33
+const CONTROL_FRAME_INTERVAL_MS = 16
+const CONGESTION_POLL_MS = 16
 const MAX_CONGESTION_MS = 3_000
+const MAX_H264_BACKLOG = 2
 
-/** 已通过票据验证的流适配器；send 只入传输层，异步错误由传输层负责关闭并解除订阅。 */
+/** 已通过票据验证的流适配器；支持可选 sendAsync 回调以消除拥塞轮询盲等。 */
 export interface BrowserFrameSink {
   readonly bufferedAmount: number
   send(packet: Uint8Array): void
+  sendAsync?(packet: Uint8Array, onDone: () => void): void
   close(): void
+}
+
+/** 画面订阅计数变化通知，供页面会话按需启停 JPEG 截屏或 H.264 编码进程。 */
+export interface BrowserFrameSubscriberCounts {
+  readonly jpeg: number
+  readonly h264: number
+}
+
+interface VideoPacket {
+  readonly epoch: number
+  readonly sequence: number
+  readonly keyFrame: boolean
+  readonly packet: Uint8Array
 }
 
 interface Subscriber {
   readonly sink: BrowserFrameSink
+  readonly codec: BrowserStreamCodec
   sentEpoch: number
   sentSequence: number
   sentAt: number
+  inFlight: boolean
   blockedSince?: number
+  needsKeyframe: boolean
+  readonly videoQueue: VideoPacket[]
 }
 
-/** 一份活跃页 JPEG 缓存，各连接单独限速；不建逐帧队列，不等待慢连接。 */
+/**
+ * 双轨画面分发中心：
+ * - JPEG 轨：保留最新一帧，按观看/接管档节流并由 sendAsync 回调驱动，不积压旧帧；
+ * - H.264 轨：缓存当前代际最新关键帧供新连接秒开，慢连接超出微抖动窗口后丢弃至下一关键帧避免花屏。
+ */
 export class BrowserFrames {
   private readonly subscribers = new Set<Subscriber>()
+  private readonly onSubscribersChange?: (counts: BrowserFrameSubscriberCounts) => void
   private pageEpoch = 0
-  private latest?: { readonly sequence: number; readonly packet: Uint8Array }
+  private latestJpeg?: { readonly sequence: number; readonly packet: Uint8Array }
+  private latestVideoKeyframe?: VideoPacket
+  private latestVideo?: VideoPacket
   private timer: ReturnType<typeof setTimeout> | undefined
   private closed = false
   private interval = VIEW_FRAME_INTERVAL_MS
+  private jpegCount = 0
+  private h264Count = 0
 
-  /** 页面切换、导航或视口变化时作废静态页缓存，迟到的旧帧不会进入新流。 */
+  constructor(onSubscribersChange?: (counts: BrowserFrameSubscriberCounts) => void) {
+    this.onSubscribersChange = onSubscribersChange
+  }
+
+  /** 当前各编码轨的活跃订阅数量。 */
+  get subscriberCounts(): BrowserFrameSubscriberCounts {
+    return { jpeg: this.jpegCount, h264: this.h264Count }
+  }
+
+  /** 当前页面代际是否已缓存至少一张 JPEG 帧。 */
+  get hasCachedJpeg(): boolean {
+    return this.latestJpeg !== undefined
+  }
+
+  /** 页面切换、导航或视口变化时作废旧代际缓存，迟到的旧帧不会进入新流。 */
   setPage(epoch: number): void {
     if (epoch <= this.pageEpoch || this.closed) return
     this.pageEpoch = epoch
-    this.latest = undefined
+    this.latestJpeg = undefined
+    this.latestVideoKeyframe = undefined
+    this.latestVideo = undefined
+    for (const subscriber of this.subscribers) {
+      if (subscriber.codec === 'h264') {
+        subscriber.videoQueue.length = 0
+        subscriber.needsKeyframe = true
+      }
+    }
   }
 
-  /** 将分发频率限制在观看或接管档；取帧端还可单独调低采集开销。 */
+  /** 将 JPEG 分发频率调整在观看（~30 FPS）或接管（~60 FPS）档。 */
   setControlling(controlling: boolean): void {
     const interval = controlling ? CONTROL_FRAME_INTERVAL_MS : VIEW_FRAME_INTERVAL_MS
     if (interval === this.interval || this.closed) return
@@ -45,34 +95,106 @@ export class BrowserFrames {
     this.flush()
   }
 
-  /** Chrome 的 ACK 由取帧方独立发出，即使帧无效、过期或下游已拥塞也不等待网络。 */
+  /** 发布一帧 JPEG 画面；Chrome 的 ACK 由取帧方独立发出，不等待网络拥塞。 */
   publish(header: BrowserFrameHeader, jpeg: Uint8Array): boolean {
-    if (this.closed || header.pageEpoch !== this.pageEpoch || header.sequence <= (this.latest?.sequence ?? 0)) return false
+    if (this.closed || header.pageEpoch !== this.pageEpoch || header.sequence <= (this.latestJpeg?.sequence ?? 0)) return false
     const packet = encodeBrowserFrame(header, jpeg)
     if (!packet) return false
-    this.latest = { sequence: header.sequence, packet }
+    this.latestJpeg = { sequence: header.sequence, packet }
     this.flush()
     return true
   }
 
-  /** 静态页新连接可立即收到缓存；断开时注销订阅，不影响同页的其他连接。 */
-  subscribe(sink: BrowserFrameSink): () => void {
+  /** 发布一帧 Annex-B H.264 视频访问单元，自动维护关键帧缓存与慢连接抗花屏恢复。 */
+  publishVideo(header: BrowserFrameHeader, data: Uint8Array, keyFrame: boolean): boolean {
+    if (this.closed || header.pageEpoch !== this.pageEpoch || header.sequence <= (this.latestVideo?.sequence ?? 0)) return false
+    const packet = encodeBrowserVideoFrame(header, data, keyFrame)
+    if (!packet) return false
+    const entry: VideoPacket = { epoch: header.pageEpoch, sequence: header.sequence, keyFrame, packet }
+    this.latestVideo = entry
+    if (keyFrame) this.latestVideoKeyframe = entry
+    for (const subscriber of this.subscribers) {
+      if (subscriber.codec !== 'h264') continue
+      if (keyFrame) {
+        // 新关键帧到达可立即替换等待队列，避免无意义传输过期 GOP。
+        subscriber.videoQueue.length = 0
+        subscriber.videoQueue.push(entry)
+        subscriber.needsKeyframe = false
+      } else if (!subscriber.needsKeyframe) {
+        if (subscriber.videoQueue.length >= MAX_H264_BACKLOG) {
+          subscriber.videoQueue.length = 0
+          subscriber.needsKeyframe = true
+        } else {
+          subscriber.videoQueue.push(entry)
+        }
+      }
+    }
+    this.flush()
+    return true
+  }
+
+  /** 按指定编码订阅画面；静态页或缓存关键帧可立即推送给新连接。 */
+  subscribe(sink: BrowserFrameSink, codec: BrowserStreamCodec = 'jpeg'): () => void {
     if (this.closed) throw new Error('浏览器画面分发已关闭')
-    const subscriber = { sink, sentEpoch: 0, sentSequence: 0, sentAt: -Infinity }
+    const subscriber: Subscriber = {
+      sink,
+      codec,
+      sentEpoch: 0,
+      sentSequence: 0,
+      sentAt: -Infinity,
+      inFlight: false,
+      needsKeyframe: codec === 'h264',
+      videoQueue: [],
+    }
     this.subscribers.add(subscriber)
+    if (codec === 'h264') {
+      this.h264Count++
+      if (this.latestVideoKeyframe && this.latestVideoKeyframe.epoch === this.pageEpoch) {
+        subscriber.videoQueue.push(this.latestVideoKeyframe)
+        // 若缓存的关键帧即当前最新帧，后续增量帧可直接连续衔接；否则等下一关键帧再续播。
+        subscriber.needsKeyframe = this.latestVideo !== this.latestVideoKeyframe
+      }
+    } else {
+      this.jpegCount++
+    }
+    this.notifySubscribersChange()
     this.flush()
     return () => {
-      this.subscribers.delete(subscriber)
+      if (!this.subscribers.delete(subscriber)) return
+      if (subscriber.codec === 'h264') this.h264Count--
+      else this.jpegCount--
       if (!this.subscribers.size) this.clearTimer()
+      this.notifySubscribersChange()
     }
+  }
+
+  /** 主动断开指定编码轨的订阅连接（例如视频编码进程意外退出时触发客户端自动回退）。 */
+  disconnectCodec(codec: BrowserStreamCodec): void {
+    let removed = false
+    for (const subscriber of [...this.subscribers]) {
+      if (subscriber.codec === codec) {
+        this.disconnect(subscriber, false)
+        removed = true
+      }
+    }
+    if (!this.subscribers.size) this.clearTimer()
+    if (removed) this.notifySubscribersChange()
   }
 
   /** 关闭本次浏览器代际的所有画面流与计时器，不保留页面数据供下一代复用。 */
   close(): void {
     this.closed = true
-    this.latest = undefined
+    this.latestJpeg = undefined
+    this.latestVideoKeyframe = undefined
+    this.latestVideo = undefined
     this.clearTimer()
-    for (const subscriber of this.subscribers) this.disconnect(subscriber)
+    const hadSubscribers = this.subscribers.size > 0
+    for (const subscriber of [...this.subscribers]) this.disconnect(subscriber, false)
+    if (hadSubscribers) this.notifySubscribersChange()
+  }
+
+  private notifySubscribersChange(): void {
+    this.onSubscribersChange?.({ jpeg: this.jpegCount, h264: this.h264Count })
   }
 
   private clearTimer(): void {
@@ -80,36 +202,73 @@ export class BrowserFrames {
     this.timer = undefined
   }
 
-  private disconnect(subscriber: Subscriber): void {
-    this.subscribers.delete(subscriber)
+  private disconnect(subscriber: Subscriber, notify = true): void {
+    if (!this.subscribers.delete(subscriber)) return
+    if (subscriber.codec === 'h264') this.h264Count--
+    else this.jpegCount--
+    subscriber.videoQueue.length = 0
     try { subscriber.sink.close() } catch { /* 传输收尾失败不能阻塞其余订阅者。 */ }
+    if (notify) this.notifySubscribersChange()
+  }
+
+  private writePacket(subscriber: Subscriber, packet: Uint8Array): void {
+    const { sink } = subscriber
+    if (sink.sendAsync) {
+      subscriber.inFlight = true
+      let settled = false
+      sink.sendAsync(packet, () => {
+        if (settled) return
+        settled = true
+        subscriber.inFlight = false
+        if (!this.closed && this.subscribers.has(subscriber)) this.flush()
+      })
+    } else {
+      sink.send(packet)
+    }
   }
 
   private flush(): void {
     this.clearTimer()
     const now = performance.now()
     let next = Infinity
-    for (const subscriber of this.subscribers) {
+    for (const subscriber of [...this.subscribers]) {
       const { sink } = subscriber
       try {
-        if (sink.bufferedAmount === 0) {
+        if (!subscriber.inFlight && sink.bufferedAmount === 0) {
           subscriber.blockedSince = undefined
-          const frame = this.latest
-          if (!frame || (subscriber.sentEpoch === this.pageEpoch && subscriber.sentSequence === frame.sequence)) continue
-          const eligible = subscriber.sentAt + this.interval
-          if (eligible > now) {
-            next = Math.min(next, eligible)
-            continue
+          if (subscriber.codec === 'jpeg') {
+            const frame = this.latestJpeg
+            if (frame && !(subscriber.sentEpoch === this.pageEpoch && subscriber.sentSequence === frame.sequence)) {
+              const eligible = subscriber.sentAt + this.interval
+              if (eligible > now) {
+                next = Math.min(next, eligible)
+              } else {
+                subscriber.sentAt = now
+                subscriber.sentEpoch = this.pageEpoch
+                subscriber.sentSequence = frame.sequence
+                this.writePacket(subscriber, frame.packet)
+              }
+            }
+          } else {
+            const video = subscriber.videoQueue.shift()
+            if (video && video.epoch === this.pageEpoch) {
+              subscriber.sentAt = now
+              subscriber.sentEpoch = video.epoch
+              subscriber.sentSequence = video.sequence
+              this.writePacket(subscriber, video.packet)
+            }
           }
-          subscriber.sentAt = now
-          subscriber.sentEpoch = this.pageEpoch
-          subscriber.sentSequence = frame.sequence
-          sink.send(frame.packet)
         }
-        if (sink.bufferedAmount > 0) {
+        if (subscriber.inFlight || sink.bufferedAmount > 0) {
           const deadline = (subscriber.blockedSince ??= now) + MAX_CONGESTION_MS
-          if (deadline <= now) this.disconnect(subscriber)
-          else next = Math.min(next, now + CONGESTION_POLL_MS, deadline)
+          if (deadline <= now) {
+            this.disconnect(subscriber)
+          } else if (sink.bufferedAmount > 0) {
+            next = Math.min(next, now + CONGESTION_POLL_MS, deadline)
+          } else {
+            // 仅在途等待回调时只挂拥塞超时护栏，避免额外高频轮询。
+            next = Math.min(next, deadline)
+          }
         }
       } catch {
         this.disconnect(subscriber)

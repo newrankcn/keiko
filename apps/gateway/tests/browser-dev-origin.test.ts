@@ -111,4 +111,20 @@ describe('浏览器开发页来源', () => {
     expect(reply.statusCode).toBe(403)
     expect(reply.json().code).toBe(getGatewayHttpError('FORBIDDEN_CORS').code)
   })
+
+  it('客户端请求 h264 但宿主不支持时自动协商回退为 jpeg，并拒绝非法编解码名', async () => {
+    const { app } = await fixture(true)
+    const negotiated = await app.inject({
+      method: 'POST', url: '/v1/browser/tickets', headers: { authorization, origin: devOrigin },
+      payload: { clientId, mode: 'view', codec: 'h264' },
+    })
+    expect(negotiated.statusCode).toBe(200)
+    expect(negotiated.json().data.codec).toBe('jpeg')
+
+    const invalid = await app.inject({
+      method: 'POST', url: '/v1/browser/tickets', headers: { authorization, origin: devOrigin },
+      payload: { clientId, mode: 'view', codec: 'vp9' },
+    })
+    expect(invalid.statusCode).toBe(400)
+  })
 })

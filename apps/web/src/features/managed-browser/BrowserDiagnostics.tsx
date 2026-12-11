@@ -9,14 +9,9 @@ export function browserProductLabel(product: BrowserProduct): string {
   return 'Chromium'
 }
 
-/** 各浏览器开启原生远程调试的内部页面地址。 */
-export function browserRemoteDebuggingUrl(product: BrowserProduct): string {
-  return product === 'edge' ? 'edge://inspect/#remote-debugging' : 'chrome://inspect/#remote-debugging'
-}
-
 /** 设置页与工作台使用相同的浏览器进程状态名称。 */
 export const browserProcessLabels: Record<BrowserStateView['status'], string> = {
-  unavailable: '环境不可用', stopped: '未连接', starting: '正在连接', running: '运行中', stopping: '正在断开', error: '浏览器连接异常',
+  unavailable: '环境不可用', stopped: '未启动', starting: '正在启动', running: '运行中', stopping: '正在停止', error: '浏览器进程异常',
 }
 
 const issueLabels: Record<BrowserEnvironmentIssue, string> = {
@@ -29,8 +24,6 @@ const issueLabels: Record<BrowserEnvironmentIssue, string> = {
   'display-unavailable': 'Gateway 主机的图形显示不可用。',
   'virtual-display-missing': 'Gateway 主机缺少可用的图形显示或 Xvfb 虚拟显示服务。',
   'sandbox-unavailable': '浏览器沙箱未通过校验（请使用非 root 普通用户运行 Gateway，并确认系统支持 Chrome 沙箱）。',
-  'remote-debugging-not-enabled': '当前选中的浏览器尚未开启远程调试（或浏览器尚未运行）。',
-  'remote-debugging-permission-denied': 'macOS 阻止当前启动 Gateway 的终端读取浏览器调试信息（权限受限）。请在「系统设置 → 隐私与安全性」授予该终端访问应用数据或完全磁盘访问权限后重启终端，再重新检测。',
 }
 
 /** 展示 Gateway 报告的宿主诊断，区分配置停用和首次尚未检测。 */
@@ -39,12 +32,14 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
   if (!environment) return <p>{state.status === 'unavailable'
     ? 'Gateway 已停用浏览器。可检查 browser.enabled 配置。' : '尚未检测 Gateway 主机环境。'}</p>
 
-  const { platform, arch, osVersion, distribution, browser, issues } = environment
+  const { platform, arch, osVersion, distribution, browser, videoCodecs, issues } = environment
   const systemLabel = distribution ? `${distribution.id} ${distribution.versionId}`.trim() : osVersion
+  const hasH264 = Boolean(videoCodecs?.includes('h264'))
   return <div className="space-y-1.5">
     <p>
       {platformNames[platform]} · {arch}{systemLabel && ` · ${systemLabel}`}
       {browser && ` · ${browserProductLabel(browser.product)} ${browser.version}`}
+      {hasH264 && ' · H.264 加速'}
     </p>
     {issues.map(issue => <p key={issue}>{issueLabels[issue]}</p>)}
     {platform === 'darwin' && issues.includes('browser-not-found') && <p>
