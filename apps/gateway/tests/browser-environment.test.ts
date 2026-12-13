@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  parseLddMissingLibraries,
   parseLinuxBrowserVersion,
   parseLinuxOsRelease,
   parseLocalX11DisplayNumber,
@@ -82,9 +83,9 @@ describe('Browser environment discovery & preferences', () => {
     const dir = makeTempDir()
     const file = resolveBrowserPreferencesFile(dir)
     expect(readBrowserPreferences(file)).toBeNull()
-    writeBrowserPreferences(file, { version: 1, browserId: 'edge' })
-    expect(readBrowserPreferences(file)).toEqual({ version: 1, browserId: 'edge' })
-    writeFileSync(file, JSON.stringify({ version: 1, browserId: 'chrome', mode: 'attach' }), 'utf8')
+    writeBrowserPreferences(file, { version: 1, browserId: 'edge', downloadSource: 'global' })
+    expect(readBrowserPreferences(file)).toEqual({ version: 1, browserId: 'edge', downloadSource: 'global' })
+    writeFileSync(file, JSON.stringify({ version: 1, browserId: 'chrome', downloadSource: 'invalid', mode: 'attach' }), 'utf8')
     expect(readBrowserPreferences(file)).toEqual({ version: 1, browserId: 'chrome' })
     writeFileSync(file, '{broken', 'utf8')
     expect(readBrowserPreferences(file)).toBeNull()
@@ -99,6 +100,7 @@ describe('Browser environment discovery & preferences', () => {
     expect(parseLinuxOsRelease('VERSION_ID="24.04"\n')).toBeUndefined()
 
     expect(parseLinuxBrowserVersion('Google Chrome 136.0.7103.92')).toEqual({ product: 'chrome', version: '136.0.7103.92' })
+    expect(parseLinuxBrowserVersion('Google Chrome for Testing 159.0.8154.59')).toEqual({ product: 'chrome', version: '159.0.8154.59' })
     expect(parseLinuxBrowserVersion('Microsoft Edge 138.0.3351.55')).toEqual({ product: 'edge', version: '138.0.3351.55' })
     expect(parseLinuxBrowserVersion('Chromium 137.0.7151.68 built on Ubuntu 24.04')).toEqual({ product: 'chromium', version: '137.0.7151.68' })
     expect(parseLinuxBrowserVersion('Google Chrome 135.0.7049.95')).toBeNull()
@@ -127,5 +129,58 @@ describe('Browser environment discovery & preferences', () => {
     expect(xauth.readUInt16BE(26)).toBe(16)    // cookie length
     expect(xauth.subarray(28, 44).equals(cookie)).toBe(true)
     expect(() => buildWildcardXauthorityBuffer(Buffer.alloc(8))).toThrow(RangeError)
+  })
+
+  it('parses Linux ldd missing shared libraries and blocks startup per selected candidate', () => {
+    const lddOutput = [
+      '\tlinux-vdso.so.1 (0x00007fff12345000)',
+      '\tlibnss3.so => not found',
+      '\tlibgbm.so.1 => not found',
+      '\tlibnss3.so => not found',
+      '\t/unsafe/path.so => not found',
+      '\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000000000)',
+    ].join('\n')
+    expect(parseLddMissingLibraries(lddOutput)).toEqual(['libgbm.so.1', 'libnss3.so'])
+
+    const brokenManaged = {
+      executable: '/data/browser/installed/chrome/159.0.8154.59/chrome-linux64/chrome',
+      view: {
+        id: 'managed-chrome', product: 'chrome' as const, name: '内置 Chrome（托管）',
+        version: '159.0.8154.59', isSystemDefault: false, managed: true,
+      },
+      missingLibraries: ['libgbm.so.1', 'libnss3.so'],
+    }
+    const readySystem = {
+      executable: '/usr/bin/google-chrome-stable',
+      view: {
+        id: 'chrome', product: 'chrome' as const, name: 'Google Chrome',
+        version: '158.0.8127.108', isSystemDefault: false,
+      },
+    }
+    const sorted = sortBrowserCandidates([brokenManaged, readySystem])
+    expect(sorted.map(item => item.view.id)).toEqual(['chrome', 'managed-chrome'])
+
+    const discovery: BrowserDiscovery = {
+      environment: {
+        platform: 'linux', arch: 'x64', osVersion: '6.8.0',
+        distribution: { id: 'ubuntu', versionId: '24.04' },
+        browser: { product: 'chrome', version: readySystem.view.version },
+        browsers: sorted.map(item => item.view),
+        issues: [],
+      },
+      candidates: sorted,
+      baseIssues: [],
+      interactive: true,
+    }
+
+    const blocked = resolveBrowserSelection(discovery, { browserId: 'managed-chrome' })
+    expect(blocked.target).toBeUndefined()
+    expect(blocked.environment.issues).toEqual(['missing-shared-libraries'])
+    expect(blocked.environment.missingLibraries).toEqual(['libgbm.so.1', 'libnss3.so'])
+
+    const healthy = resolveBrowserSelection(discovery, { browserId: 'chrome' })
+    expect(healthy.target).toMatchObject({ executable: readySystem.executable, product: 'chrome' })
+    expect(healthy.environment.issues).toEqual([])
+    expect(healthy.environment.missingLibraries).toBeUndefined()
   })
 })

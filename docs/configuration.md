@@ -367,10 +367,12 @@ Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设
 | --- | --- | --- |
 | `browser.enabled` | `true` | 布尔值。设为 `false` 时跳过浏览器探测和启动。 |
 | `browser.product` | 省略 | 可选 `'chrome'`、`'edge'` 或 `'chromium'`。指定静态默认浏览器产品；省略时优先匹配系统默认 Chromium 浏览器，并可由界面选择覆盖。 |
-| `browser.executablePath` | 省略 | 高级覆盖。填写 Gateway 主机上的绝对文件路径，路径须无控制字符。指定文件未通过探测时，修正配置并重启后再试。 |
+| `browser.executablePath` | 省略 | 高级覆盖。填写 Gateway 主机上的绝对文件路径，路径须无控制字符。指定文件未通过探测时，修正配置并重启后再试；显式设置后禁用内置托管浏览器的在线安装入口。 |
 | `browser.idleShutdownMinutes` | `30` | 非负安全整数。最后一条画面连接和最后一个控制租约都释放后开始计时。`0` 禁用空闲回收。 |
+| `browser.downloadSource` | `'china'` | 可选 `'china'`（国内镜像）或 `'global'`（Google 官方源）。作为在线安装内置托管浏览器时的默认源；界面「使用国内镜像源」开关在线切换后持久化覆盖。 |
+| `browser.downloadBaseUrl` | 省略 | 高级覆盖。自定义内置托管浏览器下载镜像根，仅允许 `https://`，禁止包含凭据、空白、查询参数、片段或路径穿越段；设置后优先覆盖预设源，修改后重启生效。 |
 
-在线界面中切换的默认浏览器持久化保存在 `<dataRoot>/config/browser.json`，修改后即时生效且无需重启 Gateway。所有平台均以有界面方式启动独立托管实例（Linux 无桌面环境自动启动私有 `Xvfb`），默认持久 Profile 分别保存在 `<dataRoot>/browser/profile`（Chrome/Chromium）与 `<dataRoot>/browser/profile-edge`（Edge），进程占用记录位于 `<dataRoot>/runtime/browser`。安装、反向代理和排障步骤见[浏览器使用指南](./managed-browser.md)。
+在线界面中切换的默认浏览器与下载源偏好持久化保存在 `<dataRoot>/config/browser.json`，修改后即时生效且无需重启 Gateway。通过工作台或设置页一键安装的内置 Chrome 稳定版保存在 `<dataRoot>/browser/installed/`（不纳入业务备份）。所有平台均以有界面方式启动独立托管实例（Linux 无桌面环境自动启动私有 `Xvfb`），默认持久 Profile 分别保存在 `<dataRoot>/browser/profile`（Chrome/Chromium 与内置 Chrome）与 `<dataRoot>/browser/profile-edge`（Edge），进程占用记录位于 `<dataRoot>/runtime/browser`。安装、反向代理和排障步骤见[浏览器使用指南](./managed-browser.md)。
 
 「设置 → 连接与扩展 → 浏览器」中的「在标签提示中显示完整网址」默认为关闭。关闭时，悬停卡展示网页站点和非默认端口。常驻地址栏始终显示当前标签的完整网址。此偏好保存在当前设备同源 Web 存储的 `keiko.preferences` 中，按已认证的 Gateway 实例 ID 隔离，保存后即时生效。
 

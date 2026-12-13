@@ -57,9 +57,11 @@ describe('Browser protocol', () => {
     expect(isBrowserCursorStyle('url(https://evil.example/c.cur), auto')).toBe(false)
   })
 
-  it('assigns stable numeric codes for lease conflicts, stale pages and rejected tickets', () => {
+  it('assigns stable numeric codes for lease conflicts, stale pages, rejected tickets and install failures', () => {
     expect(GATEWAY_HTTP_ERRORS.BROWSER_BUSY).toMatchObject({ code: 52403, status: 409 })
     expect(GATEWAY_HTTP_ERRORS.BROWSER_STREAM_TICKET_INVALID).toMatchObject({ code: 52405, status: 401 })
     expect(getGatewayHttpErrorName(52406)).toBe('BROWSER_PAGE_CHANGED')
+    expect(GATEWAY_HTTP_ERRORS.BROWSER_INSTALL_FAILED).toMatchObject({ code: 52409, status: 500 })
+    expect(getGatewayHttpErrorName(52409)).toBe('BROWSER_INSTALL_FAILED')
   })
 })

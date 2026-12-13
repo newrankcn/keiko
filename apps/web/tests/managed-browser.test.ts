@@ -15,6 +15,7 @@ import {
 import {
   browserPagePoint, detectPreferredBrowserCodec, extractAvcCodecString,
 } from '../src/features/managed-browser/useBrowserCanvas.js'
+import { buildLinuxDependencyCommand } from '../src/features/managed-browser/BrowserDiagnostics.js'
 import {
   closeRightSidebarTab,
   createInitialRightSidebarState,
@@ -300,5 +301,49 @@ describe('托管浏览器输入合并与编解码协商', () => {
 
     expect(extractAvcCodecString(Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x28, 0x00))).toBe('avc1.42e028')
     expect(extractAvcCodecString(Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x65, 0x88))).toBe('avc1.42e028')
+  })
+
+  it('按 Linux 发行版与缺失诊断生成精确的系统依赖安装命令', () => {
+    expect(buildLinuxDependencyCommand({
+      platform: 'darwin', arch: 'arm64', osVersion: '27.2', browser: null, browsers: [], issues: ['browser-not-found'],
+    })).toBeNull()
+
+    expect(buildLinuxDependencyCommand({
+      platform: 'linux', arch: 'x64', osVersion: '6.8',
+      distribution: { id: 'ubuntu', versionId: '24.04' },
+      browser: null, browsers: [],
+      issues: ['virtual-display-missing'],
+    })).toBe('sudo apt-get update && sudo apt-get install -y xvfb fonts-noto-cjk')
+
+    const ubuntuFull = buildLinuxDependencyCommand({
+      platform: 'linux', arch: 'x64', osVersion: '6.8',
+      distribution: { id: 'ubuntu', versionId: '24.04' },
+      browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [],
+      missingLibraries: ['libnss3.so', 'libgbm.so.1'],
+      issues: ['virtual-display-missing', 'missing-shared-libraries'],
+    })
+    expect(ubuntuFull).toContain('apt-get install -y xvfb')
+    expect(ubuntuFull).toContain('libasound2t64')
+    expect(ubuntuFull).toContain('libnss3')
+
+    const debian12 = buildLinuxDependencyCommand({
+      platform: 'linux', arch: 'x64', osVersion: '6.1',
+      distribution: { id: 'debian', versionId: '12' },
+      browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [],
+      missingLibraries: ['libasound.so.2'],
+      issues: ['missing-shared-libraries'],
+    })
+    expect(debian12).toContain('libasound2 ')
+    expect(debian12).not.toContain('xvfb')
+
+    const rocky = buildLinuxDependencyCommand({
+      platform: 'linux', arch: 'x64', osVersion: '5.14',
+      distribution: { id: 'rocky', versionId: '9' },
+      browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [],
+      missingLibraries: ['libnss3.so'],
+      issues: ['virtual-display-missing', 'missing-shared-libraries'],
+    })
+    expect(rocky).toContain('sudo dnf install -y xorg-x11-server-Xvfb')
+    expect(rocky).toContain('mesa-libgbm')
   })
 })

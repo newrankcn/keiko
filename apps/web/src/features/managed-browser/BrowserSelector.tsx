@@ -18,9 +18,10 @@ export function BrowserSelector({
   const browsers = state.environment?.browsers ?? []
   if (!browsers.length) return null
 
-  const { selection, status } = state
+  const { selection, status, install } = state
   const isRunning = ['starting', 'running', 'stopping'].includes(status)
-  const disabled = !canOperate || busy || isRunning
+  const isInstalling = Boolean(install && ['downloading', 'verifying', 'extracting'].includes(install.status))
+  const disabled = !canOperate || busy || isRunning || isInstalling
   const selected = browsers.find(item => item.id === selection.browserId) ?? browsers[0]!
 
   return (
@@ -52,6 +53,7 @@ export function BrowserSelector({
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="truncate text-xs font-medium">{candidate.name}</span>
+                    {candidate.managed && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">内置托管</Badge>}
                     {candidate.isSystemDefault && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">系统默认</Badge>}
                   </div>
                   <p className="mt-0.5 text-[11px] text-muted-foreground">版本 {candidate.version}</p>

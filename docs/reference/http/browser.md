@@ -7,6 +7,9 @@
 | `GET /v1/browser/status` | `browser:view` | 读取当前快照（含默认浏览器选择）。 |
 | `POST /v1/browser/detect` | `browser:view` | 重新检测 Gateway 宿主浏览器可用性，返回当前快照。 |
 | `PUT /v1/browser/selection` | 观看 + 操作 | 提交 `{ browserId }`，在未运行态在线切换并持久化默认浏览器，返回当前快照。 |
+| `POST /v1/browser/install` | 观看 + 操作 | 可选提交 `{ source?: "china" \| "global" }`，异步下载、SHA-256 校验并解压锁定版本的内置托管 Chrome；立即返回进入 `downloading` 的当前快照，后续进度通过 `/v1/browser/events` 推送。 |
+| `POST /v1/browser/install/cancel` | 观看 + 操作 | 无请求体。取消进行中的内置浏览器安装并清理暂存目录，返回当前快照。 |
+| `DELETE /v1/browser/install` | 观看 + 操作 | 无请求体。在未运行态卸载内置托管浏览器（保留持久 Profile）并重新探测，返回当前快照。 |
 | `POST /v1/browser/open` | 观看 + 操作 | 无请求体。按当前选择启动独立托管浏览器，并发请求复用同一次启动，返回当前快照。 |
 | `POST /v1/browser/stop` | 观看 + 操作 | 无请求体。停止当前托管浏览器进程，返回当前快照。 |
 | `GET /v1/browser/events` | `browser:view` | SSE 订阅状态。 |
@@ -19,7 +22,7 @@
 
 ## 状态与连接
 
-快照包含 `status`、`environment`、`selection`、`owner`、`page` 和 `viewerCount`。状态为 `unavailable`、`stopped`、`starting`、`running`、`stopping` 或 `error`。`environment.browsers` 列出宿主机已探测到的兼容浏览器候选（不含路径）；`selection` 返回当前生效的 `{ browserId }`。页面视图提供 `epoch`、活跃标签 ID、标签及网址、CSS viewport、网页对话框，以及活跃页的 `loading`、`canGoBack` 和 `canGoForward` 状态。首次探测前 `environment` 为 `null`。环境诊断不含宿主文件路径。
+快照包含 `status`、`environment`、`selection`、`owner`、`page`、`viewerCount` 和可选的 `install`。状态为 `unavailable`、`stopped`、`starting`、`running`、`stopping` 或 `error`。`environment.browsers` 列出宿主机已探测到的兼容浏览器候选（含 `managed: true` 标记的内置托管 Chrome，均不含路径）；Linux 探测到缺失共享库时会在 `environment.missingLibraries` 中返回脱敏后的 `.so` 库名并在 `issues` 加入 `missing-shared-libraries`；`selection` 返回当前生效的 `{ browserId }`；`install` 报告内置托管浏览器的安装状态（`idle` / `downloading` / `verifying` / `extracting` / `failed`）、当前下载源、锁定版本与实时进度。页面视图提供 `epoch`、活跃标签 ID、标签及网址、CSS viewport、网页对话框，以及活跃页的 `loading`、`canGoBack` 和 `canGoForward` 状态。首次探测前 `environment` 为 `null`。环境诊断不含宿主文件路径。
 
 SSE 在连接后发出 `event: state`，`data` 为当前全量快照，空闲时发心跳注释。重连读取新的快照。状态订阅不计入浏览器活跃时间。
 

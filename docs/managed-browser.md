@@ -10,15 +10,16 @@
 
 浏览器运行在 **Gateway 所在机器**，从另一台设备访问工作台时仍使用 Gateway 的 Chrome、图形会话和网络。HTTP(S) 地址格式校验只约束手工地址栏，浏览器仍能访问宿主可达的资源。请只向可信用户授予上述权限。
 
-## 默认浏览器与持久 Profile
+## 默认浏览器、内置免预装与持久 Profile
 
-Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chrome**、**Microsoft Edge** 与 **Chromium**（136 及以上版本），默认优先匹配系统默认浏览器，且可在右侧栏未运行态或「设置 → 连接与扩展 → 浏览器」中在线切换，选择持久化保存在 `<dataRoot>/config/browser.json`。
+Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chrome**、**Microsoft Edge** 与 **Chromium**（136 及以上版本），并同时支持在工作台或「设置 → 连接与扩展 → 浏览器」中**一键在线安装内置 Chrome（Google Chrome for Testing 稳定版锁定版本）**到 `<dataRoot>/browser/installed/`，无需用户先登录服务器手动下载安装浏览器。
 
-所有平台均由 Gateway 单独以有界面（Headed）方式启动独立托管实例（Linux 无桌面环境自动启用 Gateway 独占的私有 `Xvfb` `1280×800×24` 虚拟显示，绝不退回无头模式，且保留浏览器沙箱），默认 Profile 持久化保存在 `<dataRoot>/browser/profile`（Edge 为 `<dataRoot>/browser/profile-edge`），重启后保留登录态与 Cookie，与日常浏览器数据互不干扰。
+- **国内镜像开关**：在线安装卡片默认开启「使用国内镜像源」（`china`，使用国内镜像加速下载）；关闭后从 Google 官方源（`global`）下载；也可在 `keiko.json` 通过 `browser.downloadBaseUrl` 指定自有内网/OSS 镜像根。安装包经流式 SHA-256 核验与内置安全 ZIP 解压（不依赖宿主机 `unzip` 命令），原子落盘并自动设为默认选中。
+- **持久 Profile**：所有平台均由 Gateway 单独以有界面（Headed）方式启动独立托管实例（Linux 无桌面环境自动启用 Gateway 独占的私有 `Xvfb` `1280×800×24` 虚拟显示，绝不退回无头模式，且保留浏览器沙箱），默认 Profile 持久化保存在 `<dataRoot>/browser/profile`（Edge 为 `<dataRoot>/browser/profile-edge`），重启或卸载内置浏览器后均保留登录态与 Cookie，与日常浏览器数据互不干扰。选择与下载源偏好保存在 `<dataRoot>/config/browser.json`。
 
 ## 设置
 
-在「设置 → 连接与扩展 → 浏览器」可查看运行状态、宿主诊断、切换默认浏览器，以及查看当前账号权限。安装浏览器后可在此重新检测。在「网页标签」中开启「在标签提示中显示完整网址」，悬停卡就会显示完整网址。该偏好按当前设备和 Gateway 实例保存。
+在「设置 → 连接与扩展 → 浏览器」可查看运行状态、宿主诊断（含 Linux 缺失共享库与 `Xvfb` 的一次性安装命令提示）、管理内置托管浏览器（安装、取消、卸载及国内镜像开关）、切换默认浏览器，以及查看当前账号权限。安装浏览器或补齐系统依赖后可在此重新检测。在「网页标签」中开启「在标签提示中显示完整网址」，悬停卡就会显示完整网址。该偏好按当前设备和 Gateway 实例保存。
 
 ## 宿主与安装
 
@@ -26,7 +27,7 @@ Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chro
 | --- | --- | --- |
 | macOS Apple Silicon | macOS 27.2.1、Chrome 158.0.8127.108 已通过宿主探测、进程回收和正式工作台联测 | 在运行 Gateway 的 Mac 上从 [Chrome 官网](https://www.google.com/chrome/)下载 Chrome Stable 并拖入「应用程序」。Gateway 依次查找系统和当前用户的 Applications，验签并检查 Chrome 至少为 136。用当前登录的非特权用户在图形会话中启动 Keiko。 |
 | Windows 11 x64 | 待实机验证，当前版本不启动托管 Chrome | 首批目标需要已登录的桌面会话。Chrome Stable 安装程序见 [Chrome 官网](https://www.google.com/chrome/)。缺少实机验收时，安装 Chrome 不会改变宿主诊断。 |
-| Ubuntu 24.04 LTS amd64（Linux x64） | 已接入有头托管实现（私有 `Xvfb` + 默认持久 Profile + 可选 H.264 视频加速），待目标 LXC 实机验证 | 以普通非 root 账号运行 Gateway，安装 [Google 官方 64 位 `.deb`](https://www.google.com/chrome/)、`xvfb` 与中文字体（`fonts-noto-cjk`、`fonts-noto-color-emoji`）。推荐同时安装 `ffmpeg`（含 `libx264`）：在私有 `Xvfb` 且前端通过 HTTPS 访问时自动启用按需 H.264 + WebCodecs 低带宽通道（30 FPS、`-threads 2`、2.5 Mbps 上限，无人观看 3 秒后自动停机），并支持原生 `<select>` 下拉弹窗可见；未安装 `ffmpeg` 或前端通过纯 HTTP 访问时自动降级为 60/30 FPS 优化 JPEG 通道。 |
+| Ubuntu 24.04 LTS amd64（Linux x64） | 已接入有头托管实现（私有 `Xvfb` + 默认持久 Profile + 可选 H.264 视频加速 + 内置 Chrome 在线安装与 `ldd` 共享库体检），待目标 LXC 实机验证 | 以普通非 root 账号运行 Gateway，可直接通过工作台一键下载内置 Chrome 稳定版，或在宿主安装 [Google 官方 64 位 `.deb`](https://www.google.com/chrome/)。Linux 有头模式必需系统依赖为 `xvfb`、Chromium 运行共享库与中文字体（`fonts-noto-cjk`、`fonts-noto-color-emoji`）；探测到缺失时界面会直接给出精确缺失库名与一次性安装命令。推荐同时安装 `ffmpeg`（含 `libx264`）：在私有 `Xvfb` 且前端通过 HTTPS 访问时自动启用按需 H.264 + WebCodecs 低带宽通道（30 FPS、`-threads 2`、2.5 Mbps 上限，无人观看 3 秒后自动停机），并支持原生 `<select>` 下拉弹窗可见；未安装 `ffmpeg` 或前端通过纯 HTTP 访问时自动降级为 60/30 FPS 优化 JPEG 通道。 |
 
 安装后可用「重新检测」刷新宿主状态。标准安装无需额外配置。显式设置 `browser.executablePath` 后只检查该路径，修改设置须重启 Gateway。详见[配置参考](./configuration.md#托管浏览器)。
 
@@ -76,7 +77,8 @@ spring:
 
 ## 排查
 
-- 「Gateway 主机上未找到 Chrome」时，在宿主安装 Chrome，再重新检测。
+- 「Gateway 主机上未找到 Chrome」时，可直接在工作台或设置页点击「安装内置 Chrome」（默认开启国内镜像源），或在宿主手动安装 Chrome 后点击「重新检测」。
+- Linux 提示缺少 `Xvfb` 或共享库（`missing-shared-libraries`）时，按面板给出的一次性安装命令在宿主机安装必需系统依赖后点击「重新检测」。
 - 「请从当前登录用户的图形会话启动 Keiko」时，核对 Gateway 的启动账号及其活动桌面会话。
 - 探测通过但画面无法连接时，检查 HTTPS、完整路径、精确 Origin 和代理的 WebSocket 转发。状态 SSE 与画面连接分别建立。
 - Chrome 异常退出时，Keiko 会断开画面并检查受管进程组。未能确认退出时可尝试「重试回收」。遇到残留的进程占用记录，由 Gateway 主机管理员确认旧实例及其受管进程已经退出后再处理。

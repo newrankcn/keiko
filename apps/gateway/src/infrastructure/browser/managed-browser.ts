@@ -1,32 +1,56 @@
 import type {
+  BrowserDownloadSource, BrowserInstallStateView, BrowserInstallStatus,
   BrowserProduct, BrowserSelectionView, BrowserSettings,
-  BrowserStateView, UpdateBrowserSelectionInput,
+  BrowserStateView, InstallManagedBrowserInput, UpdateBrowserSelectionInput,
 } from '@keiko/protocol/gateway'
 import type { StoragePaths } from '../storage-path.js'
 import { BrowserAccessError } from './access.js'
+import {
+  MANAGED_BROWSER_CANDIDATE_ID, resolveManagedBrowserCatalogTarget,
+  resolveManagedBrowserDownloadUrl,
+} from './catalog.js'
+import type { ManagedBrowserArtifact } from './catalog.js'
 import { discoverManagedBrowser, resolveBrowserSelection } from './environment.js'
 import type { BrowserDiscovery } from './environment.js'
+import {
+  installManagedBrowserArchive, readInstalledManagedBrowser, uninstallManagedBrowserFiles,
+} from './installer.js'
+import type {
+  BrowserInstallProgressEvent, InstalledManagedBrowserInfo,
+  InstalledManagedBrowserRecord, InstallManagedBrowserOptions,
+} from './installer.js'
 import { BrowserPageSession } from './page-session.js'
-import { readBrowserPreferences, resolveBrowserPreferencesFile, writeBrowserPreferences, type BrowserPreferences } from './preferences.js'
+import { readBrowserPreferences, resolveBrowserPreferencesFile, writeBrowserPreferences } from './preferences.js'
+import type { BrowserPreferences } from './preferences.js'
 import { launchManagedBrowser } from './process.js'
 import type { LaunchManagedBrowserOptions, OwnedBrowserProcess } from './process.js'
 
 const MAX_STATUS_SUBSCRIBERS = 32
 const BROWSER_ID = /^[a-z0-9_-]{1,64}$/
+const INSTALL_PROGRESS_PUBLISH_MS = 400
+const INSTALL_PROGRESS_MIN_DELTA = 2
 
 export interface ManagedBrowserHost {
-  readonly discover: (executablePath?: string) => Promise<BrowserDiscovery>
+  readonly discover: (executablePath?: string, installPath?: string) => Promise<BrowserDiscovery>
   readonly launch: (
     paths: StoragePaths,
     executable: string,
     product?: BrowserProduct,
     options?: LaunchManagedBrowserOptions,
   ) => OwnedBrowserProcess | Promise<OwnedBrowserProcess>
+  readonly resolveCatalogTarget?: () => ManagedBrowserArtifact | null
+  readonly readInstalled?: (installPath: string) => InstalledManagedBrowserInfo | null
+  readonly install?: (options: InstallManagedBrowserOptions) => Promise<InstalledManagedBrowserRecord>
+  readonly uninstall?: (installPath: string) => void
 }
 
 const defaultHost: ManagedBrowserHost = {
   discover: discoverManagedBrowser,
   launch: launchManagedBrowser,
+  resolveCatalogTarget: () => resolveManagedBrowserCatalogTarget(),
+  readInstalled: readInstalledManagedBrowser,
+  install: installManagedBrowserArchive,
+  uninstall: uninstallManagedBrowserFiles,
 }
 
 interface BrowserSessionOwner {
@@ -58,6 +82,15 @@ export class ManagedBrowser {
   private discovery?: Promise<BrowserDiscovery>
   private starting?: Promise<BrowserStateView>
   private stopping?: Promise<BrowserStateView>
+  private installing?: Promise<void>
+  private installAbort?: AbortController
+  private installStatus: BrowserInstallStatus = 'idle'
+  private installSource: BrowserDownloadSource
+  private installedVersion: string | null = null
+  private installProgress: number | null = null
+  private installDownloadedBytes: number | null = null
+  private installTotalBytes: number | null = null
+  private installErrorCode: string | null = null
   private draining = false
 
   constructor(
@@ -69,6 +102,8 @@ export class ManagedBrowser {
     this.idleMs = (settings.idleShutdownMinutes ?? 30) * 60_000
     this.preferencesFile = resolveBrowserPreferencesFile(paths.configPath)
     this.preferences = readBrowserPreferences(this.preferencesFile)
+    this.installSource = this.preferences?.downloadSource ?? settings.downloadSource ?? 'china'
+    this.installedVersion = this.readInstalled()?.record.browserVersion ?? null
     this.selection = {
       browserId: this.preferences?.browserId ?? null,
     }
@@ -87,15 +122,17 @@ export class ManagedBrowser {
         loading: false, canGoBack: false, canGoForward: false,
       },
       viewerCount: session?.access.viewerCount ?? 0,
+      install: this.installSnapshot(),
     }
   }
 
   /** 重新检测不启动浏览器；未通过的宿主仍可继续使用 Gateway 其他业务。 */
   async detect(): Promise<BrowserStateView> {
     if (this.draining) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-    if (this.settings.enabled === false || this.current || this.stopping) return this.state
+    if (this.settings.enabled === false || this.current || this.stopping || this.installing) return this.state
+    this.installedVersion = this.readInstalled()?.record.browserVersion ?? null
     const found = await this.probe()
-    if (!this.draining && !this.starting && !this.stopping && !this.current) {
+    if (!this.draining && !this.starting && !this.stopping && !this.current && !this.installing) {
       const resolved = this.applyDiscovery(found)
       this.status = resolved.target ? 'stopped' : 'unavailable'
       this.publish()
@@ -106,35 +143,112 @@ export class ManagedBrowser {
   /** 在线切换默认浏览器并持久化，仅在未运行态允许修改。 */
   async select(input: UpdateBrowserSelectionInput): Promise<BrowserStateView> {
     if (this.draining || this.settings.enabled === false) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-    if (this.starting || this.stopping || this.current) throw new BrowserAccessError('BROWSER_BUSY')
+    if (this.starting || this.stopping || this.current || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
     if (typeof input.browserId !== 'string' || !BROWSER_ID.test(input.browserId)) {
       throw new BrowserAccessError('INVALID_ARGUMENTS')
     }
 
     const found = await this.probe()
     if (this.draining) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-    if (this.starting || this.stopping || this.current) throw new BrowserAccessError('BROWSER_BUSY')
+    if (this.starting || this.stopping || this.current || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
 
     if (!found.candidates.some(item => item.view.id === input.browserId)) {
       throw new BrowserAccessError('INVALID_ARGUMENTS')
     }
 
-    const nextPreferences: BrowserPreferences = {
-      version: 1,
+    this.savePreferences({
       browserId: input.browserId,
-    }
-    writeBrowserPreferences(this.preferencesFile, nextPreferences)
-    this.preferences = nextPreferences
+      downloadSource: this.installSource,
+    })
     const resolved = this.applyDiscovery(found)
     this.status = resolved.target ? 'stopped' : 'unavailable'
     this.publish()
     return this.state
   }
 
+  /**
+   * 异步启动内置托管浏览器（Chrome for Testing Stable）在线下载与安装。
+   * 立即返回进入 downloading 状态的快照，后续进度通过既有状态 SSE 节流广播。
+   */
+  async install(input: InstallManagedBrowserInput = {}): Promise<BrowserStateView> {
+    if (this.draining || this.settings.enabled === false || this.settings.executablePath !== undefined) {
+      throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+    }
+    if (this.starting || this.stopping || this.current || this.installing) {
+      throw new BrowserAccessError('BROWSER_BUSY')
+    }
+    if (input.source !== undefined && input.source !== 'china' && input.source !== 'global') {
+      throw new BrowserAccessError('INVALID_ARGUMENTS')
+    }
+    const artifact = this.resolveCatalogTarget()
+    if (!artifact) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+
+    const source = input.source ?? this.installSource
+    this.installSource = source
+    this.savePreferences({
+      ...(this.preferences?.browserId ? { browserId: this.preferences.browserId } : {}),
+      downloadSource: source,
+    })
+
+    const controller = new AbortController()
+    this.installAbort = controller
+    this.installStatus = 'downloading'
+    this.installProgress = 0
+    this.installDownloadedBytes = 0
+    this.installTotalBytes = artifact.size
+    this.installErrorCode = null
+    this.publish()
+
+    const url = resolveManagedBrowserDownloadUrl(artifact, source, this.settings.downloadBaseUrl)
+    this.installing = this.runInstall(artifact, url, controller).finally(() => {
+      if (this.installAbort === controller) this.installAbort = undefined
+      this.installing = undefined
+    })
+    return this.state
+  }
+
+  /** 取消正在进行的内置浏览器下载/解压并清理暂存目录；空闲态调用为幂等操作。 */
+  async cancelInstall(): Promise<BrowserStateView> {
+    if (this.draining) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+    const runningTask = this.installing
+    if (!runningTask) return this.state
+    this.installAbort?.abort()
+    await runningTask.catch(() => undefined)
+    return this.state
+  }
+
+  /** 卸载已安装的内置托管浏览器，保留持久 Profile，随后重新探测宿主环境。 */
+  async uninstall(): Promise<BrowserStateView> {
+    if (this.draining || this.settings.enabled === false) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+    if (this.starting || this.stopping || this.current || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
+    try {
+      const uninstallFn = this.host.uninstall ?? uninstallManagedBrowserFiles
+      uninstallFn(this.paths.browserInstallPath)
+    } catch {
+      throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
+    }
+    this.installedVersion = null
+    this.installStatus = 'idle'
+    this.installProgress = null
+    this.installDownloadedBytes = null
+    this.installTotalBytes = null
+    this.installErrorCode = null
+    if (this.preferences?.browserId === MANAGED_BROWSER_CANDIDATE_ID) {
+      this.savePreferences({ downloadSource: this.installSource })
+    }
+    const found = await this.probe()
+    if (!this.draining && !this.starting && !this.stopping && !this.current && !this.installing) {
+      const resolved = this.applyDiscovery(found)
+      this.status = resolved.target ? 'stopped' : 'unavailable'
+      this.publish()
+    }
+    return this.state
+  }
+
   /** 并发打开合并到同一次启动；必须先完成上一会话的回收。 */
   async start(): Promise<BrowserStateView> {
     if (this.draining || this.settings.enabled === false) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-    if (this.stopping) throw new BrowserAccessError('BROWSER_BUSY')
+    if (this.stopping || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
     if (this.starting) return this.starting
     if (this.status === 'running') return this.state
     if (this.current) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
@@ -146,6 +260,10 @@ export class ManagedBrowser {
 
   /** 停止当前托管进程代际；未知退出状态保留进程所有权并允许重试回收。 */
   async stop(): Promise<BrowserStateView> {
+    if (this.draining && this.installing) {
+      this.installAbort?.abort()
+      await this.installing.catch(() => undefined)
+    }
     return this.stopInstance(false)
   }
 
@@ -172,13 +290,125 @@ export class ManagedBrowser {
     this.current?.session.access.disconnectAuthentication(authenticationId)
   }
 
-  /** 不等待进程退出即封闭启动、画面和接管；stop 再确认资源和 Profile 已经收口。 */
+  /** 不等待进程退出即封闭启动、安装、画面和接管；stop 再确认资源和 Profile 已经收口。 */
   beginDrain(): void {
     if (this.draining) return
     this.draining = true
+    this.installAbort?.abort()
     this.clearTimers()
     for (const subscriber of this.subscribers) this.closeSubscriber(subscriber)
     void this.current?.session.close().catch(() => undefined)
+  }
+
+  private resolveCatalogTarget(): ManagedBrowserArtifact | null {
+    return (this.host.resolveCatalogTarget ?? (() => resolveManagedBrowserCatalogTarget()))()
+  }
+
+  private readInstalled(): InstalledManagedBrowserInfo | null {
+    return (this.host.readInstalled ?? readInstalledManagedBrowser)(this.paths.browserInstallPath)
+  }
+
+  private savePreferences(patch: { readonly browserId?: string; readonly downloadSource?: BrowserDownloadSource }): void {
+    const next: BrowserPreferences = {
+      version: 1,
+      ...(patch.browserId ? { browserId: patch.browserId } : {}),
+      ...(patch.downloadSource ? { downloadSource: patch.downloadSource } : {}),
+    }
+    writeBrowserPreferences(this.preferencesFile, next)
+    this.preferences = next
+  }
+
+  private installSnapshot(): BrowserInstallStateView {
+    const target = this.resolveCatalogTarget()
+    const supported = this.settings.enabled !== false && this.settings.executablePath === undefined && target !== null
+    return {
+      status: this.installStatus,
+      source: this.installSource,
+      customSourceConfigured: this.settings.downloadBaseUrl !== undefined,
+      supported,
+      targetVersion: supported ? target.version : null,
+      targetBytes: supported ? target.size : null,
+      installedVersion: this.installedVersion,
+      progress: this.installProgress,
+      downloadedBytes: this.installDownloadedBytes,
+      totalBytes: this.installTotalBytes,
+      errorCode: this.installErrorCode,
+    }
+  }
+
+  private async runInstall(
+    artifact: ManagedBrowserArtifact,
+    url: string,
+    controller: AbortController,
+  ): Promise<void> {
+    let lastPublishedAt = performance.now()
+    let lastPublishedPercent = 0
+    let lastPublishedStatus: BrowserInstallStatus = 'downloading'
+    const installFn = this.host.install ?? installManagedBrowserArchive
+    try {
+      const record = await installFn({
+        installPath: this.paths.browserInstallPath,
+        artifact,
+        url,
+        signal: controller.signal,
+        onProgress: (event: BrowserInstallProgressEvent) => {
+          if (controller.signal.aborted) return
+          this.installStatus = event.status
+          this.installProgress = event.progress
+          this.installDownloadedBytes = event.downloadedBytes
+          this.installTotalBytes = event.totalBytes
+          const now = performance.now()
+          const phaseChanged = event.status !== lastPublishedStatus
+          const percentDelta = event.progress !== null ? event.progress - lastPublishedPercent : 0
+          if (phaseChanged || percentDelta >= INSTALL_PROGRESS_MIN_DELTA || now - lastPublishedAt >= INSTALL_PROGRESS_PUBLISH_MS) {
+            lastPublishedStatus = event.status
+            if (event.progress !== null) lastPublishedPercent = event.progress
+            lastPublishedAt = now
+            this.publish()
+          }
+        },
+      })
+      if (controller.signal.aborted || this.draining) {
+        this.resetInstallState()
+        this.installedVersion = this.readInstalled()?.record.browserVersion ?? null
+        this.publish()
+        return
+      }
+      this.installedVersion = record.browserVersion
+      this.resetInstallState()
+      const found = await this.probe()
+      if (!this.draining) {
+        if (found.candidates.some(item => item.view.id === MANAGED_BROWSER_CANDIDATE_ID)) {
+          this.savePreferences({
+            browserId: MANAGED_BROWSER_CANDIDATE_ID,
+            downloadSource: this.installSource,
+          })
+        }
+        const resolved = this.applyDiscovery(found)
+        this.status = resolved.target ? 'stopped' : 'unavailable'
+        this.publish()
+      }
+    } catch (error) {
+      if (controller.signal.aborted || this.draining) {
+        this.resetInstallState()
+        this.installedVersion = this.readInstalled()?.record.browserVersion ?? null
+      } else {
+        this.installStatus = 'failed'
+        this.installProgress = null
+        this.installDownloadedBytes = null
+        this.installTotalBytes = null
+        this.installErrorCode = error instanceof BrowserAccessError ? error.code : 'BROWSER_INSTALL_FAILED'
+      }
+      this.publish()
+    }
+  }
+
+  private resetInstallState(): void {
+    this.installStatus = 'idle'
+    this.installProgress = null
+    this.installDownloadedBytes = null
+    this.installTotalBytes = null
+    this.installErrorCode = null
   }
 
   private preferredSelection() {
@@ -196,7 +426,10 @@ export class ManagedBrowser {
   }
 
   private probe(): Promise<BrowserDiscovery> {
-    return this.discovery ??= this.host.discover(this.settings.executablePath).then((found) => {
+    const query = this.settings.executablePath !== undefined
+      ? this.host.discover(this.settings.executablePath)
+      : this.host.discover(undefined, this.paths.browserInstallPath)
+    return this.discovery ??= query.then((found) => {
       this.applyDiscovery(found)
       return found
     }).finally(() => { this.discovery = undefined })

@@ -188,6 +188,24 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
     if (typeof input.browserId !== 'string') throw new BrowserAccessError('INVALID_ARGUMENTS')
     return browser.select({ browserId: input.browserId })
   })
+  app.post('/v1/browser/install', view, async request => {
+    operatorFor(request, authorization)
+    const body = request.body === undefined || request.body === null
+      ? {}
+      : requireBody(request.body, ['source'])
+    if (body.source !== undefined && body.source !== 'china' && body.source !== 'global') {
+      throw new BrowserAccessError('INVALID_ARGUMENTS')
+    }
+    return browser.install(body.source !== undefined ? { source: body.source } : {})
+  })
+  app.post('/v1/browser/install/cancel', view, async request => {
+    operatorFor(request, authorization)
+    return browser.cancelInstall()
+  })
+  app.delete('/v1/browser/install', view, async request => {
+    operatorFor(request, authorization)
+    return browser.uninstall()
+  })
   app.post('/v1/browser/open', view, async request => { operatorFor(request, authorization); return browser.start() })
   app.post('/v1/browser/stop', view, async request => { operatorFor(request, authorization); return browser.stop() })
   app.get('/v1/browser/events', view, async (request, reply) => {

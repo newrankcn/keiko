@@ -603,3 +603,4 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 52406 | `BROWSER_PAGE_CHANGED` | 409 | 浏览器页面已变化，请等待最新画面 |
 | 52407 | `BROWSER_PROCESS_FAILED` | 500 | 托管浏览器启动、运行或回收失败 |
 | 52408 | `BROWSER_STREAM_LIMIT` | 429 | 浏览器画面连接或票据已达上限 |
+| 52409 | `BROWSER_INSTALL_FAILED` | 500 | 内置浏览器下载、校验或解压失败 |

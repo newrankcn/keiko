@@ -155,7 +155,7 @@ import type { SessionInputSnapshot, SubmitSessionInput } from '@keiko/protocol/d
 import type { EditSessionInputRequest, SessionInputResponse, SteerSessionInputRequest } from '@keiko/protocol/gateway'
 import type { ExtensionClientCallRequest, ExtensionClientCallResponse, ExtensionClientCatalog, ExtensionInstallPreview, ExtensionInstallRequest, ExtensionListResponse, ExtensionRemoveRequest, ExtensionSettingsPatch, ExtensionSettingsPatchResponse, ExtensionHostOperation, ExtensionHostRestartRequest, ExtensionHostOperationResponse, ExtensionHostStatus } from '@keiko/protocol/extension/host'
 import { GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, SKILL_UPLOAD_LIMITS, getGatewayHttpErrorName, isGatewayResponse } from '@keiko/protocol/gateway'
-import type { BrowserReleaseInput, BrowserStateView, BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
+import type { BrowserReleaseInput, BrowserStateView, BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult, InstallManagedBrowserInput, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
 import { connectBrowserFrames, type BrowserFrameConnection, type BrowserFrameOptions } from './browser-stream.js'
 export type { BrowserFrame, BrowserFrameConnection, BrowserFrameOptions } from './browser-stream.js'
 
@@ -319,6 +319,21 @@ export class KeikoGatewayClient {
   /** 在线保存默认浏览器选择，仅在未运行态生效。 */
   updateManagedBrowserSelection(input: UpdateBrowserSelectionInput, signal?: AbortSignal): Promise<BrowserStateView> {
     return this.request('/v1/browser/selection', { method: 'PUT', body: JSON.stringify(input), signal })
+  }
+
+  /** 按指定或默认下载源在线安装内置托管浏览器，安装进度通过状态 SSE 持续推送。 */
+  installManagedBrowser(input: InstallManagedBrowserInput = {}, signal?: AbortSignal): Promise<BrowserStateView> {
+    return this.request('/v1/browser/install', { method: 'POST', body: JSON.stringify(input), signal })
+  }
+
+  /** 取消正在进行的内置托管浏览器安装任务。 */
+  cancelManagedBrowserInstall(signal?: AbortSignal): Promise<BrowserStateView> {
+    return this.request('/v1/browser/install/cancel', { method: 'POST', signal })
+  }
+
+  /** 卸载已安装的内置托管浏览器，保留持久化 Profile 登录态。 */
+  uninstallManagedBrowser(signal?: AbortSignal): Promise<BrowserStateView> {
+    return this.request('/v1/browser/install', { method: 'DELETE', signal })
   }
 
   /** 启动本实例的共享浏览器，调用者须持有观看与操作权限。 */

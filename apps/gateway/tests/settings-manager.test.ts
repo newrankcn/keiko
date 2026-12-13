@@ -35,9 +35,10 @@ afterEach(() => {
 describe('SettingsManager browser settings', () => {
   it('accepts omitted settings, automatic discovery and syntactically valid explicit overrides', () => {
     for (const browser of [undefined, {}, { enabled: false, idleShutdownMinutes: 0 }, {
-      enabled: true, product: 'edge', idleShutdownMinutes: 30,
+      enabled: true, product: 'edge', idleShutdownMinutes: 30, downloadSource: 'china',
     }, {
-      enabled: true, product: 'chrome', idleShutdownMinutes: 30,
+      enabled: true, product: 'chrome', idleShutdownMinutes: 30, downloadSource: 'global',
+      downloadBaseUrl: 'https://mirror.example.com/chrome-for-testing',
       executablePath: path.join(path.parse(process.cwd()).root, 'Not installed', 'Chrome'),
     }]) expect(() => validateSettingsSchema({ version: 1, browser })).not.toThrow()
   })
@@ -46,6 +47,10 @@ describe('SettingsManager browser settings', () => {
     { executablePath: path.resolve('Chrome') + '\0' }, { product: 'safari' }, { mode: 'attach' }, { mode: 'managed' },
     { idleShutdownMinutes: -1 }, { idleShutdownMinutes: 0.5 },
     { idleShutdownMinutes: Number.MAX_SAFE_INTEGER + 1 }, { headless: true },
+    { downloadSource: 'eu' }, { downloadBaseUrl: 'http://mirror.example.com/chrome' },
+    { downloadBaseUrl: 'https://user:pass@mirror.example.com/chrome' },
+    { downloadBaseUrl: 'https://mirror.example.com/chrome?token=1' },
+    { downloadBaseUrl: 'https://mirror.example.com/../chrome' },
   ])('rejects invalid settings: %j', (browser) => {
     expect(captureCode(() => validateSettingsSchema({ version: 1, browser }))).toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
   })

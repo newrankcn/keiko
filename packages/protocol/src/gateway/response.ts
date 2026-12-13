@@ -391,6 +391,7 @@ export const GATEWAY_HTTP_ERRORS = {
   BROWSER_PAGE_CHANGED: { code: 52406, status: 409, message: '浏览器页面已变化，请等待最新画面' },
   BROWSER_PROCESS_FAILED: { code: 52407, status: 500, message: '托管浏览器启动、运行或回收失败' },
   BROWSER_STREAM_LIMIT: { code: 52408, status: 429, message: '浏览器画面连接或票据已达上限' },
+  BROWSER_INSTALL_FAILED: { code: 52409, status: 500, message: '内置浏览器下载、校验或解压失败' },
 } as const satisfies Record<string, GatewayHttpErrorDefinition>
 
 export type GatewayHttpErrorName = keyof typeof GATEWAY_HTTP_ERRORS

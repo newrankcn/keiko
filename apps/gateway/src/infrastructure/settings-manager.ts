@@ -243,7 +243,7 @@ function validateBrowserSettings(value: unknown): void {
   const invalid = (message: string) => { throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, message) }
   if (!isPlainObject(value)) return invalid('browser must be an object')
   for (const key of Object.keys(value)) {
-    if (!['enabled', 'executablePath', 'product', 'idleShutdownMinutes'].includes(key)) {
+    if (!['enabled', 'executablePath', 'product', 'idleShutdownMinutes', 'downloadSource', 'downloadBaseUrl'].includes(key)) {
       return invalid('Unknown field in browser settings')
     }
   }
@@ -259,6 +259,31 @@ function validateBrowserSettings(value: unknown): void {
   const idle = value.idleShutdownMinutes
   if (idle !== undefined && (typeof idle !== 'number' || !Number.isSafeInteger(idle) || idle < 0)) {
     return invalid('browser.idleShutdownMinutes must be a non-negative safe integer')
+  }
+  if (value.downloadSource !== undefined && value.downloadSource !== 'china' && value.downloadSource !== 'global') {
+    return invalid('browser.downloadSource must be "china" or "global"')
+  }
+  const baseUrl = value.downloadBaseUrl
+  if (baseUrl !== undefined) {
+    if (typeof baseUrl !== 'string' || !baseUrl || /[\u0000-\u001f\u007f\s]/.test(baseUrl)) {
+      return invalid('browser.downloadBaseUrl must be an HTTPS URL without whitespace or control characters')
+    }
+    let parsed: URL
+    try {
+      parsed = new URL(baseUrl)
+    } catch {
+      return invalid('browser.downloadBaseUrl must be a valid HTTPS URL')
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return invalid('browser.downloadBaseUrl must be an HTTPS URL without credentials, query or fragment')
+    }
+    const authorityAndPath = baseUrl.slice('https://'.length)
+    const slashIndex = authorityAndPath.indexOf('/')
+    const rawPathname = slashIndex >= 0 ? authorityAndPath.slice(slashIndex) : ''
+    const rawSegments = rawPathname.split('/')
+    if (rawSegments.some(segment => segment === '.' || segment === '..') || /%2e/i.test(rawPathname) || baseUrl.includes('\\')) {
+      return invalid('browser.downloadBaseUrl must not contain path traversal segments')
+    }
   }
 }
 

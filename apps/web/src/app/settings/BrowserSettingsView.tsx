@@ -1,15 +1,16 @@
 import { useEffect, useId, useState } from 'react'
-import type { BrowserStateView, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
+import type { BrowserStateView, InstallManagedBrowserInput, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
 import { Globe } from 'lucide-react'
 import { useAuth } from '../../features/auth/usePermission.js'
 import { BrowserEnvironmentDetails, browserProcessLabels } from '../../features/managed-browser/BrowserDiagnostics.js'
+import { BrowserInstallCard } from '../../features/managed-browser/BrowserInstallCard.js'
 import { BrowserSelector } from '../../features/managed-browser/BrowserSelector.js'
 import { setBrowserTabShowFullUrl, useBrowserTabShowFullUrl } from '../../features/managed-browser/useBrowserTabUrlPreference.js'
 import { gatewayClient, isGatewayAuthenticationError } from '../../models/gateway/api.js'
 import { Badge } from '../../ui/badge.js'
 import { Button } from '../../ui/button.js'
 
-/** 浏览器设置按需读取 Gateway 诊断，标签显示偏好保存在当前设备。 */
+/** 浏览器设置按需读取 Gateway 诊断并订阅状态流，支持管理内置托管浏览器与标签显示偏好。 */
 export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettings }: {
   onAuthenticationRequired: () => void
   onOpenRoleSettings?: () => void
@@ -45,26 +46,47 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
     return () => controller.abort()
   }, [onAuthenticationRequired, query])
 
+  // 订阅状态 SSE，保证设置页中内置浏览器的下载进度与最终诊断自动实时刷新。
+  useEffect(() => {
+    const controller = new AbortController()
+    void gatewayClient.consumeManagedBrowser((next) => {
+      if (!controller.signal.aborted) setState(next)
+    }, controller.signal).catch((cause: unknown) => {
+      if (!controller.signal.aborted && isGatewayAuthenticationError(cause)) onAuthenticationRequired()
+    })
+    return () => controller.abort()
+  }, [onAuthenticationRequired])
+
   const refresh = (detect: boolean) => {
     setBusy(true)
     setError('')
     setQuery({ detect })
   }
-  const updateSelection = async (input: UpdateBrowserSelectionInput) => {
+  const runMutation = async (action: () => Promise<BrowserStateView>, fallbackMessage: string) => {
     setBusy(true)
     setError('')
     try {
-      const next = await gatewayClient.updateManagedBrowserSelection(input)
+      const next = await action()
       setState(next)
     } catch (cause: unknown) {
-      setError(cause instanceof Error ? cause.message : '无法保存浏览器选择。')
+      setError(cause instanceof Error ? cause.message : fallbackMessage)
       if (isGatewayAuthenticationError(cause)) onAuthenticationRequired()
     } finally {
       setBusy(false)
     }
   }
+  const updateSelection = (input: UpdateBrowserSelectionInput) =>
+    void runMutation(() => gatewayClient.updateManagedBrowserSelection(input), '无法保存浏览器选择。')
+  const installBrowser = (input: InstallManagedBrowserInput) =>
+    void runMutation(() => gatewayClient.installManagedBrowser(input), '无法启动内置浏览器安装。')
+  const cancelInstall = () =>
+    void runMutation(() => gatewayClient.cancelManagedBrowserInstall(), '无法取消内置浏览器安装。')
+  const uninstallBrowser = () =>
+    void runMutation(() => gatewayClient.uninstallManagedBrowser(), '无法卸载内置浏览器。')
+
   const disabledByConfig = state?.status === 'unavailable' && !state.environment
-  const canDetect = Boolean(state && !disabledByConfig && !['starting', 'running', 'stopping'].includes(state.status))
+  const installing = Boolean(state?.install && ['downloading', 'verifying', 'extracting'].includes(state.install.status))
+  const canDetect = Boolean(state && !disabledByConfig && !installing && !['starting', 'running', 'stopping'].includes(state.status))
   const statusLabel = state ? (disabledByConfig ? '已停用' : browserProcessLabels[state.status])
     : busy ? '正在读取状态…' : '状态读取失败'
   const canView = hasPermission('browser:view')
@@ -74,7 +96,7 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
     <div className="mx-auto w-full max-w-3xl space-y-8 px-4 py-6 sm:px-8 sm:py-10">
       <header>
         <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">浏览器</h1>
-        <p className="mt-2 text-sm text-muted-foreground">查看共享浏览器的运行状态，管理网页标签的显示偏好。</p>
+        <p className="mt-2 text-sm text-muted-foreground">查看共享浏览器的运行状态，管理内置托管浏览器与网页标签显示偏好。</p>
       </header>
 
       <section aria-label="状态与诊断" className="space-y-3">
@@ -90,19 +112,38 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
               </div>
             </div>
           </div>
-          <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => refresh(canDetect)}>
+          <Button type="button" variant="outline" size="sm" disabled={busy || installing} onClick={() => refresh(canDetect)}>
             {busy ? (query.detect ? '正在检测…' : '正在读取…') : canDetect ? '重新检测' : '刷新状态'}
           </Button>
         </div>
         {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
       </section>
 
+      {state?.install?.supported && (
+        <section aria-label="内置托管浏览器" className="space-y-3">
+          <div className="border-b border-border pb-3">
+            <h2 className="text-sm font-semibold">内置托管浏览器</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
+              免预装在线获取独立 Chrome 稳定版，可切换国内镜像源加速下载。
+            </p>
+          </div>
+          <BrowserInstallCard
+            state={state}
+            canOperate={canOperate}
+            busy={busy}
+            onInstall={installBrowser}
+            onCancelInstall={cancelInstall}
+            onUninstall={uninstallBrowser}
+          />
+        </section>
+      )}
+
       {state?.environment && state.environment.browsers.length > 0 && (
         <section aria-label="默认浏览器" className="space-y-3">
           <div className="border-b border-border pb-3">
             <h2 className="text-sm font-semibold">默认浏览器</h2>
             <p className="mt-1 text-xs text-muted-foreground">
-              选择 Gateway 宿主机已安装的默认浏览器，启动时使用独立持久 Profile，修改后即时生效。
+              选择 Gateway 宿主机已安装或内置托管的默认浏览器，启动时使用独立持久 Profile，修改后即时生效。
             </p>
           </div>
           <div className="rounded-xl border border-border bg-card p-4">
@@ -110,7 +151,7 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
               state={state}
               canOperate={canOperate}
               busy={busy}
-              onSelect={input => void updateSelection(input)}
+              onSelect={updateSelection}
             />
           </div>
         </section>

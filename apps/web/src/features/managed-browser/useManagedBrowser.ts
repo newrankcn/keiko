@@ -4,7 +4,7 @@ import type { BrowserFrame, BrowserFrameConnection } from '@keiko/gateway-client
 import { getGatewayHttpError } from '@keiko/protocol/gateway'
 import type {
   BrowserControlAction, BrowserCursorStyle, BrowserStateView, BrowserStreamCodec,
-  UpdateBrowserSelectionInput,
+  InstallManagedBrowserInput, UpdateBrowserSelectionInput,
 } from '@keiko/protocol/gateway'
 import { gatewayClient, getGatewayToken } from '../../models/gateway/api.js'
 import { createUuid } from '../../ui/uuid.js'
@@ -240,6 +240,9 @@ export function useManagedBrowser(canOperate: boolean, onFrame: (frame: BrowserF
     fallbackToJpeg,
     detect: () => request(signal => gatewayClient.detectManagedBrowser(signal)),
     select: (input: UpdateBrowserSelectionInput) => request(signal => gatewayClient.updateManagedBrowserSelection(input, signal)),
+    install: (input?: InstallManagedBrowserInput) => request(signal => gatewayClient.installManagedBrowser(input, signal)),
+    cancelInstall: () => request(signal => gatewayClient.cancelManagedBrowserInstall(signal)),
+    uninstall: () => request(signal => gatewayClient.uninstallManagedBrowser(signal)),
     startAndTakeOver: () => acquireControl({ start: true }),
     stop: () => request(signal => gatewayClient.stopManagedBrowser(signal)),
     takeOver: (force: boolean) => acquireControl({ force }),

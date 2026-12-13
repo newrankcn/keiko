@@ -1,6 +1,12 @@
 /** 支持的 Chromium 浏览器产品标识。 */
 export type BrowserProduct = 'chrome' | 'edge' | 'chromium'
 
+/** 内置托管浏览器预设下载源：china 为国内镜像，global 为 Google 官方源。 */
+export type BrowserDownloadSource = 'china' | 'global'
+
+/** 内置托管浏览器在线安装任务状态。 */
+export type BrowserInstallStatus = 'idle' | 'downloading' | 'verifying' | 'extracting' | 'failed'
+
 /** 托管浏览器的可选宿主配置；省略时按系统默认与本机探测自动选择，修改后重启生效。 */
 export interface BrowserSettings {
   readonly enabled?: boolean
@@ -10,6 +16,10 @@ export interface BrowserSettings {
   readonly product?: BrowserProduct
   /** 无画面连接及租约时的回收等待分钟数；默认 30，0 禁用空闲回收。 */
   readonly idleShutdownMinutes?: number
+  /** 内置托管浏览器默认下载源预设；省略时默认启用国内镜像，界面开关可在线覆盖。 */
+  readonly downloadSource?: BrowserDownloadSource
+  /** 可选自定义下载镜像根（仅允许 HTTPS，无凭据）；设置后覆盖预设源地址。 */
+  readonly downloadBaseUrl?: string
 }
 
 /** 托管实例的进程状态；环境就绪只表示可尝试启动，不代表已运行。 */
@@ -26,10 +36,11 @@ export type BrowserEnvironmentIssue =
   | 'display-unavailable'
   | 'virtual-display-missing'
   | 'sandbox-unavailable'
+  | 'missing-shared-libraries'
 
 /** 宿主机已发现的兼容浏览器候选；不暴露可执行文件路径或用户目录。 */
 export interface BrowserCandidateView {
-  /** 稳定候选标识，如 edge / chrome / custom。 */
+  /** 稳定候选标识，如 edge / chrome / managed-chrome / custom。 */
   readonly id: string
   readonly product: BrowserProduct
   /** 面向控制台的展示名称，如 Microsoft Edge / Google Chrome。 */
@@ -37,6 +48,8 @@ export interface BrowserCandidateView {
   readonly version: string
   /** 是否为宿主机操作系统当前的默认浏览器。 */
   readonly isSystemDefault: boolean
+  /** 是否为 Keiko 内置在线安装托管的独立浏览器。 */
+  readonly managed?: boolean
 }
 
 /** 当前持久化并生效的默认浏览器选择。 */
@@ -61,7 +74,37 @@ export interface BrowserEnvironmentDiagnostics {
   readonly browsers: readonly BrowserCandidateView[]
   /** 宿主机当前可用的画面视频编码（按优先级排序）；缺省按 ['jpeg'] 处理。 */
   readonly videoCodecs?: readonly BrowserStreamCodec[]
+  /** Linux 探测到缺失的系统共享库名称列表（脱敏，不含宿主路径）。 */
+  readonly missingLibraries?: readonly string[]
   readonly issues: readonly BrowserEnvironmentIssue[]
+}
+
+/** 内置托管浏览器（Chrome for Testing Stable）的安装状态与进度快照；不暴露宿主路径或私有镜像 URL。 */
+export interface BrowserInstallStateView {
+  readonly status: BrowserInstallStatus
+  /** 当前安装中或已保存的预设下载源。 */
+  readonly source: BrowserDownloadSource
+  /** Gateway 是否通过配置指定了自定义下载镜像根。 */
+  readonly customSourceConfigured: boolean
+  /** 当前宿主平台是否支持内置托管浏览器安装。 */
+  readonly supported: boolean
+  /** 锁定目标版本号；当前平台不支持时为 null。 */
+  readonly targetVersion: string | null
+  /** 锁定目标安装包字节大小；当前平台不支持时为 null。 */
+  readonly targetBytes: number | null
+  /** 当前已安装的内置托管浏览器版本；未安装时为 null。 */
+  readonly installedVersion: string | null
+  /** 下载进度百分比（0–100）；非下载阶段为 null。 */
+  readonly progress: number | null
+  readonly downloadedBytes: number | null
+  readonly totalBytes: number | null
+  /** 最近一次安装失败的稳定错误码。 */
+  readonly errorCode: string | null
+}
+
+/** 触发内置托管浏览器安装的可选输入；省略 source 时沿用当前偏好或配置默认源。 */
+export interface InstallManagedBrowserInput {
+  readonly source?: BrowserDownloadSource
 }
 
 /** 对观察者公开的控制权视图；不暴露认证会话、连接或客户端身份。 */
@@ -113,6 +156,8 @@ export interface BrowserStateView {
   readonly owner: BrowserControlOwner
   readonly page: BrowserPageView
   readonly viewerCount: number
+  /** 内置托管浏览器安装状态；旧服务端省略时视作未启用在线安装能力。 */
+  readonly install?: BrowserInstallStateView
 }
 
 /** 申请接管的页面实例标识，不是凭据；同账号不同 Web 标签不能共享写连接。 */

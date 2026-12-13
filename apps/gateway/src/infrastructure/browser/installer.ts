@@ -1,0 +1,282 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { Readable, Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import type { ReadableStream } from 'node:stream/web'
+import type { BrowserInstallStatus } from '@keiko/protocol/gateway'
+import { BrowserAccessError } from './access.js'
+import { extractBrowserZip } from './archive.js'
+import type { ManagedBrowserArtifact } from './catalog.js'
+
+const DEFAULT_STALL_TIMEOUT_MS = 30_000
+const CURRENT_RECORD_FILENAME = 'current.json'
+const VERSION_PATTERN = /^\d+\.\d+\.\d+\.\d+$/
+const SHA256_PATTERN = /^[a-f0-9]{64}$/
+
+/** 持久化在 `<dataRoot>/browser/installed/current.json` 中的内置托管浏览器安装清单。 */
+export interface InstalledManagedBrowserRecord {
+  readonly version: 1
+  readonly product: 'chrome'
+  readonly browserVersion: string
+  readonly platform: 'linux64' | 'mac-arm64'
+  readonly relativeExecutable: string
+  readonly sha256: string
+  readonly installedAt: string
+}
+
+/** 安装器上报的阶段性进度快照，供 ManagedBrowser 节流后通过 SSE 推送给前端。 */
+export interface BrowserInstallProgressEvent {
+  readonly status: Extract<BrowserInstallStatus, 'downloading' | 'verifying' | 'extracting'>
+  readonly downloadedBytes: number | null
+  readonly totalBytes: number | null
+  readonly progress: number | null
+}
+
+export interface InstallManagedBrowserOptions {
+  readonly installPath: string
+  readonly artifact: ManagedBrowserArtifact
+  readonly url: string
+  readonly onProgress?: (event: BrowserInstallProgressEvent) => void
+  readonly signal?: AbortSignal
+  readonly fetchImpl?: typeof fetch
+  readonly stallTimeoutMs?: number
+}
+
+export interface InstalledManagedBrowserInfo {
+  readonly record: InstalledManagedBrowserRecord
+  readonly executable: string
+}
+
+function installFailed(): BrowserAccessError {
+  return new BrowserAccessError('BROWSER_INSTALL_FAILED')
+}
+
+function requireOwnedDirectory(directory: string, create = false): void {
+  if (create) {
+    try { fs.mkdirSync(directory, { mode: 0o700 }) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+  }
+  const status = fs.lstatSync(directory)
+  if (!status.isDirectory() || status.isSymbolicLink()) throw installFailed()
+  if (process.getuid && (status.uid !== process.getuid() || (status.mode & 0o077) !== 0)) {
+    throw installFailed()
+  }
+}
+
+function isSafeRelativeExecutable(value: string): boolean {
+  if (!value || value.length > 512 || value.includes('\0') || value.includes('\\') || value.startsWith('/')) {
+    return false
+  }
+  return value.split('/').every(segment => Boolean(segment) && segment !== '.' && segment !== '..')
+}
+
+function isInstalledRecord(value: unknown): value is InstalledManagedBrowserRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  return record.version === 1
+    && record.product === 'chrome'
+    && typeof record.browserVersion === 'string' && VERSION_PATTERN.test(record.browserVersion)
+    && (record.platform === 'linux64' || record.platform === 'mac-arm64')
+    && typeof record.relativeExecutable === 'string' && isSafeRelativeExecutable(record.relativeExecutable)
+    && typeof record.sha256 === 'string' && SHA256_PATTERN.test(record.sha256)
+    && typeof record.installedAt === 'string' && record.installedAt.length > 0 && record.installedAt.length <= 64
+}
+
+function writeCurrentRecordAtomic(installPath: string, record: InstalledManagedBrowserRecord): void {
+  const target = path.join(installPath, CURRENT_RECORD_FILENAME)
+  const temp = path.join(installPath, `.current-${crypto.randomUUID()}.tmp`)
+  try {
+    fs.writeFileSync(temp, JSON.stringify(record, null, 2) + '\n', { mode: 0o600, flush: true })
+    fs.renameSync(temp, target)
+  } catch (error) {
+    fs.rmSync(temp, { force: true })
+    throw error
+  }
+}
+
+/**
+ * 读取并校验当前已安装的内置托管浏览器记录及可执行文件路径。
+ * 任何目录越界、符号链接逃逸、元数据损坏或文件缺失均返回 null，不阻塞宿主探测。
+ */
+export function readInstalledManagedBrowser(installPath: string): InstalledManagedBrowserInfo | null {
+  try {
+    requireOwnedDirectory(installPath, false)
+    const rootReal = fs.realpathSync(installPath)
+    const recordPath = path.join(rootReal, CURRENT_RECORD_FILENAME)
+    const recordStat = fs.lstatSync(recordPath)
+    if (!recordStat.isFile() || recordStat.isSymbolicLink() || recordStat.size > 16 * 1024) return null
+    const parsed = JSON.parse(fs.readFileSync(recordPath, 'utf8')) as unknown
+    if (!isInstalledRecord(parsed)) return null
+
+    const versionDir = path.join(rootReal, 'chrome', parsed.browserVersion)
+    const candidate = path.join(versionDir, ...parsed.relativeExecutable.split('/'))
+    const executable = fs.realpathSync(candidate)
+    if (executable !== rootReal && !executable.startsWith(rootReal + path.sep)) return null
+    const exeStat = fs.statSync(executable)
+    if (!exeStat.isFile()) return null
+    fs.accessSync(executable, fs.constants.X_OK)
+    return { record: parsed, executable }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 流式下载、SHA-256 核验、安全解压并原子切换内置托管浏览器。
+ * 失败或中止时自动清理全部暂存文件，保留已有生效版本不受影响。
+ *
+ * @throws {BrowserAccessError} 下载失败、摘要不符、归档损坏或目录校验失败时抛出 `BROWSER_INSTALL_FAILED`
+ */
+export async function installManagedBrowserArchive(
+  options: InstallManagedBrowserOptions,
+): Promise<InstalledManagedBrowserRecord> {
+  const { installPath, artifact, url, onProgress, signal } = options
+  const fetchImpl = options.fetchImpl ?? fetch
+  const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS
+
+  requireOwnedDirectory(path.dirname(installPath), true)
+  requireOwnedDirectory(installPath, true)
+  const stagingDir = fs.mkdtempSync(path.join(installPath, '.staging-'))
+  fs.chmodSync(stagingDir, 0o700)
+
+  const archivePath = path.join(stagingDir, artifact.archiveName)
+  const extractDir = path.join(stagingDir, 'extracted')
+  const chromeRoot = path.join(installPath, 'chrome')
+  const versionDir = path.join(chromeRoot, artifact.version)
+  const previousBackup = path.join(stagingDir, 'previous')
+  let movedPrevious = false
+
+  try {
+    signal?.throwIfAborted()
+    onProgress?.({ status: 'downloading', downloadedBytes: 0, totalBytes: artifact.size, progress: 0 })
+
+    const stallController = new AbortController()
+    let stallTimer: ReturnType<typeof setTimeout> | undefined
+    const resetStallTimer = () => {
+      clearTimeout(stallTimer)
+      stallTimer = setTimeout(() => {
+        stallController.abort(installFailed())
+      }, stallTimeoutMs)
+      stallTimer.unref()
+    }
+    const combinedSignal = signal ? AbortSignal.any([signal, stallController.signal]) : stallController.signal
+    resetStallTimer()
+
+    let downloadedBytes = 0
+    const hash = crypto.createHash('sha256')
+    try {
+      const response = await fetchImpl(url, { signal: combinedSignal, redirect: 'follow' })
+      if (!response.ok || !response.body) throw installFailed()
+      const contentLengthHeader = response.headers.get('content-length')
+      if (contentLengthHeader !== null) {
+        const declared = Number(contentLengthHeader)
+        if (!Number.isSafeInteger(declared) || declared !== artifact.size) {
+          await response.body.cancel().catch(() => undefined)
+          throw installFailed()
+        }
+      }
+
+      const fd = fs.openSync(archivePath, 'wx', 0o600)
+      const output = fs.createWriteStream(archivePath, { fd, autoClose: true })
+      const counter = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          if (chunk.length > 0) resetStallTimer()
+          downloadedBytes += chunk.length
+          if (downloadedBytes > artifact.size) {
+            callback(installFailed())
+            return
+          }
+          hash.update(chunk)
+          const progress = artifact.size > 0
+            ? Math.min(100, Math.floor((downloadedBytes * 100) / artifact.size))
+            : 100
+          onProgress?.({
+            status: 'downloading',
+            downloadedBytes,
+            totalBytes: artifact.size,
+            progress,
+          })
+          callback(null, chunk)
+        },
+      })
+      await pipeline(Readable.fromWeb(response.body as ReadableStream<Uint8Array>), counter, output, {
+        signal: combinedSignal,
+      })
+    } finally {
+      clearTimeout(stallTimer)
+    }
+
+    signal?.throwIfAborted()
+    onProgress?.({ status: 'verifying', downloadedBytes: artifact.size, totalBytes: artifact.size, progress: 100 })
+    const actualSha256 = hash.digest('hex')
+    if (downloadedBytes !== artifact.size || actualSha256 !== artifact.sha256) {
+      throw installFailed()
+    }
+
+    signal?.throwIfAborted()
+    onProgress?.({ status: 'extracting', downloadedBytes: null, totalBytes: null, progress: null })
+    await extractBrowserZip(archivePath, extractDir, { signal })
+    // 提前删除压缩包释放磁盘空间。
+    fs.rmSync(archivePath, { force: true })
+
+    const stagedExecutable = path.join(extractDir, ...artifact.relativeExecutable.split('/'))
+    const stagedReal = fs.realpathSync(stagedExecutable)
+    const extractReal = fs.realpathSync(extractDir)
+    if (stagedReal !== extractReal && !stagedReal.startsWith(extractReal + path.sep)) {
+      throw installFailed()
+    }
+    const exeStat = fs.statSync(stagedReal)
+    if (!exeStat.isFile()) throw installFailed()
+    fs.accessSync(stagedReal, fs.constants.X_OK)
+
+    requireOwnedDirectory(chromeRoot, true)
+    if (fs.existsSync(versionDir)) {
+      fs.renameSync(versionDir, previousBackup)
+      movedPrevious = true
+    }
+    fs.renameSync(extractDir, versionDir)
+
+    const record: InstalledManagedBrowserRecord = {
+      version: 1,
+      product: 'chrome',
+      browserVersion: artifact.version,
+      platform: artifact.platform,
+      relativeExecutable: artifact.relativeExecutable,
+      sha256: actualSha256,
+      installedAt: new Date().toISOString(),
+    }
+    writeCurrentRecordAtomic(installPath, record)
+    movedPrevious = false
+
+    // 清理旧版本安装目录，避免升级后持续占用磁盘。
+    for (const entry of fs.readdirSync(chromeRoot)) {
+      if (entry === artifact.version) continue
+      fs.rmSync(path.join(chromeRoot, entry), { recursive: true, force: true })
+    }
+    return record
+  } catch (error) {
+    if (movedPrevious && !fs.existsSync(versionDir) && fs.existsSync(previousBackup)) {
+      try { fs.renameSync(previousBackup, versionDir) } catch { /* 尽力回滚上一版本。 */ }
+    }
+    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    throw error instanceof BrowserAccessError ? error : installFailed()
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * 卸载所有内置托管浏览器版本与安装记录，不影响 `<dataRoot>/browser/profile` 中的用户登录态。
+ */
+export function uninstallManagedBrowserFiles(installPath: string): void {
+  if (!fs.existsSync(installPath)) return
+  requireOwnedDirectory(installPath, false)
+  fs.rmSync(path.join(installPath, CURRENT_RECORD_FILENAME), { force: true })
+  fs.rmSync(path.join(installPath, 'chrome'), { recursive: true, force: true })
+  for (const entry of fs.readdirSync(installPath)) {
+    if (entry.startsWith('.staging-') || entry.startsWith('.current-')) {
+      fs.rmSync(path.join(installPath, entry), { recursive: true, force: true })
+    }
+  }
+}

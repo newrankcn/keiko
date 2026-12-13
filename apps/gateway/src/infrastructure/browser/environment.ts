@@ -8,13 +8,20 @@ import type {
   BrowserCandidateView, BrowserEnvironmentDiagnostics,
   BrowserEnvironmentIssue, BrowserProduct, BrowserSelectionView,
 } from '@keiko/protocol/gateway'
+import { MANAGED_BROWSER_CANDIDATE_ID } from './catalog.js'
+import { readInstalledManagedBrowser } from './installer.js'
 
 const executeFile = promisify(execFile)
 const MIN_CHROMIUM_MAJOR = 136
 const LINUX_XVFB_CANDIDATES = ['/usr/bin/Xvfb', '/usr/local/bin/Xvfb'] as const
 const LINUX_FFMPEG_CANDIDATES = ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'] as const
+const LINUX_LDD_CANDIDATES = ['/usr/bin/ldd', '/bin/ldd'] as const
 const LOCAL_X11_DISPLAY = /^:(\d{1,5})(?:\.\d{1,3})?$/
-const LINUX_BROWSER_VERSION = /^(Google Chrome|Microsoft Edge|Chromium)\s+(\d+\.\d+\.\d+\.\d+)(?:\s|$)/i
+const LINUX_BROWSER_VERSION = /^(Google Chrome(?: for Testing)?|Microsoft Edge|Chromium)\s+(\d+\.\d+\.\d+\.\d+)(?:\s|$)/i
+const LDD_MISSING_LINE = /^\s*([A-Za-z0-9._+-]{1,64})\s*=>\s*not found(?:\s|$)/
+const MAX_REPORTED_MISSING_LIBRARIES = 32
+const MAC_MANAGED_BUNDLE_ID = 'com.google.chrome.for.testing'
+const MANAGED_BROWSER_DISPLAY_NAME = '内置 Chrome（托管）'
 
 interface MacBrowserCatalogEntry {
   readonly id: 'chrome' | 'edge'
@@ -83,6 +90,8 @@ const MAC_BROWSERS: readonly MacBrowserCatalogEntry[] = [
 export interface DiscoveredBrowserCandidate {
   readonly view: BrowserCandidateView
   readonly executable: string
+  /** Linux ldd 检测出的该候选缺失共享库名（仅在存在缺失时填充）。 */
+  readonly missingLibraries?: readonly string[]
 }
 
 /** 内部探测结果：同时包含对外脱敏诊断与内部候选可执行路径。 */
@@ -141,7 +150,7 @@ export function parseLinuxOsRelease(content: string): { readonly id: string; rea
   return id ? { id, versionId: versionId ?? '' } : undefined
 }
 
-/** 解析 Linux 浏览器 `--version` 输出，校验受支持产品与最低主版本（136+）。 */
+/** 解析 Linux 浏览器 `--version` 输出，校验受支持产品（含 Chrome for Testing）与最低主版本（136+）。 */
 export function parseLinuxBrowserVersion(output: string): { readonly product: BrowserProduct; readonly version: string } | null {
   const match = LINUX_BROWSER_VERSION.exec(output.trim())
   if (!match) return null
@@ -149,12 +158,22 @@ export function parseLinuxBrowserVersion(output: string): { readonly product: Br
   const version = match[2]!
   const major = Number(version.split('.')[0])
   if (!Number.isSafeInteger(major) || major < MIN_CHROMIUM_MAJOR) return null
-  const product: BrowserProduct = label === 'google chrome'
+  const product: BrowserProduct = label.startsWith('google chrome')
     ? 'chrome'
     : label === 'microsoft edge'
       ? 'edge'
       : 'chromium'
   return { product, version }
+}
+
+/** 从 `ldd` 输出中提取缺失的共享库名，过滤非标准字符、去重排序并限制数量。 */
+export function parseLddMissingLibraries(output: string): string[] {
+  const missing = new Set<string>()
+  for (const line of output.split(/\r?\n/)) {
+    const match = LDD_MISSING_LINE.exec(line)
+    if (match?.[1]) missing.add(match[1])
+  }
+  return [...missing].sort().slice(0, MAX_REPORTED_MISSING_LIBRARIES)
 }
 
 /** 仅接受本机 Unix 域 X11 显示号（如 `:0`、`:99`、`:0.0`），拒绝远程 X11 显示地址。 */
@@ -184,11 +203,18 @@ export async function detectMacSystemDefaultBundleId(): Promise<string | undefin
   }
 }
 
-/** 按系统默认优先、其余保持稳定目录顺序排列浏览器候选。 */
-export function sortBrowserCandidates<T extends { readonly view: Pick<BrowserCandidateView, 'isSystemDefault'> }>(
+/** 按系统默认优先、其次依赖齐全优先，其余保持稳定目录顺序排列浏览器候选。 */
+export function sortBrowserCandidates<
+  T extends { readonly view: Pick<BrowserCandidateView, 'isSystemDefault'>; readonly missingLibraries?: readonly string[] },
+>(
   candidates: readonly T[],
 ): T[] {
-  return [...candidates].sort((left, right) => Number(right.view.isSystemDefault) - Number(left.view.isSystemDefault))
+  return [...candidates].sort((left, right) => {
+    const defaultDiff = Number(right.view.isSystemDefault) - Number(left.view.isSystemDefault)
+    if (defaultDiff !== 0) return defaultDiff
+    const missingDiff = Number(Boolean(left.missingLibraries?.length)) - Number(Boolean(right.missingLibraries?.length))
+    return missingDiff
+  })
 }
 
 /** 将探测结果与用户偏好合并为最终生效的默认浏览器选择、诊断和受管启动目标。 */
@@ -213,12 +239,18 @@ export function resolveBrowserSelection(
         ...discovery.environment,
         browser: null,
         browsers: candidates.map(item => item.view),
+        missingLibraries: undefined,
         issues,
       },
     }
   }
 
-  const target = discovery.interactive
+  const missingLibraries = chosen.missingLibraries?.length ? chosen.missingLibraries : undefined
+  if (missingLibraries && !issues.includes('missing-shared-libraries')) {
+    issues.push('missing-shared-libraries')
+  }
+
+  const target = discovery.interactive && !missingLibraries
     ? { executable: chosen.executable, product: chosen.view.product, candidate: chosen }
     : undefined
 
@@ -228,6 +260,7 @@ export function resolveBrowserSelection(
       ...discovery.environment,
       browser: { product: chosen.view.product, version: chosen.view.version },
       browsers: candidates.map(item => item.view),
+      ...(missingLibraries ? { missingLibraries } : { missingLibraries: undefined }),
       issues,
     },
     ...(target ? { target } : {}),
@@ -259,6 +292,31 @@ async function inspectMacExecutable(
     return { executable, matched: entry, version }
   }
   return { executable }
+}
+
+/** 校验由 Keiko 自行下载并经 SHA-256 核验落盘的 macOS Chrome for Testing 安装包元数据。 */
+async function inspectMacManagedExecutable(
+  candidate: string,
+): Promise<{ readonly executable: string; readonly version: string } | undefined> {
+  if (!path.isAbsolute(candidate)) return undefined
+  let executable: string
+  try {
+    executable = await realpath(candidate)
+    if (!(await stat(executable)).isFile()) return undefined
+    await access(executable, constants.X_OK)
+  } catch {
+    return undefined
+  }
+  const contents = path.dirname(path.dirname(executable))
+  if (path.basename(contents) !== 'Contents' || path.basename(path.dirname(executable)) !== 'MacOS') return undefined
+  const plistPath = path.join(contents, 'Info.plist')
+  const [bundleId, version] = await Promise.all([
+    systemOutput('/usr/bin/plutil', ['-extract', 'CFBundleIdentifier', 'raw', '-o', '-', plistPath]),
+    systemOutput('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', plistPath]),
+  ])
+  if (bundleId?.toLowerCase() !== MAC_MANAGED_BUNDLE_ID) return undefined
+  if (!version || !/^\d+\.\d+\.\d+\.\d+$/.test(version) || Number(version.split('.')[0]) < MIN_CHROMIUM_MAJOR) return undefined
+  return { executable, version }
 }
 
 async function hasMacDesktop(): Promise<boolean> {
@@ -324,6 +382,28 @@ export async function detectLinuxVideoEncoder(): Promise<string | undefined> {
   return undefined
 }
 
+/** 通过只读 ldd 检测 Linux 浏览器可执行文件缺失的共享库；未安装 ldd 时静默返回空数组。 */
+export async function detectLinuxMissingLibraries(executable: string): Promise<string[]> {
+  let lddPath: string | undefined
+  for (const candidate of LINUX_LDD_CANDIDATES) {
+    try {
+      const resolved = await realpath(candidate)
+      const info = await stat(resolved)
+      if (!info.isFile() || (info.mode & 0o002) !== 0) continue
+      await access(resolved, constants.X_OK)
+      lddPath = resolved
+      break
+    } catch { /* 继续尝试下一个标准路径。 */ }
+  }
+  if (!lddPath) return []
+  const output = await systemOutput(lddPath, [executable], 256 * 1024, {
+    HOME: homedir(),
+    LANG: 'C',
+    PATH: '/usr/local/bin:/usr/bin:/bin',
+  })
+  return output ? parseLddMissingLibraries(output) : []
+}
+
 async function hasSetuidChromeSandbox(executable: string): Promise<boolean> {
   try {
     const info = await stat(path.join(path.dirname(executable), 'chrome-sandbox'))
@@ -386,6 +466,7 @@ async function inspectLinuxExecutable(
 async function discoverLinuxBrowser(
   host: Pick<BrowserEnvironmentDiagnostics, 'platform' | 'arch' | 'osVersion'>,
   executablePath?: string,
+  installPath?: string,
 ): Promise<BrowserDiscovery> {
   const [osReleaseRaw, display, defaultDesktopId, ffmpegExecutable] = await Promise.all([
     readFile('/etc/os-release', 'utf8').catch(() => ''),
@@ -439,17 +520,44 @@ async function discoverLinuxBrowser(
         incompatible ||= inspected !== undefined
       }
     }
+    const installed = installPath ? readInstalledManagedBrowser(installPath) : null
+    if (installed?.record.platform === 'linux64') {
+      const inspected = await inspectLinuxExecutable(installed.executable, LINUX_BROWSERS)
+      if (inspected?.matched && inspected.version) {
+        discovered.push({
+          executable: inspected.executable,
+          view: {
+            id: MANAGED_BROWSER_CANDIDATE_ID,
+            product: 'chrome',
+            name: MANAGED_BROWSER_DISPLAY_NAME,
+            version: inspected.version,
+            isSystemDefault: false,
+            managed: true,
+          },
+        })
+      } else {
+        incompatible ||= inspected !== undefined
+      }
+    }
   }
 
-  const sandboxReady = await isLinuxSandboxReady(discovered.map(item => item.executable))
+  const enriched = await Promise.all(discovered.map(async (item): Promise<DiscoveredBrowserCandidate> => {
+    const missingLibraries = await detectLinuxMissingLibraries(item.executable)
+    return missingLibraries.length ? { ...item, missingLibraries } : item
+  }))
+
+  const sandboxReady = await isLinuxSandboxReady(enriched.map(item => item.executable))
   if (!sandboxReady) baseIssues.push('sandbox-unavailable')
   const interactive = displayReady && sandboxReady
-  const finalized = sortBrowserCandidates(discovered)
+  const finalized = sortBrowserCandidates(enriched)
 
   if (!finalized.length) {
     baseIssues.push(incompatible ? 'browser-incompatible' : executablePath === undefined ? 'browser-not-found' : 'executable-invalid')
   }
   const primary = finalized[0]
+  const primaryMissing = primary?.missingLibraries?.length ? primary.missingLibraries : undefined
+  const envIssues: BrowserEnvironmentIssue[] = [...baseIssues]
+  if (primaryMissing) envIssues.push('missing-shared-libraries')
   return {
     environment: {
       ...host,
@@ -457,7 +565,8 @@ async function discoverLinuxBrowser(
       browser: primary ? { product: primary.view.product, version: primary.view.version } : null,
       browsers: finalized.map(item => item.view),
       videoCodecs: videoEnabled ? ['h264', 'jpeg'] : ['jpeg'],
-      issues: [...baseIssues],
+      ...(primaryMissing ? { missingLibraries: primaryMissing } : {}),
+      issues: envIssues,
     },
     candidates: finalized,
     baseIssues,
@@ -466,12 +575,12 @@ async function discoverLinuxBrowser(
   }
 }
 
-/** 探测已支持的 macOS arm64 与 Linux x64 宿主机浏览器、系统默认项与有头显示环境。 */
-export async function discoverManagedBrowser(executablePath?: string): Promise<BrowserDiscovery> {
+/** 探测已支持的 macOS arm64 与 Linux x64 宿主机浏览器、内置托管浏览器、系统默认项与有头显示环境。 */
+export async function discoverManagedBrowser(executablePath?: string, installPath?: string): Promise<BrowserDiscovery> {
   const platform = process.platform === 'darwin' || process.platform === 'linux' || process.platform === 'win32' ? process.platform : 'other'
   const host: Pick<BrowserEnvironmentDiagnostics, 'platform' | 'arch' | 'osVersion'> = { platform, arch: process.arch, osVersion: release() }
   if (platform === 'linux' && process.arch === 'x64') {
-    return discoverLinuxBrowser(host, executablePath)
+    return discoverLinuxBrowser(host, executablePath, installPath)
   }
   if (platform !== 'darwin' || process.arch !== 'arm64') {
     const baseIssues: BrowserEnvironmentIssue[] = [platform === 'other' ? 'unsupported-platform' : 'platform-unverified']
@@ -533,6 +642,23 @@ export async function discoverManagedBrowser(executablePath?: string): Promise<B
           break
         }
         incompatible ||= inspected !== undefined
+      }
+    }
+    const installed = installPath ? readInstalledManagedBrowser(installPath) : null
+    if (installed?.record.platform === 'mac-arm64') {
+      const inspected = await inspectMacManagedExecutable(installed.executable)
+      if (inspected) {
+        discovered.push({
+          executable: inspected.executable,
+          view: {
+            id: MANAGED_BROWSER_CANDIDATE_ID,
+            product: 'chrome',
+            name: MANAGED_BROWSER_DISPLAY_NAME,
+            version: inspected.version,
+            isSystemDefault: false,
+            managed: true,
+          },
+        })
       }
     }
   }

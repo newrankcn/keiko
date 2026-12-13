@@ -11,6 +11,7 @@ import { Textarea } from '../../ui/textarea.js'
 import { BrowserAddressBar } from './BrowserAddressBar.js'
 import type { BrowserAddressBarHandle } from './BrowserAddressBar.js'
 import { BrowserEnvironmentDetails, browserProcessLabels } from './BrowserDiagnostics.js'
+import { BrowserInstallCard } from './BrowserInstallCard.js'
 import { BrowserSelector } from './BrowserSelector.js'
 import { BrowserTabStrip } from './BrowserTabStrip.js'
 import { BROWSER_ZOOM_LEVELS, resolveBrowserShortcut, stepBrowserZoom } from './browser-address.js'
@@ -37,6 +38,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   fallbackToJpegRef.current = browser.fallbackToJpeg
   const { state, writer, connected, busy, error, cursor } = browser
   const running = state?.status === 'running'
+  const installing = Boolean(state?.install && ['downloading', 'verifying', 'extracting'].includes(state.install.status))
   const page = state?.page
   const tab = page?.tabs.find(item => item.id === page.activeTabId)
   const dialog = page?.dialog
@@ -509,22 +511,34 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
               onSelect={input => void browser.select(input)}
             />
           )}
-          {state?.status === 'stopped' && !state.environment?.browsers.length && <div className="space-y-1 text-xs text-muted-foreground">
+          {state && state.install?.supported && (
+            installing || state.install.status === 'failed' || !state.environment?.browsers.length
+          ) && (
+            <BrowserInstallCard
+              state={state}
+              canOperate={canOperate}
+              busy={busy}
+              compact
+              onInstall={input => void browser.install(input)}
+              onCancelInstall={() => void browser.cancelInstall()}
+            />
+          )}
+          {state?.status === 'stopped' && !state.environment?.browsers.length && !installing && <div className="space-y-1 text-xs text-muted-foreground">
             <p>浏览器运行在 Gateway 主机，授权用户共享网页和登录状态。</p>
             {!canOperate && <p>请等待有操作权限的用户启动浏览器。</p>}
           </div>}
-          {state && (state.status === 'unavailable' || state.status === 'error') && <div className="text-xs text-muted-foreground">
+          {state && (state.status === 'unavailable' || state.status === 'error') && <div className="w-full max-w-md text-xs text-muted-foreground">
             <BrowserEnvironmentDetails state={state} />
           </div>}
           <div className="flex flex-wrap justify-center gap-2">
             {reconnect}
-            {state && ['stopped', 'unavailable', 'error'].includes(state.status) && <Button type="button" variant="outline" size="sm"
+            {state && ['stopped', 'unavailable', 'error'].includes(state.status) && !installing && <Button type="button" variant="outline" size="sm"
               disabled={busy || state.status === 'unavailable' && !state.environment} onClick={() => void browser.detect()}>重新检测</Button>}
-            {canOperate && (state?.status === 'stopped' || state?.status === 'error') && <Button type="button" size="sm" disabled={busy}
+            {canOperate && (state?.status === 'stopped' || state?.status === 'error') && !installing && <Button type="button" size="sm" disabled={busy}
               onClick={() => void browser.startAndTakeOver()}>
               {state.status === 'error' ? '重试启动' : '启动并接管'}
             </Button>}
-            {canOperate && state?.status === 'error' && <Button type="button" variant="outline" size="sm" disabled={busy}
+            {canOperate && state?.status === 'error' && !installing && <Button type="button" variant="outline" size="sm" disabled={busy}
               onClick={() => void browser.stop()}>重试回收</Button>}
           </div>
         </div>

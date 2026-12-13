@@ -245,4 +245,115 @@ describe('ManagedBrowser lifecycle', () => {
     await expect(stopped).resolves.toMatchObject({ status: 'stopped' })
     expect(closeAsync).toHaveBeenCalledTimes(1)
   })
+
+  it('supports managed Chrome installation with SSE progress, cancellation, mirror source selection and uninstall', async () => {
+    const artifact = {
+      version: '159.0.8154.59',
+      platform: 'linux64' as const,
+      archiveName: 'chrome-linux64.zip',
+      relativeExecutable: 'chrome-linux64/chrome',
+      size: 1000,
+      sha256: 'a'.repeat(64),
+    }
+    const managedCandidate = {
+      id: 'managed-chrome', product: 'chrome' as const, name: '内置 Chrome（托管）',
+      version: artifact.version, isSystemDefault: false, managed: true,
+    }
+    let installedOnDisk = false
+    const requestedUrls: string[] = []
+    let installGate = Promise.withResolvers<void>()
+
+    const base = fixture()
+    const managed = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), {}, {
+      discover: async () => ({
+        environment: {
+          platform: 'linux', arch: 'x64', osVersion: '6.8.0',
+          distribution: { id: 'ubuntu', versionId: '24.04' },
+          browser: installedOnDisk ? { product: 'chrome', version: artifact.version } : null,
+          browsers: installedOnDisk ? [managedCandidate] : [],
+          issues: installedOnDisk ? [] : ['browser-not-found'],
+        },
+        candidates: installedOnDisk
+          ? [{ view: managedCandidate, executable: '/data/browser/installed/chrome/159.0.8154.59/chrome-linux64/chrome' }]
+          : [],
+        baseIssues: installedOnDisk ? [] : ['browser-not-found'],
+        interactive: true,
+      }),
+      launch: base.launch,
+      resolveCatalogTarget: () => artifact,
+      readInstalled: () => installedOnDisk
+        ? {
+            record: {
+              version: 1, product: 'chrome', browserVersion: artifact.version,
+              platform: 'linux64', relativeExecutable: artifact.relativeExecutable,
+              sha256: artifact.sha256, installedAt: '2026-12-13T00:00:00.000Z',
+            },
+            executable: '/data/browser/installed/chrome/159.0.8154.59/chrome-linux64/chrome',
+          }
+        : null,
+      install: async (options) => {
+        requestedUrls.push(options.url)
+        options.onProgress?.({ status: 'downloading', downloadedBytes: 500, totalBytes: 1000, progress: 50 })
+        options.signal?.addEventListener('abort', () => installGate.resolve(), { once: true })
+        await installGate.promise
+        if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+        options.onProgress?.({ status: 'verifying', downloadedBytes: 1000, totalBytes: 1000, progress: 100 })
+        options.onProgress?.({ status: 'extracting', downloadedBytes: null, totalBytes: null, progress: null })
+        installedOnDisk = true
+        return {
+          version: 1, product: 'chrome', browserVersion: artifact.version,
+          platform: 'linux64', relativeExecutable: artifact.relativeExecutable,
+          sha256: artifact.sha256, installedAt: '2026-12-13T00:00:00.000Z',
+        }
+      },
+      uninstall: () => { installedOnDisk = false },
+    })
+    fixtures.add({ browser: managed, dispose: () => undefined })
+
+    const snapshots: Array<{ status: string; installStatus?: string; progress?: number | null }> = []
+    managed.subscribe(next => {
+      snapshots.push({ status: next.status, installStatus: next.install?.status, progress: next.install?.progress })
+    }, () => undefined)
+
+    // 初始无浏览器不可用，默认国内镜像源。
+    const initial = await managed.detect()
+    expect(initial.status).toBe('unavailable')
+    expect(initial.install).toMatchObject({
+      status: 'idle', source: 'china', supported: true, targetVersion: artifact.version, installedVersion: null,
+    })
+
+    // 启动安装后立即返回 downloading，并互斥 start/select/uninstall/二次 install。
+    const started = await managed.install({ source: 'china' })
+    expect(started.install).toMatchObject({ status: 'downloading', source: 'china' })
+    expect(requestedUrls[0]).toContain('cdn.npmmirror.com/binaries/chrome-for-testing/159.0.8154.59/linux64/chrome-linux64.zip')
+    await expect(managed.start()).rejects.toMatchObject({ code: 'BROWSER_BUSY' })
+    await expect(managed.install()).rejects.toMatchObject({ code: 'BROWSER_BUSY' })
+    await expect(managed.uninstall()).rejects.toMatchObject({ code: 'BROWSER_BUSY' })
+
+    // 取消安装立即回退到 idle 且未落盘。
+    const cancelled = await managed.cancelInstall()
+    expect(cancelled.install?.status).toBe('idle')
+    expect(cancelled.install?.installedVersion).toBeNull()
+
+    // 重新发起官方源（global）安装并完成，自动选中 managed-chrome 并转为可启动 stopped。
+    installedOnDisk = false
+    installGate = Promise.withResolvers<void>()
+    await managed.install({ source: 'global' })
+    expect(requestedUrls[1]).toContain('storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux64/chrome-linux64.zip')
+    installGate.resolve()
+    await vi.waitFor(() => {
+      expect(managed.state.install?.status).toBe('idle')
+      expect(managed.state.install?.installedVersion).toBe(artifact.version)
+      expect(managed.state.status).toBe('stopped')
+    })
+    expect(managed.state.selection).toEqual({ browserId: 'managed-chrome' })
+    expect(snapshots.some(item => item.installStatus === 'downloading' && item.progress === 50)).toBe(true)
+    expect(snapshots.some(item => item.installStatus === 'extracting')).toBe(true)
+
+    // 卸载内置浏览器后自动重新探测并回到 unavailable。
+    const uninstalled = await managed.uninstall()
+    expect(uninstalled.status).toBe('unavailable')
+    expect(uninstalled.install?.installedVersion).toBeNull()
+    expect(uninstalled.selection).toEqual({ browserId: null })
+  })
 })
