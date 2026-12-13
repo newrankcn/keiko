@@ -456,12 +456,18 @@ export class ManagedBrowser {
         owner.failed = true
         if (this.status === 'running') void this.stopInstance(true).catch(() => undefined)
       }
+      const sessionOptions = process.videoSource || this.logger
+        ? {
+            ...(process.videoSource ? { videoSource: process.videoSource } : {}),
+            ...(this.logger ? { logger: this.logger } : {}),
+          }
+        : undefined
       const session = new BrowserPageSession(
         process.cdp,
         () => this.publish(),
         failed,
         this.epochs,
-        process.videoSource ? { videoSource: process.videoSource } : undefined,
+        sessionOptions,
       )
       const owner: BrowserSessionOwner = { process, session, failed: false }
       this.current = owner

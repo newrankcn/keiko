@@ -359,6 +359,16 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
               <Plus className="size-4" />
             </IconButton>
             <div className="flex shrink-0 items-center gap-1 border-l border-border/60 pl-1.5">
+              {connected && browser.activeCodec && (
+                <span
+                  title={browser.activeCodec === 'h264'
+                    ? 'H.264 低延迟视频流已启用'
+                    : '当前使用 JPEG 兼容画面流（Linux 主机安装 ffmpeg 后可启用 H.264 加速）'}
+                  className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
+                >
+                  {browser.activeCodec === 'h264' ? 'H.264' : 'JPEG'}
+                </span>
+              )}
               <span
                 role="status"
                 title={controlLabel}

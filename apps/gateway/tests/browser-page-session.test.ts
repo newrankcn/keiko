@@ -400,7 +400,7 @@ describe('BrowserPageSession', () => {
     let failVideo!: () => void
     const setActive = vi.fn()
     const closeCapture = vi.fn()
-    const { session, pipe, commands, fail } = browser({
+    const { session, pipe, emit, commands, fail } = browser({
       videoSource: { display: ':99', xauthPath: '/tmp/x.auth', width: 1280, height: 800, ffmpegExecutable: '/usr/bin/ffmpeg' },
       createVideoCapture: (_source, onFrame, onFailure) => {
         emitVideo = onFrame
@@ -422,6 +422,16 @@ describe('BrowserPageSession', () => {
 
       emitVideo({ keyFrame: true, data: Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x65, 0x88) })
       expect(decodeBrowserStreamFrame(videoPackets[0]!)).toMatchObject({ codec: 'h264', keyFrame: true, width: 1280, height: 800 })
+
+      // 导航推进 pageEpoch 后，已同步的 H.264 流直接携带新 epoch 续发 P 帧，不冻结等待下一关键帧。
+      const beforeNav = session.page.epoch
+      emit('Page.frameNavigated', { frame: { url: 'https://example.com/next' } }, 'session-first')
+      expect(session.page.epoch).toBe(beforeNav + 1)
+      expect(session.page.viewport).toEqual({ width: 1280, height: 800 })
+      emitVideo({ keyFrame: false, data: Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x41, 0x9a) })
+      expect(decodeBrowserStreamFrame(videoPackets[1]!)).toMatchObject({
+        codec: 'h264', keyFrame: false, pageEpoch: beforeNav + 1, width: 1280, height: 800,
+      })
 
       // 加入 JPEG 观众后才按需开启 CDP Screencast，离开后自动关闭。
       const unsubJpeg = session.frames.subscribe({ bufferedAmount: 0, send: () => undefined, close: () => undefined }, 'jpeg')

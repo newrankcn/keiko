@@ -3,6 +3,8 @@ import type { BrowserFrame } from '@keiko/gateway-client'
 import type { BrowserFrameHeader, BrowserStreamCodec } from '@keiko/protocol/gateway'
 
 const DEFAULT_AVC_CODEC = 'avc1.42e028'
+const MAX_DECODER_QUEUE_SIZE = 12
+const MAX_EARLY_VIDEO_FRAMES = 60
 
 /** 将视图坐标映射到已绘制画面的 CSS viewport，拖到边界外时保留合法的末端坐标。 */
 export function browserPagePoint(
@@ -84,15 +86,20 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
   const state = useRef({
     generation: 0,
     pageEpoch: undefined as number | undefined,
+    paintedEpoch: undefined as number | undefined,
     tabId: undefined as string | null | undefined,
     pendingJpeg: undefined as Extract<BrowserFrame, { codec: 'jpeg' }> | undefined,
     drawingJpeg: false,
-    sequence: 0,
+    jpegSequence: 0,
+    videoSequence: 0,
     decoder: undefined as VideoDecoder | undefined,
     decoderCodec: undefined as string | undefined,
+    decoderHardware: 'prefer-hardware' as HardwareAcceleration,
+    videoDecodedAny: false,
     videoWaitingKey: true,
     videoTimestamp: 0,
     videoMeta: new Map<number, DecodedVideoMeta>(),
+    earlyVideoFrames: [] as Array<Extract<BrowserFrame, { codec: 'h264' }>>,
   })
 
   const getContext = useCallback((node: HTMLCanvasElement): CanvasRenderingContext2D | null => {
@@ -107,7 +114,9 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
     const decoder = render.decoder
     render.decoder = undefined
     render.decoderCodec = undefined
+    render.videoDecodedAny = false
     render.videoWaitingKey = true
+    render.videoSequence = 0
     render.videoMeta.clear()
     if (decoder && decoder.state !== 'closed') {
       try { decoder.close() } catch { /* 解码器收尾失败忽略。 */ }
@@ -119,7 +128,7 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
     const frame = render.pendingJpeg
     if (!frame || render.drawingJpeg || !canvas.current || frame.pageEpoch !== render.pageEpoch) return
     render.pendingJpeg = undefined
-    if (frame.sequence <= render.sequence) return
+    if (frame.sequence <= render.jpegSequence) return
     const generation = render.generation
     render.drawingJpeg = true
     try {
@@ -137,9 +146,9 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
           node.height = image.height
         }
         context.drawImage(image, 0, 0)
-        const first = render.sequence === 0
-        render.sequence = frame.sequence
-        if (first) {
+        render.jpegSequence = frame.sequence
+        if (render.paintedEpoch !== frame.pageEpoch) {
+          render.paintedEpoch = frame.pageEpoch
           const { pageEpoch, width, height, sequence } = frame
           setPainted({ pageEpoch, width, height, sequence })
         }
@@ -153,7 +162,16 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
 
   const decodeVideoFrame = useCallback((frame: Extract<BrowserFrame, { codec: 'h264' }>) => {
     const render = state.current
-    if (frame.pageEpoch !== render.pageEpoch || frame.sequence <= render.sequence) return
+    if (render.pageEpoch === undefined) {
+      // WebSocket 首帧可能在 React layout effect 调用 setPage 前到达，暂存当前 GOP 供挂载后立即解码。
+      if (frame.keyFrame) {
+        render.earlyVideoFrames = [frame]
+      } else if (render.earlyVideoFrames.length > 0 && render.earlyVideoFrames.length < MAX_EARLY_VIDEO_FRAMES) {
+        render.earlyVideoFrames.push(frame)
+      }
+      return
+    }
+    if (frame.pageEpoch < render.pageEpoch || frame.sequence <= render.videoSequence) return
     if (render.videoWaitingKey && !frame.keyFrame) return
     if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') {
       fallbackRef.current?.()
@@ -163,14 +181,17 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
       if (frame.keyFrame) {
         const codecString = extractAvcCodecString(frame.data)
         if (!render.decoder || render.decoder.state === 'closed' || render.decoderCodec !== codecString) {
+          const previousSequence = render.videoSequence
           closeDecoder()
+          render.videoSequence = previousSequence
           const decoder = new VideoDecoder({
             output: (videoFrame) => {
               try {
                 const meta = render.videoMeta.get(videoFrame.timestamp)
                 render.videoMeta.delete(videoFrame.timestamp)
                 const node = canvas.current
-                if (!node || !meta || meta.generation !== render.generation || meta.pageEpoch !== render.pageEpoch) return
+                if (!node || !meta || meta.generation !== render.generation ||
+                    (render.pageEpoch !== undefined && meta.pageEpoch < render.pageEpoch)) return
                 const context = getContext(node)
                 if (!context) return
                 const targetWidth = videoFrame.displayWidth || meta.width
@@ -180,9 +201,9 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
                   node.height = targetHeight
                 }
                 context.drawImage(videoFrame, 0, 0, targetWidth, targetHeight)
-                const first = render.sequence === 0
-                render.sequence = Math.max(render.sequence, meta.sequence)
-                if (first) {
+                render.videoDecodedAny = true
+                if (render.paintedEpoch !== meta.pageEpoch) {
+                  render.paintedEpoch = meta.pageEpoch
                   setPainted({ pageEpoch: meta.pageEpoch, width: meta.width, height: meta.height, sequence: meta.sequence })
                 }
               } finally {
@@ -190,15 +211,30 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
               }
             },
             error: () => {
+              const canRetrySoftware = !render.videoDecodedAny && render.decoderHardware === 'prefer-hardware'
               closeDecoder()
-              fallbackRef.current?.()
+              if (canRetrySoftware) {
+                render.decoderHardware = 'no-preference'
+              } else {
+                fallbackRef.current?.()
+              }
             },
           })
-          decoder.configure({
-            codec: codecString,
-            optimizeForLatency: true,
-            hardwareAcceleration: 'prefer-hardware',
-          })
+          try {
+            decoder.configure({
+              codec: codecString,
+              optimizeForLatency: true,
+              hardwareAcceleration: render.decoderHardware,
+            })
+          } catch (configureError) {
+            if (render.decoderHardware !== 'prefer-hardware') throw configureError
+            render.decoderHardware = 'no-preference'
+            decoder.configure({
+              codec: codecString,
+              optimizeForLatency: true,
+              hardwareAcceleration: 'no-preference',
+            })
+          }
           render.decoder = decoder
           render.decoderCodec = codecString
         }
@@ -206,13 +242,14 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
       }
       const decoder = render.decoder
       if (!decoder || decoder.state !== 'configured') return
-      // 解码队列明显积压时丢弃非关键帧并等待下一次关键帧恢复，避免画面滞后累积。
-      if (decoder.decodeQueueSize > 3 && !frame.keyFrame) {
+      // 解码队列严重积压时丢弃非关键帧并等待下一次关键帧恢复，避免画面滞后累积。
+      if (decoder.decodeQueueSize > MAX_DECODER_QUEUE_SIZE && !frame.keyFrame) {
         render.videoWaitingKey = true
         return
       }
+      render.videoSequence = frame.sequence
       const timestamp = ++render.videoTimestamp
-      if (render.videoMeta.size > 32) {
+      if (render.videoMeta.size > 64) {
         const oldest = render.videoMeta.keys().next().value
         if (oldest !== undefined) render.videoMeta.delete(oldest)
       }
@@ -251,25 +288,44 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
     const render = state.current
     const tabChanged = tabId !== render.tabId
     if (render.pageEpoch === pageEpoch && !tabChanged) return
-    render.generation++
     render.pageEpoch = pageEpoch
     render.tabId = tabId
-    render.sequence = 0
-    render.videoWaitingKey = true
-    render.videoMeta.clear()
-    if (pageEpoch === undefined || render.pendingJpeg && render.pendingJpeg.pageEpoch < pageEpoch) render.pendingJpeg = undefined
-    if (pageEpoch === undefined) closeDecoder()
-    if (pageEpoch === undefined || tabChanged) {
+    render.jpegSequence = 0
+    if (pageEpoch === undefined) {
+      render.generation++
+      render.paintedEpoch = undefined
+      render.pendingJpeg = undefined
+      render.earlyVideoFrames = []
+      closeDecoder()
       const node = canvas.current
       if (node) getContext(node)?.clearRect(0, 0, node.width, node.height)
       setPainted(undefined)
+      return
+    }
+    if (render.pendingJpeg && render.pendingJpeg.pageEpoch < pageEpoch) render.pendingJpeg = undefined
+    const continuousVideo = render.decoder?.state === 'configured'
+    if (!continuousVideo) {
+      render.generation++
+      render.paintedEpoch = undefined
+      render.videoWaitingKey = true
+      if (tabChanged) {
+        const node = canvas.current
+        if (node) getContext(node)?.clearRect(0, 0, node.width, node.height)
+        setPainted(undefined)
+      }
+    }
+    if (render.earlyVideoFrames.length > 0) {
+      const queued = render.earlyVideoFrames
+      render.earlyVideoFrames = []
+      for (const item of queued) decodeVideoFrame(item)
     }
     void paintJpeg()
-  }, [closeDecoder, getContext, paintJpeg])
+  }, [closeDecoder, decodeVideoFrame, getContext, paintJpeg])
 
   useLayoutEffect(() => () => {
     state.current.generation++
     state.current.pendingJpeg = undefined
+    state.current.earlyVideoFrames = []
     closeDecoder()
   }, [closeDecoder])
 

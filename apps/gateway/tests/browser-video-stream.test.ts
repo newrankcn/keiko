@@ -46,19 +46,29 @@ describe('H264AnnexBParser & ffmpeg args', () => {
     expect(units).toHaveLength(0)
   })
 
-  it('builds ffmpeg args with CPU thread guardrail, baseline level 4.0 and zero-latency flags', () => {
-    const args = buildLinuxXvfbFfmpegArgs({
+  it('builds ffmpeg args with CPU-adaptive threads/fps, flush_packets and balanced VBV rate control', () => {
+    const source = {
       display: ':99',
       xauthPath: '/tmp/xvfb.auth',
       width: 1280,
       height: 800,
       ffmpegExecutable: '/usr/bin/ffmpeg',
-    })
-    expect(args).toContain('-threads')
-    expect(args[args.indexOf('-threads') + 1]).toBe('2')
-    expect(args[args.indexOf('-level') + 1]).toBe('4.0')
-    expect(args[args.indexOf('-maxrate') + 1]).toBe('2500k')
-    expect(args[args.indexOf('-x264-params') + 1]).toBe('aud=1:repeat-headers=1')
-    expect(args[args.indexOf('-i') + 1]).toBe(':99+0,0')
+    }
+    const lowCoreArgs = buildLinuxXvfbFfmpegArgs(source, { cpuCount: 2 })
+    expect(lowCoreArgs[lowCoreArgs.indexOf('-threads') + 1]).toBe('1')
+    expect(lowCoreArgs[lowCoreArgs.indexOf('-framerate') + 1]).toBe('25')
+    expect(lowCoreArgs[lowCoreArgs.indexOf('-g') + 1]).toBe('50')
+    expect(lowCoreArgs[lowCoreArgs.indexOf('-level') + 1]).toBe('4.0')
+    expect(lowCoreArgs[lowCoreArgs.indexOf('-maxrate') + 1]).toBe('1800k')
+    expect(lowCoreArgs[lowCoreArgs.indexOf('-bufsize') + 1]).toBe('1800k')
+    expect(lowCoreArgs[lowCoreArgs.indexOf('-flush_packets') + 1]).toBe('1')
+    expect(lowCoreArgs[lowCoreArgs.indexOf('-x264-params') + 1]).toBe('aud=1:repeat-headers=1')
+    expect(lowCoreArgs[lowCoreArgs.indexOf('-i') + 1]).toBe(':99+0,0')
+    expect(lowCoreArgs.indexOf('-fflags')).toBeLessThan(lowCoreArgs.indexOf('-i'))
+
+    const multiCoreArgs = buildLinuxXvfbFfmpegArgs(source, { cpuCount: 4 })
+    expect(multiCoreArgs[multiCoreArgs.indexOf('-threads') + 1]).toBe('2')
+    expect(multiCoreArgs[multiCoreArgs.indexOf('-framerate') + 1]).toBe('30')
+    expect(multiCoreArgs[multiCoreArgs.indexOf('-g') + 1]).toBe('60')
   })
 })

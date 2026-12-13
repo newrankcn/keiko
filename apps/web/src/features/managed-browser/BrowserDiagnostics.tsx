@@ -73,8 +73,20 @@ export function buildLinuxDependencyCommand(environment: BrowserEnvironmentDiagn
       'libxrandr2', 'libgbm1', alsaPkg, 'libpango-1.0-0', 'libcairo2',
     )
   }
-  packages.push('fonts-noto-cjk')
+  packages.push('fonts-noto-cjk', 'ffmpeg')
   return `sudo apt-get update && sudo apt-get install -y ${packages.join(' ')}`
+}
+
+/** Linux 宿主机缺少可用 ffmpeg（H.264 加速）时生成可选加速安装命令，提升公网远程操作流畅度。 */
+export function buildLinuxVideoAccelerationCommand(environment: BrowserEnvironmentDiagnostics): string | null {
+  if (environment.platform !== 'linux') return null
+  if (environment.videoCodecs?.includes('h264')) return null
+  if (environment.issues.includes('virtual-display-missing')) return null
+  const distroId = environment.distribution?.id?.toLowerCase() ?? ''
+  if (RPM_DISTROS.has(distroId)) {
+    return 'sudo dnf install -y ffmpeg'
+  }
+  return 'sudo apt-get update && sudo apt-get install -y ffmpeg'
 }
 
 /** 展示 Gateway 报告的宿主诊断，区分配置停用、内置安装引导与系统前置依赖提醒。 */
@@ -89,10 +101,11 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
   const hasH264 = Boolean(videoCodecs?.includes('h264'))
   const supportsManagedInstall = Boolean(state.install?.supported)
   const linuxCommand = buildLinuxDependencyCommand(environment)
+  const videoAccelCommand = !linuxCommand ? buildLinuxVideoAccelerationCommand(environment) : null
 
-  const copyCommand = () => {
-    if (!linuxCommand || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return
-    void navigator.clipboard.writeText(linuxCommand).then(() => {
+  const copyCommand = (command: string | null) => {
+    if (!command || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return
+    void navigator.clipboard.writeText(command).then(() => {
       setCopied(true)
       setTimeout(() => setCopied(false), 1800)
     }).catch(() => undefined)
@@ -114,7 +127,7 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
       <div className="space-y-1.5 rounded-lg border border-border bg-muted/40 p-2.5">
         <div className="flex items-center justify-between gap-2">
           <span className="font-medium text-foreground">请在 Gateway 主机安装以下必需系统依赖后点击「重新检测」：</span>
-          <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-[11px]" onClick={copyCommand}>
+          <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-[11px]" onClick={() => copyCommand(linuxCommand)}>
             {copied
               ? <><Check className="mr-1 size-3" aria-hidden="true" />已复制</>
               : <><Copy className="mr-1 size-3" aria-hidden="true" />复制命令</>}
@@ -122,6 +135,21 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
         </div>
         <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded bg-background/80 p-2 font-mono text-[11px] text-foreground">
           {linuxCommand}
+        </pre>
+      </div>
+    )}
+    {videoAccelCommand && (
+      <div className="space-y-1.5 rounded-lg border border-border bg-muted/40 p-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-medium text-foreground">建议安装 ffmpeg 开启 H.264 视频加速（当前为 JPEG 兼容模式，公网操作会明显偏慢）：</span>
+          <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-[11px]" onClick={() => copyCommand(videoAccelCommand)}>
+            {copied
+              ? <><Check className="mr-1 size-3" aria-hidden="true" />已复制</>
+              : <><Copy className="mr-1 size-3" aria-hidden="true" />复制命令</>}
+          </Button>
+        </div>
+        <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded bg-background/80 p-2 font-mono text-[11px] text-foreground">
+          {videoAccelCommand}
         </pre>
       </div>
     )}

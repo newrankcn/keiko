@@ -1,7 +1,8 @@
 import type { BrowserControlAction, BrowserEnvironmentDiagnostics } from '@keiko/protocol/gateway'
 
 const WHEEL_FLUSH_INTERVAL_MS = 16
-const POINTER_MOVE_INTERVAL_MS = 16
+const POINTER_HOVER_INTERVAL_MS = 33
+const POINTER_DRAG_INTERVAL_MS = 16
 const WHEEL_LINE_PIXELS = 40
 const WHEEL_DELTA_LIMIT = 10_000
 const IME_ENTER_GUARD_MS = 80
@@ -147,7 +148,7 @@ export function createWheelCoalescer(
 
 /**
  * 前端指针移动节拍器：
- * - 首动即时发，后续按 16ms 窗口覆盖保留最新坐标（防止 120Hz 屏幕高频轰炸）；
+ * - 首动即时发，后续按分级窗口覆盖保留最新坐标（悬停 33ms / 拖拽 16ms），兼顾滑块精度与公网带宽；
  * - 按下/松开或切页时调用 cancel() 立刻清空待发移动。
  */
 export function createPointerMoveThrottler(
@@ -160,6 +161,9 @@ export function createPointerMoveThrottler(
   let pending: ThrottledPointerMove | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let lastSentAt = -Infinity
+
+  const intervalFor = (input: ThrottledPointerMove) =>
+    input.action.buttons !== 0 ? POINTER_DRAG_INTERVAL_MS : POINTER_HOVER_INTERVAL_MS
 
   const clearTimer = () => {
     if (timer !== undefined) {
@@ -180,14 +184,15 @@ export function createPointerMoveThrottler(
   return {
     push(input: ThrottledPointerMove) {
       const currentTime = now()
-      if (!pending && currentTime - lastSentAt >= POINTER_MOVE_INTERVAL_MS) {
+      const interval = intervalFor(input)
+      if (!pending && currentTime - lastSentAt >= interval) {
         lastSentAt = currentTime
         onFlush(input)
         return
       }
       pending = input
       if (timer === undefined) {
-        const wait = Math.max(1, Math.ceil(lastSentAt + POINTER_MOVE_INTERVAL_MS - currentTime))
+        const wait = Math.max(1, Math.ceil(lastSentAt + interval - currentTime))
         timer = schedule(flush, wait)
       }
     },

@@ -15,7 +15,7 @@ import {
 import {
   browserPagePoint, detectPreferredBrowserCodec, extractAvcCodecString,
 } from '../src/features/managed-browser/useBrowserCanvas.js'
-import { buildLinuxDependencyCommand } from '../src/features/managed-browser/BrowserDiagnostics.js'
+import { buildLinuxDependencyCommand, buildLinuxVideoAccelerationCommand } from '../src/features/managed-browser/BrowserDiagnostics.js'
 import {
   closeRightSidebarTab,
   createInitialRightSidebarState,
@@ -231,29 +231,44 @@ describe('托管浏览器输入合并与编解码协商', () => {
     expect(sent[3]).toMatchObject({ deltaY: -8, modifiers: 2 })
   })
 
-  it('按 16ms 限频指针移动并支持按下/松开时取消待发移动', () => {
+  it('按拖拽 16ms / 悬停 33ms 分级限频指针移动并支持按下/松开时取消待发移动', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
     const sent: number[] = []
     const throttler = createPointerMoveThrottler(item => sent.push(item.action.x))
-    const move = (x: number) => ({
+    const drag = (x: number) => ({
       action: { kind: 'pointer' as const, phase: 'move' as const, x, y: 10, buttons: 1, modifiers: 0 },
       pageEpoch: 1,
     })
+    const hover = (x: number) => ({
+      action: { kind: 'pointer' as const, phase: 'move' as const, x, y: 10, buttons: 0, modifiers: 0 },
+      pageEpoch: 1,
+    })
 
-    throttler.push(move(10))
+    throttler.push(drag(10))
     vi.advanceTimersByTime(5)
-    throttler.push(move(20))
+    throttler.push(drag(20))
     vi.advanceTimersByTime(5)
-    throttler.push(move(30))
+    throttler.push(drag(30))
     expect(sent).toEqual([10])
     vi.advanceTimersByTime(6)
     expect(sent).toEqual([10, 30])
 
     vi.advanceTimersByTime(4)
-    throttler.push(move(40))
+    throttler.push(drag(40))
     throttler.cancel()
     vi.advanceTimersByTime(20)
     expect(sent).toEqual([10, 30])
+
+    // 悬停移动按 33ms 节流以减半公网悬停 IPC。
+    vi.advanceTimersByTime(40)
+    throttler.push(hover(50))
+    vi.advanceTimersByTime(16)
+    throttler.push(hover(60))
+    expect(sent).toEqual([10, 30, 50])
+    vi.advanceTimersByTime(16)
+    expect(sent).toEqual([10, 30, 50])
+    vi.advanceTimersByTime(1)
+    expect(sent).toEqual([10, 30, 50, 60])
   })
 
   it('为纯 Enter 补齐回车字符、自动映射 Mac 到 Linux 快捷键、识别复制并屏蔽 IME 尾随回车', () => {
@@ -313,7 +328,23 @@ describe('托管浏览器输入合并与编解码协商', () => {
       distribution: { id: 'ubuntu', versionId: '24.04' },
       browser: null, browsers: [],
       issues: ['virtual-display-missing'],
-    })).toBe('sudo apt-get update && sudo apt-get install -y xvfb fonts-noto-cjk')
+    })).toBe('sudo apt-get update && sudo apt-get install -y xvfb fonts-noto-cjk ffmpeg')
+
+    expect(buildLinuxVideoAccelerationCommand({
+      platform: 'linux', arch: 'x64', osVersion: '6.8',
+      distribution: { id: 'ubuntu', versionId: '26.04' },
+      browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [],
+      videoCodecs: ['jpeg'],
+      issues: [],
+    })).toBe('sudo apt-get update && sudo apt-get install -y ffmpeg')
+
+    expect(buildLinuxVideoAccelerationCommand({
+      platform: 'linux', arch: 'x64', osVersion: '6.8',
+      distribution: { id: 'ubuntu', versionId: '26.04' },
+      browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [],
+      videoCodecs: ['h264', 'jpeg'],
+      issues: [],
+    })).toBeNull()
 
     const ubuntuFull = buildLinuxDependencyCommand({
       platform: 'linux', arch: 'x64', osVersion: '6.8',

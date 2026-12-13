@@ -9,6 +9,7 @@ import type { BrowserCdpEvent, BrowserCdpTransport } from './cdp-pipe.js'
 import { copyBrowserSelectionText, readBrowserCursorStyle, sendBrowserPageInput } from './cdp-input.js'
 import { assertBrowserControlPage } from './control-input.js'
 import { BrowserFrames, type BrowserFrameSubscriberCounts } from './frames.js'
+import type { BrowserDiagnosticLogger } from './process.js'
 import {
   LinuxXvfbVideoCapture, type BrowserVideoCapture, type BrowserVideoSource, type ParsedH264AccessUnit,
 } from './video-stream.js'
@@ -16,12 +17,13 @@ import {
 const MAX_TABS = 64
 const MAX_FRAME_BASE64_LENGTH = Math.ceil(BROWSER_FRAME_MAX_JPEG_BYTES / 3) * 4
 const DISCOVERY = { discover: true, filter: [{ type: 'page' }, { exclude: true }] }
-// 适度下调默认 JPEG 质量以减小单帧体积并加速编解码，兼顾文字清晰度与代理传输。
-const CAPTURE = { format: 'jpeg', quality: 62, maxWidth: 1280, maxHeight: 800 }
-const CURSOR_PROBE_INTERVAL_MS = 90
+// 降低默认 JPEG 质量以减小低带宽兜底通道单帧体积，兼顾文字可读性与交互帧率。
+const CAPTURE = { format: 'jpeg', quality: 52, maxWidth: 1280, maxHeight: 800 }
+const CURSOR_PROBE_DEBOUNCE_MS = 150
+const CURSOR_PROBE_WHEEL_SUPPRESS_MS = 300
 const WHEEL_DELTA_LIMIT = 10_000
 
-/** 页面会话的可选运行时能力注入（Linux 私有 Xvfb 视频源与宿主平台）。 */
+/** 页面会话的可选运行时能力注入（Linux 私有 Xvfb 视频源、日志器与宿主平台）。 */
 export interface BrowserPageSessionOptions {
   readonly videoSource?: BrowserVideoSource
   readonly createVideoCapture?: (
@@ -30,6 +32,7 @@ export interface BrowserPageSessionOptions {
     onFailure: () => void,
   ) => BrowserVideoCapture
   readonly hostPlatform?: NodeJS.Platform
+  readonly logger?: BrowserDiagnosticLogger
 }
 
 interface AttachedPage {
@@ -97,10 +100,11 @@ export class BrowserPageSession {
   private epoch: number
   private sequence = 0
   private videoSequence = 0
+  private videoSynced = false
   private lastFrameTime = -Infinity
   private videoFailed = false
   private lastCursor: BrowserCursorStyle = 'default'
-  private lastCursorProbeAt = -Infinity
+  private suppressCursorUntil = -Infinity
   private pendingCursor?: CursorProbeTarget
   private cursorTimer?: ReturnType<typeof setTimeout>
   private cursorProbing = false
@@ -123,7 +127,8 @@ export class BrowserPageSession {
     this.videoSource = options?.videoSource
     this.frames = new BrowserFrames(counts => this.syncCaptureSources(counts))
     if (this.videoSource) {
-      const factory = options?.createVideoCapture ?? ((source, onFrame, onFail) => new LinuxXvfbVideoCapture(source, onFrame, onFail))
+      const factory = options?.createVideoCapture
+        ?? ((source, onFrame, onFail) => new LinuxXvfbVideoCapture(source, onFrame, onFail, options?.logger))
       this.videoCapture = factory(
         this.videoSource,
         unit => this.publishVideoFrame(unit),
@@ -217,6 +222,9 @@ export class BrowserPageSession {
       return
     }
     if (action.kind === 'wheel') {
+      // 滚轮滚动期间抑制光标探测，避免 Runtime.evaluate(getComputedStyle) 阻塞渲染主线程。
+      this.suppressCursorUntil = performance.now() + CURSOR_PROBE_WHEEL_SUPPRESS_MS
+      this.clearCursorProbe()
       type WheelInput = { readonly pageEpoch: number; readonly action: Extract<BrowserControlAction, { kind: 'wheel' }> }
       const wheelInput: WheelInput = { pageEpoch: input.pageEpoch, action }
       await this.access.dispatchCoalesced<WheelInput>(streamId, {
@@ -338,14 +346,12 @@ export class BrowserPageSession {
   }
 
   private scheduleCursorProbe(streamId: string, page: AttachedPage, x: number, y: number): void {
-    if (this.closed || !this.controlEventSinks.has(streamId)) return
+    if (this.closed || this.loading || !this.controlEventSinks.has(streamId)) return
     this.pendingCursor = { streamId, page, x, y }
-    if (this.cursorProbing || this.cursorTimer) return
-    const wait = Math.max(0, this.lastCursorProbeAt + CURSOR_PROBE_INTERVAL_MS - performance.now())
-    if (wait === 0) {
-      void this.runCursorProbe()
-      return
-    }
+    clearTimeout(this.cursorTimer)
+    this.cursorTimer = undefined
+    if (this.cursorProbing) return
+    const wait = Math.max(CURSOR_PROBE_DEBOUNCE_MS, this.suppressCursorUntil - performance.now())
     this.cursorTimer = setTimeout(() => {
       this.cursorTimer = undefined
       void this.runCursorProbe()
@@ -358,7 +364,6 @@ export class BrowserPageSession {
     const target = this.takePendingCursor()
     if (!target || this.dialog || this.attached !== target.page || !this.controlEventSinks.has(target.streamId)) return
     this.cursorProbing = true
-    this.lastCursorProbeAt = performance.now()
     try {
       const cursor = await readBrowserCursorStyle(this.cdp, target.page.sessionId, target.x, target.y)
       if (cursor && cursor !== this.lastCursor && !this.closed && !this.dialog && this.attached === target.page) {
@@ -405,6 +410,7 @@ export class BrowserPageSession {
   private handleVideoCaptureFailure(): void {
     if (this.closed || this.videoFailed) return
     this.videoFailed = true
+    this.videoSynced = false
     this.videoCapture?.close()
     // 仅断开 H.264 订阅连接促使其自动降级重连为 JPEG，不终止受管浏览器进程。
     this.frames.disconnectCodec('h264')
@@ -623,7 +629,9 @@ export class BrowserPageSession {
 
   private invalidatePage(): void {
     if (this.attached) this.lastFrameTime = Math.max(this.lastFrameTime, Date.now() / 1000)
-    this.viewport = null
+    this.viewport = this.attached && this.videoSource && !this.videoFailed
+      ? { width: this.videoSource.width, height: this.videoSource.height }
+      : null
     this.dialog = null
     this.lastCursor = 'default'
     this.clearCursorProbe()
@@ -631,9 +639,10 @@ export class BrowserPageSession {
   }
 
   private advanceEpoch(): void {
+    const preserveVideo = this.videoSource !== undefined && !this.videoFailed && this.videoSynced && !this.dialog
     this.sequence = 0
-    this.videoSequence = 0
-    this.frames.setPage(++this.epoch)
+    if (!preserveVideo) this.videoSequence = 0
+    this.frames.setPage(++this.epoch, preserveVideo ? { preserveVideo: true } : undefined)
     this.syncCaptureSources(this.frames.subscriberCounts)
     this.onChange()
   }
@@ -763,7 +772,8 @@ export class BrowserPageSession {
 
   private publishVideoFrame(unit: ParsedH264AccessUnit): void {
     if (this.closed || this.dialog || !this.attached || !this.videoSource) return
-    if (this.videoSequence === 0 && !unit.keyFrame) return
+    if (!this.videoSynced && !unit.keyFrame) return
+    if (unit.keyFrame) this.videoSynced = true
     const viewport = this.viewport ?? { width: this.videoSource.width, height: this.videoSource.height }
     if (!this.viewport) {
       this.viewport = viewport

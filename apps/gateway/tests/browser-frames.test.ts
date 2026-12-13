@@ -145,19 +145,19 @@ describe('BrowserFrames', () => {
     frames.close()
   })
 
-  it('caches H.264 keyframes for newcomers, skips to next IDR on congestion and tracks codec subscriber counts', () => {
+  it('caches H.264 GOP for instant newcomers, preserves continuity across preserveVideo setPage, and skips to next IDR on real congestion', () => {
     const counts: Array<{ jpeg: number; h264: number }> = []
     const frames = new BrowserFrames(next => counts.push(next))
     frames.setPage(1)
     const fast = viewer()
     const slowPackets: Uint8Array[] = []
-    let slowDone: (() => void) | undefined
+    const slowCallbacks: Array<() => void> = []
     const slow = {
       bufferedAmount: 0,
       send: vi.fn(),
       sendAsync: vi.fn((packet: Uint8Array, onDone: () => void) => {
         slowPackets.push(packet)
-        slowDone = onDone
+        slowCallbacks.push(onDone)
       }),
       close: vi.fn(),
       packets: slowPackets,
@@ -169,38 +169,47 @@ describe('BrowserFrames', () => {
     expect(counts.at(-1)).toEqual({ jpeg: 1, h264: 2 })
 
     frames.publishVideo(header(1), h264Key, true)
-    frames.publishVideo(header(2), h264Delta, false)
-    frames.publishVideo(header(3), h264Delta, false)
-    // slow 的首帧仍在途，第 4 帧超出 2 帧微抖动队列后清空并等待下一个 IDR 关键帧，防止花屏。
-    frames.publishVideo(header(4), h264Delta, false)
-    frames.publishVideo(header(5), h264Delta, false)
-    expect(receivedVideo(fast)).toEqual([
+    // 4 帧在途窗口 + 15 帧积压上限内不会误丢帧；超过 19 帧持续阻塞后才清空队列等待下一个 IDR 关键帧。
+    for (let seq = 2; seq <= 20; seq++) {
+      frames.publishVideo(header(seq), h264Delta, false)
+    }
+    expect(receivedVideo(fast)).toHaveLength(20)
+    expect(receivedVideo(slow)).toEqual([
       [1, 1, true],
       [1, 2, false],
       [1, 3, false],
       [1, 4, false],
-      [1, 5, false],
     ])
-    expect(receivedVideo(slow)).toEqual([[1, 1, true]])
 
-    // 新 H.264 观众接入立刻收到缓存关键帧，不会黑屏，随后等待下一个关键帧续播。
+    // 新 H.264 观众接入立即收到当前完整 GOP，并无缝续播后续 P 帧无需等待下一关键帧。
     const newcomer = viewer()
     frames.subscribe(newcomer, 'h264')
-    expect(receivedVideo(newcomer)).toEqual([[1, 1, true]])
-    frames.publishVideo(header(6), h264Delta, false)
-    expect(receivedVideo(newcomer)).toEqual([[1, 1, true]])
+    expect(receivedVideo(newcomer)).toHaveLength(20)
+    frames.publishVideo(header(21), h264Delta, false)
+    expect(receivedVideo(newcomer).at(-1)).toEqual([1, 21, false])
 
-    slowDone?.()
-    frames.publishVideo(header(7), h264Key, true)
-    slowDone?.()
-    frames.publishVideo(header(8), h264Delta, false)
-    expect(receivedVideo(slow)).toEqual([[1, 1, true], [1, 7, true], [1, 8, false]])
-    expect(receivedVideo(newcomer)).toEqual([[1, 1, true], [1, 7, true], [1, 8, false]])
+    // 导航推进 pageEpoch 且 preserveVideo=true 时，活跃 H.264 订阅者不中断等待关键帧，新观众按新 epoch 补发 GOP。
+    frames.setPage(2, { preserveVideo: true })
+    frames.publishVideo(header(22, 2), h264Delta, false)
+    expect(receivedVideo(fast).at(-1)).toEqual([2, 22, false])
+    expect(receivedVideo(newcomer).at(-1)).toEqual([2, 22, false])
+
+    const lateViewer = viewer()
+    frames.subscribe(lateViewer, 'h264')
+    expect(receivedVideo(lateViewer)[0]).toEqual([2, 1, true])
+    expect(receivedVideo(lateViewer).at(-1)).toEqual([2, 22, false])
+
+    // 慢连接在途回调释放后，收到下一个 IDR 关键帧立即恢复同步。
+    while (slowCallbacks.length) slowCallbacks.shift()!()
+    frames.publishVideo(header(23, 2), h264Key, true)
+    frames.publishVideo(header(24, 2), h264Delta, false)
+    expect(receivedVideo(slow).slice(-2)).toEqual([[2, 23, true], [2, 24, false]])
 
     frames.disconnectCodec('h264')
     expect(fast.close).toHaveBeenCalledOnce()
     expect(slow.close).toHaveBeenCalledOnce()
     expect(newcomer.close).toHaveBeenCalledOnce()
+    expect(lateViewer.close).toHaveBeenCalledOnce()
     expect(jpegViewer.close).not.toHaveBeenCalled()
     expect(frames.subscriberCounts).toEqual({ jpeg: 1, h264: 0 })
     unsubJpeg()

@@ -257,6 +257,7 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
       const ticket = streamTicket(request)
       const session = browser.requireSession()
       const socket = request.raw.socket
+      socket.setNoDelay(true)
       const handle = session.access.connect(ticket, origin, () => socket.destroy())
       socket.once('close', () => session.access.disconnect(handle.id))
       upgrades.set(request, { session, handle })
