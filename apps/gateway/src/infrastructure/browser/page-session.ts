@@ -17,8 +17,8 @@ import {
 const MAX_TABS = 64
 const MAX_FRAME_BASE64_LENGTH = Math.ceil(BROWSER_FRAME_MAX_JPEG_BYTES / 3) * 4
 const DISCOVERY = { discover: true, filter: [{ type: 'page' }, { exclude: true }] }
-// 降低默认 JPEG 质量以减小低带宽兜底通道单帧体积，兼顾文字可读性与交互帧率。
-const CAPTURE = { format: 'jpeg', quality: 52, maxWidth: 1280, maxHeight: 800 }
+// 限制 JPEG 像素数以减轻编码和传输负担，输入继续使用 CDP 返回的原始视口尺寸。
+const CAPTURE = { format: 'jpeg', quality: 52, maxWidth: 1024, maxHeight: 640 }
 const CURSOR_PROBE_DEBOUNCE_MS = 150
 const CURSOR_PROBE_WHEEL_SUPPRESS_MS = 300
 const WHEEL_DELTA_LIMIT = 10_000
@@ -40,6 +40,7 @@ interface AttachedPage {
   readonly sessionId: string
   mainFrameId?: string
   screencastActive: boolean
+  screencastRequested: boolean
   captureRefresh?: Promise<void>
 }
 
@@ -135,10 +136,7 @@ export class BrowserPageSession {
         () => this.handleVideoCaptureFailure(),
       )
     }
-    this.access = new BrowserAccess(() => {
-      this.frames.setControlling(this.access.owner.kind === 'user')
-      this.onChange()
-    }, pending => this.cdp.settlePageInput(pending), previous?.leaseEpoch)
+    this.access = new BrowserAccess(onChange, pending => this.cdp.settlePageInput(pending), previous?.leaseEpoch)
     this.frames.setPage(this.epoch)
   }
 
@@ -384,17 +382,17 @@ export class BrowserPageSession {
     const videoActive = counts.h264 > 0 && !this.dialog && this.attached !== undefined && !this.videoFailed
     this.videoCapture?.setActive(videoActive)
     if (this.videoSource && this.attached) {
-      const shouldScreencast = counts.jpeg > 0
-      if (shouldScreencast !== this.attached.screencastActive) {
-        this.toggleScreencast(this.attached, shouldScreencast)
-      }
+      this.toggleScreencast(this.attached, counts.jpeg > 0)
     }
   }
 
+  /** 串行执行截屏切换，连接交接期间按最新的订阅需求收敛。 */
   private toggleScreencast(page: AttachedPage, enable: boolean): void {
+    if (page.screencastRequested === enable) return
+    page.screencastRequested = enable
     const isCurrent = () => !this.closed && this.attached === page
     page.captureRefresh = (page.captureRefresh ?? Promise.resolve()).then(async () => {
-      if (!isCurrent() || page.screencastActive === enable) return
+      if (!isCurrent() || page.screencastRequested !== enable || page.screencastActive === enable) return
       if (enable) {
         await this.cdp.send('Page.startScreencast', CAPTURE, page.sessionId)
         if (isCurrent()) page.screencastActive = true
@@ -499,7 +497,7 @@ export class BrowserPageSession {
         return
       }
       this.assertTab(tabId)
-      const page: AttachedPage = { tabId, sessionId, screencastActive: false }
+      const page: AttachedPage = { tabId, sessionId, screencastActive: false, screencastRequested: false }
       this.attached = page
       await this.syncAttachedPageMetadata(page)
       if (!isCurrentAttempt() || this.attached !== page) {
@@ -510,9 +508,7 @@ export class BrowserPageSession {
         this.viewport = { width: this.videoSource.width, height: this.videoSource.height }
       }
       this.onChange()
-      const counts = this.frames.subscriberCounts
-      const shouldStartScreencast = !this.videoSource || this.videoFailed || counts.jpeg > 0
-      if (shouldStartScreencast) {
+      if (!this.videoSource) {
         await this.cdp.send('Page.startScreencast', CAPTURE, sessionId)
         if (isCurrentAttempt() && this.attached === page) page.screencastActive = true
       }
@@ -641,7 +637,7 @@ export class BrowserPageSession {
   private advanceEpoch(): void {
     const preserveVideo = this.videoSource !== undefined && !this.videoFailed && this.videoSynced && !this.dialog
     this.sequence = 0
-    if (!preserveVideo) this.videoSequence = 0
+    if (!preserveVideo) this.videoSynced = false
     this.frames.setPage(++this.epoch, preserveVideo ? { preserveVideo: true } : undefined)
     this.syncCaptureSources(this.frames.subscriberCounts)
     this.onChange()
@@ -771,15 +767,20 @@ export class BrowserPageSession {
   }
 
   private publishVideoFrame(unit: ParsedH264AccessUnit): void {
-    if (this.closed || this.dialog || !this.attached || !this.videoSource) return
+    if (this.closed || this.videoFailed || !this.videoSource) return
+    // 序号跨页面持续递增，让客户端能识别对话框或换页期间断开的参考帧链。
+    const sequence = ++this.videoSequence
+    if (this.dialog || !this.attached) {
+      this.videoSynced = false
+      return
+    }
     if (!this.videoSynced && !unit.keyFrame) return
-    if (unit.keyFrame) this.videoSynced = true
     const viewport = this.viewport ?? { width: this.videoSource.width, height: this.videoSource.height }
     if (!this.viewport) {
       this.viewport = viewport
       this.onChange()
     }
-    this.frames.publishVideo({ pageEpoch: this.epoch, sequence: ++this.videoSequence, ...viewport }, unit.data, unit.keyFrame)
+    this.videoSynced = this.frames.publishVideo({ pageEpoch: this.epoch, sequence, ...viewport }, unit.data, unit.keyFrame)
   }
 
   private publishFrame(params: BrowserCdpEvent['params']): void {

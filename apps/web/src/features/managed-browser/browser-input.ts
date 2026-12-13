@@ -147,9 +147,8 @@ export function createWheelCoalescer(
 }
 
 /**
- * 前端指针移动节拍器：
- * - 首动即时发，后续按分级窗口覆盖保留最新坐标（悬停 33ms / 拖拽 16ms），兼顾滑块精度与公网带宽；
- * - 按下/松开或切页时调用 cancel() 立刻清空待发移动。
+ * 首次移动立即发送，后续保留最新坐标，悬停与拖拽分别按 33ms 和 16ms 限频。
+ * 松开时用 flush() 先发送最后一个拖拽位置，按下或切页时用 cancel() 清空旧移动。
  */
 export function createPointerMoveThrottler(
   onFlush: (input: ThrottledPointerMove) => void,
@@ -196,6 +195,7 @@ export function createPointerMoveThrottler(
         timer = schedule(flush, wait)
       }
     },
+    flush,
     cancel() {
       clearTimer()
       pending = undefined

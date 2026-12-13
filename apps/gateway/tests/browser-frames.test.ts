@@ -47,7 +47,7 @@ describe('BrowserFrames', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
-  it('caps the JPEG frame rate at ~30fps view / ~60fps control and replaces intermediate unsent frames', () => {
+  it('caps JPEG delivery at about 30 fps and replaces intermediate unsent frames', () => {
     const frames = new BrowserFrames()
     frames.setPage(1)
     const client = viewer()
@@ -58,9 +58,8 @@ describe('BrowserFrames', () => {
     expect(received(client)).toEqual([[1, 1]])
     vi.advanceTimersByTime(1)
     expect(received(client)).toEqual([[1, 1], [1, 12]])
-    frames.setControlling(true)
     frames.publish(header(13), jpeg)
-    vi.advanceTimersByTime(15)
+    vi.advanceTimersByTime(32)
     expect(received(client)).toEqual([[1, 1], [1, 12]])
     vi.advanceTimersByTime(1)
     expect(received(client)).toEqual([[1, 1], [1, 12], [1, 13]])
@@ -70,7 +69,6 @@ describe('BrowserFrames', () => {
   it('flushes immediately when sendAsync completes instead of waiting for a congestion poll timer', () => {
     const frames = new BrowserFrames()
     frames.setPage(1)
-    frames.setControlling(true)
     const packets: Uint8Array[] = []
     let finishSend: (() => void) | undefined
     const asyncSink = {
@@ -85,7 +83,7 @@ describe('BrowserFrames', () => {
     frames.subscribe(asyncSink)
     frames.publish(header(1), jpeg)
     expect(packets).toHaveLength(1)
-    vi.advanceTimersByTime(20)
+    vi.advanceTimersByTime(34)
     frames.publish(header(2), jpeg)
     // 第一帧仍在途，不重复下发。
     expect(packets).toHaveLength(1)
@@ -145,7 +143,48 @@ describe('BrowserFrames', () => {
     frames.close()
   })
 
-  it('caches H.264 GOP for instant newcomers, preserves continuity across preserveVideo setPage, and skips to next IDR on real congestion', () => {
+  it('starts newcomers with a short H.264 reference chain only for the current page', () => {
+    const frames = new BrowserFrames()
+    frames.setPage(1)
+    frames.publishVideo(header(1), h264Key, true)
+    frames.publishVideo(header(2), h264Delta, false)
+    const newcomer = viewer()
+    frames.subscribe(newcomer, 'h264')
+    expect(receivedVideo(newcomer)).toEqual([[1, 1, true], [1, 2, false]])
+
+    frames.setPage(2, { preserveVideo: true })
+    const lateViewer = viewer()
+    frames.subscribe(lateViewer, 'h264')
+    frames.publishVideo(header(3, 2), h264Delta, false)
+    expect(receivedVideo(newcomer).at(-1)).toEqual([2, 3, false])
+    expect(lateViewer.packets).toHaveLength(0)
+    frames.publishVideo(header(4, 2), h264Key, true)
+    expect(receivedVideo(lateViewer)).toEqual([[2, 4, true]])
+    frames.close()
+  })
+
+  it('waits for the next H.264 keyframe when the cached chain is too long or too old', () => {
+    const frames = new BrowserFrames()
+    frames.setPage(1)
+    frames.publishVideo(header(1), h264Key, true)
+    for (let sequence = 2; sequence <= 5; sequence++) frames.publishVideo(header(sequence), h264Delta, false)
+    const longChain = viewer()
+    frames.subscribe(longChain, 'h264')
+    expect(longChain.packets).toHaveLength(0)
+
+    frames.publishVideo(header(6), h264Key, true)
+    expect(receivedVideo(longChain)).toEqual([[1, 6, true]])
+    vi.advanceTimersByTime(151)
+    const staleChain = viewer()
+    frames.subscribe(staleChain, 'h264')
+    frames.publishVideo(header(7), h264Delta, false)
+    expect(staleChain.packets).toHaveLength(0)
+    frames.publishVideo(header(8), h264Key, true)
+    expect(receivedVideo(staleChain)).toEqual([[1, 8, true]])
+    frames.close()
+  })
+
+  it('discards an H.264 backlog and resumes on a keyframe without disrupting other subscribers', () => {
     const counts: Array<{ jpeg: number; h264: number }> = []
     const frames = new BrowserFrames(next => counts.push(next))
     frames.setPage(1)
@@ -169,47 +208,20 @@ describe('BrowserFrames', () => {
     expect(counts.at(-1)).toEqual({ jpeg: 1, h264: 2 })
 
     frames.publishVideo(header(1), h264Key, true)
-    // 4 帧在途窗口 + 15 帧积压上限内不会误丢帧；超过 19 帧持续阻塞后才清空队列等待下一个 IDR 关键帧。
-    for (let seq = 2; seq <= 20; seq++) {
+    // 两帧在途加四帧等待。超过窗口后丢弃待发帧，从下个关键帧恢复。
+    for (let seq = 2; seq <= 8; seq++) {
       frames.publishVideo(header(seq), h264Delta, false)
     }
-    expect(receivedVideo(fast)).toHaveLength(20)
-    expect(receivedVideo(slow)).toEqual([
-      [1, 1, true],
-      [1, 2, false],
-      [1, 3, false],
-      [1, 4, false],
-    ])
-
-    // 新 H.264 观众接入立即收到当前完整 GOP，并无缝续播后续 P 帧无需等待下一关键帧。
-    const newcomer = viewer()
-    frames.subscribe(newcomer, 'h264')
-    expect(receivedVideo(newcomer)).toHaveLength(20)
-    frames.publishVideo(header(21), h264Delta, false)
-    expect(receivedVideo(newcomer).at(-1)).toEqual([1, 21, false])
-
-    // 导航推进 pageEpoch 且 preserveVideo=true 时，活跃 H.264 订阅者不中断等待关键帧，新观众按新 epoch 补发 GOP。
-    frames.setPage(2, { preserveVideo: true })
-    frames.publishVideo(header(22, 2), h264Delta, false)
-    expect(receivedVideo(fast).at(-1)).toEqual([2, 22, false])
-    expect(receivedVideo(newcomer).at(-1)).toEqual([2, 22, false])
-
-    const lateViewer = viewer()
-    frames.subscribe(lateViewer, 'h264')
-    expect(receivedVideo(lateViewer)[0]).toEqual([2, 1, true])
-    expect(receivedVideo(lateViewer).at(-1)).toEqual([2, 22, false])
-
-    // 慢连接在途回调释放后，收到下一个 IDR 关键帧立即恢复同步。
+    expect(receivedVideo(fast)).toHaveLength(8)
     while (slowCallbacks.length) slowCallbacks.shift()!()
-    frames.publishVideo(header(23, 2), h264Key, true)
-    frames.publishVideo(header(24, 2), h264Delta, false)
-    expect(receivedVideo(slow).slice(-2)).toEqual([[2, 23, true], [2, 24, false]])
+    expect(receivedVideo(slow)).toEqual([[1, 1, true], [1, 2, false]])
+    frames.publishVideo(header(9), h264Key, true)
+    frames.publishVideo(header(10), h264Delta, false)
+    expect(receivedVideo(slow).slice(-2)).toEqual([[1, 9, true], [1, 10, false]])
 
     frames.disconnectCodec('h264')
     expect(fast.close).toHaveBeenCalledOnce()
     expect(slow.close).toHaveBeenCalledOnce()
-    expect(newcomer.close).toHaveBeenCalledOnce()
-    expect(lateViewer.close).toHaveBeenCalledOnce()
     expect(jpegViewer.close).not.toHaveBeenCalled()
     expect(frames.subscriberCounts).toEqual({ jpeg: 1, h264: 0 })
     unsubJpeg()

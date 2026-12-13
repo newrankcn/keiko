@@ -185,9 +185,9 @@ export class H264AnnexBParser {
 }
 
 /**
- * 构造 Linux 私有 Xvfb 零延迟 H.264 编码的 ffmpeg 参数：
- * - 按宿主核数自适应线程与帧率（<=2 核限制单线程与 25 FPS，避免与 Chrome 软渲染争抢 CPU）；
- * - 输入侧禁用探测缓冲，输出侧强制 `-flush_packets 1`，防止小 P 帧滞留在 32 KiB AVIO 缓冲中造成突发丢帧。
+ * 构造 Linux 私有 Xvfb 的低延迟 H.264 编码参数。
+ * 两核及以下使用单线程和 25 FPS，减轻 Chrome 软渲染的 CPU 竞争。
+ * 原始采集队列只容纳一帧，编码输出立即刷出，约每秒提供一个用于恢复的关键帧。
  */
 export function buildLinuxXvfbFfmpegArgs(
   source: BrowserVideoSource,
@@ -197,14 +197,14 @@ export function buildLinuxXvfbFfmpegArgs(
   const lowCore = cpuCount <= 2
   const fps = options.fps ?? (lowCore ? 25 : 30)
   const threads = lowCore ? 1 : 2
-  const gop = fps * 2
+  const gop = fps
   return [
     '-hide_banner',
     '-loglevel', 'error',
     '-probesize', '32',
     '-analyzeduration', '0',
     '-fflags', 'nobuffer',
-    '-thread_queue_size', '64',
+    '-thread_queue_size', '1',
     '-f', 'x11grab',
     '-draw_mouse', '0',
     '-framerate', String(fps),
@@ -239,7 +239,6 @@ export function buildLinuxXvfbFfmpegArgs(
  */
 export class LinuxXvfbVideoCapture implements BrowserVideoCapture {
   private readonly source: BrowserVideoSource
-  private readonly onFrame: (unit: ParsedH264AccessUnit) => void
   private readonly onFailure?: () => void
   private readonly logger?: BrowserDiagnosticLogger
   private readonly parser: H264AnnexBParser
@@ -255,11 +254,11 @@ export class LinuxXvfbVideoCapture implements BrowserVideoCapture {
     logger?: BrowserDiagnosticLogger,
   ) {
     this.source = source
-    this.onFrame = onFrame
     this.onFailure = onFailure
     this.logger = logger
+    // 停机宽限期内继续更新短缓存，避免观看与接管连接交接时断开帧间引用。
     this.parser = new H264AnnexBParser(unit => {
-      if (!this.closed && this.active) this.onFrame(unit)
+      if (!this.closed) onFrame(unit)
     })
   }
 

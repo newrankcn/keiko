@@ -231,7 +231,7 @@ describe('托管浏览器输入合并与编解码协商', () => {
     expect(sent[3]).toMatchObject({ deltaY: -8, modifiers: 2 })
   })
 
-  it('按拖拽 16ms / 悬停 33ms 分级限频指针移动并支持按下/松开时取消待发移动', () => {
+  it('按拖拽 16ms / 悬停 33ms 限频指针移动，并在松开前立即发送最后的拖拽位置', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
     const sent: number[] = []
     const throttler = createPointerMoveThrottler(item => sent.push(item.action.x))
@@ -255,20 +255,23 @@ describe('托管浏览器输入合并与编解码协商', () => {
 
     vi.advanceTimersByTime(4)
     throttler.push(drag(40))
+    throttler.flush()
+    expect(sent).toEqual([10, 30, 40])
+    throttler.push(hover(45))
     throttler.cancel()
     vi.advanceTimersByTime(20)
-    expect(sent).toEqual([10, 30])
+    expect(sent).toEqual([10, 30, 40])
 
     // 悬停移动按 33ms 节流以减半公网悬停 IPC。
     vi.advanceTimersByTime(40)
     throttler.push(hover(50))
     vi.advanceTimersByTime(16)
     throttler.push(hover(60))
-    expect(sent).toEqual([10, 30, 50])
+    expect(sent).toEqual([10, 30, 40, 50])
     vi.advanceTimersByTime(16)
-    expect(sent).toEqual([10, 30, 50])
+    expect(sent).toEqual([10, 30, 40, 50])
     vi.advanceTimersByTime(1)
-    expect(sent).toEqual([10, 30, 50, 60])
+    expect(sent).toEqual([10, 30, 40, 50, 60])
   })
 
   it('为纯 Enter 补齐回车字符、自动映射 Mac 到 Linux 快捷键、识别复制并屏蔽 IME 尾随回车', () => {

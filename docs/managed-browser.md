@@ -27,7 +27,9 @@ Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chro
 | --- | --- | --- |
 | macOS Apple Silicon | macOS 27.2.1、Chrome 158.0.8127.108 已通过宿主探测、进程回收和正式工作台联测 | 在运行 Gateway 的 Mac 上从 [Chrome 官网](https://www.google.com/chrome/)下载 Chrome Stable 并拖入「应用程序」。Gateway 依次查找系统和当前用户的 Applications，验签并检查 Chrome 至少为 136。用当前登录的非特权用户在图形会话中启动 Keiko。 |
 | Windows 11 x64 | 待实机验证，当前版本不启动托管 Chrome | 首批目标需要已登录的桌面会话。Chrome Stable 安装程序见 [Chrome 官网](https://www.google.com/chrome/)。缺少实机验收时，安装 Chrome 不会改变宿主诊断。 |
-| Ubuntu 24.04 LTS amd64（Linux x64） | 已接入有头托管实现（私有 `Xvfb` + 默认持久 Profile + 可选 H.264 视频加速 + 内置 Chrome 在线安装与 `ldd` 共享库体检），待目标 LXC 实机验证 | 以普通非 root 账号运行 Gateway，可直接通过工作台一键下载内置 Chrome 稳定版，或在宿主安装 [Google 官方 64 位 `.deb`](https://www.google.com/chrome/)。Linux 有头模式必需系统依赖为 `xvfb`、Chromium 运行共享库与中文字体（`fonts-noto-cjk`、`fonts-noto-color-emoji`）；探测到缺失时界面会直接给出精确缺失库名与一次性安装命令。强烈推荐安装 `ffmpeg`（含 `libx264`，Debian/Ubuntu 依赖命令默认附带）：在私有 `Xvfb` 且前端通过 HTTPS 访问时自动启用按需 H.264 + WebCodecs 低延迟视频流（按 CPU 核数自适应 25/30 FPS 与 1/2 编码线程、1.8 Mbps 码率上限、`-flush_packets 1` 即时刷盘与当前 GOP 秒开，无人观看 3 秒后自动停机），并支持原生 `<select>` 下拉弹窗可见；未安装 `ffmpeg` 或前端通过纯 HTTP 访问时自动降级为优化 JPEG 通道，工具栏会标示当前生效通道（`H.264` / `JPEG`）。 |
+| Ubuntu 24.04 LTS amd64（Linux x64） | 已接入有头托管实现（私有 `Xvfb` + 默认持久 Profile + 可选 H.264 视频加速 + 内置 Chrome 在线安装与 `ldd` 共享库体检），待目标 LXC 实机验证 | 以普通非 root 账号运行 Gateway，可直接通过工作台一键下载内置 Chrome 稳定版，或在宿主安装 [Google 官方 64 位 `.deb`](https://www.google.com/chrome/)。Linux 有头模式必需系统依赖为 `xvfb`、Chromium 运行共享库与中文字体（`fonts-noto-cjk`、`fonts-noto-color-emoji`）。探测到缺失时，界面会给出缺失库名与安装命令。在私有 `Xvfb` 安装含 `libx264` 的 `ffmpeg`，并通过 HTTPS 访问工作台，可自动启用按需 H.264 画面流，支持显示原生 `<select>` 下拉弹窗。工具栏会显示当前编码（`H.264` / `JPEG`）。 |
+
+H.264 按可用 CPU 核数选择 25 或 30 FPS 及 1 或 2 个编码线程，限码率参数为 1.8 Mbps。编码约每秒生成一个关键帧，用于新连接和拥塞恢复。没有 H.264 订阅者时，编码进程在 3 秒宽限后停止。JPEG 兼容通道使用最大 `1024×640` 的截图，发送频率最高约 30 FPS，点击坐标以原始网页视口为准。
 
 安装后可用「重新检测」刷新宿主状态。标准安装无需额外配置。显式设置 `browser.executablePath` 后只检查该路径，修改设置须重启 Gateway。详见[配置参考](./configuration.md#托管浏览器)。
 

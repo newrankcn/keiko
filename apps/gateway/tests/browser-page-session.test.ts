@@ -9,6 +9,7 @@ import type { ParsedH264AccessUnit } from '../src/infrastructure/browser/video-s
 const primary = { type: 'page', targetId: 'first', url: 'https://example.com/', title: '主页' }
 const second = { type: 'page', targetId: 'second', url: 'about:blank', title: '新标签' }
 const jpeg = Buffer.from([0xff, 0xd8, 0x65, 0x00, 0xff, 0xd9]).toString('base64')
+const videoSource = { display: ':99', xauthPath: '/tmp/x.auth', width: 1280, height: 800, ffmpegExecutable: '/usr/bin/ffmpeg' }
 const origin = 'https://keiko.example'
 const actor = { userId: 'user', label: '操作员', authenticationId: 'login', permits: () => true }
 
@@ -395,13 +396,13 @@ describe('BrowserPageSession', () => {
     }
   })
 
-  it('starts Linux Xvfb H.264 capture on demand, skips CDP screencast until a JPEG viewer joins, and falls back safely on encoder exit', async () => {
+  it('keeps H.264 in sequence across navigation and dialogs and falls back safely on encoder exit', async () => {
     let emitVideo!: (unit: ParsedH264AccessUnit) => void
     let failVideo!: () => void
     const setActive = vi.fn()
     const closeCapture = vi.fn()
     const { session, pipe, emit, commands, fail } = browser({
-      videoSource: { display: ':99', xauthPath: '/tmp/x.auth', width: 1280, height: 800, ffmpegExecutable: '/usr/bin/ffmpeg' },
+      videoSource,
       createVideoCapture: (_source, onFrame, onFailure) => {
         emitVideo = onFrame
         failVideo = onFailure
@@ -420,7 +421,9 @@ describe('BrowserPageSession', () => {
       session.frames.subscribe({ bufferedAmount: 0, send: packet => videoPackets.push(packet), close: h264Close }, 'h264')
       expect(setActive).toHaveBeenCalledWith(true)
 
-      emitVideo({ keyFrame: true, data: Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x65, 0x88) })
+      const keyframe = { keyFrame: true, data: Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x65, 0x88) }
+      const delta = { keyFrame: false, data: Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x41, 0x9a) }
+      emitVideo(keyframe)
       expect(decodeBrowserStreamFrame(videoPackets[0]!)).toMatchObject({ codec: 'h264', keyFrame: true, width: 1280, height: 800 })
 
       // 导航推进 pageEpoch 后，已同步的 H.264 流直接携带新 epoch 续发 P 帧，不冻结等待下一关键帧。
@@ -428,10 +431,22 @@ describe('BrowserPageSession', () => {
       emit('Page.frameNavigated', { frame: { url: 'https://example.com/next' } }, 'session-first')
       expect(session.page.epoch).toBe(beforeNav + 1)
       expect(session.page.viewport).toEqual({ width: 1280, height: 800 })
-      emitVideo({ keyFrame: false, data: Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x41, 0x9a) })
+      emitVideo(delta)
       expect(decodeBrowserStreamFrame(videoPackets[1]!)).toMatchObject({
-        codec: 'h264', keyFrame: false, pageEpoch: beforeNav + 1, width: 1280, height: 800,
+        codec: 'h264', keyFrame: false, pageEpoch: beforeNav + 1, sequence: 2, width: 1280, height: 800,
       })
+
+      emit('Page.javascriptDialogOpening', { type: 'alert', message: '确认' }, 'session-first')
+      emitVideo(delta)
+      emit('Page.javascriptDialogClosed', {}, 'session-first')
+      emitVideo(delta)
+      expect(videoPackets).toHaveLength(2)
+      emitVideo(keyframe)
+      emitVideo(delta)
+      expect(decodeBrowserStreamFrame(videoPackets[2]!)).toMatchObject({
+        codec: 'h264', keyFrame: true, pageEpoch: beforeNav + 3, sequence: 5,
+      })
+      expect(decodeBrowserStreamFrame(videoPackets[3]!)).toMatchObject({ keyFrame: false, sequence: 6 })
 
       // 加入 JPEG 观众后才按需开启 CDP Screencast，离开后自动关闭。
       const unsubJpeg = session.frames.subscribe({ bufferedAmount: 0, send: () => undefined, close: () => undefined }, 'jpeg')
@@ -445,6 +460,35 @@ describe('BrowserPageSession', () => {
       expect(h264Close).toHaveBeenCalledOnce()
       expect(fail).not.toHaveBeenCalled()
       expect(closeCapture).toHaveBeenCalled()
+    } finally {
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it('restarts JPEG capture if a new connection joins before the previous stop completes', async () => {
+    const { session, pipe, commands, reply, intercept } = browser({
+      videoSource,
+      createVideoCapture: () => ({ setActive: () => undefined, close: () => undefined }),
+    })
+    let stop: Command | undefined
+    intercept(command => {
+      if (command.method !== 'Page.stopScreencast' || stop) return false
+      stop = command
+      return true
+    })
+    const sink = { bufferedAmount: 0, send: vi.fn(), close: vi.fn() }
+    const starts = () => commands.filter(command => command.method === 'Page.startScreencast')
+    try {
+      await session.start()
+      const disconnect = session.frames.subscribe(sink)
+      await vi.waitFor(() => expect(starts()).toHaveLength(1))
+      expect(starts()[0]?.params).toMatchObject({ maxWidth: 1024, maxHeight: 640 })
+      disconnect()
+      await vi.waitFor(() => expect(stop).toBeDefined())
+      session.frames.subscribe(sink)
+      reply(stop!)
+      await vi.waitFor(() => expect(starts()).toHaveLength(2))
     } finally {
       await session.close()
       pipe.close()

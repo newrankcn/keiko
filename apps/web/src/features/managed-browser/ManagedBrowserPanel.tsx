@@ -188,8 +188,8 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
       pointerMoveThrottler.current?.push({ action: { ...base, phase }, pageEpoch: painted.pageEpoch })
       return
     }
-    pointerMoveThrottler.current?.cancel()
     if (phase === 'down') {
+      pointerMoveThrottler.current?.cancel()
       if (primary.current) return
       const button = event.button === 0 ? 'left' : event.button === 1 ? 'middle' : event.button === 2 ? 'right' : undefined
       if (!button) return
@@ -210,6 +210,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     const pressed = primary.current
     if (pressed?.pointerId !== event.pointerId) return
     primary.current = undefined
+    pointerMoveThrottler.current?.flush()
     const mask = pressed.button === 'left' ? 1 : pressed.button === 'right' ? 2 : 4
     send({ ...base, phase, button: pressed.button, clickCount: pressed.clicks, buttons: base.buttons & ~mask }, painted.pageEpoch)
   }
