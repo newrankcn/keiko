@@ -338,18 +338,39 @@ keiko_args=(__install-service --selection-file "$keiko_work/selection.json" --in
 [[ -z $keiko_scope ]] || keiko_args+=(--scope "$keiko_scope")
 "$keiko_work/payload/runtime/bin/node" "$keiko_work/payload/app/dist/cli.js" "${keiko_args[@]}"
 # 配置仅引用确定的命令目录，不执行用户 profile；不修改 PATH 的显式选项仍有效。
+keiko_profile_has_path() {
+  [[ -f $1 ]] || return 1
+  awk -v check_local_bin="$2" '
+    /^# Keiko service command path v1$/ { found=1; exit 0 }
+    check_local_bin == "1" && !/^[ \t]*#/ && /PATH=.*\.local\/bin/ { found=1; exit 0 }
+    END { exit !found }
+  ' "$1"
+}
 if [[ $keiko_modify_path == 1 && :${PATH:-}: != *:"$keiko_bin_dir":* ]]; then
   keiko_quoted=${keiko_bin_dir//\'/\'\\\'\'}
-  case ${SHELL##*/} in
-    bash) keiko_profiles=("$HOME/.bashrc" "$HOME/.profile") ;;
+  keiko_check_local_bin=0
+  [[ $keiko_bin_dir != "$HOME/.local/bin" ]] || keiko_check_local_bin=1
+  keiko_shell=${SHELL:-}
+  keiko_profiles=()
+  case ${keiko_shell##*/} in
+    bash)
+      keiko_profiles=("$HOME/.bashrc" "$HOME/.profile")
+      for keiko_login_profile in "$HOME/.bash_profile" "$HOME/.bash_login"; do
+        [[ ! -f $keiko_login_profile || -L $keiko_login_profile ]] || keiko_profiles+=("$keiko_login_profile")
+      done ;;
     zsh) keiko_profiles=("${ZDOTDIR:-$HOME}/.zshrc" "${ZDOTDIR:-$HOME}/.zprofile") ;;
-    *) keiko_profiles=() ;;
   esac
-  for keiko_profile in "${keiko_profiles[@]}"; do
-    [[ ! -L $keiko_profile ]] || keiko_die 'Refusing to modify a linked shell profile'
-    if [[ ! -f $keiko_profile ]] || ! awk '/^# Keiko service command path v1$/{found=1} END{exit !found}' "$keiko_profile"; then
-      printf '\n# Keiko service command path v1\nexport PATH=\047%s\047:"$PATH"\n' "$keiko_quoted" >> "$keiko_profile"
-    fi
-  done
+  if [[ ${#keiko_profiles[@]} -gt 0 ]]; then
+    for keiko_profile in "${keiko_profiles[@]}"; do
+      [[ ! -L $keiko_profile ]] || keiko_die 'Refusing to modify a linked shell profile'
+      if ! keiko_profile_has_path "$keiko_profile" "$keiko_check_local_bin"; then
+        printf '\n# Keiko service command path v1\ncase ":$PATH:" in *:\047%s\047:*) ;; *) export PATH=\047%s\047:"$PATH" ;; esac\n' "$keiko_quoted" "$keiko_quoted" >> "$keiko_profile"
+      fi
+    done
+  fi
 fi
-printf 'Keiko command: %s/keiko\nOpen a new terminal or prepend this directory to PATH.\n' "$keiko_bin_dir"
+if [[ :${PATH:-}: == *:"$keiko_bin_dir":* ]]; then
+  printf 'Keiko command: %s/keiko\n' "$keiko_bin_dir"
+else
+  printf 'Keiko command: %s/keiko\nOpen a new terminal or prepend this directory to PATH.\n' "$keiko_bin_dir"
+fi

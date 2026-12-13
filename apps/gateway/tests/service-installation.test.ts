@@ -1,0 +1,144 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { KeikoDistributionTarget, KeikoServiceInstallation } from '@keiko/protocol/gateway'
+import {
+  assertOwnedCommandDirectory,
+  assertOwnedProgramDirectory,
+  prepareServiceCommandDirectory,
+  serviceCommandPath,
+  switchServiceCommand,
+} from '../src/infrastructure/service-installation.js'
+import { applyServiceDistribution } from '../src/infrastructure/service-install-transaction.js'
+
+const DIGEST = 'a'.repeat(64)
+const CURRENT_TARGET = `${process.platform}-${process.arch}` as KeikoDistributionTarget
+
+function createInstallationRecord(installDir: string, binDir: string): KeikoServiceInstallation {
+  const version = '0.3.0-alpha.3'
+  const archiveExtension = CURRENT_TARGET.startsWith('win32-') ? 'zip' : 'tar.gz'
+  return {
+    schemaVersion: 1,
+    managedBy: 'keiko-service-install-v1',
+    sourceType: 'oss-distribution',
+    installDir,
+    binDir,
+    installedAt: '2026-12-13T00:00:00.000Z',
+    runtimeVerified: false,
+    current: {
+      source: 'https://niop-github-obj.newrank.cn/keiko/releases/',
+      channel: 'alpha',
+      manifestPath: `${CURRENT_TARGET}/${version}/manifest.json`,
+      manifestSha256: DIGEST,
+      manifest: {
+        schemaVersion: 1,
+        kind: 'service',
+        serviceVersion: version,
+        target: CURRENT_TARGET,
+        sourceSha256: DIGEST,
+        businessSha256: DIGEST,
+        dependencySnapshotSha256: DIGEST,
+        controlProtocol: { minimum: 1, maximum: 1 },
+        node: { version: '24.21.0', archiveSha256: DIGEST },
+        ripgrep: { version: '15.1.0', archiveSha256: DIGEST },
+        artifacts: [
+          {
+            path: `${CURRENT_TARGET}/${version}/keiko-${version}-${CURRENT_TARGET}.${archiveExtension}`,
+            sha256: DIGEST,
+            size: 1024,
+            purpose: ['install', 'update'],
+          },
+        ],
+        signing: { status: 'unsigned' },
+        licenses: 'Apache-2.0',
+      },
+    },
+  }
+}
+
+describe('service installation directory ownership and permissions', () => {
+  const tempDirs: string[] = []
+
+  function createTempDir(): string {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-service-install-')))
+    tempDirs.push(dir)
+    return dir
+  }
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects non-directory paths with directory-specific error messages', () => {
+    const root = createTempDir()
+    const file = path.join(root, 'not-a-dir')
+    fs.writeFileSync(file, 'placeholder')
+
+    expect(() => assertOwnedProgramDirectory(file)).toThrow(/更新路径必须位于真实目录|程序目录/)
+    expect(() => assertOwnedCommandDirectory(file)).toThrow(/更新路径必须位于真实目录|命令目录/)
+  })
+
+  it('keeps strict 0o022 checks for programDir while allowing 0775 group-writable binDir on POSIX', () => {
+    if (process.platform === 'win32') return
+
+    const root = createTempDir()
+    const programDir = path.join(root, 'keiko-service')
+    const binDir = path.join(root, 'local-bin')
+    fs.mkdirSync(programDir, { mode: 0o700 })
+    fs.mkdirSync(binDir, { mode: 0o700 })
+
+    // 程序目录严格禁止 g+w（0775）与 o+w（0777），并在报错中明确指出路径和修复方式。
+    fs.chmodSync(programDir, 0o775)
+    expect(() => assertOwnedProgramDirectory(programDir)).toThrow(
+      new RegExp(`程序目录（${escapeRegExp(programDir)}）权限为 0775.*chmod go-w`),
+    )
+    fs.chmodSync(programDir, 0o700)
+    expect(() => assertOwnedProgramDirectory(programDir)).not.toThrow()
+
+    // 公共命令目录放行 Ubuntu/UPG 默认的 0775（g+w），仍拒绝 0777（o+w）。
+    fs.chmodSync(binDir, 0o775)
+    expect(() => assertOwnedCommandDirectory(binDir)).not.toThrow()
+    expect(() => prepareServiceCommandDirectory(binDir)).not.toThrow()
+
+    const record = createInstallationRecord(programDir, binDir)
+    expect(() => switchServiceCommand(record)).not.toThrow()
+    expect(fs.existsSync(serviceCommandPath(record))).toBe(true)
+
+    fs.chmodSync(binDir, 0o777)
+    expect(() => assertOwnedCommandDirectory(binDir)).toThrow(
+      new RegExp(`命令目录（${escapeRegExp(binDir)}）权限为 0777.*chmod o-w`),
+    )
+  })
+
+  it('allows non-existent binDir in prepareServiceCommandDirectory without creating it', () => {
+    const root = createTempDir()
+    const pendingBinDir = path.join(root, 'future-bin')
+
+    expect(() => prepareServiceCommandDirectory(pendingBinDir)).not.toThrow()
+    expect(fs.existsSync(pendingBinDir)).toBe(false)
+  })
+
+  it('fails fast before creating installDir when binDir is world-writable on POSIX', async () => {
+    if (process.platform === 'win32') return
+
+    const root = createTempDir()
+    const installDir = path.join(root, 'keiko-service')
+    const binDir = path.join(root, 'world-writable-bin')
+    fs.mkdirSync(binDir, { mode: 0o700 })
+    fs.chmodSync(binDir, 0o777)
+
+    const record = createInstallationRecord(installDir, binDir)
+    await expect(
+      applyServiceDistribution(record.current, { installDir, binDir }),
+    ).rejects.toThrow(/命令目录.*权限为 0777.*chmod o-w/)
+    expect(fs.existsSync(installDir)).toBe(false)
+  })
+})
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}

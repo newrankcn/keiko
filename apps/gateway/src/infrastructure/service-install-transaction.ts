@@ -4,7 +4,7 @@ import crypto from 'node:crypto'
 import type { GatewayInstalledConfiguration, KeikoSelectedDistribution, KeikoServiceInstallation, KeikoServiceInstallTransaction } from '@keiko/protocol/gateway'
 import { compareKeikoVersions, identifyKeikoDistributionSource } from '@keiko/protocol/gateway'
 import { prepareServiceDistribution, assertSelectedDistribution } from './distribution-client.js'
-import { prepareServiceInstallDirectory, assertServiceInstallation, assertServiceNotUninstalling, commitServiceRelease,
+import { prepareServiceInstallDirectory, prepareServiceCommandDirectory, assertServiceInstallation, assertServiceNotUninstalling, commitServiceRelease,
   readServiceInstallation, saveServiceInstallation, serviceCommandPath, serviceCommandText, serviceReleaseDirectory, switchServiceCommand } from './service-installation.js'
 import { verifyServiceBundleDirectory, verifyServiceBundleLayout } from './service-bundle.js'
 import { GatewayServiceManager } from './service-manager/index.js'
@@ -28,6 +28,8 @@ export async function applyServiceDistribution(candidate: KeikoSelectedDistribut
   assertSelectedDistribution(candidate)
   if (candidate.manifest.kind !== 'service') throw updateError('KEIKO_UPDATE_INVALID_ARTIFACT', '只能安装完整服务候选。')
   const installDir = path.resolve(options.installDir)
+  const binDir = path.resolve(options.binDir)
+  prepareServiceCommandDirectory(binDir)
   prepareServiceInstallDirectory(installDir)
   const journal = path.join(installDir, 'service-operation.json')
   const identity = updateProcessIdentity(process.pid)
@@ -66,7 +68,7 @@ export async function applyServiceDistribution(candidate: KeikoSelectedDistribut
         }
       }
       const next: KeikoServiceInstallation = { schemaVersion: 1, managedBy: 'keiko-service-install-v1', sourceType: 'oss-distribution',
-        installDir, binDir: path.resolve(options.binDir), current: candidate, installedAt: new Date().toISOString(),
+        installDir, binDir, current: candidate, installedAt: new Date().toISOString(),
         ...(dataRoot ? { dataRoot: path.resolve(dataRoot) } : {}), runtimeVerified: false }
       assertServiceInstallation(next)
       assertStableCommand(next, previous)

@@ -37,13 +37,51 @@ export function readServiceInstallation(installDir: string): KeikoServiceInstall
   return value
 }
 
-/** 安装根必须归操作账号所有，POSIX 不允许组/其他用户写入；Windows 继续使用当前用户目录 ACL。 */
-export function assertOwnedProgramDirectory(directory: string): void {
-  assertUpdatePath(directory, true)
-  const stat = fs.lstatSync(directory)
-  if (!stat.isDirectory() || process.platform !== 'win32' && (stat.uid !== process.geteuid?.() || (stat.mode & 0o022) !== 0)) {
-    throw updateError('KEIKO_DIRECT_INSTALL_CONFLICT', '程序目录必须归当前账号所有且不能由其他账号写入；不要整体 sudo 安装。')
+/**
+ * 校验目录归属与 POSIX 写权限边界；Windows 沿用当前用户目录 ACL。
+ * @param directory 待核验目录路径
+ * @param label 用于报错定位的目录角色名称
+ * @param forbiddenModeBits POSIX 下禁止置位的权限掩码（程序目录为 0o022，公共命令目录为 0o002）
+ * @param chmodHint 权限过宽时建议用户执行的 chmod 修饰符
+ */
+function assertOwnedDirectory(directory: string, label: string, forbiddenModeBits: number, chmodHint: 'go-w' | 'o-w'): void {
+  const resolved = path.resolve(directory)
+  assertUpdatePath(resolved, true)
+  const stat = fs.lstatSync(resolved)
+  if (!stat.isDirectory()) {
+    throw updateError('KEIKO_DIRECT_INSTALL_CONFLICT', `${label}（${resolved}）不是普通目录。`)
   }
+  if (process.platform === 'win32') return
+  const euid = process.geteuid?.()
+  if (stat.uid !== euid) {
+    throw updateError('KEIKO_DIRECT_INSTALL_CONFLICT', `${label}（${resolved}）归属为 uid=${stat.uid}，必须归当前账号（uid=${euid}）所有；不要整体 sudo 安装。`)
+  }
+  if ((stat.mode & forbiddenModeBits) !== 0) {
+    const mode = (stat.mode & 0o7777).toString(8).padStart(4, '0')
+    const reason = forbiddenModeBits === 0o022 ? '不允许同组或其他账号写入' : '不允许其他账号写入（o+w）'
+    const quoted = `'${resolved.replace(/'/g, "'\\''")}'`
+    throw updateError('KEIKO_DIRECT_INSTALL_CONFLICT', `${label}（${resolved}）权限为 ${mode}，${reason}；可执行 chmod ${chmodHint} ${quoted} 后重试。`)
+  }
+}
+
+/** 安装根及私有协调目录必须归操作账号所有，POSIX 不允许组/其他用户写入；Windows 继续使用当前用户目录 ACL。 */
+export function assertOwnedProgramDirectory(directory: string): void {
+  assertOwnedDirectory(directory, '程序目录', 0o022, 'go-w')
+}
+
+/**
+ * 稳定命令目录（如 ~/.local/bin）必须归操作账号所有，POSIX 禁止其他用户写入（o+w），
+ * 同时兼容 Linux 用户私有组（UPG）与默认 umask 0002 生成的 0775 目录。
+ */
+export function assertOwnedCommandDirectory(directory: string): void {
+  assertOwnedDirectory(directory, '命令目录', 0o002, 'o-w')
+}
+
+/** 安装/更新事务开始前预检命令目录：不提前创建目录，但若已存在则立即拦截链接、归属或 o+w 异常。 */
+export function prepareServiceCommandDirectory(binDir: string): void {
+  const resolved = path.resolve(binDir)
+  assertUpdatePath(resolved, true)
+  if (fs.existsSync(resolved)) assertOwnedCommandDirectory(resolved)
 }
 
 /** 只验证结构和归属，不创建目录；供恢复记录交叉核对旧/新安装身份。 */
@@ -174,7 +212,7 @@ export function switchServiceCommand(next: KeikoServiceInstallation, previous?: 
     }
   } else if (previous) throw updateError('KEIKO_DIRECT_INSTALL_CONFLICT', '已有稳定命令入口缺失，拒绝在更新期间默默重建。')
   fs.mkdirSync(next.binDir, { recursive: true, mode: 0o700 })
-  assertOwnedProgramDirectory(next.binDir)
+  assertOwnedCommandDirectory(next.binDir)
   const temporary = path.join(next.binDir, `.keiko-${crypto.randomUUID()}.tmp`)
   try {
     fs.writeFileSync(temporary, serviceCommandText(next), { mode: 0o755, flag: 'wx' })
