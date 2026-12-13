@@ -1,9 +1,9 @@
 import type { Readable, Writable } from 'node:stream'
 
-export const CDP_MAX_REPLY_BYTES = 8 * 1024 * 1024
-export const CDP_MAX_PENDING = 32
-export const CDP_MAX_WRITE_BYTES = 128 * 1024
-export const CDP_COMMAND_TIMEOUT_MS = 8_000
+const CDP_MAX_REPLY_BYTES = 8 * 1024 * 1024
+const CDP_MAX_PENDING = 32
+const CDP_MAX_WRITE_BYTES = 128 * 1024
+const CDP_COMMAND_TIMEOUT_MS = 8_000
 
 const DIALOG_BLOCKED_COMMANDS = new Set([
   'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent', 'Input.insertText',
@@ -49,35 +49,33 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * 共享 CDP JSON-RPC 状态机（置于 cdp-pipe.ts 内保持单机探针可直接运行 .ts 源码）：
- * 统一处理命令并发上限、网页对话框阻塞超时暂停、-32001 解绑会话容错、错误脱敏与熔断关闭。
+ * 连接仅由 Gateway 持有的浏览器私有调试管道。
+ * 读写为 NUL 分隔的 UTF-8 JSON，不开放 TCP 监听；统一处理并发上限、网页对话框阻塞超时暂停、-32001 解绑容错与熔断关闭。
  */
-export class BrowserCdpClient implements BrowserCdpTransport {
-  private readonly writer: {
-    readonly write: (payload: string) => boolean
-    readonly destroy: () => void
-  }
-  private readonly closeMessage: string
+export class BrowserCdpPipe implements BrowserCdpTransport {
+  private readonly writePipe: Writable
+  private readonly readPipe: Readable
   private readonly pending = new Map<number, PendingCommand>()
   private readonly listeners = new Set<(event: BrowserCdpEvent) => void>()
+  private readonly transportClosed = new AbortController()
+  private scratch = Buffer.alloc(0)
+  private scratchLength = 0
   private nextId = 0
   private failure: Error | undefined
-  private readonly transportClosed = new AbortController()
 
-  constructor(
-    writer: {
-      readonly write: (payload: string) => boolean
-      readonly destroy: () => void
-    },
-    closeMessage = 'Chrome 调试管道已关闭',
-  ) {
-    this.writer = writer
-    this.closeMessage = closeMessage
+  constructor(writePipe: Writable, readPipe: Readable) {
+    this.writePipe = writePipe
+    this.readPipe = readPipe
+    readPipe.on('data', (chunk: unknown) => this.receive(chunk))
+    for (const stream of [readPipe, writePipe]) {
+      stream.on('error', () => this.fail('Chrome 调试管道读写失败'))
+      stream.once('close', () => this.close())
+    }
+    readPipe.once('end', () => this.close())
   }
 
+  /** 管道失效或关闭时触发，用于立即撤销该浏览器的画面与控制入口。 */
   get signal(): AbortSignal { return this.transportClosed.signal }
-
-  get failed(): boolean { return this.failure !== undefined }
 
   /** 发送内部 CDP 命令；阻塞于网页对话框的输入暂缓超时，其他命令超时后熔断整条传输。 */
   async send<T = unknown>(
@@ -92,7 +90,8 @@ export class BrowserCdpClient implements BrowserCdpTransport {
     }
     const id = ++this.nextId
     const payload = JSON.stringify({ id, method, params, sessionId })
-    if (Buffer.byteLength(payload) > CDP_MAX_WRITE_BYTES) {
+    const buffer = Buffer.from(payload + '\0')
+    if (Buffer.byteLength(payload) > CDP_MAX_WRITE_BYTES || this.writePipe.writableLength + buffer.length > CDP_MAX_WRITE_BYTES) {
       throw new Error('Chrome 调试命令积压或超出大小上限')
     }
     const timeoutMs = options?.timeoutMs ?? CDP_COMMAND_TIMEOUT_MS
@@ -106,10 +105,12 @@ export class BrowserCdpClient implements BrowserCdpTransport {
         reject,
       }
       this.pending.set(id, command)
-      if (!this.writer.write(payload)) {
-        this.pending.delete(id)
-        clearTimeout(command.timer)
-        reject(new Error('Chrome 调试命令积压或超出大小上限'))
+      try {
+        this.writePipe.write(buffer, (error) => {
+          if (error) this.fail('Chrome 调试管道写入失败')
+        })
+      } catch {
+        this.fail('Chrome 调试管道写入失败')
       }
     }) as Promise<T>
   }
@@ -155,8 +156,45 @@ export class BrowserCdpClient implements BrowserCdpTransport {
     if (this.failure) throw this.failure
   }
 
-  /** 校验并分发一条已解析的 JSON 消息；协议违背时抛出异常供传输层熔断。 */
-  dispatch(message: unknown): void {
+  /** 主动关闭传输并拒绝未完成命令。可在浏览器退出或断开后重复调用。 */
+  close(): void {
+    this.fail('Chrome 调试管道已关闭')
+  }
+
+  /** 完整记录直接解析；跨块记录按倍数扩容，避免小块重组产生无界积压或平方级拷贝。 */
+  private receive(chunk: unknown): void {
+    if (this.failure) return
+    if (!Buffer.isBuffer(chunk)) return this.fail('Chrome 调试管道格式无效')
+    let offset = 0
+    try {
+      while (offset < chunk.length && !this.failure) {
+        const delimiter = chunk.indexOf(0, offset)
+        const part = chunk.subarray(offset, delimiter === -1 ? chunk.length : delimiter)
+        const length = this.scratchLength + part.length
+        if (length > CDP_MAX_REPLY_BYTES) throw new Error()
+        if (delimiter !== -1 && this.scratchLength === 0) {
+          this.dispatch(JSON.parse(part.toString('utf8')) as unknown)
+        } else {
+          if (length > this.scratch.length) {
+            const next = Buffer.allocUnsafe(Math.min(CDP_MAX_REPLY_BYTES, Math.max(length, this.scratch.length * 2)))
+            this.scratch.copy(next, 0, 0, this.scratchLength)
+            this.scratch = next
+          }
+          part.copy(this.scratch, this.scratchLength)
+          this.scratchLength = length
+          if (delimiter === -1) return
+          const message: unknown = JSON.parse(this.scratch.toString('utf8', 0, length))
+          this.scratchLength = 0
+          this.dispatch(message)
+        }
+        offset = delimiter + 1
+      }
+    } catch {
+      this.fail('Chrome 调试管道消息无效')
+    }
+  }
+
+  private dispatch(message: unknown): void {
     if (!object(message)) throw new Error()
     const { id, error, result, method, sessionId, params } = message
     if (sessionId !== undefined && typeof sessionId !== 'string') throw new Error()
@@ -179,8 +217,7 @@ export class BrowserCdpClient implements BrowserCdpTransport {
     for (const listener of [...this.listeners]) listener(event)
   }
 
-  /** 熔断关闭传输并拒绝所有未完成命令；幂等安全。 */
-  fail(message: string): void {
+  private fail(message: string): void {
     if (this.failure) return
     const error = this.failure = new Error(message)
     for (const command of this.pending.values()) {
@@ -189,13 +226,11 @@ export class BrowserCdpClient implements BrowserCdpTransport {
     }
     this.pending.clear()
     this.listeners.clear()
-    this.writer.destroy()
+    this.scratch = Buffer.alloc(0)
+    this.scratchLength = 0
+    this.writePipe.destroy()
+    this.readPipe.destroy()
     this.transportClosed.abort(error)
-  }
-
-  /** 主动关闭传输并拒绝未完成命令。可在浏览器退出或断开后重复调用。 */
-  close(): void {
-    this.fail(this.closeMessage)
   }
 
   private commandTimer(timeoutMs: number): ReturnType<typeof setTimeout> {
@@ -223,104 +258,6 @@ export class BrowserCdpClient implements BrowserCdpTransport {
       } else {
         command.timer ??= this.commandTimer(command.timeoutMs)
       }
-    }
-  }
-}
-
-/** 连接仅由 Gateway 持有的浏览器私有调试管道。读写为 NUL 分隔的 UTF-8 JSON，不开放 TCP 监听。 */
-export class BrowserCdpPipe implements BrowserCdpTransport {
-  private readonly client: BrowserCdpClient
-  private scratch = Buffer.alloc(0)
-  private scratchLength = 0
-  private readonly writePipe: Writable
-  private readonly readPipe: Readable
-
-  constructor(writePipe: Writable, readPipe: Readable) {
-    this.writePipe = writePipe
-    this.readPipe = readPipe
-    this.client = new BrowserCdpClient({
-      write: (payload) => {
-        const buffer = Buffer.from(payload + '\0')
-        if (this.writePipe.writableLength + buffer.length > CDP_MAX_WRITE_BYTES) return false
-        try {
-          this.writePipe.write(buffer, (error) => {
-            if (error) this.client.fail('Chrome 调试管道写入失败')
-          })
-          return true
-        } catch {
-          this.client.fail('Chrome 调试管道写入失败')
-          return true
-        }
-      },
-      destroy: () => {
-        this.scratch = Buffer.alloc(0)
-        this.scratchLength = 0
-        this.writePipe.destroy()
-        this.readPipe.destroy()
-      },
-    })
-    readPipe.on('data', (chunk: unknown) => this.receive(chunk))
-    for (const stream of [readPipe, writePipe]) {
-      stream.on('error', () => this.client.fail('Chrome 调试管道读写失败'))
-      stream.once('close', () => this.close())
-    }
-    readPipe.once('end', () => this.close())
-  }
-
-  /** 管道失效或关闭时触发，用于立即撤销该浏览器的画面与控制入口。 */
-  get signal(): AbortSignal { return this.client.signal }
-
-  send<T = unknown>(
-    method: string,
-    params?: Readonly<Record<string, unknown>>,
-    sessionId?: string,
-    options?: BrowserCdpSendOptions,
-  ): Promise<T> {
-    return this.client.send(method, params, sessionId, options)
-  }
-
-  subscribe(listener: (event: BrowserCdpEvent) => void): () => void {
-    return this.client.subscribe(listener)
-  }
-
-  settlePageInput(pendingInput: Promise<void>): Promise<void> {
-    return this.client.settlePageInput(pendingInput)
-  }
-
-  close(): void {
-    this.client.close()
-  }
-
-  /** 完整记录直接解析；跨块记录按倍数扩容，避免小块重组产生无界积压或平方级拷贝。 */
-  private receive(chunk: unknown): void {
-    if (this.client.failed) return
-    if (!Buffer.isBuffer(chunk)) return this.client.fail('Chrome 调试管道格式无效')
-    let offset = 0
-    try {
-      while (offset < chunk.length && !this.client.failed) {
-        const delimiter = chunk.indexOf(0, offset)
-        const part = chunk.subarray(offset, delimiter === -1 ? chunk.length : delimiter)
-        const length = this.scratchLength + part.length
-        if (length > CDP_MAX_REPLY_BYTES) throw new Error()
-        if (delimiter !== -1 && this.scratchLength === 0) {
-          this.client.dispatch(JSON.parse(part.toString('utf8')) as unknown)
-        } else {
-          if (length > this.scratch.length) {
-            const next = Buffer.allocUnsafe(Math.min(CDP_MAX_REPLY_BYTES, Math.max(length, this.scratch.length * 2)))
-            this.scratch.copy(next, 0, 0, this.scratchLength)
-            this.scratch = next
-          }
-          part.copy(this.scratch, this.scratchLength)
-          this.scratchLength = length
-          if (delimiter === -1) return
-          const message: unknown = JSON.parse(this.scratch.toString('utf8', 0, length))
-          this.scratchLength = 0
-          this.client.dispatch(message)
-        }
-        offset = delimiter + 1
-      }
-    } catch {
-      this.client.fail('Chrome 调试管道消息无效')
     }
   }
 }

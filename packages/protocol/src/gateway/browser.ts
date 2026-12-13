@@ -33,7 +33,6 @@ export type BrowserEnvironmentIssue =
   | 'executable-invalid'
   | 'browser-incompatible'
   | 'interactive-session-required'
-  | 'display-unavailable'
   | 'virtual-display-missing'
   | 'sandbox-unavailable'
   | 'missing-shared-libraries'

@@ -16,6 +16,7 @@ const MIN_CHROMIUM_MAJOR = 136
 const LINUX_XVFB_CANDIDATES = ['/usr/bin/Xvfb', '/usr/local/bin/Xvfb'] as const
 const LINUX_FFMPEG_CANDIDATES = ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'] as const
 const LINUX_LDD_CANDIDATES = ['/usr/bin/ldd', '/bin/ldd'] as const
+const LINUX_CONTAINER_MARKERS = ['/.dockerenv', '/run/.containerenv'] as const
 const LOCAL_X11_DISPLAY = /^:(\d{1,5})(?:\.\d{1,3})?$/
 const LINUX_BROWSER_VERSION = /^(Google Chrome(?: for Testing)?|Microsoft Edge|Chromium)\s+(\d+\.\d+\.\d+\.\d+)(?:\s|$)/i
 const LDD_MISSING_LINE = /^\s*([A-Za-z0-9._+-]{1,64})\s*=>\s*not found(?:\s|$)/
@@ -186,7 +187,7 @@ export function parseLocalX11DisplayNumber(display: string | undefined): number 
 }
 
 /** 从 macOS LaunchServices 读取系统默认 HTTP(S) 浏览器 Bundle ID（小写）。 */
-export async function detectMacSystemDefaultBundleId(): Promise<string | undefined> {
+async function detectMacSystemDefaultBundleId(): Promise<string | undefined> {
   const plistPath = path.join(homedir(), 'Library', 'Preferences', 'com.apple.LaunchServices', 'com.apple.launchservices.secure.plist')
   const raw = await systemOutput('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistPath], 1024 * 1024)
   if (!raw) return undefined
@@ -404,29 +405,82 @@ export async function detectLinuxMissingLibraries(executable: string): Promise<s
   return output ? parseLddMissingLibraries(output) : []
 }
 
-async function hasSetuidChromeSandbox(executable: string): Promise<boolean> {
+/** Linux 触发自动关闭 Chromium 沙箱的原因；用于服务端诊断日志，不暴露内部路径。 */
+export type LinuxSandboxFallbackReason =
+  | 'apparmor-userns-restricted'
+  | 'unprivileged-userns-disabled'
+  | 'container-environment'
+
+/** Linux 宿主沙箱判定所需的只读环境事实；拆为纯输入以便跨平台单测覆盖。 */
+export interface LinuxSandboxFacts {
+  readonly uid: number | undefined
+  readonly unprivilegedUsernsClone?: string
+  readonly apparmorRestrictUserns?: string
+  readonly inContainer: boolean
+}
+
+/** Linux 受管浏览器的沙箱策略结果；非 root 宿主在 userns 受限或容器环境时自动回退 `--no-sandbox`。 */
+export interface LinuxSandboxPolicy {
+  readonly ready: boolean
+  readonly disableSandbox: boolean
+  readonly reason?: LinuxSandboxFallbackReason
+}
+
+/**
+ * 结合当前用户身份、内核/AppArmor userns 限制与容器环境，判定 Linux 浏览器沙箱策略。
+ * 仍拒绝以 root 运行；非 root 场景在受限或容器环境下自动降级 `--no-sandbox`。
+ */
+export function evaluateLinuxSandboxPolicy(facts: LinuxSandboxFacts): LinuxSandboxPolicy {
+  if (!facts.uid || facts.uid === 0) {
+    return { ready: false, disableSandbox: false }
+  }
+  const reason: LinuxSandboxFallbackReason | undefined = facts.unprivilegedUsernsClone === '0'
+    ? 'unprivileged-userns-disabled'
+    : facts.apparmorRestrictUserns === '1'
+      ? 'apparmor-userns-restricted'
+      : facts.inContainer
+        ? 'container-environment'
+        : undefined
+  return reason
+    ? { ready: true, disableSandbox: true, reason }
+    : { ready: true, disableSandbox: false }
+}
+
+async function readTrimmedProcFile(filePath: string): Promise<string | undefined> {
   try {
-    const info = await stat(path.join(path.dirname(executable), 'chrome-sandbox'))
-    return info.isFile() && info.uid === 0 && (info.mode & 0o4000) !== 0 && (info.mode & 0o111) !== 0
+    return (await readFile(filePath, 'utf8')).trim()
   } catch {
-    return false
+    return undefined
   }
 }
 
-async function isLinuxSandboxReady(executables: readonly string[]): Promise<boolean> {
+async function detectLinuxContainerMarker(): Promise<boolean> {
+  for (const marker of LINUX_CONTAINER_MARKERS) {
+    try {
+      await access(marker, constants.F_OK)
+      return true
+    } catch { /* 继续检查下一容器标记文件。 */ }
+  }
+  return false
+}
+
+/** 探测当前 Linux 宿主的沙箱策略，供启动阶段决定是否自动追加 `--no-sandbox`。 */
+export async function detectLinuxSandboxPolicy(): Promise<LinuxSandboxPolicy> {
   const uid = process.getuid?.()
-  if (!uid || uid === 0) return false
-  if (!executables.length) return true
-  try {
-    const cloneFlag = (await readFile('/proc/sys/kernel/unprivileged_userns_clone', 'utf8')).trim()
-    if (cloneFlag === '0') {
-      for (const executable of executables) {
-        if (await hasSetuidChromeSandbox(executable)) return true
-      }
-      return false
-    }
-  } catch { /* 该 sysctl 仅在部分 Debian/Ubuntu 内核暴露，缺失视为未显式禁用。 */ }
-  return true
+  if (!uid || uid === 0) {
+    return { ready: false, disableSandbox: false }
+  }
+  const [unprivilegedUsernsClone, apparmorRestrictUserns, inContainer] = await Promise.all([
+    readTrimmedProcFile('/proc/sys/kernel/unprivileged_userns_clone'),
+    readTrimmedProcFile('/proc/sys/kernel/apparmor_restrict_unprivileged_userns'),
+    detectLinuxContainerMarker(),
+  ])
+  return evaluateLinuxSandboxPolicy({
+    uid,
+    unprivilegedUsernsClone,
+    apparmorRestrictUserns,
+    inContainer,
+  })
 }
 
 async function detectLinuxSystemDefaultDesktopId(): Promise<string | undefined> {
@@ -546,7 +600,8 @@ async function discoverLinuxBrowser(
     return missingLibraries.length ? { ...item, missingLibraries } : item
   }))
 
-  const sandboxReady = await isLinuxSandboxReady(enriched.map(item => item.executable))
+  const uid = process.getuid?.()
+  const sandboxReady = Boolean(uid && uid !== 0)
   if (!sandboxReady) baseIssues.push('sandbox-unavailable')
   const interactive = displayReady && sandboxReady
   const finalized = sortBrowserCandidates(enriched)

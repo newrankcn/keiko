@@ -356,4 +356,39 @@ describe('ManagedBrowser lifecycle', () => {
     expect(uninstalled.install?.installedVersion).toBeNull()
     expect(uninstalled.selection).toEqual({ browserId: null })
   })
+
+  it('forwards diagnostic logger to launcher and logs startup failures without leaking details to callers', async () => {
+    const base = fixture()
+    const logEntries: Array<{ level: string; component: string; message: string; extra?: unknown }> = []
+    const logger = {
+      log: (level: 'debug' | 'info' | 'warn' | 'error', component: string, message: string, extra?: unknown) => {
+        logEntries.push({ level, component, message, extra })
+      },
+    }
+    const launch = vi.fn((...args: Parameters<typeof base.launch>) => {
+      const owned = base.launch(...args)
+      return {
+        ...owned,
+        verify: async () => { throw new Error('No usable sandbox!') },
+      }
+    })
+    const loggedBrowser = new ManagedBrowser(
+      resolveStoragePaths({ dataRoot: base.dataRoot }),
+      {},
+      { discover: base.discover, launch },
+      logger,
+    )
+    fixtures.add({ browser: loggedBrowser, dispose: () => undefined })
+
+    await expect(loggedBrowser.start()).rejects.toMatchObject({
+      code: 'BROWSER_PROCESS_FAILED',
+      message: 'BROWSER_PROCESS_FAILED',
+    })
+    expect(launch).toHaveBeenCalledWith(expect.anything(), fixtureExecutable, 'chrome', { logger })
+    expect(logEntries).toContainEqual(expect.objectContaining({
+      level: 'error',
+      component: 'ManagedBrowser',
+      message: '托管浏览器启动失败',
+    }))
+  })
 })

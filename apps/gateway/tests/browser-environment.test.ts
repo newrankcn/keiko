@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  evaluateLinuxSandboxPolicy,
   parseLddMissingLibraries,
   parseLinuxBrowserVersion,
   parseLinuxOsRelease,
@@ -12,7 +13,7 @@ import {
   type BrowserDiscovery,
 } from '../src/infrastructure/browser/environment.js'
 import { readBrowserPreferences, resolveBrowserPreferencesFile, writeBrowserPreferences } from '../src/infrastructure/browser/preferences.js'
-import { buildWildcardXauthorityBuffer, parseXvfbDisplayFdOutput } from '../src/infrastructure/browser/process.js'
+import { buildManagedBrowserLaunchArgs, buildWildcardXauthorityBuffer, parseXvfbDisplayFdOutput } from '../src/infrastructure/browser/process.js'
 
 const tempDirs: string[] = []
 
@@ -182,5 +183,66 @@ describe('Browser environment discovery & preferences', () => {
     expect(healthy.target).toMatchObject({ executable: readySystem.executable, product: 'chrome' })
     expect(healthy.environment.issues).toEqual([])
     expect(healthy.environment.missingLibraries).toBeUndefined()
+  })
+
+  it('evaluates Linux sandbox fallback policy for AppArmor/container restrictions and builds launch args', () => {
+    // 仍拒绝 root 账号运行受管浏览器。
+    expect(evaluateLinuxSandboxPolicy({
+      uid: 0,
+      inContainer: false,
+    })).toEqual({ ready: false, disableSandbox: false })
+
+    // 普通非受限 Linux 宿主保持默认沙箱启用。
+    expect(evaluateLinuxSandboxPolicy({
+      uid: 1000,
+      unprivilegedUsernsClone: '1',
+      apparmorRestrictUserns: '0',
+      inContainer: false,
+    })).toEqual({ ready: true, disableSandbox: false })
+
+    // Ubuntu 24.04/26.04 AppArmor 限制、unprivileged_userns_clone=0 或容器环境自动降级。
+    expect(evaluateLinuxSandboxPolicy({
+      uid: 1000,
+      unprivilegedUsernsClone: '1',
+      apparmorRestrictUserns: '1',
+      inContainer: false,
+    })).toEqual({ ready: true, disableSandbox: true, reason: 'apparmor-userns-restricted' })
+
+    expect(evaluateLinuxSandboxPolicy({
+      uid: 1000,
+      unprivilegedUsernsClone: '0',
+      inContainer: false,
+    })).toEqual({ ready: true, disableSandbox: true, reason: 'unprivileged-userns-disabled' })
+
+    expect(evaluateLinuxSandboxPolicy({
+      uid: 1000,
+      inContainer: true,
+    })).toEqual({ ready: true, disableSandbox: true, reason: 'container-environment' })
+
+    const normalLinuxArgs = buildManagedBrowserLaunchArgs({
+      platform: 'linux',
+      profilePath: '/data/profile',
+    })
+    expect(normalLinuxArgs).toContain('--ozone-platform=x11')
+    expect(normalLinuxArgs).not.toContain('--no-sandbox')
+    expect(normalLinuxArgs).not.toContain('--disable-setuid-sandbox')
+
+    const fallbackLinuxArgs = buildManagedBrowserLaunchArgs({
+      platform: 'linux',
+      profilePath: '/data/profile',
+      kiosk: true,
+      disableSandbox: true,
+    })
+    expect(fallbackLinuxArgs).toContain('--kiosk')
+    expect(fallbackLinuxArgs).toContain('--no-sandbox')
+    expect(fallbackLinuxArgs).toContain('--disable-setuid-sandbox')
+
+    const macArgs = buildManagedBrowserLaunchArgs({
+      platform: 'darwin',
+      profilePath: '/data/profile',
+      disableSandbox: true,
+    })
+    expect(macArgs).not.toContain('--no-sandbox')
+    expect(macArgs).not.toContain('--ozone-platform=x11')
   })
 })

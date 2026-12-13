@@ -23,7 +23,7 @@ import { BrowserPageSession } from './page-session.js'
 import { readBrowserPreferences, resolveBrowserPreferencesFile, writeBrowserPreferences } from './preferences.js'
 import type { BrowserPreferences } from './preferences.js'
 import { launchManagedBrowser } from './process.js'
-import type { LaunchManagedBrowserOptions, OwnedBrowserProcess } from './process.js'
+import type { BrowserDiagnosticLogger, LaunchManagedBrowserOptions, OwnedBrowserProcess } from './process.js'
 
 const MAX_STATUS_SUBSCRIBERS = 32
 const BROWSER_ID = /^[a-z0-9_-]{1,64}$/
@@ -97,6 +97,7 @@ export class ManagedBrowser {
     private readonly paths: StoragePaths,
     private readonly settings: BrowserSettings = {},
     private readonly host: ManagedBrowserHost = defaultHost,
+    private readonly logger?: BrowserDiagnosticLogger,
   ) {
     this.status = settings.enabled === false ? 'unavailable' : 'stopped'
     this.idleMs = (settings.idleShutdownMinutes ?? 30) * 60_000
@@ -441,7 +442,12 @@ export class ManagedBrowser {
       const resolved = this.applyDiscovery(found)
       const target = resolved.target
       if (!target || this.draining || this.stopping) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-      const launchOptions = found.ffmpegExecutable ? { ffmpegExecutable: found.ffmpegExecutable } : undefined
+      const launchOptions: LaunchManagedBrowserOptions | undefined = found.ffmpegExecutable || this.logger
+        ? {
+            ...(found.ffmpegExecutable ? { ffmpegExecutable: found.ffmpegExecutable } : {}),
+            ...(this.logger ? { logger: this.logger } : {}),
+          }
+        : undefined
       const process = launchOptions
         ? await this.host.launch(this.paths, target.executable, target.product, launchOptions)
         : await this.host.launch(this.paths, target.executable, target.product)
@@ -472,9 +478,15 @@ export class ManagedBrowser {
       return this.state
     } catch (cause) {
       const unavailable = cause instanceof BrowserAccessError && cause.code === 'BROWSER_NOT_AVAILABLE'
+      this.logger?.log('error', 'ManagedBrowser', '托管浏览器启动失败', {
+        code: unavailable ? 'BROWSER_NOT_AVAILABLE' : 'BROWSER_PROCESS_FAILED',
+        cause,
+      })
       if (!this.stopping) {
         // 回收失败仍保留 current；业务错误不携带文件路径或原始 CDP 诊断。
-        await this.releaseCurrent().catch(() => undefined)
+        await this.releaseCurrent().catch((cleanupError) => {
+          this.logger?.log('error', 'ManagedBrowser', '托管浏览器启动失败后的进程回收失败', { error: cleanupError })
+        })
         this.status = unavailable ? 'unavailable' : 'error'
         this.publish()
       }
@@ -492,7 +504,8 @@ export class ManagedBrowser {
       try {
         await this.releaseCurrent()
         this.status = failed ? 'error' : 'stopped'
-      } catch {
+      } catch (cause) {
+        this.logger?.log('error', 'ManagedBrowser', '托管浏览器进程回收失败', { failed, cause })
         this.status = 'error'
         throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
       } finally { this.publish() }

@@ -26,7 +26,6 @@ const issueLabels: Record<BrowserEnvironmentIssue, string> = {
   'executable-invalid': '请检查 Gateway 的 browser.executablePath。',
   'browser-incompatible': '浏览器版本、签名或安装布局未通过校验（须 136 及以上官方版本）。',
   'interactive-session-required': '请从 Gateway 主机上当前登录用户的图形会话启动 Keiko。',
-  'display-unavailable': 'Gateway 主机的图形显示不可用。',
   'virtual-display-missing': 'Gateway 主机缺少可用的图形显示或 Xvfb 虚拟显示服务，安装前无法运行。',
   'sandbox-unavailable': '浏览器沙箱未通过校验（请使用非 root 普通用户运行 Gateway，并确认系统支持 Chrome 沙箱）。',
   'missing-shared-libraries': 'Gateway 主机缺少浏览器运行所需的 Linux 系统共享库，安装完成前无法运行。',

@@ -45,7 +45,7 @@ export function useManagedBrowser(canOperate: boolean, onFrame: (frame: BrowserF
   const [clientId] = useState(createUuid)
   const [state, setState] = useState<BrowserStateView>()
   const [lease, setLease] = useState<number>()
-  const [connectedStream, setConnectedStream] = useState<{ leaseEpoch: number | undefined; retry: number; codec: BrowserStreamCodec }>()
+  const [connectedStream, setConnectedStream] = useState<{ leaseEpoch: number | undefined; retry: number }>()
   const [cursor, setCursor] = useState<BrowserCursorStyle>('default')
   const [forceJpeg, setForceJpeg] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -142,13 +142,12 @@ export function useManagedBrowser(canOperate: boolean, onFrame: (frame: BrowserF
       const input = leaseEpoch === undefined
         ? { mode: 'view' as const, clientId, codec }
         : { mode: 'control' as const, clientId, leaseEpoch, codec }
-      let establishedCodec: BrowserStreamCodec = codec
       void gatewayClient.connectManagedBrowser(input, {
         onOpen: () => {
           if (controller.signal.aborted) return
           attempts = 0
           setError('')
-          setConnectedStream({ leaseEpoch, retry, codec: establishedCodec })
+          setConnectedStream({ leaseEpoch, retry })
         },
         onFrame: frame => { if (!controller.signal.aborted) onFrame(frame) },
         onCursor: nextCursor => { if (!controller.signal.aborted) setCursor(nextCursor) },
@@ -169,9 +168,8 @@ export function useManagedBrowser(canOperate: boolean, onFrame: (frame: BrowserF
         if (controller.signal.aborted) {
           value.close()
         } else {
-          establishedCodec = value.codec
           connection.current = { frames: value, leaseEpoch }
-          if (value.open) setConnectedStream({ leaseEpoch, retry, codec: value.codec })
+          if (value.open) setConnectedStream({ leaseEpoch, retry })
         }
       }).catch(reconnect)
     }
@@ -236,7 +234,6 @@ export function useManagedBrowser(canOperate: boolean, onFrame: (frame: BrowserF
   return {
     state, connected, busy: busy || checking, error, writer,
     cursor: writer && connected ? cursor : 'default',
-    activeCodec: connectedStream?.codec,
     fallbackToJpeg,
     detect: () => request(signal => gatewayClient.detectManagedBrowser(signal)),
     select: (input: UpdateBrowserSelectionInput) => request(signal => gatewayClient.updateManagedBrowserSelection(input, signal)),

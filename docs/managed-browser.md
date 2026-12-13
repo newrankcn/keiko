@@ -15,7 +15,7 @@
 Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chrome**、**Microsoft Edge** 与 **Chromium**（136 及以上版本），并同时支持在工作台或「设置 → 连接与扩展 → 浏览器」中**一键在线安装内置 Chrome（Google Chrome for Testing 稳定版锁定版本）**到 `<dataRoot>/browser/installed/`，无需用户先登录服务器手动下载安装浏览器。
 
 - **国内镜像开关**：在线安装卡片默认开启「使用国内镜像源」（`china`，使用国内镜像加速下载）；关闭后从 Google 官方源（`global`）下载；也可在 `keiko.json` 通过 `browser.downloadBaseUrl` 指定自有内网/OSS 镜像根。安装包经流式 SHA-256 核验与内置安全 ZIP 解压（不依赖宿主机 `unzip` 命令），原子落盘并自动设为默认选中。
-- **持久 Profile**：所有平台均由 Gateway 单独以有界面（Headed）方式启动独立托管实例（Linux 无桌面环境自动启用 Gateway 独占的私有 `Xvfb` `1280×800×24` 虚拟显示，绝不退回无头模式，且保留浏览器沙箱），默认 Profile 持久化保存在 `<dataRoot>/browser/profile`（Edge 为 `<dataRoot>/browser/profile-edge`），重启或卸载内置浏览器后均保留登录态与 Cookie，与日常浏览器数据互不干扰。选择与下载源偏好保存在 `<dataRoot>/config/browser.json`。
+- **持久 Profile**：所有平台均由 Gateway 单独以有界面（Headed）方式启动独立托管实例（Linux 无桌面环境自动启用 Gateway 独占的私有 `Xvfb` `1280×800×24` 虚拟显示，绝不退回无头模式；优先保留浏览器沙箱，在 Ubuntu AppArmor `apparmor_restrict_unprivileged_userns=1`、内核禁用非特权 userns 或容器环境下自动回退 `--no-sandbox` 并记录 Gateway 告警日志），默认 Profile 持久化保存在 `<dataRoot>/browser/profile`（Edge 为 `<dataRoot>/browser/profile-edge`），重启或卸载内置浏览器后均保留登录态与 Cookie，与日常浏览器数据互不干扰。选择与下载源偏好保存在 `<dataRoot>/config/browser.json`。
 
 ## 设置
 
@@ -31,7 +31,7 @@ Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chro
 
 安装后可用「重新检测」刷新宿主状态。标准安装无需额外配置。显式设置 `browser.executablePath` 后只检查该路径，修改设置须重启 Gateway。详见[配置参考](./configuration.md#托管浏览器)。
 
-Keiko 使用独立的 `<dataRoot>/browser/profile` 保存受管浏览器的登录态。Chrome 保持有界面、启用沙箱，调试管道由 Gateway 独占。同一操作系统用户仍可直接触碰本机的受管 Chrome 窗口。
+Keiko 使用独立的 `<dataRoot>/browser/profile` 保存受管浏览器的登录态。Chrome 保持有界面并优先启用沙箱（Linux 宿主因 AppArmor/内核限制非特权 userns 或容器环境无法启用沙箱时自动回退 `--no-sandbox` 并在 `<dataRoot>/logs/keiko.log` 记录告警），调试管道由 Gateway 独占。同一操作系统用户仍可直接触碰本机的受管 Chrome 窗口。
 
 ## HTTPS 反向代理
 

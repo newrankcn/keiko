@@ -325,7 +325,6 @@ export class KeikoApp {
         readGatewayTokenFile(this.gatewayTokenFile)
       this.settingsManager = new SettingsManager(this.paths.settingsFilePath)
       settings = this.settingsManager.loadSettings()
-      this.managedBrowser = new ManagedBrowser(this.paths, settings.browser)
       this.gatewayAccess = parseGatewayAccessSettings(config.gateway ?? settings.gateway)
       if (this.desktopOwner && this.gatewayAccess.bind === '0.0.0.0') {
         throw Object.assign(new Error('桌面模式只允许本机回环监听；请调整 gateway.bind 或改用服务模式。'), { code: 'GATEWAY_SERVICE_CONFLICT' })
@@ -340,6 +339,7 @@ export class KeikoApp {
         maxHistoryDays,
         maxTotalSizeBytes,
       })
+      this.managedBrowser = new ManagedBrowser(this.paths, settings.browser, undefined, this.logger)
       this.logger.log('info', 'KeikoApp', `Acquired instance lock at ${this.paths.lockFilePath}`)
       if (pendingRestoreResult) {
         this.logger.log(
