@@ -16,6 +16,7 @@ const DISCOVERY = { discover: true, filter: [{ type: 'page' }, { exclude: true }
 const CURSOR_PROBE_DEBOUNCE_MS = 150
 const CURSOR_PROBE_WHEEL_SUPPRESS_MS = 300
 const WHEEL_DELTA_LIMIT = 10_000
+const PAGE_ENABLE_TIMEOUT_MS = 15_000
 
 /** 页面会话的运行时选项（初始 Wayland 视口尺寸、宿主平台与可选日志器）。 */
 export interface BrowserPageSessionOptions {
@@ -449,7 +450,11 @@ export class BrowserPageSession {
     void this.syncNavigationHistory(page)
   }
 
-  private async attach(tabId: string): Promise<void> {
+  /**
+   * 附加至目标标签页并启用 Page 域事件；高负载页面 `Page.enable` 给予更宽裕超时。
+   * 若附加失败且调试管道仍健康、原标签页仍存在且未被更新切换抢占，则自动回退至原标签页避免画面空窗。
+   */
+  private async attach(tabId: string, allowRollback = true): Promise<void> {
     this.assertTab(tabId)
     const old = this.attached
     if (old?.tabId === tabId) return
@@ -462,17 +467,19 @@ export class BrowserPageSession {
     this.invalidatePage()
     if (old) await this.detach(old.sessionId)
     if (!isCurrentAttempt()) return
-    this.assertTab(tabId)
-    const { sessionId } = await this.cdp.send<{ sessionId: unknown }>('Target.attachToTarget', { targetId: tabId, flatten: true })
-    if (!identifier(sessionId)) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
+    let sessionId: unknown
     try {
+      this.assertTab(tabId)
+      const attached = await this.cdp.send<{ sessionId: unknown }>('Target.attachToTarget', { targetId: tabId, flatten: true })
+      sessionId = attached.sessionId
+      if (!identifier(sessionId)) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
       if (!isCurrentAttempt()) {
         await this.detach(sessionId)
         return
       }
       this.assertTab(tabId)
       await this.cdp.send('Target.activateTarget', { targetId: tabId })
-      await this.cdp.send('Page.enable', undefined, sessionId)
+      await this.cdp.send('Page.enable', undefined, sessionId, { timeoutMs: PAGE_ENABLE_TIMEOUT_MS })
       if (!isCurrentAttempt()) {
         await this.detach(sessionId)
         return
@@ -488,14 +495,22 @@ export class BrowserPageSession {
       this.onChange()
       this.syncMedia()
     } catch (error) {
-      if (this.attached?.sessionId === sessionId) {
-        this.attached = undefined
-        this.loading = false
-        this.canGoBack = false
-        this.canGoForward = false
-        this.invalidatePage()
+      if (identifier(sessionId)) {
+        if (this.attached?.sessionId === sessionId) {
+          this.attached = undefined
+          this.loading = false
+          this.canGoBack = false
+          this.canGoForward = false
+          this.invalidatePage()
+        }
+        await this.detach(sessionId)
       }
-      await this.detach(sessionId)
+      if (allowRollback && old && isCurrentAttempt() && !this.cdp.signal.aborted && this.tabs.has(old.tabId)) {
+        this.logger?.log('warn', 'ManagedBrowser', '托管浏览器标签页附加失败，正在回退至原标签页', {
+          error: error instanceof Error ? error.message : String(error),
+        })
+        await this.attach(old.tabId, false).catch(() => undefined)
+      }
       throw error
     }
   }

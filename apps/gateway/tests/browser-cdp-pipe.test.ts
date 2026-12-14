@@ -184,4 +184,102 @@ describe('BrowserCdpPipe', () => {
       pipe.close()
     }
   })
+
+  it('probes browser health on session command timeout, keeps the pipe alive when healthy and absorbs late replies', async () => {
+    vi.useFakeTimers()
+    const { pipe, incoming, sent } = endpoint()
+    try {
+      const stalledEnable = expect(pipe.send('Page.enable', undefined, 'page-busy')).rejects.toThrow('页面调试命令超时')
+      const stalledInput = expect(pipe.send('Input.dispatchMouseEvent', { type: 'mouseWheel' }, 'page-busy')).rejects.toThrow('页面调试命令超时')
+
+      await vi.advanceTimersByTimeAsync(8_000)
+      await Promise.all([stalledEnable, stalledInput])
+
+      // 并发多个页面级命令同时超时时，应去重只发一条 Browser.getVersion 探活。
+      const probes = sent.filter((item): item is { id: number; method: string } =>
+        typeof item === 'object' && item !== null && (item as { method?: unknown }).method === 'Browser.getVersion')
+      expect(probes).toHaveLength(1)
+
+      incoming.write(record({ id: probes[0]!.id, result: { product: 'Chrome/159.0.8154.59' } }))
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(pipe.signal.aborted).toBe(false)
+
+      // 原卡顿命令的迟到响应与解绑 -32001 均被静默吸收，不熔断管道。
+      incoming.write(Buffer.concat([
+        record({ id: 1, sessionId: 'page-busy', result: {} }),
+        record({ id: 2, error: { code: -32001, message: 'Session with given id not found.' } }),
+      ]))
+      expect(pipe.signal.aborted).toBe(false)
+
+      const next = pipe.send('Target.getTargets')
+      const nextCommand = sent.at(-1) as { id: number }
+      incoming.write(record({ id: nextCommand.id, result: { targetInfos: [] } }))
+      await expect(next).resolves.toEqual({ targetInfos: [] })
+    } finally {
+      pipe.close()
+    }
+  })
+
+  it('aborts the pipe with probe context when browser health probe also times out after a session command timeout', async () => {
+    vi.useFakeTimers()
+    const { pipe, outgoing } = endpoint()
+    try {
+      const stalled = expect(pipe.send('Page.enable', undefined, 'page-hung', { timeoutMs: 15_000 })).rejects.toThrow('页面调试命令超时')
+      await vi.advanceTimersByTimeAsync(15_000)
+      await stalled
+      expect(pipe.signal.aborted).toBe(false)
+
+      // 浏览器进程同样无响应时，3 秒探活超时触发熔断并保留触发命令与探活诊断。
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(pipe.signal.aborted).toBe(true)
+      expect(outgoing.destroyed).toBe(true)
+      expect(pipe.failureDetail).toMatchObject({
+        stage: 'command-timeout',
+        method: 'Page.enable',
+        timeoutMs: 15_000,
+        probeMethod: 'Browser.getVersion',
+        probeTimeoutMs: 3_000,
+      })
+    } finally {
+      pipe.close()
+    }
+  })
+
+  it('caps expired commands per stuck session without blocking browser-level commands and prunes detached entries after grace', async () => {
+    vi.useFakeTimers()
+    const { pipe, incoming, sent } = endpoint()
+    try {
+      const timedOut: Promise<void>[] = []
+      for (let i = 0; i < 16; i++) {
+        timedOut.push(expect(
+          pipe.send('Input.dispatchMouseEvent', { type: 'mouseMoved' }, 'page-stuck', { timeoutMs: 500 }),
+        ).rejects.toThrow('页面调试命令超时'))
+      }
+      await vi.advanceTimersByTimeAsync(500)
+      await Promise.all(timedOut)
+
+      const probe = sent.at(-1) as { id: number; method: string }
+      expect(probe.method).toBe('Browser.getVersion')
+      incoming.write(record({ id: probe.id, result: { product: 'Chrome/159.0.8154.59' } }))
+      await Promise.resolve()
+
+      // 卡死会话达到积压上限后拒绝新页面命令，但不阻断 Browser 级命令或其他健康会话。
+      await expect(pipe.send('Page.reload', {}, 'page-stuck')).rejects.toThrow('页面调试命令积压')
+      const closeTarget = pipe.send('Target.closeTarget', { targetId: 'stuck' })
+      const closeCmd = sent.at(-1) as { id: number }
+      incoming.write(record({ id: closeCmd.id, result: { success: true } }))
+      await expect(closeTarget).resolves.toEqual({ success: true })
+
+      // 收到解绑事件并经过宽限期后，陈旧超时记录可被清理回收。
+      incoming.write(record({ method: 'Target.detachedFromTarget', params: { sessionId: 'page-stuck' } }))
+      await vi.advanceTimersByTimeAsync(30_000)
+      const afterPrune = pipe.send('Page.enable', undefined, 'page-stuck')
+      const enableCmd = sent.at(-1) as { id: number }
+      incoming.write(record({ id: enableCmd.id, sessionId: 'page-stuck', result: {} }))
+      await expect(afterPrune).resolves.toEqual({})
+      expect(pipe.signal.aborted).toBe(false)
+    } finally {
+      pipe.close()
+    }
+  })
 })

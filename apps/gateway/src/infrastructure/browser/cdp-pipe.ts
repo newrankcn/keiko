@@ -4,8 +4,12 @@ const CDP_MAX_REPLY_BYTES = 8 * 1024 * 1024
 const CDP_MAX_PENDING = 32
 const CDP_MAX_EXPIRED_SOFT_PER_SESSION = 4
 const CDP_MAX_EXPIRED_SOFT_TOTAL = 64
+const CDP_MAX_EXPIRED_SESSION_PER_SESSION = 16
+const CDP_MAX_EXPIRED_SESSION_TOTAL = 64
+const CDP_EXPIRED_DETACHED_GRACE_MS = 30_000
 const CDP_MAX_WRITE_BYTES = 128 * 1024
 const CDP_COMMAND_TIMEOUT_MS = 8_000
+const CDP_HEALTH_PROBE_TIMEOUT_MS = 3_000
 
 const DISPATCH_FAILURE_STAGES = new Set([
   'reply-too-large', 'invalid-message', 'invalid-session-id', 'unknown-command-id',
@@ -60,21 +64,28 @@ interface PendingCommand {
   readonly reject: (error: Error) => void
 }
 
+interface ExpiredSessionCommand {
+  readonly sessionId: string
+  detachedAt: number | undefined
+}
+
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**
  * 连接仅由 Gateway 持有的浏览器私有调试管道。
- * 读写为 NUL 分隔的 UTF-8 JSON，不开放 TCP 监听；统一处理并发上限、网页对话框阻塞超时暂停、-32001 解绑容错与熔断关闭。
+ * 读写为 NUL 分隔的 UTF-8 JSON，不开放 TCP 监听；统一处理并发上限、网页对话框阻塞超时暂停、单页命令超时探活隔离、-32001 解绑容错与熔断关闭。
  */
 export class BrowserCdpPipe implements BrowserCdpTransport {
   private readonly writePipe: Writable
   private readonly readPipe: Readable
   private readonly pending = new Map<number, PendingCommand>()
   private readonly expiredSoftCommands = new Map<number, string | undefined>()
+  private readonly expiredSessionCommands = new Map<number, ExpiredSessionCommand>()
   private readonly listeners = new Set<(event: BrowserCdpEvent) => void>()
   private readonly transportClosed = new AbortController()
+  private healthProbe: Promise<void> | undefined
   private scratch = Buffer.alloc(0)
   private scratchLength = 0
   private nextId = 0
@@ -105,7 +116,13 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
   /** 返回首次触发熔断或关闭时的脱敏结构化上下文，供宿主记录排查日志。 */
   get failureDetail(): Readonly<Record<string, unknown>> | undefined { return this.failureContext }
 
-  /** 发送内部 CDP 命令；阻塞于网页对话框的输入暂缓超时，旁路只读探测可启用软超时，其余命令超时后熔断整条传输。 */
+  /**
+   * 发送内部 CDP 命令：
+   * - 阻塞于网页对话框的输入暂缓超时；
+   * - 旁路只读探测启用软超时；
+   * - 带 `sessionId` 的页面级命令超时后仅拒绝本次调用并异步探活 Browser 进程，确认进程失联时才熔断；
+   * - 无 `sessionId` 的 Browser 进程级命令超时后直接熔断整条传输。
+   */
   async send<T = unknown>(
     method: string,
     params?: Readonly<Record<string, unknown>>,
@@ -117,16 +134,35 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
     if (softTimeout && this.isSoftBacklogged(sessionId)) {
       throw new Error('Chrome 旁路调试命令积压')
     }
-    if (this.pending.size >= CDP_MAX_PENDING) {
-      throw new Error('Chrome 调试命令积压或超出大小上限')
+    if (!softTimeout && sessionId !== undefined && this.isSessionBacklogged(sessionId)) {
+      throw new Error('Chrome 页面调试命令积压')
+    }
+    const timeoutMs = options?.timeoutMs ?? CDP_COMMAND_TIMEOUT_MS
+    return this.dispatchCommand<T>(method, params, sessionId, { timeoutMs, softTimeout })
+  }
+
+  private dispatchCommand<T = unknown>(
+    method: string,
+    params: Readonly<Record<string, unknown>> | undefined,
+    sessionId: string | undefined,
+    options: {
+      readonly timeoutMs: number
+      readonly softTimeout: boolean
+      readonly reserveSlot?: boolean
+      readonly failureDetail?: Readonly<Record<string, unknown>>
+    },
+  ): Promise<T> {
+    if (this.failure) return Promise.reject(this.failure)
+    if (!options.reserveSlot && this.pending.size >= CDP_MAX_PENDING) {
+      return Promise.reject(new Error('Chrome 调试命令积压或超出大小上限'))
     }
     const id = ++this.nextId
     const payload = JSON.stringify({ id, method, params, sessionId })
     const buffer = Buffer.from(payload + '\0')
     if (Buffer.byteLength(payload) > CDP_MAX_WRITE_BYTES || this.writePipe.writableLength + buffer.length > CDP_MAX_WRITE_BYTES) {
-      throw new Error('Chrome 调试命令积压或超出大小上限')
+      return Promise.reject(new Error('Chrome 调试命令积压或超出大小上限'))
     }
-    const timeoutMs = options?.timeoutMs ?? CDP_COMMAND_TIMEOUT_MS
+    const { timeoutMs, softTimeout } = options
     return new Promise<unknown>((resolve, reject) => {
       const command: PendingCommand = {
         method,
@@ -134,7 +170,11 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
         canOpenDialog: !softTimeout && DIALOG_BLOCKED_COMMANDS.has(method),
         softTimeout,
         timeoutMs,
-        timer: softTimeout ? this.softCommandTimer(id, timeoutMs) : this.commandTimer(timeoutMs, method),
+        timer: softTimeout
+          ? this.softCommandTimer(id, timeoutMs)
+          : sessionId !== undefined
+            ? this.sessionCommandTimer(id, timeoutMs)
+            : this.commandTimer(timeoutMs, method, options.failureDetail),
         resolve,
         reject,
       }
@@ -246,15 +286,24 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
     if (typeof id === 'number' && Number.isSafeInteger(id) && id > 0 && method === undefined) {
       const command = this.pending.get(id)
       if (!command) {
-        if (!this.expiredSoftCommands.has(id)) throw new Error('unknown-command-id')
-        const expectedSessionId = this.expiredSoftCommands.get(id)
+        let expectedSessionId: string | undefined
+        let fromSoft = false
+        if (this.expiredSoftCommands.has(id)) {
+          expectedSessionId = this.expiredSoftCommands.get(id)
+          fromSoft = true
+        } else {
+          const expiredSession = this.expiredSessionCommands.get(id)
+          if (!expiredSession) throw new Error('unknown-command-id')
+          expectedSessionId = expiredSession.sessionId
+        }
         const isDetachedSessionError = expectedSessionId !== undefined && sessionId === undefined &&
           object(error) && result === undefined && error.code === -32001
         if ((expectedSessionId !== sessionId && !isDetachedSessionError) ||
             (error === undefined ? !object(result) : !object(error) || result !== undefined)) {
           throw new Error('invalid-expired-reply')
         }
-        this.expiredSoftCommands.delete(id)
+        if (fromSoft) this.expiredSoftCommands.delete(id)
+        else this.expiredSessionCommands.delete(id)
         return
       }
       const isDetachedSessionError = command.sessionId !== undefined && sessionId === undefined &&
@@ -274,6 +323,7 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
       throw new Error('invalid-event')
     }
     const event = { method, sessionId, params }
+    this.markDetachedExpiredSessions(event)
     this.updateDialogTimeouts(event)
     for (const listener of [...this.listeners]) listener(event)
   }
@@ -288,6 +338,8 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
     }
     this.pending.clear()
     this.expiredSoftCommands.clear()
+    this.expiredSessionCommands.clear()
+    this.healthProbe = undefined
     this.listeners.clear()
     this.scratch = Buffer.alloc(0)
     this.scratchLength = 0
@@ -305,6 +357,37 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
     return false
   }
 
+  private isSessionBacklogged(sessionId: string): boolean {
+    this.pruneDetachedExpiredSessions()
+    let forSession = 0
+    for (const entry of this.expiredSessionCommands.values()) {
+      if (entry.sessionId === sessionId && ++forSession >= CDP_MAX_EXPIRED_SESSION_PER_SESSION) return true
+    }
+    return false
+  }
+
+  private pruneDetachedExpiredSessions(): void {
+    if (this.expiredSessionCommands.size === 0) return
+    const now = performance.now()
+    for (const [id, entry] of this.expiredSessionCommands) {
+      if (entry.detachedAt !== undefined && now - entry.detachedAt >= CDP_EXPIRED_DETACHED_GRACE_MS) {
+        this.expiredSessionCommands.delete(id)
+      }
+    }
+  }
+
+  private markDetachedExpiredSessions(event: BrowserCdpEvent): void {
+    if (event.method !== 'Target.detachedFromTarget') return
+    const sessionId = event.params?.sessionId
+    if (typeof sessionId !== 'string') return
+    const now = performance.now()
+    for (const entry of this.expiredSessionCommands.values()) {
+      if (entry.sessionId === sessionId && entry.detachedAt === undefined) {
+        entry.detachedAt = now
+      }
+    }
+  }
+
   private softCommandTimer(id: number, timeoutMs: number): ReturnType<typeof setTimeout> {
     const timer = setTimeout(() => {
       const command = this.pending.get(id)
@@ -318,12 +401,78 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
     return timer
   }
 
-  private commandTimer(timeoutMs: number, method: string): ReturnType<typeof setTimeout> {
+  /**
+   * 页面级命令超时后仅拒绝本次调用并登记迟到吸收，再向 Browser 进程发起去重探活；
+   * 仅当全局未回收超时命令溢出或探活失败时才熔断整条管道。
+   */
+  private sessionCommandTimer(id: number, timeoutMs: number): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      const command = this.pending.get(id)
+      if (!command || command.softTimeout || command.sessionId === undefined) return
+      this.pruneDetachedExpiredSessions()
+      if (this.expiredSessionCommands.size >= CDP_MAX_EXPIRED_SESSION_TOTAL) {
+        this.fail('Chrome 调试命令超时', {
+          stage: 'command-timeout',
+          method: command.method,
+          timeoutMs,
+          pendingCount: this.pending.size,
+          expiredSessionCount: this.expiredSessionCommands.size,
+        })
+        return
+      }
+      this.pending.delete(id)
+      clearTimeout(command.timer)
+      this.expiredSessionCommands.set(id, { sessionId: command.sessionId, detachedAt: undefined })
+      command.reject(new Error('Chrome 页面调试命令超时'))
+      this.probeBrowserHealth(command.method, timeoutMs)
+    }, timeoutMs)
+    timer.unref()
+    return timer
+  }
+
+  /** 向 Browser 进程发送轻量级探活命令，区分单页 Renderer 卡顿与整条调试管道/浏览器死锁。 */
+  private probeBrowserHealth(triggerMethod: string, triggerTimeoutMs: number): void {
+    if (this.failure || this.healthProbe) return
+    const probe = this.dispatchCommand('Browser.getVersion', undefined, undefined, {
+      timeoutMs: CDP_HEALTH_PROBE_TIMEOUT_MS,
+      softTimeout: false,
+      reserveSlot: true,
+      failureDetail: {
+        stage: 'command-timeout',
+        method: triggerMethod,
+        timeoutMs: triggerTimeoutMs,
+        probeMethod: 'Browser.getVersion',
+        probeTimeoutMs: CDP_HEALTH_PROBE_TIMEOUT_MS,
+      },
+    }).then(
+      () => undefined,
+      () => {
+        if (!this.failure) {
+          this.fail('Chrome 调试通道探活失败', {
+            stage: 'health-probe-failed',
+            method: triggerMethod,
+            timeoutMs: triggerTimeoutMs,
+            probeMethod: 'Browser.getVersion',
+          })
+        }
+      },
+    ).finally(() => {
+      if (this.healthProbe === probe) this.healthProbe = undefined
+    })
+    this.healthProbe = probe
+  }
+
+  private commandTimer(
+    timeoutMs: number,
+    method: string,
+    extraDetail?: Readonly<Record<string, unknown>>,
+  ): ReturnType<typeof setTimeout> {
     const timer = setTimeout(
       () => this.fail('Chrome 调试命令超时', {
         stage: 'command-timeout',
         method,
         timeoutMs,
+        ...extraDetail,
         pendingCount: this.pending.size,
       }),
       timeoutMs,
@@ -343,13 +492,13 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
     if (typeof sessionId !== 'string') return
     const opening = method === 'Page.javascriptDialogOpening'
     if (!opening && method !== 'Page.javascriptDialogClosed' && method !== 'Target.detachedFromTarget') return
-    for (const command of this.pending.values()) {
+    for (const [id, command] of this.pending) {
       if (command.sessionId !== sessionId || !command.canOpenDialog) continue
       if (opening) {
         clearTimeout(command.timer)
         command.timer = undefined
       } else {
-        command.timer ??= this.commandTimer(command.timeoutMs, command.method)
+        command.timer ??= this.sessionCommandTimer(id, command.timeoutMs)
       }
     }
   }

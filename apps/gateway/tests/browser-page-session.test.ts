@@ -470,4 +470,88 @@ describe('BrowserPageSession', () => {
       pipe.close()
     }
   })
+
+  it('keeps the pipe alive and rolls back to the previous tab when Page.enable times out on a heavy tab', async () => {
+    const { session, pipe, commands, reply, connect, intercept, media } = browser({ hostPlatform: 'linux' })
+    let stalledEnable: Command | undefined
+    let resolveStalledEnable: (() => void) | undefined
+    const stalledEnableReady = new Promise<void>(resolve => { resolveStalledEnable = resolve })
+    intercept(command => {
+      if (command.method === 'Page.enable' && command.sessionId === 'session-second') {
+        stalledEnable = command
+        resolveStalledEnable?.()
+        return true
+      }
+      if (command.method === 'Browser.getVersion') {
+        reply(command, { product: 'Chrome/159.0.8154.59' })
+        return true
+      }
+      return false
+    })
+    try {
+      await session.start()
+      const { control } = await connect('heavy-tab-client')
+      vi.useFakeTimers()
+
+      const switchTab = expect(control({ kind: 'activate-tab', tabId: 'second' })).rejects.toThrow('页面调试命令超时')
+      await stalledEnableReady
+      await vi.advanceTimersByTimeAsync(15_000)
+      await switchTab
+
+      expect(stalledEnable).toBeDefined()
+      expect(pipe.signal.aborted).toBe(false)
+      expect(session.page.activeTabId).toBe('first')
+      expect(session.media).toBe(media)
+
+      // 迟到的 Page.enable 响应被静默吸收，原标签页仍可继续正常输入。
+      reply(stalledEnable!, {})
+      expect(pipe.signal.aborted).toBe(false)
+
+      await control({ kind: 'text', text: '回退后继续输入' })
+      expect(commands).toContainEqual(expect.objectContaining({
+        method: 'Input.insertText',
+        sessionId: 'session-first',
+        params: { text: '回退后继续输入' },
+      }))
+    } finally {
+      vi.useRealTimers()
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it('rolls back cleanly when auto-following a newly opened heavy popup tab times out in Page.enable', async () => {
+    const { session, pipe, emit, reply, intercept, media } = browser({ hostPlatform: 'linux' })
+    let resolvePopupEnable: (() => void) | undefined
+    const popupEnableReady = new Promise<void>(resolve => { resolvePopupEnable = resolve })
+    intercept(command => {
+      if (command.method === 'Page.enable' && command.sessionId === 'session-popup') {
+        resolvePopupEnable?.()
+        return true
+      }
+      if (command.method === 'Browser.getVersion') {
+        reply(command, { product: 'Chrome/159.0.8154.59' })
+        return true
+      }
+      return false
+    })
+    try {
+      await session.start()
+      expect(session.page.activeTabId).toBe('first')
+      vi.useFakeTimers()
+
+      emit('Target.targetCreated', { targetInfo: { type: 'page', targetId: 'popup', openerId: 'first', url: 'https://video.example/watch', title: '视频' } })
+      await popupEnableReady
+      await vi.advanceTimersByTimeAsync(15_000)
+      vi.useRealTimers()
+
+      await vi.waitFor(() => expect(session.page.activeTabId).toBe('first'))
+      expect(pipe.signal.aborted).toBe(false)
+      expect(session.media).toBe(media)
+    } finally {
+      vi.useRealTimers()
+      await session.close()
+      pipe.close()
+    }
+  })
 })
