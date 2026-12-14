@@ -65,7 +65,7 @@ export function BrowserSelector({
       </div>
 
       <p className="text-[11px] leading-relaxed text-muted-foreground">
-        Linux Gateway 在独立的 Xvfb 虚拟显示中启动 {selected.name}，Profile 保存在 Gateway 数据目录中，重启后保留登录态。
+        Linux Gateway 在 Selkies 原生 Wayland 合成器中启动 {selected.name}，Profile 保存在 Gateway 数据目录中，重启后保留登录态。
       </p>
     </div>
   )

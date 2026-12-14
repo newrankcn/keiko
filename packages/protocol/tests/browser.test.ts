@@ -1,46 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import {
-  BROWSER_FRAME_MAX_VIDEO_BYTES, decodeBrowserStreamFrame, encodeBrowserVideoFrame, isBrowserCursorStyle,
+  BROWSER_VIEWPORT_DEFAULT, isBrowserCursorStyle, normalizeBrowserViewport,
 } from '../src/gateway/browser.js'
 import { GATEWAY_HTTP_ERRORS, getGatewayHttpErrorName } from '../src/gateway/response.js'
 
-const header = { pageEpoch: 7, sequence: 11, width: 1280, height: 800 }
-const payload = Uint8Array.of(0, 0, 0, 1, 0x65, 0x88, 0x84)
-
 describe('Browser protocol', () => {
-  it('encodes v2 big-endian headers and reads an offset H.264 packet without copying the payload', () => {
-    const packet = encodeBrowserVideoFrame(header, payload, true)!
-    expect([...packet.slice(0, 14)]).toEqual([2, 1, 0, 0, 0, 7, 0, 0, 0, 11, 5, 0, 3, 32])
-    const buffer = new Uint8Array(packet.length + 8)
-    buffer.set(packet, 5)
-    const decoded = decodeBrowserStreamFrame(buffer.subarray(5, 5 + packet.length))!
-    expect(decoded).toEqual({ ...header, codec: 'h264', keyFrame: true, data: payload })
-    expect(decoded.data.buffer).toBe(buffer.buffer)
-    const delta = encodeBrowserVideoFrame(header, payload, false)!
-    expect(decodeBrowserStreamFrame(delta)).toMatchObject({ codec: 'h264', keyFrame: false })
-  })
-
-  it('rejects old versions, invalid flags, truncated packets and out-of-range metadata and payloads', () => {
-    const valid = encodeBrowserVideoFrame(header, payload, true)!
-    for (const version of [1, 3]) {
-      const wrongVersion = valid.slice()
-      wrongVersion[0] = version
-      expect(decodeBrowserStreamFrame(wrongVersion)).toBeNull()
-    }
-    const badFlags = valid.slice()
-    badFlags[1] = 2
-    expect(decodeBrowserStreamFrame(badFlags)).toBeNull()
-    expect(decodeBrowserStreamFrame(valid.slice().fill(0, 10, 12))).toBeNull()
-    expect(decodeBrowserStreamFrame(valid.slice(0, 13))).toBeNull()
-    expect(decodeBrowserStreamFrame(valid.slice(0, 14))).toBeNull()
-    const oversized = new Uint8Array(14 + BROWSER_FRAME_MAX_VIDEO_BYTES + 1)
-    oversized.set(valid)
-    expect(decodeBrowserStreamFrame(oversized)).toBeNull()
-    expect(encodeBrowserVideoFrame({ ...header, pageEpoch: 0 }, payload, true)).toBeNull()
-    expect(encodeBrowserVideoFrame({ ...header, sequence: 0x100000000 }, payload, true)).toBeNull()
-    expect(encodeBrowserVideoFrame({ ...header, width: 0.5 }, payload, true)).toBeNull()
-    expect(encodeBrowserVideoFrame(header, new Uint8Array(0), true)).toBeNull()
-    expect(encodeBrowserVideoFrame(header, oversized.subarray(14), true)).toBeNull()
+  it('normalizes adaptive browser viewports to even bounds while preserving aspect ratio above limits', () => {
+    expect(BROWSER_VIEWPORT_DEFAULT).toEqual({ width: 1280, height: 800 })
+    expect(normalizeBrowserViewport({ width: 561, height: 821 })).toEqual({ width: 560, height: 820 })
+    expect(normalizeBrowserViewport({ width: 2560, height: 1440 })).toEqual({ width: 1920, height: 1080 })
+    expect(normalizeBrowserViewport({ width: 2400, height: 1600 })).toEqual({ width: 1800, height: 1200 })
+    expect(normalizeBrowserViewport({ width: 120, height: 100 })).toEqual({ width: 320, height: 240 })
+    expect(normalizeBrowserViewport({ width: 0, height: 800 })).toBeNull()
+    expect(normalizeBrowserViewport({ width: Number.NaN, height: 800 })).toBeNull()
+    expect(normalizeBrowserViewport({ width: 1280, height: -10 })).toBeNull()
   })
 
   it('validates the cursor allowlist', () => {

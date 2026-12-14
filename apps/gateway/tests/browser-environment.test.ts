@@ -12,7 +12,7 @@ import {
   type BrowserDiscovery,
 } from '../src/infrastructure/browser/environment.js'
 import { readBrowserPreferences, resolveBrowserPreferencesFile, writeBrowserPreferences } from '../src/infrastructure/browser/preferences.js'
-import { buildManagedBrowserLaunchArgs, buildWildcardXauthorityBuffer, parseXvfbDisplayFdOutput } from '../src/infrastructure/browser/process.js'
+import { buildManagedBrowserLaunchArgs } from '../src/infrastructure/browser/process.js'
 
 const tempDirs: string[] = []
 
@@ -69,23 +69,23 @@ describe('Browser environment discovery & preferences', () => {
     expect(chromeSelected.selection).toEqual({ browserId: 'chrome' })
     expect(chromeSelected.target).toMatchObject({ product: 'chrome', executable: chrome.executable })
 
-    const noEncoder = resolveBrowserSelection({
+    const noSelkies = resolveBrowserSelection({
       ...discovery,
       environment: { ...discovery.environment, videoCodecs: [] },
-      baseIssues: ['video-encoder-missing'],
+      baseIssues: ['selkies-not-found'],
     })
-    expect(noEncoder.target).toBeUndefined()
-    expect(noEncoder.environment.issues).toEqual(['video-encoder-missing'])
+    expect(noSelkies.target).toBeUndefined()
+    expect(noSelkies.environment.issues).toEqual(['selkies-not-found'])
 
-    // 宿主缺少图形会话或沙箱时保留选择但不生成启动目标。
+    // 宿主缺少 Selkies 公网入口或沙箱时保留选择但不生成启动目标。
     const unavailable = resolveBrowserSelection({
       ...discovery,
-      baseIssues: ['virtual-display-missing'],
+      baseIssues: ['selkies-public-ip-missing'],
       interactive: false,
     }, { browserId: 'chrome' })
     expect(unavailable.selection).toEqual({ browserId: 'chrome' })
     expect(unavailable.target).toBeUndefined()
-    expect(unavailable.environment.issues).toEqual(['virtual-display-missing'])
+    expect(unavailable.environment.issues).toEqual(['selkies-public-ip-missing'])
   })
 
   it('persists and reloads browser preferences atomically, ignoring legacy mode fields and corrupt files', () => {
@@ -100,7 +100,7 @@ describe('Browser environment discovery & preferences', () => {
     expect(readBrowserPreferences(file)).toBeNull()
   })
 
-  it('parses Linux os-release, browser version, Xvfb displayfd and wildcard Xauthority entries', () => {
+  it('parses Linux os-release and browser versions', () => {
     expect(parseLinuxOsRelease('NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="24.04"\n# comment\n')).toEqual({
       id: 'ubuntu',
       versionId: '24.04',
@@ -114,23 +114,6 @@ describe('Browser environment discovery & preferences', () => {
     expect(parseLinuxBrowserVersion('Chromium 137.0.7151.68 built on Ubuntu 24.04')).toEqual({ product: 'chromium', version: '137.0.7151.68' })
     expect(parseLinuxBrowserVersion('Google Chrome 135.0.7049.95')).toBeNull()
     expect(parseLinuxBrowserVersion('Mozilla Firefox 138.0.1')).toBeNull()
-
-    expect(parseXvfbDisplayFdOutput('99\n')).toBe(99)
-    expect(parseXvfbDisplayFdOutput('0\r\n')).toBe(0)
-    expect(parseXvfbDisplayFdOutput('70000\n')).toBeNull()
-    expect(parseXvfbDisplayFdOutput('not-a-display\n')).toBeNull()
-
-    const cookie = Buffer.from('00112233445566778899aabbccddeeff', 'hex')
-    const xauth = buildWildcardXauthorityBuffer(cookie)
-    expect(xauth.length).toBe(44)
-    expect(xauth.readUInt16BE(0)).toBe(0xffff) // FamilyWild
-    expect(xauth.readUInt16BE(2)).toBe(0)      // address_length
-    expect(xauth.readUInt16BE(4)).toBe(0)      // number_length
-    expect(xauth.readUInt16BE(6)).toBe(18)     // MIT-MAGIC-COOKIE-1 length
-    expect(xauth.subarray(8, 26).toString('ascii')).toBe('MIT-MAGIC-COOKIE-1')
-    expect(xauth.readUInt16BE(26)).toBe(16)    // cookie length
-    expect(xauth.subarray(28, 44).equals(cookie)).toBe(true)
-    expect(() => buildWildcardXauthorityBuffer(Buffer.alloc(8))).toThrow(RangeError)
   })
 
   it('parses Linux ldd missing shared libraries and blocks startup per selected candidate', () => {
@@ -225,17 +208,25 @@ describe('Browser environment discovery & preferences', () => {
       platform: 'linux',
       profilePath: '/data/profile',
     })
-    expect(normalLinuxArgs).toContain('--ozone-platform=x11')
+    expect(normalLinuxArgs).toContain('--ozone-platform=wayland')
+    expect(normalLinuxArgs).toContain('--disable-infobars')
+    expect(normalLinuxArgs).toContain('--test-type=gpu')
+    expect(normalLinuxArgs).toContain('--window-size=1280,800')
+    expect(normalLinuxArgs).not.toContain('--ozone-platform=x11')
     expect(normalLinuxArgs).not.toContain('--no-sandbox')
     expect(normalLinuxArgs).not.toContain('--disable-setuid-sandbox')
 
     const fallbackLinuxArgs = buildManagedBrowserLaunchArgs({
       platform: 'linux',
       profilePath: '/data/profile',
+      viewport: { width: 960, height: 720 },
       kiosk: true,
       disableSandbox: true,
     })
+    expect(fallbackLinuxArgs).toContain('--window-size=960,720')
     expect(fallbackLinuxArgs).toContain('--kiosk')
+    expect(fallbackLinuxArgs).toContain('--disable-infobars')
+    expect(fallbackLinuxArgs).toContain('--test-type=gpu')
     expect(fallbackLinuxArgs).toContain('--no-sandbox')
     expect(fallbackLinuxArgs).toContain('--disable-setuid-sandbox')
 
@@ -244,7 +235,9 @@ describe('Browser environment discovery & preferences', () => {
       profilePath: '/data/profile',
       disableSandbox: true,
     })
+    expect(macArgs).toContain('--disable-infobars')
+    expect(macArgs).toContain('--test-type=gpu')
     expect(macArgs).not.toContain('--no-sandbox')
-    expect(macArgs).not.toContain('--ozone-platform=x11')
+    expect(macArgs).not.toContain('--ozone-platform=wayland')
   })
 })

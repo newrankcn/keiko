@@ -21,11 +21,13 @@ import {
   browserKeyModifiers, createPointerMoveThrottler, createWheelCoalescer,
   isMacBrowserClient, resolveRemoteKeyboardAction, scaleWheelDelta,
 } from './browser-input.js'
-import { browserPagePoint } from './useBrowserCanvas.js'
+import {
+  browserPagePoint, measureInitialBrowserViewport, resolveAdaptiveBrowserViewport,
+} from './useBrowserCanvas.js'
 import { useBrowserTabShowFullUrl } from './useBrowserTabUrlPreference.js'
 import { useManagedBrowser } from './useManagedBrowser.js'
 
-/** 托管浏览器面板，支持标签管理、常驻地址栏、前端画布缩放与大视图切换。 */
+/** 托管浏览器面板，支持标签管理、常驻地址栏、自适应视口、前端缩放与大视图切换。 */
 export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpanded }: {
   canOperate: boolean
   expanded?: boolean
@@ -33,7 +35,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
 }) {
   const showFullTabUrl = useBrowserTabShowFullUrl()
   const browser = useManagedBrowser(canOperate)
-  const { state, writer, connected, busy, error, cursor, canvas, painted, setPage } = browser
+  const { state, writer, connected, busy, error, cursor, canvas, painted } = browser
   const running = state?.status === 'running'
   const captureUnsupported = state?.environment?.issues.includes('video-capture-unavailable')
   const installing = Boolean(state && ['downloading', 'verifying', 'extracting'].includes(state.install.status))
@@ -45,7 +47,9 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   const [paste, setPaste] = useState('')
   const [zoom, setZoom] = useState<BrowserZoomMode>('fit')
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 })
+  const panelRef = useRef<HTMLElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
+  const lastResizeRef = useRef<{ width: number; height: number; pageEpoch: number } | undefined>(undefined)
   const canvasRectRef = useRef<DOMRect | null>(null)
   const addressBar = useRef<BrowserAddressBarHandle>(null)
   const moreButton = useRef<HTMLButtonElement>(null)
@@ -69,15 +73,11 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   const primary = useRef<{ pointerId: number; button: 'left' | 'right' | 'middle'; clicks: number }>(undefined)
   const lastClick = useRef<{ time: number; x: number; y: number; button: number; clicks: number }>(undefined)
   const canSend = writer && connected && Boolean(page?.epoch)
-  const displaySize = painted ?? (browser.webRtc ? page?.viewport : undefined)
+  const displaySize = browser.videoSize ?? painted ?? page?.viewport ?? undefined
   const canNavigate = canSend && !dialog
   const canPoint = canNavigate && painted !== undefined && painted.pageEpoch === page?.epoch
   const pasteOpen = showPaste && canPoint
 
-  useLayoutEffect(() => {
-    if (browser.webRtc) return
-    setPage(connected && running ? page?.epoch : undefined, connected && running ? page?.activeTabId : undefined)
-  }, [browser.webRtc, connected, page?.activeTabId, page?.epoch, running, setPage])
   useLayoutEffect(() => {
     if (!running) setMenuOpen(false)
     if (showPaste && (!running || !canPoint)) setShowPaste(false)
@@ -95,7 +95,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     if (!canPoint) keyboard.current?.blur()
   }, [canPoint, page?.epoch])
 
-  // 仅读取舞台尺寸用于从「适应」无缝步进到最近的前端缩放档位，不改动 Chrome 窗口尺寸；同时作废画布坐标缓存。
+  // 监测舞台尺寸用于前端缩放步进与操作者自适应远端分辨率，同时作废画布坐标缓存。
   useEffect(() => {
     canvasRectRef.current = null
     const node = stageRef.current
@@ -121,7 +121,33 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
       node.removeEventListener('scroll', invalidateRect)
       window.removeEventListener('resize', invalidateRect)
     }
-  }, [canvas, running, expanded, zoom, painted])
+  }, [canvas, running, expanded, zoom, displaySize])
+
+  // 仅接管操作者在「适应」缩放模式下防抖同步远端视口，避免多观看者互相争抢或手动缩放时改动远端尺寸。
+  useEffect(() => {
+    if (!running || !canNavigate || zoom !== 'fit') {
+      lastResizeRef.current = undefined
+      return
+    }
+    const currentViewport = page?.viewport
+    const currentEpoch = page?.epoch
+    if (!currentViewport || !currentEpoch) return
+    const target = resolveAdaptiveBrowserViewport(stageSize, currentViewport)
+    if (!target) {
+      lastResizeRef.current = undefined
+      return
+    }
+    const previous = lastResizeRef.current
+    if (previous && previous.pageEpoch === currentEpoch && previous.width === target.width && previous.height === target.height) {
+      return
+    }
+    const timer = setTimeout(() => {
+      if (sendRef.current({ kind: 'resize', width: target.width, height: target.height }, currentEpoch)) {
+        lastResizeRef.current = { width: target.width, height: target.height, pageEpoch: currentEpoch }
+      }
+    }, 250)
+    return () => clearTimeout(timer)
+  }, [canNavigate, page?.epoch, page?.viewport, running, stageSize, zoom])
 
   const getCanvasRect = useCallback((node: HTMLCanvasElement): DOMRect => {
     const cached = canvasRectRef.current
@@ -146,12 +172,12 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     return send({ kind: 'text', text })
   }
 
-  const fitScale = painted && stageSize.width > 0 && stageSize.height > 0
-    ? Math.min(stageSize.width / painted.width, stageSize.height / painted.height)
+  const fitScale = displaySize && stageSize.width > 0 && stageSize.height > 0
+    ? Math.min(stageSize.width / displaySize.width, stageSize.height / displaySize.height)
     : undefined
   const effectiveScale = zoom === 'fit' ? (fitScale ?? 1) : zoom
-  const canZoomIn = Boolean(painted) && effectiveScale < BROWSER_ZOOM_LEVELS[BROWSER_ZOOM_LEVELS.length - 1]! - 0.01
-  const canZoomOut = Boolean(painted) && effectiveScale > BROWSER_ZOOM_LEVELS[0]! + 0.01
+  const canZoomIn = Boolean(displaySize) && effectiveScale < BROWSER_ZOOM_LEVELS[BROWSER_ZOOM_LEVELS.length - 1]! - 0.01
+  const canZoomOut = Boolean(displaySize) && effectiveScale > BROWSER_ZOOM_LEVELS[0]! + 0.01
   const handleZoomIn = () => { if (canZoomIn) setZoom(current => stepBrowserZoom(current, 'in', fitScale)) }
   const handleZoomOut = () => { if (canZoomOut) setZoom(current => stepBrowserZoom(current, 'out', fitScale)) }
   const handleZoomReset = () => setZoom('fit')
@@ -332,6 +358,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
 
   return (
     <section
+      ref={panelRef}
       aria-label="浏览器"
       onKeyDownCapture={handlePanelKeyDown}
       className="flex h-full min-h-0 w-full flex-col bg-card text-card-foreground"
@@ -360,11 +387,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
               <Plus className="size-4" />
             </IconButton>
             <div className="flex shrink-0 items-center gap-1 border-l border-border/60 pl-1.5">
-              {browser.webRtc ? <BrowserVideoStats peer={browser.peer} /> : connected && (
-                <span className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground">
-                  H.264
-                </span>
-              )}
+              <BrowserVideoStats peer={browser.peer} />
               <span
                 role="status"
                 title={controlLabel}
@@ -541,7 +564,10 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
             {state && ['stopped', 'unavailable', 'error'].includes(state.status) && !installing && <Button type="button" variant="outline" size="sm"
               disabled={busy || state.status === 'unavailable' && !state.environment} onClick={() => void browser.detect()}>重新检测</Button>}
             {canOperate && (state?.status === 'stopped' || state?.status === 'error') && !installing && <Button type="button" size="sm" disabled={busy || !browser.canPlay}
-              onClick={() => void browser.startAndTakeOver()}>
+              onClick={() => {
+                const initialViewport = measureInitialBrowserViewport(panelRef.current?.getBoundingClientRect())
+                void browser.startAndTakeOver(initialViewport ?? undefined)
+              }}>
               {state.status === 'error' ? '重试启动' : '启动并接管'}
             </Button>}
             {canOperate && state?.status === 'error' && !installing && <Button type="button" variant="outline" size="sm" disabled={busy}
@@ -574,21 +600,21 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
                 }
             : undefined}
         >
-          {browser.webRtc && <video
+          <video
             ref={browser.video}
             autoPlay muted playsInline disablePictureInPicture
             aria-label="共享网页视频"
             className="pointer-events-none absolute inset-0 size-full object-fill"
-            style={{ opacity: painted && !dialog ? 1 : 0 }}
-          />}
+            style={{ opacity: browser.hasVideo && !dialog ? 1 : 0 }}
+          />
           <canvas
             ref={canvas}
             aria-label="共享网页画面"
             className="absolute inset-0 size-full touch-none"
             style={{
               // WebRTC 由原生视频层直接合成，透明画布仅承接现有输入和本地光标。
-              opacity: browser.webRtc ? 0 : 1,
-              visibility: painted && !dialog ? 'visible' : 'hidden',
+              opacity: 0,
+              visibility: browser.hasVideo && !dialog ? 'visible' : 'hidden',
               cursor: canPoint ? cursor : 'default',
             }}
             onPointerDown={event => pointer(event, 'down')}
@@ -621,7 +647,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
           <span className="min-w-0 flex-1 break-words">{error}</span>{reconnect}
         </div>}
         {dialog && page ? <PageDialog key={page.epoch} dialog={dialog} canRespond={canSend} respond={(accept, promptText) => send({ kind: 'dialog', accept, promptText })} /> :
-          !painted && !error && <p className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 p-3 text-center text-xs text-muted-foreground" role="status">
+          !browser.hasVideo && !error && <p className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 p-3 text-center text-xs text-muted-foreground" role="status">
             {!connected ? '正在连接画面…' : !tab ? '请选择或新建网页标签。' : '正在等待网页画面…'}
           </p>}
       </div>

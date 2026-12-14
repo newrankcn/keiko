@@ -8,7 +8,7 @@ import Database from 'better-sqlite3'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AccessMode, AgentCatalog, AgentConfig, Session, SessionStore, TaskRuntime } from '@keiko/protocol'
 import {
-  BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, decodeBrowserStreamFrame, FILE_MANAGER_UPLOAD_MAX_BYTES, GATEWAY_ERROR_CODES,
+  BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, FILE_MANAGER_UPLOAD_MAX_BYTES, GATEWAY_ERROR_CODES,
   isValidUserId, type BrowserStateView, type BrowserStreamTicket, type LoginResponse, type ModelProviderView, type PermissionCode,
 } from '@keiko/protocol/gateway'
 import type { WorkspaceService } from '@keiko/workspace'
@@ -26,7 +26,7 @@ import type { SessionInputService } from '../src/infrastructure/session-input-se
 import type { VaultService } from '../src/infrastructure/vault-service.js'
 import { buildServer } from '../src/transport/http/server.js'
 import { isWebUiRequest } from '../src/transport/http/web-ui.js'
-import { createManagedBrowserFixture, fixtureVideo } from './fixtures/managed-browser.js'
+import { createManagedBrowserFixture } from './fixtures/managed-browser.js'
 
 const GATEWAY_TOKEN = 'test-super-gateway-token-1234567890'
 
@@ -283,19 +283,11 @@ function browserStatusReader(response: Response) {
 
 function openBrowserSocket(url: string, ticket: BrowserStreamTicket, origin: string) {
   const socket = new WebSocket(url, { protocols: browserProtocols(ticket), headers: { origin } })
-  socket.binaryType = 'arraybuffer'
   const opened = Promise.withResolvers<void>()
-  const frame = Promise.withResolvers<NonNullable<ReturnType<typeof decodeBrowserStreamFrame>>>()
   const closed = new Promise<void>(resolve => socket.addEventListener('close', () => resolve(), { once: true }))
   socket.addEventListener('open', () => opened.resolve(), { once: true })
   socket.addEventListener('error', () => opened.reject(new Error('WebSocket handshake failed')), { once: true })
-  socket.addEventListener('message', event => {
-    if (event.data instanceof ArrayBuffer) {
-      const decoded = decodeBrowserStreamFrame(new Uint8Array(event.data))
-      if (decoded) frame.resolve(decoded)
-    }
-  })
-  return { socket, opened: opened.promise, frame: frame.promise, closed }
+  return { socket, opened: opened.promise, closed }
 }
 
 describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
@@ -337,7 +329,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     const prefix = '/tools/keiko'
     const origin = 'https://console.example'
     const otherOrigin = 'https://another.example'
-    const fixture = createManagedBrowserFixture({ videoBackend: 'ffmpeg' })
+    const fixture = createManagedBrowserFixture({ selkies: { publicIp: '203.0.113.10' } })
     cleanups.push(() => { env.db.close(); fs.rmSync(env.dir, { recursive: true, force: true }) })
     const app = await buildServer({ ...env.serverDeps, managedBrowser: fixture.browser, gatewayAccess: {
       basePath: prefix, controlUi: { allowedOrigins: [origin, otherOrigin] },
@@ -395,14 +387,14 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(events.headers.get('content-type')).toContain('text/event-stream')
     const nextStatus = browserStatusReader(events)
     const snapshot = await nextStatus()
-    expect(snapshot).toMatchObject({ status: 'running', viewerCount: 0, page: { viewport: { width: 640, height: 480 } } })
+    expect(snapshot).toMatchObject({ status: 'running', viewerCount: 0, page: { viewport: { width: 1280, height: 800 } } })
 
     const original = await issue(observer.login, view)
     expect(await rejectedBrowserUpgrade(http('stream'), original)).toBe(403)
     expect(await rejectedBrowserUpgrade(http('stream'), original, otherOrigin)).toBe(401)
     expect(await rejectedBrowserUpgrade(http('stream'), original, origin)).toBe(401)
     const shared = await issue(observer.login, view)
-    const secondFixture = createManagedBrowserFixture({ videoBackend: 'ffmpeg' })
+    const secondFixture = createManagedBrowserFixture({ selkies: { publicIp: '203.0.113.10' } })
     const second = await buildServer({ ...env.serverDeps, requireAuth: true, managedBrowser: secondFixture.browser,
       gatewayAccess: { controlUi: { allowedOrigins: [origin] } },
     })
@@ -428,7 +420,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     const rootViewer = openBrowserSocket(rootHttp('stream').replace(/^http:/, 'ws:'), (await rootTicketReply.json()).data, secondAddress)
     cleanups.push(() => rootViewer.socket.close())
     await rootViewer.opened
-    expect((await rootViewer.frame).data).toEqual(new Uint8Array(fixtureVideo))
+    expect(rootViewer.socket.protocol).toBe(BROWSER_STREAM_PROTOCOL)
     rootViewer.socket.close()
     await rootViewer.closed
 
@@ -436,9 +428,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     cleanups.push(() => viewer.socket.close())
     await viewer.opened
     expect(viewer.socket.protocol).toBe(BROWSER_STREAM_PROTOCOL)
-    const video = await viewer.frame
-    expect(video.data).toEqual(new Uint8Array(fixtureVideo))
-    expect(video.pageEpoch).toBe(snapshot?.page.epoch)
+    const pageEpoch = snapshot!.page.epoch
     expect(await rejectedBrowserUpgrade(http('stream'), shared, origin)).toBe(401)
 
     const lease = await request('takeover', 'POST', operator.login.token, { clientId: control.clientId })
@@ -448,15 +438,14 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     const writer = openBrowserSocket(ws, write, origin)
     cleanups.push(() => writer.socket.close())
     await writer.opened
-    expect(await writer.frame).toMatchObject({ codec: 'h264', keyFrame: true, pageEpoch: video.pageEpoch, data: video.data })
     expect(fixture.browser.state.viewerCount).toBe(2)
 
-    const sendText = (socket: WebSocket, text: string, pageEpoch = video.pageEpoch) => socket.send(JSON.stringify({
-      pageEpoch, action: { kind: 'text', text },
+    const sendText = (socket: WebSocket, text: string, epoch = pageEpoch) => socket.send(JSON.stringify({
+      pageEpoch: epoch, action: { kind: 'text', text },
     }))
     const stale = Promise.withResolvers<string>()
     writer.socket.addEventListener('message', e => { if (typeof e.data === 'string') stale.resolve(e.data) })
-    sendText(writer.socket, '旧页面', video.pageEpoch - 1)
+    sendText(writer.socket, '旧页面', pageEpoch - 1)
     expect(JSON.parse(await stale.promise)).toMatchObject({ type: 'error', code: 'BROWSER_PAGE_CHANGED' })
     sendText(writer.socket, '中文纯文本')
     await vi.waitFor(() => expect(fixture.commands.some(command => command.method === 'Input.insertText' &&

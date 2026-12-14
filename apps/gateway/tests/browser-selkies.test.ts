@@ -21,7 +21,7 @@ const offer = [
   'a=candidate:341 1 udp 1234 10.0.0.1 3001 typ srflx raddr 192.168.1.100 rport 3145', 'a=end-of-candidates', '',
 ].join('\r\n')
 
-describe('Selkies 私有显示与公网入口', () => {
+describe('Selkies 原生 Wayland 与公网入口', () => {
   it.each([[16369, 17369], [16370, 17370], [20000, 21000], [64535, 65535], [64536, null], [0, null], [1.1, null]])(
     '监听 %s 时派生 UDP %s', (port, udp) => expect(selkiesUdpPort(port!)).toBe(udp),
   )
@@ -45,17 +45,22 @@ describe('Selkies 私有显示与公网入口', () => {
     await expect(checkSelkiesPort(port)).resolves.toBeUndefined()
   })
 
-  it('仅使用私有 socket、固定显示与只读 WebRTC 视频参数', () => {
-    const args = selkiesArgs(target, '/local/private.sock', { display: ':98', xauthPath: '/local/auth', width: 1280, height: 800 })
+  it('仅使用私有 socket、原生 Wayland 合成器、动态缩放与只读 WebRTC 视频参数', () => {
+    const args = selkiesArgs(target, '/local/private.sock')
     expect(args).toEqual(expect.arrayContaining([
-      '--mode=webrtc', '--enable-dual-mode=false', '--unix-socket=/local/private.sock', '--webrtc-udp-mux-port=17369',
+      '--mode=webrtc', '--enable-dual-mode=true', '--unix-socket=/local/private.sock', '--webrtc-udp-mux-port=17369',
       '--webrtc-ice-lite=true', '--webrtc-public-ip=203.0.113.10', '--webrtc-pacer=true', '--turn-host=',
       '--encoder=h264enc', '--framerate=30-30', '--video-bitrate=6000,500-6000', '--congestion-control=true',
-      '--use-paint-over-quality=true', '--video-paintover-crf=18', '--manual-width=1280', '--manual-height=800',
+      '--use-paint-over-quality=true', '--video-paintover-crf=18',
+      '--wayland=true', '--wayland-socket-index=0', '--wm=false', '--desktop=false', '--session-switch=false',
+      '--enable-resize=true', '--second-screen=false|locked',
       '--file-transfers=none', '--enable-clipboard=false', '--enable-binary-clipboard=false|locked', '--command-enabled=false|locked',
       '--enable-collab=false|locked', '--audio-enabled=false|locked', '--webcam-enabled=false|locked', '--microphone-enabled=false|locked',
     ]))
-    expect(args.some(arg => arg.startsWith('--port=') || arg.startsWith('--master-token='))).toBe(false)
+    expect(args.some(arg =>
+      arg.startsWith('--port=') || arg.startsWith('--master-token=')
+      || arg.startsWith('--manual-width=') || arg.startsWith('--manual-height='),
+    )).toBe(false)
   })
 
   it('SDP 和增量候选均只公开公网 UDP，保留媒体和 ICE 信息', () => {
@@ -79,7 +84,7 @@ describe('Selkies 私有显示与公网入口', () => {
   })
 })
 
-it.skipIf(process.platform === 'win32')('探测版本和显式路径，使用隔离环境拉起测试子进程，关闭后释放 UDP', async () => {
+it.skipIf(process.platform === 'win32')('探测版本和显式路径，使用原生 Wayland 环境拉起测试子进程并等待 wayland-0 就绪，关闭后释放 UDP', async () => {
   const directory = await mkdtemp('/tmp/keiko-rtc-fixture-')
   const executablePath = directory + '/media.cjs'
   const settings = { publicIp: target.publicIp, executablePath }
@@ -103,9 +108,11 @@ it.skipIf(process.platform === 'win32')('探测版本和显式路径，使用隔
         process.exit(0)
       }
       const arg = name => process.argv.find(value => value.startsWith('--' + name + '=')).split('=')[1]
-      const { DISPLAY, XAUTHORITY, SELKIES_MASTER_TOKEN, HOME, XDG_RUNTIME_DIR } = process.env
-      if (DISPLAY !== ':99' || XAUTHORITY !== '/private/x.auth' || !SELKIES_MASTER_TOKEN ||
-          HOME !== XDG_RUNTIME_DIR || process.argv.join(' ').includes(SELKIES_MASTER_TOKEN)) process.exit(1)
+      const { DISPLAY, XAUTHORITY, SELKIES_MASTER_TOKEN, HOME, XDG_RUNTIME_DIR, DISPLAY_SIZEW, DISPLAY_SIZEH } = process.env
+      if (DISPLAY || XAUTHORITY || !SELKIES_MASTER_TOKEN ||
+          HOME !== XDG_RUNTIME_DIR || DISPLAY_SIZEW !== '1024' || DISPLAY_SIZEH !== '768' ||
+          process.argv.join(' ').includes(SELKIES_MASTER_TOKEN)) process.exit(1)
+      require('node:net').createServer().listen(XDG_RUNTIME_DIR + '/wayland-0')
       const udp = require('node:dgram').createSocket('udp4')
       udp.bind(Number(arg('webrtc-udp-mux-port')), '127.0.0.1', () => {
         require('node:http').createServer((request, response) => {
@@ -120,8 +127,10 @@ it.skipIf(process.platform === 'win32')('探测版本和显式路径，使用隔
     expect(found.diagnostics).toEqual({ version: '2.3.0', publicPort: 443, udpPort: port })
     expect(found.issues).toEqual([])
     expect((await detectSelkies({ gatewayPort: 64536, settings })).issues).toEqual(['selkies-udp-port-invalid'])
-    media = new SelkiesMedia(found.target!, { display: ':99', xauthPath: '/private/x.auth', width: 1280, height: 800 }, failed)
-    await media.start()
+    media = new SelkiesMedia(found.target!, { width: 1024, height: 768 }, failed)
+    const display = await media.start()
+    expect(display).toMatchObject({ waylandDisplay: 'wayland-0', width: 1024, height: 768 })
+    expect(display.runtimeDir).toMatch(/^\/tmp\/keiko-rtc-/)
     expect((await detectSelkies({ gatewayPort, settings })).issues).toEqual(['selkies-udp-port-in-use'])
     await media.close()
     expect(failed).not.toHaveBeenCalled()
@@ -132,13 +141,15 @@ it.skipIf(process.platform === 'win32')('探测版本和显式路径，使用隔
   }
 }, 20_000)
 
-it.skipIf(process.platform === 'win32')('经真实 Unix Socket 认证和协商两个 viewer，撤销独立授权，写入失败时关闭全部连接', async () => {
+it.skipIf(process.platform === 'win32')('经真实 Unix Socket 认证和协商两个 viewer、通过短期内部控制令牌动态 resize 并立即撤销', async () => {
   const directory = await mkdtemp('/tmp/keiko-rtc-test-')
   const socketPath = directory + '/media.sock'
   const master = 'mock-master'
-  const tokens: Record<string, { role: string; slot: null }>[] = []
+  const tokens: Record<string, { role: string; slot: null; mk_control?: boolean }>[] = []
   const hellos: Record<string, unknown>[] = []
   const answers: string[] = []
+  const resizeCommands: string[] = []
+  const resizeQueryTokens: string[] = []
   let reject = false
   const server = createServer((request, response) => {
     if (request.headers.authorization !== 'Bearer ' + master) return response.writeHead(401).end()
@@ -154,8 +165,19 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 认证和协商�
     })
   })
   const { WebSocketServer } = createRequire(createRequire(import.meta.url).resolve('@fastify/websocket'))('ws') as typeof import('ws')
-  const ws = new WebSocketServer({ server, path: '/api/webrtc/signaling' })
-  ws.on('connection', socket => {
+  const signalingWs = new WebSocketServer({ noServer: true })
+  const dataWs = new WebSocketServer({ noServer: true })
+  server.on('upgrade', (request, socket, head) => {
+    const url = new URL(request.url ?? '/', 'http://localhost')
+    if (url.pathname === '/api/webrtc/signaling') {
+      signalingWs.handleUpgrade(request, socket, head, ws => signalingWs.emit('connection', ws, request))
+    } else if (url.pathname === '/api/websockets') {
+      dataWs.handleUpgrade(request, socket, head, ws => dataWs.emit('connection', ws, request))
+    } else {
+      socket.destroy()
+    }
+  })
+  signalingWs.on('connection', socket => {
     socket.on('message', bytes => {
       const text = bytes.toString()
       if (text.startsWith('HELLO client ')) {
@@ -166,6 +188,26 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 认证和协商�
         socket.send('server-11 ' + JSON.stringify({ sdp: { type: 'offer', sdp: offer } }))
         socket.send('server-11 ' + JSON.stringify({ ice: { candidate, sdpMLineIndex: 0 } }))
       } else answers.push(text)
+    })
+  })
+  dataWs.on('connection', (socket, request) => {
+    const url = new URL(request.url ?? '/', 'http://localhost')
+    const presented = url.searchParams.get('token') ?? ''
+    resizeQueryTokens.push(presented)
+    let firstCommand = true
+    socket.on('message', bytes => {
+      const text = bytes.toString()
+      resizeCommands.push(text)
+      if (firstCommand) {
+        firstCommand = false
+        // 先广播旧分辨率，验证客户端补发目标指令并等待最终分辨率确认。
+        socket.send(JSON.stringify({ type: 'stream_resolution', width: 1280, height: 800 }))
+        return
+      }
+      const match = /^r,(\d+)x(\d+)$/.exec(text)
+      if (match) {
+        socket.send(JSON.stringify({ type: 'stream_resolution', width: Number(match[1]), height: Number(match[2]) }))
+      }
     })
   })
   const failed = vi.fn()
@@ -198,6 +240,21 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 认证和协商�
       'server-11 ' + JSON.stringify({ ice: { candidate, sdpMid: '0' } }),
     ]))
     expect(() => second.receive(JSON.stringify(answer))).toThrow()
+
+    // 动态缩放期间短暂授予 controller(mk_control=false) 令牌，完成后立即撤销且不中断已有 viewer。
+    const realized = await signaling.resize({ width: 960, height: 720 })
+    expect(realized).toEqual({ width: 960, height: 720 })
+    expect(resizeCommands).toEqual(['r,960x720', 'r,960x720'])
+    const controlToken = resizeQueryTokens[0]!
+    expect(controlToken.length).toBeGreaterThan(16)
+    const duringResize = tokens.at(-2)!
+    expect(duringResize[controlToken]).toEqual({ role: 'controller', slot: null, mk_control: false })
+    expect(Object.keys(duringResize)).toHaveLength(3)
+    const afterResize = tokens.at(-1)!
+    expect(afterResize[controlToken]).toBeUndefined()
+    expect(Object.keys(afterResize)).toHaveLength(2)
+    expect(secondEnd).not.toHaveBeenCalled()
+
     first.close()
     await vi.waitFor(() => expect(Object.keys(tokens.at(-1)!)).toHaveLength(1))
     expect(secondEnd).not.toHaveBeenCalled()
@@ -207,8 +264,10 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 认证和协商�
     expect(() => signaling.connect(vi.fn(), vi.fn())).toThrow()
   } finally {
     signaling.close()
-    for (const client of ws.clients) client.terminate()
-    ws.close()
+    for (const client of signalingWs.clients) client.terminate()
+    for (const client of dataWs.clients) client.terminate()
+    signalingWs.close()
+    dataWs.close()
     await new Promise<void>(resolve => server.close(() => resolve()))
     await rm(directory, { force: true, recursive: true })
   }
@@ -228,7 +287,7 @@ it.skipIf(process.platform === 'win32')('Selkies 启动提前退出时记录诊�
     )
     media = new SelkiesMedia(
       { executable: executablePath, udpPort: 17498, publicIp: target.publicIp, publicPort: 443 },
-      { display: ':99', xauthPath: '/private/x.auth', width: 1280, height: 800 },
+      { width: 1280, height: 800 },
       failed,
       { log: (level, component, message, extra) => logs.push({ level, component, message, extra }) },
     )
@@ -242,6 +301,7 @@ it.skipIf(process.platform === 'win32')('Selkies 启动提前退出时记录诊�
         exited: true,
         exitCode: 2,
         initialized: false,
+        waylandSocketReady: false,
         output: 'ERROR:webrtc:boot failed with [REDACTED]',
       }),
     }))

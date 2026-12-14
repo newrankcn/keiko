@@ -1,12 +1,12 @@
 import { Socket } from 'node:net'
 import type { FastifyInstance } from 'fastify'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, decodeBrowserStreamFrame, getGatewayHttpError } from '@keiko/protocol/gateway'
+import { BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, getGatewayHttpError } from '@keiko/protocol/gateway'
 import type { BrowserStreamTicket } from '@keiko/protocol/gateway'
 import type { BrowserMedia } from '../src/infrastructure/browser/selkies-signaling.js'
 import { buildServer } from '../src/transport/http/server.js'
 import type { ServerDependencies } from '../src/transport/http/server.js'
-import { createManagedBrowserFixture, fixtureVideo } from './fixtures/managed-browser.js'
+import { createManagedBrowserFixture } from './fixtures/managed-browser.js'
 
 const token = 'browser-test-gateway-token'
 const devOrigin = 'http://127.0.0.1:16270'
@@ -18,10 +18,15 @@ afterEach(async () => {
   for (const app of apps.splice(0)) await app.close()
 })
 
-async function fixture(allowLocalBrowserDevelopmentOrigins = false, media?: BrowserMedia) {
-  const { browser, dispose, failVideo } = media
-    ? createManagedBrowserFixture({ videoBackend: 'selkies', selkies: { publicIp: '203.0.113.10' } }, { createMedia: () => media })
-    : createManagedBrowserFixture({ videoBackend: 'ffmpeg' })
+async function fixture(
+  allowLocalBrowserDevelopmentOrigins = false,
+  media?: BrowserMedia,
+  openPayload?: Record<string, unknown>,
+) {
+  const { browser, dispose, failVideo, commands } = createManagedBrowserFixture(
+    { selkies: { publicIp: '203.0.113.10' } },
+    media ? { createMedia: () => media } : undefined,
+  )
   const app = await buildServer({
     gatewayToken: token,
     managedBrowser: browser,
@@ -36,9 +41,12 @@ async function fixture(allowLocalBrowserDevelopmentOrigins = false, media?: Brow
   })
   apps.push(app)
   app.addHook('onClose', async () => { await browser.stop(); dispose() })
-  const open = await app.inject({ method: 'POST', url: '/v1/browser/open', headers: { authorization } })
+  const open = await app.inject({
+    method: 'POST', url: '/v1/browser/open', headers: { authorization },
+    ...(openPayload ? { payload: openPayload } : {}),
+  })
   expect(open.json().data.status).toBe('running')
-  return { app, browser, failVideo }
+  return { app, browser, failVideo, commands }
 }
 
 function issue(app: FastifyInstance, origin: string, leaseEpoch?: number) {
@@ -66,7 +74,9 @@ describe('浏览器开发页来源', () => {
     const receive = vi.fn()
     const close = vi.fn()
     const { app, browser } = await fixture(true, {
-      start: async () => undefined, close: async () => undefined,
+      start: async () => ({ runtimeDir: '/tmp/keiko-rtc-dev', waylandDisplay: 'wayland-0', width: 1280, height: 800 }),
+      close: async () => undefined,
+      resize: async viewport => viewport,
       connect(send) {
         send({ type: 'offer', sdp: 'v=0' })
         return { receive, close }
@@ -91,7 +101,6 @@ describe('浏览器开发页来源', () => {
       })
       try {
         expect(browser.state.viewerCount).toBe(1)
-        expect(browser.requireSession().frames.hasSubscribers).toBe(false)
         await vi.waitFor(() => expect(received).toHaveBeenCalledWith(JSON.stringify({ type: 'offer', sdp: 'v=0' })))
         const answer = JSON.stringify({ type: 'answer', sdp: 'v=0' })
         media.send(answer)
@@ -107,8 +116,17 @@ describe('浏览器开发页来源', () => {
     }
   })
 
-  it('允许本机默认开发页申请控制票据并接收首帧', async () => {
-    const { app, browser } = await fixture(true)
+  it('允许本机默认开发页按初始视口启动、申请控制票据并发送控制与 resize 指令', async () => {
+    const { app, browser, commands } = await fixture(true, undefined, { viewport: { width: 961, height: 721 } })
+    expect(browser.state.page.viewport).toEqual({ width: 960, height: 720 })
+
+    // 校验 /v1/browser/open 拒绝非法视口或多余字段。
+    const badOpen = await app.inject({
+      method: 'POST', url: '/v1/browser/open', headers: { authorization },
+      payload: { viewport: { width: -10, height: 720 } },
+    })
+    expect(badOpen.statusCode).toBe(400)
+
     const takeover = await app.inject({
       method: 'POST', url: '/v1/browser/takeover', headers: { authorization }, payload: { clientId },
     })
@@ -119,18 +137,18 @@ describe('浏览器开发页来源', () => {
     expect(reply.json().data.codec).toBe('h264')
     const socket = new Socket()
     try {
-      let video: Uint8Array | undefined
-      const connection = await connect(app, reply.json().data as BrowserStreamTicket, devOrigin, socket, {
-        onInit(ws) {
-          ws.binaryType = 'arraybuffer'
-          ws.once('message', (data) => {
-            if (data instanceof ArrayBuffer) video = decodeBrowserStreamFrame(new Uint8Array(data))?.data
-          })
-        },
-      })
+      const connection = await connect(app, reply.json().data as BrowserStreamTicket, devOrigin, socket)
       try {
         expect(browser.state.viewerCount).toBe(1)
-        await vi.waitFor(() => expect(video).toEqual(new Uint8Array(fixtureVideo)))
+        const initialEpoch = browser.state.page.epoch
+        connection.send(JSON.stringify({ pageEpoch: initialEpoch, action: { kind: 'resize', width: 1120, height: 760 } }))
+        await vi.waitFor(() => expect(browser.state.page.viewport).toEqual({ width: 1120, height: 760 }))
+        expect(browser.state.page.epoch).toBe(initialEpoch + 1)
+
+        connection.send(JSON.stringify({ pageEpoch: browser.state.page.epoch, action: { kind: 'text', text: '开发页输入' } }))
+        await vi.waitFor(() => expect(commands).toContainEqual(expect.objectContaining({
+          method: 'Input.insertText', params: { text: '开发页输入' },
+        })))
       } finally {
         connection.terminate()
       }
@@ -161,31 +179,28 @@ describe('浏览器开发页来源', () => {
     expect(reply.json().code).toBe(getGatewayHttpError('FORBIDDEN_CORS').code)
   })
 
-  it('采集中断后拒绝新票据和接管，保留原租约的释放入口', async () => {
+  it('媒体运行故障后回收会话，拒绝新票据、接管与残留票据升级并保留故障诊断', async () => {
     const { app, browser, failVideo } = await fixture(true)
     const takeover = () => app.inject({
       method: 'POST', url: '/v1/browser/takeover', headers: { authorization }, payload: { clientId },
     })
-    const leaseEpoch = (await takeover()).json().data.leaseEpoch
+    await takeover()
     const pending = (await issue(app, devOrigin)).json().data as BrowserStreamTicket
-    failVideo()
+    failVideo('video-capture-failed')
+    await vi.waitFor(() => expect(browser.state.status).toBe('error'))
     expect(browser.state).toMatchObject({
-      status: 'running', environment: { videoCodecs: [], issues: ['video-capture-failed'] },
+      status: 'error', environment: { videoCodecs: [], issues: ['video-capture-failed'] },
     })
-    const unavailable = getGatewayHttpError('BROWSER_NOT_AVAILABLE').code
-    expect((await issue(app, devOrigin)).json().code).toBe(unavailable)
-    expect((await takeover()).json().code).toBe(unavailable)
+    const notRunning = getGatewayHttpError('BROWSER_NOT_RUNNING').code
+    expect((await issue(app, devOrigin)).json().code).toBe(notRunning)
+    expect((await takeover()).json().code).toBe(notRunning)
     const socket = new Socket()
     try {
-      await expect(connect(app, pending, devOrigin, socket)).rejects.toThrow('Unexpected server response: 503')
+      await expect(connect(app, pending, devOrigin, socket)).rejects.toThrow('Unexpected server response: 409')
       expect(browser.state.viewerCount).toBe(0)
     } finally {
       socket.destroy()
     }
-    const release = await app.inject({
-      method: 'POST', url: '/v1/browser/release', headers: { authorization }, payload: { clientId, leaseEpoch },
-    })
-    expect(release.statusCode).toBe(200)
   })
 
   it('只接受 H.264 并拒绝其他编码', async () => {

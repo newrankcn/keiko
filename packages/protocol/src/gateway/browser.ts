@@ -7,8 +7,8 @@ export type BrowserDownloadSource = 'china' | 'global'
 /** 内置托管浏览器在线安装任务状态。 */
 export type BrowserInstallStatus = 'idle' | 'downloading' | 'verifying' | 'extracting' | 'failed'
 
-/** 默认使用 Selkies，仅显式选择 FFmpeg 时启用回滚后端。切换后需重启 Gateway。 */
-export type BrowserVideoBackend = 'ffmpeg' | 'selkies'
+/** 托管浏览器使用 Selkies 原生 Wayland + WebRTC 推流；保留字段以便协议版本校验与历史配置兼容。 */
+export type BrowserVideoBackend = 'selkies'
 
 /** 媒体入口指向反代的公网 UDP 地址。内网端口始终从实际监听端口派生。 */
 export interface BrowserSelkiesSettings {
@@ -45,8 +45,6 @@ export type BrowserEnvironmentIssue =
   | 'executable-invalid'
   | 'browser-incompatible'
   | 'interactive-session-required'
-  | 'virtual-display-missing'
-  | 'video-encoder-missing'
   | 'selkies-public-ip-missing'
   | 'selkies-not-found'
   | 'selkies-version-unsupported'
@@ -146,6 +144,35 @@ export interface BrowserTabView {
 export interface BrowserViewport {
   readonly width: number
   readonly height: number
+}
+
+/** 托管浏览器默认初始视口与自适应边界；宽高按偶数对齐以满足 H.264 编码约束。 */
+export const BROWSER_VIEWPORT_DEFAULT: BrowserViewport = { width: 1280, height: 800 }
+export const BROWSER_VIEWPORT_MIN_WIDTH = 320
+export const BROWSER_VIEWPORT_MIN_HEIGHT = 240
+export const BROWSER_VIEWPORT_MAX_WIDTH = 1920
+export const BROWSER_VIEWPORT_MAX_HEIGHT = 1200
+
+function alignBrowserViewportAxis(value: number, min: number, max: number): number {
+  const clamped = Math.min(max, Math.max(min, Math.round(value)))
+  const even = clamped - (clamped % 2)
+  return Math.max(min, even)
+}
+
+/** 将目标尺寸规范化为受控偶数视口；超出上限时按比例缩放以保持宽高比，非法尺寸返回 null。 */
+export function normalizeBrowserViewport(viewport: BrowserViewport): BrowserViewport | null {
+  const { width, height } = viewport
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null
+  const scale = Math.min(1, BROWSER_VIEWPORT_MAX_WIDTH / width, BROWSER_VIEWPORT_MAX_HEIGHT / height)
+  return {
+    width: alignBrowserViewportAxis(width * scale, BROWSER_VIEWPORT_MIN_WIDTH, BROWSER_VIEWPORT_MAX_WIDTH),
+    height: alignBrowserViewportAxis(height * scale, BROWSER_VIEWPORT_MIN_HEIGHT, BROWSER_VIEWPORT_MAX_HEIGHT),
+  }
+}
+
+/** 启动共享浏览器时的可选初始视口；省略时按默认 1280×800 初始化。 */
+export interface BrowserOpenInput {
+  readonly viewport?: BrowserViewport
 }
 
 /** 网页脚本对话框，不包含浏览器或系统原生窗口。 */
@@ -286,6 +313,7 @@ export type BrowserControlAction =
   | { readonly kind: 'go-forward' }
   | { readonly kind: 'reload' }
   | { readonly kind: 'stop-loading' }
+  | { readonly kind: 'resize'; readonly width: number; readonly height: number }
   | { readonly kind: 'dialog'; readonly accept: boolean; readonly promptText?: string }
 
 /** 坐标以当前页面 CSS 像素计；修饰符掩码依次为 Alt=1、Ctrl=2、Meta=4、Shift=8。 */
@@ -309,60 +337,3 @@ export type BrowserStreamServerMessage =
 /** 接管连接单条 JSON 消息与粘贴/复制文本的 UTF-8 字节上限。 */
 export const BROWSER_CONTROL_MAX_BYTES = 32 * 1024
 export const BROWSER_INPUT_TEXT_MAX_BYTES = 8 * 1024
-
-/** 同一页面代际内的画面顺序与用于坐标映射的 viewport，像素尺寸从解码帧获得。 */
-export interface BrowserFrameHeader extends BrowserViewport {
-  readonly pageEpoch: number
-  readonly sequence: number
-}
-
-/** 单个 H.264 访问单元，关键帧携带解码所需的 SPS 和 PPS。 */
-export interface BrowserStreamFrame extends BrowserFrameHeader {
-  readonly codec: BrowserStreamCodec
-  readonly keyFrame: boolean
-  readonly data: Uint8Array
-}
-
-/** WebSocket 单条画面有效载荷上限；Gateway 与 Web 解码共用。 */
-export const BROWSER_FRAME_MAX_VIDEO_BYTES = 2 * 1024 * 1024
-
-// v2 数据包：版本 (u8=2)、标志位 (u8, bit0=keyFrame)、页面代际 (u32)、序号 (u32)、CSS 宽高 (u16 × 2)，后接 Annex-B H.264 帧。
-const VIDEO_FRAME_VERSION = 2
-const VIDEO_FRAME_HEADER_BYTES = 14
-const VIDEO_FRAME_FLAG_KEYFRAME = 1
-
-function fits(value: number, max: number): boolean {
-  return Number.isInteger(value) && value > 0 && value <= max
-}
-
-function isFrameHeader(header: BrowserFrameHeader): boolean {
-  return fits(header.pageEpoch, 0xffffffff) && fits(header.sequence, 0xffffffff) &&
-    fits(header.width, 0xffff) && fits(header.height, 0xffff)
-}
-
-/** 为单帧 Annex-B H.264 Access Unit 封装 v2 二进制头；空帧、超限或无效元数据时返回 null。 */
-export function encodeBrowserVideoFrame(header: BrowserFrameHeader, data: Uint8Array, keyFrame: boolean): Uint8Array | null {
-  if (!isFrameHeader(header) || data.length === 0 || data.length > BROWSER_FRAME_MAX_VIDEO_BYTES) return null
-  const bytes = new Uint8Array(VIDEO_FRAME_HEADER_BYTES + data.length)
-  const view = new DataView(bytes.buffer)
-  view.setUint8(0, VIDEO_FRAME_VERSION)
-  view.setUint8(1, keyFrame ? VIDEO_FRAME_FLAG_KEYFRAME : 0)
-  view.setUint32(2, header.pageEpoch)
-  view.setUint32(6, header.sequence)
-  view.setUint16(10, header.width)
-  view.setUint16(12, header.height)
-  bytes.set(data, VIDEO_FRAME_HEADER_BYTES)
-  return bytes
-}
-
-/** 校验 H.264 v2 帧头与长度，成功时返回原数组的载荷视图，其他格式返回 null。 */
-export function decodeBrowserStreamFrame(bytes: Uint8Array): BrowserStreamFrame | null {
-  if (bytes[0] !== VIDEO_FRAME_VERSION || bytes.length < VIDEO_FRAME_HEADER_BYTES + 1) return null
-  const flags = bytes[1]!
-  if ((flags & ~VIDEO_FRAME_FLAG_KEYFRAME) !== 0) return null
-  const view = new DataView(bytes.buffer, bytes.byteOffset, VIDEO_FRAME_HEADER_BYTES)
-  const header = { pageEpoch: view.getUint32(2), sequence: view.getUint32(6), width: view.getUint16(10), height: view.getUint16(12) }
-  const data = bytes.subarray(VIDEO_FRAME_HEADER_BYTES)
-  if (!isFrameHeader(header) || data.length > BROWSER_FRAME_MAX_VIDEO_BYTES) return null
-  return { ...header, codec: 'h264', keyFrame: (flags & VIDEO_FRAME_FLAG_KEYFRAME) !== 0, data }
-}

@@ -85,19 +85,18 @@ async function closeChrome(child, cdp, hasExited, onCleanup) {
 }
 
 /** 每次只运行本探针创建的浏览器，等待退出；无法确认退出时保留临时 Profile 以便诊断。 */
-async function withChrome(executable, root, verify, onCleanup, videoSource) {
+async function withChrome(executable, root, verify, onCleanup) {
   abort.signal.throwIfAborted()
   const child = spawn(executable, [
     `--user-data-dir=${path.join(root, 'profile')}`, '--remote-debugging-pipe',
     '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
     '--disable-component-update', '--disable-sync', '--disable-breakpad', '--disable-background-mode',
+    '--disable-infobars', '--test-type=gpu',
     '--window-size=1280,800',
-    ...(platform === 'linux' ? ['--window-position=0,0', '--ozone-platform=x11', '--disable-dev-shm-usage', '--password-store=basic'] : []),
-    ...(videoSource ? ['--kiosk'] : []),
+    ...(platform === 'linux' ? ['--disable-dev-shm-usage', '--password-store=basic'] : []),
     'about:blank',
   ], {
     cwd: root, shell: false, windowsHide: false, detached: platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
-    ...(videoSource ? { env: { ...process.env, DISPLAY: videoSource.display, XAUTHORITY: videoSource.xauthPath } } : {}),
   })
   onCleanup(false)
   let exited = false
@@ -179,136 +178,14 @@ async function openTab(cdp, url) {
   return { targetId, sessionId }
 }
 
-/** 用已构建的页面服务验证真实 Chrome 上的票据、帧和接管。默认单机探针仍可直接执行源码。 */
-async function verifyGatewaySession(cdp, url, videoSource) {
-  const { BrowserPageSession } = await import('../dist/infrastructure/browser/page-session.js')
-  const { parseBrowserControlInput } = await import('../dist/infrastructure/browser/control-input.js')
-  const { decodeBrowserStreamFrame } = await import('@keiko/protocol/gateway')
-  const session = new BrowserPageSession(cdp, () => undefined, { videoSource })
-  const origin = new URL(url).origin
-  const operator = { userId: 'operator', label: '探针操作者', authenticationId: 'probe', permits: () => true }
-  const viewer = { userId: 'viewer', label: '探针观察者', authenticationId: 'probe-viewer', permits: mode => mode === 'view' }
-  let latest
-  let firstFrame
-  try {
-    await session.start()
-    const first = session.page.activeTabId
-    assert(first, '页面服务未接入首个标签')
-    const { ticket: viewTicket } = session.access.issue(viewer, { purpose: 'stream', clientId: 'viewer', mode: 'view' }, origin)
-    const view = session.access.connect(viewTicket, origin, () => undefined)
-    const begin = performance.now()
-    session.frames.subscribe({
-      bufferedAmount: 0,
-      send: packet => {
-        latest = decodeBrowserStreamFrame(packet)
-        if (latest && !firstFrame) {
-          firstFrame = { firstFrameMs: Math.round(performance.now() - begin), firstFrameBytes: latest.data.length, keyFrame: latest.keyFrame }
-        }
-      },
-      close: () => undefined,
-    })
-    const frame = () => {
-      if (!session.videoAvailable) throw new Error('H.264 采集失败')
-      return latest?.pageEpoch === session.page.epoch && latest
-    }
-    await waitFor(frame, '页面服务未收到首帧', abort.signal)
-    assert.equal(firstFrame.keyFrame, true, 'H.264 首帧必须是关键帧')
-    const controller = async (clientId, force = false) => {
-      const { leaseEpoch } = await session.access.takeover(operator, { clientId, force })
-      const { ticket } = session.access.issue(operator, { purpose: 'stream', clientId, mode: 'control', leaseEpoch }, origin)
-      const control = session.access.connect(ticket, origin, () => undefined)
-      return (action, pageEpoch = session.page.epoch) => session.control(control.id, parseBrowserControlInput(JSON.stringify({ action, pageEpoch })))
-    }
-    const send = await controller('control-one')
-    await assert.rejects(session.control(view.id, { pageEpoch: session.page.epoch, action: { kind: 'new-tab' } }), { code: 'BROWSER_TAKEOVER_REQUIRED' })
-    const oldEpoch = session.page.epoch
-    await send({ kind: 'navigate', url })
-    await assert.rejects(send({ kind: 'text', text: '过期输入' }, oldEpoch), { code: 'BROWSER_PAGE_CHANGED' })
-    const { sessionId: inspector } = await cdp.send('Target.attachToTarget', { targetId: first, flatten: true })
-    await waitFor(() => evaluate(cdp, inspector, 'Boolean(document.querySelector("#prompt"))'), '页面服务测试页未就绪', abort.signal)
-    await waitFor(frame, '页面服务导航后未收到画面', abort.signal)
-    await clickPage(cdp, inspector, '#text', send)
-    await send({ kind: 'text', text: '中文页面服务' })
-    assert.equal(await evaluate(cdp, inspector, 'document.querySelector("#text").value'), '中文页面服务')
-
-    await Promise.all([
-      clickPage(cdp, inspector, '#prompt', send),
-      (async () => {
-        await waitFor(() => session.page.dialog?.type === 'prompt', '页面服务未收到提示框', abort.signal)
-        await send({ kind: 'dialog', accept: true, promptText: '手工确认' })
-      })(),
-    ])
-    assert.equal(await evaluate(cdp, inspector, 'document.body.dataset.prompt'), '手工确认')
-    await waitFor(frame, '关闭对话框后未收到画面', abort.signal)
-    const [, next] = await Promise.all([
-      clickPage(cdp, inspector, '#prompt', send),
-      (async () => {
-        await waitFor(() => session.page.dialog?.type === 'prompt', '抢占前未收到提示框', abort.signal)
-        return controller('control-two', true)
-      })(),
-    ])
-    assert.equal(await evaluate(cdp, inspector, 'document.body.dataset.prompt'), 'null')
-    await assert.rejects(send({ kind: 'text', text: '过期控制者' }), { code: 'BROWSER_TAKEOVER_REQUIRED' })
-    await next({ kind: 'new-tab' })
-    const secondTab = session.page.activeTabId
-    assert(secondTab && secondTab !== first)
-    await waitFor(frame, '新标签未出帧', abort.signal)
-    await next({ kind: 'activate-tab', tabId: first })
-    assert.equal(session.page.activeTabId, first)
-    await waitFor(frame, '切回原标签后未出帧', abort.signal)
-
-    // 验证导航历史后退、前进、刷新与关闭标签（含关闭最后标签自动补空白页）。
-    const secondUrl = `${url}/page-2`
-    await next({ kind: 'navigate', url: secondUrl })
-    await waitFor(() => session.page.tabs.find(tab => tab.id === first)?.url === secondUrl && session.page.canGoBack, '二次导航后未更新可后退状态', abort.signal)
-    await waitFor(frame, '二次导航后未出帧', abort.signal)
-    await next({ kind: 'go-back' })
-    await waitFor(() => session.page.tabs.find(tab => tab.id === first)?.url === `${url}/` && session.page.canGoForward, '后退后未恢复原页与可前进状态', abort.signal)
-    await waitFor(frame, '后退后未出帧', abort.signal)
-    await next({ kind: 'go-forward' })
-    await waitFor(() => session.page.tabs.find(tab => tab.id === first)?.url === secondUrl, '前进后未到达目标页', abort.signal)
-    await waitFor(frame, '前进后未出帧', abort.signal)
-    await next({ kind: 'reload' })
-    await waitFor(() => evaluate(cdp, inspector, 'Boolean(document.querySelector("#popup"))'), '刷新后页面未就绪', abort.signal)
-    await waitFor(frame, '刷新后未出帧', abort.signal)
-
-    // 验证 target="_blank" 打开新标签时自动跟随。
-    await clickPage(cdp, inspector, '#popup', next)
-    await waitFor(() => session.page.activeTabId !== first && session.page.activeTabId !== secondTab &&
-      session.page.tabs.find(tab => tab.id === session.page.activeTabId)?.url === `${url}/popup`, '新窗口链接未自动跟随', abort.signal)
-    const popupTab = session.page.activeTabId
-    await waitFor(frame, '新窗口标签未出帧', abort.signal)
-
-    // 关闭多余标签，并验证关闭最后一个标签后自动创建并切换空白页。
-    await next({ kind: 'close-tab', tabId: popupTab })
-    await waitFor(frame, '关闭弹窗标签后相邻标签未出帧', abort.signal)
-    await next({ kind: 'close-tab', tabId: secondTab })
-    await waitFor(frame, '关闭第二标签后原标签未出帧', abort.signal)
-    assert.deepEqual(session.page.tabs.map(tab => tab.id), [first])
-    await next({ kind: 'close-tab', tabId: first })
-    assert.equal(session.page.tabs.length, 1)
-    assert.notEqual(session.page.activeTabId, first)
-    assert.equal(session.page.tabs[0].url, 'about:blank')
-    await waitFor(frame, '关闭最后一个标签后新空白页未出帧', abort.signal)
-    return firstFrame
-  } finally {
-    await session.close()
-  }
-}
-
 async function probe() {
   const args = process.argv.slice(2)
-  const gatewaySession = args[0] === '--gateway-session'
-  if (gatewaySession) args.shift()
   if (!['darwin', 'linux', 'win32'].includes(platform) || args.length > 1 || args[0]?.startsWith('--')) {
-    throw new Error('用法：node probe-browser-cdp.mjs [--gateway-session] [Chrome 绝对路径]')
+    throw new Error('用法：node probe-browser-cdp.mjs [Chrome 绝对路径]')
   }
-  if (gatewaySession && (platform !== 'linux' || arch !== 'x64')) throw new Error('共享页面 H.264 探针需要 Linux x64、Xvfb 和 FFmpeg')
   if (platform === 'linux' && process.getuid() === 0) throw new Error('请使用非 root 用户运行；探针不会关闭 Chrome 沙箱')
   const executable = await findChrome(args[0])
   const root = await mkdtemp(path.join(tmpdir(), 'keiko-browser-probe-'))
-  let display
-  let videoSource
   let safeToClean = true
   const trackChrome = (stopped) => { safeToClean = stopped }
   const server = createServer((_request, response) => {
@@ -316,15 +193,6 @@ async function probe() {
     response.end(fixture)
   })
   try {
-    if (gatewaySession) {
-      // 探针只读取自己创建的私有显示，绝不采集调用方的 DISPLAY。
-      const { detectLinuxXvfb, detectLinuxVideoEncoder } = await import('../dist/infrastructure/browser/environment.js')
-      const { startPrivateXvfb } = await import('../dist/infrastructure/browser/process.js')
-      const [xvfb, ffmpegExecutable] = await Promise.all([detectLinuxXvfb(), detectLinuxVideoEncoder()])
-      if (!xvfb || !ffmpegExecutable) throw new Error('找不到 Xvfb 或支持 x11grab 和 libx264 的 FFmpeg')
-      display = await startPrivateXvfb(xvfb, root, path.join(root, 'probe.auth'))
-      videoSource = { display: display.display, xauthPath: display.xauthPath, width: 1280, height: 800, ffmpegExecutable }
-    }
     const listening = once(server, 'listening')
     server.listen(0, '127.0.0.1')
     await listening
@@ -340,18 +208,16 @@ async function probe() {
       assert(targetInfos.some(target => target.type === 'page' && target.targetId === second.targetId))
       await cdp.send('Target.activateTarget', { targetId: first.targetId })
       return input
-    }, trackChrome, videoSource)
+    }, trackChrome)
     await withChrome(executable, root, async cdp => {
       const { sessionId } = await openTab(cdp, url)
       assert.equal(await evaluate(cdp, sessionId, 'localStorage.getItem("keiko-probe")'), 'persisted')
-    }, trackChrome, videoSource)
-    const video = gatewaySession
-      ? await withChrome(executable, root, cdp => verifyGatewaySession(cdp, url, videoSource), trackChrome, videoSource)
-      : undefined
+    }, trackChrome)
     abort.signal.throwIfAborted()
-    return { platform, arch, os: version(), kernel: release(), ...sample, pageInput: true, persisted: true,
-      ...(video ? { gatewaySession: true, video } : {}),
-      exitCheck: platform === 'win32' ? 'root-process-only' : 'root-and-process-group' }
+    return {
+      platform, arch, os: version(), kernel: release(), ...sample, pageInput: true, persisted: true,
+      exitCheck: platform === 'win32' ? 'root-process-only' : 'root-and-process-group',
+    }
   } finally {
     try {
       if (server.listening) {
@@ -361,7 +227,6 @@ async function probe() {
         await closing
       }
     } finally {
-      await display?.close()
       if (safeToClean) await rm(root, { recursive: true, force: true, maxRetries: 3 })
       else console.error(`未确认退出，保留本次探针临时目录：${root}`)
     }
