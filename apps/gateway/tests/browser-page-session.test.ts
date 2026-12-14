@@ -431,4 +431,41 @@ describe('BrowserPageSession', () => {
       pipe.close()
     }
   })
+
+  it('does not disconnect the CDP pipe when an out-of-band cursor probe times out on a busy page', async () => {
+    const { session, pipe, commands, reply, connect, intercept } = browser({ hostPlatform: 'linux' })
+    let stalledCursorEval: Command | undefined
+    intercept(command => {
+      if (command.method === 'Runtime.evaluate' && String(command.params?.expression ?? '').includes('elementFromPoint')) {
+        stalledCursorEval = command
+        return true
+      }
+      return false
+    })
+    let unregister: (() => void) | undefined
+    try {
+      await session.start()
+      const { streamId, control } = await connect('busy-page-client')
+      unregister = session.registerControlEvents(streamId, () => undefined)
+      vi.useFakeTimers()
+      await control({ kind: 'pointer', phase: 'move', x: 100, y: 120, buttons: 0, modifiers: 0 })
+      await vi.advanceTimersByTimeAsync(150)
+      expect(stalledCursorEval).toBeDefined()
+
+      await vi.advanceTimersByTimeAsync(1_100)
+      expect(pipe.signal.aborted).toBe(false)
+
+      // 主线程恢复后返回迟到的光标探测结果，不触发协议错误，后续输入保持正常。
+      reply(stalledCursorEval!, { result: { value: 'pointer' } })
+      expect(pipe.signal.aborted).toBe(false)
+
+      await control({ kind: 'text', text: '继续操作' })
+      expect(commands).toContainEqual(expect.objectContaining({ method: 'Input.insertText', params: { text: '继续操作' } }))
+    } finally {
+      vi.useRealTimers()
+      unregister?.()
+      await session.close()
+      pipe.close()
+    }
+  })
 })

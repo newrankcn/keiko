@@ -130,6 +130,7 @@ describe('BrowserCdpPipe', () => {
     const timedOut = expect(pipe.send('Browser.getVersion')).rejects.toThrow('命令超时')
     await vi.advanceTimersByTimeAsync(8_000)
     await timedOut
+    expect(pipe.failureDetail).toMatchObject({ stage: 'command-timeout', method: 'Browser.getVersion', timeoutMs: 8_000 })
     await expect(pipe.send('Browser.getVersion')).rejects.toThrow('命令超时')
     expect(outgoing.destroyed).toBe(true)
 
@@ -137,5 +138,50 @@ describe('BrowserCdpPipe', () => {
     const pending = expect(replacement.pipe.send('Browser.getVersion')).rejects.toThrow('管道已关闭')
     replacement.incoming.end()
     await pending
+    expect(replacement.pipe.failureDetail).toMatchObject({ stage: 'stream-end', stream: 'read' })
+  })
+
+  it('keeps the pipe alive on soft timeouts, absorbs late replies and caps backlogged probes without blocking normal commands', async () => {
+    vi.useFakeTimers()
+    const { pipe, incoming } = endpoint()
+    try {
+      const slowProbe = expect(
+        pipe.send('Runtime.evaluate', { expression: '1' }, 'page-1', { timeoutMs: 1_000, softTimeout: true }),
+      ).rejects.toThrow('旁路调试命令超时')
+      await vi.advanceTimersByTimeAsync(1_000)
+      await slowProbe
+      expect(pipe.signal.aborted).toBe(false)
+
+      // 迟到响应与已解绑会话的 -32001 错误均应被静默吸收，不熔断管道。
+      const detachedProbe = expect(
+        pipe.send('Runtime.evaluate', { expression: '2' }, 'page-2', { timeoutMs: 1_000, softTimeout: true }),
+      ).rejects.toThrow('旁路调试命令超时')
+      await vi.advanceTimersByTimeAsync(1_000)
+      await detachedProbe
+      incoming.write(Buffer.concat([
+        record({ id: 1, sessionId: 'page-1', result: { result: { value: 'pointer' } } }),
+        record({ id: 2, error: { code: -32001, message: 'Session with given id not found.' } }),
+      ]))
+      expect(pipe.signal.aborted).toBe(false)
+
+      // 同一页面连续 4 次旁路探测未回复后拒绝继续堆积，但正常控制命令仍可正常发送。
+      const backlogged: Promise<void>[] = []
+      for (let i = 0; i < 4; i++) {
+        backlogged.push(expect(
+          pipe.send('Runtime.evaluate', { expression: String(i) }, 'page-1', { timeoutMs: 500, softTimeout: true }),
+        ).rejects.toThrow('旁路调试命令超时'))
+      }
+      await vi.advanceTimersByTimeAsync(500)
+      await Promise.all(backlogged)
+      await expect(
+        pipe.send('Runtime.evaluate', { expression: 'overflow' }, 'page-1', { timeoutMs: 500, softTimeout: true }),
+      ).rejects.toThrow('旁路调试命令积压')
+
+      const normal = pipe.send('Browser.getVersion')
+      incoming.write(record({ id: 7, result: { product: 'Chrome/159.0.8154.59' } }))
+      await expect(normal).resolves.toEqual({ product: 'Chrome/159.0.8154.59' })
+    } finally {
+      pipe.close()
+    }
   })
 })

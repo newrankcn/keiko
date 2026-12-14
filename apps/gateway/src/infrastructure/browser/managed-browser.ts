@@ -485,7 +485,16 @@ export class ManagedBrowser {
       )
       const owner: BrowserSessionOwner = { process, session, failed: false }
       this.current = owner
-      process.cdp.signal.addEventListener('abort', failed, { once: true })
+      process.cdp.signal.addEventListener('abort', () => {
+        if (this.current === owner && this.status === 'running' && !owner.failed && !this.stopping) {
+          const reason: unknown = process.cdp.signal.reason
+          this.logger?.log('error', 'ManagedBrowser', '托管浏览器调试通道运行中断开，正在回收实例', {
+            reason: reason instanceof Error ? reason.message : String(reason ?? 'unknown'),
+            ...(process.cdp.failureDetail ? { detail: process.cdp.failureDetail } : {}),
+          })
+        }
+        failed()
+      }, { once: true })
       if (this.draining || this.stopping || owner.failed) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
       await process.verify()
       if (this.draining || this.stopping || owner.failed) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
