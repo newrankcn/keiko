@@ -89,9 +89,9 @@ it('单路画面连接接收 H.264 二进制帧、测速填充包、文本事件
   expect(onCursor).toHaveBeenCalledExactlyOnceWith('pointer')
 
   StreamSocket.current.dispatchEvent(new MessageEvent('message', {
-    data: JSON.stringify({ type: 'stats', targetBitrateKbps: 4400, maxBitrateKbps: 5000, viewerCount: 1 }),
+    data: JSON.stringify({ type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1 }),
   }))
-  expect(onStats).toHaveBeenCalledExactlyOnceWith({ type: 'stats', targetBitrateKbps: 4400, maxBitrateKbps: 5000, viewerCount: 1 })
+  expect(onStats).toHaveBeenCalledExactlyOnceWith({ type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1 })
 
   const payload = new Uint8Array([0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f])
   const packet = buildVideoPacket({ keyFrame: true, frameId: 42, pageEpoch: 7, width: 1280, height: 800, payload })

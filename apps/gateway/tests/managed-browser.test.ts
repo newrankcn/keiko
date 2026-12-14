@@ -6,7 +6,7 @@ import { createManagedBrowserFixture, createMockBrowserMedia, fixtureExecutable 
 
 const actor = { userId: 'test', label: '测试用户', authenticationId: 'auth', permits: () => true }
 const origin = 'https://example.com'
-const defaultSelkies = { selkies: { maxBitrateKbps: 5000 } } as const
+const defaultSelkies = { selkies: {} } as const
 
 const fixtures = new Set<{ browser: ManagedBrowser; dispose: () => void }>()
 function fixture(
@@ -41,7 +41,7 @@ describe('ManagedBrowser lifecycle', () => {
       resize: vi.fn(async (viewport: { width: number; height: number }) => viewport),
     }
     const createMedia = vi.fn(() => media)
-    const settings = { maxBitrateKbps: 5000 }
+    const settings = { executablePath: '/example/selkies' }
     const { browser, discover, cleanup, launch } = fixture({ selkies: settings }, {
       createMedia,
     })
@@ -53,7 +53,7 @@ describe('ManagedBrowser lifecycle', () => {
     expect(state.videoBackend).toBe('selkies')
     expect(state.page.viewport).toEqual({ width: 960, height: 720 })
     expect(createMedia).toHaveBeenCalledWith(
-      expect.objectContaining({ maxBitrateKbps: 5000 }),
+      { executable: '/example/selkies' },
       { width: 960, height: 720 },
       expect.any(Function),
     )
@@ -183,7 +183,7 @@ describe('ManagedBrowser lifecycle', () => {
     const stopped = browser.stop()
     discovered.resolve({
       environment,
-      selkies: { executable: '/example/selkies', maxBitrateKbps: 5000 },
+      selkies: { executable: '/example/selkies' },
       candidates: [{ view: environment.browsers[0]!, executable: fixtureExecutable }],
       baseIssues: [],
       interactive: true,
@@ -264,7 +264,7 @@ describe('ManagedBrowser lifecycle', () => {
       isSystemDefault: false,
     }
     const multiDiscovery: BrowserDiscovery = {
-      selkies: { executable: '/example/selkies', maxBitrateKbps: 5000 },
+      selkies: { executable: '/example/selkies' },
       environment: {
         platform: 'linux', arch: 'x64', osVersion: '6.8.0',
         selkies: { version: '2.3.0', maxBitrateKbps: 5000 },
@@ -313,7 +313,7 @@ describe('ManagedBrowser lifecycle', () => {
       isSystemDefault: false,
     }
     const linuxDiscovery: BrowserDiscovery = {
-      selkies: { executable: '/example/selkies', maxBitrateKbps: 5000 },
+      selkies: { executable: '/example/selkies' },
       environment: {
         platform: 'linux', arch: 'x64', osVersion: '6.8.0',
         distribution: { id: 'ubuntu', versionId: '24.04' },
@@ -385,7 +385,7 @@ describe('ManagedBrowser lifecycle', () => {
     const base = fixture(defaultSelkies)
     const managed = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), defaultSelkies, {
       discover: async () => ({
-        selkies: { executable: '/example/selkies', maxBitrateKbps: 5000 },
+        selkies: { executable: '/example/selkies' },
         environment: {
           platform: 'linux', arch: 'x64', osVersion: '6.8.0',
           distribution: { id: 'ubuntu', versionId: '24.04' },

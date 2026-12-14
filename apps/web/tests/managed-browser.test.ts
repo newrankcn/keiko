@@ -223,7 +223,7 @@ function pointerFixture() {
   const input = createBrowserPointerInput(send, active, error)
   const down = () => input.down(pointerEvent(5), { x: 5, y: 10, modifiers: 0 }, viewport.pageEpoch)
   const move = (x: number, props?: Partial<PointerEvent>) => input.move(pointerEvent(x, props), rect, viewport)
-  return { input, sent, send, active, error, down, move }
+  return { input, sent, send, active, error, down, move, rect, viewport }
 }
 
 describe('托管浏览器输入合并与编解码协商', () => {
@@ -292,6 +292,67 @@ describe('托管浏览器输入合并与编解码协商', () => {
       ['move', 30, 10, 1], ['move', 40, 15, 1], ['up', 40, 15, 0],
     ])
     expect(active.mock.calls).toEqual([[true], [false]])
+  })
+
+  it('原始移动和随后合并的 pointermove 不重复回描，普通移动仍能独立采样', () => {
+    const { input, down, move, sent } = pointerFixture()
+    down()
+    const samples = [pointerEvent(10), pointerEvent(15, { clientY: 30 }), pointerEvent(20)]
+    move(20, { type: 'pointerrawupdate', getCoalescedEvents: () => samples })
+    move(25, { type: 'pointerrawupdate' })
+    move(25, { type: 'pointermove', getCoalescedEvents: () => [...samples, pointerEvent(25)] })
+    move(30, { type: 'pointermove', getCoalescedEvents: () => [] })
+    vi.advanceTimersByTime(4)
+    input.finish(1)
+    expect(sent).toEqual([
+      ['down', 5, 10, 1], ['move', 10, 10, 1], ['move', 15, 30, 1],
+      ['move', 20, 10, 1], ['move', 25, 10, 1], ['move', 30, 10, 1], ['up', 30, 10, 0],
+    ])
+  })
+
+  it('捕获失败仍由窗口跟踪同一指针，画布外松键保留末点并撤销监听', () => {
+    const { input, down, rect, viewport, sent } = pointerFixture()
+    const target = new EventTarget()
+    vi.stubGlobal('window', target)
+    const emit = (type: string, x: number, buttons: number, pointerId = 1) => {
+      target.dispatchEvent(Object.assign(new Event(type), { pointerId, clientX: x, clientY: 10, buttons }))
+    }
+    const node = {
+      setPointerCapture: () => { throw new Error('capture failed') },
+    } as unknown as HTMLCanvasElement
+    try {
+      down()
+      input.capture(node, () => rect, viewport)
+      emit('pointermove', 20, 1)
+      emit('pointerup', 30, 0, 2)
+      emit('pointermove', 60, 1)
+      emit('pointerup', 130, 0)
+      emit('pointermove', 80, 0)
+      vi.advanceTimersByTime(50)
+      expect(sent).toEqual([
+        ['down', 5, 10, 1], ['move', 20, 10, 1], ['move', 60, 10, 1],
+        ['move', 99, 10, 1], ['up', 99, 10, 0],
+      ])
+      down()
+      input.capture(node, () => rect, viewport)
+      input.reset()
+      emit('pointerup', 50, 0)
+      emit('pointermove', 40, 0)
+      vi.advanceTimersByTime(50)
+      expect(sent).toHaveLength(6)
+    } finally {
+      input.reset()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('失去按键状态时只在最后有效点收笔，不把悬停坐标当成拖动末点', () => {
+    const { input, down, move, sent } = pointerFixture()
+    down()
+    move(20, { type: 'pointerrawupdate' })
+    move(0, { type: 'pointermove', clientY: 0, buttons: 0 })
+    input.finish(1)
+    expect(sent).toEqual([['down', 5, 10, 1], ['move', 20, 10, 1], ['up', 20, 10, 0]])
   })
 
   it('高频采样保留拐角，失焦只在最后有效坐标松开', () => {

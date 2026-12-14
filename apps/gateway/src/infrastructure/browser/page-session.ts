@@ -17,8 +17,9 @@ const CURSOR_PROBE_DEBOUNCE_MS = 150
 const CURSOR_PROBE_WHEEL_SUPPRESS_MS = 300
 const WHEEL_DELTA_LIMIT = 10_000
 const PAGE_ENABLE_TIMEOUT_MS = 15_000
-// 每次只允许一个批次在途，给 CDP 的对话框应答和其他页面命令留出余量。
+// 单批以约三个 60 Hz 帧为追赶预算；不取消已发命令，也不丢弃末点。
 const MAX_DRAG_POINTS = 8
+const DRAG_REPLAY_BUDGET_MS = 48
 
 type PointerMove = Extract<BrowserControlAction, { kind: 'pointer' }> & { readonly phase: 'move' }
 
@@ -29,16 +30,12 @@ interface DragBatch {
   received: number
 }
 
-/** 仅在积压时精简路径：首尾必留，优先删去绕行距离最短的中间点，平局时保留较长线段的采样。 */
-function mergeDrag(batch: DragBatch, next: DragBatch): DragBatch {
-  const points = batch.points
-  points.push(...next.points)
-  batch.received += next.received
-  if (points.length <= MAX_DRAG_POINTS) return batch
-  let remove = 1
+/** 从锚点之后删除一个绕行距离最短的中间点，保留终点、转弯和已送达的前缀。 */
+function removeDragSample(points: PointerMove[], anchor: number): void {
+  let remove = anchor + 1
   let leastDetour = Infinity
   let shortest = Infinity
-  for (let i = 1; i < points.length - 1; i++) {
+  for (let i = anchor + 1; i < points.length - 1; i++) {
     const a = points[i - 1]!
     const b = points[i]!
     const c = points[i + 1]!
@@ -51,6 +48,13 @@ function mergeDrag(batch: DragBatch, next: DragBatch): DragBatch {
     }
   }
   points.splice(remove, 1)
+}
+
+/** 队尾只追加新收到的单点，积压时才压缩真实轨迹。 */
+function mergeDrag(batch: DragBatch, next: DragBatch): DragBatch {
+  batch.points.push(...next.points)
+  batch.received += next.received
+  if (batch.points.length > MAX_DRAG_POINTS) removeDragSample(batch.points, 0)
   return batch
 }
 
@@ -410,16 +414,26 @@ export class BrowserPageSession {
     }
   }
 
-  /** 整批复核后按序写入同一 CDP 管道；即使部分命令失败也等其余命令收口，防止松键或交接越过在途输入。 */
+  /** 逐点等待 Chrome 应答，避免同批 mouseMoved 被再次合并；只精简未投递的尾段，松键仍排在末点之后。 */
   private async dispatchDrag(streamId: string, pageEpoch: number, batch: DragBatch): Promise<void> {
     const page = this.attached
     if (!page) throw new BrowserAccessError('BROWSER_PAGE_CHANGED')
     const view = this.page
     for (const action of batch.points) assertBrowserControlPage({ pageEpoch, action }, view)
     const started = performance.now()
-    const results = await Promise.allSettled(batch.points.map(action => sendBrowserPageInput(this.cdp, page.sessionId, action)))
-    const failed = results.find(result => result.status === 'rejected')
-    if (failed) throw failed.reason
+    for (let i = 0; i < batch.points.length; i++) {
+      if (i > 0) {
+        this.access.requireWriter(streamId)
+        if (this.epoch !== pageEpoch || this.attached !== page) throw new BrowserAccessError('BROWSER_PAGE_CHANGED')
+        // 根据本批已完成的 CDP 往返估算还能投递多少点，不用固定 sleep 拖慢快速页面。
+        const now = performance.now()
+        const perPointMs = Math.max(1, (now - started) / i)
+        const remainingMs = DRAG_REPLAY_BUDGET_MS - (now - batch.queuedAt)
+        const capacity = Math.max(1, Math.floor(remainingMs / perPointMs))
+        while (batch.points.length - i > capacity) removeDragSample(batch.points, i - 1)
+      }
+      await sendBrowserPageInput(this.cdp, page.sessionId, batch.points[i]!)
+    }
     if (!this.logger || this.epoch !== pageEpoch) return
     if (this.dragStats?.streamId !== streamId) {
       this.dragStats = { streamId, received: 0, reduced: 0, maxQueueMs: 0, maxDispatchMs: 0 }

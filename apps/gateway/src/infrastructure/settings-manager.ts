@@ -23,10 +23,6 @@ import {
 } from '@keiko/protocol'
 import { expandTilde } from './storage-path.js'
 import { canonicalJsonValue, isExtensionId, validateExtensionSetting, validateExtensionToolSelection, type ExtensionSetting } from '@keiko/protocol/extension/host'
-import {
-  BROWSER_SELKIES_MAX_BITRATE_KBPS,
-  BROWSER_SELKIES_MIN_BITRATE_KBPS,
-} from '@keiko/protocol/gateway'
 import type {
   BrowserSettings,
   ChannelBindingSetting,
@@ -256,23 +252,13 @@ function validateBrowserSettings(value: unknown): void {
     return invalid('browser.videoBackend must be "selkies"')
   }
   const media = value.selkies
-  // 未配置 browser.selkies 时按默认探测路径与 5 Mbps 总出口硬顶运行。
   if (media !== undefined) {
-    if (!isPlainObject(media) || Object.keys(media).some(key => !['executablePath', 'maxBitrateKbps'].includes(key))) {
-      return invalid('browser.selkies must contain only executablePath and maxBitrateKbps')
+    if (!isPlainObject(media) || Object.keys(media).some(key => key !== 'executablePath')) {
+      return invalid('browser.selkies must contain only executablePath')
     }
     const binary = media.executablePath
     if (binary !== undefined && (typeof binary !== 'string' || !path.posix.isAbsolute(binary) || /[\u0000-\u001f\u007f]/.test(binary))) {
       return invalid('browser.selkies.executablePath must be an absolute Linux path without control characters')
-    }
-    const maxBitrateKbps = media.maxBitrateKbps
-    if (maxBitrateKbps !== undefined && (
-      typeof maxBitrateKbps !== 'number' || !Number.isInteger(maxBitrateKbps) ||
-      maxBitrateKbps < BROWSER_SELKIES_MIN_BITRATE_KBPS || maxBitrateKbps > BROWSER_SELKIES_MAX_BITRATE_KBPS
-    )) {
-      return invalid(
-        `browser.selkies.maxBitrateKbps must be an integer between ${BROWSER_SELKIES_MIN_BITRATE_KBPS} and ${BROWSER_SELKIES_MAX_BITRATE_KBPS}`,
-      )
     }
   }
   const executable = value.executablePath
@@ -1034,7 +1020,7 @@ export class SettingsManager {
   }
 
   /**
-   * 加载并严格校验当前配置，不转换或自动回写历史字段。
+   * 加载并严格校验当前配置，兼容忽略已废弃的字段，不自动回写文件。
    * createIfMissing 默认为 true；只读预检传 false，文件缺失时仅返回默认值。
    * @throws KeikoStorageError(SETTINGS_INVALID) 当文件格式非法、未知字段或包含凭据时
    */
@@ -1066,6 +1052,15 @@ export class SettingsManager {
     const normalized = isPlainObject(parsed) && Object.hasOwn(parsed, 'uiComposition')
       ? Object.fromEntries(Object.entries(parsed).filter(([key]) => key !== 'uiComposition'))
       : parsed
+
+    // 仅加载旧文件时丢弃原版本合法的码率值，不接受新写入，也不自动改写磁盘。
+    const media = isPlainObject(normalized) && isPlainObject(normalized.browser) ? normalized.browser.selkies : undefined
+    if (isPlainObject(media)) {
+      const legacy = media.maxBitrateKbps
+      if (typeof legacy === 'number' && Number.isInteger(legacy) && legacy >= 500 && legacy <= 20_000) {
+        delete media.maxBitrateKbps
+      }
+    }
 
     try {
       validateSettingsSchema(normalized)

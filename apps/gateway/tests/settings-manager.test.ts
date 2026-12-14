@@ -37,9 +37,7 @@ describe('SettingsManager browser settings', () => {
     for (const browser of [undefined, {}, { enabled: false, idleShutdownMinutes: 0 }, { videoBackend: 'selkies' }, {
       selkies: {},
     }, {
-      videoBackend: 'selkies', selkies: { maxBitrateKbps: 5000 },
-    }, {
-      videoBackend: 'selkies', selkies: { executablePath: '/opt/selkies', maxBitrateKbps: 3000 },
+      videoBackend: 'selkies', selkies: { executablePath: '/opt/selkies' },
     }, {
       enabled: true, product: 'edge', idleShutdownMinutes: 30, downloadSource: 'china',
     }, {
@@ -49,12 +47,25 @@ describe('SettingsManager browser settings', () => {
     }]) expect(() => validateSettingsSchema({ version: 1, browser })).not.toThrow()
   })
 
+  it('只读兼容旧文件中的码率，保留可执行路径且不允许重新写入码率', () => {
+    const file = path.join(createTempDir(), 'keiko.json')
+    const manager = new SettingsManager(file)
+    const selkies = { executablePath: '/opt/selkies', maxBitrateKbps: 3000 }
+    const original = JSON.stringify({ version: 1, browser: { selkies } })
+    fs.writeFileSync(file, original)
+    expect(manager.loadSettings().browser?.selkies).toEqual({ executablePath: '/opt/selkies' })
+    expect(() => manager.saveSettings({ browser: { selkies } })).toThrow('browser.selkies')
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    fs.writeFileSync(file, JSON.stringify({ version: 1, browser: { selkies: { maxBitrateKbps: '3000' } } }))
+    expect(captureCode(() => manager.loadSettings())).toBe(STORAGE_ERROR_CODES.SETTINGS_INVALID)
+  })
+
   it.each([null, [], false, { enabled: 'false' }, { executablePath: './chrome' },
     { executablePath: path.resolve('Chrome') + '\0' }, { product: 'safari' }, { mode: 'attach' }, { mode: 'managed' },
     { videoBackend: 'ffmpeg' }, { videoBackend: 'test' },
     { selkies: { publicIp: '203.0.113.10' } }, { selkies: { publicPort: 443 } },
     { selkies: { maxBitrateKbps: 499 } }, { selkies: { maxBitrateKbps: 20_001 } },
-    { selkies: { maxBitrateKbps: 1500.5 } },
+    { selkies: { maxBitrateKbps: 1500.5 } }, { selkies: { maxBitrateKbps: 2000 } },
     { selkies: { executablePath: 'selkies' } },
     { selkies: { udpMuxPort: 30000 } },
     { idleShutdownMinutes: -1 }, { idleShutdownMinutes: 0.5 },

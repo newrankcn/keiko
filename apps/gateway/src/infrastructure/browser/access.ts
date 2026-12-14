@@ -385,7 +385,8 @@ export class BrowserAccess {
     if (!this.running) throw new BrowserAccessError('BROWSER_NOT_RUNNING')
   }
 
-  private requireWriter(streamId: string): void {
+  /** 连续输入在每次异步等待后须重新核验原写连接，交接或断线后不得再投递剩余点。 */
+  requireWriter(streamId: string): void {
     const stream = this.streams.get(streamId)
     if (!this.running || this.transfer || stream?.mode !== 'control' || this.lease?.streamId !== streamId) {
       throw new BrowserAccessError('BROWSER_TAKEOVER_REQUIRED')

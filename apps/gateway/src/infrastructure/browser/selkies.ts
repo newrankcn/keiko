@@ -11,7 +11,7 @@ import {
   type BrowserDiagnosticLogger,
 } from './process.js'
 import {
-  computeSelkiesVideoBudgetKbps, SelkiesStreamBridge,
+  computeSelkiesPerViewerBitrateKbps, MIN_VIDEO_BITRATE_KBPS, SelkiesStreamBridge,
   type BrowserMedia, type MediaViewer, type MediaViewerCallbacks, type WaylandBrowserDisplay,
 } from './selkies-stream.js'
 
@@ -91,13 +91,13 @@ function attachBoundedOutput(
   }
 }
 
-/** 2.3.0 的原生 Wayland 合成器、纯 WebSockets 传输、原生拥塞控制与总带宽封顶参数；仅绑定私有 Unix socket。 */
-export function selkiesArgs(target: SelkiesTarget, socketPath: string): string[] {
-  const budgetKbps = computeSelkiesVideoBudgetKbps(target.maxBitrateKbps)
+/** 启动时即限制编码器的初始值与可调范围，不能等首位观看者连接后再降码率。 */
+export function selkiesArgs(socketPath: string): string[] {
+  const maxKbps = computeSelkiesPerViewerBitrateKbps(1)
   return [
     '--mode=websockets', '--enable-dual-mode=false', '--unix-socket=' + socketPath, '--enable-basic-auth=false',
     // 提高动态画面采集目标以缩短拖动反馈间隔，仍受既有总码率与拥塞控制约束。
-    '--encoder=h264enc', '--framerate=60-60', `--video-bitrate=${budgetKbps},400-${budgetKbps}`, '--rate-control-mode=cbr',
+    '--encoder=h264enc', '--framerate=60-60', `--video-bitrate=${maxKbps},${MIN_VIDEO_BITRATE_KBPS}-${maxKbps}`, '--rate-control-mode=cbr',
     '--congestion-control=true', '--use-paint-over-quality=true', '--video-paintover-crf=18',
     '--wayland=true', '--wayland-socket-index=0', '--wm=false', '--desktop=false', '--session-switch=false',
     '--enable-resize=true', '--second-screen=false|locked',
@@ -142,7 +142,7 @@ export class SelkiesMedia implements BrowserMedia {
     const socketPath = path.join(directory, 'media.sock')
     const waylandSocketPath = path.join(directory, WAYLAND_SOCKET_NAME)
     const master = randomBytes(32).toString('base64url')
-    const child = this.child = spawn(this.target.executable, selkiesArgs(this.target, socketPath), {
+    const child = this.child = spawn(this.target.executable, selkiesArgs(socketPath), {
       cwd: directory, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: {
         PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', HOME: directory, XDG_RUNTIME_DIR: directory,
@@ -180,7 +180,6 @@ export class SelkiesMedia implements BrowserMedia {
     const bridge = this.bridge = new SelkiesStreamBridge(
       socketPath,
       master,
-      this.target.maxBitrateKbps,
       this.viewport,
       () => {
         if (!this.exited) child.kill('SIGKILL')

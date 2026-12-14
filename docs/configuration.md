@@ -361,15 +361,14 @@ Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设
 
 ### 托管浏览器
 
-顶层 `browser` 为可选对象。省略或设为 `{}` 时默认使用 Selkies 原生 Wayland + WebSocket 推流（总带宽硬顶默认 `5000` kbps，即 5 Mbps），工作台按需探测 Gateway 主机环境，无需额外配置公网 IP 或 UDP 端口。配置在 Gateway 启动时读取，修改后需重启。浏览器不可用时，Gateway 的其他功能照常运行。
+顶层 `browser` 为可选对象。省略或设为 `{}` 时默认使用 Selkies 原生 Wayland + WebSocket 推流（单路编码上限 2 Mbps，由应用管理），工作台按需探测 Gateway 主机环境，无需额外配置公网 IP 或 UDP 端口。配置在 Gateway 启动时读取，修改后需重启。浏览器不可用时，Gateway 的其他功能照常运行。
 
 | 字段 | 默认值 | 约束与作用 |
 | --- | --- | --- |
 | `browser.enabled` | `true` | 布尔值。设为 `false` 时跳过浏览器探测和启动。 |
 | `browser.videoBackend` | `"selkies"` | 固定使用 Selkies 2.3.0 原生 Wayland + WebSocket（仅允许省略或 `"selkies"`）。 |
-| `browser.selkies` | 省略 | 可选对象，省略时按默认路径探测 Selkies 2.3.0 并采用 5 Mbps 总出口上限。提供时只允许下列两个字段。 |
+| `browser.selkies` | 省略 | 可选对象，省略时按默认路径探测 Selkies 2.3.0。仅允许 `executablePath`。 |
 | `browser.selkies.executablePath` | 自动探测 | 预装 Selkies 2.3.0 的 Linux 绝对路径，不含控制字符。显式指定时仅检查该文件。 |
-| `browser.selkies.maxBitrateKbps` | `5000` | 整数，范围 `500～20000`（kbps）。托管浏览器总公网出口硬上限；内部预留约 12% 给协议与控制面，多人同时观看时按人数均分单路 CBR 上限，并由 Selkies 原生拥塞控制在上限内自适应。 |
 | `browser.product` | 省略 | 可选 `'chrome'`、`'edge'` 或 `'chromium'`。指定静态默认浏览器产品；省略时优先匹配系统默认 Chromium 浏览器，并可由界面选择覆盖。 |
 | `browser.executablePath` | 省略 | 高级覆盖。填写 Gateway 主机上的绝对文件路径，路径须无控制字符。指定文件未通过探测时，修正配置并重启后再试；显式设置后禁用内置托管浏览器的在线安装入口。 |
 | `browser.idleShutdownMinutes` | `30` | 非负安全整数。最后一条画面连接和最后一个控制租约都释放后开始计时。`0` 禁用空闲回收。 |
@@ -378,12 +377,14 @@ Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设
 
 在线界面中切换的默认浏览器与下载源偏好持久化保存在 `<dataRoot>/config/browser.json`，修改后即时生效且无需重启 Gateway。通过工作台或设置页一键安装的内置 Chrome 稳定版保存在 `<dataRoot>/browser/installed/`（不纳入业务备份）。运行要求 Linux x64、受管浏览器与预装 Selkies 2.3.0；Selkies 通过内置原生 Wayland 合成器提供隔离显示，无需 `Xvfb` 或 `FFmpeg`，也不复用已有桌面。客户端通过 HTTPS 或 localhost 访问并支持浏览器原生 WebCodecs H.264 解码。
 
-多数场景下无需在 `keiko.json` 填写 `browser.selkies`；如需自定义 Selkies 路径或调整总出口带宽硬顶（例如 3 Mbps），可按需配置后重启 Gateway：
+码率不提供配置项。更新并重启 Gateway 后，应用在启动媒体进程、重连和观看人数变化时统一控制单路编码上限。总出口预算固定为 5 Mbps，扣除约 12% 的协议预留后按观看人数均分 4400 kbps，每路最多 2000 kbps。实际接收流量含测速填充等开销，可能短时超过编码上限。
+
+加载 `keiko.json` 时忽略旧版合法的 `browser.selkies.maxBitrateKbps`（500～20000 的整数），不自动改写文件；其他非法值仍报错。通过设置接口新写入该字段会被拒绝。一般无需填写 `browser.selkies`；仅需指定 Selkies 可执行文件时，可按以下示例配置后重启 Gateway：
 
 ```json
 {
   "browser": {
-    "selkies": { "maxBitrateKbps": 3000 }
+    "selkies": { "executablePath": "/opt/selkies/bin/selkies" }
   }
 }
 ```

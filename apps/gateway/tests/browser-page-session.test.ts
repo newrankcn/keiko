@@ -102,12 +102,13 @@ describe('BrowserPageSession', () => {
     }
   })
 
-  it('拖动逐点按序写入，最后一点先响应时仍等待整批完成后才松键', async () => {
+  it('同批拖动始终只有一个在途移动，收到末点应答后才松键', async () => {
     const { session, pipe, commands, connect, intercept, reply } = browser()
     const waiting: Command[] = []
     try {
       await session.start()
       const { control } = await connect('drag-client')
+      vi.useFakeTimers({ toFake: ['performance'] })
       intercept(command => {
         if (command.params?.type !== 'mouseMoved') return false
         waiting.push(command)
@@ -121,21 +122,72 @@ describe('BrowserPageSession', () => {
         control({ ...pointer, phase: 'move', x: 30 }),
         control({ ...pointer, phase: 'up', x: 30, button: 'left', buttons: 0 }),
       ])
-      await vi.waitFor(() => expect(waiting).toHaveLength(3))
-      expect(waiting.map(item => item.params)).toMatchObject([
-        { x: 20, y: 10, button: 'left', buttons: 1 },
-        { x: 25, y: 35, button: 'left', buttons: 1 },
-        { x: 30, y: 10, button: 'left', buttons: 1 },
-      ])
-      reply(waiting.pop()!)
-      reply(waiting.pop()!)
-      await new Promise(resolve => setImmediate(resolve))
-      expect(commands.at(-1)?.params?.type).toBe('mouseMoved')
-      reply(waiting.pop()!)
+      for (const [x, y] of [[20, 10], [25, 35], [30, 10]]) {
+        await new Promise(resolve => setImmediate(resolve))
+        expect(waiting).toHaveLength(1)
+        expect(commands.at(-1)).toBe(waiting[0])
+        expect(waiting[0]?.params).toMatchObject({ x, y, button: 'left', buttons: 1, force: 0.5 })
+        reply(waiting.pop()!)
+      }
       await done
-      expect(commands.at(-1)?.params).toMatchObject({ type: 'mouseReleased', x: 30, button: 'left', buttons: 0 })
+      expect(commands.at(-1)?.params).toMatchObject({ type: 'mouseReleased', x: 30, button: 'left', buttons: 0, force: 0 })
     } finally {
+      vi.useRealTimers()
+      intercept(undefined)
       for (const command of waiting) reply(command)
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it('首点响应慢于追赶预算时只补末点，不重放过时轨迹或抢先松键', async () => {
+    const { session, pipe, commands, connect, intercept, log } = browser()
+    try {
+      await session.start()
+      const { control } = await connect('slow-drag')
+      vi.useFakeTimers({ toFake: ['performance'] })
+      intercept(command => {
+        if (command.params?.type === 'mouseMoved' && command.params.x === 10) vi.advanceTimersByTime(60)
+        return false
+      })
+      const pointer = { kind: 'pointer' as const, y: 10, buttons: 1, modifiers: 0 }
+      await control({ ...pointer, phase: 'down', button: 'left', x: 5 })
+      await Promise.all([
+        ...[10, 20, 30, 40].map(x => control({ ...pointer, phase: 'move', x })),
+        control({ ...pointer, phase: 'up', x: 40, button: 'left', buttons: 0 }),
+      ])
+      expect(commands.filter(c => c.method === 'Input.dispatchMouseEvent').map(c => c.params)).toMatchObject([
+        { type: 'mousePressed', x: 5 }, { type: 'mouseMoved', x: 10 },
+        { type: 'mouseMoved', x: 40 }, { type: 'mouseReleased', x: 40 },
+      ])
+      expect(log).toHaveBeenCalledWith('debug', 'ManagedBrowser', expect.any(String), {
+        received: 4, reduced: 2, maxQueueMs: 0, maxDispatchMs: 60,
+      })
+    } finally {
+      vi.useRealTimers()
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it.each(['BROWSER_PAGE_CHANGED', 'BROWSER_TAKEOVER_REQUIRED'])('拖动首点在途时发生 %s，未发点全部停止', async code => {
+    const { session, pipe, commands, connect, intercept, emit } = browser()
+    try {
+      await session.start()
+      const { control, streamId } = await connect('drag-interrupted')
+      intercept(command => {
+        if (command.params?.type !== 'mouseMoved' || command.params.x !== 10) return false
+        if (code === 'BROWSER_PAGE_CHANGED') {
+          emit('Page.frameNavigated', { frame: { id: 'main', url: 'https://example.com/next' } }, command.sessionId)
+        } else session.access.disconnect(streamId)
+        return false
+      })
+      const results = await Promise.allSettled([10, 20, 30].map(x => control({
+        kind: 'pointer', phase: 'move', x, y: 10, buttons: 1, modifiers: 0,
+      })))
+      for (const result of results) expect(result).toMatchObject({ status: 'rejected', reason: { code } })
+      expect(commands.filter(c => c.params?.type === 'mouseMoved').map(c => c.params?.x)).toEqual([10])
+    } finally {
       await session.close()
       pipe.close()
     }
@@ -146,6 +198,7 @@ describe('BrowserPageSession', () => {
     try {
       await session.start()
       const { control } = await connect('drag-client')
+      vi.useFakeTimers({ toFake: ['performance'] })
       const pointer = { kind: 'pointer' as const, x: 0, y: 10, buttons: 1, modifiers: 0 }
       await control({ ...pointer, phase: 'down', button: 'left' })
       await Promise.all([
@@ -164,6 +217,7 @@ describe('BrowserPageSession', () => {
         received: 40, reduced: 40 - moves.length, maxQueueMs: expect.any(Number), maxDispatchMs: expect.any(Number),
       })
     } finally {
+      vi.useRealTimers()
       await session.close()
       pipe.close()
     }

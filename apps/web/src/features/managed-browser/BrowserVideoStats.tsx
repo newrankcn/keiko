@@ -59,7 +59,7 @@ export function BrowserVideoStats({ connected, readCounters }: {
         <dt>解码帧率</dt><dd>{metrics?.fps ?? '—'} FPS</dd>
         <dt>接收码率</dt><dd>{metrics?.mbps ?? '—'} Mbps</dd>
         <dt>单路码率上限</dt><dd>{metrics?.targetMbps ? `${metrics.targetMbps} Mbps` : '—'}</dd>
-        <dt>总出口硬顶</dt><dd>{metrics?.maxMbps ? `${metrics.maxMbps} Mbps` : '—'}</dd>
+        <dt>总出口预算</dt><dd>{metrics?.maxMbps ? `${metrics.maxMbps} Mbps` : '—'}</dd>
         <dt>每帧解码</dt><dd>{metrics?.decodeMs ?? '—'} ms</dd>
         <dt>上次采样后丢帧</dt><dd>{metrics?.dropped ?? '—'}</dd>
       </dl>
