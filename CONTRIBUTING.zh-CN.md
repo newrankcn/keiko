@@ -129,11 +129,13 @@ pnpm dev
 
 ### 分支与提交规范
 
-1. 从 `main` 切出职责单一的功能分支：
+1. 仓库采用 **`main`（稳定正式版）+ `dev`（日常集成与预发布）** 双分支模型。常规功能、重构、文档与非紧急修复请从 `dev` 切出职责单一的短生命周期分支（仅线上稳定版紧急热修 `hotfix/*` 从 `main` 切出）：
    ```sh
+   git checkout dev
    git checkout -b feat/my-feature
    # 或 fix/session-recovery-edge-case、docs/extension-guide
    ```
+   请勿在特性分支上修改包版本号或打发布 tag，合并完成后及时清理特性分支。
 2. Commit 信息与 PR 标题遵循 [Conventional Commits](https://www.conventionalcommits.org/)：
    - 格式：`<type>(<可选 scope>): <简明描述>`（破坏性变更在 `:` 前加 `!`）
    - 允许的 `type`：`feat`、`fix`、`docs`、`refactor`、`perf`、`test`、`build`、`ci`、`chore`、`revert`
@@ -168,11 +170,11 @@ GitHub Actions（`CI`）在执行 `pnpm run check` 后，还会额外检查 `git
 
 ### 发起 Pull Request 与评审
 
-1. 将分支推送到你的 Fork，并向主仓 `main` 分支发起 PR。
+1. 将分支推送到你的 Fork，并向主仓 `dev` 分支发起 PR（仅线上稳定版紧急热修向 `main` 发起 PR）。
 2. 完整填写 [PR 模板](./.github/PULL_REQUEST_TEMPLATE.md)（变更说明、关联 Issue、验证步骤与自检清单）。
 3. 保持每个 PR 聚焦单一逻辑主题，减少无关文件改动，便于快速 Review。
-4. 确认 GitHub Actions 的 `CI` 与 `PR Title Check` 全部通过后再请求评审。
-5. 维护者评审通过后将采用 **Squash & Merge** 合入主干。
+4. 确认 GitHub Actions 的 `CI`（覆盖 `dev` 与 `main`）与 `PR Title Check` 全部通过后再请求评审。
+5. 常规 `feat/*` / `fix/*` PR 评审通过后采用 **Squash & Merge** 合入 `dev` 并删除源分支；维护者将 `dev` 合入 `main` 发布正式版（以及 `main` 回合 `dev`）时须使用 **普通 Merge / Fast-Forward**（禁止 Squash），以保持双主干共同祖先不发生历史分叉。
 
 > **使用编码 Agent 协作**：若你使用 AI 编码助手参与开发，请确保遵循仓库根目录 [`AGENTS.md`](./AGENTS.md) 中的架构约束与执行边界。
 

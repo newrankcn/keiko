@@ -15,7 +15,24 @@
 | 独立通用安装脚本导出 | `pnpm release:installers` | 只复制新版脚本到 `release/`，不要求服务构建记录、不联网、不上传 |
 | 本地 OSS 重新导出 | `pnpm release:export:oss` | 只整理记录中的已完成服务包，不构建、不联网、不上传 |
 
-“通用”指业务 JS/Web 与 npm 归档。Node、SQLite、esbuild、rg 仍按目标平台与 CPU 组合，不存在通用跨平台二进制。完整服务包支持 darwin/linux/win32 的 x64、arm64；Linux 运行范围仍为 glibc。桌面发行消费固定业务产物及快照，与服务发版独立。
+“通用”指业务 JS/Web 与 npm 归档。Node、SQLite、esbuild、rg 仍按目标平台与 CPU 组合，不存在通用跨平台二进制。本地脚本的完整服务包支持 darwin/linux/win32 的 x64、arm64；Linux 运行范围仍为 glibc，桌面发行消费固定业务产物及快照，与服务发版独立。当前 GitHub Actions 自动发布工作流（`.github/workflows/release.yml`）已收口为仅构建并发布 Linux 完整服务包（`linux-x64`、`linux-arm64`），不再触发 macOS / Windows 服务包或桌面安装包构建；本地发布脚本与 `apps/desktop` 源码仍保留多平台能力。
+
+## 分支与发布节奏
+
+仓库采用精简双分支模型（`main` 稳定主干 + `dev` 唯一集成分支），不再维护独立的 `alpha` 常驻分支：
+
+| 分支 | 定位 | 合入方式 | 发版与 Tag 边界 |
+| --- | --- | --- | --- |
+| `main` | 稳定主干，对应最新正式版 | 仅接受 `dev` 合入或 `hotfix/*` | 仅发布正式版（`vX.Y.Z` → `stable` 通道） |
+| `dev` | 唯一日常集成与预发布主干 | 接受 `feat/*` / `fix/*` 及 `main` 回合 | 仅发布预发布版（`vX.Y.Z-alpha.N` 等 → 对应预发布通道） |
+| `feat/*`、`fix/*` | 从 `dev` 切出的短生命周期分支 | **Squash & Merge** 回 `dev`，合完即删 | 严禁修改包版本号或打发布 tag |
+| `hotfix/*` / `release/0.x` | 线上稳定版紧急修复（常规从 `main` 切出；若 `main` 暂含未发版改动可从稳定 tag 切 `release/0.x`） | 稳定发布后立即普通 Merge 回 `dev` | 仅发布稳定补丁版（`vX.Y.(Z+1)`） |
+
+关键约束：
+
+1. **禁止对 `dev` → `main` 使用 Squash & Merge 或 Rebase**：发布正式版时须采用普通 Merge（Create a merge commit）或 Fast-Forward，并在正式版打 tag 后将 `main`（含正式版本号提交）普通 Merge 回 `dev`，避免两条常驻分支历史双向分叉。
+2. **先推分支、再推 Tag**：`.github/workflows/release.yml` 在触发正式发布（推送 `v*` tag 或手动勾选 `publish=true`）时会校验提交归属——`stable` 须可达自 `origin/main`（或 `origin/release/*`），预发布通道须可达自 `origin/dev`；`workflow_dispatch` 且 `publish=false` 的干跑不受此限制，可在任意分支试跑构建。
+3. **CI 门禁覆盖双主干**：`.github/workflows/ci.yml` 同时校验 `main` 与 `dev` 的 `push` 和 `pull_request`。
 
 ## 准备版本和依赖
 
@@ -115,7 +132,7 @@ release/
       SHA256SUMS                  # 本目录全部发行包及 manifest 的摘要
 ```
 
-上表列出不同平台的产物类型，实际只输出该平台已完成的包；Linux 仅有服务包。`release/` 内的相对路径可直接镜像到兼容静态 HTTPS 根，例如 `linux-x64/<版本>/<文件>` 对应 `<静态根>/linux-x64/<版本>/<文件>`。官方提供两个预置发行源：默认源为 GitHub Releases（`https://github.com/newrankcn/keiko/releases/`），通过 `pnpm run release:export:github`（或 `.github/workflows/release.yml`）将版本清单与产物按扁平命名整理到 `v<版本>` Release（`manifest-<目标>.json`、`SHA256SUMS-<目标>`、完整归档），并将各平台渠道指针（`channel-<目标>-<渠道>.json`）与通用安装脚本（`install.sh` / `install.ps1`）发布到滚动维护的 `channels` Release；国内镜像源 `newrankcn` 位于阿里云 OSS（`https://niop-github-obj.newrank.cn/keiko/releases/`），通过 `pnpm run release:stage:oss` 校验并整理为 `immutable/`（不可变版本产物、`manifest.json`、`SHA256SUMS`）与 `channels/`（与远端合并后的渠道指针及默认源设为 `newrankcn` 的国内镜像版 `install.sh` / `install.ps1`）两阶段目录，使国内安装与更新链路完全隔离、全程无需访问 GitHub。在 GitHub 仓库配置 `ALIYUN_OSS_ACCESS_KEY_ID`、`ALIYUN_OSS_ACCESS_KEY_SECRET`、`ALIYUN_OSS_BUCKET`、`ALIYUN_OSS_REGION`（及可选 `ALIYUN_OSS_ENDPOINT`；若为 Bucket 开启了阿里云 OSS 传输加速，推荐将 `ALIYUN_OSS_ENDPOINT` 设为 `oss-accelerate.aliyuncs.com` 或 `oss-accelerate-overseas.aliyuncs.com` 以提升海外 Runner 上传速度）Secrets 后，`.github/workflows/release.yml` 会使用阿里云官方 `ossutil` v2 自动按“先 `immutable`（`--acl public-read`，`Cache-Control: public, max-age=31536000, immutable`）、后 `channels`（`--acl public-read`，`Cache-Control: no-cache`）”顺序同步至 `oss://<bucket>/keiko/releases/`（启用分片并发、长超时与 checkpoint 断点续传重试）；未配置 Secrets 时自动跳过同步。新版脚本由 `scripts/distribution/` 独立导出到根下 `install.sh` / `install.ps1`，不在版本目录复制；不导出旧 registry 格式脚本。
+上表列出不同平台的产物类型，实际只输出该平台已完成的包；Linux 仅有服务包。`release/` 内的相对路径可直接镜像到兼容静态 HTTPS 根，例如 `linux-x64/<版本>/<文件>` 对应 `<静态根>/linux-x64/<版本>/<文件>`。官方提供两个预置发行源：默认源为 GitHub Releases（`https://github.com/newrankcn/keiko/releases/`），通过 `pnpm run release:export:github` 可将本地已构建平台的版本清单与产物按扁平命名整理到 `v<版本>` Release（`manifest-<目标>.json`、`SHA256SUMS-<目标>`、完整归档），并将渠道指针（`channel-<目标>-<渠道>.json`）与通用安装脚本（`install.sh` / `install.ps1`）整理至滚动维护的 `channels` Release；国内镜像源 `newrankcn` 位于阿里云 OSS（`https://niop-github-obj.newrank.cn/keiko/releases/`），通过 `pnpm run release:stage:oss` 校验并整理为 `immutable/`（不可变版本产物、`manifest.json`、`SHA256SUMS`）与 `channels/`（与远端合并后的渠道指针及默认源设为 `newrankcn` 的国内镜像版 `install.sh` / `install.ps1`）两阶段目录，使国内安装与更新链路完全隔离、全程无需访问 GitHub。在自动发布流水线 `.github/workflows/release.yml` 中，当前仅构建并发布 Linux 目标（`linux-x64`、`linux-arm64`）：仅拉取和更新 Linux 渠道指针，稳定版仅同步 `install.sh`（不同步 `install.ps1`），预发布通道仅同步本通道的 Linux 渠道指针（不触碰远端已有的其他平台渠道文件）。在 GitHub 仓库配置 `ALIYUN_OSS_ACCESS_KEY_ID`、`ALIYUN_OSS_ACCESS_KEY_SECRET`、`ALIYUN_OSS_BUCKET`、`ALIYUN_OSS_REGION`（及可选 `ALIYUN_OSS_ENDPOINT`；若为 Bucket 开启了阿里云 OSS 传输加速，推荐将 `ALIYUN_OSS_ENDPOINT` 设为 `oss-accelerate.aliyuncs.com` 或 `oss-accelerate-overseas.aliyuncs.com` 以提升海外 Runner 上传速度）Secrets 后，`.github/workflows/release.yml` 会使用阿里云官方 `ossutil` v2 自动按“先 `immutable`（`--acl public-read`，`Cache-Control: public, max-age=31536000, immutable`）、后 `channels`（`--acl public-read`，`Cache-Control: no-cache`）”顺序将上述 Linux 资产同步至 `oss://<bucket>/keiko/releases/`（启用分片并发、长超时与 checkpoint 断点续传重试）；未配置 Secrets 时自动跳过同步。新版脚本由 `scripts/distribution/` 独立导出到根下 `install.sh` / `install.ps1`，不在版本目录复制；不导出旧 registry 格式脚本。
 
 平台渠道统一为 `<目标>/channels/<渠道>.json`，`schemaVersion: 2`，包含 target、channel 及可选 service / desktop 节点；两者分别保存 serviceVersion、可选 appVersion 及 manifest 的 path / sha256，可指向不同版本。同平台同版本使用一个 `<目标>/<版本>/manifest.json`，格式 2，包含 target、version 及可选 service / desktop 产品条目；条目沿用格式 1 的完整身份、产物、签名与许可字段，只有实际生成的产品才写入。
 
