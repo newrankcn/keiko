@@ -78,6 +78,8 @@ describe('credential-storage per-instance persistence', () => {
   it('persists gateway-token by instanceId and allows disabling gateway-token without touching user JWT', () => {
     const localStorage = new MemoryStorage()
     const sessionStorage = new MemoryStorage()
+    // 固定读取时刻，避免硬编码的过期时间随真实时钟流逝后被按过期清理。
+    const nowMs = Date.parse('2026-12-07T12:00:00.000Z')
 
     writeStoredAuth('inst-token', { kind: 'gateway-token', token: 'gw-secret-1' }, { localStorage, sessionStorage })
     writeStoredAuth(
@@ -88,7 +90,7 @@ describe('credential-storage per-instance persistence', () => {
 
     // 对用户登录态执行仅清 gateway-token 不得误删
     expect(clearStoredAuth('inst-user', { expectedKind: 'gateway-token', localStorage, sessionStorage })).toBe(false)
-    expect(readStoredAuth('inst-user', { localStorage, sessionStorage })?.token).toBe('jwt-user-1')
+    expect(readStoredAuth('inst-user', { localStorage, sessionStorage, nowMs })?.token).toBe('jwt-user-1')
 
     // 对 gateway-token 实例执行仅清 gateway-token 应立即移除
     expect(clearStoredAuth('inst-token', { expectedKind: 'gateway-token', localStorage, sessionStorage })).toBe(true)
@@ -137,6 +139,8 @@ describe('credential-storage per-instance persistence', () => {
   it('protects newly renewed JWT from stale 401 cleanup via expectedToken CAS', () => {
     const localStorage = new MemoryStorage()
     const sessionStorage = new MemoryStorage()
+    // 固定读取时刻，避免硬编码的过期时间随真实时钟流逝后被按过期清理。
+    const nowMs = Date.parse('2026-12-07T12:00:00.000Z')
 
     writeStoredAuth(
       'inst-a',
@@ -146,7 +150,7 @@ describe('credential-storage per-instance persistence', () => {
 
     // 旧请求携 jwt-v1 晚到 401，不应误删已续签的 jwt-v2
     expect(clearStoredAuth('inst-a', { expectedToken: 'jwt-v1', localStorage, sessionStorage })).toBe(false)
-    expect(readStoredAuth('inst-a', { localStorage, sessionStorage })?.token).toBe('jwt-v2')
+    expect(readStoredAuth('inst-a', { localStorage, sessionStorage, nowMs })?.token).toBe('jwt-v2')
 
     // 匹配当前 jwt-v2 时正常清理
     expect(clearStoredAuth('inst-a', { expectedToken: 'jwt-v2', localStorage, sessionStorage })).toBe(true)
