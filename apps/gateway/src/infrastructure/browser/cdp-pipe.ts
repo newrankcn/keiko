@@ -1,18 +1,22 @@
 import type { Readable, Writable } from 'node:stream'
 
-const CDP_MAX_REPLY_BYTES = 8 * 1024 * 1024
+// 单条接收 JSON 正文的 UTF-8 字节上限，不含 NUL 分隔符。
+const CDP_MAX_REPLY_BYTES = 32 * 1024 * 1024
+const CDP_MAX_ENVELOPE_BYTES = 16 * 1024
 const CDP_MAX_PENDING = 32
 const CDP_MAX_EXPIRED_SOFT_PER_SESSION = 4
 const CDP_MAX_EXPIRED_SOFT_TOTAL = 64
 const CDP_MAX_EXPIRED_SESSION_PER_SESSION = 16
 const CDP_MAX_EXPIRED_SESSION_TOTAL = 64
 const CDP_EXPIRED_DETACHED_GRACE_MS = 30_000
-const CDP_MAX_WRITE_BYTES = 128 * 1024
+// 单条发送正文与待写总量分别限额，待写量包含 NUL 分隔符。
+const CDP_MAX_WRITE_BYTES = 256 * 1024
+const CDP_MAX_QUEUED_WRITE_BYTES = 1024 * 1024
 const CDP_COMMAND_TIMEOUT_MS = 8_000
 const CDP_HEALTH_PROBE_TIMEOUT_MS = 3_000
 
 const DISPATCH_FAILURE_STAGES = new Set([
-  'reply-too-large', 'invalid-message', 'invalid-session-id', 'unknown-command-id',
+  'invalid-message', 'invalid-session-id', 'unknown-command-id',
   'invalid-expired-reply', 'invalid-reply', 'invalid-event',
 ])
 
@@ -74,8 +78,53 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * 超大记录将顶层对象与数组字段的正文压缩为空容器，保留路由信息。
+ * 按字节维护字符串转义与嵌套深度，支持任意分块及字段顺序。正文不解析、不分发，信封仍受独立大小上限约束。
+ */
+class CdpMessageEnvelope {
+  private readonly buffer = Buffer.allocUnsafe(CDP_MAX_ENVELOPE_BYTES)
+  private length = 0
+  private depth = 0
+  private quoted = false
+  private escaped = false
+
+  /** 追加不含 NUL 的记录片段。信封超限时抛出异常，由传输关闭管道。 */
+  append(chunk: Buffer): void {
+    for (const byte of chunk) {
+      if (this.quoted) {
+        if (this.depth <= 1) this.copy(byte)
+        if (this.escaped) this.escaped = false
+        else if (byte === 0x5c) this.escaped = true
+        else if (byte === 0x22) this.quoted = false
+        continue
+      }
+      if (byte === 0x22) this.quoted = true
+      if (byte === 0x7b || byte === 0x5b) {
+        if (this.depth <= 1) this.copy(byte)
+        this.depth++
+        continue
+      }
+      if (byte === 0x7d || byte === 0x5d) this.depth--
+      if (this.depth <= 1) this.copy(byte)
+    }
+  }
+
+  /** 完整记录结束后解析信封，路由结构不完整时抛出异常。 */
+  parse(): unknown {
+    if (this.quoted || this.depth !== 0) throw new Error('invalid-message')
+    return JSON.parse(this.buffer.toString('utf8', 0, this.length)) as unknown
+  }
+
+  private copy(byte: number): void {
+    if (this.length >= this.buffer.length) throw new Error('invalid-message')
+    this.buffer[this.length++] = byte
+  }
+}
+
+/**
  * 连接仅由 Gateway 持有的浏览器私有调试管道。
  * 读写为 NUL 分隔的 UTF-8 JSON，不开放 TCP 监听；统一处理并发上限、网页对话框阻塞超时暂停、单页命令超时探活隔离、-32001 解绑容错与熔断关闭。
+ * 超大响应仅拒绝对应命令，超大事件丢弃。持续读取至记录边界，保持后续消息可用。
  */
 export class BrowserCdpPipe implements BrowserCdpTransport {
   private readonly writePipe: Writable
@@ -88,6 +137,7 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
   private healthProbe: Promise<void> | undefined
   private scratch = Buffer.alloc(0)
   private scratchLength = 0
+  private oversizedEnvelope: CdpMessageEnvelope | undefined
   private nextId = 0
   private failure: Error | undefined
   private failureContext: Readonly<Record<string, unknown>> | undefined
@@ -117,7 +167,7 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
   get failureDetail(): Readonly<Record<string, unknown>> | undefined { return this.failureContext }
 
   /**
-   * 发送内部 CDP 命令：
+   * 发送内部 CDP 命令，发送正文与待写字节分别限额，超限仅拒绝本次调用。
    * - 阻塞于网页对话框的输入暂缓超时；
    * - 旁路只读探测启用软超时；
    * - 带 `sessionId` 的页面级命令超时后仅拒绝本次调用并异步探活 Browser 进程，确认进程失联时才熔断；
@@ -159,7 +209,7 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
     const id = ++this.nextId
     const payload = JSON.stringify({ id, method, params, sessionId })
     const buffer = Buffer.from(payload + '\0')
-    if (Buffer.byteLength(payload) > CDP_MAX_WRITE_BYTES || this.writePipe.writableLength + buffer.length > CDP_MAX_WRITE_BYTES) {
+    if (Buffer.byteLength(payload) > CDP_MAX_WRITE_BYTES || this.writePipe.writableLength + buffer.length > CDP_MAX_QUEUED_WRITE_BYTES) {
       return Promise.reject(new Error('Chrome 调试命令积压或超出大小上限'))
     }
     const { timeoutMs, softTimeout } = options
@@ -241,7 +291,7 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
     this.fail('Chrome 调试管道已关闭', { stage: 'closed' })
   }
 
-  /** 完整记录直接解析；跨块记录按倍数扩容，避免小块重组产生无界积压或平方级拷贝。 */
+  /** 跨块记录按倍数扩容。超出正文上限后仅收集有界信封，直到 NUL 边界再隔离该消息。 */
   private receive(chunk: unknown): void {
     if (this.failure) return
     if (!Buffer.isBuffer(chunk)) return this.fail('Chrome 调试管道格式无效', { stage: 'non-buffer-chunk' })
@@ -251,8 +301,19 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
         const delimiter = chunk.indexOf(0, offset)
         const part = chunk.subarray(offset, delimiter === -1 ? chunk.length : delimiter)
         const length = this.scratchLength + part.length
-        if (length > CDP_MAX_REPLY_BYTES) throw new Error('reply-too-large')
-        if (delimiter !== -1 && this.scratchLength === 0) {
+        if (this.oversizedEnvelope || length > CDP_MAX_REPLY_BYTES) {
+          if (!this.oversizedEnvelope) {
+            this.oversizedEnvelope = new CdpMessageEnvelope()
+            this.oversizedEnvelope.append(this.scratch.subarray(0, this.scratchLength))
+            this.scratch = Buffer.alloc(0)
+            this.scratchLength = 0
+          }
+          this.oversizedEnvelope.append(part)
+          if (delimiter === -1) return
+          const envelope = this.oversizedEnvelope.parse()
+          this.oversizedEnvelope = undefined
+          this.dispatch(envelope, true)
+        } else if (delimiter !== -1 && this.scratchLength === 0) {
           this.dispatch(JSON.parse(part.toString('utf8')) as unknown)
         } else {
           if (length > this.scratch.length) {
@@ -279,7 +340,7 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
     }
   }
 
-  private dispatch(message: unknown): void {
+  private dispatch(message: unknown, oversized = false): void {
     if (!object(message)) throw new Error('invalid-message')
     const { id, error, result, method, sessionId, params } = message
     if (sessionId !== undefined && typeof sessionId !== 'string') throw new Error('invalid-session-id')
@@ -296,8 +357,9 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
           if (!expiredSession) throw new Error('unknown-command-id')
           expectedSessionId = expiredSession.sessionId
         }
+        // 超大错误的正文已丢弃。缺失 sessionId 时仅按已知 id 吸收，不分发错误内容。
         const isDetachedSessionError = expectedSessionId !== undefined && sessionId === undefined &&
-          object(error) && result === undefined && error.code === -32001
+          object(error) && result === undefined && (error.code === -32001 || oversized)
         if ((expectedSessionId !== sessionId && !isDetachedSessionError) ||
             (error === undefined ? !object(result) : !object(error) || result !== undefined)) {
           throw new Error('invalid-expired-reply')
@@ -306,8 +368,9 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
         else this.expiredSessionCommands.delete(id)
         return
       }
+      // 超大错误缺失 sessionId 时仍只拒绝已知命令，任何错误正文均不交给调用方。
       const isDetachedSessionError = command.sessionId !== undefined && sessionId === undefined &&
-        object(error) && result === undefined && error.code === -32001
+        object(error) && result === undefined && (error.code === -32001 || oversized)
       if ((command.sessionId !== sessionId && !isDetachedSessionError) ||
           (error === undefined ? !object(result) : !object(error) || result !== undefined)) {
         throw new Error('invalid-reply')
@@ -315,13 +378,15 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
       this.pending.delete(id)
       clearTimeout(command.timer)
       // 不传播浏览器诊断原文，避免错误日志包含页面地址或用户输入。
-      if (error !== undefined) command.reject(new Error('Chrome 拒绝了调试命令'))
+      if (oversized) command.reject(new Error('Chrome 调试命令响应超出大小上限'))
+      else if (error !== undefined) command.reject(new Error('Chrome 拒绝了调试命令'))
       else command.resolve(result)
       return
     }
     if (id !== undefined || typeof method !== 'string' || (params !== undefined && !object(params))) {
       throw new Error('invalid-event')
     }
+    if (oversized) return
     const event = { method, sessionId, params }
     this.markDetachedExpiredSessions(event)
     this.updateDialogTimeouts(event)
@@ -343,6 +408,7 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
     this.listeners.clear()
     this.scratch = Buffer.alloc(0)
     this.scratchLength = 0
+    this.oversizedEnvelope = undefined
     this.writePipe.destroy()
     this.readPipe.destroy()
     this.transportClosed.abort(error)
