@@ -13,11 +13,21 @@ import { sendBrowserPageInput } from '../src/infrastructure/browser/cdp-input.ts
 const { platform, arch } = process
 const abort = new AbortController()
 const fixture = `<!doctype html><meta charset="utf-8"><title>Keiko CDP probe</title>
-<style>body{min-height:200vh}input{caret-color:transparent}</style>
+<style>
+  body{min-height:200vh}input{caret-color:transparent}
+  #range{width:320px}#selection{font:18px monospace;white-space:pre;user-select:text}
+</style>
 <h1>Keiko 浏览器探针</h1><button id="change">改变画面</button><p><input id="text"></p>
+<p><input id="range" type="range" min="0" max="100" value="50" data-inputs="0"><output id="range-value">50</output></p>
+<p><span id="selection">Keiko browser drag selection regression sample.</span></p>
 <button id="prompt">打开网页对话框</button>
 <a id="popup" href="/popup" target="_blank" rel="opener">打开新标签</a>
 <script>
+  const range = document.querySelector('#range');
+  range.oninput = () => {
+    range.dataset.inputs = String(Number(range.dataset.inputs) + 1);
+    document.querySelector('#range-value').value = range.value;
+  };
   document.querySelector('#change').onclick = () => {
     document.body.dataset.clicked = 'yes'; document.body.style.background = '#9adfa4';
   };
@@ -130,7 +140,65 @@ async function clickPage(cdp, sessionId, selector, send = action => sendBrowserP
   await send({ ...click, phase: 'up', buttons: 0 })
 }
 
-/** 在固定本地页验证键盘、Unicode 文本、对话框和滚轮的实际效果。 */
+/** 按住左键逐点移动，在松开前逐次校验效果，失败或中断时也尝试释放按键。 */
+async function dragPage(cdp, sessionId, start, targets, verifyMove) {
+  let point = start
+  try {
+    await sendBrowserPageInput(cdp, sessionId, {
+      kind: 'pointer', phase: 'down', button: 'left', buttons: 1, clickCount: 1, modifiers: 0, ...point,
+    })
+    for (const target of targets) {
+      abort.signal.throwIfAborted()
+      point = target
+      await sendBrowserPageInput(cdp, sessionId, { kind: 'pointer', phase: 'move', buttons: 1, modifiers: 0, ...point })
+      await verifyMove()
+    }
+  } finally {
+    await sendBrowserPageInput(cdp, sessionId, {
+      kind: 'pointer', phase: 'up', button: 'left', buttons: 0, clickCount: 1, modifiers: 0, ...point,
+    })
+  }
+}
+
+/** 在固定本地页断言滑块和文本选区在松开前持续变化，释放后悬停不再拖动。 */
+async function verifyPageDrag(cdp, sessionId) {
+  const [range, text] = await evaluate(cdp, sessionId, `['range', 'selection'].map(id => {
+    const { x, y, width, height } = document.getElementById(id).getBoundingClientRect();
+    return { x, y, width, height };
+  })`)
+  const pointAt = (rect, ratio) => ({ x: rect.x + rect.width * ratio, y: rect.y + rect.height / 2 })
+  const readRange = () => evaluate(cdp, sessionId, `(() => {
+    const el = document.querySelector('#range');
+    return { value: el.valueAsNumber, inputEvents: Number(el.dataset.inputs) };
+  })()`)
+  let rangeState = await readRange()
+  await dragPage(cdp, sessionId, pointAt(range, 0.5), [0.6, 0.7, 0.8].map(ratio => pointAt(range, ratio)), async () => {
+    rangeState = await waitFor(async () => {
+      const next = await readRange()
+      return next.value > rangeState.value && next.inputEvents > rangeState.inputEvents ? next : undefined
+    }, '滑块未在松开前持续触发 input 并改变数值', abort.signal)
+  })
+  await sendBrowserPageInput(cdp, sessionId, {
+    kind: 'pointer', phase: 'move', buttons: 0, modifiers: 0, ...pointAt(range, 0.2),
+  })
+  assert.deepEqual(await readRange(), rangeState, '松开后悬停继续改变了滑块值或 input 事件数')
+
+  const selectionExpression = 'String(window.getSelection() ?? "")'
+  let selection = ''
+  await dragPage(cdp, sessionId, pointAt(text, 0.01), [0.35, 0.7].map(ratio => pointAt(text, ratio)), async () => {
+    selection = await waitFor(async () => {
+      const next = await evaluate(cdp, sessionId, selectionExpression)
+      return next.length > selection.length ? next : undefined
+    }, '文本选区未在松开前持续扩大', abort.signal)
+  })
+  await sendBrowserPageInput(cdp, sessionId, {
+    kind: 'pointer', phase: 'move', buttons: 0, modifiers: 0, ...pointAt(text, 0.95),
+  })
+  assert.equal(await evaluate(cdp, sessionId, selectionExpression), selection, '松开后悬停继续改变了文本选区')
+  return { rangeDrag: true, rangeInputEvents: rangeState.inputEvents, textSelectionDrag: true, dragRelease: true }
+}
+
+/** 在固定本地页验证键盘、Unicode 文本、对话框、持续拖拽和滚轮的实际效果。 */
 async function verifyPageInput(cdp, sessionId) {
   await clickPage(cdp, sessionId, '#text')
   const key = { kind: 'key', key: 'a', code: 'KeyA', keyCode: 65, modifiers: 0 }
@@ -162,9 +230,10 @@ async function verifyPageInput(cdp, sessionId) {
     unsubscribe()
   }
 
+  const drag = await verifyPageDrag(cdp, sessionId)
   await sendBrowserPageInput(cdp, sessionId, { kind: 'wheel', x: 100, y: 200, deltaX: 0, deltaY: 400, modifiers: 0 })
   await waitFor(() => evaluate(cdp, sessionId, 'window.scrollY > 0'), '滚轮未移动页面', abort.signal)
-  return { dialogOpenedBeforeClickAck }
+  return { dialogOpenedBeforeClickAck, ...drag }
 }
 
 async function openTab(cdp, url) {

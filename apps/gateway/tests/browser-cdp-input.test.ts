@@ -18,10 +18,49 @@ describe('Browser CDP page input', () => {
     await sendBrowserPageInput(cdp, sessionId, { kind: 'pointer', phase: 'up', button: 'right', buttons: 0, ...point })
     await sendBrowserPageInput(cdp, sessionId, { kind: 'wheel', deltaX: 2, deltaY: -60, ...point })
     expect(cdp.send.mock.calls).toEqual([
-      ['Input.dispatchMouseEvent', { type: 'mouseMoved', button: 'none', buttons: 1, ...point }, sessionId],
+      ['Input.dispatchMouseEvent', { type: 'mouseMoved', button: 'left', buttons: 1, ...point }, sessionId],
       ['Input.dispatchMouseEvent', { type: 'mousePressed', button: 'right', buttons: 2, clickCount: 1, ...point }, sessionId],
       ['Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'right', buttons: 0, clickCount: 1, ...point }, sessionId],
       ['Input.dispatchMouseEvent', { type: 'mouseWheel', deltaX: 2, deltaY: -60, ...point }, sessionId],
+    ])
+  })
+
+  it.each([
+    { buttons: 0, button: 'none' },
+    { buttons: 1, button: 'left' },
+    { buttons: 2, button: 'right' },
+    { buttons: 3, button: 'left' },
+    { buttons: 4, button: 'middle' },
+    { buttons: 5, button: 'left' },
+    { buttons: 6, button: 'right' },
+    { buttons: 7, button: 'left' },
+  ])('maps movement buttons=$buttons to button=$button without changing the bitmask', async ({ buttons, button }) => {
+    const cdp = pipe()
+    await sendBrowserPageInput(cdp, sessionId, { kind: 'pointer', phase: 'move', buttons, ...point })
+    expect(cdp.send.mock.calls).toEqual([
+      ['Input.dispatchMouseEvent', { type: 'mouseMoved', button, buttons, ...point }, sessionId],
+    ])
+  })
+
+  it.each([
+    { button: 'left', buttons: 1 },
+    { button: 'right', buttons: 2 },
+    { button: 'middle', buttons: 4 },
+  ] as const)('preserves the $button button throughout a drag and clears it for subsequent hovering', async ({ button, buttons }) => {
+    const cdp = pipe()
+    const press = { kind: 'pointer' as const, button, clickCount: 2, ...point }
+    const move = { kind: 'pointer' as const, phase: 'move' as const, buttons, ...point }
+    await sendBrowserPageInput(cdp, sessionId, { ...press, phase: 'down', buttons })
+    await sendBrowserPageInput(cdp, sessionId, { ...move, x: 30 })
+    await sendBrowserPageInput(cdp, sessionId, { ...move, x: 50 })
+    await sendBrowserPageInput(cdp, sessionId, { ...press, phase: 'up', buttons: 0, x: 50 })
+    await sendBrowserPageInput(cdp, sessionId, { ...move, buttons: 0, x: 70 })
+    expect(cdp.send.mock.calls).toEqual([
+      ['Input.dispatchMouseEvent', { type: 'mousePressed', button, buttons, clickCount: 2, ...point }, sessionId],
+      ['Input.dispatchMouseEvent', { type: 'mouseMoved', button, buttons, ...point, x: 30 }, sessionId],
+      ['Input.dispatchMouseEvent', { type: 'mouseMoved', button, buttons, ...point, x: 50 }, sessionId],
+      ['Input.dispatchMouseEvent', { type: 'mouseReleased', button, buttons: 0, clickCount: 2, ...point, x: 50 }, sessionId],
+      ['Input.dispatchMouseEvent', { type: 'mouseMoved', button: 'none', buttons: 0, ...point, x: 70 }, sessionId],
     ])
   })
 
