@@ -1161,6 +1161,7 @@ GET /v1/channels 返回的单账号非敏感状态。
 | `waitingApprovalRunCount` | `number` | 是 | 待审批任务数 |
 | `lastConnectedAt` | `string \| null` | 是 | 最后连接时间，未知为 null |
 | `lastErrorCode` | `string \| null` | 是 | 最近稳定错误标识，无错误为 null |
+| `lastErrorMessage` | `string \| null` | 是 | 脱敏后的最近错误摘要，无错误或无摘要为 null |
 | `lastErrorAt` | `string \| null` | 是 | 最近错误时间，无错误为 null |
 
 关联类型：[ChannelAccountStatus](#channelaccountstatus)、[ChannelIdentityStatus](#channelidentitystatus)。

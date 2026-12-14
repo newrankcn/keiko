@@ -3,7 +3,7 @@ import type {
   AgentSummary, ChannelAccountSummary, ChannelBindingSetting, DmScope,
   WecomChannelAccountSetting, WecomChannelConfiguration, WecomGroupSetting,
 } from '@keiko/protocol'
-import { Loader2, MessageSquare, Plus, RefreshCw, Save, Trash2 } from 'lucide-react'
+import { AlertCircle, Loader2, MessageSquare, Plus, RefreshCw, Save, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   getWecomChannelConfiguration, listChannels,
@@ -11,6 +11,11 @@ import {
 } from '../../models/gateway/api.js'
 import { getVersionConflictMessage, isVersionConflictError } from '../../models/gateway/version-conflict.js'
 import { Badge } from '../../ui/badge.js'
+import {
+  CHANNEL_STATUS_LABELS,
+  describeChannelStatusAlert,
+  getChannelStatusBadgeVariant,
+} from './channel-status-display.js'
 import { DmScopeGuide } from './DmScopeGuide.js'
 import { VersionConflictBanner } from '../../ui/version-conflict-banner.js'
 import { Button } from '../../ui/button.js'
@@ -27,10 +32,6 @@ const scopes: { value: DmScope; label: string }[] = [
   { value: 'per-channel-peer', label: '按渠道和用户隔离' },
   { value: 'per-account-channel-peer', label: '按机器人和用户隔离' },
 ]
-const statusLabels: Record<ChannelAccountSummary['status'], string> = {
-  disabled: '已停用', connecting: '连接中', connected: '已连接', reconnecting: '重连中',
-  degraded: '连接异常', misconfigured: '配置异常', stopped: '已停止',
-}
 
 type GroupDraft = { id: string; allowFrom: string; reasoningDisplay: '' | 'off' | 'summary' }
 type AccountDraft = Omit<WecomChannelAccountSetting, 'allowFrom' | 'groupAllowFrom' | 'groups'> & {
@@ -115,6 +116,7 @@ export function ChannelSettingsView({ agents, defaultAgentId }: {
   const disabled = loading || pending || !editable
   const account = accounts[selectedId]
   const status = statuses.find((item) => item.accountId === selectedId)
+  const statusAlert = describeChannelStatusAlert(status)
   const filteredIds = Object.keys(accounts).filter((id) => `${id} ${accounts[id]?.botId ?? ''}`.toLowerCase().includes(query.trim().toLowerCase()))
   const credentialStatus = snapshot?.credentials[selectedId]
   const hasSecretDraft = Object.hasOwn(secretDrafts, selectedId)
@@ -277,7 +279,9 @@ export function ChannelSettingsView({ agents, defaultAgentId }: {
             onClick={() => setSelectedId(id)}
             className={`w-full rounded-lg px-3 py-3 text-left disabled:opacity-50 ${id === selectedId ? 'bg-primary/10 text-primary' : 'hover:bg-secondary'}`}>
             <span className="block truncate text-[13px] font-medium">{id}</span>
-            <span className="mt-1 block text-[11px] text-muted-foreground">{running ? statusLabels[running.status] : '尚未加载到运行状态'}</span>
+            <span className={`mt-1 block text-[11px] ${running?.status === 'degraded' || running?.status === 'misconfigured' ? 'text-destructive' : 'text-muted-foreground'}`}>
+              {running ? CHANNEL_STATUS_LABELS[running.status] : '尚未加载到运行状态'}
+            </span>
           </button>
         })}
         {!loading && !filteredIds.length && <p className="px-3 py-6 text-center text-xs text-muted-foreground">{query ? '没有匹配的账号' : '尚未配置企业微信账号'}</p>}
@@ -313,11 +317,30 @@ export function ChannelSettingsView({ agents, defaultAgentId }: {
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold">当前运行状态</h3>
                 <div className="flex items-center gap-2">
-                  <Badge variant={status?.status === 'connected' ? 'success' : 'secondary'}>{status ? statusLabels[status.status] : '尚未加载'}</Badge>
+                  <Badge variant={getChannelStatusBadgeVariant(status?.status)}>{status ? CHANNEL_STATUS_LABELS[status.status] : '尚未加载'}</Badge>
                   <IconButton aria-label="刷新运行状态" tooltip="刷新运行状态" size="icon-sm" disabled={pending} onClick={() => setStatusRefresh((value) => value + 1)}><RefreshCw className="h-3.5 w-3.5" /></IconButton>
                 </div>
               </div>
               {statusError && <p role="alert" className="text-xs text-destructive">运行状态更新失败：{statusError}</p>}
+              {statusAlert && <div
+                role="alert"
+                className={`flex items-start gap-2 rounded-md border p-3 text-xs leading-5 ${
+                  statusAlert.tone === 'error'
+                    ? 'border-destructive/25 bg-destructive/5 text-destructive'
+                    : 'border-warning/30 bg-warning/10 text-warning'
+                }`}
+              >
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <div className="min-w-0 space-y-1">
+                  <p className="font-medium">{statusAlert.title}</p>
+                  {statusAlert.detail && <p className="break-words text-foreground/85">详情：{statusAlert.detail}</p>}
+                  {(statusAlert.code || statusAlert.occurredAt) && <p className="text-[11px] text-muted-foreground">
+                    {statusAlert.code ? `错误码：${statusAlert.code}` : ''}
+                    {statusAlert.code && statusAlert.occurredAt ? ' · ' : ''}
+                    {statusAlert.occurredAt ? `发生时间：${new Date(statusAlert.occurredAt).toLocaleString()}` : ''}
+                  </p>}
+                </div>
+              </div>}
               {status ? <>
                 <p className="text-xs text-muted-foreground">默认智能体：{status.defaultAgentId ?? '未绑定'} · 排队 {status.queuedCount} · 执行中 {status.activeRunCount} · 等待审批 {status.waitingApprovalRunCount}</p>
                 <p className="text-xs text-muted-foreground">最近连接：{status.lastConnectedAt ? new Date(status.lastConnectedAt).toLocaleString() : '尚未连接'}</p>

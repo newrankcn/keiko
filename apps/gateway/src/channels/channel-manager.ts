@@ -564,6 +564,7 @@ export class ChannelManager {
         globalNoRunTerminalCount >= this.noRunTerminalGlobalLimit,
       lastConnectedAt: adapterStatus?.lastConnectedAt ?? null,
       lastErrorCode: adapterStatus?.lastErrorCode ?? null,
+      lastErrorMessage: adapterStatus?.lastErrorMessage ?? null,
       lastErrorAt: adapterStatus?.lastErrorAt ?? null,
     }
   }

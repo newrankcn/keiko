@@ -361,6 +361,8 @@ export interface ChannelAccountSummary {
   waitingApprovalRunCount: number
   lastConnectedAt: string | null
   lastErrorCode: string | null
+  /** 脱敏后的最近错误摘要；无错误或无可用摘要时为 null。 */
+  lastErrorMessage: string | null
   lastErrorAt: string | null
 }
 

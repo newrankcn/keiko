@@ -173,7 +173,7 @@ data / 行为说明：`200 OK`，返回 `{ accounts: ChannelAccountSummary[] }`�
 - `status`、`identityStatus`、`hasCredentials`
 - `ingressBlockedCode`、`queueBlockedCode`、`deliveryBlockedCode`
 - 队列、活动 Run、投递、审批、中断和无 Run 终态记录计数
-- `lastConnectedAt`、`lastErrorCode`、`lastErrorAt`
+- `lastConnectedAt`、`lastErrorCode`、`lastErrorMessage`、`lastErrorAt`
 
 `identityStatus` 为 `unbound` 或 `verified`，表示当前进程是否已完成当前配置身份的认证。重启或更换机器人后进入 `unbound` 并重新认证，不从历史消息恢复认证状态；本次连接与当前配置的身份一致性仍须校验。来源快照与当前配置一致的已接收消息仍可恢复排队执行。
 

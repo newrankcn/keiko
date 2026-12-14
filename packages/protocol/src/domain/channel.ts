@@ -153,6 +153,8 @@ export interface ChannelAdapterStatus {
   readonly status: ChannelAccountStatus
   readonly lastConnectedAt?: string
   readonly lastErrorCode?: string
+  /** 脱敏后的最近连接或认证错误摘要，不含凭据或消息原文。 */
+  readonly lastErrorMessage?: string
   readonly lastErrorAt?: string
 }
 

@@ -723,8 +723,9 @@ export class KeikoApp {
         createConfiguredChannelAdapters(
           channels, bindings, this.agents, this.channelCredentialStore,
           config.timeZone ?? settings.timeZone ?? 'system',
-          (accountId, code) => {
-            this.logger?.log('warn', 'WeCom', `account=${accountId} diagnostic=${code}`)
+          (accountId, code, detail) => {
+            const suffix = detail ? ` detail=${JSON.stringify(detail)}` : ''
+            this.logger?.log('warn', 'WeCom', `account=${accountId} diagnostic=${code}${suffix}`)
           },
           (accountId, event) => {
             const level = event === 'reconnecting' || event === 'disconnected' ? 'warn' : 'info'
@@ -1393,7 +1394,7 @@ function createConfiguredChannelAdapters(
   agents: AgentCatalog,
   credentials: ChannelCredentialStore,
   timeZone: SystemTimeZone,
-  onDiagnostic: (accountId: string, code: string) => void,
+  onDiagnostic: (accountId: string, code: string, detail?: string) => void,
   onConnectionEvent: (accountId: string, event: WecomConnectionEvent) => void,
   onIngressLogEvent: (accountId: string, event: WecomIngressLogEvent) => void,
   onApproval: ChannelApprovalConsumer,
@@ -1435,7 +1436,7 @@ function createConfiguredChannelAdapters(
         '我是 Keiko。想了解功能或设置助手，可以发送“设置一下助手”，也可以直接交代任务。' : undefined,
       isPeerAllowed: (peer, senderId) =>
         routeAvailable && accessPolicy.allows(peer, senderId),
-      onDiagnostic: (code) => onDiagnostic(accountId, code),
+      onDiagnostic: (code, detail) => onDiagnostic(accountId, code, detail),
       onConnectionEvent: (event) => onConnectionEvent(accountId, event),
       onIngressLogEvent: (event) => onIngressLogEvent(accountId, event),
       onApproval,
