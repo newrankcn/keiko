@@ -35,6 +35,21 @@ const REASONING_TRUNCATION_NOTICE = '\n\n（思考内容已截断）'
 const REASONING_MARKDOWN_TRUNCATION_NOTICE = '\n\n> （思考内容已截断）'
 const TRUNCATION_NOTICE = '\n\n[内容已截断，完整结果请在控制台查看]'
 const VAULT_APPROVAL_CONSOLE_NOTICE = '本次调用涉及保险库秘密，请在 Keiko Web 控制台查看完整参数后批准。'
+const MAX_ERROR_DETAIL_LENGTH = 240
+const NETWORK_ERROR_LABELS: Readonly<Record<string, string>> = {
+  ENOTFOUND: '无法解析企业微信服务器地址',
+  EAI_AGAIN: '企业微信服务器域名解析临时失败',
+  ECONNREFUSED: '连接被企业微信服务器拒绝',
+  ETIMEDOUT: '连接企业微信服务器超时',
+  ECONNRESET: '与企业微信服务器的连接被对端重置',
+  EHOSTUNREACH: '无法访问企业微信服务器主机',
+  ENETUNREACH: '当前网络不可达企业微信服务器',
+  EPIPE: '与企业微信服务器的连接已断开',
+  CERT_HAS_EXPIRED: '企业微信服务器 TLS 证书已过期',
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: '无法校验企业微信服务器 TLS 证书',
+  DEPTH_ZERO_SELF_SIGNED_CERT: '企业微信服务器 TLS 证书校验失败',
+  ERR_TLS_CERT_ALTNAME_INVALID: '企业微信服务器 TLS 证书域名不匹配',
+}
 
 type WecomEventListener = (...args: unknown[]) => void
 
@@ -116,7 +131,8 @@ export interface WecomChannelAdapterOptions {
   /** Gateway 生成卡片时间时使用的时区；默认跟随系统。 */
   timeZone?: SystemTimeZone
   now?: () => Date
-  onDiagnostic?: (code: string) => void
+  /** 上报脱敏后的诊断码与可选安全摘要，不含凭据或消息原文。 */
+  onDiagnostic?: (code: string, detail?: string) => void
   /** 仅输出脱敏连接状态，不透传 SDK 日志参数、身份或消息载荷。 */
   onConnectionEvent?: (event: WecomConnectionEvent) => void
   /** 仅输出固定 SDK 事件码，不透传请求 ID、身份、正文或原始帧。 */
@@ -152,7 +168,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
   private readonly onApproval?: ChannelApprovalConsumer
   private readonly timeZone: SystemTimeZone
   private readonly now: () => Date
-  private readonly onDiagnostic: (code: string) => void
+  private readonly onDiagnostic: (code: string, detail?: string) => void
   private readonly onConnectionEvent: (event: WecomConnectionEvent) => void
   private readonly onIngressLogEvent: (event: WecomIngressLogEvent) => void
   private readonly contexts = new Map<string, ReplyContext>()
@@ -175,6 +191,9 @@ export class WecomChannelAdapter implements ChannelAdapter {
   private started = false
   private stopped = false
   private identityVerified = false
+  private hasUnrecoveredError = false
+  private lastAuthErrorDetail?: string
+  private lastTransportErrorDetail?: string
   private status: ChannelAdapterStatus = { status: 'stopped' }
 
   constructor(options: WecomChannelAdapterOptions) {
@@ -209,6 +228,9 @@ export class WecomChannelAdapter implements ChannelAdapter {
     this.stopped = false
     this.accepting = true
     this.identityRetryAttempt = 0
+    this.hasUnrecoveredError = false
+    this.lastAuthErrorDetail = undefined
+    this.lastTransportErrorDetail = undefined
     this.lastDiagnosticAt.clear()
     this.consumer = consumer
     this.verifyIdentity = verifyIdentity
@@ -227,11 +249,13 @@ export class WecomChannelAdapter implements ChannelAdapter {
         Math.min(this.callbackTtlMs, 30_000),
       )
       this.cleanupTimer.unref?.()
-      this.track(Promise.resolve(this.client.connect()).catch(() => {
-        this.recordError('CHANNEL_CONNECTION_FAILED', 'degraded')
+      this.track(Promise.resolve(this.client.connect()).catch((error) => {
+        const classified = this.classifySdkError(error)
+        this.recordError(classified.code, 'degraded', classified.detail)
       }))
-    } catch {
-      this.recordError('CHANNEL_CONNECTION_FAILED', 'degraded')
+    } catch (error) {
+      const classified = this.classifySdkError(error)
+      this.recordError(classified.code, 'degraded', classified.detail)
       await this.disconnectClient()
     }
   }
@@ -323,6 +347,9 @@ export class WecomChannelAdapter implements ChannelAdapter {
     this.stopped = true
     this.accepting = false
     this.identityVerified = false
+    this.hasUnrecoveredError = false
+    this.lastAuthErrorDetail = undefined
+    this.lastTransportErrorDetail = undefined
     if (this.cleanupTimer) clearInterval(this.cleanupTimer)
     this.cleanupTimer = undefined
     this.clearIdentityRetry()
@@ -347,19 +374,18 @@ export class WecomChannelAdapter implements ChannelAdapter {
     })
     this.listen('reconnecting', () => {
       this.onConnectionEvent('reconnecting')
-      this.invalidateConnection('reconnecting')
+      this.invalidateConnection('reconnecting', 'CHANNEL_CONNECTION_FAILED', undefined, true)
     })
-    this.listen('disconnected', () => {
+    this.listen('disconnected', (reason) => {
       this.onConnectionEvent('disconnected')
-      this.invalidateConnection('reconnecting')
+      const detail = typeof reason === 'string' && reason.trim() && reason !== 'Connection manually closed'
+        ? this.sanitizeDetail(`长连接已断开：${reason}`)
+        : undefined
+      this.invalidateConnection('reconnecting', 'CHANNEL_CONNECTION_FAILED', detail, true)
     })
     this.listen('error', (error) => {
-      const sdkCode = (error as { code?: unknown } | null)?.code
-      if (sdkCode === 'WS_AUTH_FAILURE_EXHAUSTED') {
-        this.invalidateConnection('degraded', 'CHANNEL_AUTH_FAILED')
-      } else {
-        this.invalidateConnection('degraded')
-      }
+      const classified = this.classifySdkError(error)
+      this.invalidateConnection('degraded', classified.code, classified.detail)
     })
     this.listen('message', (frame) => this.handleFrame(frame))
     this.listen('event', (frame) => this.handleGenericEvent(frame))
@@ -368,7 +394,11 @@ export class WecomChannelAdapter implements ChannelAdapter {
     this.listen('event.feedback_event', () => this.emitDiagnostic('CHANNEL_EVENT_IGNORED'))
     this.listen('event.disconnected_event', () => {
       this.clearIdentityRetry()
-      this.invalidateConnection('degraded', 'CHANNEL_CONNECTION_REPLACED')
+      this.invalidateConnection(
+        'degraded',
+        'CHANNEL_CONNECTION_REPLACED',
+        '企业微信机器人长连接已在其他实例建立，当前连接被服务端断开',
+      )
       this.unbindEvents()
       this.track(this.disconnectClient())
     })
@@ -402,6 +432,9 @@ export class WecomChannelAdapter implements ChannelAdapter {
       if (this.stopped || generation !== this.generation) return
       this.identityVerified = true
       this.identityRetryAttempt = 0
+      this.hasUnrecoveredError = false
+      this.lastAuthErrorDetail = undefined
+      this.lastTransportErrorDetail = undefined
       this.status = {
         ...this.status,
         status: 'connected',
@@ -421,7 +454,10 @@ export class WecomChannelAdapter implements ChannelAdapter {
       if (generation !== this.generation) return
       const code = stableCode(error, 'CHANNEL_CONNECTION_FAILED')
       const permanent = code === 'CHANNEL_ACCOUNT_IDENTITY_MISMATCH'
-      this.recordError(code, permanent ? 'misconfigured' : 'degraded')
+      const detail = permanent
+        ? '当前认证身份与已保存的机器人配置不一致，请检查账号配置'
+        : this.classifySdkError(error).detail
+      this.recordError(code, permanent ? 'misconfigured' : 'degraded', detail)
       this.clearAllContexts()
       this.unbindEvents()
       await this.disconnectClient()
@@ -705,32 +741,110 @@ export class WecomChannelAdapter implements ChannelAdapter {
   private invalidateConnection(
     status: 'reconnecting' | 'degraded',
     errorCode = 'CHANNEL_CONNECTION_FAILED',
+    detail?: string,
+    preserveExistingError = false,
   ): void {
     this.generation += 1
     this.identityVerified = false
     this.clearAllContexts()
-    this.recordError(errorCode, status)
+    if (preserveExistingError && this.hasUnrecoveredError && this.status.lastErrorCode) {
+      const nextDetail = this.status.lastErrorMessage ?? detail
+      this.status = {
+        status,
+        lastConnectedAt: this.status.lastConnectedAt,
+        lastErrorCode: this.status.lastErrorCode,
+        ...(nextDetail ? { lastErrorMessage: nextDetail } : {}),
+        lastErrorAt: this.status.lastErrorAt ?? this.now().toISOString(),
+      }
+      return
+    }
+    this.recordError(errorCode, status, detail)
   }
 
   private recordError(
     code: string,
     status: 'reconnecting' | 'degraded' | 'misconfigured',
+    detail?: string,
   ): void {
+    this.hasUnrecoveredError = true
     this.status = {
       status,
       lastConnectedAt: this.status.lastConnectedAt,
       lastErrorCode: code,
+      ...(detail ? { lastErrorMessage: detail } : {}),
       lastErrorAt: this.now().toISOString(),
     }
-    this.emitDiagnostic(code)
+    this.emitDiagnostic(code, detail)
   }
 
-  private emitDiagnostic(code: string): void {
+  private emitDiagnostic(code: string, detail?: string): void {
     const now = this.now().getTime()
-    const previous = this.lastDiagnosticAt.get(code)
+    const key = detail ? `${code}\u0000${detail}` : code
+    const previous = this.lastDiagnosticAt.get(key)
     if (previous !== undefined && now - previous < 1_000) return
-    this.lastDiagnosticAt.set(code, now)
-    this.onDiagnostic(code)
+    if (this.lastDiagnosticAt.size >= 64) this.lastDiagnosticAt.clear()
+    this.lastDiagnosticAt.set(key, now)
+    this.onDiagnostic(code, detail)
+  }
+
+  /** 对企业微信 SDK 错误进行分类并提取脱敏后的安全摘要，不泄露凭据或消息原文。 */
+  private classifySdkError(error: unknown): { code: string; detail?: string } {
+    const rawCode = typeof (error as { code?: unknown } | null)?.code === 'string'
+      ? (error as { code: string }).code
+      : undefined
+    const rawMessage = error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : typeof (error as { message?: unknown } | null)?.message === 'string'
+          ? (error as { message: string }).message
+          : ''
+
+    if (rawCode === 'WS_AUTH_FAILURE_EXHAUSTED') {
+      const detail = this.lastAuthErrorDetail
+        ? `${this.lastAuthErrorDetail}（认证连续失败次数已达上限，已停止自动重连，请检查 Bot ID 和 Secret）`
+        : '企业微信认证连续失败次数已达上限，已停止自动重连，请检查 Bot ID 和 Secret'
+      return { code: 'CHANNEL_AUTH_FAILED', detail: this.sanitizeDetail(detail) }
+    }
+
+    const authMatch = /^Authentication failed:\s*(.+?)\s*\(code:\s*(-?\d+)\)$/i.exec(rawMessage.trim())
+    if (authMatch) {
+      const errmsg = this.sanitizeDetail(authMatch[1] ?? '')
+      const errcode = authMatch[2]
+      const detail = errmsg
+        ? `企业微信认证失败：${errmsg} (errcode: ${errcode})`
+        : `企业微信认证失败 (errcode: ${errcode})`
+      this.lastAuthErrorDetail = detail
+      return { code: 'CHANNEL_AUTH_FAILED', detail }
+    }
+
+    if (rawCode === 'WS_RECONNECT_EXHAUSTED') {
+      const detail = this.lastTransportErrorDetail
+        ? `${this.lastTransportErrorDetail}（重连次数已达上限，已停止自动重连）`
+        : '企业微信长连接重连次数已达上限，已停止自动重连，请检查网络后重新连接'
+      return { code: 'CHANNEL_CONNECTION_FAILED', detail: this.sanitizeDetail(detail) }
+    }
+
+    const networkLabel = rawCode && Object.hasOwn(NETWORK_ERROR_LABELS, rawCode)
+      ? NETWORK_ERROR_LABELS[rawCode]
+      : undefined
+    if (networkLabel && rawCode) {
+      const detail = `${networkLabel}（${rawCode}）`
+      this.lastTransportErrorDetail = detail
+      return { code: 'CHANNEL_CONNECTION_FAILED', detail }
+    }
+
+    const sanitized = this.sanitizeDetail(rawMessage)
+    const safeCode = rawCode && /^[A-Z0-9_]+$/.test(rawCode) ? rawCode : undefined
+    const detail = sanitized
+      ? safeCode && !sanitized.includes(safeCode) ? `${safeCode}: ${sanitized}` : sanitized
+      : safeCode
+    if (detail) this.lastTransportErrorDetail = detail
+    return { code: 'CHANNEL_CONNECTION_FAILED', detail }
+  }
+
+  private sanitizeDetail(raw: string): string | undefined {
+    return sanitizeWecomErrorDetail(raw, [this.secret, this.botId])
   }
 
   private track<T>(task: Promise<T>): void {
@@ -751,11 +865,13 @@ export class WecomChannelAdapter implements ChannelAdapter {
       this.status = { ...this.status, status: 'reconnecting' }
       this.bindEvents(this.client)
       try {
-        this.track(Promise.resolve(this.client.connect()).catch(() => {
-          this.recordError('CHANNEL_CONNECTION_FAILED', 'degraded')
+        this.track(Promise.resolve(this.client.connect()).catch((error) => {
+          const classified = this.classifySdkError(error)
+          this.recordError(classified.code, 'degraded', classified.detail)
         }))
-      } catch {
-        this.recordError('CHANNEL_CONNECTION_FAILED', 'degraded')
+      } catch (error) {
+        const classified = this.classifySdkError(error)
+        this.recordError(classified.code, 'degraded', classified.detail)
       }
     }, delay)
     this.identityRetryTimer.unref?.()
@@ -1199,4 +1315,22 @@ function isStableProviderId(value: unknown): value is string {
 function stableCode(error: unknown, fallback: string): string {
   const code = (error as { code?: unknown } | null)?.code
   return typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code) ? code : fallback
+}
+
+/** 清理错误文本中的控制字符、凭据与敏感参数，并截断至有界长度。 */
+function sanitizeWecomErrorDetail(raw: string, secrets: readonly string[]): string | undefined {
+  let text = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!text) return undefined
+  for (const secret of secrets) {
+    if (secret && secret.length >= 3) {
+      text = text.split(secret).join('[REDACTED]')
+    }
+  }
+  text = text
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
+    .replace(/(\b(?:secret|token|password|authorization|access_token|aeskey)\s*[=:]\s*)([^\s,;)'"&]+)/gi, '$1[REDACTED]')
+  if (text.length > MAX_ERROR_DETAIL_LENGTH) {
+    text = `${text.slice(0, MAX_ERROR_DETAIL_LENGTH - 1)}…`
+  }
+  return text || undefined
 }

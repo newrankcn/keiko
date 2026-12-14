@@ -318,6 +318,7 @@ type AssignAgentModelInput = UpdateAgentModelInput
 | `waitingApprovalRunCount` | `number` |  |
 | `lastConnectedAt` | `string &#124; null` |  |
 | `lastErrorCode` | `string &#124; null` |  |
+| `lastErrorMessage` | `string &#124; null` |  |
 | `lastErrorAt` | `string &#124; null` |  |
 
 ### ClientExtensionContext
