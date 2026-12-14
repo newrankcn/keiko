@@ -65,7 +65,7 @@ export function BrowserSelector({
       </div>
 
       <p className="text-[11px] leading-relaxed text-muted-foreground">
-        始终以有界面方式启动独立的 {selected.name} 实例（Linux 无桌面环境自动启用私有 Xvfb 虚拟显示），默认 Profile 持久保存在 Gateway 数据目录中，重启后保留登录态。
+        Linux Gateway 在独立的 Xvfb 虚拟显示中启动 {selected.name}，Profile 保存在 Gateway 数据目录中，重启后保留登录态。
       </p>
     </div>
   )

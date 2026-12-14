@@ -156,6 +156,7 @@ export default defineConfig(({ mode }) => {
       port: 16270,
       proxy: {
         '/v1/browser/stream': { target: gatewayTarget, ws: true, changeOrigin: true },
+        '/v1/browser/webrtc/signaling': { target: gatewayTarget, ws: true, changeOrigin: true },
         '/v1': {
           target: gatewayTarget,
           changeOrigin: true,

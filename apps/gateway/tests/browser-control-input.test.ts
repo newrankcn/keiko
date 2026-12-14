@@ -82,7 +82,7 @@ describe('BrowserControlInput', () => {
     const actor = { userId: 'operator', label: '操作员', authenticationId: 'session', permits: () => true }
     const { leaseEpoch } = await access.takeover(actor, { clientId: 'workbench' })
     const origin = 'https://keiko.example'
-    const ticket = access.issue(actor, { mode: 'control', clientId: 'workbench', leaseEpoch }, origin)
+    const ticket = access.issue(actor, { purpose: 'stream', mode: 'control', clientId: 'workbench', leaseEpoch }, origin)
     const stream = access.connect(ticket.ticket, origin, () => undefined)
     let current = page
     let complete!: () => void

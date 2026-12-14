@@ -1,57 +1,49 @@
 import { describe, expect, it } from 'vitest'
 import {
-  BROWSER_FRAME_MAX_JPEG_BYTES, decodeBrowserFrame, decodeBrowserStreamFrame,
-  encodeBrowserFrame, encodeBrowserVideoFrame, isBrowserCursorStyle,
+  BROWSER_FRAME_MAX_VIDEO_BYTES, decodeBrowserStreamFrame, encodeBrowserVideoFrame, isBrowserCursorStyle,
 } from '../src/gateway/browser.js'
 import { GATEWAY_HTTP_ERRORS, getGatewayHttpErrorName } from '../src/gateway/response.js'
 
 const header = { pageEpoch: 7, sequence: 11, width: 1280, height: 800 }
-const jpeg = Uint8Array.of(0xff, 0xd8, 0x12, 0x34, 0xff, 0xd9)
+const payload = Uint8Array.of(0, 0, 0, 1, 0x65, 0x88, 0x84)
 
 describe('Browser protocol', () => {
-  it('encodes big-endian metadata and reads an offset packet without copying its JPEG', () => {
-    const packet = encodeBrowserFrame(header, jpeg)!
-    expect([...packet.slice(0, 13)]).toEqual([1, 0, 0, 0, 7, 0, 0, 0, 11, 5, 0, 3, 32])
+  it('encodes v2 big-endian headers and reads an offset H.264 packet without copying the payload', () => {
+    const packet = encodeBrowserVideoFrame(header, payload, true)!
+    expect([...packet.slice(0, 14)]).toEqual([2, 1, 0, 0, 0, 7, 0, 0, 0, 11, 5, 0, 3, 32])
     const buffer = new Uint8Array(packet.length + 8)
     buffer.set(packet, 5)
-    const decoded = decodeBrowserFrame(buffer.subarray(5, 5 + packet.length))!
-    expect(decoded).toEqual({ ...header, jpeg })
-    expect(decoded.jpeg.buffer).toBe(buffer.buffer)
+    const decoded = decodeBrowserStreamFrame(buffer.subarray(5, 5 + packet.length))!
+    expect(decoded).toEqual({ ...header, codec: 'h264', keyFrame: true, data: payload })
+    expect(decoded.data.buffer).toBe(buffer.buffer)
+    const delta = encodeBrowserVideoFrame(header, payload, false)!
+    expect(decodeBrowserStreamFrame(delta)).toMatchObject({ codec: 'h264', keyFrame: false })
   })
 
-  it('rejects unknown versions, short packets, incorrect JPEG delimiters and out-of-range fields', () => {
-    const valid = encodeBrowserFrame(header, jpeg)!
-    const wrongVersion = valid.slice()
-    wrongVersion[0] = 2
-    const wrongWidth = valid.slice()
-    wrongWidth.fill(0, 9, 11)
-    expect(decodeBrowserFrame(wrongVersion)).toBeNull()
-    expect(decodeBrowserFrame(wrongWidth)).toBeNull()
-    expect(decodeBrowserFrame(valid.slice(0, 12))).toBeNull()
-    expect(decodeBrowserFrame(valid.slice(0, -1))).toBeNull()
-    expect(encodeBrowserFrame({ ...header, pageEpoch: 0 }, jpeg)).toBeNull()
-    expect(encodeBrowserFrame({ ...header, sequence: 0x100000000 }, jpeg)).toBeNull()
-    expect(encodeBrowserFrame({ ...header, width: 0.5 }, jpeg)).toBeNull()
-    expect(encodeBrowserFrame(header, new Uint8Array(BROWSER_FRAME_MAX_JPEG_BYTES + 1))).toBeNull()
-  })
-
-  it('encodes and decodes v2 H.264 video frames without copying payloads and validates flags and cursor allowlist', () => {
-    const payload = Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84)
-    const keyPacket = encodeBrowserVideoFrame(header, payload, true)!
-    expect([...keyPacket.slice(0, 14)]).toEqual([2, 1, 0, 0, 0, 7, 0, 0, 0, 11, 5, 0, 3, 32])
-    const decodedKey = decodeBrowserStreamFrame(keyPacket)!
-    expect(decodedKey).toEqual({ ...header, codec: 'h264', keyFrame: true, data: payload })
-    if (decodedKey.codec === 'h264') expect(decodedKey.data.buffer).toBe(keyPacket.buffer)
-
-    const deltaPacket = encodeBrowserVideoFrame(header, payload, false)!
-    expect(decodeBrowserStreamFrame(deltaPacket)).toMatchObject({ codec: 'h264', keyFrame: false })
-
-    const badFlags = deltaPacket.slice()
+  it('rejects old versions, invalid flags, truncated packets and out-of-range metadata and payloads', () => {
+    const valid = encodeBrowserVideoFrame(header, payload, true)!
+    for (const version of [1, 3]) {
+      const wrongVersion = valid.slice()
+      wrongVersion[0] = version
+      expect(decodeBrowserStreamFrame(wrongVersion)).toBeNull()
+    }
+    const badFlags = valid.slice()
     badFlags[1] = 2
     expect(decodeBrowserStreamFrame(badFlags)).toBeNull()
+    expect(decodeBrowserStreamFrame(valid.slice().fill(0, 10, 12))).toBeNull()
+    expect(decodeBrowserStreamFrame(valid.slice(0, 13))).toBeNull()
+    expect(decodeBrowserStreamFrame(valid.slice(0, 14))).toBeNull()
+    const oversized = new Uint8Array(14 + BROWSER_FRAME_MAX_VIDEO_BYTES + 1)
+    oversized.set(valid)
+    expect(decodeBrowserStreamFrame(oversized)).toBeNull()
+    expect(encodeBrowserVideoFrame({ ...header, pageEpoch: 0 }, payload, true)).toBeNull()
+    expect(encodeBrowserVideoFrame({ ...header, sequence: 0x100000000 }, payload, true)).toBeNull()
+    expect(encodeBrowserVideoFrame({ ...header, width: 0.5 }, payload, true)).toBeNull()
     expect(encodeBrowserVideoFrame(header, new Uint8Array(0), true)).toBeNull()
-    expect(decodeBrowserStreamFrame(encodeBrowserFrame(header, jpeg)!)).toEqual({ ...header, codec: 'jpeg', jpeg })
+    expect(encodeBrowserVideoFrame(header, oversized.subarray(14), true)).toBeNull()
+  })
 
+  it('validates the cursor allowlist', () => {
     expect(isBrowserCursorStyle('pointer')).toBe(true)
     expect(isBrowserCursorStyle('ew-resize')).toBe(true)
     expect(isBrowserCursorStyle('url(https://evil.example/c.cur), auto')).toBe(false)

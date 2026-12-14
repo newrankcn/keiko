@@ -11,7 +11,7 @@ import type { StoragePaths } from '../storage-path.js'
 import { BrowserAccessError } from './access.js'
 import { BrowserCdpPipe } from './cdp-pipe.js'
 import type { BrowserCdpTransport } from './cdp-pipe.js'
-import { detectLinuxDisplay, detectLinuxSandboxPolicy, detectLinuxVideoEncoder } from './environment.js'
+import { detectLinuxSandboxPolicy, detectLinuxXvfb } from './environment.js'
 import type { BrowserVideoSource } from './video-stream.js'
 
 const SUPPORTED_PRODUCT = /^(?:Chrome|Edg|Chromium)\/(\d+)(?:\.\d+){3}$/
@@ -26,18 +26,24 @@ export interface BrowserDiagnosticLogger {
   log(level: 'debug' | 'info' | 'warn' | 'error', component: string, message: string, extra?: unknown): void
 }
 
+/** 本次启动独占的 Xvfb 显示与认证，禁止回退到宿主 DISPLAY。 */
+export type PrivateBrowserDisplay = Omit<BrowserVideoSource, 'ffmpegExecutable'>
+
 /** 托管进程所有者；确认整组退出后释放持久 Profile 占用。 */
 export interface OwnedBrowserProcess {
   readonly cdp: BrowserCdpTransport
   /** 仅在 Linux 私有 Xvfb 且具备 ffmpeg 时提供，供按需 H.264 视频推流使用。 */
   readonly videoSource?: BrowserVideoSource
+  readonly mediaDisplay?: PrivateBrowserDisplay
   verify(): Promise<void>
   close(): Promise<void>
 }
 
-export interface LaunchManagedBrowserOptions {
-  /** 可选预探测的 ffmpeg 绝对路径；省略且启用私有 Xvfb 时自动按需探测一次。 */
-  readonly ffmpegExecutable?: string
+/** 启动时只使用已探测通过的后端。FFmpeg 回滚必须传入对应的编码器路径。 */
+export type LaunchManagedBrowserOptions = (
+  | { readonly videoBackend: 'selkies' }
+  | { readonly videoBackend: 'ffmpeg'; readonly ffmpegExecutable: string }
+) & {
   /** 可选 Gateway 本地诊断日志器；仅记录服务端排查信息，不透传给前端响应。 */
   readonly logger?: BrowserDiagnosticLogger
 }
@@ -187,7 +193,8 @@ function requirePrivateDirectory(directory: string, create = false, logger?: Bro
   }
 }
 
-function groupExists(pid: number): boolean {
+/** 回收时仍须确认本次启动的整组进程已退出。 */
+export function groupExists(pid: number): boolean {
   try { process.kill(-pid, 0); return true }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false; throw error }
 }
@@ -254,7 +261,8 @@ function resolveManagedProfileLayout(paths: StoragePaths, product: BrowserProduc
   }
 }
 
-async function terminateProcessGroup(
+/** 只终止仍由当前子进程持有的进程组，返回是否已确认退出。 */
+export async function terminateProcessGroup(
   child: ChildProcess,
   rootExited: () => boolean,
   exited: () => boolean,
@@ -274,8 +282,8 @@ async function terminateProcessGroup(
   return waitForExit(exited, killTimeoutMs)
 }
 
-/** 在 Linux 无图形会话时启动 Gateway 独占的私有 Xvfb（1280x800x24，禁用 TCP 并绑定 0600 Xauthority）。 */
-async function startPrivateXvfb(
+/** 在受控运行目录创建独占的私有 Xvfb（禁用 TCP，绑定 0600 Xauthority），调用方负责关闭。 */
+export async function startPrivateXvfb(
   xvfbExecutable: string,
   runtimeDir: string,
   xauthPath: string,
@@ -456,16 +464,16 @@ async function startPrivateXvfb(
 
 /**
  * 在已支持的 macOS arm64 或 Linux x64 宿主上以独立进程组启动有头浏览器。
- * 使用默认持久 Profile，Linux 无图形会话时自动创建并托管私有 Xvfb；
+ * 使用默认持久 Profile，Linux 仅从独占的私有 Xvfb 采集 H.264 画面。
  * 优先保留浏览器沙箱，Linux userns 受限或容器环境时自动回退 `--no-sandbox`。须持有 Keiko 实例锁。
  */
 export async function launchManagedBrowser(
   paths: StoragePaths,
   executable: string,
-  product: BrowserProduct = 'chrome',
-  options?: LaunchManagedBrowserOptions,
+  product: BrowserProduct,
+  options: LaunchManagedBrowserOptions,
 ): Promise<OwnedBrowserProcess> {
-  const logger = options?.logger
+  const logger = options.logger
   const supported = (process.platform === 'darwin' && process.arch === 'arm64')
     || (process.platform === 'linux' && process.arch === 'x64')
   if (!supported || !process.getuid?.() || !path.isAbsolute(executable)) {
@@ -481,6 +489,7 @@ export async function launchManagedBrowser(
 
   let privateDisplay: PrivateDisplayOwner | undefined
   let videoSource: BrowserVideoSource | undefined
+  let mediaDisplay: PrivateBrowserDisplay | undefined
   let disableSandbox = false
   const env: NodeJS.ProcessEnv = {
     HOME: homedir(),
@@ -491,8 +500,8 @@ export async function launchManagedBrowser(
 
   try {
     if (process.platform === 'linux') {
-      const display = await detectLinuxDisplay()
-      if (display.kind === 'missing') {
+      const xvfb = await detectLinuxXvfb()
+      if (!xvfb) {
         unlinkSync(markerPath)
         throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
       }
@@ -508,26 +517,17 @@ export async function launchManagedBrowser(
           reason: sandboxPolicy.reason,
         })
       }
-      if (display.kind === 'existing') {
-        env.DISPLAY = display.display
-        if (process.env.XAUTHORITY && path.isAbsolute(process.env.XAUTHORITY)) {
-          env.XAUTHORITY = process.env.XAUTHORITY
-        }
-      } else {
-        privateDisplay = await startPrivateXvfb(display.executable, paths.browserRuntimePath, xauthPath, logger)
-        env.DISPLAY = privateDisplay.display
-        env.XAUTHORITY = privateDisplay.xauthPath
-        const ffmpegExecutable = options?.ffmpegExecutable ?? await detectLinuxVideoEncoder()
-        if (ffmpegExecutable) {
-          videoSource = {
-            display: privateDisplay.display,
-            xauthPath: privateDisplay.xauthPath,
-            width: XVFB_VIEWPORT_WIDTH,
-            height: XVFB_VIEWPORT_HEIGHT,
-            ffmpegExecutable,
-          }
-        }
+      privateDisplay = await startPrivateXvfb(xvfb, paths.browserRuntimePath, xauthPath, logger)
+      env.DISPLAY = privateDisplay.display
+      env.XAUTHORITY = privateDisplay.xauthPath
+      const display = {
+        display: privateDisplay.display,
+        xauthPath: privateDisplay.xauthPath,
+        width: XVFB_VIEWPORT_WIDTH,
+        height: XVFB_VIEWPORT_HEIGHT,
       }
+      if (options.videoBackend === 'ffmpeg') videoSource = { ...display, ffmpegExecutable: options.ffmpegExecutable }
+      else mediaDisplay = display
     }
   } catch (error) {
     if (privateDisplay) {
@@ -542,7 +542,7 @@ export async function launchManagedBrowser(
   const args = buildManagedBrowserLaunchArgs({
     platform: process.platform,
     profilePath,
-    kiosk: Boolean(videoSource),
+    kiosk: Boolean(videoSource || mediaDisplay),
     disableSandbox,
   })
 
@@ -610,6 +610,7 @@ export async function launchManagedBrowser(
   return {
     cdp,
     ...(videoSource ? { videoSource } : {}),
+    ...(mediaDisplay ? { mediaDisplay } : {}),
     async verify() {
       try {
         if (pid === undefined || privateDisplay?.exited()) throw processFailed()

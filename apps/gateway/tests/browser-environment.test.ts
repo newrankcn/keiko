@@ -7,7 +7,6 @@ import {
   parseLddMissingLibraries,
   parseLinuxBrowserVersion,
   parseLinuxOsRelease,
-  parseLocalX11DisplayNumber,
   resolveBrowserSelection,
   sortBrowserCandidates,
   type BrowserDiscovery,
@@ -30,14 +29,14 @@ afterEach(() => {
 describe('Browser environment discovery & preferences', () => {
   it('sorts system default browser first and resolves managed launch target cleanly', () => {
     const chrome = {
-      executable: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      executable: '/usr/bin/google-chrome',
       view: {
         id: 'chrome', product: 'chrome' as const, name: 'Google Chrome', version: '158.0.8127.108',
         isSystemDefault: false,
       },
     }
     const edge = {
-      executable: '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      executable: '/usr/bin/microsoft-edge',
       view: {
         id: 'edge', product: 'edge' as const, name: 'Microsoft Edge', version: '158.0.4370.61',
         isSystemDefault: true,
@@ -48,9 +47,10 @@ describe('Browser environment discovery & preferences', () => {
 
     const discovery: BrowserDiscovery = {
       environment: {
-        platform: 'darwin', arch: 'arm64', osVersion: '27.2',
+        platform: 'linux', arch: 'x64', osVersion: '6.8.0',
         browser: { product: 'edge', version: edge.view.version },
         browsers: sorted.map(item => item.view),
+        videoCodecs: ['h264'],
         issues: [],
       },
       candidates: sorted,
@@ -68,6 +68,14 @@ describe('Browser environment discovery & preferences', () => {
     const chromeSelected = resolveBrowserSelection(discovery, { browserId: 'chrome' })
     expect(chromeSelected.selection).toEqual({ browserId: 'chrome' })
     expect(chromeSelected.target).toMatchObject({ product: 'chrome', executable: chrome.executable })
+
+    const noEncoder = resolveBrowserSelection({
+      ...discovery,
+      environment: { ...discovery.environment, videoCodecs: [] },
+      baseIssues: ['video-encoder-missing'],
+    })
+    expect(noEncoder.target).toBeUndefined()
+    expect(noEncoder.environment.issues).toEqual(['video-encoder-missing'])
 
     // 宿主缺少图形会话或沙箱时保留选择但不生成启动目标。
     const unavailable = resolveBrowserSelection({
@@ -92,7 +100,7 @@ describe('Browser environment discovery & preferences', () => {
     expect(readBrowserPreferences(file)).toBeNull()
   })
 
-  it('parses Linux os-release, browser version, local X11 display, Xvfb displayfd and wildcard Xauthority entries', () => {
+  it('parses Linux os-release, browser version, Xvfb displayfd and wildcard Xauthority entries', () => {
     expect(parseLinuxOsRelease('NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="24.04"\n# comment\n')).toEqual({
       id: 'ubuntu',
       versionId: '24.04',
@@ -106,13 +114,6 @@ describe('Browser environment discovery & preferences', () => {
     expect(parseLinuxBrowserVersion('Chromium 137.0.7151.68 built on Ubuntu 24.04')).toEqual({ product: 'chromium', version: '137.0.7151.68' })
     expect(parseLinuxBrowserVersion('Google Chrome 135.0.7049.95')).toBeNull()
     expect(parseLinuxBrowserVersion('Mozilla Firefox 138.0.1')).toBeNull()
-
-    expect(parseLocalX11DisplayNumber(':0')).toBe(0)
-    expect(parseLocalX11DisplayNumber(':99')).toBe(99)
-    expect(parseLocalX11DisplayNumber(':12.0')).toBe(12)
-    expect(parseLocalX11DisplayNumber('localhost:10.0')).toBeNull()
-    expect(parseLocalX11DisplayNumber('192.168.1.2:0')).toBeNull()
-    expect(parseLocalX11DisplayNumber(undefined)).toBeNull()
 
     expect(parseXvfbDisplayFdOutput('99\n')).toBe(99)
     expect(parseXvfbDisplayFdOutput('0\r\n')).toBe(0)
@@ -167,6 +168,7 @@ describe('Browser environment discovery & preferences', () => {
         distribution: { id: 'ubuntu', versionId: '24.04' },
         browser: { product: 'chrome', version: readySystem.view.version },
         browsers: sorted.map(item => item.view),
+        videoCodecs: ['h264'],
         issues: [],
       },
       candidates: sorted,

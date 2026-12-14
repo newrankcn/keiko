@@ -7,9 +7,21 @@ export type BrowserDownloadSource = 'china' | 'global'
 /** 内置托管浏览器在线安装任务状态。 */
 export type BrowserInstallStatus = 'idle' | 'downloading' | 'verifying' | 'extracting' | 'failed'
 
+/** 默认使用 Selkies，仅显式选择 FFmpeg 时启用回滚后端。切换后需重启 Gateway。 */
+export type BrowserVideoBackend = 'ffmpeg' | 'selkies'
+
+/** 媒体入口指向反代的公网 UDP 地址。内网端口始终从实际监听端口派生。 */
+export interface BrowserSelkiesSettings {
+  readonly publicIp: string
+  readonly publicPort?: number
+  readonly executablePath?: string
+}
+
 /** 托管浏览器的可选宿主配置；省略时按系统默认与本机探测自动选择，修改后重启生效。 */
 export interface BrowserSettings {
   readonly enabled?: boolean
+  readonly videoBackend?: BrowserVideoBackend
+  readonly selkies?: BrowserSelkiesSettings
   /** 兼容浏览器的宿主机绝对路径；显式值不可用时不自动改选其他程序。 */
   readonly executablePath?: string
   /** 预设首选浏览器产品；省略时优先匹配系统默认 Chromium 浏览器。 */
@@ -34,6 +46,16 @@ export type BrowserEnvironmentIssue =
   | 'browser-incompatible'
   | 'interactive-session-required'
   | 'virtual-display-missing'
+  | 'video-encoder-missing'
+  | 'selkies-public-ip-missing'
+  | 'selkies-not-found'
+  | 'selkies-version-unsupported'
+  | 'selkies-udp-port-invalid'
+  | 'selkies-udp-port-in-use'
+  | 'selkies-udp-bind-failed'
+  | 'selkies-start-failed'
+  | 'video-capture-unavailable'
+  | 'video-capture-failed'
   | 'sandbox-unavailable'
   | 'missing-shared-libraries'
 
@@ -71,8 +93,10 @@ export interface BrowserEnvironmentDiagnostics {
   readonly browser: { readonly product: BrowserProduct; readonly version: string } | null
   /** 宿主机已探测到的全部兼容 Chromium 浏览器（按系统默认优先排序）。 */
   readonly browsers: readonly BrowserCandidateView[]
-  /** 宿主机当前可用的画面视频编码（按优先级排序）；缺省按 ['jpeg'] 处理。 */
-  readonly videoCodecs?: readonly BrowserStreamCodec[]
+  /** 宿主支持的画面编码。空数组表示当前无法确认 H.264 采集能力。 */
+  readonly videoCodecs: readonly BrowserStreamCodec[]
+  /** 仅暴露部署诊断所需的版本与端口，端口无法计算时为 null。 */
+  readonly selkies?: { readonly version: string | null; readonly udpPort: number | null; readonly publicPort: number }
   /** Linux 探测到缺失的系统共享库名称列表（脱敏，不含宿主路径）。 */
   readonly missingLibraries?: readonly string[]
   readonly issues: readonly BrowserEnvironmentIssue[]
@@ -118,7 +142,7 @@ export interface BrowserTabView {
   readonly url: string
 }
 
-/** 当前页面的 CSS 像素尺寸，而非 JPEG 或本地画布像素尺寸。 */
+/** 输入坐标使用的远端网页 CSS 像素尺寸。 */
 export interface BrowserViewport {
   readonly width: number
   readonly height: number
@@ -149,14 +173,16 @@ export interface BrowserPageView {
 /** HTTP 与 SSE 共用的实例状态；只允许具备 browser:view 的主体读取。 */
 export interface BrowserStateView {
   readonly status: BrowserProcessStatus
+  /** Gateway 解析后的实际后端，客户端不得根据编码推断传输方式。 */
+  readonly videoBackend: BrowserVideoBackend
   readonly environment: BrowserEnvironmentDiagnostics | null
   /** 当前持久化并生效的默认浏览器选择。 */
   readonly selection: BrowserSelectionView
   readonly owner: BrowserControlOwner
   readonly page: BrowserPageView
   readonly viewerCount: number
-  /** 内置托管浏览器安装状态；旧服务端省略时视作未启用在线安装能力。 */
-  readonly install?: BrowserInstallStateView
+  /** 内置浏览器安装状态，是否可安装由 supported 指示。 */
+  readonly install: BrowserInstallStateView
 }
 
 /** 申请接管的页面实例标识，不是凭据；同账号不同 Web 标签不能共享写连接。 */
@@ -178,8 +204,8 @@ export interface BrowserReleaseInput extends BrowserTakeoverResult {
 /** 画面连接默认只读，写模式还须通过实时权限及租约校验。 */
 export type BrowserStreamMode = 'view' | 'control'
 
-/** 画面流支持的视频/图像编码；协商失败自动回退到 jpeg。 */
-export type BrowserStreamCodec = 'jpeg' | 'h264'
+/** 托管浏览器仅传输 H.264 视频。 */
+export type BrowserStreamCodec = 'h264'
 
 /** 允许通过控制流同步到前端 Canvas 的 CSS 光标样式白名单。 */
 export const BROWSER_CURSOR_STYLES = [
@@ -198,10 +224,15 @@ export function isBrowserCursorStyle(value: unknown): value is BrowserCursorStyl
   return typeof value === 'string' && browserCursorStyleSet.has(value)
 }
 
-/** 申请一次性流票据；Origin 取自经过校验的请求头，不能由请求体指定。 */
-export type BrowserStreamTicketInput =
+/** 页面连接可以只读或接管，接管必须绑定当前租约。 */
+export type BrowserStreamInput =
   | { readonly mode: 'view'; readonly clientId: string; readonly codec?: BrowserStreamCodec }
   | ({ readonly mode: 'control'; readonly codec?: BrowserStreamCodec } & BrowserReleaseInput)
+
+/** 取票必须指定用途，Origin 取自经过校验的请求头。 */
+export type BrowserStreamTicketInput =
+  | ({ readonly purpose: 'stream' } & BrowserStreamInput)
+  | { readonly purpose: 'signaling'; readonly mode: 'view'; readonly clientId: string }
 
 /** 握手固定协商协议；一次性票据放在第二个子协议项，不进入 URL 或协商响应。 */
 export const BROWSER_STREAM_PROTOCOL = 'keiko-browser.v1'
@@ -210,11 +241,31 @@ export const BROWSER_TICKET_PROTOCOL_PREFIX = 'ticket.'
 /** 票据仅用于当前 Gateway 的一次 WebSocket 握手，禁止记录或持久化。 */
 export interface BrowserStreamTicket {
   readonly ticket: string
+  /** 信令票据只能附着于同一认证、页面和 Origin 的存活连接。 */
+  readonly purpose: 'stream' | 'signaling'
   readonly mode: BrowserStreamMode
-  /** 服务端协商确定的实际画面编码；旧服务端缺省时视作 jpeg。 */
-  readonly codec?: BrowserStreamCodec
+  /** 签发票据时已确认的画面编码。 */
+  readonly codec: BrowserStreamCodec
   readonly expiresAt: string
 }
+
+/** 只转发 WebRTC 所需的 ICE 字段，禁止透传 Selkies 的管理消息和身份。 */
+export interface BrowserIceCandidate {
+  readonly candidate: string
+  readonly sdpMid?: string | null
+  readonly sdpMLineIndex?: number | null
+  readonly usernameFragment?: string | null
+}
+
+/** Gateway 只下发媒体服务的 offer 和已映射的公网候选。 */
+export type BrowserServerSignal =
+  | { readonly type: 'offer'; readonly sdp: string }
+  | { readonly type: 'ice'; readonly ice: BrowserIceCandidate }
+
+/** Web 只允许应答和补充本机候选，不通过信令发起控制。 */
+export type BrowserClientSignal =
+  | { readonly type: 'answer'; readonly sdp: string }
+  | { readonly type: 'ice'; readonly ice: BrowserIceCandidate }
 
 type BrowserMouseButton = 'left' | 'middle' | 'right'
 
@@ -265,17 +316,16 @@ export interface BrowserFrameHeader extends BrowserViewport {
   readonly sequence: number
 }
 
-/** 画面二进制帧的统一解码视图，支持 v1 JPEG 与 v2 H.264（Annex-B Access Unit）。 */
-export type BrowserStreamFrame =
-  | (BrowserFrameHeader & { readonly codec: 'jpeg'; readonly jpeg: Uint8Array })
-  | (BrowserFrameHeader & { readonly codec: 'h264'; readonly keyFrame: boolean; readonly data: Uint8Array })
+/** 单个 H.264 访问单元，关键帧携带解码所需的 SPS 和 PPS。 */
+export interface BrowserStreamFrame extends BrowserFrameHeader {
+  readonly codec: BrowserStreamCodec
+  readonly keyFrame: boolean
+  readonly data: Uint8Array
+}
 
 /** WebSocket 单条画面有效载荷上限；Gateway 与 Web 解码共用。 */
-export const BROWSER_FRAME_MAX_JPEG_BYTES = 2 * 1024 * 1024
+export const BROWSER_FRAME_MAX_VIDEO_BYTES = 2 * 1024 * 1024
 
-// v1 数据包：版本 (u8=1)、页面代际 (u32)、序号 (u32)、CSS 宽高 (u16 × 2)，整数为大端，后接 JPEG。
-const FRAME_VERSION = 1
-const FRAME_HEADER_BYTES = 13
 // v2 数据包：版本 (u8=2)、标志位 (u8, bit0=keyFrame)、页面代际 (u32)、序号 (u32)、CSS 宽高 (u16 × 2)，后接 Annex-B H.264 帧。
 const VIDEO_FRAME_VERSION = 2
 const VIDEO_FRAME_HEADER_BYTES = 14
@@ -290,28 +340,9 @@ function isFrameHeader(header: BrowserFrameHeader): boolean {
     fits(header.width, 0xffff) && fits(header.height, 0xffff)
 }
 
-function isJpeg(bytes: Uint8Array): boolean {
-  return bytes.length >= 4 && bytes.length <= BROWSER_FRAME_MAX_JPEG_BYTES &&
-    bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[bytes.length - 2] === 0xff && bytes[bytes.length - 1] === 0xd9
-}
-
-/** 为一份可复用的 JPEG 帧封装固定二进制头；超限、非 JPEG 或无效元数据时返回 null。 */
-export function encodeBrowserFrame(header: BrowserFrameHeader, jpeg: Uint8Array): Uint8Array | null {
-  if (!isFrameHeader(header) || !isJpeg(jpeg)) return null
-  const bytes = new Uint8Array(FRAME_HEADER_BYTES + jpeg.length)
-  const view = new DataView(bytes.buffer)
-  view.setUint8(0, FRAME_VERSION)
-  view.setUint32(1, header.pageEpoch)
-  view.setUint32(5, header.sequence)
-  view.setUint16(9, header.width)
-  view.setUint16(11, header.height)
-  bytes.set(jpeg, FRAME_HEADER_BYTES)
-  return bytes
-}
-
 /** 为单帧 Annex-B H.264 Access Unit 封装 v2 二进制头；空帧、超限或无效元数据时返回 null。 */
 export function encodeBrowserVideoFrame(header: BrowserFrameHeader, data: Uint8Array, keyFrame: boolean): Uint8Array | null {
-  if (!isFrameHeader(header) || data.length === 0 || data.length > BROWSER_FRAME_MAX_JPEG_BYTES) return null
+  if (!isFrameHeader(header) || data.length === 0 || data.length > BROWSER_FRAME_MAX_VIDEO_BYTES) return null
   const bytes = new Uint8Array(VIDEO_FRAME_HEADER_BYTES + data.length)
   const view = new DataView(bytes.buffer)
   view.setUint8(0, VIDEO_FRAME_VERSION)
@@ -324,29 +355,14 @@ export function encodeBrowserVideoFrame(header: BrowserFrameHeader, data: Uint8A
   return bytes
 }
 
-/** 校验 v1 JPEG 二进制包络；返回原数组的 JPEG 视图，不复制载荷，也不替代图片解码校验。 */
-export function decodeBrowserFrame(bytes: Uint8Array): (BrowserFrameHeader & { readonly jpeg: Uint8Array }) | null {
-  if (bytes.length < FRAME_HEADER_BYTES + 4 || bytes[0] !== FRAME_VERSION) return null
-  const view = new DataView(bytes.buffer, bytes.byteOffset, FRAME_HEADER_BYTES)
-  const header = { pageEpoch: view.getUint32(1), sequence: view.getUint32(5), width: view.getUint16(9), height: view.getUint16(11) }
-  const jpeg = bytes.subarray(FRAME_HEADER_BYTES)
-  return isFrameHeader(header) && isJpeg(jpeg) ? { ...header, jpeg } : null
-}
-
-/** 统一校验并解码 v1（JPEG）与 v2（H.264）画面二进制包络，均返回原数组零拷贝切片视图。 */
+/** 校验 H.264 v2 帧头与长度，成功时返回原数组的载荷视图，其他格式返回 null。 */
 export function decodeBrowserStreamFrame(bytes: Uint8Array): BrowserStreamFrame | null {
-  if (bytes.length < FRAME_HEADER_BYTES + 1) return null
-  const version = bytes[0]
-  if (version === FRAME_VERSION) {
-    const frame = decodeBrowserFrame(bytes)
-    return frame ? { ...frame, codec: 'jpeg' } : null
-  }
-  if (version !== VIDEO_FRAME_VERSION || bytes.length < VIDEO_FRAME_HEADER_BYTES + 1) return null
+  if (bytes[0] !== VIDEO_FRAME_VERSION || bytes.length < VIDEO_FRAME_HEADER_BYTES + 1) return null
   const flags = bytes[1]!
   if ((flags & ~VIDEO_FRAME_FLAG_KEYFRAME) !== 0) return null
   const view = new DataView(bytes.buffer, bytes.byteOffset, VIDEO_FRAME_HEADER_BYTES)
   const header = { pageEpoch: view.getUint32(2), sequence: view.getUint32(6), width: view.getUint16(10), height: view.getUint16(12) }
   const data = bytes.subarray(VIDEO_FRAME_HEADER_BYTES)
-  if (!isFrameHeader(header) || data.length === 0 || data.length > BROWSER_FRAME_MAX_JPEG_BYTES) return null
+  if (!isFrameHeader(header) || data.length > BROWSER_FRAME_MAX_VIDEO_BYTES) return null
   return { ...header, codec: 'h264', keyFrame: (flags & VIDEO_FRAME_FLAG_KEYFRAME) !== 0, data }
 }

@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type {
-  BrowserControlOwner, BrowserReleaseInput, BrowserStreamCodec, BrowserStreamMode,
+  BrowserControlOwner, BrowserReleaseInput, BrowserStreamMode,
   BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult,
   GatewayHttpErrorName,
 } from '@keiko/protocol/gateway'
@@ -19,11 +19,10 @@ export interface BrowserAccessActor {
   readonly permits: (mode: BrowserStreamMode) => boolean
 }
 
-/** 已接入的流身份；模式、编解码和连接 ID 由服务端决定，不接受客户端自报。 */
+/** 已接入的流身份；模式和连接 ID 由服务端决定，不接受客户端自报。 */
 export interface BrowserStreamHandle {
   readonly id: string
   readonly mode: BrowserStreamMode
-  readonly codec: BrowserStreamCodec
 }
 
 /** 可合并高频输入描述符；用于队尾合并连续 wheel 累加或 pointer(move) 覆盖。 */
@@ -61,6 +60,7 @@ interface Lease {
 }
 
 interface Ticket {
+  readonly streamId?: string
   readonly actor: BrowserAccessActor
   readonly input: BrowserStreamTicketInput
   readonly origin: string
@@ -68,6 +68,9 @@ interface Ticket {
 }
 
 interface Stream extends BrowserStreamHandle {
+  readonly clientId: string
+  readonly origin: string
+  closeMedia?: () => void
   readonly actor: BrowserAccessActor
   readonly close: () => void
 }
@@ -180,25 +183,38 @@ export class BrowserAccess {
     if (input.mode === 'control' && !this.ownsLease(actor, input.clientId, input.leaseEpoch)) {
       throw new BrowserAccessError('BROWSER_TAKEOVER_REQUIRED')
     }
+    // 信令不另占观看名额，票据绑定签发当时的原连接，不能复用于重连后的同名页面。
+    let streamId: string | undefined
+    if (input.purpose === 'signaling') {
+      const owner = [...this.streams.values()].reverse().find(stream =>
+        stream.clientId === input.clientId && stream.origin === origin &&
+        stream.actor.authenticationId === actor.authenticationId && stream.actor.userId === actor.userId)
+      if (!owner || !hasAccess(owner.actor, owner.mode)) throw new BrowserAccessError('BROWSER_STREAM_TICKET_INVALID')
+      streamId = owner.id
+    }
     const now = Date.now()
     for (const [value, ticket] of this.tickets) if (ticket.expiresAt <= now) this.tickets.delete(value)
     if (this.tickets.size >= MAX_TICKETS) throw new BrowserAccessError('BROWSER_STREAM_LIMIT')
     const ticket = randomBytes(32).toString('base64url')
     const expiresAt = now + TICKET_TTL_MS
-    const codec: BrowserStreamCodec = input.codec === 'h264' ? 'h264' : 'jpeg'
-    this.tickets.set(ticket, { actor, input: { ...input, codec }, origin, expiresAt })
-    return { ticket, mode: input.mode, codec, expiresAt: new Date(expiresAt).toISOString() }
+    this.tickets.set(ticket, { streamId, actor, input: { ...input }, origin, expiresAt })
+    return { ticket, purpose: input.purpose, mode: input.mode, codec: 'h264', expiresAt: new Date(expiresAt).toISOString() }
   }
 
-  /** 单次消费后即删除，即使升级被拒绝。回调由传输关闭 socket，不得重新开启准入。 */
-  connect(value: string, origin: string, close: () => void): BrowserStreamHandle {
+  private consume(value: string, origin: string): Ticket {
     const ticket = this.tickets.get(value)
     this.tickets.delete(value)
     if (!this.running || !ticket || ticket.expiresAt <= Date.now() || ticket.origin !== origin || !hasAccess(ticket.actor, ticket.input.mode)) {
       throw new BrowserAccessError('BROWSER_STREAM_TICKET_INVALID')
     }
+    return ticket
+  }
+
+  /** 两种升级入口只消费对应票据，失败后同样不可重放。 */
+  connect(value: string, origin: string, close: () => void): BrowserStreamHandle {
+    const ticket = this.consume(value, origin)
+    if (ticket.input.purpose !== 'stream') throw new BrowserAccessError('BROWSER_STREAM_TICKET_INVALID')
     const mode = ticket.input.mode
-    const codec: BrowserStreamCodec = ticket.input.codec === 'h264' ? 'h264' : 'jpeg'
     if (mode === 'control') {
       if (ticket.input.mode !== 'control' || !this.ownsLease(ticket.actor, ticket.input.clientId, ticket.input.leaseEpoch)) {
         throw new BrowserAccessError('BROWSER_STREAM_TICKET_INVALID')
@@ -207,18 +223,42 @@ export class BrowserAccess {
     }
     if (this.streams.size >= MAX_STREAMS) throw new BrowserAccessError('BROWSER_STREAM_LIMIT')
     const id = randomUUID()
-    this.streams.set(id, { id, mode, codec, actor: ticket.actor, close })
+    this.streams.set(id, { id, mode, actor: ticket.actor, close, origin, clientId: ticket.input.clientId })
     if (mode === 'control' && this.lease) {
       this.lease.streamId = id
       this.clearLeaseTimer()
     }
     this.onChange()
-    return { id, mode, codec }
+    return { id, mode }
+  }
+
+  /** 观看和接管均只附加一个只读媒体连接。迟到的断开回调不能清理新连接。 */
+  connectSignaling(value: string, origin: string, close: () => void): () => void {
+    const ticket = this.consume(value, origin)
+    const stream = ticket.streamId && this.streams.get(ticket.streamId)
+    if (!stream || !hasAccess(stream.actor, stream.mode)) throw new BrowserAccessError('BROWSER_STREAM_TICKET_INVALID')
+    if (stream.closeMedia) throw new BrowserAccessError('BROWSER_BUSY')
+    stream.closeMedia = close
+    return () => { if (stream.closeMedia === close) delete stream.closeMedia }
+  }
+
+  /** 不可展示页面时单独回收媒体授权，保留 Keiko 的页面操作和对话框回复。 */
+  suspendMedia(): void {
+    for (const stream of this.streams.values()) this.closeMedia(stream)
+  }
+
+  private closeMedia(stream: Stream): void {
+    for (const [value, ticket] of this.tickets) if (ticket.streamId === stream.id) this.tickets.delete(value)
+    const close = stream.closeMedia
+    delete stream.closeMedia
+    try { close?.() } catch { /* 继续回收其他连接。 */ }
   }
 
   /** 断线后给原页面短暂重连时间；只有仍持有该连接的租约会受影响。 */
   disconnect(id: string): void {
-    if (!this.streams.delete(id)) return
+    const stream = this.streams.get(id)
+    if (!stream || !this.streams.delete(id)) return
+    this.closeMedia(stream)
     if (this.lease?.streamId === id) {
       this.lease.streamId = null
       this.setLeaseTimer()
@@ -420,6 +460,7 @@ export class BrowserAccess {
     const stream = this.streams.get(id)
     if (!stream) return
     this.streams.delete(id)
+    this.closeMedia(stream)
     try { stream.close() } catch { /* 传输收尾错误不阻塞撤权或其他连接回收。 */ }
   }
 }

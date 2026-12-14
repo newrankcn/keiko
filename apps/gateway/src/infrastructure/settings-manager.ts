@@ -1,5 +1,6 @@
 import { isPromptCacheKeyMode, isReasoningSummary, isThinkingLevel, isValidMaxOutputTokens, getModelThinkingLevels, type ThinkingLevel } from '@keiko/protocol'
 import fs from 'node:fs'
+import { isIP } from 'node:net'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import type {
@@ -243,11 +244,32 @@ function validateBrowserSettings(value: unknown): void {
   const invalid = (message: string) => { throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, message) }
   if (!isPlainObject(value)) return invalid('browser must be an object')
   for (const key of Object.keys(value)) {
-    if (!['enabled', 'executablePath', 'product', 'idleShutdownMinutes', 'downloadSource', 'downloadBaseUrl'].includes(key)) {
+    if (!['enabled', 'executablePath', 'product', 'idleShutdownMinutes', 'downloadSource', 'downloadBaseUrl', 'videoBackend', 'selkies'].includes(key)) {
       return invalid('Unknown field in browser settings')
     }
   }
   if (value.enabled !== undefined && typeof value.enabled !== 'boolean') return invalid('browser.enabled must be a boolean')
+  if (value.videoBackend !== undefined && value.videoBackend !== 'ffmpeg' && value.videoBackend !== 'selkies') {
+    return invalid('browser.videoBackend must be "ffmpeg" or "selkies"')
+  }
+  const media = value.selkies
+  // 未配置公网入口时由浏览器环境探测报告，Gateway 的其他功能照常启动。
+  if (media !== undefined) {
+    if (!isPlainObject(media) || Object.keys(media).some(key => !['publicIp', 'publicPort', 'executablePath'].includes(key))) {
+      return invalid('browser.selkies must contain only publicIp, publicPort and executablePath')
+    }
+    if (typeof media.publicIp !== 'string' || !isIP(media.publicIp) || media.publicIp.includes('%')) {
+      return invalid('browser.selkies.publicIp must be a literal IP address')
+    }
+    const port = media.publicPort
+    if (port !== undefined && (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535)) {
+      return invalid('browser.selkies.publicPort must be an integer between 1 and 65535')
+    }
+    const binary = media.executablePath
+    if (binary !== undefined && (typeof binary !== 'string' || !path.posix.isAbsolute(binary) || /[\u0000-\u001f\u007f]/.test(binary))) {
+      return invalid('browser.selkies.executablePath must be an absolute Linux path without control characters')
+    }
+  }
   const executable = value.executablePath
   if (executable !== undefined && (typeof executable !== 'string' || !path.isAbsolute(executable) ||
       /[\u0000-\u001f\u007f]/.test(executable) || (process.platform === 'win32' && path.parse(executable).root.length === 1))) {

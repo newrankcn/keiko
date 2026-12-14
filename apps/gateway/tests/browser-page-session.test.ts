@@ -1,6 +1,6 @@
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
-import { decodeBrowserFrame, decodeBrowserStreamFrame } from '@keiko/protocol/gateway'
+import { decodeBrowserStreamFrame } from '@keiko/protocol/gateway'
 import type { BrowserControlAction, BrowserStreamServerMessage } from '@keiko/protocol/gateway'
 import { BrowserCdpPipe } from '../src/infrastructure/browser/cdp-pipe.js'
 import { BrowserPageSession, type BrowserPageSessionOptions } from '../src/infrastructure/browser/page-session.js'
@@ -8,7 +8,8 @@ import type { ParsedH264AccessUnit } from '../src/infrastructure/browser/video-s
 
 const primary = { type: 'page', targetId: 'first', url: 'https://example.com/', title: '主页' }
 const second = { type: 'page', targetId: 'second', url: 'about:blank', title: '新标签' }
-const jpeg = Buffer.from([0xff, 0xd8, 0x65, 0x00, 0xff, 0xd9]).toString('base64')
+const keyframe = { keyFrame: true, data: Uint8Array.of(0, 0, 0, 1, 0x65, 0x88) }
+const delta = { keyFrame: false, data: Uint8Array.of(0, 0, 0, 1, 0x41, 0x9a) }
 const videoSource = { display: ':99', xauthPath: '/tmp/x.auth', width: 1280, height: 800, ffmpegExecutable: '/usr/bin/ffmpeg' }
 const origin = 'https://keiko.example'
 const actor = { userId: 'user', label: '操作员', authenticationId: 'login', permits: () => true }
@@ -19,7 +20,6 @@ function browser(sessionOptions?: BrowserPageSessionOptions) {
   const commands: Command[] = []
   const outgoing = new PassThrough()
   const incoming = new PassThrough()
-  const fail = vi.fn()
   const write = (value: object) => incoming.write(Buffer.from(JSON.stringify(value) + '\0'))
   const reply = ({ id, sessionId }: Command, result = {}) => write({ id, sessionId, result })
   const emit = (method: string, params: Record<string, unknown>, sessionId?: string) => write({ method, params, sessionId })
@@ -42,66 +42,74 @@ function browser(sessionOptions?: BrowserPageSessionOptions) {
     })
   })
   const pipe = new BrowserCdpPipe(outgoing, incoming)
-  const session = new BrowserPageSession(pipe, () => undefined, fail, undefined, sessionOptions)
-  const frame = (sessionId: string, timestamp: number, deviceWidth = 1280) => emit('Page.screencastFrame', {
-    data: jpeg, sessionId: 1, metadata: { timestamp, deviceWidth, deviceHeight: 800 },
-  }, sessionId)
+  let emitVideo!: (unit: ParsedH264AccessUnit) => void
+  let failVideo!: () => void
+  const setActive = vi.fn()
+  const closeCapture = vi.fn()
+  const session = new BrowserPageSession(pipe, () => undefined, {
+    videoSource,
+    createVideoCapture: (_source, onFrame, onFailure) => {
+      emitVideo = onFrame
+      failVideo = onFailure
+      return { setActive, close: closeCapture }
+    },
+    ...sessionOptions,
+  })
   const connect = async (clientId: string, force = false) => {
     const { leaseEpoch } = await session.access.takeover(actor, { clientId, force })
-    const { ticket } = session.access.issue(actor, { clientId, mode: 'control', leaseEpoch }, origin)
+    const { ticket } = session.access.issue(actor, { purpose: 'stream', clientId, mode: 'control', leaseEpoch }, origin)
     const close = vi.fn()
     const stream = session.access.connect(ticket, origin, close)
     const control = (action: BrowserControlAction, pageEpoch = session.page.epoch) => session.control(stream.id, { pageEpoch, action })
     return { streamId: stream.id, control, close }
   }
-  return { commands, emit, frame, reply, connect, pipe, session, fail, intercept: (fn: typeof intercept) => { intercept = fn } }
+  return {
+    commands, emit, emitVideo, failVideo, setActive, closeCapture, reply, connect, pipe, session,
+    intercept: (fn: typeof intercept) => { intercept = fn },
+  }
 }
 
 describe('BrowserPageSession', () => {
   it('attaches only to known pages and stops delivering frames and input for a replaced session', async () => {
-    const { session, pipe, frame, commands, connect, fail } = browser()
+    const { session, pipe, emitVideo, commands, connect } = browser()
     try {
       await session.start()
       expect(session.page.tabs.map(tab => tab.id)).toEqual(['first', 'second'])
       expect(session.page.activeTabId).toBe('first')
       const sent: Uint8Array[] = []
       session.frames.subscribe({ bufferedAmount: 0, send: packet => sent.push(packet), close: () => undefined })
-      frame('session-first', 100)
+      emitVideo(keyframe)
       const oldPage = session.page
-      expect(decodeBrowserFrame(sent[0]!)).toMatchObject({ pageEpoch: oldPage.epoch, width: 1280, height: 800 })
+      expect(decodeBrowserStreamFrame(sent[0]!)).toMatchObject({ pageEpoch: oldPage.epoch, width: 1280, height: 800 })
 
       const { control } = await connect('window-one')
       await control({ kind: 'activate-tab', tabId: 'second' })
-      expect(session.page).toMatchObject({ activeTabId: 'second', viewport: null })
-      frame('session-first', 101)
-      expect(commands.at(-1)).toMatchObject({ method: 'Page.screencastFrameAck', sessionId: 'session-first' })
+      expect(session.page).toMatchObject({ activeTabId: 'second', viewport: { width: 1280, height: 800 } })
+      emitVideo(delta)
       expect(sent).toHaveLength(1)
       expect(commands).toContainEqual(expect.objectContaining({ method: 'Target.detachFromTarget', params: { sessionId: 'session-first' } }))
-      frame('session-second', 102, 640)
+      emitVideo(keyframe)
+      expect(decodeBrowserStreamFrame(sent[1]!)).toMatchObject({ pageEpoch: session.page.epoch, keyFrame: true })
       const click = { kind: 'pointer' as const, phase: 'move' as const, buttons: 0, modifiers: 0, x: 12, y: 30 }
       await expect(control(click, oldPage.epoch)).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })
       await control(click)
       expect(commands.at(-1)).toMatchObject({ method: 'Input.dispatchMouseEvent', sessionId: 'session-second' })
-      expect(fail).not.toHaveBeenCalled()
     } finally {
       await session.close()
       pipe.close()
     }
   })
 
-  it('invalidates the old viewport on resize and removes a target when it leaves the allowed page scope', async () => {
-    const { session, pipe, frame, emit, connect } = browser()
+  it('keeps a fixed viewport across navigation and removes targets outside the allowed page scope', async () => {
+    const { session, pipe, emit, connect } = browser()
     try {
       await session.start()
-      frame('session-first', 100)
-      const wide = session.page.epoch
-      frame('session-first', 101, 640)
-      frame('session-first', 100)
-      expect(session.page).toMatchObject({ viewport: { width: 640 } })
+      const original = session.page
       const { control } = await connect('window-one')
-      await expect(control({ kind: 'text', text: '旧页面' }, wide)).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })
+      emit('Page.frameNavigated', { frame: { url: 'https://example.com/next' } }, 'session-first')
+      expect(session.page.viewport).toEqual(original.viewport)
+      await expect(control({ kind: 'text', text: '旧页面' }, original.epoch)).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })
       emit('Page.frameNavigated', { frame: { url: 'chrome://settings/' } }, 'session-first')
-      frame('session-first', 102)
       expect(session.page).toMatchObject({ activeTabId: null, viewport: null, tabs: [{ id: 'second' }] })
       await expect(control({ kind: 'activate-tab', tabId: 'first' })).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })
       await control({ kind: 'new-tab' })
@@ -112,51 +120,31 @@ describe('BrowserPageSession', () => {
     }
   })
 
-  it('drops a frame captured before top-level navigation even if it arrives after the navigation event', async () => {
-    const { session, pipe, emit, frame } = browser()
+  it('rejects startup before discovery if no video source is available', async () => {
+    const { session, pipe, commands } = browser({ videoSource: undefined })
     try {
-      await session.start()
-      const beforeNavigation = Date.now() / 1000 - 10
-      frame('session-first', beforeNavigation)
-      expect(session.page.viewport?.width).toBe(1280)
-      emit('Page.frameNavigated', { frame: { url: 'https://example.com/next' } }, 'session-first')
-      const navigationEpoch = session.page.epoch
-      frame('session-first', beforeNavigation + 1)
-      expect(session.page).toMatchObject({ epoch: navigationEpoch, viewport: null })
-      frame('session-first', Date.now() / 1000 + 1, 640)
-      expect(session.page).toMatchObject({ epoch: navigationEpoch + 1, viewport: { width: 640 } })
+      await expect(session.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
+      expect(session.videoAvailable).toBe(false)
+      expect(commands).toHaveLength(0)
     } finally {
       await session.close()
       pipe.close()
     }
   })
 
-  it('requests a fresh frame at a new epoch after a static page dialog closes', async () => {
-    const { session, pipe, emit, frame, commands, fail } = browser()
+  it('captures only while viewers are present and the active tab is not displaying a dialog', async () => {
+    const { session, pipe, emit, setActive } = browser()
     try {
       await session.start()
-      const sent: Uint8Array[] = []
-      session.frames.subscribe({ bufferedAmount: 0, send: packet => sent.push(packet), close: () => undefined })
-      frame('session-first', 100)
-      const beforeDialog = session.page.epoch
-
+      expect(setActive).not.toHaveBeenCalledWith(true)
+      const unsubscribe = session.frames.subscribe({ bufferedAmount: 0, send: vi.fn(), close: vi.fn() })
+      expect(setActive).toHaveBeenLastCalledWith(true)
       emit('Page.javascriptDialogOpening', { type: 'alert', message: '确认' }, 'session-first')
-      frame('session-first', 101)
-      expect(sent).toHaveLength(1)
+      expect(setActive).toHaveBeenLastCalledWith(false)
       emit('Page.javascriptDialogClosed', {}, 'session-first')
-
-      expect(session.page).toMatchObject({ epoch: beforeDialog + 2, dialog: null })
-      frame('session-first', 102)
-      expect(sent).toHaveLength(1)
-      const captureCommands = () => commands.filter(command =>
-        command.sessionId === 'session-first' && ['Page.startScreencast', 'Page.stopScreencast'].includes(command.method),
-      ).map(({ method }) => method)
-      await vi.waitFor(() => expect(captureCommands()).toEqual([
-        'Page.startScreencast', 'Page.stopScreencast', 'Page.startScreencast',
-      ]))
-      frame('session-first', Date.now() / 1000 + 1)
-      await vi.waitFor(() => expect(decodeBrowserFrame(sent[1]!)).toMatchObject({ pageEpoch: beforeDialog + 2, sequence: 1 }))
-      expect(fail).not.toHaveBeenCalled()
+      expect(setActive).toHaveBeenLastCalledWith(true)
+      unsubscribe()
+      expect(setActive).toHaveBeenLastCalledWith(false)
     } finally {
       await session.close()
       pipe.close()
@@ -164,10 +152,9 @@ describe('BrowserPageSession', () => {
   })
 
   it('settles a dialog-blocked click on forced takeover without dispatching queued input from the previous controller', async () => {
-    const { session, pipe, emit, frame, commands, reply, connect, intercept } = browser()
+    const { session, pipe, emit, commands, reply, connect, intercept } = browser()
     try {
       await session.start()
-      frame('session-first', 100)
       const previous = await connect('window-one')
       let pending: Command | undefined
       intercept(command => {
@@ -336,7 +323,7 @@ describe('BrowserPageSession', () => {
   })
 
   it('coalesces queued wheel deltas, emits clipboard text on copy and probes cursor styles out-of-band', async () => {
-    const { session, pipe, frame, commands, reply, connect, intercept } = browser({ hostPlatform: 'linux' })
+    const { session, pipe, commands, reply, connect, intercept } = browser({ hostPlatform: 'linux' })
     let releaseFirstWheel: (() => void) | undefined
     let wheelCalls = 0
     intercept(command => {
@@ -362,7 +349,6 @@ describe('BrowserPageSession', () => {
     })
     try {
       await session.start()
-      frame('session-first', 100)
       const { streamId, control } = await connect('ergonomics-client')
       const events: BrowserStreamServerMessage[] = []
       const unregister = session.registerControlEvents(streamId, message => events.push(message))
@@ -396,33 +382,18 @@ describe('BrowserPageSession', () => {
     }
   })
 
-  it('keeps H.264 in sequence across navigation and dialogs and falls back safely on encoder exit', async () => {
-    let emitVideo!: (unit: ParsedH264AccessUnit) => void
-    let failVideo!: () => void
-    const setActive = vi.fn()
-    const closeCapture = vi.fn()
-    const { session, pipe, emit, commands, fail } = browser({
-      videoSource,
-      createVideoCapture: (_source, onFrame, onFailure) => {
-        emitVideo = onFrame
-        failVideo = onFailure
-        return { setActive, close: closeCapture }
-      },
-    })
+  it('keeps H.264 in sequence across navigation and dialogs and closes streams on encoder exit', async () => {
+    const { session, pipe, emit, emitVideo, failVideo, setActive, closeCapture } = browser()
     try {
       await session.start()
-      expect(session.supportsCodec('h264')).toBe(true)
+      expect(session.videoAvailable).toBe(true)
       expect(session.page.viewport).toEqual({ width: 1280, height: 800 })
-      // 具备 H.264 能力且无 JPEG 观众时，不主动开启 CDP Screencast。
-      expect(commands.some(command => command.method === 'Page.startScreencast')).toBe(false)
 
       const videoPackets: Uint8Array[] = []
       const h264Close = vi.fn()
-      session.frames.subscribe({ bufferedAmount: 0, send: packet => videoPackets.push(packet), close: h264Close }, 'h264')
+      session.frames.subscribe({ bufferedAmount: 0, send: packet => videoPackets.push(packet), close: h264Close })
       expect(setActive).toHaveBeenCalledWith(true)
 
-      const keyframe = { keyFrame: true, data: Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x65, 0x88) }
-      const delta = { keyFrame: false, data: Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x41, 0x9a) }
       emitVideo(keyframe)
       expect(decodeBrowserStreamFrame(videoPackets[0]!)).toMatchObject({ codec: 'h264', keyFrame: true, width: 1280, height: 800 })
 
@@ -448,47 +419,13 @@ describe('BrowserPageSession', () => {
       })
       expect(decodeBrowserStreamFrame(videoPackets[3]!)).toMatchObject({ keyFrame: false, sequence: 6 })
 
-      // 加入 JPEG 观众后才按需开启 CDP Screencast，离开后自动关闭。
-      const unsubJpeg = session.frames.subscribe({ bufferedAmount: 0, send: () => undefined, close: () => undefined }, 'jpeg')
-      await vi.waitFor(() => expect(commands.some(command => command.method === 'Page.startScreencast')).toBe(true))
-      unsubJpeg()
-      await vi.waitFor(() => expect(commands.some(command => command.method === 'Page.stopScreencast')).toBe(true))
-
-      // 编码进程异常退出时仅断开 H.264 连接促使其回退 JPEG，不熔断浏览器本身。
       failVideo()
-      expect(session.supportsCodec('h264')).toBe(false)
+      expect(session.videoAvailable).toBe(false)
+      expect(session.page.viewport).toBeNull()
       expect(h264Close).toHaveBeenCalledOnce()
-      expect(fail).not.toHaveBeenCalled()
+      emitVideo(keyframe)
+      expect(videoPackets).toHaveLength(4)
       expect(closeCapture).toHaveBeenCalled()
-    } finally {
-      await session.close()
-      pipe.close()
-    }
-  })
-
-  it('restarts JPEG capture if a new connection joins before the previous stop completes', async () => {
-    const { session, pipe, commands, reply, intercept } = browser({
-      videoSource,
-      createVideoCapture: () => ({ setActive: () => undefined, close: () => undefined }),
-    })
-    let stop: Command | undefined
-    intercept(command => {
-      if (command.method !== 'Page.stopScreencast' || stop) return false
-      stop = command
-      return true
-    })
-    const sink = { bufferedAmount: 0, send: vi.fn(), close: vi.fn() }
-    const starts = () => commands.filter(command => command.method === 'Page.startScreencast')
-    try {
-      await session.start()
-      const disconnect = session.frames.subscribe(sink)
-      await vi.waitFor(() => expect(starts()).toHaveLength(1))
-      expect(starts()[0]?.params).toMatchObject({ maxWidth: 1024, maxHeight: 640 })
-      disconnect()
-      await vi.waitFor(() => expect(stop).toBeDefined())
-      session.frames.subscribe(sink)
-      reply(stop!)
-      await vi.waitFor(() => expect(starts()).toHaveLength(2))
     } finally {
       await session.close()
       pipe.close()

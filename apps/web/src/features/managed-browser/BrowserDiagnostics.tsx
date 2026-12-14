@@ -26,7 +26,17 @@ const issueLabels: Record<BrowserEnvironmentIssue, string> = {
   'executable-invalid': '请检查 Gateway 的 browser.executablePath。',
   'browser-incompatible': '浏览器版本、签名或安装布局未通过校验（须 136 及以上官方版本）。',
   'interactive-session-required': '请从 Gateway 主机上当前登录用户的图形会话启动 Keiko。',
-  'virtual-display-missing': 'Gateway 主机缺少可用的图形显示或 Xvfb 虚拟显示服务，安装前无法运行。',
+  'virtual-display-missing': 'Gateway 主机缺少 Xvfb，无法创建独立的虚拟显示。',
+  'selkies-public-ip-missing': '请在 keiko.json 的 browser.selkies.publicIp 中填写 Nginx 公网 IP，再重启 Gateway。',
+  'selkies-not-found': '未找到可用的 Selkies 2.3.0，请预装或检查 browser.selkies.executablePath。',
+  'selkies-version-unsupported': '当前仅支持 Selkies 2.3.0，请检查已安装版本。',
+  'selkies-udp-port-invalid': 'Gateway 实际监听端口加 1000 后超出 UDP 范围，请将监听端口调至 64535 以内。',
+  'selkies-udp-port-in-use': 'Selkies 的内网 UDP 端口被占用，请释放端口后重新检测。',
+  'selkies-udp-bind-failed': '无法绑定 Selkies 内网 UDP 端口，请检查网络与进程权限。',
+  'selkies-start-failed': 'Selkies 启动或初始化失败，请检查私有 Xvfb、编码器和运行环境。',
+  'video-encoder-missing': 'Gateway 需要支持 x11grab 和 libx264 的 FFmpeg 才能采集 H.264 画面。',
+  'video-capture-unavailable': '当前宿主平台不支持托管浏览器画面采集，请使用 Linux x64 Gateway。',
+  'video-capture-failed': 'H.264 采集中断，请停止并重新启动共享浏览器。',
   'sandbox-unavailable': '浏览器沙箱未通过校验（请使用非 root 普通用户运行 Gateway，并确认系统支持 Chrome 沙箱）。',
   'missing-shared-libraries': 'Gateway 主机缺少浏览器运行所需的 Linux 系统共享库，安装完成前无法运行。',
 }
@@ -35,13 +45,14 @@ const RPM_DISTROS = new Set(['rhel', 'centos', 'rocky', 'almalinux', 'fedora', '
 
 /**
  * 依据 Linux 发行版与缺失诊断生成一行可复制的系统依赖安装命令。
- * 仅覆盖明确的宿主机前置依赖（Xvfb 与浏览器动态共享库），不做隐式运行时兼容。
+ * 仅覆盖明确的宿主机前置依赖（Xvfb、FFmpeg 与浏览器动态共享库），不做隐式运行时兼容。
  */
 export function buildLinuxDependencyCommand(environment: BrowserEnvironmentDiagnostics): string | null {
   if (environment.platform !== 'linux') return null
   const needXvfb = environment.issues.includes('virtual-display-missing')
   const needLibs = environment.issues.includes('missing-shared-libraries')
-  if (!needXvfb && !needLibs) return null
+  const needEncoder = environment.issues.includes('video-encoder-missing')
+  if (!needXvfb && !needLibs && !needEncoder) return null
 
   const distroId = environment.distribution?.id?.toLowerCase() ?? ''
   const versionMajor = Number((environment.distribution?.versionId ?? '').split('.')[0])
@@ -56,7 +67,8 @@ export function buildLinuxDependencyCommand(environment: BrowserEnvironmentDiagn
         'alsa-lib', 'pango', 'cairo',
       )
     }
-    packages.push('google-noto-sans-cjk-ttc-fonts')
+    if (needLibs || needXvfb) packages.push('google-noto-sans-cjk-ttc-fonts')
+    if (needEncoder) packages.push('ffmpeg')
     return `sudo dnf install -y ${packages.join(' ')}`
   }
 
@@ -73,20 +85,9 @@ export function buildLinuxDependencyCommand(environment: BrowserEnvironmentDiagn
       'libxrandr2', 'libgbm1', alsaPkg, 'libpango-1.0-0', 'libcairo2',
     )
   }
-  packages.push('fonts-noto-cjk', 'ffmpeg')
+  if (needLibs || needXvfb) packages.push('fonts-noto-cjk')
+  if (needEncoder) packages.push('ffmpeg')
   return `sudo apt-get update && sudo apt-get install -y ${packages.join(' ')}`
-}
-
-/** Linux 宿主机缺少可用 ffmpeg（H.264 加速）时生成可选加速安装命令，提升公网远程操作流畅度。 */
-export function buildLinuxVideoAccelerationCommand(environment: BrowserEnvironmentDiagnostics): string | null {
-  if (environment.platform !== 'linux') return null
-  if (environment.videoCodecs?.includes('h264')) return null
-  if (environment.issues.includes('virtual-display-missing')) return null
-  const distroId = environment.distribution?.id?.toLowerCase() ?? ''
-  if (RPM_DISTROS.has(distroId)) {
-    return 'sudo dnf install -y ffmpeg'
-  }
-  return 'sudo apt-get update && sudo apt-get install -y ffmpeg'
 }
 
 /** 展示 Gateway 报告的宿主诊断，区分配置停用、内置安装引导与系统前置依赖提醒。 */
@@ -98,10 +99,9 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
 
   const { platform, arch, osVersion, distribution, browser, videoCodecs, missingLibraries, issues } = environment
   const systemLabel = distribution ? `${distribution.id} ${distribution.versionId}`.trim() : osVersion
-  const hasH264 = Boolean(videoCodecs?.includes('h264'))
-  const supportsManagedInstall = Boolean(state.install?.supported)
+  const hasH264 = videoCodecs.includes('h264')
+  const supportsManagedInstall = state.install.supported
   const linuxCommand = buildLinuxDependencyCommand(environment)
-  const videoAccelCommand = !linuxCommand ? buildLinuxVideoAccelerationCommand(environment) : null
 
   const copyCommand = (command: string | null) => {
     if (!command || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return
@@ -115,8 +115,12 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
     <p>
       {platformNames[platform]} · {arch}{systemLabel && ` · ${systemLabel}`}
       {browser && ` · ${browserProductLabel(browser.product)} ${browser.version}`}
-      {hasH264 && ' · H.264 加速'}
+      {hasH264 && ' · H.264'}
     </p>
+    {environment.selkies && <p>
+      Selkies {environment.selkies.version ?? '未检测到'} · WebRTC · 公网 UDP {environment.selkies.publicPort}
+      {' → 内网 UDP '}{environment.selkies.udpPort ?? '无效'}
+    </p>}
     {issues.map(issue => <p key={issue}>{issueLabels[issue]}</p>)}
     {missingLibraries && missingLibraries.length > 0 && (
       <p className="break-all">
@@ -138,28 +142,8 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
         </pre>
       </div>
     )}
-    {videoAccelCommand && (
-      <div className="space-y-1.5 rounded-lg border border-border bg-muted/40 p-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <span className="font-medium text-foreground">建议安装 ffmpeg 开启 H.264 视频加速（当前为 JPEG 兼容模式，公网操作会明显偏慢）：</span>
-          <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-[11px]" onClick={() => copyCommand(videoAccelCommand)}>
-            {copied
-              ? <><Check className="mr-1 size-3" aria-hidden="true" />已复制</>
-              : <><Copy className="mr-1 size-3" aria-hidden="true" />复制命令</>}
-          </Button>
-        </div>
-        <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded bg-background/80 p-2 font-mono text-[11px] text-foreground">
-          {videoAccelCommand}
-        </pre>
-      </div>
-    )}
-    {!supportsManagedInstall && platform === 'darwin' && issues.includes('browser-not-found') && <p>
-      请在 Gateway 主机安装 <a className="text-primary underline" href="https://www.google.com/chrome/"
-        target="_blank" rel="noreferrer">Google Chrome</a> 或 <a className="text-primary underline" href="https://www.microsoft.com/edge"
-        target="_blank" rel="noreferrer">Microsoft Edge</a>（136+），再重新检测。
-    </p>}
     {!supportsManagedInstall && platform === 'linux' && issues.includes('browser-not-found') && !linuxCommand && <p>
-      请在 Linux（x64）宿主安装 64 位 Google Chrome Stable（136+）及 <code className="text-foreground">xvfb</code>（建议一并安装中文字体 <code className="text-foreground">fonts-noto-cjk</code>），再点击「重新检测」。
+      请在 Linux（x64）宿主安装 64 位 Google Chrome Stable（136+）、Xvfb 和 {state.videoBackend === 'ffmpeg' ? 'FFmpeg' : 'Selkies 2.3.0'}（建议一并安装中文字体 <code className="text-foreground">fonts-noto-cjk</code>），再点击「重新检测」。
     </p>}
   </div>
 }

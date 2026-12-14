@@ -34,7 +34,7 @@ export function BrowserInstallCard({
   const [sourceOverride, setSourceOverride] = useState<BrowserDownloadSource | null>(null)
   const [confirmUninstall, setConfirmUninstall] = useState(false)
 
-  if (!install?.supported) return null
+  if (!install.supported) return null
 
   const installing = install.status === 'downloading' || install.status === 'verifying' || install.status === 'extracting'
   const browserActive = ['starting', 'running', 'stopping'].includes(state.status)

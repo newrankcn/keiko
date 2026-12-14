@@ -1,5 +1,7 @@
 # 浏览器使用指南
 
+托管浏览器在 **Linux x64** 上使用私有 Xvfb 和 H.264。默认使用 Selkies 2.3.0 与原生 WebRTC。只有手动回滚时才使用 FFmpeg 与 WebCodecs。请通过 HTTPS 或 localhost 打开工作台。
+
 从工作台顶栏点击「浏览器」，或在右侧栏的新建标签页中选择「浏览器」。两处入口打开同一个右栏标签，窄屏时通过右侧抽屉显示。
 
 - `browser:view` 可读取状态并观看共享网页，包括已经登录的网站。浏览器已运行时，进入标签就会连接已有画面。
@@ -15,29 +17,54 @@
 Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chrome**、**Microsoft Edge** 与 **Chromium**（136 及以上版本），并同时支持在工作台或「设置 → 连接与扩展 → 浏览器」中**一键在线安装内置 Chrome（Google Chrome for Testing 稳定版锁定版本）**到 `<dataRoot>/browser/installed/`，无需用户先登录服务器手动下载安装浏览器。
 
 - **国内镜像开关**：在线安装卡片默认开启「使用国内镜像源」（`china`，使用国内镜像加速下载）；关闭后从 Google 官方源（`global`）下载；也可在 `keiko.json` 通过 `browser.downloadBaseUrl` 指定自有内网/OSS 镜像根。安装包经流式 SHA-256 核验与内置安全 ZIP 解压（不依赖宿主机 `unzip` 命令），原子落盘并自动设为默认选中。
-- **持久 Profile**：所有平台均由 Gateway 单独以有界面（Headed）方式启动独立托管实例（Linux 无桌面环境自动启用 Gateway 独占的私有 `Xvfb` `1280×800×24` 虚拟显示，绝不退回无头模式；优先保留浏览器沙箱，在 Ubuntu AppArmor `apparmor_restrict_unprivileged_userns=1`、内核禁用非特权 userns 或容器环境下自动回退 `--no-sandbox` 并记录 Gateway 告警日志），默认 Profile 持久化保存在 `<dataRoot>/browser/profile`（Edge 为 `<dataRoot>/browser/profile-edge`），重启或卸载内置浏览器后均保留登录态与 Cookie，与日常浏览器数据互不干扰。选择与下载源偏好保存在 `<dataRoot>/config/browser.json`。
+- Gateway 在独占的 `1280×800×24` 私有 Xvfb 虚拟显示中启动有界面浏览器。即使宿主已有桌面，也不会复用现有的 `DISPLAY`。默认 Profile 位于 `<dataRoot>/browser/profile`，Edge 使用 `<dataRoot>/browser/profile-edge`。重启或卸载内置浏览器后仍会保留登录态和 Cookie。选择与下载源偏好保存在 `<dataRoot>/config/browser.json`。
 
 ## 设置
 
-在「设置 → 连接与扩展 → 浏览器」可查看运行状态、宿主诊断（含 Linux 缺失共享库与 `Xvfb` 的一次性安装命令提示）、管理内置托管浏览器（安装、取消、卸载及国内镜像开关）、切换默认浏览器，以及查看当前账号权限。安装浏览器或补齐系统依赖后可在此重新检测。在「网页标签」中开启「在标签提示中显示完整网址」，悬停卡就会显示完整网址。该偏好按当前设备和 Gateway 实例保存。
+在「设置 → 连接与扩展 → 浏览器」可查看运行状态、宿主诊断（含 Linux 缺失共享库、`Xvfb` 及所选媒体后端的诊断）、管理内置托管浏览器（安装、取消、卸载及国内镜像开关）、切换默认浏览器，以及查看当前账号权限。安装浏览器或补齐系统依赖后可在此重新检测。在「网页标签」中开启「在标签提示中显示完整网址」，悬停卡就会显示完整网址。该偏好按当前设备和 Gateway 实例保存。
 
 ## 宿主与安装
 
-| 首批目标 | 当前状态 | 安装及环境 |
-| --- | --- | --- |
-| macOS Apple Silicon | macOS 27.2.1、Chrome 158.0.8127.108 已通过宿主探测、进程回收和正式工作台联测 | 在运行 Gateway 的 Mac 上从 [Chrome 官网](https://www.google.com/chrome/)下载 Chrome Stable 并拖入「应用程序」。Gateway 依次查找系统和当前用户的 Applications，验签并检查 Chrome 至少为 136。用当前登录的非特权用户在图形会话中启动 Keiko。 |
-| Windows 11 x64 | 待实机验证，当前版本不启动托管 Chrome | 首批目标需要已登录的桌面会话。Chrome Stable 安装程序见 [Chrome 官网](https://www.google.com/chrome/)。缺少实机验收时，安装 Chrome 不会改变宿主诊断。 |
-| Ubuntu 24.04 LTS amd64（Linux x64） | 已接入有头托管实现（私有 `Xvfb` + 默认持久 Profile + 可选 H.264 视频加速 + 内置 Chrome 在线安装与 `ldd` 共享库体检），待目标 LXC 实机验证 | 以普通非 root 账号运行 Gateway，可直接通过工作台一键下载内置 Chrome 稳定版，或在宿主安装 [Google 官方 64 位 `.deb`](https://www.google.com/chrome/)。Linux 有头模式必需系统依赖为 `xvfb`、Chromium 运行共享库与中文字体（`fonts-noto-cjk`、`fonts-noto-color-emoji`）。探测到缺失时，界面会给出缺失库名与安装命令。在私有 `Xvfb` 安装含 `libx264` 的 `ffmpeg`，并通过 HTTPS 访问工作台，可自动启用按需 H.264 画面流，支持显示原生 `<select>` 下拉弹窗。工具栏会显示当前编码（`H.264` / `JPEG`）。 |
+| Gateway 平台 | 当前支持情况 |
+| --- | --- |
+| Linux x64（如 Ubuntu 24.04 LTS amd64） | 使用普通非 root 账号。可在线安装内置 Chrome，也可安装受支持的系统浏览器。除 Xvfb 和所选媒体后端外，还需补齐浏览器共享库，建议安装中文字体 `fonts-noto-cjk`。目标 LXC 环境仍待实机验收。 |
+| macOS Apple Silicon | 可以探测浏览器，尚无 H.264 采集实现，无法启动共享浏览器。Mac 可作为客户端访问 Linux Gateway。 |
+| Windows 11 x64 | 尚未开放托管启动。 |
 
-H.264 按可用 CPU 核数选择 25 或 30 FPS 及 1 或 2 个编码线程，限码率参数为 1.8 Mbps。编码约每秒生成一个关键帧，用于新连接和拥塞恢复。没有 H.264 订阅者时，编码进程在 3 秒宽限后停止。JPEG 兼容通道使用最大 `1024×640` 的截图，发送频率最高约 30 FPS，点击坐标以原始网页视口为准。
+FFmpeg 需要支持 `x11grab` 和 `libx264`。此后端按可用 CPU 核数选择 25 或 30 FPS 及 1 或 2 个编码线程，限码率参数为 1.8 Mbps。编码器约每秒生成一个关键帧，用于新连接和拥塞恢复。最后一名观看者离开 3 秒后停止编码。
 
-安装后可用「重新检测」刷新宿主状态。标准安装无需额外配置。显式设置 `browser.executablePath` 后只检查该路径，修改设置须重启 Gateway。详见[配置参考](./configuration.md#托管浏览器)。
+安装后可用「重新检测」刷新宿主状态。升级时请同步更新 Gateway 和工作台，配置公网入口并检查 UDP 转发。显式设置 `browser.executablePath` 后只检查该路径，修改设置须重启 Gateway。详见[配置参考](./configuration.md#托管浏览器)。
 
-Keiko 使用独立的 `<dataRoot>/browser/profile` 保存受管浏览器的登录态。Chrome 保持有界面并优先启用沙箱（Linux 宿主因 AppArmor/内核限制非特权 userns 或容器环境无法启用沙箱时自动回退 `--no-sandbox` 并在 `<dataRoot>/logs/keiko.log` 记录告警），调试管道由 Gateway 独占。同一操作系统用户仍可直接触碰本机的受管 Chrome 窗口。
+调试管道由 Gateway 独占。Chrome 优先启用沙箱。Linux 宿主因 AppArmor、内核限制非特权 userns 或容器环境无法启用沙箱时，Gateway 会回退到 `--no-sandbox` 并在 `<dataRoot>/logs/keiko.log` 记录告警。
+
+## Selkies 与 Nginx UDP 转发
+
+1. 在 Gateway 所在的 Linux x64 容器或内网主机预装 [Selkies 2.3.0](https://github.com/selkies-project/selkies/releases/tag/2.3.0)。确认运行 Gateway 的账号可执行 `selkies --version`。Keiko 依次检查 `/usr/local/bin/selkies`、`/usr/bin/selkies`、`/opt/selkies/bin/selkies`，其他位置请指定 `browser.selkies.executablePath`。无需另启常驻服务。
+2. 按[浏览器配置](./configuration.md#托管浏览器)填写 Nginx 公网 IP 到 `browser.selkies.publicIp`。`browser.videoBackend` 可省略，默认为 `"selkies"`。公网入口默认 UDP 443，修改时同步修改 Nginx、`publicPort` 和防火墙。改完重启 Gateway。
+3. 保留 HTTPS/WSS 的 TCP 443 代理。Nginx 需启用 stream 模块，在与 `http {}` 同级的 `stream {}` 中增加下列转发。若已有 stream 块，只合并其中的 server 块。示例中内网主机为 `192.168.1.100`，Gateway 实际监听 TCP 16369，媒体监听 UDP 17369。
+
+```nginx
+stream {
+    server {
+        listen 443 udp reuseport;
+        proxy_pass 192.168.1.100:17369;
+        proxy_timeout 120s;
+    }
+}
+```
+
+4. 放通公网 UDP 443，确保该 IP 的 UDP 443 没有被 HTTP/3 或其他服务占用。内网须允许 Nginx 到容器的 UDP 转发和回程。建议只对 Nginx 放行内网媒体端口。内网 UDP 端口始终为实际 Gateway TCP 端口加 1000，如开发环境 16370 → 17370。更改 Gateway 端口后同步调整 `proxy_pass`。
+5. 在设置中重新检测并启动浏览器。工具栏展开「WebRTC」可查看选中路径的 UDP 端口、帧率、接收码率、网络往返、每帧解码耗时、丢包率和丢帧。静止时帧率可降至 0。网络往返只反映网络路径，端到端操作延迟需另测。
+
+Gateway 在私有 Unix socket 上管理 Selkies 的只读观看授权和信令，重写 SDP 与增量 ICE 候选为公网入口。无需对外开放 Selkies 管理端口。按键、滚轮、粘贴与主动复制继续通过 Keiko 的控制连接和 CDP 处理。Selkies 的桌面控制、剪贴板、文件传输、命令、音频、麦克风、摄像头和手柄均关闭。
+
+画面使用 1280 × 800、30 FPS、H.264，按硬件能力选择 NVENC、VA-API 或软件编码。启用 ICE-lite、UDP 单端口复用、拥塞控制和发送节奏控制，目标码率范围为 0.5～6 Mbps，静止精修 CRF 为 18。多人共用编码器，较慢观看者可能影响其他人的清晰度。实际流量还包含协议开销和探测包。
+
+**手动回滚**需要在 Gateway 主机备好 FFmpeg，将 `browser.videoBackend` 改为 `"ffmpeg"` 并重启 Gateway。已有 Profile 和浏览器选择保留。WebRTC 不使用 TURN，网络完全封锁 UDP 时无法建立画面，不会自动切换通道。
 
 ## HTTPS 反向代理
 
-画面 WebSocket、状态 SSE 和管理 HTTP 使用同一 Gateway 端口与 `gateway.basePath`。用精确的公开页面 Origin（如 `https://keiko.example.com`）配置 `gateway.controlUi.allowedOrigins`，省略 `basePath` 部分。直接访问时，浏览器票据和升级默认信任 Gateway 自身监听端口的 HTTP 回环来源。开发模式下，回环监听的 Gateway 也信任 Vite 默认端口 `16270` 上的 `localhost`、`127.0.0.1` 和 `[::1]` HTTP 来源。自定义开发端口或反向代理需配置实际来源。
+信令及控制 WebSocket、状态 SSE 和管理 HTTP 使用同一 Gateway 端口与 `gateway.basePath`。用精确的公开页面 Origin（如 `https://keiko.example.com`）配置 `gateway.controlUi.allowedOrigins`，省略 `basePath` 部分。直接访问时，浏览器票据和升级默认信任 Gateway 自身监听端口的 HTTP 回环来源。开发模式下，回环监听的 Gateway 也信任 Vite 默认端口 `16270` 上的 `localhost`、`127.0.0.1` 和 `[::1]` HTTP 来源。自定义开发端口或反向代理需配置实际来源。
 
 若 `basePath` 为 `/tools/keiko`，在 Nginx 的 `http` 块使用 `map`，在相应 HTTPS 虚拟主机配置该前缀。保持原请求路径和 Origin，转发升级头与 `Sec-WebSocket-Protocol`，关闭响应缓冲。空闲超时应长于 Gateway 的 20 秒心跳间隔。
 
@@ -49,7 +76,7 @@ map $http_upgrade $keiko_connection_upgrade {
 
 # 在 HTTPS server 块中使用。
 location /tools/keiko/ {
-    proxy_pass http://127.0.0.1:16369;
+    proxy_pass http://192.168.1.100:16369;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $keiko_connection_upgrade;
@@ -64,7 +91,7 @@ location /tools/keiko/ {
 
 ### Spring Cloud Gateway 转发配置
 
-若通过 Spring Cloud Gateway 转发 HTTP 与 WebSocket，请将 WebSocket 单帧载荷上限调大（默认 64 KiB 会截断 JPEG 帧或 H.264 关键帧并导致断连），同时保持 `Origin` 与 `Sec-WebSocket-Protocol` 透传、WebSocket 空闲超时大于 60 秒、`/v1/browser/events`（SSE）不启用响应缓冲：
+FFmpeg 模式若通过 Spring Cloud Gateway 转发 HTTP 与 WebSocket，请将 WebSocket 单帧载荷上限调大（较大的 H.264 关键帧可能超过 64 KiB 并导致断连），同时保持 `Origin` 与 `Sec-WebSocket-Protocol` 透传、WebSocket 空闲超时大于 60 秒、`/v1/browser/events`（SSE）不启用响应缓冲：
 
 ```yaml
 spring:
@@ -72,16 +99,17 @@ spring:
     gateway:
       httpclient:
         websocket:
-          max-frame-payload-length: 2097152 # 2 MiB
+          max-frame-payload-length: 2097166 # 2 MiB 视频载荷和 14 字节画面头
 ```
-
-注意：浏览器 `WebCodecs`（`VideoDecoder`）仅在安全上下文（`https://` 或 `localhost`）可用。测试环境经纯 `http://` 访问时会自动降级为优化后的 JPEG 通道；正式环境启用 `https://`（`wss://`）且容器装有 `ffmpeg` 时会自动协商 H.264 硬件解码通道。
 
 ## 排查
 
-- 「Gateway 主机上未找到 Chrome」时，可直接在工作台或设置页点击「安装内置 Chrome」（默认开启国内镜像源），或在宿主手动安装 Chrome 后点击「重新检测」。
-- Linux 提示缺少 `Xvfb` 或共享库（`missing-shared-libraries`）时，按面板给出的一次性安装命令在宿主机安装必需系统依赖后点击「重新检测」。
-- 「请从当前登录用户的图形会话启动 Keiko」时，核对 Gateway 的启动账号及其活动桌面会话。
+- 在 Linux x64 上未找到浏览器时，可在工作台安装内置 Chrome，或在宿主手动安装兼容浏览器后点击「重新检测」。
+- 未配置 `browser.selkies` 时会提示缺少公网 IP。配置后重启 Gateway，浏览器不会因配置缺失或服务异常改用 FFmpeg。
+- Selkies 端口越界时需将 Gateway 端口调至 64535 以内。若端口被占用，请释放诊断中的 UDP 端口并重新检测。若只有信令连通，检查公网 IP、UDP 放行、HTTP/3 冲突及内网转发目标。
+- 缺少 `Xvfb`、FFmpeg 后端所需的 `ffmpeg` 或共享库时，按面板提示补齐依赖后点击「重新检测」。如果已经安装 FFmpeg 仍提示缺失，请核对该版本是否同时提供 `x11grab` 与 `libx264`。
+- 远端普通 HTTP 页面、缺少对应播放能力或无法解码 H.264 的客户端无法播放画面。请用支持 H.264 的浏览器通过 HTTPS 打开工作台。
+- Selkies 意外退出会回收整代托管浏览器，修复后重新检测并启动。FFmpeg 采集中断时保留浏览器进程。检查 Gateway 的 FFmpeg 日志，修复后从「更多」中停止共享浏览器并重新启动。
 - 探测通过但画面无法连接时，检查 HTTPS、完整路径、精确 Origin 和代理的 WebSocket 转发。状态 SSE 与画面连接分别建立。
 - Chrome 异常退出时，Keiko 会断开画面并检查受管进程组。未能确认退出时可尝试「重试回收」。遇到残留的进程占用记录，由 Gateway 主机管理员确认旧实例及其受管进程已经退出后再处理。
 

@@ -13,9 +13,9 @@ import {
   createPointerMoveThrottler, createWheelCoalescer, resolveRemoteKeyboardAction, scaleWheelDelta,
 } from '../src/features/managed-browser/browser-input.js'
 import {
-  browserPagePoint, detectPreferredBrowserCodec, extractAvcCodecString,
+  browserPagePoint, browserPlaybackError, extractAvcCodecString,
 } from '../src/features/managed-browser/useBrowserCanvas.js'
-import { buildLinuxDependencyCommand, buildLinuxVideoAccelerationCommand } from '../src/features/managed-browser/BrowserDiagnostics.js'
+import { buildLinuxDependencyCommand } from '../src/features/managed-browser/BrowserDiagnostics.js'
 import {
   closeRightSidebarTab,
   createInitialRightSidebarState,
@@ -29,7 +29,16 @@ import {
 function runningBrowser(owner: BrowserStateView['owner'] = { kind: 'idle', epoch: 1 }): BrowserStateView {
   return {
     status: 'running',
-    environment: null,
+    videoBackend: 'selkies',
+    environment: {
+      platform: 'linux', arch: 'x64', osVersion: null, browser: null, browsers: [],
+      videoCodecs: ['h264'], issues: [], selkies: { version: '2.3.0', udpPort: 17369, publicPort: 443 },
+    },
+    install: {
+      status: 'idle', source: 'china', customSourceConfigured: false, supported: false,
+      targetVersion: null, targetBytes: null, installedVersion: null, progress: null,
+      downloadedBytes: null, totalBytes: null, errorCode: null,
+    },
     selection: { browserId: 'chrome' },
     owner,
     page: {
@@ -299,23 +308,20 @@ describe('托管浏览器输入合并与编解码协商', () => {
     })).toEqual({ kind: 'copy' })
   })
 
-  it('非安全上下文（HTTP）自动降级为 jpeg，HTTPS 且 WebCodecs 支持时选用 h264 并从 SPS 解析编码串', async () => {
-    const mockDecoder = {
-      isConfigSupported: vi.fn(async () => ({ supported: true })),
-    } as unknown as typeof VideoDecoder
-    const mockChunk = function EncodedVideoChunk() {} as unknown as typeof EncodedVideoChunk
-
-    await expect(detectPreferredBrowserCodec(['h264', 'jpeg'], {
-      isSecureContext: false, VideoDecoder: mockDecoder, EncodedVideoChunk: mockChunk,
-    })).resolves.toBe('jpeg')
-
-    await expect(detectPreferredBrowserCodec(['h264', 'jpeg'], {
-      isSecureContext: true, VideoDecoder: mockDecoder, EncodedVideoChunk: mockChunk,
-    })).resolves.toBe('h264')
-
-    await expect(detectPreferredBrowserCodec(['jpeg'], {
-      isSecureContext: true, VideoDecoder: mockDecoder, EncodedVideoChunk: mockChunk,
-    })).resolves.toBe('jpeg')
+  it('播放前检查安全上下文和 H.264 能力，并按关键帧 SPS 配置解码器', async () => {
+    const probe = vi.fn(async () => ({ supported: true }))
+    const environment = {
+      isSecureContext: true,
+      VideoDecoder: { isConfigSupported: probe } as unknown as typeof VideoDecoder,
+      EncodedVideoChunk: function EncodedVideoChunk() {} as unknown as typeof EncodedVideoChunk,
+    }
+    await expect(browserPlaybackError({ ...environment, isSecureContext: false })).resolves.toContain('HTTPS')
+    await expect(browserPlaybackError({ isSecureContext: true })).resolves.toContain('WebCodecs')
+    expect(probe).not.toHaveBeenCalled()
+    await expect(browserPlaybackError(environment)).resolves.toBeNull()
+    probe.mockResolvedValueOnce({ supported: false }).mockRejectedValueOnce(new Error('unsupported'))
+    await expect(browserPlaybackError(environment)).resolves.toContain('H.264')
+    await expect(browserPlaybackError(environment)).resolves.toContain('H.264')
 
     expect(extractAvcCodecString(Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x28, 0x00))).toBe('avc1.42e028')
     expect(extractAvcCodecString(Uint8Array.of(0x00, 0x00, 0x00, 0x01, 0x65, 0x88))).toBe('avc1.42e028')
@@ -323,38 +329,38 @@ describe('托管浏览器输入合并与编解码协商', () => {
 
   it('按 Linux 发行版与缺失诊断生成精确的系统依赖安装命令', () => {
     expect(buildLinuxDependencyCommand({
-      platform: 'darwin', arch: 'arm64', osVersion: '27.2', browser: null, browsers: [], issues: ['browser-not-found'],
+      platform: 'darwin', arch: 'arm64', osVersion: '27.2', browser: null, browsers: [], videoCodecs: [], issues: ['browser-not-found'],
     })).toBeNull()
 
     expect(buildLinuxDependencyCommand({
       platform: 'linux', arch: 'x64', osVersion: '6.8',
       distribution: { id: 'ubuntu', versionId: '24.04' },
-      browser: null, browsers: [],
+      browser: null, browsers: [], videoCodecs: [],
       issues: ['virtual-display-missing'],
-    })).toBe('sudo apt-get update && sudo apt-get install -y xvfb fonts-noto-cjk ffmpeg')
+    })).toBe('sudo apt-get update && sudo apt-get install -y xvfb fonts-noto-cjk')
 
-    expect(buildLinuxVideoAccelerationCommand({
+    expect(buildLinuxDependencyCommand({
       platform: 'linux', arch: 'x64', osVersion: '6.8',
       distribution: { id: 'ubuntu', versionId: '26.04' },
       browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [],
-      videoCodecs: ['jpeg'],
-      issues: [],
+      videoCodecs: [],
+      issues: ['video-encoder-missing'],
     })).toBe('sudo apt-get update && sudo apt-get install -y ffmpeg')
 
-    expect(buildLinuxVideoAccelerationCommand({
+    expect(buildLinuxDependencyCommand({
       platform: 'linux', arch: 'x64', osVersion: '6.8',
       distribution: { id: 'ubuntu', versionId: '26.04' },
       browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [],
-      videoCodecs: ['h264', 'jpeg'],
+      videoCodecs: ['h264'],
       issues: [],
     })).toBeNull()
 
     const ubuntuFull = buildLinuxDependencyCommand({
       platform: 'linux', arch: 'x64', osVersion: '6.8',
       distribution: { id: 'ubuntu', versionId: '24.04' },
-      browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [],
+      browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [], videoCodecs: [],
       missingLibraries: ['libnss3.so', 'libgbm.so.1'],
-      issues: ['virtual-display-missing', 'missing-shared-libraries'],
+      issues: ['virtual-display-missing', 'missing-shared-libraries', 'video-encoder-missing'],
     })
     expect(ubuntuFull).toContain('apt-get install -y xvfb')
     expect(ubuntuFull).toContain('libasound2t64')
@@ -363,7 +369,7 @@ describe('托管浏览器输入合并与编解码协商', () => {
     const debian12 = buildLinuxDependencyCommand({
       platform: 'linux', arch: 'x64', osVersion: '6.1',
       distribution: { id: 'debian', versionId: '12' },
-      browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [],
+      browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [], videoCodecs: [],
       missingLibraries: ['libasound.so.2'],
       issues: ['missing-shared-libraries'],
     })
@@ -373,11 +379,13 @@ describe('托管浏览器输入合并与编解码协商', () => {
     const rocky = buildLinuxDependencyCommand({
       platform: 'linux', arch: 'x64', osVersion: '5.14',
       distribution: { id: 'rocky', versionId: '9' },
-      browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [],
+      browser: { product: 'chrome', version: '159.0.8154.59' }, browsers: [], videoCodecs: [],
       missingLibraries: ['libnss3.so'],
-      issues: ['virtual-display-missing', 'missing-shared-libraries'],
+      issues: ['virtual-display-missing', 'missing-shared-libraries', 'video-encoder-missing'],
     })
     expect(rocky).toContain('sudo dnf install -y xorg-x11-server-Xvfb')
     expect(rocky).toContain('mesa-libgbm')
+    expect(rocky).toContain('ffmpeg')
+    expect(ubuntuFull).toContain('ffmpeg')
   })
 })

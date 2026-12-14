@@ -13,6 +13,7 @@ import type { BrowserAddressBarHandle } from './BrowserAddressBar.js'
 import { BrowserEnvironmentDetails, browserProcessLabels } from './BrowserDiagnostics.js'
 import { BrowserInstallCard } from './BrowserInstallCard.js'
 import { BrowserSelector } from './BrowserSelector.js'
+import { BrowserVideoStats } from './BrowserVideoStats.js'
 import { BrowserTabStrip } from './BrowserTabStrip.js'
 import { BROWSER_ZOOM_LEVELS, resolveBrowserShortcut, stepBrowserZoom } from './browser-address.js'
 import type { BrowserZoomMode } from './browser-address.js'
@@ -20,7 +21,7 @@ import {
   browserKeyModifiers, createPointerMoveThrottler, createWheelCoalescer,
   isMacBrowserClient, resolveRemoteKeyboardAction, scaleWheelDelta,
 } from './browser-input.js'
-import { browserPagePoint, useBrowserCanvas } from './useBrowserCanvas.js'
+import { browserPagePoint } from './useBrowserCanvas.js'
 import { useBrowserTabShowFullUrl } from './useBrowserTabUrlPreference.js'
 import { useManagedBrowser } from './useManagedBrowser.js'
 
@@ -31,14 +32,11 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   onToggleExpanded?: () => void
 }) {
   const showFullTabUrl = useBrowserTabShowFullUrl()
-  const fallbackToJpegRef = useRef<() => void>(undefined)
-  const handleCodecFallback = useCallback(() => { fallbackToJpegRef.current?.() }, [])
-  const { canvas, painted, onFrame, setPage } = useBrowserCanvas(handleCodecFallback)
-  const browser = useManagedBrowser(canOperate, onFrame)
-  fallbackToJpegRef.current = browser.fallbackToJpeg
-  const { state, writer, connected, busy, error, cursor } = browser
+  const browser = useManagedBrowser(canOperate)
+  const { state, writer, connected, busy, error, cursor, canvas, painted, setPage } = browser
   const running = state?.status === 'running'
-  const installing = Boolean(state?.install && ['downloading', 'verifying', 'extracting'].includes(state.install.status))
+  const captureUnsupported = state?.environment?.issues.includes('video-capture-unavailable')
+  const installing = Boolean(state && ['downloading', 'verifying', 'extracting'].includes(state.install.status))
   const page = state?.page
   const tab = page?.tabs.find(item => item.id === page.activeTabId)
   const dialog = page?.dialog
@@ -71,13 +69,15 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   const primary = useRef<{ pointerId: number; button: 'left' | 'right' | 'middle'; clicks: number }>(undefined)
   const lastClick = useRef<{ time: number; x: number; y: number; button: number; clicks: number }>(undefined)
   const canSend = writer && connected && Boolean(page?.epoch)
+  const displaySize = painted ?? (browser.webRtc ? page?.viewport : undefined)
   const canNavigate = canSend && !dialog
   const canPoint = canNavigate && painted !== undefined && painted.pageEpoch === page?.epoch
   const pasteOpen = showPaste && canPoint
 
   useLayoutEffect(() => {
+    if (browser.webRtc) return
     setPage(connected && running ? page?.epoch : undefined, connected && running ? page?.activeTabId : undefined)
-  }, [connected, page?.activeTabId, page?.epoch, running, setPage])
+  }, [browser.webRtc, connected, page?.activeTabId, page?.epoch, running, setPage])
   useLayoutEffect(() => {
     if (!running) setMenuOpen(false)
     if (showPaste && (!running || !canPoint)) setShowPaste(false)
@@ -321,7 +321,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     return send({ kind: 'navigate', url })
   }
 
-  const reconnect = (!state || state.status === 'running' && !connected) && error
+  const reconnect = browser.canReconnect && error
     ? <Button variant="outline" size="sm" onClick={browser.reconnect}>重新连接</Button> : null
   let controlLabel = state?.owner.kind === 'user' ? `${state.owner.label} 正在操作` : '仅观看'
   let compactControlLabel = state?.owner.kind === 'user' ? state.owner.label : '仅观看'
@@ -360,14 +360,9 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
               <Plus className="size-4" />
             </IconButton>
             <div className="flex shrink-0 items-center gap-1 border-l border-border/60 pl-1.5">
-              {connected && browser.activeCodec && (
-                <span
-                  title={browser.activeCodec === 'h264'
-                    ? 'H.264 低延迟视频流已启用'
-                    : '当前使用 JPEG 兼容画面流（Linux 主机安装 ffmpeg 后可启用 H.264 加速）'}
-                  className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
-                >
-                  {browser.activeCodec === 'h264' ? 'H.264' : 'JPEG'}
+              {browser.webRtc ? <BrowserVideoStats peer={browser.peer} /> : connected && (
+                <span className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground">
+                  H.264
                 </span>
               )}
               <span
@@ -513,7 +508,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
           <p className="font-medium">{state?.status === 'unavailable' && !state.environment ? '浏览器已停用'
             : state ? browserProcessLabels[state.status] : error ? '无法读取浏览器状态' : '正在读取浏览器状态…'}</p>
           {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
-          {state && state.environment && state.environment.browsers.length > 0 && (
+          {state?.environment && !captureUnsupported && state.environment.browsers.length > 0 && (
             <BrowserSelector
               state={state}
               canOperate={canOperate}
@@ -522,7 +517,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
               onSelect={input => void browser.select(input)}
             />
           )}
-          {state && state.install?.supported && (
+          {state?.environment && state.install.supported && !captureUnsupported && (
             installing || state.install.status === 'failed' || !state.environment?.browsers.length
           ) && (
             <BrowserInstallCard
@@ -545,7 +540,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
             {reconnect}
             {state && ['stopped', 'unavailable', 'error'].includes(state.status) && !installing && <Button type="button" variant="outline" size="sm"
               disabled={busy || state.status === 'unavailable' && !state.environment} onClick={() => void browser.detect()}>重新检测</Button>}
-            {canOperate && (state?.status === 'stopped' || state?.status === 'error') && !installing && <Button type="button" size="sm" disabled={busy}
+            {canOperate && (state?.status === 'stopped' || state?.status === 'error') && !installing && <Button type="button" size="sm" disabled={busy || !browser.canPlay}
               onClick={() => void browser.startAndTakeOver()}>
               {state.status === 'error' ? '重试启动' : '启动并接管'}
             </Button>}
@@ -567,23 +562,32 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
       >
         <div
           className={`relative shrink-0 ${zoom === 'fit' ? '' : 'm-auto'}`}
-          style={painted
+          style={displaySize
             ? zoom === 'fit'
               ? {
-                  width: `min(100cqw, ${100 * painted.width / painted.height}cqh)`,
-                  aspectRatio: `${painted.width} / ${painted.height}`,
+                  width: `min(100cqw, ${100 * displaySize.width / displaySize.height}cqh)`,
+                  aspectRatio: `${displaySize.width} / ${displaySize.height}`,
                 }
               : {
-                  width: `${Math.round(painted.width * zoom)}px`,
-                  height: `${Math.round(painted.height * zoom)}px`,
+                  width: `${Math.round(displaySize.width * zoom)}px`,
+                  height: `${Math.round(displaySize.height * zoom)}px`,
                 }
             : undefined}
         >
+          {browser.webRtc && <video
+            ref={browser.video}
+            autoPlay muted playsInline disablePictureInPicture
+            aria-label="共享网页视频"
+            className="pointer-events-none absolute inset-0 size-full object-fill"
+            style={{ opacity: painted && !dialog ? 1 : 0 }}
+          />}
           <canvas
             ref={canvas}
             aria-label="共享网页画面"
             className="absolute inset-0 size-full touch-none"
             style={{
+              // WebRTC 由原生视频层直接合成，透明画布仅承接现有输入和本地光标。
+              opacity: browser.webRtc ? 0 : 1,
               visibility: painted && !dialog ? 'visible' : 'hidden',
               cursor: canPoint ? cursor : 'default',
             }}
@@ -617,7 +621,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
           <span className="min-w-0 flex-1 break-words">{error}</span>{reconnect}
         </div>}
         {dialog && page ? <PageDialog key={page.epoch} dialog={dialog} canRespond={canSend} respond={(accept, promptText) => send({ kind: 'dialog', accept, promptText })} /> :
-          !painted && (connected || !error) && <p className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 p-3 text-center text-xs text-muted-foreground" role="status">
+          !painted && !error && <p className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 p-3 text-center text-xs text-muted-foreground" role="status">
             {!connected ? '正在连接画面…' : !tab ? '请选择或新建网页标签。' : '正在等待网页画面…'}
           </p>}
       </div>

@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { availableParallelism, homedir, tmpdir } from 'node:os'
-import { BROWSER_FRAME_MAX_JPEG_BYTES } from '@keiko/protocol/gateway'
+import { BROWSER_FRAME_MAX_VIDEO_BYTES } from '@keiko/protocol/gateway'
 import type { BrowserDiagnosticLogger } from './process.js'
 
 const START_CODE_4 = Uint8Array.of(0x00, 0x00, 0x00, 0x01)
-const MAX_PARSER_BUFFER_BYTES = BROWSER_FRAME_MAX_JPEG_BYTES * 2
+const MAX_PARSER_BUFFER_BYTES = BROWSER_FRAME_MAX_VIDEO_BYTES * 2
 const IDLE_STOP_GRACE_MS = 3_000
 const MAX_FFMPEG_STDERR_CHARS = 2048
 
@@ -155,7 +155,7 @@ export class H264AnnexBParser {
       this.flushAccessUnit()
     }
     if (this.currentSlices.length === 0) this.currentIsKey = isKey
-    if (this.currentSliceBytes + START_CODE_4.length + nalu.length > BROWSER_FRAME_MAX_JPEG_BYTES) {
+    if (this.currentSliceBytes + START_CODE_4.length + nalu.length > BROWSER_FRAME_MAX_VIDEO_BYTES) {
       this.currentSlices = []
       this.currentSliceBytes = 0
       return
@@ -179,7 +179,7 @@ export class H264AnnexBParser {
       parts = slices
     }
     const data = concatNalus(parts)
-    if (data.length === 0 || data.length > BROWSER_FRAME_MAX_JPEG_BYTES) return
+    if (data.length === 0 || data.length > BROWSER_FRAME_MAX_VIDEO_BYTES) return
     this.onAccessUnit({ keyFrame, data })
   }
 }
@@ -235,7 +235,7 @@ export function buildLinuxXvfbFfmpegArgs(
 /**
  * Linux 私有 Xvfb 的按需 ffmpeg H.264 采集器：
  * - 仅在有 H.264 订阅者时拉起子进程，无订阅持续 3 秒后自动终止，保持零空闲 CPU；
- * - 独立进程组启动，不继承 Gateway 敏感环境变量，异常退出时只停视频轨而不影响浏览器。
+ * - 独立进程组启动，不继承 Gateway 敏感环境变量，异常退出时通知页面会话关闭画面连接，保留浏览器进程。
  */
 export class LinuxXvfbVideoCapture implements BrowserVideoCapture {
   private readonly source: BrowserVideoSource
@@ -308,7 +308,7 @@ export class LinuxXvfbVideoCapture implements BrowserVideoCapture {
         },
       })
     } catch (error) {
-      this.logger?.log('warn', 'ManagedBrowser', '启动 ffmpeg H.264 采集失败，已降级为 JPEG', { error })
+      this.logger?.log('error', 'ManagedBrowser', '启动 ffmpeg H.264 采集失败', { error })
       this.onFailure?.()
       return
     }
@@ -334,7 +334,7 @@ export class LinuxXvfbVideoCapture implements BrowserVideoCapture {
       this.parser.reset()
       if (!this.closed && this.active) {
         const stderr = stderrTail.trim()
-        this.logger?.log('warn', 'ManagedBrowser', 'ffmpeg H.264 采集进程异常退出，已降级为 JPEG', {
+        this.logger?.log('error', 'ManagedBrowser', 'ffmpeg H.264 采集进程异常退出', {
           exitCode: typeof codeOrError === 'number' ? codeOrError : null,
           signal: signal ?? null,
           ...(codeOrError instanceof Error ? { error: codeOrError.message } : {}),

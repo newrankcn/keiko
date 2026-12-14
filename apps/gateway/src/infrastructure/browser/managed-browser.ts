@@ -1,5 +1,5 @@
 import type {
-  BrowserDownloadSource, BrowserInstallStateView, BrowserInstallStatus,
+  BrowserDownloadSource, BrowserEnvironmentIssue, BrowserInstallStateView, BrowserInstallStatus,
   BrowserProduct, BrowserSelectionView, BrowserSettings,
   BrowserStateView, InstallManagedBrowserInput, UpdateBrowserSelectionInput,
 } from '@keiko/protocol/gateway'
@@ -11,7 +11,9 @@ import {
 } from './catalog.js'
 import type { ManagedBrowserArtifact } from './catalog.js'
 import { discoverManagedBrowser, resolveBrowserSelection } from './environment.js'
-import type { BrowserDiscovery } from './environment.js'
+import type { BrowserDiscovery, SelkiesTarget } from './environment.js'
+import { SelkiesMedia } from './selkies.js'
+import type { BrowserMedia } from './selkies-signaling.js'
 import {
   installManagedBrowserArchive, readInstalledManagedBrowser, uninstallManagedBrowserFiles,
 } from './installer.js'
@@ -19,24 +21,27 @@ import type {
   BrowserInstallProgressEvent, InstalledManagedBrowserInfo,
   InstalledManagedBrowserRecord, InstallManagedBrowserOptions,
 } from './installer.js'
-import { BrowserPageSession } from './page-session.js'
+import { BrowserPageSession, type BrowserPageSessionOptions } from './page-session.js'
 import { readBrowserPreferences, resolveBrowserPreferencesFile, writeBrowserPreferences } from './preferences.js'
 import type { BrowserPreferences } from './preferences.js'
 import { launchManagedBrowser } from './process.js'
-import type { BrowserDiagnosticLogger, LaunchManagedBrowserOptions, OwnedBrowserProcess } from './process.js'
+import type { BrowserDiagnosticLogger, LaunchManagedBrowserOptions, OwnedBrowserProcess, PrivateBrowserDisplay } from './process.js'
 
 const MAX_STATUS_SUBSCRIBERS = 32
 const BROWSER_ID = /^[a-z0-9_-]{1,64}$/
 const INSTALL_PROGRESS_PUBLISH_MS = 400
 const INSTALL_PROGRESS_MIN_DELTA = 2
 
+/** 宿主负责浏览器探测、进程及采集装配，测试可注入不依赖真实显示器的采集器。 */
 export interface ManagedBrowserHost {
-  readonly discover: (executablePath?: string, installPath?: string) => Promise<BrowserDiscovery>
+  readonly createVideoCapture?: BrowserPageSessionOptions['createVideoCapture']
+  readonly discover: typeof discoverManagedBrowser
+  readonly createMedia?: (target: SelkiesTarget, display: PrivateBrowserDisplay, failed: (issue: BrowserEnvironmentIssue) => void) => BrowserMedia
   readonly launch: (
     paths: StoragePaths,
     executable: string,
-    product?: BrowserProduct,
-    options?: LaunchManagedBrowserOptions,
+    product: BrowserProduct,
+    options: LaunchManagedBrowserOptions,
   ) => OwnedBrowserProcess | Promise<OwnedBrowserProcess>
   readonly resolveCatalogTarget?: () => ManagedBrowserArtifact | null
   readonly readInstalled?: (installPath: string) => InstalledManagedBrowserInfo | null
@@ -56,6 +61,7 @@ const defaultHost: ManagedBrowserHost = {
 interface BrowserSessionOwner {
   readonly process: OwnedBrowserProcess
   readonly session: BrowserPageSession
+  media?: BrowserMedia
   failed: boolean
 }
 
@@ -67,6 +73,7 @@ interface StatusSubscriber {
 
 /** 一个 Gateway 实例只拥有一个受管浏览器会话代际；支持多浏览器选择并以独立持久 Profile 运行。 */
 export class ManagedBrowser {
+  private readonly videoBackend: BrowserStateView['videoBackend']
   private status: BrowserStateView['status']
   private environment: BrowserStateView['environment'] = null
   private selection: BrowserSelectionView
@@ -98,7 +105,9 @@ export class ManagedBrowser {
     private readonly settings: BrowserSettings = {},
     private readonly host: ManagedBrowserHost = defaultHost,
     private readonly logger?: BrowserDiagnosticLogger,
+    private readonly listeningPort: () => number = () => 0,
   ) {
+    this.videoBackend = settings.videoBackend ?? 'selkies'
     this.status = settings.enabled === false ? 'unavailable' : 'stopped'
     this.idleMs = (settings.idleShutdownMinutes ?? 30) * 60_000
     this.preferencesFile = resolveBrowserPreferencesFile(paths.configPath)
@@ -113,9 +122,13 @@ export class ManagedBrowser {
   /** 诊断快照不暴露宿主路径；进程未开放准入时不返回上一代页面数据。 */
   get state(): BrowserStateView {
     const session = this.status === 'running' ? this.current?.session : undefined
+    const environment = this.environment
     return {
       status: this.status,
-      environment: this.environment,
+      videoBackend: this.videoBackend,
+      environment: environment && session && !session.videoAvailable
+        ? { ...environment, videoCodecs: [], issues: [...environment.issues, 'video-capture-failed'] }
+        : environment,
       selection: this.selection,
       owner: session?.access.owner ?? { kind: 'idle', epoch: this.epochs.leaseEpoch },
       page: session?.page ?? {
@@ -427,10 +440,13 @@ export class ManagedBrowser {
   }
 
   private probe(): Promise<BrowserDiscovery> {
-    const query = this.settings.executablePath !== undefined
-      ? this.host.discover(this.settings.executablePath)
-      : this.host.discover(undefined, this.paths.browserInstallPath)
-    return this.discovery ??= query.then((found) => {
+    if (this.discovery) return this.discovery
+    const { executablePath, selkies } = this.settings
+    const query = this.host.discover(executablePath, executablePath ? undefined : this.paths.browserInstallPath,
+      this.videoBackend === 'ffmpeg'
+        ? { videoBackend: 'ffmpeg' }
+        : { videoBackend: 'selkies', settings: selkies, gatewayPort: this.listeningPort() })
+    return this.discovery = query.then((found) => {
       this.applyDiscovery(found)
       return found
     }).finally(() => { this.discovery = undefined })
@@ -442,32 +458,30 @@ export class ManagedBrowser {
       const resolved = this.applyDiscovery(found)
       const target = resolved.target
       if (!target || this.draining || this.stopping) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-      const launchOptions: LaunchManagedBrowserOptions | undefined = found.ffmpegExecutable || this.logger
-        ? {
-            ...(found.ffmpegExecutable ? { ffmpegExecutable: found.ffmpegExecutable } : {}),
-            ...(this.logger ? { logger: this.logger } : {}),
-          }
-        : undefined
-      const process = launchOptions
-        ? await this.host.launch(this.paths, target.executable, target.product, launchOptions)
-        : await this.host.launch(this.paths, target.executable, target.product)
+      const useSelkies = this.videoBackend === 'selkies'
+      let launchOptions: LaunchManagedBrowserOptions
+      if (useSelkies) {
+        if (!found.selkies) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+        launchOptions = { videoBackend: 'selkies', logger: this.logger }
+      } else {
+        if (!found.ffmpegExecutable) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+        launchOptions = { videoBackend: 'ffmpeg', ffmpegExecutable: found.ffmpegExecutable, logger: this.logger }
+      }
+      const process = await this.host.launch(this.paths, target.executable, target.product, launchOptions)
       const failed = () => {
         if (this.current !== owner) return
         owner.failed = true
         if (this.status === 'running') void this.stopInstance(true).catch(() => undefined)
       }
-      const sessionOptions = process.videoSource || this.logger
-        ? {
-            ...(process.videoSource ? { videoSource: process.videoSource } : {}),
-            ...(this.logger ? { logger: this.logger } : {}),
-          }
-        : undefined
       const session = new BrowserPageSession(
         process.cdp,
         () => this.publish(),
-        failed,
+        {
+          videoSource: useSelkies ? undefined : process.videoSource,
+          mediaDisplay: useSelkies ? process.mediaDisplay : undefined,
+          createVideoCapture: this.host.createVideoCapture, logger: this.logger,
+        },
         this.epochs,
-        sessionOptions,
       )
       const owner: BrowserSessionOwner = { process, session, failed: false }
       this.current = owner
@@ -475,6 +489,25 @@ export class ManagedBrowser {
       if (this.draining || this.stopping || owner.failed) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
       await process.verify()
       if (this.draining || this.stopping || owner.failed) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
+      if (useSelkies && found.selkies) {
+        if (!process.mediaDisplay) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+        const mediaFailed = (issue: BrowserEnvironmentIssue) => {
+          if (this.current !== owner || owner.failed || this.stopping) return
+          if (this.environment) {
+            this.environment = { ...this.environment, videoCodecs: [], issues: [...this.environment.issues, issue] }
+          }
+          failed()
+        }
+        const media = owner.media = this.host.createMedia
+          ? this.host.createMedia(found.selkies, process.mediaDisplay, mediaFailed)
+          : new SelkiesMedia(found.selkies, process.mediaDisplay, mediaFailed)
+        try { await media.start() } catch (error) {
+          mediaFailed('selkies-start-failed')
+          throw error
+        }
+        if (this.draining || this.stopping || owner.failed) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
+        session.bindMedia(media)
+      }
       await session.start()
       if (this.draining || this.stopping || owner.failed) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
       this.status = 'running'
@@ -528,6 +561,7 @@ export class ManagedBrowser {
     // CDP 断开后在途输入可能失败，仍须尝试回收/关闭连接，不把管道关闭当成进程退出证明。
     await owner.session.close().catch(() => undefined)
     this.epochs = { pageEpoch: owner.session.page.epoch, leaseEpoch: owner.session.access.owner.epoch }
+    await owner.media?.close()
     await owner.process.close()
     this.current = undefined
   }

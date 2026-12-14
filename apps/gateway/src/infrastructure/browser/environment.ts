@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createSocket } from 'node:dgram'
 import { constants } from 'node:fs'
 import { access, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir, release } from 'node:os'
@@ -6,7 +7,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import type {
   BrowserCandidateView, BrowserEnvironmentDiagnostics,
-  BrowserEnvironmentIssue, BrowserProduct, BrowserSelectionView,
+  BrowserEnvironmentIssue, BrowserProduct, BrowserSelectionView, BrowserSelkiesSettings,
 } from '@keiko/protocol/gateway'
 import { MANAGED_BROWSER_CANDIDATE_ID } from './catalog.js'
 import { readInstalledManagedBrowser } from './installer.js'
@@ -17,7 +18,6 @@ const LINUX_XVFB_CANDIDATES = ['/usr/bin/Xvfb', '/usr/local/bin/Xvfb'] as const
 const LINUX_FFMPEG_CANDIDATES = ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'] as const
 const LINUX_LDD_CANDIDATES = ['/usr/bin/ldd', '/bin/ldd'] as const
 const LINUX_CONTAINER_MARKERS = ['/.dockerenv', '/run/.containerenv'] as const
-const LOCAL_X11_DISPLAY = /^:(\d{1,5})(?:\.\d{1,3})?$/
 const LINUX_BROWSER_VERSION = /^(Google Chrome(?: for Testing)?|Microsoft Edge|Chromium)\s+(\d+\.\d+\.\d+\.\d+)(?:\s|$)/i
 const LDD_MISSING_LINE = /^\s*([A-Za-z0-9._+-]{1,64})\s*=>\s*not found(?:\s|$)/
 const MAX_REPORTED_MISSING_LIBRARIES = 32
@@ -95,6 +95,23 @@ export interface DiscoveredBrowserCandidate {
   readonly missingLibraries?: readonly string[]
 }
 
+/** 仅在监听完成后传入实际端口，避免使用配置中的占位端口。 */
+export interface SelkiesProbe {
+  readonly settings?: BrowserSelkiesSettings
+  readonly gatewayPort: number
+}
+
+/** 按已解析的后端探测，缺少 Selkies 配置不能触发 FFmpeg 探测。 */
+type BrowserVideoProbe = ({ readonly videoBackend: 'selkies' } & SelkiesProbe) | { readonly videoBackend: 'ffmpeg' }
+
+/** 已校验的本机可执行文件与本次运行派生的内外网端口。 */
+export interface SelkiesTarget {
+  readonly executable: string
+  readonly udpPort: number
+  readonly publicIp: string
+  readonly publicPort: number
+}
+
 /** 内部探测结果：同时包含对外脱敏诊断与内部候选可执行路径。 */
 export interface BrowserDiscovery {
   readonly environment: BrowserEnvironmentDiagnostics
@@ -103,6 +120,7 @@ export interface BrowserDiscovery {
   readonly interactive: boolean
   /** Linux 私有 Xvfb 可用的本地 ffmpeg 绝对路径（支持 x11grab + libx264）；绝不经 HTTP 暴露。 */
   readonly ffmpegExecutable?: string
+  readonly selkies?: SelkiesTarget
 }
 
 /** 根据当前探测结果与用户偏好解析出的生效选择与受管启动目标。 */
@@ -177,15 +195,6 @@ export function parseLddMissingLibraries(output: string): string[] {
   return [...missing].sort().slice(0, MAX_REPORTED_MISSING_LIBRARIES)
 }
 
-/** 仅接受本机 Unix 域 X11 显示号（如 `:0`、`:99`、`:0.0`），拒绝远程 X11 显示地址。 */
-export function parseLocalX11DisplayNumber(display: string | undefined): number | null {
-  if (!display) return null
-  const match = LOCAL_X11_DISPLAY.exec(display.trim())
-  if (!match) return null
-  const value = Number(match[1])
-  return Number.isInteger(value) && value >= 0 && value <= 65535 ? value : null
-}
-
 /** 从 macOS LaunchServices 读取系统默认 HTTP(S) 浏览器 Bundle ID（小写）。 */
 async function detectMacSystemDefaultBundleId(): Promise<string | undefined> {
   const plistPath = path.join(homedir(), 'Library', 'Preferences', 'com.apple.LaunchServices', 'com.apple.launchservices.secure.plist')
@@ -251,7 +260,8 @@ export function resolveBrowserSelection(
     issues.push('missing-shared-libraries')
   }
 
-  const target = discovery.interactive && !missingLibraries
+  const videoReady = discovery.environment.videoCodecs.includes('h264')
+  const target = videoReady && discovery.interactive && !missingLibraries
     ? { executable: chosen.executable, product: chosen.view.product, candidate: chosen }
     : undefined
 
@@ -330,29 +340,18 @@ async function hasMacDesktop(): Promise<boolean> {
   }
 }
 
-/** 探测 Linux 可用的 X11 显示来源：优先复用已存活的本机 X11 套接字，否则查找私有 Xvfb 可执行文件。 */
-export async function detectLinuxDisplay(): Promise<
-  | { readonly kind: 'existing'; readonly display: string }
-  | { readonly kind: 'xvfb'; readonly executable: string }
-  | { readonly kind: 'missing' }
-> {
-  const existingNum = parseLocalX11DisplayNumber(process.env.DISPLAY)
-  if (existingNum !== null) {
-    try {
-      const socket = await stat(`/tmp/.X11-unix/X${existingNum}`)
-      if (socket.isSocket()) return { kind: 'existing', display: process.env.DISPLAY!.trim() }
-    } catch { /* DISPLAY 环境变量可能残留自无效会话，回退私有 Xvfb 探测。 */ }
-  }
+/** 只允许采集 Gateway 独占的虚拟显示，避免将宿主桌面上的其他窗口传给观看者。 */
+export async function detectLinuxXvfb(): Promise<string | undefined> {
   for (const candidate of LINUX_XVFB_CANDIDATES) {
     try {
       const resolved = await realpath(candidate)
       const info = await stat(resolved)
       if (!info.isFile() || (info.mode & 0o002) !== 0) continue
       await access(resolved, constants.X_OK)
-      return { kind: 'xvfb', executable: resolved }
+      return resolved
     } catch { /* 继续查找下一个标准路径。 */ }
   }
-  return { kind: 'missing' }
+  return undefined
 }
 
 /** 探测 Linux 可用于 Xvfb 零延迟 H.264 编码的本地 ffmpeg（需同时具备 x11grab 与 libx264）。 */
@@ -517,22 +516,75 @@ async function inspectLinuxExecutable(
   return { executable, matched, version: parsed.version }
 }
 
+/** 内网 UDP 只从 Gateway 最终端口派生，越界时不给系统分配随机端口。 */
+export function selkiesUdpPort(port: number): number | null {
+  return Number.isInteger(port) && port > 0 && port <= 64535 ? port + 1000 : null
+}
+
+/** 临时独占绑定，检查结束即释放。进程启动时仍会再次确认实际绑定结果。 */
+export function checkSelkiesPort(port: number): Promise<BrowserEnvironmentIssue | undefined> {
+  return new Promise(resolve => {
+    const socket = createSocket('udp4')
+    socket.once('error', (error: NodeJS.ErrnoException) => {
+      socket.close()
+      resolve(error.code === 'EADDRINUSE' ? 'selkies-udp-port-in-use' : 'selkies-udp-bind-failed')
+    })
+    socket.bind(port, '0.0.0.0', () => socket.close(() => resolve(undefined)))
+  })
+}
+
+/** 只接受 2.3.0 的信令和权限模型，显式路径失败不改选其他版本。 */
+export async function detectSelkies({ settings, gatewayPort }: SelkiesProbe) {
+  const udpPort = selkiesUdpPort(gatewayPort)
+  const publicPort = settings?.publicPort ?? 443
+  const issues: BrowserEnvironmentIssue[] = []
+  if (!settings) issues.push('selkies-public-ip-missing')
+  const issue = udpPort === null ? 'selkies-udp-port-invalid' : await checkSelkiesPort(udpPort)
+  if (issue) issues.push(issue)
+  let version: string | null = null
+  let target: SelkiesTarget | undefined
+  const paths = settings?.executablePath ? [settings.executablePath] : ['/usr/local/bin/selkies', '/usr/bin/selkies', '/opt/selkies/bin/selkies']
+  for (const candidate of paths) {
+    try {
+      const executable = await realpath(candidate)
+      const info = await stat(executable)
+      if (!info.isFile() || (info.mode & 0o002) !== 0) continue
+      await access(executable, constants.X_OK)
+      const output = await systemOutput(executable, ['--version'], 16 * 1024, {
+        LANG: 'C', PATH: '/usr/local/bin:/usr/bin:/bin',
+      })
+      const detectedVersion = /^selkies (\d+\.\d+\.\d+)(?:\s|$)/i.exec(output ?? '')?.[1] ?? null
+      version ??= detectedVersion
+      if (detectedVersion !== '2.3.0') continue
+      version = detectedVersion
+      if (settings && udpPort && !issue) target = { executable, udpPort, publicIp: settings.publicIp, publicPort }
+      break
+    } catch { /* 继续探测标准安装位置。 */ }
+  }
+  if (!version) issues.push('selkies-not-found')
+  else if (version !== '2.3.0') issues.push('selkies-version-unsupported')
+  return { target, issues, diagnostics: { version, udpPort, publicPort } }
+}
+
 async function discoverLinuxBrowser(
   host: Pick<BrowserEnvironmentDiagnostics, 'platform' | 'arch' | 'osVersion'>,
-  executablePath?: string,
-  installPath?: string,
+  executablePath: string | undefined,
+  installPath: string | undefined,
+  probe: BrowserVideoProbe,
 ): Promise<BrowserDiscovery> {
-  const [osReleaseRaw, display, defaultDesktopId, ffmpegExecutable] = await Promise.all([
+  const [osReleaseRaw, xvfb, defaultDesktopId, ffmpegExecutable, media] = await Promise.all([
     readFile('/etc/os-release', 'utf8').catch(() => ''),
-    detectLinuxDisplay(),
+    detectLinuxXvfb(),
     detectLinuxSystemDefaultDesktopId(),
-    detectLinuxVideoEncoder(),
+    probe.videoBackend === 'ffmpeg' ? detectLinuxVideoEncoder() : undefined,
+    probe.videoBackend === 'selkies' ? detectSelkies(probe) : undefined,
   ])
   const distribution = parseLinuxOsRelease(osReleaseRaw)
   const baseIssues: BrowserEnvironmentIssue[] = []
-  const displayReady = display.kind !== 'missing'
-  if (!displayReady) baseIssues.push('virtual-display-missing')
-  const videoEnabled = display.kind === 'xvfb' && ffmpegExecutable !== undefined
+  if (!xvfb) baseIssues.push('virtual-display-missing')
+  if (media) baseIssues.push(...media.issues)
+  else if (!ffmpegExecutable) baseIssues.push('video-encoder-missing')
+  const videoEnabled = Boolean(xvfb && (media?.target || ffmpegExecutable))
 
   const discovered: DiscoveredBrowserCandidate[] = []
   let incompatible = false
@@ -603,7 +655,7 @@ async function discoverLinuxBrowser(
   const uid = process.getuid?.()
   const sandboxReady = Boolean(uid && uid !== 0)
   if (!sandboxReady) baseIssues.push('sandbox-unavailable')
-  const interactive = displayReady && sandboxReady
+  const interactive = Boolean(xvfb) && sandboxReady
   const finalized = sortBrowserCandidates(enriched)
 
   if (!finalized.length) {
@@ -619,28 +671,34 @@ async function discoverLinuxBrowser(
       ...(distribution ? { distribution } : {}),
       browser: primary ? { product: primary.view.product, version: primary.view.version } : null,
       browsers: finalized.map(item => item.view),
-      videoCodecs: videoEnabled ? ['h264', 'jpeg'] : ['jpeg'],
+      ...(media ? { selkies: media.diagnostics } : {}),
+      videoCodecs: videoEnabled ? ['h264'] : [],
       ...(primaryMissing ? { missingLibraries: primaryMissing } : {}),
       issues: envIssues,
     },
     candidates: finalized,
     baseIssues,
     interactive,
-    ...(videoEnabled ? { ffmpegExecutable } : {}),
+    ...(videoEnabled && ffmpegExecutable ? { ffmpegExecutable } : {}),
+    ...(videoEnabled && media?.target ? { selkies: media.target } : {}),
   }
 }
 
-/** 探测已支持的 macOS arm64 与 Linux x64 宿主机浏览器、内置托管浏览器、系统默认项与有头显示环境。 */
-export async function discoverManagedBrowser(executablePath?: string, installPath?: string): Promise<BrowserDiscovery> {
+/** 探测宿主浏览器、内置版本及默认项，单独报告私有显示与 H.264 采集能力。 */
+export async function discoverManagedBrowser(
+  executablePath: string | undefined,
+  installPath: string | undefined,
+  probe: BrowserVideoProbe,
+): Promise<BrowserDiscovery> {
   const platform = process.platform === 'darwin' || process.platform === 'linux' || process.platform === 'win32' ? process.platform : 'other'
   const host: Pick<BrowserEnvironmentDiagnostics, 'platform' | 'arch' | 'osVersion'> = { platform, arch: process.arch, osVersion: release() }
   if (platform === 'linux' && process.arch === 'x64') {
-    return discoverLinuxBrowser(host, executablePath, installPath)
+    return discoverLinuxBrowser(host, executablePath, installPath, probe)
   }
-  if (platform !== 'darwin' || process.arch !== 'arm64') {
+  if (probe.videoBackend === 'selkies' || platform !== 'darwin' || process.arch !== 'arm64') {
     const baseIssues: BrowserEnvironmentIssue[] = [platform === 'other' ? 'unsupported-platform' : 'platform-unverified']
     return {
-      environment: { ...host, browser: null, browsers: [], issues: baseIssues },
+      environment: { ...host, browser: null, browsers: [], videoCodecs: [], issues: baseIssues },
       candidates: [],
       baseIssues,
       interactive: false,
@@ -652,7 +710,7 @@ export async function discoverManagedBrowser(executablePath?: string, installPat
     systemOutput('/usr/bin/sw_vers', ['-productVersion']),
     detectMacSystemDefaultBundleId(),
   ])
-  const baseIssues: BrowserEnvironmentIssue[] = []
+  const baseIssues: BrowserEnvironmentIssue[] = ['video-capture-unavailable']
   if (!interactive) baseIssues.push('interactive-session-required')
 
   const discovered: DiscoveredBrowserCandidate[] = []
@@ -729,7 +787,7 @@ export async function discoverManagedBrowser(executablePath?: string, installPat
       osVersion: osVersion ?? host.osVersion,
       browser: primary ? { product: primary.view.product, version: primary.view.version } : null,
       browsers: sorted.map(item => item.view),
-      videoCodecs: ['jpeg'],
+      videoCodecs: [],
       issues: [...baseIssues],
     },
     candidates: sorted,

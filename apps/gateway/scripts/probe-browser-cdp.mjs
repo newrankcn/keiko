@@ -85,7 +85,7 @@ async function closeChrome(child, cdp, hasExited, onCleanup) {
 }
 
 /** 每次只运行本探针创建的浏览器，等待退出；无法确认退出时保留临时 Profile 以便诊断。 */
-async function withChrome(executable, root, verify, onCleanup) {
+async function withChrome(executable, root, verify, onCleanup, videoSource) {
   abort.signal.throwIfAborted()
   const child = spawn(executable, [
     `--user-data-dir=${path.join(root, 'profile')}`, '--remote-debugging-pipe',
@@ -93,8 +93,12 @@ async function withChrome(executable, root, verify, onCleanup) {
     '--disable-component-update', '--disable-sync', '--disable-breakpad', '--disable-background-mode',
     '--window-size=1280,800',
     ...(platform === 'linux' ? ['--window-position=0,0', '--ozone-platform=x11', '--disable-dev-shm-usage', '--password-store=basic'] : []),
+    ...(videoSource ? ['--kiosk'] : []),
     'about:blank',
-  ], { cwd: root, shell: false, windowsHide: false, detached: platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] })
+  ], {
+    cwd: root, shell: false, windowsHide: false, detached: platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+    ...(videoSource ? { env: { ...process.env, DISPLAY: videoSource.display, XAUTHORITY: videoSource.xauthPath } } : {}),
+  })
   onCleanup(false)
   let exited = false
   child.once('close', () => { exited = true })
@@ -175,69 +179,43 @@ async function openTab(cdp, url) {
   return { targetId, sessionId }
 }
 
-/** 用固定的本地按钮采样首帧和画面反馈；不把本机 CDP 时间算作端到端延迟。 */
-async function sampleFrames(cdp, sessionId, click) {
-  let latest
-  let error
-  const unsubscribe = cdp.subscribe(event => {
-    if (event.method !== 'Page.screencastFrame' || event.sessionId !== sessionId) return
-    const { data, metadata, sessionId: frameId } = event.params
-    if (typeof data !== 'string' || !Number.isInteger(frameId) || !metadata?.deviceWidth || !metadata?.deviceHeight) return
-    latest = { data, time: performance.now() }
-    void cdp.send('Page.screencastFrameAck', { sessionId: frameId }, sessionId).catch(failure => { error = failure })
-  })
-  const read = () => {
-    if (error) throw error
-    return latest
-  }
-  try {
-    const begin = performance.now()
-    await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 60, maxWidth: 1280, maxHeight: 800 }, sessionId)
-    const first = await waitFor(read, '未收到当前标签的 CDP 画面', abort.signal)
-    const jpeg = Buffer.from(first.data, 'base64')
-    assert.equal(jpeg.readUInt16BE(0), 0xffd8, '首帧不是 JPEG')
-    const sample = { firstFrameMs: Math.round(first.time - begin), firstFrameBytes: jpeg.length }
-    if (click) {
-      const start = performance.now()
-      await clickPage(cdp, sessionId, '#change')
-      assert.equal(await evaluate(cdp, sessionId, 'document.body.dataset.clicked'), 'yes')
-      const changed = await waitFor(() => read()?.data !== first.data && latest?.time >= start ? latest : undefined,
-        '点击后画面未更新', abort.signal)
-      sample.clickToFrameMs = Math.round(changed.time - start)
-    }
-    return sample
-  } finally {
-    await cdp.send('Page.stopScreencast', undefined, sessionId).catch(() => undefined)
-    unsubscribe()
-  }
-}
-
 /** 用已构建的页面服务验证真实 Chrome 上的票据、帧和接管。默认单机探针仍可直接执行源码。 */
-async function verifyGatewaySession(cdp, url) {
+async function verifyGatewaySession(cdp, url, videoSource) {
   const { BrowserPageSession } = await import('../dist/infrastructure/browser/page-session.js')
   const { parseBrowserControlInput } = await import('../dist/infrastructure/browser/control-input.js')
-  const { decodeBrowserFrame } = await import('@keiko/protocol/gateway')
-  const session = new BrowserPageSession(cdp, () => undefined, () => { frameError = true })
+  const { decodeBrowserStreamFrame } = await import('@keiko/protocol/gateway')
+  const session = new BrowserPageSession(cdp, () => undefined, { videoSource })
   const origin = new URL(url).origin
   const operator = { userId: 'operator', label: '探针操作者', authenticationId: 'probe', permits: () => true }
   const viewer = { userId: 'viewer', label: '探针观察者', authenticationId: 'probe-viewer', permits: mode => mode === 'view' }
-  let frameError = false
   let latest
+  let firstFrame
   try {
     await session.start()
     const first = session.page.activeTabId
     assert(first, '页面服务未接入首个标签')
-    const { ticket: viewTicket } = session.access.issue(viewer, { clientId: 'viewer', mode: 'view' }, origin)
+    const { ticket: viewTicket } = session.access.issue(viewer, { purpose: 'stream', clientId: 'viewer', mode: 'view' }, origin)
     const view = session.access.connect(viewTicket, origin, () => undefined)
-    session.frames.subscribe({ bufferedAmount: 0, send: packet => { latest = decodeBrowserFrame(packet) }, close: () => undefined })
+    const begin = performance.now()
+    session.frames.subscribe({
+      bufferedAmount: 0,
+      send: packet => {
+        latest = decodeBrowserStreamFrame(packet)
+        if (latest && !firstFrame) {
+          firstFrame = { firstFrameMs: Math.round(performance.now() - begin), firstFrameBytes: latest.data.length, keyFrame: latest.keyFrame }
+        }
+      },
+      close: () => undefined,
+    })
     const frame = () => {
-      if (frameError) throw new Error('页面服务未能确认 Chrome 的画面')
+      if (!session.videoAvailable) throw new Error('H.264 采集失败')
       return latest?.pageEpoch === session.page.epoch && latest
     }
     await waitFor(frame, '页面服务未收到首帧', abort.signal)
+    assert.equal(firstFrame.keyFrame, true, 'H.264 首帧必须是关键帧')
     const controller = async (clientId, force = false) => {
       const { leaseEpoch } = await session.access.takeover(operator, { clientId, force })
-      const { ticket } = session.access.issue(operator, { clientId, mode: 'control', leaseEpoch }, origin)
+      const { ticket } = session.access.issue(operator, { purpose: 'stream', clientId, mode: 'control', leaseEpoch }, origin)
       const control = session.access.connect(ticket, origin, () => undefined)
       return (action, pageEpoch = session.page.epoch) => session.control(control.id, parseBrowserControlInput(JSON.stringify({ action, pageEpoch })))
     }
@@ -312,6 +290,7 @@ async function verifyGatewaySession(cdp, url) {
     assert.notEqual(session.page.activeTabId, first)
     assert.equal(session.page.tabs[0].url, 'about:blank')
     await waitFor(frame, '关闭最后一个标签后新空白页未出帧', abort.signal)
+    return firstFrame
   } finally {
     await session.close()
   }
@@ -324,9 +303,12 @@ async function probe() {
   if (!['darwin', 'linux', 'win32'].includes(platform) || args.length > 1 || args[0]?.startsWith('--')) {
     throw new Error('用法：node probe-browser-cdp.mjs [--gateway-session] [Chrome 绝对路径]')
   }
+  if (gatewaySession && (platform !== 'linux' || arch !== 'x64')) throw new Error('共享页面 H.264 探针需要 Linux x64、Xvfb 和 FFmpeg')
   if (platform === 'linux' && process.getuid() === 0) throw new Error('请使用非 root 用户运行；探针不会关闭 Chrome 沙箱')
   const executable = await findChrome(args[0])
   const root = await mkdtemp(path.join(tmpdir(), 'keiko-browser-probe-'))
+  let display
+  let videoSource
   let safeToClean = true
   const trackChrome = (stopped) => { safeToClean = stopped }
   const server = createServer((_request, response) => {
@@ -334,30 +316,41 @@ async function probe() {
     response.end(fixture)
   })
   try {
+    if (gatewaySession) {
+      // 探针只读取自己创建的私有显示，绝不采集调用方的 DISPLAY。
+      const { detectLinuxXvfb, detectLinuxVideoEncoder } = await import('../dist/infrastructure/browser/environment.js')
+      const { startPrivateXvfb } = await import('../dist/infrastructure/browser/process.js')
+      const [xvfb, ffmpegExecutable] = await Promise.all([detectLinuxXvfb(), detectLinuxVideoEncoder()])
+      if (!xvfb || !ffmpegExecutable) throw new Error('找不到 Xvfb 或支持 x11grab 和 libx264 的 FFmpeg')
+      display = await startPrivateXvfb(xvfb, root, path.join(root, 'probe.auth'))
+      videoSource = { display: display.display, xauthPath: display.xauthPath, width: 1280, height: 800, ffmpegExecutable }
+    }
     const listening = once(server, 'listening')
     server.listen(0, '127.0.0.1')
     await listening
     const url = `http://127.0.0.1:${server.address().port}`
     const sample = await withChrome(executable, root, async cdp => {
       const first = await openTab(cdp, url)
-      const frame = await sampleFrames(cdp, first.sessionId, true)
+      await clickPage(cdp, first.sessionId, '#change')
+      assert.equal(await evaluate(cdp, first.sessionId, 'document.body.dataset.clicked'), 'yes')
       const input = await verifyPageInput(cdp, first.sessionId)
       await evaluate(cdp, first.sessionId, 'localStorage.setItem("keiko-probe", "persisted")')
       const second = await openTab(cdp, `${url}/second`)
       const { targetInfos } = await cdp.send('Target.getTargets')
       assert(targetInfos.some(target => target.type === 'page' && target.targetId === second.targetId))
-      const secondFrame = await sampleFrames(cdp, second.sessionId, false)
       await cdp.send('Target.activateTarget', { targetId: first.targetId })
-      return { ...frame, ...input, secondTabFirstFrameMs: secondFrame.firstFrameMs }
-    }, trackChrome)
+      return input
+    }, trackChrome, videoSource)
     await withChrome(executable, root, async cdp => {
       const { sessionId } = await openTab(cdp, url)
       assert.equal(await evaluate(cdp, sessionId, 'localStorage.getItem("keiko-probe")'), 'persisted')
-    }, trackChrome)
-    if (gatewaySession) await withChrome(executable, root, cdp => verifyGatewaySession(cdp, url), trackChrome)
+    }, trackChrome, videoSource)
+    const video = gatewaySession
+      ? await withChrome(executable, root, cdp => verifyGatewaySession(cdp, url, videoSource), trackChrome, videoSource)
+      : undefined
     abort.signal.throwIfAborted()
     return { platform, arch, os: version(), kernel: release(), ...sample, pageInput: true, persisted: true,
-      ...(gatewaySession ? { gatewaySession: true } : {}),
+      ...(video ? { gatewaySession: true, video } : {}),
       exitCheck: platform === 'win32' ? 'root-process-only' : 'root-and-process-group' }
   } finally {
     try {
@@ -368,6 +361,7 @@ async function probe() {
         await closing
       }
     } finally {
+      await display?.close()
       if (safeToClean) await rm(root, { recursive: true, force: true, maxRetries: 3 })
       else console.error(`未确认退出，保留本次探针临时目录：${root}`)
     }

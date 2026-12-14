@@ -34,7 +34,13 @@ afterEach(() => {
 
 describe('SettingsManager browser settings', () => {
   it('accepts omitted settings, automatic discovery and syntactically valid explicit overrides', () => {
-    for (const browser of [undefined, {}, { enabled: false, idleShutdownMinutes: 0 }, {
+    for (const browser of [undefined, {}, { enabled: false, idleShutdownMinutes: 0 }, { videoBackend: 'selkies' }, {
+      selkies: { publicIp: '203.0.113.10' },
+    }, {
+      videoBackend: 'selkies', selkies: { publicIp: '203.0.113.10' },
+    }, {
+      videoBackend: 'ffmpeg', selkies: { publicIp: '2001:db8::1', publicPort: 443, executablePath: '/opt/selkies' },
+    }, {
       enabled: true, product: 'edge', idleShutdownMinutes: 30, downloadSource: 'china',
     }, {
       enabled: true, product: 'chrome', idleShutdownMinutes: 30, downloadSource: 'global',
@@ -45,6 +51,11 @@ describe('SettingsManager browser settings', () => {
 
   it.each([null, [], false, { enabled: 'false' }, { executablePath: './chrome' },
     { executablePath: path.resolve('Chrome') + '\0' }, { product: 'safari' }, { mode: 'attach' }, { mode: 'managed' },
+    { videoBackend: 'test' }, { selkies: {} },
+    { selkies: { publicIp: 'example.org' } }, { selkies: { publicIp: '203.0.113.10', publicPort: 65536 } },
+    { selkies: { publicIp: '203.0.113.10', publicPort: 0 } }, { selkies: { publicIp: '203.0.113.10', publicPort: 1.5 } },
+    { selkies: { publicIp: '203.0.113.10', executablePath: 'selkies' } },
+    { selkies: { publicIp: '203.0.113.10', udpMuxPort: 30000 } },
     { idleShutdownMinutes: -1 }, { idleShutdownMinutes: 0.5 },
     { idleShutdownMinutes: Number.MAX_SAFE_INTEGER + 1 }, { headless: true },
     { downloadSource: 'eu' }, { downloadBaseUrl: 'http://mirror.example.com/chrome' },

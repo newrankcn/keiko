@@ -13,16 +13,70 @@ function instance() {
 }
 
 function viewTicket(access: BrowserAccess) {
-  return access.issue(observer, { mode: 'view', clientId: 'viewer-window' }, origin)
+  return access.issue(observer, { purpose: 'stream', mode: 'view', clientId: 'viewer-window' }, origin)
 }
 
 function controlTicket(access: BrowserAccess, leaseEpoch: number, clientId = 'operator-window') {
-  return access.issue(operator, { mode: 'control', clientId, leaseEpoch }, origin)
+  return access.issue(operator, { purpose: 'stream', mode: 'control', clientId, leaseEpoch }, origin)
 }
 
 afterEach(() => { vi.useRealTimers() })
 
 describe('BrowserAccess', () => {
+  it('信令绑定已存在的观看连接、来源和认证，不能重复使用、串用或重复计数', () => {
+    const access = instance()
+    const input = { mode: 'view', clientId: 'viewer-window', purpose: 'signaling' } as const
+    const mediaTicket = () => access.issue(observer, input, origin).ticket
+    const invalid = 'BROWSER_STREAM_TICKET_INVALID'
+    expect(mediaTicket).toThrow(invalid)
+    const view = access.connect(viewTicket(access).ticket, origin, vi.fn())
+    expect(() => access.issue(operator, input, origin)).toThrow(invalid)
+    expect(() => access.issue(observer, input, 'https://other.example')).toThrow(invalid)
+    expect(() => access.connect(mediaTicket(), origin, vi.fn())).toThrow(invalid)
+    expect(() => access.connectSignaling(viewTicket(access).ticket, origin, vi.fn())).toThrow(invalid)
+    const ticket = mediaTicket()
+    const close = vi.fn()
+    const release = access.connectSignaling(ticket, origin, close)
+    expect(access.viewerCount).toBe(1)
+    expect(() => access.connectSignaling(ticket, origin, close)).toThrow(invalid)
+    expect(() => access.connectSignaling(mediaTicket(), origin, close)).toThrow('BROWSER_BUSY')
+    release()
+    const second = vi.fn()
+    access.connectSignaling(mediaTicket(), origin, second)
+    release()
+    const stale = mediaTicket()
+    access.disconnect(view.id)
+    expect(second).toHaveBeenCalledOnce()
+    expect(close).not.toHaveBeenCalled()
+    access.connect(viewTicket(access).ticket, origin, vi.fn())
+    expect(() => access.connectSignaling(stale, origin, close)).toThrow(invalid)
+  })
+
+  it('抢占和退出登录时只回收对应的媒体，禁止无活跃页时复用旧票据', async () => {
+    const access = instance()
+    const { leaseEpoch } = await access.takeover(operator, { clientId: 'operator-window' })
+    access.connect(controlTicket(access, leaseEpoch).ticket, origin, vi.fn())
+    const controlMedia = vi.fn()
+    const request = { mode: 'view', purpose: 'signaling' } as const
+    const viewerMedia = vi.fn()
+    const ticket = access.issue(operator, { ...request, clientId: 'operator-window' }, origin)
+    access.connectSignaling(ticket.ticket, origin, controlMedia)
+    access.connect(viewTicket(access).ticket, origin, vi.fn())
+    const view = () => access.issue(observer, { ...request, clientId: 'viewer-window' }, origin).ticket
+    access.connectSignaling(view(), origin, viewerMedia)
+    await access.takeover(operator, { clientId: 'next-tab', force: true })
+    expect(controlMedia).toHaveBeenCalledOnce()
+    expect(viewerMedia).not.toHaveBeenCalled()
+    const pending = view()
+    access.suspendMedia()
+    expect(viewerMedia).toHaveBeenCalledOnce()
+    expect(() => access.connectSignaling(pending, origin, vi.fn())).toThrow('BROWSER_STREAM_TICKET_INVALID')
+    access.connectSignaling(view(), origin, viewerMedia)
+    access.disconnectAuthentication(observer.authenticationId)
+    expect(viewerMedia).toHaveBeenCalledTimes(2)
+    expect(access.viewerCount).toBe(0)
+  })
+
   it('consumes a ticket on first use only, including wrong Origin, and rejects other instances or generations', async () => {
     const access = instance()
     const first = viewTicket(access)
@@ -179,7 +233,7 @@ describe('BrowserAccess', () => {
     access.disconnect(first.id)
     vi.advanceTimersByTime(9_999)
     const close = vi.fn()
-    const ticket = access.issue(actor, { clientId: 'operator-window', mode: 'control', leaseEpoch }, origin)
+    const ticket = access.issue(actor, { purpose: 'stream', clientId: 'operator-window', mode: 'control', leaseEpoch }, origin)
     const second = access.connect(ticket.ticket, origin, close)
     vi.advanceTimersByTime(10_000)
     expect(access.owner.kind).toBe('user')
@@ -197,8 +251,9 @@ describe('BrowserAccess', () => {
   it('coalesces consecutive queued inputs and evicts droppable moves to protect discrete events when full', async () => {
     const access = instance()
     const { leaseEpoch } = await access.takeover(operator, { clientId: 'operator-window' })
-    const control = access.connect(controlTicket(access, leaseEpoch).ticket, origin, vi.fn())
-    expect(control.codec).toBe('jpeg')
+    const ticket = controlTicket(access, leaseEpoch)
+    expect(ticket.codec).toBe('h264')
+    const control = access.connect(ticket.ticket, origin, vi.fn())
 
     const blocker = Promise.withResolvers<void>()
     const first = access.dispatch(control.id, () => blocker.promise)

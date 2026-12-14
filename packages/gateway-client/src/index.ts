@@ -155,9 +155,12 @@ import type { SessionInputSnapshot, SubmitSessionInput } from '@keiko/protocol/d
 import type { EditSessionInputRequest, SessionInputResponse, SteerSessionInputRequest } from '@keiko/protocol/gateway'
 import type { ExtensionClientCallRequest, ExtensionClientCallResponse, ExtensionClientCatalog, ExtensionInstallPreview, ExtensionInstallRequest, ExtensionListResponse, ExtensionRemoveRequest, ExtensionSettingsPatch, ExtensionSettingsPatchResponse, ExtensionHostOperation, ExtensionHostRestartRequest, ExtensionHostOperationResponse, ExtensionHostStatus } from '@keiko/protocol/extension/host'
 import { GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, SKILL_UPLOAD_LIMITS, getGatewayHttpErrorName, isGatewayResponse } from '@keiko/protocol/gateway'
-import type { BrowserReleaseInput, BrowserStateView, BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult, InstallManagedBrowserInput, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
-import { connectBrowserFrames, type BrowserFrameConnection, type BrowserFrameOptions } from './browser-stream.js'
-export type { BrowserFrame, BrowserFrameConnection, BrowserFrameOptions } from './browser-stream.js'
+import type { BrowserReleaseInput, BrowserStateView, BrowserStreamInput, BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult, InstallManagedBrowserInput, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
+import {
+  connectBrowserFrames, connectBrowserSignaling, type BrowserFrameConnection, type BrowserFrameOptions,
+  type BrowserSignalingConnection, type BrowserSignalingOptions,
+} from './browser-stream.js'
+export type { BrowserFrame, BrowserFrameConnection, BrowserFrameOptions, BrowserSignalingConnection, BrowserSignalingOptions } from './browser-stream.js'
 
 /** Gateway HTTP 端点和客户端身份。 */
 export interface GatewayEndpoint {
@@ -180,6 +183,16 @@ export interface GatewayEndpoint {
 export interface CredentialProvider {
   /** 读取当前 Gateway Token；缺失时返回 undefined。 */
   getGatewayToken(): string | undefined | Promise<string | undefined>
+}
+
+/** HTTP 和 SSE 共同校验浏览器快照。缺失后端时拒绝连接，防止错误启用 WebSocket 视频。 */
+function requireBrowserState(state: BrowserStateView): BrowserStateView {
+  if (!state || (state.videoBackend !== 'selkies' && state.videoBackend !== 'ffmpeg') ||
+      !state.install || (state.environment !== null && !Array.isArray(state.environment?.videoCodecs)) ||
+      (state.videoBackend === 'selkies' && state.status === 'running' && !state.environment?.selkies?.publicPort)) {
+    throw new GatewayConnectionError('托管浏览器协议不匹配，请同步更新 Gateway 和工作台。', 'GATEWAY_PROTOCOL_MISMATCH')
+  }
+  return state
 }
 
 /** Gateway 连接或稳定 HTTP 错误。 */
@@ -306,44 +319,48 @@ export class KeikoGatewayClient {
     })
   }
 
+  private async browserStateRequest(path: string, init: RequestInit): Promise<BrowserStateView> {
+    return requireBrowserState(await this.request<BrowserStateView>(path, init))
+  }
+
   /** 读取共享页面和进程状态。首次探测由调用方按需触发。 */
   getManagedBrowser(signal?: AbortSignal): Promise<BrowserStateView> {
-    return this.request('/v1/browser/status', { signal, cache: 'no-store' })
+    return this.browserStateRequest('/v1/browser/status', { signal, cache: 'no-store' })
   }
 
   /** 重读 Gateway 宿主的浏览器环境，返回可启动性诊断。 */
   detectManagedBrowser(signal?: AbortSignal): Promise<BrowserStateView> {
-    return this.request('/v1/browser/detect', { method: 'POST', signal })
+    return this.browserStateRequest('/v1/browser/detect', { method: 'POST', signal })
   }
 
   /** 在线保存默认浏览器选择，仅在未运行态生效。 */
   updateManagedBrowserSelection(input: UpdateBrowserSelectionInput, signal?: AbortSignal): Promise<BrowserStateView> {
-    return this.request('/v1/browser/selection', { method: 'PUT', body: JSON.stringify(input), signal })
+    return this.browserStateRequest('/v1/browser/selection', { method: 'PUT', body: JSON.stringify(input), signal })
   }
 
   /** 按指定或默认下载源在线安装内置托管浏览器，安装进度通过状态 SSE 持续推送。 */
   installManagedBrowser(input: InstallManagedBrowserInput = {}, signal?: AbortSignal): Promise<BrowserStateView> {
-    return this.request('/v1/browser/install', { method: 'POST', body: JSON.stringify(input), signal })
+    return this.browserStateRequest('/v1/browser/install', { method: 'POST', body: JSON.stringify(input), signal })
   }
 
   /** 取消正在进行的内置托管浏览器安装任务。 */
   cancelManagedBrowserInstall(signal?: AbortSignal): Promise<BrowserStateView> {
-    return this.request('/v1/browser/install/cancel', { method: 'POST', signal })
+    return this.browserStateRequest('/v1/browser/install/cancel', { method: 'POST', signal })
   }
 
   /** 卸载已安装的内置托管浏览器，保留持久化 Profile 登录态。 */
   uninstallManagedBrowser(signal?: AbortSignal): Promise<BrowserStateView> {
-    return this.request('/v1/browser/install', { method: 'DELETE', signal })
+    return this.browserStateRequest('/v1/browser/install', { method: 'DELETE', signal })
   }
 
   /** 启动本实例的共享浏览器，调用者须持有观看与操作权限。 */
   openManagedBrowser(signal?: AbortSignal): Promise<BrowserStateView> {
-    return this.request('/v1/browser/open', { method: 'POST', signal })
+    return this.browserStateRequest('/v1/browser/open', { method: 'POST', signal })
   }
 
   /** 关闭本实例的共享浏览器及画面连接。 */
   stopManagedBrowser(signal?: AbortSignal): Promise<BrowserStateView> {
-    return this.request('/v1/browser/stop', { method: 'POST', signal })
+    return this.browserStateRequest('/v1/browser/stop', { method: 'POST', signal })
   }
 
   /** 为当前 Web 页面申请写租约，显式 force 才允许替换已有持有者。 */
@@ -353,21 +370,39 @@ export class KeikoGatewayClient {
 
   /** 仅释放当前页面绑定的指定租约代际。 */
   releaseManagedBrowser(input: BrowserReleaseInput, signal?: AbortSignal): Promise<BrowserStateView> {
-    return this.request('/v1/browser/release', { method: 'POST', body: JSON.stringify(input), signal })
+    return this.browserStateRequest('/v1/browser/release', { method: 'POST', body: JSON.stringify(input), signal })
   }
 
   /** 用当前 Bearer 获取新票据并打开画面连接，已消费的票据不会重试或写入 URL。 */
-  async connectManagedBrowser(input: BrowserStreamTicketInput, options: BrowserFrameOptions, signal?: AbortSignal): Promise<BrowserFrameConnection> {
+  async connectManagedBrowser(input: BrowserStreamInput, options: BrowserFrameOptions, signal?: AbortSignal): Promise<BrowserFrameConnection> {
     const page = (globalThis as { location?: { href: string } }).location
     const endpoint = new URL(this.endpoint.baseUrl + '/v1/browser/stream', page?.href)
+    const request: BrowserStreamTicketInput = { ...input, purpose: 'stream', codec: input.codec ?? 'h264' }
+    const ticket = await this.request<BrowserStreamTicket>('/v1/browser/tickets', {
+      method: 'POST', body: JSON.stringify(request), signal, cache: 'no-store', redirect: 'error',
+    })
+    signal?.throwIfAborted()
+    if (ticket.purpose !== 'stream' || ticket.mode !== input.mode || ticket.codec !== 'h264') {
+      throw new GatewayConnectionError('浏览器画面模式不匹配或 Gateway 未提供 H.264', 'GATEWAY_PROTOCOL_MISMATCH')
+    }
+    return connectBrowserFrames(endpoint, ticket, options, signal)
+  }
+
+  /** 仅在页面已建立观看或接管连接后申请 WebRTC 信令，重连必须重新取票。 */
+  async connectManagedBrowserSignaling(
+    clientId: string, options: BrowserSignalingOptions, signal?: AbortSignal,
+  ): Promise<BrowserSignalingConnection> {
+    const page = (globalThis as { location?: { href: string } }).location
+    const endpoint = new URL(this.endpoint.baseUrl + '/v1/browser/webrtc/signaling', page?.href)
+    const input: BrowserStreamTicketInput = { purpose: 'signaling', mode: 'view', clientId }
     const ticket = await this.request<BrowserStreamTicket>('/v1/browser/tickets', {
       method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
     })
     signal?.throwIfAborted()
-    if (ticket.mode !== input.mode || (ticket.codec !== undefined && ticket.codec !== 'jpeg' && ticket.codec !== 'h264')) {
-      throw new GatewayConnectionError('Invalid browser stream mode', 'GATEWAY_PROTOCOL_MISMATCH')
+    if (ticket.purpose !== 'signaling' || ticket.mode !== 'view' || ticket.codec !== 'h264') {
+      throw new GatewayConnectionError('Gateway 未提供只读 WebRTC 信令票据', 'GATEWAY_PROTOCOL_MISMATCH')
     }
-    return connectBrowserFrames(endpoint, ticket, options, signal)
+    return connectBrowserSignaling(endpoint, ticket, options, signal)
   }
 
   /** 接收有界的浏览器状态全量快照；调用方控制重新订阅及退出。 */
@@ -389,7 +424,7 @@ export class KeikoGatewayClient {
           const event = buffer.slice(0, end)
           buffer = buffer.slice(end + 2)
           const prefix = 'event: state\ndata: '
-          if (event.startsWith(prefix)) onState(JSON.parse(event.slice(prefix.length)) as BrowserStateView)
+          if (event.startsWith(prefix)) onState(requireBrowserState(JSON.parse(event.slice(prefix.length)) as BrowserStateView))
         }
         if (buffer.length > 2 * 1024 * 1024) throw new GatewayConnectionError('Browser state exceeds limit', 'SSE_INVALID_JSON')
       }

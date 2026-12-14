@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import type { BrowserFrame } from '@keiko/gateway-client'
-import type { BrowserFrameHeader, BrowserStreamCodec } from '@keiko/protocol/gateway'
+import type { BrowserFrameHeader } from '@keiko/protocol/gateway'
 
 const DEFAULT_AVC_CODEC = 'avc1.42e028'
 const MAX_PENDING_VIDEO_FRAMES = 6
@@ -35,32 +35,20 @@ export function extractAvcCodecString(annexB: Uint8Array): string {
   return DEFAULT_AVC_CODEC
 }
 
-/**
- * 协商当前浏览器上下文最适合的画面编码：
- * - 仅在服务端支持 h264、当前处于安全上下文（HTTPS / localhost）且 WebCodecs 支持 H.264 时选用 'h264'；
- * - 纯 HTTP 测试环境或不支持 WebCodecs 时自动无感降级到 'jpeg'。
- */
-export async function detectPreferredBrowserCodec(
-  serverCodecs?: readonly BrowserStreamCodec[],
-  environment?: {
-    readonly isSecureContext?: boolean
-    readonly VideoDecoder?: typeof VideoDecoder
-    readonly EncodedVideoChunk?: typeof EncodedVideoChunk
-  },
-): Promise<BrowserStreamCodec> {
-  if (!serverCodecs?.includes('h264')) return 'jpeg'
-  const secure = environment?.isSecureContext ?? (typeof window !== 'undefined' && window.isSecureContext)
-  const Decoder = environment?.VideoDecoder ?? (typeof VideoDecoder === 'function' ? VideoDecoder : undefined)
-  const Chunk = environment?.EncodedVideoChunk ?? (typeof EncodedVideoChunk === 'function' ? EncodedVideoChunk : undefined)
-  if (!secure || !Decoder || !Chunk) return 'jpeg'
+/** 检查当前页面能否播放 H.264，返回阻止连接的原因，null 表示可以尝试解码。 */
+export async function browserPlaybackError(environment: {
+  readonly isSecureContext?: boolean
+  readonly VideoDecoder?: typeof VideoDecoder
+  readonly EncodedVideoChunk?: typeof EncodedVideoChunk
+} = globalThis): Promise<string | null> {
+  if (!environment.isSecureContext) return '请通过 HTTPS 或 localhost 访问工作台，以播放托管浏览器画面。'
+  const { VideoDecoder: Decoder, EncodedVideoChunk: Chunk } = environment
+  if (!Decoder || !Chunk) return '当前浏览器缺少 WebCodecs，请换用支持 H.264 解码的浏览器。'
   try {
-    const hardware = await Decoder.isConfigSupported({ codec: DEFAULT_AVC_CODEC, hardwareAcceleration: 'prefer-hardware' })
-    if (hardware.supported) return 'h264'
-    const fallback = await Decoder.isConfigSupported({ codec: DEFAULT_AVC_CODEC, hardwareAcceleration: 'no-preference' })
-    return fallback.supported ? 'h264' : 'jpeg'
-  } catch {
-    return 'jpeg'
-  }
+    const result = await Decoder.isConfigSupported({ codec: DEFAULT_AVC_CODEC, hardwareAcceleration: 'no-preference' })
+    if (result.supported) return null
+  } catch { /* 能力探测被客户端拒绝时也应在接管前提示。 */ }
+  return '当前浏览器无法解码 H.264，请检查视频解码支持。'
 }
 
 interface DecodedBrowserFrame {
@@ -68,24 +56,15 @@ interface DecodedBrowserFrame {
   readonly header: BrowserFrameHeader
 }
 
-/**
- * JPEG 只保留最新的待解码帧。
- * H.264 限制未完成的解码帧数，每次刷新只绘制最新画面，断帧时从关键帧恢复。
- */
-export function useBrowserCanvas(onCodecFallback?: () => void) {
+/** 限制未完成的 H.264 解码帧数，每次刷新只绘制最新画面，断帧时从关键帧恢复。 */
+export function useBrowserCanvas(onDecodeError: () => void) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const contextRef = useRef<{ node: HTMLCanvasElement; context: CanvasRenderingContext2D } | undefined>(undefined)
-  const fallbackRef = useRef(onCodecFallback)
-  fallbackRef.current = onCodecFallback
   const [painted, setPainted] = useState<BrowserFrameHeader>()
   const state = useRef({
-    generation: 0,
     pageEpoch: undefined as number | undefined,
     paintedEpoch: undefined as number | undefined,
     tabId: undefined as string | null | undefined,
-    pendingJpeg: undefined as Extract<BrowserFrame, { codec: 'jpeg' }> | undefined,
-    drawingJpeg: false,
-    jpegSequence: 0,
     videoEpoch: 0,
     videoSequence: 0,
     decoder: undefined as VideoDecoder | undefined,
@@ -121,43 +100,6 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
     }
   }, [])
 
-  const paintJpeg = useCallback(async function paintLatest(): Promise<void> {
-    const render = state.current
-    const frame = render.pendingJpeg
-    if (!frame || render.drawingJpeg || !canvas.current || frame.pageEpoch !== render.pageEpoch) return
-    render.pendingJpeg = undefined
-    if (frame.sequence <= render.jpegSequence) return
-    const generation = render.generation
-    render.drawingJpeg = true
-    try {
-      const payload = frame.jpeg.buffer instanceof ArrayBuffer
-        ? new Uint8Array(frame.jpeg.buffer, frame.jpeg.byteOffset, frame.jpeg.byteLength)
-        : new Uint8Array(frame.jpeg)
-      const image = await createImageBitmap(new Blob([payload], { type: 'image/jpeg' }))
-      try {
-        const node = canvas.current
-        if (!node || generation !== render.generation || frame.pageEpoch !== render.pageEpoch) return
-        const context = getContext(node)
-        if (!context) return
-        if (node.width !== image.width || node.height !== image.height) {
-          node.width = image.width
-          node.height = image.height
-        }
-        context.drawImage(image, 0, 0)
-        render.jpegSequence = frame.sequence
-        if (render.paintedEpoch !== frame.pageEpoch) {
-          render.paintedEpoch = frame.pageEpoch
-          const { pageEpoch, width, height, sequence } = frame
-          setPainted({ pageEpoch, width, height, sequence })
-        }
-      } finally { image.close() }
-    } catch { /* 解码失败时等待下一张完整帧。 */ }
-    finally {
-      render.drawingJpeg = false
-      if (render.pendingJpeg) void paintLatest()
-    }
-  }, [getContext])
-
   const paintVideo = useCallback(() => {
     const render = state.current
     render.videoPaint = undefined
@@ -192,7 +134,7 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
     }
   }, [paintVideo])
 
-  const decodeVideoFrame = useCallback((frame: Extract<BrowserFrame, { codec: 'h264' }>) => {
+  const onFrame = useCallback((frame: BrowserFrame) => {
     const render = state.current
     if (frame.pageEpoch < render.videoEpoch ||
         (frame.pageEpoch === render.videoEpoch && frame.sequence <= render.videoSequence)) return
@@ -204,7 +146,7 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
     render.videoSequence = frame.sequence
     if (!render.decoder && !frame.keyFrame) return
     if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') {
-      fallbackRef.current?.()
+      onDecodeError()
       return
     }
     try {
@@ -232,12 +174,12 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
             },
             error: () => {
               if (render.decoder !== decoder) return
-              const canRetrySoftware = !render.videoDecodedAny && render.decoderHardware === 'prefer-hardware'
+              const canRetryDefault = !render.videoDecodedAny && render.decoderHardware === 'prefer-hardware'
               closeDecoder()
-              if (canRetrySoftware) {
+              if (canRetryDefault) {
                 render.decoderHardware = 'no-preference'
               } else {
-                fallbackRef.current?.()
+                onDecodeError()
               }
             },
           })
@@ -272,22 +214,9 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
       }))
     } catch {
       closeDecoder()
-      fallbackRef.current?.()
+      onDecodeError()
     }
-  }, [closeDecoder, scheduleVideoPaint])
-
-  const onFrame = useCallback((frame: BrowserFrame) => {
-    if (frame.codec === 'h264') {
-      decodeVideoFrame(frame)
-      return
-    }
-    const render = state.current
-    if (render.pageEpoch !== undefined && frame.pageEpoch < render.pageEpoch) return
-    const old = render.pendingJpeg
-    if (old && (old.pageEpoch > frame.pageEpoch || old.pageEpoch === frame.pageEpoch && old.sequence >= frame.sequence)) return
-    render.pendingJpeg = frame
-    void paintJpeg()
-  }, [decodeVideoFrame, paintJpeg])
+  }, [closeDecoder, onDecodeError, scheduleVideoPaint])
 
   const setPage = useCallback((pageEpoch: number | undefined, tabId?: string | null) => {
     const render = state.current
@@ -295,11 +224,8 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
     if (render.pageEpoch === pageEpoch && !tabChanged) return
     render.pageEpoch = pageEpoch
     render.tabId = tabId
-    render.jpegSequence = 0
     if (pageEpoch === undefined) {
-      render.generation++
       render.paintedEpoch = undefined
-      render.pendingJpeg = undefined
       render.videoEpoch = 0
       render.videoSequence = 0
       closeDecoder()
@@ -308,24 +234,17 @@ export function useBrowserCanvas(onCodecFallback?: () => void) {
       setPainted(undefined)
       return
     }
-    if (render.pendingJpeg && render.pendingJpeg.pageEpoch < pageEpoch) render.pendingJpeg = undefined
-    const continuousVideo = render.decoder?.state === 'configured'
-    if (!continuousVideo) {
-      render.generation++
+    // 切换标签时立即清除旧画面，保留可能先于 SSE 到达的新标签关键帧。
+    if (tabChanged) {
       render.paintedEpoch = undefined
-      if (tabChanged) {
-        const node = canvas.current
-        if (node) getContext(node)?.clearRect(0, 0, node.width, node.height)
-        setPainted(undefined)
-      }
+      const node = canvas.current
+      if (node) getContext(node)?.clearRect(0, 0, node.width, node.height)
+      setPainted(undefined)
     }
     scheduleVideoPaint()
-    void paintJpeg()
-  }, [closeDecoder, getContext, paintJpeg, scheduleVideoPaint])
+  }, [closeDecoder, getContext, scheduleVideoPaint])
 
   useLayoutEffect(() => () => {
-    state.current.generation++
-    state.current.pendingJpeg = undefined
     state.current.videoEpoch = 0
     state.current.videoSequence = 0
     closeDecoder()

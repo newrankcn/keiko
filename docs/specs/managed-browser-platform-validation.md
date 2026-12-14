@@ -1,6 +1,23 @@
 # 托管浏览器一期平台验证
 
-macOS Apple Silicon 的 Gateway 托管浏览器已通过本机工作台联测；Linux x64（Ubuntu 24.04 LTS amd64 等）已接入有头托管（私有 `Xvfb` + 默认持久 Profile）与单测验证，尚待目标 Linux/LXC 实机验收；Windows 启动入口当前返回 `platform-unverified`。配置与反代说明见[托管浏览器使用指南](../managed-browser.md)。
+当前画面只使用 H.264。Linux x64 私有 Xvfb 上的 Selkies 和 FFmpeg 采集链路仍待目标 Linux/LXC 实机验收。macOS 暂无对应采集实现，Windows 启动入口当前返回 `platform-unverified`。配置与反代说明见[托管浏览器使用指南](../managed-browser.md)。
+
+## Selkies 2.3.0 验收清单
+
+本地测试通过临时 UDP 绑定、Unix socket 上的模拟 Selkies 和模拟 RTC 客户端覆盖端口占用、严格只读握手、SDP/ICE 映射、授权撤销、首帧超时及资源回收。下列实机结果尚待填写。
+
+1. 在目标 Linux x64 / LXC 上以普通用户启动 Gateway。在未指定后端时验证默认使用 Selkies。确认缺少公网 IP、Selkies 或 UDP 不通时均不会切换至 FFmpeg。核对生产、开发、自定义端口分别派生 UDP 17369、17370、21000。验证端口占用和越界时工作台其他功能可用。确认私有 Xvfb、Selkies、Chrome 随启动创建，停止、空闲回收和 Gateway 退出后端口及进程释放。
+2. 在外网通过 HTTPS 和 Nginx UDP 443 打开工作台。检查 WebRTC 选中地址与端口、H.264、1280 × 800 和本地光标。阻断 UDP 时应显示诊断，恢复后重新连接。切换网页、回复对话框及重新接管后确认输入落在正确页面。
+3. 用两个账号同时观看并交接，确认只读者不能输入。移除一人的观看权限或退出登录，确认该客户端收不到新画面，另一客户端仍能观看。复测慢连接加入时的清晰度与操作体验。
+4. 使用有明显刻度和细小文字的长页，录制同一客户端上滚轮事件标记与实际显示的首个对应画面。记录网络、机器和编码器信息，以逐帧时间差统计 P50、P95，辅以面板帧率和丢帧数。持续滚动 30 秒后停止，观察位置稳定与文字恢复清晰时间。网络 RTT 不能替代操作到画面显示的测量。
+
+| 正常网络验收项 | 目标 |
+| --- | --- |
+| 端到端操作延迟 P50 / P95 | ≤ 120 ms / ≤ 200 ms |
+| 滚动帧率 | 25～30 FPS |
+| 停止滚动后位置稳定 | ≤ 300 ms |
+| 静态画面恢复清晰 | ≤ 1 秒 |
+| 连续滚动 30 秒 | 无持续积压或历史画面重放 |
 
 ## 运行单机探针
 
@@ -10,21 +27,26 @@ macOS Apple Silicon 的 Gateway 托管浏览器已通过本机工作台联测；
 node apps/gateway/scripts/probe-browser-cdp.mjs
 ```
 
-需要 Node.js 24.18.0 或以上。探针可接收一个 Chrome 可执行文件绝对路径；只验证该程序，不替代产品的安装发现逻辑。它使用本机回环上的固定测试页面和新建临时 Profile，启动 Headed Chrome，通过私有管道验证画面及输入，不连接现有 Chrome、不访问真实业务站点、不禁用浏览器沙箱。完成后等待受管 Chrome 退出，关闭回环测试服务并清理临时目录；退出未经确认时保留该目录供诊断。不要将探针跟踪的进程组与日常浏览器混用。
+需要 Node.js 24.18.0 或以上。探针可接收一个 Chrome 可执行文件绝对路径；只验证该程序，不替代产品的安装发现逻辑。它使用本机回环上的固定测试页面和新建临时 Profile，启动 Headed Chrome，通过私有管道验证页面和输入，不连接现有 Chrome、不访问真实业务站点、不禁用浏览器沙箱。完成后等待受管 Chrome 退出，关闭回环测试服务并清理临时目录；退出未经确认时保留该目录供诊断。不要将探针跟踪的进程组与日常浏览器混用。
 
-探针覆盖首次 JPEG 帧、按钮点击后画面更新、CDP 键盘、滚轮、中文与纯文本写入、网页脚本对话框、第二标签出帧、Profile 重启保留 `localStorage`、优雅退出，以及 Unix 的进程组退出检查。它**不覆盖**真实系统输入法编排、不测 Gateway/反代/Web 端到端延迟，不把 Chromium 启动成功等同于沙箱或完整进程树验收。
+默认探针验证按钮点击后的页面状态、CDP 键盘、滚轮、中文与纯文本写入、网页脚本对话框、打开第二标签、Profile 重启保留 `localStorage`、优雅退出，以及 Unix 进程组退出。此模式需要可用的桌面环境，不采集画面。两种探针均不测工作台端到端延迟或真实系统输入法。
 
-如已构建当前工作树的 Protocol 和 Gateway，可增加 `--gateway-session` 验证实际共享页面服务，不会启动 Gateway：
+在 Linux x64 上安装 Xvfb、支持 x11grab 和 libx264 的 FFmpeg 并构建当前工作树的 Protocol 和 Gateway 后，可增加 `--gateway-session` 验证共享页面服务。此模式自行启动私有虚拟显示，无需已有桌面或运行中的 Gateway。
 
 ```sh
 node apps/gateway/scripts/probe-browser-cdp.mjs --gateway-session
 ```
 
-此模式额外验证授权观看、只读限制、页面代际、手动导航、抢占清理以及新开和切回标签后的画面。macOS 上触发 `prompt` 的点击会等待对话框关闭。当前接管者可以通过独立的回复位置提交结果。抢占时，Gateway 先取消阻塞旧输入的对话框，再等待已派发命令结束。
+该探针只覆盖 FFmpeg 后端。此模式额外检查 H.264 首帧和关键帧标记、授权观看、只读限制、页面代际、手动导航、对话框、抢占清理、新开和切回标签后的出帧。报告的首帧用时为本机从开始订阅到收到视频包的时间，不包含代理传输、客户端解码和绘制。
 
 ## Gateway 与工作台联测
 
-- 回环集成测试在根路径和 `/tools/keiko` 建立真实 HTTP、SSE 和 WebSocket 连接，以模拟 CDP 验证同一 JPEG 的分发、Origin 校验、票据重放与跨实例拒绝、只读限制、旧页面输入拒绝、撤权和退出断开。慢连接的积压与隔离由画面分发单测验证。
+- 回环集成测试在根路径和 `/tools/keiko` 建立真实 HTTP、SSE 和 WebSocket 连接，以模拟 CDP 和编码器验证 H.264 帧分发、Origin 校验、票据重放与跨实例拒绝、只读限制、旧页面输入拒绝、撤权和退出断开。慢连接的积压与隔离由画面分发单测验证。
+
+### 历史 macOS 验证记录
+
+以下结果来自切换到 H.264 单通道之前的版本，不能用于当前版本的画面验收。
+
 - macOS 联测使用临时数据根、编译后的 Gateway 和工作台、两个独立账号及本机固定测试页。两端从工作台登录并显示相同网页，操作员从面板申请接管。浮窗、右侧栏、放大视图及切换 Keiko 会话时保留同一个 Canvas 和画面连接。三种布局及工作台 CSS 缩放下的点击都到达原网页按钮。
 - 普通按键、Chromium 组合输入、纯文本粘贴、滚轮、网页 `prompt`、静态画面恢复和标签切换均经工作台验证。客户端的组合输入和粘贴事件由 Chromium 测试驱动触发。
 - 通过正式入口关闭并重开 Chrome 后，独立 Profile 仍保留测试站点的持久 Cookie。手动停止和 Gateway drain 后，受管进程组均已退出，Profile 占用记录已清除。
@@ -33,8 +55,8 @@ node apps/gateway/scripts/probe-browser-cdp.mjs --gateway-session
 
 | 平台与运行方式 | 当前结果 | 尚需验证 |
 | --- | --- | --- |
-| macOS Apple Silicon，登录用户的 Aqua 会话 | macOS 27.2.1、Chrome 158.0.8127.108。标准安装发现、无效覆盖拒绝、生产启动与回收、单机探针和工作台联测已通过。单机探针的本地点击到新帧样本为 10–29 ms。 | 原生桌面启动宿主、系统中文输入法候选与剪贴板、宿主异常退出、代理和弱网下的端到端延迟、带宽与可读性。 |
+| macOS Apple Silicon | 当前可探测浏览器，托管启动返回环境不可用。 | 如新增独立采集实现，需重新验证画面与输入。 |
 | Windows 11 x64，登录用户桌面 | 待实机。探针尝试通过标准 I/O 槽位 3、4 建立 CDP 管道，并检查根进程退出。 | 验证安装发现、私有管道句柄继承、Profile ACL 和进程树回收（含桌面宿主 Job 环境），并核对非交互会话的拒绝诊断。 |
-| Ubuntu 24.04 LTS amd64，普通账号 | 已接入宿主发现、私有 `Xvfb`（`-displayfd` + `0600` Xauthority）、有头启动、默认持久 Profile 及双进程组回收，单测已通过；待目标 LXC 实机验证。 | 在目标 LXC 中用运行 Keiko 的普通账号执行 `xvfb-run -a node apps/gateway/scripts/probe-browser-cdp.mjs --gateway-session` 及正式 Gateway 联测，验证 Chrome 沙箱、私有 `Xvfb`、持久 Cookie/登录态保留和 Nginx 反向代理隔离。 |
+| Ubuntu 24.04 LTS amd64，普通账号 | 已接入宿主发现、私有 `Xvfb`（`-displayfd` + `0600` Xauthority）、有头启动、默认持久 Profile 及双进程组回收，单测已通过；待目标 LXC 实机验证。 | 在目标 LXC 中用运行 Keiko 的普通账号执行 `node apps/gateway/scripts/probe-browser-cdp.mjs --gateway-session` 及正式 Gateway 联测，验证 Chrome 沙箱、私有 `Xvfb`、持久 Cookie/登录态保留和 Nginx 反向代理隔离。 |
 
-在 Windows 和 Ubuntu 上记录系统版本、CPU 架构、Chrome 版本、启动方式和图形会话。平台探针通过后，继续对应的 Gateway 启动监管与工作台联测。
+实机验收时记录系统版本、CPU 架构、Chrome 和所选媒体后端版本、启动方式及图形会话。在 Linux Gateway 上分别验证直连和 HTTPS 反代的实际操作延迟。

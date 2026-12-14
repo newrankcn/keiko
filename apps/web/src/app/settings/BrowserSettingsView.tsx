@@ -85,7 +85,8 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
     void runMutation(() => gatewayClient.uninstallManagedBrowser(), '无法卸载内置浏览器。')
 
   const disabledByConfig = state?.status === 'unavailable' && !state.environment
-  const installing = Boolean(state?.install && ['downloading', 'verifying', 'extracting'].includes(state.install.status))
+  const installing = Boolean(state && ['downloading', 'verifying', 'extracting'].includes(state.install.status))
+  const captureUnsupported = state?.environment?.issues.includes('video-capture-unavailable')
   const canDetect = Boolean(state && !disabledByConfig && !installing && !['starting', 'running', 'stopping'].includes(state.status))
   const statusLabel = state ? (disabledByConfig ? '已停用' : browserProcessLabels[state.status])
     : busy ? '正在读取状态…' : '状态读取失败'
@@ -119,12 +120,12 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
         {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
       </section>
 
-      {state?.install?.supported && (
+      {state?.install.supported && (installing || state.install.installedVersion || state.environment && !captureUnsupported) && (
         <section aria-label="内置托管浏览器" className="space-y-3">
           <div className="border-b border-border pb-3">
             <h2 className="text-sm font-semibold">内置托管浏览器</h2>
             <p className="mt-1 text-xs text-muted-foreground">
-              免预装在线获取独立 Chrome 稳定版，可切换国内镜像源加速下载。
+              {captureUnsupported ? '此 Gateway 无法采集画面，卸载已安装的 Chrome 会保留登录态。' : '可在线安装独立的 Chrome 稳定版，也可使用国内镜像下载。'}
             </p>
           </div>
           <BrowserInstallCard
@@ -138,7 +139,7 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
         </section>
       )}
 
-      {state?.environment && state.environment.browsers.length > 0 && (
+      {state?.environment && !captureUnsupported && state.environment.browsers.length > 0 && (
         <section aria-label="默认浏览器" className="space-y-3">
           <div className="border-b border-border pb-3">
             <h2 className="text-sm font-semibold">默认浏览器</h2>

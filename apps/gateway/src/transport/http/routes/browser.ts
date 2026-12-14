@@ -3,12 +3,13 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { WebSocket } from '@fastify/websocket'
 import {
   BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, normalizeGatewayOrigin,
-  type BrowserStateView, type BrowserStreamCodec, type BrowserStreamError,
+  type BrowserStateView, type BrowserStreamError,
   type BrowserStreamServerMessage, type BrowserStreamTicketInput,
 } from '@keiko/protocol/gateway'
 import { browserAuthenticationId, BrowserAccessError, type BrowserAccessActor, type BrowserStreamHandle } from '../../../infrastructure/browser/access.js'
 import { parseBrowserControlInput } from '../../../infrastructure/browser/control-input.js'
 import type { ManagedBrowser } from '../../../infrastructure/browser/managed-browser.js'
+import type { MediaPeer } from '../../../infrastructure/browser/selkies-signaling.js'
 import type { BrowserPageSession } from '../../../infrastructure/browser/page-session.js'
 import { principalHasPermission, type AuthService } from '../../../infrastructure/rbac/auth-service.js'
 
@@ -16,6 +17,13 @@ const CLIENT_ID = /^[A-Za-z0-9_-]{8,128}$/
 const TICKET = /^[A-Za-z0-9_-]{43}$/
 const HEARTBEAT_MS = 20_000
 const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+/** 在 WebSocket 升级前就能截断失效的媒体授权。 */
+interface MediaUpgrade {
+  readonly session: BrowserPageSession
+  peer?: MediaPeer
+  closed: boolean
+}
 
 interface BrowserAuthorization {
   readonly authService?: AuthService
@@ -125,11 +133,15 @@ function subscribeStatus(response: ServerResponse, browser: ManagedBrowser, acto
   timer.unref()
 }
 
-function connectFrames(socket: WebSocket, session: BrowserPageSession, handle: BrowserStreamHandle): void {
-  if (!session.supportsCodec(handle.codec)) {
-    socket.terminate()
-    return
-  }
+/** 接管、取票和升级都需要可用的画面，释放租约和停机不受采集故障影响。 */
+function requireVideoSession(browser: ManagedBrowser): BrowserPageSession {
+  const session = browser.requireSession()
+  if (!session.videoAvailable) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+  return session
+}
+
+/** 空闲的信令也需要心跳，避免反代超时和断线后长时间占用媒体。 */
+function heartbeat(socket: WebSocket): void {
   let pong = true
   const ping = setInterval(() => {
     if (!pong || socket.readyState !== socket.OPEN) return socket.terminate()
@@ -137,6 +149,17 @@ function connectFrames(socket: WebSocket, session: BrowserPageSession, handle: B
     socket.ping(undefined, undefined, error => { if (error) socket.terminate() })
   }, HEARTBEAT_MS)
   ping.unref()
+  socket.on('pong', () => { pong = true })
+  socket.once('close', () => clearInterval(ping))
+}
+
+function connectFrames(socket: WebSocket, session: BrowserPageSession, handle: BrowserStreamHandle): void {
+  // 升级检查与 WebSocket 建立之间，采集进程仍可能退出。
+  if (!session.videoAvailable) {
+    socket.terminate()
+    return
+  }
+  heartbeat(socket)
   const sendText = (message: BrowserStreamServerMessage) => {
     const maxBuffered = message.type === 'clipboard' ? 128 * 1024 : 0
     if (socket.readyState !== socket.OPEN || socket.bufferedAmount > maxBuffered) return
@@ -145,7 +168,6 @@ function connectFrames(socket: WebSocket, session: BrowserPageSession, handle: B
   const unregisterControlEvents = handle.mode === 'control'
     ? session.registerControlEvents(handle.id, sendText)
     : undefined
-  socket.on('pong', () => { pong = true })
   socket.on('message', (message, binary) => {
     if (handle.mode !== 'control' || binary || !Buffer.isBuffer(message)) return socket.terminate()
     try {
@@ -156,7 +178,7 @@ function connectFrames(socket: WebSocket, session: BrowserPageSession, handle: B
       })
     } catch { socket.terminate() }
   })
-  const unsubscribe = session.frames.subscribe({
+  const unsubscribe = session.usesWebRtc ? undefined : session.frames.subscribe({
     get bufferedAmount() { return socket.bufferedAmount },
     send(packet) {
       if (socket.readyState !== socket.OPEN) throw new BrowserAccessError('BROWSER_NOT_RUNNING')
@@ -170,8 +192,8 @@ function connectFrames(socket: WebSocket, session: BrowserPageSession, handle: B
       })
     },
     close: () => socket.terminate(),
-  }, handle.codec)
-  socket.once('close', () => { clearInterval(ping); unregisterControlEvents?.(); unsubscribe() })
+  })
+  socket.once('close', () => { unregisterControlEvents?.(); unsubscribe?.() })
 }
 
 /** 注册实例级管理与状态 API；只有专用升级路由使用 Origin 绑定的一次性票据。 */
@@ -222,7 +244,8 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
     const actor = operatorFor(request, authorization)
     const input = requireBody(request.body, ['clientId', 'force'])
     if (input.force !== undefined && typeof input.force !== 'boolean') throw new BrowserAccessError('INVALID_ARGUMENTS')
-    return browser.requireSession().access.takeover(actor, { clientId: clientId(input.clientId), force: input.force })
+    const session = requireVideoSession(browser)
+    return session.access.takeover(actor, { clientId: clientId(input.clientId), force: input.force })
   })
   app.post('/v1/browser/release', view, async request => {
     const actor = operatorFor(request, authorization)
@@ -232,19 +255,65 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
   })
   app.post('/v1/browser/tickets', view, async request => {
     const origin = requireOrigin(request, authorization.allowedOrigins)
-    const input = requireBody(request.body, ['clientId', 'mode', 'leaseEpoch', 'codec'])
+    const input = requireBody(request.body, ['clientId', 'mode', 'leaseEpoch', 'codec', 'purpose'])
     const id = clientId(input.clientId)
-    if (input.codec !== undefined && input.codec !== 'jpeg' && input.codec !== 'h264') {
+    if (input.codec !== undefined && input.codec !== 'h264') {
       throw new BrowserAccessError('INVALID_ARGUMENTS')
     }
-    const session = browser.requireSession()
-    const requested: BrowserStreamCodec = input.codec ?? 'jpeg'
-    const codec: BrowserStreamCodec = requested === 'h264' && session.supportsCodec('h264') ? 'h264' : 'jpeg'
+    const session = requireVideoSession(browser)
     let ticket: BrowserStreamTicketInput
-    if (input.mode === 'view' && input.leaseEpoch === undefined) ticket = { mode: 'view', clientId: id, codec }
-    else if (input.mode === 'control') ticket = { mode: 'control', clientId: id, leaseEpoch: leaseEpoch(input.leaseEpoch), codec }
+    if (input.purpose === 'signaling') {
+      if (input.mode !== 'view' || input.leaseEpoch !== undefined) throw new BrowserAccessError('INVALID_ARGUMENTS')
+      if (!session.media) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+      ticket = { purpose: 'signaling', mode: 'view', clientId: id }
+    } else if (input.purpose !== 'stream') throw new BrowserAccessError('INVALID_ARGUMENTS')
+    else if (input.mode === 'view' && input.leaseEpoch === undefined) ticket = { purpose: 'stream', mode: 'view', clientId: id }
+    else if (input.mode === 'control') ticket = { purpose: 'stream', mode: 'control', clientId: id, leaseEpoch: leaseEpoch(input.leaseEpoch) }
     else throw new BrowserAccessError('INVALID_ARGUMENTS')
     return session.access.issue(actorFor(request, authorization), ticket, origin)
+  })
+
+  // 在升级前完成票据消费，原连接撤权即同步关闭本地 peer，不等待公网 socket 的 close。
+  const signals = new WeakMap<FastifyRequest, MediaUpgrade>()
+  app.get('/v1/browser/webrtc/signaling', {
+    websocket: true,
+    config: { ...view.config, managedBrowserUpgrade: true },
+    preHandler: async request => {
+      if (!request.ws) return
+      const origin = requireOrigin(request, authorization.allowedOrigins)
+      const session = requireVideoSession(browser)
+      const socket = request.raw.socket
+      const state: MediaUpgrade = { session, closed: false }
+      const close = () => {
+        if (state.closed) return
+        state.closed = true
+        state.peer?.close()
+        socket.destroy()
+      }
+      const release = session.access.connectSignaling(streamTicket(request), origin, close)
+      socket.once('close', () => { release(); close() })
+      if (!session.media) {
+        release()
+        throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+      }
+      signals.set(request, state)
+    },
+  }, (socket, request) => {
+    const state = signals.get(request)
+    signals.delete(request)
+    const media = state?.session.media
+    if (!state || state.closed || !media) return socket.terminate()
+    heartbeat(socket)
+    try {
+      const peer = state.peer = media.connect(message => {
+        if (socket.readyState !== socket.OPEN || socket.bufferedAmount > 64 * 1024) return socket.terminate()
+        socket.send(JSON.stringify(message), error => { if (error) socket.terminate() })
+      }, () => socket.terminate())
+      socket.on('message', (data, binary) => {
+        if (binary || !Buffer.isBuffer(data)) return socket.terminate()
+        try { peer.receive(data.toString('utf8')) } catch { socket.terminate() }
+      })
+    } catch { socket.terminate() }
   })
 
   const upgrades = new WeakMap<FastifyRequest, { session: BrowserPageSession; handle: BrowserStreamHandle }>()
@@ -255,7 +324,7 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
       if (!request.ws) return
       const origin = requireOrigin(request, authorization.allowedOrigins)
       const ticket = streamTicket(request)
-      const session = browser.requireSession()
+      const session = requireVideoSession(browser)
       const socket = request.raw.socket
       socket.setNoDelay(true)
       const handle = session.access.connect(ticket, origin, () => socket.destroy())
