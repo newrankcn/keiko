@@ -79,9 +79,12 @@ export function parseBrowserSignal(text: string): BrowserClientSignal {
 /** 本机 API 只经私有 Unix socket，管理令牌不进 URL、日志或浏览器。 */
 function localRequest(socketPath: string, path: string, master?: string, body?: string): Promise<number> {
   return new Promise((resolve, reject) => {
+    const headers: Record<string, string> = {}
+    if (master) headers.Authorization = 'Bearer ' + master
+    if (body !== undefined) headers['Content-Type'] = 'application/json'
     const req = request({
       socketPath, path, method: body === undefined ? 'GET' : 'POST', agent: false,
-      headers: master ? { Authorization: 'Bearer ' + master, 'Content-Type': 'application/json' } : {},
+      headers,
       signal: AbortSignal.timeout(1500),
     }, response => {
       response.on('error', reject)
@@ -111,9 +114,17 @@ export class SelkiesSignaling {
     await this.replaceTokens()
   }
 
-  /** 2.3.0 的非升级 GET 在 WebRTC 服务未激活或尚未就绪时分别返回 409 或 503。 */
+  /**
+   * 探测 WebRTC 信令就绪状态，返回原始 HTTP 状态码。
+   * 安全模式下非升级 GET 须携带主令牌；2.3.0 就绪返回 204，未激活或未就绪分别返回 409 或 503。
+   */
+  async readyStatus(): Promise<number> {
+    return localRequest(this.socketPath, SIGNALING, this.master)
+  }
+
+  /** 2.3.0 安全模式下带主令牌的非升级 GET 在 WebRTC 就绪后返回 204。 */
   async ready(): Promise<boolean> {
-    return await localRequest(this.socketPath, SIGNALING) === 204
+    return await this.readyStatus() === 204
   }
 
   private async replaceTokens(): Promise<void> {
