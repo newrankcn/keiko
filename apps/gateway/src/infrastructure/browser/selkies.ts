@@ -96,7 +96,8 @@ export function selkiesArgs(target: SelkiesTarget, socketPath: string): string[]
   const budgetKbps = computeSelkiesVideoBudgetKbps(target.maxBitrateKbps)
   return [
     '--mode=websockets', '--enable-dual-mode=false', '--unix-socket=' + socketPath, '--enable-basic-auth=false',
-    '--encoder=h264enc', '--framerate=30-30', `--video-bitrate=${budgetKbps},400-${budgetKbps}`, '--rate-control-mode=cbr',
+    // 提高动态画面采集目标以缩短拖动反馈间隔，仍受既有总码率与拥塞控制约束。
+    '--encoder=h264enc', '--framerate=60-60', `--video-bitrate=${budgetKbps},400-${budgetKbps}`, '--rate-control-mode=cbr',
     '--congestion-control=true', '--use-paint-over-quality=true', '--video-paintover-crf=18',
     '--wayland=true', '--wayland-socket-index=0', '--wm=false', '--desktop=false', '--session-switch=false',
     '--enable-resize=true', '--second-screen=false|locked',

@@ -1,8 +1,6 @@
 import type { BrowserControlAction, BrowserEnvironmentDiagnostics } from '@keiko/protocol/gateway'
 
 const WHEEL_FLUSH_INTERVAL_MS = 16
-const POINTER_HOVER_INTERVAL_MS = 33
-const POINTER_DRAG_INTERVAL_MS = 16
 const WHEEL_LINE_PIXELS = 40
 const WHEEL_DELTA_LIMIT = 10_000
 const IME_ENTER_GUARD_MS = 80
@@ -16,12 +14,6 @@ export interface CoalescedWheelInput {
   readonly deltaX: number
   readonly deltaY: number
   readonly modifiers: number
-  readonly pageEpoch: number
-}
-
-/** 限频后的指针移动输入。 */
-export interface ThrottledPointerMove {
-  readonly action: Extract<BrowserControlAction, { kind: 'pointer' }> & { readonly phase: 'move' }
   readonly pageEpoch: number
 }
 
@@ -135,63 +127,6 @@ export function createWheelCoalescer(
           }
       if (timer === undefined) {
         const wait = Math.max(1, Math.ceil(lastSentAt + WHEEL_FLUSH_INTERVAL_MS - currentTime))
-        timer = schedule(flush, wait)
-      }
-    },
-    flush,
-    cancel() {
-      clearTimer()
-      pending = undefined
-    },
-  }
-}
-
-/**
- * 首次移动立即发送，后续保留最新坐标，悬停与拖拽分别按 33ms 和 16ms 限频。
- * 松开时用 flush() 先发送最后一个拖拽位置，按下或切页时用 cancel() 清空旧移动。
- */
-export function createPointerMoveThrottler(
-  onFlush: (input: ThrottledPointerMove) => void,
-  hooks: TimingHooks = {},
-) {
-  const now = hooks.now ?? (() => performance.now())
-  const schedule = hooks.schedule ?? ((cb, delay) => setTimeout(cb, delay))
-  const cancel = hooks.cancel ?? (handle => clearTimeout(handle))
-  let pending: ThrottledPointerMove | undefined
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let lastSentAt = -Infinity
-
-  const intervalFor = (input: ThrottledPointerMove) =>
-    input.action.buttons !== 0 ? POINTER_DRAG_INTERVAL_MS : POINTER_HOVER_INTERVAL_MS
-
-  const clearTimer = () => {
-    if (timer !== undefined) {
-      cancel(timer)
-      timer = undefined
-    }
-  }
-
-  const flush = () => {
-    clearTimer()
-    const current = pending
-    pending = undefined
-    if (!current) return
-    lastSentAt = now()
-    onFlush(current)
-  }
-
-  return {
-    push(input: ThrottledPointerMove) {
-      const currentTime = now()
-      const interval = intervalFor(input)
-      if (!pending && currentTime - lastSentAt >= interval) {
-        lastSentAt = currentTime
-        onFlush(input)
-        return
-      }
-      pending = input
-      if (timer === undefined) {
-        const wait = Math.max(1, Math.ceil(lastSentAt + interval - currentTime))
         timer = schedule(flush, wait)
       }
     },
