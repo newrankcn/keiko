@@ -14,7 +14,7 @@ import type { ManagedBrowserArtifact } from './catalog.js'
 import { discoverManagedBrowser, resolveBrowserSelection } from './environment.js'
 import type { BrowserDiscovery, SelkiesTarget } from './environment.js'
 import { SelkiesMedia } from './selkies.js'
-import type { BrowserMedia } from './selkies-signaling.js'
+import type { BrowserMedia } from './selkies-stream.js'
 import {
   installManagedBrowserArchive, readInstalledManagedBrowser, uninstallManagedBrowserFiles,
 } from './installer.js'
@@ -109,7 +109,6 @@ export class ManagedBrowser {
     private readonly settings: BrowserSettings = {},
     private readonly host: ManagedBrowserHost = defaultHost,
     private readonly logger?: BrowserDiagnosticLogger,
-    private readonly listeningPort: () => number = () => 0,
   ) {
     this.videoBackend = 'selkies'
     this.status = settings.enabled === false ? 'unavailable' : 'stopped'
@@ -455,7 +454,7 @@ export class ManagedBrowser {
     const query = this.host.discover(
       executablePath,
       executablePath ? undefined : this.paths.browserInstallPath,
-      { settings: selkies, gatewayPort: this.listeningPort() },
+      { settings: selkies },
     )
     return this.discovery = query.then((found) => {
       this.applyDiscovery(found)

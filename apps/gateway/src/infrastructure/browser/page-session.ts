@@ -2,14 +2,14 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import {
   normalizeBrowserViewport,
   type BrowserControlAction, type BrowserControlInput, type BrowserCursorStyle, type BrowserPageDialogView,
-  type BrowserPageView, type BrowserStreamServerMessage, type BrowserTabView, type BrowserViewport,
+  type BrowserPageView, type BrowserStreamServerMessage, type BrowserStreamStats, type BrowserTabView, type BrowserViewport,
 } from '@keiko/protocol/gateway'
 import { BrowserAccess, BrowserAccessError } from './access.js'
 import type { BrowserCdpEvent, BrowserCdpTransport } from './cdp-pipe.js'
 import { copyBrowserSelectionText, readBrowserCursorStyle, sendBrowserPageInput } from './cdp-input.js'
 import { assertBrowserControlPage } from './control-input.js'
 import type { BrowserDiagnosticLogger } from './process.js'
-import type { BrowserMedia } from './selkies-signaling.js'
+import { encodeKeikoVideoFrame, type BrowserMedia, type MediaViewer } from './selkies-stream.js'
 
 const MAX_TABS = 64
 const DISCOVERY = { discover: true, filter: [{ type: 'page' }, { exclude: true }] }
@@ -63,7 +63,7 @@ function pageUrl(value: unknown): string | undefined {
   }
 }
 
-/** 一个受管浏览器的共享标签、WebRTC 视口与人工接管。调用方拥有进程和媒体的关闭顺序。 */
+/** 一个受管浏览器的共享标签、WebSockets 视频流与人工接管。调用方拥有进程和媒体的关闭顺序。 */
 export class BrowserPageSession {
   readonly access: BrowserAccess
   private readonly cdp: BrowserCdpTransport
@@ -72,6 +72,7 @@ export class BrowserPageSession {
   private readonly logger?: BrowserDiagnosticLogger
   private mediaService?: BrowserMedia
   private readonly controlEventSinks = new Map<string, (message: BrowserStreamServerMessage) => void>()
+  private readonly videoViewers = new Set<MediaViewer>()
   private readonly tabs = new Map<string, BrowserTabView>()
   private readonly pendingOpeners = new Map<string, string>()
   private attached?: AttachedPage
@@ -124,6 +125,45 @@ export class BrowserPageSession {
   /** 媒体进程就绪且会话未关闭时允许开放画面与接管。 */
   get videoAvailable(): boolean {
     return !this.closed && this.mediaService !== undefined
+  }
+
+  /** 为已认证的画面 WebSocket 挂载视频订阅，自动附带当前权威页面代际并在打开网页对话框时静默画面。 */
+  attachVideoStream(callbacks: {
+    readonly onVideoFrame: (packet: Buffer, keyFrame: boolean) => void
+    readonly onPadding?: (packet: Buffer) => void
+    readonly onStats?: (stats: BrowserStreamStats) => void
+    readonly onClose: () => void
+  }): MediaViewer {
+    const media = this.mediaService
+    if (this.closed || !media) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+    // attachViewer 不会在返回前同步触发 onClose（真实实现只在 socket 事件或异步失败后回调），
+    // 故可直接用 const 绑定；若将来出现同步回调，这里会因暂时性死区抛错，需改回延迟绑定。
+    const viewer = media.attachViewer({
+      onFrame: frame => {
+        if (this.closed || !this.attached || this.dialog) return
+        callbacks.onVideoFrame(encodeKeikoVideoFrame(frame, this.epoch), frame.keyFrame)
+      },
+      onPadding: packet => {
+        if (this.closed || !this.attached || this.dialog) return
+        callbacks.onPadding?.(packet)
+      },
+      onStats: stats => {
+        if (this.closed) return
+        callbacks.onStats?.(stats)
+      },
+      onClose: () => {
+        this.videoViewers.delete(viewer)
+        callbacks.onClose()
+      },
+    })
+    this.videoViewers.add(viewer)
+    return {
+      ackFrame: (frameId, heldMs) => viewer.ackFrame(frameId, heldMs),
+      close: () => {
+        this.videoViewers.delete(viewer)
+        viewer.close()
+      },
+    }
   }
 
   /** 注册控制连接的下行文本事件回调（用于光标样式同步与主动复制回传）。 */
@@ -321,6 +361,8 @@ export class BrowserPageSession {
     this.closed = true
     this.clearCursorProbe()
     this.controlEventSinks.clear()
+    for (const viewer of [...this.videoViewers]) viewer.close()
+    this.videoViewers.clear()
     return this.closeWork ??= this.access.deactivate().finally(async () => {
       const activeSessionId = this.attached?.sessionId
       this.attached = undefined
@@ -391,10 +433,9 @@ export class BrowserPageSession {
     }
   }
 
-  /** 无可用活跃网页（例如无挂载标签或打开网页对话框）时暂停外部 WebRTC 媒体授权。 */
+  /** 保留用于切页/对话框变更时通知状态订阅者，画面帧推送会在回调内按当前页面状态实时门控。 */
   private syncMedia(): void {
-    if (this.closed) return
-    if (!this.media) this.access.suspendMedia()
+    // WebSocket 单通道下无需断开媒体连接，打开对话框时自动停止发送画面帧。
   }
 
   private pickInitialTabId(): string | undefined {

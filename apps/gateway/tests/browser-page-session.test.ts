@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { BrowserControlAction, BrowserStreamServerMessage, BrowserViewport } from '@keiko/protocol/gateway'
 import { BrowserCdpPipe } from '../src/infrastructure/browser/cdp-pipe.js'
 import { BrowserPageSession } from '../src/infrastructure/browser/page-session.js'
-import type { BrowserMedia } from '../src/infrastructure/browser/selkies-signaling.js'
+import type { BrowserMedia, MediaViewerCallbacks } from '../src/infrastructure/browser/selkies-stream.js'
 
 const primary = { type: 'page', targetId: 'first', url: 'https://example.com/', title: '主页' }
 const second = { type: 'page', targetId: 'second', url: 'about:blank', title: '新标签' }
@@ -46,9 +46,13 @@ function browser(options?: {
   const pipe = new BrowserCdpPipe(outgoing, incoming)
   const initialViewport = options?.viewport ?? defaultViewport
   const resize = vi.fn(options?.resize ?? (async (viewport: BrowserViewport) => viewport))
+  const viewerCallbacks: MediaViewerCallbacks[] = []
   const media: BrowserMedia = {
-    start: vi.fn(async () => ({ runtimeDir: '/tmp/keiko-rtc-test', waylandDisplay: 'wayland-0', ...initialViewport })),
-    connect: vi.fn(() => ({ receive: vi.fn(), close: vi.fn() })),
+    start: vi.fn(async () => ({ runtimeDir: '/tmp/keiko-ws-test', waylandDisplay: 'wayland-0', ...initialViewport })),
+    attachViewer: vi.fn(callbacks => {
+      viewerCallbacks.push(callbacks)
+      return { ackFrame: vi.fn(), close: vi.fn() }
+    }),
     resize,
     close: vi.fn(async () => undefined),
   }
@@ -67,7 +71,7 @@ function browser(options?: {
     return { streamId: stream.id, control, close }
   }
   return {
-    commands, emit, reply, connect, pipe, session, media, resize, onChange,
+    commands, emit, reply, connect, pipe, session, media, viewerCallbacks, resize, onChange,
     intercept: (fn: typeof intercept) => { intercept = fn },
   }
 }
@@ -128,30 +132,39 @@ describe('BrowserPageSession', () => {
     }
   })
 
-  it('suspends external WebRTC signaling during a JS dialog and restores media access after closing it', async () => {
-    const { session, pipe, emit, media } = browser()
+  it('suppresses video frames during a JS dialog and resumes forwarding after closing it', async () => {
+    const { session, pipe, emit, media, viewerCallbacks } = browser()
     try {
       await session.start()
       expect(session.media).toBe(media)
-      const viewTicket = session.access.issue(actor, { purpose: 'stream', clientId: 'viewer-1', mode: 'view' }, origin)
-      session.access.connect(viewTicket.ticket, origin, vi.fn())
-      const signalTicket = session.access.issue(actor, { purpose: 'signaling', clientId: 'viewer-1', mode: 'view' }, origin)
-      const closeSignal = vi.fn()
-      session.access.connectSignaling(signalTicket.ticket, origin, closeSignal)
+      const received: Buffer[] = []
+      const onClose = vi.fn()
+      const viewer = session.attachVideoStream({
+        onVideoFrame: packet => received.push(packet),
+        onClose,
+      })
+      const sampleFrame = { keyFrame: true, frameId: 1, width: 1280, height: 800, stripeY: 0, payload: Buffer.from([0, 0, 0, 1, 0x67]) }
+      viewerCallbacks[0]?.onFrame(sampleFrame)
+      expect(received).toHaveLength(1)
 
       emit('Page.javascriptDialogOpening', { type: 'alert', message: '确认' }, 'session-first')
       expect(session.media).toBeUndefined()
-      expect(closeSignal).toHaveBeenCalledOnce()
+      viewerCallbacks[0]?.onFrame({ ...sampleFrame, frameId: 2 })
+      expect(received).toHaveLength(1)
+      expect(onClose).not.toHaveBeenCalled()
 
       emit('Page.javascriptDialogClosed', {}, 'session-first')
       expect(session.media).toBe(media)
+      viewerCallbacks[0]?.onFrame({ ...sampleFrame, frameId: 3 })
+      expect(received).toHaveLength(2)
+      viewer.close()
     } finally {
       await session.close()
       pipe.close()
     }
   })
 
-  it('resizes viewport dynamically via Selkies, coalesces queued resizes and advances pageEpoch without dropping WebRTC', async () => {
+  it('resizes viewport dynamically via Selkies, coalesces queued resizes and advances pageEpoch without dropping video stream', async () => {
     let releaseFirstResize: (() => void) | undefined
     let callCount = 0
     const { session, pipe, connect, resize } = browser({
@@ -166,9 +179,11 @@ describe('BrowserPageSession', () => {
     try {
       await session.start()
       const { control } = await connect('resize-client')
-      const signalTicket = session.access.issue(actor, { purpose: 'signaling', clientId: 'resize-client', mode: 'view' }, origin)
-      const closeSignal = vi.fn()
-      session.access.connectSignaling(signalTicket.ticket, origin, closeSignal)
+      const onClose = vi.fn()
+      const viewer = session.attachVideoStream({
+        onVideoFrame: vi.fn(),
+        onClose,
+      })
 
       const initialEpoch = session.page.epoch
       // 奇数像素会自动对齐为偶数；队尾连续 resize 会合并覆盖。
@@ -186,7 +201,8 @@ describe('BrowserPageSession', () => {
       expect(resize).toHaveBeenCalledWith({ width: 960, height: 720 })
       expect(session.page.viewport).toEqual({ width: 960, height: 720 })
       expect(session.page.epoch).toBe(initialEpoch + 1)
-      expect(closeSignal).not.toHaveBeenCalled()
+      expect(onClose).not.toHaveBeenCalled()
+      viewer.close()
 
       // 旧视口坐标与旧 epoch 被拒绝，新 epoch 内合法坐标放行。
       const outOfBounds = { kind: 'pointer' as const, phase: 'move' as const, buttons: 0, modifiers: 0, x: 1000, y: 100 }

@@ -4,15 +4,16 @@ import { mkdtemp, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { BrowserEnvironmentIssue, BrowserServerSignal, BrowserViewport } from '@keiko/protocol/gateway'
-import { checkSelkiesPort, type SelkiesTarget } from './environment.js'
+import type { BrowserEnvironmentIssue, BrowserViewport } from '@keiko/protocol/gateway'
+import type { SelkiesTarget } from './environment.js'
 import {
   groupExists, terminateProcessGroup,
   type BrowserDiagnosticLogger,
 } from './process.js'
 import {
-  SelkiesSignaling, type BrowserMedia, type MediaConnectOptions, type MediaPeer, type WaylandBrowserDisplay,
-} from './selkies-signaling.js'
+  computeSelkiesVideoBudgetKbps, SelkiesStreamBridge,
+  type BrowserMedia, type MediaViewer, type MediaViewerCallbacks, type WaylandBrowserDisplay,
+} from './selkies-stream.js'
 
 const MAX_OUTPUT_DIAGNOSTIC_CHARS = 4096
 const WAYLAND_SOCKET_NAME = 'wayland-0'
@@ -90,13 +91,12 @@ function attachBoundedOutput(
   }
 }
 
-/** 2.3.0 的原生 Wayland 合成器、UDP 复用与动态分辨率设置；仅绑定私有 Unix socket，不启用额外 TCP 服务。 */
+/** 2.3.0 的原生 Wayland 合成器、纯 WebSockets 传输、原生拥塞控制与总带宽封顶参数；仅绑定私有 Unix socket。 */
 export function selkiesArgs(target: SelkiesTarget, socketPath: string): string[] {
+  const budgetKbps = computeSelkiesVideoBudgetKbps(target.maxBitrateKbps)
   return [
-    '--mode=webrtc', '--enable-dual-mode=false', '--unix-socket=' + socketPath, '--enable-basic-auth=false',
-    '--webrtc-udp-mux-port=' + target.udpPort, '--webrtc-public-ip=' + target.publicIp,
-    '--webrtc-ice-lite=true', '--webrtc-pacer=true', '--turn-host=', '--turn-shared-secret=', '--stun-host=',
-    '--encoder=h264enc', '--framerate=30-30', '--video-bitrate=6000,500-6000', '--rate-control-mode=cbr',
+    '--mode=websockets', '--enable-dual-mode=false', '--unix-socket=' + socketPath, '--enable-basic-auth=false',
+    '--encoder=h264enc', '--framerate=30-30', `--video-bitrate=${budgetKbps},400-${budgetKbps}`, '--rate-control-mode=cbr',
     '--congestion-control=true', '--use-paint-over-quality=true', '--video-paintover-crf=18',
     '--wayland=true', '--wayland-socket-index=0', '--wm=false', '--desktop=false', '--session-switch=false',
     '--enable-resize=true', '--second-screen=false|locked',
@@ -115,12 +115,12 @@ async function isUnixSocket(filePath: string): Promise<boolean> {
   }
 }
 
-/** 一代托管浏览器独享一个 Selkies 原生 Wayland 媒体进程，由浏览器所有者在 Chrome 之前启动并在之后回收。 */
+/** 一代托管浏览器独享一个 Selkies 原生 Wayland + WebSockets 媒体进程，由浏览器所有者在 Chrome 之前启动并在之后回收。 */
 export class SelkiesMedia implements BrowserMedia {
   private directory?: string
   private child?: ChildProcess
   private outputCapture?: BoundedOutputCapture
-  private signaling?: SelkiesSignaling
+  private bridge?: SelkiesStreamBridge
   private viewport: BrowserViewport
   private exited = false
   private stopping = false
@@ -137,7 +137,7 @@ export class SelkiesMedia implements BrowserMedia {
 
   async start(): Promise<WaylandBrowserDisplay> {
     // Linux 的 Unix socket 路径长度有限；独立 0700 目录同时用作 XDG_RUNTIME_DIR 承载私有 wayland-0 套接字。
-    const directory = this.directory = await mkdtemp('/tmp/keiko-rtc-')
+    const directory = this.directory = await mkdtemp('/tmp/keiko-ws-')
     const socketPath = path.join(directory, 'media.sock')
     const waylandSocketPath = path.join(directory, WAYLAND_SOCKET_NAME)
     const master = randomBytes(32).toString('base64url')
@@ -163,7 +163,6 @@ export class SelkiesMedia implements BrowserMedia {
           const output = outputCapture.read()
           this.logger?.log('error', 'ManagedBrowser', 'Selkies 媒体进程运行中异常退出', {
             pid: child.pid,
-            udpPort: this.target.udpPort,
             exitCode,
             signal: signalCode,
             ...(output ? { output } : {}),
@@ -177,33 +176,38 @@ export class SelkiesMedia implements BrowserMedia {
       spawnError = error
       if (!child.pid) exit()
     })
-    const signaling = this.signaling = new SelkiesSignaling(socketPath, master, this.target, () => {
-      // 无法确认撤权时直接终结媒体，不能只断开信令后让已有 UDP 会话继续。
-      if (!this.exited) child.kill('SIGKILL')
-      this.failed('video-capture-failed')
-    })
+    const bridge = this.bridge = new SelkiesStreamBridge(
+      socketPath,
+      master,
+      this.target.maxBitrateKbps,
+      this.viewport,
+      () => {
+        if (!this.exited) child.kill('SIGKILL')
+        this.failed('video-capture-failed')
+      },
+    )
     const deadline = performance.now() + 12_000
     let initialized = false
     let waylandSocketReady = false
-    let lastReadyStatus: number | undefined
+    let lastHealthStatus: number | undefined
     let lastError: string | undefined
     while (!this.exited && performance.now() < deadline) {
       try {
         if (!initialized) {
-          await signaling.initialize()
+          await bridge.initialize()
           initialized = true
           lastError = undefined
         }
-        const status = await signaling.readyStatus()
-        lastReadyStatus = status
+        const status = await bridge.healthStatus()
+        lastHealthStatus = status
         lastError = undefined
         waylandSocketReady = await isUnixSocket(waylandSocketPath)
-        if (status === 204 && waylandSocketReady && !this.exited) {
+        if (status === 200 && waylandSocketReady && !this.exited) {
           this.ready = true
           try {
-            this.viewport = await signaling.primeInitialViewport(this.viewport)
+            this.viewport = await bridge.resize(this.viewport)
           } catch (primeError) {
-            this.logger?.log('warn', 'ManagedBrowser', 'Selkies 初始视口信令预热失败，保留目标视口继续启动', {
+            this.logger?.log('warn', 'ManagedBrowser', 'Selkies 初始视口预热失败，将在首个观看连接接入后继续对齐', {
               viewport: this.viewport,
               error: primeError instanceof Error ? primeError.message : String(primeError),
             })
@@ -217,64 +221,43 @@ export class SelkiesMedia implements BrowserMedia {
           }
         }
       } catch (error) {
-        // 等待本机 socket 建立、Wayland 合成器就绪与 ICE 复用端口绑定，同时保留最后一次探测错误用于诊断。
         lastError = error instanceof Error ? error.message : String(error)
       }
       await delay(100)
     }
     if (this.exited) await outputCapture.waitForEnd(50)
     const output = outputCapture.read()
-    // 区分探测后端口被抢占和一般启动故障；先释放自己的绑定再检查。
     await this.close()
-    const portIssue = await checkSelkiesPort(this.target.udpPort)
     this.logger?.log('error', 'ManagedBrowser', 'Selkies 媒体进程启动超时或失败', {
       pid: child.pid,
-      udpPort: this.target.udpPort,
       exited: this.exited,
       exitCode,
       signal: signalCode,
       initialized,
       waylandSocketReady,
-      ...(lastReadyStatus !== undefined ? { lastReadyStatus } : {}),
+      ...(lastHealthStatus !== undefined ? { lastHealthStatus } : {}),
       ...(spawnError ? { spawnError: spawnError.message } : {}),
       ...(lastError ? { lastError } : {}),
-      ...(portIssue ? { portIssue } : {}),
       ...(output ? { output } : {}),
     })
-    this.failed(portIssue ?? 'selkies-start-failed')
+    this.failed('selkies-start-failed')
     throw new Error('Selkies failed to start')
   }
 
-  connect(send: (message: BrowserServerSignal) => void, end: () => void, options?: MediaConnectOptions): MediaPeer {
-    if (!this.signaling || !this.ready || this.stopping || this.exited) throw new Error('Selkies unavailable')
-    return this.signaling.connect(send, end, options)
+  attachViewer(callbacks: MediaViewerCallbacks): MediaViewer {
+    if (!this.bridge || !this.ready || this.stopping || this.exited) throw new Error('Selkies unavailable')
+    return this.bridge.attachViewer(callbacks)
   }
 
-  /**
-   * 同步目标视口：尚无在线控制端时通过 WebRTC 信令握手预热主屏几何；
-   * 已有在线控制端时直接返回规范化视口，由该控制端的 WebRTC `input` 通道下发 `r,<W>x<H>` 完成实时缩放。
-   */
   async resize(viewport: BrowserViewport): Promise<BrowserViewport> {
-    if (!this.signaling || !this.ready || this.stopping || this.exited) throw new Error('Selkies unavailable')
-    const target = { width: viewport.width, height: viewport.height }
-    if (!this.signaling.hasControllerPeer()) {
-      try {
-        this.viewport = await this.signaling.primeInitialViewport(target)
-        return this.viewport
-      } catch (primeError) {
-        this.logger?.log('warn', 'ManagedBrowser', 'Selkies 预热视口同步失败，将在控制端接入后继续对齐', {
-          viewport: target,
-          error: primeError instanceof Error ? primeError.message : String(primeError),
-        })
-      }
-    }
-    this.viewport = target
+    if (!this.bridge || !this.ready || this.stopping || this.exited) throw new Error('Selkies unavailable')
+    this.viewport = await this.bridge.resize(viewport)
     return this.viewport
   }
 
   async close(): Promise<void> {
     this.stopping = true
-    this.signaling?.close()
+    this.bridge?.close()
     const child = this.child
     try {
       if (child?.pid) {

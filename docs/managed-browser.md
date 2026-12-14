@@ -1,12 +1,12 @@
 # 浏览器使用指南
 
-托管浏览器在 **Linux x64** 上使用 **Selkies 2.3.0 原生 Wayland 合成器 + 原生 WebRTC（H.264）**，无需 `Xvfb` 或 `FFmpeg`。请通过 HTTPS 或 localhost 打开工作台。
+托管浏览器在 **Linux x64** 上使用 **Selkies 2.3.0 原生 Wayland 合成器 + WebSocket（H.264 / WebCodecs）**，无需 `Xvfb`、`FFmpeg` 或公网 UDP 转发。请通过 HTTPS 或 localhost 打开工作台。
 
 从工作台顶栏点击「浏览器」，或在右侧栏的新建标签页中选择「浏览器」。两处入口打开同一个右栏标签，窄屏时通过右侧抽屉显示。
 
 - `browser:view` 可读取状态并观看共享网页，包括已经登录的网站。浏览器已运行时，进入标签就会连接已有画面。
 - 同时持有 `browser:view` 与 `browser:operate` 可启停浏览器并申请接管。浏览器尚未运行时可选「启动并接管」，会按发起者当前面板尺寸初始化远端视口。已有用户在操作时，交接须确认。接管后可点击、拖拽滑块、平滑滚动、输入（含 Mac 访问 Linux 容器自动映射 `Cmd+A/X/Z/Y/F` 与 `Cmd+C` 远端复制回本地、远程光标形态同步），在常驻地址栏输入网址（省略协议时自动补全 `https://`，回环地址自动补全 `http://`），使用后退、前进、刷新/停止，新建、切换或关闭网页标签（点击 `target="_blank"` 链接时自动跟随，关闭最后一个标签会自动新建空白页保活），并回复网页对话框。
-- **自适应浏览器大小**：当前接管操作者在「适应」缩放模式下调整侧栏宽度或切换「展开大视图」时，Web 会防抖将舞台尺寸同步至 Selkies 原生 Wayland 合成器（范围 `320×240`～`1920×1200`，超上限时等比缩小且对齐偶数像素），在不断开 WebRTC、不释放控制的前提下自适应网页视口；只读观看者或手动固定倍率（如 `100%`、`125%`）时不会改动远端分辨率，仍按本地缩放展示。
+- **自适应浏览器大小**：当前接管操作者在「适应」缩放模式下调整侧栏宽度或切换「展开大视图」时，Web 会防抖将舞台尺寸同步至 Selkies 原生 Wayland 合成器（范围 `320×240`～`1920×1200`，超上限时等比缩小且对齐偶数像素），在不断开画面流、不释放控制的前提下自适应网页视口；只读观看者或手动固定倍率（如 `100%`、`125%`）时不会改动远端分辨率，仍按本地缩放展示。
 - 鼠标在网页标签上停留 2 秒后，会看到完整标题和站点。常驻地址栏在观看态与接管态均可查看和复制当前标签的完整网址；浏览器启动时自动隐藏 Chrome for Testing 及 `--no-sandbox` 顶部提示条（`--disable-infobars --test-type=gpu`），确保视口坐标与页面 1:1 对齐。
 - 面板支持常用外壳快捷键：`Alt+L`（或透传的 `Cmd/Ctrl+L`）聚焦地址栏、`Alt+←`/`Alt+→` 后退/前进、`Alt+R`/`F5` 刷新、`Alt+T` 新建标签、`Alt+W` 关闭当前标签、`Alt+F` 切换展开大视图、`Alt++`/`Alt+-`/`Alt+0` 调节或重置画布缩放。
 - 切换右栏标签、收起右栏或关闭浏览器标签会结束本次观看并释放控制。「更多 → 停止共享浏览器」会断开所有观看和控制连接，须有操作权限并确认。
@@ -32,36 +32,20 @@ Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chro
 | macOS Apple Silicon | 可以探测浏览器，尚无对应采集实现，无法启动共享浏览器。Mac 可作为客户端访问 Linux Gateway。 |
 | Windows 11 x64 | 尚未开放托管启动。 |
 
-安装后可用「重新检测」刷新宿主状态。升级时请同步更新 Gateway 和工作台，配置公网入口并检查 UDP 转发。显式设置 `browser.executablePath` 后只检查该路径，修改设置须重启 Gateway。详见[配置参考](./configuration.md#托管浏览器)。
+安装后可用「重新检测」刷新宿主状态。升级时请同步更新 Gateway 和工作台。显式设置 `browser.executablePath` 后只检查该路径，修改设置须重启 Gateway。详见[配置参考](./configuration.md#托管浏览器)。
 
 调试管道由 Gateway 独占。Chrome 优先启用沙箱。Linux 宿主因 AppArmor、内核限制非特权 userns 或容器环境无法启用沙箱时，Gateway 会回退到 `--no-sandbox` 并在 `<dataRoot>/logs/keiko.log` 记录告警。
 
-## Selkies 与 Nginx UDP 转发
+## Selkies 与带宽控制
 
-1. 在 Gateway 所在的 Linux x64 容器或内网主机预装 [Selkies 2.3.0](https://github.com/selkies-project/selkies/releases/tag/2.3.0)。确认运行 Gateway 的账号可执行 `selkies --version`。Keiko 依次检查 `/usr/local/bin/selkies`、`/usr/bin/selkies`、`/opt/selkies/bin/selkies`，其他位置请指定 `browser.selkies.executablePath`。无需另启常驻服务。
-2. 按[浏览器配置](./configuration.md#托管浏览器)填写 Nginx 公网 IP 到 `browser.selkies.publicIp`。`browser.videoBackend` 可省略（固定 `"selkies"`）。公网入口默认 UDP 443，修改时同步修改 Nginx、`publicPort` 和防火墙。改完重启 Gateway。
-3. 保留 HTTPS/WSS 的 TCP 443 代理。Nginx 需启用 stream 模块，在与 `http {}` 同级的 `stream {}` 中增加下列转发。若已有 stream 块，只合并其中的 server 块。示例中内网主机为 `192.168.1.100`，Gateway 实际监听 TCP 16369，媒体监听 UDP 17369。
-
-```nginx
-stream {
-    server {
-        listen 443 udp reuseport;
-        proxy_pass 192.168.1.100:17369;
-        proxy_timeout 120s;
-    }
-}
-```
-
-4. 放通公网 UDP 443，确保该 IP 的 UDP 443 没有被 HTTP/3 或其他服务占用。内网须允许 Nginx 到容器的 UDP 转发和回程。建议只对 Nginx 放行内网媒体端口。内网 UDP 端口始终为实际 Gateway TCP 端口加 1000，如开发环境 16370 → 17370。更改 Gateway 端口后同步调整 `proxy_pass`。
-5. 在设置中重新检测并启动浏览器。工具栏展开「WebRTC」可查看选中路径的 UDP 端口、帧率、接收码率、网络往返、每帧解码耗时、丢包率和丢帧。静止时帧率可降至 0。网络往返只反映网络路径，端到端操作延迟需另测。
-
-Gateway 在私有 Unix socket 上管理 Selkies 的只读观看授权、信令以及短生命周期的内部动态分辨率同步，重写 SDP 与增量 ICE 候选为公网入口。无需对外开放 Selkies 管理端口。按键、滚轮、粘贴与主动复制继续通过 Keiko 的控制连接和 CDP 处理。Selkies 的桌面控制、剪贴板、文件传输、命令、音频、麦克风、摄像头和手柄均关闭。
-
-画面支持动态视口（默认 `1280×800`，范围 `320×240`～`1920×1200`）、30 FPS、H.264，按硬件能力选择 NVENC、VA-API 或软件编码。启用 ICE-lite、UDP 单端口复用、拥塞控制和发送节奏控制，目标码率范围为 0.5～6 Mbps，静止精修 CRF 为 18。多人共用编码器，较慢观看者可能影响其他人的清晰度。实际流量还包含协议开销和探测包。WebRTC 不使用 TURN，网络完全封锁 UDP 时无法建立画面。
+1. 在 Gateway 所在的 Linux x64 容器或内网主机预装 [Selkies 2.3.0](https://github.com/selkies-project/selkies/releases/tag/2.3.0)。确认运行 Gateway 的账号可执行 `selkies --version`。Keiko 依次检查 `/usr/local/bin/selkies`、`/usr/bin/selkies`、`/opt/selkies/bin/selkies`，其他位置请指定 `browser.selkies.executablePath`。无需另启常驻服务，也无需开放 UDP 端口或配置公网 IP。
+2. 画面流与控制输入统一复用 Gateway 现有 HTTPS/WSS 端口。在设置中点击「重新检测」并启动浏览器后，工具栏展开「视频流」可查看解码帧率、接收码率、当前单路码率上限、总出口硬顶、每帧解码耗时与丢帧数。静止时帧率可降至 0。
+3. Gateway 在私有 Unix socket 上代理 Selkies 的 WebSocket 视频流：只向下游转发 H.264 视频帧与测速包，只向上游透传浏览器的真实帧渲染确认（`CLIENT_FRAME_ACK`）。按键、滚轮、粘贴与主动复制继续通过 Keiko 的控制连接和 CDP 处理。Selkies 的桌面控制、剪贴板、文件传输、命令、音频、麦克风、摄像头和手柄均关闭。
+4. 画面支持动态视口（默认 `1280×800`，范围 `320×240`～`1920×1200`）、30 FPS、H.264（按硬件能力选择 NVENC、VA-API 或软件编码）、CBR 码率控制与静止精修 CRF 18。总出口硬顶默认 `5000` kbps（5 Mbps，可在 `browser.selkies.maxBitrateKbps` 调整），内部预留约 12% 协议余量，多人同时观看时按人数均分单路码率上限；保留 Selkies 原生 WebSocket 拥塞控制在上限内按真实网络状况自适应调速。
 
 ## HTTPS 反向代理
 
-信令及控制 WebSocket、状态 SSE 和管理 HTTP 使用同一 Gateway 端口与 `gateway.basePath`。用精确的公开页面 Origin（如 `https://keiko.example.com`）配置 `gateway.controlUi.allowedOrigins`，省略 `basePath` 部分。直接访问时，浏览器票据和升级默认信任 Gateway 自身监听端口的 HTTP 回环来源。开发模式下，回环监听的 Gateway 也信任 Vite 默认端口 `16270` 上的 `localhost`、`127.0.0.1` 和 `[::1]` HTTP 来源。自定义开发端口或反向代理需配置实际来源。
+画面及控制 WebSocket、状态 SSE 和管理 HTTP 使用同一 Gateway 端口与 `gateway.basePath`。用精确的公开页面 Origin（如 `https://keiko.example.com`）配置 `gateway.controlUi.allowedOrigins`，省略 `basePath` 部分。直接访问时，浏览器票据和升级默认信任 Gateway 自身监听端口的 HTTP 回环来源。开发模式下，回环监听的 Gateway 也信任 Vite 默认端口 `16270` 上的 `localhost`、`127.0.0.1` 和 `[::1]` HTTP 来源。自定义开发端口或反向代理需配置实际来源。
 
 若 `basePath` 为 `/tools/keiko`，在 Nginx 的 `http` 块使用 `map`，在相应 HTTPS 虚拟主机配置该前缀。保持原请求路径和 Origin，转发升级头与 `Sec-WebSocket-Protocol`，关闭响应缓冲。空闲超时应长于 Gateway 的 20 秒心跳间隔。
 
@@ -89,12 +73,11 @@ location /tools/keiko/ {
 ## 排查
 
 - 在 Linux x64 上未找到浏览器时，可在工作台安装内置 Chrome，或在宿主手动安装兼容浏览器后点击「重新检测」。
-- 未配置 `browser.selkies` 时会提示缺少公网 IP。配置后重启 Gateway。
-- Selkies 端口越界时需将 Gateway 端口调至 64535 以内。若端口被占用，请释放诊断中的 UDP 端口并重新检测。若只有信令连通，检查公网 IP、UDP 放行、HTTP/3 冲突及内网转发目标。
+- 未找到 Selkies 2.3.0 时，确认已安装 `selkies` 2.3.0 或通过 `browser.selkies.executablePath` 指定绝对路径并重启 Gateway。
 - 缺少浏览器动态共享库时，按面板提示补齐依赖后点击「重新检测」。
-- 远端普通 HTTP 页面、缺少 WebRTC 或无法解码 H.264 的客户端无法播放画面。请用支持 H.264 的浏览器通过 HTTPS 打开工作台。
+- 远端普通 HTTP 页面或不支持 WebCodecs H.264 解码的客户端无法播放画面。请用支持 WebCodecs 的现代浏览器通过 HTTPS 或 localhost 打开工作台。
 - Selkies 意外退出会回收整代托管浏览器，排查 `<dataRoot>/logs/keiko.log` 中的 Selkies 诊断日志后重新检测并启动。
-- 探测通过但画面无法连接时，检查 HTTPS、完整路径、精确 Origin 和代理的 WebSocket 转发。状态 SSE 与画面连接分别建立。
+- 探测通过但画面无法连接时，检查 HTTPS、完整路径、精确 Origin 和反代的 WebSocket 升级转发。状态 SSE 与画面连接分别建立。
 - Chrome 异常退出时，Keiko 会断开画面并检查受管进程组。未能确认退出时可尝试「重试回收」。遇到残留的进程占用记录，由 Gateway 主机管理员确认旧实例及其受管进程已经退出后再处理。
 
 各平台的实测范围和未验收项见[平台验证记录](./specs/managed-browser-platform-validation.md)。

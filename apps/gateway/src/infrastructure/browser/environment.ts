@@ -1,13 +1,13 @@
 import { execFile } from 'node:child_process'
-import { createSocket } from 'node:dgram'
 import { constants } from 'node:fs'
 import { access, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir, release } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import type {
-  BrowserCandidateView, BrowserEnvironmentDiagnostics,
-  BrowserEnvironmentIssue, BrowserProduct, BrowserSelectionView, BrowserSelkiesSettings,
+import {
+  BROWSER_SELKIES_DEFAULT_MAX_BITRATE_KBPS,
+  type BrowserCandidateView, type BrowserEnvironmentDiagnostics,
+  type BrowserEnvironmentIssue, type BrowserProduct, type BrowserSelectionView, type BrowserSelkiesSettings,
 } from '@keiko/protocol/gateway'
 import { MANAGED_BROWSER_CANDIDATE_ID } from './catalog.js'
 import { readInstalledManagedBrowser } from './installer.js'
@@ -61,18 +61,15 @@ export interface DiscoveredBrowserCandidate {
   readonly missingLibraries?: readonly string[]
 }
 
-/** 仅在监听完成后传入实际端口，避免使用配置中的占位端口。 */
+/** 探测本机 Selkies 2.3.0 所需的可选配置，不再依赖端口或公网 IP。 */
 export interface SelkiesProbe {
   readonly settings?: BrowserSelkiesSettings
-  readonly gatewayPort: number
 }
 
-/** 已校验的本机可执行文件与本次运行派生的内外网端口。 */
+/** 已校验的本机 Selkies 可执行文件与总公网出口带宽硬上限（kbps）。 */
 export interface SelkiesTarget {
   readonly executable: string
-  readonly udpPort: number
-  readonly publicIp: string
-  readonly publicPort: number
+  readonly maxBitrateKbps: number
 }
 
 /** 内部探测结果：同时包含对外脱敏诊断与内部候选可执行路径。 */
@@ -355,31 +352,10 @@ async function inspectLinuxExecutable(
   return { executable, matched, version: parsed.version }
 }
 
-/** 内网 UDP 只从 Gateway 最终端口派生，越界时不给系统分配随机端口。 */
-export function selkiesUdpPort(port: number): number | null {
-  return Number.isInteger(port) && port > 0 && port <= 64535 ? port + 1000 : null
-}
-
-/** 临时独占绑定，检查结束即释放。进程启动时仍会再次确认实际绑定结果。 */
-export function checkSelkiesPort(port: number): Promise<BrowserEnvironmentIssue | undefined> {
-  return new Promise(resolve => {
-    const socket = createSocket('udp4')
-    socket.once('error', (error: NodeJS.ErrnoException) => {
-      socket.close()
-      resolve(error.code === 'EADDRINUSE' ? 'selkies-udp-port-in-use' : 'selkies-udp-bind-failed')
-    })
-    socket.bind(port, '0.0.0.0', () => socket.close(() => resolve(undefined)))
-  })
-}
-
-/** 只接受 2.3.0 的信令和权限模型，显式路径失败不改选其他版本。 */
-export async function detectSelkies({ settings, gatewayPort }: SelkiesProbe) {
-  const udpPort = selkiesUdpPort(gatewayPort)
-  const publicPort = settings?.publicPort ?? 443
+/** 只接受 2.3.0 的原生 Wayland 与 WebSockets 协议，显式路径失败不改选其他版本。 */
+export async function detectSelkies({ settings }: SelkiesProbe = {}) {
+  const maxBitrateKbps = settings?.maxBitrateKbps ?? BROWSER_SELKIES_DEFAULT_MAX_BITRATE_KBPS
   const issues: BrowserEnvironmentIssue[] = []
-  if (!settings) issues.push('selkies-public-ip-missing')
-  const issue = udpPort === null ? 'selkies-udp-port-invalid' : await checkSelkiesPort(udpPort)
-  if (issue) issues.push(issue)
   let version: string | null = null
   let target: SelkiesTarget | undefined
   const paths = settings?.executablePath ? [settings.executablePath] : ['/usr/local/bin/selkies', '/usr/bin/selkies', '/opt/selkies/bin/selkies']
@@ -396,13 +372,13 @@ export async function detectSelkies({ settings, gatewayPort }: SelkiesProbe) {
       version ??= detectedVersion
       if (detectedVersion !== '2.3.0') continue
       version = detectedVersion
-      if (settings && udpPort && !issue) target = { executable, udpPort, publicIp: settings.publicIp, publicPort }
+      target = { executable, maxBitrateKbps }
       break
     } catch { /* 继续探测标准安装位置。 */ }
   }
   if (!version) issues.push('selkies-not-found')
   else if (version !== '2.3.0') issues.push('selkies-version-unsupported')
-  return { target, issues, diagnostics: { version, udpPort, publicPort } }
+  return { target, issues, diagnostics: { version, maxBitrateKbps } }
 }
 
 async function discoverLinuxBrowser(

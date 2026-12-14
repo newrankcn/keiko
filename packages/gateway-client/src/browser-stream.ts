@@ -1,29 +1,64 @@
 import {
-  BROWSER_CONTROL_MAX_BYTES, BROWSER_INPUT_TEXT_MAX_BYTES, BROWSER_STREAM_PROTOCOL,
-  BROWSER_TICKET_PROTOCOL_PREFIX, isBrowserCursorStyle,
-  type BrowserClientSignal, type BrowserServerSignal, type BrowserControlInput, type BrowserCursorStyle, type BrowserStreamCodec,
-  type BrowserStreamError, type BrowserStreamTicket,
+  BROWSER_BINARY_FRAME_PADDING, BROWSER_BINARY_FRAME_VIDEO, BROWSER_CONTROL_MAX_BYTES,
+  BROWSER_INPUT_TEXT_MAX_BYTES, BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX,
+  BROWSER_VIDEO_FRAME_HEADER_BYTES, BROWSER_VIDEO_FRAME_MAX_BYTES, isBrowserCursorStyle,
+  type BrowserControlInput, type BrowserCursorStyle, type BrowserStreamCodec,
+  type BrowserStreamError, type BrowserStreamFrameAck, type BrowserStreamStats,
+  type BrowserStreamTicket, type BrowserVideoFrameHeader,
 } from '@keiko/protocol/gateway'
 
 const MAX_SERVER_MESSAGE_CHARS = BROWSER_INPUT_TEXT_MAX_BYTES * 2 + 256
 const textEncoder = new TextEncoder()
 
-/** 回调来自当前控制连接。业务状态另由鉴权 SSE 提供，视频画面走独立 WebRTC。 */
+/** 已解析完成的单个 H.264 二进制画面帧及其页代际、几何元数据。 */
+export interface BrowserVideoFrame {
+  readonly header: BrowserVideoFrameHeader
+  readonly data: Uint8Array
+}
+
+/** 回调来自当前单路画面与控制连接。业务状态另由鉴权 SSE 提供。 */
 export interface BrowserFrameOptions {
   readonly onOpen: () => void
   readonly onClose: () => void
   readonly onError: (error: BrowserStreamError) => void
+  readonly onFrame?: (frame: BrowserVideoFrame) => void
+  readonly onPadding?: (bytes: number) => void
+  readonly onStats?: (stats: BrowserStreamStats) => void
   readonly onCursor?: (cursor: BrowserCursorStyle) => void
   readonly onClipboard?: (text: string) => void
 }
 
-/** 一次票据对应一个画面连接，关闭后重新获取票据。 */
+/** 一次票据对应一个画面与控制连接，关闭后重新获取票据。 */
 export interface BrowserFrameConnection {
   readonly open: boolean
   readonly codec: BrowserStreamCodec
   /** 仅写连接可投递当前页面代际的有界输入，返回是否进入发送缓冲。 */
   send(input: BrowserControlInput): boolean
+  /** 观看与写连接均可回传帧渲染确认，供 Selkies 原生拥塞控制估算公网队列与往返。 */
+  sendAck(frameId: number, heldMs?: number): boolean
   close(): void
+}
+
+/** 解析 Keiko 16 字节大端二进制视频帧头；格式不合法或越界返回 null。 */
+export function parseBrowserVideoFrame(buffer: ArrayBuffer): BrowserVideoFrame | null {
+  if (buffer.byteLength <= BROWSER_VIDEO_FRAME_HEADER_BYTES || buffer.byteLength > BROWSER_VIDEO_FRAME_MAX_BYTES) {
+    return null
+  }
+  const view = new DataView(buffer)
+  if (view.getUint8(0) !== BROWSER_BINARY_FRAME_VIDEO) return null
+  const flags = view.getUint8(1)
+  if ((flags >> 4) !== 1) return null
+  const keyFrame = (flags & 0x0f) === 1
+  const frameId = view.getUint16(2, false)
+  const pageEpoch = view.getUint32(4, false)
+  const width = view.getUint16(8, false)
+  const height = view.getUint16(10, false)
+  const stripeY = view.getUint16(12, false)
+  if (!pageEpoch || !width || !height) return null
+  return {
+    header: { codec: 'h264', keyFrame, frameId, pageEpoch, width, height, stripeY },
+    data: new Uint8Array(buffer, BROWSER_VIDEO_FRAME_HEADER_BYTES),
+  }
 }
 
 /** 保留 Gateway 基础路径，仅在子协议列表中提交票据。 */
@@ -50,51 +85,25 @@ function openSocket(
   return { socket, close }
 }
 
-/** 只交换托管浏览器的媒体协商消息，输入仍由 BrowserFrameConnection 独占。 */
-export interface BrowserSignalingOptions {
-  readonly onSignal: (message: BrowserServerSignal) => void
-  readonly onClose: () => void
-}
-
-/** 与一次 WebRTC 协商绑定，发送失败时需重新申请票据。 */
-export interface BrowserSignalingConnection {
-  send(signal: BrowserClientSignal): boolean
-  close(): void
-}
-
-/** 使用独立的只读信令票据，异常帧、二进制或非协商消息立即断开。 */
-export function connectBrowserSignaling(
-  endpoint: URL, ticket: BrowserStreamTicket, options: BrowserSignalingOptions, signal?: AbortSignal,
-): BrowserSignalingConnection {
-  const { socket, close } = openSocket(endpoint, ticket, { onOpen: () => undefined, onClose: options.onClose }, signal)
-  socket.addEventListener('message', event => {
-    if (typeof event.data !== 'string' || event.data.length > 64 * 1024) return close()
-    try {
-      const message = JSON.parse(event.data) as BrowserServerSignal
-      if ((message.type === 'offer' && typeof message.sdp === 'string') ||
-          (message.type === 'ice' && typeof message.ice?.candidate === 'string')) options.onSignal(message)
-      else close()
-    } catch { close() }
-  })
-  return {
-    send(message) {
-      if (socket.readyState !== WebSocket.OPEN || socket.protocol !== BROWSER_STREAM_PROTOCOL) return false
-      const text = JSON.stringify(message)
-      if (textEncoder.encode(text).length > BROWSER_CONTROL_MAX_BYTES) return false
-      socket.send(text)
-      return true
-    },
-    close,
-  }
-}
-
-/** 控制与观看连接仅收发受控文本消息与心跳，拒绝任何二进制视频载荷。 */
+/** 单路连接同时承载下行 H.264 二进制画面、文本状态事件以及上行控制输入与帧确认。 */
 export function connectBrowserFrames(
   endpoint: URL, ticket: BrowserStreamTicket, options: BrowserFrameOptions, signal?: AbortSignal,
 ): BrowserFrameConnection {
   const { socket, close } = openSocket(endpoint, ticket, options, signal)
   socket.addEventListener('message', event => {
     const data: unknown = event.data
+    if (data instanceof ArrayBuffer) {
+      if (data.byteLength < 1 || data.byteLength > BROWSER_VIDEO_FRAME_MAX_BYTES) return close()
+      const tag = new Uint8Array(data, 0, 1)[0]
+      if (tag === BROWSER_BINARY_FRAME_PADDING) {
+        options.onPadding?.(data.byteLength)
+        return
+      }
+      const frame = parseBrowserVideoFrame(data)
+      if (!frame) return close()
+      options.onFrame?.(frame)
+      return
+    }
     if (typeof data !== 'string' || data.length > MAX_SERVER_MESSAGE_CHARS) return close()
     try {
       const parsed = JSON.parse(data) as Record<string, unknown> | null
@@ -106,6 +115,16 @@ export function connectBrowserFrames(
       } else if (parsed.type === 'clipboard' && typeof parsed.text === 'string' &&
           textEncoder.encode(parsed.text).length <= BROWSER_INPUT_TEXT_MAX_BYTES) {
         options.onClipboard?.(parsed.text)
+      } else if (parsed.type === 'stats' &&
+          typeof parsed.targetBitrateKbps === 'number' && Number.isFinite(parsed.targetBitrateKbps) &&
+          typeof parsed.maxBitrateKbps === 'number' && Number.isFinite(parsed.maxBitrateKbps) &&
+          typeof parsed.viewerCount === 'number' && Number.isInteger(parsed.viewerCount) && parsed.viewerCount >= 0) {
+        options.onStats?.({
+          type: 'stats',
+          targetBitrateKbps: parsed.targetBitrateKbps,
+          maxBitrateKbps: parsed.maxBitrateKbps,
+          viewerCount: parsed.viewerCount,
+        })
       } else {
         close()
       }
@@ -119,6 +138,15 @@ export function connectBrowserFrames(
       const message = JSON.stringify(input)
       if (textEncoder.encode(message).length > BROWSER_CONTROL_MAX_BYTES) return false
       socket.send(message)
+      return true
+    },
+    sendAck(frameId, heldMs) {
+      if (!this.open || !Number.isInteger(frameId) || frameId < 0 || frameId > 0xffff) return false
+      if (socket.bufferedAmount >= BROWSER_CONTROL_MAX_BYTES) return false
+      const payload: BrowserStreamFrameAck = heldMs !== undefined && Number.isFinite(heldMs) && heldMs >= 0
+        ? { type: 'ack', frameId, heldMs: Math.min(60_000, Math.round(heldMs)) }
+        : { type: 'ack', frameId }
+      socket.send(JSON.stringify(payload))
       return true
     },
     close,

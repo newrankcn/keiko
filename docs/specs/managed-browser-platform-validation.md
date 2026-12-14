@@ -1,14 +1,14 @@
 # 托管浏览器一期平台验证
 
-当前画面仅使用 **Selkies 2.3.0 原生 Wayland + WebRTC（H.264）**（已移除 `Xvfb` 与 `FFmpeg` 路径）。Linux x64 原生 Wayland 合成器、动态视口缩放与提示条隐藏仍待目标 Linux/LXC 实机验收。macOS 暂无对应采集实现，Windows 启动入口当前返回 `platform-unverified`。配置与反代说明见[托管浏览器使用指南](../managed-browser.md)。
+当前画面仅使用 **Selkies 2.3.0 原生 Wayland + WebSockets（H.264 / WebCodecs）**（已移除 `Xvfb`、`FFmpeg` 与 WebRTC/UDP 路径）。Linux x64 原生 Wayland 合成器、WebSocket 视频推流、5 Mbps 总出口封顶自适应、动态视口缩放与提示条隐藏仍待目标 Linux/LXC 实机验收。macOS 暂无对应采集实现，Windows 启动入口当前返回 `platform-unverified`。配置与反代说明见[托管浏览器使用指南](../managed-browser.md)。
 
-## Selkies 2.3.0 原生 Wayland 验收清单
+## Selkies 2.3.0 原生 Wayland WebSockets 验收清单
 
-本地测试通过临时 UDP 绑定、Unix socket 上的模拟 Selkies（含 `wayland-0` 套接字就绪、`/api/websockets` 动态 `resize` 与令牌撤销）和模拟 RTC 客户端覆盖端口占用、严格只读握手、SDP/ICE 映射、授权撤销、首帧超时及资源回收。下列实机结果尚待填写。
+本地测试通过 Unix socket 上的模拟 Selkies（含 `wayland-0` 套接字就绪、`/api/health`、`/api/websockets` `0x04` 视频帧、`CLIENT_FRAME_ACK`、多人均分 5 Mbps 上限 `vb,<kbps>` 与动态 `r,<W>x<H>`）覆盖鉴权、帧打包与资源回收。下列实机结果尚待填写。
 
-1. 在目标 Linux x64 / LXC 上以普通用户启动 Gateway。确认无需安装 `Xvfb` 或 `FFmpeg` 即可通过环境探测。核对生产、开发、自定义端口分别派生 UDP 17369、17370、21000。验证端口占用和越界时工作台其他功能可用。确认启动时先创建 Selkies 原生 Wayland 合成器（`wayland-0`）再拉起 Chrome（`--ozone-platform=wayland --kiosk --disable-infobars --test-type=gpu`），停止、空闲回收和 Gateway 退出后按“先 Chrome 后 Selkies”顺序释放端口及进程。
-2. 在外网通过 HTTPS 和 Nginx UDP 443 打开工作台。检查初始启动按面板尺寸初始化视口、顶部无 Chrome for Testing / `--no-sandbox` 提示条、WebRTC 选中地址与端口、H.264 画面及本地光标。拖动右侧栏宽度或切换「展开大视图」时确认远端分辨率平滑自适应且不中断 WebRTC、不闪黑，点击坐标在各种尺寸下均准确命中目标；切换为固定缩放倍率（如 100%）时确认不再改动远端分辨率。
-3. 阻断 UDP 时应显示诊断，恢复后重新连接。切换网页、回复对话框及重新接管后确认输入落在正确页面。
+1. 在目标 Linux x64 / LXC 上以普通用户启动 Gateway。确认无需配置 `publicIp`、无需开放 UDP 端口、无需 `Xvfb` 或 `FFmpeg` 即可通过环境探测。确认启动时先创建 Selkies 原生 Wayland 合成器（`wayland-0`）再拉起 Chrome（`--ozone-platform=wayland --kiosk --disable-infobars --test-type=gpu`），停止、空闲回收和 Gateway 退出后按“先 Chrome 后 Selkies”顺序释放资源及进程。
+2. 在外网通过纯 HTTPS/WSS 打开工作台。检查初始启动按面板尺寸初始化视口、顶部无 Chrome for Testing / `--no-sandbox` 提示条、WebCodecs H.264 画面及本地光标；展开「视频流」核对帧率、接收码率、单路上限与总硬顶（默认 5 Mbps）。拖动右侧栏宽度或切换「展开大视图」时确认远端分辨率平滑自适应且不中断连接、不闪黑，点击坐标在各种尺寸下均准确命中目标；切换为固定缩放倍率（如 100%）时确认不再改动远端分辨率。
+3. 核对单人连续滚动时接收码率不超过 5 Mbps，两人同时观看时单路码率上限自动降半（合计仍不超过 5 Mbps），退出一人后自动恢复。切换网页、回复对话框及重新接管后确认输入落在正确页面。
 4. 用两个账号同时观看并交接，确认只读者不能输入且调整自己侧栏宽度不会改动远端分辨率。移除一人的观看权限或退出登录，确认该客户端收不到新画面，另一客户端仍能观看。复测慢连接加入时的清晰度与操作体验。
 5. 使用有明显刻度和细小文字的长页，录制同一客户端上滚轮事件标记与实际显示的首个对应画面。记录网络、机器和编码器信息，以逐帧时间差统计 P50、P95，辅以面板帧率和丢帧数。持续滚动 30 秒后停止，观察位置稳定与文字恢复清晰时间。网络 RTT 不能替代操作到画面显示的测量。
 

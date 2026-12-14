@@ -26,13 +26,9 @@ const issueLabels: Record<BrowserEnvironmentIssue, string> = {
   'executable-invalid': '请检查 Gateway 的 browser.executablePath。',
   'browser-incompatible': '浏览器版本、签名或安装布局未通过校验（须 136 及以上官方版本）。',
   'interactive-session-required': '请从 Gateway 主机上当前登录用户的图形会话启动 Keiko。',
-  'selkies-public-ip-missing': '请在 keiko.json 的 browser.selkies.publicIp 中填写 Nginx 公网 IP，再重启 Gateway。',
   'selkies-not-found': '未找到可用的 Selkies 2.3.0，请预装或检查 browser.selkies.executablePath。',
   'selkies-version-unsupported': '当前仅支持 Selkies 2.3.0，请检查已安装版本。',
-  'selkies-udp-port-invalid': 'Gateway 实际监听端口加 1000 后超出 UDP 范围，请将监听端口调至 64535 以内。',
-  'selkies-udp-port-in-use': 'Selkies 的内网 UDP 端口被占用，请释放端口后重新检测。',
-  'selkies-udp-bind-failed': '无法绑定 Selkies 内网 UDP 端口，请检查网络与进程权限。',
-  'selkies-start-failed': 'Selkies 启动或初始化失败，请检查原生 Wayland 运行环境、编码器与端口配置。',
+  'selkies-start-failed': 'Selkies 启动或初始化失败，请检查原生 Wayland 运行环境与编码器。',
   'video-capture-unavailable': '当前宿主平台不支持托管浏览器画面采集，请使用 Linux x64 Gateway。',
   'video-capture-failed': 'H.264 采集中断，请停止并重新启动共享浏览器。',
   'sandbox-unavailable': '浏览器沙箱未通过校验（请使用非 root 普通用户运行 Gateway，并确认系统支持 Chrome 沙箱）。',
@@ -101,8 +97,7 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
       {hasH264 && ' · H.264'}
     </p>
     {environment.selkies && <p>
-      Selkies {environment.selkies.version ?? '未检测到'} · WebRTC · 公网 UDP {environment.selkies.publicPort}
-      {' → 内网 UDP '}{environment.selkies.udpPort ?? '无效'}
+      Selkies {environment.selkies.version ?? '未检测到'} · WebSocket · 总带宽上限 {(environment.selkies.maxBitrateKbps / 1000).toFixed(1)} Mbps
     </p>}
     {issues.map(issue => <p key={issue}>{issueLabels[issue]}</p>)}
     {missingLibraries && missingLibraries.length > 0 && (

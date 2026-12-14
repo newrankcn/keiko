@@ -32,7 +32,7 @@ function runningBrowser(owner: BrowserStateView['owner'] = { kind: 'idle', epoch
     videoBackend: 'selkies',
     environment: {
       platform: 'linux', arch: 'x64', osVersion: null, browser: null, browsers: [],
-      videoCodecs: ['h264'], issues: [], selkies: { version: '2.3.0', udpPort: 17369, publicPort: 443 },
+      videoCodecs: ['h264'], issues: [], selkies: { version: '2.3.0', maxBitrateKbps: 5000 },
     },
     install: {
       status: 'idle', source: 'china', customSourceConfigured: false, supported: false,

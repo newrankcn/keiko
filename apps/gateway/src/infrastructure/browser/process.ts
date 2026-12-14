@@ -11,7 +11,7 @@ import { BrowserAccessError } from './access.js'
 import { BrowserCdpPipe } from './cdp-pipe.js'
 import type { BrowserCdpTransport } from './cdp-pipe.js'
 import { detectLinuxSandboxPolicy } from './environment.js'
-import type { WaylandBrowserDisplay } from './selkies-signaling.js'
+import type { WaylandBrowserDisplay } from './selkies-stream.js'
 
 const SUPPORTED_PRODUCT = /^(?:Chrome|Edg|Chromium)\/(\d+)(?:\.\d+){3}$/
 const MAX_STDERR_DIAGNOSTIC_CHARS = 4096

@@ -157,10 +157,11 @@ import type { ExtensionClientCallRequest, ExtensionClientCallResponse, Extension
 import { GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, SKILL_UPLOAD_LIMITS, getGatewayHttpErrorName, isGatewayResponse } from '@keiko/protocol/gateway'
 import type { BrowserOpenInput, BrowserReleaseInput, BrowserStateView, BrowserStreamInput, BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult, InstallManagedBrowserInput, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
 import {
-  connectBrowserFrames, connectBrowserSignaling, type BrowserFrameConnection, type BrowserFrameOptions,
-  type BrowserSignalingConnection, type BrowserSignalingOptions,
+  connectBrowserFrames,
+  type BrowserFrameConnection, type BrowserFrameOptions,
 } from './browser-stream.js'
-export type { BrowserFrameConnection, BrowserFrameOptions, BrowserSignalingConnection, BrowserSignalingOptions } from './browser-stream.js'
+export { parseBrowserVideoFrame } from './browser-stream.js'
+export type { BrowserFrameConnection, BrowserFrameOptions, BrowserVideoFrame } from './browser-stream.js'
 
 /** Gateway HTTP 端点和客户端身份。 */
 export interface GatewayEndpoint {
@@ -189,7 +190,7 @@ export interface CredentialProvider {
 function requireBrowserState(state: BrowserStateView): BrowserStateView {
   if (!state || state.videoBackend !== 'selkies' ||
       !state.install || (state.environment !== null && !Array.isArray(state.environment?.videoCodecs)) ||
-      (state.status === 'running' && !state.environment?.selkies?.publicPort)) {
+      (state.status === 'running' && !state.environment?.selkies?.maxBitrateKbps)) {
     throw new GatewayConnectionError('托管浏览器协议不匹配，请同步更新 Gateway 和工作台。', 'GATEWAY_PROTOCOL_MISMATCH')
   }
   return state
@@ -387,23 +388,6 @@ export class KeikoGatewayClient {
       throw new GatewayConnectionError('浏览器画面模式不匹配或 Gateway 未提供 H.264', 'GATEWAY_PROTOCOL_MISMATCH')
     }
     return connectBrowserFrames(endpoint, ticket, options, signal)
-  }
-
-  /** 仅在页面已建立观看或接管连接后申请 WebRTC 信令，重连必须重新取票。 */
-  async connectManagedBrowserSignaling(
-    clientId: string, options: BrowserSignalingOptions, signal?: AbortSignal,
-  ): Promise<BrowserSignalingConnection> {
-    const page = (globalThis as { location?: { href: string } }).location
-    const endpoint = new URL(this.endpoint.baseUrl + '/v1/browser/webrtc/signaling', page?.href)
-    const input: BrowserStreamTicketInput = { purpose: 'signaling', mode: 'view', clientId }
-    const ticket = await this.request<BrowserStreamTicket>('/v1/browser/tickets', {
-      method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
-    })
-    signal?.throwIfAborted()
-    if (ticket.purpose !== 'signaling' || ticket.mode !== 'view' || ticket.codec !== 'h264') {
-      throw new GatewayConnectionError('Gateway 未提供只读 WebRTC 信令票据', 'GATEWAY_PROTOCOL_MISMATCH')
-    }
-    return connectBrowserSignaling(endpoint, ticket, options, signal)
   }
 
   /** 接收有界的浏览器状态全量快照；调用方控制重新订阅及退出。 */

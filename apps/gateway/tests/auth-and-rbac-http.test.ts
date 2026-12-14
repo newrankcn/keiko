@@ -329,7 +329,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     const prefix = '/tools/keiko'
     const origin = 'https://console.example'
     const otherOrigin = 'https://another.example'
-    const fixture = createManagedBrowserFixture({ selkies: { publicIp: '203.0.113.10' } })
+    const fixture = createManagedBrowserFixture({})
     cleanups.push(() => { env.db.close(); fs.rmSync(env.dir, { recursive: true, force: true }) })
     const app = await buildServer({ ...env.serverDeps, managedBrowser: fixture.browser, gatewayAccess: {
       basePath: prefix, controlUi: { allowedOrigins: [origin, otherOrigin] },
@@ -394,7 +394,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(await rejectedBrowserUpgrade(http('stream'), original, otherOrigin)).toBe(401)
     expect(await rejectedBrowserUpgrade(http('stream'), original, origin)).toBe(401)
     const shared = await issue(observer.login, view)
-    const secondFixture = createManagedBrowserFixture({ selkies: { publicIp: '203.0.113.10' } })
+    const secondFixture = createManagedBrowserFixture({})
     const second = await buildServer({ ...env.serverDeps, requireAuth: true, managedBrowser: secondFixture.browser,
       gatewayAccess: { controlUi: { allowedOrigins: [origin] } },
     })
@@ -444,7 +444,13 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       pageEpoch: epoch, action: { kind: 'text', text },
     }))
     const stale = Promise.withResolvers<string>()
-    writer.socket.addEventListener('message', e => { if (typeof e.data === 'string') stale.resolve(e.data) })
+    // 控制连接同时会收到 stats 等下行文本消息，需按类型过滤出本次过期代际的错误响应。
+    writer.socket.addEventListener('message', e => {
+      if (typeof e.data !== 'string') return
+      let message: { type?: string }
+      try { message = JSON.parse(e.data) as { type?: string } } catch { return }
+      if (message.type === 'error') stale.resolve(e.data)
+    })
     sendText(writer.socket, '旧页面', pageEpoch - 1)
     expect(JSON.parse(await stale.promise)).toMatchObject({ type: 'error', code: 'BROWSER_PAGE_CHANGED' })
     sendText(writer.socket, '中文纯文本')

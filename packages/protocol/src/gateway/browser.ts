@@ -7,14 +7,19 @@ export type BrowserDownloadSource = 'china' | 'global'
 /** 内置托管浏览器在线安装任务状态。 */
 export type BrowserInstallStatus = 'idle' | 'downloading' | 'verifying' | 'extracting' | 'failed'
 
-/** 托管浏览器使用 Selkies 原生 Wayland + WebRTC 推流；保留字段以便协议版本校验与历史配置兼容。 */
+/** 托管浏览器使用 Selkies 原生 Wayland + WebSocket 推流；保留字段以便协议版本校验与历史配置兼容。 */
 export type BrowserVideoBackend = 'selkies'
 
-/** 媒体入口指向反代的公网 UDP 地址。内网端口始终从实际监听端口派生。 */
+/** 托管浏览器默认总出口带宽硬上限（kbps，对应 5 Mbps）及允许配置区间。 */
+export const BROWSER_SELKIES_DEFAULT_MAX_BITRATE_KBPS = 5000
+export const BROWSER_SELKIES_MIN_BITRATE_KBPS = 500
+export const BROWSER_SELKIES_MAX_BITRATE_KBPS = 20_000
+
+/** Selkies 原生 Wayland + WebSocket 可选宿主配置；省略整段即可零配置启动。 */
 export interface BrowserSelkiesSettings {
-  readonly publicIp: string
-  readonly publicPort?: number
   readonly executablePath?: string
+  /** 托管浏览器总公网出口带宽硬上限（kbps），默认 5000（5 Mbps）；多人观看时自动均分视频上限。 */
+  readonly maxBitrateKbps?: number
 }
 
 /** 托管浏览器的可选宿主配置；省略时按系统默认与本机探测自动选择，修改后重启生效。 */
@@ -45,12 +50,8 @@ export type BrowserEnvironmentIssue =
   | 'executable-invalid'
   | 'browser-incompatible'
   | 'interactive-session-required'
-  | 'selkies-public-ip-missing'
   | 'selkies-not-found'
   | 'selkies-version-unsupported'
-  | 'selkies-udp-port-invalid'
-  | 'selkies-udp-port-in-use'
-  | 'selkies-udp-bind-failed'
   | 'selkies-start-failed'
   | 'video-capture-unavailable'
   | 'video-capture-failed'
@@ -93,8 +94,8 @@ export interface BrowserEnvironmentDiagnostics {
   readonly browsers: readonly BrowserCandidateView[]
   /** 宿主支持的画面编码。空数组表示当前无法确认 H.264 采集能力。 */
   readonly videoCodecs: readonly BrowserStreamCodec[]
-  /** 仅暴露部署诊断所需的版本与端口，端口无法计算时为 null。 */
-  readonly selkies?: { readonly version: string | null; readonly udpPort: number | null; readonly publicPort: number }
+  /** 仅暴露部署诊断所需的版本与总带宽硬上限。 */
+  readonly selkies?: { readonly version: string | null; readonly maxBitrateKbps: number }
   /** Linux 探测到缺失的系统共享库名称列表（脱敏，不含宿主路径）。 */
   readonly missingLibraries?: readonly string[]
   readonly issues: readonly BrowserEnvironmentIssue[]
@@ -257,42 +258,47 @@ export type BrowserStreamInput =
   | ({ readonly mode: 'control'; readonly codec?: BrowserStreamCodec } & BrowserReleaseInput)
 
 /** 取票必须指定用途，Origin 取自经过校验的请求头。 */
-export type BrowserStreamTicketInput =
-  | ({ readonly purpose: 'stream' } & BrowserStreamInput)
-  | { readonly purpose: 'signaling'; readonly mode: 'view'; readonly clientId: string }
+export type BrowserStreamTicketInput = { readonly purpose: 'stream' } & BrowserStreamInput
 
 /** 握手固定协商协议；一次性票据放在第二个子协议项，不进入 URL 或协商响应。 */
 export const BROWSER_STREAM_PROTOCOL = 'keiko-browser.v1'
 export const BROWSER_TICKET_PROTOCOL_PREFIX = 'ticket.'
 
+/** 二进制画面帧首字节类型：0x04 为 H.264 视频帧，0x07 为 Selkies 链路探速填充包。 */
+export const BROWSER_BINARY_FRAME_VIDEO = 0x04
+export const BROWSER_BINARY_FRAME_PADDING = 0x07
+/** Keiko 二进制视频帧固定大端头长度（字节）：type(1)+flags(1)+frameId(2)+pageEpoch(4)+width(2)+height(2)+stripeY(2)+reserved(2)。 */
+export const BROWSER_VIDEO_FRAME_HEADER_BYTES = 16
+/** 单帧二进制视频载荷最大字节数（2 MiB）。 */
+export const BROWSER_VIDEO_FRAME_MAX_BYTES = 2 * 1024 * 1024
+
+/** 随二进制视频帧原子携带的帧元数据，保证前端绘制与点击坐标页代际精确对齐。 */
+export interface BrowserVideoFrameHeader {
+  readonly codec: BrowserStreamCodec
+  readonly keyFrame: boolean
+  readonly frameId: number
+  readonly pageEpoch: number
+  readonly width: number
+  readonly height: number
+  readonly stripeY: number
+}
+
 /** 票据仅用于当前 Gateway 的一次 WebSocket 握手，禁止记录或持久化。 */
 export interface BrowserStreamTicket {
   readonly ticket: string
-  /** 信令票据只能附着于同一认证、页面和 Origin 的存活连接。 */
-  readonly purpose: 'stream' | 'signaling'
+  readonly purpose: 'stream'
   readonly mode: BrowserStreamMode
   /** 签发票据时已确认的画面编码。 */
   readonly codec: BrowserStreamCodec
   readonly expiresAt: string
 }
 
-/** 只转发 WebRTC 所需的 ICE 字段，禁止透传 Selkies 的管理消息和身份。 */
-export interface BrowserIceCandidate {
-  readonly candidate: string
-  readonly sdpMid?: string | null
-  readonly sdpMLineIndex?: number | null
-  readonly usernameFragment?: string | null
+/** 观看端与控制端均可发送的帧确认，供 Selkies 原生拥塞控制追踪真实公网往返与队列深度。 */
+export interface BrowserStreamFrameAck {
+  readonly type: 'ack'
+  readonly frameId: number
+  readonly heldMs?: number
 }
-
-/** Gateway 只下发媒体服务的 offer 和已映射的公网候选。 */
-export type BrowserServerSignal =
-  | { readonly type: 'offer'; readonly sdp: string }
-  | { readonly type: 'ice'; readonly ice: BrowserIceCandidate }
-
-/** Web 只允许应答和补充本机候选，不通过信令发起控制。 */
-export type BrowserClientSignal =
-  | { readonly type: 'answer'; readonly sdp: string }
-  | { readonly type: 'ice'; readonly ice: BrowserIceCandidate }
 
 type BrowserMouseButton = 'left' | 'middle' | 'right'
 
@@ -328,11 +334,20 @@ export interface BrowserStreamError {
   readonly code: string
 }
 
-/** 服务端经由画面 WebSocket 下发的轻量文本控制消息（错误、光标样式与主动复制结果）。 */
+/** 服务端下发的视频带宽上限与观众数摘要，供前端诊断面板展示。 */
+export interface BrowserStreamStats {
+  readonly type: 'stats'
+  readonly targetBitrateKbps: number
+  readonly maxBitrateKbps: number
+  readonly viewerCount: number
+}
+
+/** 服务端经由画面 WebSocket 下发的轻量文本控制消息（错误、光标样式、主动复制与带宽摘要）。 */
 export type BrowserStreamServerMessage =
   | BrowserStreamError
   | { readonly type: 'cursor'; readonly cursor: BrowserCursorStyle }
   | { readonly type: 'clipboard'; readonly text: string }
+  | BrowserStreamStats
 
 /** 接管连接单条 JSON 消息与粘贴/复制文本的 UTF-8 字节上限。 */
 export const BROWSER_CONTROL_MAX_BYTES = 32 * 1024

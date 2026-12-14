@@ -6,7 +6,7 @@ import { createManagedBrowserFixture, createMockBrowserMedia, fixtureExecutable 
 
 const actor = { userId: 'test', label: '测试用户', authenticationId: 'auth', permits: () => true }
 const origin = 'https://example.com'
-const defaultSelkies = { selkies: { publicIp: '203.0.113.10' } } as const
+const defaultSelkies = { selkies: { maxBitrateKbps: 5000 } } as const
 
 const fixtures = new Set<{ browser: ManagedBrowser; dispose: () => void }>()
 function fixture(
@@ -32,30 +32,28 @@ afterEach(async () => {
 })
 
 describe('ManagedBrowser lifecycle', () => {
-  it('使用 Selkies 原生 Wayland：探测读取实际监听端口，先启合成器再启浏览器，回收先关浏览器再停合成器', async () => {
-    let port = 0
-    const waylandDisplay = { runtimeDir: '/tmp/keiko-rtc-1', waylandDisplay: 'wayland-0', width: 960, height: 720 }
+  it('使用 Selkies 原生 Wayland：零端口配置探测，先启合成器再启浏览器，回收先关浏览器再停合成器', async () => {
+    const waylandDisplay = { runtimeDir: '/tmp/keiko-ws-1', waylandDisplay: 'wayland-0', width: 960, height: 720 }
     const media = {
       start: vi.fn(async () => waylandDisplay),
       close: vi.fn(async () => undefined),
-      connect: vi.fn(),
+      attachViewer: vi.fn(),
       resize: vi.fn(async (viewport: { width: number; height: number }) => viewport),
     }
     const createMedia = vi.fn(() => media)
-    const settings = { publicIp: '203.0.113.10' }
+    const settings = { maxBitrateKbps: 5000 }
     const { browser, discover, cleanup, launch } = fixture({ selkies: settings }, {
-      createMedia, listeningPort: () => port,
+      createMedia,
     })
-    port = 20000
     await Promise.all([browser.detect(), browser.detect()])
-    expect(discover).toHaveBeenCalledExactlyOnceWith(undefined, expect.any(String), { settings, gatewayPort: 20000 })
+    expect(discover).toHaveBeenCalledExactlyOnceWith(undefined, expect.any(String), { settings })
     expect(createMedia).not.toHaveBeenCalled()
 
     const state = await browser.start({ viewport: { width: 961, height: 721 } })
     expect(state.videoBackend).toBe('selkies')
     expect(state.page.viewport).toEqual({ width: 960, height: 720 })
     expect(createMedia).toHaveBeenCalledWith(
-      expect.objectContaining({ udpPort: 21000 }),
+      expect.objectContaining({ maxBitrateKbps: 5000 }),
       { width: 960, height: 720 },
       expect.any(Function),
     )
@@ -86,9 +84,9 @@ describe('ManagedBrowser lifecycle', () => {
       createMedia(_target, initialViewport, failed) {
         fail = () => failed('video-capture-failed')
         return {
-          start: async () => ({ runtimeDir: '/tmp/keiko-rtc-fail', waylandDisplay: 'wayland-0', ...initialViewport }),
+          start: async () => ({ runtimeDir: '/tmp/keiko-ws-fail', waylandDisplay: 'wayland-0', ...initialViewport }),
           close,
-          connect: vi.fn(),
+          attachViewer: vi.fn(),
           resize: vi.fn(async v => v),
         }
       },
@@ -110,7 +108,7 @@ describe('ManagedBrowser lifecycle', () => {
     const media = {
       start: vi.fn(async () => { throw new Error('startup') }),
       close: vi.fn(async () => undefined),
-      connect: vi.fn(),
+      attachViewer: vi.fn(),
       resize: vi.fn(async (v: { width: number; height: number }) => v),
     }
     const { browser, launch } = fixture(defaultSelkies, { createMedia: () => media })
@@ -139,7 +137,7 @@ describe('ManagedBrowser lifecycle', () => {
     })
     expect(discover).not.toHaveBeenCalled()
     expect(await browser.detect()).toMatchObject({ status: 'unavailable', environment: { issues: ['executable-invalid'] } })
-    expect(discover).toHaveBeenCalledWith(fixtureExecutable, undefined, { settings: defaultSelkies.selkies, gatewayPort: 0 })
+    expect(discover).toHaveBeenCalledWith(fixtureExecutable, undefined, { settings: defaultSelkies.selkies })
     expect(launch).not.toHaveBeenCalled()
     await expect(browser.detect()).resolves.toMatchObject({ status: 'stopped' })
     expect(launch).not.toHaveBeenCalled()
@@ -185,7 +183,7 @@ describe('ManagedBrowser lifecycle', () => {
     const stopped = browser.stop()
     discovered.resolve({
       environment,
-      selkies: { executable: '/example/selkies', udpPort: 21000, publicIp: '203.0.113.10', publicPort: 443 },
+      selkies: { executable: '/example/selkies', maxBitrateKbps: 5000 },
       candidates: [{ view: environment.browsers[0]!, executable: fixtureExecutable }],
       baseIssues: [],
       interactive: true,
@@ -266,10 +264,10 @@ describe('ManagedBrowser lifecycle', () => {
       isSystemDefault: false,
     }
     const multiDiscovery: BrowserDiscovery = {
-      selkies: { executable: '/example/selkies', udpPort: 21000, publicIp: '203.0.113.10', publicPort: 443 },
+      selkies: { executable: '/example/selkies', maxBitrateKbps: 5000 },
       environment: {
         platform: 'linux', arch: 'x64', osVersion: '6.8.0',
-        selkies: { version: '2.3.0', udpPort: 21000, publicPort: 443 },
+        selkies: { version: '2.3.0', maxBitrateKbps: 5000 },
         browser: { product: 'edge', version: edgeView.version },
         browsers: [edgeView, chromeView],
         videoCodecs: ['h264'],
@@ -315,11 +313,11 @@ describe('ManagedBrowser lifecycle', () => {
       isSystemDefault: false,
     }
     const linuxDiscovery: BrowserDiscovery = {
-      selkies: { executable: '/example/selkies', udpPort: 21000, publicIp: '203.0.113.10', publicPort: 443 },
+      selkies: { executable: '/example/selkies', maxBitrateKbps: 5000 },
       environment: {
         platform: 'linux', arch: 'x64', osVersion: '6.8.0',
         distribution: { id: 'ubuntu', versionId: '24.04' },
-        selkies: { version: '2.3.0', udpPort: 21000, publicPort: 443 },
+        selkies: { version: '2.3.0', maxBitrateKbps: 5000 },
         browser: { product: 'chrome', version: linuxChrome.version },
         browsers: [linuxChrome],
         videoCodecs: ['h264'],
@@ -387,11 +385,11 @@ describe('ManagedBrowser lifecycle', () => {
     const base = fixture(defaultSelkies)
     const managed = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), defaultSelkies, {
       discover: async () => ({
-        selkies: { executable: '/example/selkies', udpPort: 21000, publicIp: '203.0.113.10', publicPort: 443 },
+        selkies: { executable: '/example/selkies', maxBitrateKbps: 5000 },
         environment: {
           platform: 'linux', arch: 'x64', osVersion: '6.8.0',
           distribution: { id: 'ubuntu', versionId: '24.04' },
-          selkies: { version: '2.3.0', udpPort: 21000, publicPort: 443 },
+          selkies: { version: '2.3.0', maxBitrateKbps: 5000 },
           browser: installedOnDisk ? { product: 'chrome', version: artifact.version } : null,
           browsers: installedOnDisk ? [managedCandidate] : [],
           videoCodecs: ['h264'],

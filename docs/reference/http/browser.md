@@ -1,4 +1,4 @@
-# 托管浏览器 HTTP、SSE、WebSocket 与 WebRTC
+# 托管浏览器 HTTP、SSE 与 WebSocket
 
 `GET /v1/gateway/status` 中的 `managed-browser` 表示实例提供本接口。Chrome 能否启动由环境探测报告。以下路径均相对于 `gateway.basePath`。
 
@@ -15,35 +15,34 @@
 | `GET /v1/browser/events` | `browser:view` | SSE 订阅状态。 |
 | `POST /v1/browser/takeover` | 观看 + 操作 | 提交 `{ clientId, force? }`，返回 `{ leaseEpoch }`。仅显式的 `force: true` 可抢占。 |
 | `POST /v1/browser/release` | 观看 + 操作 | 提交 `{ clientId, leaseEpoch }`，返回当前快照。 |
-| `POST /v1/browser/tickets` | 按模式 | 观看提交 `{ purpose: "stream", clientId, mode: "view", codec? }`，接管提交 `{ purpose: "stream", clientId, mode: "control", leaseEpoch, codec? }`，并要求两项权限及当前租约。`codec` 可以省略或填写 `"h264"`，其他值返回 HTTP 400。成功时返回 `{ ticket, purpose, mode, codec: "h264", expiresAt }`。信令取票见下文。 |
-| `GET /v1/browser/stream` | 一次性票据 | 观看或控制 WebSocket（仅 UTF-8 JSON 文本控制与事件，不发送二进制视频帧）。 |
-| `GET /v1/browser/webrtc/signaling` | 专用一次性票据 | Selkies 只读媒体信令 WebSocket。依赖已建立的同页面观看或控制连接。 |
+| `POST /v1/browser/tickets` | 按模式 | 观看提交 `{ purpose: "stream", clientId, mode: "view", codec? }`，接管提交 `{ purpose: "stream", clientId, mode: "control", leaseEpoch, codec? }`，并要求两项权限及当前租约。`codec` 可以省略或填写 `"h264"`，其他值返回 HTTP 400。成功时返回 `{ ticket, purpose: "stream", mode, codec: "h264", expiresAt }`。 |
+| `GET /v1/browser/stream` | 一次性票据 | 单路画面与控制 WebSocket（下行二进制 H.264 帧 + JSON 事件，上行帧确认与控制输入）。 |
 
 管理请求成功时返回 HTTP 200 和 Gateway 统一 JSON 包络。HTTP 和 SSE 使用 Bearer 认证。表中的观看和操作分别对应 `browser:view` 和 `browser:operate`。`clientId` 是单个 Web 页面的随机标识，允许 8–128 个 ASCII 字母、数字、下划线或短横线。
 
 ## 状态与连接
 
-快照包含 `status`、`videoBackend`（固定为 `selkies`）、`environment`、`selection`、`owner`、`page`、`viewerCount` 和 `install`。HTTP 与 SSE 均须明确后端。缺失或未知后端的快照会被工作台拒绝。状态为 `unavailable`、`stopped`、`starting`、`running`、`stopping` 或 `error`。`environment.browsers` 列出宿主机已探测到的兼容浏览器候选（含 `managed: true` 标记的内置托管 Chrome，均不含路径）；Linux 探测到缺失共享库时会在 `environment.missingLibraries` 中返回脱敏后的 `.so` 库名并在 `issues` 加入 `missing-shared-libraries`；`selection` 返回当前生效的 `{ browserId }`；`install` 报告内置托管浏览器的安装状态（`idle` / `downloading` / `verifying` / `extracting` / `failed`）、当前下载源、锁定版本与实时进度。页面视图提供 `epoch`、活跃标签 ID、标签及网址、当前 CSS viewport、网页对话框，以及活跃页的 `loading`、`canGoBack` 和 `canGoForward` 状态。首次探测前 `environment` 为 `null`。环境诊断不含宿主文件路径。
+快照包含 `status`、`videoBackend`（固定为 `selkies`）、`environment`、`selection`、`owner`、`page`、`viewerCount` 和 `install`。HTTP 与 SSE 均须明确后端。缺失或未知后端的快照会被工作台拒绝。状态为 `unavailable`、`stopped`、`starting`、`running`、`stopping` 或 `error`。`environment.browsers` 列出宿主机已探测到的兼容浏览器候选（含 `managed: true` 标记的内置托管 Chrome，均不含路径）；`environment.selkies` 返回 `{ version, maxBitrateKbps }`；Linux 探测到缺失共享库时会在 `environment.missingLibraries` 中返回脱敏后的 `.so` 库名并在 `issues` 加入 `missing-shared-libraries`；`selection` 返回当前生效的 `{ browserId }`；`install` 报告内置托管浏览器的安装状态（`idle` / `downloading` / `verifying` / `extracting` / `failed`）、当前下载源、锁定版本与实时进度。页面视图提供 `epoch`、活跃标签 ID、标签及网址、当前 CSS viewport、网页对话框，以及活跃页的 `loading`、`canGoBack` 和 `canGoForward` 状态。首次探测前 `environment` 为 `null`。环境诊断不含宿主文件路径。
 
-当 `environment.videoCodecs` 包含 `"h264"` 时可以尝试连接媒体。宿主平台缺少采集实现时，`issues` 包含 `video-capture-unavailable`。
+当 `environment.videoCodecs` 包含 `"h264"` 时可以尝试连接画面。宿主平台缺少采集实现时，`issues` 包含 `video-capture-unavailable`；Selkies 探测错误包括 `selkies-not-found`、`selkies-version-unsupported` 和 `selkies-start-failed`。运行中媒体进程失败时报告 `video-capture-failed`，回收该代托管浏览器。
 
 SSE 在连接后发出 `event: state`，`data` 为当前全量快照，空闲时发心跳注释。重连读取新的快照。状态订阅不计入浏览器活跃时间。
 
 签发和升级均要求精确的 HTTP(S) Origin。默认允许 Gateway 监听端口的 HTTP 回环来源。开发模式且 Gateway 仅监听回环时，也允许 Vite 默认端口 `16270` 的 HTTP 回环来源（`localhost`、`127.0.0.1`、`[::1]`）。其他跨端口或反向代理来源需显式配置。票据有效期 30 秒，绑定当前实例、浏览器代际、来源、模式、签发者凭据及客户端 ID。控制票据还绑定当前租约代际。升级请求的 `Sec-WebSocket-Protocol` 依次包含 `keiko-browser.v1` 与 `ticket.<ticket>`，服务端只协商前者。
 
-## WebRTC 信令
+## 二进制画面帧与带宽控制
 
-- Selkies 探测在 `environment.selkies` 返回 `{ version, udpPort, publicPort }`。未识别版本或无法计算内网端口时相应字段为 `null`。错误包括 `selkies-public-ip-missing`、`selkies-not-found`、`selkies-version-unsupported`、`selkies-udp-port-invalid`、`selkies-udp-port-in-use`、`selkies-udp-bind-failed` 和 `selkies-start-failed`。运行中媒体进程失败时报告 `video-capture-failed`，回收该代托管浏览器。
-- 先建立 `/v1/browser/stream`，再向 `/v1/browser/tickets` 提交 `{ clientId, mode: "view", purpose: "signaling" }`。响应的 `purpose` 必须为 `"signaling"`。用新票据升级 `/v1/browser/webrtc/signaling`，两种用途的票据不可互换。每个原连接最多绑定一个媒体连接，不额外计入 `viewerCount`。
-- 服务端发送 `{ type: "offer", sdp }`，客户端回复 `{ type: "answer", sdp }`。增量候选使用 `{ type: "ice", ice: { candidate, sdpMid?, sdpMLineIndex?, usernameFragment? } }`。SDP 内的服务端候选和增量候选均映射到公开的 UDP 入口。客户端消息仅允许文本，最大 32 KiB。禁止发送 Selkies 原生握手、管理命令或桌面输入。
-- 外部浏览器媒体角色始终为严格只读 viewer。原连接断开、抢占、注销、权限失效或无可展示页时撤销相应连接的媒体令牌。撤权更新失败会终止媒体进程。重新连接需再次申请信令票据。动态调整视口不会断开或重建外部 WebRTC 连接。
+- 服务端经由 `/v1/browser/stream` 下发二进制帧：
+  - 首字节 `0x04` 为 H.264 视频帧，带 16 字节大端头（`type(1) + flags(1) + frameId(2) + pageEpoch(4) + width(2) + height(2) + stripeY(2) + reserved(2)`）+ 原始 H.264 Annex-B 载荷（单帧上限 2 MiB）。`flags` 高 4 位为编码 ID（`1` = H.264），低 4 位为关键帧标记（`1` = Keyframe，`0` = Delta）。
+  - 首字节 `0x07` 为 Selkies 原生拥塞控制的链路测速填充包，客户端无需解码。
+- 观看与控制连接均可发送 UTF-8 JSON `{ type: "ack", frameId, heldMs? }` 上报渲染帧确认，由 Gateway 转为 `CLIENT_FRAME_ACK` 喂给 Selkies 原生拥塞控制。
+- 多人观看时 Gateway 自动按在线人数均分单路 CBR 上限（总视频预算约为 `maxBitrateKbps × 0.88`，默认 5000 kbps → 4400 kbps），并下发 `{ type: "stats", targetBitrateKbps, maxBitrateKbps, viewerCount }` 文本事件。打开网页对话框或无活跃标签时自动静默画面帧推送，不断开 WebSocket 连接。
 
 ## 控制通道与人工输入
 
-- `/v1/browser/stream` 仅承载控制输入与控制事件（UTF-8 JSON 文本），遇到二进制帧时关闭连接。
 - 接管连接可发送 UTF-8 JSON `{ pageEpoch, action }`，单条消息限 32 KiB。输入为枚举化的键鼠、滚轮、纯文本、主动复制（`copy`）、手动 HTTP(S) 导航、历史后退/前进、刷新/停止加载、标签新建/切换/关闭、动态视口调整（`{ kind: "resize", width, height }`，范围 `320×240`～`1920×1200`）和网页对话框动作，定义见 [Protocol](../../../packages/protocol/src/gateway/browser.ts)。
-- 高频 `wheel`、`pointer(move)` 与 `resize` 在队列尾执行合并；`resize` 由 Gateway 通过私有 Unix socket 向 Selkies 原生 Wayland 合成器下发分辨率更新，成功后更新 `page.viewport` 并推进 `page.epoch`（同时通过 SSE 广播），使旧坐标输入自然失效。
-- 观看连接发业务消息、提交畸形或超限输入时，服务端关闭连接。控制连接可收到服务端下发的文本 JSON 事件：`{ type: "error", code }`、`{ type: "cursor", cursor }`（白名单 CSS 光标样式）与 `{ type: "clipboard", text }`（仅响应主动 `copy` 动作，限 8 KiB）。
+- 高频 `wheel`、`pointer(move)` 与 `resize` 在队列尾执行合并；`resize` 由 Gateway 通过私有 Unix socket 向 Selkies 原生 Wayland 合成器下发 `r,<W>x<H>`，成功后更新 `page.viewport` 并推进 `page.epoch`（同时通过 SSE 广播），使旧坐标输入自然失效。
+- 观看连接发送非 `ack` 业务消息、提交二进制或超限畸形输入时，服务端关闭连接。客户端可收到服务端下发的文本 JSON 事件：`{ type: "error", code }`、`{ type: "cursor", cursor }`（白名单 CSS 光标样式）、`{ type: "clipboard", text }`（仅响应主动 `copy` 动作，限 8 KiB）与 `{ type: "stats", ... }`。
 - 同一租约只允许一个写连接。控制连接断开后有 10 秒重连宽限，重连须重新取票据。抢占时收回旧连接并等待已分发的输入收口。权限变更后实时校验控制动作，连接也会定期复核；主动退出会清理该凭据的租约、流和未使用票据。
 
 错误见[数字错误码字典](./errors.md)。
