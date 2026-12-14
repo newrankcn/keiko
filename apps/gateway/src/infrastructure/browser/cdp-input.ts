@@ -117,7 +117,7 @@ export async function copyBrowserSelectionText(
       expression: SELECTION_EXPRESSION,
       returnByValue: true,
       silent: true,
-    }, sessionId, { timeoutMs: 1500 })
+    }, sessionId, { timeoutMs: 1500, softTimeout: true })
     return typeof reply?.result?.value === 'string' ? boundSelectionText(reply.result.value) : ''
   } catch {
     return ''
@@ -153,7 +153,7 @@ export async function readBrowserCursorStyle(
       expression,
       returnByValue: true,
       silent: true,
-    }, sessionId, { timeoutMs: 1000 })
+    }, sessionId, { timeoutMs: 1000, softTimeout: true })
     return typeof reply?.result?.value === 'string' ? normalizeBrowserCursorStyle(reply.result.value) : undefined
   } catch {
     return undefined

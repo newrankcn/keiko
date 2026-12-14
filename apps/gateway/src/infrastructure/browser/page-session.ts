@@ -499,11 +499,11 @@ export class BrowserPageSession {
     }
   }
 
-  /** 附加后同步主框架 ID 与历史栈能力；测试桩或早期空白页返回空对象时静默回退。 */
+  /** 附加后同步主框架 ID 与历史栈能力；测试桩、繁忙页面或早期空白页超时时静默回退，不熔断调试管道。 */
   private async syncAttachedPageMetadata(page: AttachedPage): Promise<void> {
     const [tree, history] = await Promise.all([
-      this.cdp.send<{ frameTree?: unknown }>('Page.getFrameTree', undefined, page.sessionId).catch(() => undefined),
-      this.cdp.send<{ currentIndex?: unknown; entries?: unknown }>('Page.getNavigationHistory', undefined, page.sessionId).catch(() => undefined),
+      this.cdp.send<{ frameTree?: unknown }>('Page.getFrameTree', undefined, page.sessionId, { timeoutMs: 3000, softTimeout: true }).catch(() => undefined),
+      this.cdp.send<{ currentIndex?: unknown; entries?: unknown }>('Page.getNavigationHistory', undefined, page.sessionId, { timeoutMs: 3000, softTimeout: true }).catch(() => undefined),
     ])
     if (this.closed || this.attached !== page) return
     const frame = object(object(tree?.frameTree)?.frame)
@@ -513,7 +513,7 @@ export class BrowserPageSession {
 
   private async syncNavigationHistory(page: AttachedPage): Promise<void> {
     const history = await this.cdp.send<{ currentIndex?: unknown; entries?: unknown }>(
-      'Page.getNavigationHistory', undefined, page.sessionId,
+      'Page.getNavigationHistory', undefined, page.sessionId, { timeoutMs: 3000, softTimeout: true },
     ).catch(() => undefined)
     if (this.closed || this.attached !== page || !history) return
     this.updateHistoryFlags(history.currentIndex, history.entries)

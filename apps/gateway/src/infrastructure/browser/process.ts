@@ -335,7 +335,7 @@ export async function startPrivateXvfb(
     exitCode = code
     signalCode = signal
     rootExited = true
-    if (ready && !closing && (code !== 0 || signal !== null)) unexpectedExit = true
+    if (ready && !closing) unexpectedExit = true
     notifyExit()
   })
   xvfb.once('close', () => {
@@ -593,7 +593,7 @@ export async function launchManagedBrowser(
     exitCode = code
     signalCode = signal
     rootExited = true
-    if (verified && !closing && (code !== 0 || signal !== null)) unexpectedExit = true
+    if (verified && !closing) unexpectedExit = true
     cdp.close()
   })
   child.once('close', () => {

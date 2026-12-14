@@ -470,4 +470,39 @@ describe('ManagedBrowser lifecycle', () => {
       message: '托管浏览器启动失败',
     }))
   })
+
+  it('logs diagnostic context when the CDP transport aborts while running, but stays silent on explicit stop', async () => {
+    const base = fixture(ffmpeg)
+    const logEntries: Array<{ level: string; component: string; message: string; extra?: unknown }> = []
+    const logger = {
+      log: (level: 'debug' | 'info' | 'warn' | 'error', component: string, message: string, extra?: unknown) => {
+        logEntries.push({ level, component, message, extra })
+      },
+    }
+    const loggedBrowser = new ManagedBrowser(
+      resolveStoragePaths({ dataRoot: base.dataRoot }),
+      ffmpeg,
+      { discover: base.discover, launch: base.launch },
+      logger,
+    )
+    fixtures.add({ browser: loggedBrowser, dispose: () => undefined })
+
+    await loggedBrowser.start()
+    base.launch.mock.results[0]!.value.cdp.close()
+    await vi.waitFor(() => expect(loggedBrowser.state.status).toBe('error'))
+    expect(logEntries).toContainEqual(expect.objectContaining({
+      level: 'error',
+      component: 'ManagedBrowser',
+      message: '托管浏览器调试通道运行中断开，正在回收实例',
+      extra: expect.objectContaining({
+        reason: 'Chrome 调试管道已关闭',
+        detail: { stage: 'closed' },
+      }),
+    }))
+
+    logEntries.length = 0
+    await loggedBrowser.start()
+    await loggedBrowser.stop()
+    expect(logEntries).toEqual([])
+  })
 })
