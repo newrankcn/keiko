@@ -58,13 +58,25 @@ function boundSelectionText(raw: string): string {
   return result
 }
 
-/** 将已校验的人工操作翻译为绑定到当前页面的 CDP 命令。调用方在分发前核验租约和页面代际。 */
+/**
+ * 将已校验的人工操作翻译为绑定到当前页面的 CDP 命令，移动时按 buttons 还原当前按钮。
+ * 调用方须先核验租约和页面代际，CDP 命令失败时原样传播异常。
+ */
 export async function sendBrowserPageInput(cdp: Pick<BrowserCdpTransport, 'send'>, sessionId: string, action: PageInput): Promise<void> {
   switch (action.kind) {
     case 'pointer': {
       const type = action.phase === 'move' ? 'mouseMoved' : action.phase === 'down' ? 'mousePressed' : 'mouseReleased'
+      let button = action.button ?? 'none'
+      if (action.phase === 'move') {
+        // DOM pointermove 的 button 表示按键变化，CDP 需要当前按钮，none 会清除 Chromium 拖拽状态。
+        // 多键沿用 Puppeteer 的左、右、中优先级，完整按键集合仍由 buttons 传递。
+        if (action.buttons & 1) button = 'left'
+        else if (action.buttons & 2) button = 'right'
+        else if (action.buttons & 4) button = 'middle'
+        else button = 'none'
+      }
       await cdp.send('Input.dispatchMouseEvent', {
-        type, x: action.x, y: action.y, button: action.button ?? 'none', buttons: action.buttons,
+        type, x: action.x, y: action.y, button, buttons: action.buttons,
         clickCount: action.phase === 'move' ? undefined : action.clickCount ?? 1, modifiers: action.modifiers,
       }, sessionId)
       return
