@@ -203,16 +203,10 @@ export class SelkiesMedia implements BrowserMedia {
         lastError = undefined
         waylandSocketReady = await isUnixSocket(waylandSocketPath)
         if (status === 200 && waylandSocketReady && !this.exited) {
-          this.ready = true
-          try {
-            this.viewport = await bridge.resize(this.viewport)
-          } catch (primeError) {
-            this.logger?.log('warn', 'ManagedBrowser', 'Selkies 初始视口预热失败，将在首个观看连接接入后继续对齐', {
-              viewport: this.viewport,
-              error: primeError instanceof Error ? primeError.message : String(primeError),
-            })
-          }
+          // 未收到合成器的尺寸回报时继续等待，不能把目标尺寸当作实际视口交给浏览器。
+          this.viewport = await bridge.resize(this.viewport)
           if (this.exited) break
+          this.ready = true
           return {
             runtimeDir: directory,
             waylandDisplay: WAYLAND_SOCKET_NAME,

@@ -121,6 +121,18 @@ it.skipIf(process.platform === 'win32')('零配置探测版本与路径，拉起
         else response.writeHead(403).end()
       })
       const wss = new WebSocketServer({ noServer: true })
+      wss.on('connection', socket => {
+        socket.on('message', bytes => {
+          const text = bytes.toString()
+          if (text.startsWith('_sent,')) return socket.send(text)
+          if (!text.startsWith('SETTINGS,')) return
+          const settings = JSON.parse(text.slice('SETTINGS,'.length))
+          socket.send(JSON.stringify({
+            type: 'stream_resolution', displayId: 'primary',
+            width: settings.initialClientWidth, height: settings.initialClientHeight,
+          }))
+        })
+      })
       server.on('upgrade', (request, socket, head) => {
         if ((request.url || '').startsWith('/api/websockets')) {
           wss.handleUpgrade(request, socket, head, ws => wss.emit('connection', ws))
@@ -143,13 +155,22 @@ it.skipIf(process.platform === 'win32')('零配置探测版本与路径，拉起
   }
 }, 20_000)
 
-it.skipIf(process.platform === 'win32')('经真实 Unix Socket 转发视频帧与 CLIENT_FRAME_ACK、按人数均分 5 Mbps 上限并支持动态 resize', async () => {
+it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确认实际视口并在观看者切换时重建控制连接', async () => {
   const directory = await mkdtemp('/tmp/keiko-ws-test-')
   const socketPath = directory + '/media.sock'
   const master = 'mock-master'
-  const tokens: Record<string, { role: string; slot: null; mk_control?: boolean }>[] = []
-  const receivedCommands: string[] = []
+  type TokenTable = Record<string, { role: string; slot: null; mk_control?: boolean }>
+  const tokens: TokenTable[] = []
+  const receivedCommands: Array<{ token: string; role: string; text: string }> = []
+  const connections = new Map<import('ws').WebSocket, { token: string; role: string }>()
   let reject = false
+  let closeOnSettings = false
+  let closeOnResize = false
+  let holdResize = false
+  let holdMarker = false
+  let releaseResize: (() => void) | undefined
+  let releaseMarker: (() => void) | undefined
+  let resolution = { width: 1280, height: 800 }
   const server = createServer((request, response) => {
     if (request.method === 'GET' && request.url === '/api/health') return response.writeHead(200).end('OK')
     if (request.headers.authorization !== 'Bearer ' + master) return response.writeHead(401).end()
@@ -159,7 +180,12 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 转发视频帧�
     let body = ''
     request.on('data', chunk => { body += chunk })
     request.on('end', () => {
-      tokens.push(JSON.parse(body))
+      const table = JSON.parse(body) as TokenTable
+      tokens.push(table)
+      // Selkies 2.3.0 会关闭令牌被撤销或角色发生变化的现有连接。
+      for (const [socket, connection] of connections) {
+        if (table[connection.token]?.role !== connection.role) socket.close(4002, 'role changed')
+      }
       response.writeHead(200).end('OK')
     })
   })
@@ -174,13 +200,61 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 转发视频帧�
     }
   })
   const samplePayload = Buffer.from([0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f])
-  const samplePacket = buildSelkiesVideoPacket({ frameKind: 1, frameId: 7, width: 1280, height: 800, payload: samplePayload })
-  wsServer.on('connection', socket => {
+  wsServer.on('connection', (socket, request) => {
+    const token = new URL(request.url ?? '/', 'http://localhost').searchParams.get('token')!
+    const role = tokens.at(-1)?.[token]?.role ?? 'viewer'
+    connections.set(socket, { token, role })
+    socket.once('close', () => connections.delete(socket))
+    let initialized = false
+    let waitingOnResize = false
+    let pendingMarker: string | undefined
+    const reportResolution = () => socket.send(JSON.stringify({ type: 'stream_resolution', displayId: 'primary', ...resolution }))
+    const echoMarker = (marker: string) => {
+      if (holdMarker) releaseMarker = () => socket.send(marker)
+      else socket.send(marker)
+    }
     socket.on('message', bytes => {
       const text = bytes.toString()
-      receivedCommands.push(text)
-      if (text === 'START_VIDEO') {
-        socket.send(samplePacket, { binary: true })
+      receivedCommands.push({ token, role, text })
+      if (text.startsWith('_sent,')) {
+        if (waitingOnResize) pendingMarker = text
+        else if (socket.readyState === socket.OPEN) echoMarker(text)
+      } else if (text.startsWith('SETTINGS,')) {
+        const settings = JSON.parse(text.slice('SETTINGS,'.length)) as {
+          displayId: string; initialClientWidth?: number; initialClientHeight?: number
+        }
+        if (settings.displayId !== 'primary') return
+        initialized = true
+        if (role === 'controller') {
+          if (closeOnSettings) return socket.terminate()
+          if (settings.initialClientWidth && settings.initialClientHeight) {
+            resolution = { width: settings.initialClientWidth, height: settings.initialClientHeight }
+          }
+          reportResolution()
+        }
+      } else if (text.startsWith('r,') && role === 'controller' && initialized) {
+        if (closeOnResize) return socket.terminate()
+        const match = /^r,(\d+)x(\d+)$/.exec(text)
+        if (!match) return
+        const next = { width: Number(match[1]), height: Number(match[2]) }
+        // Selkies 对已生效的重复尺寸只忽略请求，不会再次广播尺寸。
+        if (next.width === resolution.width && next.height === resolution.height) return
+        const apply = () => {
+          resolution = next
+          reportResolution()
+          waitingOnResize = false
+          if (pendingMarker) echoMarker(pendingMarker)
+          pendingMarker = undefined
+        }
+        if (holdResize) {
+          waitingOnResize = true
+          socket.send('not json')
+          socket.send(JSON.stringify({ type: 'stream_resolution', displayId: 'display2', ...next }))
+          reportResolution()
+          releaseResize = apply
+        } else apply()
+      } else if (text === 'START_VIDEO' && initialized) {
+        socket.send(buildSelkiesVideoPacket({ frameKind: 1, frameId: 7, ...resolution, payload: samplePayload }), { binary: true })
         socket.send(Buffer.from([0x07, 1, 2, 3]), { binary: true })
       }
     })
@@ -193,6 +267,12 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 转发视频帧�
     await bridge.initialize()
     expect(await bridge.healthStatus()).toBe(200)
     expect(Object.values(tokens[0]!)).toEqual([{ role: 'controller', slot: null, mk_control: true }])
+
+    // 短连接被提前关闭时不得报告初始化成功，重试仍可完成初始尺寸确认。
+    closeOnSettings = true
+    await expect(bridge.resize({ width: 1280, height: 800 })).rejects.toThrow()
+    closeOnSettings = false
+    await expect(bridge.resize({ width: 1280, height: 800 })).resolves.toEqual({ width: 1280, height: 800 })
 
     const frames1: SelkiesVideoFrame[] = []
     const paddings1: number[] = []
@@ -208,28 +288,77 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 转发视频帧�
     expect(frames1[0]).toMatchObject({ keyFrame: true, frameId: 7, width: 1280, height: 800 })
     expect(paddings1).toEqual([4])
     expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 4400, viewerCount: 1 })
-    expect(receivedCommands).toEqual(expect.arrayContaining(['r,1280x800', 'vb,4400', 'START_VIDEO']))
+    const firstViewerToken = receivedCommands.find(command => command.text === 'START_VIDEO')!.token
+    const firstViewerCommands = receivedCommands.filter(command => command.token === firstViewerToken).map(command => command.text)
+    expect(firstViewerCommands[0]).toBe('SETTINGS,{"displayId":"primary","initialClientWidth":1280,"initialClientHeight":800}')
+    expect(firstViewerCommands).toEqual(expect.arrayContaining(['vb,4400', 'START_VIDEO']))
 
     viewer1.ackFrame(7, 18.6)
-    await vi.waitFor(() => expect(receivedCommands).toContain('CLIENT_FRAME_ACK 7 19'))
+    await vi.waitFor(() => expect(receivedCommands.some(command => command.text === 'CLIENT_FRAME_ACK 7 19')).toBe(true))
 
-    await bridge.resize({ width: 960, height: 720 })
-    await vi.waitFor(() => expect(receivedCommands).toContain('r,960x720'))
+    // 旧尺寸、非法消息及其他显示器的回报不能提前完成 resize，目标尺寸还须等待顺序回显。
+    holdResize = true
+    holdMarker = true
+    let resizeSettled = false
+    const resize = bridge.resize({ width: 960, height: 720 }).then(value => { resizeSettled = true; return value })
+    await vi.waitFor(() => expect(releaseResize).toBeDefined())
+    expect(resizeSettled).toBe(false)
+    releaseResize!()
+    await vi.waitFor(() => expect(releaseMarker).toBeDefined())
+    expect(resizeSettled).toBe(false)
+    releaseMarker!()
+    expect(await resize).toEqual({ width: 960, height: 720 })
+    holdResize = false
+    holdMarker = false
 
-    // 第二个观看端加入后，单路码率硬顶自动减半至 2200 kbps，保证双人总出口不超过 5 Mbps。
-    const viewer2 = bridge.attachViewer({
-      onFrame: vi.fn(),
-      onClose: vi.fn(),
-    })
-    await vi.waitFor(() => expect(receivedCommands).toContain('vb,2200'))
+    // 尺寸已回报但顺序回显丢失时，重试可结合本连接最近的尺寸回报确认重复请求。
+    releaseMarker = undefined
+    holdMarker = true
+    const timedOutResize = expect(bridge.resize({ width: 920, height: 720 })).rejects.toThrow('synchronization timed out')
+    await vi.waitFor(() => expect(releaseMarker).toBeDefined())
+    await timedOutResize
+    holdMarker = false
+    expect(await bridge.resize({ width: 920, height: 720 })).toEqual({ width: 920, height: 720 })
+    expect(await bridge.resize({ width: 960, height: 720 })).toEqual({ width: 960, height: 720 })
+
+    // 第二个观看端加入后均分码率，控制端退出时以新角色重建内部连接，外部观看句柄保持有效。
+    const frames2: SelkiesVideoFrame[] = []
+    const viewer2Closed = vi.fn()
+    const viewer2 = bridge.attachViewer({ onFrame: frame => frames2.push(frame), onClose: viewer2Closed })
+    await vi.waitFor(() => expect(frames2).toHaveLength(1))
+    await vi.waitFor(() => expect(receivedCommands.some(command => command.text === 'vb,2200')).toBe(true))
     expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 2200, viewerCount: 2 })
+    holdResize = true
+    releaseResize = undefined
+    const promotedResize = bridge.resize({ width: 800, height: 600 })
+    await vi.waitFor(() => expect(releaseResize).toBeDefined())
+    holdResize = false
+    viewer1.close()
+    expect(await promotedResize).toEqual({ width: 800, height: 600 })
+    await vi.waitFor(() => expect(frames2.length).toBeGreaterThan(1))
+    expect(viewer2Closed).not.toHaveBeenCalled()
+    expect(receivedCommands).toContainEqual(expect.objectContaining({
+      role: 'controller', text: 'SETTINGS,{"displayId":"primary","initialClientWidth":960,"initialClientHeight":720}',
+    }))
+    expect(receivedCommands).toContainEqual(expect.objectContaining({ role: 'controller', text: 'r,800x600' }))
+    expect(receivedCommands.some(command => command.text === 'vb,4400')).toBe(true)
 
-    // 第二个观看端退出后，自动恢复至 4400 kbps。
+    // 断线未确认的目标不覆盖已确认视口，后续控制连接继续使用旧尺寸。
+    closeOnResize = true
+    await expect(bridge.resize({ width: 700, height: 500 })).rejects.toThrow()
+    await vi.waitFor(() => expect(viewer2Closed).toHaveBeenCalledOnce())
     viewer2.close()
-    await vi.waitFor(() => expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 4400, viewerCount: 1 }))
+    expect(viewer2Closed).toHaveBeenCalledOnce()
+    closeOnResize = false
+    const frames3: SelkiesVideoFrame[] = []
+    const viewer3 = bridge.attachViewer({ onFrame: frame => frames3.push(frame), onClose: vi.fn() })
+    await vi.waitFor(() => expect(frames3).toHaveLength(1))
+    expect(receivedCommands).toContainEqual(expect.objectContaining({
+      role: 'controller', text: 'SETTINGS,{"displayId":"primary","initialClientWidth":800,"initialClientHeight":600}',
+    }))
 
     reject = true
-    viewer1.close()
+    viewer3.close()
     await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce())
   } finally {
     bridge.close()
@@ -238,7 +367,7 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 转发视频帧�
     await new Promise<void>(resolve => server.close(() => resolve()))
     await rm(directory, { force: true, recursive: true })
   }
-})
+}, 12_000)
 
 it.skipIf(process.platform === 'win32')('Selkies 启动提前退出时记录诊断日志并对主令牌脱敏', async () => {
   const directory = await mkdtemp('/tmp/keiko-ws-fail-')
