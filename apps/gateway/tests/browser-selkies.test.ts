@@ -109,7 +109,8 @@ it.skipIf(process.platform === 'win32')('探测版本和显式路径，使用隔
       const udp = require('node:dgram').createSocket('udp4')
       udp.bind(Number(arg('webrtc-udp-mux-port')), '127.0.0.1', () => {
         require('node:http').createServer((request, response) => {
-          if (request.url === '/api/tokens' && request.headers.authorization === 'Bearer ' + SELKIES_MASTER_TOKEN) response.writeHead(200).end()
+          if (request.headers.authorization !== 'Bearer ' + SELKIES_MASTER_TOKEN) response.writeHead(401).end()
+          else if (request.url === '/api/tokens') response.writeHead(200).end()
           else if (request.url === '/api/webrtc/signaling') response.writeHead(204).end()
           else response.writeHead(403).end()
         }).listen(arg('unix-socket'))
@@ -140,8 +141,9 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 认证和协商�
   const answers: string[] = []
   let reject = false
   const server = createServer((request, response) => {
-    if (request.url === '/api/webrtc/signaling') return response.writeHead(204).end()
-    if (request.method !== 'POST' || request.url !== '/api/tokens' || request.headers.authorization !== 'Bearer ' + master || reject) {
+    if (request.headers.authorization !== 'Bearer ' + master) return response.writeHead(401).end()
+    if (request.method === 'GET' && request.url === '/api/webrtc/signaling') return response.writeHead(204).end()
+    if (request.method !== 'POST' || request.url !== '/api/tokens' || reject) {
       return response.writeHead(403).end()
     }
     let body = ''
@@ -208,6 +210,43 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 认证和协商�
     for (const client of ws.clients) client.terminate()
     ws.close()
     await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(directory, { force: true, recursive: true })
+  }
+})
+
+it.skipIf(process.platform === 'win32')('Selkies 启动提前退出时记录诊断日志并对主令牌脱敏', async () => {
+  const directory = await mkdtemp('/tmp/keiko-rtc-fail-')
+  const executablePath = directory + '/selkies-fail.cjs'
+  const failed = vi.fn()
+  const logs: Array<{ level: string; component: string; message: string; extra?: unknown }> = []
+  let media: SelkiesMedia | undefined
+  try {
+    await writeFile(
+      executablePath,
+      `#!${process.execPath}\nconsole.error('ERROR:webrtc:boot failed with ' + process.env.SELKIES_MASTER_TOKEN)\nprocess.exit(2)\n`,
+      { mode: 0o700 },
+    )
+    media = new SelkiesMedia(
+      { executable: executablePath, udpPort: 17498, publicIp: target.publicIp, publicPort: 443 },
+      { display: ':99', xauthPath: '/private/x.auth', width: 1280, height: 800 },
+      failed,
+      { log: (level, component, message, extra) => logs.push({ level, component, message, extra }) },
+    )
+    await expect(media.start()).rejects.toThrow('Selkies failed to start')
+    expect(failed).toHaveBeenCalledWith('selkies-start-failed')
+    expect(logs).toContainEqual(expect.objectContaining({
+      level: 'error',
+      component: 'ManagedBrowser',
+      message: 'Selkies 媒体进程启动超时或失败',
+      extra: expect.objectContaining({
+        exited: true,
+        exitCode: 2,
+        initialized: false,
+        output: 'ERROR:webrtc:boot failed with [REDACTED]',
+      }),
+    }))
+  } finally {
+    await media?.close()
     await rm(directory, { force: true, recursive: true })
   }
 })

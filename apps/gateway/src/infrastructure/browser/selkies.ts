@@ -1,11 +1,90 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
+import type { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { BrowserEnvironmentIssue, BrowserServerSignal } from '@keiko/protocol/gateway'
 import { checkSelkiesPort, type SelkiesTarget } from './environment.js'
-import { groupExists, terminateProcessGroup, type PrivateBrowserDisplay } from './process.js'
+import {
+  groupExists, terminateProcessGroup,
+  type BrowserDiagnosticLogger, type PrivateBrowserDisplay,
+} from './process.js'
 import { SelkiesSignaling, type BrowserMedia, type MediaPeer } from './selkies-signaling.js'
+
+const MAX_OUTPUT_DIAGNOSTIC_CHARS = 4096
+
+interface BoundedOutputCapture {
+  readonly read: () => string
+  readonly waitForEnd: (timeoutMs: number) => Promise<void>
+  readonly close: () => void
+}
+
+/** 持续消费 Selkies stdout/stderr 并仅保留脱敏后的尾部有界摘要，既避免管道阻塞又保留启动与运行故障诊断。 */
+function attachBoundedOutput(
+  streams: readonly (Readable | null | undefined)[],
+  secret: string,
+): BoundedOutputCapture {
+  let collected = ''
+  let pending = 0
+  const waiters = new Set<() => void>()
+  const finishAll = () => {
+    for (const resolve of waiters) resolve()
+    waiters.clear()
+  }
+  const active: Array<{ readonly stream: Readable; readonly onData: (chunk: Buffer | string) => void; readonly onDone: () => void }> = []
+  for (const stream of streams) {
+    if (!stream) continue
+    pending += 1
+    let done = false
+    const onDone = () => {
+      if (done) return
+      done = true
+      pending -= 1
+      if (pending <= 0) finishAll()
+    }
+    const onData = (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      if (!text) return
+      collected += text
+      if (collected.length > MAX_OUTPUT_DIAGNOSTIC_CHARS) {
+        collected = collected.slice(-MAX_OUTPUT_DIAGNOSTIC_CHARS)
+      }
+    }
+    stream.on('data', onData)
+    stream.once('end', onDone)
+    stream.once('close', onDone)
+    stream.on('error', onDone)
+    active.push({ stream, onData, onDone })
+  }
+  return {
+    read: () => (secret ? collected.replaceAll(secret, '[REDACTED]') : collected).trim(),
+    waitForEnd: async (timeoutMs: number) => {
+      if (pending <= 0) return
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer)
+          waiters.delete(done)
+          resolve()
+        }
+        const timer = setTimeout(done, timeoutMs)
+        timer.unref()
+        waiters.add(done)
+      })
+    },
+    close: () => {
+      for (const { stream, onData, onDone } of active) {
+        stream.off('data', onData)
+        stream.off('end', onDone)
+        stream.off('close', onDone)
+        stream.off('error', onDone)
+        stream.destroy()
+      }
+      active.length = 0
+      pending = 0
+      finishAll()
+    },
+  }
+}
 
 /** 2.3.0 的 UDP 复用与采集设置。仅绑定私有 Unix socket，不启用额外 TCP 服务。 */
 export function selkiesArgs(target: SelkiesTarget, socketPath: string, display: PrivateBrowserDisplay): string[] {
@@ -28,6 +107,7 @@ export function selkiesArgs(target: SelkiesTarget, socketPath: string, display: 
 export class SelkiesMedia implements BrowserMedia {
   private directory?: string
   private child?: ChildProcess
+  private outputCapture?: BoundedOutputCapture
   private signaling?: SelkiesSignaling
   private exited = false
   private stopping = false
@@ -37,6 +117,7 @@ export class SelkiesMedia implements BrowserMedia {
     private readonly target: SelkiesTarget,
     private readonly display: PrivateBrowserDisplay,
     private readonly failed: (issue: BrowserEnvironmentIssue) => void,
+    private readonly logger?: BrowserDiagnosticLogger,
   ) {}
 
   async start(): Promise<void> {
@@ -45,19 +126,41 @@ export class SelkiesMedia implements BrowserMedia {
     const socketPath = directory + '/media.sock'
     const master = randomBytes(32).toString('base64url')
     const child = this.child = spawn(this.target.executable, selkiesArgs(this.target, socketPath, this.display), {
-      cwd: directory, shell: false, detached: true, stdio: 'ignore',
+      cwd: directory, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: {
         PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', HOME: directory, XDG_RUNTIME_DIR: directory,
         DISPLAY: this.display.display, XAUTHORITY: this.display.xauthPath, SELKIES_MASTER_TOKEN: master,
       },
     })
-    const exit = () => {
+    const outputCapture = this.outputCapture = attachBoundedOutput([child.stdout, child.stderr], master)
+    let exitCode: number | null = null
+    let signalCode: NodeJS.Signals | null = null
+    let spawnError: Error | undefined
+    const exit = (code: number | null = null, signal: NodeJS.Signals | null = null) => {
       if (this.exited) return
+      exitCode = code
+      signalCode = signal
       this.exited = true
-      if (this.ready && !this.stopping) this.failed('video-capture-failed')
+      if (this.ready && !this.stopping) {
+        void outputCapture.waitForEnd(50).then(() => {
+          if (this.stopping) return
+          const output = outputCapture.read()
+          this.logger?.log('error', 'ManagedBrowser', 'Selkies 媒体进程运行中异常退出', {
+            pid: child.pid,
+            udpPort: this.target.udpPort,
+            exitCode,
+            signal: signalCode,
+            ...(output ? { output } : {}),
+          })
+          this.failed('video-capture-failed')
+        })
+      }
     }
-    child.once('exit', exit)
-    child.once('error', () => { if (!child.pid) exit() })
+    child.once('exit', (code, signal) => exit(code, signal))
+    child.once('error', (error) => {
+      spawnError = error
+      if (!child.pid) exit()
+    })
     const signaling = this.signaling = new SelkiesSignaling(socketPath, master, this.target, () => {
       // 无法确认撤权时直接终结媒体，不能只断开信令后让已有 UDP 会话继续。
       if (!this.exited) child.kill('SIGKILL')
@@ -65,22 +168,47 @@ export class SelkiesMedia implements BrowserMedia {
     })
     const deadline = performance.now() + 12_000
     let initialized = false
+    let lastReadyStatus: number | undefined
+    let lastError: string | undefined
     while (!this.exited && performance.now() < deadline) {
       try {
         if (!initialized) {
           await signaling.initialize()
           initialized = true
+          lastError = undefined
         }
-        if (await signaling.ready() && !this.exited) {
+        const status = await signaling.readyStatus()
+        lastReadyStatus = status
+        lastError = undefined
+        if (status === 204 && !this.exited) {
           this.ready = true
           return
         }
-      } catch { /* 等待本机 socket 建立和 ICE 复用端口绑定。 */ }
+      } catch (error) {
+        // 等待本机 socket 建立和 ICE 复用端口绑定，同时保留最后一次探测错误用于诊断。
+        lastError = error instanceof Error ? error.message : String(error)
+      }
       await delay(100)
     }
+    if (this.exited) await outputCapture.waitForEnd(50)
+    const output = outputCapture.read()
     // 区分探测后端口被抢占和一般启动故障；先释放自己的绑定再检查。
     await this.close()
-    this.failed(await checkSelkiesPort(this.target.udpPort) ?? 'selkies-start-failed')
+    const portIssue = await checkSelkiesPort(this.target.udpPort)
+    this.logger?.log('error', 'ManagedBrowser', 'Selkies 媒体进程启动超时或失败', {
+      pid: child.pid,
+      udpPort: this.target.udpPort,
+      exited: this.exited,
+      exitCode,
+      signal: signalCode,
+      initialized,
+      ...(lastReadyStatus !== undefined ? { lastReadyStatus } : {}),
+      ...(spawnError ? { spawnError: spawnError.message } : {}),
+      ...(lastError ? { lastError } : {}),
+      ...(portIssue ? { portIssue } : {}),
+      ...(output ? { output } : {}),
+    })
+    this.failed(portIssue ?? 'selkies-start-failed')
     throw new Error('Selkies failed to start')
   }
 
@@ -93,11 +221,16 @@ export class SelkiesMedia implements BrowserMedia {
     this.stopping = true
     this.signaling?.close()
     const child = this.child
-    if (child?.pid) {
-      const pid = child.pid
-      const stopped = await terminateProcessGroup(child, () => this.exited, () => this.exited && !groupExists(pid), 1500, 2500)
-      if (!stopped) throw new Error('Selkies shutdown unconfirmed')
-      this.child = undefined
+    try {
+      if (child?.pid) {
+        const pid = child.pid
+        const stopped = await terminateProcessGroup(child, () => this.exited, () => this.exited && !groupExists(pid), 1500, 2500)
+        if (!stopped) throw new Error('Selkies shutdown unconfirmed')
+        this.child = undefined
+      }
+    } finally {
+      this.outputCapture?.close()
+      this.outputCapture = undefined
     }
     if (this.directory) await rm(this.directory, { recursive: true, force: true })
   }

@@ -500,7 +500,7 @@ export class ManagedBrowser {
         }
         const media = owner.media = this.host.createMedia
           ? this.host.createMedia(found.selkies, process.mediaDisplay, mediaFailed)
-          : new SelkiesMedia(found.selkies, process.mediaDisplay, mediaFailed)
+          : new SelkiesMedia(found.selkies, process.mediaDisplay, mediaFailed, this.logger)
         try { await media.start() } catch (error) {
           mediaFailed('selkies-start-failed')
           throw error
