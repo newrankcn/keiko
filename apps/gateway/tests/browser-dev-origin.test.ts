@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, getGatewayHttpError } from '@keiko/protocol/gateway'
 import type { BrowserStreamTicket } from '@keiko/protocol/gateway'
-import type { BrowserMedia, MediaConnectOptions } from '../src/infrastructure/browser/selkies-signaling.js'
+import type { BrowserMedia, MediaViewerCallbacks } from '../src/infrastructure/browser/selkies-stream.js'
 import { buildServer } from '../src/transport/http/server.js'
 import type { ServerDependencies } from '../src/transport/http/server.js'
 import { createManagedBrowserFixture } from './fixtures/managed-browser.js'
@@ -24,7 +24,7 @@ async function fixture(
   openPayload?: Record<string, unknown>,
 ) {
   const { browser, dispose, failVideo, commands } = createManagedBrowserFixture(
-    { selkies: { publicIp: '203.0.113.10' } },
+    {},
     media ? { createMedia: () => media } : undefined,
   )
   const app = await buildServer({
@@ -63,83 +63,69 @@ function connect(
   socket: Socket,
   options?: Parameters<FastifyInstance['injectWS']>[2],
 ) {
-  return app.injectWS(ticket.purpose === 'signaling' ? '/v1/browser/webrtc/signaling' : '/v1/browser/stream', { socket, headers: {
+  return app.injectWS('/v1/browser/stream', { socket, headers: {
     origin,
     'sec-websocket-protocol': `${BROWSER_STREAM_PROTOCOL}, ${BROWSER_TICKET_PROTOCOL_PREFIX}${ticket.ticket}`,
   } }, options)
 }
 
 describe('浏览器开发页来源', () => {
-  it('信令升级必须有匹配的存活连接，按归属流模式推导角色，原连接断开立即回收媒体', async () => {
-    const receive = vi.fn()
+  it('单路画面连接下发二进制 H.264 帧与统计，放行观看端 ack 并在断开后回收媒体，拒绝废弃的 signaling 票据', async () => {
+    const ackFrame = vi.fn()
     const close = vi.fn()
-    const connectOptions: Array<MediaConnectOptions | undefined> = []
+    let attached: MediaViewerCallbacks | undefined
     const { app, browser } = await fixture(true, {
-      start: async () => ({ runtimeDir: '/tmp/keiko-rtc-dev', waylandDisplay: 'wayland-0', width: 1280, height: 800 }),
+      start: async () => ({ runtimeDir: '/tmp/keiko-ws-dev', waylandDisplay: 'wayland-0', width: 1280, height: 800 }),
       close: async () => undefined,
       resize: async viewport => viewport,
-      connect(send, _end, options) {
-        connectOptions.push(options)
-        send({ type: 'offer', sdp: 'v=0' })
-        return { receive, close }
+      attachViewer(callbacks) {
+        attached = callbacks
+        callbacks.onStats?.({ type: 'stats', targetBitrateKbps: 4400, maxBitrateKbps: 5000, viewerCount: 1 })
+        return { ackFrame, close }
       },
     })
-    const request = (mode = 'view') => app.inject({
+    const rejectedSignaling = await app.inject({
       method: 'POST', url: '/v1/browser/tickets', headers: { authorization, origin: devOrigin },
-      payload: { purpose: 'signaling', clientId, mode },
+      payload: { purpose: 'signaling', clientId, mode: 'view' },
     })
-    expect((await request()).statusCode).toBe(401)
+    expect(rejectedSignaling.statusCode).toBe(400)
+
     const stream = new Socket()
-    const signal = new Socket()
-    const connection = await connect(app, (await issue(app, devOrigin)).json().data, devOrigin, stream)
+    const receivedBinary: Buffer[] = []
+    const receivedText: string[] = []
+    const connection = await connect(app, (await issue(app, devOrigin)).json().data, devOrigin, stream, {
+      onInit(ws) {
+        ws.on('message', (message, binary) => {
+          if (binary) receivedBinary.push(Buffer.isBuffer(message) ? message : Buffer.from(message as ArrayBuffer))
+          else receivedText.push(message.toString())
+        })
+      },
+    })
     try {
-      expect((await request('control')).statusCode).toBe(400)
-      const response = await request()
-      const ticket = response.json().data as BrowserStreamTicket
-      expect(ticket).toMatchObject({ mode: 'view', purpose: 'signaling' })
-      const received = vi.fn()
-      const media = await connect(app, ticket, devOrigin, signal, {
-        onInit(ws) { ws.on('message', message => received(message.toString())) },
+      expect(browser.state.viewerCount).toBe(1)
+      await vi.waitFor(() => expect(receivedText).toContain(JSON.stringify({
+        type: 'stats', targetBitrateKbps: 4400, maxBitrateKbps: 5000, viewerCount: 1,
+      })))
+      attached?.onFrame({
+        keyFrame: true, frameId: 9, width: 1280, height: 800, stripeY: 0, payload: Buffer.from([0, 0, 0, 1, 0x67]),
       })
-      try {
-        expect(browser.state.viewerCount).toBe(1)
-        await vi.waitFor(() => expect(received).toHaveBeenCalledWith(JSON.stringify({ type: 'offer', sdp: 'v=0' })))
-        expect(connectOptions.at(-1)).toEqual({ role: 'viewer', initialViewport: { width: 1280, height: 800 } })
-        const answer = JSON.stringify({ type: 'answer', sdp: 'v=0' })
-        media.send(answer)
-        await vi.waitFor(() => expect(receive).toHaveBeenCalledWith(answer))
-        stream.destroy()
-        await vi.waitFor(() => expect(close).toHaveBeenCalled())
-        expect(browser.state.viewerCount).toBe(0)
-      } finally { media.terminate() }
+      await vi.waitFor(() => expect(receivedBinary).toHaveLength(1))
+      expect(receivedBinary[0]![0]).toBe(0x04)
+      expect(receivedBinary[0]!.readUInt16BE(2)).toBe(9)
+      expect(receivedBinary[0]!.readUInt32BE(4)).toBe(browser.state.page.epoch)
+
+      connection.send(JSON.stringify({ type: 'ack', frameId: 9, heldMs: 14 }))
+      await vi.waitFor(() => expect(ackFrame).toHaveBeenCalledWith(9, 14))
+
+      // 真实断开同时关闭底层 socket 与 WebSocket；injectWS 的 WS 传输是内存 duplex，与传入的 socket 无关，
+      // 因此需分别触发访问层句柄回收（原始 socket）与媒体观看端回收（WS）。
+      connection.terminate()
+      stream.destroy()
+      await vi.waitFor(() => expect(close).toHaveBeenCalled())
+      expect(browser.state.viewerCount).toBe(0)
     } finally {
       connection.terminate()
       stream.destroy()
-      signal.destroy()
-    }
-
-    // 接管后的控制流升级信令时，服务端自动授予 controller 角色以支持 WebRTC input 通道同步视口。
-    const takeover = await app.inject({
-      method: 'POST', url: '/v1/browser/takeover', headers: { authorization }, payload: { clientId },
-    })
-    expect(takeover.statusCode).toBe(200)
-    const leaseEpoch = takeover.json().data.leaseEpoch as number
-    const controlStreamSocket = new Socket()
-    const controlSignalSocket = new Socket()
-    const controlConnection = await connect(app, (await issue(app, devOrigin, leaseEpoch)).json().data, devOrigin, controlStreamSocket)
-    try {
-      const controlTicket = (await request()).json().data as BrowserStreamTicket
-      const controlMedia = await connect(app, controlTicket, devOrigin, controlSignalSocket)
-      try {
-        await vi.waitFor(() => expect(connectOptions.at(-1)).toEqual({
-          role: 'controller',
-          initialViewport: { width: 1280, height: 800 },
-        }))
-      } finally { controlMedia.terminate() }
-    } finally {
-      controlConnection.terminate()
-      controlStreamSocket.destroy()
-      controlSignalSocket.destroy()
     }
   })
 

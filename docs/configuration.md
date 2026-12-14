@@ -361,35 +361,34 @@ Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设
 
 ### 托管浏览器
 
-顶层 `browser` 为可选对象。省略或设为 `{}` 时默认使用 Selkies，工作台按需探测 Gateway 主机环境。启用画面前须配置 Nginx 的公网 IP。配置在 Gateway 启动时读取，修改后需重启。浏览器不可用时，Gateway 的其他功能照常运行。
+顶层 `browser` 为可选对象。省略或设为 `{}` 时默认使用 Selkies 原生 Wayland + WebSocket 推流（总带宽硬顶默认 `5000` kbps，即 5 Mbps），工作台按需探测 Gateway 主机环境，无需额外配置公网 IP 或 UDP 端口。配置在 Gateway 启动时读取，修改后需重启。浏览器不可用时，Gateway 的其他功能照常运行。
 
 | 字段 | 默认值 | 约束与作用 |
 | --- | --- | --- |
 | `browser.enabled` | `true` | 布尔值。设为 `false` 时跳过浏览器探测和启动。 |
-| `browser.videoBackend` | `"selkies"` | 固定使用 Selkies 2.3.0 原生 Wayland + WebRTC（仅允许省略或 `"selkies"`）。 |
-| `browser.selkies` | 省略 | 使用 Selkies 时须配置此对象。未提供时托管浏览器报告 `selkies-public-ip-missing`，Gateway 仍可启动。提供时只允许下列三个字段。 |
-| `browser.selkies.publicIp` | 必填 | 反代对 WebRTC 客户端公开的 IP 字面量，不能填写域名、URL、网卡作用域或端口。 |
-| `browser.selkies.publicPort` | `443` | 公网 UDP 入口，取 1～65535 的整数。 |
+| `browser.videoBackend` | `"selkies"` | 固定使用 Selkies 2.3.0 原生 Wayland + WebSocket（仅允许省略或 `"selkies"`）。 |
+| `browser.selkies` | 省略 | 可选对象，省略时按默认路径探测 Selkies 2.3.0 并采用 5 Mbps 总出口上限。提供时只允许下列两个字段。 |
 | `browser.selkies.executablePath` | 自动探测 | 预装 Selkies 2.3.0 的 Linux 绝对路径，不含控制字符。显式指定时仅检查该文件。 |
+| `browser.selkies.maxBitrateKbps` | `5000` | 整数，范围 `500～20000`（kbps）。托管浏览器总公网出口硬上限；内部预留约 12% 给协议与控制面，多人同时观看时按人数均分单路 CBR 上限，并由 Selkies 原生拥塞控制在上限内自适应。 |
 | `browser.product` | 省略 | 可选 `'chrome'`、`'edge'` 或 `'chromium'`。指定静态默认浏览器产品；省略时优先匹配系统默认 Chromium 浏览器，并可由界面选择覆盖。 |
 | `browser.executablePath` | 省略 | 高级覆盖。填写 Gateway 主机上的绝对文件路径，路径须无控制字符。指定文件未通过探测时，修正配置并重启后再试；显式设置后禁用内置托管浏览器的在线安装入口。 |
 | `browser.idleShutdownMinutes` | `30` | 非负安全整数。最后一条画面连接和最后一个控制租约都释放后开始计时。`0` 禁用空闲回收。 |
 | `browser.downloadSource` | `'china'` | 可选 `'china'`（国内镜像）或 `'global'`（Google 官方源）。作为在线安装内置托管浏览器时的默认源；界面「使用国内镜像源」开关在线切换后持久化覆盖。 |
 | `browser.downloadBaseUrl` | 省略 | 高级覆盖。自定义内置托管浏览器下载镜像根，仅允许 `https://`，禁止包含凭据、空白、查询参数、片段或路径穿越段；设置后优先覆盖预设源，修改后重启生效。 |
 
-在线界面中切换的默认浏览器与下载源偏好持久化保存在 `<dataRoot>/config/browser.json`，修改后即时生效且无需重启 Gateway。通过工作台或设置页一键安装的内置 Chrome 稳定版保存在 `<dataRoot>/browser/installed/`（不纳入业务备份）。运行要求 Linux x64、受管浏览器与预装 Selkies 2.3.0；Selkies 通过内置原生 Wayland 合成器提供隔离显示，无需 `Xvfb` 或 `FFmpeg`，也不复用已有桌面。客户端通过 HTTPS 或 localhost 访问并支持原生 WebRTC H.264。
+在线界面中切换的默认浏览器与下载源偏好持久化保存在 `<dataRoot>/config/browser.json`，修改后即时生效且无需重启 Gateway。通过工作台或设置页一键安装的内置 Chrome 稳定版保存在 `<dataRoot>/browser/installed/`（不纳入业务备份）。运行要求 Linux x64、受管浏览器与预装 Selkies 2.3.0；Selkies 通过内置原生 Wayland 合成器提供隔离显示，无需 `Xvfb` 或 `FFmpeg`，也不复用已有桌面。客户端通过 HTTPS 或 localhost 访问并支持浏览器原生 WebCodecs H.264 解码。
 
-在 `keiko.json` 中只需填写公网 IP 即可使用默认后端和 UDP 443。替换示例 IP，保存后重启 Gateway。
+多数场景下无需在 `keiko.json` 填写 `browser.selkies`；如需自定义 Selkies 路径或调整总出口带宽硬顶（例如 3 Mbps），可按需配置后重启 Gateway：
 
 ```json
 {
   "browser": {
-    "selkies": { "publicIp": "203.0.113.10" }
+    "selkies": { "maxBitrateKbps": 3000 }
   }
 }
 ```
 
-内网 UDP 端口固定为 Gateway 最终实际监听的 TCP 端口加 1000，继承既有配置、启动参数和环境变量的端口解析顺序。生产默认 16369 → 17369，开发默认 16370 → 17370，自定义 20000 → 21000。端口越界或被占用时，仅托管浏览器探测失败。没有单独的内网端口配置。公网 UDP 转发配置见[部署指南](./managed-browser.md#selkies-与-nginx-udp-转发)。
+托管浏览器画面、控制与状态全部复用 Gateway 现有 HTTP/HTTPS/WSS 端口，不再使用 UDP 端口或 Nginx `stream {}` 转发。反向代理配置见[部署指南](./managed-browser.md#https-反向代理)。
 
 默认持久 Profile 分别保存在 `<dataRoot>/browser/profile`（Chrome/Chromium 与内置 Chrome）与 `<dataRoot>/browser/profile-edge`（Edge），进程占用记录位于 `<dataRoot>/runtime/browser`。安装、反向代理和排障步骤见[浏览器使用指南](./managed-browser.md)。
 

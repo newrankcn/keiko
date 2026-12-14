@@ -35,11 +35,11 @@ afterEach(() => {
 describe('SettingsManager browser settings', () => {
   it('accepts omitted settings, automatic discovery and syntactically valid explicit overrides', () => {
     for (const browser of [undefined, {}, { enabled: false, idleShutdownMinutes: 0 }, { videoBackend: 'selkies' }, {
-      selkies: { publicIp: '203.0.113.10' },
+      selkies: {},
     }, {
-      videoBackend: 'selkies', selkies: { publicIp: '203.0.113.10' },
+      videoBackend: 'selkies', selkies: { maxBitrateKbps: 5000 },
     }, {
-      videoBackend: 'selkies', selkies: { publicIp: '2001:db8::1', publicPort: 443, executablePath: '/opt/selkies' },
+      videoBackend: 'selkies', selkies: { executablePath: '/opt/selkies', maxBitrateKbps: 3000 },
     }, {
       enabled: true, product: 'edge', idleShutdownMinutes: 30, downloadSource: 'china',
     }, {
@@ -51,11 +51,12 @@ describe('SettingsManager browser settings', () => {
 
   it.each([null, [], false, { enabled: 'false' }, { executablePath: './chrome' },
     { executablePath: path.resolve('Chrome') + '\0' }, { product: 'safari' }, { mode: 'attach' }, { mode: 'managed' },
-    { videoBackend: 'ffmpeg' }, { videoBackend: 'test' }, { selkies: {} },
-    { selkies: { publicIp: 'example.org' } }, { selkies: { publicIp: '203.0.113.10', publicPort: 65536 } },
-    { selkies: { publicIp: '203.0.113.10', publicPort: 0 } }, { selkies: { publicIp: '203.0.113.10', publicPort: 1.5 } },
-    { selkies: { publicIp: '203.0.113.10', executablePath: 'selkies' } },
-    { selkies: { publicIp: '203.0.113.10', udpMuxPort: 30000 } },
+    { videoBackend: 'ffmpeg' }, { videoBackend: 'test' },
+    { selkies: { publicIp: '203.0.113.10' } }, { selkies: { publicPort: 443 } },
+    { selkies: { maxBitrateKbps: 499 } }, { selkies: { maxBitrateKbps: 20_001 } },
+    { selkies: { maxBitrateKbps: 1500.5 } },
+    { selkies: { executablePath: 'selkies' } },
+    { selkies: { udpMuxPort: 30000 } },
     { idleShutdownMinutes: -1 }, { idleShutdownMinutes: 0.5 },
     { idleShutdownMinutes: Number.MAX_SAFE_INTEGER + 1 }, { headless: true },
     { downloadSource: 'eu' }, { downloadBaseUrl: 'http://mirror.example.com/chrome' },

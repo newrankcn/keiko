@@ -9,8 +9,7 @@ import type {
 import { gatewayClient, getGatewayToken } from '../../models/gateway/api.js'
 import { createUuid } from '../../ui/uuid.js'
 import { startAndTakeOverBrowser } from './browser-takeover.js'
-import { webRtcPlaybackError } from './browser-webrtc.js'
-import { useBrowserWebRtc } from './useBrowserWebRtc.js'
+import { useBrowserVideo, webCodecsPlaybackError } from './useBrowserVideo.js'
 
 /** 将远端主动复制返回的纯文本写入本地剪贴板，剪贴板权限受限时尝试兼容接口。 */
 async function writeLocalClipboard(text: string): Promise<void> {
@@ -64,9 +63,9 @@ export function useManagedBrowser(canOperate: boolean) {
   const operation = useRef(false)
   const canvas = useRef<HTMLCanvasElement>(null)
   const running = state?.status === 'running'
-  const webRtc = state?.videoBackend === 'selkies'
+  const selkiesBackend = state?.videoBackend === 'selkies'
   const serverSupportsH264 = Boolean(state?.environment?.videoCodecs.includes('h264'))
-  const canPlay = webRtc && serverSupportsH264 && playbackError === null
+  const canPlay = selkiesBackend && serverSupportsH264 && playbackError === null
   const clientError = serverSupportsH264 ? playbackError : null
   const captureError = !serverSupportsH264 && (running || state?.status === 'stopped' && state.environment)
     ? state.environment?.issues.includes('video-capture-failed')
@@ -77,18 +76,20 @@ export function useManagedBrowser(canOperate: boolean) {
   const leaseEpoch = writer ? lease : undefined
   const connected = running && canPlay && connectedStream?.retry === retry && connectedStream.leaseEpoch === leaseEpoch
 
-  const media = useBrowserWebRtc(
-    clientId,
-    connected && webRtc ? connectedStream : undefined,
-    state?.page,
-    state?.environment?.selkies?.publicPort,
-    Boolean(connected && writer),
-  )
+  const video = useBrowserVideo(canvas, (frameId, heldMs) => {
+    connection.current?.frames.sendAck(frameId, heldMs)
+  })
+  const videoRef = useRef(video)
+  videoRef.current = video
 
   useEffect(() => {
-    if (!serverSupportsH264 || !webRtc) return
-    setPlaybackError(webRtcPlaybackError())
-  }, [retry, webRtc, serverSupportsH264])
+    if (!serverSupportsH264 || !selkiesBackend) return
+    setPlaybackError(webCodecsPlaybackError())
+  }, [retry, selkiesBackend, serverSupportsH264])
+
+  useEffect(() => {
+    if (!running) videoRef.current.reset(false)
+  }, [running])
 
   useLayoutEffect(() => { operator.current = canOperate }, [canOperate])
   useLayoutEffect(() => {
@@ -178,8 +179,12 @@ export function useManagedBrowser(canOperate: boolean) {
           if (controller.signal.aborted) return
           attempts = 0
           setError('')
+          videoRef.current.reset(true)
           setConnectedStream({ leaseEpoch, retry })
         },
+        onFrame: frame => { if (!controller.signal.aborted) videoRef.current.pushFrame(frame) },
+        onPadding: bytes => { if (!controller.signal.aborted) videoRef.current.recordPadding(bytes) },
+        onStats: stats => { if (!controller.signal.aborted) videoRef.current.updateServerStats(stats) },
         onCursor: nextCursor => { if (!controller.signal.aborted) setCursor(nextCursor) },
         onClipboard: text => { if (!controller.signal.aborted) void writeLocalClipboard(text) },
         onClose: () => {
@@ -262,10 +267,12 @@ export function useManagedBrowser(canOperate: boolean) {
 
   return {
     state, connected, busy: busy || checking, writer, canPlay, canvas,
-    painted: media.painted, hasVideo: media.hasVideo, videoSize: media.videoSize,
-    video: media.video, peer: media.peer,
-    error: captureError || error || clientError || media.error,
-    canReconnect: !state || Boolean(clientError || media.error) || (running && !connected && !captureError),
+    painted: video.painted?.pageEpoch === state?.page.epoch ? video.painted : undefined,
+    hasVideo: video.hasVideo,
+    videoSize: video.videoSize,
+    readVideoCounters: video.readCounters,
+    error: captureError || error || clientError || video.decoderError,
+    canReconnect: !state || Boolean(clientError || video.decoderError) || (running && !connected && !captureError),
     cursor: writer && connected ? cursor : 'default',
     detect: () => request(signal => gatewayClient.detectManagedBrowser(signal)),
     select: (input: UpdateBrowserSelectionInput) => request(signal => gatewayClient.updateManagedBrowserSelection(input, signal)),

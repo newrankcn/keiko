@@ -77,15 +77,15 @@ describe('Browser environment discovery & preferences', () => {
     expect(noSelkies.target).toBeUndefined()
     expect(noSelkies.environment.issues).toEqual(['selkies-not-found'])
 
-    // 宿主缺少 Selkies 公网入口或沙箱时保留选择但不生成启动目标。
+    // 宿主缺少 Selkies 或沙箱时保留选择但不生成启动目标。
     const unavailable = resolveBrowserSelection({
       ...discovery,
-      baseIssues: ['selkies-public-ip-missing'],
+      baseIssues: ['sandbox-unavailable'],
       interactive: false,
     }, { browserId: 'chrome' })
     expect(unavailable.selection).toEqual({ browserId: 'chrome' })
     expect(unavailable.target).toBeUndefined()
-    expect(unavailable.environment.issues).toEqual(['selkies-public-ip-missing'])
+    expect(unavailable.environment.issues).toEqual(['sandbox-unavailable'])
   })
 
   it('persists and reloads browser preferences atomically, ignoring legacy mode fields and corrupt files', () => {

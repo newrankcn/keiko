@@ -339,7 +339,7 @@ export class KeikoApp {
         maxHistoryDays,
         maxTotalSizeBytes,
       })
-      this.managedBrowser = new ManagedBrowser(this.paths, settings.browser, undefined, this.logger, () => this.gatewayPort)
+      this.managedBrowser = new ManagedBrowser(this.paths, settings.browser, undefined, this.logger)
       this.logger.log('info', 'KeikoApp', `Acquired instance lock at ${this.paths.lockFilePath}`)
       if (pendingRestoreResult) {
         this.logger.log(

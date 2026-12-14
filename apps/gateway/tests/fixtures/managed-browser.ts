@@ -11,7 +11,7 @@ import { BrowserCdpPipe } from '../../src/infrastructure/browser/cdp-pipe.js'
 import type { BrowserDiscovery } from '../../src/infrastructure/browser/environment.js'
 import { ManagedBrowser, type ManagedBrowserHost } from '../../src/infrastructure/browser/managed-browser.js'
 import type { LaunchManagedBrowserOptions } from '../../src/infrastructure/browser/process.js'
-import type { BrowserMedia } from '../../src/infrastructure/browser/selkies-signaling.js'
+import type { BrowserMedia } from '../../src/infrastructure/browser/selkies-stream.js'
 import { resolveStoragePaths } from '../../src/infrastructure/storage-path.js'
 
 export const fixtureExecutable = '/example/Chrome'
@@ -30,7 +30,7 @@ const environment: BrowserEnvironmentDiagnostics = {
   arch: 'x64',
   osVersion: '6.8.0',
   videoCodecs: ['h264'],
-  selkies: { version: '2.3.0', udpPort: 21000, publicPort: 443 },
+  selkies: { version: '2.3.0', maxBitrateKbps: 5000 },
   browser: { product: 'chrome', version: '158.0.0.0' },
   browsers: [defaultCandidate],
   issues: [],
@@ -59,14 +59,15 @@ export function createMockBrowserMedia(initialViewport: BrowserViewport): Browse
   return {
     async start() {
       return {
-        runtimeDir: '/tmp/keiko-rtc-fixture',
+        runtimeDir: '/tmp/keiko-ws-fixture',
         waylandDisplay: 'wayland-0',
         width: viewport.width,
         height: viewport.height,
       }
     },
-    connect() {
-      return { receive: () => undefined, close: () => undefined }
+    attachViewer(callbacks) {
+      callbacks.onStats?.({ type: 'stats', targetBitrateKbps: 4400, maxBitrateKbps: 5000, viewerCount: 1 })
+      return { ackFrame: () => undefined, close: () => undefined }
     },
     async resize(next) {
       viewport = { width: next.width, height: next.height }
@@ -85,7 +86,6 @@ export function createManagedBrowserFixture(
     readonly dataRoot?: string
     readonly discovery?: BrowserDiscovery
     readonly createMedia?: ManagedBrowserHost['createMedia']
-    readonly listeningPort?: () => number
   },
 ) {
   const ownRoot = options?.dataRoot === undefined
@@ -94,7 +94,7 @@ export function createManagedBrowserFixture(
   const dataRoot = options?.dataRoot ?? ownRoot!
   const defaultDiscovery: BrowserDiscovery = options?.discovery ?? {
     environment,
-    selkies: { executable: '/example/selkies', udpPort: 21000, publicIp: '203.0.113.10', publicPort: 443 },
+    selkies: { executable: '/example/selkies', maxBitrateKbps: 5000 },
     candidates: [{ view: defaultCandidate, executable: fixtureExecutable }],
     baseIssues: [],
     interactive: true,
@@ -125,7 +125,7 @@ export function createManagedBrowserFixture(
   }
   const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot }), settings, {
     discover, launch, createMedia,
-  }, undefined, options?.listeningPort)
+  })
   const dispose = () => {
     if (ownRoot) rmSync(ownRoot, { recursive: true, force: true })
   }

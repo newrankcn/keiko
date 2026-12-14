@@ -3,28 +3,24 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { WebSocket } from '@fastify/websocket'
 import {
   BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, normalizeBrowserViewport, normalizeGatewayOrigin,
-  type BrowserOpenInput, type BrowserStateView, type BrowserStreamError,
-  type BrowserStreamMode, type BrowserStreamServerMessage, type BrowserStreamTicketInput,
+  type BrowserOpenInput, type BrowserStateView, type BrowserStreamError, type BrowserStreamFrameAck,
+  type BrowserStreamServerMessage, type BrowserStreamTicketInput,
 } from '@keiko/protocol/gateway'
 import { browserAuthenticationId, BrowserAccessError, type BrowserAccessActor, type BrowserStreamHandle } from '../../../infrastructure/browser/access.js'
 import { parseBrowserControlInput } from '../../../infrastructure/browser/control-input.js'
 import type { ManagedBrowser } from '../../../infrastructure/browser/managed-browser.js'
-import type { MediaPeer } from '../../../infrastructure/browser/selkies-signaling.js'
+import type { MediaViewer } from '../../../infrastructure/browser/selkies-stream.js'
 import type { BrowserPageSession } from '../../../infrastructure/browser/page-session.js'
 import { principalHasPermission, type AuthService } from '../../../infrastructure/rbac/auth-service.js'
 
 const CLIENT_ID = /^[A-Za-z0-9_-]{8,128}$/
 const TICKET = /^[A-Za-z0-9_-]{43}$/
 const HEARTBEAT_MS = 20_000
+const VIDEO_BACKPRESSURE_DROP_BYTES = 512 * 1024
+const VIDEO_BACKPRESSURE_KEYFRAME_BYTES = 1024 * 1024
+const VIDEO_BACKPRESSURE_TERMINATE_BYTES = 4 * 1024 * 1024
+const PADDING_BACKPRESSURE_LIMIT_BYTES = 128 * 1024
 const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]'])
-
-/** 在 WebSocket 升级前就能截断失效的媒体授权，并保留服务端推导的归属流模式。 */
-interface MediaUpgrade {
-  readonly session: BrowserPageSession
-  readonly mode: BrowserStreamMode
-  peer?: MediaPeer
-  closed: boolean
-}
 
 interface BrowserAuthorization {
   readonly authService?: AuthService
@@ -154,6 +150,32 @@ function heartbeat(socket: WebSocket): void {
   socket.once('close', () => clearInterval(ping))
 }
 
+/** 尝试将文本消息解析为观看端/控制端共用的帧确认，非 ack 消息返回 undefined，非法 ack 抛错。 */
+function parseOptionalFrameAck(raw: string): BrowserStreamFrameAck | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new BrowserAccessError('INVALID_ARGUMENTS')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const record = parsed as Record<string, unknown>
+  if (record.type !== 'ack') return undefined
+  const keys = Object.keys(record)
+  if (keys.some(key => key !== 'type' && key !== 'frameId' && key !== 'heldMs')) {
+    throw new BrowserAccessError('INVALID_ARGUMENTS')
+  }
+  const frameId = record.frameId
+  if (typeof frameId !== 'number' || !Number.isInteger(frameId) || frameId < 0 || frameId > 0xffff) {
+    throw new BrowserAccessError('INVALID_ARGUMENTS')
+  }
+  const heldMs = record.heldMs
+  if (heldMs !== undefined && (typeof heldMs !== 'number' || !Number.isFinite(heldMs) || heldMs < 0 || heldMs > 60_000)) {
+    throw new BrowserAccessError('INVALID_ARGUMENTS')
+  }
+  return heldMs !== undefined ? { type: 'ack', frameId, heldMs } : { type: 'ack', frameId }
+}
+
 function connectControlStream(socket: WebSocket, session: BrowserPageSession, handle: BrowserStreamHandle): void {
   // 升级检查与 WebSocket 建立之间，媒体进程仍可能退出。
   if (!session.videoAvailable) {
@@ -162,24 +184,73 @@ function connectControlStream(socket: WebSocket, session: BrowserPageSession, ha
   }
   heartbeat(socket)
   const sendText = (message: BrowserStreamServerMessage) => {
-    const maxBuffered = message.type === 'clipboard' ? 128 * 1024 : 0
+    const maxBuffered = message.type === 'clipboard' ? 128 * 1024 : 512 * 1024
     if (socket.readyState !== socket.OPEN || socket.bufferedAmount > maxBuffered) return
     socket.send(JSON.stringify(message), failure => { if (failure) socket.terminate() })
+  }
+  let awaitingKeyframe = false
+  let viewer: MediaViewer | undefined
+  try {
+    viewer = session.attachVideoStream({
+      onVideoFrame: (packet, keyFrame) => {
+        if (socket.readyState !== socket.OPEN) return
+        if (socket.bufferedAmount > VIDEO_BACKPRESSURE_TERMINATE_BYTES) {
+          socket.terminate()
+          return
+        }
+        if (keyFrame) {
+          if (socket.bufferedAmount > VIDEO_BACKPRESSURE_KEYFRAME_BYTES) {
+            awaitingKeyframe = true
+            return
+          }
+          awaitingKeyframe = false
+        } else if (awaitingKeyframe || socket.bufferedAmount > VIDEO_BACKPRESSURE_DROP_BYTES) {
+          awaitingKeyframe = true
+          return
+        }
+        socket.send(packet, { binary: true }, failure => { if (failure) socket.terminate() })
+      },
+      onPadding: packet => {
+        if (socket.readyState !== socket.OPEN || awaitingKeyframe || socket.bufferedAmount > PADDING_BACKPRESSURE_LIMIT_BYTES) {
+          return
+        }
+        socket.send(packet, { binary: true }, failure => { if (failure) socket.terminate() })
+      },
+      onStats: stats => sendText(stats),
+      onClose: () => {
+        if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
+          socket.terminate()
+        }
+      },
+    })
+  } catch {
+    socket.terminate()
+    return
   }
   const unregisterControlEvents = handle.mode === 'control'
     ? session.registerControlEvents(handle.id, sendText)
     : undefined
   socket.on('message', (message, binary) => {
-    if (handle.mode !== 'control' || binary || !Buffer.isBuffer(message)) return socket.terminate()
+    if (binary || !Buffer.isBuffer(message)) return socket.terminate()
+    const raw = message.toString('utf8')
     try {
-      const input = parseBrowserControlInput(message.toString('utf8'))
+      const ack = parseOptionalFrameAck(raw)
+      if (ack) {
+        viewer?.ackFrame(ack.frameId, ack.heldMs)
+        return
+      }
+      if (handle.mode !== 'control') return socket.terminate()
+      const input = parseBrowserControlInput(raw)
       void session.control(handle.id, input).catch(error => {
         const response: BrowserStreamError = { type: 'error', code: error instanceof BrowserAccessError ? error.code : 'BROWSER_PROCESS_FAILED' }
         sendText(response)
       })
     } catch { socket.terminate() }
   })
-  socket.once('close', () => { unregisterControlEvents?.() })
+  socket.once('close', () => {
+    unregisterControlEvents?.()
+    viewer?.close()
+  })
 }
 
 /** 注册实例级管理与状态 API；只有专用升级路由使用 Origin 绑定的一次性票据。 */
@@ -264,67 +335,11 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
     }
     const session = requireVideoSession(browser)
     let ticket: BrowserStreamTicketInput
-    if (input.purpose === 'signaling') {
-      if (input.mode !== 'view' || input.leaseEpoch !== undefined) throw new BrowserAccessError('INVALID_ARGUMENTS')
-      if (!session.media) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-      ticket = { purpose: 'signaling', mode: 'view', clientId: id }
-    } else if (input.purpose !== 'stream') throw new BrowserAccessError('INVALID_ARGUMENTS')
+    if (input.purpose !== 'stream') throw new BrowserAccessError('INVALID_ARGUMENTS')
     else if (input.mode === 'view' && input.leaseEpoch === undefined) ticket = { purpose: 'stream', mode: 'view', clientId: id }
     else if (input.mode === 'control') ticket = { purpose: 'stream', mode: 'control', clientId: id, leaseEpoch: leaseEpoch(input.leaseEpoch) }
     else throw new BrowserAccessError('INVALID_ARGUMENTS')
     return session.access.issue(actorFor(request, authorization), ticket, origin)
-  })
-
-  // 在升级前完成票据消费，原连接撤权即同步关闭本地 peer，不等待公网 socket 的 close。
-  const signals = new WeakMap<FastifyRequest, MediaUpgrade>()
-  app.get('/v1/browser/webrtc/signaling', {
-    websocket: true,
-    config: { ...view.config, managedBrowserUpgrade: true },
-    preHandler: async request => {
-      if (!request.ws) return
-      const origin = requireOrigin(request, authorization.allowedOrigins)
-      const session = requireVideoSession(browser)
-      const socket = request.raw.socket
-      // close 只会由后续的流回收或 socket 关闭触发；connectSignaling 仅登记回调，不会同步调用，
-      // 因此 state 声明在 handle 之后仍是安全的，且声明前不会被读取。
-      const close = () => {
-        if (state.closed) return
-        state.closed = true
-        state.peer?.close()
-        socket.destroy()
-      }
-      const handle = session.access.connectSignaling(streamTicket(request), origin, close)
-      const state: MediaUpgrade = { session, mode: handle.mode, closed: false }
-      socket.once('close', () => { handle.release(); close() })
-      if (!session.media) {
-        handle.release()
-        throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-      }
-      signals.set(request, state)
-    },
-  }, (socket, request) => {
-    const state = signals.get(request)
-    signals.delete(request)
-    const media = state?.session.media
-    if (!state || state.closed || !media) return socket.terminate()
-    heartbeat(socket)
-    try {
-      const peer = state.peer = media.connect(
-        message => {
-          if (socket.readyState !== socket.OPEN || socket.bufferedAmount > 64 * 1024) return socket.terminate()
-          socket.send(JSON.stringify(message), error => { if (error) socket.terminate() })
-        },
-        () => socket.terminate(),
-        {
-          role: state.mode === 'control' ? 'controller' : 'viewer',
-          initialViewport: state.session.page.viewport ?? undefined,
-        },
-      )
-      socket.on('message', (data, binary) => {
-        if (binary || !Buffer.isBuffer(data)) return socket.terminate()
-        try { peer.receive(data.toString('utf8')) } catch { socket.terminate() }
-      })
-    } catch { socket.terminate() }
   })
 
   const upgrades = new WeakMap<FastifyRequest, { session: BrowserPageSession; handle: BrowserStreamHandle }>()

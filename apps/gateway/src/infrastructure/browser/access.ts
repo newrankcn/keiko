@@ -25,12 +25,6 @@ export interface BrowserStreamHandle {
   readonly mode: BrowserStreamMode
 }
 
-/** 媒体信令连接句柄；mode 由服务端从归属流推导，用于决定是否允许通过 WebRTC input 通道同步视口。 */
-export interface BrowserSignalingHandle {
-  readonly mode: BrowserStreamMode
-  readonly release: () => void
-}
-
 /** 可合并高频输入描述符；用于队尾合并连续 wheel 累加或 pointer(move) 覆盖。 */
 export interface BrowserInputCoalesce<P = unknown> {
   /** 同键且相邻的队尾待执行项才允许合并（应含 pageEpoch 与修饰键等边界）。 */
@@ -66,7 +60,6 @@ interface Lease {
 }
 
 interface Ticket {
-  readonly streamId?: string
   readonly actor: BrowserAccessActor
   readonly input: BrowserStreamTicketInput
   readonly origin: string
@@ -76,7 +69,6 @@ interface Ticket {
 interface Stream extends BrowserStreamHandle {
   readonly clientId: string
   readonly origin: string
-  closeMedia?: () => void
   readonly actor: BrowserAccessActor
   readonly close: () => void
 }
@@ -189,22 +181,13 @@ export class BrowserAccess {
     if (input.mode === 'control' && !this.ownsLease(actor, input.clientId, input.leaseEpoch)) {
       throw new BrowserAccessError('BROWSER_TAKEOVER_REQUIRED')
     }
-    // 信令不另占观看名额，票据绑定签发当时的原连接，不能复用于重连后的同名页面。
-    let streamId: string | undefined
-    if (input.purpose === 'signaling') {
-      const owner = [...this.streams.values()].reverse().find(stream =>
-        stream.clientId === input.clientId && stream.origin === origin &&
-        stream.actor.authenticationId === actor.authenticationId && stream.actor.userId === actor.userId)
-      if (!owner || !hasAccess(owner.actor, owner.mode)) throw new BrowserAccessError('BROWSER_STREAM_TICKET_INVALID')
-      streamId = owner.id
-    }
     const now = Date.now()
     for (const [value, ticket] of this.tickets) if (ticket.expiresAt <= now) this.tickets.delete(value)
     if (this.tickets.size >= MAX_TICKETS) throw new BrowserAccessError('BROWSER_STREAM_LIMIT')
     const ticket = randomBytes(32).toString('base64url')
     const expiresAt = now + TICKET_TTL_MS
-    this.tickets.set(ticket, { streamId, actor, input: { ...input }, origin, expiresAt })
-    return { ticket, purpose: input.purpose, mode: input.mode, codec: 'h264', expiresAt: new Date(expiresAt).toISOString() }
+    this.tickets.set(ticket, { actor, input: { ...input }, origin, expiresAt })
+    return { ticket, purpose: 'stream', mode: input.mode, codec: 'h264', expiresAt: new Date(expiresAt).toISOString() }
   }
 
   private consume(value: string, origin: string): Ticket {
@@ -238,36 +221,10 @@ export class BrowserAccess {
     return { id, mode }
   }
 
-  /** 观看和接管均只附加一个媒体连接，返回由归属流推导的模式与清理回调；迟到的断开回调不能清理新连接。 */
-  connectSignaling(value: string, origin: string, close: () => void): BrowserSignalingHandle {
-    const ticket = this.consume(value, origin)
-    const stream = ticket.streamId && this.streams.get(ticket.streamId)
-    if (!stream || !hasAccess(stream.actor, stream.mode)) throw new BrowserAccessError('BROWSER_STREAM_TICKET_INVALID')
-    if (stream.closeMedia) throw new BrowserAccessError('BROWSER_BUSY')
-    stream.closeMedia = close
-    return {
-      mode: stream.mode,
-      release: () => { if (stream.closeMedia === close) delete stream.closeMedia },
-    }
-  }
-
-  /** 不可展示页面时单独回收媒体授权，保留 Keiko 的页面操作和对话框回复。 */
-  suspendMedia(): void {
-    for (const stream of this.streams.values()) this.closeMedia(stream)
-  }
-
-  private closeMedia(stream: Stream): void {
-    for (const [value, ticket] of this.tickets) if (ticket.streamId === stream.id) this.tickets.delete(value)
-    const close = stream.closeMedia
-    delete stream.closeMedia
-    try { close?.() } catch { /* 继续回收其他连接。 */ }
-  }
-
   /** 断线后给原页面短暂重连时间；只有仍持有该连接的租约会受影响。 */
   disconnect(id: string): void {
     const stream = this.streams.get(id)
     if (!stream || !this.streams.delete(id)) return
-    this.closeMedia(stream)
     if (this.lease?.streamId === id) {
       this.lease.streamId = null
       this.setLeaseTimer()
@@ -469,7 +426,6 @@ export class BrowserAccess {
     const stream = this.streams.get(id)
     if (!stream) return
     this.streams.delete(id)
-    this.closeMedia(stream)
     try { stream.close() } catch { /* 传输收尾错误不阻塞撤权或其他连接回收。 */ }
   }
 }

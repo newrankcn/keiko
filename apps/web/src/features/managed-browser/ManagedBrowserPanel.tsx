@@ -387,7 +387,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
               <Plus className="size-4" />
             </IconButton>
             <div className="flex shrink-0 items-center gap-1 border-l border-border/60 pl-1.5">
-              <BrowserVideoStats peer={browser.peer} />
+              <BrowserVideoStats connected={connected} readCounters={browser.readVideoCounters} />
               <span
                 role="status"
                 title={controlLabel}
@@ -600,20 +600,12 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
                 }
             : undefined}
         >
-          <video
-            ref={browser.video}
-            autoPlay muted playsInline disablePictureInPicture
-            aria-label="共享网页视频"
-            className="pointer-events-none absolute inset-0 size-full object-fill"
-            style={{ opacity: browser.hasVideo && !dialog ? 1 : 0 }}
-          />
           <canvas
             ref={canvas}
             aria-label="共享网页画面"
             className="absolute inset-0 size-full touch-none"
             style={{
-              // WebRTC 由原生视频层直接合成，透明画布仅承接现有输入和本地光标。
-              opacity: 0,
+              opacity: browser.hasVideo && !dialog ? 1 : 0,
               visibility: browser.hasVideo && !dialog ? 'visible' : 'hidden',
               cursor: canPoint ? cursor : 'default',
             }}

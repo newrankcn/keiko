@@ -1,107 +1,106 @@
-import { createSocket } from 'node:dgram'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { once } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
-import type { BrowserServerSignal } from '@keiko/protocol/gateway'
-import { checkSelkiesPort, detectSelkies, selkiesUdpPort } from '../src/infrastructure/browser/environment.js'
+import { detectSelkies } from '../src/infrastructure/browser/environment.js'
 import { SelkiesMedia, selkiesArgs } from '../src/infrastructure/browser/selkies.js'
 import {
-  SelkiesSignaling, mapSelkiesCandidate, mapSelkiesOffer, parseBrowserSignal,
-} from '../src/infrastructure/browser/selkies-signaling.js'
+  SelkiesStreamBridge,
+  computeSelkiesPerViewerBitrateKbps,
+  computeSelkiesVideoBudgetKbps,
+  encodeKeikoVideoFrame,
+  parseSelkiesVideoPacket,
+  type SelkiesVideoFrame,
+} from '../src/infrastructure/browser/selkies-stream.js'
 
-const target = { executable: '/usr/bin/selkies', udpPort: 17369, publicIp: '203.0.113.10', publicPort: 443 }
-const candidate = 'candidate:141 1 UDP 2122260223 192.168.1.100 17369 typ host generation 0'
-const mapped = 'candidate:141 1 UDP 2122260223 203.0.113.10 443 typ host generation 0'
-const offer = [
-  'v=0', 'o=- 121 4 IN IP4 192.168.1.100', 'a=ice-lite', 'm=video 17369 UDP/TLS/RTP/SAVPF 96',
-  'c=IN IP4 192.168.1.100', 'a=rtcp:17369 IN IP4 192.168.1.100', 'a=rtpmap:96 H264/90000',
-  'a=' + candidate, 'a=candidate:233 1 TCP 300 192.168.1.100 80 typ host tcptype passive',
-  'a=candidate:341 1 udp 1234 10.0.0.1 3001 typ srflx raddr 192.168.1.100 rport 3145', 'a=end-of-candidates', '',
-].join('\r\n')
+const target = { executable: '/usr/bin/selkies', maxBitrateKbps: 5000 }
 
-describe('Selkies 原生 Wayland 与公网入口', () => {
-  it.each([[16369, 17369], [16370, 17370], [20000, 21000], [64535, 65535], [64536, null], [0, null], [1.1, null]])(
-    '监听 %s 时派生 UDP %s', (port, udp) => expect(selkiesUdpPort(port!)).toBe(udp),
-  )
+function buildSelkiesVideoPacket(options: {
+  codecId?: number
+  frameKind: number
+  frameId: number
+  stripeY?: number
+  width: number
+  height: number
+  payload: Buffer
+}): Buffer {
+  const out = Buffer.allocUnsafe(12 + options.payload.length)
+  out[0] = 0x04
+  out[1] = ((options.codecId ?? 1) << 4) | (options.frameKind & 0x0f)
+  out.writeUInt16BE(options.frameId, 2)
+  out.writeUInt16BE(options.stripeY ?? 0, 4)
+  out.writeUInt16BE(options.width, 6)
+  out.writeUInt16BE(options.height, 8)
+  out.writeUInt16BE(0, 10)
+  options.payload.copy(out, 12)
+  return out
+}
 
-  it('缺少默认 Selkies 的公网入口时返回独立诊断，没有可启动目标', async () => {
-    const result = await detectSelkies({ gatewayPort: 16369 })
-    expect(result.issues).toContain('selkies-public-ip-missing')
-    expect(result.diagnostics).toMatchObject({ udpPort: 17369, publicPort: 443 })
-    expect(result.target).toBeUndefined()
+describe('Selkies 原生 Wayland 与 WebSockets 推流参数', () => {
+  it('按总带宽硬顶预留协议余量，并在多人观看时自动均分单路码率上限', () => {
+    expect(computeSelkiesVideoBudgetKbps(5000)).toBe(4400)
+    expect(computeSelkiesPerViewerBitrateKbps(5000, 1)).toBe(4400)
+    expect(computeSelkiesPerViewerBitrateKbps(5000, 2)).toBe(2200)
+    expect(computeSelkiesPerViewerBitrateKbps(5000, 3)).toBe(1466)
+    expect(computeSelkiesPerViewerBitrateKbps(5000, 20)).toBe(400)
   })
 
-  it('端口实际占用时返回独立诊断，检查空闲端口后立即释放', async () => {
-    const socket = createSocket('udp4')
-    socket.bind(0, '0.0.0.0')
-    await once(socket, 'listening')
-    const { port } = socket.address()
-    try {
-      await expect(checkSelkiesPort(port)).resolves.toBe('selkies-udp-port-in-use')
-    } finally { socket.close() }
-    await expect(checkSelkiesPort(port)).resolves.toBeUndefined()
-    await expect(checkSelkiesPort(port)).resolves.toBeUndefined()
-  })
-
-  it('仅使用私有 socket、原生 Wayland 合成器、动态缩放与只读 WebRTC 视频参数', () => {
+  it('仅使用私有 socket、原生 Wayland 合成器、纯 WebSockets 与原生拥塞控制参数', () => {
     const args = selkiesArgs(target, '/local/private.sock')
     expect(args).toEqual(expect.arrayContaining([
-      '--mode=webrtc', '--enable-dual-mode=false', '--unix-socket=/local/private.sock', '--webrtc-udp-mux-port=17369',
-      '--webrtc-ice-lite=true', '--webrtc-public-ip=203.0.113.10', '--webrtc-pacer=true', '--turn-host=',
-      '--encoder=h264enc', '--framerate=30-30', '--video-bitrate=6000,500-6000', '--congestion-control=true',
-      '--use-paint-over-quality=true', '--video-paintover-crf=18',
+      '--mode=websockets', '--enable-dual-mode=false', '--unix-socket=/local/private.sock', '--enable-basic-auth=false',
+      '--encoder=h264enc', '--framerate=30-30', '--video-bitrate=4400,400-4400', '--rate-control-mode=cbr',
+      '--congestion-control=true', '--use-paint-over-quality=true', '--video-paintover-crf=18',
       '--wayland=true', '--wayland-socket-index=0', '--wm=false', '--desktop=false', '--session-switch=false',
       '--enable-resize=true', '--second-screen=false|locked',
       '--file-transfers=none', '--enable-clipboard=false', '--enable-binary-clipboard=false|locked', '--command-enabled=false|locked',
-      '--enable-collab=false|locked', '--audio-enabled=false|locked', '--webcam-enabled=false|locked', '--microphone-enabled=false|locked',
+      '--enable-sharing=true', '--enable-shared=true', '--enable-collab=false|locked',
+      '--audio-enabled=false|locked', '--webcam-enabled=false|locked', '--microphone-enabled=false|locked',
     ]))
     expect(args.some(arg =>
-      arg.startsWith('--port=') || arg.startsWith('--master-token=')
-      || arg.startsWith('--manual-width=') || arg.startsWith('--manual-height='),
+      arg.startsWith('--webrtc-') || arg.startsWith('--turn-') || arg.startsWith('--stun-')
+      || arg.startsWith('--port=') || arg.startsWith('--master-token='),
     )).toBe(false)
   })
 
-  it('SDP 和增量候选均只公开公网 UDP，保留媒体和 ICE 信息', () => {
-    const sdp = mapSelkiesOffer(offer, target)
-    expect(sdp).toContain('m=video 443 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 203.0.113.10')
-    expect(sdp).toContain('a=' + mapped + '\r\na=end-of-candidates\r\n')
-    expect(sdp).toContain('a=rtcp:443 IN IP4 203.0.113.10')
-    expect(sdp).toContain('a=ice-lite')
-    expect(sdp).not.toMatch(/192\.168|10\.0\.0|17369|TCP|srflx/)
-    expect(mapSelkiesCandidate(candidate, target)).toEqual(mapped)
-    expect(mapSelkiesCandidate(candidate.replace('UDP', 'tcp'), target)).toBeNull()
-    expect(mapSelkiesCandidate('', target)).toBe('')
-    expect(mapSelkiesCandidate(candidate, { publicIp: '2001:db8::1', publicPort: 7443 })).toContain('2001:db8::1 7443')
-  })
+  it('解析 Selkies 0x04 视频包并打包为携带 pageEpoch 的 Keiko 16 字节帧头', () => {
+    const payload = Buffer.from([0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f])
+    const raw = buildSelkiesVideoPacket({ frameKind: 1, frameId: 512, stripeY: 0, width: 1280, height: 800, payload })
+    const parsed = parseSelkiesVideoPacket(raw)
+    expect(parsed).not.toBeNull()
+    expect(parsed).toMatchObject({ keyFrame: true, frameId: 512, stripeY: 0, width: 1280, height: 800 })
+    expect(parsed!.payload.equals(payload)).toBe(true)
 
-  it('拒绝非应答、未授权的角色字段及任意上游命令', () => {
-    for (const message of ['SESSION server', '{"type":"offer","sdp":"v=0"}', '{"type":"answer","sdp":"x","role":"controller"}',
-      '{"type":"ice","ice":{"candidate":false}}', '{"type":"control","action":"click"}']) {
-      expect(() => parseBrowserSignal(message)).toThrow()
-    }
+    const encoded = encodeKeikoVideoFrame(parsed!, 9)
+    expect(encoded.length).toBe(16 + payload.length)
+    expect(encoded[0]).toBe(0x04)
+    expect(encoded[1]).toBe(0x11)
+    expect(encoded.readUInt16BE(2)).toBe(512)
+    expect(encoded.readUInt32BE(4)).toBe(9)
+    expect(encoded.readUInt16BE(8)).toBe(1280)
+    expect(encoded.readUInt16BE(10)).toBe(800)
+    expect(encoded.readUInt16BE(12)).toBe(0)
+    expect(encoded.subarray(16).equals(payload)).toBe(true)
+
+    // 非 H.264 编码或非法尺寸帧直接忽略。
+    expect(parseSelkiesVideoPacket(buildSelkiesVideoPacket({ codecId: 3, frameKind: 1, frameId: 1, width: 1280, height: 800, payload }))).toBeNull()
+    expect(parseSelkiesVideoPacket(buildSelkiesVideoPacket({ frameKind: 0, frameId: 1, width: 0, height: 800, payload }))).toBeNull()
   })
 })
 
-it.skipIf(process.platform === 'win32')('探测版本和显式路径，使用原生 Wayland 环境拉起测试子进程并等待 wayland-0 就绪，关闭后释放 UDP', async () => {
-  const directory = await mkdtemp('/tmp/keiko-rtc-fixture-')
+it.skipIf(process.platform === 'win32')('零配置探测版本与路径，拉起原生 Wayland WebSockets 进程并等待 /api/health 与 wayland-0 就绪', async () => {
+  const directory = await mkdtemp('/tmp/keiko-ws-fixture-')
   const executablePath = directory + '/media.cjs'
-  const settings = { publicIp: target.publicIp, executablePath }
-  const socket = createSocket('udp4')
-  socket.bind(0, '127.0.0.1')
-  await once(socket, 'listening')
-  const { port } = socket.address()
-  const gatewayPort = port - 1000
-  await new Promise<void>(resolve => socket.close(resolve))
+  const settings = { executablePath, maxBitrateKbps: 5000 }
   const failed = vi.fn()
   let media: SelkiesMedia | undefined
   try {
-    const missing = await detectSelkies({ gatewayPort, settings })
+    const missing = await detectSelkies({ settings })
     expect(missing.issues).toEqual(['selkies-not-found'])
     const header = '#!' + process.execPath + '\n'
     await writeFile(executablePath, header + "console.log('selkies 2.2.0 (test)')", { mode: 0o700 })
-    expect((await detectSelkies({ gatewayPort, settings })).issues).toEqual(['selkies-version-unsupported'])
+    expect((await detectSelkies({ settings })).issues).toEqual(['selkies-version-unsupported'])
     const wsModulePath = createRequire(createRequire(import.meta.url).resolve('@fastify/websocket')).resolve('ws')
     await writeFile(executablePath, header + `
       if (process.argv.includes('--version')) {
@@ -115,62 +114,45 @@ it.skipIf(process.platform === 'win32')('探测版本和显式路径，使用原
           process.argv.join(' ').includes(SELKIES_MASTER_TOKEN)) process.exit(1)
       require('node:net').createServer().listen(XDG_RUNTIME_DIR + '/wayland-0')
       const { WebSocketServer } = require(${JSON.stringify(wsModulePath)})
-      const udp = require('node:dgram').createSocket('udp4')
-      udp.bind(Number(arg('webrtc-udp-mux-port')), '127.0.0.1', () => {
-        const server = require('node:http').createServer((request, response) => {
-          if (request.headers.authorization !== 'Bearer ' + SELKIES_MASTER_TOKEN) response.writeHead(401).end()
-          else if (request.url === '/api/tokens') response.writeHead(200).end()
-          else if (request.url === '/api/webrtc/signaling') response.writeHead(204).end()
-          else response.writeHead(403).end()
-        })
-        const wss = new WebSocketServer({ noServer: true })
-        server.on('upgrade', (request, socket, head) => {
-          if (request.url === '/api/webrtc/signaling') {
-            wss.handleUpgrade(request, socket, head, ws => wss.emit('connection', ws))
-          } else socket.destroy()
-        })
-        wss.on('connection', ws => {
-          ws.on('message', bytes => {
-            const text = bytes.toString()
-            if (text.startsWith('HELLO client ')) ws.send('HELLO')
-            else if (text === 'SESSION server') {
-              ws.send('SESSION_OK prime-1')
-              ws.send('prime-1 ' + JSON.stringify({ sdp: { type: 'offer', sdp: 'v=0\\r\\n' } }))
-            }
-          })
-        })
-        server.listen(arg('unix-socket'))
+      const server = require('node:http').createServer((request, response) => {
+        if (request.url === '/api/health') response.writeHead(200).end('OK')
+        else if (request.headers.authorization !== 'Bearer ' + SELKIES_MASTER_TOKEN) response.writeHead(401).end()
+        else if (request.url === '/api/tokens') response.writeHead(200).end()
+        else response.writeHead(403).end()
       })
+      const wss = new WebSocketServer({ noServer: true })
+      server.on('upgrade', (request, socket, head) => {
+        if ((request.url || '').startsWith('/api/websockets')) {
+          wss.handleUpgrade(request, socket, head, ws => wss.emit('connection', ws))
+        } else socket.destroy()
+      })
+      server.listen(arg('unix-socket'))
     `)
-    const found = await detectSelkies({ gatewayPort, settings })
-    expect(found.diagnostics).toEqual({ version: '2.3.0', publicPort: 443, udpPort: port })
+    const found = await detectSelkies({ settings })
+    expect(found.diagnostics).toEqual({ version: '2.3.0', maxBitrateKbps: 5000 })
     expect(found.issues).toEqual([])
-    expect((await detectSelkies({ gatewayPort: 64536, settings })).issues).toEqual(['selkies-udp-port-invalid'])
     media = new SelkiesMedia(found.target!, { width: 1024, height: 768 }, failed)
     const display = await media.start()
     expect(display).toMatchObject({ waylandDisplay: 'wayland-0', width: 1024, height: 768 })
-    expect(display.runtimeDir).toMatch(/^\/tmp\/keiko-rtc-/)
-    expect((await detectSelkies({ gatewayPort, settings })).issues).toEqual(['selkies-udp-port-in-use'])
+    expect(display.runtimeDir).toMatch(/^\/tmp\/keiko-ws-/)
     await media.close()
     expect(failed).not.toHaveBeenCalled()
-    expect(await checkSelkiesPort(port)).toBeUndefined()
   } finally {
     await media?.close()
     await rm(directory, { force: true, recursive: true })
   }
 }, 20_000)
 
-it.skipIf(process.platform === 'win32')('经真实 Unix Socket 保持键鼠哨兵、预热初始视口并按角色区分 viewer 与 controller 信令', async () => {
-  const directory = await mkdtemp('/tmp/keiko-rtc-test-')
+it.skipIf(process.platform === 'win32')('经真实 Unix Socket 转发视频帧与 CLIENT_FRAME_ACK、按人数均分 5 Mbps 上限并支持动态 resize', async () => {
+  const directory = await mkdtemp('/tmp/keiko-ws-test-')
   const socketPath = directory + '/media.sock'
   const master = 'mock-master'
   const tokens: Record<string, { role: string; slot: null; mk_control?: boolean }>[] = []
-  const hellos: Record<string, unknown>[] = []
-  const answers: string[] = []
+  const receivedCommands: string[] = []
   let reject = false
   const server = createServer((request, response) => {
+    if (request.method === 'GET' && request.url === '/api/health') return response.writeHead(200).end('OK')
     if (request.headers.authorization !== 'Bearer ' + master) return response.writeHead(401).end()
-    if (request.method === 'GET' && request.url === '/api/webrtc/signaling') return response.writeHead(204).end()
     if (request.method !== 'POST' || request.url !== '/api/tokens' || reject) {
       return response.writeHead(403).end()
     }
@@ -182,110 +164,84 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 保持键鼠哨�
     })
   })
   const { WebSocketServer } = createRequire(createRequire(import.meta.url).resolve('@fastify/websocket'))('ws') as typeof import('ws')
-  const signalingWs = new WebSocketServer({ noServer: true })
+  const wsServer = new WebSocketServer({ noServer: true })
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url ?? '/', 'http://localhost')
-    if (url.pathname === '/api/webrtc/signaling') {
-      signalingWs.handleUpgrade(request, socket, head, ws => signalingWs.emit('connection', ws, request))
+    if (url.pathname === '/api/websockets' && url.searchParams.get('token')) {
+      wsServer.handleUpgrade(request, socket, head, ws => wsServer.emit('connection', ws, request))
     } else {
       socket.destroy()
     }
   })
-  signalingWs.on('connection', socket => {
+  const samplePayload = Buffer.from([0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f])
+  const samplePacket = buildSelkiesVideoPacket({ frameKind: 1, frameId: 7, width: 1280, height: 800, payload: samplePayload })
+  wsServer.on('connection', socket => {
     socket.on('message', bytes => {
       const text = bytes.toString()
-      if (text.startsWith('HELLO client ')) {
-        hellos.push(JSON.parse(text.slice('HELLO client '.length)))
-        socket.send('HELLO')
-      } else if (text === 'SESSION server') {
-        socket.send('SESSION_OK server-11')
-        socket.send('server-11 ' + JSON.stringify({ sdp: { type: 'offer', sdp: offer } }))
-        socket.send('server-11 ' + JSON.stringify({ ice: { candidate, sdpMLineIndex: 0 } }))
-      } else answers.push(text)
+      receivedCommands.push(text)
+      if (text === 'START_VIDEO') {
+        socket.send(samplePacket, { binary: true })
+        socket.send(Buffer.from([0x07, 1, 2, 3]), { binary: true })
+      }
     })
   })
   const failed = vi.fn()
-  const signaling = new SelkiesSignaling(socketPath, master, target, failed)
+  const bridge = new SelkiesStreamBridge(socketPath, master, 5000, { width: 1280, height: 800 }, failed)
   try {
     server.listen(socketPath)
     await once(server, 'listening')
-    await signaling.initialize()
-    // 初始授权表始终包含未下发的 mk_control 哨兵，锁死所有真实对端的键鼠权限。
-    expect(tokens).toHaveLength(1)
-    const [sentinelToken, sentinelEntry] = Object.entries(tokens[0]!)[0]!
-    expect(Object.keys(tokens[0]!)).toHaveLength(1)
-    expect(sentinelEntry).toEqual({ role: 'controller', slot: null, mk_control: true })
-    expect(await signaling.ready()).toBe(true)
+    await bridge.initialize()
+    expect(await bridge.healthStatus()).toBe(200)
+    expect(Object.values(tokens[0]!)).toEqual([{ role: 'controller', slot: null, mk_control: true }])
 
-    // 首次推流前经 WebRTC 信令握手预热初始视口，完成后立即撤销临时令牌并保留哨兵。
-    const primed = await signaling.primeInitialViewport({ width: 960, height: 720 })
-    expect(primed).toEqual({ width: 960, height: 720 })
-    expect(hellos).toHaveLength(1)
-    const primeHello = hellos[0]!
-    expect(primeHello).toMatchObject({
-      client_type: 'controller',
-      client_slot: -1,
-      display_id: 'primary',
-      page_size: [960, 720],
+    const frames1: SelkiesVideoFrame[] = []
+    const paddings1: number[] = []
+    const stats1: Array<{ targetBitrateKbps: number; viewerCount: number }> = []
+    const viewer1 = bridge.attachViewer({
+      onFrame: frame => frames1.push(frame),
+      onPadding: packet => paddings1.push(packet.length),
+      onStats: stats => stats1.push({ targetBitrateKbps: stats.targetBitrateKbps, viewerCount: stats.viewerCount }),
+      onClose: vi.fn(),
     })
-    const primeToken = String(primeHello.client_token)
-    expect(primeToken).not.toBe(sentinelToken)
-    expect(tokens.at(-2)![primeToken]).toEqual({ role: 'controller', slot: null })
-    expect(tokens.at(-1)).toEqual({ [sentinelToken]: { role: 'controller', slot: null, mk_control: true } })
 
-    const signals: BrowserServerSignal[] = []
-    const viewer = signaling.connect(message => signals.push(message), vi.fn())
-    const controllerEnd = vi.fn()
-    const controller = signaling.connect(
-      message => signals.push(message),
-      controllerEnd,
-      { role: 'controller', initialViewport: { width: 960, height: 720 } },
-    )
-    expect(signaling.hasControllerPeer()).toBe(true)
-    await vi.waitFor(() => expect(signals).toHaveLength(4))
-    expect(hellos).toHaveLength(3)
-    const activeTokens = tokens.at(-1)!
-    expect(Object.keys(activeTokens)).toHaveLength(3)
-    expect(activeTokens[sentinelToken]).toEqual({ role: 'controller', slot: null, mk_control: true })
-    const viewerHello = hellos.find(item => item.client_type === 'viewer')
-    const controllerHello = hellos.slice(1).find(item => item.client_type === 'controller')
-    expect(viewerHello).toMatchObject({ client_type: 'viewer', client_strict_viewer: true, client_slot: -1, display_id: 'primary' })
-    expect(controllerHello).toMatchObject({ client_type: 'controller', client_slot: -1, display_id: 'primary', page_size: [960, 720] })
-    expect(controllerHello?.client_strict_viewer).toBeUndefined()
-    expect(activeTokens[String(viewerHello!.client_token)]).toEqual({ role: 'viewer', slot: null })
-    expect(activeTokens[String(controllerHello!.client_token)]).toEqual({ role: 'controller', slot: null })
-    expect(JSON.stringify(signals)).not.toMatch(/client_token|mock-master|192\.168|server-11/)
-    expect(signals).toContainEqual({ type: 'ice', ice: { candidate: mapped, sdpMLineIndex: 0 } })
+    await vi.waitFor(() => expect(frames1).toHaveLength(1))
+    expect(frames1[0]).toMatchObject({ keyFrame: true, frameId: 7, width: 1280, height: 800 })
+    expect(paddings1).toEqual([4])
+    expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 4400, viewerCount: 1 })
+    expect(receivedCommands).toEqual(expect.arrayContaining(['r,1280x800', 'vb,4400', 'START_VIDEO']))
 
-    const answer = { type: 'answer', sdp: 'v=0\r\n' }
-    controller.receive(JSON.stringify(answer))
-    controller.receive(JSON.stringify({ type: 'ice', ice: { candidate, sdpMid: '0' } }))
-    await vi.waitFor(() => expect(answers).toEqual([
-      'server-11 ' + JSON.stringify({ sdp: answer }),
-      'server-11 ' + JSON.stringify({ ice: { candidate, sdpMid: '0' } }),
-    ]))
-    expect(() => controller.receive(JSON.stringify(answer))).toThrow()
+    viewer1.ackFrame(7, 18.6)
+    await vi.waitFor(() => expect(receivedCommands).toContain('CLIENT_FRAME_ACK 7 19'))
 
-    viewer.close()
-    await vi.waitFor(() => expect(Object.keys(tokens.at(-1)!)).toHaveLength(2))
-    expect(signaling.hasControllerPeer()).toBe(true)
-    expect(controllerEnd).not.toHaveBeenCalled()
+    await bridge.resize({ width: 960, height: 720 })
+    await vi.waitFor(() => expect(receivedCommands).toContain('r,960x720'))
+
+    // 第二个观看端加入后，单路码率硬顶自动减半至 2200 kbps，保证双人总出口不超过 5 Mbps。
+    const viewer2 = bridge.attachViewer({
+      onFrame: vi.fn(),
+      onClose: vi.fn(),
+    })
+    await vi.waitFor(() => expect(receivedCommands).toContain('vb,2200'))
+    expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 2200, viewerCount: 2 })
+
+    // 第二个观看端退出后，自动恢复至 4400 kbps。
+    viewer2.close()
+    await vi.waitFor(() => expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 4400, viewerCount: 1 }))
+
     reject = true
-    controller.close()
-    expect(signaling.hasControllerPeer()).toBe(false)
+    viewer1.close()
     await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce())
-    expect(() => signaling.connect(vi.fn(), vi.fn())).toThrow()
   } finally {
-    signaling.close()
-    for (const client of signalingWs.clients) client.terminate()
-    signalingWs.close()
+    bridge.close()
+    for (const client of wsServer.clients) client.terminate()
+    wsServer.close()
     await new Promise<void>(resolve => server.close(() => resolve()))
     await rm(directory, { force: true, recursive: true })
   }
 })
 
 it.skipIf(process.platform === 'win32')('Selkies 启动提前退出时记录诊断日志并对主令牌脱敏', async () => {
-  const directory = await mkdtemp('/tmp/keiko-rtc-fail-')
+  const directory = await mkdtemp('/tmp/keiko-ws-fail-')
   const executablePath = directory + '/selkies-fail.cjs'
   const failed = vi.fn()
   const logs: Array<{ level: string; component: string; message: string; extra?: unknown }> = []
@@ -293,11 +249,11 @@ it.skipIf(process.platform === 'win32')('Selkies 启动提前退出时记录诊�
   try {
     await writeFile(
       executablePath,
-      `#!${process.execPath}\nconsole.error('ERROR:webrtc:boot failed with ' + process.env.SELKIES_MASTER_TOKEN)\nprocess.exit(2)\n`,
+      `#!${process.execPath}\nconsole.error('ERROR:websockets:boot failed with ' + process.env.SELKIES_MASTER_TOKEN)\nprocess.exit(2)\n`,
       { mode: 0o700 },
     )
     media = new SelkiesMedia(
-      { executable: executablePath, udpPort: 17498, publicIp: target.publicIp, publicPort: 443 },
+      { executable: executablePath, maxBitrateKbps: 5000 },
       { width: 1280, height: 800 },
       failed,
       { log: (level, component, message, extra) => logs.push({ level, component, message, extra }) },
@@ -313,7 +269,7 @@ it.skipIf(process.platform === 'win32')('Selkies 启动提前退出时记录诊�
         exitCode: 2,
         initialized: false,
         waylandSocketReady: false,
-        output: 'ERROR:webrtc:boot failed with [REDACTED]',
+        output: 'ERROR:websockets:boot failed with [REDACTED]',
       }),
     }))
   } finally {
