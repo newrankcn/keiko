@@ -25,11 +25,11 @@ export interface BrowserStreamHandle {
   readonly mode: BrowserStreamMode
 }
 
-/** 可合并高频输入描述符；用于队尾合并连续 wheel 累加或 pointer(move) 覆盖。 */
+/** 只合并队尾相邻的同类输入；拖动可保留一批有序的坐标。 */
 export interface BrowserInputCoalesce<P = unknown> {
   /** 同键且相邻的队尾待执行项才允许合并（应含 pageEpoch 与修饰键等边界）。 */
   readonly key: string
-  /** 队列满时允许被离散事件淘汰（仅用于 pointer move，防止阻塞 down/up/key）。 */
+  /** 队列满时可被离散事件淘汰，仅用于无按键的悬停。 */
   readonly droppable?: boolean
   readonly payload: P
   readonly merge: (previous: P, next: P) => P
@@ -259,10 +259,10 @@ export class BrowserAccess {
     }
   }
 
-  /** 输入有界、串行；真正分发前再次检查连接和权限。动作内须同步校验页面代际再发送命令。 */
-  async dispatch<T>(streamId: string, execute: () => Promise<T>): Promise<T> {
+  /** 输入有界、串行；松键可使用额外一个队尾位置，但仍需等待前序输入并在出队时复核权限。 */
+  async dispatch<T>(streamId: string, execute: () => Promise<T>, kind: 'normal' | 'pointer-up' = 'normal'): Promise<T> {
     this.requireWriter(streamId)
-    this.ensureInputCapacity(false)
+    this.ensureInputCapacity(kind)
     return this.enqueueInput(streamId, execute, false) as Promise<T>
   }
 
@@ -280,7 +280,7 @@ export class BrowserAccess {
       return
     }
     const droppable = Boolean(spec.droppable)
-    this.ensureInputCapacity(droppable)
+    this.ensureInputCapacity(droppable ? 'hover' : 'normal')
     const coalesce = {
       key: spec.key,
       payload: spec.payload as unknown,
@@ -303,9 +303,10 @@ export class BrowserAccess {
     return result
   }
 
-  private ensureInputCapacity(incomingDroppable: boolean): void {
-    if (this.activeInputCount + this.pendingInputs.length < MAX_QUEUED_INPUTS) return
-    if (!incomingDroppable) {
+  private ensureInputCapacity(kind: 'hover' | 'normal' | 'pointer-up'): void {
+    const size = this.activeInputCount + this.pendingInputs.length
+    if (size < MAX_QUEUED_INPUTS) return
+    if (kind !== 'hover') {
       const droppableIndex = this.pendingInputs.findIndex(item => item.droppable)
       if (droppableIndex >= 0) {
         const [evicted] = this.pendingInputs.splice(droppableIndex, 1)
@@ -313,6 +314,7 @@ export class BrowserAccess {
         evicted?.resolve(undefined)
         return
       }
+      if (kind === 'pointer-up' && size === MAX_QUEUED_INPUTS) return
     }
     throw new BrowserAccessError('BROWSER_BUSY')
   }

@@ -41,7 +41,8 @@ SSE 在连接后发出 `event: state`，`data` 为当前全量快照，空闲时
 ## 控制通道与人工输入
 
 - 接管连接可发送 UTF-8 JSON `{ pageEpoch, action }`，单条消息限 32 KiB。输入为枚举化的键鼠、滚轮、纯文本、主动复制（`copy`）、手动 HTTP(S) 导航、历史后退/前进、刷新/停止加载、标签新建/切换/关闭、动态视口调整（`{ kind: "resize", width, height }`，范围 `320×240`～`1920×1200`）和网页对话框动作，定义见 [Protocol](../../../packages/protocol/src/gateway/browser.ts)。
-- 高频 `wheel`、`pointer(move)` 与 `resize` 在队列尾执行合并；`resize` 由 Gateway 通过私有 Unix socket 向 Selkies 原生 Wayland 合成器下发 `r,<W>x<H>`，成功后更新 `page.viewport` 并推进 `page.epoch`（同时通过 SSE 广播），使旧坐标输入自然失效。
+- `pointer` 仍按单点发送。Gateway 只合并同一控制连接、页面代际、按键掩码与修饰键下相邻的待处理 `move`。悬停只留末点；拖动按序保留每批最多 8 个点，超限时优先精简直线中间点。整批通过页面校验后按序写入 CDP，等待该批全部命令结束再执行下一项。常规输入队列上限为 24 项（含执行中），满载时优先淘汰悬停，`up` 可额外使用一个队尾位置，不插队。
+- 连续 `wheel` 在队尾累加位移，`resize` 在队尾保留最新尺寸。`resize` 由 Gateway 通过私有 Unix socket 向 Selkies 原生 Wayland 合成器下发 `r,<W>x<H>`，成功后更新 `page.viewport` 并推进 `page.epoch`（同时通过 SSE 广播），使旧坐标输入自然失效。
 - 观看连接发送非 `ack` 业务消息、提交二进制或超限畸形输入时，服务端关闭连接。客户端可收到服务端下发的文本 JSON 事件：`{ type: "error", code }`、`{ type: "cursor", cursor }`（白名单 CSS 光标样式）、`{ type: "clipboard", text }`（仅响应主动 `copy` 动作，限 8 KiB）与 `{ type: "stats", ... }`。
 - 同一租约只允许一个写连接。控制连接断开后有 10 秒重连宽限，重连须重新取票据。抢占时收回旧连接并等待已分发的输入收口。权限变更后实时校验控制动作，连接也会定期复核；主动退出会清理该凭据的租约、流和未使用票据。
 

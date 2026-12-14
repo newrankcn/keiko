@@ -57,7 +57,9 @@ function browser(options?: {
     close: vi.fn(async () => undefined),
   }
   const onChange = vi.fn()
+  const log = vi.fn()
   const session = new BrowserPageSession(pipe, onChange, {
+    logger: { log },
     viewport: initialViewport,
     hostPlatform: options?.hostPlatform,
   })
@@ -71,7 +73,7 @@ function browser(options?: {
     return { streamId: stream.id, control, close }
   }
   return {
-    commands, emit, reply, connect, pipe, session, media, viewerCallbacks, resize, onChange,
+    commands, emit, reply, connect, pipe, session, media, viewerCallbacks, resize, onChange, log,
     intercept: (fn: typeof intercept) => { intercept = fn },
   }
 }
@@ -94,6 +96,90 @@ describe('BrowserPageSession', () => {
       await expect(control(click, oldPage.epoch)).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })
       await control(click)
       expect(commands.at(-1)).toMatchObject({ method: 'Input.dispatchMouseEvent', sessionId: 'session-second' })
+    } finally {
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it('拖动逐点按序写入，最后一点先响应时仍等待整批完成后才松键', async () => {
+    const { session, pipe, commands, connect, intercept, reply } = browser()
+    const waiting: Command[] = []
+    try {
+      await session.start()
+      const { control } = await connect('drag-client')
+      intercept(command => {
+        if (command.params?.type !== 'mouseMoved') return false
+        waiting.push(command)
+        return true
+      })
+      const pointer = { kind: 'pointer' as const, x: 10, y: 10, buttons: 1, modifiers: 0 }
+      const done = Promise.all([
+        control({ ...pointer, phase: 'down', button: 'left' }),
+        control({ ...pointer, phase: 'move', x: 20 }),
+        control({ ...pointer, phase: 'move', x: 25, y: 35 }),
+        control({ ...pointer, phase: 'move', x: 30 }),
+        control({ ...pointer, phase: 'up', x: 30, button: 'left', buttons: 0 }),
+      ])
+      await vi.waitFor(() => expect(waiting).toHaveLength(3))
+      expect(waiting.map(item => item.params)).toMatchObject([
+        { x: 20, y: 10, button: 'left', buttons: 1 },
+        { x: 25, y: 35, button: 'left', buttons: 1 },
+        { x: 30, y: 10, button: 'left', buttons: 1 },
+      ])
+      reply(waiting.pop()!)
+      reply(waiting.pop()!)
+      await new Promise(resolve => setImmediate(resolve))
+      expect(commands.at(-1)?.params?.type).toBe('mouseMoved')
+      reply(waiting.pop()!)
+      await done
+      expect(commands.at(-1)?.params).toMatchObject({ type: 'mouseReleased', x: 30, button: 'left', buttons: 0 })
+    } finally {
+      for (const command of waiting) reply(command)
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it('大量拖动点积压时保留首尾和急转弯，松开后悬停只取末点', async () => {
+    const { session, pipe, commands, connect, log } = browser()
+    try {
+      await session.start()
+      const { control } = await connect('drag-client')
+      const pointer = { kind: 'pointer' as const, x: 0, y: 10, buttons: 1, modifiers: 0 }
+      await control({ ...pointer, phase: 'down', button: 'left' })
+      await Promise.all([
+        ...Array.from({ length: 40 }, (_, i) => control({ ...pointer, phase: 'move', x: i + 1, y: i === 19 ? 90 : 10 })),
+        control({ ...pointer, phase: 'up', button: 'left', x: 40, buttons: 0 }),
+        control({ ...pointer, phase: 'move', x: 50, buttons: 0 }),
+        control({ ...pointer, phase: 'move', x: 60, buttons: 0 }),
+      ])
+      const moves = commands.filter(c => c.params?.type === 'mouseMoved').map(c => c.params!)
+      expect(moves.pop()).toMatchObject({ x: 60, buttons: 0 })
+      expect(moves[0]).toMatchObject({ x: 1, buttons: 1 })
+      expect(moves).toContainEqual(expect.objectContaining({ x: 20, y: 90, buttons: 1 }))
+      expect(moves.at(-1)).toMatchObject({ x: 40, buttons: 1 })
+      expect(moves.length).toBeLessThanOrEqual(8)
+      expect(log).toHaveBeenCalledWith('debug', 'ManagedBrowser', expect.any(String), {
+        received: 40, reduced: 40 - moves.length, maxQueueMs: expect.any(Number), maxDispatchMs: expect.any(Number),
+      })
+    } finally {
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it('切页后丢弃已排队的整批旧轨迹，不向新标签发送鼠标移动', async () => {
+    const { session, pipe, commands, connect } = browser()
+    try {
+      await session.start()
+      const { control } = await connect('drag-client')
+      const next = control({ kind: 'activate-tab', tabId: 'second' })
+      const moves = [10, 20, 30].map(x => control({ kind: 'pointer', phase: 'move', x, y: 10, buttons: 1, modifiers: 0 }))
+      const results = await Promise.allSettled(moves)
+      await next
+      for (const result of results) expect(result).toMatchObject({ status: 'rejected', reason: { code: 'BROWSER_PAGE_CHANGED' } })
+      expect(commands.some(c => c.method === 'Input.dispatchMouseEvent')).toBe(false)
     } finally {
       await session.close()
       pipe.close()

@@ -18,9 +18,10 @@ import { BrowserTabStrip } from './BrowserTabStrip.js'
 import { BROWSER_ZOOM_LEVELS, resolveBrowserShortcut, stepBrowserZoom } from './browser-address.js'
 import type { BrowserZoomMode } from './browser-address.js'
 import {
-  browserKeyModifiers, createPointerMoveThrottler, createWheelCoalescer,
+  browserKeyModifiers, createWheelCoalescer,
   isMacBrowserClient, resolveRemoteKeyboardAction, scaleWheelDelta,
 } from './browser-input.js'
+import { createBrowserPointerInput } from './browser-pointer.js'
 import {
   browserPagePoint, measureInitialBrowserViewport, resolveAdaptiveBrowserViewport,
 } from './useBrowserCanvas.js'
@@ -66,12 +67,11 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
       kind: 'wheel', x: item.x, y: item.y, deltaX: item.deltaX, deltaY: item.deltaY, modifiers: item.modifiers,
     }, item.pageEpoch)
   })
-  const pointerMoveThrottler = useRef<ReturnType<typeof createPointerMoveThrottler>>(undefined)
-  pointerMoveThrottler.current ??= createPointerMoveThrottler(item => {
-    sendRef.current(item.action, item.pageEpoch)
-  })
-  const primary = useRef<{ pointerId: number; button: 'left' | 'right' | 'middle'; clicks: number }>(undefined)
-  const lastClick = useRef<{ time: number; x: number; y: number; button: number; clicks: number }>(undefined)
+  const [pointerActive, setPointerActive] = useState(false)
+  const pointerRef = useRef<ReturnType<typeof createBrowserPointerInput>>(undefined)
+  const pointerInput = pointerRef.current ??= createBrowserPointerInput(
+    (action, epoch) => sendRef.current(action, epoch), setPointerActive, browser.setError,
+  )
   const canSend = writer && connected && Boolean(page?.epoch)
   const displaySize = browser.videoSize ?? painted ?? page?.viewport ?? undefined
   const canNavigate = canSend && !dialog
@@ -82,18 +82,17 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     if (!running) setMenuOpen(false)
     if (showPaste && (!running || !canPoint)) setShowPaste(false)
   }, [canPoint, running, showPaste])
-  useEffect(() => () => {
-    wheelCoalescer.current?.cancel()
-    pointerMoveThrottler.current?.cancel()
-  }, [])
-  useEffect(() => {
-    primary.current = undefined
-    wheelCoalescer.current?.cancel()
-    pointerMoveThrottler.current?.cancel()
-    lastClick.current = undefined
+  useLayoutEffect(() => {
     composing.current = false
     if (!canPoint) keyboard.current?.blur()
-  }, [canPoint, page?.epoch])
+    const release = () => pointerInput.finish()
+    window.addEventListener('blur', release)
+    return () => {
+      window.removeEventListener('blur', release)
+      pointerInput.reset()
+      wheelCoalescer.current?.cancel()
+    }
+  }, [canPoint, page?.epoch, pointerInput])
 
   // 监测舞台尺寸用于前端缩放步进与操作者自适应远端分辨率，同时作废画布坐标缓存。
   useEffect(() => {
@@ -129,6 +128,8 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
       lastResizeRef.current = undefined
       return
     }
+    // resize 会推进页面代际，按住期间应沿用落笔时的视口，直到松键已进入发送缓冲。
+    if (pointerActive) return
     const currentViewport = page?.viewport
     const currentEpoch = page?.epoch
     if (!currentViewport || !currentEpoch) return
@@ -147,7 +148,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
       }
     }, 250)
     return () => clearTimeout(timer)
-  }, [canNavigate, page?.epoch, page?.viewport, running, stageSize, zoom])
+  }, [canNavigate, page?.epoch, page?.viewport, pointerActive, running, stageSize, zoom])
 
   const getCanvasRect = useCallback((node: HTMLCanvasElement): DOMRect => {
     const cached = canvasRectRef.current
@@ -206,39 +207,30 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
 
   const pointer = (event: PointerEvent<HTMLCanvasElement>, phase: 'down' | 'up' | 'move') => {
     if (!canPoint || !painted || !event.isPrimary) return
-    const point = browserPagePoint(getCanvasRect(event.currentTarget), painted, event.clientX, event.clientY)
-    if (!point) return
     event.preventDefault()
-    const base = { kind: 'pointer' as const, ...point, modifiers: browserKeyModifiers(event), buttons: event.buttons & 7 }
+    const rect = getCanvasRect(event.currentTarget)
     if (phase === 'move') {
-      pointerMoveThrottler.current?.push({ action: { ...base, phase }, pageEpoch: painted.pageEpoch })
+      pointerInput.move(event.nativeEvent, rect, painted)
       return
     }
-    if (phase === 'down') {
-      pointerMoveThrottler.current?.cancel()
-      if (primary.current) return
-      const button = event.button === 0 ? 'left' : event.button === 1 ? 'middle' : event.button === 2 ? 'right' : undefined
-      if (!button) return
-      const last = lastClick.current
-      const clicks = last && event.timeStamp - last.time < 420 && last.button === event.button &&
-        Math.hypot(last.x - event.clientX, last.y - event.clientY) < 5 ? last.clicks % 3 + 1 : 1
-      if (!send({ ...base, phase, button, clickCount: clicks }, painted.pageEpoch)) return
-      primary.current = { pointerId: event.pointerId, button, clicks }
-      lastClick.current = { time: event.timeStamp, x: event.clientX, y: event.clientY, button: event.button, clicks }
+    const point = browserPagePoint(rect, painted, event.clientX, event.clientY)
+    const sample = point && { ...point, modifiers: browserKeyModifiers(event) }
+    if (phase === 'up') {
+      pointerInput.finish(event.pointerId, sample, event.buttons)
+      return
+    }
+    if (!sample || !pointerInput.down(event.nativeEvent, sample, painted.pageEpoch)) return
+    try {
       event.currentTarget.setPointerCapture(event.pointerId)
-      if (keyboard.current) {
-        keyboard.current.style.left = `${point.x / painted.width * 100}%`
-        keyboard.current.style.top = `${point.y / painted.height * 100}%`
-        keyboard.current.focus({ preventScroll: true })
-      }
+    } catch {
+      pointerInput.finish(event.pointerId)
       return
     }
-    const pressed = primary.current
-    if (pressed?.pointerId !== event.pointerId) return
-    primary.current = undefined
-    pointerMoveThrottler.current?.flush()
-    const mask = pressed.button === 'left' ? 1 : pressed.button === 'right' ? 2 : 4
-    send({ ...base, phase, button: pressed.button, clickCount: pressed.clicks, buttons: base.buttons & ~mask }, painted.pageEpoch)
+    if (keyboard.current) {
+      keyboard.current.style.left = `${sample.x / painted.width * 100}%`
+      keyboard.current.style.top = `${sample.y / painted.height * 100}%`
+      keyboard.current.focus({ preventScroll: true })
+    }
   }
 
   const key = (event: KeyboardEvent<HTMLTextAreaElement>, phase: 'down' | 'up') => {
@@ -611,8 +603,8 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
             }}
             onPointerDown={event => pointer(event, 'down')}
             onPointerUp={event => pointer(event, 'up')}
-            onPointerCancel={event => pointer(event, 'up')}
-            onLostPointerCapture={event => pointer(event, 'up')}
+            onPointerCancel={event => pointerInput.finish(event.pointerId)}
+            onLostPointerCapture={event => pointerInput.finish(event.pointerId)}
             onPointerMove={event => pointer(event, 'move')}
             onContextMenu={event => { if (canPoint) event.preventDefault() }}
           />

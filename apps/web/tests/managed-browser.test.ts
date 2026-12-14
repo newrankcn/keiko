@@ -10,8 +10,9 @@ import {
 import { createBrowserTabHover } from '../src/features/managed-browser/browser-tab-hover.js'
 import { startAndTakeOverBrowser } from '../src/features/managed-browser/browser-takeover.js'
 import {
-  createPointerMoveThrottler, createWheelCoalescer, resolveRemoteKeyboardAction, scaleWheelDelta,
+  createWheelCoalescer, resolveRemoteKeyboardAction, scaleWheelDelta,
 } from '../src/features/managed-browser/browser-input.js'
+import { createBrowserPointerInput } from '../src/features/managed-browser/browser-pointer.js'
 import {
   browserPagePoint, measureInitialBrowserViewport, resolveAdaptiveBrowserViewport,
 } from '../src/features/managed-browser/useBrowserCanvas.js'
@@ -204,6 +205,27 @@ describe('启动并接管', () => {
   })
 })
 
+function pointerEvent(clientX: number, overrides: Partial<PointerEvent> = {}) {
+  return { pointerId: 1, button: 0, buttons: 1, clientX, clientY: 10, timeStamp: performance.now(), ...overrides } as PointerEvent
+}
+
+function pointerFixture() {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+  const rect = { left: 0, top: 0, width: 100, height: 100 }
+  const viewport = { width: 100, height: 100, pageEpoch: 7 }
+  const sent: [string, number, number, number][] = []
+  const send = vi.fn<Parameters<typeof createBrowserPointerInput>[0]>(action => {
+    sent.push([action.phase, action.x, action.y, action.buttons])
+    return true
+  })
+  const active = vi.fn()
+  const error = vi.fn()
+  const input = createBrowserPointerInput(send, active, error)
+  const down = () => input.down(pointerEvent(5), { x: 5, y: 10, modifiers: 0 }, viewport.pageEpoch)
+  const move = (x: number, props?: Partial<PointerEvent>) => input.move(pointerEvent(x, props), rect, viewport)
+  return { input, sent, send, active, error, down, move }
+}
+
 describe('托管浏览器输入合并与编解码协商', () => {
   afterEach(() => vi.useRealTimers())
 
@@ -240,47 +262,82 @@ describe('托管浏览器输入合并与编解码协商', () => {
     expect(sent[3]).toMatchObject({ deltaY: -8, modifiers: 2 })
   })
 
-  it('按拖拽 16ms / 悬停 33ms 限频指针移动，并在松开前立即发送最后的拖拽位置', () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
-    const sent: number[] = []
-    const throttler = createPointerMoveThrottler(item => sent.push(item.action.x))
-    const drag = (x: number) => ({
-      action: { kind: 'pointer' as const, phase: 'move' as const, x, y: 10, buttons: 1, modifiers: 0 },
-      pageEpoch: 1,
-    })
-    const hover = (x: number) => ({
-      action: { kind: 'pointer' as const, phase: 'move' as const, x, y: 10, buttons: 0, modifiers: 0 },
-      pageEpoch: 1,
-    })
-
-    throttler.push(drag(10))
-    vi.advanceTimersByTime(5)
-    throttler.push(drag(20))
-    vi.advanceTimersByTime(5)
-    throttler.push(drag(30))
-    expect(sent).toEqual([10])
-    vi.advanceTimersByTime(6)
-    expect(sent).toEqual([10, 30])
-
-    vi.advanceTimersByTime(4)
-    throttler.push(drag(40))
-    throttler.flush()
-    expect(sent).toEqual([10, 30, 40])
-    throttler.push(hover(45))
-    throttler.cancel()
-    vi.advanceTimersByTime(20)
-    expect(sent).toEqual([10, 30, 40])
-
-    // 悬停移动按 33ms 节流以减半公网悬停 IPC。
-    vi.advanceTimersByTime(40)
-    throttler.push(hover(50))
-    vi.advanceTimersByTime(16)
-    throttler.push(hover(60))
-    expect(sent).toEqual([10, 30, 40, 50])
-    vi.advanceTimersByTime(16)
-    expect(sent).toEqual([10, 30, 40, 50])
+  it('悬停按 33ms 发送最新位置，按下后取消尚未发送的悬停', () => {
+    const { down, move, sent } = pointerFixture()
+    move(10, { buttons: 0 })
+    move(20, { buttons: 0 })
+    move(30, { buttons: 0 })
+    vi.advanceTimersByTime(32)
+    expect(sent).toEqual([['move', 10, 10, 0]])
     vi.advanceTimersByTime(1)
-    expect(sent).toEqual([10, 30, 40, 50, 60])
+    move(40, { buttons: 0 })
+    down()
+    vi.advanceTimersByTime(40)
+    expect(sent.slice(1)).toEqual([['move', 30, 10, 0], ['down', 5, 10, 1]])
+  })
+
+  it('快速转弯保留合并采样和松开前末点，其他指针及重复收笔不会打断当前拖动', () => {
+    const { input, down, move, sent, active } = pointerFixture()
+    down()
+    move(10)
+    move(30, { getCoalescedEvents: () => [pointerEvent(20, { clientY: 30 }), pointerEvent(30)] })
+    move(45, { pointerId: 2 })
+    input.finish(2)
+    expect(sent).toHaveLength(2)
+    input.finish(1, { x: 40, y: 15, modifiers: 0 })
+    input.finish(1)
+    vi.advanceTimersByTime(40)
+    expect(sent).toEqual([
+      ['down', 5, 10, 1], ['move', 10, 10, 1], ['move', 20, 30, 1],
+      ['move', 30, 10, 1], ['move', 40, 15, 1], ['up', 40, 15, 0],
+    ])
+    expect(active.mock.calls).toEqual([[true], [false]])
+  })
+
+  it('高频采样保留拐角，失焦只在最后有效坐标松开', () => {
+    const { input, down, move, sent } = pointerFixture()
+    down()
+    move(10)
+    for (let x = 11; x <= 30; x++) move(x, { clientY: x === 20 ? 50 : 10 })
+    vi.advanceTimersByTime(8)
+    expect(sent).toContainEqual(['move', 20, 50, 1])
+    expect(sent.at(-1)).toEqual(['move', 30, 10, 1])
+    input.finish()
+    move(40)
+    expect(sent.at(-1)).toEqual(['up', 30, 10, 0])
+  })
+
+  it('短暂背压时仅补发未成功的点和松键，期间不允许下一笔抢先按下', () => {
+    const { input, down, move, sent, send, error } = pointerFixture()
+    down()
+    move(10)
+    move(20)
+    send.mockReturnValueOnce(false)
+    input.finish(1)
+    expect(down()).toBe(false)
+    expect(sent).toHaveLength(2)
+    send.mockImplementationOnce(send.getMockImplementation()!).mockReturnValueOnce(false)
+    vi.advanceTimersByTime(16)
+    expect(sent.at(-1)).toEqual(['move', 20, 10, 1])
+    vi.advanceTimersByTime(16)
+    expect(sent.slice(2)).toEqual([['move', 20, 10, 1], ['up', 20, 10, 0]])
+    expect(error).not.toHaveBeenCalled()
+  })
+
+  it('按下失败不凭移动重建拖动，切页后取消旧页面重试', () => {
+    const { input, down, move, sent, send, error } = pointerFixture()
+    send.mockReturnValueOnce(false)
+    expect(down()).toBe(false)
+    move(10)
+    expect(sent).toEqual([])
+    expect(error).toHaveBeenCalledOnce()
+    down()
+    send.mockReturnValueOnce(false)
+    input.finish(1)
+    input.reset()
+    vi.advanceTimersByTime(600)
+    expect(sent).toEqual([['down', 5, 10, 1]])
+    expect(error).toHaveBeenCalledOnce()
   })
 
   it('为纯 Enter 补齐回车字符、自动映射 Mac 到 Linux 快捷键、识别复制并屏蔽 IME 尾随回车', () => {

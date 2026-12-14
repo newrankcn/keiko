@@ -17,6 +17,42 @@ const CURSOR_PROBE_DEBOUNCE_MS = 150
 const CURSOR_PROBE_WHEEL_SUPPRESS_MS = 300
 const WHEEL_DELTA_LIMIT = 10_000
 const PAGE_ENABLE_TIMEOUT_MS = 15_000
+// 每次只允许一个批次在途，给 CDP 的对话框应答和其他页面命令留出余量。
+const MAX_DRAG_POINTS = 8
+
+type PointerMove = Extract<BrowserControlAction, { kind: 'pointer' }> & { readonly phase: 'move' }
+
+/** 同一控制连接、页面代际、按键和修饰键下连续排队的拖动，不跨越其他输入。 */
+interface DragBatch {
+  readonly points: PointerMove[]
+  readonly queuedAt: number
+  received: number
+}
+
+/** 仅在积压时精简路径：首尾必留，优先删去绕行距离最短的中间点，平局时保留较长线段的采样。 */
+function mergeDrag(batch: DragBatch, next: DragBatch): DragBatch {
+  const points = batch.points
+  points.push(...next.points)
+  batch.received += next.received
+  if (points.length <= MAX_DRAG_POINTS) return batch
+  let remove = 1
+  let leastDetour = Infinity
+  let shortest = Infinity
+  for (let i = 1; i < points.length - 1; i++) {
+    const a = points[i - 1]!
+    const b = points[i]!
+    const c = points[i + 1]!
+    const span = Math.hypot(c.x - a.x, c.y - a.y)
+    const detour = Math.hypot(b.x - a.x, b.y - a.y) + Math.hypot(c.x - b.x, c.y - b.y) - span
+    if (detour < leastDetour || (detour === leastDetour && span < shortest)) {
+      leastDetour = detour
+      shortest = span
+      remove = i
+    }
+  }
+  points.splice(remove, 1)
+  return batch
+}
 
 /** 页面会话的运行时选项（初始 Wayland 视口尺寸、宿主平台与可选日志器）。 */
 export interface BrowserPageSessionOptions {
@@ -90,6 +126,7 @@ export class BrowserPageSession {
   private pendingCursor?: CursorProbeTarget
   private cursorTimer?: ReturnType<typeof setTimeout>
   private cursorProbing = false
+  private dragStats?: { streamId: string; received: number; reduced: number; maxQueueMs: number; maxDispatchMs: number }
   private unsubscribe?: () => void
   private closed = false
   private closeWork?: Promise<void>
@@ -173,6 +210,7 @@ export class BrowserPageSession {
     return () => {
       if (this.controlEventSinks.get(streamId) === send) this.controlEventSinks.delete(streamId)
       if (this.pendingCursor?.streamId === streamId) this.pendingCursor = undefined
+      if (this.dragStats?.streamId === streamId) this.dragStats = undefined
     }
   }
 
@@ -210,31 +248,34 @@ export class BrowserPageSession {
 
   /**
    * 只向当前页面发送已通过解析的动作。
-   * - 连续 pointer(move) 在队尾覆盖合并并允许满载淘汰；
+   * - 悬停只保留最新坐标，按住移动按相邻小批次保序投递；
    * - 连续 wheel 在队尾累加 deltaX/deltaY 合并；
    * - 页面代际与租约在出队时校验，对话框拥有独立的回复位置。
    */
   async control(streamId: string, input: BrowserControlInput): Promise<void> {
     const action = input.action
     if (action.kind === 'pointer' && action.phase === 'move') {
-      type MoveInput = {
-        readonly pageEpoch: number
-        readonly action: Extract<BrowserControlAction, { kind: 'pointer' }> & { readonly phase: 'move' }
+      const move: PointerMove = { ...action, phase: 'move' }
+      const key = `move:${input.pageEpoch}:${action.buttons}:${action.modifiers}`
+      if (move.buttons !== 0) {
+        return this.access.dispatchCoalesced<DragBatch>(streamId, {
+          key,
+          payload: { points: [move], queuedAt: performance.now(), received: 1 },
+          merge: mergeDrag,
+          run: batch => this.dispatchDrag(streamId, input.pageEpoch, batch),
+        })
       }
-      const moveInput: MoveInput = { pageEpoch: input.pageEpoch, action: { ...action, phase: 'move' } }
-      await this.access.dispatchCoalesced<MoveInput>(streamId, {
-        key: `move:${input.pageEpoch}:${action.buttons}:${action.modifiers}`,
+      await this.access.dispatchCoalesced<PointerMove>(streamId, {
+        key,
         droppable: true,
-        payload: moveInput,
+        payload: move,
         merge: (_previous, next) => next,
         run: async latest => {
-          assertBrowserControlPage(latest, this.page)
+          assertBrowserControlPage({ pageEpoch: input.pageEpoch, action: latest }, this.page)
           const page = this.attached
           if (!page) throw new BrowserAccessError('BROWSER_PAGE_CHANGED')
-          await sendBrowserPageInput(this.cdp, page.sessionId, latest.action)
-          if (latest.action.buttons === 0 && !this.dialog) {
-            this.scheduleCursorProbe(streamId, page, latest.action.x, latest.action.y)
-          }
+          await sendBrowserPageInput(this.cdp, page.sessionId, latest)
+          if (!this.dialog) this.scheduleCursorProbe(streamId, page, latest.x, latest.y)
         },
       })
       return
@@ -350,13 +391,44 @@ export class BrowserPageSession {
         }
         return
       }
+      if (action.kind === 'pointer' && action.phase === 'down') {
+        this.clearCursorProbe()
+        this.dragStats = undefined
+      }
       await sendBrowserPageInput(this.cdp, page.sessionId, action)
+      if (action.kind === 'pointer' && action.phase === 'up' && this.dragStats?.streamId === streamId) {
+        const { received, reduced, maxQueueMs, maxDispatchMs } = this.dragStats
+        this.dragStats = undefined
+        this.logger?.log('debug', 'ManagedBrowser', '托管浏览器拖动输入统计', { received, reduced, maxQueueMs, maxDispatchMs })
+      }
     }
     if (action.kind === 'dialog') {
       await this.access.respondToDialog(streamId, execute)
     } else {
-      await this.access.dispatch(streamId, execute)
+      const release = action.kind === 'pointer' && action.phase === 'up'
+      await this.access.dispatch(streamId, execute, release ? 'pointer-up' : 'normal')
     }
+  }
+
+  /** 整批复核后按序写入同一 CDP 管道；即使部分命令失败也等其余命令收口，防止松键或交接越过在途输入。 */
+  private async dispatchDrag(streamId: string, pageEpoch: number, batch: DragBatch): Promise<void> {
+    const page = this.attached
+    if (!page) throw new BrowserAccessError('BROWSER_PAGE_CHANGED')
+    const view = this.page
+    for (const action of batch.points) assertBrowserControlPage({ pageEpoch, action }, view)
+    const started = performance.now()
+    const results = await Promise.allSettled(batch.points.map(action => sendBrowserPageInput(this.cdp, page.sessionId, action)))
+    const failed = results.find(result => result.status === 'rejected')
+    if (failed) throw failed.reason
+    if (!this.logger || this.epoch !== pageEpoch) return
+    if (this.dragStats?.streamId !== streamId) {
+      this.dragStats = { streamId, received: 0, reduced: 0, maxQueueMs: 0, maxDispatchMs: 0 }
+    }
+    const stats = this.dragStats
+    stats.received += batch.received
+    stats.reduced += batch.received - batch.points.length
+    stats.maxQueueMs = Math.max(stats.maxQueueMs, Math.round(started - batch.queuedAt))
+    stats.maxDispatchMs = Math.max(stats.maxDispatchMs, Math.round(performance.now() - started))
   }
 
   /** 撤销授权并结算已有输入，解绑当前页面的 CDP 会话。 */
@@ -662,6 +734,7 @@ export class BrowserPageSession {
   }
 
   private advanceEpoch(): void {
+    this.dragStats = undefined
     this.epoch++
     this.syncMedia()
     this.onChange()

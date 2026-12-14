@@ -50,7 +50,7 @@ describe('Selkies 原生 Wayland 与 WebSockets 推流参数', () => {
     const args = selkiesArgs(target, '/local/private.sock')
     expect(args).toEqual(expect.arrayContaining([
       '--mode=websockets', '--enable-dual-mode=false', '--unix-socket=/local/private.sock', '--enable-basic-auth=false',
-      '--encoder=h264enc', '--framerate=30-30', '--video-bitrate=4400,400-4400', '--rate-control-mode=cbr',
+      '--encoder=h264enc', '--framerate=60-60', '--video-bitrate=4400,400-4400', '--rate-control-mode=cbr',
       '--congestion-control=true', '--use-paint-over-quality=true', '--video-paintover-crf=18',
       '--wayland=true', '--wayland-socket-index=0', '--wm=false', '--desktop=false', '--session-switch=false',
       '--enable-resize=true', '--second-screen=false|locked',

@@ -194,6 +194,23 @@ describe('BrowserAccess', () => {
     expect(access.owner.kind).toBe('idle')
   })
 
+  it('队列满时保留一个有序松键位置，仍拒绝额外输入', async () => {
+    const access = instance()
+    const { leaseEpoch } = await access.takeover(operator, { clientId: 'operator-window' })
+    const { id } = access.connect(controlTicket(access, leaseEpoch).ticket, origin, vi.fn())
+    const blocker = Promise.withResolvers<void>()
+    const first = access.dispatch(id, () => blocker.promise)
+    const trace: string[] = []
+    const moves = Array.from({ length: 23 }, () => access.dispatch(id, async () => { trace.push('move') }))
+    const release = access.dispatch(id, async () => { trace.push('up') }, 'pointer-up')
+    await expect(access.dispatch(id, async () => {}, 'pointer-up')).rejects.toMatchObject({ code: 'BROWSER_BUSY' })
+    expect(trace).toEqual([])
+    blocker.resolve()
+    await Promise.all([first, ...moves, release])
+    expect(trace).toEqual([...Array(23).fill('move'), 'up'])
+    await access.deactivate()
+  })
+
   it('coalesces consecutive queued inputs and evicts droppable moves to protect discrete events when full', async () => {
     const access = instance()
     const { leaseEpoch } = await access.takeover(operator, { clientId: 'operator-window' })
