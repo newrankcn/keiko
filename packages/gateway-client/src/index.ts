@@ -155,12 +155,12 @@ import type { SessionInputSnapshot, SubmitSessionInput } from '@keiko/protocol/d
 import type { EditSessionInputRequest, SessionInputResponse, SteerSessionInputRequest } from '@keiko/protocol/gateway'
 import type { ExtensionClientCallRequest, ExtensionClientCallResponse, ExtensionClientCatalog, ExtensionInstallPreview, ExtensionInstallRequest, ExtensionListResponse, ExtensionRemoveRequest, ExtensionSettingsPatch, ExtensionSettingsPatchResponse, ExtensionHostOperation, ExtensionHostRestartRequest, ExtensionHostOperationResponse, ExtensionHostStatus } from '@keiko/protocol/extension/host'
 import { GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, SKILL_UPLOAD_LIMITS, getGatewayHttpErrorName, isGatewayResponse } from '@keiko/protocol/gateway'
-import type { BrowserReleaseInput, BrowserStateView, BrowserStreamInput, BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult, InstallManagedBrowserInput, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
+import type { BrowserOpenInput, BrowserReleaseInput, BrowserStateView, BrowserStreamInput, BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult, InstallManagedBrowserInput, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
 import {
   connectBrowserFrames, connectBrowserSignaling, type BrowserFrameConnection, type BrowserFrameOptions,
   type BrowserSignalingConnection, type BrowserSignalingOptions,
 } from './browser-stream.js'
-export type { BrowserFrame, BrowserFrameConnection, BrowserFrameOptions, BrowserSignalingConnection, BrowserSignalingOptions } from './browser-stream.js'
+export type { BrowserFrameConnection, BrowserFrameOptions, BrowserSignalingConnection, BrowserSignalingOptions } from './browser-stream.js'
 
 /** Gateway HTTP 端点和客户端身份。 */
 export interface GatewayEndpoint {
@@ -185,11 +185,11 @@ export interface CredentialProvider {
   getGatewayToken(): string | undefined | Promise<string | undefined>
 }
 
-/** HTTP 和 SSE 共同校验浏览器快照。缺失后端时拒绝连接，防止错误启用 WebSocket 视频。 */
+/** HTTP 和 SSE 共同校验浏览器快照。缺失或非 Selkies 后端时拒绝连接，避免协议错配。 */
 function requireBrowserState(state: BrowserStateView): BrowserStateView {
-  if (!state || (state.videoBackend !== 'selkies' && state.videoBackend !== 'ffmpeg') ||
+  if (!state || state.videoBackend !== 'selkies' ||
       !state.install || (state.environment !== null && !Array.isArray(state.environment?.videoCodecs)) ||
-      (state.videoBackend === 'selkies' && state.status === 'running' && !state.environment?.selkies?.publicPort)) {
+      (state.status === 'running' && !state.environment?.selkies?.publicPort)) {
     throw new GatewayConnectionError('托管浏览器协议不匹配，请同步更新 Gateway 和工作台。', 'GATEWAY_PROTOCOL_MISMATCH')
   }
   return state
@@ -353,9 +353,10 @@ export class KeikoGatewayClient {
     return this.browserStateRequest('/v1/browser/install', { method: 'DELETE', signal })
   }
 
-  /** 启动本实例的共享浏览器，调用者须持有观看与操作权限。 */
-  openManagedBrowser(signal?: AbortSignal): Promise<BrowserStateView> {
-    return this.browserStateRequest('/v1/browser/open', { method: 'POST', signal })
+  /** 启动本实例的共享浏览器，调用者须持有观看与操作权限；可选传入初始视口尺寸。 */
+  openManagedBrowser(input: BrowserOpenInput = {}, signal?: AbortSignal): Promise<BrowserStateView> {
+    const body = input.viewport ? JSON.stringify({ viewport: input.viewport }) : undefined
+    return this.browserStateRequest('/v1/browser/open', { method: 'POST', ...(body ? { body } : {}), signal })
   }
 
   /** 关闭本实例的共享浏览器及画面连接。 */

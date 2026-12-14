@@ -2,12 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserDiscovery } from '../src/infrastructure/browser/environment.js'
 import { ManagedBrowser } from '../src/infrastructure/browser/managed-browser.js'
 import { resolveStoragePaths } from '../src/infrastructure/storage-path.js'
-import { createManagedBrowserFixture, fixtureExecutable } from './fixtures/managed-browser.js'
+import { createManagedBrowserFixture, createMockBrowserMedia, fixtureExecutable } from './fixtures/managed-browser.js'
 
 const actor = { userId: 'test', label: '测试用户', authenticationId: 'auth', permits: () => true }
 const origin = 'https://example.com'
-const ffmpeg = { videoBackend: 'ffmpeg' } as const
-const ffmpegLaunch = { ...ffmpeg, ffmpegExecutable: '/example/ffmpeg' }
+const defaultSelkies = { selkies: { publicIp: '203.0.113.10' } } as const
 
 const fixtures = new Set<{ browser: ManagedBrowser; dispose: () => void }>()
 function fixture(
@@ -33,9 +32,15 @@ afterEach(async () => {
 })
 
 describe('ManagedBrowser lifecycle', () => {
-  it('省略后端时使用 Selkies，在探测时读取实际监听端口，合并并发探测，沿用私有显示并先于浏览器回收', async () => {
+  it('使用 Selkies 原生 Wayland：探测读取实际监听端口，先启合成器再启浏览器，回收先关浏览器再停合成器', async () => {
     let port = 0
-    const media = { start: vi.fn(async () => undefined), close: vi.fn(async () => undefined), connect: vi.fn() }
+    const waylandDisplay = { runtimeDir: '/tmp/keiko-rtc-1', waylandDisplay: 'wayland-0', width: 960, height: 720 }
+    const media = {
+      start: vi.fn(async () => waylandDisplay),
+      close: vi.fn(async () => undefined),
+      connect: vi.fn(),
+      resize: vi.fn(async (viewport: { width: number; height: number }) => viewport),
+    }
     const createMedia = vi.fn(() => media)
     const settings = { publicIp: '203.0.113.10' }
     const { browser, discover, cleanup, launch } = fixture({ selkies: settings }, {
@@ -43,27 +48,49 @@ describe('ManagedBrowser lifecycle', () => {
     })
     port = 20000
     await Promise.all([browser.detect(), browser.detect()])
-    expect(discover).toHaveBeenCalledExactlyOnceWith(undefined, expect.any(String), { videoBackend: 'selkies', settings, gatewayPort: 20000 })
+    expect(discover).toHaveBeenCalledExactlyOnceWith(undefined, expect.any(String), { settings, gatewayPort: 20000 })
     expect(createMedia).not.toHaveBeenCalled()
-    const state = await browser.start()
+
+    const state = await browser.start({ viewport: { width: 961, height: 721 } })
     expect(state.videoBackend).toBe('selkies')
-    expect(state.page.viewport).toEqual({ width: 1280, height: 800 })
-    expect(launch).toHaveBeenCalledWith(expect.anything(), fixtureExecutable, 'chrome', { videoBackend: 'selkies' })
-    expect(createMedia).toHaveBeenCalledWith(expect.objectContaining({ udpPort: 21000 }),
-      { display: ':99', xauthPath: '/example/x.auth', width: 1280, height: 800 }, expect.any(Function))
+    expect(state.page.viewport).toEqual({ width: 960, height: 720 })
+    expect(createMedia).toHaveBeenCalledWith(
+      expect.objectContaining({ udpPort: 21000 }),
+      { width: 960, height: 720 },
+      expect.any(Function),
+    )
     expect(media.start).toHaveBeenCalledOnce()
+    expect(media.start).toHaveBeenCalledBefore(launch)
+    expect(launch).toHaveBeenCalledWith(expect.anything(), fixtureExecutable, 'chrome', {
+      waylandDisplay,
+      logger: undefined,
+    })
     expect(browser.requireSession().media).toBe(media)
+
     await browser.stop()
-    expect(media.close).toHaveBeenCalledBefore(cleanup)
+    expect(cleanup).toHaveBeenCalledBefore(media.close)
   })
 
-  it('媒体异常退出后立即封闭准入，并回收对应的浏览器代际', async () => {
+  it('启动时拒绝非法视口参数且不触发探测或进程拉起', async () => {
+    const { browser, discover, launch } = fixture(defaultSelkies)
+    await expect(browser.start({ viewport: { width: 0, height: 800 } })).rejects.toMatchObject({ code: 'INVALID_ARGUMENTS' })
+    await expect(browser.start({ viewport: { width: Number.NaN, height: 800 } })).rejects.toMatchObject({ code: 'INVALID_ARGUMENTS' })
+    expect(discover).not.toHaveBeenCalled()
+    expect(launch).not.toHaveBeenCalled()
+  })
+
+  it('媒体异常退出后立即封闭准入，并按先浏览器后合成器顺序回收对应代际', async () => {
     let fail: (() => void) | undefined
     const close = vi.fn(async () => undefined)
-    const { browser, cleanup } = fixture({ videoBackend: 'selkies', selkies: { publicIp: '203.0.113.10' } }, {
-      createMedia(_target, _display, failed) {
+    const { browser, cleanup } = fixture(defaultSelkies, {
+      createMedia(_target, initialViewport, failed) {
         fail = () => failed('video-capture-failed')
-        return { start: async () => undefined, close, connect: vi.fn() }
+        return {
+          start: async () => ({ runtimeDir: '/tmp/keiko-rtc-fail', waylandDisplay: 'wayland-0', ...initialViewport }),
+          close,
+          connect: vi.fn(),
+          resize: vi.fn(async v => v),
+        }
       },
     })
     await browser.start()
@@ -76,15 +103,21 @@ describe('ManagedBrowser lifecycle', () => {
     expect(() => browser.requireSession()).toThrow('BROWSER_NOT_RUNNING')
     await vi.waitFor(() => expect(browser.state.status).toBe('error'))
     expect(browser.state.environment?.issues).toContain('video-capture-failed')
-    expect(close).toHaveBeenCalledBefore(cleanup)
+    expect(cleanup).toHaveBeenCalledBefore(close)
   })
 
-  it('Selkies 启动出错时保留诊断并回收浏览器，不启用其他后端', async () => {
-    const media = { start: vi.fn(async () => { throw new Error('startup') }), close: vi.fn(async () => undefined), connect: vi.fn() }
-    const { browser, cleanup } = fixture({ videoBackend: 'selkies', selkies: { publicIp: '203.0.113.10' } }, { createMedia: () => media })
+  it('Selkies 启动出错时保留诊断并回收媒体，不拉起浏览器进程', async () => {
+    const media = {
+      start: vi.fn(async () => { throw new Error('startup') }),
+      close: vi.fn(async () => undefined),
+      connect: vi.fn(),
+      resize: vi.fn(async (v: { width: number; height: number }) => v),
+    }
+    const { browser, launch } = fixture(defaultSelkies, { createMedia: () => media })
     await expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_PROCESS_FAILED' })
     expect(browser.state).toMatchObject({ status: 'error', environment: { videoCodecs: [], issues: ['selkies-start-failed'] } })
-    expect(media.close).toHaveBeenCalledBefore(cleanup)
+    expect(media.close).toHaveBeenCalledOnce()
+    expect(launch).not.toHaveBeenCalled()
   })
 
   it('does not probe or start when explicitly disabled', async () => {
@@ -97,7 +130,7 @@ describe('ManagedBrowser lifecycle', () => {
   })
 
   it('keeps discovery independent of startup and passes the explicit override without fallback', async () => {
-    const { browser, discover, launch, environment } = fixture({ ...ffmpeg, executablePath: fixtureExecutable })
+    const { browser, discover, launch, environment } = fixture({ ...defaultSelkies, executablePath: fixtureExecutable })
     discover.mockResolvedValueOnce({
       environment: { ...environment, browser: null, browsers: [], issues: ['executable-invalid'] },
       candidates: [],
@@ -106,23 +139,19 @@ describe('ManagedBrowser lifecycle', () => {
     })
     expect(discover).not.toHaveBeenCalled()
     expect(await browser.detect()).toMatchObject({ status: 'unavailable', environment: { issues: ['executable-invalid'] } })
-    expect(discover).toHaveBeenCalledWith(fixtureExecutable, undefined, ffmpeg)
+    expect(discover).toHaveBeenCalledWith(fixtureExecutable, undefined, { settings: defaultSelkies.selkies, gatewayPort: 0 })
     expect(launch).not.toHaveBeenCalled()
     await expect(browser.detect()).resolves.toMatchObject({ status: 'stopped' })
     expect(launch).not.toHaveBeenCalled()
   })
 
-  it('只有显式回滚才探测 FFmpeg，缺少对应编码器时不启动其他后端', async () => {
-    const { browser, discover, launch } = fixture(ffmpeg)
-    expect((await browser.start()).videoBackend).toBe('ffmpeg')
-    expect(discover).toHaveBeenCalledWith(undefined, expect.any(String), ffmpeg)
-    expect(launch).toHaveBeenCalledWith(expect.anything(), fixtureExecutable, 'chrome', ffmpegLaunch)
-    await browser.stop()
-    const missing = fixture({ selkies: { publicIp: '203.0.113.10' } })
+  it('缺少 Selkies 时阻止启动，不回退其他后端', async () => {
+    const missing = fixture(defaultSelkies)
     missing.discover.mockResolvedValue({
       environment: { ...missing.environment, videoCodecs: [], issues: ['selkies-not-found'] },
       candidates: [{ view: missing.environment.browsers[0]!, executable: fixtureExecutable }],
-      ffmpegExecutable: '/example/ffmpeg', baseIssues: ['selkies-not-found'], interactive: true,
+      baseIssues: ['selkies-not-found'],
+      interactive: true,
     })
     await expect(missing.browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
     expect(missing.browser.state.videoBackend).toBe('selkies')
@@ -130,7 +159,7 @@ describe('ManagedBrowser lifecycle', () => {
   })
 
   it('shares a single startup, revokes tickets on stop and never reuses the previous lease epoch', async () => {
-    const { browser, launch } = fixture(ffmpeg)
+    const { browser, launch } = fixture(defaultSelkies)
     await Promise.all([browser.start(), browser.start()])
     expect(launch).toHaveBeenCalledTimes(1)
     const old = browser.requireSession()
@@ -148,7 +177,7 @@ describe('ManagedBrowser lifecycle', () => {
   })
 
   it('does not admit a browser when stop overtakes an in-progress probe', async () => {
-    const { browser, launch, discover, environment } = fixture(ffmpeg)
+    const { browser, launch, discover, environment } = fixture(defaultSelkies)
     const discovered = Promise.withResolvers<BrowserDiscovery>()
     discover.mockReturnValueOnce(discovered.promise)
     const rejected = expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
@@ -156,6 +185,7 @@ describe('ManagedBrowser lifecycle', () => {
     const stopped = browser.stop()
     discovered.resolve({
       environment,
+      selkies: { executable: '/example/selkies', udpPort: 21000, publicIp: '203.0.113.10', publicPort: 443 },
       candidates: [{ view: environment.browsers[0]!, executable: fixtureExecutable }],
       baseIssues: [],
       interactive: true,
@@ -166,7 +196,7 @@ describe('ManagedBrowser lifecycle', () => {
   })
 
   it('cleans up partial startup, retaining ownership and blocking restart if cleanup is not confirmed', async () => {
-    const { browser, launch, cleanup, verify } = fixture(ffmpeg)
+    const { browser, launch, cleanup, verify } = fixture(defaultSelkies)
     verify.mockRejectedValueOnce(new Error('内部路径不返回给客户端'))
     cleanup.mockRejectedValueOnce(new Error('仍然存活'))
     await expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_PROCESS_FAILED', message: 'BROWSER_PROCESS_FAILED' })
@@ -178,7 +208,7 @@ describe('ManagedBrowser lifecycle', () => {
   })
 
   it('withdraws streams immediately on transport loss, and closes status listeners on app drain', async () => {
-    const { browser, cleanup, launch } = fixture(ffmpeg)
+    const { browser, cleanup, launch } = fixture(defaultSelkies)
     const closeListener = vi.fn()
     browser.subscribe(() => undefined, closeListener)
     await browser.start()
@@ -198,7 +228,7 @@ describe('ManagedBrowser lifecycle', () => {
 
   it('counts only a stream or lease as activity, not status taps and unused tickets', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] })
-    const { browser } = fixture({ ...ffmpeg, idleShutdownMinutes: 1 })
+    const { browser } = fixture({ ...defaultSelkies, idleShutdownMinutes: 1 })
     await browser.start()
     const { access } = browser.requireSession()
     browser.subscribe(() => undefined, () => undefined)
@@ -219,7 +249,7 @@ describe('ManagedBrowser lifecycle', () => {
 
   it('honors zero as no idle timeout without affecting explicit stop', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] })
-    const { browser } = fixture({ ...ffmpeg, idleShutdownMinutes: 0 })
+    const { browser } = fixture({ ...defaultSelkies, idleShutdownMinutes: 0 })
     await browser.start()
     await vi.advanceTimersByTimeAsync(31 * 60_000)
     expect(browser.state.status).toBe('running')
@@ -236,9 +266,10 @@ describe('ManagedBrowser lifecycle', () => {
       isSystemDefault: false,
     }
     const multiDiscovery: BrowserDiscovery = {
-      ffmpegExecutable: '/example/ffmpeg',
+      selkies: { executable: '/example/selkies', udpPort: 21000, publicIp: '203.0.113.10', publicPort: 443 },
       environment: {
         platform: 'linux', arch: 'x64', osVersion: '6.8.0',
+        selkies: { version: '2.3.0', udpPort: 21000, publicPort: 443 },
         browser: { product: 'edge', version: edgeView.version },
         browsers: [edgeView, chromeView],
         videoCodecs: ['h264'],
@@ -252,14 +283,16 @@ describe('ManagedBrowser lifecycle', () => {
       interactive: true,
     }
 
-    const first = fixture(ffmpeg, { discovery: multiDiscovery })
+    const first = fixture(defaultSelkies, { discovery: multiDiscovery })
     const detected = await first.browser.detect()
     expect(detected.status).toBe('stopped')
     expect(detected.selection).toEqual({ browserId: 'edge' })
 
     // 默认按系统默认浏览器启动受管实例；运行中禁止在线切换默认浏览器。
     await first.browser.start()
-    expect(first.launch).toHaveBeenCalledWith(expect.anything(), '/example/Edge', 'edge', ffmpegLaunch)
+    expect(first.launch).toHaveBeenCalledWith(expect.anything(), '/example/Edge', 'edge', expect.objectContaining({
+      waylandDisplay: expect.objectContaining({ waylandDisplay: 'wayland-0', width: 1280, height: 800 }),
+    }))
     await expect(first.browser.select({ browserId: 'chrome' })).rejects.toMatchObject({ code: 'BROWSER_BUSY' })
     await first.browser.stop()
 
@@ -267,11 +300,13 @@ describe('ManagedBrowser lifecycle', () => {
     const chromeSelected = await first.browser.select({ browserId: 'chrome' })
     expect(chromeSelected.status).toBe('stopped')
     expect(chromeSelected.selection).toEqual({ browserId: 'chrome' })
-    const restarted = fixture(ffmpeg, { dataRoot: first.dataRoot, discovery: multiDiscovery })
+    const restarted = fixture(defaultSelkies, { dataRoot: first.dataRoot, discovery: multiDiscovery })
     const reloaded = await restarted.browser.detect()
     expect(reloaded.selection).toEqual({ browserId: 'chrome' })
     await restarted.browser.start()
-    expect(restarted.launch).toHaveBeenCalledWith(expect.anything(), '/example/Chrome', 'chrome', ffmpegLaunch)
+    expect(restarted.launch).toHaveBeenCalledWith(expect.anything(), '/example/Chrome', 'chrome', expect.objectContaining({
+      waylandDisplay: expect.objectContaining({ waylandDisplay: 'wayland-0', width: 1280, height: 800 }),
+    }))
   })
 
   it('launches managed persistent profile on Linux and cleans up async launch overtaken by stop', async () => {
@@ -280,10 +315,11 @@ describe('ManagedBrowser lifecycle', () => {
       isSystemDefault: false,
     }
     const linuxDiscovery: BrowserDiscovery = {
-      ffmpegExecutable: '/example/ffmpeg',
+      selkies: { executable: '/example/selkies', udpPort: 21000, publicIp: '203.0.113.10', publicPort: 443 },
       environment: {
         platform: 'linux', arch: 'x64', osVersion: '6.8.0',
         distribution: { id: 'ubuntu', versionId: '24.04' },
+        selkies: { version: '2.3.0', udpPort: 21000, publicPort: 443 },
         browser: { product: 'chrome', version: linuxChrome.version },
         browsers: [linuxChrome],
         videoCodecs: ['h264'],
@@ -294,12 +330,17 @@ describe('ManagedBrowser lifecycle', () => {
       interactive: true,
     }
 
-    const base = fixture(ffmpeg, { discovery: linuxDiscovery })
+    const base = fixture(defaultSelkies, { discovery: linuxDiscovery })
     const closeAsync = vi.fn(async () => undefined)
+    const closeMedia = vi.fn(async () => undefined)
     const launchEntered = Promise.withResolvers<void>()
     const pendingLaunch = Promise.withResolvers<Awaited<ReturnType<typeof base.launch>>>()
-    const linuxBrowser = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), ffmpeg, {
+    const linuxBrowser = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), defaultSelkies, {
       discover: async () => linuxDiscovery,
+      createMedia: (_target, initialViewport) => ({
+        ...createMockBrowserMedia(initialViewport),
+        close: closeMedia,
+      }),
       launch: () => {
         launchEntered.resolve()
         return pendingLaunch.promise
@@ -313,7 +354,7 @@ describe('ManagedBrowser lifecycle', () => {
     expect(detected.selection).toEqual({ browserId: 'chrome' })
     expect(detected.environment?.distribution).toEqual({ id: 'ubuntu', versionId: '24.04' })
 
-    // 异步 launch（如私有 Xvfb 启动阶段）被 stop 抢先中断时，必须确认回收已生成的进程句柄。
+    // 异步 launch 被 stop 抢先中断时，必须确认按先浏览器后合成器顺序回收已生成的句柄。
     const started = expect(linuxBrowser.start()).rejects.toMatchObject({ code: 'BROWSER_PROCESS_FAILED' })
     await launchEntered.promise
     const stopped = linuxBrowser.stop()
@@ -322,6 +363,8 @@ describe('ManagedBrowser lifecycle', () => {
     await started
     await expect(stopped).resolves.toMatchObject({ status: 'stopped' })
     expect(closeAsync).toHaveBeenCalledTimes(1)
+    expect(closeMedia).toHaveBeenCalledTimes(1)
+    expect(closeAsync).toHaveBeenCalledBefore(closeMedia)
   })
 
   it('supports managed Chrome installation with SSE progress, cancellation, mirror source selection and uninstall', async () => {
@@ -341,12 +384,14 @@ describe('ManagedBrowser lifecycle', () => {
     const requestedUrls: string[] = []
     let installGate = Promise.withResolvers<void>()
 
-    const base = fixture(ffmpeg)
-    const managed = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), ffmpeg, {
+    const base = fixture(defaultSelkies)
+    const managed = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), defaultSelkies, {
       discover: async () => ({
+        selkies: { executable: '/example/selkies', udpPort: 21000, publicIp: '203.0.113.10', publicPort: 443 },
         environment: {
           platform: 'linux', arch: 'x64', osVersion: '6.8.0',
           distribution: { id: 'ubuntu', versionId: '24.04' },
+          selkies: { version: '2.3.0', udpPort: 21000, publicPort: 443 },
           browser: installedOnDisk ? { product: 'chrome', version: artifact.version } : null,
           browsers: installedOnDisk ? [managedCandidate] : [],
           videoCodecs: ['h264'],
@@ -358,6 +403,7 @@ describe('ManagedBrowser lifecycle', () => {
         baseIssues: installedOnDisk ? [] : ['browser-not-found'],
         interactive: true,
       }),
+      createMedia: (_target, initialViewport) => createMockBrowserMedia(initialViewport),
       launch: base.launch,
       resolveCatalogTarget: () => artifact,
       readInstalled: () => installedOnDisk
@@ -437,7 +483,7 @@ describe('ManagedBrowser lifecycle', () => {
   })
 
   it('forwards diagnostic logger to launcher and logs startup failures without leaking details to callers', async () => {
-    const base = fixture(ffmpeg)
+    const base = fixture(defaultSelkies)
     const logEntries: Array<{ level: string; component: string; message: string; extra?: unknown }> = []
     const logger = {
       log: (level: 'debug' | 'info' | 'warn' | 'error', component: string, message: string, extra?: unknown) => {
@@ -453,8 +499,12 @@ describe('ManagedBrowser lifecycle', () => {
     })
     const loggedBrowser = new ManagedBrowser(
       resolveStoragePaths({ dataRoot: base.dataRoot }),
-      ffmpeg,
-      { discover: base.discover, launch },
+      defaultSelkies,
+      {
+        discover: base.discover,
+        createMedia: (_target, initialViewport) => createMockBrowserMedia(initialViewport),
+        launch,
+      },
       logger,
     )
     fixtures.add({ browser: loggedBrowser, dispose: () => undefined })
@@ -463,7 +513,10 @@ describe('ManagedBrowser lifecycle', () => {
       code: 'BROWSER_PROCESS_FAILED',
       message: 'BROWSER_PROCESS_FAILED',
     })
-    expect(launch).toHaveBeenCalledWith(expect.anything(), fixtureExecutable, 'chrome', { ...ffmpegLaunch, logger })
+    expect(launch).toHaveBeenCalledWith(expect.anything(), fixtureExecutable, 'chrome', expect.objectContaining({
+      waylandDisplay: expect.objectContaining({ waylandDisplay: 'wayland-0', width: 1280, height: 800 }),
+      logger,
+    }))
     expect(logEntries).toContainEqual(expect.objectContaining({
       level: 'error',
       component: 'ManagedBrowser',
@@ -472,7 +525,7 @@ describe('ManagedBrowser lifecycle', () => {
   })
 
   it('logs diagnostic context when the CDP transport aborts while running, but stays silent on explicit stop', async () => {
-    const base = fixture(ffmpeg)
+    const base = fixture(defaultSelkies)
     const logEntries: Array<{ level: string; component: string; message: string; extra?: unknown }> = []
     const logger = {
       log: (level: 'debug' | 'info' | 'warn' | 'error', component: string, message: string, extra?: unknown) => {
@@ -481,8 +534,12 @@ describe('ManagedBrowser lifecycle', () => {
     }
     const loggedBrowser = new ManagedBrowser(
       resolveStoragePaths({ dataRoot: base.dataRoot }),
-      ffmpeg,
-      { discover: base.discover, launch: base.launch },
+      defaultSelkies,
+      {
+        discover: base.discover,
+        createMedia: (_target, initialViewport) => createMockBrowserMedia(initialViewport),
+        launch: base.launch,
+      },
       logger,
     )
     fixtures.add({ browser: loggedBrowser, dispose: () => undefined })

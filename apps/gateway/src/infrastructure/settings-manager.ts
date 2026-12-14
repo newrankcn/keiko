@@ -249,8 +249,8 @@ function validateBrowserSettings(value: unknown): void {
     }
   }
   if (value.enabled !== undefined && typeof value.enabled !== 'boolean') return invalid('browser.enabled must be a boolean')
-  if (value.videoBackend !== undefined && value.videoBackend !== 'ffmpeg' && value.videoBackend !== 'selkies') {
-    return invalid('browser.videoBackend must be "ffmpeg" or "selkies"')
+  if (value.videoBackend !== undefined && value.videoBackend !== 'selkies') {
+    return invalid('browser.videoBackend must be "selkies"')
   }
   const media = value.selkies
   // 未配置公网入口时由浏览器环境探测报告，Gateway 的其他功能照常启动。

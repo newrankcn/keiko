@@ -1,30 +1,43 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import type { BrowserFrameHeader, BrowserPageView } from '@keiko/protocol/gateway'
+import type { BrowserPageView, BrowserViewport } from '@keiko/protocol/gateway'
 import { gatewayClient } from '../../models/gateway/api.js'
 import { playBrowserVideo } from './browser-webrtc.js'
 
 type Playback = ReturnType<typeof playBrowserVideo>
 
-/** 先建立 Keiko 页面连接再申请媒体票据。仅切页或断线时重建 peer，普通导航等待下一个实际显示帧。 */
+const RESIZE_SETTLE_TIMEOUT_MS = 800
+
+/** 已在客户端呈现并校验的页面代际与 CSS 视口，用于将指针与滚轮精确映射到对应代际。 */
+export interface PaintedBrowserViewport extends BrowserViewport {
+  readonly pageEpoch: number
+}
+
+/** 先建立 Keiko 页面连接再申请媒体票据。切页或断线才重建 peer，同页缩放与导航保持连接并等待新帧。 */
 export function useBrowserWebRtc(
-  clientId: string, connection: { leaseEpoch?: number; retry: number } | undefined, page: BrowserPageView | undefined, publicPort: number | undefined,
+  clientId: string,
+  connection: { leaseEpoch?: number; retry: number } | undefined,
+  page: BrowserPageView | undefined,
+  publicPort: number | undefined,
 ) {
   const video = useRef<HTMLVideoElement>(null)
   const [playback, setPlayback] = useState<Playback>()
-  const [painted, setPainted] = useState<BrowserFrameHeader>()
+  const [painted, setPainted] = useState<PaintedBrowserViewport>()
+  const [videoSize, setVideoSize] = useState<BrowserViewport>()
   const [error, setError] = useState('')
   const attempts = useRef(0)
   const tabId = page?.dialog ? null : page?.activeTabId
   const epoch = page?.epoch
   const width = page?.viewport?.width
   const height = page?.viewport?.height
+  const hasViewport = Boolean(width && height)
 
   useLayoutEffect(() => {
     const node = video.current
     setPainted(undefined)
+    setVideoSize(undefined)
     setPlayback(undefined)
     setError('')
-    if (!node || !connection || !tabId || !width || !height || !publicPort) return
+    if (!node || !connection || !tabId || !hasViewport || !publicPort) return
     let disposed = false
     let current: Playback | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -38,6 +51,7 @@ export function useBrowserWebRtc(
           failed(message) {
             if (disposed) return
             setPainted(undefined)
+            setVideoSize(undefined)
             setPlayback(undefined)
             const count = ++attempts.current
             if (count > 3) return setError(message)
@@ -56,7 +70,7 @@ export function useBrowserWebRtc(
       clearTimeout(timer)
       current?.close()
     }
-  }, [clientId, connection, tabId, width, height, publicPort])
+  }, [clientId, connection, tabId, hasViewport, publicPort])
 
   useLayoutEffect(() => {
     const node = video.current
@@ -64,36 +78,93 @@ export function useBrowserWebRtc(
     let cancelled = false
     let callback: number | undefined
     let refresh: ReturnType<typeof setTimeout> | undefined
-    const presented = () => {
+    let mismatchFallback: ReturnType<typeof setTimeout> | undefined
+
+    const matchesTarget = () =>
+      Math.abs(node.videoWidth - width) <= 2 && Math.abs(node.videoHeight - height) <= 2
+
+    const commit = () => {
       if (cancelled || !node.srcObject || !node.videoWidth || !node.videoHeight) return
       clearTimeout(refresh)
+      clearTimeout(mismatchFallback)
       playback.presented()
       attempts.current = 0
       setError('')
-      setPainted({ pageEpoch: epoch, width, height, sequence: 1 })
+      setVideoSize(current =>
+        current?.width === node.videoWidth && current.height === node.videoHeight
+          ? current
+          : { width: node.videoWidth, height: node.videoHeight },
+      )
+      setPainted({ pageEpoch: epoch, width, height })
     }
+
     const waitForFrame = () => {
       if (cancelled) return
-      callback = node.requestVideoFrameCallback(presented)
+      if (typeof node.requestVideoFrameCallback === 'function') {
+        callback = node.requestVideoFrameCallback(checkFrame)
+      }
     }
+
+    const checkFrame = () => {
+      if (cancelled) return
+      if (!node.srcObject || !node.videoWidth || !node.videoHeight) {
+        waitForFrame()
+        return
+      }
+      setVideoSize(current =>
+        current?.width === node.videoWidth && current.height === node.videoHeight
+          ? current
+          : { width: node.videoWidth, height: node.videoHeight },
+      )
+      if (matchesTarget()) {
+        commit()
+        return
+      }
+      // 分辨率切换瞬间仍可能解码到旧尺寸缓冲帧；先等待目标尺寸帧到达，超时后兜底提交防止交互卡死。
+      if (mismatchFallback === undefined) {
+        mismatchFallback = setTimeout(commit, RESIZE_SETTLE_TIMEOUT_MS)
+      }
+      waitForFrame()
+    }
+
+    const onResize = () => {
+      if (cancelled || !node.srcObject || !node.videoWidth || !node.videoHeight) return
+      setVideoSize(current =>
+        current?.width === node.videoWidth && current.height === node.videoHeight
+          ? current
+          : { width: node.videoWidth, height: node.videoHeight },
+      )
+      if (matchesTarget()) commit()
+    }
+
+    node.addEventListener('resize', onResize)
     if (typeof node.requestVideoFrameCallback === 'function') {
       if (node.srcObject) waitForFrame()
       else node.addEventListener('loadedmetadata', waitForFrame, { once: true })
     } else {
-      node.addEventListener('loadeddata', presented, { once: true })
-      node.addEventListener('timeupdate', presented, { once: true })
+      node.addEventListener('loadeddata', checkFrame, { once: true })
+      node.addEventListener('timeupdate', checkFrame)
     }
     // 静态页可能已在 SSE 前完成精修，必要时重连以索取新关键帧。
     if (node.readyState >= 2) refresh = setTimeout(playback.refresh, 1800)
     return () => {
       cancelled = true
       clearTimeout(refresh)
+      clearTimeout(mismatchFallback)
       if (callback !== undefined) node.cancelVideoFrameCallback(callback)
+      node.removeEventListener('resize', onResize)
       node.removeEventListener('loadedmetadata', waitForFrame)
-      node.removeEventListener('loadeddata', presented)
-      node.removeEventListener('timeupdate', presented)
+      node.removeEventListener('loadeddata', checkFrame)
+      node.removeEventListener('timeupdate', checkFrame)
     }
   }, [playback, epoch, tabId, width, height])
 
-  return { video, peer: playback?.peer, error, painted: painted?.pageEpoch === epoch ? painted : undefined }
+  return {
+    video,
+    peer: playback?.peer,
+    error,
+    videoSize,
+    hasVideo: videoSize !== undefined,
+    painted: painted?.pageEpoch === epoch ? painted : undefined,
+  }
 }

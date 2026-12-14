@@ -3,15 +3,19 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { vi } from 'vitest'
-import type { BrowserCandidateView, BrowserEnvironmentDiagnostics, BrowserProduct } from '@keiko/protocol/gateway'
+import type {
+  BrowserCandidateView, BrowserEnvironmentDiagnostics, BrowserEnvironmentIssue,
+  BrowserProduct, BrowserViewport,
+} from '@keiko/protocol/gateway'
 import { BrowserCdpPipe } from '../../src/infrastructure/browser/cdp-pipe.js'
 import type { BrowserDiscovery } from '../../src/infrastructure/browser/environment.js'
 import { ManagedBrowser, type ManagedBrowserHost } from '../../src/infrastructure/browser/managed-browser.js'
+import type { LaunchManagedBrowserOptions } from '../../src/infrastructure/browser/process.js'
+import type { BrowserMedia } from '../../src/infrastructure/browser/selkies-signaling.js'
 import { resolveStoragePaths } from '../../src/infrastructure/storage-path.js'
 
 export const fixtureExecutable = '/example/Chrome'
 export const fixtureEdgeExecutable = '/example/Edge'
-export const fixtureVideo = Uint8Array.of(0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28, 0, 0, 0, 1, 0x65, 0x88)
 
 const defaultCandidate: BrowserCandidateView = {
   id: 'chrome',
@@ -26,6 +30,7 @@ const environment: BrowserEnvironmentDiagnostics = {
   arch: 'x64',
   osVersion: '6.8.0',
   videoCodecs: ['h264'],
+  selkies: { version: '2.3.0', udpPort: 21000, publicPort: 443 },
   browser: { product: 'chrome', version: '158.0.0.0' },
   browsers: [defaultCandidate],
   issues: [],
@@ -48,7 +53,32 @@ function createMockCdpPipe(commands: Array<{ id: number; method: string; session
   return new BrowserCdpPipe(outgoing, incoming)
 }
 
-/** 用生产 CDP 管道和页面会话收发固定消息，默认托管模式并隔离临时数据根目录。 */
+/** 构造默认 Selkies 原生 Wayland 媒体替身，支持启动视口与动态 resize。 */
+export function createMockBrowserMedia(initialViewport: BrowserViewport): BrowserMedia {
+  let viewport = { width: initialViewport.width, height: initialViewport.height }
+  return {
+    async start() {
+      return {
+        runtimeDir: '/tmp/keiko-rtc-fixture',
+        waylandDisplay: 'wayland-0',
+        width: viewport.width,
+        height: viewport.height,
+      }
+    },
+    connect() {
+      return { receive: () => undefined, close: () => undefined }
+    },
+    async resize(next) {
+      viewport = { width: next.width, height: next.height }
+      return viewport
+    },
+    async close() {
+      return undefined
+    },
+  }
+}
+
+/** 用生产 CDP 管道、模拟 Selkies 原生 Wayland 媒体和页面会话收发固定消息，隔离临时数据根目录。 */
 export function createManagedBrowserFixture(
   settings?: ConstructorParameters<typeof ManagedBrowser>[1],
   options?: {
@@ -62,14 +92,9 @@ export function createManagedBrowserFixture(
     ? mkdtempSync(path.join(tmpdir(), 'keiko-browser-fixture-'))
     : undefined
   const dataRoot = options?.dataRoot ?? ownRoot!
-  const rtc = settings?.videoBackend !== 'ffmpeg'
   const defaultDiscovery: BrowserDiscovery = options?.discovery ?? {
-    environment: rtc
-      ? { ...environment, selkies: { version: '2.3.0', udpPort: 21000, publicPort: 443 } }
-      : environment,
-    ...(rtc
-      ? { selkies: { executable: '/example/selkies', udpPort: 21000, publicIp: '203.0.113.10', publicPort: 443 } }
-      : { ffmpegExecutable: '/example/ffmpeg' }),
+    environment,
+    selkies: { executable: '/example/selkies', udpPort: 21000, publicIp: '203.0.113.10', publicPort: 443 },
     candidates: [{ view: defaultCandidate, executable: fixtureExecutable }],
     baseIssues: [],
     interactive: true,
@@ -78,30 +103,34 @@ export function createManagedBrowserFixture(
   const cleanup = vi.fn(async (_cdp: BrowserCdpPipe) => undefined)
   const verify = vi.fn(async (_cdp: BrowserCdpPipe) => undefined)
   const commands: Array<{ id: number; method: string; sessionId?: string; params?: unknown }> = []
-  const launch = vi.fn((_paths: unknown, _executable: string, _product?: BrowserProduct) => {
+  const launch = vi.fn((
+    _paths: unknown,
+    _executable: string,
+    _product: BrowserProduct,
+    _launchOptions?: LaunchManagedBrowserOptions,
+  ) => {
     const cdp = createMockCdpPipe(commands)
     return {
       cdp,
-      ...(rtc
-        ? { mediaDisplay: { display: ':99', xauthPath: '/example/x.auth', width: 1280, height: 800 } }
-        : { videoSource: { display: ':99', xauthPath: '/example/x.auth', width: 640, height: 480, ffmpegExecutable: '/example/ffmpeg' } }),
       verify: () => verify(cdp),
       close: async () => { cdp.close(); await cleanup(cdp) },
     }
   })
-  let failCapture: (() => void) | undefined
+  let failMedia: ((issue?: BrowserEnvironmentIssue) => void) | undefined
+  const createMedia: NonNullable<ManagedBrowserHost['createMedia']> = (target, initialViewport, failed) => {
+    failMedia = (issue = 'video-capture-failed') => failed(issue)
+    return options?.createMedia
+      ? options.createMedia(target, initialViewport, failed)
+      : createMockBrowserMedia(initialViewport)
+  }
   const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot }), settings, {
-    discover, launch, createMedia: options?.createMedia,
-    createVideoCapture: (_source, onFrame, onFailure) => {
-      failCapture = onFailure
-      return {
-        setActive(active) { if (active) onFrame({ data: fixtureVideo, keyFrame: true }) },
-        close() { failCapture = undefined },
-      }
-    },
+    discover, launch, createMedia,
   }, undefined, options?.listeningPort)
   const dispose = () => {
     if (ownRoot) rmSync(ownRoot, { recursive: true, force: true })
   }
-  return { browser, discover, launch, cleanup, verify, commands, environment, dataRoot, dispose, failVideo: () => failCapture?.() }
+  return {
+    browser, discover, launch, cleanup, verify, commands, environment, dataRoot, dispose,
+    failVideo: (issue?: BrowserEnvironmentIssue) => failMedia?.(issue),
+  }
 }

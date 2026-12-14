@@ -39,7 +39,7 @@ describe('SettingsManager browser settings', () => {
     }, {
       videoBackend: 'selkies', selkies: { publicIp: '203.0.113.10' },
     }, {
-      videoBackend: 'ffmpeg', selkies: { publicIp: '2001:db8::1', publicPort: 443, executablePath: '/opt/selkies' },
+      videoBackend: 'selkies', selkies: { publicIp: '2001:db8::1', publicPort: 443, executablePath: '/opt/selkies' },
     }, {
       enabled: true, product: 'edge', idleShutdownMinutes: 30, downloadSource: 'china',
     }, {
@@ -51,7 +51,7 @@ describe('SettingsManager browser settings', () => {
 
   it.each([null, [], false, { enabled: 'false' }, { executablePath: './chrome' },
     { executablePath: path.resolve('Chrome') + '\0' }, { product: 'safari' }, { mode: 'attach' }, { mode: 'managed' },
-    { videoBackend: 'test' }, { selkies: {} },
+    { videoBackend: 'ffmpeg' }, { videoBackend: 'test' }, { selkies: {} },
     { selkies: { publicIp: 'example.org' } }, { selkies: { publicIp: '203.0.113.10', publicPort: 65536 } },
     { selkies: { publicIp: '203.0.113.10', publicPort: 0 } }, { selkies: { publicIp: '203.0.113.10', publicPort: 1.5 } },
     { selkies: { publicIp: '203.0.113.10', executablePath: 'selkies' } },

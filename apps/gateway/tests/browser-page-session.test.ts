@@ -1,22 +1,24 @@
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
-import { decodeBrowserStreamFrame } from '@keiko/protocol/gateway'
-import type { BrowserControlAction, BrowserStreamServerMessage } from '@keiko/protocol/gateway'
+import type { BrowserControlAction, BrowserStreamServerMessage, BrowserViewport } from '@keiko/protocol/gateway'
 import { BrowserCdpPipe } from '../src/infrastructure/browser/cdp-pipe.js'
-import { BrowserPageSession, type BrowserPageSessionOptions } from '../src/infrastructure/browser/page-session.js'
-import type { ParsedH264AccessUnit } from '../src/infrastructure/browser/video-stream.js'
+import { BrowserPageSession } from '../src/infrastructure/browser/page-session.js'
+import type { BrowserMedia } from '../src/infrastructure/browser/selkies-signaling.js'
 
 const primary = { type: 'page', targetId: 'first', url: 'https://example.com/', title: '主页' }
 const second = { type: 'page', targetId: 'second', url: 'about:blank', title: '新标签' }
-const keyframe = { keyFrame: true, data: Uint8Array.of(0, 0, 0, 1, 0x65, 0x88) }
-const delta = { keyFrame: false, data: Uint8Array.of(0, 0, 0, 1, 0x41, 0x9a) }
-const videoSource = { display: ':99', xauthPath: '/tmp/x.auth', width: 1280, height: 800, ffmpegExecutable: '/usr/bin/ffmpeg' }
+const defaultViewport: BrowserViewport = { width: 1280, height: 800 }
 const origin = 'https://keiko.example'
 const actor = { userId: 'user', label: '操作员', authenticationId: 'login', permits: () => true }
 
 type Command = { id: number; method: string; sessionId?: string; params?: Record<string, unknown> }
 
-function browser(sessionOptions?: BrowserPageSessionOptions) {
+function browser(options?: {
+  readonly viewport?: BrowserViewport
+  readonly bindMedia?: boolean
+  readonly hostPlatform?: NodeJS.Platform
+  readonly resize?: (viewport: BrowserViewport) => Promise<BrowserViewport>
+}) {
   const commands: Command[] = []
   const outgoing = new PassThrough()
   const incoming = new PassThrough()
@@ -42,19 +44,20 @@ function browser(sessionOptions?: BrowserPageSessionOptions) {
     })
   })
   const pipe = new BrowserCdpPipe(outgoing, incoming)
-  let emitVideo!: (unit: ParsedH264AccessUnit) => void
-  let failVideo!: () => void
-  const setActive = vi.fn()
-  const closeCapture = vi.fn()
-  const session = new BrowserPageSession(pipe, () => undefined, {
-    videoSource,
-    createVideoCapture: (_source, onFrame, onFailure) => {
-      emitVideo = onFrame
-      failVideo = onFailure
-      return { setActive, close: closeCapture }
-    },
-    ...sessionOptions,
+  const initialViewport = options?.viewport ?? defaultViewport
+  const resize = vi.fn(options?.resize ?? (async (viewport: BrowserViewport) => viewport))
+  const media: BrowserMedia = {
+    start: vi.fn(async () => ({ runtimeDir: '/tmp/keiko-rtc-test', waylandDisplay: 'wayland-0', ...initialViewport })),
+    connect: vi.fn(() => ({ receive: vi.fn(), close: vi.fn() })),
+    resize,
+    close: vi.fn(async () => undefined),
+  }
+  const onChange = vi.fn()
+  const session = new BrowserPageSession(pipe, onChange, {
+    viewport: initialViewport,
+    hostPlatform: options?.hostPlatform,
   })
+  if (options?.bindMedia !== false) session.bindMedia(media)
   const connect = async (clientId: string, force = false) => {
     const { leaseEpoch } = await session.access.takeover(actor, { clientId, force })
     const { ticket } = session.access.issue(actor, { purpose: 'stream', clientId, mode: 'control', leaseEpoch }, origin)
@@ -64,32 +67,25 @@ function browser(sessionOptions?: BrowserPageSessionOptions) {
     return { streamId: stream.id, control, close }
   }
   return {
-    commands, emit, emitVideo, failVideo, setActive, closeCapture, reply, connect, pipe, session,
+    commands, emit, reply, connect, pipe, session, media, resize, onChange,
     intercept: (fn: typeof intercept) => { intercept = fn },
   }
 }
 
 describe('BrowserPageSession', () => {
-  it('attaches only to known pages and stops delivering frames and input for a replaced session', async () => {
-    const { session, pipe, emitVideo, commands, connect } = browser()
+  it('attaches only to known pages and rejects stale page inputs after tab switching', async () => {
+    const { session, pipe, commands, connect } = browser()
     try {
       await session.start()
       expect(session.page.tabs.map(tab => tab.id)).toEqual(['first', 'second'])
       expect(session.page.activeTabId).toBe('first')
-      const sent: Uint8Array[] = []
-      session.frames.subscribe({ bufferedAmount: 0, send: packet => sent.push(packet), close: () => undefined })
-      emitVideo(keyframe)
       const oldPage = session.page
-      expect(decodeBrowserStreamFrame(sent[0]!)).toMatchObject({ pageEpoch: oldPage.epoch, width: 1280, height: 800 })
+      expect(oldPage.viewport).toEqual({ width: 1280, height: 800 })
 
       const { control } = await connect('window-one')
       await control({ kind: 'activate-tab', tabId: 'second' })
       expect(session.page).toMatchObject({ activeTabId: 'second', viewport: { width: 1280, height: 800 } })
-      emitVideo(delta)
-      expect(sent).toHaveLength(1)
       expect(commands).toContainEqual(expect.objectContaining({ method: 'Target.detachFromTarget', params: { sessionId: 'session-first' } }))
-      emitVideo(keyframe)
-      expect(decodeBrowserStreamFrame(sent[1]!)).toMatchObject({ pageEpoch: session.page.epoch, keyFrame: true })
       const click = { kind: 'pointer' as const, phase: 'move' as const, buttons: 0, modifiers: 0, x: 12, y: 30 }
       await expect(control(click, oldPage.epoch)).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })
       await control(click)
@@ -100,7 +96,7 @@ describe('BrowserPageSession', () => {
     }
   })
 
-  it('keeps a fixed viewport across navigation and removes targets outside the allowed page scope', async () => {
+  it('keeps viewport across navigation and removes targets outside the allowed page scope', async () => {
     const { session, pipe, emit, connect } = browser()
     try {
       await session.start()
@@ -120,8 +116,8 @@ describe('BrowserPageSession', () => {
     }
   })
 
-  it('rejects startup before discovery if no video source is available', async () => {
-    const { session, pipe, commands } = browser({ videoSource: undefined })
+  it('rejects startup before discovery if no Selkies media service is bound', async () => {
+    const { session, pipe, commands } = browser({ bindMedia: false })
     try {
       await expect(session.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
       expect(session.videoAvailable).toBe(false)
@@ -132,19 +128,75 @@ describe('BrowserPageSession', () => {
     }
   })
 
-  it('captures only while viewers are present and the active tab is not displaying a dialog', async () => {
-    const { session, pipe, emit, setActive } = browser()
+  it('suspends external WebRTC signaling during a JS dialog and restores media access after closing it', async () => {
+    const { session, pipe, emit, media } = browser()
     try {
       await session.start()
-      expect(setActive).not.toHaveBeenCalledWith(true)
-      const unsubscribe = session.frames.subscribe({ bufferedAmount: 0, send: vi.fn(), close: vi.fn() })
-      expect(setActive).toHaveBeenLastCalledWith(true)
+      expect(session.media).toBe(media)
+      const viewTicket = session.access.issue(actor, { purpose: 'stream', clientId: 'viewer-1', mode: 'view' }, origin)
+      session.access.connect(viewTicket.ticket, origin, vi.fn())
+      const signalTicket = session.access.issue(actor, { purpose: 'signaling', clientId: 'viewer-1', mode: 'view' }, origin)
+      const closeSignal = vi.fn()
+      session.access.connectSignaling(signalTicket.ticket, origin, closeSignal)
+
       emit('Page.javascriptDialogOpening', { type: 'alert', message: '确认' }, 'session-first')
-      expect(setActive).toHaveBeenLastCalledWith(false)
+      expect(session.media).toBeUndefined()
+      expect(closeSignal).toHaveBeenCalledOnce()
+
       emit('Page.javascriptDialogClosed', {}, 'session-first')
-      expect(setActive).toHaveBeenLastCalledWith(true)
-      unsubscribe()
-      expect(setActive).toHaveBeenLastCalledWith(false)
+      expect(session.media).toBe(media)
+    } finally {
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it('resizes viewport dynamically via Selkies, coalesces queued resizes and advances pageEpoch without dropping WebRTC', async () => {
+    let releaseFirstResize: (() => void) | undefined
+    let callCount = 0
+    const { session, pipe, connect, resize } = browser({
+      resize: async (viewport) => {
+        callCount++
+        if (callCount === 1) {
+          await new Promise<void>(resolve => { releaseFirstResize = resolve })
+        }
+        return viewport
+      },
+    })
+    try {
+      await session.start()
+      const { control } = await connect('resize-client')
+      const signalTicket = session.access.issue(actor, { purpose: 'signaling', clientId: 'resize-client', mode: 'view' }, origin)
+      const closeSignal = vi.fn()
+      session.access.connectSignaling(signalTicket.ticket, origin, closeSignal)
+
+      const initialEpoch = session.page.epoch
+      // 奇数像素会自动对齐为偶数；队尾连续 resize 会合并覆盖。
+      const firstResize = control({ kind: 'resize', width: 961, height: 721 }, initialEpoch)
+      await vi.waitFor(() => expect(releaseFirstResize).toBeDefined())
+      const secondResize = control({ kind: 'resize', width: 800, height: 600 }, initialEpoch)
+      const thirdResize = control({ kind: 'resize', width: 700, height: 500 }, initialEpoch)
+      releaseFirstResize?.()
+      await firstResize
+      // 首次 resize 已推进 pageEpoch，排在队尾合并后的旧 epoch resize 会因页面代际变化被拒绝，避免覆盖新状态。
+      await expect(secondResize).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })
+      await expect(thirdResize).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })
+
+      expect(resize).toHaveBeenCalledTimes(1)
+      expect(resize).toHaveBeenCalledWith({ width: 960, height: 720 })
+      expect(session.page.viewport).toEqual({ width: 960, height: 720 })
+      expect(session.page.epoch).toBe(initialEpoch + 1)
+      expect(closeSignal).not.toHaveBeenCalled()
+
+      // 旧视口坐标与旧 epoch 被拒绝，新 epoch 内合法坐标放行。
+      const outOfBounds = { kind: 'pointer' as const, phase: 'move' as const, buttons: 0, modifiers: 0, x: 1000, y: 100 }
+      await expect(control(outOfBounds, initialEpoch)).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })
+      await expect(control(outOfBounds)).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })
+      await control({ ...outOfBounds, x: 900 })
+
+      // 目标尺寸与当前视口一致时静默跳过，不重复调用底层 resize。
+      await control({ kind: 'resize', width: 960, height: 720 })
+      expect(resize).toHaveBeenCalledTimes(1)
     } finally {
       await session.close()
       pipe.close()
@@ -376,56 +428,6 @@ describe('BrowserPageSession', () => {
       } finally {
         unregister()
       }
-    } finally {
-      await session.close()
-      pipe.close()
-    }
-  })
-
-  it('keeps H.264 in sequence across navigation and dialogs and closes streams on encoder exit', async () => {
-    const { session, pipe, emit, emitVideo, failVideo, setActive, closeCapture } = browser()
-    try {
-      await session.start()
-      expect(session.videoAvailable).toBe(true)
-      expect(session.page.viewport).toEqual({ width: 1280, height: 800 })
-
-      const videoPackets: Uint8Array[] = []
-      const h264Close = vi.fn()
-      session.frames.subscribe({ bufferedAmount: 0, send: packet => videoPackets.push(packet), close: h264Close })
-      expect(setActive).toHaveBeenCalledWith(true)
-
-      emitVideo(keyframe)
-      expect(decodeBrowserStreamFrame(videoPackets[0]!)).toMatchObject({ codec: 'h264', keyFrame: true, width: 1280, height: 800 })
-
-      // 导航推进 pageEpoch 后，已同步的 H.264 流直接携带新 epoch 续发 P 帧，不冻结等待下一关键帧。
-      const beforeNav = session.page.epoch
-      emit('Page.frameNavigated', { frame: { url: 'https://example.com/next' } }, 'session-first')
-      expect(session.page.epoch).toBe(beforeNav + 1)
-      expect(session.page.viewport).toEqual({ width: 1280, height: 800 })
-      emitVideo(delta)
-      expect(decodeBrowserStreamFrame(videoPackets[1]!)).toMatchObject({
-        codec: 'h264', keyFrame: false, pageEpoch: beforeNav + 1, sequence: 2, width: 1280, height: 800,
-      })
-
-      emit('Page.javascriptDialogOpening', { type: 'alert', message: '确认' }, 'session-first')
-      emitVideo(delta)
-      emit('Page.javascriptDialogClosed', {}, 'session-first')
-      emitVideo(delta)
-      expect(videoPackets).toHaveLength(2)
-      emitVideo(keyframe)
-      emitVideo(delta)
-      expect(decodeBrowserStreamFrame(videoPackets[2]!)).toMatchObject({
-        codec: 'h264', keyFrame: true, pageEpoch: beforeNav + 3, sequence: 5,
-      })
-      expect(decodeBrowserStreamFrame(videoPackets[3]!)).toMatchObject({ keyFrame: false, sequence: 6 })
-
-      failVideo()
-      expect(session.videoAvailable).toBe(false)
-      expect(session.page.viewport).toBeNull()
-      expect(h264Close).toHaveBeenCalledOnce()
-      emitVideo(keyframe)
-      expect(videoPackets).toHaveLength(4)
-      expect(closeCapture).toHaveBeenCalled()
     } finally {
       await session.close()
       pipe.close()

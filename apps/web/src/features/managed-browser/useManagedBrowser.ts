@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { GatewayConnectionError } from '@keiko/gateway-client'
 import type { BrowserFrameConnection } from '@keiko/gateway-client'
 import { getGatewayHttpError } from '@keiko/protocol/gateway'
 import type {
-  BrowserControlAction, BrowserCursorStyle, BrowserStateView,
+  BrowserControlAction, BrowserCursorStyle, BrowserStateView, BrowserViewport,
   InstallManagedBrowserInput, UpdateBrowserSelectionInput,
 } from '@keiko/protocol/gateway'
 import { gatewayClient, getGatewayToken } from '../../models/gateway/api.js'
@@ -11,7 +11,6 @@ import { createUuid } from '../../ui/uuid.js'
 import { startAndTakeOverBrowser } from './browser-takeover.js'
 import { webRtcPlaybackError } from './browser-webrtc.js'
 import { useBrowserWebRtc } from './useBrowserWebRtc.js'
-import { browserPlaybackError, useBrowserCanvas } from './useBrowserCanvas.js'
 
 /** 将远端主动复制返回的纯文本写入本地剪贴板，剪贴板权限受限时尝试兼容接口。 */
 async function writeLocalClipboard(text: string): Promise<void> {
@@ -63,11 +62,11 @@ export function useManagedBrowser(canOperate: boolean) {
   const statusConnection = useRef(false)
   const statusRetries = useRef(0)
   const operation = useRef(false)
+  const canvas = useRef<HTMLCanvasElement>(null)
   const running = state?.status === 'running'
   const webRtc = state?.videoBackend === 'selkies'
-  const ffmpeg = state?.videoBackend === 'ffmpeg'
   const serverSupportsH264 = Boolean(state?.environment?.videoCodecs.includes('h264'))
-  const canPlay = (webRtc || ffmpeg) && serverSupportsH264 && playbackError === null
+  const canPlay = webRtc && serverSupportsH264 && playbackError === null
   const clientError = serverSupportsH264 ? playbackError : null
   const captureError = !serverSupportsH264 && (running || state?.status === 'stopped' && state.environment)
     ? state.environment?.issues.includes('video-capture-failed')
@@ -78,28 +77,14 @@ export function useManagedBrowser(canOperate: boolean) {
   const leaseEpoch = writer ? lease : undefined
   const connected = running && canPlay && connectedStream?.retry === retry && connectedStream.leaseEpoch === leaseEpoch
 
-  const onDecodeError = useCallback(() => {
-    setPlaybackError('H.264 画面解码失败，请重新连接或更换浏览器。')
-  }, [])
-  const { canvas, painted: canvasFrame, onFrame, setPage } = useBrowserCanvas(onDecodeError)
   const media = useBrowserWebRtc(
     clientId, connected && webRtc ? connectedStream : undefined, state?.page, state?.environment?.selkies?.publicPort,
   )
-  const painted = ffmpeg ? canvasFrame : media.painted
 
   useEffect(() => {
-    if (!serverSupportsH264) return
-    if (webRtc) {
-      setPlaybackError(webRtcPlaybackError())
-      return
-    }
-    if (!ffmpeg) return
-    let cancelled = false
-    void browserPlaybackError().then(reason => {
-      if (!cancelled) setPlaybackError(reason)
-    })
-    return () => { cancelled = true }
-  }, [retry, webRtc, ffmpeg, serverSupportsH264])
+    if (!serverSupportsH264 || !webRtc) return
+    setPlaybackError(webRtcPlaybackError())
+  }, [retry, webRtc, serverSupportsH264])
 
   useLayoutEffect(() => { operator.current = canOperate }, [canOperate])
   useLayoutEffect(() => {
@@ -191,7 +176,6 @@ export function useManagedBrowser(canOperate: boolean) {
           setError('')
           setConnectedStream({ leaseEpoch, retry })
         },
-        onFrame: ffmpeg ? frame => { if (!controller.signal.aborted) onFrame(frame) } : undefined,
         onCursor: nextCursor => { if (!controller.signal.aborted) setCursor(nextCursor) },
         onClipboard: text => { if (!controller.signal.aborted) void writeLocalClipboard(text) },
         onClose: () => {
@@ -218,7 +202,7 @@ export function useManagedBrowser(canOperate: boolean) {
 
     connect()
     return () => { clearTimeout(timer); controller.abort(); connection.current = undefined }
-  }, [canPlay, clientId, leaseEpoch, onFrame, retry, running, ffmpeg])
+  }, [canPlay, clientId, leaseEpoch, retry, running])
 
   /** 页面共享命令等待 SSE 发布同一结果，避免 HTTP 迟到响应覆盖较新的页面代际。 */
   const request = async (call: (signal: AbortSignal) => Promise<unknown>) => {
@@ -232,7 +216,7 @@ export function useManagedBrowser(canOperate: boolean) {
     finally { operation.current = false; if (!signal.aborted) setBusy(false) }
   }
 
-  const acquireControl = (options: { start: true } | { force: boolean }) => request(async signal => {
+  const acquireControl = (options: { start: true; viewport?: BrowserViewport } | { force: boolean }) => request(async signal => {
     if (!canPlay) return
     const token = getGatewayToken()
     const canTakeOver = () => !signal.aborted && operator.current && token === getGatewayToken()
@@ -256,7 +240,11 @@ export function useManagedBrowser(canOperate: boolean) {
       }
     }
     if ('start' in options) {
-      await startAndTakeOverBrowser(() => gatewayClient.openManagedBrowser(signal), canTakeOver, takeOver)
+      await startAndTakeOverBrowser(
+        () => gatewayClient.openManagedBrowser(options.viewport ? { viewport: options.viewport } : {}, signal),
+        canTakeOver,
+        takeOver,
+      )
     } else {
       await takeOver(options.force)
     }
@@ -269,8 +257,9 @@ export function useManagedBrowser(canOperate: boolean) {
   })
 
   return {
-    state, connected, busy: busy || checking, writer, canPlay, canvas, painted, setPage,
-    webRtc, video: media.video, peer: media.peer,
+    state, connected, busy: busy || checking, writer, canPlay, canvas,
+    painted: media.painted, hasVideo: media.hasVideo, videoSize: media.videoSize,
+    video: media.video, peer: media.peer,
     error: captureError || error || clientError || media.error,
     canReconnect: !state || Boolean(clientError || media.error) || (running && !connected && !captureError),
     cursor: writer && connected ? cursor : 'default',
@@ -279,7 +268,7 @@ export function useManagedBrowser(canOperate: boolean) {
     install: (input?: InstallManagedBrowserInput) => request(signal => gatewayClient.installManagedBrowser(input, signal)),
     cancelInstall: () => request(signal => gatewayClient.cancelManagedBrowserInstall(signal)),
     uninstall: () => request(signal => gatewayClient.uninstallManagedBrowser(signal)),
-    startAndTakeOver: () => acquireControl({ start: true }),
+    startAndTakeOver: (viewport?: BrowserViewport) => acquireControl({ start: true, viewport }),
     stop: () => request(signal => gatewayClient.stopManagedBrowser(signal)),
     takeOver: (force: boolean) => acquireControl({ force }),
     release,

@@ -1,17 +1,14 @@
 import { setTimeout as sleep } from 'node:timers/promises'
-import type {
-  BrowserControlAction, BrowserControlInput, BrowserCursorStyle, BrowserPageDialogView,
-  BrowserPageView, BrowserStreamServerMessage, BrowserTabView, BrowserViewport,
+import {
+  normalizeBrowserViewport,
+  type BrowserControlAction, type BrowserControlInput, type BrowserCursorStyle, type BrowserPageDialogView,
+  type BrowserPageView, type BrowserStreamServerMessage, type BrowserTabView, type BrowserViewport,
 } from '@keiko/protocol/gateway'
 import { BrowserAccess, BrowserAccessError } from './access.js'
 import type { BrowserCdpEvent, BrowserCdpTransport } from './cdp-pipe.js'
 import { copyBrowserSelectionText, readBrowserCursorStyle, sendBrowserPageInput } from './cdp-input.js'
 import { assertBrowserControlPage } from './control-input.js'
-import { BrowserFrames } from './frames.js'
 import type { BrowserDiagnosticLogger } from './process.js'
-import {
-  LinuxXvfbVideoCapture, type BrowserVideoCapture, type BrowserVideoSource, type ParsedH264AccessUnit,
-} from './video-stream.js'
 import type { BrowserMedia } from './selkies-signaling.js'
 
 const MAX_TABS = 64
@@ -20,15 +17,9 @@ const CURSOR_PROBE_DEBOUNCE_MS = 150
 const CURSOR_PROBE_WHEEL_SUPPRESS_MS = 300
 const WHEEL_DELTA_LIMIT = 10_000
 
-/** 页面会话的可选运行时能力注入（Linux 私有 Xvfb 视频源、日志器与宿主平台）。 */
+/** 页面会话的运行时选项（初始 Wayland 视口尺寸、宿主平台与可选日志器）。 */
 export interface BrowserPageSessionOptions {
-  readonly videoSource?: BrowserVideoSource
-  readonly mediaDisplay?: BrowserViewport
-  readonly createVideoCapture?: (
-    source: BrowserVideoSource,
-    onFrame: (unit: ParsedH264AccessUnit) => void,
-    onFailure: () => void,
-  ) => BrowserVideoCapture
+  readonly viewport: BrowserViewport
   readonly hostPlatform?: NodeJS.Platform
   readonly logger?: BrowserDiagnosticLogger
 }
@@ -71,20 +62,19 @@ function pageUrl(value: unknown): string | undefined {
   }
 }
 
-/** 一个受管浏览器的共享标签、H.264 画面与人工接管。调用方拥有进程的关闭顺序。 */
+/** 一个受管浏览器的共享标签、WebRTC 视口与人工接管。调用方拥有进程和媒体的关闭顺序。 */
 export class BrowserPageSession {
   readonly access: BrowserAccess
-  readonly frames: BrowserFrames
   private readonly cdp: BrowserCdpTransport
   private readonly onChange: () => void
   private readonly hostPlatform: NodeJS.Platform
-  private readonly videoCapture?: BrowserVideoCapture
+  private readonly logger?: BrowserDiagnosticLogger
   private mediaService?: BrowserMedia
   private readonly controlEventSinks = new Map<string, (message: BrowserStreamServerMessage) => void>()
   private readonly tabs = new Map<string, BrowserTabView>()
   private readonly pendingOpeners = new Map<string, string>()
   private attached?: AttachedPage
-  private readonly viewport: BrowserViewport | null
+  private viewport: BrowserViewport
   private dialog: BrowserPageDialogView | null = null
   private loading = false
   private canGoBack = false
@@ -93,9 +83,6 @@ export class BrowserPageSession {
   private attachSequence = 0
   private followWork?: Promise<void>
   private epoch: number
-  private videoSequence = 0
-  private videoSynced = false
-  private videoFailed = false
   private lastCursor: BrowserCursorStyle = 'default'
   private suppressCursorUntil = -Infinity
   private pendingCursor?: CursorProbeTarget
@@ -115,22 +102,14 @@ export class BrowserPageSession {
     this.cdp = cdp
     this.onChange = onChange
     this.hostPlatform = options.hostPlatform ?? process.platform
-    const { videoSource } = options
-    const display = options.mediaDisplay ?? videoSource
-    this.viewport = display ? { width: display.width, height: display.height } : null
-    this.frames = new BrowserFrames(() => this.syncVideoCapture())
-    if (videoSource) {
-      const factory = options.createVideoCapture
-        ?? ((source, onFrame, onFail) => new LinuxXvfbVideoCapture(source, onFrame, onFail, options.logger))
-      this.videoCapture = factory(videoSource, unit => this.publishVideoFrame(unit), () => this.handleVideoCaptureFailure())
-    }
+    this.logger = options.logger
+    this.viewport = { width: options.viewport.width, height: options.viewport.height }
     this.access = new BrowserAccess(onChange, pending => this.cdp.settlePageInput(pending), previous?.leaseEpoch)
-    this.frames.setPage(this.epoch)
   }
 
   /** 进程就绪后、开放准入前绑定一次。生命周期由托管进程所有者管理。 */
   bindMedia(media: BrowserMedia): void {
-    if (this.closed || this.started || this.videoCapture || this.mediaService || !this.viewport) {
+    if (this.closed || this.started || this.mediaService) {
       throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
     }
     this.mediaService = media
@@ -141,11 +120,9 @@ export class BrowserPageSession {
     return this.videoAvailable && this.attached && !this.dialog ? this.mediaService : undefined
   }
 
-  get usesWebRtc(): boolean { return this.mediaService !== undefined }
-
-  /** 采集进程失败后由用户重启托管浏览器，避免向无画面的会话发放新票据。 */
+  /** 媒体进程就绪且会话未关闭时允许开放画面与接管。 */
   get videoAvailable(): boolean {
-    return !this.closed && (this.videoCapture !== undefined || this.usesWebRtc) && !this.videoFailed
+    return !this.closed && this.mediaService !== undefined
   }
 
   /** 注册控制连接的下行文本事件回调（用于光标样式同步与主动复制回传）。 */
@@ -178,7 +155,6 @@ export class BrowserPageSession {
       // 调用方回收或断开当前浏览器连接，避免重用不完整的启动状态。
       this.unsubscribe?.()
       this.unsubscribe = undefined
-      this.videoCapture?.close()
       throw error
     }
   }
@@ -250,6 +226,42 @@ export class BrowserPageSession {
       return
     }
 
+    if (action.kind === 'resize') {
+      type ResizeInput = { readonly pageEpoch: number; readonly action: Extract<BrowserControlAction, { kind: 'resize' }> }
+      const resizeInput: ResizeInput = { pageEpoch: input.pageEpoch, action }
+      await this.access.dispatchCoalesced<ResizeInput>(streamId, {
+        key: `resize:${input.pageEpoch}`,
+        droppable: false,
+        payload: resizeInput,
+        merge: (_previous, next) => next,
+        run: async latest => {
+          assertBrowserControlPage(latest, this.page)
+          const target = normalizeBrowserViewport({ width: latest.action.width, height: latest.action.height })
+          if (!target) throw new BrowserAccessError('INVALID_ARGUMENTS')
+          if (target.width === this.viewport.width && target.height === this.viewport.height) return
+          const media = this.media
+          if (!media) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+          let realized: BrowserViewport
+          try {
+            realized = await media.resize(target)
+          } catch (error) {
+            this.logger?.log('warn', 'ManagedBrowser', '动态调整托管浏览器视口失败', {
+              target,
+              error: error instanceof Error ? error.message : String(error),
+            })
+            throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
+          }
+          if (this.closed) return
+          const next = normalizeBrowserViewport(realized) ?? target
+          if (next.width === this.viewport.width && next.height === this.viewport.height) return
+          this.viewport = next
+          this.clearCursorProbe()
+          this.advanceEpoch()
+        },
+      })
+      return
+    }
+
     const execute = async () => {
       assertBrowserControlPage(input, this.page)
       if (action.kind === 'new-tab') return this.openTab()
@@ -303,17 +315,15 @@ export class BrowserPageSession {
     }
   }
 
-  /** 停止采集，撤销授权并结算已有输入，清空画面缓存并解绑当前页面的 CDP 会话。 */
+  /** 撤销授权并结算已有输入，解绑当前页面的 CDP 会话。 */
   close(): Promise<void> {
     this.closed = true
     this.clearCursorProbe()
     this.controlEventSinks.clear()
-    this.videoCapture?.close()
     return this.closeWork ??= this.access.deactivate().finally(async () => {
       const activeSessionId = this.attached?.sessionId
       this.attached = undefined
       this.unsubscribe?.()
-      this.frames.close()
       if (activeSessionId && !this.cdp.signal.aborted) {
         const deadline = new AbortController()
         try {
@@ -380,19 +390,10 @@ export class BrowserPageSession {
     }
   }
 
-  /** 有订阅者和活跃页面时才采集，网页对话框由工作台独立展示。 */
-  private syncVideoCapture(): void {
-    if (this.closed || this.videoFailed) return
-    if (this.usesWebRtc && !this.media) this.access.suspendMedia()
-    this.videoCapture?.setActive(this.frames.hasSubscribers && !this.dialog && this.attached !== undefined)
-  }
-
-  private handleVideoCaptureFailure(): void {
-    if (this.closed || this.videoFailed) return
-    this.videoFailed = true
-    this.videoCapture?.close()
-    this.frames.close()
-    this.onChange()
+  /** 无可用活跃网页（例如无挂载标签或打开网页对话框）时暂停外部 WebRTC 媒体授权。 */
+  private syncMedia(): void {
+    if (this.closed) return
+    if (!this.media) this.access.suspendMedia()
   }
 
   private pickInitialTabId(): string | undefined {
@@ -485,7 +486,7 @@ export class BrowserPageSession {
         return
       }
       this.onChange()
-      this.syncVideoCapture()
+      this.syncMedia()
     } catch (error) {
       if (this.attached?.sessionId === sessionId) {
         this.attached = undefined
@@ -602,10 +603,8 @@ export class BrowserPageSession {
   }
 
   private advanceEpoch(): void {
-    const preserveVideo = this.videoSynced && !this.dialog && this.attached !== undefined
-    if (!preserveVideo) this.videoSynced = false
-    this.frames.setPage(++this.epoch, preserveVideo ? { preserveVideo: true } : undefined)
-    this.syncVideoCapture()
+    this.epoch++
+    this.syncMedia()
     this.onChange()
   }
 
@@ -707,17 +706,5 @@ export class BrowserPageSession {
     }
     this.clearCursorProbe()
     this.advanceEpoch()
-  }
-
-  private publishVideoFrame(unit: ParsedH264AccessUnit): void {
-    if (this.closed || this.videoFailed || !this.viewport) return
-    // 序号跨页面持续递增，让客户端能识别对话框或换页期间断开的参考帧链。
-    const sequence = ++this.videoSequence
-    if (this.dialog || !this.attached) {
-      this.videoSynced = false
-      return
-    }
-    if (!this.videoSynced && !unit.keyFrame) return
-    this.videoSynced = this.frames.publishVideo({ pageEpoch: this.epoch, sequence, ...this.viewport }, unit.data, unit.keyFrame)
   }
 }

@@ -1,20 +1,15 @@
 import {
   BROWSER_CONTROL_MAX_BYTES, BROWSER_INPUT_TEXT_MAX_BYTES, BROWSER_STREAM_PROTOCOL,
-  BROWSER_TICKET_PROTOCOL_PREFIX, decodeBrowserStreamFrame, isBrowserCursorStyle,
+  BROWSER_TICKET_PROTOCOL_PREFIX, isBrowserCursorStyle,
   type BrowserClientSignal, type BrowserServerSignal, type BrowserControlInput, type BrowserCursorStyle, type BrowserStreamCodec,
-  type BrowserStreamError, type BrowserStreamFrame, type BrowserStreamTicket,
+  type BrowserStreamError, type BrowserStreamTicket,
 } from '@keiko/protocol/gateway'
 
 const MAX_SERVER_MESSAGE_CHARS = BROWSER_INPUT_TEXT_MAX_BYTES * 2 + 256
 const textEncoder = new TextEncoder()
 
-/** 已校验的 H.264 帧包络。解码与过期帧丢弃由显示组件负责。 */
-export type BrowserFrame = BrowserStreamFrame
-
-/** 回调来自当前画面连接。业务状态另由鉴权 SSE 提供。 */
+/** 回调来自当前控制连接。业务状态另由鉴权 SSE 提供，视频画面走独立 WebRTC。 */
 export interface BrowserFrameOptions {
-  /** 仅 FFmpeg 回滚时注册，WebRTC 的控制连接拒绝任何二进制帧。 */
-  readonly onFrame?: (frame: BrowserFrame) => void
   readonly onOpen: () => void
   readonly onClose: () => void
   readonly onError: (error: BrowserStreamError) => void
@@ -93,20 +88,13 @@ export function connectBrowserSignaling(
   }
 }
 
-/** 仅显式选择 FFmpeg 时通过此通道传视频，Selkies 模式仅收发控制消息和心跳。 */
+/** 控制与观看连接仅收发受控文本消息与心跳，拒绝任何二进制视频载荷。 */
 export function connectBrowserFrames(
   endpoint: URL, ticket: BrowserStreamTicket, options: BrowserFrameOptions, signal?: AbortSignal,
 ): BrowserFrameConnection {
   const { socket, close } = openSocket(endpoint, ticket, options, signal)
   socket.addEventListener('message', event => {
     const data: unknown = event.data
-    if (data instanceof ArrayBuffer) {
-      if (!options.onFrame) return close()
-      const frame = decodeBrowserStreamFrame(new Uint8Array(data))
-      if (frame) options.onFrame(frame)
-      else close()
-      return
-    }
     if (typeof data !== 'string' || data.length > MAX_SERVER_MESSAGE_CHARS) return close()
     try {
       const parsed = JSON.parse(data) as Record<string, unknown> | null

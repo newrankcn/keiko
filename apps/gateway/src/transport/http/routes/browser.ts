@@ -2,8 +2,8 @@ import type { ServerResponse } from 'node:http'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { WebSocket } from '@fastify/websocket'
 import {
-  BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, normalizeGatewayOrigin,
-  type BrowserStateView, type BrowserStreamError,
+  BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, normalizeBrowserViewport, normalizeGatewayOrigin,
+  type BrowserOpenInput, type BrowserStateView, type BrowserStreamError,
   type BrowserStreamServerMessage, type BrowserStreamTicketInput,
 } from '@keiko/protocol/gateway'
 import { browserAuthenticationId, BrowserAccessError, type BrowserAccessActor, type BrowserStreamHandle } from '../../../infrastructure/browser/access.js'
@@ -153,8 +153,8 @@ function heartbeat(socket: WebSocket): void {
   socket.once('close', () => clearInterval(ping))
 }
 
-function connectFrames(socket: WebSocket, session: BrowserPageSession, handle: BrowserStreamHandle): void {
-  // 升级检查与 WebSocket 建立之间，采集进程仍可能退出。
+function connectControlStream(socket: WebSocket, session: BrowserPageSession, handle: BrowserStreamHandle): void {
+  // 升级检查与 WebSocket 建立之间，媒体进程仍可能退出。
   if (!session.videoAvailable) {
     socket.terminate()
     return
@@ -178,22 +178,7 @@ function connectFrames(socket: WebSocket, session: BrowserPageSession, handle: B
       })
     } catch { socket.terminate() }
   })
-  const unsubscribe = session.usesWebRtc ? undefined : session.frames.subscribe({
-    get bufferedAmount() { return socket.bufferedAmount },
-    send(packet) {
-      if (socket.readyState !== socket.OPEN) throw new BrowserAccessError('BROWSER_NOT_RUNNING')
-      socket.send(packet, { binary: true }, error => { if (error) socket.terminate() })
-    },
-    sendAsync(packet, onDone) {
-      if (socket.readyState !== socket.OPEN) throw new BrowserAccessError('BROWSER_NOT_RUNNING')
-      socket.send(packet, { binary: true }, error => {
-        if (error) socket.terminate()
-        else onDone()
-      })
-    },
-    close: () => socket.terminate(),
-  })
-  socket.once('close', () => { unregisterControlEvents?.(); unsubscribe?.() })
+  socket.once('close', () => { unregisterControlEvents?.() })
 }
 
 /** 注册实例级管理与状态 API；只有专用升级路由使用 Origin 绑定的一次性票据。 */
@@ -228,7 +213,23 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
     operatorFor(request, authorization)
     return browser.uninstall()
   })
-  app.post('/v1/browser/open', view, async request => { operatorFor(request, authorization); return browser.start() })
+  app.post('/v1/browser/open', view, async request => {
+    operatorFor(request, authorization)
+    const body = request.body === undefined || request.body === null
+      ? {}
+      : requireBody(request.body, ['viewport'])
+    let input: BrowserOpenInput = {}
+    if (body.viewport !== undefined) {
+      const viewport = requireBody(body.viewport, ['width', 'height'])
+      if (typeof viewport.width !== 'number' || typeof viewport.height !== 'number') {
+        throw new BrowserAccessError('INVALID_ARGUMENTS')
+      }
+      const normalized = normalizeBrowserViewport({ width: viewport.width, height: viewport.height })
+      if (!normalized) throw new BrowserAccessError('INVALID_ARGUMENTS')
+      input = { viewport: normalized }
+    }
+    return browser.start(input)
+  })
   app.post('/v1/browser/stop', view, async request => { operatorFor(request, authorization); return browser.stop() })
   app.get('/v1/browser/events', view, async (request, reply) => {
     const actor = actorFor(request, authorization)
@@ -335,6 +336,6 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
     const upgrade = upgrades.get(request)
     if (!upgrade) return socket.terminate()
     upgrades.delete(request)
-    connectFrames(socket, upgrade.session, upgrade.handle)
+    connectControlStream(socket, upgrade.session, upgrade.handle)
   })
 }

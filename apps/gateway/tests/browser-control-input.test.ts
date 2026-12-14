@@ -19,6 +19,7 @@ describe('BrowserControlInput', () => {
       { kind: 'wheel', x: 10, y: 10, deltaX: 0, deltaY: -115.5, modifiers: 8 },
       { kind: 'key', phase: 'down', key: 'a', code: 'KeyA', keyCode: 65, modifiers: 0, text: 'a' },
       { kind: 'text', text: '中文粘贴🍵\n测试\t换行' },
+      { kind: 'resize', width: 960, height: 720 },
     ]) {
       expect(parse(action)).toMatchObject({ pageEpoch: page.epoch, action })
       expect(() => accept(action)).not.toThrow()
@@ -39,6 +40,12 @@ describe('BrowserControlInput', () => {
     expect(() => parse({ ...click, phase: 'up' })).toThrow('INVALID_ARGUMENTS')
     expect(() => parse({ ...click, modifiers: 16 })).toThrow('INVALID_ARGUMENTS')
     expect(() => parse({ ...click, phase: 'move' })).toThrow('INVALID_ARGUMENTS')
+    expect(() => parse({ kind: 'resize', width: 319, height: 720 })).toThrow('INVALID_ARGUMENTS')
+    expect(() => parse({ kind: 'resize', width: 1921, height: 720 })).toThrow('INVALID_ARGUMENTS')
+    expect(() => parse({ kind: 'resize', width: 960, height: 239 })).toThrow('INVALID_ARGUMENTS')
+    expect(() => parse({ kind: 'resize', width: 960, height: 1201 })).toThrow('INVALID_ARGUMENTS')
+    expect(() => parse({ kind: 'resize', width: 960.5, height: 720 })).toThrow('INVALID_ARGUMENTS')
+    expect(() => parse({ kind: 'resize', width: 960, height: 720, extra: 1 })).toThrow('INVALID_ARGUMENTS')
     expect(() => parseBrowserControlInput('{"pageEpoch":5,"action":{"kind":"wheel","x":0,"y":0,"deltaX":1e309,"deltaY":0,"modifiers":0}}'))
       .toThrow('INVALID_ARGUMENTS')
   })
@@ -63,6 +70,7 @@ describe('BrowserControlInput', () => {
     expect(() => accept({ kind: 'navigate', url: 'https://example.com/' }, empty)).toThrow('BROWSER_PAGE_CHANGED')
     expect(() => accept({ kind: 'go-back' }, empty)).toThrow('BROWSER_PAGE_CHANGED')
     expect(() => accept({ kind: 'reload' }, empty)).toThrow('BROWSER_PAGE_CHANGED')
+    expect(() => accept({ kind: 'resize', width: 960, height: 720 }, empty)).toThrow('BROWSER_PAGE_CHANGED')
   })
 
   it('rejects stale page epochs, out-of-viewport clicks and actions blocked by a page dialog', () => {
@@ -71,6 +79,7 @@ describe('BrowserControlInput', () => {
     expect(() => accept(click, { ...page, viewport: null })).toThrow('BROWSER_PAGE_CHANGED')
     const alert = { ...page, dialog: { type: 'alert' as const, message: '您好' } }
     expect(() => accept(click, alert)).toThrow('BROWSER_BUSY')
+    expect(() => accept({ kind: 'resize', width: 960, height: 720 }, alert)).toThrow('BROWSER_BUSY')
     expect(() => accept({ kind: 'dialog', accept: true }, alert)).not.toThrow()
     expect(() => accept({ kind: 'dialog', accept: true, promptText: '测试' }, alert)).toThrow('INVALID_ARGUMENTS')
     expect(() => accept({ kind: 'dialog', accept: true }, page)).toThrow('BROWSER_PAGE_CHANGED')

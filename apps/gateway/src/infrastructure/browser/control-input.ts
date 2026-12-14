@@ -1,4 +1,8 @@
-import { BROWSER_CONTROL_MAX_BYTES, BROWSER_INPUT_TEXT_MAX_BYTES } from '@keiko/protocol/gateway'
+import {
+  BROWSER_CONTROL_MAX_BYTES, BROWSER_INPUT_TEXT_MAX_BYTES,
+  BROWSER_VIEWPORT_MAX_HEIGHT, BROWSER_VIEWPORT_MAX_WIDTH,
+  BROWSER_VIEWPORT_MIN_HEIGHT, BROWSER_VIEWPORT_MIN_WIDTH,
+} from '@keiko/protocol/gateway'
 import type { BrowserControlAction, BrowserControlInput, BrowserPageView } from '@keiko/protocol/gateway'
 import { BrowserAccessError } from './access.js'
 
@@ -112,6 +116,15 @@ function parseAction(action: Fields): BrowserControlAction {
       if (only(action, 'kind', 'accept', 'promptText') && typeof accept === 'boolean' &&
           (promptText === undefined || (accept && (promptText === '' || text(promptText, BROWSER_INPUT_TEXT_MAX_BYTES))))) {
         return { kind, accept, promptText }
+      }
+      break
+    }
+    case 'resize': {
+      const { width, height } = action
+      if (only(action, 'kind', 'width', 'height') &&
+          integer(width, BROWSER_VIEWPORT_MIN_WIDTH, BROWSER_VIEWPORT_MAX_WIDTH) &&
+          integer(height, BROWSER_VIEWPORT_MIN_HEIGHT, BROWSER_VIEWPORT_MAX_HEIGHT)) {
+        return { kind, width, height }
       }
       break
     }

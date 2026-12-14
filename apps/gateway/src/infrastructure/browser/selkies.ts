@@ -1,17 +1,21 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
+import path from 'node:path'
 import type { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { BrowserEnvironmentIssue, BrowserServerSignal } from '@keiko/protocol/gateway'
+import type { BrowserEnvironmentIssue, BrowserServerSignal, BrowserViewport } from '@keiko/protocol/gateway'
 import { checkSelkiesPort, type SelkiesTarget } from './environment.js'
 import {
   groupExists, terminateProcessGroup,
-  type BrowserDiagnosticLogger, type PrivateBrowserDisplay,
+  type BrowserDiagnosticLogger,
 } from './process.js'
-import { SelkiesSignaling, type BrowserMedia, type MediaPeer } from './selkies-signaling.js'
+import {
+  SelkiesSignaling, type BrowserMedia, type MediaPeer, type WaylandBrowserDisplay,
+} from './selkies-signaling.js'
 
 const MAX_OUTPUT_DIAGNOSTIC_CHARS = 4096
+const WAYLAND_SOCKET_NAME = 'wayland-0'
 
 interface BoundedOutputCapture {
   readonly read: () => string
@@ -86,16 +90,16 @@ function attachBoundedOutput(
   }
 }
 
-/** 2.3.0 的 UDP 复用与采集设置。仅绑定私有 Unix socket，不启用额外 TCP 服务。 */
-export function selkiesArgs(target: SelkiesTarget, socketPath: string, display: PrivateBrowserDisplay): string[] {
+/** 2.3.0 的原生 Wayland 合成器、UDP 复用与动态分辨率设置；仅绑定私有 Unix socket，不启用额外 TCP 服务。 */
+export function selkiesArgs(target: SelkiesTarget, socketPath: string): string[] {
   return [
-    '--mode=webrtc', '--enable-dual-mode=false', '--unix-socket=' + socketPath, '--enable-basic-auth=false',
+    '--mode=webrtc', '--enable-dual-mode=true', '--unix-socket=' + socketPath, '--enable-basic-auth=false',
     '--webrtc-udp-mux-port=' + target.udpPort, '--webrtc-public-ip=' + target.publicIp,
     '--webrtc-ice-lite=true', '--webrtc-pacer=true', '--turn-host=', '--turn-shared-secret=', '--stun-host=',
     '--encoder=h264enc', '--framerate=30-30', '--video-bitrate=6000,500-6000', '--rate-control-mode=cbr',
     '--congestion-control=true', '--use-paint-over-quality=true', '--video-paintover-crf=18',
-    '--wayland=false', '--wm=false', '--desktop=false', '--session-switch=false', '--enable-resize=false|locked',
-    '--manual-width=' + display.width, '--manual-height=' + display.height, '--second-screen=false|locked',
+    '--wayland=true', '--wayland-socket-index=0', '--wm=false', '--desktop=false', '--session-switch=false',
+    '--enable-resize=true', '--second-screen=false|locked',
     '--enable-cursors=false|locked', '--enable-clipboard=false', '--enable-binary-clipboard=false|locked',
     '--file-transfers=none', '--gamepad-enabled=false|locked', '--command-enabled=false|locked', '--printing-enabled=false|locked',
     '--enable-sharing=true', '--enable-shared=true', '--enable-collab=false|locked',
@@ -103,33 +107,46 @@ export function selkiesArgs(target: SelkiesTarget, socketPath: string, display: 
   ]
 }
 
-/** 一代私有显示只配一个进程。启动失败、授权故障或异常退出都由浏览器所有者统一回收。 */
+async function isUnixSocket(filePath: string): Promise<boolean> {
+  try {
+    return (await stat(filePath)).isSocket()
+  } catch {
+    return false
+  }
+}
+
+/** 一代托管浏览器独享一个 Selkies 原生 Wayland 媒体进程，由浏览器所有者在 Chrome 之前启动并在之后回收。 */
 export class SelkiesMedia implements BrowserMedia {
   private directory?: string
   private child?: ChildProcess
   private outputCapture?: BoundedOutputCapture
   private signaling?: SelkiesSignaling
+  private viewport: BrowserViewport
   private exited = false
   private stopping = false
   private ready = false
 
   constructor(
     private readonly target: SelkiesTarget,
-    private readonly display: PrivateBrowserDisplay,
+    initialViewport: BrowserViewport,
     private readonly failed: (issue: BrowserEnvironmentIssue) => void,
     private readonly logger?: BrowserDiagnosticLogger,
-  ) {}
+  ) {
+    this.viewport = { width: initialViewport.width, height: initialViewport.height }
+  }
 
-  async start(): Promise<void> {
-    // Linux 的 Unix socket 路径长度有限。独立 0700 目录也隔离应用配置和运行文件。
+  async start(): Promise<WaylandBrowserDisplay> {
+    // Linux 的 Unix socket 路径长度有限；独立 0700 目录同时用作 XDG_RUNTIME_DIR 承载私有 wayland-0 套接字。
     const directory = this.directory = await mkdtemp('/tmp/keiko-rtc-')
-    const socketPath = directory + '/media.sock'
+    const socketPath = path.join(directory, 'media.sock')
+    const waylandSocketPath = path.join(directory, WAYLAND_SOCKET_NAME)
     const master = randomBytes(32).toString('base64url')
-    const child = this.child = spawn(this.target.executable, selkiesArgs(this.target, socketPath, this.display), {
+    const child = this.child = spawn(this.target.executable, selkiesArgs(this.target, socketPath), {
       cwd: directory, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: {
         PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', HOME: directory, XDG_RUNTIME_DIR: directory,
-        DISPLAY: this.display.display, XAUTHORITY: this.display.xauthPath, SELKIES_MASTER_TOKEN: master,
+        DISPLAY_SIZEW: String(this.viewport.width), DISPLAY_SIZEH: String(this.viewport.height),
+        SELKIES_MASTER_TOKEN: master,
       },
     })
     const outputCapture = this.outputCapture = attachBoundedOutput([child.stdout, child.stderr], master)
@@ -168,6 +185,7 @@ export class SelkiesMedia implements BrowserMedia {
     })
     const deadline = performance.now() + 12_000
     let initialized = false
+    let waylandSocketReady = false
     let lastReadyStatus: number | undefined
     let lastError: string | undefined
     while (!this.exited && performance.now() < deadline) {
@@ -180,12 +198,26 @@ export class SelkiesMedia implements BrowserMedia {
         const status = await signaling.readyStatus()
         lastReadyStatus = status
         lastError = undefined
-        if (status === 204 && !this.exited) {
+        waylandSocketReady = await isUnixSocket(waylandSocketPath)
+        if (status === 204 && waylandSocketReady && !this.exited) {
           this.ready = true
-          return
+          try {
+            this.viewport = await signaling.resize(this.viewport)
+          } catch (resizeError) {
+            this.logger?.log('warn', 'ManagedBrowser', 'Selkies 初始化分辨率同步失败，保留目标视口继续启动', {
+              viewport: this.viewport,
+              error: resizeError instanceof Error ? resizeError.message : String(resizeError),
+            })
+          }
+          return {
+            runtimeDir: directory,
+            waylandDisplay: WAYLAND_SOCKET_NAME,
+            width: this.viewport.width,
+            height: this.viewport.height,
+          }
         }
       } catch (error) {
-        // 等待本机 socket 建立和 ICE 复用端口绑定，同时保留最后一次探测错误用于诊断。
+        // 等待本机 socket 建立、Wayland 合成器就绪与 ICE 复用端口绑定，同时保留最后一次探测错误用于诊断。
         lastError = error instanceof Error ? error.message : String(error)
       }
       await delay(100)
@@ -202,6 +234,7 @@ export class SelkiesMedia implements BrowserMedia {
       exitCode,
       signal: signalCode,
       initialized,
+      waylandSocketReady,
       ...(lastReadyStatus !== undefined ? { lastReadyStatus } : {}),
       ...(spawnError ? { spawnError: spawnError.message } : {}),
       ...(lastError ? { lastError } : {}),
@@ -215,6 +248,14 @@ export class SelkiesMedia implements BrowserMedia {
   connect(send: (message: BrowserServerSignal) => void, end: () => void): MediaPeer {
     if (!this.signaling || !this.ready || this.stopping || this.exited) throw new Error('Selkies unavailable')
     return this.signaling.connect(send, end)
+  }
+
+  /** 动态调整 Selkies 原生 Wayland 合成器的输出分辨率，返回实际生效尺寸。 */
+  async resize(viewport: BrowserViewport): Promise<BrowserViewport> {
+    if (!this.signaling || !this.ready || this.stopping || this.exited) throw new Error('Selkies unavailable')
+    const realized = await this.signaling.resize(viewport)
+    this.viewport = realized
+    return realized
   }
 
   async close(): Promise<void> {
