@@ -48,7 +48,7 @@ describe('Selkies 原生 Wayland 与公网入口', () => {
   it('仅使用私有 socket、原生 Wayland 合成器、动态缩放与只读 WebRTC 视频参数', () => {
     const args = selkiesArgs(target, '/local/private.sock')
     expect(args).toEqual(expect.arrayContaining([
-      '--mode=webrtc', '--enable-dual-mode=true', '--unix-socket=/local/private.sock', '--webrtc-udp-mux-port=17369',
+      '--mode=webrtc', '--enable-dual-mode=false', '--unix-socket=/local/private.sock', '--webrtc-udp-mux-port=17369',
       '--webrtc-ice-lite=true', '--webrtc-public-ip=203.0.113.10', '--webrtc-pacer=true', '--turn-host=',
       '--encoder=h264enc', '--framerate=30-30', '--video-bitrate=6000,500-6000', '--congestion-control=true',
       '--use-paint-over-quality=true', '--video-paintover-crf=18',
@@ -102,25 +102,44 @@ it.skipIf(process.platform === 'win32')('探测版本和显式路径，使用原
     const header = '#!' + process.execPath + '\n'
     await writeFile(executablePath, header + "console.log('selkies 2.2.0 (test)')", { mode: 0o700 })
     expect((await detectSelkies({ gatewayPort, settings })).issues).toEqual(['selkies-version-unsupported'])
+    const wsModulePath = createRequire(createRequire(import.meta.url).resolve('@fastify/websocket')).resolve('ws')
     await writeFile(executablePath, header + `
       if (process.argv.includes('--version')) {
         console.log('selkies 2.3.0 (test)')
         process.exit(0)
       }
       const arg = name => process.argv.find(value => value.startsWith('--' + name + '=')).split('=')[1]
-      const { DISPLAY, XAUTHORITY, SELKIES_MASTER_TOKEN, HOME, XDG_RUNTIME_DIR, DISPLAY_SIZEW, DISPLAY_SIZEH } = process.env
+      const { DISPLAY, XAUTHORITY, SELKIES_MASTER_TOKEN, HOME, XDG_RUNTIME_DIR } = process.env
       if (DISPLAY || XAUTHORITY || !SELKIES_MASTER_TOKEN ||
-          HOME !== XDG_RUNTIME_DIR || DISPLAY_SIZEW !== '1024' || DISPLAY_SIZEH !== '768' ||
+          HOME !== XDG_RUNTIME_DIR ||
           process.argv.join(' ').includes(SELKIES_MASTER_TOKEN)) process.exit(1)
       require('node:net').createServer().listen(XDG_RUNTIME_DIR + '/wayland-0')
+      const { WebSocketServer } = require(${JSON.stringify(wsModulePath)})
       const udp = require('node:dgram').createSocket('udp4')
       udp.bind(Number(arg('webrtc-udp-mux-port')), '127.0.0.1', () => {
-        require('node:http').createServer((request, response) => {
+        const server = require('node:http').createServer((request, response) => {
           if (request.headers.authorization !== 'Bearer ' + SELKIES_MASTER_TOKEN) response.writeHead(401).end()
           else if (request.url === '/api/tokens') response.writeHead(200).end()
           else if (request.url === '/api/webrtc/signaling') response.writeHead(204).end()
           else response.writeHead(403).end()
-        }).listen(arg('unix-socket'))
+        })
+        const wss = new WebSocketServer({ noServer: true })
+        server.on('upgrade', (request, socket, head) => {
+          if (request.url === '/api/webrtc/signaling') {
+            wss.handleUpgrade(request, socket, head, ws => wss.emit('connection', ws))
+          } else socket.destroy()
+        })
+        wss.on('connection', ws => {
+          ws.on('message', bytes => {
+            const text = bytes.toString()
+            if (text.startsWith('HELLO client ')) ws.send('HELLO')
+            else if (text === 'SESSION server') {
+              ws.send('SESSION_OK prime-1')
+              ws.send('prime-1 ' + JSON.stringify({ sdp: { type: 'offer', sdp: 'v=0\\r\\n' } }))
+            }
+          })
+        })
+        server.listen(arg('unix-socket'))
       })
     `)
     const found = await detectSelkies({ gatewayPort, settings })
@@ -141,15 +160,13 @@ it.skipIf(process.platform === 'win32')('探测版本和显式路径，使用原
   }
 }, 20_000)
 
-it.skipIf(process.platform === 'win32')('经真实 Unix Socket 认证和协商两个 viewer、通过短期内部控制令牌动态 resize 并立即撤销', async () => {
+it.skipIf(process.platform === 'win32')('经真实 Unix Socket 保持键鼠哨兵、预热初始视口并按角色区分 viewer 与 controller 信令', async () => {
   const directory = await mkdtemp('/tmp/keiko-rtc-test-')
   const socketPath = directory + '/media.sock'
   const master = 'mock-master'
   const tokens: Record<string, { role: string; slot: null; mk_control?: boolean }>[] = []
   const hellos: Record<string, unknown>[] = []
   const answers: string[] = []
-  const resizeCommands: string[] = []
-  const resizeQueryTokens: string[] = []
   let reject = false
   const server = createServer((request, response) => {
     if (request.headers.authorization !== 'Bearer ' + master) return response.writeHead(401).end()
@@ -166,13 +183,10 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 认证和协商�
   })
   const { WebSocketServer } = createRequire(createRequire(import.meta.url).resolve('@fastify/websocket'))('ws') as typeof import('ws')
   const signalingWs = new WebSocketServer({ noServer: true })
-  const dataWs = new WebSocketServer({ noServer: true })
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url ?? '/', 'http://localhost')
     if (url.pathname === '/api/webrtc/signaling') {
       signalingWs.handleUpgrade(request, socket, head, ws => signalingWs.emit('connection', ws, request))
-    } else if (url.pathname === '/api/websockets') {
-      dataWs.handleUpgrade(request, socket, head, ws => dataWs.emit('connection', ws, request))
     } else {
       socket.destroy()
     }
@@ -190,84 +204,81 @@ it.skipIf(process.platform === 'win32')('经真实 Unix Socket 认证和协商�
       } else answers.push(text)
     })
   })
-  dataWs.on('connection', (socket, request) => {
-    const url = new URL(request.url ?? '/', 'http://localhost')
-    const presented = url.searchParams.get('token') ?? ''
-    resizeQueryTokens.push(presented)
-    let firstCommand = true
-    socket.on('message', bytes => {
-      const text = bytes.toString()
-      resizeCommands.push(text)
-      if (firstCommand) {
-        firstCommand = false
-        // 先广播旧分辨率，验证客户端补发目标指令并等待最终分辨率确认。
-        socket.send(JSON.stringify({ type: 'stream_resolution', width: 1280, height: 800 }))
-        return
-      }
-      const match = /^r,(\d+)x(\d+)$/.exec(text)
-      if (match) {
-        socket.send(JSON.stringify({ type: 'stream_resolution', width: Number(match[1]), height: Number(match[2]) }))
-      }
-    })
-  })
   const failed = vi.fn()
   const signaling = new SelkiesSignaling(socketPath, master, target, failed)
   try {
     server.listen(socketPath)
     await once(server, 'listening')
     await signaling.initialize()
-    expect(tokens).toEqual([{}])
+    // 初始授权表始终包含未下发的 mk_control 哨兵，锁死所有真实对端的键鼠权限。
+    expect(tokens).toHaveLength(1)
+    const [sentinelToken, sentinelEntry] = Object.entries(tokens[0]!)[0]!
+    expect(Object.keys(tokens[0]!)).toHaveLength(1)
+    expect(sentinelEntry).toEqual({ role: 'controller', slot: null, mk_control: true })
     expect(await signaling.ready()).toBe(true)
+
+    // 首次推流前经 WebRTC 信令握手预热初始视口，完成后立即撤销临时令牌并保留哨兵。
+    const primed = await signaling.primeInitialViewport({ width: 960, height: 720 })
+    expect(primed).toEqual({ width: 960, height: 720 })
+    expect(hellos).toHaveLength(1)
+    const primeHello = hellos[0]!
+    expect(primeHello).toMatchObject({
+      client_type: 'controller',
+      client_slot: -1,
+      display_id: 'primary',
+      page_size: [960, 720],
+    })
+    const primeToken = String(primeHello.client_token)
+    expect(primeToken).not.toBe(sentinelToken)
+    expect(tokens.at(-2)![primeToken]).toEqual({ role: 'controller', slot: null })
+    expect(tokens.at(-1)).toEqual({ [sentinelToken]: { role: 'controller', slot: null, mk_control: true } })
+
     const signals: BrowserServerSignal[] = []
-    const first = signaling.connect(message => signals.push(message), vi.fn())
-    const secondEnd = vi.fn()
-    const second = signaling.connect(message => signals.push(message), secondEnd)
+    const viewer = signaling.connect(message => signals.push(message), vi.fn())
+    const controllerEnd = vi.fn()
+    const controller = signaling.connect(
+      message => signals.push(message),
+      controllerEnd,
+      { role: 'controller', initialViewport: { width: 960, height: 720 } },
+    )
+    expect(signaling.hasControllerPeer()).toBe(true)
     await vi.waitFor(() => expect(signals).toHaveLength(4))
-    expect(hellos).toHaveLength(2)
-    const all = tokens.at(-1)!
-    expect(Object.keys(all)).toHaveLength(2)
-    for (const hello of hellos) {
-      expect(hello).toMatchObject({ client_type: 'viewer', client_strict_viewer: true, client_slot: -1, display_id: 'primary' })
-      expect(all[String(hello.client_token)]).toEqual({ role: 'viewer', slot: null })
-    }
+    expect(hellos).toHaveLength(3)
+    const activeTokens = tokens.at(-1)!
+    expect(Object.keys(activeTokens)).toHaveLength(3)
+    expect(activeTokens[sentinelToken]).toEqual({ role: 'controller', slot: null, mk_control: true })
+    const viewerHello = hellos.find(item => item.client_type === 'viewer')
+    const controllerHello = hellos.slice(1).find(item => item.client_type === 'controller')
+    expect(viewerHello).toMatchObject({ client_type: 'viewer', client_strict_viewer: true, client_slot: -1, display_id: 'primary' })
+    expect(controllerHello).toMatchObject({ client_type: 'controller', client_slot: -1, display_id: 'primary', page_size: [960, 720] })
+    expect(controllerHello?.client_strict_viewer).toBeUndefined()
+    expect(activeTokens[String(viewerHello!.client_token)]).toEqual({ role: 'viewer', slot: null })
+    expect(activeTokens[String(controllerHello!.client_token)]).toEqual({ role: 'controller', slot: null })
     expect(JSON.stringify(signals)).not.toMatch(/client_token|mock-master|192\.168|server-11/)
     expect(signals).toContainEqual({ type: 'ice', ice: { candidate: mapped, sdpMLineIndex: 0 } })
+
     const answer = { type: 'answer', sdp: 'v=0\r\n' }
-    second.receive(JSON.stringify(answer))
-    second.receive(JSON.stringify({ type: 'ice', ice: { candidate, sdpMid: '0' } }))
+    controller.receive(JSON.stringify(answer))
+    controller.receive(JSON.stringify({ type: 'ice', ice: { candidate, sdpMid: '0' } }))
     await vi.waitFor(() => expect(answers).toEqual([
       'server-11 ' + JSON.stringify({ sdp: answer }),
       'server-11 ' + JSON.stringify({ ice: { candidate, sdpMid: '0' } }),
     ]))
-    expect(() => second.receive(JSON.stringify(answer))).toThrow()
+    expect(() => controller.receive(JSON.stringify(answer))).toThrow()
 
-    // 动态缩放期间短暂授予 controller(mk_control=false) 令牌，完成后立即撤销且不中断已有 viewer。
-    const realized = await signaling.resize({ width: 960, height: 720 })
-    expect(realized).toEqual({ width: 960, height: 720 })
-    expect(resizeCommands).toEqual(['r,960x720', 'r,960x720'])
-    const controlToken = resizeQueryTokens[0]!
-    expect(controlToken.length).toBeGreaterThan(16)
-    const duringResize = tokens.at(-2)!
-    expect(duringResize[controlToken]).toEqual({ role: 'controller', slot: null, mk_control: false })
-    expect(Object.keys(duringResize)).toHaveLength(3)
-    const afterResize = tokens.at(-1)!
-    expect(afterResize[controlToken]).toBeUndefined()
-    expect(Object.keys(afterResize)).toHaveLength(2)
-    expect(secondEnd).not.toHaveBeenCalled()
-
-    first.close()
-    await vi.waitFor(() => expect(Object.keys(tokens.at(-1)!)).toHaveLength(1))
-    expect(secondEnd).not.toHaveBeenCalled()
+    viewer.close()
+    await vi.waitFor(() => expect(Object.keys(tokens.at(-1)!)).toHaveLength(2))
+    expect(signaling.hasControllerPeer()).toBe(true)
+    expect(controllerEnd).not.toHaveBeenCalled()
     reject = true
-    second.close()
+    controller.close()
+    expect(signaling.hasControllerPeer()).toBe(false)
     await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce())
     expect(() => signaling.connect(vi.fn(), vi.fn())).toThrow()
   } finally {
     signaling.close()
     for (const client of signalingWs.clients) client.terminate()
-    for (const client of dataWs.clients) client.terminate()
     signalingWs.close()
-    dataWs.close()
     await new Promise<void>(resolve => server.close(() => resolve()))
     await rm(directory, { force: true, recursive: true })
   }

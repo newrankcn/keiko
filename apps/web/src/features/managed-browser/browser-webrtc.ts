@@ -64,12 +64,22 @@ export function playBrowserVideo(video: HTMLVideoElement, options: BrowserVideoO
   const controller = new AbortController()
   const { signal } = controller
   let signaling: BrowserSignalingConnection | undefined
+  let inputChannel: RTCDataChannel | undefined
+  let pendingResize: string | undefined
   let disconnect: ReturnType<typeof setTimeout> | undefined
+  const flushResize = () => {
+    if (signal.aborted || !pendingResize || inputChannel?.readyState !== 'open') return
+    const command = pendingResize
+    pendingResize = undefined
+    try { inputChannel.send(command) } catch { /* 通道瞬断时交由重连或下次视口同步恢复。 */ }
+  }
   const close = () => {
     if (signal.aborted) return
     controller.abort()
     clearTimeout(firstFrame)
     clearTimeout(disconnect)
+    pendingResize = undefined
+    inputChannel = undefined
     signaling?.close()
     peer.close()
     video.srcObject = null
@@ -88,6 +98,13 @@ export function playBrowserVideo(video: HTMLVideoElement, options: BrowserVideoO
     if (peer.iceConnectionState === 'disconnected') disconnect = setTimeout(() => fail(udpError), 2500)
   }
   peer.onconnectionstatechange = () => { if (peer.connectionState === 'failed') fail(udpError) }
+  peer.ondatachannel = ({ channel }) => {
+    if (signal.aborted || channel.label !== 'input') return
+    inputChannel = channel
+    channel.onopen = flushResize
+    channel.onclose = () => { if (inputChannel === channel) inputChannel = undefined }
+    if (channel.readyState === 'open') flushResize()
+  }
   peer.ontrack = ({ track, receiver }) => {
     if (signal.aborted || track.kind !== 'video') return
     try {
@@ -111,5 +128,11 @@ export function playBrowserVideo(video: HTMLVideoElement, options: BrowserVideoO
     peer, close,
     presented() { clearTimeout(firstFrame) },
     refresh() { fail('网页切换后未收到新画面。') },
+    /** 仅控制端调用：通过 Selkies WebRTC `input` 数据通道发送 `r,<W>x<H>` 驱动 Wayland 实时缩放。 */
+    resize(width: number, height: number) {
+      if (signal.aborted || !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) return
+      pendingResize = `r,${width}x${height}`
+      flushResize()
+    },
   }
 }

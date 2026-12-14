@@ -11,7 +11,7 @@ import {
   type BrowserDiagnosticLogger,
 } from './process.js'
 import {
-  SelkiesSignaling, type BrowserMedia, type MediaPeer, type WaylandBrowserDisplay,
+  SelkiesSignaling, type BrowserMedia, type MediaConnectOptions, type MediaPeer, type WaylandBrowserDisplay,
 } from './selkies-signaling.js'
 
 const MAX_OUTPUT_DIAGNOSTIC_CHARS = 4096
@@ -93,7 +93,7 @@ function attachBoundedOutput(
 /** 2.3.0 的原生 Wayland 合成器、UDP 复用与动态分辨率设置；仅绑定私有 Unix socket，不启用额外 TCP 服务。 */
 export function selkiesArgs(target: SelkiesTarget, socketPath: string): string[] {
   return [
-    '--mode=webrtc', '--enable-dual-mode=true', '--unix-socket=' + socketPath, '--enable-basic-auth=false',
+    '--mode=webrtc', '--enable-dual-mode=false', '--unix-socket=' + socketPath, '--enable-basic-auth=false',
     '--webrtc-udp-mux-port=' + target.udpPort, '--webrtc-public-ip=' + target.publicIp,
     '--webrtc-ice-lite=true', '--webrtc-pacer=true', '--turn-host=', '--turn-shared-secret=', '--stun-host=',
     '--encoder=h264enc', '--framerate=30-30', '--video-bitrate=6000,500-6000', '--rate-control-mode=cbr',
@@ -145,7 +145,6 @@ export class SelkiesMedia implements BrowserMedia {
       cwd: directory, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: {
         PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', HOME: directory, XDG_RUNTIME_DIR: directory,
-        DISPLAY_SIZEW: String(this.viewport.width), DISPLAY_SIZEH: String(this.viewport.height),
         SELKIES_MASTER_TOKEN: master,
       },
     })
@@ -202,13 +201,14 @@ export class SelkiesMedia implements BrowserMedia {
         if (status === 204 && waylandSocketReady && !this.exited) {
           this.ready = true
           try {
-            this.viewport = await signaling.resize(this.viewport)
-          } catch (resizeError) {
-            this.logger?.log('warn', 'ManagedBrowser', 'Selkies 初始化分辨率同步失败，保留目标视口继续启动', {
+            this.viewport = await signaling.primeInitialViewport(this.viewport)
+          } catch (primeError) {
+            this.logger?.log('warn', 'ManagedBrowser', 'Selkies 初始视口信令预热失败，保留目标视口继续启动', {
               viewport: this.viewport,
-              error: resizeError instanceof Error ? resizeError.message : String(resizeError),
+              error: primeError instanceof Error ? primeError.message : String(primeError),
             })
           }
+          if (this.exited) break
           return {
             runtimeDir: directory,
             waylandDisplay: WAYLAND_SOCKET_NAME,
@@ -245,17 +245,31 @@ export class SelkiesMedia implements BrowserMedia {
     throw new Error('Selkies failed to start')
   }
 
-  connect(send: (message: BrowserServerSignal) => void, end: () => void): MediaPeer {
+  connect(send: (message: BrowserServerSignal) => void, end: () => void, options?: MediaConnectOptions): MediaPeer {
     if (!this.signaling || !this.ready || this.stopping || this.exited) throw new Error('Selkies unavailable')
-    return this.signaling.connect(send, end)
+    return this.signaling.connect(send, end, options)
   }
 
-  /** 动态调整 Selkies 原生 Wayland 合成器的输出分辨率，返回实际生效尺寸。 */
+  /**
+   * 同步目标视口：尚无在线控制端时通过 WebRTC 信令握手预热主屏几何；
+   * 已有在线控制端时直接返回规范化视口，由该控制端的 WebRTC `input` 通道下发 `r,<W>x<H>` 完成实时缩放。
+   */
   async resize(viewport: BrowserViewport): Promise<BrowserViewport> {
     if (!this.signaling || !this.ready || this.stopping || this.exited) throw new Error('Selkies unavailable')
-    const realized = await this.signaling.resize(viewport)
-    this.viewport = realized
-    return realized
+    const target = { width: viewport.width, height: viewport.height }
+    if (!this.signaling.hasControllerPeer()) {
+      try {
+        this.viewport = await this.signaling.primeInitialViewport(target)
+        return this.viewport
+      } catch (primeError) {
+        this.logger?.log('warn', 'ManagedBrowser', 'Selkies 预热视口同步失败，将在控制端接入后继续对齐', {
+          viewport: target,
+          error: primeError instanceof Error ? primeError.message : String(primeError),
+        })
+      }
+    }
+    this.viewport = target
+    return this.viewport
   }
 
   async close(): Promise<void> {

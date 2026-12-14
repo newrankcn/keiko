@@ -74,6 +74,58 @@ describe('WebRTC 观看', () => {
     expect(peerClose).toHaveBeenCalledTimes(2)
   })
 
+  it('通过 input DataChannel 排队并在打开后发送 r,<W>x<H>，忽略其他通道且关闭后不再发送', () => {
+    const peerClose = vi.fn()
+    vi.stubGlobal('RTCPeerConnection', class {
+      close = peerClose
+      ondatachannel?: (event: { channel: RTCDataChannel }) => void
+    })
+    const video = { srcObject: null } as HTMLVideoElement
+    const playback = playBrowserVideo(video, {
+      publicPort: 443,
+      failed: vi.fn(),
+      connect: async () => ({ send: () => true, close: vi.fn() }),
+    })
+    const peer = playback.peer as unknown as { ondatachannel?: (event: { channel: RTCDataChannel }) => void }
+    // 建连前连续调用 resize 时仅保留最新目标，等待 input 通道打开后统一发送。
+    playback.resize(640, 960)
+    playback.resize(720, 1000)
+
+    const pointerSend = vi.fn()
+    peer.ondatachannel?.({
+      channel: { label: 'pointer', readyState: 'open', send: pointerSend } as unknown as RTCDataChannel,
+    })
+    expect(pointerSend).not.toHaveBeenCalled()
+
+    const inputSend = vi.fn()
+    const inputChannel: {
+      label: string
+      readyState: RTCDataChannelState
+      send: typeof inputSend
+      onopen: (() => void) | null
+      onclose: (() => void) | null
+    } = {
+      label: 'input',
+      readyState: 'connecting',
+      send: inputSend,
+      onopen: null,
+      onclose: null,
+    }
+    peer.ondatachannel?.({ channel: inputChannel as unknown as RTCDataChannel })
+    expect(inputSend).not.toHaveBeenCalled()
+
+    inputChannel.readyState = 'open'
+    inputChannel.onopen?.()
+    expect(inputSend).toHaveBeenCalledExactlyOnceWith('r,720x1000')
+
+    playback.resize(1280, 800)
+    expect(inputSend).toHaveBeenNthCalledWith(2, 'r,1280x800')
+
+    playback.close()
+    playback.resize(800, 600)
+    expect(inputSend).toHaveBeenCalledTimes(2)
+  })
+
   it('根据实际 ICE 路径和两次采样差值报告帧率、网络和解码指标', () => {
     const report = new Map<string, unknown>([
       ['transport', { type: 'transport', selectedCandidatePairId: 'pair' }],

@@ -78,7 +78,11 @@ export function useManagedBrowser(canOperate: boolean) {
   const connected = running && canPlay && connectedStream?.retry === retry && connectedStream.leaseEpoch === leaseEpoch
 
   const media = useBrowserWebRtc(
-    clientId, connected && webRtc ? connectedStream : undefined, state?.page, state?.environment?.selkies?.publicPort,
+    clientId,
+    connected && webRtc ? connectedStream : undefined,
+    state?.page,
+    state?.environment?.selkies?.publicPort,
+    Boolean(connected && writer),
   )
 
   useEffect(() => {

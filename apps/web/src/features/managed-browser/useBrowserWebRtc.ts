@@ -18,6 +18,7 @@ export function useBrowserWebRtc(
   connection: { leaseEpoch?: number; retry: number } | undefined,
   page: BrowserPageView | undefined,
   publicPort: number | undefined,
+  canResize = false,
 ) {
   const video = useRef<HTMLVideoElement>(null)
   const [playback, setPlayback] = useState<Playback>()
@@ -71,6 +72,12 @@ export function useBrowserWebRtc(
       current?.close()
     }
   }, [clientId, connection, tabId, hasViewport, publicPort])
+
+  // 仅控制端通过 Selkies WebRTC input 通道同步权威视口；建连后首次补发也是幂等对齐保障。
+  useLayoutEffect(() => {
+    if (!playback || !canResize || !width || !height) return
+    playback.resize(width, height)
+  }, [playback, canResize, width, height])
 
   useLayoutEffect(() => {
     const node = video.current
@@ -145,8 +152,8 @@ export function useBrowserWebRtc(
       node.addEventListener('loadeddata', checkFrame, { once: true })
       node.addEventListener('timeupdate', checkFrame)
     }
-    // 静态页可能已在 SSE 前完成精修，必要时重连以索取新关键帧。
-    if (node.readyState >= 2) refresh = setTimeout(playback.refresh, 1800)
+    // 静态页可能已在 SSE 前完成精修，或 Wayland 缩放重启编码期间短暂停帧，超时后重连以索取新关键帧。
+    if (node.readyState >= 2) refresh = setTimeout(playback.refresh, 2500)
     return () => {
       cancelled = true
       clearTimeout(refresh)
