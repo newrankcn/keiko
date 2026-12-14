@@ -22,7 +22,23 @@ const fixture = `<!doctype html><meta charset="utf-8"><title>Keiko CDP probe</ti
 <p><span id="selection">Keiko browser drag selection regression sample.</span></p>
 <button id="prompt">打开网页对话框</button>
 <a id="popup" href="/popup" target="_blank" rel="opener">打开新标签</a>
+<canvas id="ink" width="200" height="80" style="display:block;touch-action:none"></canvas>
 <script>
+  const ink = document.querySelector('#ink');
+  const brush = ink.getContext('2d');
+  brush.lineWidth = 6;
+  brush.lineCap = 'round';
+  ink.onpointerdown = event => {
+    ink.dataset.down = String(event.pressure);
+    brush.beginPath();
+    brush.moveTo(event.offsetX, event.offsetY);
+  };
+  ink.onpointermove = event => {
+    if (!(event.buttons & 1) || event.pressure !== 0.5) return;
+    brush.lineTo(event.offsetX, event.offsetY);
+    brush.stroke();
+  };
+  ink.onpointerup = event => { ink.dataset.up = String(event.pressure); };
   const range = document.querySelector('#range');
   range.oninput = () => {
     range.dataset.inputs = String(Number(range.dataset.inputs) + 1);
@@ -151,7 +167,7 @@ async function dragPage(cdp, sessionId, start, targets, verifyMove) {
       abort.signal.throwIfAborted()
       point = target
       await sendBrowserPageInput(cdp, sessionId, { kind: 'pointer', phase: 'move', buttons: 1, modifiers: 0, ...point })
-      await verifyMove()
+      await verifyMove(point)
     }
   } finally {
     await sendBrowserPageInput(cdp, sessionId, {
@@ -160,9 +176,9 @@ async function dragPage(cdp, sessionId, start, targets, verifyMove) {
   }
 }
 
-/** 在固定本地页断言滑块和文本选区在松开前持续变化，释放后悬停不再拖动。 */
+/** 在固定本地页断言滑块、文本选区和 Canvas 在松开前持续变化，释放后悬停不再拖动。 */
 async function verifyPageDrag(cdp, sessionId) {
-  const [range, text] = await evaluate(cdp, sessionId, `['range', 'selection'].map(id => {
+  const [range, text, ink] = await evaluate(cdp, sessionId, `['range', 'selection', 'ink'].map(id => {
     const { x, y, width, height } = document.getElementById(id).getBoundingClientRect();
     return { x, y, width, height };
   })`)
@@ -195,7 +211,17 @@ async function verifyPageDrag(cdp, sessionId) {
     kind: 'pointer', phase: 'move', buttons: 0, modifiers: 0, ...pointAt(text, 0.95),
   })
   assert.equal(await evaluate(cdp, sessionId, selectionExpression), selection, '松开后悬停继续改变了文本选区')
-  return { rangeDrag: true, rangeInputEvents: rangeState.inputEvents, textSelectionDrag: true, dragRelease: true }
+  // 画折线并逐段查验实际像素，不能只检查 CDP 是否已应答。
+  const vertices = [[10, 60], [70, 20], [130, 60], [190, 20]].map(([x, y]) => ({ x: ink.x + x, y: ink.y + y }))
+  await dragPage(cdp, sessionId, vertices[0], vertices.slice(1), async point => {
+    await waitFor(() => evaluate(cdp, sessionId, `(() => {
+      const canvas = document.querySelector('#ink');
+      const pixel = canvas.getContext('2d').getImageData(${point.x - ink.x}, ${point.y - ink.y}, 1, 1);
+      return canvas.dataset.down === '0.5' && !canvas.dataset.up && pixel.data[3] > 0;
+    })()`), '按住移动时 Canvas 未持续落笔或鼠标压力不正确', abort.signal)
+  })
+  assert.equal(await evaluate(cdp, sessionId, 'document.querySelector("#ink").dataset.up'), '0', '松键后鼠标压力未归零')
+  return { rangeDrag: true, rangeInputEvents: rangeState.inputEvents, textSelectionDrag: true, canvasDrag: true, dragRelease: true }
 }
 
 /** 在固定本地页验证键盘、Unicode 文本、对话框、持续拖拽和滚轮的实际效果。 */

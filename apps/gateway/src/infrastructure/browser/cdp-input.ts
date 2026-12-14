@@ -77,6 +77,8 @@ export async function sendBrowserPageInput(cdp: Pick<BrowserCdpTransport, 'send'
       }
       await cdp.send('Input.dispatchMouseEvent', {
         type, x: action.x, y: action.y, button, buttons: action.buttons,
+        // CDP 省略 force 时传入 0，不会触发 Blink 的鼠标默认压力；依赖 pressure 的画笔因此可能断笔。
+        force: action.buttons ? 0.5 : 0,
         clickCount: action.phase === 'move' ? undefined : action.clickCount ?? 1, modifiers: action.modifiers,
       }, sessionId)
       return

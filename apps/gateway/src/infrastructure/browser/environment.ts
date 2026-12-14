@@ -5,7 +5,7 @@ import { homedir, release } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import {
-  BROWSER_SELKIES_DEFAULT_MAX_BITRATE_KBPS,
+  BROWSER_SELKIES_TOTAL_BUDGET_KBPS,
   type BrowserCandidateView, type BrowserEnvironmentDiagnostics,
   type BrowserEnvironmentIssue, type BrowserProduct, type BrowserSelectionView, type BrowserSelkiesSettings,
 } from '@keiko/protocol/gateway'
@@ -66,10 +66,9 @@ export interface SelkiesProbe {
   readonly settings?: BrowserSelkiesSettings
 }
 
-/** 已校验的本机 Selkies 可执行文件与总公网出口带宽硬上限（kbps）。 */
+/** 已校验的本机 Selkies 可执行文件；码率由应用统一管理。 */
 export interface SelkiesTarget {
   readonly executable: string
-  readonly maxBitrateKbps: number
 }
 
 /** 内部探测结果：同时包含对外脱敏诊断与内部候选可执行路径。 */
@@ -354,7 +353,6 @@ async function inspectLinuxExecutable(
 
 /** 只接受 2.3.0 的原生 Wayland 与 WebSockets 协议，显式路径失败不改选其他版本。 */
 export async function detectSelkies({ settings }: SelkiesProbe = {}) {
-  const maxBitrateKbps = settings?.maxBitrateKbps ?? BROWSER_SELKIES_DEFAULT_MAX_BITRATE_KBPS
   const issues: BrowserEnvironmentIssue[] = []
   let version: string | null = null
   let target: SelkiesTarget | undefined
@@ -372,13 +370,13 @@ export async function detectSelkies({ settings }: SelkiesProbe = {}) {
       version ??= detectedVersion
       if (detectedVersion !== '2.3.0') continue
       version = detectedVersion
-      target = { executable, maxBitrateKbps }
+      target = { executable }
       break
     } catch { /* 继续探测标准安装位置。 */ }
   }
   if (!version) issues.push('selkies-not-found')
   else if (version !== '2.3.0') issues.push('selkies-version-unsupported')
-  return { target, issues, diagnostics: { version, maxBitrateKbps } }
+  return { target, issues, diagnostics: { version, maxBitrateKbps: BROWSER_SELKIES_TOTAL_BUDGET_KBPS } }
 }
 
 async function discoverLinuxBrowser(

@@ -80,7 +80,7 @@ describe('浏览器开发页来源', () => {
       resize: async viewport => viewport,
       attachViewer(callbacks) {
         attached = callbacks
-        callbacks.onStats?.({ type: 'stats', targetBitrateKbps: 4400, maxBitrateKbps: 5000, viewerCount: 1 })
+        callbacks.onStats?.({ type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1 })
         return { ackFrame, close }
       },
     })
@@ -104,7 +104,7 @@ describe('浏览器开发页来源', () => {
     try {
       expect(browser.state.viewerCount).toBe(1)
       await vi.waitFor(() => expect(receivedText).toContain(JSON.stringify({
-        type: 'stats', targetBitrateKbps: 4400, maxBitrateKbps: 5000, viewerCount: 1,
+        type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1,
       })))
       attached?.onFrame({
         keyFrame: true, frameId: 9, width: 1280, height: 800, stripeY: 0, payload: Buffer.from([0, 0, 0, 1, 0x67]),

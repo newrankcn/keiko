@@ -4,14 +4,17 @@ import { createRequire } from 'node:module'
 import type { RawData, WebSocket } from 'ws'
 import {
   BROWSER_BINARY_FRAME_PADDING, BROWSER_BINARY_FRAME_VIDEO, BROWSER_VIDEO_FRAME_HEADER_BYTES,
+  BROWSER_SELKIES_PER_VIEWER_MAX_KBPS, BROWSER_SELKIES_TOTAL_BUDGET_KBPS,
   type BrowserStreamStats, type BrowserViewport,
 } from '@keiko/protocol/gateway'
 
 const WEBSOCKETS_PATH = '/api/websockets'
 const HEALTH_PATH = '/api/health'
 const SELKIES_VIDEO_HEADER_BYTES = 12
-const MIN_VIDEO_BITRATE_KBPS = 400
-const VIDEO_BUDGET_RATIO = 0.88
+/** Selkies 启动范围和动态分配共用的最低视频编码码率。 */
+export const MIN_VIDEO_BITRATE_KBPS = 400
+// 总预算中预留约 12% 给协议与控制消息；关键帧和测速填充仍可能产生瞬时峰值。
+const VIDEO_BUDGET_KBPS = Math.floor(BROWSER_SELKIES_TOTAL_BUDGET_KBPS * 0.88)
 const CONTROL_SYNC_TIMEOUT_MS = 2500
 
 /** Selkies 原生 Wayland 合成器提供的独占显示上下文；仅在当前受管进程代际内有效。 */
@@ -66,18 +69,10 @@ interface ActiveViewer {
   readonly close: () => void
 }
 
-/**
- * 计算整机视频编码总预算（kbps）：在总公网出口硬顶内预留约 12% 给 TLS/TCP/WS 帧头与控制面，
- * 确保实际出站流量严格不突破用户设定的总上限（默认 5000 kbps → 4400 kbps）。
- */
-export function computeSelkiesVideoBudgetKbps(maxBitrateKbps: number): number {
-  return Math.max(MIN_VIDEO_BITRATE_KBPS, Math.floor(maxBitrateKbps * VIDEO_BUDGET_RATIO))
-}
-
-/** 按在线观看人数均分单路 CBR 码率硬上限，保持 Selkies 原生拥塞控制在安全上限内自适应。 */
-export function computeSelkiesPerViewerBitrateKbps(maxBitrateKbps: number, viewerCount: number): number {
-  const budget = computeSelkiesVideoBudgetKbps(maxBitrateKbps)
-  return Math.max(MIN_VIDEO_BITRATE_KBPS, Math.floor(budget / Math.max(1, viewerCount)))
+/** 进程启动、重连和人数变化共用单路 CBR 上限；无观看者时按单人预算初始化。 */
+export function computeSelkiesPerViewerBitrateKbps(viewerCount: number): number {
+  const share = Math.floor(VIDEO_BUDGET_KBPS / Math.max(1, viewerCount))
+  return Math.min(BROWSER_SELKIES_PER_VIEWER_MAX_KBPS, Math.max(MIN_VIDEO_BITRATE_KBPS, share))
 }
 
 /**
@@ -174,7 +169,7 @@ function parseStreamResolution(text: string): BrowserViewport | undefined {
  * Selkies 2.3.0 WebSockets 极薄代理桥接：
  * - 保留 Selkies 原生 `--congestion-control=true`，透传每个浏览器的真实 `CLIENT_FRAME_ACK`；
  * - 客户端永不直连 Selkies，也无法透传任意键鼠/剪贴板/命令；
- * - Gateway 仅在视口变更或观看人数变化时下发 `r,<W>x<H>` 与 `vb,<kbps>`，保证整机出站不超总上限。
+ * - Gateway 在初次连接、重连、视口变更或观看人数变化时下发 `r,<W>x<H>` 与 `vb,<kbps>`，按应用预算调整编码上限。
  */
 export class SelkiesStreamBridge {
   /** 永久保留且绝不下发的键鼠占位令牌，纵深防御确保所有代理连接均无键鼠/剪贴板/命令权限。 */
@@ -196,12 +191,11 @@ export class SelkiesStreamBridge {
   constructor(
     private readonly socketPath: string,
     private readonly master: string,
-    private readonly maxBitrateKbps: number,
     initialViewport: BrowserViewport,
     private readonly failed: () => void,
   ) {
     this.viewport = { width: initialViewport.width, height: initialViewport.height }
-    this.targetBitrateKbps = computeSelkiesPerViewerBitrateKbps(maxBitrateKbps, 1)
+    this.targetBitrateKbps = computeSelkiesPerViewerBitrateKbps(1)
     this.lastAppliedBitrateKbps = this.targetBitrateKbps
   }
 
@@ -360,7 +354,7 @@ export class SelkiesStreamBridge {
     const stats: BrowserStreamStats = {
       type: 'stats',
       targetBitrateKbps: this.targetBitrateKbps,
-      maxBitrateKbps: this.maxBitrateKbps,
+      maxBitrateKbps: BROWSER_SELKIES_TOTAL_BUDGET_KBPS,
       viewerCount: this.viewers.size,
     }
     for (const viewer of this.viewers.values()) {
@@ -370,7 +364,7 @@ export class SelkiesStreamBridge {
   }
 
   private updateBitrateForViewerCount(forceApply = false): void {
-    const next = computeSelkiesPerViewerBitrateKbps(this.maxBitrateKbps, Math.max(1, this.viewers.size))
+    const next = computeSelkiesPerViewerBitrateKbps(this.viewers.size)
     const changed = next !== this.targetBitrateKbps
     this.targetBitrateKbps = next
     if (changed || forceApply || next !== this.lastAppliedBitrateKbps) {
@@ -389,7 +383,7 @@ export class SelkiesStreamBridge {
    * 为单个观看端挂载本机代理 WS：
    * - 下行仅提取 `0x04` H.264 帧与 `0x07` 测速填充包；
    * - 上行仅透传浏览器真实 `CLIENT_FRAME_ACK <frameId> <heldMs>`；
-   * - 自动按当前观看人数同步 `vb,<kbps>` 确保总出口不超上限。
+   * - 自动按当前观看人数同步 `vb,<kbps>` 限制单路编码码率。
    */
   attachViewer(callbacks: MediaViewerCallbacks): MediaViewer {
     if (this.closed) throw new Error('Selkies stream closed')

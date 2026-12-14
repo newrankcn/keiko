@@ -8,13 +8,10 @@ import { SelkiesMedia, selkiesArgs } from '../src/infrastructure/browser/selkies
 import {
   SelkiesStreamBridge,
   computeSelkiesPerViewerBitrateKbps,
-  computeSelkiesVideoBudgetKbps,
   encodeKeikoVideoFrame,
   parseSelkiesVideoPacket,
   type SelkiesVideoFrame,
 } from '../src/infrastructure/browser/selkies-stream.js'
-
-const target = { executable: '/usr/bin/selkies', maxBitrateKbps: 5000 }
 
 function buildSelkiesVideoPacket(options: {
   codecId?: number
@@ -38,19 +35,19 @@ function buildSelkiesVideoPacket(options: {
 }
 
 describe('Selkies 原生 Wayland 与 WebSockets 推流参数', () => {
-  it('按总带宽硬顶预留协议余量，并在多人观看时自动均分单路码率上限', () => {
-    expect(computeSelkiesVideoBudgetKbps(5000)).toBe(4400)
-    expect(computeSelkiesPerViewerBitrateKbps(5000, 1)).toBe(4400)
-    expect(computeSelkiesPerViewerBitrateKbps(5000, 2)).toBe(2200)
-    expect(computeSelkiesPerViewerBitrateKbps(5000, 3)).toBe(1466)
-    expect(computeSelkiesPerViewerBitrateKbps(5000, 20)).toBe(400)
+  it('单路最多 2 Mbps，三人以上按预留协议余量后的预算均分', () => {
+    expect(computeSelkiesPerViewerBitrateKbps(0)).toBe(2000)
+    expect(computeSelkiesPerViewerBitrateKbps(1)).toBe(2000)
+    expect(computeSelkiesPerViewerBitrateKbps(2)).toBe(2000)
+    expect(computeSelkiesPerViewerBitrateKbps(3)).toBe(1466)
+    expect(computeSelkiesPerViewerBitrateKbps(8)).toBe(550)
   })
 
   it('仅使用私有 socket、原生 Wayland 合成器、纯 WebSockets 与原生拥塞控制参数', () => {
-    const args = selkiesArgs(target, '/local/private.sock')
+    const args = selkiesArgs('/local/private.sock')
     expect(args).toEqual(expect.arrayContaining([
       '--mode=websockets', '--enable-dual-mode=false', '--unix-socket=/local/private.sock', '--enable-basic-auth=false',
-      '--encoder=h264enc', '--framerate=60-60', '--video-bitrate=4400,400-4400', '--rate-control-mode=cbr',
+      '--encoder=h264enc', '--framerate=60-60', '--video-bitrate=2000,400-2000', '--rate-control-mode=cbr',
       '--congestion-control=true', '--use-paint-over-quality=true', '--video-paintover-crf=18',
       '--wayland=true', '--wayland-socket-index=0', '--wm=false', '--desktop=false', '--session-switch=false',
       '--enable-resize=true', '--second-screen=false|locked',
@@ -92,7 +89,7 @@ describe('Selkies 原生 Wayland 与 WebSockets 推流参数', () => {
 it.skipIf(process.platform === 'win32')('零配置探测版本与路径，拉起原生 Wayland WebSockets 进程并等待 /api/health 与 wayland-0 就绪', async () => {
   const directory = await mkdtemp('/tmp/keiko-ws-fixture-')
   const executablePath = directory + '/media.cjs'
-  const settings = { executablePath, maxBitrateKbps: 5000 }
+  const settings = { executablePath }
   const failed = vi.fn()
   let media: SelkiesMedia | undefined
   try {
@@ -260,7 +257,7 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
     })
   })
   const failed = vi.fn()
-  const bridge = new SelkiesStreamBridge(socketPath, master, 5000, { width: 1280, height: 800 }, failed)
+  const bridge = new SelkiesStreamBridge(socketPath, master, { width: 1280, height: 800 }, failed)
   try {
     server.listen(socketPath)
     await once(server, 'listening')
@@ -287,11 +284,11 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
     await vi.waitFor(() => expect(frames1).toHaveLength(1))
     expect(frames1[0]).toMatchObject({ keyFrame: true, frameId: 7, width: 1280, height: 800 })
     expect(paddings1).toEqual([4])
-    expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 4400, viewerCount: 1 })
+    expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 2000, viewerCount: 1 })
     const firstViewerToken = receivedCommands.find(command => command.text === 'START_VIDEO')!.token
     const firstViewerCommands = receivedCommands.filter(command => command.token === firstViewerToken).map(command => command.text)
     expect(firstViewerCommands[0]).toBe('SETTINGS,{"displayId":"primary","initialClientWidth":1280,"initialClientHeight":800}')
-    expect(firstViewerCommands).toEqual(expect.arrayContaining(['vb,4400', 'START_VIDEO']))
+    expect(firstViewerCommands).toEqual(expect.arrayContaining(['vb,2000', 'START_VIDEO']))
 
     viewer1.ackFrame(7, 18.6)
     await vi.waitFor(() => expect(receivedCommands.some(command => command.text === 'CLIENT_FRAME_ACK 7 19')).toBe(true))
@@ -321,13 +318,21 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
     expect(await bridge.resize({ width: 920, height: 720 })).toEqual({ width: 920, height: 720 })
     expect(await bridge.resize({ width: 960, height: 720 })).toEqual({ width: 960, height: 720 })
 
-    // 第二个观看端加入后均分码率，控制端退出时以新角色重建内部连接，外部观看句柄保持有效。
+    // 两位观看者仍按单路封顶，第三位加入时才下调，退出后恢复。
     const frames2: SelkiesVideoFrame[] = []
     const viewer2Closed = vi.fn()
     const viewer2 = bridge.attachViewer({ onFrame: frame => frames2.push(frame), onClose: viewer2Closed })
     await vi.waitFor(() => expect(frames2).toHaveLength(1))
-    await vi.waitFor(() => expect(receivedCommands.some(command => command.text === 'vb,2200')).toBe(true))
-    expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 2200, viewerCount: 2 })
+    expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 2000, viewerCount: 2 })
+    const extra = bridge.attachViewer({ onFrame: vi.fn(), onClose: vi.fn() })
+    const lastBitrate = () => receivedCommands.findLast(command => command.text.startsWith('vb,'))?.text
+    await vi.waitFor(() => expect(lastBitrate()).toBe('vb,1466'))
+    expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 1466, viewerCount: 3 })
+    extra.close()
+    await vi.waitFor(() => expect(lastBitrate()).toBe('vb,2000'))
+    expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 2000, viewerCount: 2 })
+
+    // 控制端退出时以新角色重建内部连接，外部观看句柄保持有效。
     holdResize = true
     releaseResize = undefined
     const promotedResize = bridge.resize({ width: 800, height: 600 })
@@ -341,7 +346,8 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
       role: 'controller', text: 'SETTINGS,{"displayId":"primary","initialClientWidth":960,"initialClientHeight":720}',
     }))
     expect(receivedCommands).toContainEqual(expect.objectContaining({ role: 'controller', text: 'r,800x600' }))
-    expect(receivedCommands.some(command => command.text === 'vb,4400')).toBe(true)
+    expect(lastBitrate()).toBe('vb,2000')
+    expect(receivedCommands.filter(c => c.text.startsWith('vb,')).every(c => Number(c.text.slice(3)) <= 2000)).toBe(true)
 
     // 断线未确认的目标不覆盖已确认视口，后续控制连接继续使用旧尺寸。
     closeOnResize = true
@@ -382,7 +388,7 @@ it.skipIf(process.platform === 'win32')('Selkies 启动提前退出时记录诊�
       { mode: 0o700 },
     )
     media = new SelkiesMedia(
-      { executable: executablePath, maxBitrateKbps: 5000 },
+      { executable: executablePath },
       { width: 1280, height: 800 },
       failed,
       { log: (level, component, message, extra) => logs.push({ level, component, message, extra }) },

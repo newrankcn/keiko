@@ -97,7 +97,7 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
       {hasH264 && ' · H.264'}
     </p>
     {environment.selkies && <p>
-      Selkies {environment.selkies.version ?? '未检测到'} · WebSocket · 总带宽上限 {(environment.selkies.maxBitrateKbps / 1000).toFixed(1)} Mbps
+      Selkies {environment.selkies.version ?? '未检测到'} · WebSocket · 总出口预算 {(environment.selkies.maxBitrateKbps / 1000).toFixed(1)} Mbps
     </p>}
     {issues.map(issue => <p key={issue}>{issueLabels[issue]}</p>)}
     {missingLibraries && missingLibraries.length > 0 && (

@@ -4,8 +4,8 @@ import { browserPagePoint } from './useBrowserCanvas.js'
 import type { PaintedBrowserViewport } from './useBrowserVideo.js'
 
 const HOVER_INTERVAL_MS = 33
-const DRAG_INTERVAL_MS = 8
-const MAX_PENDING_MOVES = 4
+const DRAG_INTERVAL_MS = 4
+const MAX_PENDING_MOVES = 8
 const RETRY_INTERVAL_MS = 16
 const RELEASE_TIMEOUT_MS = 500
 
@@ -21,6 +21,8 @@ interface Press {
   readonly mask: number
   readonly clicks: number
   last: Point
+  rawPending?: boolean
+  detach?: () => void
   release?: { action: PointerAction; deadline: number }
 }
 
@@ -64,6 +66,7 @@ export function createBrowserPointerInput(
   const reset = () => {
     clearPending()
     lastClick = undefined
+    press?.detach?.()
     if (press) setActive(false)
     press = undefined
   }
@@ -93,9 +96,11 @@ export function createBrowserPointerInput(
     press.last = point
     appendMove(pending, { kind: 'pointer', phase: 'move', ...point, buttons: (buttons & 7) | press.mask })
   }
-  // cancel、失焦、丢失捕获时事件坐标可能是 (0, 0)，只在最后一个有效位置松键。
+  // cancel、失焦或离开窗口时事件坐标可能是 (0, 0)，只在最后一个有效位置松键。
   const finish = (pointerId?: number, point?: Point, buttons = 0) => {
     if (!press || press.release || (pointerId !== undefined && press.pointerId !== pointerId)) return
+    press.detach?.()
+    press.detach = undefined
     if (point) append(point, buttons)
     press.release = {
       action: { kind: 'pointer', phase: 'up', ...press.last, button: press.button, clickCount: press.clicks, buttons: buttons & 7 & ~press.mask },
@@ -124,6 +129,35 @@ export function createBrowserPointerInput(
       setActive(true)
       return true
     },
+    /** 只在本笔期间跟踪同一指针。原生捕获失败或被收回时，窗口捕获阶段仍能收到移动和松键。 */
+    capture(node: HTMLCanvasElement, readRect: () => Rect, viewport: PaintedBrowserViewport) {
+      if (!press || press.release || press.detach || press.pageEpoch !== viewport.pageEpoch) return
+      const { pointerId } = press
+      const listeners = new AbortController()
+      const options = { capture: true, signal: listeners.signal }
+      const move = (event: PointerEvent) => {
+        if (event.pointerId === pointerId) this.move(event, readRect(), viewport)
+      }
+      // 支持 raw 的浏览器会先发原始更新，再发同一段轨迹的 pointermove。
+      window.addEventListener('pointerrawupdate', move as EventListener, options)
+      window.addEventListener('pointermove', move, options)
+      window.addEventListener('pointerup', event => {
+        if (event.pointerId !== pointerId) return
+        const point = browserPagePoint(readRect(), viewport, event.clientX, event.clientY)
+        finish(pointerId, point && { ...point, modifiers: browserKeyModifiers(event) }, event.buttons)
+      }, options)
+      window.addEventListener('pointercancel', event => finish(event.pointerId), options)
+      window.addEventListener('pointerout', event => {
+        if (event.pointerId === pointerId && !event.relatedTarget && !node.hasPointerCapture?.(pointerId)) finish(pointerId)
+      }, options)
+      press.detach = () => {
+        listeners.abort()
+        try {
+          if (node.hasPointerCapture?.(pointerId)) node.releasePointerCapture(pointerId)
+        } catch { /* 本地指针可能已失效，不阻断远端松键。 */ }
+      }
+      try { node.setPointerCapture(pointerId) } catch { /* 保留窗口监听，不能把捕获失败误判为松键。 */ }
+    },
     move(event: PointerEvent, rect: Rect, viewport: PaintedBrowserViewport) {
       const { pointerId, buttons } = event
       const point = browserPagePoint(rect, viewport, event.clientX, event.clientY)
@@ -144,13 +178,25 @@ export function createBrowserPointerInput(
         return
       }
       if (press.pointerId !== pointerId || press.release || press.pageEpoch !== viewport.pageEpoch) return
-      if (!(buttons & press.mask)) return finish(pointerId, current, buttons)
-      for (const sample of event.getCoalescedEvents?.() ?? []) {
-        if (sample.pointerId !== pointerId) continue
-        const xy = browserPagePoint(rect, viewport, sample.clientX, sample.clientY)
-        if (xy) append({ ...xy, modifiers: browserKeyModifiers(sample) }, buttons)
+      if (event.type === 'pointerrawupdate') {
+        if (!(buttons & press.mask)) return
+        press.rawPending = true
+      } else {
+        if (!(buttons & press.mask)) return finish(pointerId, undefined, buttons)
+        if (press.rawPending) {
+          press.rawPending = false
+          return
+        }
       }
-      append(current, buttons)
+      // 原始更新和普通移动均可能合并多点；合并列表与父事件只消费一份，避免回描。
+      const samples = event.getCoalescedEvents?.()
+      if (samples?.length) {
+        for (const sample of samples) {
+          if (sample.pointerId !== pointerId) continue
+          const xy = browserPagePoint(rect, viewport, sample.clientX, sample.clientY)
+          if (xy) append({ ...xy, modifiers: browserKeyModifiers(sample) }, buttons)
+        }
+      } else append(current, buttons)
       if (timer !== undefined || !pending.length) return
       const delay = nextSendAt - performance.now()
       if (delay > 0) timer = setTimeout(flush, Math.ceil(delay))

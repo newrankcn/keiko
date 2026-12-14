@@ -31,7 +31,7 @@ describe('WebCodecs H.264 画面解码与诊断采样', () => {
       bytesReceived: 100_000,
       totalDecodeMs: 25,
       framesDropped: 0,
-      serverStats: { type: 'stats' as const, targetBitrateKbps: 2200, maxBitrateKbps: 5000, viewerCount: 2 },
+      serverStats: { type: 'stats' as const, targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 2 },
     }
     const second = {
       timestamp: 2000,
@@ -46,7 +46,7 @@ describe('WebCodecs H.264 画面解码与诊断采样', () => {
       mbps: '2.00',
       decodeMs: '2.0',
       dropped: 1,
-      targetMbps: '2.20',
+      targetMbps: '2.00',
       maxMbps: '5.0',
       viewerCount: 2,
     })

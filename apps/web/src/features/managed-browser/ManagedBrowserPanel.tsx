@@ -205,27 +205,14 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     return () => element?.removeEventListener('wheel', handler)
   }, [canvas])
 
-  const pointer = (event: PointerEvent<HTMLCanvasElement>, phase: 'down' | 'up' | 'move') => {
+  const pointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
     if (!canPoint || !painted || !event.isPrimary) return
     event.preventDefault()
-    const rect = getCanvasRect(event.currentTarget)
-    if (phase === 'move') {
-      pointerInput.move(event.nativeEvent, rect, painted)
-      return
-    }
-    const point = browserPagePoint(rect, painted, event.clientX, event.clientY)
+    const node = event.currentTarget
+    const point = browserPagePoint(getCanvasRect(node), painted, event.clientX, event.clientY)
     const sample = point && { ...point, modifiers: browserKeyModifiers(event) }
-    if (phase === 'up') {
-      pointerInput.finish(event.pointerId, sample, event.buttons)
-      return
-    }
     if (!sample || !pointerInput.down(event.nativeEvent, sample, painted.pageEpoch)) return
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId)
-    } catch {
-      pointerInput.finish(event.pointerId)
-      return
-    }
+    pointerInput.capture(node, () => getCanvasRect(node), painted)
     if (keyboard.current) {
       keyboard.current.style.left = `${sample.x / painted.width * 100}%`
       keyboard.current.style.top = `${sample.y / painted.height * 100}%`
@@ -601,11 +588,11 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
               visibility: browser.hasVideo && !dialog ? 'visible' : 'hidden',
               cursor: canPoint ? cursor : 'default',
             }}
-            onPointerDown={event => pointer(event, 'down')}
-            onPointerUp={event => pointer(event, 'up')}
-            onPointerCancel={event => pointerInput.finish(event.pointerId)}
-            onLostPointerCapture={event => pointerInput.finish(event.pointerId)}
-            onPointerMove={event => pointer(event, 'move')}
+            onPointerDown={pointerDown}
+            onPointerMove={event => {
+              if (!canPoint || !painted || !event.isPrimary || pointerActive || event.buttons) return
+              pointerInput.move(event.nativeEvent, getCanvasRect(event.currentTarget), painted)
+            }}
             onContextMenu={event => { if (canPoint) event.preventDefault() }}
           />
           <textarea

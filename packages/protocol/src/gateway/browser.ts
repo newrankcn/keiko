@@ -10,16 +10,14 @@ export type BrowserInstallStatus = 'idle' | 'downloading' | 'verifying' | 'extra
 /** 托管浏览器使用 Selkies 原生 Wayland + WebSocket 推流；保留字段以便协议版本校验与历史配置兼容。 */
 export type BrowserVideoBackend = 'selkies'
 
-/** 托管浏览器默认总出口带宽硬上限（kbps，对应 5 Mbps）及允许配置区间。 */
-export const BROWSER_SELKIES_DEFAULT_MAX_BITRATE_KBPS = 5000
-export const BROWSER_SELKIES_MIN_BITRATE_KBPS = 500
-export const BROWSER_SELKIES_MAX_BITRATE_KBPS = 20_000
+/** 应用统一管理的总出口预算（kbps），含协议预留，不接受宿主配置覆盖。 */
+export const BROWSER_SELKIES_TOTAL_BUDGET_KBPS = 5000
+/** 单路视频编码上限（kbps），多人共享预算或网络拥塞时可进一步降低。 */
+export const BROWSER_SELKIES_PER_VIEWER_MAX_KBPS = 2000
 
 /** Selkies 原生 Wayland + WebSocket 可选宿主配置；省略整段即可零配置启动。 */
 export interface BrowserSelkiesSettings {
   readonly executablePath?: string
-  /** 托管浏览器总公网出口带宽硬上限（kbps），默认 5000（5 Mbps）；多人观看时自动均分视频上限。 */
-  readonly maxBitrateKbps?: number
 }
 
 /** 托管浏览器的可选宿主配置；省略时按系统默认与本机探测自动选择，修改后重启生效。 */
@@ -94,7 +92,7 @@ export interface BrowserEnvironmentDiagnostics {
   readonly browsers: readonly BrowserCandidateView[]
   /** 宿主支持的画面编码。空数组表示当前无法确认 H.264 采集能力。 */
   readonly videoCodecs: readonly BrowserStreamCodec[]
-  /** 仅暴露部署诊断所需的版本与总带宽硬上限。 */
+  /** 仅暴露部署诊断所需的版本与应用总出口预算。 */
   readonly selkies?: { readonly version: string | null; readonly maxBitrateKbps: number }
   /** Linux 探测到缺失的系统共享库名称列表（脱敏，不含宿主路径）。 */
   readonly missingLibraries?: readonly string[]
@@ -337,7 +335,9 @@ export interface BrowserStreamError {
 /** 服务端下发的视频带宽上限与观众数摘要，供前端诊断面板展示。 */
 export interface BrowserStreamStats {
   readonly type: 'stats'
+  /** 按观看人数分配后的单路编码上限，不是实测接收码率。 */
   readonly targetBitrateKbps: number
+  /** 含协议预留的总出口预算，不代表瞬时流量硬限制。 */
   readonly maxBitrateKbps: number
   readonly viewerCount: number
 }

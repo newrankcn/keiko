@@ -66,7 +66,7 @@ export function createMockBrowserMedia(initialViewport: BrowserViewport): Browse
       }
     },
     attachViewer(callbacks) {
-      callbacks.onStats?.({ type: 'stats', targetBitrateKbps: 4400, maxBitrateKbps: 5000, viewerCount: 1 })
+      callbacks.onStats?.({ type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1 })
       return { ackFrame: () => undefined, close: () => undefined }
     },
     async resize(next) {
@@ -94,7 +94,7 @@ export function createManagedBrowserFixture(
   const dataRoot = options?.dataRoot ?? ownRoot!
   const defaultDiscovery: BrowserDiscovery = options?.discovery ?? {
     environment,
-    selkies: { executable: '/example/selkies', maxBitrateKbps: 5000 },
+    selkies: { executable: '/example/selkies' },
     candidates: [{ view: defaultCandidate, executable: fixtureExecutable }],
     baseIssues: [],
     interactive: true,
