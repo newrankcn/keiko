@@ -7,8 +7,7 @@ import type { SelkiesTarget } from './environment.js'
 
 type PublicEndpoint = Pick<SelkiesTarget, 'publicIp' | 'publicPort'>
 const SIGNALING = '/api/webrtc/signaling'
-const DATA_WS = '/api/websockets'
-const RESIZE_TIMEOUT_MS = 1500
+const PRIME_TIMEOUT_MS = 2500
 
 /** Selkies 原生 Wayland 合成器提供的独占显示上下文；仅在当前受管进程代际内有效。 */
 export interface WaylandBrowserDisplay {
@@ -16,6 +15,12 @@ export interface WaylandBrowserDisplay {
   readonly waylandDisplay: string
   readonly width: number
   readonly height: number
+}
+
+/** 媒体信令连接选项；角色必须由 Gateway 根据已认证连接模式推导，禁止客户端自报。 */
+export interface MediaConnectOptions {
+  readonly role?: 'viewer' | 'controller'
+  readonly initialViewport?: BrowserViewport
 }
 
 /** 对外连接只允许交换应答和 ICE，关闭必须同时撤销本机媒体授权。 */
@@ -27,7 +32,7 @@ export interface MediaPeer {
 /** 浏览器进程代际持有 Selkies 原生 Wayland 媒体服务，信令路由看不到管理凭据。 */
 export interface BrowserMedia {
   start(): Promise<WaylandBrowserDisplay>
-  connect(send: (message: BrowserServerSignal) => void, end: () => void): MediaPeer
+  connect(send: (message: BrowserServerSignal) => void, end: () => void, options?: MediaConnectOptions): MediaPeer
   resize(viewport: BrowserViewport): Promise<BrowserViewport>
   close(): Promise<void>
 }
@@ -107,19 +112,6 @@ function localRequest(socketPath: string, path: string, master?: string, body?: 
   })
 }
 
-function parseStreamResolution(text: string): BrowserViewport | null {
-  try {
-    const body = record(JSON.parse(text))
-    if (body.type !== 'stream_resolution') return null
-    const { width, height } = body
-    if (typeof width === 'number' && Number.isInteger(width) && width > 0 &&
-        typeof height === 'number' && Number.isInteger(height) && height > 0) {
-      return { width, height }
-    }
-  } catch { /* 忽略非 JSON 或其他控制消息。 */ }
-  return null
-}
-
 function loadWsClient(): typeof WebSocket {
   // 使用 Fastify 正在使用的 ws 实现，只有本地 Unix socket 需要此客户端。
   const plugin = createRequire(import.meta.url).resolve('@fastify/websocket')
@@ -128,10 +120,12 @@ function loadWsClient(): typeof WebSocket {
 
 /** 管理一个私有 Selkies 的完整授权表。任何授权写入失败都关闭媒体进程，防止撤权后仍有直连。 */
 export class SelkiesSignaling {
-  private readonly viewers = new Map<string, () => void>()
-  private controlToken?: string
-  private resizeQueue: Promise<unknown> = Promise.resolve()
-  private activeResizeCancel?: () => void
+  /** 永久保留且绝不下发的键鼠占位令牌，锁定 active_mk_token 使所有真实 WebRTC 对端均无键鼠/剪贴板/命令权限。 */
+  private readonly mkSentinelToken = randomBytes(32).toString('base64url')
+  private readonly peers = new Map<string, { readonly role: 'viewer' | 'controller'; readonly close: () => void }>()
+  private primeToken?: string
+  private primeQueue: Promise<unknown> = Promise.resolve()
+  private activePrimeCancel?: () => void
   private pending = Promise.resolve()
   private closed = false
 
@@ -142,7 +136,7 @@ export class SelkiesSignaling {
     private readonly failed: () => void,
   ) {}
 
-  /** 空授权表打开安全模式配置门，随后必须等 WebRTC 服务完成 UDP 绑定。 */
+  /** 写入仅含键鼠哨兵的授权表以打开安全模式配置门，随后必须等 WebRTC 服务完成 UDP 绑定。 */
   async initialize(): Promise<void> {
     await this.replaceTokens()
   }
@@ -160,11 +154,24 @@ export class SelkiesSignaling {
     return await this.readyStatus() === 204
   }
 
+  /** 是否存在已附着的 controller 媒体对端（仅授予当前持有控制租约的唯一连接）。 */
+  hasControllerPeer(): boolean {
+    for (const peer of this.peers.values()) {
+      if (peer.role === 'controller') return true
+    }
+    return false
+  }
+
   private async replaceTokens(): Promise<void> {
-    const entries: Array<[string, { role: 'viewer' | 'controller'; slot: null; mk_control?: boolean }]> =
-      [...this.viewers.keys()].map(token => [token, { role: 'viewer', slot: null }])
-    if (this.controlToken) {
-      entries.push([this.controlToken, { role: 'controller', slot: null, mk_control: false }])
+    const entries: Array<[string, { role: 'viewer' | 'controller'; slot: null; mk_control?: boolean }]> = [
+      [this.mkSentinelToken, { role: 'controller', slot: null, mk_control: true }],
+      ...[...this.peers.entries()].map(([token, peer]): [string, { role: 'viewer' | 'controller'; slot: null }] => [
+        token,
+        { role: peer.role, slot: null },
+      ]),
+    ]
+    if (this.primeToken) {
+      entries.push([this.primeToken, { role: 'controller', slot: null }])
     }
     const table = Object.fromEntries(entries)
     if (await localRequest(this.socketPath, '/api/tokens', this.master, JSON.stringify(table)) !== 200) {
@@ -184,9 +191,15 @@ export class SelkiesSignaling {
     return this.pending
   }
 
-  /** 每次连接均使用独立 viewer 令牌，令牌下发成功前不允许握手。 */
-  connect(send: (message: BrowserServerSignal) => void, end: () => void): MediaPeer {
+  /**
+   * 每次连接均使用独立令牌，令牌下发成功前不允许握手。
+   * 仅当前控制流授予 `controller` 角色以通过 WebRTC `input` 通道同步 `r,<W>x<H>`，其余观看连接始终为严格只读 `viewer`；
+   * 键鼠/剪贴板/命令权限由常驻未下发的 `mkSentinelToken` 统一拦截。
+   */
+  connect(send: (message: BrowserServerSignal) => void, end: () => void, options?: MediaConnectOptions): MediaPeer {
     if (this.closed) return invalid()
+    const role = options?.role === 'controller' ? 'controller' : 'viewer'
+    const initialViewport = options?.initialViewport
     const token = randomBytes(32).toString('base64url')
     let upstream: WebSocket | undefined
     let peerId: string | undefined
@@ -195,13 +208,13 @@ export class SelkiesSignaling {
     const timeout = setTimeout(() => close(), 15_000)
     timeout.unref()
     const close = () => {
-      if (!this.viewers.delete(token)) return
+      if (!this.peers.delete(token)) return
       clearTimeout(timeout)
       if (!this.closed) void this.synchronize()
       upstream?.terminate()
       end()
     }
-    this.viewers.set(token, close)
+    this.peers.set(token, { role, close })
     const fromServer = (line: string) => {
       if (!peerId && line === 'HELLO') return upstream!.send('SESSION server')
       if (!peerId && /^SESSION_OK [\w-]+$/.test(line)) {
@@ -222,7 +235,7 @@ export class SelkiesSignaling {
       }
     }
     void this.synchronize().then(() => {
-      if (!this.viewers.has(token)) return
+      if (!this.peers.has(token)) return
       const Ws = loadWsClient()
       const socket = new Ws('ws+unix:' + this.socketPath + ':' + SIGNALING, {
         handshakeTimeout: 3000, perMessageDeflate: false, maxPayload: 64 * 1024,
@@ -230,12 +243,30 @@ export class SelkiesSignaling {
       upstream = socket
       socket.once('error', close)
       socket.once('close', close)
-      socket.once('open', () => socket.send('HELLO client ' + JSON.stringify({
-        client_type: 'viewer', client_strict_viewer: true, client_token: token,
-        client_slot: -1, client_tab_id: randomUUID(), display_id: 'primary', display_position: 'right',
-      })))
+      socket.once('open', () => {
+        const hello = role === 'controller'
+          ? {
+              client_type: 'controller',
+              client_token: token,
+              client_slot: -1,
+              client_tab_id: randomUUID(),
+              display_id: 'primary',
+              display_position: 'right',
+              ...(initialViewport ? { page_size: [initialViewport.width, initialViewport.height] } : {}),
+            }
+          : {
+              client_type: 'viewer',
+              client_strict_viewer: true,
+              client_token: token,
+              client_slot: -1,
+              client_tab_id: randomUUID(),
+              display_id: 'primary',
+              display_position: 'right',
+            }
+        socket.send('HELLO client ' + JSON.stringify(hello))
+      })
       socket.on('message', (message, binary) => {
-        if (binary || !this.viewers.has(token)) return close()
+        if (binary || !this.peers.has(token)) return close()
         try { fromServer(message.toString()) } catch { close() }
       })
     }).catch(close)
@@ -257,82 +288,86 @@ export class SelkiesSignaling {
   }
 
   /**
-   * 经私有 Unix socket 上短生命周期的内部控制连接发送 `r,<W>x<H>` 调整 Wayland 合成器分辨率。
-   * 令牌仅在调用期间短暂写入且禁用了键鼠权限，绝不透传给外部客户端，完成后立即撤销。
+   * 在首次推流前经私有 Unix socket 上短生命周期的 WebRTC 信令握手提交 `HELLO client` `page_size`，
+   * 让 Selkies 在首个观看端接入前就把主屏几何从默认 1024×768 初始化为目标视口，收到 offer 后立即撤销临时令牌。
    */
-  resize(viewport: BrowserViewport): Promise<BrowserViewport> {
+  primeInitialViewport(viewport: BrowserViewport): Promise<BrowserViewport> {
     if (this.closed) return Promise.reject(new Error('Selkies signaling closed'))
-    const run = this.resizeQueue.then(() => this.performResize(viewport))
-    this.resizeQueue = run.catch(() => undefined)
+    const run = this.primeQueue.then(() => this.performPrimeViewport(viewport))
+    this.primeQueue = run.catch(() => undefined)
     return run
   }
 
-  private async performResize(viewport: BrowserViewport): Promise<BrowserViewport> {
+  private async performPrimeViewport(viewport: BrowserViewport): Promise<BrowserViewport> {
     if (this.closed) throw new Error('Selkies signaling closed')
     const token = randomBytes(32).toString('base64url')
-    this.controlToken = token
+    this.primeToken = token
     try {
       await this.synchronize()
       if (this.closed) throw new Error('Selkies signaling closed')
       return await new Promise<BrowserViewport>((resolve, reject) => {
         const Ws = loadWsClient()
-        const socket = new Ws(
-          'ws+unix:' + this.socketPath + ':' + DATA_WS + '?token=' + encodeURIComponent(token),
-          {
-            handshakeTimeout: 3000,
-            perMessageDeflate: false,
-            maxPayload: 512 * 1024,
-            headers: { Authorization: 'Bearer ' + token },
-          },
-        )
+        const socket = new Ws('ws+unix:' + this.socketPath + ':' + SIGNALING, {
+          handshakeTimeout: 3000, perMessageDeflate: false, maxPayload: 64 * 1024,
+        })
         let settled = false
-        let opened = false
-        let resentAfterInitial = false
-        let realized: BrowserViewport | undefined
-        const command = `r,${viewport.width}x${viewport.height}`
+        let peerId: string | undefined
         const finish = (result: { ok: true; viewport: BrowserViewport } | { ok: false; error: Error }) => {
           if (settled) return
           settled = true
           clearTimeout(timer)
-          if (this.activeResizeCancel === cancel) this.activeResizeCancel = undefined
+          if (this.activePrimeCancel === cancel) this.activePrimeCancel = undefined
           socket.terminate()
           if (result.ok) resolve(result.viewport)
           else reject(result.error)
         }
         const cancel = () => finish({ ok: false, error: new Error('Selkies signaling closed') })
-        this.activeResizeCancel = cancel
+        this.activePrimeCancel = cancel
         const timer = setTimeout(() => {
-          if (!opened) finish({ ok: false, error: new Error('Selkies resize socket timed out') })
-          else finish({ ok: true, viewport: realized ?? viewport })
-        }, RESIZE_TIMEOUT_MS)
+          finish({ ok: false, error: new Error('Selkies initial viewport handshake timed out') })
+        }, PRIME_TIMEOUT_MS)
         timer.unref()
         socket.once('open', () => {
-          opened = true
-          socket.send(command)
+          socket.send('HELLO client ' + JSON.stringify({
+            client_type: 'controller',
+            client_token: token,
+            client_slot: -1,
+            client_tab_id: randomUUID(),
+            display_id: 'primary',
+            display_position: 'right',
+            page_size: [viewport.width, viewport.height],
+          }))
         })
         socket.on('message', (data, binary) => {
           if (binary || settled) return
-          const next = parseStreamResolution(data.toString())
-          if (!next) return
-          realized = next
-          if (next.width === viewport.width && next.height === viewport.height) {
-            finish({ ok: true, viewport: next })
+          const line = data.toString()
+          if (!peerId && line === 'HELLO') {
+            socket.send('SESSION server')
             return
           }
-          // 刚建连时服务端可能先广播旧分辨率，补发一次目标分辨率以确保生效。
-          if (!resentAfterInitial && socket.readyState === socket.OPEN) {
-            resentAfterInitial = true
-            socket.send(command)
+          if (!peerId && /^SESSION_OK [\w-]+$/.test(line)) {
+            peerId = line.slice('SESSION_OK '.length)
+            return
           }
+          if (!peerId || !line.startsWith(peerId + ' ')) return
+          try {
+            const body = record(JSON.parse(line.slice(peerId.length + 1)))
+            if (body.sdp) {
+              const { type } = record(body.sdp)
+              if (type === 'offer') {
+                // Selkies 仅在 apply_hello_size 完成后才构建并发送 SDP offer。
+                finish({ ok: true, viewport: { width: viewport.width, height: viewport.height } })
+              }
+            }
+          } catch { /* 忽略非 SDP 消息直至 offer 到达或超时。 */ }
         })
         socket.once('error', error => finish({ ok: false, error }))
         socket.once('close', () => {
-          if (opened) finish({ ok: true, viewport: realized ?? viewport })
-          else finish({ ok: false, error: new Error('Selkies resize socket closed before open') })
+          finish({ ok: false, error: new Error('Selkies initial viewport handshake closed before offer') })
         })
       })
     } finally {
-      if (this.controlToken === token) this.controlToken = undefined
+      if (this.primeToken === token) this.primeToken = undefined
       if (!this.closed) await this.synchronize()
     }
   }
@@ -340,8 +375,8 @@ export class SelkiesSignaling {
   /** 仅在对应进程同时退出时调用。 */
   close(): void {
     this.closed = true
-    this.controlToken = undefined
-    this.activeResizeCancel?.()
-    for (const close of this.viewers.values()) close()
+    this.primeToken = undefined
+    this.activePrimeCancel?.()
+    for (const peer of this.peers.values()) peer.close()
   }
 }

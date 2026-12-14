@@ -25,6 +25,12 @@ export interface BrowserStreamHandle {
   readonly mode: BrowserStreamMode
 }
 
+/** 媒体信令连接句柄；mode 由服务端从归属流推导，用于决定是否允许通过 WebRTC input 通道同步视口。 */
+export interface BrowserSignalingHandle {
+  readonly mode: BrowserStreamMode
+  readonly release: () => void
+}
+
 /** 可合并高频输入描述符；用于队尾合并连续 wheel 累加或 pointer(move) 覆盖。 */
 export interface BrowserInputCoalesce<P = unknown> {
   /** 同键且相邻的队尾待执行项才允许合并（应含 pageEpoch 与修饰键等边界）。 */
@@ -232,14 +238,17 @@ export class BrowserAccess {
     return { id, mode }
   }
 
-  /** 观看和接管均只附加一个只读媒体连接。迟到的断开回调不能清理新连接。 */
-  connectSignaling(value: string, origin: string, close: () => void): () => void {
+  /** 观看和接管均只附加一个媒体连接，返回由归属流推导的模式与清理回调；迟到的断开回调不能清理新连接。 */
+  connectSignaling(value: string, origin: string, close: () => void): BrowserSignalingHandle {
     const ticket = this.consume(value, origin)
     const stream = ticket.streamId && this.streams.get(ticket.streamId)
     if (!stream || !hasAccess(stream.actor, stream.mode)) throw new BrowserAccessError('BROWSER_STREAM_TICKET_INVALID')
     if (stream.closeMedia) throw new BrowserAccessError('BROWSER_BUSY')
     stream.closeMedia = close
-    return () => { if (stream.closeMedia === close) delete stream.closeMedia }
+    return {
+      mode: stream.mode,
+      release: () => { if (stream.closeMedia === close) delete stream.closeMedia },
+    }
   }
 
   /** 不可展示页面时单独回收媒体授权，保留 Keiko 的页面操作和对话框回复。 */

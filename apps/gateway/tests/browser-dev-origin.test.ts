@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, getGatewayHttpError } from '@keiko/protocol/gateway'
 import type { BrowserStreamTicket } from '@keiko/protocol/gateway'
-import type { BrowserMedia } from '../src/infrastructure/browser/selkies-signaling.js'
+import type { BrowserMedia, MediaConnectOptions } from '../src/infrastructure/browser/selkies-signaling.js'
 import { buildServer } from '../src/transport/http/server.js'
 import type { ServerDependencies } from '../src/transport/http/server.js'
 import { createManagedBrowserFixture } from './fixtures/managed-browser.js'
@@ -70,14 +70,16 @@ function connect(
 }
 
 describe('浏览器开发页来源', () => {
-  it('信令升级必须有匹配的存活连接，只接收只读票据，原连接断开立即回收媒体', async () => {
+  it('信令升级必须有匹配的存活连接，按归属流模式推导角色，原连接断开立即回收媒体', async () => {
     const receive = vi.fn()
     const close = vi.fn()
+    const connectOptions: Array<MediaConnectOptions | undefined> = []
     const { app, browser } = await fixture(true, {
       start: async () => ({ runtimeDir: '/tmp/keiko-rtc-dev', waylandDisplay: 'wayland-0', width: 1280, height: 800 }),
       close: async () => undefined,
       resize: async viewport => viewport,
-      connect(send) {
+      connect(send, _end, options) {
+        connectOptions.push(options)
         send({ type: 'offer', sdp: 'v=0' })
         return { receive, close }
       },
@@ -102,6 +104,7 @@ describe('浏览器开发页来源', () => {
       try {
         expect(browser.state.viewerCount).toBe(1)
         await vi.waitFor(() => expect(received).toHaveBeenCalledWith(JSON.stringify({ type: 'offer', sdp: 'v=0' })))
+        expect(connectOptions.at(-1)).toEqual({ role: 'viewer', initialViewport: { width: 1280, height: 800 } })
         const answer = JSON.stringify({ type: 'answer', sdp: 'v=0' })
         media.send(answer)
         await vi.waitFor(() => expect(receive).toHaveBeenCalledWith(answer))
@@ -113,6 +116,30 @@ describe('浏览器开发页来源', () => {
       connection.terminate()
       stream.destroy()
       signal.destroy()
+    }
+
+    // 接管后的控制流升级信令时，服务端自动授予 controller 角色以支持 WebRTC input 通道同步视口。
+    const takeover = await app.inject({
+      method: 'POST', url: '/v1/browser/takeover', headers: { authorization }, payload: { clientId },
+    })
+    expect(takeover.statusCode).toBe(200)
+    const leaseEpoch = takeover.json().data.leaseEpoch as number
+    const controlStreamSocket = new Socket()
+    const controlSignalSocket = new Socket()
+    const controlConnection = await connect(app, (await issue(app, devOrigin, leaseEpoch)).json().data, devOrigin, controlStreamSocket)
+    try {
+      const controlTicket = (await request()).json().data as BrowserStreamTicket
+      const controlMedia = await connect(app, controlTicket, devOrigin, controlSignalSocket)
+      try {
+        await vi.waitFor(() => expect(connectOptions.at(-1)).toEqual({
+          role: 'controller',
+          initialViewport: { width: 1280, height: 800 },
+        }))
+      } finally { controlMedia.terminate() }
+    } finally {
+      controlConnection.terminate()
+      controlStreamSocket.destroy()
+      controlSignalSocket.destroy()
     }
   })
 

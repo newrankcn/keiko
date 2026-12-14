@@ -4,7 +4,7 @@ import type { WebSocket } from '@fastify/websocket'
 import {
   BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, normalizeBrowserViewport, normalizeGatewayOrigin,
   type BrowserOpenInput, type BrowserStateView, type BrowserStreamError,
-  type BrowserStreamServerMessage, type BrowserStreamTicketInput,
+  type BrowserStreamMode, type BrowserStreamServerMessage, type BrowserStreamTicketInput,
 } from '@keiko/protocol/gateway'
 import { browserAuthenticationId, BrowserAccessError, type BrowserAccessActor, type BrowserStreamHandle } from '../../../infrastructure/browser/access.js'
 import { parseBrowserControlInput } from '../../../infrastructure/browser/control-input.js'
@@ -18,9 +18,10 @@ const TICKET = /^[A-Za-z0-9_-]{43}$/
 const HEARTBEAT_MS = 20_000
 const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]'])
 
-/** 在 WebSocket 升级前就能截断失效的媒体授权。 */
+/** 在 WebSocket 升级前就能截断失效的媒体授权，并保留服务端推导的归属流模式。 */
 interface MediaUpgrade {
   readonly session: BrowserPageSession
+  readonly mode: BrowserStreamMode
   peer?: MediaPeer
   closed: boolean
 }
@@ -284,17 +285,19 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
       const origin = requireOrigin(request, authorization.allowedOrigins)
       const session = requireVideoSession(browser)
       const socket = request.raw.socket
-      const state: MediaUpgrade = { session, closed: false }
+      // close 只会由后续的流回收或 socket 关闭触发；connectSignaling 仅登记回调，不会同步调用，
+      // 因此 state 声明在 handle 之后仍是安全的，且声明前不会被读取。
       const close = () => {
         if (state.closed) return
         state.closed = true
         state.peer?.close()
         socket.destroy()
       }
-      const release = session.access.connectSignaling(streamTicket(request), origin, close)
-      socket.once('close', () => { release(); close() })
+      const handle = session.access.connectSignaling(streamTicket(request), origin, close)
+      const state: MediaUpgrade = { session, mode: handle.mode, closed: false }
+      socket.once('close', () => { handle.release(); close() })
       if (!session.media) {
-        release()
+        handle.release()
         throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
       }
       signals.set(request, state)
@@ -306,10 +309,17 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
     if (!state || state.closed || !media) return socket.terminate()
     heartbeat(socket)
     try {
-      const peer = state.peer = media.connect(message => {
-        if (socket.readyState !== socket.OPEN || socket.bufferedAmount > 64 * 1024) return socket.terminate()
-        socket.send(JSON.stringify(message), error => { if (error) socket.terminate() })
-      }, () => socket.terminate())
+      const peer = state.peer = media.connect(
+        message => {
+          if (socket.readyState !== socket.OPEN || socket.bufferedAmount > 64 * 1024) return socket.terminate()
+          socket.send(JSON.stringify(message), error => { if (error) socket.terminate() })
+        },
+        () => socket.terminate(),
+        {
+          role: state.mode === 'control' ? 'controller' : 'viewer',
+          initialViewport: state.session.page.viewport ?? undefined,
+        },
+      )
       socket.on('message', (data, binary) => {
         if (binary || !Buffer.isBuffer(data)) return socket.terminate()
         try { peer.receive(data.toString('utf8')) } catch { socket.terminate() }
