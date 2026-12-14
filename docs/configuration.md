@@ -390,6 +390,8 @@ Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设
 
 托管浏览器画面、控制与状态全部复用 Gateway 现有 HTTP/HTTPS/WSS 端口，不再使用 UDP 端口或 Nginx `stream {}` 转发。反向代理配置见[部署指南](./managed-browser.md#https-反向代理)。
 
+Gateway 与 Chrome 的 CDP 使用本机私有管道。内部固定上限为单条发送 JSON 正文 256 KiB、单条接收 JSON 正文（响应或事件）32 MiB，均按 UTF-8 字节计量且不含 NUL 分隔符。待写缓冲区独立限制为 1 MiB，包含 NUL 分隔符。发送正文或待写缓冲区超限时仅拒绝本次命令，不新增等待队列。超大响应仅拒绝对应命令，超大事件丢弃，继续处理后续消息。上述限额不提供配置项，更新产物并重启 Gateway 后生效。前端单条控制消息 32 KiB、粘贴文本 8 KiB 的独立限制保持不变。
+
 默认持久 Profile 分别保存在 `<dataRoot>/browser/profile`（Chrome/Chromium 与内置 Chrome）与 `<dataRoot>/browser/profile-edge`（Edge），进程占用记录位于 `<dataRoot>/runtime/browser`。安装、反向代理和排障步骤见[浏览器使用指南](./managed-browser.md)。
 
 「设置 → 连接与扩展 → 浏览器」中的「在标签提示中显示完整网址」默认为关闭。关闭时，悬停卡展示网页站点和非默认端口。常驻地址栏始终显示当前标签的完整网址。此偏好保存在当前设备同源 Web 存储的 `keiko.preferences` 中，按已认证的 Gateway 实例 ID 隔离，保存后即时生效。

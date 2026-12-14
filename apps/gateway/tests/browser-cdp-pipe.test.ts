@@ -1,4 +1,4 @@
-import { PassThrough } from 'node:stream'
+import { PassThrough, Writable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BrowserCdpPipe } from '../src/infrastructure/browser/cdp-pipe.js'
 
@@ -12,6 +12,9 @@ function endpoint() {
 }
 
 const record = (message: unknown) => Buffer.from(JSON.stringify(message) + '\0')
+const MAX_WRITE_BYTES = 256 * 1024
+const MAX_QUEUED_WRITE_BYTES = 1024 * 1024
+const MAX_REPLY_BYTES = 32 * 1024 * 1024
 
 afterEach(() => { vi.useRealTimers() })
 
@@ -59,10 +62,245 @@ describe('BrowserCdpPipe', () => {
     pipe.close()
   })
 
-  it('closes both pipe ends on a reply for the wrong target or a record above the bound', async () => {
-    for (const data of [record({ id: 1, sessionId: 'wrong', result: {} }), Buffer.alloc(8 * 1024 * 1024 + 1)]) {
-      // 用非 NUL 字节检查没有分隔符的超长记录。
-      if (data.length > 8 * 1024 * 1024) data.fill(0x61)
+  it('accepts a UTF-8 command exactly at the body limit without counting the delimiter', async () => {
+    const { pipe, incoming, sent } = endpoint()
+    try {
+      const empty = { id: 1, method: 'Input.insertText', params: { text: '' }, sessionId: 'page-1' }
+      const bytes = MAX_WRITE_BYTES - record(empty).length + 1
+      const text = '中'.repeat(Math.floor(bytes / 3)) + 'x'.repeat(bytes % 3)
+      const command = { ...empty, params: { text } }
+      expect(record(command).length - 1).toBe(MAX_WRITE_BYTES)
+      const pending = pipe.send(command.method, command.params, command.sessionId)
+      expect(sent).toEqual([command])
+      incoming.write(record({ id: 1, sessionId: 'page-1', result: {} }))
+      await expect(pending).resolves.toEqual({})
+      expect(pipe.signal.aborted).toBe(false)
+    } finally {
+      pipe.close()
+    }
+  })
+
+  it('rejects a command one byte over the body limit without closing the pipe', async () => {
+    const { pipe, incoming, sent } = endpoint()
+    try {
+      const empty = { id: 1, method: 'Input.insertText', params: { text: '' }, sessionId: 'page-1' }
+      const params = { text: 'x'.repeat(MAX_WRITE_BYTES - record(empty).length + 2) }
+      expect(record({ ...empty, params }).length - 1).toBe(MAX_WRITE_BYTES + 1)
+      await expect(pipe.send(empty.method, params, empty.sessionId)).rejects.toThrow('超出大小上限')
+      expect(sent).toEqual([])
+      const alive = pipe.send('Browser.getVersion')
+      incoming.write(record({ id: 2, result: {} }))
+      await expect(alive).resolves.toEqual({})
+      expect(pipe.signal.aborted).toBe(false)
+    } finally {
+      pipe.close()
+    }
+  })
+
+  it('uses an independent write queue limit and accepts commands after the queue drains', async () => {
+    const writeCallbacks: Array<() => void> = []
+    const outgoing = new Writable({
+      write(_chunk, _encoding, callback) { writeCallbacks.push(callback) },
+    })
+    const incoming = new PassThrough()
+    const pipe = new BrowserCdpPipe(outgoing, incoming)
+    const pending: Promise<unknown>[] = []
+    try {
+      const empty = { id: 1, method: 'Input.insertText', params: { text: '' }, sessionId: 'page-1' }
+      // 每条记录含 NUL 恰为单条正文上限，以便验证独立的待写字节预算。
+      const params = { text: 'x'.repeat(MAX_WRITE_BYTES - record(empty).length) }
+      const count = MAX_QUEUED_WRITE_BYTES / MAX_WRITE_BYTES
+      for (let index = 0; index < count; index++) {
+        pending.push(pipe.send(empty.method, params, empty.sessionId))
+      }
+      expect(outgoing.writableLength).toBe(MAX_QUEUED_WRITE_BYTES)
+      await expect(pipe.send('Browser.getVersion')).rejects.toThrow('积压或超出大小上限')
+      expect(pipe.signal.aborted).toBe(false)
+
+      for (let index = 0; index < count; index++) {
+        expect(writeCallbacks).toHaveLength(1)
+        writeCallbacks.shift()!()
+        incoming.write(record({ id: index + 1, sessionId: 'page-1', result: {} }))
+      }
+      await expect(Promise.all(pending)).resolves.toEqual(Array.from({ length: count }, () => ({})))
+      expect(outgoing.writableLength).toBe(0)
+
+      const alive = pipe.send('Browser.getVersion')
+      pending.push(alive)
+      expect(writeCallbacks).toHaveLength(1)
+      writeCallbacks.shift()!()
+      incoming.write(record({ id: count + 2, result: {} }))
+      await expect(alive).resolves.toEqual({})
+      expect(pipe.signal.aborted).toBe(false)
+    } finally {
+      pipe.close()
+      await Promise.allSettled(pending)
+    }
+  })
+
+  it('accepts a reply exactly at the body limit', async () => {
+    const { pipe, incoming } = endpoint()
+    try {
+      const text = 'x'.repeat(MAX_REPLY_BYTES - record({ id: 1, result: { text: '' } }).length + 1)
+      const reply = record({ id: 1, result: { text } })
+      expect(reply.length - 1).toBe(MAX_REPLY_BYTES)
+      const pending = pipe.send('Browser.getVersion')
+      incoming.write(reply)
+      await expect(pending).resolves.toEqual({ text })
+      expect(pipe.signal.aborted).toBe(false)
+    } finally {
+      pipe.close()
+    }
+  })
+
+  it.each([false, true])('drops an oversized event and continues dispatching with split chunks set to %s', async (split) => {
+    const { pipe, incoming, outgoing } = endpoint()
+    const listener = vi.fn()
+    pipe.subscribe(listener)
+    try {
+      const pending = pipe.send('Browser.getVersion')
+      // 将路由字段放在正文之后，正文包含可伪装路由字段的转义字符串。
+      const oversized = record({
+        params: { value: 'x'.repeat(MAX_REPLY_BYTES) + '\\",}{"id":999,"method":"fake"}' },
+        method: 'Page.frameNavigated',
+        sessionId: 'page-中文',
+      })
+      if (split) {
+        const escapeSplit = oversized.indexOf('\\\\') + 1
+        incoming.write(oversized.subarray(0, 1024))
+        incoming.write(oversized.subarray(1024, escapeSplit))
+        expect(pipe.signal.aborted).toBe(false)
+        incoming.write(oversized.subarray(escapeSplit, -1))
+        expect(listener).not.toHaveBeenCalled()
+        incoming.write(Buffer.from([0]))
+      } else {
+        incoming.write(Buffer.concat([oversized, oversized]))
+      }
+      incoming.write(Buffer.concat([
+        record({ method: 'Page.frameStoppedLoading', sessionId: 'page-中文', params: { frameId: 'main' } }),
+        record({ id: 1, result: { product: 'Chrome' } }),
+      ]))
+      await expect(pending).resolves.toEqual({ product: 'Chrome' })
+      expect(listener).toHaveBeenCalledOnce()
+      expect(listener).toHaveBeenCalledWith({
+        method: 'Page.frameStoppedLoading', sessionId: 'page-中文', params: { frameId: 'main' },
+      })
+      expect(pipe.signal.aborted).toBe(false)
+      expect(incoming.destroyed).toBe(false)
+      expect(outgoing.destroyed).toBe(false)
+      expect(pipe.failureDetail).toBeUndefined()
+    } finally {
+      pipe.close()
+    }
+  })
+
+  it('rejects only the oversized page reply and handles other replies in the same chunk', async () => {
+    vi.useFakeTimers()
+    const { pipe, incoming, outgoing } = endpoint()
+    try {
+      const oversized = expect(pipe.send('Page.getFrameTree', undefined, 'page-1')).rejects.toThrow('响应超出大小上限')
+      const browser = pipe.send('Browser.getVersion')
+      const otherPage = pipe.send('Page.enable', undefined, 'page-2')
+      incoming.write(Buffer.concat([
+        record({ result: { text: 'x'.repeat(MAX_REPLY_BYTES) }, sessionId: 'page-1', id: 1 }),
+        record({ id: 3, sessionId: 'page-2', result: {} }),
+        record({ id: 2, result: { product: 'Chrome' } }),
+      ]))
+      await oversized
+      await expect(browser).resolves.toEqual({ product: 'Chrome' })
+      await expect(otherPage).resolves.toEqual({})
+      await vi.advanceTimersByTimeAsync(8_000)
+      expect(pipe.signal.aborted).toBe(false)
+      expect(outgoing.destroyed).toBe(false)
+
+      const next = pipe.send('Browser.getVersion')
+      incoming.write(record({ id: 4, result: {} }))
+      await expect(next).resolves.toEqual({})
+    } finally {
+      pipe.close()
+    }
+  })
+
+  it('rejects an oversized browser reply without closing the pipe', async () => {
+    vi.useFakeTimers()
+    const { pipe, incoming } = endpoint()
+    try {
+      const oversized = expect(pipe.send('Target.getTargets')).rejects.toThrow('响应超出大小上限')
+      const reply = record({ result: { targetInfos: [{ url: 'x'.repeat(MAX_REPLY_BYTES) }] }, id: 1 })
+      incoming.write(reply.subarray(0, MAX_REPLY_BYTES))
+      incoming.write(reply.subarray(MAX_REPLY_BYTES, -1))
+      expect(pipe.signal.aborted).toBe(false)
+      incoming.write(Buffer.concat([Buffer.from([0]), record({ method: 'Target.targetDestroyed', params: { targetId: 'old' } })]))
+      await oversized
+      await vi.advanceTimersByTimeAsync(8_000)
+      expect(pipe.signal.aborted).toBe(false)
+    } finally {
+      pipe.close()
+    }
+  })
+
+  it.each([undefined, 'page-1'])('rejects an oversized error with sessionId set to %s without exposing its body', async (sessionId) => {
+    const { pipe, incoming } = endpoint()
+    try {
+      const oversized = expect(pipe.send('Page.enable', undefined, 'page-1')).rejects.toThrow(new Error('Chrome 调试命令响应超出大小上限'))
+      const alive = pipe.send('Browser.getVersion')
+      incoming.write(Buffer.concat([
+        record({ error: { code: -32001, message: '私密内容' + 'x'.repeat(MAX_REPLY_BYTES) }, id: 1, sessionId }),
+        record({ id: 2, result: {} }),
+      ]))
+      await oversized
+      await expect(alive).resolves.toEqual({})
+      expect(pipe.signal.aborted).toBe(false)
+    } finally {
+      pipe.close()
+    }
+  })
+
+  it.each([false, true])('absorbs an oversized late reply with soft timeout set to %s', async (softTimeout) => {
+    vi.useFakeTimers()
+    const { pipe, incoming, sent } = endpoint()
+    try {
+      const late = expect(pipe.send('Page.getFrameTree', undefined, 'page-1', { timeoutMs: 500, softTimeout })).rejects.toThrow('命令超时')
+      await vi.advanceTimersByTimeAsync(500)
+      await late
+      if (!softTimeout) {
+        const probe = sent.at(-1) as { id: number }
+        incoming.write(record({ id: probe.id, result: { product: 'Chrome' } }))
+      }
+      const alive = pipe.send('Browser.getVersion')
+      const next = sent.at(-1) as { id: number }
+      const body = 'x'.repeat(MAX_REPLY_BYTES)
+      incoming.write(Buffer.concat([
+        record(softTimeout
+          ? { id: 1, error: { code: -32001, message: body } }
+          : { id: 1, sessionId: 'page-1', result: { frameTree: { text: body } } }),
+        record({ id: next.id, result: {} }),
+      ]))
+      await expect(alive).resolves.toEqual({})
+      expect(pipe.signal.aborted).toBe(false)
+    } finally {
+      pipe.close()
+    }
+  })
+
+  it.each([
+    { id: 1, sessionId: 'wrong', stage: 'invalid-reply' },
+    { id: 999, sessionId: 'page-1', stage: 'unknown-command-id' },
+    { id: 1, sessionId: 'x'.repeat(16 * 1024), stage: 'invalid-message' },
+  ])('closes the pipe on invalid oversized routing with $stage', async ({ id, sessionId, stage }) => {
+    const { pipe, incoming, outgoing } = endpoint()
+    const pending = expect(pipe.send('Page.enable', undefined, 'page-1')).rejects.toThrow('管道消息无效')
+    incoming.write(record({ result: { text: 'x'.repeat(MAX_REPLY_BYTES) }, sessionId, id }))
+    await pending
+    expect(pipe.failureDetail).toEqual({ stage })
+    expect(incoming.destroyed).toBe(true)
+    expect(outgoing.destroyed).toBe(true)
+  })
+
+  it('closes both pipe ends on a reply for the wrong target or an oversized record without a valid envelope', async () => {
+    for (const data of [record({ id: 1, sessionId: 'wrong', result: {} }), Buffer.alloc(MAX_REPLY_BYTES + 1)]) {
+      // 用非 NUL 字节检查没有有效信封的超长记录。
+      if (data.length > MAX_REPLY_BYTES) data.fill(0x61)
       const { pipe, incoming, outgoing } = endpoint()
       const pending = pipe.send('Page.enable', undefined, 'page-1')
       incoming.write(data)
