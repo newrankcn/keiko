@@ -219,6 +219,36 @@ describe('BrowserPageSession', () => {
     }
   })
 
+  it('keeps the last confirmed viewport when media resize fails or returns invalid dimensions', async () => {
+    let attempt = 0
+    const { session, pipe, connect } = browser({
+      resize: async viewport => {
+        attempt++
+        if (attempt === 1) throw new Error('resize confirmation timed out')
+        if (attempt === 2) return { width: 0, height: 720 }
+        return viewport
+      },
+    })
+    try {
+      await session.start()
+      const { control } = await connect('resize-client')
+      const initial = session.page
+      const action = { kind: 'resize' as const, width: 960, height: 720 }
+      await expect(control(action)).rejects.toMatchObject({ code: 'BROWSER_PROCESS_FAILED' })
+      expect(session.page.viewport).toEqual(initial.viewport)
+      expect(session.page.epoch).toBe(initial.epoch)
+      await expect(control(action)).rejects.toMatchObject({ code: 'BROWSER_PROCESS_FAILED' })
+      expect(session.page.viewport).toEqual(initial.viewport)
+      expect(session.page.epoch).toBe(initial.epoch)
+      await control(action)
+      expect(session.page.viewport).toEqual({ width: 960, height: 720 })
+      expect(session.page.epoch).toBe(initial.epoch + 1)
+    } finally {
+      await session.close()
+      pipe.close()
+    }
+  })
+
   it('settles a dialog-blocked click on forced takeover without dispatching queued input from the previous controller', async () => {
     const { session, pipe, emit, commands, reply, connect, intercept } = browser()
     try {

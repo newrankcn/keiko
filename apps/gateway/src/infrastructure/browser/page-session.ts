@@ -293,7 +293,10 @@ export class BrowserPageSession {
             throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
           }
           if (this.closed) return
-          const next = normalizeBrowserViewport(realized) ?? target
+          const next = normalizeBrowserViewport(realized)
+          if (!next || next.width !== realized.width || next.height !== realized.height) {
+            throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
+          }
           if (next.width === this.viewport.width && next.height === this.viewport.height) return
           this.viewport = next
           this.clearCursorProbe()
