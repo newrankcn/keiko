@@ -33,8 +33,12 @@ function createSessionFixture(initialViewport: BrowserViewport = { width: 1280, 
     resize,
     close: vi.fn(async () => undefined),
   }
+  const logs: Array<{ level: string; component: string; message: string; extra?: unknown }> = []
   const onChange = vi.fn()
-  const session = new BrowserPageSession(onChange, { viewport: initialViewport })
+  const session = new BrowserPageSession(onChange, {
+    viewport: initialViewport,
+    logger: { log: (level, component, message, extra) => logs.push({ level, component, message, extra }) },
+  })
   session.bindMedia(media)
 
   const connectWriter = async (clientId = 'workbench', force = false) => {
@@ -47,7 +51,7 @@ function createSessionFixture(initialViewport: BrowserViewport = { width: 1280, 
   }
 
   return {
-    session, media, sentInputs, resize, onChange, connectWriter,
+    session, media, sentInputs, resize, onChange, logs, connectWriter,
     emitCursor: (cursor: BrowserCursorImage) => controlCallbacks?.onCursor?.(cursor),
     emitClipboard: (text: string) => controlCallbacks?.onClipboard?.(text),
     emitFrame: (frameId = 1) => videoCallbacks?.onFrame({
@@ -203,6 +207,26 @@ describe('BrowserPageSession（原生 Wayland 模式）', () => {
     expect(sentInputs).toContain('sf,15.00,75.00')
     expect(sentInputs.some(cmd => cmd.startsWith('m,30,40,1,0,'))).toBe(true)
     expect(sentInputs.some(cmd => cmd.startsWith('m,50,60,1,0,'))).toBe(true)
+
+    await session.close()
+  })
+
+  it('媒体输入投递失败时记录脱敏告警日志并抛出 BROWSER_PROCESS_FAILED', async () => {
+    const { session, media, logs, connectWriter } = createSessionFixture()
+    await session.start()
+    const writer = await connectWriter()
+
+    vi.mocked(media.sendInput).mockRejectedValueOnce(new Error('Selkies controller connection timed out'))
+    await expect(session.control(writer.handle.id, {
+      pageEpoch: 1,
+      action: { kind: 'text', text: '敏感输入内容' },
+    })).rejects.toMatchObject({ code: 'BROWSER_PROCESS_FAILED' })
+    expect(logs).toContainEqual(expect.objectContaining({
+      level: 'warn',
+      component: 'ManagedBrowser',
+      message: '投递托管浏览器输入指令失败',
+      extra: { commandCount: 1, error: 'Selkies controller connection timed out' },
+    }))
 
     await session.close()
   })

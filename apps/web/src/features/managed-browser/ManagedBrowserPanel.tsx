@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, PointerEvent } from 'react'
-import { ClipboardPaste, Ellipsis, Globe, Maximize2, Minimize2, Minus, Plus, Power } from 'lucide-react'
+import { ClipboardPaste, Ellipsis, Globe, Maximize2, Minimize2, Minus, Plus, Power, X } from 'lucide-react'
 import { BROWSER_INPUT_TEXT_MAX_BYTES } from '@keiko/protocol/gateway'
 import type { BrowserControlAction } from '@keiko/protocol/gateway'
 import { Button } from '../../ui/button.js'
@@ -586,7 +586,17 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
           />
         </div>
         {error && <div role="alert" className="absolute inset-x-2 top-2 z-20 flex items-center gap-2 rounded-lg border border-border bg-popover p-2 text-xs text-destructive">
-          <span className="min-w-0 flex-1 break-words">{error}</span>{reconnect}
+          <span className="min-w-0 flex-1 break-words">{error}</span>
+          {reconnect ?? (browser.dismissError && (
+            <button
+              type="button"
+              aria-label="关闭错误提示"
+              className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+              onClick={browser.dismissError}
+            >
+              <X className="size-3.5" aria-hidden="true" />
+            </button>
+          ))}
         </div>}
         {!browser.hasVideo && !error && <p className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 p-3 text-center text-xs text-muted-foreground" role="status">
           {!connected ? '正在连接画面…' : '正在等待浏览器画面…'}

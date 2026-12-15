@@ -17,6 +17,17 @@ export const MIN_VIDEO_BITRATE_KBPS = 400
 // 总预算中预留约 12% 给协议与控制消息；关键帧和测速填充仍可能产生瞬时峰值。
 const VIDEO_BUDGET_KBPS = Math.floor(BROWSER_SELKIES_TOTAL_BUDGET_KBPS * 0.88)
 const CONTROL_SYNC_TIMEOUT_MS = 2500
+/** 接管重连或控制端切换期间等待内部控制连接就绪的超时（覆盖 `/api/tokens` 与 3s 握手）。 */
+const CONTROLLER_WAIT_TIMEOUT_MS = 6000
+/** 活跃视频播放期间 Wayland 调整分辨率与编码器重建的同步确认超时。 */
+const RESIZE_SYNC_TIMEOUT_MS = 8000
+
+/** `SelkiesStreamBridge` 可选超时参数（主要用于测试覆写，缺省使用生产默认值）。 */
+export interface SelkiesStreamBridgeOptions {
+  readonly controlSyncTimeoutMs?: number
+  readonly controllerWaitTimeoutMs?: number
+  readonly resizeSyncTimeoutMs?: number
+}
 
 /** Selkies 原生 Wayland 合成器提供的独占显示上下文；仅在当前受管进程代际内有效。 */
 export interface WaylandBrowserDisplay {
@@ -157,13 +168,14 @@ function initialSettings(viewport?: BrowserViewport): string {
   })}`
 }
 
-/** 只接受 Selkies 对主显示器的有效尺寸广播。 */
+/** 只接受 Selkies 对主显示器（或单显示器省略 displayId）的有效尺寸广播。 */
 function parseStreamResolution(text: string): BrowserViewport | undefined {
   try {
     const message: unknown = JSON.parse(text)
     if (!message || typeof message !== 'object') return undefined
     const value = message as { type?: unknown; displayId?: unknown; width?: unknown; height?: unknown }
-    if (value.type !== 'stream_resolution' || value.displayId !== 'primary' ||
+    if (value.type !== 'stream_resolution' ||
+        (value.displayId !== undefined && value.displayId !== 'primary') ||
         typeof value.width !== 'number' || typeof value.height !== 'number' ||
         !Number.isInteger(value.width) || !Number.isInteger(value.height) || value.width <= 0 || value.height <= 0) {
       return undefined
@@ -193,6 +205,10 @@ export class SelkiesStreamBridge {
   private readonly controllerWaiters = new Set<() => void>()
   private activeControlCancel?: () => void
   private pending = Promise.resolve()
+  private syncScheduled = false
+  private readonly controlSyncTimeoutMs: number
+  private readonly controllerWaitTimeoutMs: number
+  private readonly resizeSyncTimeoutMs: number
   private targetBitrateKbps: number
   private lastAppliedBitrateKbps: number
   private syncSequence = 0
@@ -205,10 +221,14 @@ export class SelkiesStreamBridge {
     private readonly master: string,
     initialViewport: BrowserViewport,
     private readonly failed: () => void,
+    options: SelkiesStreamBridgeOptions = {},
   ) {
     this.viewport = { width: initialViewport.width, height: initialViewport.height }
     this.targetBitrateKbps = computeSelkiesPerViewerBitrateKbps(1)
     this.lastAppliedBitrateKbps = this.targetBitrateKbps
+    this.controlSyncTimeoutMs = options.controlSyncTimeoutMs ?? CONTROL_SYNC_TIMEOUT_MS
+    this.controllerWaitTimeoutMs = options.controllerWaitTimeoutMs ?? CONTROLLER_WAIT_TIMEOUT_MS
+    this.resizeSyncTimeoutMs = options.resizeSyncTimeoutMs ?? RESIZE_SYNC_TIMEOUT_MS
   }
 
   /** 写入仅含键鼠哨兵的初始授权表，激活 Selkies 安全模式。 */
@@ -234,17 +254,27 @@ export class SelkiesStreamBridge {
     }
   }
 
-  /** 向 Selkies 当前内部 `controller` 连接投递已翻译的 Wayland 输入/剪贴板协议指令。 */
+  /** 向 Selkies 当前内部 `controller` 连接投递已翻译的 Wayland 输入/剪贴板协议指令；切换控制连接期间自动等待并重试一次。 */
   async sendInput(commands: readonly string[]): Promise<void> {
     if (commands.length === 0) return
     if (this.closed) throw new Error('Selkies stream closed')
     if (this.sendOnControllerViewer(commands)) return
-    const controller = await this.waitForController()
-    if (controller?.socket && controller.open && controller.socket.readyState === controller.socket.OPEN) {
-      for (const command of commands) controller.socket.send(command)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = await this.waitForController()
+      if (controller?.socket && controller.open && controller.socket.readyState === controller.socket.OPEN) {
+        try {
+          for (const command of commands) controller.socket.send(command)
+          return
+        } catch (error) {
+          if (!this.closed && (this.pickControllerViewer() || this.viewers.size > 0)) continue
+          throw error
+        }
+      }
+      if (!this.closed && this.viewers.size > 0) continue
+      await this.sendControlCommands(commands)
       return
     }
-    await this.sendControlCommands(commands)
+    throw new Error('Selkies controller connection unavailable')
   }
 
   private async replaceTokens(): Promise<void> {
@@ -271,10 +301,15 @@ export class SelkiesStreamBridge {
     }
   }
 
+  /** 合并尚未执行的令牌表同步，避免接管切换时因旧连接关闭与角色晋升连续发出重复 `/api/tokens` 请求。 */
   private synchronize(): Promise<void> {
+    if (this.syncScheduled) return this.pending
+    this.syncScheduled = true
     this.pending = this.pending.then(async () => {
+      this.syncScheduled = false
       if (!this.closed) await this.replaceTokens()
     }).catch(() => {
+      this.syncScheduled = false
       if (this.closed) return
       this.close()
       this.failed()
@@ -321,16 +356,20 @@ export class SelkiesStreamBridge {
         if (!viewer) return finish()
         if (viewer.open && viewer.socket && viewer.socket.readyState === viewer.socket.OPEN) finish(undefined, viewer)
       }
-      const timer = setTimeout(() => finish(new Error('Selkies controller connection timed out')), CONTROL_SYNC_TIMEOUT_MS)
+      const timer = setTimeout(() => finish(new Error('Selkies controller connection timed out')), this.controllerWaitTimeoutMs)
       timer.unref()
       this.controllerWaiters.add(check)
       check()
     })
   }
 
-  /** 等待 Selkies 的顺序回显和目标尺寸广播，断线或超时均不将请求值当作实际尺寸。 */
+  /** 等待 Selkies 的顺序回显和目标尺寸回报（含主显示器尺寸广播或完整目标尺寸视频帧），断线或超时均不将请求值当作实际尺寸。 */
   private sendAndWaitForSync(
-    socket: WebSocket, commands: readonly string[], target?: BrowserViewport, previousResolution?: BrowserViewport,
+    socket: WebSocket,
+    commands: readonly string[],
+    target?: BrowserViewport,
+    previousResolution?: BrowserViewport,
+    timeoutMs = this.controlSyncTimeoutMs,
   ): Promise<void> {
     this.syncSequence = (this.syncSequence + 1) % Number.MAX_SAFE_INTEGER
     const marker = `_sent,${this.syncSequence}`
@@ -349,19 +388,27 @@ export class SelkiesStreamBridge {
         else resolve()
       }
       const onMessage = (data: RawData, binary: boolean) => {
-        if (binary) return
         const bytes = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data)
-        const text = bytes.toString('utf8')
-        if (text === marker) markerReceived = true
-        else if (target) {
-          const actual = parseStreamResolution(text)
-          if (actual) resolution = actual
+        if (binary) {
+          if (target && bytes.length > 0 && bytes[0] === BROWSER_BINARY_FRAME_VIDEO) {
+            const frame = parseSelkiesVideoPacket(bytes)
+            if (frame && frame.stripeY === 0 && frame.width === target.width && frame.height === target.height) {
+              resolution = { width: frame.width, height: frame.height }
+            }
+          }
+        } else {
+          const text = bytes.toString('utf8')
+          if (text === marker) markerReceived = true
+          else if (target) {
+            const actual = parseStreamResolution(text)
+            if (actual) resolution = actual
+          }
         }
         if (markerReceived && (!target || (resolution?.width === target.width && resolution.height === target.height))) finish()
       }
       const onClose = () => finish(new Error('Selkies connection closed before synchronization'))
       const onError = (error: Error) => finish(error)
-      const timer = setTimeout(() => finish(new Error('Selkies synchronization timed out')), CONTROL_SYNC_TIMEOUT_MS)
+      const timer = setTimeout(() => finish(new Error('Selkies synchronization timed out')), timeoutMs)
       timer.unref()
       socket.on('message', onMessage)
       socket.once('close', onClose)
@@ -560,10 +607,16 @@ export class SelkiesStreamBridge {
           const socket = controller.socket
           try {
             // 上次确认超时后重试时，Selkies 对已生效的相同尺寸不再广播，需结合该连接最近一次回报。
-            await this.sendAndWaitForSync(socket, [`r,${target.width}x${target.height}`], target, controller.resolution)
+            await this.sendAndWaitForSync(
+              socket,
+              [`r,${target.width}x${target.height}`],
+              target,
+              controller.resolution,
+              this.resizeSyncTimeoutMs,
+            )
           } catch (error) {
             const replacement = this.pickControllerViewer()
-            if (!this.closed && replacement && replacement !== controller) continue
+            if (!this.closed && replacement && (replacement !== controller || replacement.socket !== socket)) continue
             throw error
           }
           // 确认期间若控制连接切换，新连接的初始设置可能覆盖尺寸，需要在新连接上重新同步。
@@ -619,7 +672,7 @@ export class SelkiesStreamBridge {
         }
         const cancel = () => finish(new Error('Selkies stream closed'))
         this.activeControlCancel = cancel
-        const timer = setTimeout(() => finish(new Error('Selkies control sync timed out')), CONTROL_SYNC_TIMEOUT_MS)
+        const timer = setTimeout(() => finish(new Error('Selkies control sync timed out')), this.controlSyncTimeoutMs)
         timer.unref()
         socket.once('open', () => {
           const initial = initialSettings(viewport ?? this.viewport)

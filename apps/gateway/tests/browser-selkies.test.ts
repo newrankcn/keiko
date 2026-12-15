@@ -167,6 +167,7 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
   let closeOnResize = false
   let holdResize = false
   let holdMarker = false
+  let frameOnlyResize = false
   let releaseResize: (() => void) | undefined
   let releaseMarker: (() => void) | undefined
   let resolution = { width: 1280, height: 800 }
@@ -240,7 +241,11 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
         if (next.width === resolution.width && next.height === resolution.height) return
         const apply = () => {
           resolution = next
-          reportResolution()
+          if (frameOnlyResize) {
+            socket.send(buildSelkiesVideoPacket({ frameKind: 1, frameId: 9, ...resolution, payload: samplePayload }), { binary: true })
+          } else {
+            reportResolution()
+          }
           waitingOnResize = false
           if (pendingMarker) echoMarker(pendingMarker)
           pendingMarker = undefined
@@ -259,7 +264,11 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
     })
   })
   const failed = vi.fn()
-  const bridge = new SelkiesStreamBridge(socketPath, master, { width: 1280, height: 800 }, failed)
+  const bridge = new SelkiesStreamBridge(socketPath, master, { width: 1280, height: 800 }, failed, {
+    controlSyncTimeoutMs: 500,
+    controllerWaitTimeoutMs: 500,
+    resizeSyncTimeoutMs: 500,
+  })
   try {
     server.listen(socketPath)
     await once(server, 'listening')
@@ -355,22 +364,30 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
     await vi.waitFor(() => expect(lastBitrate()).toBe('vb,2000'))
     expect(stats1.at(-1)).toEqual({ targetBitrateKbps: 2000, viewerCount: 2 })
 
-    // 控制端退出时以新角色重建内部连接，外部观看句柄保持有效。
+    // 控制端退出时以新角色重建内部连接，外部观看句柄保持有效；期间并发输入在晋升完成后继续投递。
     holdResize = true
     releaseResize = undefined
     const promotedResize = bridge.resize({ width: 800, height: 600 })
     await vi.waitFor(() => expect(releaseResize).toBeDefined())
     holdResize = false
     viewer1.close()
+    const handoverInput = bridge.sendInput(['sf,0.00,45.00'])
     expect(await promotedResize).toEqual({ width: 800, height: 600 })
+    await handoverInput
     await vi.waitFor(() => expect(frames2.length).toBeGreaterThan(1))
     expect(viewer2Closed).not.toHaveBeenCalled()
     expect(receivedCommands).toContainEqual(expect.objectContaining({
       role: 'controller', text: 'SETTINGS,{"displayId":"primary","initialClientWidth":960,"initialClientHeight":720}',
     }))
     expect(receivedCommands).toContainEqual(expect.objectContaining({ role: 'controller', text: 'r,800x600' }))
+    expect(receivedCommands).toContainEqual(expect.objectContaining({ role: 'controller', text: 'sf,0.00,45.00' }))
     expect(lastBitrate()).toBe('vb,2000')
     expect(receivedCommands.filter(c => c.text.startsWith('vb,')).every(c => Number(c.text.slice(3)) <= 2000)).toBe(true)
+
+    // 活跃视频流未额外广播 stream_resolution 时，完整目标尺寸的视频帧与顺序回显同样可确认 resize。
+    frameOnlyResize = true
+    expect(await bridge.resize({ width: 840, height: 600 })).toEqual({ width: 840, height: 600 })
+    frameOnlyResize = false
 
     // 断线未确认的目标不覆盖已确认视口，后续控制连接继续使用旧尺寸。
     closeOnResize = true
@@ -383,7 +400,7 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
     const viewer3 = bridge.attachViewer({ onFrame: frame => frames3.push(frame), onClose: vi.fn() })
     await vi.waitFor(() => expect(frames3).toHaveLength(1))
     expect(receivedCommands).toContainEqual(expect.objectContaining({
-      role: 'controller', text: 'SETTINGS,{"displayId":"primary","initialClientWidth":800,"initialClientHeight":600}',
+      role: 'controller', text: 'SETTINGS,{"displayId":"primary","initialClientWidth":840,"initialClientHeight":600}',
     }))
 
     reject = true

@@ -119,8 +119,12 @@ export function useManagedBrowser(canOperate: boolean) {
         statusRetries.current = 0
         setError('')
       }
+      const previousEpoch = latestState.current?.page.epoch
       latestState.current = next
       setState(next)
+      if (previousEpoch && next.status === 'running' && next.page.epoch !== previousEpoch) {
+        setError('')
+      }
       if (!probed.current && next.status === 'stopped' && next.environment === null) {
         probed.current = true
         setChecking(true)
@@ -272,6 +276,7 @@ export function useManagedBrowser(canOperate: boolean) {
     videoSize: video.videoSize,
     readVideoCounters: video.readCounters,
     error: captureError || error || clientError || video.decoderError,
+    dismissError: !captureError && !clientError && !video.decoderError && Boolean(error) ? () => setError('') : undefined,
     canReconnect: !state || Boolean(clientError || video.decoderError) || (running && !connected && !captureError),
     cursor: writer && connected ? cursor : null,
     detect: () => request(signal => gatewayClient.detectManagedBrowser(signal)),
