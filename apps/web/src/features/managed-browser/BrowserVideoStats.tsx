@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react'
 import type { BrowserStreamStats } from '@keiko/protocol/gateway'
 
+/** 解码按输出计，绘制按画布提交批次计；接收到绘制的耗时不含网络与屏幕扫描。 */
 export interface BrowserVideoCounters {
   readonly timestamp: number
   readonly framesDecoded: number
+  readonly framesPainted: number
+  readonly totalHeldMs: number
   readonly bytesReceived: number
   readonly totalDecodeMs: number
   readonly framesDropped: number
@@ -15,11 +18,15 @@ export function computeBrowserVideoMetrics(current: BrowserVideoCounters, previo
   const duration = previous ? current.timestamp - previous.timestamp : 0
   const delta = (next: number, prev?: number) => duration > 0 && prev !== undefined ? Math.max(0, next - prev) : undefined
   const frames = delta(current.framesDecoded, previous?.framesDecoded)
+  const paints = delta(current.framesPainted, previous?.framesPainted)
+  const heldMs = delta(current.totalHeldMs, previous?.totalHeldMs)
   const bytes = delta(current.bytesReceived, previous?.bytesReceived)
   const decodeMs = delta(current.totalDecodeMs, previous?.totalDecodeMs)
   const dropped = delta(current.framesDropped, previous?.framesDropped)
   return {
     fps: frames !== undefined ? Math.round(frames * 1000 / duration) : undefined,
+    paintFps: paints !== undefined ? Math.round(paints * 1000 / duration) : undefined,
+    heldMs: paints && heldMs !== undefined ? (heldMs / paints).toFixed(1) : undefined,
     mbps: bytes !== undefined ? (bytes * 8 / duration / 1000).toFixed(2) : undefined,
     decodeMs: frames && decodeMs !== undefined ? (decodeMs / frames).toFixed(1) : undefined,
     dropped,
@@ -57,6 +64,8 @@ export function BrowserVideoStats({ connected, readCounters }: {
       <p className="font-medium">H.264 · WebSocket · {connected ? '已连接' : '等待连接'}</p>
       <dl className="mt-2 grid grid-cols-2 gap-y-1 tabular-nums">
         <dt>解码帧率</dt><dd>{metrics?.fps ?? '—'} FPS</dd>
+        <dt>画布绘制帧率</dt><dd>{metrics?.paintFps ?? '—'} FPS</dd>
+        <dt>接收至绘制</dt><dd>{metrics?.heldMs ?? '—'} ms</dd>
         <dt>接收码率</dt><dd>{metrics?.mbps ?? '—'} Mbps</dd>
         <dt>单路码率上限</dt><dd>{metrics?.targetMbps ? `${metrics.targetMbps} Mbps` : '—'}</dd>
         <dt>总出口预算</dt><dd>{metrics?.maxMbps ? `${metrics.maxMbps} Mbps` : '—'}</dd>

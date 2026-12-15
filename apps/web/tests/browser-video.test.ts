@@ -1,6 +1,114 @@
-import { describe, expect, it } from 'vitest'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { computeBrowserVideoMetrics } from '../src/features/managed-browser/BrowserVideoStats.js'
-import { extractAvcCodecString, webCodecsPlaybackError } from '../src/features/managed-browser/useBrowserVideo.js'
+import { extractAvcCodecString, useBrowserVideo, webCodecsPlaybackError } from '../src/features/managed-browser/useBrowserVideo.js'
+
+/** 只用 React 服务端渲染初始化 Hook；固定解码 2 ms、等待刷新 16 ms，不依赖真实 GPU 和显示器。 */
+function playback(pointerActive: boolean) {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => setTimeout(() => callback(performance.now()), 16))
+  vi.stubGlobal('cancelAnimationFrame', clearTimeout)
+  const closeFrame = vi.fn()
+  vi.stubGlobal('EncodedVideoChunk', class {
+    readonly timestamp: number
+    constructor(init: EncodedVideoChunkInit) { this.timestamp = init.timestamp }
+  })
+  vi.stubGlobal('VideoDecoder', class {
+    state = 'configured'
+    decodeQueueSize = 0
+    configure = vi.fn()
+    constructor(private readonly init: VideoDecoderInit) {}
+    close() { this.state = 'closed' }
+    decode(chunk: EncodedVideoChunk) {
+      // 即使在这两毫秒内重连，也模拟旧解码器的迟到输出。
+      setTimeout(() => this.init.output({ timestamp: chunk.timestamp, close: closeFrame } as unknown as VideoFrame), 2)
+    }
+  })
+  const drawImage = vi.fn()
+  const getContext = vi.fn<() => { drawImage: typeof drawImage } | null>(() => ({ drawImage }))
+  const canvas = { current: { width: 0, height: 0, getContext } as unknown as HTMLCanvasElement }
+  const ack = vi.fn()
+  let video!: ReturnType<typeof useBrowserVideo>
+  function Capture() {
+    video = useBrowserVideo(canvas, ack, pointerActive)
+    return null
+  }
+  renderToStaticMarkup(createElement(Capture))
+  const push = (frameId: number, keyFrame = frameId === 1, pageEpoch = 1) => video.pushFrame({
+    header: { codec: 'h264', keyFrame, frameId, pageEpoch, width: 800, height: 600, stripeY: 0 },
+    data: new Uint8Array([0, 0, 1, 0x41]),
+  })
+  return { push, video, drawImage, getContext, ack, closeFrame }
+}
+
+describe('托管浏览器画面绘制与确认', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  it('按住时解码后直绘，突发只在刷新时绘制剩余末帧，每帧恰好释放一次', () => {
+    const { push, ack, drawImage, closeFrame, video } = playback(true)
+    push(1)
+    vi.advanceTimersByTime(2)
+    expect(ack.mock.calls).toEqual([[1, 2]])
+    push(2)
+    push(3)
+    vi.advanceTimersByTime(2)
+    expect(drawImage).toHaveBeenCalledOnce()
+    vi.advanceTimersByTime(16)
+    expect(ack.mock.calls).toEqual([[1, 2], [3, 18]])
+    expect(closeFrame).toHaveBeenCalledTimes(3)
+    expect(video.readCounters()).toMatchObject({ framesDecoded: 3, framesPainted: 2, framesDropped: 1, totalHeldMs: 20 })
+  })
+
+  it('新帧追上时取消旧刷新，重连清理待画帧并忽略旧解码器的输出', () => {
+    const { push, ack, video, closeFrame } = playback(true)
+    push(1)
+    vi.advanceTimersByTime(2)
+    push(2)
+    vi.advanceTimersByTime(8)
+    push(3)
+    vi.advanceTimersByTime(2)
+    expect(ack.mock.calls).toEqual([[1, 2], [3, 2]])
+    push(4)
+    vi.advanceTimersByTime(2)
+    push(5)
+    video.reset(true)
+    push(6, true)
+    vi.advanceTimersByTime(32)
+    expect(ack.mock.calls).toEqual([[1, 2], [3, 2], [6, 2]])
+    expect(closeFrame).toHaveBeenCalledTimes(6)
+  })
+
+  it('普通观看仍等刷新并按 80 ms 节流确认，换页和关键帧立即确认', () => {
+    const { push, ack, drawImage } = playback(false)
+    push(1)
+    vi.advanceTimersByTime(2)
+    expect(drawImage).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(16)
+    push(2)
+    vi.advanceTimersByTime(18)
+    push(3, false, 2)
+    vi.advanceTimersByTime(18)
+    push(4, true, 2)
+    vi.advanceTimersByTime(80)
+    push(5, false, 2)
+    vi.advanceTimersByTime(18)
+    expect(drawImage).toHaveBeenCalledTimes(5)
+    expect(ack.mock.calls).toEqual([[1, 18], [3, 18], [4, 18], [5, 18]])
+  })
+
+  it('画布无法绘制时只释放帧，不回传确认', () => {
+    const { push, getContext, ack, closeFrame } = playback(true)
+    getContext.mockReturnValue(null)
+    push(1)
+    vi.advanceTimersByTime(20)
+    expect(ack).not.toHaveBeenCalled()
+    expect(closeFrame).toHaveBeenCalledOnce()
+  })
+})
 
 describe('WebCodecs H.264 画面解码与诊断采样', () => {
   it('校验安全上下文与 WebCodecs 解码能力', () => {
@@ -24,10 +132,12 @@ describe('WebCodecs H.264 画面解码与诊断采样', () => {
     expect(extractAvcCodecString(deltaOnly)).toBe('avc1.42e028')
   })
 
-  it('按采样区间差分计算解码帧率、接收码率与每帧解码耗时，静止时归零', () => {
+  it('区分实际绘制与解码帧率，按采样区间计算平均耗时，静止时归零', () => {
     const first = {
       timestamp: 1000,
       framesDecoded: 10,
+      framesPainted: 8,
+      totalHeldMs: 40,
       bytesReceived: 100_000,
       totalDecodeMs: 25,
       framesDropped: 0,
@@ -36,6 +146,8 @@ describe('WebCodecs H.264 画面解码与诊断采样', () => {
     const second = {
       timestamp: 2000,
       framesDecoded: 40,
+      framesPainted: 33,
+      totalHeldMs: 165,
       bytesReceived: 350_000,
       totalDecodeMs: 85,
       framesDropped: 1,
@@ -43,6 +155,8 @@ describe('WebCodecs H.264 画面解码与诊断采样', () => {
     }
     expect(computeBrowserVideoMetrics(second, first)).toEqual({
       fps: 30,
+      paintFps: 25,
+      heldMs: '5.0',
       mbps: '2.00',
       decodeMs: '2.0',
       dropped: 1,
@@ -53,6 +167,8 @@ describe('WebCodecs H.264 画面解码与诊断采样', () => {
     const idle = { ...second, timestamp: 3000 }
     expect(computeBrowserVideoMetrics(idle, second)).toMatchObject({
       fps: 0,
+      paintFps: 0,
+      heldMs: undefined,
       mbps: '0.00',
       decodeMs: undefined,
       dropped: 0,

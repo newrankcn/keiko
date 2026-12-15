@@ -40,8 +40,8 @@ async function writeLocalClipboard(text: string): Promise<void> {
   }
 }
 
-/** 浏览器标签可见期间持有状态订阅、画面连接和接管租约，卸载时关闭并释放。 */
-export function useManagedBrowser(canOperate: boolean) {
+/** 管理状态订阅、画面连接和接管租约；按住指针只改变当前操作者的绘制节奏，不重连。 */
+export function useManagedBrowser(canOperate: boolean, pointerActive: boolean) {
   const [clientId] = useState(createUuid)
   const [state, setState] = useState<BrowserStateView>()
   const [lease, setLease] = useState<number>()
@@ -78,7 +78,7 @@ export function useManagedBrowser(canOperate: boolean) {
 
   const video = useBrowserVideo(canvas, (frameId, heldMs) => {
     connection.current?.frames.sendAck(frameId, heldMs)
-  })
+  }, pointerActive && writer && connected)
   const videoRef = useRef(video)
   videoRef.current = video
 
