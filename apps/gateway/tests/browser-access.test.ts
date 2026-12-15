@@ -170,6 +170,31 @@ describe('BrowserAccess', () => {
     expect(access.owner.kind).toBe('idle')
   })
 
+  it('输入等待峰值以合并首项计时，仅当前写连接可读，采样不影响队列', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const access = instance()
+    const { leaseEpoch } = await access.takeover(operator, { clientId: 'operator-window' })
+    const { id } = access.connect(controlTicket(access, leaseEpoch).ticket, origin, vi.fn())
+    const view = access.connect(viewTicket(access).ticket, origin, vi.fn())
+    const blocker = Promise.withResolvers<void>()
+    const first = access.dispatch(id, () => blocker.promise)
+    await Promise.resolve()
+    const wheel = (payload: number) => access.dispatchCoalesced<number>(id, {
+      key: 'wheel:1:0', payload, merge: (a, b) => a + b, run: async () => undefined,
+    })
+    const second = wheel(10)
+    vi.advanceTimersByTime(12)
+    const third = wheel(20)
+    expect(access.sampleInputQueueMs(view.id)).toBeNull()
+    expect(access.sampleInputQueueMs(id)).toBe(12)
+    vi.advanceTimersByTime(7)
+    blocker.resolve()
+    await Promise.all([first, second, third])
+    expect(access.sampleInputQueueMs(id)).toBe(19)
+    expect(access.sampleInputQueueMs(id)).toBeNull()
+    await access.deactivate()
+  })
+
   it('队列满时保留一个有序松键位置，仍拒绝额外输入', async () => {
     const access = instance()
     const { leaseEpoch } = await access.takeover(operator, { clientId: 'operator-window' })

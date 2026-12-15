@@ -4,7 +4,7 @@ import {
   BROWSER_TICKET_PROTOCOL_PREFIX, BROWSER_VIDEO_FRAME_HEADER_BYTES, BROWSER_VIDEO_FRAME_MAX_BYTES,
   isBrowserCursorImage,
   type BrowserControlInput, type BrowserCursorImage, type BrowserStreamCodec,
-  type BrowserStreamError, type BrowserStreamFrameAck, type BrowserStreamStats,
+  type BrowserStreamDiagnostics, type BrowserStreamError, type BrowserStreamFrameAck, type BrowserStreamStats,
   type BrowserStreamTicket, type BrowserVideoFrameHeader,
 } from '@keiko/protocol/gateway'
 
@@ -33,6 +33,8 @@ export interface BrowserFrameOptions {
 export interface BrowserFrameConnection {
   readonly open: boolean
   readonly codec: BrowserStreamCodec
+  /** 仅表示本地写连接暂时积压；断线、消息过大和服务端拒绝均不能据此重放。 */
+  readonly inputBackpressured: boolean
   /** 仅写连接可投递当前页面代际的有界输入，返回是否进入发送缓冲。 */
   send(input: BrowserControlInput): boolean
   /** 观看与写连接均可回传帧渲染确认，供 Selkies 原生拥塞控制估算公网队列与往返。 */
@@ -86,6 +88,18 @@ function openSocket(
   return { socket, close }
 }
 
+/** 诊断是可选扩展，缺失或畸形时不影响原有视频和带宽统计。 */
+function parseDiagnostics(value: unknown): BrowserStreamDiagnostics | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const { frameAckMs, transportMs, pendingFrames, bufferedBytes, inputQueueMs, droppedFrames, keyframeWaits } =
+    value as Record<string, unknown>
+  const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+  const time = (n: unknown): n is number | null => n === null || count(n)
+  if (!time(frameAckMs) || !time(transportMs) || !time(inputQueueMs) || !count(pendingFrames) ||
+      !count(bufferedBytes) || !count(droppedFrames) || !count(keyframeWaits)) return undefined
+  return { frameAckMs, transportMs, pendingFrames, bufferedBytes, inputQueueMs, droppedFrames, keyframeWaits }
+}
+
 /** 单路连接同时承载下行 H.264 二进制画面、文本状态事件以及上行控制输入与帧确认。 */
 export function connectBrowserFrames(
   endpoint: URL, ticket: BrowserStreamTicket, options: BrowserFrameOptions, signal?: AbortSignal,
@@ -120,8 +134,10 @@ export function connectBrowserFrames(
           typeof parsed.targetBitrateKbps === 'number' && Number.isFinite(parsed.targetBitrateKbps) &&
           typeof parsed.maxBitrateKbps === 'number' && Number.isFinite(parsed.maxBitrateKbps) &&
           typeof parsed.viewerCount === 'number' && Number.isInteger(parsed.viewerCount) && parsed.viewerCount >= 0) {
+        const diagnostics = parseDiagnostics(parsed.diagnostics)
         options.onStats?.({
           type: 'stats',
+          ...(diagnostics ? { diagnostics } : {}),
           targetBitrateKbps: parsed.targetBitrateKbps,
           maxBitrateKbps: parsed.maxBitrateKbps,
           viewerCount: parsed.viewerCount,
@@ -134,8 +150,11 @@ export function connectBrowserFrames(
   return {
     get open() { return socket.readyState === WebSocket.OPEN && socket.protocol === BROWSER_STREAM_PROTOCOL },
     codec: ticket.codec,
+    get inputBackpressured() {
+      return this.open && ticket.mode === 'control' && socket.bufferedAmount >= BROWSER_CONTROL_MAX_BYTES
+    },
     send(input) {
-      if (!this.open || ticket.mode !== 'control' || socket.bufferedAmount >= BROWSER_CONTROL_MAX_BYTES) return false
+      if (!this.open || ticket.mode !== 'control' || this.inputBackpressured) return false
       const message = JSON.stringify(input)
       if (textEncoder.encode(message).length > BROWSER_CONTROL_MAX_BYTES) return false
       socket.send(message)
@@ -143,7 +162,9 @@ export function connectBrowserFrames(
     },
     sendAck(frameId, heldMs) {
       if (!this.open || !Number.isInteger(frameId) || frameId < 0 || frameId > 0xffff) return false
-      if (socket.bufferedAmount >= BROWSER_CONTROL_MAX_BYTES) return false
+      // 共享上行缓冲时为控制动作预留空间；过期 ACK 不排队重放。
+      const ackLimit = ticket.mode === 'control' ? BROWSER_CONTROL_MAX_BYTES / 2 : BROWSER_CONTROL_MAX_BYTES
+      if (socket.bufferedAmount >= ackLimit) return false
       const payload: BrowserStreamFrameAck = heldMs !== undefined && Number.isFinite(heldMs) && heldMs >= 0
         ? { type: 'ack', frameId, heldMs: Math.min(60_000, Math.round(heldMs)) }
         : { type: 'ack', frameId }

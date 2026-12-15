@@ -118,6 +118,12 @@ describe('浏览器开发页来源', () => {
 
       connection.send(JSON.stringify({ type: 'ack', frameId: 9, heldMs: 14 }))
       await vi.waitFor(() => expect(ackFrame).toHaveBeenCalledWith(9, 14))
+      await vi.waitFor(() => {
+        expect(receivedText.map(message => JSON.parse(message))).toContainEqual(expect.objectContaining({
+          type: 'stats',
+          diagnostics: expect.objectContaining({ frameAckMs: expect.any(Number), pendingFrames: 0, inputQueueMs: null }),
+        }))
+      }, { timeout: 2500 })
 
       // 真实断开同时关闭底层 socket 与 WebSocket；injectWS 的 WS 传输是内存 duplex，与传入的 socket 无关，
       // 因此需分别触发访问层句柄回收（原始 socket）与媒体观看端回收（WS）。

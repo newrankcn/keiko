@@ -38,6 +38,7 @@ export interface BrowserInputCoalesce<P = unknown> {
 
 interface QueuedInput {
   readonly streamId: string
+  readonly queuedAt: number
   execute: () => Promise<unknown>
   readonly resolve: (value: unknown) => void
   readonly reject: (error: unknown) => void
@@ -67,6 +68,7 @@ interface Ticket {
 }
 
 interface Stream extends BrowserStreamHandle {
+  maxInputWaitMs: number | null
   readonly clientId: string
   readonly origin: string
   readonly actor: BrowserAccessActor
@@ -211,7 +213,7 @@ export class BrowserAccess {
     }
     if (this.streams.size >= MAX_STREAMS) throw new BrowserAccessError('BROWSER_STREAM_LIMIT')
     const id = randomUUID()
-    this.streams.set(id, { id, mode, actor: ticket.actor, close, origin, clientId: ticket.input.clientId })
+    this.streams.set(id, { id, mode, actor: ticket.actor, close, origin, clientId: ticket.input.clientId, maxInputWaitMs: null })
     if (mode === 'control' && this.lease) {
       this.lease.streamId = id
       this.clearLeaseTimer()
@@ -305,6 +307,16 @@ export class BrowserAccess {
     throw new BrowserAccessError('BROWSER_BUSY')
   }
 
+  /** 采样本连接的出队峰值和仍在排队的最老输入；合并时以首个事件入队为起点。 */
+  sampleInputQueueMs(streamId: string): number | null {
+    const stream = this.streams.get(streamId)
+    if (!stream || stream.mode !== 'control' || this.lease?.streamId !== streamId) return null
+    const oldest = this.pendingInputs.find(entry => entry.streamId === streamId)
+    const peak = stream.maxInputWaitMs
+    stream.maxInputWaitMs = null
+    return oldest ? Math.max(peak ?? 0, Math.round(performance.now() - oldest.queuedAt)) : peak
+  }
+
   private enqueueInput(
     streamId: string,
     execute: () => Promise<unknown>,
@@ -319,6 +331,7 @@ export class BrowserAccess {
     })
     const entry: QueuedInput = {
       streamId,
+      queuedAt: performance.now(),
       execute,
       resolve,
       reject,
@@ -340,6 +353,8 @@ export class BrowserAccess {
           this.activeInputCount++
           try {
             this.requireWriter(entry.streamId)
+            const stream = this.streams.get(entry.streamId)!
+            stream.maxInputWaitMs = Math.max(stream.maxInputWaitMs ?? 0, Math.round(performance.now() - entry.queuedAt))
             const value = await entry.execute()
             entry.resolve(value)
           } catch (error) {

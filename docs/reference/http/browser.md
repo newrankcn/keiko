@@ -35,12 +35,23 @@ SSE 在连接后发出 `event: state`，`data` 为当前全量快照，空闲时
 - 服务端经由 `/v1/browser/stream` 下发二进制帧：
   - 首字节 `0x04` 为 H.264 视频帧，带 16 字节大端头（`type(1) + flags(1) + frameId(2) + pageEpoch(4) + width(2) + height(2) + stripeY(2) + reserved(2)`）+ 原始 H.264 Annex-B 载荷（单帧上限 2 MiB）。`flags` 高 4 位为编码 ID（`1` = H.264），低 4 位为关键帧标记（`1` = Keyframe，`0` = Delta）。
   - 首字节 `0x07` 为 Selkies 原生拥塞控制的链路测速填充包，客户端无需解码。
-- 观看与控制连接均可发送 UTF-8 JSON `{ type: "ack", frameId, heldMs? }` 上报渲染帧确认，由 Gateway 转为 `CLIENT_FRAME_ACK` 交给 Selkies 原生拥塞控制。工作台仅在提交画布后确认，`heldMs` 从客户端接收计至提交画布，每次画布提交均直接回传确认。
-- Gateway 下发只读的 `{ type: "stats", targetBitrateKbps, maxBitrateKbps, viewerCount }` 文本事件。`maxBitrateKbps` 是含协议预留的总出口预算（5000 kbps），`targetBitrateKbps` 是按当前观看数分配的单路编码上限（`min(2000, floor(4400 / viewerCount))`，1～8 人），不是瞬时接收码率。
+- 观看与控制连接均可发送 UTF-8 JSON `{ type: "ack", frameId, heldMs? }` 上报渲染帧确认，由 Gateway 转为 `CLIENT_FRAME_ACK` 交给 Selkies 原生拥塞控制。工作台仅在提交画布后确认，`heldMs` 从客户端接收计至提交画布，提交后立即尝试回传；上行积压时跳过本次确认，不在恢复后补发。控制连接发送缓冲达 16 KiB 时优先为输入保留空间，只读连接在 32 KiB 时暂停确认。
+- Gateway 下发只读的 `{ type: "stats", targetBitrateKbps, maxBitrateKbps, viewerCount, diagnostics? }` 文本事件。`maxBitrateKbps` 是含协议预留的总出口预算（5000 kbps），`targetBitrateKbps` 是按当前观看数分配的单路编码上限（`min(2000, floor(4400 / viewerCount))`，1～8 人），不是瞬时接收码率。
+- `diagnostics` 只属于当前连接，约每秒一次；初始带宽通知、人数变化或旧版本可能不带该字段。Gateway 发送缓冲高于 32 KiB 时延后采样下发，保留期间的缓冲峰值。所有计数均为非负整数，耗时以毫秒计，无样本时为 `null`。
+
+| 诊断字段 | 含义 |
+| --- | --- |
+| `frameAckMs` | 采样区间内最后一个匹配确认的往返时间，从 Gateway 投递到收到画布提交确认。 |
+| `transportMs` | 上述时间减去客户端 `heldMs`，最低为 0；未提供持帧时间时为空，包含代理和排队时间。 |
+| `pendingFrames` | 尚在跟踪的帧号数，最多 128 个；按发送顺序处理合并绘制以及 16 位帧号回绕。 |
+| `bufferedBytes` | 本区间观察到的 Gateway 发送缓冲峰值，单位字节。 |
+| `inputQueueMs` | 当前控制连接已出队输入的最大等待与仍排队最老输入的等待取大值；合并从首项计时，只读连接始终为空。 |
+| `droppedFrames`、`keyframeWaits` | Gateway 对该连接累计的丢帧数与进入等待关键帧的次数，按画面条带独立恢复。 |
 
 ## 控制通道与人工输入
 
 - 接管连接可发送 UTF-8 JSON `{ pageEpoch, action }`，单条消息限 32 KiB。输入为枚举化的原生 Wayland 交互动作：`pointer`、`wheel`、`key`、`text`（中文 IME 提交与纯文本输入）、`clipboard-write`（写入远端纯文本剪贴板）、`copy`（触发远端复制并回读剪贴板）和 `resize`（`{ kind: "resize", width, height }`，范围 `320×240`～`1920×1200`），定义见 [Protocol](../../../packages/protocol/src/gateway/browser.ts)。
+- 工作台仅在控制连接本地发送缓冲达到 32 KiB 时暂存尚未发送的输入，最多 16 项，每 8 ms 检查，最长从首项起算 160 ms。队列保持顺序，允许合并相邻的同类滚轮或移动。过期或溢出时清空并关闭本连接；已发送、服务端拒绝和旧连接的输入都不会自动重放。
 - `pointer` 仍按单点发送。Gateway 只合并同一控制连接、视口代际、按键掩码与修饰键下相邻的待处理 `move`。悬停只留末点；拖动按序保留每批最多 16 个点，超限时优先精简直线中间点，再按序翻译为 Selkies `m` 指令。常规输入队列上限为 24 项（含执行中），满载时优先淘汰悬停，`up` 可额外使用一个队尾位置，不插队。
 - 连续 `wheel` 在队尾累加位移并经 Selkies `sf`/`sfe` 投递；按住的键盘按键由 Gateway 每 100 ms 维持 `kh` 心跳，失去租约或断线时自动下发 `kr` 与松键复位。`resize` 在队尾保留最新尺寸，由 Gateway 通过私有 Unix socket 向 Selkies 原生 Wayland 合成器下发 `r,<W>x<H>`，成功后更新 `page.viewport` 并推进 `page.epoch`（同时通过 SSE 广播），使旧坐标输入自然失效。
 - 观看连接发送非 `ack` 业务消息、提交二进制或超限畸形输入时，服务端关闭连接。客户端可收到服务端下发的文本 JSON 事件：`{ type: "error", code }`、`{ type: "cursor", cursor }`（仅控制连接可接收的 Selkies 原生 PNG 光标位图 `{ pngBase64, width, height, hotX, hotY, handle }`，尺寸上限 128 px）、`{ type: "clipboard", text }`（仅控制连接可接收的纯文本剪贴板，限 8 KiB，自动过滤图片与敏感标记）与 `{ type: "stats", ... }`。

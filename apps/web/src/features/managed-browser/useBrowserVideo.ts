@@ -5,6 +5,7 @@ import type { BrowserStreamStats, BrowserViewport } from '@keiko/protocol/gatewa
 const DEFAULT_AVC_CODEC = 'avc1.42e028'
 // 本地单帧解码仅需数毫秒，适当放宽队列阈值以避免网络/反代短突发误触发 needsKeyframe 冻屏。
 const MAX_PENDING_VIDEO_FRAMES = 24
+const STALE_DECODE_MS = 100
 // 短时间突发解码输出合并到下一次刷新，正常间隔的帧在前台解码后直接提交画布以降低交互延迟。
 const PAINT_BURST_MS = 8
 
@@ -111,6 +112,8 @@ export function useBrowserVideo(
     bytesReceived: 0,
     totalDecodeMs: 0,
     framesDropped: 0,
+    keyframeWaits: 0,
+    inputFailures: 0,
     serverStats: undefined as BrowserStreamStats | undefined,
   })
 
@@ -150,6 +153,7 @@ export function useBrowserVideo(
       return
     }
     let latest: PendingDecodedFrame | undefined
+    let latestTimestamp = -Infinity
     let resized = false
     for (const item of rt.pendingPaint.values()) {
       const { videoFrame, header } = item
@@ -164,7 +168,11 @@ export function useBrowserVideo(
           resized = true
         }
         ctx.drawImage(videoFrame, 0, header.stripeY)
-        latest = item
+        // 同条带覆盖不会改变 Map 顺序；用本地递增的解码时间戳选择本批最新帧，兼容帧号回绕。
+        if (videoFrame.timestamp > latestTimestamp) {
+          latestTimestamp = videoFrame.timestamp
+          latest = item
+        }
       } finally {
         try { videoFrame.close() } catch { /* ignore */ }
       }
@@ -213,7 +221,30 @@ export function useBrowserVideo(
         clearDecoders()
       }
     }
-    const existing = rt.decoders.get(header.stripeY)
+    let existing = rt.decoders.get(header.stripeY)
+    if (existing && header.keyFrame) {
+      // 只在有独立解码起点时清空落后条带，不能跳过增量帧后沿用旧参考链。
+      const now = performance.now()
+      const pending = rt.pendingPaint.get(header.stripeY)
+      const stale = existing.needsKeyframe || existing.decoder.decodeQueueSize >= MAX_PENDING_VIDEO_FRAMES ||
+        (pending && now - pending.receivedAt >= STALE_DECODE_MS) ||
+        Array.from(rt.timings.values()).some(t => t.header.stripeY === header.stripeY && now - t.receivedAt >= STALE_DECODE_MS)
+      if (stale) {
+        rt.decoders.delete(header.stripeY)
+        if (existing.decoder.state !== 'closed') existing.decoder.close()
+        existing = undefined
+        for (const [timestamp, timing] of rt.timings) {
+          if (timing.header.stripeY !== header.stripeY) continue
+          rt.timings.delete(timestamp)
+          rt.framesDropped++
+        }
+        if (pending) {
+          rt.pendingPaint.delete(header.stripeY)
+          pending.videoFrame.close()
+          rt.framesDropped++
+        }
+      }
+    }
     if (existing && existing.decoder.state === 'configured' && existing.width === header.width && existing.height === header.height) {
       if (header.keyFrame && existing.codec !== codec) {
         try {
@@ -265,6 +296,7 @@ export function useBrowserVideo(
         error: () => {
           const current = rt.decoders.get(header.stripeY)
           if (current?.decoder !== decoder) return
+          if (!current.needsKeyframe) rt.keyframeWaits++
           rt.decoders.delete(header.stripeY)
           try { if (decoder.state !== 'closed') decoder.close() } catch { /* ignore */ }
           setDecoderError('视频解码异常，正在等待新关键帧恢复…')
@@ -307,6 +339,7 @@ export function useBrowserVideo(
       return
     }
     if (!frame.header.keyFrame && entry.decoder.decodeQueueSize >= MAX_PENDING_VIDEO_FRAMES) {
+      rt.keyframeWaits++
       entry.needsKeyframe = true
       rt.framesDropped += 1
       return
@@ -330,6 +363,7 @@ export function useBrowserVideo(
       }))
     } catch {
       rt.timings.delete(timestamp)
+      rt.keyframeWaits++
       entry.needsKeyframe = true
       rt.framesDropped += 1
     }
@@ -348,14 +382,17 @@ export function useBrowserVideo(
     setDecoderError('')
     const rt = runtimeRef.current
     rt.lastAckEpoch = 0
+    rt.serverStats = undefined
+    rt.keyframeWaits = 0
     if (!preserveDisplay) {
       rt.canvasWidth = 0
       rt.canvasHeight = 0
-      rt.serverStats = undefined
       setPainted(undefined)
       setVideoSize(undefined)
     }
   }, [clearDecoders])
+
+  const recordInputFailure = useCallback(() => { runtimeRef.current.inputFailures++ }, [])
 
   const readCounters = useCallback(() => {
     const rt = runtimeRef.current
@@ -367,6 +404,9 @@ export function useBrowserVideo(
       bytesReceived: rt.bytesReceived,
       totalDecodeMs: rt.totalDecodeMs,
       framesDropped: rt.framesDropped,
+      decodeQueue: Array.from(rt.decoders.values()).reduce((total, entry) => total + entry.decoder.decodeQueueSize, 0),
+      keyframeWaits: rt.keyframeWaits,
+      inputFailures: rt.inputFailures,
       serverStats: rt.serverStats,
     }
   }, [])
@@ -380,6 +420,7 @@ export function useBrowserVideo(
     decoderError,
     pushFrame,
     recordPadding,
+    recordInputFailure,
     updateServerStats,
     reset,
     readCounters,

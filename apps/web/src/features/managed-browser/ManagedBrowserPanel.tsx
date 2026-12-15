@@ -155,6 +155,8 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
 
   const send = useCallback((action: BrowserControlAction, epoch?: number) => {
     if (!canSend) return false
+    // 离散事件不得越过仍在合并窗口内的滚轮位移。
+    if (action.kind !== 'wheel' && !(action.kind === 'pointer' && action.phase === 'move')) wheelCoalescer.current?.flush()
     return browser.send(action, epoch)
   }, [browser, canSend])
   sendRef.current = send

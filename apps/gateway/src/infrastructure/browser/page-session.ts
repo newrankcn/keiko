@@ -114,7 +114,7 @@ export class BrowserPageSession {
 
   /** 为已认证的画面 WebSocket 挂载视频订阅，自动附带当前权威视口代际。 */
   attachVideoStream(callbacks: {
-    readonly onVideoFrame: (packet: Buffer, keyFrame: boolean) => void
+    readonly onVideoFrame: (packet: Buffer, keyFrame: boolean, frameId: number, stripeY: number) => void
     readonly onPadding?: (packet: Buffer) => void
     readonly onStats?: (stats: BrowserStreamStats) => void
     readonly onClose: () => void
@@ -124,7 +124,7 @@ export class BrowserPageSession {
     const viewer = media.attachViewer({
       onFrame: frame => {
         if (this.closed) return
-        callbacks.onVideoFrame(encodeKeikoVideoFrame(frame, this.epoch), frame.keyFrame)
+        callbacks.onVideoFrame(encodeKeikoVideoFrame(frame, this.epoch), frame.keyFrame, frame.frameId, frame.stripeY)
       },
       onPadding: packet => {
         if (this.closed) return
