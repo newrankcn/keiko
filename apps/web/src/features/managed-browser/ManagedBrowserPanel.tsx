@@ -35,7 +35,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   onToggleExpanded?: () => void
 }) {
   const [pointerActive, setPointerActive] = useState(false)
-  const browser = useManagedBrowser(canOperate, pointerActive)
+  const browser = useManagedBrowser(canOperate)
   const { state, writer, connected, busy, error, cursor, canvas, painted } = browser
   const running = state?.status === 'running'
   const captureUnsupported = state?.environment?.issues.includes('video-capture-unavailable')

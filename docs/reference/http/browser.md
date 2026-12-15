@@ -35,7 +35,7 @@ SSE 在连接后发出 `event: state`，`data` 为当前全量快照，空闲时
 - 服务端经由 `/v1/browser/stream` 下发二进制帧：
   - 首字节 `0x04` 为 H.264 视频帧，带 16 字节大端头（`type(1) + flags(1) + frameId(2) + pageEpoch(4) + width(2) + height(2) + stripeY(2) + reserved(2)`）+ 原始 H.264 Annex-B 载荷（单帧上限 2 MiB）。`flags` 高 4 位为编码 ID（`1` = H.264），低 4 位为关键帧标记（`1` = Keyframe，`0` = Delta）。
   - 首字节 `0x07` 为 Selkies 原生拥塞控制的链路测速填充包，客户端无需解码。
-- 观看与控制连接均可发送 UTF-8 JSON `{ type: "ack", frameId, heldMs? }` 上报渲染帧确认，由 Gateway 转为 `CLIENT_FRAME_ACK` 交给 Selkies 原生拥塞控制。工作台仅在绘制后确认，`heldMs` 从客户端接收计至提交画布。操作者按住指针时每次绘制回传一次，否则普通帧的确认最小间隔为 80 ms，关键帧和新页面代际的首帧不受此限制。该间隔不限制视频帧率。
+- 观看与控制连接均可发送 UTF-8 JSON `{ type: "ack", frameId, heldMs? }` 上报渲染帧确认，由 Gateway 转为 `CLIENT_FRAME_ACK` 交给 Selkies 原生拥塞控制。工作台仅在提交画布后确认，`heldMs` 从客户端接收计至提交画布，每次画布提交均直接回传确认。
 - Gateway 下发只读的 `{ type: "stats", targetBitrateKbps, maxBitrateKbps, viewerCount }` 文本事件。`maxBitrateKbps` 是含协议预留的总出口预算（5000 kbps），`targetBitrateKbps` 是按当前观看数分配的单路编码上限（`min(2000, floor(4400 / viewerCount))`，1～8 人），不是瞬时接收码率。
 
 ## 控制通道与人工输入

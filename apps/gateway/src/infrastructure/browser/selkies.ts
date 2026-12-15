@@ -97,8 +97,8 @@ export function selkiesArgs(socketPath: string): string[] {
   const maxKbps = computeSelkiesPerViewerBitrateKbps(1)
   return [
     '--mode=websockets', '--enable-dual-mode=false', '--unix-socket=' + socketPath, '--enable-basic-auth=false',
-    // 提高动态画面采集目标以缩短拖动反馈间隔，仍受既有总码率与拥塞控制约束。
-    '--encoder=h264enc', '--framerate=60-60', `--video-bitrate=${maxKbps},${MIN_VIDEO_BITRATE_KBPS}-${maxKbps}`, '--rate-control-mode=cbr',
+    // 在固定 2 Mbps 单路预算下锁定 30 FPS 采集，提高单帧码率余量并降低编码负载与突发抖动。
+    '--encoder=h264enc', '--framerate=30-30', `--video-bitrate=${maxKbps},${MIN_VIDEO_BITRATE_KBPS}-${maxKbps}`, '--rate-control-mode=cbr',
     '--congestion-control=true', '--use-paint-over-quality=true', '--video-paintover-crf=18',
     '--wayland=true', '--wayland-socket-index=0',
     // 启用 Selkies 内置 Wayland 窗口管理器，将原生 Chrome 锁定为最大化单应用，关闭桌面外壳、WM 边框、菜单与快捷键。

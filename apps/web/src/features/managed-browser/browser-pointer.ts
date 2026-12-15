@@ -3,7 +3,7 @@ import { browserKeyModifiers } from './browser-input.js'
 import { browserPagePoint } from './useBrowserCanvas.js'
 import type { PaintedBrowserViewport } from './useBrowserVideo.js'
 
-const HOVER_INTERVAL_MS = 33
+const HOVER_INTERVAL_MS = 16
 const DRAG_INTERVAL_MS = 4
 const MAX_PENDING_MOVES = 8
 const MAX_STRAIGHT_SPAN_PX = 4

@@ -200,17 +200,17 @@ describe('托管浏览器输入合并与编解码协商', () => {
     expect(sent[3]).toMatchObject({ deltaY: -8, modifiers: 2 })
   })
 
-  it('悬停按 33ms 发送最新位置，按下后取消尚未发送的悬停', () => {
+  it('悬停按 16ms 发送最新位置，按下后取消尚未发送的悬停', () => {
     const { down, move, sent } = pointerFixture()
     move(10, { buttons: 0 })
     move(20, { buttons: 0 })
     move(30, { buttons: 0 })
-    vi.advanceTimersByTime(32)
+    vi.advanceTimersByTime(15)
     expect(sent).toEqual([['move', 10, 10, 0]])
     vi.advanceTimersByTime(1)
     move(40, { buttons: 0 })
     down()
-    vi.advanceTimersByTime(40)
+    vi.advanceTimersByTime(20)
     expect(sent.slice(1)).toEqual([['move', 30, 10, 0], ['down', 5, 10, 1]])
   })
 

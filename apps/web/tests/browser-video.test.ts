@@ -5,20 +5,24 @@ import { computeBrowserVideoMetrics } from '../src/features/managed-browser/Brow
 import { extractAvcCodecString, useBrowserVideo, webCodecsPlaybackError } from '../src/features/managed-browser/useBrowserVideo.js'
 
 /** 只用 React 服务端渲染初始化 Hook；固定解码 2 ms、等待刷新 16 ms，不依赖真实 GPU 和显示器。 */
-function playback(pointerActive: boolean) {
+function playback(options: { readonly hidden?: boolean } = {}) {
   vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => setTimeout(() => callback(performance.now()), 16))
   vi.stubGlobal('cancelAnimationFrame', clearTimeout)
+  if (options.hidden !== undefined) {
+    vi.stubGlobal('document', { hidden: options.hidden })
+  }
   const closeFrame = vi.fn()
+  let decodeQueueSize = 0
   vi.stubGlobal('EncodedVideoChunk', class {
     readonly timestamp: number
     constructor(init: EncodedVideoChunkInit) { this.timestamp = init.timestamp }
   })
   vi.stubGlobal('VideoDecoder', class {
     state = 'configured'
-    decodeQueueSize = 0
     configure = vi.fn()
     constructor(private readonly init: VideoDecoderInit) {}
+    get decodeQueueSize() { return decodeQueueSize }
     close() { this.state = 'closed' }
     decode(chunk: EncodedVideoChunk) {
       // 即使在这两毫秒内重连，也模拟旧解码器的迟到输出。
@@ -31,7 +35,7 @@ function playback(pointerActive: boolean) {
   const ack = vi.fn()
   let video!: ReturnType<typeof useBrowserVideo>
   function Capture() {
-    video = useBrowserVideo(canvas, ack, pointerActive)
+    video = useBrowserVideo(canvas, ack)
     return null
   }
   renderToStaticMarkup(createElement(Capture))
@@ -39,7 +43,10 @@ function playback(pointerActive: boolean) {
     header: { codec: 'h264', keyFrame, frameId, pageEpoch, width: 800, height: 600, stripeY: 0 },
     data: new Uint8Array([0, 0, 1, 0x41]),
   })
-  return { push, video, drawImage, getContext, ack, closeFrame }
+  const setDecodeQueueSize = (size: number) => {
+    decodeQueueSize = size
+  }
+  return { push, video, drawImage, getContext, ack, closeFrame, setDecodeQueueSize }
 }
 
 describe('托管浏览器画面绘制与确认', () => {
@@ -48,8 +55,8 @@ describe('托管浏览器画面绘制与确认', () => {
     vi.useRealTimers()
   })
 
-  it('按住时解码后直绘，突发只在刷新时绘制剩余末帧，每帧恰好释放一次', () => {
-    const { push, ack, drawImage, closeFrame, video } = playback(true)
+  it('前台可见时解码后直绘并逐次确认，短突发在刷新时合并绘制剩余末帧，每帧恰好释放一次', () => {
+    const { push, ack, drawImage, closeFrame, video } = playback({ hidden: false })
     push(1)
     vi.advanceTimersByTime(2)
     expect(ack.mock.calls).toEqual([[1, 2]])
@@ -64,7 +71,7 @@ describe('托管浏览器画面绘制与确认', () => {
   })
 
   it('新帧追上时取消旧刷新，重连清理待画帧并忽略旧解码器的输出', () => {
-    const { push, ack, video, closeFrame } = playback(true)
+    const { push, ack, video, closeFrame } = playback({ hidden: false })
     push(1)
     vi.advanceTimersByTime(2)
     push(2)
@@ -82,8 +89,8 @@ describe('托管浏览器画面绘制与确认', () => {
     expect(closeFrame).toHaveBeenCalledTimes(6)
   })
 
-  it('普通观看仍等刷新并按 80 ms 节流确认，换页和关键帧立即确认', () => {
-    const { push, ack, drawImage } = playback(false)
+  it('后台隐藏标签仍等待刷新绘制，但每次绘制后直接回传确认不节流', () => {
+    const { push, ack, drawImage } = playback({ hidden: true })
     push(1)
     vi.advanceTimersByTime(2)
     expect(drawImage).not.toHaveBeenCalled()
@@ -93,15 +100,34 @@ describe('托管浏览器画面绘制与确认', () => {
     push(3, false, 2)
     vi.advanceTimersByTime(18)
     push(4, true, 2)
-    vi.advanceTimersByTime(80)
-    push(5, false, 2)
     vi.advanceTimersByTime(18)
-    expect(drawImage).toHaveBeenCalledTimes(5)
-    expect(ack.mock.calls).toEqual([[1, 18], [3, 18], [4, 18], [5, 18]])
+    expect(drawImage).toHaveBeenCalledTimes(4)
+    expect(ack.mock.calls).toEqual([[1, 18], [2, 18], [3, 18], [4, 18]])
+  })
+
+  it('短突发解码排队不轻易熔断，达到队列上限后等待下一个关键帧恢复', () => {
+    const { push, ack, video, setDecodeQueueSize } = playback({ hidden: false })
+    push(1, true)
+    vi.advanceTimersByTime(10)
+    // 轻微突发（如 10 帧排队）仍继续解码，不误触发冻屏。
+    setDecodeQueueSize(10)
+    push(2, false)
+    vi.advanceTimersByTime(10)
+    expect(ack.mock.calls).toEqual([[1, 2], [2, 2]])
+    // 达到保护上限（24）时丢弃非关键帧，待下一个关键帧恢复。
+    setDecodeQueueSize(24)
+    push(3, false)
+    setDecodeQueueSize(0)
+    push(4, false)
+    vi.advanceTimersByTime(10)
+    expect(video.readCounters()).toMatchObject({ framesDecoded: 2, framesDropped: 2 })
+    push(5, true)
+    vi.advanceTimersByTime(10)
+    expect(ack.mock.calls).toEqual([[1, 2], [2, 2], [5, 2]])
   })
 
   it('画布无法绘制时只释放帧，不回传确认', () => {
-    const { push, getContext, ack, closeFrame } = playback(true)
+    const { push, getContext, ack, closeFrame } = playback({ hidden: false })
     getContext.mockReturnValue(null)
     push(1)
     vi.advanceTimersByTime(20)
