@@ -355,7 +355,11 @@ export class BrowserPageSession {
     if (!media) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
     try {
       await media.sendInput(commands)
-    } catch {
+    } catch (error) {
+      this.logger?.log('warn', 'ManagedBrowser', '投递托管浏览器输入指令失败', {
+        commandCount: commands.length,
+        error: error instanceof Error ? error.message : String(error),
+      })
       throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
     }
   }
