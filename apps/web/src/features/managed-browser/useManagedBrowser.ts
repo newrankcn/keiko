@@ -3,7 +3,7 @@ import { GatewayConnectionError } from '@keiko/gateway-client'
 import type { BrowserFrameConnection } from '@keiko/gateway-client'
 import { getGatewayHttpError } from '@keiko/protocol/gateway'
 import type {
-  BrowserControlAction, BrowserCursorStyle, BrowserStateView, BrowserViewport,
+  BrowserControlAction, BrowserCursorImage, BrowserStateView, BrowserViewport,
   InstallManagedBrowserInput, UpdateBrowserSelectionInput,
 } from '@keiko/protocol/gateway'
 import { gatewayClient, getGatewayToken } from '../../models/gateway/api.js'
@@ -46,7 +46,7 @@ export function useManagedBrowser(canOperate: boolean, pointerActive: boolean) {
   const [state, setState] = useState<BrowserStateView>()
   const [lease, setLease] = useState<number>()
   const [connectedStream, setConnectedStream] = useState<{ leaseEpoch: number | undefined; retry: number }>()
-  const [cursor, setCursor] = useState<BrowserCursorStyle>('default')
+  const [cursor, setCursor] = useState<BrowserCursorImage | null>(null)
   const [playbackError, setPlaybackError] = useState<string | null>()
   const [busy, setBusy] = useState(false)
   const [checking, setChecking] = useState(false)
@@ -140,7 +140,7 @@ export function useManagedBrowser(canOperate: boolean, pointerActive: boolean) {
         latestState.current = undefined
         connection.current?.frames.close()
         setConnectedStream(undefined)
-        setCursor('default')
+        setCursor(null)
         setState(undefined)
         // 断网时状态和控制通常一起失效。重取快照后再按当前租约恢复，绝不重放输入。
         if (retryable && ++statusRetries.current <= 3) {
@@ -153,7 +153,7 @@ export function useManagedBrowser(canOperate: boolean, pointerActive: boolean) {
 
   useEffect(() => {
     setConnectedStream(undefined)
-    setCursor('default')
+    setCursor(null)
     if (!running || !canPlay) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -191,7 +191,7 @@ export function useManagedBrowser(canOperate: boolean, pointerActive: boolean) {
           if (controller.signal.aborted) return
           connection.current = undefined
           setConnectedStream(undefined)
-          setCursor('default')
+          setCursor(null)
           reconnect()
         },
         onError: result => {
@@ -273,7 +273,7 @@ export function useManagedBrowser(canOperate: boolean, pointerActive: boolean) {
     readVideoCounters: video.readCounters,
     error: captureError || error || clientError || video.decoderError,
     canReconnect: !state || Boolean(clientError || video.decoderError) || (running && !connected && !captureError),
-    cursor: writer && connected ? cursor : 'default',
+    cursor: writer && connected ? cursor : null,
     detect: () => request(signal => gatewayClient.detectManagedBrowser(signal)),
     select: (input: UpdateBrowserSelectionInput) => request(signal => gatewayClient.updateManagedBrowserSelection(input, signal)),
     install: (input?: InstallManagedBrowserInput) => request(signal => gatewayClient.installManagedBrowser(input, signal)),

@@ -6,9 +6,9 @@
 
 本地测试通过 Unix socket 上的模拟 Selkies（含 `wayland-0` 套接字就绪、`/api/health`、`/api/websockets` `0x04` 视频帧、`CLIENT_FRAME_ACK`、按人数更新编码上限 `vb,<kbps>` 与动态 `r,<W>x<H>`）覆盖鉴权、帧打包与资源回收。下列实机结果尚待填写。
 
-1. 在目标 Linux x64 / LXC 上以普通用户启动 Gateway。确认无需配置 `publicIp`、无需开放 UDP 端口、无需 `Xvfb` 或 `FFmpeg` 即可通过环境探测。确认启动时先创建 Selkies 原生 Wayland 合成器（`wayland-0`）再拉起 Chrome（`--ozone-platform=wayland --kiosk --disable-infobars --test-type=gpu`），停止、空闲回收和 Gateway 退出后按“先 Chrome 后 Selkies”顺序释放资源及进程。
-2. 在外网通过纯 HTTPS/WSS 打开工作台。检查初始启动按面板尺寸初始化视口、顶部无 Chrome for Testing / `--no-sandbox` 提示条、WebCodecs H.264 画面及本地光标；展开「视频流」核对帧率、接收码率、单路上限与总出口预算（固定 5 Mbps）。拖动右侧栏宽度或切换「展开大视图」时确认远端分辨率平滑自适应且不中断连接、不闪黑，点击坐标在各种尺寸下均准确命中目标；切换为固定缩放倍率（如 100%）时确认不再改动远端分辨率。
-3. 核对启动参数 `--video-bitrate=2000,400-2000`。1～2 人观看时单路上限均为 2.00 Mbps，3 人时为 1.47 Mbps（1466 kbps），退回两人及切换控制连接后恢复到 2.00 Mbps。连续滚动时记录实际接收码率和短时峰值，区分关键帧、测速填充和编码上限。切换网页、回复对话框及重新接管后确认输入落在正确页面。
+1. 在目标 Linux x64 / LXC 上以普通用户启动 Gateway。确认无需配置 `publicIp`、无需开放 UDP 端口、无需 `Xvfb` 或 `FFmpeg` 即可通过环境探测。确认启动时先创建 Selkies 原生 Wayland 合成器及内置单应用锁定窗口管理器（`--wayland=true --wm=true --desktop=false|locked --wm-maximize=true|locked --wm-decorations=false --wm-menus=false --wm-keybinds=false`，产出 `wayland-0`）再拉起原生 Chrome（`--ozone-platform=wayland --start-maximized --disable-infobars --test-type=gpu`），停止、空闲回收和 Gateway 退出后按“先 Chrome 后 Selkies”顺序释放资源及进程。
+2. 在外网通过纯 HTTPS/WSS 打开工作台。检查初始启动按面板尺寸初始化视口、单行精简控制栏正常展示、Chrome 原生标签栏/地址栏/右键菜单/翻译气泡等均能直接点击与关闭、WebCodecs H.264 画面及原生 PNG 光标位图正常；展开「视频流」核对帧率、接收码率、单路上限与总出口预算（固定 5 Mbps）。拖动右侧栏宽度或切换「展开大视图」时确认远端分辨率平滑自适应且不中断连接、不闪黑，点击坐标在各种尺寸下均准确命中目标；切换为固定缩放倍率（如 100%）时确认不再改动远端分辨率。
+3. 核对启动参数 `--video-bitrate=2000,400-2000`。1～2 人观看时单路上限均为 2.00 Mbps，3 人时为 1.47 Mbps（1466 kbps），退回两人及切换控制连接后恢复到 2.00 Mbps。连续滚动时记录实际接收码率和短时峰值，区分关键帧、测速填充和编码上限。验证中文 IME 输入（`co,end`）、`Cmd/Ctrl+C` 纯文本复制回本地与 `Cmd/Ctrl+V` 纯文本粘贴，并确认只读观众不接收剪贴板内容、图片/二进制剪贴板被禁用。
 4. 用两个账号同时观看并交接，确认只读者不能输入且调整自己侧栏宽度不会改动远端分辨率。移除一人的观看权限或退出登录，确认该客户端收不到新画面，另一客户端仍能观看。复测慢连接加入时的清晰度与操作体验。
 5. 使用有明显刻度和细小文字的长页，录制同一客户端上滚轮事件标记与实际显示的首个对应画面。记录网络、机器和编码器信息，以逐帧时间差统计 P50、P95，辅以面板帧率和丢帧数。持续滚动 30 秒后停止，观察位置稳定与文字恢复清晰时间。网络 RTT 不能替代操作到画面显示的测量。
 
@@ -67,6 +67,6 @@ node apps/gateway/scripts/probe-browser-cdp.mjs
 | --- | --- | --- |
 | macOS Apple Silicon | 当前可探测浏览器，托管启动返回环境不可用。 | 如新增独立采集实现，需重新验证画面与输入。 |
 | Windows 11 x64，登录用户桌面 | 待实机。探针尝试通过标准 I/O 槽位 3、4 建立 CDP 管道，并检查根进程退出。 | 验证安装发现、私有管道句柄继承、Profile ACL 和进程树回收（含桌面宿主 Job 环境），并核对非交互会话的拒绝诊断。 |
-| Ubuntu 24.04 LTS amd64，普通账号 | 已接入宿主发现、Selkies 2.3.0 原生 Wayland（`--wayland=true --enable-resize=true`）、Chrome 原生 Wayland kiosk + 隐藏提示条、自适应视口、默认持久 Profile 及先浏览器后合成器回收；待目标 LXC 实机验证。 | 在目标 LXC 中用运行 Keiko 的普通账号实测 Selkies 原生 Wayland + Chrome `--ozone-platform=wayland --kiosk` 启动、动态 resize、无提示条渲染、持久 Cookie/登录态保留及 Nginx 反向代理隔离。 |
+| Ubuntu 24.04 LTS amd64，普通账号 | 已接入宿主发现、Selkies 2.3.0 原生 Wayland + 单应用锁定 WM（`--wayland=true --wm=true --wm-maximize=true|locked --enable-resize=true`）、原生 Chrome（`--ozone-platform=wayland --start-maximized`）、Wayland 原生键鼠/中文 IME/光标/纯文本剪贴板、自适应视口、默认持久 Profile 及先浏览器后合成器回收；待目标 LXC 实机验证。 | 在目标 LXC 中用运行 Keiko 的普通账号实测 Selkies 原生 Wayland + WM + 原生 Chrome 启动、原生标签/地址栏/翻译气泡交互、中文 IME 与纯文本剪贴板隔离、动态 resize、持久 Cookie/登录态保留及 Nginx 反向代理隔离。 |
 
 实机验收时记录系统版本、CPU 架构、Chrome 和 Selkies 版本、启动方式及图形会话。在 Linux Gateway 上分别验证直连和 HTTPS 反代的实际操作延迟。

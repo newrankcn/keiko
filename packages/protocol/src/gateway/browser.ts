@@ -132,14 +132,7 @@ export type BrowserControlOwner =
   | { readonly kind: 'idle'; readonly epoch: number }
   | { readonly kind: 'user'; readonly epoch: number; readonly userId: string; readonly label: string; readonly acquiredAt: string }
 
-/** 受管浏览器内的网页标签；ID 在浏览器代际内有效，不是可连接的调试地址。 */
-export interface BrowserTabView {
-  readonly id: string
-  readonly title: string
-  readonly url: string
-}
-
-/** 输入坐标使用的远端网页 CSS 像素尺寸。 */
+/** 输入坐标使用的远端合成器逻辑像素尺寸。 */
 export interface BrowserViewport {
   readonly width: number
   readonly height: number
@@ -174,26 +167,13 @@ export interface BrowserOpenInput {
   readonly viewport?: BrowserViewport
 }
 
-/** 网页脚本对话框，不包含浏览器或系统原生窗口。 */
-export interface BrowserPageDialogView {
-  readonly type: 'alert' | 'confirm' | 'prompt' | 'beforeunload'
-  readonly message: string
-  readonly defaultPrompt?: string
-}
-
-/** 多个观察者共享同一活跃页；切页、导航或 viewport 变化使旧输入代际失效。 */
+/**
+ * 多个观察者共享的受管浏览器画面代际与视口。
+ * 原生浏览器模式下标签、地址栏与弹窗全部在远端 Chrome 画面内呈现，viewport 变化时推进 epoch 使旧坐标失效。
+ */
 export interface BrowserPageView {
   readonly epoch: number
-  readonly activeTabId: string | null
-  readonly tabs: readonly BrowserTabView[]
   readonly viewport: BrowserViewport | null
-  readonly dialog: BrowserPageDialogView | null
-  /** 当前活跃页是否正在加载主文档。 */
-  readonly loading: boolean
-  /** 当前活跃页能否沿会话历史后退。 */
-  readonly canGoBack: boolean
-  /** 当前活跃页能否沿会话历史前进。 */
-  readonly canGoForward: boolean
 }
 
 /** HTTP 与 SSE 共用的实例状态；只允许具备 browser:view 的主体读取。 */
@@ -233,21 +213,38 @@ export type BrowserStreamMode = 'view' | 'control'
 /** 托管浏览器仅传输 H.264 视频。 */
 export type BrowserStreamCodec = 'h264'
 
-/** 允许通过控制流同步到前端 Canvas 的 CSS 光标样式白名单。 */
-export const BROWSER_CURSOR_STYLES = [
-  'default', 'pointer', 'text', 'move', 'grab', 'grabbing', 'not-allowed',
-  'wait', 'progress', 'crosshair', 'ew-resize', 'ns-resize', 'nesw-resize',
-  'nwse-resize', 'col-resize', 'row-resize', 'zoom-in', 'zoom-out', 'help', 'copy', 'none',
-] as const
+/** Selkies 下发给当前控制者的 PNG 光标位图尺寸与 Base64 长度上限。 */
+export const BROWSER_CURSOR_MAX_SIZE = 128
+export const BROWSER_CURSOR_MAX_BASE64_CHARS = 96 * 1024
 
-/** 远端页面同步给前端 Canvas 的光标样式。 */
-export type BrowserCursorStyle = (typeof BROWSER_CURSOR_STYLES)[number]
+/**
+ * 远端 Wayland 合成器实时推送的光标位图载荷。
+ * `handle === 0` 或 `pngBase64 === ''` 表示隐藏远端光标（前端回退 `none` 或 `default`）。
+ */
+export interface BrowserCursorImage {
+  /** Base64 编码的 PNG 光标位图；空字符串表示无自定义光标。 */
+  readonly pngBase64: string
+  readonly width: number
+  readonly height: number
+  readonly hotX: number
+  readonly hotY: number
+  /** 内容哈希句柄，用于前端缓存与去重；0 表示隐藏光标。 */
+  readonly handle: number
+}
 
-const browserCursorStyleSet = new Set<string>(BROWSER_CURSOR_STYLES)
-
-/** 校验并收窄 CSS 光标值，防止任意自定义字符串进入前端样式属性。 */
-export function isBrowserCursorStyle(value: unknown): value is BrowserCursorStyle {
-  return typeof value === 'string' && browserCursorStyleSet.has(value)
+/** 校验服务端/客户端光标位图载荷的字段边界，拒绝非法尺寸或非 Base64 载荷。 */
+export function isBrowserCursorImage(value: unknown): value is BrowserCursorImage {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  const { pngBase64, width, height, hotX, hotY, handle } = record
+  if (typeof pngBase64 !== 'string' || pngBase64.length > BROWSER_CURSOR_MAX_BASE64_CHARS) return false
+  if (pngBase64.length > 0 && !/^[A-Za-z0-9+/]+={0,2}$/.test(pngBase64)) return false
+  if (typeof width !== 'number' || !Number.isInteger(width) || width < 0 || width > BROWSER_CURSOR_MAX_SIZE) return false
+  if (typeof height !== 'number' || !Number.isInteger(height) || height < 0 || height > BROWSER_CURSOR_MAX_SIZE) return false
+  if (typeof hotX !== 'number' || !Number.isInteger(hotX) || hotX < 0 || hotX > BROWSER_CURSOR_MAX_SIZE) return false
+  if (typeof hotY !== 'number' || !Number.isInteger(hotY) || hotY < 0 || hotY > BROWSER_CURSOR_MAX_SIZE) return false
+  if (typeof handle !== 'number' || !Number.isInteger(handle) || handle < 0 || handle > 0xffffffff) return false
+  return true
 }
 
 /** 页面连接可以只读或接管，接管必须绑定当前租约。 */
@@ -300,7 +297,7 @@ export interface BrowserStreamFrameAck {
 
 type BrowserMouseButton = 'left' | 'middle' | 'right'
 
-/** 接管态允许的网页动作；不会将任意 CDP 方法或宿主键鼠事件交给客户端。 */
+/** 接管态允许的原生 Wayland 交互动作；由 Gateway 校验租约后翻译为 Selkies 输入/剪贴板指令。 */
 export type BrowserControlAction =
   | { readonly kind: 'pointer'; readonly phase: 'move' | 'down' | 'up'; readonly x: number; readonly y: number;
       readonly button?: BrowserMouseButton; readonly buttons: number; readonly clickCount?: number; readonly modifiers: number }
@@ -308,19 +305,11 @@ export type BrowserControlAction =
   | { readonly kind: 'key'; readonly phase: 'down' | 'up'; readonly key: string; readonly code: string;
       readonly keyCode: number; readonly modifiers: number; readonly repeat?: boolean; readonly text?: string }
   | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'clipboard-write'; readonly text: string }
   | { readonly kind: 'copy' }
-  | { readonly kind: 'navigate'; readonly url: string }
-  | { readonly kind: 'activate-tab'; readonly tabId: string }
-  | { readonly kind: 'new-tab' }
-  | { readonly kind: 'close-tab'; readonly tabId: string }
-  | { readonly kind: 'go-back' }
-  | { readonly kind: 'go-forward' }
-  | { readonly kind: 'reload' }
-  | { readonly kind: 'stop-loading' }
   | { readonly kind: 'resize'; readonly width: number; readonly height: number }
-  | { readonly kind: 'dialog'; readonly accept: boolean; readonly promptText?: string }
 
-/** 坐标以当前页面 CSS 像素计；修饰符掩码依次为 Alt=1、Ctrl=2、Meta=4、Shift=8。 */
+/** 坐标以当前合成器视口逻辑像素计；修饰符掩码依次为 Alt=1、Ctrl=2、Meta=4、Shift=8。 */
 export interface BrowserControlInput {
   readonly pageEpoch: number
   readonly action: BrowserControlAction
@@ -342,10 +331,10 @@ export interface BrowserStreamStats {
   readonly viewerCount: number
 }
 
-/** 服务端经由画面 WebSocket 下发的轻量文本控制消息（错误、光标样式、主动复制与带宽摘要）。 */
+/** 服务端经由画面 WebSocket 下发的轻量文本控制消息（错误、原生光标位图、纯文本剪贴板与带宽摘要）。 */
 export type BrowserStreamServerMessage =
   | BrowserStreamError
-  | { readonly type: 'cursor'; readonly cursor: BrowserCursorStyle }
+  | { readonly type: 'cursor'; readonly cursor: BrowserCursorImage }
   | { readonly type: 'clipboard'; readonly text: string }
   | BrowserStreamStats
 

@@ -105,7 +105,6 @@ export class BrowserAccess {
   private readonly pendingInputs: QueuedInput[] = []
   private inputWorker: Promise<void> | undefined
   private activeInputCount = 0
-  private dialogInput: Promise<void> | undefined
   private inputDrain: Promise<void> | undefined
   private readonly onChange: () => void
   private readonly settleInput: (pending: Promise<void>) => Promise<void>
@@ -290,19 +289,6 @@ export class BrowserAccess {
     await this.enqueueInput(streamId, () => coalesce.run(coalesce.payload), droppable, coalesce)
   }
 
-  /** 对话框会阻塞触发它的输入命令。保留一个同样受租约校验的回复位置，由调用方限定在当前对话框。 */
-  async respondToDialog<T>(streamId: string, execute: () => Promise<T>): Promise<T> {
-    this.requireWriter(streamId)
-    if (this.dialogInput) throw new BrowserAccessError('BROWSER_BUSY')
-    const result = Promise.resolve().then(() => {
-      this.requireWriter(streamId)
-      return execute()
-    })
-    const done = () => { this.dialogInput = undefined }
-    this.dialogInput = result.then(done, done)
-    return result
-  }
-
   private ensureInputCapacity(kind: 'hover' | 'normal' | 'pointer-up'): void {
     const size = this.activeInputCount + this.pendingInputs.length
     if (size < MAX_QUEUED_INPUTS) return
@@ -374,7 +360,6 @@ export class BrowserAccess {
   }
 
   private async settleDispatchedInput(): Promise<void> {
-    await this.dialogInput
     while (this.inputWorker) {
       await this.settleInput(this.inputWorker)
     }

@@ -95,43 +95,12 @@ function parseAction(action: Fields): BrowserControlAction {
     case 'text':
       if (only(action, 'kind', 'text') && text(action.text, BROWSER_INPUT_TEXT_MAX_BYTES)) return { kind, text: action.text }
       break
-    case 'navigate': {
-      const { url } = action
-      if (!only(action, 'kind', 'url') || typeof url !== 'string' || Buffer.byteLength(url) > 4096 || !/^https?:\/\//i.test(url) ||
-          /[\s\x00-\x1f\x7f\\]/u.test(url)) break
-      // 仅校验手动地址栏接受的语法，不把它当作宿主网络隔离或重定向策略。
-      try {
-        const parsed = new URL(url)
-        if (parsed.hostname && !parsed.username && !parsed.password) return { kind, url: parsed.href }
-      } catch { /* 非法 URL 与其他非法操作使用同一错误。 */ }
+    case 'clipboard-write':
+      if (only(action, 'kind', 'text') && text(action.text, BROWSER_INPUT_TEXT_MAX_BYTES)) return { kind, text: action.text }
       break
-    }
-    case 'activate-tab':
-      if (only(action, 'kind', 'tabId') && typeof action.tabId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(action.tabId)) {
-        return { kind, tabId: action.tabId }
-      }
-      break
-    case 'close-tab':
-      if (only(action, 'kind', 'tabId') && typeof action.tabId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(action.tabId)) {
-        return { kind, tabId: action.tabId }
-      }
-      break
-    case 'new-tab':
     case 'copy':
-    case 'go-back':
-    case 'go-forward':
-    case 'reload':
-    case 'stop-loading':
       if (only(action, 'kind')) return { kind }
       break
-    case 'dialog': {
-      const { accept, promptText } = action
-      if (only(action, 'kind', 'accept', 'promptText') && typeof accept === 'boolean' &&
-          (promptText === undefined || (accept && (promptText === '' || text(promptText, BROWSER_INPUT_TEXT_MAX_BYTES))))) {
-        return { kind, accept, promptText }
-      }
-      break
-    }
     case 'resize': {
       const { width, height } = action
       if (only(action, 'kind', 'width', 'height') &&
@@ -145,22 +114,10 @@ function parseAction(action: Fields): BrowserControlAction {
   return invalid()
 }
 
-/** 在租约队列出队后、发往 Chrome 前检查最新页面；不得按过去画面的尺寸对新页面重新映射。 */
+/** 在租约队列出队后、发往 Selkies 前检查最新视口代际；不得按过去画面的尺寸对新视口重新映射。 */
 export function assertBrowserControlPage(input: BrowserControlInput, page: BrowserPageView): void {
   if (input.pageEpoch !== page.epoch) throw new BrowserAccessError('BROWSER_PAGE_CHANGED')
   const { action } = input
-  if (action.kind === 'dialog') {
-    if (page.activeTabId === null || !page.dialog) throw new BrowserAccessError('BROWSER_PAGE_CHANGED')
-    if (action.promptText !== undefined && page.dialog.type !== 'prompt') invalid()
-    return
-  }
-  if (page.dialog) throw new BrowserAccessError('BROWSER_BUSY')
-  if (action.kind === 'new-tab') return
-  if (action.kind === 'activate-tab' || action.kind === 'close-tab') {
-    if (!page.tabs.some(tab => tab.id === action.tabId)) throw new BrowserAccessError('BROWSER_PAGE_CHANGED')
-    return
-  }
-  if (page.activeTabId === null) throw new BrowserAccessError('BROWSER_PAGE_CHANGED')
   if (action.kind === 'pointer' || action.kind === 'wheel') {
     const viewport = page.viewport
     if (!viewport || action.x >= viewport.width || action.y >= viewport.height) {

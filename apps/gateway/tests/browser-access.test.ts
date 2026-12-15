@@ -127,30 +127,6 @@ describe('BrowserAccess', () => {
     await access.deactivate()
   })
 
-  it('reserves one authorized slot for a dialog response while a normal input awaits Chrome', async () => {
-    const access = instance()
-    const { leaseEpoch } = await access.takeover(operator, { clientId: 'operator-window' })
-    const first = access.connect(controlTicket(access, leaseEpoch).ticket, origin, vi.fn())
-    const view = access.connect(viewTicket(access).ticket, origin, vi.fn())
-    let closeDialog!: () => void
-    const blocked = new Promise<void>(resolve => { closeDialog = resolve })
-    const click = access.dispatch(first.id, () => blocked)
-    await Promise.resolve()
-    access.disconnect(first.id)
-    const next = access.connect(controlTicket(access, leaseEpoch).ticket, origin, vi.fn())
-    const reply = vi.fn(async () => { closeDialog() })
-    await expect(access.respondToDialog(first.id, reply)).rejects.toMatchObject({ code: 'BROWSER_TAKEOVER_REQUIRED' })
-    await expect(access.respondToDialog(view.id, reply)).rejects.toMatchObject({ code: 'BROWSER_TAKEOVER_REQUIRED' })
-    expect(reply).not.toHaveBeenCalled()
-    const response = access.respondToDialog(next.id, reply)
-    const duplicate = vi.fn(async () => undefined)
-    await expect(access.respondToDialog(next.id, duplicate)).rejects.toMatchObject({ code: 'BROWSER_BUSY' })
-    await Promise.all([click, response])
-    expect(reply).toHaveBeenCalledOnce()
-    expect(duplicate).not.toHaveBeenCalled()
-    await access.deactivate()
-  })
-
   it('revokes access and closes other streams even if a transport throws while closing', async () => {
     const access = instance()
     const { leaseEpoch } = await access.takeover(operator, { clientId: 'operator-window' })

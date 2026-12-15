@@ -1,13 +1,14 @@
 import {
   BROWSER_BINARY_FRAME_PADDING, BROWSER_BINARY_FRAME_VIDEO, BROWSER_CONTROL_MAX_BYTES,
-  BROWSER_INPUT_TEXT_MAX_BYTES, BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX,
-  BROWSER_VIDEO_FRAME_HEADER_BYTES, BROWSER_VIDEO_FRAME_MAX_BYTES, isBrowserCursorStyle,
-  type BrowserControlInput, type BrowserCursorStyle, type BrowserStreamCodec,
+  BROWSER_CURSOR_MAX_BASE64_CHARS, BROWSER_INPUT_TEXT_MAX_BYTES, BROWSER_STREAM_PROTOCOL,
+  BROWSER_TICKET_PROTOCOL_PREFIX, BROWSER_VIDEO_FRAME_HEADER_BYTES, BROWSER_VIDEO_FRAME_MAX_BYTES,
+  isBrowserCursorImage,
+  type BrowserControlInput, type BrowserCursorImage, type BrowserStreamCodec,
   type BrowserStreamError, type BrowserStreamFrameAck, type BrowserStreamStats,
   type BrowserStreamTicket, type BrowserVideoFrameHeader,
 } from '@keiko/protocol/gateway'
 
-const MAX_SERVER_MESSAGE_CHARS = BROWSER_INPUT_TEXT_MAX_BYTES * 2 + 256
+const MAX_SERVER_MESSAGE_CHARS = Math.max(BROWSER_INPUT_TEXT_MAX_BYTES * 2, BROWSER_CURSOR_MAX_BASE64_CHARS) + 512
 const textEncoder = new TextEncoder()
 
 /** 已解析完成的单个 H.264 二进制画面帧及其页代际、几何元数据。 */
@@ -24,7 +25,7 @@ export interface BrowserFrameOptions {
   readonly onFrame?: (frame: BrowserVideoFrame) => void
   readonly onPadding?: (bytes: number) => void
   readonly onStats?: (stats: BrowserStreamStats) => void
-  readonly onCursor?: (cursor: BrowserCursorStyle) => void
+  readonly onCursor?: (cursor: BrowserCursorImage) => void
   readonly onClipboard?: (text: string) => void
 }
 
@@ -110,7 +111,7 @@ export function connectBrowserFrames(
       if (!parsed || typeof parsed !== 'object') return close()
       if (parsed.type === 'error' && typeof parsed.code === 'string') {
         options.onError({ type: 'error', code: parsed.code })
-      } else if (parsed.type === 'cursor' && isBrowserCursorStyle(parsed.cursor)) {
+      } else if (parsed.type === 'cursor' && isBrowserCursorImage(parsed.cursor)) {
         options.onCursor?.(parsed.cursor)
       } else if (parsed.type === 'clipboard' && typeof parsed.text === 'string' &&
           textEncoder.encode(parsed.text).length <= BROWSER_INPUT_TEXT_MAX_BYTES) {

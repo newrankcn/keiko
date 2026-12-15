@@ -451,14 +451,13 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       try { message = JSON.parse(e.data) as { type?: string } } catch { return }
       if (message.type === 'error') stale.resolve(e.data)
     })
-    sendText(writer.socket, '旧页面', pageEpoch - 1)
+    sendText(writer.socket, '旧页面', pageEpoch + 1)
     expect(JSON.parse(await stale.promise)).toMatchObject({ type: 'error', code: 'BROWSER_PAGE_CHANGED' })
     sendText(writer.socket, '中文纯文本')
-    await vi.waitFor(() => expect(fixture.commands.some(command => command.method === 'Input.insertText' &&
-      JSON.stringify(command.params) === JSON.stringify({ text: '中文纯文本' }))).toBe(true))
+    await vi.waitFor(() => expect(fixture.inputCommands).toContain('co,end,中文纯文本'))
     sendText(viewer.socket, '只读连接不得输入')
     await viewer.closed
-    expect(fixture.commands.filter(command => command.method === 'Input.insertText')).toHaveLength(1)
+    expect(fixture.inputCommands.filter(command => command.startsWith('co,end,'))).toHaveLength(1)
 
     env.authService.updateRole(operator.role.id, { permissions: ['browser:view'] }, undefined, admin.principal.userId)
     await writer.closed

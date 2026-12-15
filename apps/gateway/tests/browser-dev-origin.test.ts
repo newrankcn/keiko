@@ -23,7 +23,7 @@ async function fixture(
   media?: BrowserMedia,
   openPayload?: Record<string, unknown>,
 ) {
-  const { browser, dispose, failVideo, commands } = createManagedBrowserFixture(
+  const { browser, dispose, failVideo, inputCommands } = createManagedBrowserFixture(
     {},
     media ? { createMedia: () => media } : undefined,
   )
@@ -46,7 +46,7 @@ async function fixture(
     ...(openPayload ? { payload: openPayload } : {}),
   })
   expect(open.json().data.status).toBe('running')
-  return { app, browser, failVideo, commands }
+  return { app, browser, failVideo, inputCommands }
 }
 
 function issue(app: FastifyInstance, origin: string, leaseEpoch?: number) {
@@ -78,6 +78,8 @@ describe('浏览器开发页来源', () => {
       start: async () => ({ runtimeDir: '/tmp/keiko-ws-dev', waylandDisplay: 'wayland-0', width: 1280, height: 800 }),
       close: async () => undefined,
       resize: async viewport => viewport,
+      setControlEventCallbacks: () => undefined,
+      sendInput: async () => undefined,
       attachViewer(callbacks) {
         attached = callbacks
         callbacks.onStats?.({ type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1 })
@@ -130,7 +132,7 @@ describe('浏览器开发页来源', () => {
   })
 
   it('允许本机默认开发页按初始视口启动、申请控制票据并发送控制与 resize 指令', async () => {
-    const { app, browser, commands } = await fixture(true, undefined, { viewport: { width: 961, height: 721 } })
+    const { app, browser, inputCommands } = await fixture(true, undefined, { viewport: { width: 961, height: 721 } })
     expect(browser.state.page.viewport).toEqual({ width: 960, height: 720 })
 
     // 校验 /v1/browser/open 拒绝非法视口或多余字段。
@@ -159,9 +161,7 @@ describe('浏览器开发页来源', () => {
         expect(browser.state.page.epoch).toBe(initialEpoch + 1)
 
         connection.send(JSON.stringify({ pageEpoch: browser.state.page.epoch, action: { kind: 'text', text: '开发页输入' } }))
-        await vi.waitFor(() => expect(commands).toContainEqual(expect.objectContaining({
-          method: 'Input.insertText', params: { text: '开发页输入' },
-        })))
+        await vi.waitFor(() => expect(inputCommands).toContain('co,end,开发页输入'))
       } finally {
         connection.terminate()
       }

@@ -1,21 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, PointerEvent } from 'react'
-import { ClipboardPaste, Ellipsis, Globe, Maximize2, Minimize2, Plus, Power } from 'lucide-react'
+import { ClipboardPaste, Ellipsis, Globe, Maximize2, Minimize2, Minus, Plus, Power } from 'lucide-react'
 import { BROWSER_INPUT_TEXT_MAX_BYTES } from '@keiko/protocol/gateway'
-import type { BrowserControlAction, BrowserPageDialogView } from '@keiko/protocol/gateway'
+import type { BrowserControlAction } from '@keiko/protocol/gateway'
 import { Button } from '../../ui/button.js'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../../ui/dropdown-menu.js'
 import { IconButton } from '../../ui/icon-button.js'
-import { Input } from '../../ui/input.js'
 import { Textarea } from '../../ui/textarea.js'
-import { BrowserAddressBar } from './BrowserAddressBar.js'
-import type { BrowserAddressBarHandle } from './BrowserAddressBar.js'
 import { BrowserEnvironmentDetails, browserProcessLabels } from './BrowserDiagnostics.js'
 import { BrowserInstallCard } from './BrowserInstallCard.js'
 import { BrowserSelector } from './BrowserSelector.js'
 import { BrowserVideoStats } from './BrowserVideoStats.js'
-import { BrowserTabStrip } from './BrowserTabStrip.js'
-import { BROWSER_ZOOM_LEVELS, resolveBrowserShortcut, stepBrowserZoom } from './browser-address.js'
+import {
+  BROWSER_ZOOM_LEVELS, formatBrowserZoomLabel, resolveBrowserShortcut, stepBrowserZoom,
+} from './browser-address.js'
 import type { BrowserZoomMode } from './browser-address.js'
 import {
   browserKeyModifiers, createWheelCoalescer,
@@ -23,18 +21,19 @@ import {
 } from './browser-input.js'
 import { createBrowserPointerInput } from './browser-pointer.js'
 import {
-  browserPagePoint, measureInitialBrowserViewport, resolveAdaptiveBrowserViewport,
+  browserPagePoint, formatBrowserCursorCss, measureInitialBrowserViewport, resolveAdaptiveBrowserViewport,
 } from './useBrowserCanvas.js'
-import { useBrowserTabShowFullUrl } from './useBrowserTabUrlPreference.js'
 import { useManagedBrowser } from './useManagedBrowser.js'
 
-/** 托管浏览器面板，支持标签管理、常驻地址栏、自适应视口、前端缩放与大视图切换。 */
+const DISALLOWED_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u
+const textEncoder = new TextEncoder()
+
+/** 托管浏览器面板，提供单行精简控制栏、原生浏览器界面画面、Wayland 键鼠/IME/剪贴板、自适应视口与大视图切换。 */
 export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpanded }: {
   canOperate: boolean
   expanded?: boolean
   onToggleExpanded?: () => void
 }) {
-  const showFullTabUrl = useBrowserTabShowFullUrl()
   const [pointerActive, setPointerActive] = useState(false)
   const browser = useManagedBrowser(canOperate, pointerActive)
   const { state, writer, connected, busy, error, cursor, canvas, painted } = browser
@@ -42,8 +41,6 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   const captureUnsupported = state?.environment?.issues.includes('video-capture-unavailable')
   const installing = Boolean(state && ['downloading', 'verifying', 'extracting'].includes(state.install.status))
   const page = state?.page
-  const tab = page?.tabs.find(item => item.id === page.activeTabId)
-  const dialog = page?.dialog
   const [menuOpen, setMenuOpen] = useState(false)
   const [showPaste, setShowPaste] = useState(false)
   const [paste, setPaste] = useState('')
@@ -53,7 +50,6 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   const stageRef = useRef<HTMLDivElement>(null)
   const lastResizeRef = useRef<{ width: number; height: number; pageEpoch: number } | undefined>(undefined)
   const canvasRectRef = useRef<DOMRect | null>(null)
-  const addressBar = useRef<BrowserAddressBarHandle>(null)
   const moreButton = useRef<HTMLButtonElement>(null)
   const focusPopover = useRef(false)
   const keyboard = useRef<HTMLTextAreaElement>(null)
@@ -74,8 +70,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   )
   const canSend = writer && connected && Boolean(page?.epoch)
   const displaySize = browser.videoSize ?? painted ?? page?.viewport ?? undefined
-  const canNavigate = canSend && !dialog
-  const canPoint = canNavigate && painted !== undefined && painted.pageEpoch === page?.epoch
+  const canPoint = canSend && painted !== undefined && painted.pageEpoch === page?.epoch
   const pasteOpen = showPaste && canPoint
 
   useLayoutEffect(() => {
@@ -124,7 +119,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
 
   // 仅接管操作者在「适应」缩放模式下防抖同步远端视口，避免多观看者互相争抢或手动缩放时改动远端尺寸。
   useEffect(() => {
-    if (!running || !canNavigate || zoom !== 'fit') {
+    if (!running || !canSend || zoom !== 'fit') {
       lastResizeRef.current = undefined
       return
     }
@@ -148,7 +143,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
       }
     }, 250)
     return () => clearTimeout(timer)
-  }, [canNavigate, page?.epoch, page?.viewport, pointerActive, running, stageSize, zoom])
+  }, [canSend, page?.epoch, page?.viewport, pointerActive, running, stageSize, zoom])
 
   const getCanvasRect = useCallback((node: HTMLCanvasElement): DOMRect => {
     const cached = canvasRectRef.current
@@ -164,13 +159,28 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   }, [browser, canSend])
   sendRef.current = send
 
-  const insertText = (text: string) => {
+  const validatePlainText = (text: string): boolean => {
     if (!text) return false
-    if (new TextEncoder().encode(text).length > BROWSER_INPUT_TEXT_MAX_BYTES || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text)) {
+    if (textEncoder.encode(text).length > BROWSER_INPUT_TEXT_MAX_BYTES || DISALLOWED_CONTROL_CHARS.test(text)) {
       browser.setError('请使用 8 KiB 以内的纯文本。')
       return false
     }
+    return true
+  }
+
+  const insertText = (text: string) => {
+    if (!validatePlainText(text)) return false
     return send({ kind: 'text', text })
+  }
+
+  const pasteLocalText = (text: string, epoch: number) => {
+    if (text) {
+      if (!validatePlainText(text)) return
+      if (!send({ kind: 'clipboard-write', text }, epoch)) return
+    }
+    send({ kind: 'key', phase: 'down', key: 'v', code: 'KeyV', keyCode: 86, modifiers: 2 }, epoch)
+    send({ kind: 'key', phase: 'up', key: 'v', code: 'KeyV', keyCode: 86, modifiers: 2 }, epoch)
+    send({ kind: 'key', phase: 'up', key: 'Control', code: 'ControlLeft', keyCode: 17, modifiers: 0 }, epoch)
   }
 
   const fitScale = displaySize && stageSize.width > 0 && stageSize.height > 0
@@ -253,7 +263,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   const handlePanelKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     const target = event.target
     const isForeignInput = (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) && target !== keyboard.current
-    if (event.key === 'Escape' && expanded && onToggleExpanded && !pasteOpen && !dialog && target !== keyboard.current && !isForeignInput) {
+    if (event.key === 'Escape' && expanded && onToggleExpanded && !pasteOpen && target !== keyboard.current && !isForeignInput) {
       event.preventDefault()
       onToggleExpanded()
       return
@@ -262,11 +272,6 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     const shortcut = resolveBrowserShortcut(event)
     if (!shortcut) return
     switch (shortcut) {
-      case 'focus-address':
-        event.preventDefault()
-        event.stopPropagation()
-        addressBar.current?.focus()
-        return
       case 'toggle-expand':
         if (!onToggleExpanded) return
         event.preventDefault()
@@ -288,42 +293,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
         event.stopPropagation()
         handleZoomReset()
         return
-      case 'back':
-        if (!canNavigate || !page?.canGoBack) return
-        event.preventDefault()
-        event.stopPropagation()
-        send({ kind: 'go-back' })
-        return
-      case 'forward':
-        if (!canNavigate || !page?.canGoForward) return
-        event.preventDefault()
-        event.stopPropagation()
-        send({ kind: 'go-forward' })
-        return
-      case 'reload':
-        if (!canNavigate || !tab) return
-        event.preventDefault()
-        event.stopPropagation()
-        send({ kind: 'reload' })
-        return
-      case 'new-tab':
-        if (!canNavigate) return
-        event.preventDefault()
-        event.stopPropagation()
-        send({ kind: 'new-tab' })
-        return
-      case 'close-tab':
-        if (!canNavigate || !tab) return
-        event.preventDefault()
-        event.stopPropagation()
-        send({ kind: 'close-tab', tabId: tab.id })
-        return
     }
-  }
-
-  const navigate = (url: string) => {
-    if (!canNavigate || !tab) return false
-    return send({ kind: 'navigate', url })
   }
 
   const reconnect = browser.canReconnect && error
@@ -344,33 +314,13 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     >
       {running ? (
         <div className="relative z-10 shrink-0">
-          <div className="relative z-20 flex h-9 items-center gap-1 border-b border-border/60 bg-muted/30 px-2">
-            <BrowserTabStrip
-              page={state.page}
-              loading={Boolean(page?.loading)}
-              canSwitchTab={canNavigate}
-              showFullUrl={showFullTabUrl}
-              suppressPreview={menuOpen || pasteOpen}
-              onSwitchTab={tabId => send({ kind: 'activate-tab', tabId })}
-              onCloseTab={tabId => send({ kind: 'close-tab', tabId })}
-            />
-            <IconButton
-              aria-label="新建网页标签"
-              tooltip="新建网页标签 (Alt+T)"
-              type="button"
-              size="icon-sm"
-              tooltipSide="bottom"
-              disabled={!canNavigate}
-              onClick={() => send({ kind: 'new-tab' })}
-            >
-              <Plus className="size-4" />
-            </IconButton>
-            <div className="flex shrink-0 items-center gap-1 border-l border-border/60 pl-1.5">
+          <div className="relative z-20 flex h-9 items-center justify-between gap-2 border-b border-border/60 bg-muted/30 px-2">
+            <div className="flex min-w-0 items-center gap-1.5">
               <BrowserVideoStats connected={connected} readCounters={browser.readVideoCounters} />
               <span
                 role="status"
                 title={controlLabel}
-                className="max-w-20 truncate text-[11px] text-muted-foreground"
+                className="max-w-28 truncate text-[11px] text-muted-foreground"
               >
                 {compactControlLabel}
               </span>
@@ -400,6 +350,44 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
                   接管
                 </Button>
               )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <div className="flex items-center rounded-md border border-border/60 bg-background/60 px-0.5">
+                <IconButton
+                  aria-label="缩小画布"
+                  tooltip="缩小画布 (Alt+-)"
+                  tooltipSide="bottom"
+                  type="button"
+                  size="icon-sm"
+                  className="size-6"
+                  disabled={!canZoomOut}
+                  onClick={handleZoomOut}
+                >
+                  <Minus className="size-3" />
+                </IconButton>
+                <button
+                  type="button"
+                  aria-label="重置画布缩放"
+                  title="点击恢复适应窗口 (Alt+0)"
+                  className="min-w-10 px-1 text-center text-[11px] tabular-nums text-muted-foreground hover:text-foreground disabled:opacity-50"
+                  disabled={!displaySize}
+                  onClick={handleZoomReset}
+                >
+                  {formatBrowserZoomLabel(zoom)}
+                </button>
+                <IconButton
+                  aria-label="放大画布"
+                  tooltip="放大画布 (Alt++)"
+                  tooltipSide="bottom"
+                  type="button"
+                  size="icon-sm"
+                  className="size-6"
+                  disabled={!canZoomIn}
+                  onClick={handleZoomIn}
+                >
+                  <Plus className="size-3" />
+                </IconButton>
+              </div>
               {onToggleExpanded && (
                 <IconButton
                   aria-label={expanded ? '返回侧栏' : '展开大视图'}
@@ -475,27 +463,6 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
               </form>
             )}
           </div>
-          <BrowserAddressBar
-            ref={addressBar}
-            tabId={tab?.id ?? null}
-            url={tab?.url ?? ''}
-            loading={Boolean(page?.loading)}
-            canGoBack={Boolean(page?.canGoBack)}
-            canGoForward={Boolean(page?.canGoForward)}
-            canNavigate={canNavigate}
-            zoom={zoom}
-            canZoomIn={canZoomIn}
-            canZoomOut={canZoomOut}
-            onBack={() => { send({ kind: 'go-back' }) }}
-            onForward={() => { send({ kind: 'go-forward' }) }}
-            onReload={() => { send({ kind: 'reload' }) }}
-            onStopLoading={() => { send({ kind: 'stop-loading' }) }}
-            onNavigate={navigate}
-            onZoomIn={handleZoomIn}
-            onZoomOut={handleZoomOut}
-            onZoomReset={handleZoomReset}
-            onAfterNavigate={() => keyboard.current?.focus({ preventScroll: true })}
-          />
         </div>
       ) : (
         <div className="relative flex flex-1 flex-col items-center justify-center gap-3 overflow-y-auto p-5 text-center text-sm" aria-live="polite">
@@ -584,9 +551,9 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
             aria-label="共享网页画面"
             className="absolute inset-0 size-full touch-none"
             style={{
-              opacity: browser.hasVideo && !dialog ? 1 : 0,
-              visibility: browser.hasVideo && !dialog ? 'visible' : 'hidden',
-              cursor: canPoint ? cursor : 'default',
+              opacity: browser.hasVideo ? 1 : 0,
+              visibility: browser.hasVideo ? 'visible' : 'hidden',
+              cursor: canPoint ? formatBrowserCursorCss(cursor) : 'default',
             }}
             onPointerDown={pointerDown}
             onPointerMove={event => {
@@ -611,32 +578,20 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
               event.currentTarget.value = ''
             }}
             onBlur={() => { composing.current = false; if (keyboard.current) keyboard.current.value = '' }}
-            onPaste={event => { event.preventDefault(); if (canPoint) insertText(event.clipboardData.getData('text/plain')) }}
+            onPaste={event => {
+              event.preventDefault()
+              if (!canPoint || !painted) return
+              pasteLocalText(event.clipboardData.getData('text/plain'), painted.pageEpoch)
+            }}
           />
         </div>
         {error && <div role="alert" className="absolute inset-x-2 top-2 z-20 flex items-center gap-2 rounded-lg border border-border bg-popover p-2 text-xs text-destructive">
           <span className="min-w-0 flex-1 break-words">{error}</span>{reconnect}
         </div>}
-        {dialog && page ? <PageDialog key={page.epoch} dialog={dialog} canRespond={canSend} respond={(accept, promptText) => send({ kind: 'dialog', accept, promptText })} /> :
-          !browser.hasVideo && !error && <p className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 p-3 text-center text-xs text-muted-foreground" role="status">
-            {!connected ? '正在连接画面…' : !tab ? '请选择或新建网页标签。' : '正在等待网页画面…'}
-          </p>}
+        {!browser.hasVideo && !error && <p className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 p-3 text-center text-xs text-muted-foreground" role="status">
+          {!connected ? '正在连接画面…' : '正在等待浏览器画面…'}
+        </p>}
       </div>
     </section>
   )
-}
-
-function PageDialog({ dialog, canRespond, respond }: {
-  dialog: BrowserPageDialogView; canRespond: boolean; respond: (accept: boolean, promptText?: string) => void
-}) {
-  const [text, setText] = useState(dialog.defaultPrompt ?? '')
-  return <form className="absolute inset-x-3 top-1/2 z-20 mx-auto max-w-md -translate-y-1/2 space-y-2 rounded-xl border bg-card p-3 shadow-md"
-    onSubmit={event => { event.preventDefault(); respond(true, dialog.type === 'prompt' ? text : undefined) }} aria-label="网页对话框">
-    <p className="whitespace-pre-wrap break-words text-sm">{dialog.message || '网页请求确认'}</p>
-    {dialog.type === 'prompt' && <Input aria-label="网页对话框文本" readOnly={!canRespond} value={text} maxLength={2000} onChange={event => setText(event.target.value)} />}
-    <div className="flex justify-end gap-2">
-      {dialog.type !== 'alert' && <Button type="button" size="sm" variant="outline" disabled={!canRespond} onClick={() => respond(false)}>取消</Button>}
-      <Button size="sm" type="submit" disabled={!canRespond}>确定</Button>
-    </div>
-  </form>
 }

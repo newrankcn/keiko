@@ -5,20 +5,22 @@ import { BrowserAccess } from '../src/infrastructure/browser/access.js'
 import { assertBrowserControlPage, parseBrowserControlInput, parseBrowserStreamMessage } from '../src/infrastructure/browser/control-input.js'
 
 const page: BrowserPageView = {
-  epoch: 5, activeTabId: 'tab-id', tabs: [{ id: 'tab-id', title: '测试', url: 'https://example.com/' }],
-  viewport: { width: 1280, height: 800 }, dialog: null, loading: false, canGoBack: true, canGoForward: false,
+  epoch: 5,
+  viewport: { width: 1280, height: 800 },
 }
 const click = { kind: 'pointer', phase: 'down', x: 40.25, y: 100, button: 'left', buttons: 1, clickCount: 1, modifiers: 0 }
 const parse = (action: unknown, pageEpoch = page.epoch) => parseBrowserControlInput(JSON.stringify({ pageEpoch, action }))
 const accept = (action: unknown, currentPage = page) => assertBrowserControlPage(parse(action), currentPage)
 
 describe('BrowserControlInput', () => {
-  it('accepts bounded mouse, wheel, keyboard and Unicode text without accepting CDP commands', () => {
+  it('accepts bounded Wayland mouse, wheel, keyboard, Unicode text, plain clipboard and resize actions', () => {
     for (const action of [
       click,
       { kind: 'wheel', x: 10, y: 10, deltaX: 0, deltaY: -115.5, modifiers: 8 },
       { kind: 'key', phase: 'down', key: 'a', code: 'KeyA', keyCode: 65, modifiers: 0, text: 'a' },
-      { kind: 'text', text: '中文粘贴🍵\n测试\t换行' },
+      { kind: 'text', text: '中文输入法🍵\n测试\t换行' },
+      { kind: 'clipboard-write', text: '纯文本剪贴板\n第二行' },
+      { kind: 'copy' },
       { kind: 'resize', width: 960, height: 720 },
     ]) {
       expect(parse(action)).toMatchObject({ pageEpoch: page.epoch, action })
@@ -26,6 +28,20 @@ describe('BrowserControlInput', () => {
     }
     expect(() => parse({ ...click, method: 'Page.enable' })).toThrow('INVALID_ARGUMENTS')
     expect(() => parse({ kind: 'Page.enable' })).toThrow('INVALID_ARGUMENTS')
+    // 原生浏览器模式下不再接受 CDP 外壳控制动作。
+    for (const removed of [
+      { kind: 'navigate', url: 'https://example.com/' },
+      { kind: 'new-tab' },
+      { kind: 'activate-tab', tabId: 'tab-id' },
+      { kind: 'close-tab', tabId: 'tab-id' },
+      { kind: 'go-back' },
+      { kind: 'go-forward' },
+      { kind: 'reload' },
+      { kind: 'stop-loading' },
+      { kind: 'dialog', accept: true },
+    ]) {
+      expect(() => parse(removed)).toThrow('INVALID_ARGUMENTS')
+    }
   })
 
   it('上行消息严格区分帧确认和页面操作，不接受混合字段或越界确认', () => {
@@ -43,9 +59,12 @@ describe('BrowserControlInput', () => {
     expect(() => parseBrowserControlInput(' '.repeat(BROWSER_CONTROL_MAX_BYTES + 1))).toThrow('REQUEST_TOO_LARGE')
     expect(() => parseBrowserControlInput('{')).toThrow('INVALID_ARGUMENTS')
     expect(() => parseBrowserControlInput('null')).toThrow('INVALID_ARGUMENTS')
-    expect(() => parse({ kind: 'new-tab' }, 0)).toThrow('INVALID_ARGUMENTS')
+    expect(() => parse({ kind: 'copy' }, 0)).toThrow('INVALID_ARGUMENTS')
+    expect(() => parse({ kind: 'copy', extra: 1 })).toThrow('INVALID_ARGUMENTS')
     expect(() => parse({ kind: 'text', text: '中'.repeat(Math.floor(BROWSER_INPUT_TEXT_MAX_BYTES / 3) + 1) })).toThrow('INVALID_ARGUMENTS')
     expect(() => parse({ kind: 'text', text: '前\0后' })).toThrow('INVALID_ARGUMENTS')
+    expect(() => parse({ kind: 'clipboard-write', text: '' })).toThrow('INVALID_ARGUMENTS')
+    expect(() => parse({ kind: 'clipboard-write', text: 'a\x07b' })).toThrow('INVALID_ARGUMENTS')
     expect(() => parse({ ...click, x: -1 })).toThrow('INVALID_ARGUMENTS')
     expect(() => parse({ ...click, buttons: 0 })).toThrow('INVALID_ARGUMENTS')
     expect(() => parse({ ...click, phase: 'up' })).toThrow('INVALID_ARGUMENTS')
@@ -61,42 +80,16 @@ describe('BrowserControlInput', () => {
       .toThrow('INVALID_ARGUMENTS')
   })
 
-  it('allows only ordinary manually entered HTTP(S) URLs and known page targets', () => {
-    expect(parse({ kind: 'navigate', url: 'https://example.com' }).action).toEqual({ kind: 'navigate', url: 'https://example.com/' })
-    for (const url of ['file:///tmp/example', 'chrome://settings', 'data:text/plain,hello', 'https://name:secret@example.com/', 'https://example.com/\npath']) {
-      expect(() => parse({ kind: 'navigate', url })).toThrow('INVALID_ARGUMENTS')
-    }
-    expect(() => accept({ kind: 'activate-tab', tabId: 'tab-id' })).not.toThrow()
-    expect(() => accept({ kind: 'activate-tab', tabId: 'missing' })).toThrow('BROWSER_PAGE_CHANGED')
-    expect(() => accept({ kind: 'close-tab', tabId: 'tab-id' })).not.toThrow()
-    expect(() => accept({ kind: 'close-tab', tabId: 'missing' })).toThrow('BROWSER_PAGE_CHANGED')
-    expect(() => parse({ kind: 'close-tab', tabId: 'bad id' })).toThrow('INVALID_ARGUMENTS')
-    for (const action of [{ kind: 'copy' }, { kind: 'go-back' }, { kind: 'go-forward' }, { kind: 'reload' }, { kind: 'stop-loading' }]) {
-      expect(() => accept(action)).not.toThrow()
-      expect(() => accept(action, { ...page, viewport: null })).not.toThrow()
-      expect(() => parse({ ...action, extra: 1 })).toThrow('INVALID_ARGUMENTS')
-    }
-    const empty = { ...page, activeTabId: null, tabs: [], viewport: null }
-    expect(() => accept({ kind: 'new-tab' }, empty)).not.toThrow()
-    expect(() => accept({ kind: 'navigate', url: 'https://example.com/' }, empty)).toThrow('BROWSER_PAGE_CHANGED')
-    expect(() => accept({ kind: 'go-back' }, empty)).toThrow('BROWSER_PAGE_CHANGED')
-    expect(() => accept({ kind: 'reload' }, empty)).toThrow('BROWSER_PAGE_CHANGED')
-    expect(() => accept({ kind: 'resize', width: 960, height: 720 }, empty)).toThrow('BROWSER_PAGE_CHANGED')
-  })
-
-  it('rejects stale page epochs, out-of-viewport clicks and actions blocked by a page dialog', () => {
+  it('rejects stale page epochs and out-of-viewport clicks', () => {
     expect(() => assertBrowserControlPage(parse(click, page.epoch - 1), page)).toThrow('BROWSER_PAGE_CHANGED')
     expect(() => accept({ ...click, x: page.viewport!.width })).toThrow('BROWSER_PAGE_CHANGED')
+    expect(() => accept({ ...click, y: page.viewport!.height })).toThrow('BROWSER_PAGE_CHANGED')
     expect(() => accept(click, { ...page, viewport: null })).toThrow('BROWSER_PAGE_CHANGED')
-    const alert = { ...page, dialog: { type: 'alert' as const, message: '您好' } }
-    expect(() => accept(click, alert)).toThrow('BROWSER_BUSY')
-    expect(() => accept({ kind: 'resize', width: 960, height: 720 }, alert)).toThrow('BROWSER_BUSY')
-    expect(() => accept({ kind: 'dialog', accept: true }, alert)).not.toThrow()
-    expect(() => accept({ kind: 'dialog', accept: true, promptText: '测试' }, alert)).toThrow('INVALID_ARGUMENTS')
-    expect(() => accept({ kind: 'dialog', accept: true }, page)).toThrow('BROWSER_PAGE_CHANGED')
+    expect(() => accept({ kind: 'copy' }, { ...page, viewport: null })).not.toThrow()
+    expect(() => accept({ kind: 'resize', width: 960, height: 720 }, { ...page, viewport: null })).not.toThrow()
   })
 
-  it('revalidates the current page after queued work; a new viewport cannot receive a stale click', async () => {
+  it('revalidates the current viewport after queued work; a new viewport cannot receive a stale click', async () => {
     const access = new BrowserAccess(() => undefined)
     access.activate()
     const actor = { userId: 'operator', label: '操作员', authenticationId: 'session', permits: () => true }
@@ -114,7 +107,7 @@ describe('BrowserControlInput', () => {
       send(clickInput)
     })).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })
     await Promise.resolve()
-    current = { ...page, epoch: page.epoch + 1, viewport: { width: 800, height: 600 } }
+    current = { epoch: page.epoch + 1, viewport: { width: 800, height: 600 } }
     complete()
     await Promise.all([first, result])
     expect(send).not.toHaveBeenCalled()

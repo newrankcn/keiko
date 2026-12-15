@@ -209,9 +209,11 @@ describe('Browser environment discovery & preferences', () => {
       profilePath: '/data/profile',
     })
     expect(normalLinuxArgs).toContain('--ozone-platform=wayland')
+    expect(normalLinuxArgs).toContain('--start-maximized')
     expect(normalLinuxArgs).toContain('--disable-infobars')
     expect(normalLinuxArgs).toContain('--test-type=gpu')
     expect(normalLinuxArgs).toContain('--window-size=1280,800')
+    expect(normalLinuxArgs).not.toContain('--kiosk')
     expect(normalLinuxArgs).not.toContain('--ozone-platform=x11')
     expect(normalLinuxArgs).not.toContain('--no-sandbox')
     expect(normalLinuxArgs).not.toContain('--disable-setuid-sandbox')
@@ -220,11 +222,11 @@ describe('Browser environment discovery & preferences', () => {
       platform: 'linux',
       profilePath: '/data/profile',
       viewport: { width: 960, height: 720 },
-      kiosk: true,
       disableSandbox: true,
     })
     expect(fallbackLinuxArgs).toContain('--window-size=960,720')
-    expect(fallbackLinuxArgs).toContain('--kiosk')
+    expect(fallbackLinuxArgs).toContain('--start-maximized')
+    expect(fallbackLinuxArgs).not.toContain('--kiosk')
     expect(fallbackLinuxArgs).toContain('--disable-infobars')
     expect(fallbackLinuxArgs).toContain('--test-type=gpu')
     expect(fallbackLinuxArgs).toContain('--no-sandbox')

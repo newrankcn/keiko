@@ -5,8 +5,9 @@ import type { RawData, WebSocket } from 'ws'
 import {
   BROWSER_BINARY_FRAME_PADDING, BROWSER_BINARY_FRAME_VIDEO, BROWSER_VIDEO_FRAME_HEADER_BYTES,
   BROWSER_SELKIES_PER_VIEWER_MAX_KBPS, BROWSER_SELKIES_TOTAL_BUDGET_KBPS,
-  type BrowserStreamStats, type BrowserViewport,
+  type BrowserCursorImage, type BrowserStreamStats, type BrowserViewport,
 } from '@keiko/protocol/gateway'
+import { parseSelkiesCursorMessage, SelkiesClipboardAssembler } from './selkies-input.js'
 
 const WEBSOCKETS_PATH = '/api/websockets'
 const HEALTH_PATH = '/api/health'
@@ -43,6 +44,12 @@ export interface MediaViewerCallbacks {
   readonly onClose: () => void
 }
 
+/** 媒体桥接级控制事件回调（仅由会话层转发给当前已授权的控制连接，绝不广播给只读观众）。 */
+export interface MediaControlEventCallbacks {
+  readonly onCursor?: (cursor: BrowserCursorImage) => void
+  readonly onClipboard?: (text: string) => void
+}
+
 /** 观看端持有的媒体代理句柄；仅允许上报真实帧确认并释放本机代理连接。 */
 export interface MediaViewer {
   ackFrame(frameId: number, heldMs?: number): void
@@ -53,6 +60,8 @@ export interface MediaViewer {
 export interface BrowserMedia {
   start(): Promise<WaylandBrowserDisplay>
   attachViewer(callbacks: MediaViewerCallbacks): MediaViewer
+  setControlEventCallbacks(callbacks?: MediaControlEventCallbacks): void
+  sendInput(commands: readonly string[]): Promise<void>
   resize(viewport: BrowserViewport): Promise<BrowserViewport>
   close(): Promise<void>
 }
@@ -166,16 +175,19 @@ function parseStreamResolution(text: string): BrowserViewport | undefined {
 }
 
 /**
- * Selkies 2.3.0 WebSockets 极薄代理桥接：
+ * Selkies 2.3.0 WebSockets 代理桥接：
  * - 保留 Selkies 原生 `--congestion-control=true`，透传每个浏览器的真实 `CLIENT_FRAME_ACK`；
- * - 客户端永不直连 Selkies，也无法透传任意键鼠/剪贴板/命令；
+ * - 客户端永不直连 Selkies，仅 Gateway 的单一内部 `controller` 连接持有 `mk_control` 权限，
+ *   经 Gateway 租约与协议白名单校验后注入 Wayland 键鼠/滚轮/IME/纯文本剪贴板，并单路接收光标与剪贴板下行；
  * - Gateway 在初次连接、重连、视口变更或观看人数变化时下发 `r,<W>x<H>` 与 `vb,<kbps>`，按应用预算调整编码上限。
  */
 export class SelkiesStreamBridge {
-  /** 永久保留且绝不下发的键鼠占位令牌，纵深防御确保所有代理连接均无键鼠/剪贴板/命令权限。 */
-  private readonly mkSentinelToken = randomBytes(32).toString('base64url')
+  /** 无活跃观看者或控制连接时保留的占位令牌，确保 Selkies 始终处于安全模式。 */
+  private readonly idleSentinelToken = randomBytes(32).toString('base64url')
   private readonly viewers = new Map<string, ActiveViewer>()
   private controlToken?: string
+  private controlEventCallbacks?: MediaControlEventCallbacks
+  private lastCursor?: BrowserCursorImage
   private controlQueue: Promise<unknown> = Promise.resolve()
   private resizeQueue: Promise<unknown> = Promise.resolve()
   private readonly controllerWaiters = new Set<() => void>()
@@ -214,16 +226,44 @@ export class SelkiesStreamBridge {
     return this.targetBitrateKbps
   }
 
+  /** 注册光标位图与纯文本剪贴板下行回调；若此前已收到有效光标则立即回放一次。 */
+  setControlEventCallbacks(callbacks?: MediaControlEventCallbacks): void {
+    this.controlEventCallbacks = callbacks
+    if (callbacks?.onCursor && this.lastCursor) {
+      try { callbacks.onCursor(this.lastCursor) } catch { /* 回调失败不影响媒体桥接。 */ }
+    }
+  }
+
+  /** 向 Selkies 当前内部 `controller` 连接投递已翻译的 Wayland 输入/剪贴板协议指令。 */
+  async sendInput(commands: readonly string[]): Promise<void> {
+    if (commands.length === 0) return
+    if (this.closed) throw new Error('Selkies stream closed')
+    if (this.sendOnControllerViewer(commands)) return
+    const controller = await this.waitForController()
+    if (controller?.socket && controller.open && controller.socket.readyState === controller.socket.OPEN) {
+      for (const command of commands) controller.socket.send(command)
+      return
+    }
+    await this.sendControlCommands(commands)
+  }
+
   private async replaceTokens(): Promise<void> {
-    const entries: Array<[string, { role: 'viewer' | 'controller'; slot: null; mk_control?: boolean }]> = [
-      [this.mkSentinelToken, { role: 'controller', slot: null, mk_control: true }],
-      ...[...this.viewers.values()].map((viewer): [string, { role: 'viewer' | 'controller'; slot: null }] => [
-        viewer.token,
-        { role: viewer.role, slot: null },
-      ]),
-    ]
+    const entries: Array<[string, { role: 'viewer' | 'controller'; slot: null; mk_control?: boolean }]> = []
+    let hasController = false
+    for (const viewer of this.viewers.values()) {
+      if (viewer.role === 'controller') {
+        hasController = true
+        entries.push([viewer.token, { role: 'controller', slot: null, mk_control: true }])
+      } else {
+        entries.push([viewer.token, { role: 'viewer', slot: null }])
+      }
+    }
     if (this.controlToken) {
-      entries.push([this.controlToken, { role: 'controller', slot: null }])
+      hasController = true
+      entries.push([this.controlToken, { role: 'controller', slot: null, mk_control: true }])
+    }
+    if (!hasController) {
+      entries.push([this.idleSentinelToken, { role: 'controller', slot: null, mk_control: true }])
     }
     const table = Object.fromEntries(entries)
     if (await localRequest(this.socketPath, '/api/tokens', this.master, JSON.stringify(table)) !== 200) {
@@ -449,7 +489,11 @@ export class SelkiesStreamBridge {
         maxPayload: 2 * 1024 * 1024,
       })
       viewer.socket = socket
-      const closeCurrent = () => { if (current() && viewer.socket === socket) viewer.close() }
+      const clipboardAssembler = new SelkiesClipboardAssembler()
+      const closeCurrent = () => {
+        clipboardAssembler.reset()
+        if (current() && viewer.socket === socket) viewer.close()
+      }
       socket.once('error', closeCurrent)
       socket.once('close', closeCurrent)
       socket.once('open', () => {
@@ -473,7 +517,20 @@ export class SelkiesStreamBridge {
         if (!current() || viewer.socket !== socket) return
         const packet = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data)
         if (!binary) {
-          viewer.resolution = parseStreamResolution(packet.toString('utf8')) ?? viewer.resolution
+          const text = packet.toString('utf8')
+          viewer.resolution = parseStreamResolution(text) ?? viewer.resolution
+          if (viewer.role === 'controller') {
+            const cursor = parseSelkiesCursorMessage(text)
+            if (cursor) {
+              this.lastCursor = cursor
+              try { this.controlEventCallbacks?.onCursor?.(cursor) } catch { /* 单次光标回调失败不影响视频流。 */ }
+              return
+            }
+            const clipboardText = clipboardAssembler.feed(text)
+            if (clipboardText !== null) {
+              try { this.controlEventCallbacks?.onClipboard?.(clipboardText) } catch { /* 单次剪贴板回调失败不影响视频流。 */ }
+            }
+          }
           return
         }
         if (packet.length < 1) return

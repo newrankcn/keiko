@@ -1,20 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserStateView } from '@keiko/protocol/gateway'
 import {
-  formatBrowserTabAddress,
   formatBrowserZoomLabel,
-  parseBrowserAddress,
   resolveBrowserShortcut,
   stepBrowserZoom,
 } from '../src/features/managed-browser/browser-address.js'
-import { createBrowserTabHover } from '../src/features/managed-browser/browser-tab-hover.js'
 import { startAndTakeOverBrowser } from '../src/features/managed-browser/browser-takeover.js'
 import {
   createWheelCoalescer, resolveRemoteKeyboardAction, scaleWheelDelta,
 } from '../src/features/managed-browser/browser-input.js'
 import { createBrowserPointerInput } from '../src/features/managed-browser/browser-pointer.js'
 import {
-  browserPagePoint, measureInitialBrowserViewport, resolveAdaptiveBrowserViewport,
+  browserPagePoint, formatBrowserCursorCss, measureInitialBrowserViewport, resolveAdaptiveBrowserViewport,
 } from '../src/features/managed-browser/useBrowserCanvas.js'
 import { buildLinuxDependencyCommand } from '../src/features/managed-browser/BrowserDiagnostics.js'
 import {
@@ -42,10 +39,7 @@ function runningBrowser(owner: BrowserStateView['owner'] = { kind: 'idle', epoch
     },
     selection: { browserId: 'chrome' },
     owner,
-    page: {
-      epoch: 1, activeTabId: null, tabs: [], viewport: null, dialog: null,
-      loading: false, canGoBack: false, canGoForward: false,
-    },
+    page: { epoch: 1, viewport: null },
     viewerCount: 0,
   }
 }
@@ -77,64 +71,7 @@ describe('浏览器右侧栏标签', () => {
   })
 })
 
-describe('网页标签悬停', () => {
-  afterEach(() => vi.useRealTimers())
-
-  it('切换标签后重新计满两秒', () => {
-    vi.useFakeTimers()
-    const show = vi.fn()
-    const hover = createBrowserTabHover(show)
-    hover.schedule('tab-1')
-    vi.advanceTimersByTime(1999)
-    expect(show).not.toHaveBeenCalled()
-
-    hover.schedule('tab-2')
-    vi.advanceTimersByTime(1999)
-    expect(show).not.toHaveBeenCalled()
-    vi.advanceTimersByTime(1)
-    expect(show).toHaveBeenCalledExactlyOnceWith('tab-2')
-  })
-
-  it('离开标签或浏览器面板后可取消待显示的提示', () => {
-    vi.useFakeTimers()
-    const show = vi.fn()
-    const hover = createBrowserTabHover(show)
-    hover.schedule('tab-1')
-    vi.advanceTimersByTime(1000)
-    hover.cancel()
-    vi.advanceTimersByTime(2000)
-    expect(show).not.toHaveBeenCalled()
-  })
-})
-
-describe('网页地址', () => {
-  const fullUrl = 'https://example.com:8443/docs?a=1#details'
-
-  it('默认只展示站点与非默认端口，开启偏好后保留完整网址', () => {
-    expect(formatBrowserTabAddress(fullUrl, false)).toBe('example.com:8443')
-    expect(formatBrowserTabAddress('https://example.com:443/docs', false)).toBe('example.com')
-    expect(formatBrowserTabAddress(fullUrl, true)).toBe(fullUrl)
-    expect(formatBrowserTabAddress('about:blank', true)).toBe('')
-    expect(formatBrowserTabAddress('about:blank', false)).toBe('')
-  })
-
-  it('将完整网址提交给浏览器并保留查询参数和片段，同时智能补全域名和回环地址', () => {
-    expect(parseBrowserAddress(`  ${fullUrl}  `)).toEqual({ url: fullUrl })
-    expect(parseBrowserAddress('example.com')).toEqual({ url: 'https://example.com/' })
-    expect(parseBrowserAddress('github.com/org/repo?tab=1#top')).toEqual({ url: 'https://github.com/org/repo?tab=1#top' })
-    expect(parseBrowserAddress('localhost:16270/settings')).toEqual({ url: 'http://localhost:16270/settings' })
-    expect(parseBrowserAddress('127.0.0.1:8080/health')).toEqual({ url: 'http://127.0.0.1:8080/health' })
-    expect(parseBrowserAddress('[::1]:3000')).toEqual({ url: 'http://[::1]:3000/' })
-  })
-
-  it.each([
-    '', '   ', 'hello', '.example.com', 'example..com', 'file:///example', 'chrome://settings',
-    'javascript:alert(1)', 'data:text/html,hi', 'ftp://example.com', 'https://',
-    'https://user:pass@example.com', 'https://example.com/invalid path', 'https://example.com/' + '界'.repeat(2000),
-  ])('拒绝无效的手工导航地址 %s', (input) => {
-    expect(parseBrowserAddress(input)).toHaveProperty('error')
-  })
-
+describe('前端画布缩放、视图快捷键与原生光标', () => {
   it('按预设档位步进前端画布缩放并格式化标签', () => {
     expect(formatBrowserZoomLabel('fit')).toBe('适应')
     expect(formatBrowserZoomLabel(1.25)).toBe('125%')
@@ -146,25 +83,26 @@ describe('网页地址', () => {
     expect(stepBrowserZoom(0.5, 'out')).toBe(0.5)
   })
 
-  it('映射浏览器外壳快捷键而不干扰常规网页编辑键', () => {
+  it('仅保留面板视图快捷键，将地址栏/标签/刷新快捷键交由原生 Chrome 处理', () => {
     const base = { key: '', code: '', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }
-    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'ArrowLeft', code: 'ArrowLeft' })).toBe('back')
-    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'ArrowRight', code: 'ArrowRight' })).toBe('forward')
-    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'r', code: 'KeyR' })).toBe('reload')
-    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'l', code: 'KeyL' })).toBe('focus-address')
-    expect(resolveBrowserShortcut({ ...base, metaKey: true, key: 'l', code: 'KeyL' })).toBe('focus-address')
-    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 't', code: 'KeyT' })).toBe('new-tab')
-    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'w', code: 'KeyW' })).toBe('close-tab')
     expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'f', code: 'KeyF' })).toBe('toggle-expand')
     expect(resolveBrowserShortcut({ ...base, altKey: true, key: '=', code: 'Equal' })).toBe('zoom-in')
     expect(resolveBrowserShortcut({ ...base, altKey: true, key: '-', code: 'Minus' })).toBe('zoom-out')
     expect(resolveBrowserShortcut({ ...base, altKey: true, key: '0', code: 'Digit0' })).toBe('zoom-reset')
-    expect(resolveBrowserShortcut({ ...base, key: 'F5', code: 'F5' })).toBe('reload')
+    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 'l', code: 'KeyL' })).toBeNull()
+    expect(resolveBrowserShortcut({ ...base, metaKey: true, key: 'l', code: 'KeyL' })).toBeNull()
+    expect(resolveBrowserShortcut({ ...base, altKey: true, key: 't', code: 'KeyT' })).toBeNull()
+    expect(resolveBrowserShortcut({ ...base, key: 'F5', code: 'F5' })).toBeNull()
     expect(resolveBrowserShortcut({ ...base, metaKey: true, key: 'c', code: 'KeyC' })).toBeNull()
     expect(resolveBrowserShortcut({ ...base, ctrlKey: true, key: 'v', code: 'KeyV' })).toBeNull()
   })
 
-  it('将缩放后的右栏画面坐标映射到 Chrome 的网页视口', () => {
+  it('将 Selkies 原生 PNG 光标转换为 CSS cursor 值，并将缩放后的坐标映射到远端视口', () => {
+    expect(formatBrowserCursorCss(null)).toBe('default')
+    expect(formatBrowserCursorCss({ pngBase64: '', width: 0, height: 0, hotX: 0, hotY: 0, handle: 0 })).toBe('none')
+    expect(formatBrowserCursorCss({ pngBase64: 'iVBORw0KGgo=', width: 24, height: 24, hotX: 4, hotY: 2, handle: 9 }))
+      .toBe('url("data:image/png;base64,iVBORw0KGgo=") 4 2, auto')
+
     const rect = { left: 400, top: 80, width: 320, height: 200 }
     const viewport = { width: 1280, height: 800 }
     expect(browserPagePoint(rect, viewport, 560, 180)).toEqual({ x: 640, y: 400 })
@@ -444,9 +382,9 @@ describe('托管浏览器输入合并与编解码协商', () => {
 
   it('按舞台与面板尺寸计算自适应远端视口，过滤微小抖动并按比例约束上限', () => {
     expect(measureInitialBrowserViewport(null)).toBeNull()
-    expect(measureInitialBrowserViewport({ width: 560, height: 76 })).toBeNull()
-    expect(measureInitialBrowserViewport({ width: 560, height: 900 })).toEqual({ width: 560, height: 824 })
-    expect(measureInitialBrowserViewport({ width: 2560, height: 1440 })).toEqual({ width: 1920, height: 1022 })
+    expect(measureInitialBrowserViewport({ width: 560, height: 36 })).toBeNull()
+    expect(measureInitialBrowserViewport({ width: 560, height: 900 })).toEqual({ width: 560, height: 864 })
+    expect(measureInitialBrowserViewport({ width: 2560, height: 1440 })).toEqual({ width: 1920, height: 1052 })
 
     expect(resolveAdaptiveBrowserViewport({ width: 0, height: 0 }, { width: 1280, height: 800 })).toBeNull()
     expect(resolveAdaptiveBrowserViewport({ width: 1282, height: 801 }, { width: 1280, height: 800 })).toBeNull()

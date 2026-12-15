@@ -43,15 +43,17 @@ describe('Selkies 原生 Wayland 与 WebSockets 推流参数', () => {
     expect(computeSelkiesPerViewerBitrateKbps(8)).toBe(550)
   })
 
-  it('仅使用私有 socket、原生 Wayland 合成器、纯 WebSockets 与原生拥塞控制参数', () => {
+  it('使用私有 socket、原生 Wayland 合成器、内置单应用锁定 WM、纯 WebSockets、原生光标与纯文本剪贴板', () => {
     const args = selkiesArgs('/local/private.sock')
     expect(args).toEqual(expect.arrayContaining([
       '--mode=websockets', '--enable-dual-mode=false', '--unix-socket=/local/private.sock', '--enable-basic-auth=false',
       '--encoder=h264enc', '--framerate=60-60', '--video-bitrate=2000,400-2000', '--rate-control-mode=cbr',
       '--congestion-control=true', '--use-paint-over-quality=true', '--video-paintover-crf=18',
-      '--wayland=true', '--wayland-socket-index=0', '--wm=false', '--desktop=false', '--session-switch=false',
+      '--wayland=true', '--wayland-socket-index=0',
+      '--wm=true', '--desktop=false|locked', '--session-switch=false',
+      '--wm-maximize=true|locked', '--wm-decorations=false', '--wm-menus=false', '--wm-keybinds=false',
       '--enable-resize=true', '--second-screen=false|locked',
-      '--file-transfers=none', '--enable-clipboard=false', '--enable-binary-clipboard=false|locked', '--command-enabled=false|locked',
+      '--file-transfers=none', '--enable-cursors=true', '--enable-clipboard=true', '--enable-binary-clipboard=false|locked', '--command-enabled=false|locked',
       '--enable-sharing=true', '--enable-shared=true', '--enable-collab=false|locked',
       '--audio-enabled=false|locked', '--webcam-enabled=false|locked', '--microphone-enabled=false|locked',
     ]))
@@ -271,6 +273,13 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
     closeOnSettings = false
     await expect(bridge.resize({ width: 1280, height: 800 })).resolves.toEqual({ width: 1280, height: 800 })
 
+    const cursorEvents: Array<{ pngBase64: string; width: number; height: number; hotX: number; hotY: number; handle: number }> = []
+    const clipboardEvents: string[] = []
+    bridge.setControlEventCallbacks({
+      onCursor: cursor => cursorEvents.push(cursor),
+      onClipboard: text => clipboardEvents.push(text),
+    })
+
     const frames1: SelkiesVideoFrame[] = []
     const paddings1: number[] = []
     const stats1: Array<{ targetBitrateKbps: number; viewerCount: number }> = []
@@ -289,6 +298,20 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
     const firstViewerCommands = receivedCommands.filter(command => command.token === firstViewerToken).map(command => command.text)
     expect(firstViewerCommands[0]).toBe('SETTINGS,{"displayId":"primary","initialClientWidth":1280,"initialClientHeight":800}')
     expect(firstViewerCommands).toEqual(expect.arrayContaining(['vb,2000', 'START_VIDEO']))
+
+    // 内部 controller 连接拥有 mk_control，可透传 Wayland 输入指令并接收原生光标与纯文本剪贴板。
+    expect(tokens.at(-1)?.[firstViewerToken]).toEqual({ role: 'controller', slot: null, mk_control: true })
+    await bridge.sendInput(['m,40,60,1,0,1', 'co,end,原生输入'])
+    await vi.waitFor(() => expect(receivedCommands).toEqual(expect.arrayContaining([
+      expect.objectContaining({ token: firstViewerToken, role: 'controller', text: 'm,40,60,1,0,1' }),
+      expect.objectContaining({ token: firstViewerToken, role: 'controller', text: 'co,end,原生输入' }),
+    ])))
+    const controllerSocket = [...connections.entries()].find(([, meta]) => meta.token === firstViewerToken)![0]
+    controllerSocket.send(`cursor,${JSON.stringify({ curdata: 'iVBORw0KGgo=', width: 24, height: 24, hotx: 2, hoty: 3, handle: 77 })}`)
+    controllerSocket.send(`clipboard,${Buffer.from('远端复制', 'utf8').toString('base64')}`)
+    await vi.waitFor(() => expect(cursorEvents).toHaveLength(1))
+    expect(cursorEvents[0]).toEqual({ pngBase64: 'iVBORw0KGgo=', width: 24, height: 24, hotX: 2, hotY: 3, handle: 77 })
+    await vi.waitFor(() => expect(clipboardEvents).toEqual(['远端复制']))
 
     viewer1.ackFrame(7, 18.6)
     await vi.waitFor(() => expect(receivedCommands.some(command => command.text === 'CLIENT_FRAME_ACK 7 19')).toBe(true))

@@ -8,7 +8,45 @@ import { homedir, release, tmpdir, version } from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { BrowserCdpPipe } from '../src/infrastructure/browser/cdp-pipe.ts'
-import { sendBrowserPageInput } from '../src/infrastructure/browser/cdp-input.ts'
+
+/** 探针脚本内联的 CDP 输入辅助函数（仅用于本地 CDP 诊断脚本，不属于线上 Selkies Wayland 输入链路）。 */
+async function sendBrowserPageInput(cdp, sessionId, action) {
+  switch (action.kind) {
+    case 'pointer': {
+      const type = action.phase === 'move' ? 'mouseMoved' : action.phase === 'down' ? 'mousePressed' : 'mouseReleased'
+      let button = action.button ?? 'none'
+      if (action.phase === 'move') {
+        if (action.buttons & 1) button = 'left'
+        else if (action.buttons & 2) button = 'right'
+        else if (action.buttons & 4) button = 'middle'
+        else button = 'none'
+      }
+      await cdp.send('Input.dispatchMouseEvent', {
+        type, x: action.x, y: action.y, button, buttons: action.buttons,
+        force: action.buttons ? 0.5 : 0,
+        clickCount: action.phase === 'move' ? undefined : action.clickCount ?? 1, modifiers: action.modifiers,
+      }, sessionId)
+      return
+    }
+    case 'wheel':
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseWheel', x: action.x, y: action.y, deltaX: action.deltaX, deltaY: action.deltaY, modifiers: action.modifiers,
+      }, sessionId)
+      return
+    case 'key':
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: action.phase === 'up' ? 'keyUp' : action.text === undefined ? 'rawKeyDown' : 'keyDown',
+        key: action.key, code: action.code, windowsVirtualKeyCode: action.keyCode, modifiers: action.modifiers,
+        autoRepeat: action.repeat, text: action.phase === 'down' ? action.text : undefined,
+      }, sessionId)
+      return
+    case 'text':
+      await cdp.send('Input.insertText', { text: action.text }, sessionId)
+      return
+    case 'dialog':
+      await cdp.send('Page.handleJavaScriptDialog', { accept: action.accept, promptText: action.promptText }, sessionId)
+  }
+}
 
 const { platform, arch } = process
 const abort = new AbortController()
