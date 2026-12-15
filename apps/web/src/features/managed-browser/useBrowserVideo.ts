@@ -3,10 +3,10 @@ import type { BrowserVideoFrame } from '@keiko/gateway-client'
 import type { BrowserStreamStats, BrowserViewport } from '@keiko/protocol/gateway'
 
 const DEFAULT_AVC_CODEC = 'avc1.42e028'
-const MAX_PENDING_VIDEO_FRAMES = 6
-const ACK_MIN_INTERVAL_MS = 80
-// 60 FPS 下约半个帧周期。正常拖动帧解码后直绘，短时间突发的输出仍合并到下一次刷新。
-const DRAG_PAINT_BURST_MS = 8
+// 本地单帧解码仅需数毫秒，适当放宽队列阈值以避免网络/反代短突发误触发 needsKeyframe 冻屏。
+const MAX_PENDING_VIDEO_FRAMES = 24
+// 短时间突发解码输出合并到下一次刷新，正常间隔的帧在前台解码后直接提交画布以降低交互延迟。
+const PAINT_BURST_MS = 8
 
 /** 已在客户端画布呈现并校验的页面代际与 CSS 视口，用于精确对齐鼠标/滚轮坐标。 */
 export interface PaintedBrowserViewport extends BrowserViewport {
@@ -79,22 +79,18 @@ interface FrameTiming {
 /**
  * 托管浏览器 WebCodecs H.264 解码与 Canvas 渲染 Hook：
  * - 按帧头携带的 `pageEpoch` 与几何尺寸绘制到 `<canvas>`，并丢旧保新防止渲染积压；
- * - 操作者按住指针时优先直绘并逐次确认，其他时候按屏幕刷新绘制、节流确认；
- * - 只对成功提交到画布的帧回传 `ack(frameId, heldMs)`，区分解码和绘制两段统计。
+ * - 前台可见时正常解码帧直接提交画布，短时间突发或后台标签合并到下一次刷新；
+ * - 只对成功提交到画布的帧逐次立即回传 `ack(frameId, heldMs)`，为 Selkies 拥塞控制提供准确反馈。
  */
 export function useBrowserVideo(
   canvasRef: RefObject<HTMLCanvasElement | null>,
   onAck: (frameId: number, heldMs?: number) => void,
-  pointerActive: boolean,
 ) {
   const [painted, setPainted] = useState<PaintedBrowserViewport>()
   const [videoSize, setVideoSize] = useState<BrowserViewport>()
   const [decoderError, setDecoderError] = useState('')
   const onAckRef = useRef(onAck)
   onAckRef.current = onAck
-  // 解码器跨越多次按下和松开，输出回调不能捕获创建时的指针状态。
-  const pointerActiveRef = useRef(pointerActive)
-  pointerActiveRef.current = pointerActive
 
   const runtimeRef = useRef({
     decoders: new Map<number, DecoderEntry>(),
@@ -103,7 +99,6 @@ export function useBrowserVideo(
     rafId: undefined as number | undefined,
     timestampUs: 0,
     lastPaintAt: -Infinity,
-    lastAckAt: -Infinity,
     lastAckEpoch: 0,
     contextNode: null as HTMLCanvasElement | null,
     context2d: null as CanvasRenderingContext2D | null,
@@ -190,16 +185,13 @@ export function useBrowserVideo(
       setVideoSize(current => current?.width === width && current.height === height ? current : { width, height })
       setPainted({ pageEpoch: header.pageEpoch, width, height })
     }
-    if (pointerActiveRef.current || header.keyFrame || epochChanged || now - rt.lastAckAt >= ACK_MIN_INTERVAL_MS) {
-      rt.lastAckAt = now
-      rt.lastAckEpoch = header.pageEpoch
-      onAckRef.current(header.frameId, heldMs)
-    }
+    rt.lastAckEpoch = header.pageEpoch
+    onAckRef.current(header.frameId, heldMs)
   }, [canvasRef])
 
   const schedulePaint = useCallback((now: number) => {
     const rt = runtimeRef.current
-    if (pointerActiveRef.current && !globalThis.document?.hidden && now - rt.lastPaintAt >= DRAG_PAINT_BURST_MS) {
+    if (!globalThis.document?.hidden && now - rt.lastPaintAt >= PAINT_BURST_MS) {
       // 刷新回调尚未到达时，新的解码结果可以替换旧帧直接画，不能再让旧回调重复确认。
       if (rt.rafId !== undefined) cancelAnimationFrame(rt.rafId)
       paintPending()
@@ -355,7 +347,6 @@ export function useBrowserVideo(
     clearDecoders()
     setDecoderError('')
     const rt = runtimeRef.current
-    rt.lastAckAt = -Infinity
     rt.lastAckEpoch = 0
     if (!preserveDisplay) {
       rt.canvasWidth = 0
