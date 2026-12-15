@@ -89,7 +89,13 @@ export function BrowserVideoStats({ connected, readCounters }: {
         <dt title="帧确认往返扣除客户端持帧时间，含代理及排队开销">估算传输往返</dt><dd>{diagnostics?.transportMs ?? '—'} ms</dd>
         <dt>待确认帧</dt><dd>{diagnostics?.pendingFrames ?? '—'}</dd>
         <dt>发送缓冲峰值</dt><dd>{diagnostics ? (diagnostics.bufferedBytes / 1024).toFixed(1) : '—'} KiB</dd>
-        <dt>输入排队峰值</dt><dd>{diagnostics?.inputQueueMs ?? '—'} ms</dd>
+        <dt title="从输入入队到出队复核通过，包含出队时的写权限检查">输入排队峰值</dt><dd>{diagnostics?.inputQueueMs ?? '—'} ms</dd>
+        {diagnostics?.writerCheckMs !== undefined && <>
+          <dt title="单次复核凭据、权限和维护状态的最长耗时，不与排队时间相加">写权限检查峰值</dt><dd>{diagnostics.writerCheckMs ?? '—'} ms</dd>
+        </>}
+        {diagnostics?.eventLoopLagMs !== undefined && <>
+          <dt title="Gateway 事件循环相对采样周期的最大延迟，包含其他任务造成的阻塞">网关事件循环延迟</dt><dd>{diagnostics.eventLoopLagMs ?? '—'} ms</dd>
+        </>}
         <dt>网关累计丢帧</dt><dd>{diagnostics?.droppedFrames ?? '—'}</dd>
         <dt>网关等关键帧</dt><dd>{diagnostics?.keyframeWaits ?? '—'} 次</dd>
       </dl>

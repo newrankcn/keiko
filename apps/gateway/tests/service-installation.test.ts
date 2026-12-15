@@ -1,16 +1,21 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import type { KeikoDistributionTarget, KeikoServiceInstallation } from '@keiko/protocol/gateway'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { KeikoDistributionTarget, KeikoServiceBundleManifest, KeikoServiceInstallation, KeikoServiceInstallTransaction } from '@keiko/protocol/gateway'
+import * as serviceBundle from '../src/infrastructure/service-bundle.js'
 import {
   assertOwnedCommandDirectory,
   assertOwnedProgramDirectory,
   prepareServiceCommandDirectory,
   serviceCommandPath,
+  serviceReleaseDirectory,
   switchServiceCommand,
 } from '../src/infrastructure/service-installation.js'
 import { applyServiceDistribution } from '../src/infrastructure/service-install-transaction.js'
+import type { SystemSettingsService } from '../src/infrastructure/system-settings-service.js'
+import { WebUpdateService } from '../src/infrastructure/web-update-service.js'
+import { writeUpdateJson } from '../src/infrastructure/web-update-state.js'
 
 const DIGEST = 'a'.repeat(64)
 const CURRENT_TARGET = `${process.platform}-${process.arch}` as KeikoDistributionTarget
@@ -67,10 +72,51 @@ describe('service installation directory ownership and permissions', () => {
   }
 
   afterEach(() => {
+    vi.restoreAllMocks()
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop()!
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('每个 Gateway 仅定位一次服务包，写入时仍实时识别候选提交和卸载标记', () => {
+    const root = createTempDir()
+    const installDir = path.join(root, 'service')
+    const next = createInstallationRecord(installDir, path.join(root, 'bin'))
+    const locate = vi.spyOn(serviceBundle, 'currentServiceBundle').mockReturnValue({
+      root: serviceReleaseDirectory(installDir, next.current) + path.sep,
+      manifest: {} as KeikoServiceBundleManifest,
+    })
+    const create = () => new WebUpdateService(path.join(root, 'data'), next.current.manifest.serviceVersion,
+      {} as SystemSettingsService, async () => undefined)
+    const updates = create()
+    expect(updates.isBlocked()).toBe(false)
+    const operation = path.join(installDir, 'service-operation.json')
+    const id = '11111111-1111-4111-8111-111111111111'
+    const transaction: KeikoServiceInstallTransaction = {
+      schemaVersion: 1, id, installDir, startedAt: next.installedAt, stage: 'committing', candidate: next.current, next,
+      registerService: false, coordinator: { pid: 1, fingerprint: DIGEST }, candidateMayHaveOpenedData: true,
+    }
+    writeUpdateJson(operation, transaction)
+    expect(updates.isBlocked()).toBe(true)
+    writeUpdateJson(operation, { ...transaction, stage: 'succeeded' })
+    expect(updates.isBlocked()).toBe(false)
+
+    const directory = path.join(root, id)
+    fs.mkdirSync(directory, { mode: 0o700 })
+    const marker = path.join(installDir, 'service-uninstall.json')
+    writeUpdateJson(marker, { schemaVersion: 1, id, directory })
+    expect(updates.isBlocked()).toBe(true)
+    writeUpdateJson(marker, { schemaVersion: 1, id, directory: installDir })
+    expect(() => updates.isBlocked()).toThrow(/卸载恢复引用无效/)
+    expect(locate).toHaveBeenCalledOnce()
+
+    locate.mockReturnValue(undefined)
+    const unpackaged = create()
+    expect(unpackaged.isBlocked()).toBe(false)
+    writeUpdateJson(path.join(root, 'data/runtime/desktop-update.json'), { version: 0 })
+    expect(() => unpackaged.isBlocked()).toThrow(/桌面更新索引无效/)
+    expect(locate).toHaveBeenCalledTimes(2)
   })
 
   it('rejects non-directory paths with directory-specific error messages', () => {

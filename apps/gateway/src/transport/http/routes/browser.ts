@@ -1,4 +1,5 @@
 import type { ServerResponse } from 'node:http'
+import { monitorEventLoopDelay } from 'node:perf_hooks'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { WebSocket } from '@fastify/websocket'
 import {
@@ -17,6 +18,7 @@ import { principalHasPermission, type AuthService } from '../../../infrastructur
 const CLIENT_ID = /^[A-Za-z0-9_-]{8,128}$/
 const TICKET = /^[A-Za-z0-9_-]{43}$/
 const HEARTBEAT_MS = 20_000
+const LOOP_RESOLUTION_MS = 20
 const VIDEO_BACKPRESSURE_TERMINATE_BYTES = 4 * 1024 * 1024
 const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]'])
 
@@ -192,10 +194,19 @@ function connectControlStream(socket: WebSocket, session: BrowserPageSession, ha
     socket.terminate()
     return
   }
-  // 诊断只发给本连接，拥塞时不再向下行发送队列追加采样包。
+  // 仅接管期间监测事件循环；拥塞延后下发时保留全部峰值。
+  const loop = handle.mode === 'control' ? monitorEventLoopDelay({ resolution: LOOP_RESOLUTION_MS }) : undefined
+  loop?.enable()
   const sampling = setInterval(() => {
     if (!latestStats || socket.readyState !== socket.OPEN || !flow.shouldSendDiagnostics(socket.bufferedAmount)) return
-    const diagnostics = flow.sample(session.access.sampleInputQueueMs(handle.id))
+    const { inputQueueMs, writerCheckMs } = session.access.sampleInputDiagnostics(handle.id)
+    // 直方图记录两次采样之间的纳秒数，扣掉采样周期，避免把空闲时的正常间隔算作阻塞。
+    const eventLoopLagMs = loop?.count ? Math.max(0, Math.round(loop.max / 1e6 - LOOP_RESOLUTION_MS)) : null
+    loop?.reset()
+    const diagnostics = {
+      ...flow.sample(inputQueueMs),
+      ...(writerCheckMs === undefined ? {} : { writerCheckMs, eventLoopLagMs }),
+    }
     sendText({ ...latestStats, diagnostics })
   }, 1000)
   sampling.unref()
@@ -220,6 +231,7 @@ function connectControlStream(socket: WebSocket, session: BrowserPageSession, ha
   })
   socket.once('close', () => {
     clearInterval(sampling)
+    loop?.disable()
     unregisterControlEvents?.()
     viewer?.close()
   })

@@ -11,7 +11,7 @@ import { assertUpdatePath, changeUpdateOperation, isUpdateProcessAlive, readUpda
 import { WebUpdateTask } from './web-update-task.js'
 import { DISTRIBUTION_ENVIRONMENT_KEYS } from './web-update-worker.js'
 import { updateError } from './update-error.js'
-import { currentServiceInstallation, serviceInstallationMaintenanceActive, serviceReleaseDirectory } from './service-installation.js'
+import { createServiceInstallationMaintenanceCheck, currentServiceInstallation, serviceReleaseDirectory } from './service-installation.js'
 import { currentServiceBundle, verifyServiceBundleDirectory } from './service-bundle.js'
 import { stageUpdateWorkerArtifact } from './update-worker-artifact.js'
 import { currentDesktopBundle } from './desktop-bundle.js'
@@ -25,6 +25,7 @@ export class WebUpdateService {
   private refreshing?: Promise<KeikoUpdateStatus>
   private submitting = false
   private readonly cleaned = new Set<string>()
+  private readonly serviceMaintenanceActive = createServiceInstallationMaintenanceCheck()
   private supported = false
 
   constructor(private readonly dataRoot: string, private readonly currentVersion: string,
@@ -37,7 +38,7 @@ export class WebUpdateService {
   }
 
   /** 所有新任务和 HTTP 写入口共享本门禁；读取和收尾继续开放。 */
-  isBlocked(): boolean { return this.blocked || serviceInstallationMaintenanceActive() || desktopUpdateMaintenanceActive(this.dataRoot) }
+  isBlocked(): boolean { return this.blocked || this.serviceMaintenanceActive() || desktopUpdateMaintenanceActive(this.dataRoot) }
 
   /** ready 前恢复门禁，定时确认执行器收尾；关闭 Gateway 只停观察，不取消更新。 */
   async start(): Promise<void> {

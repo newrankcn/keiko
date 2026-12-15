@@ -185,13 +185,36 @@ describe('BrowserAccess', () => {
     const second = wheel(10)
     vi.advanceTimersByTime(12)
     const third = wheel(20)
-    expect(access.sampleInputQueueMs(view.id)).toBeNull()
-    expect(access.sampleInputQueueMs(id)).toBe(12)
+    expect(access.sampleInputDiagnostics(view.id)).toStrictEqual({ inputQueueMs: null })
+    expect(access.sampleInputDiagnostics(id)).toEqual({ inputQueueMs: 12, writerCheckMs: 0 })
     vi.advanceTimersByTime(7)
     blocker.resolve()
     await Promise.all([first, second, third])
-    expect(access.sampleInputQueueMs(id)).toBe(19)
-    expect(access.sampleInputQueueMs(id)).toBeNull()
+    expect(access.sampleInputDiagnostics(id)).toEqual({ inputQueueMs: 19, writerCheckMs: 0 })
+    expect(access.sampleInputDiagnostics(id)).toEqual({ inputQueueMs: null, writerCheckMs: null })
+    await access.deactivate()
+  })
+
+  it('写检查取入队和出队单次最大值，排队计时只包含出队复核，断开后不保留峰值', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const access = instance()
+    let cost = 0
+    const actor = { ...operator, permits: () => { vi.advanceTimersByTime(cost); return true } }
+    const clientId = 'operator-window'
+    const { leaseEpoch } = await access.takeover(actor, { clientId })
+    const ticket = access.issue(actor, { purpose: 'stream', clientId, mode: 'control', leaseEpoch }, origin)
+    const { id } = access.connect(ticket.ticket, origin, vi.fn())
+    cost = 11
+    const first = access.dispatch(id, async () => undefined)
+    cost = 4
+    await first
+    expect(access.sampleInputDiagnostics(id)).toEqual({ inputQueueMs: 4, writerCheckMs: 11 })
+    const second = access.dispatch(id, async () => undefined)
+    cost = 7
+    await second
+    expect(access.sampleInputDiagnostics(id)).toEqual({ inputQueueMs: 7, writerCheckMs: 7 })
+    access.disconnect(id)
+    expect(access.sampleInputDiagnostics(id)).toStrictEqual({ inputQueueMs: null })
     await access.deactivate()
   })
 

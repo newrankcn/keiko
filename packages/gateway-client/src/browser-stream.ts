@@ -91,13 +91,18 @@ function openSocket(
 /** 诊断是可选扩展，缺失或畸形时不影响原有视频和带宽统计。 */
 function parseDiagnostics(value: unknown): BrowserStreamDiagnostics | undefined {
   if (!value || typeof value !== 'object') return undefined
-  const { frameAckMs, transportMs, pendingFrames, bufferedBytes, inputQueueMs, droppedFrames, keyframeWaits } =
-    value as Record<string, unknown>
+  const {
+    frameAckMs, transportMs, pendingFrames, bufferedBytes, inputQueueMs, writerCheckMs, eventLoopLagMs, droppedFrames, keyframeWaits,
+  } = value as Record<string, unknown>
   const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
   const time = (n: unknown): n is number | null => n === null || count(n)
   if (!time(frameAckMs) || !time(transportMs) || !time(inputQueueMs) || !count(pendingFrames) ||
       !count(bufferedBytes) || !count(droppedFrames) || !count(keyframeWaits)) return undefined
-  return { frameAckMs, transportMs, pendingFrames, bufferedBytes, inputQueueMs, droppedFrames, keyframeWaits }
+  return {
+    frameAckMs, transportMs, pendingFrames, bufferedBytes, inputQueueMs, droppedFrames, keyframeWaits,
+    ...(time(writerCheckMs) ? { writerCheckMs } : {}),
+    ...(time(eventLoopLagMs) ? { eventLoopLagMs } : {}),
+  }
 }
 
 /** 单路连接同时承载下行 H.264 二进制画面、文本状态事件以及上行控制输入与帧确认。 */

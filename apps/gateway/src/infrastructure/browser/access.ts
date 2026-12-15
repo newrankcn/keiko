@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type {
-  BrowserControlOwner, BrowserReleaseInput, BrowserStreamMode,
+  BrowserControlOwner, BrowserReleaseInput, BrowserStreamDiagnostics, BrowserStreamMode,
   BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult,
   GatewayHttpErrorName,
 } from '@keiko/protocol/gateway'
@@ -69,6 +69,7 @@ interface Ticket {
 
 interface Stream extends BrowserStreamHandle {
   maxInputWaitMs: number | null
+  maxWriterCheckMs: number | null
   readonly clientId: string
   readonly origin: string
   readonly actor: BrowserAccessActor
@@ -213,7 +214,10 @@ export class BrowserAccess {
     }
     if (this.streams.size >= MAX_STREAMS) throw new BrowserAccessError('BROWSER_STREAM_LIMIT')
     const id = randomUUID()
-    this.streams.set(id, { id, mode, actor: ticket.actor, close, origin, clientId: ticket.input.clientId, maxInputWaitMs: null })
+    this.streams.set(id, {
+      id, mode, actor: ticket.actor, close, origin, clientId: ticket.input.clientId,
+      maxInputWaitMs: null, maxWriterCheckMs: null,
+    })
     if (mode === 'control' && this.lease) {
       this.lease.streamId = id
       this.clearLeaseTimer()
@@ -307,14 +311,18 @@ export class BrowserAccess {
     throw new BrowserAccessError('BROWSER_BUSY')
   }
 
-  /** 采样本连接的出队峰值和仍在排队的最老输入；合并时以首个事件入队为起点。 */
-  sampleInputQueueMs(streamId: string): number | null {
+  /** 仅当前写连接可取走本期峰值；合并输入从首项计时，排队时间包含出队复核，不与复核耗时相加。 */
+  sampleInputDiagnostics(streamId: string): Pick<BrowserStreamDiagnostics, 'inputQueueMs' | 'writerCheckMs'> {
     const stream = this.streams.get(streamId)
-    if (!stream || stream.mode !== 'control' || this.lease?.streamId !== streamId) return null
+    if (!stream || stream.mode !== 'control' || this.lease?.streamId !== streamId) return { inputQueueMs: null }
     const oldest = this.pendingInputs.find(entry => entry.streamId === streamId)
-    const peak = stream.maxInputWaitMs
+    const { maxInputWaitMs, maxWriterCheckMs } = stream
     stream.maxInputWaitMs = null
-    return oldest ? Math.max(peak ?? 0, Math.round(performance.now() - oldest.queuedAt)) : peak
+    stream.maxWriterCheckMs = null
+    return {
+      inputQueueMs: oldest ? Math.max(maxInputWaitMs ?? 0, Math.round(performance.now() - oldest.queuedAt)) : maxInputWaitMs,
+      writerCheckMs: maxWriterCheckMs,
+    }
   }
 
   private enqueueInput(
@@ -391,10 +399,12 @@ export class BrowserAccess {
     if (!this.running || this.transfer || stream?.mode !== 'control' || this.lease?.streamId !== streamId) {
       throw new BrowserAccessError('BROWSER_TAKEOVER_REQUIRED')
     }
+    const started = performance.now()
     if (!hasAccess(stream.actor, 'control')) {
       this.revokeLease()
       throw new BrowserAccessError('PERMISSION_DENIED')
     }
+    stream.maxWriterCheckMs = Math.max(stream.maxWriterCheckMs ?? 0, Math.round(performance.now() - started))
   }
 
   private ownsLease(actor: BrowserAccessActor, clientId: string, epoch?: number): boolean {

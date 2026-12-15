@@ -130,6 +130,13 @@ it('单路画面连接接收 H.264 二进制帧、测速填充包、文本事件
   }))
   report(diagnostics)
   expect(onStats).toHaveBeenLastCalledWith({ ...stats, diagnostics })
+  const control = { ...diagnostics, inputQueueMs: 34, writerCheckMs: 0, eventLoopLagMs: 23 }
+  report(control)
+  expect(onStats).toHaveBeenLastCalledWith({ ...stats, diagnostics: control })
+  report({ ...diagnostics, writerCheckMs: null, eventLoopLagMs: null })
+  expect(onStats).toHaveBeenLastCalledWith({ ...stats, diagnostics: { ...diagnostics, writerCheckMs: null, eventLoopLagMs: null } })
+  report({ ...diagnostics, writerCheckMs: -1, eventLoopLagMs: 0.5 })
+  expect(onStats).toHaveBeenLastCalledWith({ ...stats, diagnostics })
   report({ ...diagnostics, pendingFrames: -1 })
   expect(onStats).toHaveBeenLastCalledWith(stats)
   expect(stream.open).toBe(true)

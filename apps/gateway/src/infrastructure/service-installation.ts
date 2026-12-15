@@ -280,22 +280,35 @@ function isInside(parent: string, child: string): boolean {
   return !relative || relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
 }
 
-/** 候选就绪到事务提交期间继续关闭业务准入；健康/状态读取仍供协调器核验。 */
-export function serviceInstallationMaintenanceActive(): boolean {
-  const bundle = currentServiceBundle()
-  if (bundle && path.basename(path.dirname(bundle.root)) === 'releases' && serviceUninstallMarker(path.dirname(path.dirname(bundle.root)))) return true
-  const state = currentBundleTransaction()
-  return Boolean(state && path.resolve(state.root) === serviceReleaseDirectory(state.transaction.installDir, state.transaction.candidate))
+/**
+ * 每个 Gateway 实例只定位一次已核验的服务包，不在每次写入时解析整份文件清单。
+ * 更新协调器可随时改变事务和卸载标记，必须逐次读取；读取或校验失败仍向上抛出。
+ */
+export function createServiceInstallationMaintenanceCheck(): () => boolean {
+  const root = currentServiceBundle()?.root
+  if (!root || path.basename(path.dirname(root)) !== 'releases') return () => false
+  const releaseDir = path.resolve(root)
+  const installDir = path.dirname(path.dirname(root))
+  return () => {
+    if (serviceUninstallMarker(installDir)) return true
+    const transaction = readPendingServiceTransaction(installDir)
+    return Boolean(transaction && releaseDir === serviceReleaseDirectory(installDir, transaction.candidate))
+  }
 }
 
 function currentBundleTransaction(): { root: string; transaction: KeikoServiceInstallTransaction } | undefined {
   const bundle = currentServiceBundle()
   if (!bundle || path.basename(path.dirname(bundle.root)) !== 'releases') return undefined
-  const installDir = path.dirname(path.dirname(bundle.root))
+  const transaction = readPendingServiceTransaction(path.dirname(path.dirname(bundle.root)))
+  return transaction && { root: bundle.root, transaction }
+}
+
+/** 启动恢复和运行期准入共用同一套未提交事务归属校验。 */
+function readPendingServiceTransaction(installDir: string): KeikoServiceInstallTransaction | undefined {
   const transaction = readUpdateJson(path.join(installDir, 'service-operation.json')) as KeikoServiceInstallTransaction | undefined
   if (!transaction || transaction.stage === 'succeeded') return undefined
   if (transaction.schemaVersion !== 1 || transaction.installDir !== installDir) throw updateError('KEIKO_UPDATE_STATE_INVALID', '安装恢复记录归属无效。')
   assertServiceInstallation(transaction.next, installDir)
   assertSelectedDistribution(transaction.candidate)
-  return { root: bundle.root, transaction }
+  return transaction
 }

@@ -156,7 +156,7 @@ describe('托管浏览器画面绘制与确认', () => {
     const { video, setDecodeQueueSize, push } = playback()
     const diagnostics = {
       frameAckMs: 23, transportMs: 18, pendingFrames: 2, bufferedBytes: 42,
-      inputQueueMs: null, droppedFrames: 3, keyframeWaits: 1,
+      inputQueueMs: 29, writerCheckMs: 0, eventLoopLagMs: 16, droppedFrames: 3, keyframeWaits: 1,
     }
     video.updateServerStats({ type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1, diagnostics })
     video.recordInputFailure()

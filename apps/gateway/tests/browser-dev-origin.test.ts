@@ -125,6 +125,13 @@ describe('浏览器开发页来源', () => {
         }))
       }, { timeout: 2500 })
 
+      for (const message of receivedText) {
+        const report = JSON.parse(message) as { diagnostics?: unknown }
+        if (!report.diagnostics) continue
+        expect(report.diagnostics).not.toHaveProperty('writerCheckMs')
+        expect(report.diagnostics).not.toHaveProperty('eventLoopLagMs')
+      }
+
       // 真实断开同时关闭底层 socket 与 WebSocket；injectWS 的 WS 传输是内存 duplex，与传入的 socket 无关，
       // 因此需分别触发访问层句柄回收（原始 socket）与媒体观看端回收（WS）。
       connection.terminate()
@@ -161,6 +168,10 @@ describe('浏览器开发页来源', () => {
       const connection = await connect(app, reply.json().data as BrowserStreamTicket, devOrigin, socket)
       try {
         expect(browser.state.viewerCount).toBe(1)
+        const reports: unknown[] = []
+        connection.on('message', (message, binary) => {
+          if (!binary) reports.push(JSON.parse(message.toString()))
+        })
         const initialEpoch = browser.state.page.epoch
         connection.send(JSON.stringify({ pageEpoch: initialEpoch, action: { kind: 'resize', width: 1120, height: 760 } }))
         await vi.waitFor(() => expect(browser.state.page.viewport).toEqual({ width: 1120, height: 760 }))
@@ -168,6 +179,14 @@ describe('浏览器开发页来源', () => {
 
         connection.send(JSON.stringify({ pageEpoch: browser.state.page.epoch, action: { kind: 'text', text: '开发页输入' } }))
         await vi.waitFor(() => expect(inputCommands).toContain('co,end,开发页输入'))
+        await vi.waitFor(() => {
+          expect(reports).toContainEqual(expect.objectContaining({
+            type: 'stats',
+            diagnostics: expect.objectContaining({
+              inputQueueMs: expect.any(Number), writerCheckMs: expect.any(Number), eventLoopLagMs: expect.any(Number),
+            }),
+          }))
+        }, { timeout: 2500 })
       } finally {
         connection.terminate()
       }

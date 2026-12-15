@@ -331,8 +331,12 @@ export interface BrowserStreamDiagnostics {
   readonly pendingFrames: number
   /** 上次成功采样后观察到的 Gateway 发送缓冲峰值，拥塞期间延后报告。 */
   readonly bufferedBytes: number
-  /** 本次采样区间控制端的最大排队时间，观看连接始终为 null。 */
+  /** 控制输入从入队到出队复核通过的最大等待时间，含尚未出队的等待；观看端为 null。 */
   readonly inputQueueMs: number | null
+  /** 单次写权限复核的峰值，含凭据和维护状态检查；仅当前控制连接上报。 */
+  readonly writerCheckMs?: number | null
+  /** Gateway 事件循环采样间隔超出预定周期的最大毫秒数；仅当前控制连接上报。 */
+  readonly eventLoopLagMs?: number | null
   /** 当前连接累计的服务端丢帧数与进入等待关键帧的次数。 */
   readonly droppedFrames: number
   readonly keyframeWaits: number
