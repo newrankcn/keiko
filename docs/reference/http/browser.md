@@ -10,7 +10,7 @@
 | `POST /v1/browser/install` | 观看 + 操作 | 可选提交 `{ source?: "china" \| "global" }`，一次探测并补齐所需组件。无缺失时直接返回空闲快照，否则进入 `downloading`，总进度通过 `/v1/browser/events` 推送。 |
 | `POST /v1/browser/install/cancel` | 观看 + 操作 | 无请求体。取消进行中的内置浏览器安装并清理暂存目录，返回当前快照。 |
 | `DELETE /v1/browser/install` | 观看 + 操作 | 无请求体。在未运行态卸载内置托管浏览器（保留持久 Profile）并重新探测，返回当前快照。 |
-| `POST /v1/browser/open` | 观看 + 操作 | 可选提交 `{ viewport?: { width, height } }`（省略时默认 `1280×800`，服务端按 `320×240`～`1920×1200` 等比缩放并对齐偶数像素；非正数或多余字段返回 400）。按当前选择启动 Selkies 原生 Wayland 合成器与独立托管浏览器，并发请求复用同一次启动，返回当前快照。 |
+| `POST /v1/browser/open` | 观看 + 操作 | 可选提交 `{ viewport?: { width, height } }`（省略时默认 `1280×800`，服务端按 `320×240`～`1920×1200` 等比缩放并对齐偶数像素；非正数或多余字段返回 400）。按当前选择检查隔离能力，再启动 Selkies 原生 Wayland 合成器与共享浏览器并核实本次限制，并发请求复用同一次启动，返回当前快照。 |
 | `POST /v1/browser/stop` | 观看 + 操作 | 无请求体。按“先浏览器、后合成器”顺序停止当前托管浏览器代际，返回当前快照。 |
 | `GET /v1/browser/events` | `browser:view` | SSE 订阅状态。 |
 | `POST /v1/browser/takeover` | 观看 + 操作 | 提交 `{ clientId, force? }`，返回 `{ leaseEpoch }`。仅显式的 `force: true` 可抢占。 |
@@ -23,6 +23,18 @@
 ## 状态与连接
 
 快照包含 `status`、`videoBackend`（固定为 `selkies`）、`environment`、`selection`、`owner`、`page`、`viewerCount` 和 `install`。HTTP 与 SSE 均须明确后端。缺失或未知后端的快照会被工作台拒绝。状态为 `unavailable`、`stopped`、`starting`、`running`、`stopping` 或 `error`。`environment.browsers` 列出宿主机已探测到的兼容浏览器候选（含 `managed: true` 标记的内置托管 Chrome，均不含路径）；`environment.selkies` 返回 `{ version, maxBitrateKbps }`（只读的版本与总出口预算）；Linux 探测到缺失共享库时会在 `environment.missingLibraries` 中返回脱敏后的 `.so` 库名并在 `issues` 加入 `missing-shared-libraries`；`selection` 返回当前生效的 `{ browserId }`；`install` 报告内置托管浏览器的安装状态（`idle` / `downloading` / `verifying` / `extracting` / `failed`）、当前下载源、锁定版本与实时进度。页面视图 `page` 提供 `{ epoch, viewport }`（原生浏览器模式下标签栏、地址栏与对话框全部在远端 Chrome 画面内直接呈现）。首次探测前 `environment` 为 `null`。环境诊断不含宿主文件路径。
+
+以下字段为增量诊断，HTTP 与 SSE 共用同一快照，旧服务可以省略。缺失字段绝不作为限制已生效或依赖完整的依据。
+
+| 字段 | 证据与边界 |
+| --- | --- |
+| `environment.host` | Linux 探测时的 `sampledAt`（主机 UTC 读数）、`language`、`timeZone`、`chineseFonts`、`trustStore`；不查询网络。`rejected` 仅含未入选候选的固定 ID、原因和可选缺库名。未取得版本时，`environment.host.rejected[]` 与 `environment.selkies` 可用 `versionFailure` 区分 `timeout`（超时）、`empty`（无输出）和 `failed`（命令执行或版本识别失败）。 |
+| `environment.browsers[].libraries` | `checked` 仅代表本次 ldd 未见缺失；`missing` 为明确缺失；`unknown` 表示无法检查。`browser-probe-failed` / `selkies-probe-failed` 区分未获版本和未安装；`browser-selection-unavailable` 表示未自动改选。 |
+| `runtime` | 仅在 `running` 且完成验证时有值。`source`（system/managed/custom）和 `product` 取启动候选，`version` 取进程握手。`language` 是启动环境；`profile` 是 created/reused；`sandbox` 是 disabled/unconfirmed。`compositing` 是 hardware/software/unknown。`wayland: ready` 代表合成器就绪；`video` 为 waiting/first-frame/failed，首次订阅后 10 秒未收到视频包或流提前中断为失败；迟到的首帧可以修正。它不代表客户端已解码。 |
+| `restrictions` | `unconfirmed` 未确认、`unsupported` 不支持、`verified` 本代已确认。离线检测不产生 verified；已有验证能力时允许尝试启动，验证失败则回收。策略失效立即撤销流、票据和租约。 |
+| `lifecycle` | 本次 Gateway 的停止摘要。`reason` 区分 manual、idle、gateway、browser-interrupted、selkies-interrupted、startup-failed、profile-blocked、policy-lost。`cleanup` 为 pending/complete/failed/unconfirmed，`profile` 为 retained/unknown。`canRestart` 只说明回收条件，不代替环境、权限和本次策略检查。新实例就绪后清空。 |
+
+Linux x64 宿主未接入实例级原生限制验证器时，`environment.issues` 在安装前后都报告 `browser-restriction-verifier-unavailable`。这只说明 Gateway 没有验证能力，不能据此判断主机是否存在策略文件。默认 Gateway 仅验证锁定版内置 Chrome。`browser-policy-isolation-unavailable` 表示无法提供进程级隔离；`browser-policy-conflict` 表示存在冲突的机器配置；`browser-policy-verification-failed` 表示本次启动未通过限制核验。这些情况下 `POST /v1/browser/open` 返回 `BROWSER_NOT_AVAILABLE`。未释放的资源会阻止新实例；`POST /v1/browser/stop` 可重试回收。恢复使用相同的打开和接管接口，重新签发租约，无恢复网址或原始调试命令参数。Gateway 退出时只向尚未断开的订阅发送停止状态，不持久化事件历史。
 
 `install.pending` 表示待补齐的步骤，`install.component` 标识当前或失败的步骤（`chrome` / `selkies`）。`install.targetBytes` 为所需下载总量；`install.managed` 表示有可卸载的私有文件。取消或失败后保留已完成的步骤，重试时重新探测。卸载同时清理私有浏览器与显示组件，保留外部安装和 Profile。
 

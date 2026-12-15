@@ -8,7 +8,7 @@ export async function startAndTakeOverBrowser(
 ): Promise<void> {
   if (!canTakeOver()) return
   const state = await open()
-  if (state.status === 'running' && state.owner.kind === 'idle' && canTakeOver()) {
+  if (state.status === 'running' && state.restrictions === 'verified' && state.owner.kind === 'idle' && canTakeOver()) {
     await takeOver(false)
   }
 }

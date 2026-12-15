@@ -34,6 +34,10 @@ const environment: BrowserEnvironmentDiagnostics = {
   issues: [],
 }
 
+/** 仅测试使用：每次验证独立签发信号，不能用同一代信号恢复后续实例。 */
+export const mockRestrictionVerifier: NonNullable<ManagedBrowserHost['restrictionVerifier']> =
+  () => async () => new AbortController().signal
+
 /** 测试用可触发退出的托管浏览器进程句柄。 */
 export interface MockOwnedBrowserProcess extends OwnedBrowserProcess {
   readonly abort: (reason?: unknown, detail?: Readonly<Record<string, unknown>>) => void
@@ -82,6 +86,7 @@ export function createManagedBrowserFixture(
     readonly dataRoot?: string
     readonly discovery?: BrowserDiscovery
     readonly createMedia?: ManagedBrowserHost['createMedia']
+    readonly restrictionVerifier?: ManagedBrowserHost['restrictionVerifier']
   },
 ) {
   const ownRoot = options?.dataRoot === undefined
@@ -97,7 +102,10 @@ export function createManagedBrowserFixture(
   }
   const discover = vi.fn(async (): Promise<BrowserDiscovery> => defaultDiscovery)
   const cleanup = vi.fn(async () => undefined)
-  const verify = vi.fn(async () => undefined)
+  const verify = vi.fn<OwnedBrowserProcess['verify']>(async () => ({
+    version: '158.0.0.0', language: 'zh_CN.UTF-8', profile: 'reused', sandbox: 'unconfirmed',
+  }))
+  const readCompositing = vi.fn<NonNullable<OwnedBrowserProcess['readCompositing']>>(async () => 'unknown')
   const inputCommands: string[] = []
   let controlCallbacks: MediaControlEventCallbacks | undefined
   const launch = vi.fn((
@@ -115,7 +123,7 @@ export function createManagedBrowserFixture(
         failureDetail = detail
         if (!controller.signal.aborted) controller.abort(reason)
       },
-      verify: () => verify(),
+      verify: () => verify(), readCompositing,
       close: async () => {
         if (!controller.signal.aborted) controller.abort(new Error('closed'))
         await cleanup()
@@ -130,13 +138,13 @@ export function createManagedBrowserFixture(
       : createMockBrowserMedia(initialViewport, inputCommands, callbacks => { controlCallbacks = callbacks })
   }
   const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot }), settings, {
-    discover, launch, createMedia,
+    discover, launch, createMedia, restrictionVerifier: options?.restrictionVerifier ?? mockRestrictionVerifier,
   })
   const dispose = () => {
     if (ownRoot) rmSync(ownRoot, { recursive: true, force: true })
   }
   return {
-    browser, discover, launch, cleanup, verify, inputCommands, environment, dataRoot, dispose,
+    browser, discover, launch, cleanup, verify, readCompositing, inputCommands, environment, dataRoot, dispose,
     failVideo: (issue?: BrowserEnvironmentIssue) => failMedia?.(issue),
     emitCursor: (cursor: Parameters<NonNullable<MediaControlEventCallbacks['onCursor']>>[0]) => controlCallbacks?.onCursor?.(cursor),
     emitClipboard: (text: string) => controlCallbacks?.onClipboard?.(text),

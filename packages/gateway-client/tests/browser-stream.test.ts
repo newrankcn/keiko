@@ -45,6 +45,27 @@ it('状态和事件缺少后端或使用已废弃后端时拒绝连接', async (
   expect(onState).not.toHaveBeenCalled()
 })
 
+it('旧快照和含本次诊断的快照经 HTTP 与 SSE 保持相同语义', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch')
+  for (const diagnostics of [{}, {
+    restrictions: 'verified', runtime: { version: '159.0.8154.58', compositing: 'unknown', video: 'first-frame' },
+  }]) {
+    const data = {
+      status: 'running', videoBackend: 'selkies', install: { supported: true },
+      environment: { videoCodecs: ['h264'], selkies: { version: '2.3.0', maxBitrateKbps: 5000 } }, ...diagnostics,
+    }
+    fetch.mockResolvedValueOnce(Response.json({ code: 0, msg: 'success', data }))
+    const status = await gateway.getManagedBrowser()
+    expect(status).toEqual(data)
+    const onState = vi.fn()
+    fetch.mockResolvedValueOnce(new Response('event: state\ndata: ' + JSON.stringify(data) + '\n\n', {
+      headers: { 'Content-Type': 'text/event-stream' },
+    }))
+    await gateway.consumeManagedBrowser(onState)
+    expect(onState).toHaveBeenCalledExactlyOnceWith(status)
+  }
+})
+
 it('接受 Selkies WebSocket 后端与初始视口启动请求，拒绝用途不明的流票据', async () => {
   const fetch = vi.spyOn(globalThis, 'fetch')
   const data = {

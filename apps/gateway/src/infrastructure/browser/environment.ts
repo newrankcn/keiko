@@ -7,16 +7,17 @@ import { promisify } from 'node:util'
 import {
   BROWSER_SELKIES_TOTAL_BUDGET_KBPS,
   type BrowserCandidateView, type BrowserEnvironmentDiagnostics,
-  type BrowserEnvironmentIssue, type BrowserProduct, type BrowserSelectionView, type BrowserSelkiesSettings,
+  type BrowserEnvironmentIssue, type BrowserHostDiagnostics, type BrowserProduct, type BrowserSelectionView, type BrowserSelkiesSettings, type BrowserVersionProbeFailure,
 } from '@keiko/protocol/gateway'
 import { MANAGED_BROWSER_CANDIDATE_ID, SELKIES_ARTIFACT } from './catalog.js'
+import { checkChromeIsolation } from './chrome-restrictions.js'
 import { readInstalledManagedBrowser, readInstalledSelkies } from './installer.js'
 
 const executeFile = promisify(execFile)
 const MIN_CHROMIUM_MAJOR = 136
 const LINUX_LDD_CANDIDATES = ['/usr/bin/ldd', '/bin/ldd'] as const
 const LINUX_CONTAINER_MARKERS = ['/.dockerenv', '/run/.containerenv'] as const
-const LINUX_BROWSER_VERSION = /^(Google Chrome(?: for Testing)?|Microsoft Edge|Chromium)\s+(\d+\.\d+\.\d+\.\d+)(?:\s|$)/i
+const LINUX_BROWSER_VERSION = /^(Google Chrome(?: for Testing)?|Microsoft Edge|Chromium)\s+(\d{1,6}\.\d{1,6}\.\d{1,6}\.\d{1,6})(?:\s|$)/i
 const LDD_MISSING_LINE = /^\s*([A-Za-z0-9._+-]{1,64})\s*=>\s*not found(?:\s|$)/
 const MAX_REPORTED_MISSING_LIBRARIES = 32
 const MANAGED_BROWSER_DISPLAY_NAME = '内置 Chrome（托管）'
@@ -94,18 +95,25 @@ export interface ResolvedBrowserSelection {
   }
 }
 
-async function systemOutput(
+/** 只对版本命令区分失败原因。其他探测仍由各自解析器判断空输出的语义。 */
+async function probeOutput(
   file: string,
   args: readonly string[],
   maxBuffer = 32 * 1024,
   env?: NodeJS.ProcessEnv,
-): Promise<string | undefined> {
+): Promise<{ output?: string; failure?: BrowserVersionProbeFailure }> {
   try {
     const { stdout } = await executeFile(file, args, { encoding: 'utf8', timeout: 5000, maxBuffer, ...(env ? { env } : {}) })
-    return stdout.trim()
-  } catch {
-    return undefined
+    const output = stdout.trim()
+    return output ? { output } : { output, failure: 'empty' }
+  } catch (error) {
+    const failure = error as { killed?: boolean; code?: string }
+    return { failure: failure.killed && failure.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'timeout' : 'failed' }
   }
+}
+
+async function systemOutput(...args: Parameters<typeof probeOutput>): Promise<string | undefined> {
+  return (await probeOutput(...args)).output
 }
 
 /** 解析 Linux `/etc/os-release` 中的发行版 ID 与版本号，过滤控制字符与外层引号。 */
@@ -123,8 +131,9 @@ export function parseLinuxOsRelease(content: string): { readonly id: string; rea
       value = value.slice(1, -1)
     }
     if (/[\u0000-\u001f\u007f]/.test(value)) continue
-    if (key === 'ID' && value) id = value.toLowerCase()
-    else if (key === 'VERSION_ID' && value) versionId = value
+    if (!/^[a-z0-9._-]{1,48}$/i.test(value)) continue
+    if (key === 'ID') id = value.toLowerCase()
+    else if (key === 'VERSION_ID') versionId = value
   }
   return id ? { id, versionId: versionId ?? '' } : undefined
 }
@@ -178,20 +187,21 @@ export function resolveBrowserSelection(
   } = {},
 ): ResolvedBrowserSelection {
   const candidates = discovery.candidates
-  const chosen = (preferred.browserId ? candidates.find(item => item.view.id === preferred.browserId) : undefined)
-    ?? (preferred.product ? candidates.find(item => item.view.product === preferred.product) : undefined)
-    ?? candidates.find(item => item.view.isSystemDefault)
-    ?? candidates[0]
+  // 明确的候选或配置产品消失时不切换 Profile，只有未指定偏好时才按系统默认排序。
+  const chosen = preferred.browserId ? candidates.find(item => item.view.id === preferred.browserId)
+    : preferred.product ? candidates.find(item => item.view.product === preferred.product)
+      : candidates.find(item => item.view.isSystemDefault) ?? candidates[0]
 
   const issues: BrowserEnvironmentIssue[] = [...discovery.baseIssues]
   if (!chosen) {
+    if (preferred.browserId || preferred.product) issues.push('browser-selection-unavailable')
     return {
       selection: { browserId: null },
       environment: {
         ...discovery.environment,
         browser: null,
         browsers: candidates.map(item => item.view),
-        missingLibraries: undefined,
+        missingLibraries: candidates.length ? undefined : discovery.environment.missingLibraries,
         issues,
       },
     }
@@ -220,8 +230,17 @@ export function resolveBrowserSelection(
   }
 }
 
-/** 通过只读 ldd 检测 Linux 浏览器可执行文件缺失的共享库；未安装 ldd 时静默返回空数组。 */
-export async function detectLinuxMissingLibraries(executable: string): Promise<string[]> {
+/** 命令不可用、无输出、包装脚本或非动态程序都不能据此认定依赖齐全。 */
+export function inspectLddOutput(output: string | undefined): string[] | undefined {
+  if (!output) return undefined
+  const missing = parseLddMissingLibraries(output)
+  if (missing.length) return missing
+  if (/=>\s*not found/.test(output)) return undefined
+  return /^\s*\S+\s+=>\s+\/[^\n]+\(0x[\da-f]+\)\s*$/im.test(output) ? [] : undefined
+}
+
+/** 只运行系统 ldd；undefined 表示无法确认，空数组表示本次检查未见缺失。 */
+export async function detectLinuxMissingLibraries(executable: string): Promise<string[] | undefined> {
   let lddPath: string | undefined
   for (const candidate of LINUX_LDD_CANDIDATES) {
     try {
@@ -233,13 +252,50 @@ export async function detectLinuxMissingLibraries(executable: string): Promise<s
       break
     } catch { /* 继续尝试下一个标准路径。 */ }
   }
-  if (!lddPath) return []
+  if (!lddPath) return undefined
   const output = await systemOutput(lddPath, [executable], 256 * 1024, {
     HOME: homedir(),
     LANG: 'C',
     PATH: '/usr/local/bin:/usr/bin:/bin',
   })
-  return output ? parseLddMissingLibraries(output) : []
+  return inspectLddOutput(output)
+}
+
+/** 只投影常见语言标记，过滤含路径、自由文本或其他参数的环境值。 */
+export function browserLanguageLabel(value: string | undefined): string | null {
+  return value && /^(?:C|POSIX|[a-z]{2,3}(?:[-_][a-z]{2,4}){0,2})(?:\.(?:UTF-?8|GB18030|GBK|ISO-8859-\d{1,2}))?$/i.test(value) ? value : null
+}
+
+/** 仅检查常见系统 CA 包是否为可读的非空文件，不访问网络或输出证书内容。 */
+async function inspectTrustStore(): Promise<BrowserHostDiagnostics['trustStore']> {
+  let result: BrowserHostDiagnostics['trustStore'] = 'missing'
+  for (const file of ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/cert.pem']) {
+    try {
+      const info = await stat(file)
+      if (!info.isFile() || info.size === 0) continue
+      await access(file, constants.R_OK)
+      return 'readable'
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') result = 'unknown'
+    }
+  }
+  return result
+}
+
+/** fc-list 每个匹配只返回一个标记，避免采集字体清单。时区仅接受 Intl 提供的规范名称。 */
+async function inspectLinuxHost(): Promise<Omit<BrowserHostDiagnostics, 'rejected'>> {
+  const [fonts, trustStore] = await Promise.all([
+    systemOutput('/usr/bin/fc-list', ['--format=1', ':lang=zh-cn'], 32 * 1024, { HOME: homedir(), LANG: 'C' }),
+    inspectTrustStore(),
+  ])
+  const { locale, timeZone } = Intl.DateTimeFormat().resolvedOptions()
+  return {
+    sampledAt: new Date().toISOString(),
+    language: browserLanguageLabel(locale),
+    timeZone: timeZone && (timeZone === 'UTC' || Intl.supportedValuesOf('timeZone').includes(timeZone)) ? timeZone : null,
+    chineseFonts: fonts === '' ? 'missing' : fonts && /^1+$/.test(fonts) ? 'found' : 'unknown',
+    trustStore,
+  }
 }
 
 /** Linux 触发自动关闭 Chromium 沙箱的原因；用于服务端诊断日志，不暴露内部路径。 */
@@ -329,7 +385,7 @@ async function detectLinuxSystemDefaultDesktopId(): Promise<string | undefined> 
 async function inspectLinuxExecutable(
   candidate: string,
   entries: readonly LinuxBrowserCatalogEntry[],
-): Promise<{ readonly executable: string; readonly matched?: LinuxBrowserCatalogEntry; readonly version?: string } | undefined> {
+): Promise<{ readonly executable: string; readonly matched?: LinuxBrowserCatalogEntry; readonly version?: string; readonly versionFailure?: BrowserVersionProbeFailure } | undefined> {
   if (!path.isAbsolute(candidate)) return undefined
   let executable: string
   try {
@@ -341,12 +397,12 @@ async function inspectLinuxExecutable(
     return undefined
   }
   // 探测阶段使用最小隔离环境读取版本号，不泄漏 Gateway 变量也不打开任何窗口。
-  const output = await systemOutput(executable, ['--version'], 16 * 1024, {
+  const { output, failure } = await probeOutput(executable, ['--version'], 16 * 1024, {
     HOME: homedir(),
     LANG: 'C',
     PATH: '/usr/local/bin:/usr/bin:/bin',
   })
-  if (!output) return { executable }
+  if (!output) return { executable, versionFailure: failure ?? 'failed' }
   const parsed = parseLinuxBrowserVersion(output)
   if (!parsed) return { executable }
   const matched = entries.find(entry => entry.product === parsed.product)
@@ -359,6 +415,7 @@ export async function detectSelkies({ settings, installPath }: SelkiesProbe = {}
   const issues: BrowserEnvironmentIssue[] = []
   let version: string | null = null
   let target: SelkiesTarget | undefined
+  let versionFailure: BrowserVersionProbeFailure | undefined
   const managed = !settings?.executablePath && installPath ? readInstalledSelkies(installPath) : undefined
   const paths = settings?.executablePath ? [settings.executablePath] : ['/usr/local/bin/selkies', '/usr/bin/selkies', '/opt/selkies/bin/selkies']
   if (managed) paths.push(managed)
@@ -368,10 +425,11 @@ export async function detectSelkies({ settings, installPath }: SelkiesProbe = {}
       const info = await stat(executable)
       if (!info.isFile() || (info.mode & 0o002) !== 0) continue
       await access(executable, constants.X_OK)
-      const output = await systemOutput(executable, ['--version'], 16 * 1024, {
+      const { output, failure } = await probeOutput(executable, ['--version'], 16 * 1024, {
         LANG: 'C', PATH: '/usr/local/bin:/usr/bin:/bin',
       })
-      const detectedVersion = /^selkies (\d+\.\d+\.\d+)(?:\s|$)/i.exec(output ?? '')?.[1] ?? null
+      const detectedVersion = /^selkies (\d{1,6}\.\d{1,6}\.\d{1,6})(?:\s|$)/i.exec(output ?? '')?.[1] ?? null
+      versionFailure ??= failure ?? (detectedVersion ? undefined : 'failed')
       version ??= detectedVersion
       if (detectedVersion !== SELKIES_ARTIFACT.version) continue
       version = detectedVersion
@@ -379,9 +437,13 @@ export async function detectSelkies({ settings, installPath }: SelkiesProbe = {}
       break
     } catch { /* 继续探测标准安装位置。 */ }
   }
-  if (!version) issues.push('selkies-not-found')
+  if (!version) issues.push(versionFailure ? 'selkies-probe-failed' : 'selkies-not-found')
   else if (version !== SELKIES_ARTIFACT.version) issues.push('selkies-version-unsupported')
-  return { target, issues, diagnostics: { version, maxBitrateKbps: BROWSER_SELKIES_TOTAL_BUDGET_KBPS } }
+  const diagnostics = {
+    version, maxBitrateKbps: BROWSER_SELKIES_TOTAL_BUDGET_KBPS,
+    ...(!version && versionFailure ? { versionFailure } : {}),
+  }
+  return { target, issues, diagnostics }
 }
 
 async function discoverLinuxBrowser(
@@ -390,17 +452,29 @@ async function discoverLinuxBrowser(
   installPath: string | undefined,
   probe: SelkiesProbe,
 ): Promise<BrowserDiscovery> {
-  const [osReleaseRaw, defaultDesktopId, media] = await Promise.all([
+  const [summary, osReleaseRaw, defaultDesktopId, media, isolationIssue] = await Promise.all([
+    inspectLinuxHost(),
     readFile('/etc/os-release', 'utf8').catch(() => ''),
     detectLinuxSystemDefaultDesktopId(),
     detectSelkies(probe),
+    !executablePath && process.getuid?.() ? checkChromeIsolation() : undefined,
   ])
   const distribution = parseLinuxOsRelease(osReleaseRaw)
   const baseIssues: BrowserEnvironmentIssue[] = [...media.issues]
+  if (isolationIssue) baseIssues.push(isolationIssue)
   const videoEnabled = Boolean(media.target)
 
   const discovered: DiscoveredBrowserCandidate[] = []
-  let incompatible = false
+  const rejected: Array<BrowserHostDiagnostics['rejected'][number]> = []
+  const reject = async (id: string, item: Awaited<ReturnType<typeof inspectLinuxExecutable>>) => {
+    if (!item || rejected.some(other => other.id === id)) return
+    const missing = await detectLinuxMissingLibraries(item.executable)
+    rejected.push({
+      id, versionFailure: item.versionFailure,
+      reason: missing?.length ? 'missing-libraries' : item.versionFailure ? 'version-unknown' : 'incompatible',
+      ...(missing?.length ? { missingLibraries: missing } : {}),
+    })
+  }
 
   if (executablePath !== undefined) {
     const inspected = await inspectLinuxExecutable(executablePath, LINUX_BROWSERS)
@@ -417,7 +491,7 @@ async function discoverLinuxBrowser(
         },
       })
     } else {
-      incompatible = inspected !== undefined
+      await reject('custom', inspected)
     }
   } else {
     for (const entry of LINUX_BROWSERS) {
@@ -436,12 +510,12 @@ async function discoverLinuxBrowser(
           })
           break
         }
-        incompatible ||= inspected !== undefined
+        await reject(entry.id, inspected)
       }
     }
     const installed = installPath ? readInstalledManagedBrowser(installPath) : null
     if (installed?.record.platform === 'linux64') {
-      const inspected = await inspectLinuxExecutable(installed.executable, LINUX_BROWSERS)
+      const inspected = await inspectLinuxExecutable(installed.executable, LINUX_BROWSERS.filter(entry => entry.product === 'chrome'))
       if (inspected?.matched && inspected.version) {
         discovered.push({
           executable: inspected.executable,
@@ -455,14 +529,18 @@ async function discoverLinuxBrowser(
           },
         })
       } else {
-        incompatible ||= inspected !== undefined
+        await reject(MANAGED_BROWSER_CANDIDATE_ID, inspected)
       }
     }
   }
 
   const enriched = await Promise.all(discovered.map(async (item): Promise<DiscoveredBrowserCandidate> => {
     const missingLibraries = await detectLinuxMissingLibraries(item.executable)
-    return missingLibraries.length ? { ...item, missingLibraries } : item
+    return {
+      ...item,
+      view: { ...item.view, libraries: !missingLibraries ? 'unknown' : missingLibraries.length ? 'missing' : 'checked' },
+      ...(missingLibraries?.length ? { missingLibraries } : {}),
+    }
   }))
 
   const uid = process.getuid?.()
@@ -472,21 +550,27 @@ async function discoverLinuxBrowser(
   const finalized = sortBrowserCandidates(enriched)
 
   if (!finalized.length) {
-    baseIssues.push(incompatible ? 'browser-incompatible' : executablePath === undefined ? 'browser-not-found' : 'executable-invalid')
+    if (rejected.some(item => item.reason === 'missing-libraries')) baseIssues.push('missing-shared-libraries')
+    if (rejected.some(item => item.reason === 'version-unknown')) baseIssues.push('browser-probe-failed')
+    if (rejected.some(item => item.reason === 'incompatible')) baseIssues.push('browser-incompatible')
+    if (!rejected.length) baseIssues.push(executablePath === undefined ? 'browser-not-found' : 'executable-invalid')
   }
   const primary = finalized[0]
-  const primaryMissing = primary?.missingLibraries?.length ? primary.missingLibraries : undefined
+  const primaryMissing = primary?.missingLibraries ?? (!primary
+    ? [...new Set(rejected.flatMap(item => item.missingLibraries ?? []))].slice(0, MAX_REPORTED_MISSING_LIBRARIES)
+    : undefined)
   const envIssues: BrowserEnvironmentIssue[] = [...baseIssues]
-  if (primaryMissing) envIssues.push('missing-shared-libraries')
+  if (primaryMissing?.length && !envIssues.includes('missing-shared-libraries')) envIssues.push('missing-shared-libraries')
   return {
     environment: {
       ...host,
+      host: { ...summary, rejected: rejected.filter(item => !finalized.some(other => other.view.id === item.id)) },
       ...(distribution ? { distribution } : {}),
       browser: primary ? { product: primary.view.product, version: primary.view.version } : null,
       browsers: finalized.map(item => item.view),
       selkies: media.diagnostics,
       videoCodecs: videoEnabled ? ['h264'] : [],
-      ...(primaryMissing ? { missingLibraries: primaryMissing } : {}),
+      ...(primaryMissing?.length ? { missingLibraries: primaryMissing } : {}),
       issues: envIssues,
     },
     candidates: finalized,

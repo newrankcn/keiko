@@ -5,14 +5,17 @@ import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { BROWSER_VIEWPORT_DEFAULT, type BrowserProduct, type BrowserViewport } from '@keiko/protocol/gateway'
+import { BROWSER_VIEWPORT_DEFAULT, type BrowserProduct, type BrowserRuntimeDiagnostics, type BrowserViewport } from '@keiko/protocol/gateway'
 import type { StoragePaths } from '../storage-path.js'
 import { BrowserAccessError } from './access.js'
 import { BrowserCdpPipe } from './cdp-pipe.js'
-import { detectLinuxSandboxPolicy } from './environment.js'
+import { resolveManagedBrowserCatalogTarget } from './catalog.js'
+import { BWRAP, CHROME_POLICY, checkChromeIsolation, isolatedChromeArgs, verifyChromePolicy } from './chrome-restrictions.js'
+import { readInstalledManagedBrowser } from './installer.js'
+import { browserLanguageLabel, detectLinuxSandboxPolicy } from './environment.js'
 import type { WaylandBrowserDisplay } from './selkies-stream.js'
 
-const SUPPORTED_PRODUCT = /^(?:Chrome|Edg|Chromium)\/(\d+)(?:\.\d+){3}$/
+const SUPPORTED_PRODUCT = /^(?:Chrome|Edg|Chromium)\/((\d{1,6})(?:\.\d{1,6}){3})$/
 const MAX_STDERR_DIAGNOSTIC_CHARS = 4096
 
 /** 面向 Gateway 本地日志的最小诊断写入接口，避免浏览器模块耦合具体日志实现。 */
@@ -26,7 +29,11 @@ export interface OwnedBrowserProcess {
   readonly signal: AbortSignal
   /** 内部通道异常时的可选脱敏诊断详情，仅写服务端日志。 */
   readonly failureDetail?: Readonly<Record<string, unknown>>
-  verify(): Promise<void>
+  /** 复用启动握手，不向外传递完整产品字符串、命令行或原始设备资料。 */
+  verify(): Promise<Pick<BrowserRuntimeDiagnostics, 'version' | 'language' | 'profile' | 'sandbox'>>
+  /** 私有策略与实际页面验证必须属于同一进程，信号随其失效。 */
+  verifyChromePolicy?(): Promise<AbortSignal | undefined>
+  readCompositing?(): Promise<BrowserRuntimeDiagnostics['compositing']>
   close(): Promise<void>
 }
 
@@ -108,12 +115,30 @@ function attachBoundedStderr(stream: Readable | null | undefined): BoundedStderr
   }
 }
 
+/** 无法确认旧实例已释放占用时，交由管理员核实，不能直接移除记录。 */
+export class BrowserProfileBlockedError extends Error {}
+
+/** 只解释 Chrome 的页面合成状态。软件实现也可暴露 GPU 接口，未知设备不推断硬件加速。 */
+export function browserCompositing(gpu?: {
+  readonly featureStatus?: { readonly gpu_compositing?: string }
+  readonly auxAttributes?: { readonly glRenderer?: string }
+}): BrowserRuntimeDiagnostics['compositing'] {
+  const status = gpu?.featureStatus?.gpu_compositing
+  if (status === 'disabled_software' || status === 'unavailable_software') return 'software'
+  const renderer = gpu?.auxAttributes?.glRenderer
+  if (status !== 'enabled' || !renderer) return 'unknown'
+  if (/swiftshader|llvmpipe|softpipe|software|lavapipe/i.test(renderer)) return 'software'
+  return /\b(?:NVIDIA|AMD|Intel|Radeon)\b/i.test(renderer) ? 'hardware' : 'unknown'
+}
+
 /** 构造受管浏览器命令行参数；Linux 使用原生 Wayland 后端以最大化原生界面运行（保留标签栏与地址栏），沙箱受限时按策略回退 `--no-sandbox`。 */
 export function buildManagedBrowserLaunchArgs(options: BuildBrowserLaunchArgsOptions): string[] {
   const viewport = options.viewport ?? BROWSER_VIEWPORT_DEFAULT
   const linuxArgs = options.platform === 'linux'
     ? [
         '--ozone-platform=wayland', '--disable-dev-shm-usage', '--password-store=basic', '--start-maximized',
+        // 在 Profile 初始化前阻止用户扩展运行；安装和管理入口另由强制策略限制。
+        '--disable-extensions',
         ...(options.disableSandbox ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
       ]
     : []
@@ -132,9 +157,13 @@ export function buildManagedBrowserLaunchArgs(options: BuildBrowserLaunchArgsOpt
 }
 
 /** 拒绝非本账号目录和符号链接；路径异常时不修改原有权限，也不接触链接目标。 */
-function requirePrivateDirectory(directory: string, create = false, logger?: BrowserDiagnosticLogger): void {
+function requirePrivateDirectory(directory: string, create = false, logger?: BrowserDiagnosticLogger): boolean {
+  let created = false
   if (create) {
-    try { mkdirSync(directory, { mode: 0o700 }) }
+    try {
+      mkdirSync(directory, { mode: 0o700 })
+      created = true
+    }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
   }
   const status = lstatSync(directory)
@@ -149,6 +178,7 @@ function requirePrivateDirectory(directory: string, create = false, logger?: Bro
     })
     throw processFailed()
   }
+  return created
 }
 
 /** 回收时仍须确认本次启动的整组进程已退出。 */
@@ -158,7 +188,7 @@ export function groupExists(pid: number): boolean {
 }
 
 /** 异常退出后的占用记录只用于复核，不从磁盘恢复进程控制权，不向其中的 PID 发信号。 */
-function claimProfile(marker: string, logger?: BrowserDiagnosticLogger): void {
+function inspectProfileMarker(marker: string, logger?: BrowserDiagnosticLogger): boolean {
   try {
     const status = lstatSync(marker)
     if (!status.isFile() || status.uid !== process.getuid?.() || (status.mode & 0o077) || status.nlink !== 1 || status.size > 256) {
@@ -178,10 +208,26 @@ function claimProfile(marker: string, logger?: BrowserDiagnosticLogger): void {
       logger?.log('error', 'ManagedBrowser', '托管浏览器存在未回收或未完成的占用记录', { marker, groupId: pid })
       throw processFailed()
     }
-    unlinkSync(marker)
+    return true
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw new BrowserProfileBlockedError()
   }
+}
+
+/** 重新检测只复核占用，不创建、删除文件或向记录中的进程发信号。切换产品也须遵守全局单实例。 */
+export function managedProfileBlocked(paths: StoragePaths): boolean {
+  try {
+    for (const directory of [paths.dataRoot, paths.runtimePath, paths.browserRuntimePath]) requirePrivateDirectory(directory)
+    for (const product of ['chrome', 'edge'] as const) inspectProfileMarker(resolveManagedProfileLayout(paths, product).markerPath)
+    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT'
+  }
+}
+
+function claimProfile(marker: string, logger?: BrowserDiagnosticLogger): void {
+  if (inspectProfileMarker(marker, logger)) unlinkSync(marker)
   // 在 spawn 前持久化意图；启动身份未知（包括崩溃留下的未完成记录）时禁止重用 Profile。
   writeFileSync(marker, '{}\n', { flag: 'wx', mode: 0o600, flush: true })
 }
@@ -247,13 +293,21 @@ export async function launchManagedBrowser(
   if (!supported || !process.getuid?.() || !path.isAbsolute(executable)) {
     throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
   }
+  const target = resolveManagedBrowserCatalogTarget()
+  const installed = readInstalledManagedBrowser(paths.browserInstallPath)
+  if (product !== 'chrome' || !target || installed?.executable !== executable
+    || installed.record.platform !== target.platform || installed.record.browserVersion !== target.version
+    || installed.record.sha256 !== target.sha256 || installed.record.relativeExecutable !== target.relativeExecutable
+    || await checkChromeIsolation()) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
   const { profilePath, markerPath } = resolveManagedProfileLayout(paths, product)
   requirePrivateDirectory(paths.dataRoot, false, logger)
   requirePrivateDirectory(paths.runtimePath, false, logger)
   requirePrivateDirectory(paths.browserRuntimePath, true, logger)
   requirePrivateDirectory(path.dirname(profilePath), true, logger)
-  requirePrivateDirectory(profilePath, true, logger)
-  claimProfile(markerPath, logger)
+  if (managedProfileBlocked(paths)) throw new BrowserProfileBlockedError()
+  const created = requirePrivateDirectory(profilePath, true, logger)
+  try { claimProfile(markerPath, logger) }
+  catch { throw new BrowserProfileBlockedError() }
 
   let disableSandbox = false
   try {
@@ -293,8 +347,8 @@ export async function launchManagedBrowser(
 
   let child: ChildProcess
   try {
-    child = spawn(executable, args, {
-      cwd: paths.browserRuntimePath, shell: false, detached: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
+    child = spawn(BWRAP, isolatedChromeArgs(executable, args), {
+      cwd: paths.browserRuntimePath, shell: false, detached: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
       // 不把 Gateway 环境中的 Bearer、密钥、代理和加载器变量交给网页子进程。
       env,
     })
@@ -304,6 +358,10 @@ export async function launchManagedBrowser(
     throw error
   }
 
+  // 隔离工具提前退出时管道可能已关闭，由进程握手统一判定启动失败，禁止回退到裸启动。
+  const policyPipe = child.stdio.at(5) as Writable | undefined
+  policyPipe?.on('error', () => undefined)
+  policyPipe?.end(CHROME_POLICY)
   const stderrCapture = attachBoundedStderr(child.stderr)
   const cdp = new BrowserCdpPipe(child.stdio[3] as Writable, child.stdio[4] as Readable)
   let rootExited = false
@@ -355,10 +413,12 @@ export async function launchManagedBrowser(
         writeFileSync(markerPath, JSON.stringify({ groupId: pid }) + '\n', { flag: 'r+', flush: true })
         const info = await cdp.send<{ product?: string }>('Browser.getVersion')
         const match = info.product ? SUPPORTED_PRODUCT.exec(info.product) : null
-        if (!match || Number(match[1]) < 136) {
-          throw processFailed()
-        }
+        if (!match || Number(match[2]) < 136 || info.product !== 'Chrome/' + target.version) throw processFailed()
         verified = true
+        return {
+          version: match[1]!, language: browserLanguageLabel(env.LANG),
+          profile: created ? 'created' : 'reused', sandbox: disableSandbox ? 'disabled' : 'unconfirmed',
+        }
       } catch (error) {
         if (rootExited) await stderrCapture.waitForEnd(50)
         const stderr = stderrCapture.read()
@@ -373,6 +433,13 @@ export async function launchManagedBrowser(
         })
         throw error
       }
+    },
+    verifyChromePolicy: () => verified && !closing && !cdp.signal.aborted ? verifyChromePolicy(cdp) : Promise.resolve(undefined),
+    async readCompositing() {
+      const info = await cdp.send<{ gpu?: Parameters<typeof browserCompositing>[0] }>(
+        'SystemInfo.getInfo', undefined, undefined, { softTimeout: true, timeoutMs: 1000 },
+      )
+      return browserCompositing(info.gpu)
     },
     async close() {
       if (released) return

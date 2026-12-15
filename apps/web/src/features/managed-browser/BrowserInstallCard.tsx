@@ -71,7 +71,7 @@ export function BrowserInstallCard({
         <div className="flex flex-wrap items-center gap-1.5">
           <p className="text-xs font-semibold text-foreground">Keiko 浏览器</p>
           {managed && !installing && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-            {offerInstall ? '待补齐' : '已安装'}
+            {offerInstall ? '待补齐' : install.installedVersion ? '内置 Chrome 已安装' : '显示组件已安装'}
           </Badge>}
         </div>
         <p className="text-[11px] leading-relaxed text-muted-foreground">

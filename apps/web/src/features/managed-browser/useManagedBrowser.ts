@@ -73,7 +73,7 @@ export function useManagedBrowser(canOperate: boolean) {
       ? 'H.264 采集中断，请停止并重新启动共享浏览器。'
       : '当前 Gateway 无法提供 H.264 画面，请检查托管浏览器环境。'
     : ''
-  const writer = canOperate && running && state.owner.kind === 'user' && state.owner.epoch === lease
+  const writer = canOperate && running && state.restrictions === 'verified' && state.owner.kind === 'user' && state.owner.epoch === lease
   const leaseEpoch = writer ? lease : undefined
   const connected = running && canPlay && connectedStream?.retry === retry && connectedStream.leaseEpoch === leaseEpoch
 
@@ -122,7 +122,8 @@ export function useManagedBrowser(canOperate: boolean) {
         setError('')
       }
       const previousEpoch = latestState.current?.page.epoch
-      if (previousEpoch !== next.page.epoch || next.status !== 'running' || next.owner.kind !== 'user' ||
+      if (previousEpoch !== next.page.epoch || next.status !== 'running' || next.restrictions !== 'verified' ||
+          next.owner.kind !== 'user' ||
           next.owner.epoch !== leaseRef.current) connection.current?.input.cancel()
       latestState.current = next
       setState(next)
@@ -217,6 +218,7 @@ export function useManagedBrowser(canOperate: boolean) {
             const current = latestState.current
             return !controller.signal.aborted && connection.current?.frames === value && operator.current &&
               leaseEpoch !== undefined && leaseRef.current === leaseEpoch && current?.status === 'running' &&
+              current.restrictions === 'verified' &&
               current.owner.kind === 'user' && current.owner.epoch === leaseEpoch && current.page.epoch === pageEpoch
           }, () => {
             videoRef.current.recordInputFailure()

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  evaluateLinuxSandboxPolicy,
+  browserLanguageLabel, evaluateLinuxSandboxPolicy, inspectLddOutput,
   parseLddMissingLibraries,
   parseLinuxBrowserVersion,
   parseLinuxOsRelease,
@@ -12,7 +12,7 @@ import {
   type BrowserDiscovery,
 } from '../src/infrastructure/browser/environment.js'
 import { readBrowserPreferences, resolveBrowserPreferencesFile, writeBrowserPreferences } from '../src/infrastructure/browser/preferences.js'
-import { buildManagedBrowserLaunchArgs } from '../src/infrastructure/browser/process.js'
+import { browserCompositing, buildManagedBrowserLaunchArgs } from '../src/infrastructure/browser/process.js'
 
 const tempDirs: string[] = []
 
@@ -107,6 +107,8 @@ describe('Browser environment discovery & preferences', () => {
     })
     expect(parseLinuxOsRelease('ID="Debian"\n')).toEqual({ id: 'debian', versionId: '' })
     expect(parseLinuxOsRelease('VERSION_ID="24.04"\n')).toBeUndefined()
+    expect(parseLinuxOsRelease('ID=/private/host')).toBeUndefined()
+    expect(parseLinuxOsRelease('ID=ubuntu\nVERSION_ID=https://private.invalid')).toEqual({ id: 'ubuntu', versionId: '' })
 
     expect(parseLinuxBrowserVersion('Google Chrome 136.0.7103.92')).toEqual({ product: 'chrome', version: '136.0.7103.92' })
     expect(parseLinuxBrowserVersion('Google Chrome for Testing 159.0.8154.59')).toEqual({ product: 'chrome', version: '159.0.8154.59' })
@@ -114,6 +116,25 @@ describe('Browser environment discovery & preferences', () => {
     expect(parseLinuxBrowserVersion('Chromium 137.0.7151.68 built on Ubuntu 24.04')).toEqual({ product: 'chromium', version: '137.0.7151.68' })
     expect(parseLinuxBrowserVersion('Google Chrome 135.0.7049.95')).toBeNull()
     expect(parseLinuxBrowserVersion('Mozilla Firefox 138.0.1')).toBeNull()
+  })
+
+  it('失败、非动态程序及无法脱敏的缺失项均不能判为依赖完整', () => {
+    for (const output of [undefined, '', 'not a dynamic executable', '/private/lib.so => not found']) {
+      expect(inspectLddOutput(output)).toBeUndefined()
+    }
+    expect(inspectLddOutput('libc.so.6 => /lib/libc.so.6 (0x002323)')).toEqual([])
+    expect(inspectLddOutput('libc.so.6 => not found')).toEqual(['libc.so.6'])
+    expect(browserLanguageLabel('zh_CN.UTF-8')).toBe('zh_CN.UTF-8')
+    expect(browserLanguageLabel('en_US.UTF-8 /secret')).toBeNull()
+    expect(browserLanguageLabel('https://invalid.example/')).toBeNull()
+  })
+
+  it('仅从可信的合成特性与渲染器判断软硬件，未知特性不做推断', () => {
+    const featureStatus = { gpu_compositing: 'enabled' }
+    expect(browserCompositing({ featureStatus })).toBe('unknown')
+    expect(browserCompositing({ featureStatus, auxAttributes: { glRenderer: 'Mesa llvmpipe' } })).toBe('software')
+    expect(browserCompositing({ featureStatus, auxAttributes: { glRenderer: 'Intel Graphics' } })).toBe('hardware')
+    expect(browserCompositing({ auxAttributes: { glRenderer: 'Intel Graphics' } })).toBe('unknown')
   })
 
   it('parses Linux ldd missing shared libraries and blocks startup per selected candidate', () => {

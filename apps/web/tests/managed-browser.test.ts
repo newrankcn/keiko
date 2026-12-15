@@ -15,7 +15,7 @@ import { createBrowserPointerInput } from '../src/features/managed-browser/brows
 import {
   browserPagePoint, formatBrowserCursorCss, measureInitialBrowserViewport, resolveAdaptiveBrowserViewport,
 } from '../src/features/managed-browser/useBrowserCanvas.js'
-import { buildLinuxDependencyCommand } from '../src/features/managed-browser/BrowserDiagnostics.js'
+import { BrowserEnvironmentDetails, BrowserNotices, buildLinuxDependencyCommand } from '../src/features/managed-browser/BrowserDiagnostics.js'
 import { BrowserInstallCard } from '../src/features/managed-browser/BrowserInstallCard.js'
 import {
   closeRightSidebarTab,
@@ -30,6 +30,7 @@ import {
 function runningBrowser(owner: BrowserStateView['owner'] = { kind: 'idle', epoch: 1 }): BrowserStateView {
   return {
     status: 'running',
+    restrictions: 'verified',
     videoBackend: 'selkies',
     environment: {
       platform: 'linux', arch: 'x64', osVersion: null, browser: null, browsers: [],
@@ -113,6 +114,76 @@ describe('前端画布缩放、视图快捷键与原生光标', () => {
   })
 })
 
+describe('共享浏览器诊断', () => {
+  it('分开呈现安装、候选与实测，不将服务器出帧与页面合成混为一谈', () => {
+    const current = runningBrowser()
+    const state: BrowserStateView = {
+      ...current, install: { ...current.install, installedVersion: '159.0.8154.58' },
+      environment: {
+        ...current.environment!, browser: { product: 'chrome', version: '156.0.0.1' },
+        browsers: [{ id: 'chrome', product: 'chrome', name: 'Chrome', isSystemDefault: true, version: '156.0.0.1', libraries: 'unknown' }],
+        host: { sampledAt: '2026-01-01T00:00:00Z', language: 'zh-CN', timeZone: 'Asia/Shanghai', trustStore: 'readable', chineseFonts: 'unknown', rejected: [] },
+      },
+      runtime: {
+        source: 'system', product: 'chrome', version: '157.0.1.2', language: 'C.UTF-8', profile: 'reused',
+        sandbox: 'disabled', compositing: 'software', wayland: 'ready', video: 'first-frame',
+      },
+    }
+    const html = renderToStaticMarkup(createElement(BrowserEnvironmentDetails, { state }))
+    for (const label of ['159.0.8154.58', '156.0.0.1', '157.0.1.2', '与检测版本不同', '共享库检查：未知', '页面合成：软件', '已收到首帧', 'Asia/Shanghai']) {
+      expect(html).toContain(label)
+    }
+    const notice = renderToStaticMarkup(createElement(BrowserNotices, { state }))
+    expect(notice).toContain('已禁用浏览器沙箱')
+    expect(notice).not.toContain('157.0.1.2')
+  })
+
+  it('在安装前和补齐显示组件后都说明 Gateway 的启动限制，避免误报已装内置 Chrome', () => {
+    const initial = runningBrowser()
+    for (const installed of [false, true]) {
+      const state: BrowserStateView = {
+        ...initial, status: 'unavailable', restrictions: 'unconfirmed',
+        environment: { ...initial.environment!, issues: ['browser-restriction-verifier-unavailable'] },
+        install: { ...initial.install, supported: true, managed: installed, pending: installed ? [] : ['selkies'] },
+      }
+      const notices = renderToStaticMarkup(createElement(BrowserNotices, { state }))
+      expect(notices).toContain('无法验证扩展和管理页限制')
+      const card = renderToStaticMarkup(createElement(BrowserInstallCard, {
+        state, canOperate: true, busy: false, onInstall: vi.fn(), onCancelInstall: vi.fn(), onUninstall: vi.fn(),
+      }))
+      expect(card).toContain(installed ? '显示组件已安装' : '将复用已有浏览器')
+      expect(card).not.toContain('内置 Chrome 已安装')
+    }
+  })
+
+  it.each([
+    ['browser-policy-isolation-unavailable', '非特权 bubblewrap'],
+    ['browser-policy-conflict', '现有 Chrome 管理配置'],
+    ['browser-policy-verification-failed', '未通过扩展或管理页限制检查'],
+  ] as const)('显示 %s 的具体原因，不建议反复安装', (issue, message) => {
+    const initial = runningBrowser()
+    const state: BrowserStateView = {
+      ...initial, status: 'unavailable', restrictions: 'unconfirmed',
+      environment: { ...initial.environment!, browser: { product: 'chrome', version: '159.0.8154.58' }, issues: [issue] },
+    }
+    const html = renderToStaticMarkup(createElement(BrowserNotices, { state }))
+    expect(html).toContain(message)
+    expect(html).not.toContain('未确认扩展与管理页限制')
+    expect(html).not.toContain('请在设置中安装')
+  })
+
+  it('回收失败和策略缺失分别给出操作建议，停止后不展示实际版本', () => {
+    const state: BrowserStateView = {
+      ...runningBrowser(), status: 'error', restrictions: 'unconfirmed',
+      lifecycle: { reason: 'policy-lost', cleanup: 'failed', profile: 'retained', canRestart: false },
+    }
+    const html = renderToStaticMarkup(createElement(BrowserEnvironmentDetails, { state }))
+    expect(html).toContain('重试回收')
+    expect(html).toContain('生效证明已失效')
+    expect(html).not.toContain('当前运行')
+  })
+})
+
 describe('启动并接管', () => {
   it('先启动，再申请普通租约', async () => {
     const open = vi.fn(async () => runningBrowser())
@@ -121,6 +192,14 @@ describe('启动并接管', () => {
     })
     await startAndTakeOverBrowser(open, () => true, takeOver)
     expect(takeOver).toHaveBeenCalledExactlyOnceWith(false)
+  })
+
+  it('旧快照可查看，缺少本次限制证明不请求租约', async () => {
+    const takeOver = vi.fn(async () => undefined)
+    for (const restrictions of [undefined, 'unconfirmed', 'unsupported'] as const) {
+      await startAndTakeOverBrowser(async () => ({ ...runningBrowser(), restrictions }), () => true, takeOver)
+    }
+    expect(takeOver).not.toHaveBeenCalled()
   })
 
   it('收到已被其他用户接管的状态时继续观看', async () => {

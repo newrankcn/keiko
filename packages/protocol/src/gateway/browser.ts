@@ -47,6 +47,14 @@ export type BrowserEnvironmentIssue =
   | 'browser-not-found'
   | 'executable-invalid'
   | 'browser-incompatible'
+  | 'browser-selection-unavailable'
+  /** 当前 Gateway 没有实例级原生策略验证能力；安装和重新检测不能代替验证。 */
+  | 'browser-restriction-verifier-unavailable'
+  | 'browser-policy-isolation-unavailable'
+  | 'browser-policy-conflict'
+  | 'browser-policy-verification-failed'
+  | 'browser-probe-failed'
+  | 'selkies-probe-failed'
   | 'interactive-session-required'
   | 'selkies-not-found'
   | 'selkies-version-unsupported'
@@ -55,6 +63,53 @@ export type BrowserEnvironmentIssue =
   | 'video-capture-failed'
   | 'sandbox-unavailable'
   | 'missing-shared-libraries'
+
+/** checked 只表示本次 ldd 未见缺失，不保证全部运行依赖可用。 */
+export type BrowserLibraryCheck = 'checked' | 'missing' | 'unknown'
+
+/** 版本探测的有限失败原因；原始输出、进程参数和错误只在宿主处理。 */
+export type BrowserVersionProbeFailure = 'timeout' | 'empty' | 'failed'
+
+/** 离线宿主快照；时间是主机读数，不代表已与可信时间源同步。 */
+export interface BrowserHostDiagnostics {
+  readonly sampledAt: string
+  readonly language: string | null
+  readonly timeZone: string | null
+  readonly chineseFonts: 'found' | 'missing' | 'unknown'
+  readonly trustStore: 'readable' | 'missing' | 'unknown'
+  /** 只投影固定来源及失败原因，不返回命令输出。 */
+  readonly rejected: readonly {
+    readonly id: string
+    readonly reason: 'version-unknown' | 'incompatible' | 'missing-libraries'
+    readonly versionFailure?: BrowserVersionProbeFailure
+    readonly missingLibraries?: readonly string[]
+  }[]
+}
+
+/** 本次已通过校验的实例。合成状态来自浏览器，首帧来自服务端，均不能证明客户端已解码。 */
+export interface BrowserRuntimeDiagnostics {
+  readonly source: 'system' | 'managed' | 'custom'
+  readonly product: BrowserProduct
+  readonly version: string
+  readonly language: string | null
+  readonly profile: 'created' | 'reused'
+  readonly sandbox: 'disabled' | 'unconfirmed'
+  readonly compositing: 'hardware' | 'software' | 'unknown'
+  readonly wayland: 'ready'
+  readonly video: 'waiting' | 'first-frame' | 'failed'
+}
+
+/** 只有当前代际验证隔离和全部限制后才能返回 verified，不能从安装记录推断。 */
+export type BrowserRestrictionStatus = 'unconfirmed' | 'unsupported' | 'verified'
+
+/** 当前 Gateway 内的停止原因及回收结果。保留目录不保证网站继续登录。 */
+export interface BrowserLifecycleView {
+  readonly reason: 'manual' | 'idle' | 'gateway' | 'browser-interrupted' | 'selkies-interrupted' | 'startup-failed' | 'profile-blocked' | 'policy-lost'
+  readonly cleanup: 'pending' | 'complete' | 'failed' | 'unconfirmed'
+  readonly profile: 'retained' | 'unknown'
+  /** 只说明旧实例是否已释放；启动仍须检查环境和策略。 */
+  readonly canRestart: boolean
+}
 
 /** 宿主机已发现的兼容浏览器候选；不暴露可执行文件路径或用户目录。 */
 export interface BrowserCandidateView {
@@ -68,6 +123,7 @@ export interface BrowserCandidateView {
   readonly isSystemDefault: boolean
   /** 是否为 Keiko 内置在线安装托管的独立浏览器。 */
   readonly managed?: boolean
+  readonly libraries?: BrowserLibraryCheck
 }
 
 /** 当前持久化并生效的默认浏览器选择。 */
@@ -83,6 +139,7 @@ export interface UpdateBrowserSelectionInput {
 
 /** Gateway 主机的探测快照；Linux 安装文案须同时匹配发行版、版本和架构。 */
 export interface BrowserEnvironmentDiagnostics {
+  readonly host?: BrowserHostDiagnostics
   readonly platform: 'win32' | 'darwin' | 'linux' | 'other'
   readonly arch: string
   readonly osVersion: string | null
@@ -93,7 +150,11 @@ export interface BrowserEnvironmentDiagnostics {
   /** 宿主支持的画面编码。空数组表示当前无法确认 H.264 采集能力。 */
   readonly videoCodecs: readonly BrowserStreamCodec[]
   /** 仅暴露部署诊断所需的版本与应用总出口预算。 */
-  readonly selkies?: { readonly version: string | null; readonly maxBitrateKbps: number }
+  readonly selkies?: {
+    readonly version: string | null
+    readonly versionFailure?: BrowserVersionProbeFailure
+    readonly maxBitrateKbps: number
+  }
   /** Linux 探测到缺失的系统共享库名称列表（脱敏，不含宿主路径）。 */
   readonly missingLibraries?: readonly string[]
   readonly issues: readonly BrowserEnvironmentIssue[]
@@ -191,6 +252,10 @@ export interface BrowserStateView {
   /** Gateway 解析后的实际后端，客户端不得根据编码推断传输方式。 */
   readonly videoBackend: BrowserVideoBackend
   readonly environment: BrowserEnvironmentDiagnostics | null
+  /** 只有当前运行中的实例可以携带该摘要。旧 Gateway 可省略全部附加诊断字段。 */
+  readonly runtime?: BrowserRuntimeDiagnostics
+  readonly restrictions?: BrowserRestrictionStatus
+  readonly lifecycle?: BrowserLifecycleView
   /** 当前持久化并生效的默认浏览器选择。 */
   readonly selection: BrowserSelectionView
   readonly owner: BrowserControlOwner

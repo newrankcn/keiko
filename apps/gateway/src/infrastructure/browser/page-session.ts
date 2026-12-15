@@ -1,7 +1,7 @@
 import {
   normalizeBrowserViewport,
   type BrowserControlAction, type BrowserControlInput, type BrowserCursorImage,
-  type BrowserPageView, type BrowserStreamServerMessage, type BrowserStreamStats, type BrowserViewport,
+  type BrowserPageView, type BrowserRuntimeDiagnostics, type BrowserStreamServerMessage, type BrowserStreamStats, type BrowserViewport,
 } from '@keiko/protocol/gateway'
 import { BrowserAccess, BrowserAccessError } from './access.js'
 import { assertBrowserControlPage } from './control-input.js'
@@ -71,6 +71,8 @@ export class BrowserPageSession {
   private mediaService?: BrowserMedia
   private readonly controlEventSinks = new Map<string, (message: BrowserStreamServerMessage) => void>()
   private readonly videoViewers = new Set<MediaViewer>()
+  private firstFrameTimer?: ReturnType<typeof setTimeout>
+  private videoState: BrowserRuntimeDiagnostics['video'] = 'waiting'
   private viewport: BrowserViewport
   private epoch: number
   private started = false
@@ -112,6 +114,21 @@ export class BrowserPageSession {
     return !this.closed && this.mediaService !== undefined
   }
 
+  /** 只跟踪本代首个有效视频包；没有订阅者时不启动计时或主动拉流。 */
+  get video(): BrowserRuntimeDiagnostics['video'] { return this.videoState }
+
+  private stopWaitingForVideo(): void {
+    clearTimeout(this.firstFrameTimer)
+    this.firstFrameTimer = undefined
+  }
+
+  private reportVideo(state: 'first-frame' | 'failed'): void {
+    this.stopWaitingForVideo()
+    if (this.closed || this.videoState === state) return
+    this.videoState = state
+    this.onChange()
+  }
+
   /** 为已认证的画面 WebSocket 挂载视频订阅，自动附带当前权威视口代际。 */
   attachVideoStream(callbacks: {
     readonly onVideoFrame: (packet: Buffer, keyFrame: boolean, frameId: number, stripeY: number) => void
@@ -124,6 +141,7 @@ export class BrowserPageSession {
     const viewer = media.attachViewer({
       onFrame: frame => {
         if (this.closed) return
+        if (this.videoState !== 'first-frame') this.reportVideo('first-frame')
         callbacks.onVideoFrame(encodeKeikoVideoFrame(frame, this.epoch), frame.keyFrame, frame.frameId, frame.stripeY)
       },
       onPadding: packet => {
@@ -135,15 +153,20 @@ export class BrowserPageSession {
         callbacks.onStats?.(stats)
       },
       onClose: () => {
-        this.videoViewers.delete(viewer)
+        if (this.videoViewers.delete(viewer) && !this.videoViewers.size && this.videoState === 'waiting') this.reportVideo('failed')
         callbacks.onClose()
       },
     })
     this.videoViewers.add(viewer)
+    if (this.videoState === 'waiting' && !this.firstFrameTimer) {
+      this.firstFrameTimer = setTimeout(() => this.reportVideo('failed'), 10_000)
+      this.firstFrameTimer.unref()
+    }
     return {
       ackFrame: (frameId, heldMs) => viewer.ackFrame(frameId, heldMs),
       close: () => {
         this.videoViewers.delete(viewer)
+        if (!this.videoViewers.size) this.stopWaitingForVideo()
         viewer.close()
       },
     }
@@ -315,6 +338,7 @@ export class BrowserPageSession {
   /** 撤销授权、复位远端按键状态并结算已有输入。 */
   close(): Promise<void> {
     this.closed = true
+    this.stopWaitingForVideo()
     this.clearTimers()
     this.resetRemoteInput()
     this.mediaService?.setControlEventCallbacks(undefined)

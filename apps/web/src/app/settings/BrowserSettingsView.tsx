@@ -102,13 +102,15 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
             <Globe className="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
             <div className="min-w-0 space-y-1.5">
               <h2 className="text-sm font-semibold">状态与诊断</h2>
-              <p className="text-xs text-muted-foreground">结果来自运行 Keiko Gateway 的主机。</p>
+              <p className="text-xs text-muted-foreground">主机探测与实际运行结果分开显示。所有观看者都能看到当前网页、登录状态和二维码。</p>
               <div role="status" className="space-y-2 text-xs text-muted-foreground">
                 <Badge className="w-fit" variant={state?.status === 'running' ? 'success' : 'secondary'}>{statusLabel}</Badge>
                 {state && <BrowserEnvironmentDetails state={state} />}
               </div>
             </div>
           </div>
+          {canOperate && state?.lifecycle?.cleanup === 'failed' && <Button type="button" variant="outline" size="sm" disabled={busy}
+            onClick={() => void runMutation(() => gatewayClient.stopManagedBrowser(), '无法回收浏览器，请检查进程状态。')}>重试回收</Button>}
           <Button type="button" variant="outline" size="sm" disabled={busy || installing} onClick={() => refresh(canDetect)}>
             {busy ? (query.detect ? '正在检测…' : '正在读取…') : canDetect ? '重新检测' : '刷新状态'}
           </Button>
@@ -141,7 +143,7 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
           <div className="border-b border-border pb-3">
             <h2 className="text-sm font-semibold">默认浏览器</h2>
             <p className="mt-1 text-xs text-muted-foreground">
-              选择 Gateway 宿主机已安装或内置托管的默认浏览器，启动时使用独立持久 Profile，修改后即时生效。
+              所有用户共享同一份浏览器数据。当前仅支持启动指定版本的内置 Chrome，启动时会检查扩展和管理页限制。
             </p>
           </div>
           <div className="rounded-xl border border-border bg-card p-4">

@@ -2,9 +2,11 @@
 
 托管浏览器在 **Linux x64** 上使用 **Selkies 2.3.0 原生 Wayland 合成器 + WebSocket（H.264 / WebCodecs）**，无需 `Xvfb`、`FFmpeg` 或公网 UDP 转发。请通过 HTTPS 或 localhost 打开工作台。
 
+**当前可用性**：安装、检测和选择浏览器仍可用。默认 Gateway 仅为内置 Chrome `159.0.8154.58` 提供启动核验。需要 Linux x64、非 root 运行账号、宿主已有的非特权 bubblewrap 和可用的用户及挂载命名空间。启动时先检查隔离条件，再核对 Chrome 中实际生效的限制。缺少隔离能力、已有 Chrome 管理配置冲突或核验失败时无法接管，重装浏览器不能修复宿主条件。原生菜单入口可能仍然可见，实际行为待 Linux 实测。下列浏览操作仅适用于通过验证的受管环境。详见[验证表](specs/managed-browser-platform-validation.md)。
+
 从工作台顶栏点击「浏览器」，或在右侧栏的新建标签页中选择「浏览器」。两处入口打开同一个右栏标签，窄屏时通过右侧抽屉显示。
 
-- `browser:view` 可读取状态并观看共享网页，包括已经登录的网站。浏览器已运行时，进入标签就会连接已有画面。
+- `browser:view` 可读取状态并观看共享网页，包括已经登录的网站、二维码和人工验证页面。控制权只决定谁能输入，不划分个人浏览空间。浏览器已运行时，进入标签就会连接已有画面。
 - 同时持有 `browser:view` 与 `browser:operate` 可启停浏览器并申请接管。浏览器尚未运行时可选「启动并接管」，会按发起者当前面板尺寸初始化远端视口。已有用户在操作时，交接须确认。接管后直接操作远端原生 Chrome 界面（包含原生标签栏、地址栏、后退/前进/刷新、右键菜单、翻译气泡与网页对话框），所有键鼠、触控板平滑滚动、中文输入法（IME）、原生光标位图与纯文本剪贴板均经 Gateway 租约校验后通过 Selkies 原生 Wayland 注入；Mac 访问 Linux 容器时自动将 `Cmd+A/X/Z/Y/F/L/R` 映射为 `Ctrl`，并支持 `Cmd+C` / `Ctrl+C` 复制纯文本回本地、`Cmd+V` / `Ctrl+V` 纯文本粘贴。剪贴板内容仅同步给当前活跃控制者，绝不下发给只读观众，且禁用图片/二进制剪贴板。
 - **连续拖绘**：在画面内按住鼠标左键移动，松开时结束。工作台优先采集原始移动点，浏览器不支持时使用普通移动事件。捕获失败或中途丢失时，仍在当前窗口跟踪同一指针。按住时首个移动点立即发送，随后约每 4 ms 刷出一批，松开时立即刷出末点再松键。同批内的短直线可省略中间点。短时拥塞时重试未发送的移动和松键。失焦、指针取消或在未捕获时离开窗口，会尝试在最后一个有效位置松键。失去接管、断线或视口变化后，Gateway 会自动复位远端残留按键与鼠标状态，旧轨迹不会在新视口续画。
 - **浏览器大小自适应**适用于已接管且处于「适应」缩放模式的操作者。按住鼠标期间暂停发起新的远端尺寸同步，避免中途改变坐标系。调整侧栏宽度或切换「展开大视图」时，Web 会防抖将舞台尺寸同步至 Selkies 原生 Wayland 合成器，范围为 `320×240`～`1920×1200`，超上限时等比缩小并对齐偶数像素。正常调整时画面流和控制状态保持连接，只读观看者或使用固定倍率（如 `100%`、`125%`）时仅调整本地显示。启动和调整视口均等待合成器回报目标尺寸，确认失败时启动会失败，或在调整过程中显示错误并保留页面状态中上次确认的尺寸。
@@ -18,18 +20,24 @@
 Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chrome**、**Microsoft Edge** 与 **Chromium**（136 及以上版本），并同时支持在工作台或「设置 → 连接与扩展 → 浏览器」中**一键在线安装内置 Chrome（Linux x64 为 Google Chrome 正式版）**到 `<dataRoot>/browser/installed/`，无需用户先登录服务器手动下载安装浏览器。
 
 - **下载源**：Linux x64 默认从 [Keiko 国内镜像](https://niop-github-obj.newrank.cn/keiko/mirror/chrome/google-chrome-stable_159.0.8154.58-1_amd64.deb) 下载固定版本；开关同时控制 Chrome 与 Selkies，单独补齐显示组件时也可切换。关闭后分别从 Google 软件仓库和 GitHub 官方发布页下载。自定义 `browser.downloadBaseUrl` 优先，Linux 镜像根下直接存放 `google-chrome-stable_159.0.8154.58-1_amd64.deb` 和 `selkies-2.3.0-x86_64`。仅 Linux x64 Gateway 支持在线安装。
-- **安装与切换**：Gateway 校验大小和 SHA-256 后，用支持 xz 的 `/usr/bin/tar`（GNU tar 需要 `xz`）只提取 DEB 的 `opt/google/chrome`，不执行系统安装脚本。旧版仍可使用；停止共享浏览器后点击「切换至 159.0.8154.58」才会替换已安装版本。系统已有兼容浏览器时优先复用。安装成功后自动选中内置 Chrome，沿用原 Profile。
-- Gateway 先拉起 Selkies 原生 Wayland 合成器及内置单应用锁定窗口管理器（`--wm=true --desktop=false|locked --wm-maximize=true|locked --wm-decorations=false --wm-menus=false --wm-keybinds=false`，独占私有 `0700` 目录下的 `wayland-0`），再以 `--ozone-platform=wayland --start-maximized` 启动原生有界面浏览器；停止时先关闭浏览器落盘 Profile，再停止合成器。即使宿主已有桌面，也不会复用现有的 `DISPLAY` 或 `WAYLAND_DISPLAY`。默认 Profile 位于 `<dataRoot>/browser/profile`，Edge 使用 `<dataRoot>/browser/profile-edge`。重启或卸载内置浏览器后仍会保留登录态和 Cookie。选择与下载源偏好保存在 `<dataRoot>/config/browser.json`。
+- **安装与切换**：Gateway 校验大小和 SHA-256 后，用支持 xz 的 `/usr/bin/tar`（GNU tar 需要 `xz`）只提取 DEB 的 `opt/google/chrome`，不执行系统安装脚本。已有安装不会自动替换；停止共享浏览器后点击「切换至 159.0.8154.58」才会替换已安装版本。系统浏览器可检测，但无法通过当前共享限制核验。未指定自定义路径时，安装器会为不受支持的系统候选提供内置 Chrome。只有本次安装了 Chrome 且重新探测到内置候选时，才会自动选择它。仅补装显示组件时不会切换浏览器。可在「状态与诊断」对照内置安装记录、下次启动目标和共享限制。
+- Gateway 先拉起 Selkies 原生 Wayland 合成器及内置单应用锁定窗口管理器（`--wm=true --desktop=false|locked --wm-maximize=true|locked --wm-decorations=false --wm-menus=false --wm-keybinds=false`，独占私有 `0700` 目录下的 `wayland-0`），再以 `--ozone-platform=wayland --start-maximized` 启动原生有界面浏览器；停止时先关闭浏览器落盘 Profile，再停止合成器。即使宿主已有桌面，也不会复用现有的 `DISPLAY` 或 `WAYLAND_DISPLAY`。默认 Profile 位于 `<dataRoot>/browser/profile`，Edge 使用 `<dataRoot>/browser/profile-edge`。正常重启或卸载内置浏览器不会主动删除 Profile。重建容器须复用原数据卷、运行身份和浏览器候选；站点仍可能要求重新登录。选择与下载源偏好保存在 `<dataRoot>/config/browser.json`。
 
 ## 设置
 
 在「设置 → 连接与扩展 → 浏览器」可查看运行状态、宿主诊断（含 Linux 缺失共享库及 Selkies 2.3.0 诊断）、管理内置托管浏览器（安装、取消、卸载及国内镜像开关）、切换默认浏览器，以及查看当前账号权限。安装浏览器或补齐系统依赖后可在此重新检测。
 
+- 先看「内置 Chrome 安装记录」和「下次启动目标」。运行后比较「启动候选」与「当前运行」；实际版本来自启动握手。原先指定的浏览器不可用时，请修复它或明确选择另一个候选。
+- 「未知」不代表正常。版本命令失败、ldd 无法检查包装脚本、没有字体工具都会限制判断。主机采样时间需与可信时钟比对；系统 CA 包可读不保证具体站点证书有效。启动语言环境不等同网页语言。沙箱未确认时不能推断已启用。
+- 浏览器页面合成、Wayland 初始化、Selkies 首帧和本机解码分别诊断。没有观看者时等待首帧是正常的；持续无画面先重新连接，再检查「视频流」与显示组件。
+- 若浏览器或显示服务意外中断，先确认回收完成，再重新检测并手动重启。浏览器若提供原生恢复提示，由当前控制者决定是否恢复标签。不会自动重放输入、表单或任务。回收失败可点「重试回收」；占用不明须请管理员核实旧进程和目录权限，不要强删占用记录。
+- 扩展和管理页限制适用于每一位控制者。原生菜单可能仍显示「扩展程序」「设置」；验收依据是操作被浏览器阻止。未验证的实例不能用于普通浏览或恢复。
+
 ## 宿主与安装
 
 | Gateway 平台 | 当前支持情况 |
 | --- | --- |
-| Linux x64（如 Ubuntu 24.04 LTS amd64） | 使用普通非 root 账号。可在线安装内置 Chrome，也可安装受支持的系统浏览器。点击「安装浏览器」可一并补齐 Selkies 2.3.0。仍需补齐浏览器共享库，建议安装中文字体 `fonts-noto-cjk`。目标 LXC 环境下的原生 Wayland 与动态 resize 仍待实机验收。 |
+| Linux x64（如 Ubuntu 24.04 LTS amd64） | 使用普通非 root 账号。请在线安装并选择锁定版内置 Chrome；主机需有非特权 `/usr/bin/bwrap`、可信 `/etc/opt` 和可用的用户及挂载命名空间。点击「安装浏览器」可一并补齐 Selkies 2.3.0。仍需补齐浏览器共享库，建议安装中文字体 `fonts-noto-cjk`。目标 LXC 环境下的原生 Wayland 与动态 resize 仍待实机验收。 |
 | macOS、Windows、Linux 非 x64 | Gateway 不支持安装或启动托管浏览器，设置页仍可卸载旧版内置浏览器。可作为客户端连接 Linux x64 Gateway。 |
 
 安装后可用「重新检测」刷新宿主状态。升级时请同步更新 Gateway 和工作台。显式设置 `browser.executablePath` 后只检查该路径，修改设置须重启 Gateway。详见[配置参考](./configuration.md#托管浏览器)。

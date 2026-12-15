@@ -31,7 +31,14 @@ const issueLabels: Record<BrowserEnvironmentIssue, string> = {
   'platform-unverified': '当前宿主组合待实机验证。',
   'browser-not-found': 'Gateway 主机上未找到兼容的 Chrome、Microsoft Edge 或 Chromium。',
   'executable-invalid': '请检查 Gateway 的 browser.executablePath。',
-  'browser-incompatible': '浏览器版本、签名或安装布局未通过校验（须 136 及以上官方版本）。',
+  'browser-selection-unavailable': '原先选择的浏览器不可用。请检查安装或手动重新选择，未自动切换。',
+  'browser-policy-isolation-unavailable': '无法隔离 Chrome 策略。请检查 Gateway 主机上的非特权 bubblewrap 和用户命名空间支持。',
+  'browser-policy-conflict': '检测到现有 Chrome 管理配置。为避免覆盖，请使用独立的受管环境。',
+  'browser-policy-verification-failed': '本次 Chrome 未通过扩展或管理页限制检查，已停止开放接管。请检查内置版本和宿主环境后重新检测。',
+  'browser-restriction-verifier-unavailable': '当前 Gateway 无法验证扩展和管理页限制。即使组件已装齐，也无法启动共享浏览器。',
+  'browser-probe-failed': '未能取得浏览器版本，请检查程序能否正常输出版本及系统依赖。',
+  'selkies-probe-failed': '已找到 Selkies，但未能确认版本。请检查运行权限及版本输出。',
+  'browser-incompatible': '浏览器产品或版本不兼容。请安装并选择当前版本的内置 Chrome。',
   'interactive-session-required': '请从 Gateway 主机上当前登录用户的图形会话启动 Keiko。',
   'selkies-not-found': '未找到可用的 Selkies 2.3.0，请预装或检查 browser.selkies.executablePath。',
   'selkies-version-unsupported': '当前仅支持 Selkies 2.3.0，请检查已安装版本。',
@@ -76,6 +83,73 @@ export function buildLinuxDependencyCommand(environment: BrowserEnvironmentDiagn
   return `sudo apt-get update && sudo apt-get install -y ${packages.join(' ')}`
 }
 
+const versionFailures = { timeout: '版本探测超时', empty: '版本命令无输出', failed: '版本探测失败' } as const
+
+const stopReasons = {
+  manual: '主动停止', idle: '空闲回收', gateway: 'Gateway 退出', 'startup-failed': '启动失败',
+  'browser-interrupted': '浏览器进程或控制管道中断', 'selkies-interrupted': 'Selkies 显示中断',
+  'profile-blocked': '无法确认共享 Profile 的占用状态', 'policy-lost': '共享限制的生效证明已失效',
+} as const
+
+/** 工作台只提示影响使用的事项；不根据安装记录、候选版本或旧快照开放接管。 */
+export function BrowserNotices({ state, detailed = false }: { state: BrowserStateView; detailed?: boolean }) {
+  const { environment, restrictions, lifecycle, runtime } = state
+  if (!environment || isBrowserHostUnsupported(environment)) return null
+  const interrupted = lifecycle?.reason === 'browser-interrupted' || lifecycle?.reason === 'selkies-interrupted'
+  const blocked = state.status === 'unavailable' || state.status === 'running' || lifecycle?.reason === 'policy-lost'
+  return <>
+    {environment.issues.map(issue => <p key={issue}>{state.install.pending?.includes('selkies') && (issue === 'selkies-not-found' || issue === 'selkies-version-unsupported')
+      ? '缺少显示组件，可通过浏览器安装入口自动补齐。'
+      : issueLabels[issue]}</p>)}
+    {environment.browser && !environment.issues.some(issue => issue.startsWith('browser-policy-') || issue === 'browser-restriction-verifier-unavailable') && (restrictions === 'unsupported'
+      ? <p>{state.selection.browserId === 'custom'
+        ? '自定义路径不支持共享限制。请联系管理员移除 browser.executablePath 配置并重启 Gateway，再选择内置 Chrome。'
+        : '此浏览器暂不支持共享限制。请在设置中安装并选择当前版本的内置 Chrome。'}</p>
+      : restrictions !== 'verified' && (blocked || !restrictions)
+        ? <p>未确认扩展与管理页限制，无法接管。请联系管理员核实隔离环境和策略验证支持，再重新检测。</p>
+        : null)}
+    {runtime?.sandbox === 'disabled' && <p>本次启动已禁用浏览器沙箱，请联系管理员检查宿主隔离条件。</p>}
+    {runtime?.video === 'failed' && <p>Selkies 未能提供首帧。请重新连接，仍无画面时检查显示组件。</p>}
+    {lifecycle && (detailed || interrupted || lifecycle.cleanup !== 'complete' || lifecycle.reason === 'policy-lost') && <p>
+      {stopReasons[lifecycle.reason]}。{lifecycle.cleanup === 'failed' ? '回收失败，请重试回收，确认退出前不能重启。'
+        : lifecycle.cleanup === 'unconfirmed' ? '请管理员检查旧进程和目录权限，再重新检测。'
+          : lifecycle.cleanup === 'pending' ? '正在等待进程退出。' : '回收已完成。'}
+      {lifecycle.profile === 'retained' && '共享 Profile 已保留，登录是否有效由网站决定。'}
+      {interrupted && lifecycle.canRestart && '重新检测后可手动重启。若浏览器提示恢复标签页，请确认后再恢复。'}
+    </p>}
+  </>
+}
+
+/** 将离线快照、进程握手和媒体证据分开显示。不会向网站发送探测请求。 */
+function BrowserDiagnosticSummary({ state }: { state: BrowserStateView }) {
+  const { environment, runtime, install, selection, restrictions } = state
+  const host = environment?.host
+  const target = environment?.browsers.find(item => item.id === selection.browserId)
+  return <>
+    <p>内置 Chrome 安装记录：{install.installedVersion ?? '无'}</p>
+    <p>{state.status === 'running' ? '启动候选' : '下次启动目标'}：{target ? target.name + ' ' + target.version : '未选定'}</p>
+    {target && <p>共享库检查：{target.libraries === 'checked' ? 'ldd 本次未发现缺失' : target.libraries === 'missing' ? '发现缺失' : '未知'}</p>}
+    {host && <>
+      {host.rejected.map(item => <p key={item.id}>{item.id} 未入选：{item.reason === 'missing-libraries'
+        ? '缺少共享库 ' + (item.missingLibraries ?? []).join(', ') : item.reason === 'version-unknown' ? '版本未知' : '产品或版本不兼容'}
+        {item.versionFailure && ' · ' + versionFailures[item.versionFailure]}</p>)}
+      <p>Gateway 语言：{host.language ?? '未知'} · 时区：{host.timeZone ?? '未知'}</p>
+      <p>主机采样时间：{host.sampledAt}（未校时验证）</p>
+      <p>简体中文字体：{host.chineseFonts === 'found' ? '找到匹配字体，页面显示待验证' : host.chineseFonts === 'missing' ? '未找到匹配字体' : '未知'}</p>
+      <p>系统信任库：{host.trustStore === 'readable' ? '常用 CA 包可读' : host.trustStore === 'missing' ? '未找到非空 CA 包' : '未知'}。站点证书由浏览器验证。</p>
+    </>}
+    <p>扩展与管理页限制：{restrictions === 'verified' ? '本次已确认生效' : restrictions === 'unsupported' ? '不支持' : '未确认'}</p>
+    {runtime && state.status === 'running' && <>
+      <p>当前运行：{runtime.source === 'managed' ? '内置' : runtime.source === 'custom' ? '自定义' : '系统'} {browserProductLabel(runtime.product)} {runtime.version}
+        {target && target.version !== runtime.version && '（与检测版本不同）'}</p>
+      <p>启动语言环境：{runtime.language ?? '未知'}（网页语言未测） · 共享 Profile：{runtime.profile === 'created' ? '新建' : '复用'}</p>
+      <p>沙箱：{runtime.sandbox === 'disabled' ? '已禁用' : '未主动禁用，启用状态未确认'}</p>
+      <p>页面合成：{runtime.compositing === 'hardware' ? '硬件' : runtime.compositing === 'software' ? '软件' : '未知'}</p>
+      <p>Wayland 已初始化 · Selkies H.264：{runtime.video === 'first-frame' ? '已收到首帧' : runtime.video === 'failed' ? '首帧失败' : '等待首帧'}。客户端解码见工作台视频流。</p>
+    </>}
+  </>
+}
+
 /** 展示 Gateway 报告的宿主诊断，区分配置停用、内置安装引导与系统前置依赖提醒。 */
 export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }) {
   const [copied, setCopied] = useState(false)
@@ -83,7 +157,7 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
   if (!environment) return <p>{state.status === 'unavailable'
     ? 'Gateway 已停用浏览器。可检查 browser.enabled 配置。' : '尚未检测 Gateway 主机环境。'}</p>
 
-  const { platform, arch, osVersion, distribution, browser, videoCodecs, missingLibraries, issues } = environment
+  const { platform, arch, osVersion, distribution, videoCodecs, missingLibraries, issues } = environment
   const systemLabel = distribution ? `${distribution.id} ${distribution.versionId}`.trim() : osVersion
   if (isBrowserHostUnsupported(environment)) {
     return <div className="space-y-1.5">
@@ -106,15 +180,14 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
   return <div className="space-y-1.5 text-left">
     <p>
       {platformNames[platform]} · {arch}{systemLabel && ` · ${systemLabel}`}
-      {browser && ` · ${browserProductLabel(browser.product)} ${browser.version}`}
-      {hasH264 && ' · H.264'}
+      {hasH264 && ' · H.264 可尝试连接'}
     </p>
+    <BrowserDiagnosticSummary state={state} />
     {environment.selkies && <p>
-      Selkies {environment.selkies.version ?? '未检测到'} · WebSocket · 总出口预算 {(environment.selkies.maxBitrateKbps / 1000).toFixed(1)} Mbps
+      Selkies {environment.selkies.version ?? (environment.selkies.versionFailure
+        ? versionFailures[environment.selkies.versionFailure] : issues.includes('selkies-probe-failed') ? '版本未知' : '未检测到')} · WebSocket · 总出口预算 {(environment.selkies.maxBitrateKbps / 1000).toFixed(1)} Mbps
     </p>}
-    {issues.map(issue => <p key={issue}>{state.install.pending?.includes('selkies') && (issue === 'selkies-not-found' || issue === 'selkies-version-unsupported')
-      ? '缺少显示组件，可通过下方的浏览器安装入口自动补齐。'
-      : issueLabels[issue]}</p>)}
+    <BrowserNotices state={state} detailed />
     {missingLibraries && missingLibraries.length > 0 && (
       <p className="break-all">
         缺失共享库：<code className="text-foreground">{missingLibraries.join(', ')}</code>
@@ -136,7 +209,7 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
       </div>
     )}
     {!supportsManagedInstall && platform === 'linux' && issues.includes('browser-not-found') && !linuxCommand && <p>
-      请在 Linux（x64）宿主安装 64 位 Google Chrome Stable（136+）（建议一并安装中文字体 <code className="text-foreground">fonts-noto-cjk</code>），再点击「重新检测」。
+      请联系管理员检查 Gateway 的内置 Chrome 安装条件。补齐后点击「重新检测」。
     </p>}
   </div>
 }

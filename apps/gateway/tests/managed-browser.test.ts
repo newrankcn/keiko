@@ -1,9 +1,12 @@
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveManagedBrowserCatalogTarget, resolveManagedBrowserDownloadUrl, resolveSelkiesDownloadUrl } from '../src/infrastructure/browser/catalog.js'
+import { chromeRestrictionVerifier } from '../src/infrastructure/browser/chrome-restrictions.js'
 import type { BrowserDiscovery } from '../src/infrastructure/browser/environment.js'
 import { ManagedBrowser } from '../src/infrastructure/browser/managed-browser.js'
 import { resolveStoragePaths } from '../src/infrastructure/storage-path.js'
-import { createManagedBrowserFixture, createMockBrowserMedia, fixtureExecutable } from './fixtures/managed-browser.js'
+import { createManagedBrowserFixture, createMockBrowserMedia, fixtureExecutable, mockRestrictionVerifier } from './fixtures/managed-browser.js'
 
 const actor = { userId: 'test', label: '测试用户', authenticationId: 'auth', permits: () => true }
 const origin = 'https://example.com'
@@ -33,6 +36,242 @@ afterEach(async () => {
 })
 
 describe('ManagedBrowser lifecycle', () => {
+  it.skipIf(process.platform === 'win32')('Gateway 重启遇到另一产品的未完成占用记录时，不改写记录或启动实例', async () => {
+    const first = fixture(defaultSelkies)
+    await first.browser.start()
+    first.browser.beginDrain()
+    await first.browser.stop()
+    const paths = resolveStoragePaths({ dataRoot: first.dataRoot })
+    mkdirSync(paths.browserRuntimePath, { recursive: true, mode: 0o700 })
+    const marker = path.join(paths.browserRuntimePath, 'edge.json')
+    writeFileSync(marker, '{}\n', { mode: 0o600 })
+    const restarted = fixture(defaultSelkies, { dataRoot: first.dataRoot })
+    expect(await restarted.browser.detect()).toMatchObject({
+      status: 'unavailable', lifecycle: { reason: 'profile-blocked', cleanup: 'unconfirmed', canRestart: false },
+    })
+    await expect(restarted.browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
+    expect(restarted.launch).not.toHaveBeenCalled()
+    expect(readFileSync(marker, 'utf8')).toBe('{}\n')
+    expect(JSON.stringify(restarted.browser.state)).not.toContain(paths.browserRuntimePath)
+  })
+
+  it('重启后保存的候选缺失时不自动切换到另一个产品，明确选择后可重新验证', async () => {
+    const first = fixture(defaultSelkies)
+    await first.browser.select({ browserId: 'chrome' })
+    const edge = { ...first.environment.browsers[0]!, id: 'edge', name: 'Edge', product: 'edge' as const }
+    const next = fixture(defaultSelkies, {
+      dataRoot: first.dataRoot,
+      discovery: {
+        environment: { ...first.environment, browsers: [edge] },
+        candidates: [{ executable: '/example/Edge', view: edge }],
+        interactive: true, baseIssues: [], selkies: { executable: '/example/selkies' },
+      },
+    })
+    await expect(next.browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
+    expect(next.launch).not.toHaveBeenCalled()
+    expect(next.browser.state.selection.browserId).toBeNull()
+    expect(next.browser.state.environment?.issues).toContain('browser-selection-unavailable')
+    await next.browser.select({ browserId: edge.id })
+    await expect(next.browser.start()).resolves.toMatchObject({ runtime: { product: 'edge' } })
+  })
+
+  it('未验证的宿主即使选中锁定版本也不能启动或自动切换候选', async () => {
+    const base = fixture(defaultSelkies)
+    const managed = { ...base.environment.browsers[0]!, id: 'managed-chrome', managed: true, version: '159.0.8154.58' }
+    const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), defaultSelkies, {
+      discover: async () => ({
+        environment: base.environment, candidates: [
+          { view: managed, executable: '/example/managed' },
+          { view: base.environment.browsers[0]!, executable: fixtureExecutable },
+        ],
+        interactive: true, baseIssues: [], selkies: { executable: '/example/selkies' },
+      }),
+      launch: base.launch,
+    })
+    fixtures.add({ browser, dispose: () => undefined })
+    expect(await browser.detect()).toMatchObject({ status: 'unavailable', restrictions: 'unconfirmed', selection: { browserId: managed.id } })
+    await expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
+    expect((await browser.select({ browserId: 'chrome' })).restrictions).toBe('unsupported')
+    await expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
+    expect(base.launch).not.toHaveBeenCalled()
+  })
+
+  it.each(['timeout', 'stop', 'drain'] as const)('策略验证未完成时 %s 收回实例，迟到结果不能签发权限', async mode => {
+    vi.useFakeTimers()
+    const entered = Promise.withResolvers<void>()
+    const pending = Promise.withResolvers<AbortSignal>()
+    const { browser, cleanup } = fixture(defaultSelkies, {
+      restrictionVerifier: () => () => { entered.resolve(); return pending.promise },
+    })
+    const changes = vi.fn()
+    browser.subscribe(changes, vi.fn())
+    const start = expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
+    await entered.promise
+    expect(browser.state.status).toBe('starting')
+    expect(() => browser.requireSession()).toThrow('BROWSER_NOT_RUNNING')
+    if (mode === 'stop') await browser.stop()
+    else if (mode === 'drain') browser.beginDrain()
+    else await vi.advanceTimersByTimeAsync(5001)
+    await start
+    pending.resolve(new AbortController().signal)
+    await pending.promise
+    expect(cleanup).toHaveBeenCalledOnce()
+    expect(browser.state.runtime).toBeUndefined()
+    expect(changes.mock.calls.some(([state]) => state.restrictions === 'verified')).toBe(false)
+    expect(browser.state.status).toBe(mode === 'timeout' ? 'unavailable' : 'stopped')
+    if (mode === 'drain') {
+      expect((await browser.stop()).lifecycle).toMatchObject({ reason: 'gateway', cleanup: 'complete', canRestart: false })
+    }
+  })
+
+  it('正常重开后撤销上一代的策略信号不会影响当前控制者', async () => {
+    const previous = new AbortController()
+    const current = new AbortController()
+    const verify = vi.fn().mockResolvedValueOnce(previous.signal).mockResolvedValueOnce(current.signal)
+    const { browser } = fixture(defaultSelkies, { restrictionVerifier: () => verify })
+    await browser.start()
+    await browser.stop()
+    await browser.start()
+    const { access } = browser.requireSession()
+    const { leaseEpoch } = await access.takeover(actor, { clientId: 'next' })
+    previous.abort()
+    expect(browser.state).toMatchObject({ status: 'running', restrictions: 'verified', owner: { kind: 'user', epoch: leaseEpoch } })
+  })
+
+  it.each(['browser-policy-isolation-unavailable', 'browser-policy-conflict'] as const)(
+    '宿主报告 %s 时，锁定版内置候选也不能创建显示服务或进程', async issue => {
+      const base = fixture(defaultSelkies)
+      const view = {
+        ...base.environment.browsers[0]!, id: 'managed-chrome', managed: true,
+        version: resolveManagedBrowserCatalogTarget('linux', 'x64')!.version,
+      }
+      const createMedia = vi.fn()
+      const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), defaultSelkies, {
+        discover: async () => ({
+          environment: { ...base.environment, browser: view, browsers: [view], issues: [issue] },
+          baseIssues: [issue], candidates: [{ view, executable: fixtureExecutable }],
+          interactive: true, selkies: { executable: '/example/selkies' },
+        }),
+        createMedia, launch: base.launch, restrictionVerifier: chromeRestrictionVerifier,
+      })
+      fixtures.add({ browser, dispose: () => undefined })
+      expect(await browser.detect()).toMatchObject({
+        status: 'unavailable', restrictions: 'unconfirmed', environment: { issues: [issue] },
+      })
+      await expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
+      expect(createMedia).not.toHaveBeenCalled()
+      expect(base.launch).not.toHaveBeenCalled()
+    },
+  )
+
+  it('系统浏览器可探测但不支持核验时，安装计划仍提供内置 Chrome', async () => {
+    const base = fixture(defaultSelkies)
+    const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), defaultSelkies, {
+      discover: base.discover, launch: base.launch, restrictionVerifier: chromeRestrictionVerifier,
+      resolveCatalogTarget: () => resolveManagedBrowserCatalogTarget('linux', 'x64'),
+    })
+    fixtures.add({ browser, dispose: () => undefined })
+    expect(await browser.detect()).toMatchObject({
+      status: 'unavailable', restrictions: 'unsupported', install: { pending: ['chrome'] },
+    })
+    await expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
+    expect(base.launch).not.toHaveBeenCalled()
+  })
+
+  it('进程验证失败和策略撤销都收回准入', async () => {
+    const controller = new AbortController()
+    const verify = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(controller.signal)
+      .mockImplementation(async () => new AbortController().signal)
+    const { browser, cleanup, launch } = fixture(defaultSelkies, { restrictionVerifier: () => verify })
+    await expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
+    expect(browser.state.runtime).toBeUndefined()
+    expect(browser.state.restrictions).toBe('unconfirmed')
+    expect(browser.state.environment?.issues).toContain('browser-policy-verification-failed')
+    expect(cleanup).toHaveBeenCalledOnce()
+    expect((await browser.start()).restrictions).toBe('verified')
+    expect(browser.state.environment?.issues).not.toContain('browser-policy-verification-failed')
+    const { access } = browser.requireSession()
+    const lease = await access.takeover(actor, { clientId: 'first' })
+    const { ticket } = access.issue(actor, { purpose: 'stream', clientId: 'first', mode: 'control', ...lease }, origin)
+    const close = vi.fn()
+    access.connect(ticket, origin, close)
+    controller.abort()
+    expect(close).toHaveBeenCalledOnce()
+    expect(browser.state.runtime).toBeUndefined()
+    expect(() => browser.requireSession()).toThrow('BROWSER_NOT_RUNNING')
+    await expect(browser.stop()).resolves.toMatchObject({ lifecycle: { reason: 'policy-lost', cleanup: 'complete' } })
+    expect(launch).toHaveBeenCalledTimes(2)
+    await browser.start()
+    expect(browser.state.owner.kind).toBe('idle')
+    expect(verify).toHaveBeenCalledTimes(3)
+    expect(() => browser.requireSession().access.connect(ticket, origin, close)).toThrow('BROWSER_STREAM_TICKET_INVALID')
+  })
+
+  it('运行摘要使用握手版本，丢弃迟到合成诊断；订阅和快照一致且不含内部信息', async () => {
+    const { browser, verify, readCompositing } = fixture(defaultSelkies)
+    const change = vi.fn()
+    browser.subscribe(change, () => undefined)
+    const pending = Promise.withResolvers<'hardware'>()
+    readCompositing.mockReturnValueOnce(pending.promise).mockRejectedValueOnce(new Error('sensitive renderer'))
+    verify.mockResolvedValueOnce({ version: '159.0.8154.58', profile: 'created', language: 'C.UTF-8', sandbox: 'disabled' })
+    expect((await browser.detect()).runtime).toBeUndefined()
+    const started = await browser.start()
+    expect(started.environment?.browser?.version).toBe('158.0.0.0')
+    expect(started.runtime).toMatchObject({ version: '159.0.8154.58', profile: 'created', sandbox: 'disabled', wayland: 'ready', video: 'waiting' })
+    expect(change).toHaveBeenLastCalledWith(started)
+    await browser.stop()
+    expect(browser.state.runtime).toBeUndefined()
+    expect(browser.state.lifecycle).toMatchObject({ reason: 'manual', cleanup: 'complete' })
+    await browser.start()
+    pending.resolve('hardware')
+    await pending.promise
+    expect(browser.state.runtime).toMatchObject({ version: '158.0.0.0', profile: 'reused', compositing: 'unknown' })
+    expect(JSON.stringify(change.mock.calls)).not.toMatch(/sensitive renderer|example\/Chrome|keiko-ws-fixture|wayland-0/)
+    browser.beginDrain()
+    expect(browser.state.runtime).toBeUndefined()
+    await expect(browser.stop()).resolves.toMatchObject({ lifecycle: { reason: 'gateway', canRestart: false } })
+  })
+
+  it('首帧只在订阅后计时，迟到的视频包可修正超时，后续不逐帧发布', async () => {
+    vi.useFakeTimers()
+    let callbacks: Parameters<ReturnType<typeof createMockBrowserMedia>['attachViewer']>[0] | undefined
+    const { browser } = fixture(defaultSelkies, {
+      createMedia: (_, viewport) => ({
+        ...createMockBrowserMedia(viewport),
+        attachViewer: cb => {
+          callbacks = cb
+          return { ackFrame: vi.fn(), close: vi.fn() }
+        },
+      }),
+    })
+    await browser.start()
+    await vi.advanceTimersByTimeAsync(11_000)
+    expect(browser.state.runtime?.video).toBe('waiting')
+    browser.requireSession().attachVideoStream({ onVideoFrame: vi.fn(), onClose: vi.fn() })
+    await vi.advanceTimersByTimeAsync(10_001)
+    expect(browser.state.runtime?.video).toBe('failed')
+    const change = vi.fn()
+    browser.subscribe(change, vi.fn())
+    const frame = { keyFrame: true, width: 640, height: 480, stripeY: 0, frameId: 1, payload: Buffer.from([1]) }
+    callbacks!.onFrame(frame)
+    callbacks!.onFrame(frame)
+    expect(change).toHaveBeenCalledOnce()
+    expect(browser.state.runtime?.video).toBe('first-frame')
+  })
+
+  it('合成器启动失败并回收失败时保留所有权，显式清理后才允许重试', async () => {
+    const close = vi.fn().mockRejectedValueOnce(new Error('uncertain')).mockResolvedValue(undefined)
+    const { browser, launch } = fixture(defaultSelkies, {
+      createMedia: (_, viewport) => ({ ...createMockBrowserMedia(viewport), close, start: async () => { throw new Error('failed') } }),
+    })
+    await expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_PROCESS_FAILED' })
+    expect(browser.state.lifecycle).toMatchObject({ cleanup: 'failed', canRestart: false })
+    await expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_PROCESS_FAILED' })
+    await expect(browser.stop()).resolves.toMatchObject({ status: 'stopped', lifecycle: { cleanup: 'complete', canRestart: true } })
+    expect(close).toHaveBeenCalledTimes(2)
+    expect(launch).not.toHaveBeenCalled()
+  })
+
   it('不支持的 Gateway 不下发安装目标，并在探测和下载前拒绝安装', async () => {
     const base = fixture(defaultSelkies)
     const install = vi.fn()
@@ -120,6 +359,7 @@ describe('ManagedBrowser lifecycle', () => {
     expect(() => browser.requireSession()).toThrow('BROWSER_NOT_RUNNING')
     await vi.waitFor(() => expect(browser.state.status).toBe('error'))
     expect(browser.state.environment?.issues).toContain('video-capture-failed')
+    expect(browser.state.lifecycle).toMatchObject({ reason: 'selkies-interrupted', cleanup: 'complete', canRestart: true })
     expect(cleanup).toHaveBeenCalledBefore(close)
   })
 
@@ -238,7 +478,7 @@ describe('ManagedBrowser lifecycle', () => {
     launch.mock.results[0]!.value.abort()
     expect(browser.state.status).toBe('stopping')
     expect(closeStream).toHaveBeenCalledTimes(1)
-    await expect(browser.stop()).resolves.toMatchObject({ status: 'error' })
+    await expect(browser.stop()).resolves.toMatchObject({ status: 'error', lifecycle: { reason: 'browser-interrupted', canRestart: true } })
     expect(cleanup).toHaveBeenCalledTimes(1)
     browser.beginDrain()
     expect(closeListener).toHaveBeenCalledTimes(1)
@@ -264,6 +504,7 @@ describe('ManagedBrowser lifecycle', () => {
     access.issue(actor, { purpose: 'stream', mode: 'view', clientId: 'test' }, origin)
     await vi.advanceTimersByTimeAsync(1000)
     expect(browser.state.status).toBe('stopped')
+    expect(browser.state.lifecycle).toMatchObject({ reason: 'idle', cleanup: 'complete', profile: 'retained' })
   })
 
   it('honors zero as no idle timeout without affecting explicit stop', async () => {
@@ -355,6 +596,7 @@ describe('ManagedBrowser lifecycle', () => {
     const launchEntered = Promise.withResolvers<void>()
     const pendingLaunch = Promise.withResolvers<Awaited<ReturnType<typeof base.launch>>>()
     const linuxBrowser = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), defaultSelkies, {
+      restrictionVerifier: mockRestrictionVerifier,
       discover: async () => linuxDiscovery,
       createMedia: (_target, initialViewport) => ({
         ...createMockBrowserMedia(initialViewport),
@@ -419,6 +661,7 @@ describe('ManagedBrowser lifecycle', () => {
     }, () => undefined)
     const start = await managed.install()
     expect(start.install).toMatchObject({ pending: ['chrome', 'selkies'], totalBytes: artifact.size + 93572319 })
+    expect(start.environment?.issues).toContain('browser-restriction-verifier-unavailable')
     await vi.waitFor(() => expect(managed.state.install.status).toBe('failed'))
     expect(progress).toContain(artifact.size)
     expect(managed.state.install).toMatchObject({ component: 'selkies', pending: ['selkies'], targetBytes: 93572319 })
@@ -426,14 +669,18 @@ describe('ManagedBrowser lifecycle', () => {
     await managed.install({ source: 'global' })
     await vi.waitFor(() => expect(managed.state.install.status).toBe('idle'))
     expect(managed.state.install.pending).toEqual([])
-    expect(managed.state.status).toBe('stopped')
+    expect(managed.state.status).toBe('unavailable')
+    expect(managed.state.restrictions).not.toBe('verified')
     await managed.install()
     expect(install).toHaveBeenCalledOnce()
     expect(installSelkies).toHaveBeenCalledTimes(2)
+    expect(managed.state.environment?.issues).toContain('browser-restriction-verifier-unavailable')
+    await expect(managed.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
+    expect(base.launch).not.toHaveBeenCalled()
     expect(installSelkies).toHaveBeenLastCalledWith(expect.objectContaining({ url: 'https://github.com/selkies-project/selkies/releases/download/2.3.0/selkies-2.3.0-x86_64' }))
   })
 
-  it('reuses the explicit browser path and only fetches the missing display runtime', async () => {
+  it.each(['selkies-not-found', 'selkies-probe-failed'] as const)('reuses the explicit browser path and only fetches the missing display runtime (%s)', async issue => {
     const base = fixture(defaultSelkies)
     const paths = resolveStoragePaths({ dataRoot: base.dataRoot })
     const done = Promise.withResolvers<void>()
@@ -449,10 +696,10 @@ describe('ManagedBrowser lifecycle', () => {
         return {
           environment: {
             platform: 'linux', arch: 'x64', osVersion: '6', browser: view, browsers: [view],
-            videoCodecs: ready ? ['h264'] : [], issues: ready ? [] : ['selkies-not-found'],
+            videoCodecs: ready ? ['h264'] : [], issues: ready ? [] : [issue],
           },
           candidates: [{ view, executable: fixtureExecutable }], interactive: true,
-          baseIssues: ready ? [] : ['selkies-not-found'],
+          baseIssues: ready ? [] : [issue],
           ...(ready ? { selkies: { executable: '/example/selkies' } } : {}),
         }
       },
@@ -469,7 +716,8 @@ describe('ManagedBrowser lifecycle', () => {
     done.resolve()
     await vi.waitFor(() => expect(managed.state.install.status).toBe('idle'))
     expect(managed.state.install.pending).toEqual([])
-    expect(managed.state.status).toBe('stopped')
+    expect(managed.state.status).toBe('unavailable')
+    expect(managed.state.restrictions).not.toBe('verified')
     expect(managed.state.selection).toEqual(before.selection)
   })
 
@@ -577,7 +825,8 @@ describe('ManagedBrowser lifecycle', () => {
     await vi.waitFor(() => {
       expect(managed.state.install?.status).toBe('idle')
       expect(managed.state.install?.installedVersion).toBe(artifact.version)
-      expect(managed.state.status).toBe('stopped')
+      expect(managed.state.status).toBe('unavailable')
+      expect(managed.state.restrictions).not.toBe('verified')
     })
     expect(managed.state.selection).toEqual({ browserId: 'managed-chrome' })
     expect(snapshots.some(item => item.installStatus === 'downloading' && item.progress === 50)).toBe(true)
@@ -609,6 +858,7 @@ describe('ManagedBrowser lifecycle', () => {
       resolveStoragePaths({ dataRoot: base.dataRoot }),
       defaultSelkies,
       {
+        restrictionVerifier: mockRestrictionVerifier,
         discover: base.discover,
         createMedia: (_target, initialViewport) => createMockBrowserMedia(initialViewport),
         launch,
@@ -644,6 +894,7 @@ describe('ManagedBrowser lifecycle', () => {
       resolveStoragePaths({ dataRoot: base.dataRoot }),
       defaultSelkies,
       {
+        restrictionVerifier: mockRestrictionVerifier,
         discover: base.discover,
         createMedia: (_target, initialViewport) => createMockBrowserMedia(initialViewport),
         launch: base.launch,

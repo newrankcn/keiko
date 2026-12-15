@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>共享浏览器 · 偏好与显示验证</title>
+<style>
+  body { max-width: 46rem; margin: 3rem auto; padding: 0 1rem; font: 1rem/1.7 system-ui, sans-serif; }
+  button, input { font: inherit; margin: .25rem; }
+  output { font-weight: bold; }
+  canvas { display: block; max-width: 100%; }
+  li { padding: .5rem; border-bottom: 1px solid #b8c9ce; }
+</style>
+<h1>偏好与显示验证</h1>
+<p>页面只在你选择颜色时保存这一项测试偏好。重启后请先核对读数。此处不验证网站登录。</p>
+<p>本次载入时的偏好：<output id="initial"></output></p>
+<button type="button" value="blue">保存海蓝</button>
+<button type="button" value="green">保存松绿</button>
+<button type="button" value="reset">清除测试偏好</button>
+<p role="status" id="result"></p>
+<p id="locale"></p>
+<label>输入法测试（不保存）<input autocomplete="off" placeholder="春江潮水连海平"></label>
+<p>网页文字：春江潮水连海平，海上明月共潮生。</p>
+<canvas width="560" height="72" aria-label="相同文字的 Canvas 对照"></canvas>
+<ol id="ruler"></ol>
+<script>
+  // 固定键与有限值；初次读取不补写，防止测试本身掩盖丢失。
+  const key = 'keiko.browser.continuity.colour.v1'
+  const colours = new Map([['blue', '海蓝'], ['green', '松绿']])
+  const buttons = document.querySelectorAll('button')
+  function readPreference() {
+    if (!/^https?:$/.test(location.protocol)) return '请用固定 HTTP(S) 来源打开此页'
+    try {
+      const value = localStorage.getItem(key)
+      return value === null ? '无标记' : colours.get(value) ?? '无法识别的标记'
+    } catch { return '无法读取' }
+  }
+  document.getElementById('initial').textContent = readPreference()
+  for (const button of buttons) {
+    button.disabled = !/^https?:$/.test(location.protocol)
+    button.onclick = () => {
+      const result = document.getElementById('result')
+      try {
+        if (button.value === 'reset') localStorage.removeItem(key)
+        else if (colours.has(button.value)) localStorage.setItem(key, button.value)
+        result.textContent = '操作后读数：' + readPreference() + '。请重新载入核对。'
+      } catch { result.textContent = '写入失败，请检查测试来源和存储权限。' }
+    }
+  }
+  document.getElementById('locale').textContent = '页面语言环境：' + navigator.language + ' · 时区：' + Intl.DateTimeFormat().resolvedOptions().timeZone
+  const context = document.querySelector('canvas').getContext('2d')
+  if (context) {
+    context.fillStyle = '#e4f1ef'
+    context.fillRect(0, 0, 560, 72)
+    context.fillStyle = '#164f4a'
+    context.font = '20px sans-serif'
+    context.fillText('Canvas：春江潮水连海平，海上明月共潮生。', 12, 44)
+  }
+  for (let i = 1; i <= 60; i++) {
+    const row = document.createElement('li')
+    row.textContent = '滚动与画面更新对照 · ' + i
+    document.getElementById('ruler').append(row)
+  }
+</script>
+</html>

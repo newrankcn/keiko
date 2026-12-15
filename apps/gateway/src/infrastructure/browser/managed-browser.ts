@@ -1,18 +1,20 @@
 import {
   BROWSER_VIEWPORT_DEFAULT, normalizeBrowserViewport,
   type BrowserDownloadSource, type BrowserEnvironmentIssue, type BrowserInstallComponent, type BrowserInstallStateView, type BrowserInstallStatus,
-  type BrowserOpenInput, type BrowserProduct, type BrowserSelectionView, type BrowserSettings,
+  type BrowserLifecycleView, type BrowserOpenInput, type BrowserProduct, type BrowserRestrictionStatus,
+  type BrowserRuntimeDiagnostics, type BrowserSelectionView, type BrowserSettings,
   type BrowserStateView, type BrowserViewport, type InstallManagedBrowserInput, type UpdateBrowserSelectionInput,
 } from '@keiko/protocol/gateway'
 import type { StoragePaths } from '../storage-path.js'
 import { BrowserAccessError } from './access.js'
 import {
-  MANAGED_BROWSER_CANDIDATE_ID, resolveManagedBrowserCatalogTarget,
+  MANAGED_BROWSER_CANDIDATE_ID, MANAGED_BROWSER_VERSION, resolveManagedBrowserCatalogTarget,
   resolveManagedBrowserDownloadUrl, resolveSelkiesDownloadUrl, SELKIES_ARTIFACT,
 } from './catalog.js'
 import type { ManagedBrowserArtifact } from './catalog.js'
+import { chromeRestrictionVerifier } from './chrome-restrictions.js'
 import { detectSelkies, discoverManagedBrowser, resolveBrowserSelection } from './environment.js'
-import type { BrowserDiscovery, SelkiesTarget } from './environment.js'
+import type { BrowserDiscovery, DiscoveredBrowserCandidate, SelkiesTarget } from './environment.js'
 import { SelkiesMedia } from './selkies.js'
 import type { BrowserMedia } from './selkies-stream.js'
 import {
@@ -25,7 +27,7 @@ import type {
 import { BrowserPageSession } from './page-session.js'
 import { readBrowserPreferences, resolveBrowserPreferencesFile, writeBrowserPreferences } from './preferences.js'
 import type { BrowserPreferences } from './preferences.js'
-import { launchManagedBrowser } from './process.js'
+import { BrowserProfileBlockedError, launchManagedBrowser, managedProfileBlocked } from './process.js'
 import type { BrowserDiagnosticLogger, LaunchManagedBrowserOptions, OwnedBrowserProcess } from './process.js'
 
 const MAX_STATUS_SUBSCRIBERS = 32
@@ -33,9 +35,14 @@ const BROWSER_ID = /^[a-z0-9_-]{1,64}$/
 const INSTALL_PROGRESS_PUBLISH_MS = 400
 const INSTALL_PROGRESS_MIN_DELTA = 2
 
+/** 仅供已确认作用域的受信宿主使用；验证失败没有信号，原生限制失效须立即撤销。 */
+type RestrictionVerifier = (instance: OwnedBrowserProcess, version: string) => Promise<AbortSignal | undefined>
+
 /** 宿主负责浏览器探测、进程及媒体装配，测试可注入不依赖真实合成器的实现。 */
 export interface ManagedBrowserHost {
   readonly discover: typeof discoverManagedBrowser
+  /** 受信宿主只为已隔离的精确候选提供验证器；返回的信号须在原生强制策略失效时立即撤销。 */
+  readonly restrictionVerifier?: (candidate: DiscoveredBrowserCandidate) => RestrictionVerifier | undefined
   readonly createMedia?: (
     target: SelkiesTarget,
     initialViewport: BrowserViewport,
@@ -56,6 +63,7 @@ export interface ManagedBrowserHost {
 
 const defaultHost: ManagedBrowserHost = {
   discover: discoverManagedBrowser,
+  restrictionVerifier: chromeRestrictionVerifier,
   launch: launchManagedBrowser,
   resolveCatalogTarget: () => resolveManagedBrowserCatalogTarget(),
   readInstalled: readInstalledManagedBrowser,
@@ -67,6 +75,8 @@ interface BrowserSessionOwner {
   readonly process: OwnedBrowserProcess
   readonly session: BrowserPageSession
   readonly media: BrowserMedia
+  runtime?: BrowserRuntimeDiagnostics
+  policy?: AbortSignal
   failed: boolean
 }
 
@@ -91,6 +101,13 @@ export class ManagedBrowser {
   private sweepTimer?: ReturnType<typeof setInterval>
   private epochs = { pageEpoch: 0, leaseEpoch: 0 }
   private current?: BrowserSessionOwner
+  private pendingMedia?: BrowserMedia
+  private verifying?: AbortController
+  private lifecycle?: BrowserLifecycleView
+  private restrictions: BrowserRestrictionStatus = 'unconfirmed'
+
+  /** 未移交给浏览器的合成器也必须确认退出，不能在清理失败后丢失句柄。 */
+  private get ownsResources(): boolean { return Boolean(this.current || this.pendingMedia) }
   private discovery?: Promise<BrowserDiscovery>
   private starting?: Promise<BrowserStateView>
   private stopping?: Promise<BrowserStateView>
@@ -128,7 +145,8 @@ export class ManagedBrowser {
 
   /** 诊断快照不暴露宿主路径；进程未开放准入时不返回上一代页面数据。 */
   get state(): BrowserStateView {
-    const session = this.status === 'running' ? this.current?.session : undefined
+    const owner = this.status === 'running' && !this.draining ? this.current : undefined
+    const session = owner?.session
     const environment = this.environment
     return {
       status: this.status,
@@ -137,6 +155,9 @@ export class ManagedBrowser {
         ? { ...environment, videoCodecs: [], issues: [...environment.issues, 'video-capture-failed'] }
         : environment,
       selection: this.selection,
+      restrictions: owner?.policy && !owner.policy.aborted ? 'verified' : this.restrictions,
+      ...(owner?.runtime ? { runtime: { ...owner.runtime, video: owner.session.video } } : {}),
+      ...(this.lifecycle ? { lifecycle: this.lifecycle } : {}),
       owner: session?.access.owner ?? { kind: 'idle', epoch: this.epochs.leaseEpoch },
       page: session?.page ?? { epoch: 0, viewport: null },
       viewerCount: session?.access.viewerCount ?? 0,
@@ -147,11 +168,11 @@ export class ManagedBrowser {
   /** 重新检测不启动浏览器；未通过的宿主仍可继续使用 Gateway 其他业务。 */
   async detect(): Promise<BrowserStateView> {
     if (this.draining) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-    if (this.settings.enabled === false || this.current || this.stopping || this.installing) return this.state
+    if (this.settings.enabled === false || this.ownsResources || this.stopping || this.installing) return this.state
     this.installedVersion = this.readInstalled()?.record.browserVersion ?? null
     this.managedDisplay = Boolean(readInstalledSelkies(this.paths.browserInstallPath))
     const found = await this.probe()
-    if (!this.draining && !this.starting && !this.stopping && !this.current && !this.installing) {
+    if (!this.draining && !this.starting && !this.stopping && !this.ownsResources && !this.installing) {
       const resolved = this.applyDiscovery(found)
       this.status = resolved.target ? 'stopped' : 'unavailable'
       this.publish()
@@ -162,14 +183,14 @@ export class ManagedBrowser {
   /** 在线切换默认浏览器并持久化，仅在未运行态允许修改。 */
   async select(input: UpdateBrowserSelectionInput): Promise<BrowserStateView> {
     if (this.draining || this.settings.enabled === false) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-    if (this.starting || this.stopping || this.current || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
+    if (this.starting || this.stopping || this.ownsResources || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
     if (typeof input.browserId !== 'string' || !BROWSER_ID.test(input.browserId)) {
       throw new BrowserAccessError('INVALID_ARGUMENTS')
     }
 
     const found = await this.probe()
     if (this.draining) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-    if (this.starting || this.stopping || this.current || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
+    if (this.starting || this.stopping || this.ownsResources || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
 
     if (!found.candidates.some(item => item.view.id === input.browserId)) {
       throw new BrowserAccessError('INVALID_ARGUMENTS')
@@ -189,7 +210,7 @@ export class ManagedBrowser {
   async install(input: InstallManagedBrowserInput = {}): Promise<BrowserStateView> {
     const assertAvailable = () => {
       if (this.draining || this.settings.enabled === false) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-      if (this.starting || this.stopping || this.current || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
+      if (this.starting || this.stopping || this.ownsResources || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
     }
     assertAvailable()
     if (input.source !== undefined && input.source !== 'china' && input.source !== 'global') {
@@ -197,12 +218,15 @@ export class ManagedBrowser {
     }
     const artifact = this.resolveCatalogTarget()
     if (!artifact) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-    await this.probe()
+    const found = await this.probe()
     assertAvailable()
+    const resolved = this.applyDiscovery(found)
+    this.status = resolved.target ? 'stopped' : 'unavailable'
     this.installedVersion = this.readInstalled()?.record.browserVersion ?? null
     const plan = this.installPlan(artifact)
     if (!plan.length) {
       this.resetInstallState()
+      this.publish()
       return this.state
     }
     this.installSource = input.source ?? this.installSource
@@ -239,7 +263,7 @@ export class ManagedBrowser {
   /** 卸载已安装的内置托管浏览器，保留持久 Profile，随后重新探测宿主环境。 */
   async uninstall(): Promise<BrowserStateView> {
     if (this.draining || this.settings.enabled === false) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
-    if (this.starting || this.stopping || this.current || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
+    if (this.starting || this.stopping || this.ownsResources || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
     try {
       const uninstallFn = this.host.uninstall ?? uninstallManagedBrowserFiles
       uninstallFn(this.paths.browserInstallPath)
@@ -253,7 +277,7 @@ export class ManagedBrowser {
       this.savePreferences({ downloadSource: this.installSource })
     }
     const found = await this.probe()
-    if (!this.draining && !this.starting && !this.stopping && !this.current && !this.installing) {
+    if (!this.draining && !this.starting && !this.stopping && !this.ownsResources && !this.installing) {
       const resolved = this.applyDiscovery(found)
       this.status = resolved.target ? 'stopped' : 'unavailable'
       this.publish()
@@ -273,7 +297,7 @@ export class ManagedBrowser {
     if (this.stopping || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
     if (this.starting) return this.starting
     if (this.status === 'running') return this.state
-    if (this.current) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
+    if (this.ownsResources) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
     this.status = 'starting'
     this.starting = Promise.resolve().then(() => this.open(initialViewport)).finally(() => { this.starting = undefined })
     this.publish()
@@ -286,12 +310,13 @@ export class ManagedBrowser {
       this.installAbort?.abort()
       await this.installing.catch(() => undefined)
     }
-    return this.stopInstance(false)
+    return this.stopInstance(this.draining ? 'gateway' : 'manual')
   }
 
   /** 传输层只取得当前正在运行的共享页面，不可访问进程和原始调试通道。 */
   requireSession(): BrowserPageSession {
     if (this.draining || this.status !== 'running' || !this.current) throw new BrowserAccessError('BROWSER_NOT_RUNNING')
+    if (!this.current.policy || this.current.policy.aborted) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
     return this.current.session
   }
 
@@ -316,8 +341,14 @@ export class ManagedBrowser {
   beginDrain(): void {
     if (this.draining) return
     this.draining = true
+    this.verifying?.abort()
     this.installAbort?.abort()
     this.clearTimers()
+    if (this.ownsResources || this.starting) {
+      this.status = 'stopping'
+      this.lifecycle = this.stopSummary('gateway', 'pending')
+      this.publish()
+    }
     for (const subscriber of this.subscribers) this.closeSubscriber(subscriber)
     void this.current?.session.close().catch(() => undefined)
   }
@@ -344,10 +375,10 @@ export class ManagedBrowser {
   private installPlan(target: ManagedBrowserArtifact): BrowserInstallComponent[] {
     const steps: BrowserInstallComponent[] = []
     const needsChrome = this.installedVersion === null
-      ? !this.environment?.browsers.length : this.installedVersion !== target.version
+      ? !this.environment?.browsers.length || this.restrictions === 'unsupported' : this.installedVersion !== target.version
     if (!this.settings.executablePath && needsChrome) steps.push('chrome')
     if (target.platform === 'linux64' && !this.settings.selkies?.executablePath
-      && this.environment?.issues.some(issue => issue === 'selkies-not-found' || issue === 'selkies-version-unsupported')) {
+      && this.environment?.issues.some(issue => issue === 'selkies-not-found' || issue === 'selkies-version-unsupported' || issue === 'selkies-probe-failed')) {
       steps.push('selkies')
     }
     return steps
@@ -469,11 +500,32 @@ export class ManagedBrowser {
     }
   }
 
+  /** 离线只判断能否进入验证阶段，实际生效结果严格绑定到启动后的进程。 */
   private applyDiscovery(found: BrowserDiscovery) {
-    const resolved = resolveBrowserSelection(found, this.preferredSelection())
-    this.environment = resolved.environment
+    const resolved = resolveBrowserSelection(found, this.settings.executablePath ? {} : this.preferredSelection())
+    // 未安装时同样报告宿主能力，避免用户反复安装组件来解决策略验证问题。
+    const { environment } = resolved
+    const missingVerifier = environment.platform === 'linux' && environment.arch === 'x64'
+      && !this.host.restrictionVerifier
+    this.environment = missingVerifier
+      ? { ...environment, issues: [...environment.issues, 'browser-restriction-verifier-unavailable'] }
+      : environment
     this.selection = resolved.selection
-    return resolved
+    const selected = found.candidates.find(item => item.view.id === resolved.selection.browserId)
+    const { target } = resolved
+    const verify = selected && this.host.restrictionVerifier?.(selected)
+    const baseline = selected?.view.id === MANAGED_BROWSER_CANDIDATE_ID && selected.view.managed
+      && selected.view.product === 'chrome' && selected.view.version === MANAGED_BROWSER_VERSION
+    this.restrictions = found.environment.platform !== 'linux' || found.environment.arch !== 'x64'
+      || (selected && !verify && !baseline) ? 'unsupported' : 'unconfirmed'
+    if (found.environment.platform === 'linux' && !this.ownsResources && managedProfileBlocked(this.paths)) {
+      this.lifecycle = this.stopSummary('profile-blocked', 'unconfirmed')
+      return { target: undefined, verify: undefined }
+    }
+    if (this.lifecycle?.reason === 'profile-blocked') this.lifecycle = undefined
+    const isolationBlocked = environment.issues.some(issue =>
+      issue === 'browser-policy-isolation-unavailable' || issue === 'browser-policy-conflict')
+    return { target: verify && !isolationBlocked && this.restrictions !== 'unsupported' ? target : undefined, verify }
   }
 
   private probe(): Promise<BrowserDiscovery> {
@@ -484,39 +536,59 @@ export class ManagedBrowser {
       executablePath ? undefined : this.paths.browserInstallPath,
       { settings: selkies, ...(selkies?.executablePath ? {} : { installPath: this.paths.browserInstallPath }) },
     )
-    return this.discovery = query.then((found) => {
-      this.applyDiscovery(found)
-      return found
-    }).finally(() => { this.discovery = undefined })
+    return this.discovery = query.finally(() => { this.discovery = undefined })
+  }
+
+  /** 验证超时或停止直接拒绝准入；迟到的信号不能使已回收的实例复活。 */
+  private async verifyRestrictions(
+    verify: RestrictionVerifier,
+    instance: OwnedBrowserProcess,
+    version: string,
+  ): Promise<AbortSignal | undefined> {
+    const cancelled = this.verifying = new AbortController()
+    const timeout = setTimeout(() => cancelled.abort(), 5000)
+    timeout.unref()
+    const cancel = () => cancelled.abort()
+    instance.signal.addEventListener('abort', cancel, { once: true })
+    try {
+      const aborted = new Promise<undefined>(resolve => cancelled.signal.addEventListener('abort', () => resolve(undefined), { once: true }))
+      return await Promise.race([aborted, verify(instance, version)])
+    } catch { return undefined }
+    finally {
+      clearTimeout(timeout)
+      instance.signal.removeEventListener('abort', cancel)
+      this.verifying = undefined
+    }
   }
 
   private async open(initialViewport: BrowserViewport): Promise<BrowserStateView> {
-    let preOwnedMedia: BrowserMedia | undefined
+    let acceptingMedia = true
     try {
       const found = await this.probe()
       const resolved = this.applyDiscovery(found)
       const target = resolved.target
-      if (!target || !found.selkies || this.draining || this.stopping) {
+      if (!target || !resolved.verify || !found.selkies || this.draining || this.stopping) {
         throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
       }
 
       const ownerHolder: { current?: BrowserSessionOwner } = {}
       let startupMediaFailed = false
-      const failed = () => {
+      const failed = (reason: 'browser-interrupted' | 'selkies-interrupted' | 'policy-lost') => {
         const currentOwner = ownerHolder.current
         if (!currentOwner || this.current !== currentOwner) return
         currentOwner.failed = true
-        if (this.status === 'running') void this.stopInstance(true).catch(() => undefined)
+        this.verifying?.abort()
+        if (this.status === 'running') void this.stopInstance(reason).catch(() => undefined)
       }
       const mediaFailed = (issue: BrowserEnvironmentIssue) => {
-        if (this.stopping) return
+        if (!acceptingMedia || this.draining || this.stopping) return
         const currentOwner = ownerHolder.current
         if (currentOwner) {
           if (this.current !== currentOwner || currentOwner.failed) return
           if (this.environment && !this.environment.issues.includes(issue)) {
             this.environment = { ...this.environment, videoCodecs: [], issues: [...this.environment.issues, issue] }
           }
-          failed()
+          failed('selkies-interrupted')
           return
         }
         startupMediaFailed = true
@@ -526,7 +598,7 @@ export class ManagedBrowser {
       }
 
       // 原生 Wayland 模式下须先拉起 Selkies 合成器产生私有 wayland-0 套接字，再启动浏览器接入。
-      const media = preOwnedMedia = this.host.createMedia
+      const media = this.pendingMedia = this.host.createMedia
         ? this.host.createMedia(found.selkies, initialViewport, mediaFailed)
         : new SelkiesMedia(found.selkies, initialViewport, mediaFailed, this.logger)
       const waylandDisplay = await media.start().catch((error: unknown) => {
@@ -550,7 +622,7 @@ export class ManagedBrowser {
       const owner: BrowserSessionOwner = { process, session, media, failed: false }
       ownerHolder.current = owner
       this.current = owner
-      preOwnedMedia = undefined
+      this.pendingMedia = undefined
 
       process.signal.addEventListener('abort', () => {
         if (this.current === owner && this.status === 'running' && !owner.failed && !this.stopping) {
@@ -560,57 +632,97 @@ export class ManagedBrowser {
             ...(process.failureDetail ? { detail: process.failureDetail } : {}),
           })
         }
-        failed()
+        failed('browser-interrupted')
       }, { once: true })
 
-      if (this.draining || this.stopping || startupMediaFailed || owner.failed) {
+      if (process.signal.aborted || this.draining || this.stopping || startupMediaFailed || owner.failed) {
         throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
       }
-      await process.verify()
+      const info = await process.verify()
+      if (this.draining || this.stopping || owner.failed) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
+      const policy = await this.verifyRestrictions(resolved.verify, process, info.version)
+      if (!policy || policy.aborted) {
+        if (!this.stopping && !this.draining && !owner.failed && this.environment) {
+          this.environment = { ...this.environment, issues: [...this.environment.issues, 'browser-policy-verification-failed'] }
+        }
+        throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+      }
+      owner.policy = policy
+      if (policy !== process.signal) policy.addEventListener('abort', () => failed('policy-lost'), { once: true, signal: process.signal })
       if (this.draining || this.stopping || owner.failed) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
       session.bindMedia(media)
       await session.start()
       if (this.draining || this.stopping || owner.failed) throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
+      const { view } = target.candidate
+      owner.runtime = {
+        product: view.product, source: view.managed ? 'managed' : view.id === 'custom' ? 'custom' : 'system',
+        version: info.version, language: info.language, sandbox: info.sandbox, profile: info.profile,
+        compositing: 'unknown', wayland: 'ready', video: 'waiting',
+      }
+      this.lifecycle = undefined
       this.status = 'running'
+      // 只在本代就绪后软探测一次，超时或迟到不得影响视频、输入和后续实例。
+      if (process.readCompositing) void process.readCompositing().then(compositing => {
+        if (this.current !== owner || this.status !== 'running' || !owner.runtime || compositing === 'unknown') return
+        owner.runtime = { ...owner.runtime, compositing }
+        this.publish()
+      }).catch(() => undefined)
       this.sweepTimer = setInterval(() => session.access.sweep(), 1000)
       this.sweepTimer.unref()
       this.publish()
       return this.state
     } catch (cause) {
-      if (preOwnedMedia) {
-        await preOwnedMedia.close().catch((cleanupError: unknown) => {
-          this.logger?.log('error', 'ManagedBrowser', 'Selkies 媒体启动失败后的回收失败', { error: cleanupError })
-        })
-      }
+      acceptingMedia = false
+      const blocked = cause instanceof BrowserProfileBlockedError || this.lifecycle?.reason === 'profile-blocked'
       const unavailable = cause instanceof BrowserAccessError && cause.code === 'BROWSER_NOT_AVAILABLE'
       this.logger?.log('error', 'ManagedBrowser', '托管浏览器启动失败', {
-        code: unavailable ? 'BROWSER_NOT_AVAILABLE' : 'BROWSER_PROCESS_FAILED',
-        cause,
+        code: unavailable ? 'BROWSER_NOT_AVAILABLE' : 'BROWSER_PROCESS_FAILED', cause,
       })
       if (!this.stopping) {
-        // 回收失败仍保留 current；业务错误不携带文件路径或原始 CDP 诊断。
-        await this.releaseCurrent().catch((cleanupError: unknown) => {
-          this.logger?.log('error', 'ManagedBrowser', '托管浏览器启动失败后的进程回收失败', { error: cleanupError })
-        })
-        this.status = unavailable ? 'unavailable' : 'error'
-        this.publish()
+        let cleanup: BrowserLifecycleView['cleanup'] = blocked ? 'unconfirmed' : 'complete'
+        try { await this.releaseCurrent() }
+        catch (error) {
+          cleanup = 'failed'
+          this.logger?.log('error', 'ManagedBrowser', '托管浏览器启动失败后的进程回收失败', { error })
+        }
+        if (!this.stopping) {
+          this.lifecycle = this.stopSummary(blocked ? 'profile-blocked' : this.draining ? 'gateway' : 'startup-failed', cleanup)
+          this.status = this.draining && cleanup === 'complete' ? 'stopped'
+            : unavailable && cleanup !== 'failed' ? 'unavailable' : 'error'
+          this.publish()
+        }
       }
       throw new BrowserAccessError(unavailable ? 'BROWSER_NOT_AVAILABLE' : 'BROWSER_PROCESS_FAILED')
     }
   }
 
-  private stopInstance(failed: boolean): Promise<BrowserStateView> {
+  /** 只描述持久目录的保留策略，不推断未落盘内容、恢复标签或站点会话。 */
+  private stopSummary(reason: BrowserLifecycleView['reason'], cleanup: BrowserLifecycleView['cleanup']): BrowserLifecycleView {
+    return {
+      reason, cleanup,
+      profile: reason === 'profile-blocked' || reason === 'startup-failed' ? 'unknown' : 'retained',
+      canRestart: cleanup === 'complete' && !this.draining && reason !== 'profile-blocked',
+    }
+  }
+
+  private stopInstance(reason: BrowserLifecycleView['reason']): Promise<BrowserStateView> {
     if (this.stopping) return this.stopping
-    if (!this.starting && !this.current) return Promise.resolve(this.state)
+    if (!this.starting && !this.ownsResources) return Promise.resolve(this.state)
     this.clearTimers()
+    this.verifying?.abort()
+    const failed = reason === 'browser-interrupted' || reason === 'selkies-interrupted' || reason === 'policy-lost'
+    const cause = this.lifecycle?.cleanup === 'failed' ? this.lifecycle.reason : reason
+    this.lifecycle = this.stopSummary(cause, 'pending')
     this.status = 'stopping'
     this.stopping = Promise.resolve().then(async () => {
       await this.starting?.catch(() => undefined)
       try {
         await this.releaseCurrent()
+        this.lifecycle = this.stopSummary(cause, cause === 'profile-blocked' ? 'unconfirmed' : 'complete')
         this.status = failed ? 'error' : 'stopped'
-      } catch (cause) {
-        this.logger?.log('error', 'ManagedBrowser', '托管浏览器进程回收失败', { failed, cause })
+      } catch (error) {
+        this.logger?.log('error', 'ManagedBrowser', '托管浏览器进程回收失败', { reason, error })
+        this.lifecycle = this.stopSummary(cause, 'failed')
         this.status = 'error'
         throw new BrowserAccessError('BROWSER_PROCESS_FAILED')
       } finally { this.publish() }
@@ -623,14 +735,16 @@ export class ManagedBrowser {
 
   private async releaseCurrent(): Promise<void> {
     const owner = this.current
-    if (!owner) return
-    // CDP 断开后在途输入可能失败，仍须尝试回收/关闭连接，不把管道关闭当成进程退出证明。
-    await owner.session.close().catch(() => undefined)
-    this.epochs = { pageEpoch: owner.session.page.epoch, leaseEpoch: owner.session.access.owner.epoch }
-    // 原生 Wayland 模式下须先关闭浏览器落盘 Profile，再停止 Selkies 合成器。
-    await owner.process.close()
-    await owner.media.close()
-    this.current = undefined
+    if (owner) {
+      await owner.session.close().catch(() => undefined)
+      this.epochs = { pageEpoch: owner.session.page.epoch, leaseEpoch: owner.session.access.owner.epoch }
+      // 浏览器进程组退出、Profile 落盘之后才允许停止 Wayland 合成器。失败时保留所有权供重试。
+      await owner.process.close()
+      this.pendingMedia = owner.media
+      this.current = undefined
+    }
+    await this.pendingMedia?.close()
+    this.pendingMedia = undefined
   }
 
   private publish(): void {
@@ -658,7 +772,7 @@ export class ManagedBrowser {
     const remaining = (this.idleSince ??= performance.now()) + this.idleMs - performance.now()
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined
-      if (performance.now() >= this.idleSince! + this.idleMs) void this.stop().catch(() => undefined)
+      if (performance.now() >= this.idleSince! + this.idleMs) void this.stopInstance('idle').catch(() => undefined)
       else this.updateIdleTimer()
     }, Math.max(1, Math.min(remaining, 2_147_483_647)))
     this.idleTimer.unref()

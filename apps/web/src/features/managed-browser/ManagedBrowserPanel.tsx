@@ -7,7 +7,7 @@ import { Button } from '../../ui/button.js'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../../ui/dropdown-menu.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Textarea } from '../../ui/textarea.js'
-import { BrowserEnvironmentDetails, browserProcessLabels, isBrowserHostUnsupported } from './BrowserDiagnostics.js'
+import { BrowserNotices, browserProcessLabels, isBrowserHostUnsupported } from './BrowserDiagnostics.js'
 import { BrowserInstallCard } from './BrowserInstallCard.js'
 import { BrowserSelector } from './BrowserSelector.js'
 import { BrowserVideoStats } from './BrowserVideoStats.js'
@@ -316,6 +316,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     >
       {running ? (
         <div className="relative z-10 shrink-0">
+          <div className="text-xs text-muted-foreground" role="status"><BrowserNotices state={state} /></div>
           <div className="relative z-20 flex h-9 items-center justify-between gap-2 border-b border-border/60 bg-muted/30 px-2">
             <div className="flex min-w-0 items-center gap-1.5">
               <BrowserVideoStats connected={connected} readCounters={browser.readVideoCounters} />
@@ -337,7 +338,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
                 >
                   释放控制
                 </Button>
-              ) : canOperate && (
+              ) : canOperate && state.restrictions === 'verified' && (
                 <Button
                   type="button"
                   size="sm"
@@ -502,21 +503,21 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
             <p>浏览器运行在 Gateway 主机，授权用户共享网页和登录状态。</p>
             {!canOperate && <p>请等待有操作权限的用户启动浏览器。</p>}
           </div>}
-          {state && (state.status === 'unavailable' || state.status === 'error') && <div className="w-full max-w-md text-xs text-muted-foreground">
-            <BrowserEnvironmentDetails state={state} />
+          {state && <div className="w-full max-w-md text-xs text-muted-foreground">
+            <BrowserNotices state={state} />
           </div>}
           <div className="flex flex-wrap justify-center gap-2">
             {reconnect}
             {state && ['stopped', 'unavailable', 'error'].includes(state.status) && !installing && <Button type="button" variant="outline" size="sm"
               disabled={busy || state.status === 'unavailable' && !state.environment} onClick={() => void browser.detect()}>重新检测</Button>}
-            {canOperate && !captureUnsupported && (state?.status === 'stopped' || state?.status === 'error') && !installing && <Button type="button" size="sm" disabled={busy || !browser.canPlay}
+            {canOperate && !captureUnsupported && state?.restrictions === 'unconfirmed' && state.lifecycle?.canRestart !== false && (state.status === 'stopped' || state.status === 'error') && !installing && <Button type="button" size="sm" disabled={busy || !browser.canPlay}
               onClick={() => {
                 const initialViewport = measureInitialBrowserViewport(panelRef.current?.getBoundingClientRect())
                 void browser.startAndTakeOver(initialViewport ?? undefined)
               }}>
-              {state.status === 'error' ? '重试启动' : '启动并接管'}
+              {state.lifecycle?.reason === 'browser-interrupted' || state.lifecycle?.reason === 'selkies-interrupted' ? '重新启动并接管' : state.status === 'error' ? '重试启动' : '启动并接管'}
             </Button>}
-            {canOperate && state?.status === 'error' && !installing && <Button type="button" variant="outline" size="sm" disabled={busy}
+            {canOperate && state?.lifecycle?.cleanup === 'failed' && !installing && <Button type="button" variant="outline" size="sm" disabled={busy}
               onClick={() => void browser.stop()}>重试回收</Button>}
           </div>
         </div>

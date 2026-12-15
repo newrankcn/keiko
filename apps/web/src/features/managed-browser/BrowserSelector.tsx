@@ -1,7 +1,7 @@
 import type { BrowserStateView, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
 import { Badge } from '../../ui/badge.js'
 
-/** 默认浏览器选择组件，在面板未运行态与浏览器设置页复用；所有实例均以独立持久 Profile 托管启动。 */
+/** 默认浏览器选择组件，在面板未运行态与浏览器设置页复用；展示已探测的候选，能否启动以 Gateway 的限制核验结果为准。 */
 export function BrowserSelector({
   state,
   canOperate,
@@ -22,7 +22,7 @@ export function BrowserSelector({
   const isRunning = ['starting', 'running', 'stopping'].includes(status)
   const isInstalling = Boolean(install && ['downloading', 'verifying', 'extracting'].includes(install.status))
   const disabled = !canOperate || busy || isRunning || isInstalling
-  const selected = browsers.find(item => item.id === selection.browserId) ?? browsers[0]!
+  const selected = browsers.find(item => item.id === selection.browserId)
 
   return (
     <div className={`w-full text-left ${compact ? 'max-w-md space-y-3' : 'space-y-4'}`}>
@@ -33,7 +33,7 @@ export function BrowserSelector({
         </div>
         <div className="grid gap-1.5" role="radiogroup" aria-label="默认浏览器">
           {browsers.map(candidate => {
-            const active = candidate.id === selected.id
+            const active = candidate.id === selected?.id
             return (
               <button
                 key={candidate.id}
@@ -65,7 +65,7 @@ export function BrowserSelector({
       </div>
 
       <p className="text-[11px] leading-relaxed text-muted-foreground">
-        Linux Gateway 在 Selkies 原生 Wayland 合成器中启动 {selected.name}，Profile 保存在 Gateway 数据目录中，重启后保留登录态。
+        {selected ? '共享 Profile 保存在 Gateway 数据目录中。重启后可能需要按网站要求重新登录。' : '请明确选择浏览器。'}
       </p>
     </div>
   )

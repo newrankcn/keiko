@@ -1,0 +1,161 @@
+import { runInNewContext } from 'node:vm'
+import { describe, expect, it, vi } from 'vitest'
+import { MANAGED_BROWSER_VERSION } from '../src/infrastructure/browser/catalog.js'
+import type { BrowserCdpTransport } from '../src/infrastructure/browser/cdp-pipe.js'
+import {
+  CHROME_POLICY, chromeRestrictionVerifier, isolatedChromeArgs, verifyChromePolicy,
+} from '../src/infrastructure/browser/chrome-restrictions.js'
+import type { OwnedBrowserProcess } from '../src/infrastructure/browser/process.js'
+
+const managed = { id: 'managed-chrome', name: 'Chrome', product: 'chrome' as const, managed: true,
+  isSystemDefault: false, version: MANAGED_BROWSER_VERSION }
+const pages = ['chrome://extensions', 'chrome://settings', 'chrome://policy', 'chrome://flags']
+const stores = ['chromewebstore.google.com', 'chrome.google.com/webstore', 'chrome.google.com/extensions']
+const blocked = 'net::ERR_BLOCKED_BY_ADMINISTRATOR'
+
+/** 只提供模拟 Chrome 的固定字段，在隔离的 JS 上下文执行实际谓词，避免用硬编码 true 绕过验证。 */
+function probe() {
+  const controller = new AbortController()
+  const entry = <T>(value: T) => ({ metadata: ['managed'], value })
+  const prefs = {
+    extensions: {
+      management: entry<Record<string, { installation_mode: string }>>({ '*': { installation_mode: 'blocked' } }),
+      ui: { developer_mode: entry(false) },
+      install: { allowlist: entry<string[]>([]), forcelist: entry<Record<string, string>>({}) },
+    },
+    policy: {
+      url_blocklist: entry([...pages, ...stores]), url_allowlist: entry<string[]>([]),
+      incognito_mode_url_allowlist: entry<string[]>([]),
+    },
+  }
+  const registry = [{ location: 'COMPONENT', registry_status: 'ENABLED' }, { location: 'INTERNAL', registry_status: 'DISABLED' }]
+  const options = { close: true, failAt: '', errorText: '', exception: false }
+  let url = ''
+  const navigations: string[] = []
+  let blockedNetwork = false
+  const send = vi.fn(async (method: string, params: Readonly<Record<string, unknown>> = {}, sessionId?: string) => {
+    if (method === 'Target.createTarget') {
+      expect(params).toMatchObject({ background: true, url: 'about:blank' })
+      return { targetId: 'check' }
+    }
+    if (method === 'Target.attachToTarget') {
+      expect(params.targetId).toBe('check')
+      return { sessionId: 'check-session' }
+    }
+    if (method === 'Target.closeTarget') {
+      expect(params.targetId).toBe('check')
+      return { success: options.close }
+    }
+    expect(sessionId).toBe('check-session')
+    if (method === 'Page.navigate') {
+      url = String(params.url)
+      if (url.startsWith('http')) expect(blockedNetwork).toBe(true)
+      navigations.push(url)
+      if (url === options.failAt) return { errorText: options.errorText }
+      if (['chrome://prefs-internals/', 'chrome://extensions-internals/', 'about:blank'].includes(url)) return {}
+      return { errorText: blocked }
+    }
+    if (method === 'Runtime.evaluate') {
+      if (options.exception) return { exceptionDetails: {}, result: { value: true } }
+      const json = url === 'chrome://prefs-internals/' ? prefs : registry
+      const document = { readyState: 'complete', querySelector: () => ({ textContent: JSON.stringify(json) }) }
+      const value: unknown = runInNewContext(String(params.expression), { location: { href: url }, document }, { timeout: 500 })
+      expect(typeof value).toBe('boolean')
+      return { result: { value } }
+    }
+    if (method === 'Page.resetNavigationHistory') {
+      expect(url).toBe('about:blank')
+      return {}
+    }
+    if (method === 'Network.enable') return {}
+    if (method === 'Network.setBlockedURLs') {
+      expect(params.urls).toEqual(expect.arrayContaining(['http://*', 'https://*']))
+      blockedNetwork = true
+      return {}
+    }
+    throw new Error('Unexpected CDP method ' + method)
+  })
+  const cdp = { signal: controller.signal, send: send as BrowserCdpTransport['send'] }
+  return { cdp, controller, prefs, registry, options, navigations, send }
+}
+
+describe('内置 Chrome 的共享限制', () => {
+  it('只读挂载先于 Chrome，策略只覆盖管理目标且不移除已有用户扩展', () => {
+    const args = isolatedChromeArgs('/private/Chrome', ['--remote-debugging-pipe', '--disable-extensions'])
+    expect(args.indexOf('--unshare-user')).toBeGreaterThanOrEqual(0)
+    expect(args.indexOf('--tmpfs')).toBeLessThan(args.indexOf('--file'))
+    expect(args.indexOf('--file')).toBeLessThan(args.indexOf('--remount-ro'))
+    expect(args.indexOf('--remount-ro')).toBeLessThan(args.indexOf('/private/Chrome'))
+    expect(args).not.toContain('--unshare-user-try')
+    expect(JSON.parse(CHROME_POLICY)).toMatchObject({
+      ExtensionSettings: { '*': { installation_mode: 'blocked' } }, ExtensionDeveloperModeSettings: 1,
+      URLBlocklist: [...pages, ...stores],
+    })
+  })
+
+  it('只允许锁定版内置候选进入验证，拒绝同版本自定义路径和握手版本漂移', async () => {
+    const candidate = { executable: '/example/Chrome', view: managed }
+    for (const view of [
+      { ...managed, id: 'custom' }, { ...managed, id: 'chrome' }, { ...managed, managed: false },
+      { ...managed, product: 'edge' as const }, { ...managed, version: '158.0.0.0' },
+    ]) expect(chromeRestrictionVerifier({ ...candidate, view })).toBeUndefined()
+    const verify = chromeRestrictionVerifier(candidate)!
+    const { cdp } = probe()
+    const verifyChrome = vi.fn(() => verifyChromePolicy(cdp))
+    const instance: OwnedBrowserProcess = {
+      signal: cdp.signal, verify: vi.fn(), verifyChromePolicy: verifyChrome, close: vi.fn(),
+    }
+    expect(await verify(instance, '158.0.0.0')).toBeUndefined()
+    expect(verifyChrome).not.toHaveBeenCalled()
+    expect(await verify(instance, managed.version)).toBe(cdp.signal)
+  })
+
+  it('核对全部页面、子页和商店，只有本次进程存活且检查标签已关闭才返回凭据', async () => {
+    const { cdp, controller, navigations, send } = probe()
+    const signal = await verifyChromePolicy(cdp)
+    expect(signal).toBe(controller.signal)
+    expect(navigations).toEqual(expect.arrayContaining([
+      ...pages, 'chrome://settings/privacy', 'chrome://extensions/shortcuts', ...stores.map(host => 'https://' + host + '/'),
+    ]))
+    expect(navigations.at(-1)).toBe('about:blank')
+    expect(send.mock.calls.at(-2)).toEqual(['Page.resetNavigationHistory', {}, 'check-session'])
+    expect(send).toHaveBeenLastCalledWith('Target.closeTarget', { targetId: 'check' })
+    controller.abort()
+    expect(signal?.aborted).toBe(true)
+  })
+
+  it('无法移除检查页的历史时，仍然关闭检查标签并拒绝准入', async () => {
+    const { options, cdp, send } = probe()
+    options.failAt = 'about:blank'
+    options.errorText = 'net::ERR_ABORTED'
+    expect(await verifyChromePolicy(cdp)).toBeUndefined()
+    expect(send).toHaveBeenLastCalledWith('Target.closeTarget', { targetId: 'check' })
+  })
+
+  it.each(['recommended', 'exception', 'forced', 'allowed', 'developer', 'missing', 'site', 'incognito', 'enabled', 'unknown', 'script', 'close'])('%s 不产生准入证明并尝试关闭检查标签', async kind => {
+    const { prefs, registry, options, cdp, send } = probe()
+    if (kind === 'recommended') prefs.extensions.management.metadata = ['recommended']
+    if (kind === 'exception') prefs.extensions.management.value.example = { installation_mode: 'allowed' }
+    if (kind === 'forced') prefs.extensions.install.forcelist.value.example = 'test'
+    if (kind === 'allowed') prefs.extensions.install.allowlist.value.push('test')
+    if (kind === 'developer') prefs.extensions.ui.developer_mode.value = true
+    if (kind === 'missing') prefs.policy.url_blocklist.value.pop()
+    if (kind === 'site') prefs.policy.url_allowlist.value.push('example.test')
+    if (kind === 'incognito') prefs.policy.incognito_mode_url_allowlist.value.push('*')
+    if (kind === 'enabled') registry[1]!.registry_status = 'ENABLED'
+    if (kind === 'unknown') registry[1]!.registry_status = 'UNKNOWN'
+    if (kind === 'script') options.exception = true
+    if (kind === 'close') options.close = false
+    expect(await verifyChromePolicy(cdp)).toBeUndefined()
+    if (kind === 'enabled') expect(send.mock.calls.at(-2)).toEqual(['Page.resetNavigationHistory', {}, 'check-session'])
+    expect(send).toHaveBeenLastCalledWith('Target.closeTarget', { targetId: 'check' })
+  })
+
+  it.each(['', 'net::ERR_BLOCKED_BY_CLIENT', 'net::ERR_FAILED', 'net::ERR_NAME_NOT_RESOLVED'])('商店实际放行或请求失败（%s）都不算管理员策略拦截', async errorText => {
+    const { options, cdp, send } = probe()
+    options.failAt = 'https://chromewebstore.google.com/'
+    options.errorText = errorText
+    expect(await verifyChromePolicy(cdp)).toBeUndefined()
+    expect(send).toHaveBeenLastCalledWith('Target.closeTarget', { targetId: 'check' })
+  })
+})

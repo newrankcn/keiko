@@ -2,11 +2,98 @@
 
 当前画面仅使用 **Selkies 2.3.0 原生 Wayland + WebSockets（H.264 / WebCodecs）**（已移除 `Xvfb`、`FFmpeg` 与 WebRTC/UDP 路径）。Linux x64 原生 Wayland 合成器、WebSocket 视频推流、2 Mbps 单路编码限制与多人自适应、动态视口缩放与提示条隐藏仍待目标 Linux/LXC 实机验收。非 Linux x64 宿主的环境探测返回 `unsupported-platform`，安装和启动均不可用。配置与反代说明见[托管浏览器使用指南](../managed-browser.md)。
 
+## 共享实例 P0–P1 验证记录
+
+已确认有独占的 Linux x64 测试环境，用户通过浏览器安装按钮操作，本地无法 SSH 到目标环境，暂无受控登录站点。具体系统版本、卷、运行身份和真实策略仍待实测。开发机为 macOS arm64，以下自动化使用模拟进程、媒体和策略信号。**已为 Linux x64 锁定版内置 Chrome 接入启动核验，尚未验证目标容器是否满足启动条件。**
+
+### 本地自动化结果（macOS arm64）
+
+- 浏览器相关自动化已覆盖强制偏好来源、扩展状态、管理页与商店拦截错误、检查标签回收。包括安装前后缺少验证能力的准确提示，以及只补显示组件时的安装状态。覆盖候选消失、跨 Gateway 未完成的占用记录、策略验证超时与撤销、停止和退出抢先、租约交接、启动失败后的清理重试、首帧超时与恢复、旧快照兼容及 Web 展示。进程和策略使用替身，未运行真实 Chrome。
+- 协议、Gateway Client、Gateway 和 Web 的源码映射 TypeScript 无输出检查通过；变更的 TypeScript 文件 ESLint 通过。没有执行完整构建或发布门禁。
+- 偏好页脚本在 Node 模拟 DOM 下多次重载，复用同一份内存存储，依次读到「无标记 → 海蓝 → 松绿 → 无标记」，存储拒绝时显示「无法读取」。这一结果只验证页面的读写顺序和错误反馈，无法证明持久卷、Profile 或网站登录的连续性。
+
+### 重启、偏好与登录
+
+使用隔离数据根。在已授权的固定静态测试来源单独提供[偏好与显示页](../../apps/gateway/tests/fixtures/browser-continuity/index.html)，只提供该目录，不公开仓库。固定协议、主机及端口，不使用 file:。首轮选择海蓝或松绿，重载确认，下一轮换色。重启后重新加载同一页面，先读「本次载入时的偏好」再写入。另在授权测试站点按正常流程登录，依据该站点的保持规则和页面状态判断。不得读写、导出认证 Cookie，不记录账号、页面内容、二维码或敏感地址。
+
+记录部署类型、是否同卷同身份、浏览器候选与进程版本、站点保持规则和观测间隔。每轮只改变一项条件。
+
+| 场景 | 页面偏好 | 实际登录 | 复核项 |
+| --- | --- | --- | --- |
+| 主动停止再打开 | 待测 | 待测 | 先 Chrome 后 Selkies，重开使用原候选及共享目录 |
+| 空闲回收后重开 | 待测 | 待测 | 断开所有画面与租约，保留状态订阅，确认 idle |
+| Gateway 正常重启 | 待测 | 待测 | 同数据根、同身份、原选择，确认旧组退出 |
+| 容器重启 | 待测 | 待测 | 同卷、同身份和权限 |
+| 重建并挂回原卷 | 待测 | 待测 | 同候选、复用原目录 |
+| 临时新卷对照 | 待测 | 待测 | 新目录不应有原标记，不覆盖原卷 |
+| Chrome 异常退出 | 待测 | 待测 | 旧组未退出禁止重开，标注可能未落盘的改动 |
+| Selkies 中断 | 待测 | 待测 | 旧连接失效，主动重开；原生恢复提示与共享标签须实测 |
+| 站点主动撤销 | 待测 | 待测 | 固定原卷与候选，核对是否只有登录失效 |
+
+没有真实站点丢失的复现或修复结论。两项都丢失先核对挂载、权限、选择和关闭顺序；仅登录失效时查有效期和撤销。逐例补记复现步骤、预期、实测、原因（可未知）、修复和复测。目录复用、Gateway 选择偏好、临时探针 localStorage 结果不能作登录证据。
+
+### Linux 非默认启动参数决策表
+
+按 `buildManagedBrowserLaunchArgs()` 核对。A 为现有参数；B 每轮只减少一项或不可分的一组。固定 Chrome 159.0.8154.58、Selkies 2.3.0、主机、网络、视口和受控页。每轮记录与原生窗口差异，复测启动、弹窗、输入、滚动拖动、后台恢复、画面、共享限制及上述重启矩阵。**所有 A/B 实机对照均待测，未删除任何参数**。各项回退均为恢复表内 A 参数、原条件及原值，在同一候选上重开复测。
+
+| A 参数 | 结论 | 依赖或对照重点 |
+| --- | --- | --- |
+| `--user-data-dir` | 保留 | 私有共享持久目录，避免使用日常浏览器数据 |
+| `--remote-debugging-pipe` | 保留 | 内部版本握手和关闭，不开放调试端口 |
+| `--no-first-run` | 待验证 | 新建目录的首次引导是否遮挡窗口 |
+| `--no-default-browser-check` | 待验证 | 默认浏览器提示与同机影响 |
+| `--disable-sync` | 保留 | 共享环境避免同步个人浏览器数据 |
+| `--disable-extensions` | 新增，待实测 | 启动时限制已有用户扩展，结合机器策略、扩展状态检查；核实必要内置组件和登录流程 |
+| `--disable-breakpad` | 待验证 | 崩溃诊断与隐私，禁止外传 |
+| `--disable-background-mode` | 保留 | 末窗关闭、进程组退出和占用释放 |
+| `--disable-infobars` | 待验证 | 正式版提示条、对话框与安全提示 |
+| `--test-type=gpu` | 待验证 | 正式版界面、页面合成与站点行为 |
+| `--disable-backgrounding-occluded-windows` | 待验证 | 遮挡后恢复与帧率 |
+| `--disable-renderer-backgrounding` | 待验证 | 后台切换延迟与 CPU |
+| `--disable-background-timer-throttling` | 待验证 | 后台计时和资源使用 |
+| `--disable-ipc-flooding-protection` | 待验证 | 优先对照恢复默认 IPC 保护后的连续输入 |
+| `--window-size=W,H` | 保留 | 匹配合成器确认的初始尺寸 |
+| `--ozone-platform=wayland` | 保留 | Linux 原生 Wayland 窗口 |
+| `--disable-dev-shm-usage` | 待验证 | 容器共享内存、临时磁盘与崩溃行为 |
+| `--password-store=basic` | 待验证 | 无桌面密钥环时的存储保护和兼容性；仅隔离数据 |
+| `--start-maximized` | 待验证 | 与 Selkies WM 最大化对照，核对弹窗 |
+| `--no-sandbox`、`--disable-setuid-sandbox` | 待验证 | 原有非 root 受限环境回退组合；单独评估恢复默认沙箱，不扩大降级条件 |
+| `about:blank` | 保留 | 初始空白页，不指定业务网址或强制恢复 |
+
+### 一键安装和原生策略：代码核对（无需 SSH）
+
+1. 在「状态与诊断」读取安装记录、下次启动目标和共享限制。安装器按缺失组件规划下载；仅补 Selkies 时沿用已有浏览器。本轮确实安装 Chrome 且复检发现内置候选时才自动选中它。DEB 只提取程序文件，不执行系统安装脚本。安装成功不证明共享策略生效。
+2. Chrome 159.0.8154.58 的 [Linux 文件策略目录](https://github.com/chromium/chromium/blob/159.0.8154.58/components/policy/core/common/policy_paths.cc#L12-L22)按产品确定。[策略加载器](https://github.com/chromium/chromium/blob/159.0.8154.58/chrome/browser/policy/chrome_browser_policy_connector.cc#L388-L396)使用机器作用域，[命令行策略提供器](https://github.com/chromium/chromium/blob/159.0.8154.58/components/policy/core/common/command_line_policy_provider.cc#L21-L37)在 Linux 返回空。私有安装、独立 Profile 和 Wayland 都不会使文件策略只对一个进程生效。
+3. 默认 Gateway 只对锁定版内置 Chrome 启用核验。缺少非特权隔离能力或存在主机策略冲突时，在创建合成器前拒绝启动。安装按钮只负责程序文件，不能修复宿主条件。
+
+**已接入，待 Linux 实测**：检查普通账号、系统非特权 `/usr/bin/bwrap`、可信 `/etc/opt` 和既有管理配置，在独立用户及挂载命名空间内试挂载。启动时由专用管道传入 `ExtensionSettings`、`ExtensionDeveloperModeSettings` 和 `URLBlocklist`，策略仅写入该挂载命名空间的临时文件系统并以只读方式提供。不会改宿主策略或调整部署。
+
+版本握手后通过后台检查标签核对强制偏好、例外和扩展状态。管理页、代表性子页和商店必须返回管理员阻止错误；核验结束后仅将检查标签切回空白页、清理其导航历史并关闭，不修改用户标签。普通网络失败、检测异常、超时或检查标签清理失败均拒绝接管。实测时需检查撤销关闭标签与崩溃恢复是否带回检查页。结果仅绑定本次进程。真实浏览器需另测命名空间与沙箱兼容、既有扩展、同机对照和下表全部入口。
+
+### 原生限制与隔离
+
+系统级文件策略可能影响同机其他 Chrome。独立 Profile、容器标记、安装和握手不能作为隔离与强制执行证明。优先在已有专用环境验证作用域、策略先于扩展加载和恢复生效、限制失效立即撤销。若只有共用主机，备选为经确认的专用容器或实例级文件系统隔离；变更部署方式前另行确认。Gateway 不提权、不写主机级策略。
+
+先核实锁定内置 Chrome 的 ExtensionSettings、扩展开发者模式、内部页面专用策略和精确 URL 规则。对系统 Chrome、Chromium、Edge 和自定义路径分别建表。全新和已有 Profile 分开测，每行覆盖原生菜单、地址栏、快捷键、链接、新窗口、存量与恢复标签。已有用户扩展不得运行，不删除数据；内置组件仍可用。
+
+| 实机目标 | 可见 | 可打开 | 可执行 | 重启或交接后 |
+| --- | --- | --- | --- | --- |
+| 新旧扩展商店、安装与本地加载 | 待测 | 待测 | 待测 | 待测 |
+| 扩展启停、卸载、配置、工具栏和既有扩展 | 待测 | 待测 | 待测 | 待测 |
+| `chrome://extensions` 及子页 | 待测 | 待测 | 待测 | 待测 |
+| `chrome://settings` 及子页 | 待测 | 待测 | 待测 | 待测 |
+| `chrome://policy` 及子页 | 待测 | 待测 | 待测 | 待测 |
+| `chrome://flags` 及子页 | 待测 | 待测 | 待测 | 待测 |
+| 普通 HTTPS、相同字样的正常路径、登录、二维码和标签切换 | 待测 | 待测 | 待测 | 待测 |
+| 同机未托管浏览器的策略、设置、扩展及数据不变 | 待测 | 待测 | 待测 | 待测 |
+
+原生菜单可见不代表操作成功。分别验证策略冲突、强制安装、例外、缺失、撤销和恢复失败，不允许自动换用未验证候选。核对可信时间与受控 HTTPS 有效、过期、不受信三组证书，保留原生警告。用偏好与显示页核对页面语言、时区、中文字体、Canvas、滚动更新、服务端首帧和本地解码。
+
 ## Selkies 2.3.0 原生 Wayland WebSockets 验收清单
 
 本地测试通过 Unix socket 上的模拟 Selkies（含 `wayland-0` 套接字就绪、`/api/health`、`/api/websockets` `0x04` 视频帧、`CLIENT_FRAME_ACK`、按人数更新编码上限 `vb,<kbps>` 与动态 `r,<W>x<H>`）覆盖鉴权、帧打包与资源回收。下列实机结果尚待填写。
 
-1. 在目标 Linux x64 / LXC 上以普通用户启动 Gateway。确认无需配置 `publicIp`、无需开放 UDP 端口、无需 `Xvfb` 或 `FFmpeg` 即可通过环境探测。确认启动时先创建 Selkies 原生 Wayland 合成器及内置单应用锁定窗口管理器（`--wayland=true --wm=true --desktop=false|locked --wm-maximize=true|locked --wm-decorations=false --wm-menus=false --wm-keybinds=false`，产出 `wayland-0`）再拉起原生 Chrome（`--ozone-platform=wayland --start-maximized --disable-infobars --test-type=gpu`），停止、空闲回收和 Gateway 退出后按“先 Chrome 后 Selkies”顺序释放资源及进程。
+1. 在已验证策略隔离的 Linux x64 / LXC 上以普通用户启动 Gateway。确认无需配置 `publicIp`、无需开放 UDP 端口、无需 `Xvfb` 或 `FFmpeg` 即可通过环境探测。确认启动时先创建 Selkies 原生 Wayland 合成器及内置单应用锁定窗口管理器（`--wayland=true --wm=true --desktop=false|locked --wm-maximize=true|locked --wm-decorations=false --wm-menus=false --wm-keybinds=false`，产出 `wayland-0`）再拉起原生 Chrome（`--ozone-platform=wayland --start-maximized --disable-infobars --test-type=gpu`），停止、空闲回收和 Gateway 退出后按“先 Chrome 后 Selkies”顺序释放资源及进程。
 2. 在外网通过纯 HTTPS/WSS 打开工作台。检查初始启动按面板尺寸初始化视口、单行精简控制栏正常展示、Chrome 原生标签栏/地址栏/右键菜单/翻译气泡等均能直接点击与关闭、WebCodecs H.264 画面及原生 PNG 光标位图正常；展开「视频流」核对帧率、接收码率、单路上限与总出口预算（固定 5 Mbps）。拖动右侧栏宽度或切换「展开大视图」时确认远端分辨率平滑自适应且不中断连接、不闪黑，点击坐标在各种尺寸下均准确命中目标；切换为固定缩放倍率（如 100%）时确认不再改动远端分辨率。
 3. 核对启动参数 `--video-bitrate=2000,400-2000`。1～2 人观看时单路上限均为 2.00 Mbps，3 人时为 1.47 Mbps（1466 kbps），退回两人及切换控制连接后恢复到 2.00 Mbps。连续滚动时记录实际接收码率和短时峰值，区分关键帧、测速填充和编码上限。验证中文 IME 输入（`co,end`）、`Cmd/Ctrl+C` 纯文本复制回本地与 `Cmd/Ctrl+V` 纯文本粘贴，并确认只读观众不接收剪贴板内容、图片/二进制剪贴板被禁用。
 4. 用两个账号同时观看并交接，确认只读者不能输入且调整自己侧栏宽度不会改动远端分辨率。移除一人的观看权限或退出登录，确认该客户端收不到新画面，另一客户端仍能观看。复测慢连接加入时的清晰度与操作体验。

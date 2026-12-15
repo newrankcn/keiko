@@ -98,6 +98,10 @@ it.skipIf(process.platform === 'win32')('零配置探测版本与路径，拉起
     const missing = await detectSelkies({ settings })
     expect(missing.issues).toEqual(['selkies-not-found'])
     const header = '#!' + process.execPath + '\n'
+    await writeFile(executablePath, header, { mode: 0o700 })
+    expect(await detectSelkies({ settings })).toMatchObject({
+      issues: ['selkies-probe-failed'], diagnostics: { version: null, versionFailure: 'empty' },
+    })
     await writeFile(executablePath, header + "console.log('selkies 2.2.0 (test)')", { mode: 0o700 })
     expect((await detectSelkies({ settings })).issues).toEqual(['selkies-version-unsupported'])
     const wsModulePath = createRequire(createRequire(import.meta.url).resolve('@fastify/websocket')).resolve('ws')
