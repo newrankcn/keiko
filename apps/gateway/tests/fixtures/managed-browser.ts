@@ -1,17 +1,15 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { PassThrough } from 'node:stream'
 import { vi } from 'vitest'
 import type {
   BrowserCandidateView, BrowserEnvironmentDiagnostics, BrowserEnvironmentIssue,
   BrowserProduct, BrowserViewport,
 } from '@keiko/protocol/gateway'
-import { BrowserCdpPipe } from '../../src/infrastructure/browser/cdp-pipe.js'
 import type { BrowserDiscovery } from '../../src/infrastructure/browser/environment.js'
 import { ManagedBrowser, type ManagedBrowserHost } from '../../src/infrastructure/browser/managed-browser.js'
-import type { LaunchManagedBrowserOptions } from '../../src/infrastructure/browser/process.js'
-import type { BrowserMedia } from '../../src/infrastructure/browser/selkies-stream.js'
+import type { LaunchManagedBrowserOptions, OwnedBrowserProcess } from '../../src/infrastructure/browser/process.js'
+import type { BrowserMedia, MediaControlEventCallbacks } from '../../src/infrastructure/browser/selkies-stream.js'
 import { resolveStoragePaths } from '../../src/infrastructure/storage-path.js'
 
 export const fixtureExecutable = '/example/Chrome'
@@ -36,25 +34,17 @@ const environment: BrowserEnvironmentDiagnostics = {
   issues: [],
 }
 
-/** 构造模拟 CDP 管道连接，无需安装或启动真实浏览器。 */
-function createMockCdpPipe(commands: Array<{ id: number; method: string; sessionId?: string; params?: unknown }>) {
-  const outgoing = new PassThrough()
-  const incoming = new PassThrough()
-  const send = (value: object) => incoming.write(Buffer.from(JSON.stringify(value) + '\0'))
-  outgoing.on('data', (raw: Buffer) => {
-    const command = JSON.parse(raw.subarray(0, -1).toString()) as (typeof commands)[number]
-    commands.push(command)
-    const { id, method, sessionId } = command
-    const result = method === 'Target.getTargets'
-      ? { targetInfos: [{ type: 'page', targetId: 'page', url: 'about:blank' }] }
-      : method === 'Target.attachToTarget' ? { sessionId: 'page-session' } : {}
-    queueMicrotask(() => send({ id, sessionId, result }))
-  })
-  return new BrowserCdpPipe(outgoing, incoming)
+/** 测试用可触发退出的托管浏览器进程句柄。 */
+export interface MockOwnedBrowserProcess extends OwnedBrowserProcess {
+  readonly abort: (reason?: unknown, detail?: Readonly<Record<string, unknown>>) => void
 }
 
-/** 构造默认 Selkies 原生 Wayland 媒体替身，支持启动视口与动态 resize。 */
-export function createMockBrowserMedia(initialViewport: BrowserViewport): BrowserMedia {
+/** 构造默认 Selkies 原生 Wayland 媒体替身，支持启动视口、输入收集、事件回调与动态 resize。 */
+export function createMockBrowserMedia(
+  initialViewport: BrowserViewport,
+  inputCommands: string[] = [],
+  onControlCallbacks?: (callbacks?: MediaControlEventCallbacks) => void,
+): BrowserMedia {
   let viewport = { width: initialViewport.width, height: initialViewport.height }
   return {
     async start() {
@@ -69,6 +59,12 @@ export function createMockBrowserMedia(initialViewport: BrowserViewport): Browse
       callbacks.onStats?.({ type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1 })
       return { ackFrame: () => undefined, close: () => undefined }
     },
+    setControlEventCallbacks(callbacks) {
+      onControlCallbacks?.(callbacks)
+    },
+    async sendInput(commands) {
+      inputCommands.push(...commands)
+    },
     async resize(next) {
       viewport = { width: next.width, height: next.height }
       return viewport
@@ -79,7 +75,7 @@ export function createMockBrowserMedia(initialViewport: BrowserViewport): Browse
   }
 }
 
-/** 用生产 CDP 管道、模拟 Selkies 原生 Wayland 媒体和页面会话收发固定消息，隔离临时数据根目录。 */
+/** 构造模拟浏览器进程与 Selkies 原生 Wayland 媒体替身，隔离临时数据根目录。 */
 export function createManagedBrowserFixture(
   settings?: ConstructorParameters<typeof ManagedBrowser>[1],
   options?: {
@@ -100,20 +96,30 @@ export function createManagedBrowserFixture(
     interactive: true,
   }
   const discover = vi.fn(async (): Promise<BrowserDiscovery> => defaultDiscovery)
-  const cleanup = vi.fn(async (_cdp: BrowserCdpPipe) => undefined)
-  const verify = vi.fn(async (_cdp: BrowserCdpPipe) => undefined)
-  const commands: Array<{ id: number; method: string; sessionId?: string; params?: unknown }> = []
+  const cleanup = vi.fn(async () => undefined)
+  const verify = vi.fn(async () => undefined)
+  const inputCommands: string[] = []
+  let controlCallbacks: MediaControlEventCallbacks | undefined
   const launch = vi.fn((
     _paths: unknown,
     _executable: string,
     _product: BrowserProduct,
     _launchOptions?: LaunchManagedBrowserOptions,
-  ) => {
-    const cdp = createMockCdpPipe(commands)
+  ): MockOwnedBrowserProcess => {
+    const controller = new AbortController()
+    let failureDetail: Readonly<Record<string, unknown>> | undefined
     return {
-      cdp,
-      verify: () => verify(cdp),
-      close: async () => { cdp.close(); await cleanup(cdp) },
+      signal: controller.signal,
+      get failureDetail() { return failureDetail },
+      abort(reason = new Error('Chrome 调试管道已关闭'), detail: Readonly<Record<string, unknown>> = { stage: 'closed' }) {
+        failureDetail = detail
+        if (!controller.signal.aborted) controller.abort(reason)
+      },
+      verify: () => verify(),
+      close: async () => {
+        if (!controller.signal.aborted) controller.abort(new Error('closed'))
+        await cleanup()
+      },
     }
   })
   let failMedia: ((issue?: BrowserEnvironmentIssue) => void) | undefined
@@ -121,7 +127,7 @@ export function createManagedBrowserFixture(
     failMedia = (issue = 'video-capture-failed') => failed(issue)
     return options?.createMedia
       ? options.createMedia(target, initialViewport, failed)
-      : createMockBrowserMedia(initialViewport)
+      : createMockBrowserMedia(initialViewport, inputCommands, callbacks => { controlCallbacks = callbacks })
   }
   const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot }), settings, {
     discover, launch, createMedia,
@@ -130,7 +136,9 @@ export function createManagedBrowserFixture(
     if (ownRoot) rmSync(ownRoot, { recursive: true, force: true })
   }
   return {
-    browser, discover, launch, cleanup, verify, commands, environment, dataRoot, dispose,
+    browser, discover, launch, cleanup, verify, inputCommands, environment, dataRoot, dispose,
     failVideo: (issue?: BrowserEnvironmentIssue) => failMedia?.(issue),
+    emitCursor: (cursor: Parameters<NonNullable<MediaControlEventCallbacks['onCursor']>>[0]) => controlCallbacks?.onCursor?.(cursor),
+    emitClipboard: (text: string) => controlCallbacks?.onClipboard?.(text),
   }
 }

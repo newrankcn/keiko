@@ -32,15 +32,12 @@ export interface DesktopPreferences {
   rail: Record<'projects' | 'sessions', RailListPreferences>
   /** 宽屏模式下左侧边栏的用户偏好宽度（px）。 */
   leftSidebarWidth?: number
-  /** 网页标签提示默认只展示站点；启用时展示完整网址。 */
-  browserTabShowFullUrl: boolean
   /** 当前实例尚未启用内置用户时，是否已明确选择跳过初始化向导、暂以单机模式继续。 */
   setupSkipped?: boolean
 }
 
 const DEFAULT_DESKTOP_PREFERENCES: DesktopPreferences = {
   version: 1,
-  browserTabShowFullUrl: false,
   thinkingSelections: {},
   rail: {
     projects: { pinnedIds: [], orderedIds: [] },
@@ -82,7 +79,6 @@ export function loadDesktopPreferences(
       sessions: normalizeRailListPreferences(isRecord(parsed.rail) ? parsed.rail.sessions : undefined),
     },
     leftSidebarWidth: normalizeLeftSidebarWidth(parsed.leftSidebarWidth),
-    browserTabShowFullUrl: parsed.browserTabShowFullUrl === true,
     setupSkipped: parsed.setupSkipped === true ? true : undefined,
   }
 }
@@ -153,18 +149,6 @@ export function rememberSetupSkipped(
     delete preferences.setupSkipped
   }
   saveDesktopPreferences(preferences, storage, instanceId)
-}
-
-/** 保存当前实例的标签提示偏好，返回本地存储是否写入成功。 */
-export function rememberBrowserTabShowFullUrl(
-  show: boolean,
-  storage: DesktopPreferenceStorage | undefined = resolveBrowserStorage(),
-  instanceId: string | undefined = getGatewayInstanceId(),
-): boolean {
-  if (!storage || !instanceId) return false
-  const preferences = loadDesktopPreferences(storage, instanceId)
-  preferences.browserTabShowFullUrl = show
-  return saveDesktopPreferences(preferences, storage, instanceId)
 }
 
 /** 删除 Session 后清理侧栏偏好和失效的活跃选择。 */

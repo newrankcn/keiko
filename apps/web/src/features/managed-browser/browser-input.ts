@@ -5,7 +5,7 @@ const WHEEL_LINE_PIXELS = 40
 const WHEEL_DELTA_LIMIT = 10_000
 const IME_ENTER_GUARD_MS = 80
 
-const MAC_TO_CTRL_SHORTCUT_CODES = new Set(['KeyA', 'KeyC', 'KeyX', 'KeyZ', 'KeyY', 'KeyF'])
+const MAC_TO_CTRL_SHORTCUT_CODES = new Set(['KeyA', 'KeyC', 'KeyX', 'KeyZ', 'KeyY', 'KeyF', 'KeyL', 'KeyR'])
 
 /** 合并后的单批滚轮输入，坐标取本批最新位置，位移为累加值。 */
 export interface CoalescedWheelInput {

@@ -9,7 +9,6 @@ import { BROWSER_VIEWPORT_DEFAULT, type BrowserProduct, type BrowserViewport } f
 import type { StoragePaths } from '../storage-path.js'
 import { BrowserAccessError } from './access.js'
 import { BrowserCdpPipe } from './cdp-pipe.js'
-import type { BrowserCdpTransport } from './cdp-pipe.js'
 import { detectLinuxSandboxPolicy } from './environment.js'
 import type { WaylandBrowserDisplay } from './selkies-stream.js'
 
@@ -21,9 +20,12 @@ export interface BrowserDiagnosticLogger {
   log(level: 'debug' | 'info' | 'warn' | 'error', component: string, message: string, extra?: unknown): void
 }
 
-/** 托管进程所有者；确认整组退出后释放持久 Profile 占用。 */
+/** 托管进程所有者；通过内部管道确认启动与优雅退出，确认整组退出后释放持久 Profile 占用。 */
 export interface OwnedBrowserProcess {
-  readonly cdp: BrowserCdpTransport
+  /** 进程退出或内部控制通道中断时触发。 */
+  readonly signal: AbortSignal
+  /** 内部通道异常时的可选脱敏诊断详情，仅写服务端日志。 */
+  readonly failureDetail?: Readonly<Record<string, unknown>>
   verify(): Promise<void>
   close(): Promise<void>
 }
@@ -40,7 +42,6 @@ export interface BuildBrowserLaunchArgsOptions {
   readonly platform: NodeJS.Platform
   readonly profilePath: string
   readonly viewport?: BrowserViewport
-  readonly kiosk?: boolean
   readonly disableSandbox?: boolean
 }
 
@@ -107,21 +108,19 @@ function attachBoundedStderr(stream: Readable | null | undefined): BoundedStderr
   }
 }
 
-/** 构造受管浏览器命令行参数；Linux 使用原生 Wayland 后端并隐藏原生顶栏与提示条，沙箱受限时按策略回退 `--no-sandbox`。 */
+/** 构造受管浏览器命令行参数；Linux 使用原生 Wayland 后端以最大化原生界面运行（保留标签栏与地址栏），沙箱受限时按策略回退 `--no-sandbox`。 */
 export function buildManagedBrowserLaunchArgs(options: BuildBrowserLaunchArgsOptions): string[] {
   const viewport = options.viewport ?? BROWSER_VIEWPORT_DEFAULT
   const linuxArgs = options.platform === 'linux'
     ? [
-        '--ozone-platform=wayland', '--disable-dev-shm-usage', '--password-store=basic',
-        // 原生 Wayland 下隐藏浏览器原生顶栏，使合成器输出与网页 CSS 视口 1:1 对齐并跟随动态 resize。
-        ...(options.kiosk ? ['--kiosk'] : []),
+        '--ozone-platform=wayland', '--disable-dev-shm-usage', '--password-store=basic', '--start-maximized',
         ...(options.disableSandbox ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
       ]
     : []
   return [
     `--user-data-dir=${options.profilePath}`, '--remote-debugging-pipe', '--no-first-run',
     '--no-default-browser-check', '--disable-sync', '--disable-breakpad', '--disable-background-mode',
-    // 消除 Chrome for Testing 与 --no-sandbox 顶部提示条，避免占用视口顶部导致点击坐标纵向偏移。
+    // 消除 Chrome for Testing 与 --no-sandbox 顶部提示条，避免干扰原生界面展示。
     '--disable-infobars', '--test-type=gpu',
     // 防止有头窗口被遮挡或非聚焦时降频，保证滚轮/动画与合成器维持稳定帧率。
     '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
@@ -289,7 +288,6 @@ export async function launchManagedBrowser(
     platform: process.platform,
     profilePath,
     viewport: { width: waylandDisplay.width, height: waylandDisplay.height },
-    kiosk: true,
     disableSandbox,
   })
 
@@ -349,7 +347,8 @@ export async function launchManagedBrowser(
   const exited = () => rootExited && (pid === undefined || !groupExists(pid))
 
   return {
-    cdp,
+    signal: cdp.signal,
+    get failureDetail() { return cdp.failureDetail },
     async verify() {
       try {
         if (pid === undefined) throw processFailed()

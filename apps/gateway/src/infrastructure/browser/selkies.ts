@@ -12,7 +12,8 @@ import {
 } from './process.js'
 import {
   computeSelkiesPerViewerBitrateKbps, MIN_VIDEO_BITRATE_KBPS, SelkiesStreamBridge,
-  type BrowserMedia, type MediaViewer, type MediaViewerCallbacks, type WaylandBrowserDisplay,
+  type BrowserMedia, type MediaControlEventCallbacks, type MediaViewer, type MediaViewerCallbacks,
+  type WaylandBrowserDisplay,
 } from './selkies-stream.js'
 
 const MAX_OUTPUT_DIAGNOSTIC_CHARS = 4096
@@ -91,7 +92,7 @@ function attachBoundedOutput(
   }
 }
 
-/** 启动时即限制编码器的初始值与可调范围，不能等首位观看者连接后再降码率。 */
+/** 启动时即启用内置 Wayland 窗口管理器（单应用最大化锁定）、原生光标与纯文本剪贴板，并限制初始码率范围。 */
 export function selkiesArgs(socketPath: string): string[] {
   const maxKbps = computeSelkiesPerViewerBitrateKbps(1)
   return [
@@ -99,9 +100,13 @@ export function selkiesArgs(socketPath: string): string[] {
     // 提高动态画面采集目标以缩短拖动反馈间隔，仍受既有总码率与拥塞控制约束。
     '--encoder=h264enc', '--framerate=60-60', `--video-bitrate=${maxKbps},${MIN_VIDEO_BITRATE_KBPS}-${maxKbps}`, '--rate-control-mode=cbr',
     '--congestion-control=true', '--use-paint-over-quality=true', '--video-paintover-crf=18',
-    '--wayland=true', '--wayland-socket-index=0', '--wm=false', '--desktop=false', '--session-switch=false',
+    '--wayland=true', '--wayland-socket-index=0',
+    // 启用 Selkies 内置 Wayland 窗口管理器，将原生 Chrome 锁定为最大化单应用，关闭桌面外壳、WM 边框、菜单与快捷键。
+    '--wm=true', '--desktop=false|locked', '--session-switch=false',
+    '--wm-maximize=true|locked', '--wm-decorations=false', '--wm-menus=false', '--wm-keybinds=false',
     '--enable-resize=true', '--second-screen=false|locked',
-    '--enable-cursors=false|locked', '--enable-clipboard=false', '--enable-binary-clipboard=false|locked',
+    // 开启原生 Wayland 光标与纯文本剪贴板（由 Gateway 按活跃租约门控），禁用二进制/图片剪贴板。
+    '--enable-cursors=true', '--enable-clipboard=true', '--enable-binary-clipboard=false|locked',
     '--file-transfers=none', '--gamepad-enabled=false|locked', '--command-enabled=false|locked', '--printing-enabled=false|locked',
     '--enable-sharing=true', '--enable-shared=true', '--enable-collab=false|locked',
     '--audio-enabled=false|locked', '--microphone-enabled=false|locked', '--webcam-enabled=false|locked',
@@ -241,6 +246,15 @@ export class SelkiesMedia implements BrowserMedia {
   attachViewer(callbacks: MediaViewerCallbacks): MediaViewer {
     if (!this.bridge || !this.ready || this.stopping || this.exited) throw new Error('Selkies unavailable')
     return this.bridge.attachViewer(callbacks)
+  }
+
+  setControlEventCallbacks(callbacks?: MediaControlEventCallbacks): void {
+    this.bridge?.setControlEventCallbacks(callbacks)
+  }
+
+  async sendInput(commands: readonly string[]): Promise<void> {
+    if (!this.bridge || !this.ready || this.stopping || this.exited) throw new Error('Selkies unavailable')
+    await this.bridge.sendInput(commands)
   }
 
   async resize(viewport: BrowserViewport): Promise<BrowserViewport> {

@@ -85,8 +85,9 @@ it('单路画面连接接收 H.264 二进制帧、测速填充包、文本事件
   }))
   const stream = await gateway.connectManagedBrowser(input, { ...handlers, onCursor, onFrame, onPadding, onStats })
 
-  StreamSocket.current.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'cursor', cursor: 'pointer' }) }))
-  expect(onCursor).toHaveBeenCalledExactlyOnceWith('pointer')
+  const cursorImage = { pngBase64: 'iVBORw0KGgo=', width: 24, height: 24, hotX: 4, hotY: 2, handle: 42 }
+  StreamSocket.current.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'cursor', cursor: cursorImage }) }))
+  expect(onCursor).toHaveBeenCalledExactlyOnceWith(cursorImage)
 
   StreamSocket.current.dispatchEvent(new MessageEvent('message', {
     data: JSON.stringify({ type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1 }),

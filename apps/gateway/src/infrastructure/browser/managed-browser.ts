@@ -134,10 +134,7 @@ export class ManagedBrowser {
         : environment,
       selection: this.selection,
       owner: session?.access.owner ?? { kind: 'idle', epoch: this.epochs.leaseEpoch },
-      page: session?.page ?? {
-        epoch: 0, activeTabId: null, tabs: [], viewport: null, dialog: null,
-        loading: false, canGoBack: false, canGoForward: false,
-      },
+      page: session?.page ?? { epoch: 0, viewport: null },
       viewerCount: session?.access.viewerCount ?? 0,
       install: this.installSnapshot(),
     }
@@ -512,7 +509,6 @@ export class ManagedBrowser {
         logger: this.logger,
       })
       const session = new BrowserPageSession(
-        process.cdp,
         () => this.publish(),
         {
           viewport: { width: waylandDisplay.width, height: waylandDisplay.height },
@@ -525,12 +521,12 @@ export class ManagedBrowser {
       this.current = owner
       preOwnedMedia = undefined
 
-      process.cdp.signal.addEventListener('abort', () => {
+      process.signal.addEventListener('abort', () => {
         if (this.current === owner && this.status === 'running' && !owner.failed && !this.stopping) {
-          const reason: unknown = process.cdp.signal.reason
-          this.logger?.log('error', 'ManagedBrowser', '托管浏览器调试通道运行中断开，正在回收实例', {
+          const reason: unknown = process.signal.reason
+          this.logger?.log('error', 'ManagedBrowser', '托管浏览器进程运行中异常退出，正在回收实例', {
             reason: reason instanceof Error ? reason.message : String(reason ?? 'unknown'),
-            ...(process.cdp.failureDetail ? { detail: process.cdp.failureDetail } : {}),
+            ...(process.failureDetail ? { detail: process.failureDetail } : {}),
           })
         }
         failed()

@@ -1,7 +1,17 @@
-import { normalizeBrowserViewport, type BrowserViewport } from '@keiko/protocol/gateway'
+import { normalizeBrowserViewport, type BrowserCursorImage, type BrowserViewport } from '@keiko/protocol/gateway'
 
-/** 浏览器面板运行态顶栏固定总高度（36px 标签栏 + 40px 地址栏），用于在未启动时估算舞台高度。 */
-export const BROWSER_PANEL_CHROME_HEIGHT = 76
+/** 浏览器面板运行态单行控制栏固定高度（36px），用于在未启动时估算舞台高度。 */
+export const BROWSER_PANEL_CHROME_HEIGHT = 36
+
+/**
+ * 将 Selkies 原生 Wayland 光标位图格式化为前端 Canvas 可用的 CSS `cursor` 值。
+ * 未收到光标时回退 `default`；`handle === 0` 或空位图映射为 `none`。
+ */
+export function formatBrowserCursorCss(cursor: BrowserCursorImage | null | undefined): string {
+  if (!cursor) return 'default'
+  if (cursor.handle === 0 || !cursor.pngBase64 || cursor.width <= 0 || cursor.height <= 0) return 'none'
+  return `url("data:image/png;base64,${cursor.pngBase64}") ${cursor.hotX} ${cursor.hotY}, auto`
+}
 
 /** 舞台尺寸变化达到该像素阈值后才发起远端视口同步，避免微抖动触发冗余重绘。 */
 export const BROWSER_RESIZE_MIN_DELTA = 4

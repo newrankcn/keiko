@@ -1,24 +1,20 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { BrowserStateView, InstallManagedBrowserInput, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
 import { Globe } from 'lucide-react'
 import { useAuth } from '../../features/auth/usePermission.js'
 import { BrowserEnvironmentDetails, browserProcessLabels } from '../../features/managed-browser/BrowserDiagnostics.js'
 import { BrowserInstallCard } from '../../features/managed-browser/BrowserInstallCard.js'
 import { BrowserSelector } from '../../features/managed-browser/BrowserSelector.js'
-import { setBrowserTabShowFullUrl, useBrowserTabShowFullUrl } from '../../features/managed-browser/useBrowserTabUrlPreference.js'
 import { gatewayClient, isGatewayAuthenticationError } from '../../models/gateway/api.js'
 import { Badge } from '../../ui/badge.js'
 import { Button } from '../../ui/button.js'
 
-/** 浏览器设置按需读取 Gateway 诊断并订阅状态流，支持管理内置托管浏览器与标签显示偏好。 */
+/** 浏览器设置按需读取 Gateway 诊断并订阅状态流，支持管理内置托管浏览器与默认浏览器选择。 */
 export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettings }: {
   onAuthenticationRequired: () => void
   onOpenRoleSettings?: () => void
 }) {
   const { hasPermission } = useAuth()
-  const showFullUrl = useBrowserTabShowFullUrl()
-  const preferenceId = useId()
-  const [preferenceError, setPreferenceError] = useState(false)
   const [state, setState] = useState<BrowserStateView>()
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
@@ -97,7 +93,7 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
     <div className="mx-auto w-full max-w-3xl space-y-8 px-4 py-6 sm:px-8 sm:py-10">
       <header>
         <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">浏览器</h1>
-        <p className="mt-2 text-sm text-muted-foreground">查看共享浏览器的运行状态，管理内置托管浏览器与网页标签显示偏好。</p>
+        <p className="mt-2 text-sm text-muted-foreground">查看共享浏览器的运行状态，管理内置托管浏览器与默认浏览器选择。</p>
       </header>
 
       <section aria-label="状态与诊断" className="space-y-3">
@@ -157,25 +153,6 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
           </div>
         </section>
       )}
-
-      <section>
-        <h2 className="border-b border-border pb-3 text-sm font-semibold">网页标签</h2>
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border py-4">
-          <div className="min-w-0 flex-1 basis-48">
-            <p id={preferenceId} className="text-sm font-medium">在标签提示中显示完整网址</p>
-            <p id={`${preferenceId}-description`} className="mt-1 text-xs text-muted-foreground">
-              关闭后，鼠标悬停时显示站点和非默认端口。地址栏始终显示当前标签的完整网址。
-            </p>
-          </div>
-          <button type="button" role="switch" aria-checked={showFullUrl} aria-labelledby={preferenceId}
-            aria-describedby={`${preferenceId}-description`}
-            className="inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full bg-muted-foreground/40 px-0.5 transition-colors aria-checked:bg-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 motion-reduce:transition-none"
-            onClick={() => setPreferenceError(!setBrowserTabShowFullUrl(!showFullUrl))}>
-            <span aria-hidden="true" className={`size-4 rounded-full bg-background shadow-sm transition-transform motion-reduce:transition-none ${showFullUrl ? 'translate-x-4' : ''}`} />
-          </button>
-        </div>
-        {preferenceError && <p role="alert" className="mt-2 text-xs text-destructive">无法保存偏好，请检查浏览器的本地存储设置。</p>}
-      </section>
 
       <section>
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">

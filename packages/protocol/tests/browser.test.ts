@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  BROWSER_VIEWPORT_DEFAULT, isBrowserCursorStyle, normalizeBrowserViewport,
+  BROWSER_VIEWPORT_DEFAULT, isBrowserCursorImage, normalizeBrowserViewport,
 } from '../src/gateway/browser.js'
 import { GATEWAY_HTTP_ERRORS, getGatewayHttpErrorName } from '../src/gateway/response.js'
 
@@ -16,10 +16,19 @@ describe('Browser protocol', () => {
     expect(normalizeBrowserViewport({ width: 1280, height: -10 })).toBeNull()
   })
 
-  it('validates the cursor allowlist', () => {
-    expect(isBrowserCursorStyle('pointer')).toBe(true)
-    expect(isBrowserCursorStyle('ew-resize')).toBe(true)
-    expect(isBrowserCursorStyle('url(https://evil.example/c.cur), auto')).toBe(false)
+  it('validates Selkies native cursor image payloads', () => {
+    expect(isBrowserCursorImage({
+      pngBase64: 'iVBORw0KGgo=', width: 24, height: 24, hotX: 4, hotY: 2, handle: 12345,
+    })).toBe(true)
+    expect(isBrowserCursorImage({
+      pngBase64: '', width: 0, height: 0, hotX: 0, hotY: 0, handle: 0,
+    })).toBe(true)
+    expect(isBrowserCursorImage({
+      pngBase64: 'not base64!', width: 24, height: 24, hotX: 0, hotY: 0, handle: 1,
+    })).toBe(false)
+    expect(isBrowserCursorImage({
+      pngBase64: 'iVBORw0KGgo=', width: 256, height: 24, hotX: 0, hotY: 0, handle: 1,
+    })).toBe(false)
   })
 
   it('assigns stable numeric codes for lease conflicts, stale pages, rejected tickets and install failures', () => {

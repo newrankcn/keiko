@@ -38,6 +38,8 @@ describe('ManagedBrowser lifecycle', () => {
       start: vi.fn(async () => waylandDisplay),
       close: vi.fn(async () => undefined),
       attachViewer: vi.fn(),
+      setControlEventCallbacks: vi.fn(),
+      sendInput: vi.fn(async () => undefined),
       resize: vi.fn(async (viewport: { width: number; height: number }) => viewport),
     }
     const createMedia = vi.fn(() => media)
@@ -87,6 +89,8 @@ describe('ManagedBrowser lifecycle', () => {
           start: async () => ({ runtimeDir: '/tmp/keiko-ws-fail', waylandDisplay: 'wayland-0', ...initialViewport }),
           close,
           attachViewer: vi.fn(),
+          setControlEventCallbacks: vi.fn(),
+          sendInput: vi.fn(async () => undefined),
           resize: vi.fn(async v => v),
         }
       },
@@ -109,6 +113,8 @@ describe('ManagedBrowser lifecycle', () => {
       start: vi.fn(async () => { throw new Error('startup') }),
       close: vi.fn(async () => undefined),
       attachViewer: vi.fn(),
+      setControlEventCallbacks: vi.fn(),
+      sendInput: vi.fn(async () => undefined),
       resize: vi.fn(async (v: { width: number; height: number }) => v),
     }
     const { browser, launch } = fixture(defaultSelkies, { createMedia: () => media })
@@ -164,7 +170,7 @@ describe('ManagedBrowser lifecycle', () => {
     const previousPageEpoch = old.page.epoch
     const { leaseEpoch } = await old.access.takeover(actor, { clientId: 'test' })
     const { ticket } = old.access.issue(actor, { purpose: 'stream', mode: 'control', clientId: 'test', leaseEpoch }, origin)
-    expect(await browser.stop()).toMatchObject({ status: 'stopped', page: { tabs: [] } })
+    expect(await browser.stop()).toMatchObject({ status: 'stopped', page: { epoch: 0, viewport: null } })
     await browser.start()
     const next = browser.requireSession()
     expect(next.page.epoch).toBeGreaterThan(previousPageEpoch)
@@ -214,7 +220,7 @@ describe('ManagedBrowser lifecycle', () => {
     const { ticket } = access.issue(actor, { purpose: 'stream', mode: 'view', clientId: 'test' }, origin)
     const closeStream = vi.fn()
     access.connect(ticket, origin, closeStream)
-    launch.mock.results[0]!.value.cdp.close()
+    launch.mock.results[0]!.value.abort()
     expect(browser.state.status).toBe('stopping')
     expect(closeStream).toHaveBeenCalledTimes(1)
     await expect(browser.stop()).resolves.toMatchObject({ status: 'error' })
@@ -543,12 +549,12 @@ describe('ManagedBrowser lifecycle', () => {
     fixtures.add({ browser: loggedBrowser, dispose: () => undefined })
 
     await loggedBrowser.start()
-    base.launch.mock.results[0]!.value.cdp.close()
+    base.launch.mock.results[0]!.value.abort()
     await vi.waitFor(() => expect(loggedBrowser.state.status).toBe('error'))
     expect(logEntries).toContainEqual(expect.objectContaining({
       level: 'error',
       component: 'ManagedBrowser',
-      message: '托管浏览器调试通道运行中断开，正在回收实例',
+      message: '托管浏览器进程运行中异常退出，正在回收实例',
       extra: expect.objectContaining({
         reason: 'Chrome 调试管道已关闭',
         detail: { stage: 'closed' },
