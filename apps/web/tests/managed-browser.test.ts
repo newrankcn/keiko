@@ -276,6 +276,22 @@ describe('托管浏览器输入合并与编解码协商', () => {
     expect(sent.slice(1)).toEqual([['move', 30, 10, 0], ['down', 5, 10, 1]])
   })
 
+  it('首点立即发送，4 ms 内只压缩短直线，不跨越折返、修饰键变化和长段', () => {
+    const { down, move, sent, input } = pointerFixture()
+    down()
+    move(9)
+    for (const x of [10, 11, 12, 13, 14, 13]) move(x)
+    move(12, { shiftKey: true })
+    move(11)
+    move(6)
+    vi.advanceTimersByTime(3)
+    expect(sent.map(item => item[1])).toEqual([5, 9])
+    vi.advanceTimersByTime(1)
+    expect(sent.map(item => item[1])).toEqual([5, 9, 10, 14, 13, 12, 11, 6])
+    input.finish(1)
+    expect(sent.at(-1)).toEqual(['up', 6, 10, 0])
+  })
+
   it('快速转弯保留合并采样和松开前末点，其他指针及重复收笔不会打断当前拖动', () => {
     const { input, down, move, sent, active } = pointerFixture()
     down()

@@ -35,13 +35,13 @@ SSE 在连接后发出 `event: state`，`data` 为当前全量快照，空闲时
 - 服务端经由 `/v1/browser/stream` 下发二进制帧：
   - 首字节 `0x04` 为 H.264 视频帧，带 16 字节大端头（`type(1) + flags(1) + frameId(2) + pageEpoch(4) + width(2) + height(2) + stripeY(2) + reserved(2)`）+ 原始 H.264 Annex-B 载荷（单帧上限 2 MiB）。`flags` 高 4 位为编码 ID（`1` = H.264），低 4 位为关键帧标记（`1` = Keyframe，`0` = Delta）。
   - 首字节 `0x07` 为 Selkies 原生拥塞控制的链路测速填充包，客户端无需解码。
-- 观看与控制连接均可发送 UTF-8 JSON `{ type: "ack", frameId, heldMs? }` 上报渲染帧确认，由 Gateway 转为 `CLIENT_FRAME_ACK` 喂给 Selkies 原生拥塞控制。
+- 观看与控制连接均可发送 UTF-8 JSON `{ type: "ack", frameId, heldMs? }` 上报渲染帧确认，由 Gateway 转为 `CLIENT_FRAME_ACK` 交给 Selkies 原生拥塞控制。工作台仅在绘制后确认，`heldMs` 从客户端接收计至提交画布。操作者按住指针时每次绘制回传一次，否则普通帧的确认最小间隔为 80 ms，关键帧和新页面代际的首帧不受此限制。该间隔不限制视频帧率。
 - Gateway 下发只读的 `{ type: "stats", targetBitrateKbps, maxBitrateKbps, viewerCount }` 文本事件。`maxBitrateKbps` 是含协议预留的总出口预算（5000 kbps），`targetBitrateKbps` 是按当前观看数分配的单路编码上限（`min(2000, floor(4400 / viewerCount))`，1～8 人），不是瞬时接收码率。打开网页对话框或无活跃标签时自动静默画面帧推送，不断开 WebSocket 连接。
 
 ## 控制通道与人工输入
 
 - 接管连接可发送 UTF-8 JSON `{ pageEpoch, action }`，单条消息限 32 KiB。输入为枚举化的键鼠、滚轮、纯文本、主动复制（`copy`）、手动 HTTP(S) 导航、历史后退/前进、刷新/停止加载、标签新建/切换/关闭、动态视口调整（`{ kind: "resize", width, height }`，范围 `320×240`～`1920×1200`）和网页对话框动作，定义见 [Protocol](../../../packages/protocol/src/gateway/browser.ts)。
-- `pointer` 仍按单点发送。Gateway 只合并同一控制连接、页面代际、按键掩码与修饰键下相邻的待处理 `move`。悬停只留末点；拖动按序保留每批最多 8 个点，超限时优先精简直线中间点。整批通过页面校验后逐点等待 CDP 响应，并在后续点发送前复核控制连接与页面代际。按住时模拟普通鼠标压力 0.5，无按键时为 0。若队列等待和已观测响应耗时预计超过单批约 48 ms 的追赶预算，只精简未投递的中间点，保留末点；该预算不是命令超时。常规输入队列上限为 24 项（含执行中），满载时优先淘汰悬停，`up` 可额外使用一个队尾位置，不插队。
+- `pointer` 仍按单点发送。Gateway 只合并同一控制连接、页面代际、按键掩码与修饰键下相邻的待处理 `move`。悬停只留末点；拖动按序保留每批最多 8 个点，超限时优先精简直线中间点。整批通过页面校验后逐点等待 CDP 响应，并在后续点发送前复核控制连接与页面代际。按住时模拟普通鼠标压力 0.5，无按键时为 0。单批追赶预算为 16 ms，从该批首点入队起计。出队时若已耗尽预算，校验后只发末点；否则先发首点，按剩余预算和已观测的 CDP 响应耗时精简未发中间点，保留末点。该预算不是命令超时，不会取消在途输入。常规输入队列上限为 24 项（含执行中），满载时优先淘汰悬停，`up` 可额外使用一个队尾位置，不插队。
 - 连续 `wheel` 在队尾累加位移，`resize` 在队尾保留最新尺寸。`resize` 由 Gateway 通过私有 Unix socket 向 Selkies 原生 Wayland 合成器下发 `r,<W>x<H>`，成功后更新 `page.viewport` 并推进 `page.epoch`（同时通过 SSE 广播），使旧坐标输入自然失效。
 - 观看连接发送非 `ack` 业务消息、提交二进制或超限畸形输入时，服务端关闭连接。客户端可收到服务端下发的文本 JSON 事件：`{ type: "error", code }`、`{ type: "cursor", cursor }`（白名单 CSS 光标样式）、`{ type: "clipboard", text }`（仅响应主动 `copy` 动作，限 8 KiB）与 `{ type: "stats", ... }`。
 - 同一租约只允许一个写连接。控制连接断开后有 10 秒重连宽限，重连须重新取票据。抢占时收回旧连接并等待已分发的输入收口。权限变更后实时校验控制动作，连接也会定期复核；主动退出会清理该凭据的租约、流和未使用票据。

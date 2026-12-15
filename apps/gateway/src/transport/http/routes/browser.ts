@@ -3,11 +3,11 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { WebSocket } from '@fastify/websocket'
 import {
   BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, normalizeBrowserViewport, normalizeGatewayOrigin,
-  type BrowserOpenInput, type BrowserStateView, type BrowserStreamError, type BrowserStreamFrameAck,
+  type BrowserOpenInput, type BrowserStateView, type BrowserStreamError,
   type BrowserStreamServerMessage, type BrowserStreamTicketInput,
 } from '@keiko/protocol/gateway'
 import { browserAuthenticationId, BrowserAccessError, type BrowserAccessActor, type BrowserStreamHandle } from '../../../infrastructure/browser/access.js'
-import { parseBrowserControlInput } from '../../../infrastructure/browser/control-input.js'
+import { parseBrowserStreamMessage } from '../../../infrastructure/browser/control-input.js'
 import type { ManagedBrowser } from '../../../infrastructure/browser/managed-browser.js'
 import type { MediaViewer } from '../../../infrastructure/browser/selkies-stream.js'
 import type { BrowserPageSession } from '../../../infrastructure/browser/page-session.js'
@@ -150,32 +150,6 @@ function heartbeat(socket: WebSocket): void {
   socket.once('close', () => clearInterval(ping))
 }
 
-/** 尝试将文本消息解析为观看端/控制端共用的帧确认，非 ack 消息返回 undefined，非法 ack 抛错。 */
-function parseOptionalFrameAck(raw: string): BrowserStreamFrameAck | undefined {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    throw new BrowserAccessError('INVALID_ARGUMENTS')
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
-  const record = parsed as Record<string, unknown>
-  if (record.type !== 'ack') return undefined
-  const keys = Object.keys(record)
-  if (keys.some(key => key !== 'type' && key !== 'frameId' && key !== 'heldMs')) {
-    throw new BrowserAccessError('INVALID_ARGUMENTS')
-  }
-  const frameId = record.frameId
-  if (typeof frameId !== 'number' || !Number.isInteger(frameId) || frameId < 0 || frameId > 0xffff) {
-    throw new BrowserAccessError('INVALID_ARGUMENTS')
-  }
-  const heldMs = record.heldMs
-  if (heldMs !== undefined && (typeof heldMs !== 'number' || !Number.isFinite(heldMs) || heldMs < 0 || heldMs > 60_000)) {
-    throw new BrowserAccessError('INVALID_ARGUMENTS')
-  }
-  return heldMs !== undefined ? { type: 'ack', frameId, heldMs } : { type: 'ack', frameId }
-}
-
 function connectControlStream(socket: WebSocket, session: BrowserPageSession, handle: BrowserStreamHandle): void {
   // 升级检查与 WebSocket 建立之间，媒体进程仍可能退出。
   if (!session.videoAvailable) {
@@ -232,15 +206,13 @@ function connectControlStream(socket: WebSocket, session: BrowserPageSession, ha
     : undefined
   socket.on('message', (message, binary) => {
     if (binary || !Buffer.isBuffer(message)) return socket.terminate()
-    const raw = message.toString('utf8')
     try {
-      const ack = parseOptionalFrameAck(raw)
-      if (ack) {
-        viewer?.ackFrame(ack.frameId, ack.heldMs)
+      const input = parseBrowserStreamMessage(message.toString('utf8'))
+      if ('type' in input) {
+        viewer?.ackFrame(input.frameId, input.heldMs)
         return
       }
       if (handle.mode !== 'control') return socket.terminate()
-      const input = parseBrowserControlInput(raw)
       void session.control(handle.id, input).catch(error => {
         const response: BrowserStreamError = { type: 'error', code: error instanceof BrowserAccessError ? error.code : 'BROWSER_PROCESS_FAILED' }
         sendText(response)

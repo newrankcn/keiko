@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { BROWSER_CONTROL_MAX_BYTES, BROWSER_INPUT_TEXT_MAX_BYTES } from '@keiko/protocol/gateway'
 import type { BrowserPageView } from '@keiko/protocol/gateway'
 import { BrowserAccess } from '../src/infrastructure/browser/access.js'
-import { assertBrowserControlPage, parseBrowserControlInput } from '../src/infrastructure/browser/control-input.js'
+import { assertBrowserControlPage, parseBrowserControlInput, parseBrowserStreamMessage } from '../src/infrastructure/browser/control-input.js'
 
 const page: BrowserPageView = {
   epoch: 5, activeTabId: 'tab-id', tabs: [{ id: 'tab-id', title: '测试', url: 'https://example.com/' }],
@@ -26,6 +26,17 @@ describe('BrowserControlInput', () => {
     }
     expect(() => parse({ ...click, method: 'Page.enable' })).toThrow('INVALID_ARGUMENTS')
     expect(() => parse({ kind: 'Page.enable' })).toThrow('INVALID_ARGUMENTS')
+  })
+
+  it('上行消息严格区分帧确认和页面操作，不接受混合字段或越界确认', () => {
+    const ack = { type: 'ack', frameId: 0xffff, heldMs: 0 }
+    expect(parseBrowserStreamMessage(JSON.stringify(ack))).toEqual(ack)
+    expect(parseBrowserStreamMessage('{"type":"ack","frameId":0}')).toEqual({ type: 'ack', frameId: 0 })
+    expect(() => parseBrowserControlInput(JSON.stringify(ack))).toThrow('INVALID_ARGUMENTS')
+    for (const body of [
+      { ...ack, pageEpoch: page.epoch, action: click }, { ...ack, frameId: 65536 }, { ...ack, frameId: 1.5 },
+      { ...ack, heldMs: -1 }, { ...ack, heldMs: 60_001 }, { ...ack, heldMs: null },
+    ]) expect(() => parseBrowserStreamMessage(JSON.stringify(body))).toThrow('INVALID_ARGUMENTS')
   })
 
   it('validates browser message and text byte limits before forwarding input', () => {

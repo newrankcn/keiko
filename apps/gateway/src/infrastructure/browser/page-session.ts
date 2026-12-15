@@ -17,9 +17,9 @@ const CURSOR_PROBE_DEBOUNCE_MS = 150
 const CURSOR_PROBE_WHEEL_SUPPRESS_MS = 300
 const WHEEL_DELTA_LIMIT = 10_000
 const PAGE_ENABLE_TIMEOUT_MS = 15_000
-// 单批以约三个 60 Hz 帧为追赶预算；不取消已发命令，也不丢弃末点。
 const MAX_DRAG_POINTS = 8
-const DRAG_REPLAY_BUDGET_MS = 48
+// 排队和逐点等待应答共用约一帧的追赶预算，不取消在途命令，也不丢弃末点。
+const DRAG_REPLAY_BUDGET_MS = 16
 
 type PointerMove = Extract<BrowserControlAction, { kind: 'pointer' }> & { readonly phase: 'move' }
 
@@ -421,6 +421,8 @@ export class BrowserPageSession {
     const view = this.page
     for (const action of batch.points) assertBrowserControlPage({ pageEpoch, action }, view)
     const started = performance.now()
+    // 已在前一条输入后等满一帧时，直接送本批末点，避免再为过时的首点多等一次 CDP 往返。
+    if (started - batch.queuedAt >= DRAG_REPLAY_BUDGET_MS) batch.points.splice(0, batch.points.length - 1)
     for (let i = 0; i < batch.points.length; i++) {
       if (i > 0) {
         this.access.requireWriter(streamId)

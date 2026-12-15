@@ -35,7 +35,8 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   onToggleExpanded?: () => void
 }) {
   const showFullTabUrl = useBrowserTabShowFullUrl()
-  const browser = useManagedBrowser(canOperate)
+  const [pointerActive, setPointerActive] = useState(false)
+  const browser = useManagedBrowser(canOperate, pointerActive)
   const { state, writer, connected, busy, error, cursor, canvas, painted } = browser
   const running = state?.status === 'running'
   const captureUnsupported = state?.environment?.issues.includes('video-capture-unavailable')
@@ -67,7 +68,6 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
       kind: 'wheel', x: item.x, y: item.y, deltaX: item.deltaX, deltaY: item.deltaY, modifiers: item.modifiers,
     }, item.pageEpoch)
   })
-  const [pointerActive, setPointerActive] = useState(false)
   const pointerRef = useRef<ReturnType<typeof createBrowserPointerInput>>(undefined)
   const pointerInput = pointerRef.current ??= createBrowserPointerInput(
     (action, epoch) => sendRef.current(action, epoch), setPointerActive, browser.setError,

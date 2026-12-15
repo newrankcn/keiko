@@ -6,6 +6,7 @@ import type { PaintedBrowserViewport } from './useBrowserVideo.js'
 const HOVER_INTERVAL_MS = 33
 const DRAG_INTERVAL_MS = 4
 const MAX_PENDING_MOVES = 8
+const MAX_STRAIGHT_SPAN_PX = 4
 const RETRY_INTERVAL_MS = 16
 const RELEASE_TIMEOUT_MS = 500
 
@@ -26,8 +27,23 @@ interface Press {
   release?: { action: PointerAction; deadline: number }
 }
 
-/** 超出小批次容量时保留首尾，优先移除接近相邻点中点的样本，避免抹掉拐角或折返。 */
+/** 同批密集直线只传真实端点；跨按键变化、转弯、折返或较长距离仍逐点保留。 */
 function appendMove(pending: PointerAction[], move: PointerAction) {
+  const a = pending.at(-2)
+  const b = pending.at(-1)
+  if (a && b && a.buttons === b.buttons && b.buttons === move.buttons &&
+      a.modifiers === b.modifiers && b.modifiers === move.modifiers) {
+    const dx = move.x - a.x
+    const dy = move.y - a.y
+    const bx = b.x - a.x
+    const by = b.y - a.y
+    // 共线且中间点在两端之间，避免压掉沿同一轴折返的笔迹。
+    if (dx * dx + dy * dy <= MAX_STRAIGHT_SPAN_PX ** 2 && dx * by === dy * bx &&
+        bx * (dx - bx) + by * (dy - by) > 0) {
+      pending[pending.length - 1] = move
+      return
+    }
+  }
   pending.push(move)
   if (pending.length <= MAX_PENDING_MOVES) return
   let remove = 1

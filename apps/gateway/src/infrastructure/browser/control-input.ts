@@ -3,7 +3,7 @@ import {
   BROWSER_VIEWPORT_MAX_HEIGHT, BROWSER_VIEWPORT_MAX_WIDTH,
   BROWSER_VIEWPORT_MIN_HEIGHT, BROWSER_VIEWPORT_MIN_WIDTH,
 } from '@keiko/protocol/gateway'
-import type { BrowserControlAction, BrowserControlInput, BrowserPageView } from '@keiko/protocol/gateway'
+import type { BrowserControlAction, BrowserControlInput, BrowserPageView, BrowserStreamFrameAck } from '@keiko/protocol/gateway'
 import { BrowserAccessError } from './access.js'
 
 type Fields = Readonly<Record<string, unknown>>
@@ -34,15 +34,28 @@ function invalid(): never {
   throw new BrowserAccessError('INVALID_ARGUMENTS')
 }
 
-/** 仅解析类型化人工操作，拒绝任意 CDP 方法、超限消息和附加参数。权限及目标校验不由解析器代替。 */
-export function parseBrowserControlInput(message: string): BrowserControlInput {
+/** 上行消息只解析一次；确认和人工操作使用互斥的字段白名单，控制权限及目标由调用方另行校验。 */
+export function parseBrowserStreamMessage(message: string): BrowserControlInput | BrowserStreamFrameAck {
   if (Buffer.byteLength(message) > BROWSER_CONTROL_MAX_BYTES) throw new BrowserAccessError('REQUEST_TOO_LARGE')
   let body: unknown
   try { body = JSON.parse(message) } catch { return invalid() }
-  if (!isObject(body) || !only(body, 'pageEpoch', 'action') || !integer(body.pageEpoch, 1, 0xffffffff) || !isObject(body.action)) {
+  if (!isObject(body)) return invalid()
+  if (body.type === 'ack') {
+    const { frameId, heldMs } = body
+    if (!only(body, 'type', 'frameId', 'heldMs') || !integer(frameId, 0, 0xffff) ||
+        (heldMs !== undefined && !finite(heldMs, 0, 60_000))) return invalid()
+    return heldMs === undefined ? { type: 'ack', frameId } : { type: 'ack', frameId, heldMs }
+  }
+  if (!only(body, 'pageEpoch', 'action') || !integer(body.pageEpoch, 1, 0xffffffff) || !isObject(body.action)) {
     return invalid()
   }
   return { pageEpoch: body.pageEpoch, action: parseAction(body.action) }
+}
+
+/** 只接受类型化人工操作，帧确认不能作为页面输入投递。 */
+export function parseBrowserControlInput(message: string): BrowserControlInput {
+  const input = parseBrowserStreamMessage(message)
+  return 'action' in input ? input : invalid()
 }
 
 function parseAction(action: Fields): BrowserControlAction {

@@ -140,14 +140,14 @@ describe('BrowserPageSession', () => {
     }
   })
 
-  it('首点响应慢于追赶预算时只补末点，不重放过时轨迹或抢先松键', async () => {
+  it.each([8, 60])('首点应答耗时 %i ms 时按一帧预算只补末点，不抢先松键', async delay => {
     const { session, pipe, commands, connect, intercept, log } = browser()
     try {
       await session.start()
       const { control } = await connect('slow-drag')
       vi.useFakeTimers({ toFake: ['performance'] })
       intercept(command => {
-        if (command.params?.type === 'mouseMoved' && command.params.x === 10) vi.advanceTimersByTime(60)
+        if (command.params?.type === 'mouseMoved' && command.params.x === 10) vi.advanceTimersByTime(delay)
         return false
       })
       const pointer = { kind: 'pointer' as const, y: 10, buttons: 1, modifiers: 0 }
@@ -161,7 +161,36 @@ describe('BrowserPageSession', () => {
         { type: 'mouseMoved', x: 40 }, { type: 'mouseReleased', x: 40 },
       ])
       expect(log).toHaveBeenCalledWith('debug', 'ManagedBrowser', expect.any(String), {
-        received: 4, reduced: 2, maxQueueMs: 0, maxDispatchMs: 60,
+        received: 4, reduced: 2, maxQueueMs: 0, maxDispatchMs: delay,
+      })
+    } finally {
+      vi.useRealTimers()
+      await session.close()
+      pipe.close()
+    }
+  })
+
+  it('按下应答阻塞一帧后，排队拖动直接追到末点，再按序松键', async () => {
+    const { session, pipe, commands, connect, intercept, log } = browser()
+    try {
+      await session.start()
+      const { control } = await connect('queued-drag')
+      vi.useFakeTimers({ toFake: ['performance'] })
+      intercept(command => {
+        if (command.params?.type === 'mousePressed') vi.advanceTimersByTime(16)
+        return false
+      })
+      const pointer = { kind: 'pointer' as const, y: 10, buttons: 1, modifiers: 0 }
+      await Promise.all([
+        control({ ...pointer, phase: 'down', button: 'left', x: 5 }),
+        ...[10, 20, 30, 40].map(x => control({ ...pointer, phase: 'move', x })),
+        control({ ...pointer, phase: 'up', button: 'left', buttons: 0, x: 40 }),
+      ])
+      expect(commands.filter(c => c.method === 'Input.dispatchMouseEvent').map(c => c.params)).toMatchObject([
+        { type: 'mousePressed', x: 5 }, { type: 'mouseMoved', x: 40 }, { type: 'mouseReleased', x: 40 },
+      ])
+      expect(log).toHaveBeenCalledWith('debug', 'ManagedBrowser', expect.any(String), {
+        received: 4, reduced: 3, maxQueueMs: 16, maxDispatchMs: 0,
       })
     } finally {
       vi.useRealTimers()

@@ -5,6 +5,8 @@ import type { BrowserStreamStats, BrowserViewport } from '@keiko/protocol/gatewa
 const DEFAULT_AVC_CODEC = 'avc1.42e028'
 const MAX_PENDING_VIDEO_FRAMES = 6
 const ACK_MIN_INTERVAL_MS = 80
+// 60 FPS 下约半个帧周期。正常拖动帧解码后直绘，短时间突发的输出仍合并到下一次刷新。
+const DRAG_PAINT_BURST_MS = 8
 
 /** 已在客户端画布呈现并校验的页面代际与 CSS 视口，用于精确对齐鼠标/滚轮坐标。 */
 export interface PaintedBrowserViewport extends BrowserViewport {
@@ -77,18 +79,22 @@ interface FrameTiming {
 /**
  * 托管浏览器 WebCodecs H.264 解码与 Canvas 渲染 Hook：
  * - 按帧头携带的 `pageEpoch` 与几何尺寸绘制到 `<canvas>`，并丢旧保新防止渲染积压；
- * - 渲染后节流回传 `ack(frameId, heldMs)`，让 Selkies 原生拥塞控制感知真实公网往返与队列深度；
- * - 汇总解码帧率、接收码率、解码耗时与丢帧数供诊断面板按需采样。
+ * - 操作者按住指针时优先直绘并逐次确认，其他时候按屏幕刷新绘制、节流确认；
+ * - 只对成功提交到画布的帧回传 `ack(frameId, heldMs)`，区分解码和绘制两段统计。
  */
 export function useBrowserVideo(
   canvasRef: RefObject<HTMLCanvasElement | null>,
   onAck: (frameId: number, heldMs?: number) => void,
+  pointerActive: boolean,
 ) {
   const [painted, setPainted] = useState<PaintedBrowserViewport>()
   const [videoSize, setVideoSize] = useState<BrowserViewport>()
   const [decoderError, setDecoderError] = useState('')
   const onAckRef = useRef(onAck)
   onAckRef.current = onAck
+  // 解码器跨越多次按下和松开，输出回调不能捕获创建时的指针状态。
+  const pointerActiveRef = useRef(pointerActive)
+  pointerActiveRef.current = pointerActive
 
   const runtimeRef = useRef({
     decoders: new Map<number, DecoderEntry>(),
@@ -96,6 +102,7 @@ export function useBrowserVideo(
     pendingPaint: new Map<number, PendingDecodedFrame>(),
     rafId: undefined as number | undefined,
     timestampUs: 0,
+    lastPaintAt: -Infinity,
     lastAckAt: -Infinity,
     lastAckEpoch: 0,
     contextNode: null as HTMLCanvasElement | null,
@@ -104,6 +111,8 @@ export function useBrowserVideo(
     canvasHeight: 0,
     // 累计诊断计数器（区间差分由诊断面板采样计算）。
     framesDecoded: 0,
+    framesPainted: 0,
+    totalHeldMs: 0,
     bytesReceived: 0,
     totalDecodeMs: 0,
     framesDropped: 0,
@@ -112,10 +121,9 @@ export function useBrowserVideo(
 
   const clearDecoders = useCallback(() => {
     const rt = runtimeRef.current
-    if (rt.rafId !== undefined && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(rt.rafId)
-      rt.rafId = undefined
-    }
+    if (rt.rafId !== undefined) cancelAnimationFrame(rt.rafId)
+    rt.rafId = undefined
+    rt.lastPaintAt = -Infinity
     for (const entry of rt.decoders.values()) {
       try {
         if (entry.decoder.state !== 'closed') entry.decoder.close()
@@ -133,23 +141,23 @@ export function useBrowserVideo(
     const rt = runtimeRef.current
     rt.rafId = undefined
     const node = canvasRef.current
-    if (!node || rt.pendingPaint.size === 0) {
+    if (node && (rt.contextNode !== node || !rt.context2d)) {
+      rt.contextNode = node
+      // 低延迟是浏览器提示，不支持时仍沿用普通 Canvas 2D。
+      rt.context2d = node.getContext('2d', { alpha: false, desynchronized: true }) ?? node.getContext('2d')
+    }
+    const ctx = rt.context2d
+    if (!node || !ctx || rt.pendingPaint.size === 0) {
       for (const item of rt.pendingPaint.values()) {
         try { item.videoFrame.close() } catch { /* ignore */ }
       }
       rt.pendingPaint.clear()
       return
     }
-    if (rt.contextNode !== node || !rt.context2d) {
-      rt.contextNode = node
-      rt.context2d = node.getContext('2d')
-    }
-    const ctx = rt.context2d
-    let latestHeader: BrowserVideoFrame['header'] | undefined
-    let latestHeldMs = 0
-    const now = performance.now()
+    let latest: PendingDecodedFrame | undefined
+    let resized = false
     for (const item of rt.pendingPaint.values()) {
-      const { videoFrame, header, receivedAt } = item
+      const { videoFrame, header } = item
       try {
         const frameWidth = videoFrame.displayWidth || header.width
         const frameHeight = videoFrame.displayHeight || header.height
@@ -158,40 +166,45 @@ export function useBrowserVideo(
           node.height = frameHeight
           rt.canvasWidth = frameWidth
           rt.canvasHeight = frameHeight
+          resized = true
         }
-        ctx?.drawImage(videoFrame, 0, header.stripeY)
-        latestHeader = header
-        latestHeldMs = Math.max(0, now - receivedAt)
+        ctx.drawImage(videoFrame, 0, header.stripeY)
+        latest = item
       } finally {
         try { videoFrame.close() } catch { /* ignore */ }
       }
     }
     rt.pendingPaint.clear()
-    if (!latestHeader) return
-
-    const width = rt.canvasWidth || latestHeader.width
-    const height = rt.canvasHeight || latestHeader.height
-    setVideoSize(current =>
-      current && current.width === width && current.height === height ? current : { width, height },
-    )
-    setPainted(current =>
-      current && current.pageEpoch === latestHeader.pageEpoch && current.width === width && current.height === height
-        ? current
-        : { pageEpoch: latestHeader.pageEpoch, width, height },
-    )
-    if (
-      latestHeader.keyFrame
-      || latestHeader.pageEpoch !== rt.lastAckEpoch
-      || now - rt.lastAckAt >= ACK_MIN_INTERVAL_MS
-    ) {
+    if (!latest) return
+    const { header, receivedAt } = latest
+    const now = performance.now()
+    const heldMs = Math.max(0, now - receivedAt)
+    rt.lastPaintAt = now
+    rt.framesPainted += 1
+    rt.totalHeldMs += heldMs
+    const epochChanged = header.pageEpoch !== rt.lastAckEpoch
+    // 尺寸与代际稳定时只更新画布和累计计数，不逐帧进入 React 状态队列。
+    if (resized || epochChanged) {
+      const width = rt.canvasWidth || header.width
+      const height = rt.canvasHeight || header.height
+      setVideoSize(current => current?.width === width && current.height === height ? current : { width, height })
+      setPainted({ pageEpoch: header.pageEpoch, width, height })
+    }
+    if (pointerActiveRef.current || header.keyFrame || epochChanged || now - rt.lastAckAt >= ACK_MIN_INTERVAL_MS) {
       rt.lastAckAt = now
-      rt.lastAckEpoch = latestHeader.pageEpoch
-      onAckRef.current(latestHeader.frameId, latestHeldMs)
+      rt.lastAckEpoch = header.pageEpoch
+      onAckRef.current(header.frameId, heldMs)
     }
   }, [canvasRef])
 
-  const schedulePaint = useCallback(() => {
+  const schedulePaint = useCallback((now: number) => {
     const rt = runtimeRef.current
+    if (pointerActiveRef.current && !globalThis.document?.hidden && now - rt.lastPaintAt >= DRAG_PAINT_BURST_MS) {
+      // 刷新回调尚未到达时，新的解码结果可以替换旧帧直接画，不能再让旧回调重复确认。
+      if (rt.rafId !== undefined) cancelAnimationFrame(rt.rafId)
+      paintPending()
+      return
+    }
     if (rt.rafId !== undefined) return
     if (typeof requestAnimationFrame === 'function') {
       rt.rafId = requestAnimationFrame(paintPending)
@@ -236,12 +249,15 @@ export function useBrowserVideo(
           const timestamp = videoFrame.timestamp
           const timing = rt.timings.get(timestamp)
           rt.timings.delete(timestamp)
-          const now = performance.now()
-          if (timing) {
-            rt.framesDecoded += 1
-            rt.totalDecodeMs += Math.max(0, now - timing.decodeSubmittedAt)
+          // 重连或尺寸变化后，旧解码器的迟到输出不得绘制或确认到新连接。
+          if (!timing || rt.decoders.get(header.stripeY)?.decoder !== decoder) {
+            videoFrame.close()
+            return
           }
-          const frameHeader = timing?.header ?? header
+          const now = performance.now()
+          rt.framesDecoded += 1
+          rt.totalDecodeMs += Math.max(0, now - timing.decodeSubmittedAt)
+          const frameHeader = timing.header
           const previous = rt.pendingPaint.get(frameHeader.stripeY)
           if (previous) {
             rt.framesDropped += 1
@@ -250,13 +266,14 @@ export function useBrowserVideo(
           rt.pendingPaint.set(frameHeader.stripeY, {
             videoFrame,
             header: frameHeader,
-            receivedAt: timing?.receivedAt ?? now,
+            receivedAt: timing.receivedAt,
           })
-          schedulePaint()
+          schedulePaint(now)
         },
         error: () => {
           const current = rt.decoders.get(header.stripeY)
-          if (current?.decoder === decoder) rt.decoders.delete(header.stripeY)
+          if (current?.decoder !== decoder) return
+          rt.decoders.delete(header.stripeY)
           try { if (decoder.state !== 'closed') decoder.close() } catch { /* ignore */ }
           setDecoderError('视频解码异常，正在等待新关键帧恢复…')
         },
@@ -354,6 +371,8 @@ export function useBrowserVideo(
     return {
       timestamp: performance.now(),
       framesDecoded: rt.framesDecoded,
+      framesPainted: rt.framesPainted,
+      totalHeldMs: rt.totalHeldMs,
       bytesReceived: rt.bytesReceived,
       totalDecodeMs: rt.totalDecodeMs,
       framesDropped: rt.framesDropped,
