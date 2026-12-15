@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import type { BrowserStateView, InstallManagedBrowserInput, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
 import { Globe } from 'lucide-react'
 import { useAuth } from '../../features/auth/usePermission.js'
-import { BrowserEnvironmentDetails, browserProcessLabels } from '../../features/managed-browser/BrowserDiagnostics.js'
+import { BrowserEnvironmentDetails, browserProcessLabels, isBrowserHostUnsupported } from '../../features/managed-browser/BrowserDiagnostics.js'
 import { BrowserInstallCard } from '../../features/managed-browser/BrowserInstallCard.js'
 import { BrowserSelector } from '../../features/managed-browser/BrowserSelector.js'
 import { gatewayClient, isGatewayAuthenticationError } from '../../models/gateway/api.js'
@@ -82,9 +82,9 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
 
   const disabledByConfig = state?.status === 'unavailable' && !state.environment
   const installing = Boolean(state && ['downloading', 'verifying', 'extracting'].includes(state.install.status))
-  const captureUnsupported = state?.environment?.issues.includes('video-capture-unavailable')
+  const captureUnsupported = isBrowserHostUnsupported(state?.environment)
   const canDetect = Boolean(state && !disabledByConfig && !installing && !['starting', 'running', 'stopping'].includes(state.status))
-  const statusLabel = state ? (disabledByConfig ? '已停用' : browserProcessLabels[state.status])
+  const statusLabel = state ? (disabledByConfig ? '已停用' : browserProcessLabels[captureUnsupported ? 'unsupported' : state.status])
     : busy ? '正在读取状态…' : '状态读取失败'
   const canView = hasPermission('browser:view')
   const canOperate = canView && hasPermission('browser:operate')
@@ -116,12 +116,13 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
         {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
       </section>
 
-      {state?.install.supported && (installing || state.install.installedVersion || state.environment && !captureUnsupported) && (
+      {state && (state.install.managed || state.install.installedVersion || installing
+        || (state.install.supported && state.environment && !captureUnsupported && state.install.pending?.length !== 0)) && (
         <section aria-label="内置托管浏览器" className="space-y-3">
           <div className="border-b border-border pb-3">
             <h2 className="text-sm font-semibold">内置托管浏览器</h2>
             <p className="mt-1 text-xs text-muted-foreground">
-              {captureUnsupported ? '此 Gateway 无法采集画面，卸载已安装的 Chrome 会保留登录态。' : '可在线安装独立的 Chrome 稳定版，也可使用国内镜像下载。'}
+              {captureUnsupported ? '可卸载旧版安装的浏览器，登录数据将保留。' : '一次安装浏览器所需组件，自动复用主机上已有的兼容程序。'}
             </p>
           </div>
           <BrowserInstallCard

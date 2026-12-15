@@ -7,7 +7,7 @@ import { Button } from '../../ui/button.js'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../../ui/dropdown-menu.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Textarea } from '../../ui/textarea.js'
-import { BrowserEnvironmentDetails, browserProcessLabels } from './BrowserDiagnostics.js'
+import { BrowserEnvironmentDetails, browserProcessLabels, isBrowserHostUnsupported } from './BrowserDiagnostics.js'
 import { BrowserInstallCard } from './BrowserInstallCard.js'
 import { BrowserSelector } from './BrowserSelector.js'
 import { BrowserVideoStats } from './BrowserVideoStats.js'
@@ -38,7 +38,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   const browser = useManagedBrowser(canOperate)
   const { state, writer, connected, busy, error, cursor, canvas, painted } = browser
   const running = state?.status === 'running'
-  const captureUnsupported = state?.environment?.issues.includes('video-capture-unavailable')
+  const captureUnsupported = isBrowserHostUnsupported(state?.environment)
   const installing = Boolean(state && ['downloading', 'verifying', 'extracting'].includes(state.install.status))
   const page = state?.page
   const [menuOpen, setMenuOpen] = useState(false)
@@ -477,7 +477,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
           )}
           <Globe className="size-5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <p className="font-medium">{state?.status === 'unavailable' && !state.environment ? '浏览器已停用'
-            : state ? browserProcessLabels[state.status] : error ? '无法读取浏览器状态' : '正在读取浏览器状态…'}</p>
+            : state ? browserProcessLabels[captureUnsupported ? 'unsupported' : state.status] : error ? '无法读取浏览器状态' : '正在读取浏览器状态…'}</p>
           {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
           {state?.environment && !captureUnsupported && state.environment.browsers.length > 0 && (
             <BrowserSelector
@@ -489,8 +489,6 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
             />
           )}
           {state?.environment && state.install.supported && !captureUnsupported && (
-            installing || state.install.status === 'failed' || !state.environment?.browsers.length
-          ) && (
             <BrowserInstallCard
               state={state}
               canOperate={canOperate}
@@ -511,7 +509,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
             {reconnect}
             {state && ['stopped', 'unavailable', 'error'].includes(state.status) && !installing && <Button type="button" variant="outline" size="sm"
               disabled={busy || state.status === 'unavailable' && !state.environment} onClick={() => void browser.detect()}>重新检测</Button>}
-            {canOperate && (state?.status === 'stopped' || state?.status === 'error') && !installing && <Button type="button" size="sm" disabled={busy || !browser.canPlay}
+            {canOperate && !captureUnsupported && (state?.status === 'stopped' || state?.status === 'error') && !installing && <Button type="button" size="sm" disabled={busy || !browser.canPlay}
               onClick={() => {
                 const initialViewport = measureInitialBrowserViewport(panelRef.current?.getBoundingClientRect())
                 void browser.startAndTakeOver(initialViewport ?? undefined)

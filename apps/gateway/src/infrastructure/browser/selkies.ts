@@ -151,6 +151,7 @@ export class SelkiesMedia implements BrowserMedia {
       cwd: directory, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: {
         PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', HOME: directory, XDG_RUNTIME_DIR: directory,
+        ...(this.target.stateHome ? { XDG_STATE_HOME: this.target.stateHome } : {}),
         SELKIES_MASTER_TOKEN: master,
       },
     })

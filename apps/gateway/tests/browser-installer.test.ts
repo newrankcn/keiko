@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -11,6 +12,7 @@ import {
   uninstallManagedBrowserFiles,
 } from '../src/infrastructure/browser/installer.js'
 import type { BrowserInstallProgressEvent } from '../src/infrastructure/browser/installer.js'
+import { resolveManagedBrowserCatalogTarget } from '../src/infrastructure/browser/catalog.js'
 import type { ManagedBrowserArtifact } from '../src/infrastructure/browser/catalog.js'
 
 const tempDirs: string[] = []
@@ -21,6 +23,26 @@ function makeTempDir(): string {
   fs.chmodSync(dir, 0o700)
   tempDirs.push(dir)
   return dir
+}
+
+/** 用最小 ar 成员模拟 DEB，包含包外系统文件和带特殊权限的沙箱助手。 */
+function buildChromeDeb(root: string): Buffer {
+  const app = path.join(root, 'opt/google/chrome')
+  fs.mkdirSync(app, { recursive: true })
+  fs.writeFileSync(path.join(app, 'chrome'), 'test-browser', { mode: 0o755 })
+  fs.writeFileSync(path.join(app, 'chrome-sandbox'), 'test-sandbox')
+  fs.chmodSync(path.join(app, 'chrome-sandbox'), 0o4755)
+  fs.mkdirSync(path.join(root, 'etc'))
+  fs.symlinkSync('/opt/google/chrome/google-chrome', path.join(root, 'etc/google-chrome'))
+  const data = execFileSync('/usr/bin/tar', ['-cJf', '-', '-C', root, './opt/google/chrome', './etc'])
+  const member = (name: string, bytes: Buffer) => Buffer.concat([
+    Buffer.from(name.padEnd(16) + ' '.repeat(32) + String(bytes.length).padEnd(10) + '`\n'),
+    bytes, Buffer.alloc(bytes.length % 2, 10),
+  ])
+  return Buffer.concat([
+    Buffer.from('!<arch>\n'), member('debian-binary', Buffer.from('2.0\n')),
+    member('control.tar.xz', Buffer.from('ignored')), member('data.tar.xz', data),
+  ])
 }
 
 function buildSingleFileZip(entryName: string, content: string): Buffer {
@@ -81,6 +103,36 @@ afterEach(async () => {
 })
 
 describe('Managed browser archive installer', () => {
+  it.skipIf(process.platform === 'win32')('keeps only the Chrome tree from a verified DEB and preserves it after malformed input', async () => {
+    const root = makeTempDir()
+    const installPath = path.join(root, 'browser', 'installed')
+    const catalog = resolveManagedBrowserCatalogTarget('linux', 'x64')!
+    const install = (bytes: Buffer) => installManagedBrowserArchive({
+      installPath,
+      artifact: { ...catalog, size: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex') },
+      url: 'https://example.com/chrome.deb',
+      fetchImpl: async () => new Response(new Uint8Array(bytes)),
+    })
+    const bytes = buildChromeDeb(root)
+    await install(bytes)
+    const current = readInstalledManagedBrowser(installPath)!
+    expect(fs.readFileSync(current.executable, 'utf8')).toBe('test-browser')
+    const sandbox = path.join(path.dirname(current.executable), 'chrome-sandbox')
+    expect(fs.statSync(sandbox).mode & 0o7777).toBe(0o755)
+    expect(fs.readdirSync(path.join(installPath, 'chrome', catalog.version))).toEqual(['opt'])
+    await expect(install(bytes.subarray(0, -10))).rejects.toMatchObject({ code: 'BROWSER_INSTALL_FAILED' })
+    expect(readInstalledManagedBrowser(installPath)).toEqual(current)
+    expect(fs.readdirSync(installPath).some(name => name.startsWith('.staging-'))).toBe(false)
+  })
+
+  it('只向 Linux x64 主机提供托管浏览器安装包', () => {
+    expect(resolveManagedBrowserCatalogTarget('linux', 'x64')?.platform).toBe('linux64')
+    expect(resolveManagedBrowserCatalogTarget('linux', 'arm64')).toBeNull()
+    expect(resolveManagedBrowserCatalogTarget('darwin', 'arm64')).toBeNull()
+    expect(resolveManagedBrowserCatalogTarget('darwin', 'x64')).toBeNull()
+    expect(resolveManagedBrowserCatalogTarget('win32', 'x64')).toBeNull()
+  })
+
   it('downloads, verifies SHA-256, extracts atomically and uninstalls cleanly while keeping profile untouched', async () => {
     const root = makeTempDir()
     const installPath = path.join(root, 'browser', 'installed')

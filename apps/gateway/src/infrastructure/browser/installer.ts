@@ -6,8 +6,8 @@ import { pipeline } from 'node:stream/promises'
 import type { ReadableStream } from 'node:stream/web'
 import type { BrowserInstallStatus } from '@keiko/protocol/gateway'
 import { BrowserAccessError } from './access.js'
-import { extractBrowserZip } from './archive.js'
-import type { ManagedBrowserArtifact } from './catalog.js'
+import { extractBrowserDeb, extractBrowserZip } from './archive.js'
+import { SELKIES_ARTIFACT, type ManagedBrowserArtifact } from './catalog.js'
 
 const DEFAULT_STALL_TIMEOUT_MS = 30_000
 const CURRENT_RECORD_FILENAME = 'current.json'
@@ -33,14 +33,19 @@ export interface BrowserInstallProgressEvent {
   readonly progress: number | null
 }
 
-export interface InstallManagedBrowserOptions {
+interface DownloadOptions {
   readonly installPath: string
-  readonly artifact: ManagedBrowserArtifact
+  readonly artifact: Pick<ManagedBrowserArtifact, 'size' | 'sha256'>
   readonly url: string
   readonly onProgress?: (event: BrowserInstallProgressEvent) => void
   readonly signal?: AbortSignal
   readonly fetchImpl?: typeof fetch
   readonly stallTimeoutMs?: number
+}
+
+/** 浏览器安装还需要归档布局，用于解包和写入版本清单。 */
+export interface InstallManagedBrowserOptions extends DownloadOptions {
+  readonly artifact: ManagedBrowserArtifact
 }
 
 export interface InstalledManagedBrowserInfo {
@@ -122,6 +127,116 @@ export function readInstalledManagedBrowser(installPath: string): InstalledManag
   }
 }
 
+/** 下载时限制字节数与停滞时间，只有大小及摘要均匹配后才允许解包或执行。 */
+async function downloadVerified(archivePath: string, options: DownloadOptions): Promise<string> {
+  const { artifact, url, onProgress, signal } = options
+  const fetchImpl = options.fetchImpl ?? fetch
+  const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS
+  signal?.throwIfAborted()
+  onProgress?.({ status: 'downloading', downloadedBytes: 0, totalBytes: artifact.size, progress: 0 })
+
+  const stallController = new AbortController()
+  let stallTimer: ReturnType<typeof setTimeout> | undefined
+  const resetStallTimer = () => {
+    clearTimeout(stallTimer)
+    stallTimer = setTimeout(() => {
+      stallController.abort(installFailed())
+    }, stallTimeoutMs)
+    stallTimer.unref()
+  }
+  const combinedSignal = signal ? AbortSignal.any([signal, stallController.signal]) : stallController.signal
+  resetStallTimer()
+
+  let downloadedBytes = 0
+  const hash = crypto.createHash('sha256')
+  try {
+    const response = await fetchImpl(url, { signal: combinedSignal, redirect: 'follow' })
+    if (!response.ok || !response.body) throw installFailed()
+    const contentLengthHeader = response.headers.get('content-length')
+    if (contentLengthHeader !== null) {
+      const declared = Number(contentLengthHeader)
+      if (!Number.isSafeInteger(declared) || declared !== artifact.size) {
+        await response.body.cancel().catch(() => undefined)
+        throw installFailed()
+      }
+    }
+
+    const fd = fs.openSync(archivePath, 'wx', 0o600)
+    const output = fs.createWriteStream(archivePath, { fd, autoClose: true })
+    const counter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        if (chunk.length > 0) resetStallTimer()
+        downloadedBytes += chunk.length
+        if (downloadedBytes > artifact.size) {
+          callback(installFailed())
+          return
+        }
+        hash.update(chunk)
+        const progress = artifact.size > 0
+          ? Math.min(100, Math.floor((downloadedBytes * 100) / artifact.size))
+          : 100
+        onProgress?.({
+          status: 'downloading',
+          downloadedBytes,
+          totalBytes: artifact.size,
+          progress,
+        })
+        callback(null, chunk)
+      },
+    })
+    await pipeline(Readable.fromWeb(response.body as ReadableStream<Uint8Array>), counter, output, {
+      signal: combinedSignal,
+    })
+  } finally {
+    clearTimeout(stallTimer)
+  }
+
+  signal?.throwIfAborted()
+  onProgress?.({ status: 'verifying', downloadedBytes: artifact.size, totalBytes: artifact.size, progress: 100 })
+  const actualSha256 = hash.digest('hex')
+  if (downloadedBytes !== artifact.size || actualSha256 !== artifact.sha256) {
+    throw installFailed()
+  }
+  return actualSha256
+}
+
+/** 仅从 Gateway 私有目录读取本版 Selkies；版本兼容性由宿主探测复核。 */
+export function readInstalledSelkies(installPath: string): string | undefined {
+  try {
+    requireOwnedDirectory(installPath)
+    const directory = path.join(installPath, 'selkies')
+    requireOwnedDirectory(directory)
+    const executable = path.join(directory, SELKIES_ARTIFACT.archiveName)
+    const file = fs.lstatSync(executable)
+    if (!file.isFile() || file.uid !== process.getuid?.() || (file.mode & 0o7777) !== 0o700) return undefined
+    return executable
+  } catch {
+    return undefined
+  }
+}
+
+/** 安装官方单文件版；验证通过前不替换生效文件，也不触碰 Chrome 的清单或 Profile。 */
+export async function installManagedSelkies(options: Omit<DownloadOptions, 'artifact'> & {
+  readonly verify: (executable: string) => Promise<boolean>
+}): Promise<void> {
+  const { installPath, signal, verify } = options
+  const directory = path.join(installPath, 'selkies')
+  requireOwnedDirectory(path.dirname(installPath), true)
+  requireOwnedDirectory(installPath, true)
+  requireOwnedDirectory(directory, true)
+  const staged = path.join(directory, '.download-' + crypto.randomUUID())
+  try {
+    await downloadVerified(staged, { ...options, artifact: SELKIES_ARTIFACT })
+    signal?.throwIfAborted()
+    fs.chmodSync(staged, 0o700)
+    if (!await verify(staged)) throw installFailed()
+    signal?.throwIfAborted()
+    fs.renameSync(staged, path.join(directory, SELKIES_ARTIFACT.archiveName))
+  } finally {
+    fs.rmSync(staged, { force: true })
+  }
+}
+
 /**
  * 流式下载、SHA-256 核验、安全解压并原子切换内置托管浏览器。
  * 失败或中止时自动清理全部暂存文件，保留已有生效版本不受影响。
@@ -131,9 +246,7 @@ export function readInstalledManagedBrowser(installPath: string): InstalledManag
 export async function installManagedBrowserArchive(
   options: InstallManagedBrowserOptions,
 ): Promise<InstalledManagedBrowserRecord> {
-  const { installPath, artifact, url, onProgress, signal } = options
-  const fetchImpl = options.fetchImpl ?? fetch
-  const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS
+  const { installPath, artifact, onProgress, signal } = options
 
   requireOwnedDirectory(path.dirname(installPath), true)
   requireOwnedDirectory(installPath, true)
@@ -148,75 +261,15 @@ export async function installManagedBrowserArchive(
   let movedPrevious = false
 
   try {
-    signal?.throwIfAborted()
-    onProgress?.({ status: 'downloading', downloadedBytes: 0, totalBytes: artifact.size, progress: 0 })
-
-    const stallController = new AbortController()
-    let stallTimer: ReturnType<typeof setTimeout> | undefined
-    const resetStallTimer = () => {
-      clearTimeout(stallTimer)
-      stallTimer = setTimeout(() => {
-        stallController.abort(installFailed())
-      }, stallTimeoutMs)
-      stallTimer.unref()
-    }
-    const combinedSignal = signal ? AbortSignal.any([signal, stallController.signal]) : stallController.signal
-    resetStallTimer()
-
-    let downloadedBytes = 0
-    const hash = crypto.createHash('sha256')
-    try {
-      const response = await fetchImpl(url, { signal: combinedSignal, redirect: 'follow' })
-      if (!response.ok || !response.body) throw installFailed()
-      const contentLengthHeader = response.headers.get('content-length')
-      if (contentLengthHeader !== null) {
-        const declared = Number(contentLengthHeader)
-        if (!Number.isSafeInteger(declared) || declared !== artifact.size) {
-          await response.body.cancel().catch(() => undefined)
-          throw installFailed()
-        }
-      }
-
-      const fd = fs.openSync(archivePath, 'wx', 0o600)
-      const output = fs.createWriteStream(archivePath, { fd, autoClose: true })
-      const counter = new Transform({
-        transform(chunk: Buffer, _encoding, callback) {
-          if (chunk.length > 0) resetStallTimer()
-          downloadedBytes += chunk.length
-          if (downloadedBytes > artifact.size) {
-            callback(installFailed())
-            return
-          }
-          hash.update(chunk)
-          const progress = artifact.size > 0
-            ? Math.min(100, Math.floor((downloadedBytes * 100) / artifact.size))
-            : 100
-          onProgress?.({
-            status: 'downloading',
-            downloadedBytes,
-            totalBytes: artifact.size,
-            progress,
-          })
-          callback(null, chunk)
-        },
-      })
-      await pipeline(Readable.fromWeb(response.body as ReadableStream<Uint8Array>), counter, output, {
-        signal: combinedSignal,
-      })
-    } finally {
-      clearTimeout(stallTimer)
-    }
-
-    signal?.throwIfAborted()
-    onProgress?.({ status: 'verifying', downloadedBytes: artifact.size, totalBytes: artifact.size, progress: 100 })
-    const actualSha256 = hash.digest('hex')
-    if (downloadedBytes !== artifact.size || actualSha256 !== artifact.sha256) {
-      throw installFailed()
-    }
-
+    const actualSha256 = await downloadVerified(archivePath, options)
     signal?.throwIfAborted()
     onProgress?.({ status: 'extracting', downloadedBytes: null, totalBytes: null, progress: null })
-    await extractBrowserZip(archivePath, extractDir, { signal })
+    if (artifact.archiveName.endsWith('.deb')) {
+      await extractBrowserDeb(archivePath, extractDir, signal)
+    } else {
+      await extractBrowserZip(archivePath, extractDir, { signal })
+    }
+    signal?.throwIfAborted()
     // 提前删除压缩包释放磁盘空间。
     fs.rmSync(archivePath, { force: true })
 
@@ -274,6 +327,7 @@ export function uninstallManagedBrowserFiles(installPath: string): void {
   requireOwnedDirectory(installPath, false)
   fs.rmSync(path.join(installPath, CURRENT_RECORD_FILENAME), { force: true })
   fs.rmSync(path.join(installPath, 'chrome'), { recursive: true, force: true })
+  fs.rmSync(path.join(installPath, 'selkies'), { recursive: true, force: true })
   for (const entry of fs.readdirSync(installPath)) {
     if (entry.startsWith('.staging-') || entry.startsWith('.current-')) {
       fs.rmSync(path.join(installPath, entry), { recursive: true, force: true })

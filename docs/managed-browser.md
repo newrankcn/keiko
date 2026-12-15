@@ -15,9 +15,10 @@
 
 ## 默认浏览器、内置免预装与持久 Profile
 
-Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chrome**、**Microsoft Edge** 与 **Chromium**（136 及以上版本），并同时支持在工作台或「设置 → 连接与扩展 → 浏览器」中**一键在线安装内置 Chrome（Google Chrome for Testing 稳定版锁定版本）**到 `<dataRoot>/browser/installed/`，无需用户先登录服务器手动下载安装浏览器。
+Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chrome**、**Microsoft Edge** 与 **Chromium**（136 及以上版本），并同时支持在工作台或「设置 → 连接与扩展 → 浏览器」中**一键在线安装内置 Chrome（Linux x64 为 Google Chrome 正式版）**到 `<dataRoot>/browser/installed/`，无需用户先登录服务器手动下载安装浏览器。
 
-- **国内镜像开关**：在线安装卡片默认开启「使用国内镜像源」（`china`，使用国内镜像加速下载）；关闭后从 Google 官方源（`global`）下载；也可在 `keiko.json` 通过 `browser.downloadBaseUrl` 指定自有内网/OSS 镜像根。安装包经流式 SHA-256 核验与内置安全 ZIP 解压（不依赖宿主机 `unzip` 命令），原子落盘并自动设为默认选中。
+- **下载源**：Linux x64 默认从 [Keiko 国内镜像](https://niop-github-obj.newrank.cn/keiko/mirror/chrome/google-chrome-stable_159.0.8154.58-1_amd64.deb) 下载固定版本；开关同时控制 Chrome 与 Selkies，单独补齐显示组件时也可切换。关闭后分别从 Google 软件仓库和 GitHub 官方发布页下载。自定义 `browser.downloadBaseUrl` 优先，Linux 镜像根下直接存放 `google-chrome-stable_159.0.8154.58-1_amd64.deb` 和 `selkies-2.3.0-x86_64`。仅 Linux x64 Gateway 支持在线安装。
+- **安装与切换**：Gateway 校验大小和 SHA-256 后，用支持 xz 的 `/usr/bin/tar`（GNU tar 需要 `xz`）只提取 DEB 的 `opt/google/chrome`，不执行系统安装脚本。旧版仍可使用；停止共享浏览器后点击「切换至 159.0.8154.58」才会替换已安装版本。系统已有兼容浏览器时优先复用。安装成功后自动选中内置 Chrome，沿用原 Profile。
 - Gateway 先拉起 Selkies 原生 Wayland 合成器及内置单应用锁定窗口管理器（`--wm=true --desktop=false|locked --wm-maximize=true|locked --wm-decorations=false --wm-menus=false --wm-keybinds=false`，独占私有 `0700` 目录下的 `wayland-0`），再以 `--ozone-platform=wayland --start-maximized` 启动原生有界面浏览器；停止时先关闭浏览器落盘 Profile，再停止合成器。即使宿主已有桌面，也不会复用现有的 `DISPLAY` 或 `WAYLAND_DISPLAY`。默认 Profile 位于 `<dataRoot>/browser/profile`，Edge 使用 `<dataRoot>/browser/profile-edge`。重启或卸载内置浏览器后仍会保留登录态和 Cookie。选择与下载源偏好保存在 `<dataRoot>/config/browser.json`。
 
 ## 设置
@@ -28,9 +29,8 @@ Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chro
 
 | Gateway 平台 | 当前支持情况 |
 | --- | --- |
-| Linux x64（如 Ubuntu 24.04 LTS amd64） | 使用普通非 root 账号。可在线安装内置 Chrome，也可安装受支持的系统浏览器。除预装 Selkies 2.3.0 外，还需补齐浏览器共享库，建议安装中文字体 `fonts-noto-cjk`。目标 LXC 环境下的原生 Wayland 与动态 resize 仍待实机验收。 |
-| macOS Apple Silicon | 可以探测浏览器，尚无对应采集实现，无法启动共享浏览器。Mac 可作为客户端访问 Linux Gateway。 |
-| Windows 11 x64 | 尚未开放托管启动。 |
+| Linux x64（如 Ubuntu 24.04 LTS amd64） | 使用普通非 root 账号。可在线安装内置 Chrome，也可安装受支持的系统浏览器。点击「安装浏览器」可一并补齐 Selkies 2.3.0。仍需补齐浏览器共享库，建议安装中文字体 `fonts-noto-cjk`。目标 LXC 环境下的原生 Wayland 与动态 resize 仍待实机验收。 |
+| macOS、Windows、Linux 非 x64 | Gateway 不支持安装或启动托管浏览器，设置页仍可卸载旧版内置浏览器。可作为客户端连接 Linux x64 Gateway。 |
 
 安装后可用「重新检测」刷新宿主状态。升级时请同步更新 Gateway 和工作台。显式设置 `browser.executablePath` 后只检查该路径，修改设置须重启 Gateway。详见[配置参考](./configuration.md#托管浏览器)。
 
@@ -38,7 +38,9 @@ Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chro
 
 ## Selkies 与带宽控制
 
-1. 在 Gateway 所在的 Linux x64 容器或内网主机预装 [Selkies 2.3.0](https://github.com/selkies-project/selkies/releases/tag/2.3.0)。确认运行 Gateway 的账号可执行 `selkies --version`。Keiko 依次检查 `/usr/local/bin/selkies`、`/usr/bin/selkies`、`/opt/selkies/bin/selkies`，其他位置请指定 `browser.selkies.executablePath`。无需另启常驻服务，也无需开放 UDP 端口或配置公网 IP。
+1. 在 Linux x64（glibc）宿主上，Keiko 先检查 `/usr/local/bin/selkies`、`/usr/bin/selkies`、`/opt/selkies/bin/selkies`，再检查内置组件。缺少兼容版本时通过统一的「安装浏览器」或「补齐浏览器组件」入口安装，也可自行预装 [Selkies 2.3.0](https://github.com/selkies-project/selkies/releases/tag/2.3.0)。显式指定 `browser.selkies.executablePath` 时只使用该路径。Keiko 使用 Selkies 自带的 Wayland 合成器，无需另装桌面或启动常驻服务。
+
+   [官方单文件版](https://github.com/selkies-project/selkies/releases/download/2.3.0/selkies-2.3.0-x86_64) 下载约 89.2 MiB，校验大小、SHA-256 和版本后原子写入 `<dataRoot>/browser/installed/selkies/`。首次启动时在该私有目录下缓存解包内容（约 120 MB），数据目录需允许执行。显示组件默认从 [Keiko 国内镜像](https://niop-github-obj.newrank.cn/keiko/mirror/selkies/selkies-2.3.0-x86_64) 获取，校验与官方源一致。安装按总字节数展示进度。取消或失败后保留已安装的部分，重试仅补缺失项。卸载时一并移除 Keiko 管理的 Chrome 与显示组件，保留系统程序和登录数据。
 2. 画面流与控制输入统一复用 Gateway 现有 HTTPS/WSS 端口。在设置中点击「重新检测」并启动浏览器后，工具栏展开「视频流」可查看解码帧率、画布绘制帧率、接收至绘制耗时、接收码率、当前单路码率上限、总出口预算、每帧解码耗时与丢帧数。前台可见时，正常解码帧优先在解码后直接绘制并立即尝试回传确认，短时间突发帧与后台标签仍合并到刷新周期。「接收至绘制」是客户端从收到视频帧到提交画布的平均耗时，不含网络传输、服务端处理和屏幕显示时间。静止时帧率可降至 0。
 3. Gateway 在私有 Unix socket 上代理 Selkies 的 WebSocket 流与原生 Wayland 输入：客户端永不直连 Selkies；仅 Gateway 的内部单一 `controller` 连接持有 `mk_control`，经 Gateway 校验当前活跃接管租约后，将协议白名单内的键鼠、滚轮、中文 IME 与纯文本剪贴板翻译为 Selkies 指令，并仅向当前控制者下发原生 PNG 光标位图与纯文本剪贴板。Selkies 的桌面外壳、WM 边框/菜单/快捷键、二进制剪贴板、文件传输、命令、音频、麦克风、摄像头和手柄均关闭。
 4. 画面支持动态视口（默认 `1280×800`，范围 `320×240`～`1920×1200`）、H.264（按硬件能力选择 NVENC、VA-API 或软件编码）、CBR 码率控制与静止精修 CRF 18。动态采集目标为 30 FPS，在新版 Gateway 启动托管浏览器时生效，无需改动 `keiko.json`。实际帧率取决于页面变化、编码性能、网络和客户端解码能力。码率由应用管理，不提供用户设置。总出口预算为 5 Mbps，预留约 12% 给协议与控制消息。1～2 人观看时每路编码上限为 2 Mbps，3 人时每路为 1466 kbps，更多观看者继续均分视频预算。Selkies 拥塞控制可进一步降速。接收码率包含测速填充，关键帧等也可能造成短时峰值，不能把编码上限当作瞬时网络限速。

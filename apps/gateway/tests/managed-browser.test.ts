@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { resolveManagedBrowserCatalogTarget, resolveManagedBrowserDownloadUrl, resolveSelkiesDownloadUrl } from '../src/infrastructure/browser/catalog.js'
 import type { BrowserDiscovery } from '../src/infrastructure/browser/environment.js'
 import { ManagedBrowser } from '../src/infrastructure/browser/managed-browser.js'
 import { resolveStoragePaths } from '../src/infrastructure/storage-path.js'
@@ -32,6 +33,20 @@ afterEach(async () => {
 })
 
 describe('ManagedBrowser lifecycle', () => {
+  it('不支持的 Gateway 不下发安装目标，并在探测和下载前拒绝安装', async () => {
+    const base = fixture(defaultSelkies)
+    const install = vi.fn()
+    const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), {}, {
+      discover: base.discover, launch: base.launch, install,
+      resolveCatalogTarget: () => resolveManagedBrowserCatalogTarget('darwin', 'arm64'),
+    })
+    fixtures.add({ browser, dispose: () => undefined })
+    expect(browser.state.install).toMatchObject({ supported: false, pending: [], targetVersion: null, targetBytes: null })
+    await expect(browser.install()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
+    expect(base.discover).not.toHaveBeenCalled()
+    expect(install).not.toHaveBeenCalled()
+  })
+
   it('使用 Selkies 原生 Wayland：零端口配置探测，先启合成器再启浏览器，回收先关浏览器再停合成器', async () => {
     const waylandDisplay = { runtimeDir: '/tmp/keiko-ws-1', waylandDisplay: 'wayland-0', width: 960, height: 720 }
     const media = {
@@ -143,7 +158,7 @@ describe('ManagedBrowser lifecycle', () => {
     })
     expect(discover).not.toHaveBeenCalled()
     expect(await browser.detect()).toMatchObject({ status: 'unavailable', environment: { issues: ['executable-invalid'] } })
-    expect(discover).toHaveBeenCalledWith(fixtureExecutable, undefined, { settings: defaultSelkies.selkies })
+    expect(discover).toHaveBeenCalledWith(fixtureExecutable, undefined, { installPath: expect.any(String), settings: defaultSelkies.selkies })
     expect(launch).not.toHaveBeenCalled()
     await expect(browser.detect()).resolves.toMatchObject({ status: 'stopped' })
     expect(launch).not.toHaveBeenCalled()
@@ -371,15 +386,104 @@ describe('ManagedBrowser lifecycle', () => {
     expect(closeAsync).toHaveBeenCalledBefore(closeMedia)
   })
 
+  it('installs both components as one job and reuses Chrome when retrying a failed display download', async () => {
+    const base = fixture(defaultSelkies)
+    const artifact = resolveManagedBrowserCatalogTarget('linux', 'x64')!
+    const candidate = { id: 'managed-chrome', product: 'chrome' as const, name: 'Chrome',
+      version: artifact.version, isSystemDefault: false, managed: true }
+    const record = { version: 1 as const, product: 'chrome' as const, browserVersion: artifact.version,
+      platform: artifact.platform, relativeExecutable: artifact.relativeExecutable, sha256: artifact.sha256,
+      installedAt: '2026-12-15T00:00:00.000Z' }
+    let chromeReady = false
+    let displayReady = false
+    const install = vi.fn(async () => { chromeReady = true; return record })
+    const installSelkies = vi.fn().mockRejectedValueOnce(new Error('offline')).mockImplementation(async () => { displayReady = true })
+    const managed = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), {}, {
+      resolveCatalogTarget: () => artifact, launch: base.launch, install, installSelkies,
+      readInstalled: () => chromeReady ? { record, executable: fixtureExecutable } : null,
+      discover: async () => ({
+        environment: {
+          platform: 'linux', arch: 'x64', osVersion: '6', browser: chromeReady ? candidate : null,
+          browsers: chromeReady ? [candidate] : [], videoCodecs: displayReady ? ['h264'] : [],
+          issues: displayReady ? [] : ['selkies-not-found'],
+        },
+        interactive: true, baseIssues: displayReady ? [] : ['selkies-not-found'],
+        candidates: chromeReady ? [{ view: candidate, executable: fixtureExecutable }] : [],
+        ...(displayReady ? { selkies: { executable: '/example/selkies' } } : {}),
+      }),
+    })
+    fixtures.add({ browser: managed, dispose: () => undefined })
+    const progress: number[] = []
+    managed.subscribe(state => {
+      if (state.install.downloadedBytes !== null) progress.push(state.install.downloadedBytes)
+    }, () => undefined)
+    const start = await managed.install()
+    expect(start.install).toMatchObject({ pending: ['chrome', 'selkies'], totalBytes: artifact.size + 93572319 })
+    await vi.waitFor(() => expect(managed.state.install.status).toBe('failed'))
+    expect(progress).toContain(artifact.size)
+    expect(managed.state.install).toMatchObject({ component: 'selkies', pending: ['selkies'], targetBytes: 93572319 })
+    expect(installSelkies).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://niop-github-obj.newrank.cn/keiko/mirror/selkies/selkies-2.3.0-x86_64' }))
+    await managed.install({ source: 'global' })
+    await vi.waitFor(() => expect(managed.state.install.status).toBe('idle'))
+    expect(managed.state.install.pending).toEqual([])
+    expect(managed.state.status).toBe('stopped')
+    await managed.install()
+    expect(install).toHaveBeenCalledOnce()
+    expect(installSelkies).toHaveBeenCalledTimes(2)
+    expect(installSelkies).toHaveBeenLastCalledWith(expect.objectContaining({ url: 'https://github.com/selkies-project/selkies/releases/download/2.3.0/selkies-2.3.0-x86_64' }))
+  })
+
+  it('reuses the explicit browser path and only fetches the missing display runtime', async () => {
+    const base = fixture(defaultSelkies)
+    const paths = resolveStoragePaths({ dataRoot: base.dataRoot })
+    const done = Promise.withResolvers<void>()
+    let ready = false
+    const installSelkies = vi.fn(async () => { await done.promise; ready = true })
+    const managed = new ManagedBrowser(paths, { executablePath: fixtureExecutable }, {
+      resolveCatalogTarget: () => resolveManagedBrowserCatalogTarget('linux', 'x64'),
+      launch: base.launch,
+      installSelkies,
+      discover: async (_executable, _install, probe) => {
+        expect(probe.installPath).toBe(paths.browserInstallPath)
+        const view = { id: 'custom', name: 'Chrome', product: 'chrome' as const, version: '159.0.8154.58', isSystemDefault: false }
+        return {
+          environment: {
+            platform: 'linux', arch: 'x64', osVersion: '6', browser: view, browsers: [view],
+            videoCodecs: ready ? ['h264'] : [], issues: ready ? [] : ['selkies-not-found'],
+          },
+          candidates: [{ view, executable: fixtureExecutable }], interactive: true,
+          baseIssues: ready ? [] : ['selkies-not-found'],
+          ...(ready ? { selkies: { executable: '/example/selkies' } } : {}),
+        }
+      },
+    })
+    fixtures.add({ browser: managed, dispose: () => undefined })
+    const before = await managed.detect()
+    expect(before.install).toMatchObject({ supported: true, pending: ['selkies'], targetBytes: 93572319 })
+    const start = await managed.install()
+    expect(start.install).toMatchObject({ component: 'selkies', status: 'downloading', totalBytes: 93572319 })
+    expect(installSelkies).toHaveBeenCalledWith(expect.objectContaining({
+      url: 'https://niop-github-obj.newrank.cn/keiko/mirror/selkies/selkies-2.3.0-x86_64',
+    }))
+    await expect(managed.start()).rejects.toMatchObject({ code: 'BROWSER_BUSY' })
+    done.resolve()
+    await vi.waitFor(() => expect(managed.state.install.status).toBe('idle'))
+    expect(managed.state.install.pending).toEqual([])
+    expect(managed.state.status).toBe('stopped')
+    expect(managed.state.selection).toEqual(before.selection)
+  })
+
   it('supports managed Chrome installation with SSE progress, cancellation, mirror source selection and uninstall', async () => {
-    const artifact = {
-      version: '159.0.8154.59',
-      platform: 'linux64' as const,
-      archiveName: 'chrome-linux64.zip',
-      relativeExecutable: 'chrome-linux64/chrome',
-      size: 1000,
-      sha256: 'a'.repeat(64),
-    }
+    const artifact = resolveManagedBrowserCatalogTarget('linux', 'x64')!
+    expect(artifact).toMatchObject({
+      version: '159.0.8154.58', size: 151925020, relativeExecutable: 'opt/google/chrome/chrome',
+      sha256: '5ab9d93f3a84a2b1d9b5f40ef0561a5f67a242c073988054654f97ba2fa98e9a',
+    })
+    const executable = '/data/browser/installed/chrome/' + artifact.version + '/' + artifact.relativeExecutable
+    expect(resolveSelkiesDownloadUrl('china', 'https://example.com/custom/'))
+      .toBe('https://example.com/custom/selkies-2.3.0-x86_64')
+    expect(resolveManagedBrowserDownloadUrl(artifact, 'china', 'https://example.com/custom/'))
+      .toBe('https://example.com/custom/google-chrome-stable_159.0.8154.58-1_amd64.deb')
     const managedCandidate = {
       id: 'managed-chrome', product: 'chrome' as const, name: '内置 Chrome（托管）',
       version: artifact.version, isSystemDefault: false, managed: true,
@@ -402,7 +506,7 @@ describe('ManagedBrowser lifecycle', () => {
           issues: installedOnDisk ? [] : ['browser-not-found'],
         },
         candidates: installedOnDisk
-          ? [{ view: managedCandidate, executable: '/data/browser/installed/chrome/159.0.8154.59/chrome-linux64/chrome' }]
+          ? [{ view: managedCandidate, executable }]
           : [],
         baseIssues: installedOnDisk ? [] : ['browser-not-found'],
         interactive: true,
@@ -417,16 +521,16 @@ describe('ManagedBrowser lifecycle', () => {
               platform: 'linux64', relativeExecutable: artifact.relativeExecutable,
               sha256: artifact.sha256, installedAt: '2026-12-13T00:00:00.000Z',
             },
-            executable: '/data/browser/installed/chrome/159.0.8154.59/chrome-linux64/chrome',
+            executable,
           }
         : null,
       install: async (options) => {
         requestedUrls.push(options.url)
-        options.onProgress?.({ status: 'downloading', downloadedBytes: 500, totalBytes: 1000, progress: 50 })
+        options.onProgress?.({ status: 'downloading', downloadedBytes: artifact.size / 2, totalBytes: artifact.size, progress: 50 })
         options.signal?.addEventListener('abort', () => installGate.resolve(), { once: true })
         await installGate.promise
         if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
-        options.onProgress?.({ status: 'verifying', downloadedBytes: 1000, totalBytes: 1000, progress: 100 })
+        options.onProgress?.({ status: 'verifying', downloadedBytes: artifact.size, totalBytes: artifact.size, progress: 100 })
         options.onProgress?.({ status: 'extracting', downloadedBytes: null, totalBytes: null, progress: null })
         installedOnDisk = true
         return {
@@ -454,7 +558,7 @@ describe('ManagedBrowser lifecycle', () => {
     // 启动安装后立即返回 downloading，并互斥 start/select/uninstall/二次 install。
     const started = await managed.install({ source: 'china' })
     expect(started.install).toMatchObject({ status: 'downloading', source: 'china' })
-    expect(requestedUrls[0]).toContain('cdn.npmmirror.com/binaries/chrome-for-testing/159.0.8154.59/linux64/chrome-linux64.zip')
+    expect(requestedUrls[0]).toBe('https://niop-github-obj.newrank.cn/keiko/mirror/chrome/google-chrome-stable_159.0.8154.58-1_amd64.deb')
     await expect(managed.start()).rejects.toMatchObject({ code: 'BROWSER_BUSY' })
     await expect(managed.install()).rejects.toMatchObject({ code: 'BROWSER_BUSY' })
     await expect(managed.uninstall()).rejects.toMatchObject({ code: 'BROWSER_BUSY' })
@@ -468,7 +572,7 @@ describe('ManagedBrowser lifecycle', () => {
     installedOnDisk = false
     installGate = Promise.withResolvers<void>()
     await managed.install({ source: 'global' })
-    expect(requestedUrls[1]).toContain('storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux64/chrome-linux64.zip')
+    expect(requestedUrls[1]).toBe('https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_159.0.8154.58-1_amd64.deb')
     installGate.resolve()
     await vi.waitFor(() => {
       expect(managed.state.install?.status).toBe('idle')

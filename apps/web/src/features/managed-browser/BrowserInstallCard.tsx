@@ -3,13 +3,14 @@ import { Download, Loader2, Trash2, X } from 'lucide-react'
 import type { BrowserDownloadSource, BrowserStateView, InstallManagedBrowserInput } from '@keiko/protocol/gateway'
 import { Badge } from '../../ui/badge.js'
 import { Button } from '../../ui/button.js'
+import { isBrowserHostUnsupported } from './BrowserDiagnostics.js'
 
 function formatMiB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
 }
 
 /**
- * 内置托管浏览器（Chrome for Testing Stable）管理卡片。
+ * 浏览器一体安装卡片。步骤和总下载量由 Gateway 根据宿主环境决定。
  * 提供国内镜像开关、在线安装进度、取消安装与卸载操作，供右侧栏面板与浏览器设置页复用。
  */
 export function BrowserInstallCard({
@@ -34,26 +35,29 @@ export function BrowserInstallCard({
   const [sourceOverride, setSourceOverride] = useState<BrowserDownloadSource | null>(null)
   const [confirmUninstall, setConfirmUninstall] = useState(false)
 
-  if (!install.supported) return null
-
-  const installing = install.status === 'downloading' || install.status === 'verifying' || install.status === 'extracting'
+  const managed = install.managed ?? (install.installedVersion !== null)
+  const pending = !state.environment || isBrowserHostUnsupported(state.environment) ? []
+    : install.pending ?? (install.supported && install.installedVersion !== install.targetVersion ? ['chrome'] : [])
+  const installing = ['downloading', 'verifying', 'extracting'].includes(install.status)
   const browserActive = ['starting', 'running', 'stopping'].includes(state.status)
-  const installed = install.installedVersion !== null
-  const needsUpgrade = Boolean(installed && install.targetVersion && install.installedVersion !== install.targetVersion)
+  const display = pending.includes('selkies')
+  const chrome = pending.includes('chrome')
+  const switching = chrome && install.installedVersion !== null
+  const offerInstall = install.supported && pending.length > 0
   const effectiveSource: BrowserDownloadSource = installing ? install.source : (sourceOverride ?? install.source)
   const useChinaMirror = effectiveSource === 'china'
-  const showConfirmUninstall = confirmUninstall && installed && !browserActive
+  const showConfirmUninstall = confirmUninstall && managed && !browserActive
+  if (!installing && !offerInstall && (compact || !managed) && install.status !== 'failed') return null
 
-  // 紧凑模式仅在尚未安装、正在安装或安装失败时显示，避免已安装就绪后与默认浏览器卡片重复。
-  if (compact && installed && !installing && install.status !== 'failed') return null
-
+  const component = install.component === 'selkies' ? '显示组件' : 'Chrome'
+  const description = chrome && display ? '将安装 Chrome 和显示组件，包含 Wayland 和 H.264 编码。'
+    : display ? '将复用已有浏览器，补齐显示组件。'
+      : chrome ? '将安装 Google Chrome。' : '卸载时保留登录数据和系统已安装的程序。'
   const phaseText = install.status === 'downloading'
-    ? `正在下载内置 Chrome（${install.progress ?? 0}%）`
+    ? `正在下载${component}（${install.progress ?? 0}%）`
     : install.status === 'verifying'
-      ? '正在校验安装包完整性（SHA-256）…'
-      : install.status === 'extracting'
-        ? '正在解压并初始化内置浏览器…'
-        : ''
+      ? `正在校验${component}…`
+      : install.status === 'extracting' ? '正在解压浏览器…' : ''
 
   const progressText = install.status === 'downloading'
     && install.downloadedBytes !== null
@@ -63,31 +67,28 @@ export function BrowserInstallCard({
 
   return (
     <div className={`w-full rounded-xl border border-border bg-card p-4 text-left ${compact ? 'max-w-md space-y-3' : 'space-y-4'}`}>
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0 space-y-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <p className="text-xs font-semibold text-foreground">内置 Chrome（稳定版托管）</p>
-            {installed && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">已安装 {install.installedVersion}</Badge>}
-          </div>
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
-            {installed
-              ? '由 Keiko 独立托管在数据目录，不依赖宿主机预装浏览器，卸载时保留登录态 Profile。'
-              : `无需在宿主机手动安装 Chrome，由 Gateway 直接下载独立稳定版${install.targetVersion ? `（${install.targetVersion}）` : ''}${install.targetBytes ? `，约 ${formatMiB(install.targetBytes)}` : ''}。`}
-          </p>
+      <div className="space-y-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <p className="text-xs font-semibold text-foreground">Keiko 浏览器</p>
+          {managed && !installing && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+            {offerInstall ? '待补齐' : '已安装'}
+          </Badge>}
         </div>
+        <p className="text-[11px] leading-relaxed text-muted-foreground">
+          {description}
+          {offerInstall && install.targetBytes ? ` 预计下载 ${formatMiB(install.targetBytes)}。` : ''}
+        </p>
       </div>
 
-      {(!installed || needsUpgrade || installing || install.status === 'failed') && (
+      {(offerInstall || installing) && (
         install.customSourceConfigured ? (
-          <p className="text-[11px] text-muted-foreground">
-            当前 Gateway 已配置自定义下载镜像源（browser.downloadBaseUrl）。
-          </p>
+          <p className="text-[11px] text-muted-foreground">使用 Gateway 配置的自定义镜像。</p>
         ) : (
           <div className="flex items-center justify-between gap-3 rounded-lg bg-muted/40 px-3 py-2">
             <div className="min-w-0">
               <p id={switchId} className="text-xs font-medium text-foreground">使用国内镜像源</p>
               <p id={`${switchId}-desc`} className="mt-0.5 text-[11px] text-muted-foreground">
-                {useChinaMirror ? '已开启：优先从国内镜像加速下载' : '已关闭：从 Google 官方源下载'}
+                {useChinaMirror ? '从国内镜像下载所需组件。' : '从各组件的官方源下载。'}
               </p>
             </div>
             <button
@@ -136,10 +137,10 @@ export function BrowserInstallCard({
 
       {install.status === 'failed' && (
         <p role="alert" className="text-xs text-destructive">
-          内置浏览器安装失败（{install.errorCode ?? 'BROWSER_INSTALL_FAILED'}）。
-          {!install.customSourceConfigured && (useChinaMirror
-            ? ' 请检查 Gateway 主机网络，或关闭「使用国内镜像源」后重试。'
-            : ' 请检查 Gateway 主机网络，或开启「使用国内镜像源」后重试。')}
+          {component}安装失败（{install.errorCode ?? 'BROWSER_INSTALL_FAILED'}）。
+          {install.component === 'selkies'
+            ? ' 请检查显示组件下载源是否可用，重试会保留已安装的浏览器。'
+            : ' 请检查下载源和宿主机解压工具。'}
         </p>
       )}
 
@@ -152,7 +153,7 @@ export function BrowserInstallCard({
           )
         ) : (
           <>
-            {(!installed || needsUpgrade || install.status === 'failed') && (
+            {offerInstall && (
               canOperate ? (
                 <Button
                   type="button"
@@ -164,17 +165,15 @@ export function BrowserInstallCard({
                   }}
                 >
                   <Download className="mr-1.5 size-3.5" aria-hidden="true" />
-                  {install.status === 'failed'
-                    ? '重试安装'
-                    : needsUpgrade
-                      ? `更新至 ${install.targetVersion}`
-                      : '安装内置 Chrome'}
+                  {install.status === 'failed' ? '重试安装'
+                    : switching ? `切换至 ${install.targetVersion}`
+                      : managed || !chrome ? '补齐浏览器组件' : '安装浏览器'}
                 </Button>
               ) : (
                 <p className="text-[11px] text-muted-foreground">需要浏览器操作权限才能安装内置浏览器。</p>
               )
             )}
-            {!compact && installed && canOperate && onUninstall && (
+            {!compact && managed && canOperate && onUninstall && (
               showConfirmUninstall ? (
                 <>
                   <Button
@@ -201,7 +200,7 @@ export function BrowserInstallCard({
                   disabled={busy || browserActive}
                   onClick={() => setConfirmUninstall(true)}
                 >
-                  <Trash2 className="mr-1.5 size-3.5" aria-hidden="true" />卸载内置浏览器
+                  <Trash2 className="mr-1.5 size-3.5" aria-hidden="true" />卸载浏览器组件
                 </Button>
               )
             )}

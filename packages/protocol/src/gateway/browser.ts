@@ -99,9 +99,18 @@ export interface BrowserEnvironmentDiagnostics {
   readonly issues: readonly BrowserEnvironmentIssue[]
 }
 
-/** 内置托管浏览器（Chrome for Testing Stable）的安装状态与进度快照；不暴露宿主路径或私有镜像 URL。 */
+/** 浏览器安装任务中的执行步骤；客户端不单独选择或安装各步骤。 */
+export type BrowserInstallComponent = 'chrome' | 'selkies'
+
+/** 浏览器组件的统一安装状态；不暴露宿主路径或私有镜像 URL。 */
 export interface BrowserInstallStateView {
   readonly status: BrowserInstallStatus
+  /** 当前步骤或失败步骤；空闲时省略。 */
+  readonly component?: BrowserInstallComponent
+  /** 由宿主决定需要下载的步骤，空数组表示无需安装；旧网关可省略。 */
+  readonly pending?: readonly BrowserInstallComponent[]
+  /** 是否存在由 Keiko 管理的文件，不包含宿主已安装的程序。 */
+  readonly managed?: boolean
   /** 当前安装中或已保存的预设下载源。 */
   readonly source: BrowserDownloadSource
   /** Gateway 是否通过配置指定了自定义下载镜像根。 */
@@ -110,7 +119,7 @@ export interface BrowserInstallStateView {
   readonly supported: boolean
   /** 锁定目标版本号；当前平台不支持时为 null。 */
   readonly targetVersion: string | null
-  /** 锁定目标安装包字节大小；当前平台不支持时为 null。 */
+  /** 本次所需的下载总字节数，无需下载时为 null。 */
   readonly targetBytes: number | null
   /** 当前已安装的内置托管浏览器版本；未安装时为 null。 */
   readonly installedVersion: string | null

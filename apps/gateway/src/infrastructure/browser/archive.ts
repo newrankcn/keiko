@@ -3,6 +3,7 @@ import path from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { crc32, createInflateRaw, inflateRawSync } from 'node:zlib'
+import { executeResourceCommand } from '../resource-command.js'
 import { BrowserAccessError } from './access.js'
 
 const EOCD_SIGNATURE = 0x06054b50
@@ -54,6 +55,50 @@ function readExact(fd: number, position: number, length: number, fileSize: numbe
     read += chunk
   }
   return buffer
+}
+
+/** 在已校验的 Chrome DEB 中按 ar 成员边界定位数据包，不读取或执行维护脚本。 */
+function chromeDataRange(archive: string): { start: number; end: number } {
+  const fd = fs.openSync(archive, 'r')
+  try {
+    const size = fs.fstatSync(fd).size
+    if (readExact(fd, 0, 8, size).toString('ascii') !== '!<arch>\n') throw installFailed()
+    let offset = 8
+    for (const expected of ['debian-binary', 'control.tar.xz', 'data.tar.xz']) {
+      const header = readExact(fd, offset, 60, size)
+      const name = header.toString('ascii', 0, 16).trimEnd().replace(/\/$/, '')
+      const length = Number(header.toString('ascii', 48, 58).trim())
+      const start = offset + 60
+      if (name !== expected || header[58] !== 0x60 || header[59] !== 0x0a
+        || !Number.isSafeInteger(length) || length <= 0 || start + length > size) {
+        throw installFailed()
+      }
+      if (name === 'data.tar.xz') return { start, end: start + length - 1 }
+      offset = start + length + (length % 2)
+    }
+    throw installFailed()
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+/**
+ * 仅供安装器在大小与锁定 SHA-256 均通过后调用。仅展开 Chrome 私有目录，
+ * 排除系统链接与配置；取消时等 tar 进程组退出再由安装器清理暂存目录。
+ */
+export async function extractBrowserDeb(archive: string, destination: string, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
+  const range = chromeDataRange(archive)
+  const payload = path.join(path.dirname(archive), 'data.tar.xz')
+  await pipeline(fs.createReadStream(archive, range), fs.createWriteStream(payload, { flags: 'wx', mode: 0o600 }), { signal })
+  fs.mkdirSync(destination, { mode: 0o700 })
+  await executeResourceCommand('/usr/bin/tar', [
+    '-xJf', payload, '--no-same-owner', '--no-same-permissions', '-C', destination, './opt/google/chrome',
+  ], { signal, timeout: 120_000 })
+  // 用户目录中的沙箱助手不应继承系统安装包的 setuid 位。
+  const sandbox = path.join(destination, 'opt/google/chrome/chrome-sandbox')
+  if (!fs.lstatSync(sandbox).isFile()) throw installFailed()
+  fs.chmodSync(sandbox, 0o755)
 }
 
 function readUInt64LE(buffer: Buffer, offset: number): number {

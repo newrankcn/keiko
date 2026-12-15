@@ -9,8 +9,8 @@ import {
   type BrowserCandidateView, type BrowserEnvironmentDiagnostics,
   type BrowserEnvironmentIssue, type BrowserProduct, type BrowserSelectionView, type BrowserSelkiesSettings,
 } from '@keiko/protocol/gateway'
-import { MANAGED_BROWSER_CANDIDATE_ID } from './catalog.js'
-import { readInstalledManagedBrowser } from './installer.js'
+import { MANAGED_BROWSER_CANDIDATE_ID, SELKIES_ARTIFACT } from './catalog.js'
+import { readInstalledManagedBrowser, readInstalledSelkies } from './installer.js'
 
 const executeFile = promisify(execFile)
 const MIN_CHROMIUM_MAJOR = 136
@@ -64,11 +64,14 @@ export interface DiscoveredBrowserCandidate {
 /** 探测本机 Selkies 2.3.0 所需的可选配置，不再依赖端口或公网 IP。 */
 export interface SelkiesProbe {
   readonly settings?: BrowserSelkiesSettings
+  readonly installPath?: string
 }
 
 /** 已校验的本机 Selkies 可执行文件；码率由应用统一管理。 */
 export interface SelkiesTarget {
   readonly executable: string
+  /** 单文件版的解包缓存与临时显示会话分离，避免每次打开重新解包。 */
+  readonly stateHome?: string
 }
 
 /** 内部探测结果：同时包含对外脱敏诊断与内部候选可执行路径。 */
@@ -352,11 +355,13 @@ async function inspectLinuxExecutable(
 }
 
 /** 只接受 2.3.0 的原生 Wayland 与 WebSockets 协议，显式路径失败不改选其他版本。 */
-export async function detectSelkies({ settings }: SelkiesProbe = {}) {
+export async function detectSelkies({ settings, installPath }: SelkiesProbe = {}) {
   const issues: BrowserEnvironmentIssue[] = []
   let version: string | null = null
   let target: SelkiesTarget | undefined
+  const managed = !settings?.executablePath && installPath ? readInstalledSelkies(installPath) : undefined
   const paths = settings?.executablePath ? [settings.executablePath] : ['/usr/local/bin/selkies', '/usr/bin/selkies', '/opt/selkies/bin/selkies']
+  if (managed) paths.push(managed)
   for (const candidate of paths) {
     try {
       const executable = await realpath(candidate)
@@ -368,14 +373,14 @@ export async function detectSelkies({ settings }: SelkiesProbe = {}) {
       })
       const detectedVersion = /^selkies (\d+\.\d+\.\d+)(?:\s|$)/i.exec(output ?? '')?.[1] ?? null
       version ??= detectedVersion
-      if (detectedVersion !== '2.3.0') continue
+      if (detectedVersion !== SELKIES_ARTIFACT.version) continue
       version = detectedVersion
-      target = { executable }
+      target = { executable, ...(candidate === managed ? { stateHome: path.dirname(executable) } : {}) }
       break
     } catch { /* 继续探测标准安装位置。 */ }
   }
   if (!version) issues.push('selkies-not-found')
-  else if (version !== '2.3.0') issues.push('selkies-version-unsupported')
+  else if (version !== SELKIES_ARTIFACT.version) issues.push('selkies-version-unsupported')
   return { target, issues, diagnostics: { version, maxBitrateKbps: BROWSER_SELKIES_TOTAL_BUDGET_KBPS } }
 }
 
@@ -502,7 +507,7 @@ export async function discoverManagedBrowser(
   if (platform === 'linux' && process.arch === 'x64') {
     return discoverLinuxBrowser(host, executablePath, installPath, probe)
   }
-  const baseIssues: BrowserEnvironmentIssue[] = [platform === 'other' ? 'unsupported-platform' : 'platform-unverified']
+  const baseIssues: BrowserEnvironmentIssue[] = ['unsupported-platform']
   return {
     environment: { ...host, browser: null, browsers: [], videoCodecs: [], issues: baseIssues },
     candidates: [],

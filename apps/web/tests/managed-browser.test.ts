@@ -1,3 +1,5 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserStateView } from '@keiko/protocol/gateway'
 import {
@@ -14,6 +16,7 @@ import {
   browserPagePoint, formatBrowserCursorCss, measureInitialBrowserViewport, resolveAdaptiveBrowserViewport,
 } from '../src/features/managed-browser/useBrowserCanvas.js'
 import { buildLinuxDependencyCommand } from '../src/features/managed-browser/BrowserDiagnostics.js'
+import { BrowserInstallCard } from '../src/features/managed-browser/BrowserInstallCard.js'
 import {
   closeRightSidebarTab,
   createInitialRightSidebarState,
@@ -394,6 +397,28 @@ describe('托管浏览器输入合并与编解码协商', () => {
     expect(resolveAdaptiveBrowserViewport({ width: 2500, height: 1320 }, { width: 1280, height: 800 })).toEqual({
       width: 1920, height: 1014,
     })
+  })
+
+  it('依据 Gateway 而非访问设备显示安装入口，旧 macOS 安装仍可卸载', () => {
+    const card = (platform: 'darwin' | 'linux' | 'win32', arch: string, installedVersion: string | null = null) => {
+      // 模拟旧版服务在不支持的平台仍声明可安装且返回下载大小。
+      const state = {
+        status: 'unavailable',
+        environment: { platform, arch, issues: platform === 'linux' ? ['browser-not-found'] : ['platform-unverified'] },
+        install: { status: 'idle', supported: true, source: 'china', installedVersion, targetVersion: '159.0.8154.59', targetBytes: 201375010 },
+      } as BrowserStateView
+      return renderToStaticMarkup(createElement(BrowserInstallCard, {
+        state, canOperate: true, busy: false, onInstall: vi.fn(), onCancelInstall: vi.fn(), onUninstall: vi.fn(),
+      }))
+    }
+    expect(card('darwin', 'arm64')).toBe('')
+    expect(card('win32', 'x64')).toBe('')
+    expect(card('linux', 'arm64')).toBe('')
+    expect(card('linux', 'x64')).toContain('安装浏览器')
+    const legacy = card('darwin', 'arm64', '158.0.0.1')
+    expect(legacy).toContain('卸载浏览器组件')
+    expect(legacy).not.toContain('切换至')
+    expect(legacy).not.toContain('使用国内镜像源')
   })
 
   it('按 Linux 发行版与缺失诊断生成精确的系统依赖安装命令', () => {

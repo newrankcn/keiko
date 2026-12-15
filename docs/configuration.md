@@ -368,14 +368,18 @@ Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设
 | `browser.enabled` | `true` | 布尔值。设为 `false` 时跳过浏览器探测和启动。 |
 | `browser.videoBackend` | `"selkies"` | 固定使用 Selkies 2.3.0 原生 Wayland + WebSocket（仅允许省略或 `"selkies"`）。 |
 | `browser.selkies` | 省略 | 可选对象，省略时按默认路径探测 Selkies 2.3.0。仅允许 `executablePath`。 |
-| `browser.selkies.executablePath` | 自动探测 | 预装 Selkies 2.3.0 的 Linux 绝对路径，不含控制字符。显式指定时仅检查该文件。 |
+| `browser.selkies.executablePath` | 自动探测 | Selkies 2.3.0 的 Linux 绝对路径，不含控制字符。显式指定时仅检查该文件并禁用显示组件安装。 |
 | `browser.product` | 省略 | 可选 `'chrome'`、`'edge'` 或 `'chromium'`。指定静态默认浏览器产品；省略时优先匹配系统默认 Chromium 浏览器，并可由界面选择覆盖。 |
-| `browser.executablePath` | 省略 | 高级覆盖。填写 Gateway 主机上的绝对文件路径，路径须无控制字符。指定文件未通过探测时，修正配置并重启后再试；显式设置后禁用内置托管浏览器的在线安装入口。 |
+| `browser.executablePath` | 省略 | 高级覆盖。填写 Gateway 主机上的绝对文件路径，路径须无控制字符。指定文件未通过探测时，修正配置并重启后再试；显式设置后禁用内置 Chrome 的在线安装入口。 |
 | `browser.idleShutdownMinutes` | `30` | 非负安全整数。最后一条画面连接和最后一个控制租约都释放后开始计时。`0` 禁用空闲回收。 |
-| `browser.downloadSource` | `'china'` | 可选 `'china'`（国内镜像）或 `'global'`（Google 官方源）。作为在线安装内置托管浏览器时的默认源；界面「使用国内镜像源」开关在线切换后持久化覆盖。 |
-| `browser.downloadBaseUrl` | 省略 | 高级覆盖。自定义内置托管浏览器下载镜像根，仅允许 `https://`，禁止包含凭据、空白、查询参数、片段或路径穿越段；设置后优先覆盖预设源，修改后重启生效。 |
+| `browser.downloadSource` | `'china'` | 可选 `'china'`（Linux x64 默认使用 Keiko 国内镜像，Chrome 和 Selkies 分别使用 `/keiko/mirror/chrome/` 与 `/keiko/mirror/selkies/`）或 `'global'`（Chrome 使用 Google 官方源，Selkies 使用 GitHub 官方源）。作为浏览器一体安装及补齐缺失组件时的默认源；界面「使用国内镜像源」开关在线切换后持久化覆盖。 |
+| `browser.downloadBaseUrl` | 省略 | 高级覆盖。自定义内置托管浏览器下载镜像根，仅允许 `https://`，禁止包含凭据、空白、查询参数、片段或路径穿越段；设置后优先覆盖预设源，修改后重启生效。仅 Linux x64 Gateway 支持安装，地址直接拼接 `/<组件文件名>`。 |
 
-在线界面中切换的默认浏览器与下载源偏好持久化保存在 `<dataRoot>/config/browser.json`，修改后即时生效且无需重启 Gateway。通过工作台或设置页一键安装的内置 Chrome 稳定版保存在 `<dataRoot>/browser/installed/`（不纳入业务备份）。运行要求 Linux x64、受管浏览器与预装 Selkies 2.3.0；Selkies 通过内置原生 Wayland 合成器提供隔离显示，无需 `Xvfb` 或 `FFmpeg`，也不复用已有桌面。客户端通过 HTTPS 或 localhost 访问并支持浏览器原生 WebCodecs H.264 解码。
+Linux x64 一键安装使用 Google Chrome 正式版，需 `/usr/bin/tar` 支持 xz（GNU tar 需要 `xz`）。自定义镜像应将 `google-chrome-stable_159.0.8154.58-1_amd64.deb` 放在镜像根，不再使用旧版 Linux ZIP 的目录布局。已有安装不会自动切换。
+
+浏览器安装会一并检测并补齐 Selkies 2.3.0（Linux x64）。优先复用兼容的系统程序，缺失时安装到 `<dataRoot>/browser/installed/selkies/`。显式指定 `browser.selkies.executablePath` 或 `browser.executablePath` 时，相应程序仅使用配置路径。Selkies 与 Chrome 共用下载源选择，默认地址为 `https://niop-github-obj.newrank.cn/keiko/mirror/selkies/selkies-2.3.0-x86_64`；自定义 `browser.downloadBaseUrl` 直接拼接 `/selkies-2.3.0-x86_64`，不会访问预设源。
+
+在线界面中切换的默认浏览器与下载源偏好持久化保存在 `<dataRoot>/config/browser.json`，修改后即时生效且无需重启 Gateway。通过工作台或设置页一键安装的内置 Chrome 稳定版保存在 `<dataRoot>/browser/installed/`（不纳入业务备份）。运行要求 Linux x64、受管浏览器与 Selkies 2.3.0（系统预装或页面安装）；Selkies 通过内置原生 Wayland 合成器提供隔离显示，无需 `Xvfb` 或 `FFmpeg`，也不复用已有桌面。客户端通过 HTTPS 或 localhost 访问并支持浏览器原生 WebCodecs H.264 解码。
 
 码率不提供配置项。更新并重启 Gateway 后，应用在启动媒体进程、重连和观看人数变化时统一控制单路编码上限。总出口预算固定为 5 Mbps，扣除约 12% 的协议预留后按观看人数均分 4400 kbps，每路最多 2000 kbps。实际接收流量含测速填充等开销，可能短时超过编码上限。
 

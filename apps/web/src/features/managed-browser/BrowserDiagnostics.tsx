@@ -15,8 +15,15 @@ export function browserProductLabel(product: BrowserProduct): string {
 }
 
 /** 设置页与工作台使用相同的浏览器进程状态名称。 */
-export const browserProcessLabels: Record<BrowserStateView['status'], string> = {
+export const browserProcessLabels: Record<BrowserStateView['status'] | 'unsupported', string> = {
+  unsupported: '当前平台暂不支持托管浏览器',
   unavailable: '环境不可用', stopped: '未启动', starting: '正在启动', running: '运行中', stopping: '正在停止', error: '浏览器进程异常',
+}
+
+/** 根据 Gateway 宿主判定，兼容仍向 macOS 提供安装包的旧服务，与访问页面的设备无关。 */
+export function isBrowserHostUnsupported(environment: BrowserStateView['environment'] | undefined): boolean {
+  return Boolean(environment && (environment.platform !== 'linux' || environment.arch !== 'x64'
+    || environment.issues.includes('unsupported-platform') || environment.issues.includes('video-capture-unavailable')))
 }
 
 const issueLabels: Record<BrowserEnvironmentIssue, string> = {
@@ -78,6 +85,12 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
 
   const { platform, arch, osVersion, distribution, browser, videoCodecs, missingLibraries, issues } = environment
   const systemLabel = distribution ? `${distribution.id} ${distribution.versionId}`.trim() : osVersion
+  if (isBrowserHostUnsupported(environment)) {
+    return <div className="space-y-1.5">
+      <p>{platformNames[platform]} · {arch}{systemLabel && ` · ${systemLabel}`}</p>
+      <p>请连接运行在 Linux x64 主机上的 Gateway。</p>
+    </div>
+  }
   const hasH264 = videoCodecs.includes('h264')
   const supportsManagedInstall = state.install.supported
   const linuxCommand = buildLinuxDependencyCommand(environment)
@@ -99,7 +112,9 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
     {environment.selkies && <p>
       Selkies {environment.selkies.version ?? '未检测到'} · WebSocket · 总出口预算 {(environment.selkies.maxBitrateKbps / 1000).toFixed(1)} Mbps
     </p>}
-    {issues.map(issue => <p key={issue}>{issueLabels[issue]}</p>)}
+    {issues.map(issue => <p key={issue}>{state.install.pending?.includes('selkies') && (issue === 'selkies-not-found' || issue === 'selkies-version-unsupported')
+      ? '缺少显示组件，可通过下方的浏览器安装入口自动补齐。'
+      : issueLabels[issue]}</p>)}
     {missingLibraries && missingLibraries.length > 0 && (
       <p className="break-all">
         缺失共享库：<code className="text-foreground">{missingLibraries.join(', ')}</code>
@@ -121,7 +136,7 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
       </div>
     )}
     {!supportsManagedInstall && platform === 'linux' && issues.includes('browser-not-found') && !linuxCommand && <p>
-      请在 Linux（x64）宿主安装 64 位 Google Chrome Stable（136+）和 Selkies 2.3.0（建议一并安装中文字体 <code className="text-foreground">fonts-noto-cjk</code>），再点击「重新检测」。
+      请在 Linux（x64）宿主安装 64 位 Google Chrome Stable（136+）（建议一并安装中文字体 <code className="text-foreground">fonts-noto-cjk</code>），再点击「重新检测」。
     </p>}
   </div>
 }

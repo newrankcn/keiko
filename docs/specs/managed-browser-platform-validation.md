@@ -1,6 +1,6 @@
 # 托管浏览器一期平台验证
 
-当前画面仅使用 **Selkies 2.3.0 原生 Wayland + WebSockets（H.264 / WebCodecs）**（已移除 `Xvfb`、`FFmpeg` 与 WebRTC/UDP 路径）。Linux x64 原生 Wayland 合成器、WebSocket 视频推流、2 Mbps 单路编码限制与多人自适应、动态视口缩放与提示条隐藏仍待目标 Linux/LXC 实机验收。macOS 暂无对应采集实现，Windows 启动入口当前返回 `platform-unverified`。配置与反代说明见[托管浏览器使用指南](../managed-browser.md)。
+当前画面仅使用 **Selkies 2.3.0 原生 Wayland + WebSockets（H.264 / WebCodecs）**（已移除 `Xvfb`、`FFmpeg` 与 WebRTC/UDP 路径）。Linux x64 原生 Wayland 合成器、WebSocket 视频推流、2 Mbps 单路编码限制与多人自适应、动态视口缩放与提示条隐藏仍待目标 Linux/LXC 实机验收。非 Linux x64 宿主的环境探测返回 `unsupported-platform`，安装和启动均不可用。配置与反代说明见[托管浏览器使用指南](../managed-browser.md)。
 
 ## Selkies 2.3.0 原生 Wayland WebSockets 验收清单
 
@@ -68,7 +68,7 @@ node apps/gateway/scripts/probe-browser-cdp.mjs
 
 | 平台与运行方式 | 当前结果 | 尚需验证 |
 | --- | --- | --- |
-| macOS Apple Silicon | 当前可探测浏览器，托管启动返回环境不可用。 | 如新增独立采集实现，需重新验证画面与输入。 |
+| macOS Apple Silicon | 不提供安装入口，托管启动返回环境不可用。 | 如新增独立采集实现，需重新验证画面与输入。 |
 | Windows 11 x64，登录用户桌面 | 待实机。探针尝试通过标准 I/O 槽位 3、4 建立 CDP 管道，并检查根进程退出。 | 验证安装发现、私有管道句柄继承、Profile ACL 和进程树回收（含桌面宿主 Job 环境），并核对非交互会话的拒绝诊断。 |
 | Ubuntu 24.04 LTS amd64，普通账号 | 已接入宿主发现、Selkies 2.3.0 原生 Wayland + 单应用锁定 WM（`--wayland=true --wm=true --wm-maximize=true|locked --enable-resize=true`）、原生 Chrome（`--ozone-platform=wayland --start-maximized`）、Wayland 原生键鼠/中文 IME/光标/纯文本剪贴板、自适应视口、默认持久 Profile 及先浏览器后合成器回收；待目标 LXC 实机验证。 | 在目标 LXC 中用运行 Keiko 的普通账号实测 Selkies 原生 Wayland + WM + 原生 Chrome 启动、原生标签/地址栏/翻译气泡交互、中文 IME 与纯文本剪贴板隔离、动态 resize、持久 Cookie/登录态保留及 Nginx 反向代理隔离。 |
 
