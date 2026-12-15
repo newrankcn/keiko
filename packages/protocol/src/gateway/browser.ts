@@ -321,7 +321,24 @@ export interface BrowserStreamError {
   readonly code: string
 }
 
-/** 服务端下发的视频带宽上限与观众数摘要，供前端诊断面板展示。 */
+/** 单路画面连接的采样；耗时单位为毫秒，无有效样本时为 null，不代表输入到屏幕的延迟。 */
+export interface BrowserStreamDiagnostics {
+  /** 从 Gateway 投递到收到真实绘制确认，包含客户端处理时间。 */
+  readonly frameAckMs: number | null
+  /** 同一确认扣除客户端上报的持帧时间，仍包含发送排队与代理开销。 */
+  readonly transportMs: number | null
+  /** 最近一次确认之后仍在跟踪的帧数；合并绘制允许跳号。 */
+  readonly pendingFrames: number
+  /** 上次成功采样后观察到的 Gateway 发送缓冲峰值，拥塞期间延后报告。 */
+  readonly bufferedBytes: number
+  /** 本次采样区间控制端的最大排队时间，观看连接始终为 null。 */
+  readonly inputQueueMs: number | null
+  /** 当前连接累计的服务端丢帧数与进入等待关键帧的次数。 */
+  readonly droppedFrames: number
+  readonly keyframeWaits: number
+}
+
+/** 服务端下发的视频带宽上限、观众数与可选的单路诊断。 */
 export interface BrowserStreamStats {
   readonly type: 'stats'
   /** 按观看人数分配后的单路编码上限，不是实测接收码率。 */
@@ -329,6 +346,7 @@ export interface BrowserStreamStats {
   /** 含协议预留的总出口预算，不代表瞬时流量硬限制。 */
   readonly maxBitrateKbps: number
   readonly viewerCount: number
+  readonly diagnostics?: BrowserStreamDiagnostics
 }
 
 /** 服务端经由画面 WebSocket 下发的轻量文本控制消息（错误、原生光标位图、纯文本剪贴板与带宽摘要）。 */

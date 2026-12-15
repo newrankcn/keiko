@@ -4,8 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { computeBrowserVideoMetrics } from '../src/features/managed-browser/BrowserVideoStats.js'
 import { extractAvcCodecString, useBrowserVideo, webCodecsPlaybackError } from '../src/features/managed-browser/useBrowserVideo.js'
 
-/** 只用 React 服务端渲染初始化 Hook；固定解码 2 ms、等待刷新 16 ms，不依赖真实 GPU 和显示器。 */
-function playback(options: { readonly hidden?: boolean } = {}) {
+/** 用 React 服务端渲染初始化 Hook；默认解码 2 ms、等待刷新 16 ms，不依赖真实 GPU 和显示器。 */
+function playback(options: { readonly hidden?: boolean; readonly decodeMs?: number } = {}) {
   vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => setTimeout(() => callback(performance.now()), 16))
   vi.stubGlobal('cancelAnimationFrame', clearTimeout)
@@ -25,8 +25,8 @@ function playback(options: { readonly hidden?: boolean } = {}) {
     get decodeQueueSize() { return decodeQueueSize }
     close() { this.state = 'closed' }
     decode(chunk: EncodedVideoChunk) {
-      // 即使在这两毫秒内重连，也模拟旧解码器的迟到输出。
-      setTimeout(() => this.init.output({ timestamp: chunk.timestamp, close: closeFrame } as unknown as VideoFrame), 2)
+      // 即使解码期间发生重连或重建，也模拟旧解码器的迟到输出。
+      setTimeout(() => this.init.output({ timestamp: chunk.timestamp, close: closeFrame } as unknown as VideoFrame), options.decodeMs ?? 2)
     }
   })
   const drawImage = vi.fn()
@@ -39,8 +39,8 @@ function playback(options: { readonly hidden?: boolean } = {}) {
     return null
   }
   renderToStaticMarkup(createElement(Capture))
-  const push = (frameId: number, keyFrame = frameId === 1, pageEpoch = 1) => video.pushFrame({
-    header: { codec: 'h264', keyFrame, frameId, pageEpoch, width: 800, height: 600, stripeY: 0 },
+  const push = (frameId: number, keyFrame = frameId === 1, pageEpoch = 1, stripeY = 0) => video.pushFrame({
+    header: { codec: 'h264', keyFrame, frameId, pageEpoch, width: 800, height: 600, stripeY },
     data: new Uint8Array([0, 0, 1, 0x41]),
   })
   const setDecodeQueueSize = (size: number) => {
@@ -68,6 +68,17 @@ describe('托管浏览器画面绘制与确认', () => {
     expect(ack.mock.calls).toEqual([[1, 2], [3, 18]])
     expect(closeFrame).toHaveBeenCalledTimes(3)
     expect(video.readCounters()).toMatchObject({ framesDecoded: 3, framesPainted: 2, framesDropped: 1, totalHeldMs: 20 })
+  })
+
+  it('同一刷新内覆盖先到的条带后，按照接收顺序确认最新已绘制帧', () => {
+    const { push, ack, drawImage, closeFrame } = playback({ hidden: true })
+    push(65534, true, 1, 0)
+    push(65535, true, 1, 320)
+    push(0, false, 1, 0)
+    vi.advanceTimersByTime(18)
+    expect(drawImage).toHaveBeenCalledTimes(2)
+    expect(ack.mock.calls).toEqual([[0, 18]])
+    expect(closeFrame).toHaveBeenCalledTimes(3)
   })
 
   it('新帧追上时取消旧刷新，重连清理待画帧并忽略旧解码器的输出', () => {
@@ -120,10 +131,44 @@ describe('托管浏览器画面绘制与确认', () => {
     setDecodeQueueSize(0)
     push(4, false)
     vi.advanceTimersByTime(10)
-    expect(video.readCounters()).toMatchObject({ framesDecoded: 2, framesDropped: 2 })
+    expect(video.readCounters()).toMatchObject({ framesDecoded: 2, framesDropped: 2, keyframeWaits: 1 })
     push(5, true)
     vi.advanceTimersByTime(10)
     expect(ack.mock.calls).toEqual([[1, 2], [2, 2], [5, 2]])
+  })
+
+  it('关键帧到达时清理滞留超过 100 ms 的解码任务，旧输出仅释放而不绘制和确认', () => {
+    const { push, ack, drawImage, closeFrame, video } = playback({ decodeMs: 120 })
+    push(1)
+    vi.advanceTimersByTime(101)
+    push(2, true)
+    vi.advanceTimersByTime(19)
+    expect(closeFrame).toHaveBeenCalledOnce()
+    expect(ack).not.toHaveBeenCalled()
+    expect(drawImage).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(101)
+    expect(ack.mock.calls).toEqual([[2, 120]])
+    expect(closeFrame).toHaveBeenCalledTimes(2)
+    expect(video.readCounters()).toMatchObject({ framesDecoded: 1, framesDropped: 1, keyframeWaits: 0 })
+  })
+
+  it('重连清空旧连接诊断，保留本面板累计输入失败数', () => {
+    const { video, setDecodeQueueSize, push } = playback()
+    const diagnostics = {
+      frameAckMs: 23, transportMs: 18, pendingFrames: 2, bufferedBytes: 42,
+      inputQueueMs: null, droppedFrames: 3, keyframeWaits: 1,
+    }
+    video.updateServerStats({ type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1, diagnostics })
+    video.recordInputFailure()
+    push(1)
+    setDecodeQueueSize(24)
+    push(2)
+    expect(computeBrowserVideoMetrics(video.readCounters())).toMatchObject({
+      diagnostics, inputFailures: 1, decodeQueue: 24, keyframeWaits: 1,
+    })
+    video.reset(true)
+    expect(video.readCounters()).toMatchObject({ serverStats: undefined, inputFailures: 1, decodeQueue: 0, keyframeWaits: 0 })
+    vi.advanceTimersByTime(5)
   })
 
   it('画布无法绘制时只释放帧，不回传确认', () => {

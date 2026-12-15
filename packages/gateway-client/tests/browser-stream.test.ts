@@ -61,8 +61,7 @@ it('接受 Selkies WebSocket 后端与初始视口启动请求，拒绝用途不
   await expect(gateway.connectManagedBrowser(input, handlers)).rejects.toMatchObject({ code: 'GATEWAY_PROTOCOL_MISMATCH' })
 })
 
-it('单路画面连接接收 H.264 二进制帧、测速填充包、文本事件并支持观看端上报帧确认，拒绝非法二进制包', async () => {
-  const fetch = vi.spyOn(globalThis, 'fetch')
+function installStreamSocket() {
   const sent: string[] = []
   class StreamSocket extends EventTarget {
     static OPEN = 1
@@ -76,6 +75,34 @@ it('单路画面连接接收 H.264 二进制帧、测速填充包、文本事件
     close() { this.readyState = 3 }
   }
   vi.stubGlobal('WebSocket', StreamSocket)
+  return { StreamSocket, sent }
+}
+
+it('控制端先为输入预留上行空间，区分本地积压和关闭，旧确认不补发', async () => {
+  const { StreamSocket, sent } = installStreamSocket()
+  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({
+    code: 0, msg: 'success', data: { ticket: 'd'.repeat(43), mode: 'control', purpose: 'stream', codec: 'h264' },
+  }))
+  const stream = await gateway.connectManagedBrowser({ ...input, mode: 'control', leaseEpoch: 1 }, handlers)
+  const copy = { pageEpoch: 1, action: { kind: 'copy' } } as const
+  StreamSocket.current.bufferedAmount = 16 * 1024
+  expect(stream.sendAck(3, 2)).toBe(false)
+  expect(stream.inputBackpressured).toBe(false)
+  expect(stream.send(copy)).toBe(true)
+  StreamSocket.current.bufferedAmount = 32 * 1024
+  expect(stream.inputBackpressured).toBe(true)
+  expect(stream.send(copy)).toBe(false)
+  StreamSocket.current.bufferedAmount = 0
+  expect(stream.sendAck(4, 1)).toBe(true)
+  expect(sent.map(message => JSON.parse(message))).toEqual([copy, { type: 'ack', frameId: 4, heldMs: 1 }])
+  stream.close()
+  expect(stream.inputBackpressured).toBe(false)
+  expect(stream.send(copy)).toBe(false)
+})
+
+it('单路画面连接接收 H.264 二进制帧、测速填充包、文本事件并支持观看端上报帧确认，拒绝非法二进制包', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch')
+  const { StreamSocket, sent } = installStreamSocket()
   const onCursor = vi.fn()
   const onFrame = vi.fn()
   const onPadding = vi.fn()
@@ -92,7 +119,22 @@ it('单路画面连接接收 H.264 二进制帧、测速填充包、文本事件
   StreamSocket.current.dispatchEvent(new MessageEvent('message', {
     data: JSON.stringify({ type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1 }),
   }))
-  expect(onStats).toHaveBeenCalledExactlyOnceWith({ type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1 })
+  const stats = { type: 'stats', targetBitrateKbps: 2000, maxBitrateKbps: 5000, viewerCount: 1 }
+  expect(onStats).toHaveBeenCalledExactlyOnceWith(stats)
+  const diagnostics = {
+    frameAckMs: 20, transportMs: 14, pendingFrames: 1, bufferedBytes: 1024,
+    inputQueueMs: null, droppedFrames: 0, keyframeWaits: 0,
+  }
+  const report = (value: unknown) => StreamSocket.current.dispatchEvent(new MessageEvent('message', {
+    data: JSON.stringify({ ...stats, diagnostics: value }),
+  }))
+  report(diagnostics)
+  expect(onStats).toHaveBeenLastCalledWith({ ...stats, diagnostics })
+  report({ ...diagnostics, pendingFrames: -1 })
+  expect(onStats).toHaveBeenLastCalledWith(stats)
+  expect(stream.open).toBe(true)
+  StreamSocket.current.bufferedAmount = 16 * 1024
+  expect(stream.inputBackpressured).toBe(false)
 
   const payload = new Uint8Array([0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f])
   const packet = buildVideoPacket({ keyFrame: true, frameId: 42, pageEpoch: 7, width: 1280, height: 800, payload })

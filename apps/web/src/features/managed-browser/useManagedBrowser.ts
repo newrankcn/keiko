@@ -8,6 +8,7 @@ import type {
 } from '@keiko/protocol/gateway'
 import { gatewayClient, getGatewayToken } from '../../models/gateway/api.js'
 import { createUuid } from '../../ui/uuid.js'
+import { createBrowserInputQueue } from './browser-input-queue.js'
 import { startAndTakeOverBrowser } from './browser-takeover.js'
 import { useBrowserVideo, webCodecsPlaybackError } from './useBrowserVideo.js'
 
@@ -54,7 +55,7 @@ export function useManagedBrowser(canOperate: boolean) {
   const [retry, setRetry] = useState(0)
   const leaseRef = useRef<number>(undefined)
   const latestState = useRef<BrowserStateView>(undefined)
-  const connection = useRef<{ frames: BrowserFrameConnection; leaseEpoch: number | undefined }>(undefined)
+  const connection = useRef<{ frames: BrowserFrameConnection; input: ReturnType<typeof createBrowserInputQueue> }>(undefined)
   const lifetime = useRef<AbortController>(undefined)
   const operator = useRef(canOperate)
   const probed = useRef(false)
@@ -98,6 +99,7 @@ export function useManagedBrowser(canOperate: boolean) {
     lifetime.current = controller
     return () => {
       controller.abort()
+      connection.current?.input.cancel()
       connection.current?.frames.close()
       connection.current = undefined
       const heldLease = leaseRef.current
@@ -120,6 +122,8 @@ export function useManagedBrowser(canOperate: boolean) {
         setError('')
       }
       const previousEpoch = latestState.current?.page.epoch
+      if (previousEpoch !== next.page.epoch || next.status !== 'running' || next.owner.kind !== 'user' ||
+          next.owner.epoch !== leaseRef.current) connection.current?.input.cancel()
       latestState.current = next
       setState(next)
       if (previousEpoch && next.status === 'running' && next.page.epoch !== previousEpoch) {
@@ -142,6 +146,7 @@ export function useManagedBrowser(canOperate: boolean) {
       if (!controller.signal.aborted) {
         statusConnection.current = false
         latestState.current = undefined
+        connection.current?.input.cancel()
         connection.current?.frames.close()
         setConnectedStream(undefined)
         setCursor(null)
@@ -193,28 +198,43 @@ export function useManagedBrowser(canOperate: boolean) {
         onClipboard: text => { if (!controller.signal.aborted) void writeLocalClipboard(text) },
         onClose: () => {
           if (controller.signal.aborted) return
+          connection.current?.input.cancel()
           connection.current = undefined
           setConnectedStream(undefined)
           setCursor(null)
           reconnect()
         },
         onError: result => {
-          if (!controller.signal.aborted && result.code !== 'BROWSER_PAGE_CHANGED' && result.code !== 'BROWSER_BUSY') {
-            setError(getGatewayHttpError(result.code).message)
-          }
+          if (controller.signal.aborted || result.code === 'BROWSER_PAGE_CHANGED') return
+          videoRef.current.recordInputFailure()
+          setError(getGatewayHttpError(result.code).message)
         },
       }, controller.signal).then(value => {
         if (controller.signal.aborted) {
           value.close()
         } else {
-          connection.current = { frames: value, leaseEpoch }
+          const queue = createBrowserInputQueue(value, pageEpoch => {
+            const current = latestState.current
+            return !controller.signal.aborted && connection.current?.frames === value && operator.current &&
+              leaseEpoch !== undefined && leaseRef.current === leaseEpoch && current?.status === 'running' &&
+              current.owner.kind === 'user' && current.owner.epoch === leaseEpoch && current.page.epoch === pageEpoch
+          }, () => {
+            videoRef.current.recordInputFailure()
+            setError('浏览器输入投递失败，正在重新连接。')
+          })
+          connection.current = { frames: value, input: queue }
           if (value.open) setConnectedStream({ leaseEpoch, retry })
         }
       }).catch(reconnect)
     }
 
     connect()
-    return () => { clearTimeout(timer); controller.abort(); connection.current = undefined }
+    return () => {
+      clearTimeout(timer)
+      connection.current?.input.cancel()
+      controller.abort()
+      connection.current = undefined
+    }
   }, [canPlay, clientId, leaseEpoch, retry, running])
 
   /** 页面共享命令等待 SSE 发布同一结果，避免 HTTP 迟到响应覆盖较新的页面代际。 */
@@ -297,13 +317,8 @@ export function useManagedBrowser(canOperate: boolean) {
       setRetry(value => value + 1)
     },
     send(action: BrowserControlAction, pageEpoch = state?.page.epoch): boolean {
-      const current = latestState.current
-      const heldLease = leaseRef.current
-      const stream = connection.current
-      if (!connected || !operator.current || !stream || heldLease === undefined || stream.leaseEpoch !== heldLease) return false
-      if (current?.status !== 'running' || current.owner.kind !== 'user' || current.owner.epoch !== heldLease) return false
-      if (!pageEpoch || current.page.epoch !== pageEpoch) return false
-      return stream.frames.send({ pageEpoch, action })
+      if (!connected || !pageEpoch || !connection.current) return false
+      return connection.current.input.send({ pageEpoch, action })
     },
     setError,
   }

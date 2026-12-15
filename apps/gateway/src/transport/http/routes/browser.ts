@@ -4,22 +4,20 @@ import type { WebSocket } from '@fastify/websocket'
 import {
   BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, normalizeBrowserViewport, normalizeGatewayOrigin,
   type BrowserOpenInput, type BrowserStateView, type BrowserStreamError,
-  type BrowserStreamServerMessage, type BrowserStreamTicketInput,
+  type BrowserStreamServerMessage, type BrowserStreamStats, type BrowserStreamTicketInput,
 } from '@keiko/protocol/gateway'
 import { browserAuthenticationId, BrowserAccessError, type BrowserAccessActor, type BrowserStreamHandle } from '../../../infrastructure/browser/access.js'
 import { parseBrowserStreamMessage } from '../../../infrastructure/browser/control-input.js'
 import type { ManagedBrowser } from '../../../infrastructure/browser/managed-browser.js'
 import type { MediaViewer } from '../../../infrastructure/browser/selkies-stream.js'
+import { BrowserVideoFlow } from '../../../infrastructure/browser/video-flow.js'
 import type { BrowserPageSession } from '../../../infrastructure/browser/page-session.js'
 import { principalHasPermission, type AuthService } from '../../../infrastructure/rbac/auth-service.js'
 
 const CLIENT_ID = /^[A-Za-z0-9_-]{8,128}$/
 const TICKET = /^[A-Za-z0-9_-]{43}$/
 const HEARTBEAT_MS = 20_000
-const VIDEO_BACKPRESSURE_DROP_BYTES = 512 * 1024
-const VIDEO_BACKPRESSURE_KEYFRAME_BYTES = 1024 * 1024
 const VIDEO_BACKPRESSURE_TERMINATE_BYTES = 4 * 1024 * 1024
-const PADDING_BACKPRESSURE_LIMIT_BYTES = 128 * 1024
 const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 interface BrowserAuthorization {
@@ -162,35 +160,28 @@ function connectControlStream(socket: WebSocket, session: BrowserPageSession, ha
     if (socket.readyState !== socket.OPEN || socket.bufferedAmount > maxBuffered) return
     socket.send(JSON.stringify(message), failure => { if (failure) socket.terminate() })
   }
-  let awaitingKeyframe = false
+  const flow = new BrowserVideoFlow()
+  let latestStats: BrowserStreamStats | undefined
   let viewer: MediaViewer | undefined
   try {
     viewer = session.attachVideoStream({
-      onVideoFrame: (packet, keyFrame) => {
+      onVideoFrame: (packet, keyFrame, frameId, stripeY) => {
         if (socket.readyState !== socket.OPEN) return
         if (socket.bufferedAmount > VIDEO_BACKPRESSURE_TERMINATE_BYTES) {
           socket.terminate()
           return
         }
-        if (keyFrame) {
-          if (socket.bufferedAmount > VIDEO_BACKPRESSURE_KEYFRAME_BYTES) {
-            awaitingKeyframe = true
-            return
-          }
-          awaitingKeyframe = false
-        } else if (awaitingKeyframe || socket.bufferedAmount > VIDEO_BACKPRESSURE_DROP_BYTES) {
-          awaitingKeyframe = true
-          return
-        }
+        if (!flow.admit(frameId, stripeY, keyFrame, socket.bufferedAmount)) return
         socket.send(packet, { binary: true }, failure => { if (failure) socket.terminate() })
       },
       onPadding: packet => {
-        if (socket.readyState !== socket.OPEN || awaitingKeyframe || socket.bufferedAmount > PADDING_BACKPRESSURE_LIMIT_BYTES) {
-          return
-        }
+        if (socket.readyState !== socket.OPEN || !flow.shouldSendPadding(socket.bufferedAmount)) return
         socket.send(packet, { binary: true }, failure => { if (failure) socket.terminate() })
       },
-      onStats: stats => sendText(stats),
+      onStats: stats => {
+        latestStats = stats
+        sendText(stats)
+      },
       onClose: () => {
         if (socket.readyState === socket.OPEN || socket.readyState === socket.CONNECTING) {
           socket.terminate()
@@ -201,6 +192,13 @@ function connectControlStream(socket: WebSocket, session: BrowserPageSession, ha
     socket.terminate()
     return
   }
+  // 诊断只发给本连接，拥塞时不再向下行发送队列追加采样包。
+  const sampling = setInterval(() => {
+    if (!latestStats || socket.readyState !== socket.OPEN || !flow.shouldSendDiagnostics(socket.bufferedAmount)) return
+    const diagnostics = flow.sample(session.access.sampleInputQueueMs(handle.id))
+    sendText({ ...latestStats, diagnostics })
+  }, 1000)
+  sampling.unref()
   const unregisterControlEvents = handle.mode === 'control'
     ? session.registerControlEvents(handle.id, sendText)
     : undefined
@@ -209,6 +207,7 @@ function connectControlStream(socket: WebSocket, session: BrowserPageSession, ha
     try {
       const input = parseBrowserStreamMessage(message.toString('utf8'))
       if ('type' in input) {
+        flow.acknowledge(input.frameId, input.heldMs)
         viewer?.ackFrame(input.frameId, input.heldMs)
         return
       }
@@ -220,6 +219,7 @@ function connectControlStream(socket: WebSocket, session: BrowserPageSession, ha
     } catch { socket.terminate() }
   })
   socket.once('close', () => {
+    clearInterval(sampling)
     unregisterControlEvents?.()
     viewer?.close()
   })

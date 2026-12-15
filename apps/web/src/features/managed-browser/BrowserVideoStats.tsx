@@ -10,6 +10,9 @@ export interface BrowserVideoCounters {
   readonly bytesReceived: number
   readonly totalDecodeMs: number
   readonly framesDropped: number
+  readonly decodeQueue?: number
+  readonly keyframeWaits?: number
+  readonly inputFailures?: number
   readonly serverStats?: BrowserStreamStats
 }
 
@@ -30,6 +33,10 @@ export function computeBrowserVideoMetrics(current: BrowserVideoCounters, previo
     mbps: bytes !== undefined ? (bytes * 8 / duration / 1000).toFixed(2) : undefined,
     decodeMs: frames && decodeMs !== undefined ? (decodeMs / frames).toFixed(1) : undefined,
     dropped,
+    diagnostics: current.serverStats?.diagnostics,
+    decodeQueue: current.decodeQueue,
+    keyframeWaits: current.keyframeWaits,
+    inputFailures: current.inputFailures,
     targetMbps: current.serverStats ? (current.serverStats.targetBitrateKbps / 1000).toFixed(2) : undefined,
     maxMbps: current.serverStats ? (current.serverStats.maxBitrateKbps / 1000).toFixed(1) : undefined,
     viewerCount: current.serverStats?.viewerCount,
@@ -46,7 +53,7 @@ export function BrowserVideoStats({ connected, readCounters }: {
 
   useEffect(() => {
     setMetrics(undefined)
-    if (!expanded) return
+    if (!expanded || !connected) return
     let previous = readCounters()
     const timer = setInterval(() => {
       const current = readCounters()
@@ -54,13 +61,15 @@ export function BrowserVideoStats({ connected, readCounters }: {
       previous = current
     }, 1000)
     return () => clearInterval(timer)
-  }, [expanded, readCounters])
+  }, [connected, expanded, readCounters])
+
+  const diagnostics = metrics?.diagnostics
 
   return <details className="shrink-0" onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary className="cursor-pointer rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground" title="视频流实时性能诊断">
       视频流
     </summary>
-    <div className="absolute right-2 top-full z-30 mt-1 w-60 rounded-lg border border-border bg-popover p-3 text-xs text-popover-foreground shadow-md">
+    <div className="absolute right-2 top-full z-30 mt-1 max-h-[70vh] w-64 max-w-[calc(100%-1rem)] overflow-y-auto rounded-lg border border-border bg-popover p-3 text-xs text-popover-foreground shadow-md">
       <p className="font-medium">H.264 · WebSocket · {connected ? '已连接' : '等待连接'}</p>
       <dl className="mt-2 grid grid-cols-2 gap-y-1 tabular-nums">
         <dt>解码帧率</dt><dd>{metrics?.fps ?? '—'} FPS</dd>
@@ -70,7 +79,19 @@ export function BrowserVideoStats({ connected, readCounters }: {
         <dt>单路码率上限</dt><dd>{metrics?.targetMbps ? `${metrics.targetMbps} Mbps` : '—'}</dd>
         <dt>总出口预算</dt><dd>{metrics?.maxMbps ? `${metrics.maxMbps} Mbps` : '—'}</dd>
         <dt>每帧解码</dt><dd>{metrics?.decodeMs ?? '—'} ms</dd>
-        <dt>上次采样后丢帧</dt><dd>{metrics?.dropped ?? '—'}</dd>
+        <dt>解码排队</dt><dd>{metrics?.decodeQueue ?? '—'} 帧</dd>
+        <dt>本次采样丢帧</dt><dd>{metrics?.dropped ?? '—'}</dd>
+        <dt>解码等关键帧</dt><dd>{metrics?.keyframeWaits ?? '—'} 次</dd>
+        <dt>输入失败</dt><dd>{metrics?.inputFailures ?? '—'} 次</dd>
+      </dl>
+      <dl className="mt-2 grid grid-cols-2 gap-y-1 border-t border-border pt-2 tabular-nums">
+        <dt>帧确认往返</dt><dd>{diagnostics?.frameAckMs ?? '—'} ms</dd>
+        <dt title="帧确认往返扣除客户端持帧时间，含代理及排队开销">估算传输往返</dt><dd>{diagnostics?.transportMs ?? '—'} ms</dd>
+        <dt>待确认帧</dt><dd>{diagnostics?.pendingFrames ?? '—'}</dd>
+        <dt>发送缓冲峰值</dt><dd>{diagnostics ? (diagnostics.bufferedBytes / 1024).toFixed(1) : '—'} KiB</dd>
+        <dt>输入排队峰值</dt><dd>{diagnostics?.inputQueueMs ?? '—'} ms</dd>
+        <dt>网关累计丢帧</dt><dd>{diagnostics?.droppedFrames ?? '—'}</dd>
+        <dt>网关等关键帧</dt><dd>{diagnostics?.keyframeWaits ?? '—'} 次</dd>
       </dl>
     </div>
   </details>
