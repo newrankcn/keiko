@@ -7,7 +7,7 @@
 | `GET /v1/browser/status` | `browser:view` | 读取当前快照（含默认浏览器选择）。 |
 | `POST /v1/browser/detect` | `browser:view` | 重新检测 Gateway 宿主浏览器可用性，返回当前快照。 |
 | `PUT /v1/browser/selection` | 观看 + 操作 | 提交 `{ browserId }`，在未运行态在线切换并持久化默认浏览器，返回当前快照。 |
-| `POST /v1/browser/install` | 观看 + 操作 | 可选提交 `{ source?: "china" \| "global" }`，一次探测并补齐所需组件（APT 宿主具备非交互 `sudo -n` 且存在缺失系统依赖时先自动安装固定白名单系统包）。无缺失时直接返回空闲快照，否则进入 `installing` 或 `downloading`，总进度通过 `/v1/browser/events` 推送。 |
+| `POST /v1/browser/install` | 观看 + 操作 | 可选提交 `{ source?: "china" \| "global" }`，在具备非交互 `sudo -n` 的 Linux APT 宿主上一次探测并标准安装 Chrome（`/opt/google/chrome` 及全部依赖）、Selkies（`/usr/local/bin/selkies`）或缺失系统包。无缺失时直接返回空闲快照，否则进入 `installing` 或 `downloading`，总进度通过 `/v1/browser/events` 推送。 |
 | `POST /v1/browser/install/cancel` | 观看 + 操作 | 无请求体。取消进行中的内置浏览器安装并清理暂存目录，返回当前快照。 |
 | `DELETE /v1/browser/install` | 观看 + 操作 | 无请求体。在未运行态卸载内置托管浏览器（保留持久 Profile）并重新探测，返回当前快照。 |
 | `POST /v1/browser/open` | 观看 + 操作 | 可选提交 `{ viewport?: { width, height } }`（省略时默认 `1280×800`，服务端按 `320×240`～`1920×1200` 等比缩放并对齐偶数像素；非正数或多余字段返回 400）。按当前选择检查隔离能力，再启动 Selkies 原生 Wayland 合成器与共享浏览器并核实本次限制，并发请求复用同一次启动，返回当前快照。 |
@@ -36,11 +36,11 @@
 
 Linux x64 宿主未接入实例级原生限制验证器时，`environment.issues` 在安装前后都报告 `browser-restriction-verifier-unavailable`。这只说明 Gateway 没有验证能力，不能据此判断主机是否存在策略文件。默认 Gateway 仅验证锁定版内置 Chrome。`browser-policy-isolation-unavailable` 表示无法提供进程级隔离；`browser-policy-conflict` 表示存在冲突的机器配置；`browser-policy-verification-failed` 表示本次启动未通过限制核验。这些情况下 `POST /v1/browser/open` 返回 `BROWSER_NOT_AVAILABLE`。未释放的资源会阻止新实例；`POST /v1/browser/stop` 可重试回收。恢复使用相同的打开和接管接口，重新签发租约，无恢复网址或原始调试命令参数。Gateway 退出时只向尚未断开的订阅发送停止状态，不持久化事件历史。
 
-`install.pending` 表示待补齐的步骤，`install.component` 标识当前或失败的步骤（`dependencies` / `chrome` / `selkies`）。`install.targetBytes` 为所需下载总量（仅补齐系统依赖时为 `null`）；`install.managed` 表示有可卸载的私有文件。取消或失败后保留已完成的步骤，重试时重新探测。卸载同时清理私有浏览器与显示组件，保留外部安装、系统包与 Profile。
+`install.pending` 表示待安装的步骤，`install.component` 标识当前或失败的步骤（`dependencies` / `chrome` / `selkies`）。`install.targetBytes` 为所需下载总量（仅补齐系统依赖时为 `null`）；`install.managed` 表示存在由 Keiko 登记的标准安装或历史私有残留。取消或失败后保留已完成的步骤，重试时重新探测。卸载移除 Keiko 登记标准安装的 `google-chrome-stable`、`/usr/local/bin/selkies` 与历史私有残留，保留宿主机原有预装程序、公共系统包与 Profile。
 
 当 `environment.videoCodecs` 包含 `"h264"` 时可以尝试连接画面。宿主平台缺少采集实现时，`issues` 包含 `video-capture-unavailable`；Selkies 探测错误包括 `selkies-not-found`、`selkies-version-unsupported` 和 `selkies-start-failed`。运行中媒体进程失败时报告 `video-capture-failed`，回收该代托管浏览器。
 
-SSE 在连接后发出 `event: state`，`data` 为当前全量快照，空闲时发心跳注释。重连读取新的快照。状态订阅不计入浏览器活跃时间。
+SSE 在连接后发出 `event: state`，`data` 为当前全量快照，空闲时发心跳注释。重连读取新的快照。状态订阅、只读观看连接、视频帧确认、纯鼠标悬停移动、幂等重复接管、释放控制与未使用票据均不计入浏览器有效操作；托管浏览器固定在连续 10 分钟未进行有效操作（新授予控制租约、点击/拖动、滚轮、键盘、文本/剪贴板或实际变更尺寸的视口调整）后静默自动关闭并保留持久 Profile（`lifecycle.reason` 为 `idle`）。
 
 签发和升级均要求精确的 HTTP(S) Origin。默认允许 Gateway 监听端口的 HTTP 回环来源。开发模式且 Gateway 仅监听回环时，也允许 Vite 默认端口 `16270` 的 HTTP 回环来源（`localhost`、`127.0.0.1`、`[::1]`）。其他跨端口或反向代理来源需显式配置。票据有效期 30 秒，绑定当前实例、浏览器代际、来源、模式、签发者凭据及客户端 ID。控制票据还绑定当前租约代际。升级请求的 `Sec-WebSocket-Protocol` 依次包含 `keiko-browser.v1` 与 `ticket.<ticket>`，服务端只协商前者。
 

@@ -1,17 +1,22 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentConfig, Session, SessionStore, TaskRuntime } from '@keiko/protocol'
-import {
-  EXTENSION_API_VERSION,
-  type ExtensionOperationPort,
-  type ExtensionPermission,
-  type ExtensionUiApi,
-  type HostExtensionContext,
-  type ClientExtensionContext,
-  type JsonValue,
+import { EXTENSION_API_VERSION } from '@keiko/protocol/extension/host'
+import type {
+  ExtensionActivationIdentity,
+  ExtensionCandidate,
+  ExtensionOperationPort,
+  ExtensionOperationRequest,
+  ExtensionPermission,
+  ExtensionUiApi,
+  HostExtensionContext,
+  ClientExtensionContext,
+  JsonValue,
 } from '@keiko/protocol/extension/host'
 import { ExtensionInstance } from '@keiko/extension-runtime'
 import type { WorkspaceService } from '@keiko/workspace'
 import { ExtensionApplication } from '../src/infrastructure/extension-application.js'
+import type { ExtensionOperationExecutionContext } from '../src/infrastructure/extension-application.js'
+import { ExtensionHostRuntime } from '../src/infrastructure/extension-host-runtime.js'
 import type { AuthPrincipal } from '../src/infrastructure/rbac/auth-service.js'
 import type { ServerDependencies } from '../src/transport/http/server.js'
 
@@ -73,19 +78,23 @@ async function activateHostInstance(options: {
   return { instance, context: instance.context as HostExtensionContext, invokeMock }
 }
 
-describe('Extension unified permission whitelist & transition mode', () => {
-  it('defaults to permissive transition mode for whitelisted Host permissions while keeping Client permissions closed', async () => {
+describe('Extension unified permission whitelist & Host enforcement', () => {
+  it('enforces Host whitelist permissions by default while keeping basic reads open and Client permissions closed', async () => {
     const { instance, context, invokeMock } = await activateHostInstance({
       declaredPermissions: [],
       approvedPermissions: [],
     })
     try {
-      expect(context.permissions.has('agent:manage')).toBe(true)
-      expect(context.permissions.has('chat:write')).toBe(true)
+      expect(context.permissions.has('agent:manage')).toBe(false)
+      expect(context.permissions.has('chat:write')).toBe(false)
       expect(context.permissions.has('user:manage' as unknown as ExtensionPermission)).toBe(false)
 
-      await expect(context.api.agents.create({ id: 'a1' })).resolves.toBeDefined()
-      expect(invokeMock).toHaveBeenCalledWith('agents.create', [{ id: 'a1' }], expect.any(Object))
+      // 基础只读无需声明权限点
+      await expect(context.api.gateway.getStatus()).resolves.toBeDefined()
+      await expect(context.api.agents.list({})).resolves.toBeDefined()
+      // 默认开启严格校验，未声明/未获批的写与管理操作直接拒绝
+      expect(() => context.api.agents.create({ id: 'a1' })).toThrow(/PERMISSION_DENIED/)
+      expect(invokeMock).not.toHaveBeenCalledWith('agents.create', expect.anything(), expect.anything())
     } finally {
       await instance.close()
     }
@@ -115,27 +124,34 @@ describe('Extension unified permission whitelist & transition mode', () => {
     }
   })
 
-  it('enforces unified whitelist permissions and legacy aliases when enforcePermissions=true while keeping basic reads open', async () => {
-    const deniedHost = await activateHostInstance({
-      declaredPermissions: [],
+  it('allows declared and approved whitelist permissions or legacy aliases by default while rejecting unapproved ones', async () => {
+    const unapprovedHost = await activateHostInstance({
+      declaredPermissions: ['agent:manage'],
       approvedPermissions: [],
-      enforcePermissions: true,
     })
     try {
-      expect(deniedHost.context.permissions.has('agent:manage')).toBe(false)
-      // 基础只读无需声明权限点
-      await expect(deniedHost.context.api.gateway.getStatus()).resolves.toBeDefined()
-      await expect(deniedHost.context.api.agents.list({})).resolves.toBeDefined()
-      // 写与管理接口被严格拦截
-      expect(() => deniedHost.context.api.agents.create({ id: 'a1' })).toThrow(/PERMISSION_DENIED/)
+      expect(unapprovedHost.context.permissions.has('agent:manage')).toBe(false)
+      expect(() => unapprovedHost.context.api.agents.create({ id: 'a1' })).toThrow(/PERMISSION_DENIED/)
     } finally {
-      await deniedHost.instance.close()
+      await unapprovedHost.instance.close()
+    }
+
+    const grantedHost = await activateHostInstance({
+      declaredPermissions: ['agent:manage'],
+      approvedPermissions: ['agent:manage'],
+    })
+    try {
+      expect(grantedHost.context.permissions.has('agent:manage')).toBe(true)
+      expect(grantedHost.context.permissions.has('provider:manage')).toBe(false)
+      await expect(grantedHost.context.api.agents.create({ id: 'a1' })).resolves.toBeDefined()
+      expect(() => grantedHost.context.api.models.providers.create({} as never)).toThrow(/PERMISSION_DENIED/)
+    } finally {
+      await grantedHost.instance.close()
     }
 
     const legacyHost = await activateHostInstance({
       declaredPermissions: ['agents.write'],
       approvedPermissions: ['agent:manage'],
-      enforcePermissions: true,
     })
     try {
       expect(legacyHost.context.permissions.has('agent:manage')).toBe(true)
@@ -144,6 +160,91 @@ describe('Extension unified permission whitelist & transition mode', () => {
       expect(() => legacyHost.context.api.models.providers.create({} as never)).toThrow(/PERMISSION_DENIED/)
     } finally {
       await legacyHost.instance.close()
+    }
+  })
+
+  it('enforces Host permissions in ExtensionHostRuntime parent gateway boundary by default', async () => {
+    const warnMock = vi.fn()
+    const runtime = new ExtensionHostRuntime(
+      '/tmp/keiko-ext-perm-runtime',
+      { info: () => undefined, warn: warnMock, error: () => undefined },
+      () => undefined,
+    )
+    const candidate: ExtensionCandidate = {
+      package: {
+        name: '@example/host-boundary',
+        version: '1.0.0',
+        type: 'module',
+        engines: { keiko: '>=0.3.0' },
+        exports: { '.': './host.js' },
+        keiko: {
+          manifestVersion: 1,
+          api: `^${EXTENSION_API_VERSION}`,
+          permissions: ['chat:write'],
+        },
+      },
+      extensionDirectory: '/tmp/ext',
+      dataDirectory: '/tmp/ext-data',
+      entryPath: '/tmp/ext/host.js',
+      artifact: { kind: 'installed', digest: 'a'.repeat(64) },
+      configuration: { schemaVersion: null, values: {} },
+      configFingerprint: 'fp-1',
+      approvedPermissions: ['chat:write'],
+      assertArtifact: () => undefined,
+    }
+    runtime.enqueue(candidate)
+    const internal = runtime as unknown as {
+      entries: Map<string, { status: string; activationId: string; generation: number }>
+      requestGateway(
+        scope: ExtensionActivationIdentity,
+        method: 'extension.invoke',
+        input: ExtensionOperationRequest,
+        signal: AbortSignal,
+        requestId: string,
+        responseFinished: Promise<void>,
+      ): Promise<JsonValue>
+    }
+    const entry = internal.entries.get(candidate.package.name)!
+    entry.status = 'active'
+    const scope: ExtensionActivationIdentity = {
+      extensionId: candidate.package.name,
+      activationId: entry.activationId,
+      generation: entry.generation,
+    }
+    const operationMock = vi.fn(async (input: ExtensionOperationRequest, _signal: AbortSignal, execution?: ExtensionOperationExecutionContext): Promise<JsonValue> => {
+      if (input.operation === 'sessions.create') {
+        execution?.assertExtensionPermission?.('chat:full_access')
+      }
+      return { ok: true }
+    })
+    runtime.bindOperations(operationMock)
+
+    try {
+      const signal = new AbortController().signal
+      // 基础只读无需权限点即可通过
+      await expect(internal.requestGateway(
+        scope, 'extension.invoke', { operation: 'gateway.getStatus', args: [] }, signal, 'req-read', Promise.resolve(),
+      )).resolves.toEqual({ ok: true })
+
+      // 未获批的写操作在父进程边界被直接拦截，且不触发宽容告警
+      let deniedError: unknown
+      try {
+        await internal.requestGateway(
+          scope, 'extension.invoke', { operation: 'agents.create', args: [{ id: 'a1' }] }, signal, 'req-write', Promise.resolve(),
+        )
+      } catch (cause) {
+        deniedError = cause
+      }
+      expect(deniedError).toMatchObject({ code: 'PERMISSION_DENIED' })
+
+      // 具备 chat:write 但缺少附加高危权限 chat:full_access 时严格拒绝
+      await expect(internal.requestGateway(
+        scope, 'extension.invoke', { operation: 'sessions.create', args: [{ permissionMode: 'full' }], idempotencyKey: 'k-1' }, signal, 'req-full', Promise.resolve(),
+      )).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+
+      expect(warnMock).not.toHaveBeenCalledWith('extension.permission.bypassed', expect.anything())
+    } finally {
+      await runtime.close()
     }
   })
 

@@ -51,10 +51,9 @@ export function BrowserInstallCard({
   const showConfirmUninstall = confirmUninstall && managed && !browserActive
   if (!installing && !offerInstall && (compact || !managed) && install.status !== 'failed') return null
 
-  const description = deps ? '将自动安装浏览器及所需运行环境。'
-    : chrome && display ? '将安装 Chrome 和显示组件，包含 Wayland 和 H.264 编码。'
-      : display ? '将复用已有浏览器，补齐显示组件。'
-        : chrome ? '将安装 Google Chrome。' : '卸载时保留登录数据和系统已安装的程序。'
+  const description = deps || chrome ? '将自动安装浏览器及所需运行环境。'
+    : display ? '将复用已有浏览器，补齐显示组件。'
+      : '卸载时保留登录数据和宿主机原有程序。'
   const phaseText = install.status === 'downloading'
     ? `正在下载浏览器（${install.progress ?? 0}%）`
     : install.status === 'verifying'
@@ -73,7 +72,7 @@ export function BrowserInstallCard({
         <div className="flex flex-wrap items-center gap-1.5">
           <p className="text-xs font-semibold text-foreground">Keiko 浏览器</p>
           {managed && !installing && !offerInstall && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-            {install.installedVersion ? '内置 Chrome 已安装' : '显示组件已安装'}
+            {install.installedVersion ? 'Chrome 已安装' : '显示组件已安装'}
           </Badge>}
         </div>
         <p className="text-[11px] leading-relaxed text-muted-foreground">

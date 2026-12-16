@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { lstatSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import type { Readable, Writable } from 'node:stream'
@@ -9,9 +9,8 @@ import { BROWSER_VIEWPORT_DEFAULT, type BrowserProduct, type BrowserRuntimeDiagn
 import type { StoragePaths } from '../storage-path.js'
 import { BrowserAccessError } from './access.js'
 import { BrowserCdpPipe } from './cdp-pipe.js'
-import { resolveManagedBrowserCatalogTarget } from './catalog.js'
+import { resolveManagedBrowserCatalogTarget, STANDARD_CHROME_EXECUTABLE } from './catalog.js'
 import { BWRAP, CHROME_POLICY, checkChromeIsolation, isolatedChromeArgs, verifyChromePolicy } from './chrome-restrictions.js'
-import { readInstalledManagedBrowser } from './installer.js'
 import { browserLanguageLabel, detectLinuxSandboxPolicy } from './environment.js'
 import type { WaylandBrowserDisplay } from './selkies-stream.js'
 
@@ -294,11 +293,18 @@ export async function launchManagedBrowser(
     throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
   }
   const target = resolveManagedBrowserCatalogTarget()
-  const installed = readInstalledManagedBrowser(paths.browserInstallPath)
-  if (product !== 'chrome' || !target || installed?.executable !== executable
-    || installed.record.platform !== target.platform || installed.record.browserVersion !== target.version
-    || installed.record.sha256 !== target.sha256 || installed.record.relativeExecutable !== target.relativeExecutable
-    || await checkChromeIsolation()) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+  let trustedStandardChrome = false
+  if (executable === STANDARD_CHROME_EXECUTABLE) {
+    try {
+      const resolved = realpathSync(executable)
+      const info = statSync(resolved)
+      accessSync(resolved, constants.X_OK)
+      trustedStandardChrome = resolved === STANDARD_CHROME_EXECUTABLE && info.isFile() && info.uid === 0 && (info.mode & 0o002) === 0
+    } catch { trustedStandardChrome = false }
+  }
+  if (product !== 'chrome' || !target || !trustedStandardChrome || await checkChromeIsolation()) {
+    throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+  }
   const { profilePath, markerPath } = resolveManagedProfileLayout(paths, product)
   requirePrivateDirectory(paths.dataRoot, false, logger)
   requirePrivateDirectory(paths.runtimePath, false, logger)

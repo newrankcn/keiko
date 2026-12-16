@@ -14,6 +14,10 @@ export type BrowserVideoBackend = 'selkies'
 export const BROWSER_SELKIES_TOTAL_BUDGET_KBPS = 5000
 /** 单路视频编码上限（kbps），多人共享预算或网络拥塞时可进一步降低。 */
 export const BROWSER_SELKIES_PER_VIEWER_MAX_KBPS = 2000
+/** 应用统一管理的托管浏览器空闲自动关闭时长（分钟），暂不接受宿主配置覆盖。 */
+export const BROWSER_IDLE_SHUTDOWN_MINUTES = 10
+/** 托管浏览器连续无有效操作触发静默自动关闭的时长（毫秒）。 */
+export const BROWSER_IDLE_SHUTDOWN_MS = BROWSER_IDLE_SHUTDOWN_MINUTES * 60_000
 
 /** Selkies 原生 Wayland + WebSocket 可选宿主配置；省略整段即可零配置启动。 */
 export interface BrowserSelkiesSettings {
@@ -29,8 +33,6 @@ export interface BrowserSettings {
   readonly executablePath?: string
   /** 预设首选浏览器产品；省略时优先匹配系统默认 Chromium 浏览器。 */
   readonly product?: BrowserProduct
-  /** 无画面连接及租约时的回收等待分钟数；默认 30，0 禁用空闲回收。 */
-  readonly idleShutdownMinutes?: number
   /** 内置托管浏览器默认下载源预设；省略时默认启用国内镜像，界面开关可在线覆盖。 */
   readonly downloadSource?: BrowserDownloadSource
   /** 可选自定义下载镜像根（仅允许 HTTPS，无凭据）；设置后覆盖预设源地址。 */

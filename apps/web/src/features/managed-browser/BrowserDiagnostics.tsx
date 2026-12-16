@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Check, Copy } from 'lucide-react'
-import { resolveLinuxBrowserAptPackages } from '@keiko/protocol/gateway'
+import { BROWSER_IDLE_SHUTDOWN_MINUTES, resolveLinuxBrowserAptPackages } from '@keiko/protocol/gateway'
 import type {
   BrowserEnvironmentDiagnostics, BrowserEnvironmentIssue, BrowserInstallStatus, BrowserProduct, BrowserStateView,
 } from '@keiko/protocol/gateway'
@@ -82,7 +82,7 @@ export function buildLinuxDependencyCommand(environment: BrowserEnvironmentDiagn
 const versionFailures = { timeout: '版本探测超时', empty: '版本命令无输出', failed: '版本探测失败' } as const
 
 const stopReasons = {
-  manual: '主动停止', idle: '空闲回收', gateway: 'Gateway 退出', 'startup-failed': '启动失败',
+  manual: '主动停止', idle: `已因 ${BROWSER_IDLE_SHUTDOWN_MINUTES} 分钟未操作自动关闭`, gateway: 'Gateway 退出', 'startup-failed': '启动失败',
   'browser-interrupted': '浏览器进程或控制管道中断', 'selkies-interrupted': 'Selkies 显示中断',
   'profile-blocked': '无法确认共享 Profile 的占用状态', 'policy-lost': '共享限制的生效证明已失效',
 } as const
@@ -93,11 +93,12 @@ export function BrowserNotices({ state, detailed = false }: { state: BrowserStat
   if (!environment || isBrowserHostUnsupported(environment)) return null
   const interrupted = lifecycle?.reason === 'browser-interrupted' || lifecycle?.reason === 'selkies-interrupted'
   const blocked = state.status === 'unavailable' || state.status === 'running' || lifecycle?.reason === 'policy-lost'
+  const autoInstallDeps = Boolean(state.install.supported && (state.install.pending?.includes('dependencies') || state.install.pending?.includes('chrome')))
   const notices: Array<{ readonly key: string; readonly text: string }> = []
   const seen = new Set<string>()
   for (const issue of environment.issues) {
     const autoInstallable = (state.install.pending?.includes('selkies') && (issue === 'selkies-not-found' || issue === 'selkies-version-unsupported'))
-      || (state.install.pending?.includes('dependencies') && (issue === 'missing-shared-libraries' || issue === 'browser-policy-isolation-unavailable'))
+      || (autoInstallDeps && (issue === 'missing-shared-libraries' || issue === 'browser-policy-isolation-unavailable'))
     const text = autoInstallable ? '请点击「安装浏览器」自动完成安装。' : issueLabels[issue]
     if (seen.has(text)) continue
     seen.add(text)
@@ -114,7 +115,7 @@ export function BrowserNotices({ state, detailed = false }: { state: BrowserStat
         : null)}
     {runtime?.sandbox === 'disabled' && <p>本次启动已禁用浏览器沙箱，请联系管理员检查宿主隔离条件。</p>}
     {runtime?.video === 'failed' && <p>Selkies 未能提供首帧。请重新连接，仍无画面时检查显示组件。</p>}
-    {lifecycle && (detailed || interrupted || lifecycle.cleanup !== 'complete' || lifecycle.reason === 'policy-lost') && <p>
+    {lifecycle && (detailed || interrupted || lifecycle.reason === 'idle' || lifecycle.cleanup !== 'complete' || lifecycle.reason === 'policy-lost') && <p>
       {stopReasons[lifecycle.reason]}。{lifecycle.cleanup === 'failed' ? '回收失败，请重试回收，确认退出前不能重启。'
         : lifecycle.cleanup === 'unconfirmed' ? '请管理员检查旧进程和目录权限，再重新检测。'
           : lifecycle.cleanup === 'pending' ? '正在等待进程退出。' : '回收已完成。'}
@@ -130,7 +131,7 @@ function BrowserDiagnosticSummary({ state }: { state: BrowserStateView }) {
   const host = environment?.host
   const target = environment?.browsers.find(item => item.id === selection.browserId)
   return <>
-    <p>内置 Chrome 安装记录：{install.installedVersion ?? '无'}</p>
+    <p>Chrome 安装版本：{install.installedVersion ?? '无'}</p>
     <p>{state.status === 'running' ? '启动候选' : '下次启动目标'}：{target ? target.name + ' ' + target.version : '未选定'}</p>
     {target && <p>共享库检查：{target.libraries === 'checked' ? 'ldd 本次未发现缺失' : target.libraries === 'missing' ? '发现缺失' : '未知'}</p>}
     {host && <>
@@ -143,6 +144,7 @@ function BrowserDiagnosticSummary({ state }: { state: BrowserStateView }) {
       <p>系统信任库：{host.trustStore === 'readable' ? '常用 CA 包可读' : host.trustStore === 'missing' ? '未找到非空 CA 包' : '未知'}。站点证书由浏览器验证。</p>
     </>}
     <p>扩展与管理页限制：{restrictions === 'verified' ? '本次已确认生效' : restrictions === 'unsupported' ? '不支持' : '未确认'}</p>
+    <p>自动关闭：{BROWSER_IDLE_SHUTDOWN_MINUTES} 分钟未操作自动关闭</p>
     {runtime && state.status === 'running' && <>
       <p>当前运行：{runtime.source === 'managed' ? '内置' : runtime.source === 'custom' ? '自定义' : '系统'} {browserProductLabel(runtime.product)} {runtime.version}
         {target && target.version !== runtime.version && '（与检测版本不同）'}</p>
@@ -171,7 +173,7 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
   }
   const hasH264 = videoCodecs.includes('h264')
   const supportsManagedInstall = state.install.supported
-  const canAutoInstallDeps = Boolean(supportsManagedInstall && state.install.pending?.includes('dependencies'))
+  const canAutoInstallDeps = Boolean(supportsManagedInstall && (state.install.pending?.includes('dependencies') || state.install.pending?.includes('chrome')))
   const linuxCommand = buildLinuxDependencyCommand(environment)
 
   const copyCommand = (command: string | null) => {

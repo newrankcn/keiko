@@ -111,11 +111,18 @@ export class BrowserAccess {
   private inputDrain: Promise<void> | undefined
   private readonly onChange: () => void
   private readonly settleInput: (pending: Promise<void>) => Promise<void>
+  private readonly onLeaseAcquired?: () => void
 
-  constructor(onChange: () => void, settleInput: (pending: Promise<void>) => Promise<void> = pending => pending, previousEpoch = 0) {
+  constructor(
+    onChange: () => void,
+    settleInput: (pending: Promise<void>) => Promise<void> = pending => pending,
+    previousEpoch = 0,
+    onLeaseAcquired?: () => void,
+  ) {
     this.onChange = onChange
     this.settleInput = settleInput
     this.epoch = previousEpoch
+    this.onLeaseAcquired = onLeaseAcquired
   }
 
   /** 新进程准备就绪后启用；调用方须在上一代 deactivate 已收口后调用。 */
@@ -162,6 +169,7 @@ export class BrowserAccess {
       this.requireAccess(actor, 'control')
       this.lease = { actor, clientId: input.clientId, epoch: ++this.epoch, acquiredAt: new Date().toISOString(), streamId: null }
       this.setLeaseTimer()
+      this.onLeaseAcquired?.()
       this.onChange()
       return { leaseEpoch: this.epoch }
     } finally {

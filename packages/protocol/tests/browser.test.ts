@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import {
+  BROWSER_IDLE_SHUTDOWN_MINUTES, BROWSER_IDLE_SHUTDOWN_MS,
   BROWSER_VIEWPORT_DEFAULT, isBrowserCursorImage, normalizeBrowserViewport, resolveLinuxBrowserAptPackages,
 } from '../src/gateway/browser.js'
 import { GATEWAY_HTTP_ERRORS, getGatewayHttpErrorName } from '../src/gateway/response.js'
 
 describe('Browser protocol', () => {
   it('normalizes adaptive browser viewports to even bounds while preserving aspect ratio above limits', () => {
+    expect(BROWSER_IDLE_SHUTDOWN_MINUTES).toBe(10)
+    expect(BROWSER_IDLE_SHUTDOWN_MS).toBe(600_000)
     expect(BROWSER_VIEWPORT_DEFAULT).toEqual({ width: 1280, height: 800 })
     expect(normalizeBrowserViewport({ width: 561, height: 821 })).toEqual({ width: 560, height: 820 })
     expect(normalizeBrowserViewport({ width: 2560, height: 1440 })).toEqual({ width: 1920, height: 1080 })

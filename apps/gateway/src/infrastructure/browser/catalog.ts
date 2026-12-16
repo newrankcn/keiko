@@ -1,6 +1,24 @@
 import type { BrowserDownloadSource } from '@keiko/protocol/gateway'
 
-/** 内置在线安装托管浏览器在候选列表中的稳定 ID。 */
+/** 标准系统安装路径下 Google Chrome 在候选列表中的稳定 ID。 */
+export const STANDARD_CHROME_CANDIDATE_ID = 'chrome'
+
+/** Linux x64 标准安装后的 Google Chrome 真实可执行文件路径。 */
+export const STANDARD_CHROME_EXECUTABLE = '/opt/google/chrome/chrome'
+
+/** Linux x64 标准安装后的 Selkies 可执行文件路径。 */
+export const STANDARD_SELKIES_EXECUTABLE = '/usr/local/bin/selkies'
+
+/** 标准安装 Chrome `.deb` 时随 APT 一并补齐的宿主配套依赖（策略隔离、字体、证书与 Wayland）。 */
+export const STANDARD_CHROME_COMPANION_PACKAGES = [
+  'bubblewrap',
+  'fontconfig',
+  'fonts-noto-cjk',
+  'ca-certificates',
+  'libwayland-client0',
+] as const
+
+/** 旧版私有目录安装托管浏览器在候选列表中的稳定 ID（用于历史偏好与残留清理）。 */
 export const MANAGED_BROWSER_CANDIDATE_ID = 'managed-chrome'
 
 /** Linux 正式版使用浏览器四段版本号，Debian 修订号仅出现在包名中。 */

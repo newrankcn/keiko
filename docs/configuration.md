@@ -371,19 +371,18 @@ Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设
 | `browser.selkies.executablePath` | 自动探测 | Selkies 2.3.0 的 Linux 绝对路径，不含控制字符。显式指定时仅检查该文件并禁用显示组件安装。 |
 | `browser.product` | 省略 | 可选 `'chrome'`、`'edge'` 或 `'chromium'`。指定静态默认浏览器产品；省略时优先匹配系统默认 Chromium 浏览器，并可由界面选择覆盖。 |
 | `browser.executablePath` | 省略 | 高级覆盖。填写 Gateway 主机上的绝对文件路径，路径须无控制字符。指定文件未通过探测时，修正配置并重启后再试；显式设置后禁用内置 Chrome 的在线安装入口。 |
-| `browser.idleShutdownMinutes` | `30` | 非负安全整数。最后一条画面连接和最后一个控制租约都释放后开始计时。`0` 禁用空闲回收。 |
 | `browser.downloadSource` | `'china'` | 可选 `'china'`（Linux x64 默认使用 Keiko 国内镜像，Chrome 和 Selkies 分别使用 `/keiko/mirror/chrome/` 与 `/keiko/mirror/selkies/`）或 `'global'`（Chrome 使用 Google 官方源，Selkies 使用 GitHub 官方源）。作为浏览器一体安装及补齐缺失组件时的默认源；界面「使用国内镜像源」开关在线切换后持久化覆盖。 |
 | `browser.downloadBaseUrl` | 省略 | 高级覆盖。自定义内置托管浏览器下载镜像根，仅允许 `https://`，禁止包含凭据、空白、查询参数、片段或路径穿越段；设置后优先覆盖预设源，修改后重启生效。仅 Linux x64 Gateway 支持安装，地址直接拼接 `/<组件文件名>`。 |
 
-Linux x64 一键安装使用 Google Chrome 正式版，需 `/usr/bin/tar` 支持 xz（GNU tar 需要 `xz`）。自定义镜像应将 `google-chrome-stable_159.0.8154.58-1_amd64.deb` 放在镜像根，不再使用旧版 Linux ZIP 的目录布局。已有安装不会自动切换。
+Linux x64 一键安装使用 Google Chrome 正式版，在具备非交互免密 `sudo -n` 的 APT 宿主上校验大小与 SHA-256 后直接通过 `apt-get install` 标准安装到 `/opt/google/chrome` 并自动补齐全部共享库、`bubblewrap` 与中文字体；自定义镜像应将 `google-chrome-stable_159.0.8154.58-1_amd64.deb` 放在镜像根。
 
-浏览器安装会一并检测并补齐 Selkies 2.3.0（Linux x64）。优先复用兼容的系统程序，缺失时安装到 `<dataRoot>/browser/installed/selkies/`。显式指定 `browser.selkies.executablePath` 或 `browser.executablePath` 时，相应程序仅使用配置路径。Selkies 与 Chrome 共用下载源选择，默认地址为 `https://niop-github-obj.newrank.cn/keiko/mirror/selkies/selkies-2.3.0-x86_64`；自定义 `browser.downloadBaseUrl` 直接拼接 `/selkies-2.3.0-x86_64`，不会访问预设源。
+浏览器安装会一并检测并补齐 Selkies 2.3.0（Linux x64）。优先复用 `/usr/local/bin/selkies`、`/usr/bin/selkies`、`/opt/selkies/bin/selkies` 下已有的兼容版本，缺失时校验后原子安装到 `/usr/local/bin/selkies`（解包缓存保存在 `<dataRoot>/cache/selkies`）。显式指定 `browser.selkies.executablePath` 或 `browser.executablePath` 时，相应程序仅使用配置路径。Selkies 与 Chrome 共用下载源选择，默认地址为 `https://niop-github-obj.newrank.cn/keiko/mirror/selkies/selkies-2.3.0-x86_64`；自定义 `browser.downloadBaseUrl` 直接拼接 `/selkies-2.3.0-x86_64`，不会访问预设源。
 
-在线界面中切换的默认浏览器与下载源偏好持久化保存在 `<dataRoot>/config/browser.json`，修改后即时生效且无需重启 Gateway。通过工作台或设置页一键安装的内置 Chrome 稳定版保存在 `<dataRoot>/browser/installed/`（不纳入业务备份）。运行要求 Linux x64、受管浏览器与 Selkies 2.3.0（系统预装或页面安装）；Selkies 通过内置原生 Wayland 合成器提供隔离显示，无需 `Xvfb` 或 `FFmpeg`，也不复用已有桌面。客户端通过 HTTPS 或 localhost 访问并支持浏览器原生 WebCodecs H.264 解码。
+在线界面中切换的默认浏览器与下载源偏好持久化保存在 `<dataRoot>/config/browser.json`，修改后即时生效且无需重启 Gateway。由 Keiko 执行的标准安装登记保存在 `<dataRoot>/browser/installed/standard.json`（不纳入业务备份）。运行要求 Linux x64、标准路径 `/opt/google/chrome/chrome` 的锁定版 Chrome 与 Selkies 2.3.0；Selkies 通过内置原生 Wayland 合成器提供隔离显示，无需 `Xvfb` 或 `FFmpeg`，也不复用已有桌面。客户端通过 HTTPS 或 localhost 访问并支持浏览器原生 WebCodecs H.264 解码。
 
-原先明确选择的浏览器不可用时，请修复该候选或重新选择。共享浏览器还须验证当前实例的隔离、扩展及内部管理页限制。默认 Gateway 只核验锁定版内置 Chrome，系统浏览器与自定义路径不可接管。已设置 `browser.executablePath` 时，须移除该覆盖并重启 Gateway 后再选择内置版本。非 root 运行账号需要宿主已有的非特权 `/usr/bin/bwrap`、可信 `/etc/opt` 及可用的用户和挂载命名空间；机器配置冲突时拒绝启动。APT 宿主具备非交互 `sudo -n` 时，安装按钮会自动补齐缺失的固定白名单系统依赖、Chrome 与 Selkies（无免密 `sudo` 或非 APT 宿主仅补齐 Chrome 与 Selkies）。独立 Profile 和 Wayland 显示不构成策略隔离，配置中没有跳过验证的选项。详见[共享实例验证记录](./specs/managed-browser-platform-validation.md)。
+原先明确选择的浏览器不可用时，请修复该候选或重新选择。共享浏览器还须验证当前实例的隔离、扩展及内部管理页限制。默认 Gateway 仅核验标准安装路径 `/opt/google/chrome/chrome` 的锁定版 Chrome，Edge、Chromium 与自定义路径不可接管。已设置 `browser.executablePath` 时，须移除该覆盖并重启 Gateway 后再选择标准版 Chrome。非 root 运行账号需要宿主已有的非特权 `/usr/bin/bwrap`、可信 `/etc/opt` 及可用的用户和挂载命名空间；机器配置冲突时拒绝启动。独立 Profile 和 Wayland 显示不构成策略隔离，配置中没有跳过验证的选项。详见[共享实例验证记录](./specs/managed-browser-platform-validation.md)。
 
-码率不提供配置项。更新并重启 Gateway 后，应用在启动媒体进程、重连和观看人数变化时统一控制单路编码上限。总出口预算固定为 5 Mbps，扣除约 12% 的协议预留后按观看人数均分 4400 kbps，每路最多 2000 kbps。实际接收流量含测速填充等开销，可能短时超过编码上限。
+码率与空闲回收均不提供配置项。更新并重启 Gateway 后，应用在启动媒体进程、重连和观看人数变化时统一控制单路编码上限。总出口预算固定为 5 Mbps，扣除约 12% 的协议预留后按观看人数均分 4400 kbps，每路最多 2000 kbps。实际接收流量含测速填充等开销，可能短时超过编码上限。托管浏览器默认且固定在连续 10 分钟未进行有效操作（新授予控制租约、点击/拖动、滚轮、键盘、文本/剪贴板或实际变更尺寸的视口调整；纯鼠标悬停、只读观看、连接心跳与释放控制均不计入）后静默自动关闭并保留持久 Profile，不再接受 `browser.idleShutdownMinutes` 配置字段。
 
 加载 `keiko.json` 时忽略旧版合法的 `browser.selkies.maxBitrateKbps`（500～20000 的整数），不自动改写文件；其他非法值仍报错。通过设置接口新写入该字段会被拒绝。一般无需填写 `browser.selkies`；仅需指定 Selkies 可执行文件时，可按以下示例配置后重启 Gateway：
 
@@ -1303,7 +1302,7 @@ CLI 的 list、install、update、enable、disable、uninstall 负责管理，re
 
 v5 沿用既有 SQLite 表、列和迁移链。可选 `activationEvents` 随 `extensions.record` 中的包清单保存。旧记录省略事件时使用启动激活。卸载移除当前启用设置和安装树，保留 `data/` 与密钥归属。历史安装中的旧清单可读取，运行需要适配当前契约。会话、项目、Agent、Run 审计、Vault 和浏览器 `keiko.preferences` 中的实例偏好保留。
 
-扩展安装树与私有数据目录已调整至 `<dataRoot>/extensions/`。在 `0.2.x` 周期内，Gateway 启动或执行离线 `keiko extension` 管理命令时，在取得实例锁并确认遗留扩展宿主退出后，若检测到旧目录 `<dataRoot>/data/extensions/` 且尚未迁移，会自动将其下的 `packages/` 与 `data/` 以临时目录原子拷贝至 `<dataRoot>/extensions/`（不覆盖新目录已有目标），并写入 `extensions/.legacy-migrated-v1.json` 标记；旧目录保持只读并保留供回退。该兼容迁移逻辑计划在 `0.3.x` 移除，届时不再生成并自动清理遗留标记文件。
+扩展安装树与私有数据目录统一位于 `<dataRoot>/extensions/`。旧版 `<dataRoot>/data/extensions/` 兼容迁移逻辑已移除，不再读取旧目录或写入迁移标记；Gateway 启动或执行离线 `keiko extension` 管理命令时，在取得实例锁并确认遗留扩展宿主退出后，若 `<dataRoot>/extensions/` 下仍存在遗留的 `.legacy-migrated-v1.json` 标记文件会自动清理。
 
 ### Agent 工具与启动
 

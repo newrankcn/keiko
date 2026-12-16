@@ -1,7 +1,10 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { resolveManagedBrowserCatalogTarget, resolveManagedBrowserDownloadUrl, resolveSelkiesDownloadUrl } from '../src/infrastructure/browser/catalog.js'
+import {
+  resolveManagedBrowserCatalogTarget, resolveManagedBrowserDownloadUrl, resolveSelkiesDownloadUrl,
+  STANDARD_CHROME_CANDIDATE_ID, STANDARD_CHROME_EXECUTABLE,
+} from '../src/infrastructure/browser/catalog.js'
 import { chromeRestrictionVerifier } from '../src/infrastructure/browser/chrome-restrictions.js'
 import type { BrowserDiscovery } from '../src/infrastructure/browser/environment.js'
 import { ManagedBrowser } from '../src/infrastructure/browser/managed-browser.js'
@@ -11,6 +14,14 @@ import { createManagedBrowserFixture, createMockBrowserMedia, fixtureExecutable,
 const actor = { userId: 'test', label: '测试用户', authenticationId: 'auth', permits: () => true }
 const origin = 'https://example.com'
 const defaultSelkies = { selkies: {} } as const
+const fixtureStandardInstaller = {
+  sudoPath: '/usr/bin/sudo',
+  aptGetPath: '/usr/bin/apt-get',
+  installPath: '/usr/bin/install',
+  mvPath: '/usr/bin/mv',
+  rmPath: '/usr/bin/rm',
+  envPath: '/usr/bin/env',
+} as const
 
 const fixtures = new Set<{ browser: ManagedBrowser; dispose: () => void }>()
 function fixture(
@@ -77,21 +88,22 @@ describe('ManagedBrowser lifecycle', () => {
 
   it('未验证的宿主即使选中锁定版本也不能启动或自动切换候选', async () => {
     const base = fixture(defaultSelkies)
-    const managed = { ...base.environment.browsers[0]!, id: 'managed-chrome', managed: true, version: '159.0.8154.58' }
+    const standard = { ...base.environment.browsers[0]!, id: STANDARD_CHROME_CANDIDATE_ID, managed: true, version: '159.0.8154.58' }
+    const edge = { ...base.environment.browsers[0]!, id: 'edge', name: 'Edge', product: 'edge' as const, isSystemDefault: false }
     const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), defaultSelkies, {
       discover: async () => ({
-        environment: base.environment, candidates: [
-          { view: managed, executable: '/example/managed' },
-          { view: base.environment.browsers[0]!, executable: fixtureExecutable },
+        environment: { ...base.environment, browsers: [standard, edge] }, candidates: [
+          { view: standard, executable: STANDARD_CHROME_EXECUTABLE },
+          { view: edge, executable: '/usr/bin/microsoft-edge' },
         ],
         interactive: true, baseIssues: [], selkies: { executable: '/example/selkies' },
       }),
       launch: base.launch,
     })
     fixtures.add({ browser, dispose: () => undefined })
-    expect(await browser.detect()).toMatchObject({ status: 'unavailable', restrictions: 'unconfirmed', selection: { browserId: managed.id } })
+    expect(await browser.detect()).toMatchObject({ status: 'unavailable', restrictions: 'unconfirmed', selection: { browserId: standard.id } })
     await expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
-    expect((await browser.select({ browserId: 'chrome' })).restrictions).toBe('unsupported')
+    expect((await browser.select({ browserId: 'edge' })).restrictions).toBe('unsupported')
     await expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
     expect(base.launch).not.toHaveBeenCalled()
   })
@@ -139,17 +151,17 @@ describe('ManagedBrowser lifecycle', () => {
   })
 
   it.each(['browser-policy-isolation-unavailable', 'browser-policy-conflict'] as const)(
-    '宿主报告 %s 时，锁定版内置候选也不能创建显示服务或进程', async issue => {
+    '宿主报告 %s 时，锁定版标准候选也不能创建显示服务或进程', async issue => {
       const base = fixture(defaultSelkies)
       const view = {
-        ...base.environment.browsers[0]!, id: 'managed-chrome', managed: true,
+        ...base.environment.browsers[0]!, id: STANDARD_CHROME_CANDIDATE_ID, managed: true,
         version: resolveManagedBrowserCatalogTarget('linux', 'x64')!.version,
       }
       const createMedia = vi.fn()
       const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), defaultSelkies, {
         discover: async () => ({
           environment: { ...base.environment, browser: view, browsers: [view], issues: [issue] },
-          baseIssues: [issue], candidates: [{ view, executable: fixtureExecutable }],
+          baseIssues: [issue], candidates: [{ view, executable: STANDARD_CHROME_EXECUTABLE }],
           interactive: true, selkies: { executable: '/example/selkies' },
         }),
         createMedia, launch: base.launch, restrictionVerifier: chromeRestrictionVerifier,
@@ -164,10 +176,11 @@ describe('ManagedBrowser lifecycle', () => {
     },
   )
 
-  it('系统浏览器可探测但不支持核验时，安装计划仍提供内置 Chrome', async () => {
+  it('系统浏览器版本不匹配或不支持核验时，安装计划提供标准 Chrome 安装', async () => {
     const base = fixture(defaultSelkies)
     const browser = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), defaultSelkies, {
-      discover: base.discover, launch: base.launch, restrictionVerifier: chromeRestrictionVerifier,
+      discover: async () => ({ ...(await base.discover()), standardInstaller: fixtureStandardInstaller }),
+      launch: base.launch, restrictionVerifier: chromeRestrictionVerifier,
       resolveCatalogTarget: () => resolveManagedBrowserCatalogTarget('linux', 'x64'),
     })
     fixtures.add({ browser, dispose: () => undefined })
@@ -398,7 +411,7 @@ describe('ManagedBrowser lifecycle', () => {
     })
     expect(discover).not.toHaveBeenCalled()
     expect(await browser.detect()).toMatchObject({ status: 'unavailable', environment: { issues: ['executable-invalid'] } })
-    expect(discover).toHaveBeenCalledWith(fixtureExecutable, undefined, { installPath: expect.any(String), settings: defaultSelkies.selkies })
+    expect(discover).toHaveBeenCalledWith(fixtureExecutable, undefined, { stateHome: expect.any(String), settings: defaultSelkies.selkies })
     expect(launch).not.toHaveBeenCalled()
     await expect(browser.detect()).resolves.toMatchObject({ status: 'stopped' })
     expect(launch).not.toHaveBeenCalled()
@@ -485,35 +498,73 @@ describe('ManagedBrowser lifecycle', () => {
     await expect(browser.start()).rejects.toMatchObject({ code: 'BROWSER_NOT_AVAILABLE' })
   })
 
-  it('counts only a stream or lease as activity, not status taps and unused tickets', async () => {
+  it('shuts down after 10 minutes without effective interaction even with active viewers or leases, ignoring hover, release and status taps', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] })
-    const { browser } = fixture({ ...defaultSelkies, idleShutdownMinutes: 1 })
+    const { browser } = fixture({ ...defaultSelkies })
     await browser.start()
-    const { access } = browser.requireSession()
+    const session = browser.requireSession()
+    const { access } = session
     browser.subscribe(() => undefined, () => undefined)
-    const { ticket } = access.issue(actor, { purpose: 'stream', mode: 'view', clientId: 'test' }, origin)
-    const stream = access.connect(ticket, origin, () => undefined)
-    await vi.advanceTimersByTimeAsync(60_000)
+
+    // 仅存在只读观看连接与未使用票据时，不会阻止 10 分钟空闲关闭。
+    const { ticket: viewTicket } = access.issue(actor, { purpose: 'stream', mode: 'view', clientId: 'viewer' }, origin)
+    access.connect(viewTicket, origin, () => undefined)
+    await vi.advanceTimersByTimeAsync(9 * 60_000)
     expect(browser.state.status).toBe('running')
-    const lease = await access.takeover(actor, { clientId: 'test' })
-    access.disconnect(stream.id)
-    await vi.advanceTimersByTimeAsync(9_000)
-    expect(browser.state.owner.kind).toBe('user')
-    access.release(actor, { clientId: 'test', ...lease })
-    await vi.advanceTimersByTimeAsync(59_000)
-    access.issue(actor, { purpose: 'stream', mode: 'view', clientId: 'test' }, origin)
+
+    // 新取得控制租约重置 10 分钟计时；幂等重复接管与纯鼠标悬停不重置计时。
+    const lease = await access.takeover(actor, { clientId: 'operator' })
+    const { ticket: controlTicket } = access.issue(actor, { purpose: 'stream', mode: 'control', clientId: 'operator', ...lease }, origin)
+    const controlStream = access.connect(controlTicket, origin, () => undefined)
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    expect(browser.state.status).toBe('running')
+    await access.takeover(actor, { clientId: 'operator' })
+    await session.control(controlStream.id, {
+      pageEpoch: 1,
+      action: { kind: 'pointer', phase: 'move', x: 100, y: 120, buttons: 0, modifiers: 0 },
+    })
+    await vi.advanceTimersByTimeAsync(4 * 60_000 + 59_000)
+    expect(browser.state.status).toBe('running')
+
+    // 释放控制与签发票据均不顺延计时；再过 1 秒满 10 分钟静默关闭并保留 Profile。
+    access.release(actor, { clientId: 'operator', ...lease })
+    access.issue(actor, { purpose: 'stream', mode: 'view', clientId: 'viewer-2' }, origin)
     await vi.advanceTimersByTimeAsync(1000)
     expect(browser.state.status).toBe('stopped')
     expect(browser.state.lifecycle).toMatchObject({ reason: 'idle', cleanup: 'complete', profile: 'retained' })
   })
 
-  it('honors zero as no idle timeout without affecting explicit stop', async () => {
+  it('defers 10-minute idle shutdown on effective control operations and shuts down even while lease stays held', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] })
-    const { browser } = fixture({ ...defaultSelkies, idleShutdownMinutes: 0 })
+    const { browser } = fixture({ ...defaultSelkies })
     await browser.start()
-    await vi.advanceTimersByTimeAsync(31 * 60_000)
+    const session = browser.requireSession()
+    const { access } = session
+    const lease = await access.takeover(actor, { clientId: 'operator' })
+    const { ticket } = access.issue(actor, { purpose: 'stream', mode: 'control', clientId: 'operator', ...lease }, origin)
+    const stream = access.connect(ticket, origin, () => undefined)
+
+    // 第 8 分钟发生滚轮操作，计时顺延至第 18 分钟。
+    await vi.advanceTimersByTimeAsync(8 * 60_000)
+    await session.control(stream.id, {
+      pageEpoch: 1,
+      action: { kind: 'wheel', x: 20, y: 30, deltaX: 0, deltaY: 120, modifiers: 0 },
+    })
+    await vi.advanceTimersByTimeAsync(6 * 60_000)
     expect(browser.state.status).toBe('running')
-    expect(await browser.stop()).toMatchObject({ status: 'stopped' })
+
+    // 第 14 分钟发生按住拖动操作，计时顺延至第 24 分钟；随后保持控制租约不操作满 10 分钟仍自动关闭。
+    await session.control(stream.id, {
+      pageEpoch: 1,
+      action: { kind: 'pointer', phase: 'move', x: 50, y: 60, buttons: 1, modifiers: 0 },
+    })
+    await vi.advanceTimersByTimeAsync(9 * 60_000 + 59_000)
+    expect(browser.state.status).toBe('running')
+    expect(browser.state.owner.kind).toBe('user')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(browser.state.status).toBe('stopped')
+    expect(browser.state.owner.kind).toBe('idle')
+    expect(browser.state.lifecycle).toMatchObject({ reason: 'idle', cleanup: 'complete', profile: 'retained' })
   })
 
   it('supports selecting among multiple browsers and persisting preferences across restarts', async () => {
@@ -631,18 +682,21 @@ describe('ManagedBrowser lifecycle', () => {
   it('installs both components as one job and reuses Chrome when retrying a failed display download', async () => {
     const base = fixture(defaultSelkies)
     const artifact = resolveManagedBrowserCatalogTarget('linux', 'x64')!
-    const candidate = { id: 'managed-chrome', product: 'chrome' as const, name: 'Chrome',
+    const candidate = { id: STANDARD_CHROME_CANDIDATE_ID, product: 'chrome' as const, name: 'Google Chrome',
       version: artifact.version, isSystemDefault: false, managed: true }
-    const record = { version: 1 as const, product: 'chrome' as const, browserVersion: artifact.version,
-      platform: artifact.platform, relativeExecutable: artifact.relativeExecutable, sha256: artifact.sha256,
-      installedAt: '2026-12-15T00:00:00.000Z' }
+    const chromeRecord = { browserVersion: artifact.version, sha256: artifact.sha256, installedAt: '2026-12-16T00:00:00.000Z' }
+    const selkiesRecord = { version: '2.3.0', sha256: '85fa03b4a5002ce2d03c5abde7e10577289ac3318d9fbde3750cd3d3b6dd396f', installedAt: '2026-12-16T00:00:00.000Z' }
     let chromeReady = false
     let displayReady = false
-    const install = vi.fn(async () => { chromeReady = true; return record })
-    const installSelkies = vi.fn().mockRejectedValueOnce(new Error('offline')).mockImplementation(async () => { displayReady = true })
+    const currentRecord = () => chromeReady || displayReady
+      ? { version: 2 as const, ...(chromeReady ? { chrome: chromeRecord } : {}), ...(displayReady ? { selkies: selkiesRecord } : {}) }
+      : null
+    const install = vi.fn(async () => { chromeReady = true; return currentRecord()! })
+    const installSelkies = vi.fn().mockRejectedValueOnce(new Error('offline')).mockImplementation(async () => { displayReady = true; return currentRecord()! })
     const managed = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), {}, {
       resolveCatalogTarget: () => artifact, launch: base.launch, install, installSelkies,
-      readInstalled: () => chromeReady ? { record, executable: fixtureExecutable } : null,
+      readStandardRecord: currentRecord,
+      hasLegacyManagedFiles: () => false,
       discover: async () => ({
         environment: {
           platform: 'linux', arch: 'x64', osVersion: '6', browser: chromeReady ? candidate : null,
@@ -650,8 +704,9 @@ describe('ManagedBrowser lifecycle', () => {
           issues: displayReady ? [] : ['selkies-not-found'],
         },
         interactive: true, baseIssues: displayReady ? [] : ['selkies-not-found'],
-        candidates: chromeReady ? [{ view: candidate, executable: fixtureExecutable }] : [],
-        ...(displayReady ? { selkies: { executable: '/example/selkies' } } : {}),
+        candidates: chromeReady ? [{ view: candidate, executable: STANDARD_CHROME_EXECUTABLE }] : [],
+        standardInstaller: fixtureStandardInstaller,
+        ...(displayReady ? { selkies: { executable: '/usr/local/bin/selkies' } } : {}),
       }),
     })
     fixtures.add({ browser: managed, dispose: () => undefined })
@@ -685,13 +740,16 @@ describe('ManagedBrowser lifecycle', () => {
     const paths = resolveStoragePaths({ dataRoot: base.dataRoot })
     const done = Promise.withResolvers<void>()
     let ready = false
-    const installSelkies = vi.fn(async () => { await done.promise; ready = true })
+    const selkiesRecord = { version: '2.3.0', sha256: '85fa03b4a5002ce2d03c5abde7e10577289ac3318d9fbde3750cd3d3b6dd396f', installedAt: '2026-12-16T00:00:00.000Z' }
+    const installSelkies = vi.fn(async () => { await done.promise; ready = true; return { version: 2 as const, selkies: selkiesRecord } })
     const managed = new ManagedBrowser(paths, { executablePath: fixtureExecutable }, {
       resolveCatalogTarget: () => resolveManagedBrowserCatalogTarget('linux', 'x64'),
+      readStandardRecord: () => ready ? { version: 2 as const, selkies: selkiesRecord } : null,
+      hasLegacyManagedFiles: () => false,
       launch: base.launch,
       installSelkies,
       discover: async (_executable, _install, probe) => {
-        expect(probe.installPath).toBe(paths.browserInstallPath)
+        expect(probe.stateHome).toBe(path.join(paths.cachePath, 'selkies'))
         const view = { id: 'custom', name: 'Chrome', product: 'chrome' as const, version: '159.0.8154.58', isSystemDefault: false }
         return {
           environment: {
@@ -700,7 +758,8 @@ describe('ManagedBrowser lifecycle', () => {
           },
           candidates: [{ view, executable: fixtureExecutable }], interactive: true,
           baseIssues: ready ? [] : [issue],
-          ...(ready ? { selkies: { executable: '/example/selkies' } } : {}),
+          standardInstaller: fixtureStandardInstaller,
+          ...(ready ? { selkies: { executable: '/usr/local/bin/selkies' } } : {}),
         }
       },
     })
@@ -721,19 +780,18 @@ describe('ManagedBrowser lifecycle', () => {
     expect(managed.state.selection).toEqual(before.selection)
   })
 
-  it('supports managed Chrome installation with SSE progress, cancellation, mirror source selection and uninstall', async () => {
+  it('supports standard Chrome installation with SSE progress, cancellation, mirror source selection and uninstall', async () => {
     const artifact = resolveManagedBrowserCatalogTarget('linux', 'x64')!
     expect(artifact).toMatchObject({
       version: '159.0.8154.58', size: 151925020, relativeExecutable: 'opt/google/chrome/chrome',
       sha256: '5ab9d93f3a84a2b1d9b5f40ef0561a5f67a242c073988054654f97ba2fa98e9a',
     })
-    const executable = '/data/browser/installed/chrome/' + artifact.version + '/' + artifact.relativeExecutable
     expect(resolveSelkiesDownloadUrl('china', 'https://example.com/custom/'))
       .toBe('https://example.com/custom/selkies-2.3.0-x86_64')
     expect(resolveManagedBrowserDownloadUrl(artifact, 'china', 'https://example.com/custom/'))
       .toBe('https://example.com/custom/google-chrome-stable_159.0.8154.58-1_amd64.deb')
-    const managedCandidate = {
-      id: 'managed-chrome', product: 'chrome' as const, name: '内置 Chrome（托管）',
+    const standardCandidate = {
+      id: STANDARD_CHROME_CANDIDATE_ID, product: 'chrome' as const, name: 'Google Chrome',
       version: artifact.version, isSystemDefault: false, managed: true,
     }
     let installedOnDisk = false
@@ -743,35 +801,33 @@ describe('ManagedBrowser lifecycle', () => {
     const base = fixture(defaultSelkies)
     const managed = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), defaultSelkies, {
       discover: async () => ({
-        selkies: { executable: '/example/selkies' },
+        selkies: { executable: '/usr/local/bin/selkies' },
         environment: {
           platform: 'linux', arch: 'x64', osVersion: '6.8.0',
           distribution: { id: 'ubuntu', versionId: '24.04' },
           selkies: { version: '2.3.0', maxBitrateKbps: 5000 },
           browser: installedOnDisk ? { product: 'chrome', version: artifact.version } : null,
-          browsers: installedOnDisk ? [managedCandidate] : [],
+          browsers: installedOnDisk ? [standardCandidate] : [],
           videoCodecs: ['h264'],
           issues: installedOnDisk ? [] : ['browser-not-found'],
         },
         candidates: installedOnDisk
-          ? [{ view: managedCandidate, executable }]
+          ? [{ view: standardCandidate, executable: STANDARD_CHROME_EXECUTABLE }]
           : [],
         baseIssues: installedOnDisk ? [] : ['browser-not-found'],
         interactive: true,
+        standardInstaller: fixtureStandardInstaller,
       }),
       createMedia: (_target, initialViewport) => createMockBrowserMedia(initialViewport),
       launch: base.launch,
       resolveCatalogTarget: () => artifact,
-      readInstalled: () => installedOnDisk
+      readStandardRecord: () => installedOnDisk
         ? {
-            record: {
-              version: 1, product: 'chrome', browserVersion: artifact.version,
-              platform: 'linux64', relativeExecutable: artifact.relativeExecutable,
-              sha256: artifact.sha256, installedAt: '2026-12-13T00:00:00.000Z',
-            },
-            executable,
+            version: 2 as const,
+            chrome: { browserVersion: artifact.version, sha256: artifact.sha256, installedAt: '2026-12-16T00:00:00.000Z' },
           }
         : null,
+      hasLegacyManagedFiles: () => false,
       install: async (options) => {
         requestedUrls.push(options.url)
         options.onProgress?.({ status: 'downloading', downloadedBytes: artifact.size / 2, totalBytes: artifact.size, progress: 50 })
@@ -779,15 +835,14 @@ describe('ManagedBrowser lifecycle', () => {
         await installGate.promise
         if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
         options.onProgress?.({ status: 'verifying', downloadedBytes: artifact.size, totalBytes: artifact.size, progress: 100 })
-        options.onProgress?.({ status: 'extracting', downloadedBytes: null, totalBytes: null, progress: null })
+        options.onProgress?.({ status: 'installing', downloadedBytes: null, totalBytes: null, progress: null })
         installedOnDisk = true
         return {
-          version: 1, product: 'chrome', browserVersion: artifact.version,
-          platform: 'linux64', relativeExecutable: artifact.relativeExecutable,
-          sha256: artifact.sha256, installedAt: '2026-12-13T00:00:00.000Z',
+          version: 2 as const,
+          chrome: { browserVersion: artifact.version, sha256: artifact.sha256, installedAt: '2026-12-16T00:00:00.000Z' },
         }
       },
-      uninstall: () => { installedOnDisk = false },
+      uninstall: async () => { installedOnDisk = false },
     })
     fixtures.add({ browser: managed, dispose: () => undefined })
 
@@ -816,7 +871,7 @@ describe('ManagedBrowser lifecycle', () => {
     expect(cancelled.install?.status).toBe('idle')
     expect(cancelled.install?.installedVersion).toBeNull()
 
-    // 重新发起官方源（global）安装并完成，自动选中 managed-chrome 并转为可启动 stopped。
+    // 重新发起官方源（global）安装并完成，自动选中标准 chrome。
     installedOnDisk = false
     installGate = Promise.withResolvers<void>()
     await managed.install({ source: 'global' })
@@ -828,11 +883,11 @@ describe('ManagedBrowser lifecycle', () => {
       expect(managed.state.status).toBe('unavailable')
       expect(managed.state.restrictions).not.toBe('verified')
     })
-    expect(managed.state.selection).toEqual({ browserId: 'managed-chrome' })
+    expect(managed.state.selection).toEqual({ browserId: STANDARD_CHROME_CANDIDATE_ID })
     expect(snapshots.some(item => item.installStatus === 'downloading' && item.progress === 50)).toBe(true)
-    expect(snapshots.some(item => item.installStatus === 'extracting')).toBe(true)
+    expect(snapshots.some(item => item.installStatus === 'installing')).toBe(true)
 
-    // 卸载内置浏览器后自动重新探测并回到 unavailable。
+    // 卸载后自动重新探测并回到 unavailable。
     const uninstalled = await managed.uninstall()
     expect(uninstalled.status).toBe('unavailable')
     expect(uninstalled.install?.installedVersion).toBeNull()
@@ -922,23 +977,22 @@ describe('ManagedBrowser lifecycle', () => {
     expect(logEntries).toEqual([])
   })
 
-  it('installs missing Linux APT system dependencies first before Chrome and recovers existing Chrome-only installs', async () => {
+  it('repairs missing Linux APT system dependencies when standard Chrome is already installed at target version', async () => {
     const base = fixture(defaultSelkies)
     const artifact = resolveManagedBrowserCatalogTarget('linux', 'x64')!
     const candidate = {
-      id: 'managed-chrome', product: 'chrome' as const, name: '内置 Chrome（托管）',
+      id: STANDARD_CHROME_CANDIDATE_ID, product: 'chrome' as const, name: 'Google Chrome',
       version: artifact.version, isSystemDefault: false, managed: true, libraries: 'checked' as const,
     }
-    const record = {
-      version: 1 as const, product: 'chrome' as const, browserVersion: artifact.version,
-      platform: artifact.platform, relativeExecutable: artifact.relativeExecutable,
-      sha256: artifact.sha256, installedAt: '2026-12-16T00:00:00.000Z',
+    const standardRecord = {
+      version: 2 as const,
+      chrome: { browserVersion: artifact.version, sha256: artifact.sha256, installedAt: '2026-12-16T00:00:00.000Z' },
     }
     const depTarget = {
       sudoPath: '/usr/bin/sudo',
       aptGetPath: '/usr/bin/apt-get',
       envPath: '/usr/bin/env',
-      packages: ['libgbm1', 'libasound2t64', 'fonts-noto-cjk'],
+      packages: ['bubblewrap', 'fonts-noto-cjk'],
     }
     let depsInstalled = false
     const order: string[] = []
@@ -947,31 +1001,32 @@ describe('ManagedBrowser lifecycle', () => {
       order.push('dependencies')
       depsInstalled = true
     })
-    const install = vi.fn(async () => { order.push('chrome'); return record })
+    const install = vi.fn(async () => { order.push('chrome'); return standardRecord })
 
-    // 模拟截图场景：内置 Chrome 与 Selkies 已装好，但缺少系统共享库且主机支持免密 sudo。
+    // 模拟标准 Chrome 已存在且版本一致，但缺少 bubblewrap/字体等宿主机依赖。
     const managed = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), {}, {
       resolveCatalogTarget: () => artifact,
       restrictionVerifier: mockRestrictionVerifier,
       launch: base.launch,
       install,
       installSystemDependencies,
-      readInstalled: () => ({ record, executable: fixtureExecutable }),
+      readStandardRecord: () => standardRecord,
+      hasLegacyManagedFiles: () => false,
       discover: async () => ({
-        selkies: { executable: '/example/selkies' },
+        selkies: { executable: '/usr/local/bin/selkies' },
         environment: {
           platform: 'linux', arch: 'x64', osVersion: '6.8.0',
           distribution: { id: 'ubuntu', versionId: '24.04' },
           selkies: { version: '2.3.0', maxBitrateKbps: 5000 },
-          browser: depsInstalled ? { product: 'chrome', version: artifact.version } : null,
-          browsers: depsInstalled ? [candidate] : [],
+          browser: { product: 'chrome', version: artifact.version },
+          browsers: [candidate],
           videoCodecs: ['h264'],
-          ...(depsInstalled ? {} : { missingLibraries: ['libgbm.so.1', 'libasound.so.2'] }),
-          issues: depsInstalled ? [] : ['missing-shared-libraries'],
+          issues: depsInstalled ? [] : ['browser-policy-isolation-unavailable'],
         },
-        candidates: depsInstalled ? [{ view: candidate, executable: fixtureExecutable }] : [],
-        baseIssues: depsInstalled ? [] : ['missing-shared-libraries'],
+        candidates: [{ view: candidate, executable: STANDARD_CHROME_EXECUTABLE }],
+        baseIssues: depsInstalled ? [] : ['browser-policy-isolation-unavailable'],
         interactive: true,
+        standardInstaller: fixtureStandardInstaller,
         ...(depsInstalled ? {} : { systemDependencies: depTarget }),
       }),
     })
@@ -999,17 +1054,20 @@ describe('ManagedBrowser lifecycle', () => {
     expect(installSystemDependencies).toHaveBeenCalledOnce()
     expect(install).not.toHaveBeenCalled()
     expect(managed.state.status).toBe('stopped')
-    expect(managed.state.selection).toEqual({ browserId: 'managed-chrome' })
+    expect(managed.state.selection).toEqual({ browserId: STANDARD_CHROME_CANDIDATE_ID })
     expect(managed.state.install.pending).toEqual([])
   })
 
   it('marks dependencies installation failed when shared libraries remain missing after apt-get', async () => {
     const base = fixture(defaultSelkies)
     const artifact = resolveManagedBrowserCatalogTarget('linux', 'x64')!
-    const record = {
-      version: 1 as const, product: 'chrome' as const, browserVersion: artifact.version,
-      platform: artifact.platform, relativeExecutable: artifact.relativeExecutable,
-      sha256: artifact.sha256, installedAt: '2026-12-16T00:00:00.000Z',
+    const candidate = {
+      id: STANDARD_CHROME_CANDIDATE_ID, product: 'chrome' as const, name: 'Google Chrome',
+      version: artifact.version, isSystemDefault: false, managed: true, libraries: 'missing' as const,
+    }
+    const standardRecord = {
+      version: 2 as const,
+      chrome: { browserVersion: artifact.version, sha256: artifact.sha256, installedAt: '2026-12-16T00:00:00.000Z' },
     }
     const depTarget = {
       sudoPath: '/usr/bin/sudo',
@@ -1020,22 +1078,24 @@ describe('ManagedBrowser lifecycle', () => {
       resolveCatalogTarget: () => artifact,
       launch: base.launch,
       installSystemDependencies: vi.fn(async () => undefined),
-      readInstalled: () => ({ record, executable: fixtureExecutable }),
+      readStandardRecord: () => standardRecord,
+      hasLegacyManagedFiles: () => false,
       discover: async () => ({
-        selkies: { executable: '/example/selkies' },
+        selkies: { executable: '/usr/local/bin/selkies' },
         environment: {
           platform: 'linux', arch: 'x64', osVersion: '6.8.0',
           distribution: { id: 'ubuntu', versionId: '24.04' },
           selkies: { version: '2.3.0', maxBitrateKbps: 5000 },
-          browser: null,
-          browsers: [],
+          browser: { product: 'chrome', version: artifact.version },
+          browsers: [candidate],
           videoCodecs: ['h264'],
           missingLibraries: ['libcustom-unknown.so.1'],
           issues: ['missing-shared-libraries'],
         },
-        candidates: [],
+        candidates: [{ view: candidate, executable: STANDARD_CHROME_EXECUTABLE, missingLibraries: ['libcustom-unknown.so.1'] }],
         baseIssues: ['missing-shared-libraries'],
         interactive: true,
+        standardInstaller: fixtureStandardInstaller,
         systemDependencies: depTarget,
       }),
     })

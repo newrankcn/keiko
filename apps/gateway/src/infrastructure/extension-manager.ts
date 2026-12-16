@@ -15,9 +15,11 @@ import { expandTilde } from './storage-path.js'
 import { extensionError, extensionRelativePath, readExtensionArtifact } from './extension-artifacts.js'
 import { ExtensionHostRuntime } from './extension-host-runtime.js'
 import { prepareExtensionPackage } from './extension-package-tools.js'
-import { migrateLegacyExtensionsDirectory } from './extension-storage-migration.js'
 import { readKeikoVersion } from './keiko-version.js'
 import { describeLogError } from './file-logger.js'
+
+/** 0.2.x 旧扩展目录兼容迁移遗留的完成标记文件名；0.3.x 不再写入并在启动或离线整理阶段自动清理。 */
+export const LEGACY_EXTENSIONS_MIGRATION_MARKER = '.legacy-migrated-v1.json'
 
 /** 安装控制事实和目标配置只在 Gateway；后台模块仅由共享宿主加载。 */
 export class ExtensionManager {
@@ -33,7 +35,7 @@ export class ExtensionManager {
   private recoveryTimer?: ReturnType<typeof setTimeout>
   private faultWork?: Promise<void>
   private ownershipBlocked = false
-  private legacyStorageMigrated = false
+  private legacyMarkerCleaned = false
   private blockers: ExtensionHostStatus['blockers'] = []
   constructor(private readonly paths: StoragePaths, private readonly settings: SettingsManager, private readonly facts: SqliteGlobalStore,
     private readonly logger: ExtensionLogger, telemetry?: SystemTelemetry) {
@@ -118,13 +120,28 @@ export class ExtensionManager {
   /** 离线入口同样先核验遗留宿主，不因 Gateway 已退出就删除仍被旧进程使用的来源。 */
   async reconcileManagement(): Promise<void> {
     await this.runtime.process.reconcile()
-    // 0.2.x 兼容迁移（计划 0.3.x 移除）：确认遗留宿主退出后再将旧 data/extensions 原子拷贝至 extensions。
-    if (!this.legacyStorageMigrated) {
-      migrateLegacyExtensionsDirectory(this.paths, this.logger)
-      this.legacyStorageMigrated = true
+    if (!this.legacyMarkerCleaned) {
+      this.cleanupLegacyMigrationMarker()
+      this.legacyMarkerCleaned = true
     }
     for (const record of this.records()) {
       if (record.operation) this.finishRemoval(record)
+    }
+  }
+
+  /** 清理 0.2.x 遗留的迁移完成标记文件；仅删除常规文件，避免误删符号链接或异常目录。 */
+  private cleanupLegacyMigrationMarker(): void {
+    const markerPath = path.join(this.paths.extensionsPath, LEGACY_EXTENSIONS_MIGRATION_MARKER)
+    try {
+      const stat = fs.lstatSync(markerPath)
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        this.logger.warn('extension.storage.legacy_marker.skipped', { path: markerPath, reason: 'not_regular_file' })
+        return
+      }
+      fs.unlinkSync(markerPath)
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return
+      this.logger.warn('extension.storage.legacy_marker.cleanup_failed', { path: markerPath, error: describeLogError(cause) })
     }
   }
   /** 先静态预检并接受启动快照，后台加载由 start 触发；单扩展失败不阻止普通服务启动。 */

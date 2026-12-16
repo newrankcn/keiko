@@ -1,5 +1,6 @@
+import path from 'node:path'
 import {
-  BROWSER_VIEWPORT_DEFAULT, normalizeBrowserViewport,
+  BROWSER_IDLE_SHUTDOWN_MS, BROWSER_VIEWPORT_DEFAULT, normalizeBrowserViewport,
   type BrowserDownloadSource, type BrowserEnvironmentIssue, type BrowserInstallComponent, type BrowserInstallStateView, type BrowserInstallStatus,
   type BrowserLifecycleView, type BrowserOpenInput, type BrowserProduct, type BrowserRestrictionStatus,
   type BrowserRuntimeDiagnostics, type BrowserSelectionView, type BrowserSettings,
@@ -10,6 +11,7 @@ import { BrowserAccessError } from './access.js'
 import {
   MANAGED_BROWSER_CANDIDATE_ID, MANAGED_BROWSER_VERSION, resolveManagedBrowserCatalogTarget,
   resolveManagedBrowserDownloadUrl, resolveSelkiesDownloadUrl, SELKIES_ARTIFACT,
+  STANDARD_CHROME_CANDIDATE_ID, STANDARD_CHROME_EXECUTABLE,
 } from './catalog.js'
 import type { ManagedBrowserArtifact } from './catalog.js'
 import { chromeRestrictionVerifier } from './chrome-restrictions.js'
@@ -18,11 +20,12 @@ import type { BrowserDiscovery, DiscoveredBrowserCandidate, SelkiesTarget } from
 import { SelkiesMedia } from './selkies.js'
 import type { BrowserMedia } from './selkies-stream.js'
 import {
-  installManagedBrowserArchive, installManagedSelkies, readInstalledManagedBrowser, readInstalledSelkies, uninstallManagedBrowserFiles,
+  hasLegacyManagedBrowserFiles, installStandardChrome, installStandardSelkies,
+  readInstalledManagedBrowser, readStandardBrowserRecord, uninstallStandardBrowser,
 } from './installer.js'
 import type {
-  BrowserInstallProgressEvent, InstalledManagedBrowserInfo,
-  InstalledManagedBrowserRecord, InstallManagedBrowserOptions,
+  BrowserInstallProgressEvent, InstallStandardChromeOptions, InstallStandardSelkiesOptions,
+  StandardBrowserInstallRecord, UninstallStandardBrowserOptions,
 } from './installer.js'
 import { BrowserPageSession } from './page-session.js'
 import { readBrowserPreferences, resolveBrowserPreferencesFile, writeBrowserPreferences } from './preferences.js'
@@ -30,7 +33,7 @@ import type { BrowserPreferences } from './preferences.js'
 import { BrowserProfileBlockedError, launchManagedBrowser, managedProfileBlocked } from './process.js'
 import type { BrowserDiagnosticLogger, LaunchManagedBrowserOptions, OwnedBrowserProcess } from './process.js'
 import { installLinuxAptDependencies } from './system-dependencies.js'
-import type { LinuxAptDependencyTarget } from './system-dependencies.js'
+import type { LinuxAptDependencyTarget, LinuxStandardInstallerTarget } from './system-dependencies.js'
 
 const MAX_STATUS_SUBSCRIBERS = 32
 const BROWSER_ID = /^[a-z0-9_-]{1,64}$/
@@ -57,11 +60,12 @@ export interface ManagedBrowserHost {
     options: LaunchManagedBrowserOptions,
   ) => OwnedBrowserProcess | Promise<OwnedBrowserProcess>
   readonly resolveCatalogTarget?: () => ManagedBrowserArtifact | null
-  readonly readInstalled?: (installPath: string) => InstalledManagedBrowserInfo | null
-  readonly install?: (options: InstallManagedBrowserOptions) => Promise<InstalledManagedBrowserRecord>
-  readonly installSelkies?: typeof installManagedSelkies
+  readonly readStandardRecord?: (installPath: string) => StandardBrowserInstallRecord | null
+  readonly hasLegacyManagedFiles?: (installPath: string) => boolean
+  readonly install?: (options: InstallStandardChromeOptions) => Promise<StandardBrowserInstallRecord>
+  readonly installSelkies?: (options: InstallStandardSelkiesOptions) => Promise<StandardBrowserInstallRecord>
   readonly installSystemDependencies?: typeof installLinuxAptDependencies
-  readonly uninstall?: (installPath: string) => void
+  readonly uninstall?: (options: UninstallStandardBrowserOptions) => Promise<void> | void
 }
 
 const defaultHost: ManagedBrowserHost = {
@@ -69,9 +73,11 @@ const defaultHost: ManagedBrowserHost = {
   restrictionVerifier: chromeRestrictionVerifier,
   launch: launchManagedBrowser,
   resolveCatalogTarget: () => resolveManagedBrowserCatalogTarget(),
-  readInstalled: readInstalledManagedBrowser,
-  install: installManagedBrowserArchive,
-  uninstall: uninstallManagedBrowserFiles,
+  readStandardRecord: readStandardBrowserRecord,
+  hasLegacyManagedFiles: hasLegacyManagedBrowserFiles,
+  install: installStandardChrome,
+  installSelkies: installStandardSelkies,
+  uninstall: uninstallStandardBrowser,
 }
 
 interface BrowserSessionOwner {
@@ -98,9 +104,8 @@ export class ManagedBrowser {
   private preferences: BrowserPreferences | null
   private readonly preferencesFile: string
   private readonly subscribers = new Set<StatusSubscriber>()
-  private readonly idleMs: number
   private idleTimer?: ReturnType<typeof setTimeout>
-  private idleSince?: number
+  private lastActivityAt?: number
   private sweepTimer?: ReturnType<typeof setInterval>
   private epochs = { pageEpoch: 0, leaseEpoch: 0 }
   private current?: BrowserSessionOwner
@@ -119,8 +124,11 @@ export class ManagedBrowser {
   private installStatus: BrowserInstallStatus = 'idle'
   private installSource: BrowserDownloadSource
   private installComponent: BrowserInstallComponent = 'chrome'
+  private standardInstaller?: LinuxStandardInstallerTarget
   private pendingSystemDependencies?: LinuxAptDependencyTarget
-  private managedDisplay = false
+  private standardRecord: StandardBrowserInstallRecord | null = null
+  private legacyManaged = false
+  private detectedStandardChromeVersion: string | null = null
   private installedVersion: string | null = null
   private installProgress: number | null = null
   private installDownloadedBytes: number | null = null
@@ -136,12 +144,10 @@ export class ManagedBrowser {
   ) {
     this.videoBackend = 'selkies'
     this.status = settings.enabled === false ? 'unavailable' : 'stopped'
-    this.idleMs = (settings.idleShutdownMinutes ?? 30) * 60_000
     this.preferencesFile = resolveBrowserPreferencesFile(paths.configPath)
     this.preferences = readBrowserPreferences(this.preferencesFile)
     this.installSource = this.preferences?.downloadSource ?? settings.downloadSource ?? 'china'
-    this.installedVersion = this.readInstalled()?.record.browserVersion ?? null
-    this.managedDisplay = Boolean(readInstalledSelkies(this.paths.browserInstallPath))
+    this.refreshManagedRecord()
     this.selection = {
       browserId: this.preferences?.browserId ?? null,
     }
@@ -173,8 +179,7 @@ export class ManagedBrowser {
   async detect(): Promise<BrowserStateView> {
     if (this.draining) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
     if (this.settings.enabled === false || this.ownsResources || this.stopping || this.installing) return this.state
-    this.installedVersion = this.readInstalled()?.record.browserVersion ?? null
-    this.managedDisplay = Boolean(readInstalledSelkies(this.paths.browserInstallPath))
+    this.refreshManagedRecord()
     const found = await this.probe()
     if (!this.draining && !this.starting && !this.stopping && !this.ownsResources && !this.installing) {
       const resolved = this.applyDiscovery(found)
@@ -224,15 +229,17 @@ export class ManagedBrowser {
     if (!artifact) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
     const found = await this.probe()
     assertAvailable()
+    this.refreshManagedRecord()
     const resolved = this.applyDiscovery(found)
     this.status = resolved.target ? 'stopped' : 'unavailable'
-    this.installedVersion = this.readInstalled()?.record.browserVersion ?? null
+    const installer = this.standardInstaller
     const plan = this.installPlan(artifact)
     if (!plan.length) {
       this.resetInstallState()
       this.publish()
       return this.state
     }
+    if (!installer) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
     this.installSource = input.source ?? this.installSource
     this.savePreferences({
       ...(this.preferences?.browserId ? { browserId: this.preferences.browserId } : {}),
@@ -248,7 +255,7 @@ export class ManagedBrowser {
     this.installDownloadedBytes = plan[0] === 'dependencies' ? null : 0
     this.installTotalBytes = totalBytes > 0 ? totalBytes : null
     this.installErrorCode = null
-    this.installing = Promise.resolve().then(() => this.runInstall(artifact, plan, depTarget, controller)).finally(() => {
+    this.installing = Promise.resolve().then(() => this.runInstall(artifact, plan, installer, depTarget, controller)).finally(() => {
       if (this.installAbort === controller) this.installAbort = undefined
       this.installing = undefined
     })
@@ -266,20 +273,27 @@ export class ManagedBrowser {
     return this.state
   }
 
-  /** 卸载已安装的内置托管浏览器，保留持久 Profile，随后重新探测宿主环境。 */
+  /** 卸载由 Keiko 标准安装的浏览器与历史私有目录残留，保留持久 Profile 与公共系统依赖。 */
   async uninstall(): Promise<BrowserStateView> {
     if (this.draining || this.settings.enabled === false) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
     if (this.starting || this.stopping || this.ownsResources || this.installing) throw new BrowserAccessError('BROWSER_BUSY')
+    const hadManagedChrome = Boolean(this.standardRecord?.chrome)
     try {
-      const uninstallFn = this.host.uninstall ?? uninstallManagedBrowserFiles
-      uninstallFn(this.paths.browserInstallPath)
+      const uninstallFn = this.host.uninstall ?? uninstallStandardBrowser
+      await uninstallFn({
+        installPath: this.paths.browserInstallPath,
+        cachePath: this.paths.cachePath,
+        installer: this.standardInstaller,
+        logger: this.logger,
+      })
     } catch {
       throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
     }
-    this.installedVersion = null
-    this.managedDisplay = false
+    this.refreshManagedRecord()
+    this.detectedStandardChromeVersion = null
     this.resetInstallState()
-    if (this.preferences?.browserId === MANAGED_BROWSER_CANDIDATE_ID) {
+    if (this.preferences?.browserId === MANAGED_BROWSER_CANDIDATE_ID
+      || (hadManagedChrome && this.preferences?.browserId === STANDARD_CHROME_CANDIDATE_ID)) {
       this.savePreferences({ downloadSource: this.installSource })
     }
     const found = await this.probe()
@@ -363,8 +377,11 @@ export class ManagedBrowser {
     return (this.host.resolveCatalogTarget ?? (() => resolveManagedBrowserCatalogTarget()))()
   }
 
-  private readInstalled(): InstalledManagedBrowserInfo | null {
-    return (this.host.readInstalled ?? readInstalledManagedBrowser)(this.paths.browserInstallPath)
+  private refreshManagedRecord(): void {
+    this.standardRecord = (this.host.readStandardRecord ?? readStandardBrowserRecord)(this.paths.browserInstallPath)
+    this.legacyManaged = (this.host.hasLegacyManagedFiles ?? hasLegacyManagedBrowserFiles)(this.paths.browserInstallPath)
+    const legacyVersion = this.legacyManaged ? readInstalledManagedBrowser(this.paths.browserInstallPath)?.record.browserVersion ?? null : null
+    this.installedVersion = this.detectedStandardChromeVersion ?? this.standardRecord?.chrome?.browserVersion ?? legacyVersion
   }
 
   private savePreferences(patch: { readonly browserId?: string; readonly downloadSource?: BrowserDownloadSource }): void {
@@ -377,15 +394,15 @@ export class ManagedBrowser {
     this.preferences = next
   }
 
-  /** 复用已检测到的兼容浏览器与显示服务；Linux APT 宿主机具备免密 sudo 时优先补齐缺失系统依赖。 */
+  /** 规划标准目录安装步骤：Chrome `.deb` 通过 APT 一并补齐依赖；若标准 Chrome 已装齐仅缺宿主依赖则单独补齐。 */
   private installPlan(target: ManagedBrowserArtifact): BrowserInstallComponent[] {
     const steps: BrowserInstallComponent[] = []
-    if (target.platform === 'linux64' && this.pendingSystemDependencies?.packages.length) {
+    const needsChrome = !this.settings.executablePath && this.detectedStandardChromeVersion !== target.version
+    if (needsChrome) {
+      steps.push('chrome')
+    } else if (target.platform === 'linux64' && this.pendingSystemDependencies?.packages.length) {
       steps.push('dependencies')
     }
-    const needsChrome = this.installedVersion === null
-      ? !this.environment?.browsers.length || this.restrictions === 'unsupported' : this.installedVersion !== target.version
-    if (!this.settings.executablePath && needsChrome) steps.push('chrome')
     if (target.platform === 'linux64' && !this.settings.selkies?.executablePath
       && this.environment?.issues.some(issue => issue === 'selkies-not-found' || issue === 'selkies-version-unsupported' || issue === 'selkies-probe-failed')) {
       steps.push('selkies')
@@ -403,7 +420,8 @@ export class ManagedBrowser {
 
   private installSnapshot(): BrowserInstallStateView {
     const target = this.resolveCatalogTarget()
-    const supported = this.settings.enabled !== false && target !== null && (!this.settings.executablePath
+    const hasInstaller = this.environment === null || Boolean(this.standardInstaller)
+    const supported = this.settings.enabled !== false && target !== null && hasInstaller && (!this.settings.executablePath
       || (target.platform === 'linux64' && (!this.settings.selkies?.executablePath || Boolean(this.pendingSystemDependencies?.packages.length))))
     const pending = supported ? this.installPlan(target) : []
     const plannedBytes = supported && pending.length ? this.installBytes(target, pending) : 0
@@ -411,7 +429,7 @@ export class ManagedBrowser {
       status: this.installStatus,
       ...(this.installStatus !== 'idle' ? { component: this.installComponent } : {}),
       pending,
-      managed: this.installedVersion !== null || this.managedDisplay,
+      managed: Boolean(this.standardRecord?.chrome || this.standardRecord?.selkies || this.legacyManaged),
       source: this.installSource,
       customSourceConfigured: this.settings.downloadBaseUrl !== undefined,
       supported,
@@ -425,10 +443,11 @@ export class ManagedBrowser {
     }
   }
 
-  /** 每个文件单独校验并原子落盘。已完成的步骤留给重试复用，进度按整个任务的字节数汇总。 */
+  /** 每个组件单独校验并标准安装到系统目录。已完成的步骤留给重试复用，进度按整个任务的字节数汇总。 */
   private async runInstall(
     artifact: ManagedBrowserArtifact,
     steps: readonly BrowserInstallComponent[],
+    installer: LinuxStandardInstallerTarget,
     depTarget: LinuxAptDependencyTarget | undefined,
     controller: AbortController,
   ): Promise<void> {
@@ -460,6 +479,12 @@ export class ManagedBrowser {
           const phaseChanged = this.installComponent !== step || this.installStatus !== event.status
           this.installComponent = step
           this.installStatus = event.status
+          if (event.status === 'installing') {
+            this.installDownloadedBytes = null
+            this.installProgress = null
+            if (phaseChanged) this.publish()
+            return
+          }
           this.installDownloadedBytes = completed + (event.downloadedBytes ?? size)
           this.installProgress = total > 0 ? Math.floor(this.installDownloadedBytes * 100 / total) : 100
           const now = performance.now()
@@ -471,44 +496,57 @@ export class ManagedBrowser {
           }
         }
         onProgress({ status: 'downloading', downloadedBytes: 0, totalBytes: size, progress: 0 })
-        const options = { installPath: this.paths.browserInstallPath, signal, onProgress }
+        const options = {
+          installPath: this.paths.browserInstallPath,
+          installer,
+          signal,
+          onProgress,
+          logger: this.logger,
+        }
         if (step === 'selkies') {
-          const install = this.host.installSelkies ?? installManagedSelkies
-          await install({
-            ...options, url: resolveSelkiesDownloadUrl(this.installSource, this.settings.downloadBaseUrl),
+          const install = this.host.installSelkies ?? installStandardSelkies
+          this.standardRecord = await install({
+            ...options,
+            url: resolveSelkiesDownloadUrl(this.installSource, this.settings.downloadBaseUrl),
             verify: async executablePath => Boolean((await detectSelkies({ settings: { executablePath } })).target),
           })
-          this.managedDisplay = true
         } else {
-          const install = this.host.install ?? installManagedBrowserArchive
+          const install = this.host.install ?? installStandardChrome
           const url = resolveManagedBrowserDownloadUrl(artifact, this.installSource, this.settings.downloadBaseUrl)
-          const record = await install({ ...options, url, artifact })
-          this.installedVersion = record.browserVersion
+          this.standardRecord = await install({ ...options, url, artifact })
         }
         completed += size
         completedSteps += 1
         signal.throwIfAborted()
       }
+      this.refreshManagedRecord()
       const found = await this.probe()
       signal.throwIfAborted()
-      if (steps.includes('dependencies') && found.environment.issues.includes('missing-shared-libraries')) {
-        this.installComponent = 'dependencies'
+      if ((steps.includes('chrome') || steps.includes('dependencies')) && found.environment.issues.includes('missing-shared-libraries')) {
+        this.installComponent = steps.includes('chrome') ? 'chrome' : 'dependencies'
+        throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
+      }
+      if (steps.includes('chrome') && !found.candidates.some(item =>
+        item.view.id === STANDARD_CHROME_CANDIDATE_ID
+        && item.executable === STANDARD_CHROME_EXECUTABLE
+        && item.view.version === artifact.version)) {
+        this.installComponent = 'chrome'
         throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
       }
       if (steps.includes('selkies') && !found.selkies) {
         this.installComponent = 'selkies'
         throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
       }
-      if ((steps.includes('chrome') || (steps.includes('dependencies') && !this.preferences?.browserId && this.installedVersion === artifact.version))
-        && found.candidates.some(item => item.view.id === MANAGED_BROWSER_CANDIDATE_ID)) {
-        this.savePreferences({ browserId: MANAGED_BROWSER_CANDIDATE_ID, downloadSource: this.installSource })
+      if ((steps.includes('chrome') || (steps.includes('dependencies') && (!this.preferences?.browserId || this.preferences.browserId === MANAGED_BROWSER_CANDIDATE_ID)))
+        && found.candidates.some(item => item.view.id === STANDARD_CHROME_CANDIDATE_ID)) {
+        this.savePreferences({ browserId: STANDARD_CHROME_CANDIDATE_ID, downloadSource: this.installSource })
       }
       this.status = this.applyDiscovery(found).target ? 'stopped' : 'unavailable'
       this.resetInstallState()
     } catch (error) {
       const failedStep = this.installComponent
       this.resetInstallState()
-      this.installedVersion = this.readInstalled()?.record.browserVersion ?? null
+      this.refreshManagedRecord()
       if (completedSteps > 0 && !this.draining) {
         const found = await this.probe().catch(() => null)
         if (found) this.status = this.applyDiscovery(found).target ? 'stopped' : 'unavailable'
@@ -540,7 +578,13 @@ export class ManagedBrowser {
 
   /** 离线只判断能否进入验证阶段，实际生效结果严格绑定到启动后的进程。 */
   private applyDiscovery(found: BrowserDiscovery) {
+    this.standardInstaller = found.standardInstaller
     this.pendingSystemDependencies = found.systemDependencies?.packages.length ? found.systemDependencies : undefined
+    const standardChrome = found.candidates.find(item =>
+      item.view.id === STANDARD_CHROME_CANDIDATE_ID
+      && item.executable === STANDARD_CHROME_EXECUTABLE)
+    this.detectedStandardChromeVersion = standardChrome?.view.version ?? null
+    this.refreshManagedRecord()
     const resolved = resolveBrowserSelection(found, this.settings.executablePath ? {} : this.preferredSelection())
     // 未安装时同样报告宿主能力，避免用户反复安装组件来解决策略验证问题。
     const { environment } = resolved
@@ -553,7 +597,8 @@ export class ManagedBrowser {
     const selected = found.candidates.find(item => item.view.id === resolved.selection.browserId)
     const { target } = resolved
     const verify = selected && this.host.restrictionVerifier?.(selected)
-    const baseline = selected?.view.id === MANAGED_BROWSER_CANDIDATE_ID && selected.view.managed
+    const baseline = selected?.view.id === STANDARD_CHROME_CANDIDATE_ID
+      && selected.executable === STANDARD_CHROME_EXECUTABLE
       && selected.view.product === 'chrome' && selected.view.version === MANAGED_BROWSER_VERSION
     this.restrictions = found.environment.platform !== 'linux' || found.environment.arch !== 'x64'
       || (selected && !verify && !baseline) ? 'unsupported' : 'unconfirmed'
@@ -573,7 +618,7 @@ export class ManagedBrowser {
     const query = this.host.discover(
       executablePath,
       executablePath ? undefined : this.paths.browserInstallPath,
-      { settings: selkies, ...(selkies?.executablePath ? {} : { installPath: this.paths.browserInstallPath }) },
+      { settings: selkies, stateHome: path.join(this.paths.cachePath, 'selkies') },
     )
     return this.discovery = query.finally(() => { this.discovery = undefined })
   }
@@ -654,6 +699,7 @@ export class ManagedBrowser {
         () => this.publish(),
         {
           viewport: { width: waylandDisplay.width, height: waylandDisplay.height },
+          onActivity: () => this.recordActivity(),
           logger: this.logger,
         },
         this.epochs,
@@ -699,6 +745,7 @@ export class ManagedBrowser {
         compositing: 'unknown', wayland: 'ready', video: 'waiting',
       }
       this.lifecycle = undefined
+      this.lastActivityAt = performance.now()
       this.status = 'running'
       // 只在本代就绪后软探测一次，超时或迟到不得影响视频、输入和后续实例。
       if (process.readCompositing) void process.readCompositing().then(compositing => {
@@ -799,19 +846,36 @@ export class ManagedBrowser {
     try { subscriber.close() } catch { /* 传输失败不得影响进程生命周期。 */ }
   }
 
+  /** 空闲自动关闭的统一阻断检查；未来接入 Agent 浏览器占用时可直接在此汇入。 */
+  private isIdleShutdownBlocked(): boolean {
+    return this.draining || this.status !== 'running' || !this.current
+  }
+
+  /** 记录一次有效浏览器操作；仅刷新单调时钟，由懒重排定时器在到期时按最新时间顺延。 */
+  private recordActivity(): void {
+    if (this.isIdleShutdownBlocked()) return
+    this.lastActivityAt = performance.now()
+  }
+
   private updateIdleTimer(): void {
-    const access = this.current?.session.access
-    if (this.draining || this.status !== 'running' || !this.idleMs || !access || access.viewerCount || access.owner.kind === 'user') {
+    if (this.isIdleShutdownBlocked()) {
       clearTimeout(this.idleTimer)
       this.idleTimer = undefined
-      this.idleSince = undefined
+      this.lastActivityAt = undefined
       return
     }
     if (this.idleTimer) return
-    const remaining = (this.idleSince ??= performance.now()) + this.idleMs - performance.now()
+    const lastActivity = this.lastActivityAt ??= performance.now()
+    const remaining = lastActivity + BROWSER_IDLE_SHUTDOWN_MS - performance.now()
+    if (remaining <= 0) {
+      void this.stopInstance('idle').catch(() => undefined)
+      return
+    }
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined
-      if (performance.now() >= this.idleSince! + this.idleMs) void this.stopInstance('idle').catch(() => undefined)
+      if (this.isIdleShutdownBlocked()) return
+      const deadline = (this.lastActivityAt ?? performance.now()) + BROWSER_IDLE_SHUTDOWN_MS
+      if (performance.now() >= deadline) void this.stopInstance('idle').catch(() => undefined)
       else this.updateIdleTimer()
     }, Math.max(1, Math.min(remaining, 2_147_483_647)))
     this.idleTimer.unref()
@@ -821,6 +885,6 @@ export class ManagedBrowser {
     clearInterval(this.sweepTimer)
     clearTimeout(this.idleTimer)
     this.sweepTimer = this.idleTimer = undefined
-    this.idleSince = undefined
+    this.lastActivityAt = undefined
   }
 }

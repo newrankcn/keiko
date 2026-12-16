@@ -4,7 +4,7 @@ import { access, lstat, readdir, realpath } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import type { BrowserEnvironmentIssue } from '@keiko/protocol/gateway'
-import { MANAGED_BROWSER_CANDIDATE_ID, MANAGED_BROWSER_VERSION } from './catalog.js'
+import { MANAGED_BROWSER_VERSION, STANDARD_CHROME_CANDIDATE_ID, STANDARD_CHROME_EXECUTABLE } from './catalog.js'
 import { BrowserCdpCommandError, BrowserCdpContextUnavailableError, type BrowserCdpTransport } from './cdp-pipe.js'
 import type { DiscoveredBrowserCandidate } from './environment.js'
 import type { BrowserDiagnosticLogger, OwnedBrowserProcess } from './process.js'
@@ -70,11 +70,11 @@ export function isolatedChromeArgs(executable: string, browserArgs: readonly str
   return [...PRIVATE_MOUNT, '--file', '5', MANAGED + '/keiko.json', ...READ_ONLY, executable, ...browserArgs]
 }
 
-/** 其他产品和自定义路径不可凭相同版本号复用这一套核验。 */
+/** 仅接受标准安装路径的锁定版 Google Chrome，其他产品和自定义路径不可复用这一套核验。 */
 export function chromeRestrictionVerifier(candidate: DiscoveredBrowserCandidate) {
-  const { view } = candidate
-  if (view.id !== MANAGED_BROWSER_CANDIDATE_ID || !view.managed || view.product !== 'chrome'
-    || view.version !== MANAGED_BROWSER_VERSION) return undefined
+  const { view, executable } = candidate
+  if (view.id !== STANDARD_CHROME_CANDIDATE_ID || view.product !== 'chrome'
+    || view.version !== MANAGED_BROWSER_VERSION || executable !== STANDARD_CHROME_EXECUTABLE) return undefined
   return async (instance: OwnedBrowserProcess, version: string) => {
     if (version !== MANAGED_BROWSER_VERSION || !instance.verifyChromePolicy) return undefined
     return instance.verifyChromePolicy()

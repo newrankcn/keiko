@@ -58,7 +58,7 @@ export class ExtensionHostRuntime implements ExtensionToolPort {
   /**
    * 反向调用持有引用直到业务与响应发送均退出；宿主退出本身不释放仍执行的父进程工作。
    * 当调用由 Client 命令桥发起时，按父进程持有的在途主体严格核验用户 RBAC 权限；
-   * 扩展侧权限在过渡期默认放行并输出告警，启用严格校验后与清单及获批记录共同拦截。
+   * 扩展侧权限默认按清单声明与已批准记录严格校验，未授权时返回 PERMISSION_DENIED。
    */
   private requestGateway(scope: ExtensionActivationIdentity, method: GatewayRequestMethod, input: ExtensionOperationRequest, signal: AbortSignal, requestId: string, responseFinished: Promise<void>): Promise<JsonValue> {
     const entry = this.entries.get(scope.extensionId)

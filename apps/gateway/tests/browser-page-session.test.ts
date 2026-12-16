@@ -35,8 +35,10 @@ function createSessionFixture(initialViewport: BrowserViewport = { width: 1280, 
   }
   const logs: Array<{ level: string; component: string; message: string; extra?: unknown }> = []
   const onChange = vi.fn()
+  const onActivity = vi.fn()
   const session = new BrowserPageSession(onChange, {
     viewport: initialViewport,
+    onActivity,
     logger: { log: (level, component, message, extra) => logs.push({ level, component, message, extra }) },
   })
   session.bindMedia(media)
@@ -51,7 +53,7 @@ function createSessionFixture(initialViewport: BrowserViewport = { width: 1280, 
   }
 
   return {
-    session, media, sentInputs, resize, onChange, logs, connectWriter,
+    session, media, sentInputs, resize, onChange, onActivity, logs, connectWriter,
     emitCursor: (cursor: BrowserCursorImage) => controlCallbacks?.onCursor?.(cursor),
     emitClipboard: (text: string) => controlCallbacks?.onClipboard?.(text),
     emitFrame: (frameId = 1) => videoCallbacks?.onFrame({
@@ -227,6 +229,73 @@ describe('BrowserPageSession（原生 Wayland 模式）', () => {
       message: '投递托管浏览器输入指令失败',
       extra: { commandCount: 1, error: 'Selkies controller connection timed out' },
     }))
+
+    await session.close()
+  })
+
+  it('仅在有效操作与新授予控制租约时上报活跃，忽略纯悬停移动、幂等接管、释放、同尺寸缩放与无效输入', async () => {
+    const { session, onActivity, connectWriter } = createSessionFixture()
+    await session.start()
+    expect(onActivity).not.toHaveBeenCalled()
+
+    // 新取得租约计入一次活跃；同一客户端幂等重复接管不计入活跃。
+    const writer = await connectWriter('tab-1')
+    expect(onActivity).toHaveBeenCalledTimes(1)
+    await session.access.takeover(operator, { clientId: 'tab-1' })
+    expect(onActivity).toHaveBeenCalledTimes(1)
+
+    // 纯鼠标悬停移动（buttons: 0）与无变化 resize 不计入活跃。
+    await session.control(writer.handle.id, {
+      pageEpoch: 1,
+      action: { kind: 'pointer', phase: 'move', x: 100, y: 120, buttons: 0, modifiers: 0 },
+    })
+    await session.control(writer.handle.id, {
+      pageEpoch: 1,
+      action: { kind: 'resize', width: 1280, height: 800 },
+    })
+    expect(onActivity).toHaveBeenCalledTimes(1)
+
+    // 过期 pageEpoch 输入被拒绝，不计入活跃。
+    await expect(session.control(writer.handle.id, {
+      pageEpoch: 99,
+      action: { kind: 'pointer', phase: 'down', x: 10, y: 10, button: 'left', buttons: 1, modifiers: 0 },
+    })).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })
+    expect(onActivity).toHaveBeenCalledTimes(1)
+
+    // 点击、拖动、滚轮、按键、文本、复制、实际变更尺寸的 resize 均计入活跃。
+    await session.control(writer.handle.id, {
+      pageEpoch: 1,
+      action: { kind: 'pointer', phase: 'down', x: 20, y: 30, button: 'left', buttons: 1, modifiers: 0 },
+    })
+    await session.control(writer.handle.id, {
+      pageEpoch: 1,
+      action: { kind: 'pointer', phase: 'move', x: 40, y: 50, buttons: 1, modifiers: 0 },
+    })
+    await session.control(writer.handle.id, {
+      pageEpoch: 1,
+      action: { kind: 'wheel', x: 40, y: 50, deltaX: 0, deltaY: 120, modifiers: 0 },
+    })
+    await session.control(writer.handle.id, {
+      pageEpoch: 1,
+      action: { kind: 'key', phase: 'down', key: 'a', code: 'KeyA', keyCode: 65, modifiers: 0 },
+    })
+    await session.control(writer.handle.id, {
+      pageEpoch: 1,
+      action: { kind: 'text', text: '测试' },
+    })
+    await session.control(writer.handle.id, {
+      pageEpoch: 1,
+      action: { kind: 'copy' },
+    })
+    await session.control(writer.handle.id, {
+      pageEpoch: 1,
+      action: { kind: 'resize', width: 1024, height: 768 },
+    })
+    expect(onActivity).toHaveBeenCalledTimes(8)
+
+    // 主动释放租约不计入活跃。
+    session.access.release(operator, { clientId: 'tab-1', leaseEpoch: writer.leaseEpoch })
+    expect(onActivity).toHaveBeenCalledTimes(8)
 
     await session.close()
   })

@@ -9,11 +9,17 @@ import {
   type BrowserCandidateView, type BrowserEnvironmentDiagnostics,
   type BrowserEnvironmentIssue, type BrowserHostDiagnostics, type BrowserProduct, type BrowserSelectionView, type BrowserSelkiesSettings, type BrowserVersionProbeFailure,
 } from '@keiko/protocol/gateway'
-import { MANAGED_BROWSER_CANDIDATE_ID, MANAGED_BROWSER_VERSION, SELKIES_ARTIFACT } from './catalog.js'
+import {
+  MANAGED_BROWSER_VERSION,
+  SELKIES_ARTIFACT,
+  STANDARD_CHROME_CANDIDATE_ID,
+  STANDARD_CHROME_EXECUTABLE,
+  STANDARD_SELKIES_EXECUTABLE,
+} from './catalog.js'
 import { checkChromeIsolation } from './chrome-restrictions.js'
-import { readInstalledManagedBrowser, readInstalledSelkies } from './installer.js'
-import { probeLinuxAptDependencies } from './system-dependencies.js'
-import type { LinuxAptDependencyTarget } from './system-dependencies.js'
+import { readStandardBrowserRecord } from './installer.js'
+import { probeLinuxAptDependencies, probeLinuxStandardInstaller } from './system-dependencies.js'
+import type { LinuxAptDependencyTarget, LinuxStandardInstallerTarget } from './system-dependencies.js'
 
 const executeFile = promisify(execFile)
 const MIN_CHROMIUM_MAJOR = 136
@@ -22,7 +28,6 @@ const LINUX_CONTAINER_MARKERS = ['/.dockerenv', '/run/.containerenv'] as const
 const LINUX_BROWSER_VERSION = /^(Google Chrome(?: for Testing)?|Microsoft Edge|Chromium)\s+(\d{1,6}\.\d{1,6}\.\d{1,6}\.\d{1,6})(?:\s|$)/i
 const LDD_MISSING_LINE = /^\s*([A-Za-z0-9._+-]{1,64})\s*=>\s*not found(?:\s|$)/
 const MAX_REPORTED_MISSING_LIBRARIES = 32
-const MANAGED_BROWSER_DISPLAY_NAME = '内置 Chrome（托管）'
 
 interface LinuxBrowserCatalogEntry {
   readonly id: 'chrome' | 'edge' | 'chromium'
@@ -67,7 +72,8 @@ export interface DiscoveredBrowserCandidate {
 /** 探测本机 Selkies 2.3.0 所需的可选配置，不再依赖端口或公网 IP。 */
 export interface SelkiesProbe {
   readonly settings?: BrowserSelkiesSettings
-  readonly installPath?: string
+  /** 单文件版 Selkies 的用户可写解包缓存目录，避免写入只读标准目录或每次重复解包。 */
+  readonly stateHome?: string
 }
 
 /** 已校验的本机 Selkies 可执行文件；码率由应用统一管理。 */
@@ -84,6 +90,8 @@ export interface BrowserDiscovery {
   readonly baseIssues: readonly BrowserEnvironmentIssue[]
   readonly interactive: boolean
   readonly selkies?: SelkiesTarget
+  /** Linux APT 宿主机具备非交互 `sudo -n` 权限的标准系统安装目标；不经 HTTP 暴露路径。 */
+  readonly standardInstaller?: LinuxStandardInstallerTarget
   /** Linux APT 宿主机可通过非交互 `sudo -n` 自动补齐的系统依赖计划；不经 HTTP 暴露路径。 */
   readonly systemDependencies?: LinuxAptDependencyTarget
 }
@@ -415,14 +423,12 @@ async function inspectLinuxExecutable(
 }
 
 /** 只接受 2.3.0 的原生 Wayland 与 WebSockets 协议，显式路径失败不改选其他版本。 */
-export async function detectSelkies({ settings, installPath }: SelkiesProbe = {}) {
+export async function detectSelkies({ settings, stateHome }: SelkiesProbe = {}) {
   const issues: BrowserEnvironmentIssue[] = []
   let version: string | null = null
   let target: SelkiesTarget | undefined
   let versionFailure: BrowserVersionProbeFailure | undefined
-  const managed = !settings?.executablePath && installPath ? readInstalledSelkies(installPath) : undefined
-  const paths = settings?.executablePath ? [settings.executablePath] : ['/usr/local/bin/selkies', '/usr/bin/selkies', '/opt/selkies/bin/selkies']
-  if (managed) paths.push(managed)
+  const paths = settings?.executablePath ? [settings.executablePath] : [STANDARD_SELKIES_EXECUTABLE, '/usr/bin/selkies', '/opt/selkies/bin/selkies']
   for (const candidate of paths) {
     try {
       const executable = await realpath(candidate)
@@ -437,7 +443,7 @@ export async function detectSelkies({ settings, installPath }: SelkiesProbe = {}
       version ??= detectedVersion
       if (detectedVersion !== SELKIES_ARTIFACT.version) continue
       version = detectedVersion
-      target = { executable, ...(candidate === managed ? { stateHome: path.dirname(executable) } : {}) }
+      target = { executable, ...(stateHome ? { stateHome } : {}) }
       break
     } catch { /* 继续探测标准安装位置。 */ }
   }
@@ -467,10 +473,10 @@ async function discoverLinuxBrowser(
   const baseIssues: BrowserEnvironmentIssue[] = [...media.issues]
   if (isolationIssue) baseIssues.push(isolationIssue)
   const videoEnabled = Boolean(media.target)
+  const standardRecord = installPath ? readStandardBrowserRecord(installPath) : null
 
   const discovered: DiscoveredBrowserCandidate[] = []
   const rejected: Array<BrowserHostDiagnostics['rejected'][number]> = []
-  let installedManagedVersion: string | undefined
   const reject = async (id: string, item: Awaited<ReturnType<typeof inspectLinuxExecutable>>) => {
     if (!item || rejected.some(other => other.id === id)) return
     const missing = await detectLinuxMissingLibraries(item.executable)
@@ -503,6 +509,9 @@ async function discoverLinuxBrowser(
       for (const candidatePath of entry.executablePaths) {
         const inspected = await inspectLinuxExecutable(candidatePath, [entry])
         if (inspected?.matched && inspected.version) {
+          const isManagedStandard = entry.id === STANDARD_CHROME_CANDIDATE_ID
+            && inspected.executable === STANDARD_CHROME_EXECUTABLE
+            && standardRecord?.chrome?.browserVersion === inspected.version
           discovered.push({
             executable: inspected.executable,
             view: {
@@ -511,31 +520,12 @@ async function discoverLinuxBrowser(
               name: entry.name,
               version: inspected.version,
               isSystemDefault: Boolean(defaultDesktopId && entry.desktopIds.includes(defaultDesktopId)),
+              ...(isManagedStandard ? { managed: true } : {}),
             },
           })
           break
         }
         await reject(entry.id, inspected)
-      }
-    }
-    const installed = installPath ? readInstalledManagedBrowser(installPath) : null
-    if (installed?.record.platform === 'linux64') {
-      installedManagedVersion = installed.record.browserVersion
-      const inspected = await inspectLinuxExecutable(installed.executable, LINUX_BROWSERS.filter(entry => entry.product === 'chrome'))
-      if (inspected?.matched && inspected.version) {
-        discovered.push({
-          executable: inspected.executable,
-          view: {
-            id: MANAGED_BROWSER_CANDIDATE_ID,
-            product: 'chrome',
-            name: MANAGED_BROWSER_DISPLAY_NAME,
-            version: inspected.version,
-            isSystemDefault: false,
-            managed: true,
-          },
-        })
-      } else {
-        await reject(MANAGED_BROWSER_CANDIDATE_ID, inspected)
       }
     }
   }
@@ -568,19 +558,29 @@ async function discoverLinuxBrowser(
   const envIssues: BrowserEnvironmentIssue[] = [...baseIssues]
   if (primaryMissing?.length && !envIssues.includes('missing-shared-libraries')) envIssues.push('missing-shared-libraries')
 
+  const standardChrome = finalized.find(item =>
+    item.view.id === STANDARD_CHROME_CANDIDATE_ID
+    && item.executable === STANDARD_CHROME_EXECUTABLE
+    && item.view.version === MANAGED_BROWSER_VERSION)
   const hasMissingLibraries = envIssues.includes('missing-shared-libraries')
     || rejected.some(item => item.reason === 'missing-libraries')
     || finalized.some(item => Boolean(item.missingLibraries?.length))
-  const needsSystemDepsCheck = sandboxReady && (
-    hasMissingLibraries
-    || isolationIssue === 'browser-policy-isolation-unavailable'
-    || (executablePath === undefined && installedManagedVersion !== MANAGED_BROWSER_VERSION)
+  const needsChromeInstall = executablePath === undefined && !standardChrome
+  const needsSystemDepsRepair = Boolean(standardChrome) && (
+    hasMissingLibraries || isolationIssue === 'browser-policy-isolation-unavailable'
   )
+  const needsStandardInstaller = sandboxReady && (
+    needsChromeInstall
+    || needsSystemDepsRepair
+    || (!probe.settings?.executablePath && !videoEnabled)
+  )
+  const standardInstaller = needsStandardInstaller ? await probeLinuxStandardInstaller() : undefined
+
   const skipPackages = new Set<string>()
   if (summary.chineseFonts === 'found') skipPackages.add('fonts-noto-cjk')
   if (isolationIssue !== 'browser-policy-isolation-unavailable') skipPackages.add('bubblewrap')
   if (summary.trustStore === 'readable') skipPackages.add('ca-certificates')
-  const systemDependencies = needsSystemDepsCheck
+  const systemDependencies = sandboxReady && needsSystemDepsRepair
     ? await probeLinuxAptDependencies({ distribution, skipPackages })
     : undefined
 
@@ -600,6 +600,7 @@ async function discoverLinuxBrowser(
     baseIssues,
     interactive,
     ...(videoEnabled && media.target ? { selkies: media.target } : {}),
+    ...(standardInstaller ? { standardInstaller } : {}),
     ...(systemDependencies ? { systemDependencies } : {}),
   }
 }

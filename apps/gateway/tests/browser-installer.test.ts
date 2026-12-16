@@ -8,8 +8,11 @@ import { crc32, deflateRawSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   installManagedBrowserArchive,
+  installStandardChrome,
   readInstalledManagedBrowser,
+  readStandardBrowserRecord,
   uninstallManagedBrowserFiles,
+  uninstallStandardBrowser,
 } from '../src/infrastructure/browser/installer.js'
 import type { BrowserInstallProgressEvent } from '../src/infrastructure/browser/installer.js'
 import { resolveManagedBrowserCatalogTarget } from '../src/infrastructure/browser/catalog.js'
@@ -257,5 +260,66 @@ describe('Managed browser archive installer', () => {
     await expect(promise).rejects.toThrow()
     expect(readInstalledManagedBrowser(installPath)).toBeNull()
     expect(fs.readdirSync(installPath).filter(name => name.startsWith('.staging-'))).toEqual([])
+  })
+
+  it.skipIf(process.platform === 'win32')('installs verified Chrome DEB via standard APT, records standard.json, cleans legacy files and removes package on uninstall', async () => {
+    const root = makeTempDir()
+    const installPath = path.join(root, 'browser', 'installed')
+    const cachePath = path.join(root, 'cache')
+    const catalog = resolveManagedBrowserCatalogTarget('linux', 'x64')!
+    const debBytes = Buffer.from('verified-chrome-deb-payload')
+    const artifact = {
+      ...catalog,
+      size: debBytes.length,
+      sha256: crypto.createHash('sha256').update(debBytes).digest('hex'),
+    }
+    const installer = {
+      sudoPath: '/usr/bin/sudo',
+      aptGetPath: '/usr/bin/apt-get',
+      installPath: '/usr/bin/install',
+      mvPath: '/usr/bin/mv',
+      rmPath: '/usr/bin/rm',
+      envPath: '/usr/bin/env',
+    }
+    // 预置旧版私有目录残留，确认标准安装后自动清理。
+    fs.mkdirSync(path.join(installPath, 'chrome', '159.0.8154.58'), { recursive: true, mode: 0o700 })
+    fs.chmodSync(path.dirname(installPath), 0o700)
+    fs.chmodSync(installPath, 0o700)
+    fs.writeFileSync(path.join(installPath, 'current.json'), '{"legacy":true}', { mode: 0o600 })
+
+    const calls: Array<{ file: string; args: readonly string[] }> = []
+    const phases: string[] = []
+    const record = await installStandardChrome({
+      installPath,
+      artifact,
+      installer,
+      url: 'https://niop-github-obj.newrank.cn/keiko/mirror/chrome/' + artifact.archiveName,
+      fetchImpl: async () => new Response(new Uint8Array(debBytes)),
+      onProgress: event => phases.push(event.status),
+      runCommand: async (file, args) => {
+        calls.push({ file, args })
+        return { code: 0, signal: null, output: '' }
+      },
+    })
+
+    expect(record.chrome?.browserVersion).toBe(artifact.version)
+    expect(readStandardBrowserRecord(installPath)?.chrome?.sha256).toBe(artifact.sha256)
+    expect(phases).toContain('installing')
+    expect(fs.existsSync(path.join(installPath, 'chrome'))).toBe(false)
+    expect(fs.existsSync(path.join(installPath, 'current.json'))).toBe(false)
+    expect(calls.some(c => c.args.includes('install') && c.args.includes('--allow-downgrades'))).toBe(true)
+
+    calls.length = 0
+    await uninstallStandardBrowser({
+      installPath,
+      cachePath,
+      installer,
+      runCommand: async (file, args) => {
+        calls.push({ file, args })
+        return { code: 0, signal: null, output: '' }
+      },
+    })
+    expect(readStandardBrowserRecord(installPath)).toBeNull()
+    expect(calls.some(c => c.args.includes('remove') && c.args.includes('google-chrome-stable'))).toBe(true)
   })
 })

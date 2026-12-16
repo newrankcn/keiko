@@ -22,10 +22,10 @@ export const EXTENSION_PERMISSIONS = EXTENSION_GRANTABLE_PERMISSION_CODES
 export type ExtensionPermission = (typeof EXTENSION_PERMISSIONS)[number]
 
 /**
- * 扩展侧权限校验开关（过渡期默认关闭，放行白名单内能力并记录告警，为插件适配留出窗口）。
- * 切换为 true 后将严格要求插件声明并获批对应白名单权限；未入白名单的高危控制面能力始终不开放。
+ * 扩展侧权限校验开关（默认开启严格校验）。
+ * 启用后严格要求 Host 扩展在清单中声明并获批对应白名单权限；未入白名单的高危控制面能力始终不开放。
  */
-export const EXTENSION_ENFORCE_PERMISSIONS = false
+export const EXTENSION_ENFORCE_PERMISSIONS = true
 
 /**
  * 过渡期旧版扩展权限名到统一权限点的映射；`null` 表示对应能力已对齐为基础只读（无需权限点）。

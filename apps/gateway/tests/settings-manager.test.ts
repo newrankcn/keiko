@@ -34,14 +34,14 @@ afterEach(() => {
 
 describe('SettingsManager browser settings', () => {
   it('accepts omitted settings, automatic discovery and syntactically valid explicit overrides', () => {
-    for (const browser of [undefined, {}, { enabled: false, idleShutdownMinutes: 0 }, { videoBackend: 'selkies' }, {
+    for (const browser of [undefined, {}, { enabled: false }, { videoBackend: 'selkies' }, {
       selkies: {},
     }, {
       videoBackend: 'selkies', selkies: { executablePath: '/opt/selkies' },
     }, {
-      enabled: true, product: 'edge', idleShutdownMinutes: 30, downloadSource: 'china',
+      enabled: true, product: 'edge', downloadSource: 'china',
     }, {
-      enabled: true, product: 'chrome', idleShutdownMinutes: 30, downloadSource: 'global',
+      enabled: true, product: 'chrome', downloadSource: 'global',
       downloadBaseUrl: 'https://mirror.example.com/chrome-for-testing',
       executablePath: path.join(path.parse(process.cwd()).root, 'Not installed', 'Chrome'),
     }]) expect(() => validateSettingsSchema({ version: 1, browser })).not.toThrow()
@@ -68,6 +68,7 @@ describe('SettingsManager browser settings', () => {
     { selkies: { maxBitrateKbps: 1500.5 } }, { selkies: { maxBitrateKbps: 2000 } },
     { selkies: { executablePath: 'selkies' } },
     { selkies: { udpMuxPort: 30000 } },
+    { idleShutdownMinutes: 0 }, { idleShutdownMinutes: 30 },
     { idleShutdownMinutes: -1 }, { idleShutdownMinutes: 0.5 },
     { idleShutdownMinutes: Number.MAX_SAFE_INTEGER + 1 }, { headless: true },
     { downloadSource: 'eu' }, { downloadBaseUrl: 'http://mirror.example.com/chrome' },

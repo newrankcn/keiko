@@ -243,7 +243,7 @@ function validateBrowserSettings(value: unknown): void {
   const invalid = (message: string) => { throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, message) }
   if (!isPlainObject(value)) return invalid('browser must be an object')
   for (const key of Object.keys(value)) {
-    if (!['enabled', 'executablePath', 'product', 'idleShutdownMinutes', 'downloadSource', 'downloadBaseUrl', 'videoBackend', 'selkies'].includes(key)) {
+    if (!['enabled', 'executablePath', 'product', 'downloadSource', 'downloadBaseUrl', 'videoBackend', 'selkies'].includes(key)) {
       return invalid('Unknown field in browser settings')
     }
   }
@@ -268,10 +268,6 @@ function validateBrowserSettings(value: unknown): void {
   }
   if (value.product !== undefined && !['chrome', 'edge', 'chromium'].includes(value.product as string)) {
     return invalid('browser.product must be "chrome", "edge" or "chromium"')
-  }
-  const idle = value.idleShutdownMinutes
-  if (idle !== undefined && (typeof idle !== 'number' || !Number.isSafeInteger(idle) || idle < 0)) {
-    return invalid('browser.idleShutdownMinutes must be a non-negative safe integer')
   }
   if (value.downloadSource !== undefined && value.downloadSource !== 'china' && value.downloadSource !== 'global') {
     return invalid('browser.downloadSource must be "china" or "global"')

@@ -137,8 +137,8 @@ describe('Auth & permission protocol contracts', () => {
     expect(GATEWAY_HTTP_ERRORS.LAST_ADMIN_PROTECTED.status).toBe(409)
   })
 
-  it('derives extension permissions from RBAC whitelist and keeps legacy transition compatibility', () => {
-    expect(EXTENSION_ENFORCE_PERMISSIONS).toBe(false)
+  it('derives extension permissions from RBAC whitelist, enforces by default, and keeps legacy alias compatibility', () => {
+    expect(EXTENSION_ENFORCE_PERMISSIONS).toBe(true)
     expect(EXTENSION_PERMISSIONS).toEqual(EXTENSION_GRANTABLE_PERMISSION_CODES)
     expect(EXTENSION_PERMISSIONS).toEqual([
       'chat:write',

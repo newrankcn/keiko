@@ -24,7 +24,7 @@ import { pickDirectoryNative } from './native-directory-picker.js'
 export interface ExtensionOperationExecutionContext {
   /** 由 Client 命令桥触发时的当前登录主体；后台自主触发时为 undefined。 */
   principal?: AuthPrincipal
-  /** 核验扩展侧附加权限（如 chat:full_access）；严格模式下拒绝，过渡期告警放行。 */
+  /** 核验扩展侧附加权限（如 chat:full_access）；默认严格拦截未声明或未获批的调用。 */
   assertExtensionPermission?: (permission: ExtensionPermission) => void
 }
 

@@ -187,7 +187,7 @@ export interface ExtensionHostEnvironment {
   extension: ExtensionDescriptor
   manifest: ExtensionPackage['keiko']
   approvedPermissions: readonly ExtensionPermission[]
-  /** 是否严格校验扩展权限声明；默认读取 EXTENSION_ENFORCE_PERMISSIONS（过渡期放开）。 */
+  /** 是否严格校验扩展权限声明；默认读取 EXTENSION_ENFORCE_PERMISSIONS（严格校验）。 */
   enforcePermissions?: boolean
   configuration: Readonly<import('./common.js').JsonObject>
   logger: ExtensionLogger

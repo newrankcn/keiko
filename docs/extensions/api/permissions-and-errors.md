@@ -20,7 +20,7 @@ Host 扩展复用 Keiko 统一 RBAC 权限目录，通过**显式白名单机制
 
 权限互不隐含；例如 `agent:manage` 不授予 `provider:manage`，`chat:write` 不授予 `chat:approve` 或 `chat:full_access`。`workspace.pickDirectory` 与 HTTP 路由一致，满足 `chat:write`、`project:write` 或 `agent:manage` 任一即可。
 
-> **过渡期适配说明**：为给现有插件留出权限名称迁移窗口，当前版本默认开启扩展侧宽容模式（`EXTENSION_ENFORCE_PERMISSIONS = false`）——白名单内的业务 API 默认放行并记录 `extension.permission.bypassed` 告警，`ctx.permissions.has()` 对白名单内权限返回 `true`；同时安装与存量记录校验暂兼容旧版权限别名（如 `agents.read`、`agents.write`、`gateway.read`），但白名单外的高危控制面权限始终在安装和运行两侧严格禁止。
+> **权限校验与旧名兼容说明**：扩展侧权限默认开启严格校验（`EXTENSION_ENFORCE_PERMISSIONS = true`）——调用需要权限点的业务 API 时，扩展必须在清单 `keiko.permissions` 声明并获批对应白名单权限，否则在子进程与父进程两侧均拦截并返回 `PERMISSION_DENIED`，`ctx.permissions.has()` 仅对已声明且获批的白名单权限返回 `true`。为保障存量安装记录平滑读取，安装与存量记录校验仍兼容旧版权限别名映射（如 `agents.write` 映射至 `agent:manage`，基础只读旧名如 `agents.read`、`gateway.read` 映射为无需权限点），白名单外的高危控制面权限始终在安装和运行两侧严格禁止。
 
 贡献注册、自己扩展的命令/RPC 桥和 SecretStorage 不使用任意资源权限，而按本扩展归属与清单核验。系统更新、全局 Trace 清除、保险库、用户/角色和 Extension 安装管理由认证后的管理 HTTP 接口及主 CLI 承担，不能通过导入后台 API 获取。
 

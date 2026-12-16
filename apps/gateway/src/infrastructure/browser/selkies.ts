@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtemp, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -144,6 +144,9 @@ export class SelkiesMedia implements BrowserMedia {
   async start(): Promise<WaylandBrowserDisplay> {
     // Linux 的 Unix socket 路径长度有限；独立 0700 目录同时用作 XDG_RUNTIME_DIR 承载私有 wayland-0 套接字。
     const directory = this.directory = await mkdtemp('/tmp/keiko-ws-')
+    if (this.target.stateHome) {
+      await mkdir(this.target.stateHome, { recursive: true, mode: 0o700 })
+    }
     const socketPath = path.join(directory, 'media.sock')
     const waylandSocketPath = path.join(directory, WAYLAND_SOCKET_NAME)
     const master = randomBytes(32).toString('base64url')

@@ -53,9 +53,11 @@ function clampWheelDelta(value: number): number {
   return Math.max(-WHEEL_DELTA_LIMIT, Math.min(WHEEL_DELTA_LIMIT, value))
 }
 
-/** 原生浏览器会话运行时选项（初始 Wayland 视口尺寸与可选诊断日志器）。 */
+/** 原生浏览器会话运行时选项（初始 Wayland 视口尺寸、可选有效操作回调与诊断日志器）。 */
 export interface BrowserPageSessionOptions {
   readonly viewport: BrowserViewport
+  /** 仅在通过租约与视口代际校验的有效用户操作（不含纯鼠标悬停）发生时触发。 */
+  readonly onActivity?: () => void
   readonly logger?: BrowserDiagnosticLogger
 }
 
@@ -66,6 +68,7 @@ export interface BrowserPageSessionOptions {
 export class BrowserPageSession {
   readonly access: BrowserAccess
   private readonly onChange: () => void
+  private readonly onActivity?: () => void
   private readonly logger?: BrowserDiagnosticLogger
   private readonly translator = new SelkiesInputTranslator()
   private mediaService?: BrowserMedia
@@ -90,10 +93,11 @@ export class BrowserPageSession {
   ) {
     this.epoch = (previous?.pageEpoch ?? 0) + 1
     this.onChange = onChange
+    this.onActivity = options.onActivity
     this.logger = options.logger
     this.viewport = { width: options.viewport.width, height: options.viewport.height }
     this.lastOwnerEpoch = previous?.leaseEpoch ?? 0
-    this.access = new BrowserAccess(() => this.handleAccessChange(), undefined, previous?.leaseEpoch)
+    this.access = new BrowserAccess(() => this.handleAccessChange(), undefined, previous?.leaseEpoch, options.onActivity)
   }
 
   /** 进程就绪后、开放准入前绑定一次。生命周期由托管进程所有者管理。 */
@@ -242,6 +246,7 @@ export class BrowserPageSession {
               commands.push(...this.translator.translate(point))
             }
             this.clearFingerScrollTimer()
+            this.onActivity?.()
             await this.sendMediaCommands(commands)
           },
         })
@@ -278,6 +283,7 @@ export class BrowserPageSession {
         run: async merged => {
           assertBrowserControlPage(merged, this.page)
           const commands = this.translator.translate(merged.action)
+          this.onActivity?.()
           await this.sendMediaCommands(commands)
           this.syncKeyHeartbeat()
           if (this.translator.isFingerScrolling) this.scheduleFingerScrollEnd()
@@ -300,6 +306,7 @@ export class BrowserPageSession {
           if (target.width === this.viewport.width && target.height === this.viewport.height) return
           const media = this.media
           if (!media) throw new BrowserAccessError('BROWSER_NOT_AVAILABLE')
+          this.onActivity?.()
           let realized: BrowserViewport
           try {
             realized = await media.resize(target)
@@ -328,6 +335,7 @@ export class BrowserPageSession {
       assertBrowserControlPage(input, this.page)
       const commands = this.translator.translate(action)
       if (action.kind === 'pointer') this.clearFingerScrollTimer()
+      this.onActivity?.()
       await this.sendMediaCommands(commands)
       this.syncKeyHeartbeat()
     }

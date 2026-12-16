@@ -8,10 +8,21 @@ import type { BrowserInstallStatus } from '@keiko/protocol/gateway'
 import { BrowserAccessError } from './access.js'
 import { extractBrowserDeb, extractBrowserZip } from './archive.js'
 import { SELKIES_ARTIFACT, type ManagedBrowserArtifact } from './catalog.js'
+import type { BrowserDiagnosticLogger } from './process.js'
+import {
+  installStandardChromeDeb,
+  installStandardSelkiesBinary,
+  probeLinuxStandardInstaller,
+  uninstallStandardChromePackage,
+  uninstallStandardSelkiesBinary,
+} from './system-dependencies.js'
+import type { AptCommandRunner, LinuxStandardInstallerTarget } from './system-dependencies.js'
 
 const DEFAULT_STALL_TIMEOUT_MS = 30_000
 const CURRENT_RECORD_FILENAME = 'current.json'
+const STANDARD_RECORD_FILENAME = 'standard.json'
 const VERSION_PATTERN = /^\d+\.\d+\.\d+\.\d+$/
+const SEMVER_PATTERN = /^\d+\.\d+\.\d+$/
 const SHA256_PATTERN = /^[a-f0-9]{64}$/
 
 /** 持久化在 `<dataRoot>/browser/installed/current.json` 中的内置托管浏览器安装清单。 */
@@ -25,9 +36,24 @@ export interface InstalledManagedBrowserRecord {
   readonly installedAt: string
 }
 
+/** 持久化在 `<dataRoot>/browser/installed/standard.json` 中由 Keiko 执行的标准系统安装记录。 */
+export interface StandardBrowserInstallRecord {
+  readonly version: 2
+  readonly chrome?: {
+    readonly browserVersion: string
+    readonly sha256: string
+    readonly installedAt: string
+  }
+  readonly selkies?: {
+    readonly version: string
+    readonly sha256: string
+    readonly installedAt: string
+  }
+}
+
 /** 安装器上报的阶段性进度快照，供 ManagedBrowser 节流后通过 SSE 推送给前端。 */
 export interface BrowserInstallProgressEvent {
-  readonly status: Extract<BrowserInstallStatus, 'downloading' | 'verifying' | 'extracting'>
+  readonly status: Extract<BrowserInstallStatus, 'downloading' | 'verifying' | 'extracting' | 'installing'>
   readonly downloadedBytes: number | null
   readonly totalBytes: number | null
   readonly progress: number | null
@@ -46,6 +72,29 @@ interface DownloadOptions {
 /** 浏览器安装还需要归档布局，用于解包和写入版本清单。 */
 export interface InstallManagedBrowserOptions extends DownloadOptions {
   readonly artifact: ManagedBrowserArtifact
+}
+
+/** 标准安装 Chrome `.deb` 到系统目录 `/opt/google/chrome` 的输入参数。 */
+export interface InstallStandardChromeOptions extends InstallManagedBrowserOptions {
+  readonly installer: LinuxStandardInstallerTarget
+  readonly logger?: BrowserDiagnosticLogger
+  readonly runCommand?: AptCommandRunner
+}
+
+/** 标准安装 Selkies 到系统目录 `/usr/local/bin/selkies` 的输入参数。 */
+export interface InstallStandardSelkiesOptions extends Omit<DownloadOptions, 'artifact'> {
+  readonly installer: LinuxStandardInstallerTarget
+  readonly verify: (executable: string) => Promise<boolean>
+  readonly logger?: BrowserDiagnosticLogger
+  readonly runCommand?: AptCommandRunner
+}
+
+export interface UninstallStandardBrowserOptions {
+  readonly installPath: string
+  readonly cachePath: string
+  readonly installer?: LinuxStandardInstallerTarget
+  readonly logger?: BrowserDiagnosticLogger
+  readonly runCommand?: AptCommandRunner
 }
 
 export interface InstalledManagedBrowserInfo {
@@ -88,16 +137,87 @@ function isInstalledRecord(value: unknown): value is InstalledManagedBrowserReco
     && typeof record.installedAt === 'string' && record.installedAt.length > 0 && record.installedAt.length <= 64
 }
 
-function writeCurrentRecordAtomic(installPath: string, record: InstalledManagedBrowserRecord): void {
-  const target = path.join(installPath, CURRENT_RECORD_FILENAME)
-  const temp = path.join(installPath, `.current-${crypto.randomUUID()}.tmp`)
+function writeJsonAtomic(installPath: string, filename: string, value: unknown): void {
+  const target = path.join(installPath, filename)
+  const temp = path.join(installPath, `.${filename}-${crypto.randomUUID()}.tmp`)
   try {
-    fs.writeFileSync(temp, JSON.stringify(record, null, 2) + '\n', { mode: 0o600, flush: true })
+    fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600, flush: true })
     fs.renameSync(temp, target)
   } catch (error) {
     fs.rmSync(temp, { force: true })
     throw error
   }
+}
+
+function writeCurrentRecordAtomic(installPath: string, record: InstalledManagedBrowserRecord): void {
+  writeJsonAtomic(installPath, CURRENT_RECORD_FILENAME, record)
+}
+
+function isStandardRecord(value: unknown): value is StandardBrowserInstallRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  if (record.version !== 2) return false
+  if (record.chrome !== undefined) {
+    if (!record.chrome || typeof record.chrome !== 'object' || Array.isArray(record.chrome)) return false
+    const chrome = record.chrome as Record<string, unknown>
+    if (typeof chrome.browserVersion !== 'string' || !VERSION_PATTERN.test(chrome.browserVersion)
+      || typeof chrome.sha256 !== 'string' || !SHA256_PATTERN.test(chrome.sha256)
+      || typeof chrome.installedAt !== 'string' || !chrome.installedAt.length || chrome.installedAt.length > 64) {
+      return false
+    }
+  }
+  if (record.selkies !== undefined) {
+    if (!record.selkies || typeof record.selkies !== 'object' || Array.isArray(record.selkies)) return false
+    const selkies = record.selkies as Record<string, unknown>
+    if (typeof selkies.version !== 'string' || !SEMVER_PATTERN.test(selkies.version)
+      || typeof selkies.sha256 !== 'string' || !SHA256_PATTERN.test(selkies.sha256)
+      || typeof selkies.installedAt !== 'string' || !selkies.installedAt.length || selkies.installedAt.length > 64) {
+      return false
+    }
+  }
+  return Boolean(record.chrome || record.selkies)
+}
+
+/** 读取由 Keiko 标准安装的浏览器与显示组件登记记录；损坏或缺失返回 null。 */
+export function readStandardBrowserRecord(installPath: string): StandardBrowserInstallRecord | null {
+  try {
+    requireOwnedDirectory(installPath, false)
+    const rootReal = fs.realpathSync(installPath)
+    const recordPath = path.join(rootReal, STANDARD_RECORD_FILENAME)
+    const recordStat = fs.lstatSync(recordPath)
+    if (!recordStat.isFile() || recordStat.isSymbolicLink() || recordStat.size > 16 * 1024) return null
+    const parsed = JSON.parse(fs.readFileSync(recordPath, 'utf8')) as unknown
+    return isStandardRecord(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/** 检查是否存在旧版私有目录安装的浏览器或显示组件残留（供兼容卸载）。 */
+export function hasLegacyManagedBrowserFiles(installPath: string): boolean {
+  try {
+    requireOwnedDirectory(installPath, false)
+    return fs.existsSync(path.join(installPath, CURRENT_RECORD_FILENAME))
+      || fs.existsSync(path.join(installPath, 'chrome'))
+      || fs.existsSync(path.join(installPath, 'selkies'))
+  } catch {
+    return false
+  }
+}
+
+function updateStandardRecord(
+  installPath: string,
+  patch: Partial<Pick<StandardBrowserInstallRecord, 'chrome' | 'selkies'>>,
+): StandardBrowserInstallRecord {
+  const existing = readStandardBrowserRecord(installPath)
+  const next: StandardBrowserInstallRecord = {
+    version: 2,
+    ...(existing?.chrome ? { chrome: existing.chrome } : {}),
+    ...(existing?.selkies ? { selkies: existing.selkies } : {}),
+    ...patch,
+  }
+  writeJsonAtomic(installPath, STANDARD_RECORD_FILENAME, next)
+  return next
 }
 
 /**
@@ -320,16 +440,117 @@ export async function installManagedBrowserArchive(
 }
 
 /**
- * 卸载所有内置托管浏览器版本与安装记录，不影响 `<dataRoot>/browser/profile` 中的用户登录态。
+ * 流式下载、校验 SHA-256 并通过标准 APT 方式安装 Chrome `.deb` 到 `/opt/google/chrome`，
+ * 同时自动补齐 Chrome 共享库、`bubblewrap` 与中文字体，并清理历史私有目录残留。
+ */
+export async function installStandardChrome(
+  options: InstallStandardChromeOptions,
+): Promise<StandardBrowserInstallRecord> {
+  const { installPath, artifact, installer, onProgress, signal, logger, runCommand } = options
+  requireOwnedDirectory(path.dirname(installPath), true)
+  requireOwnedDirectory(installPath, true)
+  const stagingDir = fs.mkdtempSync(path.join(installPath, '.staging-'))
+  fs.chmodSync(stagingDir, 0o700)
+  const archivePath = path.join(stagingDir, artifact.archiveName)
+
+  try {
+    const actualSha256 = await downloadVerified(archivePath, options)
+    signal?.throwIfAborted()
+    onProgress?.({ status: 'installing', downloadedBytes: null, totalBytes: null, progress: null })
+    await installStandardChromeDeb(installer, archivePath, { signal, logger, runCommand })
+    signal?.throwIfAborted()
+    const record = updateStandardRecord(installPath, {
+      chrome: {
+        browserVersion: artifact.version,
+        sha256: actualSha256,
+        installedAt: new Date().toISOString(),
+      },
+    })
+    // 清理旧版私有目录 Chrome 残留，统一使用标准目录。
+    fs.rmSync(path.join(installPath, CURRENT_RECORD_FILENAME), { force: true })
+    fs.rmSync(path.join(installPath, 'chrome'), { recursive: true, force: true })
+    return record
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    throw error instanceof BrowserAccessError ? error : installFailed()
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * 流式下载、校验 SHA-256 与版本，并将 Selkies 原子安装到标准目录 `/usr/local/bin/selkies`，
+ * 同时清理历史私有目录残留。
+ */
+export async function installStandardSelkies(
+  options: InstallStandardSelkiesOptions,
+): Promise<StandardBrowserInstallRecord> {
+  const { installPath, installer, verify, onProgress, signal, logger, runCommand } = options
+  requireOwnedDirectory(path.dirname(installPath), true)
+  requireOwnedDirectory(installPath, true)
+  const stagingDir = fs.mkdtempSync(path.join(installPath, '.staging-'))
+  fs.chmodSync(stagingDir, 0o700)
+  const staged = path.join(stagingDir, SELKIES_ARTIFACT.archiveName)
+
+  try {
+    const actualSha256 = await downloadVerified(staged, { ...options, artifact: SELKIES_ARTIFACT })
+    signal?.throwIfAborted()
+    fs.chmodSync(staged, 0o700)
+    if (!await verify(staged)) throw installFailed()
+    signal?.throwIfAborted()
+    onProgress?.({ status: 'installing', downloadedBytes: null, totalBytes: null, progress: null })
+    await installStandardSelkiesBinary(installer, staged, { signal, logger, runCommand })
+    signal?.throwIfAborted()
+    const record = updateStandardRecord(installPath, {
+      selkies: {
+        version: SELKIES_ARTIFACT.version,
+        sha256: actualSha256,
+        installedAt: new Date().toISOString(),
+      },
+    })
+    fs.rmSync(path.join(installPath, 'selkies'), { recursive: true, force: true })
+    return record
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    throw error instanceof BrowserAccessError ? error : installFailed()
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * 卸载由 Keiko 标准安装的 Chrome / Selkies 与所有历史私有目录残留，
+ * 保留共享 Profile、系统预装程序与公共系统库/字体。
+ */
+export async function uninstallStandardBrowser(options: UninstallStandardBrowserOptions): Promise<void> {
+  const { installPath, cachePath, logger, runCommand } = options
+  const record = readStandardBrowserRecord(installPath)
+  if (record?.chrome || record?.selkies) {
+    const installer = options.installer ?? await probeLinuxStandardInstaller()
+    if (!installer) throw installFailed()
+    if (record.chrome) {
+      await uninstallStandardChromePackage(installer, { logger, runCommand })
+    }
+    if (record.selkies) {
+      await uninstallStandardSelkiesBinary(installer, { logger, runCommand })
+      fs.rmSync(path.join(cachePath, 'selkies'), { recursive: true, force: true })
+    }
+  }
+  uninstallManagedBrowserFiles(installPath)
+}
+
+/**
+ * 卸载所有私有浏览器记录与历史残留文件，不影响 `<dataRoot>/browser/profile` 中的用户登录态。
  */
 export function uninstallManagedBrowserFiles(installPath: string): void {
   if (!fs.existsSync(installPath)) return
   requireOwnedDirectory(installPath, false)
+  fs.rmSync(path.join(installPath, STANDARD_RECORD_FILENAME), { force: true })
   fs.rmSync(path.join(installPath, CURRENT_RECORD_FILENAME), { force: true })
   fs.rmSync(path.join(installPath, 'chrome'), { recursive: true, force: true })
   fs.rmSync(path.join(installPath, 'selkies'), { recursive: true, force: true })
   for (const entry of fs.readdirSync(installPath)) {
-    if (entry.startsWith('.staging-') || entry.startsWith('.current-')) {
+    if (entry.startsWith('.staging-') || entry.startsWith('.current-') || entry.startsWith('.standard.json-')) {
       fs.rmSync(path.join(installPath, entry), { recursive: true, force: true })
     }
   }

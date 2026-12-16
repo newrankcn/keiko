@@ -120,11 +120,11 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
 
       {state && (state.install.managed || state.install.installedVersion || installing
         || (state.install.supported && state.environment && !captureUnsupported && state.install.pending?.length !== 0)) && (
-        <section aria-label="内置托管浏览器" className="space-y-3">
+        <section aria-label="托管浏览器安装" className="space-y-3">
           <div className="border-b border-border pb-3">
-            <h2 className="text-sm font-semibold">内置托管浏览器</h2>
+            <h2 className="text-sm font-semibold">托管浏览器安装</h2>
             <p className="mt-1 text-xs text-muted-foreground">
-              {captureUnsupported ? '可卸载旧版安装的浏览器，登录数据将保留。' : '一次安装浏览器所需组件，自动复用主机上已有的兼容程序。'}
+              {captureUnsupported ? '可卸载旧版安装的浏览器，登录数据将保留。' : '按 Linux 标准目录一键安装浏览器及运行组件，自动复用已有兼容程序。'}
             </p>
           </div>
           <BrowserInstallCard
@@ -143,7 +143,7 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
           <div className="border-b border-border pb-3">
             <h2 className="text-sm font-semibold">默认浏览器</h2>
             <p className="mt-1 text-xs text-muted-foreground">
-              所有用户共享同一份浏览器数据。当前仅支持启动指定版本的内置 Chrome，启动时会检查扩展和管理页限制。
+              所有用户共享同一份浏览器数据。当前仅支持启动指定版本的标准安装 Google Chrome，启动时会检查扩展和管理页限制。
             </p>
           </div>
           <div className="rounded-xl border border-border bg-card p-4">

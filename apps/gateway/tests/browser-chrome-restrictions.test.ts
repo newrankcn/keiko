@@ -1,13 +1,13 @@
 import { runInNewContext } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
-import { MANAGED_BROWSER_VERSION } from '../src/infrastructure/browser/catalog.js'
+import { MANAGED_BROWSER_VERSION, STANDARD_CHROME_CANDIDATE_ID, STANDARD_CHROME_EXECUTABLE } from '../src/infrastructure/browser/catalog.js'
 import { BrowserCdpCommandError, BrowserCdpContextUnavailableError, type BrowserCdpTransport } from '../src/infrastructure/browser/cdp-pipe.js'
 import {
   CHROME_POLICY, chromeRestrictionVerifier, isolatedChromeArgs, verifyChromePolicy,
 } from '../src/infrastructure/browser/chrome-restrictions.js'
 import type { OwnedBrowserProcess } from '../src/infrastructure/browser/process.js'
 
-const managed = { id: 'managed-chrome', name: 'Chrome', product: 'chrome' as const, managed: true,
+const standardChrome = { id: STANDARD_CHROME_CANDIDATE_ID, name: 'Google Chrome', product: 'chrome' as const, managed: true,
   isSystemDefault: false, version: MANAGED_BROWSER_VERSION }
 const pages = ['chrome://extensions', 'chrome://settings', 'chrome://policy', 'chrome://flags']
 const stores = ['chromewebstore.google.com', 'chrome.google.com/webstore', 'chrome.google.com/extensions']
@@ -109,12 +109,15 @@ describe('内置 Chrome 的共享限制', () => {
     })
   })
 
-  it('只允许锁定版内置候选进入验证，拒绝同版本自定义路径和握手版本漂移', async () => {
-    const candidate = { executable: '/example/Chrome', view: managed }
-    for (const view of [
-      { ...managed, id: 'custom' }, { ...managed, id: 'chrome' }, { ...managed, managed: false },
-      { ...managed, product: 'edge' as const }, { ...managed, version: '158.0.0.0' },
-    ]) expect(chromeRestrictionVerifier({ ...candidate, view })).toBeUndefined()
+  it('只允许标准安装路径的锁定版 Chrome 进入验证，拒绝自定义路径、非标准路径和握手版本漂移', async () => {
+    const candidate = { executable: STANDARD_CHROME_EXECUTABLE, view: standardChrome }
+    for (const item of [
+      { ...candidate, view: { ...standardChrome, id: 'custom' } },
+      { ...candidate, view: { ...standardChrome, id: 'managed-chrome' } },
+      { ...candidate, executable: '/example/Chrome' },
+      { ...candidate, view: { ...standardChrome, product: 'edge' as const } },
+      { ...candidate, view: { ...standardChrome, version: '158.0.0.0' } },
+    ]) expect(chromeRestrictionVerifier(item)).toBeUndefined()
     const verify = chromeRestrictionVerifier(candidate)!
     const { cdp } = probe()
     const verifyChrome = vi.fn(() => verifyChromePolicy(cdp))
@@ -123,7 +126,7 @@ describe('内置 Chrome 的共享限制', () => {
     }
     expect(await verify(instance, '158.0.0.0')).toBeUndefined()
     expect(verifyChrome).not.toHaveBeenCalled()
-    expect(await verify(instance, managed.version)).toBe(cdp.signal)
+    expect(await verify(instance, standardChrome.version)).toBe(cdp.signal)
   })
 
   it('核对全部页面、子页和商店，只有本次进程存活且检查标签已关闭才返回凭据', async () => {

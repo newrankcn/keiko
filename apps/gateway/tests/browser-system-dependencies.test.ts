@@ -1,12 +1,27 @@
-import { describe, expect, it, vi } from 'vitest'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { STANDARD_CHROME_COMPANION_PACKAGES, STANDARD_SELKIES_EXECUTABLE } from '../src/infrastructure/browser/catalog.js'
 import {
   buildAptInstallArgs,
   buildAptSudoArgs,
   buildAptUpdateArgs,
+  buildStandardChromeAptRemoveArgs,
   installLinuxAptDependencies,
+  installStandardChromeDeb,
+  installStandardSelkiesBinary,
   parseDpkgInstalledPackages,
   probeLinuxAptDependencies,
+  probeLinuxStandardInstaller,
+  uninstallStandardChromePackage,
+  uninstallStandardSelkiesBinary,
 } from '../src/infrastructure/browser/system-dependencies.js'
+
+const tempDirs: string[] = []
+afterEach(() => {
+  while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
 
 describe('Linux APT browser system dependencies', () => {
   it('parses installed packages and virtual Provides from dpkg-query output while ignoring uninstalled rows', () => {
@@ -148,8 +163,80 @@ describe('Linux APT browser system dependencies', () => {
     })).rejects.toMatchObject({ code: 'BROWSER_INSTALL_FAILED' })
     expect(logged).toContainEqual(expect.objectContaining({
       level: 'error',
-      message: '安装 Linux 浏览器系统依赖失败',
+      message: '执行 Linux 浏览器标准安装命令失败',
       extra: expect.objectContaining({ stage: 'update', exitCode: 100 }),
     }))
+  })
+
+  it('probes standard installer privileges and installs Chrome DEB + Selkies to standard Linux directories', async () => {
+    const executables = {
+      sudoPath: '/usr/bin/sudo',
+      aptGetPath: '/usr/bin/apt-get',
+      installPath: '/usr/bin/install',
+      mvPath: '/usr/bin/mv',
+      rmPath: '/usr/bin/rm',
+      envPath: '/usr/bin/env',
+    }
+    const installer = await probeLinuxStandardInstaller({
+      resolveExecutables: async () => executables,
+      runProbe: async () => ({ ok: true, stdout: '' }),
+    })
+    expect(installer).toEqual(executables)
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-std-browser-'))
+    tempDirs.push(root)
+    const debPath = path.join(root, 'google-chrome-stable_159.0.8154.58-1_amd64.deb')
+    fs.writeFileSync(debPath, 'fake-deb')
+    const defaultsPath = path.join(root, 'etc-default', 'google-chrome')
+
+    const chromeCalls: Array<{ file: string; args: readonly string[] }> = []
+    await installStandardChromeDeb(installer!, debPath, {
+      defaultsFilePath: defaultsPath,
+      stagingBaseDir: root,
+      runCommand: async (file, args) => {
+        chromeCalls.push({ file, args })
+        return { code: 0, signal: null, output: '' }
+      },
+    })
+    expect(chromeCalls.map(c => c.args)).toEqual([
+      ['-n', '--', '/usr/bin/install', '-d', '-o', 'root', '-g', 'root', '-m', '0755', path.dirname(defaultsPath)],
+      ['-n', '--', '/usr/bin/install', '-o', 'root', '-g', 'root', '-m', '0644', expect.stringContaining('google-chrome.defaults'), defaultsPath],
+      buildAptSudoArgs(installer!, buildAptUpdateArgs()),
+      expect.arrayContaining(['--allow-downgrades', '--no-install-recommends', ...STANDARD_CHROME_COMPANION_PACKAGES]),
+    ])
+    expect(fs.readdirSync(root).filter(name => name.startsWith('keiko-browser-deb-'))).toEqual([])
+
+    const selkiesCalls: Array<{ file: string; args: readonly string[] }> = []
+    const stagedSelkies = path.join(root, 'selkies-2.3.0-x86_64')
+    fs.writeFileSync(stagedSelkies, '#!/bin/sh\necho "selkies 2.3.0"\n')
+    await installStandardSelkiesBinary(installer!, stagedSelkies, {
+      runCommand: async (file, args) => {
+        selkiesCalls.push({ file, args })
+        return { code: 0, signal: null, output: '' }
+      },
+    })
+    expect(selkiesCalls).toEqual([
+      { file: '/usr/bin/sudo', args: ['-n', '--', '/usr/bin/install', '-d', '-o', 'root', '-g', 'root', '-m', '0755', '/usr/local/bin'] },
+      { file: '/usr/bin/sudo', args: ['-n', '--', '/usr/bin/install', '-o', 'root', '-g', 'root', '-m', '0755', stagedSelkies, expect.stringMatching(/^\/usr\/local\/bin\/\.selkies-.*\.tmp$/)] },
+      { file: '/usr/bin/sudo', args: ['-n', '--', '/usr/bin/mv', '-f', '--', expect.stringMatching(/^\/usr\/local\/bin\/\.selkies-.*\.tmp$/), STANDARD_SELKIES_EXECUTABLE] },
+    ])
+
+    const uninstallCalls: Array<{ file: string; args: readonly string[] }> = []
+    await uninstallStandardChromePackage(installer!, {
+      runCommand: async (file, args) => {
+        uninstallCalls.push({ file, args })
+        return { code: 0, signal: null, output: '' }
+      },
+    })
+    await uninstallStandardSelkiesBinary(installer!, {
+      runCommand: async (file, args) => {
+        uninstallCalls.push({ file, args })
+        return { code: 0, signal: null, output: '' }
+      },
+    })
+    expect(uninstallCalls).toEqual([
+      { file: '/usr/bin/sudo', args: buildAptSudoArgs(installer!, buildStandardChromeAptRemoveArgs()) },
+      { file: '/usr/bin/sudo', args: ['-n', '--', '/usr/bin/rm', '-f', '--', STANDARD_SELKIES_EXECUTABLE] },
+    ])
   })
 })

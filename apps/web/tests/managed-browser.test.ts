@@ -182,6 +182,18 @@ describe('共享浏览器诊断', () => {
     expect(html).toContain('生效证明已失效')
     expect(html).not.toContain('当前运行')
   })
+
+  it('空闲自动关闭在工作台直接给出原因与数据保留说明，设置页只读展示固定 10 分钟策略', () => {
+    const state: BrowserStateView = {
+      ...runningBrowser(), status: 'stopped', restrictions: 'unconfirmed',
+      lifecycle: { reason: 'idle', cleanup: 'complete', profile: 'retained', canRestart: true },
+    }
+    const notices = renderToStaticMarkup(createElement(BrowserNotices, { state }))
+    expect(notices).toContain('已因 10 分钟未操作自动关闭')
+    expect(notices).toContain('共享 Profile 已保留')
+    const details = renderToStaticMarkup(createElement(BrowserEnvironmentDetails, { state }))
+    expect(details).toContain('自动关闭：10 分钟未操作自动关闭')
+  })
 })
 
 describe('启动并接管', () => {
@@ -624,9 +636,16 @@ describe('托管浏览器输入合并与编解码协商', () => {
     const failedDetails = renderToStaticMarkup(createElement(BrowserEnvironmentDetails, { state: failedState }))
     expect(failedDetails).not.toContain('sudo apt-get update')
 
+    // 首次标准安装（pending 含 chrome）同样隐藏终端命令，直接由安装浏览器一键完成。
+    const freshDetails = renderToStaticMarkup(createElement(BrowserEnvironmentDetails, {
+      state: { ...baseState, install: { ...baseState.install, pending: ['chrome', 'selkies'], installedVersion: null } },
+    }))
+    expect(freshDetails).toContain('安装浏览器')
+    expect(freshDetails).not.toContain('sudo apt-get update')
+
     // 无自动安装能力（例如无免密 sudo）时仍保留手动命令兜底。
     const manualDetails = renderToStaticMarkup(createElement(BrowserEnvironmentDetails, {
-      state: { ...baseState, install: { ...baseState.install, pending: [] } },
+      state: { ...baseState, install: { ...baseState.install, supported: false, pending: [] } },
     }))
     expect(manualDetails).toContain('sudo apt-get update')
   })
