@@ -37,12 +37,19 @@ interface LinuxBrowserCatalogEntry {
   readonly desktopIds: readonly string[]
 }
 
+/** Linux 下 Google Chrome 候选探测路径：优先探测标准 ELF 入口 `/opt/google/chrome/chrome`，再回退系统包装脚本符号链接。 */
+export const LINUX_CHROME_EXECUTABLE_PATHS = [
+  STANDARD_CHROME_EXECUTABLE,
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/google-chrome',
+] as const
+
 const LINUX_BROWSERS: readonly LinuxBrowserCatalogEntry[] = [
   {
     id: 'chrome',
     product: 'chrome',
     name: 'Google Chrome',
-    executablePaths: ['/usr/bin/google-chrome-stable', '/usr/bin/google-chrome'],
+    executablePaths: LINUX_CHROME_EXECUTABLE_PATHS,
     desktopIds: ['google-chrome.desktop', 'google-chrome-stable.desktop'],
   },
   {

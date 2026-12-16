@@ -286,7 +286,8 @@ export class ManagedBrowser {
         installer: this.standardInstaller,
         logger: this.logger,
       })
-    } catch {
+    } catch (error) {
+      this.logger?.log('error', 'ManagedBrowser', '卸载托管浏览器组件失败', { error })
       throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
     }
     this.refreshManagedRecord()
@@ -461,7 +462,10 @@ export class ManagedBrowser {
       for (const step of steps) {
         signal.throwIfAborted()
         if (step === 'dependencies') {
-          if (!depTarget?.packages.length) throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
+          if (!depTarget?.packages.length) {
+            this.logger?.log('error', 'ManagedBrowser', '托管浏览器系统依赖安装计划为空', { steps })
+            throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
+          }
           this.installComponent = 'dependencies'
           this.installStatus = 'installing'
           this.installProgress = null
@@ -523,7 +527,14 @@ export class ManagedBrowser {
       const found = await this.probe()
       signal.throwIfAborted()
       if ((steps.includes('chrome') || steps.includes('dependencies')) && found.environment.issues.includes('missing-shared-libraries')) {
-        this.installComponent = steps.includes('chrome') ? 'chrome' : 'dependencies'
+        const component = steps.includes('chrome') ? 'chrome' : 'dependencies'
+        this.installComponent = component
+        this.logger?.log('error', 'ManagedBrowser', '托管浏览器安装后仍缺失共享库', {
+          component,
+          steps,
+          missingLibraries: found.environment.missingLibraries ?? [],
+          issues: found.environment.issues,
+        })
         throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
       }
       if (steps.includes('chrome') && !found.candidates.some(item =>
@@ -531,10 +542,26 @@ export class ManagedBrowser {
         && item.executable === STANDARD_CHROME_EXECUTABLE
         && item.view.version === artifact.version)) {
         this.installComponent = 'chrome'
+        this.logger?.log('error', 'ManagedBrowser', '托管浏览器安装后未检测到预期版本标准 Chrome', {
+          expectedId: STANDARD_CHROME_CANDIDATE_ID,
+          expectedExecutable: STANDARD_CHROME_EXECUTABLE,
+          expectedVersion: artifact.version,
+          candidates: found.candidates.map(item => ({
+            id: item.view.id,
+            version: item.view.version,
+            executable: item.executable,
+          })),
+          rejected: found.environment.host?.rejected ?? [],
+          issues: found.environment.issues,
+        })
         throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
       }
       if (steps.includes('selkies') && !found.selkies) {
         this.installComponent = 'selkies'
+        this.logger?.log('error', 'ManagedBrowser', '托管浏览器安装后未检测到可用 Selkies', {
+          selkies: found.environment.selkies ?? null,
+          issues: found.environment.issues,
+        })
         throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
       }
       if ((steps.includes('chrome') || (steps.includes('dependencies') && (!this.preferences?.browserId || this.preferences.browserId === MANAGED_BROWSER_CANDIDATE_ID)))
@@ -552,9 +579,18 @@ export class ManagedBrowser {
         if (found) this.status = this.applyDiscovery(found).target ? 'stopped' : 'unavailable'
       }
       if (!signal.aborted && !this.draining) {
+        const errorCode = error instanceof BrowserAccessError ? error.code : 'BROWSER_INSTALL_FAILED'
         this.installStatus = 'failed'
         this.installComponent = failedStep
-        this.installErrorCode = error instanceof BrowserAccessError ? error.code : 'BROWSER_INSTALL_FAILED'
+        this.installErrorCode = errorCode
+        this.logger?.log('error', 'ManagedBrowser', '托管浏览器安装失败', {
+          component: failedStep,
+          errorCode,
+          steps,
+          completedSteps,
+          source: this.installSource,
+          ...(error instanceof BrowserAccessError ? {} : { error }),
+        })
       }
     }
     this.publish()

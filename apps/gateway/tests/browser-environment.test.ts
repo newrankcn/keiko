@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   browserLanguageLabel, evaluateLinuxSandboxPolicy, inspectLddOutput,
+  LINUX_CHROME_EXECUTABLE_PATHS,
   parseLddMissingLibraries,
   parseLinuxBrowserVersion,
   parseLinuxOsRelease,
@@ -11,6 +12,7 @@ import {
   sortBrowserCandidates,
   type BrowserDiscovery,
 } from '../src/infrastructure/browser/environment.js'
+import { STANDARD_CHROME_EXECUTABLE } from '../src/infrastructure/browser/catalog.js'
 import { readBrowserPreferences, resolveBrowserPreferencesFile, writeBrowserPreferences } from '../src/infrastructure/browser/preferences.js'
 import { browserCompositing, buildManagedBrowserLaunchArgs } from '../src/infrastructure/browser/process.js'
 
@@ -262,5 +264,11 @@ describe('Browser environment discovery & preferences', () => {
     expect(macArgs).toContain('--test-type=gpu')
     expect(macArgs).not.toContain('--no-sandbox')
     expect(macArgs).not.toContain('--ozone-platform=wayland')
+  })
+
+  it('probes standard Linux Chrome ELF executable before wrapper script symlinks', () => {
+    expect(LINUX_CHROME_EXECUTABLE_PATHS[0]).toBe(STANDARD_CHROME_EXECUTABLE)
+    expect(LINUX_CHROME_EXECUTABLE_PATHS).toContain('/usr/bin/google-chrome-stable')
+    expect(LINUX_CHROME_EXECUTABLE_PATHS).toContain('/usr/bin/google-chrome')
   })
 })

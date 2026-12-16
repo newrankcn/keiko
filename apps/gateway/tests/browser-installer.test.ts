@@ -322,4 +322,61 @@ describe('Managed browser archive installer', () => {
     expect(readStandardBrowserRecord(installPath)).toBeNull()
     expect(calls.some(c => c.args.includes('remove') && c.args.includes('google-chrome-stable'))).toBe(true)
   })
+
+  it.skipIf(process.platform === 'win32')('logs diagnostic errors when standard Chrome download or verification fails', async () => {
+    const root = makeTempDir()
+    const installPath = path.join(root, 'browser', 'installed')
+    const catalog = resolveManagedBrowserCatalogTarget('linux', 'x64')!
+    const debBytes = Buffer.from('verified-chrome-deb-payload')
+    const artifact = {
+      ...catalog,
+      size: debBytes.length,
+      sha256: crypto.createHash('sha256').update(debBytes).digest('hex'),
+    }
+    const installer = {
+      sudoPath: '/usr/bin/sudo',
+      aptGetPath: '/usr/bin/apt-get',
+      installPath: '/usr/bin/install',
+      mvPath: '/usr/bin/mv',
+      rmPath: '/usr/bin/rm',
+      envPath: '/usr/bin/env',
+    }
+    const entries: Array<{ level: string; component: string; message: string; extra?: unknown }> = []
+    const logger = {
+      log: (level: 'debug' | 'info' | 'warn' | 'error', component: string, message: string, extra?: unknown) => {
+        entries.push({ level, component, message, extra })
+      },
+    }
+
+    await expect(installStandardChrome({
+      installPath,
+      artifact,
+      installer,
+      logger,
+      url: 'https://mirror.example/chrome/' + artifact.archiveName,
+      fetchImpl: async () => new Response('not found', { status: 404 }),
+    })).rejects.toMatchObject({ code: 'BROWSER_INSTALL_FAILED' })
+    expect(entries).toContainEqual(expect.objectContaining({
+      level: 'error',
+      component: 'ManagedBrowser',
+      message: '托管浏览器安装包下载响应异常',
+      extra: expect.objectContaining({ status: 404 }),
+    }))
+
+    entries.length = 0
+    await expect(installStandardChrome({
+      installPath,
+      artifact,
+      installer,
+      logger,
+      url: 'https://mirror.example/chrome/' + artifact.archiveName,
+      fetchImpl: async () => new Response('corrupted-chrome-deb-payloa'),
+    })).rejects.toMatchObject({ code: 'BROWSER_INSTALL_FAILED' })
+    expect(entries).toContainEqual(expect.objectContaining({
+      level: 'error',
+      component: 'ManagedBrowser',
+      message: '托管浏览器安装包完整性校验失败',
+      extra: expect.objectContaining({ expectedSha256: artifact.sha256 }),
+    }))
+  })
 })

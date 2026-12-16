@@ -1109,4 +1109,77 @@ describe('ManagedBrowser lifecycle', () => {
       errorCode: 'BROWSER_INSTALL_FAILED',
     })
   })
+
+  it('logs diagnostic errors when post-install probe does not match standard Chrome executable', async () => {
+    const base = fixture(defaultSelkies)
+    const artifact = resolveManagedBrowserCatalogTarget('linux', 'x64')!
+    const candidate = {
+      id: STANDARD_CHROME_CANDIDATE_ID, product: 'chrome' as const, name: 'Google Chrome',
+      version: artifact.version, isSystemDefault: false,
+    }
+    const standardRecord = {
+      version: 2 as const,
+      chrome: { browserVersion: artifact.version, sha256: artifact.sha256, installedAt: '2026-12-16T00:00:00.000Z' },
+    }
+    const entries: Array<{ level: string; component: string; message: string; extra?: unknown }> = []
+    const logger = {
+      log: (level: 'debug' | 'info' | 'warn' | 'error', component: string, message: string, extra?: unknown) => {
+        entries.push({ level, component, message, extra })
+      },
+    }
+    let installed = false
+    const managed = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), {}, {
+      resolveCatalogTarget: () => artifact,
+      launch: base.launch,
+      install: vi.fn(async () => {
+        installed = true
+        return standardRecord
+      }),
+      readStandardRecord: () => (installed ? standardRecord : null),
+      hasLegacyManagedFiles: () => false,
+      discover: async () => ({
+        selkies: { executable: '/usr/local/bin/selkies' },
+        environment: {
+          platform: 'linux', arch: 'x64', osVersion: '6.8.0',
+          distribution: { id: 'ubuntu', versionId: '24.04' },
+          selkies: { version: '2.3.0', maxBitrateKbps: 5000 },
+          browser: installed ? { product: 'chrome', version: artifact.version } : null,
+          browsers: installed ? [candidate] : [],
+          videoCodecs: ['h264'],
+          issues: installed ? [] : ['browser-not-found'],
+        },
+        candidates: installed ? [{ view: candidate, executable: '/opt/google/chrome/google-chrome' }] : [],
+        baseIssues: installed ? [] : ['browser-not-found'],
+        interactive: true,
+        standardInstaller: fixtureStandardInstaller,
+      }),
+    }, logger)
+    fixtures.add({ browser: managed, dispose: () => undefined })
+
+    await managed.install()
+    await vi.waitFor(() => expect(managed.state.install.status).toBe('failed'))
+    expect(managed.state.install).toMatchObject({
+      status: 'failed',
+      component: 'chrome',
+      errorCode: 'BROWSER_INSTALL_FAILED',
+    })
+    expect(entries).toContainEqual(expect.objectContaining({
+      level: 'error',
+      component: 'ManagedBrowser',
+      message: '托管浏览器安装后未检测到预期版本标准 Chrome',
+      extra: expect.objectContaining({
+        expectedExecutable: STANDARD_CHROME_EXECUTABLE,
+        candidates: [expect.objectContaining({ executable: '/opt/google/chrome/google-chrome' })],
+      }),
+    }))
+    expect(entries).toContainEqual(expect.objectContaining({
+      level: 'error',
+      component: 'ManagedBrowser',
+      message: '托管浏览器安装失败',
+      extra: expect.objectContaining({
+        component: 'chrome',
+        errorCode: 'BROWSER_INSTALL_FAILED',
+      }),
+    }))
+  })
 })

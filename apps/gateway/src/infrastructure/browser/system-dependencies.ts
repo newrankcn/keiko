@@ -461,11 +461,15 @@ async function runCheckedCommand(
   }
 }
 
-function assertValidInstallerTarget(installer: LinuxStandardInstallerTarget): void {
+function assertValidInstallerTarget(
+  installer: LinuxStandardInstallerTarget,
+  logger?: BrowserDiagnosticLogger,
+): void {
   if (!path.isAbsolute(installer.sudoPath) || !path.isAbsolute(installer.aptGetPath)
     || !path.isAbsolute(installer.installPath) || !path.isAbsolute(installer.mvPath)
     || !path.isAbsolute(installer.rmPath)
     || (installer.envPath !== undefined && !path.isAbsolute(installer.envPath))) {
+    logger?.log('error', 'ManagedBrowser', 'Linux 浏览器标准安装器路径校验失败')
     throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
   }
 }
@@ -481,8 +485,9 @@ export async function installStandardChromeDeb(
   options: StandardChromeInstallOptions = {},
 ): Promise<void> {
   options.signal?.throwIfAborted()
-  assertValidInstallerTarget(installer)
+  assertValidInstallerTarget(installer, options.logger)
   if (!path.isAbsolute(verifiedDebPath) || !verifiedDebPath.endsWith('.deb')) {
+    options.logger?.log('error', 'ManagedBrowser', 'Chrome DEB 安装包路径校验失败')
     throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
   }
 
@@ -546,9 +551,10 @@ export async function installStandardSelkiesBinary(
   options: StandardSelkiesInstallOptions = {},
 ): Promise<void> {
   options.signal?.throwIfAborted()
-  assertValidInstallerTarget(installer)
+  assertValidInstallerTarget(installer, options.logger)
   const targetExecutable = options.targetExecutable ?? STANDARD_SELKIES_EXECUTABLE
   if (!path.isAbsolute(stagedExecutable) || !path.isAbsolute(targetExecutable)) {
+    options.logger?.log('error', 'ManagedBrowser', 'Selkies 标准安装路径校验失败')
     throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
   }
 
@@ -595,7 +601,7 @@ export async function uninstallStandardChromePackage(
   installer: LinuxStandardInstallerTarget,
   options: InstallLinuxAptDependenciesOptions = {},
 ): Promise<void> {
-  assertValidInstallerTarget(installer)
+  assertValidInstallerTarget(installer, options.logger)
   await runCheckedCommand(
     installer.sudoPath,
     buildAptSudoArgs(installer, buildStandardChromeAptRemoveArgs()),
@@ -610,9 +616,12 @@ export async function uninstallStandardSelkiesBinary(
   installer: LinuxStandardInstallerTarget,
   options: StandardSelkiesInstallOptions = {},
 ): Promise<void> {
-  assertValidInstallerTarget(installer)
+  assertValidInstallerTarget(installer, options.logger)
   const targetExecutable = options.targetExecutable ?? STANDARD_SELKIES_EXECUTABLE
-  if (!path.isAbsolute(targetExecutable)) throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
+  if (!path.isAbsolute(targetExecutable)) {
+    options.logger?.log('error', 'ManagedBrowser', 'Selkies 卸载路径校验失败')
+    throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
+  }
   await runCheckedCommand(
     installer.sudoPath,
     ['-n', '--', installer.rmPath, '-f', '--', targetExecutable],
@@ -638,6 +647,9 @@ export async function installLinuxAptDependencies(
   if (!path.isAbsolute(target.sudoPath) || !path.isAbsolute(target.aptGetPath)
     || (target.envPath !== undefined && !path.isAbsolute(target.envPath))
     || !packages.length || !packages.every(pkg => PACKAGE_NAME.test(pkg) && ALLOWED_APT_PACKAGES.has(pkg))) {
+    options.logger?.log('error', 'ManagedBrowser', 'Linux 浏览器系统依赖安装参数校验失败', {
+      packagesCount: packages.length,
+    })
     throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
   }
 

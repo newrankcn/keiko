@@ -67,6 +67,7 @@ interface DownloadOptions {
   readonly signal?: AbortSignal
   readonly fetchImpl?: typeof fetch
   readonly stallTimeoutMs?: number
+  readonly logger?: BrowserDiagnosticLogger
 }
 
 /** 浏览器安装还需要归档布局，用于解包和写入版本清单。 */
@@ -77,7 +78,6 @@ export interface InstallManagedBrowserOptions extends DownloadOptions {
 /** 标准安装 Chrome `.deb` 到系统目录 `/opt/google/chrome` 的输入参数。 */
 export interface InstallStandardChromeOptions extends InstallManagedBrowserOptions {
   readonly installer: LinuxStandardInstallerTarget
-  readonly logger?: BrowserDiagnosticLogger
   readonly runCommand?: AptCommandRunner
 }
 
@@ -85,7 +85,6 @@ export interface InstallStandardChromeOptions extends InstallManagedBrowserOptio
 export interface InstallStandardSelkiesOptions extends Omit<DownloadOptions, 'artifact'> {
   readonly installer: LinuxStandardInstallerTarget
   readonly verify: (executable: string) => Promise<boolean>
-  readonly logger?: BrowserDiagnosticLogger
   readonly runCommand?: AptCommandRunner
 }
 
@@ -106,14 +105,26 @@ function installFailed(): BrowserAccessError {
   return new BrowserAccessError('BROWSER_INSTALL_FAILED')
 }
 
-function requireOwnedDirectory(directory: string, create = false): void {
+function requireOwnedDirectory(
+  directory: string,
+  create = false,
+  logger?: BrowserDiagnosticLogger,
+): void {
   if (create) {
     try { fs.mkdirSync(directory, { mode: 0o700 }) }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
   }
   const status = fs.lstatSync(directory)
-  if (!status.isDirectory() || status.isSymbolicLink()) throw installFailed()
-  if (process.getuid && (status.uid !== process.getuid() || (status.mode & 0o077) !== 0)) {
+  if (!status.isDirectory() || status.isSymbolicLink()
+    || (process.getuid && (status.uid !== process.getuid() || (status.mode & 0o077) !== 0))) {
+    logger?.log('error', 'ManagedBrowser', '托管浏览器安装目录权限或类型校验失败', {
+      directory,
+      isDirectory: status.isDirectory(),
+      isSymbolicLink: status.isSymbolicLink(),
+      uid: status.uid,
+      expectedUid: process.getuid?.(),
+      mode: (status.mode & 0o777).toString(8),
+    })
     throw installFailed()
   }
 }
@@ -249,7 +260,7 @@ export function readInstalledManagedBrowser(installPath: string): InstalledManag
 
 /** 下载时限制字节数与停滞时间，只有大小及摘要均匹配后才允许解包或执行。 */
 async function downloadVerified(archivePath: string, options: DownloadOptions): Promise<string> {
-  const { artifact, url, onProgress, signal } = options
+  const { artifact, url, onProgress, signal, logger } = options
   const fetchImpl = options.fetchImpl ?? fetch
   const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS
   signal?.throwIfAborted()
@@ -268,14 +279,29 @@ async function downloadVerified(archivePath: string, options: DownloadOptions): 
   resetStallTimer()
 
   let downloadedBytes = 0
+  let loggedFailure = false
   const hash = crypto.createHash('sha256')
   try {
     const response = await fetchImpl(url, { signal: combinedSignal, redirect: 'follow' })
-    if (!response.ok || !response.body) throw installFailed()
+    if (!response.ok || !response.body) {
+      loggedFailure = true
+      logger?.log('error', 'ManagedBrowser', '托管浏览器安装包下载响应异常', {
+        url,
+        status: response.status,
+        hasBody: Boolean(response.body),
+      })
+      throw installFailed()
+    }
     const contentLengthHeader = response.headers.get('content-length')
     if (contentLengthHeader !== null) {
       const declared = Number(contentLengthHeader)
       if (!Number.isSafeInteger(declared) || declared !== artifact.size) {
+        loggedFailure = true
+        logger?.log('error', 'ManagedBrowser', '托管浏览器安装包响应大小与预期不符', {
+          url,
+          declaredBytes: contentLengthHeader,
+          expectedBytes: artifact.size,
+        })
         await response.body.cancel().catch(() => undefined)
         throw installFailed()
       }
@@ -288,6 +314,12 @@ async function downloadVerified(archivePath: string, options: DownloadOptions): 
         if (chunk.length > 0) resetStallTimer()
         downloadedBytes += chunk.length
         if (downloadedBytes > artifact.size) {
+          loggedFailure = true
+          logger?.log('error', 'ManagedBrowser', '托管浏览器安装包下载字节数超出预期上限', {
+            url,
+            downloadedBytes,
+            expectedBytes: artifact.size,
+          })
           callback(installFailed())
           return
         }
@@ -307,6 +339,26 @@ async function downloadVerified(archivePath: string, options: DownloadOptions): 
     await pipeline(Readable.fromWeb(response.body as ReadableStream<Uint8Array>), counter, output, {
       signal: combinedSignal,
     })
+  } catch (error) {
+    if (signal?.aborted) throw error
+    if (!loggedFailure) {
+      if (stallController.signal.aborted) {
+        logger?.log('error', 'ManagedBrowser', '托管浏览器安装包下载停滞超时', {
+          url,
+          stallTimeoutMs,
+          downloadedBytes,
+          expectedBytes: artifact.size,
+        })
+      } else {
+        logger?.log('error', 'ManagedBrowser', '托管浏览器安装包下载传输失败', {
+          url,
+          downloadedBytes,
+          expectedBytes: artifact.size,
+          error,
+        })
+      }
+    }
+    throw error instanceof BrowserAccessError ? error : installFailed()
   } finally {
     clearTimeout(stallTimer)
   }
@@ -315,6 +367,13 @@ async function downloadVerified(archivePath: string, options: DownloadOptions): 
   onProgress?.({ status: 'verifying', downloadedBytes: artifact.size, totalBytes: artifact.size, progress: 100 })
   const actualSha256 = hash.digest('hex')
   if (downloadedBytes !== artifact.size || actualSha256 !== artifact.sha256) {
+    logger?.log('error', 'ManagedBrowser', '托管浏览器安装包完整性校验失败', {
+      url,
+      downloadedBytes,
+      expectedBytes: artifact.size,
+      actualSha256,
+      expectedSha256: artifact.sha256,
+    })
     throw installFailed()
   }
   return actualSha256
@@ -447,13 +506,15 @@ export async function installStandardChrome(
   options: InstallStandardChromeOptions,
 ): Promise<StandardBrowserInstallRecord> {
   const { installPath, artifact, installer, onProgress, signal, logger, runCommand } = options
-  requireOwnedDirectory(path.dirname(installPath), true)
-  requireOwnedDirectory(installPath, true)
-  const stagingDir = fs.mkdtempSync(path.join(installPath, '.staging-'))
-  fs.chmodSync(stagingDir, 0o700)
-  const archivePath = path.join(stagingDir, artifact.archiveName)
+  let stagingDir: string | undefined
 
   try {
+    requireOwnedDirectory(path.dirname(installPath), true, logger)
+    requireOwnedDirectory(installPath, true, logger)
+    stagingDir = fs.mkdtempSync(path.join(installPath, '.staging-'))
+    fs.chmodSync(stagingDir, 0o700)
+    const archivePath = path.join(stagingDir, artifact.archiveName)
+
     const actualSha256 = await downloadVerified(archivePath, options)
     signal?.throwIfAborted()
     onProgress?.({ status: 'installing', downloadedBytes: null, totalBytes: null, progress: null })
@@ -472,9 +533,15 @@ export async function installStandardChrome(
     return record
   } catch (error) {
     if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    if (!(error instanceof BrowserAccessError)) {
+      logger?.log('error', 'ManagedBrowser', '标准安装 Chrome 过程异常', {
+        version: artifact.version,
+        error,
+      })
+    }
     throw error instanceof BrowserAccessError ? error : installFailed()
   } finally {
-    fs.rmSync(stagingDir, { recursive: true, force: true })
+    if (stagingDir) fs.rmSync(stagingDir, { recursive: true, force: true })
   }
 }
 
@@ -486,17 +553,24 @@ export async function installStandardSelkies(
   options: InstallStandardSelkiesOptions,
 ): Promise<StandardBrowserInstallRecord> {
   const { installPath, installer, verify, onProgress, signal, logger, runCommand } = options
-  requireOwnedDirectory(path.dirname(installPath), true)
-  requireOwnedDirectory(installPath, true)
-  const stagingDir = fs.mkdtempSync(path.join(installPath, '.staging-'))
-  fs.chmodSync(stagingDir, 0o700)
-  const staged = path.join(stagingDir, SELKIES_ARTIFACT.archiveName)
+  let stagingDir: string | undefined
 
   try {
+    requireOwnedDirectory(path.dirname(installPath), true, logger)
+    requireOwnedDirectory(installPath, true, logger)
+    stagingDir = fs.mkdtempSync(path.join(installPath, '.staging-'))
+    fs.chmodSync(stagingDir, 0o700)
+    const staged = path.join(stagingDir, SELKIES_ARTIFACT.archiveName)
+
     const actualSha256 = await downloadVerified(staged, { ...options, artifact: SELKIES_ARTIFACT })
     signal?.throwIfAborted()
     fs.chmodSync(staged, 0o700)
-    if (!await verify(staged)) throw installFailed()
+    if (!await verify(staged)) {
+      logger?.log('error', 'ManagedBrowser', 'Selkies 下载产物版本校验失败', {
+        expectedVersion: SELKIES_ARTIFACT.version,
+      })
+      throw installFailed()
+    }
     signal?.throwIfAborted()
     onProgress?.({ status: 'installing', downloadedBytes: null, totalBytes: null, progress: null })
     await installStandardSelkiesBinary(installer, staged, { signal, logger, runCommand })
@@ -512,9 +586,15 @@ export async function installStandardSelkies(
     return record
   } catch (error) {
     if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    if (!(error instanceof BrowserAccessError)) {
+      logger?.log('error', 'ManagedBrowser', '标准安装 Selkies 过程异常', {
+        version: SELKIES_ARTIFACT.version,
+        error,
+      })
+    }
     throw error instanceof BrowserAccessError ? error : installFailed()
   } finally {
-    fs.rmSync(stagingDir, { recursive: true, force: true })
+    if (stagingDir) fs.rmSync(stagingDir, { recursive: true, force: true })
   }
 }
 
@@ -527,7 +607,13 @@ export async function uninstallStandardBrowser(options: UninstallStandardBrowser
   const record = readStandardBrowserRecord(installPath)
   if (record?.chrome || record?.selkies) {
     const installer = options.installer ?? await probeLinuxStandardInstaller()
-    if (!installer) throw installFailed()
+    if (!installer) {
+      logger?.log('error', 'ManagedBrowser', '卸载托管浏览器缺少非交互标准安装器权限', {
+        hasChrome: Boolean(record.chrome),
+        hasSelkies: Boolean(record.selkies),
+      })
+      throw installFailed()
+    }
     if (record.chrome) {
       await uninstallStandardChromePackage(installer, { logger, runCommand })
     }
@@ -536,15 +622,15 @@ export async function uninstallStandardBrowser(options: UninstallStandardBrowser
       fs.rmSync(path.join(cachePath, 'selkies'), { recursive: true, force: true })
     }
   }
-  uninstallManagedBrowserFiles(installPath)
+  uninstallManagedBrowserFiles(installPath, logger)
 }
 
 /**
  * 卸载所有私有浏览器记录与历史残留文件，不影响 `<dataRoot>/browser/profile` 中的用户登录态。
  */
-export function uninstallManagedBrowserFiles(installPath: string): void {
+export function uninstallManagedBrowserFiles(installPath: string, logger?: BrowserDiagnosticLogger): void {
   if (!fs.existsSync(installPath)) return
-  requireOwnedDirectory(installPath, false)
+  requireOwnedDirectory(installPath, false, logger)
   fs.rmSync(path.join(installPath, STANDARD_RECORD_FILENAME), { force: true })
   fs.rmSync(path.join(installPath, CURRENT_RECORD_FILENAME), { force: true })
   fs.rmSync(path.join(installPath, 'chrome'), { recursive: true, force: true })
