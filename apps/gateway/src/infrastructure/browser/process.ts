@@ -434,7 +434,7 @@ export async function launchManagedBrowser(
         throw error
       }
     },
-    verifyChromePolicy: () => verified && !closing && !cdp.signal.aborted ? verifyChromePolicy(cdp) : Promise.resolve(undefined),
+    verifyChromePolicy: () => verified && !closing && !cdp.signal.aborted ? verifyChromePolicy(cdp, logger) : Promise.resolve(undefined),
     async readCompositing() {
       const info = await cdp.send<{ gpu?: Parameters<typeof browserCompositing>[0] }>(
         'SystemInfo.getInfo', undefined, undefined, { softTimeout: true, timeoutMs: 1000 },

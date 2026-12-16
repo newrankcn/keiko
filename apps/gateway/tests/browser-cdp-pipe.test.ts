@@ -1,6 +1,6 @@
 import { PassThrough, Writable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BrowserCdpPipe } from '../src/infrastructure/browser/cdp-pipe.js'
+import { BrowserCdpContextUnavailableError, BrowserCdpPipe } from '../src/infrastructure/browser/cdp-pipe.js'
 
 function endpoint() {
   const outgoing = new PassThrough()
@@ -48,6 +48,22 @@ describe('BrowserCdpPipe', () => {
     const next = pipe.send('Browser.getVersion')
     incoming.write(record({ id: 2, result: {} }))
     await expect(next).resolves.toEqual({})
+    pipe.close()
+  })
+
+  it('仅标记脚本求值遇到的上下文切换，不传递原始错误内容', async () => {
+    const { pipe, incoming } = endpoint()
+    const message = 'Cannot find default execution context'
+    const evaluate = pipe.send('Runtime.evaluate', {}, 'check')
+    incoming.write(record({ id: 1, sessionId: 'check', error: { code: -32000, message } }))
+    await expect(evaluate).rejects.toBeInstanceOf(BrowserCdpContextUnavailableError)
+    await expect(evaluate).rejects.toThrow('Chrome 拒绝了调试命令')
+    const navigate = pipe.send('Page.navigate', {}, 'check')
+    incoming.write(record({ id: 2, sessionId: 'check', error: { code: -32000, message } }))
+    await expect(navigate).rejects.not.toBeInstanceOf(BrowserCdpContextUnavailableError)
+    const denied = pipe.send('Runtime.evaluate', {}, 'check')
+    incoming.write(record({ id: 3, sessionId: 'check', error: { code: -32000, message: '敏感内容' } }))
+    await expect(denied).rejects.not.toBeInstanceOf(BrowserCdpContextUnavailableError)
     pipe.close()
   })
 

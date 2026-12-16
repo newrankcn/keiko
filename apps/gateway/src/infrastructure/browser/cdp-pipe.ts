@@ -25,6 +25,17 @@ const DIALOG_BLOCKED_COMMANDS = new Set([
   'Page.navigate', 'Page.navigateToHistoryEntry', 'Page.reload',
 ])
 
+// 只识别切换文档时已知的求值错误；不把 Chrome 的原始诊断内容带出管道。
+const UNAVAILABLE_CONTEXT_ERRORS = new Set([
+  'Cannot find default execution context', 'Cannot find context with specified id',
+  'Execution context was destroyed.', 'Inspected target navigated or closed',
+])
+
+/** 当前文档尚无可用执行上下文。仅由调用方决定能否重试无副作用的读取。 */
+export class BrowserCdpContextUnavailableError extends Error {
+  constructor() { super('Chrome 拒绝了调试命令') }
+}
+
 /** Chrome/Edge 调试通道发来的事件；通过 sessionId 区分扁平化页面目标。 */
 export interface BrowserCdpEvent {
   readonly method: string
@@ -379,7 +390,10 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
       clearTimeout(command.timer)
       // 不传播浏览器诊断原文，避免错误日志包含页面地址或用户输入。
       if (oversized) command.reject(new Error('Chrome 调试命令响应超出大小上限'))
-      else if (error !== undefined) command.reject(new Error('Chrome 拒绝了调试命令'))
+      else if (command.method === 'Runtime.evaluate' && object(error) && error.code === -32000
+        && typeof error.message === 'string' && UNAVAILABLE_CONTEXT_ERRORS.has(error.message)) {
+        command.reject(new BrowserCdpContextUnavailableError())
+      } else if (error !== undefined) command.reject(new Error('Chrome 拒绝了调试命令'))
       else command.resolve(result)
       return
     }

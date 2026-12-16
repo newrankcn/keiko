@@ -1,7 +1,7 @@
 import { runInNewContext } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
 import { MANAGED_BROWSER_VERSION } from '../src/infrastructure/browser/catalog.js'
-import type { BrowserCdpTransport } from '../src/infrastructure/browser/cdp-pipe.js'
+import { BrowserCdpContextUnavailableError, type BrowserCdpTransport } from '../src/infrastructure/browser/cdp-pipe.js'
 import {
   CHROME_POLICY, chromeRestrictionVerifier, isolatedChromeArgs, verifyChromePolicy,
 } from '../src/infrastructure/browser/chrome-restrictions.js'
@@ -29,7 +29,7 @@ function probe() {
     },
   }
   const registry = [{ location: 'COMPONENT', registry_status: 'ENABLED' }, { location: 'INTERNAL', registry_status: 'DISABLED' }]
-  const options = { close: true, failAt: '', errorText: '', exception: false }
+  const options = { close: true, failAt: '', errorText: '', exception: false, contextPending: 0 }
   let url = ''
   const navigations: string[] = []
   let blockedNetwork = false
@@ -56,6 +56,10 @@ function probe() {
       return { errorText: blocked }
     }
     if (method === 'Runtime.evaluate') {
+      if (url === 'chrome://prefs-internals/' && options.contextPending > 0) {
+        options.contextPending--
+        throw new BrowserCdpContextUnavailableError()
+      }
       if (options.exception) return { exceptionDetails: {}, result: { value: true } }
       const json = url === 'chrome://prefs-internals/' ? prefs : registry
       const document = { readyState: 'complete', querySelector: () => ({ textContent: JSON.stringify(json) }) }
@@ -124,6 +128,42 @@ describe('内置 Chrome 的共享限制', () => {
     expect(signal?.aborted).toBe(true)
   })
 
+  it('检查页切换上下文时只重试读取，仍需验证扩展和所有入口', async () => {
+    const { options, cdp, navigations } = probe()
+    const logger = { log: vi.fn() }
+    options.contextPending = 1
+    expect(await verifyChromePolicy(cdp, logger)).toBe(cdp.signal)
+    expect(navigations.filter(url => url === 'chrome://prefs-internals/')).toHaveLength(1)
+    expect(navigations).toContain('chrome://extensions-internals/')
+    expect(navigations).toContain('https://chromewebstore.google.com/')
+    expect(logger.log).not.toHaveBeenCalled()
+  })
+
+  it('上下文恢复后策略不符仍拒绝，日志只保留首次失败阶段和固定原因', async () => {
+    const { options, cdp, prefs, send } = probe()
+    const logger = { log: vi.fn() }
+    options.contextPending = 1
+    prefs.policy.url_allowlist.value.push('private.example.test')
+    options.close = false
+    expect(await verifyChromePolicy(cdp, logger)).toBeUndefined()
+    expect(logger.log).toHaveBeenCalledExactlyOnceWith('warn', 'ManagedBrowser', '托管 Chrome 策略核验失败', {
+      stage: 'preferences', reason: 'mismatch',
+    })
+    expect(send).toHaveBeenLastCalledWith('Target.closeTarget', { targetId: 'check' })
+  })
+
+  it('执行上下文持续不可用时有界退出，仍清理检查页', async () => {
+    const { options, cdp, navigations, send } = probe()
+    options.contextPending = 100
+    const logger = { log: vi.fn() }
+    expect(await verifyChromePolicy(cdp, logger)).toBeUndefined()
+    expect(logger.log).toHaveBeenCalledWith('warn', 'ManagedBrowser', '托管 Chrome 策略核验失败', {
+      stage: 'preferences', reason: 'not-ready',
+    })
+    expect(navigations).toEqual(['chrome://prefs-internals/', 'about:blank'])
+    expect(send).toHaveBeenLastCalledWith('Target.closeTarget', { targetId: 'check' })
+  })
+
   it('无法移除检查页的历史时，仍然关闭检查标签并拒绝准入', async () => {
     const { options, cdp, send } = probe()
     options.failAt = 'about:blank'
@@ -151,11 +191,18 @@ describe('内置 Chrome 的共享限制', () => {
     expect(send).toHaveBeenLastCalledWith('Target.closeTarget', { targetId: 'check' })
   })
 
-  it.each(['', 'net::ERR_BLOCKED_BY_CLIENT', 'net::ERR_FAILED', 'net::ERR_NAME_NOT_RESOLVED'])('商店实际放行或请求失败（%s）都不算管理员策略拦截', async errorText => {
+  it.each([
+    ['', 'not-blocked'], ['net::ERR_BLOCKED_BY_CLIENT', 'client-blocked'],
+    ['net::ERR_FAILED', 'navigation-error'], ['net::ERR_NAME_NOT_RESOLVED', 'navigation-error'],
+  ])('商店实际放行或请求失败（%s）都不算管理员策略拦截', async (errorText, reason) => {
     const { options, cdp, send } = probe()
     options.failAt = 'https://chromewebstore.google.com/'
     options.errorText = errorText
-    expect(await verifyChromePolicy(cdp)).toBeUndefined()
+    const logger = { log: vi.fn() }
+    expect(await verifyChromePolicy(cdp, logger)).toBeUndefined()
+    expect(logger.log).toHaveBeenCalledWith('warn', 'ManagedBrowser', '托管 Chrome 策略核验失败', {
+      stage: 'web-store', reason,
+    })
     expect(send).toHaveBeenLastCalledWith('Target.closeTarget', { targetId: 'check' })
   })
 })

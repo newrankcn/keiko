@@ -5,9 +5,9 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import type { BrowserEnvironmentIssue } from '@keiko/protocol/gateway'
 import { MANAGED_BROWSER_CANDIDATE_ID, MANAGED_BROWSER_VERSION } from './catalog.js'
-import type { BrowserCdpTransport } from './cdp-pipe.js'
+import { BrowserCdpContextUnavailableError, type BrowserCdpTransport } from './cdp-pipe.js'
 import type { DiscoveredBrowserCandidate } from './environment.js'
-import type { OwnedBrowserProcess } from './process.js'
+import type { BrowserDiagnosticLogger, OwnedBrowserProcess } from './process.js'
 
 const run = promisify(execFile)
 export const BWRAP = '/usr/bin/bwrap'
@@ -106,45 +106,74 @@ const REGISTRY = `(() => {
 })()`
 
 /** 在本代唯一的后台检查标签内验证强制来源、有效值、扩展状态和管理员拦截。异常一律不准入。 */
-export async function verifyChromePolicy(cdp: Pick<BrowserCdpTransport, 'send' | 'signal'>): Promise<AbortSignal | undefined> {
-  const { targetId } = await cdp.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank', background: true })
-  if (!targetId) return undefined
+export async function verifyChromePolicy(
+  cdp: Pick<BrowserCdpTransport, 'send' | 'signal'>,
+  logger?: BrowserDiagnosticLogger,
+): Promise<AbortSignal | undefined> {
+  // 仅记首个失败点。后续清理失败不覆盖原始原因，不记录页面内容、CDP 错误原文或用户数据。
+  let reported = false
+  const reject = (stage: string, reason: string) => {
+    if (!reported) logger?.log('warn', 'ManagedBrowser', '托管 Chrome 策略核验失败', { stage, reason })
+    reported = true
+    return undefined
+  }
+  const send = async <T>(stage: string, ...args: Parameters<BrowserCdpTransport['send']>) => {
+    try { return await cdp.send<T>(...args) }
+    catch (error) {
+      if (!(error instanceof BrowserCdpContextUnavailableError)) reject(stage, 'cdp-error')
+      throw error
+    }
+  }
+  const { targetId } = await send<{ targetId: string }>('create', 'Target.createTarget', { url: 'about:blank', background: true })
+  if (!targetId) return reject('create', 'missing-target')
   let cleared = false
   let closed = false
   try {
-    const { sessionId } = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true })
-    if (!sessionId) return undefined
-    const navigate = (url: string) => cdp.send<{ errorText?: string }>('Page.navigate', { url }, sessionId)
-    const check = async (url: string, predicate: string) => {
-      if ((await navigate(url)).errorText) return false
+    const { sessionId } = await send<{ sessionId: string }>('attach', 'Target.attachToTarget', { targetId, flatten: true })
+    if (!sessionId) return reject('attach', 'missing-session')
+    const navigate = (stage: string, url: string) => send<{ errorText?: string }>(stage, 'Page.navigate', { url }, sessionId)
+    const check = async (stage: string, url: string, predicate: string) => {
+      if ((await navigate(stage, url)).errorText) return reject(stage, 'navigation-error')
       const expression = 'location.href === ' + JSON.stringify(url) + ' && document.readyState === "complete" ? (' + predicate + ') : null'
       for (let attempt = 0; attempt < 20; attempt++) {
-        const reply = await cdp.send<{ result: { value?: unknown }; exceptionDetails?: unknown }>(
-          'Runtime.evaluate', { expression, returnByValue: true }, sessionId,
-        )
-        if (reply.exceptionDetails || reply.result.value !== null) return !reply.exceptionDetails && reply.result.value === true
+        // 跨文档导航的响应可能早于新上下文就绪。只重试只读求值，不重发导航或重试否定结果。
+        const reply = await send<{ result: { value?: unknown }; exceptionDetails?: unknown }>(
+          stage, 'Runtime.evaluate', { expression, returnByValue: true }, sessionId,
+        ).catch((error: unknown) => {
+          if (error instanceof BrowserCdpContextUnavailableError && !cdp.signal.aborted) return undefined
+          throw error
+        })
+        if (reply?.exceptionDetails) return reject(stage, 'script-error')
+        if (reply && reply.result.value !== null) return reply.result.value === true || reject(stage, 'mismatch')
         await sleep(40, undefined, { signal: cdp.signal })
       }
-      return false
+      return reject(stage, 'not-ready')
     }
     // Ctrl+Shift+T 和崩溃恢复不应带回包含 Profile 诊断的历史。仅清理刚创建的检查标签。
     try {
-      if (!await check('chrome://prefs-internals/', PREFS) || !await check('chrome://extensions-internals/', REGISTRY)) return undefined
+      if (!await check('preferences', 'chrome://prefs-internals/', PREFS)
+        || !await check('registry', 'chrome://extensions-internals/', REGISTRY)) return undefined
       // 仅对检查标签断开外部 HTTP(S) 请求。网络错误、DevTools 拦截或超时均不能代替浏览器策略错误。
-      await cdp.send('Network.enable', {}, sessionId)
-      await cdp.send('Network.setBlockedURLs', { urls: ['http://*', 'https://*'] }, sessionId)
+      await send('network-enable', 'Network.enable', {}, sessionId)
+      await send('network-block', 'Network.setBlockedURLs', { urls: ['http://*', 'https://*'] }, sessionId)
       for (const url of [...INTERNAL, 'chrome://settings/privacy', 'chrome://extensions/shortcuts', ...STORES.map(host => 'https://' + host + '/')]) {
-        if ((await navigate(url)).errorText !== 'net::ERR_BLOCKED_BY_ADMINISTRATOR') return undefined
+        const stage = url.startsWith('chrome://') ? url.slice('chrome://'.length) : 'web-store'
+        const { errorText } = await navigate(stage, url)
+        if (errorText !== 'net::ERR_BLOCKED_BY_ADMINISTRATOR') {
+          if (!errorText) return reject(stage, 'not-blocked')
+          return reject(stage, errorText === 'net::ERR_BLOCKED_BY_CLIENT' ? 'client-blocked' : 'navigation-error')
+        }
       }
     } finally {
-      if (!cdp.signal.aborted && await check('about:blank', 'true')) {
-        await cdp.send('Page.resetNavigationHistory', {}, sessionId)
+      if (!cdp.signal.aborted && await check('clear', 'about:blank', 'true')) {
+        await send('reset-history', 'Page.resetNavigationHistory', {}, sessionId)
         cleared = true
       }
     }
   } finally {
-    const result = await cdp.send<{ success: boolean }>('Target.closeTarget', { targetId })
+    const result = await send<{ success: boolean }>('close', 'Target.closeTarget', { targetId })
     closed = result.success === true
+    if (!closed) reject('close', 'close-failed')
   }
   // 私有只读挂载和禁用用户扩展的开关与进程同寿命，不跨代缓存证明。
   return cleared && closed && !cdp.signal.aborted ? cdp.signal : undefined
