@@ -9,9 +9,11 @@ import {
   type BrowserCandidateView, type BrowserEnvironmentDiagnostics,
   type BrowserEnvironmentIssue, type BrowserHostDiagnostics, type BrowserProduct, type BrowserSelectionView, type BrowserSelkiesSettings, type BrowserVersionProbeFailure,
 } from '@keiko/protocol/gateway'
-import { MANAGED_BROWSER_CANDIDATE_ID, SELKIES_ARTIFACT } from './catalog.js'
+import { MANAGED_BROWSER_CANDIDATE_ID, MANAGED_BROWSER_VERSION, SELKIES_ARTIFACT } from './catalog.js'
 import { checkChromeIsolation } from './chrome-restrictions.js'
 import { readInstalledManagedBrowser, readInstalledSelkies } from './installer.js'
+import { probeLinuxAptDependencies } from './system-dependencies.js'
+import type { LinuxAptDependencyTarget } from './system-dependencies.js'
 
 const executeFile = promisify(execFile)
 const MIN_CHROMIUM_MAJOR = 136
@@ -82,6 +84,8 @@ export interface BrowserDiscovery {
   readonly baseIssues: readonly BrowserEnvironmentIssue[]
   readonly interactive: boolean
   readonly selkies?: SelkiesTarget
+  /** Linux APT 宿主机可通过非交互 `sudo -n` 自动补齐的系统依赖计划；不经 HTTP 暴露路径。 */
+  readonly systemDependencies?: LinuxAptDependencyTarget
 }
 
 /** 根据当前探测结果与用户偏好解析出的生效选择与受管启动目标。 */
@@ -466,6 +470,7 @@ async function discoverLinuxBrowser(
 
   const discovered: DiscoveredBrowserCandidate[] = []
   const rejected: Array<BrowserHostDiagnostics['rejected'][number]> = []
+  let installedManagedVersion: string | undefined
   const reject = async (id: string, item: Awaited<ReturnType<typeof inspectLinuxExecutable>>) => {
     if (!item || rejected.some(other => other.id === id)) return
     const missing = await detectLinuxMissingLibraries(item.executable)
@@ -515,6 +520,7 @@ async function discoverLinuxBrowser(
     }
     const installed = installPath ? readInstalledManagedBrowser(installPath) : null
     if (installed?.record.platform === 'linux64') {
+      installedManagedVersion = installed.record.browserVersion
       const inspected = await inspectLinuxExecutable(installed.executable, LINUX_BROWSERS.filter(entry => entry.product === 'chrome'))
       if (inspected?.matched && inspected.version) {
         discovered.push({
@@ -561,6 +567,23 @@ async function discoverLinuxBrowser(
     : undefined)
   const envIssues: BrowserEnvironmentIssue[] = [...baseIssues]
   if (primaryMissing?.length && !envIssues.includes('missing-shared-libraries')) envIssues.push('missing-shared-libraries')
+
+  const hasMissingLibraries = envIssues.includes('missing-shared-libraries')
+    || rejected.some(item => item.reason === 'missing-libraries')
+    || finalized.some(item => Boolean(item.missingLibraries?.length))
+  const needsSystemDepsCheck = sandboxReady && (
+    hasMissingLibraries
+    || isolationIssue === 'browser-policy-isolation-unavailable'
+    || (executablePath === undefined && installedManagedVersion !== MANAGED_BROWSER_VERSION)
+  )
+  const skipPackages = new Set<string>()
+  if (summary.chineseFonts === 'found') skipPackages.add('fonts-noto-cjk')
+  if (isolationIssue !== 'browser-policy-isolation-unavailable') skipPackages.add('bubblewrap')
+  if (summary.trustStore === 'readable') skipPackages.add('ca-certificates')
+  const systemDependencies = needsSystemDepsCheck
+    ? await probeLinuxAptDependencies({ distribution, skipPackages })
+    : undefined
+
   return {
     environment: {
       ...host,
@@ -577,6 +600,7 @@ async function discoverLinuxBrowser(
     baseIssues,
     interactive,
     ...(videoEnabled && media.target ? { selkies: media.target } : {}),
+    ...(systemDependencies ? { systemDependencies } : {}),
   }
 }
 

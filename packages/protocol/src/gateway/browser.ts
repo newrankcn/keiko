@@ -5,7 +5,7 @@ export type BrowserProduct = 'chrome' | 'edge' | 'chromium'
 export type BrowserDownloadSource = 'china' | 'global'
 
 /** 内置托管浏览器在线安装任务状态。 */
-export type BrowserInstallStatus = 'idle' | 'downloading' | 'verifying' | 'extracting' | 'failed'
+export type BrowserInstallStatus = 'idle' | 'downloading' | 'verifying' | 'extracting' | 'installing' | 'failed'
 
 /** 托管浏览器使用 Selkies 原生 Wayland + WebSocket 推流；保留字段以便协议版本校验与历史配置兼容。 */
 export type BrowserVideoBackend = 'selkies'
@@ -161,7 +161,44 @@ export interface BrowserEnvironmentDiagnostics {
 }
 
 /** 浏览器安装任务中的执行步骤；客户端不单独选择或安装各步骤。 */
-export type BrowserInstallComponent = 'chrome' | 'selkies'
+export type BrowserInstallComponent = 'dependencies' | 'chrome' | 'selkies'
+
+/**
+ * 按 Linux 发行版返回托管 Chrome 所需的固定 APT 系统依赖白名单（含共享库、中文字体、bwrap 与 xz）。
+ * Ubuntu 24+ 与 Debian 13+ 使用 64 位 time_t 过渡后的 t64 包名。
+ */
+export function resolveLinuxBrowserAptPackages(
+  distribution?: { readonly id: string; readonly versionId: string },
+): readonly string[] {
+  const distroId = distribution?.id?.toLowerCase() ?? ''
+  const versionMajor = Number((distribution?.versionId ?? '').split('.')[0])
+  const useT64 = (distroId === 'ubuntu' && Number.isFinite(versionMajor) && versionMajor >= 24)
+    || (distroId === 'debian' && Number.isFinite(versionMajor) && versionMajor >= 13)
+  return [
+    'libnss3',
+    'libnspr4',
+    useT64 ? 'libatk1.0-0t64' : 'libatk1.0-0',
+    useT64 ? 'libatk-bridge2.0-0t64' : 'libatk-bridge2.0-0',
+    useT64 ? 'libatspi2.0-0t64' : 'libatspi2.0-0',
+    useT64 ? 'libcups2t64' : 'libcups2',
+    'libdrm2',
+    'libxkbcommon0',
+    'libxcomposite1',
+    'libxdamage1',
+    'libxfixes3',
+    'libxrandr2',
+    'libgbm1',
+    useT64 ? 'libasound2t64' : 'libasound2',
+    'libpango-1.0-0',
+    'libcairo2',
+    'libwayland-client0',
+    'fontconfig',
+    'fonts-noto-cjk',
+    'bubblewrap',
+    'xz-utils',
+    'ca-certificates',
+  ]
+}
 
 /** 浏览器组件的统一安装状态；不暴露宿主路径或私有镜像 URL。 */
 export interface BrowserInstallStateView {

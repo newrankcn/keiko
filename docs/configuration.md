@@ -381,7 +381,7 @@ Linux x64 一键安装使用 Google Chrome 正式版，需 `/usr/bin/tar` 支持
 
 在线界面中切换的默认浏览器与下载源偏好持久化保存在 `<dataRoot>/config/browser.json`，修改后即时生效且无需重启 Gateway。通过工作台或设置页一键安装的内置 Chrome 稳定版保存在 `<dataRoot>/browser/installed/`（不纳入业务备份）。运行要求 Linux x64、受管浏览器与 Selkies 2.3.0（系统预装或页面安装）；Selkies 通过内置原生 Wayland 合成器提供隔离显示，无需 `Xvfb` 或 `FFmpeg`，也不复用已有桌面。客户端通过 HTTPS 或 localhost 访问并支持浏览器原生 WebCodecs H.264 解码。
 
-原先明确选择的浏览器不可用时，请修复该候选或重新选择。共享浏览器还须验证当前实例的隔离、扩展及内部管理页限制。默认 Gateway 只核验锁定版内置 Chrome，系统浏览器与自定义路径不可接管。已设置 `browser.executablePath` 时，须移除该覆盖并重启 Gateway 后再选择内置版本。非 root 运行账号需要宿主已有的非特权 `/usr/bin/bwrap`、可信 `/etc/opt` 及可用的用户和挂载命名空间；机器配置冲突时拒绝启动。安装按钮仅补齐 Chrome 与 Selkies。独立 Profile 和 Wayland 显示不构成策略隔离，配置中没有跳过验证的选项。详见[共享实例验证记录](./specs/managed-browser-platform-validation.md)。
+原先明确选择的浏览器不可用时，请修复该候选或重新选择。共享浏览器还须验证当前实例的隔离、扩展及内部管理页限制。默认 Gateway 只核验锁定版内置 Chrome，系统浏览器与自定义路径不可接管。已设置 `browser.executablePath` 时，须移除该覆盖并重启 Gateway 后再选择内置版本。非 root 运行账号需要宿主已有的非特权 `/usr/bin/bwrap`、可信 `/etc/opt` 及可用的用户和挂载命名空间；机器配置冲突时拒绝启动。APT 宿主具备非交互 `sudo -n` 时，安装按钮会自动补齐缺失的固定白名单系统依赖、Chrome 与 Selkies（无免密 `sudo` 或非 APT 宿主仅补齐 Chrome 与 Selkies）。独立 Profile 和 Wayland 显示不构成策略隔离，配置中没有跳过验证的选项。详见[共享实例验证记录](./specs/managed-browser-platform-validation.md)。
 
 码率不提供配置项。更新并重启 Gateway 后，应用在启动媒体进程、重连和观看人数变化时统一控制单路编码上限。总出口预算固定为 5 Mbps，扣除约 12% 的协议预留后按观看人数均分 4400 kbps，每路最多 2000 kbps。实际接收流量含测速填充等开销，可能短时超过编码上限。
 

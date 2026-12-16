@@ -1,5 +1,6 @@
 import type { BrowserStateView, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
 import { Badge } from '../../ui/badge.js'
+import { isBrowserInstalling } from './BrowserDiagnostics.js'
 
 /** 默认浏览器选择组件，在面板未运行态与浏览器设置页复用；展示已探测的候选，能否启动以 Gateway 的限制核验结果为准。 */
 export function BrowserSelector({
@@ -20,7 +21,7 @@ export function BrowserSelector({
 
   const { selection, status, install } = state
   const isRunning = ['starting', 'running', 'stopping'].includes(status)
-  const isInstalling = Boolean(install && ['downloading', 'verifying', 'extracting'].includes(install.status))
+  const isInstalling = isBrowserInstalling(install?.status)
   const disabled = !canOperate || busy || isRunning || isInstalling
   const selected = browsers.find(item => item.id === selection.browserId)
 

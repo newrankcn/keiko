@@ -7,7 +7,7 @@ import { Button } from '../../ui/button.js'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../../ui/dropdown-menu.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Textarea } from '../../ui/textarea.js'
-import { BrowserNotices, browserProcessLabels, isBrowserHostUnsupported } from './BrowserDiagnostics.js'
+import { BrowserNotices, browserProcessLabels, isBrowserHostUnsupported, isBrowserInstalling } from './BrowserDiagnostics.js'
 import { BrowserInstallCard } from './BrowserInstallCard.js'
 import { BrowserSelector } from './BrowserSelector.js'
 import { BrowserVideoStats } from './BrowserVideoStats.js'
@@ -39,7 +39,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   const { state, writer, connected, busy, error, cursor, canvas, painted } = browser
   const running = state?.status === 'running'
   const captureUnsupported = isBrowserHostUnsupported(state?.environment)
-  const installing = Boolean(state && ['downloading', 'verifying', 'extracting'].includes(state.install.status))
+  const installing = isBrowserInstalling(state?.install.status)
   const page = state?.page
   const [menuOpen, setMenuOpen] = useState(false)
   const [showPaste, setShowPaste] = useState(false)

@@ -20,7 +20,7 @@
 Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chrome**、**Microsoft Edge** 与 **Chromium**（136 及以上版本），并同时支持在工作台或「设置 → 连接与扩展 → 浏览器」中**一键在线安装内置 Chrome（Linux x64 为 Google Chrome 正式版）**到 `<dataRoot>/browser/installed/`，无需用户先登录服务器手动下载安装浏览器。
 
 - **下载源**：Linux x64 默认从 [Keiko 国内镜像](https://niop-github-obj.newrank.cn/keiko/mirror/chrome/google-chrome-stable_159.0.8154.58-1_amd64.deb) 下载固定版本；开关同时控制 Chrome 与 Selkies，单独补齐显示组件时也可切换。关闭后分别从 Google 软件仓库和 GitHub 官方发布页下载。自定义 `browser.downloadBaseUrl` 优先，Linux 镜像根下直接存放 `google-chrome-stable_159.0.8154.58-1_amd64.deb` 和 `selkies-2.3.0-x86_64`。仅 Linux x64 Gateway 支持在线安装。
-- **安装与切换**：Gateway 校验大小和 SHA-256 后，用支持 xz 的 `/usr/bin/tar`（GNU tar 需要 `xz`）只提取 DEB 的 `opt/google/chrome`，不执行系统安装脚本。已有安装不会自动替换；停止共享浏览器后点击「切换至 159.0.8154.58」才会替换已安装版本。系统浏览器可检测，但无法通过当前共享限制核验。未指定自定义路径时，安装器会为不受支持的系统候选提供内置 Chrome。只有本次安装了 Chrome 且重新探测到内置候选时，才会自动选择它。仅补装显示组件时不会切换浏览器。可在「状态与诊断」对照内置安装记录、下次启动目标和共享限制。
+- **安装与切换**：在具备非交互免密 `sudo -n` 授权的 Debian/Ubuntu 宿主上，点击「安装浏览器」时，Gateway 会先通过固定白名单执行 `sudo -n apt-get update` 与非交互 `apt-get install`，自动补齐缺失的浏览器共享库、中文字体、`bubblewrap` 与 `xz-utils`（无需进入终端）；无免密 `sudo` 或非 APT 发行版则继续提供手动安装命令兜底。Gateway 校验大小和 SHA-256 后，用支持 xz 的 `/usr/bin/tar`（GNU tar 需要 `xz`）只提取 DEB 的 `opt/google/chrome`，不执行系统安装脚本。已有安装不会自动替换；停止共享浏览器后点击「切换至 159.0.8154.58」才会替换已安装版本。系统浏览器可检测，但无法通过当前共享限制核验。未指定自定义路径时，安装器会为不受支持的系统候选提供内置 Chrome。只有本次安装了 Chrome（或补齐系统依赖且尚未指定偏好）且重新探测到内置候选时，才会自动选择它。仅补装显示组件时不会切换浏览器。卸载内置浏览器不会移除系统级 APT 依赖包。可在「状态与诊断」对照内置安装记录、下次启动目标和共享限制。
 - Gateway 先拉起 Selkies 原生 Wayland 合成器及内置单应用锁定窗口管理器（`--wm=true --desktop=false|locked --wm-maximize=true|locked --wm-decorations=false --wm-menus=false --wm-keybinds=false`，独占私有 `0700` 目录下的 `wayland-0`），再以 `--ozone-platform=wayland --start-maximized` 启动原生有界面浏览器；停止时先关闭浏览器落盘 Profile，再停止合成器。即使宿主已有桌面，也不会复用现有的 `DISPLAY` 或 `WAYLAND_DISPLAY`。默认 Profile 位于 `<dataRoot>/browser/profile`，Edge 使用 `<dataRoot>/browser/profile-edge`。正常重启或卸载内置浏览器不会主动删除 Profile。重建容器须复用原数据卷、运行身份和浏览器候选；站点仍可能要求重新登录。选择与下载源偏好保存在 `<dataRoot>/config/browser.json`。
 
 ## 设置
@@ -37,7 +37,7 @@ Keiko 会自动探测 Gateway 宿主机已安装且通过校验的 **Google Chro
 
 | Gateway 平台 | 当前支持情况 |
 | --- | --- |
-| Linux x64（如 Ubuntu 24.04 LTS amd64） | 使用普通非 root 账号。请在线安装并选择锁定版内置 Chrome；主机需有非特权 `/usr/bin/bwrap`、可信 `/etc/opt` 和可用的用户及挂载命名空间。点击「安装浏览器」可一并补齐 Selkies 2.3.0。仍需补齐浏览器共享库，建议安装中文字体 `fonts-noto-cjk`。目标 LXC 环境下的原生 Wayland 与动态 resize 仍待实机验收。 |
+| Linux x64（如 Ubuntu 24.04 LTS amd64） | 使用普通非 root 账号。请在线安装并选择锁定版内置 Chrome；主机需有非特权 `/usr/bin/bwrap`、可信 `/etc/opt` 和可用的用户及挂载命名空间。点击「安装浏览器」可一并补齐 Selkies 2.3.0；在具备免密 `sudo -n` 的 APT 宿主上会自动通过固定白名单安装缺失的共享库、中文字体、`bubblewrap` 与 `xz-utils`，否则按界面提示手动安装。目标 LXC 环境下的原生 Wayland 与动态 resize 仍待实机验收。 |
 | macOS、Windows、Linux 非 x64 | Gateway 不支持安装或启动托管浏览器，设置页仍可卸载旧版内置浏览器。可作为客户端连接 Linux x64 Gateway。 |
 
 安装后可用「重新检测」刷新宿主状态。升级时请同步更新 Gateway 和工作台。显式设置 `browser.executablePath` 后只检查该路径，修改设置须重启 Gateway。详见[配置参考](./configuration.md#托管浏览器)。

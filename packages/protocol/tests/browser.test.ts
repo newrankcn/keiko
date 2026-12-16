@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  BROWSER_VIEWPORT_DEFAULT, isBrowserCursorImage, normalizeBrowserViewport,
+  BROWSER_VIEWPORT_DEFAULT, isBrowserCursorImage, normalizeBrowserViewport, resolveLinuxBrowserAptPackages,
 } from '../src/gateway/browser.js'
 import { GATEWAY_HTTP_ERRORS, getGatewayHttpErrorName } from '../src/gateway/response.js'
 
@@ -37,5 +37,25 @@ describe('Browser protocol', () => {
     expect(getGatewayHttpErrorName(52406)).toBe('BROWSER_PAGE_CHANGED')
     expect(GATEWAY_HTTP_ERRORS.BROWSER_INSTALL_FAILED).toMatchObject({ code: 52409, status: 500 })
     expect(getGatewayHttpErrorName(52409)).toBe('BROWSER_INSTALL_FAILED')
+  })
+
+  it('resolves canonical APT browser dependency packages across Ubuntu 24+ t64 and older Debian/Ubuntu', () => {
+    const ubuntu24 = resolveLinuxBrowserAptPackages({ id: 'ubuntu', versionId: '24.04' })
+    expect(ubuntu24).toContain('libasound2t64')
+    expect(ubuntu24).toContain('libatk1.0-0t64')
+    expect(ubuntu24).toContain('libatk-bridge2.0-0t64')
+    expect(ubuntu24).toContain('libatspi2.0-0t64')
+    expect(ubuntu24).toContain('libcups2t64')
+    expect(ubuntu24).toContain('bubblewrap')
+    expect(ubuntu24).toContain('xz-utils')
+    expect(ubuntu24).toContain('fonts-noto-cjk')
+
+    const debian12 = resolveLinuxBrowserAptPackages({ id: 'debian', versionId: '12' })
+    expect(debian12).toContain('libasound2')
+    expect(debian12).toContain('libatk1.0-0')
+    expect(debian12).toContain('libatk-bridge2.0-0')
+    expect(debian12).toContain('libatspi2.0-0')
+    expect(debian12).toContain('libcups2')
+    expect(debian12).not.toContain('libasound2t64')
   })
 })

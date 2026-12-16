@@ -1,9 +1,15 @@
 import { useState } from 'react'
 import { Check, Copy } from 'lucide-react'
+import { resolveLinuxBrowserAptPackages } from '@keiko/protocol/gateway'
 import type {
-  BrowserEnvironmentDiagnostics, BrowserEnvironmentIssue, BrowserProduct, BrowserStateView,
+  BrowserEnvironmentDiagnostics, BrowserEnvironmentIssue, BrowserInstallStatus, BrowserProduct, BrowserStateView,
 } from '@keiko/protocol/gateway'
 import { Button } from '../../ui/button.js'
+
+/** 判断内置浏览器组件或系统依赖是否正处于安装中。 */
+export function isBrowserInstalling(status: BrowserInstallStatus | undefined): boolean {
+  return status === 'downloading' || status === 'verifying' || status === 'extracting' || status === 'installing'
+}
 
 const platformNames = { darwin: 'macOS', win32: 'Windows', linux: 'Linux', other: '其他平台' }
 
@@ -53,34 +59,24 @@ const RPM_DISTROS = new Set(['rhel', 'centos', 'rocky', 'almalinux', 'fedora', '
 
 /**
  * 依据 Linux 发行版与缺失诊断生成一行可复制的系统依赖安装命令。
- * 仅覆盖明确的宿主机前置依赖（浏览器动态共享库与中文字体），不做隐式运行时兼容。
+ * 与 Gateway 自动安装的固定包白名单保持一致，供无自动安装能力时兜底使用。
  */
 export function buildLinuxDependencyCommand(environment: BrowserEnvironmentDiagnostics): string | null {
   if (environment.platform !== 'linux') return null
   if (!environment.issues.includes('missing-shared-libraries')) return null
 
   const distroId = environment.distribution?.id?.toLowerCase() ?? ''
-  const versionMajor = Number((environment.distribution?.versionId ?? '').split('.')[0])
 
   if (RPM_DISTROS.has(distroId)) {
     const packages = [
       'nss', 'nspr', 'atk', 'at-spi2-atk', 'cups-libs', 'libdrm', 'libxkbcommon',
       'libXcomposite', 'libXdamage', 'libXfixes', 'libXrandr', 'mesa-libgbm',
-      'alsa-lib', 'pango', 'cairo', 'google-noto-sans-cjk-ttc-fonts',
+      'alsa-lib', 'pango', 'cairo', 'google-noto-sans-cjk-ttc-fonts', 'bubblewrap', 'xz',
     ]
     return `sudo dnf install -y ${packages.join(' ')}`
   }
 
-  const alsaPkg = (distroId === 'ubuntu' && Number.isFinite(versionMajor) && versionMajor >= 24)
-    || (distroId === 'debian' && Number.isFinite(versionMajor) && versionMajor >= 13)
-    ? 'libasound2t64'
-    : 'libasound2'
-  const packages = [
-    'libnss3', 'libnspr4', 'libatk1.0-0', 'libatk-bridge2.0-0', 'libcups2',
-    'libdrm2', 'libxkbcommon0', 'libxcomposite1', 'libxdamage1', 'libxfixes3',
-    'libxrandr2', 'libgbm1', alsaPkg, 'libpango-1.0-0', 'libcairo2', 'fonts-noto-cjk',
-  ]
-  return `sudo apt-get update && sudo apt-get install -y ${packages.join(' ')}`
+  return `sudo apt-get update && sudo apt-get install -y ${resolveLinuxBrowserAptPackages(environment.distribution).join(' ')}`
 }
 
 const versionFailures = { timeout: '版本探测超时', empty: '版本命令无输出', failed: '版本探测失败' } as const
@@ -97,10 +93,18 @@ export function BrowserNotices({ state, detailed = false }: { state: BrowserStat
   if (!environment || isBrowserHostUnsupported(environment)) return null
   const interrupted = lifecycle?.reason === 'browser-interrupted' || lifecycle?.reason === 'selkies-interrupted'
   const blocked = state.status === 'unavailable' || state.status === 'running' || lifecycle?.reason === 'policy-lost'
+  const notices: Array<{ readonly key: string; readonly text: string }> = []
+  const seen = new Set<string>()
+  for (const issue of environment.issues) {
+    const autoInstallable = (state.install.pending?.includes('selkies') && (issue === 'selkies-not-found' || issue === 'selkies-version-unsupported'))
+      || (state.install.pending?.includes('dependencies') && (issue === 'missing-shared-libraries' || issue === 'browser-policy-isolation-unavailable'))
+    const text = autoInstallable ? '请点击「安装浏览器」自动完成安装。' : issueLabels[issue]
+    if (seen.has(text)) continue
+    seen.add(text)
+    notices.push({ key: issue, text })
+  }
   return <>
-    {environment.issues.map(issue => <p key={issue}>{state.install.pending?.includes('selkies') && (issue === 'selkies-not-found' || issue === 'selkies-version-unsupported')
-      ? '缺少显示组件，可通过浏览器安装入口自动补齐。'
-      : issueLabels[issue]}</p>)}
+    {notices.map(item => <p key={item.key}>{item.text}</p>)}
     {environment.browser && !environment.issues.some(issue => issue.startsWith('browser-policy-') || issue === 'browser-restriction-verifier-unavailable') && (restrictions === 'unsupported'
       ? <p>{state.selection.browserId === 'custom'
         ? '自定义路径不支持共享限制。请联系管理员移除 browser.executablePath 配置并重启 Gateway，再选择内置 Chrome。'
@@ -167,6 +171,7 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
   }
   const hasH264 = videoCodecs.includes('h264')
   const supportsManagedInstall = state.install.supported
+  const canAutoInstallDeps = Boolean(supportsManagedInstall && state.install.pending?.includes('dependencies'))
   const linuxCommand = buildLinuxDependencyCommand(environment)
 
   const copyCommand = (command: string | null) => {
@@ -193,7 +198,7 @@ export function BrowserEnvironmentDetails({ state }: { state: BrowserStateView }
         缺失共享库：<code className="text-foreground">{missingLibraries.join(', ')}</code>
       </p>
     )}
-    {linuxCommand && (
+    {linuxCommand && !canAutoInstallDeps && (
       <div className="space-y-1.5 rounded-lg border border-border bg-muted/40 p-2.5">
         <div className="flex items-center justify-between gap-2">
           <span className="font-medium text-foreground">请在 Gateway 主机安装以下必需系统依赖后点击「重新检测」：</span>

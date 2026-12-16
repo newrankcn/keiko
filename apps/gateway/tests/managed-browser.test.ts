@@ -921,4 +921,132 @@ describe('ManagedBrowser lifecycle', () => {
     await loggedBrowser.stop()
     expect(logEntries).toEqual([])
   })
+
+  it('installs missing Linux APT system dependencies first before Chrome and recovers existing Chrome-only installs', async () => {
+    const base = fixture(defaultSelkies)
+    const artifact = resolveManagedBrowserCatalogTarget('linux', 'x64')!
+    const candidate = {
+      id: 'managed-chrome', product: 'chrome' as const, name: '内置 Chrome（托管）',
+      version: artifact.version, isSystemDefault: false, managed: true, libraries: 'checked' as const,
+    }
+    const record = {
+      version: 1 as const, product: 'chrome' as const, browserVersion: artifact.version,
+      platform: artifact.platform, relativeExecutable: artifact.relativeExecutable,
+      sha256: artifact.sha256, installedAt: '2026-12-16T00:00:00.000Z',
+    }
+    const depTarget = {
+      sudoPath: '/usr/bin/sudo',
+      aptGetPath: '/usr/bin/apt-get',
+      envPath: '/usr/bin/env',
+      packages: ['libgbm1', 'libasound2t64', 'fonts-noto-cjk'],
+    }
+    let depsInstalled = false
+    const order: string[] = []
+    const installSystemDependencies = vi.fn(async (target) => {
+      expect(target).toEqual(depTarget)
+      order.push('dependencies')
+      depsInstalled = true
+    })
+    const install = vi.fn(async () => { order.push('chrome'); return record })
+
+    // 模拟截图场景：内置 Chrome 与 Selkies 已装好，但缺少系统共享库且主机支持免密 sudo。
+    const managed = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), {}, {
+      resolveCatalogTarget: () => artifact,
+      restrictionVerifier: mockRestrictionVerifier,
+      launch: base.launch,
+      install,
+      installSystemDependencies,
+      readInstalled: () => ({ record, executable: fixtureExecutable }),
+      discover: async () => ({
+        selkies: { executable: '/example/selkies' },
+        environment: {
+          platform: 'linux', arch: 'x64', osVersion: '6.8.0',
+          distribution: { id: 'ubuntu', versionId: '24.04' },
+          selkies: { version: '2.3.0', maxBitrateKbps: 5000 },
+          browser: depsInstalled ? { product: 'chrome', version: artifact.version } : null,
+          browsers: depsInstalled ? [candidate] : [],
+          videoCodecs: ['h264'],
+          ...(depsInstalled ? {} : { missingLibraries: ['libgbm.so.1', 'libasound.so.2'] }),
+          issues: depsInstalled ? [] : ['missing-shared-libraries'],
+        },
+        candidates: depsInstalled ? [{ view: candidate, executable: fixtureExecutable }] : [],
+        baseIssues: depsInstalled ? [] : ['missing-shared-libraries'],
+        interactive: true,
+        ...(depsInstalled ? {} : { systemDependencies: depTarget }),
+      }),
+    })
+    fixtures.add({ browser: managed, dispose: () => undefined })
+
+    const before = await managed.detect()
+    expect(before.status).toBe('unavailable')
+    expect(before.install).toMatchObject({
+      supported: true,
+      pending: ['dependencies'],
+      targetBytes: null,
+      installedVersion: artifact.version,
+    })
+
+    const started = await managed.install()
+    expect(started.install).toMatchObject({
+      status: 'installing',
+      component: 'dependencies',
+      progress: null,
+      downloadedBytes: null,
+      totalBytes: null,
+    })
+    await vi.waitFor(() => expect(managed.state.install.status).toBe('idle'))
+    expect(order).toEqual(['dependencies'])
+    expect(installSystemDependencies).toHaveBeenCalledOnce()
+    expect(install).not.toHaveBeenCalled()
+    expect(managed.state.status).toBe('stopped')
+    expect(managed.state.selection).toEqual({ browserId: 'managed-chrome' })
+    expect(managed.state.install.pending).toEqual([])
+  })
+
+  it('marks dependencies installation failed when shared libraries remain missing after apt-get', async () => {
+    const base = fixture(defaultSelkies)
+    const artifact = resolveManagedBrowserCatalogTarget('linux', 'x64')!
+    const record = {
+      version: 1 as const, product: 'chrome' as const, browserVersion: artifact.version,
+      platform: artifact.platform, relativeExecutable: artifact.relativeExecutable,
+      sha256: artifact.sha256, installedAt: '2026-12-16T00:00:00.000Z',
+    }
+    const depTarget = {
+      sudoPath: '/usr/bin/sudo',
+      aptGetPath: '/usr/bin/apt-get',
+      packages: ['libgbm1'],
+    }
+    const managed = new ManagedBrowser(resolveStoragePaths({ dataRoot: base.dataRoot }), {}, {
+      resolveCatalogTarget: () => artifact,
+      launch: base.launch,
+      installSystemDependencies: vi.fn(async () => undefined),
+      readInstalled: () => ({ record, executable: fixtureExecutable }),
+      discover: async () => ({
+        selkies: { executable: '/example/selkies' },
+        environment: {
+          platform: 'linux', arch: 'x64', osVersion: '6.8.0',
+          distribution: { id: 'ubuntu', versionId: '24.04' },
+          selkies: { version: '2.3.0', maxBitrateKbps: 5000 },
+          browser: null,
+          browsers: [],
+          videoCodecs: ['h264'],
+          missingLibraries: ['libcustom-unknown.so.1'],
+          issues: ['missing-shared-libraries'],
+        },
+        candidates: [],
+        baseIssues: ['missing-shared-libraries'],
+        interactive: true,
+        systemDependencies: depTarget,
+      }),
+    })
+    fixtures.add({ browser: managed, dispose: () => undefined })
+
+    await managed.install()
+    await vi.waitFor(() => expect(managed.state.install.status).toBe('failed'))
+    expect(managed.state.install).toMatchObject({
+      status: 'failed',
+      component: 'dependencies',
+      errorCode: 'BROWSER_INSTALL_FAILED',
+    })
+  })
 })

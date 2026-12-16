@@ -521,6 +521,11 @@ describe('托管浏览器输入合并与编解码协商', () => {
       issues: ['missing-shared-libraries'],
     })
     expect(ubuntuFull).toContain('libasound2t64')
+    expect(ubuntuFull).toContain('libatk1.0-0t64')
+    expect(ubuntuFull).toContain('libatk-bridge2.0-0t64')
+    expect(ubuntuFull).toContain('libatspi2.0-0t64')
+    expect(ubuntuFull).toContain('libcups2t64')
+    expect(ubuntuFull).toContain('bubblewrap')
     expect(ubuntuFull).toContain('libnss3')
     expect(ubuntuFull).toContain('fonts-noto-cjk')
     expect(ubuntuFull).not.toContain('xvfb')
@@ -549,5 +554,80 @@ describe('托管浏览器输入合并与编解码协商', () => {
     expect(rocky).toContain('google-noto-sans-cjk-ttc-fonts')
     expect(rocky).not.toContain('Xvfb')
     expect(rocky).not.toContain('ffmpeg')
+  })
+
+  it('支持自动安装系统依赖时统一显示安装浏览器，失败直接提示浏览器安装失败且不暴露终端命令', () => {
+    const baseState = {
+      status: 'unavailable',
+      videoBackend: 'selkies',
+      selection: { browserId: null },
+      owner: { kind: 'idle', epoch: 0 },
+      page: { epoch: 0, viewport: null },
+      viewerCount: 0,
+      environment: {
+        platform: 'linux', arch: 'x64', osVersion: '6.8',
+        distribution: { id: 'ubuntu', versionId: '24.04' },
+        browser: null, browsers: [], videoCodecs: ['h264'],
+        missingLibraries: ['libgbm.so.1', 'libasound.so.2'],
+        issues: ['missing-shared-libraries', 'browser-policy-isolation-unavailable'],
+      },
+      install: {
+        status: 'idle',
+        pending: ['dependencies'],
+        managed: true,
+        source: 'china',
+        customSourceConfigured: false,
+        supported: true,
+        targetVersion: '159.0.8154.58',
+        targetBytes: null,
+        installedVersion: '159.0.8154.58',
+        progress: null,
+        downloadedBytes: null,
+        totalBytes: null,
+        errorCode: null,
+      },
+    } as BrowserStateView
+
+    const autoDetails = renderToStaticMarkup(createElement(BrowserEnvironmentDetails, { state: baseState }))
+    expect(autoDetails).toContain('安装浏览器')
+    expect(autoDetails).not.toContain('sudo apt-get update')
+
+    const autoCard = renderToStaticMarkup(createElement(BrowserInstallCard, {
+      state: baseState, canOperate: true, busy: false, onInstall: vi.fn(), onCancelInstall: vi.fn(), onUninstall: vi.fn(),
+    }))
+    expect(autoCard).toContain('安装浏览器')
+    expect(autoCard).not.toContain('补齐浏览器组件')
+    expect(autoCard).not.toContain('待补齐')
+    expect(autoCard).not.toContain('内置 Chrome 已安装')
+    expect(autoCard).not.toContain('使用国内镜像源')
+
+    const installingCard = renderToStaticMarkup(createElement(BrowserInstallCard, {
+      state: {
+        ...baseState,
+        install: { ...baseState.install, status: 'installing', component: 'dependencies' },
+      },
+      canOperate: true, busy: false, onInstall: vi.fn(), onCancelInstall: vi.fn(), onUninstall: vi.fn(),
+    }))
+    expect(installingCard).toContain('正在安装浏览器…')
+
+    const failedState: BrowserStateView = {
+      ...baseState,
+      install: { ...baseState.install, status: 'failed', component: 'dependencies', errorCode: 'BROWSER_INSTALL_FAILED' },
+    }
+    const failedCard = renderToStaticMarkup(createElement(BrowserInstallCard, {
+      state: failedState, canOperate: true, busy: false, onInstall: vi.fn(), onCancelInstall: vi.fn(), onUninstall: vi.fn(),
+    }))
+    expect(failedCard).toContain('浏览器安装失败（BROWSER_INSTALL_FAILED）')
+    expect(failedCard).toContain('重试安装')
+    expect(failedCard).not.toContain('系统依赖安装失败')
+
+    const failedDetails = renderToStaticMarkup(createElement(BrowserEnvironmentDetails, { state: failedState }))
+    expect(failedDetails).not.toContain('sudo apt-get update')
+
+    // 无自动安装能力（例如无免密 sudo）时仍保留手动命令兜底。
+    const manualDetails = renderToStaticMarkup(createElement(BrowserEnvironmentDetails, {
+      state: { ...baseState, install: { ...baseState.install, pending: [] } },
+    }))
+    expect(manualDetails).toContain('sudo apt-get update')
   })
 })

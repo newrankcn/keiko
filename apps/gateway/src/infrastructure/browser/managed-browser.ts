@@ -29,6 +29,8 @@ import { readBrowserPreferences, resolveBrowserPreferencesFile, writeBrowserPref
 import type { BrowserPreferences } from './preferences.js'
 import { BrowserProfileBlockedError, launchManagedBrowser, managedProfileBlocked } from './process.js'
 import type { BrowserDiagnosticLogger, LaunchManagedBrowserOptions, OwnedBrowserProcess } from './process.js'
+import { installLinuxAptDependencies } from './system-dependencies.js'
+import type { LinuxAptDependencyTarget } from './system-dependencies.js'
 
 const MAX_STATUS_SUBSCRIBERS = 32
 const BROWSER_ID = /^[a-z0-9_-]{1,64}$/
@@ -58,6 +60,7 @@ export interface ManagedBrowserHost {
   readonly readInstalled?: (installPath: string) => InstalledManagedBrowserInfo | null
   readonly install?: (options: InstallManagedBrowserOptions) => Promise<InstalledManagedBrowserRecord>
   readonly installSelkies?: typeof installManagedSelkies
+  readonly installSystemDependencies?: typeof installLinuxAptDependencies
   readonly uninstall?: (installPath: string) => void
 }
 
@@ -116,6 +119,7 @@ export class ManagedBrowser {
   private installStatus: BrowserInstallStatus = 'idle'
   private installSource: BrowserDownloadSource
   private installComponent: BrowserInstallComponent = 'chrome'
+  private pendingSystemDependencies?: LinuxAptDependencyTarget
   private managedDisplay = false
   private installedVersion: string | null = null
   private installProgress: number | null = null
@@ -235,14 +239,16 @@ export class ManagedBrowser {
       downloadSource: this.installSource,
     })
     const controller = new AbortController()
+    const depTarget = this.pendingSystemDependencies
+    const totalBytes = this.installBytes(artifact, plan)
     this.installAbort = controller
-    this.installComponent = plan[0]
-    this.installStatus = 'downloading'
-    this.installProgress = 0
-    this.installDownloadedBytes = 0
-    this.installTotalBytes = this.installBytes(artifact, plan)
+    this.installComponent = plan[0]!
+    this.installStatus = plan[0] === 'dependencies' ? 'installing' : 'downloading'
+    this.installProgress = plan[0] === 'dependencies' ? null : 0
+    this.installDownloadedBytes = plan[0] === 'dependencies' ? null : 0
+    this.installTotalBytes = totalBytes > 0 ? totalBytes : null
     this.installErrorCode = null
-    this.installing = Promise.resolve().then(() => this.runInstall(artifact, plan, controller)).finally(() => {
+    this.installing = Promise.resolve().then(() => this.runInstall(artifact, plan, depTarget, controller)).finally(() => {
       if (this.installAbort === controller) this.installAbort = undefined
       this.installing = undefined
     })
@@ -371,9 +377,12 @@ export class ManagedBrowser {
     this.preferences = next
   }
 
-  /** 复用已检测到的兼容浏览器与显示服务；显式路径只允许管理员修正。 */
+  /** 复用已检测到的兼容浏览器与显示服务；Linux APT 宿主机具备免密 sudo 时优先补齐缺失系统依赖。 */
   private installPlan(target: ManagedBrowserArtifact): BrowserInstallComponent[] {
     const steps: BrowserInstallComponent[] = []
+    if (target.platform === 'linux64' && this.pendingSystemDependencies?.packages.length) {
+      steps.push('dependencies')
+    }
     const needsChrome = this.installedVersion === null
       ? !this.environment?.browsers.length || this.restrictions === 'unsupported' : this.installedVersion !== target.version
     if (!this.settings.executablePath && needsChrome) steps.push('chrome')
@@ -385,14 +394,19 @@ export class ManagedBrowser {
   }
 
   private installBytes(target: ManagedBrowserArtifact, steps: readonly BrowserInstallComponent[]): number {
-    return steps.reduce((sum, step) => sum + (step === 'chrome' ? target.size : SELKIES_ARTIFACT.size), 0)
+    return steps.reduce((sum, step) => {
+      if (step === 'chrome') return sum + target.size
+      if (step === 'selkies') return sum + SELKIES_ARTIFACT.size
+      return sum
+    }, 0)
   }
 
   private installSnapshot(): BrowserInstallStateView {
     const target = this.resolveCatalogTarget()
     const supported = this.settings.enabled !== false && target !== null && (!this.settings.executablePath
-      || (target.platform === 'linux64' && !this.settings.selkies?.executablePath))
+      || (target.platform === 'linux64' && (!this.settings.selkies?.executablePath || Boolean(this.pendingSystemDependencies?.packages.length))))
     const pending = supported ? this.installPlan(target) : []
+    const plannedBytes = supported && pending.length ? this.installBytes(target, pending) : 0
     return {
       status: this.installStatus,
       ...(this.installStatus !== 'idle' ? { component: this.installComponent } : {}),
@@ -402,7 +416,7 @@ export class ManagedBrowser {
       customSourceConfigured: this.settings.downloadBaseUrl !== undefined,
       supported,
       targetVersion: supported && !this.settings.executablePath ? target.version : null,
-      targetBytes: this.installTotalBytes ?? (supported && pending.length ? this.installBytes(target, pending) : null),
+      targetBytes: this.installTotalBytes ?? (plannedBytes > 0 ? plannedBytes : null),
       installedVersion: this.installedVersion,
       progress: this.installProgress,
       downloadedBytes: this.installDownloadedBytes,
@@ -415,16 +429,31 @@ export class ManagedBrowser {
   private async runInstall(
     artifact: ManagedBrowserArtifact,
     steps: readonly BrowserInstallComponent[],
+    depTarget: LinuxAptDependencyTarget | undefined,
     controller: AbortController,
   ): Promise<void> {
     const { signal } = controller
     const total = this.installBytes(artifact, steps)
     let completed = 0
+    let completedSteps = 0
     let lastPublishedAt = performance.now()
     let lastPublishedPercent = 0
     try {
       for (const step of steps) {
         signal.throwIfAborted()
+        if (step === 'dependencies') {
+          if (!depTarget?.packages.length) throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
+          this.installComponent = 'dependencies'
+          this.installStatus = 'installing'
+          this.installProgress = null
+          this.installDownloadedBytes = null
+          this.publish()
+          const installDeps = this.host.installSystemDependencies ?? installLinuxAptDependencies
+          await installDeps(depTarget, { signal, logger: this.logger })
+          completedSteps += 1
+          signal.throwIfAborted()
+          continue
+        }
         const size = step === 'chrome' ? artifact.size : SELKIES_ARTIFACT.size
         const onProgress = (event: BrowserInstallProgressEvent) => {
           if (signal.aborted) return
@@ -432,7 +461,7 @@ export class ManagedBrowser {
           this.installComponent = step
           this.installStatus = event.status
           this.installDownloadedBytes = completed + (event.downloadedBytes ?? size)
-          this.installProgress = Math.floor(this.installDownloadedBytes * 100 / total)
+          this.installProgress = total > 0 ? Math.floor(this.installDownloadedBytes * 100 / total) : 100
           const now = performance.now()
           if (phaseChanged || this.installProgress - lastPublishedPercent >= INSTALL_PROGRESS_MIN_DELTA
             || now - lastPublishedAt >= INSTALL_PROGRESS_PUBLISH_MS) {
@@ -457,12 +486,21 @@ export class ManagedBrowser {
           this.installedVersion = record.browserVersion
         }
         completed += size
+        completedSteps += 1
         signal.throwIfAborted()
       }
       const found = await this.probe()
       signal.throwIfAborted()
-      if (steps.includes('selkies') && !found.selkies) throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
-      if (steps.includes('chrome') && found.candidates.some(item => item.view.id === MANAGED_BROWSER_CANDIDATE_ID)) {
+      if (steps.includes('dependencies') && found.environment.issues.includes('missing-shared-libraries')) {
+        this.installComponent = 'dependencies'
+        throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
+      }
+      if (steps.includes('selkies') && !found.selkies) {
+        this.installComponent = 'selkies'
+        throw new BrowserAccessError('BROWSER_INSTALL_FAILED')
+      }
+      if ((steps.includes('chrome') || (steps.includes('dependencies') && !this.preferences?.browserId && this.installedVersion === artifact.version))
+        && found.candidates.some(item => item.view.id === MANAGED_BROWSER_CANDIDATE_ID)) {
         this.savePreferences({ browserId: MANAGED_BROWSER_CANDIDATE_ID, downloadSource: this.installSource })
       }
       this.status = this.applyDiscovery(found).target ? 'stopped' : 'unavailable'
@@ -471,7 +509,7 @@ export class ManagedBrowser {
       const failedStep = this.installComponent
       this.resetInstallState()
       this.installedVersion = this.readInstalled()?.record.browserVersion ?? null
-      if (completed && !this.draining) {
+      if (completedSteps > 0 && !this.draining) {
         const found = await this.probe().catch(() => null)
         if (found) this.status = this.applyDiscovery(found).target ? 'stopped' : 'unavailable'
       }
@@ -502,6 +540,7 @@ export class ManagedBrowser {
 
   /** 离线只判断能否进入验证阶段，实际生效结果严格绑定到启动后的进程。 */
   private applyDiscovery(found: BrowserDiscovery) {
+    this.pendingSystemDependencies = found.systemDependencies?.packages.length ? found.systemDependencies : undefined
     const resolved = resolveBrowserSelection(found, this.settings.executablePath ? {} : this.preferredSelection())
     // 未安装时同样报告宿主能力，避免用户反复安装组件来解决策略验证问题。
     const { environment } = resolved

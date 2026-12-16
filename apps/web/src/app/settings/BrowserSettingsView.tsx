@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import type { BrowserStateView, InstallManagedBrowserInput, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
 import { Globe } from 'lucide-react'
 import { useAuth } from '../../features/auth/usePermission.js'
-import { BrowserEnvironmentDetails, browserProcessLabels, isBrowserHostUnsupported } from '../../features/managed-browser/BrowserDiagnostics.js'
+import { BrowserEnvironmentDetails, browserProcessLabels, isBrowserHostUnsupported, isBrowserInstalling } from '../../features/managed-browser/BrowserDiagnostics.js'
 import { BrowserInstallCard } from '../../features/managed-browser/BrowserInstallCard.js'
 import { BrowserSelector } from '../../features/managed-browser/BrowserSelector.js'
 import { gatewayClient, isGatewayAuthenticationError } from '../../models/gateway/api.js'
@@ -81,7 +81,7 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
     void runMutation(() => gatewayClient.uninstallManagedBrowser(), '无法卸载内置浏览器。')
 
   const disabledByConfig = state?.status === 'unavailable' && !state.environment
-  const installing = Boolean(state && ['downloading', 'verifying', 'extracting'].includes(state.install.status))
+  const installing = isBrowserInstalling(state?.install.status)
   const captureUnsupported = isBrowserHostUnsupported(state?.environment)
   const canDetect = Boolean(state && !disabledByConfig && !installing && !['starting', 'running', 'stopping'].includes(state.status))
   const statusLabel = state ? (disabledByConfig ? '已停用' : browserProcessLabels[captureUnsupported ? 'unsupported' : state.status])

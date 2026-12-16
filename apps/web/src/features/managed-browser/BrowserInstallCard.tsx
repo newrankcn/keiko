@@ -3,7 +3,7 @@ import { Download, Loader2, Trash2, X } from 'lucide-react'
 import type { BrowserDownloadSource, BrowserStateView, InstallManagedBrowserInput } from '@keiko/protocol/gateway'
 import { Badge } from '../../ui/badge.js'
 import { Button } from '../../ui/button.js'
-import { isBrowserHostUnsupported } from './BrowserDiagnostics.js'
+import { isBrowserHostUnsupported, isBrowserInstalling } from './BrowserDiagnostics.js'
 
 function formatMiB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
@@ -38,26 +38,28 @@ export function BrowserInstallCard({
   const managed = install.managed ?? (install.installedVersion !== null)
   const pending = !state.environment || isBrowserHostUnsupported(state.environment) ? []
     : install.pending ?? (install.supported && install.installedVersion !== install.targetVersion ? ['chrome'] : [])
-  const installing = ['downloading', 'verifying', 'extracting'].includes(install.status)
+  const installing = isBrowserInstalling(install.status)
   const browserActive = ['starting', 'running', 'stopping'].includes(state.status)
+  const deps = pending.includes('dependencies')
   const display = pending.includes('selkies')
   const chrome = pending.includes('chrome')
   const switching = chrome && install.installedVersion !== null
   const offerInstall = install.supported && pending.length > 0
+  const showMirrorSwitch = (offerInstall && (chrome || display)) || (installing && install.component !== 'dependencies')
   const effectiveSource: BrowserDownloadSource = installing ? install.source : (sourceOverride ?? install.source)
   const useChinaMirror = effectiveSource === 'china'
   const showConfirmUninstall = confirmUninstall && managed && !browserActive
   if (!installing && !offerInstall && (compact || !managed) && install.status !== 'failed') return null
 
-  const component = install.component === 'selkies' ? '显示组件' : 'Chrome'
-  const description = chrome && display ? '将安装 Chrome 和显示组件，包含 Wayland 和 H.264 编码。'
-    : display ? '将复用已有浏览器，补齐显示组件。'
-      : chrome ? '将安装 Google Chrome。' : '卸载时保留登录数据和系统已安装的程序。'
+  const description = deps ? '将自动安装浏览器及所需运行环境。'
+    : chrome && display ? '将安装 Chrome 和显示组件，包含 Wayland 和 H.264 编码。'
+      : display ? '将复用已有浏览器，补齐显示组件。'
+        : chrome ? '将安装 Google Chrome。' : '卸载时保留登录数据和系统已安装的程序。'
   const phaseText = install.status === 'downloading'
-    ? `正在下载${component}（${install.progress ?? 0}%）`
+    ? `正在下载浏览器（${install.progress ?? 0}%）`
     : install.status === 'verifying'
-      ? `正在校验${component}…`
-      : install.status === 'extracting' ? '正在解压浏览器…' : ''
+      ? '正在校验安装包…'
+      : install.status === 'extracting' || install.status === 'installing' ? '正在安装浏览器…' : ''
 
   const progressText = install.status === 'downloading'
     && install.downloadedBytes !== null
@@ -70,8 +72,8 @@ export function BrowserInstallCard({
       <div className="space-y-1">
         <div className="flex flex-wrap items-center gap-1.5">
           <p className="text-xs font-semibold text-foreground">Keiko 浏览器</p>
-          {managed && !installing && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-            {offerInstall ? '待补齐' : install.installedVersion ? '内置 Chrome 已安装' : '显示组件已安装'}
+          {managed && !installing && !offerInstall && <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+            {install.installedVersion ? '内置 Chrome 已安装' : '显示组件已安装'}
           </Badge>}
         </div>
         <p className="text-[11px] leading-relaxed text-muted-foreground">
@@ -80,7 +82,7 @@ export function BrowserInstallCard({
         </p>
       </div>
 
-      {(offerInstall || installing) && (
+      {showMirrorSwitch && (
         install.customSourceConfigured ? (
           <p className="text-[11px] text-muted-foreground">使用 Gateway 配置的自定义镜像。</p>
         ) : (
@@ -137,10 +139,7 @@ export function BrowserInstallCard({
 
       {install.status === 'failed' && (
         <p role="alert" className="text-xs text-destructive">
-          {component}安装失败（{install.errorCode ?? 'BROWSER_INSTALL_FAILED'}）。
-          {install.component === 'selkies'
-            ? ' 请检查显示组件下载源是否可用，重试会保留已安装的浏览器。'
-            : ' 请检查下载源和宿主机解压工具。'}
+          浏览器安装失败（{install.errorCode ?? 'BROWSER_INSTALL_FAILED'}）。请检查网络或主机环境后重试。
         </p>
       )}
 
@@ -167,7 +166,7 @@ export function BrowserInstallCard({
                   <Download className="mr-1.5 size-3.5" aria-hidden="true" />
                   {install.status === 'failed' ? '重试安装'
                     : switching ? `切换至 ${install.targetVersion}`
-                      : managed || !chrome ? '补齐浏览器组件' : '安装浏览器'}
+                      : '安装浏览器'}
                 </Button>
               ) : (
                 <p className="text-[11px] text-muted-foreground">需要浏览器操作权限才能安装内置浏览器。</p>
