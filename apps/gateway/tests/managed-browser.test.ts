@@ -315,7 +315,7 @@ describe('ManagedBrowser lifecycle', () => {
       createMedia,
     })
     await Promise.all([browser.detect(), browser.detect()])
-    expect(discover).toHaveBeenCalledExactlyOnceWith(undefined, expect.any(String), { settings })
+    expect(discover).toHaveBeenCalledExactlyOnceWith(undefined, expect.any(String), { stateHome: expect.any(String), settings })
     expect(createMedia).not.toHaveBeenCalled()
 
     const state = await browser.start({ viewport: { width: 961, height: 721 } })

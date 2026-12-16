@@ -7,6 +7,11 @@ import { ExtensionManager, LEGACY_EXTENSIONS_MIGRATION_MARKER } from '../src/inf
 import type { SettingsManager } from '../src/infrastructure/settings-manager.js'
 import { initializeStorageDirectories, resolveStoragePaths } from '../src/infrastructure/storage-path.js'
 
+// extension-package-tools 在模块顶层调用 import.meta.resolve，Vitest SSR 环境未提供该方法；本测试仅验证目录整理。
+vi.mock('../src/infrastructure/extension-package-tools.js', () => ({
+  prepareExtensionPackage: vi.fn(),
+}))
+
 const tempDirs: string[] = []
 
 afterEach(() => {
