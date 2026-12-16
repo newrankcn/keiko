@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import type { BrowserEnvironmentIssue } from '@keiko/protocol/gateway'
 import { MANAGED_BROWSER_CANDIDATE_ID, MANAGED_BROWSER_VERSION } from './catalog.js'
-import { BrowserCdpContextUnavailableError, type BrowserCdpTransport } from './cdp-pipe.js'
+import { BrowserCdpCommandError, BrowserCdpContextUnavailableError, type BrowserCdpTransport } from './cdp-pipe.js'
 import type { DiscoveredBrowserCandidate } from './environment.js'
 import type { BrowserDiagnosticLogger, OwnedBrowserProcess } from './process.js'
 
@@ -112,15 +112,18 @@ export async function verifyChromePolicy(
 ): Promise<AbortSignal | undefined> {
   // 仅记首个失败点。后续清理失败不覆盖原始原因，不记录页面内容、CDP 错误原文或用户数据。
   let reported = false
-  const reject = (stage: string, reason: string) => {
-    if (!reported) logger?.log('warn', 'ManagedBrowser', '托管 Chrome 策略核验失败', { stage, reason })
+  const reject = (stage: string, reason: string, detail?: { method: string; cdpCode?: number }) => {
+    if (!reported) logger?.log('warn', 'ManagedBrowser', '托管 Chrome 策略核验失败', { stage, reason, ...detail })
     reported = true
     return undefined
   }
   const send = async <T>(stage: string, ...args: Parameters<BrowserCdpTransport['send']>) => {
     try { return await cdp.send<T>(...args) }
     catch (error) {
-      if (!(error instanceof BrowserCdpContextUnavailableError)) reject(stage, 'cdp-error')
+      if (!(error instanceof BrowserCdpContextUnavailableError)) {
+        const code = error instanceof BrowserCdpCommandError ? error.cdpCode : undefined
+        reject(stage, 'cdp-error', { method: args[0], ...(code !== undefined ? { cdpCode: code } : {}) })
+      }
       throw error
     }
   }
@@ -131,7 +134,20 @@ export async function verifyChromePolicy(
   try {
     const { sessionId } = await send<{ sessionId: string }>('attach', 'Target.attachToTarget', { targetId, flatten: true })
     if (!sessionId) return reject('attach', 'missing-session')
-    const navigate = (stage: string, url: string) => send<{ errorText?: string }>(stage, 'Page.navigate', { url }, sessionId)
+    const navigate = (stage: string, url: string) =>
+      send<{ errorText?: string; loaderId?: string }>(stage, 'Page.navigate', { url }, sessionId)
+    // Page.navigate 可在拦截页提交前返回。仅轮询检查标签的主框架，避免在切换文档时发起下一次导航。
+    const waitForCommit = async (stage: string, loaderId: string | undefined) => {
+      if (!loaderId) return reject(stage, 'missing-loader')
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const { frameTree } = await send<{ frameTree: { frame: { loaderId: string } } }>(
+          stage, 'Page.getFrameTree', {}, sessionId,
+        )
+        if (frameTree.frame.loaderId === loaderId) return true
+        await sleep(40, undefined, { signal: cdp.signal })
+      }
+      return reject(stage, 'commit-timeout')
+    }
     const check = async (stage: string, url: string, predicate: string) => {
       if ((await navigate(stage, url)).errorText) return reject(stage, 'navigation-error')
       const expression = 'location.href === ' + JSON.stringify(url) + ' && document.readyState === "complete" ? (' + predicate + ') : null'
@@ -158,11 +174,12 @@ export async function verifyChromePolicy(
       await send('network-block', 'Network.setBlockedURLs', { urls: ['http://*', 'https://*'] }, sessionId)
       for (const url of [...INTERNAL, 'chrome://settings/privacy', 'chrome://extensions/shortcuts', ...STORES.map(host => 'https://' + host + '/')]) {
         const stage = url.startsWith('chrome://') ? url.slice('chrome://'.length) : 'web-store'
-        const { errorText } = await navigate(stage, url)
+        const { errorText, loaderId } = await navigate(stage, url)
         if (errorText !== 'net::ERR_BLOCKED_BY_ADMINISTRATOR') {
           if (!errorText) return reject(stage, 'not-blocked')
           return reject(stage, errorText === 'net::ERR_BLOCKED_BY_CLIENT' ? 'client-blocked' : 'navigation-error')
         }
+        if (!await waitForCommit(stage, loaderId)) return undefined
       }
     } finally {
       if (!cdp.signal.aborted && await check('clear', 'about:blank', 'true')) {

@@ -31,9 +31,19 @@ const UNAVAILABLE_CONTEXT_ERRORS = new Set([
   'Execution context was destroyed.', 'Inspected target navigated or closed',
 ])
 
+/** Chrome 拒绝命令时只保留协议错误编号，丢弃可能包含页面数据的原文。 */
+export class BrowserCdpCommandError extends Error {
+  readonly cdpCode: number | undefined
+
+  constructor(code: unknown) {
+    super('Chrome 拒绝了调试命令')
+    this.cdpCode = typeof code === 'number' && Number.isSafeInteger(code) ? code : undefined
+  }
+}
+
 /** 当前文档尚无可用执行上下文。仅由调用方决定能否重试无副作用的读取。 */
-export class BrowserCdpContextUnavailableError extends Error {
-  constructor() { super('Chrome 拒绝了调试命令') }
+export class BrowserCdpContextUnavailableError extends BrowserCdpCommandError {
+  constructor() { super(-32000) }
 }
 
 /** Chrome/Edge 调试通道发来的事件；通过 sessionId 区分扁平化页面目标。 */
@@ -393,7 +403,7 @@ export class BrowserCdpPipe implements BrowserCdpTransport {
       else if (command.method === 'Runtime.evaluate' && object(error) && error.code === -32000
         && typeof error.message === 'string' && UNAVAILABLE_CONTEXT_ERRORS.has(error.message)) {
         command.reject(new BrowserCdpContextUnavailableError())
-      } else if (error !== undefined) command.reject(new Error('Chrome 拒绝了调试命令'))
+      } else if (object(error)) command.reject(new BrowserCdpCommandError(error.code))
       else command.resolve(result)
       return
     }

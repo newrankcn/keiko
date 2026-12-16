@@ -1,7 +1,7 @@
 import { runInNewContext } from 'node:vm'
 import { describe, expect, it, vi } from 'vitest'
 import { MANAGED_BROWSER_VERSION } from '../src/infrastructure/browser/catalog.js'
-import { BrowserCdpContextUnavailableError, type BrowserCdpTransport } from '../src/infrastructure/browser/cdp-pipe.js'
+import { BrowserCdpCommandError, BrowserCdpContextUnavailableError, type BrowserCdpTransport } from '../src/infrastructure/browser/cdp-pipe.js'
 import {
   CHROME_POLICY, chromeRestrictionVerifier, isolatedChromeArgs, verifyChromePolicy,
 } from '../src/infrastructure/browser/chrome-restrictions.js'
@@ -29,7 +29,10 @@ function probe() {
     },
   }
   const registry = [{ location: 'COMPONENT', registry_status: 'ENABLED' }, { location: 'INTERNAL', registry_status: 'DISABLED' }]
-  const options = { close: true, failAt: '', errorText: '', exception: false, contextPending: 0 }
+  const options = {
+    close: true, failAt: '', errorText: '', exception: false, contextPending: 0,
+    commitPending: 0, missingLoader: false, rejectAt: '',
+  }
   let url = ''
   const navigations: string[] = []
   let blockedNetwork = false
@@ -51,9 +54,18 @@ function probe() {
       url = String(params.url)
       if (url.startsWith('http')) expect(blockedNetwork).toBe(true)
       navigations.push(url)
+      if (url === options.rejectAt || (url === 'chrome://settings' && options.commitPending > 0)) {
+        throw new BrowserCdpCommandError(-32000)
+      }
       if (url === options.failAt) return { errorText: options.errorText }
       if (['chrome://prefs-internals/', 'chrome://extensions-internals/', 'about:blank'].includes(url)) return {}
-      return { errorText: blocked }
+      return { errorText: blocked, loaderId: options.missingLoader ? undefined : 'loader-' + navigations.length }
+    }
+    if (method === 'Page.getFrameTree') {
+      const stale = options.commitPending > 0
+      if (stale) options.commitPending--
+      const loaderId = 'loader-' + (stale ? navigations.length - 1 : navigations.length)
+      return { frameTree: { frame: { loaderId } } }
     }
     if (method === 'Runtime.evaluate') {
       if (url === 'chrome://prefs-internals/' && options.contextPending > 0) {
@@ -126,6 +138,43 @@ describe('内置 Chrome 的共享限制', () => {
     expect(send).toHaveBeenLastCalledWith('Target.closeTarget', { targetId: 'check' })
     controller.abort()
     expect(signal?.aborted).toBe(true)
+  })
+
+  it('扩展拦截页延迟提交时等待主框架切换，再检查设置页且不重复导航', async () => {
+    const { cdp, options, navigations } = probe()
+    options.commitPending = 2
+    const logger = { log: vi.fn() }
+    expect(await verifyChromePolicy(cdp, logger)).toBe(cdp.signal)
+    expect(navigations).toEqual([
+      'chrome://prefs-internals/', 'chrome://extensions-internals/', ...pages,
+      'chrome://settings/privacy', 'chrome://extensions/shortcuts', ...stores.map(host => 'https://' + host + '/'), 'about:blank',
+    ])
+    expect(logger.log).not.toHaveBeenCalled()
+  })
+
+  it.each(['missing-loader', 'commit-timeout'])('无法确认拦截页提交（%s）时停止探测并清理标签', async reason => {
+    const { cdp, options, navigations, send } = probe()
+    if (reason === 'missing-loader') options.missingLoader = true
+    else options.commitPending = 100
+    const logger = { log: vi.fn() }
+    expect(await verifyChromePolicy(cdp, logger)).toBeUndefined()
+    expect(navigations.slice(2)).toEqual(['chrome://extensions', 'about:blank'])
+    expect(logger.log).toHaveBeenCalledExactlyOnceWith('warn', 'ManagedBrowser', '托管 Chrome 策略核验失败', {
+      stage: 'extensions', reason,
+    })
+    expect(send).toHaveBeenLastCalledWith('Target.closeTarget', { targetId: 'check' })
+  })
+
+  it('设置页导航被 CDP 拒绝时不重发，记录方法和错误码并关闭检查标签', async () => {
+    const { cdp, options, navigations, send } = probe()
+    options.rejectAt = 'chrome://settings'
+    const logger = { log: vi.fn() }
+    await expect(verifyChromePolicy(cdp, logger)).rejects.toThrow('Chrome 拒绝了调试命令')
+    expect(navigations.slice(2)).toEqual(['chrome://extensions', 'chrome://settings', 'about:blank'])
+    expect(logger.log).toHaveBeenCalledExactlyOnceWith('warn', 'ManagedBrowser', '托管 Chrome 策略核验失败', {
+      stage: 'settings', reason: 'cdp-error', method: 'Page.navigate', cdpCode: -32000,
+    })
+    expect(send).toHaveBeenLastCalledWith('Target.closeTarget', { targetId: 'check' })
   })
 
   it('检查页切换上下文时只重试读取，仍需验证扩展和所有入口', async () => {

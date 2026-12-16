@@ -1,6 +1,6 @@
 import { PassThrough, Writable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BrowserCdpContextUnavailableError, BrowserCdpPipe } from '../src/infrastructure/browser/cdp-pipe.js'
+import { BrowserCdpCommandError, BrowserCdpContextUnavailableError, BrowserCdpPipe } from '../src/infrastructure/browser/cdp-pipe.js'
 
 function endpoint() {
   const outgoing = new PassThrough()
@@ -44,7 +44,8 @@ describe('BrowserCdpPipe', () => {
     const { pipe, incoming } = endpoint()
     const rejected = pipe.send('Input.insertText', { text: '敏感内容' }, 'page-1')
     incoming.write(record({ id: 1, sessionId: 'page-1', error: { code: -32000, message: '敏感内容' } }))
-    await expect(rejected).rejects.toThrow('Chrome 拒绝了调试命令')
+    await expect(rejected).rejects.toBeInstanceOf(BrowserCdpCommandError)
+    await expect(rejected).rejects.toMatchObject({ message: 'Chrome 拒绝了调试命令', cdpCode: -32000 })
     const next = pipe.send('Browser.getVersion')
     incoming.write(record({ id: 2, result: {} }))
     await expect(next).resolves.toEqual({})
