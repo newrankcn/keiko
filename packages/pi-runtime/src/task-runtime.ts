@@ -55,6 +55,7 @@ import type {
   ToolDispatch,
   ToolInvocationRecord,
   ToolResult,
+  ToolResultContent,
   ResourceAccessSnapshot,
   SkillCatalogPort,
   SkillResourceDescription,
@@ -88,7 +89,7 @@ import {
 } from '@keiko/protocol'
 import type { PiModelResolver } from './model-catalog.js'
 import { EXTENSION_TOOL_PREFIX } from '@keiko/protocol/extension/host'
-import { MCP_SEARCH_TOOL_NAME, supportsSecretBindings, type PiToolRuntime, type ToolExecutor } from './tool-runtime.js'
+import { isRichTool, MCP_SEARCH_TOOL_NAME, supportsSecretBindings, type PiToolRuntime, type RichTool, type ToolExecutor } from './tool-runtime.js'
 import { createToolNameMap, type ToolNameMap } from './tool-name-map.js'
 import { isPiBuiltinTool, type PiBuiltinTool, toToolResult } from './pi-tools.js'
 import { assertToolArgumentsValid, prepareToolArguments, toolArgumentErrorMessage, type ToolArgumentDefinition } from './tool-arguments.js'
@@ -2240,6 +2241,11 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         : await this.invokeWithApproval(call, context)
       if (dispatch.type !== 'result') throw new Error('Approval did not resolve')
       const result = dispatch.result
+      const images = await this.options.conversationStore?.archiveToolImages(
+        { id: context.sessionId, agentId: context.config.agentId },
+        { content: dispatch.content ?? [], details: undefined },
+      )
+      if (images?.length) result.attachments = images
       const taskGroupWrite = call.name === TODO_WRITE_TOOL_NAME && result.status === 'succeeded'
         ? parseWriteTaskGroupInput(JSON.parse(call.arguments))
         : undefined
@@ -2271,7 +2277,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         },
       })
       manager.appendMessage(
-        toPiToolResult(call.toolCallId, call.providerName, committed.output, committed.status === 'failed'),
+        toPiToolResult(call.toolCallId, call.providerName, committed.output, committed.status === 'failed', dispatch.content),
       )
       if (committed.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
         throw Object.assign(
@@ -2294,13 +2300,19 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const nativeDefinition = isPiBuiltinTool(tool as Tool)
         ? (tool as PiBuiltinTool).getPiDefinition(cwd)
         : undefined
-      const promptMeta = nativeDefinition ? undefined : getTaskGroupToolPromptMeta(tool.definition.name)
+      const promptMeta = nativeDefinition
+        ? undefined
+        : (isRichTool(tool as Tool) ? (tool as RichTool).getPromptMeta?.() : undefined)
+          ?? getTaskGroupToolPromptMeta(tool.definition.name)
       const definition = nativeDefinition ?? {
         name: tool.definition.name,
         label: tool.definition.name,
         description: tool.definition.description,
         parameters: tool.definition.parameters as TSchema,
-        ...(promptMeta ? { promptSnippet: promptMeta.promptSnippet, promptGuidelines: promptMeta.promptGuidelines } : {}),
+        ...(promptMeta ? {
+          ...(promptMeta.promptSnippet ? { promptSnippet: promptMeta.promptSnippet } : {}),
+          ...(promptMeta.promptGuidelines ? { promptGuidelines: [...promptMeta.promptGuidelines] } : {}),
+        } : {}),
       }
       const parameters = withSecretBindings(
         definition.parameters as TSchema,
@@ -2351,23 +2363,26 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
             runId: context.runId, seq: 0, type: 'tool.started', timestamp: new Date().toISOString(), data: { toolCallId, parentToolCallId, name: call.name, arguments: params },
           })
           let nativeResult: AgentToolResult<any> | undefined
+          const piExecutor: ToolExecutor | undefined = isPiBuiltinTool(tool as Tool)
+            ? async (registeredTool, input, toolContext) => {
+                if (!isPiBuiltinTool(registeredTool)) {
+                  return registeredTool.execute(input, toolContext)
+                }
+                nativeResult = await registeredTool.executePi(
+                  input,
+                  toolContext,
+                  onUpdate && !hasSecretBindings ? (update) => {
+                    if (!toolContext.signal.aborted) onUpdate(update)
+                  } : undefined,
+                  extensionContext,
+                )
+                return toToolResult(toolCallId, nativeResult)
+              }
+            : undefined
           const dispatch = await this.invokeWithApproval(
             call,
             { ...context, parentToolCallId, signal: signal ?? context.signal },
-            async (registeredTool, input, toolContext) => {
-              if (!isPiBuiltinTool(registeredTool)) {
-                return registeredTool.execute(input, toolContext)
-              }
-              nativeResult = await registeredTool.executePi(
-                input,
-                toolContext,
-                onUpdate && !hasSecretBindings ? (update) => {
-                  if (!toolContext.signal.aborted) onUpdate(update)
-                } : undefined,
-                extensionContext,
-              )
-              return toToolResult(toolCallId, nativeResult)
-            },
+            piExecutor,
           )
           if (dispatch.type !== 'result') throw new Error('Approval did not resolve')
           const result = dispatch.result
@@ -3762,12 +3777,13 @@ function toPiToolResult(
   toolName: string,
   text: string,
   isError: boolean,
+  content?: readonly ToolResultContent[],
 ): ToolResultMessage {
   return {
     role: 'toolResult',
     toolCallId,
     toolName,
-    content: [{ type: 'text', text }],
+    content: content && content.length > 0 ? [...content] : [{ type: 'text', text }],
     isError,
     timestamp: Date.now(),
   }

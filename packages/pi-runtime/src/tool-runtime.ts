@@ -16,13 +16,14 @@ import type {
   ToolContext,
   ToolDispatch,
   ToolResult,
+  ToolResultContent,
   ToolFileChange,
   ToolCatalogPort,
   ToolSecretProvider,
   SecretBinding,
 } from '@keiko/protocol'
 import { NOOP_TELEMETRY, type TelemetryPort, type TelemetrySpanHandle, type TelemetryContext, QUESTION_TOOL_NAME, parseQuestionItems } from '@keiko/protocol'
-import { BUILTIN_TOOL_NAMES, MEMORY_TOOL_NAMES, VAULT_WRITE_TOOL_NAMES, requiresVaultApproval, parseSecretBindingApprovalSummary, parseVaultWriteApprovalSummary, redactSecretText } from '@keiko/protocol'
+import { BUILTIN_TOOL_NAMES, DEFAULT_BUILTIN_TOOL_POLICY, MEMORY_TOOL_NAMES, VAULT_WRITE_TOOL_NAMES, requiresVaultApproval, parseSecretBindingApprovalSummary, parseVaultWriteApprovalSummary, redactSecretText } from '@keiko/protocol'
 import { toModelToolName } from './tool-name-map.js'
 import { getToolFileChange } from './file-change-tracking.js'
 import { isShellTool, resolveToolTimeoutMs } from './tool-timeout.js'
@@ -40,12 +41,41 @@ export function supportsSecretBindings(toolName: string): boolean {
 /** 仅表示尚未执行的授权已过时；内部重判，不作为工具失败提交给模型。 */
 class AccessPolicyChanged extends Error {}
 
+/** 工具提供给 Pi 系统提示词的补充简介与指引。 */
+export interface ToolPromptMeta {
+  readonly promptSnippet?: string
+  readonly promptGuidelines?: string[]
+}
+
+/** 富内容宿主工具执行输出：文本投影用于落库，可选富内容供活动会话与附件归档使用。 */
+export interface RichToolExecutionResult {
+  result: ToolResult
+  content?: readonly ToolResultContent[]
+}
+
+/** 支持返回多模态富内容或提供提示词元数据的宿主工具契约。 */
+export interface RichTool extends Tool {
+  executeRich(input: unknown, context: ToolContext): Promise<RichToolExecutionResult>
+  getPromptMeta?(): ToolPromptMeta
+}
+
+/** 判断工具是否实现了富内容执行契约。 */
+export function isRichTool(tool: Tool): tool is RichTool {
+  return typeof (tool as Partial<RichTool>).executeRich === 'function'
+}
+
 /** 已通过 Keiko 策略校验后执行具体工具能力的回调。 */
 export type ToolExecutor = (
   tool: Tool,
   input: unknown,
   context: ToolContext,
 ) => Promise<ToolResult>
+
+type InternalToolExecutor = (
+  tool: Tool,
+  input: unknown,
+  context: ToolContext,
+) => Promise<RichToolExecutionResult>
 
 /** Pi 工具的注册、权限判定、审批持久化与物理执行边界。 */
 export class PiToolRuntime {
@@ -148,7 +178,7 @@ export class PiToolRuntime {
   async invoke(
     call: ToolCall,
     context: RunContext,
-    executor: ToolExecutor = (tool, input, toolContext) => tool.execute(input, toolContext),
+    executor?: ToolExecutor,
   ): Promise<ToolDispatch> {
     const current = this.telemetry.currentContext()
     const ancestor = context.parentToolCallId ? this.executing.get(`${context.runId}:${context.parentToolCallId}`) : undefined
@@ -157,16 +187,21 @@ export class PiToolRuntime {
       'keiko.run.id': context.runId, 'keiko.tool.call_id': call.toolCallId, 'keiko.tool.name': call.name,
       ...(context.parentToolCallId ? { 'keiko.tool.parent_call_id': context.parentToolCallId } : {}) }
     const authorize = this.telemetry.startSpan('keiko.tool.authorize', { scope: '@keiko/pi-runtime', parent: parent ?? null, attributes })
-    const execute: ToolExecutor = async (tool, input, toolContext) => {
+    const runTool: InternalToolExecutor = executor
+      ? async (tool, input, toolContext) => ({ result: await executor(tool, input, toolContext) })
+      : async (tool, input, toolContext) => isRichTool(tool)
+          ? tool.executeRich(input, toolContext)
+          : { result: await tool.execute(input, toolContext) }
+    const execute: InternalToolExecutor = async (tool, input, toolContext) => {
       authorize.end()
       const span = this.telemetry.startSpan('keiko.tool.execute', { scope: '@keiko/pi-runtime', parent: parent ?? null, attributes,
         links: ancestor && ancestor.traceId !== parent?.traceId ? [ancestor] : undefined })
       const identity = `${context.runId}:${call.toolCallId}`, observation = span.context()
       if (observation) this.executing.set(identity, observation)
       try {
-        const result = await span.run(() => executor(tool, input, toolContext))
-        span.end(result.status === 'failed' && result.errorCode !== 'TOOL_CANCELLED' ? 'ERROR' : 'UNSET', result.errorCode)
-        return result
+        const outcome = await span.run(() => runTool(tool, input, toolContext))
+        span.end(outcome.result.status === 'failed' && outcome.result.errorCode !== 'TOOL_CANCELLED' ? 'ERROR' : 'UNSET', outcome.result.errorCode)
+        return outcome
       } catch (error) { span.end('ERROR', 'TOOL_EXECUTION_FAILED'); throw error }
       finally { if (this.executing.get(identity) === observation) this.executing.delete(identity) }
     }
@@ -189,7 +224,7 @@ export class PiToolRuntime {
   }
 
   /** 策略与意图持久化完成前，不能创建物理执行区间。 */
-  private async invokeAuthorized(call: ToolCall, context: RunContext, executor: ToolExecutor, authorize: TelemetrySpanHandle, parent?: TelemetryContext): Promise<ToolDispatch> {
+  private async invokeAuthorized(call: ToolCall, context: RunContext, executor: InternalToolExecutor, authorize: TelemetrySpanHandle, parent?: TelemetryContext): Promise<ToolDispatch> {
     const startedAt = Date.now()
     if (call.name === QUESTION_TOOL_NAME && (context.parentToolCallId || context.config.execution.origin.kind !== 'local')) {
       return result(call.toolCallId, 'Call question directly from a local Web conversation, outside codemode', 'QUESTION_FORBIDDEN', startedAt)
@@ -427,7 +462,7 @@ export class PiToolRuntime {
         const question = await this.store.createQuestionAtomic({ runId: context.runId, toolCallId: call.toolCallId, questions: parseQuestionItems(input) })
         return { type: 'input_required', question }
       }
-      const toolResult = await executor(tool as Tool, input, {
+      const outcome = await executor(tool as Tool, input, {
         runConfig: context.config,
         agentId: context.config.agentId,
         runId: context.runId,
@@ -450,7 +485,9 @@ export class PiToolRuntime {
         ...(secrets.length > 0 ? { redactSecrets: (value: string) => redactSecrets(value, secrets) } : {}),
         signal: context.signal,
       })
-      return { type: 'result', result: truncate(redactToolResult(toolResult, secrets), context.config.limits.maxToolOutputBytes, startedAt) }
+      const truncated = truncate(redactToolResult(outcome.result, secrets), context.config.limits.maxToolOutputBytes, startedAt)
+      const sanitizedContent = sanitizeRichContent(outcome.content, truncated, secrets, context.config.limits.maxToolOutputBytes)
+      return { type: 'result', result: truncated, ...(sanitizedContent ? { content: sanitizedContent } : {}) }
     } catch (error) {
       const failed = result(
         call.toolCallId,
@@ -830,7 +867,7 @@ function summarizeApprovalArguments(toolName: string, argumentsJson: string): st
     if ((VAULT_WRITE_TOOL_NAMES as readonly string[]).includes(toolName)) return JSON.stringify(record, null, 2)
     const preferred = [
       ...(record.rotateSecret === true ? ['rotateSecret: true'] : []),
-      ...['command', 'path', 'query', 'pattern']
+      ...['command', 'path', 'url', 'query', 'pattern']
         .flatMap((key) => typeof record[key] === 'string' && record[key]
           ? [`${key}: ${record[key]}`]
           : []),
@@ -892,11 +929,12 @@ function resolveAccessPolicy(context: RunContext): RunAccessPolicy {
 function resolvePolicy(tool: Tool, configured: unknown, mode: 'auto' | 'full'): 'allow' | 'ask' | 'deny' {
   if (configured === 'deny') return 'deny'
   if (mode === 'full') return 'allow'
+  const builtinName = tool.definition.name as (typeof BUILTIN_TOOL_NAMES)[number]
   const policy = configured ?? tool.defaultPolicy ?? (
     MEMORY_TOOL_NAMES.includes(tool.definition.name as (typeof MEMORY_TOOL_NAMES)[number])
       ? 'allow'
-      : BUILTIN_TOOL_NAMES.includes(tool.definition.name as (typeof BUILTIN_TOOL_NAMES)[number])
-      ? tool.definition.effect === 'read' ? 'allow' : 'ask'
+      : BUILTIN_TOOL_NAMES.includes(builtinName)
+      ? DEFAULT_BUILTIN_TOOL_POLICY[builtinName]
       : 'ask'
   )
   if (policy !== 'allow' && policy !== 'ask' && policy !== 'deny') {
@@ -1118,6 +1156,37 @@ function redactFileChange(value: ToolFileChange, secrets: readonly string[]): To
 /** 复用共享的重叠匹配规则，保留 Tool Runtime 既有的脱敏占位标记。 */
 function redactSecrets(value: string, secrets: readonly string[]): string {
   return redactSecretText(value, secrets, '[REDACTED_SECRET]')
+}
+
+/** 对富内容中的文本项同步应用秘密脱敏与字节预算截断，同时完整保留图片项。 */
+function sanitizeRichContent(
+  content: readonly ToolResultContent[] | undefined,
+  result: ToolResult,
+  secrets: readonly string[],
+  maxBytes: number,
+): readonly ToolResultContent[] | undefined {
+  if (!content || content.length === 0) return undefined
+  const redacted = content.map((item) =>
+    item.type === 'text' ? { ...item, text: redactSecrets(item.text, secrets) } : item,
+  )
+  const hasImage = redacted.some((item) => item.type === 'image')
+  if (!hasImage) {
+    return result.isTruncated ? [{ type: 'text', text: result.output }] : redacted
+  }
+  let remaining = Math.max(0, Math.floor(maxBytes))
+  return redacted.map((item) => {
+    if (item.type !== 'text') return item
+    const size = Buffer.byteLength(item.text, 'utf8')
+    if (size <= remaining) {
+      remaining -= size
+      return item
+    }
+    const bytes = Buffer.from(item.text, 'utf8')
+    let boundary = remaining
+    while (boundary > 0 && (bytes[boundary]! & 0xc0) === 0x80) boundary--
+    remaining = 0
+    return { ...item, text: bytes.subarray(0, boundary).toString('utf8') }
+  })
 }
 
 function truncate(value: ToolResult, maxBytes: number, startedAt: number): ToolResult {

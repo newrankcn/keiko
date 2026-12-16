@@ -1,6 +1,6 @@
 import type { ConversationToolView } from '@keiko/protocol/gateway'
 
-type ToolIcon = 'file' | 'edit' | 'search' | 'folder' | 'terminal' | 'plan' | 'tool'
+type ToolIcon = 'file' | 'edit' | 'search' | 'folder' | 'terminal' | 'plan' | 'web' | 'tool'
 
 /** 工具展示只读取真实调用名、参数和状态；不从脚本源码猜测子调用或成功结果。 */
 interface ToolKind {
@@ -26,6 +26,8 @@ const TOOL_KINDS: Readonly<Record<string, ToolKind>> = {
   ls: { category: '目录查看', running: '正在查看目录', completed: '已查看目录', targetKey: 'path', icon: 'folder' },
   bash: { category: '命令执行', running: '正在运行命令', completed: '已运行命令', targetKey: 'command', icon: 'terminal' },
   powershell: { category: '命令执行', running: '正在运行命令', completed: '已运行命令', targetKey: 'command', icon: 'terminal' },
+  websearch: { category: '网页搜索', running: '正在搜索网页', completed: '已搜索网页', targetKey: 'query', icon: 'web' },
+  webfetch: { category: '网页读取', running: '正在读取网页', completed: '已读取网页', targetKey: 'url', icon: 'web' },
 }
 
 const FALLBACK_KIND: ToolKind = {

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { CODEMODE_TOOL_VERSION } from '../src/codemode.js'
 import { createMemoryTools } from '../src/memory-tools.js'
 import { createPiTools, matchesSkillFindPattern } from '../src/pi-tools.js'
+import { createWebTools } from '../src/web-tools.js'
 import { createLocalFindDefinition, normalizeFindPattern } from '../src/search-tools.js'
 
 // GitHub CI 必跑真实 rg；本地仅在显式提供路径时运行，不探测系统 PATH。
@@ -77,6 +78,13 @@ describe('built-in tool versions', () => {
     const memoryTools = createMemoryTools({} as never, {} as never, {} as never)
     for (const tool of memoryTools) {
       expect(tool.version).toBe('builtin')
+    }
+
+    const webTools = createWebTools()
+    expect(webTools.map((tool) => tool.definition.name)).toEqual(['websearch', 'webfetch'])
+    for (const tool of webTools) {
+      expect(tool.version).toBe('builtin')
+      expect(tool.defaultPolicy).toBe('ask')
     }
   })
 })

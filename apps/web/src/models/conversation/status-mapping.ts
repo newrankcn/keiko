@@ -156,6 +156,8 @@ export const TOOL_SEMANTIC_NAMES: Record<string, string> = {
   grep: '搜索文件内容',
   find: '查找文件',
   ls: '列出目录',
+  websearch: '搜索网页',
+  webfetch: '读取网页',
 }
 
 /**

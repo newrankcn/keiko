@@ -27,6 +27,7 @@ import {
   PiToolRuntime,
   assertToolSchemaSupported,
   createPiTools,
+  createWebTools,
   createMemoryTools,
   createProfileTools,
   createPlanTools,
@@ -649,7 +650,7 @@ export class KeikoApp {
           error: (message, fields) => this.logger?.log('error', typeof fields?.extensionId === 'string' ? `Extension:${fields.extensionId}` : 'Extension', message, fields),
         }, this.telemetry)
       this.toolRuntime = new PiToolRuntime(this.store,
-        [...createPiTools(), ...createTaskGroupTools(this.store), ...createMemoryTools(this.agentMemoryStore, this.store, this.agentHistoryService),
+        [...createPiTools(), ...createWebTools(), ...createTaskGroupTools(this.store), ...createMemoryTools(this.agentMemoryStore, this.store, this.agentHistoryService),
           ...createProfileTools(this.agentProfileService, this.store, this.channelStore), createQuestionTool(),
           ...createPlanTools(this.sessionPlans, this.store, this.channelStore), ...createVaultTools(this.vault)], this.mcpRuntime, this.telemetry, this.vault, this.extensions.runtime)
 

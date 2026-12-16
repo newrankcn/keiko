@@ -836,6 +836,18 @@ Code Mode 仅做工具编排，`models.*` 关闭，子工具仍串行调度。�
 
 更新并重启 Gateway 后对后续新建或恢复普通执行生效；仍按当前 Agent 名单和策略授权。重启时未完成脚本以 `CODEMODE_INTERRUPTED` 失败，不自动重放，已完成操作不回滚；未知副作用仍使用 `TOOL_OUTCOME_UNKNOWN`。事件与恢复规则见 [Run API](./reference/http/runs.md#code-mode)。
 
+### 内置网络工具（`websearch` / `webfetch`）
+
+Keiko 默认装配内置只读网络工具 `websearch`（实时公开网页搜索）与 `webfetch`（HTTP(S) 网页正文与图片读取），不新增 `keiko.json` 配置字段或数据库迁移，也不要求会话选择工作目录。
+
+- **权限策略**：二者副作用类型均为 `read`，但默认策略为 `ask`：`auto` 模式下每次调用需人工审批（审批摘要直接展示 `query` 或 `url`），`full` 模式下自动放行；显式策略覆写（`allow` / `ask` / `deny`）优先生效。
+- **`websearch` 搜索源与环境变量**：直连托管远程 MCP 搜索端点（Exa `https://mcp.exa.ai/mcp` 与 Parallel `https://search.parallel.ai/mcp`），默认按 `sessionId` 做 FNV-1a 稳定路由；可选环境变量：
+  - `KEIKO_WEBSEARCH_PROVIDER`：显式指定 `exa` 或 `parallel`；其他值忽略并回退按会话稳定路由。
+  - `EXA_API_KEY`：访问 Exa 端点时以查询参数附加。
+  - `PARALLEL_API_KEY`：访问 Parallel 端点时以 `Authorization: Bearer` 请求头附加。
+- **`webfetch` 读取与限制**：仅支持无内嵌账号密码的 HTTP(S) URL，不附带凭据、不保留 Cookie、不执行页面 JavaScript，最多跟踪 20 次重定向，不做内网/私网地址拦截；单次响应体（含流式读取）上限为 5 MiB，支持 `markdown`（默认）、`text`、`html` 输出；若响应为非 SVG 图片，则通过既有 Session 外置附件机制归档并向模型返回原生图片内容，正文不内联 Base64。
+- **生效方式**：上述工具及环境变量在 Gateway 运行时生效，修改环境变量或升级代码产物后需重启 Gateway（前端图标与文案刷新页面生效）。
+
 ### 运行限额
 
 所有时间单位均为毫秒，大小单位为字节。以下是默认值：
@@ -845,7 +857,7 @@ Code Mode 仅做工具编排，`models.*` 关闭，子工具仍串行调度。�
 | `maxModelTurns` | `0` | 单次 Run 的模型轮次上限；`0` 表示不限轮数，正整数表示上限。 |
 | `modelTimeoutMs` | `900000` | 单次模型请求整轮上限，默认 15 分钟；从实际调用模型流开始计时，输出增量不延长上限。 |
 | `modelIdleTimeoutMs` | `300000` | 普通模型请求连续无有效输出的上限，默认 5 分钟；非空正文、可见推理和工具参数增量均重置空闲计时。 |
-| `toolTimeoutMs` | `1800000` | 单次工具执行超时，默认及硬上限为 30 分钟；显式配置可缩短，超出硬上限按 30 分钟执行。不含审批和 question 人工答复等待，Shell 参数可进一步缩短。 |
+| `toolTimeoutMs` | `1800000` | 单次工具执行超时，默认及硬上限为 30 分钟；显式配置可缩短，超出硬上限按 30 分钟执行。不含审批和 question 人工答复等待，Shell 与网络工具可进一步缩短。 |
 | `approvalTimeoutMs` | `600000` | 单次工具审批的独立等待上限，默认 10 分钟。 |
 | `maxToolOutputBytes` | `65536` | 单次工具输出截断阈值。 |
 | `maxTotalTokens` | 未设置 | 当前仅接受并保留该字段，当前运行时不据此限制用量。 |
@@ -858,6 +870,8 @@ Code Mode 仅做工具编排，`models.*` 关闭，子工具仍串行调度。�
 限额省略时继承默认值，Agent 自身的 `limits` 优先于顶层 `limits`；可在 Agent 上显式设置 `maxModelTurns: 0` 覆盖全局的正数上限。已有配置中显式声明的正数上限继续生效，不会自动改为不限轮数。
 
 `bash` 与 `powershell` 复用可选的 `timeout` 参数，单位为秒，必须是有限正数；省略时使用宿主限额。实际超时为 `min(timeout × 1000, limits.toolTimeoutMs, 1800000)`，未指定 `timeout` 的项不参与取最小值。该参数只解释内置命令工具，不将 MCP 的同名字段作为宿主时限。Keiko 统一计算截止时间和取消信号，审批结束重新分发时重新计时，不启用 Pi 独立的 Shell 超时计时器；超时发出终止信号后，在短暂宽限期（5 秒）内确认本地进程退出时，保留已捕获的尾部 stdout/stderr 并以 `TOOL_TIMEOUT` 返回模型继续处理（附带核对局部副作用提示），不再直接强停整轮 Run；超过宽限期仍未确认退出或发生崩溃重启恢复时，仍按 `TOOL_OUTCOME_UNKNOWN` 收口并继续跟踪物理调用直至退出。
+
+内置网络工具同样受 `limits.toolTimeoutMs` 与 `limits.maxToolOutputBytes` 约束：`websearch` 单次默认超时 25 秒，实际超时为 `min(25000, limits.toolTimeoutMs, 1800000)`；`webfetch` 可选 `timeout` 参数默认 30 秒、最大 120 秒，实际超时为 `min(min(timeout, 120) × 1000, limits.toolTimeoutMs, 1800000)`。文本结果超出 `maxToolOutputBytes` 时沿完整 Unicode 码点边界截断并保留截断提示与来源地址。
 
 模型整轮上限与空闲上限独立生效，先到期者中止请求，分别返回 `MODEL_TIMEOUT` 与 `MODEL_IDLE_TIMEOUT`。`modelIdleTimeoutMs: 0` 表示立即到期，不表示禁用。首段输出前也受空闲上限保护；工具执行和审批等待不计入模型请求时间。Pi 压缩不暴露可观察的正文、推理或工具参数流，因此压缩仅沿用整轮上限，避免将不可观察的输出误判为空闲。未完成的工具参数只产生进度观察，整轮响应完整提交后才允许执行工具。
 

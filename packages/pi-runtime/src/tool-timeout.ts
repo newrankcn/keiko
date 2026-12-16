@@ -1,4 +1,11 @@
 import { MAX_TOOL_TIMEOUT_MS, type ToolCall } from '@keiko/protocol'
+import {
+  WEB_FETCH_DEFAULT_TIMEOUT_SECONDS,
+  WEB_FETCH_MAX_TIMEOUT_SECONDS,
+  WEB_FETCH_TOOL_NAME,
+  WEB_SEARCH_DEFAULT_TIMEOUT_MS,
+  WEB_SEARCH_TOOL_NAME,
+} from './web-tools.js'
 
 /**
  * 本地 Shell 工具超时发出中止信号后，等待进程树退出并刷出部分输出的最大宽限时间（毫秒）。
@@ -14,20 +21,36 @@ export function isShellTool(name: string): boolean {
 }
 
 /**
- * 合并配置、30 分钟硬上限与 Shell 的秒级 timeout；未指定参数时使用宿主限额。
- * 参数解析失败或时限非法时保留宿主限额，由工具分发前的参数校验返回稳定错误。
+ * 合并配置、30 分钟硬上限、Shell 秒级 timeout 以及网络工具默认/参数超时。
+ * 参数解析失败或时限非法时保留默认/宿主限额，由工具分发前的参数校验返回稳定错误。
  */
 export function resolveToolTimeoutMs(configuredTimeoutMs: number, call?: ToolCall): number {
   const timeoutMs = Math.min(configuredTimeoutMs, MAX_TOOL_TIMEOUT_MS)
-  if (!call || !isShellTool(call.name)) return timeoutMs
+  if (!call) return timeoutMs
+  if (call.name === WEB_SEARCH_TOOL_NAME) {
+    return Math.min(timeoutMs, WEB_SEARCH_DEFAULT_TIMEOUT_MS)
+  }
+  if (call.name === WEB_FETCH_TOOL_NAME) {
+    const requested = readPositiveTimeoutSeconds(call.arguments)
+    const fetchTimeoutMs = requested !== undefined
+      ? Math.ceil(Math.min(requested, WEB_FETCH_MAX_TIMEOUT_SECONDS) * 1_000)
+      : WEB_FETCH_DEFAULT_TIMEOUT_SECONDS * 1_000
+    return Math.min(timeoutMs, fetchTimeoutMs)
+  }
+  if (!isShellTool(call.name)) return timeoutMs
+  const requested = readPositiveTimeoutSeconds(call.arguments)
+  return requested !== undefined ? Math.min(timeoutMs, requested * 1_000) : timeoutMs
+}
+
+function readPositiveTimeoutSeconds(argumentsJson: string): number | undefined {
   let input: unknown
-  try { input = JSON.parse(call.arguments || '{}') }
-  catch { return timeoutMs }
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return timeoutMs
+  try { input = JSON.parse(argumentsJson || '{}') }
+  catch { return undefined }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined
   const requested = (input as Record<string, unknown>).timeout
   return typeof requested === 'number' && Number.isFinite(requested) && requested > 0
-    ? Math.min(timeoutMs, requested * 1_000)
-    : timeoutMs
+    ? requested
+    : undefined
 }
 
 /**

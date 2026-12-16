@@ -12,9 +12,23 @@ export type {
   PiModelSelection,
   PiProviderDefinition,
 } from './model-catalog.js'
-export { assertToolSchemaSupported, PiToolRuntime } from './tool-runtime.js'
-export type { ToolExecutor } from './tool-runtime.js'
+export { assertToolSchemaSupported, isRichTool, PiToolRuntime } from './tool-runtime.js'
+export type { RichTool, RichToolExecutionResult, ToolExecutor, ToolPromptMeta } from './tool-runtime.js'
 export { createPiTools, isPiBuiltinTool, PiBuiltinTool, toToolResult } from './pi-tools.js'
+export {
+  createWebFetchTool,
+  createWebSearchTool,
+  createWebTools,
+  selectWebSearchProvider,
+  WEB_FETCH_DEFAULT_TIMEOUT_SECONDS,
+  WEB_FETCH_MAX_TIMEOUT_SECONDS,
+  WEB_FETCH_TOOL_NAME,
+  WEB_SEARCH_DEFAULT_TIMEOUT_MS,
+  WEB_SEARCH_TOOL_NAME,
+} from './web-tools.js'
+export type { WebToolFactoryOptions } from './web-tools.js'
+export { extractHtmlMarkdown, extractHtmlText } from './html-text.js'
+export type { ExtractedHtmlMarkdown, ExtractedHtmlText } from './html-text.js'
 export { parseSkillFrontmatter } from './skill-document.js'
 export { createMemoryTools } from './memory-tools.js'
 export { createProfileTools } from './profile-tools.js'

@@ -6,7 +6,13 @@ import type { Session } from './session.js'
 
 export type ToolPolicyAction = 'allow' | 'ask' | 'deny'
 
-/** Keiko 当前装配的 Pi 原生工具全集。 */
+/** Keiko 内置网络只读工具名。 */
+export const WEB_TOOL_NAMES = [
+  'websearch',
+  'webfetch',
+] as const
+
+/** Keiko 当前装配的内置工具全集（Pi 原生文件/命令工具与网络只读工具）。 */
 export const BUILTIN_TOOL_NAMES = [
   'read',
   'bash',
@@ -16,9 +22,10 @@ export const BUILTIN_TOOL_NAMES = [
   'grep',
   'find',
   'ls',
+  ...WEB_TOOL_NAMES,
 ] as const
 
-/** Pi 原生只读工具默认放行，写入与命令执行默认进入审批。 */
+/** Pi 原生只读工具默认放行，写入、命令执行与外部网络访问默认进入审批。 */
 export const DEFAULT_BUILTIN_TOOL_POLICY: Readonly<Record<(typeof BUILTIN_TOOL_NAMES)[number], ToolPolicyAction>> = {
   read: 'allow',
   bash: 'ask',
@@ -28,6 +35,8 @@ export const DEFAULT_BUILTIN_TOOL_POLICY: Readonly<Record<(typeof BUILTIN_TOOL_N
   grep: 'allow',
   find: 'allow',
   ls: 'allow',
+  websearch: 'ask',
+  webfetch: 'ask',
 }
 
 /** 本次接管的目录及会话路径偏好；仅驻留执行内存，恢复时重新解析。 */

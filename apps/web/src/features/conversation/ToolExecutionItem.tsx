@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import type { ConversationToolView } from '@keiko/protocol/gateway'
-import { AlertTriangle, FilePenLine, FileText, FolderOpen, Info, ListTodo, Search, SquareTerminal, Wrench } from 'lucide-react'
+import { AlertTriangle, FilePenLine, FileText, FolderOpen, Globe, Info, ListTodo, Search, SquareTerminal, Wrench } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { getToolRisk, presentTool } from '../../models/conversation/tool-presentation.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
@@ -17,7 +17,7 @@ interface ToolExecutionItemProps {
 }
 
 const ICONS: Record<ReturnType<typeof presentTool>['icon'], LucideIcon> = {
-  file: FileText, edit: FilePenLine, search: Search, folder: FolderOpen, terminal: SquareTerminal, plan: ListTodo, tool: Wrench,
+  file: FileText, edit: FilePenLine, search: Search, folder: FolderOpen, terminal: SquareTerminal, plan: ListTodo, web: Globe, tool: Wrench,
 }
 
 /** 紧凑工具记录行；子调用列表同样限高滚动，避免脚本内几十次调用把消息拉得很长。脚本优先展示真实子操作，输出收进详情，未知副作用始终保留风险提示。 */
