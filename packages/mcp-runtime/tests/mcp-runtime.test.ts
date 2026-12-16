@@ -86,6 +86,7 @@ function writeStatelessStdioServer(
     endSubscriptionAfterFirstCall?: boolean
     headerMismatchOnCall?: boolean
     includeHeaderAnnotatedTool?: boolean
+    includeUndeclarableTool?: boolean
     stateFile?: string
   },
 ): string {
@@ -105,15 +106,18 @@ const bump = (key) => {
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\\n')
 let listenRequestId = null
 let callCount = 0
+let exiting = false
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
 rl.on('line', (line) => {
   if (!line.trim()) return
   const msg = JSON.parse(line)
+  if (exiting) return
   if (msg.method === 'initialize') {
     bump('initialize')
     send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found: initialize' } })
     if (opts.exitOnInitialize) {
+      exiting = true
       setTimeout(() => process.exit(0), 10)
     }
     return
@@ -161,6 +165,19 @@ rl.on('line', (line) => {
           type: 'object',
           properties: {
             token: { type: 'string', 'x-mcp-header': 'Mcp-Param-Token' },
+          },
+        },
+      })
+    }
+    if (opts.includeUndeclarableTool) {
+      tools.push({
+        name: 'vector_query',
+        description: 'Run vector search query',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            '$vectorSearch': { type: 'string' },
+            'StartTime<': { type: 'string' },
           },
         },
       })
@@ -359,6 +376,52 @@ describe('McpRuntime MCP 2026-07-28 stateless support', () => {
       // 1 from discover + 1 from prepare validateCatalog; NO extra tools/list or tools/call retry on -32020
       expect(stats.tools_list).toBe(2)
       expect(stats.tools_call).toBe(1)
+    } finally {
+      await runtime.close()
+    }
+  })
+
+  it('keeps undeclarable MCP tools for Code Mode with discovery warning and directDeclarable=false', async () => {
+    const dir = createTempDir()
+    const scriptPath = writeStatelessStdioServer(dir, {
+      includeUndeclarableTool: true,
+    })
+    const store = new MemoryMcpStore()
+    const runtime = new McpRuntime(store, { get: async () => ({}) }, { connectTimeoutMs: 5_000, requestTimeoutMs: 5_000 })
+    const server = makeStdioServer(scriptPath, '2026-07-28')
+    store.setServer(server)
+
+    try {
+      const discovered = await runtime.discover(server, {})
+      expect(discovered.tools.map((tool) => tool.name)).toEqual(['echo', 'vector_query'])
+      expect(discovered.warnings).toEqual([
+        'Tool vector_query: input schema has parameter names unsupported by direct model tool APIs; reachable via Code Mode only',
+      ])
+
+      await store.replaceCatalog({
+        serverId: server.id,
+        expectedVersion: server.version,
+        expectedUpdatedAt: server.updatedAt,
+        expectedCatalogStatus: server.catalogStatus,
+        tools: discovered.tools,
+        catalogHash: discovered.catalogHash,
+        configFingerprint: server.configFingerprint,
+      })
+
+      const snapshot = (await runtime.createSnapshot())!
+      const handles = await runtime.listForRun(snapshot)
+      const echoHandle = handles.find((item) => item.descriptor.name === 'echo')
+      const vectorHandle = handles.find((item) => item.descriptor.name === 'vector_query')
+      expect(echoHandle?.directDeclarable).toBeUndefined()
+      expect(vectorHandle?.directDeclarable).toBe(false)
+
+      const echoMatches = await runtime.search(snapshot, 'echo')
+      expect(echoMatches).toHaveLength(1)
+      expect(echoMatches[0]?.directDeclarable).toBeUndefined()
+
+      const vectorMatches = await runtime.search(snapshot, 'vector')
+      expect(vectorMatches).toHaveLength(1)
+      expect(vectorMatches[0]?.directDeclarable).toBe(false)
     } finally {
       await runtime.close()
     }

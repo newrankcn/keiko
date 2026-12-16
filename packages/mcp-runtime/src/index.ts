@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { keikoFetch as fetch } from '@keiko/protocol/http'
 import {
+  isMcpInputSchemaDeclarable,
   JSON_RPC_ERROR_CODES,
   McpClient,
   McpError,
@@ -300,12 +301,14 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
         if (matchedTerms === 0) continue
         const exactName = descriptor.name.toLocaleLowerCase() === normalizedQuery
         const score = matchedTerms * 10 + (exactName ? 100 : 0) + (descriptor.name.toLocaleLowerCase().includes(normalizedQuery) ? 20 : 0)
+        const directDeclarable = isMcpInputSchemaDeclarable(descriptor.inputSchema)
         results.push({
           serverId: descriptor.serverId,
           name: descriptor.name,
           canonicalName: descriptor.canonicalName,
           ...(descriptor.title ? { title: descriptor.title } : {}),
           description: descriptor.description,
+          ...(directDeclarable ? {} : { directDeclarable: false }),
           score,
         })
       }
@@ -360,10 +363,12 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
   }
 
   private createHandle(snapshot: McpRunSnapshot, configFingerprint: string, descriptor: McpToolDescriptor): McpToolHandle {
+    const directDeclarable = isMcpInputSchemaDeclarable(descriptor.inputSchema)
     return {
       definition: { name: descriptor.canonicalName, description: descriptor.description, parameters: descriptor.inputSchema, effect: 'execute' },
       version: deriveMcpToolVersion(configFingerprint, descriptor.schemaHash),
       descriptor,
+      ...(directDeclarable ? {} : { directDeclarable: false }),
       prepare: async (input, context) => this.prepare(snapshot, configFingerprint, descriptor, input, context),
     }
   }
@@ -938,6 +943,9 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
         } catch (error) {
           warnings.push(`Skipped ${raw.name}: ${error instanceof Error ? error.message : String(error)}`)
           continue
+        }
+        if (!isMcpInputSchemaDeclarable(inputSchema)) {
+          warnings.push(`Tool ${raw.name}: input schema has parameter names unsupported by direct model tool APIs; reachable via Code Mode only`)
         }
         const normalizedSchema = stableStringifyLimited(
           inputSchema,

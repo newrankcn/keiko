@@ -88,6 +88,8 @@ export interface McpToolSearchResult {
   canonicalName: string
   title?: string
   description: string
+  /** 是否可直接声明为模型工具；为 false 时仅可通过 Code Mode 调用。 */
+  directDeclarable?: boolean
 }
 
 /** MCP 调用的执行结果；结果正文必须已由 Runtime 做大小限制和内容归一化。 */
@@ -104,6 +106,8 @@ export interface McpToolHandle {
   readonly definition: ToolDefinition
   readonly version: string
   readonly descriptor: McpToolDescriptor
+  /** 是否可直接声明为模型工具；为 false 时仅暴露给 Code Mode，不加入活动直调工具集。 */
+  readonly directDeclarable?: boolean
   prepare(input: unknown, context: ToolContext): Promise<PreparedMcpCall>
 }
 

@@ -249,6 +249,7 @@ function createHarness(options: {
     codemodeBudgets: new Map(),
     modelAttempts: new Map(),
     toolNames: createToolNameMap(['bash', 'write']),
+    codemodeOnlyTools: new Set<string>(),
     argumentDefinitions: new Map(),
     turn: 1,
     deltaBuffer: options.flushDelta ? { flush: options.flushDelta } : undefined,

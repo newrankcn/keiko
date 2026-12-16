@@ -58,7 +58,7 @@ Server 是唯一 MCP 访问边界：`enabled: true` 时其完整 Catalog 对所�
 
 每次新建或恢复执行时，在内存中固定所有已启用、Catalog 为 `fresh` 的 Server 及其完整 Tool 身份，但初始模型上下文只暴露本地只读工具 `mcp_search`。Agent 搜索后最多激活 8 个匹配 Tool；只有被激活 Tool 的完整 Schema 会进入后续模型上下文。搜索不连接远端，真实调用仍校验本次执行固定的 Server、Catalog、配置指纹和 Schema，并经过现有审批、调用落库与恢复边界。
 
-模型侧 `mcp_search` 结果包含 `modelToolName`，例如 `mcp__context7__resolve_library_id`，后续直接调用及 Code Mode 使用该名称。`canonicalName` 仍为 `mcp/<serverId>/<原始工具名>`，用于内部激活和审计；上游 MCP 请求使用原始工具名。所有模型入口采用相同[命名规则](../../configuration.md#agent-工具与启动)。
+模型侧 `mcp_search` 结果包含 `modelToolName`，例如 `mcp__context7__resolve_library_id`，后续直接调用及 Code Mode 使用该名称。若工具输入 Schema 包含不被直调模型 API 接受的参数属性名（如 `$vectorSearch`、`StartTime<`），发现接口会返回对应告警，该工具在 `mcp_search` 结果中标注 `codemodeOnly: true`，不会被激活到直调工具声明（包括恢复路径），但可在 Code Mode 中通过 `api()` 查询签名并调用 `tools.<modelToolName>(args)`，仍经过完整审批、秘密绑定与落库边界。`canonicalName` 仍为 `mcp/<serverId>/<原始工具名>`，用于内部激活和审计；上游 MCP 请求使用原始工具名。所有模型入口采用相同[命名规则](../../configuration.md#agent-工具与启动)。
 
 MCP 工具支持逐次审批的保险库 `secretBindings`，渠道来源调用须在 Keiko Web 控制台查看完整参数后批准。运行时对文本、结构化结果和异常在首次截断前按完整秘密、各个非空行及其 JSON 转义形式脱敏。检测与替换共用原文和单层 JSON 字符转义解码规则，覆盖 `\/`、`\uXXXX`（含十六进制大小写、代理对）及混合转义；文本整体无需是合法 JSON，无效转义保留原文。解码命中映射回原始文本的完整区间，与原文命中合并交叉重叠、自重叠和相邻区间后一次替换，未命中的内容保持原样。当前 stdio 依赖逐块解码 stderr，宿主不对这些已解码文本尝试跨块秘密匹配：有连接凭据的连接从建立时屏蔽诊断，携带秘密绑定的调用在分发前永久屏蔽该连接诊断，迟到输出或关闭失败也不会恢复诊断；无凭据且从未注入秘密的连接仍保留单连接最多 8 KiB 的诊断。
 

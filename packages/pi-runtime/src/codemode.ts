@@ -19,6 +19,7 @@ const MAX_STORE_DIAGNOSTIC_KEYS = 20
 const MAX_STORE_DIAGNOSTIC_KEY_CHARS = 300
 const MAX_STORE_DIAGNOSTIC_CHARS = 2400
 const CODEMODE_STORE_GLOBAL_PATTERN = /^- `store\(key, value\)` and `load\(key\)`[^\n]*$/m
+const CODEMODE_STORE_INLINE_DEFAULT = '`store(key, value)`/`load(key)` across calls'
 const CODEMODE_STORE_FULL_PATTERN = /(?:^|\n)Script error:\nRangeError: store is full: stored values would exceed \d+ characters of JSON\./
 const CODEMODE_STORE_VALUE_LIMIT_PATTERN = /(?:^|\n)Script error:\nRangeError: store\([^\n]*\) value has \d+ characters of JSON, more than the limit of \d+\./
 
@@ -30,6 +31,9 @@ const CODEMODE_STORE_RULES =
   `store(key, value) is only for small cross-call state (IDs, cursors, summaries): max ${CODEMODE_STORE_MAX_VALUE_CHARS} JSON chars per value and ${CODEMODE_STORE_MAX_TOTAL_CHARS} total across the session. Keep large data in local variables or write it to a file with a tool, delete temporary keys with store(key, undefined), and note that keys only written before compacted history are cleared on context compaction.`
 const CODEMODE_STORE_GLOBAL_LINE =
   `- \`store(key, value)\` and \`load(key)\` keep small JSON state (IDs, cursors, summaries) across codemode calls: max ${CODEMODE_STORE_MAX_VALUE_CHARS} JSON chars per value and ${CODEMODE_STORE_MAX_TOTAL_CHARS} total across the session. Delete unused keys with \`store(key, undefined)\`; keep large data in local variables or write it to a file with a tool. Keys only written before compacted history are cleared on context compaction.`
+const CODEMODE_STORE_INLINE_REPLACEMENT =
+  `\`store(key, value)\`/\`load(key)\` for small JSON state (max ${CODEMODE_STORE_MAX_VALUE_CHARS} chars/value, ${CODEMODE_STORE_MAX_TOTAL_CHARS} total; cleared on compaction; delete unused keys with \`store(key, undefined)\`)`
+const CODEMODE_STORE_NOTE = `Store bounds: ${CODEMODE_STORE_RULES}`
 export const CODEMODE_SYSTEM_RULES = [
   'Code Mode is available for batching tool calls, chaining results, and filtering output before returning it to the model. Use direct tools for simple calls.',
   CODEMODE_SOURCE_RULES,
@@ -41,20 +45,29 @@ export const CODEMODE_SYSTEM_RULES = [
   'If Code Mode is unavailable, continue with direct tools. Scripts interrupted by a Gateway restart are not replayed.',
 ].join('\n')
 
-/** 在工具描述的 Globals 说明处补充静态 store 容量与清理约束，避免变动内容破坏提示词缓存。 */
+/** 在工具描述的 store/load 说明处补充静态容量与清理约束，保持跨会话稳定以利于提示词缓存。 */
 export function enhanceCodemodeDescription(description: string): string {
-  if (description.includes(CODEMODE_STORE_GLOBAL_LINE)) return description
+  if (
+    description.includes(CODEMODE_STORE_INLINE_REPLACEMENT) ||
+    description.includes(CODEMODE_STORE_GLOBAL_LINE) ||
+    description.includes(CODEMODE_STORE_NOTE)
+  ) {
+    return description
+  }
+  if (description.includes(CODEMODE_STORE_INLINE_DEFAULT)) {
+    return description.replace(CODEMODE_STORE_INLINE_DEFAULT, () => CODEMODE_STORE_INLINE_REPLACEMENT)
+  }
   if (CODEMODE_STORE_GLOBAL_PATTERN.test(description)) {
     return description.replace(CODEMODE_STORE_GLOBAL_PATTERN, () => CODEMODE_STORE_GLOBAL_LINE)
   }
-  return description ? `${description}\n${CODEMODE_STORE_GLOBAL_LINE}` : CODEMODE_STORE_GLOBAL_LINE
+  return description ? `${description}\n${CODEMODE_STORE_NOTE}` : CODEMODE_STORE_NOTE
 }
 
 /** 只装配 Pi 公开的原生扩展；代理注册入口与 prepareLoadout 以补充规则与宿主持久化，不替换执行器或上下文。 */
 export function createManagedCodemodeExtension(
   wrap: (definition: ToolDefinition<any, any>) => ToolDefinition<any, any>,
 ): ExtensionFactory {
-  const native = createCodemodeExtension({ mode: 'on', models: false, inlineBudget: 3000 })
+  const native = createCodemodeExtension({ mode: 'on', models: false })
   return (pi) => native({
     ...pi,
     registerTool: (definition) => {

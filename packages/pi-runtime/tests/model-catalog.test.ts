@@ -79,7 +79,7 @@ describe('buildModelCompat', () => {
   })
 })
 
-describe('createThinkingLevelMap and Pi 1.8.0 model defaults', () => {
+describe('createThinkingLevelMap and Pi 1.10.0 model defaults', () => {
   it('maps Google xhigh natively while keeping max placeholder mapping', () => {
     const map = createThinkingLevelMap(['off', 'low', 'medium', 'high', 'xhigh', 'max'], undefined, 'google-generative-ai')
     expect(map).toEqual({
@@ -89,10 +89,15 @@ describe('createThinkingLevelMap and Pi 1.8.0 model defaults', () => {
     })
   })
 
-  it('recognizes Pi 1.8.0 built-in models in getPiThinkingDefaults', () => {
+  it('recognizes Pi 1.10.0 built-in models in getPiThinkingDefaults', () => {
     const gpt62 = getPiThinkingDefaults('openai-responses', 'gpt-6.2-sol', 'https://api.openai.com/v1')
     expect(gpt62.recognized).toBe(true)
     expect(gpt62.thinkingLevels.length).toBeGreaterThan(0)
+
+    const astra = getPiThinkingDefaults('openai-responses', 'gpt-6.3-astra', 'https://api.openai.com/v1')
+    expect(astra.recognized).toBe(true)
+    expect(astra.thinkingLevels.length).toBeGreaterThan(0)
+    expect(astra.thinkingLevels).not.toContain('off')
   })
 
   it('keeps modelConfigFingerprint stable when compat options are omitted and changes when set', () => {

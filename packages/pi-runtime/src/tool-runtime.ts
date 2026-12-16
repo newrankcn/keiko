@@ -1083,7 +1083,7 @@ function createMcpSearchTool(catalog: ToolCatalogPort): Tool {
   return {
     definition: {
       name: MCP_SEARCH_TOOL_NAME,
-      description: 'Search enabled MCP tool catalogs. Matching tools become available on the next model turn; invoke them using the returned modelToolName.',
+      description: 'Search enabled MCP tool catalogs. Matching tools become available on the next model turn; invoke them using the returned modelToolName. Tools marked codemodeOnly cannot be declared directly; inspect them with api() and call tools.<modelToolName>(args) inside codemode.',
       parameters: {
         type: 'object',
         properties: {
@@ -1103,8 +1103,10 @@ function createMcpSearchTool(catalog: ToolCatalogPort): Tool {
       return {
         toolCallId: context.toolCallId,
         status: 'succeeded',
-        output: JSON.stringify(matches.map((match) => ({
-          ...match, modelToolName: toModelToolName(match.canonicalName),
+        output: JSON.stringify(matches.map(({ directDeclarable, ...match }) => ({
+          ...match,
+          modelToolName: toModelToolName(match.canonicalName),
+          ...(directDeclarable === false ? { codemodeOnly: true } : {}),
         }))),
         isTruncated: false,
         durationMs: 0,

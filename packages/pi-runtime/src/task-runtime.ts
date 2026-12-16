@@ -156,6 +156,8 @@ interface ActiveExecution {
   observationAttributes?: import('@keiko/protocol').TelemetryAttributes
   compactionAttempt?: { id: string; startedAt: string; span?: TelemetrySpanHandle }
   toolNames: ToolNameMap
+  /** 参数名不被直调 LLM 工具 API 接受的 MCP 模型名集合，只允许通过 Code Mode 调用。 */
+  codemodeOnlyTools: Set<string>
   /** 当前执行的完整受控目录；MCP 与 Code Mode 的参数准备不依赖共享工具注册表。 */
   argumentDefinitions: Map<string, ToolArgumentDefinition>
   turn: number
@@ -1045,6 +1047,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       codemodeBudgets: new Map(),
       modelAttempts: new Map(),
       toolNames: createToolNameMap(this.tools.getNames()),
+      codemodeOnlyTools: new Set(),
       argumentDefinitions: new Map(),
       turn: 0,
     }
@@ -1733,7 +1736,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       ...(config.codemode ? [CODEMODE_TOOL_NAME] : []),
       ...(config.mcp ? [MCP_SEARCH_TOOL_NAME] : []),
       ...recoveredMcpTools,
-    ].map((name) => toolNames.toProvider(name)).filter((name) => configuredToolNames.has(name))
+    ]
+      .map((name) => toolNames.toProvider(name))
+      .filter((name) => configuredToolNames.has(name) && !execution.codemodeOnlyTools.has(name))
     const result = await createAgentSession({
       cwd,
       agentDir: this.piSettingsDirectory(),
@@ -2296,6 +2301,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   ): Promise<PiToolDefinition[]> {
     const tools = await this.tools.list(context)
     const cwd = context.config.workingDirectory.path ?? process.cwd()
+    execution.codemodeOnlyTools ??= new Set()
+    execution.codemodeOnlyTools.clear()
     return tools.map((tool): PiToolDefinition<any, any> => {
       const nativeDefinition = isPiBuiltinTool(tool as Tool)
         ? (tool as PiBuiltinTool).getPiDefinition(cwd)
@@ -2320,9 +2327,13 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       )
       const argumentDefinition = { ...definition, parameters }
       execution.argumentDefinitions.set(tool.definition.name, argumentDefinition)
+      const providerName = toolNames.toProvider(tool.definition.name)
+      const isCodemodeOnlyMcp = 'descriptor' in tool && tool.directDeclarable === false
+      if (isCodemodeOnlyMcp) execution.codemodeOnlyTools.add(providerName)
       return {
         ...definition,
-        name: toolNames.toProvider(tool.definition.name),
+        name: providerName,
+        ...(isCodemodeOnlyMcp ? { exposure: 'codemode' as const } : {}),
         prepareArguments: (input) => prepareToolArguments(argumentDefinition, input),
         // 明确秒与毫秒边界；模型可为本次命令缩短时限，但不能延长配置或 30 分钟硬上限。
         description: nativeDefinition && tool.definition.effect === 'execute'
@@ -2392,9 +2403,12 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           )
           if (images?.length) result.attachments = images
           if (call.name === MCP_SEARCH_TOOL_NAME && result.status === 'succeeded') {
-            const session = this.active.get(context.runId)?.session
+            const activeExecution = this.active.get(context.runId)
+            const session = activeExecution?.session
             if (session) {
-              const activated = parseMcpSearchToolNames(result.output).map((name) => toolNames.toProvider(name))
+              const activated = parseMcpSearchToolNames(result.output)
+                .map((name) => toolNames.toProvider(name))
+                .filter((name) => !activeExecution.codemodeOnlyTools.has(name))
               session.setActiveToolsByName([...new Set([...session.getActiveToolNames(), ...activated])])
             }
           }
@@ -3691,16 +3705,17 @@ function formatUnknownOutcomeDetails(toolName: string, output?: string): string 
   return `工具 ${toolName}：${bounded}`
 }
 
-/** 从受控的 mcp_search 结果中提取下一轮需要激活的稳定内部工具名。 */
+/** 从受控的 mcp_search 结果中提取下一轮需要激活的稳定内部工具名，跳过仅支持 Code Mode 的工具。 */
 function parseMcpSearchToolNames(output: string): string[] {
   try {
     const value = JSON.parse(output) as unknown
     if (!Array.isArray(value)) return []
     return value.flatMap((item) => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return []
-      const canonicalName = (item as { canonicalName?: unknown }).canonicalName
-      return typeof canonicalName === 'string' && canonicalName.startsWith('mcp/')
-        ? [canonicalName]
+      const record = item as { canonicalName?: unknown; codemodeOnly?: unknown }
+      if (record.codemodeOnly === true) return []
+      return typeof record.canonicalName === 'string' && record.canonicalName.startsWith('mcp/')
+        ? [record.canonicalName]
         : []
     })
   } catch {
