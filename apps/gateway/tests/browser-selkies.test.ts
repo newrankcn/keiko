@@ -193,7 +193,7 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
       response.writeHead(200).end('OK')
     })
   })
-  const { WebSocketServer } = createRequire(createRequire(import.meta.url).resolve('@fastify/websocket'))('ws') as typeof import('ws')
+  const { WebSocket, WebSocketServer } = createRequire(createRequire(import.meta.url).resolve('@fastify/websocket'))('ws') as typeof import('ws')
   const wsServer = new WebSocketServer({ noServer: true })
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url ?? '/', 'http://localhost')
@@ -319,6 +319,18 @@ it.skipIf(process.platform === 'win32')('经 Unix Socket 初始化显示、确�
       expect.objectContaining({ token: firstViewerToken, role: 'controller', text: 'm,40,60,1,0,1' }),
       expect.objectContaining({ token: firstViewerToken, role: 'controller', text: 'co,end,原生输入' }),
     ])))
+    // 退格已发、写入失败时，整批重试会再删一次。只模拟本次同步发送，随即恢复真实连接。
+    const send = vi.spyOn(WebSocket.prototype, 'send')
+      .mockImplementationOnce(() => undefined)
+      .mockImplementationOnce(() => undefined)
+      .mockImplementationOnce(() => { throw new Error('write failed') })
+    try {
+      await expect(bridge.sendInput(['kd,65288', 'ku,65288', 'co,end,我'])).rejects.toThrow('write failed')
+      expect(send).toHaveBeenCalledTimes(3)
+    } finally {
+      send.mockRestore()
+    }
+
     const controllerSocket = [...connections.entries()].find(([, meta]) => meta.token === firstViewerToken)![0]
     controllerSocket.send(`cursor,${JSON.stringify({ curdata: 'iVBORw0KGgo=', width: 24, height: 24, hotx: 2, hoty: 3, handle: 77 })}`)
     controllerSocket.send(`clipboard,${Buffer.from('远端复制', 'utf8').toString('base64')}`)

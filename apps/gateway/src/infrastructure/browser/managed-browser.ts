@@ -161,6 +161,7 @@ export class ManagedBrowser {
     return {
       status: this.status,
       videoBackend: this.videoBackend,
+      supportsTextReplacement: true,
       environment: environment && session && !session.videoAvailable
         ? { ...environment, videoCodecs: [], issues: [...environment.issues, 'video-capture-failed'] }
         : environment,

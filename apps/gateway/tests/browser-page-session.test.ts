@@ -132,6 +132,21 @@ describe('BrowserPageSession（原生 Wayland 模式）', () => {
     await session.close()
   })
 
+  it('一次选词的退格和写入同批投递，过期视口的替换整批拒绝', async () => {
+    const { session, media, connectWriter } = createSessionFixture()
+    await session.start()
+    const { handle } = await connectWriter()
+    const action = { kind: 'text', text: '我', deleteBefore: 2 } as const
+    await session.control(handle.id, { pageEpoch: 1, action })
+    expect(media.sendInput).toHaveBeenCalledExactlyOnceWith(['kd,65288', 'ku,65288', 'kd,65288', 'ku,65288', 'co,end,我'])
+
+    const resize = session.control(handle.id, { pageEpoch: 1, action: { kind: 'resize', width: 960, height: 720 } })
+    const stale = session.control(handle.id, { pageEpoch: 1, action })
+    await Promise.all([resize, expect(stale).rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' })])
+    expect(media.sendInput).toHaveBeenCalledOnce()
+    await session.close()
+  })
+
   it('周期性为按住的按键发送 kh 心跳，在连续滚轮静默后补发 sfe，并在动态 resize 后推进 pageEpoch', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
     const { session, sentInputs, resize, connectWriter } = createSessionFixture()

@@ -41,8 +41,8 @@ async function writeLocalClipboard(text: string): Promise<void> {
   }
 }
 
-/** 管理状态订阅、画面连接和接管租约。 */
-export function useManagedBrowser(canOperate: boolean) {
+/** 管理状态订阅、画面连接和接管租约。服务端拒绝输入时立即通知面板作废组字基准。 */
+export function useManagedBrowser(canOperate: boolean, onInputRejected: () => void) {
   const [clientId] = useState(createUuid)
   const [state, setState] = useState<BrowserStateView>()
   const [lease, setLease] = useState<number>()
@@ -207,6 +207,7 @@ export function useManagedBrowser(canOperate: boolean) {
         },
         onError: result => {
           if (controller.signal.aborted || result.code === 'BROWSER_PAGE_CHANGED') return
+          onInputRejected()
           videoRef.current.recordInputFailure()
           setError(getGatewayHttpError(result.code).message)
         },
@@ -237,7 +238,7 @@ export function useManagedBrowser(canOperate: boolean) {
       controller.abort()
       connection.current = undefined
     }
-  }, [canPlay, clientId, leaseEpoch, retry, running])
+  }, [canPlay, clientId, leaseEpoch, onInputRejected, retry, running])
 
   /** 页面共享命令等待 SSE 发布同一结果，避免 HTTP 迟到响应覆盖较新的页面代际。 */
   const request = async (call: (signal: AbortSignal) => Promise<unknown>) => {

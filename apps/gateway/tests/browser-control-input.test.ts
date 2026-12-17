@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { BROWSER_CONTROL_MAX_BYTES, BROWSER_INPUT_TEXT_MAX_BYTES } from '@keiko/protocol/gateway'
+import { BROWSER_CONTROL_MAX_BYTES, BROWSER_INPUT_MAX_DELETE_BEFORE, BROWSER_INPUT_TEXT_MAX_BYTES } from '@keiko/protocol/gateway'
 import type { BrowserPageView } from '@keiko/protocol/gateway'
 import { BrowserAccess } from '../src/infrastructure/browser/access.js'
 import { assertBrowserControlPage, parseBrowserControlInput, parseBrowserStreamMessage } from '../src/infrastructure/browser/control-input.js'
@@ -42,6 +42,27 @@ describe('BrowserControlInput', () => {
     ]) {
       expect(() => parse(removed)).toThrow('INVALID_ARGUMENTS')
     }
+  })
+
+  it('只允许 text 带正整数回删次数，取消组字时可只回删，替换文本仍须整条通过校验', () => {
+    for (const action of [
+      { kind: 'text', text: '我是' },
+      { kind: 'text', text: '我', deleteBefore: 1 },
+      { kind: 'text', text: '', deleteBefore: BROWSER_INPUT_MAX_DELETE_BEFORE },
+    ]) expect(parse(action).action).toStrictEqual(action)
+
+    for (const deleteBefore of [0, -1, 1.5, BROWSER_INPUT_MAX_DELETE_BEFORE + 1, '1', null, true]) {
+      expect(() => parse({ kind: 'text', text: '我', deleteBefore })).toThrow('INVALID_ARGUMENTS')
+    }
+    for (const action of [
+      { kind: 'text', text: '' },
+      { kind: 'text', deleteBefore: 1 },
+      { kind: 'text', text: null, deleteBefore: 1 },
+      { kind: 'text', text: '前\0后', deleteBefore: 1 },
+      { kind: 'text', text: 'a'.repeat(BROWSER_INPUT_TEXT_MAX_BYTES + 1), deleteBefore: 1 },
+      { kind: 'text', text: '我', deleteBefore: 1, modifiers: 2 },
+      { kind: 'clipboard-write', text: '我', deleteBefore: 1 },
+    ]) expect(() => parse(action)).toThrow('INVALID_ARGUMENTS')
   })
 
   it('上行消息严格区分帧确认和页面操作，不接受混合字段或越界确认', () => {

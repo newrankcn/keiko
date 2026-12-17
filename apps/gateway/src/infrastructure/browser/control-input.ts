@@ -1,5 +1,5 @@
 import {
-  BROWSER_CONTROL_MAX_BYTES, BROWSER_INPUT_TEXT_MAX_BYTES,
+  BROWSER_CONTROL_MAX_BYTES, BROWSER_INPUT_MAX_DELETE_BEFORE, BROWSER_INPUT_TEXT_MAX_BYTES,
   BROWSER_VIEWPORT_MAX_HEIGHT, BROWSER_VIEWPORT_MAX_WIDTH,
   BROWSER_VIEWPORT_MIN_HEIGHT, BROWSER_VIEWPORT_MIN_WIDTH,
 } from '@keiko/protocol/gateway'
@@ -92,9 +92,14 @@ function parseAction(action: Fields): BrowserControlAction {
       }
       break
     }
-    case 'text':
-      if (only(action, 'kind', 'text') && text(action.text, BROWSER_INPUT_TEXT_MAX_BYTES)) return { kind, text: action.text }
-      break
+    case 'text': {
+      const { deleteBefore, text: value } = action
+      if (!only(action, 'kind', 'text', 'deleteBefore')) break
+      if (deleteBefore !== undefined && !integer(deleteBefore, 1, BROWSER_INPUT_MAX_DELETE_BEFORE)) break
+      // 取消组字可以只退格，普通文本和剪贴板仍需非空。
+      if (!text(value, BROWSER_INPUT_TEXT_MAX_BYTES) && !(value === '' && deleteBefore !== undefined)) break
+      return deleteBefore === undefined ? { kind, text: value } : { kind, text: value, deleteBefore }
+    }
     case 'clipboard-write':
       if (only(action, 'kind', 'text') && text(action.text, BROWSER_INPUT_TEXT_MAX_BYTES)) return { kind, text: action.text }
       break

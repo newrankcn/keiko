@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, PointerEvent } from 'react'
 import { ClipboardPaste, Ellipsis, Globe, Maximize2, Minimize2, Minus, Plus, Power, X } from 'lucide-react'
-import { BROWSER_INPUT_TEXT_MAX_BYTES } from '@keiko/protocol/gateway'
 import type { BrowserControlAction } from '@keiko/protocol/gateway'
 import { Button } from '../../ui/button.js'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../../ui/dropdown-menu.js'
@@ -19,14 +18,12 @@ import {
   browserKeyModifiers, createWheelCoalescer,
   isMacBrowserClient, resolveRemoteKeyboardAction, scaleWheelDelta,
 } from './browser-input.js'
+import { bindBrowserIme, isBrowserInputText } from './browser-ime.js'
 import { createBrowserPointerInput } from './browser-pointer.js'
 import {
   browserPagePoint, formatBrowserCursorCss, measureInitialBrowserViewport, resolveAdaptiveBrowserViewport,
 } from './useBrowserCanvas.js'
 import { useManagedBrowser } from './useManagedBrowser.js'
-
-const DISALLOWED_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u
-const textEncoder = new TextEncoder()
 
 /** 托管浏览器面板，提供单行精简控制栏、原生浏览器界面画面、Wayland 键鼠/IME/剪贴板、自适应视口与大视图切换。 */
 export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpanded }: {
@@ -35,7 +32,12 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   onToggleExpanded?: () => void
 }) {
   const [pointerActive, setPointerActive] = useState(false)
-  const browser = useManagedBrowser(canOperate)
+  const [compositionActive, setCompositionActive] = useState(false)
+  const ime = useRef<ReturnType<typeof bindBrowserIme>>(undefined)
+  const onInputRejected = useCallback(() => {
+    if (ime.current?.composing) ime.current.interrupt()
+  }, [])
+  const browser = useManagedBrowser(canOperate, onInputRejected)
   const { state, writer, connected, busy, error, cursor, canvas, painted } = browser
   const running = state?.status === 'running'
   const captureUnsupported = isBrowserHostUnsupported(state?.environment)
@@ -53,8 +55,8 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   const moreButton = useRef<HTMLButtonElement>(null)
   const focusPopover = useRef(false)
   const keyboard = useRef<HTMLTextAreaElement>(null)
-  const composing = useRef(false)
-  const compositionEndedAt = useRef(-Infinity)
+  const imeTarget = useRef({ pageEpoch: 0, preview: false })
+  imeTarget.current = { pageEpoch: page?.epoch ?? 0, preview: state?.supportsTextReplacement === true }
   const clientIsMac = useRef<boolean | undefined>(undefined)
   clientIsMac.current ??= isMacBrowserClient()
   const sendRef = useRef<(action: BrowserControlAction, epoch?: number) => boolean>(() => false)
@@ -71,6 +73,8 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
   const canSend = writer && connected && Boolean(page?.epoch)
   const displaySize = browser.videoSize ?? painted ?? page?.viewport ?? undefined
   const canPoint = canSend && painted !== undefined && painted.pageEpoch === page?.epoch
+  // 视口切换期间画面可能暂未跟上状态，已有组字仍可在原控制连接上收尾。
+  const canType = canPoint || (canSend && compositionActive)
   const pasteOpen = showPaste && canPoint
 
   useLayoutEffect(() => {
@@ -78,9 +82,32 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     if (showPaste && (!running || !canPoint)) setShowPaste(false)
   }, [canPoint, running, showPaste])
   useLayoutEffect(() => {
-    composing.current = false
-    if (!canPoint) keyboard.current?.blur()
-    const release = () => pointerInput.finish()
+    const node = keyboard.current
+    if (!node || !canSend) {
+      node?.blur()
+      return
+    }
+    const input = bindBrowserIme(node, {
+      target: () => {
+        const { pageEpoch, preview } = imeTarget.current
+        // 已发出的 resize 可能先于本次组字生效，等待新视口时仅提交选词结果。
+        return { pageEpoch, preview: preview && lastResizeRef.current?.pageEpoch !== pageEpoch }
+      },
+      send: (action, epoch) => sendRef.current(action, epoch),
+      setComposing: setCompositionActive,
+      reportError: browser.setError,
+    })
+    ime.current = input
+    return () => {
+      ime.current = undefined
+      input.dispose()
+    }
+  }, [browser.setError, canSend, state?.owner.epoch])
+  useLayoutEffect(() => {
+    const release = () => {
+      pointerInput.finish()
+      ime.current?.interrupt()
+    }
     window.addEventListener('blur', release)
     return () => {
       window.removeEventListener('blur', release)
@@ -123,8 +150,8 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
       lastResizeRef.current = undefined
       return
     }
-    // resize 会推进页面代际，按住期间应沿用落笔时的视口，直到松键已进入发送缓冲。
-    if (pointerActive) return
+    // resize 会推进页面代际，拖动和组字期间均保留原视口。
+    if (pointerActive || compositionActive) return
     const currentViewport = page?.viewport
     const currentEpoch = page?.epoch
     if (!currentViewport || !currentEpoch) return
@@ -138,12 +165,12 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
       return
     }
     const timer = setTimeout(() => {
-      if (sendRef.current({ kind: 'resize', width: target.width, height: target.height }, currentEpoch)) {
+      if (!ime.current?.composing && sendRef.current({ kind: 'resize', width: target.width, height: target.height }, currentEpoch)) {
         lastResizeRef.current = { width: target.width, height: target.height, pageEpoch: currentEpoch }
       }
     }, 250)
     return () => clearTimeout(timer)
-  }, [canSend, page?.epoch, page?.viewport, pointerActive, running, stageSize, zoom])
+  }, [canSend, compositionActive, page?.epoch, page?.viewport, pointerActive, running, stageSize, zoom])
 
   const getCanvasRect = useCallback((node: HTMLCanvasElement): DOMRect => {
     const cached = canvasRectRef.current
@@ -163,7 +190,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
 
   const validatePlainText = (text: string): boolean => {
     if (!text) return false
-    if (textEncoder.encode(text).length > BROWSER_INPUT_TEXT_MAX_BYTES || DISALLOWED_CONTROL_CHARS.test(text)) {
+    if (!isBrowserInputText(text)) {
       browser.setError('请使用 8 KiB 以内的纯文本。')
       return false
     }
@@ -223,7 +250,10 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
     const node = event.currentTarget
     const point = browserPagePoint(getCanvasRect(node), painted, event.clientX, event.clientY)
     const sample = point && { ...point, modifiers: browserKeyModifiers(event) }
-    if (!sample || !pointerInput.down(event.nativeEvent, sample, painted.pageEpoch)) return
+    if (!sample) return
+    // 在远端移动光标之前结束本地组字，防止旧预览的退格落到新输入框。
+    if (ime.current?.composing) keyboard.current?.blur()
+    if (!pointerInput.down(event.nativeEvent, sample, painted.pageEpoch)) return
     pointerInput.capture(node, () => getCanvasRect(node), painted)
     if (keyboard.current) {
       keyboard.current.style.left = `${sample.x / painted.width * 100}%`
@@ -246,10 +276,10 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
       isComposing: event.nativeEvent.isComposing,
     }, {
       phase,
-      composing: composing.current,
+      composing: Boolean(ime.current?.composing),
       clientIsMac: Boolean(clientIsMac.current),
       remotePlatform: state?.environment?.platform,
-      sinceCompositionEndMs: performance.now() - compositionEndedAt.current,
+      sinceCompositionEndMs: performance.now() - (ime.current?.endedAt ?? -Infinity),
     })
     if (resolved.kind === 'ignore') return
     if (resolved.kind === 'blur') { event.currentTarget.blur(); return }
@@ -271,6 +301,7 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
       return
     }
     if (!running || isForeignInput) return
+    if (target === keyboard.current && (ime.current?.composing || event.nativeEvent.isComposing || event.keyCode === 229)) return
     const shortcut = resolveBrowserShortcut(event)
     if (!shortcut) return
     switch (shortcut) {
@@ -567,21 +598,17 @@ export function ManagedBrowserPanel({ canOperate, expanded = false, onToggleExpa
             ref={keyboard}
             aria-label="浏览器网页键盘输入"
             tabIndex={canPoint ? 0 : -1}
-            disabled={!canPoint}
+            disabled={!canType}
+            autoComplete="off"
+            autoCapitalize="off"
+            spellCheck={false}
             className="pointer-events-none absolute left-0 top-0 size-4 resize-none overflow-hidden opacity-0"
             onKeyDown={event => key(event, 'down')}
             onKeyUp={event => key(event, 'up')}
-            onCompositionStart={() => { composing.current = true }}
-            onCompositionEnd={event => {
-              if (composing.current && canPoint) insertText(event.data)
-              composing.current = false
-              compositionEndedAt.current = performance.now()
-              event.currentTarget.value = ''
-            }}
-            onBlur={() => { composing.current = false; if (keyboard.current) keyboard.current.value = '' }}
             onPaste={event => {
               event.preventDefault()
               if (!canPoint || !painted) return
+              ime.current?.interrupt()
               pasteLocalText(event.clipboardData.getData('text/plain'), painted.pageEpoch)
             }}
           />

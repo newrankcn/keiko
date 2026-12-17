@@ -1,5 +1,5 @@
 import {
-  BROWSER_CURSOR_MAX_BASE64_CHARS, BROWSER_CURSOR_MAX_SIZE, BROWSER_INPUT_TEXT_MAX_BYTES,
+  BROWSER_CURSOR_MAX_BASE64_CHARS, BROWSER_CURSOR_MAX_SIZE, BROWSER_INPUT_MAX_DELETE_BEFORE, BROWSER_INPUT_TEXT_MAX_BYTES,
   isBrowserCursorImage,
   type BrowserControlAction, type BrowserCursorImage,
 } from '@keiko/protocol/gateway'
@@ -19,8 +19,10 @@ export const XK_SUPER_R = 0xffec
 export const XK_SHIFT_L = 0xffe1
 export const XK_SHIFT_R = 0xffe2
 
+const XK_BACKSPACE = 0xff08
+
 const NAMED_KEYSYMS: Readonly<Record<string, number>> = {
-  Backspace: 0xff08,
+  Backspace: XK_BACKSPACE,
   Tab: 0xff09,
   Enter: 0xff0d,
   Pause: 0xff13,
@@ -93,6 +95,15 @@ const MODIFIER_BITS: readonly (readonly [bit: number, keysym: number])[] = [
   [4, XK_SUPER_L],
   [8, XK_SHIFT_L],
 ]
+
+/** 左右修饰键共用协议掩码，临时松键时仍须保留原始 keysym。 */
+function modifierBit(keysym: number): number {
+  if (keysym === XK_ALT_L || keysym === XK_ALT_R) return 1
+  if (keysym === XK_CONTROL_L || keysym === XK_CONTROL_R) return 2
+  if (keysym === XK_SUPER_L || keysym === XK_SUPER_R) return 4
+  if (keysym === XK_SHIFT_L || keysym === XK_SHIFT_R) return 8
+  return 0
+}
 
 /** 将 DOM `PointerEvent.buttons`（1=左、2=右、4=中）转换为 Selkies `m` 掩码（1=左、2=中、4=右）。 */
 export function domButtonsToSelkiesMask(buttons: number): number {
@@ -449,10 +460,7 @@ export class SelkiesInputTranslator {
           : resolved
         if (keysym === null) return []
         const commands: string[] = []
-        const isModifierKey = keysym === XK_ALT_L || keysym === XK_ALT_R ||
-          keysym === XK_CONTROL_L || keysym === XK_CONTROL_R ||
-          keysym === XK_SUPER_L || keysym === XK_SUPER_R ||
-          keysym === XK_SHIFT_L || keysym === XK_SHIFT_R
+        const isModifierKey = modifierBit(keysym) !== 0
 
         if (action.phase === 'down') {
           if (!isModifierKey) {
@@ -488,10 +496,18 @@ export class SelkiesInputTranslator {
         return commands
       }
       case 'text': {
-        // 中文 IME 提交、emoji 与纯文本输入通过 Selkies `co,end,<text>` 直接经 Wayland 虚拟键盘注入。
         const sanitized = sanitizeClipboardText(action.text)
-        if (!sanitized) return []
-        return [`co,end,${sanitized}`]
+        const count = action.deleteBefore ?? 0
+        if (!count) return sanitized ? [`co,end,${sanitized}`] : []
+        if (!Number.isInteger(count) || count < 1 || count > BROWSER_INPUT_MAX_DELETE_BEFORE || sanitized !== action.text) return []
+
+        // 组字替换只占一个队列项。临时释放两侧修饰键，避免 Ctrl+Backspace 整词删除，点按不进入长按心跳。
+        const modifiers = this.activeKeysyms.filter(keysym => modifierBit(keysym) !== 0)
+        const commands = modifiers.map(keysym => `ku,${keysym}`)
+        for (let i = 0; i < count; i++) commands.push(`kd,${XK_BACKSPACE}`, `ku,${XK_BACKSPACE}`)
+        if (sanitized) commands.push(`co,end,${sanitized}`)
+        for (const keysym of modifiers) commands.push(`kd,${keysym}`)
+        return commands
       }
       case 'clipboard-write': {
         const sanitized = sanitizeClipboardText(action.text)
@@ -522,11 +538,7 @@ export class SelkiesInputTranslator {
   }
 
   private recordModifierState(keysym: number, down: boolean): void {
-    const bit = keysym === XK_ALT_L || keysym === XK_ALT_R ? 1
-      : keysym === XK_CONTROL_L || keysym === XK_CONTROL_R ? 2
-      : keysym === XK_SUPER_L || keysym === XK_SUPER_R ? 4
-      : keysym === XK_SHIFT_L || keysym === XK_SHIFT_R ? 8
-      : 0
+    const bit = modifierBit(keysym)
     if (!bit) return
     if (down) this.modifierBits |= bit
     else this.modifierBits &= ~bit

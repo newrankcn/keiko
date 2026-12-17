@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, expectTypeOf, it } from 'vitest'
 import {
-  BROWSER_IDLE_SHUTDOWN_MINUTES, BROWSER_IDLE_SHUTDOWN_MS,
+  BROWSER_IDLE_SHUTDOWN_MINUTES, BROWSER_IDLE_SHUTDOWN_MS, BROWSER_INPUT_MAX_DELETE_BEFORE,
   BROWSER_VIEWPORT_DEFAULT, isBrowserCursorImage, normalizeBrowserViewport, resolveLinuxBrowserAptPackages,
+  type BrowserControlAction, type BrowserStateView,
 } from '../src/gateway/browser.js'
 import { GATEWAY_HTTP_ERRORS, getGatewayHttpErrorName } from '../src/gateway/response.js'
 
@@ -17,6 +18,14 @@ describe('Browser protocol', () => {
     expect(normalizeBrowserViewport({ width: 0, height: 800 })).toBeNull()
     expect(normalizeBrowserViewport({ width: Number.NaN, height: 800 })).toBeNull()
     expect(normalizeBrowserViewport({ width: 1280, height: -10 })).toBeNull()
+  })
+
+  it('仅 text 动作支持可选的有界回删，旧快照可以省略能力标志', () => {
+    type Text = Extract<BrowserControlAction, { kind: 'text' }>
+    expectTypeOf<Text>().toEqualTypeOf<{ readonly kind: 'text'; readonly text: string; readonly deleteBefore?: number }>()
+    expectTypeOf<Extract<BrowserControlAction, { kind: 'clipboard-write' }>>().not.toHaveProperty('deleteBefore')
+    expectTypeOf<BrowserStateView['supportsTextReplacement']>().toEqualTypeOf<boolean | undefined>()
+    expect(BROWSER_INPUT_MAX_DELETE_BEFORE).toBe(64)
   })
 
   it('validates Selkies native cursor image payloads', () => {
