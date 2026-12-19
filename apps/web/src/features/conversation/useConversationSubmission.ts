@@ -35,6 +35,8 @@ export interface PendingConversationInput {
   /** 接续只标记提交状态，不生成待发送的用户气泡。 */
   isControl?: boolean
   runId?: string
+  /** 仅用于待同步占位展示的本地时间戳，不作为服务端持久化时间。 */
+  createdAt?: string
   attachments?: readonly import('@keiko/protocol/domain').ImageAttachment[]
 }
 
@@ -162,7 +164,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
       // 服务端已接收时仍消费原草稿；导航只阻止更新当前页面的提交占位。
       if (!isCurrent()) return true
       setPending(appStore.getState().conversationRuns.some((view) => view.run.id === handle.runId)
-        ? null : { sessionId: target.id, input, references, runId: handle.runId, attachments, isControl: Boolean(editedRun || continuedRun) })
+        ? null : { sessionId: target.id, input, references, runId: handle.runId, createdAt: new Date().toISOString(), attachments, isControl: Boolean(editedRun || continuedRun) })
       // 服务端已接收即视为成功；快照读取失败不能把同一输入变成新的任务。
       void options.refresh().catch(() => undefined)
       return true

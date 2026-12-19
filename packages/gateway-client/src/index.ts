@@ -160,6 +160,9 @@ import {
   connectBrowserFrames,
   type BrowserFrameConnection, type BrowserFrameOptions,
 } from './browser-stream.js'
+import type { TerminalEvent, TerminalOpenInput, TerminalTicket } from '@keiko/protocol/gateway'
+import { openTerminalStream, type TerminalConnection } from './terminal-stream.js'
+export type { TerminalConnection } from './terminal-stream.js'
 export { parseBrowserVideoFrame } from './browser-stream.js'
 export type { BrowserFrameConnection, BrowserFrameOptions, BrowserVideoFrame } from './browser-stream.js'
 
@@ -318,6 +321,18 @@ export class KeikoGatewayClient {
     return this.request('/v1/gateway/browser-authorizations/redeem', {
       method: 'POST', body: JSON.stringify(input), auth: false, redirect: 'error', credentials: 'omit', cache: 'no-store',
     })
+  }
+
+  /** 为当前管理员申请一次性票据；连接独占 PTY，取消信号同时释放已建立的连接。 */
+  async connectTerminal(
+    input: TerminalOpenInput, onEvent: (event: TerminalEvent) => void, signal?: AbortSignal,
+  ): Promise<TerminalConnection> {
+    const page = (globalThis as { location?: { href: string } }).location
+    const endpoint = new URL(this.endpoint.baseUrl + '/v1/terminal/stream', page?.href)
+    const ticket = await this.request<TerminalTicket>('/v1/terminal/tickets', {
+      method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
+    })
+    return openTerminalStream(endpoint, ticket, onEvent, signal)
   }
 
   private async browserStateRequest(path: string, init: RequestInit): Promise<BrowserStateView> {
@@ -1704,7 +1719,7 @@ export class KeikoGatewayClient {
     })
   }
 
-  /** 使用 Gateway Token 初始化首个管理员账号并启用团队用户管理。 */
+  /** 创建首个管理员并返回登录凭据；仅在实例未初始化时允许省略 Gateway Token。 */
   bootstrapAdmin(input: BootstrapAdminInput, signal?: AbortSignal): Promise<LoginResponse> {
     return this.request<LoginResponse>('/v1/auth/bootstrap', {
       method: 'POST',

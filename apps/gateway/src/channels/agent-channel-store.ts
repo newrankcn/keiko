@@ -1,6 +1,13 @@
 import { assertChannelEvent, assertChannelMessageRow, channelRunIdSql, mapChannelOutput, saveChannelOutput, updateChannelMessages } from '../infrastructure/database/sqlite-channel-messages.js'
 import type Database from 'better-sqlite3'
 import { SqliteSessionInputs } from '../infrastructure/database/sqlite-session-inputs.js'
+import {
+  appendSessionInputText,
+  isMergeableSessionInput,
+  isSessionInputControl,
+  isSessionInputDebounceElapsed,
+  isWithinSessionInputDebounceWindow,
+} from '../infrastructure/session-input-debounce.js'
 import { replaceSessionRoute, requestRunCancellation } from '../infrastructure/database/sqlite-session-controls.js'
 import {
   buildChannelRuntimeKey,
@@ -119,7 +126,8 @@ export class AgentChannelStore {
       }
 
       if (status === 'queued' && input.message.kind === 'input') {
-        eventId = new SqliteSessionInputs(this.sqlite).enqueue(session!.id, { input: input.message.input }, `channel:${input.recordId}`, input.queueLimit)
+        eventId = new SqliteSessionInputs(this.sqlite).enqueue(session!.id, { input: input.message.input },
+          `channel:${input.recordId}`, input.queueLimit, input.receivedAt)
         // 输入引用不再依赖条件唯一索引，关联检查和插入必须处于同一即时事务。
         if (this.sqlite.prepare("SELECT 1 FROM channel_messages WHERE direction = 0 AND kind = 'text' AND event_id = ? LIMIT 1").get(eventId)) {
           throw channelError('STORAGE_CONSISTENCY_ERROR', 'Input event already belongs to a channel message')
@@ -248,7 +256,7 @@ export class AgentChannelStore {
   async listQueuedSessionIds(): Promise<readonly string[]> {
     return (this.sqlite.prepare(`
       SELECT session_id AS sessionId
-      FROM channel_messages WHERE direction = 0 AND direction = 0 AND status = 'queued' AND session_id IS NOT NULL
+      FROM channel_messages WHERE direction = 0 AND status = 'queued' AND session_id IS NOT NULL
       GROUP BY session_id ORDER BY MIN(seq)
     `).all() as Array<{ sessionId: string }>).map((row) => row.sessionId)
   }
@@ -335,7 +343,8 @@ export class AgentChannelStore {
 
   async claimNextQueued(input: ClaimChannelQueuedInput): Promise<ChannelInboundRecord | null> {
     return this.sqlite.transaction(() => {
-      if (new SqliteSessionInputs(this.sqlite).queue(input.sessionId)?.pausedReason) return null
+      const inputs = new SqliteSessionInputs(this.sqlite)
+      if (inputs.queue(input.sessionId)?.pausedReason) return null
       const active = this.sqlite.prepare(`
         SELECT 1 FROM runs WHERE session_id = ?
           AND status IN ('pending', 'running', 'waiting_approval', 'waiting_input', 'interrupted', 'cancelling') LIMIT 1
@@ -353,16 +362,55 @@ export class AgentChannelStore {
           ORDER BY seq LIMIT 1
       `).get(input.sessionId) as Row | undefined
       if (!candidate) return null
-      if (candidate.channel_type !== input.channelType ||
-          candidate.account_id !== input.accountId) {
-        throw channelError('CHANNEL_ACCOUNT_IDENTITY_MISMATCH',
-          'FIFO head belongs to a different channel account')
+      const candidateId = String(candidate.id)
+      if (candidate.channel_type !== input.channelType || candidate.account_id !== input.accountId) {
+        throw channelError('CHANNEL_ACCOUNT_IDENTITY_MISMATCH', 'FIFO head belongs to a different channel account')
       }
-      const updated = updateChannelMessages(this.sqlite, `
+      const firstRecord = this.readInbound(candidateId)
+      if (!firstRecord?.eventId || firstRecord.input === null) throw channelError('STORAGE_CONSISTENCY_ERROR', 'Queued channel input is missing')
+      let selected = { row: candidate, record: firstRecord }
+      if (!isSessionInputControl(firstRecord.input)) {
+        const pending = this.sqlite.prepare(`SELECT * FROM channel_messages WHERE session_id = ?
+          AND direction = 0 AND kind = 'text' AND status = 'queued'
+          AND EXISTS(SELECT 1 FROM run_events e WHERE e.id = CAST(channel_messages.event_id AS INTEGER) AND e.type = 'session.input.queued')
+          ORDER BY seq LIMIT 21`).all(input.sessionId) as Row[]
+        if (pending.length > 20) throw channelError('STORAGE_CONSISTENCY_ERROR', 'Session channel input queue exceeds its bound')
+        const group = [{ row: candidate, record: firstRecord }]
+        const firstInput = inputs.get(firstRecord.eventId, firstRecord.sessionId!).record
+        const mergeable = isMergeableSessionInput(firstInput)
+        let mergedText = firstRecord.input
+        for (const row of pending.slice(1)) {
+          if (row.channel_type !== firstRecord.channelType || row.account_id !== firstRecord.accountId ||
+              row.peer_kind !== firstRecord.peer.kind || row.peer_id !== firstRecord.peer.id || row.sender_id !== firstRecord.senderId) break
+          const record = this.readInbound(String(row.id))
+          if (!record?.eventId || record.input === null || isSessionInputControl(record.input) ||
+              !isWithinSessionInputDebounceWindow(firstRecord.createdAt, group[group.length - 1]!.record.createdAt, record.createdAt)) break
+          const nextInput = inputs.get(record.eventId, record.sessionId!).record
+          if (!mergeable || !isMergeableSessionInput(nextInput)) break
+          const combined = appendSessionInputText(mergedText, record.input)
+          if (combined === null) break
+          group.push({ row, record })
+          mergedText = combined
+        }
+        const last = group[group.length - 1]!
+        if (!isSessionInputDebounceElapsed(firstRecord.createdAt, last.record.createdAt, input.updatedAt)) return null
+        if (group.length > 1) {
+          for (const item of group.slice(0, -1)) {
+            const oldInput = inputs.get(item.record.eventId!, item.record.sessionId!).record
+            inputs.cancel(item.record.sessionId!, item.record.eventId!, oldInput.revision)
+            updateChannelMessages(this.sqlite, `UPDATE channel_messages SET status = 'ignored', result_code = 'CHANNEL_INPUT_MERGED', updated_at = ?
+              WHERE id = ? AND direction = 0 AND status = 'queued'`, input.updatedAt, item.row.id)
+          }
+          const latest = inputs.get(last.record.eventId!, last.record.sessionId!).record
+          inputs.edit(last.record.sessionId!, last.record.eventId!, latest.revision, { input: mergedText })
+        }
+        selected = last
+      }
+      const claimed = updateChannelMessages(this.sqlite, `
         UPDATE channel_messages SET status = 'starting', updated_at = ?
         WHERE id = ? AND direction = 0 AND status = 'queued'
-      `, input.updatedAt, candidate.id)
-      return updated === 1 ? this.readInbound(String(candidate.id)) : null
+      `, input.updatedAt, selected.row.id)
+      return claimed === 1 ? this.readInbound(String(selected.row.id)) : null
     }).immediate()
   }
 

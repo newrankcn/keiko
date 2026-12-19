@@ -984,8 +984,8 @@ export class SqliteAgentStore {
     }
     return this.writeTransaction((transaction) => {
       const current = transaction.select({
-        status: runs.status, errorReason: runs.errorReason, sessionId: runs.sessionId,
-      }).from(runs).where(eq(runs.id, runId)).get()
+        status: runs.status, errorReason: runs.errorReason, sessionId: runs.sessionId, sessionKey: sessions.sessionKey,
+      }).from(runs).innerJoin(sessions, eq(sessions.id, runs.sessionId)).where(eq(runs.id, runId)).get()
       if (!current || isRunTerminalStatus(current.status)) return false
       // 取消意图成立后只允许同一个状态的重试或 cancelled 终态，迟到回调不能改写控制面事实。
       if (
@@ -1005,7 +1005,10 @@ export class SqliteAgentStore {
         inArray(runs.status, [...fromStatuses]),
       )).run()
       if (result.changes === 0) return false
-      if (['failed', 'cancelled', 'cancelling'].includes(toStatus) && this.inputs.queue(current.sessionId)) {
+      const sessionKey = parseSessionKey(current.sessionKey)
+      const sharedChannelSession = sessionKey.kind === 'group' || sessionKey.kind === 'channel' ||
+        sessionKey.kind === 'direct' && sessionKey.dmScope === 'main'
+      if (['failed', 'cancelled', 'cancelling'].includes(toStatus) && this.inputs.queue(current.sessionId) && !sharedChannelSession) {
         this.inputs.pause(current.sessionId, toStatus === 'failed' ? 'RUN_FAILED' : 'USER_CANCELLED')
       }
       if (isRunTerminalStatus(toStatus) || toStatus === 'cancelling') {

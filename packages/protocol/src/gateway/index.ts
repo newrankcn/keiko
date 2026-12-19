@@ -13,6 +13,7 @@ export * from './jobs.js'
 export * from './git.js'
 export * from './file-manager.js'
 export * from './browser.js'
+export * from './terminal.js'
 export { compareKeikoVersions } from './semver.js'
 export { KEIKO_UPDATE_STAGES } from './update.js'
 export * from './release.js'
@@ -54,6 +55,7 @@ export type GatewayCapability =
   | 'project-worktrees'
   | 'file-manager'
   | 'managed-browser'
+  | 'workspace-terminal'
   | 'git-commits'
   | 'model-providers'
   | 'mcp-management'
@@ -687,6 +689,8 @@ export const GATEWAY_ERROR_CODES = {
   BROWSER_PROCESS_FAILED: 'BROWSER_PROCESS_FAILED',
   BROWSER_STREAM_LIMIT: 'BROWSER_STREAM_LIMIT',
   BROWSER_INSTALL_FAILED: 'BROWSER_INSTALL_FAILED',
+  TERMINAL_TICKET_INVALID: 'TERMINAL_TICKET_INVALID',
+  TERMINAL_LIMIT: 'TERMINAL_LIMIT',
 } as const
 
 export type GatewayErrorCode = (typeof GATEWAY_ERROR_CODES)[keyof typeof GATEWAY_ERROR_CODES]

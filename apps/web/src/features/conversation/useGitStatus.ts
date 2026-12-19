@@ -5,7 +5,7 @@ import { getGitStatus, getGitStatusBatch } from '../../models/gateway/api.js'
 
 const FALLBACK_CONCURRENCY = 4
 
-/** 目录、Agent、任务状态变化、窗口激活或 refreshKey 变化时刷新分支；旧请求不可跨目录回填。 */
+/** 目录、Agent、鉴权上下文、窗口激活或 refreshKey 变化时刷新分支；旧请求不可跨目录回填。 */
 export function useGitStatus(
   agentId: string | undefined,
   directory: string | null,
@@ -22,6 +22,7 @@ export function useGitStatus(
 /**
  * 批量读取单个或多个目录的只读 Git 分支状态；旧请求不可跨上下文回填。
  * 多目录优先使用批量接口，连接尚未升级批量接口的旧版 Gateway 时平滑降级为受控并发单目录查询。
+ * 任务运行状态（isRunning）不作为刷新触发器，仅保留参数以兼容现有调用方；Run 结束后的分支变化依赖窗口激活或 refreshKey 刷新。
  */
 export function useGitStatuses(
   agentId: string | undefined,
@@ -48,6 +49,8 @@ export function useGitStatuses(
   const contextKey = JSON.stringify([agentId, uniqueDirectories, stableAccess])
   const [result, setResult] = useState<{
     contextKey: string
+    agentId: string | undefined
+    pathsKey: string
     value: Readonly<Record<string, GitStatus>>
   } | null>(null)
 
@@ -101,7 +104,7 @@ export function useGitStatuses(
       const request = new AbortController()
       controller = request
       void loadAll(request.signal).then((value) => {
-        if (!disposed && !request.signal.aborted) setResult({ contextKey, value })
+        if (!disposed && !request.signal.aborted) setResult({ contextKey, agentId, pathsKey, value })
       })
     }
 
@@ -114,9 +117,10 @@ export function useGitStatuses(
       window.removeEventListener('focus', refresh)
       document.removeEventListener('visibilitychange', refresh)
     }
-  }, [agentId, uniqueDirectories, enabled, isRunning, contextKey, stableAccess, refreshKey])
+  }, [agentId, uniqueDirectories, pathsKey, enabled, contextKey, stableAccess, refreshKey])
 
-  return enabled && result !== null && result.contextKey === contextKey
+  // 同一智能体与目录在会话切换或草稿转正期间先沿用上一份结果，待新鉴权上下文查询返回后原地更新，避免底栏闪回“读取分支中…”。
+  return enabled && result !== null && (result.contextKey === contextKey || (result.agentId === agentId && result.pathsKey === pathsKey))
     ? result.value
     : null
 }

@@ -7,6 +7,8 @@ import type { ChannelOrchestrator } from './channel-orchestrator.js'
 import { noRunMessage } from './channel-message-text.js'
 
 const EVENT_BATCH_LIMIT = 100
+export const DEFAULT_CHANNEL_DELIVERY_MAX_CONCURRENT = 8
+export const DEFAULT_CHANNEL_DELIVERY_MAX_PER_ACCOUNT = 4
 
 /** 本轮捕获水位对应的临时发送文案，版本不匹配的输出留给下一次投影。 */
 interface ChannelOutputProjection {
@@ -21,6 +23,8 @@ export interface ChannelDeliveryWorkerOptions {
   streamUpdateIntervalMs?: number
   now?: () => Date
   onDiagnostic?: (code: string) => void
+  /** 代码内固定并发限制；不新增用户配置。 */
+  concurrency?: { maxGlobal?: number; maxPerAccount?: number }
 }
 
 /** 唯一发送 Worker；进度在内存节流，发送失败终结该输出，重启仅接续未终结消息。 */
@@ -28,15 +32,21 @@ export class ChannelDeliveryWorker {
   private timer?: NodeJS.Timeout
   private currentTick?: Promise<void>
   private stopping = false
-  private readonly activeSessions = new Set<string>()
+  private readonly activeSessions = new Map<string, number>()
+  private readonly inFlightSources = new Map<string, Promise<void>>()
+  private readonly activePeers = new Set<string>()
+  private readonly activeAccounts = new Map<string, number>()
   private readonly projections = new Map<string,{
     through:number; content:ChannelMessageContent | null; reasoningDisplay:string
     interruption:{ eventId:string; seq:number } | null
     approval:{ eventId:string; id:string } | null
   }>()
-  private readonly sentDrafts = new Map<string, { content: string; at: number }>()
+  private readonly sentDrafts = new Map<string, { content: string; at: number; sourceId: string }>()
   private readonly now: () => Date
   private readonly onDiagnostic: (code: string) => void
+  private readonly maxConcurrent: number
+  private readonly maxPerAccount: number
+  private nextAccountIndex = 0
 
   constructor(
     _instanceId: string,
@@ -48,8 +58,10 @@ export class ChannelDeliveryWorker {
   ) {
     this.now = options.now ?? (() => new Date())
     this.onDiagnostic = options.onDiagnostic ?? (() => undefined)
+    this.maxConcurrent = concurrencyLimit(options.concurrency?.maxGlobal, DEFAULT_CHANNEL_DELIVERY_MAX_CONCURRENT)
+    this.maxPerAccount = concurrencyLimit(options.concurrency?.maxPerAccount, DEFAULT_CHANNEL_DELIVERY_MAX_PER_ACCOUNT)
   }
-  isSessionActive(sessionId: string): boolean { return this.activeSessions.has(sessionId) }
+  isSessionActive(sessionId: string): boolean { return (this.activeSessions.get(sessionId) ?? 0) > 0 }
   start(): void {
     if (this.timer || this.stopping) return
     this.timer = setInterval(() => this.trigger(),this.options.pollIntervalMs ?? 300)
@@ -61,6 +73,7 @@ export class ChannelDeliveryWorker {
     if (this.timer) clearInterval(this.timer)
     this.timer = undefined
     await this.currentTick?.catch(() => undefined)
+    await Promise.allSettled([...this.inFlightSources.values()])
     this.sentDrafts.clear()
     this.projections.clear()
   }
@@ -77,33 +90,75 @@ export class ChannelDeliveryWorker {
     await this.orchestrator.reconcileStrandedStarting()
     for (const id of await this.messageStore.listQueuedSessionIds()) void this.orchestrator.wakeSession(id).catch(() => undefined)
     const sources = await this.messageStore.listDeliverySources()
-    const activeDrafts = new Set<string>()
-    for (const source of sources) {
-      if (this.stopping) break
-      if (source.sessionId) this.activeSessions.add(source.sessionId)
-      try {
-        await this.manager.executeDeliveryTask(source.channelType,source.accountId,async () => {
-          const current = await this.messageStore.getInboundMessage(source.channelType,source.accountId,source.messageId)
-          if (!current) return
-          const projection = await this.project(current)
-          for (const delivery of await this.messageStore.listPendingOutputs(current.id)) {
-            if (this.stopping) break
-            activeDrafts.add(delivery.message.id)
-            await this.send(delivery,projection)
-          }
-        })
-      } catch (error) {
-        const code = stableErrorCode(error)
-        if (['CHANNEL_ROUTE_INVALID','RUN_NOT_FOUND'].includes(code)) for (const { message } of await this.messageStore.listPendingOutputs(source.id)) {
-          await this.messageStore.completeDeliveryAttempt({ sourceId:source.id,messageId:message.id,expectedEventId:message.eventId,status:'failed',resultCode:code,updatedAt:this.now().toISOString() })
-        }
-        this.onDiagnostic(code)
-      }
-      finally { if (source.sessionId) this.activeSessions.delete(source.sessionId) }
-    }
+    if (this.stopping) return
+    this.scheduleSources(sources)
     const sourceIds = new Set(sources.map((source) => source.id))
     for (const id of this.projections.keys()) if (!sourceIds.has(id)) this.projections.delete(id)
-    for (const id of this.sentDrafts.keys()) if (!activeDrafts.has(id)) this.sentDrafts.delete(id)
+    for (const [id, draft] of this.sentDrafts) if (!sourceIds.has(draft.sourceId)) this.sentDrafts.delete(id)
+  }
+
+  /** 多账号轮转获取槽位；同 Peer 串行，同账号和全局并发均有界。 */
+  private scheduleSources(sources: readonly ChannelInboundRecord[]): void {
+    const accounts = new Map<string, ChannelInboundRecord[]>()
+    for (const source of sources) {
+      const key = accountKey(source.channelType, source.accountId)
+      const bucket = accounts.get(key) ?? []
+      bucket.push(source)
+      accounts.set(key, bucket)
+    }
+    const keys = [...accounts.keys()]
+    if (!keys.length) return
+    const start = this.nextAccountIndex % keys.length
+    const ordered = [...keys.slice(start), ...keys.slice(0, start)]
+    this.nextAccountIndex = (start + 1) % keys.length
+    let scheduled: boolean
+    do {
+      scheduled = false
+      for (const key of ordered) {
+        if (this.stopping || this.inFlightSources.size >= this.maxConcurrent || (this.activeAccounts.get(key) ?? 0) >= this.maxPerAccount) continue
+        const bucket = accounts.get(key)!
+        const index = bucket.findIndex((source) => !this.inFlightSources.has(source.id) && !this.activePeers.has(peerKey(source)))
+        if (index < 0) continue
+        const [source] = bucket.splice(index, 1)
+        if (!source) continue
+        this.launchSource(source, key)
+        scheduled = true
+      }
+    } while (scheduled)
+  }
+
+  private launchSource(source: ChannelInboundRecord, account: string): void {
+    const peer = peerKey(source)
+    if (source.sessionId) this.activeSessions.set(source.sessionId, (this.activeSessions.get(source.sessionId) ?? 0) + 1)
+    this.activePeers.add(peer)
+    this.activeAccounts.set(account, (this.activeAccounts.get(account) ?? 0) + 1)
+    const task = this.manager.executeDeliveryTask(source.channelType, source.accountId, async () => {
+      const current = await this.messageStore.getInboundMessage(source.channelType, source.accountId, source.messageId)
+      if (!current) return
+      const projection = await this.project(current)
+      for (const delivery of await this.messageStore.listPendingOutputs(current.id)) {
+        if (this.stopping) break
+        await this.send(delivery, projection)
+      }
+    }).catch(async (error: unknown) => {
+      const code = stableErrorCode(error)
+      if (['CHANNEL_ROUTE_INVALID','RUN_NOT_FOUND'].includes(code)) for (const { message } of await this.messageStore.listPendingOutputs(source.id)) {
+        await this.messageStore.completeDeliveryAttempt({ sourceId:source.id,messageId:message.id,expectedEventId:message.eventId,status:'failed',resultCode:code,updatedAt:this.now().toISOString() })
+      }
+      this.onDiagnostic(code)
+    }).then(() => undefined).finally(() => {
+      this.inFlightSources.delete(source.id)
+      this.activePeers.delete(peer)
+      const count = (this.activeAccounts.get(account) ?? 1) - 1
+      if (count <= 0) this.activeAccounts.delete(account)
+      else this.activeAccounts.set(account, count)
+      if (source.sessionId) {
+        const sessions = (this.activeSessions.get(source.sessionId) ?? 1) - 1
+        if (sessions <= 0) this.activeSessions.delete(source.sessionId)
+        else this.activeSessions.set(source.sessionId, sessions)
+      }
+    })
+    this.inFlightSources.set(source.id, task)
   }
 
   /** 仅持久化事件水位，文案由本轮一致快照临时生成；每个审批和中断事件各有稳定身份。 */
@@ -227,7 +282,7 @@ export class ChannelDeliveryWorker {
         return
       }
       if (finish) await close('sent')
-      else this.sentDrafts.set(message.id,{ content:serialized,at:this.now().getTime() })
+      else this.sentDrafts.set(message.id,{ content:serialized,at:this.now().getTime(),sourceId:source.id })
     } catch (error) { await close('failed',stableErrorCode(error)) }
     finally { span.end() }
   }
@@ -292,6 +347,15 @@ export class ChannelDeliveryWorker {
 }
 
 /** 持久化出站水位必须使用已提交记录 ID，不接受尚未入库的构造事件。 */
+function concurrencyLimit(value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback
+  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError('Channel delivery concurrency limits must be positive safe integers')
+  return value
+}
+function accountKey(channelType: string, accountId: string): string { return JSON.stringify([channelType, accountId]) }
+function peerKey(source: ChannelInboundRecord): string {
+  return JSON.stringify([source.channelType, source.accountId, source.peer.kind, source.peer.id])
+}
 function eventRecordId(event: RunEvent): string {
   if (!event.recordId) throw channelError('STORAGE_CONSISTENCY_ERROR')
   return event.recordId

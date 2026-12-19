@@ -382,6 +382,7 @@ export const GATEWAY_HTTP_ERRORS = {
   ROLE_IN_USE: { code: 52313, status: 409, message: '该角色仍有绑定用户，无法删除' },
   LAST_ADMIN_PROTECTED: { code: 52314, status: 409, message: '至少需要保留一名启用状态的管理员账号' },
   PASSWORD_POLICY_VIOLATION: { code: 52315, status: 400, message: '密码长度需在 8 到 128 个字符之间且不能包含控制字符' },
+
   // 52400–52499：托管浏览器；错误不携带调试端点、凭据或页面数据。
   BROWSER_NOT_AVAILABLE: { code: 52401, status: 503, message: '托管浏览器环境不可用' },
   BROWSER_NOT_RUNNING: { code: 52402, status: 409, message: '托管浏览器尚未运行' },
@@ -392,6 +393,10 @@ export const GATEWAY_HTTP_ERRORS = {
   BROWSER_PROCESS_FAILED: { code: 52407, status: 500, message: '托管浏览器启动、运行或回收失败' },
   BROWSER_STREAM_LIMIT: { code: 52408, status: 429, message: '浏览器画面连接或票据已达上限' },
   BROWSER_INSTALL_FAILED: { code: 52409, status: 500, message: '内置浏览器下载、校验或解压失败' },
+
+  // 52500–52599：工作区终端。
+  TERMINAL_TICKET_INVALID: { code: 52501, status: 401, message: '终端连接票据无效或已过期' },
+  TERMINAL_LIMIT: { code: 52502, status: 429, message: '终端连接或待用票据已达上限，请关闭空闲终端' },
 } as const satisfies Record<string, GatewayHttpErrorDefinition>
 
 export type GatewayHttpErrorName = keyof typeof GATEWAY_HTTP_ERRORS

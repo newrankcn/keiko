@@ -20,6 +20,7 @@ import {
   prepareGatewayConnection,
   isGatewayAuthenticationError,
   isManagedBrowserAvailable,
+  isTerminalAvailable,
   listModelProviders,
 } from '../../models/gateway/api.js'
 import { isVersionConflictError, notifyVersionConflict } from '../../models/gateway/version-conflict.js'
@@ -43,7 +44,6 @@ import { FilePreviewPanel } from '../../features/file-preview/FilePreviewPanel.j
 import { RunFileChangePanel } from '../../features/conversation/RunFileChanges.js'
 import { MessageTimeline } from '../../features/conversation/MessageTimeline.js'
 import { SessionTodoList } from '../../features/conversation/SessionTodoList.js'
-import { SessionTaskGroupsDialog } from '../../features/conversation/SessionTaskGroupsDialog.js'
 import { QuestionComposer, type QuestionDraft } from '../../features/conversation/QuestionComposer.js'
 import { PromptComposer, type AvailableModelOption } from '../../features/conversation/PromptComposer.js'
 import { ProjectManager } from '../../features/project/ProjectManager.js'
@@ -100,7 +100,8 @@ import {
 import { resolveFileManagerRoots, resolveWorkspaceRoots } from '../../models/workspace/workspace-roots.js'
 import { subscribeViewport, getViewportWidth, LEFT_SIDEBAR_MIN_WIDTH, RIGHT_SIDEBAR_MIN_WIDTH } from '../../models/layout/viewport.js'
 import { RIGHT_SIDEBAR_DEFAULT_WIDTH, resolveSidebarLayoutWidths } from '../../models/layout/sidebar-width.js'
-import { useAnyPermission, usePermission } from '../../features/auth/usePermission.js'
+import { useAnyPermission, useAuth, usePermission } from '../../features/auth/usePermission.js'
+import { useTerminalWorkspace } from '../../features/terminal/TerminalPanel.js'
 
 /** 工作台路由装配入口，连接会话模型与各区域的固定操作。 */
 export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
@@ -147,8 +148,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const rightSidebarRef = useRef(rightSidebar)
   rightSidebarRef.current = rightSidebar
   const [plansSessionId, setPlansSessionId] = useState<string | null>(null)
-  const [taskGroupsSessionId, setTaskGroupsSessionId] = useState<string | null>(null)
-  const currentTaskGroup = useStore(appStore, (state) => state.currentTaskGroup)
   const [gitRefreshKey, setGitRefreshKey] = useState(0)
   const [focusedGitRoot, setFocusedGitRoot] = useState<{ path: string; nonce: number } | null>(null)
   const [fileTreeRefreshKey, setFileTreeRefreshKey] = useState(0)
@@ -159,7 +158,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const fileManagerRootsRef = useRef<readonly FileRootDescriptor[]>([])
   useEffect(() => {
     setPlansSessionId(null)
-    setTaskGroupsSessionId(null)
     setRightSidebar((current) => reconcileRightSidebarForSession(current, sessionId ?? null))
   }, [sessionId])
   useEffect(() => {
@@ -315,8 +313,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const [newProjectDescription, setNewProjectDescription] = useState('')
   const [isCreatingProject, setIsCreatingProject] = useState(false)
   const [workspaceBusyReason, setWorkspaceBusyReason] = useState<string | null>(null)
+  const [hasLoadedSessions, setHasLoadedSessions] = useState(false)
   const [sessionCapabilities, setSessionCapabilities] = useState<Record<string, SessionCapabilities>>({})
   const [sessionRunStatuses, setSessionRunStatuses] = useState<Record<string, RunStatus | null>>({})
+  // 从空白草稿首次创建会话时沿用当前时间线实例，避免滚动容器卸载导致首条消息闪动。
+  const [draftTimelineSlot, setDraftTimelineSlot] = useState(0)
+  const [promotedDraftSessionId, setPromotedDraftSessionId] = useState<string | null>(null)
 
   useEffect(() => {
     if (isNarrow) setDraggingLeftWidth(null)
@@ -400,7 +402,18 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     const id = sessionId ?? null
     if (appStore.getState().currentSessionId !== id) selectStoredSession(id)
   }, [sessionId, selectStoredSession])
+  useEffect(() => {
+    const activeId = sessionId ?? null
+    if (promotedDraftSessionId && activeId !== promotedDraftSessionId) {
+      setPromotedDraftSessionId(null)
+      if (activeId === null) setDraftTimelineSlot((value) => value + 1)
+    }
+  }, [sessionId, promotedDraftSessionId])
   const selectSession = (id: string | null) => {
+    if (promotedDraftSessionId && id !== promotedDraftSessionId) {
+      setPromotedDraftSessionId(null)
+      if (id === null) setDraftTimelineSlot((value) => value + 1)
+    }
     if (appStore.getState().currentSessionId !== id) selectStoredSession(id)
     navigate(id ? `/sessions/${encodeURIComponent(id)}` : '/')
   }
@@ -493,6 +506,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
         setSessionCapabilities(Object.fromEntries(
           items.map((session) => [session.id, session.capabilities]),
         ))
+        setHasLoadedSessions(true)
       } while (sessionListRefreshAgain.current)
     })().catch((error: unknown) => {
       if (alive.current && isGatewayAuthenticationError(error)) onAuthenticationRequired?.()
@@ -586,7 +600,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   }, [refreshSessions])
 
   const conversation = useConversation(currentSession?.id ?? null, isGatewayHealthy, (sessionId, capabilities) => {
-    setSessionCapabilities((current) => ({ ...current, [sessionId]: capabilities }))
+    setSessionCapabilities((current) =>
+      current[sessionId]?.canStartRun === capabilities.canStartRun
+        ? current
+        : { ...current, [sessionId]: capabilities },
+    )
     void refreshSessions().catch(() => undefined)
   })
   const refreshConversation = conversation.refresh
@@ -617,6 +635,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     queueInputs: hasQueuedInputs || Boolean(inputQueue.snapshot?.activeRunId) || Boolean(activeRun && !isRunTerminalStatus(activeRun.status)),
     refresh: refreshSessionData,
     onCreated: (id) => {
+      setPromotedDraftSessionId(id)
       setSessionCapabilities((current) => ({
         ...current, [id]: { canStartRun: true },
       }))
@@ -660,7 +679,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
 
   /** 空白草稿只更新选择；已有会话在服务端成功切换后更新状态，不自动开始实施。 */
   const handleSelectSessionMode = async (mode: SessionMode): Promise<boolean> => {
-    if (isUpdatingSessionMode || isRunActive || submission.pending) return false
+    if (isUpdatingSessionMode || isRunActive || submission.pending || conversation.isLoading) return false
     if (!currentSession) { setDraftSessionMode(mode); return true }
     setIsUpdatingSessionMode(true)
     try {
@@ -719,7 +738,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
 
   /** 保存当前会话的权限偏好；草稿随创建提交，null 恢复继承 Agent。 */
   const handleSelectPermissionMode = async (permissionMode: AccessMode | null) => {
-    if (!effectiveAgent || isUpdatingPermission) return
+    if (!effectiveAgent || isUpdatingPermission || submission.pending) return
     if (!canWriteChat) {
       toast.error('当前账号缺少会话操作权限（chat:write）')
       return
@@ -865,11 +884,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     }
   }
 
-  // 计算输入框禁用原因
+  // 计算输入框禁用原因（会话后台同步期间仅拦截提交，不插入提示行，避免切换会话时输入区抖动）。
   let promptDisabledReason: string | undefined
-  if (conversation.isLoading) {
-    promptDisabledReason = '正在同步会话状态，请稍候'
-  } else if (sessionId && !currentSession) {
+  if (sessionId && !currentSession && hasLoadedSessions) {
     promptDisabledReason = '会话不存在或已删除，请从侧栏选择会话或新建会话'
   } else if (conversation.error) {
     promptDisabledReason = '会话同步失败，请刷新后重试'
@@ -879,7 +896,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     promptDisabledReason = '服务未连接，请先确保本地 Keiko Gateway 已启动'
   } else if (currentSession && currentSessionExpired) {
     promptDisabledReason = '会话已过期，正在清理，请打开当前会话或新建会话'
-  } else if (currentSession && !currentSessionCapabilities?.canStartRun) {
+  } else if (currentSession && currentSessionCapabilities !== undefined && !currentSessionCapabilities.canStartRun) {
     promptDisabledReason = currentSessionSource?.isExternal
       ? '外部渠道会话只能由原消息渠道追加新任务'
       : '当前会话暂不可发起任务'
@@ -927,6 +944,14 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     () => (currentSession ? { sessionId: currentSession.id } : { permissionMode: effectiveDraftPermissionMode }),
     [currentSession, effectiveDraftPermissionMode],
   )
+  const { principal } = useAuth()
+  const terminalOwner = principal?.isAdmin && isTerminalAvailable() ? principal.userId : undefined
+  const terminalTarget = useMemo(() => terminalOwner && gitDirectory && isGatewayHealthy && !currentSessionExpired &&
+    effectiveAgent?.id === effectiveAgentId && (!sessionId || currentSession) && (!effectiveProjectId || effectiveProject)
+    ? { agentId: effectiveAgentId, path: gitDirectory, ...gitAccess } : null,
+  [terminalOwner, gitDirectory, isGatewayHealthy, currentSessionExpired, effectiveAgent, effectiveAgentId, sessionId,
+    currentSession, effectiveProjectId, effectiveProject, gitAccess])
+  const terminal = useTerminalWorkspace(terminalOwner, terminalTarget)
   const fileManagerAvailable = canReadFileManager && fileManagerRoots.length > 0
   const fileManagerUnavailableReason = !canReadFileManager
     ? ('no-permission' as const)
@@ -1008,22 +1033,29 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       onStartNewSession: sidebarActions.startNewSession, renderSessionItem: rows.renderSessionItem }} /></>,
   }} />
 
-  const header = <ConversationHeader key={sessionId ?? 'draft'} isNarrow={isNarrow} onOpenSidebar={() => setSessionDrawerOpen(true)}
+  const activeSessionId = currentSession?.id ?? null
+  const timelineKey = activeSessionId && activeSessionId !== promotedDraftSessionId
+    ? activeSessionId
+    : `draft:${draftTimelineSlot}`
+  const isSessionSyncing =
+    conversation.isLoading ||
+    Boolean(currentSession && currentSessionCapabilities === undefined) ||
+    Boolean(sessionId && !currentSession && !hasLoadedSessions)
+
+  const header = <ConversationHeader isNarrow={isNarrow} onOpenSidebar={() => setSessionDrawerOpen(true)}
     currentSession={currentSession} activeRun={activeRun} effectiveProject={effectiveProject} onRename={handleRenameSession}
     handleResumeRun={handleResumeRun} isGatewayHealthy={isGatewayHealthy} prepareGatewayAndInitialize={prepareGatewayAndInitialize}
     isRunActive={isRunActive} contextWindow={modelProviders.flatMap((provider) => provider.models
       .filter((model) => `${provider.id}/${model.id}` === effectiveModelId))[0]?.contextWindow}
     handleRefreshGateway={handleRefreshGateway} isRefreshing={isRefreshing}
-    onOpenTaskGroups={() => setTaskGroupsSessionId(currentSession?.id ?? null)}
-    hasPendingTaskGroup={Boolean(currentSession && currentTaskGroup?.sessionId === currentSession.id &&
-      (currentTaskGroup.status === 'active' || currentTaskGroup.status === 'paused'))}
     onOpenPlans={() => setPlansSessionId(currentSession?.id ?? null)}
+    terminalOpen={terminal.open} onToggleTerminal={terminal.toggle}
     fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} browserAvailable={browserAvailable}
     rightSidebarOpen={rightSidebar.open} activeBuiltinPage={activeRightPage}
     onToggleBuiltinTab={handleToggleBuiltinTab} onToggleDetails={handleToggleRightSidebar} />
   const timeline = (
   <MessageTimeline
-    key={`timeline:${currentSession?.id ?? 'draft'}`}
+    key={`timeline:${timelineKey}`}
     sessionId={currentSession?.id ?? null}
     pendingInput={submission.pending}
     isLoading={conversation.isLoading}
@@ -1045,12 +1077,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   )
   const composer = <>
   <div hidden={Boolean(pendingQuestion)}>
-    <SessionTodoList key={`todos:${currentSession?.id ?? 'draft'}`} sessionId={currentSession?.id ?? null} pendingInput={submission.pending} />
+    <SessionTodoList key={`todos:${timelineKey}`} sessionId={currentSession?.id ?? null} pendingInput={submission.pending} />
   </div>
 
   {/* 底部任务 Prompt 输入区 */}
   <PromptComposer
-    queueContent={<SessionInputQueue key={currentSession?.id ?? 'draft'}
+    queueContent={<SessionInputQueue key={timelineKey}
       snapshot={inputQueue.snapshot} error={inputQueue.error} onSnapshot={inputQueue.accept}
       disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || !currentSessionCapabilities?.canStartRun || isUpdatingPermission}
       canSteer={canWriteChat && activeRun?.status === 'running' && activeRun.execution.origin.kind === 'local' && !pendingApproval && !pendingQuestion} />}
@@ -1063,19 +1095,20 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     supportsImages
     sessionMode={currentSession ? currentSession.mode : draftSessionMode}
     onSelectSessionMode={handleSelectSessionMode}
-    canSelectSessionMode={canWriteChat && isGatewayHealthy && !currentSessionExpired && !conversation.isLoading &&
+    canSelectSessionMode={canWriteChat && isGatewayHealthy && !currentSessionExpired &&
       !isUpdatingSessionMode && !isUpdatingWorktree && !isUpdatingPermission && !submission.pending && !hasQueuedInputs}
     modelId={effectiveModelId}
     modelSupportsImages={effectiveModel?.supportsImages}
     disabled={
       !canWriteChat ||
       isUpdatingPermission || isUpdatingWorktree || isUpdatingSessionMode ||
-      conversation.isLoading ||
       !!conversation.error ||
       !isGatewayHealthy ||
-      (currentSession ? (currentSessionExpired || !currentSessionCapabilities?.canStartRun) : false)
+      Boolean(sessionId && !currentSession && hasLoadedSessions) ||
+      (currentSession ? (currentSessionExpired || (currentSessionCapabilities !== undefined && !currentSessionCapabilities.canStartRun)) : false)
     }
     disabledReason={!canWriteChat ? '当前账号仅有只读浏览权限，无法发起或修改对话任务' : promptDisabledReason}
+    isSyncing={isSessionSyncing}
     isRunning={isRunActive || hasQueuedInputs}
     isGatewayHealthy={isGatewayHealthy}
     onRetryHealthCheck={prepareGatewayAndInitialize}
@@ -1114,8 +1147,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     sessionId={currentSession?.id}
     permissionMode={currentSession ? currentSession.permissionMode : effectiveDraftPermissionMode}
     effectiveAccessMode={isRunActive ? activeRun?.effectiveAccessPolicy?.mode : undefined}
-    canSelectPermissionMode={canWriteChat && isGatewayHealthy && !currentSessionExpired && !conversation.isLoading && !conversation.error &&
-      !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode && !submission.pending}
+    canSelectPermissionMode={canWriteChat && isGatewayHealthy && !currentSessionExpired && !conversation.error &&
+      !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode}
     allowFullAccess={canFullAccess}
     onSelectPermissionMode={handleSelectPermissionMode}
     projects={projects.filter(
@@ -1124,10 +1157,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     workDirectory={effectiveWorkDirectory}
     project={effectiveProject}
     worktreeControl={effectiveProject && (!currentSession || currentSessionCapabilities?.canStartRun) && (
-      <ProjectWorktreePicker key={`${currentSession?.id ?? 'draft'}:${effectiveProject.id}:${effectiveAgentId}`}
+      <ProjectWorktreePicker key={`${timelineKey}:${effectiveProject.id}:${effectiveAgentId}`}
         project={effectiveProject} selectedPath={currentSession ? currentSession.workDirectory : draftWorkDirectory}
-        disabled={!canWriteChat || !isGatewayHealthy || isRunActive || hasQueuedInputs || isUpdatingWorktree || !!submission.pending || conversation.isLoading || currentSessionExpired}
+        disabled={!canWriteChat || !isGatewayHealthy || isRunActive || hasQueuedInputs || isUpdatingWorktree || !!submission.pending || currentSessionExpired}
         onSelect={async (path) => {
+          if (conversation.isLoading) return
           if (!currentSession) {
             setDraftWorkDirectory(path)
             return
@@ -1167,7 +1201,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     onSubmit={submission.submit}
   />
   </>
-  const main = <InternalRegion slot="main" fallback={ConversationPane} props={{ header, timeline, composer }} />
+  const main = <InternalRegion slot="main" fallback={ConversationPane} props={{ header, timeline, composer, terminal: terminal.panel }} />
   const renderRightTabContent = (tab: RenderableRightSidebarTab, active: boolean) => {
     if (tab.kind === 'builtin') {
       if (tab.pageId === 'browser') {
@@ -1351,23 +1385,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       />
     )}
     <InternalRegion slot="overlay" id="session-edit" fallback={SessionDialogs} props={rows.dialogs} />
-    {currentSession && taskGroupsSessionId === currentSession.id && <SessionTaskGroupsDialog
-      key={`task-groups:${currentSession.id}`}
-      sessionId={currentSession.id}
-      activeRunId={activeRun?.id ?? null}
-      isRunActive={isRunActive}
-      canResume={isGatewayHealthy && !currentSessionExpired && Boolean(currentSessionCapabilities?.canStartRun)}
-      onClose={() => setTaskGroupsSessionId(null)}
-      onResume={(group) => {
-        const prompt = `请继续任务「${group.title}」（任务组：${group.groupId}）。请先读取最新任务进度，再从中断处继续。`
-        promptDraftStore.getState().updateDraft(promptDraftKey, (draft) => ({
-          ...draft,
-          input: [draft.input.trimEnd(), prompt].filter(Boolean).join('\n\n'),
-        }))
-        setTaskGroupsSessionId(null)
-        requestAnimationFrame(() => promptInputRef.current?.focus())
-      }}
-    />}
     {currentSession && plansSessionId === currentSession.id && <InternalRegion key={currentSession.id} slot="overlay" id="plan" fallback={SessionPlansDialog} props={{
       sessionId: currentSession.id, onClose: () => setPlansSessionId(null), onSelect: (plan) => {
         setRightSidebar((current) =>

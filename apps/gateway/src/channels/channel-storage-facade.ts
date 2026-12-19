@@ -27,6 +27,7 @@ import type { ChannelIngressCoordinator } from './channel-ingress-coordinator.js
 /** 入站归属由各 Agent 库中的原始接收记录确定，排重先于新路由。 */
 export class ChannelStorageFacade implements ChannelMessageStore {
   private readonly agents = new Map<string, AgentChannelStore>()
+  private nextQueuedAgentIndex = 0
 
   constructor(
     private readonly manager: AgentStoreManager,
@@ -93,11 +94,29 @@ export class ChannelStorageFacade implements ChannelMessageStore {
     return session ? this.agent(session.agentId).peekNextQueued(sessionId) : null
   }
 
-  /** 保留各 Agent 库内的队首顺序；不同 Agent 的本地序号不参与比较。 */
+  /** 保留各 Agent 库内的队首顺序，并在多 Agent 间轮转交错，避免单 Agent 持续抢占。 */
   async listQueuedSessionIds(): Promise<readonly string[]> {
-    const batches = await Promise.all(this.manager.listDatabases().map((identity) =>
+    const databases = this.manager.listDatabases()
+    if (!databases.length) return []
+    const batches = await Promise.all(databases.map((identity) =>
       this.agent(identity.agentId!).listQueuedSessionIds()))
-    return [...new Set(batches.flat())]
+    const nonEmpty = batches.filter((batch) => batch.length > 0)
+    if (!nonEmpty.length) return []
+    const start = this.nextQueuedAgentIndex % nonEmpty.length
+    this.nextQueuedAgentIndex = (start + 1) % nonEmpty.length
+    const ordered = [...nonEmpty.slice(start), ...nonEmpty.slice(0, start)]
+    const result: string[] = []
+    const seen = new Set<string>()
+    const maxLen = Math.max(...ordered.map((batch) => batch.length))
+    for (let index = 0; index < maxLen; index++) {
+      for (const batch of ordered) {
+        const sessionId = batch[index]
+        if (!sessionId || seen.has(sessionId)) continue
+        seen.add(sessionId)
+        result.push(sessionId)
+      }
+    }
+    return result
   }
 
   async listQueuedSessionIdsForAccount(

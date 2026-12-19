@@ -9,7 +9,7 @@ export const IDLE_CONVERSATION = { isLoading: false, isRefreshing: false, isLoad
 
 /** 管理会话快照、续读、分页与重连。切换会话时取消全部请求和事件批处理。 */
 export function createConversationModel(selectedId: string, onCapabilities: (sessionId: string, capabilities: SessionCapabilities) => void) {
-  let status = { ...IDLE_CONVERSATION, isLoading: true }
+  let status = { ...IDLE_CONVERSATION, isLoading: appStore.getState().conversationSessionId !== selectedId }
   const listeners = new Set<() => void>()
   const set = (patch: Partial<typeof status>) => { status = { ...status, ...patch }; for (const listener of listeners) listener() }
   const setIsRefreshing = (isRefreshing: boolean) => set({ isRefreshing })

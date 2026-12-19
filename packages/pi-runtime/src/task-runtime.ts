@@ -48,6 +48,7 @@ import type {
   SessionStoragePathResolver,
   StartRunInput,
   ReopenRunInput,
+  ActiveRunActivitySnapshot,
   SystemTimeZone,
   TaskRuntime,
   Tool,
@@ -86,7 +87,11 @@ import {
   parseSessionKey,
   isPlanModeOnlyRun,
   requiresVaultApproval,
+  EXECUTION_CAPACITY_FULL_CODE,
 } from '@keiko/protocol'
+import { RunConcurrencyGate, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_CONCURRENT_RUNS_PER_AGENT,
+  type RunConcurrencyGateOptions } from './run-concurrency-gate.js'
+import { SessionExecutionGate } from './session-execution-gate.js'
 import type { PiModelResolver } from './model-catalog.js'
 import { EXTENSION_TOOL_PREFIX } from '@keiko/protocol/extension/host'
 import { isRichTool, MCP_SEARCH_TOOL_NAME, supportsSecretBindings, type PiToolRuntime, type RichTool, type ToolExecutor } from './tool-runtime.js'
@@ -134,6 +139,9 @@ interface ActiveExecution {
   handoff: Promise<void>
   confirmHandoff: () => void
   sessionId: string
+  startedAt: number
+  /** 在 spawn 同步登记，确保同 Session 旧执行器物理退出前新执行只等待、不接管。 */
+  sessionAdmission: Promise<boolean>
   controller: AbortController
   promise: Promise<void>
   eventProjection: Promise<void>
@@ -141,6 +149,10 @@ interface ActiveExecution {
   acceptingInputs: boolean
   /** 超时只结束逻辑等待；本地工具调用退出前继续持有 Session 执行所有权。 */
   pendingTools: Set<Promise<ToolDispatch>>
+  /** 与 Pi 的逻辑结束事件分离，保留逻辑超时后仍未退出的物理调用身份。 */
+  pendingToolCallIds: Set<string>
+  /** 当前尚未物理退出的顶层与嵌套工具调用，用于容量提示和进度快照。 */
+  activeToolCalls: Map<string, { name: string; startedAt: number }>
   /** 嵌套关系只取 Pi 可信事件；完整子调用退出后才收口父脚本。 */
   nestedCalls: Map<string, { parentToolCallId: string; name: string; arguments: unknown }>
   nestedExecutions: Set<Promise<AgentToolResult<any>>>
@@ -261,11 +273,19 @@ export interface PiTaskRuntimeOptions {
   onDiagnostic?: (diagnostic: RunFailureDiagnostic) => void
   /** 模型请求的脱敏耗时；回调失败不影响执行，参数和生成内容不会进入诊断。 */
   onModelDiagnostic?: (diagnostic: ModelRequestDiagnostic) => void
+  /** 代码内固定并发上限；不写入用户配置或数据库。 */
+  concurrency?: Pick<RunConcurrencyGateOptions, 'maxGlobal' | 'maxPerAgent'>
+  /** 任一执行槽空闲时唤醒宿主持久队列；回调异常不能改变 Run 状态。 */
+  onExecutionCapacityAvailable?: (event: { agentId: string; sessionId?: string }) => void
+  /** Run 提交终态或执行器物理退出后定向唤醒同 Session；与全局容量通知分离，避免等待期让槽后漏唤醒。 */
+  onSessionRunSettled?: (event: { agentId: string; sessionId: string; runId: string }) => void
 }
 
 /** 基于 Pi AgentSession 的 Keiko Run 执行器。Pi 管理循环、上下文和会话，Keiko 管理控制面。 */
 export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort {
   private readonly accessPolicies = new SessionAccessPolicies()
+  private readonly concurrencyGate: RunConcurrencyGate
+  private readonly sessionExecutions = new SessionExecutionGate()
   private readonly active = new Map<string, ActiveExecution>()
   private readonly streamBudget = new StreamEventBudget()
   private readonly storageFailures = new Map<string, unknown>()
@@ -290,7 +310,44 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     private readonly skills?: SkillCatalogPort,
     private readonly channelMessages?: ChannelMessageStore,
     private readonly memory?: AgentMemoryPort,
-  ) {}
+  ) {
+    this.concurrencyGate = new RunConcurrencyGate({
+      maxGlobal: options.concurrency?.maxGlobal ?? DEFAULT_MAX_CONCURRENT_RUNS,
+      maxPerAgent: options.concurrency?.maxPerAgent ?? DEFAULT_MAX_CONCURRENT_RUNS_PER_AGENT,
+      onCapacityAvailable: (event) => {
+        try { options.onExecutionCapacityAvailable?.(event) } catch { /* 唤醒失败由后续扫描兜底。 */ }
+      },
+    })
+  }
+
+  /** 以 spawn 的同步顺序预约 Session 独占权；仅在上一执行器完整退出后移交。 */
+  private reserveSessionExecution(runId: string, sessionId: string, signal: AbortSignal): Promise<boolean> {
+    return this.sessionExecutions.reserve(runId, sessionId, signal)
+  }
+
+  /** Session 执行器完全收口后移交独占权；终态提交本身不触发此移交。 */
+  private releaseSessionExecution(runId: string, sessionId: string): void {
+    this.sessionExecutions.release(runId, sessionId)
+  }
+
+  /** 终态提交与执行器物理退出各自幂等唤醒原 Session；回调异常不能改变任务状态。 */
+  private notifySessionRunSettled(agentId: string, sessionId: string, runId: string): void {
+    try { this.options.onSessionRunSettled?.({ agentId, sessionId, runId }) } catch { /* 唤醒失败由后续扫描兜底。 */ }
+  }
+
+  /** 宿主进行容量预检；可选检查 Session 所有权，真正准入仍由同步预约完成。 */
+  hasExecutionCapacity(agentId: string, sessionId?: string): boolean {
+    return this.concurrencyGate.hasCapacity(agentId) && (!sessionId || this.sessionExecutions.hasCapacity(sessionId))
+  }
+
+  /** 查询仍由本进程执行的 Run 与真实在途工具；终态写入不等于执行器已退出。 */
+  getActiveRunActivity(runId: string): ActiveRunActivitySnapshot | null {
+    const execution = this.active.get(runId)
+    if (!execution) return null
+    const activeTools = [...execution.activeToolCalls.values()].map((tool) => ({ ...tool }))
+    return { runId, sessionId: execution.sessionId, startedAt: execution.startedAt,
+      hasActiveTools: activeTools.length > 0, activeTools }
+  }
 
   private get telemetry(): TelemetryPort { return this.options.telemetry ?? NOOP_TELEMETRY }
 
@@ -683,24 +740,27 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const inputs = this.options.inputs
     const operation = (async () => {
       let claimed = false
+      let claimedInputRef = inputRef
       try {
-        const input = await inputs.claimSteer(runId, inputRef, revision)
+        const claimedInput = await inputs.claimSteer(runId, inputRef, revision)
         claimed = true
+        claimedInputRef = claimedInput.inputRef
+        const input = claimedInput.record
         const attachments = input.attachmentIds.length ? await this.options.attachments?.resolve(run.sessionId, input.attachmentIds) : []
         if (!attachments) throw invalidArguments('图片服务不可用')
         if (attachments.length && !(await this.models.resolve(this.configFor(run).modelId)).model.input.includes('image')) {
           throw Object.assign(new Error('当前模型不支持图片'), { code: 'MODEL_IMAGE_UNSUPPORTED' })
         }
         const images = await Promise.all(attachments.map(async (attachment) => ({ type: 'image' as const,
-          ...await this.options.attachments!.readInput(inputRef, run.sessionId, attachment) })))
+          ...await this.options.attachments!.readInput(claimedInputRef, run.sessionId, attachment) })))
         const text = await this.resolvePromptInput(run, { input: input.input!, references: input.references })
         if (!available() || (await this.requireRun(runId)).status !== 'running') throw Object.assign(new Error('引导目标已经结束'), { code: 'WORKSPACE_BUSY' })
         // 检查与入 Pi 队列之间不让出执行权；sendCustomMessage 在返回 Promise 前同步完成队列受理。
         if (!available()) throw Object.assign(new Error('引导目标已经结束'), { code: 'WORKSPACE_BUSY' })
         await execution.session!.sendCustomMessage({ customType: 'keiko.user-input',
-          content: [{ type: 'text', text }, ...images], display: false, details: { runId, inputRef } }, { deliverAs: 'steer' })
+          content: [{ type: 'text', text }, ...images], display: false, details: { runId, inputRef: claimedInputRef } }, { deliverAs: 'steer' })
       } catch (error) {
-        if (claimed) await inputs.release(runId, inputRef)
+        if (claimed) await inputs.release(runId, claimedInputRef)
         throw error
       }
     })()
@@ -747,6 +807,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     })
     if (!cancelled) return toHandle(await this.requireRun(runId))
     await active?.session?.abort().catch(() => undefined)
+    // 无执行器或终态先于执行器退出时也须触发幂等复查；执行器物理退出后会再次触发。
+    this.notifySessionRunSettled(run.agentId, run.sessionId, runId)
     return toHandle((await this.requireRun(runId)))
   }
 
@@ -977,30 +1039,47 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const admitted = await access.admit(prepared.accessRevision, async () => {
         this.assertPreparationActive(controller.signal)
         if (this.storageFailures.has(agent.id)) throw Object.assign(new Error('Agent storage requires recovery'), { code: 'STORAGE_WRITE_FAILED' })
-        const created = await this.store.createRunAtomic({
-          run, config,
-          userMessage: {
-            id: `msg_${crypto.randomUUID().slice(0, 8)}`,
-            sessionId,
-            runId: run.id,
-            recordId: '0',
-            role: 'user' as const,
-            content: input.input,
-            ...(input.references?.length ? { references: input.references } : {}),
-            ...(attachments?.length ? { attachments } : {}),
-            createdAt: now,
-          },
-          createdEvent: {
-            runId: run.id,
-            seq: 1,
-            type: 'run.created',
-            timestamp: now,
-            data: { runId: run.id, sessionId, observation: this.telemetry.currentContext(),
-              ...(input.inputRef ? { inputRef: input.inputRef } : {}) },
-          },
-          ...(prepared.projectDirectory ? { projectDirectory: prepared.projectDirectory } : {}),
-        })
+        let reservationId: string | undefined
+        if (input.requireImmediateCapacity) {
+          reservationId = `reservation_${crypto.randomUUID()}`
+          if (!this.sessionExecutions.hasCapacity(sessionId)) {
+            throw Object.assign(new Error('Session execution is still draining'), { code: 'SESSION_BUSY' })
+          }
+          if (!this.concurrencyGate.tryReserve(reservationId, session.agentId, sessionId)) {
+            throw Object.assign(new Error('Execution capacity is full'), { code: EXECUTION_CAPACITY_FULL_CODE })
+          }
+        }
+        let created: Run
+        try {
+          created = await this.store.createRunAtomic({
+            run, config,
+            userMessage: {
+              id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+              sessionId,
+              runId: run.id,
+              recordId: '0',
+              role: 'user' as const,
+              content: input.input,
+              ...(input.references?.length ? { references: input.references } : {}),
+              ...(attachments?.length ? { attachments } : {}),
+              createdAt: now,
+            },
+            createdEvent: {
+              runId: run.id,
+              seq: 1,
+              type: 'run.created',
+              timestamp: now,
+              data: { runId: run.id, sessionId, observation: this.telemetry.currentContext(),
+                ...(input.inputRef ? { inputRef: input.inputRef } : {}) },
+            },
+            ...(prepared.projectDirectory ? { projectDirectory: prepared.projectDirectory } : {}),
+          })
+        } catch (error) {
+          if (reservationId) this.concurrencyGate.releaseReservation(reservationId)
+          throw error
+        }
         if (this.stopped || controller.signal.aborted) {
+          if (reservationId) this.concurrencyGate.releaseReservation(reservationId)
           await this.store.transitionRunStatus({
             runId: created.id,
             fromStatuses: ['pending'],
@@ -1008,7 +1087,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           })
           return toHandle(await this.requireRun(created.id))
         }
-        void this.spawn(created.id, created.sessionId, true, prepared)
+        void this.spawn(created.id, created.sessionId, true, prepared, reservationId)
         return toHandle(created)
       })
       if (admitted.accepted) return admitted.value
@@ -1024,11 +1103,16 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
 
   /** 同步登记 Run 执行占用以合并并发入口；工具和事件投影退出后才释放会话占用。 */
   private spawn(runId: string, sessionId: string, isNew: boolean,
-    prepared: PreparedExecution): Promise<void> {
-    if (this.active.has(runId)) return this.active.get(runId)!.handoff
+    prepared: PreparedExecution, reservationId?: string): Promise<void> {
+    if (this.active.has(runId)) {
+      if (reservationId) this.concurrencyGate.releaseReservation(reservationId)
+      return this.active.get(runId)!.handoff
+    }
+    if (reservationId) this.concurrencyGate.promoteReservation(reservationId, runId, sessionId)
     const access = this.accessPolicies.retain(sessionId)
     this.executionConfigurations.set(runId, prepared)
     const controller = new AbortController()
+    const sessionAdmission = this.reserveSessionExecution(runId, sessionId, controller.signal)
     let confirmHandoff!: () => void
     const handoff = new Promise<void>((resolve) => { confirmHandoff = resolve })
     const execution: ActiveExecution = {
@@ -1036,11 +1120,15 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       token: Symbol(runId),
       handoff, confirmHandoff,
       sessionId,
+      startedAt: Date.now(),
+      sessionAdmission,
       controller,
       promise: Promise.resolve(),
       eventProjection: Promise.resolve(),
       inputSubmissions: new Set(), acceptingInputs: true,
       pendingTools: new Set(),
+      pendingToolCallIds: new Set(),
+      activeToolCalls: new Map(),
       nestedCalls: new Map(),
       nestedExecutions: new Set(),
       nestedLifetimes: new Map(),
@@ -1083,18 +1171,25 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           execution.segment?.setAttributes({ 'keiko.run.status': latest?.status ?? 'unknown' })
           execution.segment?.end(latest?.status === 'failed' ? 'ERROR' : 'UNSET', latest?.status === 'failed' ? latest.errorReason ?? undefined : undefined)
         } catch { execution.segment?.end() }
-        try {
-          this.options.conversationStore?.detach(sessionId)
-        } finally {
-          execution.releaseExtensionTools?.()
-          this.active.delete(runId)
-          this.executionConfigurations.delete(runId)
-          access.release()
+        try { this.options.conversationStore?.detach(sessionId) } catch (error) {
+          reportRunFailure(this.options.onDiagnostic, { type: 'run.error', runId, sessionId,
+            agentId: prepared.config.agentId, errorReason: (error as { code?: string })?.code ?? 'STORAGE_WRITE_FAILED' })
         }
+        try { execution.releaseExtensionTools?.() } catch (error) {
+          reportRunFailure(this.options.onDiagnostic, { type: 'run.error', runId, sessionId,
+            agentId: prepared.config.agentId, errorReason: (error as { code?: string })?.code ?? 'RUN_CLEANUP_FAILED' })
+        }
+        // 先关闭未送达输入并完成事务清理，再移交 Session 物理所有权，避免下一条越过残留 steer。
         await this.options.inputs?.settled(sessionId, runId).catch((error: unknown) => {
           reportRunFailure(this.options.onDiagnostic, { type: 'run.error', runId, sessionId,
             agentId: prepared.config.agentId, errorReason: (error as { code?: string }).code ?? 'STORAGE_WRITE_FAILED' })
         })
+        this.active.delete(runId)
+        this.releaseSessionExecution(runId, sessionId)
+        this.executionConfigurations.delete(runId)
+        access.release()
+        this.concurrencyGate.release(runId)
+        this.notifySessionRunSettled(prepared.config.agentId, sessionId, runId)
       })
     return handoff
   }
@@ -1103,6 +1198,17 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   private async drive(runId: string, isNew: boolean, execution: ActiveExecution): Promise<void> {
     const run = await this.requireRun(runId)
     if (isRunTerminalStatus(run.status) || isRunCancelPending(run)) return
+    execution.confirmHandoff()
+    const sessionAcquired = await execution.sessionAdmission
+    if (!sessionAcquired) {
+      if (execution.controller.signal.aborted) await this.handleExecutionAbort(run, execution)
+      return
+    }
+    const acquired = await this.concurrencyGate.acquire(run.id, run.agentId, execution.controller.signal, run.sessionId)
+    if (!acquired) {
+      if (execution.controller.signal.aborted) await this.handleExecutionAbort(run, execution)
+      return
+    }
     const storageFailure = this.storageFailures.get(run.agentId)
     if (storageFailure) { this.stopForStorageFailure(run.agentId, execution, storageFailure); throw storageFailure }
     await this.store.assertSessionUsable(run.sessionId)
@@ -1113,7 +1219,6 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     }
     this.beginSegment(execution)
     if (execution.controller.signal.aborted) { await this.handleExecutionAbort(run, execution); return }
-    execution.confirmHandoff()
     const isManualCompaction = isManualCompactionCommand(run.input)
     if (this.stopped || execution.controller.signal.reason === 'shutdown') {
       await this.store.transitionRunStatus({
@@ -1251,6 +1356,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     }
     piSession.subscribe((event) => {
       if (event.type === 'tool_execution_start' && event.parentToolCallId) {
+        const name = execution.toolNames.toInternal(event.toolName) ?? event.toolName
+        execution.activeToolCalls.set(event.toolCallId, { name, startedAt: Date.now() })
         execution.codemodeBudgets.get(event.parentToolCallId)?.pause(event.toolCallId)
         execution.nestedCalls.set(event.toolCallId, {
           parentToolCallId: event.parentToolCallId,
@@ -1366,6 +1473,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
             execution.modelAttempts.delete(eventTurn)
           }
           if (event.type === 'tool_execution_end' && event.parentToolCallId) {
+            if (!execution.pendingToolCallIds.has(event.toolCallId)) execution.activeToolCalls.delete(event.toolCallId)
             execution.nestedLifetimes.get(event.toolCallId)?.finish()
             execution.nestedLifetimes.delete(event.toolCallId)
             execution.nestedCalls.delete(event.toolCallId)
@@ -1751,8 +1859,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       noTools: 'builtin',
       customTools,
     })
-    // 每个安全边界只消费一条引导，正式提交屏障先于下一次模型请求及下一条引导。
-    result.session.agent.steeringMode = 'one-at-a-time'
+    // 仅渠道 Run 批量消费本安全边界前已确认的补充输入；本地 Web 引导保持原有逐条语义。
+    result.session.agent.steeringMode = run.execution.origin.kind === 'channel' ? 'all' : 'one-at-a-time'
     // `tools` 是 Pi 的注册白名单；先注册完整目录，再单独设置初始活动集合，后续才能按需激活。
     result.session.setActiveToolsByName([...new Set(initialTools)])
     return { type: 'session', session: result.session, shouldPromptInput, continuationContent }
@@ -2546,7 +2654,14 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         await this.settleActiveToolInvocations(await this.requireRun(run.id), toolCallId)
       }
       await this.store.cancelPendingApprovalsAtomic(run.id, new Date().toISOString())
-      await this.store.transitionRunStatus({ runId: run.id, fromStatuses: ['waiting_approval'], toStatus: 'running' })
+      const afterCodemode = await this.store.getRun(run.id)
+      if (afterCodemode?.status === 'waiting_approval' && !execution.controller.signal.aborted && !this.stopped) {
+        const acquired = await this.concurrencyGate.unpause(run.id, run.agentId, execution.controller.signal, run.sessionId)
+        if (acquired) {
+          const resumed = await this.store.transitionRunStatus({ runId: run.id, fromStatuses: ['waiting_approval'], toStatus: 'running' })
+          if (!resumed) this.concurrencyGate.pause(run.id)
+        }
+      }
       execution.codemodeBudgets.delete(toolCallId)
     }
     if (execution.eventProjectionError) throw execution.eventProjectionError
@@ -2657,7 +2772,22 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const wait = async () => {
       await this.recordToolInvocation({ runId: context.runId, toolCallId: call.toolCallId, name: call.name, arguments: call.arguments, status: 'waiting_approval' })
       this.pauseSegment(execution, 'approval')
-      await this.store.transitionRunStatus({ runId: context.runId, fromStatuses: ['running'], toStatus: 'waiting_approval', event: { runId: context.runId, seq: 0, type: 'run.status_changed', timestamp: new Date().toISOString(), data: { from: 'running', to: 'waiting_approval', approvalId, observation: execution?.previousObservation } } })
+      const changed = await this.store.transitionRunStatus({ runId: context.runId, fromStatuses: ['running'], toStatus: 'waiting_approval', event: { runId: context.runId, seq: 0, type: 'run.status_changed', timestamp: new Date().toISOString(), data: { from: 'running', to: 'waiting_approval', approvalId, observation: execution?.previousObservation } } })
+      if (changed) this.concurrencyGate.pause(context.runId)
+    }
+    const resume = async (withEvent = true): Promise<boolean> => {
+      const acquired = await this.concurrencyGate.unpause(context.runId, context.config.agentId, context.signal, context.sessionId)
+      if (!acquired) return false
+      const resumed = await this.store.transitionRunStatus({
+        runId: context.runId,
+        fromStatuses: ['waiting_approval'],
+        toStatus: 'running',
+        ...(withEvent ? { event: { runId: context.runId, seq: 0, type: 'run.status_changed' as const,
+          timestamp: new Date().toISOString(), data: { from: 'waiting_approval' as const, to: 'running' as const } } } : {}),
+      })
+      if (!resumed) { this.concurrencyGate.pause(context.runId); return false }
+      this.beginSegment(execution)
+      return true
     }
     try {
       await wait()
@@ -2665,23 +2795,21 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         if (context.signal.aborted) return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
         let approval = await this.store.getApproval(approvalId)
         if (!approval) {
-          await this.store.transitionRunStatus({ runId: context.runId, fromStatuses: ['waiting_approval'], toStatus: 'running' })
+          if (!await resume(false)) return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
           return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Approval record was not found', errorCode: 'APPROVAL_NOT_FOUND', isTruncated: false, durationMs: 0 } }
         }
         if (approval.status === 'pending' && Date.now() >= Date.parse(approval.expiresAt)) {
           approval = await this.store.expireApprovalAtomic(approval.id, new Date().toISOString()) ?? approval
         }
         if (approval.status === 'rejected') {
-          await this.store.transitionRunStatus({ runId: context.runId, fromStatuses: ['waiting_approval'], toStatus: 'running' })
+          if (!await resume(false)) return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
           return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool denied by operator', errorCode: 'TOOL_DENIED', isTruncated: false, durationMs: 0 } }
         }
         if (approval.status === 'approved' ||
             (approval.status === 'superseded' && !requiresVaultApproval(approval.toolName, approval.argumentsSummary))) {
-          const resumed = await this.store.transitionRunStatus({ runId: context.runId, fromStatuses: ['waiting_approval'], toStatus: 'running', event: { runId: context.runId, seq: 0, type: 'run.status_changed', timestamp: new Date().toISOString(), data: { from: 'waiting_approval', to: 'running' } } })
-          if (!resumed) {
+          if (!await resume()) {
             return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
           }
-          this.beginSegment(execution)
           dispatch = await this.invokeToolWithTimeout(call, context, executor)
           if (dispatch.type === 'input_required') return this.waitForQuestion(dispatch.question, context)
           if (dispatch.type === 'result') return dispatch
@@ -2691,15 +2819,15 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           continue
         }
         if (approval.status === 'superseded') {
-          await this.store.transitionRunStatus({ runId: context.runId, fromStatuses: ['waiting_approval'], toStatus: 'running' })
+          if (!await resume(false)) return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
           return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Vault approval is no longer valid; submit a new tool call', errorCode: 'APPROVAL_CONTEXT_CHANGED', isTruncated: false, durationMs: 0 } }
         }
         if (approval.status === 'expired') {
-          await this.store.transitionRunStatus({ runId: context.runId, fromStatuses: ['waiting_approval'], toStatus: 'running' })
+          if (!await resume(false)) return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
           return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Approval expired', errorCode: 'APPROVAL_TIMEOUT', isTruncated: false, durationMs: 0 } }
         }
         if (approval.status === 'cancelled') {
-          await this.store.transitionRunStatus({ runId: context.runId, fromStatuses: ['waiting_approval'], toStatus: 'running' })
+          if (!await resume(false)) return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
           return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Approval was cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
         }
         await new Promise((resolve) => setTimeout(resolve, 100))
@@ -2713,6 +2841,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   private async waitForQuestion(initial: RunQuestion, context: RunContext): Promise<Extract<ToolDispatch, { type: 'result' }>> {
     const execution = this.active.get(context.runId)
     this.pauseSegment(execution, 'input')
+    this.concurrencyGate.pause(context.runId)
     try { return await this.waitForAnswer(initial, context) }
     finally { if (!context.signal.aborted) this.beginSegment(execution) }
   }
@@ -2728,7 +2857,15 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       if (question.status === 'answered' || question.status === 'skipped') {
         const output = questionResultOutput(question)
         if (Buffer.byteLength(output, 'utf8') > context.config.limits.maxToolOutputBytes) throw invalidArguments('Question answer exceeds tool output limit')
-        if (run.status === 'waiting_input' && !await this.store.transitionRunStatus({ runId: run.id, fromStatuses: ['waiting_input'], toStatus: 'running', event: { runId: run.id, seq: 0, type: 'run.status_changed', timestamp: new Date().toISOString(), data: { from: 'waiting_input', to: 'running' } } })) throw Object.assign(new Error('Run stopped before receiving the answer'), { code: 'TOOL_CANCELLED' })
+        if (run.status === 'waiting_input') {
+          const acquired = await this.concurrencyGate.unpause(run.id, run.agentId, context.signal, run.sessionId)
+          if (!acquired) throw Object.assign(new Error('Question waiting cancelled'), { code: 'TOOL_CANCELLED' })
+          const resumed = await this.store.transitionRunStatus({ runId: run.id, fromStatuses: ['waiting_input'], toStatus: 'running', event: { runId: run.id, seq: 0, type: 'run.status_changed', timestamp: new Date().toISOString(), data: { from: 'waiting_input', to: 'running' } } })
+          if (!resumed) {
+            this.concurrencyGate.pause(run.id)
+            throw Object.assign(new Error('Run stopped before receiving the answer'), { code: 'TOOL_CANCELLED' })
+          }
+        }
         return { type: 'result', result: { toolCallId: question.toolCallId, status: 'succeeded', output, isTruncated: false, durationMs: Math.max(0, Date.now() - Date.parse(question.createdAt)) } }
       }
       if (question.status !== 'pending') throw Object.assign(new Error('Question is no longer pending'), { code: 'TOOL_CANCELLED' })
@@ -2767,11 +2904,14 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       controller.abort('tool-timeout')
     }, timeoutMs)
     const invoke = () => this.tools.invoke(call, { ...context, toolDeadline, signal: controller.signal }, executor)
+    const toolStartedAt = Date.now()
+    execution.pendingToolCallIds.add(call.toolCallId)
+    execution.activeToolCalls.set(call.toolCallId, { name: call.name, startedAt: toolStartedAt })
     const invocation = execution.segment ? execution.segment.run(invoke) : invoke()
     execution.pendingTools.add(invocation)
     void invocation.then(
-      () => execution.pendingTools.delete(invocation),
-      () => execution.pendingTools.delete(invocation),
+      () => { execution.pendingTools.delete(invocation); execution.pendingToolCallIds.delete(call.toolCallId); execution.activeToolCalls.delete(call.toolCallId) },
+      () => { execution.pendingTools.delete(invocation); execution.pendingToolCallIds.delete(call.toolCallId); execution.activeToolCalls.delete(call.toolCallId) },
     )
     let onToolAbort: (() => void) | undefined
     let abortDispatch: { type: 'result'; result: ToolResult } | undefined
@@ -3371,6 +3511,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         errorReason,
         ...(safeDetails ? { errorDetails: safeDetails } : {}),
       })
+      this.notifySessionRunSettled(run.agentId, run.sessionId, runId)
     }
   }
 

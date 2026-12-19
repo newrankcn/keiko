@@ -1,6 +1,6 @@
-import { useRef, useState, type FormEvent } from 'react'
+import { useState, type FormEvent } from 'react'
 import { Link } from 'react-router'
-import { CheckCircle2, Eye, EyeOff, KeyRound, Loader2, ShieldCheck, UserPlus } from 'lucide-react'
+import { Eye, EyeOff, KeyRound, Loader2, ShieldCheck, UserPlus } from 'lucide-react'
 import { GatewayConnectionError } from '@keiko/gateway-client'
 import {
   GATEWAY_ERROR_CODES,
@@ -13,8 +13,6 @@ import {
   connectGateway,
   gatewayBaseUrl,
   getAuthMode,
-  getGatewayCredentialKind,
-  getGatewayToken,
   isGatewayAuthenticationError,
   prepareGatewayConnection,
 } from '../../models/gateway/api.js'
@@ -39,8 +37,7 @@ export interface SetupPageProps {
 
 /**
  * 新实例默认初始化页面（`/setup`）。
- * 始终以 Gateway Token 作为权限校验依据（桌面打开自动携带，浏览器直连同页验证），
- * 单步引导创建首个超级管理员账号，并保留「暂不启用，以单机模式继续」跳过入口。
+ * 本机直连时只需填写账号信息；需要额外验证或选择单机模式时才展示 Token 输入框。
  */
 export function SetupPage({
   connected,
@@ -49,9 +46,9 @@ export function SetupPage({
   onSkipped,
   onAlreadyInitialized,
 }: SetupPageProps) {
-  const [token, setToken] = useState(getGatewayCredentialKind() === 'gateway-token' ? (getGatewayToken() ?? '') : '')
+  const [tokenRequested, setTokenRequested] = useState(false)
+  const [token, setToken] = useState('')
   const [showToken, setShowToken] = useState(false)
-  const [tokenVerified, setTokenVerified] = useState(false)
 
   const [username, setUsername] = useState('admin')
   const [nickname, setNickname] = useState('管理员')
@@ -64,21 +61,12 @@ export function SetupPage({
   const [skipping, setSkipping] = useState(false)
   const [error, setError] = useState('')
 
-  const tokenInputRef = useRef<HTMLInputElement>(null)
   const address = new URL(gatewayBaseUrl || '/', window.location.href).toString()
-  const isTokenReady = connected || tokenVerified
   const busy = submitting || skipping
 
   const handleBootstrapSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (busy) return
-
-    const trimmedToken = token.trim()
-    if (!isTokenReady && !trimmedToken) {
-      setError('请先填写 Gateway Token 以验证实例管理权限。')
-      tokenInputRef.current?.focus()
-      return
-    }
 
     const trimmedUsername = username.trim().toLowerCase()
     const trimmedNickname = nickname.trim()
@@ -103,16 +91,11 @@ export function SetupPage({
     setError('')
     try {
       await prepareGatewayConnection()
-      if (!isTokenReady) {
-        await connectGateway(trimmedToken)
-        setTokenVerified(true)
-      }
-
       const result = await bootstrapAdminAccount({
         username: trimmedUsername,
         nickname: trimmedNickname,
         password,
-      })
+      }, token.trim() || undefined)
       const currentMode = authStore.getState().authMode
       authStore.getState().setPrincipal(result.principal)
       authStore.getState().setAuthMode({
@@ -147,8 +130,10 @@ export function SetupPage({
         return
       }
       if (isGatewayAuthenticationError(cause)) {
-        setTokenVerified(false)
-        setError('Gateway Token 不正确，请核对后重试。')
+        setTokenRequested(true)
+        setError(token.trim() || connected
+          ? 'Gateway Token 无效，请核对后重试。'
+          : '请在运行 Gateway 的电脑上直接打开初始化页面，或填写 Gateway Token 后重试。')
       } else if (cause instanceof GatewayConnectionError) {
         setError(cause.message || '初始化失败，请检查表单后重试。')
       } else {
@@ -162,25 +147,23 @@ export function SetupPage({
   const handleSkipSetup = async () => {
     if (busy) return
     const trimmedToken = token.trim()
-    if (!isTokenReady && !trimmedToken) {
-      setError('以单机模式进入前，请先填写上方 Gateway Token。')
-      tokenInputRef.current?.focus()
+    if (!connected && !trimmedToken) {
+      setTokenRequested(true)
+      setError('单机模式需要 Gateway Token，填写后再次点击「以单机模式继续」。')
       return
     }
 
     setSkipping(true)
     setError('')
     try {
-      if (!isTokenReady) {
+      if (!connected) {
         await prepareGatewayConnection()
         await connectGateway(trimmedToken)
-        setTokenVerified(true)
       }
       rememberSetupSkipped(true)
       await onSkipped()
     } catch (cause) {
       if (isGatewayAuthenticationError(cause)) {
-        setTokenVerified(false)
         setError('Gateway Token 不正确，请核对后重试。')
       } else {
         setError('无法连接 Gateway，请确认服务地址和运行状态后重试。')
@@ -211,9 +194,9 @@ export function SetupPage({
           </div>
 
           <ShieldCheck className="mb-3.5 h-6 w-6 text-primary" aria-hidden="true" />
-          <h1 id="setup-title" className="text-xl font-semibold">初始化 Keiko 实例</h1>
+          <h1 id="setup-title" className="text-xl font-semibold">创建管理员账号</h1>
           <p className="mt-2 text-sm leading-6 text-muted-foreground">
-            为新实例创建首个管理员账号，开启账号登录与角色权限管理；也可暂不启用，继续使用单机模式。
+            创建后将自动登录。以后可使用用户名和密码登录此实例，并管理其他账号和权限。
           </p>
 
           <div className="mt-5 rounded-xl bg-secondary px-3.5 py-2.5 text-xs text-muted-foreground">
@@ -221,52 +204,7 @@ export function SetupPage({
             <span className="break-all font-mono text-foreground">{address}</span>
           </div>
 
-          {isTokenReady && (
-            <div className="mt-4 flex items-center gap-2 rounded-xl border border-success/25 bg-success-muted px-3.5 py-2.5 text-xs font-medium text-success">
-              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>已通过 Gateway Token 验证实例管理权限</span>
-            </div>
-          )}
-
           <form onSubmit={handleBootstrapSubmit} className="mt-5 space-y-4">
-            {!isTokenReady && (
-              <div>
-                <label htmlFor="setup-gateway-token" className="mb-1.5 flex items-center gap-1.5 text-sm font-medium">
-                  <KeyRound className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-                  Gateway Token
-                </label>
-                <div className="relative">
-                  <Input
-                    ref={tokenInputRef}
-                    id="setup-gateway-token"
-                    type={showToken ? 'text' : 'password'}
-                    value={token}
-                    onChange={(event) => { setToken(event.target.value); setError('') }}
-                    placeholder="粘贴实例 Gateway Token"
-                    autoComplete="off"
-                    autoFocus
-                    spellCheck={false}
-                    disabled={busy}
-                    error={!!error}
-                    aria-describedby="setup-token-help"
-                    className="h-10 pr-10 font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowToken((visible) => !visible)}
-                    aria-label={showToken ? '隐藏 token' : '显示 token'}
-                    aria-pressed={showToken}
-                    className="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    {showToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
-                </div>
-                <p id="setup-token-help" className="mt-1.5 text-xs leading-5 text-muted-foreground">
-                  默认位于 <code className="break-all">~/.keiko/config/gateway-token</code>（开发环境为 <code className="break-all">~/.keiko-dev/config/gateway-token</code>）。
-                </p>
-              </div>
-            )}
-
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
               <div>
                 <label htmlFor="setup-username" className="mb-1.5 block text-sm font-medium">
@@ -279,7 +217,7 @@ export function SetupPage({
                   onChange={(event) => { setUsername(event.target.value); setError('') }}
                   placeholder="2–32 位小写字母或数字"
                   autoComplete="username"
-                  autoFocus={isTokenReady}
+                  autoFocus
                   spellCheck={false}
                   required
                   disabled={busy}
@@ -360,6 +298,43 @@ export function SetupPage({
               </div>
             </div>
 
+            {tokenRequested && (
+              <div>
+                <label htmlFor="setup-gateway-token" className="mb-1.5 flex items-center gap-1.5 text-sm font-medium">
+                  <KeyRound className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                  Gateway Token
+                </label>
+                <div className="relative">
+                  <Input
+                    id="setup-gateway-token"
+                    type={showToken ? 'text' : 'password'}
+                    value={token}
+                    onChange={(event) => { setToken(event.target.value); setError('') }}
+                    placeholder="粘贴实例 Gateway Token"
+                    autoComplete="off"
+                    autoFocus
+                    spellCheck={false}
+                    disabled={busy}
+                    error={!!error}
+                    aria-describedby="setup-token-help"
+                    className="h-10 pr-10 font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowToken((visible) => !visible)}
+                    aria-label={showToken ? '隐藏 token' : '显示 token'}
+                    aria-pressed={showToken}
+                    className="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {showToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+                <p id="setup-token-help" className="mt-1.5 text-xs leading-5 text-muted-foreground">
+                  仅远程初始化或进入单机模式时需要。默认位于 <code className="break-all">~/.keiko/config/gateway-token</code>（开发环境为 <code className="break-all">~/.keiko-dev/config/gateway-token</code>）。
+                </p>
+              </div>
+            )}
+
             {error && (
               <p id="setup-error" role="alert" className="text-xs leading-5 text-destructive">
                 {error}
@@ -371,7 +346,7 @@ export function SetupPage({
                 type="submit"
                 size="lg"
                 className="w-full gap-2"
-                disabled={busy || (!isTokenReady && !token.trim()) || !username.trim() || !nickname.trim() || !password || !confirmPassword}
+                disabled={busy || !username.trim() || !nickname.trim() || !password || !confirmPassword}
               >
                 {submitting ? (
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -394,11 +369,11 @@ export function SetupPage({
                   ? '返回任务台'
                   : skipping
                     ? '正在进入单机模式…'
-                    : '暂不启用，以单机模式继续'}
+                    : '以单机模式继续'}
               </Button>
             </div>
 
-            {!isTokenReady && (
+            {!connected && (
               <div className="pt-1 text-center">
                 <Link
                   to="/connect"

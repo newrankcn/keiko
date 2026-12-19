@@ -1,9 +1,10 @@
+import { requireStreamOrigin as requireOrigin } from '../security.js'
 import type { ServerResponse } from 'node:http'
 import { monitorEventLoopDelay } from 'node:perf_hooks'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { WebSocket } from '@fastify/websocket'
 import {
-  BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, normalizeBrowserViewport, normalizeGatewayOrigin,
+  BROWSER_STREAM_PROTOCOL, BROWSER_TICKET_PROTOCOL_PREFIX, normalizeBrowserViewport,
   type BrowserOpenInput, type BrowserStateView, type BrowserStreamError,
   type BrowserStreamServerMessage, type BrowserStreamStats, type BrowserStreamTicketInput,
 } from '@keiko/protocol/gateway'
@@ -20,7 +21,6 @@ const TICKET = /^[A-Za-z0-9_-]{43}$/
 const HEARTBEAT_MS = 20_000
 const LOOP_RESOLUTION_MS = 20
 const VIDEO_BACKPRESSURE_TERMINATE_BYTES = 4 * 1024 * 1024
-const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 interface BrowserAuthorization {
   readonly authService?: AuthService
@@ -55,19 +55,6 @@ function operatorFor(request: FastifyRequest, authorization: BrowserAuthorizatio
   const actor = actorFor(request, authorization)
   if (!actor.permits('control')) throw new BrowserAccessError('PERMISSION_DENIED')
   return actor
-}
-
-/** 直连仅允许当前端口的 HTTP 回环来源，反代或跨端口来源必须显式列入白名单。 */
-function requireOrigin(request: FastifyRequest, allowedOrigins: readonly string[]): string {
-  const origin = request.headers.origin
-  const normalized = normalizeGatewayOrigin(origin)
-  if (normalized && normalized === origin) {
-    if (allowedOrigins.includes(normalized)) return normalized
-    const url = new URL(normalized)
-    if (url.protocol === 'http:' && loopbackHosts.has(url.hostname) &&
-        Number(url.port || '80') === request.raw.socket.localPort) return normalized
-  }
-  throw new BrowserAccessError('FORBIDDEN_CORS')
 }
 
 function requireBody(value: unknown, keys: readonly string[]): Record<string, unknown> {
@@ -329,7 +316,7 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
   const upgrades = new WeakMap<FastifyRequest, { session: BrowserPageSession; handle: BrowserStreamHandle }>()
   app.get('/v1/browser/stream', {
     websocket: true,
-    config: { ...view.config, managedBrowserUpgrade: true },
+    config: { ...view.config, ticketUpgrade: true },
     preHandler: async request => {
       if (!request.ws) return
       const origin = requireOrigin(request, authorization.allowedOrigins)

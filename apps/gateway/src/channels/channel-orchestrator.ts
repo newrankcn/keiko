@@ -65,6 +65,8 @@ export class ChannelOrchestrator {
   private readonly activeAccountTasks = new Map<string, Set<Promise<void>>>()
   private readonly activeIngressTasks = new Map<string, Set<Promise<ChannelInboundReceipt>>>()
   private readonly stopDispatches = new Map<string, Promise<void>>()
+  private readonly queuedNoticeAt = new Map<string, number>()
+  private readonly progressNoticeAt = new Map<string, number>()
   private readonly pausedAccounts = new Set<string>()
   private draining = false
   private updateBlocked: () => boolean = () => false
@@ -220,11 +222,15 @@ export class ChannelOrchestrator {
         'accepted',
         accepted.record.resultCode ?? accepted.record.status,
       )
+      const passiveNotice = accepted.record.status === 'queued' && accepted.record.sessionId
+        ? await this.queueNoticeIfWaiting(message, accepted.record)
+        : undefined
       if (accepted.record.status === 'queued' && accepted.record.sessionId) {
         void this.wakeSession(accepted.record.sessionId).catch(() => undefined)
       }
       return {
         retainReplyContext: accepted.record.status === 'queued' || accepted.record.resultCode !== 'CHANNEL_INPUT_EMPTY',
+        ...(passiveNotice ? { passiveNotice } : {}),
       }
     } catch (error) {
       this.logIngress(message, 'failed', stableErrorCode(error))
@@ -246,6 +252,37 @@ export class ChannelOrchestrator {
       this.stopDispatches.delete(runId)
     })
     this.stopDispatches.set(runId, task)
+  }
+
+  /** 仅对确实在 Session 队列中等待的消息发送临时提示；重复来源在到达此处前已排重。 */
+  private async queueNoticeIfWaiting(message: ChannelInboundMessage, record: ChannelInboundRecord): Promise<string | undefined> {
+    if (message.kind !== 'input' || !record.sessionId) return undefined
+    const active = await this.sessionStore.getActiveRunBySession(record.sessionId)
+    const head = await this.messageStore.peekNextQueued(record.sessionId)
+    if (active && active.execution.origin.kind === 'channel') {
+      const origin = active.execution.origin
+      const sameSource = origin.channelType === record.channelType && origin.accountId === record.accountId &&
+        origin.peer.kind === record.peer.kind && origin.peer.id === record.peer.id && origin.senderId === record.senderId
+      const blockedByOther = Boolean(head && head.id !== record.id && head.senderId !== record.senderId)
+      if (sameSource && active.status === 'running' && !blockedByOther) {
+        const activity = this.runtime.getActiveRunActivity?.(active.id)
+        if (!activity?.hasActiveTools) return undefined
+        const now = Date.parse(this.now())
+        const lastProgress = this.progressNoticeAt.get(active.id)
+        if (lastProgress !== undefined && now - lastProgress < 5_000) return undefined
+        this.progressNoticeAt.set(active.id, now)
+        for (const [runId, timestamp] of this.progressNoticeAt) if (now - timestamp > 60_000) this.progressNoticeAt.delete(runId)
+        return '正在处理你的消息，请稍候。'
+      }
+    }
+    if (!active && (!head || head.id === record.id)) return undefined
+    const key = JSON.stringify([record.sessionId, record.senderId])
+    const now = Date.parse(this.now())
+    const previous = this.queuedNoticeAt.get(key)
+    if (previous !== undefined && now - previous < 3_000) return undefined
+    this.queuedNoticeAt.set(key, now)
+    for (const [identity, timestamp] of this.queuedNoticeAt) if (now - timestamp > 60_000) this.queuedNoticeAt.delete(identity)
+    return '已收到，你的消息已排队。'
   }
 
   private logIngress(
@@ -298,7 +335,7 @@ export class ChannelOrchestrator {
 
   private async reconcileStartingAssociations(skipActiveSessions: boolean): Promise<void> {
     for (const record of await this.messageStore.listStarting()) {
-      if (!record.sessionId || !record.input) {
+      if (!record.sessionId || record.input === null) {
         await this.failInvalidStarting(record.id)
         continue
       }
@@ -317,6 +354,15 @@ export class ChannelOrchestrator {
     this.schedulingEnabled = true
     for (const sessionId of await this.messageStore.listQueuedSessionIds()) {
       if (this.draining || signal?.aborted) return
+      await this.wakeSession(sessionId)
+    }
+  }
+
+  /** 执行槽释放后重扫已排队 Session；Run 门禁会原子校验并拒绝过量准入。 */
+  async capacityAvailable(): Promise<void> {
+    if (this.draining || !this.schedulingEnabled || this.updateBlocked()) return
+    for (const sessionId of await this.messageStore.listQueuedSessionIds()) {
+      if (this.draining || this.updateBlocked()) return
       await this.wakeSession(sessionId)
     }
   }
@@ -381,7 +427,7 @@ export class ChannelOrchestrator {
   ): Promise<void> {
     for (const record of await this.messageStore.listStarting()) {
       if (record.channelType !== channelType || record.accountId !== accountId) continue
-      if (!record.sessionId || !record.input) {
+      if (!record.sessionId || record.input === null) {
         await this.failInvalidStarting(record.id)
         continue
       }
@@ -439,12 +485,15 @@ export class ChannelOrchestrator {
       }
       return
     }
+    const session = await this.sessionStore.getSession(sessionId)
+    if (!session) return
+    if (this.runtime.hasExecutionCapacity && !this.runtime.hasExecutionCapacity(session.agentId, sessionId)) return
     const claimed = await this.messageStore.claimNextQueued({
       sessionId,
       channelType: account.identity.channelType, accountId: account.identity.accountId,
       updatedAt: this.now(),
     })
-    if (!claimed?.input || !claimed.sessionId) return
+    if (!claimed || claimed.input === null || !claimed.sessionId) return
     const sessionIdForRun = claimed.sessionId, inputForRun = claimed.input
     const idempotencyKey = idempotencyKeyFor(claimed)
     const span = (this.options.telemetry ?? NOOP_TELEMETRY).startSpan('keiko.channel.dispatch', { scope: 'keiko.channels', kind: 'CONSUMER', parent: null,
@@ -457,6 +506,7 @@ export class ChannelOrchestrator {
         input: inputForRun,
         inputRef: claimed.eventId!,
         idempotencyKey,
+        requireImmediateCapacity: true,
         execution: executionFor(claimed),
       }))
       span.setAttributes({ 'keiko.run.id': handle.runId })
@@ -475,7 +525,7 @@ export class ChannelOrchestrator {
       span.end('ERROR', code)
       if (!isTerminalStartFailure(code)) {
         await this.messageStore.requeueStarting(claimed.id, this.now())
-        this.onDiagnostic(code)
+        if (code !== 'EXECUTION_CAPACITY_FULL') this.onDiagnostic(code)
         return
       }
       await this.messageStore.failBeforeRun({
@@ -488,7 +538,7 @@ export class ChannelOrchestrator {
 
   /** 创建结果未知时读取同事务保存的入站绑定，进程内提交缓存不参与恢复。 */
   private async reconcileStartResult(record: ChannelInboundRecord): Promise<boolean> {
-    if (!record.sessionId || !record.input) return false
+    if (!record.sessionId || record.input === null) return false
     const current = await this.messageStore.getInboundMessage(record.channelType, record.accountId, record.messageId)
     if (!current || current.id !== record.id || current.status !== 'processed' || !current.runId) return false
     try {
@@ -508,7 +558,7 @@ export class ChannelOrchestrator {
 
   /** 仅把已知的单条来源冲突收口；数据库和未分类读取错误继续上抛。 */
   private async validateStartingSource(record: ChannelInboundRecord): Promise<boolean> {
-    if (!record.sessionId || !record.input) return false
+    if (!record.sessionId || record.input === null) return false
     const session = await this.sessionStore.getSession(record.sessionId)
     if (!session) return false
     try {

@@ -157,7 +157,7 @@ Gateway 安装、启动和重启会在变更服务或切换原生版本前校验
 
 新 Session 使用 Pi UUIDv7，应用与 Pi 同 ID；旧 ID 保留。HTTP 创建幂等 hash 绑定最终实体，文件清理结束才释放，同键随后新建使用新的 UUIDv7。Run 创建仍沿用原有进程内短期幂等规则，二者独立。
 
-数据库角色与 Agent 归属由打开入口、配置和规范数据目录确定，不持久化数据库文件身份，也不把全局库绑定到数据根的绝对路径。Agent 名单和业务配置由 `keiko.json` 管理；启动先恢复未解决 Agent 删除 Job 的隔离，再扫描规范目录发现现存数据库，为配置内缺少数据库的 Agent 初始化。Session、Run、Approval 按公开 ID 遍历已发现库定位并拒绝跨库重复 ID。同一路由最多一个 active 会话，同一 Session 最多一个未结束 Run；执行占用由实例锁与 Runtime 内存管理。
+数据库角色与 Agent 归属由打开入口、配置和规范数据目录确定，不持久化数据库文件身份，也不把全局库绑定到数据根的绝对路径。Agent 名单和业务配置由 `keiko.json` 管理；启动先恢复未解决 Agent 删除 Job 的隔离，再扫描规范目录发现现存数据库，为配置内缺少数据库的 Agent 初始化。Session、Run、Approval 按公开 ID 遍历已发现库定位并拒绝跨库重复 ID。同一路由最多一个 active 会话，同一 Session 最多一个未结束 Run；Pi Runtime 以 Session 物理所有权门禁防止旧执行器退出前重入，进程内 Run 槽默认全局最多 8、单 Agent 最多 4。审批及本地 Web question 持久进入等待状态后释放 Run 槽，恢复时重新排队取槽；SQLite 活跃 Run 条件唯一索引仍是最终互斥保证。上述限额不表示供应商速率或 Token 限速。
 
 独立观测库使用专属 SQL 迁移链，基线应用后结构版本为 1，正文 `format_version` 仍为 0，两者独立演进。迁移失败或格式不匹配时回滚并保留原文件，降级观测能力，不影响业务库就绪。采集开关、路径和保留期见下文系统观察配置。
 
@@ -167,7 +167,7 @@ Gateway 安装、启动和重启会在变更服务或切换原生版本前校验
 
 对话结束后的文件修改汇总无需配置。原生 `edit` / `write` 在同库 `run_events` 的 `keiko.tool-result.v1` Entry 中以 `ToolResult.fileChange` 保存实际差异；正文及 `tool.finished` 通过内部调用外键关联，随 Session 删除。仅为前后内容均不超过 1 MiB 的文本生成补丁，每次最多保存 64 KiB，行数在截断前统计；此上限独立于 `maxToolOutputBytes`，不支持配置。大文件、二进制或原内容不可读时只保留文件记录。Shell、MCP 和扩展引起的文件修改不在采集范围。详见 [Session API](./reference/http/sessions.md#本轮文件修改展示)。
 
-渠道消息保存在 17 列 `channel_messages`，direction=0 接收、1 发送，输入和输出分行，Session 在接收时固定。文本通过 `event_id` 引用与 Web 共用的 `run_events` 输入记录，Run 从该记录推导；正式送达后载荷清空并引用已提交正文。出站通过 `event_id` 保存公开事件水位或审批/中断事件，控制回执为 NULL；发送时从事件及父输入结果码重建文案，渠道表不保存正文或推理摘要，也不保留历史发送文案快照。回执按事件 ID 核对版本，迟到结果不能覆盖更晚投影及终态。文本输入关联、会话启动互斥和文本主回复单例由存储入口在即时写事务内查重维护，不设置这三类条件唯一索引。`/compact`、`/plan` 按普通文本交给 Runtime，`/new`、`/clear`、`/stop` 对齐 Web 会话/取消操作，停止目标从 `event_id` 引用的首次取消事件解析。运行中同账号、Peer 和发送者的后续普通文本自动引导当前渠道 Run，在安全边界按序提交，并复用原主回复；等待审批、其他来源和控制指令继续排队。未送达引导回收后暂停为 INPUT_FAILED，不转投后续 Run；独立渠道可通过 `/new` 开启新会话。本次没有新增配置；涉及存储结构的升级须提供保留数据的版本化迁移，当前接入状态见[数据库 DDL 维护](./database-schema.md)，源码更新后需构建并重启 Gateway。发送实际失败即 failed，不自动重试；重启仅恢复出站 pending/sending。清理复用 `channel.messages_cleanup` Job，Session 删除及无 Run 终态组均按既定 30 天保留，无新增配置项。
+渠道消息保存在 17 列 `channel_messages`，direction=0 接收、1 发送，输入和输出分行，Session 在接收时固定。文本通过 `event_id` 引用与 Web 共用的 `run_events` 输入记录，Run 从该记录推导；正式送达后载荷清空并引用已提交正文。出站通过 `event_id` 保存公开事件水位或审批/中断事件，控制回执为 NULL；发送时从事件及父输入结果码重建文案，渠道表不保存正文或推理摘要，也不保留历史发送文案快照。回执按事件 ID 核对版本，迟到结果不能覆盖更晚投影及终态。文本输入关联、会话启动互斥和文本主回复单例由存储入口在即时写事务内查重维护，不设置这三类条件唯一索引。`/compact`、`/plan` 按普通文本交给 Runtime，`/new`、`/clear`、`/stop` 对齐 Web 会话/取消操作，停止目标从 `event_id` 引用的首次取消事件解析。运行中同账号、Peer 和发送者的后续普通文本自动引导当前渠道 Run，在安全边界逐条正式提交并复用原主回复；等待审批、其他来源和控制指令继续排队。普通文本按接收时间统一防抖：静音 800ms、首条后最多 2500ms；同一窗口内连续队首、同 Peer/发送者文本可合并，最多 32 KiB UTF-8，不以长度提前执行；附件/引用仍参与防抖但不拼接。容量等待和重启沿用持久接收时间，不重置窗口；控制指令不防抖。未送达引导只收口原来源，不扩散为整个 Session 的 INPUT_FAILED，也不重跑成独立 Run。共享 Session 中 Run 停止/失败只结束目标 Run，其他 queued 输入在执行器和工具物理退出且容量可用后自动接续；出站 ACK 不阻塞接续。本地 Web 会话仍保留停止／失败暂停输入队列、由用户显式恢复的语义。排队被动提示按 Session+sender 冷却 3 秒，工具进度提示按 Run 冷却 5 秒。渠道出站默认全局最多 8、单账号最多 4 个并发，同 Peer 串行、不同 Peer 可并行。所有这些数值均为内部固定默认值，不新增配置项；并发数也不能保证消除供应商 429 或存储背压。本次没有新增配置；涉及存储结构的升级须提供保留数据的版本化迁移，当前接入状态见[数据库 DDL 维护](./database-schema.md)，源码更新后需构建并重启 Gateway。发送实际失败即 failed，不自动重试；重启仅恢复出站 pending/sending。清理复用 `channel.messages_cleanup` Job，Session 删除及无 Run 终态组均按既定 30 天保留，无新增配置项。
 
 会话删除统一登记共享 `session.delete` Job，先持久化意图再修改 Agent 库，不新增配置项或阶段列。创建幂等键摘要由未完成 Job 保留，本地绑定随实体删除；原 Session 或目录身份冲突时阻断清理。
 
@@ -295,6 +295,8 @@ Gateway 的 `instanceId` 固定到数据根目录，保存在 `<dataRoot>/config
 
 重启、升级、修改端口和基础路径、搬迁或备份恢复整个数据目录均保留此 ID。复制整个数据目录作为独立实例时也会复制身份；须在副本停止期间移除副本的身份文件，下次正式启动才生成新 ID。ID 不绑定机器、安装位置或数据库文件，也不替代 Bearer Token。`runtime/gateway.json` 仍是退出时清理的运行记录；进程归属须同时核对 PID、启动时间或进程指纹，不能仅凭持久 `instanceId` 判定同一次启动。
 
+新实例默认进入 `/setup` 创建首个管理员，无论本机、远程或反向代理访问均不要求 Gateway Token 或来源校验，创建后自动使用用户 JWT 登录。任何能访问未初始化实例的客户端都可以尝试注册首个管理员；此入口不实施抢注防护。`gateway.auth.allowGatewayTokenWebLogin` 只控制建号后的 Web Token 登录入口，`gateway.controlUi.allowedOrigins` 不限制首次建号。跳过建号进入单机模式仍需 Gateway Token。详见[首个管理员初始化](./reference/http/rbac.md#首个管理员初始化)。
+
 Web 支持在同一浏览器的多个标签页分别连接不同 Keiko 实例；每个文档先通过免鉴权 `/v1/auth/mode` 识别持久 `instanceId`，再通过认证后的 `/v1/gateway/status` 响应固定实例身份；状态核对发现同地址更换实例时，清除当前文档凭据并重建文档。扩展同步前同样核对身份。同源不同基础路径的实例可以并存；本地 UI 偏好、更新缓存与登录凭据均按持久 `instanceId` 分开（登录凭据以 `keiko.auth:<instanceId>` 持久化保存在 `localStorage`，涵盖有效期内用户 JWT 与 `gateway-token`，禁用 Web 端 Token 登录时自动移除本地 `gateway-token`；若浏览器禁用 `localStorage` 则降级写入 `sessionStorage`）。同源页面仍共享浏览器权限，不构成扩展安全沙箱。
 
 更新 Gateway、Web 及桌面宿主产物并重启、重新加载页面后生效。已有数据目录缺少身份文件时首次生成，不要求重新初始化业务数据，也不回写 `keiko.json` 或修改数据库结构。旧的 origin 独占标记及未按实例划分的浏览器偏好、更新缓存不再读取，不自动迁移其归属；旧版 Token 会话需重新输入。浏览器多实例访问已完成验收。
@@ -355,7 +357,9 @@ location /keiko/ {
 
 Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设置 `VITE_KEIKO_GATEWAY_URL=http://127.0.0.1:16370/keiko`；它同时用于启动前的健康等待和开发代理目标。独立 Web 部署若设置此变量或宿主注入 `__KEIKO_GATEWAY__.baseUrl`，地址须包含完整 Gateway 前缀；Web 自身部署到子路径时，静态托管方还须注入 `<meta name="keiko-base-path" content="/页面前缀" />` 并调整 HTML 入口资源路径及页面回退。
 
-开发模式下，回环监听的 Gateway 为浏览器画面票据与 WebSocket 升级接受 Vite 默认端口 `16270` 的 HTTP 回环来源（`localhost`、`127.0.0.1`、`[::1]`）。使用其他端口或外部代理时，将页面的实际来源加入 `gateway.controlUi.allowedOrigins`，重启 Gateway 后生效。
+开发模式下，回环监听的 Gateway 为浏览器画面、工作区终端的票据申请与 WebSocket 升级接受 Vite 默认端口 `16270` 的 HTTP 回环来源（`localhost`、`127.0.0.1`、`[::1]`）。使用其他端口或外部代理时，将页面的实际来源加入 `gateway.controlUi.allowedOrigins`，重启 Gateway 后生效。
+
+[工作区终端](./reference/http/terminal.md) 仅向已认证的管理员开放。终端以 Gateway 服务账号运行，工作目录只决定启动位置。使用反向代理时，请为同一基础路径下的 `/v1/terminal/stream` 转发 WebSocket 升级请求，保留页面来源和子协议头。
 
 同一 Origin 下可通过不同基础路径访问多个 Gateway，页面按认证后的持久 `instanceId` 固定归属，不再使用 origin 独占绑定。调整基础路径后须在新地址重新输入 Token；同源内可继续读取该实例的本地偏好，跨 Origin 的浏览器存储不会自动迁移。详见 [Gateway 持久实例身份](#gateway-持久实例身份)。
 
@@ -821,7 +825,7 @@ HTTP 和渠道直接提交独立 `/plan` 时，复用正常 Run 的幂等与互�
 
 每次普通执行在工具可用时，除了将规划同步规则写入系统提示词与工具 `<tools>`/`<rules>` 指引外，还会通过隐藏 Pi 扩展在每次模型请求的 `context_with_system` 末尾动态注入当前 `currentTaskGroup`（保留 Prompt Cache 前缀且独立于上下文压缩摘要），提醒模型在阶段切换、里程碑暂告段落或最终汇报前先调用 `todowrite` 同步状态；Markdown 清单与正文汇报不替代工具更新，无关讨论不因存在暂停任务而自动续跑。
 
-`todowrite` 写入在 `saveToolResultAtomic` 同一 SQLite 写事务内提交 `session_task_groups`、内部 `session.task_group.state` 历史记录与公开 SSE 事件 `task_group.updated`（直调与 Code Mode 子调用共用同一边界）。Run 正常结束、失败、停止或启动恢复时同事务将仍绑定该 Run 的未完成 `active` 组收敛为 `paused`（保留步骤中断点）；`edit` 重开按历史记录精准回滚本轮变更，`continue` 保留暂停现场。Web 输入区上方仅在当前活跃 Run 接管 `active` 组时显示进度条，停止或结束后自动收起；顶栏“任务规划”入口可分页查看该会话全部任务组与完整步骤，并对暂停或未完成任务点击“继续此任务”填入草稿。升级后不回填历史匿名 `todowrite` 记录，更新产物并重启 Gateway、重新加载 Web 后生效。
+`todowrite` 写入在 `saveToolResultAtomic` 同一 SQLite 写事务内提交 `session_task_groups`、内部 `session.task_group.state` 历史记录与公开 SSE 事件 `task_group.updated`（直调与 Code Mode 子调用共用同一边界）。Run 正常结束、失败、停止或启动恢复时同事务将仍绑定该 Run 的未完成 `active` 组收敛为 `paused`（保留步骤中断点）；`edit` 重开按历史记录精准回滚本轮变更，`continue` 保留暂停现场。Web 输入区上方仅在当前活跃 Run 接管 `active` 组时显示进度条，停止或结束后自动收起；Web 不提供浏览会话全部任务组与完整步骤的入口，也不提供“继续此任务”草稿填入，服务端任务组记录与接口保持不变。升级后不回填历史匿名 `todowrite` 记录，更新产物并重启 Gateway、重新加载 Web 后生效。
 
 ### Code Mode
 

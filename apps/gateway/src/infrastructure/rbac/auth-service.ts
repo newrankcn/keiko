@@ -273,8 +273,12 @@ export class AuthService {
     }
   }
 
-  /** 首次使用 gateway-token 初始化首个管理员并签发 JWT；用户 ID 由系统自动生成。 */
+  /** 经本机或 Gateway Token 授权后创建首个管理员并签发 JWT；用户 ID 由系统自动生成。 */
   async bootstrapAdmin(input: BootstrapAdminInput, actorId: string): Promise<LoginResponse> {
+    // 已初始化时避免重复计算密码哈希；并发请求仍由存储事务中的二次检查裁决。
+    if (this.options.store.hasUsers()) {
+      throw authError(GATEWAY_ERROR_CODES.AUTH_ALREADY_INITIALIZED, '用户管理已经初始化，无法重复初始化')
+    }
     if (!isValidPassword(input.password)) {
       throw authError(GATEWAY_ERROR_CODES.PASSWORD_POLICY_VIOLATION, '密码长度需在 8 到 128 个字符之间且不能包含控制字符')
     }

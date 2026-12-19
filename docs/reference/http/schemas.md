@@ -1594,7 +1594,7 @@ Trace 为可重建观察摘要，不代表 Run 的业务状态。
 | 字段 | 类型 | 必有 | 说明 |
 | --- | --- | --- | --- |
 | `averageFirstTokenMs` | `number \| null` | 是 | 从实际模型流调用到首段有效输出的平均毫秒数，不要求具有 token 用量；无有效样本为 null |
-| `tokensPerSecond` | `number \| null` | 是 | 有效成功普通调用的累计输出 token / 同一批调用的累计生成秒数，排除首段等待；缺少用量或有效生成耗时的调用跳过，无有效样本为 null |
+| `tokensPerSecond` | `number \| null` | 是 | 有效成功普通调用的累计输出 token / 同一批调用的累计请求秒数（端到端请求耗时）；缺少用量或有效请求耗时的调用跳过，无有效样本为 null |
 
 源码：[SessionPerformance](../../../packages/protocol/src/domain/trace.ts)。
 

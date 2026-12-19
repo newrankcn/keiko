@@ -8,6 +8,8 @@ export interface StartRunInput {
   sessionId: string
   /** 仅可信宿主传入的已认领队列记录；HTTP 创建 Run 不接受此字段。 */
   inputRef?: string
+  /** 持久队列在执行容量已满时要求立即拒绝，不能创建空悬 pending Run。 */
+  requireImmediateCapacity?: boolean
   input: string
   /** 已上传到同一会话的有序图片 ID；与文本共同参与幂等判断。 */
   attachmentIds?: readonly string[]
@@ -69,6 +71,18 @@ export interface ModelRequestDiagnostic extends ModelRequestFinishedEventData {
   modelId: string
 }
 
+/** 运行期并发槽已满；持久队列应保持输入 queued，不视为终态失败。 */
+export const EXECUTION_CAPACITY_FULL_CODE = 'EXECUTION_CAPACITY_FULL'
+
+/** 正在运行中执行器的只读瞬时快照，供宿主调度与进度提示使用。 */
+export interface ActiveRunActivitySnapshot {
+  readonly runId: string
+  readonly sessionId: string
+  readonly startedAt: number
+  readonly hasActiveTools: boolean
+  readonly activeTools: readonly { readonly name: string; readonly startedAt: number }[]
+}
+
 /** Gateway 控制 Task 生命周期的端口；具体推理和工具循环由 Pi SDK 实现。 */
 export interface TaskRuntime {
   /** 原子创建 Run 并在后台启动 Pi AgentSession；同键并发共享创建结果，幂等记录不跨进程保留。 */
@@ -85,4 +99,8 @@ export interface TaskRuntime {
   steer(runId: string, inputRef: string, revision: number): Promise<void>
   /** 停止接收执行并等待所有活跃会话退出。 */
   stop(): Promise<void>
+  /** 只作调度预检；实际执行仍由 Runtime 原子预留槽位，可选复核 Session 独占权。 */
+  hasExecutionCapacity?(agentId: string, sessionId?: string): boolean
+  /** 返回仍在进程内的活动快照；尚未接管或已收口时返回 null。 */
+  getActiveRunActivity?(runId: string): ActiveRunActivitySnapshot | null
 }

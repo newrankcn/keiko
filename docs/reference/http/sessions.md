@@ -400,7 +400,7 @@ Gateway 能力标识为 `conversation-history`。
 | `totalCacheReadTokens` | 与 `totalInputTokens` 使用同一批请求累计缓存读取，确保缓存率分子分母一致；没有有效样本时为 null |
 | `modelCalls` | 实际采集且仍可读取的已结束普通请求与压缩数，含重试；无需压缩的操作不计，不代表执行轮数 |
 
-`performance` 的 `averageFirstTokenMs` 为成功普通请求的有效首段延迟均值，从实际模型流调用开始计时，不要求提供 Token 用量；`tokensPerSecond` 为同一批有效样本的累计输出 Token / 累计生成秒数，排除首段等待。两项分别筛选，失败、中止、未结束、压缩和后台标题请求不计，无有效样本时为 null。统计跨 Run、跨模型，但仅覆盖仍保留的观察；关闭采集后不再增加新样本，清除、到期或丢失观察会减少统计，不回填历史调用表。见 [Trace API](./traces.md)。
+`performance` 的 `averageFirstTokenMs` 为成功普通请求的有效首段延迟均值，从实际模型流调用开始计时，不要求提供 Token 用量；`tokensPerSecond` 为同一批有效样本的累计输出 Token / 同一批调用的累计请求秒数（端到端请求耗时）。两项分别筛选，失败、中止、未结束、压缩和后台标题请求不计，无有效样本时为 null。统计跨 Run、跨模型，但仅覆盖仍保留的观察；关闭采集后不再增加新样本，清除、到期或丢失观察会减少统计，不回填历史调用表。见 [Trace API](./traces.md)。
 
 Desktop 右上角以圆环和百分比展示上下文使用率，悬停、聚焦或点击可查看统计浮层。使用率为 `contextTokens / contextWindow`；未设置窗口时显示“不限制”，不计算百分比、不启用自动压缩。有上限时保留超过 100% 的真实比例，圆环最多填满一圈。近期缓存率为 `totalCacheReadTokens / totalInputTokens`，按同一批有效样本的 Token 总量计算，不平均各次调用的百分比。没有有效计量或累计输入为 0 时显示未知。界面说明统计仅覆盖近期可用数据；消息提交、压缩完成及 Run 终态后刷新，切换会话清空旧统计，加载历史不覆盖最新统计。
 

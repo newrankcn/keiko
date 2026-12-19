@@ -63,6 +63,8 @@ interface PromptComposerProps {
   modelSupportsImages?: boolean
   disabled?: boolean
   disabledReason?: string
+  /** 后台同步会话状态期间仅阻止发送，保持输入框可编辑且不插入提示行导致布局抖动。 */
+  isSyncing?: boolean
   isRunning?: boolean
   isGatewayHealthy?: boolean
   onRetryHealthCheck?: () => void
@@ -158,6 +160,7 @@ export function PromptComposer({
   modelSupportsImages,
   disabled: composerDisabled = false,
   disabledReason,
+  isSyncing = false,
   isRunning = false,
   isGatewayHealthy = true,
   onRetryHealthCheck,
@@ -245,7 +248,7 @@ export function PromptComposer({
     const submitted = promptDraftStore.getState().drafts[draftKey] ?? EMPTY_PROMPT_DRAFT
     const { input, images, references } = submitted
     const trimmed = input.trim()
-    if ((!trimmed && !images.length && !references.length) || (images.length && modelSupportsImages === false) || disabled || submitting || isComposingRef.current) {
+    if ((!trimmed && !images.length && !references.length) || (images.length && modelSupportsImages === false) || disabled || isSyncing || submitting || isComposingRef.current) {
       return
     }
 
@@ -621,7 +624,7 @@ export function PromptComposer({
             {/* 右侧：模型选择胶囊与圆形发送按钮 */}
             <div className="flex items-center gap-2 ml-auto">
               <PromptModelMenu
-                key={`${draftKey}:${currentAgent?.id}:${currentModelId}`}
+                contextKey={`${draftKey}:${currentAgent?.id}`}
                 models={availableModels}
                 currentModelId={currentModelId}
                 modelLabel={modelLabel}
@@ -654,7 +657,7 @@ export function PromptComposer({
                       type="button"
                       aria-label={isRunning ? '排队发送' : '发送消息'}
                       onClick={() => void handleSubmit()}
-                      disabled={(!input.trim() && !images.length && !references.length) || (images.length > 0 && modelSupportsImages === false) || disabled || submitting}
+                      disabled={(!input.trim() && !images.length && !references.length) || (images.length > 0 && modelSupportsImages === false) || disabled || isSyncing || submitting}
                       className="h-8 w-8 rounded-full bg-primary text-primary-foreground shadow-[var(--shadow-keiko-sm)] hover:scale-105 hover:opacity-90 active:scale-95 disabled:scale-100 disabled:bg-accent disabled:text-muted-foreground/60 disabled:shadow-none flex items-center justify-center transition-[transform,background-color,color,opacity,box-shadow] duration-150 ease-[var(--ease-keiko-spring)] motion-reduce:transform-none cursor-pointer disabled:cursor-default"
                     >
                       {submitting ? (

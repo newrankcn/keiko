@@ -77,6 +77,8 @@ export type ChannelInboundMessage = ChannelInboundBase & (
 /** 宿主持久化入站结果后的回执；不表示已经向供应商发送回复。 */
 export interface ChannelInboundReceipt {
   readonly retainReplyContext: boolean
+  /** 尽力通过原入站临时上下文发送的被动提示；finish=true 后不再保留该上下文。 */
+  readonly passiveNotice?: string
 }
 
 export type ChannelInboundConsumer = (

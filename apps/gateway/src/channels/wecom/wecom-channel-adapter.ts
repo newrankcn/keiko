@@ -497,6 +497,21 @@ export class WecomChannelAdapter implements ChannelAdapter {
     const task = (async () => {
       try {
         const receipt = await this.consumer!(message)
+        if (receipt.passiveNotice && receipt.retainReplyContext && !this.stopped && this.identityVerified &&
+            context.generation === this.generation && context.expiresAt > this.now().getTime()) {
+          const notice: ChannelOutboundMessage = {
+            kind: 'status', channelType: this.channelType, accountId: this.accountId,
+            externalMessageId: message.externalMessageId, peer: message.peer,
+            messageId: `notice_${message.externalMessageId}`, replyContext: true, content: receipt.passiveNotice,
+            deliveryPolicy: 'passive_only', finish: true,
+          }
+          try { await this.deliverPassive(notice, context) }
+          finally {
+            this.pendingFrames.delete(context)
+            this.releaseContextBytes(context)
+          }
+          return
+        }
         if (
           receipt.retainReplyContext &&
           !this.stopped &&

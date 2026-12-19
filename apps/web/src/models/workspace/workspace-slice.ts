@@ -114,6 +114,8 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
       currentSessionId: session.id,
       isDraftSession: false,
       ...EMPTY_RUN_STATE,
+      // 新建会话此时尚无历史 Run，直接绑定空快照归属，避免首次进入时误触发加载态闪动。
+      conversationSessionId: session.id,
     }))
     rememberActiveSessionSelection(session.id)
   },

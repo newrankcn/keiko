@@ -1,4 +1,4 @@
-import { isAccessMode, resolveSessionPermissionMode, type AccessMode, type AgentConfig, type SessionStore } from '@keiko/protocol'
+import { isAccessMode, resolveSessionPermissionMode, type AccessMode, type AgentConfig, type Session, type SessionStore } from '@keiko/protocol'
 import { GATEWAY_ERROR_CODES, type DirectoryAccessContext } from '@keiko/protocol/gateway'
 import { principalHasPermission, type AuthPrincipal } from '../../infrastructure/rbac/auth-service.js'
 
@@ -15,6 +15,16 @@ export async function resolveDirectoryAccessMode(
   context: Partial<Record<keyof DirectoryAccessContext, unknown>>,
   options?: DirectoryAccessResolveOptions,
 ): Promise<AccessMode> {
+  return (await resolveDirectoryAccess(agent, store, context, options)).mode
+}
+
+/** 返回同一次校验使用的会话快照，避免目录和权限分别读取到不同的会话版本。 */
+export async function resolveDirectoryAccess(
+  agent: AgentConfig,
+  store: SessionStore,
+  context: Partial<Record<keyof DirectoryAccessContext, unknown>>,
+  options?: DirectoryAccessResolveOptions,
+): Promise<{ mode: AccessMode; session?: Session }> {
   if (context.permissionMode != null && !isAccessMode(context.permissionMode)) {
     throw Object.assign(new Error('permissionMode must be auto, full or null'), { code: 'INVALID_ARGUMENTS' })
   }
@@ -26,11 +36,12 @@ export async function resolveDirectoryAccessMode(
     })
   }
   let resolved: AccessMode
+  let session: Session | undefined
   if (context.sessionId !== undefined) {
     if (typeof context.sessionId !== 'string' || !context.sessionId.trim()) {
       throw Object.assign(new Error('sessionId must be a non-empty string'), { code: 'INVALID_ARGUMENTS' })
     }
-    const session = await store.getSession(context.sessionId)
+    session = await store.getSession(context.sessionId) ?? undefined
     if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
     if (session.agentId !== agent.id) {
       throw Object.assign(new Error('Session belongs to another Agent'), { code: 'INVALID_ARGUMENTS' })
@@ -44,7 +55,7 @@ export async function resolveDirectoryAccessMode(
   }
   // 无 chat:full_access 主体浏览已有 full 会话或 full 智能体目录时降级为 auto，强制保留 excludedRoots。
   if (resolved === 'full' && !canFullAccess) {
-    return 'auto'
+    resolved = 'auto'
   }
-  return resolved
+  return { mode: resolved, session }
 }

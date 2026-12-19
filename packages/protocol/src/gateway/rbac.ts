@@ -363,7 +363,7 @@ export interface LoginResponse {
   principal: AuthPrincipalView
 }
 
-/** 使用 Gateway Token 初始化首个管理员的请求体；userId 由系统自动生成。 */
+/** 初始化首个管理员的账号信息；userId 由系统自动生成，可在不带 Token 时首次建号。 */
 export interface BootstrapAdminInput {
   username: string
   nickname: string

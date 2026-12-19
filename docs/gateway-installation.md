@@ -603,9 +603,11 @@ Linux 容器若未以 systemd 作为 init 进程，无法注册 systemd 服务�
 
 CLI、环境变量、数据目录和系统服务标识均统一使用 `keiko` 命名。
 
-Gateway 始终要求 Token。服务安装命令会自动创建并保存 Token；直接运行 `gateway run` 时，如果未设置 `KEIKO_GATEWAY_TOKEN` 或 `KEIKO_GATEWAY_TOKEN_FILE`，会在默认数据根目录的 `config/gateway-token` 中自动生成并复用 Token。根目录 `pnpm dev` 会将同一个 Token 注入 Gateway 与 Desktop。
+Gateway 在服务端保留实例 Token。服务安装命令会自动创建并保存 Token；直接运行 `gateway run` 时，如果未设置 `KEIKO_GATEWAY_TOKEN` 或 `KEIKO_GATEWAY_TOKEN_FILE`，会在默认数据根目录的 `config/gateway-token` 中自动生成并复用 Token。根目录 `pnpm dev` 会将同一个 Token 注入 Gateway 与 Desktop。
 
-安装后的浏览器入口为 `http://127.0.0.1:16369/`。首次访问输入 Gateway token，验证后进入任务台；默认 Token 文件是 `~/.keiko/config/gateway-token`，自定义数据目录或 Token 文件时使用对应位置。Token 仅保留在当前标签页会话中，刷新无需重填，可通过顶部“退出连接”清除。开发环境使用 `16370`，默认 Token 文件为 `~/.keiko-dev/config/gateway-token`。
+安装后的浏览器入口为 `http://127.0.0.1:16369/`。首次打开时填写管理员用户名、昵称和密码即可创建账号并自动登录，不论从本机还是远程访问都无需填写 Token。之后默认使用用户名和密码登录。未初始化实例可由任何能访问它的客户端尝试创建首个管理员，不设抢注防护。
+
+选择“以单机模式继续”仍需 Gateway Token。默认文件是 `~/.keiko/config/gateway-token`，自定义数据目录或 Token 文件时使用对应位置。开发环境使用 `16370`，默认 Token 文件为 `~/.keiko-dev/config/gateway-token`。
 
 ## 发布 npm 包
 

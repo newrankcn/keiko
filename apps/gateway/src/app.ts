@@ -193,6 +193,8 @@ export interface AppConfig {
  * 构造失败若抛出 GatewayInitializationError，调用方须等待其 cleanup，失败时保留入口重试。
  */
 export class KeikoApp {
+  /** Run 容量释放时轮换本地与渠道持久队列，减少单入口持续抢占。 */
+  private preferLocalQueueOnCapacity = true
   /** 系统观察所有者，与业务数据库及执行事务隔离。 */
   readonly telemetry!: SystemTelemetry
   readonly extensions: ExtensionManager
@@ -560,7 +562,7 @@ export class KeikoApp {
       this.imageAttachments = new ImageAttachmentService(this.paths, this.agentStores, this.store, this.storageCoordinator)
       this.sessionInputs = new SessionInputService(this.agentStores, this.store, this.storageCoordinator,
         conversationStore, () => this.taskRuntime, (sessionId) => Boolean(runtime?.isSessionActive(sessionId) || runtime?.isSessionPreparing(sessionId)),
-        (error) => this.logger?.log('warn', 'SessionInputs', (error as { code?: string }).code ?? 'INPUT_FAILED'))
+        (error) => this.logger?.log('warn', 'SessionInputs', (error as { code?: string }).code ?? 'INPUT_FAILED'), this.channelStore)
       this.agentMemoryStore.installAgentAdmission((id) => this.store.assertAgentAvailable(id))
       this.memoryCurationService.installAgentAdmission((id) => this.store.assertAgentAvailable(id))
       this.memoryCurationWorker.installAgentAdmission((id) => this.agentStores.isBlocked(id))
@@ -673,6 +675,23 @@ export class KeikoApp {
           sanitizeErrorDetails: (details) => this.sanitizeRunErrorDetails(details),
           onDiagnostic: (diagnostic) => this.logRunFailure(diagnostic),
           onModelDiagnostic: (diagnostic) => this.logger?.log('info', 'TaskRuntime', diagnostic.type, diagnostic),
+          onExecutionCapacityAvailable: () => {
+            const wakeLocal = () => this.sessionInputs?.capacityAvailable()
+            const wakeChannel = () => {
+              void this.channelOrchestrator?.capacityAvailable().catch((error: unknown) => {
+                this.logger?.log('warn', 'MessageChannel', 'capacity_queue_wake_failed', { error: String(error) })
+              })
+            }
+            if (this.preferLocalQueueOnCapacity) { wakeLocal(); wakeChannel() }
+            else { wakeChannel(); wakeLocal() }
+            this.preferLocalQueueOnCapacity = !this.preferLocalQueueOnCapacity
+          },
+          onSessionRunSettled: ({ sessionId }) => {
+            this.sessionInputs?.available(sessionId)
+            void this.channelOrchestrator?.notifyRunTerminal(sessionId).catch((error: unknown) => {
+              this.logger?.log('warn', 'MessageChannel', 'session_terminal_wake_failed', { sessionId, error: String(error) })
+            })
+          },
           additionalTools: (execution) => [
             ...(execution.origin.kind === 'local' ? [QUESTION_TOOL_NAME, ...VAULT_TOOL_NAMES] : []),
             ...PROFILE_TOOL_NAMES,
@@ -1169,6 +1188,7 @@ export class KeikoApp {
         'session-input-queue',
         'session-plans',
         'managed-browser',
+        ...(this.requireAuth || !isLoopbackHost(this.gatewayHost) ? ['workspace-terminal' as const] : []),
         'questions',
         'system-settings',
         'system-update',

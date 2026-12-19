@@ -8,11 +8,17 @@
 | --- | --- | --- |
 | `GET /v1/auth/mode` | 公开免鉴权 | 返回 `{ initialized, allowGatewayTokenWebLogin, instanceId }` |
 | `POST /v1/auth/login` | 公开免鉴权 | 使用 `{ username, password }`（仅支持用户名，服务端忽略大小写匹配）登录，返回 `{ token, expiresAt, principal }` |
-| `POST /v1/auth/bootstrap` | 仅 `gateway-token` | 仅在尚未创建任何用户时初始化首个 `admin` 账号（`{ username, nickname, password }`，用户 ID 由系统自动生成 `usr_<12位小写字母数字>`）并返回新管理员 JWT |
+| `POST /v1/auth/bootstrap` | 仅未初始化时公开 | 仅在尚未创建任何用户时初始化首个 `admin` 账号（`{ username, nickname, password }`，用户 ID 由系统自动生成 `usr_<12位小写字母数字>`）并返回新管理员 JWT |
 | `GET /v1/auth/me` | 已认证用户 | 返回当前主体身份、角色列表与实时有效权限点集合 `{ principal }` |
 | `POST /v1/auth/logout` | 已认证用户 | 退出登录；可选请求体 `{ revokeAll: true }` 递增 `users.token_version` 使该用户全部设备旧 JWT 失效 |
 | `POST /v1/auth/password` | 已认证真实用户 | 校验 `{ currentPassword, newPassword }`，更新密码并递增 `token_version`，返回刷新后的 `{ token, expiresAt }` |
 | `POST /v1/auth/gateway-token-web-login/disable` | 需 `system:manage` | 单向在线关闭 Web 端 Gateway Token 登录入口（前提：已完成初始化且至少存在一名活跃 `admin`），先原子写入 `keiko.json` 的 `gateway.auth.allowGatewayTokenWebLogin: false` 再立即生效，返回最新 `AuthModeResponse`。不提供在线重新开启接口；应急恢复需在宿主机修改 `keiko.json` 为 `true`（或删除该字段）并重启 Gateway |
+
+### 首个管理员初始化
+
+首个管理员初始化无需 Token、Origin 或网络来源限制，远程或反向代理访问也可直接提交 `{ username, nickname, password }`。若请求附带 `Authorization: Bearer ...`，仍须通过正常鉴权；无效 Token 不会被忽略。
+
+初始化成功返回 `201` 和新管理员登录凭据。创建任何用户后，后续建号请求收到 `409 AUTH_ALREADY_INITIALIZED`，其他业务接口仍要求正常认证。该接口允许能访问 Gateway 的任意客户端尝试创建首个管理员，不对未初始化实例实施 Token／来源校验或抢注防护。
 
 ### 登录态持久化、重启稳定性与多实例隔离
 

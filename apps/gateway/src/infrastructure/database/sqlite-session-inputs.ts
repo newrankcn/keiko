@@ -1,4 +1,11 @@
 import { stringifyStorageJson } from './sqlite-value-validation.js'
+import {
+  appendSessionInputText,
+  isMergeableSessionInput,
+  isSessionInputControl,
+  isSessionInputDebounceElapsed,
+  isWithinSessionInputDebounceWindow,
+} from '../session-input-debounce.js'
 import crypto from 'node:crypto'
 import type Database from 'better-sqlite3'
 import {
@@ -71,7 +78,8 @@ export class SqliteSessionInputs {
   }
 
   /** 渠道复用相同输入事实；容量由入口决定，默认沿用 Web 的 20 条限制。 */
-  enqueue(sessionId: string, value: SubmitSessionInput, idempotencyKey: string, limit = 20): string {
+  enqueue(sessionId: string, value: SubmitSessionInput, idempotencyKey: string, limit = 20,
+    receivedAt = new Date().toISOString()): string {
     this.assertTransaction()
     if (!idempotencyKey.trim()) throw conflict('发送消息需要幂等键')
     const payload = parseSessionInputPayload(value)
@@ -87,7 +95,7 @@ export class SqliteSessionInputs {
     const count = this.db.prepare("SELECT count(*) AS count FROM run_events WHERE session_id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.failed')").get(sessionId) as { count: number }
     if (count.count >= limit) throw conflict(`每个会话最多保留 ${limit} 条待发送消息，请先处理队列`)
     this.ensureQueue(sessionId)
-    const now = new Date().toISOString()
+    const now = receivedAt
     const record: SessionInputRecord = { version: 1, revision: 1, state: 'queued', delivery: 'queue', keyHash, requestHash,
       ...payload, runId: null, targetEventRef: null, commitEventRef: null, errorCode: null, finishedAt: null, updatedAt: now }
     assertSessionRecord({ sessionId, runId: null, seq: null, type: 'session.input', timestamp: now, data: record })
@@ -114,6 +122,45 @@ export class SqliteSessionInputs {
       finishedAt: now, updatedAt: now, revision: record.revision + 1 })
   }
 
+  /** 只有静音窗到期才认领；事务内同一普通文本组前项关闭，最后一项承载合并输入。 */
+  claimDebounced(sessionId: string, now: string): { ref: string; record: SessionInputRecord } | null {
+    this.assertTransaction()
+    const rows = this.db.prepare(`SELECT CAST(id AS TEXT) AS id, timestamp FROM run_events
+      WHERE session_id = ? AND type = 'session.input.queued' ORDER BY run_events.id LIMIT 21`)
+      .all(sessionId) as { id: string; timestamp: string }[]
+    if (rows.length > 20) throw Object.assign(new Error('会话输入队列超过存储上限'), { code: 'STORAGE_CONSISTENCY_ERROR' })
+    const firstRow = rows[0]
+    if (!firstRow) return null
+    const first = this.get(firstRow.id, sessionId).record
+    if (first.input === null) throw corrupt('排队输入正文缺失')
+    if (isSessionInputControl(first.input)) return { ref: firstRow.id, record: this.claim(firstRow.id, first.revision) }
+
+    const group = [{ ...firstRow, record: first }]
+    let mergedText = first.input
+    let previousTimestamp = firstRow.timestamp
+    if (isMergeableSessionInput(first)) {
+      for (const row of rows.slice(1)) {
+        const next = this.get(row.id, sessionId).record
+        if (!isMergeableSessionInput(next) ||
+            !isWithinSessionInputDebounceWindow(firstRow.timestamp, previousTimestamp, row.timestamp)) break
+        const combined = appendSessionInputText(mergedText, next.input!)
+        if (combined === null) break
+        group.push({ ...row, record: next })
+        mergedText = combined
+        previousTimestamp = row.timestamp
+      }
+    }
+    const last = group[group.length - 1]!
+    if (!isSessionInputDebounceElapsed(firstRow.timestamp, last.timestamp, now)) return null
+    if (group.length > 1) {
+      for (const item of group.slice(0, -1)) this.cancel(sessionId, item.id, item.record.revision)
+      const edited = this.get(last.id, sessionId).record
+      this.edit(sessionId, last.id, edited.revision, { input: mergedText })
+    }
+    const current = this.get(last.id, sessionId).record
+    return { ref: last.id, record: this.claim(last.id, current.revision) }
+  }
+
   claim(inputRef: string, revision: number, target?: { runId: string; eventRef: string }): SessionInputRecord {
     const { record } = this.get(inputRef)
     if (record.state !== 'queued' || record.revision !== revision) throw conflict('消息已经开始发送或已变化')
@@ -132,13 +179,13 @@ export class SqliteSessionInputs {
   }
 
   /** 准备失败保留载荷；明确恢复时才将失败项重新放回原 FIFO 位置。 */
-  fail(inputRef: string, errorCode: string): void {
+  fail(inputRef: string, errorCode: string, pauseQueue = true): void {
     const { sessionId, record } = this.get(inputRef)
     if (record.state !== 'dispatching') return
     const now = new Date().toISOString()
     this.update(inputRef, { ...record, state: 'failed', delivery: 'queue', runId: null, targetEventRef: null,
       errorCode, finishedAt: now, updatedAt: now, revision: record.revision + 1 })
-    this.pause(sessionId, 'INPUT_FAILED')
+    if (pauseQueue) this.pause(sessionId, 'INPUT_FAILED')
   }
 
   resume(sessionId: string): void {
@@ -193,13 +240,28 @@ export class SqliteSessionInputs {
     const run = this.db.prepare('SELECT session_id AS sessionId FROM runs WHERE id = ?').get(runId) as { sessionId: string } | undefined
     if (!run) return
     const rows = this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type = 'session.input.dispatching' AND json_extract(data, '$.runId') = ?").all(run.sessionId, runId) as { id: string }[]
-    for (const row of rows) this.release(row.id, 'INPUT_FAILED')
+    for (const row of rows) {
+      const record = this.get(row.id, run.sessionId).record
+      const channelSource = record.delivery === 'steer' && this.db.prepare(`SELECT 1 FROM channel_messages
+        WHERE direction = 0 AND kind = 'text' AND event_id = ? AND session_id = ? LIMIT 1`).get(row.id, run.sessionId)
+      if (record.delivery === 'steer' && channelSource) {
+        // SessionInputService 先将该渠道来源单独收口，再调用 releaseRun，避免其扩散为队列暂停。
+        this.fail(row.id, 'INPUT_FAILED', false)
+      } else this.release(row.id, 'INPUT_FAILED')
+    }
   }
 
   recover(): void {
     const sessions = this.db.prepare('SELECT id FROM sessions').all() as { id: string }[]
-    const rows = sessions.flatMap(({ id }) => this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type = 'session.input.dispatching'").all(id) as { id: string }[])
-    for (const row of rows) this.release(row.id, 'INPUT_FAILED')
+    const rows = sessions.flatMap(({ id }) => this.db.prepare("SELECT CAST(id AS TEXT) AS id, session_id AS sessionId FROM run_events WHERE session_id = ? AND type = 'session.input.dispatching'").all(id) as { id: string; sessionId: string }[])
+    for (const row of rows) {
+      const record = this.get(row.id, row.sessionId).record
+      const channelSource = record.delivery === 'steer' && this.db.prepare(`SELECT 1 FROM channel_messages
+        WHERE direction = 0 AND kind = 'text' AND event_id = ? AND session_id = ? LIMIT 1`).get(row.id, row.sessionId)
+      // 无法确认交付的旧渠道引导隔离为 failed，禁止恢复成普通 queued 盲目重放。
+      if (record.delivery === 'steer' && channelSource) this.fail(row.id, 'INPUT_FAILED', false)
+      else this.release(row.id, 'INPUT_FAILED')
+    }
   }
 
   attachments(inputRef: string, ids: readonly string[]): readonly ImageAttachment[] {
