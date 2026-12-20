@@ -243,6 +243,8 @@ function createHarness(options: {
     inputSubmissions: new Set<Promise<void>>(),
     acceptingInputs: true,
     pendingTools: new Set<Promise<unknown>>(),
+    pendingToolCallIds: new Set<string>(),
+    activeToolCalls: new Map<string, { name: string; startedAt: number }>(),
     nestedCalls: new Map(),
     nestedExecutions: new Set(),
     nestedLifetimes: new Map(),

@@ -70,7 +70,8 @@ export class SqliteSessionInputs {
 
     if (rows.length > 20) throw Object.assign(new Error('会话输入队列超过存储上限'), { code: 'STORAGE_CONSISTENCY_ERROR' })
     const active = this.db.prepare("SELECT id FROM runs WHERE session_id = ? AND status IN ('pending','running','waiting_approval','waiting_input','interrupted','cancelling')").get(sessionId) as { id: string } | undefined
-    const latest = external ? this.db.prepare("SELECT run_id AS id FROM run_events WHERE session_id = ? AND type = 'run.created' ORDER BY id DESC LIMIT 1")
+    // 以创建事件的行号确定顺序，避免按 Run 标识符排序。
+    const latest = external ? this.db.prepare("SELECT run_id AS id FROM run_events WHERE session_id = ? AND type = 'run.created' ORDER BY run_events.id DESC LIMIT 1")
       .get(sessionId) as { id: string } | undefined : undefined
     return { sessionId, revision: queue?.revision ?? 0, pausedReason: queue?.pausedReason ?? null, activeRunId: active?.id ?? null,
       ...(external ? { replies: this.replyStatuses(sessionId), latestRunId: latest?.id ?? null } : {}),
