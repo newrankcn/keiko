@@ -4,6 +4,7 @@ import type { DirectoryAccessContext, GitStatus } from '@keiko/protocol/gateway'
 import { getGitStatus, getGitStatusBatch } from '../../models/gateway/api.js'
 
 const FALLBACK_CONCURRENCY = 4
+const ACTIVATION_REFRESH_DELAY_MS = 150
 
 /** 目录、Agent、鉴权上下文、窗口激活或 refreshKey 变化时刷新分支；旧请求不可跨目录回填。 */
 export function useGitStatus(
@@ -57,7 +58,7 @@ export function useGitStatuses(
   useEffect(() => {
     if (!enabled || !agentId || uniqueDirectories.length === 0) return
     let controller: AbortController | undefined
-    let disposed = false
+    let refreshTimer: number | undefined
 
     const loadAll = async (signal: AbortSignal): Promise<Record<string, GitStatus>> => {
       if (uniqueDirectories.length === 1) {
@@ -98,24 +99,30 @@ export function useGitStatuses(
       }
     }
 
-    const refresh = () => {
-      if (document.visibilityState === 'hidden') return
-      controller?.abort()
-      const request = new AbortController()
-      controller = request
-      void loadAll(request.signal).then((value) => {
-        if (!disposed && !request.signal.aborted) setResult({ contextKey, agentId, pathsKey, value })
-      })
+    const scheduleRefresh = (delay: number) => {
+      if (document.visibilityState === 'hidden' || refreshTimer !== undefined || controller) return
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined
+        if (document.visibilityState === 'hidden') return
+        const request = new AbortController()
+        controller = request
+        void loadAll(request.signal).then((value) => {
+          controller = undefined
+          if (!request.signal.aborted) setResult({ contextKey, agentId, pathsKey, value })
+        })
+      }, delay)
     }
 
-    refresh()
-    window.addEventListener('focus', refresh)
-    document.addEventListener('visibilitychange', refresh)
+    // 合并聚焦与恢复可见触发的刷新；若激活窗口后立即切换会话，清理时取消旧上下文的计划查询。
+    const refreshOnActivation = () => scheduleRefresh(ACTIVATION_REFRESH_DELAY_MS)
+    scheduleRefresh(0)
+    window.addEventListener('focus', refreshOnActivation)
+    document.addEventListener('visibilitychange', refreshOnActivation)
     return () => {
-      disposed = true
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer)
       controller?.abort()
-      window.removeEventListener('focus', refresh)
-      document.removeEventListener('visibilitychange', refresh)
+      window.removeEventListener('focus', refreshOnActivation)
+      document.removeEventListener('visibilitychange', refreshOnActivation)
     }
   }, [agentId, uniqueDirectories, pathsKey, enabled, contextKey, stableAccess, refreshKey])
 

@@ -302,7 +302,7 @@ data / 行为说明：`200 OK`，按下表返回 Git 状态，响应禁止缓存
 
 多文件夹项目可调用 `POST /v1/system/git-status/batch` 批量查询只读状态，请求体为 `{ agentId, paths, sessionId?, permissionMode? }`（`paths` 限 1～32 个非空宿主绝对目录，按请求顺序去重），返回 `{ items: Array<{ path, status }> }`，单目录不可访问或读取失败时返回 `unavailable`，不中断其余目录。
 
-Desktop 按当前目录选择查询（`session` 优先会话或草稿关联项目，`agent` 使用智能体默认目录），切换目录、Agent、任务运行状态、窗口恢复焦点或页面恢复可见时刷新；选择 `none` 时不发起查询。取消或过期请求不会覆盖新目录的结果。
+Web（含 Desktop）切换会话时，等目标会话的目录与权限上下文就绪后再查询，不先按草稿或 Agent 默认目录查询。显式工作目录（包括 worktree）优先，其次为所属项目主目录，无项目时使用 Agent 默认目录。单目录查询一次，多目录优先批量查询；无工作目录时不发起查询。窗口恢复焦点、页面恢复可见或应用内 Git 操作后仍可刷新；已取消的请求不会覆盖新目标的结果。
 
 `system-traces` 能力表示提供系统 Trace、复数 Run 关联及 Span/Event 有界查询；会话性能独立从模型调用事实计算，见 [Trace API](./traces.md)。
 

@@ -360,6 +360,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   })
 
   const agents = useStore(appStore, (state) => state.agents)
+  const selectedSessionId = useStore(appStore, (state) => state.currentSessionId)
   const currentSession = sessions.find((session) => session.id === sessionId) ?? null
   const currentSessionExpired = Boolean(currentSession?.expiresAt && Date.parse(currentSession.expiresAt) <= Date.now())
   const currentSessionSource = currentSession
@@ -408,11 +409,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   }, [sessionId, selectStoredSession])
   useEffect(() => {
     const activeId = sessionId ?? null
-    if (promotedDraftSessionId && activeId !== promotedDraftSessionId) {
+    // 路由提交可能晚于 Store 中的新会话；过渡期间保留原时间线和滚动位置。
+    if (promotedDraftSessionId && activeId !== promotedDraftSessionId && selectedSessionId !== promotedDraftSessionId) {
       setPromotedDraftSessionId(null)
       if (activeId === null) setDraftTimelineSlot((value) => value + 1)
     }
-  }, [sessionId, promotedDraftSessionId])
+  }, [sessionId, selectedSessionId, promotedDraftSessionId])
   const selectSession = (id: string | null) => {
     if (promotedDraftSessionId && id !== promotedDraftSessionId) {
       setPromotedDraftSessionId(null)
@@ -635,10 +637,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     void refreshConversation().catch(() => undefined)
   }, [initGatewayData, refreshConversation])
   const submission = useConversationSubmission({
+    draftKey: promptDraftKey,
     session: currentSession, agentId: effectiveAgentId || null, projectId: draftProjectId,
-    workDirectory: currentSession ? currentSession.workDirectory : draftWorkDirectory,
+    workDirectory: effectiveWorkDirectory,
     sessionMode: currentSession?.mode ?? draftSessionMode,
-    permissionMode: currentSession ? currentSession.permissionMode : effectiveDraftPermissionMode,
+    permissionMode: (currentSession ? currentSession.permissionMode : effectiveDraftPermissionMode) ?? null,
     modelId: effectiveModelId,
     thinkingLevel: effectiveThinkingLevel,
     canStartRun: canSubmitInput,
@@ -646,6 +649,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     targetInboxId: replies.selected?.inboxId,
     onTargetInvalid: replies.invalidate,
     refresh: refreshSessionData,
+    onQueued: inputQueue.accept,
     onCreated: (id) => {
       setPromotedDraftSessionId(id)
       setSessionCapabilities((current) => ({
@@ -952,6 +956,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       ? '恢复当前工作目录'
       : '回到用户主目录 (~)'
   const gitDirectory = effectiveWorkDirectory ?? effectiveProject?.directory ?? effectiveAgent?.workspace ?? null
+  // 有会话路由时等待目标会话加载；Store 已选中会话但路由仍在草稿页时，不再查询草稿目录。
+  const gitStatusTargetReady = (sessionId ? currentSession !== null : selectedSessionId === null) &&
+    (!effectiveProjectId || effectiveProject !== undefined) && effectiveAgent?.id === effectiveAgentId
   const gitAccess = useMemo(
     () => (currentSession ? { sessionId: currentSession.id } : { permissionMode: effectiveDraftPermissionMode }),
     [currentSession, effectiveDraftPermissionMode],
@@ -1048,11 +1055,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const timelineKey = activeSessionId && activeSessionId !== promotedDraftSessionId
     ? activeSessionId
     : `draft:${draftTimelineSlot}`
+  const promotingDraft = !sessionId && Boolean(selectedSessionId)
   const isSessionSyncing =
-    conversation.isLoading ||
+    promotingDraft || conversation.isLoading ||
     Boolean(currentSession && currentSessionCapabilities === undefined) ||
     Boolean(sessionId && !currentSession && !hasLoadedSessions)
-
   const header = <ConversationHeader isNarrow={isNarrow} onOpenSidebar={() => setSessionDrawerOpen(true)}
     currentSession={currentSession} activeRun={activeRun} effectiveProject={effectiveProject} onRename={handleRenameSession}
     handleResumeRun={handleResumeRun} isGatewayHealthy={isGatewayHealthy} prepareGatewayAndInitialize={prepareGatewayAndInitialize}
@@ -1068,6 +1075,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   <MessageTimeline
     key={`timeline:${timelineKey}`}
     sessionId={currentSession?.id ?? null}
+    draftKey={promptDraftKey}
+    promotingSessionId={promotingDraft && promotedDraftSessionId === selectedSessionId ? promotedDraftSessionId : null}
     pendingInput={submission.pending}
     isLoading={conversation.isLoading}
     isLoadingHistory={conversation.isLoadingHistory}
@@ -1088,9 +1097,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     }}
     onAddReference={canAddReference ? handleAddReference : undefined}
     canEditMessages={canWriteChat && isGatewayHealthy && !hasQueuedInputs && !isUpdatingPermission && !currentSessionExpired && !!currentSessionCapabilities?.canStartRun}
+    onRetrySend={canWriteChat && isGatewayHealthy && !currentSessionExpired && !isSessionSyncing && !replies.loading &&
+      !conversation.error && !submission.pending && !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode &&
+      (currentSession ? canSubmitInput : !sessionId) ? submission.retry : undefined}
     onContinue={submission.continueRun}
-    onResend={(run, input, references) => submission.submit(input, effectiveWorkDirectory,
-      [], undefined, undefined, undefined, references, run)}
+    onResend={submission.resend}
   />
   )
   const composer = <>
@@ -1129,7 +1140,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       (currentSession ? (currentSessionExpired || (currentSessionCapabilities !== undefined && !canSubmitInput)) : false)
     }
     disabledReason={!canWriteChat ? '当前账号仅有只读浏览权限，无法发起或修改对话任务' : promptDisabledReason}
-    isSyncing={isSessionSyncing || replies.loading}
+    isSyncing={isSessionSyncing || replies.loading || Boolean(submission.pending)}
     isRunning={isRunActive || hasQueuedInputs}
     isGatewayHealthy={isGatewayHealthy}
     onRetryHealthCheck={prepareGatewayAndInitialize}
@@ -1205,6 +1216,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     workspace={effectiveAgent?.workspace}
     workspaceRoots={workspaceRoots}
     onFocusGitRoot={gitAvailable ? handleFocusGitRoot : undefined}
+    gitStatusTargetReady={gitStatusTargetReady}
     gitRefreshKey={gitRefreshKey}
     isPickingDirectory={isPickingRunDirectory}
     onWorkDirectoryChange={(path, projectId) => {
@@ -1219,7 +1231,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     }}
     onPickDirectory={handlePickRunDirectory}
     onSaveProject={canWriteProjects ? handleOpenCreateProject : undefined}
-    onSubmit={submission.submit}
+    onSubmit={submission.send}
   />
   </>
   const main = <InternalRegion slot="main" fallback={ConversationPane} props={{ header, timeline, composer, terminal: terminal.panel }} />
