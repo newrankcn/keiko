@@ -100,7 +100,9 @@ Gateway 根路径承载 Web 客户端的构建产物，页面与 `/assets/*` 仅
 
 Gateway 的 `instanceId` 为数据目录级持久身份，正式启动在实例锁内从 `config/gateway-identity.json` 读取，仅文件缺失时生成 16 个 URL 安全随机字符；不回写应用配置，不绑定数据库或机器路径。进程归属须另核对 PID、启动时间或指纹。Web 支持同一浏览器的多个标签页分别连接不同实例，按认证状态响应固定每个文档的实例归属，实例相关本地偏好和更新缓存按 ID 区分，同源不同基础路径可以并存；发现实例变化或在加载扩展后切换认证时重建文档。生成、迁移与克隆规则见[持久实例身份](../configuration.md#gateway-持久实例身份)。
 
-外部消息渠道作为 `apps/gateway` 的接入与投递适配层复用同一 `PiTaskRuntime`，不形成第二套 Agent 内核。认证后的消息先按渠道、账号和外部消息 ID 排重，再按 Agent、Peer 及有效 `dmScope` 解析稳定 SessionKey；本地主会话与渠道共享 `session_routes` 当前指针。实体 `sessionId` 管理历史和单 Run 互斥，保留账号与完整 Peer 的 `runtimeKey` 标识本次执行身份，回复仍按原入站记录定向。入站、FIFO、Run 绑定和投递游标由 SQLite 保存。企业微信配置和 Secret 通过管理接口保存后可在线应用：受影响账号先暂停入站、认领和投递并等待旧连接退出，再替换路由、访问策略与连接，已有 Run 和已接收消息保留原执行事实；同一账号可修改 Bot ID 或 endpoint，身份变化时先结束旧的未开始消息并放弃未完成投递，再由新连接认证；账号配置只保存在 JSON，认证状态仅在内存中保存，旧消息通过来源快照核对供应商身份；只修改 Secret 不触发身份更换收口，手工修改后重启遵循相同规则；写入与应用串行，应用失败单独报告且不回滚已保存内容，详见[渠道 API](../reference/http/channels.md)。HTTP/Web 只能创建或排队到本地 Session；企微 `main`、群组、频道及其他渠道 Session 不接受 Web 直接发送、追加排队消息或手动引导。授权的停止与审批沿用既有权限边界。渠道普通文本使用 800ms 静音、首条后 2500ms 封顶的纯时间防抖，不以消息长度提前执行；同一窗口、队首连续且同渠道账号、Peer、发送者的输入在单库事务中换行合并，载荷上限 32 KiB UTF-8。运行中的渠道 Run 只接受同来源补充并以 Pi `steeringMode='all'` 按序交付；Web 手动引导仍逐条处理。共享 Session 的 A 停止或失败不暂停 B 的独立排队输入，A 的终态和物理执行收口后自动接续；未送达的引导只关闭原来源，不重跑成独立任务。排队提示按 Session + sender 3 秒冷却，工具进度提示按 Run 5 秒冷却，均为临时被动通知。出站 Worker 仅扫描并派发，不等待慢 ACK；全局 8、单账号 4 个并发，同 Peer 串行。上述均为内部默认值，不新增配置或数据库字段。
+外部渠道在 Gateway 侧适配协议，无独立 Agent 内核。连接认证后在统一准入内先跨 Agent 库排重，未命中再由绑定、Peer 和 `dmScope` 选择实体 Session。渠道与 Web 复用 `SessionInputService` 唤醒和调度；数据库保证同一 Session 最多一个未结束 Run，执行器物理退出后再调度下一条。共享私聊或群聊只在来源完全相同的情况下引导当前 Run；不同 Session 使用全局和 Agent 容量槽并行。`ChannelManager` 管理账号准入、认证与换 Bot，`ChannelMessageDelivery` 负责正式发件和内存预览。见[渠道架构方案](../specs/channel-architecture-redesign.md)及[渠道 API](../reference/http/channels.md)。
+
+Web 在外部会话中使用 `web` 来源，每条文本输入固定认证操作者和可选的单个目标收件引用，独立排队，沿用会话历史和渠道工具边界。Web 始终显示完整对话并处理审批。选定目标时，成功完成事件与主动发送待办同事务落库，发送前复核操作者、当前路由、账号和 Peer，只有本轮最终回答进入该渠道。详见[会话输入 API](../reference/http/session-inputs.md)。
 
 ## 4. Agent 与模型
 
@@ -410,8 +412,8 @@ Gateway 默认监听回环地址，`keiko.json` 的 `gateway.port` 指定监听�
 
 ### 渠道收发消息
 
-渠道输入与输出统一存入 17 列 `channel_messages`：direction=0/1，message_id 收发必填，每个创建输入最多一条文本主回复，审批/中断提示为独立输出。原 Session 固定在输入，Run 从 event_id 引用的统一输入记录推导，输出沿父输入读取；输入正文与 Web 共用 run_events 的 session.input.* 记录。出站 event_id 标识普通回复的公开事件水位或具体审批/中断事件，固定控制回执为 NULL；正文只在 Worker 中按一致快照临时重建，渠道行不保存文案。发送和回执按事件版本做条件更新，投影只能推进未终结输出，不能回退水位或重开终态。stop 的 event_id 固定引用首次取消事件，不另存 Run 目标；重置和取消事务与 Web 共用存储操作。Run、正式输入正文、统一输入送达、渠道处理状态及主回复草稿同事务提交，不能按当前 session_routes 重绑旧输入。空闲渠道队列对普通文本采用按接收时间的 800ms 静音／首条后 2500ms 封顶防抖；仅同一窗口内连续队首、同来源的普通文本可合并，32 KiB UTF-8 只限制合并载荷。运行中同渠道账号、Peer 和发送者的补充输入按 FIFO 使用渠道 `steeringMode='all'`，每个安全边界逐条正式提交、不创建额外主回复；其他来源、等待审批和控制指令继续排队。A 停止或失败只收口 A，不暂停共享 Session 的 B；旧执行器和工具物理退出、容量可用后按 FIFO 自动接续。本地 Web 会话仍保留停止／失败暂停队列语义；只有共享渠道会话使用自动接续。未送达的 steer 只结束原来源，不转为独立 Run；已送达不重发。
+收件以 `(channel_type, account_id, message_id)` 排重，记录首次 Session 和统一输入／控制事件。`/new` 和 `/clear` 只切换后续路由；`/stop` 的首次取消事件固定目标 Run。Run 创建与正式用户输入、队列送达同事务提交。终态、审批、中断或入站结果与正式发件同事务登记，由 `delivery_key` 防重，`inbox_id` 解析原账号与 Peer。
 
-发送先落盘 sending，实际发送错误即 failed，不自动重试；重启仅恢复出站 pending/sending。中间流发送失败也终结该输出，不补发最终回复，Run 自身继续执行。账号仅保存当前认证，消息无历史机器人身份与正文摘要；同 ID 同账号、Peer、发送者复用首次输入。在线身份更换仍收口旧消息，停机期间更换同一账号后使用当前已认证配置。
+流式预览按已提交事件增量在内存生成，不更新发件版本。发送前校验当前权限、原来源、内容引用及网络状态，为 `pending` 待办记录 `sending` 和尝试 ID，回执按版本与尝试匹配。平台明确成功或拒绝分别记 `sent` 或 `failed`；收不到明确结果记 `unknown`，重启不会主动重发。
 
-清理复用共享 `channel.messages_cleanup` Job，分别按 Session 删除时间、无创建 Run 消息组最后变化时间保留 30 天。session.delete 在消息清理 Job 登记前不能成功，保留关联及未解决清理 Job 阻止 Session ID 复用。当前版本直接建表，不承接旧数据。运行语义见[渠道消息规格](../specs/channel-messages.md)。
+Agent 0004 将旧 `channel_messages` 事务迁移到收件和发件表，保留用户数据和可追溯引用。清理复用 `channel.messages_cleanup`，先删符合保留期的已收口发件，再清理无引用收件。`session.delete` 在清理 Job 登记前保持未收口。运行语义见[渠道消息规格](../specs/channel-messages.md)。

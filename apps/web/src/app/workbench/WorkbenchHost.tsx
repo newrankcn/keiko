@@ -28,6 +28,7 @@ import { getNewSessionDraftKey, promptDraftStore } from '../../models/conversati
 import { useConversation } from '../../features/conversation/useConversation.js'
 import { useConversationSubmission } from '../../features/conversation/useConversationSubmission.js'
 import { useSessionInputs } from '../../features/conversation/useSessionInputs.js'
+import { ChannelReplyControl, useChannelReplies } from '../../features/conversation/ChannelReplyControl.js'
 import { SessionInputQueue } from '../../features/conversation/SessionInputQueue.js'
 import { ContextInspector } from '../../features/context-inspector/ContextInspector.js'
 import { ExecutionTracePanel } from '../../features/execution-trace/ExecutionTracePanel.js'
@@ -111,6 +112,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   onDisconnect?: (options?: { revokeAll?: boolean }) => void
 }) {
   const canWriteChat = usePermission('chat:write')
+  const canReply = usePermission('channel:reply')
   const canFullAccess = usePermission('chat:full_access')
   const canWriteProjects = usePermission('project:write')
   const canReadFileManager = useAnyPermission(['file_manager:read', 'file_manager:write'])
@@ -366,6 +368,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const currentSessionCapabilities = currentSession
     ? sessionCapabilities[currentSession.id]
     : undefined
+  const channelQueue = Boolean(currentSessionCapabilities?.canQueueWebInput)
+  const canSubmitInput = Boolean(currentSessionCapabilities?.canStartRun || channelQueue)
   const currentAgent = useStore(appStore, selectCurrentAgent)
   const activeRun = useStore(appStore, (state) => state.activeRun)
   const conversationSessionId = useStore(appStore, (state) => state.conversationSessionId)
@@ -601,7 +605,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
 
   const conversation = useConversation(currentSession?.id ?? null, isGatewayHealthy, (sessionId, capabilities) => {
     setSessionCapabilities((current) =>
-      current[sessionId]?.canStartRun === capabilities.canStartRun
+      current[sessionId]?.canStartRun === capabilities.canStartRun &&
+      current[sessionId]?.canQueueWebInput === capabilities.canQueueWebInput
         ? current
         : { ...current, [sessionId]: capabilities },
     )
@@ -609,8 +614,13 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   })
   const refreshConversation = conversation.refresh
   const inputQueue = useSessionInputs(currentSession?.id ?? null,
-    isGatewayHealthy && Boolean(currentSessionCapabilities?.canStartRun), refreshConversation)
+    isGatewayHealthy && canSubmitInput, refreshConversation)
+  const promptDraftKey = sessionId ? `session:${sessionId}` : getNewSessionDraftKey(draftProjectId)
+  const replies = useChannelReplies(promptDraftKey, channelQueue && currentSession?.status === 'active' && !currentSessionExpired &&
+    canReply && canWriteChat && isGatewayHealthy ? currentSession.id : undefined,
+    currentSessionSource?.channel === 'shared', inputQueue.snapshot?.latestRunId)
   const hasQueuedInputs = Boolean(inputQueue.snapshot?.inputs.length)
+  const hasPendingDispatch = inputQueue.snapshot?.inputs.some((item) => item.state !== 'failed')
   const isRefreshing = conversation.isRefreshing || isRefreshingGateway
   const refreshSessionData = useCallback(async () => {
     await Promise.all([refreshConversation(), refreshSessions(true)])
@@ -631,8 +641,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     permissionMode: currentSession ? currentSession.permissionMode : effectiveDraftPermissionMode,
     modelId: effectiveModelId,
     thinkingLevel: effectiveThinkingLevel,
-    canStartRun: currentSessionCapabilities?.canStartRun ?? false,
-    queueInputs: hasQueuedInputs || Boolean(inputQueue.snapshot?.activeRunId) || Boolean(activeRun && !isRunTerminalStatus(activeRun.status)),
+    canStartRun: canSubmitInput,
+    queueInputs: channelQueue || hasQueuedInputs || Boolean(inputQueue.snapshot?.activeRunId) || Boolean(activeRun && !isRunTerminalStatus(activeRun.status)),
+    targetInboxId: replies.selected?.inboxId,
+    onTargetInvalid: replies.invalidate,
     refresh: refreshSessionData,
     onCreated: (id) => {
       setPromotedDraftSessionId(id)
@@ -896,7 +908,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     promptDisabledReason = '服务未连接，请先确保本地 Keiko Gateway 已启动'
   } else if (currentSession && currentSessionExpired) {
     promptDisabledReason = '会话已过期，正在清理，请打开当前会话或新建会话'
-  } else if (currentSession && currentSessionCapabilities !== undefined && !currentSessionCapabilities.canStartRun) {
+  } else if (currentSession && currentSessionCapabilities !== undefined && !canSubmitInput) {
     promptDisabledReason = currentSessionSource?.isExternal
       ? '外部渠道会话只能由原消息渠道追加新任务'
       : '当前会话暂不可发起任务'
@@ -972,7 +984,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   }, [])
 
   const promptInputRef = useRef<HTMLTextAreaElement>(null)
-  const promptDraftKey = sessionId ? `session:${sessionId}` : getNewSessionDraftKey(draftProjectId)
   const canAddReference = Boolean(currentSession && currentSessionCapabilities?.canStartRun) &&
     isGatewayHealthy && !currentSessionExpired && !conversation.isLoading && !conversation.error &&
     !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode &&
@@ -1068,6 +1079,13 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     onOpenFileChange={handleOpenFileChange}
     currentAgent={effectiveAgent}
     hideApproval={currentSessionExpired}
+    replies={inputQueue.snapshot?.replies}
+    replyTargets={replies.targets}
+    onReplyTo={(target) => {
+      if (submission.pending || promptInputRef.current?.disabled) return
+      replies.select(target)
+      promptInputRef.current?.focus()
+    }}
     onAddReference={canAddReference ? handleAddReference : undefined}
     canEditMessages={canWriteChat && isGatewayHealthy && !hasQueuedInputs && !isUpdatingPermission && !currentSessionExpired && !!currentSessionCapabilities?.canStartRun}
     onContinue={submission.continueRun}
@@ -1084,7 +1102,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   <PromptComposer
     queueContent={<SessionInputQueue key={timelineKey}
       snapshot={inputQueue.snapshot} error={inputQueue.error} onSnapshot={inputQueue.accept}
-      disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || !currentSessionCapabilities?.canStartRun || isUpdatingPermission}
+      operatorId={principal?.userId}
+      disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || !canSubmitInput || isUpdatingPermission}
       canSteer={canWriteChat && activeRun?.status === 'running' && activeRun.execution.origin.kind === 'local' && !pendingApproval && !pendingQuestion} />}
     questionContent={pendingQuestion ? <QuestionComposer key={`${pendingQuestion.runId}:${pendingQuestion.id}`}
       question={pendingQuestion} drafts={questionDrafts.current}
@@ -1092,7 +1111,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       onResolved={conversation.refresh} onStop={() => void handleCancelRun()} /> : undefined}
     draftKey={promptDraftKey}
     inputRef={promptInputRef}
-    supportsImages
+    replyControl={<ChannelReplyControl key={timelineKey} replies={replies} disabled={!!submission.pending || isUpdatingPermission} />}
+    supportsImages={!currentSessionSource?.isExternal}
+    directoryDisabled={currentSessionSource?.isExternal}
     sessionMode={currentSession ? currentSession.mode : draftSessionMode}
     onSelectSessionMode={handleSelectSessionMode}
     canSelectSessionMode={canWriteChat && isGatewayHealthy && !currentSessionExpired &&
@@ -1105,10 +1126,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       !!conversation.error ||
       !isGatewayHealthy ||
       Boolean(sessionId && !currentSession && hasLoadedSessions) ||
-      (currentSession ? (currentSessionExpired || (currentSessionCapabilities !== undefined && !currentSessionCapabilities.canStartRun)) : false)
+      (currentSession ? (currentSessionExpired || (currentSessionCapabilities !== undefined && !canSubmitInput)) : false)
     }
     disabledReason={!canWriteChat ? '当前账号仅有只读浏览权限，无法发起或修改对话任务' : promptDisabledReason}
-    isSyncing={isSessionSyncing}
+    isSyncing={isSessionSyncing || replies.loading}
     isRunning={isRunActive || hasQueuedInputs}
     isGatewayHealthy={isGatewayHealthy}
     onRetryHealthCheck={prepareGatewayAndInitialize}
@@ -1140,7 +1161,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       }
     }}
     availableModels={availableModels}
-    canSelectModelSettings={canWriteChat && !isRunActive && !inputQueue.snapshot?.activeRunId && (!hasQueuedInputs || Boolean(inputQueue.snapshot?.pausedReason))}
+    canSelectModelSettings={canWriteChat && !isRunActive && !inputQueue.snapshot?.activeRunId && (!hasPendingDispatch || Boolean(inputQueue.snapshot?.pausedReason))}
     onSelectModel={handleSelectModel}
     thinkingLevel={effectiveThinkingLevel}
     onSelectThinkingLevel={handleSelectThinkingLevel}

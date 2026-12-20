@@ -15,11 +15,14 @@ export function isSessionInputControl(input: string): boolean {
 
 /** 普通文本到期时间由最后一条静音窗口与首条最大等待窗口共同限定。 */
 export function isSessionInputDebounceElapsed(firstReceivedAt: string, lastReceivedAt: string, now: string): boolean {
+  return Date.parse(now) >= sessionInputDebounceDeadline(firstReceivedAt, lastReceivedAt)
+}
+
+/** 批次一旦被认领就保存该时点，容量不足重新入队时不延长静音窗口。 */
+export function sessionInputDebounceDeadline(firstReceivedAt: string, lastReceivedAt: string): number {
   const first = Date.parse(firstReceivedAt)
   const last = Date.parse(lastReceivedAt)
-  const current = Date.parse(now)
-  if (![first, last, current].every(Number.isFinite)) return false
-  return current >= Math.min(last + SESSION_INPUT_DEBOUNCE_QUIET_MS, first + SESSION_INPUT_DEBOUNCE_MAX_WAIT_MS)
+  return Math.min(last + SESSION_INPUT_DEBOUNCE_QUIET_MS, first + SESSION_INPUT_DEBOUNCE_MAX_WAIT_MS)
 }
 
 /** 下一条消息仍属于首条消息的同一防抖窗口时才可合并或 steer。 */

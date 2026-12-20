@@ -380,6 +380,7 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 51203 | `CHANNEL_CONFIG_INVALID` | 400 | 渠道配置不合法 |
 | 51204 | `CHANNEL_ROUTE_INVALID` | 400 | 渠道路由不合法 |
 | 51206 | `CHANNEL_ACCOUNT_IDENTITY_MISMATCH` | 409 | 渠道账号身份不匹配 |
+| 51207 | `CHANNEL_ACCOUNT_ID_RETIRED` | 409 | 已退役账号 ID 不能复用 |
 | 51208 | `CHANNEL_ACCOUNT_DISABLED` | 409 | 渠道账号已停用 |
 | 51209 | `CHANNEL_ACCOUNT_REMOVED` | 409 | 渠道账号已移除 |
 | 51210 | `CHANNEL_ACCESS_REVOKED` | 403 | 渠道访问已撤销 |

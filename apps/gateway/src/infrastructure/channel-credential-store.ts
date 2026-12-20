@@ -2,10 +2,11 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
+import { isValidWecomBotId } from './settings-manager.js'
 
 interface ChannelCredentialDocument {
   version: 1
-  channels: Record<string, Record<string, { secret: string }>>
+  channels: Record<string, Record<string, { secret?: string; botId?: string }>>
 }
 
 /** 消息渠道 Secret 的独立本地存储；读取失败时整体隔离渠道连接能力。 */
@@ -22,6 +23,20 @@ export class ChannelCredentialStore {
     return Boolean(this.read(channelType, accountId))
   }
 
+  /** 固化企微凭据的 Bot 归属，已有收件的账号只能沿用已绑定的身份。 */
+  bindWecomAccount(accountId: string, botId: string, requireExisting = false): void {
+    assertCredentialKey('wecom', accountId)
+    if (!isValidWecomBotId(botId)) throw credentialError('Invalid WeCom botId')
+    const document = this.readAll()
+    const accounts = document.channels.wecom ?? Object.create(null) as ChannelCredentialDocument['channels'][string]
+    const existing = accounts[accountId]
+    assertWecomBinding(existing?.botId, botId, requireExisting)
+    if (existing?.botId === botId) return
+    accounts[accountId] = { ...existing, botId }
+    document.channels.wecom = accounts
+    this.writeAll(document)
+  }
+
   /** 启动前校验凭据文件；缺失或合法时返回 undefined，读取失败时返回不含 Secret 的诊断。 */
   getStartupWarning(): string | undefined {
     try {
@@ -32,21 +47,37 @@ export class ChannelCredentialStore {
     }
   }
 
-  /** 受信任本地配置流程使用；设置或删除单个账号 Secret。 */
-  set(channelType: string, accountId: string, secret: string | null): void {
+  /** 设置或删除 Secret 时在同一份凭据快照中核对绑定，防止清除操作补建历史账号身份。 */
+  set(channelType: string, accountId: string, secret: string | null, botId?: string, requireExisting = false): void {
     assertCredentialKey(channelType, accountId)
+    if (botId !== undefined && !isValidWecomBotId(botId)) throw credentialError('Invalid WeCom botId')
     const document = this.readAll()
     const accounts = document.channels[channelType] ?? Object.create(null)
+    const existing = accounts[accountId] as { botId?: string } | undefined
+    assertWecomBinding(existing?.botId, botId, requireExisting)
+    const binding = botId ?? existing?.botId
     if (secret === null) {
-      delete accounts[accountId]
+      if (binding) accounts[accountId] = { botId: binding }
+      else delete accounts[accountId]
       if (Object.keys(accounts).length === 0) delete document.channels[channelType]
     } else {
       if (!isValidSecret(secret)) {
         throw credentialError('Channel Secret must be a non-empty canonical string')
       }
-      accounts[accountId] = { secret }
-      document.channels[channelType] = accounts
+      accounts[accountId] = { secret, ...(binding ? { botId: binding } : {}) }
     }
+    if (Object.keys(accounts).length) document.channels[channelType] = accounts
+    this.writeAll(document)
+  }
+
+  /** 只清除未写入配置的候选 ID；普通移除 Secret 必须继续保留企微身份绑定。 */
+  discardUncommittedWecomAccount(accountId: string, botId: string): void {
+    assertCredentialKey('wecom', accountId)
+    const document = this.readAll()
+    const accounts = document.channels.wecom
+    if (!accounts || accounts[accountId]?.botId !== botId) return
+    delete accounts[accountId]
+    if (!Object.keys(accounts).length) delete document.channels.wecom
     this.writeAll(document)
   }
 
@@ -82,17 +113,20 @@ export class ChannelCredentialStore {
         if (channelType !== 'wecom' || !isPlainObject(rawAccounts)) {
           throw credentialError('Channel credential account map is invalid')
         }
-        const accounts: Record<string, { secret: string }> = Object.create(null)
+        const accounts: ChannelCredentialDocument['channels'][string] = Object.create(null)
         for (const [accountId, rawCredential] of Object.entries(rawAccounts)) {
           assertCredentialKey(channelType, accountId)
           if (
             !isPlainObject(rawCredential) ||
-            Object.keys(rawCredential).length !== 1 ||
-            !isValidSecret(rawCredential.secret)
+            Object.keys(rawCredential).some((key) => key !== 'secret' && key !== 'botId') ||
+            (rawCredential.secret !== undefined && !isValidSecret(rawCredential.secret)) ||
+            (rawCredential.botId !== undefined && !isValidWecomBotId(rawCredential.botId)) ||
+            (rawCredential.secret === undefined && rawCredential.botId === undefined)
           ) {
             throw credentialError('Channel credential entry has an invalid format')
           }
-          accounts[accountId] = { secret: rawCredential.secret }
+          accounts[accountId] = { ...(typeof rawCredential.secret === 'string' ? { secret: rawCredential.secret } : {}),
+            ...(typeof rawCredential.botId === 'string' ? { botId: rawCredential.botId } : {}) }
         }
         document.channels[channelType] = accounts
       }
@@ -117,8 +151,13 @@ export class ChannelCredentialStore {
         flag: 'wx',
       })
       if (process.platform !== 'win32') fs.chmodSync(temporaryPath, 0o600)
+      const file = fs.openSync(temporaryPath, 'r+')
+      try { fs.fsyncSync(file) } finally { fs.closeSync(file) }
       fs.renameSync(temporaryPath, this.filePath)
-      if (process.platform !== 'win32') fs.chmodSync(this.filePath, 0o600)
+      if (process.platform !== 'win32') {
+        const parent = fs.openSync(directory, 'r')
+        try { fs.fsyncSync(parent) } finally { fs.closeSync(parent) }
+      }
     } catch {
       throw credentialError('Unable to write channel credential file')
     } finally {
@@ -129,6 +168,16 @@ export class ChannelCredentialStore {
 
 function emptyDocument(): ChannelCredentialDocument {
   return { version: 1, channels: Object.create(null) as ChannelCredentialDocument['channels'] }
+}
+
+/** 启动对账与在线凭据更新共用校验，单独的 Secret 无法证明历史收件所属的 Bot。 */
+function assertWecomBinding(boundBotId: string | undefined, botId: string | undefined, requireExisting: boolean): void {
+  if (requireExisting && !boundBotId) {
+    throw Object.assign(new Error('已有收件的账号缺少可信 Bot 绑定，请使用新的账号 ID'), { code: GATEWAY_ERROR_CODES.CHANNEL_ACCOUNT_IDENTITY_MISMATCH })
+  }
+  if (boundBotId && botId && boundBotId !== botId) {
+    throw Object.assign(new Error('当前 Bot ID 与已绑定的企业微信账号不同'), { code: GATEWAY_ERROR_CODES.CHANNEL_ACCOUNT_IDENTITY_MISMATCH })
+  }
 }
 
 function assertCredentialKey(channelType: string, accountId: string): void {

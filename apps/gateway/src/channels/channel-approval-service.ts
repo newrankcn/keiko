@@ -19,7 +19,7 @@ export class ChannelApprovalService {
     private readonly sessions: SessionStore,
     private readonly messages: ChannelMessageStore,
     private readonly runtime: TaskRuntime,
-    private readonly manager: Pick<ChannelManager, 'executeDeliveryTask' | 'resolveDeliveryAdapter'>,
+    private readonly manager: Pick<ChannelManager, 'executeDeliveryTask' | 'resolveDeliveryAdapter' | 'isAccountAdmissionOpen'>,
     private readonly options: {
       now?: () => Date
       onDiagnostic?: (code: string) => void
@@ -107,6 +107,7 @@ export class ChannelApprovalService {
           approvalId: approval.id,
           decision: request.decision,
           resolvedAt: now,
+          isCurrent: () => isCurrent() && this.manager.isAccountAdmissionOpen(request.channelType, request.accountId),
           event: {
             runId: approval.runId,
             seq: 0,

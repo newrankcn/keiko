@@ -11,7 +11,13 @@ export function replaceSessionRoute(db: Database.Database, expectedSessionId: st
   const route = db.prepare('SELECT current_session_id AS id FROM session_routes WHERE session_key = ?')
     .get(session.sessionKey) as { id: string | null } | undefined
   if ((route?.id ?? null) !== expectedSessionId) throw Object.assign(new Error('Session route has changed'), { code: 'SESSION_ROUTE_CHANGED' })
-  if (expectedSessionId) db.prepare("UPDATE sessions SET status = 'archived' WHERE id = ? AND status = 'active'").run(expectedSessionId)
+  if (expectedSessionId) {
+    db.prepare("UPDATE sessions SET status = 'archived' WHERE id = ? AND status = 'active'").run(expectedSessionId)
+    // 已入队的 Web 任务可在历史会话运行，尚未开始的主动投递随旧路由关闭。
+    db.prepare(`UPDATE channel_outbox_messages SET status = 'cancelled', result_code = 'CHANNEL_ROUTE_INVALID', updated_at = ?
+      WHERE content_kind = 'web_final_text' AND status = 'pending'
+        AND inbox_id IN (SELECT id FROM channel_inbox_messages WHERE session_id = ?)`).run(session.createdAt, expectedSessionId)
+  }
   db.prepare('INSERT INTO sessions (id, session_key, agent_id, created_at) VALUES (?, ?, ?, ?)')
     .run(session.id, session.sessionKey, session.agentId, session.createdAt)
   db.prepare(`INSERT INTO session_routes (session_key, current_session_id, updated_at) VALUES (?, ?, ?)
@@ -56,7 +62,8 @@ export function requestRunCancellation(db: Database.Database, runId: string, tim
   return true
 }
 
-function isSharedChannelSession(sessionKey: string): boolean {
+/** 群组、频道和共享私聊中的一方失败或取消时，其他来源仍可继续。 */
+export function isSharedChannelSession(sessionKey: string): boolean {
   try {
     const parts = parseSessionKey(sessionKey)
     return parts.kind === 'group' || parts.kind === 'channel' || parts.kind === 'direct' && parts.dmScope === 'main'

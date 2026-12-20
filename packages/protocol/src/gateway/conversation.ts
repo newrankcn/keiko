@@ -37,6 +37,8 @@ export interface ConversationToolView {
 /** 一次 Run 的正式消息、可见过程和事件水位；不作为模型执行输入。 */
 export interface ConversationRunView {
   run: Run
+  /** 历史页的投递快照，当前页还可由队列订阅更新。 */
+  reply?: ConversationRunSource['reply']
   messages: readonly Message[]
   origin: RunExecutionSnapshot['origin'] | null
   blocks: readonly ConversationBlock[]
@@ -253,6 +255,7 @@ export function projectConversationRun(source: ConversationRunSource, session: S
   } catch { /* 无法验证的历史来源不能推断为本地。 */ }
   let view: ConversationRunView = {
     run: { ...source.run, status: 'pending' },
+    ...(source.reply ? { reply: source.reply } : {}),
     messages: source.messages, origin,
     blocks: [], tools: [], questions: [], pendingQuestion: null, pendingApproval: null, compactionAttemptId: null, lastEventSeq: 0,
   }

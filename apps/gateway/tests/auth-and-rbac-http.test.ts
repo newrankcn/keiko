@@ -172,8 +172,9 @@ function createFakeDeps(options: {
   } as unknown as TaskRuntime
 
   const inputs = {
-    snapshot: async (sessionId: string) => ({ sessionId, revision: 1, activeRunId: null, pausedReason: null, items: [] }),
-    submit: async () => 'input_test_1',
+    snapshot: async (sessionId: string) => ({ sessionId, revision: 1, activeRunId: null, pausedReason: null, inputs: [] }),
+    submit: vi.fn(async () => 'input_test_1'),
+    replyTargets: vi.fn(async () => []),
     edit: async () => undefined,
     cancel: async () => undefined,
     steer: async () => undefined,
@@ -875,6 +876,21 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     })
     expect(explicitAutoCreate.statusCode).toBe(201)
     const memberSessionId = explicitAutoCreate.json().data.session.id as string
+
+    // 仅有 chat:write 可在 Web 续聊，附带同步目标需要额外授权，来源只取认证主体。
+    const targetsUrl = '/v1/sessions/chan-session/reply-targets'
+    expect((await app.inject({ method: 'GET', url: targetsUrl, headers: { authorization: `Bearer ${memberJwt}` } })).statusCode).toBe(403)
+    expect((await app.inject({ method: 'GET', url: targetsUrl, headers: { authorization: `Bearer ${adminJwt}` } })).statusCode).toBe(200)
+    const submit = (jwt: string, payload: Record<string, string>) => app.inject({
+      method: 'POST', url: '/v1/sessions/chan-session/inputs', payload,
+      headers: { authorization: `Bearer ${jwt}`, 'idempotency-key': 'web-1' },
+    })
+    expect((await submit(memberJwt, { input: '继续', targetInboxId: 'in-1' })).statusCode).toBe(403)
+    expect((await submit(memberJwt, { input: '继续' })).statusCode).toBe(202)
+    expect((await submit(adminJwt, { input: '继续', operatorId: 'other' })).statusCode).toBe(400)
+    expect((await submit(adminJwt, { input: '继续', targetInboxId: 'in-1' })).statusCode).toBe(202)
+    expect(env.serverDeps.inputs.submit).toHaveBeenLastCalledWith('chan-session', expect.objectContaining({ input: '继续' }), 'web-1',
+      { kind: 'web', operatorId: bootRes.json<{ data: LoginResponse }>().data.principal.userId, targetInboxId: 'in-1' })
 
     const revertToInherit = await app.inject({
       method: 'POST',

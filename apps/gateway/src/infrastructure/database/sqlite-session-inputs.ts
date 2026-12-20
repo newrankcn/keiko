@@ -5,6 +5,7 @@ import {
   isSessionInputControl,
   isSessionInputDebounceElapsed,
   isWithinSessionInputDebounceWindow,
+  sessionInputDebounceDeadline,
 } from '../session-input-debounce.js'
 import crypto from 'node:crypto'
 import type Database from 'better-sqlite3'
@@ -12,7 +13,7 @@ import {
   assertSessionRecord, assertSessionInputTransition, conversationRecordId,
   parseSessionInputPayload, parseSessionInputQueueState, parseSessionInputRecord, CHAT_IMAGE_LIMITS,
   type ImageAttachment, type Message, type SessionInputRecord, type SessionInputQueueState,
-  type SessionInputSnapshot, type SubmitSessionInput,
+  type SessionInputSnapshot, type SubmitSessionInput, type WebInputOrigin, type WebReplyStatus, type WebReplyTarget,
 } from '@keiko/protocol'
 
 interface InputRow { id: string; sessionId: string; runId: string | null; seq: number | null; type: string; timestamp: string; data: string }
@@ -59,32 +60,63 @@ export class SqliteSessionInputs {
     return parseSessionInputQueueState(data)
   }
 
-  snapshot(sessionId: string): SessionInputSnapshot {
+  snapshot(sessionId: string, external = false): SessionInputSnapshot {
     const queue = this.queue(sessionId)
     const statement = this.db.prepare(`SELECT CAST(id AS TEXT) AS id FROM run_events e WHERE session_id = ? AND type = ?
-      AND NOT EXISTS(SELECT 1 FROM channel_messages c WHERE c.direction = 0 AND c.kind = 'text' AND c.event_id = CAST(e.id AS TEXT)) ORDER BY id LIMIT 21`)
+      AND NOT EXISTS(SELECT 1 FROM channel_inbox_messages c WHERE c.message_kind = 'text' AND c.event_id = e.id) ORDER BY id LIMIT 21`)
     const rows = ['queued', 'dispatching', 'failed'].flatMap((state) =>
       statement.all(sessionId, `session.input.${state}`) as { id: string }[])
       .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : BigInt(a.id) > BigInt(b.id) ? 1 : 0)
 
     if (rows.length > 20) throw Object.assign(new Error('会话输入队列超过存储上限'), { code: 'STORAGE_CONSISTENCY_ERROR' })
     const active = this.db.prepare("SELECT id FROM runs WHERE session_id = ? AND status IN ('pending','running','waiting_approval','waiting_input','interrupted','cancelling')").get(sessionId) as { id: string } | undefined
+    const latest = external ? this.db.prepare("SELECT run_id AS id FROM run_events WHERE session_id = ? AND type = 'run.created' ORDER BY id DESC LIMIT 1")
+      .get(sessionId) as { id: string } | undefined : undefined
     return { sessionId, revision: queue?.revision ?? 0, pausedReason: queue?.pausedReason ?? null, activeRunId: active?.id ?? null,
+      ...(external ? { replies: this.replyStatuses(sessionId), latestRunId: latest?.id ?? null } : {}),
       inputs: rows.map(({ id }) => {
         const { record } = this.get(id, sessionId)
+        const targetId = record.webOrigin?.targetInboxId
+        const replyTarget = targetId ? this.replyTarget(sessionId, targetId) : undefined
         return { id, revision: record.revision, state: record.state, delivery: record.delivery,
-          input: record.input ?? '', references: record.references, attachments: this.attachments(id, record.attachmentIds), errorCode: record.errorCode }
+          ...(record.webOrigin ? { webOrigin: record.webOrigin } : {}),
+          ...(replyTarget ? { replyTarget } : {}),
+          input: record.input ?? '', references: record.references, attachments: this.validateAttachments(sessionId, record.attachmentIds), errorCode: record.errorCode }
       }) }
+  }
+
+  /** 已选地址仅用于排队展示，网络发送时须按当前授权和路由另行验证。 */
+  private replyTarget(sessionId: string, inboxId: string): WebReplyTarget | undefined {
+    const row = this.db.prepare(`SELECT channel_type AS channelType, account_id AS accountId, peer_kind AS kind, peer_id AS id
+      FROM channel_inbox_messages WHERE id = ? AND session_id = ? AND message_kind = 'text'`).get(inboxId, sessionId) as
+      (Pick<WebReplyTarget, 'channelType' | 'accountId'> & WebReplyTarget['peer']) | undefined
+    if (row) return { inboxId, channelType: row.channelType, accountId: row.accountId, peer: { kind: row.kind, id: row.id } }
+  }
+
+  /** 对话页按本页 Run 读取，队列订阅只检查最近 20 个完成事件。发件按唯一业务键查找。 */
+  replyStatuses(sessionId: string, runIds?: readonly string[]): WebReplyStatus[] {
+    const runs = runIds ? 'SELECT value AS run_id FROM json_each(?)'
+      : "SELECT run_id FROM run_events WHERE session_id = ? AND type = 'run.completed' ORDER BY id DESC LIMIT 20"
+    const rows = this.db.prepare(`SELECT r.run_id AS runId, o.status, i.id AS inboxId, i.channel_type AS channelType,
+        i.account_id AS accountId, i.peer_kind AS kind, i.peer_id AS peerId
+      FROM (${runs}) r
+      JOIN channel_outbox_messages o ON o.delivery_key = 'web-final:' || r.run_id AND o.content_kind = 'web_final_text'
+      JOIN channel_inbox_messages i ON i.id = o.inbox_id AND i.session_id = ? ORDER BY o.seq`)
+      .all(runIds ? JSON.stringify(runIds) : sessionId, sessionId) as
+      (Omit<WebReplyStatus, 'peer'> & { kind: WebReplyStatus['peer']['kind']; peerId: string })[]
+    return rows.map(({ kind, peerId, ...row }) => ({ ...row, peer: { kind, id: peerId } }))
   }
 
   /** 渠道复用相同输入事实；容量由入口决定，默认沿用 Web 的 20 条限制。 */
   enqueue(sessionId: string, value: SubmitSessionInput, idempotencyKey: string, limit = 20,
-    receivedAt = new Date().toISOString()): string {
+    receivedAt = new Date().toISOString(), web?: { origin: WebInputOrigin; assertTarget(inboxId: string): void }): string {
     this.assertTransaction()
     if (!idempotencyKey.trim()) throw conflict('发送消息需要幂等键')
     const payload = parseSessionInputPayload(value)
-    const keyHash = hash(idempotencyKey)
-    const requestHash = hash(JSON.stringify([payload.input, payload.attachmentIds, payload.references]))
+    const webOrigin = web?.origin
+    const keyHash = hash(webOrigin ? JSON.stringify(['web', webOrigin.operatorId, idempotencyKey]) : idempotencyKey)
+    const requestHash = hash(JSON.stringify([payload.input, payload.attachmentIds, payload.references,
+      ...(webOrigin ? [webOrigin.operatorId, webOrigin.targetInboxId ?? null] : [])]))
     const matches = this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.delivered','session.input.cancelled','session.input.failed') AND data_id = ?").all(sessionId, keyHash) as { id: string }[]
     if (matches.length > 1) throw corrupt('输入幂等身份重复')
     const previous = matches[0]
@@ -92,12 +124,14 @@ export class SqliteSessionInputs {
       if (this.get(previous.id, sessionId).record.requestHash !== requestHash) throw conflict('同一提交键对应了不同消息')
       return previous.id
     }
+    // 重试已受理请求时仅返回原引用，当前路由只影响新请求和实际发送。
+    if (web?.origin.targetInboxId) web.assertTarget(web.origin.targetInboxId)
     const count = this.db.prepare("SELECT count(*) AS count FROM run_events WHERE session_id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.failed')").get(sessionId) as { count: number }
     if (count.count >= limit) throw conflict(`每个会话最多保留 ${limit} 条待发送消息，请先处理队列`)
     this.ensureQueue(sessionId)
     const now = receivedAt
     const record: SessionInputRecord = { version: 1, revision: 1, state: 'queued', delivery: 'queue', keyHash, requestHash,
-      ...payload, runId: null, targetEventRef: null, commitEventRef: null, errorCode: null, finishedAt: null, updatedAt: now }
+      ...payload, ...(webOrigin ? { webOrigin } : {}), runId: null, targetEventRef: null, commitEventRef: null, errorCode: null, finishedAt: null, updatedAt: now }
     assertSessionRecord({ sessionId, runId: null, seq: null, type: 'session.input', timestamp: now, data: record })
     const row = this.db.prepare("INSERT INTO run_events(session_id, run_id, seq, type, data_id, timestamp, data) VALUES (?,NULL,NULL,'session.input.queued',?,?,?) RETURNING CAST(id AS TEXT) AS id").get(sessionId, keyHash, now, stringifyStorageJson(record)) as { id: string }
     this.validateAttachments(sessionId, payload.attachmentIds)
@@ -113,13 +147,57 @@ export class SqliteSessionInputs {
     this.update(inputRef, { ...record, ...payload, revision: record.revision + 1, updatedAt: new Date().toISOString() })
   }
 
-  cancel(sessionId: string, inputRef: string, revision: number): void {
+  cancel(sessionId: string, inputRef: string, revision: number, errorCode: string | null = null, now = new Date().toISOString()): void {
     const { record } = this.get(inputRef, sessionId)
     if (record.state === 'cancelled' && record.revision === revision + 1) return
     if (!['queued', 'failed'].includes(record.state) || record.revision !== revision) throw conflict('消息已经开始发送或已变化')
-    const now = new Date().toISOString()
-    this.update(inputRef, { ...record, state: 'cancelled', input: null, attachmentIds: [], references: [], errorCode: null,
+    this.update(inputRef, { ...record, state: 'cancelled', input: null, attachmentIds: [], references: [], errorCode,
       finishedAt: now, updatedAt: now, revision: record.revision + 1 })
+  }
+
+  /** 渠道排队和 steer 共用一个认领入口。只合并连续队首同来源文本，持久化已确定的批次与截止时间。 */
+  claimChannelHead(sessionId: string, inputRef: string, revision: number, now: string,
+    target?: { runId: string; eventRef: string }): { ref: string; record: SessionInputRecord } | null {
+    this.assertTransaction()
+    if (this.queue(sessionId)?.pausedReason) return null
+    type Candidate = { ref: string; timestamp: string; id: string | null; seq: number | null; channel_type: string | null;
+      account_id: string | null; peer_kind: string | null; peer_id: string | null; sender_id: string | null }
+    const rows = this.db.prepare(`SELECT CAST(e.id AS TEXT) AS ref, e.timestamp,
+        i.id, i.seq, i.channel_type, i.account_id, i.peer_kind, i.peer_id, i.sender_id
+      FROM run_events e LEFT JOIN channel_inbox_messages i ON i.event_id = e.id AND i.message_kind = 'text' AND i.session_id = e.session_id
+      WHERE e.session_id = ? AND e.type = 'session.input.queued' ORDER BY e.id LIMIT 21`).all(sessionId) as Candidate[]
+    if (rows.length > 20) throw corrupt('会话输入队列超过存储上限')
+    const head = rows[0]
+    if (!head?.id || head.ref !== inputRef) return null
+    const first = this.get(head.ref, sessionId).record
+    if (first.revision !== revision || first.input === null) return null
+    if (isSessionInputControl(first.input)) return target ? null : { ref: head.ref, record: this.claim(head.ref, revision) }
+    if (first.channelBatch) return Date.parse(now) >= Date.parse(first.channelBatch.readyAt)
+      ? { ref: head.ref, record: this.claim(head.ref, revision, target) } : null
+
+    const group = [{ row: head, record: first }]
+    let mergedText = first.input
+    if (isMergeableSessionInput(first)) for (const row of rows.slice(1)) {
+      const previous = group.at(-1)!.row
+      if (!row.id || row.channel_type !== head.channel_type || row.account_id !== head.account_id || row.peer_kind !== head.peer_kind ||
+          row.peer_id !== head.peer_id || row.sender_id !== head.sender_id ||
+          !isWithinSessionInputDebounceWindow(head.timestamp, previous.timestamp, row.timestamp) ||
+          this.db.prepare(`SELECT 1 FROM channel_inbox_messages WHERE session_id = ? AND seq > ? AND seq < ?
+            AND message_kind <> 'text' LIMIT 1`).get(sessionId, previous.seq, row.seq)) break
+      const next = this.get(row.ref, sessionId).record
+      if (next.channelBatch || !isMergeableSessionInput(next)) break
+      const combined = appendSessionInputText(mergedText, next.input!)
+      if (combined === null) break
+      group.push({ row, record: next })
+      mergedText = combined
+    }
+    const last = group.at(-1)!
+    const deadline = sessionInputDebounceDeadline(head.timestamp, last.row.timestamp)
+    if (!(Date.parse(now) >= deadline)) return null
+    for (const item of group.slice(0, -1)) this.cancel(sessionId, item.row.ref, item.record.revision, 'CHANNEL_INPUT_MERGED', now)
+    this.update(last.row.ref, { ...last.record, input: mergedText, revision: last.record.revision + 1, updatedAt: now,
+      channelBatch: { firstInputRef: head.ref, readyAt: new Date(deadline).toISOString() } })
+    return { ref: last.row.ref, record: this.claim(last.row.ref, last.record.revision + 1, target) }
   }
 
   /** 只有静音窗到期才认领；事务内同一普通文本组前项关闭，最后一项承载合并输入。 */
@@ -188,10 +266,11 @@ export class SqliteSessionInputs {
     if (pauseQueue) this.pause(sessionId, 'INPUT_FAILED')
   }
 
-  resume(sessionId: string): void {
+  resume(sessionId: string, operatorId?: string): void {
     const rows = this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type = 'session.input.failed'").all(sessionId) as { id: string }[]
     for (const row of rows) {
       const { record } = this.get(row.id, sessionId)
+      if (operatorId && record.webOrigin?.operatorId !== operatorId) continue
       this.update(row.id, { ...record, state: 'queued', errorCode: null, finishedAt: null,
         revision: record.revision + 1, updatedAt: new Date().toISOString() })
     }
@@ -226,6 +305,12 @@ export class SqliteSessionInputs {
     return Boolean(this.db.prepare("SELECT 1 FROM run_events WHERE session_id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.failed') LIMIT 1").get(sessionId))
   }
 
+  /** 失败项只在操作者恢复后重新参与调度，空闲时无需轮询这些会话。 */
+  hasDispatchableInput(sessionId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM run_events WHERE session_id = ?
+      AND type IN ('session.input.queued','session.input.dispatching') LIMIT 1`).get(sessionId))
+  }
+
   head(sessionId: string): string | null {
     return (this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type = 'session.input.queued' ORDER BY run_events.id LIMIT 1").get(sessionId) as { id: string } | undefined)?.id ?? null
   }
@@ -242,8 +327,8 @@ export class SqliteSessionInputs {
     const rows = this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type = 'session.input.dispatching' AND json_extract(data, '$.runId') = ?").all(run.sessionId, runId) as { id: string }[]
     for (const row of rows) {
       const record = this.get(row.id, run.sessionId).record
-      const channelSource = record.delivery === 'steer' && this.db.prepare(`SELECT 1 FROM channel_messages
-        WHERE direction = 0 AND kind = 'text' AND event_id = ? AND session_id = ? LIMIT 1`).get(row.id, run.sessionId)
+      const channelSource = record.delivery === 'steer' && this.db.prepare(`SELECT 1 FROM channel_inbox_messages
+        WHERE message_kind = 'text' AND event_id = ? AND session_id = ? LIMIT 1`).get(conversationRecordId(row.id), run.sessionId)
       if (record.delivery === 'steer' && channelSource) {
         // SessionInputService 先将该渠道来源单独收口，再调用 releaseRun，避免其扩散为队列暂停。
         this.fail(row.id, 'INPUT_FAILED', false)
@@ -256,11 +341,11 @@ export class SqliteSessionInputs {
     const rows = sessions.flatMap(({ id }) => this.db.prepare("SELECT CAST(id AS TEXT) AS id, session_id AS sessionId FROM run_events WHERE session_id = ? AND type = 'session.input.dispatching'").all(id) as { id: string; sessionId: string }[])
     for (const row of rows) {
       const record = this.get(row.id, row.sessionId).record
-      const channelSource = record.delivery === 'steer' && this.db.prepare(`SELECT 1 FROM channel_messages
-        WHERE direction = 0 AND kind = 'text' AND event_id = ? AND session_id = ? LIMIT 1`).get(row.id, row.sessionId)
+      const channelSource = this.db.prepare(`SELECT 1 FROM channel_inbox_messages
+        WHERE message_kind = 'text' AND event_id = ? AND session_id = ? LIMIT 1`).get(conversationRecordId(row.id), row.sessionId)
       // 无法确认交付的旧渠道引导隔离为 failed，禁止恢复成普通 queued 盲目重放。
       if (record.delivery === 'steer' && channelSource) this.fail(row.id, 'INPUT_FAILED', false)
-      else this.release(row.id, 'INPUT_FAILED')
+      else this.release(row.id, channelSource || record.webOrigin ? null : 'INPUT_FAILED')
     }
   }
 

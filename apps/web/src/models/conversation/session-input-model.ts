@@ -10,6 +10,7 @@ export function createSessionInputModel(sessionId: string, onRunChanged: () => P
   const listeners = new Set<() => void>()
   let state = IDLE_SESSION_INPUT
   let observedRunId: string | null | undefined
+  let latestRunId: string | null | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
   const update = (next: typeof state) => {
     if (next.snapshot === state.snapshot && next.error === state.error) return
@@ -26,10 +27,12 @@ export function createSessionInputModel(sessionId: string, onRunChanged: () => P
     try {
       await gatewayClient.consumeSessionInputs(sessionId, (next) => {
         if (!accept(next)) return
-        if (observedRunId !== next.activeRunId && (observedRunId !== undefined || next.activeRunId !== null)) {
+        const activeChanged = observedRunId !== next.activeRunId && (observedRunId !== undefined || next.activeRunId !== null)
+        if (activeChanged || latestRunId !== undefined && latestRunId !== next.latestRunId) {
           void onRunChanged().catch(() => undefined)
         }
         observedRunId = next.activeRunId
+        latestRunId = next.latestRunId
       }, controller.signal)
     } catch (cause) {
       if (!controller.signal.aborted) update({ ...state, error: `待发送消息同步中断：${(cause as Error).message}` })

@@ -151,8 +151,8 @@ import type {
   UpdateUserInput,
   UserView,
 } from '@keiko/protocol/gateway'
-import type { SessionInputSnapshot, SubmitSessionInput } from '@keiko/protocol/domain'
-import type { EditSessionInputRequest, SessionInputResponse, SteerSessionInputRequest } from '@keiko/protocol/gateway'
+import type { SessionInputSnapshot, WebReplyTarget } from '@keiko/protocol/domain'
+import type { EditSessionInputRequest, SessionInputResponse, SteerSessionInputRequest, SubmitWebSessionInput } from '@keiko/protocol/gateway'
 import type { ExtensionClientCallRequest, ExtensionClientCallResponse, ExtensionClientCatalog, ExtensionInstallPreview, ExtensionInstallRequest, ExtensionListResponse, ExtensionRemoveRequest, ExtensionSettingsPatch, ExtensionSettingsPatchResponse, ExtensionHostOperation, ExtensionHostRestartRequest, ExtensionHostOperationResponse, ExtensionHostStatus } from '@keiko/protocol/extension/host'
 import { GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, SKILL_UPLOAD_LIMITS, getGatewayHttpErrorName, isGatewayResponse } from '@keiko/protocol/gateway'
 import type { BrowserOpenInput, BrowserReleaseInput, BrowserStateView, BrowserStreamInput, BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult, InstallManagedBrowserInput, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
@@ -1661,10 +1661,15 @@ export class KeikoGatewayClient {
   async getSessionInputs(sessionId: string, signal?: AbortSignal): Promise<SessionInputSnapshot> {
     return (await this.request<{ queue: SessionInputSnapshot }>(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs`, { signal })).queue
   }
-  submitSessionInput(sessionId: string, input: SubmitSessionInput, key: string): Promise<SessionInputResponse> {
+  /** 获取当前渠道会话可选的同步目标，地址以提交时服务端复核为准。 */
+  async getSessionReplyTargets(sessionId: string, signal?: AbortSignal): Promise<readonly WebReplyTarget[]> {
+    return (await this.request<{ targets: WebReplyTarget[] }>(`/v1/sessions/${encodeURIComponent(sessionId)}/reply-targets`, { signal })).targets
+  }
+  /** 持久提交一条消息；只有渠道会话可额外指定一个目标收件。 */
+  submitSessionInput(sessionId: string, input: SubmitWebSessionInput, key: string): Promise<SessionInputResponse> {
     return this.request(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs`, { method: 'POST', headers: { 'Idempotency-Key': key }, body: JSON.stringify(input) })
   }
-  /** 按 revision 编辑尚未送达的本地输入，状态或版本冲突时拒绝更新。 */
+  /** 按 revision 编辑尚未送达的输入，渠道会话仅允许原 Web 操作者修改。 */
   async editSessionInput(sessionId: string, ref: string, input: EditSessionInputRequest): Promise<SessionInputSnapshot> {
     return (await this.request<{ queue: SessionInputSnapshot }>(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs/${encodeURIComponent(ref)}`, { method: 'POST', body: JSON.stringify(input) })).queue
   }

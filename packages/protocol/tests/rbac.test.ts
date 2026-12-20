@@ -31,10 +31,10 @@ import {
 } from '../src/extension/host.js'
 
 describe('Auth & permission protocol contracts', () => {
-  it('exposes 19 unique permission codes grouped into workbench and settings', () => {
+  it('exposes 20 unique permission codes grouped into workbench and settings', () => {
     expect(ADMIN_ROLE_ID).toBe('admin')
-    expect(PERMISSIONS).toHaveLength(19)
-    expect(new Set(ALL_PERMISSION_CODES).size).toBe(19)
+    expect(PERMISSIONS).toHaveLength(20)
+    expect(new Set(ALL_PERMISSION_CODES).size).toBe(20)
     expect(isPermissionCode('project:write')).toBe(true)
     expect(isPermissionCode('file_manager:read')).toBe(true)
     expect(isPermissionCode('file_manager:write')).toBe(true)
@@ -43,6 +43,9 @@ describe('Auth & permission protocol contracts', () => {
     expect(isPermissionCode('agent:manage')).toBe(true)
     expect(isPermissionCode('provider:manage')).toBe(true)
     expect(isPermissionCode('channel:manage')).toBe(true)
+    expect(isPermissionCode('channel:reply')).toBe(true)
+    expect(DEFAULT_MEMBER_PERMISSIONS).not.toContain('channel:reply')
+    expect(isAcceptedExtensionPermission('channel:reply')).toBe(false)
     expect(isPermissionCode('extension:manage')).toBe(true)
     expect(isPermissionCode('user:manage')).toBe(true)
     expect(isPermissionCode('role:manage')).toBe(true)

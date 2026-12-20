@@ -11,7 +11,7 @@ function createRepository() {
     type TEXT NOT NULL, data_id TEXT, timestamp TEXT NOT NULL, data TEXT NOT NULL
   );
   CREATE TABLE runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL);
-  CREATE TABLE channel_messages (id TEXT PRIMARY KEY, direction INTEGER NOT NULL, kind TEXT NOT NULL, event_id TEXT, session_id TEXT);
+  CREATE TABLE channel_inbox_messages (id TEXT PRIMARY KEY, message_kind TEXT NOT NULL, event_id INTEGER, session_id TEXT);
   CREATE TABLE attachments (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, metadata TEXT NOT NULL, state TEXT NOT NULL);`)
   return { db, repository: new SqliteSessionInputs(db) }
 }
@@ -65,7 +65,7 @@ describe('SqliteSessionInputs.claimDebounced', () => {
       db.transaction(() => {
         const eventRef = insertRunCreatedEvent(db, 'run-channel')
         repository.claim(ref, repository.get(ref, 'session-1').record.revision, { runId: 'run-channel', eventRef })
-        db.prepare(`INSERT INTO channel_messages(id,direction,kind,event_id,session_id) VALUES ('channel-input',0,'text',?,'session-1')`).run(ref)
+        db.prepare(`INSERT INTO channel_inbox_messages(id,message_kind,event_id,session_id) VALUES ('channel-input','text',?,'session-1')`).run(ref)
       })()
       db.transaction(() => repository.releaseRun('run-channel'))()
       expect(repository.get(ref, 'session-1').record).toMatchObject({ state: 'failed', delivery: 'queue', runId: null })
@@ -75,7 +75,7 @@ describe('SqliteSessionInputs.claimDebounced', () => {
       db.transaction(() => {
         const eventRef = insertRunCreatedEvent(db, 'run-channel-2')
         repository.claim(recoveryRef, repository.get(recoveryRef, 'session-1').record.revision, { runId: 'run-channel-2', eventRef })
-        db.prepare(`INSERT INTO channel_messages(id,direction,kind,event_id,session_id) VALUES ('channel-input-2',0,'text',?,'session-1')`).run(recoveryRef)
+        db.prepare(`INSERT INTO channel_inbox_messages(id,message_kind,event_id,session_id) VALUES ('channel-input-2','text',?,'session-1')`).run(recoveryRef)
       })()
       db.transaction(() => repository.recover())()
       expect(repository.get(recoveryRef, 'session-1').record).toMatchObject({ state: 'failed', delivery: 'queue', runId: null })

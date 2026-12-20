@@ -330,8 +330,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     this.sessionExecutions.release(runId, sessionId)
   }
 
-  /** 终态提交与执行器物理退出各自幂等唤醒原 Session；回调异常不能改变任务状态。 */
+  /** 已有物理执行器时由退出路径唤醒；回调异常不能改变任务状态。 */
   private notifySessionRunSettled(agentId: string, sessionId: string, runId: string): void {
+    if (this.active.has(runId)) return
     try { this.options.onSessionRunSettled?.({ agentId, sessionId, runId }) } catch { /* 唤醒失败由后续扫描兜底。 */ }
   }
 
@@ -445,6 +446,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (!session) throw Object.assign(new Error(`Session not found: ${input.sessionId}`), { code: 'SESSION_NOT_FOUND' })
     await this.store.assertSessionUsable(session.id)
     assertRunExecutionSessionBinding(input.execution, session)
+    if (input.execution.origin.kind === 'web' && (!input.inputRef || !input.inputRevision)) {
+      throw invalidArguments('渠道会话中的 Web 任务必须由已认领的输入创建')
+    }
     if (input.execution.origin.kind === 'channel') {
       if (!this.channelMessages) {
         throw Object.assign(new Error('Channel message store is unavailable'), { code: 'CHANNEL_ROUTE_INVALID' })
@@ -712,7 +716,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       return false
     }
     const execution = run.execution
-    if (execution.origin.kind === 'local') return true
+    if (execution.origin.kind !== 'channel') return true
     if (!this.channelMessages) return false
     const inbound = await this.channelMessages.getInboundByRunId(run.id)
     return Boolean(
@@ -887,8 +891,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const thinkingLevel = session.thinkingLevel ?? this.models.getDefaultThinkingLevel?.(modelId) ??
       (supportedThinkingLevels.includes('medium') ? 'medium' : supportedThinkingLevels[0] ?? 'off')
     if (!supportedThinkingLevels.includes(thinkingLevel)) throw invalidArguments('当前模型不支持所选思考等级')
-    const planCommand = input.execution.origin.kind === 'local' || input.execution.origin.kind === 'channel'
-      ? parsePlanCommand(input.input) : null
+    const planCommand = parsePlanCommand(input.input)
     const sessionMode = planCommand !== null ? 'plan' : session.mode
     const requestedSkill = parseExplicitSkillCommand(planCommand ?? input.input)?.name
     const isManualCompaction = isManualCompactionCommand(input.input)
@@ -974,7 +977,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
               ...(scope.projectDirectory ? { projectDirectories: scope.resourceAccess.allowedRoots } : {}),
             })}`,
           ] : []),
-          ...(input.execution.origin.kind !== 'local' ? ['This task originates from a message channel. Ask clarification in your normal text reply; structured question cards are unavailable.'] : []),
+          ...(input.execution.origin.kind !== 'local' ? ['This is a messaging session. Ask clarification in your normal text reply; structured question cards are unavailable.'] : []),
           ...(!isManualCompaction && isToolAvailable(scope.resourceAccess, QUESTION_TOOL_NAME) ? ['When an answer is needed to choose the next action, call question directly to show questions in the Web input area and wait. Users may select options and/or write answers; skipped questions do not authorize an action.'] : []),
           ...(!isManualCompaction && isToolAvailable(scope.resourceAccess, 'vault_search') ? [VAULT_SYSTEM_RULES] : []),
           ...(!isManualCompaction ? [CODEMODE_SYSTEM_RULES] : []),
@@ -1053,6 +1056,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         try {
           created = await this.store.createRunAtomic({
             run, config,
+            inputRevision: input.inputRevision,
             userMessage: {
               id: `msg_${crypto.randomUUID().slice(0, 8)}`,
               sessionId,
@@ -3247,8 +3251,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   /** 按当前配置展开原文、技能及引用；引导复用解析规则并独立保留正式原文。 */
   private async resolvePromptInput(run: Run, source: Pick<Run, 'input' | 'references'> = run): Promise<string> {
     const config = this.configFor(run)
-    const input = config.sessionMode === 'plan' &&
-      (run.execution.origin.kind === 'local' || run.execution.origin.kind === 'channel')
+    const input = config.sessionMode === 'plan'
       ? parsePlanCommand(source.input) ?? source.input : source.input
     const command = parseExplicitSkillCommand(input)
     if (!command) return appendContentReferences(input, source.references)
@@ -3300,8 +3303,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
 
   private async projectExplicitSkillLoaded(run: Run): Promise<void> {
     const config = this.configFor(run)
-    const input = config.sessionMode === 'plan' &&
-      (run.execution.origin.kind === 'local' || run.execution.origin.kind === 'channel')
+    const input = config.sessionMode === 'plan'
       ? parsePlanCommand(run.input) ?? run.input : run.input
     const command = parseExplicitSkillCommand(input)
     if (!command || !config.skills) return
@@ -3528,11 +3530,13 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       : execution.controller.signal.reason === 'dependency-changed' ? await this.dependencyFailureReason(run) : resolveModelFailureCode(execution.controller.signal)
     await this.finishPendingModelMetrics(run, execution, errorReason)
     if (errorReason === 'RUN_INTERRUPTED') {
+      // 停机中的渠道任务将在启动时自动接续，显式中断事件会触发人工恢复通知。
+      const resumeOnStartup = execution.controller.signal.reason === 'shutdown' && run.execution.origin.kind === 'channel'
       await this.store.transitionRunStatus({
         runId: run.id,
         fromStatuses: ['running', 'waiting_approval', 'waiting_input'],
         toStatus: 'interrupted',
-        event: {
+        event: resumeOnStartup ? undefined : {
           runId: run.id,
           seq: 0,
           type: 'run.status_changed',

@@ -295,5 +295,8 @@ export const runEvents = sqliteTable(
     index('idx_run_events_session_type_record').on(table.sessionId, table.type, table.id),
     index('idx_run_events_data_record').on(table.sessionId, table.type, table.dataId, table.id),
     index('idx_run_events_tool_invocation').on(table.toolInvocationId, table.sessionId, table.id),
+    // 统一队列按会话补扫，只索引待处理的输入，避免扫描历史模型事件。
+    index('idx_run_events_pending_inputs').on(table.sessionId, table.id)
+      .where(sql`${table.type} IN ('session.input.queued', 'session.input.dispatching')`),
   ],
 )

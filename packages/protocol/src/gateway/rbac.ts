@@ -153,6 +153,12 @@ export const PERMISSIONS = [
     extensionGrantable: true,
   },
   {
+    code: 'channel:reply',
+    group: 'workbench',
+    label: '同步回复至渠道',
+    description: '将 Web 发起任务的最终回答发送到当前会话已授权的渠道用户或群聊。',
+  },
+  {
     code: 'channel:manage',
     group: 'settings',
     label: '消息渠道管理',

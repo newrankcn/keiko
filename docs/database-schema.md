@@ -8,8 +8,8 @@ Extension v5 使用既有的 `extensions` 表和 Agent 库中的工具审计记�
 
 | 数据库 | 默认位置 | 业务表 | 显式索引 |
 | --- | --- | ---: | ---: |
-| 全局业务库 | `<dataRoot>/data/keiko.sqlite`，可由 `DB_PATH` 覆盖 | 7 | 9 |
-| Agent 事实库 | `<dataRoot>/agents/<agentId>/agent.sqlite`，每个 Agent 独立一份 | 10 | 32 |
+| 全局业务库 | `<dataRoot>/data/keiko.sqlite`，可由 `DB_PATH` 覆盖 | 8 | 9 |
+| Agent 事实库 | `<dataRoot>/agents/<agentId>/agent.sqlite`，每个 Agent 独立一份 | 12 | 36 |
 | 独立观测库 | `<dataRoot>/data/telemetry.sqlite` | 4 | 3 |
 
 每个库另有一张 `__drizzle_migrations` 表，保存连续迁移序号、SQL SHA-256 与 Kit journal 时间。`PRAGMA user_version` 等于该库已应用迁移的数量，首个 `0000_baseline.sql` 应用后为 1；各角色随后独立演进。观测正文的 `telemetry_metadata.format_version` 仍为 0，与 SQL 结构版本分开管理。
@@ -22,13 +22,13 @@ SQLite 重建被引用表时，迁移入口在事务外临时关闭外键，避�
 
 结构校验按角色在临时内存库重放已发布迁移，并缓存各版本的结构；此库不保存或读取用户业务数据。业务库失败时拒绝打开，观测库失败时保留原文件并降级。新安装与升级共用同一迁移链，业务运行数据仍全部使用磁盘库。
 
-SQLite 保留主键、NOT NULL、默认值、唯一约束和库内外键，不使用触发器或 SQL `CHECK`。JSON、枚举、业务引用及状态转换由应用存储层校验，详见[架构规格](./architecture/agent-service.md#8-会话-sqlite-持久化)。
+SQLite 使用主键、NOT NULL、唯一约束和库内外键。渠道账号和收发件表还通过 `CHECK` 约束状态与关联字段。存储层在事务内校验 JSON、业务归属、引用和状态转换，详见[架构规格](./architecture/agent-service.md#8-会话-sqlite-持久化)。
 
 工具参数统一校验不修改表、索引、迁移或记录格式：原始 Pi Assistant Entry 保留模型输入；新工具调用的参数正文在首次登记前由 Pi 预处理及同版 `pi-schema` 转换、校验确定，转换后与原生正文不同的值沿用现有 `keiko.tool-call.v1` 正文保存。调用登记、审批和实际执行引用同一份有效参数，后续更新仍只更新允许变化的状态及时间。恢复核对原始输入或当前准备值以确认来源，始终使用已登记参数，不回写存量正文、不改变旧审批身份；当前 Schema 不接受旧值时形成工具失败，已完成调用不重复执行，未知副作用不重放。此项只完成源码静态核对，未操作实际数据库或运行验收。
 
 ## 2. 当前表与索引
 
-以下列出三个角色的已提交迁移累计形成的当前目标结构，不列出 SQLite 内部对象。Drizzle 将部分唯一约束生成具名唯一索引，因此 Agent 的显式索引数量由原来的 25 变为 29，唯一性语义保持不变。
+以下列出三个角色的迁移累计形成的当前目标结构。显式索引数量包含 Drizzle 为部分唯一约束生成的具名唯一索引，不计 SQLite 内部对象。
 
 ### 2.1 全局业务库
 
@@ -50,7 +50,7 @@ CREATE TABLE `projects` (
 CREATE INDEX `idx_projects_agent_id` ON `projects` (`agent_id`);
 ```
 
-`version` 为单调递增乐观锁计数，对外以不透明字符串 `revision` 暴露（HTTP 写/删通过 `If-Match` 校验，冲突返回 `409 RESOURCE_VERSION_CONFLICT`）。`0003_lush_tony_stark.sql` 为 `projects` 追加 `version integer DEFAULT 1 NOT NULL`；`0004_fixed_session_delete_jobs.sql` 将未终结 `session.delete` 任务中的旧变长 `sessionKey` 升级为固定 6 段格式（或将已清理的旧会话任务收口为 `cancelled`），全局库应用当前迁移链后的 `user_version` 为 5。
+`version` 为单调递增乐观锁计数，对外以不透明字符串 `revision` 暴露（HTTP 写/删通过 `If-Match` 校验，冲突返回 `409 RESOURCE_VERSION_CONFLICT`）。`0003_lush_tony_stark.sql` 为 `projects` 追加 `version integer DEFAULT 1 NOT NULL`；`0004_fixed_session_delete_jobs.sql` 将未终结 `session.delete` 任务中的旧变长 `sessionKey` 升级为固定 6 段格式（或将已清理的旧会话任务收口为 `cancelled`），全局库应用该迁移后的 `user_version` 为 5。
 
 #### `extensions`
 
@@ -154,6 +154,24 @@ CREATE INDEX `idx_user_roles_role_id` ON `user_roles` (`role_id`);
 
 `users.id` 与 `users.username` 仅允许小写 ASCII 标识且应用层跨列查重；`users.token_version` 在改密、重置密码、禁用账号与强制下线时递增，用于使旧 HS256 JWT 立即失效；`roles` 表不设特殊标志列，应用层固定按 `id = 'admin'` 识别内置管理员全量角色并保护最后一位活跃管理员。
 
+#### channel_accounts
+
+迁移 `0006_long_satana.sql` 新增全局 `channel_accounts`（`user_version = 7`）。Gateway 就绪前从配置和 Agent 库收件对账。Secret 在独立凭据文件，退役账号 ID 保留且不能复用。
+
+~~~sql
+CREATE TABLE channel_accounts (
+  channel_type TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active', 'disabled', 'retired')),
+  created_at TEXT NOT NULL,
+  retired_at TEXT,
+  PRIMARY KEY (channel_type, account_id),
+  CHECK ((status = 'retired') = (retired_at IS NOT NULL))
+);
+~~~
+
+status 只接受 active、disabled、retired；active 和 disabled 的 retired_at 必须为空，retired 账号必须记录退役时间。
+
 ### 2.2 Agent 事实库
 
 #### `sessions`
@@ -182,7 +200,7 @@ CREATE INDEX `idx_sessions_project_id` ON `sessions` (`project_id`);
 CREATE INDEX `idx_sessions_history_due` ON `sessions` (`status`,`created_at`,`id`);
 ```
 
-`version` 为单调递增乐观锁计数，对外以不透明字符串 `revision` 暴露（HTTP 写/删通过 `If-Match` 校验，后台自动标题命中替换时同步递增 `version`）。`0001_flimsy_sumo.sql` 为 `sessions` 追加 `version integer DEFAULT 1 NOT NULL`；`0002_fixed_session_keys.sql` 将存量 `sessions` 与 `session_routes` 中的旧变长 `session_key` 原地升级为固定 6 段格式 `agent:<agentId>:<channel>:<account>:<kind>:<targetId>`（纯本地旧主会话转为普通本地会话保留历史，纯渠道旧主会话转为 `shared:shared:direct:shared`），Agent 库应用当前迁移链后的 `user_version` 为 3。
+`version` 为单调递增乐观锁计数，对外以不透明字符串 `revision` 暴露（HTTP 写/删通过 `If-Match` 校验，后台自动标题命中替换时同步递增 `version`）。`0001_flimsy_sumo.sql` 为 `sessions` 追加 `version integer DEFAULT 1 NOT NULL`；`0002_fixed_session_keys.sql` 将存量 `sessions` 与 `session_routes` 中的旧变长 `session_key` 原地升级为固定 6 段格式 `agent:<agentId>:<channel>:<account>:<kind>:<targetId>`（纯本地旧主会话转为普通本地会话保留历史，纯渠道旧主会话转为 `shared:shared:direct:shared`），Agent 库应用该迁移后的 `user_version` 为 3。
 
 #### `runs`
 
@@ -229,6 +247,10 @@ CREATE UNIQUE INDEX `tool_invocations_run_call_unique` ON `tool_invocations` (`r
 
 #### `run_events`
 
+迁移 [Agent 0005](../apps/gateway/drizzle/agent/0005_pending_session_inputs.sql) 新增部分索引 `idx_run_events_pending_inputs`（`user_version = 6`）。首次建索引时扫描已有事件，索引只收录排队和认领中的输入。调度器每 2 秒按此索引补扫各 Agent 库，按每个 Session 最早的待处理记录排序。
+
+Web 在外部会话提交的 `session.input.*` 使用现有 `data` JSON 的可选 `webOrigin`，保存 `kind: "web"`、`operatorId` 和可选的 `targetInboxId`。送达后保留该来源，`run.created.data.inputRef` 指向本轮输入。选择同步时，成功完成事务在 `channel_outbox_messages` 登记 `web-final:<runId>`。`content_kind` 为 `web_final_text`，`content_ref` 指向本轮完成事件，`inbox_id` 指向同会话用于寻址的历史收件。该功能复用现有表和索引。
+
 ```sql
 CREATE TABLE `run_events` (
 	`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
@@ -262,6 +284,8 @@ CREATE INDEX `idx_run_events_session_type_record` ON `run_events` (`session_id`,
 CREATE INDEX `idx_run_events_data_record` ON `run_events` (`session_id`,`type`,`data_id`,`id`);
 
 CREATE INDEX `idx_run_events_tool_invocation` ON `run_events` (`tool_invocation_id`,`session_id`,`id`);
+
+CREATE INDEX `idx_run_events_pending_inputs` ON `run_events` (`session_id`,`id`) WHERE "run_events"."type" IN ('session.input.queued', 'session.input.dispatching');
 ```
 
 #### `session_routes`
@@ -366,46 +390,11 @@ CREATE INDEX `idx_attachments_session` ON `attachments` (`session_id`);
 CREATE INDEX `idx_attachments_maintenance` ON `attachments` (`created_at`,`id`);
 ```
 
-#### `channel_messages`
+#### 渠道收件发件与序号
 
-```sql
-CREATE TABLE `channel_messages` (
-	`seq` integer PRIMARY KEY NOT NULL,
-	`id` text NOT NULL,
-	`direction` integer NOT NULL,
-	`kind` text NOT NULL,
-	`reply_to_id` text,
-	`channel_type` text NOT NULL,
-	`account_id` text NOT NULL,
-	`message_id` text NOT NULL,
-	`peer_kind` text NOT NULL,
-	`peer_id` text NOT NULL,
-	`sender_id` text,
-	`session_id` text,
-	`event_id` text,
-	`status` text NOT NULL,
-	`result_code` text,
-	`created_at` text NOT NULL,
-	`updated_at` text NOT NULL,
-	FOREIGN KEY (`reply_to_id`) REFERENCES `channel_messages`(`id`) ON UPDATE no action ON DELETE cascade
-);
+迁移 [Agent 0004](../apps/gateway/drizzle/agent/0004_melodic_pandemic.sql) 将 `channel_messages` 转为收件和正式发件表（`user_version = 5`）。在同一事务中验证旧身份与引用、回填、核对行数并删除旧表。保留原行 ID、入站平台键、Session、Run 和事件引用；`sending` 转为 `unknown`，`skipped` 转为 `cancelled`。迁移失败回滚，保留旧表和原数据。
 
-CREATE UNIQUE INDEX `channel_messages_id_unique` ON `channel_messages` (`id`);
-
-CREATE UNIQUE INDEX `idx_channel_messages_identity` ON `channel_messages` (`channel_type`,`account_id`,`direction`,`message_id`);
-
-CREATE INDEX `idx_channel_messages_queue` ON `channel_messages` (`direction`,`session_id`,`status`,`seq`);
-
-CREATE INDEX `idx_channel_messages_replies` ON `channel_messages` (`reply_to_id`,`seq`);
-
-CREATE INDEX `idx_channel_messages_delivery` ON `channel_messages` (`direction`,`status`,`seq`);
-
-CREATE INDEX `idx_channel_messages_account` ON `channel_messages` (`channel_type`,`account_id`,`direction`,`status`,`seq`);
-
-CREATE INDEX `idx_channel_messages_session` ON `channel_messages` (`session_id`,`seq`);
-
-CREATE INDEX `idx_channel_messages_terminal` ON `channel_messages` (`direction`,`updated_at`,`seq`);
-```
+两张消息表都以 `id` 为主键。`seq` 是每表单独从 `channel_message_sequences` 分配的唯一顺序号，清理不重置水位。`delivery_key` 则防止同一业务事实重复创建待办。`inbox_id` 通过外键提供原账号、Peer 和发送者。完整 DDL 见[渠道架构方案](specs/channel-architecture-redesign.md#4-数据与交付)。
 
 ### 2.3 独立观测库
 

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ContentReference, Run, Session } from '@keiko/protocol/domain'
-import { assertContentReferenceCommand, parseContentReferences, parsePlanCommand } from '@keiko/protocol/domain'
+import { assertContentReferenceCommand, canSyncWebReply, parseContentReferences, parsePlanCommand } from '@keiko/protocol/domain'
 import { toast } from 'sonner'
 import type { DraftImage, ImageProgress } from '../../models/conversation/chat-images.js'
 import { createUuid } from '../../ui/uuid.js'
@@ -20,8 +20,10 @@ interface SubmissionOptions {
   sessionMode?: import('@keiko/protocol/domain').SessionMode
   permissionMode?: import('@keiko/protocol/domain').AccessMode | null
   canStartRun: boolean
-  /** 会话有活动任务或待处理输入时才排队；空闲发送直接返回任务准备异常。 */
+  /** 渠道会话总是入队，本地会话在忙碌时排队。 */
   queueInputs: boolean
+  targetInboxId?: string
+  onTargetInvalid?: () => void
   refresh: () => Promise<void>
   onCreated: (sessionId: string) => void
   onBusy: (reason: string | null) => void
@@ -41,7 +43,7 @@ export interface PendingConversationInput {
 }
 
 /**
- * 空闲发送直接创建任务，忙碌时持久排队；失败保留输入，相同提交的重试固定投递方式并复用幂等键。
+ * 本地空闲时直接创建任务，忙碌或在渠道会话中则持久排队；相同提交重试复用投递方式及幂等键。
  * 导航代际使迟到的响应无法更新当前页面；已被服务端接收的发送仍返回成功以消费原草稿。
  */
 export function useConversationSubmission(options: SubmissionOptions) {
@@ -107,7 +109,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
         options.onCreated(created.id)
         setPending({ sessionId: created.id, input, references, isControl: true })
       } else if (!options.canStartRun) {
-        throw new Error('当前会话不允许从 Desktop 发起新任务')
+        throw new Error('当前会话暂不可发起任务')
       }
       const attachmentIds: string[] = editedRun?.attachments?.map((attachment) => attachment.id) ?? []
       const attachments: import('@keiko/protocol/domain').ImageAttachment[] = [...(editedRun?.attachments ?? [])]
@@ -136,12 +138,13 @@ export function useConversationSubmission(options: SubmissionOptions) {
         }
       }
       if (!isCurrent() || controller.signal.aborted) return false
-      const signature = JSON.stringify([target.id, input, attachmentIds, references, editedRun?.id, continuedRun?.id])
+      const targetInboxId = canSyncWebReply(input) ? options.targetInboxId : undefined
+      const signature = JSON.stringify([target.id, input, attachmentIds, references, editedRun?.id, continuedRun?.id, targetInboxId])
       if (retry.current?.signature !== signature) retry.current = {
         signature, key: `desktop_${createUuid()}`, queued: options.queueInputs && !continuedRun && !editedRun,
       }
       if (retry.current.queued) {
-        await gatewayClient.submitSessionInput(target.id, { input, attachmentIds, references }, retry.current.key)
+        await gatewayClient.submitSessionInput(target.id, { input, attachmentIds, references, targetInboxId }, retry.current.key)
         retry.current = null
         if (options.modelId) appStore.getState().setLastModelSelection(options.modelId, selectedThinkingLevel)
         if (isCurrent()) { setPending(null); void options.refresh().catch(() => undefined) }
@@ -175,6 +178,9 @@ export function useConversationSubmission(options: SubmissionOptions) {
           for (const image of images) onProgress?.(image.id, { status: 'pending', uploaded: undefined, error: undefined })
         }
         setPending(null)
+        if (options.targetInboxId && (error.code === 'CHANNEL_ROUTE_INVALID' || error.code === 'PERMISSION_DENIED')) {
+          options.onTargetInvalid?.()
+        }
         if (error.code === 'WORKSPACE_BUSY' || error.code === 'SESSION_BUSY') {
           // 明确未受理的占用冲突可在同步状态后重新选择投递方式。
           retry.current = null

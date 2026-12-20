@@ -8,6 +8,8 @@ export interface StartRunInput {
   sessionId: string
   /** 仅可信宿主传入的已认领队列记录；HTTP 创建 Run 不接受此字段。 */
   inputRef?: string
+  /** 随 inputRef 传入的已认领版本；创建事务据此拒绝旧认领。 */
+  inputRevision?: number
   /** 持久队列在执行容量已满时要求立即拒绝，不能创建空悬 pending Run。 */
   requireImmediateCapacity?: boolean
   input: string

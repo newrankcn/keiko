@@ -15,11 +15,12 @@ import type { JobRunner } from './job-runner.js'
 import type { SessionCleanupWorker } from './session-cleanup-worker.js'
 import { agentDeleteArgs, factsConflict } from './job-arguments.js'
 import { directoryIdentity, removeOwnedDirectory } from './job-directories.js'
-import { channelRunIdSql } from './database/sqlite-channel-messages.js'
+import { channelInputStateSql, channelRunIdSql } from './database/sqlite-channel-messages.js'
 
 /** 完整删除的宿主编排；固定 args 只授权原范围，任何失败均保留目标隔离。 */
 export class AgentDeletionService implements BusinessJobHandler {
   private readonly operations = new Map<string, number>()
+  private readonly channelDeletionJobs = new Map<string, readonly string[]>()
   /** HTTP/IPC 管理读取也参与生命周期，防止 Skill 扫描等异步调用跨越物理删除。 */
   enter(agentId: string): () => void {
     const id = normalizeAgentId(agentId)
@@ -28,6 +29,11 @@ export class AgentDeletionService implements BusinessJobHandler {
     return () => { const remaining = (this.operations.get(id) ?? 1) - 1; if (remaining) this.operations.set(id, remaining); else this.operations.delete(id) }
   }
   isDeleting(agentId: string): boolean { return this.stores.isBlocked(agentId) }
+  /** 排重覆盖库被隔离期间，账号不可接收、认领或发送，重启也沿持久的任务范围恢复。 */
+  isChannelAccountBlocked(accountId: string): boolean {
+    for (const accounts of this.channelDeletionJobs.values()) if (accounts.includes(accountId)) return true
+    return false
+  }
   /** 删除范围内禁止新目录引用，配置、项目和会话准入共用此校验。 */
   assertDirectoryAvailable(directory: string): void {
     for (const job of this.runner.store.byType('agent.delete')) {
@@ -47,7 +53,11 @@ export class AgentDeletionService implements BusinessJobHandler {
     private readonly sessionCleanup: SessionCleanupWorker,
     private readonly lifecycle: { defaultAgentId: string; hostManaged: boolean;
       isBusy: (agentId: string) => boolean; isAccountBusy: (accountId: string, exceptAgentId: string) => boolean;
-      resourceRoots: () => readonly string[]; forget: (agentId: string) => void }) {}
+      resourceRoots: () => readonly string[]; forget: (agentId: string) => void }) {
+    for (const job of runner.store.byType('agent.delete')) {
+      if (!['succeeded', 'cancelled'].includes(job.status)) this.channelDeletionJobs.set(job.id, agentDeleteArgs(job).accounts)
+    }
+  }
 
   /** 预览只读，不设置门禁；忙碌时返回具体原因，用户可以结束工作后重新发起。 */
   preview(agentId: string): Promise<AgentDeletionPreview> {
@@ -87,9 +97,11 @@ export class AgentDeletionService implements BusinessJobHandler {
         projects: projects.map((project) => ({ id: project.id, digest: digest(project) })),
         agentDirectory: directoryIdentity(this.paths.dataRoot, path.join(this.paths.agentsPath, id))!, workspace }
       if (!args.agentDirectory || revision !== this.settings.revision()) throw factsConflict()
+      if (this.channelManager.isApplyingConfiguration()) throw problem('AGENT_IN_USE', '渠道配置正在切换')
       if (this.busy(id) || this.runner.hasActive(id)) throw problem('AGENT_IN_USE', '仍有任务、管理或文件操作未退出')
       this.assertEditable(id)
       const created = this.runner.enqueue('agent.delete', args as unknown as JobJson)
+      this.channelDeletionJobs.set(created.id, args.accounts)
       this.stores.block(id)
       return created
     })
@@ -159,7 +171,10 @@ export class AgentDeletionService implements BusinessJobHandler {
 
   /** 只有成功状态已落盘才允许同 ID 创建；失败不解锁。 */
   settled(job: BusinessJob): void {
-    if (job.status === 'succeeded' || job.status === 'cancelled') this.stores.unblock(agentDeleteArgs(job).agentId)
+    if (job.status === 'succeeded' || job.status === 'cancelled') {
+      this.stores.unblock(agentDeleteArgs(job).agentId)
+      this.channelDeletionJobs.delete(job.id)
+    }
   }
   failure(error: unknown): ReturnType<BusinessJobHandler['failure']> {
     const code = (error as { code?: string })?.code
@@ -180,8 +195,13 @@ export class AgentDeletionService implements BusinessJobHandler {
     const agent = this.agents.get(id)
     if (!agent) throw problem('AGENT_NOT_FOUND')
     const current = this.settings.loadSettings()
+    // 已改绑的账号仍须为原 Agent 库执行排重，直到该库的删除完成。
+    const historical = this.stores.isOpen(id) ? this.stores.getDatabase(id).prepare(
+      "SELECT DISTINCT account_id AS accountId FROM channel_inbox_messages WHERE channel_type = 'wecom'",
+    ).all() as { accountId: string }[] : []
     const accounts = [...new Set([...(current.bindings ?? []).filter((binding) => normalizeAgentId(binding.agentId) === id).map((binding) => binding.match.accountId),
-      ...this.channelManager.getBindings().filter((binding) => binding.agentId === id).map((binding) => binding.match.accountId)])].sort()
+      ...this.channelManager.getBindings().filter((binding) => binding.agentId === id).map((binding) => binding.match.accountId),
+      ...historical.map(({ accountId }) => accountId)])].sort()
     const projects = (await this.global.listProjects()).filter((project) => project.agentId === id)
     const workspace = this.deletableWorkspace(id)
     const blockers: string[] = []
@@ -238,8 +258,8 @@ export class AgentDeletionService implements BusinessJobHandler {
         if (session.work_directory) otherPaths.push(session.work_directory)
       }
       for (const account of accounts) {
-        const busy = db.prepare(`SELECT 1 FROM channel_messages m LEFT JOIN runs r ON r.id = ${channelRunIdSql('m')}
-          WHERE m.direction = 0 AND m.account_id = ? AND m.channel_type = 'wecom' AND (m.status IN ('queued', 'starting') OR EXISTS(SELECT 1 FROM channel_messages o WHERE o.reply_to_id = m.id AND o.status IN ('pending','sending'))
+        const busy = db.prepare(`SELECT 1 FROM channel_inbox_messages m LEFT JOIN runs r ON r.id = ${channelRunIdSql('m')}
+          WHERE m.account_id = ? AND m.channel_type = 'wecom' AND (${channelInputStateSql('m', 'pending')} OR EXISTS(SELECT 1 FROM channel_outbox_messages o WHERE o.inbox_id = m.id AND o.status IN ('pending','sending'))
             OR r.status IN ('pending', 'running', 'waiting_approval', 'waiting_input', 'interrupted', 'cancelling')) LIMIT 1`).get(account)
         if (busy) throw problem('AGENT_IN_USE', `渠道账号「${account}」仍有其他智能体的未完成工作`)
       }

@@ -83,6 +83,8 @@ export interface ChannelInboundReceipt {
 
 export type ChannelInboundConsumer = (
   message: ChannelInboundMessage,
+  /** 连接中断、关闭或换代后失效；存储提交前须复核。 */
+  isCurrent?: () => boolean,
 ) => Promise<ChannelInboundReceipt>
 
 /** 卡片回调的审批请求；身份必须来自已认证渠道，宿主另行核验原始任务发起人。 */
@@ -118,11 +120,10 @@ export interface ChannelApprovalPrompt {
   expiresAt: string
 }
 
-/** 已认证连接对应的非敏感供应商身份。 */
+/** 已认证连接对应的非敏感供应商身份；传输地址不参与身份比较。 */
 export interface ChannelAccountIdentity {
   channelType: string
   accountId: string
-  providerScope: string
   providerAccountId: string
 }
 
@@ -168,6 +169,9 @@ export interface ChannelAdapter {
     consumer: ChannelInboundConsumer,
     verifyIdentity: ChannelIdentityVerifier,
   ): Promise<void>
+  /** 可选候选连接：认证成功后仍关闭所有业务入口，直到宿主提交切换。 */
+  prepare?(verifyIdentity: ChannelIdentityVerifier): Promise<void>
+  activate?(consumer: ChannelInboundConsumer): void
   beginDrain(): Promise<void>
   deliver(message: ChannelOutboundMessage): Promise<ChannelDeliveryReceipt>
   stop(): Promise<void>
@@ -248,55 +252,65 @@ export interface ChannelRouter {
 
 /** 入站处理与出站发送分居独立消息行，Run 状态由原运行事实提供。 */
 export type ChannelIngestStatus = 'queued' | 'starting' | 'processed' | 'ignored' | 'rejected' | 'failed'
-export type ChannelDeliveryStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'skipped' | 'cancelled'
 
-/** 发送时由事件生成的临时展示内容，不持久化到渠道消息表。 */
-export interface ChannelMessageContent {
-  text: string
-  reasoning?: string
-  approvalId?: string
+/** 渠道账号的持久生命周期；账号 ID 在创建后不可变，退役对象保留供历史来源解析。 */
+export interface ChannelAccount {
+  channelType: string
+  accountId: string
+  status: 'active' | 'disabled' | 'retired'
+  createdAt: string
+  retiredAt: string | null
 }
 
-/** 收发消息共有的稳定身份；Session 只保存在输入行，输出从父输入读取。 */
-interface ChannelMessageBase {
-  seq: number
+/** 持久化后的渠道入站类型；控制消息与普通文本共用收件记录，但使用不同语义。 */
+export type ChannelInboxMessageKind = 'text' | 'session_reset' | 'run_stop'
+
+/** 正式发件箱的业务内容类别；实际正文从引用事实投影，固定提示使用 contentCode。 */
+export type ChannelOutboxContentKind = 'final_text' | 'web_final_text' | 'control_notice' | 'approval_prompt' | 'input_failure' | 'interruption_notice'
+
+/** 正式发件状态；unknown 表示网络结果无法确认，必须由人工核对而非自动重发。 */
+export type ChannelOutboxStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'unknown' | 'cancelled'
+
+/** 新渠道模型的收件事实；排队进度由 session.input 事件维护，原来源字段不可变。 */
+export interface ChannelInboxMessage {
   id: string
+  seq: number
   channelType: string
   accountId: string
   messageId: string
+  messageKind: ChannelInboxMessageKind
   peer: ChannelPeer
+  senderId: string | null
+  sessionId: string | null
+  eventId: string | null
+  resultCode: string | null
+  receivedAt: string
+}
+
+/** 新渠道模型的发件事实；内容版本与尝试身份共同约束迟到回执。 */
+export interface ChannelOutboxMessage {
+  id: string
+  seq: number
+  deliveryKey: string
+  inboxId: string
+  contentKind: ChannelOutboxContentKind
+  contentRef: string | null
+  contentCode: string | null
+  contentVersion: number
+  status: ChannelOutboxStatus
+  attemptId: string | null
+  attemptStartedAt: string | null
+  platformReceipt: string | null
   resultCode: string | null
   createdAt: string
   updatedAt: string
 }
 
-export interface ChannelReceivedMessage extends ChannelMessageBase {
-  direction: 0
-  kind: 'text' | 'command'
-  replyToId: null
-  senderId: string
-  sessionId: string | null
-  /** 同库事件记录 ID：文本引用统一输入，停止指令引用首次取消事件；不随路由变化。 */
-  eventId: string | null
-  status: ChannelIngestStatus
-}
-
-export interface ChannelSentMessage extends ChannelMessageBase {
-  direction: 1
-  kind: 'text' | 'status' | 'approval'
-  replyToId: string
-  senderId: null
-  sessionId: null
-  /** 本次投影的公开事件水位；固定控制回执为 null，正文在发送时重建。 */
-  eventId: string | null
-  status: ChannelDeliveryStatus
-}
-
-/** 一条逻辑消息一行；流式更新复用出站 messageId。 */
-export type ChannelMessage = ChannelReceivedMessage | ChannelSentMessage
-
 /** 入站事实的执行视图；路由键从原 Session 读取，Session 删除后不再恢复执行。 */
-export interface ChannelInboundRecord extends ChannelReceivedMessage {
+export interface ChannelInboundRecord extends Omit<ChannelInboxMessage, 'senderId'> {
+  senderId: string
+  /** 从统一输入或首次受理事实推导，不另存收件状态。 */
+  status: ChannelIngestStatus
   /** 仅从已送达的普通队列输入推导创建结果；引导和控制消息不作为 Run 创建来源。 */
   runId: string | null
   /** 统一输入当前版本，供自动引导原子认领；控制操作和已删除会话为 null。 */
@@ -310,13 +324,9 @@ export interface ChannelInboundRecord extends ChannelReceivedMessage {
   input: string | null
 }
 
-/** 判断关联是否由该输入创建，避免将 stop 的目标当成其执行结果。 */
-export function isChannelRunSource(record: Pick<ChannelInboundRecord, 'runId'>): boolean {
-  return record.runId !== null
-}
-
-/** 待发出站及其原始发起人；输出不重复保存执行归属。 */
+/** Web 主动回复的 source 仅用于寻址，正文由独立的 Web Run 终态提供。 */
 export interface ChannelDeliveryRecord {
-  message: ChannelSentMessage
+  message: ChannelOutboxMessage
   source: ChannelInboundRecord
+  webReply?: { runId: string; operatorId: string; result: string }
 }

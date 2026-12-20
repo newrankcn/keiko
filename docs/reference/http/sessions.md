@@ -97,7 +97,7 @@ data / 行为说明：新建返回 `201 Created`，复用返回 `200 OK`，均�
 
 响应中的 Session 字段为 `id`、`sessionKey`、`agentId`、必返可空 `projectId`、`createdAt`、生命周期 `status`、可空 `permissionMode`，查询还投影可空的 `expiresAt`。生命周期字段由服务端管理，不接受客户端写入。
 
-`POST /v1/sessions/:sessionId/runs` 同样校验 Session 渠道所有权。Desktop/HTTP 只能驱动普通本地 Session；保留期内的外部渠道 Session 仍可通过控制台查看、审批、恢复和取消。已到保留期的历史会话返回 `409 SESSION_EXPIRED`。
+`POST /v1/sessions/:sessionId/runs` 直接启动普通本地任务。保留期内的外部渠道会话支持通过控制台查看、审批、恢复、取消和[排队续聊](./session-inputs.md)。已到保留期的历史会话返回 `409 SESSION_EXPIRED`。
 
 ## 会话标题
 
@@ -335,7 +335,7 @@ data / 行为说明：`200 OK`，返回 `{ messages: SessionMessageView[] }`；�
 
 列表的 `activeRunStatus` 为当前未结束 Run 的真实状态，无活跃 Run 时为 null，不写入 Session 实体。Desktop 在会话标题旁为 `pending`、`running` 显示旋转 loading 图标；待审批、等待回答、停止中、已中断和终态不旋转。当前会话优先使用对话快照与 SSE 状态；会话列表在进入页面、相关操作完成、回到页面或主动刷新时同步，不定时轮询。宽屏侧栏与窄屏抽屉保持一致。
 
-普通本地会话可从 Desktop 发起 Run；外部渠道会话只可查看和控制已有 Run。`canStartRun` 是入口授权，不表示 Session 此刻空闲；最终并发仍在 Run 创建事务内校验。
+`canStartRun` 表示可直接创建本地 Run，`canQueueWebInput` 表示可向外部渠道会话提交 Web 文本。同步到渠道另需 `channel:reply` 和可用目标。最终并发在 Run 创建事务内校验。
 
 摘要包含 `id`、`sessionKey`、`projectId`、`channel`、`dmScope`、`modelId`、`thinkingLevel`、`workDirectory`、`messageCount`、`updatedAt`、`status`、`activeRunStatus`、`permissionMode`、`isCurrent` 和 `expiresAt`。消息数包含正式 user、assistant、tool 消息；`status` 为 active / archived；`activeRunStatus` 有未结束 Run 时为其状态，否则为 null。`channel` 从来源事实推导，多个来源显示 `mixed`；无可信来源时为 `null`。历史实体按 ID 查询和删除，不用 Key 猜测目标。
 

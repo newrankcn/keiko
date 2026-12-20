@@ -6,7 +6,7 @@
 
 所有接口需要 Bearer Token；JSON 请求使用 `Content-Type: application/json`。`Run`、`RunHandle` 见[公共对象字段](./schemas.md#run)，事件类型与各事件 data 载荷见 [Event 协议](../../../packages/protocol/src/domain/event.ts)。
 
-空闲且没有待处理输入时，Web 通过以下接口直接创建 Run；模型、目录等准备阶段异常直接返回，客户端提示并保留输入草稿，不创建队列项。已有活动 Run 或待处理输入时，Web 使用[会话输入队列 API](./session-inputs.md)持久受理后续消息，可将待发送项转为当前本地 Run 的引导。同一次提交的重试固定原接口与幂等键；存在未处理本地队列时不能越过队列直接创建或重开。
+本地会话空闲且没有待处理输入时，Web 通过以下接口直接创建 Run。模型、目录等准备阶段异常直接返回，客户端提示并保留输入草稿。已有活动 Run、待处理输入或会话来自外部渠道时，Web 使用[会话输入队列 API](./session-inputs.md)持久受理后续消息。本地会话可将待发送项转为当前 Run 的引导。同一次提交的重试固定原接口与幂等键。
 
 ## 创建 Run
 
@@ -94,7 +94,7 @@ Run 创建按 `(sessionId, Idempotency-Key)` 在当前 Gateway Runtime 内存中
 
 创建幂等键不写入数据库或事件。Gateway 重启、缓存过期或容量淘汰后，原键可能创建新的 Run；结果未知时应先查询会话对话核对事实。同 Session 单活跃约束继续由数据库保证。渠道消息另以持久入站身份排重，Run 与入站绑定同事务提交，重启后通过入站记录的 `run_id` 恢复，不依赖创建请求缓存。编辑和继续的操作键仍保存在 `run.reopened` 事件中。
 
-编辑和继续直接复用原 Run，不保存跨 Run 关联。原始提交保存在所属 Agent SQLite 的 Pi Entry，由 `run.created.data.inputSourceRef` 引用，API 的 `Run.input` 从原文投影，不对应 runs 表字段；普通用户消息复用该引用，继续不创建新的用户输入。必返 `execution` 是只读来源投影，不对应 runs 表字段。本地来源从 Session 派生，渠道来源通过入站记录的 run_id 关联派生，Run 创建和入站绑定同事务提交；投影包含 local/channel 来源、`baseSessionKey` 和 `runtimeKey`。HTTP 请求体不得指定来源或身份。模型、提示词、资源授权、工具版本、MCP、Skill 和扩展依赖只在新建或恢复执行时从当前配置装配到内存；执行期间不热替换。准备至准入期间 MCP 配置变化仍返回 `409 MCP_VERSION_CONFLICT`；恢复不再与旧配置指纹比较，来源不一致仍以 `RUN_DEPENDENCY_CHANGED` 收口。
+编辑和继续直接复用原 Run，不保存跨 Run 关联。原始提交保存在所属 Agent SQLite 的 Pi Entry，由 `run.created.data.inputSourceRef` 引用，API 的 `Run.input` 从原文投影，不对应 runs 表字段；普通用户消息复用该引用，继续不创建新的用户输入。必返 `execution` 是只读来源投影，包含 `baseSessionKey` 和 `runtimeKey`。`local` 从 Session 派生，`channel` 沿 `run.created.data.inputRef` 关联原收件，`web` 从该引用的已送达输入读取操作者及可选同步目标。HTTP 请求体不得指定来源或身份。模型、提示词、资源授权、工具版本、MCP、Skill 和扩展依赖只在新建或恢复执行时从当前配置装配到内存；执行期间不热替换。准备至准入期间 MCP 配置变化仍返回 `409 MCP_VERSION_CONFLICT`；恢复不再与旧配置指纹比较，来源不一致仍以 `RUN_DEPENDENCY_CHANGED` 收口。
 
 普通本地执行（手动 `/compact` 除外）将当前所属项目 ID/名称和实际目录作为数据写入本次内存 systemPrompt；未归组或无目录明确为 null。恢复重新读取项目。实际选中目录在准备至最终准入间变化时返回 `409 WORKING_DIRECTORY_CHANGED`；新建时不写入 Run、消息或事件，项目名称或简介变化不触发该错误。
 
@@ -151,7 +151,7 @@ Web 对最后一轮失败或停止任务提供“重试”或“继续对话”�
 
 ### 计划指令
 
-本地和渠道输入以完整 `/plan` 词元开头时进入计划模式：独立 `/plan` 创建正常幂等 Run，将模式与 Run、用户消息及事件原子保存，以“已进入计划模式。请描述需求；需要实施时，请先在输入区退出计划模式。”固定确认完成，不启动 Pi AgentSession、不请求模型或自动生成标题。控制任务由原始输入和 local/channel 来源推导，不保存独立标记；不能附带图片，也不提供失败后的接续入口。Web 输入区独立指令直接切换会话或草稿模式，不创建这个控制 Run。
+本地和渠道输入以完整 `/plan` 词元开头时进入计划模式。独立 `/plan` 创建正常幂等 Run，将模式与 Run、用户消息及事件原子保存，以“已进入计划模式。请描述需求；需要实施时，请先在输入区退出计划模式。”固定确认完成，不启动 Pi AgentSession、不请求模型或自动生成标题。控制任务由原始输入和 local/channel/web 来源推导，不保存独立标记；不能附带图片，也不提供失败后的接续入口。Web 输入区空闲时独立指令直接切换会话或草稿模式。
 
 `/plan <需求>` 在同一事务进入计划模式并创建普通模型 Run；原始指令保留在同库 Entry，模型只接收去除前缀后的需求，需求可以附图或以显式 `/skill:名称` 开头。`/planner` 或正文中间出现 `/plan` 沿用普通输入。扩展任务不解析计划指令。
 

@@ -10,4 +10,4 @@ export {
   runQuestions,
   sessionTaskGroups,
 } from './schema.js'
-export { agentChannelMessages } from './storage-schema.js'
+export { channelInboxMessages, channelOutboxMessages, channelMessageSequences } from './storage-schema.js'

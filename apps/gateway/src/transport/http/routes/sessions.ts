@@ -40,6 +40,7 @@ export function registerSessionRoutes(
     const kind = parseSessionKey(session.sessionKey).kind
     return {
       canStartRun: session.status === 'active' && kind === 'local',
+      ...(kind !== 'local' ? { canQueueWebInput: true } : {}),
     }
   }
 

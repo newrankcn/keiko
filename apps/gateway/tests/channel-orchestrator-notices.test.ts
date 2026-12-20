@@ -2,12 +2,14 @@ import { describe, expect, it, vi } from 'vitest'
 import { ChannelOrchestrator } from '../src/channels/channel-orchestrator.js'
 import type { ChannelInboundMessage, ChannelInboundRecord, Run } from '@keiko/protocol'
 
+vi.mock('@keiko/pi-runtime', () => ({ createSessionId: () => 'unused-session' }))
+
 function inboundRecord(overrides: Partial<ChannelInboundRecord> = {}): ChannelInboundRecord {
   return {
-    seq: 2, id: 'in_2', direction: 0, kind: 'text', replyToId: null,
+    seq: 2, id: 'in_2', messageKind: 'text',
     channelType: 'wecom', accountId: 'account-1', messageId: 'external-2',
     peer: { kind: 'group', id: 'group-1' }, senderId: 'sender-b', sessionId: 'session-1', eventId: '22',
-    status: 'queued', resultCode: null, createdAt: '2026-12-17T00:00:00.000Z', updatedAt: '2026-12-17T00:00:00.000Z',
+    status: 'queued', resultCode: null, receivedAt: '2026-12-17T00:00:00.000Z',
     runId: null, inputRevision: 1, agentId: 'main', baseSessionKey: 'agent:main:wecom:shared:group:group-1',
     runtimeKey: 'runtime-key', dmScope: null, sessionKey: 'agent:main:wecom:shared:group:group-1', input: 'hello',
     ...overrides,

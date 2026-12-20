@@ -223,7 +223,8 @@ export class PiRecoveryService {
     run: Run,
     session: Session,
   ): Promise<void> {
-    if (execution.origin.kind === 'local') return
+    // Web 续聊的身份由已送达输入恢复，外发目标失效不影响 Web 任务接续。
+    if (execution.origin.kind !== 'channel') return
     if (!this.channelMessages) throw channelRouteError('Channel message store is unavailable')
     const inbound = await this.channelMessages.getInboundByRunId(run.id)
     if (

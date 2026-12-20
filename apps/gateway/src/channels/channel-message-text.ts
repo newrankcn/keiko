@@ -1,8 +1,7 @@
 import type { ChannelInboundRecord } from '@keiko/protocol'
 
 /** 按首次处理结果生成当前版本回执，不保存文案快照；共享会话重置明确影响范围。 */
-export function noRunMessage(record: ChannelInboundRecord): string {
-  const { resultCode: outcomeCode } = record
+export function noRunMessage(record: ChannelInboundRecord, outcomeCode = record.resultCode): string {
   if (outcomeCode === 'CHANNEL_MESSAGE_UNSUPPORTED') {
     return '当前消息类型暂不支持，请发送文本或语音消息。'
   }

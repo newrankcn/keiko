@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import type { ChannelInboundConsumer, ChannelOutboundMessage } from '@keiko/protocol'
 import { WecomChannelAdapter, type WecomSdkClient } from '../src/channels/wecom/wecom-channel-adapter.js'
 
 interface FakeWecomClient {
@@ -54,6 +55,86 @@ function textFrame(msgid: string, userid: string, content: string) {
 }
 
 describe('WecomChannelAdapter passive notice and active fallback', () => {
+  it('SDK 认证后有界暂存消息，宿主核验通过后只按序分发当前连接的帧', async () => {
+    const fake = createFakeClient()
+    const receive = vi.fn<ChannelInboundConsumer>().mockResolvedValue({ retainReplyContext: false })
+    const onDiagnostic = vi.fn()
+    const adapter = new WecomChannelAdapter({ accountId: 'acc-1', botId: 'bot-1', secret: 'secret-1', callbackLimit: 2,
+      endpoint: 'wss://openws.work.weixin.qq.com', clientFactory: () => fake.client, onDiagnostic })
+    let finish!: () => void
+    const verification = new Promise<void>((resolve) => { finish = resolve })
+    const verify = vi.fn(() => verification)
+    try {
+      await adapter.start(receive, verify)
+      fake.emit('authenticated')
+      fake.emit('message', textFrame('old', 'user-a', '旧连接'))
+      fake.emit('disconnected')
+      fake.emit('authenticated')
+      fake.emit('message', textFrame('first', 'user-a', '第一条'))
+      fake.emit('authenticated')
+      fake.emit('message', textFrame('second', 'user-a', '第二条'))
+      fake.emit('message', textFrame('overflow', 'user-a', '超出缓存容量'))
+      expect(verify).toHaveBeenCalledTimes(2)
+      expect(receive).not.toHaveBeenCalled()
+      expect(onDiagnostic).toHaveBeenCalledWith('CHANNEL_CALLBACK_CACHE_FULL', undefined)
+
+      finish()
+      await vi.waitFor(() => expect(adapter.getStatus().status).toBe('connected'))
+      expect(receive.mock.calls.map(([message]) => message.externalMessageId)).toEqual(['first', 'second'])
+    } finally {
+      finish()
+      await adapter.stop()
+    }
+  })
+
+  it('候选认证期间不接收帧；重连后原帧的准入凭据失效', async () => {
+    const fake = createFakeClient()
+    const adapter = new WecomChannelAdapter({ accountId: 'acc-1', botId: 'bot-1', secret: 'secret-1',
+      endpoint: 'wss://openws.work.weixin.qq.com', clientFactory: () => fake.client })
+    try {
+      const prepared = adapter.prepare(async () => undefined)
+      await vi.waitFor(() => expect(fake.client.isConnected).toBe(true))
+      fake.emit('authenticated')
+      fake.emit('message', textFrame('verifying', 'user-a', '候选核验中'))
+      await prepared
+      fake.emit('message', textFrame('candidate', 'user-a', 'should be ignored'))
+      const receive = vi.fn<ChannelInboundConsumer>().mockResolvedValue({ retainReplyContext: true })
+      adapter.activate(receive)
+      expect(receive).not.toHaveBeenCalled()
+
+      fake.emit('message', textFrame('before', 'user-a', 'first generation'))
+      const old = receive.mock.calls[0]?.[1]
+      expect(old?.()).toBe(true)
+      fake.emit('disconnected')
+      fake.emit('authenticated')
+      await vi.waitFor(() => expect(adapter.getStatus().status).toBe('connected'))
+      expect(old?.()).toBe(false)
+      fake.emit('message', textFrame('after', 'user-a', 'next generation'))
+      expect(receive.mock.calls[1]?.[1]?.()).toBe(true)
+    } finally { await adapter.stop() }
+  })
+
+  it('预览 ACK 不明后，未尝试的最终回复仍可主动送达', async () => {
+    const fake = createFakeClient()
+    fake.replyStream.mockRejectedValueOnce(new Error('preview ack lost'))
+    const adapter = new WecomChannelAdapter({ accountId: 'acc-1', botId: 'bot-1', secret: 'secret-1',
+      endpoint: 'wss://openws.work.weixin.qq.com', clientFactory: () => fake.client })
+    try {
+      await adapter.start(async () => ({ retainReplyContext: true }), async () => undefined)
+      fake.emit('authenticated')
+      await vi.waitFor(() => expect(adapter.getStatus().status).toBe('connected'))
+      fake.emit('message', textFrame('preview-failed', 'user-a', 'hello'))
+      const content = { channelType: 'wecom', accountId: 'acc-1', externalMessageId: 'preview-failed',
+        peer: { kind: 'direct', id: 'user-a' }, messageId: 'stream-1', replyContext: true } as const
+      await expect(adapter.deliver({ ...content, kind: 'stream_update', deliveryPolicy: 'passive_only', finish: false, content: '预览' }))
+        .resolves.toMatchObject({ success: false })
+      const final: ChannelOutboundMessage = { ...content, kind: 'terminal', deliveryPolicy: 'active_allowed', finish: true, content: '正式答复' }
+      await expect(adapter.deliver(final)).resolves.toMatchObject({ success: true, mode: 'active' })
+      expect(fake.replyStream).toHaveBeenCalledTimes(1)
+      expect(fake.sendMessage).toHaveBeenCalledTimes(1)
+    } finally { await adapter.stop() }
+  })
+
   it('sends passiveNotice with temporary stream id, releases reply context, and falls back to active send for formal reply', async () => {
     const fake = createFakeClient()
     const adapter = new WecomChannelAdapter({
@@ -67,7 +148,7 @@ describe('WecomChannelAdapter passive notice and active fallback', () => {
     await adapter.start(async () => ({
       retainReplyContext: true,
       passiveNotice: '已收到，你的消息已排队。',
-    }))
+    }), async () => undefined)
     fake.emit('authenticated')
     await new Promise((resolve) => setTimeout(resolve, 10))
 
@@ -81,7 +162,7 @@ describe('WecomChannelAdapter passive notice and active fallback', () => {
 
     // 被动上下文已释放，后续正式回复回退为主动发送。
     const receipt = await adapter.deliver({
-      kind: 'reply',
+      kind: 'terminal',
       channelType: 'wecom',
       accountId: 'acc-1',
       externalMessageId: 'msg-1',
@@ -113,7 +194,7 @@ describe('WecomChannelAdapter passive notice and active fallback', () => {
       calls += 1
       if (calls === 1) return { retainReplyContext: false, passiveNotice: '不应发送的重复回执' }
       return { retainReplyContext: true, passiveNotice: '正在处理你的消息，请稍候。' }
-    })
+    }, async () => undefined)
     fake.emit('authenticated')
     await new Promise((resolve) => setTimeout(resolve, 10))
 
@@ -128,7 +209,7 @@ describe('WecomChannelAdapter passive notice and active fallback', () => {
 
     // 即使被动提示发送失败，上下文也已安全释放，不阻碍后续主动发送。
     const receipt = await adapter.deliver({
-      kind: 'reply',
+      kind: 'terminal',
       channelType: 'wecom',
       accountId: 'acc-1',
       externalMessageId: 'msg-2',

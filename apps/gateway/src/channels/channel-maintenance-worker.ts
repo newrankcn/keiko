@@ -62,7 +62,7 @@ export class ChannelMaintenanceWorker implements BusinessJobHandler {
     this.runner.enqueue('channel.messages_cleanup',args,new Date(Date.parse(receipt.deletedAt)+30*86400000).toISOString())
   }
   available(job: BusinessJob): boolean { return !this.agents.isBlocked(channelCleanupArgs(job).agentId) }
-  /** 每批根消息与全部输出同事务删除；任何未终结消息都会阻止其整组回收。 */
+  /** 每批先清理已收口的发件，再清理无引用的到期收件。 */
   async execute(job: BusinessJob): Promise<JobJson> {
     const args = channelCleanupArgs(job)
     const now = (this.options.now?.() ?? new Date()).toISOString()
@@ -78,13 +78,13 @@ export class ChannelMaintenanceWorker implements BusinessJobHandler {
         return new AgentChannelStore(this.agents,args.agentId).cleanupTerminal(now,500,args.scope === 'session' ? args.sessionId : undefined)
       })
       removed += count
-      more = count === 500
+      more = count >= 500
       if (!more) break
       await new Promise<void>((resolve) => setImmediate(resolve))
       if (performance.now()-started >= 50) break
     }
     if (args.scope === 'session') {
-      const remaining = this.agents.getDatabase(args.agentId).prepare('SELECT 1 FROM channel_messages WHERE direction = 0 AND session_id = ? LIMIT 1').get(args.sessionId)
+      const remaining = this.agents.getDatabase(args.agentId).prepare('SELECT 1 FROM channel_inbox_messages WHERE session_id = ? LIMIT 1').get(args.sessionId)
       if (remaining && !more) throw factsConflict()
       if (remaining) throw Object.assign(new Error('Cleanup has another batch'),{ code:'CHANNEL_CLEANUP_PENDING',executeAt:new Date(Date.parse(now)+1000).toISOString() })
     }

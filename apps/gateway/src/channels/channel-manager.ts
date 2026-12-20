@@ -6,6 +6,7 @@ import type {
   ChannelAccountSummary,
   ChannelAdapter,
   ChannelBinding,
+  ChannelInboundMessage,
   ChannelMessageStore,
   ChannelRouter,
 } from '@keiko/protocol'
@@ -15,7 +16,6 @@ import type {
   WecomChannelAccountSetting,
   WecomReasoningDisplay,
 } from '../infrastructure/settings-manager.js'
-import { normalizeWecomEndpoint } from '../infrastructure/settings-manager.js'
 import type { ChannelCredentialStore } from '../infrastructure/channel-credential-store.js'
 import {
   DEFAULT_CHANNEL_INGRESS_LIMITS,
@@ -49,6 +49,8 @@ export class ChannelManager {
   private readonly coordinatingAccounts = new Set<string>()
   private readonly activeDeliveryTasks = new Map<string, Set<Promise<unknown>>>()
   private readonly pendingConfigurationAccounts = new Set<string>()
+  private readonly candidates = new Set<ChannelAdapter>()
+  private readonly quarantined = new Map<string, string>()
   private readonly noRunTerminalPerAccountLimit: number
   private readonly noRunTerminalGlobalLimit: number
   private readonly now: () => string
@@ -56,6 +58,10 @@ export class ChannelManager {
   private draining = false
   private configurationTask?: Promise<void>
   private ingressAccountsTarget?: Map<string, ChannelIngressAccount>
+  private deliveryAvailable: () => void = () => undefined
+
+  /** 已认证的新连接可继续尚未认领的正式发件。 */
+  installDeliveryWake(wake: () => void): void { this.deliveryAvailable = wake }
 
   constructor(
     private readonly store: ChannelMessageStore,
@@ -64,6 +70,8 @@ export class ChannelManager {
     private readonly orchestrator: ChannelOrchestrator,
     options: ChannelManagerOptions = {},
   ) {
+    this.orchestrator.installAccountAdmission((channelType, accountId) => this.isAccountAdmissionOpen(channelType, accountId),
+      (source) => this.deliveryBlockCode(source))
     this.bindings = options.bindings ?? []
     this.noRunTerminalPerAccountLimit =
       options.noRunTerminalPerAccountLimit ??
@@ -89,15 +97,29 @@ export class ChannelManager {
 
   /** 从当前 JSON 配置编译队列来源与访问策略；新入站仍须通过适配器的连接认证。 */
   async populateIngressAccounts(target: Map<string, ChannelIngressAccount>): Promise<void> {
+    const retired = await this.listRetiredKeys()
+    const historical = await this.store.listRecordedAccounts()
+    const recorded = new Set(historical.map(({ channelType, accountId }) => accountKey(channelType, accountId)))
+    this.quarantined.clear()
+    for (const [key, account] of this.configuredAccounts) {
+      if (retired.has(key)) this.quarantined.set(key, 'CHANNEL_ACCOUNT_ID_RETIRED')
+      else if (account.setting.botId) {
+        try { this.credentials.bindWecomAccount(account.accountId, account.setting.botId, recorded.has(key)) }
+        catch (error) {
+          this.quarantined.set(key, (error as { code?: string }).code === 'CHANNEL_ACCOUNT_IDENTITY_MISMATCH'
+            ? 'CHANNEL_ACCOUNT_IDENTITY_MISMATCH' : 'CHANNEL_CREDENTIALS_UNAVAILABLE')
+        }
+      } else if (account.enabled) this.quarantined.set(key, 'CHANNEL_ACCOUNT_IDENTITY_MISMATCH')
+    }
+    await this.syncRegistry(this.configuredAccounts, retired, historical)
     this.ingressAccountsTarget = target
     target.clear()
     for (const [key, configured] of this.configuredAccounts) {
-      if (!configured.enabled || !configured.setting.botId) continue
+      if (!configured.enabled || !configured.setting.botId || this.quarantined.has(key)) continue
       target.set(key, {
         identity: {
           channelType: configured.channelType,
           accountId: configured.accountId,
-          providerScope: normalizeWecomEndpoint(configured.setting.endpoint),
           providerAccountId: configured.setting.botId,
         },
         accessPolicy: new ChannelAccessPolicy(configured.setting),
@@ -106,14 +128,33 @@ export class ChannelManager {
     }
   }
 
+  private async listRetiredKeys(): Promise<Set<string>> {
+    return new Set((await this.store.listChannelAccounts()).filter(({ status }) => status === 'retired')
+      .map(({ channelType, accountId }) => accountKey(channelType, accountId)))
+  }
+
+  /** JSON 为配置提交点；注册表记录不可复用的旧 ID，重启也能从已提交配置继续对账。 */
+  private syncRegistry(configured: ReadonlyMap<string, ConfiguredAccount>, retired: ReadonlySet<string>,
+    historical: Awaited<ReturnType<ChannelMessageStore['listRecordedAccounts']>>): Promise<void> {
+    return this.store.syncChannelAccountRegistry({
+      configured: [...configured].filter(([key]) => !retired.has(key)).map(([key, account]) => ({
+        channelType: account.channelType, accountId: account.accountId,
+        status: account.enabled && !this.quarantined.has(key) ? 'active' : 'disabled',
+      })),
+      historical, updatedAt: this.now(),
+    })
+  }
+
   /** 连接前按当前配置逐库收口旧消息；中断后重新筛选，已有 Run 保留。 */
   async reconcileConfiguredLifecycle(): Promise<void> {
     for (const identity of await this.store.listRecordedAccounts()) {
       const key = accountKey(identity.channelType, identity.accountId)
       const configured = this.configuredAccounts.get(key)
+      const isolated = this.quarantined.get(key)
       const reason = !configured
         ? 'CHANNEL_ACCOUNT_REMOVED' as const
-        : !configured.enabled ? 'CHANNEL_ACCOUNT_DISABLED' as const : null
+        : !configured.enabled ? 'CHANNEL_ACCOUNT_DISABLED' as const
+          : isolated === 'CHANNEL_ACCOUNT_ID_RETIRED' || isolated === 'CHANNEL_ACCOUNT_IDENTITY_MISMATCH' ? 'CHANNEL_ACCOUNT_RECONFIGURED' as const : null
       const statistics = await this.store.getAccountStatistics(
         identity.channelType,
         identity.accountId,
@@ -202,6 +243,7 @@ export class ChannelManager {
     router: ChannelRouter,
     reconnectAccountId?: string,
     beforeReplace?: () => Promise<void>,
+    replacement?: { accountId: string; commit: () => void },
   ): Promise<void> {
     if (this.draining) {
       return Promise.reject(channelError('GATEWAY_NOT_READY', 'Gateway is draining'))
@@ -209,7 +251,7 @@ export class ChannelManager {
     if (this.configurationTask) {
       return Promise.reject(channelError('CHANNEL_ACCOUNT_BUSY', 'Channel configuration is being applied'))
     }
-    const task = this.replaceConfiguration(options, router, reconnectAccountId, beforeReplace).finally(() => {
+    const task = this.replaceConfiguration(options, router, reconnectAccountId, beforeReplace, replacement).finally(() => {
       this.configurationTask = undefined
     })
     this.configurationTask = task
@@ -222,6 +264,7 @@ export class ChannelManager {
     router: ChannelRouter,
     reconnectAccountId?: string,
     beforeReplace?: () => Promise<void>,
+    replacement?: { accountId: string; commit: () => void },
   ): Promise<void> {
     const bindings = options.bindings ?? []
     const configuredAccounts = new Map<string, ConfiguredAccount>()
@@ -248,7 +291,74 @@ export class ChannelManager {
       !isDeepStrictEqual(accountBindings(this.bindings, key), accountBindings(bindings, key)) ||
       (adapters.has(key) && (!this.adapters.has(key) || this.adapters.get(key)?.getStatus().status === 'stopped')),
     )
-    for (const key of affected) this.pendingConfigurationAccounts.add(key)
+    const candidateKey = replacement ? accountKey('wecom', replacement.accountId) : null
+    const candidate = candidateKey ? adapters.get(candidateKey) : undefined
+    const candidateConfig = candidateKey ? configuredAccounts.get(candidateKey) : undefined
+    let stagedIdentity: ChannelAccountIdentity | undefined
+    let adopted = false
+    try {
+      for (const adapter of this.candidates) {
+        await adapter.stop()
+        this.candidates.delete(adapter)
+      }
+      if (replacement) {
+        if (!candidate?.prepare || !candidate.activate || !candidateConfig?.enabled || !candidateKey ||
+            [...this.configuredAccounts.values()].some((account) => account.setting.botId === candidateConfig.setting.botId)) {
+          throw channelError('CHANNEL_CONFIG_INVALID', 'Replacement requires a new, distinct robot and an enabled account')
+        }
+        this.candidates.add(candidate)
+        await candidate.prepare(async (identity) => {
+          if (!this.identityMatches(candidateConfig, identity)) throw channelError('CHANNEL_ACCOUNT_IDENTITY_MISMATCH', 'Candidate identity differs from configuration')
+          stagedIdentity = identity
+          if (this.adapters.get(candidateKey) === candidate) {
+            this.authenticatedIdentities.set(candidateKey, identity)
+            this.deliveryAvailable()
+          }
+        })
+        if (this.draining || candidate.getStatus().status !== 'connected' || !stagedIdentity) {
+          throw channelError('CHANNEL_AUTH_FAILED', 'Candidate is no longer authenticated')
+        }
+        replacement.commit()
+      }
+      for (const key of affected) this.pendingConfigurationAccounts.add(key)
+      if (!beforeReplace && [...this.configuredAccounts.keys()].some((key) => !configuredAccounts.has(key))) {
+        // 已保存的移除或换号即使旧连接停不下来，退役 ID 也不能经另一次配置保存复用。
+        await this.syncRegistry(configuredAccounts, await this.listRetiredKeys(), await this.store.listRecordedAccounts())
+      }
+      await this.replaceAffectedAccounts(affected, configuredAccounts, adapters, bindings, router, beforeReplace)
+      // 旧连接已经退出，收口权限和队列后才给已认证的新连接开放准入。
+      await this.reconcileConfiguredLifecycle()
+      if (this.started && !this.draining) {
+        await this.startAdapters(affected.flatMap((key): [string, ChannelAdapter][] => {
+          const adapter = this.adapters.get(key)
+          return adapter && adapter !== candidate ? [[key, adapter]] : []
+        }))
+        if (!this.draining && candidate && candidateKey && candidateConfig && stagedIdentity) {
+          if (candidate.getStatus().status === 'connected') {
+            this.authenticatedIdentities.set(candidateKey, stagedIdentity)
+            candidate.activate!(this.inboundConsumer(candidateKey, candidateConfig, candidate))
+          } else {
+            // 提交后的断线只重连新身份；先确认候选客户端退出再按已保存的配置启动。
+            await candidate.stop()
+            await this.startAdapters([[candidateKey, candidate]])
+          }
+          adopted = true
+        }
+      }
+      for (const key of affected) this.pendingConfigurationAccounts.delete(key)
+      this.deliveryAvailable()
+    } finally {
+      if (candidate && this.candidates.has(candidate)) {
+        if (!adopted) await candidate.stop()
+        this.candidates.delete(candidate)
+      }
+    }
+  }
+
+  /** 同时协调受影响账号后替换连接和路由；连接未退出时不发布新准入。 */
+  private async replaceAffectedAccounts(affected: readonly string[], configuredAccounts: Map<string, ConfiguredAccount>,
+    adapters: Map<string, ChannelAdapter>, bindings: readonly ChannelBinding[], router: ChannelRouter,
+    beforeReplace?: () => Promise<void>): Promise<void> {
     await this.coordinateConfiguration(affected, 0, async () => {
       await beforeReplace?.()
       const previous = affected.flatMap((key) => {
@@ -279,15 +389,6 @@ export class ChannelManager {
       this.orchestrator.updateRouter(router)
       if (this.ingressAccountsTarget) await this.populateIngressAccounts(this.ingressAccountsTarget)
     })
-    // 新门禁已生效；收口停用、移除、更换机器人及撤权的旧队列和投递后再连接。
-    await this.reconcileConfiguredLifecycle()
-    if (this.started && !this.draining) {
-      await this.startAdapters(affected.flatMap((key): [string, ChannelAdapter][] => {
-        const adapter = this.adapters.get(key)
-        return adapter ? [[key, adapter]] : []
-      }))
-    }
-    for (const key of affected) this.pendingConfigurationAccounts.delete(key)
   }
 
   /** 同时持有全部受影响账号门禁，再一次性替换共享路由快照。 */
@@ -309,7 +410,7 @@ export class ChannelManager {
       const configured = this.configuredAccounts.get(key)
       if (
         !configured?.enabled ||
-        !configured.setting.botId
+        !configured.setting.botId || this.quarantined.has(key)
       ) {
         continue
       }
@@ -326,37 +427,53 @@ export class ChannelManager {
       if (this.draining || signal?.aborted) return
       try {
         await adapter.start(
-          async (message) => {
-            const authenticated = this.authenticatedIdentities.get(key)
-            if (this.adapters.get(key) !== adapter || !authenticated ||
-                !this.identityMatches(configured, authenticated)) {
-              throw channelError(GATEWAY_ERROR_CODES.CHANNEL_AUTH_FAILED,
-                'Inbound channel connection has not authenticated its current configuration')
-            }
-            return this.orchestrator.acceptInbound(message)
-          },
+          this.inboundConsumer(key, configured, adapter),
           async (identity) => {
-            if (
-              identity.channelType !== configured.channelType ||
-              identity.accountId !== configured.accountId ||
-              identity.providerScope !== normalizeWecomEndpoint(configured.setting.endpoint) ||
-              identity.providerAccountId !== configured.setting.botId
-            ) {
+            if (this.adapters.get(key) !== adapter || !this.identityMatches(configured, identity)) {
               throw channelError(
                 GATEWAY_ERROR_CODES.CHANNEL_ACCOUNT_IDENTITY_MISMATCH,
                 'Authenticated channel identity does not match its configured account',
               )
             }
             this.authenticatedIdentities.set(key, identity)
-            if (this.ingressAccountsTarget) {
-              await this.populateIngressAccounts(this.ingressAccountsTarget)
-            }
+            this.deliveryAvailable()
           },
         )
       } catch {
         // 适配器负责把认证或连接失败投影为非敏感状态；其他账号继续启动。
       }
     }
+  }
+
+  /** 迟到的连接回调按原适配器和已认证配置核验，不可进入替换后的账号。 */
+  private inboundConsumer(key: string, configured: ConfiguredAccount, adapter: ChannelAdapter) {
+    return async (message: ChannelInboundMessage, connectionIsCurrent?: () => boolean) => {
+      const isCurrent = () => {
+        const authenticated = this.authenticatedIdentities.get(key)
+        return this.isAccountAdmissionOpen(configured.channelType, configured.accountId) && this.adapters.get(key) === adapter &&
+          message.channelType === configured.channelType && message.accountId === configured.accountId &&
+          Boolean(authenticated && this.identityMatches(configured, authenticated)) && adapter.getStatus().status === 'connected' &&
+          (connectionIsCurrent?.() ?? true)
+      }
+      if (!isCurrent()) {
+        throw channelError(GATEWAY_ERROR_CODES.CHANNEL_AUTH_FAILED, 'Inbound channel connection has not authenticated its current configuration')
+      }
+      return this.orchestrator.acceptInbound(message, isCurrent)
+    }
+  }
+
+  private accountDeletionPending: (channelType: string, accountId: string) => boolean = () => false
+
+  /** Agent 删除任务从登记到成功期间，持续关闭受影响账号的新操作。 */
+  installDeletionAdmission(isPending: (channelType: string, accountId: string) => boolean): void {
+    this.accountDeletionPending = isPending
+  }
+
+  /** 替换、删除或停机期间，关闭新接收、认领、发送及卡片决策。 */
+  isAccountAdmissionOpen(channelType: string, accountId: string): boolean {
+    const key = accountKey(channelType, accountId)
+    return !this.draining && !this.coordinatingAccounts.has(key) && !this.pendingConfigurationAccounts.has(key) &&
+      !this.accountDeletionPending(channelType, accountId)
   }
 
   /** 同步封闭新连接、入站和认领；等待启动阶段收口后再异步关闭适配器。 */
@@ -382,20 +499,24 @@ export class ChannelManager {
   /** 关闭全部适配器及其心跳、重连与发送任务。 */
   async stop(): Promise<void> {
     const results = await Promise.allSettled(
-      [...this.adapters.values()].map(async (adapter) => adapter.stop()),
+      [...new Set([...this.adapters.values(), ...this.candidates])].map(async (adapter) => adapter.stop()),
     )
     const failed = results.find((result) => result.status === 'rejected')
     if (failed?.status === 'rejected') throw failed.reason
     this.authenticatedIdentities.clear()
+    this.candidates.clear()
     this.started = false
   }
 
   /** 返回当前配置及仍有接收凭据的账号的非敏感状态聚合。 */
   async listAccounts(): Promise<readonly ChannelAccountSummary[]> {
     const recorded = await this.store.listRecordedAccounts()
+    const registered = await this.store.listChannelAccounts()
     const keys = new Set([
       ...this.configuredAccounts.keys(),
       ...recorded.map((account) => accountKey(account.channelType, account.accountId)),
+      ...registered.map((account) => accountKey(account.channelType, account.accountId)),
+      ...this.pendingConfigurationAccounts,
     ])
     const globalNoRunTerminalCount = await this.store.getGlobalNoRunTerminalCount()
     const summaries: ChannelAccountSummary[] = []
@@ -423,13 +544,10 @@ export class ChannelManager {
     senderId: string
   }): Promise<ChannelAdapter | null> {
     const key = accountKey(record.channelType, record.accountId)
-    if (this.coordinatingAccounts.has(key)) return null
+    if (!this.isAccountAdmissionOpen(record.channelType, record.accountId) || this.deliveryBlockCode(record)) return null
     const configured = this.configuredAccounts.get(key)
     const adapter = this.adapters.get(key)
     if (!configured?.enabled || !adapter || adapter.getStatus().status !== 'connected') return null
-    if (!new ChannelAccessPolicy(configured.setting).allows(record.peer, record.senderId)) {
-      return null
-    }
     try {
       if (!this.credentials.has(record.channelType, record.accountId)) return null
     } catch {
@@ -438,6 +556,17 @@ export class ChannelManager {
     const authenticated = this.authenticatedIdentities.get(key)
     if (!authenticated || !this.identityMatches(configured, authenticated)) return null
     return adapter
+  }
+
+  /** 持久发件区分永久关闭和临时断线，不把权限撤销留成待重试。 */
+  deliveryBlockCode(record: { channelType: string; accountId: string; peer: import('@keiko/protocol').ChannelPeer; senderId: string }): string | null {
+    const key = accountKey(record.channelType, record.accountId)
+    const account = this.configuredAccounts.get(key)
+    if (!account) return 'CHANNEL_ACCOUNT_REMOVED'
+    if (!account.enabled) return 'CHANNEL_ACCOUNT_DISABLED'
+    const isolated = this.quarantined.get(key)
+    if (isolated && isolated !== 'CHANNEL_CREDENTIALS_UNAVAILABLE') return isolated
+    return new ChannelAccessPolicy(account.setting).allows(record.peer, record.senderId) ? null : 'CHANNEL_ACCESS_REVOKED'
   }
 
   /** 解析当前账号与群级企微思考展示配置；未知账号默认关闭。 */
@@ -461,7 +590,7 @@ export class ChannelManager {
     operation: () => Promise<void>,
   ): Promise<boolean> {
     const key = accountKey(channelType, accountId)
-    if (this.coordinatingAccounts.has(key)) return false
+    if (!this.isAccountAdmissionOpen(channelType, accountId)) return false
     const task = operation()
     const active = this.activeDeliveryTasks.get(key) ?? new Set<Promise<unknown>>()
     active.add(task)
@@ -482,7 +611,9 @@ export class ChannelManager {
     statistics: Awaited<ReturnType<ChannelMessageStore['getAccountStatistics']>>,
     globalNoRunTerminalCount: number,
   ): ChannelAccountSummary {
-    const adapterStatus = this.adapters.get(accountKey(channelType, accountId))?.getStatus()
+    const key = accountKey(channelType, accountId)
+    const adapterStatus = this.adapters.get(key)?.getStatus()
+    const pending = this.pendingConfigurationAccounts.has(key)
     const accountBindings = this.bindings.filter(
       (binding) =>
         binding.match.channel === channelType && binding.match.accountId === accountId,
@@ -490,7 +621,7 @@ export class ChannelManager {
     const defaultBinding = accountBindings.find((binding) => !binding.match.peer)
     const routeInvalid = this.routeIsInvalid(channelType, accountId)
     const identity = this.authenticatedIdentities.get(accountKey(channelType, accountId))
-    const identityStatus = configured && identity && this.identityMatches(configured, identity)
+    const identityStatus = !pending && adapterStatus?.status === 'connected' && configured && identity && this.identityMatches(configured, identity)
       ? 'verified' as const
       : 'unbound' as const
 
@@ -503,9 +634,8 @@ export class ChannelManager {
         credentialsUnavailable = true
       }
     }
-    const configuredError = configured && !configured.setting.botId
-      ? GATEWAY_ERROR_CODES.CHANNEL_CONFIG_INVALID
-      : null
+    const configuredError = this.quarantined.get(key) ?? (configured && !configured.setting.botId
+      ? GATEWAY_ERROR_CODES.CHANNEL_CONFIG_INVALID : null)
     const routeError = configured && routeInvalid
       ? GATEWAY_ERROR_CODES.CHANNEL_ROUTE_INVALID
       : null
@@ -513,7 +643,7 @@ export class ChannelManager {
       ? GATEWAY_ERROR_CODES.CHANNEL_CREDENTIALS_UNAVAILABLE
       : null
 
-    const ingressBlockedCode = !configured
+    const ingressBlockedCode = pending ? GATEWAY_ERROR_CODES.CHANNEL_ACCOUNT_BUSY : !configured
       ? GATEWAY_ERROR_CODES.CHANNEL_ACCOUNT_REMOVED
       : !configured.enabled
         ? GATEWAY_ERROR_CODES.CHANNEL_ACCOUNT_DISABLED
@@ -521,12 +651,12 @@ export class ChannelManager {
           (adapterStatus?.status === 'connected'
             ? null
             : adapterStatus?.lastErrorCode ?? GATEWAY_ERROR_CODES.CHANNEL_CONNECTION_FAILED)
-    const queueBlockedCode = !configured
+    const queueBlockedCode = pending ? GATEWAY_ERROR_CODES.CHANNEL_ACCOUNT_BUSY : !configured
       ? GATEWAY_ERROR_CODES.CHANNEL_ACCOUNT_REMOVED
       : !configured.enabled
         ? GATEWAY_ERROR_CODES.CHANNEL_ACCOUNT_DISABLED
         : configuredError
-    const deliveryBlockedCode = !configured
+    const deliveryBlockedCode = pending ? GATEWAY_ERROR_CODES.CHANNEL_ACCOUNT_BUSY : !configured
       ? GATEWAY_ERROR_CODES.CHANNEL_ACCOUNT_REMOVED
       : !configured.enabled
         ? GATEWAY_ERROR_CODES.CHANNEL_ACCOUNT_DISABLED
@@ -535,7 +665,7 @@ export class ChannelManager {
             ? null
             : adapterStatus?.lastErrorCode ?? GATEWAY_ERROR_CODES.CHANNEL_CONNECTION_FAILED)
 
-    const status: ChannelAccountStatus = !configured
+    const status: ChannelAccountStatus = pending ? 'misconfigured' : !configured
       ? 'stopped'
       : !configured.enabled
         ? 'disabled'
@@ -577,7 +707,6 @@ export class ChannelManager {
       configured.setting.botId &&
       identity.channelType === configured.channelType &&
       identity.accountId === configured.accountId &&
-      identity.providerScope === normalizeWecomEndpoint(configured.setting.endpoint) &&
       identity.providerAccountId === configured.setting.botId,
     )
   }

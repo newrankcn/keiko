@@ -29,9 +29,16 @@ export function registerSessionInputRoutes(
   let closing = false
   const streams = new Set<() => void>()
   app.addHook('preClose', async () => { closing = true; for (const close of streams) close() })
+  app.get('/v1/sessions/:sessionId/reply-targets', { config: { requiredPermission: 'chat:write' } }, async (request, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    const { sessionId } = request.params as { sessionId: string }
+    const principal = request.authPrincipal
+    if (!principal || !principalHasPermission(principal, 'channel:reply')) throw replyDenied()
+    return { targets: await inputs.replyTargets(sessionId, principal.userId) }
+  })
   app.get('/v1/sessions/:sessionId/inputs', { config: { authenticatedOnly: true } }, async (request, reply) => {
     const { sessionId } = request.params as { sessionId: string }
-    const snapshot = await inputs.snapshot(sessionId)
+    const snapshot = await inputs.snapshot(sessionId, true)
     if (!request.headers.accept?.includes('text/event-stream')) return { queue: snapshot }
     const session = await store.getSession(sessionId)
     if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
@@ -49,8 +56,8 @@ export function registerSessionInputRoutes(
       while (!stopped) {
         if (notified) {
           notified = false
-          const queue = await inputs.snapshot(sessionId)
-          const current = JSON.stringify([queue.revision, queue.activeRunId])
+          const queue = await inputs.snapshot(sessionId, true)
+          const current = JSON.stringify([queue.revision, queue.activeRunId, queue.latestRunId, queue.replies])
           if (current !== fingerprint) {
             fingerprint = current
             if (!reply.raw.write(`event: session.inputs\ndata: ${JSON.stringify(queue)}\n\n`)) {
@@ -80,22 +87,30 @@ export function registerSessionInputRoutes(
     const key = request.headers['idempotency-key']
     if (typeof key !== 'string' || !key.trim()) throw Object.assign(new Error('Idempotency-Key is required'), { code: 'MISSING_IDEMPOTENCY_KEY' })
     await assertSessionFullAccessAllowed(request, sessionId)
-    const inputRef = await inputs.submit(sessionId, parseSessionInputPayload(request.body), key)
-    return reply.status(202).send({ inputRef, queue: await inputs.snapshot(sessionId) })
+    const { targetInboxId, ...payload } = object(request.body, ['input', 'attachmentIds', 'references', 'targetInboxId'])
+    const principal = request.authPrincipal
+    if (targetInboxId !== undefined) {
+      if (typeof targetInboxId !== 'string' || !targetInboxId.trim()) throw invalid()
+      if (!principal || !principalHasPermission(principal, 'channel:reply')) throw replyDenied()
+    }
+    const inputRef = await inputs.submit(sessionId, parseSessionInputPayload(payload), key, principal ? {
+      kind: 'web', operatorId: principal.userId, ...(typeof targetInboxId === 'string' ? { targetInboxId } : {}),
+    } : undefined)
+    return reply.status(202).send({ inputRef, queue: await inputs.snapshot(sessionId, true) })
   })
   app.post('/v1/sessions/:sessionId/inputs/:inputRef', { config: { requiredPermission: 'chat:write' } }, async (request) => {
     const { sessionId, inputRef } = request.params as { sessionId: string; inputRef: string }
     const body = object(request.body, ['revision', 'input', 'attachmentIds', 'references'])
     const { revision, ...payload } = body
     await assertSessionFullAccessAllowed(request, sessionId)
-    await inputs.edit(sessionId, inputRef, version(revision), parseSessionInputPayload(payload))
-    return { queue: await inputs.snapshot(sessionId) }
+    await inputs.edit(sessionId, inputRef, version(revision), parseSessionInputPayload(payload), request.authPrincipal?.userId)
+    return { queue: await inputs.snapshot(sessionId, true) }
   })
   app.delete('/v1/sessions/:sessionId/inputs/:inputRef', { config: { requiredPermission: 'chat:write' } }, async (request) => {
     const { sessionId, inputRef } = request.params as { sessionId: string; inputRef: string }
     const body = object(request.body, ['revision'])
-    await inputs.cancel(sessionId, inputRef, version(body.revision))
-    return { queue: await inputs.snapshot(sessionId) }
+    await inputs.cancel(sessionId, inputRef, version(body.revision), request.authPrincipal?.userId)
+    return { queue: await inputs.snapshot(sessionId, true) }
   })
   app.post('/v1/sessions/:sessionId/inputs/:inputRef/steer', { config: { requiredPermission: 'chat:write' } }, async (request, reply) => {
     const { sessionId, inputRef } = request.params as { sessionId: string; inputRef: string }
@@ -109,8 +124,8 @@ export function registerSessionInputRoutes(
     const { sessionId } = request.params as { sessionId: string }
     if (request.body !== undefined) object(request.body, [])
     await assertSessionFullAccessAllowed(request, sessionId)
-    await inputs.resumeQueue(sessionId)
-    return { queue: await inputs.snapshot(sessionId) }
+    await inputs.resumeQueue(sessionId, request.authPrincipal?.userId)
+    return { queue: await inputs.snapshot(sessionId, true) }
   })
 }
 function object(value: unknown, fields: readonly string[]): Record<string, unknown> {
@@ -119,3 +134,6 @@ function object(value: unknown, fields: readonly string[]): Record<string, unkno
 }
 function version(value: unknown): number { if (!Number.isSafeInteger(value) || Number(value) <= 0) throw invalid(); return Number(value) }
 function invalid(): Error { return Object.assign(new Error('待发送消息参数无效'), { code: 'INVALID_ARGUMENTS' }) }
+function replyDenied(): Error {
+  return Object.assign(new Error('当前账号没有同步回复至渠道的权限'), { code: GATEWAY_ERROR_CODES.PERMISSION_DENIED })
+}

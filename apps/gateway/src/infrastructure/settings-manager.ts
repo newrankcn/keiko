@@ -498,7 +498,7 @@ export function validateSettingsSchema(obj: any): void {
 const ACCOUNT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/
 const WECOM_DEFAULT_ENDPOINT = 'wss://openws.work.weixin.qq.com/'
 
-/** 将企业微信 endpoint 规范化为稳定身份域；非法 URL 抛出渠道配置错误。 */
+/** 规范企业微信传输地址；账号身份只使用渠道类型和 Bot ID。 */
 export function normalizeWecomEndpoint(value?: string): string {
   if (value === undefined) return WECOM_DEFAULT_ENDPOINT
   if (typeof value !== 'string' || !value || value.trim() !== value) {
@@ -557,7 +557,7 @@ function validateChannelConfiguration(channels: unknown, bindings: unknown): voi
       if (account.enabled === true) enabledAccounts.add(`wecom\u0000${accountId}`)
       validateWecomAccount(accountId, account)
       if (typeof account.botId === 'string') {
-        const identity = `${normalizeWecomEndpoint(account.endpoint as string | undefined)}\u0000${account.botId}`
+        const identity = account.botId
         if (providerIdentities.has(identity)) {
           throw channelConfigInvalid('The same WeCom provider identity cannot belong to multiple accounts')
         }
@@ -759,7 +759,9 @@ function validateWecomAccount(accountId: string, account: Record<string, unknown
     account.reasoningDisplay,
     `channels.wecom.accounts.${accountId}.reasoningDisplay`,
   )
-  if (account.botId !== undefined) assertStableChannelId(account.botId, 'WeCom botId')
+  if (account.botId !== undefined && !isValidWecomBotId(account.botId)) {
+    throw channelConfigInvalid('WeCom botId must be a canonical identifier of at most 512 UTF-8 bytes, excluding * and ...')
+  }
   if (account.endpoint !== undefined) normalizeWecomEndpoint(account.endpoint as string)
   if (account.welcomeMessage !== undefined) {
     if (
@@ -836,15 +838,18 @@ function assertReasoningDisplay(value: unknown, label: string): void {
   }
 }
 
+/** 配置与凭据文件共用企微身份规则，禁止将占位值固化为机器人身份。 */
+export function isValidWecomBotId(value: unknown): value is string {
+  return isStableChannelId(value) && value !== '...'
+}
+
+function isStableChannelId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value !== '*' && value.trim() === value &&
+    !/[\u0000-\u001f\u007f]/.test(value) && Buffer.byteLength(value, 'utf8') <= 512
+}
+
 function assertStableChannelId(value: unknown, label: string): asserts value is string {
-  if (
-    typeof value !== 'string' ||
-    !value ||
-    value === '*' ||
-    value.trim() !== value ||
-    /[\u0000-\u001f\u007f]/.test(value) ||
-    Buffer.byteLength(value, 'utf8') > 512
-  ) {
+  if (!isStableChannelId(value)) {
     throw channelConfigInvalid(`${label} must be a canonical identifier of at most 512 UTF-8 bytes`)
   }
 }

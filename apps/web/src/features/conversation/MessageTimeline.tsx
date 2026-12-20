@@ -1,6 +1,7 @@
 import { isPlanModeOnlyRun, isRunTerminalStatus } from '@keiko/protocol/domain'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { ContentReference, Run } from '@keiko/protocol/domain'
+import type { ContentReference, Run, WebReplyStatus, WebReplyTarget } from '@keiko/protocol/domain'
+import { replyAddress } from '../../models/conversation/channel-replies.js'
 import type { AgentSummary, ConversationRunView } from '@keiko/protocol/gateway'
 import type { PendingConversationInput } from './useConversationSubmission.js'
 import { Bot, Loader2 } from 'lucide-react'
@@ -39,6 +40,9 @@ interface MessageTimelineProps {
   currentAgent: AgentSummary | null
   hideApproval: boolean
   canEditMessages: boolean
+  replies?: readonly WebReplyStatus[]
+  replyTargets?: readonly WebReplyTarget[]
+  onReplyTo?: (target: WebReplyTarget) => void
   onAddReference?: (content: string) => void
   onResend: (run: Run, input: string, references: readonly ContentReference[]) => Promise<boolean>
   onContinue: (run: Run) => Promise<boolean>
@@ -75,12 +79,15 @@ function MessageTimelineScrollSync({
  * 滚动吸底、上滚脱离与历史前插锚定由 MessageScroller 统一托管。
  */
 export function MessageTimeline({ sessionId, pendingInput, isLoading, isLoadingHistory, loadingError,
+  replies, replyTargets, onReplyTo,
   onLoadHistory, onRetry, onApprovalResolved, onOpenFile, onOpenFileChange, currentAgent, hideApproval, canEditMessages, onAddReference, onResend, onContinue }: MessageTimelineProps) {
   const storedSessionId = useStore(appStore, (state) => state.conversationSessionId)
   const storedRuns = useStore(appStore, (state) => state.conversationRuns)
   const cursor = useStore(appStore, (state) => state.conversationCursor)
   const runs = storedSessionId === sessionId ? storedRuns : EMPTY_RUNS
   const responses = useMemo(() => groupConversationRuns(runs), [runs])
+  const addresses = useMemo(() => new Set(replyTargets?.map(replyAddress)), [replyTargets])
+  const deliveryByRun = useMemo(() => new Map(replies?.map((item) => [item.runId, item] as const)), [replies])
   const viewport = useRef<HTMLDivElement>(null)
   // 收到 Run ID 后才能可靠去重；提交中的正文仍留在输入框，不猜测正式消息归属。
   const pending = pendingInput?.sessionId === sessionId && pendingInput.runId &&
@@ -133,9 +140,15 @@ export function MessageTimeline({ sessionId, pendingInput, isLoading, isLoadingH
             <MessageScrollerContent className="pb-6">
               {responses.map((response, index) => {
                 const view = response.runs[response.runs.length - 1]
+                const origin = response.runs[0].origin
+                const target = origin?.kind === 'channel' && addresses.has(replyAddress(origin))
+                  ? { inboxId: origin.inboundMessageId, channelType: origin.channelType, accountId: origin.accountId, peer: origin.peer }
+                  : null
                 return (
                   <MessageScrollerItem key={response.id} messageId={response.id}>
                     <ConversationRun response={response} agentName={agentName}
+                      reply={deliveryByRun.get(view.run.id) ?? view.reply}
+                      onReply={target && onReplyTo ? () => onReplyTo(target) : undefined}
                       hideApproval={hideApproval} onApprovalResolved={onApprovalResolved} onOpenFile={onOpenFile} onOpenFileChange={onOpenFileChange}
                       editDisabled={isLoading || Boolean(loadingError) || Boolean(pendingInput)}
                       onContinue={canEditMessages && index === responses.length - 1 && view.origin?.kind === 'local' &&

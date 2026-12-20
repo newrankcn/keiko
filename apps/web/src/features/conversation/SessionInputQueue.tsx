@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import { gatewayClient } from '../../models/gateway/api.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
 import { ContentReferenceCards } from './ContentReferences.js'
+import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
 import { MessageImages } from './MessageImages.js'
 import { Attachment, AttachmentActions, AttachmentContent, AttachmentGroup, AttachmentMedia, AttachmentTitle } from '../../ui/attachment.js'
 import { Button } from '../../ui/button.js'
@@ -39,6 +40,7 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
     <div className="flex items-start gap-3">
       <div className="min-w-0 flex-1 space-y-1.5">
         <span className="text-[11px] text-muted-foreground">{item.state === 'dispatching' ? item.delivery === 'steer' ? '等待引导' : '发送中' : item.state === 'failed' ? '发送失败' : '待发送'}</span>
+        {item.replyTarget && <span className="ml-2 break-all text-[11px] text-muted-foreground">同步至 {replyTargetLabel(item.replyTarget)}</span>}
         {failure && <p role="status" className="text-xs text-destructive">{failure.title}：{failure.detail} 处理后点击“继续发送”。</p>}
         {editing ? <>
           <Textarea aria-label="编辑待发送消息" autoFocus value={draft} disabled={busy} onChange={(event) => setDraft(event.target.value)} className="min-h-20 text-[13px]"
@@ -71,9 +73,9 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
         </>}
       </div>
       {!editing && <div className="flex shrink-0 items-center gap-1">
-        <button type="button" disabled={disabled || busy || !editable || !canSteer || !runId} title="提交，但不中断模型运行"
+        {!item.webOrigin && <button type="button" disabled={disabled || busy || !editable || !canSteer || !runId} title="提交，但不中断模型运行"
           onClick={() => void act(() => gatewayClient.steerSessionInput(sessionId, item.id, { revision: item.revision, runId: runId! }))}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-accent disabled:opacity-40"><CornerDownLeft className="h-3.5 w-3.5" />引导</button>
+          className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-accent disabled:opacity-40"><CornerDownLeft className="h-3.5 w-3.5" />引导</button>}
         <button type="button" aria-label="删除待发送消息" disabled={disabled || busy || !editable && item.state !== 'failed'}
           onClick={() => void act(() => gatewayClient.cancelSessionInput(sessionId, item.id, item.revision))} className="rounded-md p-1.5 hover:bg-accent disabled:opacity-40"><Trash2 className="h-3.5 w-3.5" /></button>
         <div className="relative">
@@ -87,17 +89,19 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
 }
 
 /** 队列有界展示；停止和失败暂停后，只有显式操作才恢复自动发送。 */
-export function SessionInputQueue({ snapshot, canSteer, disabled, onSnapshot, error }: {
+export function SessionInputQueue({ snapshot, canSteer, disabled, onSnapshot, error, operatorId }: {
+  operatorId?: string
   snapshot: SessionInputSnapshot | null; canSteer: boolean; disabled: boolean; error: string | null
   onSnapshot: (snapshot: SessionInputSnapshot) => void
 }) {
   const [resuming, setResuming] = useState(false)
-  if (!snapshot?.inputs.length && !error) return null
+  if (!snapshot?.inputs.length && !(snapshot?.replies && snapshot.pausedReason) && !error) return null
+  const retryable = snapshot?.inputs.some((item) => item.state === 'failed' && item.webOrigin?.operatorId === operatorId)
   return <div aria-label="待发送消息" className="mb-2 space-y-2">
     {error && <p role="status" className="text-xs text-destructive">{error}</p>}
     {snapshot && <>
-      {snapshot.pausedReason && snapshot.inputs.length > 0 && <div className="flex items-center justify-between rounded-lg bg-secondary px-3 py-2 text-xs">
-        <span>{snapshot.pausedReason === 'USER_CANCELLED' ? '任务已停止，队列暂停' : '任务或消息未完成，队列暂停'}</span>
+      {(snapshot.pausedReason || retryable) && <div className="flex items-center justify-between rounded-lg bg-secondary px-3 py-2 text-xs">
+        <span>{!snapshot.pausedReason ? '有消息发送失败' : snapshot.pausedReason === 'USER_CANCELLED' ? '任务已停止，队列暂停' : '任务或消息未完成，队列暂停'}</span>
         <Button size="sm" variant="ghost" disabled={disabled || resuming} onClick={async () => {
           if (resuming) return
           setResuming(true)
@@ -106,7 +110,7 @@ export function SessionInputQueue({ snapshot, canSteer, disabled, onSnapshot, er
       </div>}
       <div className="max-h-64 space-y-2 overflow-y-auto overscroll-contain">
         {snapshot.inputs.map((item) => <QueuedInput key={item.id} item={item} sessionId={snapshot.sessionId} runId={snapshot.activeRunId}
-          canSteer={canSteer} disabled={disabled} onSnapshot={onSnapshot} />)}
+          canSteer={canSteer} disabled={disabled || !!item.webOrigin && item.webOrigin.operatorId !== operatorId} onSnapshot={onSnapshot} />)}
       </div>
     </>}
   </div>

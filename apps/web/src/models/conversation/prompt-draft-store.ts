@@ -1,5 +1,6 @@
 import { parseContentReferences, type ContentReference } from '@keiko/protocol/domain'
 import { createStore } from 'zustand/vanilla'
+import type { ReplySelection } from './channel-replies.js'
 import type { DraftImage, ImageProgress } from './chat-images.js'
 import { createUuid } from '../../ui/uuid.js'
 
@@ -8,6 +9,7 @@ interface PromptDraft {
   input: string
   images: DraftImage[]
   references: readonly ContentReference[]
+  reply?: ReplySelection
   revision: number
 }
 
@@ -23,6 +25,8 @@ export function getNewSessionDraftKey(projectId: string | null): string {
 interface PromptDraftStore {
   drafts: Record<string, PromptDraft>
   updateDraft: (key: string, update: (draft: PromptDraft) => Pick<PromptDraft, 'input' | 'images' | 'references'>) => void
+  /** 同步选择可先于正文，刷新目标时保留正文修订号。 */
+  setReply: (key: string, reply: ReplySelection) => void
   /** 添加通过共享校验的引用；相同原文复用已有条目，返回 false。 */
   addReference: (key: string, content: string) => boolean
   patchImage: (key: string, id: string, patch: Parameters<ImageProgress>[1]) => void
@@ -49,9 +53,17 @@ export const promptDraftStore = createStore<PromptDraftStore>()((set, get) => ({
     if (next.input === current.input && next.images === current.images && next.references === current.references) return
     releaseImages(current.images.filter((image) => !next.images.some((item) => item.id === image.id)))
     const drafts = { ...get().drafts }
-    if (next.input || next.images.length || next.references.length) drafts[key] = { ...next, revision: ++nextRevision }
-    else delete drafts[key]
+    if (next.input || next.images.length || next.references.length || current.reply) {
+      drafts[key] = { ...current, ...next, revision: ++nextRevision }
+    } else delete drafts[key]
     set({ drafts })
+  },
+
+  setReply: (key, reply) => {
+    const current = get().drafts[key] ?? EMPTY_PROMPT_DRAFT
+    if (!current.reply && !reply.manual && !reply.selected) return
+    if (current.reply && current.reply.manual === reply.manual && current.reply.selected === reply.selected) return
+    set({ drafts: { ...get().drafts, [key]: { ...current, reply } } })
   },
 
   addReference: (key, content) => {
@@ -80,7 +92,7 @@ export const promptDraftStore = createStore<PromptDraftStore>()((set, get) => ({
     set({ drafts })
   },
 
-  // 发送成功只消费该次提交；导航后新增的文字、图片和引用仍属于后来的草稿。
+  // 正文和同步选择可以分别编辑，迟到的成功回执只能消费本次提交的内容。
   completeDraft: (key, submitted) => {
     const current = get().drafts[key]
     if (!current) return
@@ -90,8 +102,9 @@ export const promptDraftStore = createStore<PromptDraftStore>()((set, get) => ({
     const referenceIds = new Set(submitted.references.map((reference) => reference.id))
     const references = current.references.filter((reference) => !referenceIds.has(reference.id))
     const input = current.revision === submitted.revision ? '' : current.input
+    const reply = current.reply === submitted.reply ? undefined : current.reply
     const drafts = { ...get().drafts }
-    if (input || images.length || references.length) drafts[key] = { input, images, references, revision: ++nextRevision }
+    if (input || images.length || references.length || reply) drafts[key] = { input, images, references, reply, revision: ++nextRevision }
     else delete drafts[key]
     set({ drafts })
   },

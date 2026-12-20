@@ -256,6 +256,7 @@ export const GATEWAY_HTTP_ERRORS = {
   CHANNEL_CONFIG_INVALID: { code: 51203, status: 400, message: '渠道配置不合法' },
   CHANNEL_ROUTE_INVALID: { code: 51204, status: 400, message: '渠道路由不合法' },
   CHANNEL_ACCOUNT_IDENTITY_MISMATCH: { code: 51206, status: 409, message: '渠道账号身份不匹配' },
+  CHANNEL_ACCOUNT_ID_RETIRED: { code: 51207, status: 409, message: '渠道账号 ID 已退役，不能复用' },
   CHANNEL_ACCOUNT_DISABLED: { code: 51208, status: 409, message: '渠道账号已停用' },
   CHANNEL_ACCOUNT_REMOVED: { code: 51209, status: 409, message: '渠道账号已移除' },
   CHANNEL_ACCESS_REVOKED: { code: 51210, status: 403, message: '渠道访问已撤销' },

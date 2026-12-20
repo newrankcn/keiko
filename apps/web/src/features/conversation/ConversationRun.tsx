@@ -1,7 +1,8 @@
 import { QuestionSummary } from './QuestionSummary.js'
 import { RunFileChanges } from './RunFileChanges.js'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ContentReference, Message, Run } from '@keiko/protocol/domain'
+import type { ContentReference, Message, Run, WebReplyStatus } from '@keiko/protocol/domain'
+import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
 import type { ConversationResponseView, ConversationRunView, ConversationToolView } from '@keiko/protocol/gateway'
 import { BookOpen, Check, Copy, Loader2, Pencil, Play, RefreshCw, Send } from 'lucide-react'
 import { Button } from '../../ui/button.js'
@@ -156,8 +157,14 @@ const ConversationRunContent = memo(function ConversationRunContent({ view, onOp
   </div>
 })
 
+const replyLabels: Record<WebReplyStatus['status'], string> = {
+  pending: '等待同步', sending: '同步中', sent: '已同步至', failed: '同步失败', cancelled: '同步已取消', unknown: '同步结果未知',
+}
+
 /** 同一 Run 的继续结果原位追加；复制包含正式正文和保留的部分回复。 */
-export const ConversationRun = memo(function ConversationRun({ response, agentName, hideApproval, onApprovalResolved, onOpenFile, onOpenFileChange, onResend, onContinue, editDisabled = false }: {
+export const ConversationRun = memo(function ConversationRun({ response, agentName, hideApproval, onApprovalResolved, onOpenFile, onOpenFileChange, onResend, onContinue, onReply, reply, editDisabled = false }: {
+  reply?: WebReplyStatus
+  onReply?: () => void
   response: ConversationResponseView; agentName: string; hideApproval: boolean; onApprovalResolved: () => void
   onOpenFile: (href: string, run: Run) => void
   onOpenFileChange: (path: string, views: readonly ConversationRunView[]) => void
@@ -183,7 +190,7 @@ export const ConversationRun = memo(function ConversationRun({ response, agentNa
   const users = first.messages.filter((message) => message.role === 'user' && !inlineUsers.has(message.id))
   const containsSteering = first.messages.filter((message) => message.role === 'user').length > 1
   const isGenerating = view.run.status === 'pending' || view.run.status === 'running' || view.run.status === 'cancelling'
-  const source = first.origin?.kind === 'local' ? 'Web' : first.origin?.kind === 'channel'
+  const source = first.origin?.kind === 'web' ? `Web · ${first.origin.operatorId}` : first.origin?.kind === 'local' ? 'Web' : first.origin?.kind === 'channel'
       ? `${first.origin.channelType} · ${first.origin.accountId} · ${first.origin.peer.kind}:${first.origin.peer.id}` : null
   const text = response.runs.flatMap((segment) => [
     ...segment.blocks.flatMap((block) => block.type === 'text' ? [block.text] : []),
@@ -195,12 +202,19 @@ export const ConversationRun = memo(function ConversationRun({ response, agentNa
   return <article data-conversation-run={response.id} className="space-y-5">
     {users.map((message, index) => <div key={message.id} className="ml-auto flex w-[85%] flex-col items-end">
       <EditableUserMessage message={message} onResend={!containsSteering && index === users.length - 1 ? onResend : undefined} disabled={editDisabled} />
-      <div className="mt-1 max-w-full break-all text-right text-[11px] text-muted-foreground">{source && `${source} · `}{new Date(message.createdAt).toLocaleTimeString()}</div>
+      <div className="mt-1 max-w-full break-all text-right text-[11px] text-muted-foreground">
+        {source && `${source} · `}{new Date(message.createdAt).toLocaleTimeString()}
+        {onReply && <button type="button" disabled={editDisabled} className="ml-2 text-foreground hover:underline disabled:opacity-50"
+          onClick={onReply}>回复</button>}
+      </div>
     </div>)}
     <div data-reference-message="" className="space-y-2">
       <div className="flex items-center gap-2 text-[12px] font-semibold">
         <span className="flex h-5 w-5 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground shadow-[var(--shadow-keiko-sm)]">K</span>
         <span>{agentName}</span>
+        {reply && <span role="status" className="min-w-0 truncate text-[11px] font-normal text-muted-foreground" title={replyTargetLabel(reply)}>
+          {replyLabels[reply.status]} {replyTargetLabel(reply)}
+        </span>}
         <span className="text-[11px] font-normal text-muted-foreground">{new Date(first.run.createdAt).toLocaleTimeString()}</span>
       </div>
       <div className="min-w-0 space-y-3 pl-7">

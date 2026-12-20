@@ -1,4 +1,4 @@
-import { getModelThinkingLevels, getDefaultThinkingLevel, parsePlanCommand, assertContentReferenceCommand, type ContentReference, type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
+import { getModelThinkingLevels, getDefaultThinkingLevel, parsePlanCommand, assertContentReferenceCommand, canSyncWebReply, type ContentReference, type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
 import { ContentReferenceCards } from './ContentReferences.js'
 import { PromptModelMenu } from './PromptModelMenu.js'
 import { appStore } from '../../models/workspace/app-store.js'
@@ -59,6 +59,8 @@ interface PromptComposerProps {
   /** 在原输入卡片内展示答题正文；普通草稿独立保留，权限仍可运行中切换。 */
   questionContent?: React.ReactNode
   queueContent?: React.ReactNode
+  replyControl?: React.ReactNode
+  directoryDisabled?: boolean
   supportsImages?: boolean
   modelSupportsImages?: boolean
   disabled?: boolean
@@ -156,6 +158,8 @@ export function PromptComposer({
   inputRef,
   questionContent,
   queueContent,
+  replyControl,
+  directoryDisabled = false,
   supportsImages = false,
   modelSupportsImages,
   disabled: composerDisabled = false,
@@ -540,7 +544,7 @@ export function PromptComposer({
                 directoryAccess={directoryAccess}
                 contextKey={inputContextKey}
                 disabled={disabled || submitting}
-                directoryDisabled={isRunning || hasQuestion}
+                directoryDisabled={directoryDisabled || isRunning || hasQuestion}
                 isPickingDirectory={isPickingDirectory}
                 onAddImages={supportsImages && imageLimits ? () => fileInput.current?.click() : undefined}
                 onSelectSkill={handleSelectSkill}
@@ -622,7 +626,7 @@ export function PromptComposer({
             </div>
 
             {/* 右侧：模型选择胶囊与圆形发送按钮 */}
-            <div className="flex items-center gap-2 ml-auto">
+            <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
               <PromptModelMenu
                 contextKey={`${draftKey}:${currentAgent?.id}`}
                 models={availableModels}
@@ -635,6 +639,7 @@ export function PromptComposer({
                 onSelectModel={onSelectModel}
                 onSelectThinkingLevel={(level) => { void onSelectThinkingLevel?.(level) }}
               />
+              {canSyncWebReply(input) && replyControl}
               {/* 圆形发送或停止按钮 */}
               {(isRunning || hasQuestion) && onCancelRun && (
                 <Tooltip>
@@ -691,7 +696,7 @@ export function PromptComposer({
               <select
                 aria-label="选择工作目录或项目"
                 value={selectDirectoryValue}
-                disabled={disabled || isRunning || submitting}
+                disabled={directoryDisabled || disabled || isRunning || submitting}
                 onChange={(event) => handleDirectorySelectChange(event.target.value)}
                 className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default"
               >

@@ -1,5 +1,5 @@
-import { saveChannelOutput, updateChannelMessages } from './sqlite-channel-messages.js'
-import { replaceSessionRoute, requestRunCancellation } from './sqlite-session-controls.js'
+import { channelInputStateSql, closeSessionChannelMessages, findRunChannelInbox, inboxColumns, saveChannelRunOutput, type InboxRow } from './sqlite-channel-messages.js'
+import { isSharedChannelSession, replaceSessionRoute, requestRunCancellation } from './sqlite-session-controls.js'
 import { assertStorageEnum, stringifyStorageJson } from './sqlite-value-validation.js'
 import { SqliteSessionInputs } from './sqlite-session-inputs.js'
 import { SqliteTaskGroups, type TaskGroupMutationOutcome } from './sqlite-task-groups.js'
@@ -84,7 +84,7 @@ import {
   sessions,
   toolInvocations,
 } from './schema.js'
-import { agentChannelMessages, agentDatabaseSchema } from './storage-schema.js'
+import { agentDatabaseSchema } from './storage-schema.js'
 import type { AgentStoreManager } from './agent-store-manager.js'
 
 /** 所有公开记录 ID 均在 SQLite 内转为字符串，禁止经 JS Number 中转。 */
@@ -265,7 +265,7 @@ export class SqliteAgentStore {
     if (parts.kind === 'local') return { ...session, channel: 'keiko' }
     if (parts.channel) return { ...session, channel: parts.channel }
     const inbound = this.sqlite.prepare(
-      'SELECT count(DISTINCT channel_type) AS count, max(channel_type) AS channel FROM channel_messages WHERE session_id = ?',
+      'SELECT count(DISTINCT channel_type) AS count, max(channel_type) AS channel FROM channel_inbox_messages WHERE session_id = ?',
     ).get(session.id) as { count: number; channel: string | null } | undefined
     const channel = !inbound || inbound.count === 0 ? null : inbound.count > 1 ? 'mixed' : inbound.channel
     return { ...session, channel }
@@ -303,11 +303,10 @@ export class SqliteAgentStore {
         const busy = transaction.select({ id: runs.id }).from(runs).where(and(
           eq(runs.sessionId, id), inArray(runs.status, [...ACTIVE_RUN_STATUSES]),
         )).get()
-        const queued = transaction.select({ id: agentChannelMessages.id }).from(agentChannelMessages).where(and(
-          eq(agentChannelMessages.sessionId, id), inArray(agentChannelMessages.status, ['queued', 'starting']),
-        )).get()
+        const queued = this.sqlite.prepare(`SELECT 1 FROM channel_inbox_messages i WHERE i.session_id = ?
+          AND ${channelInputStateSql('i', 'pending')} LIMIT 1`).get(id)
         const canChangeQueuedModel = input.mode === undefined && input.permissionMode === undefined && input.workDirectory === undefined &&
-          Boolean(this.inputs.queue(id)?.pausedReason)
+          (Boolean(this.inputs.queue(id)?.pausedReason) || !this.inputs.hasDispatchableInput(id))
         if (busy || queued || this.inputs.hasPending(id) && !canChangeQueuedModel) throw storageConflict('Session is still executing or has queued input', 'SESSION_BUSY')
       }
       const nextVersion = existing.version + 1
@@ -392,14 +391,7 @@ export class SqliteAgentStore {
       }
       if (this.inputs.queue(sessionId)) this.inputs.pause(sessionId, 'USER_CANCELLED')
       // 先结束未启动队列，再关闭该 Session 的待发输出。
-      updateChannelMessages(this.sqlite, `
-        UPDATE channel_messages SET status = 'failed', result_code = 'SESSION_EXPIRED',
-          updated_at = ? WHERE direction = 0 AND session_id = ? AND status IN ('queued', 'starting')
-      `, now, sessionId)
-      updateChannelMessages(this.sqlite, `
-        UPDATE channel_messages SET status = 'cancelled', result_code = 'SESSION_EXPIRED', updated_at = ?
-        WHERE direction = 1 AND reply_to_id IN (SELECT id FROM channel_messages WHERE direction = 0 AND session_id = ?) AND status IN ('pending', 'sending')
-      `, now, sessionId)
+      closeSessionChannelMessages(this.sqlite, sessionId, 'SESSION_EXPIRED', now)
       return {
         session: { ...mapSession(row), expiresAt: this.sessionExpiresAt(row) },
         runIds: (this.sqlite.prepare("SELECT id FROM runs WHERE session_id = ? AND status = 'cancelling'").all(sessionId) as { id: string }[]).map((run) => run.id),
@@ -453,8 +445,8 @@ export class SqliteAgentStore {
         AND status IN ('pending', 'running', 'waiting_approval', 'waiting_input', 'interrupted', 'cancelling') LIMIT 1
     `).get(sessionId)
     const busyChannel = includeMessages && this.sqlite.prepare(`
-      SELECT m.id FROM channel_messages m WHERE m.direction = 0 AND m.session_id = ?
-        AND (m.status IN ('queued', 'starting') OR EXISTS(SELECT 1 FROM channel_messages o WHERE o.reply_to_id = m.id AND o.status IN ('pending','sending'))) LIMIT 1
+      SELECT m.id FROM channel_inbox_messages m WHERE m.session_id = ?
+        AND (${channelInputStateSql('m', 'pending')} OR EXISTS(SELECT 1 FROM channel_outbox_messages o WHERE o.inbox_id = m.id AND o.status IN ('pending','sending'))) LIMIT 1
     `).get(sessionId)
     return Boolean(busyRun || busyChannel)
   }
@@ -465,22 +457,12 @@ export class SqliteAgentStore {
       .orderBy(desc(sessions.createdAt), desc(sessions.id)).all().map(mapSession)
   }
 
-  /** 一次读取本 Agent 的列表摘要；来源从已持久化的 Run 和入站事实推导。 */
+  /** 外部会话的渠道标签来自实际收件，Web 续聊不会使单渠道私聊显示成多渠道。 */
   async listSessionSummaries(projectId?: string): Promise<readonly SessionSummary[]> {
     const rows = this.sqlite.prepare(`
-      WITH sources AS (
-        SELECT x.session_id AS session_id,
-          CASE WHEN i.id IS NOT NULL THEN i.channel_type
-            ELSE 'keiko' END AS source FROM runs x
-          LEFT JOIN run_events e ON e.session_id = x.session_id AND e.run_id = x.id AND e.type = 'run.created'
-          LEFT JOIN channel_messages i ON i.direction = 0 AND i.kind = 'text' AND i.session_id = x.session_id
-            AND i.event_id = json_extract(e.data, '$.inputRef')
-        UNION ALL
-        SELECT i.session_id, i.channel_type FROM channel_messages i
-          WHERE i.session_id IS NOT NULL
-      ), source_counts AS (
-        SELECT session_id, count(DISTINCT source) AS source_count, max(source) AS source
-        FROM sources GROUP BY session_id
+      WITH source_counts AS (
+        SELECT session_id, count(DISTINCT channel_type) AS source_count, max(channel_type) AS source
+        FROM channel_inbox_messages WHERE session_id IS NOT NULL GROUP BY session_id
       )
       SELECT s.id, s.session_key AS sessionKey, s.agent_id AS agentId, s.project_id AS projectId, s.title AS title,
         s.work_directory AS workDirectory, s.mode AS mode,
@@ -492,12 +474,9 @@ export class SqliteAgentStore {
           coalesce((SELECT max(json_extract(e.data, '$.messageCommit.createdAt')) FROM run_events e
             WHERE e.session_id = s.id AND e.type = 'message.committed'), s.created_at),
           coalesce((SELECT max(x.updated_at) FROM runs x WHERE x.session_id = s.id), s.created_at),
-          coalesce((SELECT max(i.created_at) FROM channel_messages i
+          coalesce((SELECT max(i.received_at) FROM channel_inbox_messages i
             WHERE i.session_id = s.id), s.created_at)) AS updatedAt,
-        CASE WHEN sc.source = 'keiko' THEN 'local' ELSE 'channel' END AS originKind,
         sc.source AS originChannel,
-        (SELECT i.channel_type FROM channel_messages i WHERE i.session_id = s.id
-          ORDER BY i.seq DESC LIMIT 1) AS inboundChannel,
         coalesce(sc.source_count, 0) AS sourceCount,
         (SELECT x.status FROM runs x WHERE x.session_id = s.id
           AND x.status IN ('pending', 'running', 'waiting_approval', 'waiting_input', 'interrupted', 'cancelling')
@@ -510,18 +489,14 @@ export class SqliteAgentStore {
       messageCount: number
       updatedAt: string
       modelId: string | null
-      originKind: 'local' | 'channel' | null
       originChannel: string | null
-      inboundChannel: string | null
       sourceCount: number
       activeStatus: RunStatus | null
     }>
     return rows.map((row) => {
       const parts = parseSessionKey(row.sessionKey)
       const channel = parts.kind === 'local' ? 'keiko'
-        : parts.channel ?? (row.sourceCount > 1 ? 'mixed'
-          : row.originKind === 'local' ? 'keiko'
-            : row.originChannel ?? row.inboundChannel)
+        : parts.channel ?? (row.sourceCount > 1 ? 'mixed' : row.originChannel)
       return {
         id: row.id, sessionKey: row.sessionKey, agentId: row.agentId, projectId: row.projectId, workDirectory: row.workDirectory ?? null,
         title: row.title ?? null,
@@ -553,8 +528,7 @@ export class SqliteAgentStore {
           session.createdAt !== operation.session.createdAt) {
         throw storageConflict('Session deletion identity changed', 'JOB_FACTS_CONFLICT')
       }
-      updateChannelMessages(this.sqlite, "UPDATE channel_messages SET status = 'failed',result_code = 'SESSION_DELETED',updated_at = ? WHERE direction = 0 AND session_id = ? AND status IN ('queued','starting')", deletedAt,sessionId)
-      updateChannelMessages(this.sqlite, "UPDATE channel_messages SET status = 'cancelled',result_code = 'SESSION_DELETED',updated_at = ? WHERE direction = 1 AND reply_to_id IN (SELECT id FROM channel_messages WHERE direction = 0 AND session_id = ?) AND status IN ('pending','sending')", deletedAt,sessionId)
+      closeSessionChannelMessages(this.sqlite, sessionId, 'SESSION_DELETED', deletedAt)
       if (this.isSessionDeletionBlocked(sessionId)) throw storageConflict(`Session ${sessionId} is busy`, 'SESSION_BUSY')
       const keys = this.sqlite.prepare("SELECT json_extract(data, '$.keyHash') AS hash FROM run_events WHERE session_id IS NULL AND type = 'session.idempotency' AND json_extract(data, '$.targetSessionId') = ?")
         .all(sessionId) as { hash: string }[]
@@ -667,6 +641,7 @@ export class SqliteAgentStore {
     config: import('@keiko/protocol').RunExecutionConfig
     userMessage: Message
     createdEvent: RunEvent
+    inputRevision?: number
   }, admission: {
     mcp: boolean
     channel: boolean
@@ -706,9 +681,15 @@ export class SqliteAgentStore {
       assertRunExecutionSnapshot(run.execution)
       assertRunExecutionSessionBinding(run.execution, mapSession(session))
       const execution = run.execution
-      if (execution.origin.kind === 'local' && this.inputs.hasPending(run.sessionId)) {
+      if (execution.origin.kind === 'web' || (execution.origin.kind === 'local' && this.inputs.hasPending(run.sessionId))) {
         if (!inputRef || this.inputs.queue(run.sessionId)?.pausedReason) throw storageConflict('会话仍有待发送消息', 'WORKSPACE_BUSY')
         const pending = this.inputs.get(inputRef, run.sessionId).record
+        if (execution.origin.kind === 'web' && (!isDeepStrictEqual(execution.origin, pending.webOrigin) ||
+            pending.revision !== params.inputRevision || pending.input !== run.input ||
+            this.sqlite.prepare('SELECT 1 FROM channel_inbox_messages WHERE event_id = ? AND session_id = ?')
+              .get(conversationRecordId(inputRef), run.sessionId))) {
+          throw storageConflict('Web 任务来源与已认领的输入不一致', 'CHANNEL_ROUTE_INVALID')
+        }
         const head = this.sqlite.prepare('SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type = ? ORDER BY id LIMIT 1')
         const first = ['queued', 'dispatching'].flatMap((state) => {
           const row = head.get(run.sessionId, `session.input.${state}`) as { id: string } | undefined
@@ -728,7 +709,7 @@ export class SqliteAgentStore {
       )).get()
       if (active) throw storageConflict(`Session ${run.sessionId} is busy`, 'WORKSPACE_BUSY')
       if (params.config.sessionMode !== undefined) {
-        const planCommand = (execution.origin.kind === 'local' || execution.origin.kind === 'channel') && parsePlanCommand(run.input) !== null
+        const planCommand = parsePlanCommand(run.input) !== null
         const mode = planCommand ? 'plan' : session.mode
         if (!isSessionMode(params.config.sessionMode) || mode !== params.config.sessionMode) {
           throw storageConflict('会话工作模式已变化，请重新提交任务', 'SESSION_BUSY')
@@ -755,17 +736,14 @@ export class SqliteAgentStore {
       const { execution: _derivedSource, input: _derivedInput, attachments: _derivedAttachments,
         references: _derivedReferences, modelTurns: _derivedModelTurns, ...storedRun } = run
       transaction.insert(runs).values(storedRun).run()
-      const channelSource = execution.origin.kind === 'channel'
-        ? transaction.select().from(agentChannelMessages)
-          .where(eq(agentChannelMessages.id, execution.origin.inboundMessageId)).get()
-        : undefined
       if (execution.origin.kind === 'channel') {
-        const source = channelSource
-        if (!source || source.direction !== 0 || source.kind !== 'text' || source.status !== 'starting' ||
-            source.sessionId !== run.sessionId || source.eventId !== inputRef || !inputRef ||
-            this.inputs.get(inputRef, run.sessionId).record.input !== run.input ||
-            !isDeepStrictEqual(this.channelExecution(source), execution)) {
-          throw storageConflict('Run differs from its starting inbound source', 'CHANNEL_ROUTE_INVALID')
+        const source = this.sqlite.prepare(`SELECT ${inboxColumns} FROM channel_inbox_messages i WHERE i.id = ?`)
+          .get(execution.origin.inboundMessageId) as InboxRow | undefined
+        const claimed = inputRef ? this.inputs.get(inputRef, run.sessionId).record : null
+        if (!source || source.message_kind !== 'text' || source.session_id !== run.sessionId || source.event_ref !== inputRef ||
+            !claimed || claimed.state !== 'dispatching' || claimed.delivery !== 'queue' || claimed.input !== run.input ||
+            claimed.revision !== params.inputRevision || !isDeepStrictEqual(this.channelExecution(source), execution)) {
+          throw storageConflict('Run differs from its claimed inbound source', 'CHANNEL_ROUTE_INVALID')
         }
       }
       for (const attachment of run.attachments ?? []) {
@@ -782,13 +760,6 @@ export class SqliteAgentStore {
         data: { ...(inputRef ? { inputRef } : {}) } }, userMessage, transaction as unknown as AgentDatabase, inputSourceRef)
       const eventRef = this.insertEvent(committed, transaction as unknown as AgentDatabase)
       if (inputRef) this.inputs.consume(inputRef, userMessage, eventRef)
-      if (channelSource) {
-        // 正式输入及创建来源同时提交；渠道仅保存事件引用，不保存 Run 副本。
-        const bound = updateChannelMessages(this.sqlite, `UPDATE channel_messages SET status = 'processed', updated_at = ?
-          WHERE id = ? AND direction = 0 AND status = 'starting'`, run.createdAt, channelSource.id)
-        if (bound !== 1) throw storageConflict('Inbound source cannot be rebound', 'CHANNEL_ROUTE_INVALID')
-        saveChannelOutput(this.sqlite,{ sourceId:channelSource.id,kind:'text',key:'reply',eventId:eventRef,updatedAt:run.createdAt }, (id) => Boolean(this.deletions.find(id)))
-      }
       return run
     })
     if (titleJob) admission.onSessionTitle?.(titleJob)
@@ -828,9 +799,7 @@ export class SqliteAgentStore {
       }
       if (transaction.select({ id: runs.id }).from(runs).where(and(eq(runs.sessionId, run.sessionId),
           inArray(runs.status, [...ACTIVE_RUN_STATUSES]))).get() ||
-          transaction.select({ id: agentChannelMessages.id }).from(agentChannelMessages).where(and(
-            eq(agentChannelMessages.sessionId, run.sessionId), inArray(agentChannelMessages.status, ['queued', 'starting']),
-          )).get()) throw storageConflict('Session is busy', 'WORKSPACE_BUSY')
+          this.inputs.hasPending(run.sessionId)) throw storageConflict('Session is busy', 'WORKSPACE_BUSY')
       const latestSeq = transaction.select({ value: sql<number>`coalesce(max(${runEvents.seq}), 0)` }).from(runEvents)
         .where(and(this.eventRunScope(run.id), isNotNull(runEvents.seq))).get()!.value
       const timestamp = new Date().toISOString()
@@ -878,19 +847,19 @@ export class SqliteAgentStore {
       .orderBy(desc(runEvents.seq)).get() as RunEvent<RunReopenedEventData> | undefined ?? null
   }
 
-  /** 在同一读事务捕获原 Run、Session、正文及事件 ID/seq 水位，不跨当前路由补归属。 */
-  getChannelRunSnapshot(id: string, knownEventSeq?: number): import('@keiko/protocol').ChannelRunSnapshot | null {
+  /** 在同一读事务核对原 Run 和 Session、采集事件水位，无需重建历史正文。 */
+  getChannelRunSnapshot(id: string): import('@keiko/protocol').ChannelRunSnapshot | null {
     return this.sqlite.transaction(() => {
       const row = this.database.select().from(runs).where(eq(runs.id,id)).get()
       if (!row) return null
       const session = this.database.select().from(sessions).where(eq(sessions.id,row.sessionId)).get()
       if (!session) return null
-      const watermark = this.sqlite.prepare(`SELECT CAST(id AS TEXT) AS id, seq FROM run_events
+      const watermark = this.sqlite.prepare(`SELECT seq FROM run_events
         WHERE session_id = ? AND run_id = ? AND seq IS NOT NULL ORDER BY seq DESC LIMIT 1`)
-        .get(row.sessionId, id) as { id:string; seq:number } | undefined
+        .get(row.sessionId, id) as { seq: number } | undefined
       if (!watermark) throw storageConflict('Channel Run has no committed events', 'STORAGE_CONSISTENCY_ERROR')
-      return { run:this.readRun(row),session:mapSession(session),throughEventSeq:watermark.seq,throughEventId:watermark.id,
-        messages:knownEventSeq === watermark.seq ? [] : this.readSessionMessages(row.sessionId,undefined,[id]) }
+      return { run: { id: row.id, sessionId: row.sessionId, status: row.status, execution: this.readRunExecution(row) },
+        session: mapSession(session), throughEventSeq: watermark.seq }
     })()
   }
 
@@ -1005,10 +974,7 @@ export class SqliteAgentStore {
         inArray(runs.status, [...fromStatuses]),
       )).run()
       if (result.changes === 0) return false
-      const sessionKey = parseSessionKey(current.sessionKey)
-      const sharedChannelSession = sessionKey.kind === 'group' || sessionKey.kind === 'channel' ||
-        sessionKey.kind === 'direct' && sessionKey.dmScope === 'main'
-      if (['failed', 'cancelled', 'cancelling'].includes(toStatus) && this.inputs.queue(current.sessionId) && !sharedChannelSession) {
+      if (['failed', 'cancelled', 'cancelling'].includes(toStatus) && this.inputs.queue(current.sessionId) && !isSharedChannelSession(current.sessionKey)) {
         this.inputs.pause(current.sessionId, toStatus === 'failed' ? 'RUN_FAILED' : 'USER_CANCELLED')
       }
       if (isRunTerminalStatus(toStatus) || toStatus === 'cancelling') {
@@ -1034,6 +1000,13 @@ export class SqliteAgentStore {
         }
       }
       if (event) this.insertEvent(event, transaction as unknown as AgentDatabase)
+      else if ((toStatus === 'failed' || toStatus === 'cancelled') && findRunChannelInbox(this.sqlite, runId)) {
+        // 仅补齐渠道终态回复的事件引用。自动接续的临时中断只更新状态，中断通知由显式事件登记。
+        const fact = toStatus === 'failed'
+          ? { type: 'run.failed' as const, data: { errorReason: updates.errorReason ?? current.errorReason ?? 'RUN_FAILED' } }
+          : { type: 'run.cancelled' as const, data: { reason: updates.errorReason ?? current.errorReason ?? undefined } }
+        this.insertEvent({ ...fact, runId, seq: 0, timestamp: updates.updatedAt! }, transaction as unknown as AgentDatabase)
+      }
       return true
     })
   }
@@ -1103,9 +1076,9 @@ export class SqliteAgentStore {
     }
     if (query.messageId !== undefined) { predicates.push("e.data_id = ?"); parameters.push(query.messageId) }
     if (query.onlyUser) predicates.push("json_extract(e.data, '$.messageCommit.role') = 'user'")
-    if (query.localOnly) predicates.push(`NOT EXISTS (SELECT 1 FROM run_events created JOIN channel_messages c
-      ON c.direction = 0 AND c.kind = 'text' AND c.session_id = created.session_id
-        AND c.event_id = json_extract(created.data, '$.inputRef')
+    if (query.localOnly) predicates.push(`NOT EXISTS (SELECT 1 FROM run_events created JOIN channel_inbox_messages c
+      ON c.message_kind = 'text' AND c.session_id = created.session_id
+        AND c.event_id = CAST(json_extract(created.data, '$.inputRef') AS INTEGER)
       WHERE created.session_id = r.session_id AND created.run_id = r.id AND created.type = 'run.created')`)
     if (query.excludedRunIds?.length) {
       predicates.push(`r.id NOT IN (${query.excludedRunIds.map(() => '?').join(',')})`)
@@ -1177,6 +1150,7 @@ export class SqliteAgentStore {
       const latestRun = this.database.select().from(runs).where(eq(runs.sessionId, sessionId))
         .orderBy(desc(runs.createdAt), desc(runs.id)).get()
       const currentModel = latestRun ? this.configurationForRun(this.readRun(latestRun)) : undefined
+      const replies = parseSessionKey(sessionRow.sessionKey).kind === 'local' ? [] : this.inputs.replyStatuses(sessionId, ids)
       return {
         session: { ...mapSession(sessionRow), expiresAt: this.sessionExpiresAt(sessionRow) }, activeRunId: active?.id ?? null,
         modelId: currentModel?.modelId ?? null, contextWindow: currentModel?.contextWindow ?? null,
@@ -1185,6 +1159,7 @@ export class SqliteAgentStore {
         nextCursor: hasMore && selected[0] ? Buffer.from(JSON.stringify([sessionId, selected[0].id])).toString('base64url') : null,
         runs: selected.map((row) => ({
           run: this.readRun(row, this.database, contents),
+          reply: replies.find((item) => item.runId === row.id),
           messages: messageRows.filter((message) => message.runId === row.id),
           events: eventRows.filter((event) => event.runId === row.id).map((event) => projectToolEvent(event, contents, sessionId)),
           tools: toolRows.filter((tool) => tool.runId === row.id).map((tool) => mapToolInvocation(tool, contents)),
@@ -1249,10 +1224,7 @@ export class SqliteAgentStore {
       const inputRef = (committed.data as { inputRef?: string }).inputRef
       if (inputRef) {
         this.inputs.consume(inputRef, message, eventRef)
-        // 引导实际进入上下文后才完成渠道接收；回复继续归创建输入，不派生第二条主回复。
-        updateChannelMessages(this.sqlite, `UPDATE channel_messages SET status = 'processed', updated_at = ?
-          WHERE direction = 0 AND kind = 'text' AND event_id = ? AND session_id = ? AND status = 'queued'`,
-          message.createdAt, inputRef, run.sessionId)
+
       }
     })
   }
@@ -1736,10 +1708,12 @@ export class SqliteAgentStore {
     decision: ApprovalDecision
     resolvedAt: string
     event: RunEvent
+    isCurrent?: () => boolean
   }): Promise<Approval | null> {
     const { approvalId, decision, resolvedAt, event } = params
     await this.prepareRun(event.runId)
     return this.writeTransaction((transaction) => {
+      if (params.isCurrent && !params.isCurrent()) return null
       const current = this.selectApprovals(transaction as unknown as AgentDatabase)
         .where(eq(runApprovals.id, approvalId)).get()
       if (!current) return null
@@ -1929,7 +1903,7 @@ export class SqliteAgentStore {
     return cache
   }
 
-  /** 本地来源由会话确定，渠道来源只读取原入站关联；缺失外部来源不能降格成本地。 */
+  /** 渠道会话按创建输入区分真实收件和 Web 续聊，目标收件只负责寻址。 */
   private readRunExecution(row: RunRow, database: AgentDatabase = this.database): RunExecutionSnapshot {
     const session = database.select().from(sessions).where(eq(sessions.id, row.sessionId)).get()
     if (!session) throw storageConflict('Run Session is unavailable', 'SESSION_NOT_FOUND')
@@ -1937,18 +1911,18 @@ export class SqliteAgentStore {
       this.eventRunScope(row.id), eq(runEvents.type, 'run.created'),
     )).orderBy(asc(runEvents.seq)).get()
     const inputRef = (created?.data as RunCreatedEventData | undefined)?.inputRef
-    const sources = inputRef ? database.select().from(agentChannelMessages)
-      .where(and(eq(agentChannelMessages.eventId, inputRef), eq(agentChannelMessages.sessionId, row.sessionId),
-        eq(agentChannelMessages.kind, 'text'), eq(agentChannelMessages.direction, 0))).limit(2).all() : []
+    const sources = inputRef ? this.sqlite.prepare(`SELECT ${inboxColumns} FROM channel_inbox_messages i
+      WHERE i.event_id = ? AND i.session_id = ? AND i.message_kind = 'text' LIMIT 2`)
+      .all(conversationRecordId(inputRef), row.sessionId) as InboxRow[] : []
     if (sources.length > 1) throw storageConflict('Run input event has multiple channel sources', 'STORAGE_CONSISTENCY_ERROR')
     const inbound = sources[0]
     let execution: RunExecutionSnapshot
     if (inbound) {
-      if (inbound.sessionId !== session.id || inbound.status !== 'processed') {
+      if (inbound.session_id !== session.id) {
         throw storageConflict('Run inbound binding is invalid', 'CHANNEL_ROUTE_INVALID')
       }
       const input = this.inputs.get(inputRef!, session.id).record
-      if (input.state !== 'delivered' || input.delivery !== 'queue' || input.runId !== row.id) {
+      if (input.webOrigin || input.state !== 'delivered' || input.delivery !== 'queue' || input.runId !== row.id) {
         throw storageConflict('Run input event is not its creation source', 'CHANNEL_ROUTE_INVALID')
       }
       execution = this.channelExecution(inbound)
@@ -1957,7 +1931,11 @@ export class SqliteAgentStore {
       if (kind === 'local') {
         execution = { version: 1, runtimeKey: session.sessionKey, baseSessionKey: session.sessionKey, origin: { kind: 'local' } }
       } else {
-        throw storageConflict('Run source cannot be derived from its Session', 'CHANNEL_ROUTE_INVALID')
+        const input = inputRef ? this.inputs.get(inputRef, session.id).record : null
+        if (!input?.webOrigin || input.state !== 'delivered' || input.delivery !== 'queue' || input.runId !== row.id) {
+          throw storageConflict('Run source cannot be derived from its Session', 'CHANNEL_ROUTE_INVALID')
+        }
+        execution = { version: 1, runtimeKey: session.sessionKey, baseSessionKey: session.sessionKey, origin: input.webOrigin }
       }
     }
     assertRunExecutionSessionBinding(execution, mapSession(session))
@@ -1965,21 +1943,21 @@ export class SqliteAgentStore {
   }
 
   /** 从原始来源与 SessionKey 派生执行身份，校验所属 Agent，不使用当前配置替换历史事实。 */
-  private channelExecution(source: typeof agentChannelMessages.$inferSelect): Extract<RunExecutionSnapshot, { origin: { kind: 'channel' } }> {
-    const peer = { kind: source.peerKind, id: source.peerId }
+  private channelExecution(source: InboxRow): Extract<RunExecutionSnapshot, { origin: { kind: 'channel' } }> {
+    const peer = { kind: source.peer_kind, id: source.peer_id }
     let route: ReturnType<typeof restoreChannelRoute>
     try {
       route = restoreChannelRoute(this.agentId, {
-        channelType: source.channelType, accountId: source.accountId,
-        sessionKey: (this.sqlite.prepare('SELECT session_key FROM sessions WHERE id = ?').get(source.sessionId) as { session_key: string } | undefined)?.session_key ?? '', peer,
+        channelType: source.channel_type, accountId: source.account_id,
+        sessionKey: (this.sqlite.prepare('SELECT session_key FROM sessions WHERE id = ?').get(source.session_id) as { session_key: string } | undefined)?.session_key ?? '', peer,
       })
     } catch { throw storageConflict('Channel source has an invalid original route', 'CHANNEL_ROUTE_INVALID') }
     return {
       version: 1, runtimeKey: route.runtimeKey, baseSessionKey: route.baseSessionKey,
       ...(route.dmScope ? { dmScope: route.dmScope } : {}),
-      origin: { kind: 'channel', channelType: source.channelType, accountId: source.accountId,
+      origin: { kind: 'channel', channelType: source.channel_type, accountId: source.account_id,
         peer,
-        senderId: source.senderId ?? '', inboundMessageId: source.id },
+        senderId: source.sender_id ?? '', inboundMessageId: source.id },
     }
   }
 
@@ -2110,7 +2088,12 @@ export class SqliteAgentStore {
     }
     const persisted = { ...event, sessionId: owner.sessionId, toolInvocationId, data, seq: event.seq > 0 ? event.seq : current + 1 }
     assertStoredRecord(this.sqlite, persisted)
-    return insertStoredRecord(this.sqlite, persisted)
+    const ref = insertStoredRecord(this.sqlite, persisted)
+    if (['run.completed', 'run.cancelled', 'run.failed', 'approval.requested'].includes(event.type) ||
+        event.type === 'run.status_changed' && (event.data as { to?: string }).to === 'interrupted') {
+      saveChannelRunOutput(this.sqlite, event.runId, ref, event.timestamp, (sessionId) => Boolean(this.deletions.find(sessionId)))
+    }
+    return ref
   }
 }
 
