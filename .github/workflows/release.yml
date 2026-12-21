@@ -302,13 +302,43 @@ jobs:
         run: |
           TAG=$(node -p "JSON.parse(require('node:fs').readFileSync('.keiko-release/github-release/summary.json','utf8')).tag")
           PRERELEASE=$(node -p "JSON.parse(require('node:fs').readFileSync('.keiko-release/github-release/summary.json','utf8')).prerelease ? 'true' : 'false'")
+          # 比较基线：稳定版对比上一个稳定版（不含预发布段），预发布对比版本序前一个标签；
+          # 只取目标提交历史内的标签，避免取到更高版本或不在本次历史中的标签。
+          if [[ "$PRERELEASE" == "true" ]]; then
+            PREV_TAG=$(git tag --merged "$TAG" --list 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)
+          else
+            PREV_TAG=$(git tag --merged "$TAG" --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -Fxv "$TAG" | head -n 1 || true)
+          fi
+          # 发布说明以附注标签正文为准（自动生成说明不含标签正文）；缺少附注标签时回退到自动生成。
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          rm -f "$NOTES_FILE"
+          if [[ "$(git cat-file -t "refs/tags/$TAG" 2>/dev/null || true)" == "tag" ]]; then
+            git cat-file tag "$TAG" \
+              | awk 'f{print} /^$/{f=1}' \
+              | sed -E '/^-----BEGIN (PGP|SSH) SIGNATURE-----$/,$d' > "$NOTES_FILE"
+            if [[ -n "$PREV_TAG" ]]; then
+              printf '\n**Full Changelog**: %s/%s/compare/%s...%s\n' \
+                "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$PREV_TAG" "$TAG" >> "$NOTES_FILE"
+            fi
+          fi
+          HAS_NOTES=false
+          if [[ -s "$NOTES_FILE" ]]; then
+            HAS_NOTES=true
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" .keiko-release/github-release/version/* --clobber
+            if [[ "$HAS_NOTES" == "true" ]]; then
+              gh release edit "$TAG" --notes-file "$NOTES_FILE"
+            fi
           else
-            PREV_TAG=$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)
-            CREATE_ARGS=(--title "Keiko ${TAG}" --target "${GITHUB_SHA}" --generate-notes)
-            if [[ -n "$PREV_TAG" ]]; then
-              CREATE_ARGS+=(--notes-start-tag "$PREV_TAG")
+            CREATE_ARGS=(--title "Keiko ${TAG}" --target "${GITHUB_SHA}")
+            if [[ "$HAS_NOTES" == "true" ]]; then
+              CREATE_ARGS+=(--notes-file "$NOTES_FILE")
+            else
+              CREATE_ARGS+=(--generate-notes)
+              if [[ -n "$PREV_TAG" ]]; then
+                CREATE_ARGS+=(--notes-start-tag "$PREV_TAG")
+              fi
             fi
             if [[ "$PRERELEASE" == "true" ]]; then
               CREATE_ARGS+=(--prerelease)

@@ -15,7 +15,7 @@
 | 独立通用安装脚本导出 | `pnpm release:installers` | 只复制新版脚本到 `release/`，不要求服务构建记录、不联网、不上传 |
 | 本地 OSS 重新导出 | `pnpm release:export:oss` | 只整理记录中的已完成服务包，不构建、不联网、不上传 |
 
-“通用”指业务 JS/Web 与 npm 归档。Node、SQLite、esbuild、rg 仍按目标平台与 CPU 组合，不存在通用跨平台二进制。本地脚本的完整服务包支持 darwin/linux/win32 的 x64、arm64；Linux 运行范围仍为 glibc，桌面发行消费固定业务产物及快照，与服务发版独立。当前 GitHub Actions 自动发布工作流（`.github/workflows/release.yml`）已收口为仅构建并发布 Linux 完整服务包（`linux-x64`、`linux-arm64`），不再触发 macOS / Windows 服务包或桌面安装包构建；本地发布脚本与 `apps/desktop` 源码仍保留多平台能力。
+“通用”指业务 JS/Web 与 npm 归档。Node、SQLite、esbuild、rg 仍按目标平台与 CPU 组合，不存在通用跨平台二进制。本地脚本的完整服务包支持 darwin/linux/win32 的 x64、arm64；Linux 运行范围仍为 glibc，桌面发行消费固定业务产物及快照，与服务发版独立。当前 GitHub Actions 自动发布工作流（`.github/workflows/release.yml`）已收口为仅构建并发布 Linux 完整服务包（`linux-x64`、`linux-arm64`），不再触发 macOS / Windows 服务包或桌面安装包构建；本地发布脚本与 `apps/desktop` 源码仍保留多平台能力。发布时以附注标签正文作为 GitHub Release 说明（GitHub 自动生成说明不含标签正文；标签缺失或为轻量标签时回退到自动生成），并在末尾追加目标提交历史内的比较链接：稳定版对比上一个稳定版，预发布对比版本序前一个标签。
 
 ## 分支与发布节奏
 
