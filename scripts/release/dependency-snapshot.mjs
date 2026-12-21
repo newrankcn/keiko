@@ -79,9 +79,11 @@ export async function writeProductionInput(directory, archiveDirectory, graph, r
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, 'package.json'), jsonBytes({ name: 'keiko-production-input', private: true, packageManager: 'pnpm@11.10.0' }));
   fs.writeFileSync(path.join(directory, '.npmrc'), `registry=${registry}\n`);
+  // 冻结安装要求工作区覆盖规则与派生锁文件一致，即使被覆盖的依赖只用于构建。
+  const { overrides } = graph.lock;
   fs.writeFileSync(path.join(directory, 'pnpm-workspace.yaml'), YAML.stringify({ packages: packages.map((pkg) => pkg.directory),
     supportedArchitectures: { os: ['darwin', 'linux', 'win32'], cpu: ['x64', 'arm64'], libc: ['glibc'] },
-    optimisticRepeatInstall: false, allowBuilds: { '*': false } }));
+    optimisticRepeatInstall: false, allowBuilds: { '*': false }, ...(overrides ? { overrides } : {}) }));
   fs.writeFileSync(path.join(directory, 'pnpm-lock.yaml'), YAML.stringify({ ...graph.lock, importers: { '.': {}, ...graph.lock.importers } }));
   for (const pkg of packages) {
     const destination = path.join(directory, pkg.directory);

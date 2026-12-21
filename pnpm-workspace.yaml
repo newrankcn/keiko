@@ -15,6 +15,9 @@ allowBuilds:
   better-sqlite3: false
   esbuild: true
   protobufjs: false
+overrides:
+  # Vite 6 默认使用的 esbuild 误编译 xterm.js 的模式查询；0.28.2 已修复（esbuild#4508）。
+  'vite@6>esbuild': 0.28.2
 # pnpm 为本次 Pi 升级生成的精确版本例外；后续升级需重新核对。
 minimumReleaseAgeExclude:
   - '@earendil-works/pi-agent-core@1.10.0'
