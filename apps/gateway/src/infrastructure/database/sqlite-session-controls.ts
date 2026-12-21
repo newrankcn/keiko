@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3'
-import { isRunTerminalStatus, parseQuestionItems, type RunCancelReason, type RunQuestion, type RunStatus, type Session, type TaskGroupUpdatedEventData } from '@keiko/protocol'
+import { isRunTerminalStatus, parseQuestionItems, parseSessionKey, type RunCancelReason, type RunQuestion, type RunStatus, type Session, type TaskGroupUpdatedEventData } from '@keiko/protocol'
 import { assertStoredRecord } from './sqlite-record-validation.js'
 import { stringifyStorageJson } from './sqlite-value-validation.js'
 import { SqliteSessionInputs } from './sqlite-session-inputs.js'
@@ -11,7 +11,13 @@ export function replaceSessionRoute(db: Database.Database, expectedSessionId: st
   const route = db.prepare('SELECT current_session_id AS id FROM session_routes WHERE session_key = ?')
     .get(session.sessionKey) as { id: string | null } | undefined
   if ((route?.id ?? null) !== expectedSessionId) throw Object.assign(new Error('Session route has changed'), { code: 'SESSION_ROUTE_CHANGED' })
-  if (expectedSessionId) db.prepare("UPDATE sessions SET status = 'archived' WHERE id = ? AND status = 'active'").run(expectedSessionId)
+  if (expectedSessionId) {
+    db.prepare("UPDATE sessions SET status = 'archived' WHERE id = ? AND status = 'active'").run(expectedSessionId)
+    // 已入队的 Web 任务可在历史会话运行，尚未开始的主动投递随旧路由关闭。
+    db.prepare(`UPDATE channel_outbox_messages SET status = 'cancelled', result_code = 'CHANNEL_ROUTE_INVALID', updated_at = ?
+      WHERE content_kind = 'web_final_text' AND status = 'pending'
+        AND inbox_id IN (SELECT id FROM channel_inbox_messages WHERE session_id = ?)`).run(session.createdAt, expectedSessionId)
+  }
   db.prepare('INSERT INTO sessions (id, session_key, agent_id, created_at) VALUES (?, ?, ?, ?)')
     .run(session.id, session.sessionKey, session.agentId, session.createdAt)
   db.prepare(`INSERT INTO session_routes (session_key, current_session_id, updated_at) VALUES (?, ?, ?)
@@ -23,11 +29,13 @@ export function replaceSessionRoute(db: Database.Database, expectedSessionId: st
 export function requestRunCancellation(db: Database.Database, runId: string, timestamp: string, reason: RunCancelReason,
   fromStatuses?: readonly RunStatus[]): boolean {
   assertTransaction(db)
-  const run = db.prepare('SELECT session_id AS sessionId, status FROM runs WHERE id = ?').get(runId) as { sessionId: string; status: RunStatus } | undefined
+  const run = db.prepare('SELECT r.session_id AS sessionId, r.status, s.session_key AS sessionKey FROM runs r JOIN sessions s ON s.id = r.session_id WHERE r.id = ?')
+    .get(runId) as { sessionId: string; status: RunStatus; sessionKey: string } | undefined
   if (!run || isRunTerminalStatus(run.status) || run.status === 'cancelling' || fromStatuses && !fromStatuses.includes(run.status)) return false
   db.prepare("UPDATE runs SET status = 'cancelling', result_code = ?, updated_at = ? WHERE id = ?").run(reason, timestamp, runId)
   const inputs = new SqliteSessionInputs(db)
-  if (inputs.queue(run.sessionId)) inputs.pause(run.sessionId, 'USER_CANCELLED')
+  const sharedChannelSession = isSharedChannelSession(run.sessionKey)
+  if (inputs.queue(run.sessionId) && !sharedChannelSession) inputs.pause(run.sessionId, 'USER_CANCELLED')
   let seq = (db.prepare('SELECT coalesce(max(seq),0) AS seq FROM run_events WHERE session_id = ? AND run_id = ? AND seq IS NOT NULL')
     .get(run.sessionId, runId) as { seq: number }).seq
   const append = (type: 'question.resolved' | 'task_group.updated' | 'run.cancel_requested', data: unknown) => {
@@ -52,6 +60,14 @@ export function requestRunCancellation(db: Database.Database, runId: string, tim
   }
   append('run.cancel_requested', { reason })
   return true
+}
+
+/** 群组、频道和共享私聊中的一方失败或取消时，其他来源仍可继续。 */
+export function isSharedChannelSession(sessionKey: string): boolean {
+  try {
+    const parts = parseSessionKey(sessionKey)
+    return parts.kind === 'group' || parts.kind === 'channel' || parts.kind === 'direct' && parts.dmScope === 'main'
+  } catch { return false }
 }
 
 function assertTransaction(db: Database.Database): void {

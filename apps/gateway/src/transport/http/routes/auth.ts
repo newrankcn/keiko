@@ -63,8 +63,8 @@ export function registerAuthRoutes(app: FastifyInstance, authService: AuthServic
     async (request, reply): Promise<LoginResponse> => {
       reply.header('Cache-Control', 'no-store')
       const principal = request.authPrincipal
-      if (!principal || principal.kind !== 'gateway-token') {
-        throw Object.assign(new Error('仅允许使用 Gateway Token 初始化首个管理员'), { code: 'PERMISSION_DENIED' })
+      if (!request.bootstrapWithoutCredentials && principal?.kind !== 'gateway-token') {
+        throw Object.assign(new Error('初始化首个管理员仅接受免 Token 建号请求或 Gateway Token'), { code: 'PERMISSION_DENIED' })
       }
       const body = requireJsonObject<Partial<BootstrapAdminInput>>(request.body, ['username', 'nickname', 'password'])
       const result = await authService.bootstrapAdmin(
@@ -73,7 +73,7 @@ export function registerAuthRoutes(app: FastifyInstance, authService: AuthServic
           nickname: body.nickname as string,
           password: body.password as string,
         },
-        principal.userId,
+        principal?.userId ?? 'system:unauthenticated-bootstrap',
       )
       return reply.status(201).send(result)
     },

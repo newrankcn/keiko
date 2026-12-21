@@ -525,7 +525,8 @@ Session 入口能力；由 Gateway 根据当前路由指针计算。
 
 | 字段 | 类型 | 必有 | 说明 |
 | --- | --- | --- | --- |
-| `canStartRun` | `boolean` | 是 | 是否允许 HTTP 发起新 Run；不代表当前空闲 |
+| `canStartRun` | `boolean` | 是 | 是否允许通过 `/runs` 直接创建任务 |
+| `canQueueWebInput` | `boolean` | 否 | 是否允许 Web 在渠道会话通过 `/inputs` 排队续聊 |
 | `canReset` | `boolean` | 是 | 是否允许重置当前主会话 |
 
 源码：[SessionCapabilities](../../../packages/protocol/src/gateway/index.ts)。
@@ -1594,7 +1595,7 @@ Trace 为可重建观察摘要，不代表 Run 的业务状态。
 | 字段 | 类型 | 必有 | 说明 |
 | --- | --- | --- | --- |
 | `averageFirstTokenMs` | `number \| null` | 是 | 从实际模型流调用到首段有效输出的平均毫秒数，不要求具有 token 用量；无有效样本为 null |
-| `tokensPerSecond` | `number \| null` | 是 | 有效成功普通调用的累计输出 token / 同一批调用的累计生成秒数，排除首段等待；缺少用量或有效生成耗时的调用跳过，无有效样本为 null |
+| `tokensPerSecond` | `number \| null` | 是 | 有效成功普通调用的累计输出 token / 同一批调用的累计请求秒数（端到端请求耗时）；缺少用量或有效请求耗时的调用跳过，无有效样本为 null |
 
 源码：[SessionPerformance](../../../packages/protocol/src/domain/trace.ts)。
 
@@ -2118,7 +2119,7 @@ Run 生命周期状态
 
 ## RunExecutionSnapshot
 
-执行来源只包含 local 和 channel。本地来源从 Session 派生，渠道来源从原入站关联派生，包含 `baseSessionKey` 和 `runtimeKey`；runs 表不保存副本。完整判别结构见源码。
+执行来源包括 `local`、`channel` 和 `web`。本地来源从 Session 派生，渠道来源从原收件关联派生，外部会话的 Web 续聊来源从正式送达的输入恢复，包含 `operatorId` 和可选 `targetInboxId`。后者的 `runtimeKey` 使用 `baseSessionKey`。
 
 源码：[RunExecutionSnapshot](../../../packages/protocol/src/domain/session.ts)。
 
@@ -2542,4 +2543,4 @@ Record<string, JsonValue>
 
 源码：[ExtensionHostPhase](../../../packages/protocol/src/extension/runtime.ts)。
 
-渠道消息的内部契约为 `ChannelMessage = ChannelReceivedMessage | ChannelSentMessage`，direction 使用 0/1，具体 17 列字段及状态见[数据库模式](../../database-schema.md#channel_messages)。`eventId` 对入站文本关联统一输入，对 stop 关联取消事件；出站关联生成水位或审批/中断事件，固定控制回执为 null。收发契约不含 content，发送文案在 Worker 临时生成，回执使用 expectedEventId 核对版本；Run 仅在内部执行视图中推导，不在渠道行保存。该契约未新增消息列表 HTTP API；账号聚合仍按输入及文本主回复计数，审批/状态输出不扩大原投递计数口径。
+渠道内部事实分为 `ChannelInboxMessage` 与 `ChannelOutboxMessage`，见[数据库模式](../../database-schema.md#渠道收件发件与序号)。收件 `eventId` 关联统一输入或取消事件；发件 `contentRef` 关联终态、审批或中断事实，`inboxId` 提供原渠道来源。`id` 是主键，`seq` 是每表的持久排序号，`deliveryKey` 负责业务幂等。预览正文不写发件表，没有新增渠道消息列表 API。

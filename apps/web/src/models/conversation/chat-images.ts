@@ -1,14 +1,13 @@
 import type { ImageAttachment } from '@keiko/protocol/domain'
 
-/** 输入区图片草稿；Blob URL 与上传状态仅存在于当前页面，不进入正式消息契约。 */
-export interface DraftImage {
+/** 提交中的图片以原始 File 展示，上传回执只供同会话重试复用。 */
+export interface LocalConversationImage {
   id: string
   file: File
-  previewUrl: string
-  status: 'pending' | 'uploading' | 'uploaded' | 'error'
-  error?: string
   uploaded?: { sessionId: string; attachment: ImageAttachment }
 }
 
-/** 图片上传回调由提交方绑定原草稿；导航后仍可复位被中止的上传状态。 */
-export type ImageProgress = (id: string, patch: Pick<DraftImage, 'status' | 'error' | 'uploaded'>) => void
+/** 输入区持有自己的 Blob URL，清空草稿不会影响已转移到气泡中的 File。 */
+export interface DraftImage extends Pick<LocalConversationImage, 'id' | 'file'> {
+  previewUrl: string
+}

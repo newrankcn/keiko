@@ -78,6 +78,8 @@ export interface ToolInvocationRecord {
 /** 对话投影的一次 Run 原始事实；调用方不得将这些记录重新送入执行器。 */
 export interface ConversationRunSource {
   run: Run
+  /** 此轮 Web 回答的发件回执，同对话页在一个事务内读取。 */
+  reply?: import('../domain/session-input.js').WebReplyStatus
   messages: readonly Message[]
   events: readonly RunEvent[]
   tools: readonly ToolInvocationRecord[]
@@ -136,7 +138,8 @@ export interface SessionStore {
   }): Promise<{ session: Session; created: boolean }>
   /** 同键跨 Agent / 路由查询；清理未结束时拒绝重建，不返回已删除实体。 */
   getSessionByCreationKey(keyHash: string): Promise<Session | null>
-  getSession(id: string): Promise<Session | null>
+  /** 已知归属时只读取指定 Agent；未提供时沿公开 ID 验证全局归属。 */
+  getSession(id: string, agentId?: string): Promise<Session | null>
   /** 按稳定 SessionKey 查询当前实体；指针为空不回退历史，本地一次性路由直接查实体。 */
   getSessionByKey(sessionKey: SessionKey): Promise<Session | null>
   /** 按创建时间倒序返回全部 Session；用于与工作目录解耦的新式客户端。 */
@@ -144,7 +147,7 @@ export interface SessionStore {
   /** 按实体 ID 聚合历史与活动状态；同一路由的历史实体可单独清理。 */
   listSessionSummaries(projectId?: string): Promise<readonly SessionSummary[]>
   /** 校验不可执行状态；到期后由宿主原子冻结，抛出 SESSION_EXPIRED。 */
-  assertSessionUsable(sessionId: string): Promise<void>
+  assertSessionUsable(sessionId: string, agentId?: string): Promise<void>
   /**
    * 更新会话元数据与偏好，不存在返回 null；权限可运行中切换并原子保存审计，其他执行偏好仍要求空闲。
    * @throws RESOURCE_VERSION_CONFLICT | SESSION_BUSY
@@ -170,6 +173,8 @@ export interface SessionStore {
     config: RunExecutionConfig
     userMessage: Message
     createdEvent: RunEvent
+    /** 持久输入开始准备 Run 时捕获的认领版本。 */
+    inputRevision?: number
     /** 项目目录准备值，仅用于提交前检查；不写入 Run。 */
     projectDirectory?: ProjectDirectoryBinding
   }): Promise<Run>
@@ -186,9 +191,9 @@ export interface SessionStore {
   getRunReopen(runId: string): Promise<RunEvent<RunReopenedEventData> | null>
   /** 最近一次取消意图事实；首次登记后不再覆盖，用于取消终态与事件时间线。 */
   getRunCancelRequest(runId: string): Promise<RunEvent<RunCancelRequestedEventData> | null>
-  getRun(id: string): Promise<Run | null>
+  getRun(id: string, agentId?: string): Promise<Run | null>
   /** 查询指定 Session 对应会话的活动 Run。 */
-  getActiveRunBySession(sessionId: string): Promise<Run | null>
+  getActiveRunBySession(sessionId: string, agentId?: string): Promise<Run | null>
   listActiveRuns(): Promise<readonly Run[]>
 
   /**
@@ -293,7 +298,7 @@ export interface SessionStore {
   getApproval(id: string): Promise<Approval | null>
   getApprovalByToolCall(runId: string, toolCallId: string): Promise<Approval | null>
   getPendingApprovalByToolCall(runId: string, toolCallId: string): Promise<Approval | null>
-  getPendingApprovalByRun(runId: string): Promise<Approval | null>
+  getPendingApprovalByRun(runId: string, agentId?: string): Promise<Approval | null>
   listApprovalsByRun(runId: string): Promise<readonly Approval[]>
   /** 当前模式重新变为 Auto 时恢复被 Full 取代的原审批；保留身份、参数和原有效期。 */
   restoreSupersededApprovalAtomic(approvalId: string, timestamp: string): Promise<Approval | null>
@@ -304,11 +309,13 @@ export interface SessionStore {
    * @returns 本次实际从 pending 转为 cancelled 的审批记录
    */
   cancelPendingApprovalsAtomic(runId: string, resolvedAt: string): Promise<readonly Approval[]>
+  /** 外部回调可传入事务内准入复核；回调已失效时返回 null。 */
   resolveApprovalAtomic(params: {
     approvalId: string
     decision: ApprovalDecision
     resolvedAt: string
     event: RunEvent
+    isCurrent?: () => boolean
   }): Promise<Approval | null>
 
   // --- Events (SSE 续读与持久化) ---
@@ -319,7 +326,7 @@ export interface SessionStore {
   subscribeEvents(agentId: string, listener: () => void): () => void
   /** 原子追加一次 Skill 加载事实；终态、取消或同 Bundle 重复加载时返回 false。 */
   appendSkillLoadedOnce(runId: string, data: SkillLoadedEventData, timestamp: string): Promise<boolean>
-  getEvents(runId: string, afterSeq?: number, limit?: number): Promise<readonly RunEvent[]>
+  getEvents(runId: string, afterSeq?: number, limit?: number, agentId?: string): Promise<readonly RunEvent[]>
   getLastEventSeq(runId: string): Promise<number>
   /** 读取最近宿主观察提示用于恢复 Link；缺失返回 undefined，不访问观察库。 */
   getRunObservation(runId: string): Promise<import('../domain/trace.js').TelemetryContext | undefined>

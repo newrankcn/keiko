@@ -8,6 +8,8 @@ import {
   normalizeAgentId,
   type Project,
   type UpdateProjectInput,
+  type ChannelAccount,
+  type SyncChannelAccountRegistryInput,
 } from '@keiko/protocol'
 import type { StorageInstanceLock } from '../instance-lock.js'
 import type { StoragePaths } from '../storage-path.js'
@@ -20,6 +22,72 @@ type GlobalDatabase = BetterSQLite3Database<typeof globalDatabaseSchema>
 
 /** 保存共享资源与扩展控制事实的全局连接；调用方必须先持有存储集合锁。 */
 export class SqliteGlobalStore {
+  /** 列出持久账号身份；Secret 与瞬时连接状态不从全局注册表读取。 */
+  async listChannelAccounts(): Promise<readonly ChannelAccount[]> {
+    const rows = this.sqlite.prepare('SELECT channel_type AS channelType, account_id AS accountId, status, created_at AS createdAt, retired_at AS retiredAt FROM channel_accounts ORDER BY channel_type, account_id').all() as Array<Record<string, unknown>>
+    return rows.map((row) => {
+      if (typeof row.channelType !== 'string' || !row.channelType || typeof row.accountId !== 'string' || !row.accountId ||
+          !['active', 'disabled', 'retired'].includes(String(row.status)) || typeof row.createdAt !== 'string' ||
+          !(row.retiredAt === null || typeof row.retiredAt === 'string') ||
+          (row.status === 'retired') !== (row.retiredAt !== null)) {
+        throw Object.assign(new Error('Channel account registry contains an invalid row'), { code: 'STORAGE_CONSISTENCY_ERROR' })
+      }
+      return { channelType: row.channelType, accountId: row.accountId, status: row.status as ChannelAccount['status'],
+        createdAt: row.createdAt, retiredAt: row.retiredAt as string | null }
+    })
+  }
+
+  /** 把当前配置、历史收件身份与全局注册表对齐；退役 ID 永不重新激活。 */
+  syncChannelAccountRegistry(input: SyncChannelAccountRegistryInput): void {
+    this.sqlite.transaction(() => {
+      const configured = new Map<string, SyncChannelAccountRegistryInput['configured'][number]>()
+      for (const account of input.configured) {
+        const key = channelAccountKey(account.channelType, account.accountId)
+        if (!account.channelType || !account.accountId || configured.has(key)) {
+          throw Object.assign(new Error('Channel account configuration contains an invalid or duplicate identity'), { code: 'STORAGE_CONSISTENCY_ERROR' })
+        }
+        configured.set(key, account)
+      }
+      const existing = this.sqlite.prepare('SELECT channel_type AS channelType, account_id AS accountId, status FROM channel_accounts').all() as Array<{
+        channelType: string; accountId: string; status: ChannelAccount['status']
+      }>
+      const known = new Set(existing.map((account) => channelAccountKey(account.channelType, account.accountId)))
+      const update = this.sqlite.prepare('UPDATE channel_accounts SET status = ?, retired_at = ? WHERE channel_type = ? AND account_id = ?')
+      const insert = this.sqlite.prepare('INSERT INTO channel_accounts (channel_type, account_id, status, created_at, retired_at) VALUES (?, ?, ?, ?, ?)')
+      for (const account of existing) {
+        const key = channelAccountKey(account.channelType, account.accountId)
+        const desired = configured.get(key)
+        if (!desired) {
+          if (account.status !== 'retired') update.run('retired', input.updatedAt, account.channelType, account.accountId)
+          continue
+        }
+        if (account.status === 'retired') {
+          throw Object.assign(new Error('Retired channel account IDs cannot be reused'), { code: 'CHANNEL_ACCOUNT_ID_RETIRED' })
+        }
+        if (account.status !== desired.status) update.run(desired.status, null, account.channelType, account.accountId)
+      }
+      for (const account of configured.values()) {
+        const key = channelAccountKey(account.channelType, account.accountId)
+        if (!known.has(key)) insert.run(account.channelType, account.accountId, account.status, input.updatedAt, null)
+      }
+      for (const account of input.historical) {
+        const key = channelAccountKey(account.channelType, account.accountId)
+        if (!account.channelType || !account.accountId || known.has(key) || configured.has(key)) continue
+        insert.run(account.channelType, account.accountId, 'retired', input.updatedAt, input.updatedAt)
+        known.add(key)
+      }
+    }).immediate()
+  }
+
+  /** 已退役账号不能用原本地 ID 再创建；调用方须分配新账号 ID。 */
+  assertChannelAccountAvailable(channelType: string, accountId: string): void {
+    const row = this.sqlite.prepare('SELECT status FROM channel_accounts WHERE channel_type = ? AND account_id = ?')
+      .get(channelType, accountId) as { status: string } | undefined
+    if (row?.status === 'retired') {
+      throw Object.assign(new Error('已退役的渠道账号 ID 不能复用，请创建新账号'), { code: 'CHANNEL_ACCOUNT_ID_RETIRED' })
+    }
+  }
+
   /** 按扩展 ID 读取安装事实；version 取自独立列，不由期望配置或运行实例推断。 */
   listExtensions(): ExtensionRecord[] {
     const rows = this.sqlite.prepare('SELECT extension_id AS extensionId, version, record FROM extensions ORDER BY extension_id').all() as {
@@ -178,6 +246,8 @@ export class SqliteGlobalStore {
     this.closed = true
   }
 }
+
+function channelAccountKey(channelType: string, accountId: string): string { return JSON.stringify([channelType, accountId]) }
 
 /** 将项目行映射为对外契约，可空字段统一省略，version 映射为不透明 revision。 */
 function mapProject(row: typeof projects.$inferSelect): Project {

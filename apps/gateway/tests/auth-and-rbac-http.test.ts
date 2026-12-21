@@ -172,8 +172,9 @@ function createFakeDeps(options: {
   } as unknown as TaskRuntime
 
   const inputs = {
-    snapshot: async (sessionId: string) => ({ sessionId, revision: 1, activeRunId: null, pausedReason: null, items: [] }),
-    submit: async () => 'input_test_1',
+    snapshot: async (sessionId: string) => ({ sessionId, revision: 1, activeRunId: null, pausedReason: null, inputs: [] }),
+    submit: vi.fn(async () => 'input_test_1'),
+    replyTargets: vi.fn(async () => []),
     edit: async () => undefined,
     cancel: async () => undefined,
     steer: async () => undefined,
@@ -479,6 +480,93 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(fixture.browser.state.viewerCount).toBe(0)
     const stopped = await request('stop', 'POST', admin.token)
     expect(stopped.json().data.status).toBe('stopped')
+  })
+
+  // 注入请求使用固定监听端口，不需要启动 HTTP 监听器。
+  async function setupBootstrapServer() {
+    const env = createFakeDeps()
+    const app = await buildServer({
+      ...env.serverDeps,
+      gatewayAccess: { basePath: '/keiko', controlUi: { allowedOrigins: ['https://console.example'] } },
+      getGatewayStatus: () => ({
+        instanceId: 'inst-rbac-test', pid: process.pid, version: '0.2.20', protocolVersion: 3,
+        host: '127.0.0.1', port: 16369, state: 'ready', startedAt: new Date(0).toISOString(),
+        dataRoot: env.dir, homeDirectory: env.dir, executable: process.execPath, capabilities: ['user-auth'],
+      }),
+    })
+    cleanups.push(async () => {
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+    })
+    const headers = { host: '127.0.0.1:16369', origin: 'http://127.0.0.1:16369', 'x-keiko-client': 'web' }
+    const payload = { username: 'admin', nickname: '管理员', password: 'AdminPassword123' }
+    const bootstrap = (requestHeaders: Record<string, string>, remoteAddress = '127.0.0.1', account = payload) =>
+      app.inject({ method: 'POST', url: '/keiko/v1/auth/bootstrap', headers: requestHeaders, remoteAddress, payload: account })
+    return { app, headers, payload, bootstrap, store: env.rbacStore }
+  }
+
+  it('allows only one concurrent local bootstrap, issuing a usable admin JWT without a Gateway Token', async () => {
+    const { app, headers, payload, bootstrap, store } = await setupBootstrapServer()
+    const me = (token?: string) => app.inject({
+      method: 'GET', url: '/keiko/v1/auth/me', headers: token ? { ...headers, authorization: 'Bearer ' + token } : headers,
+    })
+    expect((await me()).statusCode).toBe(401)
+    const weak = await bootstrap(headers, '127.0.0.1', { ...payload, password: 'short' })
+    expect(weak.statusCode).toBe(400)
+    expect(weak.json().code).toBe(52315)
+    const results = await Promise.all([
+      bootstrap(headers),
+      bootstrap(headers, '127.0.0.1', { ...payload, username: 'second' }),
+    ])
+    expect(results.map(result => result.statusCode).sort()).toEqual([201, 409])
+    expect(results.find(result => result.statusCode === 409)!.json().code).toBe(52305)
+    const login = results.find(result => result.statusCode === 201)!.json().data as LoginResponse
+    expect(login.principal).toMatchObject({ kind: 'user', isAdmin: true })
+    expect((await me(login.token)).json().data.principal).toEqual(login.principal)
+    expect((await me()).statusCode).toBe(401)
+    expect((await bootstrap(headers)).statusCode).toBe(409)
+    expect((await bootstrap({ ...headers, authorization: 'Bearer ' + login.token })).statusCode).toBe(403)
+    expect(store.countUsers()).toBe(1)
+  })
+
+  it('allows remote unauthenticated bootstrap across CORS and proxies while validating any supplied bearer', async () => {
+    const { app, headers, bootstrap, store } = await setupBootstrapServer()
+    const remote = '192.0.2.10'
+    const remoteHeaders = {
+      ...headers,
+      host: 'gateway.example:16369',
+      origin: 'https://untrusted.example',
+      'x-forwarded-for': remote,
+      forwarded: 'for=' + remote,
+    }
+    const preflight = await app.inject({
+      method: 'OPTIONS', url: '/keiko/v1/auth/bootstrap', remoteAddress: remote,
+      headers: {
+        host: 'gateway.example:16369', origin: 'https://untrusted.example',
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'content-type,x-keiko-client',
+      },
+    })
+    expect(preflight.statusCode).toBe(204)
+    expect(preflight.headers['access-control-allow-origin']).toBe('https://untrusted.example')
+
+    const created = await bootstrap(remoteHeaders, remote)
+    expect(created.statusCode).toBe(201)
+    expect(store.countUsers()).toBe(1)
+    expect((await bootstrap(remoteHeaders, remote)).statusCode).toBe(409)
+    expect((await bootstrap({ ...headers, authorization: 'Bearer invalid' }, remote)).statusCode).toBe(401)
+    expect((await app.inject({
+      method: 'GET', url: '/keiko/v1/auth/me',
+      headers: { host: 'gateway.example:16369', origin: 'https://console.example', 'x-keiko-client': 'web' },
+      remoteAddress: remote,
+    })).statusCode).toBe(401)
+
+    const originless = await setupBootstrapServer()
+    const originlessResult = await originless.bootstrap(
+      { host: 'remote.gateway.example:16369', 'x-forwarded-for': remote }, remote,
+    )
+    expect(originlessResult.statusCode).toBe(201)
   })
 
   it('supports bootstrap, HS256 JWT login, immediate revocation, API key redaction, and full_access guard', async () => {
@@ -788,6 +876,21 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     })
     expect(explicitAutoCreate.statusCode).toBe(201)
     const memberSessionId = explicitAutoCreate.json().data.session.id as string
+
+    // 仅有 chat:write 可在 Web 续聊，附带同步目标需要额外授权，来源只取认证主体。
+    const targetsUrl = '/v1/sessions/chan-session/reply-targets'
+    expect((await app.inject({ method: 'GET', url: targetsUrl, headers: { authorization: `Bearer ${memberJwt}` } })).statusCode).toBe(403)
+    expect((await app.inject({ method: 'GET', url: targetsUrl, headers: { authorization: `Bearer ${adminJwt}` } })).statusCode).toBe(200)
+    const submit = (jwt: string, payload: Record<string, string>) => app.inject({
+      method: 'POST', url: '/v1/sessions/chan-session/inputs', payload,
+      headers: { authorization: `Bearer ${jwt}`, 'idempotency-key': 'web-1' },
+    })
+    expect((await submit(memberJwt, { input: '继续', targetInboxId: 'in-1' })).statusCode).toBe(403)
+    expect((await submit(memberJwt, { input: '继续' })).statusCode).toBe(202)
+    expect((await submit(adminJwt, { input: '继续', operatorId: 'other' })).statusCode).toBe(400)
+    expect((await submit(adminJwt, { input: '继续', targetInboxId: 'in-1' })).statusCode).toBe(202)
+    expect(env.serverDeps.inputs.submit).toHaveBeenLastCalledWith('chan-session', expect.objectContaining({ input: '继续' }), 'web-1',
+      { kind: 'web', operatorId: bootRes.json<{ data: LoginResponse }>().data.principal.userId, targetInboxId: 'in-1' })
 
     const revertToInherit = await app.inject({
       method: 'POST',

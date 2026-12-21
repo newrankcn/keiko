@@ -29,6 +29,7 @@ const DEFAULT_CALLBACK_LIMIT = 1_000
 const DEFAULT_CALLBACK_BYTES = 8 * 1024 * 1024
 const DEFAULT_CALLBACK_TTL_MS = 5 * 60 * 1_000
 const DEFAULT_ACK_TIMEOUT_MS = 4_800
+const CANDIDATE_AUTH_TIMEOUT_MS = 12_000
 const PASSIVE_MAX_BYTES = 20_000
 const ACTIVE_MAX_BYTES = 4_000
 const REASONING_TRUNCATION_NOTICE = '\n\n（思考内容已截断）'
@@ -182,15 +183,17 @@ export class WecomChannelAdapter implements ChannelAdapter {
   private client?: WecomSdkClient
   private consumer?: ChannelInboundConsumer
   private verifyIdentity?: ChannelIdentityVerifier
+  private candidateAuth?: { resolve: () => void; reject: (error: Error) => void }
   private cleanupTimer?: NodeJS.Timeout
   private identityRetryTimer?: NodeJS.Timeout
   private identityRetryAttempt = 0
   private callbackBytes = 0
   private generation = 0
+  private listenerVersion = 0
   private accepting = false
   private started = false
   private stopped = false
-  private identityVerified = false
+  private identityState: 'unverified' | 'verifying' | 'verified' = 'unverified'
   private hasUnrecoveredError = false
   private lastAuthErrorDetail?: string
   private lastTransportErrorDetail?: string
@@ -223,10 +226,34 @@ export class WecomChannelAdapter implements ChannelAdapter {
     consumer: ChannelInboundConsumer,
     verifyIdentity: ChannelIdentityVerifier,
   ): Promise<void> {
+    await this.connect(consumer, verifyIdentity)
+  }
+
+  /** 单独认证新的 Bot；等待期间忽略入站、欢迎语和审批回调。 */
+  async prepare(verifyIdentity: ChannelIdentityVerifier): Promise<void> {
+    if (this.started) throw Object.assign(new Error('Candidate is already started'), { code: 'CHANNEL_ACCOUNT_BUSY' })
+    const authenticated = new Promise<void>((resolve, reject) => { this.candidateAuth = { resolve, reject } })
+    try {
+      await withTimeout(Promise.all([this.connect(undefined, verifyIdentity), authenticated]), CANDIDATE_AUTH_TIMEOUT_MS)
+      if (this.status.status !== 'connected') throw new Error('Candidate disconnected')
+    } catch {
+      await this.stop()
+      throw Object.assign(new Error('新机器人未通过企业微信认证，原账号配置未切换'), { code: 'CHANNEL_AUTH_FAILED' })
+    } finally { this.candidateAuth = undefined }
+  }
+
+  /** 复用已认证连接；候选阶段的消息没有被缓存或受理。 */
+  activate(consumer: ChannelInboundConsumer): void {
+    if (!this.started || this.stopped) throw Object.assign(new Error('Candidate is not running'), { code: 'CHANNEL_CONNECTION_FAILED' })
+    this.consumer = consumer
+    this.accepting = true
+  }
+
+  private async connect(consumer: ChannelInboundConsumer | undefined, verifyIdentity: ChannelIdentityVerifier): Promise<void> {
     if (this.started) return
     this.started = true
     this.stopped = false
-    this.accepting = true
+    this.accepting = Boolean(consumer)
     this.identityRetryAttempt = 0
     this.hasUnrecoveredError = false
     this.lastAuthErrorDetail = undefined
@@ -237,12 +264,15 @@ export class WecomChannelAdapter implements ChannelAdapter {
     this.status = { status: 'connecting' }
     this.onConnectionEvent('connecting')
     try {
-      this.client = await this.clientFactory({
+      const generation = this.generation
+      const client = await this.clientFactory({
         botId: this.botId,
         secret: this.secret,
         wsUrl: this.endpoint,
         logger: createRedactedSdkLogger(this.onIngressLogEvent),
       })
+      if (this.stopped || generation !== this.generation) { await client.disconnect(); return }
+      this.client = client
       this.bindEvents(this.client)
       this.cleanupTimer = setInterval(
         () => this.pruneExpiredContexts(),
@@ -250,11 +280,14 @@ export class WecomChannelAdapter implements ChannelAdapter {
       )
       this.cleanupTimer.unref?.()
       this.track(Promise.resolve(this.client.connect()).catch((error) => {
+        if (this.client !== client || this.stopped) return
         const classified = this.classifySdkError(error)
+        this.candidateAuth?.reject(Object.assign(new Error(classified.code), { code: classified.code }))
         this.recordError(classified.code, 'degraded', classified.detail)
       }))
     } catch (error) {
       const classified = this.classifySdkError(error)
+      this.candidateAuth?.reject(Object.assign(new Error(classified.code), { code: classified.code }))
       this.recordError(classified.code, 'degraded', classified.detail)
       await this.disconnectClient()
     }
@@ -306,7 +339,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
       if (message.deliveryPolicy === 'passive_only') {
         return { success: true, mode: 'skipped' }
       }
-      if (!this.identityVerified || !this.client?.isConnected) {
+      if (this.identityState !== 'verified' || !this.client?.isConnected) {
         return failedReceipt('active', 'CHANNEL_CONNECTION_FAILED')
       }
       try {
@@ -345,8 +378,9 @@ export class WecomChannelAdapter implements ChannelAdapter {
   async stop(): Promise<void> {
     if (this.stopped && !this.started) return
     this.stopped = true
+    this.generation += 1
     this.accepting = false
-    this.identityVerified = false
+    this.identityState = 'unverified'
     this.hasUnrecoveredError = false
     this.lastAuthErrorDetail = undefined
     this.lastTransportErrorDetail = undefined
@@ -369,7 +403,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
   private bindEvents(client: WecomSdkClient): void {
     this.listen('authenticated', () => this.track(this.handleAuthenticated()))
     this.listen('connected', () => {
-      if (!this.identityVerified) this.status = { ...this.status, status: 'connecting' }
+      if (this.identityState !== 'verified') this.status = { ...this.status, status: 'connecting' }
       this.onConnectionEvent('transport_connected')
     })
     this.listen('reconnecting', () => {
@@ -386,6 +420,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
     this.listen('error', (error) => {
       const classified = this.classifySdkError(error)
       this.invalidateConnection('degraded', classified.code, classified.detail)
+      if (classified.code === 'CHANNEL_AUTH_FAILED') this.candidateAuth?.reject(new Error(classified.code))
     })
     this.listen('message', (frame) => this.handleFrame(frame))
     this.listen('event', (frame) => this.handleGenericEvent(frame))
@@ -406,10 +441,16 @@ export class WecomChannelAdapter implements ChannelAdapter {
   }
 
   private listen(event: string, listener: WecomEventListener): void {
-    this.listeners.push([event, listener])
+    const client = this.client
+    const version = this.listenerVersion
+    this.listeners.push([event, (...args) => {
+      // SDK 每次 WebSocket 重连先移除旧 socket 监听器；这里另隔离旧 SDK 客户端及重装前的回调。
+      if (this.client === client && !this.stopped && this.listenerVersion === version) listener(...args)
+    }])
   }
 
   private unbindEvents(): void {
+    this.listenerVersion += 1
     const client = this.client
     if (!client) return
     for (const [event, listener] of this.listeners) {
@@ -419,18 +460,20 @@ export class WecomChannelAdapter implements ChannelAdapter {
     this.listeners = []
   }
 
+  /** 同一连接只核验一次，核验成功后按到达顺序分发等待中的有效消息帧。 */
   private async handleAuthenticated(): Promise<void> {
+    if (this.identityState !== 'unverified') return
     const generation = this.generation
-    this.identityVerified = false
+    this.identityState = 'verifying'
     try {
       await this.verifyIdentity?.({
         channelType: this.channelType,
         accountId: this.accountId,
-        providerScope: this.endpoint,
         providerAccountId: this.botId,
       })
       if (this.stopped || generation !== this.generation) return
-      this.identityVerified = true
+      const buffered = [...this.pendingFrames]
+      this.identityState = 'verified'
       this.identityRetryAttempt = 0
       this.hasUnrecoveredError = false
       this.lastAuthErrorDetail = undefined
@@ -440,10 +483,11 @@ export class WecomChannelAdapter implements ChannelAdapter {
         status: 'connected',
         lastConnectedAt: this.now().toISOString(),
       }
+      this.candidateAuth?.resolve()
       this.onConnectionEvent('authenticated')
-      for (const context of [...this.pendingFrames]) {
+      for (const context of buffered) {
         if (context.kind === 'approval') continue
-        if (context.generation !== generation || !this.accepting) {
+        if (!this.accepting || !this.isUsableContext(context)) {
           this.pendingFrames.delete(context)
           this.releaseContextBytes(context)
           continue
@@ -452,7 +496,9 @@ export class WecomChannelAdapter implements ChannelAdapter {
       }
     } catch (error) {
       if (generation !== this.generation) return
+      this.identityState = 'unverified'
       const code = stableCode(error, 'CHANNEL_CONNECTION_FAILED')
+      this.candidateAuth?.reject(Object.assign(new Error(code), { code }))
       const permanent = code === 'CHANNEL_ACCOUNT_IDENTITY_MISMATCH'
       const detail = permanent
         ? '当前认证身份与已保存的机器人配置不一致，请检查账号配置'
@@ -465,16 +511,16 @@ export class WecomChannelAdapter implements ChannelAdapter {
     }
   }
 
+  /** 仅普通连接在 SDK 认证后等待宿主核验时暂存消息，候选连接尚未开放接收。 */
   private handleFrame(frame: unknown): void {
-    if (!this.accepting || this.stopped) return
+    if (!this.accepting || this.stopped || this.identityState === 'unverified') return
     this.onIngressLogEvent('adapter_frame_received')
     const context = this.reserveFrame(frame)
     if (!context) {
       this.emitDiagnostic('CHANNEL_CALLBACK_CACHE_FULL')
       return
     }
-    if (!this.identityVerified) return
-    this.dispatchFrame(context)
+    if (this.identityState === 'verified') this.dispatchFrame(context)
   }
 
   private dispatchFrame(context: ReplyContext): void {
@@ -496,11 +542,25 @@ export class WecomChannelAdapter implements ChannelAdapter {
     const messageId = message.externalMessageId
     const task = (async () => {
       try {
-        const receipt = await this.consumer!(message)
+        const receipt = await this.consumer!(message, () => this.accepting && !this.stopped && this.isUsableContext(context))
+        if (receipt.passiveNotice && receipt.retainReplyContext && this.accepting && this.isUsableContext(context)) {
+          const notice: ChannelOutboundMessage = {
+            kind: 'status', channelType: this.channelType, accountId: this.accountId,
+            externalMessageId: message.externalMessageId, peer: message.peer,
+            messageId: `notice_${message.externalMessageId}`, replyContext: true, content: receipt.passiveNotice,
+            deliveryPolicy: 'passive_only', finish: true,
+          }
+          try { await this.deliverPassive(notice, context) }
+          finally {
+            this.pendingFrames.delete(context)
+            this.releaseContextBytes(context)
+          }
+          return
+        }
         if (
           receipt.retainReplyContext &&
           !this.stopped &&
-          this.identityVerified &&
+          this.identityState === 'verified' &&
           context.generation === this.generation &&
           context.expiresAt > this.now().getTime() &&
           !this.contexts.has(messageId)
@@ -537,20 +597,18 @@ export class WecomChannelAdapter implements ChannelAdapter {
         ),
         this.ackTimeoutMs,
       )
-      if (!this.isUsableContext(context)) {
-        this.removeContext(message.externalMessageId)
-        return failedReceipt('passive', 'CHANNEL_REPLY_OUTCOME_UNKNOWN')
-      }
       if (isRejectedAck(response)) {
+        if (message.kind === 'stream_update') this.removeContext(message.externalMessageId, context)
         return failedReceipt('passive', 'CHANNEL_REPLY_REJECTED')
       }
-      if (message.finish) this.removeContext(message.externalMessageId)
-      return { success: true, mode: 'passive' }
+      if (message.finish) this.removeContext(message.externalMessageId, context)
+      return { success: true, mode: 'passive', ...externalReceipt(response) }
     } catch (error) {
       if (isRejectedAck(error)) {
+        if (message.kind === 'stream_update') this.removeContext(message.externalMessageId, context)
         return failedReceipt('passive', 'CHANNEL_REPLY_REJECTED')
       }
-      this.removeContext(message.externalMessageId)
+      this.removeContext(message.externalMessageId, context)
       return failedReceipt(
         'passive',
         error === ACK_TIMEOUT ? 'CHANNEL_REPLY_ACK_TIMEOUT' : 'CHANNEL_REPLY_OUTCOME_UNKNOWN',
@@ -572,7 +630,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
       this.emitDiagnostic('CHANNEL_EVENT_IGNORED')
       return
     }
-    if (!this.accepting || !this.identityVerified || !this.client?.isConnected) return
+    if (!this.accepting || this.identityState !== 'verified' || !this.client?.isConnected) return
     let callback: ReturnType<typeof parseApprovalCallback>
     try {
       callback = parseApprovalCallback(frame, this.botId, this.accountId)
@@ -626,7 +684,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
   }
 
   private async handleWelcome(frame: unknown): Promise<void> {
-    if (!this.accepting || !this.identityVerified || !this.welcomeMessage) return
+    if (!this.accepting || this.identityState !== 'verified' || !this.welcomeMessage) return
     let identity: { peer: ChannelPeer; senderId: string }
     try {
       identity = parseWecomEnterChatPeer(extractBody(frame), this.botId)
@@ -694,7 +752,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
 
   private isUsableContext(context: ReplyContext): boolean {
     return Boolean(
-      this.identityVerified &&
+      !context.released && this.identityState === 'verified' &&
       this.client?.isConnected &&
       context.generation === this.generation &&
       context.expiresAt > this.now().getTime(),
@@ -714,9 +772,9 @@ export class WecomChannelAdapter implements ChannelAdapter {
     }
   }
 
-  private removeContext(messageId: string): void {
+  private removeContext(messageId: string, expected?: ReplyContext): void {
     const context = this.contexts.get(messageId)
-    if (!context) return
+    if (!context || (expected && expected !== context)) return
     this.contexts.delete(messageId)
     this.releaseContextBytes(context)
   }
@@ -745,7 +803,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
     preserveExistingError = false,
   ): void {
     this.generation += 1
-    this.identityVerified = false
+    this.identityState = 'unverified'
     this.clearAllContexts()
     if (preserveExistingError && this.hasUnrecoveredError && this.status.lastErrorCode) {
       const nextDetail = this.status.lastErrorMessage ?? detail

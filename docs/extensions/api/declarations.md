@@ -2130,6 +2130,7 @@ type SetAgentAccessModeInput = UpdateAgentAccessModeInput
 | `expectedRevision` | `string` |  |
 | `configuration` | `WecomChannelSetting` |  |
 | `bindings` | `ChannelBindingSetting[]` |  |
+| `replacement?` | `{ accountId: string; secret: string } &#124; undefined` | 更换该账号的 Bot ID 时使用；先验证新凭据，成功后由 Gateway 分配新的账号 ID。 |
 
 ### UpdateWecomChannelCredentialInput
 

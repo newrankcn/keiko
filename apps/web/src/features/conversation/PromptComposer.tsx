@@ -1,13 +1,13 @@
-import { getModelThinkingLevels, getDefaultThinkingLevel, parsePlanCommand, assertContentReferenceCommand, type ContentReference, type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
+import { getModelThinkingLevels, getDefaultThinkingLevel, parsePlanCommand, assertContentReferenceCommand, canSyncWebReply, type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
 import { ContentReferenceCards } from './ContentReferences.js'
 import { PromptModelMenu } from './PromptModelMenu.js'
 import { appStore } from '../../models/workspace/app-store.js'
 import { useStore } from 'zustand'
 import { EMPTY_PROMPT_DRAFT, promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
-import React, { useState, useRef, useEffect, useMemo } from 'react'
+import React, { useState, useRef, useEffect, useLayoutEffect, useMemo } from 'react'
 import type { CHAT_IMAGE_LIMITS } from '@keiko/protocol/domain'
 import type { GitStatus } from '@keiko/protocol/gateway'
-import type { DraftImage, ImageProgress } from '../../models/conversation/chat-images.js'
+import type { ConversationDraftSubmission } from './useConversationSubmission.js'
 import { createUuid } from '../../ui/uuid.js'
 import { gatewayClient } from '../../models/gateway/api.js'
 import {
@@ -32,8 +32,7 @@ import { FileMentionMenu } from './FileMentionMenu.js'
 import { useSlashCommands } from './useSlashCommands.js'
 import { SlashCommandMenu } from './SlashCommandMenu.js'
 import { PromptAddMenu } from './PromptAddMenu.js'
-import { Attachment, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentGroup, AttachmentMedia, AttachmentTitle } from '../../ui/attachment.js'
-import type { AttachmentState } from '../../ui/attachment.js'
+import { Attachment, AttachmentActions, AttachmentContent, AttachmentGroup, AttachmentMedia, AttachmentTitle } from '../../ui/attachment.js'
 import { Badge } from '../../ui/badge.js'
 import { ImagePreview } from '../../ui/ImagePreview.js'
 import { Textarea } from '../../ui/textarea.js'
@@ -59,10 +58,14 @@ interface PromptComposerProps {
   /** 在原输入卡片内展示答题正文；普通草稿独立保留，权限仍可运行中切换。 */
   questionContent?: React.ReactNode
   queueContent?: React.ReactNode
+  replyControl?: React.ReactNode
+  directoryDisabled?: boolean
   supportsImages?: boolean
   modelSupportsImages?: boolean
   disabled?: boolean
   disabledReason?: string
+  /** 后台同步会话状态期间仅阻止发送，保持输入框可编辑且不插入提示行导致布局抖动。 */
+  isSyncing?: boolean
   isRunning?: boolean
   isGatewayHealthy?: boolean
   onRetryHealthCheck?: () => void
@@ -108,13 +111,15 @@ interface PromptComposerProps {
   workspaceRoots?: readonly FileRootDescriptor[]
   /** 点击多仓分支概览中的某个文件夹时，打开并定位到右侧 Git 侧栏对应仓库。 */
   onFocusGitRoot?: (rootPath: string) => void
+  /** 仅在工作台已解析出目标会话或草稿的目录与授权上下文后查询分支。 */
+  gitStatusTargetReady: boolean
   /** 外部 Git 写操作完成后递增，用于刷新分支显示。 */
   gitRefreshKey?: number
   isPickingDirectory?: boolean
   onWorkDirectoryChange: (path: string | null, projectId?: string) => void
   onPickDirectory: () => Promise<void>
   onSaveProject?: () => void
-  onSubmit: (text: string, workDirectory: string | null, images?: readonly DraftImage[], onProgress?: ImageProgress, onSessionCreated?: (id: string) => void, thinkingLevel?: ThinkingLevel, references?: readonly ContentReference[]) => Promise<boolean>
+  onSubmit: (submission: ConversationDraftSubmission) => Promise<boolean>
 }
 
 /** 将只读 Git 状态格式化为底部状态栏展示文案。 */
@@ -154,10 +159,13 @@ export function PromptComposer({
   inputRef,
   questionContent,
   queueContent,
+  replyControl,
+  directoryDisabled = false,
   supportsImages = false,
   modelSupportsImages,
   disabled: composerDisabled = false,
   disabledReason,
+  isSyncing = false,
   isRunning = false,
   isGatewayHealthy = true,
   onRetryHealthCheck,
@@ -189,6 +197,7 @@ export function PromptComposer({
   workspace,
   workspaceRoots,
   onFocusGitRoot,
+  gitStatusTargetReady,
   gitRefreshKey = 0,
   isPickingDirectory = false,
   onWorkDirectoryChange,
@@ -231,7 +240,7 @@ export function PromptComposer({
     if ([...previous.map((image) => image.file), ...files].reduce((sum, file) => sum + file.size, 0) > imageLimits.maxTotalBytes) {
       setImageError('每条消息的图片合计不能超过 20 MiB'); return
     }
-    const next = [...previous, ...files.map((file) => ({ id: createUuid(), file, previewUrl: URL.createObjectURL(file), status: 'pending' as const }))]
+    const next = [...previous, ...files.map((file) => ({ id: createUuid(), file, previewUrl: URL.createObjectURL(file) }))]
     updateDraft(draftKey, (current) => ({ ...current, images: next }))
     setImageError(null)
   }
@@ -245,7 +254,7 @@ export function PromptComposer({
     const submitted = promptDraftStore.getState().drafts[draftKey] ?? EMPTY_PROMPT_DRAFT
     const { input, images, references } = submitted
     const trimmed = input.trim()
-    if ((!trimmed && !images.length && !references.length) || (images.length && modelSupportsImages === false) || disabled || submitting || isComposingRef.current) {
+    if ((!trimmed && !images.length && !references.length) || (images.length && modelSupportsImages === false) || disabled || isSyncing || submitting || isComposingRef.current) {
       return
     }
 
@@ -264,22 +273,20 @@ export function PromptComposer({
     }
 
     setSubmitting(true)
-    let submittedKey = draftKey
-    const updateImage: ImageProgress = (id, patch) => promptDraftStore.getState().patchImage(submittedKey, id, patch)
-    try {
-      const accepted = parsePlanCommand(trimmed) === '' && onSelectSessionMode && !isRunning
-        ? await onSelectSessionMode('plan')
-        : await onSubmit(trimmed, workDirectory, images, updateImage, (id) => {
-          const sessionKey = `session:${id}`
-          promptDraftStore.getState().moveDraft(submittedKey, sessionKey)
-          submittedKey = sessionKey
-        }, selectedThinkingLevel, references)
-      if (!accepted) return
-      promptDraftStore.getState().completeDraft(submittedKey, submitted)
-      if (activeDraftKey.current === submittedKey) {
+    const complete = () => {
+      promptDraftStore.getState().completeDraft(draftKey, submitted)
+      if (activeDraftKey.current === draftKey) {
         fileMentions.close()
         slashCommands.close()
         setImageError(null)
+      }
+    }
+    try {
+      if (parsePlanCommand(trimmed) === '' && onSelectSessionMode && !isRunning) {
+        if (await onSelectSessionMode('plan')) complete()
+      } else {
+        // 本地气泡出现时即清空已转移的草稿，不等网络回执才折叠输入区。
+        await onSubmit({ input: trimmed, workDirectory, images, references, thinkingLevel: selectedThinkingLevel, onPresented: complete })
       }
     } finally {
       setSubmitting(false)
@@ -323,14 +330,13 @@ export function PromptComposer({
     focusInputEnd()
   }
 
-  // 自动根据输入内容调整高度（最高 180px）
-  useEffect(() => {
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto'
-      const newHeight = Math.min(textareaRef.current.scrollHeight, 180)
-      textareaRef.current.style.height = `${Math.max(newHeight, 64)}px`
-    }
-  }, [input, hasQuestion, textareaRef])
+  // 在绘制前和消息插入一起调整高度，避免列表先滚到底、下一帧再因输入区缩小而回跳。
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current
+    if (!textarea) return
+    textarea.style.height = '64px'
+    if (input) textarea.style.height = `${Math.min(180, Math.max(textarea.scrollHeight, 64))}px`
+  }, [input, textareaRef])
 
   const placeholderText = disabled
     ? disabledReason || '当前状态下不可输入...'
@@ -385,7 +391,9 @@ export function PromptComposer({
   }, [workspaceRoots, workingDirectoryPath])
   const gitRootPaths = useMemo(() => effectiveWorkspaceRoots.map((root) => root.path), [effectiveWorkspaceRoots])
   const gitRootPathsKey = JSON.stringify(gitRootPaths)
-  const gitStatuses = useGitStatuses(currentAgent?.id, gitRootPaths, isGatewayHealthy, isRunning, directoryAccess, gitRefreshKey)
+  const gitStatuses = useGitStatuses(
+    currentAgent?.id, gitRootPaths, isGatewayHealthy && gitStatusTargetReady, isRunning, directoryAccess, gitRefreshKey,
+  )
   const primaryGitPath = effectiveWorkspaceRoots[0]?.path ?? workingDirectoryPath
   const gitStatus = primaryGitPath && gitStatuses ? (gitStatuses[primaryGitPath] ?? null) : null
   const gitBranchLabel = formatGitStatusLabel(primaryGitPath, gitStatus, isGatewayHealthy && Boolean(currentAgent))
@@ -457,33 +465,23 @@ export function PromptComposer({
             <input ref={fileInput} type="file" accept={imageLimits?.mimeTypes.join(',')} multiple className="hidden" aria-label="选择图片"
               onChange={(event) => { addImages(Array.from(event.target.files ?? [])); event.target.value = '' }} />
             {images.length > 0 && <AttachmentGroup className="px-4 pt-3">
-              {images.map((image) => {
-                const state: AttachmentState = image.status === 'uploading' ? 'uploading'
-                  : image.status === 'uploaded' ? 'done'
-                  : image.status === 'error' ? 'error' : 'idle'
-                return <Attachment key={image.id} state={state} orientation="vertical" className="w-28">
+              {images.map((image) => (
+                <Attachment key={image.id} state="idle" orientation="vertical" className="w-28">
                   <AttachmentMedia variant="image" className="h-20 w-full bg-muted/40">
                     <ImagePreview src={image.previewUrl} fileName={image.file.name} className="h-20 w-full rounded-md object-cover" />
-                    {image.status === 'uploading' && <div aria-hidden="true" className="pointer-events-none absolute inset-0 flex items-center justify-center bg-background/60">
-                      <Loader2 className="h-4 w-4 animate-spin text-foreground" />
-                    </div>}
                   </AttachmentMedia>
                   <AttachmentActions className="absolute -right-1.5 -top-1.5 z-10">
                     <button type="button" aria-label={`移除图片 ${image.file.name}`} disabled={submitting}
-                      className="flex size-5 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-xs transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                      className="flex size-5 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-xs transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                       onClick={() => updateDraft(draftKey, (current) => ({ ...current, images: current.images.filter((item) => item.id !== image.id) }))}>
                       <X className="h-3 w-3" />
                     </button>
                   </AttachmentActions>
                   <AttachmentContent>
                     <AttachmentTitle title={image.file.name}>{image.file.name}</AttachmentTitle>
-                    <AttachmentDescription role="status" tone={image.status === 'error' ? 'error' : 'muted'}>
-                      {image.status === 'uploading' ? '上传中…' : image.status === 'uploaded' ? '已上传' : image.status === 'error' ? '上传失败，发送可重试' : '待发送'}
-                    </AttachmentDescription>
-                    {image.error && <AttachmentDescription role="alert" tone="error">{image.error}</AttachmentDescription>}
                   </AttachmentContent>
                 </Attachment>
-              })}
+              ))}
             </AttachmentGroup>}
             {(imageError || (images.length > 0 && modelSupportsImages === false)) && <div role="alert" className="px-4 pt-2 text-xs text-destructive">{images.length > 0 && modelSupportsImages === false ? '当前模型不支持图片，请选择支持视觉的模型' : imageError}</div>}
             {references.length > 0 && <div className="mx-4 mt-3 border-b border-border pb-3">
@@ -537,7 +535,7 @@ export function PromptComposer({
                 directoryAccess={directoryAccess}
                 contextKey={inputContextKey}
                 disabled={disabled || submitting}
-                directoryDisabled={isRunning || hasQuestion}
+                directoryDisabled={directoryDisabled || isRunning || hasQuestion}
                 isPickingDirectory={isPickingDirectory}
                 onAddImages={supportsImages && imageLimits ? () => fileInput.current?.click() : undefined}
                 onSelectSkill={handleSelectSkill}
@@ -619,9 +617,9 @@ export function PromptComposer({
             </div>
 
             {/* 右侧：模型选择胶囊与圆形发送按钮 */}
-            <div className="flex items-center gap-2 ml-auto">
+            <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
               <PromptModelMenu
-                key={`${draftKey}:${currentAgent?.id}:${currentModelId}`}
+                contextKey={`${draftKey}:${currentAgent?.id}`}
                 models={availableModels}
                 currentModelId={currentModelId}
                 modelLabel={modelLabel}
@@ -632,6 +630,7 @@ export function PromptComposer({
                 onSelectModel={onSelectModel}
                 onSelectThinkingLevel={(level) => { void onSelectThinkingLevel?.(level) }}
               />
+              {canSyncWebReply(input) && replyControl}
               {/* 圆形发送或停止按钮 */}
               {(isRunning || hasQuestion) && onCancelRun && (
                 <Tooltip>
@@ -654,7 +653,7 @@ export function PromptComposer({
                       type="button"
                       aria-label={isRunning ? '排队发送' : '发送消息'}
                       onClick={() => void handleSubmit()}
-                      disabled={(!input.trim() && !images.length && !references.length) || (images.length > 0 && modelSupportsImages === false) || disabled || submitting}
+                      disabled={(!input.trim() && !images.length && !references.length) || (images.length > 0 && modelSupportsImages === false) || disabled || isSyncing || submitting}
                       className="h-8 w-8 rounded-full bg-primary text-primary-foreground shadow-[var(--shadow-keiko-sm)] hover:scale-105 hover:opacity-90 active:scale-95 disabled:scale-100 disabled:bg-accent disabled:text-muted-foreground/60 disabled:shadow-none flex items-center justify-center transition-[transform,background-color,color,opacity,box-shadow] duration-150 ease-[var(--ease-keiko-spring)] motion-reduce:transform-none cursor-pointer disabled:cursor-default"
                     >
                       {submitting ? (
@@ -688,7 +687,7 @@ export function PromptComposer({
               <select
                 aria-label="选择工作目录或项目"
                 value={selectDirectoryValue}
-                disabled={disabled || isRunning || submitting}
+                disabled={directoryDisabled || disabled || isRunning || submitting}
                 onChange={(event) => handleDirectorySelectChange(event.target.value)}
                 className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default"
               >

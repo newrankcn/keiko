@@ -10,6 +10,8 @@ import {
 
 /** 复用输入区现有模型与推理等级选择回调，不另行保存配置。 */
 interface PromptModelMenuProps {
+  /** 上下文键变化时自动收起浮层，无需卸载重建按钮本身。 */
+  contextKey?: string
   models: readonly AvailableModelOption[]
   currentModelId: string
   modelLabel: string
@@ -24,7 +26,7 @@ interface PromptModelMenuProps {
 
 /** 同一入口下分别选择供应商模型和推理等级，焦点与浮层避让交给 Radix。 */
 export function PromptModelMenu({
-  models, currentModelId, modelLabel, providerName, thinkingLevels, thinkingLevel, disabled,
+  contextKey, models, currentModelId, modelLabel, providerName, thinkingLevels, thinkingLevel, disabled,
   onSelectModel, onSelectThinkingLevel,
 }: PromptModelMenuProps) {
   const [open, setOpen] = useState(false)
@@ -37,6 +39,10 @@ export function PromptModelMenu({
   useEffect(() => {
     if (unavailable) setOpen(false)
   }, [unavailable])
+
+  useEffect(() => {
+    setOpen(false)
+  }, [contextKey, currentModelId])
 
   // 按供应商 ID 分组，保留配置顺序并区分同名供应商。
   const providers = new Map<string, { name: string; models: AvailableModelOption[] }>()

@@ -151,8 +151,8 @@ import type {
   UpdateUserInput,
   UserView,
 } from '@keiko/protocol/gateway'
-import type { SessionInputSnapshot, SubmitSessionInput } from '@keiko/protocol/domain'
-import type { EditSessionInputRequest, SessionInputResponse, SteerSessionInputRequest } from '@keiko/protocol/gateway'
+import type { SessionInputSnapshot, WebReplyTarget } from '@keiko/protocol/domain'
+import type { EditSessionInputRequest, SessionInputResponse, SteerSessionInputRequest, SubmitWebSessionInput } from '@keiko/protocol/gateway'
 import type { ExtensionClientCallRequest, ExtensionClientCallResponse, ExtensionClientCatalog, ExtensionInstallPreview, ExtensionInstallRequest, ExtensionListResponse, ExtensionRemoveRequest, ExtensionSettingsPatch, ExtensionSettingsPatchResponse, ExtensionHostOperation, ExtensionHostRestartRequest, ExtensionHostOperationResponse, ExtensionHostStatus } from '@keiko/protocol/extension/host'
 import { GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, SKILL_UPLOAD_LIMITS, getGatewayHttpErrorName, isGatewayResponse } from '@keiko/protocol/gateway'
 import type { BrowserOpenInput, BrowserReleaseInput, BrowserStateView, BrowserStreamInput, BrowserStreamTicket, BrowserStreamTicketInput, BrowserTakeoverInput, BrowserTakeoverResult, InstallManagedBrowserInput, UpdateBrowserSelectionInput } from '@keiko/protocol/gateway'
@@ -160,6 +160,9 @@ import {
   connectBrowserFrames,
   type BrowserFrameConnection, type BrowserFrameOptions,
 } from './browser-stream.js'
+import type { TerminalEvent, TerminalOpenInput, TerminalTicket } from '@keiko/protocol/gateway'
+import { openTerminalStream, type TerminalConnection } from './terminal-stream.js'
+export type { TerminalConnection } from './terminal-stream.js'
 export { parseBrowserVideoFrame } from './browser-stream.js'
 export type { BrowserFrameConnection, BrowserFrameOptions, BrowserVideoFrame } from './browser-stream.js'
 
@@ -318,6 +321,18 @@ export class KeikoGatewayClient {
     return this.request('/v1/gateway/browser-authorizations/redeem', {
       method: 'POST', body: JSON.stringify(input), auth: false, redirect: 'error', credentials: 'omit', cache: 'no-store',
     })
+  }
+
+  /** 为当前管理员申请一次性票据；连接独占 PTY，取消信号同时释放已建立的连接。 */
+  async connectTerminal(
+    input: TerminalOpenInput, onEvent: (event: TerminalEvent) => void, signal?: AbortSignal,
+  ): Promise<TerminalConnection> {
+    const page = (globalThis as { location?: { href: string } }).location
+    const endpoint = new URL(this.endpoint.baseUrl + '/v1/terminal/stream', page?.href)
+    const ticket = await this.request<TerminalTicket>('/v1/terminal/tickets', {
+      method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
+    })
+    return openTerminalStream(endpoint, ticket, onEvent, signal)
   }
 
   private async browserStateRequest(path: string, init: RequestInit): Promise<BrowserStateView> {
@@ -1646,10 +1661,15 @@ export class KeikoGatewayClient {
   async getSessionInputs(sessionId: string, signal?: AbortSignal): Promise<SessionInputSnapshot> {
     return (await this.request<{ queue: SessionInputSnapshot }>(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs`, { signal })).queue
   }
-  submitSessionInput(sessionId: string, input: SubmitSessionInput, key: string): Promise<SessionInputResponse> {
+  /** 获取当前渠道会话可选的同步目标，地址以提交时服务端复核为准。 */
+  async getSessionReplyTargets(sessionId: string, signal?: AbortSignal): Promise<readonly WebReplyTarget[]> {
+    return (await this.request<{ targets: WebReplyTarget[] }>(`/v1/sessions/${encodeURIComponent(sessionId)}/reply-targets`, { signal })).targets
+  }
+  /** 持久提交一条消息；只有渠道会话可额外指定一个目标收件。 */
+  submitSessionInput(sessionId: string, input: SubmitWebSessionInput, key: string): Promise<SessionInputResponse> {
     return this.request(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs`, { method: 'POST', headers: { 'Idempotency-Key': key }, body: JSON.stringify(input) })
   }
-  /** 按 revision 编辑尚未送达的本地输入，状态或版本冲突时拒绝更新。 */
+  /** 按 revision 编辑尚未送达的输入，渠道会话仅允许原 Web 操作者修改。 */
   async editSessionInput(sessionId: string, ref: string, input: EditSessionInputRequest): Promise<SessionInputSnapshot> {
     return (await this.request<{ queue: SessionInputSnapshot }>(`/v1/sessions/${encodeURIComponent(sessionId)}/inputs/${encodeURIComponent(ref)}`, { method: 'POST', body: JSON.stringify(input) })).queue
   }
@@ -1704,7 +1724,7 @@ export class KeikoGatewayClient {
     })
   }
 
-  /** 使用 Gateway Token 初始化首个管理员账号并启用团队用户管理。 */
+  /** 创建首个管理员并返回登录凭据；仅在实例未初始化时允许省略 Gateway Token。 */
   bootstrapAdmin(input: BootstrapAdminInput, signal?: AbortSignal): Promise<LoginResponse> {
     return this.request<LoginResponse>('/v1/auth/bootstrap', {
       method: 'POST',

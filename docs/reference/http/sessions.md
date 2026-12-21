@@ -97,7 +97,7 @@ data / 行为说明：新建返回 `201 Created`，复用返回 `200 OK`，均�
 
 响应中的 Session 字段为 `id`、`sessionKey`、`agentId`、必返可空 `projectId`、`createdAt`、生命周期 `status`、可空 `permissionMode`，查询还投影可空的 `expiresAt`。生命周期字段由服务端管理，不接受客户端写入。
 
-`POST /v1/sessions/:sessionId/runs` 同样校验 Session 渠道所有权。Desktop/HTTP 只能驱动普通本地 Session；保留期内的外部渠道 Session 仍可通过控制台查看、审批、恢复和取消。已到保留期的历史会话返回 `409 SESSION_EXPIRED`。
+`POST /v1/sessions/:sessionId/runs` 直接启动普通本地任务。保留期内的外部渠道会话支持通过控制台查看、审批、恢复、取消和[排队续聊](./session-inputs.md)。已到保留期的历史会话返回 `409 SESSION_EXPIRED`。
 
 ## 会话标题
 
@@ -335,7 +335,7 @@ data / 行为说明：`200 OK`，返回 `{ messages: SessionMessageView[] }`；�
 
 列表的 `activeRunStatus` 为当前未结束 Run 的真实状态，无活跃 Run 时为 null，不写入 Session 实体。Desktop 在会话标题旁为 `pending`、`running` 显示旋转 loading 图标；待审批、等待回答、停止中、已中断和终态不旋转。当前会话优先使用对话快照与 SSE 状态；会话列表在进入页面、相关操作完成、回到页面或主动刷新时同步，不定时轮询。宽屏侧栏与窄屏抽屉保持一致。
 
-普通本地会话可从 Desktop 发起 Run；外部渠道会话只可查看和控制已有 Run。`canStartRun` 是入口授权，不表示 Session 此刻空闲；最终并发仍在 Run 创建事务内校验。
+`canStartRun` 表示可直接创建本地 Run，`canQueueWebInput` 表示可向外部渠道会话提交 Web 文本。同步到渠道另需 `channel:reply` 和可用目标。最终并发在 Run 创建事务内校验。
 
 摘要包含 `id`、`sessionKey`、`projectId`、`channel`、`dmScope`、`modelId`、`thinkingLevel`、`workDirectory`、`messageCount`、`updatedAt`、`status`、`activeRunStatus`、`permissionMode`、`isCurrent` 和 `expiresAt`。消息数包含正式 user、assistant、tool 消息；`status` 为 active / archived；`activeRunStatus` 有未结束 Run 时为其状态，否则为 null。`channel` 从来源事实推导，多个来源显示 `mixed`；无可信来源时为 `null`。历史实体按 ID 查询和删除，不用 Key 猜测目标。
 
@@ -400,7 +400,7 @@ Gateway 能力标识为 `conversation-history`。
 | `totalCacheReadTokens` | 与 `totalInputTokens` 使用同一批请求累计缓存读取，确保缓存率分子分母一致；没有有效样本时为 null |
 | `modelCalls` | 实际采集且仍可读取的已结束普通请求与压缩数，含重试；无需压缩的操作不计，不代表执行轮数 |
 
-`performance` 的 `averageFirstTokenMs` 为成功普通请求的有效首段延迟均值，从实际模型流调用开始计时，不要求提供 Token 用量；`tokensPerSecond` 为同一批有效样本的累计输出 Token / 累计生成秒数，排除首段等待。两项分别筛选，失败、中止、未结束、压缩和后台标题请求不计，无有效样本时为 null。统计跨 Run、跨模型，但仅覆盖仍保留的观察；关闭采集后不再增加新样本，清除、到期或丢失观察会减少统计，不回填历史调用表。见 [Trace API](./traces.md)。
+`performance` 的 `averageFirstTokenMs` 为成功普通请求的有效首段延迟均值，从实际模型流调用开始计时，不要求提供 Token 用量；`tokensPerSecond` 为同一批有效样本的累计输出 Token / 同一批调用的累计请求秒数（端到端请求耗时）。两项分别筛选，失败、中止、未结束、压缩和后台标题请求不计，无有效样本时为 null。统计跨 Run、跨模型，但仅覆盖仍保留的观察；关闭采集后不再增加新样本，清除、到期或丢失观察会减少统计，不回填历史调用表。见 [Trace API](./traces.md)。
 
 Desktop 右上角以圆环和百分比展示上下文使用率，悬停、聚焦或点击可查看统计浮层。使用率为 `contextTokens / contextWindow`；未设置窗口时显示“不限制”，不计算百分比、不启用自动压缩。有上限时保留超过 100% 的真实比例，圆环最多填满一圈。近期缓存率为 `totalCacheReadTokens / totalInputTokens`，按同一批有效样本的 Token 总量计算，不平均各次调用的百分比。没有有效计量或累计输入为 0 时显示未知。界面说明统计仅覆盖近期可用数据；消息提交、压缩完成及 Run 终态后刷新，切换会话清空旧统计，加载历史不覆盖最新统计。
 

@@ -1,13 +1,16 @@
 import { parseContentReferences, type ContentReference } from '@keiko/protocol/domain'
 import { createStore } from 'zustand/vanilla'
-import type { DraftImage, ImageProgress } from './chat-images.js'
+import type { ReplySelection } from './channel-replies.js'
+import type { DraftImage } from './chat-images.js'
+import type { LocalConversationMessage } from './conversation-submission.js'
 import { createUuid } from '../../ui/uuid.js'
 
-/** 尚未发送的输入；修订号只跟随用户编辑变化，上传进度不会覆盖编辑身份。 */
+/** 尚未发送的输入；修订号跟随正文、图片和引用编辑，不影响同步目标选择。 */
 interface PromptDraft {
   input: string
   images: DraftImage[]
   references: readonly ContentReference[]
+  reply?: ReplySelection
   revision: number
 }
 
@@ -19,15 +22,20 @@ export function getNewSessionDraftKey(projectId: string | null): string {
   return projectId === null ? 'draft:ungrouped' : `draft:project:${projectId}`
 }
 
-/** 仅存在当前页面内存中的草稿集合；每个会话或新建入口最多保存一份。 */
+/** 当前页面内存中的草稿与乐观消息，断开连接时一并清理。 */
 interface PromptDraftStore {
   drafts: Record<string, PromptDraft>
+  localMessages: Record<string, readonly LocalConversationMessage[]>
   updateDraft: (key: string, update: (draft: PromptDraft) => Pick<PromptDraft, 'input' | 'images' | 'references'>) => void
+  /** 同步选择可先于正文，刷新目标时保留正文修订号。 */
+  setReply: (key: string, reply: ReplySelection) => void
   /** 添加通过共享校验的引用；相同原文复用已有条目，返回 false。 */
   addReference: (key: string, content: string) => boolean
-  patchImage: (key: string, id: string, patch: Parameters<ImageProgress>[1]) => void
   moveDraft: (from: string, to: string) => void
   completeDraft: (key: string, submitted: PromptDraft) => void
+  addLocalMessage: (key: string, message: LocalConversationMessage) => void
+  /** 只更新仍存在的消息；迟到的回执不得重新创建已删除的会话数据。 */
+  updateLocalMessage: (key: string, id: string, update: (message: LocalConversationMessage) => LocalConversationMessage | null, destination?: string) => void
   discardDraft: (key: string) => void
   clearDrafts: () => void
 }
@@ -42,6 +50,7 @@ function releaseImages(images: readonly DraftImage[]): void {
 /** 管理草稿编辑、创建会话时的转移，以及发送与删除后的资源清理。 */
 export const promptDraftStore = createStore<PromptDraftStore>()((set, get) => ({
   drafts: {},
+  localMessages: {},
 
   updateDraft: (key, update) => {
     const current = get().drafts[key] ?? EMPTY_PROMPT_DRAFT
@@ -49,9 +58,17 @@ export const promptDraftStore = createStore<PromptDraftStore>()((set, get) => ({
     if (next.input === current.input && next.images === current.images && next.references === current.references) return
     releaseImages(current.images.filter((image) => !next.images.some((item) => item.id === image.id)))
     const drafts = { ...get().drafts }
-    if (next.input || next.images.length || next.references.length) drafts[key] = { ...next, revision: ++nextRevision }
-    else delete drafts[key]
+    if (next.input || next.images.length || next.references.length || current.reply) {
+      drafts[key] = { ...current, ...next, revision: ++nextRevision }
+    } else delete drafts[key]
     set({ drafts })
+  },
+
+  setReply: (key, reply) => {
+    const current = get().drafts[key] ?? EMPTY_PROMPT_DRAFT
+    if (!current.reply && !reply.manual && !reply.selected) return
+    if (current.reply && current.reply.manual === reply.manual && current.reply.selected === reply.selected) return
+    set({ drafts: { ...get().drafts, [key]: { ...current, reply } } })
   },
 
   addReference: (key, content) => {
@@ -62,25 +79,17 @@ export const promptDraftStore = createStore<PromptDraftStore>()((set, get) => ({
     return true
   },
 
-  // 上传回调只修改尚在原草稿中的图片；迟到的回调不能重新创建已清理的草稿。
-  patchImage: (key, id, patch) => {
-    const draft = get().drafts[key]
-    if (!draft?.images.some((image) => image.id === id)) return
-    const images = draft.images.map((image) => image.id === id ? { ...image, ...patch } : image)
-    set({ drafts: { ...get().drafts, [key]: { ...draft, images } } })
-  },
-
-  // 真实会话创建后直接转移原草稿，保留预览和修订号；原新建入口随即释放。
+  // 首条消息取得会话 ID 后，转移发送期间另起的新草稿。
   moveDraft: (from, to) => {
     const draft = get().drafts[from]
     if (from === to || !draft) return
-    get().discardDraft(to)
+    releaseImages(get().drafts[to]?.images ?? [])
     const drafts = { ...get().drafts, [to]: draft }
     delete drafts[from]
     set({ drafts })
   },
 
-  // 发送成功只消费该次提交；导航后新增的文字、图片和引用仍属于后来的草稿。
+  // 只消费本次转移的内容，不清除提交期间新编辑的草稿或同步目标。
   completeDraft: (key, submitted) => {
     const current = get().drafts[key]
     if (!current) return
@@ -90,23 +99,44 @@ export const promptDraftStore = createStore<PromptDraftStore>()((set, get) => ({
     const referenceIds = new Set(submitted.references.map((reference) => reference.id))
     const references = current.references.filter((reference) => !referenceIds.has(reference.id))
     const input = current.revision === submitted.revision ? '' : current.input
+    const reply = current.reply === submitted.reply ? undefined : current.reply
     const drafts = { ...get().drafts }
-    if (input || images.length || references.length) drafts[key] = { input, images, references, revision: ++nextRevision }
+    if (input || images.length || references.length || reply) drafts[key] = { input, images, references, reply, revision: ++nextRevision }
     else delete drafts[key]
     set({ drafts })
   },
 
+  addLocalMessage: (key, message) => set((state) => ({
+    localMessages: { ...state.localMessages, [key]: [...(state.localMessages[key] ?? []), message] },
+  })),
+
+  updateLocalMessage: (key, id, update, destination = key) => set((state) => {
+    const entries = state.localMessages[key]
+    const previous = entries?.find((message) => message.id === id)
+    if (!entries || !previous) return state
+    const next = update(previous)
+    if (previous === next && key === destination) return state
+    const remaining = entries.flatMap((message) => message !== previous ? [message] : next && key === destination ? [next] : [])
+    const localMessages = { ...state.localMessages }
+    if (remaining.length) localMessages[key] = remaining
+    else delete localMessages[key]
+    if (next && key !== destination) localMessages[destination] = [...(localMessages[destination] ?? []), next]
+    return { localMessages }
+  }),
+
   discardDraft: (key) => {
-    const draft = get().drafts[key]
-    if (!draft) return
-    releaseImages(draft.images)
-    const drafts = { ...get().drafts }
+    const { drafts: previous, localMessages: messages } = get()
+    if (!previous[key] && !messages[key]) return
+    releaseImages(previous[key]?.images ?? [])
+    const drafts = { ...previous }
+    const localMessages = { ...messages }
     delete drafts[key]
-    set({ drafts })
+    delete localMessages[key]
+    set({ drafts, localMessages })
   },
 
   clearDrafts: () => {
     for (const draft of Object.values(get().drafts)) releaseImages(draft.images)
-    set({ drafts: {} })
+    set({ drafts: {}, localMessages: {} })
   },
 }))

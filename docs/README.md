@@ -28,6 +28,7 @@
 - [数据库 DDL 维护](./database-schema.md)
 - [会话 SQLite 存储与流式缓冲规格](./specs/sqlite-session-storage.md)
 - [渠道收发消息单表规格](./specs/channel-messages.md)
+- [渠道架构重做方案](./specs/channel-architecture-redesign.md)
 - [Agent 记忆能力调整方案（讨论稿，尚未实施）](./specs/agent-memory-improvements.md)
 - [项目规划与路线图](./project/roadmap.md)
 - [版本发布记录 (Changelog)](./release/CHANGELOG.md)

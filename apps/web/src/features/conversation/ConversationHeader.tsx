@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { Project, Run, Session } from '@keiko/protocol/domain'
-import { FileText, ListTodo, PanelLeft, PanelRight, RefreshCw, Play, Pencil, Check, X, Activity, FolderGit2, FolderTree, Globe } from 'lucide-react'
+import { FileText, PanelLeft, PanelRight, RefreshCw, Play, Pencil, Check, X, Activity, FolderGit2, FolderTree, Globe, SquareTerminal } from 'lucide-react'
 import type { BuiltinSidebarPageId } from '../../models/layout/right-sidebar.js'
 import { getSessionDisplayTitle } from '../../models/workspace/sidebar.js'
 import { getSessionChannelLabel } from '../../models/workspace/session-source.js'
@@ -15,18 +15,20 @@ import { SessionActionsMenu } from './SessionActionsMenu.js'
 /** 会话标题、运行状态和详情导航由宿主固定装配。 */
 export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, activeRun, effectiveProject, onRename,
   handleResumeRun, isGatewayHealthy, prepareGatewayAndInitialize, isRunActive, contextWindow, handleRefreshGateway,
-  isRefreshing, onOpenTaskGroups, hasPendingTaskGroup, onOpenPlans, fileManagerAvailable, gitAvailable, browserAvailable,
+  isRefreshing, onOpenPlans, fileManagerAvailable, gitAvailable, browserAvailable, terminalOpen, onToggleTerminal,
   rightSidebarOpen, activeBuiltinPage, onToggleBuiltinTab, onToggleDetails }: {
   isNarrow: boolean; onOpenSidebar: () => void; currentSession: Session | null; activeRun: Run | null; effectiveProject?: Project
   onRename: (id: string, title: string | null) => Promise<void>; handleResumeRun: () => void
   isGatewayHealthy: boolean; prepareGatewayAndInitialize: () => void; isRunActive: boolean; contextWindow?: number
-  handleRefreshGateway: () => void; isRefreshing: boolean; onOpenTaskGroups: () => void; hasPendingTaskGroup: boolean; onOpenPlans: () => void; fileManagerAvailable: boolean; gitAvailable: boolean
+  handleRefreshGateway: () => void; isRefreshing: boolean; onOpenPlans: () => void; fileManagerAvailable: boolean; gitAvailable: boolean
   browserAvailable: boolean
+  terminalOpen: boolean; onToggleTerminal?: () => void
   rightSidebarOpen: boolean; activeBuiltinPage: BuiltinSidebarPageId | null
   onToggleBuiltinTab: (pageId: BuiltinSidebarPageId) => void; onToggleDetails: () => void
 }) {
   const [isEditingTitle, setIsEditingTitle] = useState(false)
   const [editedTitle, setEditedTitle] = useState('')
+  useEffect(() => { setIsEditingTitle(false) }, [currentSession?.id])
   return (
   <header className="h-[48px] border-b border-border/60 bg-background/85 backdrop-blur-md px-4 flex items-center justify-between select-none shrink-0 z-10">
     {/* 左侧：移动端侧栏抽屉开关 + 会话标题 (支持行内重命名) + 活跃任务状态与快捷中止/恢复 */}
@@ -193,20 +195,17 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ac
       </IconButton>
 
       {currentSession && <IconButton
-        aria-label="任务规划" tooltip="任务规划" size="icon-sm"
-        onClick={onOpenTaskGroups}
-        className="relative text-muted-foreground hover:text-foreground">
-        <ListTodo className="h-4 w-4" />
-        {hasPendingTaskGroup && <span aria-hidden="true" className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-primary" />}
-      </IconButton>}
-
-      {currentSession && <IconButton
         aria-label="计划文档" tooltip="计划文档" size="icon-sm"
         onClick={onOpenPlans}
         className="text-muted-foreground hover:text-foreground">
         <FileText className="h-4 w-4" />
       </IconButton>}
 
+      {onToggleTerminal && <IconButton aria-label="工作区终端" tooltip="工作区终端 (Ctrl+&#96;) · 在 Gateway 主机执行" size="icon-sm"
+        aria-expanded={terminalOpen} onClick={onToggleTerminal}
+        className={terminalOpen ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'}>
+        <SquareTerminal className="h-4 w-4" />
+      </IconButton>}
       {fileManagerAvailable && <IconButton aria-label="文件管理器" tooltip="文件管理器" size="icon-sm"
         aria-expanded={activeBuiltinPage === 'file-manager'} onClick={() => onToggleBuiltinTab('file-manager')}
         className={activeBuiltinPage === 'file-manager' ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'}>

@@ -8,17 +8,13 @@ export interface ViewportScrollMetrics {
 const DEFAULT_BOTTOM_TOLERANCE_PX = 1
 const DOWNWARD_SCROLL_KEYS = new Set(['ArrowDown', 'PageDown', 'End', ' '])
 
-/**
- * 判断待发送消息状态变更是否应触发当前会话时间线滚底。
- * 仅在收到新的提交对象且归属当前会话时返回 true，避免重渲染重复触发或跨会话串扰。
- */
+/** 只对当前会话首次插入的气泡发出滚底意图；受理回执或会话创建可继续携带同一 ID。 */
 export function shouldScrollToBottomForPendingInput(
-  pendingInput: { readonly sessionId: string | null } | null,
-  previousPendingInput: { readonly sessionId: string | null } | null,
+  pendingInput: { readonly sessionId: string | null; readonly scrollId?: string } | null,
+  previousScrollId: string | undefined,
   sessionId: string | null,
 ): boolean {
-  if (!pendingInput || pendingInput === previousPendingInput) return false
-  return pendingInput.sessionId === sessionId
+  return Boolean(pendingInput?.scrollId && pendingInput.scrollId !== previousScrollId && pendingInput.sessionId === sessionId)
 }
 
 /**

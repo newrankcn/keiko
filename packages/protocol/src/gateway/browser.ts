@@ -290,6 +290,8 @@ export interface BrowserStateView {
   readonly status: BrowserProcessStatus
   /** Gateway 解析后的实际后端，客户端不得根据编码推断传输方式。 */
   readonly videoBackend: BrowserVideoBackend
+  /** 仅显式为 true 时，工作台才可用 text.deleteBefore 实时替换输入法组字。 */
+  readonly supportsTextReplacement?: boolean
   readonly environment: BrowserEnvironmentDiagnostics | null
   /** 只有当前运行中的实例可以携带该摘要。旧 Gateway 可省略全部附加诊断字段。 */
   readonly runtime?: BrowserRuntimeDiagnostics
@@ -417,7 +419,8 @@ export type BrowserControlAction =
   | { readonly kind: 'wheel'; readonly x: number; readonly y: number; readonly deltaX: number; readonly deltaY: number; readonly modifiers: number }
   | { readonly kind: 'key'; readonly phase: 'down' | 'up'; readonly key: string; readonly code: string;
       readonly keyCode: number; readonly modifiers: number; readonly repeat?: boolean; readonly text?: string }
-  | { readonly kind: 'text'; readonly text: string }
+  /** 同一队列项内先退格 deleteBefore 次，再输入 text。只有回删时允许空串。 */
+  | { readonly kind: 'text'; readonly text: string; readonly deleteBefore?: number }
   | { readonly kind: 'clipboard-write'; readonly text: string }
   | { readonly kind: 'copy' }
   | { readonly kind: 'resize'; readonly width: number; readonly height: number }
@@ -476,3 +479,5 @@ export type BrowserStreamServerMessage =
 /** 接管连接单条 JSON 消息与粘贴/复制文本的 UTF-8 字节上限。 */
 export const BROWSER_CONTROL_MAX_BYTES = 32 * 1024
 export const BROWSER_INPUT_TEXT_MAX_BYTES = 8 * 1024
+/** 单条 text 动作可触发的最大退格次数，限制组字预览长度和单次指令放大倍数。 */
+export const BROWSER_INPUT_MAX_DELETE_BEFORE = 64

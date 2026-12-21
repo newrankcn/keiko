@@ -152,6 +152,7 @@ let gatewayInstanceId: string | undefined
 let pendingAuthInstanceId: string | undefined
 let gatewayHomeDirectory: string | null = null
 let managedBrowserAvailable = false
+let terminalAvailable = false
 let extensionDocumentUsed = false
 let runtimeLoggedOut = typeof location !== 'undefined' && new URL(location.href).searchParams.get('keiko_logout') === '1'
 try {
@@ -204,10 +205,14 @@ export function getGatewayHomeDirectory(): string | null {
 /** 已验证的 Gateway 是否公开托管浏览器 API；宿主能否启动由浏览器状态单独报告。 */
 export function isManagedBrowserAvailable(): boolean { return managedBrowserAvailable }
 
+/** 已连接的 Gateway 是否提供经过认证的工作区终端。 */
+export function isTerminalAvailable(): boolean { return terminalAvailable }
+
 function rememberGatewayStatus(status: GatewayStatusResponse): void {
   bindGatewayInstance(status.instanceId)
   if (status.homeDirectory) gatewayHomeDirectory = status.homeDirectory
   managedBrowserAvailable = status.capabilities.includes('managed-browser')
+  terminalAvailable = status.capabilities.includes('workspace-terminal')
 }
 
 /** 页面只属于一个持久实例；同地址切换到其他实例时清除当前实例凭据并重建整个文档。 */
@@ -368,6 +373,7 @@ export function clearGatewayToken(options: ClearGatewayTokenOptions = {}): boole
   gatewayUserId = undefined
   gatewayHomeDirectory = null
   managedBrowserAvailable = false
+  terminalAvailable = false
   pendingAuthInstanceId = undefined
   clearLegacySessionToken()
   if (runtimeToken) {
@@ -975,9 +981,10 @@ export async function loginWithPassword(input: LoginInput, signal?: AbortSignal)
   return result
 }
 
-/** 使用当前 Gateway Token 初始化首个管理员，并将该实例持久化凭据升级为新管理员 JWT。 */
-export async function bootstrapAdminAccount(input: BootstrapAdminInput): Promise<LoginResponse> {
-  const result = await gatewayClient.bootstrapAdmin(input)
+/** 创建首个管理员；手填的 Token 仅用于本次请求，成功后只保存新管理员的 JWT。 */
+export async function bootstrapAdminAccount(input: BootstrapAdminInput, token?: string): Promise<LoginResponse> {
+  const client = token ? new KeikoGatewayClient({ baseUrl: gatewayBaseUrl, token, clientId: 'web' }) : gatewayClient
+  const result = await client.bootstrapAdmin(input)
   const normalizedToken = result.token.trim()
   let targetInstanceId = gatewayInstanceId ?? pendingAuthInstanceId
   if (!targetInstanceId) {

@@ -82,7 +82,6 @@ function createGuard(store: SessionStore, channels: ChannelMessageStore, context
       await store.assertSessionUsable(run.sessionId)
       assertRunExecutionSessionBinding(run.execution, session)
       const execution = run.execution
-      if (execution.origin.kind !== 'local' && execution.origin.kind !== 'channel') throw failure('PLAN_FORBIDDEN', '该任务来源不能访问会话计划')
       if (execution.origin.kind === 'channel') {
         const inbound = await channels.getInboundByRunId(run.id)
         if (!inbound || !matchesChannelExecutionSnapshot(execution, inbound) || inbound.runId !== run.id ||

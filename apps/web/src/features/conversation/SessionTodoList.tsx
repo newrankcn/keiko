@@ -12,7 +12,7 @@ const STATUS_LABELS: Record<TodoItem['status'], string> = {
 
 /**
  * 当前活跃 Run 接管的任务组实时进度面板；直接消费服务端任务组投影。
- * 停止、结束或无关 Run 期间自动收起，历史与暂停任务统一由顶栏“任务规划”入口查看。
+ * 停止、结束或无关 Run 期间自动收起；Web 不提供历史与暂停任务的浏览入口。
  */
 export function SessionTodoList({ sessionId, pendingInput }: {
   sessionId: string | null

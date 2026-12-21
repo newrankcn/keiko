@@ -138,7 +138,7 @@ export interface TelemetrySettings {
 export interface SessionPerformance {
   /** 从实际模型流调用到首段有效输出的平均毫秒数，不要求具有 token 用量。 */
   averageFirstTokenMs: number | null
-  /** 有效调用的累计输出 token / 累计生成秒数，排除首段等待；缺少用量或有效生成耗时的调用跳过。 */
+  /** 有效调用的累计输出 token / 同一批调用的累计请求秒数（端到端请求耗时）；缺少用量或有效请求耗时的调用跳过。 */
   tokensPerSecond: number | null
 }
 

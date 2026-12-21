@@ -37,7 +37,7 @@
 | --- | --- | --- |
 | channels.accounts.list() | ListResult<ChannelAccountSummary> | channel:manage；脱敏连接、认证和错误状态 |
 | channels.wecom.getConfiguration() | WecomChannelConfiguration | channel:manage；普通配置及 settingsRevision |
-| channels.wecom.updateConfiguration(input: UpdateWecomChannelConfigurationInput) | WecomChannelConfigurationResult | channel:manage；expectedRevision、账号、路由及访问策略 |
+| channels.wecom.updateConfiguration(input: UpdateWecomChannelConfigurationInput) | WecomChannelConfigurationResult | channel:manage；expectedRevision、账号、路由及访问策略；换 Bot 时提交 replacement |
 | channels.wecom.setCredential(accountId: string, input: UpdateWecomChannelCredentialInput) | UpdateWecomChannelCredentialResult | channel:manage；保存 Secret 或显式 null 删除 |
 
 保存配置成功和在线连接成功是两件事。结果类型须显式提供保存修订和在线应用结果；已保存但在线应用失败不得抛弃事实或提示用户盲目重写。查询连接/认证状态使用 accounts.list。

@@ -8,11 +8,17 @@
 | --- | --- | --- |
 | `GET /v1/auth/mode` | 公开免鉴权 | 返回 `{ initialized, allowGatewayTokenWebLogin, instanceId }` |
 | `POST /v1/auth/login` | 公开免鉴权 | 使用 `{ username, password }`（仅支持用户名，服务端忽略大小写匹配）登录，返回 `{ token, expiresAt, principal }` |
-| `POST /v1/auth/bootstrap` | 仅 `gateway-token` | 仅在尚未创建任何用户时初始化首个 `admin` 账号（`{ username, nickname, password }`，用户 ID 由系统自动生成 `usr_<12位小写字母数字>`）并返回新管理员 JWT |
+| `POST /v1/auth/bootstrap` | 仅未初始化时公开 | 仅在尚未创建任何用户时初始化首个 `admin` 账号（`{ username, nickname, password }`，用户 ID 由系统自动生成 `usr_<12位小写字母数字>`）并返回新管理员 JWT |
 | `GET /v1/auth/me` | 已认证用户 | 返回当前主体身份、角色列表与实时有效权限点集合 `{ principal }` |
 | `POST /v1/auth/logout` | 已认证用户 | 退出登录；可选请求体 `{ revokeAll: true }` 递增 `users.token_version` 使该用户全部设备旧 JWT 失效 |
 | `POST /v1/auth/password` | 已认证真实用户 | 校验 `{ currentPassword, newPassword }`，更新密码并递增 `token_version`，返回刷新后的 `{ token, expiresAt }` |
 | `POST /v1/auth/gateway-token-web-login/disable` | 需 `system:manage` | 单向在线关闭 Web 端 Gateway Token 登录入口（前提：已完成初始化且至少存在一名活跃 `admin`），先原子写入 `keiko.json` 的 `gateway.auth.allowGatewayTokenWebLogin: false` 再立即生效，返回最新 `AuthModeResponse`。不提供在线重新开启接口；应急恢复需在宿主机修改 `keiko.json` 为 `true`（或删除该字段）并重启 Gateway |
+
+### 首个管理员初始化
+
+首个管理员初始化无需 Token、Origin 或网络来源限制，远程或反向代理访问也可直接提交 `{ username, nickname, password }`。若请求附带 `Authorization: Bearer ...`，仍须通过正常鉴权；无效 Token 不会被忽略。
+
+初始化成功返回 `201` 和新管理员登录凭据。创建任何用户后，后续建号请求收到 `409 AUTH_ALREADY_INITIALIZED`，其他业务接口仍要求正常认证。该接口允许能访问 Gateway 的任意客户端尝试创建首个管理员，不对未初始化实例实施 Token／来源校验或抢注防护。
 
 ### 登录态持久化、重启稳定性与多实例隔离
 
@@ -36,7 +42,7 @@
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /v1/permissions` | 返回 2 大分组与 19 项原子权限点定义目录（需 `role:manage`） |
+| `GET /v1/permissions` | 返回 2 大分组与 20 项原子权限点定义目录（需 `role:manage`） |
 | `GET /v1/roles` | 列出全部角色及绑定人数，`admin` 置顶（需 `role:manage` 或 `user:manage`） |
 | `GET /v1/roles/:roleId` | 查询单个角色详情并设置 `ETag`（需 `role:manage`） |
 | `POST /v1/roles` | 创建自定义角色（`{ id?, name, description?, permissions }`，需 `role:manage`） |
@@ -50,11 +56,13 @@
 | `POST /v1/users/:userId/revoke-sessions` | 递增 `token_version` 强制下线该用户全部设备（需 `user:manage`） |
 | `DELETE /v1/users/:userId` | 删除用户，保护最后一位活跃 `admin`（需 `user:manage`） |
 
-## 3. 原子权限点目录（19 项）
+## 3. 原子权限点目录（20 项）
 
 所有已认证用户默认具备工作台基础只读浏览能力（查看会话、对话、项目、工作树、Git 差异、智能体、技能与脱敏模型列表）；以下权限控制写操作、敏感读取与后台管理边界：
 
-- **工作台操作（9 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`project:write`、`file_manager:read`（高危）、`file_manager:write`（高危，包含上传与按版本覆盖文件）、`git:write`、`browser:view`、`browser:operate`（高危）
+- **工作台操作（10 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`channel:reply`、`project:write`、`file_manager:read`（高危）、`file_manager:write`（高危，包含上传与按版本覆盖文件）、`git:write`、`browser:view`、`browser:operate`（高危）
 - **设置与系统管理（10 项）**：`agent:manage`、`provider:manage`（含查看明文 `apiKey`）、`mcp:manage`、`channel:manage`、`memory:manage`、`extension:manage`（高危）、`vault:manage`（高危）、`system:manage`（高危）、`user:manage`（高危）、`role:manage`（高危）
+
+`channel:reply` 和 `chat:write` 共同授权查看同步目标及将本轮回答同步到当前会话的一个渠道对端。管理员默认拥有，普通成员需要单独授予。该权限独立于 `channel:manage`，仅供 HTTP 入口使用。实际投递前重新验证操作者权限。
 
 托管浏览器启用后，观看状态、标签和画面须有 `browser:view`；启停、接管与操作须同时有 `browser:view` 和 `browser:operate`。观看者可能看到共享 Profile 中已登录的页面。两项权限均不加入普通角色默认权限，不回填存量角色，也不开放给扩展。

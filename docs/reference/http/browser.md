@@ -24,6 +24,8 @@
 
 快照包含 `status`、`videoBackend`（固定为 `selkies`）、`environment`、`selection`、`owner`、`page`、`viewerCount` 和 `install`。HTTP 与 SSE 均须明确后端。缺失或未知后端的快照会被工作台拒绝。状态为 `unavailable`、`stopped`、`starting`、`running`、`stopping` 或 `error`。`environment.browsers` 列出宿主机已探测到的兼容浏览器候选（含 `managed: true` 标记的内置托管 Chrome，均不含路径）；`environment.selkies` 返回 `{ version, maxBitrateKbps }`（只读的版本与总出口预算）；Linux 探测到缺失共享库时会在 `environment.missingLibraries` 中返回脱敏后的 `.so` 库名并在 `issues` 加入 `missing-shared-libraries`；`selection` 返回当前生效的 `{ browserId }`；`install` 报告内置托管浏览器的安装状态（`idle` / `downloading` / `verifying` / `extracting` / `installing` / `failed`）、当前下载源、锁定版本与实时进度。页面视图 `page` 提供 `{ epoch, viewport }`（原生浏览器模式下标签栏、地址栏与对话框全部在远端 Chrome 画面内直接呈现）。首次探测前 `environment` 为 `null`。环境诊断不含宿主文件路径。
 
+HTTP 与 SSE 快照中的可选字段 `supportsTextReplacement` 表示是否支持在一条 `text` 动作中先退格再写入。仅当该字段为 `true` 时，工作台才发送组字预览和 `deleteBefore`。旧 Gateway 省略此字段时，工作台只发送确认后的文本。
+
 以下字段为增量诊断，HTTP 与 SSE 共用同一快照，旧服务可以省略。缺失字段绝不作为限制已生效或依赖完整的依据。
 
 | 字段 | 证据与边界 |
@@ -67,6 +69,8 @@ SSE 在连接后发出 `event: state`，`data` 为当前全量快照，空闲时
 ## 控制通道与人工输入
 
 - 接管连接可发送 UTF-8 JSON `{ pageEpoch, action }`，单条消息限 32 KiB。输入为枚举化的原生 Wayland 交互动作：`pointer`、`wheel`、`key`、`text`（中文 IME 提交与纯文本输入）、`clipboard-write`（写入远端纯文本剪贴板）、`copy`（触发远端复制并回读剪贴板）和 `resize`（`{ kind: "resize", width, height }`，范围 `320×240`～`1920×1200`），定义见 [Protocol](../../../packages/protocol/src/gateway/browser.ts)。
+- `text` 动作格式为 `{ kind: "text", text: string, deleteBefore?: number }`。`text` 必填，UTF-8 上限为 8 KiB，可含换行和制表符。`deleteBefore` 为 1～64 的整数，表示在当前插入点按退格键的次数，省略时直接写入。仅带 `deleteBefore` 时可用空串取消预览。`clipboard-write` 不接受此字段。
+- 例如，将 `wo` 替换成 `我` 时发送 `{ "kind": "text", "deleteBefore": 2, "text": "我" }`。Gateway 将整条动作作为一个队列项复核租约和 `pageEpoch`，再按顺序发送退格和文本指令。网页会收到普通编辑事件。若中途断线，已发出的指令无法回滚，Gateway 不会重放已部分投递的批次。
 - 工作台仅在控制连接本地发送缓冲达到 32 KiB 时暂存尚未发送的输入，最多 16 项，每 8 ms 检查，最长从首项起算 160 ms。队列保持顺序，允许合并相邻的同类滚轮或移动。过期或溢出时清空并关闭本连接；已发送、服务端拒绝和旧连接的输入都不会自动重放。
 - `pointer` 仍按单点发送。Gateway 只合并同一控制连接、视口代际、按键掩码与修饰键下相邻的待处理 `move`。悬停只留末点；拖动按序保留每批最多 16 个点，超限时优先精简直线中间点，再按序翻译为 Selkies `m` 指令。常规输入队列上限为 24 项（含执行中），满载时优先淘汰悬停，`up` 可额外使用一个队尾位置，不插队。
 - 连续 `wheel` 在队尾累加位移并经 Selkies `sf`/`sfe` 投递；按住的键盘按键由 Gateway 每 100 ms 维持 `kh` 心跳，失去租约或断线时自动下发 `kr` 与松键复位。`resize` 在队尾保留最新尺寸，由 Gateway 通过私有 Unix socket 向 Selkies 原生 Wayland 合成器下发 `r,<W>x<H>`，成功后更新 `page.viewport` 并推进 `page.epoch`（同时通过 SSE 广播），使旧坐标输入自然失效。

@@ -66,8 +66,10 @@ export function ChannelSettingsView({ agents, defaultAgentId }: {
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
   const mounted = useRef(false)
   const saving = useRef(false)
+  const editedAccounts = useRef(new Set<string>())
 
   const applyConfiguration = (result: WecomChannelConfiguration, clearSecrets = true) => {
+    editedAccounts.current.clear()
     setSnapshot(result)
     setEnabled(result.configuration.enabled === true)
     setAccounts(Object.fromEntries(Object.entries(result.configuration.accounts).map(([id, account]) => [id, accountDraft(account)])))
@@ -123,11 +125,19 @@ export function ChannelSettingsView({ agents, defaultAgentId }: {
   const secretDraft = hasSecretDraft ? secretDrafts[selectedId] : undefined
   const hasSecretChanges = Object.keys(secretDrafts).some((id) => Object.hasOwn(accounts, id))
   const savedAccount = snapshot?.configuration.accounts[selectedId]
-  const legacyDisabledDm = Boolean(savedAccount && savedAccount.dmPolicy !== 'open' && savedAccount.dmPolicy !== 'allowlist')
-  const hasLegacyDisabledDm = Boolean(snapshot && Object.entries(snapshot.configuration.accounts).some(([id, item]) => Object.hasOwn(accounts, id) && item.dmPolicy !== 'open' && item.dmPolicy !== 'allowlist'))
+  const legacyDisabledDm = Boolean(savedAccount?.enabled && savedAccount.dmPolicy !== 'open' && savedAccount.dmPolicy !== 'allowlist')
+  const hasLegacyDisabledDm = Boolean(snapshot && Object.entries(snapshot.configuration.accounts).some(([id, item]) => item.enabled && Object.hasOwn(accounts, id) && item.dmPolicy !== 'open' && item.dmPolicy !== 'allowlist'))
   const hasChanges = dirty || hasSecretChanges
-  const updateAccount = (next: AccountDraft) => { setAccounts((current) => ({ ...current, [selectedId]: next })); setDirty(true) }
-  const updateBindings = (next: BindingDraft[]) => { setBindings((current) => ({ ...current, [selectedId]: next })); setDirty(true) }
+  const updateAccount = (next: AccountDraft) => {
+    editedAccounts.current.add(selectedId)
+    setAccounts((current) => ({ ...current, [selectedId]: next }))
+    setDirty(true)
+  }
+  const updateBindings = (next: BindingDraft[]) => {
+    editedAccounts.current.add(selectedId)
+    setBindings((current) => ({ ...current, [selectedId]: next }))
+    setDirty(true)
+  }
   const updateSecretDraft = (id: string, value: string) => {
     setSecretDrafts((current) => value ? { ...current, [id]: value } : omitKey(current, id))
   }
@@ -138,7 +148,7 @@ export function ChannelSettingsView({ agents, defaultAgentId }: {
     setSecretDrafts((current) => omitKey(current, id))
   }
 
-  /** 统一提交非敏感配置与 Secret 变更；先校验再写配置、后写凭据，部分失败时保留未保存 Secret 以便重试。 */
+  /** 更换机器人时把新 Secret 交给认证切换流程，其余凭据变更仍独立保存。 */
   const saveConfiguration = async () => {
     if (!snapshot || disabled || saving.current || (!hasChanges && !snapshot.applyErrorCode && !hasLegacyDisabledDm)) return
     saving.current = true
@@ -154,19 +164,30 @@ export function ChannelSettingsView({ agents, defaultAgentId }: {
       let configuration: { enabled: boolean; accounts: Record<string, WecomChannelAccountSetting> } | undefined
       let routes: ChannelBindingSetting[] | undefined
       if (needSaveConfig) {
+        // 停用账号可能仍被删除任务占用。保留未编辑的账号和路由，避免写入表单默认值。
+        const preserved = new Set<string>()
         configuration = {
           enabled,
-          accounts: Object.fromEntries(Object.entries(accounts).map(([id, value]) => [id, accountSetting(value)])),
+          accounts: Object.fromEntries(Object.entries(accounts).map(([id, value]) => {
+            const saved = snapshot.configuration.accounts[id]
+            if (saved && !saved.enabled && !editedAccounts.current.has(id)) {
+              preserved.add(id)
+              return [id, saved]
+            }
+            return [id, accountSetting(value)]
+          })),
         }
         const missingDefault = Object.keys(accounts).find((id) => accounts[id]?.enabled && !(bindings[id] ?? []).some((route) => route.kind === 'account'))
         if (missingDefault) throw new Error(`账号「${missingDefault}」缺少“所有消息（默认兜底）”路由`)
-        routes = Object.entries(bindings).flatMap(([id, values]) => values.map((value): ChannelBindingSetting => ({
+        const changed = Object.entries(bindings).filter(([id]) => !preserved.has(id))
+        const changedRoutes = changed.flatMap(([id, values]) => values.map((value): ChannelBindingSetting => ({
           agentId: value.agentId,
           match: { channel: 'wecom', accountId: id,
             ...(value.kind === 'user' ? { userIds: parseIds(value.ids) } : value.kind === 'group' ? { groupIds: parseIds(value.ids) } : {}),
           },
           ...(value.kind !== 'group' ? { session: { dmScope: value.dmScope } } : {}),
         })))
+        routes = [...snapshot.bindings.filter((binding) => preserved.has(binding.match.accountId)), ...changedRoutes]
       }
       for (const [id, value] of secretEntries) {
         if (value !== null && (!value || value === '...' || value.trim() !== value)) {
@@ -176,16 +197,33 @@ export function ChannelSettingsView({ agents, defaultAgentId }: {
 
       let revision = snapshot.settingsRevision
       let lastApplyErrorCode: WecomChannelConfiguration['applyErrorCode']
+      let replacementId: string | undefined
       if (needSaveConfig && configuration && routes) {
-        const result = await updateWecomChannelConfiguration({ expectedRevision: revision, configuration, bindings: routes })
+        const replacements = Object.entries(configuration.accounts).filter(([id, value]) => {
+          const prior = snapshot.configuration.accounts[id]?.botId
+          return prior && prior !== value.botId
+        })
+        if (replacements.length > 1) throw new Error('请一次更换一个机器人。')
+        const replacement = replacements[0]
+        replacementId = replacement?.[0]
+        const replacementSecret = replacementId ? secretDrafts[replacementId] : undefined
+        if (replacementId && typeof replacementSecret !== 'string') throw new Error('请填写新机器人的 Secret，再保存并验证连接。')
+        const result = await updateWecomChannelConfiguration({ expectedRevision: revision, configuration, bindings: routes,
+          ...(replacementId && replacementSecret ? { replacement: { accountId: replacementId, secret: replacementSecret } } : {}) })
         if (!mounted.current) return
         savedConfig = true
         revision = result.settingsRevision
         lastApplyErrorCode = result.applyErrorCode
         applyConfiguration(result, false)
+        if (replacement) {
+          const nextId = Object.keys(result.configuration.accounts).find((id) => result.configuration.accounts[id]?.botId === replacement[1].botId)
+          if (nextId) setSelectedId(nextId)
+          savedSecrets += 1
+        }
       }
 
       for (const [id, value] of secretEntries) {
+        if (id === replacementId) continue
         failedSecretAccount = id
         const result = await updateWecomChannelCredential(id, { expectedRevision: revision, secret: value })
         if (!mounted.current) return
@@ -240,6 +278,7 @@ export function ChannelSettingsView({ agents, defaultAgentId }: {
   const addAccount = () => {
     if (disabled || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(newId) || Object.hasOwn(accounts, newId)) return
     const id = newId
+    editedAccounts.current.add(id)
     setAccounts((current) => ({ ...current, [id]: accountDraft({ enabled: true, dmPolicy: 'open' }) }))
     setBindings((current) => ({ ...current, [id]: [{ agentId: defaultAgentId, kind: 'account', ids: '', dmScope: 'main' }] }))
     setSelectedId(id)
@@ -350,7 +389,7 @@ export function ChannelSettingsView({ agents, defaultAgentId }: {
               <section className={cardClass} aria-label="机器人接入">
                 <h3 className="text-sm font-semibold">机器人接入</h3>
                 <label className="flex items-center gap-2 text-[13px]"><input type="checkbox" checked={account.enabled === true} onChange={(event) => updateAccount({ ...account, enabled: event.target.checked })} className="accent-primary" />启用此账号</label>
-                <label className="block space-y-2 text-xs">Bot ID<Input value={account.botId ?? ''} placeholder="在企业微信智能机器人中获取" onChange={(event) => updateAccount({ ...account, botId: event.target.value })} /><span className="block text-muted-foreground">可直接更换机器人；修改 Bot ID 会结束未开始的消息，并停止旧机器人的待投递回复。</span></label>
+                <label className="block space-y-2 text-xs">Bot ID<Input value={account.botId ?? ''} placeholder="在企业微信智能机器人中获取" onChange={(event) => updateAccount({ ...account, botId: event.target.value })} /><span className="block text-muted-foreground">更换 Bot ID 时请同时填写新 Secret。新机器人验证通过后才切换，旧账号的待处理消息会关闭。</span></label>
                 <section className="space-y-2" aria-label="机器人 Secret">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label htmlFor="wecom-account-secret" className="text-xs font-medium">Secret</label>

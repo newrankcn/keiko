@@ -320,6 +320,7 @@ describe('ManagedBrowser lifecycle', () => {
 
     const state = await browser.start({ viewport: { width: 961, height: 721 } })
     expect(state.videoBackend).toBe('selkies')
+    expect(state.supportsTextReplacement).toBe(true)
     expect(state.page.viewport).toEqual({ width: 960, height: 720 })
     expect(createMedia).toHaveBeenCalledWith(
       { executable: '/example/selkies' },

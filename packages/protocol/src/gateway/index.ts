@@ -13,6 +13,7 @@ export * from './jobs.js'
 export * from './git.js'
 export * from './file-manager.js'
 export * from './browser.js'
+export * from './terminal.js'
 export { compareKeikoVersions } from './semver.js'
 export { KEIKO_UPDATE_STAGES } from './update.js'
 export * from './release.js'
@@ -54,6 +55,7 @@ export type GatewayCapability =
   | 'project-worktrees'
   | 'file-manager'
   | 'managed-browser'
+  | 'workspace-terminal'
   | 'git-commits'
   | 'model-providers'
   | 'mcp-management'
@@ -438,6 +440,8 @@ export type EditRunRequest = StartRunRequest
 /** Session 入口能力；由 Gateway 根据会话来源与生命周期计算。 */
 export interface SessionCapabilities {
   canStartRun: boolean
+  /** 外部会话从统一输入队列追加独立的 Web 任务。 */
+  canQueueWebInput?: boolean
 }
 
 /** Session 列表条目；能力仅是服务端计算的入口视图，不写入 Session 实体。 */
@@ -577,6 +581,7 @@ export const GATEWAY_ERROR_CODES = {
   CHANNEL_ROUTE_INVALID: 'CHANNEL_ROUTE_INVALID',
   CHANNEL_ACCOUNT_NOT_FOUND: 'CHANNEL_ACCOUNT_NOT_FOUND',
   CHANNEL_ACCOUNT_BUSY: 'CHANNEL_ACCOUNT_BUSY',
+  CHANNEL_ACCOUNT_ID_RETIRED: 'CHANNEL_ACCOUNT_ID_RETIRED',
   CHANNEL_ACCOUNT_IDENTITY_MISMATCH: 'CHANNEL_ACCOUNT_IDENTITY_MISMATCH',
   CHANNEL_ACCOUNT_DISABLED: 'CHANNEL_ACCOUNT_DISABLED',
   CHANNEL_ACCOUNT_REMOVED: 'CHANNEL_ACCOUNT_REMOVED',
@@ -687,6 +692,8 @@ export const GATEWAY_ERROR_CODES = {
   BROWSER_PROCESS_FAILED: 'BROWSER_PROCESS_FAILED',
   BROWSER_STREAM_LIMIT: 'BROWSER_STREAM_LIMIT',
   BROWSER_INSTALL_FAILED: 'BROWSER_INSTALL_FAILED',
+  TERMINAL_TICKET_INVALID: 'TERMINAL_TICKET_INVALID',
+  TERMINAL_LIMIT: 'TERMINAL_LIMIT',
 } as const
 
 export type GatewayErrorCode = (typeof GATEWAY_ERROR_CODES)[keyof typeof GATEWAY_ERROR_CODES]

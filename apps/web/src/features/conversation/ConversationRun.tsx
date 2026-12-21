@@ -1,8 +1,9 @@
 import { QuestionSummary } from './QuestionSummary.js'
 import { RunFileChanges } from './RunFileChanges.js'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ContentReference, Message, Run } from '@keiko/protocol/domain'
-import type { ConversationResponseView, ConversationRunView, ConversationToolView } from '@keiko/protocol/gateway'
+import { isRunTerminalStatus, type ContentReference, type Message, type Run, type WebReplyStatus, type WebReplyTarget } from '@keiko/protocol/domain'
+import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
+import type { ConversationRunView, ConversationToolView } from '@keiko/protocol/gateway'
 import { BookOpen, Check, Copy, Loader2, Pencil, Play, RefreshCw, Send } from 'lucide-react'
 import { Button } from '../../ui/button.js'
 import { Textarea } from '../../ui/textarea.js'
@@ -14,6 +15,7 @@ import { ApprovalActionArea } from './ApprovalActionArea.js'
 import { MarkdownContent } from '../../ui/MarkdownContent.js'
 import { ContentReferenceCards, MessageReferences } from './ContentReferences.js'
 import { MessageImages } from './MessageImages.js'
+import { ReplyHeading, ReplyProgress, UserMessageBubble } from './ConversationMessageLayout.js'
 import { ToolExecutionItem } from './ToolExecutionItem.js'
 import { ToolDuration } from './ToolDuration.js'
 import { ScrollFade } from '../../ui/scroll-fade.js'
@@ -32,23 +34,24 @@ function ReasoningTrace({ text }: { text: string }) {
   </Trace>
 }
 
-/** 连续工具按实际展示的调用归组，按原事件顺序去重。隐藏的脚本父调用仍参与风险判断。 */
-function ProcessGroup({ items, view }: { items: readonly ConversationProcessItem[]; view: ConversationRunView }) {
+/** 连续工具按实际展示的调用归组；正文增量不重新计算未变化的过程组。 */
+const ProcessGroup = memo(function ProcessGroup({ items, allTools, active }: {
+  items: readonly ConversationProcessItem[]; allTools: readonly ConversationToolView[]; active: boolean
+}) {
   const [open, setOpen] = useState(false)
-  const active = view.run.status === 'running' || view.run.status === 'pending' || view.run.status === 'waiting_approval' ||
-    view.run.status === 'waiting_input' || view.run.status === 'cancelling'
   const first = items[0]
   if (items.length === 1 && first?.type === 'reasoning') return <ReasoningTrace text={first.text} />
 
   const tools = items.flatMap((item) => item.type === 'tool' ? [item.tool] : [])
-  const visible = visibleToolCalls(tools, view.tools)
+  const visible = visibleToolCalls(tools, allTools)
   const only = visible[0]
   if (items.length === 1 && first?.type === 'tool' && visible.length === 1 && only?.toolCallId === first.tool.toolCallId) {
     return <ToolExecutionItem tool={only} active={active} />
   }
 
-  const summary = presentToolGroup(visible, view.tools, active)
-  const risk = getToolRisk(collectToolCalls(tools, view.tools))
+  const summary = presentToolGroup(visible, allTools, active)
+  // 折叠入口仍包含隐藏的脚本父调用和子步骤的风险。
+  const risk = getToolRisk(collectToolCalls(tools, allTools))
   const renderedCalls = new Set<string>()
   return <Trace label={summary.label} icon={BookOpen} open={open} onOpenChange={setOpen}
     running={Boolean(summary.current && summary.current.status !== 'waiting_approval')}
@@ -64,7 +67,7 @@ function ProcessGroup({ items, view }: { items: readonly ConversationProcessItem
     {open && <ScrollFade className="mt-1 max-h-80 border-l border-border/70 pl-3" contentClassName="space-y-0.5">
       {items.map((item) => {
         if (item.type === 'reasoning') return <ReasoningTrace key={item.id} text={item.text} />
-        return visibleToolCalls([item.tool], view.tools).flatMap((tool) => {
+        return visibleToolCalls([item.tool], allTools).flatMap((tool) => {
           if (renderedCalls.has(tool.toolCallId)) return []
           renderedCalls.add(tool.toolCallId)
           return <ToolExecutionItem key={tool.toolCallId} tool={tool} active={active} />
@@ -72,10 +75,16 @@ function ProcessGroup({ items, view }: { items: readonly ConversationProcessItem
       })}
     </ScrollFade>}
   </Trace>
-}
+}, (previous, next) => previous.active === next.active && previous.allTools === next.allTools &&
+  previous.items.length === next.items.length && previous.items.every((item, index) => {
+    const other = next.items[index]
+    if (!other || item.id !== other.id) return false
+    if (item.type === 'reasoning') return other.type === 'reasoning' && item.text === other.text
+    return other.type === 'tool' && item.tool === other.tool
+  }))
 
 /** 原位编辑正文与引用并保留原图；取消保留正式记录，失败保留草稿，重复提交由同步锁拦截。 */
-function EditableUserMessage({ message, onResend, disabled }: {
+const EditableUserMessage = memo(function EditableUserMessage({ message, onResend, disabled }: {
   message: Message
   onResend?: (input: string, references: readonly ContentReference[]) => Promise<boolean>
   disabled: boolean
@@ -94,7 +103,7 @@ function EditableUserMessage({ message, onResend, disabled }: {
     finally { inFlight.current = false; setSending(false) }
   }
   return <>
-    <div data-reference-message={editing ? undefined : ''} data-editing-user-message={editing ? '' : undefined} className={`${editing ? 'w-full' : 'max-w-full'} space-y-2 whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-primary-muted px-4 py-2.5 text-[13px] leading-relaxed`}>
+    <UserMessageBubble editing={editing} referenceSource>
       <MessageImages sessionId={message.sessionId} attachments={message.attachments} />
       {editing ? <>
         {references.length > 0 && <ContentReferenceCards references={references} disabled={sending || disabled}
@@ -117,7 +126,7 @@ function EditableUserMessage({ message, onResend, disabled }: {
         {message.content && <div data-reference-source="">{message.content}</div>}
         <MessageReferences references={message.references} />
       </>}
-    </div>
+    </UserMessageBubble>
     {onResend && !editing && <button type="button" disabled={disabled} onClick={() => {
       setDraft(message.content); setReferences(message.references ?? []); setEditing(true)
     }}
@@ -125,87 +134,105 @@ function EditableUserMessage({ message, onResend, disabled }: {
       <Pencil className="h-3 w-3" />编辑消息
     </button>}
   </>
-}
+})
 
 /** 每段正文及工具保留所属 Run，确保文件链接、审批与执行状态使用真实来源。 */
-const ConversationRunContent = memo(function ConversationRunContent({ view, onOpenFile, showInterruption }: {
-  view: ConversationRunView
-  onOpenFile: (href: string, run: Run) => void
-  showInterruption: boolean
+const ConversationRunContent = memo(function ConversationRunContent({ view, onOpenFile }: {
+  view: ConversationRunView; onOpenFile: (href: string, run: Run) => void
 }) {
-  const items = useMemo(() => buildConversationRenderItems(view), [view])
-  const openFile = useCallback((href: string) => onOpenFile(href, view.run), [onOpenFile, view.run])
-  return <div data-conversation-segment={view.run.id} className="space-y-3">
-    {items.map((item) => item.type === 'text'
-      ? <MarkdownContent referenceSource wideBlocks key={item.block.id} text={item.block.text} provisional={item.block.provisional} onOpenFile={openFile} />
-      : item.type === 'user'
-        ? <div key={item.id} className="ml-auto flex w-[85%] flex-col items-end">
-            {view.messages.filter((message) => message.id === item.messageId).map((message) =>
-              <EditableUserMessage key={message.id} message={message} disabled={true} />)}
+  const { blocks, tools, questions, messages, interruptedText, run } = view
+  const items = useMemo(() => buildConversationRenderItems({ blocks, tools, questions }), [blocks, tools, questions])
+  const messageById = useMemo(() => new Map(messages.map((message) => [message.id, message])), [messages])
+  const openFile = useCallback((href: string) => onOpenFile(href, run), [onOpenFile, run])
+  const interrupted = run.status === 'failed' || run.status === 'cancelled' ? interruptedText : undefined
+  const active = !isRunTerminalStatus(run.status) && run.status !== 'interrupted'
+  // 首个正文块之前不留空节点，确保服务端受理不额外撑高等待气泡。
+  if (!items.length && !interrupted) return null
+  return <div data-conversation-segment={run.id} className="space-y-3">
+    {items.map((item) => {
+      switch (item.type) {
+        case 'text': return <MarkdownContent referenceSource wideBlocks key={item.block.id}
+          text={item.block.text} provisional={item.block.provisional} onOpenFile={openFile} />
+        case 'user': {
+          const message = messageById.get(item.messageId)
+          return <div key={item.id} className="ml-auto flex w-[85%] flex-col items-end">
+            {message && <EditableUserMessage message={message} disabled />}
             <span className="mt-1 text-[11px] text-muted-foreground">引导消息</span>
           </div>
-      : item.type === 'question'
-        ? <QuestionSummary key={item.id} question={item.question} />
-      : item.type === 'process'
-        ? <ProcessGroup key={item.id} items={item.items} view={view} />
-        : <div key={item.id} className="flex items-center gap-2 text-[12px] text-muted-foreground"><BookOpen className="h-3.5 w-3.5" />加载技能：{item.name}</div>)}
-    {view.interruptedText && (view.run.status === 'failed' || view.run.status === 'cancelled') && <div className="space-y-1">
-      <MarkdownContent referenceSource wideBlocks text={view.interruptedText} onOpenFile={openFile} />
-      {showInterruption && <p className="text-[11px] text-muted-foreground">回复中断，以上为已保存的部分内容。</p>}
+        }
+        case 'question': return <QuestionSummary key={item.id} question={item.question} />
+        case 'process': return <ProcessGroup key={item.id} items={item.items} allTools={tools} active={active} />
+        case 'skill': return <div key={item.id} className="flex items-center gap-2 text-[12px] text-muted-foreground">
+          <BookOpen className="h-3.5 w-3.5" />加载技能：{item.name}
+        </div>
+      }
+    })}
+    {interrupted && <div className="space-y-1">
+      <MarkdownContent referenceSource wideBlocks text={interrupted} onOpenFile={openFile} />
+      <p className="text-[11px] text-muted-foreground">回复中断，以上为已保存的部分内容。</p>
     </div>}
   </div>
 })
 
-/** 同一 Run 的继续结果原位追加；复制包含正式正文和保留的部分回复。 */
-export const ConversationRun = memo(function ConversationRun({ response, agentName, hideApproval, onApprovalResolved, onOpenFile, onOpenFileChange, onResend, onContinue, editDisabled = false }: {
-  response: ConversationResponseView; agentName: string; hideApproval: boolean; onApprovalResolved: () => void
+const replyLabels: Record<WebReplyStatus['status'], string> = {
+  pending: '等待同步', sending: '同步中', sent: '已同步至', failed: '同步失败', cancelled: '同步已取消', unknown: '同步结果未知',
+}
+
+/** 已完成的历史直接复用原视图；继续执行仍在同一 Run 中更新。 */
+export const ConversationRun = memo(function ConversationRun({ view, agentName, hideApproval, onApprovalResolved, onOpenFile, onOpenFileChange, onResend, onContinue, onReply, reply, editDisabled = false }: {
+  reply?: WebReplyStatus
+  onReply?: (target: WebReplyTarget) => void
+  view: ConversationRunView; agentName: string; hideApproval: boolean; onApprovalResolved: () => void
   onOpenFile: (href: string, run: Run) => void
   onOpenFileChange: (path: string, views: readonly ConversationRunView[]) => void
-  onResend?: (input: string, references: readonly ContentReference[]) => Promise<boolean>
-  onContinue?: () => Promise<boolean>
+  onResend?: (run: Run, input: string, references: readonly ContentReference[]) => Promise<boolean>
+  onContinue?: (run: Run) => Promise<boolean>
   editDisabled?: boolean
 }) {
-  const first = response.runs[0]
-  const view = response.runs[response.runs.length - 1]
-  const complete = first.run.id === response.id
+  const { run, origin } = view
   const [copied, setCopied] = useState(false)
   const [continuing, setContinuing] = useState(false)
   const continuePending = useRef(false)
-  const retryResponse = view.run.status === 'failed' && response.runs.every((segment) => !segment.interruptedText?.trim() &&
-    !segment.blocks.some((block) => block.type === 'text' && block.text.trim()) && segment.tools.length === 0)
+  const resend = useCallback((input: string, references: readonly ContentReference[]) =>
+    onResend?.(run, input, references) ?? Promise.resolve(false), [onResend, run])
+  const hasReply = view.blocks.some((block) => block.type === 'text' && /\S/.test(block.text))
+  const retryResponse = Boolean(onContinue && run.status === 'failed' && !view.interruptedText?.trim() && !hasReply && !view.tools.length)
   const continueResponse = async () => {
     if (!onContinue || editDisabled || continuePending.current) return
     continuePending.current = true
     setContinuing(true)
-    try { await onContinue() } finally { continuePending.current = false; setContinuing(false) }
+    try { await onContinue(run) } finally { continuePending.current = false; setContinuing(false) }
   }
-  const inlineUsers = new Set(first.blocks.flatMap((block) => block.type === 'user' ? [block.messageId] : []))
-  const users = first.messages.filter((message) => message.role === 'user' && !inlineUsers.has(message.id))
-  const containsSteering = first.messages.filter((message) => message.role === 'user').length > 1
-  const isGenerating = view.run.status === 'pending' || view.run.status === 'running' || view.run.status === 'cancelling'
-  const source = first.origin?.kind === 'local' ? 'Web' : first.origin?.kind === 'channel'
-      ? `${first.origin.channelType} · ${first.origin.accountId} · ${first.origin.peer.kind}:${first.origin.peer.id}` : null
-  const text = response.runs.flatMap((segment) => [
-    ...segment.blocks.flatMap((block) => block.type === 'text' ? [block.text] : []),
-    segment.interruptedText,
-  ]).filter(Boolean).join('\n\n')
+  const userMessages = useMemo(() => view.messages.filter((message) => message.role === 'user'), [view.messages])
+  const containsSteering = userMessages.length > 1
+  const inlineUsers = containsSteering ? new Set(view.blocks.flatMap((block) => block.type === 'user' ? [block.messageId] : [])) : null
+  const users = inlineUsers ? userMessages.filter((message) => !inlineUsers.has(message.id)) : userMessages
+  const isGenerating = run.status === 'pending' || run.status === 'running' || run.status === 'cancelling'
+  const source = origin?.kind === 'web' ? `Web · ${origin.operatorId}` : origin?.kind === 'local' ? 'Web' : origin?.kind === 'channel'
+    ? `${origin.channelType} · ${origin.accountId} · ${origin.peer.kind}:${origin.peer.id}` : null
+  const terminal = isRunTerminalStatus(run.status)
+  const runViews = useMemo(() => [view], [view])
   const copy = async () => {
+    const text = [...view.blocks.flatMap((block) => block.type === 'text' ? [block.text] : []), view.interruptedText].filter(Boolean).join('\n\n')
     try { await navigator.clipboard.writeText(text); setCopied(true) } catch { setCopied(false) }
   }
-  return <article data-conversation-run={response.id} className="space-y-5">
+  return <article data-conversation-run={run.id} className="space-y-5">
     {users.map((message, index) => <div key={message.id} className="ml-auto flex w-[85%] flex-col items-end">
-      <EditableUserMessage message={message} onResend={!containsSteering && index === users.length - 1 ? onResend : undefined} disabled={editDisabled} />
-      <div className="mt-1 max-w-full break-all text-right text-[11px] text-muted-foreground">{source && `${source} · `}{new Date(message.createdAt).toLocaleTimeString()}</div>
+      <EditableUserMessage message={message} onResend={onResend && !containsSteering && index === users.length - 1 ? resend : undefined} disabled={editDisabled} />
+      <div className="mt-1 max-w-full break-all text-right text-[11px] text-muted-foreground">
+        {source && `${source} · `}{new Date(message.createdAt).toLocaleTimeString()}
+        {onReply && origin?.kind === 'channel' && <button type="button" disabled={editDisabled} className="ml-2 text-foreground hover:underline disabled:opacity-50"
+          onClick={() => onReply({ inboxId: origin.inboundMessageId, channelType: origin.channelType, accountId: origin.accountId, peer: origin.peer })}>回复</button>}
+      </div>
     </div>)}
     <div data-reference-message="" className="space-y-2">
-      <div className="flex items-center gap-2 text-[12px] font-semibold">
-        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground shadow-[var(--shadow-keiko-sm)]">K</span>
-        <span>{agentName}</span>
-        <span className="text-[11px] font-normal text-muted-foreground">{new Date(first.run.createdAt).toLocaleTimeString()}</span>
-      </div>
+      <ReplyHeading agentName={agentName} time={new Date(run.createdAt).toLocaleTimeString()}>
+        {reply && <span role="status" className="min-w-0 truncate text-[11px] font-normal text-muted-foreground" title={replyTargetLabel(reply)}>
+          {replyLabels[reply.status]} {replyTargetLabel(reply)}
+        </span>}
+      </ReplyHeading>
       <div className="min-w-0 space-y-3 pl-7">
-        {response.runs.map((segment) => <ConversationRunContent key={segment.run.id} view={segment}
-          onOpenFile={onOpenFile} showInterruption={segment === view} />)}
+        <ConversationRunContent view={view} onOpenFile={onOpenFile} />
         {view.pendingApproval && !hideApproval && <ApprovalActionArea approval={view.pendingApproval} onResolved={onApprovalResolved} />}
         {view.run.status === 'failed' && <div className="space-y-2 rounded-2xl border border-destructive/30 bg-destructive-muted p-3.5 text-[12px] text-destructive">
           <div className="font-medium">{view.run.errorReason === 'MAX_TURNS_EXCEEDED' ? '任务已达到轮数上限' : '任务执行异常终止'}</div>
@@ -228,15 +255,10 @@ export const ConversationRun = memo(function ConversationRun({ response, agentNa
           <span>请求异常，正在自动重试{view.retry.attempt !== undefined ? `（${view.retry.attempt}${view.retry.maxAttempts !== undefined ? `/${view.retry.maxAttempts}` : ''}）` : ''}
             {view.retry.delayMs ? `，等待 ${Math.ceil(view.retry.delayMs / 1000)} 秒` : ''}</span>
         </div>}
-        {complete && (view.run.status === 'completed' || view.run.status === 'failed' || view.run.status === 'cancelled') && <RunFileChanges views={response.runs} onOpenFileChange={onOpenFileChange} />}
-        {isGenerating && <div role="status" aria-label="正在生成回复" className="flex h-4 items-center gap-1 text-muted-foreground">
-          {[0, 140, 280].map((delay) => <span key={delay} aria-hidden="true"
-            className="h-1.5 w-1.5 animate-run-dot-bounce rounded-full bg-current motion-reduce:animate-none"
-            style={{ animationDelay: `${delay}ms` }} />)}
-        </div>}
-        {(view.run.status === 'completed' || view.run.status === 'failed' || view.run.status === 'cancelled') &&
-          text.trim() &&
-          <button type="button" disabled={!complete} title={complete ? undefined : '正在加载完整回复'} onClick={() => void copy()} onMouseLeave={() => setCopied(false)}
+        {terminal && <RunFileChanges views={runViews} onOpenFileChange={onOpenFileChange} />}
+        {isGenerating && !hasReply && <ReplyProgress />}
+        {terminal && (hasReply || view.interruptedText?.trim()) &&
+          <button type="button" onClick={() => void copy()} onMouseLeave={() => setCopied(false)}
             className="flex items-center gap-1.5 rounded-full px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer disabled:opacity-50">
             {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}{copied ? '已复制' : '复制回复'}
           </button>}

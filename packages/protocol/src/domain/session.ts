@@ -1,6 +1,7 @@
 import { isThinkingLevel } from './model.js'
 import type { AccessMode, AgentConfig, AgentLimits } from './agent.js'
 import type { ToolCall } from './tool.js'
+import { isWebInputOrigin, type WebInputOrigin } from './session-input.js'
 import {
   buildChannelRuntimeKey,
   buildChannelSessionKey,
@@ -18,14 +19,14 @@ import type {
 } from './channel.js'
 
 /**
- * 由 Session 与入站关联派生的本地或渠道执行来源。
+ * 从会话、持久输入或真实入站关联派生执行来源；渠道会话可由 Web 另起一轮。
  */
 export type RunExecutionSnapshot =
   | {
       version: 1
       runtimeKey: string
       baseSessionKey: SessionKey
-      origin: { kind: 'local' }
+      origin: { kind: 'local' } | WebInputOrigin
     }
   | {
       version: 1
@@ -68,6 +69,11 @@ export function assertRunExecutionSnapshot(execution: RunExecutionSnapshot): voi
     ) {
       throw invalidExecution('Local execution source or runtime identity is invalid')
     }
+    return
+  }
+  if (execution.origin.kind === 'web') {
+    if (!isWebInputOrigin(execution.origin) || baseParts.kind === 'local' || execution.runtimeKey !== execution.baseSessionKey ||
+        ('dmScope' in execution && execution.dmScope !== undefined)) throw invalidExecution('Invalid Web input origin')
     return
   }
   if (execution.origin.kind !== 'channel') {
@@ -124,7 +130,7 @@ export function assertRunExecutionSessionBinding(
       session.agentId !== baseParts.agentId ||
       session.sessionKey !== execution.baseSessionKey ||
       (execution.origin.kind === 'local' && sessionParts.kind !== 'local') ||
-      (execution.origin.kind === 'channel' && sessionParts.kind === 'local')
+      (execution.origin.kind !== 'local' && sessionParts.kind === 'local')
     ) {
       throw new Error()
     }

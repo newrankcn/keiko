@@ -7,33 +7,28 @@ import {
 } from '../src/models/conversation/message-scroll.js'
 
 describe('shouldScrollToBottomForPendingInput', () => {
-  it('收到当前会话的新提交快照时触发滚底', () => {
-    const initial = { sessionId: 's1' }
-    const withRunId = { sessionId: 's1' }
+  it('新气泡开始时滚底，受理后仍是同一条消息，不再次滚底', () => {
+    const initial = { sessionId: 's1', scrollId: 'local:1' }
+    const accepted = { ...initial, runId: 'run_1' }
 
-    expect(shouldScrollToBottomForPendingInput(initial, null, 's1')).toBe(true)
-    expect(shouldScrollToBottomForPendingInput(withRunId, initial, 's1')).toBe(true)
+    expect(shouldScrollToBottomForPendingInput(initial, undefined, 's1')).toBe(true)
+    expect(shouldScrollToBottomForPendingInput(accepted, initial.scrollId, 's1')).toBe(false)
+    expect(shouldScrollToBottomForPendingInput({ sessionId: 's1', scrollId: 'local:2' }, initial.scrollId, 's1')).toBe(true)
   })
 
-  it('相同引用重渲染或清空为 null 时不重复触发', () => {
-    const pending = { sessionId: 's1' }
-
-    expect(shouldScrollToBottomForPendingInput(pending, pending, 's1')).toBe(false)
-    expect(shouldScrollToBottomForPendingInput(null, pending, 's1')).toBe(false)
-    expect(shouldScrollToBottomForPendingInput(null, null, 's1')).toBe(false)
+  it('重试、控制操作和清除提交状态不抢占历史滚动位置', () => {
+    expect(shouldScrollToBottomForPendingInput({ sessionId: 's1' }, 'local:1', 's1')).toBe(false)
+    expect(shouldScrollToBottomForPendingInput(null, 'local:1', 's1')).toBe(false)
   })
 
-  it('提交快照归属其他会话时不触发滚底', () => {
-    const otherSessionPending = { sessionId: 's2' }
+  it('只匹配当前会话；新会话创建时不把同一条消息当成另一次发送', () => {
+    const draft = { sessionId: null, scrollId: 'local:1' }
+    const promoted = { ...draft, sessionId: 's1' }
 
-    expect(shouldScrollToBottomForPendingInput(otherSessionPending, null, 's1')).toBe(false)
-    expect(shouldScrollToBottomForPendingInput(otherSessionPending, null, null)).toBe(false)
-  })
-
-  it('草稿会话（sessionId 为 null）匹配同为空会话的提交快照', () => {
-    const draftPending = { sessionId: null }
-
-    expect(shouldScrollToBottomForPendingInput(draftPending, null, null)).toBe(true)
+    expect(shouldScrollToBottomForPendingInput(draft, undefined, null)).toBe(true)
+    expect(shouldScrollToBottomForPendingInput(promoted, draft.scrollId, 's1')).toBe(false)
+    expect(shouldScrollToBottomForPendingInput(promoted, undefined, 's2')).toBe(false)
+    expect(shouldScrollToBottomForPendingInput(promoted, undefined, null)).toBe(false)
   })
 })
 

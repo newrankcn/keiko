@@ -16,7 +16,7 @@ export class ModelStatisticsAccumulator {
   private latencySamples = 0
   private latencyTotal = 0
   private outputTotal = 0
-  private generationTotal = 0
+  private requestDurationTotal = 0
   private latestUsage: { time: number; key: string } | undefined
   private latestContext: { time: number; key: string } | undefined
 
@@ -50,9 +50,9 @@ export class ModelStatisticsAccumulator {
     if (span.name === 'keiko.model.request') {
       const latency = number('keiko.model.first_token_ms')
       if (latency !== null) { this.latencySamples++; this.latencyTotal += latency }
-      const output = number('gen_ai.usage.output_tokens'), duration = number('keiko.model.generation_duration_ms')
+      const output = number('gen_ai.usage.output_tokens'), duration = number('keiko.model.request_duration_ms')
       if (output !== null && output > 0 && duration !== null && duration > 0) {
-        this.outputTotal += output; this.generationTotal += duration
+        this.outputTotal += output; this.requestDurationTotal += duration
       }
     }
     const order = { time: span.endTime[0] * 1000 + span.endTime[1] / 1e6, key: `${span.context.traceId}:${span.context.spanId}` }
@@ -69,14 +69,14 @@ export class ModelStatisticsAccumulator {
     }
   }
 
-  /** 无有效样本保持 null；速度分子分母始终来自同一批请求。 */
+  /** 无有效样本保持 null；速度分子分母始终来自同一批请求的端到端输出与耗时。 */
   finish(): SessionModelStatistics {
     if (!this.meteredCalls) {
       this.result.contextUsage.totalInputTokens = null
       this.result.contextUsage.totalCacheReadTokens = null
     }
     this.result.performance.averageFirstTokenMs = this.latencySamples ? this.latencyTotal / this.latencySamples : null
-    this.result.performance.tokensPerSecond = this.generationTotal > 0 ? this.outputTotal * 1000 / this.generationTotal : null
+    this.result.performance.tokensPerSecond = this.requestDurationTotal > 0 ? this.outputTotal * 1000 / this.requestDurationTotal : null
     return this.result
   }
 }

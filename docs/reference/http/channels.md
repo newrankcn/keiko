@@ -6,9 +6,9 @@
 
 消息渠道沿用 Gateway Bearer Token、Origin 和 ready 门禁。账号状态接口只暴露脱敏状态，不返回 Secret、Bot ID、Peer、发送者、消息正文或 SDK 原始错误。受认证的企业微信配置接口返回 Bot ID、访问名单和路由等编辑所需的非敏感设置，Secret 始终只写不读。
 
-所有渠道通过共享投递 Worker 接收 Run 状态。自动或手动上下文压缩进行期间，Worker 将“上下文压缩中”合并到当前主回复草稿；渠道适配器不单独解析 Run 事件，因此后续新增渠道沿用相同行为。
+`ChannelMessageDelivery` 统一派发正式发件。上下文压缩状态和流式增量合并到内存预览，不更新正式发件表；驱动只处理平台显示和回执。
 
-Run 以 `MAX_TURNS_EXCEEDED` 失败时，共享 Worker 向原来源投递“本次任务已达到模型调用轮数上限。可在当前聊天发送消息继续任务。”。后续消息沿用既有路由创建新 Run，不恢复已失败的 Run。
+Run 以 `MAX_TURNS_EXCEEDED` 失败时，投递侧向原来源发送“本次任务已达到模型调用轮数上限。可在当前聊天发送消息继续任务。”。后续消息沿用既有路由创建新 Run，不恢复已失败的 Run。
 
 Run 以 `TOOL_TIMEOUT` 失败时，回复提示工具执行超时、任务已停止，并建议缩小操作范围后重试；具体耗时见执行记录。`TOOL_OUTCOME_UNKNOWN` 表示工具执行超时或中断后结果无法确认，回复提示任务已停止，须先在控制台核对执行结果再决定是否重试。其他失败继续回复“任务执行失败，请在控制台查看详情。”。
 
@@ -71,6 +71,7 @@ Extension 通过 [类型化 API](../../extensions/api/management.md) 访问相�
 | header | `If-Match` | string | 是 | 强 ETag 格式，值为读取配置时取得的 `settingsRevision`；缺失返回 `428 PRECONDITION_REQUIRED` |
 | body | `configuration` | WecomChannelSetting | 是 | 完整替换企业微信根设置与账号；不得包含 Secret |
 | body | `bindings` | ChannelBindingSetting[] | 是 | 完整替换企业微信路由；每个已启用账号必须有有效默认路由，目标 Agent 必须已装配；停用账号可暂缺默认路由 |
+| body | `replacement` | `{ accountId: string; secret: string }` | 否 | 仅换 Bot 时提供；`accountId` 为原账号 ID，`secret` 为候选 Secret。一次只能更换一个 Bot。 |
 
 ```json
 {
@@ -84,9 +85,11 @@ Extension 通过 [类型化 API](../../extensions/api/management.md) 访问相�
 }
 ```
 
-保存复用文件配置的严格校验，拒绝未知字段、同一份当前配置中的重复机器人身份、重复路由及无效访问名单；Agent ID 规范化为小写。其他应用设置保持原值。账号 ID 通过字典键表示，允许原地修改 Bot ID 和 endpoint，也允许移除旧账号后用另一个账号 ID 接入同一机器人。账号配置只读 JSON，认证状态仅在内存中保存，不维护独立账号登记表。移除账号不删除其独立 Secret 或已有任务，保存后立即按既有生命周期规则收口未开始消息与待投递回复。
+保存复用文件配置的严格校验，拒绝未知字段、重复 Bot ID、重复路由和无效访问名单。可编辑路由的 Agent ID 规范化为小写。`endpoint` 只影响连接。移除账号后其本地 ID 永久退役，复用返回 `51207 CHANNEL_ACCOUNT_ID_RETIRED`（409）。历史 Run 与凭据按原账号保留。
 
-更换 Bot ID 或规范化后的 endpoint 时，先暂停该账号的入站、队列认领与投递并等待在途操作及旧连接退出，再逐个 Agent 库按账号和待处理状态结束未开始消息并放弃未完成投递，不使用接收水位；原因记为 `CHANNEL_ACCOUNT_RECONFIGURED`，收口后启动新连接；在线比较变更前后的配置识别身份更换，当前连接认证结果只保留在内存中。已有 Run 和历史记录保留。只修改 Secret 沿用普通重连，不触发上述机器人更换收口；停机期间修改同一 account_id 的机器人后，待恢复消息使用当前已认证配置，不再核对历史机器人身份。
+保存其他账号时，须原样提交 Agent 删除任务占用的停用账号及其绑定，保留这些绑定的相对顺序。省略该账号或修改其配置、绑定、Secret 返回 `51202 CHANNEL_ACCOUNT_BUSY`（409）。
+
+换 Bot 时，在 `configuration.accounts[旧账号 ID]` 填写新 `botId` 并启用账号，`bindings` 仍引用旧账号 ID。服务端在候选认证前和配置提交前复核新旧账号准入，原账号被 Agent 删除任务占用时返回 `51202 CHANNEL_ACCOUNT_BUSY`（409）。候选连接认证通过前不接收业务，旧账号照常工作。服务端在配置保存时分配新 ID 并重写对应绑定，成功响应返回新账号键和修订。候选认证失败返回 `51213 CHANNEL_AUTH_FAILED`，不切换旧账号。已提交但旧连接未退出时返回 `applyErrorCode`，两侧门禁持续关闭，可重新提交已保存的配置续做。候选提交后掉线则按新配置重连。只换 Secret 时调用下方凭据接口。
 
 修订冲突返回 `51003 CONFIG_REVISION_CONFLICT`（409），`data.settingsRevision` 为最新值；调用方应保留草稿，显式重读合并，不能自动覆盖。配置非法或由宿主管理时返回 `51203 CHANNEL_CONFIG_INVALID`（400）。保存后在线替换连接、访问策略与路由，无需重启 Gateway。只重建配置或路由发生变化的账号连接，已有任务和已接收消息保留原路由；停用、移除和撤权继续遵守既有队列与投递收口规则。根 `session`、时区等启动配置不会因保存渠道设置而一并热更新。
 
@@ -124,7 +127,9 @@ Secret 独立写入 `config/channel-credentials.json`，POSIX 文件／目录分
 
 凭据已写入但在线应用失败时，HTTP 仍返回 200、当前 `hasCredentials` 及可选的 `applyErrorCode: "CHANNEL_CONFIG_APPLY_FAILED"`。可再次保存渠道配置重试应用，无需重新提交 Secret；实际认证结果另读账号状态。
 
-稳定错误包括 `51201 CHANNEL_ACCOUNT_NOT_FOUND`（404）、`51203 CHANNEL_CONFIG_INVALID`（400）、`51212 CHANNEL_CREDENTIALS_UNAVAILABLE`（503）及 `51003 CONFIG_REVISION_CONFLICT`（409）。
+保存和移除 Secret 都会核对 Bot ID 绑定。绑定与配置冲突，或账号已有收件但缺少绑定时，返回 `51206 CHANNEL_ACCOUNT_IDENTITY_MISMATCH`（409）。恢复原绑定和匹配的配置后可重试，更换机器人须使用新账号 ID。
+
+其他稳定错误包括 `51201 CHANNEL_ACCOUNT_NOT_FOUND`（404）、`51203 CHANNEL_CONFIG_INVALID`（400）、`51212 CHANNEL_CREDENTIALS_UNAVAILABLE`（503）及 `51003 CONFIG_REVISION_CONFLICT`（409）。
 
 ## 查询账号状态
 
@@ -166,7 +171,7 @@ Secret 独立写入 `config/channel-credentials.json`，POSIX 文件／目录分
 
 data / 行为说明：`200 OK`，返回 `{ accounts: ChannelAccountSummary[] }`。完整字段见 [Gateway 协议](../../../packages/protocol/src/gateway/index.ts)。
 
-列表同时包含当前配置账号和现存接收凭据中的账号；账号配置移除且凭据全部回收后不再展示，只认证过但从未接收消息的账号移除后也不再展示。核心字段包括：
+列表包含当前装配、等待在线应用及注册表中保留的账号。退役账号以停止状态保留摘要；账号切换未收口时准入状态为 `CHANNEL_ACCOUNT_BUSY`。核心字段包括：
 
 - `channelType`、`accountId`、`configured`、`enabled`
 - `defaultAgentId`、`agentIds`、`peerBindingCount`
@@ -177,7 +182,7 @@ data / 行为说明：`200 OK`，返回 `{ accounts: ChannelAccountSummary[] }`�
 
 `identityStatus` 为 `unbound` 或 `verified`，表示当前进程是否已完成当前配置身份的认证。重启或更换机器人后进入 `unbound` 并重新认证，不从历史消息恢复认证状态；本次连接与当前配置的身份一致性仍须校验。来源快照与当前配置一致的已接收消息仍可恢复排队执行。
 
-接收序号由各 Agent 库的入站表在本地事务自动生成，仅用于同库消息排序；不保证跨 Agent 递增，也不作为外部游标。账号状态不再返回 `lastInboundSeq`。同一 Session 按本地序号 FIFO 排队；发送按所属 Agent 的待处理来源轮询，不比较各库序号。
+账号状态不返回内部序号。Session 内按统一输入事件 FIFO；收件和发件各自的 `seq` 仅用于单库内排序和清理，各 Agent 之间不比较。
 
 账号停用、移除、更换机器人或撤权时，系统先暂停该账号的新入站、队列认领与投递并等待在途操作退出，再直接按账号及待处理状态更新各 Agent 库；不依赖序号水位，已有 Run 保留。处理进度不单独持久化；中断后按启动时的当前配置重新筛选剩余待处理消息。配置已恢复启用或授权时，尚未关闭且仍符合当前来源与访问规则的消息可以继续处理。
 
@@ -189,11 +194,11 @@ data / 行为说明：`200 OK`，返回 `{ accounts: ChannelAccountSummary[] }`�
 
 详细配置结构见 [Gateway 配置参考](../../configuration.md)。
 
-收发消息统一保存于 Agent 库的 17 列 `channel_messages`，direction 为 0 接收/1 发送；入站 `event_id` 对文本引用与 Web 共用的 `run_events` 输入记录，对停止指令引用首次取消事件；所属 Run、正式正文及停止目标均沿事件解析，渠道表不保存 Run 副本。执行中的同账号、Peer 和发送者后续普通文本按 FIFO 自动引导，在安全边界提交；等待审批、控制指令及其他来源继续排队，引导不另建主回复。出站 `event_id` 保存普通回复的公开事件水位或审批/中断事件，固定控制回执为 NULL；正文从事件或父输入结果码临时重建，不保存历史发送文案，发送及回执按事件 ID 条件更新；每个输入最多一条文本主回复，审批与必要中断提示单独存行。实际发送报错、拒绝、超时立即将该输出置 failed，不自动重试；流式中途失败后不补发最终回复，Run 继续执行。重启仅恢复出站 pending/sending，发送前连接未就绪则等待连接。
+渠道输入和 Web 共用 `SessionInput` 调度，正式收发分别保存于 `channel_inbox_messages` 与 `channel_outbox_messages`。共享 Session 只允许一个活跃 Run，运行时仅同账号、Peer 和发送者的普通队首输入可引导；其他来源等执行器物理退出后接续，不等待出站 ACK。流式预览至少间隔 300ms，失败不影响最终回复。正式待办在网络调用前记录尝试 ID；明确失败记 `failed`，超时或重启发现遗留尝试记 `unknown`，仅未尝试的 `pending` 可以接续。并发和防抖详见[渠道消息规格](../../specs/channel-messages.md)。
 
-`channel.messages_cleanup` Job 负责整组回收：无创建 Run、输入和全部输出均终结的组从最后变化起保留 30 天，包含 stop 与无 Session 的拒绝消息；Session 删除后按删除时间保留 30 天。周期定时器只登记 Job，按每批 500 个根消息、每轮至多 10 批及批次间 50 ms 预算执行。保留关联或未解决清理 Job 期间不复用 Session ID，过期整组删除后允许重新接收同一外部消息键。当前账号认证及访问策略继续校验；同 ID 同账号、Peer、发送者以首次接收为准，不再比较正文摘要或历史机器人身份。
+`channel.messages_cleanup` 按保留期先清理已终结出站，再清理无引用的到期收件。创建 Run 的收件随原 Session 保留，Session 删除后保留排重记录 30 天；其他收件到期且无出站引用后可清理。清理未完成时不复用原 Session ID。
 
-Web 专用 question 工具不装配到企微来源 Run，渠道继续文字追问；企微回复创建后续任务，不作为 Web 提问的答案。如果 Web 与企微共用同一实体 Session，Web 在 waiting_input 等待时，企微新消息按原单活动 Run/FIFO 规则排队；独立 Session 可并行。
+企微来源和 Web 在企微会话追加的任务均使用文字追问。Web 续聊统一排队，审批在控制台处理。勾选或指定目标时，任务成功后只向该账号对应的私聊或群主动发送 Agent 最终回答。同步结果在 Web 独立展示。详见[输入队列与同步目标](./session-inputs.md)。
 
 普通工具需要审批时，企业微信会发送带执行摘要的“允许本次／拒绝”卡片。仅该任务的原始消息发送者可以在原会话中审批，群内其他成员不能代批；但群聊中的执行摘要会对群成员可见。选择后原卡片替换为无按钮的审批结果，并保留工具、执行摘要、审批人和处理时间，便于从消息历史回溯。回调仍复核当前访问权限。涉及保险库秘密的调用只展示控制台引导和拒绝按钮，须在 Keiko Web 控制台查看完整参数后批准；旧卡片的批准回调同样被拦截，审批保持 pending，不恢复 Run。启用账号并授权发送者允许其审批自身任务中的普通工具调用，不会改变工具的 allow/ask/deny 策略。控制台审批保留可用，过期、取消和已决审批不能通过旧卡片重新执行。
 
@@ -207,7 +212,7 @@ Web 专用 question 工具不装配到企微来源 Run，渠道继续文字追�
 
 ## 智能体永久删除对渠道的影响
 
-删除智能体前，从保存与活动绑定的并集确定受影响账号，包含精确用户/群绑定所在账号。共享账号中其他智能体有未完成 Run、排队消息、投递或执行器时阻止删除。通过后，在账号暂停及在途操作退出的边界内一次保存名单移除、所有目标绑定清除和账号 disabled，再停止旧连接和发布新路由；Secret 和账号资料保留。未完成清理期间不能重新启用相关账号。停用账号可缺默认路由，补齐/确认现存智能体路由后须显式启用；重新创建同 ID 不恢复任何绑定。完整行为见 [Agent 删除接口](./agents.md#9-预览并永久删除智能体)。
+删除智能体前，从保存与活动绑定和目标库保留的收件记录确定受影响账号。共享账号中其他智能体有未完成 Run、排队消息、投递或执行器时阻止删除。受理删除时关闭受影响账号的入站、队列认领和发送，排空在途操作后一次保存名单移除、目标绑定清除和账号停用，再停止旧连接并发布新路由。Secret 和账号资料保留。删除任务未完成时，这些账号继续关闭准入；补齐或确认路由后须显式启用。重新创建同 ID 不恢复任何绑定。完整行为见 [Agent 删除接口](./agents.md#9-预览并永久删除智能体)。
 
 ## HTTP 数字错误码对照
 
@@ -223,3 +228,4 @@ Web 专用 question 工具不装配到企微来源 Run，渠道继续文字追�
 | 50618 | 409 | `TOOL_OUTCOME_UNKNOWN` | 工具副作用结果无法确认 |
 | 51201 | 404 | `CHANNEL_ACCOUNT_NOT_FOUND` | 渠道账号不存在 |
 | 51202 | 409 | `CHANNEL_ACCOUNT_BUSY` | 渠道账号正忙 |
+| 51207 | 409 | `CHANNEL_ACCOUNT_ID_RETIRED` | 已退役账号 ID 不能复用 |

@@ -260,16 +260,8 @@ export class SelkiesStreamBridge {
     if (this.closed) throw new Error('Selkies stream closed')
     if (this.sendOnControllerViewer(commands)) return
     for (let attempt = 0; attempt < 2; attempt++) {
-      const controller = await this.waitForController()
-      if (controller?.socket && controller.open && controller.socket.readyState === controller.socket.OPEN) {
-        try {
-          for (const command of commands) controller.socket.send(command)
-          return
-        } catch (error) {
-          if (!this.closed && (this.pickControllerViewer() || this.viewers.size > 0)) continue
-          throw error
-        }
-      }
+      await this.waitForController()
+      if (this.sendOnControllerViewer(commands)) return
       if (!this.closed && this.viewers.size > 0) continue
       await this.sendControlCommands(commands)
       return
@@ -429,10 +421,16 @@ export class SelkiesStreamBridge {
     if (!controller || !controller.open || !controller.socket || controller.socket.readyState !== controller.socket.OPEN) {
       return false
     }
+    // 仅允许整批尚未发出时重试。已投递部分退格后再重放会误删组字前的正文。
+    let sent = 0
     try {
-      for (const command of commands) controller.socket.send(command)
+      for (const command of commands) {
+        controller.socket.send(command)
+        sent++
+      }
       return true
-    } catch {
+    } catch (error) {
+      if (sent) throw error
       return false
     }
   }

@@ -2,7 +2,13 @@
 
 > HTTP/SSE 与私有宿主管理传输参考。Extension 作者使用 [类型化 API](../../extensions/README.md)；本文不作为模块导入或路由拼接教程。
 
-Gateway 声明 `session-input-queue` 能力后，本地会话可在任务运行时提交下一条输入。HTTP 协议仍为 v2，普通 JSON 沿用 `{ code, data, msg }`，所有端点要求 Bearer、Origin 和既有就绪门禁。待发送项不是正式用户消息，也不构成模型授权。渠道输入通过 channel_messages.event_id 复用相同持久记录，Web 队列快照及编辑/取消/引导端点只管理本地会话输入。渠道宿主可将同账号、Peer 和发送者的后续普通文本自动引导当前 running 渠道 Run，正式提交后复用原主回复；该能力不放开 Web 端点的来源限制。
+Gateway 声明 `session-input-queue` 能力后，本地会话可在任务运行时提交下一条输入。返回 `canQueueWebInput: true` 的外部会话始终通过此队列追加 Web 文本。HTTP 协议为 v2，普通 JSON 沿用 `{ code, data, msg }`，所有端点要求 Bearer、Origin 和既有就绪门禁。写入需要 `chat:write`，Full 会话投递、编辑及恢复另需 `chat:full_access`。
+
+## 选择渠道同步目标
+
+`GET /v1/sessions/:sessionId/reply-targets` 需要 `chat:write` 和 `channel:reply`，返回 `data.targets` 数组。每项包含 `inboxId`、`channelType`、`accountId` 和 `peer: { kind, id }`。Gateway 从当前会话真实创建过 Run 的渠道收件中筛选，按现行路由与访问策略过滤，再按渠道、账号和对端去重。归档会话返回空数组。
+
+Web 始终回显回答。同步时提交一个 `targetInboxId`，可取候选项的 `inboxId` 或原渠道消息的 `origin.inboundMessageId`。提交时目标失效会拒绝请求并保留 Web 草稿，提交后目标失效则取消同步。群目标对应原群。共享历史内的其他私聊用户各有独立地址。
 
 ## 1. 受理待发送输入
 
@@ -12,16 +18,19 @@ Gateway 声明 `session-input-queue` 能力后，本地会话可在任务运行�
 | method | `POST` |
 | 鉴权 | Bearer Token |
 | 成功 HTTP 状态 | 202 |
-| 请求体 | `SubmitSessionInput`，见下表 |
+| 请求体 | `SubmitWebSessionInput`，见下表 |
 | 响应 | `{ code: 0, data: { inputRef, queue: SessionInputSnapshot }, msg: "success" }` |
 
 | 位置 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- | --- |
-| path | `sessionId` | string | 是 | 普通本地会话 |
+| path | `sessionId` | string | 是 | 本地会话或保留期内的外部会话 |
 | header | `Idempotency-Key` | string | 是 | 同一次提交的不确定重试复用原值 |
 | body | `input` | string | 是 | 原始正文，可为空；正文、图片、引用至少一项非空 |
 | body | `attachmentIds` | string[] | 否 | 同会话 ready 图片，最多 4 张；顺序保留，可在不同输入复用 |
 | body | `references` | ContentReference[] | 否 | 原有引用结构与限额，省略为空 |
+| body | `targetInboxId` | string | 否 | 当前渠道会话的目标收件引用，需 `channel:reply`。省略时回答在 Web 展示。 |
+
+渠道会话要求非空文本，图片和引用清单须为空。Web 操作者取自认证主体，幂等键按操作者隔离，首次请求摘要包含目标。每条 Web 输入独立创建一轮，和渠道消息按 FIFO 执行。Web 只能编辑、取消本人在该会话提交的待发送项，目标随首次提交固定。手动引导限本地会话，渠道自动引导要求账号、Peer 与发起人均匹配。
 
 ```json
 {
@@ -65,6 +74,8 @@ Gateway 声明 `session-input-queue` 能力后，本地会话可在任务运行�
 
 `SessionInputSnapshot` 包含 sessionId、独立单调 revision、pausedReason、activeRunId 和至多 20 项 inputs。pausedReason 为 null、USER_CANCELLED、RUN_FAILED 或 INPUT_FAILED。每项返回 id、revision、state、delivery、input、references、attachments、errorCode，不公开幂等摘要。已送达/取消项不出现在列表。对话 `/conversation` 的 `inputQueue` 也在同一读事务捕获。
 
+外部会话的 `inputs` 只列出 Web 队列项，附 `webOrigin` 和可选 `replyTarget`。`GET /inputs` 及其 SSE 另返回 `latestRunId` 和最近 20 个完成任务中的同步回执 `replies`。回执含目标、`runId` 和 `status`（pending、sending、sent、failed、unknown、cancelled）。历史分页在相应的 `ConversationRunView.reply` 返回当时的投递状态。
+
 ## 3. 订阅快照更新
 
 | 项目 | 内容 |
@@ -82,7 +93,7 @@ data: {"sessionId":"sess_123","revision":2,"pausedReason":null,"activeRunId":"ru
 
 ```
 
-订阅先于首次快照读取，提交唤醒时比较 revision 与 activeRunId；相同状态不重复发送。空闲时每 15 秒发送注释保活，不轮询数据库。重连读取当前完整状态，不要求续读游标；内部输入不占 Run SSE seq。Web 在 activeRunId 变化时刷新对话并切换 Run 订阅，关闭页面不停止服务端队列。
+订阅后读取完整快照，提交唤醒时比较 revision、activeRunId、latestRunId 和同步回执。空闲时每 15 秒发送注释保活。重连读取当前状态，内部输入独立于 Run SSE 序号。Web 在活动或最新任务变化时刷新对话并切换 Run 订阅，关闭页面后服务端继续执行已受理的队列。
 
 ## 4. 编辑待发送项
 
@@ -138,7 +149,7 @@ sessionId/inputRef 为必填路径参数。仅当前 running 的本地 Run 和 q
 | 请求体 | 无或空对象；path 的 sessionId 必填 |
 | 响应 | `{ code: 0, data: { queue: SessionInputSnapshot }, msg: "success" }` |
 
-停止/取消与失败会持久化暂停，下一项不会抵消用户停止。恢复将 failed 项按原位置变回 queued 并清空暂停原因；仍有未结束 Run 时继续等待，不能绕过审批/问题或自动接管 interrupted Run。重启先回收未送达认领并暂停为 INPUT_FAILED，已送达项不会重发。没有未知认领的正常持久队列在 Gateway ready 后自动衔接。
+本地和隔离私聊停止或失败时暂停队列，共享私聊及群聊继续调度其他输入。恢复清空暂停原因并将 failed 项按原位置变回 queued，渠道会话只重排当前操作者的 Web 失败项。未结束 Run 仍占用会话。重启时回收未创建 Run 的普通认领，本地队列遇到未知认领暂停为 INPUT_FAILED，外部会话恢复原队列顺序。已送达项不会重发。
 
 ## 8. 扩展 IPC
 
@@ -154,6 +165,8 @@ IPC 固定返回 JSON，不提供此页的 SSE 订阅；可按需读取队列快
 | 50501 | 404 | SESSION_NOT_FOUND | 会话不存在 |
 | 50602 | 409 | IDEMPOTENCY_CONFLICT | 同键异载荷、版本/状态冲突、输入不存在或队列容量超限 |
 | 50603 | 400 | MISSING_IDEMPOTENCY_KEY | 受理时缺少提交键 |
+| 51204 | 400 | CHANNEL_ROUTE_INVALID | 同步目标已失效、跨会话或来源未核验 |
+| 52301 | 403 | PERMISSION_DENIED | 缺少写入或同步权限、试图修改他人的 Web 队列项 |
 | 51410 | 500 | STORAGE_CONSISTENCY_ERROR | 持久记录结构、版本或引用事实损坏 |
 
 来源不符、主会话路由切换、历史过期、执行占用、图片与模型能力等错误继续使用[现有错误字典](./errors.md)。更新 Protocol、Pi Runtime、Gateway Client、Gateway 和 Web 后，重启 Gateway 并重新加载 Web 生效；无新增配置开关。队列与附件的当前存储结构见[数据库 DDL 维护](../../database-schema.md)。

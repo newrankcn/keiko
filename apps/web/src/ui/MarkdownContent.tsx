@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useMemo } from 'react'
+import { createContext, memo, useContext, useDeferredValue, useMemo } from 'react'
 import type { ComponentProps } from 'react'
 import { cjk } from '@streamdown/cjk'
 import { math } from '@streamdown/math'
@@ -245,7 +245,9 @@ function MarkdownCode({ node, className, children, ...props }: ComponentProps<'c
   if (!props['data-block']) return <code className={className}>{children}</code>
 
   const language = /(?:^|\s)language-([^\s]+)/.exec(className ?? '')?.[1]
-  if (language?.toLowerCase() === 'mermaid') {
+  const mermaid = language?.toLowerCase() === 'mermaid'
+  // 围栏未闭合时展示源码，避免 Mermaid 为每个流式片段重新布局。
+  if (mermaid && !incomplete) {
     return (
       <div data-reference-excluded="" className="markdown-breakout markdown-breakout-wide">
         <DefaultCode {...props} node={node} className="language-mermaid">{children}</DefaultCode>
@@ -255,7 +257,7 @@ function MarkdownCode({ node, className, children, ...props }: ComponentProps<'c
   const source = typeof children === 'string' ? children
     : node?.children.map((child) => child.type === 'text' ? child.value : '').join('') ?? ''
   return (
-    <div className="markdown-breakout markdown-breakout-fit my-3">
+    <div className="markdown-breakout markdown-breakout-fit my-3" data-reference-excluded={mermaid ? '' : undefined}>
       <CodeBlock code={source} language={language} incomplete={incomplete} lineNumbers maxHeight="none" className="markdown-code-block markdown-breakout-inner" />
     </div>
   )
@@ -287,7 +289,10 @@ export const MarkdownContent = memo(function MarkdownContent({ text, onOpenFile,
   wideBlocks?: boolean
 }) {
   const { resolvedTheme } = useTheme()
-  const content = useMemo(() => normalizeLatexMathDelimiters(text), [text])
+  const deferredText = useDeferredValue(text)
+  // 只让同一段流式追加让位给输入和滚动；替换、提交或中断时立即展示真实正文。
+  const displayedText = provisional && text.startsWith(deferredText) ? deferredText : text
+  const content = useMemo(() => normalizeLatexMathDelimiters(displayedText), [displayedText])
   return <OpenFileContext.Provider value={onOpenFile}>
     <div
       data-reference-source={referenceSource ? '' : undefined}

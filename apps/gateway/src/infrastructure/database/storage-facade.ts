@@ -55,7 +55,7 @@ import { SqliteAgentStore } from './sqlite-agent-store.js'
 import type { SqliteGlobalStore } from './sqlite-global-store.js'
 import type { StorageCoordinator } from './storage-coordinator.js'
 
-/** 公共 ID 不暴露 Agent 参数；遍历已发现的 Agent 库定位，重复 ID 拒绝继续访问。 */
+/** 公共 ID 按全局归属定位；宿主已经持有所属 Agent 时只访问信任的单库。 */
 export class StorageFacade implements SessionStore, SessionRouteStore, SessionTitleStore {
   private sessionPermissions?: SessionPermissionRuntimePort
   private mcpAdmission?: (snapshot: McpRunSnapshot | undefined) => void
@@ -164,6 +164,10 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   }
 
   private readonly eventListeners = new Map<string, Set<() => void>>()
+  private wakeChannelDelivery: () => void = () => undefined
+
+  /** 只在可能登记正式发件的事务提交后唤醒；流式事件由投递侧按内存预览节奏读取。 */
+  installChannelDeliveryWake(wake: () => void): void { this.wakeChannelDelivery = wake }
 
   /** 订阅前先注册监听，之后读取持久事件；注销时清除空集合。 */
   subscribeEvents(agentId: string, listener: () => void): () => void {
@@ -402,8 +406,8 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     })
   }
 
-  getSession(id: string): Promise<Session | null> {
-    return this.coordinator.withAdmission(() => this.resolveSession(id))
+  getSession(id: string, agentId?: string): Promise<Session | null> {
+    return this.coordinator.withAdmission(() => this.resolveSession(id, agentId))
   }
 
   /** 只读取当前进程已提交的命名候选；删除、改名和过期的候选直接丢弃。 */
@@ -549,13 +553,13 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   }
 
   /** 执行与审批入口共用的最终门禁；冻结事务提交后再抛出过期错误。 */
-  assertSessionUsable(sessionId: string): Promise<void> {
-    return this.coordinator.withAdmission(async () => { await this.assertSessionUsableWithinAdmission(sessionId) })
+  assertSessionUsable(sessionId: string, agentId?: string): Promise<void> {
+    return this.coordinator.withAdmission(async () => { await this.assertSessionUsableWithinAdmission(sessionId, agentId) })
   }
 
   /** 渠道认领已持有同一门禁时复用，返回已核验会话，禁止递归获取准入锁。 */
-  async assertSessionUsableWithinAdmission(sessionId: string): Promise<Session> {
-    const session = await this.resolveSession(sessionId)
+  async assertSessionUsableWithinAdmission(sessionId: string, agentId?: string): Promise<Session> {
+    const session = await this.resolveSession(sessionId, agentId)
     if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
     await this.agent(session.agentId).assertSessionUsable(sessionId)
     return session
@@ -653,6 +657,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   /** 统一准入核对实体归属与资源；Run、渠道绑定和事件留在本地事务。 */
   createRunAtomic(params: {
     run: Run
+    inputRevision?: number
     config: import('@keiko/protocol').RunExecutionConfig
     userMessage: Message
     createdEvent: RunEvent
@@ -759,9 +764,9 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     }
   }
 
-  getRun(id: string): Promise<Run | null> {
+  getRun(id: string, agentId?: string): Promise<Run | null> {
     return this.coordinator.withAdmission(async () => {
-      const state = await this.resolveRunState(id)
+      const state = await this.resolveRunState(id, agentId)
       return state ? this.agent(state.agentId).getRun(id) : null
     })
   }
@@ -777,6 +782,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
         throw idConflict('Approval ID belongs to another Agent')
       }
       await agent.createApprovalAtomic(approval, event)
+      this.wakeChannelDelivery()
     })
   }
 
@@ -833,11 +839,15 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     })
   }
 
-  getPendingApprovalByRun(runId: string): Promise<Approval | null> {
+  getPendingApprovalByRun(runId: string, agentId?: string): Promise<Approval | null> {
     return this.coordinator.withAdmission(async () => {
-      const run = await this.resolveRunState(runId)
+      const run = await this.resolveRunState(runId, agentId)
       if (!run) return null
       const row = await this.agent(run.agentId).getPendingApprovalByRun(runId)
+      if (agentId !== undefined) {
+        if (row && row.runId !== run.id) throw consistencyError('Approval does not belong to its local Run')
+        return row
+      }
       return row ? this.resolveApproval(row.id) : null
     })
   }
@@ -890,6 +900,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     decision: ApprovalDecision
     resolvedAt: string
     event: RunEvent
+    isCurrent?: () => boolean
   }): Promise<Approval | null> {
     return this.coordinator.withAdmission(async () => {
       const approval = await this.resolveApproval(params.approvalId)
@@ -919,9 +930,9 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     })
   }
 
-  getActiveRunBySession(sessionId: string): Promise<Run | null> {
+  getActiveRunBySession(sessionId: string, agentId?: string): Promise<Run | null> {
     return this.coordinator.withAdmission(async () => {
-      const session = await this.resolveSession(sessionId)
+      const session = await this.resolveSession(sessionId, agentId)
       if (!session) return null
       const run = await this.agent(session.agentId).getActiveRunBySession(sessionId)
       return run
@@ -931,7 +942,11 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   /** 按 Run 归属转发状态与事件提交；最终结果仅通过完成事件保存和投影。 */
   async transitionRunStatus(params: Parameters<SessionStore['transitionRunStatus']>[0]): Promise<boolean> {
     const run = await this.resolveRunState(params.runId)
-    return run ? this.agent(run.agentId).transitionRunStatus(params) : false
+    if (!run) return false
+    const committed = await this.agent(run.agentId).transitionRunStatus(params)
+    if (committed && (isRunTerminalStatus(params.toStatus) ||
+        (params.toStatus === 'interrupted' && params.event?.type === 'run.status_changed'))) this.wakeChannelDelivery()
+    return committed
   }
 
   /** 在准入门禁内复核本次目录与资源，原子记录生效权限；不保存目录或配置正文。 */
@@ -1146,8 +1161,8 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     return run ? this.agent(run.agentId).listToolInvocationsByRun(runId, afterEventSeq) : []
   }
 
-  async getEvents(runId: string, afterSeq = 0, limit = 100): Promise<readonly RunEvent[]> {
-    const run = await this.resolveRunState(runId)
+  async getEvents(runId: string, afterSeq = 0, limit = 100, agentId?: string): Promise<readonly RunEvent[]> {
+    const run = await this.resolveRunState(runId, agentId)
     return run ? this.agent(run.agentId).getEvents(runId, afterSeq, limit) : []
   }
 
@@ -1179,10 +1194,9 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       : false
   }
 
-  /** 按原 Run 所属 Agent 读取渠道发送快照，Session 删除后返回空。 */
-  async getChannelRunSnapshot(runId: string, knownEventSeq?: number): Promise<import('@keiko/protocol').ChannelRunSnapshot | null> {
-    const run = await this.resolveRunState(runId)
-    return run ? this.agent(run.agentId).getChannelRunSnapshot(runId,knownEventSeq) : null
+  /** 渠道已掌握收件归属，只读取该 Agent 库内的执行水位。 */
+  async getChannelRunSnapshot(agentId: string, runId: string): Promise<import('@keiko/protocol').ChannelRunSnapshot | null> {
+    return this.manager.isOpen(agentId) && !this.manager.isBlocked(agentId) ? this.agent(agentId).getChannelRunSnapshot(runId) : null
   }
 
   async getLastEventSeq(runId: string): Promise<number> {
@@ -1248,7 +1262,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     this.sessionCleanupAdmission(sessionId)
     if (this.getSessionDeletion(sessionId)) throw idConflict('Session ID is pending deletion')
     for (const identity of this.manager.listDatabases()) {
-      if (this.manager.getDatabase(identity.agentId).prepare('SELECT 1 FROM channel_messages WHERE direction = 0 AND session_id = ? LIMIT 1').get(sessionId)) {
+      if (this.manager.getDatabase(identity.agentId).prepare('SELECT 1 FROM channel_inbox_messages WHERE session_id = ? LIMIT 1').get(sessionId)) {
         throw idConflict('Session ID is retained by channel history')
       }
     }
@@ -1297,9 +1311,14 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     return store
   }
 
+  /** 已知归属也要检查删除门禁；未打开的目标库不回退到其他库。 */
+  private agentForRead(agentId: string): SqliteAgentStore | null {
+    return this.manager.isOpen(agentId) && !this.manager.isBlocked(agentId) ? this.agent(agentId) : null
+  }
+
   /** 核对本地 Agent 和 canonical SessionKey，并补计算到期时间。 */
-  private async resolveSession(id: string): Promise<Session | null> {
-    const agent = await this.findEntityAgent('session', id)
+  private async resolveSession(id: string, agentId?: string): Promise<Session | null> {
+    const agent = agentId === undefined ? await this.findEntityAgent('session', id) : this.agentForRead(agentId)
     if (!agent) return null
     const session = await agent.getSession(id)
     if (!session) return null
@@ -1311,8 +1330,8 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   }
 
   /** 高频回调可与删除交错；实体消失按不存在处理，归属不一致才报错。 */
-  private async resolveRunState(id: string): Promise<import('@keiko/protocol').RunState | null> {
-    const agent = await this.findEntityAgent('run', id)
+  private async resolveRunState(id: string, agentId?: string): Promise<import('@keiko/protocol').RunState | null> {
+    const agent = agentId === undefined ? await this.findEntityAgent('run', id) : this.agentForRead(agentId)
     if (!agent) return null
     const run = await agent.getRunState(id)
     if (!run) return null

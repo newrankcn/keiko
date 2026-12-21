@@ -70,6 +70,22 @@ describe('Selkies 原生 Wayland 输入、光标与剪贴板协议翻译', () =>
     expect(translator.buildHeartbeat()).toBeNull()
   })
 
+  it('组字回删逐次按下再松开，临时释放左右修饰键且不改变长按心跳', () => {
+    const translator = new SelkiesInputTranslator()
+    const backspace = ['kd,65288', 'ku,65288']
+    expect(translator.translate({ kind: 'text', text: '', deleteBefore: 1 })).toEqual(backspace)
+    expect(translator.buildHeartbeat()).toBeNull()
+
+    translator.translate({ kind: 'key', phase: 'down', key: 'Control', code: 'ControlLeft', keyCode: 17, modifiers: 2 })
+    translator.translate({ kind: 'key', phase: 'down', key: 'Shift', code: 'ShiftRight', keyCode: 16, modifiers: 10 })
+    expect(translator.translate({ kind: 'text', text: '我', deleteBefore: 2 })).toEqual([
+      `ku,${XK_CONTROL_L}`, `ku,${XK_SHIFT_R}`, ...backspace, ...backspace, 'co,end,我', `kd,${XK_CONTROL_L}`, `kd,${XK_SHIFT_R}`,
+    ])
+    expect(translator.buildHeartbeat()).toBe(`kh,${XK_CONTROL_L},${XK_SHIFT_R}`)
+    expect(translator.translate({ kind: 'text', text: '坏\0字', deleteBefore: 2 })).toEqual([])
+    expect(translator.translate({ kind: 'text', text: '', deleteBefore: 65 })).toEqual([])
+  })
+
   it('解析并校验 Selkies 原生光标位图与单帧/多 flavor/分片纯文本剪贴板，屏蔽图片与敏感标记', () => {
     const validCursor = parseSelkiesCursorMessage(`cursor,${JSON.stringify({
       curdata: 'iVBORw0KGgo=', width: 24, height: 24, hotx: 3, hoty: 5, handle: 99,

@@ -158,6 +158,11 @@ export function resolveRemoteKeyboardAction(
   if (options.composing || event.isComposing || event.key === 'Process' || event.key === 'Dead' || event.keyCode === 229) {
     return { kind: 'ignore' }
   }
+  // 部分输入法直接把汉字或全角标点放在 key 中，保留默认编辑，让 textarea 的文本事件提交一次。
+  if (!event.ctrlKey && !event.altKey && !event.metaKey &&
+      (event.key === 'Unidentified' || (event.key.charCodeAt(0) > 0x7f && Array.from(event.key).length === 1))) {
+    return { kind: 'ignore' }
+  }
   if (options.phase === 'down' && event.key === 'Enter' &&
       options.sinceCompositionEndMs !== undefined && options.sinceCompositionEndMs >= 0 && options.sinceCompositionEndMs < IME_ENTER_GUARD_MS) {
     return { kind: 'ignore' }

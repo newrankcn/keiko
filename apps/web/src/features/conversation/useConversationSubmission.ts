@@ -1,200 +1,265 @@
-import { useEffect, useRef, useState } from 'react'
-import type { ContentReference, Run, Session } from '@keiko/protocol/domain'
-import { assertContentReferenceCommand, parseContentReferences, parsePlanCommand } from '@keiko/protocol/domain'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { AccessMode, ContentReference, Run, Session, SessionInputSnapshot, SessionMode, ThinkingLevel } from '@keiko/protocol/domain'
+import { assertContentReferenceCommand, canSyncWebReply, parseContentReferences, parsePlanCommand } from '@keiko/protocol/domain'
 import { toast } from 'sonner'
-import type { DraftImage, ImageProgress } from '../../models/conversation/chat-images.js'
+import type { LocalConversationImage } from '../../models/conversation/chat-images.js'
+import type { ConversationSendRequest, LocalConversationInput } from '../../models/conversation/conversation-submission.js'
+import { promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
 import { createUuid } from '../../ui/uuid.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
 import { gatewayClient, createSession } from '../../models/gateway/api.js'
 import { appStore } from '../../models/workspace/app-store.js'
 
 interface SubmissionOptions {
+  draftKey: string
   session: Session | null
   agentId: string | null
   /** 当前会话或新建草稿选定的模型，提交期间固定为本次选择。 */
   modelId?: string
-  /** 当前模型记住的有效等级，未显式传入等级的继续对话也沿用此值。 */
-  thinkingLevel?: import('@keiko/protocol/domain').ThinkingLevel
+  thinkingLevel?: ThinkingLevel
   projectId: string | null
-  workDirectory?: string | null
-  sessionMode?: import('@keiko/protocol/domain').SessionMode
-  permissionMode?: import('@keiko/protocol/domain').AccessMode | null
+  workDirectory: string | null
+  sessionMode: SessionMode
+  permissionMode: AccessMode | null
   canStartRun: boolean
-  /** 会话有活动任务或待处理输入时才排队；空闲发送直接返回任务准备异常。 */
+  /** 渠道会话总是入队，本地会话在忙碌时排队。 */
   queueInputs: boolean
+  targetInboxId?: string
+  onTargetInvalid?: () => void
   refresh: () => Promise<void>
   onCreated: (sessionId: string) => void
+  onQueued: (snapshot: SessionInputSnapshot) => void
   onBusy: (reason: string | null) => void
 }
 
-/** 确认持久化前的用户输入只作 UI 占位，不伪造 Message 序号或 Run 配置。 */
+/** 草稿发送后立即由时间线接管；校验未通过时不消费草稿。 */
+export interface ConversationDraftSubmission {
+  input: string
+  workDirectory: string | null
+  images: readonly LocalConversationImage[]
+  references: readonly ContentReference[]
+  thinkingLevel?: ThinkingLevel
+  onPresented: () => void
+}
+
+/** 当前提交门禁；runId 只取自受理回执，可在正式快照到达前用于中止。 */
 export interface PendingConversationInput {
   sessionId: string | null
-  input: string
-  references?: readonly ContentReference[]
-  /** 接续只标记提交状态，不生成待发送的用户气泡。 */
-  isControl?: boolean
+  isControl: boolean
   runId?: string
-  attachments?: readonly import('@keiko/protocol/domain').ImageAttachment[]
+  localMessageId?: string
+  /** 首次插入可见气泡才发出滚底意图，受理、重试和失败不重复发出。 */
+  scrollId?: string
 }
 
 /**
- * 空闲发送直接创建任务，忙碌时持久排队；失败保留输入，相同提交的重试固定投递方式并复用幂等键。
- * 导航代际使迟到的响应无法更新当前页面；已被服务端接收的发送仍返回成功以消费原草稿。
+ * 本地空闲时直接创建任务，忙碌或在渠道会话中则持久排队。普通发送先显示本地消息；
+ * 只有正式回执能关联 Run，未知结果保留原请求供显式重试。导航只阻止影响当前页面的回调。
  */
 export function useConversationSubmission(options: SubmissionOptions) {
-  const retry = useRef<{ signature: string; key: string; queued: boolean } | null>(null)
+  const controlRetry = useRef<ConversationSendRequest | undefined>(undefined)
   const inFlight = useRef(false)
   const uploadController = useRef<AbortController | null>(null)
   const creating = useRef(false)
   const navigation = useRef({ epoch: 0 })
   const alive = useRef(true)
-  const selection = useRef({ agentId: options.agentId, projectId: options.projectId, workDirectory: options.workDirectory, permissionMode: options.permissionMode })
-  selection.current = { agentId: options.agentId, projectId: options.projectId, workDirectory: options.workDirectory, permissionMode: options.permissionMode }
+  const selection = useRef(options)
+  useLayoutEffect(() => { selection.current = options }, [options])
   const [pending, setPending] = useState<PendingConversationInput | null>(null)
+  const pendingRunId = useRef<string | undefined>(undefined)
+  const updatePending = useCallback((value: PendingConversationInput | null) => {
+    pendingRunId.current = value?.runId
+    setPending(value)
+  }, [])
+
   useEffect(() => {
     const nav = navigation.current
     alive.current = true
     const unsubscribe = appStore.subscribe((state, previous) => {
       if (state.currentSessionId !== previous.currentSessionId) {
-        if (!creating.current) uploadController.current?.abort()
         nav.epoch += 1
-        setPending(null)
-      } else if (state.conversationRuns !== previous.conversationRuns) {
-        setPending((current) => current?.runId && state.conversationRuns.some((view) => view.run.id === current.runId)
-          ? null : current)
+        if (!creating.current) {
+          uploadController.current?.abort()
+          updatePending(null)
+        }
+      } else if (pendingRunId.current && state.conversationRuns !== previous.conversationRuns &&
+          state.conversationRuns.some((view) => view.run.id === pendingRunId.current)) {
+        updatePending(null)
       }
     })
     return () => { alive.current = false; nav.epoch += 1; uploadController.current?.abort(); unsubscribe() }
-  }, [])
+  }, [updatePending])
 
-  const submit = async (input: string, workDirectory: string | null, images: readonly DraftImage[] = [], onProgress?: ImageProgress, onSessionCreated?: (id: string) => void, thinkingLevel?: import('@keiko/protocol/domain').ThinkingLevel, contentReferences?: readonly ContentReference[], editedRun?: Run, continuedRun?: Run): Promise<boolean> => {
-    if (inFlight.current) return false
+  const submit = useCallback(async ({ input, workDirectory, images = [], thinkingLevel, references: rawReferences,
+    onPresented, editedRun, continuedRun, retryId }: Pick<ConversationDraftSubmission, 'input'> &
+      Partial<Omit<ConversationDraftSubmission, 'input'>> & { editedRun?: Run; continuedRun?: Run; retryId?: string }): Promise<boolean> => {
+    if (inFlight.current || pendingRunId.current) return false
+    const options = selection.current
+    let key = options.draftKey
+    const drafts = promptDraftStore.getState()
+    const entries = drafts.localMessages[key]
+    if (entries?.some((item) => item.status === 'sending')) return false
+    const retry = retryId ? entries?.find((item) => item.id === retryId) : undefined
+    if (retryId && retry?.status !== 'failed') return false
+    const previous = retry?.status === 'failed' ? retry : undefined
+    const isControl = Boolean(editedRun || continuedRun)
+    if (previous) { input = previous.input; images = previous.images; rawReferences = previous.references }
     let references: readonly ContentReference[]
     try {
-      references = parseContentReferences(contentReferences === undefined ? editedRun?.references : contentReferences)
+      references = parseContentReferences(rawReferences === undefined ? editedRun?.references : rawReferences)
       assertContentReferenceCommand(input, references)
     } catch (cause) { toast.error((cause as Error).message); return false }
     if (!input.trim() && !images.length && !editedRun?.attachments?.length && !references.length) return false
+
     inFlight.current = true
     const controller = new AbortController()
     uploadController.current = controller
     let epoch = navigation.current.epoch
-    const selectedThinkingLevel = thinkingLevel ?? options.thinkingLevel
     let target = options.session
     const isCurrent = () => alive.current && navigation.current.epoch === epoch &&
       appStore.getState().currentSessionId === (target?.id ?? null) &&
-      (target !== null || (selection.current.agentId === options.agentId && selection.current.projectId === options.projectId && selection.current.workDirectory === options.workDirectory && selection.current.permissionMode === options.permissionMode))
-    options.onBusy(null)
-    setPending({ sessionId: target?.id ?? null, input, references, isControl: true })
+      (target !== null || (selection.current.draftKey === options.draftKey && selection.current.agentId === options.agentId &&
+        selection.current.workDirectory === options.workDirectory && selection.current.permissionMode === options.permissionMode))
+    const selectedThinkingLevel = thinkingLevel ?? options.thinkingLevel
+    const sendingImages = images.map(({ id, file, uploaded }) => ({ id, file, uploaded }))
+    const preparedImages = [...sendingImages]
+    let request = isControl ? controlRetry.current : previous?.request
+    const targetInboxId = previous ? previous.targetInboxId : canSyncWebReply(input) ? options.targetInboxId : undefined
+    const queued = request?.queued ?? (options.queueInputs && !isControl)
+    const storeBeforeSend = appStore.getState()
+    const local: LocalConversationInput | null = isControl ? null : {
+      id: previous?.id ?? `local:${createUuid()}`,
+      afterRunId: previous ? previous.afterRunId : (storeBeforeSend.conversationSessionId === (target?.id ?? null)
+        ? storeBeforeSend.conversationRuns.at(-1)?.run.id ?? null : null),
+      createdAt: previous?.createdAt ?? new Date().toISOString(),
+      input, references, images: sendingImages, targetInboxId, queued,
+    }
+    const failLocal = (error: string) => {
+      if (!local) return
+      drafts.updateLocalMessage(key, local.id, (message) => message.status === 'sending'
+        ? { ...local, images: preparedImages, status: 'failed', error, request } : message)
+    }
+
     try {
+      if (!isCurrent()) return false
+      options.onBusy(null)
+      const localMessageId = local?.id
+      const scrollId = previous ? undefined : localMessageId
+      updatePending({ sessionId: target?.id ?? null, isControl: isControl || queued, localMessageId, scrollId })
+      if (local) {
+        if (previous) drafts.updateLocalMessage(key, local.id, () => ({ ...local, status: 'sending' }))
+        else drafts.addLocalMessage(key, { ...local, status: 'sending' })
+        onPresented?.()
+      }
       if (editedRun && (!target || editedRun.sessionId !== target.id)) throw new Error('编辑消息的会话已变化')
       if (continuedRun && (!target || continuedRun.sessionId !== target.id)) throw new Error('接续对话的会话已变化')
       if (!target) {
         if (!options.agentId) throw new Error('未找到可用的智能体，无法开始任务')
         const projectId = options.projectId
-        const created = await createSession({ agentId: options.agentId, mode: options.sessionMode ?? 'normal', permissionMode: options.permissionMode ?? null,
-          modelId: options.modelId ?? null, thinkingLevel: selectedThinkingLevel ?? null, workDirectory,
+        const created = await createSession({ agentId: options.agentId, mode: options.sessionMode, permissionMode: options.permissionMode,
+          modelId: options.modelId ?? null, thinkingLevel: selectedThinkingLevel ?? null,
+          workDirectory: workDirectory === undefined ? options.workDirectory : workDirectory,
           ...(projectId ? { projectId } : {}) })
         if (!isCurrent()) return false
-        onSessionCreated?.(created.id)
+        const sessionKey = `session:${created.id}`
         creating.current = true
         try { appStore.getState().addSession(created) } finally { creating.current = false }
+        drafts.moveDraft(key, sessionKey)
+        if (local) drafts.updateLocalMessage(key, local.id, (message) => message, sessionKey)
+        key = sessionKey
         target = created
         epoch = navigation.current.epoch
         options.onCreated(created.id)
-        setPending({ sessionId: created.id, input, references, isControl: true })
+        updatePending({ sessionId: created.id, isControl: isControl || queued, localMessageId, scrollId })
       } else if (!options.canStartRun) {
-        throw new Error('当前会话不允许从 Desktop 发起新任务')
+        throw new Error('当前会话暂不可发起任务')
       }
-      const attachmentIds: string[] = editedRun?.attachments?.map((attachment) => attachment.id) ?? []
-      const attachments: import('@keiko/protocol/domain').ImageAttachment[] = [...(editedRun?.attachments ?? [])]
-      for (const image of images) {
+
+      const attachmentIds = editedRun?.attachments?.map((attachment) => attachment.id) ?? []
+      for (const [index, image] of preparedImages.entries()) {
         if (!isCurrent() || controller.signal.aborted) return false
         if (image.uploaded?.sessionId === target.id) {
           attachmentIds.push(image.uploaded.attachment.id)
-          attachments.push(image.uploaded.attachment)
           continue
         }
-        onProgress?.(image.id, { status: 'uploading', error: undefined })
-        try {
-          const attachment = await gatewayClient.uploadImage(target.id, image.file, image.file.name, controller.signal)
-          if (!isCurrent()) {
-            onProgress?.(image.id, { status: 'pending', error: undefined })
-            return false
-          }
-          onProgress?.(image.id, { status: 'uploaded', uploaded: { sessionId: target.id, attachment } })
-          attachmentIds.push(attachment.id)
-          attachments.push(attachment)
-        } catch (cause) {
-          onProgress?.(image.id, isCurrent()
-            ? { status: 'error', error: (cause as Error).message }
-            : { status: 'pending', error: undefined })
-          throw cause
-        }
+        const attachment = await gatewayClient.uploadImage(target.id, image.file, image.file.name, controller.signal)
+        preparedImages[index] = { ...image, uploaded: { sessionId: target.id, attachment } }
+        attachmentIds.push(attachment.id)
       }
       if (!isCurrent() || controller.signal.aborted) return false
-      const signature = JSON.stringify([target.id, input, attachmentIds, references, editedRun?.id, continuedRun?.id])
-      if (retry.current?.signature !== signature) retry.current = {
-        signature, key: `desktop_${createUuid()}`, queued: options.queueInputs && !continuedRun && !editedRun,
-      }
-      if (retry.current.queued) {
-        await gatewayClient.submitSessionInput(target.id, { input, attachmentIds, references }, retry.current.key)
-        retry.current = null
+      const signature = JSON.stringify([target.id, input, attachmentIds, references, editedRun?.id, continuedRun?.id, targetInboxId])
+      if (request?.signature !== signature) request = { signature, key: `desktop_${createUuid()}`, queued }
+      if (isControl) controlRetry.current = request
+
+      if (request.queued) {
+        const { queue } = await gatewayClient.submitSessionInput(target.id, { input, attachmentIds, references, targetInboxId }, request.key)
+        if (isCurrent()) options.onQueued(queue)
+        if (local) drafts.updateLocalMessage(key, local.id, () => null)
         if (options.modelId) appStore.getState().setLastModelSelection(options.modelId, selectedThinkingLevel)
-        if (isCurrent()) { setPending(null); void options.refresh().catch(() => undefined) }
+        if (isCurrent()) { updatePending(null); void options.refresh().catch(() => undefined) }
         return true
       }
       const handle = continuedRun
-        ? await gatewayClient.continueRun(continuedRun.id, retry.current.key)
-        : editedRun ? await gatewayClient.editRun(editedRun.id, input, retry.current.key, attachmentIds, references)
-          : await gatewayClient.startRun(target.id, input, retry.current.key, attachmentIds, references)
-      if (options.modelId) {
-        appStore.getState().setLastModelSelection(options.modelId, selectedThinkingLevel)
-      }
-      retry.current = null
+        ? await gatewayClient.continueRun(continuedRun.id, request.key)
+        : editedRun ? await gatewayClient.editRun(editedRun.id, input, request.key, attachmentIds, references)
+          : await gatewayClient.startRun(target.id, input, request.key, attachmentIds, references)
+      if (isControl) controlRetry.current = undefined
+      const store = appStore.getState()
       const submittedSessionId = target.id
-      let storedSession = appStore.getState().sessions.find((item) => item.id === submittedSessionId)
-      if (storedSession && parsePlanCommand(input) !== null) {
-        storedSession = { ...storedSession, mode: 'plan' }
-        appStore.getState().updateSessionInStore(storedSession)
+      const hasRun = store.conversationSessionId === submittedSessionId && store.conversationRuns.some((view) => view.run.id === handle.runId)
+      if (local) drafts.updateLocalMessage(key, local.id, () => hasRun
+        ? { id: local.id, runId: handle.runId, status: 'linked' }
+        : { ...local, images: preparedImages, runId: handle.runId, status: 'accepted' })
+      if (options.modelId) store.setLastModelSelection(options.modelId, selectedThinkingLevel)
+      const storedSession = store.sessions.find((item) => item.id === submittedSessionId)
+      if (storedSession && parsePlanCommand(input) !== null) store.updateSessionInStore({ ...storedSession, mode: 'plan' })
+      // 受理后的快照读取失败不是发送失败，禁止据此创建另一条消息。
+      if (isCurrent()) {
+        updatePending(hasRun ? null : { sessionId: submittedSessionId, runId: handle.runId, isControl, localMessageId, scrollId })
+        void options.refresh().catch(() => undefined)
       }
-      // 服务端已接收时仍消费原草稿；导航只阻止更新当前页面的提交占位。
-      if (!isCurrent()) return true
-      setPending(appStore.getState().conversationRuns.some((view) => view.run.id === handle.runId)
-        ? null : { sessionId: target.id, input, references, runId: handle.runId, attachments, isControl: Boolean(editedRun || continuedRun) })
-      // 服务端已接收即视为成功；快照读取失败不能把同一输入变成新的任务。
-      void options.refresh().catch(() => undefined)
       return true
     } catch (cause) {
+      const error = cause as Error & { code?: string; status?: number }
+      const code = error.code ?? ''
+      const busy = code === 'WORKSPACE_BUSY' || code === 'SESSION_BUSY'
+      if (code === 'ATTACHMENT_NOT_FOUND' || code === 'ATTACHMENT_INVALID') {
+        for (const [index, image] of preparedImages.entries()) preparedImages[index] = { ...image, uploaded: undefined }
+        request = undefined
+      }
+      if (busy) { request = undefined; if (isControl) controlRetry.current = undefined }
+      const detail = controller.signal.aborted ? '发送已中断，可以重试。' : busy
+        ? '当前会话已有未结束的任务，请稍后重试。' : code === 'MODEL_NOT_FOUND'
+          ? formatErrorCode(code).detail : request && (!error.status || error.status >= 500)
+            ? '未收到服务端的发送确认，可以重试。' : error.message
+      failLocal(detail)
       if (isCurrent()) {
-        const error = cause as Error & { code?: string }
-        if (['ATTACHMENT_NOT_FOUND', 'ATTACHMENT_INVALID'].includes(error.code ?? '')) {
-          for (const image of images) onProgress?.(image.id, { status: 'pending', uploaded: undefined, error: undefined })
+        updatePending(null)
+        if (targetInboxId && targetInboxId === selection.current.targetInboxId && (code === 'CHANNEL_ROUTE_INVALID' || code === 'PERMISSION_DENIED')) {
+          selection.current.onTargetInvalid?.()
         }
-        setPending(null)
-        if (error.code === 'WORKSPACE_BUSY' || error.code === 'SESSION_BUSY') {
-          // 明确未受理的占用冲突可在同步状态后重新选择投递方式。
-          retry.current = null
-          const reason = '当前会话已有未结束的任务，请等待其完成或先中止它。'
-          options.onBusy(reason)
-          toast.error(reason)
+        if (busy) {
+          options.onBusy(detail)
+          if (!local) toast.error(detail)
           void options.refresh().catch(() => undefined)
-        } else if (error.code === 'MODEL_NOT_FOUND') {
-          toast.error(formatErrorCode(error.code).detail)
-        } else if (error.code === 'RUN_CONTINUATION_CONFLICT') {
-          toast.error('对话已变化，请刷新后继续最后一轮任务')
+        } else if (code === 'RUN_CONTINUATION_CONFLICT' || code === 'MESSAGE_EDIT_CONFLICT') {
+          toast.error(code === 'RUN_CONTINUATION_CONFLICT' ? '对话已变化，请刷新后继续最后一轮任务' : '消息已变化，请刷新后编辑最后一条用户消息')
           void options.refresh().catch(() => undefined)
-        } else if (error.code === 'MESSAGE_EDIT_CONFLICT') {
-          toast.error('消息已变化，请刷新后编辑最后一条用户消息')
-          void options.refresh().catch(() => undefined)
-        } else toast.error(`发起任务失败：${error.message}`)
+        } else if (!local) toast.error(`发起任务失败：${detail}`)
       }
       return false
-    } finally { inFlight.current = false; if (uploadController.current === controller) uploadController.current = null }
-  }
-  /** 接续作为控制动作提交，与普通发送共用同步锁及幂等签名；不追加用户消息或占位气泡。 */
-  const continueRun = (run: Run) => submit('继续', options.session?.workDirectory ?? null,
-    [], undefined, undefined, undefined, undefined, undefined, run)
-  return { submit, continueRun, pending }
+    } finally {
+      // 导航或切换设置可能在发出请求前返回，不让转移到时间线的正文消失。
+      failLocal('发送已中断，可以重试。')
+      if (alive.current && !pendingRunId.current) updatePending(null)
+      inFlight.current = false
+      if (uploadController.current === controller) uploadController.current = null
+    }
+  }, [updatePending])
+
+  const send = useCallback((draft: ConversationDraftSubmission) => submit(draft), [submit])
+  const resend = useCallback((run: Run, input: string, references: readonly ContentReference[]) => submit({ input, references, editedRun: run }), [submit])
+  const continueRun = useCallback((run: Run) => submit({ input: '继续', continuedRun: run }), [submit])
+  const retry = useCallback((id: string) => submit({ input: '', retryId: id }), [submit])
+  return { send, resend, continueRun, retry, pending }
 }

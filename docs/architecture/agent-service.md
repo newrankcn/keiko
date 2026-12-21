@@ -44,7 +44,7 @@ Run     = 一次任务 + 执行来源事实 + SQLite 状态；每次执行按当
 - 普通本地新会话首次提交后独立生成一次标题：只使用首条用户文本，沿用触发 Run 的模型并选择最低可用思考强度，最多 40 个 Unicode 码点；后台失败保留输入兜底，手动改名（含清空）始终优先。候选状态持久化于 Session，Pi 使用无工具内存会话，不等待正文回答、不追加终态 Run 事件；历史、主会话和渠道会话不参与模型命名。
 - Project 保存项目资料、主要文件夹和附加文件夹，组织多个 Session；项目任务的资源快照包含全部项目文件夹，仍遵守工具策略与宿主敏感目录排除。
 
-同一 Session 最多一个未结束 Run。不同 Session 即使使用同一目录也可并行。
+同一 Session 最多一个未结束 Run。不同 Session 即使使用同一目录也可并行。Pi Runtime 另以进程内 FIFO `SessionExecutionGate` 保证终态提交后仍要等旧执行器、工具、事件投影退出，再移交同 Session；跨 Session 同时占用 Run 槽上限为全局 8、单 Agent 4。审批和本地 Web question 在持久化等待状态后让出槽位，恢复或回答时重新取槽；容量仅是运行时内部默认值，不新增用户配置，SQLite 的 `idx_runs_active_session` 仍为跨重启的最终互斥边界。
 
 ## 3. 组件与依赖
 
@@ -92,13 +92,17 @@ Run 准备时，Agent 选用且策略允许的静态工具可触发其 Host 激�
 
 管理员信任授权覆盖 Host 的系统账户权限及 Client 的同源页面权限。子进程退出隔离故障并回收其 ESM。客户端按独立目录同步激活，旧门面失效后停止处理。扩展卸载保留私有数据与密钥。v5 继续读取原安装记录、会话和工具审计。[安装及数据记录](../database-schema.md#extensions)
 
-Gateway 根路径承载 Web 客户端的构建产物，页面与 `/assets/*` 仅在 GET/HEAD 请求中公开加载，并保留 Origin 校验，不校验请求 Host 白名单。未注入或缺少有效凭据时先显示 Token 输入页，通过受保护的 `/v1/gateway/status` 校验后挂载任务台；业务 HTTP/SSE 始终使用 Bearer Token。用户输入的 Token 仅保留在当前标签页会话中，退出连接清除凭据但不取消服务端任务，鉴权失效后返回输入页。Web 资源输出到 Gateway 的 `dist/web/`，随源码包与原生产物共同分发，不形成应用之间的运行时依赖。
+Gateway 根路径承载 Web 客户端的构建产物，页面与 `/assets/*` 仅在 GET/HEAD 请求中公开加载，并保留 Origin 校验，不校验请求 Host 白名单。无有效凭据时，Web 通过 `/v1/auth/mode` 区分首次建号与账号登录。尚未初始化时，可从任意来源创建首个管理员并取得用户 JWT，不要求 Gateway Token，详见[认证接口](../reference/http/rbac.md)。跳过建号进入单机模式仍使用 Gateway Token。Web 通过受保护的 `/v1/gateway/status` 确认实例身份，按实例保存登录凭据；业务 HTTP/SSE 继续使用 Bearer 鉴权。退出登录清除凭据但不取消服务端任务。Web 资源输出到 Gateway 的 `dist/web/`，随源码包与原生产物共同分发，不形成应用之间的运行时依赖。
+
+[工作区终端](../reference/http/terminal.md) 是已认证管理员直接操作 Gateway 主机的入口。每个 WebSocket 使用绑定来源的一次性票据，独占一个以服务账号运行的 PTY。工作区校验决定初始目录，不构成 Shell 沙箱。连接由工作台管理，断开时回收，不写入会话历史或向模型注册工具。
 
 当前页面工程为 `apps/web`（`@keiko/web`）。React Router 在 `App.tsx` 装配连接、会话及设置页面，具体实现位于 `src/pages/`。URL 决定会话选择与设置分类；根路径为新会话草稿，数据刷新不恢复本地会话偏好。任务台基础配置进入页面时加载，之后按操作、页面激活及任务事件同步相关数据，空闲会话、待生成标题和展开的执行链路不再定时轮询。未连接时保留目标页面并转到 `/connect`，鉴权失效时卸载业务页面；业务页面离开时释放请求与订阅。Gateway 按明确的页面路由模板提供 GET/HEAD HTML 回退，不放宽 API 和静态资源的访问边界。路径和生效方式见[Web 页面与路由](../configuration.md#web-页面与路由)。`apps/desktop` 使用 Swift/AppKit 与 Windows WinForms 提供菜单栏/托盘及独立 guardian，通过私有管道启动随附 Gateway，复用系统浏览器中的同一 Web；不内嵌 Chromium，不直接跨应用导入源码。共享契约位于 Protocol。当前宿主与打包已接源码，尚未构建或运行验收，桌面更新执行器仍待实现。Web 请求显式使用 `web` 客户端标识，本地对话来源显示为 `Web`；SDK 默认使用 `web` 标识。
 
 Gateway 的 `instanceId` 为数据目录级持久身份，正式启动在实例锁内从 `config/gateway-identity.json` 读取，仅文件缺失时生成 16 个 URL 安全随机字符；不回写应用配置，不绑定数据库或机器路径。进程归属须另核对 PID、启动时间或指纹。Web 支持同一浏览器的多个标签页分别连接不同实例，按认证状态响应固定每个文档的实例归属，实例相关本地偏好和更新缓存按 ID 区分，同源不同基础路径可以并存；发现实例变化或在加载扩展后切换认证时重建文档。生成、迁移与克隆规则见[持久实例身份](../configuration.md#gateway-持久实例身份)。
 
-外部消息渠道作为 `apps/gateway` 的接入与投递适配层复用同一 `PiTaskRuntime`，不形成第二套 Agent 内核。认证后的消息先按渠道、账号和外部消息 ID 排重，再按 Agent、Peer 及有效 `dmScope` 解析稳定 SessionKey；本地主会话与渠道共享 `session_routes` 当前指针。实体 `sessionId` 管理历史和单 Run 互斥，保留账号与完整 Peer 的 `runtimeKey` 标识本次执行身份，回复仍按原入站记录定向。入站、FIFO、Run 绑定和投递游标由 SQLite 保存。企业微信配置和 Secret 通过管理接口保存后可在线应用：受影响账号先暂停入站、认领和投递并等待旧连接退出，再替换路由、访问策略与连接，已有 Run 和已接收消息保留原执行事实；同一账号可修改 Bot ID 或 endpoint，身份变化时先结束旧的未开始消息并放弃未完成投递，再由新连接认证；账号配置只保存在 JSON，认证状态仅在内存中保存，旧消息通过来源快照核对供应商身份；只修改 Secret 不触发身份更换收口，手工修改后重启遵循相同规则；写入与应用串行，应用失败单独报告且不回滚已保存内容，详见[渠道 API](../reference/http/channels.md)。HTTP/Desktop 可在当前主会话发起本地 Run；其他外部 Session 只能由原渠道追加新 Run。
+外部渠道在 Gateway 侧适配协议，无独立 Agent 内核。连接认证后在统一准入内先跨 Agent 库排重，未命中再由绑定、Peer 和 `dmScope` 选择实体 Session。渠道与 Web 复用 `SessionInputService` 唤醒和调度；数据库保证同一 Session 最多一个未结束 Run，执行器物理退出后再调度下一条。共享私聊或群聊只在来源完全相同的情况下引导当前 Run；不同 Session 使用全局和 Agent 容量槽并行。`ChannelManager` 管理账号准入、认证与换 Bot，`ChannelMessageDelivery` 负责正式发件和内存预览。见[渠道架构方案](../specs/channel-architecture-redesign.md)及[渠道 API](../reference/http/channels.md)。
+
+Web 在外部会话中使用 `web` 来源，每条文本输入固定认证操作者和可选的单个目标收件引用，独立排队，沿用会话历史和渠道工具边界。Web 始终显示完整对话并处理审批。选定目标时，成功完成事件与主动发送待办同事务落库，发送前复核操作者、当前路由、账号和 Peer，只有本轮最终回答进入该渠道。详见[会话输入 API](../reference/http/session-inputs.md)。
 
 ## 4. Agent 与模型
 
@@ -140,7 +144,7 @@ Gateway 创建 Run 时把当前日期、时间和时区附加到系统提示词�
 1. 校验 Session 生命周期与可信执行来源，在当前 Runtime 内存中按 Session 和幂等键合并提交；匹配时共享创建结果或返回原 Run 的当前句柄，不重新执行，不重新读取 Project 或 Agent 默认目录。成功记录最多保留 1 小时和 1000 条，重启、过期或容量淘汰后不保证复用。新建再校验 Agent、模型和工作目录选择；渠道 Run 必须匹配持久化入站来源，已绑定时直接读取原 Run，待创建时必须为 `starting`；扩展通过普通 API 创建本地 Run，不再新增扩展来源。
 2. 解析实际目录、资源授权、工具策略和工具版本。
 3. 在存储准入门禁内复核实际选中的项目目录未变化（名称/简介不参与），于所属 Agent 库事务中创建 Run 和 `run.created` 事件；新输入的消息 ID、顺序与角色作为事件提交索引保存；显式编辑和继续走原 Run 重开入口。
-4. 唯一 Runtime 在启动异步驱动前同步登记 `active` Map，同一 Run 的并发入口共用执行器；工具和事件投影全部退出后才释放会话占用。存储实例锁保证同一数据集合只有一个 Gateway 驱动。
+4. 唯一 Runtime 在启动异步驱动前同步登记 `active` Map 和 Session 执行所有权，同一 Run 的并发入口共用执行器；旧 Run 即使已写终态，也须等工具、嵌套调用、输入提交与事件投影全部退出后才释放 Session 门禁。Pi Runtime 的 RunConcurrencyGate 按全局 8、单 Agent 4 限制占用；渠道/本地持久队列在创建 Run 前同步预约，满载时原队列回退，不留空悬 Run。实例锁保证同一数据集合只有一个 Gateway 驱动。
 5. 从 Agent SQLite 按追加顺序恢复内存 SessionManager，并捕获后续完整 Entry。
 6. Keiko 显式装配本次执行的资源、已选 Host 工具和受控 Code Mode，按内存配置注入指定 Skill 目录。Pi 默认工具、扩展、技能发现、模板和工作目录上下文发现关闭。
 7. 仅把 Keiko 当前策略允许的 Pi 原生工具定义注入 `createAgentSession`。
@@ -166,7 +170,7 @@ Run 不设置总时限。普通模型请求从实际调用流开始，独立执�
 
 工具参数生成期间不展示、不统计字符数，不投影或发布进度事件；参数增量仅刷新模型空闲预算。响应完整提交前不创建工具执行意图，不执行工具。请求结束的 `model.request_finished` 记录首段有效输出、生成阶段和整次请求的耗时，缺失用量保持 `null`；观察事件与诊断均不改变 Pi 作为执行内核的边界。
 
-系统观察使用 OTel SDK → 本地 SpanProcessor → SpanExporter → 存储 Worker，写入独立 `<dataRoot>/data/telemetry.sqlite`。由 `KeikoApp` 显式启动，在执行器、扩展和后台工作退出后限时 flush 并关闭 Worker，不依赖全局运行时容器或全局 TracerProvider。连续执行段新建 Trace，提交、人工等待后的接续及恢复通过 Span Link 关联，不重开旧 Span。模型、工具、HTTP、渠道、扩展及后台工作使用白名单属性；观察不调度、不重放工具、不参与业务事务或覆盖业务终态。扩展内部 IPC v5 的追踪字段为 W3C Trace Context，结束观察以低优先级有界帧回传，Gateway 核验激活身份后单点落库。默认保留 7 天，无数据库大小策略，允许队列满或崩溃导致观察缺口；OTLP 后续再实现。会话 Token、缓存和性能统一由 Telemetry Worker 从保留期内模型 Span 聚合，合并并去重尚未落盘的已结束观察；首段延迟取有效均值，速度为同一批成功普通请求的累计输出 Token / 累计生成秒数。统计允许缺失、延迟以及随清理减少，无有效样本为 null；观察不可用不阻断业务读取。业务库不保存模型调用统计表。接口见 [Trace API](../reference/http/traces.md)。
+系统观察使用 OTel SDK → 本地 SpanProcessor → SpanExporter → 存储 Worker，写入独立 `<dataRoot>/data/telemetry.sqlite`。由 `KeikoApp` 显式启动，在执行器、扩展和后台工作退出后限时 flush 并关闭 Worker，不依赖全局运行时容器或全局 TracerProvider。连续执行段新建 Trace，提交、人工等待后的接续及恢复通过 Span Link 关联，不重开旧 Span。模型、工具、HTTP、渠道、扩展及后台工作使用白名单属性；观察不调度、不重放工具、不参与业务事务或覆盖业务终态。扩展内部 IPC v5 的追踪字段为 W3C Trace Context，结束观察以低优先级有界帧回传，Gateway 核验激活身份后单点落库。默认保留 7 天，无数据库大小策略，允许队列满或崩溃导致观察缺口；OTLP 后续再实现。会话 Token、缓存和性能统一由 Telemetry Worker 从保留期内模型 Span 聚合，合并并去重尚未落盘的已结束观察；首段延迟取有效均值，速度为同一批成功普通请求的累计输出 Token / 累计请求秒数（端到端请求耗时）。统计允许缺失、延迟以及随清理减少，无有效样本为 null；观察不可用不阻断业务读取。业务库不保存模型调用统计表。接口见 [Trace API](../reference/http/traces.md)。
 
 
 新 Run 继承默认限额，Agent 自身配置优先于全局配置。每次恢复使用当前限额，不清零已消耗轮数，已有审批保留原有效期；幂等重试只返回原 Run。启用轮数上限时，尝试进入超过上限的下一轮会以 `MAX_TURNS_EXCEEDED` 失败；Desktop 和共享渠道投递 Worker 显示达到轮数上限的提示，用户可在当前会话发送新消息创建新 Run，复用历史继续任务。
@@ -338,9 +342,9 @@ SSE 从 SQLite 读取，不直接订阅 Pi 内存事件。客户端可用 `after
 
 Desktop 通过只读 `GET /v1/sessions/:sessionId/conversation` 按 Run 分页读取对话；默认最新 20 个 Run，可用绑定 Session 的游标加载更早历史。消息提交引用、事件、工具结果、审批、状态和事件水位在同一 Agent 库读事务中捕获，助手正文按提交引用从同库 Pi Entry 读取；不暴露尚未提交的原生 Entry。Protocol 提供实时与历史共用的纯展示投影，正文以正式消息为准，可见思考按实际事件恢复，失败轮次未提交输出丢弃。连续工具步骤默认折叠，以实际操作类别和去重后的顶层调用次数作为入口；单次调用直接展示紧凑记录行。Code Mode 子调用归入父步骤并按真实记录汇总类别与数量，参数二级展开，已确认执行耗时与近似等待时间分开显示；子调用审批、失败和结果未知在折叠入口保持可见，不改变原有风险语义或执行边界。
 
-客户端先应用快照，再从活跃 Run 水位之后续读 SSE；刷新期间缓存事件并在快照生效后重放水位之后的部分，会话切换取消旧请求、连接和批处理。正文与思考增量按动画帧合并，结构事件立即处理；提交与正式快照之间保留展示片段。发送、新建会话、加载历史和事件连接由专用 Hook 管理。空闲且没有待处理输入时直接创建 Run，准备失败直接提示并保留输入，不生成队列项；同一次提交的重试固定投递方式并复用原幂等键，未知结果不能自动切换入口重发。声明 `session-input-queue` 后，执行期间或已有待处理输入时，Enter 受理到服务端队列；问题答复与审批仍使用原入口。
+客户端先应用快照，再从活跃 Run 水位之后续读 SSE；刷新期间缓存事件并在快照生效后重放水位之后的部分，会话切换取消旧请求、连接和批处理。正文与思考增量按动画帧合并，结构事件立即处理；Web 流式 Markdown 渲染让位于输入和滚动，正式正文立即校准展示。发送、新建会话、加载历史和事件连接由专用 Hook 管理。普通发送立即清空已提交草稿并显示本地气泡，只有首次插入主动滚到底部；收到 Run ID 后由正式快照原位接管，提交失败在气泡上保留正文、附件和重试入口，不写入正式历史。空闲且没有待处理输入时直接创建 Run，不创建队列项；同一次提交在结果未确认时复用原幂等键和投递方式，不自动重发。声明 `session-input-queue` 后，执行期间或已有待处理输入时，Enter 受理到服务端队列，受理后由现有队列和正式对话展示；问题答复与审批仍使用原入口。
 
-Web 通过 `ConversationSnapshot.currentTaskGroup` 与实时 `task_group.updated` SSE 同步会话任务组状态。输入区上方的可折叠进度面板仅在当前活跃 Run 接管 `active` 任务组且存在未结束步骤时展示，停止或结束后自动收起；顶栏“任务规划”入口支持按需分页浏览该会话的全部历史与暂停任务组、查看完整步骤，并对暂停或未完成任务提供“继续此任务”草稿填入（由用户确认发送，不自动执行）。升级后不回填历史匿名 `todowrite` 记录。
+Web 通过 `ConversationSnapshot.currentTaskGroup` 与实时 `task_group.updated` SSE 同步会话任务组状态。输入区上方的可折叠进度面板仅在当前活跃 Run 接管 `active` 任务组且存在未结束步骤时展示，停止或结束后自动收起；Web 不提供浏览会话历史与暂停任务组的入口，也不提供“继续此任务”草稿填入，服务端任务组记录与接口保持不变。升级后不回填历史匿名 `todowrite` 记录。
 
 ## 10.1 持久输入队列与引导
 
@@ -408,8 +412,8 @@ Gateway 默认监听回环地址，`keiko.json` 的 `gateway.port` 指定监听�
 
 ### 渠道收发消息
 
-渠道输入与输出统一存入 17 列 `channel_messages`：direction=0/1，message_id 收发必填，每个创建输入最多一条文本主回复，审批/中断提示为独立输出。原 Session 固定在输入，Run 从 event_id 引用的统一输入记录推导，输出沿父输入读取；输入正文与 Web 共用 run_events 的 session.input.* 记录。出站 event_id 标识普通回复的公开事件水位或具体审批/中断事件，固定控制回执为 NULL；正文只在 Worker 中按一致快照临时重建，渠道行不保存文案。发送和回执按事件版本做条件更新，投影只能推进未终结输出，不能回退水位或重开终态。stop 的 event_id 固定引用首次取消事件，不另存 Run 目标；重置和取消事务与 Web 共用存储操作。Run、正式输入正文、统一输入送达、渠道处理状态及主回复草稿同事务提交，不能按当前 session_routes 重绑旧输入。运行中同渠道账号、Peer 和发送者的后续普通文本按 FIFO 自动引导当前渠道 Run，每个安全边界消费一条；其他来源、等待审批和控制指令继续排队。引导实际进入上下文后才在正式提交事务中完成输入，不创建额外主回复；未送达认领恢复排队并暂停，已送达不重发。
+收件以 `(channel_type, account_id, message_id)` 排重，记录首次 Session 和统一输入／控制事件。`/new` 和 `/clear` 只切换后续路由；`/stop` 的首次取消事件固定目标 Run。Run 创建与正式用户输入、队列送达同事务提交。终态、审批、中断或入站结果与正式发件同事务登记，由 `delivery_key` 防重，`inbox_id` 解析原账号与 Peer。
 
-发送先落盘 sending，实际发送错误即 failed，不自动重试；重启仅恢复出站 pending/sending。中间流发送失败也终结该输出，不补发最终回复，Run 自身继续执行。账号仅保存当前认证，消息无历史机器人身份与正文摘要；同 ID 同账号、Peer、发送者复用首次输入。在线身份更换仍收口旧消息，停机期间更换同一账号后使用当前已认证配置。
+流式预览按已提交事件增量在内存生成，不更新发件版本。发送前校验当前权限、原来源、内容引用及网络状态，为 `pending` 待办记录 `sending` 和尝试 ID，回执按版本与尝试匹配。平台明确成功或拒绝分别记 `sent` 或 `failed`；收不到明确结果记 `unknown`，重启不会主动重发。
 
-清理复用共享 `channel.messages_cleanup` Job，分别按 Session 删除时间、无创建 Run 消息组最后变化时间保留 30 天。session.delete 在消息清理 Job 登记前不能成功，保留关联及未解决清理 Job 阻止 Session ID 复用。当前版本直接建表，不承接旧数据。运行语义见[渠道消息规格](../specs/channel-messages.md)。
+Agent 0004 将旧 `channel_messages` 事务迁移到收件和发件表，保留用户数据和可追溯引用。清理复用 `channel.messages_cleanup`，先删符合保留期的已收口发件，再清理无引用收件。`session.delete` 在清理 Job 登记前保持未收口。运行语义见[渠道消息规格](../specs/channel-messages.md)。

@@ -7,17 +7,12 @@ import type {
   RedeemGatewayBrowserAuthorizationInput,
 } from '@keiko/protocol/gateway'
 
-/** 只接受直连本机及实际监听端口，防止远程来源、代理和 DNS 重绑定取得自动连接凭据。 */
-function localRequestOrigin(request: FastifyRequest, port: number): string {
-  const remote = request.raw.socket.remoteAddress
-  const host = request.headers.host
-  if (['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote ?? '') && host) {
-    try {
-      const url = new URL(`http://${host}`)
-      if (['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) &&
-          url.host === host.toLowerCase() && Number(url.port || 80) === port) return url.origin
-    } catch { /* 非法 Host 与非本机请求使用同一错误，不返回原始请求字段。 */ }
-  }
+import { localRequestOrigin } from '../security.js'
+
+/** 浏览器授权的创建和兑换均要求直连本机。 */
+function requireLocalRequestOrigin(request: FastifyRequest, port: number): string {
+  const origin = localRequestOrigin(request, port)
+  if (origin) return origin
   throw Object.assign(new Error('浏览器自动连接仅允许本机同源请求。'), { code: 'FORBIDDEN_CORS' })
 }
 
@@ -39,7 +34,7 @@ export function registerBrowserAuthorizationRoutes(
       throw Object.assign(new Error('浏览器自动连接授权码仅限本机桌面凭据创建。'), { code: 'PERMISSION_DENIED' })
     }
     const status = getGatewayStatus()
-    const origin = localRequestOrigin(request, status.port)
+    const origin = requireLocalRequestOrigin(request, status.port)
     if (request.headers.origin && request.headers.origin !== origin) {
       throw Object.assign(new Error('浏览器自动连接来源不匹配。'), { code: 'FORBIDDEN_CORS' })
     }
@@ -61,7 +56,7 @@ export function registerBrowserAuthorizationRoutes(
     async (request, reply): Promise<GatewayBrowserCredential> => {
       reply.header('Cache-Control', 'no-store')
       const status = getGatewayStatus()
-      const origin = localRequestOrigin(request, status.port)
+      const origin = requireLocalRequestOrigin(request, status.port)
       if (request.headers.origin !== origin) {
         throw Object.assign(new Error('浏览器自动连接来源不匹配。'), { code: 'FORBIDDEN_CORS' })
       }

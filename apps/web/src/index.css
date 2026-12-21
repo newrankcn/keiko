@@ -351,6 +351,8 @@
 .conversation-scroll-viewport {
   container-type: inline-size;
   container-name: conversation-viewport;
+  /* 短消息刚写满一屏时，滚动条出现不应改变消息换行。 */
+  scrollbar-gutter: stable;
 }
 
 /* 对话 Markdown 的块级排版；代码与表格在自身区域横向滚动。 */

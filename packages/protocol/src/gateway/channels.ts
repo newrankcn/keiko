@@ -71,6 +71,8 @@ export interface UpdateWecomChannelConfigurationInput {
   expectedRevision: string
   configuration: WecomChannelSetting
   bindings: ChannelBindingSetting[]
+  /** 更换该账号的 Bot ID 时使用；先验证新凭据，成功后由 Gateway 分配新的账号 ID。 */
+  replacement?: { accountId: string; secret: string }
 }
 
 /** 单独更新已保存账号的 Secret；null 删除，响应不返回正文，保存后在线重建连接。 */

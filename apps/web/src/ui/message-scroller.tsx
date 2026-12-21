@@ -67,9 +67,11 @@ export function MessageScrollerViewport({
 
   const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
     onWheel?.(event)
-    if (hasVerticalScrollableAncestor(event.target, event.currentTarget)) return
+    if (event.defaultPrevented || event.deltaY < 0) return
     const atBottom = isViewportAtBottom(event.currentTarget)
-    if (shouldRestoreFollowBottomOnWheel({ deltaY: event.deltaY, atBottom })) {
+    // 浏览历史时不遍历事件目标的滚动祖先，避免滚轮频繁触发布局读取。
+    if (shouldRestoreFollowBottomOnWheel({ deltaY: event.deltaY, atBottom }) &&
+        !hasVerticalScrollableAncestor(event.target, event.currentTarget)) {
       scrollToEnd({ behavior: 'auto' })
     }
   }

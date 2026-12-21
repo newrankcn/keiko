@@ -1,5 +1,8 @@
 export { PiConversationStore, createSessionId } from './conversation-store.js'
 export { PiTaskRuntime } from './task-runtime.js'
+export { RunConcurrencyGate, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_CONCURRENT_RUNS_PER_AGENT } from './run-concurrency-gate.js'
+export type { RunConcurrencyGateOptions } from './run-concurrency-gate.js'
+export { SessionExecutionGate } from './session-execution-gate.js'
 export type { PiTaskRuntimeOptions } from './task-runtime.js'
 export { PiRecoveryService } from './recovery.js'
 export type { PiRecoveryReport } from './recovery.js'

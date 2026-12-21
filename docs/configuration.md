@@ -127,7 +127,7 @@ Extension API 已接入源码，构建、运行验证与 API 包发布待完成�
 
 Run 创建继续要求 `Idempotency-Key`，由当前 Gateway Runtime 内存按 Session 与键合并请求。相同正文、附件顺序和来源共享创建结果；同键不同载荷返回 `IDEMPOTENCY_CONFLICT`。失败的创建不保留缓存，成功提交从受理成功起保留 1 小时，全 Runtime 最多保留 1000 条，超过容量按成功受理顺序淘汰；在途请求不淘汰。缓存不随访问延长保留期限，Gateway 停止时清空。
 
-此行为无需配置项或环境变量。重启、过期或淘汰后，原键可能创建新 Run，结果未知时应先查询会话事实。渠道消息继续以持久化入站身份排重，Run 和入站 `run_id` 同事务提交；恢复依据该绑定，不依赖进程内缓存。同 Session 单活跃仍由 SQLite 保证；编辑、继续的操作幂等键仍保存在 `run.reopened` 事件。
+此行为无需配置项或环境变量。重启、过期或淘汰后，原键可能创建新 Run，结果未知时应先查询会话事实。渠道消息继续以持久化入站身份排重，Run 与原输入的送达状态同事务提交；恢复按原输入引用定位 Run，不依赖进程内缓存。同 Session 单活跃仍由 SQLite 保证；编辑、继续的操作幂等键仍保存在 `run.reopened` 事件。
 
 ## 默认 User-Agent
 
@@ -157,7 +157,7 @@ Gateway 安装、启动和重启会在变更服务或切换原生版本前校验
 
 新 Session 使用 Pi UUIDv7，应用与 Pi 同 ID；旧 ID 保留。HTTP 创建幂等 hash 绑定最终实体，文件清理结束才释放，同键随后新建使用新的 UUIDv7。Run 创建仍沿用原有进程内短期幂等规则，二者独立。
 
-数据库角色与 Agent 归属由打开入口、配置和规范数据目录确定，不持久化数据库文件身份，也不把全局库绑定到数据根的绝对路径。Agent 名单和业务配置由 `keiko.json` 管理；启动先恢复未解决 Agent 删除 Job 的隔离，再扫描规范目录发现现存数据库，为配置内缺少数据库的 Agent 初始化。Session、Run、Approval 按公开 ID 遍历已发现库定位并拒绝跨库重复 ID。同一路由最多一个 active 会话，同一 Session 最多一个未结束 Run；执行占用由实例锁与 Runtime 内存管理。
+数据库角色与 Agent 归属由打开入口、配置和规范数据目录确定，不持久化数据库文件身份，也不把全局库绑定到数据根的绝对路径。Agent 名单和业务配置由 `keiko.json` 管理；启动先恢复未解决 Agent 删除 Job 的隔离，再扫描规范目录发现现存数据库，为配置内缺少数据库的 Agent 初始化。Session、Run、Approval 按公开 ID 遍历已发现库定位并拒绝跨库重复 ID。同一路由最多一个 active 会话，同一 Session 最多一个未结束 Run；Pi Runtime 以 Session 物理所有权门禁防止旧执行器退出前重入，进程内 Run 槽默认全局最多 8、单 Agent 最多 4。审批及本地 Web question 持久进入等待状态后释放 Run 槽，恢复时重新排队取槽；SQLite 活跃 Run 条件唯一索引仍是最终互斥保证。上述限额不表示供应商速率或 Token 限速。
 
 独立观测库使用专属 SQL 迁移链，基线应用后结构版本为 1，正文 `format_version` 仍为 0，两者独立演进。迁移失败或格式不匹配时回滚并保留原文件，降级观测能力，不影响业务库就绪。采集开关、路径和保留期见下文系统观察配置。
 
@@ -167,7 +167,7 @@ Gateway 安装、启动和重启会在变更服务或切换原生版本前校验
 
 对话结束后的文件修改汇总无需配置。原生 `edit` / `write` 在同库 `run_events` 的 `keiko.tool-result.v1` Entry 中以 `ToolResult.fileChange` 保存实际差异；正文及 `tool.finished` 通过内部调用外键关联，随 Session 删除。仅为前后内容均不超过 1 MiB 的文本生成补丁，每次最多保存 64 KiB，行数在截断前统计；此上限独立于 `maxToolOutputBytes`，不支持配置。大文件、二进制或原内容不可读时只保留文件记录。Shell、MCP 和扩展引起的文件修改不在采集范围。详见 [Session API](./reference/http/sessions.md#本轮文件修改展示)。
 
-渠道消息保存在 17 列 `channel_messages`，direction=0 接收、1 发送，输入和输出分行，Session 在接收时固定。文本通过 `event_id` 引用与 Web 共用的 `run_events` 输入记录，Run 从该记录推导；正式送达后载荷清空并引用已提交正文。出站通过 `event_id` 保存公开事件水位或审批/中断事件，控制回执为 NULL；发送时从事件及父输入结果码重建文案，渠道表不保存正文或推理摘要，也不保留历史发送文案快照。回执按事件 ID 核对版本，迟到结果不能覆盖更晚投影及终态。文本输入关联、会话启动互斥和文本主回复单例由存储入口在即时写事务内查重维护，不设置这三类条件唯一索引。`/compact`、`/plan` 按普通文本交给 Runtime，`/new`、`/clear`、`/stop` 对齐 Web 会话/取消操作，停止目标从 `event_id` 引用的首次取消事件解析。运行中同账号、Peer 和发送者的后续普通文本自动引导当前渠道 Run，在安全边界按序提交，并复用原主回复；等待审批、其他来源和控制指令继续排队。未送达引导回收后暂停为 INPUT_FAILED，不转投后续 Run；独立渠道可通过 `/new` 开启新会话。本次没有新增配置；涉及存储结构的升级须提供保留数据的版本化迁移，当前接入状态见[数据库 DDL 维护](./database-schema.md)，源码更新后需构建并重启 Gateway。发送实际失败即 failed，不自动重试；重启仅恢复出站 pending/sending。清理复用 `channel.messages_cleanup` Job，Session 删除及无 Run 终态组均按既定 30 天保留，无新增配置项。
+渠道收发使用 `channel_inbox_messages` 和 `channel_outbox_messages`。收件保存平台键、原来源和事件引用，`SessionInput` 统一保存队列状态。正式回复在业务事务中登记，流式预览只在内存中节流。发送结果不明记 `unknown`，重启不自动重发。出站默认全局最多 8、单账号最多 4 个在途发送，同账号同 Peer 串行；这些值为内部常量。版本化迁移和字段定义见[数据库 DDL](./database-schema.md#渠道收件发件与序号)。
 
 会话删除统一登记共享 `session.delete` Job，先持久化意图再修改 Agent 库，不新增配置项或阶段列。创建幂等键摘要由未完成 Job 保留，本地绑定随实体删除；原 Session 或目录身份冲突时阻断清理。
 
@@ -295,6 +295,8 @@ Gateway 的 `instanceId` 固定到数据根目录，保存在 `<dataRoot>/config
 
 重启、升级、修改端口和基础路径、搬迁或备份恢复整个数据目录均保留此 ID。复制整个数据目录作为独立实例时也会复制身份；须在副本停止期间移除副本的身份文件，下次正式启动才生成新 ID。ID 不绑定机器、安装位置或数据库文件，也不替代 Bearer Token。`runtime/gateway.json` 仍是退出时清理的运行记录；进程归属须同时核对 PID、启动时间或进程指纹，不能仅凭持久 `instanceId` 判定同一次启动。
 
+新实例默认进入 `/setup` 创建首个管理员，无论本机、远程或反向代理访问均不要求 Gateway Token 或来源校验，创建后自动使用用户 JWT 登录。任何能访问未初始化实例的客户端都可以尝试注册首个管理员；此入口不实施抢注防护。`gateway.auth.allowGatewayTokenWebLogin` 只控制建号后的 Web Token 登录入口，`gateway.controlUi.allowedOrigins` 不限制首次建号。跳过建号进入单机模式仍需 Gateway Token。详见[首个管理员初始化](./reference/http/rbac.md#首个管理员初始化)。
+
 Web 支持在同一浏览器的多个标签页分别连接不同 Keiko 实例；每个文档先通过免鉴权 `/v1/auth/mode` 识别持久 `instanceId`，再通过认证后的 `/v1/gateway/status` 响应固定实例身份；状态核对发现同地址更换实例时，清除当前文档凭据并重建文档。扩展同步前同样核对身份。同源不同基础路径的实例可以并存；本地 UI 偏好、更新缓存与登录凭据均按持久 `instanceId` 分开（登录凭据以 `keiko.auth:<instanceId>` 持久化保存在 `localStorage`，涵盖有效期内用户 JWT 与 `gateway-token`，禁用 Web 端 Token 登录时自动移除本地 `gateway-token`；若浏览器禁用 `localStorage` 则降级写入 `sessionStorage`）。同源页面仍共享浏览器权限，不构成扩展安全沙箱。
 
 更新 Gateway、Web 及桌面宿主产物并重启、重新加载页面后生效。已有数据目录缺少身份文件时首次生成，不要求重新初始化业务数据，也不回写 `keiko.json` 或修改数据库结构。旧的 origin 独占标记及未按实例划分的浏览器偏好、更新缓存不再读取，不自动迁移其归属；旧版 Token 会话需重新输入。浏览器多实例访问已完成验收。
@@ -355,7 +357,9 @@ location /keiko/ {
 
 Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设置 `VITE_KEIKO_GATEWAY_URL=http://127.0.0.1:16370/keiko`；它同时用于启动前的健康等待和开发代理目标。独立 Web 部署若设置此变量或宿主注入 `__KEIKO_GATEWAY__.baseUrl`，地址须包含完整 Gateway 前缀；Web 自身部署到子路径时，静态托管方还须注入 `<meta name="keiko-base-path" content="/页面前缀" />` 并调整 HTML 入口资源路径及页面回退。
 
-开发模式下，回环监听的 Gateway 为浏览器画面票据与 WebSocket 升级接受 Vite 默认端口 `16270` 的 HTTP 回环来源（`localhost`、`127.0.0.1`、`[::1]`）。使用其他端口或外部代理时，将页面的实际来源加入 `gateway.controlUi.allowedOrigins`，重启 Gateway 后生效。
+开发模式下，回环监听的 Gateway 为浏览器画面、工作区终端的票据申请与 WebSocket 升级接受 Vite 默认端口 `16270` 的 HTTP 回环来源（`localhost`、`127.0.0.1`、`[::1]`）。使用其他端口或外部代理时，将页面的实际来源加入 `gateway.controlUi.allowedOrigins`，重启 Gateway 后生效。
+
+[工作区终端](./reference/http/terminal.md) 仅向已认证的管理员开放。终端以 Gateway 服务账号运行，工作目录只决定启动位置。使用反向代理时，请为同一基础路径下的 `/v1/terminal/stream` 转发 WebSocket 升级请求，保留页面来源和子协议头。
 
 同一 Origin 下可通过不同基础路径访问多个 Gateway，页面按认证后的持久 `instanceId` 固定归属，不再使用 origin 独占绑定。调整基础路径后须在新地址重新输入 Token；同源内可继续读取该实例的本地偏好，跨 Origin 的浏览器存储不会自动迁移。详见 [Gateway 持久实例身份](#gateway-持久实例身份)。
 
@@ -477,15 +481,15 @@ Web 客户端显式使用 `clientId: 'web'`，HTTP/SSE 请求携带 `X-Keiko-Cli
 
 ### 运行中输入、排队与引导
 
-空闲会话发送消息时直接创建任务；模型未配置、目录不可用等任务创建前的异常直接提示，原文、图片和引用保留在输入框，不生成失败队列项。Gateway 提供 `session-input-queue` 能力后，模型回复、工具执行、等待审批或回答问题时，普通输入框继续可编辑并可添加图片、引用、技能或 MCP 提示；已有活动任务或待处理输入时，Enter 将消息排队。Shift+Enter 换行，输入法组合期间不发送；运行中发送按钮和停止按钮同时保留。同一次提交的重试固定原投递方式和幂等键，避免响应丢失后切换入口导致重复发送。
+空闲本地会话发送消息时直接创建任务；模型未配置、目录不可用等任务创建前的异常直接提示，原文、图片和引用保留在输入框，不生成失败队列项。Gateway 提供 `session-input-queue` 能力后，模型回复、工具执行、等待审批或回答问题时，普通输入框继续可编辑并可添加图片、引用、技能或 MCP 提示；已有活动任务或待处理输入时，Enter 将消息排队。Shift+Enter 换行，输入法组合期间不发送；运行中发送按钮和停止按钮同时保留。同一次提交的重试固定原投递方式和幂等键，避免响应丢失后切换入口导致重复发送。
 
 权限可在活动任务或待发送队列存在时切换，尚未准入的工具立即按新权限处理；模型、目录、工作树及工作模式仍保持锁定。队列暂停且没有活动任务时，允许手动选择模型与思考等级，保存期间禁用“继续发送”。已受理队列项后续发送失败时展示具体原因；模型不存在或未启用时提示用户选择可用模型，或前往“设置 → 模型供应商”添加并启用模型，处理后再点击“继续发送”。
 
-待发送项位于输入框上方，支持“引导”、删除及“更多 → 编辑消息”；编辑区独立于下一条草稿。每个会话最多 20 项，正文、图片、引用沿用现有单条限制。引导在当前 assistant 轮次及工具完成后的安全边界进入原 Run，每个边界消费一条；Web 手动引导仍只接受本地来源，等待审批/问题时不接受引导；渠道由宿主核验来源后自动引导。普通队列在旧执行器和资源引用完全退出后逐条创建独立 Run，当前主会话继续让渠道队列优先。
+待发送项位于输入框上方，支持删除及“更多 → 编辑消息”。每个会话最多 20 项。Web 手动引导限本地会话，等待审批或回答问题时暂停引导。渠道由宿主核验来源后自动引导。Web 在外部会话中仅提交文本，与渠道消息按提交顺序排队，逐条创建独立 Run。操作者可以管理本人提交的 Web 消息。共享私聊和群聊中，一轮失败或取消后继续处理其他输入。
 
 停止或失败默认暂停队列，须点击“继续发送”恢复；关闭网页不停止已受理队列。服务端持久记录位于 `<dataRoot>/agents/<agentId>/agent.sqlite` 的 `run_events`，输入内部类型为 `session.input.queued/dispatching/delivered/cancelled/failed`，队列控制为 `session.input_queue`，状态和分类同事务更新，不进入正式历史或模型上下文。送达后原文、图片及引用通过统一 `message.committed` 记录正式提交，消息位置和历史游标使用记录 ID 字符串，内部 payload 清空；未受理草稿仍只在网页内存。图片 `input_ref` 占用阻止草稿删除和 24 小时 TTL 回收，取消或移除后沿现有 deleting 清理。
 
-没有新增配置字段。更新相关包及 Web 产物、重启 Gateway 并重新加载页面后生效。逐类型 JSON 校验在统一存储边界完成，数据库保留基础完整性及唯一约束。重启先回收未知认领并暂停，已送达不重发；无未知认领的正常队列在 ready 后继续。接口见[会话输入 API](./reference/http/session-inputs.md)。
+更新相关包及 Web 产物、重启 Gateway 并重新加载页面后生效。重启时本地未知认领暂停，外部会话未创建 Run 的普通输入返回原位，已正式送达的输入沿原任务恢复。接口见[会话输入 API](./reference/http/session-inputs.md)。
 
 Extension 的输入队列使用 `keiko.sessions.inputs` 类型化方法；父进程复用同一队列服务和持久化事实，watch 监听最新完整快照，绑定取消，不承载任意 SSE 路由。详见 [会话 API](./extensions/api/conversations.md)。
 
@@ -821,7 +825,7 @@ HTTP 和渠道直接提交独立 `/plan` 时，复用正常 Run 的幂等与互�
 
 每次普通执行在工具可用时，除了将规划同步规则写入系统提示词与工具 `<tools>`/`<rules>` 指引外，还会通过隐藏 Pi 扩展在每次模型请求的 `context_with_system` 末尾动态注入当前 `currentTaskGroup`（保留 Prompt Cache 前缀且独立于上下文压缩摘要），提醒模型在阶段切换、里程碑暂告段落或最终汇报前先调用 `todowrite` 同步状态；Markdown 清单与正文汇报不替代工具更新，无关讨论不因存在暂停任务而自动续跑。
 
-`todowrite` 写入在 `saveToolResultAtomic` 同一 SQLite 写事务内提交 `session_task_groups`、内部 `session.task_group.state` 历史记录与公开 SSE 事件 `task_group.updated`（直调与 Code Mode 子调用共用同一边界）。Run 正常结束、失败、停止或启动恢复时同事务将仍绑定该 Run 的未完成 `active` 组收敛为 `paused`（保留步骤中断点）；`edit` 重开按历史记录精准回滚本轮变更，`continue` 保留暂停现场。Web 输入区上方仅在当前活跃 Run 接管 `active` 组时显示进度条，停止或结束后自动收起；顶栏“任务规划”入口可分页查看该会话全部任务组与完整步骤，并对暂停或未完成任务点击“继续此任务”填入草稿。升级后不回填历史匿名 `todowrite` 记录，更新产物并重启 Gateway、重新加载 Web 后生效。
+`todowrite` 写入在 `saveToolResultAtomic` 同一 SQLite 写事务内提交 `session_task_groups`、内部 `session.task_group.state` 历史记录与公开 SSE 事件 `task_group.updated`（直调与 Code Mode 子调用共用同一边界）。Run 正常结束、失败、停止或启动恢复时同事务将仍绑定该 Run 的未完成 `active` 组收敛为 `paused`（保留步骤中断点）；`edit` 重开按历史记录精准回滚本轮变更，`continue` 保留暂停现场。Web 输入区上方仅在当前活跃 Run 接管 `active` 组时显示进度条，停止或结束后自动收起；Web 不提供浏览会话全部任务组与完整步骤的入口，也不提供“继续此任务”草稿填入，服务端任务组记录与接口保持不变。升级后不回填历史匿名 `todowrite` 记录，更新产物并重启 Gateway、重新加载 Web 后生效。
 
 ### Code Mode
 
@@ -1076,6 +1080,8 @@ session 对象接受以下字段（读取磁盘存量配置时兼容忽略旧版
 
 例如企微机器人 A、B 都路由到同一 Agent，且采用相同的 `dmScope`：小王私聊 A、B，小李私聊 A。`main` 下三段私聊共用一份历史；`per-channel-peer` 下小王共用一份、小李独立一份；`per-account-channel-peer` 下三段私聊各自独立。
 
+在已存在的外部会话续聊时，Web 始终展示回答。具备 `chat:write` 和 `channel:reply` 的用户可以额外同步本轮最终回答。隔离私聊或群只有一个有效目标时默认勾选，可取消。`main` 即使只有一位用户也需要手动选择，多个机器人或对端同样每轮单选。点击渠道原消息的“回复”可预选。手动选择或取消同步随草稿保存在当前页面内存中，切回会话时重新校验目标，目标失效时取消同步，提交成功后恢复默认。上例选择“机器人 A · 小王”时，只有小王在 A 的私聊中收到回答。选择群时，群成员可见。目标来自实际收件和现行访问策略，无需新增配置。
+
 账号默认 binding 或精确用户 binding 的 `session.dmScope` 可以覆盖根配置；精确 binding 未声明时直接使用根配置，不继承账号默认 binding。显式的 `main` 也会覆盖根配置。通过渠道配置页或 API 保存的企业微信 binding 在线生效，已接收消息与已有 Run 保留原路由；根 `session` 设置和手工文件修改仍需重启。
 
 三种模式均允许通过现有渠道访问策略授权的用户发送独立 `/clear`、`/new` 或 `/compact`，无需额外开关或二次确认。`/clear` 和 `/new` 开启同一路由的新一代会话、保留旧历史；`main` 下所有共享私聊入口的后续新消息均进入新的共享私聊会话，旧任务与已接收的队列继续绑定旧会话。`/compact` 压缩当前会话上下文，复用队列与单 Session 并发控制。指令带附加内容或引用时按普通输入处理，`/stop` 仍只允许停止来源匹配的任务。
@@ -1102,13 +1108,17 @@ session 对象接受以下字段（读取磁盘存量配置时兼容忽略旧版
 
 ## 企业微信渠道
 
+全局库登记 `(channel_type, account_id)` 及账号生命周期。移除账号后原 ID 退役，重新接入须用新 ID。企微 `botId` 由配置和凭据管理，`endpoint` 只用于连接。更换 Bot ID 时，Gateway 在候选认证前和提交配置前均检查新旧账号准入。认证并保存成功后绑定迁至新账号 ID。只换 Secret 保留原账号和队列。
+
+Agent 删除任务占用已停用账号时，仍可保存其他账号。渠道配置页会原样保留未编辑的停用账号及其路由。清理完成前，修改、移除或启用占用账号，调整其路由、更换 Bot 或写入及清除 Secret 都会返回 `CHANNEL_ACCOUNT_BUSY`。
+
 Web／Desktop 设置中心的“渠道配置”（`/settings/channels`）当前只提供企业微信，可新增、编辑或移除多个机器人账号，配置 Bot ID、欢迎语、思考摘要、私聊和群聊访问策略、群单独设置、默认及精确智能体路由、私聊会话范围。账号 ID 创建后不可原地修改。页面中私聊访问仅提供“允许所有用户”（新建账号默认）和“仅允许名单中的用户”，群聊访问默认关闭；渠道根和账号开关也需同时启用。
 
-页面支持将账号配置、路由和 Secret 一并填写并通过“保存配置”一次提交（提交时先保存非敏感配置，再按账号独立提交 Secret）；非敏感字段仍写入 `keiko.json`，Secret 仍写入独立的 `config/channel-credentials.json`，只显示“已配置／未配置／读取异常”，不会回显正文或写入浏览器存储。账号移除不会删除独立 Secret 或历史任务；历史队列仍遵守账号生命周期规则。账号配置仅保存在 `keiko.json` 中，同一账号 ID 可直接修改 Bot ID 或连接地址；认证状态只在内存中保存，重启后重新认证。消息账号从各 Agent 库现存入站记录中发现；账号配置移除且记录全部回收后不再展示历史账号。接收序号仅在所属 Agent 库自动生成，同一 Session 仍按本地序号 FIFO 排队；账号状态接口不再返回 `lastInboundSeq`，账号收口在暂停入站、认领和投递后直接按待处理状态筛选。此行为不新增配置项。
+页面允许一次填写账号、路由和 Secret。普通创建或编辑先提交非敏感配置，再独立写入 Secret。更换 Bot 时，新 Secret 随 `replacement` 提交供候选认证。配置保存在 `keiko.json`，凭据保存在 `config/channel-credentials.json`，Secret 只写不读。删除 Secret 后保留账号绑定的 Bot ID。已有收件的账号在启动和更新凭据时都要核对该绑定。绑定缺失或与配置冲突时，Gateway 隔离该账号并拒绝补写或清除 Secret。请恢复原绑定和匹配的配置，或使用新账号 ID 接入机器人。
 
-普通设置和路由保存后在线应用，只重建受影响账号的连接，无需重启 Gateway；Secret 保存后也会在线重建对应账号的连接并重新认证，移除 Secret 则关闭连接。应用前暂停受影响账号的新入站、队列认领和投递，等在途操作与旧连接退出后替换配置。更换 Bot ID 或规范化后的 endpoint 时，先结束旧的未开始消息并放弃未完成投递，原因记为 `CHANNEL_ACCOUNT_RECONFIGURED`，再允许新机器人连接、认证；在线身份变化比较变更前后的配置；消息不保存历史机器人身份，停机期间改动同一 account_id 后，待恢复消息使用当前已认证配置。只修改 Secret 不触发机器人更换收口。已有 Run 不被取消，历史消息保留固化路由；停用、移除及撤权沿用原生命周期规则。配置与 Secret 保存按服务端队列串行执行，关闭 Gateway 会等待当前应用操作并阻止重新建立连接。
+在线应用只处理受影响账号。换 Bot 的探测或配置保存失败时，旧连接照常工作；提交成功后，先关闭旧账号的新受理、认领和发送，停旧连接并收口待办，再开放新账号。旧连接未退出时新账号保持待生效；提交后候选掉线则按新配置重连。已有 Run 和历史保留。只换 Secret 时先停再连，不触发退役；移除 Secret 后关闭该连接，已接收的输入仍按账号和访问策略处理。
 
-页面每 10 秒刷新当前实例的运行状态，保存后立即刷新一次，状态刷新不会覆盖配置草稿。在线应用表示新设置已装配并按门禁尝试连接，认证结果仍以账号状态为准。文件已保存但在线应用失败时单独提示，允许再次保存配置重试，无需重新输入已保存的 Secret；旧连接未成功释放时不启动同账号新连接。保存按整份 `keiko.json` 修订核验，若其他页面或外部编辑已修改配置，会拒绝覆盖并要求重新加载、合并；Secret 正文单独保存，不参与非敏感配置修订。宿主显式注入 `AppConfig.channels`、`AppConfig.bindings` 或 `AppConfig.channelAdapters` 时仅供查看。手工修改渠道文件以及根 `session`、时区等启动配置仍需重启；渠道在线保存不会热更新这些根设置。未新增配置字段、环境变量或数据库表，接口见[渠道 API](./reference/http/channels.md)。
+页面每 10 秒刷新当前实例的运行状态，保存后立即刷新一次，状态刷新不会覆盖配置草稿。在线应用表示新设置已装配并按门禁尝试连接，认证结果仍以账号状态为准。文件已保存但在线应用失败时单独提示，允许再次保存配置重试，无需重新输入已保存的 Secret；旧连接未成功释放时不启动同账号新连接。保存按整份 `keiko.json` 修订核验，若其他页面或外部编辑已修改配置，会拒绝覆盖并要求重新加载、合并；Secret 正文单独保存，不参与非敏感配置修订。宿主显式注入 `AppConfig.channels`、`AppConfig.bindings` 或 `AppConfig.channelAdapters` 时仅供查看。手工修改渠道文件以及根 `session`、时区等启动配置仍需重启；渠道在线保存不会热更新这些根设置。不新增 `keiko.json` 字段或环境变量。换 Bot 的请求格式见[渠道 API](./reference/http/channels.md)。
 
 渠道根和账号都设为 `enabled: true` 时才会尝试连接，还须有 botId 和有效凭据。以下为渠道与路由增量，应合入已有模型配置，保留 modelProviders、模型绑定和其他字段：
 
@@ -1158,15 +1168,15 @@ Web／Desktop 设置中心的“渠道配置”（`/settings/channels`）当前�
 }
 ```
 
-channels.wecom 根只接受 enabled 和必填的 accounts 对象，enabled 缺省为 false。账号 ID 为 1–64 个小写字母、数字、`_`、`-`，首字符须为字母或数字；同一份当前配置中的不同账号不能声明相同的规范 endpoint/botId 身份；从配置移除旧账号后，可用另一个账号 ID 接入同一机器人。
+channels.wecom 根只接受 enabled 和必填的 accounts 对象，enabled 缺省为 false。账号 ID 为 1–64 个小写字母、数字、`_`、`-`，首字符须为字母或数字；同一份当前配置中的不同账号不能声明相同的 Bot ID；从配置移除旧账号后，可用另一个账号 ID 接入同一机器人。
 
 账号字段：
 
 | 字段 | 默认值／约束 |
 | --- | --- |
 | `enabled` | false；根开关和账号开关必须同时为 true。 |
-| `botId` | 可省略以保存未完成配置，但连接时必须有有效的机器人 ID。 |
-| `endpoint` | wss://openws.work.weixin.qq.com/；只接受 wss URL，不含凭据、query 或 fragment。 |
+| `botId` | 可省略以保存未完成配置，连接时必填。设置后须为非空字符串，最多 512 个 UTF-8 字节，禁止首尾空白、ASCII 控制字符及占位值 `*`、`...`。停用账号和凭据文件使用相同规则。 |
+| `endpoint` | 默认 `wss://openws.work.weixin.qq.com/`；兼容原有传输地址覆盖，仅接受不含凭据、query 或 fragment 的 wss URL。 |
 | `welcomeMessage` | 可选欢迎语；非空、无首尾空白，最多 1000 个 UTF-8 字节。省略时使用“我是 Keiko。想了解功能或设置助手，可以发送‘设置一下助手’，也可以直接交代任务。”，只在路由与访问控制通过的进入聊天事件发送。 |
 | `reasoningDisplay` | summary；只接受 off/summary。 |
 | `dmPolicy` | disabled；只接受 open/allowlist/disabled。 |
@@ -1177,11 +1187,11 @@ channels.wecom 根只接受 enabled 和必填的 accounts 对象，enabled 缺�
 
 `groups.<groupId>.allowFrom` 可进一步限制群内发送者，声明时必须为非空、无重复的用户 ID 数组；群策略为 allowlist 时，groups 中的群也必须出现在 groupAllowFrom 中。所有 ID 精确匹配，Keiko 暂不支持 pairing。
 
-`bindings` 中不带 `userIds/groupIds` 的规则是账号默认 Agent；精确用户或群路由分别使用非空、无重复的 `userIds` 或 `groupIds`，二者不能同时出现。绑定选择 Agent，并可覆盖私信 `dmScope`；它不会自动授予访问权限。已启用账号必须具有有效默认路由；停用账号可暂缺默认路由。永久删除智能体会移除其所有默认/精确绑定并停用受影响账号，Secret 保留，须用户确认路由后显式启用。
+`bindings` 中不带 `userIds/groupIds` 的规则是账号默认 Agent；精确用户或群路由分别使用非空、无重复的 `userIds` 或 `groupIds`，二者不能同时出现。绑定选择 Agent，并可覆盖私信 `dmScope`；它不会自动授予访问权限。已启用账号必须具有有效默认路由；停用账号可暂缺默认路由。永久删除智能体会移除其所有默认/精确绑定，并停用这些绑定及其历史收件涉及的已配置账号。Secret 保留，须用户确认路由后显式启用。
 
 match 必须包含 channel=wecom 和已声明的 accountId，同一账号默认规则或同一用户／群的精确规则不能重复。精确规则优先于账号默认规则。当前账号还必须有一条账号默认 binding，且该账号全部 binding 的目标 Agent 都已装配；否则连接即使建立，入站仍按 CHANNEL_ROUTE_INVALID 隔离，不会自动回退 defaultAgentId。
 
-`reasoningDisplay` 控制企业微信回复中的思考摘要：缺省为 `summary`，私聊和群聊均展示模型供应商实际返回的可见思考内容；设为 `off` 时仍发送正文，但静默跳过思考事件。账号级设置可被 `groups.<groupId>.reasoningDisplay` 覆盖。思考摘要会与正文一起遵守企业微信的字节上限，超限时优先保留正文。
+`reasoningDisplay` 控制企业微信回复中的思考摘要，缺省为 `summary`，私聊和群聊均展示模型供应商实际返回的可见思考内容。正式投递时，连接就绪后补读至终态事件，只展示已提交的摘要。补读异常时记录诊断并发送正文。`off` 仅发送正文，跳过正式投递的摘要补读。账号级设置可被 `groups.<groupId>.reasoningDisplay` 覆盖。思考摘要会与正文一起遵守企业微信的字节上限，超限时优先保留正文。
 
 企业微信 Secret 不得写入 `keiko.json`，放在 `<dataRoot>/config/channel-credentials.json`：
 

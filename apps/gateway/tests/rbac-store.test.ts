@@ -28,11 +28,11 @@ describe('RbacStore & JWT', () => {
     while (cleanups.length) cleanups.pop()?.()
   })
 
-  it('migrates global schema to user_version 6 and seeds admin/member/viewer roles', () => {
+  it('migrates global schema to user_version 7 and seeds admin/member/viewer roles', () => {
     const db = createMemoryDb()
     cleanups.push(() => { db.close() })
 
-    expect(db.pragma('user_version', { simple: true })).toBe(6)
+    expect(db.pragma('user_version', { simple: true })).toBe(7)
     const store = new RbacStore(db)
     const roles = store.listRoles()
     expect(roles.map((role) => role.id)).toEqual([ADMIN_ROLE_ID, 'member', 'viewer'])

@@ -129,8 +129,8 @@ import {
   ChannelManager,
   ChannelAccessPolicy,
   ChannelApprovalService,
-  ChannelDeliveryWorker,
   ChannelMaintenanceWorker,
+  ChannelMessageDelivery,
   ChannelOrchestrator,
   ConfiguredChannelRouter,
   ChannelStorageFacade,
@@ -193,6 +193,7 @@ export interface AppConfig {
  * 构造失败若抛出 GatewayInitializationError，调用方须等待其 cleanup，失败时保留入口重试。
  */
 export class KeikoApp {
+  /** Run 容量释放时轮换本地与渠道持久队列，减少单入口持续抢占。 */
   /** 系统观察所有者，与业务数据库及执行事务隔离。 */
   readonly telemetry!: SystemTelemetry
   readonly extensions: ExtensionManager
@@ -232,7 +233,8 @@ export class KeikoApp {
   readonly channelManager: ChannelManager
   /** 企业微信卡片复用持久化审批，仅允许原始任务发起人作出决策。 */
   readonly channelApprovalService: ChannelApprovalService
-  readonly channelDeliveryWorker: ChannelDeliveryWorker
+  /** 渠道消息的预览和正式发送，由 Gateway 统一启停。 */
+  readonly channelMessageDelivery: ChannelMessageDelivery
   readonly channelMaintenanceWorker: ChannelMaintenanceWorker
   readonly imageAttachments: ImageAttachmentService
   readonly sessionInputs: SessionInputService
@@ -531,12 +533,14 @@ export class KeikoApp {
       this.storageCoordinator = new StorageCoordinator()
       let runtime: PiTaskRuntime | undefined
       const conversationStore = new PiConversationStore(new SqliteConversationEntries(this.agentStores,
-        (agentId) => this.store?.notifyEventsCommitted(agentId)), () => this.imageAttachments)
+        (agentId) => {
+          this.store?.notifyEventsCommitted(agentId)
+        }), () => this.imageAttachments)
       this.store = new StorageFacade(this.globalStore, this.agentStores,
         this.storageCoordinator, (sessionId) => runtime?.isSessionActive(sessionId) ?? false,
         sessionRoutingSettings.historyCleanup, (sessionId) =>
-          Boolean(runtime?.isSessionPreparing(sessionId) || this.sessionInputs?.isSessionActive(sessionId) || this.imageAttachments?.isSessionActive(sessionId) || this.sessionPlans?.isSessionActive(sessionId) || this.channelOrchestrator?.isSessionActive(sessionId) ||
-            this.channelDeliveryWorker?.isSessionActive(sessionId)), conversationStore)
+          Boolean(runtime?.isSessionPreparing(sessionId) || this.sessionInputs?.isSessionActive(sessionId) || this.imageAttachments?.isSessionActive(sessionId) || this.sessionPlans?.isSessionActive(sessionId) ||
+            this.channelMessageDelivery?.isSessionActive(sessionId)), conversationStore)
       this.store.installAgentAdmission((agentId) => {
         this.agentStores.assertAvailable(agentId)
         if (!agents.has(agentId)) throw Object.assign(new Error('Agent not found'), { code: 'AGENT_NOT_FOUND' })
@@ -546,7 +550,7 @@ export class KeikoApp {
       )
       this.channelStore = new ChannelStorageFacade(
         this.agentStores, this.store,
-        this.storageCoordinator, this.channelIngress,
+        this.storageCoordinator, this.channelIngress, this.globalStore,
       )
       this.agentProfileService = new AgentProfileService(this.paths.agentsPath, this.agentProfileStore)
       this.agentHistoryService = new AgentHistoryService(this.agentMemoryStore, this.store, this.agents)
@@ -560,7 +564,7 @@ export class KeikoApp {
       this.imageAttachments = new ImageAttachmentService(this.paths, this.agentStores, this.store, this.storageCoordinator)
       this.sessionInputs = new SessionInputService(this.agentStores, this.store, this.storageCoordinator,
         conversationStore, () => this.taskRuntime, (sessionId) => Boolean(runtime?.isSessionActive(sessionId) || runtime?.isSessionPreparing(sessionId)),
-        (error) => this.logger?.log('warn', 'SessionInputs', (error as { code?: string }).code ?? 'INPUT_FAILED'))
+        (error) => this.logger?.log('warn', 'SessionInputs', (error as { code?: string }).code ?? 'INPUT_FAILED'), this.channelStore)
       this.agentMemoryStore.installAgentAdmission((id) => this.store.assertAgentAvailable(id))
       this.memoryCurationService.installAgentAdmission((id) => this.store.assertAgentAvailable(id))
       this.memoryCurationWorker.installAgentAdmission((id) => this.agentStores.isBlocked(id))
@@ -673,10 +677,12 @@ export class KeikoApp {
           sanitizeErrorDetails: (details) => this.sanitizeRunErrorDetails(details),
           onDiagnostic: (diagnostic) => this.logRunFailure(diagnostic),
           onModelDiagnostic: (diagnostic) => this.logger?.log('info', 'TaskRuntime', diagnostic.type, diagnostic),
+          onExecutionCapacityAvailable: () => this.sessionInputs?.capacityAvailable(),
+          onSessionRunSettled: ({ agentId, sessionId }) => { void this.sessionInputs?.wakeSession(agentId, sessionId) },
           additionalTools: (execution) => [
             ...(execution.origin.kind === 'local' ? [QUESTION_TOOL_NAME, ...VAULT_TOOL_NAMES] : []),
             ...PROFILE_TOOL_NAMES,
-            ...(execution.origin.kind === 'local' || execution.origin.kind === 'channel' ? PLAN_TOOL_NAMES : []),
+            ...PLAN_TOOL_NAMES,
           ],
         },
         this.skillCatalog,
@@ -707,7 +713,6 @@ export class KeikoApp {
         new ConfiguredChannelRouter(channelBindings, this.agents, sessionRoutingSettings),
         this.channelIngressAccounts,
         {
-          schedulingEnabled: false,
           telemetry: this.telemetry,
           onDiagnostic: (code) => {
             this.logger?.log('warn', 'MessageChannel', code)
@@ -720,7 +725,14 @@ export class KeikoApp {
           },
         },
       )
-      const createChannelAdapters = (channels: ChannelSettings | undefined, bindings: readonly ChannelBinding[]) =>
+      const channelAllowsWork = (channelType: string, accountId: string) => this.channelManager.isAccountAdmissionOpen(channelType, accountId)
+      this.sessionInputs.installChannelDriver((session) => this.channelOrchestrator.driveSession(session), channelAllowsWork)
+      this.channelOrchestrator.attachScheduler({
+        wake: (agentId, sessionId) => this.sessionInputs.wakeSession(agentId, sessionId),
+        available: () => this.sessionInputs.capacityAvailable(),
+      })
+      const createChannelAdapters = (channels: ChannelSettings | undefined, bindings: readonly ChannelBinding[],
+        candidate?: { accountId: string; secret: string }) =>
         createConfiguredChannelAdapters(
           channels, bindings, this.agents, this.channelCredentialStore,
           config.timeZone ?? settings.timeZone ?? 'system',
@@ -742,18 +754,21 @@ export class KeikoApp {
             this.logger?.log(level, 'WeCom', `account=${accountId} ingress=${event}`)
           },
           (request, isCurrent) => this.channelApprovalService.decide(request, isCurrent),
+          (accountId) => this.channelManager.isAccountAdmissionOpen('wecom', accountId),
+          candidate,
         )
       this.channelConfiguration = new ChannelConfigurationService(
-        this.settingsManager!, this.channelCredentialStore, this.agents,
-        async (configuration, reconnectAccountId, beforeReplace) => {
+        this.settingsManager!, this.channelCredentialStore, this.agents, this.channelStore,
+        async (configuration, reconnectAccountId, beforeReplace, candidate) => {
           const channels = { wecom: configuration.configuration }
           const bindings = expandChannelBindings(configuration.bindings) ?? []
           try {
             await this.channelManager.applyConfiguration(
-              { channels, bindings, adapters: createChannelAdapters(channels, bindings) },
+              { channels, bindings, adapters: createChannelAdapters(channels, bindings, candidate) },
               new ConfiguredChannelRouter(bindings, this.agents, sessionRoutingSettings),
               reconnectAccountId,
               beforeReplace,
+              candidate,
             )
           } catch (error) {
             this.logger?.log('warn', 'MessageChannel', 'CHANNEL_CONFIG_APPLY_FAILED')
@@ -763,11 +778,7 @@ export class KeikoApp {
         { channels: config.channels, bindings: config.bindings, hostManaged: config.channelAdapters !== undefined },
       )
       this.channelConfiguration.installAgentAdmission((id) => this.store.assertAgentAvailable(id))
-      this.channelConfiguration.installAccountAdmission((accountId) => {
-        if (this.jobs.store.byType('agent.delete').some((job) => !['succeeded', 'cancelled'].includes(job.status) && agentDeleteArgs(job).accounts.includes(accountId))) {
-          throw Object.assign(new Error('关联智能体的数据清理尚未完成，不能启用此账号'), { code: 'CHANNEL_ACCOUNT_BUSY' })
-        }
-      })
+      this.channelConfiguration.installDeletionAdmission((accountId) => this.agentDeletion.isChannelAccountBlocked(accountId))
       this.channelManager = new ChannelManager(
         this.channelStore,
         this.channelCredentialStore,
@@ -786,12 +797,10 @@ export class KeikoApp {
         this.channelManager,
         { onDiagnostic: (code) => this.logger?.log('warn', 'MessageChannelApproval', code) },
       )
-      this.channelDeliveryWorker = new ChannelDeliveryWorker(
-        this.instanceId,
+      this.channelMessageDelivery = new ChannelMessageDelivery(
         this.channelStore,
         this.store,
         this.channelManager,
-        this.channelOrchestrator,
         {
           telemetry: this.telemetry,
           onDiagnostic: (code) => {
@@ -799,6 +808,20 @@ export class KeikoApp {
           },
         },
       )
+      this.channelStore.installDeliveryWake(() => this.channelMessageDelivery.wake())
+      this.store.installChannelDeliveryWake(() => this.channelMessageDelivery.wake())
+      this.channelStore.installSourceAdmission((source) => !this.channelManager.deliveryBlockCode(source))
+      this.channelStore.installAccountAdmission(channelAllowsWork)
+      this.channelStore.installWebReplyAdmission((operatorId) => {
+        if (operatorId === 'system:gateway') return true
+        const principal = this.rbacStore.getActivePrincipal(operatorId)
+        return !!principal && principal.permissions.includes('chat:write') && principal.permissions.includes('channel:reply')
+      }, (session, target, senderId) => channelAllowsWork(target.channelType, target.accountId) &&
+        !this.channelManager.deliveryBlockCode({ ...target, senderId }) && this.channelOrchestrator.matchesReplyRoute(session, target))
+      this.channelManager.installDeliveryWake(() => {
+        this.channelMessageDelivery.wake()
+        this.sessionInputs.capacityAvailable()
+      })
       this.channelMaintenanceWorker = new ChannelMaintenanceWorker(this.agentStores,this.storageCoordinator,this.jobs,{
         onDiagnostic:(code) => this.logger?.log('warn','MessageChannelMaintenance',code),
       })
@@ -831,6 +854,8 @@ export class KeikoApp {
           forget: (id) => { this.agentMemoryStore.forgetAgent(id); this.memoryCurationWorker.forgetAgent(id) },
         })
       this.jobs.register('agent.delete', this.agentDeletion)
+      this.channelManager.installDeletionAdmission((channelType, accountId) =>
+        channelType === 'wecom' && this.agentDeletion.isChannelAccountBlocked(accountId))
       this.skillManagement = new SkillManagementService({
         dataRoot: this.paths.dataRoot,
         cachePath: this.paths.cachePath,
@@ -966,6 +991,7 @@ export class KeikoApp {
       // 关联已有 Run 后继续账号水位收口，避免把 starting 误判为未执行。
       await this.channelManager.populateIngressAccounts(this.channelIngressAccounts)
       signal.throwIfAborted()
+      await this.channelStore.recoverDeliveryAttempts(new Date().toISOString())
       await this.channelOrchestrator.recoverAssociations()
       signal.throwIfAborted()
       await this.channelManager.reconcileConfiguredLifecycle()
@@ -1074,15 +1100,12 @@ export class KeikoApp {
       // 渠道连接与队列认领同样延后到安装提交及历史任务恢复之后。
       await this.channelManager.start(signal)
       signal.throwIfAborted()
-      await this.channelOrchestrator.scheduleQueued(signal)
-      signal.throwIfAborted()
-      signal.throwIfAborted()
       this.businessReady = true
       this.sessionInputs.start()
       // Gateway 就绪后才激活后台客户端，避免首条对话早于 HTTP 装配。
       void this.extensions.start().catch((error: unknown) => { this.logger?.log('error', 'Extension', String(error)) })
       this.logger?.log('info', 'KeikoApp', 'Gateway business recovery completed; execution admission is open')
-      this.channelDeliveryWorker.start()
+      this.channelMessageDelivery.start()
       this.channelMaintenanceWorker.start()
       this.jobs.start((error) => this.logger?.log('warn', 'BusinessJob', (error as { code?: string })?.code ?? 'JOB_FAILED'))
       this.imageAttachments.start((error) => this.logger?.log('warn', 'ImageAttachments', String(error)))
@@ -1169,6 +1192,7 @@ export class KeikoApp {
         'session-input-queue',
         'session-plans',
         'managed-browser',
+        ...(this.requireAuth || !isLoopbackHost(this.gatewayHost) ? ['workspace-terminal' as const] : []),
         'questions',
         'system-settings',
         'system-update',
@@ -1309,7 +1333,7 @@ export class KeikoApp {
         memoryStopTimer = setTimeout(() => reject(Object.assign(new Error('Background model workers did not stop in time'), { code: 'RUNTIME_STOP_TIMEOUT' })), timeoutMs)
       })])
     } finally { if (memoryStopTimer) clearTimeout(memoryStopTimer) }
-    await this.channelDeliveryWorker.stop()
+    await this.channelMessageDelivery.stop()
     await this.channelMaintenanceWorker.stop()
     await this.sessionHistoryWorker.stop()
     await this.sessionPlans.stop()
@@ -1399,6 +1423,8 @@ function createConfiguredChannelAdapters(
   onConnectionEvent: (accountId: string, event: WecomConnectionEvent) => void,
   onIngressLogEvent: (accountId: string, event: WecomIngressLogEvent) => void,
   onApproval: ChannelApprovalConsumer,
+  isAccountAdmissionOpen: (accountId: string) => boolean,
+  candidate?: { accountId: string; secret: string },
 ): ChannelAdapter[] {
   const adapters: ChannelAdapter[] = []
   if (channels?.wecom?.enabled !== true) return adapters
@@ -1410,7 +1436,7 @@ function createConfiguredChannelAdapters(
     }
     let secret: string | undefined
     try {
-      secret = credentials.read('wecom', accountId)
+      secret = candidate?.accountId === accountId ? candidate.secret : credentials.read('wecom', accountId)
     } catch {
       onDiagnostic(accountId, GATEWAY_ERROR_CODES.CHANNEL_CREDENTIALS_UNAVAILABLE)
       continue
@@ -1436,7 +1462,7 @@ function createConfiguredChannelAdapters(
       welcomeMessage: routeAvailable ? account.welcomeMessage ??
         '我是 Keiko。想了解功能或设置助手，可以发送“设置一下助手”，也可以直接交代任务。' : undefined,
       isPeerAllowed: (peer, senderId) =>
-        routeAvailable && accessPolicy.allows(peer, senderId),
+        routeAvailable && isAccountAdmissionOpen(accountId) && accessPolicy.allows(peer, senderId),
       onDiagnostic: (code, detail) => onDiagnostic(accountId, code, detail),
       onConnectionEvent: (event) => onConnectionEvent(accountId, event),
       onIngressLogEvent: (event) => onIngressLogEvent(accountId, event),
