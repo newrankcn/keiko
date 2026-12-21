@@ -4,7 +4,6 @@ import { Loader2, LogOut, RefreshCw, WifiOff } from 'lucide-react'
 import type { AuthModeResponse } from '@keiko/protocol/gateway'
 import { ConnectionPage } from './connect/ConnectionPage.js'
 import { SetupPage } from './setup/SetupPage.js'
-import { SystemUpdateNotice } from './SystemUpdateNotice.js'
 import { startSystemUpdateMonitoring } from '../models/gateway/system-updates.js'
 import { promptDraftStore } from '../models/conversation/prompt-draft-store.js'
 import { appStore } from '../models/workspace/app-store.js'
@@ -54,7 +53,7 @@ const RECONNECT_BACKOFF_MS = [1000, 2000, 3000, 5000] as const
 /** 只允许返回应用内业务页面，避免凭据验证后跳到外部或形成连接页循环。 */
 function getReturnPath(value: unknown): string {
   if (typeof value !== 'string') return '/'
-  return /^\/(?:sessions\/[^/?#]+|settings(?:\/(?:agents|providers|mcp|channels|memory|skills|extensions|vault|backup|system|users|roles))?)$/.test(value)
+  return /^\/(?:sessions\/[^/?#]+|settings(?:\/(?:agents|providers|mcp|channels|memory|skills|extensions|vault|backup|system|users|roles|appearance))?)$/.test(value)
     ? value : '/'
 }
 
@@ -413,7 +412,6 @@ export function App() {
   return (
     <ClientHostContext.Provider value={connected && !needsSetup ? clientHost : undefined}>
     <Suspense fallback={<PageLoading />}>
-      {connected && !needsSetup && canManageSystem && <SystemUpdateNotice />}
       <Routes>
         <Route path="/connect" element={connected
           ? <Navigate to={needsSetup ? '/setup' : returnPath} replace />

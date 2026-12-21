@@ -1,9 +1,8 @@
-import React, { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { RefreshCw, PanelLeft, PanelRight, Plus, Settings, Plug, LogOut, KeyRound, ShieldAlert } from 'lucide-react'
 import { useAuth } from '../../features/auth/usePermission.js'
 import { ChangePasswordDialog } from '../../features/auth/ChangePasswordDialog.js'
 import { UserAvatar, getPrincipalDisplayMeta } from '../../features/auth/UserAvatar.js'
-import { canAccessSettings } from '../../models/gateway/settings-access.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Button } from '../../ui/button.js'
 import {
@@ -17,7 +16,8 @@ import {
 
 interface GlobalHeaderProps {
   isGatewayHealthy: boolean
-  onRetryHealthCheck: () => void
+  /** 本地偏好页可省略连接重试操作。 */
+  onRetryHealthCheck?: () => void
   isCheckingHealth?: boolean
   /** 清除客户端凭据并返回连接页，不停止 Gateway 或任务。 */
   onDisconnect?: (options?: { revokeAll?: boolean }) => void
@@ -26,6 +26,8 @@ interface GlobalHeaderProps {
   onToggleInspectorDrawer?: () => void
   showSessionDrawerTrigger?: boolean
   showInspectorDrawerTrigger?: boolean
+  /** 仅有可提醒的版本或进行中的更新时占用齿轮左侧位置。 */
+  updateAction?: ReactNode
   onOpenSettings?: () => void
   isSettingsView?: boolean
   onOpenModelProviders?: () => void
@@ -49,6 +51,7 @@ export function GlobalHeader({
   onToggleInspectorDrawer,
   showSessionDrawerTrigger = false,
   showInspectorDrawerTrigger = false,
+  updateAction,
   onOpenSettings,
   isSettingsView = false,
   onOpenModelProviders,
@@ -56,9 +59,8 @@ export function GlobalHeader({
   isModelProviderView = false,
   isMcpView = false,
 }: GlobalHeaderProps) {
-  const { authMode, principal, hasPermission } = useAuth()
+  const { authMode, principal } = useAuth()
   const [changePasswordOpen, setChangePasswordOpen] = useState(false)
-  const canOpenSettings = isSettingsView || canAccessSettings(hasPermission)
   const displayMeta = principal ? getPrincipalDisplayMeta(principal, authMode?.initialized) : null
 
   return (
@@ -102,7 +104,7 @@ export function GlobalHeader({
           </span>
         </div>
 
-        {!isGatewayHealthy && (
+        {!isGatewayHealthy && onRetryHealthCheck && (
           <Button
             size="sm"
             variant="outline"
@@ -130,18 +132,20 @@ export function GlobalHeader({
           </Button>
         )}
 
-        {onOpenSettings && canOpenSettings ? (
-          <IconButton
-            aria-label="设置"
-            tooltip="设置"
-            size="icon-sm"
-            className={isSettingsView ? 'bg-accent text-primary' : undefined}
-            onClick={onOpenSettings}
-            disabled={!isGatewayHealthy}
-          >
-            <Settings className="h-4 w-4" />
-          </IconButton>
-        ) : !onOpenSettings ? (
+        {onOpenSettings ? (
+          <div className="flex shrink-0 items-center gap-0.5">
+            {updateAction}
+            <IconButton
+              aria-label="设置"
+              tooltip="设置"
+              size="icon-sm"
+              className={isSettingsView ? 'bg-accent text-primary' : undefined}
+              onClick={onOpenSettings}
+            >
+              <Settings className="h-4 w-4" />
+            </IconButton>
+          </div>
+        ) : (
           <>
             {onOpenModelProviders && (
               <IconButton
@@ -169,7 +173,7 @@ export function GlobalHeader({
               </IconButton>
             )}
           </>
-        ) : null}
+        )}
 
         {principal && displayMeta && onDisconnect ? (
           <DropdownMenu>

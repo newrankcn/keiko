@@ -467,7 +467,7 @@ Web 客户端显式使用 `clientId: 'web'`，HTTP/SSE 请求携带 `X-Keiko-Cli
 
 执行器保存在 `runtime/update-runner/<operationId>/artifact/`。副本包括随附 Node、单文件 `update-worker.mjs`、`worker-manifest.json` 及 Windows 启动器。已有操作沿用原完整副本。安装位置由服务端私有 `installation.json` 快照固定。`task-context.json` 保存格式 1 的实际任务 scope（user/system），Linux 系统任务同时绑定原 UID；Gateway 重启后按该作用域查询原任务，损坏或账号不符时保持阻塞，不回退另一管理器。旧无记录任务沿用用户级查询；下载、程序写入及协调器仍由原账号执行，仅创建系统任务和管理系统服务使用既有提权授权。原程序、自启及注册状态由程序根的 `service-operation.json` 事务保存；候选完整核验后才停旧服务，候选未运行时可恢复原定义，可能开过业务库后不自动启动旧版本。协调器失联保留候选、进程指纹及恢复记录；由原安装账号运行 `keiko update` 恢复同候选，不能删除锁绕过未知执行。
 
-页面显示真实阶段和时间，不推算下载百分比；桌面确认、重启阶段及完成结果统一按完整应用表述，结果只显示应用版本，不另列 CLI/Gateway 版本。该展示调整随更新 Web 资源并重新加载页面生效，不新增配置字段，不改变服务与桌面的检查源、偏好或执行事务。更新期间两秒查询，断线五秒重连，核对最终结果和实际版本后刷新。浏览器在 localStorage 的 `keiko.updates` 中按持久 `instanceId`（`{ "<instanceId>": { "version": 1, "sourceType": ..., "product": ..., "target": ..., "registry": ..., "channel": ..., "attemptedAt": ..., "result": ..., "skippedVersion": ... } }`）缓存当前来源与通道的检查结果和跳过水位，切换来源或通道时自动失效重写；可见时每三小时检查，失败也节流，手动检查不受节流限制。缓存不含凭据，不跨设备或浏览器 Origin 同步。关闭页面不会取消已接受更新。
+只有具备 `system:manage` 权限的用户能使用更新入口。齿轮旁的圆环按执行器实际记录的阶段显示进度，断线保留最后已知阶段；详情页显示阶段和时间，不推算下载百分比。桌面确认、重启阶段及完成结果统一按完整应用表述，结果只显示应用版本，不另列 CLI/Gateway 版本。该展示调整随更新 Web 资源并重新加载页面生效，不新增配置字段，不改变服务与桌面的检查源、偏好或执行事务。更新期间两秒查询，断线五秒重连，核对最终结果和实际版本后刷新。浏览器在 localStorage 的 `keiko.updates` 中按持久 `instanceId`（`{ "<instanceId>": { "version": 1, "sourceType": ..., "product": ..., "target": ..., "registry": ..., "channel": ..., "attemptedAt": ..., "result": ..., "skippedVersion": ... } }`）缓存当前来源与通道的检查结果和跳过水位，切换来源或通道时自动失效重写；可见时每三小时检查，失败也节流，手动检查不受节流限制。缓存不含凭据，不跨设备或浏览器 Origin 同步。关闭页面不会取消已接受更新。
 
 独立任务整体有 60 分钟协作截止时间，系统设施支持时另设 66 分钟上限；未知子进程和未登记的 spawn 保持阻塞。全部已确认退出后才清理复制的执行环境，日志与最近结果保留。源码修改须重新构建相应 Protocol、Gateway、Gateway Client 和 Web 并重启、刷新后生效。接口见[系统设置 API](./reference/http/gateway.md#7-读取系统设置)。
 
@@ -506,6 +506,8 @@ Extension 的输入队列使用 `keiko.sessions.inputs` 类型化方法；父进
 会话正文及 Markdown 文件阅读模式支持将标记为 `mermaid` 的围栏代码块渲染为图表，首次使用时按需加载渲染器。图表提供“查看源码／查看图表”和“复制”，复制代码块内的 Mermaid 源码；整条回复的复制仍保留完整 Markdown 原文与围栏标记。流式生成阶段先显示源码，当前模型消息提交后显示图表，无需等待整个 Run 结束；语法错误或渲染加载失败时保留源码和复制入口。同页多图使用独立 SVG ID 与临时渲染容器，容器在成功或失败后清理，切换内容或离开页面时忽略旧渲染结果。渲染器采用严格安全模式、纯 SVG 标签，不绑定图表中的交互回调。此功能无需配置字段或数据库迁移；更新 Web 依赖和构建产物并重新加载页面后生效。
 
 Web 构建在 `apps/web/vite.config.ts` 中通过 `build.rollupOptions.output.manualChunks` 将基础框架依赖（`react-vendor`）、Markdown／KaTeX／HTML 解析依赖（`markdown-engine`、`markdown-katex`、`markdown-html`）以及 Mermaid 核心、D3 绘图依赖与图表辅助依赖（`diagram-mermaid`、`diagram-d3`、`diagram-utils`）拆为独立分块，保留 Mermaid 的图表按需加载及 Vite 默认 `500` kB 告警阈值。构建扩展核对超限分块的实际模块来源：仅当全部超限分块都由 `mermaid`、`elkjs`、`@mermaid-js/parser` 组成时，忽略 Vite 的体积汇总告警；不计无输出的模块及 Rollup 生成的 `commonjsHelpers.js`、`commonjs-dynamic-modules` 两种通用辅助模块，其他虚拟模块仍须检查。任一超限分块含业务代码、其他包或未知来源时，保留原告警；其他类型的告警始终保留，产物体积清单仍正常输出。该规则仅控制已知大依赖的体积提示，不减少实际产物体积，在下一次 Web 构建生效，无需修改 `keiko.json`。
+
+Web 生产构建与终端回归测试共用 `apps/web/build-target.ts` 中的目标：`es2020`、`edge88`、`firefox78`、`chrome87`、`safari14.1`。相比 Vite 6 的默认目标，仅提高了 Safari 下限，因为当前 esbuild 无法为 Safari 14.0 降级解构语法。该目标在重新构建 Web 时生效，不是 Gateway 运行时配置。
 
 会话正文中的本地文件链接使用右侧文件预览，窄屏改为右侧抽屉。预览按当前 Session 的 Agent 与目录配置请求 Gateway，在当前授权和该目录范围内读取文件的当前正文；Markdown 支持阅读与源码切换，行号链接定位到源码。仅支持不超过 512 KiB 的 UTF-8 普通文本；该固定限制不新增配置字段或数据库存储。更新 Protocol、Gateway Client、Gateway 与 Web 产物并重启 Gateway、重新加载页面后生效，接口与边界见[文件预览 API](./reference/http/gateway.md#6-读取本地文件预览)。
 

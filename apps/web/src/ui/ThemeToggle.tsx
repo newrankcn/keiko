@@ -21,7 +21,7 @@ const NEXT_LABEL: Record<ThemeMode, string> = {
 }
 
 /**
- * 紧凑型双主题循环切换按钮，供左侧栏底栏与连接页右上角复用。
+ * 紧凑型主题循环切换按钮，供连接、初始化与连接恢复页面使用。
  */
 export function ThemeToggleButton({
   className,
@@ -55,7 +55,7 @@ export function ThemeToggleButton({
 }
 
 /**
- * 三段圆润胶囊外观选择器，用于系统设置页显式切换浅色、深色或跟随系统。
+ * 应用外观页的主题选择器，切换仅影响当前设备的界面。
  */
 export function ThemeModeSelector({ className }: { className?: string }) {
   const { mode, setMode } = useTheme()

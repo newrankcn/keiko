@@ -17,7 +17,9 @@ interface StoredInstanceUpdateCache extends CheckCache {
   registry: SystemSettings['registry']
   channel: SystemSettings['channel']
 }
-interface UpdateSnapshot {
+
+/** 更新监测与各界面共用的只读展示数据，不随导航重置。 */
+export interface UpdateSnapshot {
   settings: SystemSettings | null
   result: KeikoUpdateCheckResult | null
   status: KeikoUpdateStatus | null
@@ -40,7 +42,7 @@ function emit(value: Partial<UpdateSnapshot>): void {
   snapshot = { ...snapshot, ...value }
   for (const listener of listeners) listener()
 }
-/** 设置页面和全局提示共用一次监测与同一份只读快照。 */
+/** 设置详情和齿轮旁的更新入口共用一次监测与同一份快照。 */
 export const systemUpdateStore = {
   getSnapshot: (): Readonly<UpdateSnapshot> => snapshot,
   subscribe(listener: () => void): () => void {
@@ -192,12 +194,15 @@ export async function saveSystemUpdateSource(source: KeikoDistributionSourceId, 
   } finally { emit({ saving: false }); window.dispatchEvent(new Event(WAKE)) }
 }
 
-/** 仅对高于当前版本且高于跳过水位的结果展示主动提醒；非法缓存不得触发更新。 */
-export function shouldNotifyUpdate(): boolean {
-  const { result, settings } = snapshot
-  if (!result || !settings || result.status !== 'update_available' || snapshot.status?.active) return false
-  const skipped = readCache(settings).skippedVersion
+/** 过滤跳过的版本与成功更新前留下的旧候选；手动更新入口不受此筛选影响。 */
+export function shouldNotifyUpdate({ result, settings, status }: Readonly<UpdateSnapshot>): boolean {
+  if (!result || !settings || result.status !== 'update_available' || status?.active) return false
   try {
+    const operation = status?.operation
+    if (operation?.state === 'succeeded' &&
+        Date.parse(result.checkedAt) <= Date.parse(operation.finishedAt ?? operation.startedAt) &&
+        compareKeikoVersions(result.latestVersion, operation.targetVersion) <= 0) return false
+    const skipped = readCache(settings).skippedVersion
     return compareKeikoVersions(result.latestVersion, settings.currentVersion) > 0 &&
       (!skipped || compareKeikoVersions(result.latestVersion, skipped) > 0)
   } catch { return false }
@@ -275,7 +280,7 @@ export function startSystemUpdateMonitoring(onAuthenticationRequired: () => void
     inFlight = true
     try {
       if (!initialized) { await refreshSystemUpdates(controller.signal); initialized = true }
-      else if (snapshot.status?.operation || snapshot.connectionLost || snapshot.submitting) {
+      else if (snapshot.status?.active || snapshot.status?.operation || snapshot.connectionLost || snapshot.submitting) {
         const status = await getUpdateStatus(controller.signal)
         if (!controller.signal.aborted) {
           emit({ status, connectionLost: false })

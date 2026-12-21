@@ -1,12 +1,8 @@
 import { useEffect, useState } from 'react'
 import { KEIKO_UPDATE_STAGES } from '@keiko/protocol/gateway'
-import type { KeikoUpdateOperation, KeikoUpdateStage } from '@keiko/protocol/gateway'
+import type { KeikoUpdateOperation } from '@keiko/protocol/gateway'
 import { AlertCircle, CheckCircle2, Circle, Loader2 } from 'lucide-react'
-
-const stageLabels: Record<KeikoUpdateStage, string> = {
-  preparing: '准备更新', checking: '检查版本', installing: '下载并安装',
-  staging: '校验更新文件', restarting: '切换并重启服务', verifying: '确认更新结果',
-}
+import { getSystemUpdateStageLabel } from '../../models/gateway/system-update-presentation.js'
 
 /** 只显示实际经过的时间，不以阶段数推算剩余时间。 */
 function elapsed(start: string, end: number): string {
@@ -17,8 +13,9 @@ function elapsed(start: string, end: number): string {
 }
 
 /** 按产品展示执行器记录的阶段与耗时；断线保留最后进度，结束或卸载后停止计时。 */
-export function SystemUpdateProgress({ operation, active, connectionLost }: {
+export function SystemUpdateProgress({ operation, desktop, active, connectionLost }: {
   operation: KeikoUpdateOperation
+  desktop: boolean
   active: boolean
   connectionLost: boolean
 }) {
@@ -30,9 +27,6 @@ export function SystemUpdateProgress({ operation, active, connectionLost }: {
     return () => clearInterval(timer)
   }, [active, operation.id, operation.finishedAt])
 
-  const desktop = operation.candidate?.manifest.kind === 'desktop'
-  const labels = desktop ? { ...stageLabels, checking: '下载并校验更新包', installing: '准备应用文件',
-    staging: '等待原应用退出', restarting: '替换并重新打开应用' } : stageLabels
   const progress = operation.progress
   const latest = progress.at(-1)
   const latestIndex = latest ? KEIKO_UPDATE_STAGES.indexOf(latest.stage) : -1
@@ -45,7 +39,7 @@ export function SystemUpdateProgress({ operation, active, connectionLost }: {
     </p>
     {latest && <>
       <p className="font-medium">
-        {connectionLost ? '断线前进度：' : running ? '当前步骤：' : '最后步骤：'}{labels[latest.stage]}
+        {connectionLost ? '断线前进度：' : running ? '当前步骤：' : '最后步骤：'}{getSystemUpdateStageLabel(latest.stage, desktop)}
       </p>
       <ol className="grid gap-2 sm:grid-cols-2">
         {KEIKO_UPDATE_STAGES.map((stage, index) => {
@@ -64,7 +58,7 @@ export function SystemUpdateProgress({ operation, active, connectionLost }: {
             <Icon aria-hidden="true" className={'h-4 w-4 shrink-0 ' + (current && failed ? 'text-destructive' :
               completed || current ? 'text-primary' : 'text-muted-foreground') + (Icon === Loader2 ? ' animate-spin' : '')} />
             <div className="min-w-0 flex-1">
-              <p>{labels[stage]}</p>
+              <p>{getSystemUpdateStageLabel(stage, desktop)}</p>
               <p className="text-[11px] text-muted-foreground">{label}</p>
             </div>
             {record && <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground" aria-live="off">

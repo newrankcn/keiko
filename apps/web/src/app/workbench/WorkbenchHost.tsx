@@ -103,6 +103,7 @@ import { subscribeViewport, getViewportWidth, LEFT_SIDEBAR_MIN_WIDTH, RIGHT_SIDE
 import { RIGHT_SIDEBAR_DEFAULT_WIDTH, resolveSidebarLayoutWidths } from '../../models/layout/sidebar-width.js'
 import { useAnyPermission, useAuth, usePermission } from '../../features/auth/usePermission.js'
 import { useTerminalWorkspace } from '../../features/terminal/TerminalPanel.js'
+import { SystemUpdateButton } from '../SystemUpdateButton.js'
 
 /** 工作台路由装配入口，连接会话模型与各区域的固定操作。 */
 export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
@@ -1020,6 +1021,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     updateConversationPreferences: (v) => setRailPreferences('sessions', { pinnedIds: [...v.pinnedIds], orderedIds: [...v.orderedIds] }),
   }
   const rows = useSidebarRows(sidebarSnapshot, sidebarActions)
+  const settingsReturnTo = sessionId ? `/sessions/${encodeURIComponent(sessionId)}` : '/'
   const left = <InternalRegion slot="sidebar.left" fallback={LeftSidebar} props={{
     narrow: isNarrow, open: sessionDrawerOpen, onOpenChange: setSessionDrawerOpen,
     width: visibleLeftWidth,
@@ -1039,8 +1041,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       />
     ),
     searchQuery, setSearchQuery,
-    onOpenSettings: () => { navigate('/settings', { state: { returnTo: sessionId ? `/sessions/${encodeURIComponent(sessionId)}` : '/' } }); setSessionDrawerOpen(false) },
-    onOpenSetup: () => { navigate('/setup', { state: { from: sessionId ? `/sessions/${encodeURIComponent(sessionId)}` : '/' } }); setSessionDrawerOpen(false) },
+    updateAction: <SystemUpdateButton returnTo={settingsReturnTo} onOpen={() => setSessionDrawerOpen(false)} />,
+    onOpenSettings: () => { navigate('/settings', { state: { returnTo: settingsReturnTo } }); setSessionDrawerOpen(false) },
+    onOpenSetup: () => { navigate('/setup', { state: { from: settingsReturnTo } }); setSessionDrawerOpen(false) },
     onDisconnect,
     children: <><InternalRegion slot="sidebar.left.pinned" fallback={PinnedSessionList} props={{
       snapshot: sidebarSnapshot, renderPinnedSessionItem: rows.renderPinnedSessionItem,

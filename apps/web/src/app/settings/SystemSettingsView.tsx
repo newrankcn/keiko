@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useLocation } from 'react-router'
 import { identifyKeikoDistributionSource } from '@keiko/protocol/gateway'
 import type { KeikoDistributionSourceId, KeikoUpdateChannel } from '@keiko/protocol/gateway'
 import { AlertCircle, ArrowUpCircle, CheckCircle2, KeyRound, Loader2, RefreshCw, Settings2, ShieldAlert, ShieldCheck } from 'lucide-react'
@@ -21,8 +22,8 @@ import {
   DialogTitle,
 } from '../../ui/dialog.js'
 import { EmptyState } from '../../ui/empty-state.js'
-import { ThemeModeSelector } from '../../ui/ThemeToggle.js'
 import { VersionConflictBanner } from '../../ui/version-conflict-banner.js'
+import { SYSTEM_UPDATE_HEADING_ID } from './settings-routes.js'
 import { SystemUpdateProgress } from './SystemUpdateProgress.js'
 import { SystemReleaseNotes } from './SystemReleaseNotes.js'
 
@@ -67,6 +68,16 @@ export function SystemSettingsView({
   const [disableDialogOpen, setDisableDialogOpen] = useState(false)
   const [disablingTokenLogin, setDisablingTokenLogin] = useState(false)
   const [authSecurityError, setAuthSecurityError] = useState('')
+  const { hash, key } = useLocation()
+  const updateHeading = useRef<HTMLHeadingElement>(null)
+  const hasUpdateSection = !loading && Boolean(settings)
+
+  useEffect(() => {
+    // 详情可能在懒加载及请求之后才挂载，定位一次，不随状态轮询反复抢占焦点。
+    if (!hasUpdateSection || hash !== `#${SYSTEM_UPDATE_HEADING_ID}`) return
+    updateHeading.current?.focus({ preventScroll: true })
+    updateHeading.current?.scrollIntoView({ block: 'start' })
+  }, [hash, key, hasUpdateSection])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -156,15 +167,6 @@ export function SystemSettingsView({
         <p className="mt-1 text-[12px] text-muted-foreground">{desktop ? '管理更新通道，检查和更新 Keiko 桌面应用。' : '管理更新通道，检查和更新当前连接的 Gateway。'}</p>
       </div>
       <div className="mx-auto w-full max-w-3xl space-y-5 p-6">
-        <section className="space-y-4 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-keiko-sm)]" aria-labelledby="system-appearance-heading">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 id="system-appearance-heading" className="text-[14px] font-semibold">外观与主题</h2>
-              <p className="mt-1 text-[12px] text-muted-foreground">切换 Keiko 冰川白昼、深海暗黑，或自动跟随系统明暗。</p>
-            </div>
-            <ThemeModeSelector />
-          </div>
-        </section>
         <section className="space-y-4 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-keiko-sm)]" aria-labelledby="system-auth-security-heading">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-1">
@@ -233,9 +235,9 @@ export function SystemSettingsView({
             </div>
           )}
         </section>
-        <section className="space-y-5 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-keiko-sm)]" aria-labelledby="system-update-heading">
+        <section className="space-y-5 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-keiko-sm)]" aria-labelledby={SYSTEM_UPDATE_HEADING_ID}>
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 id="system-update-heading" className="text-[14px] font-semibold">版本与更新</h2>
+            <h2 id={SYSTEM_UPDATE_HEADING_ID} ref={updateHeading} tabIndex={-1} className="scroll-mt-4 text-[14px] font-semibold">版本与更新</h2>
             <Button type="button" className="gap-2" disabled={busy} onClick={() => { void perform('check') }}>
               {state.checking ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-4 w-4" aria-hidden="true" />}
               {state.checking ? '正在检查…' : '检查更新'}
@@ -315,15 +317,18 @@ export function SystemSettingsView({
               </code></>}
             </div>}
           </div>}
-          {(operation || state.connectionLost) && <div className="space-y-2 rounded-md border border-border p-4 text-[12px]" role="status" aria-live="polite">
+          {(operation || status?.active || state.connectionLost) && <div className="space-y-2 rounded-md border border-border p-4 text-[12px]" role="status" aria-live="polite">
             <p className="flex items-center gap-2 font-medium">
-              {status?.active && operation?.state === 'running' && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-              {state.connectionLost ? desktop ? '正在等待应用重新打开，暂时无法确认更新结果' : '正在等待服务恢复，暂时无法确认更新结果' : status?.active && operation?.state !== 'running' ? '更新尚未提交，等待恢复' : status?.active ? '正在更新…' :
+              {status?.active && !state.connectionLost && <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />}
+              {state.connectionLost ? desktop ? '正在等待应用重新打开，暂时无法确认更新结果' : '正在等待服务恢复，暂时无法确认更新结果' :
+                status?.active ? !operation ? '正在等待更新状态' : operation.state === 'running' ? '正在更新…' : '正在收尾，等待更新进程退出' :
                 operation?.state === 'succeeded' ? '最近一次更新成功' : operation?.state === 'interrupted' ? '最近一次更新中断，请确认实际版本' : '最近一次更新失败'}
             </p>
             {operation && <p className="text-muted-foreground">开始时间：<time dateTime={operation.startedAt}>{new Date(operation.startedAt).toLocaleString()}</time>；目标版本：<span className="font-mono">{operation.targetVersion}</span></p>}
             {previousDesktopFailure && <p className="text-muted-foreground">当前应用已运行 {settings.currentVersion}，这条提示是此前更新操作的失败记录。</p>}
-            {operation && <SystemUpdateProgress operation={operation} active={Boolean(status?.active && operation.state === 'running')} connectionLost={state.connectionLost} />}
+            {operation && <SystemUpdateProgress operation={operation}
+              desktop={operation.candidate ? operation.candidate.manifest.kind === 'desktop' : desktop}
+              active={Boolean(status?.active && operation.state === 'running')} connectionLost={state.connectionLost} />}
             {operation?.error && <p className="break-words text-destructive">{operation.error.message}</p>}
             {operation?.result && <p className="text-muted-foreground">
               {operation.candidate?.manifest.kind === 'desktop' ? `应用版本：${operation.result.targetVersion ?? '未知'}` :

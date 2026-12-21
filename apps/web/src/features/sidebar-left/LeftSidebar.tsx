@@ -3,12 +3,10 @@ import { KeyRound, LogOut, Search, Settings, ShieldAlert, ShieldCheck, X } from 
 import { useAuth } from '../auth/usePermission.js'
 import { ChangePasswordDialog } from '../auth/ChangePasswordDialog.js'
 import { UserAvatar, getPrincipalDisplayMeta } from '../auth/UserAvatar.js'
-import { canAccessSettings } from '../../models/gateway/settings-access.js'
 import { LEFT_SIDEBAR_DEFAULT_WIDTH } from '../../models/layout/sidebar-width.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { ScrollArea } from '../../ui/scroll-area.js'
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '../../ui/sheet.js'
-import { ThemeToggleButton } from '../../ui/ThemeToggle.js'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -27,6 +25,7 @@ export function LeftSidebar({
   resizeHandle,
   searchQuery,
   setSearchQuery,
+  updateAction,
   onOpenSettings,
   onOpenSetup,
   onDisconnect,
@@ -35,13 +34,14 @@ export function LeftSidebar({
   narrow: boolean; open: boolean; onOpenChange: (open: boolean) => void
   width?: number; resizeHandle?: ReactNode
   searchQuery: string; setSearchQuery: (query: string) => void; children: ReactNode
+  /** 宿主按权限与更新状态装配的可选入口，放在设置按钮左侧。 */
+  updateAction?: ReactNode
   onOpenSettings: () => void
   onOpenSetup?: () => void
   onDisconnect?: (options?: { revokeAll?: boolean }) => void
 }) {
-  const { authMode, principal, hasPermission } = useAuth()
+  const { authMode, principal } = useAuth()
   const [changePasswordOpen, setChangePasswordOpen] = useState(false)
-  const canOpenSettings = canAccessSettings(hasPermission)
   const displayMeta = principal ? getPrincipalDisplayMeta(principal, authMode?.initialized) : null
   const isStandaloneGateway = Boolean(
     principal?.kind === 'gateway-token' && authMode && !authMode.initialized,
@@ -171,18 +171,16 @@ export function LeftSidebar({
           </div>
 
           <div className="flex items-center gap-0.5 shrink-0">
-            <ThemeToggleButton />
-            {canOpenSettings && (
-              <IconButton
-                aria-label="设置"
-                tooltip="设置"
-                size="icon-sm"
-                className="h-7 w-7 text-muted-foreground hover:text-foreground"
-                onClick={onOpenSettings}
-              >
-                <Settings className="h-4 w-4" />
-              </IconButton>
-            )}
+            {updateAction}
+            <IconButton
+              aria-label="设置"
+              tooltip="设置"
+              size="icon-sm"
+              className="h-7 w-7 text-muted-foreground hover:text-foreground"
+              onClick={onOpenSettings}
+            >
+              <Settings className="h-4 w-4" />
+            </IconButton>
           </div>
         </div>
         <ChangePasswordDialog open={changePasswordOpen} onOpenChange={setChangePasswordOpen} />

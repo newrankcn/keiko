@@ -1,12 +1,13 @@
 import React, { lazy, Suspense, useState } from 'react'
 import type { AgentSummary, PermissionCode } from '@keiko/protocol/gateway'
-import { Archive, ArrowLeft, Bot, Brain, Globe, KeyRound, Loader2, MessageSquare, Plug, Puzzle, Search, ServerCog, Settings2, Shield, Sparkles, Users } from 'lucide-react'
+import { Archive, ArrowLeft, Bot, Brain, Globe, KeyRound, Loader2, MessageSquare, Palette, Plug, Puzzle, Search, ServerCog, Settings2, Shield, Sparkles, Users } from 'lucide-react'
 import { useAuth } from '../../features/auth/usePermission.js'
 import { canAccessBrowserSettings } from '../../models/gateway/settings-access.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Input } from '../../ui/input.js'
+import { AppearanceSettingsView } from './AppearanceSettingsView.js'
 
-// 各设置分类独立分块，只下载当前打开的管理功能。
+// 各管理设置分类独立分块，只下载当前打开的管理功能。
 const AgentSettingsView = lazy(() => import('./AgentSettingsView.js')
   .then((module) => ({ default: module.AgentSettingsView })))
 const ProviderSettingsView = lazy(() => import('./ProviderSettingsView.js')
@@ -28,15 +29,16 @@ const SystemSettingsView = lazy(() => import('./SystemSettingsView.js').then((mo
 const UserSettingsView = lazy(() => import('./UserSettingsView.js').then((module) => ({ default: module.UserSettingsView })))
 const RoleSettingsView = lazy(() => import('./RoleSettingsView.js').then((module) => ({ default: module.RoleSettingsView })))
 
-export type SettingsTab = 'agents' | 'providers' | 'mcp' | 'channels' | 'memory' | 'skills' | 'extensions' | 'browser' | 'vault' | 'backup' | 'system' | 'users' | 'roles'
+export type SettingsTab = 'agents' | 'providers' | 'mcp' | 'channels' | 'memory' | 'skills' | 'extensions' | 'browser' | 'vault' | 'backup' | 'system' | 'users' | 'roles' | 'appearance'
 
-export type SettingsNavGroupId = 'agent' | 'integrations' | 'access' | 'system'
+export type SettingsNavGroupId = 'agent' | 'integrations' | 'access' | 'system' | 'app'
 
+/** 设置分类同时服务于导航和路由；仅本地偏好可以显式省去 Gateway 权限要求。 */
 export interface SettingsNavItem {
   id: SettingsTab
   label: string
   icon: React.ComponentType<{ className?: string }>
-  requiredPermission: PermissionCode
+  requiredPermission: PermissionCode | null
 }
 
 export interface SettingsNavGroup {
@@ -84,18 +86,26 @@ export const SETTINGS_NAV_GROUPS: readonly [SettingsNavGroup, ...SettingsNavGrou
       { id: 'backup', label: '数据备份', icon: Archive, requiredPermission: 'system:manage' },
     ],
   },
+  {
+    id: 'app',
+    label: '应用',
+    items: [{ id: 'appearance', label: '外观', icon: Palette, requiredPermission: null }],
+  },
 ]
 
-/** 展平后的全部设置导航项清单，供路由权限核对与默认页重定向复用。 */
-export const SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = SETTINGS_NAV_GROUPS.flatMap((group) => group.items)
+const settingsNavItems = SETTINGS_NAV_GROUPS.flatMap((group) => group.items)
 
 /** 直达路由与侧栏搜索共用设置分类的访问判定。 */
-export function canAccessSettingsNavItem(item: SettingsNavItem, hasPermission: (code: PermissionCode) => boolean): boolean {
-  return item.id === 'browser' ? canAccessBrowserSettings(hasPermission) : hasPermission(item.requiredPermission)
+function canAccessSettingsNavItem(item: SettingsNavItem, hasPermission: (code: PermissionCode) => boolean): boolean {
+  if (item.id === 'browser') return canAccessBrowserSettings(hasPermission)
+  return item.requiredPermission === null || hasPermission(item.requiredPermission)
 }
 
-/** 设置页默认选中的选项卡，始终与左侧导航列表首项保持一致。 */
-export const DEFAULT_SETTINGS_TAB: SettingsTab = SETTINGS_NAV_GROUPS[0].items[0].id
+/** 在已连接工作台内解析直达页；缺失或越权时按既有导航顺序回退到首个可访问项。 */
+export function resolveSettingsTab(tab: string | undefined, hasPermission: (code: PermissionCode) => boolean): SettingsTab {
+  const allowed = settingsNavItems.filter((item) => canAccessSettingsNavItem(item, hasPermission))
+  return allowed.find((item) => item.id === tab)?.id ?? allowed[0]?.id ?? 'appearance'
+}
 
 export interface SettingsShellProps {
   activeTab: SettingsTab
@@ -293,6 +303,7 @@ export function SettingsShell({
           {activeTab === 'roles' && (
             <RoleSettingsView searchQuery={searchQuery} onAuthenticationRequired={onAuthenticationRequired} />
           )}
+          {activeTab === 'appearance' && <AppearanceSettingsView />}
         </Suspense>
       </main>
     </div>
