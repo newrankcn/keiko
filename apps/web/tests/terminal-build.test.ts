@@ -2,9 +2,10 @@ import { Buffer } from 'node:buffer'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import { expect, it, vi } from 'vitest'
+import { WEB_BUILD_TARGET } from '../build-target.js'
 
 it('生产压缩后的 xterm.js 能响应 Vim 的终端模式查询并继续解析输出', async () => {
-  // 只在内存打包真实的浏览器入口，使用与 Web 相同的 Vite 默认降级和压缩路径。
+  // 只在内存打包真实的浏览器入口，沿用 Web 生产构建目标与默认压缩方式。
   const entry = '\0terminal-mode-query'
   const result = await build({
     configFile: false,
@@ -15,7 +16,7 @@ it('生产压缩后的 xterm.js 能响应 Vim 的终端模式查询并继续解�
       resolveId: id => id === entry ? entry : null,
       load: id => id === entry ? "export { Terminal } from '@xterm/xterm'" : null,
     }],
-    build: { write: false, rollupOptions: { input: entry, preserveEntrySignatures: 'strict' } },
+    build: { target: WEB_BUILD_TARGET, write: false, rollupOptions: { input: entry, preserveEntrySignatures: 'strict' } },
   })
   const chunk = !Array.isArray(result) && 'output' in result ? result.output[0] : undefined
   if (chunk?.type !== 'chunk') throw new Error('未生成 xterm.js 入口分块')

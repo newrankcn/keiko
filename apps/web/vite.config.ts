@@ -7,6 +7,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
+import { WEB_BUILD_TARGET } from './build-target.js'
 
 /** 等待 Gateway 完成初始化，避免页面首批请求早于后端就绪；超时则终止 Vite 启动。 */
 async function waitForGateway(gatewayTarget: string): Promise<void> {
@@ -113,6 +114,7 @@ export default defineConfig(({ mode }) => {
       },
     },
     build: {
+      target: WEB_BUILD_TARGET,
       // 页面随 Gateway 一起发布；只清理 Web 目录，不触碰服务端编译产物。
       outDir: path.resolve(__dirname, '../gateway/dist/web'),
       emptyOutDir: true,
