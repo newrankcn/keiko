@@ -159,4 +159,66 @@ describe('Web 控制面统一会话流模型与概览增量更新', () => {
     appStore.getState().upsertSessionInStore({ ...older, title: '旧-已改名' })
     expect(appStore.getState().sessions.find((s) => s.id === 's1')?.title).toBe('旧-已改名')
   })
+
+  it('run.status_changed 不触发多余快照拉取；增量刷新按 limit=2 请求并在无重叠时自动回退全量页', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => setTimeout(() => callback(Date.now()), 16))
+    vi.stubGlobal('cancelAnimationFrame', (id: ReturnType<typeof setTimeout>) => clearTimeout(id))
+    const sess = makeSession('sess-inc', createdAt, '增量测试')
+    appStore.getState().setSessions([sess])
+    appStore.getState().selectSession('sess-inc')
+    getConversationMock.mockResolvedValueOnce(makeSnapshot('sess-inc', '42'))
+
+    const model = createConversationModel('sess-inc', vi.fn())
+    await vi.waitFor(() => expect(subscribeSessionEventsMock).toHaveBeenCalledTimes(1))
+    expect(getConversationMock).toHaveBeenCalledTimes(1)
+
+    // 推送 run.status_changed 不应触发额外 getConversation
+    capturedStream!.options.onEvent({
+      recordId: '43',
+      runId: 'run-1',
+      seq: 2,
+      type: 'run.status_changed',
+      timestamp: createdAt,
+      data: { fromStatus: 'pending', toStatus: 'running' },
+    })
+    await vi.advanceTimersByTimeAsync(50)
+    expect(getConversationMock).toHaveBeenCalledTimes(1)
+
+    // 增量刷新返回与现有 [run-1] 重叠的窗口（含 run-1 与 run-2）：仅发起一次 limit=2 请求，不回退全量
+    const overlapSnapshot = makeSnapshot('sess-inc', '50')
+    overlapSnapshot.runs = [
+      overlapSnapshot.runs[0]!,
+      {
+        ...overlapSnapshot.runs[0]!,
+        run: { ...overlapSnapshot.runs[0]!.run, id: 'run-2', createdAt: '2026-01-01T00:01:00.000Z', updatedAt: '2026-01-01T00:01:00.000Z' },
+      },
+    ]
+    getConversationMock.mockResolvedValueOnce(overlapSnapshot)
+    await model.refresh({ incremental: true })
+    expect(getConversationMock).toHaveBeenCalledTimes(2)
+    expect(getConversationMock).toHaveBeenLastCalledWith('sess-inc', { limit: 2 }, expect.any(AbortSignal))
+    expect(appStore.getState().conversationRuns.map((item) => item.run.id)).toEqual(['run-1', 'run-2'])
+
+    // 若增量刷新返回的 2 条 Run 与本地现有 [run-1, run-2] 完全无重叠，必须自动回退全量拉取防止断档
+    const disjointSnapshot = makeSnapshot('sess-inc', '80')
+    disjointSnapshot.runs = [
+      {
+        ...disjointSnapshot.runs[0]!,
+        run: { ...disjointSnapshot.runs[0]!.run, id: 'run-9', createdAt: '2026-01-01T00:09:00.000Z', updatedAt: '2026-01-01T00:09:00.000Z' },
+      },
+      {
+        ...disjointSnapshot.runs[0]!,
+        run: { ...disjointSnapshot.runs[0]!.run, id: 'run-10', createdAt: '2026-01-01T00:10:00.000Z', updatedAt: '2026-01-01T00:10:00.000Z' },
+      },
+    ]
+    const fullFallbackSnapshot = makeSnapshot('sess-inc', '80')
+    getConversationMock.mockResolvedValueOnce(disjointSnapshot).mockResolvedValueOnce(fullFallbackSnapshot)
+    await model.refresh({ incremental: true })
+    expect(getConversationMock).toHaveBeenCalledTimes(4)
+    expect(getConversationMock).toHaveBeenNthCalledWith(3, 'sess-inc', { limit: 2 }, expect.any(AbortSignal))
+    expect(getConversationMock).toHaveBeenNthCalledWith(4, 'sess-inc', {}, expect.any(AbortSignal))
+
+    model.close()
+  })
 })

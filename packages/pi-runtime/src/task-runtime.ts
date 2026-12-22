@@ -1829,8 +1829,13 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     // 恢复和正式消息投影也需要当前 MCP Schema；必须在对齐历史调用前装配完整目录。
     const customTools = await this.createTools(context, toolNames, execution)
     await this.reconcileQuestionResults(manager, run)
-    this.reconcileInterruptedContext(manager)
-    await this.reconcileAbandonedToolCalls(manager, run, toolNames)
+    const interrupted = this.reconcileInterruptedContext(manager)
+    await this.reconcileAbandonedToolCalls(
+      manager,
+      run,
+      toolNames,
+      interrupted.modified ? undefined : interrupted.projection,
+    )
     if (!isNew) {
       const completion = await this.reconcilePersistedCompletion(manager, run, toolNames)
       execution.turn = Math.max(execution.turn, (await this.requireRun(run.id)).modelTurns)
@@ -2118,6 +2123,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   /** SQLite 是答复检查点；关闭进程时 Pi 写下的临时中止结果不能替代用户回答。 */
   private async reconcileQuestionResults(manager: SessionManager, run: Run): Promise<void> {
     const calls = new Map((await this.store.listToolInvocationsByRun(run.id)).filter((call) => call.name === QUESTION_TOOL_NAME && !call.parentToolCallId).map((call) => [call.toolCallId, call]))
+    if (calls.size === 0) return
     for (const { sourceEntry, messages } of manager.buildSessionProjection().entries) {
       for (const message of messages) {
         if (message.role !== 'toolResult') continue
@@ -2133,15 +2139,22 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
    * 通过 Pi 原生 context_edit 排除失败助手消息与重复、孤立工具结果，保留完整原生 Entry。
    * 失败助手消息须在 Pi 补占位结果前排除；system 与 Run 标记不打断工具结果配对。
    * 仅遍历当前有效投影，因此重复恢复不会再次追加同一排除记录。
+   * 返回本次构建的投影及是否发生变更，供后续步骤按需复用。
    */
-  private reconcileInterruptedContext(manager: SessionManager): void {
+  private reconcileInterruptedContext(manager: SessionManager): {
+    projection: ReturnType<SessionManager['buildSessionProjection']>
+    modified: boolean
+  } {
     const pendingToolCalls = new Set<string>()
     const completedToolCalls = new Set<string>()
-    for (const { sourceEntry, messages } of manager.buildSessionProjection().entries) {
+    const projection = manager.buildSessionProjection()
+    let modified = false
+    for (const { sourceEntry, messages } of projection.entries) {
       for (const message of messages) {
         if (message.role === 'assistant') {
           if (message.stopReason === 'error' || message.stopReason === 'aborted') {
             manager.appendContextEdit(sourceEntry.id, null)
+            modified = true
             continue
           }
           pendingToolCalls.clear()
@@ -2155,6 +2168,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
             completedToolCalls.has(message.toolCallId)
           ) {
             manager.appendContextEdit(sourceEntry.id, null)
+            modified = true
             continue
           }
           completedToolCalls.add(message.toolCallId)
@@ -2164,6 +2178,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         }
       }
     }
+    return { projection, modified }
   }
 
   /**
@@ -2174,20 +2189,21 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     manager: SessionManager,
     currentRun: Run,
     toolNames: ToolNameMap,
+    projection?: ReturnType<SessionManager['buildSessionProjection']>,
   ): Promise<void> {
     // Run 归属取原始分支；消息顺序取压缩后的投影，不能按原生追加顺序重排压缩摘要。
+    const branch = manager.getBranch()
     const runIds = new Map<string, string | undefined>()
     let runId: string | undefined
-    for (const entry of manager.getBranch()) {
+    for (const entry of branch) {
       const markerRunId = getRunMarkerId(entry)
       if (markerRunId) runId = markerRunId
       runIds.set(entry.id, runId)
     }
-    const branch = manager.getBranch()
     const marker = branch.findLastIndex((entry) => getRunMarkerId(entry) === currentRun.id)
     const currentEntries = new Set(branch.slice(marker + 1).map((entry) => entry.id))
     const calls = new Map<string, ToolCall & { runId?: string; providerName: string; current: boolean; rawArguments: string }>()
-    for (const { sourceEntry, messages } of manager.buildSessionProjection().entries) {
+    for (const { sourceEntry, messages } of (projection ?? manager.buildSessionProjection()).entries) {
       for (const message of messages) {
         if (message.role === 'assistant') {
           calls.clear()

@@ -1590,12 +1590,12 @@ Trace 为可重建观察摘要，不代表 Run 的业务状态。
 
 ## SessionPerformance
 
-保留期内已采集的成功普通模型请求性能；两项分别筛选有效样本，无样本时为 null。观察丢失、清除或过期可减少统计。
+保留期内已采集的**最近 20 次**有效成功普通模型请求（`keiko.model.request`，按开始时间倒序）性能；两项在窗口内分别筛选有效样本，无样本时为 null。观察丢失、清除或过期可减少统计。
 
 | 字段 | 类型 | 必有 | 说明 |
 | --- | --- | --- | --- |
-| `averageFirstTokenMs` | `number \| null` | 是 | 从实际模型流调用到首段有效输出的平均毫秒数，不要求具有 token 用量；无有效样本为 null |
-| `tokensPerSecond` | `number \| null` | 是 | 有效成功普通调用的累计输出 token / 同一批调用的累计请求秒数（端到端请求耗时）；缺少用量或有效请求耗时的调用跳过，无有效样本为 null |
+| `averageFirstTokenMs` | `number \| null` | 是 | 最近 20 次有效样本中从实际模型流调用到首段有效输出的平均毫秒数，不要求具有 token 用量；无有效样本为 null |
+| `tokensPerSecond` | `number \| null` | 是 | 最近 20 次有效样本中有效成功普通调用的累计输出 token / 同一批调用的累计请求秒数（端到端请求耗时）；缺少用量或有效请求耗时的调用跳过，无有效样本为 null |
 
 源码：[SessionPerformance](../../../packages/protocol/src/domain/trace.ts)。
 

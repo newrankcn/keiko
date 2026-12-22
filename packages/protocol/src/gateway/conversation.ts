@@ -262,7 +262,50 @@ export function projectConversationRun(source: ConversationRunSource, session: S
     blocks: [], tools: [], questions: [], pendingQuestion: null, pendingApproval: null, compactionAttemptId: null, lastEventSeq: 0,
   }
   const messages = new Map(source.messages.map((message) => [message.id, message]))
-  for (const event of source.events) {
+  for (let index = 0; index < source.events.length; index += 1) {
+    const event = source.events[index]!
+    // 合并相邻同类型流式增量，避免长回复快照重放产生 O(K^2) 浅拷贝与字符串拼接。
+    if (
+      (event.type === 'model.text_delta' || event.type === 'model.reasoning_delta') &&
+      event.runId === view.run.id &&
+      event.seq > view.lastEventSeq &&
+      !isRunTerminalStatus(view.run.status)
+    ) {
+      const deltaType = event.type
+      const blockType = deltaType === 'model.text_delta' ? 'text' : 'reasoning'
+      let lastSeq = view.lastEventSeq
+      let firstNonEmptySeq: number | null = null
+      const parts: string[] = []
+      let cursor = index
+      while (cursor < source.events.length) {
+        const candidate = source.events[cursor]!
+        if (candidate.type !== deltaType) break
+        if (candidate.runId === view.run.id && candidate.seq > lastSeq) {
+          lastSeq = candidate.seq
+          const chunk = (candidate.data as { delta?: string }).delta
+          if (chunk) {
+            firstNonEmptySeq ??= candidate.seq
+            parts.push(chunk)
+          }
+        }
+        cursor += 1
+      }
+      index = cursor - 1
+      if (parts.length > 0 && firstNonEmptySeq !== null) {
+        const combined = parts.length === 1 ? parts[0]! : parts.join('')
+        const blocks = [...view.blocks]
+        const last = blocks.at(-1)
+        if (last?.type === blockType && last.provisional) {
+          blocks[blocks.length - 1] = { ...last, text: last.text + combined }
+        } else {
+          blocks.push({ id: `${view.run.id}:delta:${firstNonEmptySeq}`, type: blockType, text: combined, provisional: true })
+        }
+        view = { ...view, lastEventSeq: lastSeq, blocks }
+      } else if (lastSeq > view.lastEventSeq) {
+        view = { ...view, lastEventSeq: lastSeq }
+      }
+      continue
+    }
     if (event.type === 'message.committed') {
       const message = messages.get((event.data as { messageId?: string }).messageId ?? '')
       if (message?.role === 'user') view = withUserMessage(view, message)

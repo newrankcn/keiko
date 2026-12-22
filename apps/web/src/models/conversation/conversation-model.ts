@@ -13,6 +13,7 @@ export const IDLE_CONVERSATION = {
   inputQueueError: null as string | null,
 }
 
+/** 需以快照校准的边界事件；已知 Run 的 run.status_changed 已由本地 reducer 实时投影，不重复拉页。 */
 const STRUCTURAL_OR_TERMINAL_EVENTS = new Set<RunEvent['type']>([
   'context.compacted',
   'question.requested',
@@ -21,12 +22,18 @@ const STRUCTURAL_OR_TERMINAL_EVENTS = new Set<RunEvent['type']>([
   'approval.resolved',
   'approval.superseded',
   'run.access_policy_changed',
-  'run.status_changed',
   'run.reopened',
   'run.completed',
   'run.failed',
   'run.cancelled',
 ])
+
+export interface ConversationRefreshOptions {
+  /** 仅拉取最近 2 轮增量快照；无重叠时自动回退至默认 20 轮全页拉取，保证不产生历史空洞。 */
+  incremental?: boolean
+}
+
+const INCREMENTAL_SNAPSHOT_LIMIT = 2
 
 /**
  * 统一会话流模型：管理首屏快照、历史分页、Run 实时事件、待发送输入队列与会话元数据同步。
@@ -52,9 +59,10 @@ export function createConversationModel(
   const requests = new AbortController()
   let disposed = false
   let pendingRefresh: Promise<void> | null = null
-  let refreshAgain = false
+  let queuedRefreshMode: 'full' | 'incremental' | null = null
   let buffer: RunEvent[] | null = null
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
+  let scheduledRefreshMode: 'full' | 'incremental' | null = null
   let historyLoading = false
   let unsubscribeStream: (() => void) | null = null
   let observedQueueActiveRunId: string | null | undefined
@@ -75,11 +83,16 @@ export function createConversationModel(
     appStore.getState().applyRunEvents(events)
   })
 
-  const scheduleRefresh = () => {
-    if (!isCurrent() || refreshTimer !== null) return
+  const scheduleRefresh = (incremental = false) => {
+    if (!isCurrent()) return
+    const nextMode = incremental ? 'incremental' : 'full'
+    scheduledRefreshMode = scheduledRefreshMode === 'full' ? 'full' : nextMode
+    if (refreshTimer !== null) return
     refreshTimer = setTimeout(() => {
+      const mode = scheduledRefreshMode ?? 'full'
       refreshTimer = null
-      void refresh().catch(() => undefined)
+      scheduledRefreshMode = null
+      void refresh({ incremental: mode === 'incremental' }).catch(() => undefined)
     }, 80)
   }
 
@@ -102,7 +115,7 @@ export function createConversationModel(
         }
         const currentActiveRunId = appStore.getState().activeRun?.id ?? null
         if (snapshot.activeRunId !== currentActiveRunId) {
-          scheduleRefresh()
+          scheduleRefresh(false)
         }
       },
       onEvent: (event) => {
@@ -113,7 +126,7 @@ export function createConversationModel(
           state.conversationRuns.some((view) => view.run.id === event.runId)
         batcher.push(event)
         if (!knownRun || STRUCTURAL_OR_TERMINAL_EVENTS.has(event.type)) {
-          scheduleRefresh()
+          scheduleRefresh(true)
         }
       },
       onInputs: (queue) => {
@@ -125,7 +138,17 @@ export function createConversationModel(
           observedQueueLatestRunId !== queue.latestRunId
         observedQueueActiveRunId = queue.activeRunId
         observedQueueLatestRunId = queue.latestRunId
-        if (activeChanged || latestChanged) scheduleRefresh()
+        const state = appStore.getState()
+        const storeActiveId = state.conversationSessionId === selectedId ? (state.activeRun?.id ?? null) : null
+        const missingLatest = Boolean(
+          queue.latestRunId &&
+          (state.conversationSessionId !== selectedId ||
+            !state.conversationRuns.some((view) => view.run.id === queue.latestRunId)),
+        )
+        const activeMismatch = activeChanged && queue.activeRunId !== storeActiveId
+        if (activeMismatch || (latestChanged && missingLatest)) {
+          scheduleRefresh(true)
+        }
       },
       onState: (patch) => {
         if (!isCurrent()) return
@@ -147,7 +170,7 @@ export function createConversationModel(
       onReconnected: () => {
         if (!isCurrent()) return
         set({ error: null, inputQueueError: null })
-        scheduleRefresh()
+        scheduleRefresh(false)
       },
       onAuthError: () => {
         if (!disposed) onAuthError?.()
@@ -159,20 +182,50 @@ export function createConversationModel(
     })
   }
 
-  const refresh = (): Promise<void> => {
+  const refresh = (options?: ConversationRefreshOptions): Promise<void> => {
     if (!isCurrent()) return Promise.resolve()
-    if (pendingRefresh) { refreshAgain = true; return pendingRefresh }
-    if (refreshTimer !== null) { clearTimeout(refreshTimer); refreshTimer = null }
+    const requestedMode: 'full' | 'incremental' = options?.incremental ? 'incremental' : 'full'
+    if (pendingRefresh) {
+      queuedRefreshMode = queuedRefreshMode === 'full' ? 'full' : requestedMode
+      return pendingRefresh
+    }
+    let nextMode: 'full' | 'incremental' = requestedMode
+    if (refreshTimer !== null) {
+      if (scheduledRefreshMode === 'full') nextMode = 'full'
+      clearTimeout(refreshTimer)
+      refreshTimer = null
+      scheduledRefreshMode = null
+    }
     batcher.flush()
     buffer = []
     setIsRefreshing(true)
     pendingRefresh = (async () => {
       try {
-        do {
-          refreshAgain = false
+        let mode: 'full' | 'incremental' | null = nextMode
+        while (mode !== null && isCurrent()) {
+          queuedRefreshMode = null
           buffer ??= []
-          const snapshot: ConversationSnapshot = await getConversation(selectedId, {}, requests.signal)
+          const stateBefore = appStore.getState()
+          const hasExistingRuns = stateBefore.conversationSessionId === selectedId && stateBefore.conversationRuns.length > 0
+          const useIncremental = mode === 'incremental' && hasExistingRuns
+          let snapshot: ConversationSnapshot = await getConversation(
+            selectedId,
+            useIncremental ? { limit: INCREMENTAL_SNAPSHOT_LIMIT } : {},
+            requests.signal,
+          )
           if (!isCurrent()) return
+          // 增量页与当前已知 Run 无任何交集时（例如离线期间新增多轮），自动补拉完整一页避免历史空洞。
+          if (useIncremental && snapshot.runs.length > 0) {
+            const currentRuns = appStore.getState().conversationSessionId === selectedId
+              ? appStore.getState().conversationRuns
+              : []
+            const knownIds = new Set(currentRuns.map((view) => view.run.id))
+            const overlaps = snapshot.runs.some((view) => knownIds.has(view.run.id))
+            if (!overlaps) {
+              snapshot = await getConversation(selectedId, {}, requests.signal)
+              if (!isCurrent()) return
+            }
+          }
           batcher.flush()
           appStore.getState().applyConversationSnapshot(snapshot, buffer ?? [])
           buffer = null
@@ -184,7 +237,8 @@ export function createConversationModel(
           }
           setError(null)
           ensureStream(snapshot.latestRecordId ?? '0')
-        } while (refreshAgain && isCurrent())
+          mode = queuedRefreshMode
+        }
       } catch (cause) {
         if (!isCurrent()) return
         batcher.flush()
@@ -194,6 +248,7 @@ export function createConversationModel(
         throw cause
       } finally {
         pendingRefresh = null
+        queuedRefreshMode = null
         if (isCurrent()) set({ isRefreshing: false, isLoading: false })
       }
     })()

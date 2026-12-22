@@ -329,7 +329,11 @@ export interface SessionStore {
   /** 唤醒仅提示重新补读已提交事件；调用方负责注销，不把通知作为事实。 */
   subscribeEvents(agentId: string, listener: () => void): () => void
   /** 按会话范围订阅已提交事件唤醒；不携带正文，调用方须重新读取持久化事实。 */
-  subscribeSessionEvents(agentId: string, sessionId: string, listener: () => void): () => void
+  subscribeSessionEvents(
+    agentId: string,
+    sessionId: string,
+    listener: (notice?: { deltasOnly?: boolean }) => void,
+  ): () => void
   /** 订阅跨所有 Agent 的会话概览与活跃状态变更唤醒（屏蔽高频流式 delta）。 */
   subscribeOverviewChanges(listener: (agentId?: string) => void): () => void
   /** 原子追加一次 Skill 加载事实；终态、取消或同 Bundle 重复加载时返回 false。 */

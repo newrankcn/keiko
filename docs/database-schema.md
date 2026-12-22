@@ -9,7 +9,7 @@ Extension v5 使用既有的 `extensions` 表和 Agent 库中的工具审计记�
 | 数据库 | 默认位置 | 业务表 | 显式索引 |
 | --- | --- | ---: | ---: |
 | 全局业务库 | `<dataRoot>/data/keiko.sqlite`，可由 `DB_PATH` 覆盖 | 8 | 9 |
-| Agent 事实库 | `<dataRoot>/agents/<agentId>/agent.sqlite`，每个 Agent 独立一份 | 12 | 36 |
+| Agent 事实库 | `<dataRoot>/agents/<agentId>/agent.sqlite`，每个 Agent 独立一份 | 12 | 38 |
 | 独立观测库 | `<dataRoot>/data/telemetry.sqlite` | 4 | 3 |
 
 每个库另有一张 `__drizzle_migrations` 表，保存连续迁移序号、SQL SHA-256 与 Kit journal 时间。`PRAGMA user_version` 等于该库已应用迁移的数量，首个 `0000_baseline.sql` 应用后为 1；各角色随后独立演进。观测正文的 `telemetry_metadata.format_version` 仍为 0，与 SQL 结构版本分开管理。
@@ -216,7 +216,11 @@ CREATE TABLE `runs` (
 );
 
 CREATE UNIQUE INDEX `idx_runs_active_session` ON `runs` (`session_id`) WHERE "runs"."status" in ('pending', 'running', 'waiting_approval', 'waiting_input', 'interrupted', 'cancelling');
+
+CREATE INDEX `idx_runs_session_created` ON `runs` (`session_id`,`created_at`,`id`);
 ```
+
+迁移 [Agent 0006](../apps/gateway/drizzle/agent/0006_conversation_query_indexes.sql) 新增 `idx_runs_session_created`（与 `run_events` 的 `idx_run_events_pi_entries` 同属 `user_version = 7`），用于按会话创建时间分页查询历史 Run，避免全表扫描与临时排序。
 
 #### `tool_invocations`
 
@@ -247,7 +251,7 @@ CREATE UNIQUE INDEX `tool_invocations_run_call_unique` ON `tool_invocations` (`r
 
 #### `run_events`
 
-迁移 [Agent 0005](../apps/gateway/drizzle/agent/0005_pending_session_inputs.sql) 新增部分索引 `idx_run_events_pending_inputs`（`user_version = 6`）。首次建索引时扫描已有事件，索引只收录排队和认领中的输入。调度器每 2 秒按此索引补扫各 Agent 库，按每个 Session 最早的待处理记录排序。
+迁移 [Agent 0005](../apps/gateway/drizzle/agent/0005_pending_session_inputs.sql) 新增部分索引 `idx_run_events_pending_inputs`（`user_version = 6`）。首次建索引时扫描已有事件，索引只收录排队和认领中的输入。调度器每 2 秒按此索引补扫各 Agent 库，按每个 Session 最早的待处理记录排序。迁移 [Agent 0006](../apps/gateway/drizzle/agent/0006_conversation_query_indexes.sql) 新增部分索引 `idx_run_events_pi_entries`（与 `runs` 的 `idx_runs_session_created` 同属 `user_version = 7`），只收录 `entry_id IS NOT NULL` 的 Pi 上下文条目，用于启动 Run 读取上下文时跳过大量无 `entry_id` 的流式 delta 事件。
 
 Web 在外部会话提交的 `session.input.*` 使用现有 `data` JSON 的可选 `webOrigin`，保存 `kind: "web"`、`operatorId` 和可选的 `targetInboxId`。送达后保留该来源，`run.created.data.inputRef` 指向本轮输入。选择同步时，成功完成事务在 `channel_outbox_messages` 登记 `web-final:<runId>`。`content_kind` 为 `web_final_text`，`content_ref` 指向本轮完成事件，`inbox_id` 指向同会话用于寻址的历史收件。该功能复用现有表和索引。
 
@@ -286,6 +290,8 @@ CREATE INDEX `idx_run_events_data_record` ON `run_events` (`session_id`,`type`,`
 CREATE INDEX `idx_run_events_tool_invocation` ON `run_events` (`tool_invocation_id`,`session_id`,`id`);
 
 CREATE INDEX `idx_run_events_pending_inputs` ON `run_events` (`session_id`,`id`) WHERE "run_events"."type" IN ('session.input.queued', 'session.input.dispatching');
+
+CREATE INDEX `idx_run_events_pi_entries` ON `run_events` (`session_id`,`id`) WHERE "run_events"."entry_id" IS NOT NULL;
 ```
 
 #### `session_routes`

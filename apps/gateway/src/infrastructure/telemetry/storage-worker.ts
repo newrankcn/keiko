@@ -8,13 +8,23 @@ import { entityQueryScope, entityScope, TELEMETRY_ENTITIES } from './entities.js
 
 const channel = parentPort!
 const options = workerData as { file: string; enabled: boolean; historyDays: number }
+const STATISTICS_CACHE_LIMIT = 64
 
 let database: Database.Database | undefined
 let initialMaintenance: NodeJS.Timeout | undefined
 let maintenance: NodeJS.Timeout | undefined
 let cleaning: NodeJS.Immediate | undefined
+/** 仅缓存已聚合的轻量统计基线（不含 Span 原文），按会话写入与清理精确失效。 */
+const statisticsCache = new Map<string, { accumulator: ModelStatisticsAccumulator; earliestReceivedAt: number }>()
 const time = (value: readonly [number, number]) => value[0] * 1000 + value[1] / 1e6
 const cutoff = () => Math.max(Number.MIN_SAFE_INTEGER, Date.now() - options.historyDays * 86_400_000)
+
+function invalidateSessionStatisticsCache(sessionId: string): void {
+  const token = `\0${sessionId}\0`
+  for (const key of statisticsCache.keys()) {
+    if (key.includes(token)) statisticsCache.delete(key)
+  }
+}
 
 /** 截断并清洗异常文本，仅向主线程回传可用于日志排障的简短原因。 */
 function formatError(cause: unknown): string {
@@ -57,12 +67,17 @@ function write(batch: TelemetrySpan[]): void {
     start_time_ms = min(telemetry_traces.start_time_ms, excluded.start_time_ms),
     end_time_ms = max(telemetry_traces.end_time_ms, excluded.end_time_ms), last_received_at = excluded.last_received_at,
     span_count = telemetry_traces.span_count + 1, error_count = telemetry_traces.error_count + excluded.error_count`)
+  const invalidatedSessions = new Set<string>()
   db.transaction(() => {
     const received = Date.now()
     for (const span of batch) {
       if (!span.endTime) throw new Error('TELEMETRY_BATCH_INVALID')
       const start = time(span.startTime), end = time(span.endTime)
       if (!insert.run(span.context.traceId, span.context.spanId, start, end, received, span.name, span.statusCode, JSON.stringify(span)).changes) continue
+      if (span.name === 'keiko.model.request' || span.name === 'keiko.model.compaction') {
+        const sessionId = span.attributes['keiko.session.id']
+        if (typeof sessionId === 'string' && sessionId) invalidatedSessions.add(sessionId)
+      }
       for (const [entity, key] of TELEMETRY_ENTITIES) {
         const values = span.attributes[key], scope = entityScope(entity, span.attributes)
         for (const id of Array.isArray(values) ? values : [values]) {
@@ -72,6 +87,7 @@ function write(batch: TelemetrySpan[]): void {
       summarize.run(span.context.traceId, span.parentContext ? null : span.context.spanId, start, end, received, span.statusCode === 'ERROR' ? 1 : 0)
     }
   })()
+  for (const sessionId of invalidatedSessions) invalidateSessionStatisticsCache(sessionId)
 }
 
 /** 按已落盘 Span 重建派生摘要；不读取业务库，不补造缺失父区间。 */
@@ -105,6 +121,7 @@ function clean(): number {
     for (const row of expired) remove.run(row.traceId, row.spanId)
     for (const id of new Set(expired.map((row) => row.traceId))) refresh(id)
   })()
+  statisticsCache.clear()
   db.pragma('wal_checkpoint(PASSIVE)')
   return expired.length
 }
@@ -148,20 +165,40 @@ function list(query: TelemetryQuery & { boundary?: [number, string]; memoryMatch
   return { traces: [...ids].map((id) => summary(id)).filter((value) => value !== null), known }
 }
 
-/** Worker 内流式聚合当前会话，已落盘快照优先于传入的待写快照。 */
+/** Worker 内流式聚合当前会话；优先复用有界 LRU 持久化基线，已落盘快照优先于传入的待写快照。 */
 function sessionStatistics(input: { agentId: string; sessionId: string; modelId: string | null; memory: TelemetrySpan[] }) {
-  const accumulator = new ModelStatisticsAccumulator(input.agentId, input.sessionId, input.modelId)
   const expires = cutoff()
-  const rows = database!.prepare(`SELECT s.snapshot_json AS snapshot FROM telemetry_spans s
-    JOIN telemetry_span_entities c ON c.trace_id = s.trace_id AND c.span_id = s.span_id
-    WHERE c.entity_type = 'session' AND c.entity_scope = '' AND c.entity_id = ?
-      AND s.received_at > ? AND s.name IN ('keiko.model.request', 'keiko.model.compaction')`)
-  for (const row of rows.iterate(input.sessionId, expires) as Iterable<{ snapshot: string }>) {
-    accumulator.add(JSON.parse(row.snapshot) as TelemetrySpan)
+  const cacheKey = `${input.agentId}\0${input.sessionId}\0${input.modelId ?? ''}`
+  const cached = statisticsCache.get(cacheKey)
+  let accumulator: ModelStatisticsAccumulator
+  if (cached && cached.earliestReceivedAt > expires) {
+    statisticsCache.delete(cacheKey)
+    statisticsCache.set(cacheKey, cached)
+    accumulator = cached.accumulator.clone()
+  } else {
+    const baseline = new ModelStatisticsAccumulator(input.agentId, input.sessionId, input.modelId)
+    let earliestReceivedAt = Number.POSITIVE_INFINITY
+    const rows = database!.prepare(`SELECT s.snapshot_json AS snapshot, s.received_at AS receivedAt FROM telemetry_spans s
+      JOIN telemetry_span_entities c ON c.trace_id = s.trace_id AND c.span_id = s.span_id
+      WHERE c.entity_type = 'session' AND c.entity_scope = '' AND c.entity_id = ?
+        AND s.received_at > ? AND s.name IN ('keiko.model.request', 'keiko.model.compaction')`)
+    for (const row of rows.iterate(input.sessionId, expires) as Iterable<{ snapshot: string; receivedAt: number }>) {
+      if (row.receivedAt < earliestReceivedAt) earliestReceivedAt = row.receivedAt
+      baseline.add(JSON.parse(row.snapshot) as TelemetrySpan)
+    }
+    statisticsCache.delete(cacheKey)
+    statisticsCache.set(cacheKey, { accumulator: baseline, earliestReceivedAt })
+    if (statisticsCache.size > STATISTICS_CACHE_LIMIT) {
+      const oldestKey = statisticsCache.keys().next().value
+      if (oldestKey !== undefined) statisticsCache.delete(oldestKey)
+    }
+    accumulator = baseline.clone()
   }
-  const exists = database!.prepare('SELECT 1 FROM telemetry_spans WHERE trace_id = ? AND span_id = ? AND received_at > ?')
-  for (const span of input.memory) {
-    if (!exists.get(span.context.traceId, span.context.spanId, expires)) accumulator.add(span)
+  if (input.memory.length > 0) {
+    const exists = database!.prepare('SELECT 1 FROM telemetry_spans WHERE trace_id = ? AND span_id = ? AND received_at > ?')
+    for (const span of input.memory) {
+      if (!exists.get(span.context.traceId, span.context.spanId, expires)) accumulator.add(span)
+    }
   }
   return accumulator.finish()
 }
@@ -247,7 +284,10 @@ channel.on('message', (message: { id: number; operation: string; input: any }) =
       const row = database.prepare('SELECT snapshot_json AS snapshot FROM telemetry_spans WHERE trace_id = ? AND span_id = ? AND received_at > ?').get(input.traceId, input.spanId, cutoff()) as { snapshot: string } | undefined
       data = row ? JSON.parse(row.snapshot) : null
     }
-    else if (operation === 'clear') database.transaction(() => { database!.exec('DELETE FROM telemetry_span_entities; DELETE FROM telemetry_spans; DELETE FROM telemetry_traces;') })()
+    else if (operation === 'clear') {
+      database.transaction(() => { database!.exec('DELETE FROM telemetry_span_entities; DELETE FROM telemetry_spans; DELETE FROM telemetry_traces;') })()
+      statisticsCache.clear()
+    }
     else throw new Error('TELEMETRY_COMMAND_INVALID')
     channel.postMessage({ id, ok: true, data })
   } catch (cause) { channel.postMessage({ id, ok: false, reasonCode: 'TELEMETRY_UNAVAILABLE', detail: formatError(cause) }) }

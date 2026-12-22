@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { memo, useMemo } from 'react'
 import type { ConversationRunView, ConversationToolView, ToolFileChange } from '@keiko/protocol/gateway'
 import { ChevronRight, FileDiff, FilePenLine, X } from 'lucide-react'
 import { DiffView } from '../../ui/diff-view.js'
@@ -40,7 +40,7 @@ function normalizePath(path: string): string {
 }
 
 /** 回复结束后汇总原任务及接续修改；侧栏仅展示实际保存的操作差异。 */
-export function RunFileChanges({ views, onOpenFileChange }: {
+export const RunFileChanges = memo(function RunFileChanges({ views, onOpenFileChange }: {
   views: readonly ConversationRunView[]
   onOpenFileChange: (path: string, views: readonly ConversationRunView[]) => void
 }) {
@@ -81,7 +81,7 @@ export function RunFileChanges({ views, onOpenFileChange }: {
       })}
     </div>
   </section>
-}
+})
 
 /** 在侧栏展示单文件的历史操作差异；仅使用持久化记录，文件移动或删除不影响已保存的快照。 */
 export function RunFileChangePanel({ views, path, onClose }: {

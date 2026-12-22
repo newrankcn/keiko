@@ -36,6 +36,16 @@ function imageSlots(entry: ConversationEntry): ImageSlot[] {
 /** 同步 flush 只允许无图片或已经完成异步准备的 Entry，禁止把图片偷偷退回内联格式。 */
 export function hasConversationImages(entry: ConversationEntry): boolean { return imageSlots(entry).length > 0 }
 
+/** 判断持久化 Entry 是否包含宿主图片清单；无清单的普通 Entry 可同步跳过异步图片水合。 */
+export function hasConversationAttachmentManifest(entry: ConversationEntry): boolean {
+  return entry[MANIFEST] !== undefined
+}
+
+/** 校验无清单的持久化 Entry 不含非法内联图片，避免静默绕过附件外置约束。 */
+export function assertNoInlineConversationImages(entry: ConversationEntry): void {
+  if (hasConversationImages(entry)) throw invalid('Stored images require an attachment manifest')
+}
+
 /** 克隆后归档二进制，活动 Pi 消息保持原生图片；同一 pending Entry 的调用结果由上层缓存。 */
 export async function externalizeConversationImages(
   session: Identity, original: ConversationEntry, files: SessionAttachmentPort | undefined,
@@ -55,14 +65,14 @@ export async function externalizeConversationImages(
   return entry
 }
 
-/** 按结构位置恢复受信清单；仅匹配实际图片槽位，不能通过清单修改任意 Entry 字段。 */
+/** 按结构位置并发恢复受信清单；仅匹配实际图片槽位，不能通过清单修改任意 Entry 字段。 */
 export async function hydrateConversationImages(
   session: Identity, original: ConversationEntry, files: SessionAttachmentPort | undefined,
   cache: Map<string, Promise<{ data: string; mimeType: string }>>,
 ): Promise<ConversationEntry> {
   const raw = original[MANIFEST]
   if (raw === undefined) {
-    if (hasConversationImages(original)) throw invalid('Stored images require an attachment manifest')
+    assertNoInlineConversationImages(original)
     return original
   }
   if (!isObject(raw) || raw.version !== 1 || !Array.isArray(raw.bindings) || !raw.bindings.length || !files) throw invalid('Invalid attachment manifest')
@@ -70,6 +80,7 @@ export async function hydrateConversationImages(
   const slots = imageSlots(entry)
   if (slots.length !== raw.bindings.length) throw invalid('Attachment manifest has an invalid image count')
   const positions = new Set<string>()
+  const loads: Array<{ slot: ImageSlot; promise: Promise<{ data: string; mimeType: string }> }> = []
   for (const value of raw.bindings) {
     if (!isObject(value) || !Array.isArray(value.path) || !validAttachment(value.attachment)) throw invalid('Invalid attachment binding')
     const key = JSON.stringify(value.path)
@@ -80,7 +91,12 @@ export async function hydrateConversationImages(
     const identity = JSON.stringify([value.attachment.id, value.attachment.sha256, value.attachment.mimeType, value.attachment.byteSize])
     let image = cache.get(identity)
     if (!image) { image = files.load(session, value.attachment); cache.set(identity, image) }
-    slot.object[slot.key] = (await image).data
+    loads.push({ slot, promise: image })
+  }
+  const loaded = await Promise.all(loads.map(({ promise }) => promise))
+  for (let index = 0; index < loads.length; index += 1) {
+    const { slot } = loads[index]!
+    slot.object[slot.key] = loaded[index]!.data
   }
   delete entry[MANIFEST]
   return entry

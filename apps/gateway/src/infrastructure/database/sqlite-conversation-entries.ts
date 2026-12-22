@@ -16,11 +16,13 @@ export interface MergedCommitNotice {
   affectsOverview: boolean
   /** 已知受影响的会话集合；null 表示广播给所属 Agent 下的全部会话订阅者。 */
   sessionIds: ReadonlySet<string> | null
+  /** 整个事务是否仅包含流式正文/思考增量；只要混入任一非 delta 写入即降级为 false。 */
+  deltasOnly: boolean
 }
 
 /** 原生 Entry 使用已有 Agent 连接，所有正文追加都参与调用方的同一业务事务。 */
 export class SqliteConversationEntries implements ConversationEntryStoragePort {
-  private readonly pendingNotices = new Map<string, { affectsOverview: boolean; sessionIds: Set<string> | null }>()
+  private readonly pendingNotices = new Map<string, { affectsOverview: boolean; sessionIds: Set<string> | null; deltasOnly: boolean }>()
 
   constructor(private readonly manager: AgentStoreManager, private readonly onCommit: (agentId: string, notice: MergedCommitNotice) => void = () => {}) {}
 
@@ -35,6 +37,7 @@ export class SqliteConversationEntries implements ConversationEntryStoragePort {
     const merged = {
       affectsOverview: notice?.affectsOverview !== false,
       sessionIds: notice?.sessionId ? new Set([notice.sessionId]) : null,
+      deltasOnly: notice?.deltasOnly === true,
     }
     this.pendingNotices.set(agentId, merged)
     try {
@@ -261,10 +264,11 @@ function consistencyError(message: string): Error & { code: string } {
 }
 
 function mergeCommitNotice(
-  target: { affectsOverview: boolean; sessionIds: Set<string> | null },
+  target: { affectsOverview: boolean; sessionIds: Set<string> | null; deltasOnly: boolean },
   incoming?: TransactionCommitNotice,
 ): void {
   if (incoming?.affectsOverview !== false) target.affectsOverview = true
+  if (incoming?.deltasOnly !== true) target.deltasOnly = false
   if (incoming?.sessionId) {
     target.sessionIds?.add(incoming.sessionId)
   } else {

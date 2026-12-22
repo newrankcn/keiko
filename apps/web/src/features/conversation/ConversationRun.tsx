@@ -28,11 +28,24 @@ function visibleToolCalls(tools: readonly ConversationToolView[], all: readonly 
   return calls.filter((tool) => tool.name !== 'codemode' || !parents.has(tool.toolCallId))
 }
 
-function ReasoningTrace({ text }: { text: string }) {
-  return <Trace label="思考摘要" icon={BookOpen} contentClassName="py-1 pl-5">
-    <div className="max-h-[30rem] overflow-y-auto overscroll-contain whitespace-pre-wrap break-words border-l-2 border-border pl-3 leading-6">{text}</div>
-  </Trace>
+const localTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+})
+
+function formatLocalTime(timestamp: string): string {
+  const date = new Date(timestamp)
+  return Number.isNaN(date.getTime()) ? timestamp : localTimeFormatter.format(date)
 }
+
+/** 思考摘要默认收起，仅在用户展开后挂载正文节点。 */
+const ReasoningTrace = memo(function ReasoningTrace({ text }: { text: string }) {
+  const [open, setOpen] = useState(false)
+  return <Trace label="思考摘要" icon={BookOpen} open={open} onOpenChange={setOpen} contentClassName="py-1 pl-5">
+    {open && <div className="max-h-[30rem] overflow-y-auto overscroll-contain whitespace-pre-wrap break-words border-l-2 border-border pl-3 leading-6">{text}</div>}
+  </Trace>
+})
 
 /** 连续工具按实际展示的调用归组；正文增量不重新计算未变化的过程组。 */
 const ProcessGroup = memo(function ProcessGroup({ items, allTools, active }: {
@@ -220,13 +233,13 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
     {users.map((message, index) => <div key={message.id} className="ml-auto flex w-[85%] flex-col items-end">
       <EditableUserMessage message={message} onResend={onResend && !containsSteering && index === users.length - 1 ? resend : undefined} disabled={editDisabled} />
       <div className="mt-1 max-w-full break-all text-right text-[11px] text-muted-foreground">
-        {source && `${source} · `}{new Date(message.createdAt).toLocaleTimeString()}
+        {source && `${source} · `}{formatLocalTime(message.createdAt)}
         {onReply && origin?.kind === 'channel' && <button type="button" disabled={editDisabled} className="ml-2 text-foreground hover:underline disabled:opacity-50"
           onClick={() => onReply({ inboxId: origin.inboundMessageId, channelType: origin.channelType, accountId: origin.accountId, peer: origin.peer })}>回复</button>}
       </div>
     </div>)}
     <div data-reference-message="" className="space-y-2">
-      <ReplyHeading agentName={agentName} time={new Date(run.createdAt).toLocaleTimeString()}>
+      <ReplyHeading agentName={agentName} time={formatLocalTime(run.createdAt)}>
         {reply && <span role="status" className="min-w-0 truncate text-[11px] font-normal text-muted-foreground" title={replyTargetLabel(reply)}>
           {replyLabels[reply.status]} {replyTargetLabel(reply)}
         </span>}

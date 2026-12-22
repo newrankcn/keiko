@@ -803,7 +803,7 @@ export function PromptComposer({
           </div>
 
           {/* 右侧：首 token 平均与平均速度指标位 */}
-          <div className="hidden sm:flex items-center gap-3 shrink-0 text-muted-foreground/85" title="统计仅覆盖近期可用的成功模型请求">
+          <div className="hidden sm:flex items-center gap-3 shrink-0 text-muted-foreground/85" title="统计基于最近 20 次可用的成功模型请求">
             <span>
               首 token 平均 {performance?.averageFirstTokenMs == null ? '--' : `${(performance.averageFirstTokenMs / 1000).toFixed(1)}s`}
             </span>

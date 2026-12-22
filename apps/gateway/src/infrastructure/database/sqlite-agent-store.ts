@@ -52,6 +52,9 @@ import {
   type RunCompletedEventData,
   type RunFailedEventData,
   type RunStatus,
+  type MessageCommittedEventData,
+  type ToolStartedEventData,
+  type ToolFinishedEventData,
   type Session,
   type SessionTitleJob,
   type SessionSummary,
@@ -152,11 +155,15 @@ type ToolInvocationSelection = Omit<typeof toolInvocations.$inferSelect, 'eventI
 }
 
 /** 单 Agent 的实体生命周期事务边界；资源与渠道准入由 Gateway 协调器负责。 */
+const MESSAGE_INDEX_CACHE_LIMIT = 256
+
 export class SqliteAgentStore {
   readonly agentId: string
   private readonly sqlite: Database.Database
   private readonly database: AgentDatabase
   private deltaInsert?: Database.Statement
+  /** 按会话缓存正式消息提交水位与去重工具名集合（不缓存任何消息正文），消除发消息全表扫描。 */
+  private readonly messageIndexCache = new Map<string, { watermarkId: bigint; toolNames: Set<string> }>()
   readonly inputs: SqliteSessionInputs
   readonly taskGroups: SqliteTaskGroups
 
@@ -584,6 +591,7 @@ export class SqliteAgentStore {
       if (this.sqlite.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId).changes !== 1) {
         throw storageConflict('Session deletion lost its local fact', 'STORAGE_CONSISTENCY_ERROR')
       }
+      this.messageIndexCache.delete(sessionId)
       return true
     })()
   }
@@ -858,6 +866,7 @@ export class SqliteAgentStore {
         transaction.delete(runEvents).where(and(this.eventRunScope(run.id), isNotNull(runEvents.seq), sql`${runEvents.type} <> 'run.created' AND NOT (${runEvents.type} = 'message.committed' AND json_extract(${runEvents.data}, '$.messageCommit.sourceRef') = ${reference})`)).run()
         this.taskGroups.rebuildForSession(run.sessionId)
         this.content.replaceInput(mapSession(session), run.id, reference, params.input.input, params.input.references, params.attachments ?? [])
+        this.messageIndexCache.delete(run.sessionId)
         const plan = parsePlanCommand(params.input.input)
         if (plan !== null) transaction.update(sessions).set({ mode: 'plan' }).where(eq(sessions.id, run.sessionId)).run()
       }
@@ -1148,7 +1157,7 @@ export class SqliteAgentStore {
     })
   }
 
-  /** 在一个只读事务中捕获历史、工具结果、审批与事件水位，避免 GET/SSE 间出现空洞。 */
+  /** 在一个只读事务中批量捕获历史、工具结果、审批与事件水位，避免 GET/SSE 间出现空洞与 N+1 查询。 */
   async getConversationSnapshot(sessionId: string, before?: string, limit = 20): Promise<ConversationReadSnapshot | null> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
       throw storageConflict('Conversation limit must be between 1 and 100', 'INVALID_ARGUMENTS')
@@ -1156,6 +1165,8 @@ export class SqliteAgentStore {
     return this.sqlite.transaction(() => {
       const sessionRow = this.database.select().from(sessions).where(eq(sessions.id, sessionId)).get()
       if (!sessionRow) return null
+      const mappedSession = mapSession(sessionRow)
+      const sessionKind = parseSessionKey(sessionRow.sessionKey).kind
       let boundary: RunRow | undefined
       if (before !== undefined) {
         try {
@@ -1174,38 +1185,137 @@ export class SqliteAgentStore {
       const hasMore = page.length > limit
       const selected = page.slice(0, limit).reverse()
       const ids = selected.map((row) => row.id)
-      const contents = this.readContentIndex(sessionId)
+
       const commits = this.readMessageCommits(sessionId, ids)
-      for (const body of this.content.readReferences({ id: sessionId, agentId: this.agentId },
-        commits.flatMap((row) => row.commit.sourceRef ? [row.commit.sourceRef] : []))) (contents as Map<string, ConversationContent>).set(body.sourceRef, body)
-      const messageRows = this.readSessionMessages(sessionId, contents, ids)
-      const eventRows = ids.length ? this.database.select(EVENT_SELECTION).from(runEvents)
-        .where(and(eq(runEvents.sessionId, sessionId), inArray(runEvents.runId, ids), isNotNull(runEvents.seq), inArray(runEvents.type, [...RUN_EVENT_TYPES]))).orderBy(asc(runEvents.seq)).all().map(publicEvent) : []
+      const eventRows = this.readSnapshotEvents(sessionId, ids)
       const toolRows = ids.length ? this.database.select(TOOL_SELECTION).from(toolInvocations)
         .where(inArray(toolInvocations.runId, ids)).orderBy(asc(toolInvocations.createdAt)).all() : []
-      const approvalRows = ids.length ? this.selectApprovals()
-        .where(and(inArray(toolInvocations.runId, ids), eq(runApprovals.status, 'pending'))).all() : []
+      const activeApprovalRunIds = selected.filter((row) => !isRunTerminalStatus(row.status)).map((row) => row.id)
+      const approvalRows = activeApprovalRunIds.length ? this.selectApprovals()
+        .where(and(inArray(toolInvocations.runId, activeApprovalRunIds), eq(runApprovals.status, 'pending'))).all() : []
+
+      // 单次批量预加载本页涉及的全部正文引用，消除 readContentIndex 的 N+1 单行读取。
+      const sourceRefs = new Set<string>()
+      for (const { commit } of commits) {
+        if (commit.sourceRef) sourceRefs.add(commit.sourceRef)
+      }
+      const eventsByRun = new Map<string, RunEvent[]>()
+      for (const event of eventRows) {
+        let list = eventsByRun.get(event.runId)
+        if (!list) {
+          list = []
+          eventsByRun.set(event.runId, list)
+        }
+        list.push(event)
+        if (event.type === 'run.created') {
+          const ref = (event.data as RunCreatedEventData).inputSourceRef
+          if (ref) sourceRefs.add(ref)
+        } else if (event.type === 'tool.started') {
+          const ref = (event.data as ToolStartedEventData).inputSourceRef
+          if (ref) sourceRefs.add(ref)
+        } else if (event.type === 'tool.finished') {
+          const ref = (event.data as ToolFinishedEventData).resultSourceRef
+          if (ref) sourceRefs.add(ref)
+        } else if (event.type === 'message.committed') {
+          const ref = (event.data as MessageCommittedEventData).messageCommit?.sourceRef
+          if (ref) sourceRefs.add(ref)
+        }
+      }
+      for (const tool of toolRows) {
+        if (tool.inputRef) sourceRefs.add(tool.inputRef)
+        if (tool.resultRef) sourceRefs.add(tool.resultRef)
+      }
+
+      const contents = this.readContentIndex(sessionId)
+      if (sourceRefs.size > 0) {
+        for (const body of this.content.readReferences({ id: sessionId, agentId: this.agentId }, [...sourceRefs])) {
+          ;(contents as Map<string, ConversationContent>).set(body.sourceRef, body)
+        }
+      }
+
+      const mappedToolsByRun = new Map<string, ToolInvocationRecord[]>()
+      const mappedToolByRunCall = new Map<string, ToolInvocationRecord>()
+      for (const tool of toolRows) {
+        const mapped = mapToolInvocation(tool, contents)
+        let list = mappedToolsByRun.get(tool.runId)
+        if (!list) {
+          list = []
+          mappedToolsByRun.set(tool.runId, list)
+        }
+        list.push(mapped)
+        mappedToolByRunCall.set(`${tool.runId}\0${tool.toolCallId}`, mapped)
+      }
+
+      const messagesByRun = new Map<string, Message[]>()
+      for (const { recordId, runId, commit } of commits) {
+        const body = commit.sourceRef ? contents.get(commit.sourceRef) : undefined
+        if (!body || body.runId !== runId || body.role !== commit.role ||
+            commit.role === 'tool' && body.toolCallId !== commit.toolCallId) {
+          throw storageConflict('Committed message content is missing', 'STORAGE_CONSISTENCY_ERROR')
+        }
+        const calls = body.toolCalls?.map((call) => {
+          const invocation = mappedToolByRunCall.get(`${runId}\0${call.toolCallId}`)
+          return {
+            ...call,
+            name: commit.toolNames?.[call.toolCallId] ?? invocation?.name ?? call.name,
+            arguments: invocation?.arguments ?? call.arguments,
+          }
+        })
+        const message: Message = {
+          id: commit.messageId, sessionId, runId, recordId, role: commit.role,
+          content: body.content,
+          ...(commit.role === 'user' && body.references?.length ? { references: body.references } : {}),
+          createdAt: commit.createdAt,
+          ...(commit.role === 'user' ? { attachments: body.attachments ?? [] } : {}),
+          ...(calls?.length ? { toolCalls: calls } : {}),
+          ...(commit.toolCallId ? { toolCallId: commit.toolCallId } : {}),
+        }
+        let list = messagesByRun.get(runId)
+        if (!list) {
+          list = []
+          messagesByRun.set(runId, list)
+        }
+        list.push(message)
+      }
+
+      const pendingApprovalByRun = new Map<string, Approval>()
+      for (const approval of approvalRows) {
+        if (!pendingApprovalByRun.has(approval.runId)) {
+          pendingApprovalByRun.set(approval.runId, mapApproval(approval))
+        }
+      }
+
+      const hydratedRuns = this.hydrateSnapshotRuns(sessionRow, mappedSession, sessionKind, selected, eventsByRun, contents)
+      const hydratedRunById = new Map(hydratedRuns.map((run) => [run.id, run]))
+
       const active = this.database.select({ id: runs.id }).from(runs)
         .where(and(eq(runs.sessionId, sessionId), inArray(runs.status, [...ACTIVE_RUN_STATUSES]))).get()
-      const latestRun = this.database.select().from(runs).where(eq(runs.sessionId, sessionId))
-        .orderBy(desc(runs.createdAt), desc(runs.id)).get()
-      const currentModel = latestRun ? this.configurationForRun(this.readRun(latestRun)) : undefined
-      const replies = parseSessionKey(sessionRow.sessionKey).kind === 'local' ? [] : this.inputs.replyStatuses(sessionId, ids)
+      let latestRun: Run | undefined
+      if (before === undefined) {
+        latestRun = hydratedRuns.at(-1)
+      } else {
+        const latestRow = this.database.select().from(runs).where(eq(runs.sessionId, sessionId))
+          .orderBy(desc(runs.createdAt), desc(runs.id)).limit(1).get()
+        latestRun = latestRow ? hydratedRunById.get(latestRow.id) ?? this.readRun(latestRow, this.database, contents) : undefined
+      }
+      const currentModel = latestRun ? this.currentRunConfiguration(latestRun, mappedSession) : undefined
+      const replyByRun = sessionKind === 'local'
+        ? new Map<string, import('@keiko/protocol').WebReplyStatus>()
+        : new Map(this.inputs.replyStatuses(sessionId, ids).map((item) => [item.runId, item]))
       return {
-        session: { ...mapSession(sessionRow), expiresAt: this.sessionExpiresAt(sessionRow) }, activeRunId: active?.id ?? null,
+        session: { ...mappedSession, expiresAt: this.sessionExpiresAt(sessionRow) }, activeRunId: active?.id ?? null,
         latestRecordId: this.readLatestSessionRecordId(sessionId),
         modelId: currentModel?.modelId ?? null, contextWindow: currentModel?.contextWindow ?? null,
         inputQueue: this.inputs.snapshot(sessionId),
         currentTaskGroup: this.taskGroups.current(sessionId),
         nextCursor: hasMore && selected[0] ? Buffer.from(JSON.stringify([sessionId, selected[0].id])).toString('base64url') : null,
-        runs: selected.map((row) => ({
-          run: this.readRun(row, this.database, contents),
-          reply: replies.find((item) => item.runId === row.id),
-          messages: messageRows.filter((message) => message.runId === row.id),
-          events: eventRows.filter((event) => event.runId === row.id).map((event) => projectToolEvent(event, contents, sessionId)),
-          tools: toolRows.filter((tool) => tool.runId === row.id).map((tool) => mapToolInvocation(tool, contents)),
-          pendingApproval: row.status === 'waiting_approval'
-            ? approvalRows.filter((approval) => approval.runId === row.id).map(mapApproval)[0] ?? null : null,
+        runs: selected.map((row, index) => ({
+          run: hydratedRuns[index]!,
+          reply: replyByRun.get(row.id),
+          messages: messagesByRun.get(row.id) ?? [],
+          events: (eventsByRun.get(row.id) ?? []).map((event) => projectToolEvent(event, contents, sessionId)),
+          tools: mappedToolsByRun.get(row.id) ?? [],
+          pendingApproval: row.status === 'waiting_approval' ? pendingApprovalByRun.get(row.id) ?? null : null,
         })),
       }
     }).deferred()
@@ -1225,11 +1335,47 @@ export class SqliteAgentStore {
     return run ? this.readSessionMessages(run.sessionId, undefined, [runId]) : []
   }
 
-  /** 工具名和压缩水位直接来自正式提交元数据，不补扫原生正文。 */
+  /** 工具名和压缩水位直接来自正式提交元数据，按水位增量读取并维护有界 LRU 缓存。 */
   async getSessionMessageIndex(sessionId: string): Promise<SessionMessageIndex> {
-    const commits = this.readMessageCommits(sessionId)
-    const toolNames = new Set(commits.flatMap(({ commit }) => Object.values(commit.toolNames ?? {})))
-    return { latestRecordId: commits.at(-1)?.recordId ?? '0', toolNames: [...toolNames] }
+    const latestRow = this.sqlite.prepare(
+      "SELECT CAST(id AS TEXT) AS recordId FROM run_events WHERE session_id = ? AND type = 'message.committed' ORDER BY id DESC LIMIT 1",
+    ).get(sessionId) as { recordId: string } | undefined
+    if (!latestRow) {
+      this.messageIndexCache.delete(sessionId)
+      return { latestRecordId: '0', toolNames: [] }
+    }
+    const latestId = conversationRecordId(latestRow.recordId)
+    const cached = this.messageIndexCache.get(sessionId)
+    if (cached && cached.watermarkId === latestId) {
+      this.messageIndexCache.delete(sessionId)
+      this.messageIndexCache.set(sessionId, cached)
+      return { latestRecordId: latestRow.recordId, toolNames: [...cached.toolNames] }
+    }
+    let commits: Array<{ recordId: string; runId: string; commit: import('@keiko/protocol').MessageCommit }>
+    let toolNames: Set<string>
+    if (cached && cached.watermarkId < latestId) {
+      commits = this.readMessageCommits(sessionId, undefined, { afterId: cached.watermarkId.toString() })
+      toolNames = new Set(cached.toolNames)
+    } else {
+      commits = this.readMessageCommits(sessionId)
+      toolNames = new Set<string>()
+    }
+    for (const { commit } of commits) {
+      for (const name of Object.values(commit.toolNames ?? {})) toolNames.add(name)
+    }
+    const finalRecordId = commits.at(-1)?.recordId ?? latestRow.recordId
+    if (!this.sqlite.inTransaction) {
+      this.messageIndexCache.delete(sessionId)
+      this.messageIndexCache.set(sessionId, {
+        watermarkId: conversationRecordId(finalRecordId),
+        toolNames: new Set(toolNames),
+      })
+      if (this.messageIndexCache.size > MESSAGE_INDEX_CACHE_LIMIT) {
+        const oldestKey = this.messageIndexCache.keys().next().value
+        if (oldestKey !== undefined) this.messageIndexCache.delete(oldestKey)
+      }
+    }
+    return { latestRecordId: finalRecordId, toolNames: [...toolNames] }
   }
 
   /** 模型消息显式核验完整 Pi Entry，再原子提交引用与 SSE；终态回调不追加。 */
@@ -1821,7 +1967,7 @@ export class SqliteAgentStore {
         return
       }
       for (const event of events) this.insertEvent(event, transaction as unknown as AgentDatabase)
-    }, deltas ? { affectsOverview: false, sessionId: owner?.sessionId } : owner ? { sessionId: owner.sessionId } : undefined)
+    }, deltas ? { affectsOverview: false, sessionId: owner?.sessionId, deltasOnly: true } : owner ? { sessionId: owner.sessionId } : undefined)
   }
 
   /** 同一 Bundle 的 Skill 加载事实最多投影一次。 */
@@ -1911,6 +2057,122 @@ export class SqliteAgentStore {
   async getLastEventSeq(runId: string): Promise<number> {
     return this.database.select({ value: max(runEvents.seq) }).from(runEvents)
       .where(and(this.eventRunScope(runId), isNotNull(runEvents.seq), inArray(runEvents.type, [...RUN_EVENT_TYPES]))).get()?.value ?? 0
+  }
+
+  /** 批量按 (session_id, run_id, seq) 索引读取当前快照页内的公开事件，免临时排序。 */
+  private readSnapshotEvents(sessionId: string, runIds: readonly string[]): RunEvent[] {
+    if (!runIds.length) return []
+    const runPlaceholders = runIds.map(() => '?').join(', ')
+    const typePlaceholders = RUN_EVENT_TYPES.map(() => '?').join(', ')
+    const rows = this.sqlite.prepare(`
+      SELECT CAST(id AS TEXT) AS recordId, session_id AS sessionId, run_id AS runId,
+        tool_invocation_id AS toolInvocationId, seq, type, data_id AS dataId,
+        entry_id AS entryId, parent_entry_id AS parentEntryId, timestamp, data
+      FROM run_events
+      WHERE session_id = ? AND run_id IN (${runPlaceholders}) AND seq IS NOT NULL AND type IN (${typePlaceholders})
+      ORDER BY run_id ASC, seq ASC
+    `).all(sessionId, ...runIds, ...RUN_EVENT_TYPES) as Array<Omit<typeof runEvents.$inferSelect, 'id' | 'data'> & { recordId: string; data: string }>
+    return rows.map((row) => publicEvent({ ...row, data: JSON.parse(row.data) }))
+  }
+
+  /** 直接从已批量加载的事件、正文和会话行组装快照内的 Run 列表，消除逐 Run 的 ~10 条独立 SQL。 */
+  private hydrateSnapshotRuns(
+    sessionRow: typeof sessions.$inferSelect,
+    mappedSession: Session,
+    sessionKind: ReturnType<typeof parseSessionKey>['kind'],
+    selected: readonly RunRow[],
+    eventsByRun: ReadonlyMap<string, readonly RunEvent[]>,
+    contents: ContentIndex,
+  ): Run[] {
+    if (!selected.length) return []
+    const createdByRun = new Map<string, RunCreatedEventData | undefined>()
+    const inputRefs: string[] = []
+    for (const row of selected) {
+      const runEventsForRow = eventsByRun.get(row.id) ?? []
+      const created = runEventsForRow.find((event) => event.type === 'run.created')?.data as RunCreatedEventData | undefined
+      createdByRun.set(row.id, created)
+      if (created?.inputRef) inputRefs.push(created.inputRef)
+    }
+
+    const inboxByEventRef = new Map<string, InboxRow>()
+    if (inputRefs.length > 0) {
+      const uniqueRefs = [...new Set(inputRefs)]
+      const placeholders = uniqueRefs.map(() => '?').join(', ')
+      const inboxRows = this.sqlite.prepare(`SELECT ${inboxColumns} FROM channel_inbox_messages i
+        WHERE i.session_id = ? AND i.message_kind = 'text' AND i.event_id IN (${placeholders})`)
+        .all(sessionRow.id, ...uniqueRefs.map(conversationRecordId)) as InboxRow[]
+      for (const inbound of inboxRows) {
+        const ref = inbound.event_ref
+        if (!ref) continue
+        if (inboxByEventRef.has(ref)) {
+          throw storageConflict('Run input event has multiple channel sources', 'STORAGE_CONSISTENCY_ERROR')
+        }
+        inboxByEventRef.set(ref, inbound)
+      }
+    }
+
+    return selected.map((row) => {
+      const runEventsForRow = eventsByRun.get(row.id) ?? []
+      let modelTurns = 0
+      let result: string | null = null
+      let policy: RunAccessPolicy | undefined
+      let errorDetails: string | undefined
+      for (const event of runEventsForRow) {
+        if (event.type === 'model.request_started') {
+          const turn = (event.data as { turn?: unknown }).turn
+          if (typeof turn === 'number' && turn > modelTurns) modelTurns = turn
+        } else if (event.type === 'run.completed' && row.status === 'completed') {
+          const value = (event.data as RunCompletedEventData).result
+          result = typeof value === 'string' ? value : null
+        } else if (event.type === 'run.access_policy_changed') {
+          policy = (event.data as RunAccessPolicyChangedEventData).to
+        } else if (event.type === 'run.failed' && row.status === 'failed') {
+          errorDetails = (event.data as RunFailedEventData).errorDetails
+        }
+      }
+
+      const created = createdByRun.get(row.id)
+      const reference = created?.inputSourceRef
+      const input = reference ? contents.get(reference) : undefined
+      if (!input || input.runId !== row.id || input.role !== 'user') {
+        throw storageConflict('Run input is missing from conversation storage', 'STORAGE_CONSISTENCY_ERROR')
+      }
+
+      const inputRef = created?.inputRef
+      const inbound = inputRef ? inboxByEventRef.get(inputRef) : undefined
+      let execution: RunExecutionSnapshot
+      if (inbound) {
+        if (inbound.session_id !== sessionRow.id) {
+          throw storageConflict('Run inbound binding is invalid', 'CHANNEL_ROUTE_INVALID')
+        }
+        const claimed = this.inputs.get(inputRef!, sessionRow.id).record
+        if (claimed.webOrigin || claimed.state !== 'delivered' || claimed.delivery !== 'queue' || claimed.runId !== row.id) {
+          throw storageConflict('Run input event is not its creation source', 'CHANNEL_ROUTE_INVALID')
+        }
+        execution = this.channelExecution(inbound, sessionRow.sessionKey)
+      } else if (sessionKind === 'local') {
+        execution = { version: 1, runtimeKey: sessionRow.sessionKey, baseSessionKey: sessionRow.sessionKey, origin: { kind: 'local' } }
+      } else {
+        const claimed = inputRef ? this.inputs.get(inputRef, sessionRow.id).record : null
+        if (!claimed?.webOrigin || claimed.state !== 'delivered' || claimed.delivery !== 'queue' || claimed.runId !== row.id) {
+          throw storageConflict('Run source cannot be derived from its Session', 'CHANNEL_ROUTE_INVALID')
+        }
+        execution = { version: 1, runtimeKey: sessionRow.sessionKey, baseSessionKey: sessionRow.sessionKey, origin: claimed.webOrigin }
+      }
+      assertRunExecutionSessionBinding(execution, mappedSession)
+
+      return {
+        ...mapRun(row, this.agentId),
+        modelTurns,
+        input: input.content,
+        ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+        ...(input.references?.length ? { references: input.references } : {}),
+        execution,
+        result,
+        ...(policy ? { effectiveAccessPolicy: policy } : {}),
+        ...(errorDetails ? { errorDetails } : {}),
+      }
+    })
   }
 
   /** 从请求登记事件派生轮数与运行结果；统计观察缺失不影响执行恢复。 */
@@ -2024,13 +2286,15 @@ export class SqliteAgentStore {
   }
 
   /** 从原始来源与 SessionKey 派生执行身份，校验所属 Agent，不使用当前配置替换历史事实。 */
-  private channelExecution(source: InboxRow): Extract<RunExecutionSnapshot, { origin: { kind: 'channel' } }> {
+  private channelExecution(source: InboxRow, sessionKeyOverride?: string): Extract<RunExecutionSnapshot, { origin: { kind: 'channel' } }> {
     const peer = { kind: source.peer_kind, id: source.peer_id }
     let route: ReturnType<typeof restoreChannelRoute>
     try {
+      const sessionKey = sessionKeyOverride ??
+        (this.sqlite.prepare('SELECT session_key FROM sessions WHERE id = ?').get(source.session_id) as { session_key: string } | undefined)?.session_key ?? ''
       route = restoreChannelRoute(this.agentId, {
         channelType: source.channel_type, accountId: source.account_id,
-        sessionKey: (this.sqlite.prepare('SELECT session_key FROM sessions WHERE id = ?').get(source.session_id) as { session_key: string } | undefined)?.session_key ?? '', peer,
+        sessionKey, peer,
       })
     } catch { throw storageConflict('Channel source has an invalid original route', 'CHANNEL_ROUTE_INVALID') }
     return {

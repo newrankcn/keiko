@@ -296,6 +296,7 @@ async function createEventStreamFixture(options?: {
   return {
     app,
     facade,
+    inputsService,
     principal,
     issueTicket,
     getTicket,
@@ -517,5 +518,59 @@ describe('控制面多路复用 WebSocket（/v1/events/tickets + /v1/streams/eve
     expect(res.headers['x-accel-buffering']).toBe('no')
     expect(res.headers['x-content-type-options']).toBe('nosniff')
     expect(res.body).toContain('event: run.completed')
+  })
+
+  it('纯流式 delta 批次仅触发事件增量拉取，不重查 session、inputQueue 或 currentTaskGroup', async () => {
+    const fx = await createEventStreamFixture()
+    const session = await fx.createSession('sess-delta-fast', 'Delta 快路径')
+    const client = await fx.connect(await fx.getTicket())
+    await vi.waitFor(() => expect(client.messages).toContainEqual({ type: 'ready' }))
+
+    client.send({ type: 'subscribe', subId: 's1', channel: 'session', sessionId: session.id })
+    await vi.waitFor(() => {
+      expect(client.messages).toContainEqual(expect.objectContaining({ type: 'event', subId: 's1', event: 'session.snapshot' }))
+    })
+
+    const run = await fx.startRun(session, 'run-delta', '2026-01-01T00:05:00.000Z')
+    await vi.waitFor(() => {
+      expect(client.messages).toContainEqual(expect.objectContaining({
+        type: 'event', subId: 's1', event: 'run.event',
+        data: expect.objectContaining({ runId: run.id, type: 'run.created' }),
+      }))
+    })
+
+    const getSessionSpy = vi.spyOn(fx.facade, 'getSession')
+    const getTaskGroupSpy = vi.spyOn(fx.facade, 'getCurrentTaskGroup')
+    fx.inputsService?.snapshot.mockClear()
+
+    // 连续推送纯 text_delta 与 reasoning_delta 批次
+    await fx.facade.appendEvents([
+      { runId: run.id, seq: 0, type: 'model.reasoning_delta', timestamp: '2026-01-01T00:05:01.000Z', data: { delta: '思考' } },
+      { runId: run.id, seq: 0, type: 'model.text_delta', timestamp: '2026-01-01T00:05:02.000Z', data: { delta: '回答' } },
+    ])
+
+    await vi.waitFor(() => {
+      const deltaEvents = client.messages.filter(
+        (m) => m.type === 'event' && m.subId === 's1' && m.event === 'run.event' &&
+          (m.data.type === 'model.reasoning_delta' || m.data.type === 'model.text_delta'),
+      )
+      expect(deltaEvents).toHaveLength(2)
+    })
+
+    expect(fx.inputsService?.snapshot).not.toHaveBeenCalled()
+    expect(getSessionSpy).not.toHaveBeenCalled()
+    expect(getTaskGroupSpy).not.toHaveBeenCalled()
+
+    // 非 delta 变更仍须同步控制面（队列快照与会话状态）
+    fx.bumpInputQueue()
+    await vi.waitFor(() => {
+      expect(client.messages).toContainEqual(expect.objectContaining({
+        type: 'event', subId: 's1', event: 'session.inputs',
+        data: expect.objectContaining({ revision: 2 }),
+      }))
+    })
+    expect(fx.inputsService?.snapshot).toHaveBeenCalledTimes(1)
+    expect(getSessionSpy).toHaveBeenCalledTimes(1)
+    expect(getTaskGroupSpy).toHaveBeenCalledTimes(1)
   })
 })

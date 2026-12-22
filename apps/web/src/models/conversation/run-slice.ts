@@ -1,9 +1,121 @@
 import type { StateCreator } from 'zustand/vanilla'
-import type { Run, Approval, RunEvent, RunQuestion, SessionMode, SessionTaskGroup, TaskGroupUpdatedEventData } from '@keiko/protocol/domain'
+import type { Run, Approval, RunEvent, RunQuestion, SessionMode, SessionTaskGroup, TaskGroupUpdatedEventData, WebReplyStatus } from '@keiko/protocol/domain'
 import { isRunTerminalStatus } from '@keiko/protocol/domain'
 import { reduceConversationEvent } from '@keiko/protocol/gateway'
 import type { SessionPerformance, ConversationContextUsage, ConversationRunView, ConversationSnapshot } from '@keiko/protocol/gateway'
 import type { AppStore } from '../workspace/app-store.js'
+
+/** 标记已由服务端快照权威投影的视图，终态快照合并时可走 O(1) 引用复用快路径。 */
+const serverProjectedViews = new WeakSet<ConversationRunView>()
+
+function isSameReply(a: WebReplyStatus | undefined, b: WebReplyStatus | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.runId === b.runId &&
+    a.inboxId === b.inboxId &&
+    a.channelType === b.channelType &&
+    a.accountId === b.accountId &&
+    a.peer.kind === b.peer.kind &&
+    a.peer.id === b.peer.id &&
+    a.status === b.status
+  )
+}
+
+/** 结构化比对两个 Run 展示视图是否等价，避免对大型工具输出和 diff patch 执行 JSON.stringify。 */
+export function isSameConversationRunView(
+  prior: ConversationRunView | undefined,
+  incoming: ConversationRunView,
+): boolean {
+  if (!prior) return false
+  if (prior === incoming) return true
+  if (prior.lastEventSeq !== incoming.lastEventSeq) return false
+  if (
+    prior.run.status !== incoming.run.status ||
+    prior.run.updatedAt !== incoming.run.updatedAt ||
+    prior.run.errorReason !== incoming.run.errorReason ||
+    prior.run.result !== incoming.run.result ||
+    !isSameReply(prior.reply, incoming.reply)
+  ) {
+    return false
+  }
+  // 终态且源于服务端权威快照的 Run 仅 reply 可能后续更新，标量一致即可 O(1) 复用引用。
+  if (
+    serverProjectedViews.has(prior) &&
+    isRunTerminalStatus(prior.run.status) &&
+    isRunTerminalStatus(incoming.run.status)
+  ) {
+    return true
+  }
+  if (
+    prior.run.modelTurns !== incoming.run.modelTurns ||
+    prior.run.input !== incoming.run.input ||
+    prior.run.errorDetails !== incoming.run.errorDetails ||
+    prior.run.effectiveAccessPolicy?.mode !== incoming.run.effectiveAccessPolicy?.mode ||
+    prior.interruptedText !== incoming.interruptedText ||
+    prior.compactionAttemptId !== incoming.compactionAttemptId ||
+    prior.pendingApproval?.id !== incoming.pendingApproval?.id ||
+    prior.pendingApproval?.status !== incoming.pendingApproval?.status ||
+    prior.pendingApproval?.decision !== incoming.pendingApproval?.decision ||
+    prior.pendingQuestion?.id !== incoming.pendingQuestion?.id ||
+    prior.pendingQuestion?.status !== incoming.pendingQuestion?.status ||
+    prior.pendingQuestion?.resolvedAt !== incoming.pendingQuestion?.resolvedAt ||
+    prior.retry?.phase !== incoming.retry?.phase ||
+    prior.retry?.attempt !== incoming.retry?.attempt ||
+    prior.retry?.maxAttempts !== incoming.retry?.maxAttempts ||
+    prior.retry?.delayMs !== incoming.retry?.delayMs ||
+    prior.messages.length !== incoming.messages.length ||
+    prior.blocks.length !== incoming.blocks.length ||
+    prior.tools.length !== incoming.tools.length ||
+    prior.questions.length !== incoming.questions.length
+  ) {
+    return false
+  }
+  for (let i = 0; i < prior.messages.length; i += 1) {
+    const a = prior.messages[i]!
+    const b = incoming.messages[i]!
+    if (a.id !== b.id || a.role !== b.role || a.content !== b.content || a.createdAt !== b.createdAt) {
+      return false
+    }
+  }
+  for (let i = 0; i < prior.blocks.length; i += 1) {
+    const a = prior.blocks[i]!
+    const b = incoming.blocks[i]!
+    if (a.id !== b.id || a.type !== b.type) return false
+    if (a.type === 'text' || a.type === 'reasoning') {
+      if (b.type !== a.type || a.provisional !== b.provisional || a.text !== b.text || a.messageId !== b.messageId) {
+        return false
+      }
+    } else if (a.type === 'tool') {
+      if (b.type !== 'tool' || a.toolCallId !== b.toolCallId) return false
+    } else if (a.type === 'skill') {
+      if (b.type !== 'skill' || a.bundleId !== b.bundleId || a.name !== b.name) return false
+    } else if (b.type !== 'user' || a.messageId !== b.messageId) {
+      return false
+    }
+  }
+  for (let i = 0; i < prior.tools.length; i += 1) {
+    const a = prior.tools[i]!
+    const b = incoming.tools[i]!
+    if (
+      a.toolCallId !== b.toolCallId ||
+      a.status !== b.status ||
+      a.updatedAt !== b.updatedAt ||
+      a.finishedEventSeq !== b.finishedEventSeq ||
+      a.errorCode !== b.errorCode ||
+      a.result?.status !== b.result?.status ||
+      a.result?.durationMs !== b.result?.durationMs
+    ) {
+      return false
+    }
+  }
+  for (let i = 0; i < prior.questions.length; i += 1) {
+    const a = prior.questions[i]!
+    const b = incoming.questions[i]!
+    if (a.id !== b.id || a.status !== b.status || a.resolvedAt !== b.resolvedAt) return false
+  }
+  return true
+}
 
 /** 会话切换时一并清理展示快照与执行入口，禁止显示上一会话的缓冲事件。 */
 export const EMPTY_RUN_STATE = {
@@ -53,11 +165,16 @@ export const createRunSlice: StateCreator<AppStore, [], [], RunSlice> = (set) =>
     const previous = sameSession ? state.conversationRuns : []
     const byId = new Map(previous.map((view) => [view.run.id, view]))
     for (const incoming of snapshot.runs) {
+      serverProjectedViews.add(incoming)
       const prior = byId.get(incoming.run.id)
       if (prepend && prior) continue
       // 未改变的历史保持引用，流式刷新不触发整页 Markdown 重解析。
-      byId.set(incoming.run.id, prior?.lastEventSeq === incoming.lastEventSeq &&
-        JSON.stringify(prior) === JSON.stringify(incoming) ? prior : incoming)
+      if (prior && isSameConversationRunView(prior, incoming)) {
+        if (isRunTerminalStatus(prior.run.status)) serverProjectedViews.add(prior)
+        byId.set(incoming.run.id, prior)
+      } else {
+        byId.set(incoming.run.id, incoming)
+      }
     }
     let currentTaskGroup = prepend && sameSession ? state.currentTaskGroup : (snapshot.currentTaskGroup ?? null)
     for (const event of replay) {
@@ -89,12 +206,23 @@ export const createRunSlice: StateCreator<AppStore, [], [], RunSlice> = (set) =>
       ...executionState(views) }
   }),
   applyRunEvents: (events) => set((state) => {
-    if (state.conversationSessionId !== state.currentSessionId) return state
+    if (state.conversationSessionId !== state.currentSessionId || !events.length) return state
+    const firstRunId = events[0]!.runId
+    let multiRunIds: Set<string> | null = null
+    for (let i = 1; i < events.length; i += 1) {
+      const id = events[i]!.runId
+      if (id !== firstRunId) {
+        multiRunIds ??= new Set([firstRunId])
+        multiRunIds.add(id)
+      }
+    }
     let changed = false
     let currentTaskGroup = state.currentTaskGroup
     const views = state.conversationRuns.map((view) => {
+      if (multiRunIds ? !multiRunIds.has(view.run.id) : view.run.id !== firstRunId) return view
       let current = view
       for (const event of events) {
+        if (event.runId !== current.run.id) continue
         const next = reduceConversationEvent(current, event)
         if (next !== current) {
           changed = true

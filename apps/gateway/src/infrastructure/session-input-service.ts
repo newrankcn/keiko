@@ -84,13 +84,13 @@ export class SessionInputService implements SessionInputRuntimePort {
   /** HTTP 订阅也能查看外部会话中的 Web 排队项和最近的同步回执。 */
   async snapshot(sessionId: string, allowChannel = false): Promise<SessionInputSnapshot> {
     return this.withSession(sessionId, (session, repository) =>
-      repository.snapshot(session.id, parseSessionKey(session.sessionKey).kind !== 'local'), false, allowChannel)
+      repository.snapshot(session.id, parseSessionKey(session.sessionKey).kind !== 'local'), false, allowChannel, undefined, true)
   }
 
   /** 只返回当前会话内仍有权投递的目标；客户端不提交平台地址。 */
   async replyTargets(sessionId: string, operatorId: string): Promise<readonly WebReplyTarget[]> {
     return this.withSession(sessionId, (session) =>
-      this.channelMessages?.webReplyTargets(session.agentId, session.id, operatorId) ?? [], false, true)
+      this.channelMessages?.webReplyTargets(session.agentId, session.id, operatorId) ?? [], false, true, undefined, true)
   }
 
   /** 外部会话由 HTTP 入口传入已认证的来源，目标复核与入队共享写事务。 */
@@ -181,7 +181,7 @@ export class SessionInputService implements SessionInputRuntimePort {
       const record = repository.get(ref, run.sessionId).record
       if (record.runId !== runId || record.delivery !== 'steer' || record.state !== 'dispatching') throw busy('引导消息已变化')
       return record
-    }, false, true, run.agentId)
+    }, false, true, run.agentId, true)
   }
 
   async release(runId: string, ref: string): Promise<void> {
@@ -272,23 +272,36 @@ export class SessionInputService implements SessionInputRuntimePort {
     }
   }
 
-  /** 只有已核验的 Web 入口及内部调度可以操作渠道会话，扩展入口仍按本地会话校验。 */
+  /**
+   * 只有已核验的 Web 入口及内部调度可以操作渠道会话，扩展入口仍按本地会话校验。
+   * 纯只读查询使用 deferred 事务且跳过修订号轮询与提交广播，避免与流式写入争抢 SQLite 写锁。
+   */
   private async withSession<T>(sessionId: string, operation: (session: Session, repository: SqliteSessionInputs) => T,
-    writable = true, allowChannel = false, agentId?: string): Promise<T> {
+    writable = true, allowChannel = false, agentId?: string, readOnly = false): Promise<T> {
     return this.coordinator.withAdmission(async () => {
-      if (writable) this.coordinator.assertAdmissionHealthy()
+      if (writable && !readOnly) this.coordinator.assertAdmissionHealthy()
       const session = await this.store.assertSessionUsableWithinAdmission(sessionId, agentId)
       const parts = parseSessionKey(session.sessionKey)
       if (!allowChannel && parts.kind !== 'local') throw Object.assign(new Error('外部渠道会话不能追加本地输入'), { code: 'SESSION_CHANNEL_MISMATCH' })
       const repository = this.repository(session.agentId)
+      const db = this.databases.getDatabase(session.agentId)
+      if (readOnly) {
+        return db.transaction(() => operation(session, repository)).deferred()
+      }
       const before = repository.queue(sessionId)?.revision ?? 0
-      const result = this.databases.getDatabase(session.agentId).transaction(() => operation(session, repository)).immediate()
+      const result = db.transaction(() => operation(session, repository)).immediate()
       if (this.started && !this.closing && (writable || parts.kind === 'local')) {
         this.watchAgent(session.agentId)
         if (repository.hasDispatchableInput(sessionId)) this.watched.get(session.agentId)!.add(sessionId)
         else this.watched.get(session.agentId)!.delete(sessionId)
       }
-      if ((repository.queue(sessionId)?.revision ?? 0) !== before) this.store.notifyEventsCommitted(session.agentId)
+      if ((repository.queue(sessionId)?.revision ?? 0) !== before) {
+        this.store.notifyEventsCommitted(session.agentId, {
+          affectsOverview: true,
+          sessionIds: new Set([sessionId]),
+          deltasOnly: false,
+        })
+      }
       return result
     })
   }

@@ -1,17 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import type { TelemetryAttributes, TelemetrySpan } from '@keiko/protocol'
-import { ModelStatisticsAccumulator } from '../src/infrastructure/telemetry/model-statistics.js'
+import { MODEL_PERFORMANCE_WINDOW, ModelStatisticsAccumulator } from '../src/infrastructure/telemetry/model-statistics.js'
 
 interface SpanOptions {
   spanId: string
   name?: 'keiko.model.request' | 'keiko.model.compaction'
   statusCode?: TelemetrySpan['statusCode']
+  startSeconds?: number
   endSeconds?: number | null
   attributes?: TelemetryAttributes
 }
 
 function createModelSpan(options: SpanOptions): TelemetrySpan {
-  const endSeconds = options.endSeconds === undefined ? 1_700_000_010 : options.endSeconds
+  const startSeconds = options.startSeconds ?? 1_700_000_000
+  const endSeconds = options.endSeconds === undefined ? startSeconds + 10 : options.endSeconds
   return {
     version: 1,
     context: {
@@ -23,7 +25,7 @@ function createModelSpan(options: SpanOptions): TelemetrySpan {
     name: options.name ?? 'keiko.model.request',
     kind: 'CLIENT',
     statusCode: options.statusCode ?? 'UNSET',
-    startTime: [1_700_000_000, 0],
+    startTime: [startSeconds, 0],
     endTime: endSeconds === null ? null : [endSeconds, 0],
     duration: [10, 0],
     resource: { attributes: {} },
@@ -145,5 +147,89 @@ describe('ModelStatisticsAccumulator', () => {
     const stats = accumulator.finish()
     expect(stats.performance.averageFirstTokenMs).toBe(600)
     expect(stats.performance.tokensPerSecond).toBe(100)
+  })
+
+  it('performance 仅统计最近 20 次有效成功请求，而 contextUsage 保留全窗口累计', () => {
+    const accumulator = new ModelStatisticsAccumulator('main', 'sess_1', 'provider/model-a')
+    expect(MODEL_PERFORMANCE_WINDOW).toBe(20)
+
+    // 先写入 5 条早期较慢样本（t = 1..5，首字 5000ms，输出 100 token / 10s = 10 tok/s）
+    for (let i = 1; i <= 5; i += 1) {
+      accumulator.add(createModelSpan({
+        spanId: String(i).padStart(16, '0'),
+        startSeconds: 1_700_000_000 + i * 10,
+        endSeconds: 1_700_000_000 + i * 10 + 5,
+        attributes: {
+          'gen_ai.usage.input_tokens': 100,
+          'keiko.model.cache_read_tokens': 50,
+          'keiko.model.cache_write_tokens': 0,
+          'gen_ai.usage.output_tokens': 100,
+          'keiko.model.first_token_ms': 5000,
+          'keiko.model.request_duration_ms': 10_000,
+          'keiko.model.total_tokens': 200,
+        },
+      }))
+    }
+
+    // 再乱序写入 20 条较新较快样本（t = 6..25，首字 500ms，输出 200 token / 2s = 100 tok/s）
+    const recentOrder = Array.from({ length: 20 }, (_, idx) => 25 - idx)
+    for (const seq of recentOrder) {
+      accumulator.add(createModelSpan({
+        spanId: String(seq).padStart(16, '0'),
+        startSeconds: 1_700_000_000 + seq * 10,
+        endSeconds: 1_700_000_000 + seq * 10 + 2,
+        attributes: {
+          'gen_ai.usage.input_tokens': 100,
+          'keiko.model.cache_read_tokens': 80,
+          'keiko.model.cache_write_tokens': 0,
+          'gen_ai.usage.output_tokens': 200,
+          'keiko.model.first_token_ms': 500,
+          'keiko.model.request_duration_ms': 2_000,
+          'keiko.model.total_tokens': 300,
+        },
+      }))
+    }
+
+    const stats = accumulator.finish()
+    expect(stats.performance.averageFirstTokenMs).toBe(500)
+    expect(stats.performance.tokensPerSecond).toBe(100)
+    // contextUsage 保持保留期全量累计语义（25 次调用）
+    expect(stats.contextUsage.modelCalls).toBe(25)
+    expect(stats.contextUsage.totalInputTokens).toBe(25 * 100)
+    expect(stats.contextUsage.totalCacheReadTokens).toBe(5 * 50 + 20 * 80)
+  })
+
+  it('clone 复制的聚合器叠加未落盘样本时不污染原基线', () => {
+    const baseline = new ModelStatisticsAccumulator('main', 'sess_1', 'provider/model-a')
+    baseline.add(createModelSpan({
+      spanId: '0000000000000001',
+      startSeconds: 1_700_000_010,
+      attributes: {
+        'gen_ai.usage.output_tokens': 100,
+        'keiko.model.first_token_ms': 400,
+        'keiko.model.request_duration_ms': 1_000,
+      },
+    }))
+
+    const overlaid = baseline.clone()
+    overlaid.add(createModelSpan({
+      spanId: '0000000000000002',
+      startSeconds: 1_700_000_020,
+      attributes: {
+        'gen_ai.usage.output_tokens': 300,
+        'keiko.model.first_token_ms': 800,
+        'keiko.model.request_duration_ms': 1_000,
+      },
+    }))
+
+    const overlaidStats = overlaid.finish()
+    expect(overlaidStats.performance.averageFirstTokenMs).toBe(600)
+    expect(overlaidStats.performance.tokensPerSecond).toBe(200)
+    expect(overlaidStats.contextUsage.modelCalls).toBe(2)
+
+    const baselineStats = baseline.finish()
+    expect(baselineStats.performance.averageFirstTokenMs).toBe(400)
+    expect(baselineStats.performance.tokensPerSecond).toBe(100)
+    expect(baselineStats.contextUsage.modelCalls).toBe(1)
   })
 })

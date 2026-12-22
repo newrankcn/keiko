@@ -265,7 +265,8 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
       return
     }
     let disposed = false
-    let dirty = false
+    let dirtyEvents = false
+    let dirtyControl = false
     let draining = false
     let unsubscribe: (() => void) | undefined
     let cursor = afterId ?? '0'
@@ -294,17 +295,23 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
           if (disposed || closed || draining) return
           draining = true
           try {
-            while (dirty && !disposed && !closed) {
-              dirty = false
-              const currentSession = await deps.store.getSession(sessionId, session.agentId)
-              if (disposed || closed) return
-              if (!currentSession) {
-                send({ type: 'event', subId, event: 'session.deleted', data: { sessionId } })
-                removeSubscription(subId)
-                return
+            while ((dirtyEvents || dirtyControl) && !disposed && !closed) {
+              const syncControl = dirtyControl
+              dirtyEvents = false
+              dirtyControl = false
+
+              let currentSession: Awaited<ReturnType<typeof deps.store.getSession>> = null
+              if (syncControl) {
+                currentSession = await deps.store.getSession(sessionId, session.agentId)
+                if (disposed || closed) return
+                if (!currentSession) {
+                  send({ type: 'event', subId, event: 'session.deleted', data: { sessionId } })
+                  removeSubscription(subId)
+                  return
+                }
               }
 
-              // 1. 分批推进持久化 Run 事件游标（Run 终态不断流）
+              // 1. 分批推进持久化 Run 事件游标（Run 终态不断流）；纯流式 delta 唤醒只走此快速路径。
               while (!disposed && !closed) {
                 const events = await deps.store.getSessionEvents(sessionId, cursor, 100, session.agentId)
                 if (disposed || closed) return
@@ -314,6 +321,8 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
                 }
                 if (events.length < 100) break
               }
+
+              if (!syncControl || !currentSession) continue
 
               // 2. 差量同步待发送输入队列与渠道回执
               if (deps.inputs) {
@@ -352,9 +361,10 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
         }
 
         // 先注册监听，再捕获首帧快照与游标基线，避免建连窗口丢失已提交事件。
-        const wake = () => {
+        const wake = (notice?: { deltasOnly?: boolean }) => {
           if (disposed || closed) return
-          dirty = true
+          dirtyEvents = true
+          if (!notice?.deltasOnly) dirtyControl = true
           void drain()
         }
         unsubscribe = typeof deps.store.subscribeSessionEvents === 'function'
@@ -395,8 +405,8 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
         if (!snapshotSent) return
 
         // 若显式传入早于当前水位的 afterId，或快照捕获期间已有新提交，立即追平。
-        if (dirty || (afterId !== undefined && BigInt(afterId) < BigInt(latestRecordId))) {
-          dirty = true
+        if (dirtyEvents || dirtyControl || (afterId !== undefined && BigInt(afterId) < BigInt(latestRecordId))) {
+          dirtyEvents = true
           void drain()
         }
       } catch {

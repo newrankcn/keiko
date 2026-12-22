@@ -1,5 +1,5 @@
 import { isPlanModeOnlyRun, isRunTerminalStatus } from '@keiko/protocol/domain'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ContentReference, Run, WebReplyStatus, WebReplyTarget } from '@keiko/protocol/domain'
 import type { AgentSummary, ConversationRunView } from '@keiko/protocol/gateway'
 import { Bot, Loader2 } from 'lucide-react'
@@ -21,6 +21,11 @@ import {
   useMessageScroller,
 } from '../../ui/message-scroller.js'
 import { ConversationRun } from './ConversationRun.js'
+import {
+  useConversationRenderWindow,
+  type ConversationRenderWindow,
+  type TimelineWindowRow,
+} from './conversation-render-window.js'
 import { LocalConversationMessage } from './LocalConversationMessage.js'
 import { SelectionReferenceMenu } from './SelectionReferenceMenu.js'
 import type { PendingConversationInput } from './useConversationSubmission.js'
@@ -69,8 +74,75 @@ function MessageTimelineScrollSync({ sessionId, pendingInput }: { sessionId: str
   return null
 }
 
-/** 对话细粒度订阅执行快照；自动吸底、上滚脱离及历史前插由同一滚动容器处理。 */
-export function MessageTimeline({ sessionId, draftKey, promotingSessionId, pendingInput, isLoading, isLoadingHistory, loadingError,
+/** 保留外层 MessageScrollerItem 壳节点并按视口窗口按需挂载重型 Run 子树。 */
+const TimelineRunItem = memo(function TimelineRunItem({
+  row,
+  renderWindow,
+  pinned,
+  agentName,
+  reply,
+  onReply,
+  hideApproval,
+  onApprovalResolved,
+  onOpenFile,
+  onOpenFileChange,
+  editDisabled,
+  onContinue,
+  onResend,
+}: {
+  row: Extract<TimelineWindowRow, { view: ConversationRunView }>
+  renderWindow: ConversationRenderWindow
+  pinned: boolean
+  agentName: string
+  reply?: WebReplyStatus
+  onReply?: (target: WebReplyTarget) => void
+  hideApproval: boolean
+  onApprovalResolved: () => void
+  onOpenFile: (href: string, run: Run) => void
+  onOpenFileChange: (path: string, views: readonly ConversationRunView[]) => void
+  editDisabled: boolean
+  onContinue?: (run: Run) => Promise<boolean>
+  onResend?: (run: Run, input: string, references: readonly ContentReference[]) => Promise<boolean>
+}) {
+  const subscribe = useCallback(
+    (listener: () => void) => renderWindow.subscribe(row.key, listener),
+    [renderWindow, row.key],
+  )
+  const getSnapshot = useCallback(
+    () => pinned || renderWindow.isMounted(row.key),
+    [pinned, renderWindow, row.key],
+  )
+  const mounted = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  const attachRef = useCallback((node: HTMLDivElement | null) => {
+    renderWindow.register(row.key, node)
+  }, [renderWindow, row.key])
+  const placeholderHeight = mounted ? 0 : renderWindow.getPlaceholderHeight(row)
+
+  return (
+    <MessageScrollerItem ref={attachRef} messageId={row.key}>
+      {mounted ? (
+        <ConversationRun
+          view={row.view}
+          agentName={agentName}
+          reply={reply}
+          onReply={onReply}
+          hideApproval={hideApproval}
+          onApprovalResolved={onApprovalResolved}
+          onOpenFile={onOpenFile}
+          onOpenFileChange={onOpenFileChange}
+          editDisabled={editDisabled}
+          onContinue={onContinue}
+          onResend={onResend}
+        />
+      ) : (
+        <div aria-hidden="true" style={{ height: placeholderHeight }} />
+      )}
+    </MessageScrollerItem>
+  )
+})
+
+/** 对话细粒度订阅执行快照；自动吸底、上滚脱离、历史前插与视口窗口化由同一滚动容器协作处理。 */
+export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftKey, promotingSessionId, pendingInput, isLoading, isLoadingHistory, loadingError,
   replies, replyTargets, onReplyTo, onLoadHistory, onRetry, onApprovalResolved, onOpenFile, onOpenFileChange,
   currentAgent, hideApproval, canEditMessages, onAddReference, onRetrySend, onResend, onContinue }: MessageTimelineProps) {
   const storedSessionId = useStore(appStore, (state) => state.conversationSessionId)
@@ -96,8 +168,10 @@ export function MessageTimeline({ sessionId, draftKey, promotingSessionId, pendi
   const addresses = useMemo(() => new Set(replyTargets?.map(replyAddress)), [replyTargets])
   const deliveryByRun = useMemo(() => new Map(replies?.map((item) => [item.runId, item] as const)), [replies])
   const viewport = useRef<HTMLDivElement>(null)
+  const { renderWindow, attachViewport, pinnedIds } = useConversationRenderWindow(viewport, rows)
   const agentName = currentAgent?.name || currentAgent?.id || 'Keiko'
   const editableRun = canEditMessages && runs.every((view) => isRunTerminalStatus(view.run.status)) ? runs.at(-1) : undefined
+  const interactionsDisabled = isLoading || Boolean(loadingError) || Boolean(pendingInput)
   // 本地气泡已经出现时不额外插入加载状态；延迟图标避免快速切换空会话时闪现。
   const awaitingInitialLoad = isLoading && !rows.length
   const [showLoadingSpinner, setShowLoadingSpinner] = useState(false)
@@ -110,7 +184,7 @@ export function MessageTimeline({ sessionId, draftKey, promotingSessionId, pendi
   return (
     <MessageScrollerProvider autoScroll defaultScrollPosition="end" scrollEdgeThreshold={48}>
       <MessageScroller>
-        <MessageScrollerViewport ref={viewport} aria-label="对话消息" preserveScrollOnPrepend className="conversation-scroll-viewport px-4 pt-6">
+        <MessageScrollerViewport ref={attachViewport} aria-label="对话消息" preserveScrollOnPrepend className="conversation-scroll-viewport px-4 pt-6">
           <div className="mx-auto max-w-[780px] space-y-6">
             {loadingError && <div role="alert" className="flex items-center justify-between gap-3 rounded-2xl border border-destructive/30 bg-destructive-muted p-3.5 text-[12px] text-destructive">
               <span className="min-w-0 break-words">{loadingError}</span><Button variant="outline" size="sm" onClick={onRetry}>重试</Button>
@@ -135,16 +209,26 @@ export function MessageTimeline({ sessionId, draftKey, promotingSessionId, pendi
                 </MessageScrollerItem>
                 const { view } = row
                 const editable = view === editableRun && view.origin?.kind === 'local'
-                return <MessageScrollerItem key={row.key} messageId={row.key}>
-                  <ConversationRun view={view} agentName={agentName}
+                const canReply = Boolean(view.origin?.kind === 'channel' && addresses.has(replyAddress(view.origin)) && onReplyTo)
+                return (
+                  <TimelineRunItem
+                    key={row.key}
+                    row={row}
+                    renderWindow={renderWindow}
+                    pinned={pinnedIds.has(row.key)}
+                    agentName={agentName}
                     reply={deliveryByRun.get(view.run.id) ?? view.reply}
-                    onReply={view.origin?.kind === 'channel' && addresses.has(replyAddress(view.origin)) ? onReplyTo : undefined}
-                    hideApproval={hideApproval} onApprovalResolved={onApprovalResolved} onOpenFile={onOpenFile} onOpenFileChange={onOpenFileChange}
-                    editDisabled={isLoading || Boolean(loadingError) || Boolean(pendingInput)}
+                    onReply={canReply ? onReplyTo : undefined}
+                    hideApproval={hideApproval}
+                    onApprovalResolved={onApprovalResolved}
+                    onOpenFile={onOpenFile}
+                    onOpenFileChange={onOpenFileChange}
+                    editDisabled={editable || canReply ? interactionsDisabled : false}
                     onContinue={editable && view.run.input.trim() !== '/compact' && !isPlanModeOnlyRun(view.run) &&
                       (view.run.status === 'failed' || view.run.status === 'cancelled') ? onContinue : undefined}
-                    onResend={editable ? onResend : undefined} />
-                </MessageScrollerItem>
+                    onResend={editable ? onResend : undefined}
+                  />
+                )
               })}
             </MessageScrollerContent>
           </div>
@@ -155,4 +239,4 @@ export function MessageTimeline({ sessionId, draftKey, promotingSessionId, pendi
       <MessageTimelineScrollSync sessionId={sessionId} pendingInput={pendingInput} />
     </MessageScrollerProvider>
   )
-}
+})
