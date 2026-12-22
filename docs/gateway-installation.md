@@ -46,7 +46,7 @@ Windows 使用新脚本：
 powershell.exe -NoProfile -File scripts/distribution/install.ps1 -Version <完整服务版本> -DataRoot C:\KeikoData
 ```
 
-脚本支持渠道、预置源及显式下载源，Unix 为 `--channel` / `--source` / `--registry`，Windows 为 `-Channel` / `-Source` / `-Registry`（`--source` 与 `--registry` 互斥）。通道默认 `stable`，官方内置两个预置发行源：`github`（`https://github.com/newrankcn/keiko/releases/`）与 `newrankcn`（国内阿里云 OSS 镜像，`https://niop-github-obj.newrank.cn/keiko/releases/`）。GitHub Releases 分发的脚本默认源为 `github`，阿里云 OSS 镜像分发的 `install.sh` / `install.ps1` 默认源为 `newrankcn`（国内环境全程无需访问 GitHub）；两份脚本均支持通过 `--source` / `-Source`（或环境变量 `KEIKO_SOURCE`）在双源间显式覆写，也兼容通过 `--registry` / `KEIKO_REGISTRY` 传入预设名或任意同构静态 HTTPS 镜像根。`--cli-only` / `-CliOnly` 只登记程序和命令，不注册或启动服务。安装目录默认 Linux `~/.local/share/keiko-service`、macOS `~/Library/Application Support/KeikoService`、Windows `%LOCALAPPDATA%/KeikoService`；业务数据独立保留。
+脚本支持渠道、预置源及显式下载源，Unix 为 `--channel` / `--source` / `--registry`，Windows 为 `-Channel` / `-Source` / `-Registry`（`--source` 与 `--registry` 互斥）。通道默认 `stable`，官方内置两个预置发行源：`github`（`https://github.com/newrankcn/keiko/releases/`）与 `newrankcn`（国内阿里云 OSS 镜像，`https://niop-github-obj.newrank.cn/keiko/releases/`）。通用安装脚本统一由 GitHub 分发（默认源为 `github`），需要从国内阿里云 OSS 镜像下载安装包时，只需在执行脚本时传入 `--source newrankcn` / `-Source newrankcn`（或环境变量 `KEIKO_SOURCE=newrankcn`），也兼容通过 `--registry` / `KEIKO_REGISTRY` 传入预设名或任意同构静态 HTTPS 镜像根。`--cli-only` / `-CliOnly` 只登记程序和命令，不注册或启动服务。安装目录默认 Linux `~/.local/share/keiko-service`、macOS `~/Library/Application Support/KeikoService`、Windows `%LOCALAPPDATA%/KeikoService`；业务数据独立保留。
 
 安装器核对原始归档的大小和 SHA-256，检查归档路径及类型，并解压到私有目录。安装时核对落盘文件清单及元数据，启动时核对版本和核心入口。完整包的资源预检实际执行随包 `rg --version`。安装锁、进程身份和进程组协调失败保留原错误码；工具检查失败显示具体路径及脱敏原因。若随包 rg 或独立资源预检成功、安装时失败，应检查安装事务中的子进程调用，不能仅凭旧版“rg 路径不可执行或版本不兼容”提示认定工具损坏或清空业务数据。短命子进程登记与退出清理已在源码分开，尚未运行验收；既有完整包须重新构建分发后才包含修复。
 
@@ -144,16 +144,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Channel beta
 ```
 
-维护者完成 [GitHub Releases 发布](./build-and-release.md#oss-本地导出) 或自建静态镜像部署后，可通过以下通用安装脚本下载并安装新版完整服务包（无需访问私有代码仓库或配置 npm 私服认证）：
+维护者完成 [GitHub Releases 发布](./build-and-release.md#oss-本地导出) 或自建静态镜像部署后，可通过以下通用安装脚本（统一从 GitHub 获取）下载并安装新版完整服务包；国内环境建议附加 `--source newrankcn` / `-Source newrankcn` 从阿里云 OSS 镜像加速下载产物：
 
 ```bash
 curl -fL https://github.com/newrankcn/keiko/releases/download/channels/install.sh -o install-keiko.sh
 bash install-keiko.sh --channel stable
+# 使用国内阿里云 OSS 镜像安装预发布通道（如 alpha）：
+bash install-keiko.sh --source newrankcn --channel alpha
 ```
 
 ```powershell
 Invoke-WebRequest -Uri https://github.com/newrankcn/keiko/releases/download/channels/install.ps1 -OutFile install-keiko.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-keiko.ps1 -Channel stable
+# 使用国内阿里云 OSS 镜像：
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-keiko.ps1 -Source newrankcn -Channel stable
 ```
 
 如使用历史 SEA 脚本（根 `scripts/install.sh` / `scripts/install.ps1`），因不再内置私有默认源，需显式传入 `--registry <https-registry-url>` 或设置 `KEIKO_REGISTRY`。两份新版脚本默认指向 GitHub Releases（`https://github.com/newrankcn/keiko/releases/`），也可通过 `--registry` / `-Registry` 切换到任意兼容静态镜像根；后续 `keiko update` 沿用安装记录中的来源。
