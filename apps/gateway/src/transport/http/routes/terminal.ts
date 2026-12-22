@@ -170,10 +170,10 @@ export function registerTerminalRoutes(app: FastifyInstance, deps: TerminalDepen
     reply.header('Cache-Control', 'no-store')
     return { ticket }
   })
-  app.get('/v1/terminal/stream', {
+  const streamRouteOptions = {
     websocket: true,
     config: { ticketUpgrade: true, authenticatedOnly: true },
-    preHandler: async request => {
+    preHandler: async (request: FastifyRequest) => {
       if (!request.ws) return
       const origin = requireStreamOrigin(request, deps.allowedOrigins)
       const offered = request.headers['sec-websocket-protocol']?.split(',').map(item => item.trim())
@@ -192,14 +192,18 @@ export function registerTerminalRoutes(app: FastifyInstance, deps: TerminalDepen
       if (active.size >= MAX_TERMINALS) refuse('TERMINAL_LIMIT')
       upgrades.set(request, grant)
     },
-  }, (socket, request) => {
+  } as const
+  const streamRouteHandler = (socket: WebSocket, request: FastifyRequest) => {
     const grant = upgrades.get(request)
     upgrades.delete(request)
     if (!grant || active.size >= MAX_TERMINALS || !grant.authorize()) return socket.terminate()
     active.set(socket, grant)
     socket.once('close', () => active.delete(socket))
     attachTerminal(socket, grant)
-  })
+  }
+  // 统一 /v1/streams/ 前缀主路径，保留旧 /v1/terminal/stream 向后兼容。
+  app.get('/v1/streams/terminal', streamRouteOptions, streamRouteHandler)
+  app.get('/v1/terminal/stream', streamRouteOptions, streamRouteHandler)
   return token => {
     for (const [key, grant] of pending) if (grant.token === token) pending.delete(key)
     for (const [socket, grant] of active) if (grant.token === token) socket.terminate()

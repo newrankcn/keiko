@@ -16,6 +16,7 @@ import {
   type AuthService,
 } from '../../infrastructure/rbac/auth-service.js'
 import { registerAuthRoutes } from './routes/auth.js'
+import { registerEventStreamRoutes } from './routes/event-stream.js'
 import { registerRbacRoutes } from './routes/rbac.js'
 
 declare module 'fastify' {
@@ -57,7 +58,7 @@ import type {
 } from '@keiko/protocol'
 import { normalizeAgentId } from '@keiko/protocol'
 import type { GatewayAccessSettings, GatewayStatusResponse, UpdateAgentAccessModeInput } from '@keiko/protocol/gateway'
-import { BROWSER_CONTROL_MAX_BYTES, BROWSER_STREAM_PROTOCOL, TERMINAL_PROTOCOL, GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, parseGatewayAccessSettings } from '@keiko/protocol/gateway'
+import { BROWSER_CONTROL_MAX_BYTES, BROWSER_STREAM_PROTOCOL, EVENT_STREAM_PROTOCOL, TERMINAL_PROTOCOL, GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, parseGatewayAccessSettings } from '@keiko/protocol/gateway'
 import type { WorkspaceService } from '@keiko/workspace'
 import { isAllowedOrigin } from './security.js'
 import { registerGatewayResponses } from './response.js'
@@ -213,6 +214,7 @@ function createDefaultGatewayStatus(deps: Pick<
     capabilities: [
       'runs',
       'sse',
+      'event-stream-ws',
       'approvals',
       ...(deps.vault ? ['secret-vault' as const] : []),
       ...(deps.authService ? ['user-auth' as const] : []),
@@ -273,19 +275,18 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
   }
 
   const terminalAuth = requireAuth ? deps.authService : undefined
-  if (deps.managedBrowser || terminalAuth) {
-    await app.register(websocket, {
-      options: { maxPayload: BROWSER_CONTROL_MAX_BYTES, perMessageDeflate: false,
-        handleProtocols: protocols => protocols.has(TERMINAL_PROTOCOL) ? TERMINAL_PROTOCOL
-          : protocols.has(BROWSER_STREAM_PROTOCOL) ? BROWSER_STREAM_PROTOCOL : false },
-      errorHandler: (_error, socket) => socket.terminate(),
-      preClose: async () => {
-        deps.managedBrowser?.beginDrain()
-        for (const socket of app.websocketServer.clients) socket.terminate()
-        await new Promise<void>((resolve, reject) => app.websocketServer.close(error => error ? reject(error) : resolve()))
-      },
-    })
-  }
+  await app.register(websocket, {
+    options: { maxPayload: BROWSER_CONTROL_MAX_BYTES, perMessageDeflate: false,
+      handleProtocols: protocols => protocols.has(EVENT_STREAM_PROTOCOL) ? EVENT_STREAM_PROTOCOL
+        : protocols.has(TERMINAL_PROTOCOL) ? TERMINAL_PROTOCOL
+        : protocols.has(BROWSER_STREAM_PROTOCOL) ? BROWSER_STREAM_PROTOCOL : false },
+    errorHandler: (_error, socket) => socket.terminate(),
+    preClose: async () => {
+      deps.managedBrowser?.beginDrain()
+      for (const socket of app.websocketServer.clients) socket.terminate()
+      await new Promise<void>((resolve, reject) => app.websocketServer.close(error => error ? reject(error) : resolve()))
+    },
+  })
 
   // 在同一 Fastify 作用域挂载全部入口，未带前缀的请求由根级 404 处理。
   await app.register(async (app) => {
@@ -461,12 +462,21 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       ? [...(allowedOrigins ?? []), ...LOCAL_BROWSER_DEVELOPMENT_ORIGINS]
       : allowedOrigins ?? []
     const writesAllowed = () => getGatewayStatus().state === 'ready' && deps.isBusinessReady?.() !== false && !deps.systemUpdates?.isBlocked()
+    const disconnectEventStreams = registerEventStreamRoutes(app, {
+      store: deps.store,
+      inputs: deps.inputs,
+      managedBrowser: deps.managedBrowser,
+      authService: deps.authService,
+      requireAuth,
+      allowedOrigins: streamOrigins,
+    })
     const disconnectTerminals = terminalAuth && registerTerminalRoutes(app, {
       authService: terminalAuth, allowedOrigins: streamOrigins, writesAllowed,
       workspaceService: deps.workspaceService, agentConfig: deps.agentConfig, agents: deps.agents, store: deps.store,
     })
     if (deps.authService) {
       registerAuthRoutes(app, deps.authService, token => {
+        disconnectEventStreams(token)
         disconnectTerminals?.(token)
         deps.managedBrowser?.disconnectAuthentication(browserAuthenticationId(token))
       })

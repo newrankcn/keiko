@@ -42,15 +42,18 @@ export function BrowserSettingsView({ onAuthenticationRequired, onOpenRoleSettin
     return () => controller.abort()
   }, [onAuthenticationRequired, query])
 
-  // 订阅状态 SSE，保证设置页中内置浏览器的下载进度与最终诊断自动实时刷新。
+  // 通过控制面单条 WebSocket 订阅浏览器状态，保证内置浏览器的下载进度与最终诊断实时刷新。
   useEffect(() => {
-    const controller = new AbortController()
-    void gatewayClient.consumeManagedBrowser((next) => {
-      if (!controller.signal.aborted) setState(next)
-    }, controller.signal).catch((cause: unknown) => {
-      if (!controller.signal.aborted && isGatewayAuthenticationError(cause)) onAuthenticationRequired()
+    let active = true
+    const unsubscribe = gatewayClient.subscribeBrowserStatus({
+      onState: (next) => {
+        if (active) setState(next)
+      },
+      onAuthError: () => {
+        if (active) onAuthenticationRequired()
+      },
     })
-    return () => controller.abort()
+    return () => { active = false; unsubscribe() }
   }, [onAuthenticationRequired])
 
   const refresh = (detect: boolean) => {

@@ -51,6 +51,8 @@ export interface WorkspaceSlice {
   setSessions: (sessions: Session[]) => void
   addSession: (session: Session) => void
   updateSessionInStore: (session: Session) => void
+  /** 概览流增量新增或更新单条会话，保持与服务端一致的创建时间倒序。 */
+  upsertSessionInStore: (session: Session) => void
   removeSession: (sessionId: string) => void
   selectSession: (sessionId: string | null) => void
 }
@@ -126,6 +128,20 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
         item.id === session.id ? { ...item, ...session } : item,
       ),
     }))
+  },
+
+  upsertSessionInStore: (session) => {
+    set((state) => {
+      const exists = state.sessions.some((item) => item.id === session.id)
+      const sessions = exists
+        ? state.sessions.map((item) => (item.id === session.id ? { ...item, ...session } : item))
+        : [...state.sessions, session].sort((left, right) =>
+            left.createdAt !== right.createdAt
+              ? left.createdAt < right.createdAt ? 1 : -1
+              : left.id === right.id ? 0 : left.id < right.id ? 1 : -1,
+          )
+      return { sessions }
+    })
   },
 
   removeSession: (sessionId) => {

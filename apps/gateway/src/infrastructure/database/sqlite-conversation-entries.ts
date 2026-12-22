@@ -2,7 +2,7 @@ import { stringifyStorageJson } from './sqlite-value-validation.js'
 import { SqliteSessionInputs } from './sqlite-session-inputs.js'
 import { isDeepStrictEqual } from 'node:util'
 import { PI_ENTRY_RECORD_TYPES, sessionRecordMetadata, CONVERSATION_CONTEXT_ANCESTOR_TYPE, assertSessionRecord, conversationRecordId, parseContentReferences, type ContentReference, type ConversationEntry, type ConversationEntryRecord,
-  type ConversationEntryStoragePort, type Session } from '@keiko/protocol'
+  type ConversationEntryStoragePort, type Session, type TransactionCommitNotice } from '@keiko/protocol'
 import type Database from 'better-sqlite3'
 import type { AgentStoreManager } from './agent-store-manager.js'
 import { assertStoredRecord, deleteConversationEntries } from './sqlite-record-validation.js'
@@ -10,16 +10,41 @@ import { assertStoredRecord, deleteConversationEntries } from './sqlite-record-v
 type Identity = Pick<Session, 'id' | 'agentId'>
 interface EntryRow { sourceRef: string; sessionId: string; runId: string | null; seq: number | null; type: string; timestamp: string; data: string }
 
+/** 同一最外层 SQLite 事务提交后汇聚的唤醒范围。 */
+export interface MergedCommitNotice {
+  /** 是否可能影响会话列表概览；只要嵌套链中任一写入未显式排除即置为 true。 */
+  affectsOverview: boolean
+  /** 已知受影响的会话集合；null 表示广播给所属 Agent 下的全部会话订阅者。 */
+  sessionIds: ReadonlySet<string> | null
+}
+
 /** 原生 Entry 使用已有 Agent 连接，所有正文追加都参与调用方的同一业务事务。 */
 export class SqliteConversationEntries implements ConversationEntryStoragePort {
-  constructor(private readonly manager: AgentStoreManager, private readonly onCommit: (agentId: string) => void = () => {}) {}
+  private readonly pendingNotices = new Map<string, { affectsOverview: boolean; sessionIds: Set<string> | null }>()
 
-  transaction<T>(agentId: string, mutation: () => T): T {
+  constructor(private readonly manager: AgentStoreManager, private readonly onCommit: (agentId: string, notice: MergedCommitNotice) => void = () => {}) {}
+
+  transaction<T>(agentId: string, mutation: () => T, notice?: TransactionCommitNotice): T {
     const db = this.manager.getDatabase(agentId)
     const outer = !db.inTransaction
-    const result = outer ? db.transaction(mutation).immediate() : mutation()
-    if (outer) this.onCommit(agentId)
-    return result
+    if (!outer) {
+      const pending = this.pendingNotices.get(agentId)
+      if (pending) mergeCommitNotice(pending, notice)
+      return mutation()
+    }
+    const merged = {
+      affectsOverview: notice?.affectsOverview !== false,
+      sessionIds: notice?.sessionId ? new Set([notice.sessionId]) : null,
+    }
+    this.pendingNotices.set(agentId, merged)
+    try {
+      const result = db.transaction(mutation).immediate()
+      this.pendingNotices.delete(agentId)
+      this.onCommit(agentId, merged)
+      return result
+    } finally {
+      this.pendingNotices.delete(agentId)
+    }
   }
 
   session(identity: Identity): Pick<Session, 'id' | 'createdAt'> {
@@ -233,4 +258,16 @@ function mapEntry(row: EntryRow, sessionId: string): ConversationEntryRecord {
 
 function consistencyError(message: string): Error & { code: string } {
   return Object.assign(new Error(message), { code: 'STORAGE_CONSISTENCY_ERROR' })
+}
+
+function mergeCommitNotice(
+  target: { affectsOverview: boolean; sessionIds: Set<string> | null },
+  incoming?: TransactionCommitNotice,
+): void {
+  if (incoming?.affectsOverview !== false) target.affectsOverview = true
+  if (incoming?.sessionId) {
+    target.sessionIds?.add(incoming.sessionId)
+  } else {
+    target.sessionIds = null
+  }
 }

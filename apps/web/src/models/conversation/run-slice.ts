@@ -1,5 +1,5 @@
 import type { StateCreator } from 'zustand/vanilla'
-import type { Run, Approval, RunEvent, RunQuestion, SessionTaskGroup, TaskGroupUpdatedEventData } from '@keiko/protocol/domain'
+import type { Run, Approval, RunEvent, RunQuestion, SessionMode, SessionTaskGroup, TaskGroupUpdatedEventData } from '@keiko/protocol/domain'
 import { isRunTerminalStatus } from '@keiko/protocol/domain'
 import { reduceConversationEvent } from '@keiko/protocol/gateway'
 import type { SessionPerformance, ConversationContextUsage, ConversationRunView, ConversationSnapshot } from '@keiko/protocol/gateway'
@@ -34,6 +34,8 @@ export interface RunSlice {
   applyConversationSnapshot: (snapshot: ConversationSnapshot, replay?: readonly RunEvent[], prepend?: boolean) => void
   /** 按顺序批量归并已提交事件，一个动画帧只通知一次订阅方。 */
   applyRunEvents: (events: readonly RunEvent[]) => void
+  /** 应用控制面 WS 下发的会话级非 Run 元数据变更（工作模式与当前任务组）。 */
+  applySessionState: (sessionId: string, patch: { mode: SessionMode; currentTaskGroup: SessionTaskGroup | null }) => void
 }
 
 /** 从各 Run 的真实状态推导操作入口，不制造占位配置或虚构模型限额。 */
@@ -105,5 +107,19 @@ export const createRunSlice: StateCreator<AppStore, [], [], RunSlice> = (set) =>
       return current
     })
     return changed ? { conversationRuns: views, currentTaskGroup, ...executionState(views) } : state
+  }),
+  applySessionState: (sessionId, patch) => set((state) => {
+    const modeChanged = state.sessions.some((session) => session.id === sessionId && session.mode !== patch.mode)
+    const isActiveConversation = state.conversationSessionId === sessionId && state.currentSessionId === sessionId
+    const taskGroupChanged = isActiveConversation && JSON.stringify(state.currentTaskGroup) !== JSON.stringify(patch.currentTaskGroup)
+    if (!modeChanged && !taskGroupChanged) return state
+    return {
+      ...(modeChanged ? {
+        sessions: state.sessions.map((session) =>
+          session.id === sessionId && session.mode !== patch.mode ? { ...session, mode: patch.mode } : session,
+        ),
+      } : {}),
+      ...(taskGroupChanged ? { currentTaskGroup: patch.currentTaskGroup } : {}),
+    }
   }),
 })

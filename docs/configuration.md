@@ -339,11 +339,27 @@ Gateway 默认监听回环地址，仅信任本地浏览器和桌面客户端来
 
 此前缀在启动时确定，不支持热更新。同一份新版 Web 产物可用于不同前缀，修改配置无需重新构建；首次使用须包含本次服务端与 Web 源码改动的新产物。服务端返回页面时注入公开路径并装配入口资源地址，BrowserRouter 与同源 Gateway 请求使用同一前缀；外部模型供应商的 baseUrl 不受影响。
 
-反向代理须保留前缀转发，不支持代理剥离前缀或通过 `X-Forwarded-Prefix` 改写路径。例如 Nginx 的 `proxy_pass` 不加 URI 部分：
+反向代理须保留前缀转发，不支持代理剥离前缀或通过 `X-Forwarded-Prefix` 改写路径。所有 WebSocket 长连接已统一收口至 `/v1/streams/`（控制面 `/v1/streams/events`、托管浏览器画面 `/v1/streams/browser/media`、工作区终端 `/v1/streams/terminal`），普通 HTTP 票据申请端点留在各自业务路径，可按需使用单条 `/v1/streams/` 规则转发 WebSocket：
 
 ```nginx
+map $http_upgrade $keiko_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
 location = /keiko {
     return 308 /keiko/$is_args$args;
+}
+location ^~ /keiko/v1/streams/ {
+    proxy_pass http://127.0.0.1:16369;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $keiko_connection_upgrade;
+    proxy_set_header Origin $http_origin;
+    proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
 }
 location /keiko/ {
     proxy_pass http://127.0.0.1:16369;
@@ -359,7 +375,7 @@ Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设
 
 开发模式下，回环监听的 Gateway 为浏览器画面、工作区终端的票据申请与 WebSocket 升级接受 Vite 默认端口 `16270` 的 HTTP 回环来源（`localhost`、`127.0.0.1`、`[::1]`）。使用其他端口或外部代理时，将页面的实际来源加入 `gateway.controlUi.allowedOrigins`，重启 Gateway 后生效。
 
-[工作区终端](./reference/http/terminal.md) 仅向已认证的管理员开放。终端以 Gateway 服务账号运行，工作目录只决定启动位置。使用反向代理时，请为同一基础路径下的 `/v1/terminal/stream` 转发 WebSocket 升级请求，保留页面来源和子协议头。
+[工作区终端](./reference/http/terminal.md) 仅向已认证的管理员开放。终端以 Gateway 服务账号运行，工作目录只决定启动位置。使用反向代理时，请为同一基础路径下的 `/v1/streams/`（含 `/v1/streams/terminal`，兼容旧 `/v1/terminal/stream`）转发 WebSocket 升级请求，保留页面来源和子协议头。
 
 同一 Origin 下可通过不同基础路径访问多个 Gateway，页面按认证后的持久 `instanceId` 固定归属，不再使用 origin 独占绑定。调整基础路径后须在新地址重新输入 Token；同源内可继续读取该实例的本地偏好，跨 Origin 的浏览器存储不会自动迁移。详见 [Gateway 持久实例身份](#gateway-持久实例身份)。
 

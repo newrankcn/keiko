@@ -12,11 +12,11 @@
 | `DELETE /v1/browser/install` | 观看 + 操作 | 无请求体。在未运行态卸载内置托管浏览器（保留持久 Profile）并重新探测，返回当前快照。 |
 | `POST /v1/browser/open` | 观看 + 操作 | 可选提交 `{ viewport?: { width, height } }`（省略时默认 `1280×800`，服务端按 `320×240`～`1920×1200` 等比缩放并对齐偶数像素；非正数或多余字段返回 400）。按当前选择检查隔离能力，再启动 Selkies 原生 Wayland 合成器与共享浏览器并核实本次限制，并发请求复用同一次启动，返回当前快照。 |
 | `POST /v1/browser/stop` | 观看 + 操作 | 无请求体。按“先浏览器、后合成器”顺序停止当前托管浏览器代际，返回当前快照。 |
-| `GET /v1/browser/events` | `browser:view` | SSE 订阅状态。 |
+| `GET /v1/browser/events` | `browser:view` | 兼容保留的状态 SSE；新客户端推荐通过控制面 WebSocket（`/v1/streams/events` 的 `browser.status` 频道）订阅。 |
 | `POST /v1/browser/takeover` | 观看 + 操作 | 提交 `{ clientId, force? }`，返回 `{ leaseEpoch }`。仅显式的 `force: true` 可抢占。 |
 | `POST /v1/browser/release` | 观看 + 操作 | 提交 `{ clientId, leaseEpoch }`，返回当前快照。 |
 | `POST /v1/browser/tickets` | 按模式 | 观看提交 `{ purpose: "stream", clientId, mode: "view", codec? }`，接管提交 `{ purpose: "stream", clientId, mode: "control", leaseEpoch, codec? }`，并要求两项权限及当前租约。`codec` 可以省略或填写 `"h264"`，其他值返回 HTTP 400。成功时返回 `{ ticket, purpose: "stream", mode, codec: "h264", expiresAt }`。 |
-| `GET /v1/browser/stream` | 一次性票据 | 单路画面与控制 WebSocket（下行二进制 H.264 帧 + JSON 事件，上行帧确认与控制输入）。 |
+| `GET /v1/streams/browser/media` | 一次性票据 | 单路画面与控制 WebSocket（下行二进制 H.264 帧 + JSON 事件，上行帧确认与控制输入）；保留旧路径 `/v1/browser/stream` 向后兼容。 |
 
 管理请求成功时返回 HTTP 200 和 Gateway 统一 JSON 包络。HTTP 和 SSE 使用 Bearer 认证。表中的观看和操作分别对应 `browser:view` 和 `browser:operate`。`clientId` 是单个 Web 页面的随机标识，允许 8–128 个 ASCII 字母、数字、下划线或短横线。
 

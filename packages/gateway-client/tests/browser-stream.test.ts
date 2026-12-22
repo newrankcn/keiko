@@ -91,7 +91,7 @@ function installStreamSocket() {
     protocol = 'keiko-browser.v1'
     readyState = 1
     bufferedAmount = 0
-    constructor() { super(); StreamSocket.current = this }
+    constructor(readonly url?: URL) { super(); StreamSocket.current = this }
     send(payload: string) { sent.push(payload) }
     close() { this.readyState = 3 }
   }
@@ -105,6 +105,7 @@ it('控制端先为输入预留上行空间，区分本地积压和关闭，旧�
     code: 0, msg: 'success', data: { ticket: 'd'.repeat(43), mode: 'control', purpose: 'stream', codec: 'h264' },
   }))
   const stream = await gateway.connectManagedBrowser({ ...input, mode: 'control', leaseEpoch: 1 }, handlers)
+  expect(StreamSocket.current.url?.href).toBe('wss://gateway.example/workbench/v1/streams/browser/media')
   const copy = { pageEpoch: 1, action: { kind: 'copy' } } as const
   StreamSocket.current.bufferedAmount = 16 * 1024
   expect(stream.sendAck(3, 2)).toBe(false)

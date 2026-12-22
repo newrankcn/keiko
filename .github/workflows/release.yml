@@ -510,23 +510,17 @@ jobs:
             .keiko-release/oss-checkpoint/immutable \
             "public, max-age=31536000, immutable"
 
-          # 2. 按通道隔离过滤：稳定版同步 Linux stable.json 与国内镜像版 install.sh；预发布通道仅上传本通道 Linux <channel>.json。
+          # 2. 按通道隔离过滤：仅上传本通道的 Linux 渠道指针；安装脚本统一从 GitHub Releases 分发，不同步至 OSS。
           CHANNEL=$(node -p "JSON.parse(require('node:fs').readFileSync('.keiko-release/oss-release/summary.json','utf8')).channel")
-          if [[ "$CHANNEL" != "stable" ]]; then
-            find .keiko-release/oss-release/channels -type f \
-              ! -path ".keiko-release/oss-release/channels/linux-*/channels/${CHANNEL}.json" -delete
-          else
-            find .keiko-release/oss-release/channels -type f \
-              ! -path ".keiko-release/oss-release/channels/linux-*/channels/stable.json" \
-              ! -path ".keiko-release/oss-release/channels/install.sh" -delete
-          fi
+          find .keiko-release/oss-release/channels -type f \
+            ! -path ".keiko-release/oss-release/channels/linux-*/channels/${CHANNEL}.json" -delete
           find .keiko-release/oss-release/channels -type d -empty -delete
           if [[ -z "$(find .keiko-release/oss-release/channels -type f -path ".keiko-release/oss-release/channels/linux-*/channels/${CHANNEL}.json")" ]]; then
             echo "::error::No Linux ${CHANNEL}.json channel pointer files remained for Aliyun OSS."
             exit 1
           fi
 
-          # 3. 最后上传过滤后的渠道指针（及稳定版安装脚本），设置公共读与 no-cache 确保客户端及时发现新版本。
+          # 3. 最后上传过滤后的渠道指针，设置公共读与 no-cache 确保客户端及时发现新版本。
           oss_cp_with_retry \
             .keiko-release/oss-release/channels/ \
             "oss://${OSS_BUCKET}/keiko/releases/" \

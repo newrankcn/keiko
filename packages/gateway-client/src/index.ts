@@ -160,11 +160,26 @@ import {
   connectBrowserFrames,
   type BrowserFrameConnection, type BrowserFrameOptions,
 } from './browser-stream.js'
-import type { TerminalEvent, TerminalOpenInput, TerminalTicket } from '@keiko/protocol/gateway'
+import type { EventStreamTicket, TerminalEvent, TerminalOpenInput, TerminalTicket } from '@keiko/protocol/gateway'
 import { openTerminalStream, type TerminalConnection } from './terminal-stream.js'
 export type { TerminalConnection } from './terminal-stream.js'
 export { parseBrowserVideoFrame } from './browser-stream.js'
 export type { BrowserFrameConnection, BrowserFrameOptions, BrowserVideoFrame } from './browser-stream.js'
+export {
+  EventStreamChannelError,
+  EventStreamClient,
+  defaultEventStreamBackoffMs,
+  type BrowserStatusSubscriptionHandlers,
+  type EventStreamClientOptions,
+  type SessionEventsSubscriptionOptions,
+  type SessionOverviewSubscriptionHandlers,
+} from './event-stream.js'
+import {
+  EventStreamClient,
+  type BrowserStatusSubscriptionHandlers,
+  type SessionEventsSubscriptionOptions,
+  type SessionOverviewSubscriptionHandlers,
+} from './event-stream.js'
 
 /** Gateway HTTP 端点和客户端身份。 */
 export interface GatewayEndpoint {
@@ -302,6 +317,7 @@ export class KeikoGatewayClient {
     return this.request(`/v1/extensions/${encodeURIComponent(id)}/commands/${encodeURIComponent(localId)}`, { method: 'POST', body: JSON.stringify(input), signal })
   }
   private readonly endpoint: GatewayEndpoint
+  private eventStream: EventStreamClient | null = null
 
   constructor(endpoint: GatewayEndpoint) {
     this.endpoint = {
@@ -310,6 +326,52 @@ export class KeikoGatewayClient {
       clientId: endpoint.clientId ?? 'web',
       protocolVersion: endpoint.protocolVersion ?? GATEWAY_PROTOCOL_VERSION,
     }
+  }
+
+  private getEventStream(): EventStreamClient {
+    if (!this.eventStream) {
+      this.eventStream = new EventStreamClient({
+        getEndpoint: () => {
+          const page = (globalThis as { location?: { href: string } }).location
+          return new URL(this.endpoint.baseUrl + '/v1/streams/events', page?.href)
+        },
+        issueTicket: (signal) => this.issueEventStreamTicket(signal),
+        validateBrowserState: requireBrowserState,
+      })
+    }
+    return this.eventStream
+  }
+
+  /** 为控制面多路复用事件流申请一次性短票据（普通 HTTP POST，不进入 /v1/streams/ 前缀）。 */
+  issueEventStreamTicket(signal?: AbortSignal): Promise<EventStreamTicket> {
+    return this.request<EventStreamTicket>('/v1/events/tickets', {
+      method: 'POST', signal, cache: 'no-store', redirect: 'error',
+    })
+  }
+
+  /** 通过控制面单条 WebSocket 订阅全局会话概览（新建、改名、删会话与忙闲态）。 */
+  subscribeSessionOverview(handlers: SessionOverviewSubscriptionHandlers): () => void {
+    return this.getEventStream().subscribeOverview(handlers)
+  }
+
+  /** 通过控制面单条 WebSocket 订阅单个会话的 Run 事件、输入队列与会话状态。 */
+  subscribeSessionEvents(sessionId: string, options: SessionEventsSubscriptionOptions): () => void {
+    return this.getEventStream().subscribeSession(sessionId, options)
+  }
+
+  /** 通过控制面单条 WebSocket 订阅托管浏览器运行状态。 */
+  subscribeBrowserStatus(handlers: BrowserStatusSubscriptionHandlers): () => void {
+    return this.getEventStream().subscribeBrowserStatus(handlers)
+  }
+
+  /** 显式断开当前控制面 WebSocket 并取消重连（用于登出或切换实例）。 */
+  disconnectEventStream(): void {
+    this.eventStream?.disconnect()
+  }
+
+  /** 凭据轮换后主动以最新凭据重建控制面 WebSocket。 */
+  reconnectEventStream(): void {
+    this.eventStream?.reconnect()
   }
 
   async health(): Promise<{ status: string; service: string; ready: boolean }> {
@@ -328,7 +390,7 @@ export class KeikoGatewayClient {
     input: TerminalOpenInput, onEvent: (event: TerminalEvent) => void, signal?: AbortSignal,
   ): Promise<TerminalConnection> {
     const page = (globalThis as { location?: { href: string } }).location
-    const endpoint = new URL(this.endpoint.baseUrl + '/v1/terminal/stream', page?.href)
+    const endpoint = new URL(this.endpoint.baseUrl + '/v1/streams/terminal', page?.href)
     const ticket = await this.request<TerminalTicket>('/v1/terminal/tickets', {
       method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
     })
@@ -393,7 +455,7 @@ export class KeikoGatewayClient {
   /** 用当前 Bearer 获取新票据并打开画面连接，已消费的票据不会重试或写入 URL。 */
   async connectManagedBrowser(input: BrowserStreamInput, options: BrowserFrameOptions, signal?: AbortSignal): Promise<BrowserFrameConnection> {
     const page = (globalThis as { location?: { href: string } }).location
-    const endpoint = new URL(this.endpoint.baseUrl + '/v1/browser/stream', page?.href)
+    const endpoint = new URL(this.endpoint.baseUrl + '/v1/streams/browser/media', page?.href)
     const request: BrowserStreamTicketInput = { ...input, purpose: 'stream', codec: input.codec ?? 'h264' }
     const ticket = await this.request<BrowserStreamTicket>('/v1/browser/tickets', {
       method: 'POST', body: JSON.stringify(request), signal, cache: 'no-store', redirect: 'error',

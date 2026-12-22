@@ -72,6 +72,7 @@ import {
   type SessionTaskGroupPage,
   type TaskGroupChangeReason,
   type TaskGroupUpdatedEventData,
+  type TransactionCommitNotice,
   type WriteTaskGroupInput,
 } from '@keiko/protocol'
 import {
@@ -178,12 +179,12 @@ export class SqliteAgentStore {
   }
 
   /** 正文与业务写入共用最外层事务，确认 Pi 待提交记录仅发生在提交成功后。 */
-  private writeTransaction<T>(mutation: (transaction: AgentDatabase) => T): T {
-    return this.content.transaction(this.agentId, () => this.database.transaction((transaction) => mutation(transaction as unknown as AgentDatabase)))
+  private writeTransaction<T>(mutation: (transaction: AgentDatabase) => T, notice?: TransactionCommitNotice): T {
+    return this.content.transaction(this.agentId, () => this.database.transaction((transaction) => mutation(transaction as unknown as AgentDatabase)), notice)
   }
 
-  private writeSqliteTransaction<T>(mutation: () => T): () => T {
-    return () => this.content.transaction(this.agentId, () => this.sqlite.transaction(mutation)())
+  private writeSqliteTransaction<T>(mutation: () => T, notice?: TransactionCommitNotice): () => T {
+    return () => this.content.transaction(this.agentId, () => this.sqlite.transaction(mutation)(), notice)
   }
 
   /** 只准备本次业务写入所属会话，文件失败不能阻塞其他 Session 的事务。 */
@@ -455,6 +456,45 @@ export class SqliteAgentStore {
     return this.database.select().from(sessions)
       .where(projectId === undefined ? undefined : eq(sessions.projectId, projectId))
       .orderBy(desc(sessions.createdAt), desc(sessions.id)).all().map(mapSession)
+  }
+
+  /** 单次聚合查询返回会话、渠道来源及当前未结束 Run 状态，避免列表与概览流 N+1 查询。 */
+  async listSessionsWithActiveStatus(projectId?: string): Promise<readonly (Session & { activeRunStatus: RunStatus | null })[]> {
+    const rows = this.sqlite.prepare(`
+      WITH source_counts AS (
+        SELECT session_id, count(DISTINCT channel_type) AS source_count, max(channel_type) AS source
+        FROM channel_inbox_messages WHERE session_id IS NOT NULL GROUP BY session_id
+      )
+      SELECT s.id, s.session_key AS sessionKey, s.agent_id AS agentId, s.project_id AS projectId,
+        s.work_directory AS workDirectory, s.model_id AS modelId, s.thinking_level AS thinkingLevel,
+        s.title, s.mode, s.created_at AS createdAt, s.status, s.permission_mode AS permissionMode,
+        s.version,
+        sc.source AS originChannel,
+        coalesce(sc.source_count, 0) AS sourceCount,
+        (SELECT x.status FROM runs x WHERE x.session_id = s.id
+          AND x.status IN ('pending', 'running', 'waiting_approval', 'waiting_input', 'interrupted', 'cancelling')
+          LIMIT 1) AS activeRunStatus
+      FROM sessions s
+        LEFT JOIN source_counts sc ON sc.session_id = s.id
+      WHERE (? IS NULL OR s.project_id = ?)
+      ORDER BY s.created_at DESC, s.id DESC
+    `).all(projectId ?? null, projectId ?? null) as Array<typeof sessions.$inferSelect & {
+      originChannel: string | null
+      sourceCount: number
+      activeRunStatus: RunStatus | null
+    }>
+    return rows.map((row) => {
+      const base = mapSession(row)
+      const parts = parseSessionKey(base.sessionKey)
+      const channel = parts.kind === 'local' ? 'keiko'
+        : parts.channel ?? (row.sourceCount > 1 ? 'mixed' : row.originChannel)
+      return {
+        ...base,
+        channel: channel ?? null,
+        expiresAt: this.sessionExpiresAt(base),
+        activeRunStatus: row.activeRunStatus ?? null,
+      }
+    })
   }
 
   /** 外部会话的渠道标签来自实际收件，Web 续聊不会使单渠道私聊显示成多渠道。 */
@@ -1153,6 +1193,7 @@ export class SqliteAgentStore {
       const replies = parseSessionKey(sessionRow.sessionKey).kind === 'local' ? [] : this.inputs.replyStatuses(sessionId, ids)
       return {
         session: { ...mapSession(sessionRow), expiresAt: this.sessionExpiresAt(sessionRow) }, activeRunId: active?.id ?? null,
+        latestRecordId: this.readLatestSessionRecordId(sessionId),
         modelId: currentModel?.modelId ?? null, contextWindow: currentModel?.contextWindow ?? null,
         inputQueue: this.inputs.snapshot(sessionId),
         currentTaskGroup: this.taskGroups.current(sessionId),
@@ -1758,11 +1799,12 @@ export class SqliteAgentStore {
     if (!events.length) return
     if (events.length > 256 || events.some((event) => event.runId !== events[0]!.runId)) throw storageConflict('Invalid event batch', 'INVALID_ARGUMENTS')
     await this.prepareRun(events[0]!.runId)
+    const deltas = events.every((event) => event.type === 'model.text_delta' || event.type === 'model.reasoning_delta')
+    const owner = this.database.select({ sessionId: runs.sessionId }).from(runs).where(eq(runs.id, events[0]!.runId)).get()
     await this.writeTransaction((transaction) => {
       const run = transaction.select({
         status: runs.status, sessionId: runs.sessionId,
       }).from(runs).where(eq(runs.id, events[0]!.runId)).get()
-      const deltas = events.every((event) => event.type === 'model.text_delta' || event.type === 'model.reasoning_delta')
       if (deltas && (!run || isRunTerminalStatus(run.status))) throw storageConflict('Stale stream execution', 'STORAGE_EXECUTION_STALE')
       if (!run || isRunTerminalStatus(run.status) || isRunCancelPending(run) &&
           events.some((event) => event.type !== 'model.text_delta' && event.type !== 'model.reasoning_delta')) return
@@ -1779,7 +1821,7 @@ export class SqliteAgentStore {
         return
       }
       for (const event of events) this.insertEvent(event, transaction as unknown as AgentDatabase)
-    })
+    }, deltas ? { affectsOverview: false, sessionId: owner?.sessionId } : owner ? { sessionId: owner.sessionId } : undefined)
   }
 
   /** 同一 Bundle 的 Skill 加载事实最多投影一次。 */
@@ -1789,6 +1831,7 @@ export class SqliteAgentStore {
     timestamp: string,
   ): Promise<boolean> {
     await this.prepareRun(runId)
+    const owner = this.database.select({ sessionId: runs.sessionId }).from(runs).where(eq(runs.id, runId)).get()
     return this.writeTransaction((transaction) => {
       const run = transaction.select({
         status: runs.status,
@@ -1804,7 +1847,7 @@ export class SqliteAgentStore {
       this.insertEvent({ runId, seq: 0, type: 'skill.loaded', timestamp, data },
         transaction as unknown as AgentDatabase)
       return true
-    })
+    }, { affectsOverview: false, sessionId: owner?.sessionId })
   }
 
   async getEvents(runId: string, afterSeq = 0, limit = 100): Promise<readonly RunEvent[]> {
@@ -1815,6 +1858,44 @@ export class SqliteAgentStore {
     const run = this.database.select({ sessionId: runs.sessionId }).from(runs).where(eq(runs.id, runId)).get()
     const contents = run ? this.readContentIndex(run.sessionId) : new Map<string, ConversationContent>()
     return events.map((event) => projectToolEvent(event, contents, run?.sessionId))
+  }
+
+  /** 按会话内单调记录 ID 升序分页读取公开 Run 事件，命中 (session_id, id) 复合索引。 */
+  async getSessionEvents(sessionId: string, afterId = '0', limit = 100): Promise<readonly (RunEvent & { recordId: string })[]> {
+    const cursor = afterId === '0' ? 0n : conversationRecordId(afterId)
+    const placeholders = RUN_EVENT_TYPES.map(() => '?').join(', ')
+    const rows = this.sqlite.prepare(`
+      SELECT CAST(id AS TEXT) AS recordId, session_id AS sessionId, run_id AS runId,
+        tool_invocation_id AS toolInvocationId, seq, type, data_id AS dataId,
+        entry_id AS entryId, parent_entry_id AS parentEntryId, timestamp, data
+      FROM run_events
+      WHERE session_id = ? AND id > ? AND seq IS NOT NULL AND type IN (${placeholders})
+      ORDER BY id ASC
+      LIMIT ?
+    `).all(sessionId, cursor, ...RUN_EVENT_TYPES, limit) as Array<Omit<typeof runEvents.$inferSelect, 'id' | 'data'> & { recordId: string; data: string }>
+    const events = rows.map((row) => publicEvent({ ...row, data: JSON.parse(row.data) }) as RunEvent & { recordId: string })
+    if (!events.some((event) => event.type === 'tool.started' || event.type === 'tool.finished' || event.type === 'message.committed')) {
+      return events
+    }
+    const contents = this.readContentIndex(sessionId)
+    return events.map((event) => projectToolEvent(event, contents, sessionId) as RunEvent & { recordId: string })
+  }
+
+  /** 读取会话最新一条公开 Run 事件的精确记录 ID；无事件返回 "0"。 */
+  async getLatestSessionRecordId(sessionId: string): Promise<string> {
+    return this.readLatestSessionRecordId(sessionId)
+  }
+
+  private readLatestSessionRecordId(sessionId: string): string {
+    const placeholders = RUN_EVENT_TYPES.map(() => '?').join(', ')
+    const row = this.sqlite.prepare(`
+      SELECT COALESCE((
+        SELECT CAST(id AS TEXT) FROM run_events
+        WHERE session_id = ? AND seq IS NOT NULL AND type IN (${placeholders})
+        ORDER BY id DESC LIMIT 1
+      ), '0') AS recordId
+    `).get(sessionId, ...RUN_EVENT_TYPES) as { recordId: string } | undefined
+    return row?.recordId ?? '0'
   }
 
   /** 只读最新已持久化提示，不扫描全量正文，也不依赖观察是否仍保留。 */

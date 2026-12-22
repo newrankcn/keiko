@@ -259,6 +259,7 @@ data / 行为说明：`200 OK`，返回 `{ sessions: SessionSummary[] }`，按�
 | `data` | `SessionRouteResponse` | 是 | [SessionRouteResponse](./schemas.md#sessionrouteresponse) |
 | `data.session` | `Session` | 是 | 业务字段 [Session](./schemas.md#session) |
 | `data.activeRunId` | `string \| null` | 是 | 业务字段  |
+| `data.latestRecordId` | `string` | 新源码返回 | 同一读事务内最新一条公开 Run 事件的记录 ID（无事件时为 `"0"`），供控制面 WebSocket `session` 频道作为 `afterId` 续读 |
 | `data.inputQueue` | `SessionInputSnapshot` | 是 | 同一读事务捕获的当前输入队列 |
 | `data.capabilities` | `SessionCapabilities` | 是 | 能力或入口权限，具体值见类型列 [SessionCapabilities](./schemas.md#sessioncapabilities) |
 
@@ -291,6 +292,7 @@ data / 行为说明：`200 OK`，返回 `{ session: Session, activeRunId: string
 | `data` | `SessionRouteResponse` | 是 | [SessionRouteResponse](./schemas.md#sessionrouteresponse) |
 | `data.session` | `Session` | 是 | 业务字段 [Session](./schemas.md#session) |
 | `data.activeRunId` | `string \| null` | 是 | 业务字段  |
+| `data.latestRecordId` | `string` | 新源码返回 | 同一读事务内最新一条公开 Run 事件的记录 ID（无事件时为 `"0"`），供控制面 WebSocket `session` 频道作为 `afterId` 续读 |
 | `data.inputQueue` | `SessionInputSnapshot` | 是 | 同一读事务捕获的当前输入队列 |
 | `data.capabilities` | `SessionCapabilities` | 是 | 能力或入口权限，具体值见类型列 [SessionCapabilities](./schemas.md#sessioncapabilities) |
 
@@ -370,6 +372,7 @@ data / 行为说明：`200 OK`，返回 `{ messages: SessionMessageView[] }`；�
 | `data.mode` | `"normal" \| "plan"` | 是 | 当前会话模式，用于校准输入区 |
 | `data.runs` | `readonly ConversationRunView[]` | 是 | 业务字段 [ConversationRunView](./schemas.md#conversationrunview) |
 | `data.activeRunId` | `string \| null` | 是 | 业务字段  |
+| `data.latestRecordId` | `string` | 新源码返回 | 同一读事务内最新一条公开 Run 事件的记录 ID（无事件时为 `"0"`），供控制面 WebSocket `session` 频道作为 `afterId` 续读 |
 | `data.inputQueue` | `SessionInputSnapshot` | 是 | 同一读事务捕获的当前输入队列 |
 | `data.nextCursor` | `string \| null` | 是 | 下一页或续读游标；null 表示无后续页  |
 | `data.capabilities` | `SessionCapabilities` | 是 | 能力或入口权限，具体值见类型列 [SessionCapabilities](./schemas.md#sessioncapabilities) |
@@ -381,7 +384,7 @@ data / 行为说明：`200 OK`，返回 `{ sessionId, mode, runs, activeRunId, n
 Gateway 能力标识为 `conversation-history`。
 
 - `limit` 按 Run 计数，默认 20，允许 1～100。省略 `before` 读取最新一页；使用响应中的不透明 `nextCursor` 读取更早一页。游标绑定 Session，不可跨会话使用；非法参数返回 `400 INVALID_ARGUMENTS`，不存在的会话返回 `404 SESSION_NOT_FOUND`。
-- 响应为 `{ sessionId, mode, runs, activeRunId, inputQueue, nextCursor, capabilities, contextUsage, performance }`。`runs` 按创建时间、ID 升序，`nextCursor: null` 表示没有更早历史；`capabilities` 沿用 Session 入口能力。编辑和继续均复用原 Run，分页数量不增加；编辑覆盖旧内容，继续追加同 Run 的内容。
+- 响应为 `{ sessionId, mode, runs, activeRunId, latestRecordId, inputQueue, nextCursor, capabilities, contextUsage, performance }`。`runs` 按创建时间、ID 升序，`nextCursor: null` 表示没有更早历史；`capabilities` 沿用 Session 入口能力。编辑和继续均复用原 Run，分页数量不增加；编辑覆盖旧内容，继续追加同 Run 的内容。
 - 每个 Run 视图包含 `run`、`messages`、`origin`、`blocks`、`tools`、`questions`、`pendingQuestion`、`pendingApproval`、`compactionAttemptId` 和 `lastEventSeq`。同一页的提交引用、事件、工具结果、审批与状态在所属 Agent 库同一只读事务中捕获；正文按引用从同一 SQLite 读事务读取，不暴露未提交内容。编辑只覆盖最后一轮的原文与输出，刷新取得当前内容。
 - `blocks` 是按事件顺序组织的 `text`、`reasoning`、`tool`、`skill` 展示单元。正文以正式消息为准；只有模型实际返回的可见推理内容进入思考展示。未提交片段标记 `provisional`，失败或取消后丢弃；缺失的信息不补造，也不能据此重新执行工具。
 - `tools` 只投影展示所需的调用 ID、父调用 ID、名称、参数、真实状态、文本结果和时间，不附带凭据、MCP 运行身份或扩展依赖。已有真实子调用的 Code Mode 父脚本不返回，子调用提升为独立展示项（`parentToolCallId: null`），并在原脚本展示块的位置展开；没有子调用的脚本仍返回自身输出和状态。响应中的 `messages` 同时移除这些父脚本的工具调用参数及工具结果消息，避免重复传输脚本源码和聚合输出。这里只裁剪对话响应，持久化消息、执行记录、审批和原始 SSE 不变，工具返回不作为独立助手正文。

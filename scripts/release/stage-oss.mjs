@@ -8,7 +8,7 @@ import {
   isKeikoDistributionVersionManifest,
   keikoDistributionDirectory,
 } from '../../packages/protocol/src/gateway/distribution.ts';
-import { repo, releaseRoot, readJson, readReleaseVersion, releaseTag, assertPowerShellInstallerBytes, main, timed } from './common.mjs';
+import { repo, releaseRoot, readJson, readReleaseVersion, releaseTag, main, timed } from './common.mjs';
 import { jsonBytes, sha256 } from './dependency-snapshot.mjs';
 
 const USAGE = '用法：pnpm release:stage:oss [--version <完整版本>] [--release-dir <dir>] [--output-dir <dir>] [--merge-channels-dir <dir>]';
@@ -71,14 +71,12 @@ function loadExistingOssChannels(directory) {
  * 将本地 `release/` 整理为可直接按两阶段上传至阿里云 OSS 的目录树（不联网、不上传）：
  * - `immutable/<target>/<version>/*`：经清单校验后的不可变版本产物、`manifest.json` 与 `SHA256SUMS`；
  * - `channels/<target>/channels/<channel>.json`：与远端已有 OSS 渠道合并后的渠道指针；
- * - `channels/install.sh` 与 `channels/install.ps1`：默认发行源已设为 `newrankcn` 的国内镜像安装脚本，
- *   支持国内环境全程零 GitHub 访问，并仍可通过 `--source github` / `-Source github` 切换。
+ * 通用安装脚本统一由 GitHub Releases 分发，OSS 不再单独导出或上传镜像版安装脚本。
  * @param {{
  *   version: string,
  *   releaseDir: string,
  *   outputDir: string,
  *   mergeChannelsDir?: string,
- *   installersFallbackDir?: string,
  * }} options 整理参数
  */
 export function stageOssReleaseAssets(options) {
@@ -87,7 +85,6 @@ export function stageOssReleaseAssets(options) {
     releaseDir,
     outputDir,
     mergeChannelsDir,
-    installersFallbackDir = path.join(repo, 'scripts/distribution'),
   } = options;
   if (!isKeikoDistributionVersion(version)) {
     throw new Error(`发行版本号无效：${version}`);
@@ -194,46 +191,6 @@ export function stageOssReleaseAssets(options) {
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.writeFileSync(destination, jsonBytes(pointer));
     channelFiles.push(relative);
-  }
-
-  // 随 channels 目录导出默认指向 newrankcn 镜像的通用安装脚本，并随 no-cache 策略同步至 OSS 根。
-  const installerRewrites = [
-    {
-      name: 'install.sh',
-      from: 'keiko_default_source=github',
-      to: 'keiko_default_source=newrankcn',
-      mode: 0o755,
-    },
-    {
-      name: 'install.ps1',
-      from: "$script:KeikoDefaultSource = 'github'",
-      to: "$script:KeikoDefaultSource = 'newrankcn'",
-      mode: 0o644,
-    },
-  ];
-  for (const { name, from, to, mode } of installerRewrites) {
-    const candidate = path.join(releaseDir, name);
-    const fallback = path.join(installersFallbackDir, name);
-    const source = fs.existsSync(candidate) ? candidate : fallback;
-    if (!fs.existsSync(source)) {
-      throw new Error(`缺少通用安装脚本：${name}`);
-    }
-    const rawBytes = fs.readFileSync(source);
-    if (name.endsWith('.ps1')) {
-      assertPowerShellInstallerBytes(rawBytes, source);
-    }
-    const content = rawBytes.toString('utf8');
-    const occurrences = content.split(from).length - 1;
-    if (occurrences !== 1) {
-      throw new Error(`安装脚本 ${name} 缺少唯一默认源声明（${from}），无法生成 OSS 镜像版脚本`);
-    }
-    const outputBytes = Buffer.from(content.replace(from, to), 'utf8');
-    if (name.endsWith('.ps1')) {
-      assertPowerShellInstallerBytes(outputBytes, name);
-    }
-    const destination = path.join(channelsOut, name);
-    fs.writeFileSync(destination, outputBytes, { mode });
-    channelFiles.push(name);
   }
 
   const summary = {
