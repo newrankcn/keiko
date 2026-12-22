@@ -398,6 +398,10 @@ export const GATEWAY_HTTP_ERRORS = {
   // 52500–52599：工作区终端。
   TERMINAL_TICKET_INVALID: { code: 52501, status: 401, message: '终端连接票据无效或已过期' },
   TERMINAL_LIMIT: { code: 52502, status: 429, message: '终端连接或待用票据已达上限，请关闭空闲终端' },
+
+  // 52600–52699：控制面事件流。
+  STREAM_TICKET_INVALID: { code: 52601, status: 401, message: '事件流连接票据无效或已过期' },
+  STREAM_LIMIT: { code: 52602, status: 429, message: '事件流连接或待用票据已达上限' },
 } as const satisfies Record<string, GatewayHttpErrorDefinition>
 
 export type GatewayHttpErrorName = keyof typeof GATEWAY_HTTP_ERRORS

@@ -1,0 +1,162 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { SessionEventsSubscriptionOptions } from '@keiko/gateway-client'
+import type { ConversationSnapshot, SessionListItem } from '@keiko/protocol/gateway'
+
+const getConversationMock = vi.fn()
+let capturedStream: { sessionId: string; options: SessionEventsSubscriptionOptions; unsub: ReturnType<typeof vi.fn> } | null = null
+const subscribeSessionEventsMock = vi.fn((sessionId: string, options: SessionEventsSubscriptionOptions) => {
+  const unsub = vi.fn()
+  capturedStream = { sessionId, options, unsub }
+  return unsub
+})
+
+vi.mock('../src/models/gateway/api.js', () => ({
+  getGatewayInstanceId: () => undefined,
+  getConversation: (...args: unknown[]) => getConversationMock(...args),
+  subscribeSessionEvents: (sessionId: string, options: SessionEventsSubscriptionOptions) =>
+    subscribeSessionEventsMock(sessionId, options),
+}))
+
+import { createConversationModel } from '../src/models/conversation/conversation-model.js'
+import { appStore } from '../src/models/workspace/app-store.js'
+
+const createdAt = '2026-01-01T00:00:00.000Z'
+const sessionKey = 'agent:main:keiko:desktop:local:route-1'
+
+function makeSession(id: string, time: string, title: string | null = null): SessionListItem {
+  return {
+    id,
+    sessionKey,
+    agentId: 'main',
+    projectId: null,
+    workDirectory: null,
+    modelId: null,
+    thinkingLevel: null,
+    title,
+    mode: 'normal',
+    createdAt: time,
+    status: 'active',
+    permissionMode: null,
+    revision: '1',
+    activeRunStatus: null,
+    capabilities: { canStartRun: true },
+  }
+}
+
+function makeSnapshot(sessionId: string, latestRecordId = '42'): ConversationSnapshot {
+  return {
+    sessionId,
+    mode: 'normal',
+    latestRecordId,
+    activeRunId: 'run-1',
+    nextCursor: null,
+    capabilities: { canStartRun: true },
+    contextUsage: {
+      contextTokens: null, contextWindow: null, measurement: null,
+      inputTokens: null, cacheReadTokens: null, cacheWriteTokens: null,
+      totalInputTokens: null, totalCacheReadTokens: null, modelCalls: 0,
+    },
+    performance: { averageFirstTokenMs: null, tokensPerSecond: null },
+    inputQueue: { sessionId, revision: 1, pausedReason: null, activeRunId: 'run-1', inputs: [] },
+    currentTaskGroup: null,
+    runs: [{
+      run: {
+        id: 'run-1', sessionId, agentId: 'main', input: 'hi', status: 'running', modelTurns: 0,
+        execution: { version: 1, baseSessionKey: sessionKey, runtimeKey: sessionKey, origin: { kind: 'local' } },
+        createdAt, updatedAt: createdAt, result: null, errorReason: null,
+      },
+      origin: { kind: 'local' },
+      messages: [],
+      blocks: [],
+      tools: [],
+      pendingApproval: null,
+      questions: [],
+      pendingQuestion: null,
+      compactionAttemptId: null,
+      lastEventSeq: 1,
+    }],
+  }
+}
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.clearAllMocks()
+  vi.unstubAllGlobals()
+  capturedStream = null
+  appStore.setState({ sessions: [], currentSessionId: null, isDraftSession: true })
+  appStore.getState().resetRunState()
+})
+
+describe('Web 控制面统一会话流模型与概览增量更新', () => {
+  it('首屏拉取后按 latestRecordId 建立单条 session 订阅，统一消费 Run 事件、输入队列与会话状态', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => setTimeout(() => callback(Date.now()), 16))
+    vi.stubGlobal('cancelAnimationFrame', (id: ReturnType<typeof setTimeout>) => clearTimeout(id))
+    const sess = makeSession('sess-1', createdAt, '测试')
+    appStore.getState().setSessions([sess])
+    appStore.getState().selectSession('sess-1')
+    getConversationMock.mockResolvedValue(makeSnapshot('sess-1', '42'))
+
+    const onCapabilities = vi.fn()
+    const model = createConversationModel('sess-1', onCapabilities)
+    await vi.waitFor(() => expect(subscribeSessionEventsMock).toHaveBeenCalledTimes(1))
+
+    expect(capturedStream?.sessionId).toBe('sess-1')
+    expect(capturedStream?.options.afterId).toBe('42')
+    expect(model.getSnapshot().inputQueue?.revision).toBe(1)
+
+    // 推送 Run 流式增量与队列更新，按 revision 单调更新并拒绝旧版本
+    capturedStream!.options.onEvent({
+      recordId: '43',
+      runId: 'run-1',
+      seq: 2,
+      type: 'model.text_delta',
+      timestamp: createdAt,
+      data: { delta: 'Hello' },
+    })
+    await vi.advanceTimersByTimeAsync(20)
+    expect(appStore.getState().conversationRuns[0]?.blocks[0]).toMatchObject({ type: 'text', text: 'Hello' })
+
+    capturedStream!.options.onInputs?.({
+      sessionId: 'sess-1', revision: 3, pausedReason: null, activeRunId: 'run-1',
+      inputs: [{ id: '99', revision: 1, state: 'queued', delivery: 'queue', input: 'next', references: [], attachments: [], errorCode: null }],
+    })
+    expect(model.getSnapshot().inputQueue?.revision).toBe(3)
+    // 迟到的旧 revision 快照被丢弃
+    capturedStream!.options.onInputs?.({
+      sessionId: 'sess-1', revision: 2, pausedReason: null, activeRunId: 'run-1', inputs: [],
+    })
+    expect(model.getSnapshot().inputQueue?.revision).toBe(3)
+
+    // 推送 session.state 更新模式
+    capturedStream!.options.onState?.({
+      sessionId: 'sess-1',
+      mode: 'plan',
+      capabilities: { canStartRun: true },
+      currentTaskGroup: null,
+    })
+    expect(appStore.getState().sessions[0]?.mode).toBe('plan')
+
+    // 关闭模型立即取消订阅，迟到帧不再生效
+    const stream = capturedStream!
+    model.close()
+    expect(stream.unsub).toHaveBeenCalledTimes(1)
+    stream.options.onInputs?.({
+      sessionId: 'sess-1', revision: 10, pausedReason: null, activeRunId: 'run-1', inputs: [],
+    })
+    expect(model.getSnapshot().inputQueue?.revision).toBe(3)
+  })
+
+  it('upsertSessionInStore 保持与服务端一致的创建时间倒序并原地更新既有条目', () => {
+    const older = makeSession('s1', '2026-01-01T00:00:00.000Z', '旧')
+    const newer = makeSession('s2', '2026-01-02T00:00:00.000Z', '新')
+    const middle = makeSession('s3', '2026-01-01T12:00:00.000Z', '中')
+
+    appStore.getState().setSessions([newer, older])
+    appStore.getState().upsertSessionInStore(middle)
+    expect(appStore.getState().sessions.map((s) => s.id)).toEqual(['s2', 's3', 's1'])
+
+    appStore.getState().upsertSessionInStore({ ...older, title: '旧-已改名' })
+    expect(appStore.getState().sessions.find((s) => s.id === 's1')?.title).toBe('旧-已改名')
+  })
+})

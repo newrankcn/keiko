@@ -27,6 +27,7 @@ import {
   type Message,
   type Run,
   type RunEvent,
+  type RunStatus,
   type Session,
   type SessionTitleJob,
   type SessionTitleStore,
@@ -164,6 +165,8 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   }
 
   private readonly eventListeners = new Map<string, Set<() => void>>()
+  private readonly sessionEventListeners = new Map<string, Map<string, Set<() => void>>>()
+  private readonly overviewListeners = new Set<(agentId?: string) => void>()
   private wakeChannelDelivery: () => void = () => undefined
 
   /** 只在可能登记正式发件的事务提交后唤醒；流式事件由投递侧按内存预览节奏读取。 */
@@ -178,10 +181,60 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     return () => { listeners.delete(listener); if (!listeners.size) this.eventListeners.delete(id) }
   }
 
+  /** 按会话范围订阅已提交事件唤醒，避免同 Agent 下其他会话的高频 delta 误唤醒。 */
+  subscribeSessionEvents(agentId: string, sessionId: string, listener: () => void): () => void {
+    const id = normalizeAgentId(agentId)
+    let bySession = this.sessionEventListeners.get(id)
+    if (!bySession) {
+      bySession = new Map()
+      this.sessionEventListeners.set(id, bySession)
+    }
+    const listeners = bySession.get(sessionId) ?? new Set<() => void>()
+    listeners.add(listener)
+    bySession.set(sessionId, listeners)
+    return () => {
+      listeners.delete(listener)
+      if (!listeners.size) bySession.delete(sessionId)
+      if (!bySession.size) this.sessionEventListeners.delete(id)
+    }
+  }
+
+  /** 订阅跨所有 Agent 的会话概览与活跃状态变更（已屏蔽高频流式 delta）。 */
+  subscribeOverviewChanges(listener: (agentId?: string) => void): () => void {
+    this.overviewListeners.add(listener)
+    return () => { this.overviewListeners.delete(listener) }
+  }
+
+  /** 显式通知概览监听者（如 Agent 增删等非单库事务路径）。 */
+  notifyOverviewChanged(agentId?: string): void {
+    for (const listener of this.overviewListeners) {
+      try { listener(agentId) } catch { /* 概览唤醒失败不影响业务提交，重连或下一次变更自动校准。 */ }
+    }
+  }
+
   /** 仅在 SQLite 最外层事务已提交后调用，不携带正文或推进任何事件序号。 */
-  notifyEventsCommitted(agentId: string): void {
+  notifyEventsCommitted(agentId: string, notice?: { affectsOverview: boolean; sessionIds: ReadonlySet<string> | null }): void {
     for (const listener of this.eventListeners.get(agentId) ?? []) {
       try { listener() } catch { /* 通知失败由客户端持久游标和兜底检查补读。 */ }
+    }
+    const bySession = this.sessionEventListeners.get(agentId)
+    if (bySession) {
+      if (notice?.sessionIds) {
+        for (const sessionId of notice.sessionIds) {
+          for (const listener of bySession.get(sessionId) ?? []) {
+            try { listener() } catch { /* 同上 */ }
+          }
+        }
+      } else {
+        for (const listeners of bySession.values()) {
+          for (const listener of listeners) {
+            try { listener() } catch { /* 同上 */ }
+          }
+        }
+      }
+    }
+    if (notice?.affectsOverview !== false) {
+      this.notifyOverviewChanged(agentId)
     }
   }
 
@@ -524,6 +577,30 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       }
       // 与原 SQLite BINARY 排序一致，不受宿主 locale 的大小写或标点排序规则影响。
       return resolvedSessions.sort((left, right) =>
+        Buffer.compare(Buffer.from(right.createdAt), Buffer.from(left.createdAt)) ||
+        Buffer.compare(Buffer.from(right.id), Buffer.from(left.id)),
+      )
+    })
+  }
+
+  /** 聚合所有 Agent 的会话与当前未结束 Run 状态，避免逐条查询 activeRun 引发 N+1。 */
+  listSessionsWithActiveStatus(projectId?: string): Promise<readonly (Session & { activeRunStatus: RunStatus | null })[]> {
+    return this.coordinator.withAdmission(async () => {
+      if (projectId !== undefined && !await this.global.getProject(projectId)) {
+        throw Object.assign(new Error('Project not found'), { code: 'PROJECT_NOT_FOUND' })
+      }
+      const rows = (await Promise.all(
+        this.manager.listDatabases().map((identity) =>
+          this.agent(identity.agentId!).listSessionsWithActiveStatus(projectId)),
+      )).flat()
+      const seen = new Set<string>()
+      for (const session of rows) {
+        if (seen.has(session.id) || parseSessionKey(session.sessionKey).agentId !== session.agentId) {
+          throw consistencyError('Aggregated Session has inconsistent Agent ownership')
+        }
+        seen.add(session.id)
+      }
+      return rows.sort((left, right) =>
         Buffer.compare(Buffer.from(right.createdAt), Buffer.from(left.createdAt)) ||
         Buffer.compare(Buffer.from(right.id), Buffer.from(left.id)),
       )
@@ -1164,6 +1241,16 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   async getEvents(runId: string, afterSeq = 0, limit = 100, agentId?: string): Promise<readonly RunEvent[]> {
     const run = await this.resolveRunState(runId, agentId)
     return run ? this.agent(run.agentId).getEvents(runId, afterSeq, limit) : []
+  }
+
+  async getSessionEvents(sessionId: string, afterId = '0', limit = 100, agentId?: string): Promise<readonly (RunEvent & { recordId: string })[]> {
+    const session = await this.resolveSession(sessionId, agentId)
+    return session ? this.agent(session.agentId).getSessionEvents(sessionId, afterId, limit) : []
+  }
+
+  async getLatestSessionRecordId(sessionId: string, agentId?: string): Promise<string> {
+    const session = await this.resolveSession(sessionId, agentId)
+    return session ? this.agent(session.agentId).getLatestSessionRecordId(sessionId) : '0'
   }
 
   /** 观察提示仍按业务 owner 路由，观测库不可用不影响读取。 */

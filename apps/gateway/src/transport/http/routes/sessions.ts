@@ -20,6 +20,18 @@ import {
   type Session,
 } from '@keiko/protocol'
 
+/** 按会话状态、来源与过期时间计算只读入口能力，供 REST 列表与控制面事件流共用。 */
+export function computeSessionCapabilities(session: Session) {
+  if (session.expiresAt && Date.parse(session.expiresAt) <= Date.now()) {
+    return { canStartRun: false }
+  }
+  const kind = parseSessionKey(session.sessionKey).kind
+  return {
+    canStartRun: session.status === 'active' && kind === 'local',
+    ...(kind !== 'local' ? { canQueueWebInput: true } : {}),
+  }
+}
+
 /** 注册 Session 创建、查询、删除、正式消息、对话快照与只读诊断端点。 */
 export function registerSessionRoutes(
   app: FastifyInstance,
@@ -32,17 +44,7 @@ export function registerSessionRoutes(
 ): void {
   const { store } = dependencies
   const gatewayVersion = readKeikoVersion()
-
-  function capabilities(session: Session) {
-    if (session.expiresAt && Date.parse(session.expiresAt) <= Date.now()) {
-      return { canStartRun: false }
-    }
-    const kind = parseSessionKey(session.sessionKey).kind
-    return {
-      canStartRun: session.status === 'active' && kind === 'local',
-      ...(kind !== 'local' ? { canQueueWebInput: true } : {}),
-    }
-  }
+  const capabilities = computeSessionCapabilities
 
   const resolveAgent = (agentId: string): AgentConfig | undefined =>
     dependencies.agents?.get(agentId) ?? (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
@@ -103,7 +105,17 @@ export function registerSessionRoutes(
   }
 
   app.get('/v1/sessions', { config: { authenticatedOnly: true } }, async (request: FastifyRequest) => {
-    const items = await store.listSessions(parseProjectFilter(request.query))
+    const projectId = parseProjectFilter(request.query)
+    if (typeof store.listSessionsWithActiveStatus === 'function') {
+      const items = await store.listSessionsWithActiveStatus(projectId)
+      return {
+        sessions: items.map((session) => ({
+          ...session,
+          capabilities: capabilities(session),
+        })),
+      }
+    }
+    const items = await store.listSessions(projectId)
     return {
       sessions: await Promise.all(items.map(async (session) => ({
         ...session,
@@ -225,7 +237,7 @@ export function registerSessionRoutes(
       ...statistics?.contextUsage, contextWindow: snapshot.contextWindow }
     const performance = statistics?.performance ?? { averageFirstTokenMs: null, tokensPerSecond: null }
     return { sessionId, mode: snapshot.session.mode, runs: snapshot.runs.map((source) => projectConversationRun(source, snapshot.session)),
-      activeRunId: snapshot.activeRunId, inputQueue: snapshot.inputQueue, currentTaskGroup: snapshot.currentTaskGroup, nextCursor: snapshot.nextCursor, contextUsage, performance,
+      activeRunId: snapshot.activeRunId, latestRecordId: snapshot.latestRecordId ?? '0', inputQueue: snapshot.inputQueue, currentTaskGroup: snapshot.currentTaskGroup, nextCursor: snapshot.nextCursor, contextUsage, performance,
       capabilities: capabilities(snapshot.session) }
   })
 

@@ -143,3 +143,18 @@ it('只向 PTY 传递交互环境，替换旧工作目录并隔离服务凭据',
   const env = terminalEnvironment({ PATH: '/bin', PWD: '/old', KEIKO_GATEWAY_TOKEN: 'test', MODEL_API_KEY: 'test' }, '/project')
   expect(env).toEqual({ PATH: '/bin', PWD: '/project', TERM: 'xterm-256color', COLORTERM: 'truecolor' })
 })
+
+it('统一流式前缀 /v1/streams/terminal 与旧路径共享相同票据与鉴权行为', async () => {
+  const { app, ticket, pty } = await fixture()
+  const value = await ticket()
+  const socket = new Socket()
+  sockets.push(socket)
+  const events: TerminalEvent[] = []
+  const ws = await app.injectWS('/v1/streams/terminal', {
+    socket,
+    headers: { origin, 'sec-websocket-protocol': TERMINAL_PROTOCOL + ', ' + TERMINAL_TICKET_PREFIX + value },
+  }, { onInit(conn) { conn.on('message', data => events.push(JSON.parse(data.toString()))) } })
+  await vi.waitFor(() => expect(events).toContainEqual({ type: 'ready' }))
+  ws.terminate()
+  await vi.waitFor(() => expect(pty.kill).toHaveBeenCalledTimes(1))
+})

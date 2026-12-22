@@ -209,9 +209,10 @@ export function registerRunRoutes(
 
     const originHeader = request.headers.origin as string | undefined
     const sseHeaders: Record<string, string> = {
-      'Content-Type': 'text/event-stream',
+      'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'X-Content-Type-Options': 'nosniff',
     }
     if (originHeader && isAllowedOrigin(originHeader, allowedOrigins)) {
       sseHeaders['Access-Control-Allow-Origin'] = originHeader
@@ -220,7 +221,12 @@ export function registerRunRoutes(
     if (closing) {
       throw Object.assign(new Error('Gateway is closing'), { code: 'GATEWAY_NOT_READY' })
     }
+    reply.hijack()
+    for (const [name, value] of Object.entries(reply.getHeaders())) {
+      if (value !== undefined && name.toLowerCase() !== 'connection') reply.raw.setHeader(name, value)
+    }
     reply.raw.writeHead(200, sseHeaders)
+    reply.raw.flushHeaders()
 
     let currentCursor = afterSeq
     let isClientClosed = false

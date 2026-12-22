@@ -29,7 +29,7 @@ it('保留反代前缀、仅子协议携带票据，握手后按字节分片，�
   const terminal = await gateway.connectTerminal(input, event, controller.signal)
   const socket = Socket.current
   expect(fetch.mock.calls[0]![0]).toBe('https://gateway.example/workbench/v1/terminal/tickets')
-  expect(socket.url.href).toBe('wss://gateway.example/workbench/v1/terminal/stream')
+  expect(socket.url.href).toBe('wss://gateway.example/workbench/v1/streams/terminal')
   expect(socket.protocols).toEqual([TERMINAL_PROTOCOL, TERMINAL_TICKET_PREFIX + ticket])
   const bytes = new TextEncoder().encode('x'.repeat(TERMINAL_INPUT_BYTES - 1) + '中文')
   expect(terminal.write(bytes)).toBe(false)

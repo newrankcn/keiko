@@ -52,9 +52,17 @@ export interface ConversationEntryRecord {
 /** 仅用于执行快照的无正文祖先；保留原生身份与父链，禁止作为真实 Entry 追加落库。 */
 export const CONVERSATION_CONTEXT_ANCESTOR_TYPE = 'keiko.context-ancestor'
 
+/** 事务提交后的内存唤醒元信息；用于把高频流式 delta 与概览变更通知解耦。 */
+export interface TransactionCommitNotice {
+  /** 是否可能影响会话列表概览（新增/删除/改名/Run 活跃状态变化等）；默认 true，纯流式 delta 传 false。 */
+  affectsOverview?: boolean
+  /** 已知受影响的会话 ID；省略时唤醒所属 Agent 下的全部会话订阅者。 */
+  sessionId?: string
+}
+
 /** 宿主提供同一受管 SQLite 连接；追加必须处于业务事务内，不能自行另开写连接。 */
 export interface ConversationEntryStoragePort {
-  transaction<T>(agentId: string, mutation: () => T): T
+  transaction<T>(agentId: string, mutation: () => T, notice?: TransactionCommitNotice): T
   session(session: Pick<Session, 'id' | 'agentId'>): Pick<Session, 'id' | 'createdAt'>
   /**
    * 读取执行快照：安全压缩边界之前的旧正文使用只读祖先占位，原 ID、父链及叶子不变。
@@ -92,7 +100,7 @@ export function conversationRecordId(reference: string): bigint {
 export interface ConversationContentPort {
   /** 在同步事务前完成目标 Session 待提交图片归档；不得跨会话等待，事务内不执行文件 I/O。 */
   prepare(agentId: string, sessionId: string): Promise<void>
-  transaction<T>(agentId: string, mutation: () => T): T
+  transaction<T>(agentId: string, mutation: () => T, notice?: TransactionCommitNotice): T
   /** 仅在业务事务中刷新该会话的待提交原生记录。 */
   flush(session: Pick<Session, 'id' | 'agentId'>, includeModelResponse?: boolean, inputRef?: string): void
   read(session: Pick<Session, 'id' | 'agentId'>): readonly ConversationContent[]

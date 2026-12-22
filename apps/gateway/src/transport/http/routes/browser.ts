@@ -314,10 +314,10 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
   })
 
   const upgrades = new WeakMap<FastifyRequest, { session: BrowserPageSession; handle: BrowserStreamHandle }>()
-  app.get('/v1/browser/stream', {
+  const streamRouteOptions = {
     websocket: true,
     config: { ...view.config, ticketUpgrade: true },
-    preHandler: async request => {
+    preHandler: async (request: FastifyRequest) => {
       if (!request.ws) return
       const origin = requireOrigin(request, authorization.allowedOrigins)
       const ticket = streamTicket(request)
@@ -328,10 +328,14 @@ export function registerManagedBrowserRoutes(app: FastifyInstance, browser: Mana
       socket.once('close', () => session.access.disconnect(handle.id))
       upgrades.set(request, { session, handle })
     },
-  }, (socket, request) => {
+  } as const
+  const streamRouteHandler = (socket: WebSocket, request: FastifyRequest) => {
     const upgrade = upgrades.get(request)
     if (!upgrade) return socket.terminate()
     upgrades.delete(request)
     connectControlStream(socket, upgrade.session, upgrade.handle)
-  })
+  }
+  // 统一 /v1/streams/ 前缀主路径，保留旧 /v1/browser/stream 向后兼容。
+  app.get('/v1/streams/browser/media', streamRouteOptions, streamRouteHandler)
+  app.get('/v1/browser/stream', streamRouteOptions, streamRouteHandler)
 }

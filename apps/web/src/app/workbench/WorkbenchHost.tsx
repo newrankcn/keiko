@@ -27,7 +27,7 @@ import { isVersionConflictError, notifyVersionConflict } from '../../models/gate
 import { getNewSessionDraftKey, promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
 import { useConversation } from '../../features/conversation/useConversation.js'
 import { useConversationSubmission } from '../../features/conversation/useConversationSubmission.js'
-import { useSessionInputs } from '../../features/conversation/useSessionInputs.js'
+import { useSessionOverview } from '../../features/workspace/useSessionOverview.js'
 import { ChannelReplyControl, useChannelReplies } from '../../features/conversation/ChannelReplyControl.js'
 import { SessionInputQueue } from '../../features/conversation/SessionInputQueue.js'
 import { ContextInspector } from '../../features/context-inspector/ContextInspector.js'
@@ -400,6 +400,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const setAgents = useStore(appStore, (state) => state.setAgents)
   const setProjects = useStore(appStore, (state) => state.setProjects)
   const setSessions = useStore(appStore, (state) => state.setSessions)
+  const upsertSessionInStore = useStore(appStore, (state) => state.upsertSessionInStore)
   const updateSessionInStore = useStore(appStore, (state) => state.updateSessionInStore)
   const removeSession = useStore(appStore, (state) => state.removeSession)
   const selectStoredSession = useStore(appStore, (state) => state.selectSession)
@@ -587,24 +588,52 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     void initGatewayData({ verifyGateway: false })
   }, [initGatewayData])
 
-  useEffect(() => {
-    const refreshVisible = () => {
-      if (document.visibilityState === 'visible') void refreshSessions().catch(() => undefined)
-    }
-    // Run 终态会关闭 SSE，此时同步列表状态与后台生成的标题。
-    const unsubscribe = appStore.subscribe((state, previous) => {
-      if (state.conversationSessionId === previous.conversationSessionId && previous.activeRun && !state.activeRun) {
-        void refreshSessions(true).catch(() => undefined)
-      }
-    })
-    window.addEventListener('focus', refreshVisible)
-    document.addEventListener('visibilitychange', refreshVisible)
-    return () => {
-      unsubscribe()
-      window.removeEventListener('focus', refreshVisible)
-      document.removeEventListener('visibilitychange', refreshVisible)
-    }
-  }, [refreshSessions])
+  useSessionOverview({
+    enabled: isGatewayHealthy,
+    onSnapshot: (items) => {
+      if (!alive.current) return
+      setSessions([...items])
+      setSessionRunStatuses(Object.fromEntries(
+        items.map((session) => [session.id, session.activeRunStatus ?? null]),
+      ))
+      setSessionCapabilities(Object.fromEntries(
+        items.map((session) => [session.id, session.capabilities]),
+      ))
+      setHasLoadedSessions(true)
+    },
+    onChanged: (session) => {
+      if (!alive.current) return
+      upsertSessionInStore(session)
+      setSessionRunStatuses((current) => (
+        current[session.id] === (session.activeRunStatus ?? null)
+          ? current
+          : { ...current, [session.id]: session.activeRunStatus ?? null }
+      ))
+      setSessionCapabilities((current) => (
+        current[session.id]?.canStartRun === session.capabilities.canStartRun &&
+        current[session.id]?.canQueueWebInput === session.capabilities.canQueueWebInput
+          ? current
+          : { ...current, [session.id]: session.capabilities }
+      ))
+    },
+    onRemoved: (removedId) => {
+      if (!alive.current) return
+      removeSession(removedId)
+      setSessionRunStatuses((current) => {
+        if (!(removedId in current)) return current
+        const next = { ...current }
+        delete next[removedId]
+        return next
+      })
+      setSessionCapabilities((current) => {
+        if (!(removedId in current)) return current
+        const next = { ...current }
+        delete next[removedId]
+        return next
+      })
+    },
+    onAuthError: onAuthenticationRequired,
+  })
 
   const conversation = useConversation(currentSession?.id ?? null, isGatewayHealthy, (sessionId, capabilities) => {
     setSessionCapabilities((current) =>
@@ -613,11 +642,13 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
         ? current
         : { ...current, [sessionId]: capabilities },
     )
-    void refreshSessions().catch(() => undefined)
-  })
+  }, onAuthenticationRequired)
   const refreshConversation = conversation.refresh
-  const inputQueue = useSessionInputs(currentSession?.id ?? null,
-    isGatewayHealthy && canSubmitInput, refreshConversation)
+  const inputQueue = useMemo(() => ({
+    snapshot: conversation.inputQueue,
+    error: conversation.inputQueueError,
+    accept: conversation.acceptInputQueue,
+  }), [conversation.inputQueue, conversation.inputQueueError, conversation.acceptInputQueue])
   const promptDraftKey = sessionId ? `session:${sessionId}` : getNewSessionDraftKey(draftProjectId)
   const replies = useChannelReplies(promptDraftKey, channelQueue && currentSession?.status === 'active' && !currentSessionExpired &&
     canReply && canWriteChat && isGatewayHealthy ? currentSession.id : undefined,

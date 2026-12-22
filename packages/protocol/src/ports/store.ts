@@ -94,6 +94,8 @@ export interface ConversationReadSnapshot {
   modelId: string | null
   contextWindow: number | null
   activeRunId: string | null
+  /** 同一读事务内最新一条公开 Run 事件的记录 ID（无事件时为 "0"）。 */
+  latestRecordId?: string
   nextCursor: string | null
   /** 同一读事务内的待发送状态。 */
   inputQueue: import('../domain/session-input.js').SessionInputSnapshot
@@ -144,6 +146,8 @@ export interface SessionStore {
   getSessionByKey(sessionKey: SessionKey): Promise<Session | null>
   /** 按创建时间倒序返回全部 Session；用于与工作目录解耦的新式客户端。 */
   listSessions(projectId?: string): Promise<readonly Session[]>
+  /** 单次聚合查询返回全部 Session 及其当前未结束 Run 状态，避免列表与概览流 N+1 查询。 */
+  listSessionsWithActiveStatus(projectId?: string): Promise<readonly (Session & { activeRunStatus: RunStatus | null })[]>
   /** 按实体 ID 聚合历史与活动状态；同一路由的历史实体可单独清理。 */
   listSessionSummaries(projectId?: string): Promise<readonly SessionSummary[]>
   /** 校验不可执行状态；到期后由宿主原子冻结，抛出 SESSION_EXPIRED。 */
@@ -324,9 +328,17 @@ export interface SessionStore {
   appendEvents(events: readonly RunEvent[]): Promise<void>
   /** 唤醒仅提示重新补读已提交事件；调用方负责注销，不把通知作为事实。 */
   subscribeEvents(agentId: string, listener: () => void): () => void
+  /** 按会话范围订阅已提交事件唤醒；不携带正文，调用方须重新读取持久化事实。 */
+  subscribeSessionEvents(agentId: string, sessionId: string, listener: () => void): () => void
+  /** 订阅跨所有 Agent 的会话概览与活跃状态变更唤醒（屏蔽高频流式 delta）。 */
+  subscribeOverviewChanges(listener: (agentId?: string) => void): () => void
   /** 原子追加一次 Skill 加载事实；终态、取消或同 Bundle 重复加载时返回 false。 */
   appendSkillLoadedOnce(runId: string, data: SkillLoadedEventData, timestamp: string): Promise<boolean>
   getEvents(runId: string, afterSeq?: number, limit?: number, agentId?: string): Promise<readonly RunEvent[]>
+  /** 按会话内单调记录 ID 升序分页读取公开 Run 事件，供跨 Run 持续订阅续读。 */
+  getSessionEvents(sessionId: string, afterId?: string, limit?: number, agentId?: string): Promise<readonly (RunEvent & { recordId: string })[]>
+  /** 读取会话最新一条公开 Run 事件的精确记录 ID；无事件时返回 "0"。 */
+  getLatestSessionRecordId(sessionId: string, agentId?: string): Promise<string>
   getLastEventSeq(runId: string): Promise<number>
   /** 读取最近宿主观察提示用于恢复 Link；缺失返回 undefined，不访问观察库。 */
   getRunObservation(runId: string): Promise<import('../domain/trace.js').TelemetryContext | undefined>

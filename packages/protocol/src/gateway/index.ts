@@ -14,6 +14,7 @@ export * from './git.js'
 export * from './file-manager.js'
 export * from './browser.js'
 export * from './terminal.js'
+export * from './event-stream.js'
 export { compareKeikoVersions } from './semver.js'
 export { KEIKO_UPDATE_STAGES } from './update.js'
 export * from './release.js'
@@ -43,6 +44,7 @@ export type GatewayState = 'starting' | 'ready' | 'draining' | 'stopped' | 'fail
 export type GatewayCapability =
   | 'runs'
   | 'sse'
+  | 'event-stream-ws'
   | 'approvals'
   | 'recovery'
   | 'agents'
@@ -694,6 +696,8 @@ export const GATEWAY_ERROR_CODES = {
   BROWSER_INSTALL_FAILED: 'BROWSER_INSTALL_FAILED',
   TERMINAL_TICKET_INVALID: 'TERMINAL_TICKET_INVALID',
   TERMINAL_LIMIT: 'TERMINAL_LIMIT',
+  STREAM_TICKET_INVALID: 'STREAM_TICKET_INVALID',
+  STREAM_LIMIT: 'STREAM_LIMIT',
 } as const
 
 export type GatewayErrorCode = (typeof GATEWAY_ERROR_CODES)[keyof typeof GATEWAY_ERROR_CODES]

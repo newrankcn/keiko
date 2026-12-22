@@ -43,9 +43,19 @@ export function registerSessionInputRoutes(
     const session = await store.getSession(sessionId)
     if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
     if (closing) throw Object.assign(new Error('Gateway is closing'), { code: 'GATEWAY_NOT_READY' })
-    const headers: Record<string, string> = { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive' }
+    const headers: Record<string, string> = {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
+      'X-Content-Type-Options': 'nosniff',
+    }
     if (request.headers.origin && isAllowedOrigin(request.headers.origin, allowedOrigins)) headers['Access-Control-Allow-Origin'] = request.headers.origin
+    reply.hijack()
+    for (const [name, value] of Object.entries(reply.getHeaders())) {
+      if (value !== undefined && name.toLowerCase() !== 'connection') reply.raw.setHeader(name, value)
+    }
     reply.raw.writeHead(200, headers)
+    reply.raw.flushHeaders()
     let stopped = false, notified = true, fingerprint = ''
     let wake: (() => void) | undefined
     const unsubscribe = store.subscribeEvents(session.agentId, () => { notified = true; wake?.() })

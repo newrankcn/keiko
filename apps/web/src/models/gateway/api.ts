@@ -1,4 +1,10 @@
-import { GatewayConnectionError, KeikoGatewayClient } from '@keiko/gateway-client'
+import {
+  GatewayConnectionError,
+  KeikoGatewayClient,
+  type BrowserStatusSubscriptionHandlers,
+  type SessionEventsSubscriptionOptions,
+  type SessionOverviewSubscriptionHandlers,
+} from '@keiko/gateway-client'
 import { GATEWAY_ERROR_CODES, normalizeGatewayBasePath } from '@keiko/protocol/gateway'
 import {
   broadcastAuthCleared,
@@ -306,6 +312,7 @@ export function clearDisabledGatewayTokenAuth(instanceId: string | undefined): b
     gatewayCredentialKind = undefined
     gatewayUserId = undefined
     pendingAuthInstanceId = undefined
+    gatewayClient.disconnectEventStream()
   }
   return removed
 }
@@ -317,9 +324,11 @@ export function syncUserAuthFromStorage(expectedUserId?: string): boolean {
   const stored = readStoredAuth(targetInstanceId)
   if (!stored || stored.kind !== 'user') return false
   if (expectedUserId && stored.userId && stored.userId !== expectedUserId) return false
+  const rotated = gatewayToken !== stored.token
   gatewayToken = stored.token
   gatewayCredentialKind = 'user'
   gatewayUserId = stored.userId ?? gatewayUserId
+  if (rotated) gatewayClient.reconnectEventStream()
   return true
 }
 
@@ -375,6 +384,7 @@ export function clearGatewayToken(options: ClearGatewayTokenOptions = {}): boole
   managedBrowserAvailable = false
   terminalAvailable = false
   pendingAuthInstanceId = undefined
+  gatewayClient.disconnectEventStream()
   clearLegacySessionToken()
   if (runtimeToken) {
     try {
@@ -934,7 +944,22 @@ export function deleteFileEntry(input: DeleteFileEntryInput): Promise<DeleteFile
   return gatewayClient.deleteFileEntry(input)
 }
 
-/** 使用 Gateway 客户端读取 Run SSE，并将去重后的事件交给调用方。 */
+/** 通过控制面单条 WebSocket 订阅全局会话概览。 */
+export function subscribeSessionOverview(handlers: SessionOverviewSubscriptionHandlers): () => void {
+  return gatewayClient.subscribeSessionOverview(handlers)
+}
+
+/** 通过控制面单条 WebSocket 订阅指定会话的 Run 事件、待发送输入队列与会话状态。 */
+export function subscribeSessionEvents(sessionId: string, options: SessionEventsSubscriptionOptions): () => void {
+  return gatewayClient.subscribeSessionEvents(sessionId, options)
+}
+
+/** 通过控制面单条 WebSocket 订阅托管浏览器运行状态。 */
+export function subscribeBrowserStatus(handlers: BrowserStatusSubscriptionHandlers): () => void {
+  return gatewayClient.subscribeBrowserStatus(handlers)
+}
+
+/** 使用 Gateway 客户端读取 Run SSE，并将去重后的事件交给调用方（保留兼容）。 */
 export function consumeRunEvents(
   runId: string,
   options: { after?: number; signal?: AbortSignal; onEvent: (event: RunEvent) => void },

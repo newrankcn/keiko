@@ -18,9 +18,9 @@
 
 成功时响应的 `data.ticket` 为 20 秒内有效的一次性票据。申请票据不会创建进程。每个 Gateway 最多同时保留 32 张待用票据和 12 个终端连接；超限返回 `429 TERMINAL_LIMIT`。
 
-## WebSocket /v1/terminal/stream
+## WebSocket /v1/streams/terminal
 
-子协议按顺序提交 `keiko.terminal.v1`、`keiko.terminal.ticket.<ticket>`，服务端选择前者。票据绑定申请来源，禁止放入 URL。升级时重新核对管理员身份、工作目录与访问模式；无效、已用或过期票据返回 `401 TERMINAL_TICKET_INVALID`。每个成功连接独占一个 PTY。
+统一流式前缀主路径为 `/v1/streams/terminal`（同时保留旧路径 `/v1/terminal/stream` 向后兼容）。子协议按顺序提交 `keiko.terminal.v1`、`keiko.terminal.ticket.<ticket>`，服务端选择前者。票据绑定申请来源，禁止放入 URL。升级时重新核对管理员身份、工作目录与访问模式；无效、已用或过期票据返回 `401 TERMINAL_TICKET_INVALID`。每个成功连接独占一个 PTY。
 
 - 客户端输入为二进制帧，每帧最多 16 KiB；文本控制帧为 `{"type":"resize","cols":100,"rows":28}` 或 `{"type":"ack","length":32}`。
 - 服务端发送 JSON 文本事件：`ready` 表示可以输入，`output` 携带 `data`，`exit` 携带 `code` 和可选的 `signal`，`error` 携带 `message`。

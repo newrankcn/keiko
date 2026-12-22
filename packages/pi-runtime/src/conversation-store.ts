@@ -76,12 +76,12 @@ export class PiConversationStore implements ConversationContentPort {
   }
 
   /** 最外层事务成功后才确认捕获记录；回滚时待提交记录仍保留，交由执行器故障收口。 */
-  transaction<T>(agentId: string, mutation: () => T): T {
-    if (this.transactions.has(agentId)) return mutation()
+  transaction<T>(agentId: string, mutation: () => T, notice?: import('@keiko/protocol').TransactionCommitNotice): T {
+    if (this.transactions.has(agentId)) return this.storage.transaction(agentId, mutation, notice)
     const written = new Map<OpenConversation, Map<string, ConversationEntry>>()
     this.transactions.set(agentId, written)
     try {
-      const result = this.storage.transaction(agentId, mutation)
+      const result = this.storage.transaction(agentId, mutation, notice)
       for (const [live, entries] of written) for (const [id, entry] of entries) {
         if (live.pending.get(id) === entry) {
           live.pending.delete(id)

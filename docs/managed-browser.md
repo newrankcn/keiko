@@ -69,22 +69,30 @@ Gateway 的输入队列和视频转发使用同一个 Node.js 事件循环。控
 
 画面及控制 WebSocket、状态 SSE 和管理 HTTP 使用同一 Gateway 端口与 `gateway.basePath`。用精确的公开页面 Origin（如 `https://keiko.example.com`）配置 `gateway.controlUi.allowedOrigins`，省略 `basePath` 部分。直接访问时，浏览器票据和升级默认信任 Gateway 自身监听端口的 HTTP 回环来源。开发模式下，回环监听的 Gateway 也信任 Vite 默认端口 `16270` 上的 `localhost`、`127.0.0.1` 和 `[::1]` HTTP 来源。自定义开发端口或反向代理需配置实际来源。
 
-若 `basePath` 为 `/tools/keiko`，在 Nginx 的 `http` 块使用 `map`，在相应 HTTPS 虚拟主机配置该前缀。保持原请求路径和 Origin，转发升级头与 `Sec-WebSocket-Protocol`，关闭响应缓冲。空闲超时应长于 Gateway 的 20 秒心跳间隔。
+若 `basePath` 为 `/tools/keiko`，在 Nginx 的 `http` 块使用 `map`，在相应 HTTPS 虚拟主机为统一流式前缀 `/tools/keiko/v1/streams/`（涵盖控制面事件流 `/v1/streams/events`、托管浏览器画面 `/v1/streams/browser/media` 与工作区终端 `/v1/streams/terminal`）转发 WebSocket 升级头与 `Sec-WebSocket-Protocol`，并关闭响应缓冲；空闲超时应长于 Gateway 心跳间隔：
 
 ```nginx
 map $http_upgrade $keiko_connection_upgrade {
     default upgrade;
-    '' close;
+    ''      close;
 }
 
 # 在 HTTPS server 块中使用。
-location /tools/keiko/ {
+location ^~ /tools/keiko/v1/streams/ {
     proxy_pass http://192.168.1.100:16369;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $keiko_connection_upgrade;
     proxy_set_header Origin $http_origin;
     proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+}
+location /tools/keiko/ {
+    proxy_pass http://192.168.1.100:16369;
+    proxy_http_version 1.1;
+    proxy_set_header Origin $http_origin;
     proxy_buffering off;
     proxy_read_timeout 90s;
 }

@@ -533,8 +533,8 @@ export class KeikoApp {
       this.storageCoordinator = new StorageCoordinator()
       let runtime: PiTaskRuntime | undefined
       const conversationStore = new PiConversationStore(new SqliteConversationEntries(this.agentStores,
-        (agentId) => {
-          this.store?.notifyEventsCommitted(agentId)
+        (agentId, notice) => {
+          this.store?.notifyEventsCommitted(agentId, notice)
         }), () => this.imageAttachments)
       this.store = new StorageFacade(this.globalStore, this.agentStores,
         this.storageCoordinator, (sessionId) => runtime?.isSessionActive(sessionId) ?? false,
@@ -851,7 +851,11 @@ export class KeikoApp {
             execution.agentId !== exceptAgentId && execution.execution.origin.kind === 'channel' &&
             execution.execution.origin.channelType === 'wecom' && execution.execution.origin.accountId === accountId),
           resourceRoots: () => this.taskRuntime.getExecutionConfigurations().flatMap((execution) => execution.resourceAccess.allowedRoots),
-          forget: (id) => { this.agentMemoryStore.forgetAgent(id); this.memoryCurationWorker.forgetAgent(id) },
+          forget: (id) => {
+            this.agentMemoryStore.forgetAgent(id)
+            this.memoryCurationWorker.forgetAgent(id)
+            this.store?.notifyOverviewChanged(id)
+          },
         })
       this.jobs.register('agent.delete', this.agentDeletion)
       this.channelManager.installDeletionAdmission((channelType, accountId) =>
@@ -872,6 +876,7 @@ export class KeikoApp {
             if (agent.workspace === undefined) agent.workspace = prepareAgentWorkingDirectory(this.paths, agent.id)
             this.agentProfileStore.ensureAndLoad(agent.id)
             this.agentStores.ensureAgent(agent.id)
+            this.store?.notifyOverviewChanged(agent.id)
           },
           assertAvailable: (id) => this.agentStores.assertAvailable(id),
           assertDirectoryAvailable: (directory) => this.agentDeletion.assertDirectoryAvailable(directory),
@@ -1198,6 +1203,7 @@ export class KeikoApp {
         'system-update',
         'system-backup',
         'sse',
+        'event-stream-ws',
         'approvals',
         'recovery',
         'agents',

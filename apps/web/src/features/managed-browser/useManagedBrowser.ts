@@ -112,53 +112,62 @@ export function useManagedBrowser(canOperate: boolean, onInputRejected: () => vo
 
   useEffect(() => {
     const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let retryable = true
     statusConnection.current = true
-    void gatewayClient.consumeManagedBrowser((next) => {
-      if (controller.signal.aborted) return
-      if (statusRetries.current) {
+    const clearActiveStream = () => {
+      statusConnection.current = false
+      latestState.current = undefined
+      connection.current?.input.cancel()
+      connection.current?.frames.close()
+      connection.current = undefined
+      setConnectedStream(undefined)
+      setCursor(null)
+      setState(undefined)
+    }
+    const unsubscribe = gatewayClient.subscribeBrowserStatus({
+      onState: (next) => {
+        if (controller.signal.aborted) return
+        statusConnection.current = true
+        if (statusRetries.current) {
+          statusRetries.current = 0
+          setError('')
+        }
+        const previousEpoch = latestState.current?.page.epoch
+        if (previousEpoch !== next.page.epoch || next.status !== 'running' || next.restrictions !== 'verified' ||
+            next.owner.kind !== 'user' ||
+            next.owner.epoch !== leaseRef.current) connection.current?.input.cancel()
+        latestState.current = next
+        setState(next)
+        if (previousEpoch && next.status === 'running' && next.page.epoch !== previousEpoch) {
+          setError('')
+        }
+        if (!probed.current && next.status === 'stopped' && next.environment === null) {
+          probed.current = true
+          setChecking(true)
+          void gatewayClient.detectManagedBrowser(controller.signal).catch(error => {
+            if (!controller.signal.aborted) setError(error instanceof Error ? error.message : '浏览器探测失败')
+          }).finally(() => { if (!controller.signal.aborted) setChecking(false) })
+        }
+      },
+      onDisconnected: () => {
+        if (controller.signal.aborted) return
+        // 断网时状态和控制通常一起失效。立刻取消未决输入并清空画面连接，待控制面 WS 自动恢复快照，绝不重放输入。
+        statusRetries.current += 1
+        clearActiveStream()
+        setError('浏览器状态连接已断开，正在重新连接。')
+      },
+      onReconnected: () => {
+        if (controller.signal.aborted) return
+        statusConnection.current = true
         statusRetries.current = 0
         setError('')
-      }
-      const previousEpoch = latestState.current?.page.epoch
-      if (previousEpoch !== next.page.epoch || next.status !== 'running' || next.restrictions !== 'verified' ||
-          next.owner.kind !== 'user' ||
-          next.owner.epoch !== leaseRef.current) connection.current?.input.cancel()
-      latestState.current = next
-      setState(next)
-      if (previousEpoch && next.status === 'running' && next.page.epoch !== previousEpoch) {
-        setError('')
-      }
-      if (!probed.current && next.status === 'stopped' && next.environment === null) {
-        probed.current = true
-        setChecking(true)
-        void gatewayClient.detectManagedBrowser(controller.signal).catch(error => {
-          if (!controller.signal.aborted) setError(error instanceof Error ? error.message : '浏览器探测失败')
-        }).finally(() => { if (!controller.signal.aborted) setChecking(false) })
-      }
-    }, controller.signal).then(() => {
-      if (!controller.signal.aborted) setError('浏览器状态连接已断开，请重新连接。')
-    }).catch(error => {
-      if (error instanceof GatewayConnectionError &&
-          ['GATEWAY_AUTH_REQUIRED', 'PERMISSION_DENIED', 'FORBIDDEN_CORS', 'GATEWAY_PROTOCOL_MISMATCH'].includes(error.code)) retryable = false
-      if (!controller.signal.aborted) setError(error instanceof Error ? error.message : '读取浏览器状态失败')
-    }).finally(() => {
-      if (!controller.signal.aborted) {
-        statusConnection.current = false
-        latestState.current = undefined
-        connection.current?.input.cancel()
-        connection.current?.frames.close()
-        setConnectedStream(undefined)
-        setCursor(null)
-        setState(undefined)
-        // 断网时状态和控制通常一起失效。重取快照后再按当前租约恢复，绝不重放输入。
-        if (retryable && ++statusRetries.current <= 3) {
-          timer = setTimeout(() => setRetry(value => value + 1), statusRetries.current * 500)
-        }
-      }
+      },
+      onError: (error) => {
+        if (controller.signal.aborted) return
+        clearActiveStream()
+        setError(error.message || '读取浏览器状态失败')
+      },
     })
-    return () => { clearTimeout(timer); controller.abort(); statusConnection.current = false }
+    return () => { controller.abort(); unsubscribe(); statusConnection.current = false }
   }, [retry])
 
   useEffect(() => {

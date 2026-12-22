@@ -74,6 +74,8 @@ export interface ConversationSnapshot {
   mode: import('../domain/planning.js').SessionMode
   runs: readonly ConversationRunView[]
   activeRunId: string | null
+  /** 同一读事务内最新一条公开 Run 事件的数据库记录 ID（无事件时为 "0"），供控制面 WS 续读。 */
+  latestRecordId?: string
   nextCursor: string | null
   capabilities: SessionCapabilities
   contextUsage: ConversationContextUsage
