@@ -2036,6 +2036,18 @@ Gateway 接收 `targetVersion`、`channel`、`registry` 三个必需字符串字
 | `reason` | string | 否 | 不支持原因；业务读取不要求安装支持更新 |
 | `active` | boolean | 是 | 包括命令已完成但执行进程仍在收尾的状态 |
 | `operation` | KeikoUpdateOperation 或 null | 是 | 最近一次操作，无历史列表 |
+| `activeWork` | KeikoUpdateActiveWorkSummary | 否 | 更新确认前展示的活跃会话与阻断性任务摘要 |
+
+### KeikoUpdateActiveWorkSummary
+
+| 字段 | 类型 | 必有 | 说明 |
+| --- | --- | --- | --- |
+| `resumableRuns` | number | 是 | 当前进行中且重启后可自动恢复的 Run 数量（`pending`/`running`/`interrupted`） |
+| `waitingApprovalRuns` | number | 是 | 当前保持 `waiting_approval` 的 Run 数量 |
+| `waitingInputRuns` | number | 是 | 当前保持 `waiting_input` 的 Run 数量 |
+| `inFlightSideEffectTools` | number | 是 | 当前正在物理执行中的有副作用工具调用数 |
+| `queuedInputs` | number | 是 | 尚未送达的待处理会话排队输入条数 |
+| `blockingJobs` | number | 是 | 阻断在线更新的破坏性后台任务数（`agent.delete` / `session.delete`） |
 
 ## KeikoUpdateOperation
 

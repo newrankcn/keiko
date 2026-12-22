@@ -185,6 +185,10 @@ export interface AppConfig {
   channelAdapters?: ChannelAdapter[]
   /** 测试或嵌入式宿主注入的 Skill 服务。 */
   skillCatalog?: SkillCatalogPort
+  /** 计划内停机阶段 1（安全检查点软排空）最大等待时间（毫秒），默认 12000。 */
+  shutdownDrainTimeoutMs?: number
+  /** 计划内停机阶段 2（硬中止）最大等待时间（毫秒），默认 5000。 */
+  shutdownHardTimeoutMs?: number
 }
 
 /**
@@ -287,9 +291,13 @@ export class KeikoApp {
   private gatewayPort: number
   private startedAt = new Date().toISOString()
   private readonly desktopOwner?: import('@keiko/protocol/gateway').KeikoDesktopOwner
+  private readonly shutdownDrainTimeoutMs: number
+  private readonly shutdownHardTimeoutMs: number
 
   constructor(config: AppConfig = {}) {
     this.desktopOwner = config.desktopOwner
+    this.shutdownDrainTimeoutMs = config.shutdownDrainTimeoutMs ?? 12_000
+    this.shutdownHardTimeoutMs = config.shutdownHardTimeoutMs ?? 5_000
     const env = config.env ?? process.env.KEIKO_ENV
     this.isDevelopment = env === 'development'
     // 1. 解析数据根目录与各实体路径（规格 5 节）
@@ -886,13 +894,42 @@ export class KeikoApp {
       this.systemUpdates = new WebUpdateService(this.paths.dataRoot, this.version, this.systemSettings, async () => {
         // 等此前已进入存储准入的写入完成；门禁已经关闭，后继新 Run/渠道输入将被拒绝。
         await this.storageCoordinator.withAdmission(async () => undefined)
-        const runs = await this.store.listActiveRuns()
-        const accounts = await this.channelManager.listAccounts()
-        if (this.jobs.hasActive() || runs.length || this.taskRuntime.hasPendingExecution() || this.channelOrchestrator.hasPendingOperations() ||
-            this.sessionTitleWorker.isActive() || this.memoryCurationWorker.isActive() || this.memoryCurationService.hasPendingOperations() ||
-            accounts.some((account) => account.queuedCount > 0 || account.startingCount > 0 || account.activeRunCount > 0)) {
-          throw updateError('KEIKO_UPDATE_BUSY', '仍有未结束任务、渠道输入或后台模型操作，请结束后再更新。')
+        const hasBlockingDeletionJob =
+          this.jobs.hasActive(undefined, 'agent.delete') ||
+          this.jobs.hasActive(undefined, 'session.delete')
+        if (hasBlockingDeletionJob || this.channelOrchestrator.hasPendingOperations()) {
+          throw updateError('KEIKO_UPDATE_BUSY', '仍有删除任务或渠道入站事务正在执行，请完成后再更新。')
         }
+      }, {
+        inspectActiveWork: async () => {
+          const activeRuns = await this.store.listActiveRuns()
+          const runtimeWork = this.taskRuntime.getActiveWorkSummary()
+          const waitingRuns = activeRuns.filter((run) => run.status === 'waiting_approval' || run.status === 'waiting_input').length
+          const blockingJobs =
+            (this.jobs.hasActive(undefined, 'agent.delete') ? 1 : 0) +
+            (this.jobs.hasActive(undefined, 'session.delete') ? 1 : 0)
+          return {
+            resumableRuns: activeRuns.filter((run) => run.status !== 'cancelling').length,
+            waitingRuns,
+            sideEffectingTools: runtimeWork.sideEffectingTools,
+            queuedInputs: this.sessionInputs.countQueuedInputs(),
+            blockingJobs,
+          }
+        },
+        onDrainStart: () => {
+          this.sessionInputs.pauseForUpdate()
+          this.recoveryService.beginDrain()
+          this.taskRuntime.enterSafePointDrain()
+        },
+        onDrainRevert: async () => {
+          if (this.startupController.signal.aborted || this.gatewayState !== 'ready') return
+          this.taskRuntime.exitSafePointDrain()
+          this.recoveryService.reset()
+          const prepared = await this.recoveryService.prepareStartupRecovery(this.startupController.signal)
+          void this.recoveryService.dispatchStartupResumes(prepared.resumeQueue, this.startupController.signal)
+            .catch((error: unknown) => { this.logger?.log('warn', 'Recovery', `Update revert resume failed: ${String(error)}`) })
+          this.sessionInputs.resumeFromUpdate()
+        },
       })
       this.systemBackups = new BackupService({
         paths: this.paths,
@@ -1028,6 +1065,7 @@ export class KeikoApp {
         worktrees: this.worktrees,
         gitCommits: this.gitCommits,
         runtime: this.taskRuntime,
+        onApprovalResolved: (approvalId: string) => this.recoveryService.cancelScheduledApprovalExpiry(approvalId),
         vault: this.vault,
         authService: this.authService,
         attachments: this.imageAttachments,
@@ -1097,15 +1135,24 @@ export class KeikoApp {
       this.logStartupStage('run recovery')
       await this.sessionInputs.recover()
       signal.throwIfAborted()
-      const report = await this.recoveryService.performStartupRecovery(signal)
+      const preparedRecovery = await this.recoveryService.prepareStartupRecovery(signal)
+      const report = preparedRecovery.report
+      this.logger?.log('info', 'Recovery',
+        `Startup recovery reconciled ${report.recoveredCount} runs ` +
+        `(resume=${preparedRecovery.resumeQueue.length}, waitingApproval=${report.preservedWaitingApprovalRuns.length}, ` +
+        `waitingInput=${report.preservedWaitingInputRuns.length}, failedUnknown=${report.failedUnknownRuns.length}, ` +
+        `expiredApprovals=${report.expiredApprovals.length}, failedRecovery=${report.failedRecoveryRuns.length})`)
       signal.throwIfAborted()
       await this.extensions.reconcileManagement()
       signal.throwIfAborted()
       this.logStartupStage('channel connections')
-      // 渠道连接与队列认领同样延后到安装提交及历史任务恢复之后。
+      // 渠道连接与队列认领同样延后到安装提交及历史任务对账之后。
       await this.channelManager.start(signal)
       signal.throwIfAborted()
       this.businessReady = true
+      // 业务就绪后再异步受控派发待恢复 Run（由 RunConcurrencyGate 限流），避免恢复过程阻塞 HTTP/WS 就绪。
+      void this.recoveryService.dispatchStartupResumes(preparedRecovery.resumeQueue, signal)
+        .catch((error: unknown) => { this.logger?.log('error', 'Recovery', String(error)) })
       this.sessionInputs.start()
       // Gateway 就绪后才激活后台客户端，避免首条对话早于 HTTP 装配。
       void this.extensions.start().catch((error: unknown) => { this.logger?.log('error', 'Extension', String(error)) })
@@ -1250,17 +1297,21 @@ export class KeikoApp {
    * 关键不变量保证：若 TaskRuntime 停止失败（有执行未能退出），
    * 严禁关闭数据库，更严禁释放单实例锁，向外抛出异常以防止并发实例启动导致物理执行重叠！
    */
-  stop(timeoutMs = 5000): Promise<void> {
+  stop(timeoutMs?: number): Promise<void> {
+    const hardTimeoutMs = timeoutMs ?? this.shutdownHardTimeoutMs
+    const drainTimeoutMs = timeoutMs !== undefined
+      ? Math.min(this.shutdownDrainTimeoutMs, Math.floor(timeoutMs * 0.6))
+      : this.shutdownDrainTimeoutMs
     this.businessReady = false
     this.startupController.abort()
     if (this.gatewayState !== 'failed' && this.gatewayState !== 'stopped') this.gatewayState = 'draining'
     if (this.stopPromise) return this.stopPromise
     this.stopPromise = (async () => {
-      // 先封闭所有调度入口，再等待尚未返回的启动工作；不能在等待期间继续认领或自动恢复。
+      // 先封闭所有调度入口并通知 TaskRuntime 进入安全检查点软排空，等待尚未返回的启动工作后再两阶段停机。
       this.channelManager.closeAdmission()
       this.recoveryService.beginDrain()
       this.managedBrowser.beginDrain()
-      this.taskRuntime.beginDrain()
+      this.taskRuntime.enterSafePointDrain()
       this.jobs.beginDrain()
       this.sessionInputs.beginClose()
       this.sessionCleanupWorker.beginDrain()
@@ -1269,7 +1320,7 @@ export class KeikoApp {
       this.memoryCurationWorker.beginDrain()
       this.extensions.beginClose()
       await this.startupWork?.catch(() => undefined)
-      await this.stopResources(timeoutMs)
+      await this.stopResources(drainTimeoutMs, hardTimeoutMs)
     })().catch((error: unknown) => {
       this.stopPromise = undefined
       throw error
@@ -1282,8 +1333,8 @@ export class KeikoApp {
     await this.extensions.reconcileManagement()
   }
 
-  /** 串行关闭资源；失败阶段保留库与锁，由后续 stop 重试。 */
-  private async stopResources(timeoutMs: number): Promise<void> {
+  /** 两阶段串行关闭资源：先宽限等待在途副作用工具自然落盘至安全检查点，超时再硬收口；失败阶段保留库与锁。 */
+  private async stopResources(drainTimeoutMs: number, hardTimeoutMs: number): Promise<void> {
     this.systemUpdates?.stop()
     this.systemBackups?.stop()
     if (this.gatewayState === 'stopped') return
@@ -1295,16 +1346,14 @@ export class KeikoApp {
     this.jobs.beginDrain()
     await this.jobs.stop()
     this.extensions.beginClose()
-    // 宿主回收与 Runtime/HTTP 停机并行；先挂拒绝处理，保留失败直到关闭边界报告。
-    const extensionStop = this.extensions.close().then(() => undefined, (cause: unknown) => cause)
     this.sessionInputs.beginClose()
-    const runtimeStop = this.taskRuntime.stop().then(() => undefined, (cause: unknown) => cause)
     this.sessionHistoryWorker.beginDrain()
     this.sessionTitleWorker.beginDrain()
     this.memoryCurationWorker.beginDrain()
     await this.recoveryService.stop()
 
-    // 1. 渠道先停止新入站和队列认领，再关闭 HTTP 写入口。
+    // 1. 阶段一（Safe-Point 软排空）：在关闭渠道入站与 HTTP 服务的同时，允许在途副作用工具自然收口至安全检查点。
+    const safePointDrain = this.taskRuntime.waitForSafePointDrain(drainTimeoutMs)
     await this.channelManager.beginDrain()
 
     // 2. 停止接受新任务并关闭 HTTP 服务
@@ -1313,8 +1362,13 @@ export class KeikoApp {
       this.serverInstance = undefined
     }
 
-    // 3. 停止 TaskRuntime 并等待活跃任务安全退出（规格 13.2 节）
+    await safePointDrain
+    // 软排空结束后关闭扩展宿主，避免在途扩展工具尚未落盘时被提前销毁子进程。
+    const extensionStop = this.extensions.close().then(() => undefined, (cause: unknown) => cause)
+
+    // 3. 阶段二（硬收口）：中止仍超出宽限的长耗时任务并等待物理退出（规格 13.2 节）
     // 若未能如期停止，抛出异常，中断关闭流程，保护数据库与实例锁
+    const runtimeStop = this.taskRuntime.stop().then(() => undefined, (cause: unknown) => cause)
     let stopTimer: NodeJS.Timeout | undefined
     try {
       await Promise.race([
@@ -1322,10 +1376,10 @@ export class KeikoApp {
         new Promise<never>((_resolve, reject) => {
           stopTimer = setTimeout(() => {
             reject(Object.assign(
-              new Error(`TaskRuntime did not stop within ${timeoutMs}ms`),
+              new Error(`TaskRuntime did not stop within ${hardTimeoutMs}ms`),
               { code: 'RUNTIME_STOP_TIMEOUT' },
             ))
-          }, timeoutMs)
+          }, hardTimeoutMs)
         }),
       ])
     } finally {
@@ -1336,7 +1390,7 @@ export class KeikoApp {
     let memoryStopTimer: NodeJS.Timeout | undefined
     try {
       await Promise.race([Promise.all([this.memoryCurationWorker.stop(), this.sessionTitleWorker.stop()]), new Promise<never>((_resolve, reject) => {
-        memoryStopTimer = setTimeout(() => reject(Object.assign(new Error('Background model workers did not stop in time'), { code: 'RUNTIME_STOP_TIMEOUT' })), timeoutMs)
+        memoryStopTimer = setTimeout(() => reject(Object.assign(new Error('Background model workers did not stop in time'), { code: 'RUNTIME_STOP_TIMEOUT' })), hardTimeoutMs)
       })])
     } finally { if (memoryStopTimer) clearTimeout(memoryStopTimer) }
     await this.channelMessageDelivery.stop()

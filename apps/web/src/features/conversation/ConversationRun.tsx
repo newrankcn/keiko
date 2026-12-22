@@ -248,7 +248,13 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
         <ConversationRunContent view={view} onOpenFile={onOpenFile} />
         {view.pendingApproval && !hideApproval && <ApprovalActionArea approval={view.pendingApproval} onResolved={onApprovalResolved} />}
         {view.run.status === 'failed' && <div className="space-y-2 rounded-2xl border border-destructive/30 bg-destructive-muted p-3.5 text-[12px] text-destructive">
-          <div className="font-medium">{view.run.errorReason === 'MAX_TURNS_EXCEEDED' ? '任务已达到轮数上限' : '任务执行异常终止'}</div>
+          <div className="font-medium">
+            {view.run.errorReason === 'MAX_TURNS_EXCEEDED'
+              ? '任务已达到轮数上限'
+              : view.run.errorReason === 'TOOL_OUTCOME_UNKNOWN' || view.run.errorReason === 'CODEMODE_INTERRUPTED'
+                ? formatErrorCode(view.run.errorReason).title
+                : '任务执行异常终止'}
+          </div>
           {view.run.errorReason === 'MAX_TURNS_EXCEEDED' && <div>
             可在当前会话发送消息继续任务。
           </div>}
@@ -258,7 +264,12 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
           {view.run.errorDetails && <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-background/60 p-2.5 text-[11px] select-text">{view.run.errorDetails}</pre>}
         </div>}
         {view.run.status === 'cancelled' && <p className="text-[12px] text-muted-foreground">任务已停止，可继续对话。</p>}
-        {onContinue && <Button size="sm" variant="outline" disabled={editDisabled || continuing} onClick={() => void continueResponse()}>
+        {onContinue && <Button
+          size="sm"
+          variant={view.run.status === 'failed' && (view.run.errorReason === 'TOOL_OUTCOME_UNKNOWN' || view.run.errorReason === 'CODEMODE_INTERRUPTED') ? 'default' : 'outline'}
+          disabled={editDisabled || continuing}
+          onClick={() => void continueResponse()}
+        >
           {continuing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : retryResponse
             ? <RefreshCw className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
           {continuing ? '正在接续…' : retryResponse ? '重试' : '继续对话'}

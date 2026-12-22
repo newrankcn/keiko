@@ -32,8 +32,9 @@ export function parseInstalledDefinition(
       EnvironmentVariables?: Record<string, unknown>; ProgramArguments?: unknown
     }
     if (!value || !Array.isArray(value.ProgramArguments)) throw invalid('Invalid LaunchAgent configuration')
-    const keys = new Set(['KeikoManaged', 'Label', 'AssociatedBundleIdentifiers', 'ProgramArguments', 'EnvironmentVariables', 'RunAtLoad', 'KeepAlive'])
-    if (Object.keys(value).some((key) => !keys.has(key)) || value.RunAtLoad !== true || value.KeepAlive !== true) {
+    const keys = new Set(['KeikoManaged', 'Label', 'AssociatedBundleIdentifiers', 'ProgramArguments', 'EnvironmentVariables', 'RunAtLoad', 'KeepAlive', 'ExitTimeOut'])
+    if (Object.keys(value).some((key) => !keys.has(key)) || value.RunAtLoad !== true || value.KeepAlive !== true ||
+        (value.ExitTimeOut !== undefined && value.ExitTimeOut !== 30)) {
       throw invalid('Custom LaunchAgent settings cannot be preserved automatically')
     }
     environment = value.EnvironmentVariables ?? {}
@@ -42,9 +43,9 @@ export function parseInstalledDefinition(
   } else {
     environment = {}
     let command: string[] | undefined
-    const directives = new Set(['Description', 'After', 'Type', 'User', 'WorkingDirectory', 'Environment', 'ExecStart', 'Restart', 'RestartSec', 'WantedBy'])
+    const directives = new Set(['Description', 'After', 'Type', 'User', 'WorkingDirectory', 'Environment', 'ExecStart', 'Restart', 'RestartSec', 'TimeoutStopSec', 'WantedBy'])
     const fixed: Record<string, string> = {
-      Description: 'Keiko Gateway', After: 'default.target', Type: 'simple', Restart: 'on-failure', RestartSec: '3',
+      Description: 'Keiko Gateway', After: 'default.target', Type: 'simple', Restart: 'on-failure', RestartSec: '3', TimeoutStopSec: '35',
       WantedBy: systemService ? 'multi-user.target' : 'default.target',
     }
     for (const raw of content.split(/\r?\n/)) {

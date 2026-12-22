@@ -13,6 +13,7 @@ const subscribeSessionEventsMock = vi.fn((sessionId: string, options: SessionEve
 vi.mock('../src/models/gateway/api.js', () => ({
   getGatewayInstanceId: () => undefined,
   getConversation: (...args: unknown[]) => getConversationMock(...args),
+  isGatewayAuthenticationError: (error: unknown) => Boolean((error as { status?: number } | null)?.status === 401),
   subscribeSessionEvents: (sessionId: string, options: SessionEventsSubscriptionOptions) =>
     subscribeSessionEventsMock(sessionId, options),
 }))
@@ -218,6 +219,59 @@ describe('Web 控制面统一会话流模型与概览增量更新', () => {
     expect(getConversationMock).toHaveBeenCalledTimes(4)
     expect(getConversationMock).toHaveBeenNthCalledWith(3, 'sess-inc', { limit: 2 }, expect.any(AbortSignal))
     expect(getConversationMock).toHaveBeenNthCalledWith(4, 'sess-inc', {}, expect.any(AbortSignal))
+
+    model.close()
+  })
+
+  it('首屏拉取遇到 503 GATEWAY_NOT_READY 或网络错误时自动退避重试，并在恢复后建立事件订阅', async () => {
+    vi.useFakeTimers()
+    const sess = makeSession('sess-retry', createdAt, '重启恢复测试')
+    appStore.getState().setSessions([sess])
+    appStore.getState().selectSession('sess-retry')
+
+    const notReadyError = Object.assign(new Error('Gateway is starting'), {
+      status: 503,
+      code: 'GATEWAY_NOT_READY',
+    })
+    getConversationMock
+      .mockRejectedValueOnce(notReadyError)
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(makeSnapshot('sess-retry', '77'))
+
+    const model = createConversationModel('sess-retry', vi.fn(), undefined, { retryBackoffMs: [50, 100] })
+    await vi.waitFor(() => expect(getConversationMock).toHaveBeenCalledTimes(1))
+    expect(model.getSnapshot().error).toBe('服务正在重启或恢复会话，正在自动重连…')
+    expect(subscribeSessionEventsMock).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(50)
+    await vi.waitFor(() => expect(getConversationMock).toHaveBeenCalledTimes(2))
+    expect(model.getSnapshot().error).toBe('服务正在重启或恢复会话，正在自动重连…')
+
+    await vi.advanceTimersByTimeAsync(100)
+    await vi.waitFor(() => expect(subscribeSessionEventsMock).toHaveBeenCalledTimes(1))
+    expect(model.getSnapshot().error).toBeNull()
+    expect(capturedStream?.options.afterId).toBe('77')
+
+    model.close()
+  })
+
+  it('首屏拉取遇到 401 认证失效时不进入瞬态重试循环，直接通知上层重新登录', async () => {
+    vi.useFakeTimers()
+    const sess = makeSession('sess-auth', createdAt, '鉴权失败测试')
+    appStore.getState().setSessions([sess])
+    appStore.getState().selectSession('sess-auth')
+
+    const authError = Object.assign(new Error('Unauthorized'), { status: 401 })
+    getConversationMock.mockRejectedValue(authError)
+    const onAuthError = vi.fn()
+
+    const model = createConversationModel('sess-auth', vi.fn(), onAuthError, { retryBackoffMs: [20, 40] })
+    await vi.waitFor(() => expect(onAuthError).toHaveBeenCalledTimes(1))
+    expect(model.getSnapshot().error).toBe('登录凭据已失效，请重新登录。')
+
+    await vi.advanceTimersByTimeAsync(200)
+    expect(getConversationMock).toHaveBeenCalledTimes(1)
+    expect(subscribeSessionEventsMock).not.toHaveBeenCalled()
 
     model.close()
   })

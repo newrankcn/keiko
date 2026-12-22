@@ -321,8 +321,14 @@ export class SqliteSessionInputs {
     this.touch(sessionId, reason)
   }
 
+  /** 统计当前 Agent 库中处于 queued 与 dispatching 的未完成待发输入总数。 */
+  countPendingDispatchInputs(): number {
+    const row = this.db.prepare("SELECT count(*) AS count FROM run_events WHERE session_id IS NOT NULL AND type IN ('session.input.queued','session.input.dispatching')").get() as { count: number }
+    return row.count
+  }
+
   /** 只在执行器退出后回收未送达认领；已送达记录永远不重新排队。 */
-  releaseRun(runId: string): void {
+  releaseRun(runId: string, options?: { readonly shutdown?: boolean }): void {
     const run = this.db.prepare('SELECT session_id AS sessionId FROM runs WHERE id = ?').get(runId) as { sessionId: string } | undefined
     if (!run) return
     const rows = this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type = 'session.input.dispatching' AND json_extract(data, '$.runId') = ?").all(run.sessionId, runId) as { id: string }[]
@@ -333,7 +339,11 @@ export class SqliteSessionInputs {
       if (record.delivery === 'steer' && channelSource) {
         // SessionInputService 先将该渠道来源单独收口，再调用 releaseRun，避免其扩散为队列暂停。
         this.fail(row.id, 'INPUT_FAILED', false)
-      } else this.release(row.id, 'INPUT_FAILED')
+      } else {
+        // 优雅停机/更新排空时确认尚未交付的本地输入（含未送达 steer）直接放回队首且不暂停队列，重启后自动续发。
+        const pauseReason = options?.shutdown ? null : 'INPUT_FAILED'
+        this.release(row.id, pauseReason)
+      }
     }
   }
 
@@ -346,7 +356,8 @@ export class SqliteSessionInputs {
         WHERE message_kind = 'text' AND event_id = ? AND session_id = ? LIMIT 1`).get(conversationRecordId(row.id), row.sessionId)
       // 无法确认交付的旧渠道引导隔离为 failed，禁止恢复成普通 queued 盲目重放。
       if (record.delivery === 'steer' && channelSource) this.fail(row.id, 'INPUT_FAILED', false)
-      else this.release(row.id, channelSource || record.webOrigin ? null : 'INPUT_FAILED')
+      // 普通 queue 认领在尚未创建 Run 前中断，无重复执行风险，直接回队不暂停；崩溃后的本地 steer 保守暂停。
+      else this.release(row.id, channelSource || record.webOrigin || record.delivery === 'queue' ? null : 'INPUT_FAILED')
     }
   }
 

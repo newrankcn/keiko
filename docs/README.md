@@ -32,6 +32,7 @@
 - [Agent 记忆能力调整方案（讨论稿，尚未实施）](./specs/agent-memory-improvements.md)
 - [项目规划与路线图](./project/roadmap.md)
 - [版本发布记录 (Changelog)](./release/CHANGELOG.md)
+- [Alpha 与正式版发布操作手册](./release/handbook.md)
 - [标签发布说明与操作流程](./release/README.md)
 
 ## 现行 HTTP/SSE 传输参考

@@ -30,7 +30,7 @@ export type {
   GatewayInstalledConfiguration, KeikoDirectInstallation, KeikoUpdatePreferences, KeikoUpdateResult,
   KeikoUpdateChannel, SystemSettings, UpdateSystemSettingsInput, KeikoUpdateCheckResult,
   KeikoUpdateLauncher, KeikoUpdateProcess, KeikoUpdateTaskContext, KeikoUpdateOperation, KeikoUpdateStatus,
-  KeikoUpdateStage, KeikoUpdateProgress,
+  KeikoUpdateActiveWorkSummary, KeikoUpdateStage, KeikoUpdateProgress,
   ApplyKeikoUpdateInput,
 } from './update.js'
 

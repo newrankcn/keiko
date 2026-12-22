@@ -6,9 +6,9 @@ import type { VaultService } from '../../../infrastructure/vault-service.js'
 /** 注册工具审批决策端点，并在决策持久化后唤醒对应 Run。 */
 export function registerApprovalRoutes(
   app: FastifyInstance,
-  dependencies: { store: SessionStore; runtime: TaskRuntime; vault?: VaultService },
+  dependencies: { store: SessionStore; runtime: TaskRuntime; vault?: VaultService; onApprovalResolved?: (approvalId: string) => void },
 ): void {
-  const { store, runtime, vault } = dependencies
+  const { store, runtime, vault, onApprovalResolved } = dependencies
   const decisionChains = new Map<string, Promise<unknown>>()
 
   /** 同一审批的读取、输入暂存与决策串行执行，后到请求不能覆盖已批准请求的输入。 */
@@ -92,6 +92,7 @@ export function registerApprovalRoutes(
         throw error
       }
       if (body.decision === 'reject') vault?.discardApprovalInput(approvalId)
+      onApprovalResolved?.(approvalId)
 
       runtime.resume(approval.runId)
         .then(() => runtime.waitForExecution(approval.runId))

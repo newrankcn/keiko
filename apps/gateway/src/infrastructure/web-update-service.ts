@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { isSea } from 'node:sea'
-import type { ApplyKeikoUpdateInput, KeikoDesktopInstallation, KeikoUpdateStatus } from '@keiko/protocol/gateway'
+import type { ApplyKeikoUpdateInput, KeikoDesktopInstallation, KeikoUpdateActiveWorkSummary, KeikoUpdateStatus } from '@keiko/protocol/gateway'
 import type { SystemSettingsService } from './system-settings-service.js'
 import { GatewayServiceManager } from './service-manager/index.js'
 import { discoverGatewayService } from './service-manager/discovery.js'
@@ -18,9 +18,20 @@ import { currentDesktopBundle } from './desktop-bundle.js'
 import { captureDesktopInstallation, desktopUpdateMaintenanceActive } from './desktop-update-state.js'
 import { assertGatewayCommandPermission } from './gateway-command.js'
 
+/** 在线更新与宿主执行生命周期的协同钩子；均由 KeikoApp 显式注入。 */
+export interface WebUpdateLifecycleHooks {
+  /** 采集当前进行中的会话、在途副作用工具、排队输入与阻断更新的后台 Job 摘要。 */
+  inspectActiveWork?: () => Promise<KeikoUpdateActiveWorkSummary>
+  /** 更新已通过硬阻断检查并关闭准入后触发，利用下载窗口执行安全检查点软排空。 */
+  onDrainStart?: () => void
+  /** 更新未触发停机即失败或回退并解除门禁时触发，原地恢复被软排空挂起的会话。 */
+  onDrainRevert?: () => Promise<void> | void
+}
+
 /** 宿主一次性更新协调；状态文件跨 Gateway 重启，实际安装继续由现有 CLI 承担。 */
 export class WebUpdateService {
   private blocked = false
+  private drainedForUpdate = false
   private timer?: ReturnType<typeof setInterval>
   private refreshing?: Promise<KeikoUpdateStatus>
   private submitting = false
@@ -29,7 +40,8 @@ export class WebUpdateService {
   private supported = false
 
   constructor(private readonly dataRoot: string, private readonly currentVersion: string,
-    private readonly settings: SystemSettingsService, private readonly assertIdle: () => Promise<void>) {
+    private readonly settings: SystemSettingsService, private readonly assertIdle: () => Promise<void>,
+    private readonly hooks?: WebUpdateLifecycleHooks) {
     try {
       const operation = readUpdateOperation(dataRoot)
       this.blocked = Boolean(operation && (operation.state === 'running' || operation.pendingSpawns.length ||
@@ -115,6 +127,9 @@ export class WebUpdateService {
           ...(settings.candidate ? { candidate: settings.candidate } : {}),
           state: 'running', processes: [], pendingSpawns: [], progress: [{ stage: 'preparing', startedAt }],
         }))
+        // 更新操作已登记：在独立更新器下载与校验新包期间同步进入安全检查点软排空，最大化会话无缝恢复率。
+        this.drainedForUpdate = true
+        this.hooks?.onDrainStart?.()
         try {
           await task.start(command, windowsLauncher, systemTask)
         } catch (error) {
@@ -129,6 +144,10 @@ export class WebUpdateService {
         if (readUpdateOperation(this.dataRoot)?.idempotencyKey !== idempotencyKey) {
           this.blocked = false
           if (stagedTask) fs.rmSync(stagedTask.directory, { recursive: true, force: true })
+          if (this.drainedForUpdate) {
+            this.drainedForUpdate = false
+            await Promise.resolve(this.hooks?.onDrainRevert?.()).catch(() => undefined)
+          }
         }
         throw error
       }
@@ -170,13 +189,24 @@ export class WebUpdateService {
         try { await task.cleanup(); this.cleaned.add(operation.id) } catch { /* 任务不自动重试，保留定义及日志供后续清理。 */ }
       }
     } else this.blocked = this.submitting && this.blocked
+    // 若更新在停机切换前失败或中断且本进程仍然存活，门禁解除后自动退出软排空并原地恢复被挂起会话。
+    if (!this.isBlocked() && this.drainedForUpdate) {
+      this.drainedForUpdate = false
+      void Promise.resolve(this.hooks?.onDrainRevert?.()).catch(() => undefined)
+    }
+    let activeWork: KeikoUpdateActiveWorkSummary | undefined
+    if (this.hooks?.inspectActiveWork) {
+      try { activeWork = await this.hooks.inspectActiveWork() }
+      catch { /* 活跃摘要采集失败不阻断更新状态查询。 */ }
+    }
     try {
       if (!this.supported) { await this.assertSupported(); this.supported = true }
-      return { supported: true, active: this.isBlocked(), operation }
+      return { supported: true, active: this.isBlocked(), operation, ...(activeWork ? { activeWork } : {}) }
     } catch (error) {
       const code = (error as { code?: string }).code
       return { supported: false, reason: code?.startsWith('KEIKO_') || code === 'GATEWAY_SERVICE_PERMISSION_REQUIRED'
-        ? (error as Error).message : '无法确认安装权限或独立任务环境，请使用终端更新。', active: this.isBlocked(), operation }
+        ? (error as Error).message : '无法确认安装权限或独立任务环境，请使用终端更新。', active: this.isBlocked(), operation,
+        ...(activeWork ? { activeWork } : {}) }
     }
   }
 

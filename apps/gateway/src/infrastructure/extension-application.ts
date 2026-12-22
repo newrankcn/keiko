@@ -343,7 +343,9 @@ export class ExtensionApplication {
       questions: { answer: async (input) => {
         const question = required(await store.getQuestion(input.runId, input.questionId), 'QUESTION_NOT_FOUND')
         const { runId, questionId, ...answer } = input
-        return store.resolveQuestionAtomic(runId, questionId, parseQuestionResolution(question, answer))
+        const resolved = await store.resolveQuestionAtomic(runId, questionId, parseQuestionResolution(question, answer))
+        void d.runtime.resume(runId).catch(() => undefined)
+        return resolved
       } },
       plans: { list: async (id) => list(await required(d.plans).list(id)), get: (id, planId) => required(d.plans).get(id, planId),
         download: async (id, planId) => { const result = await required(d.plans).download(id, planId); return { bytes: new TextEncoder().encode(result.content), mimeType: 'text/markdown', fileName: result.fileName } } },

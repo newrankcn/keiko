@@ -176,10 +176,26 @@ export interface KeikoUpdateOperation {
   error?: { code: string; message: string }
 }
 
+/** 在线更新前活跃会话与后台任务只读摘要；供页面提示软排空影响及阻断状态。 */
+export interface KeikoUpdateActiveWorkSummary {
+  /** 可在更新重启后自动恢复的活跃会话数（running / pending / waiting_approval / waiting_input / interrupted）。 */
+  resumableRuns: number
+  /** 当前等待用户审批或提问回答的会话数。 */
+  waitingRuns: number
+  /** 当前正在物理执行中的有副作用工具或 Code Mode 脚本数（软排空将尽量等待其完成）。 */
+  sideEffectingTools: number
+  /** 队列中尚未执行的待发输入条数（本地与渠道）。 */
+  queuedInputs: number
+  /** 正在执行删除等阻断更新的后台管理 Job 数（大于 0 时禁止更新）。 */
+  blockingJobs: number
+}
+
 /** 页面更新能力与最近结果；active 包括已写终态但进程尚未退出的收尾阶段。 */
 export interface KeikoUpdateStatus {
   supported: boolean
   reason?: string
   active: boolean
   operation: KeikoUpdateOperation | null
+  /** 当前实例进行中的会话与阻断任务摘要；读取异常时省略，不阻断状态查询。 */
+  activeWork?: KeikoUpdateActiveWorkSummary
 }

@@ -85,6 +85,16 @@ export interface ActiveRunActivitySnapshot {
   readonly activeTools: readonly { readonly name: string; readonly startedAt: number }[]
 }
 
+/** 运行时内存中活跃工作摘要，供停机排空与在线更新预检展示使用。 */
+export interface RuntimeActiveWorkSummary {
+  /** 进程内正在驱动的活跃执行器数量。 */
+  readonly activeExecutions: number
+  /** 尚在配置准备阶段的操作数量。 */
+  readonly preparingOperations: number
+  /** 正在物理执行中的有副作用工具或 Code Mode 脚本数量。 */
+  readonly sideEffectingTools: number
+}
+
 /** Gateway 控制 Task 生命周期的端口；具体推理和工具循环由 Pi SDK 实现。 */
 export interface TaskRuntime {
   /** 原子创建 Run 并在后台启动 Pi AgentSession；同键并发共享创建结果，幂等记录不跨进程保留。 */
@@ -99,6 +109,17 @@ export interface TaskRuntime {
   cancel(runId: string, reason?: RunCancelReason): Promise<RunHandle>
   /** 认领并投递到当前执行段的安全边界，不中止模型或工具。 */
   steer(runId: string, inputRef: string, revision: number): Promise<void>
+  /**
+   * 进入安全检查点软排空：禁止开启新模型流与新工具分发，立即释放等待态与无副作用流，
+   * 允许在途副作用工具或脚本自然完成后在安全检查点退出。
+   */
+  enterSafePointDrain?(): void
+  /** 在线更新未进入停机即失败回退时退出软排空状态，恢复执行准入。 */
+  exitSafePointDrain?(): void
+  /** 等待全部活跃执行器在宽限期内收敛至安全检查点；全部退出返回 true，超时返回 false。 */
+  waitForSafePointDrain?(timeoutMs: number): Promise<boolean>
+  /** 返回当前进程内活跃执行与在途副作用工具摘要。 */
+  getActiveWorkSummary?(): RuntimeActiveWorkSummary
   /** 停止接收执行并等待所有活跃会话退出。 */
   stop(): Promise<void>
   /** 只作调度预检；实际执行仍由 Runtime 原子预留槽位，可选复核 Session 独占权。 */

@@ -51,12 +51,12 @@ const KEIKO_SERVICE_MARKER = 'keiko-gateway-managed-service-v1'
 const PROFILE_PATTERN = /^[A-Za-z0-9_-]+$/
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/
 const LAUNCHCTL_SERVICE_MISSING_PATTERN = /could not find (?:specified )?service|service .*not found|no such process/i
-const LAUNCHCTL_UNLOAD_TIMEOUT_MS = 10_000
+const LAUNCHCTL_UNLOAD_TIMEOUT_MS = 25_000
 const LAUNCHCTL_BOOTSTRAP_RETRY_MS = 5_000
 const LAUNCHCTL_POLL_INTERVAL_MS = 100
 const GATEWAY_READY_TIMEOUT_MS = 10 * 60_000
 const GATEWAY_READY_POLL_INTERVAL_MS = 250
-const WINDOWS_STOP_TIMEOUT_MS = 10_000
+const WINDOWS_STOP_TIMEOUT_MS = 25_000
 const WINDOWS_TASK_POLL_INTERVAL_MS = 1_000
 const WINDOWS_TASK_QUERY_TIMEOUT_MS = 15_000
 
@@ -971,6 +971,7 @@ export class GatewayServiceManager {
         : []),
       'Restart=on-failure',
       'RestartSec=3',
+      'TimeoutStopSec=35',
       '',
       '[Install]',
       `WantedBy=${this.linuxServiceScope === 'system' ? 'multi-user.target' : 'default.target'}`,
@@ -1007,6 +1008,7 @@ export class GatewayServiceManager {
       `<key>EnvironmentVariables</key><dict>${environmentXml}</dict>`,
       '<key>RunAtLoad</key><true/>',
       '<key>KeepAlive</key><true/>',
+      '<key>ExitTimeOut</key><integer>30</integer>',
       '</dict>',
       '</plist>',
       '',

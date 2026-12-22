@@ -144,6 +144,8 @@ export interface ServerDependencies {
   /** 用户显式发起的 Git 提交、推送与提交信息生成；缺失时不公开对应接口。 */
   gitCommits?: GitCommitService
   runtime: TaskRuntime
+  /** 审批已人工决策后通知宿主清理重启保留的审批到期定时器。 */
+  onApprovalResolved?: (approvalId: string) => void
   vault?: VaultService
   /** 内置 RBAC 与 JWT 认证服务；内存测试服务器可省略，省略时仅保留 gateway-token 超级主体。 */
   authService?: AuthService

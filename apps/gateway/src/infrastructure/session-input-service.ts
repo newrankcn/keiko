@@ -20,6 +20,7 @@ export type SessionDriveResult = 'retry_later' | void
 export class SessionInputService implements SessionInputRuntimePort {
   private started = false
   private closing = false
+  private updatePaused = false
   private readonly driving = new Map<string, Promise<void>>()
   private readonly again = new Set<string>()
   private readonly retryOnNextPoll = new Set<string>()
@@ -72,6 +73,28 @@ export class SessionInputService implements SessionInputRuntimePort {
     if (this.debounceTimer) clearInterval(this.debounceTimer)
     this.debounceTimer = undefined
     for (const unsubscribe of this.subscriptions.splice(0)) unsubscribe()
+  }
+
+  /** 在线更新软排空期间暂停新队列认领，不销毁已有订阅，供失败回退时原地恢复。 */
+  pauseForUpdate(): void {
+    this.updatePaused = true
+  }
+
+  /** 在线更新未停机即回退时恢复队列调度并重新扫描待发输入。 */
+  resumeFromUpdate(): void {
+    if (!this.updatePaused || this.closing) return
+    this.updatePaused = false
+    if (this.started) this.scanQueued()
+  }
+
+  /** 汇总当前所有已发现 Agent 库中尚未执行的待发输入总数（含本地与渠道）。 */
+  countQueuedInputs(): number {
+    let total = 0
+    for (const { agentId } of this.databases.listDatabases()) {
+      try { total += this.repository(agentId).countPendingDispatchInputs() }
+      catch { /* 单个库临时不可读时不阻断汇总。 */ }
+    }
+    return total
   }
 
   async stop(): Promise<void> {
@@ -206,7 +229,7 @@ export class SessionInputService implements SessionInputRuntimePort {
 
   /** 执行槽释放后跨 Agent 轮转重查本地持久队列；Runtime 仍负责原子准入。 */
   capacityAvailable(): void {
-    if (!this.started || this.closing) return
+    if (!this.started || this.closing || this.updatePaused) return
     const buckets = [...this.watched].map(([agentId, sessions]) => [...sessions].map((sessionId) => ({ agentId, sessionId }))).filter((sessions) => sessions.length > 0)
     if (!buckets.length) return
     const start = this.nextCapacityAgentIndex % buckets.length
@@ -221,11 +244,11 @@ export class SessionInputService implements SessionInputRuntimePort {
     }
   }
 
-  async settled(sessionId: string, runId: string): Promise<void> {
+  async settled(sessionId: string, runId: string, options?: { readonly shutdown?: boolean }): Promise<void> {
     const session = await this.store.getSession(sessionId)
     if (!session) return
     await this.failUnsentChannelSteers(session.agentId, runId)
-    await this.coordinator.withAdmission(async () => this.content.transaction(session.agentId, () => this.repository(session.agentId).releaseRun(runId)))
+    await this.coordinator.withAdmission(async () => this.content.transaction(session.agentId, () => this.repository(session.agentId).releaseRun(runId, options)))
   }
 
   /** 将旧执行器遗留的未送达引导收口为原来源失败，避免其阻塞或被独立重跑。 */
@@ -328,13 +351,13 @@ export class SessionInputService implements SessionInputRuntimePort {
   }
 
   private wakeAgent(agentId: string): void {
-    if (!this.started || this.closing) return
+    if (!this.started || this.closing || this.updatePaused) return
     for (const sessionId of this.watched.get(agentId) ?? []) void this.wakeSession(agentId, sessionId)
   }
 
   /** 同一 Agent 和 Session 的重复唤醒合并为一次补查；不同 Session 可各自准备 Run。 */
   wakeSession(agentId: string, sessionId: string): Promise<void> {
-    if (!this.started || this.closing) return Promise.resolve()
+    if (!this.started || this.closing || this.updatePaused) return Promise.resolve()
     this.watchAgent(agentId)
     this.watched.get(agentId)!.add(sessionId)
     const key = driveKey(agentId, sessionId)
@@ -366,8 +389,8 @@ export class SessionInputService implements SessionInputRuntimePort {
 
   private async drive(agentId: string, sessionId: string): Promise<void> {
     const session = await this.store.getSession(sessionId, agentId)
-    if (this.closing || !session || session.agentId !== agentId || !this.repository(agentId).hasDispatchableInput(sessionId)) {
-      this.watched.get(agentId)?.delete(sessionId)
+    if (this.closing || this.updatePaused || !session || session.agentId !== agentId || !this.repository(agentId).hasDispatchableInput(sessionId)) {
+      if (!this.updatePaused) this.watched.get(agentId)?.delete(sessionId)
       return
     }
     const external = parseSessionKey(session.sessionKey).kind !== 'local'

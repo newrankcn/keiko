@@ -49,6 +49,7 @@ import type {
   StartRunInput,
   ReopenRunInput,
   ActiveRunActivitySnapshot,
+  RuntimeActiveWorkSummary,
   SystemTimeZone,
   TaskRuntime,
   Tool,
@@ -117,6 +118,11 @@ import {
   CodemodeBudget, createCodemodeStoreCompactionExtension, createManagedCodemodeExtension,
   getCodemodeStoreErrorGuidance, getCodemodeSyntaxGuidance, limitCodemodeOutput,
 } from './codemode.js'
+import {
+  isRunShutdownSuspendedError,
+  RUN_SHUTDOWN_SUSPENDED_CODE,
+  RunShutdownSuspendedError,
+} from './shutdown-signal.js'
 
 /** 捕获真实请求的计时与参数生成进度；仅供观察，不参与工具分发。 */
 interface ModelAttempt {
@@ -153,6 +159,12 @@ interface ActiveExecution {
   pendingToolCallIds: Set<string>
   /** 当前尚未物理退出的顶层与嵌套工具调用，用于容量提示和进度快照。 */
   activeToolCalls: Map<string, { name: string; startedAt: number }>
+  /** 正在物理执行且尚未完成结果落库的有副作用工具或 Code Mode 脚本 ID；软排空会尽量等待其自然收口。 */
+  inFlightSideEffectCalls: Set<string>
+  /** 当前正处于审批或提问人工等待的计数；>0 时无需在软排空期空等人工响应。 */
+  waitingHumanCount: number
+  /** 软排空已启动但因存在在途副作用工具暂缓中止；待当前工具落库后立即在安全点退出。 */
+  safePointPending: boolean
   /** 嵌套关系只取 Pi 可信事件；完整子调用退出后才收口父脚本。 */
   nestedCalls: Map<string, { parentToolCallId: string; name: string; arguments: unknown }>
   nestedExecutions: Set<Promise<AgentToolResult<any>>>
@@ -296,6 +308,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   /** 创建幂等只在当前 Runtime 内保留，不随 Run 写入数据库或事件。 */
   private readonly runSubmissions = new Map<string, RunSubmission>()
   private stopped = false
+  private drainingSafePoint = false
   private admitting = 0
   /** 存储端口与路径均由宿主装配；sessionPaths 仅返回宿主校验的当前基线路径。 */
   constructor(
@@ -365,6 +378,24 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   /** 包括正式 Run 创建前的异步入口，供宿主关闭准入后核对空闲。 */
   hasPendingExecution(): boolean { return this.admitting > 0 || this.active.size > 0 || this.preparing.size > 0 }
 
+  /** 返回进程内活跃执行与在途副作用工具摘要，供在线更新与停机诊断使用。 */
+  getActiveWorkSummary(): RuntimeActiveWorkSummary {
+    let sideEffectingTools = 0
+    for (const execution of this.active.values()) {
+      if (this.hasInFlightSideEffect(execution)) sideEffectingTools += execution.inFlightSideEffectCalls.size
+    }
+    return {
+      activeExecutions: this.active.size,
+      preparingOperations: this.preparing.size,
+      sideEffectingTools,
+    }
+  }
+
+  /** 判断执行器当前是否正持有不可安全中止的在途副作用调用（排除等待人工决策/回答期）。 */
+  private hasInFlightSideEffect(execution: ActiveExecution): boolean {
+    return execution.inFlightSideEffectCalls.size > 0 && execution.waitingHumanCount === 0
+  }
+
   /** 宿主读取指定执行器的内存配置，用于当前预算校验；未接管或已退出时返回 undefined。 */
   getExecutionConfiguration(runId: string): RunExecutionConfig | undefined {
     return this.executionConfigurations.get(runId)?.config
@@ -433,7 +464,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   }
 
   private async startAdmitted(input: StartRunInput): Promise<RunHandle> {
-    if (this.stopped) throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
+    if (this.stopped || this.drainingSafePoint) throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
     if (!input.idempotencyKey?.trim()) throw invalidArguments('创建任务需要幂等键')
     const attachmentIds = parseImageAttachmentIds(input.attachmentIds)
     const references = parseContentReferences(input.references)
@@ -551,7 +582,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   /** 显式编辑或继续同一 Run；同键重试只返回当前状态，旧执行器退出前不准入。 */
   async reopen(runId: string, input: ReopenRunInput): Promise<RunHandle> {
     this.options.assertExecutionAdmission?.()
-    if (this.stopped) throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
+    if (this.stopped || this.drainingSafePoint) throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
     if (!input.idempotencyKey?.trim()) throw invalidArguments('重开操作需要幂等键')
     this.admitting++
     const preparation = createPreparingOperation()
@@ -644,7 +675,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   }
 
   private async resumeAdmitted(runId: string): Promise<RunHandle> {
-    if (this.stopped) throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
+    if (this.stopped || this.drainingSafePoint) throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
     const run = await this.requireRun(runId)
     await this.store.assertSessionUsable(run.sessionId)
     if (isRunTerminalStatus(run.status)) throw Object.assign(new Error(`Cannot resume terminal run: ${runId}`), { code: 'RUN_TERMINAL' })
@@ -690,7 +721,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       }
     } catch (error) {
       const code = (error as { code?: string }).code
-      if (this.stopped || preparation.controller.signal.aborted) {
+      if (this.stopped || this.drainingSafePoint || preparation.controller.signal.aborted) {
         await this.store.transitionRunStatus({ runId, fromStatuses: ['pending', 'running'], toStatus: 'interrupted' })
         return toHandle(await this.requireRun(runId))
       }
@@ -816,9 +847,60 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     return toHandle((await this.requireRun(runId)))
   }
 
+  /**
+   * 进入安全检查点软排空：
+   * 1. 封闭新执行准入并取消配置准备；
+   * 2. 阻止发起下一轮模型流和新的工具分发；
+   * 3. 立即释放 waiting_approval / waiting_input 内存等待器与无副作用模型流/只读工具；
+   * 4. 保留正在物理执行中的有副作用工具与 Code Mode 脚本，待其落库后自动在检查点退出。
+   */
+  enterSafePointDrain(): void {
+    this.drainingSafePoint = true
+    for (const operation of this.preparing.values()) operation.controller.abort('shutdown')
+    for (const execution of this.active.values()) {
+      execution.acceptingInputs = false
+      if (!this.hasInFlightSideEffect(execution)) {
+        execution.controller.abort('shutdown')
+        execution.modelRequest?.finish()
+        void execution.session?.abort().catch(() => undefined)
+      } else {
+        execution.safePointPending = true
+      }
+    }
+  }
+
+  /** 在线更新未进入停机即失败回退时退出软排空状态，恢复执行准入。 */
+  exitSafePointDrain(): void {
+    if (this.stopped) return
+    this.drainingSafePoint = false
+  }
+
+  /** 等待全部活跃执行器在宽限期内收敛至安全检查点；全部退出返回 true，超时返回 false。 */
+  async waitForSafePointDrain(timeoutMs: number): Promise<boolean> {
+    this.enterSafePointDrain()
+    const pending = [
+      ...[...this.active.values()].map((execution) => execution.promise.catch(() => undefined)),
+      ...[...this.preparing.values()].map((operation) => operation.settled),
+    ]
+    if (!pending.length) return true
+    if (timeoutMs <= 0) return false
+    let timer: NodeJS.Timeout | undefined
+    try {
+      return await Promise.race([
+        Promise.all(pending).then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs)
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
   /** 同步封闭新执行并取消配置准备；实际执行和所属资源仍由 stop 等待退出。 */
   beginDrain(): void {
     this.stopped = true
+    this.drainingSafePoint = true
     for (const operation of this.preparing.values()) operation.controller.abort('shutdown')
   }
 
@@ -1082,7 +1164,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           if (reservationId) this.concurrencyGate.releaseReservation(reservationId)
           throw error
         }
-        if (this.stopped || controller.signal.aborted) {
+        if (this.stopped || this.drainingSafePoint || controller.signal.aborted) {
           if (reservationId) this.concurrencyGate.releaseReservation(reservationId)
           await this.store.transitionRunStatus({
             runId: created.id,
@@ -1099,7 +1181,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   }
 
   private assertPreparationActive(signal: AbortSignal): void {
-    if (this.stopped || signal.aborted) {
+    if (this.stopped || this.drainingSafePoint || signal.aborted) {
       throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
     }
 
@@ -1133,6 +1215,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       pendingTools: new Set(),
       pendingToolCallIds: new Set(),
       activeToolCalls: new Map(),
+      inFlightSideEffectCalls: new Set(),
+      waitingHumanCount: 0,
+      safePointPending: false,
       nestedCalls: new Map(),
       nestedExecutions: new Set(),
       nestedLifetimes: new Map(),
@@ -1184,7 +1269,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
             agentId: prepared.config.agentId, errorReason: (error as { code?: string })?.code ?? 'RUN_CLEANUP_FAILED' })
         }
         // 先关闭未送达输入并完成事务清理，再移交 Session 物理所有权，避免下一条越过残留 steer。
-        await this.options.inputs?.settled(sessionId, runId).catch((error: unknown) => {
+        const shutdownExit = execution.controller.signal.reason === 'shutdown' || this.drainingSafePoint || this.stopped
+        await this.options.inputs?.settled(sessionId, runId, { shutdown: shutdownExit }).catch((error: unknown) => {
           reportRunFailure(this.options.onDiagnostic, { type: 'run.error', runId, sessionId,
             agentId: prepared.config.agentId, errorReason: (error as { code?: string }).code ?? 'STORAGE_WRITE_FAILED' })
         })
@@ -1203,14 +1289,22 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const run = await this.requireRun(runId)
     if (isRunTerminalStatus(run.status) || isRunCancelPending(run)) return
     execution.confirmHandoff()
+    // 从中断态接续且需等待并发槽时先归一化为 pending，避免排队期间前端误显已中断按钮。
+    if (!isNew && run.status === 'interrupted') {
+      await this.store.transitionRunStatus({
+        runId,
+        fromStatuses: ['interrupted'],
+        toStatus: 'pending',
+      })
+    }
     const sessionAcquired = await execution.sessionAdmission
     if (!sessionAcquired) {
-      if (execution.controller.signal.aborted) await this.handleExecutionAbort(run, execution)
+      if (execution.controller.signal.aborted) await this.handleExecutionAbort(await this.requireRun(runId), execution)
       return
     }
     const acquired = await this.concurrencyGate.acquire(run.id, run.agentId, execution.controller.signal, run.sessionId)
     if (!acquired) {
-      if (execution.controller.signal.aborted) await this.handleExecutionAbort(run, execution)
+      if (execution.controller.signal.aborted) await this.handleExecutionAbort(await this.requireRun(runId), execution)
       return
     }
     const storageFailure = this.storageFailures.get(run.agentId)
@@ -1222,12 +1316,14 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       catch { /* 关联提示缺失不影响恢复。 */ }
     }
     this.beginSegment(execution)
-    if (execution.controller.signal.aborted) { await this.handleExecutionAbort(run, execution); return }
+    if (execution.controller.signal.aborted) { await this.handleExecutionAbort(await this.requireRun(runId), execution); return }
     const isManualCompaction = isManualCompactionCommand(run.input)
-    if (this.stopped || execution.controller.signal.reason === 'shutdown') {
+    if (this.stopped || this.drainingSafePoint || execution.controller.signal.reason === 'shutdown') {
+      const latest = await this.store.getRun(runId)
+      if (latest?.status === 'waiting_approval' || latest?.status === 'waiting_input') return
       await this.store.transitionRunStatus({
         runId,
-        fromStatuses: ['pending', 'running', 'waiting_approval', 'waiting_input', 'interrupted'],
+        fromStatuses: ['pending', 'running'],
         toStatus: 'interrupted',
       })
       return
@@ -1288,6 +1384,11 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         execution,
       )
     } catch (error) {
+      if (isRunShutdownSuspendedError(error)) {
+        if (!execution.controller.signal.aborted) execution.controller.abort('shutdown')
+        await this.handleExecutionAbort(await this.requireRun(runId), execution)
+        return
+      }
       if (execution.controller.signal.aborted) {
         await this.handleExecutionAbort(await this.requireRun(runId), execution)
         return
@@ -1494,6 +1595,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       await execution.eventProjection
       await execution.deltaBuffer?.flush()
       if (execution.eventProjectionError) throw execution.eventProjectionError
+      if (this.stopped || this.drainingSafePoint) {
+        if (!execution.controller.signal.aborted) execution.controller.abort('shutdown')
+        throw new RunShutdownSuspendedError('model_dispatch')
+      }
       if (execution.controller.signal.aborted) throw Object.assign(new Error('Execution stopped before model dispatch'), { code: resolveModelFailureCode(execution.controller.signal) })
       const attempt = execution.compactionAttempt ? undefined : execution.modelAttempts.get(execution.turn)
       if (!model.input.includes('image') && context.messages.some((message) =>
@@ -1576,11 +1681,16 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         await piSession.prompt(prompt, { expandPromptTemplates: false, images })
         await this.projectExplicitSkillLoaded(run)
       } else if (!piSession.isStreaming && !execution.controller.signal.aborted) {
+        if (this.stopped || this.drainingSafePoint) {
+          execution.controller.abort('shutdown')
+          await this.handleExecutionAbort(await this.requireRun(runId), execution)
+          return
+        }
         // 恢复指令只作为 Pi 上下文消息，不重复写入 Keiko 的正式用户消息历史。
         await piSession.sendCustomMessage(
           {
             customType: 'keiko.resume',
-            content: 'Continue the interrupted task from the persisted session state.',
+            content: 'The service restarted or updated while this task was in progress. Continue directly from the last persisted session state without repeating already completed tool calls or duplicating previously sent output.',
             display: false,
             details: { runId },
           },
@@ -1632,6 +1742,12 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         event: { runId, seq: 0, type: 'run.completed', timestamp: new Date().toISOString(), data: { result } },
       })
     } catch (error) {
+      if (isRunShutdownSuspendedError(error)) {
+        if (!execution.controller.signal.aborted) execution.controller.abort('shutdown')
+        const current = await this.requireRun(runId)
+        await this.handleExecutionAbort(current, execution)
+        return
+      }
       if (execution.controller.signal.aborted) {
         const current = await this.requireRun(runId)
         await this.handleExecutionAbort(current, execution)
@@ -1828,7 +1944,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     execution.toolNames = toolNames
     // 恢复和正式消息投影也需要当前 MCP Schema；必须在对齐历史调用前装配完整目录。
     const customTools = await this.createTools(context, toolNames, execution)
-    await this.reconcileQuestionResults(manager, run)
+    await this.reconcileUncommittedToolResults(manager, run)
     const interrupted = this.reconcileInterruptedContext(manager)
     await this.reconcileAbandonedToolCalls(
       manager,
@@ -2120,17 +2236,44 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     return lastAssistant.content.trim()
   }
 
-  /** SQLite 是答复检查点；关闭进程时 Pi 写下的临时中止结果不能替代用户回答。 */
-  private async reconcileQuestionResults(manager: SessionManager, run: Run): Promise<void> {
-    const calls = new Map((await this.store.listToolInvocationsByRun(run.id)).filter((call) => call.name === QUESTION_TOOL_NAME && !call.parentToolCallId).map((call) => [call.toolCallId, call]))
-    if (calls.size === 0) return
+  /**
+   * SQLite 是工具与提问的正式结果检查点；关闭进程或软排空时 Pi 写下的临时错误占位不能替代正式结果。
+   * 排除范围：1) SQLite 尚无正式 result 的未完成工具（含 waiting_approval / waiting_input / 只读工具）；
+   * 2) 提问工具正文或失败标记与 SQLite 正式答复不一致的条目；
+   * 3) 带有停机挂起哨兵标记的临时占位结果。
+   */
+  private async reconcileUncommittedToolResults(manager: SessionManager, run: Run): Promise<void> {
+    const reopened = await this.store.getRunReopen(run.id)
+    const calls = new Map(
+      (await this.store.listToolInvocationsByRun(run.id, reopened?.seq))
+        .filter((call) => !call.parentToolCallId)
+        .map((call) => [call.toolCallId, call]),
+    )
+    const branch = manager.getBranch()
+    const markerIndex = branch.findLastIndex((entry) => getRunMarkerId(entry) === run.id)
+    const currentEntryIds = new Set(
+      markerIndex >= 0 ? branch.slice(markerIndex + 1).map((entry) => entry.id) : [],
+    )
+    if (calls.size === 0 && currentEntryIds.size === 0) return
     for (const { sourceEntry, messages } of manager.buildSessionProjection().entries) {
       for (const message of messages) {
         if (message.role !== 'toolResult') continue
-        const call = calls.get(message.toolCallId)
-        if (!call) continue
         const text = message.content.filter((item) => item.type === 'text').map((item) => item.text).join('')
-        if (!call.result || text !== call.result.output || message.isError !== (call.result.status === 'failed')) manager.appendContextEdit(sourceEntry.id, null)
+        const call = calls.get(message.toolCallId)
+        if (call) {
+          if (!call.result) {
+            manager.appendContextEdit(sourceEntry.id, null)
+            continue
+          }
+          if (call.name === QUESTION_TOOL_NAME &&
+              (text !== call.result.output || message.isError !== (call.result.status === 'failed'))) {
+            manager.appendContextEdit(sourceEntry.id, null)
+          }
+          continue
+        }
+        if (currentEntryIds.has(sourceEntry.id) && message.isError && text.includes(RUN_SHUTDOWN_SUSPENDED_CODE)) {
+          manager.appendContextEdit(sourceEntry.id, null)
+        }
       }
     }
   }
@@ -2318,7 +2461,12 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       }
     }
 
+    const execution = this.active.get(context.runId)
     for (const call of calls.values()) {
+      if (this.stopped || this.drainingSafePoint || context.signal.reason === 'shutdown') {
+        if (execution && !execution.controller.signal.aborted) execution.controller.abort('shutdown')
+        throw new RunShutdownSuspendedError('tool_dispatch')
+      }
       const invocation = invocationById.get(call.toolCallId)
       if (invocation) this.assertToolCallIdentity(invocation, call, call.rawArguments)
       if (
@@ -2368,56 +2516,68 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         })
       }
       // 恢复保留已登记参数；新调用才采用准备结果，残缺响应和无效参数只补失败结果。
-      const dispatch: ToolDispatch = call.error
-        ? { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed',
-          output: call.error, errorCode: 'TOOL_ARGUMENT_INVALID', isTruncated: false, durationMs: 0 } }
-        : await this.invokeWithApproval(call, context)
-      if (dispatch.type !== 'result') throw new Error('Approval did not resolve')
-      const result = dispatch.result
-      const images = await this.options.conversationStore?.archiveToolImages(
-        { id: context.sessionId, agentId: context.config.agentId },
-        { content: dispatch.content ?? [], details: undefined },
-      )
-      if (images?.length) result.attachments = images
-      const taskGroupWrite = call.name === TODO_WRITE_TOOL_NAME && result.status === 'succeeded'
-        ? parseWriteTaskGroupInput(JSON.parse(call.arguments))
-        : undefined
-      const committed = await this.store.saveToolResultAtomic({
-        runId: context.runId,
-        toolCallId: call.toolCallId,
-        result,
-        taskGroupWrite,
-        toolMessage: {
-          id: `msg_${crypto.randomUUID().slice(0, 8)}`,
-          sessionId: context.sessionId,
-          runId: context.runId,
-          recordId: '0',
-          role: 'tool',
-          content: result.output,
-          toolCallId: call.toolCallId,
-          createdAt: new Date().toISOString(),
-        },
-        event: {
-          runId: context.runId,
-          seq: 0,
-          type: 'tool.finished',
-          timestamp: new Date().toISOString(),
-          data: {
-            toolCallId: call.toolCallId,
-            status: result.status,
-            errorCode: result.errorCode,
-          },
-        },
-      })
-      manager.appendMessage(
-        toPiToolResult(call.toolCallId, call.providerName, committed.output, committed.status === 'failed', dispatch.content),
-      )
-      if (committed.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
-        throw Object.assign(
-          new Error(formatUnknownOutcomeDetails(call.name, committed.output)),
-          { code: 'TOOL_OUTCOME_UNKNOWN' },
+      try {
+        const dispatch: ToolDispatch = call.error
+          ? { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed',
+            output: call.error, errorCode: 'TOOL_ARGUMENT_INVALID', isTruncated: false, durationMs: 0 } }
+          : await this.invokeWithApproval(call, context)
+        if (dispatch.type !== 'result') throw new Error('Approval did not resolve')
+        const result = dispatch.result
+        if (result.errorCode === 'TOOL_CANCELLED' &&
+            (context.signal.reason === 'shutdown' || execution?.controller.signal.reason === 'shutdown')) {
+          throw new RunShutdownSuspendedError('read_tool')
+        }
+        const images = await this.options.conversationStore?.archiveToolImages(
+          { id: context.sessionId, agentId: context.config.agentId },
+          { content: dispatch.content ?? [], details: undefined },
         )
+        if (images?.length) result.attachments = images
+        const taskGroupWrite = call.name === TODO_WRITE_TOOL_NAME && result.status === 'succeeded'
+          ? parseWriteTaskGroupInput(JSON.parse(call.arguments))
+          : undefined
+        const committed = await this.store.saveToolResultAtomic({
+          runId: context.runId,
+          toolCallId: call.toolCallId,
+          result,
+          taskGroupWrite,
+          toolMessage: {
+            id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+            sessionId: context.sessionId,
+            runId: context.runId,
+            recordId: '0',
+            role: 'tool',
+            content: result.output,
+            toolCallId: call.toolCallId,
+            createdAt: new Date().toISOString(),
+          },
+          event: {
+            runId: context.runId,
+            seq: 0,
+            type: 'tool.finished',
+            timestamp: new Date().toISOString(),
+            data: {
+              toolCallId: call.toolCallId,
+              status: result.status,
+              errorCode: result.errorCode,
+            },
+          },
+        })
+        manager.appendMessage(
+          toPiToolResult(call.toolCallId, call.providerName, committed.output, committed.status === 'failed', dispatch.content),
+        )
+        if (committed.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
+          throw Object.assign(
+            new Error(formatUnknownOutcomeDetails(call.name, committed.output)),
+            { code: 'TOOL_OUTCOME_UNKNOWN' },
+          )
+        }
+      } finally {
+        execution?.inFlightSideEffectCalls.delete(call.toolCallId)
       }
+    }
+    if (this.stopped || this.drainingSafePoint) {
+      if (execution && !execution.controller.signal.aborted) execution.controller.abort('shutdown')
+      throw new RunShutdownSuspendedError('tool_dispatch')
     }
   }
 
@@ -2472,6 +2632,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         execute: (toolCallId, params, signal, onUpdate, extensionContext) => this.trackNestedExecution(context, toolCallId, async () => {
           const hasSecretBindings = typeof params === 'object' && params !== null && 'secretBindings' in params
           await this.waitForEventProjection(context.runId)
+          if (this.stopped || this.drainingSafePoint || execution.controller.signal.reason === 'shutdown') {
+            if (!execution.controller.signal.aborted) execution.controller.abort('shutdown')
+            throw new RunShutdownSuspendedError('tool_dispatch')
+          }
           const parentToolCallId = this.active.get(context.runId)?.nestedCalls.get(toolCallId)?.parentToolCallId
           // Pi 已完成转换；绑定字段先按模型 Schema 校验，注入后再由 ToolRuntime 按原 Schema 复核。
           assertToolArgumentsValid(argumentDefinition.parameters as Record<string, unknown>, params)
@@ -2518,36 +2682,50 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
                 return toToolResult(toolCallId, nativeResult)
               }
             : undefined
-          const dispatch = await this.invokeWithApproval(
-            call,
-            { ...context, parentToolCallId, signal: signal ?? context.signal },
-            piExecutor,
-          )
-          if (dispatch.type !== 'result') throw new Error('Approval did not resolve')
-          const result = dispatch.result
-          const images = await this.options.conversationStore?.archiveToolImages(
-            { id: context.sessionId, agentId: context.config.agentId },
-            nativeResult && !hasSecretBindings ? nativeResult : { content: dispatch.content ?? [], details: undefined },
-          )
-          if (images?.length) result.attachments = images
-          if (call.name === MCP_SEARCH_TOOL_NAME && result.status === 'succeeded') {
-            const activeExecution = this.active.get(context.runId)
-            const session = activeExecution?.session
-            if (session) {
-              const activated = parseMcpSearchToolNames(result.output)
-                .map((name) => toolNames.toProvider(name))
-                .filter((name) => !activeExecution.codemodeOnlyTools.has(name))
-              session.setActiveToolsByName([...new Set([...session.getActiveToolNames(), ...activated])])
+          let dispatch: Extract<ToolDispatch, { type: 'result' }>
+          let committed: ToolResult
+          try {
+            dispatch = await this.invokeWithApproval(
+              call,
+              { ...context, parentToolCallId, signal: signal ?? context.signal },
+              piExecutor,
+            )
+            if (dispatch.type !== 'result') throw new Error('Approval did not resolve')
+            const result = dispatch.result
+            // 停机中止只读或未真正进入副作用执行阶段的调用时，不落库 TOOL_CANCELLED，留待重启恢复重新执行。
+            if (result.errorCode === 'TOOL_CANCELLED' &&
+                (execution.controller.signal.reason === 'shutdown' || signal?.reason === 'shutdown' || context.signal.reason === 'shutdown')) {
+              throw new RunShutdownSuspendedError('read_tool')
             }
+            const images = await this.options.conversationStore?.archiveToolImages(
+              { id: context.sessionId, agentId: context.config.agentId },
+              nativeResult && !hasSecretBindings ? nativeResult : { content: dispatch.content ?? [], details: undefined },
+            )
+            if (images?.length) result.attachments = images
+            if (call.name === MCP_SEARCH_TOOL_NAME && result.status === 'succeeded') {
+              const activeExecution = this.active.get(context.runId)
+              const session = activeExecution?.session
+              if (session) {
+                const activated = parseMcpSearchToolNames(result.output)
+                  .map((name) => toolNames.toProvider(name))
+                  .filter((name) => !activeExecution.codemodeOnlyTools.has(name))
+                session.setActiveToolsByName([...new Set([...session.getActiveToolNames(), ...activated])])
+              }
+            }
+            const taskGroupWrite = call.name === TODO_WRITE_TOOL_NAME && result.status === 'succeeded'
+              ? parseWriteTaskGroupInput(params)
+              : undefined
+            const toolMessage = { id: `msg_${crypto.randomUUID().slice(0, 8)}`, sessionId: context.sessionId, runId: context.runId, recordId: '0', role: 'tool' as const, content: result.output, toolCallId, createdAt: new Date().toISOString() }
+            committed = await this.store.saveToolResultAtomic({ runId: context.runId, toolCallId, result, taskGroupWrite, ...(parentToolCallId ? {} : { toolMessage }), event: { runId: context.runId, seq: 0, type: 'tool.finished', timestamp: new Date().toISOString(), data: { toolCallId, parentToolCallId, status: result.status, errorCode: result.errorCode, durationMs: result.durationMs } } })
+            if (call.name === 'read' && committed.status === 'succeeded') {
+              await this.projectModelSkillLoaded(context, params, toolCallId)
+            }
+          } finally {
+            execution.inFlightSideEffectCalls.delete(toolCallId)
           }
-          const taskGroupWrite = call.name === TODO_WRITE_TOOL_NAME && result.status === 'succeeded'
+          const taskGroupWrite = call.name === TODO_WRITE_TOOL_NAME && committed.status === 'succeeded'
             ? parseWriteTaskGroupInput(params)
             : undefined
-          const toolMessage = { id: `msg_${crypto.randomUUID().slice(0, 8)}`, sessionId: context.sessionId, runId: context.runId, recordId: '0', role: 'tool' as const, content: result.output, toolCallId, createdAt: new Date().toISOString() }
-          const committed = await this.store.saveToolResultAtomic({ runId: context.runId, toolCallId, result, taskGroupWrite, ...(parentToolCallId ? {} : { toolMessage }), event: { runId: context.runId, seq: 0, type: 'tool.finished', timestamp: new Date().toISOString(), data: { toolCallId, parentToolCallId, status: result.status, errorCode: result.errorCode, durationMs: result.durationMs } } })
-          if (call.name === 'read' && committed.status === 'succeeded') {
-            await this.projectModelSkillLoaded(context, params, toolCallId)
-          }
           if (committed.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
             const execution = this.active.get(context.runId)
             const abortReason = execution?.controller.signal.reason
@@ -2615,6 +2793,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     extensionContext: ExtensionToolContext,
   ): Promise<AgentToolResult<any>> {
     await this.waitForEventProjection(run.id)
+    if (this.stopped || this.drainingSafePoint || execution.controller.signal.reason === 'shutdown') {
+      if (!execution.controller.signal.aborted) execution.controller.abort('shutdown')
+      throw new RunShutdownSuspendedError('tool_dispatch')
+    }
     assertToolArgumentsValid(definition.parameters, params)
     const call: ToolCall = { toolCallId, name: CODEMODE_TOOL_NAME, arguments: JSON.stringify(params) }
     const existing = await this.store.getToolInvocation(run.id, toolCallId)
@@ -2634,95 +2816,100 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const budget = new CodemodeBudget(resolveToolTimeoutMs(this.configFor(run).limits.toolTimeoutMs),
       signal ? [signal, execution.controller.signal] : [execution.controller.signal])
     execution.codemodeBudgets.set(toolCallId, budget)
+    execution.inFlightSideEffectCalls.add(toolCallId)
     let nativeResult: AgentToolResult<any>
     let errorCode: string | undefined
     let unknownDetails: string | undefined
     let hasNestedCalls = false
     try {
-      await this.recordToolInvocation({ ...call, runId: run.id, status: 'running' })
-      const latest = await this.requireRun(run.id)
-      if (isRunCancelPending(latest) || isRunTerminalStatus(latest.status) || budget.controller.signal.aborted) {
-        throw Object.assign(new Error('Code Mode execution cancelled'), { code: 'TOOL_CANCELLED' })
+      try {
+        await this.recordToolInvocation({ ...call, runId: run.id, status: 'running' })
+        const latest = await this.requireRun(run.id)
+        if (isRunCancelPending(latest) || isRunTerminalStatus(latest.status) || budget.controller.signal.aborted) {
+          throw Object.assign(new Error('Code Mode execution cancelled'), { code: 'TOOL_CANCELLED' })
+        }
+        nativeResult = await definition.execute(toolCallId, params, budget.controller.signal, onUpdate, extensionContext)
+        if (nativeResult.isError) errorCode = 'CODEMODE_EXECUTION_FAILED'
+      } catch (error) {
+        const code = (error as { code?: string }).code
+        errorCode = code === 'ENOENT' || code === 'ERR_MODULE_NOT_FOUND' || code === 'ERR_WORKER_INIT_FAILED' || code === 'ERR_WORKER_PATH' ? 'CODEMODE_UNAVAILABLE'
+          : code === 'TOOL_CANCELLED' ? code : 'CODEMODE_EXECUTION_FAILED'
+        nativeResult = { content: [{ type: 'text', text: `${errorCode}: ${formatErrorDetails(error)}` }], details: {}, isError: true }
+      } finally {
+        const interrupted = budget.controller.signal.aborted
+        if (interrupted) errorCode = budget.controller.signal.reason === 'codemode-timeout' ? 'TOOL_TIMEOUT'
+          : budget.controller.signal.reason === 'shutdown' ? 'CODEMODE_INTERRUPTED' : 'TOOL_CANCELLED'
+        budget.controller.abort('codemode-finished')
+        budget.close()
+        // Pi 丢弃未等待的 Promise；Keiko 仍等待它们的审批和物理调用退出。
+        await Promise.allSettled([...execution.nestedExecutions])
+        await Promise.allSettled([...execution.pendingTools])
+        await Promise.allSettled([...execution.nestedLifetimes.values()].map((item) => item.settled))
+        await execution.eventProjection
+        const children = (await this.store.listToolInvocationsByRun(run.id)).filter((item) => item.parentToolCallId === toolCallId)
+        hasNestedCalls = children.length > 0
+        const unknownChild = children.find((item) => item.result?.errorCode === 'TOOL_OUTCOME_UNKNOWN' ||
+            (!item.result && (item.status === 'running' || item.status === 'unknown') && this.isSideEffectingInvocation(item)))
+        if (unknownChild) {
+          errorCode = 'TOOL_OUTCOME_UNKNOWN'
+          unknownDetails = formatUnknownOutcomeDetails(unknownChild.name, unknownChild.result?.output)
+        }
+        if (children.some((item) => !item.result)) {
+          await this.settleActiveToolInvocations(await this.requireRun(run.id), toolCallId)
+        }
+        await this.store.cancelPendingApprovalsAtomic(run.id, new Date().toISOString())
+        const afterCodemode = await this.store.getRun(run.id)
+        if (afterCodemode?.status === 'waiting_approval' && !execution.controller.signal.aborted && !this.stopped) {
+          const acquired = await this.concurrencyGate.unpause(run.id, run.agentId, execution.controller.signal, run.sessionId)
+          if (acquired) {
+            const resumed = await this.store.transitionRunStatus({ runId: run.id, fromStatuses: ['waiting_approval'], toStatus: 'running' })
+            if (!resumed) this.concurrencyGate.pause(run.id)
+          }
+        }
+        execution.codemodeBudgets.delete(toolCallId)
       }
-      nativeResult = await definition.execute(toolCallId, params, budget.controller.signal, onUpdate, extensionContext)
-      if (nativeResult.isError) errorCode = 'CODEMODE_EXECUTION_FAILED'
-    } catch (error) {
-      const code = (error as { code?: string }).code
-      errorCode = code === 'ENOENT' || code === 'ERR_MODULE_NOT_FOUND' || code === 'ERR_WORKER_INIT_FAILED' || code === 'ERR_WORKER_PATH' ? 'CODEMODE_UNAVAILABLE'
-        : code === 'TOOL_CANCELLED' ? code : 'CODEMODE_EXECUTION_FAILED'
-      nativeResult = { content: [{ type: 'text', text: `${errorCode}: ${formatErrorDetails(error)}` }], details: {}, isError: true }
-    } finally {
-      const interrupted = budget.controller.signal.aborted
-      if (interrupted) errorCode = budget.controller.signal.reason === 'codemode-timeout' ? 'TOOL_TIMEOUT'
-        : budget.controller.signal.reason === 'shutdown' ? 'CODEMODE_INTERRUPTED' : 'TOOL_CANCELLED'
-      budget.controller.abort('codemode-finished')
-      budget.close()
-      // Pi 丢弃未等待的 Promise；Keiko 仍等待它们的审批和物理调用退出。
-      await Promise.allSettled([...execution.nestedExecutions])
-      await Promise.allSettled([...execution.pendingTools])
-      await Promise.allSettled([...execution.nestedLifetimes.values()].map((item) => item.settled))
-      await execution.eventProjection
-      const children = (await this.store.listToolInvocationsByRun(run.id)).filter((item) => item.parentToolCallId === toolCallId)
-      hasNestedCalls = children.length > 0
-      const unknownChild = children.find((item) => item.result?.errorCode === 'TOOL_OUTCOME_UNKNOWN' ||
-          (!item.result && (item.status === 'running' || item.status === 'unknown') && this.isSideEffectingInvocation(item)))
-      if (unknownChild) {
-        errorCode = 'TOOL_OUTCOME_UNKNOWN'
-        unknownDetails = formatUnknownOutcomeDetails(unknownChild.name, unknownChild.result?.output)
-      }
-      if (children.some((item) => !item.result)) {
-        await this.settleActiveToolInvocations(await this.requireRun(run.id), toolCallId)
-      }
-      await this.store.cancelPendingApprovalsAtomic(run.id, new Date().toISOString())
-      const afterCodemode = await this.store.getRun(run.id)
-      if (afterCodemode?.status === 'waiting_approval' && !execution.controller.signal.aborted && !this.stopped) {
-        const acquired = await this.concurrencyGate.unpause(run.id, run.agentId, execution.controller.signal, run.sessionId)
-        if (acquired) {
-          const resumed = await this.store.transitionRunStatus({ runId: run.id, fromStatuses: ['waiting_approval'], toStatus: 'running' })
-          if (!resumed) this.concurrencyGate.pause(run.id)
+      if (execution.eventProjectionError) throw execution.eventProjectionError
+      if (errorCode === 'CODEMODE_EXECUTION_FAILED' && !hasNestedCalls) {
+        const guidance = getCodemodeSyntaxGuidance(nativeResult)
+        if (guidance) {
+          errorCode = 'CODEMODE_SYNTAX_ERROR'
+          nativeResult = { ...nativeResult, content: [{ type: 'text', text: guidance }, ...nativeResult.content] }
         }
       }
-      execution.codemodeBudgets.delete(toolCallId)
-    }
-    if (execution.eventProjectionError) throw execution.eventProjectionError
-    if (errorCode === 'CODEMODE_EXECUTION_FAILED' && !hasNestedCalls) {
-      const guidance = getCodemodeSyntaxGuidance(nativeResult)
-      if (guidance) {
-        errorCode = 'CODEMODE_SYNTAX_ERROR'
-        nativeResult = { ...nativeResult, content: [{ type: 'text', text: guidance }, ...nativeResult.content] }
+      if (errorCode === 'CODEMODE_EXECUTION_FAILED') {
+        const storeGuidance = getCodemodeStoreErrorGuidance(nativeResult, extensionContext.sessionManager.getBranch())
+        if (storeGuidance) {
+          nativeResult = { ...nativeResult, content: [{ type: 'text', text: storeGuidance }, ...nativeResult.content] }
+        }
       }
-    }
-    if (errorCode === 'CODEMODE_EXECUTION_FAILED') {
-      const storeGuidance = getCodemodeStoreErrorGuidance(nativeResult, extensionContext.sessionManager.getBranch())
-      if (storeGuidance) {
-        nativeResult = { ...nativeResult, content: [{ type: 'text', text: storeGuidance }, ...nativeResult.content] }
+      if (errorCode && !nativeResult.isError) {
+        nativeResult = { ...nativeResult, content: [...nativeResult.content, { type: 'text', text: `${errorCode}: script execution ended` }], isError: true }
       }
-    }
-    if (errorCode && !nativeResult.isError) {
-      nativeResult = { ...nativeResult, content: [...nativeResult.content, { type: 'text', text: `${errorCode}: script execution ended` }], isError: true }
-    }
-    const limited = limitCodemodeOutput(nativeResult, this.configFor(run).limits.maxToolOutputBytes)
-    const result: ToolResult = {
-      ...toToolResult(toolCallId, limited.result),
-      status: errorCode ? 'failed' : 'succeeded', errorCode,
-      isTruncated: limited.truncated, durationMs: Math.round(performance.now() - startedAt),
-    }
-    await this.store.saveToolResultAtomic({
-      runId: run.id, toolCallId, result,
-      toolMessage: { id: `msg_${crypto.randomUUID().slice(0, 8)}`, sessionId: run.sessionId, runId: run.id,
-        recordId: '0', role: 'tool', content: result.output, toolCallId, createdAt: new Date().toISOString() },
-      event: { runId: run.id, seq: 0, type: 'tool.finished', timestamp: new Date().toISOString(),
-        data: { toolCallId, status: result.status, errorCode, durationMs: result.durationMs } },
-    })
-    if (errorCode === 'TOOL_OUTCOME_UNKNOWN') {
-      const abortReason = execution.controller.signal.reason
-      if (abortReason !== 'cancelled' && abortReason !== 'shutdown') {
-        await this.fail(run.id, errorCode, unknownDetails)
-        execution.controller.abort('tool-outcome-unknown')
-        void execution.session?.abort().catch(() => undefined)
+      const limited = limitCodemodeOutput(nativeResult, this.configFor(run).limits.maxToolOutputBytes)
+      const result: ToolResult = {
+        ...toToolResult(toolCallId, limited.result),
+        status: errorCode ? 'failed' : 'succeeded', errorCode,
+        isTruncated: limited.truncated, durationMs: Math.round(performance.now() - startedAt),
       }
+      await this.store.saveToolResultAtomic({
+        runId: run.id, toolCallId, result,
+        toolMessage: { id: `msg_${crypto.randomUUID().slice(0, 8)}`, sessionId: run.sessionId, runId: run.id,
+          recordId: '0', role: 'tool', content: result.output, toolCallId, createdAt: new Date().toISOString() },
+        event: { runId: run.id, seq: 0, type: 'tool.finished', timestamp: new Date().toISOString(),
+          data: { toolCallId, status: result.status, errorCode, durationMs: result.durationMs } },
+      })
+      if (errorCode === 'TOOL_OUTCOME_UNKNOWN') {
+        const abortReason = execution.controller.signal.reason
+        if (abortReason !== 'cancelled' && abortReason !== 'shutdown') {
+          await this.fail(run.id, errorCode, unknownDetails)
+          execution.controller.abort('tool-outcome-unknown')
+          void execution.session?.abort().catch(() => undefined)
+        }
+      }
+      return limited.result
+    } finally {
+      execution.inFlightSideEffectCalls.delete(toolCallId)
     }
-    return limited.result
   }
 
   /** 工具开始前等待此前 Pi 事件落库，保证 assistant toolCall 先于工具意图和副作用。 */
@@ -2809,51 +2996,95 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       this.beginSegment(execution)
       return true
     }
+    let waitingHuman = false
+    const enterHumanWait = () => {
+      if (!waitingHuman && execution) {
+        waitingHuman = true
+        execution.waitingHumanCount += 1
+      }
+    }
+    const leaveHumanWait = () => {
+      if (waitingHuman && execution) {
+        waitingHuman = false
+        execution.waitingHumanCount = Math.max(0, execution.waitingHumanCount - 1)
+      }
+    }
     try {
       await wait()
+      enterHumanWait()
       while (true) {
+        if (this.stopped || this.drainingSafePoint || context.signal.reason === 'shutdown') {
+          throw new RunShutdownSuspendedError('waiting_approval')
+        }
         if (context.signal.aborted) return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
         let approval = await this.store.getApproval(approvalId)
         if (!approval) {
-          if (!await resume(false)) return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
+          if (!await resume(false)) {
+            if (context.signal.reason === 'shutdown' || this.stopped || this.drainingSafePoint) throw new RunShutdownSuspendedError('waiting_approval')
+            return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
+          }
           return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Approval record was not found', errorCode: 'APPROVAL_NOT_FOUND', isTruncated: false, durationMs: 0 } }
         }
         if (approval.status === 'pending' && Date.now() >= Date.parse(approval.expiresAt)) {
           approval = await this.store.expireApprovalAtomic(approval.id, new Date().toISOString()) ?? approval
         }
         if (approval.status === 'rejected') {
-          if (!await resume(false)) return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
+          if (!await resume(false)) {
+            if (context.signal.reason === 'shutdown' || this.stopped || this.drainingSafePoint) throw new RunShutdownSuspendedError('waiting_approval')
+            return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
+          }
           return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool denied by operator', errorCode: 'TOOL_DENIED', isTruncated: false, durationMs: 0 } }
         }
         if (approval.status === 'approved' ||
             (approval.status === 'superseded' && !requiresVaultApproval(approval.toolName, approval.argumentsSummary))) {
+          if (this.stopped || this.drainingSafePoint || context.signal.reason === 'shutdown') {
+            throw new RunShutdownSuspendedError('waiting_approval')
+          }
           if (!await resume()) {
+            if (context.signal.reason === 'shutdown' || this.stopped || this.drainingSafePoint) throw new RunShutdownSuspendedError('waiting_approval')
             return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
           }
+          leaveHumanWait()
           dispatch = await this.invokeToolWithTimeout(call, context, executor)
           if (dispatch.type === 'input_required') return this.waitForQuestion(dispatch.question, context)
           if (dispatch.type === 'result') return dispatch
           // 快速切回 Auto 或异步准备后仍需审批时，继续等待原调用，不递归重建执行器。
           approvalId = dispatch.approvalId
           await wait()
+          enterHumanWait()
           continue
         }
         if (approval.status === 'superseded') {
-          if (!await resume(false)) return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
+          if (!await resume(false)) {
+            if (context.signal.reason === 'shutdown' || this.stopped || this.drainingSafePoint) throw new RunShutdownSuspendedError('waiting_approval')
+            return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
+          }
           return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Vault approval is no longer valid; submit a new tool call', errorCode: 'APPROVAL_CONTEXT_CHANGED', isTruncated: false, durationMs: 0 } }
         }
         if (approval.status === 'expired') {
-          if (!await resume(false)) return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
+          if (!await resume(false)) {
+            if (context.signal.reason === 'shutdown' || this.stopped || this.drainingSafePoint) throw new RunShutdownSuspendedError('waiting_approval')
+            return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
+          }
           return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Approval expired', errorCode: 'APPROVAL_TIMEOUT', isTruncated: false, durationMs: 0 } }
         }
         if (approval.status === 'cancelled') {
-          if (!await resume(false)) return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
+          if (!await resume(false)) {
+            if (context.signal.reason === 'shutdown' || this.stopped || this.drainingSafePoint) throw new RunShutdownSuspendedError('waiting_approval')
+            return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Tool execution cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
+          }
           return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed', output: 'Approval was cancelled', errorCode: 'TOOL_CANCELLED', isTruncated: false, durationMs: 0 } }
         }
-        await new Promise((resolve) => setTimeout(resolve, 100))
+        await new Promise<void>((resolve) => {
+          const done = () => { clearTimeout(timer); context.signal.removeEventListener('abort', done); resolve() }
+          const timer = setTimeout(done, 100)
+          context.signal.addEventListener('abort', done, { once: true })
+          if (context.signal.aborted) done()
+        })
       }
     } finally {
-      if (!context.signal.aborted) this.beginSegment(execution)
+      leaveHumanWait()
+      if (!context.signal.aborted && !this.drainingSafePoint && !this.stopped) this.beginSegment(execution)
     }
   }
 
@@ -2862,12 +3093,19 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const execution = this.active.get(context.runId)
     this.pauseSegment(execution, 'input')
     this.concurrencyGate.pause(context.runId)
+    if (execution) execution.waitingHumanCount += 1
     try { return await this.waitForAnswer(initial, context) }
-    finally { if (!context.signal.aborted) this.beginSegment(execution) }
+    finally {
+      if (execution) execution.waitingHumanCount = Math.max(0, execution.waitingHumanCount - 1)
+      if (!context.signal.aborted && !this.drainingSafePoint && !this.stopped) this.beginSegment(execution)
+    }
   }
 
   private async waitForAnswer(initial: RunQuestion, context: RunContext): Promise<Extract<ToolDispatch, { type: 'result' }>> {
     while (true) {
+      if (this.stopped || this.drainingSafePoint || context.signal.reason === 'shutdown') {
+        throw new RunShutdownSuspendedError('waiting_input')
+      }
       if (context.signal.aborted) throw Object.assign(new Error('Question waiting cancelled'), { code: 'TOOL_CANCELLED' })
       const run = await this.requireRun(context.runId)
       if (isRunCancelPending(run) || isRunTerminalStatus(run.status)) throw Object.assign(new Error('Run is no longer active'), { code: 'TOOL_CANCELLED' })
@@ -2879,10 +3117,14 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         if (Buffer.byteLength(output, 'utf8') > context.config.limits.maxToolOutputBytes) throw invalidArguments('Question answer exceeds tool output limit')
         if (run.status === 'waiting_input') {
           const acquired = await this.concurrencyGate.unpause(run.id, run.agentId, context.signal, run.sessionId)
-          if (!acquired) throw Object.assign(new Error('Question waiting cancelled'), { code: 'TOOL_CANCELLED' })
+          if (!acquired) {
+            if (context.signal.reason === 'shutdown' || this.stopped || this.drainingSafePoint) throw new RunShutdownSuspendedError('waiting_input')
+            throw Object.assign(new Error('Question waiting cancelled'), { code: 'TOOL_CANCELLED' })
+          }
           const resumed = await this.store.transitionRunStatus({ runId: run.id, fromStatuses: ['waiting_input'], toStatus: 'running', event: { runId: run.id, seq: 0, type: 'run.status_changed', timestamp: new Date().toISOString(), data: { from: 'waiting_input', to: 'running' } } })
           if (!resumed) {
             this.concurrencyGate.pause(run.id)
+            if (context.signal.reason === 'shutdown' || this.stopped || this.drainingSafePoint) throw new RunShutdownSuspendedError('waiting_input')
             throw Object.assign(new Error('Run stopped before receiving the answer'), { code: 'TOOL_CANCELLED' })
           }
         }
@@ -2927,6 +3169,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const toolStartedAt = Date.now()
     execution.pendingToolCallIds.add(call.toolCallId)
     execution.activeToolCalls.set(call.toolCallId, { name: call.name, startedAt: toolStartedAt })
+    if (sideEffecting) execution.inFlightSideEffectCalls.add(call.toolCallId)
     const invocation = execution.segment ? execution.segment.run(invoke) : invoke()
     execution.pendingTools.add(invocation)
     void invocation.then(
@@ -2963,6 +3206,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     })
     try {
       const dispatch = await Promise.race([invocation, timeoutResult])
+      if (dispatch.type === 'approval_required' || dispatch.type === 'input_required') {
+        execution.inFlightSideEffectCalls.delete(call.toolCallId)
+        return dispatch
+      }
       if (dispatch !== abortDispatch || !sideEffecting || dispatch.type !== 'result') return dispatch
       const persisted = await this.store.getToolInvocation(context.runId, call.toolCallId)
       if (persisted?.status !== 'running') {
@@ -3098,6 +3345,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         } })
     }
     if (event.type === 'tool_execution_end') {
+      if (execution.controller.signal.reason === 'shutdown' || this.drainingSafePoint || this.stopped) return
       const nested = execution.nestedCalls.get(event.toolCallId)
       const name = nested?.name ?? execution.toolNames.toInternal(event.toolName) ?? event.toolName
       if ((nested || execution.argumentDefinitions.has(name)) && !await this.store.getToolInvocation(run.id, event.toolCallId)) {
@@ -3546,19 +3794,14 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       : execution.controller.signal.reason === 'dependency-changed' ? await this.dependencyFailureReason(run) : resolveModelFailureCode(execution.controller.signal)
     await this.finishPendingModelMetrics(run, execution, errorReason)
     if (errorReason === 'RUN_INTERRUPTED') {
-      // 停机中的渠道任务将在启动时自动接续，显式中断事件会触发人工恢复通知。
-      const resumeOnStartup = execution.controller.signal.reason === 'shutdown' && run.execution.origin.kind === 'channel'
+      const latest = await this.store.getRun(run.id)
+      // 审批与提问等待态完整持久化在 SQLite，停机只退出内存轮询器，绝不降级为 interrupted。
+      if (latest?.status === 'waiting_approval' || latest?.status === 'waiting_input') return
+      // 计划内停机对本地与渠道会话一视同仁，静默归一化为 interrupted 供启动自动恢复，不发人工恢复事件。
       await this.store.transitionRunStatus({
         runId: run.id,
-        fromStatuses: ['running', 'waiting_approval', 'waiting_input'],
+        fromStatuses: ['pending', 'running'],
         toStatus: 'interrupted',
-        event: resumeOnStartup ? undefined : {
-          runId: run.id,
-          seq: 0,
-          type: 'run.status_changed',
-          timestamp: new Date().toISOString(),
-          data: { from: run.status, to: 'interrupted' },
-        },
       })
       return
     }
@@ -3597,6 +3840,58 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       return 'APPROVAL_TIMEOUT'
     }
     return 'RUN_DEPENDENCY_CHANGED'
+  }
+
+  /**
+   * 仅在停机异常收口时为已进入物理执行且结果不可确认的副作用调用补齐 TOOL_OUTCOME_UNKNOWN；
+   * waiting_approval、waiting_input、只读工具与未分发 pending 调用保留未完成事实供重启后恢复。
+   */
+  private async settleUnknownSideEffectInvocations(run: Run): Promise<void> {
+    const now = new Date().toISOString()
+    for (const invocation of await this.currentToolInvocations(run.id)) {
+      if (invocation.result) continue
+      if (invocation.name === QUESTION_TOOL_NAME) continue
+      const outcomeUnknown =
+        (invocation.status === 'running' || invocation.status === 'unknown') &&
+        this.isSideEffectingInvocation(invocation)
+      if (!outcomeUnknown) continue
+      const result: ToolResult = {
+        toolCallId: invocation.toolCallId,
+        status: 'failed',
+        output: 'Tool execution was interrupted during shutdown after a side effect may have started; physical outcome is unknown',
+        errorCode: 'TOOL_OUTCOME_UNKNOWN',
+        isTruncated: false,
+        durationMs: 0,
+      }
+      await this.store.saveToolResultAtomic({
+        runId: run.id,
+        toolCallId: invocation.toolCallId,
+        result,
+        ...(invocation.parentToolCallId ? {} : { toolMessage: {
+          id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+          sessionId: run.sessionId,
+          runId: run.id,
+          recordId: '0',
+          role: 'tool',
+          content: result.output,
+          toolCallId: invocation.toolCallId,
+          createdAt: now,
+        } }),
+        event: {
+          runId: run.id,
+          seq: 0,
+          type: 'tool.finished',
+          timestamp: now,
+          data: {
+            toolCallId: invocation.toolCallId,
+            parentToolCallId: invocation.parentToolCallId ?? undefined,
+            status: result.status,
+            errorCode: result.errorCode,
+            durationMs: result.durationMs,
+          },
+        },
+      })
+    }
   }
 
   /**
@@ -3687,11 +3982,12 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         })
         return
       }
-      if (reason === 'shutdown') {
-        await this.settleActiveToolInvocations(run, undefined, 'RUN_INTERRUPTED')
+      if (reason === 'shutdown' || isRunShutdownSuspendedError(error)) {
+        if (run.status === 'waiting_approval' || run.status === 'waiting_input') return
+        await this.settleUnknownSideEffectInvocations(run)
         await this.store.transitionRunStatus({
           runId,
-          fromStatuses: ['pending', 'running', 'waiting_approval', 'waiting_input', 'interrupted'],
+          fromStatuses: ['pending', 'running'],
           toStatus: 'interrupted',
         })
         return

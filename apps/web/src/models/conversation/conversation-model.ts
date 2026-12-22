@@ -1,6 +1,7 @@
 import type { RunEvent, SessionInputSnapshot } from '@keiko/protocol/domain'
+import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
 import type { ConversationSnapshot, SessionCapabilities } from '@keiko/protocol/gateway'
-import { getConversation, subscribeSessionEvents } from '../gateway/api.js'
+import { getConversation, isGatewayAuthenticationError, subscribeSessionEvents } from '../gateway/api.js'
 import { appStore } from '../workspace/app-store.js'
 import { createRunEventBatcher } from './run-event-batcher.js'
 
@@ -34,6 +35,24 @@ export interface ConversationRefreshOptions {
 }
 
 const INCREMENTAL_SNAPSHOT_LIMIT = 2
+const DEFAULT_RETRY_BACKOFF_MS = [1000, 2000, 3000, 5000] as const
+
+export interface ConversationModelOptions {
+  /** 仅用于确定性测试覆盖首屏瞬态断连重试退避序列。 */
+  retryBackoffMs?: readonly number[]
+}
+
+/** 判断拉取对话快照的失败是否属于服务重启、更新切换或短暂断网导致的可自动重试瞬态错误。 */
+function isTransientGatewayError(cause: unknown): boolean {
+  if (!cause || isGatewayAuthenticationError(cause)) return false
+  if (cause instanceof Error && cause.name === 'AbortError') return false
+  const record = cause as { code?: unknown; status?: unknown }
+  if (record.code === GATEWAY_ERROR_CODES.GATEWAY_NOT_READY || record.code === 'KEIKO_UPDATE_BUSY') return true
+  if (typeof record.status === 'number') {
+    return record.status === 502 || record.status === 503 || record.status === 504
+  }
+  return true
+}
 
 /**
  * 统一会话流模型：管理首屏快照、历史分页、Run 实时事件、待发送输入队列与会话元数据同步。
@@ -43,6 +62,7 @@ export function createConversationModel(
   selectedId: string,
   onCapabilities: (sessionId: string, capabilities: SessionCapabilities) => void,
   onAuthError?: () => void,
+  modelOptions?: ConversationModelOptions,
 ) {
   let status = {
     ...IDLE_CONVERSATION,
@@ -62,11 +82,32 @@ export function createConversationModel(
   let queuedRefreshMode: 'full' | 'incremental' | null = null
   let buffer: RunEvent[] | null = null
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
+  let retryTimer: ReturnType<typeof setTimeout> | null = null
+  let retryAttempt = 0
   let scheduledRefreshMode: 'full' | 'incremental' | null = null
   let historyLoading = false
   let unsubscribeStream: (() => void) | null = null
   let observedQueueActiveRunId: string | null | undefined
   let observedQueueLatestRunId: string | null | undefined
+  const retryBackoff = modelOptions?.retryBackoffMs?.length ? modelOptions.retryBackoffMs : DEFAULT_RETRY_BACKOFF_MS
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
+  }
+
+  const scheduleTransientRetry = () => {
+    if (!isCurrent() || retryTimer !== null || unsubscribeStream) return
+    const delayMs = retryBackoff[Math.min(retryAttempt, retryBackoff.length - 1)] ?? 1000
+    retryAttempt += 1
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      if (!isCurrent() || unsubscribeStream) return
+      void refresh({ incremental: false }).catch(() => undefined)
+    }, delayMs)
+  }
 
   const isCurrent = () => !disposed && appStore.getState().currentSessionId === selectedId
 
@@ -236,6 +277,8 @@ export function createConversationModel(
             observedQueueLatestRunId = snapshot.inputQueue.latestRunId
           }
           setError(null)
+          retryAttempt = 0
+          clearRetryTimer()
           ensureStream(snapshot.latestRecordId ?? '0')
           mode = queuedRefreshMode
         }
@@ -244,7 +287,16 @@ export function createConversationModel(
         batcher.flush()
         if (buffer) appStore.getState().applyRunEvents(buffer)
         buffer = null
-        setError(`加载对话失败：${(cause as Error).message}`)
+        if (isGatewayAuthenticationError(cause)) {
+          clearRetryTimer()
+          onAuthError?.()
+          setError('登录凭据已失效，请重新登录。')
+        } else if (!unsubscribeStream && isTransientGatewayError(cause)) {
+          setError('服务正在重启或恢复会话，正在自动重连…')
+          scheduleTransientRetry()
+        } else {
+          setError(`加载对话失败：${(cause as Error).message}`)
+        }
         throw cause
       } finally {
         pendingRefresh = null
@@ -290,6 +342,7 @@ export function createConversationModel(
       unsubscribeStream = null
       batcher.cancel()
       if (refreshTimer !== null) clearTimeout(refreshTimer)
+      clearRetryTimer()
       listeners.clear()
     },
   }
