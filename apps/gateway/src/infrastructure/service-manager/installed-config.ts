@@ -32,6 +32,7 @@ export function parseInstalledDefinition(
       EnvironmentVariables?: Record<string, unknown>; ProgramArguments?: unknown
     }
     if (!value || !Array.isArray(value.ProgramArguments)) throw invalid('Invalid LaunchAgent configuration')
+    // 保留对 0.3.4-alpha.1 已写入 ExitTimeOut=30 的兼容解析，仍拒绝其他自定义超时值。
     const keys = new Set(['KeikoManaged', 'Label', 'AssociatedBundleIdentifiers', 'ProgramArguments', 'EnvironmentVariables', 'RunAtLoad', 'KeepAlive', 'ExitTimeOut'])
     if (Object.keys(value).some((key) => !keys.has(key)) || value.RunAtLoad !== true || value.KeepAlive !== true ||
         (value.ExitTimeOut !== undefined && value.ExitTimeOut !== 30)) {
@@ -43,6 +44,7 @@ export function parseInstalledDefinition(
   } else {
     environment = {}
     let command: string[] | undefined
+    // 保留对 0.3.4-alpha.1 已写入 TimeoutStopSec=35 的兼容解析，仍拒绝其他自定义超时值。
     const directives = new Set(['Description', 'After', 'Type', 'User', 'WorkingDirectory', 'Environment', 'ExecStart', 'Restart', 'RestartSec', 'TimeoutStopSec', 'WantedBy'])
     const fixed: Record<string, string> = {
       Description: 'Keiko Gateway', After: 'default.target', Type: 'simple', Restart: 'on-failure', RestartSec: '3', TimeoutStopSec: '35',

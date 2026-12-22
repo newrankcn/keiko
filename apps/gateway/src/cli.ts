@@ -25,6 +25,7 @@ import { runGatewayProcess } from './infrastructure/gateway-lifecycle.js'
 import { currentServiceBundle } from './infrastructure/service-bundle.js'
 import { prepareGatewayResources } from './infrastructure/gateway-resources.js'
 import { runServiceBundleInstall, runServiceBundleUpdate } from './infrastructure/service-distribution-cli.js'
+import { runServiceInspect } from './infrastructure/service-install-transaction.js'
 import { assertServiceNotUninstalling, currentServiceInstallation, rememberServiceRegistration } from './infrastructure/service-installation.js'
 import { currentNativeArtifactRoot } from './infrastructure/service-manager/native-artifact.js'
 import { applyGatewayUpdate, runDirectInstall, runKeikoUpdate } from './infrastructure/cli-update.js'
@@ -128,6 +129,10 @@ export async function runGatewayCli(argv = process.argv.slice(2)): Promise<numbe
       if (argv.length !== 2 || argv[1] !== '--json') throw cliError('Invalid system unit permission repair')
       console.log(JSON.stringify({ ok: true, definitionPath: repairGatewayServiceAccess(lookupSystemUser) }))
       return 0
+    }
+
+    if (argv[0] === '__inspect-service') {
+      return await runServiceInspect(argv)
     }
 
     if (argv[0] === '__install-service') return await runServiceBundleInstall(argv)

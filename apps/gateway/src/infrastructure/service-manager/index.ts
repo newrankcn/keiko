@@ -969,9 +969,10 @@ export class GatewayServiceManager {
       ...(this.gatewayTokenFile
         ? [`Environment=KEIKO_GATEWAY_TOKEN_FILE=${systemdQuote(this.gatewayTokenFile)}`]
         : []),
+      // 不显式写入 TimeoutStopSec：systemd 默认 90s 已远大于两阶段停机宽限（12s+5s），
+      // 保持字段集与 <= 0.3.3 协调器白名单一致，避免跨版本原地升级被旧解析器拒绝。
       'Restart=on-failure',
       'RestartSec=3',
-      'TimeoutStopSec=35',
       '',
       '[Install]',
       `WantedBy=${this.linuxServiceScope === 'system' ? 'multi-user.target' : 'default.target'}`,
@@ -1006,9 +1007,10 @@ export class GatewayServiceManager {
         ? ['<key>AssociatedBundleIdentifiers</key><array><string>ai.keiko.gateway</string></array>'] : []),
       `<key>ProgramArguments</key><array>${argumentsXml}</array>`,
       `<key>EnvironmentVariables</key><dict>${environmentXml}</dict>`,
+      // 不显式写入 ExitTimeOut：launchd 默认 20s 覆盖两阶段停机宽限（12s+5s），
+      // 保持键集与 <= 0.3.3 协调器白名单一致，避免跨版本原地升级被旧解析器拒绝。
       '<key>RunAtLoad</key><true/>',
       '<key>KeepAlive</key><true/>',
-      '<key>ExitTimeOut</key><integer>30</integer>',
       '</dict>',
       '</plist>',
       '',

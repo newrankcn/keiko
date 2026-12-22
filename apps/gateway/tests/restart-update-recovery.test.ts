@@ -15,6 +15,7 @@ import {
 import type { KeikoUpdateActiveWorkSummary } from '@keiko/protocol/gateway'
 import { SqliteSessionInputs } from '../src/infrastructure/database/sqlite-session-inputs.js'
 import { createGatewayTokenPrincipal } from '../src/infrastructure/rbac/auth-service.js'
+import { GatewayServiceManager } from '../src/infrastructure/service-manager/index.js'
 import { parseInstalledDefinition } from '../src/infrastructure/service-manager/installed-config.js'
 import type { SystemSettingsService } from '../src/infrastructure/system-settings-service.js'
 import { WebUpdateService } from '../src/infrastructure/web-update-service.js'
@@ -319,5 +320,69 @@ describe('parseInstalledDefinition graceful stop timeout compatibility', () => {
     expect(() => parseInstalledDefinition('linux', makeUnit(), false)).not.toThrow()
     expect(() => parseInstalledDefinition('linux', makeUnit('TimeoutStopSec=35'), false)).not.toThrow()
     expect(() => parseInstalledDefinition('linux', makeUnit('TimeoutStopSec=90'), false)).toThrow(/Custom systemd/)
+  })
+
+  it('omits TimeoutStopSec and ExitTimeOut when rendering service definitions so <=0.3.3 coordinators can parse them', async () => {
+    const root = createTempDir()
+    const dataRoot = path.join(root, 'data')
+    const homeDir = path.join(root, 'home')
+    const tokenFile = path.join(dataRoot, 'config', 'gateway-token')
+    fs.mkdirSync(path.dirname(tokenFile), { recursive: true })
+    fs.writeFileSync(tokenFile, 'test-token', { mode: 0o600 })
+
+    const linuxManager = new GatewayServiceManager({
+      platform: 'linux',
+      linuxServiceScope: 'user',
+      dataRoot,
+      homeDir,
+      host: '127.0.0.1',
+      port: 16369,
+      environment: 'production',
+      gatewayTokenFile: tokenFile,
+      nodeExecutable: path.join(root, 'node'),
+      entrypoint: path.join(root, 'cli.js'),
+      commandRunner: async (_command, args) => ({
+        exitCode: args.includes('is-active') ? 3 : 0,
+        stdout: '',
+        stderr: '',
+      }),
+    })
+    await linuxManager.install({ start: false })
+    const unitContent = fs.readFileSync(linuxManager.definitionPath, 'utf8')
+    expect(unitContent).not.toContain('TimeoutStopSec=')
+    const legacySystemdDirectives = new Set([
+      'Description', 'After', 'Type', 'User', 'WorkingDirectory',
+      'Environment', 'ExecStart', 'Restart', 'RestartSec', 'WantedBy',
+    ])
+    for (const rawLine of unitContent.split(/\r?\n/)) {
+      const line = rawLine.trim()
+      if (!line || line.startsWith('#') || /^\[(Unit|Service|Install)\]$/.test(line)) continue
+      const directive = line.slice(0, line.indexOf('='))
+      expect(legacySystemdDirectives.has(directive)).toBe(true)
+    }
+
+    const macManager = new GatewayServiceManager({
+      platform: 'darwin',
+      dataRoot,
+      homeDir,
+      host: '127.0.0.1',
+      port: 16369,
+      environment: 'production',
+      gatewayTokenFile: tokenFile,
+      nodeExecutable: path.join(root, 'node'),
+      entrypoint: path.join(root, 'cli.js'),
+      commandRunner: async () => ({ exitCode: 1, stdout: '', stderr: 'Could not find service' }),
+    })
+    await macManager.install({ start: false })
+    const plistContent = fs.readFileSync(macManager.definitionPath, 'utf8')
+    expect(plistContent).not.toContain('<key>ExitTimeOut</key>')
+    const topLevelPlist = plistContent.replace(/<key>EnvironmentVariables<\/key><dict>[\s\S]*?<\/dict>/, '')
+    const legacyLaunchAgentKeys = new Set([
+      'KeikoManaged', 'Label', 'AssociatedBundleIdentifiers',
+      'ProgramArguments', 'RunAtLoad', 'KeepAlive',
+    ])
+    for (const match of topLevelPlist.matchAll(/<key>([^<]+)<\/key>/g)) {
+      expect(legacyLaunchAgentKeys.has(match[1]!)).toBe(true)
+    }
   })
 })
