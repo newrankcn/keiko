@@ -293,6 +293,11 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 50919 | `MCP_PROTOCOL_ERROR` | 502 | MCP 协议响应不合法 |
 | 50920 | `MCP_TIMEOUT` | 504 | MCP 请求超时 |
 | 50921 | `MCP_RESULT_UNSUPPORTED` | 502 | MCP 返回不支持的结果类型 |
+| 50922 | `MCP_AUTH_REQUIRED` | 502 | MCP Server 需要认证或 OAuth 登录授权 |
+| 50923 | `MCP_OAUTH_FAILED` | 502 | MCP OAuth 授权或令牌刷新失败 |
+| 50924 | `MCP_OAUTH_FLOW_NOT_FOUND` | 404 | MCP OAuth 授权会话不存在或已过期 |
+| 50925 | `MCP_OAUTH_FLOW_CONFLICT` | 409 | MCP OAuth 授权会话状态冲突 |
+| 50926 | `MCP_OAUTH_CALLBACK_INVALID` | 400 | MCP OAuth 回调地址无效或与当前授权会话不匹配 |
 
 <a id="51000"></a>
 

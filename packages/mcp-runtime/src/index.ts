@@ -19,6 +19,8 @@ import type {
   McpCatalogLimits,
   McpCredentialStore,
   McpExecutionResult,
+  McpOAuthStateSummary,
+  McpOAuthStore,
   McpProtocolMode,
   McpRunSnapshot,
   McpServer,
@@ -32,6 +34,10 @@ import type {
   ToolContext,
 } from '@keiko/protocol'
 import { DEFAULT_MCP_CATALOG_LIMITS, deriveMcpToolVersion, containsSecretValue as containsSecret, redactSecretText as redactSecrets, redactSecretTextParts } from '@keiko/protocol'
+import type { McpOAuthFlowView } from '@keiko/protocol/gateway'
+import { McpOAuthController, mapOAuthRuntimeError, type StartOAuthSignInOutcome } from './oauth.js'
+
+export { createOAuthFetch, mapOAuthRuntimeError, McpOAuthController, type McpOAuthControllerOptions, type StartOAuthSignInOutcome } from './oauth.js'
 
 interface CatalogResult {
   tools: McpToolDescriptor[]
@@ -44,6 +50,8 @@ interface CatalogRequestOptions {
   timeout?: number
   deadline?: string
   secrets?: readonly string[]
+  oauthClientSecret?: string
+  staticValues?: Readonly<Record<string, string>>
 }
 
 /** MCP 2026-07-28 无状态协议保留错误码：请求的 Mcp-* Header 与参数声明不匹配。 */
@@ -75,13 +83,17 @@ export interface McpRuntimeOptions {
   queueLimit?: number
   connectTimeoutMs?: number
   requestTimeoutMs?: number
+  /** OAuth 运行态存储边界；提供时为兼容的 Streamable HTTP Server 自动挂载 AuthProvider 并支持登录授权。 */
+  oauthStore?: McpOAuthStore
+  /** DCR 动态客户端注册默认客户端名称；省略时默认为 "Keiko"。 */
+  oauthClientName?: string
   /** 使用 Pi 当前参数校验器拒绝无法完整解释的输入 Schema。 */
   assertSchemaSupported?: (schema: Record<string, unknown>) => void
   /** 接收单连接最多 8 KiB 的 stdio stderr；有连接凭据或注入过秘密的连接不投递诊断。 */
   onDiagnostic?: (serverId: string, message: string) => void
 }
 
-/** Pi MCP 客户端的业务适配器；保留审批前后校验、Run 快照与调用落库边界。 */
+/** Pi MCP 客户端的业务适配器；保留审批前后校验、Run 快照、OAuth 自动续期与调用落库边界。 */
 export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
   private readonly limits: McpCatalogLimits
   private readonly queueLimit: number
@@ -89,6 +101,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
   private readonly requestTimeoutMs: number
   private readonly assertSchemaSupported?: (schema: Record<string, unknown>) => void
   private readonly onDiagnostic?: (serverId: string, message: string) => void
+  private readonly oauth?: McpOAuthController
   private readonly connections = new Map<string, ConnectionGeneration>()
   private readonly transientConnections = new Map<string, Set<ConnectionGeneration>>()
   private readonly catalogInvalidations = new Map<string, Set<string>>()
@@ -96,7 +109,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
 
   constructor(
     private readonly store: McpStore,
-    private readonly credentials: Pick<McpCredentialStore, 'get'>,
+    private readonly credentials: Pick<McpCredentialStore, 'get' | 'getOAuthClientSecret'>,
     options: McpRuntimeOptions = {},
   ) {
     this.limits = { ...DEFAULT_MCP_CATALOG_LIMITS, ...options.catalogLimits }
@@ -106,32 +119,54 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
     this.assertSchemaSupported = options.assertSchemaSupported
     this.onDiagnostic = options.onDiagnostic
+    if (options.oauthStore) {
+      this.oauth = new McpOAuthController({
+        store: options.oauthStore,
+        clientName: options.oauthClientName,
+        maxResponseBytes: this.limits.maxMessageBytes,
+        verifyServerContext: async (serverId, expectedFingerprint) => {
+          const current = await this.store.getServer(serverId)
+          return Boolean(current && current.configFingerprint === expectedFingerprint)
+        },
+        onAuthorized: async (serverId) => {
+          await this.retire(serverId)
+        },
+      })
+    }
   }
 
   /** 测试 Transport 与 initialize；不读取或修改 Tool Catalog。 */
-  async test(server: McpServer, values: Readonly<Record<string, string>>): Promise<{ protocolVersion: string; serverName?: string }> {
-    const connection = await this.openConnection(server, values, 'MCP_TIMEOUT', {}, true, false)
+  async test(
+    server: McpServer,
+    values: Readonly<Record<string, string>>,
+    oauthClientSecret?: string,
+  ): Promise<{ protocolVersion: string; serverName?: string }> {
+    const secretsBefore = await this.collectSecrets(server.id, values, oauthClientSecret)
+    const connection = await this.openConnection(server, values, 'MCP_TIMEOUT', {}, true, false, oauthClientSecret)
     let failed = false
     try {
       const version = connection.client.serverInfo
+      const secrets = await this.collectSecrets(server.id, values, oauthClientSecret, secretsBefore)
       return {
         protocolVersion: connection.protocolVersion,
-        ...(version?.name ? { serverName: redactSecrets(version.name, Object.values(values)) } : {}),
+        ...(version?.name ? { serverName: redactSecrets(version.name, secrets) } : {}),
       }
     } catch (error) {
       failed = true
+      this.oauth?.recordAuthFailure(server.id, error)
       throw error
     } finally {
       try {
         await this.closeTransientConnection(server.id, connection)
       } catch (error) {
         if (!failed) {
+          const secrets = await this.collectSecrets(server.id, values, oauthClientSecret, secretsBefore)
           // eslint-disable-next-line no-unsafe-finally -- 仅在主流程未失败时暴露瞬时连接关闭异常
           throw normalizeError(
             error,
             'MCP_CONNECTION_FAILED',
             'MCP_TIMEOUT',
-            Object.values(values),
+            secrets,
           )
         }
       }
@@ -139,26 +174,37 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
   }
 
   /** 显式发现 Tool，成功结果由 Gateway 在共享准入内替换内存目录。 */
-  async discover(server: McpServer, values: Readonly<Record<string, string>>): Promise<{
+  async discover(
+    server: McpServer,
+    values: Readonly<Record<string, string>>,
+    oauthClientSecret?: string,
+  ): Promise<{
     tools: readonly McpToolDescriptor[]
     catalogHash: string
     warnings: readonly string[]
   }> {
-    const connection = await this.openConnection(server, values, 'MCP_TIMEOUT', {}, true)
+    const secretsBefore = await this.collectSecrets(server.id, values, oauthClientSecret)
+    const connection = await this.openConnection(server, values, 'MCP_TIMEOUT', {}, true, true, oauthClientSecret)
     let failed = false
     try {
+      const secrets = await this.collectSecrets(server.id, values, oauthClientSecret, secretsBefore)
       const catalog = await this.readCatalog(connection.client, server.id, {
-        secrets: Object.values(values),
+        secrets,
+        oauthClientSecret,
+        staticValues: values,
       })
       this.invalidateServerConnections(server.id)
       return catalog
     } catch (error) {
       failed = true
+      const observed = connection.getTransportError?.() ?? error
+      this.oauth?.recordAuthFailure(server.id, observed)
+      const secrets = await this.collectSecrets(server.id, values, oauthClientSecret, secretsBefore)
       throw normalizeError(
-        connection.getTransportError?.() ?? error,
+        observed,
         'MCP_DISCOVERY_FAILED',
         'MCP_TIMEOUT',
-        Object.values(values),
+        secrets,
         true,
       )
     } finally {
@@ -166,16 +212,55 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
         await this.closeTransientConnection(server.id, connection)
       } catch (error) {
         if (!failed) {
+          const secrets = await this.collectSecrets(server.id, values, oauthClientSecret, secretsBefore)
           // eslint-disable-next-line no-unsafe-finally -- 仅在主流程未失败时暴露瞬时连接关闭异常
           throw normalizeError(
             error,
             'MCP_CONNECTION_FAILED',
             'MCP_TIMEOUT',
-            Object.values(values),
+            secrets,
           )
         }
       }
     }
+  }
+
+  /** 发起指定 Server 的本机 Loopback OAuth 授权流程。 */
+  async startOAuthSignIn(server: McpServer, oauthClientSecret?: string): Promise<StartOAuthSignInOutcome> {
+    if (!this.oauth) throw runtimeError('MCP_OAUTH_FAILED', 'MCP OAuth is not configured on this runtime')
+    return this.oauth.startSignIn(server, oauthClientSecret)
+  }
+
+  /** 查询指定 Server 进行中或近期结束的 OAuth 授权会话状态。 */
+  getOAuthFlow(serverId: string, flowId: string): McpOAuthFlowView {
+    if (!this.oauth) throw runtimeError('MCP_OAUTH_FLOW_NOT_FOUND', 'MCP OAuth is not configured on this runtime')
+    return this.oauth.getFlow(serverId, flowId)
+  }
+
+  /** 远程/SSH 兜底：提交浏览器地址栏复制的完整回调 URL 完成授权换码。 */
+  async completeOAuthSignIn(server: McpServer, flowId: string, redirectUrl: string): Promise<McpOAuthFlowView> {
+    if (!this.oauth) throw runtimeError('MCP_OAUTH_FAILED', 'MCP OAuth is not configured on this runtime')
+    return this.oauth.completeByRedirectUrl(server, flowId, redirectUrl)
+  }
+
+  /** 取消指定 OAuth 授权会话并释放临时 loopback 监听端口。 */
+  async cancelOAuthSignIn(serverId: string, flowId: string): Promise<McpOAuthFlowView> {
+    if (!this.oauth) throw runtimeError('MCP_OAUTH_FLOW_NOT_FOUND', 'MCP OAuth is not configured on this runtime')
+    return this.oauth.cancelSignIn(serverId, flowId)
+  }
+
+  /** 断开 OAuth 授权：退役连接、等待在途刷新落盘并删除该 Server 的持久化 OAuth 状态。 */
+  async disconnectOAuth(serverId: string): Promise<void> {
+    await this.retire(serverId).catch(() => {})
+    if (this.oauth) {
+      await this.oauth.disconnect(serverId)
+    }
+  }
+
+  /** 查询指定 Server 的非敏感 OAuth 摘要状态，供管理视图返回。 */
+  async getOAuthSummary(server: McpServer, hasClientSecret: boolean): Promise<McpOAuthStateSummary | undefined> {
+    if (!this.oauth) return undefined
+    return this.oauth.getSummary(server, hasClientSecret)
   }
 
   /** 退役指定 Server 的连接；有在途调用时等待调用自身收口后关闭。 */
@@ -210,6 +295,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
         this.removeTransientConnection(serverId, connection)
       }
     })
+    await this.oauth?.settleProvider(serverId)
     if (failed) throw failure
   }
 
@@ -242,6 +328,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
         this.removeTransientConnection(serverId, connection)
       }
     })
+    await this.oauth?.close()
     if (failed) throw failure
   }
 
@@ -379,20 +466,24 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     let connection: ConnectionGeneration | undefined
     let owned = true
     let secrets: readonly string[] = []
+    let staticValues: Readonly<Record<string, string>> = {}
+    let oauthClientSecret: string | undefined
     try {
       // 排队期间 Server 或 Catalog 可能变化；读取凭据或建立连接前必须重新校验。
       await this.validateForCall(snapshot, descriptor.canonicalName)
       const server = await this.store.getServer(descriptor.serverId)
       if (!server || fingerprintServer(server) !== expectedFingerprint) throw runtimeError('MCP_TOOL_CHANGED', 'MCP server configuration changed')
       const values = await this.credentials.get(server.id, expectedFingerprint) ?? {}
-      secrets = Object.values(values)
-      connection = await this.getConnection(server, values, expectedFingerprint, context)
+      staticValues = values
+      oauthClientSecret = await this.credentials.getOAuthClientSecret?.(server.id, expectedFingerprint)
+      secrets = await this.collectSecrets(server.id, values, oauthClientSecret)
+      connection = await this.getConnection(server, values, expectedFingerprint, context, oauthClientSecret)
       connection.inFlight += 1
       // 连接建立期间 retire() 可能尚未看到这一代；登记后立即重验并在变化时退役。
       await this.validateForCall(snapshot, descriptor.canonicalName)
       const activeServer = await this.store.getServer(descriptor.serverId)
       if (!activeServer || fingerprintServer(activeServer) !== expectedFingerprint) throw runtimeError('MCP_TOOL_CHANGED', 'MCP server configuration changed')
-      await this.validateCatalog(connection, activeServer, context, secrets)
+      await this.validateCatalog(connection, activeServer, context, secrets, staticValues, oauthClientSecret)
       await this.validateForCall(snapshot, descriptor.canonicalName)
       return {
         serverId: activeServer.id,
@@ -407,7 +498,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
         dispatch: async (outputSecrets: readonly string[] = []): Promise<McpExecutionResult> => {
           if (!owned) throw runtimeError('MCP_SERVER_UNAVAILABLE', 'Prepared MCP call was already released')
           owned = false
-          const resultSecrets = [...secrets, ...outputSecrets]
+          const preDispatchSecrets = await this.collectSecrets(descriptor.serverId, staticValues, oauthClientSecret, [...secrets, ...outputSecrets])
           if (outputSecrets.length > 0) connection!.suppressDiagnostics?.()
           try {
             try {
@@ -480,6 +571,8 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
                 )
               }
             } catch (error) {
+              const resultSecrets = await this.collectSecrets(descriptor.serverId, staticValues, oauthClientSecret, preDispatchSecrets)
+              this.oauth?.recordAuthFailure(descriptor.serverId, error)
               if (
                 connection!.protocolVersion === STATELESS_PROTOCOL_VERSION &&
                 error instanceof McpError &&
@@ -528,6 +621,8 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
               connection!.retiring = true
               throw normalizeError(error, 'MCP_SERVER_UNAVAILABLE', undefined, resultSecrets, true)
             }
+            this.oauth?.clearChallenge(descriptor.serverId)
+            const resultSecrets = await this.collectSecrets(descriptor.serverId, staticValues, oauthClientSecret, preDispatchSecrets)
             return {
               ...projectResult(
                 context.toolCallId,
@@ -562,11 +657,14 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
       }
       release()
       if (context.signal.aborted) throw abortedToolError(context.signal)
+      const observed = connection?.getTransportError?.() ?? error
+      this.oauth?.recordAuthFailure(descriptor.serverId, observed)
+      const latestSecrets = await this.collectSecrets(descriptor.serverId, staticValues, oauthClientSecret, secrets)
       throw normalizeError(
-        connection?.getTransportError?.() ?? error,
+        observed,
         'MCP_SERVER_UNAVAILABLE',
         'TOOL_TIMEOUT',
-        secrets,
+        latestSecrets,
         true,
       )
     }
@@ -577,6 +675,8 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     server: McpServer,
     context: ToolContext,
     secrets: readonly string[],
+    staticValues: Readonly<Record<string, string>>,
+    oauthClientSecret?: string,
   ): Promise<void> {
     if (connection.toolListChangedSupported && connection.validationState === 'validated' && connection.validatedCatalogHash === server.catalogHash) return
     connection.validationState = 'unvalidated'
@@ -587,9 +687,12 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
         timeout: boundedTimeout(context.deadline, this.requestTimeoutMs),
         deadline: context.deadline,
         secrets,
+        oauthClientSecret,
+        staticValues,
       })
     } catch (error) {
       const observedError = connection.getTransportError?.() ?? error
+      this.oauth?.recordAuthFailure(server.id, observedError)
       if ((observedError as { code?: string }).code === 'MCP_CATALOG_LIMIT_EXCEEDED') {
         this.invalidateCatalogGeneration(server.id, catalogGeneration(server))
         await this.store.markCatalogStale(server.id, catalogIdentity(server))
@@ -615,6 +718,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     values: Readonly<Record<string, string>>,
     configFingerprint: string,
     context: ToolContext,
+    oauthClientSecret?: string,
   ): Promise<ConnectionGeneration> {
     const key = `${server.id}:${configFingerprint}`
     const existing = this.connections.get(key)
@@ -635,6 +739,9 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
       values,
       'TOOL_TIMEOUT',
       { signal: context.signal, timeout: boundedTimeout(context.deadline, this.connectTimeoutMs) },
+      false,
+      true,
+      oauthClientSecret,
     )
     this.connections.set(key, connection)
     return connection
@@ -647,6 +754,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     requestOptions: CatalogRequestOptions = {},
     transient = false,
     handleListChanges = true,
+    oauthClientSecret?: string,
   ): Promise<ConnectionGeneration> {
     assertRequiredCredentials(server, values)
     const connectTimeoutMs = requestOptions.timeout ?? this.connectTimeoutMs
@@ -664,6 +772,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
       startedAt,
       configuredProtocol,
       allowStatelessRestart,
+      oauthClientSecret,
     )
   }
 
@@ -679,8 +788,9 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     startedAt: number,
     protocol: McpProtocolMode | undefined,
     allowStatelessRestart: boolean,
+    oauthClientSecret?: string,
   ): Promise<ConnectionGeneration> {
-    const secrets = Object.values(values)
+    const secrets = await this.collectSecrets(server.id, values, oauthClientSecret)
     const attemptTimeoutMs = Math.max(1, connectTimeoutMs - (Date.now() - startedAt))
     let generation: ConnectionGeneration | undefined
     let transportError: Error | undefined
@@ -696,6 +806,9 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
       secrets,
       8 * 1024,
     )
+    const authProvider = server.transport.type === 'streamable-http'
+      ? this.oauth?.getAuthProvider(server, () => oauthClientSecret)
+      : undefined
     const transport = server.transport.type === 'stdio'
       ? new StdioTransport({
           command: server.transport.command,
@@ -711,6 +824,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
           url: server.transport.url,
           headers: pick(values, server.transport.headerKeys),
           fetch: sameOriginFetch(new URL(server.transport.url), this.limits.maxMessageBytes),
+          ...(authProvider ? { authProvider } : {}),
           maxMessageBytes: this.limits.maxMessageBytes,
           reconnect: { maxDelayMs: 1_000, initialDelayMs: 250, maxRetries: 0 },
         })
@@ -770,6 +884,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
       connected.toolListChangedSupported = false
     })
     client.onError((error) => {
+      this.oauth?.recordAuthFailure(server.id, error)
       transportError ??= normalizeError(error, 'MCP_SERVER_UNAVAILABLE', undefined, secrets, true)
       connected.retiring = true
       // Pi 只报告 Transport 错误；关闭连接才能立即拒绝在途请求，避免继续使用坏帧。
@@ -815,15 +930,19 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
           startedAt,
           STATELESS_PROTOCOL_VERSION,
           false,
+          oauthClientSecret,
         )
       }
+      const observed = transportError ?? error
+      this.oauth?.recordAuthFailure(server.id, observed)
+      const latestSecrets = await this.collectSecrets(server.id, values, oauthClientSecret, secrets)
       throw normalizeError(
-        withWindowsStdioCommandHint(transportError ?? error, server.transport),
+        withWindowsStdioCommandHint(observed, server.transport),
         transportStarted && !isLowLevelConnectionError(error)
           ? 'MCP_INITIALIZE_FAILED'
           : 'MCP_CONNECTION_FAILED',
         timeoutCode,
-        secrets,
+        latestSecrets,
       )
     }
     if (connected.retiring) {
@@ -831,6 +950,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
       if (transient) this.removeTransientConnection(server.id, connected)
       throw runtimeError('MCP_SERVER_UNAVAILABLE', 'MCP connection was retired during initialization')
     }
+    this.oauth?.clearChallenge(server.id)
     connected.protocolVersion = client.protocolVersion ?? 'unknown'
     if (connected.protocolVersion === STATELESS_PROTOCOL_VERSION) {
       connected.toolListChangedSupported = false
@@ -894,6 +1014,12 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
         timeoutMs: timeout,
         ...(options.signal ? { signal: options.signal } : {}),
       })
+      const currentSecrets = await this.collectSecrets(
+        serverId,
+        options.staticValues ?? {},
+        options.oauthClientSecret,
+        options.secrets ?? [],
+      )
       assertToolCatalogPage(response)
       const nextCursor = response.nextCursor || undefined
       if (nextCursor && cursors.has(nextCursor)) throw runtimeError('MCP_CATALOG_LIMIT_EXCEEDED', 'MCP catalog cursor loop detected')
@@ -922,8 +1048,8 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
           stableStringify(raw.annotations),
         ]
         const containsCredential = catalogFields.some(
-          (value) => containsSecret(value, options.secrets ?? []),
-        ) || containsSecret(catalogFields.join(''), options.secrets ?? [])
+          (value) => containsSecret(value, currentSecrets),
+        ) || containsSecret(catalogFields.join(''), currentSecrets)
         if (containsCredential) {
           warnings.push('Skipped a Tool definition containing credential material')
           continue
@@ -969,6 +1095,20 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     }
     tools.sort((left, right) => compareText(left.name, right.name))
     return { tools, warnings, catalogHash: hash(stableStringify(tools.map(({ canonicalName, description, schemaHash }) => ({ canonicalName, description, schemaHash })))) }
+  }
+
+  private async collectSecrets(
+    serverId: string,
+    values: Readonly<Record<string, string>>,
+    oauthClientSecret?: string,
+    extra: readonly string[] = [],
+  ): Promise<readonly string[]> {
+    const oauthSecrets = this.oauth ? await this.oauth.getSecretValues(serverId, oauthClientSecret) : (oauthClientSecret ? [oauthClientSecret] : [])
+    const unique = new Set<string>()
+    for (const value of [...Object.values(values), ...oauthSecrets, ...extra]) {
+      if (value.length > 0) unique.add(value)
+    }
+    return [...unique]
   }
 
   private invalidateServerConnections(serverId: string): void {
@@ -1224,16 +1364,35 @@ function catalogGeneration(server: McpServer): string {
   })
 }
 
-/** 从实际配置和凭据计算跨重启稳定的执行摘要；只允许摘要进入 Run 快照。 */
+/** 从实际配置和静态凭据计算跨重启稳定的执行摘要；不包含动态轮换的 OAuth Token，只允许摘要进入 Run 快照。 */
 export function fingerprintMcpServerConfig(
   transport: McpServer['transport'],
   credentials: Readonly<Record<string, string>>,
+  oauthClientSecret?: string,
 ): string {
   const protocol = transport.protocol === STATELESS_PROTOCOL_VERSION ? { protocol: transport.protocol } : {}
+  const oauth = transport.type === 'streamable-http' && transport.oauth
+    ? {
+        oauth: {
+          ...(transport.oauth.clientId ? { clientId: transport.oauth.clientId } : {}),
+          ...(transport.oauth.callbackPort !== undefined ? { callbackPort: transport.oauth.callbackPort } : {}),
+          ...(transport.oauth.callbackUrl ? { callbackUrl: transport.oauth.callbackUrl } : {}),
+          ...(transport.oauth.scope ? { scope: transport.oauth.scope } : {}),
+          ...(transport.oauth.clientName ? { clientName: transport.oauth.clientName } : {}),
+          ...(transport.oauth.authServerMetadataUrl ? { authServerMetadataUrl: new URL(transport.oauth.authServerMetadataUrl).toString() } : {}),
+          ...(transport.oauth.authorizationEndpoint ? { authorizationEndpoint: new URL(transport.oauth.authorizationEndpoint).toString() } : {}),
+          ...(transport.oauth.tokenEndpoint ? { tokenEndpoint: new URL(transport.oauth.tokenEndpoint).toString() } : {}),
+          ...(transport.oauth.issuer ? { issuer: transport.oauth.issuer } : {}),
+        },
+      }
+    : {}
   const normalized = transport.type === 'stdio'
     ? { type: transport.type, command: transport.command, args: [...transport.args], environmentKeys: [...transport.environmentKeys].sort(), ...protocol }
-    : { type: transport.type, url: new URL(transport.url).toString(), headerKeys: [...transport.headerKeys].sort(), ...protocol }
-  return hash(stableStringify({ transport: normalized, credentials }))
+    : { type: transport.type, url: new URL(transport.url).toString(), headerKeys: [...transport.headerKeys].sort(), ...protocol, ...oauth }
+  const payload = oauthClientSecret
+    ? { transport: normalized, credentials, oauthClientSecret }
+    : { transport: normalized, credentials }
+  return hash(stableStringify(payload))
 }
 
 /** 将 Pi MCP 结果脱敏并限制大小；文本与图片供模型消费，不支持的内容返回稳定错误。 */
@@ -1590,6 +1749,8 @@ function normalizeError(
   secrets: readonly string[] = [],
   mapProtocolErrors = false,
 ): Error & { code: string } {
+  const oauthMapped = mapOAuthRuntimeError(error, secrets)
+  if (oauthMapped) return oauthMapped
   const message = sanitizeMessage(error instanceof Error ? error.message : String(error), secrets)
   const stableCode = findStableErrorCode(error)
   if (stableCode) return runtimeError(stableCode, message)

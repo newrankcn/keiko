@@ -60,6 +60,7 @@ import {
   readGatewayTokenFile,
   ModelCredentialStore,
   ModelProviderService,
+  McpFileOAuthStore,
   McpJsonConfigStore,
   McpServerService,
   McpServerRegistry,
@@ -586,11 +587,13 @@ export class KeikoApp {
         (runId) => this.taskRuntime.cancel(runId, 'SESSION_EXPIRED'), this.telemetry)
       this.jobs.register('session.delete', this.sessionCleanupWorker)
       this.store.installSessionDeletions(this.sessionCleanupWorker)
+      const mcpOAuthStore = new McpFileOAuthStore(this.paths.mcpOAuthFilePath)
       const mcpRegistry = new McpServerRegistry(mcpConfigStore, this.storageCoordinator,
         (serverId) => this.store.assertMcpServerUnused(serverId))
       this.store.installMcpRunAdmission((snapshot) => mcpRegistry.assertRunSnapshotCurrent(snapshot))
       this.mcpRuntime = new McpRuntime(mcpRegistry, mcpRegistry, {
         catalogLimits: { ...settings.mcpCatalogLimits, ...config.mcpCatalogLimits },
+        oauthStore: mcpOAuthStore,
         assertSchemaSupported: assertToolSchemaSupported,
         onDiagnostic: (serverId, message) => {
           this.logger?.log('warn', 'MCP', `${serverId}: ${message}`)

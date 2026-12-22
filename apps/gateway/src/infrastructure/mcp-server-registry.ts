@@ -47,6 +47,20 @@ export class McpServerRegistry implements McpStore {
     return Object.fromEntries(Object.entries(credentials).filter(([, value]) => value.length > 0))
   }
 
+  /** 读取预注册 OAuth Client Secret；提供执行指纹时必须核对同一配置。 */
+  async getOAuthClientSecret(serverId: string, configFingerprint?: string): Promise<string | undefined> {
+    const entry = this.entries.get(serverId)
+    if (!entry) {
+      if (configFingerprint !== undefined) throw failure(GATEWAY_ERROR_CODES.MCP_SERVER_NOT_FOUND, 'MCP server not found')
+      return undefined
+    }
+    if (configFingerprint !== undefined && entry.server.configFingerprint !== configFingerprint) {
+      throw failure(GATEWAY_ERROR_CODES.MCP_TOOL_CHANGED, 'MCP server configuration changed')
+    }
+    const secret = this.config.getServer(serverId)?.oauthClientSecret
+    return secret && secret.length > 0 ? secret : undefined
+  }
+
   /** 返回非敏感配置和目录状态的副本，不让调用方修改登记对象。 */
   async getServer(serverId: string): Promise<McpServer | null> {
     const entry = this.entries.get(serverId)
@@ -69,11 +83,16 @@ export class McpServerRegistry implements McpStore {
       }
       const keys = configuration.transport.type === 'stdio'
         ? configuration.transport.environmentKeys : configuration.transport.headerKeys
+      const supportsOAuthSecret = configuration.transport.type === 'streamable-http' && Boolean(configuration.transport.oauth?.clientId)
+      const oauthClientSecret = supportsOAuthSecret && configuration.oauthClientSecret
+        ? configuration.oauthClientSecret
+        : undefined
       const normalized: McpJsonServerConfig = {
         ...configuration,
         transport: configuration.transport.type === 'stdio'
           ? { ...configuration.transport, command: configuration.transport.command.trim() } : configuration.transport,
         credentials: Object.fromEntries(keys.map((key) => [key, configuration.credentials[key] ?? ''])),
+        oauthClientSecret,
       }
       const next = this.createEntry(serverId, normalized, current)
       this.config.writeServer(serverId, normalized)
@@ -173,10 +192,18 @@ export class McpServerRegistry implements McpStore {
 
   /** 只有内存目录和登记时间可变；配置/凭据身份从实际内容派生，重启后保持稳定。 */
   private createEntry(id: string, configuration: McpJsonServerConfig, previous?: RegistryEntry): RegistryEntry {
-    const configFingerprint = fingerprintMcpServerConfig(configuration.transport, configuration.credentials)
+    const configFingerprint = fingerprintMcpServerConfig(
+      configuration.transport,
+      configuration.credentials,
+      configuration.oauthClientSecret,
+    )
     const unchanged = previous !== undefined && previous.server.configFingerprint === configFingerprint
     const timestamp = this.nextTimestamp()
     const credentials = Object.entries(configuration.credentials).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+    const hasSecretMaterial = credentials.some(([, value]) => value.length > 0) || Boolean(configuration.oauthClientSecret)
+    const credentialPayload = configuration.oauthClientSecret
+      ? JSON.stringify([credentials, configuration.oauthClientSecret])
+      : JSON.stringify(credentials)
     return {
       server: {
         id,
@@ -184,7 +211,7 @@ export class McpServerRegistry implements McpStore {
         enabled: configuration.enabled,
         transport: structuredClone(configuration.transport),
         configFingerprint,
-        credentialVersion: credentials.some(([, value]) => value.length > 0) ? revision(JSON.stringify(credentials)) : 0,
+        credentialVersion: hasSecretMaterial ? revision(credentialPayload) : 0,
         catalogStatus: unchanged ? previous.server.catalogStatus : 'missing',
         ...(unchanged && previous.server.catalogConfigFingerprint ? { catalogConfigFingerprint: previous.server.catalogConfigFingerprint } : {}),
         ...(unchanged && previous.server.catalogHash ? { catalogHash: previous.server.catalogHash } : {}),

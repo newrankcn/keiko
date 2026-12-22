@@ -4,9 +4,9 @@
 
 本文普通 JSON 响应统一为 `code / data / msg`，成功 `code = 0`。下方响应对象与历史字段说明均指 `data` 内部；[公共对象字段](./schemas.md)与[数字错误码](./errors.md)可直接跳转查阅。
 
-MCP Server 配置和凭据统一保存在 `<dataRoot>/mcp.json`。Gateway 启动时加载文件到内存，并为已启用 Server 重新发现 Tool Catalog；不再维护 SQLite 配置镜像或工具目录表。MCP 依赖在每次新建或恢复执行时装配到内存，不持久化为 Run 配置快照。调用状态、审批与结果引用保存在各 Agent SQLite，工具参数、完整结果及 Pi 执行上下文保存在 Session JSONL。API 永不返回凭据明文。文件和父目录在 POSIX 平台分别保持 `0600` 和 `0700`。
+MCP Server 静态配置和静态凭据统一保存在 `<dataRoot>/mcp.json`，Streamable HTTP Server 的 OAuth 2.1 运行态（`access_token`、`refresh_token`、DCR 客户端信息与元数据发现缓存）独立保存在 `<dataRoot>/config/mcp-oauth.json`。Gateway 启动时加载文件到内存，并为已启用 Server 重新发现 Tool Catalog；不再维护 SQLite 配置镜像或工具目录表。MCP 依赖在每次新建或恢复执行时装配到内存，不持久化为 Run 配置快照。调用状态、审批与结果引用保存在各 Agent SQLite，工具参数、完整结果及 Pi 执行上下文保存在 Session JSONL。API 永不返回凭据、Client Secret 或 OAuth Token 明文。文件和父目录在 POSIX 平台分别保持 `0600` 和 `0700`。
 
-底层统一使用 Pi MCP Client 与 stdio / Streamable HTTP Transport。Keiko 负责配置、目录快照、审批、调用落库和恢复约束；不读取 Pi 用户或项目 MCP 配置，也不自动加载 Pi MCP Extension。当前凭据仍通过 `env` / `headers` 配置，尚未开放 OAuth 登录。
+底层统一使用 Pi MCP Client 与 stdio / Streamable HTTP Transport，并基于 `@earendil-works/pi-mcp/oauth` 支持 **OAuth 2.1 授权与后台自动续期**（RFC 9728 受保护资源元数据、RFC 8414 / OIDC 发现、PKCE S256、RFC 8707 `resource`、RFC 9207 `iss` 校验、DCR 动态客户端注册、预注册客户端与手动自定义端点）。Keiko 负责配置、目录快照、审批、调用落库和恢复约束；不读取 Pi 用户或项目 MCP 配置，也不自动加载 Pi MCP Extension。OAuth 授权统一采用本机临时 Loopback 回调服务器 + 手动粘贴回调 URL 兜底，不在 Gateway 主端口暴露公共（`publicAuth`）回调路由。
 
 ## 配置格式
 
@@ -37,6 +37,23 @@ MCP Server 配置和凭据统一保存在 `<dataRoot>/mcp.json`。Gateway 启动
         "X-App-Key": "your-app-key"
       }
     },
+    "example-oauth-dcr": {
+      "url": "https://mcp.linear.app/mcp",
+      "type": "streamable_http",
+      "oauth": {}
+    },
+    "example-oauth-manual": {
+      "url": "https://mcp.example.com/mcp",
+      "type": "streamable_http",
+      "oauth": {
+        "clientId": "your-client-id",
+        "clientSecret": "your-client-secret",
+        "scope": "read write",
+        "authorizationEndpoint": "https://auth.example.com/oauth/authorize",
+        "tokenEndpoint": "https://auth.example.com/oauth/token",
+        "issuer": "https://auth.example.com"
+      }
+    },
     "example-stdio-server": {
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"],
@@ -48,7 +65,7 @@ MCP Server 配置和凭据统一保存在 `<dataRoot>/mcp.json`。Gateway 启动
 }
 ```
 
-HTTP Server 使用 `url`、可选的 `type: "streamable_http"`、`protocol` 和 `headers`。stdio Server 使用 `command`、可选的 `args`、`protocol` 和 `env`。`protocol` 仅接受 `"auto"`（默认，先发 `initialize`，被拒时自动回退无状态 MCP `2026-07-28`；stdio Server 拒绝 `initialize` 后退出时自动以 `2026-07-28` 重启重连一次）或 `"2026-07-28"`（直接使用无状态协议，序列化时仅写入非默认 `"2026-07-28"`）。Windows 下 stdio `command` 必须与参数拆分，不要将参数拼在 `command` 中。`url` 与 `command` 必须且只能出现一个，未知字段直接拒绝。
+HTTP Server 使用 `url`、可选的 `type: "streamable_http"`、`protocol`、`headers` 和可选的 `oauth`。`oauth` 为对象（可为 `{}` 表示零配置自动发现 + DCR 动态注册），支持字段：`clientId`、`clientSecret`（需配 `clientId`，API 永不回传明文，scoped 备份自动剥离）、`callbackPort`（1–65535）、`callbackUrl`（仅限 `http://localhost` / `127.0.0.1` / `[::1]`，不含凭据/查询/fragment，与 `callbackPort` 同时指定时端口须一致）、`scope`、`clientName`、`authServerMetadataUrl`（HTTPS 或回环 HTTP，与手动端点互斥）、以及成对出现的手动端点 `authorizationEndpoint`、`tokenEndpoint`（HTTPS 或回环 HTTP，须配 `clientId`）和可选 `issuer`（仅限手动端点模式，省略时默认取 `authorizationEndpoint` 的 `origin`）。配置 `oauth` 时禁止在 `headers` 中配置 `Authorization`（大小写不敏感）；未配置 `oauth` 且未配置静态 `Authorization` Header 的 HTTP Server 遇到 401/403 `insufficient_scope` 质询时同样允许发起 OAuth 授权。stdio Server 使用 `command`、可选的 `args`、`protocol` 和 `env`，不支持 `oauth`。`protocol` 仅接受 `"auto"`（默认，先发 `initialize`，被拒时自动回退无状态 MCP `2026-07-28`；stdio Server 拒绝 `initialize` 后退出时自动以 `2026-07-28` 重启重连一次）或 `"2026-07-28"`（直接使用无状态协议，序列化时仅写入非默认 `"2026-07-28"`）。Windows 下 stdio `command` 必须与参数拆分，不要将参数拼在 `command` 中。`url` 与 `command` 必须且只能出现一个，未知字段直接拒绝。
 
 ## 访问与加载
 
@@ -208,7 +225,8 @@ data / 行为说明：`200 OK`，返回 `{ server: McpServerView, tools: McpTool
 | body | `name` | `string` | 否 | 显示名称或资源名称 |
 | body | `enabled` | `boolean` | 否 | 是否启用 |
 | body | `transport` | `McpTransportConfig` | 否 | MCP 传输配置；凭据仅通过 credentials 单独更新 |
-| body | `credentials` | `Readonly<Record<string, string>> \| null` | 否 | 凭据名称/版本摘要或请求中的凭据映射，具体见模块说明 |
+| body | `credentials` | `Readonly<Record<string, string>> \| null` | 否 | 静态环境变量/Header 凭据映射或 `null` 清除，不得与 `name`/`enabled`/`transport` 混合提交 |
+| body | `oauthClientSecret` | `string \| null` | 否 | 单独写入或清除预注册 OAuth `clientSecret`（要求 `streamable-http` 且已配 `oauth.clientId`），不得与 `name`/`enabled`/`transport` 混合提交 |
 
 完整请求结构：[UpdateMcpServerInput](./schemas.md#updatemcpserverinput)。
 
@@ -351,6 +369,71 @@ data / 行为说明：`200 OK`，返回 `{ tools: McpToolDescriptor[], warnings:
 
 data / 行为说明：`200 OK`，返回 `{ catalogStatus: "missing" | "fresh" | "stale", tools: McpToolDescriptor[] }`，不触发远端发现。
 
+### 发起 OAuth 登录授权
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers/:serverId/oauth/start` |
+| method | `POST` |
+| 鉴权 | Bearer Token + `mcp:manage` |
+| 成功 HTTP 状态 | 200 |
+| request body/params | 仅路径参数 `serverId` |
+| response body | `{ code: 0, data, msg: "success" }`；`data` 为 [StartMcpOAuthResult](./schemas.md#startmcpoauthresult) |
+
+data / 行为说明：仅适用于未配置静态 `Authorization` Header 的 `streamable-http` Server。若本地已有可用 `refresh_token` 且非 `insufficient_scope` 升权，则优先静默刷新并返回 `{ kind: "authorized", server }`；否则在内存中启动临时本机 loopback 回调服务器并返回 `{ kind: "redirect", server, flow }`（`flow.authorizationUrl` 供浏览器打开，会话默认 5 分钟过期）。
+
+### 查询 OAuth 授权会话状态
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers/:serverId/oauth/flows/:flowId` |
+| method | `GET` |
+| 鉴权 | Bearer Token + `mcp:manage` |
+| 成功 HTTP 状态 | 200 |
+| request body/params | 路径参数 `serverId`、`flowId` |
+| response body | `{ code: 0, data: { flow, server }, msg: "success" }` |
+
+data / 行为说明：轮询内存授权会话状态（`pending` / `completed` / `failed` / `cancelled` / `expired`）及最新脱敏 `McpServerView`，永不返回 `codeVerifier`、`state` 或 Token。
+
+### 手动提交回调 URL 完成 OAuth 授权
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers/:serverId/oauth/flows/:flowId/complete` |
+| method | `POST` |
+| 鉴权 | Bearer Token + `mcp:manage` |
+| 成功 HTTP 状态 | 200 |
+| request body/params | `body.redirectUrl`（必填，浏览器跳转后的完整回调 URL） |
+| response body | `{ code: 0, data: { flow, server }, msg: "success" }` |
+
+data / 行为说明：用于远程部署、SSH 隧道或无法自动触发本机 loopback 回调的场景。校验失败返回 `MCP_OAUTH_CALLBACK_INVALID` 并保留会话为 `pending` 允许修正重试；与自动 loopback 回调共用单飞换码锁。
+
+### 取消 OAuth 授权会话
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers/:serverId/oauth/flows/:flowId/cancel` |
+| method | `POST` |
+| 鉴权 | Bearer Token + `mcp:manage` |
+| 成功 HTTP 状态 | 200 |
+| request body/params | 路径参数 `serverId`、`flowId` |
+| response body | `{ code: 0, data: { flow, server }, msg: "success" }` |
+
+data / 行为说明：取消挂起的授权会话并立即释放临时 loopback 回调端口。
+
+### 断开 OAuth 授权
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/servers/:serverId/oauth/disconnect` |
+| method | `POST` |
+| 鉴权 | Bearer Token + `mcp:manage` |
+| 成功 HTTP 状态 | 200 |
+| request body/params | 路径参数 `serverId` |
+| response body | `{ code: 0, data: { server }, msg: "success" }` |
+
+data / 行为说明：取消进行中授权流程、退役活跃连接并等待在途 Token 刷新落盘后，在每 Server 刷新锁内清除 `<dataRoot>/config/mcp-oauth.json` 中该 Server 的 Token/DCR/发现缓存，并将已就绪 Catalog 置为 `stale`。
+
 ## Transport 与版本校验
 
 管理 API 内部仍使用 `McpTransportConfig`：`stdio` 包含 `command`、`args`、`environmentKeys` 及可选 `protocol`（`"auto" | "2026-07-28"`）；`streamable-http` 包含 HTTPS 或回环 HTTP `url`、`headerKeys` 及可选 `protocol`。无状态协议下通过 `subscriptions/listen` 追踪目录变更（未确认或订阅断开时回退为每次调用前重验目录），跳过不支持的 `x-mcp-header` 参数绑定工具，且不隐式重放 `-32020` 调用。创建不接收凭据，凭据通过更新接口的 `credentials` 写入同一个 `mcp.json`。
@@ -359,7 +442,7 @@ data / 行为说明：`200 OK`，返回 `{ catalogStatus: "missing" | "fresh" | 
 
 version 是配置内容摘要的数值编码，credentialVersion 是凭据内容摘要的数值编码，均仅用于相等性比较，不再是递增计数；本次执行使用完整 configFingerprint 摘要，包含凭据变化，依赖中不包含凭据明文。createdAt/updatedAt 为当前进程状态，不跨重启保留。删除仍在共享准入内检查活动执行的 MCP 引用，存在引用时拒绝。准备至最终准入间配置变化返回 `MCP_VERSION_CONFLICT`；后续恢复按当前配置重新装配，不因旧 Run 指纹不同而拒绝整个 Run，原审批的版本与目标约束以及未知副作用不可重放规则继续生效。
 
-管理错误使用稳定错误码：`MCP_CONFIG_INVALID`（400）、`MCP_SERVER_NOT_FOUND`/`MCP_TOOL_NOT_FOUND`（404）、`MCP_SERVER_CONFLICT`、`MCP_SERVER_IN_USE`、`MCP_VERSION_CONFLICT`（409）、`MCP_CREDENTIALS_UNAVAILABLE`（500）、`MCP_CONNECTION_FAILED`、`MCP_INITIALIZE_FAILED`、`MCP_DISCOVERY_FAILED`、`MCP_CATALOG_LIMIT_EXCEEDED`、`MCP_PROTOCOL_ERROR`、`MCP_SERVER_UNAVAILABLE`（502）和 `MCP_TIMEOUT`（504）。
+管理错误使用稳定错误码：`MCP_CONFIG_INVALID`（400）、`MCP_OAUTH_CALLBACK_INVALID`（400）、`MCP_SERVER_NOT_FOUND`/`MCP_TOOL_NOT_FOUND`/`MCP_OAUTH_FLOW_NOT_FOUND`（404）、`MCP_SERVER_CONFLICT`、`MCP_SERVER_IN_USE`、`MCP_VERSION_CONFLICT`、`MCP_OAUTH_FLOW_CONFLICT`（409）、`MCP_CREDENTIALS_UNAVAILABLE`（500）、`MCP_CONNECTION_FAILED`、`MCP_INITIALIZE_FAILED`、`MCP_DISCOVERY_FAILED`、`MCP_CATALOG_LIMIT_EXCEEDED`、`MCP_PROTOCOL_ERROR`、`MCP_SERVER_UNAVAILABLE`、`MCP_AUTH_REQUIRED`、`MCP_OAUTH_FAILED`（502）和 `MCP_TIMEOUT`（504）。
 
 ## HTTP 数字错误码对照
 
@@ -385,3 +468,8 @@ version 是配置内容摘要的数值编码，credentialVersion 是凭据内容
 | 50918 | 502 | `MCP_SERVER_UNAVAILABLE` | MCP Server 不可用 |
 | 50919 | 502 | `MCP_PROTOCOL_ERROR` | MCP 协议响应不合法 |
 | 50920 | 504 | `MCP_TIMEOUT` | MCP 请求超时 |
+| 50922 | 502 | `MCP_AUTH_REQUIRED` | MCP Server 需要认证或 OAuth 登录授权 |
+| 50923 | 502 | `MCP_OAUTH_FAILED` | MCP OAuth 授权或令牌刷新失败 |
+| 50924 | 404 | `MCP_OAUTH_FLOW_NOT_FOUND` | MCP OAuth 授权会话不存在或已过期 |
+| 50925 | 409 | `MCP_OAUTH_FLOW_CONFLICT` | MCP OAuth 授权会话状态冲突 |
+| 50926 | 400 | `MCP_OAUTH_CALLBACK_INVALID` | MCP OAuth 回调地址无效或与当前授权会话不匹配 |

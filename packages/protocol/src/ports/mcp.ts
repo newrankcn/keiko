@@ -1,5 +1,6 @@
 import type {
   McpLiveToolState,
+  McpOAuthStoredState,
   McpRunSnapshot,
   McpServer,
   McpToolDescriptor,
@@ -51,4 +52,17 @@ export interface McpCredentialStore {
   get(serverId: string, configFingerprint?: string): Promise<Readonly<Record<string, string>> | null>
   replace(serverId: string, values: Readonly<Record<string, string>>): Promise<void>
   remove(serverId: string): Promise<void>
+  /** 读取预注册 OAuth Client Secret；提供执行指纹时必须核对同一配置。 */
+  getOAuthClientSecret?(serverId: string, configFingerprint?: string): Promise<string | undefined>
+}
+
+/** MCP OAuth 运行态（Token、DCR 客户端与发现缓存）的持久化边界，与静态 mcp.json 分离。 */
+export interface McpOAuthStore {
+  load(serverId: string): Promise<McpOAuthStoredState | undefined>
+  save(serverId: string, state: McpOAuthStoredState): Promise<void>
+  remove(serverId: string): Promise<void>
+  /** 同一 Server 的刷新与清理互斥锁，防止并发轮换 refresh_token 导致授权失效。 */
+  withRefreshLock<T>(serverId: string, fn: () => Promise<T>): Promise<T>
+  /** 提取待脱敏的 OAuth 秘密值集合（access_token / refresh_token / id_token / client_secret）。 */
+  getSecretValues(serverId: string): Promise<readonly string[]>
 }

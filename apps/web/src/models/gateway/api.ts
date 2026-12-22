@@ -106,7 +106,12 @@ import type {
   UpdateModelConfigInput,
   UpdateModelProviderInput,
   CreateMcpServerInput,
+  McpOAuthFlowView,
   McpServerView,
+  StartMcpOAuthResult,
+  CompleteMcpOAuthInput,
+  CompleteMcpOAuthResult,
+  DisconnectMcpOAuthResult,
   UpdateMcpServerInput,
   MemoryRecallAudit, RecallGetInput, MemoryFragment, HistorySearchInput, HistoryGetInput, HistorySearchResult, HistoryFragment, RecallSearchInput, RecallSearchResult, MemoryExplainInput, MemoryExplanation, CreateCurationInput, ApplyCurationInput, CurationJobSummary,
   MemoryInfo,
@@ -707,6 +712,22 @@ export const deleteMcpServer = (serverId: string, expectedVersion: number): Prom
 export const testMcpServer = (serverId: string): Promise<{ protocolVersion: string; serverName?: string }> => gatewayClient.testMcpServer(serverId)
 export const discoverMcpTools = (serverId: string): Promise<{ tools: McpToolDescriptor[]; warnings: string[] }> => gatewayClient.discoverMcpTools(serverId)
 export const listMcpTools = (serverId: string): Promise<{ catalogStatus: McpServerView['catalogStatus']; tools: McpToolDescriptor[] }> => gatewayClient.listMcpTools(serverId)
+export const startMcpOAuth = (serverId: string): Promise<StartMcpOAuthResult> => gatewayClient.startMcpOAuth(serverId)
+export const getMcpOAuthFlow = (
+  serverId: string,
+  flowId: string,
+  signal?: AbortSignal,
+): Promise<{ flow: McpOAuthFlowView; server: McpServerView }> => gatewayClient.getMcpOAuthFlow(serverId, flowId, signal)
+export const completeMcpOAuth = (
+  serverId: string,
+  flowId: string,
+  input: CompleteMcpOAuthInput,
+): Promise<CompleteMcpOAuthResult> => gatewayClient.completeMcpOAuth(serverId, flowId, input)
+export const cancelMcpOAuth = (
+  serverId: string,
+  flowId: string,
+): Promise<{ flow: McpOAuthFlowView; server: McpServerView }> => gatewayClient.cancelMcpOAuth(serverId, flowId)
+export const disconnectMcpOAuth = (serverId: string): Promise<DisconnectMcpOAuthResult> => gatewayClient.disconnectMcpOAuth(serverId)
 /** 查询脱敏后的模型供应商与模型列表。 */
 export function listModelProviders(): Promise<ModelProviderView[]> {
   return gatewayClient.listModelProviders()

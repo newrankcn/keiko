@@ -1,19 +1,50 @@
 import net from 'node:net'
-import { isMcpProtocolMode, type McpServer, type McpToolDescriptor, type McpTransportConfig } from '@keiko/protocol'
-import type { CreateMcpServerInput, McpServerView, UpdateMcpServerInput } from '@keiko/protocol/gateway'
+import {
+  hasStaticAuthorizationHeader,
+  isMcpProtocolMode,
+  type McpOAuthStateSummary,
+  type McpServer,
+  type McpToolDescriptor,
+  type McpTransportConfig,
+} from '@keiko/protocol'
+import type {
+  CompleteMcpOAuthInput,
+  CompleteMcpOAuthResult,
+  CreateMcpServerInput,
+  DisconnectMcpOAuthResult,
+  McpOAuthFlowView,
+  McpServerView,
+  StartMcpOAuthResult,
+  UpdateMcpServerInput,
+} from '@keiko/protocol/gateway'
 import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
+import { normalizeMcpOAuthTransportConfig } from './mcp-config-store.js'
 import type { McpServerRegistry } from './mcp-server-registry.js'
 
-/** 管理面按需连接 MCP Server 的运行时边界。 */
+/** 管理面按需连接 MCP Server 与驱动 OAuth 授权流程的运行时边界。 */
 export interface McpManagementRuntime {
-  test(server: McpServer, credentials: Readonly<Record<string, string>>): Promise<{ protocolVersion: string; serverName?: string }>
-  discover(server: McpServer, credentials: Readonly<Record<string, string>>): Promise<{
+  test(
+    server: McpServer,
+    credentials: Readonly<Record<string, string>>,
+    oauthClientSecret?: string,
+  ): Promise<{ protocolVersion: string; serverName?: string }>
+  discover(
+    server: McpServer,
+    credentials: Readonly<Record<string, string>>,
+    oauthClientSecret?: string,
+  ): Promise<{
     tools: readonly McpToolDescriptor[]
     catalogHash: string
     warnings: readonly string[]
   }>
   retire(serverId: string): Promise<void>
   getConnectionStatus?(serverId: string): 'disconnected' | 'connected'
+  startOAuthSignIn?(server: McpServer, oauthClientSecret?: string): Promise<{ kind: 'authorized' | 'redirect'; flow?: McpOAuthFlowView }>
+  getOAuthFlow?(serverId: string, flowId: string): McpOAuthFlowView
+  completeOAuthSignIn?(server: McpServer, flowId: string, redirectUrl: string): Promise<McpOAuthFlowView>
+  cancelOAuthSignIn?(serverId: string, flowId: string): Promise<McpOAuthFlowView>
+  disconnectOAuth?(serverId: string): Promise<void>
+  getOAuthSummary?(server: McpServer, hasClientSecret: boolean): Promise<McpOAuthStateSummary | undefined>
 }
 
 /** 配置与凭据只提交 mcp.json，Catalog 和连接状态由当前进程管理。 */
@@ -63,12 +94,14 @@ export class McpServerService {
 
   /** 配置或凭据在一次文件替换中提交；失败不留下 updating 状态或双存储回滚。 */
   async updateServer(serverId: string, input: UpdateMcpServerInput): Promise<McpServerView> {
-    assertObjectKeys(input, ['expectedVersion', 'name', 'enabled', 'transport', 'credentials'])
+    assertObjectKeys(input, ['expectedVersion', 'name', 'enabled', 'transport', 'credentials', 'oauthClientSecret'])
     const current = await this.requireServer(serverId)
     if (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion !== current.version) {
       throw serviceError(GATEWAY_ERROR_CODES.MCP_VERSION_CONFLICT, 'MCP server version conflict')
     }
-    const credentialRequest = Object.hasOwn(input, 'credentials')
+    const hasCredentialsField = Object.hasOwn(input, 'credentials')
+    const hasOAuthSecretField = Object.hasOwn(input, 'oauthClientSecret')
+    const credentialRequest = hasCredentialsField || hasOAuthSecretField
     const configRequest = input.name !== undefined || input.enabled !== undefined || input.transport !== undefined
     if (!credentialRequest && !configRequest) {
       throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP server update does not contain any changes')
@@ -81,11 +114,12 @@ export class McpServerService {
     }
     if (input.name !== undefined) assertName(input.name)
     if (input.transport !== undefined) assertTransport(input.transport)
-    const transport = input.transport ?? current.transport
+    const transport = input.transport ? cloneTransport(input.transport) : cloneTransport(current.transport)
     const configured = this.registry.getConfiguration(serverId)
     if (!configured) throw serviceError(GATEWAY_ERROR_CODES.MCP_SERVER_NOT_FOUND, 'MCP server not found')
     let credentials = configured.credentials
-    if (credentialRequest) {
+    let oauthClientSecret = configured.oauthClientSecret
+    if (hasCredentialsField) {
       if (input.credentials === null) {
         credentials = {}
       } else {
@@ -100,25 +134,59 @@ export class McpServerService {
         assertCredentials(transport, credentials)
       }
     }
+    if (hasOAuthSecretField) {
+      if (input.oauthClientSecret === null) {
+        oauthClientSecret = undefined
+      } else if (
+        typeof input.oauthClientSecret !== 'string' ||
+        !input.oauthClientSecret ||
+        input.oauthClientSecret.length > 4096
+      ) {
+        throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP oauthClientSecret must be a non-empty string up to 4096 characters or null')
+      } else {
+        if (transport.type !== 'streamable-http' || !transport.oauth?.clientId) {
+          throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP oauthClientSecret requires a Streamable HTTP server with oauth.clientId')
+        }
+        oauthClientSecret = input.oauthClientSecret
+      }
+    }
+    if (transport.type !== 'streamable-http' || !transport.oauth?.clientId) {
+      oauthClientSecret = undefined
+    }
+    const invalidateOAuth = shouldInvalidateOAuthState(current.transport, transport) || input.oauthClientSecret === null
     const updated = await this.registry.commitServer(serverId, {
       name: input.name?.trim() ?? current.name,
       enabled: input.enabled ?? current.enabled,
-      transport: cloneTransport(transport),
+      transport,
       credentials,
+      oauthClientSecret,
     }, current.version)
+    if (invalidateOAuth) {
+      await this.runtime?.disconnectOAuth?.(serverId)
+    }
     if (current.configFingerprint !== updated.configFingerprint || input.enabled === false) {
       await this.runtime?.retire(serverId)
     }
-    if (updated.enabled && this.runtime && input.credentials !== null && updated.catalogStatus !== 'fresh') {
-      await this.discoverServer(serverId)
+    const clearedSecrets = input.credentials === null || input.oauthClientSecret === null
+    if (updated.enabled && this.runtime && !clearedSecrets && updated.catalogStatus !== 'fresh') {
+      try {
+        await this.discoverServer(serverId)
+      } catch (error) {
+        const isAuthRequired = (error as { code?: string }).code === GATEWAY_ERROR_CODES.MCP_AUTH_REQUIRED
+        // 已启用服务仅修改 OAuth 配置（尚未重新授权）时保留已提交配置，引导前端继续完成 OAuth 登录。
+        if (!(isAuthRequired && input.enabled !== true && (invalidateOAuth || hasOAuthSecretField || isOAuthChanged(current.transport, transport)))) {
+          throw error
+        }
+      }
       return this.toView(await this.requireServer(serverId))
     }
     return this.toView(updated)
   }
 
-  /** 共享 Run 准入内检查活动引用后删除文件条目，随后退役连接与内存目录。 */
+  /** 共享 Run 准入内检查活动引用后删除文件条目，随后退役连接、清理 OAuth 运行态与内存目录。 */
   async deleteServer(serverId: string, expectedVersion: number): Promise<void> {
     await this.registry.removeServer(serverId, expectedVersion)
+    await this.runtime?.disconnectOAuth?.(serverId)
     await this.runtime?.retire(serverId)
   }
 
@@ -126,14 +194,22 @@ export class McpServerService {
   async testServer(serverId: string): Promise<{ protocolVersion: string; serverName?: string }> {
     const server = await this.requireServer(serverId)
     if (!this.runtime) throw serviceError(GATEWAY_ERROR_CODES.MCP_CONNECTION_FAILED, 'MCP runtime is not configured')
-    return this.runtime.test(server, await this.requireCredentials(server))
+    const [credentials, oauthClientSecret] = await Promise.all([
+      this.requireCredentials(server),
+      this.registry.getOAuthClientSecret(server.id, server.configFingerprint),
+    ])
+    return this.runtime.test(server, credentials, oauthClientSecret)
   }
 
   /** 网络发现不持有准入锁；结果只在配置与目录代际仍匹配时提交。 */
   async discoverServer(serverId: string): Promise<{ tools: readonly McpToolDescriptor[]; warnings: readonly string[] }> {
     const server = await this.requireServer(serverId)
     if (!this.runtime) throw serviceError(GATEWAY_ERROR_CODES.MCP_DISCOVERY_FAILED, 'MCP runtime is not configured')
-    const result = await this.runtime.discover(server, await this.requireCredentials(server))
+    const [credentials, oauthClientSecret] = await Promise.all([
+      this.requireCredentials(server),
+      this.registry.getOAuthClientSecret(server.id, server.configFingerprint),
+    ])
+    const result = await this.runtime.discover(server, credentials, oauthClientSecret)
     const discoveredAt = new Date().toISOString()
     const tools = result.tools.map((tool) => ({ ...tool, serverId, discoveredAt }))
     const replaced = await this.registry.replaceCatalog({
@@ -143,6 +219,74 @@ export class McpServerService {
     })
     if (!replaced) throw serviceError(GATEWAY_ERROR_CODES.MCP_VERSION_CONFLICT, 'MCP server changed during discovery')
     return { tools, warnings: result.warnings }
+  }
+
+  /** 发起指定 Streamable HTTP MCP Server 的本机 Loopback OAuth 登录流程。 */
+  async startOAuth(serverId: string): Promise<StartMcpOAuthResult> {
+    const server = await this.requireServer(serverId)
+    if (!this.runtime?.startOAuthSignIn) {
+      throw serviceError(GATEWAY_ERROR_CODES.MCP_OAUTH_FAILED, 'MCP OAuth runtime is not configured')
+    }
+    const oauthClientSecret = await this.registry.getOAuthClientSecret(server.id, server.configFingerprint)
+    const outcome = await this.runtime.startOAuthSignIn(server, oauthClientSecret)
+    return {
+      kind: outcome.kind,
+      server: await this.toView(await this.requireServer(serverId)),
+      ...(outcome.flow ? { flow: outcome.flow } : {}),
+    }
+  }
+
+  /** 查询进行中或刚结束的 OAuth 授权会话状态，同时返回最新脱敏 Server 视图。 */
+  async getOAuthFlow(serverId: string, flowId: string): Promise<{ flow: McpOAuthFlowView; server: McpServerView }> {
+    const server = await this.requireServer(serverId)
+    if (!this.runtime?.getOAuthFlow) {
+      throw serviceError(GATEWAY_ERROR_CODES.MCP_OAUTH_FLOW_NOT_FOUND, 'MCP OAuth runtime is not configured')
+    }
+    const flow = this.runtime.getOAuthFlow(server.id, flowId)
+    return { flow, server: await this.toView(server) }
+  }
+
+  /** 远程/SSH 场景提交浏览器地址栏粘贴的完整回调 URL 完成 OAuth 换码。 */
+  async completeOAuth(serverId: string, flowId: string, input: CompleteMcpOAuthInput): Promise<CompleteMcpOAuthResult> {
+    assertObjectKeys(input, ['redirectUrl'])
+    if (typeof input.redirectUrl !== 'string' || !input.redirectUrl.trim() || input.redirectUrl.length > 8192) {
+      throw serviceError(GATEWAY_ERROR_CODES.MCP_OAUTH_CALLBACK_INVALID, 'redirectUrl must be a non-empty callback URL')
+    }
+    const server = await this.requireServer(serverId)
+    if (!this.runtime?.completeOAuthSignIn) {
+      throw serviceError(GATEWAY_ERROR_CODES.MCP_OAUTH_FAILED, 'MCP OAuth runtime is not configured')
+    }
+    const flow = await this.runtime.completeOAuthSignIn(server, flowId, input.redirectUrl)
+    return {
+      flow,
+      server: await this.toView(await this.requireServer(serverId)),
+    }
+  }
+
+  /** 取消挂起的 OAuth 授权会话并释放本机回调监听端口。 */
+  async cancelOAuth(serverId: string, flowId: string): Promise<{ flow: McpOAuthFlowView; server: McpServerView }> {
+    const server = await this.requireServer(serverId)
+    if (!this.runtime?.cancelOAuthSignIn) {
+      throw serviceError(GATEWAY_ERROR_CODES.MCP_OAUTH_FLOW_NOT_FOUND, 'MCP OAuth runtime is not configured')
+    }
+    const flow = await this.runtime.cancelOAuthSignIn(server.id, flowId)
+    return { flow, server: await this.toView(await this.requireServer(serverId)) }
+  }
+
+  /** 断开指定 Server 的 OAuth 授权，清理本地运行态并将已就绪目录置为 stale。 */
+  async disconnectOAuth(serverId: string): Promise<DisconnectMcpOAuthResult> {
+    const server = await this.requireServer(serverId)
+    if (server.transport.type !== 'streamable-http') {
+      throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'Only Streamable HTTP MCP servers support OAuth')
+    }
+    await this.runtime?.disconnectOAuth?.(server.id)
+    if (server.catalogStatus === 'fresh') {
+      await this.registry.markCatalogStale(server.id, {
+        catalogConfigFingerprint: server.catalogConfigFingerprint,
+        catalogHash: server.catalogHash,
+      })
+    }
+    return { server: await this.toView(await this.requireServer(serverId)) }
   }
 
   /** 返回当前进程已发现的目录；进程重启不恢复上一次工具缓存。 */
@@ -164,13 +308,21 @@ export class McpServerService {
   }
 
   private async toView(server: McpServer): Promise<McpServerView> {
-    const values = await this.registry.get(server.id, server.configFingerprint)
+    const [values, oauthClientSecret] = await Promise.all([
+      this.registry.get(server.id, server.configFingerprint),
+      this.registry.getOAuthClientSecret(server.id, server.configFingerprint),
+    ])
+    const hasClientSecret = Boolean(oauthClientSecret)
+    const oauth = server.transport.type === 'streamable-http'
+      ? (await this.runtime?.getOAuthSummary?.(server, hasClientSecret) ?? fallbackOAuthSummary(server, hasClientSecret))
+      : undefined
     return {
       ...server,
       transport: cloneTransport(server.transport),
       hasCredentials: Boolean(values && Object.keys(values).length > 0),
       connectionStatus: this.runtime?.getConnectionStatus?.(server.id) ?? 'disconnected',
       ...(server.transport.type === 'stdio' ? { environmentKeys: [...server.transport.environmentKeys] } : { headerKeys: [...server.transport.headerKeys] }),
+      ...(oauth ? { oauth } : {}),
     }
   }
 }
@@ -197,13 +349,19 @@ function assertTransport(transport: McpTransportConfig): void {
   if (transport.type !== 'streamable-http' || typeof transport.url !== 'string' || !Array.isArray(transport.headerKeys)) {
     throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP HTTP transport is invalid')
   }
-  assertObjectKeys(transport, ['type', 'url', 'headerKeys', 'protocol'])
+  assertObjectKeys(transport, ['type', 'url', 'headerKeys', 'protocol', 'oauth'])
   let url: URL
   try { url = new URL(transport.url) } catch { throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP HTTP URL is invalid') }
   if (url.username || url.password || url.hash) throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP HTTP URL must not contain credentials or a fragment')
   const loopback = url.hostname === 'localhost' || net.isIP(url.hostname) === 4 && url.hostname.startsWith('127.') || url.hostname === '::1' || url.hostname === '[::1]'
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'MCP HTTP URL must use HTTPS unless it targets loopback')
   assertCredentialKeys(transport.headerKeys, /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/, true)
+  if (transport.oauth !== undefined) {
+    if (hasStaticAuthorizationHeader(transport.headerKeys)) {
+      throw serviceError(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID, 'Cannot combine static Authorization header with OAuth configuration')
+    }
+    normalizeMcpOAuthTransportConfig(transport.oauth)
+  }
 }
 
 function assertCredentialKeys(keys: readonly string[], pattern: RegExp, caseInsensitive = false): void {
@@ -229,9 +387,56 @@ function assertCredentials(transport: McpTransportConfig, values: Readonly<Recor
 
 function cloneTransport(transport: McpTransportConfig): McpTransportConfig {
   const protocol = transport.protocol === '2026-07-28' ? { protocol: transport.protocol } : {}
-  return transport.type === 'stdio'
-    ? { type: 'stdio', command: transport.command, args: [...transport.args], environmentKeys: [...transport.environmentKeys], ...protocol }
-    : { type: 'streamable-http', url: transport.url, headerKeys: [...transport.headerKeys], ...protocol }
+  if (transport.type === 'stdio') {
+    return { type: 'stdio', command: transport.command, args: [...transport.args], environmentKeys: [...transport.environmentKeys], ...protocol }
+  }
+  const oauth = transport.oauth !== undefined ? { oauth: normalizeMcpOAuthTransportConfig(transport.oauth) } : {}
+  return { type: 'streamable-http', url: transport.url, headerKeys: [...transport.headerKeys], ...protocol, ...oauth }
+}
+
+function shouldInvalidateOAuthState(previous: McpTransportConfig, next: McpTransportConfig): boolean {
+  if (previous.type !== 'streamable-http') return false
+  if (next.type !== 'streamable-http') return true
+  if (hasStaticAuthorizationHeader(next.headerKeys)) return true
+  if (new URL(previous.url).toString() !== new URL(next.url).toString()) return true
+  if (previous.oauth !== undefined && next.oauth === undefined) return true
+  const prevOAuth = previous.oauth
+  const nextOAuth = next.oauth
+  return (
+    prevOAuth?.clientId !== nextOAuth?.clientId ||
+    prevOAuth?.authServerMetadataUrl !== nextOAuth?.authServerMetadataUrl ||
+    prevOAuth?.authorizationEndpoint !== nextOAuth?.authorizationEndpoint ||
+    prevOAuth?.tokenEndpoint !== nextOAuth?.tokenEndpoint ||
+    prevOAuth?.issuer !== nextOAuth?.issuer
+  )
+}
+
+function isOAuthChanged(previous: McpTransportConfig, next: McpTransportConfig): boolean {
+  const prevOAuth = previous.type === 'streamable-http' ? previous.oauth : undefined
+  const nextOAuth = next.type === 'streamable-http' ? next.oauth : undefined
+  return JSON.stringify(prevOAuth ?? null) !== JSON.stringify(nextOAuth ?? null)
+}
+
+function fallbackOAuthSummary(server: McpServer, hasClientSecret: boolean): McpOAuthStateSummary {
+  if (server.transport.type !== 'streamable-http' || hasStaticAuthorizationHeader(server.transport.headerKeys)) {
+    return {
+      supported: false,
+      configured: false,
+      status: 'not_configured',
+      hasClientSecret: false,
+      hasTokens: false,
+      hasRefreshToken: false,
+    }
+  }
+  const configured = server.transport.oauth !== undefined
+  return {
+    supported: true,
+    configured,
+    status: configured ? 'authorization_required' : 'not_configured',
+    hasClientSecret,
+    hasTokens: false,
+    hasRefreshToken: false,
+  }
 }
 
 function assertObjectKeys(value: object, allowed: readonly string[]): void {

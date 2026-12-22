@@ -106,7 +106,12 @@ import type {
   DeleteFileEntryResult,
   ModelConfigView,
   ModelProviderView,
+  McpOAuthFlowView,
   McpServerView,
+  StartMcpOAuthResult,
+  CompleteMcpOAuthInput,
+  CompleteMcpOAuthResult,
+  DisconnectMcpOAuthResult,
   UpdateMcpServerInput,
   UpdateModelConfigInput,
   UpdateModelProviderInput,
@@ -1266,6 +1271,54 @@ export class KeikoGatewayClient {
   /** 查询持久化的 Tool Catalog 与当前有效性状态。 */
   async listMcpTools(serverId: string): Promise<{ catalogStatus: McpServerView['catalogStatus']; tools: McpToolDescriptor[] }> {
     return this.request(`/v1/mcp/servers/${encodeURIComponent(serverId)}/tools`)
+  }
+
+  /** 发起指定 Streamable HTTP MCP Server 的本机 Loopback OAuth 登录流程。 */
+  async startMcpOAuth(serverId: string): Promise<StartMcpOAuthResult> {
+    return this.request(`/v1/mcp/servers/${encodeURIComponent(serverId)}/oauth/start`, { method: 'POST' })
+  }
+
+  /** 轮询查询指定 MCP OAuth 授权会话当前状态与最新脱敏 Server 视图。 */
+  async getMcpOAuthFlow(
+    serverId: string,
+    flowId: string,
+    signal?: AbortSignal,
+  ): Promise<{ flow: McpOAuthFlowView; server: McpServerView }> {
+    return this.request(
+      `/v1/mcp/servers/${encodeURIComponent(serverId)}/oauth/flows/${encodeURIComponent(flowId)}`,
+      { signal },
+    )
+  }
+
+  /** 远程部署场景提交浏览器地址栏粘贴的完整回调 URL 完成授权换码。 */
+  async completeMcpOAuth(
+    serverId: string,
+    flowId: string,
+    input: CompleteMcpOAuthInput,
+  ): Promise<CompleteMcpOAuthResult> {
+    return this.request(
+      `/v1/mcp/servers/${encodeURIComponent(serverId)}/oauth/flows/${encodeURIComponent(flowId)}/complete`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    )
+  }
+
+  /** 取消挂起的 MCP OAuth 授权会话并释放临时本机回调监听端口。 */
+  async cancelMcpOAuth(
+    serverId: string,
+    flowId: string,
+  ): Promise<{ flow: McpOAuthFlowView; server: McpServerView }> {
+    return this.request(
+      `/v1/mcp/servers/${encodeURIComponent(serverId)}/oauth/flows/${encodeURIComponent(flowId)}/cancel`,
+      { method: 'POST' },
+    )
+  }
+
+  /** 断开指定 MCP Server 的 OAuth 授权并清理本地保存的 Token 与发现缓存。 */
+  async disconnectMcpOAuth(serverId: string): Promise<DisconnectMcpOAuthResult> {
+    return this.request(`/v1/mcp/servers/${encodeURIComponent(serverId)}/oauth/disconnect`, { method: 'POST' })
   }
 
   /** 查询脱敏后的模型供应商配置。 */
