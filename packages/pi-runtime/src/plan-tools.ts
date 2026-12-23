@@ -14,7 +14,7 @@ export function createPlanTools(plans: SessionPlanPort, store: SessionStore, cha
       version: PLAN_TOOL_VERSION, defaultPolicy: 'allow',
       definition: {
         name: 'plan_list', effect: 'read',
-        description: 'List Markdown plans managed by Keiko for the current session, independent of the project or working directory. Reuse the existing plan for the same requirement. Plans are removed with their session.',
+        description: 'List Markdown plans managed by Keiko for the current session, independent of the project or working directory. Plans are removed with their session.',
         parameters: { type: 'object', properties: {}, additionalProperties: false },
       },
       async execute(_input, context) {
@@ -26,7 +26,7 @@ export function createPlanTools(plans: SessionPlanPort, store: SessionStore, cha
       version: PLAN_TOOL_VERSION, defaultPolicy: 'allow',
       definition: {
         name: 'plan_get', effect: 'read',
-        description: 'Read a complete current-session plan and its revision before updating or implementing it. Use the plan ID returned by plan_list or plan_write. Oversized output fails explicitly without returning partial content.',
+        description: 'Read a complete current-session plan and its revision. Use the plan ID returned by plan_list or plan_write. Oversized output fails explicitly without returning partial content.',
         parameters: { type: 'object', properties: { planId: planIdSchema }, required: ['planId'], additionalProperties: false },
       },
       async execute(input, context) {
@@ -39,12 +39,10 @@ export function createPlanTools(plans: SessionPlanPort, store: SessionStore, cha
       definition: {
         name: 'plan_write', effect: 'write',
         description: [
-          'Create or update a Markdown plan managed by Keiko for the current session. This is the only permitted file mutation in plan mode.',
-          'For creation, set planId and expectedRevision to null. For updates, read plan_get first and supply its ID and revision with the complete revised content; preserve valid material.',
-          'Maintain one document per requirement and update it as discussion changes the plan. Use a new document for a distinct requirement.',
-          'Keiko generates a fixed <topic>-<6 random lowercase letters/digits>.md filename and returns the document link; do not choose a filesystem path or write into the project.',
-          `Content is UTF-8 Markdown, at most ${PLAN_LIMITS.contentBytes / 1024} KiB. Include goals, scope, current findings, decisions, implementation steps, acceptance criteria and open questions as appropriate.`,
-          'After successful saving, link to the returned href in the final reply. If saving fails, report it and do not claim that the document was saved. Saving a plan does not start implementation or switch session mode.',
+          'Create or update a Markdown plan managed by Keiko for the current session.',
+          'To create a plan, set planId and expectedRevision to null. To update, first call plan_get and use its plan ID and revision as planId and expectedRevision.',
+          `Provide a title and the complete UTF-8 Markdown content, at most ${PLAN_LIMITS.contentBytes / 1024} KiB.`,
+          'Keiko assigns a fixed filename; no filesystem path is accepted. Returns plan metadata including href, and a result of created, updated, or unchanged.',
         ].join('\n'),
         parameters: {
           type: 'object', properties: {
