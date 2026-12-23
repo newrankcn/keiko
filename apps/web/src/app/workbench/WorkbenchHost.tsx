@@ -1470,7 +1470,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
             agentId: currentSession.agentId,
             path: plan.fileName,
             planId: plan.id,
-            label: plan.fileName,
+            label: plan.title || plan.fileName,
           }),
         )
         setPlansSessionId(null)

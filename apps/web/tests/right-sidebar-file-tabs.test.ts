@@ -1,11 +1,17 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { RightSidebarTabBar, getRightSidebarTabElementId } from '../src/features/sidebar-right/RightSidebarTabBar.js'
+import { TooltipProvider } from '../src/ui/tooltip.js'
 import {
   closeFileTabsForPath,
   createInitialRightSidebarState,
   getFileTabId,
+  navigateFileTab,
   openOrFocusTab,
   renameFileTabsForPath,
   setFileTabDirty,
+  updateFileTabLabel,
 } from '../src/models/layout/right-sidebar.js'
 
 describe('RightSidebar file tabs root rename and delete reconciliation', () => {
@@ -64,5 +70,85 @@ describe('RightSidebar file tabs root rename and delete reconciliation', () => {
 
     expect(next.tabs).toHaveLength(1)
     expect(next.tabs[0]?.id).toBe(getFileTabId('/Users/dev/other/b.ts'))
+  })
+
+  it('opens a separate file tab and keeps the plan tab when navigating from a plan to a project file', () => {
+    const planId = 'plan_a1b2c3d4-1234-4567-8abc-0123456789ab'
+    const planTabId = getFileTabId('mcp-reload-abc123.md', { sessionId: 'sess_1', planId })
+    let state = createInitialRightSidebarState()
+    state = openOrFocusTab(state, {
+      id: planTabId,
+      kind: 'file',
+      sessionId: 'sess_1',
+      agentId: 'agent_1',
+      path: 'mcp-reload-abc123.md',
+      planId,
+      label: 'MCP 设置页 / 手动重载',
+    })
+
+    const next = navigateFileTab(
+      state,
+      planTabId,
+      'apps/web/src/ui/MarkdownContent.tsx',
+      42,
+      '/Users/dev/keiko',
+      'sess_1',
+    )
+
+    const fileTabId = getFileTabId('apps/web/src/ui/MarkdownContent.tsx')
+    expect(next.tabs).toHaveLength(2)
+    expect(next.tabs.map((tab) => tab.id)).toEqual([planTabId, fileTabId])
+    expect(next.activeTabId).toBe(fileTabId)
+    expect(next.tabs[1]).toMatchObject({
+      kind: 'file',
+      path: 'apps/web/src/ui/MarkdownContent.tsx',
+      root: '/Users/dev/keiko',
+      line: 42,
+    })
+  })
+
+  it('renders full plan titles containing slashes and falls back cleanly before plan title loads', () => {
+    const planIdA = 'plan_a1b2c3d4-1234-4567-8abc-0123456789ab'
+    const planIdB = 'plan_b1b2c3d4-1234-4567-8abc-0123456789ab'
+    const tabAId = getFileTabId('/v1/sessions/sess_1/plans/' + planIdA, { sessionId: 'sess_1', planId: planIdA })
+    const tabBId = getFileTabId('/v1/sessions/sess_1/plans/' + planIdB, { sessionId: 'sess_1', planId: planIdB })
+    let state = createInitialRightSidebarState()
+    state = openOrFocusTab(state, {
+      id: tabAId,
+      kind: 'file',
+      sessionId: 'sess_1',
+      path: `/v1/sessions/sess_1/plans/${planIdA}`,
+      planId: planIdA,
+    })
+    state = openOrFocusTab(state, {
+      id: tabBId,
+      kind: 'file',
+      sessionId: 'sess_1',
+      path: `/v1/sessions/sess_1/plans/${planIdB}`,
+      planId: planIdB,
+    })
+    state = updateFileTabLabel(state, tabAId, 'HTTP/SSE 计划改造')
+
+    const html = renderToStaticMarkup(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(RightSidebarTabBar, {
+          tabs: state.tabs,
+          activeTabId: state.activeTabId,
+          gitDirectory: null,
+          onSelectTab: () => {},
+          onCloseTab: () => {},
+          onNewTab: () => {},
+          onCloseSidebar: () => {},
+        }),
+      ),
+    )
+
+    expect(html).toContain('>HTTP/SSE 计划改造<')
+    expect(html).toContain('>计划文档<')
+    // 内部 DOM ID 用于关联内容面板，不属于用户可见的标题。
+    const tabIdAttribute = ` id="${getRightSidebarTabElementId(tabBId)}"`
+    expect(html.replace(tabIdAttribute, '')).not.toContain(planIdB)
   })
 })

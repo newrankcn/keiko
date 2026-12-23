@@ -461,20 +461,22 @@ export function FileEditorPanel({
           </Suspense>
         </div>
       ) : document ? (
-        <div className="min-h-0 flex-1 overflow-auto p-4 [&_.conversation-markdown]:[overflow-wrap:anywhere]">
-          {!draft ? (
-            <div className="flex flex-col items-start gap-2 text-xs text-muted-foreground">
-              <p>（空 Markdown 文件）</p>
-              {canWrite && !isEditing && (
-                <Button type="button" variant="outline" size="sm" onClick={handleEnterEdit}>
-                  <Pencil className="mr-1.5 h-3.5 w-3.5" />
-                  开始编辑
-                </Button>
-              )}
-            </div>
-          ) : (
-            <MarkdownContent text={draft} onOpenFile={onNavigate ? openLinkedFile : undefined} />
-          )}
+        <div className="min-h-0 flex-1 overflow-auto [&_.conversation-markdown]:[overflow-wrap:anywhere]">
+          <div className="mx-auto w-full max-w-3xl px-6 py-5">
+            {!draft ? (
+              <div className="flex flex-col items-start gap-2 text-xs text-muted-foreground">
+                <p>（空 Markdown 文件）</p>
+                {canWrite && !isEditing && (
+                  <Button type="button" variant="outline" size="sm" onClick={handleEnterEdit}>
+                    <Pencil className="mr-1.5 h-3.5 w-3.5" />
+                    开始编辑
+                  </Button>
+                )}
+              </div>
+            ) : (
+              <MarkdownContent variant="document" text={draft} onOpenFile={onNavigate ? openLinkedFile : undefined} />
+            )}
+          </div>
         </div>
       ) : null}
     </aside>

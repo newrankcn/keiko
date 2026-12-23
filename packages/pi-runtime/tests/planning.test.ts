@@ -13,6 +13,11 @@ describe('renderSessionModeRules', () => {
     expect(rules).toContain('检查方法和预期结果')
     expect(rules).toContain('形成可实施方案后必须使用 plan_write')
     expect(rules).toContain('同一需求的方案有实质变化时更新原文档')
+    expect(rules).toContain('加粗结论 + 短子条目')
+    expect(rules).toContain('正文首行不要重复写相同的一级标题')
+    expect(rules).toContain('> [!IMPORTANT]')
+    expect(rules).toContain('相对路径 Markdown 链接')
+    expect(rules).toContain('Mermaid 图表')
   })
 
   it('explains how to deliver a plan when saving or reading is unavailable', () => {
@@ -32,5 +37,6 @@ describe('renderSessionModeRules', () => {
     expect(rules).toContain('返回的 href')
     expect(rules).not.toContain('必须使用 plan_write')
     expect(rules).not.toContain('局部改动给短方案')
+    expect(rules).not.toContain('加粗结论 + 短子条目')
   })
 })

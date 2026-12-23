@@ -214,6 +214,13 @@ function resolveTabLabels(
     case 'extension':
       return { label: tab.title, tooltip: `${tab.title}（${tab.extensionId}）` }
     case 'file': {
+      if (tab.planId) {
+        const label = tab.label?.trim() || '计划文档'
+        return {
+          label,
+          tooltip: `${label}${tab.line ? ` · 第 ${tab.line} 行` : ''}`,
+        }
+      }
       const displayPath = tab.label || tab.path
       const label = tab.label ? getSidebarPathFileName(tab.label) : getSidebarPathFileName(tab.path)
       return {

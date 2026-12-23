@@ -46,7 +46,7 @@ export interface RightSidebarFileTab {
   readonly root?: string
   readonly line?: number
   readonly planId?: string
-  /** 可选显示名称，用于计划链接加载后展示真实文件名。 */
+  /** 可选显示名称，计划标签加载后展示可读计划标题。 */
   readonly label?: string
   /** 编辑器是否存在尚未保存的修改。 */
   readonly dirty?: boolean
@@ -304,6 +304,7 @@ export function closeRightSidebarTab(state: RightSidebarState, tabId: string): R
 /**
  * 在已打开的文件或计划标签内点击相对文件链接或计划链接：
  * - 跨会话计划链接直接忽略；
+ * - 从计划标签点击普通本地项目文件时，保留原计划标签并新开或聚焦目标文件标签；
  * - 若目标已有打开标签则更新行号并聚焦该标签，避免重复标签；
  * - 否则在当前标签内原地导航至新目标。
  */
@@ -347,6 +348,11 @@ export function navigateFileTab(
         instanceKey: nextId,
       }
 
+  // 在计划文档中查看参考项目文件时保留计划标签，方便对照评审。
+  if (current.planId && !plan) {
+    return openOrFocusTab(state, nextTab)
+  }
+
   if (nextId !== tabId) {
     const duplicateIndex = state.tabs.findIndex((tab) => tab.id === nextId)
     if (duplicateIndex >= 0) {
@@ -361,7 +367,7 @@ export function navigateFileTab(
   return { open: true, tabs, activeTabId: nextId }
 }
 
-/** 更新文件/计划预览标签的展示名称（例如计划链接读取完成后显示真实文件名）。 */
+/** 更新文件/计划预览标签的展示名称（例如计划加载完成后显示可读计划标题）。 */
 export function updateFileTabLabel(state: RightSidebarState, tabId: string, label: string): RightSidebarState {
   const index = state.tabs.findIndex((tab) => tab.id === tabId)
   if (index < 0) return state

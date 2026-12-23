@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
-import { Download, FileText, Loader2, RefreshCw, X } from 'lucide-react'
+import { Code2, Download, Eye, FileText, Loader2, RefreshCw, X } from 'lucide-react'
 import { gatewayClient } from '../../models/gateway/api.js'
 import { parseSessionPlanLink } from '../../models/workspace/plan-link.js'
 import { Button } from '../../ui/button.js'
 import { parseLocalFileLink } from '../../ui/file-links.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { MarkdownContent } from '../../ui/MarkdownContent.js'
+import { hasLeadingMarkdownH1 } from './plan-markdown.js'
 
 export interface FilePreviewPanelProps {
   sessionId: string | null
@@ -29,7 +30,12 @@ export function FilePreviewPanel({
   onTitleResolved,
   onClose,
 }: FilePreviewPanelProps) {
-  const [planContent, setPlanContent] = useState<{ path: string; content: string } | null>(null)
+  const [planContent, setPlanContent] = useState<{
+    title: string
+    fileName: string
+    content: string
+    updatedAt: string
+  } | null>(null)
   const [sourceMode, setSourceMode] = useState(Boolean(line))
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState('')
@@ -65,8 +71,14 @@ export function FilePreviewPanel({
       .getSessionPlan(sessionId, planId, controller.signal)
       .then((plan) => {
         if (controller.signal.aborted) return
-        setPlanContent({ path: plan.fileName, content: plan.content })
-        if (plan.fileName) titleCallback.current?.(plan.fileName)
+        const resolvedTitle = plan.title.trim() || plan.fileName
+        setPlanContent({
+          title: resolvedTitle,
+          fileName: plan.fileName,
+          content: plan.content,
+          updatedAt: plan.updatedAt,
+        })
+        if (resolvedTitle) titleCallback.current?.(resolvedTitle)
       })
       .catch((cause: unknown) => {
         if (!controller.signal.aborted) {
@@ -84,8 +96,13 @@ export function FilePreviewPanel({
     if (isActive && line) selectedLineRef.current?.scrollIntoView({ block: 'center' })
   }, [planContent, sourceMode, line, isActive])
 
-  const displayPath = planContent?.path ?? path
-  const fileName = displayPath.replaceAll('\\', '/').split('/').at(-1) || displayPath
+  const fileName = planContent?.fileName
+    ?? (parseSessionPlanLink(path) ? 'plan.md' : path.replaceAll('\\', '/').split('/').at(-1) || 'plan.md')
+  const headerTitle = planContent?.title || '计划文档'
+  const headerTooltip = planContent
+    ? `${planContent.title}\n文件：${planContent.fileName}\n更新于：${new Date(planContent.updatedAt).toLocaleString()}`
+    : '会话计划文档'
+  const showDocumentTitle = Boolean(planContent?.title && !hasLeadingMarkdownH1(planContent.content))
 
   const openLinkedFile = (href: string) => {
     if (parseSessionPlanLink(href)) {
@@ -126,13 +143,36 @@ export function FilePreviewPanel({
 
   return (
     <aside aria-label="计划文档预览" className="flex h-full min-h-0 w-full flex-col bg-card">
-      <header className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border px-3.5">
+      <header className="flex h-10 shrink-0 items-center gap-1.5 border-b border-border/70 px-3.5">
         <FileText aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />
-        <h2 className="min-w-0 flex-1 truncate text-[13px] font-semibold" title={displayPath}>
-          {fileName}
-        </h2>
-        <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setSourceMode((value) => !value)}>
-          {sourceMode ? '阅读模式' : '查看源码'}
+        <div className="flex min-w-0 flex-1 items-center gap-1.5" title={headerTooltip}>
+          <h2 className="min-w-0 truncate text-[13px] font-semibold text-foreground">
+            {headerTitle}
+          </h2>
+          {sourceMode && line ? (
+            <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+              · 第 {line} 行
+            </span>
+          ) : null}
+        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-7 gap-1 px-2 text-xs"
+          onClick={() => setSourceMode((value) => !value)}
+        >
+          {sourceMode ? (
+            <>
+              <Eye className="h-3.5 w-3.5" />
+              阅读
+            </>
+          ) : (
+            <>
+              <Code2 className="h-3.5 w-3.5" />
+              源码
+            </>
+          )}
         </Button>
         <IconButton
           aria-label="下载计划文档"
@@ -160,13 +200,6 @@ export function FilePreviewPanel({
         )}
       </header>
 
-      <div className="flex shrink-0 items-center gap-1.5 border-b border-border/60 px-3.5 py-1.5 text-[11px] text-muted-foreground">
-        <span className="min-w-0 truncate font-mono" title={displayPath}>
-          {displayPath}
-          {line ? ` · 第 ${line} 行` : ''}
-        </span>
-      </div>
-
       {downloadError && (
         <div className="shrink-0 border-b border-border/60 px-3.5 py-2">
           <p role="alert" className="text-xs text-destructive">{downloadError}</p>
@@ -188,11 +221,13 @@ export function FilePreviewPanel({
           )}
         </div>
       ) : planContent ? (
-        <div className="min-h-0 flex-1 overflow-auto p-4 [&_.conversation-markdown]:[overflow-wrap:anywhere]">
+        <div className="min-h-0 flex-1 overflow-auto [&_.conversation-markdown]:[overflow-wrap:anywhere]">
           {!planContent.content ? (
-            <p className="text-xs text-muted-foreground">（空文件）</p>
+            <div className="mx-auto w-full max-w-3xl px-6 py-5">
+              <p className="text-xs text-muted-foreground">（空文件）</p>
+            </div>
           ) : sourceMode ? (
-            <>
+            <div className="p-4">
               {line && line > lines.length && (
                 <p className="mb-3 text-xs text-muted-foreground">文件共 {lines.length} 行，目标行不存在。</p>
               )}
@@ -212,9 +247,16 @@ export function FilePreviewPanel({
                   ))}
                 </code>
               </pre>
-            </>
+            </div>
           ) : (
-            <MarkdownContent text={planContent.content} onOpenFile={openLinkedFile} />
+            <article className="mx-auto w-full max-w-3xl px-6 py-5">
+              {showDocumentTitle && (
+                <h1 className="mb-4 border-b border-border pb-2.5 text-[1.375rem] font-semibold leading-[1.35] tracking-[-0.01em] text-foreground">
+                  {planContent.title}
+                </h1>
+              )}
+              <MarkdownContent variant="document" text={planContent.content} onOpenFile={openLinkedFile} />
+            </article>
           )}
         </div>
       ) : null}
