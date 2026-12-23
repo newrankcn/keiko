@@ -58,7 +58,12 @@ export function McpOAuthDialog({
   const [cancelling, setCancelling] = useState(false)
   const [remainingSeconds, setRemainingSeconds] = useState<number>(0)
   const completedRef = useRef(false)
+  const serverId = server?.id
+  const flowId = flow?.flowId
+  const expiresAt = flow?.expiresAt
+  const isPending = flow?.status === 'pending'
 
+  // 初始快照仅在父组件切换会话时替换；轮询更新本地 flow，不重置表单。
   useEffect(() => {
     setFlow(initialFlow)
     setPastedUrl('')
@@ -66,31 +71,31 @@ export function McpOAuthDialog({
     setSubmitting(false)
     setCancelling(false)
     completedRef.current = false
-  }, [initialFlow?.flowId, server?.id])
+  }, [initialFlow, serverId])
 
   // 倒计时展示会话剩余有效期
   useEffect(() => {
-    if (!flow || flow.status !== 'pending') {
+    if (!isPending || expiresAt === undefined) {
       setRemainingSeconds(0)
       return
     }
     const updateRemaining = () => {
-      const diff = Math.max(0, Math.ceil((Date.parse(flow.expiresAt) - Date.now()) / 1000))
+      const diff = Math.max(0, Math.ceil((Date.parse(expiresAt) - Date.now()) / 1000))
       setRemainingSeconds(diff)
     }
     updateRemaining()
     const timer = window.setInterval(updateRemaining, 1000)
     return () => window.clearInterval(timer)
-  }, [flow?.flowId, flow?.expiresAt, flow?.status])
+  }, [expiresAt, isPending])
 
   // 定时轮询 Gateway 内存授权会话，感知本机 loopback 自动回调结果
   useEffect(() => {
-    if (!server || !flow || flow.status !== 'pending') return
+    if (!isPending || serverId === undefined || flowId === undefined) return
     let disposed = false
     const controller = new AbortController()
     const poll = async () => {
       try {
-        const result = await getMcpOAuthFlow(server.id, flow.flowId, controller.signal)
+        const result = await getMcpOAuthFlow(serverId, flowId, controller.signal)
         if (disposed) return
         setFlow(result.flow)
         onServerUpdated(result.server)
@@ -110,7 +115,7 @@ export function McpOAuthDialog({
       controller.abort()
       window.clearInterval(interval)
     }
-  }, [server?.id, flow?.flowId, flow?.status, onCompleted, onServerUpdated])
+  }, [serverId, flowId, isPending, onCompleted, onServerUpdated])
 
   const openAuthorizationPage = useCallback(() => {
     if (!flow?.authorizationUrl) return
@@ -171,7 +176,6 @@ export function McpOAuthDialog({
   }
 
   const open = Boolean(server && flow)
-  const isPending = flow?.status === 'pending'
   const isFailed = flow?.status === 'failed' || flow?.status === 'expired'
 
   return (

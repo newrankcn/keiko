@@ -136,7 +136,8 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
     )
   }, [servers, searchQuery])
 
-  const runBusy = async (operation: () => Promise<void>) => {
+  /** 执行操作期间维护设置页的忙碌状态，失败时提示并重新加载服务列表。 */
+  const runBusy = useCallback(async (operation: () => Promise<void>) => {
     setBusy(true)
     try {
       await operation()
@@ -148,7 +149,7 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
     } finally {
       setBusy(false)
     }
-  }
+  }, [refreshServers])
 
   const handleServerSaved = useCallback((server: McpServerView) => {
     setServers((current) => {
@@ -183,7 +184,7 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
         setOauthSession({ server: result.server, flow: result.flow })
       }
     })
-  }, [handleServerSaved, refreshServers])
+  }, [handleServerSaved, refreshServers, runBusy])
 
   const handleOAuthCompleted = useCallback(async (authorizedServer: McpServerView) => {
     setOauthSession(null)
@@ -808,9 +809,7 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
         server={oauthSession?.server ?? null}
         flow={oauthSession?.flow ?? null}
         onClose={() => setOauthSession(null)}
-        onCompleted={(authorizedServer) => {
-          void handleOAuthCompleted(authorizedServer)
-        }}
+        onCompleted={handleOAuthCompleted}
         onRetry={(target) => {
           setOauthSession(null)
           void startOAuth(target)
