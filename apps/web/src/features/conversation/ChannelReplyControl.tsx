@@ -61,18 +61,18 @@ export function ChannelReplyControl({ replies, disabled }: {
   if (!first) return null
   if (single) {
     const label = `同步回复至 ${replyTargetLabel(first)}`
-    return <label title={label} className="flex h-7 min-w-0 max-w-[min(16rem,65vw)] items-center gap-1.5 text-xs text-foreground/85">
+    return <label title={label} className="flex h-7 min-w-8 max-w-[min(16rem,65vw)] items-center gap-1.5 text-xs text-foreground/85">
       <input type="checkbox" className="size-3.5 shrink-0 accent-primary" disabled={disabled} checked={!!selected}
         onChange={(event) => select(event.target.checked ? first : null)} />
-      <span className="truncate">{label}</span>
+      <span className="min-w-0 truncate">{label}</span>
     </label>
   }
   const label = selected ? `同步至 ${replyTargetLabel(selected)}` : '同步回复'
-  return <div className="flex h-7 max-w-[min(16rem,65vw)] items-center rounded-full border border-border bg-secondary/60 text-xs">
+  return <div className={`flex h-7 max-w-[min(16rem,65vw)] items-center rounded-full border border-border bg-secondary/60 text-xs ${selected ? 'min-w-19' : 'min-w-12'}`}>
     <DropdownMenu modal={false}>
       <DropdownMenuTrigger type="button" disabled={disabled} title={label}
         className="flex h-full min-w-0 items-center gap-1 rounded-full px-2.5 hover:bg-accent disabled:opacity-50">
-        <span className="truncate">{label}</span><ChevronDown className="size-3 shrink-0" aria-hidden="true" />
+        <span className="min-w-0 truncate">{label}</span><ChevronDown className="size-3 shrink-0" aria-hidden="true" />
       </DropdownMenuTrigger>
       <DropdownMenuContent side="top" align="end" className="max-h-64 max-w-[min(24rem,90vw)] overflow-y-auto">
         <DropdownMenuRadioGroup value={targets.find((target) => selected && replyAddress(selected) === replyAddress(target))?.inboxId ?? ''}
