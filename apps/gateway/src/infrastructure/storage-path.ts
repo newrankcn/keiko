@@ -45,6 +45,8 @@ export interface StoragePaths {
   vaultConfigFilePath: string
   /** MCP Server、凭据与 Agent 绑定配置文件。 */
   mcpConfigFilePath: string
+  /** MCP OAuth 运行态文件（Token、DCR 客户端与发现缓存）；与静态 mcp.json 物理分离。 */
+  mcpOAuthFilePath: string
   /** 消息渠道账号凭据文件；与非敏感渠道配置物理隔离。 */
   channelCredentialsFilePath: string
   /** 诊断日志文件路径 */
@@ -415,6 +417,7 @@ export function resolveStoragePaths(options: ResolveStorageOptions = {}): Storag
     modelCredentialsFilePath: path.join(configPath, 'model-credentials.json'),
     vaultConfigFilePath: path.join(configPath, 'vault.json'),
     mcpConfigFilePath: path.join(resolvedDataRoot, 'mcp.json'),
+    mcpOAuthFilePath: path.join(configPath, 'mcp-oauth.json'),
     channelCredentialsFilePath: path.join(configPath, 'channel-credentials.json'),
     logFilePath: path.join(logsPath, 'keiko.log'),
     lockFilePath: path.join(runtimePath, 'keiko.lock'),

@@ -656,6 +656,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const hasQueuedInputs = Boolean(inputQueue.snapshot?.inputs.length)
   const hasPendingDispatch = inputQueue.snapshot?.inputs.some((item) => item.state !== 'failed')
   const isRefreshing = conversation.isRefreshing || isRefreshingGateway
+  const refreshConversationIncremental = useCallback(
+    () => refreshConversation({ incremental: true }),
+    [refreshConversation],
+  )
   const refreshSessionData = useCallback(async () => {
     await Promise.all([refreshConversation(), refreshSessions(true)])
   }, [refreshConversation, refreshSessions])
@@ -681,6 +685,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     targetInboxId: replies.selected?.inboxId,
     onTargetInvalid: replies.invalidate,
     refresh: refreshSessionData,
+    refreshAfterSend: refreshConversationIncremental,
     onQueued: inputQueue.accept,
     onCreated: (id) => {
       setPromotedDraftSessionId(id)
@@ -1105,6 +1110,13 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} browserAvailable={browserAvailable}
     rightSidebarOpen={rightSidebar.open} activeBuiltinPage={activeRightPage}
     onToggleBuiltinTab={handleToggleBuiltinTab} onToggleDetails={handleToggleRightSidebar} />
+  const replyToStateRef = useRef({ pending: submission.pending, select: replies.select })
+  replyToStateRef.current = { pending: submission.pending, select: replies.select }
+  const handleReplyTo = useCallback((target: import('@keiko/protocol/domain').WebReplyTarget) => {
+    if (replyToStateRef.current.pending || promptInputRef.current?.disabled) return
+    replyToStateRef.current.select(target)
+    promptInputRef.current?.focus()
+  }, [])
   const timeline = (
   <MessageTimeline
     key={`timeline:${timelineKey}`}
@@ -1124,11 +1136,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     hideApproval={currentSessionExpired}
     replies={inputQueue.snapshot?.replies}
     replyTargets={replies.targets}
-    onReplyTo={(target) => {
-      if (submission.pending || promptInputRef.current?.disabled) return
-      replies.select(target)
-      promptInputRef.current?.focus()
-    }}
+    onReplyTo={handleReplyTo}
     onAddReference={canAddReference ? handleAddReference : undefined}
     canEditMessages={canWriteChat && isGatewayHealthy && !hasQueuedInputs && !isUpdatingPermission && !currentSessionExpired && !!currentSessionCapabilities?.canStartRun}
     onRetrySend={canWriteChat && isGatewayHealthy && !currentSessionExpired && !isSessionSyncing && !replies.loading &&

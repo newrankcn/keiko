@@ -165,7 +165,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   }
 
   private readonly eventListeners = new Map<string, Set<() => void>>()
-  private readonly sessionEventListeners = new Map<string, Map<string, Set<() => void>>>()
+  private readonly sessionEventListeners = new Map<string, Map<string, Set<(notice?: { deltasOnly?: boolean }) => void>>>()
   private readonly overviewListeners = new Set<(agentId?: string) => void>()
   private wakeChannelDelivery: () => void = () => undefined
 
@@ -182,14 +182,18 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   }
 
   /** 按会话范围订阅已提交事件唤醒，避免同 Agent 下其他会话的高频 delta 误唤醒。 */
-  subscribeSessionEvents(agentId: string, sessionId: string, listener: () => void): () => void {
+  subscribeSessionEvents(
+    agentId: string,
+    sessionId: string,
+    listener: (notice?: { deltasOnly?: boolean }) => void,
+  ): () => void {
     const id = normalizeAgentId(agentId)
     let bySession = this.sessionEventListeners.get(id)
     if (!bySession) {
       bySession = new Map()
       this.sessionEventListeners.set(id, bySession)
     }
-    const listeners = bySession.get(sessionId) ?? new Set<() => void>()
+    const listeners = bySession.get(sessionId) ?? new Set<(notice?: { deltasOnly?: boolean }) => void>()
     listeners.add(listener)
     bySession.set(sessionId, listeners)
     return () => {
@@ -213,22 +217,26 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   }
 
   /** 仅在 SQLite 最外层事务已提交后调用，不携带正文或推进任何事件序号。 */
-  notifyEventsCommitted(agentId: string, notice?: { affectsOverview: boolean; sessionIds: ReadonlySet<string> | null }): void {
+  notifyEventsCommitted(
+    agentId: string,
+    notice?: { affectsOverview: boolean; sessionIds: ReadonlySet<string> | null; deltasOnly?: boolean },
+  ): void {
     for (const listener of this.eventListeners.get(agentId) ?? []) {
       try { listener() } catch { /* 通知失败由客户端持久游标和兜底检查补读。 */ }
     }
     const bySession = this.sessionEventListeners.get(agentId)
     if (bySession) {
+      const sessionNotice = notice?.deltasOnly === true ? { deltasOnly: true } : undefined
       if (notice?.sessionIds) {
         for (const sessionId of notice.sessionIds) {
           for (const listener of bySession.get(sessionId) ?? []) {
-            try { listener() } catch { /* 同上 */ }
+            try { listener(sessionNotice) } catch { /* 同上 */ }
           }
         }
       } else {
         for (const listeners of bySession.values()) {
           for (const listener of listeners) {
-            try { listener() } catch { /* 同上 */ }
+            try { listener(sessionNotice) } catch { /* 同上 */ }
           }
         }
       }

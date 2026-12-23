@@ -28,11 +28,24 @@ function visibleToolCalls(tools: readonly ConversationToolView[], all: readonly 
   return calls.filter((tool) => tool.name !== 'codemode' || !parents.has(tool.toolCallId))
 }
 
-function ReasoningTrace({ text }: { text: string }) {
-  return <Trace label="思考摘要" icon={BookOpen} contentClassName="py-1 pl-5">
-    <div className="max-h-[30rem] overflow-y-auto overscroll-contain whitespace-pre-wrap break-words border-l-2 border-border pl-3 leading-6">{text}</div>
-  </Trace>
+const localTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+})
+
+function formatLocalTime(timestamp: string): string {
+  const date = new Date(timestamp)
+  return Number.isNaN(date.getTime()) ? timestamp : localTimeFormatter.format(date)
 }
+
+/** 思考摘要默认收起，仅在用户展开后挂载正文节点。 */
+const ReasoningTrace = memo(function ReasoningTrace({ text }: { text: string }) {
+  const [open, setOpen] = useState(false)
+  return <Trace label="思考摘要" icon={BookOpen} open={open} onOpenChange={setOpen} contentClassName="py-1 pl-5">
+    {open && <div className="max-h-[30rem] overflow-y-auto overscroll-contain whitespace-pre-wrap break-words border-l-2 border-border pl-3 leading-6">{text}</div>}
+  </Trace>
+})
 
 /** 连续工具按实际展示的调用归组；正文增量不重新计算未变化的过程组。 */
 const ProcessGroup = memo(function ProcessGroup({ items, allTools, active }: {
@@ -220,13 +233,13 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
     {users.map((message, index) => <div key={message.id} className="ml-auto flex w-[85%] flex-col items-end">
       <EditableUserMessage message={message} onResend={onResend && !containsSteering && index === users.length - 1 ? resend : undefined} disabled={editDisabled} />
       <div className="mt-1 max-w-full break-all text-right text-[11px] text-muted-foreground">
-        {source && `${source} · `}{new Date(message.createdAt).toLocaleTimeString()}
+        {source && `${source} · `}{formatLocalTime(message.createdAt)}
         {onReply && origin?.kind === 'channel' && <button type="button" disabled={editDisabled} className="ml-2 text-foreground hover:underline disabled:opacity-50"
           onClick={() => onReply({ inboxId: origin.inboundMessageId, channelType: origin.channelType, accountId: origin.accountId, peer: origin.peer })}>回复</button>}
       </div>
     </div>)}
     <div data-reference-message="" className="space-y-2">
-      <ReplyHeading agentName={agentName} time={new Date(run.createdAt).toLocaleTimeString()}>
+      <ReplyHeading agentName={agentName} time={formatLocalTime(run.createdAt)}>
         {reply && <span role="status" className="min-w-0 truncate text-[11px] font-normal text-muted-foreground" title={replyTargetLabel(reply)}>
           {replyLabels[reply.status]} {replyTargetLabel(reply)}
         </span>}
@@ -235,7 +248,13 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
         <ConversationRunContent view={view} onOpenFile={onOpenFile} />
         {view.pendingApproval && !hideApproval && <ApprovalActionArea approval={view.pendingApproval} onResolved={onApprovalResolved} />}
         {view.run.status === 'failed' && <div className="space-y-2 rounded-2xl border border-destructive/30 bg-destructive-muted p-3.5 text-[12px] text-destructive">
-          <div className="font-medium">{view.run.errorReason === 'MAX_TURNS_EXCEEDED' ? '任务已达到轮数上限' : '任务执行异常终止'}</div>
+          <div className="font-medium">
+            {view.run.errorReason === 'MAX_TURNS_EXCEEDED'
+              ? '任务已达到轮数上限'
+              : view.run.errorReason === 'TOOL_OUTCOME_UNKNOWN' || view.run.errorReason === 'CODEMODE_INTERRUPTED'
+                ? formatErrorCode(view.run.errorReason).title
+                : '任务执行异常终止'}
+          </div>
           {view.run.errorReason === 'MAX_TURNS_EXCEEDED' && <div>
             可在当前会话发送消息继续任务。
           </div>}
@@ -245,7 +264,12 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
           {view.run.errorDetails && <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-background/60 p-2.5 text-[11px] select-text">{view.run.errorDetails}</pre>}
         </div>}
         {view.run.status === 'cancelled' && <p className="text-[12px] text-muted-foreground">任务已停止，可继续对话。</p>}
-        {onContinue && <Button size="sm" variant="outline" disabled={editDisabled || continuing} onClick={() => void continueResponse()}>
+        {onContinue && <Button
+          size="sm"
+          variant={view.run.status === 'failed' && (view.run.errorReason === 'TOOL_OUTCOME_UNKNOWN' || view.run.errorReason === 'CODEMODE_INTERRUPTED') ? 'default' : 'outline'}
+          disabled={editDisabled || continuing}
+          onClick={() => void continueResponse()}
+        >
           {continuing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : retryResponse
             ? <RefreshCw className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
           {continuing ? '正在接续…' : retryResponse ? '重试' : '继续对话'}

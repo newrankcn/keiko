@@ -1,6 +1,6 @@
 import type { RunEvent } from '../domain/event.js'
 import type { ToolInvocationRecord } from '../ports/store.js'
-import type { McpServer, McpTransportConfig } from '../domain/mcp.js'
+import type { McpOAuthStateSummary, McpServer, McpTransportConfig } from '../domain/mcp.js'
 import type { ChannelAccountStatus } from '../domain/channel.js'
 import type { AccessMode } from '../domain/agent.js'
 
@@ -30,7 +30,7 @@ export type {
   GatewayInstalledConfiguration, KeikoDirectInstallation, KeikoUpdatePreferences, KeikoUpdateResult,
   KeikoUpdateChannel, SystemSettings, UpdateSystemSettingsInput, KeikoUpdateCheckResult,
   KeikoUpdateLauncher, KeikoUpdateProcess, KeikoUpdateTaskContext, KeikoUpdateOperation, KeikoUpdateStatus,
-  KeikoUpdateStage, KeikoUpdateProgress,
+  KeikoUpdateActiveWorkSummary, KeikoUpdateStage, KeikoUpdateProgress,
   ApplyKeikoUpdateInput,
 } from './update.js'
 
@@ -390,6 +390,8 @@ export interface McpServerView extends McpServer {
   connectionStatus: 'disconnected' | 'connected'
   environmentKeys?: readonly string[]
   headerKeys?: readonly string[]
+  /** 仅 streamable-http Server 返回；包含非敏感 OAuth 授权摘要，不含密钥或 Token。 */
+  oauth?: McpOAuthStateSummary
 }
 
 export interface CreateMcpServerInput {
@@ -404,6 +406,53 @@ export interface UpdateMcpServerInput {
   enabled?: boolean
   transport?: McpTransportConfig
   credentials?: Readonly<Record<string, string>> | null
+  /** 单独更新或清除预注册 OAuth Client Secret；不得与 name/enabled/transport 混合提交。 */
+  oauthClientSecret?: string | null
+}
+
+/** 进行中的 MCP OAuth 授权会话状态；仅保存在内存，永不返回 codeVerifier 或 Token。 */
+export type McpOAuthFlowStatus = 'pending' | 'completed' | 'failed' | 'cancelled' | 'expired'
+
+export interface McpOAuthFlowView {
+  flowId: string
+  serverId: string
+  status: McpOAuthFlowStatus
+  /** 待用户在浏览器打开的授权页面 URL（仅 pending 状态返回）。 */
+  authorizationUrl?: string
+  /** 本次授权使用的 loopback 回调地址，便于用户核对或在远程场景手动粘贴回调 URL。 */
+  redirectUrl?: string
+  /** 本次授权请求的 Scope（空格分隔）。 */
+  scope?: string
+  /** 授权会话过期时间（ISO-8601）。 */
+  expiresAt: string
+  /** 失败时的脱敏错误说明（仅 failed 状态返回）。 */
+  error?: string
+  /** 失败时的稳定错误码（仅 failed 状态返回）。 */
+  errorCode?: string
+  /** 授权是否已完成。 */
+  authorized?: boolean
+}
+
+export interface StartMcpOAuthResult {
+  /** authorized 表示已有 refresh_token 续签成功无需交互；redirect 表示需在浏览器完成授权。 */
+  kind: 'authorized' | 'redirect'
+  server: McpServerView
+  /** kind === 'redirect' 时返回内存授权会话详情。 */
+  flow?: McpOAuthFlowView
+}
+
+export interface CompleteMcpOAuthInput {
+  /** 远程/SSH 等无法自动触发本机 loopback 回调时，用户从浏览器地址栏粘贴的完整回调 URL。 */
+  redirectUrl: string
+}
+
+export interface CompleteMcpOAuthResult {
+  server: McpServerView
+  flow: McpOAuthFlowView
+}
+
+export interface DisconnectMcpOAuthResult {
+  server: McpServerView
 }
 
 /** 创建会话的可选路由；agentId 与 SessionKey 前缀同时提供时必须一致。 */
@@ -629,6 +678,11 @@ export const GATEWAY_ERROR_CODES = {
   MCP_TIMEOUT: 'MCP_TIMEOUT',
   MCP_RESULT_UNSUPPORTED: 'MCP_RESULT_UNSUPPORTED',
   MCP_CREDENTIALS_UNAVAILABLE: 'MCP_CREDENTIALS_UNAVAILABLE',
+  MCP_AUTH_REQUIRED: 'MCP_AUTH_REQUIRED',
+  MCP_OAUTH_FAILED: 'MCP_OAUTH_FAILED',
+  MCP_OAUTH_FLOW_NOT_FOUND: 'MCP_OAUTH_FLOW_NOT_FOUND',
+  MCP_OAUTH_FLOW_CONFLICT: 'MCP_OAUTH_FLOW_CONFLICT',
+  MCP_OAUTH_CALLBACK_INVALID: 'MCP_OAUTH_CALLBACK_INVALID',
   SKILL_NOT_FOUND: 'SKILL_NOT_FOUND',
   SKILL_INVALID: 'SKILL_INVALID',
   SKILL_NAME_CONFLICT: 'SKILL_NAME_CONFLICT',

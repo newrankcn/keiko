@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import { useStore } from 'zustand'
 import type { SessionInputSnapshot } from '@keiko/protocol/domain'
 import type { SessionCapabilities } from '@keiko/protocol/gateway'
-import { createConversationModel, IDLE_CONVERSATION } from '../../models/conversation/conversation-model.js'
+import { createConversationModel, IDLE_CONVERSATION, type ConversationRefreshOptions } from '../../models/conversation/conversation-model.js'
 import { appStore } from '../../models/workspace/app-store.js'
 
 const noopSubscribe = (_listener: () => void) => () => undefined
@@ -31,7 +31,10 @@ export function useConversation(
   }, [sessionId, enabled])
   const current = enabled && model?.sessionId === sessionId ? model : null
   const status = useSyncExternalStore(current?.subscribe ?? noopSubscribe, current?.getSnapshot ?? getIdle)
-  const refresh = useCallback(() => current?.refresh() ?? Promise.resolve(), [current])
+  const refresh = useCallback(
+    (options?: ConversationRefreshOptions) => current?.refresh(options) ?? Promise.resolve(),
+    [current],
+  )
   const loadOlder = useCallback(() => current?.loadOlder() ?? Promise.resolve(), [current])
   const acceptInputQueue = useCallback((next: SessionInputSnapshot) => { current?.acceptInputSnapshot(next) }, [current])
   return {

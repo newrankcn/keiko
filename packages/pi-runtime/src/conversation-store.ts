@@ -1,7 +1,7 @@
 import { parseContentReferences, type ContentReference } from '@keiko/protocol'
 import { uuidv7 } from '@earendil-works/pi-ai'
 import { CURRENT_SESSION_VERSION, SessionManager, type FileEntry, type SessionEntry } from '@earendil-works/pi-coding-agent'
-import { conversationImageAttachments, externalizeConversationImages, hasConversationImages, hydrateConversationImages } from './conversation-attachments.js'
+import { assertNoInlineConversationImages, conversationImageAttachments, externalizeConversationImages, hasConversationAttachmentManifest, hasConversationImages, hydrateConversationImages } from './conversation-attachments.js'
 import type { ConversationContent, ConversationContentPort, ConversationEntry, ConversationEntryRecord,
   ConversationEntryStoragePort, Message, Session, SessionAttachmentPort, ToolCall, ToolResult } from '@keiko/protocol'
 
@@ -102,8 +102,25 @@ export class PiConversationStore implements ConversationContentPort {
       const entries: FileEntry[] = [{ type: 'session', version: CURRENT_SESSION_VERSION,
         id: session.id, timestamp: persisted.createdAt, cwd }]
       const images = new Map<string, Promise<{ data: string; mimeType: string }>>()
+      const pendingHydrations: Array<{ index: number; promise: Promise<ConversationEntry> }> = []
       for (const row of this.storage.readContext(session, runId)) {
-        entries.push(await hydrateConversationImages(session, row.entry, this.files?.(), images) as unknown as SessionEntry)
+        if (hasConversationAttachmentManifest(row.entry)) {
+          const index = entries.length
+          entries.push(row.entry as unknown as SessionEntry)
+          pendingHydrations.push({
+            index,
+            promise: hydrateConversationImages(session, row.entry, this.files?.(), images),
+          })
+        } else {
+          assertNoInlineConversationImages(row.entry)
+          entries.push(row.entry as unknown as SessionEntry)
+        }
+      }
+      if (pendingHydrations.length > 0) {
+        const hydrated = await Promise.all(pendingHydrations.map(({ promise }) => promise))
+        for (let offset = 0; offset < pendingHydrations.length; offset += 1) {
+          entries[pendingHydrations[offset]!.index] = hydrated[offset] as unknown as SessionEntry
+        }
       }
       const manager = SessionManager.inMemory(cwd, { id: session.id }, entries)
       const live: OpenConversation = { identity: session, manager, runId, pending: new Map(), prepared: new Map(), preparing: new Map() }

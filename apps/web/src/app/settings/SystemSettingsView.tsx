@@ -68,6 +68,8 @@ export function SystemSettingsView({
   const [disableDialogOpen, setDisableDialogOpen] = useState(false)
   const [disablingTokenLogin, setDisablingTokenLogin] = useState(false)
   const [authSecurityError, setAuthSecurityError] = useState('')
+  const [updateConfirmOpen, setUpdateConfirmOpen] = useState(false)
+  const [refreshingActiveWork, setRefreshingActiveWork] = useState(false)
   const { hash, key } = useLocation()
   const updateHeading = useRef<HTMLHeadingElement>(null)
   const hasUpdateSection = !loading && Boolean(settings)
@@ -121,20 +123,35 @@ export function SystemSettingsView({
     }
   }
 
+  const openUpdateConfirm = async () => {
+    if (state.saving || state.checking || state.submitting || status?.active || refreshingActiveWork) return
+    setRefreshingActiveWork(true)
+    setError('')
+    try {
+      await refreshSystemUpdates()
+      setUpdateConfirmOpen(true)
+    } catch (failure) {
+      setError((failure as Error).message)
+      if (isGatewayAuthenticationError(failure)) onAuthenticationRequired()
+    } finally {
+      setRefreshingActiveWork(false)
+    }
+  }
+
   const perform = async (
     action: 'save-channel' | 'save-source' | 'check' | 'apply',
     value?: KeikoUpdateChannel | KeikoDistributionSourceId,
   ) => {
     if (state.saving || state.checking || state.submitting || status?.active) return
-    if (action === 'apply' && !window.confirm(settings?.product === 'desktop'
-      ? '将更新整个 Keiko 应用，并自动退出和重新打开。请确认没有未结束的任务。是否立即更新？'
-      : '将更新 CLI 与 Gateway，并短暂停止服务。请确认没有未结束的任务。是否立即更新？')) return
     setError(''); setSavedNotice('')
     try {
       if (action === 'save-channel' && value) { await saveSystemUpdateChannel(value as KeikoUpdateChannel); setSavedNotice('更新通道已保存') }
       else if (action === 'save-source' && value) { await saveSystemUpdateSource(value as KeikoDistributionSourceId); setSavedNotice('更新源已保存') }
       else if (action === 'check') await checkSystemUpdates()
-      else if (action === 'apply') await submitSystemUpdate()
+      else if (action === 'apply') {
+        setUpdateConfirmOpen(false)
+        await submitSystemUpdate()
+      }
     } catch (failure) {
       setError(isVersionConflictError(failure) ? '__CONFLICT__' : (failure as Error).message)
       if (isGatewayAuthenticationError(failure)) onAuthenticationRequired()
@@ -306,8 +323,8 @@ export function SystemSettingsView({
             <SystemReleaseNotes release={result.releaseNotes} />
             {result.status === 'update_available' && <div className="space-y-3 border-t border-border pt-3">
               <div className="flex flex-wrap gap-2">
-                <Button type="button" disabled={busy || !status?.supported} onClick={() => { void perform('apply') }}>
-                  {state.submitting ? '正在提交…' : '立即更新'}</Button>
+                <Button type="button" disabled={busy || refreshingActiveWork || !status?.supported} onClick={() => { void openUpdateConfirm() }}>
+                  {state.submitting ? '正在提交…' : refreshingActiveWork ? '正在检查任务状态…' : '立即更新'}</Button>
                 <Button type="button" variant="outline" disabled={busy || skipped} onClick={skipSystemUpdate}>跳过此版本</Button>
               </div>
               {status && !status.supported && <p className="text-[12px] text-muted-foreground">{status.reason}</p>}
@@ -343,6 +360,68 @@ export function SystemSettingsView({
         </section>
         <div className="space-y-1.5 px-1 text-[12px] text-muted-foreground"><p>当前检查源</p><p className="break-all font-mono">{settings.registry}</p></div>
       </div>
+
+      <Dialog open={updateConfirmOpen} onOpenChange={(open) => { if (!state.submitting) setUpdateConfirmOpen(open) }}>
+        <DialogContent className="sm:max-w-[480px]">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <ArrowUpCircle className="h-4 w-4 text-primary" aria-hidden="true" />
+              {desktop ? `确认更新到 ${result?.latestVersion ?? ''}` : `确认更新 Gateway 到 ${result?.latestVersion ?? ''}`}
+            </DialogTitle>
+            <DialogDescription>
+              {desktop
+                ? '更新完成后应用会自动退出并重新打开。'
+                : '更新过程会短暂停止并重启 Gateway 服务，页面将在新版本就绪后自动重连。'}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 text-[13px] leading-6 text-muted-foreground">
+            {status?.activeWork && status.activeWork.blockingJobs > 0 ? (
+              <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-[12px] leading-5 text-destructive" role="alert">
+                当前有 {status.activeWork.blockingJobs} 个删除智能体或清理会话任务正在执行，必须等待其完成后才能发起更新。
+              </div>
+            ) : status?.activeWork && (status.activeWork.resumableRuns > 0 || status.activeWork.queuedInputs > 0) ? (
+              <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3.5 py-3 text-[12px] leading-5">
+                <p className="font-medium text-foreground">检测到当前存在进行中的会话工作：</p>
+                <ul className="list-disc space-y-1 pl-5">
+                  {status.activeWork.resumableRuns > 0 && (
+                    <li>
+                      进行中的会话：<span className="font-medium text-foreground">{status.activeWork.resumableRuns}</span> 个
+                      {status.activeWork.waitingRuns > 0 ? `（含 ${status.activeWork.waitingRuns} 个等待审批或提问回答）` : ''}
+                    </li>
+                  )}
+                  {status.activeWork.sideEffectingTools > 0 && (
+                    <li>
+                      正在执行的命令、文件写入或脚本：<span className="font-medium text-foreground">{status.activeWork.sideEffectingTools}</span> 个
+                    </li>
+                  )}
+                  {status.activeWork.queuedInputs > 0 && (
+                    <li>
+                      队列中待发送的消息：<span className="font-medium text-foreground">{status.activeWork.queuedInputs}</span> 条
+                    </li>
+                  )}
+                </ul>
+                <p>
+                  更新会在后台下载新包的同时将进行中会话收敛到安全检查点并暂停，新版本启动后自动恢复；等待审批或提问的会话将原样保留。若个别长耗时命令或脚本超出等待窗口，重启后可核对状态并手动继续。
+                </p>
+              </div>
+            ) : (
+              <p className="text-[12px]">当前没有运行中的会话任务，可直接开始更新。</p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setUpdateConfirmOpen(false)} disabled={state.submitting}>
+              取消
+            </Button>
+            <Button
+              type="button"
+              disabled={state.submitting || Boolean(status?.activeWork && status.activeWork.blockingJobs > 0)}
+              onClick={() => { void perform('apply') }}
+            >
+              {state.submitting ? '正在提交…' : '确认立即更新'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={disableDialogOpen} onOpenChange={(open) => { if (!disablingTokenLogin) setDisableDialogOpen(open) }}>
         <DialogContent className="sm:max-w-[480px]">

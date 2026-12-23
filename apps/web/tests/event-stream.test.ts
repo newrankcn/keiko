@@ -13,6 +13,7 @@ const subscribeSessionEventsMock = vi.fn((sessionId: string, options: SessionEve
 vi.mock('../src/models/gateway/api.js', () => ({
   getGatewayInstanceId: () => undefined,
   getConversation: (...args: unknown[]) => getConversationMock(...args),
+  isGatewayAuthenticationError: (error: unknown) => Boolean((error as { status?: number } | null)?.status === 401),
   subscribeSessionEvents: (sessionId: string, options: SessionEventsSubscriptionOptions) =>
     subscribeSessionEventsMock(sessionId, options),
 }))
@@ -158,5 +159,120 @@ describe('Web 控制面统一会话流模型与概览增量更新', () => {
 
     appStore.getState().upsertSessionInStore({ ...older, title: '旧-已改名' })
     expect(appStore.getState().sessions.find((s) => s.id === 's1')?.title).toBe('旧-已改名')
+  })
+
+  it('run.status_changed 不触发多余快照拉取；增量刷新按 limit=2 请求并在无重叠时自动回退全量页', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => setTimeout(() => callback(Date.now()), 16))
+    vi.stubGlobal('cancelAnimationFrame', (id: ReturnType<typeof setTimeout>) => clearTimeout(id))
+    const sess = makeSession('sess-inc', createdAt, '增量测试')
+    appStore.getState().setSessions([sess])
+    appStore.getState().selectSession('sess-inc')
+    getConversationMock.mockResolvedValueOnce(makeSnapshot('sess-inc', '42'))
+
+    const model = createConversationModel('sess-inc', vi.fn())
+    await vi.waitFor(() => expect(subscribeSessionEventsMock).toHaveBeenCalledTimes(1))
+    expect(getConversationMock).toHaveBeenCalledTimes(1)
+
+    // 推送 run.status_changed 不应触发额外 getConversation
+    capturedStream!.options.onEvent({
+      recordId: '43',
+      runId: 'run-1',
+      seq: 2,
+      type: 'run.status_changed',
+      timestamp: createdAt,
+      data: { fromStatus: 'pending', toStatus: 'running' },
+    })
+    await vi.advanceTimersByTimeAsync(50)
+    expect(getConversationMock).toHaveBeenCalledTimes(1)
+
+    // 增量刷新返回与现有 [run-1] 重叠的窗口（含 run-1 与 run-2）：仅发起一次 limit=2 请求，不回退全量
+    const overlapSnapshot = makeSnapshot('sess-inc', '50')
+    overlapSnapshot.runs = [
+      overlapSnapshot.runs[0]!,
+      {
+        ...overlapSnapshot.runs[0]!,
+        run: { ...overlapSnapshot.runs[0]!.run, id: 'run-2', createdAt: '2026-01-01T00:01:00.000Z', updatedAt: '2026-01-01T00:01:00.000Z' },
+      },
+    ]
+    getConversationMock.mockResolvedValueOnce(overlapSnapshot)
+    await model.refresh({ incremental: true })
+    expect(getConversationMock).toHaveBeenCalledTimes(2)
+    expect(getConversationMock).toHaveBeenLastCalledWith('sess-inc', { limit: 2 }, expect.any(AbortSignal))
+    expect(appStore.getState().conversationRuns.map((item) => item.run.id)).toEqual(['run-1', 'run-2'])
+
+    // 若增量刷新返回的 2 条 Run 与本地现有 [run-1, run-2] 完全无重叠，必须自动回退全量拉取防止断档
+    const disjointSnapshot = makeSnapshot('sess-inc', '80')
+    disjointSnapshot.runs = [
+      {
+        ...disjointSnapshot.runs[0]!,
+        run: { ...disjointSnapshot.runs[0]!.run, id: 'run-9', createdAt: '2026-01-01T00:09:00.000Z', updatedAt: '2026-01-01T00:09:00.000Z' },
+      },
+      {
+        ...disjointSnapshot.runs[0]!,
+        run: { ...disjointSnapshot.runs[0]!.run, id: 'run-10', createdAt: '2026-01-01T00:10:00.000Z', updatedAt: '2026-01-01T00:10:00.000Z' },
+      },
+    ]
+    const fullFallbackSnapshot = makeSnapshot('sess-inc', '80')
+    getConversationMock.mockResolvedValueOnce(disjointSnapshot).mockResolvedValueOnce(fullFallbackSnapshot)
+    await model.refresh({ incremental: true })
+    expect(getConversationMock).toHaveBeenCalledTimes(4)
+    expect(getConversationMock).toHaveBeenNthCalledWith(3, 'sess-inc', { limit: 2 }, expect.any(AbortSignal))
+    expect(getConversationMock).toHaveBeenNthCalledWith(4, 'sess-inc', {}, expect.any(AbortSignal))
+
+    model.close()
+  })
+
+  it('首屏拉取遇到 503 GATEWAY_NOT_READY 或网络错误时自动退避重试，并在恢复后建立事件订阅', async () => {
+    vi.useFakeTimers()
+    const sess = makeSession('sess-retry', createdAt, '重启恢复测试')
+    appStore.getState().setSessions([sess])
+    appStore.getState().selectSession('sess-retry')
+
+    const notReadyError = Object.assign(new Error('Gateway is starting'), {
+      status: 503,
+      code: 'GATEWAY_NOT_READY',
+    })
+    getConversationMock
+      .mockRejectedValueOnce(notReadyError)
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(makeSnapshot('sess-retry', '77'))
+
+    const model = createConversationModel('sess-retry', vi.fn(), undefined, { retryBackoffMs: [50, 100] })
+    await vi.waitFor(() => expect(getConversationMock).toHaveBeenCalledTimes(1))
+    expect(model.getSnapshot().error).toBe('服务正在重启或恢复会话，正在自动重连…')
+    expect(subscribeSessionEventsMock).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(50)
+    await vi.waitFor(() => expect(getConversationMock).toHaveBeenCalledTimes(2))
+    expect(model.getSnapshot().error).toBe('服务正在重启或恢复会话，正在自动重连…')
+
+    await vi.advanceTimersByTimeAsync(100)
+    await vi.waitFor(() => expect(subscribeSessionEventsMock).toHaveBeenCalledTimes(1))
+    expect(model.getSnapshot().error).toBeNull()
+    expect(capturedStream?.options.afterId).toBe('77')
+
+    model.close()
+  })
+
+  it('首屏拉取遇到 401 认证失效时不进入瞬态重试循环，直接通知上层重新登录', async () => {
+    vi.useFakeTimers()
+    const sess = makeSession('sess-auth', createdAt, '鉴权失败测试')
+    appStore.getState().setSessions([sess])
+    appStore.getState().selectSession('sess-auth')
+
+    const authError = Object.assign(new Error('Unauthorized'), { status: 401 })
+    getConversationMock.mockRejectedValue(authError)
+    const onAuthError = vi.fn()
+
+    const model = createConversationModel('sess-auth', vi.fn(), onAuthError, { retryBackoffMs: [20, 40] })
+    await vi.waitFor(() => expect(onAuthError).toHaveBeenCalledTimes(1))
+    expect(model.getSnapshot().error).toBe('登录凭据已失效，请重新登录。')
+
+    await vi.advanceTimersByTimeAsync(200)
+    expect(getConversationMock).toHaveBeenCalledTimes(1)
+    expect(subscribeSessionEventsMock).not.toHaveBeenCalled()
+
+    model.close()
   })
 })

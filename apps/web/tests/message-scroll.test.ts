@@ -5,6 +5,7 @@ import {
   shouldRestoreFollowBottomOnWheel,
   shouldScrollToBottomForPendingInput,
 } from '../src/models/conversation/message-scroll.js'
+import { computePrependScrollDelta } from '../src/ui/message-scroller.js'
 
 describe('shouldScrollToBottomForPendingInput', () => {
   it('新气泡开始时滚底，受理后仍是同一条消息，不再次滚底', () => {
@@ -70,5 +71,13 @@ describe('shouldRestoreFollowBottomOnKeyDown', () => {
       expect(shouldRestoreFollowBottomOnKeyDown({ key, atBottom: true })).toBe(false)
     }
     expect(shouldRestoreFollowBottomOnKeyDown({ key: 'End', atBottom: false })).toBe(false)
+  })
+})
+
+describe('computePrependScrollDelta', () => {
+  it('历史前插导致原首项纵向偏移超过容差时返回精确增量，亚像素抖动返回 0', () => {
+    expect(computePrependScrollDelta(120, 680)).toBe(560)
+    expect(computePrependScrollDelta(120, 120.5)).toBe(0)
+    expect(computePrependScrollDelta(500, 320)).toBe(-180)
   })
 })

@@ -152,7 +152,12 @@ export function registerRunRoutes(
     const question = await store.getQuestion(runId, questionId)
     if (!question) throw Object.assign(new Error('问题不存在'), { code: 'QUESTION_NOT_FOUND' })
     const resolution = parseQuestionResolution(question, request.body)
-    return { question: await store.resolveQuestionAtomic(runId, questionId, resolution) }
+    const resolved = await store.resolveQuestionAtomic(runId, questionId, resolution)
+    // 重启后保持 waiting_input 的任务不常驻内存轮询器，回答落库后主动唤醒执行器接续上下文。
+    void runtime.resume(runId).catch((err) => {
+      app.log.warn({ err }, `Failed to resume run ${runId} after question answer`)
+    })
+    return { question: resolved }
   })
 
   app.post('/v1/runs/:runId/cancel', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest) => {

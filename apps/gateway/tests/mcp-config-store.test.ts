@@ -82,3 +82,156 @@ describe('McpJsonConfigStore protocol option', () => {
     expect(errorCode).toBe(GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID)
   })
 })
+
+describe('McpJsonConfigStore OAuth configuration', () => {
+  it('persists zero-config, pre-registered, and manual-endpoint OAuth configs and separates clientSecret', () => {
+    const dir = createPrivateDir()
+    const file = path.join(dir, 'mcp.json')
+    const store = new McpJsonConfigStore(file)
+
+    store.writeServer('dcr-http', {
+      name: 'DCR HTTP',
+      enabled: true,
+      transport: {
+        type: 'streamable-http',
+        url: 'https://mcp.linear.app/mcp',
+        headerKeys: [],
+        oauth: {},
+      },
+    })
+    store.writeServer('manual-http', {
+      name: 'Manual OAuth',
+      enabled: false,
+      transport: {
+        type: 'streamable-http',
+        url: 'https://mcp.example.com/mcp',
+        headerKeys: ['X-Workspace'],
+        oauth: {
+          clientId: 'client-123',
+          scope: 'read   write',
+          callbackPort: 8765,
+          callbackUrl: 'http://127.0.0.1:8765/callback',
+          authorizationEndpoint: 'https://auth.example.com/authorize',
+          tokenEndpoint: 'https://auth.example.com/token',
+          issuer: 'https://auth.example.com',
+        },
+      },
+      credentials: { 'X-Workspace': 'ws-1' },
+      oauthClientSecret: 'secret-xyz',
+    })
+
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+      mcpServers: Record<string, { oauth?: Record<string, unknown> }>
+    }
+    expect(raw.mcpServers['dcr-http']?.oauth).toEqual({})
+    expect(raw.mcpServers['manual-http']?.oauth).toMatchObject({
+      clientId: 'client-123',
+      clientSecret: 'secret-xyz',
+      scope: 'read write',
+      callbackPort: 8765,
+      callbackUrl: 'http://127.0.0.1:8765/callback',
+      authorizationEndpoint: 'https://auth.example.com/authorize',
+      tokenEndpoint: 'https://auth.example.com/token',
+      issuer: 'https://auth.example.com',
+    })
+
+    const reloaded = new McpJsonConfigStore(file)
+    const manual = reloaded.getServer('manual-http')
+    expect(manual?.oauthClientSecret).toBe('secret-xyz')
+    expect(manual?.transport.type).toBe('streamable-http')
+    if (manual?.transport.type === 'streamable-http') {
+      expect(manual.transport.oauth).toEqual({
+        clientId: 'client-123',
+        scope: 'read write',
+        callbackPort: 8765,
+        callbackUrl: 'http://127.0.0.1:8765/callback',
+        authorizationEndpoint: 'https://auth.example.com/authorize',
+        tokenEndpoint: 'https://auth.example.com/token',
+        issuer: 'https://auth.example.com',
+      })
+    }
+
+    // 显式清空 oauthClientSecret 时不得回落保留旧值
+    reloaded.writeServer('manual-http', {
+      name: manual!.name,
+      enabled: manual!.enabled,
+      transport: manual!.transport,
+      credentials: manual!.credentials,
+      oauthClientSecret: undefined,
+    })
+    expect(new McpJsonConfigStore(file).getServer('manual-http')?.oauthClientSecret).toBeUndefined()
+  })
+
+  it('rejects invalid OAuth combinations in mcp.json', () => {
+    const cases: Array<Record<string, unknown>> = [
+      // 静态 Authorization Header 与 oauth 冲突
+      {
+        url: 'https://mcp.example.com/mcp',
+        headers: { authorization: 'Bearer static' },
+        oauth: {},
+      },
+      // clientSecret 缺少 clientId
+      {
+        url: 'https://mcp.example.com/mcp',
+        oauth: { clientSecret: 'only-secret' },
+      },
+      // 非回环 callbackUrl
+      {
+        url: 'https://mcp.example.com/mcp',
+        oauth: { callbackUrl: 'https://evil.example.com/callback' },
+      },
+      // callbackUrl 与 callbackPort 端口不一致
+      {
+        url: 'https://mcp.example.com/mcp',
+        oauth: { callbackUrl: 'http://127.0.0.1:9000/callback', callbackPort: 9001 },
+      },
+      // 手动端点未成对提供
+      {
+        url: 'https://mcp.example.com/mcp',
+        oauth: { clientId: 'c1', authorizationEndpoint: 'https://auth.example.com/authorize' },
+      },
+      // 手动端点缺少 clientId
+      {
+        url: 'https://mcp.example.com/mcp',
+        oauth: {
+          authorizationEndpoint: 'https://auth.example.com/authorize',
+          tokenEndpoint: 'https://auth.example.com/token',
+        },
+      },
+      // 手动端点与 authServerMetadataUrl 互斥
+      {
+        url: 'https://mcp.example.com/mcp',
+        oauth: {
+          clientId: 'c1',
+          authServerMetadataUrl: 'https://auth.example.com/.well-known/oauth-authorization-server',
+          authorizationEndpoint: 'https://auth.example.com/authorize',
+          tokenEndpoint: 'https://auth.example.com/token',
+        },
+      },
+      // issuer 仅限手动端点模式
+      {
+        url: 'https://mcp.example.com/mcp',
+        oauth: { issuer: 'https://auth.example.com' },
+      },
+      // 拒绝未支持的未知字段（如 clientRegistration）
+      {
+        url: 'https://mcp.example.com/mcp',
+        oauth: { clientRegistration: 'cimd' },
+      },
+      // stdio 不允许配置 oauth
+      {
+        command: 'npx',
+        args: ['-y', 'demo'],
+        oauth: {},
+      },
+    ]
+
+    for (const entry of cases) {
+      const dir = createPrivateDir()
+      const file = path.join(dir, 'mcp.json')
+      fs.writeFileSync(file, JSON.stringify({ version: 1, mcpServers: { bad: entry } }), { encoding: 'utf8', mode: 0o600 })
+      const store = new McpJsonConfigStore(file)
+      expect(() => store.read()).toThrowError(expect.objectContaining({ code: GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID }))
+    }
+  })
+})

@@ -12,7 +12,13 @@ import {
   serviceReleaseDirectory,
   switchServiceCommand,
 } from '../src/infrastructure/service-installation.js'
-import { applyServiceDistribution } from '../src/infrastructure/service-install-transaction.js'
+import {
+  applyServiceDistribution,
+  parseInspectServiceResponse,
+  runServiceInspect,
+  snapshotServiceForCandidate,
+} from '../src/infrastructure/service-install-transaction.js'
+import { updateError } from '../src/infrastructure/update-error.js'
 import type { SystemSettingsService } from '../src/infrastructure/system-settings-service.js'
 import { WebUpdateService } from '../src/infrastructure/web-update-service.js'
 import { writeUpdateJson } from '../src/infrastructure/web-update-state.js'
@@ -182,6 +188,148 @@ describe('service installation directory ownership and permissions', () => {
       applyServiceDistribution(record.current, { installDir, binDir }),
     ).rejects.toThrow(/命令目录.*权限为 0777.*chmod o-w/)
     expect(fs.existsSync(installDir)).toBe(false)
+  })
+})
+
+describe('cross-version service inspection delegation', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function createServiceSnapshot(dataRoot: string): NonNullable<KeikoServiceInstallTransaction['service']> {
+    return {
+      dataRoot,
+      environment: 'production',
+      host: '127.0.0.1',
+      port: 16369,
+      gatewayTokenFile: path.join(dataRoot, 'config', 'gateway-token'),
+      launchCommand: {
+        executable: path.resolve(dataRoot, '..', 'bundle', 'runtime', 'bin', 'node'),
+        args: [path.resolve(dataRoot, '..', 'bundle', 'app', 'dist', 'cli.js'), 'gateway', 'run'],
+      },
+      version: '0.4.0',
+      running: true,
+      definitionHash: DIGEST,
+      enabled: true,
+      ...(process.platform === 'linux' ? { scope: 'user' as const } : {}),
+    }
+  }
+
+  it('validates __inspect-service JSON response shape and dataRoot ownership', () => {
+    const dataRoot = path.resolve(os.tmpdir(), 'keiko-inspect-data')
+    const snapshot = createServiceSnapshot(dataRoot)
+
+    expect(parseInspectServiceResponse(JSON.stringify({ ok: true, service: snapshot }), dataRoot)).toEqual(snapshot)
+    expect(parseInspectServiceResponse(JSON.stringify({ ok: true, service: null }), dataRoot)).toBeUndefined()
+    expect(() => parseInspectServiceResponse('not-json', dataRoot)).toThrow(/不是有效 JSON/)
+    expect(() => parseInspectServiceResponse(JSON.stringify({ ok: false, service: snapshot }), dataRoot)).toThrow(/快照无效/)
+    expect(() => parseInspectServiceResponse(
+      JSON.stringify({ ok: true, service: { ...snapshot, dataRoot: path.resolve(os.tmpdir(), 'other-data') } }),
+      dataRoot,
+    )).toThrow(/数据根不匹配/)
+    expect(() => parseInspectServiceResponse(
+      JSON.stringify({ ok: true, service: { ...snapshot, definitionHash: 'not-a-sha256' } }),
+      dataRoot,
+    )).toThrow(/字段不完整/)
+  })
+
+  it('delegates post-switch verification to candidate bundle and only falls back when __inspect-service is unsupported', async () => {
+    const dataRoot = path.resolve(os.tmpdir(), 'keiko-post-switch-data')
+    const candidateRoot = path.resolve(os.tmpdir(), 'keiko-candidate-bundle')
+    const candidateSnapshot = createServiceSnapshot(dataRoot)
+    const localSnapshot = { ...candidateSnapshot, version: '0.3.4-alpha.1' }
+
+    const readLocal = vi.fn(async () => {
+      throw updateError('GATEWAY_SERVICE_INVALID', 'Custom systemd directives cannot be preserved automatically')
+    })
+    const readWithCandidate = vi.fn(async () => candidateSnapshot)
+
+    await expect(
+      snapshotServiceForCandidate(dataRoot, 'user', candidateRoot, undefined, true, { readLocal, readWithCandidate }),
+    ).resolves.toEqual(candidateSnapshot)
+    expect(readWithCandidate).toHaveBeenCalledOnce()
+    expect(readLocal).not.toHaveBeenCalled()
+
+    // 候选包不支持 __inspect-service 时才回退本地解析。
+    const legacyCandidate = vi.fn(async () => {
+      throw updateError('KEIKO_CLI_INVALID_ARGUMENTS', 'Usage: keiko gateway <prepare|install|start|stop|restart|status|uninstall|run>')
+    })
+    const workingLocal = vi.fn(async () => localSnapshot)
+    await expect(
+      snapshotServiceForCandidate(dataRoot, 'user', candidateRoot, undefined, true, {
+        readLocal: workingLocal,
+        readWithCandidate: legacyCandidate,
+      }),
+    ).resolves.toEqual(localSnapshot)
+    expect(workingLocal).toHaveBeenCalledOnce()
+
+    // 候选包返回真实配置错误时直接上抛，不静默回退。
+    const invalidCandidate = vi.fn(async () => {
+      throw updateError('GATEWAY_SERVICE_INVALID', 'Custom systemd directives cannot be preserved automatically')
+    })
+    const fallbackLocal = vi.fn(async () => localSnapshot)
+    await expect(
+      snapshotServiceForCandidate(dataRoot, 'user', candidateRoot, undefined, true, {
+        readLocal: fallbackLocal,
+        readWithCandidate: invalidCandidate,
+      }),
+    ).rejects.toThrow(/Custom systemd directives/)
+    expect(fallbackLocal).not.toHaveBeenCalled()
+  })
+
+  it('falls back to candidate inspection during recovery/rollback only when local parsing hits GATEWAY_SERVICE_INVALID', async () => {
+    const dataRoot = path.resolve(os.tmpdir(), 'keiko-recovery-data')
+    const candidateRoot = path.resolve(os.tmpdir(), 'keiko-candidate-bundle')
+    const candidateSnapshot = createServiceSnapshot(dataRoot)
+
+    const localInvalid = vi.fn(async () => {
+      throw updateError('GATEWAY_SERVICE_INVALID', 'Custom systemd directives cannot be preserved automatically')
+    })
+    const readWithCandidate = vi.fn(async () => candidateSnapshot)
+    await expect(
+      snapshotServiceForCandidate(dataRoot, 'user', candidateRoot, undefined, false, {
+        readLocal: localInvalid,
+        readWithCandidate,
+      }),
+    ).resolves.toEqual(candidateSnapshot)
+    expect(localInvalid).toHaveBeenCalledOnce()
+    expect(readWithCandidate).toHaveBeenCalledOnce()
+
+    // 候选包无 __inspect-service 时保留本地原始错误。
+    const legacyCandidate = vi.fn(async () => {
+      throw updateError('KEIKO_CLI_INVALID_ARGUMENTS', 'Usage: keiko gateway <prepare|install|start|stop|restart|status|uninstall|run>')
+    })
+    await expect(
+      snapshotServiceForCandidate(dataRoot, 'user', candidateRoot, undefined, false, {
+        readLocal: localInvalid,
+        readWithCandidate: legacyCandidate,
+      }),
+    ).rejects.toThrow(/Custom systemd directives/)
+
+    // 非 GATEWAY_SERVICE_INVALID 错误（如归属冲突）直接上抛，不委派候选包。
+    const localConflict = vi.fn(async () => {
+      throw updateError('GATEWAY_SERVICE_CONFLICT', 'Gateway service uses another data directory')
+    })
+    const unusedCandidate = vi.fn(async () => candidateSnapshot)
+    await expect(
+      snapshotServiceForCandidate(dataRoot, 'user', candidateRoot, undefined, false, {
+        readLocal: localConflict,
+        readWithCandidate: unusedCandidate,
+      }),
+    ).rejects.toThrow(/another data directory/)
+    expect(unusedCandidate).not.toHaveBeenCalled()
+  })
+
+  it('validates __inspect-service CLI arguments strictly', async () => {
+    await expect(
+      runServiceInspect(['__inspect-service', '--data-root', 'relative/path', '--json']),
+    ).rejects.toMatchObject({ code: 'KEIKO_CLI_INVALID_ARGUMENTS' })
+    await expect(
+      runServiceInspect(['__inspect-service', '--data-root', path.resolve(os.tmpdir(), 'data')]),
+    ).rejects.toMatchObject({ code: 'KEIKO_CLI_INVALID_ARGUMENTS' })
+    await expect(
+      runServiceInspect(['__inspect-service', '--data-root', path.resolve(os.tmpdir(), 'data'), '--unknown', '1', '--json']),
+    ).rejects.toMatchObject({ code: 'KEIKO_CLI_INVALID_ARGUMENTS' })
   })
 })
 

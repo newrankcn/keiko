@@ -185,6 +185,11 @@ export const GATEWAY_HTTP_ERRORS = {
   MCP_PROTOCOL_ERROR: { code: 50919, status: 502, message: 'MCP 协议响应不合法' },
   MCP_TIMEOUT: { code: 50920, status: 504, message: 'MCP 请求超时' },
   MCP_RESULT_UNSUPPORTED: { code: 50921, status: 502, message: 'MCP 返回不支持的结果类型' },
+  MCP_AUTH_REQUIRED: { code: 50922, status: 502, message: 'MCP Server 需要认证或 OAuth 登录授权' },
+  MCP_OAUTH_FAILED: { code: 50923, status: 502, message: 'MCP OAuth 授权或令牌刷新失败' },
+  MCP_OAUTH_FLOW_NOT_FOUND: { code: 50924, status: 404, message: 'MCP OAuth 授权会话不存在或已过期' },
+  MCP_OAUTH_FLOW_CONFLICT: { code: 50925, status: 409, message: 'MCP OAuth 授权会话状态冲突' },
+  MCP_OAUTH_CALLBACK_INVALID: { code: 50926, status: 400, message: 'MCP OAuth 回调地址无效或与当前授权会话不匹配' },
   // 51000–51099：扩展
   EXTENSION_NOT_FOUND: { code: 51001, status: 404, message: '扩展不存在' },
   EXTENSION_METHOD_NOT_FOUND: { code: 51002, status: 404, message: '扩展贡献不存在' },

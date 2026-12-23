@@ -1,18 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { createUuid } from '../../ui/uuid.js'
 import type {
+  McpOAuthFlowView,
   McpServerView,
+  UpdateMcpServerInput,
 } from '@keiko/protocol/gateway'
 import type {
+  McpOAuthStateSummary,
+  McpOAuthTransportConfig,
   McpProtocolMode,
   McpToolDescriptor,
   McpTransportConfig,
 } from '@keiko/protocol/domain'
 import {
   AlertTriangle,
+  ChevronDown,
+  ChevronRight,
   Eye,
   EyeOff,
   Globe,
+  KeyRound,
+  LogOut,
   Pencil,
   Plus,
   Power,
@@ -38,12 +46,15 @@ import {
 import {
   createMcpServer,
   deleteMcpServer,
+  disconnectMcpOAuth,
   discoverMcpTools,
   listMcpServers,
   listMcpTools,
+  startMcpOAuth,
   testMcpServer,
   updateMcpServer,
 } from '../../models/gateway/api.js'
+import { McpOAuthDialog } from './McpOAuthDialog.js'
 import { toast } from 'sonner'
 
 export interface McpSettingsViewProps {
@@ -77,6 +88,7 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
   const [tools, setTools] = useState<McpToolDescriptor[]>([])
   const [busy, setBusy] = useState(false)
   const [serverEditor, setServerEditor] = useState<McpServerEditor | null>(null)
+  const [oauthSession, setOauthSession] = useState<{ server: McpServerView; flow: McpOAuthFlowView } | null>(null)
 
   const selected = useMemo(
     () => servers.find((server) => server.id === selectedId) ?? servers[0],
@@ -124,20 +136,22 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
     )
   }, [servers, searchQuery])
 
-  const runBusy = async (operation: () => Promise<void>) => {
+  /** 执行操作期间维护设置页的忙碌状态，失败时提示并重新加载服务列表。 */
+  const runBusy = useCallback(async (operation: () => Promise<void>) => {
     setBusy(true)
     try {
       await operation()
     } catch (error) {
+      const code = (error as { code?: string }).code
       const raw = error instanceof Error ? error.message : String(error)
-      toast.error(formatMcpErrorMessage(raw))
+      toast.error(formatMcpErrorMessage(raw, code))
       await refreshServers().catch(() => undefined)
     } finally {
       setBusy(false)
     }
-  }
+  }, [refreshServers])
 
-  const handleServerSaved = (server: McpServerView) => {
+  const handleServerSaved = useCallback((server: McpServerView) => {
     setServers((current) => {
       const index = current.findIndex((item) => item.id === server.id)
       if (index < 0) return [...current, server]
@@ -146,6 +160,60 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
       return next
     })
     setSelectedId(server.id)
+  }, [])
+
+  const startOAuth = useCallback(async (target: McpServerView) => {
+    await runBusy(async () => {
+      const result = await startMcpOAuth(target.id)
+      handleServerSaved(result.server)
+      if (result.kind === 'authorized') {
+        toast.success('OAuth 令牌已自动刷新')
+        try {
+          const discovered = await discoverMcpTools(target.id)
+          setTools(discovered.tools)
+          await refreshServers()
+        } catch {
+          await refreshServers()
+        }
+        return
+      }
+      if (result.flow) {
+        if (result.flow.authorizationUrl) {
+          window.open(result.flow.authorizationUrl, '_blank', 'noopener,noreferrer')
+        }
+        setOauthSession({ server: result.server, flow: result.flow })
+      }
+    })
+  }, [handleServerSaved, refreshServers, runBusy])
+
+  const handleOAuthCompleted = useCallback(async (authorizedServer: McpServerView) => {
+    setOauthSession(null)
+    handleServerSaved(authorizedServer)
+    toast.success(`「${authorizedServer.id}」OAuth 授权成功`)
+    try {
+      const discovered = await discoverMcpTools(authorizedServer.id)
+      setTools(discovered.tools)
+      await refreshServers()
+      if (discovered.warnings.length > 0) {
+        toast.warning(`已发现 ${discovered.tools.length} 个 Tool，存在告警`)
+      } else {
+        toast.success(`已自动发现 ${discovered.tools.length} 个 Tool`)
+      }
+    } catch (error) {
+      await refreshServers().catch(() => undefined)
+      const message = error instanceof Error ? error.message : String(error)
+      toast.warning(`OAuth 已授权，但自动探测 Tool 失败：${formatMcpErrorMessage(message)}`)
+    }
+  }, [handleServerSaved, refreshServers])
+
+  const disconnectOAuth = async () => {
+    if (!selected) return
+    if (!window.confirm(`确认断开「${selected.id}」的 OAuth 授权？本地保存的令牌将被清除，需重新授权后才可继续调用。`)) return
+    await runBusy(async () => {
+      const result = await disconnectMcpOAuth(selected.id)
+      handleServerSaved(result.server)
+      toast.success('OAuth 授权已断开')
+    })
   }
 
   const clearCredentials = async () => {
@@ -294,11 +362,26 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
                   }`}
                 >
                   <div className="min-w-0 flex-1 pr-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5">
                       <span className="truncate text-[13px] font-semibold">{server.id}</span>
                       {!server.enabled && (
-                        <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                        <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
                           已禁用
+                        </span>
+                      )}
+                      {server.oauth?.status === 'authorization_required' && (
+                        <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+                          需授权
+                        </span>
+                      )}
+                      {server.oauth?.status === 'authorizing' && (
+                        <span className="shrink-0 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] text-blue-700 dark:text-blue-300">
+                          授权中
+                        </span>
+                      )}
+                      {server.oauth?.status === 'authorized' && (
+                        <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                          OAuth
                         </span>
                       )}
                     </div>
@@ -355,6 +438,22 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-2">
+                {selected.oauth?.supported && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className={`h-8 gap-1.5 text-xs ${
+                      selected.oauth.status === 'authorization_required'
+                        ? 'border-amber-500/50 text-amber-700 hover:bg-amber-500/10 dark:text-amber-300'
+                        : 'text-foreground hover:text-primary'
+                    }`}
+                    onClick={() => void startOAuth(selected)}
+                    disabled={busy}
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    {selected.oauth.status === 'authorized' ? '重新授权' : 'OAuth 授权'}
+                  </Button>
+                )}
                 <Button
                   variant="outline"
                   size="sm"
@@ -422,8 +521,115 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
                       {selected.hasCredentials ? '已配置' : '未配置'}
                     </span>
                   </div>
+                  {selected.transport.type === 'streamable-http' && (
+                    <div>
+                      <span className="text-muted-foreground">OAuth 状态：</span>
+                      <span className="font-medium ml-1">
+                        {formatOAuthStatus(selected.oauth)}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
+
+              {/* 1.5 OAuth 2.1 授权状态卡片 */}
+              {selected.oauth?.supported &&
+                (selected.oauth.configured ||
+                  selected.oauth.hasTokens ||
+                  selected.oauth.status === 'authorization_required' ||
+                  selected.oauth.status === 'authorizing') && (
+                <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+                    <div>
+                      <h3 className="text-[13px] font-semibold text-foreground">OAuth 2.1 授权</h3>
+                      <p className="text-[11px] text-muted-foreground">
+                        使用本机回环回调与 PKCE 安全完成授权，远程场景支持粘贴回调 URL 手动换码
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant={selected.oauth.status === 'authorization_required' ? 'default' : 'outline'}
+                        size="sm"
+                        className="h-7 gap-1.5 text-[11px]"
+                        onClick={() => void startOAuth(selected)}
+                        disabled={busy}
+                      >
+                        <KeyRound className="h-3 w-3" />
+                        {selected.oauth.status === 'authorized' ? '重新授权' : 'OAuth 登录授权'}
+                      </Button>
+                      {(selected.oauth.hasTokens || selected.oauth.status === 'authorized') && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-7 gap-1 text-[11px] text-destructive hover:text-destructive"
+                          onClick={disconnectOAuth}
+                          disabled={busy}
+                        >
+                          <LogOut className="h-3 w-3" />
+                          断开授权
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  {selected.oauth.lastError && (
+                    <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-[12px] text-amber-900 dark:text-amber-200">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <span className="break-words">{selected.oauth.lastError}</span>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 shrink-0 text-xs border-amber-500/40 bg-background hover:bg-amber-500/20"
+                        onClick={() => void startOAuth(selected)}
+                        disabled={busy}
+                      >
+                        立即授权
+                      </Button>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[12px]">
+                    <div>
+                      <span className="text-muted-foreground">授权状态：</span>
+                      <span className="font-medium ml-1">{formatOAuthStatus(selected.oauth)}</span>
+                    </div>
+                    <div>
+                      <span className="text-muted-foreground">后台自动刷新：</span>
+                      <span className="font-medium ml-1 text-foreground">
+                        {selected.oauth.hasRefreshToken ? '支持（已持有 Refresh Token）' : '否'}
+                      </span>
+                    </div>
+                    {selected.oauth.expiresAt && (
+                      <div>
+                        <span className="text-muted-foreground">令牌过期时间：</span>
+                        <span className="font-mono text-[11px] ml-1 text-foreground">
+                          {new Date(selected.oauth.expiresAt).toLocaleString()}
+                        </span>
+                      </div>
+                    )}
+                    {selected.oauth.hasClientSecret && (
+                      <div>
+                        <span className="text-muted-foreground">Client Secret：</span>
+                        <span className="font-medium ml-1 text-emerald-600 dark:text-emerald-400">已安全保存</span>
+                      </div>
+                    )}
+                    {selected.oauth.issuer && (
+                      <div className="md:col-span-2 break-all">
+                        <span className="text-muted-foreground">Issuer：</span>
+                        <code className="font-mono text-[11px] ml-1 text-foreground">{selected.oauth.issuer}</code>
+                      </div>
+                    )}
+                    {selected.oauth.scope && (
+                      <div className="md:col-span-2 break-all">
+                        <span className="text-muted-foreground">已授予 Scope：</span>
+                        <code className="font-mono text-[11px] ml-1 text-foreground">{selected.oauth.scope}</code>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* 2. 传输连接配置概览 */}
               <div className="rounded-lg border border-border bg-card p-4 space-y-3">
@@ -597,9 +803,24 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
         onOpenChange={(open) => !open && setServerEditor(null)}
         onSaved={handleServerSaved}
       />
+
+      {/* OAuth 2.1 授权交互弹窗（支持本机自动回调与手动粘贴回调 URL） */}
+      <McpOAuthDialog
+        server={oauthSession?.server ?? null}
+        flow={oauthSession?.flow ?? null}
+        onClose={() => setOauthSession(null)}
+        onCompleted={handleOAuthCompleted}
+        onRetry={(target) => {
+          setOauthSession(null)
+          void startOAuth(target)
+        }}
+        onServerUpdated={handleServerSaved}
+      />
     </div>
   )
 }
+
+type OAuthDiscoveryMode = 'auto' | 'metadata' | 'manual'
 
 /** MCP Server 新增与编辑弹窗组件 */
 function McpDialog({
@@ -618,6 +839,22 @@ function McpDialog({
   const [endpoint, setEndpoint] = useState('https://')
   const [args, setArgs] = useState('')
   const [variables, setVariables] = useState<McpVariableItem[]>([])
+  const [oauthEnabled, setOAuthEnabled] = useState(false)
+  const [oauthAdvancedOpen, setOAuthAdvancedOpen] = useState(false)
+  const [oauthClientId, setOAuthClientId] = useState('')
+  const [oauthClientSecret, setOAuthClientSecret] = useState('')
+  const [oauthHasExistingSecret, setOAuthHasExistingSecret] = useState(false)
+  const [oauthClearSecret, setOAuthClearSecret] = useState(false)
+  const [showOAuthSecret, setShowOAuthSecret] = useState(false)
+  const [oauthScope, setOAuthScope] = useState('')
+  const [oauthCallbackUrl, setOAuthCallbackUrl] = useState('')
+  const [oauthCallbackPort, setOAuthCallbackPort] = useState('')
+  const [oauthClientName, setOAuthClientName] = useState('')
+  const [oauthDiscoveryMode, setOAuthDiscoveryMode] = useState<OAuthDiscoveryMode>('auto')
+  const [oauthMetadataUrl, setOAuthMetadataUrl] = useState('')
+  const [oauthAuthEndpoint, setOAuthAuthEndpoint] = useState('')
+  const [oauthTokenEndpoint, setOAuthTokenEndpoint] = useState('')
+  const [oauthIssuer, setOAuthIssuer] = useState('')
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
@@ -629,6 +866,22 @@ function McpDialog({
       setEndpoint('https://')
       setArgs('')
       setVariables([])
+      setOAuthEnabled(false)
+      setOAuthAdvancedOpen(false)
+      setOAuthClientId('')
+      setOAuthClientSecret('')
+      setOAuthHasExistingSecret(false)
+      setOAuthClearSecret(false)
+      setShowOAuthSecret(false)
+      setOAuthScope('')
+      setOAuthCallbackUrl('')
+      setOAuthCallbackPort('')
+      setOAuthClientName('')
+      setOAuthDiscoveryMode('auto')
+      setOAuthMetadataUrl('')
+      setOAuthAuthEndpoint('')
+      setOAuthTokenEndpoint('')
+      setOAuthIssuer('')
     } else {
       const server = editor.server
       setType(server.transport.type)
@@ -649,6 +902,37 @@ function McpDialog({
           showPlaintext: false,
         })),
       )
+      const oauth = server.transport.type === 'streamable-http' ? server.transport.oauth : undefined
+      const hasOAuth = oauth !== undefined
+      setOAuthEnabled(hasOAuth)
+      setOAuthClientId(oauth?.clientId ?? '')
+      setOAuthClientSecret('')
+      setOAuthHasExistingSecret(Boolean(server.oauth?.hasClientSecret))
+      setOAuthClearSecret(false)
+      setShowOAuthSecret(false)
+      setOAuthScope(oauth?.scope ?? '')
+      setOAuthCallbackUrl(oauth?.callbackUrl ?? '')
+      setOAuthCallbackPort(oauth?.callbackPort !== undefined ? String(oauth.callbackPort) : '')
+      setOAuthClientName(oauth?.clientName ?? '')
+      const mode: OAuthDiscoveryMode = oauth?.authorizationEndpoint && oauth?.tokenEndpoint
+        ? 'manual'
+        : oauth?.authServerMetadataUrl
+          ? 'metadata'
+          : 'auto'
+      setOAuthDiscoveryMode(mode)
+      setOAuthMetadataUrl(oauth?.authServerMetadataUrl ?? '')
+      setOAuthAuthEndpoint(oauth?.authorizationEndpoint ?? '')
+      setOAuthTokenEndpoint(oauth?.tokenEndpoint ?? '')
+      setOAuthIssuer(oauth?.issuer ?? '')
+      setOAuthAdvancedOpen(Boolean(
+        oauth?.clientId ||
+        server.oauth?.hasClientSecret ||
+        oauth?.scope ||
+        oauth?.callbackUrl ||
+        oauth?.callbackPort !== undefined ||
+        oauth?.clientName ||
+        mode !== 'auto',
+      ))
     }
   }, [editor])
 
@@ -730,6 +1014,61 @@ function McpDialog({
       return
     }
 
+    let oauthConfig: McpOAuthTransportConfig | undefined
+    const cleanOAuthSecret = oauthClientSecret.trim()
+    if (type === 'streamable-http' && oauthEnabled) {
+      if (normalizedKeys.includes('authorization')) {
+        toast.error('开启 OAuth 认证时，不能同时配置静态 Authorization Header')
+        return
+      }
+      const nextOAuth: McpOAuthTransportConfig = {}
+      const cleanClientId = oauthClientId.trim()
+      if (cleanClientId) nextOAuth.clientId = cleanClientId
+      if (cleanOAuthSecret && !cleanClientId) {
+        toast.error('填写 Client Secret 前必须先填写预注册 Client ID')
+        return
+      }
+      const cleanScope = oauthScope.trim()
+      if (cleanScope) nextOAuth.scope = cleanScope
+      const cleanCallbackUrl = oauthCallbackUrl.trim()
+      if (cleanCallbackUrl) nextOAuth.callbackUrl = cleanCallbackUrl
+      const cleanCallbackPort = oauthCallbackPort.trim()
+      if (cleanCallbackPort) {
+        const parsedPort = Number(cleanCallbackPort)
+        if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+          toast.error('回调端口必须是 1 到 65535 之间的整数')
+          return
+        }
+        nextOAuth.callbackPort = parsedPort
+      }
+      const cleanClientName = oauthClientName.trim()
+      if (cleanClientName) nextOAuth.clientName = cleanClientName
+      if (oauthDiscoveryMode === 'metadata') {
+        const cleanMetadata = oauthMetadataUrl.trim()
+        if (!cleanMetadata) {
+          toast.error('请选择自动发现或填写授权服务器元数据 URL')
+          return
+        }
+        nextOAuth.authServerMetadataUrl = cleanMetadata
+      } else if (oauthDiscoveryMode === 'manual') {
+        const cleanAuthEp = oauthAuthEndpoint.trim()
+        const cleanTokenEp = oauthTokenEndpoint.trim()
+        if (!cleanClientId) {
+          toast.error('手动填写 OAuth 端点模式需要同时填写预注册 Client ID')
+          return
+        }
+        if (!cleanAuthEp || !cleanTokenEp) {
+          toast.error('手动端点模式需要同时填写授权端点（Authorization Endpoint）与令牌端点（Token Endpoint）')
+          return
+        }
+        nextOAuth.authorizationEndpoint = cleanAuthEp
+        nextOAuth.tokenEndpoint = cleanTokenEp
+        const cleanIssuer = oauthIssuer.trim()
+        if (cleanIssuer) nextOAuth.issuer = cleanIssuer
+      }
+      oauthConfig = nextOAuth
+    }
+
     setSaving(true)
     try {
       const keys = validVars.map((v) => v.key)
@@ -748,6 +1087,7 @@ function McpDialog({
               url: cleanEndpoint,
               headerKeys: keys,
               ...protocolOption,
+              ...(oauthConfig !== undefined ? { oauth: oauthConfig } : {}),
             }
 
       if (!editing) {
@@ -757,17 +1097,22 @@ function McpDialog({
           transport: newTransport,
         })
 
-        if (keys.length > 0) {
-          const credentials: Record<string, string> = {}
-          for (const v of validVars) {
-            if (v.value) credentials[v.key] = v.value
-          }
-          if (Object.keys(credentials).length > 0) {
-            server = await updateMcpServer(server.id, {
-              expectedVersion: server.version,
-              credentials,
-            })
-          }
+        const credentials: Record<string, string> = {}
+        for (const v of validVars) {
+          if (v.value) credentials[v.key] = v.value
+        }
+        const secretPayload: Omit<UpdateMcpServerInput, 'expectedVersion'> = {}
+        if (keys.length > 0 && Object.keys(credentials).length > 0) {
+          secretPayload.credentials = credentials
+        }
+        if (oauthConfig?.clientId && cleanOAuthSecret) {
+          secretPayload.oauthClientSecret = cleanOAuthSecret
+        }
+        if (Object.keys(secretPayload).length > 0) {
+          server = await updateMcpServer(server.id, {
+            expectedVersion: server.version,
+            ...secretPayload,
+          })
         }
 
         onSaved(server)
@@ -791,16 +1136,23 @@ function McpDialog({
             credentialUpdates[v.key] = v.value
           }
         }
-
+        const secretPayload: Omit<UpdateMcpServerInput, 'expectedVersion'> = {}
         if (keys.length === 0 && editing.hasCredentials) {
-          currentServer = await updateMcpServer(editing.id, {
-            expectedVersion: currentServer.version,
-            credentials: null,
-          })
+          secretPayload.credentials = null
         } else if (Object.keys(credentialUpdates).length > 0) {
+          secretPayload.credentials = credentialUpdates
+        }
+        if (oauthConfig?.clientId) {
+          if (cleanOAuthSecret) {
+            secretPayload.oauthClientSecret = cleanOAuthSecret
+          } else if (oauthClearSecret && oauthHasExistingSecret) {
+            secretPayload.oauthClientSecret = null
+          }
+        }
+        if (Object.keys(secretPayload).length > 0) {
           currentServer = await updateMcpServer(editing.id, {
             expectedVersion: currentServer.version,
-            credentials: credentialUpdates,
+            ...secretPayload,
           })
         }
 
@@ -926,6 +1278,225 @@ function McpDialog({
               默认先执行 initialize 并在被拒时自动回退无状态协议；对同时支持两版的 Server 可显式固定 2026-07-28。
             </p>
           </div>
+
+          {type === 'streamable-http' && (
+            <div className="rounded-lg border border-border bg-secondary/20 p-3 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <label htmlFor="mcp-oauth-enabled" className="text-[12px] font-medium text-foreground block">
+                    启用 OAuth 2.1 认证
+                  </label>
+                  <p className="mt-0.5 text-[10px] text-muted-foreground">
+                    支持 RFC 9728 / 8414 自动发现与动态客户端注册（DCR），多数远程服务直接勾选保存后即可授权；不可与静态 Authorization Header 同时使用。
+                  </p>
+                </div>
+                <input
+                  id="mcp-oauth-enabled"
+                  type="checkbox"
+                  checked={oauthEnabled}
+                  onChange={(event) => setOAuthEnabled(event.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-input accent-primary"
+                />
+              </div>
+
+              {oauthEnabled && (
+                <div className="border-t border-border/60 pt-2.5 space-y-3">
+                  <button
+                    type="button"
+                    onClick={() => setOAuthAdvancedOpen((open) => !open)}
+                    className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                  >
+                    {oauthAdvancedOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                    <span>高级 OAuth 配置（预注册客户端 / 自定义端点，可选）</span>
+                  </button>
+
+                  {oauthAdvancedOpen && (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="text-[11px] font-medium text-foreground mb-1 block">
+                            Client ID（可选）
+                          </label>
+                          <Input
+                            placeholder="留空则使用 DCR 动态注册"
+                            value={oauthClientId}
+                            onChange={(e) => setOAuthClientId(e.target.value)}
+                            className="h-8 font-mono text-[12px]"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[11px] font-medium text-foreground mb-1 block">
+                            Client Secret（可选，需先填 Client ID）
+                          </label>
+                          <div className="relative">
+                            <Input
+                              type={showOAuthSecret ? 'text' : 'password'}
+                              autoComplete="off"
+                              disabled={!oauthClientId.trim() || oauthClearSecret}
+                              placeholder={
+                                oauthClearSecret
+                                  ? '保存时将清除已保存的 Client Secret'
+                                  : oauthHasExistingSecret
+                                    ? '已安全保存（留空保持不变）'
+                                    : '公开客户端可留空'
+                              }
+                              value={oauthClientSecret}
+                              onChange={(e) => setOAuthClientSecret(e.target.value)}
+                              className="h-8 pr-8 font-mono text-[12px]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowOAuthSecret((v) => !v)}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                              tabIndex={-1}
+                              title={showOAuthSecret ? '隐藏明文' : '显示明文'}
+                            >
+                              {showOAuthSecret ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                            </button>
+                          </div>
+                          {oauthHasExistingSecret && oauthClientId.trim() && (
+                            <label className="mt-1 flex items-center gap-1.5 text-[10px] text-muted-foreground">
+                              <input
+                                type="checkbox"
+                                checked={oauthClearSecret}
+                                onChange={(e) => {
+                                  setOAuthClearSecret(e.target.checked)
+                                  if (e.target.checked) setOAuthClientSecret('')
+                                }}
+                                className="h-3 w-3 accent-destructive"
+                              />
+                              清除已保存的 Client Secret
+                            </label>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="text-[11px] font-medium text-foreground mb-1 block">
+                            Scope（空格分隔，可选）
+                          </label>
+                          <Input
+                            placeholder="如 read write offline_access"
+                            value={oauthScope}
+                            onChange={(e) => setOAuthScope(e.target.value)}
+                            className="h-8 font-mono text-[12px]"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[11px] font-medium text-foreground mb-1 block">
+                            客户端名称（DCR 可选）
+                          </label>
+                          <Input
+                            placeholder="默认 Keiko"
+                            value={oauthClientName}
+                            onChange={(e) => setOAuthClientName(e.target.value)}
+                            className="h-8 text-[12px]"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="text-[11px] font-medium text-foreground mb-1 block">
+                            回调 URI（仅限本机回环，可选）
+                          </label>
+                          <Input
+                            placeholder="http://127.0.0.1:8080/callback"
+                            value={oauthCallbackUrl}
+                            onChange={(e) => setOAuthCallbackUrl(e.target.value)}
+                            className="h-8 font-mono text-[12px]"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[11px] font-medium text-foreground mb-1 block">
+                            固定回调端口（1–65535，可选）
+                          </label>
+                          <Input
+                            type="number"
+                            min={1}
+                            max={65535}
+                            placeholder="留空自动分配"
+                            value={oauthCallbackPort}
+                            onChange={(e) => setOAuthCallbackPort(e.target.value)}
+                            className="h-8 font-mono text-[12px]"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="text-[11px] font-medium text-foreground mb-1 block">
+                          授权端点发现方式
+                        </label>
+                        <select
+                          aria-label="OAuth 授权端点发现方式"
+                          value={oauthDiscoveryMode}
+                          onChange={(e) => setOAuthDiscoveryMode(e.target.value as OAuthDiscoveryMode)}
+                          className="h-8 w-full rounded-md border border-input bg-background px-2 text-[12px] outline-none focus:ring-2 focus:ring-ring"
+                        >
+                          <option value="auto">自动发现（默认，RFC 9728 / RFC 8414）</option>
+                          <option value="metadata">自定义元数据 URL（authServerMetadataUrl）</option>
+                          <option value="manual">手动填写端点（无 .well-known 自动发现）</option>
+                        </select>
+                      </div>
+
+                      {oauthDiscoveryMode === 'metadata' && (
+                        <div>
+                          <label className="text-[11px] font-medium text-foreground mb-1 block">
+                            授权服务器元数据 URL
+                          </label>
+                          <Input
+                            placeholder="https://auth.example.com/.well-known/oauth-authorization-server"
+                            value={oauthMetadataUrl}
+                            onChange={(e) => setOAuthMetadataUrl(e.target.value)}
+                            className="h-8 font-mono text-[12px]"
+                          />
+                        </div>
+                      )}
+
+                      {oauthDiscoveryMode === 'manual' && (
+                        <div className="space-y-2.5 rounded-md border border-border/70 bg-background/60 p-2.5">
+                          <div>
+                            <label className="text-[11px] font-medium text-foreground mb-1 block">
+                              授权端点 (Authorization Endpoint)
+                            </label>
+                            <Input
+                              placeholder="https://github.com/login/oauth/authorize"
+                              value={oauthAuthEndpoint}
+                              onChange={(e) => setOAuthAuthEndpoint(e.target.value)}
+                              className="h-8 font-mono text-[12px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[11px] font-medium text-foreground mb-1 block">
+                              令牌端点 (Token Endpoint)
+                            </label>
+                            <Input
+                              placeholder="https://github.com/login/oauth/access_token"
+                              value={oauthTokenEndpoint}
+                              onChange={(e) => setOAuthTokenEndpoint(e.target.value)}
+                              className="h-8 font-mono text-[12px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[11px] font-medium text-foreground mb-1 block">
+                              Issuer（可选，用于 RFC 9207 iss 校验）
+                            </label>
+                            <Input
+                              placeholder="默认取授权端点 origin"
+                              value={oauthIssuer}
+                              onChange={(e) => setOAuthIssuer(e.target.value)}
+                              className="h-8 font-mono text-[12px]"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -1063,8 +1634,35 @@ function formatConnectionStatus(status?: string) {
   }
 }
 
+/** 格式化 MCP OAuth 状态标签 */
+function formatOAuthStatus(oauth?: McpOAuthStateSummary) {
+  if (!oauth || !oauth.supported) {
+    return <span className="text-muted-foreground">不适用（静态认证头）</span>
+  }
+  switch (oauth.status) {
+    case 'authorized':
+      return <span className="text-emerald-600 dark:text-emerald-400">已授权</span>
+    case 'authorizing':
+      return <span className="text-blue-600 dark:text-blue-400">授权中</span>
+    case 'authorization_required':
+      return <span className="text-amber-600 dark:text-amber-400">待授权</span>
+    case 'not_configured':
+    default:
+      return <span className="text-muted-foreground">未配置</span>
+  }
+}
+
 /** 将 Gateway MCP 错误转换为通俗易懂的中文指引 */
-function formatMcpErrorMessage(message: string): string {
+function formatMcpErrorMessage(message: string, code?: string): string {
+  if (code === 'MCP_AUTH_REQUIRED' || message.includes('需要 OAuth 登录授权') || message.includes('需要认证或 OAuth')) {
+    return '该 MCP 服务需要 OAuth 登录授权，请点击顶部「OAuth 授权」完成登录'
+  }
+  if (code === 'MCP_OAUTH_CALLBACK_INVALID') {
+    return `OAuth 回调地址校验失败：${message}`
+  }
+  if (code === 'MCP_OAUTH_FAILED') {
+    return `OAuth 授权失败：${message}`
+  }
   if (message.includes('MCP tool discovery is required')) {
     return '启用服务前必须先完成 Tool 探测，请点击「刷新 Tool」或「立即探测」'
   }

@@ -13,6 +13,6 @@ export interface SessionInputRuntimePort {
   release(runId: string, inputRef: string): Promise<void>
   /** 准备阶段退出也可能解除占用；只唤醒，不在回调中访问存储。 */
   available(sessionId: string): void
-  /** 执行器和全部投影退出后唤醒；停机期间只收口未送达引导，不新建 Run。 */
-  settled(sessionId: string, runId: string): Promise<void>
+  /** 执行器和全部投影退出后唤醒；优雅停机期间可释放未交付项而不暂停队列，不新建 Run。 */
+  settled(sessionId: string, runId: string, options?: { readonly shutdown?: boolean }): Promise<void>
 }

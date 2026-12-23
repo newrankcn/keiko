@@ -151,6 +151,8 @@ export const runs = sqliteTable(
     uniqueIndex('idx_runs_active_session')
       .on(table.sessionId)
       .where(sql`${table.status} in ('pending', 'running', 'waiting_approval', 'waiting_input', 'interrupted', 'cancelling')`),
+    // 会话对话分页与最新 Run 定位按创建时间与主键排序，避免随会话增长全表扫描排序。
+    index('idx_runs_session_created').on(table.sessionId, table.createdAt, table.id),
   ],
 )
 
@@ -298,5 +300,8 @@ export const runEvents = sqliteTable(
     // 统一队列按会话补扫，只索引待处理的输入，避免扫描历史模型事件。
     index('idx_run_events_pending_inputs').on(table.sessionId, table.id)
       .where(sql`${table.type} IN ('session.input.queued', 'session.input.dispatching')`),
+    // 执行上下文读取与最新 Pi Entry 定位仅扫描原生记录，跳过高频流式 delta 行。
+    index('idx_run_events_pi_entries').on(table.sessionId, table.id)
+      .where(sql`${table.entryId} IS NOT NULL`),
   ],
 )

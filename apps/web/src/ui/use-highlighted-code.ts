@@ -34,8 +34,70 @@ const SHIKI_THEMES: Record<ResolvedTheme, string> = {
   dark: 'github-dark-default',
 }
 
+/** 有界 LRU 缓存上限，既让屏外代码块重挂载同步命中零闪烁，又防止长会话常驻海量 token 对象。 */
+const MAX_CACHE_ENTRIES = 160
+const MAX_CACHE_COST = 40_000
+const MAX_CACHEABLE_CODE_LENGTH = 32 * 1024
+const CHARS_PER_COST_UNIT = 64
+
+interface CachedHighlight {
+  readonly cost: number
+  readonly lines: ThemedToken[][]
+}
+
 let highlighter: Promise<HighlighterCore> | undefined
 const loadedLanguages = new Map<Language, Promise<HighlighterCore>>()
+const highlightCache = new Map<string, CachedHighlight>()
+let highlightCacheCost = 0
+
+function makeCacheKey(grammar: Language, theme: ResolvedTheme, code: string): string {
+  return `${grammar}:${theme}\n${code}`
+}
+
+function estimateHighlightCost(code: string, lines: readonly ThemedToken[][]): number {
+  let cost = lines.length + Math.ceil(code.length / CHARS_PER_COST_UNIT)
+  for (const row of lines) cost += row.length
+  return cost
+}
+
+/** 读取并刷新高亮结果 LRU 热度；命中可直接同步渲染。 */
+export function readCachedHighlight(key: string): ThemedToken[][] | undefined {
+  const entry = highlightCache.get(key)
+  if (!entry) return undefined
+  highlightCache.delete(key)
+  highlightCache.set(key, entry)
+  return entry.lines
+}
+
+/** 写入有界 LRU 高亮缓存；超大代码块跳过缓存，超出条目数或 token 成本上限时按最久未用淘汰。 */
+export function writeCachedHighlight(key: string, code: string, lines: ThemedToken[][]): void {
+  if (code.length > MAX_CACHEABLE_CODE_LENGTH) return
+  const previous = highlightCache.get(key)
+  if (previous) {
+    highlightCache.delete(key)
+    highlightCacheCost -= previous.cost
+  }
+  const cost = estimateHighlightCost(code, lines)
+  if (cost > MAX_CACHE_COST) return
+  highlightCache.set(key, { cost, lines })
+  highlightCacheCost += cost
+  while (
+    (highlightCacheCost > MAX_CACHE_COST || highlightCache.size > MAX_CACHE_ENTRIES) &&
+    highlightCache.size > 1
+  ) {
+    const oldestKey = highlightCache.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = highlightCache.get(oldestKey)
+    highlightCache.delete(oldestKey)
+    if (oldest) highlightCacheCost -= oldest.cost
+  }
+}
+
+/** 清空模块级高亮 LRU 缓存，供单测隔离用例状态。 */
+export function clearHighlightCache(): void {
+  highlightCache.clear()
+  highlightCacheCost = 0
+}
 
 function loadHighlighter(language: Language): Promise<HighlighterCore> {
   highlighter ??= Promise.all([import('shiki/core'), import('shiki/engine/javascript')])
@@ -60,32 +122,41 @@ function loadHighlighter(language: Language): Promise<HighlighterCore> {
   return loading
 }
 
-/** 等待围栏闭合后按语言与当前明暗主题异步高亮，过长或不支持的源码保留纯文本。 */
+/** 等待围栏闭合后按语言与当前明暗主题异步高亮；优先同步命中 LRU 缓存，过长或不支持的源码保留纯文本。 */
 export function useHighlightedCode(code: string, language?: string): ThemedToken[][] | undefined {
   const { resolvedTheme } = useTheme()
   const name = language?.toLowerCase() ?? ''
   const grammar = Object.hasOwn(languages, name) ? name as Language : Object.hasOwn(aliases, name) ? aliases[name] : undefined
   const enabled = grammar !== undefined && code.length <= 64 * 1024
+  const cacheKey = enabled && grammar ? makeCacheKey(grammar, resolvedTheme, code) : null
+  const cached = cacheKey ? readCachedHighlight(cacheKey) : undefined
   const [result, setResult] = useState<{ code: string; grammar: Language; theme: ResolvedTheme; lines: ThemedToken[][] }>()
 
   useEffect(() => {
-    if (!enabled || !grammar) return
+    if (!enabled || !grammar || !cacheKey || cached) return
     let active = true
     void loadHighlighter(grammar).then((engine) => {
       if (!active) return
+      const existing = readCachedHighlight(cacheKey)
+      if (existing) {
+        setResult({ code, grammar, theme: resolvedTheme, lines: existing })
+        return
+      }
       const { tokens } = engine.codeToTokens(code, {
         lang: grammar === 'bash' ? 'shellscript' : grammar,
         theme: SHIKI_THEMES[resolvedTheme],
       })
       // 分词结果必须与原文逐字一致，选区也要保留空格与换行。
       if (tokens.map((line) => line.map((token) => token.content).join('')).join('\n') === code) {
+        writeCachedHighlight(cacheKey, code, tokens)
         setResult({ code, grammar, theme: resolvedTheme, lines: tokens })
       }
     }).catch(() => {
       // 语法加载或解析失败时由代码块继续显示原文。
     })
     return () => { active = false }
-  }, [code, enabled, grammar, resolvedTheme])
+  }, [cacheKey, cached, code, enabled, grammar, resolvedTheme])
 
+  if (cached) return cached
   return enabled && result?.code === code && result.grammar === grammar && result.theme === resolvedTheme ? result.lines : undefined
 }

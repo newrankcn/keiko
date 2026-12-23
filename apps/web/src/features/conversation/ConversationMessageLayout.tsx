@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { memo, type ReactNode } from 'react'
 import { cn } from '../../ui/utils.js'
 
 /** 本地消息、正式历史和原位编辑共用气泡的尺寸；失败仅改变配色。 */
@@ -14,14 +14,14 @@ export function UserMessageBubble({ children, failed, editing, referenceSource }
 }
 
 /** 乐观等待状态与已受理回复保留相同的标题高度。 */
-export function ReplyHeading({ agentName, time, children }: { agentName: string; time: string; children?: ReactNode }) {
+export const ReplyHeading = memo(function ReplyHeading({ agentName, time, children }: { agentName: string; time: string; children?: ReactNode }) {
   return <div className="flex items-center gap-2 text-[12px] font-semibold">
     <span className="flex h-5 w-5 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground shadow-[var(--shadow-keiko-sm)]">K</span>
     <span>{agentName}</span>
     {children}
     <span className="text-[11px] font-normal text-muted-foreground">{time}</span>
   </div>
-}
+})
 
 /** 流式运行和等待受理共用等高的进度占位。 */
 export function ReplyProgress({ label = '正在生成回复' }: { label?: string }) {

@@ -134,11 +134,11 @@ export interface TelemetrySettings {
   traces?: { enabled?: boolean; maxHistoryDays?: number }
 }
 
-/** 保留期内已采集的成功普通请求性能；观察缺失时不补造样本。 */
+/** 基于最近 20 次有效成功普通模型请求窗口的性能统计；观察缺失时不补造样本。 */
 export interface SessionPerformance {
-  /** 从实际模型流调用到首段有效输出的平均毫秒数，不要求具有 token 用量。 */
+  /** 窗口内从实际模型流调用到首段有效输出的平均毫秒数，不要求具有 token 用量。 */
   averageFirstTokenMs: number | null
-  /** 有效调用的累计输出 token / 同一批调用的累计请求秒数（端到端请求耗时）；缺少用量或有效请求耗时的调用跳过。 */
+  /** 窗口内有效调用的累计输出 token / 同一批调用的累计请求秒数（端到端请求耗时）；缺少用量或有效请求耗时的调用跳过。 */
   tokensPerSecond: number | null
 }
 

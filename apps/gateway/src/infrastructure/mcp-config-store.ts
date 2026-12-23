@@ -2,7 +2,14 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
-import { isMcpProtocolMode, type McpCredentialStore, type McpProtocolMode, type McpTransportConfig } from '@keiko/protocol'
+import {
+  hasStaticAuthorizationHeader,
+  isMcpProtocolMode,
+  type McpCredentialStore,
+  type McpOAuthTransportConfig,
+  type McpProtocolMode,
+  type McpTransportConfig,
+} from '@keiko/protocol'
 import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
 
 /** mcp.json 中单个 Server 的规范化结果；文件本身使用扁平传输结构。 */
@@ -11,6 +18,8 @@ export interface McpJsonServerConfig {
   enabled: boolean
   transport: McpTransportConfig
   credentials: Readonly<Record<string, string>>
+  /** 仅 streamable-http 且配置了 oauth.clientId 时可保存；严禁进入外部 DTO 或 scoped 备份。 */
+  oauthClientSecret?: string
 }
 
 /** mcp.json 首版根结构；Catalog、配置修订和运行状态只保存在内存。 */
@@ -93,7 +102,13 @@ export class McpJsonConfigStore implements McpCredentialStore {
     this.write({ version: 1, mcpServers: { ...document.mcpServers, [serverId]: { ...current, credentials } } })
   }
 
-  /** 写入 Server 配置，并按新 Transport 键集合保留已有凭据值。 */
+  /** 读取预注册 OAuth Client Secret；空值返回 undefined。 */
+  async getOAuthClientSecret(serverId: string): Promise<string | undefined> {
+    const secret = this.read().mcpServers[serverId]?.oauthClientSecret
+    return secret && secret.length > 0 ? secret : undefined
+  }
+
+  /** 写入 Server 配置，并按新 Transport 键集合保留已有凭据值与兼容的 OAuth Client Secret。 */
   writeServer(serverId: string, config: Omit<McpJsonServerConfig, 'credentials'> & { credentials?: Readonly<Record<string, string>> }): void {
     validateServerId(serverId)
     const document = this.read()
@@ -101,11 +116,17 @@ export class McpJsonConfigStore implements McpCredentialStore {
     const keys = credentialKeys(config.transport)
     const source = { ...(current?.credentials ?? {}), ...(config.credentials ?? {}) }
     const credentials = Object.fromEntries(keys.map((key) => [key, source[key] ?? '']))
+    const supportsOAuthSecret = config.transport.type === 'streamable-http' && Boolean(config.transport.oauth?.clientId)
+    const hasExplicitOAuthSecret = Object.hasOwn(config, 'oauthClientSecret')
+    const resolvedOAuthSecret = supportsOAuthSecret
+      ? (hasExplicitOAuthSecret ? (config.oauthClientSecret || undefined) : current?.oauthClientSecret)
+      : undefined
     const next: McpJsonServerConfig = {
       name: config.name,
       enabled: config.enabled,
       transport: cloneTransport(config.transport),
       credentials,
+      ...(resolvedOAuthSecret ? { oauthClientSecret: resolvedOAuthSecret } : {}),
     }
     validateNormalizedServer(serverId, next)
     this.write({ version: 1, mcpServers: { ...document.mcpServers, [serverId]: next } })
@@ -182,18 +203,26 @@ export function parseMcpJsonDocument(value: unknown): McpJsonDocument {
     const enabled = raw.enabled === undefined ? true : raw.enabled
     if (typeof name !== 'string' || !name.trim() || typeof enabled !== 'boolean') throw configError(`MCP Server ${serverId} name or enabled state is invalid`)
     if (hasUrl) {
-      assertOnlyKeys(raw, ['name', 'enabled', 'type', 'url', 'headers', 'protocol'], serverId)
+      assertOnlyKeys(raw, ['name', 'enabled', 'type', 'url', 'headers', 'protocol', 'oauth'], serverId)
       if (raw.type !== undefined && raw.type !== 'streamable_http') throw configError(`MCP Server ${serverId} type must be streamable_http`)
       if (raw.protocol !== undefined && !isMcpProtocolMode(raw.protocol)) throw configError(`MCP Server ${serverId} protocol is invalid`)
       const headers = validateStringMap(raw.headers ?? {}, `headers for ${serverId}`)
+      const parsedOAuth = raw.oauth !== undefined ? parseMcpOAuthJsonEntry(raw.oauth, serverId) : undefined
       const transport: McpTransportConfig = {
         type: 'streamable-http',
         url: raw.url as string,
         headerKeys: Object.keys(headers),
         ...(raw.protocol === '2026-07-28' ? { protocol: raw.protocol as McpProtocolMode } : {}),
+        ...(parsedOAuth ? { oauth: parsedOAuth.config } : {}),
       }
       validateTransport(transport)
-      servers[serverId] = { name: name.trim(), enabled, transport, credentials: headers }
+      servers[serverId] = {
+        name: name.trim(),
+        enabled,
+        transport,
+        credentials: headers,
+        ...(parsedOAuth?.clientSecret ? { oauthClientSecret: parsedOAuth.clientSecret } : {}),
+      }
       continue
     }
     assertOnlyKeys(raw, ['name', 'enabled', 'command', 'args', 'env', 'protocol'], serverId)
@@ -227,6 +256,17 @@ function validateNormalizedServer(serverId: string, server: McpJsonServerConfig)
   if (!server.name.trim() || typeof server.enabled !== 'boolean') throw configError(`MCP Server ${serverId} state is invalid`)
   validateTransport(server.transport)
   validateCredentials(server.transport, server.credentials, true)
+  if (server.oauthClientSecret !== undefined) {
+    if (
+      typeof server.oauthClientSecret !== 'string' ||
+      !server.oauthClientSecret ||
+      server.oauthClientSecret.length > 4096 ||
+      server.transport.type !== 'streamable-http' ||
+      !server.transport.oauth?.clientId
+    ) {
+      throw configError(`MCP Server ${serverId} oauth.clientSecret requires a Streamable HTTP server with oauth.clientId`)
+    }
+  }
 }
 
 /** 将规范化连接定义编码为 mcp.json 磁盘结构。 */
@@ -239,9 +279,18 @@ export function serializeMcpJsonDocument(document: McpJsonDocument): Record<stri
         enabled: server.enabled,
         ...(server.transport.protocol === '2026-07-28' ? { protocol: server.transport.protocol } : {}),
       }
-      return [serverId, server.transport.type === 'stdio'
-        ? { ...common, command: server.transport.command, args: [...server.transport.args], env: { ...server.credentials } }
-        : { ...common, type: 'streamable_http', url: server.transport.url, headers: { ...server.credentials } }]
+      if (server.transport.type === 'stdio') {
+        return [serverId, { ...common, command: server.transport.command, args: [...server.transport.args], env: { ...server.credentials } }]
+      }
+      const oauth = server.transport.oauth !== undefined
+        ? {
+            oauth: {
+              ...serializeOAuthConfig(server.transport.oauth),
+              ...(server.oauthClientSecret ? { clientSecret: server.oauthClientSecret } : {}),
+            },
+          }
+        : {}
+      return [serverId, { ...common, type: 'streamable_http', url: server.transport.url, headers: { ...server.credentials }, ...oauth }]
     })),
   }
 }
@@ -266,6 +315,168 @@ function validateTransport(transport: McpTransportConfig): void {
     throw configError('MCP HTTP URL must use HTTPS unless it targets loopback and must not contain credentials')
   }
   assertUniqueKeys(transport.headerKeys, /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/, true)
+  if (transport.oauth !== undefined) {
+    if (hasStaticAuthorizationHeader(transport.headerKeys)) {
+      throw configError('Cannot combine static Authorization header with OAuth configuration')
+    }
+    validateMcpOAuthTransportConfig(transport.oauth)
+  }
+}
+
+const LOOPBACK_CALLBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+const OAUTH_TRANSPORT_KEYS = [
+  'clientId',
+  'callbackPort',
+  'callbackUrl',
+  'scope',
+  'clientName',
+  'authServerMetadataUrl',
+  'authorizationEndpoint',
+  'tokenEndpoint',
+  'issuer',
+] as const
+const OAUTH_JSON_KEYS = [...OAUTH_TRANSPORT_KEYS, 'clientSecret'] as const
+
+/** 校验并规范化外部 API 与 mcp.json 共用的非敏感 OAuth 配置。 */
+export function normalizeMcpOAuthTransportConfig(value: unknown): McpOAuthTransportConfig {
+  if (!isPlainObject(value)) throw configError('MCP oauth configuration must be an object')
+  if (Object.keys(value).some((key) => !(OAUTH_TRANSPORT_KEYS as readonly string[]).includes(key))) {
+    throw configError('MCP oauth configuration contains an unknown field')
+  }
+  const normalized: McpOAuthTransportConfig = {}
+  if (value.clientId !== undefined) {
+    if (typeof value.clientId !== 'string' || !value.clientId.trim() || value.clientId.trim().length > 512) {
+      throw configError('MCP oauth.clientId must be a non-empty string up to 512 characters')
+    }
+    normalized.clientId = value.clientId.trim()
+  }
+  if (value.callbackPort !== undefined) {
+    if (typeof value.callbackPort !== 'number' || !Number.isInteger(value.callbackPort) || value.callbackPort < 1 || value.callbackPort > 65535) {
+      throw configError('MCP oauth.callbackPort must be an integer between 1 and 65535')
+    }
+    normalized.callbackPort = value.callbackPort
+  }
+  if (value.callbackUrl !== undefined) {
+    if (typeof value.callbackUrl !== 'string' || !value.callbackUrl.trim()) {
+      throw configError('MCP oauth.callbackUrl must be a valid loopback HTTP URL')
+    }
+    const trimmed = value.callbackUrl.trim()
+    let parsed: URL
+    try { parsed = new URL(trimmed) } catch { throw configError('MCP oauth.callbackUrl must be a valid loopback HTTP URL') }
+    if (
+      parsed.protocol !== 'http:' ||
+      !LOOPBACK_CALLBACK_HOSTS.has(parsed.hostname) ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      throw configError('MCP oauth.callbackUrl must be an http URL on localhost, 127.0.0.1, or [::1] without credentials, query, or fragment')
+    }
+    if (parsed.port && normalized.callbackPort !== undefined && Number(parsed.port) !== normalized.callbackPort) {
+      throw configError('MCP oauth.callbackUrl and oauth.callbackPort specify different ports')
+    }
+    normalized.callbackUrl = trimmed
+  }
+  if (value.scope !== undefined) {
+    if (typeof value.scope !== 'string' || !value.scope.trim() || value.scope.trim().length > 2048) {
+      throw configError('MCP oauth.scope must be a non-empty string up to 2048 characters')
+    }
+    normalized.scope = value.scope.trim().replace(/\s+/g, ' ')
+  }
+  if (value.clientName !== undefined) {
+    if (typeof value.clientName !== 'string' || !value.clientName.trim() || value.clientName.trim().length > 256) {
+      throw configError('MCP oauth.clientName must be a non-empty string up to 256 characters')
+    }
+    normalized.clientName = value.clientName.trim()
+  }
+  if (value.authServerMetadataUrl !== undefined) {
+    normalized.authServerMetadataUrl = validateOAuthEndpointUrl(value.authServerMetadataUrl, 'oauth.authServerMetadataUrl')
+  }
+  if (value.authorizationEndpoint !== undefined) {
+    normalized.authorizationEndpoint = validateOAuthEndpointUrl(value.authorizationEndpoint, 'oauth.authorizationEndpoint')
+  }
+  if (value.tokenEndpoint !== undefined) {
+    normalized.tokenEndpoint = validateOAuthEndpointUrl(value.tokenEndpoint, 'oauth.tokenEndpoint')
+  }
+  const hasAuthEndpoint = normalized.authorizationEndpoint !== undefined
+  const hasTokenEndpoint = normalized.tokenEndpoint !== undefined
+  if (hasAuthEndpoint !== hasTokenEndpoint) {
+    throw configError('MCP oauth.authorizationEndpoint and oauth.tokenEndpoint must be configured together')
+  }
+  if (hasAuthEndpoint && normalized.authServerMetadataUrl !== undefined) {
+    throw configError('MCP oauth.authServerMetadataUrl cannot be combined with manual oauth.authorizationEndpoint / oauth.tokenEndpoint')
+  }
+  if (hasAuthEndpoint && !normalized.clientId) {
+    throw configError('Manual MCP OAuth endpoints require a pre-registered oauth.clientId')
+  }
+  if (value.issuer !== undefined) {
+    if (!hasAuthEndpoint) {
+      throw configError('MCP oauth.issuer is only allowed when manual authorizationEndpoint and tokenEndpoint are configured')
+    }
+    if (typeof value.issuer !== 'string' || !value.issuer.trim() || value.issuer.trim().length > 1024) {
+      throw configError('MCP oauth.issuer must be a non-empty string up to 1024 characters')
+    }
+    normalized.issuer = value.issuer.trim()
+  }
+  return normalized
+}
+
+export function validateMcpOAuthTransportConfig(value: McpOAuthTransportConfig): void {
+  normalizeMcpOAuthTransportConfig(value)
+}
+
+function parseMcpOAuthJsonEntry(
+  raw: unknown,
+  serverId: string,
+): { config: McpOAuthTransportConfig; clientSecret?: string } {
+  if (!isPlainObject(raw)) throw configError(`MCP Server ${serverId} oauth must be an object`)
+  if (Object.keys(raw).some((key) => !(OAUTH_JSON_KEYS as readonly string[]).includes(key))) {
+    throw configError(`MCP Server ${serverId} oauth contains an unknown field`)
+  }
+  const { clientSecret, ...rest } = raw
+  const config = normalizeMcpOAuthTransportConfig(rest)
+  let secret: string | undefined
+  if (clientSecret !== undefined) {
+    if (typeof clientSecret !== 'string' || clientSecret.length > 4096) {
+      throw configError(`MCP Server ${serverId} oauth.clientSecret must be a string up to 4096 characters`)
+    }
+    if (clientSecret.length > 0) {
+      if (!config.clientId) {
+        throw configError(`MCP Server ${serverId} oauth.clientSecret requires oauth.clientId`)
+      }
+      secret = clientSecret
+    }
+  }
+  return { config, ...(secret ? { clientSecret: secret } : {}) }
+}
+
+function validateOAuthEndpointUrl(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw configError(`MCP ${field} must be a valid HTTPS or loopback HTTP URL`)
+  }
+  const trimmed = value.trim()
+  let url: URL
+  try { url = new URL(trimmed) } catch { throw configError(`MCP ${field} must be a valid HTTPS or loopback HTTP URL`) }
+  const loopback = url.hostname === 'localhost' || (net.isIP(url.hostname) === 4 && url.hostname.startsWith('127.')) || url.hostname === '::1' || url.hostname === '[::1]'
+  if (url.username || url.password || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))) {
+    throw configError(`MCP ${field} must use HTTPS (or loopback HTTP) and must not contain credentials or a fragment`)
+  }
+  return trimmed
+}
+
+function serializeOAuthConfig(oauth: McpOAuthTransportConfig): Record<string, unknown> {
+  return {
+    ...(oauth.clientId ? { clientId: oauth.clientId } : {}),
+    ...(oauth.callbackPort !== undefined ? { callbackPort: oauth.callbackPort } : {}),
+    ...(oauth.callbackUrl ? { callbackUrl: oauth.callbackUrl } : {}),
+    ...(oauth.scope ? { scope: oauth.scope } : {}),
+    ...(oauth.clientName ? { clientName: oauth.clientName } : {}),
+    ...(oauth.authServerMetadataUrl ? { authServerMetadataUrl: oauth.authServerMetadataUrl } : {}),
+    ...(oauth.authorizationEndpoint ? { authorizationEndpoint: oauth.authorizationEndpoint } : {}),
+    ...(oauth.tokenEndpoint ? { tokenEndpoint: oauth.tokenEndpoint } : {}),
+    ...(oauth.issuer ? { issuer: oauth.issuer } : {}),
+  }
 }
 
 function validateCredentials(transport: McpTransportConfig, value: unknown, allowEmpty = false): void {
@@ -297,13 +508,23 @@ function credentialKeys(transport: McpTransportConfig): readonly string[] {
 }
 
 function cloneServer(server: McpJsonServerConfig): McpJsonServerConfig {
-  return { name: server.name, enabled: server.enabled, transport: cloneTransport(server.transport), credentials: { ...server.credentials } }
+  return {
+    name: server.name,
+    enabled: server.enabled,
+    transport: cloneTransport(server.transport),
+    credentials: { ...server.credentials },
+    ...(server.oauthClientSecret ? { oauthClientSecret: server.oauthClientSecret } : {}),
+  }
 }
 
 function cloneTransport(transport: McpTransportConfig): McpTransportConfig {
   return transport.type === 'stdio'
     ? { ...transport, args: [...transport.args], environmentKeys: [...transport.environmentKeys] }
-    : { ...transport, headerKeys: [...transport.headerKeys] }
+    : {
+        ...transport,
+        headerKeys: [...transport.headerKeys],
+        ...(transport.oauth !== undefined ? { oauth: normalizeMcpOAuthTransportConfig(transport.oauth) } : {}),
+      }
 }
 
 function isPlainObject(value: unknown): value is Record<string, any> {

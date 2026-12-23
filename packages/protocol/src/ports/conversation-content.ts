@@ -52,12 +52,14 @@ export interface ConversationEntryRecord {
 /** 仅用于执行快照的无正文祖先；保留原生身份与父链，禁止作为真实 Entry 追加落库。 */
 export const CONVERSATION_CONTEXT_ANCESTOR_TYPE = 'keiko.context-ancestor'
 
-/** 事务提交后的内存唤醒元信息；用于把高频流式 delta 与概览变更通知解耦。 */
+/** 事务提交后的内存唤醒元信息；用于把高频流式 delta 与概览、控制面变更通知解耦。 */
 export interface TransactionCommitNotice {
   /** 是否可能影响会话列表概览（新增/删除/改名/Run 活跃状态变化等）；默认 true，纯流式 delta 传 false。 */
   affectsOverview?: boolean
   /** 已知受影响的会话 ID；省略时唤醒所属 Agent 下的全部会话订阅者。 */
   sessionId?: string
+  /** 仅包含流式正文或思考增量（model.text_delta / model.reasoning_delta），不改变会话模式、输入队列或任务组。 */
+  deltasOnly?: boolean
 }
 
 /** 宿主提供同一受管 SQLite 连接；追加必须处于业务事务内，不能自行另开写连接。 */

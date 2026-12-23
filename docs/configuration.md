@@ -231,7 +231,8 @@ keiko gateway status --json
 | `<dataRoot>/config/update.json` | 系统更新通道和无凭据更新源，与 CLI 共用。 |
 | `<dataRoot>/config/gateway-identity.json` | 自动生成的持久实例身份；只在正式启动且文件缺失时创建。 |
 | `<dataRoot>/config/vault.json` | 实例级保险库的 Argon2id 盐与包装 UVK；初始化时创建。 |
-| `<dataRoot>/mcp.json` | 独立的 MCP Server 配置及凭据，严格 v1 格式。 |
+| `<dataRoot>/mcp.json` | 独立的 MCP Server 静态配置及静态凭据（含可选 `oauth` 与预注册 `clientSecret`），严格 v1 格式。 |
+| `<dataRoot>/config/mcp-oauth.json` | MCP Streamable HTTP Server 的 OAuth 2.1 动态运行态（Token、DCR 客户端与发现缓存），POSIX `0600` 权限，与静态 `mcp.json` 物理分离。 |
 
 ### 实例级密码保险库
 
@@ -985,7 +986,7 @@ mcp.json v1 是配置与凭据的唯一权威，Tool Catalog、连接及发现�
 | `maxToolDescriptionBytes` | `16384` |
 | `maxSchemaDepth` | `64` |
 
-MCP Server 本身不写入 `keiko.json`，配置和凭据统一保存在 `<dataRoot>/mcp.json`。该文件只接受严格 v1 扁平格式，支持可选字段 `protocol`（`"auto"` 或 `"2026-07-28"`，省略或 `"auto"` 时先执行 `initialize` 并在被拒时自动降级到无状态 MCP `2026-07-28`，设为 `"2026-07-28"` 时直接使用无状态协议并参与配置指纹；序列化时省略默认 `"auto"`）。Windows 下 stdio 的 `command` 仅填写可执行文件名或路径，参数须拆到 `args` 中填写（因 `cross-spawn@7.1.2` 安全修复，不再隐式拆分内嵌参数）。Server 的 `enabled` 是唯一访问开关，不配置 Agent 或逐 Tool 访问策略。可通过 `/v1/mcp/*` API 或 Desktop 的 MCP 管理页面修改。详见 [MCP 管理接口](./reference/http/mcp.md)。
+MCP Server 本身不写入 `keiko.json`，静态配置与静态凭据统一保存在 `<dataRoot>/mcp.json`，OAuth 2.1 动态令牌、DCR 客户端与发现缓存保存在 `<dataRoot>/config/mcp-oauth.json`（后台刷新轮换 Token 不改变 `mcp.json`、管理 `version` 或 Run 配置指纹；整机加密备份随 `config/` 一并纳入，Scoped 便携导出会自动剥离 `oauth.clientSecret` 且不包含 `mcp-oauth.json`）。`mcp.json` 只接受严格 v1 扁平格式，支持可选字段 `protocol`（`"auto"` 或 `"2026-07-28"`，省略或 `"auto"` 时先执行 `initialize` 并在被拒时自动降级到无状态 MCP `2026-07-28`，设为 `"2026-07-28"` 时直接使用无状态协议并参与配置指纹；序列化时省略默认 `"auto"`），以及仅适用于 Streamable HTTP Server 的可选 `oauth` 对象（可为 `{}` 开启零配置自动发现 + DCR；支持 `clientId`、`clientSecret`、`callbackPort`、`callbackUrl`、`scope`、`clientName`、`authServerMetadataUrl` 及成对手动端点 `authorizationEndpoint`/`tokenEndpoint` 与可选 `issuer`；不可与静态 `Authorization` Header 同时配置；未显式配置 `oauth` 且无静态 `Authorization` Header 的 HTTP Server 也可手动发起或在收到 401 质询后完成 OAuth 授权）。Windows 下 stdio 的 `command` 仅填写可执行文件名或路径，参数须拆到 `args` 中填写（因 `cross-spawn@7.1.2` 安全修复，不再隐式拆分内嵌参数）。Server 的 `enabled` 是唯一访问开关，不配置 Agent 或逐 Tool 访问策略。可通过 `/v1/mcp/*` API 或 Web 控制台的 MCP 管理页面修改。详见 [MCP 管理接口](./reference/http/mcp.md)。
 
 MCP 工具 Schema 在目录发现和宿主执行校验时统一使用同版 `@earendil-works/pi-schema` 与标准格式集；未知类型、损坏声明或无法解析的引用会阻止该 Schema 被缓存。对于通过 JSON Schema 编译、但参数属性名不被直调 LLM 工具 API 接受的工具（如 `$vectorSearch`、`StartTime<`，由 `@earendil-works/pi-mcp` 的 `isMcpInputSchemaDeclarable` 检测），发现阶段保留目录并产出告警，运行时以 `exposure: 'codemode'` 装配、不注入直调工具声明（含 `mcp_search` 激活与 Run 恢复路径），模型须在 Code Mode 中通过 `api()` 查看签名并调用，仍完整经过策略、审批、秘密绑定与落库边界。内置、宿主和 MCP 工具在每次执行准备时装配本次参数声明；新调用先复用 Pi 的工具预处理，再通过 `pi-schema` 转换并校验参数（如数字字符串转为数值、单值转为数组、可选 null 处理），在登记及授权前确定执行值。Code Mode 子调用、正式消息投影及恢复核对使用同一准备路径；原始 Pi Entry 保留模型输入，宿主执行与审批只严格检查已登记值，不再转换授权身份。历史来源能由原始值或当前有效值确认时，仍沿用原登记参数；已登记参数不符合当前 Schema 时返回失败，不回写参数或沿用转换后的值执行旧审批。TypeBox 只用于构造参数声明，非 JSON Schema 的细化、编解码器及自定义 `Format.Set()` 格式不适用于工具参数。
 
@@ -1238,7 +1239,8 @@ match 必须包含 channel=wecom 和已声明的 accountId，同一账号默认�
 | --- | --- |
 | `<dataRoot>/config/gateway-token` | Gateway Bearer Token，由安装命令自动生成。 |
 | `<dataRoot>/config/model-credentials.json` | Provider API Key。 |
-| `<dataRoot>/mcp.json` | MCP Server 配置与凭据。 |
+| `<dataRoot>/mcp.json` | MCP Server 静态配置与凭据（含可选 `oauth.clientSecret`）。 |
+| `<dataRoot>/config/mcp-oauth.json` | MCP OAuth 2.1 运行态令牌、DCR 客户端与发现缓存。 |
 | `<dataRoot>/config/channel-credentials.json` | 企业微信等消息渠道 Secret。 |
 
 排错时先确认 JSON 合法、字段拼写正确、ID 引用已声明对象，再查看：

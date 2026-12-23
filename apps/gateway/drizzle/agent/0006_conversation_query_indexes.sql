@@ -1,0 +1,2 @@
+CREATE INDEX `idx_run_events_pi_entries` ON `run_events` (`session_id`,`id`) WHERE "run_events"."entry_id" IS NOT NULL;--> statement-breakpoint
+CREATE INDEX `idx_runs_session_created` ON `runs` (`session_id`,`created_at`,`id`);

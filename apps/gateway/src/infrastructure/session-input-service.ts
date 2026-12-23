@@ -20,6 +20,7 @@ export type SessionDriveResult = 'retry_later' | void
 export class SessionInputService implements SessionInputRuntimePort {
   private started = false
   private closing = false
+  private updatePaused = false
   private readonly driving = new Map<string, Promise<void>>()
   private readonly again = new Set<string>()
   private readonly retryOnNextPoll = new Set<string>()
@@ -74,6 +75,28 @@ export class SessionInputService implements SessionInputRuntimePort {
     for (const unsubscribe of this.subscriptions.splice(0)) unsubscribe()
   }
 
+  /** 在线更新软排空期间暂停新队列认领，不销毁已有订阅，供失败回退时原地恢复。 */
+  pauseForUpdate(): void {
+    this.updatePaused = true
+  }
+
+  /** 在线更新未停机即回退时恢复队列调度并重新扫描待发输入。 */
+  resumeFromUpdate(): void {
+    if (!this.updatePaused || this.closing) return
+    this.updatePaused = false
+    if (this.started) this.scanQueued()
+  }
+
+  /** 汇总当前所有已发现 Agent 库中尚未执行的待发输入总数（含本地与渠道）。 */
+  countQueuedInputs(): number {
+    let total = 0
+    for (const { agentId } of this.databases.listDatabases()) {
+      try { total += this.repository(agentId).countPendingDispatchInputs() }
+      catch { /* 单个库临时不可读时不阻断汇总。 */ }
+    }
+    return total
+  }
+
   async stop(): Promise<void> {
     this.beginClose()
     await Promise.allSettled([...this.driving.values()])
@@ -84,13 +107,13 @@ export class SessionInputService implements SessionInputRuntimePort {
   /** HTTP 订阅也能查看外部会话中的 Web 排队项和最近的同步回执。 */
   async snapshot(sessionId: string, allowChannel = false): Promise<SessionInputSnapshot> {
     return this.withSession(sessionId, (session, repository) =>
-      repository.snapshot(session.id, parseSessionKey(session.sessionKey).kind !== 'local'), false, allowChannel)
+      repository.snapshot(session.id, parseSessionKey(session.sessionKey).kind !== 'local'), false, allowChannel, undefined, true)
   }
 
   /** 只返回当前会话内仍有权投递的目标；客户端不提交平台地址。 */
   async replyTargets(sessionId: string, operatorId: string): Promise<readonly WebReplyTarget[]> {
     return this.withSession(sessionId, (session) =>
-      this.channelMessages?.webReplyTargets(session.agentId, session.id, operatorId) ?? [], false, true)
+      this.channelMessages?.webReplyTargets(session.agentId, session.id, operatorId) ?? [], false, true, undefined, true)
   }
 
   /** 外部会话由 HTTP 入口传入已认证的来源，目标复核与入队共享写事务。 */
@@ -181,7 +204,7 @@ export class SessionInputService implements SessionInputRuntimePort {
       const record = repository.get(ref, run.sessionId).record
       if (record.runId !== runId || record.delivery !== 'steer' || record.state !== 'dispatching') throw busy('引导消息已变化')
       return record
-    }, false, true, run.agentId)
+    }, false, true, run.agentId, true)
   }
 
   async release(runId: string, ref: string): Promise<void> {
@@ -206,7 +229,7 @@ export class SessionInputService implements SessionInputRuntimePort {
 
   /** 执行槽释放后跨 Agent 轮转重查本地持久队列；Runtime 仍负责原子准入。 */
   capacityAvailable(): void {
-    if (!this.started || this.closing) return
+    if (!this.started || this.closing || this.updatePaused) return
     const buckets = [...this.watched].map(([agentId, sessions]) => [...sessions].map((sessionId) => ({ agentId, sessionId }))).filter((sessions) => sessions.length > 0)
     if (!buckets.length) return
     const start = this.nextCapacityAgentIndex % buckets.length
@@ -221,11 +244,11 @@ export class SessionInputService implements SessionInputRuntimePort {
     }
   }
 
-  async settled(sessionId: string, runId: string): Promise<void> {
+  async settled(sessionId: string, runId: string, options?: { readonly shutdown?: boolean }): Promise<void> {
     const session = await this.store.getSession(sessionId)
     if (!session) return
     await this.failUnsentChannelSteers(session.agentId, runId)
-    await this.coordinator.withAdmission(async () => this.content.transaction(session.agentId, () => this.repository(session.agentId).releaseRun(runId)))
+    await this.coordinator.withAdmission(async () => this.content.transaction(session.agentId, () => this.repository(session.agentId).releaseRun(runId, options)))
   }
 
   /** 将旧执行器遗留的未送达引导收口为原来源失败，避免其阻塞或被独立重跑。 */
@@ -272,23 +295,36 @@ export class SessionInputService implements SessionInputRuntimePort {
     }
   }
 
-  /** 只有已核验的 Web 入口及内部调度可以操作渠道会话，扩展入口仍按本地会话校验。 */
+  /**
+   * 只有已核验的 Web 入口及内部调度可以操作渠道会话，扩展入口仍按本地会话校验。
+   * 纯只读查询使用 deferred 事务且跳过修订号轮询与提交广播，避免与流式写入争抢 SQLite 写锁。
+   */
   private async withSession<T>(sessionId: string, operation: (session: Session, repository: SqliteSessionInputs) => T,
-    writable = true, allowChannel = false, agentId?: string): Promise<T> {
+    writable = true, allowChannel = false, agentId?: string, readOnly = false): Promise<T> {
     return this.coordinator.withAdmission(async () => {
-      if (writable) this.coordinator.assertAdmissionHealthy()
+      if (writable && !readOnly) this.coordinator.assertAdmissionHealthy()
       const session = await this.store.assertSessionUsableWithinAdmission(sessionId, agentId)
       const parts = parseSessionKey(session.sessionKey)
       if (!allowChannel && parts.kind !== 'local') throw Object.assign(new Error('外部渠道会话不能追加本地输入'), { code: 'SESSION_CHANNEL_MISMATCH' })
       const repository = this.repository(session.agentId)
+      const db = this.databases.getDatabase(session.agentId)
+      if (readOnly) {
+        return db.transaction(() => operation(session, repository)).deferred()
+      }
       const before = repository.queue(sessionId)?.revision ?? 0
-      const result = this.databases.getDatabase(session.agentId).transaction(() => operation(session, repository)).immediate()
+      const result = db.transaction(() => operation(session, repository)).immediate()
       if (this.started && !this.closing && (writable || parts.kind === 'local')) {
         this.watchAgent(session.agentId)
         if (repository.hasDispatchableInput(sessionId)) this.watched.get(session.agentId)!.add(sessionId)
         else this.watched.get(session.agentId)!.delete(sessionId)
       }
-      if ((repository.queue(sessionId)?.revision ?? 0) !== before) this.store.notifyEventsCommitted(session.agentId)
+      if ((repository.queue(sessionId)?.revision ?? 0) !== before) {
+        this.store.notifyEventsCommitted(session.agentId, {
+          affectsOverview: true,
+          sessionIds: new Set([sessionId]),
+          deltasOnly: false,
+        })
+      }
       return result
     })
   }
@@ -315,13 +351,13 @@ export class SessionInputService implements SessionInputRuntimePort {
   }
 
   private wakeAgent(agentId: string): void {
-    if (!this.started || this.closing) return
+    if (!this.started || this.closing || this.updatePaused) return
     for (const sessionId of this.watched.get(agentId) ?? []) void this.wakeSession(agentId, sessionId)
   }
 
   /** 同一 Agent 和 Session 的重复唤醒合并为一次补查；不同 Session 可各自准备 Run。 */
   wakeSession(agentId: string, sessionId: string): Promise<void> {
-    if (!this.started || this.closing) return Promise.resolve()
+    if (!this.started || this.closing || this.updatePaused) return Promise.resolve()
     this.watchAgent(agentId)
     this.watched.get(agentId)!.add(sessionId)
     const key = driveKey(agentId, sessionId)
@@ -353,8 +389,8 @@ export class SessionInputService implements SessionInputRuntimePort {
 
   private async drive(agentId: string, sessionId: string): Promise<void> {
     const session = await this.store.getSession(sessionId, agentId)
-    if (this.closing || !session || session.agentId !== agentId || !this.repository(agentId).hasDispatchableInput(sessionId)) {
-      this.watched.get(agentId)?.delete(sessionId)
+    if (this.closing || this.updatePaused || !session || session.agentId !== agentId || !this.repository(agentId).hasDispatchableInput(sessionId)) {
+      if (!this.updatePaused) this.watched.get(agentId)?.delete(sessionId)
       return
     }
     const external = parseSessionKey(session.sessionKey).kind !== 'local'

@@ -1060,6 +1060,7 @@ MCP Server 管理 API 的非敏感视图与请求 DTO。
 | `connectionStatus` | `"disconnected" \| "connected"` | 是 | 当前物理连接状态 |
 | `environmentKeys` | `readonly string[]` | 否 | stdio 所需环境变量名称，不含值 |
 | `headerKeys` | `readonly string[]` | 否 | HTTP 所需请求头名称，不含值 |
+| `oauth` | `McpOAuthStateSummary` | 否 | 仅 `streamable-http` 返回的非敏感 OAuth 授权状态摘要，不含密钥与 Token |
 | `id` | `string` | 是 | 稳定唯一标识 |
 | `name` | `string` | 是 | 显示名称或资源名称 |
 | `enabled` | `boolean` | 是 | 是否启用 |
@@ -1100,8 +1101,10 @@ MCP Server 管理 API 的非敏感视图与请求 DTO。
 MCP Server 支持的传输配置；凭据值只存在于凭据存储，不进入此类型。
 
 ```ts
-| { type: 'stdio'; command: string; args: readonly string[]; environmentKeys: readonly string[]; protocol?: 'auto' | '2026-07-28' } | { type: 'streamable-http'; url: string; headerKeys: readonly string[]; protocol?: 'auto' | '2026-07-28' }
+| { type: 'stdio'; command: string; args: readonly string[]; environmentKeys: readonly string[]; protocol?: 'auto' | '2026-07-28' } | { type: 'streamable-http'; url: string; headerKeys: readonly string[]; protocol?: 'auto' | '2026-07-28'; oauth?: McpOAuthTransportConfig }
 ```
+
+其中 `McpOAuthTransportConfig` 仅包含非敏感 OAuth 参数：`clientId?`、`callbackPort?`、`callbackUrl?`、`scope?`、`clientName?`、`authServerMetadataUrl?`、`authorizationEndpoint?`、`tokenEndpoint?`、`issuer?`。
 
 源码：[McpTransportConfig](../../../packages/protocol/src/domain/mcp.ts)。
 
@@ -1126,10 +1129,57 @@ MCP Server 支持的传输配置；凭据值只存在于凭据存储，不进入
 | `enabled` | `boolean` | 否 | 是否启用 |
 | `transport` | `McpTransportConfig` | 否 | MCP 传输配置；凭据仅通过 credentials 单独更新 |
 | `credentials` | `Readonly<Record<string, string>> \| null` | 否 | 凭据名称/版本摘要或请求中的凭据映射，具体见模块说明 |
+| `oauthClientSecret` | `string \| null` | 否 | 单独写入或清除预注册 OAuth `clientSecret`；不得与 `name`/`enabled`/`transport` 混合提交 |
 
 关联类型：[McpTransportConfig](#mcptransportconfig)。
 
 源码：[UpdateMcpServerInput](../../../packages/protocol/src/gateway/index.ts)。
+
+## McpOAuthStateSummary
+
+Streamable HTTP MCP Server 的非敏感 OAuth 状态摘要。
+
+| 字段 | 类型 | 必有 | 说明 |
+| --- | --- | --- | --- |
+| `supported` | `boolean` | 是 | 是否允许使用 OAuth（无静态 Authorization Header 时为 true） |
+| `configured` | `boolean` | 是 | 是否在 `mcp.json` 显式配置了 `oauth` |
+| `status` | `"not_configured" \| "authorization_required" \| "authorizing" \| "authorized"` | 是 | 当前 OAuth 授权状态 |
+| `hasClientSecret` | `boolean` | 是 | 是否已保存预注册 `clientSecret` |
+| `hasTokens` | `boolean` | 是 | 本地是否持有访问令牌 |
+| `hasRefreshToken` | `boolean` | 是 | 本地是否持有可自动续期的 `refresh_token` |
+| `expiresAt` | `string` | 否 | 访问令牌过期时间（ISO-8601） |
+| `scope` | `string` | 否 | 已授予 Scope（空格分隔） |
+| `issuer` | `string` | 否 | 授权服务器 Issuer 标识 |
+| `lastError` | `string` | 否 | 最近一次 401/403 质询或授权失败的脱敏说明 |
+
+源码：[McpOAuthStateSummary](../../../packages/protocol/src/domain/mcp.ts)。
+
+## McpOAuthFlowView
+
+内存中的 MCP OAuth 授权会话视图（不含 `codeVerifier`、`state` 或 Token）。
+
+| 字段 | 类型 | 必有 | 说明 |
+| --- | --- | --- | --- |
+| `flowId` | `string` | 是 | 授权会话 ID |
+| `serverId` | `string` | 是 | 目标 MCP Server ID |
+| `status` | `"pending" \| "completed" \| "failed" \| "cancelled" \| "expired"` | 是 | 当前会话状态 |
+| `authorizationUrl` | `string` | 否 | 待打开的授权页 URL（仅 `pending` 返回） |
+| `redirectUrl` | `string` | 否 | 本次使用的本机 loopback 回调 URI |
+| `scope` | `string` | 否 | 本次请求的 Scope |
+| `expiresAt` | `string` | 是 | 会话过期时间（ISO-8601） |
+| `error` | `string` | 否 | 失败或超时时的脱敏原因 |
+| `errorCode` | `string` | 否 | 失败或超时时的稳定错误码 |
+| `authorized` | `boolean` | 否 | 授权完成后为 `true` |
+
+## StartMcpOAuthResult
+
+| 字段 | 类型 | 必有 | 说明 |
+| --- | --- | --- | --- |
+| `kind` | `"authorized" \| "redirect"` | 是 | `authorized` 表示通过 `refresh_token` 直接续签成功；`redirect` 表示需在浏览器完成授权 |
+| `server` | `McpServerView` | 是 | 最新 Server 脱敏视图 |
+| `flow` | `McpOAuthFlowView` | 否 | `kind === "redirect"` 时返回授权会话详情 |
+
+源码：[StartMcpOAuthResult](../../../packages/protocol/src/gateway/index.ts)。
 
 ## ChannelAccountSummary
 
@@ -1590,12 +1640,12 @@ Trace 为可重建观察摘要，不代表 Run 的业务状态。
 
 ## SessionPerformance
 
-保留期内已采集的成功普通模型请求性能；两项分别筛选有效样本，无样本时为 null。观察丢失、清除或过期可减少统计。
+保留期内已采集的**最近 20 次**有效成功普通模型请求（`keiko.model.request`，按开始时间倒序）性能；两项在窗口内分别筛选有效样本，无样本时为 null。观察丢失、清除或过期可减少统计。
 
 | 字段 | 类型 | 必有 | 说明 |
 | --- | --- | --- | --- |
-| `averageFirstTokenMs` | `number \| null` | 是 | 从实际模型流调用到首段有效输出的平均毫秒数，不要求具有 token 用量；无有效样本为 null |
-| `tokensPerSecond` | `number \| null` | 是 | 有效成功普通调用的累计输出 token / 同一批调用的累计请求秒数（端到端请求耗时）；缺少用量或有效请求耗时的调用跳过，无有效样本为 null |
+| `averageFirstTokenMs` | `number \| null` | 是 | 最近 20 次有效样本中从实际模型流调用到首段有效输出的平均毫秒数，不要求具有 token 用量；无有效样本为 null |
+| `tokensPerSecond` | `number \| null` | 是 | 最近 20 次有效样本中有效成功普通调用的累计输出 token / 同一批调用的累计请求秒数（端到端请求耗时）；缺少用量或有效请求耗时的调用跳过，无有效样本为 null |
 
 源码：[SessionPerformance](../../../packages/protocol/src/domain/trace.ts)。
 
@@ -2036,6 +2086,18 @@ Gateway 接收 `targetVersion`、`channel`、`registry` 三个必需字符串字
 | `reason` | string | 否 | 不支持原因；业务读取不要求安装支持更新 |
 | `active` | boolean | 是 | 包括命令已完成但执行进程仍在收尾的状态 |
 | `operation` | KeikoUpdateOperation 或 null | 是 | 最近一次操作，无历史列表 |
+| `activeWork` | KeikoUpdateActiveWorkSummary | 否 | 更新确认前展示的活跃会话与阻断性任务摘要 |
+
+### KeikoUpdateActiveWorkSummary
+
+| 字段 | 类型 | 必有 | 说明 |
+| --- | --- | --- | --- |
+| `resumableRuns` | number | 是 | 当前进行中且重启后可自动恢复的 Run 数量（`pending`/`running`/`interrupted`） |
+| `waitingApprovalRuns` | number | 是 | 当前保持 `waiting_approval` 的 Run 数量 |
+| `waitingInputRuns` | number | 是 | 当前保持 `waiting_input` 的 Run 数量 |
+| `inFlightSideEffectTools` | number | 是 | 当前正在物理执行中的有副作用工具调用数 |
+| `queuedInputs` | number | 是 | 尚未送达的待处理会话排队输入条数 |
+| `blockingJobs` | number | 是 | 阻断在线更新的破坏性后台任务数（`agent.delete` / `session.delete`） |
 
 ## KeikoUpdateOperation
 

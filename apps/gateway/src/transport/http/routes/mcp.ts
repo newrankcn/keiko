@@ -1,6 +1,7 @@
 import { gatewaySuccess } from '@keiko/protocol/gateway'
 import type { FastifyInstance } from 'fastify'
 import type {
+  CompleteMcpOAuthInput,
   CreateMcpServerInput,
   UpdateMcpServerInput,
 } from '@keiko/protocol/gateway'
@@ -59,6 +60,31 @@ export function registerMcpRoutes(app: FastifyInstance, service: McpServerServic
   app.get('/v1/mcp/servers/:serverId/tools', { config: { authenticatedOnly: true } }, async (request) => {
     const { serverId } = request.params as { serverId: string }
     return service.listTools(serverId)
+  })
+
+  app.post('/v1/mcp/servers/:serverId/oauth/start', manage, async (request) => {
+    const { serverId } = request.params as { serverId: string }
+    return service.startOAuth(serverId)
+  })
+
+  app.get('/v1/mcp/servers/:serverId/oauth/flows/:flowId', manage, async (request) => {
+    const { serverId, flowId } = request.params as { serverId: string; flowId: string }
+    return service.getOAuthFlow(serverId, flowId)
+  })
+
+  app.post('/v1/mcp/servers/:serverId/oauth/flows/:flowId/complete', manage, async (request) => {
+    const { serverId, flowId } = request.params as { serverId: string; flowId: string }
+    return service.completeOAuth(serverId, flowId, requireBody<CompleteMcpOAuthInput>(request.body))
+  })
+
+  app.post('/v1/mcp/servers/:serverId/oauth/flows/:flowId/cancel', manage, async (request) => {
+    const { serverId, flowId } = request.params as { serverId: string; flowId: string }
+    return service.cancelOAuth(serverId, flowId)
+  })
+
+  app.post('/v1/mcp/servers/:serverId/oauth/disconnect', manage, async (request) => {
+    const { serverId } = request.params as { serverId: string }
+    return service.disconnectOAuth(serverId)
   })
 }
 

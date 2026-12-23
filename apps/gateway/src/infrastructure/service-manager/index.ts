@@ -51,12 +51,12 @@ const KEIKO_SERVICE_MARKER = 'keiko-gateway-managed-service-v1'
 const PROFILE_PATTERN = /^[A-Za-z0-9_-]+$/
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/
 const LAUNCHCTL_SERVICE_MISSING_PATTERN = /could not find (?:specified )?service|service .*not found|no such process/i
-const LAUNCHCTL_UNLOAD_TIMEOUT_MS = 10_000
+const LAUNCHCTL_UNLOAD_TIMEOUT_MS = 25_000
 const LAUNCHCTL_BOOTSTRAP_RETRY_MS = 5_000
 const LAUNCHCTL_POLL_INTERVAL_MS = 100
 const GATEWAY_READY_TIMEOUT_MS = 10 * 60_000
 const GATEWAY_READY_POLL_INTERVAL_MS = 250
-const WINDOWS_STOP_TIMEOUT_MS = 10_000
+const WINDOWS_STOP_TIMEOUT_MS = 25_000
 const WINDOWS_TASK_POLL_INTERVAL_MS = 1_000
 const WINDOWS_TASK_QUERY_TIMEOUT_MS = 15_000
 
@@ -969,6 +969,8 @@ export class GatewayServiceManager {
       ...(this.gatewayTokenFile
         ? [`Environment=KEIKO_GATEWAY_TOKEN_FILE=${systemdQuote(this.gatewayTokenFile)}`]
         : []),
+      // 不显式写入 TimeoutStopSec：systemd 默认 90s 已远大于两阶段停机宽限（12s+5s），
+      // 保持字段集与 <= 0.3.3 协调器白名单一致，避免跨版本原地升级被旧解析器拒绝。
       'Restart=on-failure',
       'RestartSec=3',
       '',
@@ -1005,6 +1007,8 @@ export class GatewayServiceManager {
         ? ['<key>AssociatedBundleIdentifiers</key><array><string>ai.keiko.gateway</string></array>'] : []),
       `<key>ProgramArguments</key><array>${argumentsXml}</array>`,
       `<key>EnvironmentVariables</key><dict>${environmentXml}</dict>`,
+      // 不显式写入 ExitTimeOut：launchd 默认 20s 覆盖两阶段停机宽限（12s+5s），
+      // 保持键集与 <= 0.3.3 协调器白名单一致，避免跨版本原地升级被旧解析器拒绝。
       '<key>RunAtLoad</key><true/>',
       '<key>KeepAlive</key><true/>',
       '</dict>',

@@ -107,7 +107,9 @@ export async function applyServiceDistribution(candidate: KeikoSelectedDistribut
       console.error(`Keiko: ${message}`)
     }
     const original = transaction.service
-    const current = record.dataRoot ? await snapshotService(record.dataRoot, transaction.requestedScope) : undefined
+    const current = record.dataRoot
+      ? await snapshotServiceForCandidate(record.dataRoot, transaction.requestedScope, root, verifiedRoots, false)
+      : undefined
     if (current && !commandBelongsTo(current, root) && (!original || current.definitionHash !== original.definitionHash)) {
       throw updateError('GATEWAY_SERVICE_CONFLICT', '服务定义已被外部修改，保留事务等待人工核对。')
     }
@@ -159,13 +161,15 @@ export async function applyServiceDistribution(candidate: KeikoSelectedDistribut
         ...(original?.scope ?? transaction.requestedScope ? ['--scope', (original?.scope ?? transaction.requestedScope)!] : [])],
       original?.scope === 'system' || transaction.requestedScope === 'system', false, verifiedRoots)
       reportUpdateStage('verifying')
-      const after = await snapshotService(record.dataRoot, original?.scope ?? transaction.requestedScope)
+      // 切换与启动后由已核验候选包解析其自身生成的服务定义，避免旧协调器白名单误拒新版本托管字段。
+      const after = await snapshotServiceForCandidate(record.dataRoot, original?.scope ?? transaction.requestedScope, root, verifiedRoots, true)
       const runtime = new GatewayRuntimeMetadataStore(path.join(record.dataRoot, 'runtime')).read()
       if (!after?.running || !commandBelongsTo(after, root) || !runtime || runtime.version !== candidate.manifest.serviceVersion ||
         !isGatewayProcessAlive(runtime)) throw updateError('GATEWAY_NOT_READY', '候选服务未确认健康、版本或归属。')
       record.runtimeVerified = true
     }
-    if (original && !original.running && record.dataRoot && (await snapshotService(record.dataRoot, original.scope))?.running) {
+    if (original && !original.running && record.dataRoot &&
+        (await snapshotServiceForCandidate(record.dataRoot, original.scope, root, verifiedRoots, true))?.running) {
       throw updateError('GATEWAY_SERVICE_CONFLICT', '原本停止的服务被启动，事务保持未完成。')
     }
     stage('committing')
@@ -237,7 +241,7 @@ async function restoreBeforeCandidateStart(transaction: KeikoServiceInstallTrans
   if (original && transaction.previous) {
     const previousRoot = serviceReleaseDirectory(transaction.installDir, transaction.previous.current)
     verifyServiceBundleDirectory(previousRoot, transaction.previous.current.manifest)
-    const current = await snapshotService(original.dataRoot, original.scope)
+    const current = await snapshotServiceForCandidate(original.dataRoot, original.scope, candidateRoot, undefined, false)
     if (current && current.definitionHash !== original.definitionHash && !commandBelongsTo(current, candidateRoot)) {
       throw updateError('GATEWAY_SERVICE_CONFLICT', '服务已被其他操作改写，拒绝回退覆盖。')
     }
@@ -250,7 +254,7 @@ async function restoreBeforeCandidateStart(transaction: KeikoServiceInstallTrans
     if (original.running) await invokeBundle(previousRoot, ['gateway', 'start', '--data-root', original.dataRoot,
       ...(original.scope ? ['--scope', original.scope] : [])], original.scope === 'system')
   } else if (!transaction.previous && transaction.registerService && transaction.next.dataRoot) {
-    const current = await snapshotService(transaction.next.dataRoot, transaction.requestedScope)
+    const current = await snapshotServiceForCandidate(transaction.next.dataRoot, transaction.requestedScope, candidateRoot, undefined, false)
     if (current) {
       if (!commandBelongsTo(current, candidateRoot) || current.running) throw updateError('GATEWAY_SERVICE_CONFLICT', '首次安装产生未知或存活服务，拒绝自动移除。')
       await invokeBundle(candidateRoot, ['gateway', 'uninstall', '--data-root', current.dataRoot,
@@ -296,6 +300,161 @@ async function snapshotService(dataRoot: string, scope?: 'user' | 'system'): Pro
   return configuration ? { ...configuration, scope: found.scope, enabled: await manager.isEnabled() } : undefined
 }
 
+/**
+ * 只读检查当前数据根对应的托管服务配置、自启与运行状态，供跨版本升级协调器委托候选包解析自身定义。
+ * 不请求管理员权限，不修改磁盘或服务状态；仅接受 `--data-root`、Linux 可选 `--scope` 与 `--json`。
+ */
+export async function runServiceInspect(argv: readonly string[]): Promise<number> {
+  let dataRoot: string | undefined
+  let scope: 'user' | 'system' | undefined
+  let json = false
+  for (let index = 1; index < argv.length; index += 1) {
+    const option = argv[index]
+    if (option === '--json') {
+      json = true
+      continue
+    }
+    const value = argv[++index]
+    if (!value || value.startsWith('--')) throw updateError('KEIKO_CLI_INVALID_ARGUMENTS', `Option ${option} requires a value`)
+    if (option === '--data-root') {
+      dataRoot = value
+    } else if (option === '--scope' && process.platform === 'linux' && (value === 'user' || value === 'system')) {
+      scope = value
+    } else {
+      throw updateError('KEIKO_CLI_INVALID_ARGUMENTS', `Unknown or invalid __inspect-service option: ${option}`)
+    }
+  }
+  if (!json || !dataRoot || !path.isAbsolute(dataRoot) || /[\u0000-\u001f\u007f]/.test(dataRoot)) {
+    throw updateError('KEIKO_CLI_INVALID_ARGUMENTS', '__inspect-service requires --json and an absolute --data-root path')
+  }
+  const service = await snapshotService(path.resolve(dataRoot), scope)
+  console.log(JSON.stringify({ ok: true, service: service ?? null }))
+  return 0
+}
+
+/**
+ * 读取服务定义与运行快照，解耦旧版协调器与新版本服务定义格式。
+ * - `preferCandidate=true`（切换/启动后核验）：优先委托已核验候选包的 `__inspect-service` 解析，
+ *   仅在候选包不支持该子命令时回退本地解析；候选包报告真实配置或归属错误时直接上抛。
+ * - `preferCandidate=false`（恢复或回滚阶段）：先本地解析，若遇到新版本引入的未知托管字段（`GATEWAY_SERVICE_INVALID`），
+ *   再委托已核验候选包复核；若候选包不支持该子命令则保留本地原始错误。
+ */
+export async function snapshotServiceForCandidate(
+  dataRoot: string,
+  scope: 'user' | 'system' | undefined,
+  candidateRoot: string,
+  verifiedRoots?: Set<string>,
+  preferCandidate = false,
+  dependencies?: {
+    readLocal?: (dataRoot: string, scope?: 'user' | 'system') => Promise<KeikoServiceInstallTransaction['service']>
+    readWithCandidate?: (
+      root: string,
+      dataRoot: string,
+      scope: 'user' | 'system' | undefined,
+      verifiedRoots?: Set<string>,
+    ) => Promise<KeikoServiceInstallTransaction['service']>
+  },
+): Promise<KeikoServiceInstallTransaction['service']> {
+  const readLocal = dependencies?.readLocal ?? snapshotService
+  const readWithCandidate = dependencies?.readWithCandidate ?? inspectServiceWithBundle
+  if (preferCandidate) {
+    try {
+      return await readWithCandidate(candidateRoot, dataRoot, scope, verifiedRoots)
+    } catch (error) {
+      if (isInspectCommandUnsupported(error)) return await readLocal(dataRoot, scope)
+      throw error
+    }
+  }
+  try {
+    return await readLocal(dataRoot, scope)
+  } catch (error) {
+    if ((error as { code?: unknown } | null)?.code !== 'GATEWAY_SERVICE_INVALID') throw error
+    try {
+      return await readWithCandidate(candidateRoot, dataRoot, scope, verifiedRoots)
+    } catch (candidateError) {
+      if (isInspectCommandUnsupported(candidateError)) throw error
+      throw candidateError
+    }
+  }
+}
+
+/** 委托已核验候选包以非提权只读方式解析其自身支持的服务定义格式。 */
+async function inspectServiceWithBundle(
+  root: string,
+  dataRoot: string,
+  scope: 'user' | 'system' | undefined,
+  verifiedRoots?: Set<string>,
+): Promise<KeikoServiceInstallTransaction['service']> {
+  const output = await invokeBundle(
+    root,
+    ['__inspect-service', '--data-root', dataRoot, ...(scope ? ['--scope', scope] : []), '--json'],
+    false,
+    false,
+    verifiedRoots,
+  )
+  return parseInspectServiceResponse(output, dataRoot)
+}
+
+/** 严格校验候选包 `__inspect-service --json` 的输出结构与数据根归属，拒绝缺字段或跨目录响应。 */
+export function parseInspectServiceResponse(
+  output: string,
+  expectedDataRoot: string,
+): KeikoServiceInstallTransaction['service'] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(output)
+  } catch {
+    throw updateError('GATEWAY_SERVICE_INVALID', '候选包返回的服务状态快照不是有效 JSON。')
+  }
+  if (!parsed || typeof parsed !== 'object' || (parsed as { ok?: unknown }).ok !== true || !('service' in parsed)) {
+    throw updateError('GATEWAY_SERVICE_INVALID', '候选包返回的服务状态快照无效。')
+  }
+  const raw = (parsed as { service: unknown }).service
+  if (raw === null) return undefined
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw updateError('GATEWAY_SERVICE_INVALID', '候选包返回的服务状态快照结构无效。')
+  }
+  const value = raw as Record<string, unknown>
+  const command = value.launchCommand as Record<string, unknown> | undefined
+  const validScope = value.scope === undefined || value.scope === 'user' || value.scope === 'system'
+  const optionalStrings = ['ripgrepPath', 'nativeDigest', 'runningVersion', 'runningExecutable', 'runAsUser'] as const
+  if (
+    typeof value.dataRoot !== 'string' ||
+    !path.isAbsolute(value.dataRoot) ||
+    path.resolve(value.dataRoot) !== path.resolve(expectedDataRoot) ||
+    (value.environment !== 'production' && value.environment !== 'development') ||
+    typeof value.host !== 'string' ||
+    typeof value.port !== 'number' ||
+    !Number.isInteger(value.port) ||
+    value.port < 1 ||
+    value.port > 65535 ||
+    typeof value.gatewayTokenFile !== 'string' ||
+    !path.isAbsolute(value.gatewayTokenFile) ||
+    !command ||
+    typeof command !== 'object' ||
+    typeof command.executable !== 'string' ||
+    !path.isAbsolute(command.executable) ||
+    !Array.isArray(command.args) ||
+    command.args.some((arg) => typeof arg !== 'string') ||
+    typeof value.version !== 'string' ||
+    typeof value.running !== 'boolean' ||
+    typeof value.definitionHash !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(value.definitionHash) ||
+    typeof value.enabled !== 'boolean' ||
+    !validScope ||
+    optionalStrings.some((key) => value[key] !== undefined && typeof value[key] !== 'string')
+  ) {
+    throw updateError('GATEWAY_SERVICE_INVALID', '候选包返回的服务状态快照字段不完整或数据根不匹配。')
+  }
+  return value as unknown as NonNullable<KeikoServiceInstallTransaction['service']>
+}
+
+function isInspectCommandUnsupported(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 'KEIKO_CLI_INVALID_ARGUMENTS' &&
+    error instanceof Error &&
+    error.message.startsWith('Usage: keiko gateway')
+}
+
 function commandBelongsTo(configuration: GatewayInstalledConfiguration, root: string): boolean {
   return path.resolve(configuration.launchCommand.executable) === path.join(root, process.platform === 'win32' ? 'runtime/node.exe' : 'runtime/bin/node') &&
     configuration.launchCommand.args[0] === path.join(root, 'app/dist/cli.js')
@@ -308,15 +467,18 @@ function assertNoOtherRuntime(dataRoot: string, root: string, allowCandidate: bo
   }
 }
 
-async function invokeBundle(root: string, args: string[], privileged: boolean, permissionOnly = false, verifiedRoots?: Set<string>): Promise<void> {
+async function invokeBundle(root: string, args: string[], privileged: boolean, permissionOnly = false, verifiedRoots?: Set<string>): Promise<string> {
   if (!permissionOnly && !verifiedRoots?.has(root)) {
     verifyServiceBundleDirectory(root)
     verifiedRoots?.add(root)
   }
   const node = path.join(root, process.platform === 'win32' ? 'runtime/node.exe' : 'runtime/bin/node')
   const command = [path.join(root, 'app/dist/cli.js'), ...args]
-  if (permissionOnly) await assertGatewayCommandPermission(node, command)
-  else await runGatewayCommand(node, command, privileged && process.platform === 'linux' && process.geteuid?.() !== 0)
+  if (permissionOnly) {
+    await assertGatewayCommandPermission(node, command)
+    return ''
+  }
+  return await runGatewayCommand(node, command, privileged && process.platform === 'linux' && process.geteuid?.() !== 0)
 }
 
 async function serviceCommand(configuration: NonNullable<KeikoServiceInstallTransaction['service']>, action: 'stop', root: string, verifiedRoots?: Set<string>): Promise<void> {

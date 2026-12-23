@@ -43,6 +43,13 @@
       "when": 1797758290000,
       "tag": "0005_pending_session_inputs",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797918016889,
+      "tag": "0006_conversation_query_indexes",
+      "breakpoints": true
     }
   ]
 }

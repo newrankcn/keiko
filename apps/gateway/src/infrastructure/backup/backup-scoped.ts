@@ -69,6 +69,7 @@ export async function writeScopedBackup(
         ...server,
         enabled: false,
         credentials: Object.fromEntries(Object.keys(server.credentials).map((key) => [key, ''])),
+        oauthClientSecret: undefined,
       }]),
     ) })
   }

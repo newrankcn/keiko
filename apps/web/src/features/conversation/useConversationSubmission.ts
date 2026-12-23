@@ -26,7 +26,10 @@ interface SubmissionOptions {
   queueInputs: boolean
   targetInboxId?: string
   onTargetInvalid?: () => void
+  /** 冲突或异常兜底时的全量会话刷新。 */
   refresh: () => Promise<void>
+  /** 正常发送受理后的轻量增量刷新；省略时回退至 refresh。 */
+  refreshAfterSend?: () => Promise<void>
   onCreated: (sessionId: string) => void
   onQueued: (snapshot: SessionInputSnapshot) => void
   onBusy: (reason: string | null) => void
@@ -196,7 +199,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
         if (isCurrent()) options.onQueued(queue)
         if (local) drafts.updateLocalMessage(key, local.id, () => null)
         if (options.modelId) appStore.getState().setLastModelSelection(options.modelId, selectedThinkingLevel)
-        if (isCurrent()) { updatePending(null); void options.refresh().catch(() => undefined) }
+        if (isCurrent()) { updatePending(null); void (options.refreshAfterSend ?? options.refresh)().catch(() => undefined) }
         return true
       }
       const handle = continuedRun
@@ -216,7 +219,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
       // 受理后的快照读取失败不是发送失败，禁止据此创建另一条消息。
       if (isCurrent()) {
         updatePending(hasRun ? null : { sessionId: submittedSessionId, runId: handle.runId, isControl, localMessageId, scrollId })
-        void options.refresh().catch(() => undefined)
+        void (options.refreshAfterSend ?? options.refresh)().catch(() => undefined)
       }
       return true
     } catch (cause) {

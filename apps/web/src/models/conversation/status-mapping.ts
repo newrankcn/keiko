@@ -207,9 +207,9 @@ export function formatErrorCode(errorCode?: string | null): {
 
   if (errorCode.includes('TOOL_OUTCOME_UNKNOWN')) {
     return {
-      title: '工具结果未知',
+      title: '工具执行结果未知',
       detail:
-        '工具已在本地发起执行但未确认完成，可能已产生本地副作用，禁止直接盲目重试。',
+        '该操作在服务重启、更新或中断前已发起物理执行但未能确认完成。为防止重复产生副作用，系统未自动重放；请核对实际状态后点击下方「继续对话」接续。',
       isUnknownOutcome: true,
     }
   }
@@ -233,7 +233,7 @@ export function formatErrorCode(errorCode?: string | null): {
   }
 
   if (errorCode.includes('CODEMODE_INTERRUPTED')) {
-    return { title: '工具脚本已中断', detail: 'Gateway 重启后未重放脚本。已完成操作仍然有效，请先核对执行记录再继续。', isUnknownOutcome: false }
+    return { title: '工具脚本已中断', detail: '服务重启或更新后未自动重放未完成脚本。已完成的子操作仍然有效，可核对执行记录后点击下方「继续对话」接续。', isUnknownOutcome: false }
   }
   if (errorCode.includes('CODEMODE_UNAVAILABLE')) {
     return { title: '工具脚本暂不可用', detail: '脚本沙箱未能加载，可使用普通工具继续任务。', isUnknownOutcome: false }
