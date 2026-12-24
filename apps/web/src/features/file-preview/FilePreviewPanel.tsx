@@ -13,6 +13,8 @@ export interface FilePreviewPanelProps {
   planId: string
   path: string
   line?: number
+  /** 从对话或列表再次打开同一计划时，读取当前文档而不重挂面板。 */
+  reloadKey?: number
   isActive?: boolean
   onNavigate: (path: string, line?: number) => void
   onTitleResolved?: (title: string) => void
@@ -25,6 +27,7 @@ export function FilePreviewPanel({
   planId,
   path,
   line,
+  reloadKey,
   isActive = true,
   onNavigate,
   onTitleResolved,
@@ -90,7 +93,7 @@ export function FilePreviewPanel({
         if (!controller.signal.aborted) setLoading(false)
       })
     return () => controller.abort()
-  }, [sessionId, planId, reloadNonce])
+  }, [sessionId, planId, reloadKey, reloadNonce])
 
   useEffect(() => {
     if (isActive && line) selectedLineRef.current?.scrollIntoView({ block: 'center' })

@@ -173,7 +173,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const handleOpenFile = useCallback((href: string, run: Run) => {
     const plan = parseSessionPlanLink(href)
     if (plan) {
-      if (plan.sessionId !== run.sessionId) return
+      if (plan.sessionId !== run.sessionId || plan.sessionId !== appStore.getState().currentSessionId) return
       setRightSidebar((current) =>
         openOrFocusTab(current, {
           id: getFileTabId(href, { sessionId: plan.sessionId, planId: plan.planId }),
@@ -687,6 +687,14 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     void initGatewayData({ verifyGateway: true })
     void refreshConversation().catch(() => undefined)
   }, [initGatewayData, refreshConversation])
+  // 实施不入队：需要已加载、可直接发送且没有在途输入的本地会话。
+  const queueInputs = channelQueue || hasQueuedInputs || Boolean(inputQueue.snapshot?.activeRunId) ||
+    Boolean(activeRun && !isRunTerminalStatus(activeRun.status))
+  const canImplementPlan = Boolean(currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun &&
+    canWriteChat && isGatewayHealthy && !currentSessionExpired &&
+    (canFullAccess || (currentSession.permissionMode ?? effectiveAgent?.accessMode) !== 'full') &&
+    inputQueue.snapshot?.sessionId === currentSession.id && !inputQueue.error && !queueInputs && !conversation.isLoading && !conversation.error &&
+    !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode)
   const submission = useConversationSubmission({
     draftKey: promptDraftKey,
     session: currentSession, agentId: effectiveAgentId || null, projectId: draftProjectId,
@@ -696,7 +704,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     modelId: effectiveModelId,
     thinkingLevel: effectiveThinkingLevel,
     canStartRun: canSubmitInput,
-    queueInputs: channelQueue || hasQueuedInputs || Boolean(inputQueue.snapshot?.activeRunId) || Boolean(activeRun && !isRunTerminalStatus(activeRun.status)),
+    canImplementPlan,
+    queueInputs,
     targetInboxId: replies.selected?.inboxId,
     onTargetInvalid: replies.invalidate,
     refresh: refreshSessionData,
@@ -1147,6 +1156,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     onApprovalResolved={refreshCurrentData}
     onOpenFile={handleOpenFile}
     onOpenFileChange={handleOpenFileChange}
+    onImplementPlan={canImplementPlan ? submission.implementPlan : undefined}
     currentAgent={effectiveAgent}
     hideApproval={currentSessionExpired}
     replies={inputQueue.snapshot?.replies}
@@ -1422,6 +1432,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
         planId: tab.planId,
         path: tab.path,
         line: tab.line,
+        reloadKey: tab.planReloadKey,
         isActive: active,
         onNavigate: (nextPath, nextLine) => handleNavigateFileTab(tab.id, nextPath, nextLine),
         onTitleResolved: (title) => handleFileTabTitleResolved(tab.id, title),

@@ -27,6 +27,8 @@ const CODEMODE_SOURCE_RULES = [
   'Code Mode source must be valid JavaScript. Ordinary single-quoted and double-quoted strings cannot contain physical line breaks; encode line breaks as \\n and escape quotes and backslashes at the JavaScript source layer.',
   'Prefer direct bash, powershell, write, or edit calls for multiline commands or file contents. A shell heredoc still needs valid JavaScript string encoding when embedded in Code Mode. If using a template literal, escape embedded backticks and literal ${...} sequences; do not interpolate command or file contents accidentally.',
 ].join('\n')
+const CODEMODE_GREP_RULES =
+  'For a simple fixed-text search, call grep directly with literal=true (e.g. `constructor(`). Use literal=false only for rg regex. In Code Mode, use `[(]` for a literal `(` or preserve required backslashes with a raw template such as String.raw`^\\s*constructor\\(`. Try complex patterns on one file first and fix invalid patterns before retrying.'
 const CODEMODE_STORE_RULES =
   `store(key, value) is only for small cross-call state (IDs, cursors, summaries): max ${CODEMODE_STORE_MAX_VALUE_CHARS} JSON chars per value and ${CODEMODE_STORE_MAX_TOTAL_CHARS} total across the session. Keep large data in local variables or write it to a file with a tool, delete temporary keys with store(key, undefined), and note that keys only written before compacted history are cleared on context compaction.`
 const CODEMODE_STORE_GLOBAL_LINE =
@@ -37,6 +39,7 @@ const CODEMODE_STORE_NOTE = `Store bounds: ${CODEMODE_STORE_RULES}`
 export const CODEMODE_SYSTEM_RULES = [
   'Code Mode is available for batching tool calls, chaining results, and filtering output before returning it to the model. Use direct tools for simple calls.',
   CODEMODE_SOURCE_RULES,
+  CODEMODE_GREP_RULES,
   CODEMODE_STORE_RULES,
   'If a script reports a syntax error before any tool calls, correct the source or use direct tools; never repeat the unchanged script.',
   'Keiko schedules tool calls sequentially, including calls submitted with Promise.allSettled(). Every nested call remains subject to its own policy and approval.',
@@ -91,7 +94,7 @@ export function createManagedCodemodeExtension(
       const withGuidelines: typeof definition = {
         ...definition,
         description: enhanceCodemodeDescription(definition.description),
-        promptGuidelines: [...(definition.promptGuidelines ?? []), CODEMODE_SOURCE_RULES, CODEMODE_STORE_RULES],
+        promptGuidelines: [...(definition.promptGuidelines ?? []), CODEMODE_SOURCE_RULES, CODEMODE_GREP_RULES, CODEMODE_STORE_RULES],
         ...(prepareLoadout ? { prepareLoadout } : {}),
       }
       pi.registerTool(wrap(withGuidelines))

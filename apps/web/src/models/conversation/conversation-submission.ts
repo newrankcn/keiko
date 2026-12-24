@@ -17,6 +17,8 @@ export interface LocalConversationInput {
   readonly images: readonly LocalConversationImage[]
   readonly references: readonly ContentReference[]
   readonly targetInboxId?: string
+  /** 仅一键实施消息记录方案 ID，用于从卡片复用尚未确认的发送。 */
+  readonly implementationPlanId?: string
   readonly queued: boolean
 }
 

@@ -46,6 +46,8 @@ export interface RightSidebarFileTab {
   readonly root?: string
   readonly line?: number
   readonly planId?: string
+  /** 显式再次打开计划时递增，复用标签实例但重新读取当前文档。 */
+  readonly planReloadKey?: number
   /** 可选显示名称，计划标签加载后展示可读计划标题。 */
   readonly label?: string
   /** 编辑器是否存在尚未保存的修改。 */
@@ -545,6 +547,7 @@ function mergeTabPayload(
     const nextRoot = incoming.root ?? existing.root
     const nextInitialMode = incoming.initialMode ?? existing.initialMode
     const nextInstanceKey = existing.instanceKey ?? incoming.instanceKey
+    const planReloadKey = incoming.planId ? (existing.planReloadKey ?? 0) + 1 : undefined
     if (
       existing.sessionId === incoming.sessionId &&
       existing.agentId === incoming.agentId &&
@@ -552,6 +555,7 @@ function mergeTabPayload(
       existing.root === nextRoot &&
       existing.line === incoming.line &&
       existing.planId === incoming.planId &&
+      existing.planReloadKey === planReloadKey &&
       existing.label === nextLabel &&
       existing.initialMode === nextInitialMode
     ) {
@@ -559,6 +563,7 @@ function mergeTabPayload(
     }
     return {
       ...incoming,
+      ...(planReloadKey !== undefined ? { planReloadKey } : {}),
       ...(nextRoot ? { root: nextRoot } : {}),
       ...(nextLabel ? { label: nextLabel } : {}),
       ...(existing.dirty !== undefined ? { dirty: existing.dirty } : {}),

@@ -107,6 +107,23 @@ describe('RightSidebar file tabs root rename and delete reconciliation', () => {
     })
   })
 
+  it('keeps the same plan tab and requests a fresh document each time a plan is reopened', () => {
+    const sessionId = 'sess_1'
+    const planId = 'plan_a1b2c3d4-1234-4567-8abc-0123456789ab'
+    const fileName = '会话方案-abc123.md'
+    const id = getFileTabId(fileName, { sessionId, planId })
+    const fromList = { id, kind: 'file', sessionId, planId, path: fileName, label: '当前方案' } as const
+    const href = `/v1/sessions/${sessionId}/plans/${planId}`
+    const fromCard = { id: getFileTabId(href, { sessionId, planId }), kind: 'file', sessionId, planId, path: href } as const
+    const opened = openOrFocusTab(createInitialRightSidebarState(), fromList)
+    const first = openOrFocusTab(opened, fromCard)
+    const second = openOrFocusTab(first, fromCard)
+
+    expect(first.tabs).toMatchObject([{ id, label: '当前方案', planReloadKey: 1 }])
+    expect(second.tabs).toMatchObject([{ id, label: '当前方案', planReloadKey: 2 }])
+    expect(second.activeTabId).toBe(id)
+  })
+
   it('renders full plan titles containing slashes and falls back cleanly before plan title loads', () => {
     const planIdA = 'plan_a1b2c3d4-1234-4567-8abc-0123456789ab'
     const planIdB = 'plan_b1b2c3d4-1234-4567-8abc-0123456789ab'

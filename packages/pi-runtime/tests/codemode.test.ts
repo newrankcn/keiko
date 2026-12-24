@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { ExtensionAPI, SessionEntry, ToolDefinition, ToolInfo } from '@earendil-works/pi-coding-agent'
 import type { McpRunSnapshot, SessionStore, ToolCatalogPort, ToolContext } from '@keiko/protocol'
 import {
+  CODEMODE_SYSTEM_RULES,
   CODEMODE_TOOL_NAME,
   createManagedCodemodeExtension,
   enhanceCodemodeDescription,
@@ -49,6 +50,18 @@ describe('Code Mode Pi 1.10.0 integration', () => {
     // 原地替换后不应出现重复的 store(key, value) 片段
     expect(registered!.description.match(/`store\(key, value\)`/g)?.length).toBe(1)
     expect(enhanceCodemodeDescription(registered!.description)).toBe(registered!.description)
+  })
+
+  it('shows safe grep examples with preserved regex escapes in both prompt surfaces', () => {
+    const mock = createMockExtensionApi()
+    createManagedCodemodeExtension((definition) => definition)(mock.api)
+
+    for (const guidance of [CODEMODE_SYSTEM_RULES, mock.getRegistered()?.promptGuidelines?.join('\n')]) {
+      expect(guidance).toContain('call grep directly with literal=true')
+      expect(guidance).toContain('literal=false only for rg regex')
+      expect(guidance).toContain('`[(]`')
+      expect(guidance).toContain('String.raw`^\\s*constructor\\(`')
+    }
   })
 
   it('retains compatibility with legacy bullet format and fallback append', () => {
