@@ -1,4 +1,6 @@
-import { getModelThinkingLevels, getDefaultThinkingLevel, parsePlanCommand, assertContentReferenceCommand, canSyncWebReply, type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
+import { getModelThinkingLevels, getDefaultThinkingLevel, parsePlanCommand, assertContentReferenceCommand, canSyncWebReply,
+  isStandaloneSessionControlInput, type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
+import { chatImageModelError } from '../../models/conversation/chat-images.js'
 import { ContentReferenceCards } from './ContentReferences.js'
 import { PromptModelMenu } from './PromptModelMenu.js'
 import { appStore } from '../../models/workspace/app-store.js'
@@ -225,7 +227,9 @@ export function PromptComposer({
   const fileInput = useRef<HTMLInputElement>(null)
   const activeDraftKey = useRef(draftKey)
   activeDraftKey.current = draftKey
-  useEffect(() => { setImageError(null) }, [draftKey])
+  const modelImageError = chatImageModelError(modelSupportsImages)
+  const visibleImageError = images.length && modelImageError ? modelImageError : imageError
+  useEffect(() => { setImageError(null) }, [draftKey, modelId, modelSupportsImages])
   useEffect(() => {
     if (!supportsImages || !isGatewayHealthy) { setImageLimits(null); return }
     const controller = new AbortController()
@@ -234,9 +238,12 @@ export function PromptComposer({
     }).catch(() => { if (!controller.signal.aborted) setImageError('图片上传限制加载失败，请检查 Gateway 连接') })
     return () => controller.abort()
   }, [supportsImages, isGatewayHealthy])
+  // 文件选择、粘贴和拖放共用能力与限制检查，拒绝时不更改文字或图片草稿。
+  const imageAdditionError = modelImageError ?? (imageLimits ? null : '图片上传限制暂不可用，请稍后重试')
   const addImages = (files: readonly File[]) => {
-    if (disabled || submitting || !supportsImages || !imageLimits) return
-    if (modelSupportsImages === false) { setImageError('当前模型不支持图片，请选择支持视觉的模型'); return }
+    if (disabled || submitting || !supportsImages || !files.length) return
+    if (imageAdditionError) { setImageError(imageAdditionError); return }
+    if (!imageLimits) return
     const previous = promptDraftStore.getState().drafts[draftKey]?.images ?? []
     if (previous.length + files.length > imageLimits.maxCount) { setImageError(`每条消息最多添加 ${imageLimits.maxCount} 张图片`); return }
     if (files.some((file) => !(imageLimits.mimeTypes as readonly string[]).includes(file.type) || !file.size || file.size > imageLimits.maxFileBytes)) {
@@ -259,13 +266,13 @@ export function PromptComposer({
     const submitted = promptDraftStore.getState().drafts[draftKey] ?? EMPTY_PROMPT_DRAFT
     const { input, images, references } = submitted
     const trimmed = input.trim()
-    if ((!trimmed && !images.length && !references.length) || (images.length && modelSupportsImages === false) || disabled || isSyncing || submitting || isComposingRef.current) {
+    if ((!trimmed && !images.length && !references.length) || (images.length && modelImageError) || disabled || isSyncing || submitting || isComposingRef.current) {
       return
     }
 
     try { assertContentReferenceCommand(trimmed, references) }
     catch (cause) { setImageError((cause as Error).message); return }
-    if (images.length && (trimmed === '/new' || trimmed === '/compact' || parsePlanCommand(trimmed) === '')) {
+    if (images.length && isStandaloneSessionControlInput(trimmed)) {
       setImageError('独立指令不能附带图片；计划模式可在填写需求后附图')
       return
     }
@@ -487,7 +494,7 @@ export function PromptComposer({
                 </Attachment>
               ))}
             </AttachmentGroup>}
-            {(imageError || (images.length > 0 && modelSupportsImages === false)) && <div role="alert" className="px-4 pt-2 text-xs text-destructive">{images.length > 0 && modelSupportsImages === false ? '当前模型不支持图片，请选择支持视觉的模型' : imageError}</div>}
+            {visibleImageError && <div role="alert" className="px-4 pt-2 text-xs text-destructive">{visibleImageError}</div>}
             {references.length > 0 && <div className="mx-4 mt-3 border-b border-border pb-3">
               <ContentReferenceCards references={references} disabled={disabled || submitting}
                 onRemove={(id) => updateDraft(draftKey, (current) => ({ ...current,
@@ -541,7 +548,10 @@ export function PromptComposer({
                 disabled={disabled || submitting}
                 directoryDisabled={directoryDisabled || isRunning || hasQuestion}
                 isPickingDirectory={isPickingDirectory}
-                onAddImages={supportsImages && imageLimits ? () => fileInput.current?.click() : undefined}
+                onAddImages={supportsImages ? () => {
+                  if (imageAdditionError) setImageError(imageAdditionError)
+                  else fileInput.current?.click()
+                } : undefined}
                 onSelectSkill={handleSelectSkill}
                 onSelectMcp={handleSelectMcp}
                 onPickDirectory={onPickDirectory}
@@ -663,7 +673,7 @@ export function PromptComposer({
                       type="button"
                       aria-label={isRunning ? '排队发送' : '发送消息'}
                       onClick={() => void handleSubmit()}
-                      disabled={(!input.trim() && !images.length && !references.length) || (images.length > 0 && modelSupportsImages === false) || disabled || isSyncing || submitting}
+                      disabled={(!input.trim() && !images.length && !references.length) || Boolean(images.length && modelImageError) || disabled || isSyncing || submitting}
                       className="size-8 shrink-0 rounded-full bg-primary text-primary-foreground shadow-[var(--shadow-keiko-sm)] hover:scale-105 hover:opacity-90 active:scale-95 disabled:scale-100 disabled:bg-accent disabled:text-muted-foreground/60 disabled:shadow-none flex items-center justify-center transition-[transform,background-color,color,opacity,box-shadow] duration-150 ease-[var(--ease-keiko-spring)] motion-reduce:transform-none cursor-pointer disabled:cursor-default"
                     >
                       {submitting ? (

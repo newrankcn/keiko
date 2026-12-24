@@ -2,13 +2,13 @@
 
 > HTTP/SSE 与私有宿主管理传输参考。Extension 作者使用 [类型化 API](../../extensions/README.md)；本文不作为模块导入或路由拼接教程。
 
-Gateway 声明 `session-input-queue` 能力后，本地会话可在任务运行时提交下一条输入。返回 `canQueueWebInput: true` 的外部会话始终通过此队列追加 Web 文本。HTTP 协议为 v2，普通 JSON 沿用 `{ code, data, msg }`，所有端点要求 Bearer、Origin 和既有就绪门禁。写入需要 `chat:write`，Full 会话投递、编辑及恢复另需 `chat:full_access`。
+Gateway 声明 `session-input-queue` 能力后，本地会话可在任务运行时提交下一条输入。返回 `canQueueWebInput: true` 的外部会话始终通过此队列追加 Web 文字或图片，不直接创建 Run。HTTP 协议为 v2，普通 JSON 沿用 `{ code, data, msg }`，所有端点要求 Bearer、Origin 和既有就绪门禁。写入需要 `chat:write`，Full 会话投递、编辑及恢复另需 `chat:full_access`。
 
 ## 选择渠道同步目标
 
 `GET /v1/sessions/:sessionId/reply-targets` 需要 `chat:write` 和 `channel:reply`，返回 `data.targets` 数组。每项包含 `inboxId`、`channelType`、`accountId` 和 `peer: { kind, id }`。Gateway 从当前会话真实创建过 Run 的渠道收件中筛选，按现行路由与访问策略过滤，再按渠道、账号和对端去重。归档会话返回空数组。
 
-Web 始终回显回答。同步时提交一个 `targetInboxId`，可取候选项的 `inboxId` 或原渠道消息的 `origin.inboundMessageId`。提交时目标失效会拒绝请求并保留 Web 草稿，提交后目标失效则取消同步。群目标对应原群。共享历史内的其他私聊用户各有独立地址。
+Web 始终回显回答。同步时提交一个 `targetInboxId`，可取候选项的 `inboxId` 或原渠道消息的 `origin.inboundMessageId`。提交时目标失效会拒绝请求并保留 Web 草稿，提交后目标失效则取消同步。群目标对应原群。共享历史内的其他私聊用户各有独立地址。只同步成功完成后的模型文字回答，不发送用户原文或图片。
 
 ## 1. 受理待发送输入
 
@@ -30,7 +30,7 @@ Web 始终回显回答。同步时提交一个 `targetInboxId`，可取候选项
 | body | `references` | ContentReference[] | 否 | 原有引用结构与限额，省略为空 |
 | body | `targetInboxId` | string | 否 | 当前渠道会话的目标收件引用，需 `channel:reply`。省略时回答在 Web 展示。 |
 
-渠道会话要求非空文本，图片和引用清单须为空。Web 操作者取自认证主体，幂等键按操作者隔离，首次请求摘要包含目标。每条 Web 输入独立创建一轮，和渠道消息按 FIFO 执行。Web 只能编辑、取消本人在该会话提交的待发送项，目标随首次提交固定。手动引导限本地会话，渠道自动引导要求账号、Peer 与发起人均匹配。
+渠道会话可提交纯文字、纯图片（`input: ""`）或图文，`references` 须为空；独立控制指令不能附图。图片先按[聊天图片 API](./attachments.md#上传会话图片)上传到同一会话，再按原顺序提交 `attachmentIds`。Web 操作者取自认证主体，幂等键按操作者隔离，首次请求摘要包含目标。每条 Web 输入独立创建一轮，和渠道消息按 FIFO 执行。Web 只能编辑、取消本人在该会话提交的待发送项，目标随首次提交固定。手动引导限本地会话，渠道自动引导要求账号、Peer 与发起人均匹配。
 
 ```json
 {
@@ -57,7 +57,7 @@ Web 始终回显回答。同步时提交一个 `targetInboxId`，可取候选项
 }
 ```
 
-服务端在同一 Agent 事务受理并核对 Session 附件清单，不写入附件表占用；空闲时立即尝试创建 Run，已有任务时等待旧执行器、投影、工具和扩展引用全部退出。Web 默认每个会话最多 20 条 queued/dispatching/failed 输入；按数据库整数 ID 的数值顺序逐项创建独立 Run 执行。
+服务端在同一 Agent 事务受理并核对 Session 附件清单，不写入附件表占用；空闲时立即尝试创建 Run，已有任务时等待旧执行器、投影、工具和扩展引用全部退出。Web 默认每个会话最多 20 条 queued/dispatching/failed 输入；按数据库整数 ID 的数值顺序逐项创建独立 Run 执行。排队期间若模型变为不支持图片，失败项保留原内容和 `MODEL_IMAGE_UNSUPPORTED`；可检查模型后恢复，不会静默丢图。
 
 幂等键和首次载荷摘要持久保存于内部记录。同键同原始载荷返回原 inputRef 的现状；同键不同原始载荷返回冲突；不同键相同文字允许独立发送。队列编辑和送达清理不改变首次摘要，延迟重试不会撤销编辑。`inputRef` 是 SQLite INTEGER 的规范十进制字符串，不能经 JavaScript Number 中转。正文和引用的既有命令校验仍适用。
 

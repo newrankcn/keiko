@@ -1,5 +1,6 @@
 import type {
   ChannelAccount,
+  ChannelInboundImageReader,
   ChannelInboundMessage,
   ChannelInboundRecord,
   ChannelRoute,
@@ -31,6 +32,8 @@ export interface AcceptChannelInboundInput {
   limits: ChannelIngressLimits
   /** 由驱动为本次回调提供，不持久化至收件。 */
   isCurrent?: () => boolean
+  /** 只为首次受理且通过能力、路由和容量校验的图片输入读取媒体。 */
+  readImage?: ChannelInboundImageReader
 }
 
 export type AcceptChannelInboundResult =
@@ -44,13 +47,25 @@ export type AcceptChannelInboundResult =
   | { kind: 'dropped'; reason: 'CHANNEL_INGRESS_RECORD_LIMIT' | 'CHANNEL_ROUTE_INVALID' }
 
 /** 统一门禁完成容量与 ID 检查后，在目标 Agent 事务中分配本地序号并提交接收事实。 */
-export interface ApplyChannelInboundInput extends Omit<AcceptChannelInboundInput, 'limits' | 'resolveRoute' | 'newSessionId' | 'isCurrent'> {
+export interface ApplyChannelInboundInput extends Omit<AcceptChannelInboundInput, 'limits' | 'resolveRoute' | 'newSessionId' | 'isCurrent' | 'readImage'> {
   route: ChannelRoute
   newSession: Session
   queueLimit: number
   admission: 'accepted' | 'queue_full'
   expectedCurrentSessionId: string | null
   targetSessionId: string | null
+  /** 首次受理图片时预分配，整批发布前不能认领该输入。 */
+  pendingImageIds?: readonly string[]
+}
+
+/** 核对已认领的渠道输入和有序附件；已原子绑定时返回原 Run 供幂等校验。 */
+export interface ValidateChannelRunStartInput {
+  session: Session
+  runInput: string
+  execution: RunExecutionSnapshot
+  inputRef?: string
+  inputRevision?: number
+  attachmentIds: readonly string[]
 }
 
 /** 排重恢复只读取首次接收事实；停止目标从固定取消事件推导。 */
@@ -199,11 +214,7 @@ export interface ChannelMessageStore extends ChannelAccountRegistryStore {
   /** 接收后沿已知归属查询，避免重新扫描其他 Agent。 */
   getInboundById(agentId: string, id: string): Promise<ChannelInboundRecord | null>
   /** 核对持久入站来源；starting 返回 null，已同事务绑定的 processed 返回原 Run ID。 */
-  validateRunStartSource(input: {
-    session: Session
-    runInput: string
-    execution: RunExecutionSnapshot
-  }): Promise<string | null>
+  validateRunStartSource(input: ValidateChannelRunStartInput): Promise<string | null>
   /** 按已知 Agent 读取统一输入队首；本地输入不是渠道来源。 */
   peekNextQueued(agentId: string, sessionId: string): Promise<ChannelInboundRecord | null>
   claimNextQueued(input: ClaimChannelQueuedInput): Promise<ChannelInboundRecord | null>

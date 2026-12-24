@@ -121,7 +121,7 @@ export class SessionInputService implements SessionInputRuntimePort {
     if (this.closing) throw busy('服务正在关闭')
     const ref = await this.withSession(sessionId, (session, repository) => {
       const external = parseSessionKey(session.sessionKey).kind !== 'local'
-      if (external) this.assertChannelText(input, web)
+      if (external) this.assertChannelWebInput(input, web)
       if (!external && web?.targetInboxId) throw Object.assign(new Error('本地会话没有渠道同步目标'), { code: 'CHANNEL_ROUTE_INVALID' })
       if (!external || !web) return repository.enqueue(session.id, input, key)
       return repository.enqueue(session.id, input, key, 20, new Date().toISOString(), {
@@ -140,7 +140,7 @@ export class SessionInputService implements SessionInputRuntimePort {
   async edit(sessionId: string, ref: string, revision: number, input: SubmitSessionInput, operatorId?: string): Promise<void> {
     await this.withSession(sessionId, (session, repository) => {
       const origin = this.assertWebInput(session, repository, ref, operatorId)
-      if (origin) this.assertChannelText(input, origin)
+      if (origin) this.assertChannelWebInput(input, origin)
       repository.edit(session.id, ref, revision, input)
     }, true, !!operatorId)
   }
@@ -207,14 +207,17 @@ export class SessionInputService implements SessionInputRuntimePort {
     }, false, true, run.agentId, true)
   }
 
-  async release(runId: string, ref: string): Promise<void> {
+  /** 渠道引导已经认领但未交付时，按原收件结束并保留可操作的图片失败原因。 */
+  async release(runId: string, ref: string, errorCode?: string): Promise<void> {
     const run = await this.store.getRun(runId)
     if (!run) return
     const source = this.databases.getDatabase(run.agentId).prepare(`SELECT id FROM channel_inbox_messages
       WHERE message_kind = 'text' AND event_id = ? AND session_id = ? LIMIT 1`)
       .get(conversationRecordId(ref), run.sessionId) as { id: string } | undefined
     if (source && this.channelMessages) {
-      await this.channelMessages.failBeforeRun({ agentId: run.agentId, messageId: source.id, outcomeCode: 'CHANNEL_ROUTE_INVALID', updatedAt: new Date().toISOString() })
+      const outcomeCode = errorCode && ['MODEL_IMAGE_UNSUPPORTED', 'ATTACHMENT_INVALID', 'ATTACHMENT_NOT_FOUND',
+        'ATTACHMENT_TOO_LARGE', 'ATTACHMENT_LIMIT_EXCEEDED'].includes(errorCode) ? errorCode : 'CHANNEL_ROUTE_INVALID'
+      await this.channelMessages.failBeforeRun({ agentId: run.agentId, messageId: source.id, outcomeCode, updatedAt: new Date().toISOString() })
       return
     }
     await this.withSession(run.sessionId, (_session, repository) => {
@@ -266,12 +269,12 @@ export class SessionInputService implements SessionInputRuntimePort {
 
   private repository(agentId: string): SqliteSessionInputs { return new SqliteSessionInputs(this.databases.getDatabase(agentId)) }
 
-  private assertChannelText(input: SubmitSessionInput, origin?: WebInputOrigin): void {
-    if (input.attachmentIds?.length || input.references?.length) {
-      throw Object.assign(new Error('渠道会话仅支持文本输入'), { code: 'INVALID_ARGUMENTS' })
-    }
-    if (origin?.targetInboxId && !canSyncWebReply(input.input)) {
-      throw Object.assign(new Error('独立控制指令不能同步至渠道'), { code: 'INVALID_ARGUMENTS' })
+  /** Web 续聊允许已上传的图片，不开放内容引用，也不把控制指令当作图文消息执行。 */
+  private assertChannelWebInput(input: SubmitSessionInput, origin?: WebInputOrigin): void {
+    if (input.references?.length) throw Object.assign(new Error('渠道会话暂不支持内容引用'), { code: 'INVALID_ARGUMENTS' })
+    if (!canSyncWebReply(input.input)) {
+      if (input.attachmentIds?.length) throw Object.assign(new Error('独立控制指令不能附带图片，请分开发送'), { code: 'INVALID_ARGUMENTS' })
+      if (origin?.targetInboxId) throw Object.assign(new Error('独立控制指令不能同步至渠道'), { code: 'INVALID_ARGUMENTS' })
     }
   }
 

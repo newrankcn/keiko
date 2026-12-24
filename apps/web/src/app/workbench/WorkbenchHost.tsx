@@ -1190,7 +1190,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     draftKey={promptDraftKey}
     inputRef={promptInputRef}
     replyControl={<ChannelReplyControl key={timelineKey} replies={replies} disabled={!!submission.pending || isUpdatingPermission} />}
-    supportsImages={!currentSessionSource?.isExternal}
+    supportsImages={canWriteChat && (!currentSessionSource?.isExternal || channelQueue)}
     directoryDisabled={currentSessionSource?.isExternal}
     sessionMode={currentSession ? currentSession.mode : draftSessionMode}
     onSelectSessionMode={handleSelectSessionMode}

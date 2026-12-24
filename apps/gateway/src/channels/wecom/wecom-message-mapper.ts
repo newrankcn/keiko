@@ -1,4 +1,5 @@
-import type { ChannelInboundMessage } from '@keiko/protocol'
+import { CHAT_IMAGE_LIMITS, isStandaloneSessionControlInput, type ChannelInboundBase,
+  type ChannelInboundMessage, type ChannelInboundRejectionReason } from '@keiko/protocol'
 
 export const DEFAULT_CHANNEL_INPUT_MAX_BYTES = 32 * 1024
 
@@ -8,6 +9,12 @@ export interface MapWecomMessageOptions {
   maxInputBytes?: number
 }
 
+/** 回调内的短期供应商媒体凭据，只由企微适配器使用。 */
+export interface WecomImageSource {
+  url: string
+  aesKey: string
+}
+
 interface WecomMessageBody {
   msgid: string
   aibotid: string
@@ -15,60 +22,66 @@ interface WecomMessageBody {
   chatid?: string
   from: { userid: string }
   msgtype: string
-  text?: { content?: string }
-  voice?: { content?: string }
-  mixed?: { msg_item?: unknown[]; item?: unknown[]; items?: unknown[] }
-  quote?: {
-    msgtype?: string
-    text?: { content?: string }
-    voice?: { content?: string }
-    mixed?: { msg_item?: unknown[]; item?: unknown[]; items?: unknown[] }
-  }
+  text?: { content?: unknown }
+  voice?: { content?: unknown }
+  image?: unknown
+  mixed?: unknown
+  quote?: unknown
   create_time?: string | number
 }
 
-/**
- * 将已认证企业微信连接收到的消息映射为供应商无关契约。
- * 非法身份或寻址字段抛出 CHANNEL_MESSAGE_INVALID；不支持媒体从不下载。
- */
-export function mapWecomMessage(
-  rawBody: unknown,
-  options: MapWecomMessageOptions,
-): ChannelInboundMessage {
+/** 校验已认证回调身份并分离媒体凭据；引用仅提取文字，不下载引用里的图片。 */
+export function mapWecomMessage(rawBody: unknown, options: MapWecomMessageOptions): {
+  message: ChannelInboundMessage; images?: readonly WecomImageSource[]
+} {
   const body = parseBody(rawBody, options.authenticatedBotId)
   const occurredAt = normalizeOccurredAt(body.create_time)
-  const common = {
-    channelType: 'wecom',
-    accountId: options.accountId,
-    externalMessageId: body.msgid,
-    peer: body.chattype === 'single'
-      ? { kind: 'direct' as const, id: body.from.userid }
-      : { kind: 'group' as const, id: body.chatid! },
+  const common: ChannelInboundBase = {
+    channelType: 'wecom', accountId: options.accountId, externalMessageId: body.msgid,
+    peer: body.chattype === 'single' ? { kind: 'direct', id: body.from.userid } : { kind: 'group', id: body.chatid! },
     senderId: body.from.userid,
     ...(occurredAt ? { occurredAt } : {}),
   }
-
-  if (body.msgtype === 'image' || body.msgtype === 'file' || body.msgtype === 'video') {
-    return { ...common, kind: 'ignored', reason: 'CHANNEL_MESSAGE_UNSUPPORTED' }
+  const reject = (reason: ChannelInboundRejectionReason) => ({ message: { ...common, kind: 'rejected' as const, reason } })
+  const items = body.msgtype === 'mixed' ? mixedItems(body.mixed) : []
+  const images: WecomImageSource[] = []
+  const addImage = (value: unknown): ChannelInboundRejectionReason | null => {
+    if (images.length >= CHAT_IMAGE_LIMITS.maxCount) return 'ATTACHMENT_LIMIT_EXCEEDED'
+    if (!isPlainObject(value) || typeof value.url !== 'string' || !value.url || value.url.length > 4096 ||
+        typeof value.aeskey !== 'string' || !value.aeskey || value.aeskey.length > 64) return 'ATTACHMENT_INVALID'
+    images.push({ url: value.url, aesKey: value.aeskey })
+    return null
   }
 
-  let input: string | undefined
-  if (body.msgtype === 'text') input = body.text?.content
-  else if (body.msgtype === 'voice') input = body.voice?.content
-  else if (body.msgtype === 'mixed') input = extractMixedText(body.mixed)
-  else return { ...common, kind: 'ignored', reason: 'CHANNEL_MESSAGE_UNSUPPORTED' }
+  let input = ''
+  if (body.msgtype === 'text') input = normalizeText(body.text?.content)
+  else if (body.msgtype === 'voice') input = normalizeText(body.voice?.content)
+  else if (body.msgtype === 'image') {
+    const reason = addImage(body.image)
+    if (reason) return reject(reason)
+  } else if (body.msgtype === 'mixed') {
+    input = extractMixedText(items)
+    for (const item of items) {
+      if ((item.msgtype ?? item.type) !== 'image') continue
+      const reason = addImage(item.image)
+      if (reason) return reject(reason)
+    }
+  } else return { message: { ...common, kind: 'ignored', reason: 'CHANNEL_MESSAGE_UNSUPPORTED' } }
 
-  const normalized = joinQuote(normalizeText(input), extractQuoteText(body.quote))
-  if (!normalized) return { ...common, kind: 'ignored', reason: 'CHANNEL_INPUT_EMPTY' }
+  if (images.length && isStandaloneSessionControlInput(input)) return reject('CHANNEL_IMAGE_CONTROL_UNSUPPORTED')
+  const normalized = joinQuote(input, extractQuoteText(body.quote))
+  if (!normalized && !images.length) return { message: { ...common, kind: 'ignored', reason: 'CHANNEL_INPUT_EMPTY' } }
   // `/clear` 与 `/new` 切换空白 Session；`/stop` 只取消当前 Session 的活动 Run。
-  if (normalized === '/new') return { ...common, kind: 'command', command: 'new' }
-  if (normalized === '/clear') return { ...common, kind: 'command', command: 'clear' }
-  if (normalized === '/stop') return { ...common, kind: 'command', command: 'stop' }
-  const maxInputBytes = options.maxInputBytes ?? DEFAULT_CHANNEL_INPUT_MAX_BYTES
-  if (Buffer.byteLength(normalized, 'utf8') > maxInputBytes) {
-    return { ...common, kind: 'rejected', reason: 'CHANNEL_INPUT_TOO_LARGE' }
+  if (!images.length && (normalized === '/new' || normalized === '/clear' || normalized === '/stop')) {
+    const command = normalized === '/new' ? 'new' : normalized === '/clear' ? 'clear' : 'stop'
+    return { message: { ...common, kind: 'command', command } }
   }
-  return { ...common, kind: 'input', input: normalized }
+  if (Buffer.byteLength(normalized, 'utf8') > (options.maxInputBytes ?? DEFAULT_CHANNEL_INPUT_MAX_BYTES)) {
+    return reject('CHANNEL_INPUT_TOO_LARGE')
+  }
+  return images.length
+    ? { message: { ...common, kind: 'input', input: normalized, imageCount: images.length }, images }
+    : { message: { ...common, kind: 'input', input: normalized } }
 }
 
 function parseBody(rawBody: unknown, authenticatedBotId: string): WecomMessageBody {
@@ -92,26 +105,27 @@ function parseBody(rawBody: unknown, authenticatedBotId: string): WecomMessageBo
   return rawBody as unknown as WecomMessageBody
 }
 
-function extractMixedText(mixed: WecomMessageBody['mixed']): string | undefined {
-  const items = mixed?.msg_item ?? mixed?.item ?? mixed?.items
-  if (!Array.isArray(items)) return undefined
+function mixedItems(mixed: unknown): Record<string, unknown>[] {
+  if (!isPlainObject(mixed)) return []
+  const items = mixed.msg_item ?? mixed.item ?? mixed.items
+  return Array.isArray(items) ? items.filter(isPlainObject) : []
+}
+
+function extractMixedText(items: readonly Record<string, unknown>[]): string {
   const texts: string[] = []
   for (const item of items) {
-    if (!isPlainObject(item)) continue
-    const type = item.type ?? item.msgtype
-    if (type !== 'text') continue
-    const text = isPlainObject(item.text) ? item.text.content : item.content
-    const normalized = normalizeText(typeof text === 'string' ? text : undefined)
-    if (normalized) texts.push(normalized)
+    if ((item.msgtype ?? item.type) !== 'text') continue
+    const text = normalizeText(isPlainObject(item.text) ? item.text.content : item.content)
+    if (text) texts.push(text)
   }
   return texts.join('\n')
 }
 
-function extractQuoteText(quote: WecomMessageBody['quote']): string {
-  if (!quote) return ''
-  if (quote.msgtype === 'text') return normalizeText(quote.text?.content)
-  if (quote.msgtype === 'voice') return normalizeText(quote.voice?.content)
-  if (quote.msgtype === 'mixed') return normalizeText(extractMixedText(quote.mixed))
+function extractQuoteText(quote: unknown): string {
+  if (!isPlainObject(quote)) return ''
+  if (quote.msgtype === 'text' && isPlainObject(quote.text)) return normalizeText(quote.text.content)
+  if (quote.msgtype === 'voice' && isPlainObject(quote.voice)) return normalizeText(quote.voice.content)
+  if (quote.msgtype === 'mixed') return extractMixedText(mixedItems(quote.mixed))
   return ''
 }
 
@@ -121,12 +135,12 @@ function joinQuote(input: string, quote: string): string {
   return `[引用消息]\n${quote}\n\n[当前消息]\n${input}`
 }
 
-function normalizeText(value: string | undefined): string {
-  return value?.trim() ?? ''
+function normalizeText(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
 }
 
-function normalizeOccurredAt(value: string | number | undefined): string | undefined {
-  if (value === undefined) return undefined
+function normalizeOccurredAt(value: unknown): string | undefined {
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined
   const numeric = typeof value === 'number' ? value : Number(value)
   const milliseconds = Number.isFinite(numeric)
     ? numeric < 10_000_000_000 ? numeric * 1_000 : numeric
@@ -153,7 +167,5 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 function invalidMessage(): Error & { code: 'CHANNEL_MESSAGE_INVALID' } {
-  return Object.assign(new Error('WeCom message is invalid'), {
-    code: 'CHANNEL_MESSAGE_INVALID' as const,
-  })
+  return Object.assign(new Error('WeCom message is invalid'), { code: 'CHANNEL_MESSAGE_INVALID' as const })
 }

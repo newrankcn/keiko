@@ -189,6 +189,14 @@ export function formatErrorCode(errorCode?: string | null): {
     }
   }
 
+  if (errorCode === 'MODEL_IMAGE_UNSUPPORTED') {
+    return {
+      title: '当前模型不支持图片',
+      detail: '请在输入框切换到支持视觉的模型后重试。',
+      isUnknownOutcome: false,
+    }
+  }
+
   if (errorCode === 'MODEL_NOT_FOUND') {
     return {
       title: '模型不可用',

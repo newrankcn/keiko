@@ -255,6 +255,8 @@ CREATE UNIQUE INDEX `tool_invocations_run_call_unique` ON `tool_invocations` (`r
 
 Web 在外部会话提交的 `session.input.*` 使用现有 `data` JSON 的可选 `webOrigin`，保存 `kind: "web"`、`operatorId` 和可选的 `targetInboxId`。送达后保留该来源，`run.created.data.inputRef` 指向本轮输入。选择同步时，成功完成事务在 `channel_outbox_messages` 登记 `web-final:<runId>`。`content_kind` 为 `web_final_text`，`content_ref` 指向本轮完成事件，`inbox_id` 指向同会话用于寻址的历史收件。该功能复用现有表和索引。
 
+企微图文收件仍标记 `message_kind = 'text'`。准备期间，`session.input.queued` 的 `data` JSON 以可选 `channelImagesPending: true` 标记原队列位置及预分配的有序 `attachmentIds`。整批附件就绪时在同一 Agent 事务去掉标记并更新输入版本；失败或启动时发现遗留占位则取消输入并按原收件登记 `input_failure`。未改表、索引和历史记录。
+
 ```sql
 CREATE TABLE `run_events` (
 	`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
@@ -379,6 +381,8 @@ CREATE UNIQUE INDEX `run_approvals_tool_invocation_unique` ON `run_approvals` (`
 ```
 
 #### `attachments`
+
+企微未发布附件仍使用 `staging`，仅在 `metadata` JSON 临时保存 `channelStaging: true`。同事务发布 ready 时去掉此标记；维护清理被中断的批次，不单独发布其中一张。媒体 URL、密钥和原始帧不写入数据库。
 
 ```sql
 CREATE TABLE `attachments` (

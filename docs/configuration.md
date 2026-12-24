@@ -1369,7 +1369,9 @@ Gateway 声明 `chat-images` 能力后，Desktop 与 Web 输入区支持选择�
 
 所有 ready 文件随 Session 保留，同会话允许复用。移除草稿、队列取消、消息编辑及 Run 失败不删除文件，客户端只释放预览和选择。附件没有独立删除接口。每分钟、有界维护只处理 staging/deleting；删除 Session 或历史自动清理仍复用整目录异步清理，并等待在途归档与读取退出。关闭 Gateway 停止维护并等待资源释放。桌面草稿仍只在页面内存中按会话/项目入口保存；发送失败保留附件 ID，导航中止未完成上传，已成功的迟到上传留在原 Session。
 
-实际模型需声明 image 输入能力；配置中的 vision 标签参与 Pi 模型输入能力映射。含图片的新输入不支持时直接返回 `MODEL_IMAGE_UNSUPPORTED`，不会自动换模型或忽略图片。切换为不支持图片的模型后，若有效 Pi 上下文仍有图片，在推理前明确失败。渠道、扩展入站图片以及 GIF、SVG、HEIC 和远程 URL 暂未接入。
+普通对话、项目对话和允许 Web 续聊的渠道会话共用图片输入。按会话指定模型或 Agent 默认模型判定，配置中的 `vision` 标签映射到 Pi 的 `image` 输入能力。不支持时 Web 在加图时提示并保留草稿，企微直接向原单聊或群聊提示而不下载；服务端使用 `MODEL_IMAGE_UNSUPPORTED`，模型不可用则使用 `MODEL_NOT_FOUND`。不自动换模型或忽略图片；切换模型后，若有效 Pi 上下文仍有图片，推理前仍会检查能力。
+
+企微单聊和群聊支持纯图片和图文，使用相同的文件限制；不读取引用图片或正文 URL，不新增机器人回图。默认 `dmScope: main` 下，同一 Agent 的不同私聊来源共享图文上下文，需隔离时使用既有 `per-channel-peer` 或 `per-account-channel-peer`。扩展上传仍限本地会话，GIF、SVG、HEIC 及用户提交的远程 URL 仍不支持。
 
 附件按 Session 登记，Run 与初始用户消息统一读取原始输入正文中的附件清单，`runs` 不保存附件副本。配置不变；代码更新需更新 Gateway 产物、重启并刷新客户端，数据库升级遵循本页说明的数据保留与版本迁移要求，当前迁移能力见[数据库 DDL 维护](./database-schema.md)。模型绑定对新 Run 生效，恢复重新解析当前配置。接口与错误码见[聊天图片 API](./reference/http/attachments.md)。
 

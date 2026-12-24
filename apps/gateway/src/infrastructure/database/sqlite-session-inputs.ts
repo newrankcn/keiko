@@ -108,9 +108,19 @@ export class SqliteSessionInputs {
     return rows.map(({ kind, peerId, ...row }) => ({ ...row, peer: { kind, id: peerId } }))
   }
 
-  /** 渠道复用相同输入事实；容量由入口决定，默认沿用 Web 的 20 条限制。 */
+  /** 已准备的输入共用现有队列；Web 目标与原有幂等指纹在同一写事务内核对。 */
   enqueue(sessionId: string, value: SubmitSessionInput, idempotencyKey: string, limit = 20,
     receivedAt = new Date().toISOString(), web?: { origin: WebInputOrigin; assertTarget(inboxId: string): void }): string {
+    return this.enqueueRecord(sessionId, value, idempotencyKey, limit, receivedAt, web)
+  }
+
+  /** 仅以渠道收件事务预占位置；同一批文件发布前不要求预分配 ID 已经 ready。 */
+  enqueueChannelImages(sessionId: string, input: string, attachmentIds: readonly string[], key: string, limit: number, receivedAt: string): string {
+    return this.enqueueRecord(sessionId, { input, attachmentIds }, key, limit, receivedAt, undefined, true)
+  }
+
+  private enqueueRecord(sessionId: string, value: SubmitSessionInput, idempotencyKey: string, limit: number,
+    receivedAt: string, web?: { origin: WebInputOrigin; assertTarget(inboxId: string): void }, channelImagesPending = false): string {
     this.assertTransaction()
     if (!idempotencyKey.trim()) throw conflict('发送消息需要幂等键')
     const payload = parseSessionInputPayload(value)
@@ -132,17 +142,28 @@ export class SqliteSessionInputs {
     this.ensureQueue(sessionId)
     const now = receivedAt
     const record: SessionInputRecord = { version: 1, revision: 1, state: 'queued', delivery: 'queue', keyHash, requestHash,
-      ...payload, ...(webOrigin ? { webOrigin } : {}), runId: null, targetEventRef: null, commitEventRef: null, errorCode: null, finishedAt: null, updatedAt: now }
+      ...payload, ...(webOrigin ? { webOrigin } : {}), ...(channelImagesPending ? { channelImagesPending: true } : {}),
+      runId: null, targetEventRef: null, commitEventRef: null, errorCode: null, finishedAt: null, updatedAt: now }
     assertSessionRecord({ sessionId, runId: null, seq: null, type: 'session.input', timestamp: now, data: record })
     const row = this.db.prepare("INSERT INTO run_events(session_id, run_id, seq, type, data_id, timestamp, data) VALUES (?,NULL,NULL,'session.input.queued',?,?,?) RETURNING CAST(id AS TEXT) AS id").get(sessionId, keyHash, now, stringifyStorageJson(record)) as { id: string }
-    this.validateAttachments(sessionId, payload.attachmentIds)
+    if (!channelImagesPending) this.validateAttachments(sessionId, payload.attachmentIds)
     this.touch(sessionId)
     return conversationRecordId(row.id).toString()
   }
 
+  /** 完整文件整批发布到同一事务后，才解锁原队首，不允许更改预分配的清单和正文。 */
+  completeChannelImages(sessionId: string, inputRef: string, revision: number, now: string): void {
+    this.assertTransaction()
+    const { record } = this.get(inputRef, sessionId)
+    if (!record.channelImagesPending || record.revision !== revision) throw conflict('渠道图片准备记录已变化')
+    this.validateAttachments(sessionId, record.attachmentIds)
+    const { channelImagesPending: _, ...ready } = record
+    this.update(inputRef, { ...ready, revision: revision + 1, updatedAt: now })
+  }
+
   edit(sessionId: string, inputRef: string, revision: number, value: SubmitSessionInput): void {
     const { record } = this.get(inputRef, sessionId)
-    if (record.state !== 'queued' || record.revision !== revision) throw conflict('消息已经开始发送或已被编辑')
+    if (record.state !== 'queued' || record.channelImagesPending || record.revision !== revision) throw conflict('消息已经开始发送或已被编辑')
     const payload = parseSessionInputPayload(value)
     this.validateAttachments(sessionId, payload.attachmentIds)
     this.update(inputRef, { ...record, ...payload, revision: record.revision + 1, updatedAt: new Date().toISOString() })
@@ -152,7 +173,8 @@ export class SqliteSessionInputs {
     const { record } = this.get(inputRef, sessionId)
     if (record.state === 'cancelled' && record.revision === revision + 1) return
     if (!['queued', 'failed'].includes(record.state) || record.revision !== revision) throw conflict('消息已经开始发送或已变化')
-    this.update(inputRef, { ...record, state: 'cancelled', input: null, attachmentIds: [], references: [], errorCode,
+    const { channelImagesPending: _, ...closed } = record
+    this.update(inputRef, { ...closed, state: 'cancelled', input: null, attachmentIds: [], references: [], errorCode,
       finishedAt: now, updatedAt: now, revision: record.revision + 1 })
   }
 
@@ -171,7 +193,7 @@ export class SqliteSessionInputs {
     const head = rows[0]
     if (!head?.id || head.ref !== inputRef) return null
     const first = this.get(head.ref, sessionId).record
-    if (first.revision !== revision || first.input === null) return null
+    if (first.revision !== revision || first.input === null || first.channelImagesPending) return null
     if (isSessionInputControl(first.input)) return target ? null : { ref: head.ref, record: this.claim(head.ref, revision) }
     if (first.channelBatch) return Date.parse(now) >= Date.parse(first.channelBatch.readyAt)
       ? { ref: head.ref, record: this.claim(head.ref, revision, target) } : null
@@ -242,7 +264,7 @@ export class SqliteSessionInputs {
 
   claim(inputRef: string, revision: number, target?: { runId: string; eventRef: string }): SessionInputRecord {
     const { record } = this.get(inputRef)
-    if (record.state !== 'queued' || record.revision !== revision) throw conflict('消息已经开始发送或已变化')
+    if (record.state !== 'queued' || record.channelImagesPending || record.revision !== revision) throw conflict('消息已经开始发送或已变化')
     const next: SessionInputRecord = { ...record, state: 'dispatching', delivery: target ? 'steer' : 'queue',
       runId: target?.runId ?? null, targetEventRef: target?.eventRef ?? null, revision: record.revision + 1, updatedAt: new Date().toISOString() }
     this.update(inputRef, next)

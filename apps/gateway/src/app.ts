@@ -90,6 +90,7 @@ import type {
   ChannelBinding,
   GatewayState,
   GatewayStatusResponse,
+  ImageInputModelError,
   McpCatalogLimits,
   SessionRoutingSettings,
   RunFailureDiagnostic,
@@ -520,6 +521,12 @@ export class KeikoApp {
         this.paths.configPath,
         () => this.modelProviderService?.getPiProviderDefinitions() ?? [],
       )
+      // 入站预检仅查看目录声明，运行时仍以新建或恢复时的实际模型为准。
+      const imageModelError = (agentId: string, sessionModelId?: string | null): ImageInputModelError | undefined => {
+        const modelId = sessionModelId ?? agents.get(agentId)?.modelId
+        const supports = modelId ? modelResolver.supportsImageInput(modelId) : undefined
+        return supports === undefined ? 'MODEL_NOT_FOUND' : supports ? undefined : 'MODEL_IMAGE_UNSUPPORTED'
+      }
       // 未绑定模型的 Agent 允许启动后配置；只校验显式指定或继承的非空模型 ID。
       for (const agent of agents.values()) {
         if (agent.modelId && !modelResolver.hasModel(agent.modelId)) {
@@ -564,8 +571,9 @@ export class KeikoApp {
         this.agentStores.assertAvailable(agentId)
         if (!agents.has(agentId)) throw Object.assign(new Error('Agent not found'), { code: 'AGENT_NOT_FOUND' })
       })
+      this.imageAttachments = new ImageAttachmentService(this.paths, this.agentStores, this.store, this.storageCoordinator, imageModelError)
       this.channelIngress = new ChannelIngressCoordinator(
-        this.agentStores, this.store, this.storageCoordinator,
+        this.agentStores, this.store, this.storageCoordinator, { attachments: this.imageAttachments, modelError: imageModelError },
       )
       this.channelStore = new ChannelStorageFacade(
         this.agentStores, this.store,
@@ -580,7 +588,6 @@ export class KeikoApp {
         this.logger?.log('warn', 'MemoryCuration', (error as { code?: string })?.code ?? 'MEMORY_CURATION_UNAVAILABLE')
       }, this.telemetry)
       this.sessionPlans = new SessionPlanService(this.paths, this.store)
-      this.imageAttachments = new ImageAttachmentService(this.paths, this.agentStores, this.store, this.storageCoordinator)
       this.sessionInputs = new SessionInputService(this.agentStores, this.store, this.storageCoordinator,
         conversationStore, () => this.taskRuntime, (sessionId) => Boolean(runtime?.isSessionActive(sessionId) || runtime?.isSessionPreparing(sessionId)),
         (error) => this.logger?.log('warn', 'SessionInputs', (error as { code?: string }).code ?? 'INPUT_FAILED'), this.channelStore)
@@ -1047,6 +1054,7 @@ export class KeikoApp {
       await this.channelManager.populateIngressAccounts(this.channelIngressAccounts)
       signal.throwIfAborted()
       await this.channelStore.recoverDeliveryAttempts(new Date().toISOString())
+      await this.channelIngress.recoverImagePreparations(new Date().toISOString())
       await this.channelOrchestrator.recoverAssociations()
       signal.throwIfAborted()
       await this.channelManager.reconcileConfiguredLifecycle()

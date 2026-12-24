@@ -64,6 +64,8 @@ export interface PiModelResolver {
   hasModel(modelId: string): boolean
   /** 返回显式上下文上限；未设置上限或模型不存在时返回 undefined。 */
   getContextWindow(modelId: string): number | undefined
+  /** 从当前目录读取图片能力，不初始化模型或联网；不存在或未启用时返回 undefined。 */
+  supportsImageInput(modelId: string): boolean | undefined
   /** 固化新 Run 的默认思考等级；不支持时关闭。 */
   getDefaultThinkingLevel?(modelId: string): ThinkingLevel
   /** 返回不含凭据的模型运行配置指纹；模型不存在时返回 undefined。 */
@@ -84,6 +86,10 @@ export class PiModelCatalog implements PiModelResolver {
 
   getContextWindow(modelId: string): number | undefined {
     return this.findModel(modelId)?.model.contextWindow
+  }
+
+  supportsImageInput(modelId: string): boolean | undefined {
+    return this.findModel(modelId)?.model.input.includes('image')
   }
 
   getModelConfigFingerprint(modelId: string): string | undefined {
@@ -179,6 +185,10 @@ export class CustomPiModelCatalog implements PiModelResolver {
 
   getContextWindow(modelId: string): number | undefined {
     return this.definitions.get(modelId)?.contextWindow
+  }
+
+  supportsImageInput(modelId: string): boolean | undefined {
+    return this.definitions.get(modelId)?.input.includes('image')
   }
 
   getModelConfigFingerprint(modelId: string): string | undefined {

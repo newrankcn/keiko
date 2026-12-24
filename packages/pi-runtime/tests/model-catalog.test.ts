@@ -79,6 +79,23 @@ describe('buildModelCompat', () => {
   })
 })
 
+describe('PiModelCatalog 图片能力预检', () => {
+  it('按当前启用的目录声明区分视觉、纯文本与缺失模型，无需初始化供应商', () => {
+    const text = { modelId: 'proxy/text', providerModelId: 'text', name: 'Text',
+      reasoning: false, input: ['text'] as const, maxTokens: 8192 }
+    const vision = { ...text, modelId: 'proxy/vision', providerModelId: 'vision', name: 'Vision', input: ['text', 'image'] as const }
+    const provider: PiProviderDefinition = { id: 'proxy', name: 'Proxy', api: 'openai-completions',
+      baseUrl: 'https://provider.example.test/v1', models: [{ ...text, input: [...text.input] }, { ...vision, input: [...vision.input] }] }
+    let enabledModels = provider.models
+    const catalog = new PiModelCatalog('/tmp', () => [{ ...provider, models: enabledModels }])
+    expect(catalog.supportsImageInput('proxy/text')).toBe(false)
+    expect(catalog.supportsImageInput('proxy/vision')).toBe(true)
+    expect(catalog.supportsImageInput('proxy/missing')).toBeUndefined()
+    enabledModels = provider.models.slice(0, 1)
+    expect(catalog.supportsImageInput('proxy/vision')).toBeUndefined()
+  })
+})
+
 describe('createThinkingLevelMap and Pi 1.10.0 model defaults', () => {
   it('maps Google xhigh natively while keeping max placeholder mapping', () => {
     const map = createThinkingLevelMap(['off', 'low', 'medium', 'high', 'xhigh', 'max'], undefined, 'google-generative-ai')

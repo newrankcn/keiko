@@ -1,15 +1,15 @@
 import { resizeImage } from '@earendil-works/pi-coding-agent'
 import { CHAT_IMAGE_LIMITS, type ImageAttachment } from '@keiko/protocol'
 
-/** 先检查容器头与像素预算，再复用 Pi 的 Photon 解码器验证内容；不改变原始图片。 */
-export async function inspectChatImage(bytes: Uint8Array, claimedMime: string): Promise<Pick<ImageAttachment, 'mimeType' | 'width' | 'height'>> {
+/** 按实际容器和像素预算复用 Pi 的 Photon 校验；Web 传声明 MIME，可信媒体入口可省略。原图不变。 */
+export async function inspectChatImage(bytes: Uint8Array, claimedMime?: string): Promise<Pick<ImageAttachment, 'mimeType' | 'width' | 'height'>> {
   const buffer = Buffer.from(bytes)
   if (!buffer.length || buffer.length > CHAT_IMAGE_LIMITS.maxFileBytes) {
     throw Object.assign(new Error('图片大小须在 1 字节到 10 MiB 之间'), { code: 'ATTACHMENT_TOO_LARGE' })
   }
   let dimensions: { mimeType: ImageAttachment['mimeType']; width: number; height: number }
   try { dimensions = imageHeader(buffer) } catch { throw invalidImage() }
-  if (dimensions.mimeType !== claimedMime || !dimensions.width || !dimensions.height ||
+  if ((claimedMime !== undefined && dimensions.mimeType !== claimedMime) || !dimensions.width || !dimensions.height ||
       dimensions.width * dimensions.height > CHAT_IMAGE_LIMITS.maxPixels) throw invalidImage()
   const decoded = await resizeImage(buffer, dimensions.mimeType, {
     maxWidth: CHAT_IMAGE_LIMITS.maxPixels, maxHeight: CHAT_IMAGE_LIMITS.maxPixels,

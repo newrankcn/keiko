@@ -409,9 +409,11 @@ Gateway 默认监听回环地址，`keiko.json` 的 `gateway.port` 指定监听�
 
 ## 聊天图片输入
 
-本地 HTTP/Desktop/Web 图片沿既有 Pi 执行链路：宿主上传并在 Agent 库 attachments 登记 Session 文件，队列载荷及正式用户消息正文保存有序附件清单；Run.attachments 从创建事件引用的原始输入正文投影，runs 表不保存附件副本，也不向附件表写 Run 或输入绑定。业务事务校验 Session、ready 和不可变描述，允许同会话复用。PiTaskRuntime 经 Protocol ImageAttachmentPort 校验实际输入后调用 `AgentSession.prompt(text, { images })`。不新增 Agent 内核或 Provider 调用实现，实际模型 image 能力在创建及恢复推理前校验。
+本地 HTTP、Desktop/Web（普通、项目和可续聊的渠道会话）及企微入站图片沿同一 Pi 执行链路：宿主上传并在 Agent 库 attachments 登记 Session 文件，队列载荷及正式用户消息正文保存有序附件清单；Run.attachments 从创建事件引用的原始输入正文投影，runs 表不保存附件副本，也不向附件表写 Run 或输入绑定。业务事务校验 Session、ready 和不可变描述，允许同会话复用。PiTaskRuntime 经 Protocol ImageAttachmentPort 校验实际输入后调用 `AgentSession.prompt(text, { images })`。不新增 Agent 内核或 Provider 调用实现，实际模型 image 能力在创建及恢复推理前校验。
 
 原图直接存入 Session attachments 根，文件名为附件 ID 加实际格式后缀，不扩大通用文件授权。所有 ready 文件保留到 Session 删除，移除草稿、编辑、取消和失败不物理删除；维护只恢复或清理 staging/deleting。新增 Pi Entry 的图片外置，正文同记录保存 keikoAttachments v1 恢复清单，异步文件准备先于同步事务；有效上下文恢复后再还原原生图片，以保持 token 估算和压缩语义。用户原图继续禁用 Pi 隐式缩放。内置工具、MCP 和 Code Mode 图片复用该存储边界，子结果保存附件描述。上传、归档、读取和维护纳入 Session 删除/关闭门禁，数据库事实与会话目录沿既有流程清理。持久化图片必须使用外置附件及恢复清单。具体 API、限制和状态见[聊天图片 API](../reference/http/attachments.md)。
+
+企微图片先授权、去重、核对模型能力并占原队列位置，在存储准入锁和执行槽外取已授权回调媒体；附件整批变为 ready 与原输入解锁在同一 Agent 事务完成。中断只关闭未完成批次，不重新下载已就绪项。Web 渠道续聊走上传与输入队列，不开放直接创建 Run 或扩展渠道上传。同步到企微的仍只是成功完成后的最终文字回答。
 
 ### 渠道收发消息
 

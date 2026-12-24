@@ -6,6 +6,7 @@ import {
   isRunTerminalStatus,
   type ChannelAccountIdentity,
   type ChannelInboundRecord,
+  type ChannelInboundImageReader,
   type ChannelInboundMessage,
   type ChannelInboundReceipt,
   type ChannelIngressLimits,
@@ -128,7 +129,7 @@ export class ChannelOrchestrator {
    * 执行访问控制、固化路由并提交原子接收事务。
    * 未授权、重复、存储背压或无需回复的结果不会保留本次供应商回调。
    */
-  async acceptInbound(message: ChannelInboundMessage, isCurrent?: () => boolean): Promise<ChannelInboundReceipt> {
+  async acceptInbound(message: ChannelInboundMessage, isCurrent?: () => boolean, readImage?: ChannelInboundImageReader): Promise<ChannelInboundReceipt> {
     if (this.updateBlocked()) throw channelError('KEIKO_UPDATE_BUSY', 'Gateway 正在更新，请稍后重试。')
     const key = accountKey(message.channelType, message.accountId)
     if (this.pausedAccounts.has(key)) {
@@ -136,7 +137,7 @@ export class ChannelOrchestrator {
     }
     const span = (this.options.telemetry ?? NOOP_TELEMETRY).startSpan('keiko.channel.receive', { scope: 'keiko.channels', kind: 'CONSUMER', parent: null,
       attributes: { 'keiko.channel.type': message.channelType, 'keiko.channel.account_id': message.accountId } })
-    const task = span.run(() => this.acceptInboundWithinAccount(message, isCurrent)).then((receipt) => { span.end(); return receipt },
+    const task = span.run(() => this.acceptInboundWithinAccount(message, isCurrent, readImage)).then((receipt) => { span.end(); return receipt },
       (error: unknown) => { span.end('ERROR', stableErrorCode(error)); throw error })
     const active = this.activeIngressTasks.get(key) ?? new Set<Promise<ChannelInboundReceipt>>()
     active.add(task)
@@ -149,12 +150,14 @@ export class ChannelOrchestrator {
     }
   }
 
-  private async acceptInboundWithinAccount(message: ChannelInboundMessage, isCurrent?: () => boolean): Promise<ChannelInboundReceipt> {
+  private async acceptInboundWithinAccount(message: ChannelInboundMessage, isCurrent?: () => boolean,
+    readImage?: ChannelInboundImageReader): Promise<ChannelInboundReceipt> {
     if (this.draining) {
       this.logIngress(message, 'blocked', 'gateway_draining')
       return { retainReplyContext: false }
     }
-    const account = this.accounts.get(accountKey(message.channelType, message.accountId))
+    const key = accountKey(message.channelType, message.accountId)
+    const account = this.accounts.get(key)
     if (!account) {
       this.logIngress(message, 'blocked', 'account_unavailable')
       return { retainReplyContext: false }
@@ -167,8 +170,10 @@ export class ChannelOrchestrator {
     try {
       const accepted = await this.messageStore.acceptInboundAtomic({
         message,
-        isCurrent: () => !this.draining && !this.pausedAccounts.has(accountKey(message.channelType, message.accountId)) &&
-          this.accountAllowsWork(message.channelType, message.accountId) && (isCurrent?.() ?? true),
+        ...(readImage ? { readImage } : {}),
+        isCurrent: () => !this.draining && !this.pausedAccounts.has(key) && !this.updateBlocked() &&
+          this.accountAllowsWork(message.channelType, message.accountId) &&
+          this.accounts.get(key)?.accessPolicy.allows(message.peer, message.senderId) === true && (isCurrent?.() ?? true),
         resolveRoute: () => account.ingressAllowed ? this.router.resolve(message.channelType, message.accountId, message.peer) : null,
         newSessionId: this.createId('sess'),
         recordId: this.createId('channel_message'),
@@ -195,8 +200,10 @@ export class ChannelOrchestrator {
       const passiveNotice = accepted.record.status === 'queued' && accepted.record.sessionId
         ? await this.queueNoticeIfWaiting(message, accepted.record)
         : undefined
-      if (accepted.record.status === 'queued' && accepted.record.sessionId) {
-        void this.wakeSession(accepted.record.agentId, accepted.record.sessionId).catch(() => undefined)
+      const { sessionId, eventId, status } = accepted.record
+      if (sessionId && (status === 'queued' || eventId && message.kind === 'input' && message.imageCount)) {
+        // 只唤醒实际入过队的图片；能力拒收不触碰执行队列。
+        void this.wakeSession(accepted.record.agentId, sessionId).catch(() => undefined)
       }
       return {
         retainReplyContext: accepted.record.status === 'queued' || accepted.record.resultCode !== 'CHANNEL_INPUT_EMPTY',
@@ -361,7 +368,7 @@ export class ChannelOrchestrator {
       throw error
     }
     const next = await this.messageStore.peekNextQueued(session.agentId, session.id)
-    if (!next || this.draining || this.updateBlocked()) return
+    if (!next || next.channelImagesPending || this.draining || this.updateBlocked()) return
     const key = accountKey(next.channelType, next.accountId)
     if (this.pausedAccounts.has(key) || !this.accountAllowsWork(next.channelType, next.accountId)) return
     const denied = this.sourceBlockCode(next)
@@ -393,7 +400,7 @@ export class ChannelOrchestrator {
     const active = await this.sessionStore.getActiveRunBySession(sessionId, agentId)
     if (active) {
       const next = await this.messageStore.peekNextQueued(agentId, sessionId)
-      if (active.status !== 'running' || active.execution.origin.kind !== 'channel' || !next?.eventId || next.inputRevision === null) return
+      if (active.status !== 'running' || active.execution.origin.kind !== 'channel' || !next?.eventId || next.inputRevision === null || next.channelImagesPending) return
       const origin = active.execution.origin
       if (next.channelType !== account.identity.channelType || next.accountId !== account.identity.accountId ||
           next.channelType !== origin.channelType || next.accountId !== origin.accountId || next.senderId !== origin.senderId ||
@@ -426,6 +433,7 @@ export class ChannelOrchestrator {
       const handle = await span.run(() => this.runtime.start({
         sessionId: sessionIdForRun,
         input: inputForRun,
+        ...(claimed.attachmentIds?.length ? { attachmentIds: claimed.attachmentIds } : {}),
         inputRef: claimed.eventId!,
         inputRevision: claimed.inputRevision!,
         idempotencyKey,
@@ -489,6 +497,9 @@ export class ChannelOrchestrator {
         session,
         runInput: record.input,
         execution: executionFor(record),
+        inputRef: record.eventId ?? undefined,
+        inputRevision: record.inputRevision ?? undefined,
+        attachmentIds: record.attachmentIds ?? [],
       })
       return true
     } catch (error: unknown) {
@@ -548,7 +559,8 @@ function stableErrorCode(error: unknown): string {
 
 function isTerminalStartFailure(code: string): boolean {
   return code === 'AGENT_NOT_FOUND' ||
-    code === 'MODEL_NOT_FOUND' ||
+    code === 'MODEL_NOT_FOUND' || code === 'MODEL_IMAGE_UNSUPPORTED' ||
+    code === 'ATTACHMENT_INVALID' || code === 'ATTACHMENT_NOT_FOUND' || code === 'ATTACHMENT_TOO_LARGE' || code === 'ATTACHMENT_LIMIT_EXCEEDED' ||
     code === 'SESSION_NOT_FOUND' ||
     code === 'IDEMPOTENCY_CONFLICT' ||
     code === 'INVALID_PATH' ||

@@ -86,6 +86,7 @@ import {
   getRunCancelReason,
   parsePlanCommand,
   parseSessionKey,
+  isStandaloneSessionControlInput,
   isPlanModeOnlyRun,
   requiresVaultApproval,
   EXECUTION_CAPACITY_FULL_CODE,
@@ -471,8 +472,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     assertContentReferenceCommand(input.input, references)
     if (!input.input.trim() && !attachmentIds.length && !references.length) throw invalidArguments('请输入文字、添加图片或引用内容')
     if (references.length && input.execution.origin.kind !== 'local') throw invalidArguments('当前仅本地聊天支持内容引用')
-    if (attachmentIds.length && input.execution.origin.kind !== 'local') throw invalidArguments('当前仅本地聊天支持图片输入')
     assertRunExecutionSnapshot(input.execution)
+    if (attachmentIds.length && input.execution.origin.kind !== 'local' && isStandaloneSessionControlInput(input.input)) {
+      throw invalidArguments('独立指令不能附带图片，请分开发送')
+    }
     const session = await this.store.getSession(input.sessionId)
     if (!session) throw Object.assign(new Error(`Session not found: ${input.sessionId}`), { code: 'SESSION_NOT_FOUND' })
     await this.store.assertSessionUsable(session.id)
@@ -481,6 +484,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       throw invalidArguments('渠道会话中的 Web 任务必须由已认领的输入创建')
     }
     if (input.execution.origin.kind === 'channel') {
+      if (attachmentIds.length && (!input.inputRef || !input.inputRevision)) throw invalidArguments('渠道图片必须来自已认领的输入')
       if (!this.channelMessages) {
         throw Object.assign(new Error('Channel message store is unavailable'), { code: 'CHANNEL_ROUTE_INVALID' })
       }
@@ -488,6 +492,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         session,
         runInput: input.input,
         execution: input.execution,
+        inputRef: input.inputRef,
+        inputRevision: input.inputRevision,
+        attachmentIds,
       })
       if (runId) {
         const existing = await this.requireRun(runId)
@@ -783,7 +790,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         const input = claimedInput.record
         const attachments = input.attachmentIds.length ? await this.options.attachments?.resolve(run.sessionId, input.attachmentIds) : []
         if (!attachments) throw invalidArguments('图片服务不可用')
-        if (attachments.length && !(await this.models.resolve(this.configFor(run).modelId)).model.input.includes('image')) {
+        // 引导沿用正在运行的实际模型，而不是可能已热更新的模型目录声明。
+        if (attachments.length && !execution.session?.model?.input.includes('image')) {
           throw Object.assign(new Error('当前模型不支持图片'), { code: 'MODEL_IMAGE_UNSUPPORTED' })
         }
         const images = await Promise.all(attachments.map(async (attachment) => ({ type: 'image' as const,
@@ -795,7 +803,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         await execution.session!.sendCustomMessage({ customType: 'keiko.user-input',
           content: [{ type: 'text', text }, ...images], display: false, details: { runId, inputRef: claimedInputRef } }, { deliverAs: 'steer' })
       } catch (error) {
-        if (claimed) await inputs.release(runId, claimedInputRef)
+        if (claimed) await inputs.release(runId, claimedInputRef, observationError(error))
         throw error
       }
     })()

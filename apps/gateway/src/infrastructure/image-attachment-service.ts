@@ -4,7 +4,8 @@ import { constants, lstatSync } from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { CHAT_IMAGE_LIMITS, conversationRecordId, parseSessionInputRecord, parseImageAttachmentIds, parseSessionKey,
-  type Attachment, type ImageAttachment, type ImageAttachmentPort, type SessionAttachmentPort, type Session } from '@keiko/protocol'
+  type Attachment, type ChannelInboundImageReader, type ImageAttachment, type ImageAttachmentPort, type ImageInputModelError,
+  type SessionAttachmentPort, type Session } from '@keiko/protocol'
 import { inspectChatImage } from '@keiko/pi-runtime'
 import type Database from 'better-sqlite3'
 import { assertStorageEnum, stringifyStorageJson } from './database/sqlite-value-validation.js'
@@ -15,6 +16,7 @@ import { resolveSessionStorageDirectory, type StoragePaths } from './storage-pat
 
 type Identity = Pick<Session, 'id' | 'agentId'>
 interface AttachmentRow { id: string; session_id: string; metadata: string; storage_key: string; state: string; created_at: string }
+const CHANNEL_IMAGE_PREPARATION_TIMEOUT_MS = 30_000
 
 /** 附件只能从 staging 发布或进入清理；校验目标状态后按所属 Session 条件更新。 */
 function setAttachmentState(db: Database.Database, sessionId: string, id: string, state: 'ready' | 'deleting'): number {
@@ -33,18 +35,33 @@ export class ImageAttachmentService implements ImageAttachmentPort, SessionAttac
   private uploads = 0
 
   constructor(private readonly paths: StoragePaths, private readonly databases: AgentStoreManager,
-    private readonly store: StorageFacade, private readonly coordinator: StorageCoordinator) {}
+    private readonly store: StorageFacade, private readonly coordinator: StorageCoordinator,
+    private readonly modelError: (agentId: string, sessionModelId?: string | null) => ImageInputModelError | undefined) {}
 
   /** Session 删除与宿主关闭必须等待所有在途归档、读取和维护退出。 */
   isSessionActive(sessionId: string): boolean { return (this.active.get(sessionId) ?? 0) > 0 }
 
-  /** 用户上传验证实际格式和像素；同字节的独立上传仍有自己的附件身份和文件。 */
-  async upload(sessionId: string, bytes: Buffer, mimeType: string, fileName: string): Promise<ImageAttachment> {
+  /** 扩展仍只可向本地会话上传；图片归属和实际格式均由宿主校验。 */
+  upload(sessionId: string, bytes: Buffer, mimeType: string, fileName: string): Promise<ImageAttachment> {
+    return this.uploadChatImage(sessionId, bytes, mimeType, fileName, false)
+  }
+
+  /** 仅供已通过 Web 写入鉴权的 HTTP 入口；落盘前检查目标会话当前模型，不授予 Run 创建权限。 */
+  uploadFromWeb(sessionId: string, bytes: Buffer, mimeType: string, fileName: string): Promise<ImageAttachment> {
+    return this.uploadChatImage(sessionId, bytes, mimeType, fileName, true)
+  }
+
+  private async uploadChatImage(sessionId: string, bytes: Buffer, mimeType: string, fileName: string, fromWeb: boolean): Promise<ImageAttachment> {
     if (this.uploads >= CHAT_IMAGE_LIMITS.maxCount) throw failure('ATTACHMENT_LIMIT_EXCEEDED', '同时上传的图片过多，请稍后重试')
     this.uploads++
     try {
       return await this.usingSession(sessionId, async () => {
-        const session = await this.requireSession(sessionId, true)
+        const session = await this.requireSession(sessionId, fromWeb ? 'chat-write' : 'local-write')
+        if (fromWeb) {
+          const code = this.modelError(session.agentId, session.modelId)
+          if (code) throw failure(code, code === 'MODEL_IMAGE_UNSUPPORTED'
+            ? '当前模型不支持图片，请选择支持视觉的模型' : '当前会话没有可用模型，请先选择已启用的模型')
+        }
         const dimensions = await inspectChatImage(bytes, mimeType)
         const attachment: ImageAttachment = { id: `img_${crypto.randomUUID()}`, kind: 'image',
           fileName: fileName.replace(/[\u0000-\u001f\u007f/\\]/g, '_').slice(0, 200) || '图片',
@@ -53,6 +70,58 @@ export class ImageAttachmentService implements ImageAttachmentPort, SessionAttac
         return attachment
       })
     } finally { this.uploads-- }
+  }
+
+  /** 在锁外顺序准备企微原图，保持会话门禁直到发布或清理结束；publish 只能在原收件事务内执行。 */
+  async prepareChannelImages(session: Identity, ids: readonly string[], read: ChannelInboundImageReader, isCurrent: () => boolean,
+    finish: (publish: () => void) => Promise<void>): Promise<void> {
+    parseImageAttachmentIds(ids)
+    const signal = AbortSignal.timeout(CHANNEL_IMAGE_PREPARATION_TIMEOUT_MS)
+    const assertCurrent = () => {
+      if (!isCurrent()) throw failure('CHANNEL_IMAGE_PREPARATION_INTERRUPTED', '渠道图片回调已失效')
+      if (signal.aborted) throw failure('CHANNEL_IMAGE_DOWNLOAD_FAILED', '渠道图片准备超时')
+    }
+    await this.usingSession(session.id, async () => {
+      const staged: AttachmentRow[] = []
+      let remaining: number = CHAT_IMAGE_LIMITS.maxTotalBytes
+      try {
+        for (const [index, id] of ids.entries()) {
+          assertCurrent()
+          const maxBytes = Math.min(remaining, CHAT_IMAGE_LIMITS.maxFileBytes)
+          if (!maxBytes) throw failure('ATTACHMENT_LIMIT_EXCEEDED', '每条消息的图片合计不能超过 20 MiB')
+          let payload: Uint8Array
+          try { payload = await read(index, maxBytes, signal) } catch (error) {
+            if (remaining < CHAT_IMAGE_LIMITS.maxFileBytes && (error as NodeJS.ErrnoException | null)?.code === 'ATTACHMENT_TOO_LARGE') {
+              throw failure('ATTACHMENT_LIMIT_EXCEEDED', '每条消息的图片合计不能超过 20 MiB')
+            }
+            throw error
+          }
+          assertCurrent()
+          if (payload.byteLength > remaining) throw failure('ATTACHMENT_LIMIT_EXCEEDED', '每条消息的图片合计不能超过 20 MiB')
+          if (payload.byteLength > CHAT_IMAGE_LIMITS.maxFileBytes) throw failure('ATTACHMENT_TOO_LARGE', '单张图片不能超过 10 MiB')
+          const bytes = Buffer.isBuffer(payload) ? payload : Buffer.from(payload)
+          const dimensions = await inspectChatImage(bytes)
+          assertCurrent()
+          const attachment: ImageAttachment = { id, kind: 'image', fileName: `图片-${index + 1}.${extension(dimensions.mimeType)}`,
+            ...dimensions, byteSize: bytes.length, sha256: digest(bytes) }
+          staged.push(await this.stage(session, bytes, attachment, true))
+          remaining -= bytes.length
+        }
+        await finish(() => {
+          assertCurrent()
+          const db = this.database(session)
+          if (!db.inTransaction) throw failure('STORAGE_CONSISTENCY_ERROR', '渠道图片必须与原收件同时发布')
+          const publish = db.prepare(`UPDATE attachments SET state = 'ready', metadata = json_remove(metadata, '$.channelStaging')
+            WHERE id = ? AND session_id = ? AND state = 'staging' AND json_extract(metadata, '$.channelStaging') = 1`)
+          for (const row of staged) if (publish.run(row.id, session.id).changes !== 1) {
+            throw failure('STORAGE_CONSISTENCY_ERROR', '待发布的渠道附件已变化')
+          }
+        })
+      } catch (error) {
+        for (const row of staged) await this.discardStaging(session, row).catch(() => undefined)
+        throw error
+      }
+    })
   }
 
   /** 受管上下文归档复用本会话相同字节的 ready 文件；不写输入绑定或跨会话共享关系。 */
@@ -94,7 +163,7 @@ export class ImageAttachmentService implements ImageAttachmentPort, SessionAttac
   async resolve(sessionId: string, ids: readonly string[]): Promise<readonly ImageAttachment[]> {
     parseImageAttachmentIds(ids)
     if (!ids.length) return []
-    const session = await this.requireSession(sessionId, true)
+    const session = await this.requireSession(sessionId, 'chat-write')
     const attachments: ImageAttachment[] = []
     for (const id of ids) {
       const result = await this.usingSession(sessionId, () => this.readFile(session, id))
@@ -113,7 +182,7 @@ export class ImageAttachmentService implements ImageAttachmentPort, SessionAttac
 
   /** 引导读取校验当前认领输入的清单，队列状态保留在业务记录中。 */
   async readInput(inputRef: string, sessionId: string, attachment: ImageAttachment): Promise<{ data: string; mimeType: string }> {
-    const session = await this.requireSession(sessionId, true)
+    const session = await this.requireSession(sessionId, 'chat-write')
     const input = this.database(session).prepare("SELECT data FROM run_events WHERE id = ? AND session_id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.delivered','session.input.cancelled','session.input.failed')")
       .get(conversationRecordId(inputRef), sessionId) as { data: string } | undefined
     const record = input ? parseSessionInputRecord(JSON.parse(input.data)) : null
@@ -159,12 +228,25 @@ export class ImageAttachmentService implements ImageAttachmentPort, SessionAttac
   }
 
   private async persist(session: Identity, bytes: Buffer, attachment: Attachment): Promise<void> {
+    const row = await this.stage(session, bytes, attachment)
+    try {
+      if (setAttachmentState(this.database(session), session.id, attachment.id, 'ready') !== 1) {
+        throw failure('STORAGE_CONSISTENCY_ERROR', '附件归档登记已变化')
+      }
+    } catch (error) {
+      await this.discardStaging(session, row).catch(() => undefined)
+      throw error
+    }
+  }
+
+  /** staging 文件对读取者不可见；渠道标记使维护不能在重启后单独发布其中一张。 */
+  private async stage(session: Identity, bytes: Buffer, attachment: Attachment, channelStaging = false): Promise<AttachmentRow> {
     const db = this.database(session)
     if (db.inTransaction) throw failure('STORAGE_CONSISTENCY_ERROR', '附件归档必须先于业务事务')
     this.coordinator.assertAdmissionHealthy()
     const storageKey = `${attachment.id}.${extension(attachment.mimeType)}`
-    const row: AttachmentRow = { id: attachment.id, session_id: session.id, metadata: stringifyStorageJson(attachment), storage_key: storageKey, state: 'staging', created_at: new Date().toISOString() }
-    assertStorageEnum(row.state, ['staging', 'ready', 'deleting'], 'attachment state')
+    const metadata = channelStaging ? { ...attachment, channelStaging: true } : attachment
+    const row: AttachmentRow = { id: attachment.id, session_id: session.id, metadata: stringifyStorageJson(metadata), storage_key: storageKey, state: 'staging', created_at: new Date().toISOString() }
     // Session 文件门禁已在归档前占用；短同步登记不重入调用方可能持有的全局准入。
     db.prepare("INSERT INTO attachments(id, session_id, metadata, storage_key, state, created_at) VALUES (?, ?, ?, ?, 'staging', ?)")
       .run(attachment.id, session.id, row.metadata, storageKey, row.created_at)
@@ -175,16 +257,19 @@ export class ImageAttachmentService implements ImageAttachmentPort, SessionAttac
       const temporary = this.temporary(session, attachment.id)
       const file = await fs.open(temporary, 'wx', 0o600)
       try { await file.writeFile(bytes); await file.sync() } finally { await file.close() }
-      // link 以独占方式发布完整文件，不覆盖已有目标；临时名与正式名位于同一文件系统。
+      // link 以独占方式落盘完整文件，不覆盖已有目标；只有 ready 行可对外读取。
       await fs.link(temporary, this.filePath(session, row))
       await fs.unlink(temporary)
-      const changed = setAttachmentState(this.database(session), session.id, attachment.id, 'ready')
-      if (changed !== 1) throw failure('STORAGE_CONSISTENCY_ERROR', '附件归档登记已变化')
+      return row
     } catch (error) {
-      setAttachmentState(db, session.id, attachment.id, 'deleting')
-      await this.removeIncomplete(session, row).catch(() => undefined)
+      await this.discardStaging(session, row).catch(() => undefined)
       throw error
     }
+  }
+
+  private async discardStaging(session: Identity, row: AttachmentRow): Promise<void> {
+    setAttachmentState(this.database(session), session.id, row.id, 'deleting')
+    await this.removeIncomplete(session, row)
   }
 
   private async readFile(session: Identity, id: string): Promise<{ bytes: Buffer; attachment: Attachment }> {
@@ -230,12 +315,13 @@ export class ImageAttachmentService implements ImageAttachmentPort, SessionAttac
         if (!db.prepare('SELECT 1 FROM sessions WHERE id = ?').get(session.id)) continue
         try {
           await this.usingSession(session.id, async () => {
-            if (row.state === 'staging') {
+            const metadata = row.state === 'staging' ? JSON.parse(row.metadata) as Attachment & { channelStaging?: true } : undefined
+            // 渠道 staging 缺少同批提交时不可复活；启动时原输入已按中断关闭。
+            if (metadata && !metadata.channelStaging) {
               try {
                 const file = await fs.open(this.filePath(session, row), constants.O_RDONLY | constants.O_NOFOLLOW)
                 try {
                   const stat = await file.stat()
-                  const metadata = JSON.parse(row.metadata) as Attachment
                   if (!stat.isFile() || stat.size !== metadata.byteSize || digest(await file.readFile()) !== metadata.sha256) throw failure('ATTACHMENT_INVALID', '未完成附件内容不一致')
                 } finally { await file.close() }
                 setAttachmentState(db, session.id, row.id, 'ready')
@@ -245,8 +331,8 @@ export class ImageAttachmentService implements ImageAttachmentPort, SessionAttac
                 const code = (error as NodeJS.ErrnoException).code
                 if (code !== 'ENOENT' && code !== 'ATTACHMENT_INVALID') throw error
               }
-              setAttachmentState(db, session.id, row.id, 'deleting')
             }
+            if (row.state === 'staging') setAttachmentState(db, session.id, row.id, 'deleting')
             await this.removeIncomplete(session, row)
           })
         } catch (error) { firstError ??= error }
@@ -287,11 +373,13 @@ export class ImageAttachmentService implements ImageAttachmentPort, SessionAttac
     return directory
   }
 
-  private async requireSession(id: string, writable = false): Promise<Session> {
+  private async requireSession(id: string, access: 'read' | 'local-write' | 'chat-write' = 'read'): Promise<Session> {
     const session = await this.store.getSession(id)
     if (!session) throw failure('SESSION_NOT_FOUND', '会话不存在')
-    if (writable) {
-      if (parseSessionKey(session.sessionKey).kind !== 'local') throw failure('SESSION_CHANNEL_MISMATCH', '外部会话不能从聊天界面上传图片')
+    if (access !== 'read') {
+      if (access === 'local-write' && parseSessionKey(session.sessionKey).kind !== 'local') {
+        throw failure('SESSION_CHANNEL_MISMATCH', '当前入口不能向外部会话上传图片')
+      }
       await this.store.assertSessionUsable(id)
     }
     return session
