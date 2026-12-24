@@ -150,6 +150,7 @@ import type {
   LoginInput,
   LoginResponse,
   LogoutInput,
+  RenewSessionResponse,
   PermissionCatalogResponse,
   ResetUserPasswordInput,
   RoleView,
@@ -1872,6 +1873,15 @@ export class KeikoGatewayClient {
     return this.request<ChangeMyPasswordResponse>('/v1/auth/password', {
       method: 'POST',
       body: JSON.stringify(input),
+    })
+  }
+
+  /** 活跃会话续期；服务端校验当前 JWT 后返回完整有效期的新凭据。 */
+  renewSession(signal?: AbortSignal): Promise<RenewSessionResponse> {
+    return this.request<RenewSessionResponse>('/v1/auth/session/renew', {
+      method: 'POST',
+      body: JSON.stringify({}),
+      signal,
     })
   }
 

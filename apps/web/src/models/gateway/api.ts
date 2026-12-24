@@ -17,6 +17,7 @@ import {
   readStoredAuth,
   writeStoredAuth,
   type GatewayCredentialKind,
+  type StoredGatewayAuth,
 } from '../auth/credential-storage.js'
 import type {
   AccessMode,
@@ -175,6 +176,9 @@ const runtimeToken = normalizeToken(runtimeConfig?.token)
 let gatewayToken: string | undefined = !runtimeLoggedOut && runtimeToken ? runtimeToken : undefined
 let gatewayCredentialKind: GatewayCredentialKind | undefined = gatewayToken ? 'gateway-token' : undefined
 let gatewayUserId: string | undefined
+let gatewaySessionExpiresAt: string | undefined
+// 认证凭据或有效期变更通知；续期调度器依赖它在登录、续签、跨标签页同步与清理后重排定时器。
+const gatewaySessionListeners = new Set<() => void>()
 // 页面初始化即从地址栏移除一次性授权码；StrictMode 的重复挂载共用一次兑换。
 const desktopAuthorizationCode = takeDesktopAuthorizationCode()
 let desktopConnection: Promise<void> | undefined
@@ -269,6 +273,62 @@ export function getGatewayCredentialKind(): GatewayCredentialKind | undefined {
   return gatewayCredentialKind
 }
 
+/** 返回当前账号登录凭据的到期时间；Gateway Token 或未连接时返回 undefined。 */
+export function getGatewaySessionExpiresAt(): string | undefined {
+  return gatewayCredentialKind === 'user' ? gatewaySessionExpiresAt : undefined
+}
+
+/** 订阅当前实例凭据与有效期变化；返回取消订阅函数。 */
+export function subscribeGatewaySessionChanged(listener: () => void): () => void {
+  gatewaySessionListeners.add(listener)
+  return () => { gatewaySessionListeners.delete(listener) }
+}
+
+/** 在凭据或有效期变化后通知监听方；单个监听器异常不得阻断认证主流程。 */
+function notifyGatewaySessionChanged(): void {
+  for (const listener of [...gatewaySessionListeners]) {
+    try { listener() } catch { /* 续期调度异常不得影响认证状态更新。 */ }
+  }
+}
+
+/** 本地 expiresAt 缺失或损坏时从 JWT payload 读取 exp 兜底，仅用于续期排程。 */
+function resolveUserExpiresAt(token: string, expiresAt?: string): string | undefined {
+  if (expiresAt && Number.isFinite(Date.parse(expiresAt))) return expiresAt
+  const segment = token.split('.')[1]
+  if (!segment) return undefined
+  try {
+    const normalized = segment.replace(/-/g, '+').replace(/_/g, '/')
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=')
+    const payload = JSON.parse(globalThis.atob(padded)) as { exp?: unknown }
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      return new Date(payload.exp * 1000).toISOString()
+    }
+  } catch { /* 非标准 JWT 时交由调用方在连接后触发一次续签。 */ }
+  return undefined
+}
+
+/** 仅在内存仍持有发起请求时的旧凭据时写入续期结果，防止迟到响应覆盖改密或跨标签页新凭据。 */
+function adoptUserSession(
+  instanceId: string,
+  token: string,
+  expiresAt: string,
+  userId: string | undefined,
+): void {
+  gatewayToken = token
+  gatewayCredentialKind = 'user'
+  gatewayUserId = userId ?? gatewayUserId
+  const resolvedExpiresAt = resolveUserExpiresAt(token, expiresAt)
+  gatewaySessionExpiresAt = resolvedExpiresAt
+  writeStoredAuth(instanceId, {
+    kind: 'user',
+    token,
+    ...(resolvedExpiresAt ? { expiresAt: resolvedExpiresAt } : {}),
+    ...(gatewayUserId ? { userId: gatewayUserId } : {}),
+  })
+  gatewayClient.reconnectEventStream()
+  notifyGatewaySessionChanged()
+}
+
 /** 记录当前已认证用户主体的 userId，供本人改密续签同步使用。 */
 export function rememberAuthenticatedPrincipal(principal: AuthPrincipalView | null): void {
   if (principal?.kind === 'user') {
@@ -303,7 +363,9 @@ export function activateStoredAuth(instanceId: string | undefined, mode?: AuthMo
   gatewayToken = stored.token
   gatewayCredentialKind = stored.kind
   gatewayUserId = stored.userId
+  gatewaySessionExpiresAt = stored.kind === 'user' ? resolveUserExpiresAt(stored.token, stored.expiresAt) : undefined
   pendingAuthInstanceId = normalizedId
+  notifyGatewaySessionChanged()
   return true
 }
 
@@ -317,10 +379,31 @@ export function clearDisabledGatewayTokenAuth(instanceId: string | undefined): b
     gatewayToken = undefined
     gatewayCredentialKind = undefined
     gatewayUserId = undefined
+    gatewaySessionExpiresAt = undefined
     pendingAuthInstanceId = undefined
     gatewayClient.disconnectEventStream()
+    notifyGatewaySessionChanged()
   }
   return removed
+}
+
+/** 将本地存储中的有效凭据应用于当前内存；仅在 Token、类型、用户或有效期变化时通知并重连。 */
+function applyStoredCredential(targetInstanceId: string, stored: StoredGatewayAuth): boolean {
+  const nextExpiresAt = stored.kind === 'user' ? resolveUserExpiresAt(stored.token, stored.expiresAt) : undefined
+  const nextUserId = stored.kind === 'user' ? stored.userId : undefined
+  const changed = stored.token !== gatewayToken ||
+    stored.kind !== gatewayCredentialKind ||
+    nextUserId !== gatewayUserId ||
+    nextExpiresAt !== gatewaySessionExpiresAt
+  if (!changed) return false
+  gatewayToken = stored.token
+  gatewayCredentialKind = stored.kind
+  gatewayUserId = nextUserId
+  gatewaySessionExpiresAt = nextExpiresAt
+  pendingAuthInstanceId = targetInstanceId
+  gatewayClient.reconnectEventStream()
+  notifyGatewaySessionChanged()
+  return true
 }
 
 /** 从本地持久化存储同步当前实例最新用户 JWT（用于同实例其他标签页改密后的无缝续签）。 */
@@ -330,12 +413,17 @@ export function syncUserAuthFromStorage(expectedUserId?: string): boolean {
   const stored = readStoredAuth(targetInstanceId)
   if (!stored || stored.kind !== 'user') return false
   if (expectedUserId && stored.userId && stored.userId !== expectedUserId) return false
-  const rotated = gatewayToken !== stored.token
-  gatewayToken = stored.token
-  gatewayCredentialKind = 'user'
-  gatewayUserId = stored.userId ?? gatewayUserId
-  if (rotated) gatewayClient.reconnectEventStream()
-  return true
+  return applyStoredCredential(targetInstanceId, stored)
+}
+
+/** 同步当前实例本地存储中最新的有效凭据；用于认证失败恢复时复用其他标签页刚写入的 Token。 */
+export function syncLatestStoredAuth(expectedUserId?: string): boolean {
+  const targetInstanceId = gatewayInstanceId ?? pendingAuthInstanceId
+  if (!targetInstanceId) return false
+  const stored = readStoredAuth(targetInstanceId)
+  if (!stored) return false
+  if (stored.kind === 'user' && expectedUserId && stored.userId && stored.userId !== expectedUserId) return false
+  return applyStoredCredential(targetInstanceId, stored)
 }
 
 /** 验证 Gateway Token 后启用并按 instanceId 持久化；验证失败不写入、不覆盖已有凭据。 */
@@ -355,11 +443,13 @@ export async function connectGateway(token: string): Promise<void> {
   gatewayToken = normalizedToken
   gatewayCredentialKind = 'gateway-token'
   gatewayUserId = undefined
+  gatewaySessionExpiresAt = undefined
   clearLogoutMarkers()
   writeStoredAuth(status.instanceId, {
     kind: 'gateway-token',
     token: normalizedToken,
   })
+  notifyGatewaySessionChanged()
 }
 
 /** 清除当前连接凭据；不会停止 Gateway 或取消服务端任务。 */
@@ -371,26 +461,35 @@ export function clearGatewayToken(options: ClearGatewayTokenOptions = {}): boole
   const matchesMemoryToken = !expectedToken || gatewayToken === expectedToken
   const matchesMemoryKind = !expectedKind || gatewayCredentialKind === expectedKind
 
+  // 若内存已切换为更新的凭据（如其他标签页刚完成改密续签），忽略迟到旧请求的清理。
+  if (!matchesMemoryToken || !matchesMemoryKind) {
+    return false
+  }
+
   if (options.clearStorage !== false && targetInstanceId) {
+    if (expectedToken) {
+      const stored = readStoredAuth(targetInstanceId)
+      // 存储中已写入其他凭据时不得清理存储，也不得把本页仍在使用的旧凭据清空后留下无人接管的状态。
+      if (stored && stored.token !== expectedToken) {
+        return false
+      }
+    }
     clearStoredAuth(targetInstanceId, {
       expectedToken,
       expectedKind,
     })
   }
 
-  // 若内存已切换为更新的凭据（如其他标签页刚完成改密续签），忽略迟到旧请求的清理。
-  if (!matchesMemoryToken || !matchesMemoryKind) {
-    return false
-  }
-
   gatewayToken = undefined
   gatewayCredentialKind = undefined
   gatewayUserId = undefined
+  gatewaySessionExpiresAt = undefined
   gatewayHomeDirectory = null
   managedBrowserAvailable = false
   terminalAvailable = false
   pendingAuthInstanceId = undefined
   gatewayClient.disconnectEventStream()
+  notifyGatewaySessionChanged()
   clearLegacySessionToken()
   if (runtimeToken) {
     try {
@@ -419,6 +518,68 @@ export function isGatewayAuthenticationError(error: unknown): boolean {
     error.code === GATEWAY_ERROR_CODES.GATEWAY_AUTH_REQUIRED ||
     error.code === GATEWAY_ERROR_CODES.GATEWAY_AUTH_INVALID
   )
+}
+
+/** 认证失败恢复结果；recovered 表示当前最新凭据有效，logged-out 表示已按 CAS 清理并需要重新登录。 */
+export type AuthRecoveryResult =
+  | { readonly status: 'recovered'; readonly principal?: AuthPrincipalView }
+  | { readonly status: 'ignored' }
+  | { readonly status: 'logged-out' }
+  | { readonly status: 'unreachable' }
+
+/** 恢复选项；failedToken 用于忽略迟到旧请求的 401，expectedUserId 限制只采纳同一用户的本地新凭据。 */
+export interface RecoverAuthenticationOptions {
+  readonly failedToken?: string
+  readonly expectedUserId?: string
+}
+
+let authRecoveryInFlight: Promise<AuthRecoveryResult> | undefined
+
+/**
+ * 认证失败自愈：合并并发失败，先同步本地最新凭据并用 /v1/auth/me 验证，确认失效后才按 CAS 清理。
+ * 网络不可达时保留凭据交由外层重连；任何路径都不会用旧 Token 误删其他标签页刚写入的新凭据。
+ */
+export function recoverAuthentication(options: RecoverAuthenticationOptions = {}): Promise<AuthRecoveryResult> {
+  const currentToken = gatewayToken
+  if (options.failedToken && currentToken && currentToken !== options.failedToken) {
+    return Promise.resolve({ status: 'ignored' })
+  }
+  if (authRecoveryInFlight) return authRecoveryInFlight
+
+  const run = (async (): Promise<AuthRecoveryResult> => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      syncLatestStoredAuth(options.expectedUserId)
+      const token = gatewayToken
+      if (!token) return { status: 'logged-out' }
+      let principal: AuthPrincipalView
+      try {
+        principal = await getCurrentUser()
+      } catch (error) {
+        if (!isGatewayAuthenticationError(error)) return { status: 'unreachable' }
+        // 验证期间本页凭据已被续签/同步替换时重新验证最新凭据，避免误清。
+        if (gatewayToken !== token) continue
+        if (syncLatestStoredAuth(options.expectedUserId) && gatewayToken !== token) continue
+        if (gatewayToken !== token) continue
+        clearGatewayToken({ expectedToken: token })
+        if (gatewayToken !== token) return { status: 'logged-out' }
+        // 存储中同时出现更新凭据时 clear 会保留内存；同步后继续验证最新凭据。
+        if (syncLatestStoredAuth(options.expectedUserId) && gatewayToken !== token) continue
+        return { status: 'unreachable' }
+      }
+      if (gatewayToken !== token) continue
+      gatewayClient.reconnectEventStream()
+      return { status: 'recovered', principal }
+    }
+    const token = gatewayToken
+    if (!token) return { status: 'logged-out' }
+    clearGatewayToken({ expectedToken: token })
+    return gatewayToken === token ? { status: 'unreachable' } : { status: 'logged-out' }
+  })()
+  authRecoveryInFlight = run
+  void run.finally(() => {
+    if (authRecoveryInFlight === run) authRecoveryInFlight = undefined
+  })
+  return run
 }
 
 /** 识别 403 权限不足错误；页面应提示无权限并保持当前登录态，不退回登录页。 */
@@ -1016,16 +1177,9 @@ export async function loginWithPassword(input: LoginInput, signal?: AbortSignal)
     clientId: 'web',
   }).status(signal)
   rememberGatewayStatus(status)
-  gatewayToken = normalizedToken
-  gatewayCredentialKind = 'user'
-  gatewayUserId = result.principal.userId
   clearLogoutMarkers()
-  writeStoredAuth(status.instanceId, {
-    kind: 'user',
-    token: normalizedToken,
-    expiresAt: result.expiresAt,
-    userId: result.principal.userId,
-  })
+  adoptUserSession(status.instanceId, normalizedToken, result.expiresAt, result.principal.userId)
+  broadcastAuthUpdated({ instanceId: status.instanceId, userId: result.principal.userId })
   return result
 }
 
@@ -1044,16 +1198,9 @@ export async function bootstrapAdminAccount(input: BootstrapAdminInput, token?: 
     rememberGatewayStatus(status)
     targetInstanceId = status.instanceId
   }
-  gatewayToken = normalizedToken
-  gatewayCredentialKind = 'user'
-  gatewayUserId = result.principal.userId
   clearLogoutMarkers()
-  writeStoredAuth(targetInstanceId, {
-    kind: 'user',
-    token: normalizedToken,
-    expiresAt: result.expiresAt,
-    userId: result.principal.userId,
-  })
+  adoptUserSession(targetInstanceId, normalizedToken, result.expiresAt, result.principal.userId)
+  broadcastAuthUpdated({ instanceId: targetInstanceId, userId: result.principal.userId })
   return result
 }
 
@@ -1071,24 +1218,62 @@ export function logoutSession(input: LogoutInput = {}): Promise<void> {
 export async function changeMyPassword(input: ChangeMyPasswordInput): Promise<ChangeMyPasswordResponse> {
   const result = await gatewayClient.changeMyPassword(input)
   const normalizedToken = result.token.trim()
-  gatewayToken = normalizedToken
-  gatewayCredentialKind = 'user'
   const targetInstanceId = gatewayInstanceId ?? pendingAuthInstanceId
   if (targetInstanceId) {
-    writeStoredAuth(targetInstanceId, {
-      kind: 'user',
-      token: normalizedToken,
-      expiresAt: result.expiresAt,
-      userId: gatewayUserId,
-    })
+    adoptUserSession(targetInstanceId, normalizedToken, result.expiresAt, gatewayUserId)
     if (gatewayUserId) {
       broadcastAuthUpdated({
         instanceId: targetInstanceId,
         userId: gatewayUserId,
       })
     }
+  } else {
+    gatewayToken = normalizedToken
+    gatewayCredentialKind = 'user'
+    gatewaySessionExpiresAt = resolveUserExpiresAt(normalizedToken, result.expiresAt)
+    notifyGatewaySessionChanged()
   }
   return result
+}
+
+/** 活跃用户会话续期结果；adopted 表示复用了本地存储中其他标签页刚写入的新凭据。 */
+export interface RenewUserSessionResult {
+  readonly expiresAt?: string
+  readonly adopted: boolean
+  readonly stale?: boolean
+}
+
+/**
+ * 续期当前用户 JWT：优先采用本地存储中到期更晚的新凭据，否则调用服务端续期接口。
+ * 若等待期间本页凭据已被改密或跨标签页同步替换，则丢弃迟到响应，避免覆盖更新凭据。
+ */
+export async function renewCurrentUserSession(signal?: AbortSignal): Promise<RenewUserSessionResult> {
+  const targetInstanceId = gatewayInstanceId ?? pendingAuthInstanceId
+  if (!targetInstanceId || gatewayCredentialKind !== 'user' || !gatewayToken) return { adopted: false }
+  const requestedToken = gatewayToken
+  const stored = readStoredAuth(targetInstanceId)
+  if (stored?.kind === 'user' && stored.token !== requestedToken) {
+    const storedExpiresAt = resolveUserExpiresAt(stored.token, stored.expiresAt)
+    const storedMs = storedExpiresAt ? Date.parse(storedExpiresAt) : Number.NaN
+    const currentMs = gatewaySessionExpiresAt ? Date.parse(gatewaySessionExpiresAt) : Number.NaN
+    if (storedExpiresAt && Number.isFinite(storedMs) && (!Number.isFinite(currentMs) || storedMs >= currentMs)) {
+      applyStoredCredential(targetInstanceId, stored)
+      return { expiresAt: storedExpiresAt, adopted: true }
+    }
+  }
+  const result = await gatewayClient.renewSession(signal)
+  const normalizedToken = result.token.trim()
+  if (!normalizedToken) throw new Error('Gateway 未返回有效续期凭据')
+  const latestInstanceId = gatewayInstanceId ?? pendingAuthInstanceId
+  if (gatewayToken !== requestedToken || gatewayCredentialKind !== 'user' || latestInstanceId !== targetInstanceId) {
+    return { expiresAt: gatewaySessionExpiresAt, adopted: false, stale: true }
+  }
+  const expiresAt = resolveUserExpiresAt(normalizedToken, result.expiresAt) ?? result.expiresAt
+  adoptUserSession(targetInstanceId, normalizedToken, expiresAt, gatewayUserId ?? stored?.userId)
+  if (gatewayUserId) {
+    broadcastAuthUpdated({ instanceId: targetInstanceId, userId: gatewayUserId })
+  }
+  return { expiresAt, adopted: false }
 }
 
 /** 在线单向关闭 Web 端 Gateway Token 登录入口，立即生效并持久化至 keiko.json，同时清理同实例本地残留 Token。 */

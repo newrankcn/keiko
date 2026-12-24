@@ -9,6 +9,7 @@ import {
   type LoginInput,
   type LoginResponse,
   type LogoutInput,
+  type RenewSessionResponse,
 } from '@keiko/protocol/gateway'
 import type { AuthService } from '../../../infrastructure/rbac/auth-service.js'
 
@@ -104,6 +105,31 @@ export function registerAuthRoutes(app: FastifyInstance, authService: AuthServic
         if (onLogout && bearer?.startsWith('Bearer ')) onLogout(bearer.slice(7).trim())
       }
       return reply.status(200).send(gatewaySuccess(null))
+    },
+  )
+
+  app.post<{ Body: Record<string, never> }>(
+    '/v1/auth/session/renew',
+    { config: { authenticatedOnly: true }, bodyLimit: 1024 },
+    async (request, reply): Promise<RenewSessionResponse> => {
+      reply.header('Cache-Control', 'no-store')
+      const raw: unknown = request.body
+      if (raw !== undefined && raw !== null && raw !== '') {
+        requireJsonObject(raw, [])
+      }
+      const principal = request.authPrincipal
+      if (!principal) {
+        throw Object.assign(new Error('Gateway authentication token is required'), { code: 'GATEWAY_AUTH_REQUIRED' })
+      }
+      if (principal.kind !== 'user') {
+        throw invalid('仅账号登录凭据支持续期')
+      }
+      const bearer = request.headers.authorization
+      const token = bearer?.startsWith('Bearer ') ? bearer.slice('Bearer '.length).trim() : ''
+      if (!token) {
+        throw Object.assign(new Error('Gateway authentication token is required'), { code: 'GATEWAY_AUTH_REQUIRED' })
+      }
+      return authService.renewSession(token)
     },
   )
 

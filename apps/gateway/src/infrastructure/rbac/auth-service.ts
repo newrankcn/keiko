@@ -241,6 +241,20 @@ export class AuthService {
     return this.getAuthMode()
   }
 
+  /**
+   * 续期当前用户 JWT：重新校验原凭据签名、用户启用状态与 token_version 后签发完整有效期的新 JWT。
+   * 已过期、被禁用、已改密/重置或主动吊销的凭据均拒绝续期；Gateway Token 不参与续期。
+   */
+  renewSession(presentedToken: string): { token: string; expiresAt: string } {
+    const payload = verifyJwt(presentedToken.trim(), this.jwtSecret)
+    const record = payload ? this.options.store.getAuthRecordById(payload.sub) : undefined
+    if (!payload || !record || record.status !== 'active' || record.tokenVersion !== payload.ver) {
+      throw authError(GATEWAY_ERROR_CODES.GATEWAY_AUTH_INVALID, '登录凭据已失效，请重新登录')
+    }
+    // 校验与签发保持同步完成，避免与并发改密/禁用交错签发旧版本凭据。
+    return signJwt({ sub: record.id, ver: record.tokenVersion }, this.jwtSecret, this.sessionTtlSeconds)
+  }
+
   /** 校验 Bearer Token（支持 gateway-token 与标准 HS256 JWT）；无效或被禁用返回 null。 */
   authenticateBearerToken(token: string, context: AuthRequestContext = {}): AuthPrincipal | null {
     const trimmed = token.trim()

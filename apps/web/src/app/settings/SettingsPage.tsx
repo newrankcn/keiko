@@ -15,7 +15,7 @@ const SETTINGS_TOAST_OFFSET = { top: 104 }
 
 /** 独立设置页面；URL 受设置权限约束，本地外观页不拉取智能体摘要。 */
 export function SettingsPage({ onAuthenticationRequired, onDisconnect }: {
-  onAuthenticationRequired: () => void
+  onAuthenticationRequired: () => void | Promise<unknown>
   onDisconnect: (options?: { revokeAll?: boolean }) => void
 }) {
   const { tab } = useParams<{ tab?: string }>()
@@ -66,9 +66,19 @@ export function SettingsPage({ onAuthenticationRequired, onDisconnect }: {
         appStore.getState().setGatewayHealthy(true)
       } catch (error) {
         if (disposed) return
+        if (isGatewayAuthenticationError(error)) {
+          const recovery = onAuthenticationRequired()
+          if (recovery && typeof (recovery as PromiseLike<unknown>).then === 'function') {
+            void Promise.resolve(recovery).then((outcome) => {
+              if (disposed) return
+              const status = outcome && typeof outcome === 'object' ? (outcome as { status?: unknown }).status : undefined
+              if (status === 'recovered' || status === 'ignored') setRetry((value) => value + 1)
+            })
+          }
+          return
+        }
         setAgentsError((error as Error).message)
         appStore.getState().setGatewayHealthy(false)
-        if (isGatewayAuthenticationError(error)) onAuthenticationRequired()
       } finally {
         if (!disposed) setAgentsLoading(false)
       }

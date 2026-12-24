@@ -107,8 +107,8 @@ import { SystemUpdateButton } from '../SystemUpdateButton.js'
 
 /** 工作台路由装配入口，连接会话模型与各区域的固定操作。 */
 export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
-  /** 鉴权失效时卸载任务台，交回 Token 输入页。 */
-  onAuthenticationRequired?: () => void
+  /** 鉴权失效时先验证最新凭据，确认失效后卸载任务台并交回登录页。 */
+  onAuthenticationRequired?: () => void | Promise<unknown>
   /** 仅退出客户端连接，服务端任务继续运行。 */
   onDisconnect?: (options?: { revokeAll?: boolean }) => void
 }) {
@@ -294,6 +294,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   ), [])
   const [modelProviders, setModelProviders] = useState<ModelProviderView[]>([])
   const [isRefreshingGateway, setIsRefreshingGateway] = useState(false)
+  const [gatewayRecoveryTick, setGatewayRecoveryTick] = useState(0)
   const gatewayInitRequest = useRef<{ promise: Promise<void>; verified: boolean } | null>(null)
   const sessionListRequest = useRef<Promise<void> | null>(null)
   const sessionListRefreshAgain = useRef(false)
@@ -558,11 +559,21 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
         setModelProviders(loadedProviders)
       } catch (err) {
         if (!alive.current || gatewayInitRequest.current !== request) return
-        setGatewayHealthy(false)
         if (isGatewayAuthenticationError(err)) {
-          onAuthenticationRequired?.()
+          const recovery = onAuthenticationRequired?.()
+          if (recovery && typeof (recovery as PromiseLike<unknown>).then === 'function') {
+            void Promise.resolve(recovery).then((outcome) => {
+              if (!alive.current) return
+              const status = outcome && typeof outcome === 'object' ? (outcome as { status?: unknown }).status : undefined
+              if (status === 'recovered' || status === 'ignored') {
+                setGatewayHealthy(true)
+                setGatewayRecoveryTick((value) => value + 1)
+              }
+            })
+          }
           return
         }
+        setGatewayHealthy(false)
         console.warn('Gateway health check / data sync error:', err)
       } finally {
         if (gatewayInitRequest.current === request) {
@@ -587,6 +598,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   useEffect(() => {
     void initGatewayData({ verifyGateway: false })
   }, [initGatewayData])
+
+  useEffect(() => {
+    if (gatewayRecoveryTick > 0) void initGatewayData({ verifyGateway: true })
+  }, [gatewayRecoveryTick, initGatewayData])
 
   useSessionOverview({
     enabled: isGatewayHealthy,

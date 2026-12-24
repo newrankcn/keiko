@@ -388,6 +388,12 @@ export interface ChangeMyPasswordResponse {
   expiresAt: string
 }
 
+/** 活跃会话续期响应；沿用当前账号与 token_version 重新签发完整有效期的 JWT。 */
+export interface RenewSessionResponse {
+  token: string
+  expiresAt: string
+}
+
 /** 退出登录请求体；revokeAll 为 true 时递增 token_version 使全部设备旧 JWT 立即失效。 */
 export interface LogoutInput {
   revokeAll?: boolean

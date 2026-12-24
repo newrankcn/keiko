@@ -13,7 +13,7 @@ export function useConversation(
   sessionId: string | null,
   enabled: boolean,
   onCapabilities: (sessionId: string, capabilities: SessionCapabilities) => void,
-  onAuthError?: () => void,
+  onAuthError?: () => void | Promise<unknown>,
 ) {
   const callbacks = useRef({ onCapabilities, onAuthError })
   callbacks.current = { onCapabilities, onAuthError }

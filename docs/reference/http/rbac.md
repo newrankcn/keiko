@@ -12,6 +12,7 @@
 | `GET /v1/auth/me` | 已认证用户 | 返回当前主体身份、角色列表与实时有效权限点集合 `{ principal }` |
 | `POST /v1/auth/logout` | 已认证用户 | 退出登录；可选请求体 `{ revokeAll: true }` 递增 `users.token_version` 使该用户全部设备旧 JWT 失效 |
 | `POST /v1/auth/password` | 已认证真实用户 | 校验 `{ currentPassword, newPassword }`，更新密码并递增 `token_version`，返回刷新后的 `{ token, expiresAt }` |
+| `POST /v1/auth/session/renew` | 已认证真实用户 | 校验当前未过期 JWT、用户启用状态与 `token_version` 后，按当前 `sessionTtlHours` 返回新 `{ token, expiresAt }`；不递增 `token_version`，Gateway Token 不参与续期 |
 | `POST /v1/auth/gateway-token-web-login/disable` | 需 `system:manage` | 单向在线关闭 Web 端 Gateway Token 登录入口（前提：已完成初始化且至少存在一名活跃 `admin`），先原子写入 `keiko.json` 的 `gateway.auth.allowGatewayTokenWebLogin: false` 再立即生效，返回最新 `AuthModeResponse`。不提供在线重新开启接口；应急恢复需在宿主机修改 `keiko.json` 为 `true`（或删除该字段）并重启 Gateway |
 
 ### 首个管理员初始化
@@ -24,6 +25,7 @@
 
 - **重启 Gateway 免重登**：JWT 签名密钥由实例持久化的 `gateway-token` 与 `gateway-identity.json`（`instanceId`）确定性派生，用户状态与 `token_version` 持久化在 SQLite `global.db`。只要同一数据目录的 Gateway 重启时未轮换 `gateway-token`、且用户未被改密/禁用/吊销，有效期内既有 JWT 持续有效；若页面恰巧在 Gateway 重启瞬断期间打开或刷新，前端会保留本地凭据并自动退避重连恢复。
 - **跨浏览器持久化与多实例隔离**：Web 端启动先通过免鉴权 `GET /v1/auth/mode` 获取当前实例 `instanceId`，再从 `localStorage` 的 `keiko.auth:<instanceId>` 独立读取该实例凭据（支持账号密码 JWT 与 `gateway-token`），关闭浏览器重开及多实例并行访问均互不干扰。单向关闭 Web 端 Token 登录（`allowGatewayTokenWebLogin: false`）后，前端会自动移除本地保存的 `gateway-token` 而不影响账号密码 JWT。
+- **活跃会话自动续期与失败恢复**：账号登录页面在凭据到期前 `min(剩余有效期 / 2, 24 小时)` 自动调用 `POST /v1/auth/session/renew`，成功后续签凭据按实例写回本地并广播同实例其他标签页同步，同时重连事件流；已过期 JWT 不能续期。页面持续活跃时不会因固定 `sessionTtlHours` 到期突然回到登录页，关闭页面或休眠超过有效期后仍需重新登录。HTTP 401 或事件流 `4001` 触发认证恢复：先同步本地最新凭据并调用 `GET /v1/auth/me` 验证，确认失效后才以失败 Token 做 CAS 清理并回到登录页，避免旧请求误删其他标签页刚写入的新凭据。
 
 ### 登录防爆破限流与反向代理部署说明
 
