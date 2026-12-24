@@ -13,6 +13,8 @@ export function registerMcpRoutes(app: FastifyInstance, service: McpServerServic
   const manage = { config: { requiredPermission: 'mcp:manage' as const } }
   app.get('/v1/mcp/servers', { config: { authenticatedOnly: true } }, async () => ({ servers: await service.listServers() }))
 
+  app.post('/v1/mcp/reload', manage, async () => service.reloadServers())
+
   app.post('/v1/mcp/servers', manage, async (request, reply) => {
     const server = await service.createServer(requireBody<CreateMcpServerInput>(request.body))
     setEntityTag(reply, server.version)

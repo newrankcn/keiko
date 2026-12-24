@@ -210,7 +210,7 @@ Pi 默认工具不通过自动装配通道启用，避免绕过 Keiko 策略层�
 - Gateway 启动时尽力刷新已启用且缺失或过期的 Catalog；单个 Server 失败不阻塞其他任务，禁用 Server 不建立连接。
 - MCP Tool 在审批后执行 `prepare`，将 `running` 状态与 Server 执行身份原子落库，再执行 `dispatch`；任何已进入 `running` 但未确认结果的调用都禁止重放。
 
-MCP 连接、协议协商与物理调用统一使用 `@earendil-works/pi-mcp`，不再依赖独立的官方 MCP SDK。Keiko 通过 Pi 的公开接口施加连接总时限、环境白名单、同源请求与消息大小限制；目录逐页读取以保留宿主上限，Catalog 变更通知立即使当前连接的目录校验失效。Pi 内置 MCP Extension 仍不自动加载，远端 Tool 必须经过 `PiToolRuntime`，配置与凭据仅由 Gateway 的 `mcp.json` 保存，数据库不保存 MCP 配置镜像与目录表；Catalog 放在内存，每次启动重新发现后再恢复 Run，本次执行内配置与 Schema 不匹配时拒绝分发。管理 API 原子替换文件后发布内存配置，手工编辑需重启；Run 创建、删除占用检查及目录替换共享存储准入。执行摘要由实际配置与凭据计算；恢复按当前 MCP 配置和目录重新装配，不比较旧 Run 指纹，执行事实与禁止重放边界不变。OAuth 登录仍需另行接入。
+MCP 连接、协议协商与物理调用统一使用 `@earendil-works/pi-mcp`，不再依赖独立的官方 MCP SDK。Keiko 通过 Pi 的公开接口施加连接总时限、环境白名单、同源请求与消息大小限制；目录逐页读取以保留宿主上限，Catalog 变更通知立即使当前连接的目录校验失效。Pi 内置 MCP Extension 仍不自动加载，远端 Tool 必须经过 `PiToolRuntime`，配置与凭据仅由 Gateway 的 `mcp.json` 保存，数据库不保存 MCP 配置镜像与目录表；Catalog 放在内存，每次启动重新发现后再恢复 Run，本次执行内配置与 Schema 不匹配时拒绝分发。管理 API 原子替换文件后发布内存配置，手工编辑通过显式重载接口重新校验后原子发布（不监视文件）；Run 创建、删除占用检查、目录替换与显式重载共享存储准入。执行摘要由实际配置与凭据计算；恢复按当前 MCP 配置和目录重新装配，不比较旧 Run 指纹，执行事实与禁止重放边界不变。OAuth 登录仍需另行接入。
 
 1. 检查内置工具是否注册并出现在 Run 的 `enabledTools` 中；MCP Tool 检查其是否属于本次配置并已按需激活。
 2. 对内置工具校验策略值只能是 `allow`、`ask` 或 `deny`；MCP Tool 在 Auto access 下固定进入审批，Full access 自动放行但仍校验 Server、快照和 Schema。

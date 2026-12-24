@@ -408,6 +408,27 @@ export interface UpdateMcpServerInput {
   oauthClientSecret?: string | null
 }
 
+/** 显式重载 mcp.json 时单个 Server 的运行时清理或自动发现失败；不回滚已提交配置。 */
+export interface ReloadMcpServersFailure {
+  serverId: string
+  error: string
+  /** 失败时的稳定错误码（如 MCP_AUTH_REQUIRED、MCP_CONNECTION_FAILED）；非网关异常时省略。 */
+  code?: string
+}
+
+/** 显式重载 mcp.json 后的脱敏视图与变更摘要。 */
+export interface ReloadMcpServersResult {
+  servers: McpServerView[]
+  /** 新文件中新增的 Server ID，按文件登记顺序。 */
+  added: string[]
+  /** 名称、启用状态或配置指纹发生变化的 Server ID。 */
+  updated: string[]
+  /** 新文件中已移除的 Server ID。 */
+  removed: string[]
+  /** 已提交配置后运行时清理或自动发现失败的条目，不回滚本次重载。 */
+  failures: ReloadMcpServersFailure[]
+}
+
 /** 进行中的 MCP OAuth 授权会话状态；仅保存在内存，永不返回 codeVerifier 或 Token。 */
 export type McpOAuthFlowStatus = 'pending' | 'completed' | 'failed' | 'cancelled' | 'expired'
 

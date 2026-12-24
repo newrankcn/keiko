@@ -235,3 +235,81 @@ describe('McpJsonConfigStore OAuth configuration', () => {
     }
   })
 })
+
+describe('McpJsonConfigStore explicit disk reload', () => {
+  const stdio = (command: string, args: string[]) => ({
+    type: 'stdio' as const,
+    command,
+    args,
+    environmentKeys: [],
+  })
+
+  it('reads disk changes without touching the cached snapshot until committed', async () => {
+    const dir = createPrivateDir()
+    const file = path.join(dir, 'mcp.json')
+    const store = new McpJsonConfigStore(file)
+    store.writeServer('keep', { name: 'Keep', enabled: true, transport: stdio('npx', ['keep']) })
+
+    fs.writeFileSync(file, JSON.stringify({
+      version: 1,
+      mcpServers: {
+        keep: { command: 'npx', args: ['keep-v2'] },
+        added: { url: 'https://mcp.example.com/mcp', headers: { 'X-Api-Key': 'value-1' } },
+      },
+    }), { encoding: 'utf8', mode: 0o600 })
+
+    const fromDisk = store.readFromDisk()
+    expect(Object.keys(fromDisk.mcpServers)).toEqual(['keep', 'added'])
+    expect(fromDisk.mcpServers.added?.credentials).toEqual({ 'X-Api-Key': 'value-1' })
+    // 未提交前已加载快照与凭据边界保持原值
+    expect(store.listServers().keep?.transport).toEqual(stdio('npx', ['keep']))
+    expect(store.getServer('added')).toBeNull()
+
+    store.commitLoadedDocument(fromDisk)
+    expect(store.listServers().keep?.transport).toEqual(stdio('npx', ['keep-v2']))
+    expect(store.getServer('added')?.transport.type).toBe('streamable-http')
+    expect(await store.get('added')).toEqual({ 'X-Api-Key': 'value-1' })
+  })
+
+  it('returns an empty document when disk file is missing without clearing the cached snapshot', () => {
+    const dir = createPrivateDir()
+    const file = path.join(dir, 'mcp.json')
+    const store = new McpJsonConfigStore(file)
+    store.writeServer('keep', { name: 'Keep', enabled: true, transport: stdio('npx', ['keep']) })
+
+    fs.rmSync(file)
+    const fromDisk = store.readFromDisk()
+    expect(Object.keys(fromDisk.mcpServers)).toEqual([])
+    expect(store.getServer('keep')).not.toBeNull()
+
+    store.commitLoadedDocument(fromDisk)
+    expect(store.listServers()).toEqual({})
+  })
+
+  it('rejects corrupted, invalid, or non-private disk files without touching the cached snapshot', () => {
+    const dir = createPrivateDir()
+    const file = path.join(dir, 'mcp.json')
+    const store = new McpJsonConfigStore(file)
+    store.writeServer('keep', { name: 'Keep', enabled: true, transport: stdio('npx', ['keep']) })
+
+    const invalidContents = [
+      '{ broken',
+      JSON.stringify({ version: 2, mcpServers: {} }),
+      JSON.stringify({ version: 1, mcpServers: {}, extra: true }),
+      JSON.stringify({ version: 1, mcpServers: { bad: { url: 'http://remote.example.com/mcp' } } }),
+    ]
+    for (const content of invalidContents) {
+      fs.writeFileSync(file, content, { encoding: 'utf8', mode: 0o600 })
+      expect(() => store.readFromDisk()).toThrowError(expect.objectContaining({ code: GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID }))
+      expect(store.getServer('keep')?.name).toBe('Keep')
+    }
+
+    if (process.platform !== 'win32') {
+      fs.writeFileSync(file, JSON.stringify({ version: 1, mcpServers: {} }), { encoding: 'utf8', mode: 0o600 })
+      fs.chmodSync(file, 0o644)
+      expect(() => store.readFromDisk()).toThrowError(expect.objectContaining({ code: GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID }))
+      fs.chmodSync(file, 0o600)
+      expect(store.getServer('keep')?.name).toBe('Keep')
+    }
+  })
+})

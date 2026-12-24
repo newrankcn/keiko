@@ -38,13 +38,15 @@ export class McpJsonConfigStore implements McpCredentialStore {
     return fs.existsSync(this.filePath)
   }
 
-  /** 首次读取并校验 v1 配置，之后返回已加载快照；手工修改文件需重启生效。 */
+  /** 首次读取并校验 v1 配置，之后返回已加载快照；显式重载通过 readFromDisk 重新读取磁盘。 */
   read(): McpJsonDocument {
-    if (this.document) return cloneDocument(this.document)
-    if (!fs.existsSync(this.filePath)) {
-      this.document = emptyDocument()
-      return cloneDocument(this.document)
-    }
+    if (!this.document) this.document = this.readFromDisk()
+    return cloneDocument(this.document)
+  }
+
+  /** 直接从磁盘读取并校验 v1 配置，不修改已加载快照；文件不存在时返回空文档。 */
+  readFromDisk(): McpJsonDocument {
+    if (!fs.existsSync(this.filePath)) return emptyDocument()
     try {
       const stat = fs.lstatSync(this.filePath)
       if (!stat.isFile() || (process.platform !== 'win32' && (stat.mode & 0o077) !== 0)) {
@@ -54,12 +56,16 @@ export class McpJsonConfigStore implements McpCredentialStore {
       if (!directoryStat.isDirectory() || (process.platform !== 'win32' && (directoryStat.mode & 0o077) !== 0)) {
         throw configError('MCP config directory is not private')
       }
-      this.document = parseMcpJsonDocument(JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as unknown)
-      return cloneDocument(this.document)
+      return parseMcpJsonDocument(JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as unknown)
     } catch (error) {
       if ((error as { code?: string }).code === GATEWAY_ERROR_CODES.MCP_CONFIG_INVALID) throw error
       throw configError('MCP config file is corrupted or cannot be read', undefined, error)
     }
+  }
+
+  /** 在准入检查通过后发布已从磁盘读取的文档快照，供显式重载原子提交；校验失败保留原快照。 */
+  commitLoadedDocument(document: McpJsonDocument): void {
+    this.document = validateNormalizedDocument(document)
   }
 
   ensure(): void {

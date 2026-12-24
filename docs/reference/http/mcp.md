@@ -4,7 +4,7 @@
 
 本文普通 JSON 响应统一为 `code / data / msg`，成功 `code = 0`。下方响应对象与历史字段说明均指 `data` 内部；[公共对象字段](./schemas.md)与[数字错误码](./errors.md)可直接跳转查阅。
 
-MCP Server 静态配置和静态凭据统一保存在 `<dataRoot>/mcp.json`，Streamable HTTP Server 的 OAuth 2.1 运行态（`access_token`、`refresh_token`、DCR 客户端信息与元数据发现缓存）独立保存在 `<dataRoot>/config/mcp-oauth.json`。Gateway 启动时加载文件到内存，并为已启用 Server 重新发现 Tool Catalog；不再维护 SQLite 配置镜像或工具目录表。MCP 依赖在每次新建或恢复执行时装配到内存，不持久化为 Run 配置快照。调用状态、审批与结果引用保存在各 Agent SQLite，工具参数、完整结果及 Pi 执行上下文保存在 Session JSONL。API 永不返回凭据、Client Secret 或 OAuth Token 明文。文件和父目录在 POSIX 平台分别保持 `0600` 和 `0700`。
+MCP Server 静态配置和静态凭据统一保存在 `<dataRoot>/mcp.json`，Streamable HTTP Server 的 OAuth 2.1 运行态（`access_token`、`refresh_token`、DCR 客户端信息与元数据发现缓存）独立保存在 `<dataRoot>/config/mcp-oauth.json`。Gateway 启动时加载文件到内存，并为已启用 Server 重新发现 Tool Catalog，不再维护 SQLite 配置镜像或工具目录表；手工编辑文件后可通过 `POST /v1/mcp/reload` 显式重载（运行中不监视文件）。MCP 依赖在每次新建或恢复执行时装配到内存，不持久化为 Run 配置快照。调用状态、审批与结果引用保存在各 Agent SQLite，工具参数、完整结果及 Pi 执行上下文保存在 Session JSONL。API 永不返回凭据、Client Secret 或 OAuth Token 明文。文件和父目录在 POSIX 平台分别保持 `0600` 和 `0700`。
 
 底层统一使用 Pi MCP Client 与 stdio / Streamable HTTP Transport，并基于 `@earendil-works/pi-mcp/oauth` 支持 **OAuth 2.1 授权与后台自动续期**（RFC 9728 受保护资源元数据、RFC 8414 / OIDC 发现、PKCE S256、RFC 8707 `resource`、RFC 9207 `iss` 校验、DCR 动态客户端注册、预注册客户端与手动自定义端点）。Keiko 负责配置、目录快照、审批、调用落库和恢复约束；不读取 Pi 用户或项目 MCP 配置，也不自动加载 Pi MCP Extension。OAuth 授权统一采用本机临时 Loopback 回调服务器 + 手动粘贴回调 URL 兜底，不在 Gateway 主端口暴露公共（`publicAuth`）回调路由。
 
@@ -434,11 +434,24 @@ data / 行为说明：取消挂起的授权会话并立即释放临时 loopback 
 
 data / 行为说明：取消进行中授权流程、退役活跃连接并等待在途 Token 刷新落盘后，在每 Server 刷新锁内清除 `<dataRoot>/config/mcp-oauth.json` 中该 Server 的 Token/DCR/发现缓存，并将已就绪 Catalog 置为 `stale`。
 
+### 重载 mcp.json
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/mcp/reload` |
+| method | `POST` |
+| 鉴权 | Bearer Token + `mcp:manage` |
+| 成功 HTTP 状态 | 200 |
+| request body/params | 无 |
+| response body | `{ code: 0, data: { servers, added, updated, removed, failures }, msg: "success" }` |
+
+data / 行为说明：显式重新读取并校验磁盘 `<dataRoot>/mcp.json`（运行中不监视文件）。`servers` 为最新脱敏 `McpServerView` 列表；`added`、`updated`、`removed` 为本次重载相对内存配置的 Server ID 摘要，`updated` 包含名称、启用状态或配置指纹变化。文件格式或 POSIX `0600`/`0700` 权限校验失败返回 `MCP_CONFIG_INVALID`（400）并保留原内存配置；移除项仍被活跃执行引用时返回 `MCP_SERVER_IN_USE`（409）并整次拒绝，内存状态不变。校验与活跃引用检查通过后在共享 Run 准入内原子切换内存配置与目录：配置与元信息完全一致的 Server 原样保留原 `tools`、`catalogStatus`、`version` 与 `updatedAt`；仅名称或启用状态变化且配置指纹一致时保留已有目录；新增或配置指纹变化时 Catalog 重置为 `missing`。提交后在准入锁外对移除项及 OAuth 关键配置失效项清理 OAuth 运行态，退役被移除、配置变化或从启用变为禁用的旧连接，并对已启用且 Catalog 非 `fresh` 的 Server 自动发现 Catalog；上述清理或发现失败不回滚已提交配置，汇总于 `failures`（`{ serverId, error, code? }`）。
+
 ## Transport 与版本校验
 
 管理 API 内部仍使用 `McpTransportConfig`：`stdio` 包含 `command`、`args`、`environmentKeys` 及可选 `protocol`（`"auto" | "2026-07-28"`）；`streamable-http` 包含 HTTPS 或回环 HTTP `url`、`headerKeys` 及可选 `protocol`。无状态协议下通过 `subscriptions/listen` 追踪目录变更（未确认或订阅断开时回退为每次调用前重验目录），跳过不支持的 `x-mcp-header` 参数绑定工具，且不隐式重放 `-32020` 调用。创建不接收凭据，凭据通过更新接口的 `credentials` 写入同一个 `mcp.json`。
 
-管理 API 在共享 Run 准入内原子替换 mcp.json，成功后发布新的内存配置；文件提交失败时保留原配置，不存在 updating/deleting 的持久化恢复阶段。手工编辑文件需重启生效，运行中不监视或混用磁盘的新值；通过 API 修改配置立即生效。凭据更新仍不得与名称、Transport 或启用状态混合提交。
+管理 API 在共享 Run 准入内原子替换 mcp.json，成功后发布新的内存配置；文件提交失败时保留原配置，不存在 updating/deleting 的持久化恢复阶段。手工编辑文件需通过 `POST /v1/mcp/reload` 显式重载后生效，运行中不监视文件、不自动混用磁盘的新值；通过 API 修改配置立即生效。凭据更新仍不得与名称、Transport 或启用状态混合提交。
 
 version 是配置内容摘要的数值编码，credentialVersion 是凭据内容摘要的数值编码，均仅用于相等性比较，不再是递增计数；本次执行使用完整 configFingerprint 摘要，包含凭据变化，依赖中不包含凭据明文。createdAt/updatedAt 为当前进程状态，不跨重启保留。删除仍在共享准入内检查活动执行的 MCP 引用，存在引用时拒绝。准备至最终准入间配置变化返回 `MCP_VERSION_CONFLICT`；后续恢复按当前配置重新装配，不因旧 Run 指纹不同而拒绝整个 Run，原审批的版本与目标约束以及未知副作用不可重放规则继续生效。
 

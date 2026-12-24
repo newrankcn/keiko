@@ -50,6 +50,7 @@ import {
   discoverMcpTools,
   listMcpServers,
   listMcpTools,
+  reloadMcpServers,
   startMcpOAuth,
   testMcpServer,
   updateMcpServer,
@@ -87,6 +88,7 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
   const [selectedId, setSelectedId] = useState<string>()
   const [tools, setTools] = useState<McpToolDescriptor[]>([])
   const [busy, setBusy] = useState(false)
+  const [reloading, setReloading] = useState(false)
   const [serverEditor, setServerEditor] = useState<McpServerEditor | null>(null)
   const [oauthSession, setOauthSession] = useState<{ server: McpServerView; flow: McpOAuthFlowView } | null>(null)
 
@@ -161,6 +163,35 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
     })
     setSelectedId(server.id)
   }, [])
+
+  /** 从磁盘 mcp.json 显式重载配置，保留仍有权限的选中项并反馈变更与部分失败。 */
+  const reloadFromDisk = useCallback(async () => {
+    setReloading(true)
+    try {
+      await runBusy(async () => {
+        const result = await reloadMcpServers()
+        setServers(result.servers)
+        setSelectedId((current) =>
+          current && result.servers.some((server) => server.id === current) ? current : result.servers[0]?.id,
+        )
+        setOauthSession((current) =>
+          current && result.servers.some((server) => server.id === current.server.id) ? current : null,
+        )
+        const changes = [
+          result.added.length > 0 ? `新增 ${result.added.length}` : undefined,
+          result.updated.length > 0 ? `更新 ${result.updated.length}` : undefined,
+          result.removed.length > 0 ? `移除 ${result.removed.length}` : undefined,
+        ].filter((item): item is string => item !== undefined)
+        toast.success(changes.length > 0 ? `已重载 mcp.json：${changes.join('、')}` : '已重载 mcp.json，配置无变化')
+        if (result.failures.length > 0) {
+          const detail = result.failures.map((failure) => `${failure.serverId}：${failure.error}`).join('；')
+          toast.warning(`配置已重载，但部分服务清理或探测失败：${detail}`)
+        }
+      })
+    } finally {
+      setReloading(false)
+    }
+  }, [runBusy])
 
   const startOAuth = useCallback(async (target: McpServerView) => {
     await runBusy(async () => {
@@ -316,14 +347,25 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
       <div className="flex w-[310px] shrink-0 flex-col border-r border-border bg-card/60">
         <div className="flex h-[48px] shrink-0 items-center justify-between border-b border-border px-4">
           <span className="text-[14px] font-semibold text-foreground">MCP 服务</span>
-          <IconButton
-            aria-label="新增 MCP Server"
-            tooltip="新增 MCP Server"
-            size="icon-sm"
-            onClick={() => setServerEditor({ mode: 'create' })}
-          >
-            <Plus className="h-4 w-4" />
-          </IconButton>
+          <div className="flex items-center gap-1">
+            <IconButton
+              aria-label="从 mcp.json 重载配置"
+              tooltip="从 mcp.json 重载配置"
+              size="icon-sm"
+              disabled={busy}
+              onClick={() => void reloadFromDisk()}
+            >
+              <RefreshCw className={`h-4 w-4 ${reloading ? 'animate-spin' : ''}`} />
+            </IconButton>
+            <IconButton
+              aria-label="新增 MCP Server"
+              tooltip="新增 MCP Server"
+              size="icon-sm"
+              onClick={() => setServerEditor({ mode: 'create' })}
+            >
+              <Plus className="h-4 w-4" />
+            </IconButton>
+          </div>
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-2 space-y-1">
@@ -1662,6 +1704,12 @@ function formatMcpErrorMessage(message: string, code?: string): string {
   }
   if (code === 'MCP_OAUTH_FAILED') {
     return `OAuth 授权失败：${message}`
+  }
+  if (
+    code === 'MCP_CONFIG_INVALID' &&
+    (message.includes('mcp.json') || message.includes('MCP config') || message.includes('MCP Server') || message.includes('Unknown MCP Server field'))
+  ) {
+    return `mcp.json 内容或文件权限不合法，已保留原配置：${message}`
   }
   if (message.includes('MCP tool discovery is required')) {
     return '启用服务前必须先完成 Tool 探测，请点击「刷新 Tool」或「立即探测」'

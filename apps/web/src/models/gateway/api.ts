@@ -108,6 +108,7 @@ import type {
   CreateMcpServerInput,
   McpOAuthFlowView,
   McpServerView,
+  ReloadMcpServersResult,
   StartMcpOAuthResult,
   CompleteMcpOAuthInput,
   CompleteMcpOAuthResult,
@@ -706,6 +707,7 @@ export const updateWecomChannelCredential = (accountId: string, input: UpdateWec
 
 /** 查询 MCP 摘要；菜单关闭或切换上下文时可取消。 */
 export const listMcpServers = (signal?: AbortSignal): Promise<McpServerView[]> => gatewayClient.listMcpServers(signal)
+export const reloadMcpServers = (): Promise<ReloadMcpServersResult> => gatewayClient.reloadMcpServers()
 export const createMcpServer = (input: CreateMcpServerInput): Promise<McpServerView> => gatewayClient.createMcpServer(input)
 export const updateMcpServer = (serverId: string, input: UpdateMcpServerInput): Promise<McpServerView> => gatewayClient.updateMcpServer(serverId, input)
 export const deleteMcpServer = (serverId: string, expectedVersion: number): Promise<void> => gatewayClient.deleteMcpServer(serverId, expectedVersion)

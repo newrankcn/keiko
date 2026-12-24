@@ -112,6 +112,7 @@ import type {
   CompleteMcpOAuthInput,
   CompleteMcpOAuthResult,
   DisconnectMcpOAuthResult,
+  ReloadMcpServersResult,
   UpdateMcpServerInput,
   UpdateModelConfigInput,
   UpdateModelProviderInput,
@@ -1219,6 +1220,11 @@ export class KeikoGatewayClient {
   async listMcpServers(signal?: AbortSignal): Promise<McpServerView[]> {
     const response = await this.request<{ servers: McpServerView[] }>('/v1/mcp/servers', { signal })
     return response.servers
+  }
+
+  /** 显式重新读取并校验 mcp.json；提交成功后退役旧连接，并自动发现已启用的未就绪目录。 */
+  async reloadMcpServers(): Promise<ReloadMcpServersResult> {
+    return this.request<ReloadMcpServersResult>('/v1/mcp/reload', { method: 'POST' })
   }
 
   /** 创建默认禁用且不含凭据的 MCP Server。 */

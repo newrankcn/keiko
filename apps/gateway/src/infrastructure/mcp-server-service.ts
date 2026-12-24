@@ -14,12 +14,14 @@ import type {
   DisconnectMcpOAuthResult,
   McpOAuthFlowView,
   McpServerView,
+  ReloadMcpServersFailure,
+  ReloadMcpServersResult,
   StartMcpOAuthResult,
   UpdateMcpServerInput,
 } from '@keiko/protocol/gateway'
 import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
 import { normalizeMcpOAuthTransportConfig } from './mcp-config-store.js'
-import type { McpServerRegistry } from './mcp-server-registry.js'
+import { shouldInvalidateMcpOAuthState, type McpServerRegistry } from './mcp-server-registry.js'
 
 /** 管理面按需连接 MCP Server 与驱动 OAuth 授权流程的运行时边界。 */
 export interface McpManagementRuntime {
@@ -54,19 +56,50 @@ export class McpServerService {
     private readonly runtime?: McpManagementRuntime,
   ) {}
 
-  /** 每次启动重新发现已启用 Server；单个失败仅保留 missing/stale，不阻塞其他 Server。 */
-  async refreshEnabledCatalogs(): Promise<readonly { serverId: string; error: string }[]> {
+  /** 每次启动或显式重载时重新发现已启用 Server；单个失败仅保留 missing/stale，不阻塞其他 Server。 */
+  async refreshEnabledCatalogs(): Promise<readonly ReloadMcpServersFailure[]> {
     if (!this.runtime) return []
-    const failures: Array<{ serverId: string; error: string }> = []
+    const failures: ReloadMcpServersFailure[] = []
     for (const server of await this.registry.listServers()) {
       if (!server.enabled || server.catalogStatus === 'fresh') continue
       try {
         await this.discoverServer(server.id)
       } catch (error) {
-        failures.push({ serverId: server.id, error: error instanceof Error ? error.message : String(error) })
+        failures.push(toReloadFailure(server.id, error))
       }
     }
     return failures
+  }
+
+  /** 显式重载 mcp.json：原子切换内存配置，随后在准入锁外清理连接、OAuth 运行态并发现已启用目录。 */
+  async reloadServers(): Promise<ReloadMcpServersResult> {
+    const reloaded = await this.registry.reload()
+    const failures: ReloadMcpServersFailure[] = []
+    for (const serverId of reloaded.invalidateOAuthServerIds) {
+      try {
+        await this.runtime?.disconnectOAuth?.(serverId)
+      } catch (error) {
+        failures.push(toReloadFailure(serverId, error))
+      }
+    }
+    const invalidated = new Set(reloaded.invalidateOAuthServerIds)
+    for (const serverId of reloaded.retireServerIds) {
+      if (invalidated.has(serverId)) continue
+      try {
+        await this.runtime?.retire(serverId)
+      } catch (error) {
+        failures.push(toReloadFailure(serverId, error))
+      }
+    }
+    failures.push(...await this.refreshEnabledCatalogs())
+    const servers = await this.listServers()
+    return {
+      servers,
+      added: [...reloaded.added],
+      updated: [...reloaded.updated],
+      removed: [...reloaded.removed],
+      failures,
+    }
   }
 
   /** 返回不含凭据正文的当前进程管理视图。 */
@@ -153,7 +186,7 @@ export class McpServerService {
     if (transport.type !== 'streamable-http' || !transport.oauth?.clientId) {
       oauthClientSecret = undefined
     }
-    const invalidateOAuth = shouldInvalidateOAuthState(current.transport, transport) || input.oauthClientSecret === null
+    const invalidateOAuth = shouldInvalidateMcpOAuthState(current.transport, transport) || input.oauthClientSecret === null
     const updated = await this.registry.commitServer(serverId, {
       name: input.name?.trim() ?? current.name,
       enabled: input.enabled ?? current.enabled,
@@ -394,23 +427,6 @@ function cloneTransport(transport: McpTransportConfig): McpTransportConfig {
   return { type: 'streamable-http', url: transport.url, headerKeys: [...transport.headerKeys], ...protocol, ...oauth }
 }
 
-function shouldInvalidateOAuthState(previous: McpTransportConfig, next: McpTransportConfig): boolean {
-  if (previous.type !== 'streamable-http') return false
-  if (next.type !== 'streamable-http') return true
-  if (hasStaticAuthorizationHeader(next.headerKeys)) return true
-  if (new URL(previous.url).toString() !== new URL(next.url).toString()) return true
-  if (previous.oauth !== undefined && next.oauth === undefined) return true
-  const prevOAuth = previous.oauth
-  const nextOAuth = next.oauth
-  return (
-    prevOAuth?.clientId !== nextOAuth?.clientId ||
-    prevOAuth?.authServerMetadataUrl !== nextOAuth?.authServerMetadataUrl ||
-    prevOAuth?.authorizationEndpoint !== nextOAuth?.authorizationEndpoint ||
-    prevOAuth?.tokenEndpoint !== nextOAuth?.tokenEndpoint ||
-    prevOAuth?.issuer !== nextOAuth?.issuer
-  )
-}
-
 function isOAuthChanged(previous: McpTransportConfig, next: McpTransportConfig): boolean {
   const prevOAuth = previous.type === 'streamable-http' ? previous.oauth : undefined
   const nextOAuth = next.type === 'streamable-http' ? next.oauth : undefined
@@ -449,4 +465,13 @@ function serviceError(code: string, message: string): Error & { code: string } {
   const error = new Error(message) as Error & { code: string }
   error.code = code
   return error
+}
+
+/** 将运行时清理或发现异常转换为响应中的脱敏失败条目。 */
+function toReloadFailure(serverId: string, error: unknown): ReloadMcpServersFailure {
+  const message = error instanceof Error ? error.message : String(error)
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string' && code.length > 0
+    ? { serverId, error: message, code }
+    : { serverId, error: message }
 }
