@@ -231,7 +231,7 @@ export function registerSessionRoutes(
     reply.header('Cache-Control', 'no-store')
     const snapshot = await readConversationPage(request)
     const sessionId = snapshot.session.id
-    const statistics = await dependencies.telemetry?.sessionStatistics(snapshot.session.agentId, sessionId, snapshot.modelId)
+    const statistics = await dependencies.telemetry?.sessionStatistics(snapshot.session.agentId, sessionId)
     const contextUsage = { contextTokens: null, measurement: null, inputTokens: null, cacheReadTokens: null,
       cacheWriteTokens: null, totalInputTokens: null, totalCacheReadTokens: null, modelCalls: 0,
       ...statistics?.contextUsage, contextWindow: snapshot.contextWindow }

@@ -223,6 +223,65 @@ describe('Web 控制面统一会话流模型与概览增量更新', () => {
     model.close()
   })
 
+  it('切换模型后增量刷新窗口并保留会话统计，后续 Run 结束时刷新用量和性能', async () => {
+    vi.useFakeTimers()
+    const session = { ...makeSession('sess-stats', createdAt), modelId: 'provider/model-a' }
+    appStore.getState().setSessions([session])
+    appStore.getState().selectSession(session.id)
+    const active = makeSnapshot(session.id)
+    const run = active.runs[0]!
+    const settled = { ...run, run: { ...run.run, status: 'completed' as const } }
+    const previous: ConversationSnapshot = {
+      ...active, activeRunId: null, runs: [settled],
+      inputQueue: { ...active.inputQueue, activeRunId: null },
+      contextUsage: { ...active.contextUsage, contextWindow: 1_000, contextTokens: 600,
+        measurement: 'usage', cacheWriteTokens: 0, modelCalls: 1 },
+      performance: { averageFirstTokenMs: 800, tokensPerSecond: 50 },
+    }
+    getConversationMock.mockResolvedValueOnce(previous)
+
+    const model = createConversationModel(session.id, vi.fn())
+    try {
+      await vi.waitFor(() => expect(subscribeSessionEventsMock).toHaveBeenCalledTimes(1))
+      appStore.getState().updateSessionInStore({ ...session, modelId: 'provider/model-b', revision: '2' })
+      const switched = { ...previous, contextUsage: { ...previous.contextUsage, contextWindow: 2_000 } }
+      getConversationMock.mockResolvedValueOnce(switched)
+      await model.refresh({ incremental: true })
+      expect(getConversationMock).toHaveBeenLastCalledWith(session.id, { limit: 2 }, expect.any(AbortSignal))
+      expect(appStore.getState().contextUsage).toEqual(switched.contextUsage)
+      expect(appStore.getState().performance).toEqual(previous.performance)
+
+      // 以新模型继续原 Run，调用结束仍不为每一条模型请求拉取快照。
+      getConversationMock.mockResolvedValueOnce({ ...switched, latestRecordId: '43', activeRunId: run.run.id,
+        runs: [{ ...run, lastEventSeq: 2 }], inputQueue: { ...active.inputQueue, revision: 2 } })
+      await model.refresh({ incremental: true })
+      capturedStream!.options.onEvent({
+        recordId: '44', runId: run.run.id, seq: 3, type: 'model.request_finished', timestamp: createdAt,
+        data: { modelAttemptId: 'attempt-1', turn: 2, finishReason: 'stop', errorCode: null,
+          requestDurationMs: 1_500, firstTokenMs: 1_000, generationDurationMs: 500, outputTokens: 150 },
+      })
+      await vi.advanceTimersByTimeAsync(100)
+      expect(getConversationMock).toHaveBeenCalledTimes(3)
+
+      const finished: ConversationSnapshot = {
+        ...switched, latestRecordId: '45', runs: [{ ...settled, lastEventSeq: 4 }],
+        inputQueue: { ...switched.inputQueue, revision: 3 },
+        contextUsage: { ...switched.contextUsage, contextTokens: 850, modelCalls: 2 },
+        performance: { averageFirstTokenMs: 900, tokensPerSecond: 80 },
+      }
+      getConversationMock.mockResolvedValueOnce(finished)
+      capturedStream!.options.onEvent({
+        recordId: '45', runId: run.run.id, seq: 4, type: 'run.completed', timestamp: createdAt, data: { result: '完成' },
+      })
+      await vi.advanceTimersByTimeAsync(100)
+      expect(getConversationMock).toHaveBeenCalledTimes(4)
+      expect(appStore.getState().contextUsage).toEqual(finished.contextUsage)
+      expect(appStore.getState().performance).toEqual(finished.performance)
+    } finally {
+      model.close()
+    }
+  })
+
   it('首屏拉取遇到 503 GATEWAY_NOT_READY 或网络错误时自动退避重试，并在恢复后建立事件订阅', async () => {
     vi.useFakeTimers()
     const sess = makeSession('sess-retry', createdAt, '重启恢复测试')

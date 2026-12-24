@@ -762,16 +762,16 @@ Web 提问及答复事实，来自原 Run 的完整工具调用；不会改写 R
 
 ## ConversationContextUsage
 
-会话保留期内模型 Span 的上下文统计；计量或观察缺失时保持 null。缓存率按同一批输入和缓存计量完整的已结束请求累计，允许随 Trace 清理减少，不受历史分页影响。
+会话保留期内跨模型的上下文统计；新请求缺少计量时沿用最近有效样本，没有可用样本时保持 null。缓存率按同一批输入和缓存计量完整的已结束请求累计，允许随 Trace 清理减少，不受历史分页影响。
 
 | 字段 | 类型 | 必有 | 说明 |
 | --- | --- | --- | --- |
-| `contextTokens` | `number \| null` | 是 | 最近普通模型调用上下文 Token，压缩后可用估算，未知为 null |
+| `contextTokens` | `number \| null` | 是 | 最近成功操作的有效上下文 Token，压缩取压缩后估算，无有效样本时为 null |
 | `contextWindow` | `number \| null` | 是 | 本地配置的上下文上限；未设置或模型不可用时为 null，不回退默认窗口 |
 | `measurement` | `"usage" \| "estimate" \| null` | 是 | usage 为模型计量，estimate 为压缩估算，无数据为 null |
-| `inputTokens` | `number \| null` | 是 | 最近普通调用的全部输入 Token（含缓存），计量不全为 null |
-| `cacheReadTokens` | `number \| null` | 是 | 最近调用缓存读取 Token，未知为 null |
-| `cacheWriteTokens` | `number \| null` | 是 | 最近调用缓存写入 Token，未知为 null |
+| `inputTokens` | `number \| null` | 是 | 最近一次输入与缓存计量完整的成功普通请求的全部输入 Token（含缓存），无可用样本时为 null |
+| `cacheReadTokens` | `number \| null` | 是 | 与 `inputTokens` 同一次请求的缓存读取 Token，无可用样本时为 null |
+| `cacheWriteTokens` | `number \| null` | 是 | 与 `inputTokens` 同一次请求的缓存写入 Token，无可用样本时为 null |
 | `totalInputTokens` | `number \| null` | 是 | 已采集且输入、缓存计量完整的请求输入总和（含缓存）；无有效样本时为 null。 |
 | `totalCacheReadTokens` | `number \| null` | 是 | 与 totalInputTokens 使用同一批请求样本；无有效样本时为 null。 |
 | `modelCalls` | `number` | 是 | 实际采集且仍保留的已结束请求数，含失败、重试和压缩，不含无需压缩的操作，不代表执行轮数 |

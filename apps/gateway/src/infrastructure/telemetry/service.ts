@@ -83,8 +83,8 @@ export class SystemTelemetry implements TelemetryPort, TraceQueryPort {
     return this.read(() => this.eventPage(traceId, spanId, after, limit))
   }
 
-  /** 展示统计允许缺失；观察降级、读通道繁忙或从未建库时均不阻断会话查询。 */
-  async sessionStatistics(agentId: string, sessionId: string, modelId: string | null): Promise<SessionModelStatistics> {
+  /** 统计按会话聚合；观察降级、读通道繁忙或从未建库时均不阻断会话查询。 */
+  async sessionStatistics(agentId: string, sessionId: string): Promise<SessionModelStatistics> {
     try {
       return await this.read(async () => {
         await this.store.start()
@@ -92,7 +92,7 @@ export class SystemTelemetry implements TelemetryPort, TraceQueryPort {
         const memory = this.observer.processor.views().filter((span) => span.endTime !== null &&
           span.attributes['keiko.agent.id'] === agentId && span.attributes['keiko.session.id'] === sessionId &&
           ['keiko.model.request', 'keiko.model.compaction'].includes(span.name))
-        return this.store.request<SessionModelStatistics>('sessionStatistics', { agentId, sessionId, modelId, memory })
+        return this.store.request<SessionModelStatistics>('sessionStatistics', { agentId, sessionId, memory })
       })
     } catch { return emptyModelStatistics() }
   }

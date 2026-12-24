@@ -776,14 +776,17 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     } finally { if (alive.current) setIsUpdatingSessionMode(false) }
   }
 
-  /** 模型与等级属于会话；切换模型时清除旧等级，随后继承新模型默认值。 */
+  /** 保存会话模型后增量刷新窗口与会话统计，清除旧等级以继承新模型默认值。 */
   const handleSelectModel = async (modelId: string) => {
     if (!effectiveAgentId || isUpdatingPermission) return
     if (!currentSession) { appStore.getState().setLastModelSelection(modelId); return }
     setIsUpdatingPermission(true)
     try {
       const updated = await updateSession(currentSession.id, { modelId, thinkingLevel: null }, currentSession.revision)
-      if (alive.current) updateSessionInStore(updated)
+      if (alive.current) {
+        updateSessionInStore(updated)
+        void refreshConversationIncremental().catch(() => undefined)
+      }
       appStore.getState().setLastModelSelection(modelId)
     } catch (cause) {
       if (isVersionConflictError(cause)) {

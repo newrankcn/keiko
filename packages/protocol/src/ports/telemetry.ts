@@ -35,8 +35,8 @@ export interface TraceQueryPort {
   list(query?: TelemetryQuery): Promise<TelemetryTracePage>
   getTrace(traceId: string, cursor?: string, limit?: number, runId?: string): Promise<TelemetrySpanPage | null>
   getEvents(traceId: string, spanId: string, after?: number, limit?: number): Promise<TelemetryEventPage | null>
-  /** 按 Agent 与 Session 聚合保留期内模型观察；不可用时返回空统计，不阻断业务读取。 */
-  sessionStatistics(agentId: string, sessionId: string, modelId: string | null): Promise<SessionModelStatistics>
+  /** 按 Agent 与 Session 跨模型聚合保留期内观察；不可用时返回空统计，不阻断业务读取。 */
+  sessionStatistics(agentId: string, sessionId: string): Promise<SessionModelStatistics>
   /** 清理已接纳的观察，不取消任务；之后产生的新观察仍可保存。 */
   clear(): Promise<void>
 }

@@ -241,7 +241,7 @@ export class ExtensionApplication {
         delete: async (id) => { if (!await store.deleteSession(id)) throw error('SESSION_NOT_FOUND') },
         getConversation: async (id, input) => {
           const snapshot = required(await store.getConversationSnapshot(id, input.before, input.limit ?? 20), 'SESSION_NOT_FOUND')
-          const statistics = await d.telemetry?.sessionStatistics(snapshot.session.agentId, id, snapshot.modelId)
+          const statistics = await d.telemetry?.sessionStatistics(snapshot.session.agentId, id)
           return { sessionId: id, mode: snapshot.session.mode, runs: snapshot.runs.map((source) => projectConversationRun(source, snapshot.session)),
             activeRunId: snapshot.activeRunId, inputQueue: snapshot.inputQueue, currentTaskGroup: snapshot.currentTaskGroup, nextCursor: snapshot.nextCursor,
             contextUsage: { contextTokens: null, measurement: null, inputTokens: null, cacheReadTokens: null, cacheWriteTokens: null,

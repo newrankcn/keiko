@@ -1298,14 +1298,14 @@ export class SqliteAgentStore {
           .orderBy(desc(runs.createdAt), desc(runs.id)).limit(1).get()
         latestRun = latestRow ? hydratedRunById.get(latestRow.id) ?? this.readRun(latestRow, this.database, contents) : undefined
       }
-      const currentModel = latestRun ? this.currentRunConfiguration(latestRun, mappedSession) : undefined
+      const contextWindow = latestRun ? this.currentRunConfiguration(latestRun, mappedSession)?.contextWindow ?? null : null
       const replyByRun = sessionKind === 'local'
         ? new Map<string, import('@keiko/protocol').WebReplyStatus>()
         : new Map(this.inputs.replyStatuses(sessionId, ids).map((item) => [item.runId, item]))
       return {
         session: { ...mappedSession, expiresAt: this.sessionExpiresAt(sessionRow) }, activeRunId: active?.id ?? null,
         latestRecordId: this.readLatestSessionRecordId(sessionId),
-        modelId: currentModel?.modelId ?? null, contextWindow: currentModel?.contextWindow ?? null,
+        contextWindow,
         inputQueue: this.inputs.snapshot(sessionId),
         currentTaskGroup: this.taskGroups.current(sessionId),
         nextCursor: hasMore && selected[0] ? Buffer.from(JSON.stringify([sessionId, selected[0].id])).toString('base64url') : null,

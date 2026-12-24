@@ -45,8 +45,109 @@ function createModelSpan(options: SpanOptions): TelemetrySpan {
 }
 
 describe('ModelStatisticsAccumulator', () => {
+  it('切换模型后沿用会话最近有效用量，收到新计量后更新，两种模型继续共用性能窗口', () => {
+    const baseline = new ModelStatisticsAccumulator('main', 'sess_1')
+    baseline.add(createModelSpan({
+      spanId: '0000000000000031',
+      attributes: {
+        'gen_ai.usage.input_tokens': 120,
+        'gen_ai.usage.output_tokens': 20,
+        'keiko.model.total_tokens': 140,
+        'keiko.model.cache_read_tokens': 80,
+        'keiko.model.cache_write_tokens': 0,
+        'keiko.model.first_token_ms': 450,
+        'keiko.model.request_duration_ms': 1_000,
+      },
+    }))
+    const previous = baseline.finish()
+    expect(previous.contextUsage).toMatchObject({ contextTokens: 140, measurement: 'usage',
+      inputTokens: 120, cacheReadTokens: 80, cacheWriteTokens: 0 })
+    expect(previous.performance).toEqual({ averageFirstTokenMs: 450, tokensPerSecond: 20 })
+
+    // 切换时复用同一会话的积累；模拟在已落盘基线上叠加新模型的待写 Span。
+    const switched = baseline.clone()
+    expect(switched.finish()).toEqual(previous)
+    switched.add(createModelSpan({
+      spanId: '0000000000000032',
+      startSeconds: 1_700_000_020,
+      attributes: { 'keiko.model.id': 'provider/model-b' },
+    }))
+    expect(switched.finish()).toEqual({ ...previous, contextUsage: { ...previous.contextUsage, modelCalls: 2 } })
+
+    switched.add(createModelSpan({
+      spanId: '0000000000000033',
+      startSeconds: 1_700_000_030,
+      attributes: {
+        'keiko.model.id': 'provider/model-b',
+        'gen_ai.usage.input_tokens': 160,
+        'gen_ai.usage.output_tokens': 100,
+        'keiko.model.total_tokens': 260,
+        'keiko.model.cache_read_tokens': 0,
+        'keiko.model.cache_write_tokens': 5,
+        'keiko.model.first_token_ms': 650,
+        'keiko.model.request_duration_ms': 2_000,
+      },
+    }))
+    expect(switched.finish()).toEqual({
+      contextUsage: { contextTokens: 260, measurement: 'usage', inputTokens: 160, cacheReadTokens: 0,
+        cacheWriteTokens: 5, totalInputTokens: 280, totalCacheReadTokens: 80, modelCalls: 3 },
+      performance: { averageFirstTokenMs: 550, tokensPerSecond: 40 },
+    })
+    expect(baseline.finish().contextUsage).toMatchObject({ contextTokens: 140, modelCalls: 1 })
+  })
+
+  it('乱序样本不覆盖较晚的压缩估算或完整输入计量，缺值及失败不清空最近值', () => {
+    const accumulator = new ModelStatisticsAccumulator('main', 'sess_1')
+    accumulator.add(createModelSpan({
+      spanId: '0000000000000043', startSeconds: 1_700_000_030, name: 'keiko.model.compaction',
+      attributes: { 'keiko.model.id': 'provider/model-b', 'keiko.model.context_tokens': 50 },
+    }))
+    accumulator.add(createModelSpan({
+      spanId: '0000000000000042', startSeconds: 1_700_000_020,
+      attributes: { 'keiko.model.total_tokens': 200, 'gen_ai.usage.input_tokens': 150,
+        'keiko.model.cache_read_tokens': 90, 'keiko.model.cache_write_tokens': 0 },
+    }))
+    accumulator.add(createModelSpan({
+      spanId: '0000000000000041', startSeconds: 1_700_000_010,
+      attributes: { 'keiko.model.total_tokens': 140, 'gen_ai.usage.input_tokens': 100,
+        'keiko.model.cache_read_tokens': 30, 'keiko.model.cache_write_tokens': 5 },
+    }))
+    accumulator.add(createModelSpan({
+      spanId: '0000000000000044', startSeconds: 1_700_000_040,
+      attributes: { 'keiko.model.id': 'provider/model-b', 'gen_ai.usage.input_tokens': 90,
+        'keiko.model.cache_read_tokens': 0 },
+    }))
+    accumulator.add(createModelSpan({
+      spanId: '0000000000000045', startSeconds: 1_700_000_050, statusCode: 'ERROR',
+      attributes: { 'keiko.model.total_tokens': 600, 'gen_ai.usage.input_tokens': 500,
+        'keiko.model.cache_read_tokens': 20, 'keiko.model.cache_write_tokens': 0, 'keiko.model.finish_reason': 'error' },
+    }))
+
+    expect(accumulator.finish().contextUsage).toEqual({ contextTokens: 50, measurement: 'estimate',
+      inputTokens: 150, cacheReadTokens: 90, cacheWriteTokens: 0,
+      totalInputTokens: 750, totalCacheReadTokens: 140, modelCalls: 5 })
+  })
+
+  it('无有效样本时保持未知，不采用其他会话的计量', () => {
+    const accumulator = new ModelStatisticsAccumulator('main', 'sess_1')
+    accumulator.add(createModelSpan({
+      spanId: '0000000000000051',
+      attributes: { 'keiko.model.total_tokens': -1 },
+    }))
+    accumulator.add(createModelSpan({
+      spanId: '0000000000000052',
+      attributes: { 'keiko.session.id': 'sess_2', 'keiko.model.total_tokens': 800,
+        'gen_ai.usage.input_tokens': 600, 'keiko.model.cache_read_tokens': 300, 'keiko.model.cache_write_tokens': 0 },
+    }))
+    expect(accumulator.finish()).toEqual({
+      contextUsage: { contextTokens: null, measurement: null, inputTokens: null, cacheReadTokens: null,
+        cacheWriteTokens: null, totalInputTokens: null, totalCacheReadTokens: null, modelCalls: 1 },
+      performance: { averageFirstTokenMs: null, tokensPerSecond: null },
+    })
+  })
+
   it('按端到端 request_duration_ms 计算平均输出速度，避免隐藏推理或整包工具调用导致虚高', () => {
-    const accumulator = new ModelStatisticsAccumulator('main', 'sess_1', 'provider/model-a')
+    const accumulator = new ModelStatisticsAccumulator('main', 'sess_1')
 
     // 隐藏推理/整包工具调用场景：思考 8s 输出 1280 token，但可见生成阶段仅 4ms
     accumulator.add(createModelSpan({
@@ -79,7 +180,7 @@ describe('ModelStatisticsAccumulator', () => {
   })
 
   it('跳过缺失用量、缺失或零请求耗时、失败及压缩样本，且首段延迟与速度独立筛选', () => {
-    const accumulator = new ModelStatisticsAccumulator('main', 'sess_1', 'provider/model-a')
+    const accumulator = new ModelStatisticsAccumulator('main', 'sess_1')
 
     // 只有首段延迟、缺少输出用量：计入 averageFirstTokenMs，不计入 tokensPerSecond
     accumulator.add(createModelSpan({
@@ -150,7 +251,7 @@ describe('ModelStatisticsAccumulator', () => {
   })
 
   it('performance 仅统计最近 20 次有效成功请求，而 contextUsage 保留全窗口累计', () => {
-    const accumulator = new ModelStatisticsAccumulator('main', 'sess_1', 'provider/model-a')
+    const accumulator = new ModelStatisticsAccumulator('main', 'sess_1')
     expect(MODEL_PERFORMANCE_WINDOW).toBe(20)
 
     // 先写入 5 条早期较慢样本（t = 1..5，首字 5000ms，输出 100 token / 10s = 10 tok/s）
@@ -200,7 +301,7 @@ describe('ModelStatisticsAccumulator', () => {
   })
 
   it('clone 复制的聚合器叠加未落盘样本时不污染原基线', () => {
-    const baseline = new ModelStatisticsAccumulator('main', 'sess_1', 'provider/model-a')
+    const baseline = new ModelStatisticsAccumulator('main', 'sess_1')
     baseline.add(createModelSpan({
       spanId: '0000000000000001',
       startSeconds: 1_700_000_010,
