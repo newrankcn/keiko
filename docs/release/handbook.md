@@ -8,8 +8,10 @@
 | --- | --- | --- |
 | 目标分支 `BRANCH` | `dev`（功能分支 Squash 合入） | `main`（`dev` **普通 Merge / FF** 合入） |
 | 版本 `VERSION` / Tag | `X.Y.Z-alpha.N` / `vX.Y.Z-alpha.N` | `X.Y.Z` / `vX.Y.Z` |
-| CI 自动发布 | Linux 服务包 + GitHub Pre-release + `alpha` 渠道（含 OSS，不动 `install.sh`） | Linux 服务包 + GitHub Release + `stable` 渠道 + `install.sh`（含 OSS） |
+| CI 自动发布（不含 npm） | Linux 服务包 + GitHub Pre-release + `alpha` 渠道（含 OSS，不动 `install.sh`） | Linux 服务包 + GitHub Release + `stable` 渠道 + `install.sh`（含 OSS） |
 | 额外步骤 | 无 | 前：合入 `dev`；后：`main` 回合 `dev` |
+
+> Alpha/Release 的 Tag 发布触发 GitHub/Linux 发行工作流；OSS 是否同步取决于流水线凭据配置。该流程不会发布 npm 六包；npm 发布是独立操作，仅在明确要求发布 npm 包时执行。
 
 **三条铁律**：
 1. **先推分支再推 Tag**：CI 会校验正式版可达自 `origin/main`（或 `origin/release/*`）、预发布可达自 `origin/dev`。
@@ -33,7 +35,7 @@ git checkout main && git pull --ff-only origin main
 git merge --no-ff origin/dev -m "Merge branch 'dev' into main"   # 无分叉也可用 --ff-only，严禁 Squash / Rebase
 ```
 
-### 步骤 2（通用）：定版、推分支、打 Tag 并触发发布
+### 步骤 2（通用）：定版、推分支、打 Tag 并触发 GitHub/OSS 发行（不发布 npm）
 
 ```sh
 # 1. 设置参数（按需切换 Alpha / Release）
@@ -107,7 +109,7 @@ git push origin dev
 
 - **CI 干跑 / 手动补发**：GitHub Actions → `Release` → `Run workflow`（`publish=false` 干跑，`publish=true` 正式发布）。
 - **紧急热修**：从 `main` 切 `hotfix/*`（或从稳定 Tag 切 `release/0.x`）修复并按正式版发 `vX.Y.(Z+1)`，发完立刻 Merge 回 `dev`。
-- **手动发 npm 六包**：在对应 Tag 提交上执行 `pnpm release:notes && pnpm build --from-tag && pnpm run deploy`（勿用 pnpm 内置 `pnpm deploy`）。
+- **可选的 npm 六包发布（独立流程）**：仅在明确要求发布 npm 包时，在对应 Tag 提交上执行 `pnpm release:notes && pnpm build --from-tag && pnpm run deploy`（勿用 pnpm 内置 `pnpm deploy`）；此操作不属于 Alpha/Release 的 Tag 发布步骤。
 - **常见排错**：
   - 漏推分支被 CI 拦住：补推对应分支后在 Actions 点 **Re-run**。
   - Tag 漏标题或未推前漏改代码：`git tag -d v<版本>` 重打。

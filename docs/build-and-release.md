@@ -11,7 +11,7 @@
 | 目标服务包装配 | `pnpm release:service --target linux-x64`，从固定输入生成完整服务包并整理 OSS 目录 | 按需选择目标；不重新编译业务代码，不执行异平台程序 |
 | 业务构建加目标装配 | `pnpm build --target linux-x64` | 等价于依次完成上述两个阶段 |
 | 桌面构建 | `pnpm release:desktop --target <目标>`，读取代码中的应用版本，生成 APP/DMG/更新 ZIP 或 Windows EXE | 在对应操作系统自动补齐所选服务包；已有完整服务目标校验后复用，桌面成品每次重新打包，不重新编译业务代码、不上传；尚未打包验收 |
-| npm 发布 | `pnpm run deploy`，读取六包固定归档 | 单独授权后执行，不要求先装配服务包或上传 OSS |
+| 可选 npm 发布 | `pnpm run deploy`，读取六包固定归档 | 不属于 Tag 触发的 GitHub/OSS Release；仅在单独明确要求发布 npm 包时执行 |
 | 独立通用安装脚本导出 | `pnpm release:installers` | 只复制新版脚本到 `release/`，不要求服务构建记录、不联网、不上传 |
 | 本地 OSS 重新导出 | `pnpm release:export:oss` | 只整理记录中的已完成服务包，不构建、不联网、不上传 |
 
@@ -247,6 +247,8 @@ Windows 在签宿主后生成 `resources/keiko-desktop-files.json`，覆盖宿�
 桌面先复制并核验私有源码快照，编译和安装器只读取该快照，拒绝复制中发生的变化；不携带本机调试符号。源码摘要与快照复制统一排除 `node_modules`、`bin`、`obj`、`.vs`，依赖目录中的 pnpm 链接不参与校验，其余源码仍拒绝链接或特殊文件。桌面源码摘要覆盖两平台宿主、构建声明及打包脚本，写入本次产物用于溯源；不再读写 `.keiko-release/desktop-identities/<应用版本>.json`，已有身份文件无需清理。允许来源、随附服务、宿主或签名身份/状态变化后以相同应用版本重新打包；完整产物、清单和对应渠道一起替换，提交失败时恢复本批旧内容，保留其他版本和未选择目标。签名身份参数摘要为 `signing.identitySha256`，正式桌面发行另记录实际叶证书 DER 的 `signing.certificateSha256`。Windows 应用与安装器须为同一受信证书；unsigned 不得携带证书字段。客户端准备器据此核验实际 APP/EXE，身份参数摘要不能代替证书验证。本命令不实现流水线、跨平台汇总、上传或发布续发。
 
 ## npm 发布与续发
+
+npm 包发布与 Git 标签触发的 GitHub/OSS 服务发行是两条独立流程。推送 alpha 或稳定版标签不会运行 `pnpm run deploy`，也不表示应自动发布 npm 包；只有单独明确要求发布 npm 六包时，才执行以下命令。
 
 ```sh
 pnpm run deploy
