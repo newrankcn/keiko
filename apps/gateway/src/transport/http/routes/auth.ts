@@ -11,7 +11,7 @@ import {
   type LogoutInput,
   type RenewSessionResponse,
 } from '@keiko/protocol/gateway'
-import type { AuthService } from '../../../infrastructure/rbac/auth-service.js'
+import type { AuthPrincipal, AuthService } from '../../../infrastructure/rbac/auth-service.js'
 
 function invalid(message: string): Error & { code: string } {
   return Object.assign(new Error(message), { code: 'INVALID_ARGUMENTS' })
@@ -29,7 +29,7 @@ function requireJsonObject<T>(value: unknown, allowedKeys: readonly string[]): T
   return value as T
 }
 
-function toPrincipalView(principal: import('../../../infrastructure/rbac/auth-service.js').AuthPrincipal): AuthPrincipalView {
+function toPrincipalView(principal: AuthPrincipal): AuthPrincipalView {
   return {
     kind: principal.kind,
     userId: principal.userId,
@@ -42,7 +42,10 @@ function toPrincipalView(principal: import('../../../infrastructure/rbac/auth-se
 }
 
 /** 注册登录、模式探测、首个管理员初始化、当前身份查询、改密与退出登录路由。 */
-export function registerAuthRoutes(app: FastifyInstance, authService: AuthService, onLogout?: (token: string) => void): void {
+export function registerAuthRoutes(app: FastifyInstance, authService: AuthService, hooks?: {
+  onLogout(token: string, principal: AuthPrincipal, revokeAll: boolean): void
+  onRenew(principal: AuthPrincipal, token: string): void
+}): void {
   app.get('/v1/auth/mode', { config: { publicAuth: true } }, async (_request, reply): Promise<AuthModeResponse> => {
     reply.header('Cache-Control', 'no-store')
     return authService.getAuthMode()
@@ -102,7 +105,7 @@ export function registerAuthRoutes(app: FastifyInstance, authService: AuthServic
       if (request.authPrincipal) {
         authService.logout(request.authPrincipal, body.revokeAll)
         const bearer = request.headers.authorization
-        if (onLogout && bearer?.startsWith('Bearer ')) onLogout(bearer.slice(7).trim())
+        if (bearer?.startsWith('Bearer ')) hooks?.onLogout(bearer.slice(7).trim(), request.authPrincipal, body.revokeAll === true)
       }
       return reply.status(200).send(gatewaySuccess(null))
     },
@@ -129,7 +132,9 @@ export function registerAuthRoutes(app: FastifyInstance, authService: AuthServic
       if (!token) {
         throw Object.assign(new Error('Gateway authentication token is required'), { code: 'GATEWAY_AUTH_REQUIRED' })
       }
-      return authService.renewSession(token)
+      const renewed = authService.renewSession(token)
+      hooks?.onRenew(principal, renewed.token)
+      return renewed
     },
   )
 

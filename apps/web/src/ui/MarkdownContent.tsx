@@ -253,13 +253,13 @@ function MarkdownLink({ node: _node, href, children, className, ...props }: Comp
         {...props}
         href="#"
         title={tooltip}
-        className={`markdown-file-chip inline-flex max-w-full items-center gap-1 rounded-md border border-brand-accent/25 bg-brand-accent/[0.08] px-1.5 py-0.5 align-baseline font-mono text-[0.84em] font-medium leading-snug text-brand-accent transition-colors hover:border-brand-accent/45 hover:bg-brand-accent/[0.14] [&_code]:bg-transparent [&_code]:p-0 [&_code]:text-inherit${className ? ` ${className}` : ''}`}
+        className={`markdown-file-chip inline-flex max-w-full items-center gap-[0.32em] rounded-md border border-brand-accent/25 bg-brand-accent/[0.08] px-1.5 py-0.5 align-middle font-mono text-[0.84em] font-medium leading-snug text-brand-accent transition-colors hover:border-brand-accent/45 hover:bg-brand-accent/[0.14] [&_code]:bg-transparent [&_code]:p-0 [&_code]:text-inherit${className ? ` ${className}` : ''}`}
         onClick={(event) => {
           event.preventDefault()
           openFile(href)
         }}
       >
-        <FileIcon aria-hidden="true" className="h-3.5 w-3.5 shrink-0 opacity-85" />
+        <FileIcon aria-hidden="true" strokeWidth={1.65} className="size-[1em] shrink-0 opacity-70" />
         <span className="min-w-0 break-words">{children}</span>
       </a>
     )

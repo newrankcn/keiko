@@ -389,7 +389,7 @@ Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设
 
 开发模式下，回环监听的 Gateway 为浏览器画面、工作区终端的票据申请与 WebSocket 升级接受 Vite 默认端口 `16270` 的 HTTP 回环来源（`localhost`、`127.0.0.1`、`[::1]`）。使用其他端口或外部代理时，将页面的实际来源加入 `gateway.controlUi.allowedOrigins`，重启 Gateway 后生效。
 
-[工作区终端](./reference/http/terminal.md) 仅向已认证的管理员开放。终端以 Gateway 服务账号运行，工作目录只决定启动位置。使用反向代理时，请为同一基础路径下的 `/v1/streams/`（含 `/v1/streams/terminal`，兼容旧 `/v1/terminal/stream`）转发 WebSocket 升级请求，保留页面来源和子协议头。
+[工作区终端](./reference/http/terminal.md) 仅向已认证的管理员开放。终端以 Gateway 服务账号运行，工作目录只决定启动位置。使用反向代理时，请为同一基础路径下的 `/v1/streams/`（含终端唯一入口 `/v1/streams/terminal`）转发 WebSocket 升级请求，保留页面来源和子协议头。代理的空闲超时应长于 Gateway 10 秒心跳间隔，并留出延迟余量；代理固定断流时由终端自动重连。异常断开后 Gateway 最长保留原 Shell 5 分钟，参数为内置值，无需修改配置；随 Gateway 与 Web 资源一起更新生效，升级前的终端不保留。
 
 同一 Origin 下可通过不同基础路径访问多个 Gateway，页面按认证后的持久 `instanceId` 固定归属，不再使用 origin 独占绑定。调整基础路径后须在新地址重新输入 Token；同源内可继续读取该实例的本地偏好，跨 Origin 的浏览器存储不会自动迁移。详见 [Gateway 持久实例身份](#gateway-持久实例身份)。
 

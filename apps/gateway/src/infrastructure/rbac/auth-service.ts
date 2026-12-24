@@ -134,6 +134,8 @@ export interface AuthServiceOptions {
 
 /** 请求级已认证主体；用于路由鉴权与审计日志。 */
 export interface AuthPrincipal extends AuthPrincipalView {
+  /** 只用于宿主绑定一次用户登录及其续期凭据，不列入公开主体视图。 */
+  readonly loginId?: string
   readonly permissionSet: ReadonlySet<PermissionCode>
 }
 
@@ -251,8 +253,9 @@ export class AuthService {
     if (!payload || !record || record.status !== 'active' || record.tokenVersion !== payload.ver) {
       throw authError(GATEWAY_ERROR_CODES.GATEWAY_AUTH_INVALID, '登录凭据已失效，请重新登录')
     }
-    // 校验与签发保持同步完成，避免与并发改密/禁用交错签发旧版本凭据。
-    return signJwt({ sub: record.id, ver: record.tokenVersion }, this.jwtSecret, this.sessionTtlSeconds)
+    // 校验与签发保持同步，沿用同一次登录的标识。
+    return signJwt({ sub: record.id, ver: record.tokenVersion, loginId: payload.loginId },
+      this.jwtSecret, this.sessionTtlSeconds)
   }
 
   /** 校验 Bearer Token（支持 gateway-token 与标准 HS256 JWT）；无效或被禁用返回 null。 */
@@ -283,6 +286,7 @@ export class AuthService {
     if (!view) return null
     return {
       ...view,
+      loginId: payload.loginId,
       permissionSet: new Set<PermissionCode>(view.permissions),
     }
   }

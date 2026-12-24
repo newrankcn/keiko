@@ -1028,13 +1028,13 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     [currentSession, effectiveDraftPermissionMode],
   )
   const { principal } = useAuth()
-  const terminalOwner = principal?.isAdmin && isTerminalAvailable() ? principal.userId : undefined
-  const terminalTarget = useMemo(() => terminalOwner && gitDirectory && isGatewayHealthy && !currentSessionExpired &&
+  const terminalOwner = principal?.isAdmin && isTerminalAvailable() ? principal.kind + ':' + principal.userId : undefined
+  const terminalTarget = useMemo(() => terminalOwner && gitDirectory &&
     effectiveAgent?.id === effectiveAgentId && (!sessionId || currentSession) && (!effectiveProjectId || effectiveProject)
     ? { agentId: effectiveAgentId, path: gitDirectory, ...gitAccess } : null,
-  [terminalOwner, gitDirectory, isGatewayHealthy, currentSessionExpired, effectiveAgent, effectiveAgentId, sessionId,
+  [terminalOwner, gitDirectory, effectiveAgent, effectiveAgentId, sessionId,
     currentSession, effectiveProjectId, effectiveProject, gitAccess])
-  const terminal = useTerminalWorkspace(terminalOwner, terminalTarget)
+  const terminal = useTerminalWorkspace(terminalOwner, terminalTarget, isGatewayHealthy && !currentSessionExpired, onAuthenticationRequired)
   const fileManagerAvailable = canReadFileManager && fileManagerRoots.length > 0
   const fileManagerUnavailableReason = !canReadFileManager
     ? ('no-permission' as const)

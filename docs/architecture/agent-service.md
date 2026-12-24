@@ -94,7 +94,7 @@ Client 的 `ui / runtime / models / features / app` 五层单向依赖。`models
 
 Gateway 根路径承载 Web 客户端的构建产物，页面与 `/assets/*` 仅在 GET/HEAD 请求中公开加载，并保留 Origin 校验，不校验请求 Host 白名单。无有效凭据时，Web 通过 `/v1/auth/mode` 区分首次建号与账号登录。尚未初始化时，可从任意来源创建首个管理员并取得用户 JWT，不要求 Gateway Token，详见[认证接口](../reference/http/rbac.md)。跳过建号进入单机模式仍使用 Gateway Token。Web 通过受保护的 `/v1/gateway/status` 确认实例身份，按实例保存登录凭据；业务 HTTP/SSE 继续使用 Bearer 鉴权。退出登录清除凭据但不取消服务端任务。Web 资源输出到 Gateway 的 `dist/web/`，随源码包与原生产物共同分发，不形成应用之间的运行时依赖。
 
-[工作区终端](../reference/http/terminal.md) 是已认证管理员直接操作 Gateway 主机的入口。每个 WebSocket 使用绑定来源的一次性票据，独占一个以服务账号运行的 PTY。工作区校验决定初始目录，不构成 Shell 沙箱。连接由工作台管理，断开时回收，不写入会话历史或向模型注册工具。
+[工作区终端](../reference/http/terminal.md) 是已认证管理员直接操作 Gateway 主机的入口。Gateway 进程内的终端会话持有以服务账号运行的 PTY，工作区校验决定初始目录，不构成 Shell 沙箱。同一时刻只有一条 WebSocket 可操作该终端；连接通过绑定来源的一次性票据附着。异常断线时保留原 PTY 5 分钟，同一页面可按已渲染序号续传有限输出，不重放输入；显式关闭、注销、授权失效和停机时回收。终端不写入会话历史或向模型注册工具，不跨页面刷新或 Gateway 重启恢复。
 
 当前页面工程为 `apps/web`（`@keiko/web`）。React Router 在 `App.tsx` 装配连接、会话及设置页面，具体实现位于 `src/pages/`。URL 决定会话选择与设置分类；根路径为新会话草稿，数据刷新不恢复本地会话偏好。任务台基础配置进入页面时加载，之后按操作、页面激活及任务事件同步相关数据，空闲会话、待生成标题和展开的执行链路不再定时轮询。未连接时保留目标页面并转到 `/connect`，鉴权失效时卸载业务页面；业务页面离开时释放请求与订阅。Gateway 按明确的页面路由模板提供 GET/HEAD HTML 回退，不放宽 API 和静态资源的访问边界。路径和生效方式见[Web 页面与路由](../configuration.md#web-页面与路由)。`apps/desktop` 使用 Swift/AppKit 与 Windows WinForms 提供菜单栏/托盘及独立 guardian，通过私有管道启动随附 Gateway，复用系统浏览器中的同一 Web；不内嵌 Chromium，不直接跨应用导入源码。共享契约位于 Protocol。当前宿主与打包已接源码，尚未构建或运行验收，桌面更新执行器仍待实现。Web 请求显式使用 `web` 客户端标识，本地对话来源显示为 `Web`；SDK 默认使用 `web` 标识。
 

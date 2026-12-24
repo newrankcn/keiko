@@ -16,6 +16,7 @@ import {
 import { startSessionRenewal } from '../models/auth/session-renewal.js'
 import { authStore } from '../models/auth/auth-store.js'
 import { useAuth, usePermission } from '../features/auth/usePermission.js'
+import { disposeWorkspaceTerminals } from '../features/terminal/workspace.js'
 import {
   activateStoredAuth,
   clearDisabledGatewayTokenAuth,
@@ -164,6 +165,7 @@ export function App() {
 
   const disconnect = useCallback((options?: { revokeAll?: boolean }) => {
     clearTimeout(reconnectTimerRef.current)
+    disposeWorkspaceTerminals()
     const currentPrincipal = authStore.getState().principal
     if (currentPrincipal?.kind === 'user') {
       void logoutSession({ revokeAll: options?.revokeAll }).catch(() => undefined)
@@ -340,6 +342,7 @@ export function App() {
         },
         onAuthCleared: () => {
           clearTimeout(reconnectTimerRef.current)
+          disposeWorkspaceTerminals()
           promptDraftStore.getState().clearDrafts()
           appStore.getState().setGatewayHealthy(false)
           authStore.getState().clearAuth()

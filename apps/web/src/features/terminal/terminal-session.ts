@@ -2,10 +2,10 @@ import { Terminal, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { toast } from 'sonner'
-import type { TerminalConnection } from '@keiko/gateway-client'
 import { TERMINAL_MAX_COLS, TERMINAL_MAX_ROWS } from '@keiko/protocol/gateway'
 import { gatewayClient } from '../../models/gateway/api.js'
-import type { TerminalTarget } from './workspace.js'
+import { startTerminalLink } from './terminal-link.js'
+import { trackWorkspaceTerminal, type TerminalStatus, type TerminalTarget } from './workspace.js'
 
 const dark: ITheme = {
   background: '#0b0d11', foreground: '#d6dde9', cursor: '#cbd5e1', selectionBackground: '#334e76',
@@ -19,8 +19,11 @@ const light: ITheme = {
 }
 const encoder = new TextEncoder()
 
-/** 每个标签独占一个模拟器和一条连接。隐藏时仍消费输出，销毁时中止票据请求及连接。 */
-export function mountTerminal(host: HTMLElement, target: TerminalTarget, status: (value: string) => void) {
+/** 同一标签复用模拟器与滚动区。单条连接断开时由同页会话接回原 Shell。 */
+export function mountTerminal(
+  host: HTMLElement, target: TerminalTarget, status: (value: TerminalStatus) => void,
+  onAuthenticationRequired?: () => void | Promise<unknown>,
+) {
   const controller = new AbortController()
   const { signal } = controller
   const terminal = new Terminal({
@@ -33,7 +36,6 @@ export function mountTerminal(host: HTMLElement, target: TerminalTarget, status:
   // 终端程序不能通过 OSC 52 直接读写浏览器剪贴板。
   terminal.parser.registerOscHandler(52, () => true)
   terminal.open(host)
-  let stream: TerminalConnection | undefined
   let frame = 0
   function resize() {
     if (!host.clientWidth || !host.clientHeight || signal.aborted) return
@@ -83,41 +85,48 @@ export function mountTerminal(host: HTMLElement, target: TerminalTarget, status:
     }
     return true
   })
+  const link = startTerminalLink({
+    client: gatewayClient, target, onAuthenticationRequired,
+    grid: () => ({ cols: terminal.cols, rows: terminal.rows }),
+    render: (data, onRendered) => terminal.write(data, onRendered),
+    // 队列中可能仍有上一 Shell 的尾部输出，先让这些帧渲染，再重置模拟器状态。
+    reset: () => terminal.write('', () => { if (!signal.aborted) terminal.reset() }),
+    report(value) {
+      terminal.options.disableStdin = value.phase !== 'ready'
+      status(value)
+    },
+  })
   const input = (data: Uint8Array) => {
-    if (stream && !stream.write(data)) toast.error('终端输入过大或连接繁忙，本次输入未发送')
+    if (!terminal.options.disableStdin && !link.write(data)) toast.error('终端输入未完整发送，请检查后再试')
   }
   terminal.onData(data => input(encoder.encode(data)))
   terminal.onBinary(data => input(Uint8Array.from(data, byte => byte.charCodeAt(0))))
-  terminal.onResize(({ cols, rows }) => stream?.resize(cols, rows))
-  const finish = (message: string) => {
+  terminal.onResize(({ cols, rows }) => link.resize(cols, rows))
+  const onVisibility = () => { if (document.visibilityState === 'visible') link.wake() }
+  const onPageHide = (event: PageTransitionEvent) => { if (!event.persisted) dispose() }
+  const untrack = trackWorkspaceTerminal(dispose)
+  window.addEventListener('online', link.wake)
+  window.addEventListener('pageshow', link.wake)
+  window.addEventListener('pagehide', onPageHide)
+  document.addEventListener('visibilitychange', onVisibility)
+
+  function dispose() {
     if (signal.aborted) return
-    terminal.options.disableStdin = true
-    status(message)
+    controller.abort()
+    untrack()
+    window.removeEventListener('online', link.wake)
+    window.removeEventListener('pageshow', link.wake)
+    window.removeEventListener('pagehide', onPageHide)
+    document.removeEventListener('visibilitychange', onVisibility)
+    link.dispose()
+    observer.disconnect()
+    cancelAnimationFrame(frame)
+    terminal.dispose()
   }
-  void gatewayClient.connectTerminal({ ...target, cols: terminal.cols, rows: terminal.rows }, event => {
-    if (signal.aborted) return
-    if (event.type === 'output') {
-      terminal.write(event.data, () => stream?.acknowledge(event.data.length))
-    } else if (event.type === 'ready') {
-      terminal.options.disableStdin = false
-      stream?.resize(terminal.cols, terminal.rows)
-      status('')
-    } else if (event.type === 'exit') {
-      finish(event.signal ? '已退出 · 信号 ' + event.signal : '已退出 (' + event.code + ')')
-    } else finish(event.message)
-  }, signal).then(connection => { stream = connection }).catch((error: unknown) => {
-    finish(error instanceof Error ? error.message : '无法连接终端')
-  })
   return {
-    focus, copy, paste,
+    focus, copy, paste, reconnect: link.reconnect, dispose,
     clear() { terminal.clear(); focus() },
     theme(isDark: boolean) { terminal.options.theme = isDark ? dark : light },
-    dispose() {
-      controller.abort()
-      observer.disconnect()
-      cancelAnimationFrame(frame)
-      terminal.dispose()
-    },
   }
 }
 

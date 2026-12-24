@@ -472,15 +472,20 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       requireAuth,
       allowedOrigins: streamOrigins,
     })
-    const disconnectTerminals = terminalAuth && registerTerminalRoutes(app, {
-      authService: terminalAuth, allowedOrigins: streamOrigins, writesAllowed,
+    const terminals = terminalAuth && registerTerminalRoutes(app, {
+      authService: terminalAuth, allowedOrigins: streamOrigins, writesAllowed, logger: deps.logger,
       workspaceService: deps.workspaceService, agentConfig: deps.agentConfig, agents: deps.agents, store: deps.store,
     })
     if (deps.authService) {
-      registerAuthRoutes(app, deps.authService, token => {
-        disconnectEventStreams(token)
-        disconnectTerminals?.(token)
-        deps.managedBrowser?.disconnectAuthentication(browserAuthenticationId(token))
+      registerAuthRoutes(app, deps.authService, {
+        onLogout(token, principal, revokeAll) {
+          terminals?.logout(token, principal, revokeAll)
+          disconnectEventStreams(token)
+          deps.managedBrowser?.disconnectAuthentication(browserAuthenticationId(token))
+        },
+        onRenew(principal, token) {
+          terminals?.renew(principal, token)
+        },
       })
       registerRbacRoutes(app, deps.authService)
     }

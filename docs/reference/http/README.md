@@ -88,7 +88,7 @@ HTTP 状态继续表示请求结果：创建为 201、异步受理为 202，异�
 | [**`agents.md`**](./agents.md) | 智能体发现、选择与配置管理 | • `GET/POST /v1/agents`：查询摘要与默认目标，或在线创建 Agent<br/>• `GET/POST/DELETE /v1/agents/:agentId`：读取配置、原子保存四项配置，或同步永久删除空闲的非默认 Agent（先 GET deletion-preview 确认范围）<br/>• `GET /v1/agents/:agentId/skills`：查询 Skill 摘要<br/>• `PUT /v1/agents/:agentId/model`：分配已配置模型<br/>• `PUT /v1/agents/:agentId/access-mode`：保存 Agent 共享访问模式 |
 | [**`event-stream.md`**](./event-stream.md) | 控制面多路复用事件流 (WebSocket) | • `POST /v1/events/tickets`：申请一次性票据<br/>• `WebSocket /v1/streams/events`：单连接复用全局会话概览、当前会话事件/队列与浏览器状态 |
 | [**`browser.md`**](./browser.md) | 托管浏览器 | `GET /v1/browser/status`、`POST /v1/browser/{detect,open,stop,takeover,release,tickets}`，`WebSocket /v1/streams/browser/media`（兼容 `/v1/browser/stream` 与 SSE `/v1/browser/events`） |
-| [**`terminal.md`**](./terminal.md) | 工作区终端 | `POST /v1/terminal/tickets`、`WebSocket /v1/streams/terminal`（兼容 `/v1/terminal/stream`）：管理员交互式 Shell |
+| [**`terminal.md`**](./terminal.md) | 工作区终端 | `POST /v1/terminal/tickets`、`POST /v1/terminal/close`、`WebSocket /v1/streams/terminal`：管理员交互式 Shell 与断线恢复 |
 | [**`jobs.md`**](./jobs.md) | 共享业务操作 | • `GET /v1/jobs`、`GET /v1/jobs/:jobId`：状态与脱敏结果<br/>• `POST /v1/jobs/:jobId/retry`：业务校验后重试<br/>• `POST /v1/jobs/:jobId/cancel`：安全取消 |
 | [**`session-inputs.md`**](./session-inputs.md) | 运行中输入、持久队列与引导 | • `GET/POST /v1/sessions/:sessionId/inputs`：快照、更新流与入队<br/>• `POST/DELETE .../inputs/:inputRef`：编辑/取消<br/>• `POST .../inputs/:inputRef/steer`：引导<br/>• `POST .../inputs/resume`：恢复队列 |
 | [**`memory.md`**](./memory.md) | Agent 记忆与历史召回 | • 只读能力信息与 Markdown 文件 CRUD<br/>• 记忆/历史搜索、片段读取、来源解释及使用审计<br/>• 整理任务创建、分页、预览、审核与起点重建 |
