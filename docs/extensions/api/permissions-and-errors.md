@@ -26,6 +26,8 @@ Host 扩展复用 Keiko 统一 RBAC 权限目录，通过**显式白名单机制
 
 Host 与 Client 通过 `activate(ctx)` 获得本域能力。`ctx.permissions.has` 仅在 Host 域查询已批准的白名单权限，Client 域无受管业务权限（恒返回 `false`）。当 Client 通过 `ctx.commands.execute` 调用同包 Host 命令时，HTTP 入口仅要求已登录（`authenticatedOnly`），父进程会按在途调用关联当前登录主体并**严格校验用户的 RBAC 权限**（含 `chat:full_access` 边界），缺少权限时返回 `PERMISSION_DENIED`；对当前环境未提供的能力返回 `FEATURE_UNSUPPORTED`。
 
+模型工具回调及其异步调用链通过 `ctx.api` 发起请求时，Gateway 核验在途 `callId`、实例和代际。工具没有可核验的用户主体，仅允许不需要权限点的基础只读操作。即使扩展已获批某项管理权限、工具调用经人工批准或当前为 Full，也不能借此调用写入或受限查询。旧调用、归属不符或越权返回 `PERMISSION_DENIED`。
+
 权限不覆盖业务检查：目录授权、当前 Session 来源、修订、占用、审批有效性及 Agent 删除范围仍由统一业务服务裁决。后台扩展与浏览器代码为受信代码，能力声明不等于操作系统沙箱。
 
 ## KeikoError
@@ -67,7 +69,7 @@ export interface KeikoErrorDetails {
 
 `outcome` 为 `not-dispatched` 表示对应操作尚未分发。`known` 表示已收到失败结果，业务状态以错误信息或实际查询为准。`unknown` 表示目前无法确认结果。命令和 RPC 已分发但遇到超时或断连时，用 `unknown` 提示调用方核对业务状态。
 
-Host 处理器抛出的 `Error.message` 会随结构化错误交付给调用方。错误消息使用可向用户展示的业务提示。
+模型工具不会直接交付回调抛出的异常正文。Host 命令处理器抛出的 `Error.message` 会随结构化错误交付给调用方。错误消息使用可向用户展示的业务提示。
 
 SDK 不自动重试写入。对支持幂等的方法，作者为一次提交生成并保存稳定键；结果未知先读原实体或 Job，确认需要重试时沿用原键。不支持幂等的写方法必须先核对事实，不能通过全局 retry 开关自动重放。
 

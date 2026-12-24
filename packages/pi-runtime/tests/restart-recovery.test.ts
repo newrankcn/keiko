@@ -875,6 +875,41 @@ describe('PiRecoveryService two-phase startup recovery', () => {
     await fixture.recovery.stop()
   })
 
+  it('只恢复已确认的扩展工具结果；未进入执行的审批不跨实例，未确认的写入不重放', async () => {
+    const waiting = makeRun({ id: 'run_ext_wait', sessionId: 'sess_ext_wait', status: 'waiting_approval' })
+    const inFlight = makeRun({ id: 'run_ext_write', sessionId: 'sess_ext_write' })
+    const confirmed = makeRun({ id: 'run_ext_confirmed', sessionId: 'sess_ext_confirmed' })
+    const invocation = (run: Run, status: ToolInvocationRecord['status']): ToolInvocationRecord => ({
+      id: `call_${run.id}`, eventId: '1', runId: run.id, parentInvocationId: null, toolCallId: 'tool_ext',
+      name: 'ext/%40example%2Fsample/change', toolVersion: '1.0.0', effect: 'write', arguments: '{}', status,
+      extensionProvider: { kind: 'extension', extensionId: '@example/sample', toolId: 'change', effect: 'write' },
+      createdAt: run.createdAt, updatedAt: run.createdAt,
+    })
+    const approval: Approval = {
+      id: 'appr_ext', runId: waiting.id, toolCallId: 'tool_ext', toolName: invocation(waiting, 'waiting_approval').name,
+      toolVersion: '1.0.0', status: 'pending', createdAt: waiting.createdAt, expiresAt: '2026-12-22T00:10:00.000Z',
+      authorizationRequest: { mode: 'auto', action: 'write' }, argumentsSummary: '{}', decision: null,
+    }
+    const fixture = createRecoveryFixture({ runs: [waiting, inFlight, confirmed],
+      approvals: new Map([[waiting.id, [approval]]]), now: () => Date.parse(waiting.createdAt),
+      invocations: new Map([
+        [waiting.id, [invocation(waiting, 'waiting_approval')]],
+        [inFlight.id, [invocation(inFlight, 'running')]],
+        [confirmed.id, [{ ...invocation(confirmed, 'succeeded'), finishedAt: confirmed.createdAt,
+          result: { toolCallId: 'tool_ext', status: 'succeeded', output: 'confirmed', isTruncated: false, durationMs: 1 } }]],
+      ]),
+    })
+    const prepared = await fixture.recovery.prepareStartupRecovery()
+    expect(prepared.resumeQueue).toEqual([confirmed.id])
+    expect(fixture.runMap.get(waiting.id)).toMatchObject({ status: 'failed', errorReason: 'RUN_DEPENDENCY_CHANGED' })
+    expect(fixture.runMap.get(inFlight.id)).toMatchObject({ status: 'failed', errorReason: 'TOOL_OUTCOME_UNKNOWN' })
+    expect(fixture.store.cancelPendingApprovalsAtomic).toHaveBeenCalledWith(waiting.id, expect.any(String))
+    expect(fixture.store.saveToolResultAtomic).toHaveBeenCalledWith(expect.objectContaining({
+      runId: inFlight.id, result: expect.objectContaining({ errorCode: 'TOOL_OUTCOME_UNKNOWN' }),
+    }))
+    expect(fixture.store.saveToolResultAtomic).not.toHaveBeenCalledWith(expect.objectContaining({ runId: confirmed.id }))
+  })
+
   it('orders resume priority, normalizes resumable runs to pending, and isolates per-run errors', async () => {
     const pendingRun = makeRun({ id: 'run_pending', sessionId: 'sess_p', status: 'pending', createdAt: '2026-12-22T00:00:01.000Z' })
     const interruptedRun = makeRun({ id: 'run_interrupted', sessionId: 'sess_i', status: 'interrupted', createdAt: '2026-12-22T00:00:02.000Z' })

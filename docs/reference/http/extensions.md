@@ -24,7 +24,7 @@
 
 预检返回真实包名、标准包字段、内容摘要、兼容性、权限、依赖版本及完整性。安装提交须匹配 `expectedDigest`，并须通过 `If-Match` 匹配当前配置修订（缺失返回 `428 PRECONDITION_REQUIRED`）。关闭安装脚本和 bin links。安装仅登记不可变产物。同版本本地或 URL 新摘要也须重新审阅。
 
-`ExtensionView` 分别返回 `hostStatus`、`clientStatus`、诊断和已应用的 `hostTools`（模型工具已对外封口，当前为空）。Host 处于 `registered` 时，候选已应用并等待触发。Client 状态表示 Gateway 目录资格，实际激活诊断由当前文档提供。`version` 是最近一次成功安装的版本，`settings.version` 是期望版本，`activeSettings` 是 Host 已应用配置。每个安装版本只返回最新摘要，活动实例持有原摘要。
+`ExtensionView` 分别返回 `hostStatus`、`clientStatus`、诊断和已应用的 `hostTools`（待触发和激活中按已核验的静态声明展示，激活后与实际注册核对）。Host 处于 `registered` 时，候选已应用并等待触发。Client 状态表示 Gateway 目录资格，实际激活诊断由当前文档提供。`version` 是最近一次成功安装的版本，`settings.version` 是期望版本，`activeSettings` 是 Host 已应用配置。每个安装版本只返回最新摘要，活动实例持有原摘要。
 
 `ExtensionSetting` 接受 `version`、`enabled`、`host.enabled`、`client.enabled`、`configVersion`、`config` 与宿主生成的 `configurationRevision`。整包 `enabled: false` 关闭两个域。保存启用设置时固定 `client.artifactDigest`。`inputs` 单独交付 Host 的 `configure`，宿主先保存普通配置和非敏感修订，再等待实际调用退出。保存失败后应核对设置及外部结果。
 
@@ -54,4 +54,6 @@
 
 结构化错误通过 `data.extensionError` 返回 `code`、`message`、`outcome`、`operationId` 和可选的 `details`。命令处理器返回的失败会交付错误消息。已分发但无法取得结果的调用以 `outcome: 'unknown'` 提示客户端核对业务状态。
 
-> 说明：扩展受管模型工具暂不对外部扩展暴露，内部底座保留用于历史运行兼容。[工具与 SSE](./runs.md#订阅-run-事件)
+### 模型工具
+
+安装预检的 `candidate.package.keiko.contributes.tools` 是候选声明，`hostTools` 是当前已应用的目录，两者可能不同。仅启用 Client 不提供工具。启用 Host 并重启扩展后，所有 Agent 的后续普通 Run 自动发现。Auto 逐次审批（含读取），Full 免工具审批。目录查询不占用实例，合法调用在审批前取得引用。命令接口不能分发模型工具，也没有独立的工具执行 HTTP 接口。[工具与 SSE](./runs.md#订阅-run-事件)

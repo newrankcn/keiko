@@ -221,7 +221,7 @@ export interface AgentSummary {
 }
 
 /** Agent 管理详情与摘要共享结构化字段；档案正文通过独立接口管理。 */
-export type AgentConfigurationView = AgentSummary & { extensionTools?: import('../domain/agent.js').ExtensionToolSelection }
+export type AgentConfigurationView = AgentSummary
 
 /** Agent 默认工作约定的完整正文与字节版本；仅对应专属目录中的 AGENTS.md。 */
 export interface AgentInstructionsDocument {
@@ -242,8 +242,6 @@ export interface UpdateAgentConfigurationInput {
   /** 绝对路径或 ~/；保存时校验格式，新 Run 校验目录存在性与资源授权。 */
   workspace?: string
   accessMode?: AccessMode
-  /** 整体替换扩展工具策略，空对象清除。 */
-  extensionTools?: import('../domain/agent.js').ExtensionToolSelection
 }
 
 /** 创建 Agent；ID 大小写不敏感，其余字段省略时继承应用默认值，不接受 null。 */

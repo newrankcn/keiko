@@ -27,7 +27,7 @@ import { BUILTIN_TOOL_NAMES, DEFAULT_BUILTIN_TOOL_POLICY, MEMORY_TOOL_NAMES, VAU
 import { toModelToolName } from './tool-name-map.js'
 import { getToolFileChange } from './file-change-tracking.js'
 import { isShellTool, resolveToolTimeoutMs } from './tool-timeout.js'
-import { EXTENSION_TOOL_PREFIX, type ExtensionToolPort, type ExtensionToolSnapshot, type JsonObject } from '@keiko/protocol/extension/host'
+import { assertJsonValue, validateExtensionValue, EXTENSION_TOOL_PREFIX, type ExtensionToolPort, type ExtensionToolSnapshot, type JsonObject } from '@keiko/protocol/extension/host'
 
 export { assertToolSchemaSupported } from './tool-arguments.js'
 
@@ -113,16 +113,14 @@ export class PiToolRuntime {
     return [...this.tools.keys()]
   }
 
-  /** 在生成工具快照前触发选中且获准使用的扩展。 */
-  async snapshotExtensions(selection: Readonly<Record<string, 'allow' | 'ask' | 'deny'>> | undefined,
-    signal: AbortSignal): Promise<readonly ExtensionToolSnapshot[]> {
-    const names = Object.entries(selection ?? {}).flatMap(([name, policy]) => policy === 'deny' ? [] : [name])
-    return names.length && this.extensions ? this.extensions.prepareTools(names, signal) : []
+  /** 普通执行直接发现已应用的 Host 目录；不触发激活，也不读取 Agent 策略。 */
+  async snapshotExtensions(signal: AbortSignal): Promise<readonly ExtensionToolSnapshot[]> {
+    return this.extensions ? this.extensions.prepareTools(signal) : []
   }
 
-  /** 固定本次执行的 Host 工具归属，退出时释放引用。 */
-  retainExtensions(config: RunContext['config'], runId: string): (() => void) | undefined {
-    return config.extensionTools?.length ? this.extensions?.holdTools(config.extensionTools, { runId, agentId: config.agentId }) : undefined
+  /** 登记接管者身份和可见集合；实例引用按需取得，执行器物理退出时统一释放。 */
+  retainExtensions(config: RunContext['config'], runId: string, sessionId: string): (() => void) | undefined {
+    return config.extensionTools?.length ? this.extensions?.holdTools(config.extensionTools, { runId, sessionId, agentId: config.agentId }) : undefined
   }
 
   private fromExtension(snapshot: ExtensionToolSnapshot): Tool {
@@ -325,6 +323,7 @@ export class PiToolRuntime {
     }
     let secretBindings: readonly SecretBinding[] = []
     if (isPlainObject(input) && Object.hasOwn(input, 'secretBindings')) {
+      if (extension) return result(call.toolCallId, 'Secret bindings are only supported by MCP tools', 'SECRET_BINDING_FORBIDDEN', startedAt)
       try {
         secretBindings = parseSecretBindings(input.secretBindings)
         input = { ...input }
@@ -342,6 +341,10 @@ export class PiToolRuntime {
     if (secretBindings.length === 0) {
       try {
         assertToolArgumentsValid(tool.definition.parameters, input)
+        if (extension) {
+          assertJsonValue(input)
+          if (!validateExtensionValue(extension.parameters, input)) throw toolError('TOOL_ARGUMENT_INVALID', 'Invalid extension tool arguments')
+        }
       } catch (error) {
         return result(
           call.toolCallId,
@@ -390,6 +393,19 @@ export class PiToolRuntime {
         startedAt,
       )
     }
+    if (extension) {
+      if (context.signal.aborted) return result(call.toolCallId, 'Tool execution cancelled', 'TOOL_CANCELLED', startedAt)
+      if (invocation && (invocation.name !== call.name || invocation.arguments !== call.arguments ||
+          (invocation.parentToolCallId ?? undefined) !== context.parentToolCallId || !['pending', 'waiting_approval'].includes(invocation.status))) {
+        return result(call.toolCallId, 'Extension invocation no longer matches the pending call', 'TOOL_CALL_CONFLICT', startedAt)
+      }
+      try {
+        if (!this.extensions) throw toolError('RUN_DEPENDENCY_CHANGED', 'Extension host unavailable')
+        this.extensions.retainTool(extension, context.runId)
+      } catch {
+        return result(call.toolCallId, 'Extension instance is no longer available', 'RUN_DEPENDENCY_CHANGED', startedAt)
+      }
+    }
     if (policy === 'ask' || resourceApproval?.requiresApproval) {
       const approval = await this.resolveApproval(call, tool, context, {
         action: resourceApproval?.action ?? tool.definition.effect,
@@ -432,7 +448,19 @@ export class PiToolRuntime {
       return this.invokeMcp(call, input, context, mcpSnapshot, mcpTool, startedAt, authorize, parent, secrets, approvedId)
     }
 
-    // running 是内置工具物理执行的持久化边界；恢复只把该状态视为副作用结果未知。
+    if (extension) {
+      // 按需激活不持会话权限锁；等待期间模式变化，由后续 admitAccess 重新授权。
+      if (policy === 'ask' && !approvedId) return result(call.toolCallId, 'Approval is no longer valid', 'APPROVAL_CONTEXT_CHANGED', startedAt)
+      if (context.accessControl && context.accessControl.snapshot().revision !== context.accessPolicyRevision) throw new AccessPolicyChanged()
+      try { await this.extensions!.activateTool(extension, context.runId, context.signal) }
+      catch {
+        return context.signal.aborted
+          ? result(call.toolCallId, 'Tool preparation cancelled', context.signal.reason === 'tool-timeout' ? 'TOOL_TIMEOUT' : 'TOOL_CANCELLED', startedAt)
+          : result(call.toolCallId, 'Extension activation could not be verified', 'RUN_DEPENDENCY_CHANGED', startedAt)
+      }
+    }
+
+    // running 是内置工具和扩展工具的持久化执行边界。
     const authorization = this.createAuthorizationDecision(
       call,
       context,
@@ -442,14 +470,42 @@ export class PiToolRuntime {
       resolveAccessPolicy(context).mode === 'full' && !requiresSecretApproval
         ? undefined : approvedId,
     )
-    await this.admitAccess(context, () => this.recordToolInvocation(context, {
-      runId: context.runId,
-      toolCallId: call.toolCallId,
-      name: call.name,
-      arguments: call.arguments,
-      status: 'running',
-      authorization,
-    }, this.authorizationEvent(context, call, authorization)))
+    const admission = await this.admitAccess(context, async (): Promise<ToolDispatch | undefined> => {
+      if (extension) {
+        let current = await this.store.getApprovalByToolCall(context.runId, call.toolCallId)
+        if (current?.status === 'pending' && Date.now() >= Date.parse(current.expiresAt)) {
+          current = await this.store.expireApprovalAtomic(current.id, new Date().toISOString())
+          if (!current || current.status === 'pending') return result(call.toolCallId, 'Approval expired', 'APPROVAL_TIMEOUT', startedAt)
+        }
+        if (current?.status === 'rejected') return result(call.toolCallId, 'Tool denied by operator', 'TOOL_DENIED', startedAt)
+        if (current?.status === 'expired') return result(call.toolCallId, 'Approval expired', 'APPROVAL_TIMEOUT', startedAt)
+        if (current?.status === 'cancelled' || context.signal.aborted) return result(call.toolCallId, 'Tool execution cancelled', 'TOOL_CANCELLED', startedAt)
+        if (policy === 'ask' && (current?.status !== 'approved' || current.id !== approvedId)) {
+          return result(call.toolCallId, 'Approval is no longer valid', 'APPROVAL_CONTEXT_CHANGED', startedAt)
+        }
+        if (context.toolDeadline && Date.now() >= Date.parse(context.toolDeadline)) return result(call.toolCallId, 'Tool preparation timed out', 'TOOL_TIMEOUT', startedAt)
+      }
+      await this.recordToolInvocation(context, {
+        runId: context.runId,
+        toolCallId: call.toolCallId,
+        parentToolCallId: context.parentToolCallId,
+        name: call.name,
+        arguments: call.arguments,
+        status: 'running',
+        authorization,
+      }, this.authorizationEvent(context, call, authorization))
+      if (extension) {
+        // 终态或取消中的 Run 可能静默跳过写入；不能仅凭写入 Promise 完成就分发。
+        const saved = await this.store.getToolInvocation(context.runId, call.toolCallId)
+        if (saved?.status !== 'running' || saved.name !== call.name || saved.arguments !== call.arguments ||
+            saved.toolVersion !== extension.version || saved.extensionProvider?.extensionId !== extension.extensionId ||
+            saved.extensionProvider.toolId !== extension.toolId || saved.extensionProvider.effect !== extension.effect) {
+          return result(call.toolCallId, 'Extension dispatch was not admitted', 'TOOL_CANCELLED', startedAt)
+        }
+      }
+      return undefined
+    })
+    if (admission) return admission
     if (context.signal.aborted) {
       return result(call.toolCallId, 'Tool execution cancelled', 'TOOL_CANCELLED', startedAt)
     }
@@ -927,6 +983,8 @@ function resolveAccessPolicy(context: RunContext): RunAccessPolicy {
 }
 
 function resolvePolicy(tool: Tool, configured: unknown, mode: 'auto' | 'full'): 'allow' | 'ask' | 'deny' {
+  // 受管扩展只按会话有效模式审批，不继承旧策略，也不按 effect 自动放行。
+  if (tool.definition.name.startsWith(EXTENSION_TOOL_PREFIX)) return mode === 'full' ? 'allow' : 'ask'
   if (configured === 'deny') return 'deny'
   if (mode === 'full') return 'allow'
   const builtinName = tool.definition.name as (typeof BUILTIN_TOOL_NAMES)[number]

@@ -18,7 +18,7 @@ export type * from './index.js'
 export type * from './installation.js'
 export * from './runtime.js'
 export { assertJsonValue, assertJsonSchema, validateExtensionValue, canonicalJsonValue } from './json-validation.js'
-export { normalizeExtensionConfig, validateExtensionSource, validateExtensionRecord, validateExtensionSetting, validateExtensionToolSelection, isExtensionId, isExtensionVersion } from './runtime-validation.js'
+export { normalizeExtensionConfig, validateExtensionSource, validateExtensionRecord, validateExtensionSetting, isExtensionId, isExtensionVersion } from './runtime-validation.js'
 export { planExtensionServices } from './service-plan.js'
 export { isExtensionName, isExtensionLocalId, isExtensionServiceId, satisfiesExtensionVersion, resolveExtensionEntry, validateExtensionPackage, extensionPackageFields, activatesAtStartup } from './manifest-validation.js'
 export { validateExtensionOperation, readExtensionResult } from './operation-validation.js'
@@ -36,7 +36,7 @@ export interface ExtensionOperationRequest {
   operation: ExtensionOperationId
   args: JsonValue[]
   idempotencyKey?: string
-  /** 由 Client 命令桥触发时附带的在途命令 callId，供父进程核验发起调用的用户 RBAC 权限。 */
+  /** 由受管命令或工具触发时附带的在途 callId；来源与权限以父进程登记为准。 */
   originCallId?: string
 }
 

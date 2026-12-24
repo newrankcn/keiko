@@ -52,8 +52,6 @@ export interface AgentConfig {
   workspace?: string
   /** 会话未指定权限偏好时采用的默认工具访问模式。 */
   accessMode?: AccessMode
-  /** 完整 ext/ 工具名对应的显式策略，默认空。 */
-  extensionTools?: ExtensionToolSelection
   /** 运行限制配置 */
   limits: AgentLimits
 }
@@ -89,10 +87,5 @@ export interface AgentDefinition {
   workspace?: string
   /** 省略时使用 auto；未知值必须在配置加载阶段拒绝。 */
   accessMode?: AccessMode
-  /** 新 Run 的扩展工具选择，缺省无选择。 */
-  extensionTools?: ExtensionToolSelection
   limits?: Partial<AgentLimits>
 }
-
-/** Agent 对 Host 工具的显式选择；未列入的工具不进入模型目录。 */
-export type ExtensionToolSelection = Readonly<Record<string, import('./workspace.js').ToolPolicyAction>>

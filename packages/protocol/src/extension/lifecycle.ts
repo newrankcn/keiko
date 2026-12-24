@@ -3,6 +3,7 @@ import type { RunStatus, Session } from '../domain/session.js'
 import type { AgentSummary, SessionCapabilities } from '../gateway/index.js'
 import type { Disposable, ExtensionPermission, JsonObject, JsonValue, RequestOptions } from './common.js'
 import type { ExtensionBusinessApi } from './business.js'
+import type { ExtensionToolDeclaration } from './manifest.js'
 
 /** 软件身份只用于归属和诊断，不能由调用方用作授权凭据。 */
 export interface ExtensionDescriptor {
@@ -46,6 +47,27 @@ export interface ExtensionServiceRegistry {
 export interface ExtensionCallContext {
   readonly callId: string
   readonly signal: AbortSignal
+}
+
+/** 宿主注入的单次模型工具调用身份；不从工具参数推断，取消不代表回滚。 */
+export interface ExtensionToolCallContext extends ExtensionCallContext {
+  readonly agentId: string
+  readonly sessionId: string
+  readonly runId: string
+  readonly toolCallId: string
+}
+
+/** 仅 id 和 execute 必填；显式重复的描述必须与包清单一致。 */
+export interface ExtensionToolRegistration extends Partial<Omit<ExtensionToolDeclaration, 'id'>> {
+  id: string
+  /** 接收已校验的对象参数，返回有界纯 JSON；异常表示调用失败。 */
+  execute(input: JsonObject, call: ExtensionToolCallContext): JsonValue | Promise<JsonValue>
+}
+
+/** 仅 Host 激活期间可绑定本包声明的模型工具，目录随实例退出而撤销。 */
+export interface ExtensionToolApi {
+  /** 同一工具须且只能绑定一次；返回可交给 subscriptions 的释放句柄。 */
+  register(tool: ExtensionToolRegistration): Disposable
 }
 
 /** 用户或客户端触发的扩展处理器。 */
@@ -200,6 +222,7 @@ export interface HostExtensionContext extends BaseExtensionContext {
   readonly extensionDirectory: string
   readonly dataDirectory: string
   readonly secrets: SecretStorage
+  readonly tools: ExtensionToolApi
   readonly commands: {
     register(localId: string, handler: ExtensionHandler, options?: ExtensionCallableOptions): Disposable
     execute(localId: string, input: JsonValue, options?: RequestOptions): Promise<JsonValue>

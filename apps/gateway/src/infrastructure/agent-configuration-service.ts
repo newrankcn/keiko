@@ -1,6 +1,5 @@
 import path from 'node:path'
 import { normalizeAgentId, type AgentConfig } from '@keiko/protocol'
-import { validateExtensionToolSelection } from '@keiko/protocol/extension/host'
 import type { AgentDeletionPreview, DeleteAgentInput, DeleteAgentResponse, AgentConfigurationView, AgentInstructionsDocument, UpdateAgentInstructionsInput, CreateAgentInput, UpdateAgentConfigurationInput } from '@keiko/protocol/gateway'
 import type { AgentProfileStore } from './agent-profile-store.js'
 import type { ModelProviderService } from './model-provider-service.js'
@@ -94,7 +93,6 @@ export class AgentConfigurationService {
       modelId: agent.modelId,
       workspace: agent.workspace,
       accessMode: agent.accessMode ?? 'auto',
-      extensionTools: { ...agent.extensionTools },
       revision: computeAgentRevision(agent),
     }
   }
@@ -178,9 +176,6 @@ function validateInput(input: UpdateAgentConfigurationInput): void {
         break
       case 'accessMode':
         if (value !== 'auto' && value !== 'full') invalid('accessMode must be either "auto" or "full"')
-        break
-      case 'extensionTools':
-        validateExtensionToolSelection(value, 'INVALID_ARGUMENTS')
         break
       default:
         invalid(`Unknown agent configuration field: ${field}`)

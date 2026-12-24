@@ -2,6 +2,7 @@ import type { SystemTelemetry } from './telemetry/service.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { assertToolSchemaSupported } from '@keiko/pi-runtime'
 import { extensionBounded } from '@keiko/extension-runtime'
 import { EXTENSION_TRUST_NOTICE, EXTENSION_HOST_LIMITS, activatesAtStartup, assertJsonValue, validateExtensionValue, canonicalJsonValue, isExtensionId, normalizeExtensionConfig, validateExtensionPackage, resolveExtensionEntry, validateExtensionSetting, validateExtensionSource, isClientExtensionEnabled, isHostExtensionEnabled, planExtensionServices,
   type ExtensionRecord, type ExtensionClientCatalog, type ExtensionClientCatalogEntry, type ExtensionInstallPreview, type ExtensionInstallRequest,
@@ -20,6 +21,12 @@ import { describeLogError } from './file-logger.js'
 
 /** 0.2.x 旧扩展目录兼容迁移遗留的完成标记文件名；0.3.x 不再写入并在启动或离线整理阶段自动清理。 */
 export const LEGACY_EXTENSIONS_MIGRATION_MARKER = '.legacy-migrated-v1.json'
+
+/** 在安装预检与候选应用时验证模型适配器能编译参数，不在每次发现时执行包代码。 */
+function checkToolSchemas(pkg: ExtensionCandidate['package']): void {
+  try { for (const tool of pkg.keiko.contributes?.tools ?? []) assertToolSchemaSupported(tool.parameters) }
+  catch { throw extensionError('EXTENSION_MANIFEST_INVALID', '工具参数 Schema 无法编译') }
+}
 
 /** 安装控制事实和目标配置只在 Gateway；后台模块仅由共享宿主加载。 */
 export class ExtensionManager {
@@ -62,6 +69,7 @@ export class ExtensionManager {
       const prepared = await prepareExtensionPackage(request.source.kind === 'local' ? { ...request.source, path: expandTilde(request.source.path) } : request.source, this.paths.cachePath)
       try {
       const snapshot = prepared.snapshot
+      checkToolSchemas(snapshot.package)
       const id = snapshot.packageName
       if (request.extensionId !== undefined && request.extensionId !== id) throw extensionError('EXTENSION_MANIFEST_INVALID')
       const current = this.record(id)
@@ -179,6 +187,7 @@ export class ExtensionManager {
     const directory = this.packageDirectory(id, installed.version, installed.digest)
     const snapshot = readExtensionArtifact(directory, id, undefined, { installed: true })
     if (snapshot.digest !== installed.digest) throw extensionError('EXTENSION_INTEGRITY_MISMATCH')
+    checkToolSchemas(snapshot.package)
     const extensionDirectory = path.join(directory, 'node_modules', snapshot.package.name)
     const host = resolveExtensionEntry(snapshot.package, 'host')
     let values: ExtensionCandidate['configuration']['values']

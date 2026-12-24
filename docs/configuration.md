@@ -95,7 +95,7 @@ Windows 重跑中断的完整安装器前，先独立核对 HKCU 安装根及注
 
 Run 不再持久化整份配置快照。每次新建或恢复执行时，从当前 Session、Agent、模型、项目、MCP、Skill 及源文档装配内存配置；同一次执行期间保持模型、目录、资源与工具集合不变，会话权限可在运行中显式切换。Session 保存模型、思考等级和可空工作目录路径，Run 保存状态和预算进度，编辑与继续复用同一 Run，原始输入保存在所属 Agent SQLite 的 Pi Entry、由创建事件引用，执行来源从 Session 与渠道入站关联派生；不设置 Run 总时限，未知副作用不自动重放。
 
-数据库维护遵循保留用户数据的稳定升级：全局库、Agent 库和观测库分别维护结构版本与 SQL 迁移，保留已发布升级链；已接入 Drizzle Kit 生成流程和事务迁移入口，首次启用仅支持全新安装，基线之后沿迁移链保留数据升级，具体边界见[数据库 DDL 维护](./database-schema.md)。配置格式转换与数据库迁移分别管理；目前加载 `keiko.json` 仍只接受当前格式，未知或退役字段返回配置错误，不自动删改文件。
+数据库维护遵循保留用户数据的稳定升级：全局库、Agent 库和观测库分别维护结构版本与 SQL 迁移，保留已发布升级链；已接入 Drizzle Kit 生成流程和事务迁移入口，首次启用仅支持全新安装，基线之后沿迁移链保留数据升级，具体边界见[数据库 DDL 维护](./database-schema.md)。配置格式转换与数据库迁移分别管理；加载 `keiko.json` 时只使用服务识别的字段，读取已有文件不做清理或回写。
 
 ## Extension API 与清单
 
@@ -112,7 +112,8 @@ Extension API 已接入源码，构建、运行验证与 API 包发布待完成�
 | package.json | keiko.activationEvents | 可选。按 `host`、`client` 列出触发事件。省略某域时使用 `onStartupFinished` | 随已核验的包清单保存，在目标配置应用后匹配事件 |
 | package.json | exports | 至少提供 `.` 或 `./client`。按声明顺序匹配各域的导出条件 | 安装和激活时核验 |
 | package.json | keiko.services | 可选。按 `host` 与 `client` 分域定义 `requires` 和 `provides` | Cordis 装配时核验版本及依赖 |
-| package.json | keiko.contributes | 可选配置 Schema 和静态贡献。命令与 RPC 声明局部 ID 和输入输出 Schema，命令同时声明标题。模型工具使用 `effect` 声明副作用 | 与 Host 注册核对。Client 在激活时注册视图与动作 |
+| package.json | keiko.contributes | 可选配置 Schema 和静态贡献。命令可声明局部 ID 和展示标题 | 与 Host 注册核对。Client 在激活时注册视图与动作 |
+| package.json | keiko.contributes.tools | 可选，缺省为空。每项包含 `id`、`description`、`effect` 和对象根 `parameters` | 仅 Host；应用后全局自动发现，见[工具与启动](#agent-工具与启动) |
 | package.json | keiko.contributes.configuration | 可选；schemaVersion、普通 schema、只写 inputSchema | 普通值按 Schema 校验，密钥不进入 configuration |
 | ExtensionContext | configuration、signal、subscriptions | 本次固定配置、实例取消、逆序资源清理 | 配置变更后由新实例读取新快照 |
 | ExtensionContext | runtime | 宿主绑定 `host` 或 `client` | 两端从 `@keiko/extension-api` 取得各域的上下文类型 |
@@ -144,6 +145,18 @@ Keiko 的 Node 宿主对外请求默认携带 `User-Agent: Keiko/<应用版本>`
 ```
 
 配置文件必须使用严格 JSON，不支持注释或尾逗号。JSON 语法错误返回 `SETTINGS_INVALID`，提示文件路径，并在解析器提供定位信息时显示 `路径:行:列`（从 1 开始）；意外结束时定位到文件末尾，不回显配置片段。字段校验错误保留原错误码与具体原因，并为存储层配置错误补充文件路径。
+
+**文件读取与管理写入不同。** CLI、桌面预检、Gateway 启动和重读都静默忽略 `keiko.json` 顶层和 `agents[]` 对象的非服务字段。嵌入式 `AppConfig.agents[]` 和 `agentConfig` 在合并默认值前也只取有效字段，不修改调用方对象。此规则不递归放宽 `gateway.auth`、`limits`、`extensions` 等受管配置，也不豁免文件凭据检查。例如下列文件可直接读取，`otherApp` 和 `extensionTools` 不参与运行：
+
+```json
+{
+  "version": 1,
+  "otherApp": { "layout": "compact" },
+  "agents": [{ "id": "main", "accessMode": "auto", "extensionTools": {} }]
+}
+```
+
+保存其他服务设置或按项恢复时，从最新目标文件保留附加字段及原值。Agent 按规范化 ID 对应，不按数组位置继承，不恢复已删除项。附加项参与整份配置的修订冲突检测，不参与 Agent 有效修订或管理响应。专门废弃的 `uiComposition`、合法旧码率仍按原有规则在保存时省略。主动创建和更新 Agent 仍使用封闭契约，HTTP 和 `ctx.api` 提交 `extensionTools` 均返回 `INVALID_ARGUMENTS`。
 
 Gateway 安装、启动和重启会在变更服务或切换原生版本前校验配置，发现错误立即返回，不进入就绪等待；重启预检失败时保留原进程。`gateway status` 在服务停止或健康探测失败时只读校验当前磁盘配置，将配置错误显示在 `detail` 中；该诊断不代表对历史启动原因的追溯。只读校验不创建缺失的配置文件，健康服务仍按已加载的配置报告状态。此行为更新 CLI 后生效，不新增配置字段。
 
@@ -205,7 +218,7 @@ keiko gateway restart
 keiko gateway status --json
 ```
 
-前台运行时停止进程，再重新执行 `keiko gateway run`。配置采用严格校验：`version` 必须为 `1`，未知字段、错误类型、重复 ID 或凭据字段都会使配置读取失败。文件由 Gateway 原子写入，POSIX 系统上的权限应保持为文件 `0600`、目录 `0700`。
+前台运行时停止进程，再重新执行 `keiko gateway run`。配置的 `version` 必须为 `1`，无效服务字段、重复 ID 或违规凭据仍会使配置读取失败。文件由 Gateway 原子写入，POSIX 系统上的权限应保持为文件 `0600`、目录 `0700`。
 
 新版 CLI 会从已安装服务定义发现实际数据根、运行账号和用户级／系统级作用域。Linux 的 `keiko gateway restart` / `start` / `stop` 管理系统服务时自动调用 sudo，`status` 直接读取状态，无需用户调用 systemctl。两个作用域并存时使用 `--scope user|system` 区分；这属于 CLI 参数，不增加 keiko.json 字段。端口和来源配置仍需显式重启，不自动监视文件变化。
 
@@ -714,7 +727,7 @@ Agent 的 `modelId` 为 `gemini-main/gemini-2.5-flash`。模型 ID 不带 `model
 }
 ```
 
-`agents` 中的每一项只允许 `id`、`name`、`modelId`、`workspace`、`accessMode`、`limits`。模型和限额的省略项继承顶层默认值；访问模式默认是 auto，不存在顶层 accessMode。记忆内置常开，不接受顶层或 Agent 项中的 memory 配置。
+`agents` 中的每一项只读取 `id`、`name`、`modelId`、`workspace`、`accessMode`、`limits`。模型和限额的省略项继承顶层默认值；访问模式默认是 auto，不存在顶层 accessMode。记忆内置常开，顶层或 Agent 项中的 memory 附加字段不起作用。
 
 智能体职责和工作规则由 `IDENTITY.md`、`SOUL.md`、`USER.md`、`AGENTS.md` 维护。源码更新需构建并重启 Gateway、更新 Web 资源，已接管执行保留本轮上下文，后续新建或恢复执行读取当前档案。
 
@@ -759,7 +772,7 @@ Desktop / Web 的“设置 → 智能体管理 → 默认工作约定 → 编辑
 
 文件记忆、可信范围内的历史召回和每小时整理草稿作为内置能力始终启用，不提供配置开关。每个普通新 Run 完整加载同目录 `MEMORY.md`（最多 8 KiB）、`memory/people/INDEX.md` 和 `memory/groups/INDEX.md`（各最多 4 KiB）；日记、人物和群组详情（单文件最多 64 KiB）及原始历史通过 `memory_search` / `memory_get` 按需读取，不全量注入。日记时区跟随应用顶层 `timeZone`（UTC/system），不另设记忆时区。
 
-Desktop“设置 → Agent 记忆”用于查看、编辑、删除记忆文件、召回历史和审核整理草稿；只读 `/v1/agents/:agentId/memory/info` 返回有效时区及容量限制。没有修改记忆设置的 API，也不再将记忆配置写入 keiko.json。配置只接受当前字段，未知字段会被严格校验拒绝。
+Desktop“设置 → Agent 记忆”用于查看、编辑、删除记忆文件、召回历史和审核整理草稿；只读 `/v1/agents/:agentId/memory/info` 返回有效时区及容量限制。没有修改记忆设置的 API，也不再将记忆配置写入 keiko.json。非服务附加字段不影响记忆能力。
 
 模型的每个新任务会收到实际装配、策略允许工具和常驻文件说明。MEMORY 或索引未创建只代表没有已保存内容，不代表缺少记忆能力。常驻记忆自动加载，无需用户下次手动恢复；历史仍按可信来源和生命周期校验，不能宣称能查询全部旧聊天。每次恢复重新装配当前记忆能力和工具权限，也不能用通用文件或 Shell 工具绕过本轮工具权限。
 
@@ -848,7 +861,7 @@ HTTP 和渠道直接提交独立 `/plan` 时，复用正常 Run 的幂等与互�
 
 ### Code Mode
 
-普通本地与渠道新 Run 默认提供 Pi Code Mode，采用 `on` 模式，由模型按需调用，普通工具保留。沙箱首次调用懒加载，不提供 keiko.json 字段、Desktop 开关或任务参数；严格配置校验仍拒绝未知字段。恢复按当前实现重新装配，独立 `/compact` 与无工具记忆整理 Session 不启用。
+普通本地与渠道新 Run 默认提供 Pi Code Mode，采用 `on` 模式，由模型按需调用，普通工具保留。沙箱首次调用懒加载，不提供 keiko.json 字段、Desktop 开关或任务参数。恢复按当前实现重新装配，独立 `/compact` 与无工具记忆整理 Session 不启用。
 
 Code Mode 仅做工具编排，`models.*` 关闭，子工具仍串行调度。脚本宿主预算取 `limits.toolTimeoutMs` 与 30 分钟的较小值，默认 30 分钟；从子调用进入串行队列到结果投影完成期间暂停，包含执行和审批等待，全部子调用结束后恢复剩余预算。每个子工具继续受独立超时约束，审批独立使用 `approvalTimeoutMs`。脚本显式 `timeout_ms` 保留 Pi 墙钟语义，等待工具或审批时也可能到期，不能延长宿主预算。整个脚本含子工具等待的总耗时可以超过 30 分钟，单次工具调用仍不能超过 30 分钟。输出文本受 `maxToolOutputBytes` 限制。
 
@@ -856,7 +869,7 @@ Code Mode 仅做工具编排，`models.*` 关闭，子工具仍串行调度。�
 
 `store(key, value)` / `load(key)` 的容量与清理约束同时写入新 Run 系统提示词、`codemode` 工具指引及静态工具描述的原地内联说明（单值上限 262,144 个 JSON 字符、会话总量上限 1,048,576 字符，仅保存 ID／游标／摘要等小状态，大体积数据保留在局部变量或通过工具写文件，临时键及时以 `store(key, undefined)` 删除）；同时沿用 Pi 1.10.0 默认 `inlineBudget: 0`，由模型在脚本内按需调用 `api()` 查签名并配合 `codemode` 系统提示词段落列出可编排工具。脚本触发原生 `store is full` 或单值超限失败时仍归类为 `CODEMODE_EXECUTION_FAILED`，但宿主会在受输出限额约束的结果开头补充当前分支已持久化存活的 key 清单与占用字符数（不含值正文），便于模型直接清理历史残留键。自动压缩与手动 `/compact` 完成后，独立注册的 `session_compact` 扩展会找出仅在 `firstKeptEntryId` 之前写入、且未在保留区间内重新写入或删除的旧键，并追加 `codemode-store` 删除记录回收配额（不修改或裁剪保留区间内的活跃键）。该调整不新增配置项或数据库迁移，更新 `@keiko/pi-runtime` 产物并重启 Gateway 后对后续新建或恢复执行生效，已接管的执行不替换内存提示词。
 
-更新并重启 Gateway 后对后续新建或恢复普通执行生效；仍按当前 Agent 名单和策略授权。重启时未完成脚本以 `CODEMODE_INTERRUPTED` 失败，不自动重放，已完成操作不回滚；未知副作用仍使用 `TOOL_OUTCOME_UNKNOWN`。事件与恢复规则见 [Run API](./reference/http/runs.md#code-mode)。
+更新并重启 Gateway 后对后续新建或恢复普通执行生效；按本次执行的工具目录和当前权限逐项授权。重启时未完成脚本以 `CODEMODE_INTERRUPTED` 失败，不自动重放，已完成操作不回滚；未知副作用仍使用 `TOOL_OUTCOME_UNKNOWN`。事件与恢复规则见 [Run API](./reference/http/runs.md#code-mode)。
 
 ### 内置网络工具（`websearch` / `webfetch`）
 
@@ -1252,7 +1265,7 @@ tail -f ~/.keiko/logs/keiko.log
 
 典型问题包括：
 
-- `SETTINGS_INVALID`：未知字段、版本不是 `1`、类型错误、重复 ID 或把凭据写进了 `keiko.json`。
+- `SETTINGS_INVALID`：JSON 或根结构错误、版本不是 `1`、已知字段类型或取值错误、受管域拒绝的字段、重复 ID 或违规凭据。非服务附加字段本身不触发此错误。
 - Agent 引用未配置模型：补充 `modelProviders`、模型凭据和 `providerId/modelId`，或使用 Desktop 模型配置页面完成绑定。
 - 渠道无法连接：确认渠道根/账号均已启用、`bindings` 指向已声明 Agent，并且独立凭据文件存在且权限正确。
 
@@ -1336,7 +1349,11 @@ v5 沿用既有 SQLite 表、列和迁移链。可选 `activationEvents` 随 `ex
 
 ### Agent 工具与启动
 
-`agents[].extensionTools` 与嵌入式 `agentConfig.extensionTools` 可选，缺省无选用工具。它是稳定工具名到 `allow`、`ask` 或 `deny` 的对象。例如 `{"ext/%40keiko-example%2Fkeiko-extension-project-tree/count_projects":"ask"}`。Agent 管理的配置接口整体替换此对象，`{}` 清除选用。设置保存后对后续执行生效。Run 准备时，选为 `allow` 或 `ask` 的静态工具可以触发已应用的 Host。激活成功后工具进入本次 Run 快照，执行退出时释放引用。
+安装只登记包。启用 Host 并「重启扩展」后，所有 Agent 的下一次普通 Run 自动发现已应用的工具，不需要逐个授权。待触发、激活中和已激活的候选提供静态目录；仅启用 Client、失败、被阻塞或停用已生效的 Host 不提供工具。已有 Run 不热切换。查看目录不会激活按需扩展或阻止重启；首次合法调用在审批前占用目标实例，获准后才等待激活，执行器实际退出后释放。
+
+**旧 `agents[].extensionTools` 和 `agentConfig.extensionTools` 无论格式均不执行。** 原 `allow` 不能跳过 Auto，原 `deny` 也不会隐藏工具。以会话当前有效模式为准，未指定时继承 Agent：Auto 逐次审批（包括 `read`），Full 免工具审批，仍检查参数、实例和执行意图。需要全局停用时关闭 Host 并重启扩展。
+
+工具声明只在扩展包中，目录和处理器只在运行时。仅安装或更新包、单独重启、注册、注销、发现、审批和调用工具都不写 `keiko.json`。启停、选版、普通设置保存和卸载仍更新 `extensions.<包名>`。不新增工具配置文件或数据库表。更新源码后需重新构建、重启 Gateway 并刷新 Web；旧宿主可能无法读取含工具声明的安装记录，降级前须核对，不能只停用扩展。
 
 模型侧名称按内置、MCP 与扩展来源映射，最长 64 字符。稳定内部名用于策略、审批及审计。旧 `extension/` 和当前 `ext/` 的未完成扩展调用遵守未知副作用与代际校验，历史已确认事实继续可读。Vault 写入保持逐次审批，`secretBindings` 仅用于受管 MCP。
 

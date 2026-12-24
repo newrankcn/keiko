@@ -28,7 +28,7 @@ function methods(type, prefix = '') {
 }
 const exports = checker.getExportsOfModule(checker.getSymbolAtLocation(source))
 for (const [name, domain, namespaces] of [
-  ['HostExtensionContext', 'Host', ['api', 'commands', 'services', 'permissions', 'secrets']],
+  ['HostExtensionContext', 'Host', ['api', 'commands', 'tools', 'services', 'permissions', 'secrets']],
   ['ClientExtensionContext', 'Client', ['commands', 'ui', 'services', 'permissions']],
 ]) {
   const symbol = exports.find((item) => item.name === name)

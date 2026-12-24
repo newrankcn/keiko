@@ -5,7 +5,7 @@ import { createExtensionModuleLoader } from './extension-modules.js'
 import { extensionSecrets } from './extension-secrets.js'
 import { KeikoError, type ExtensionOperationPort, type ExtensionModule } from '@keiko/protocol/extension/host'
 import { validateExtensionPackage } from '@keiko/protocol/extension/host'
-import type { ExtensionActivationIdentity, ExtensionHostCallContext, ExtensionHostCandidate, JsonValue, ExtensionLogger } from '@keiko/protocol/extension/host'
+import type { ExtensionActivationIdentity, ExtensionHostInvocation, ExtensionHostCandidate, JsonValue, ExtensionLogger } from '@keiko/protocol/extension/host'
 export { ExtensionIpcChannel, extensionBounded } from './ipc.js'
 export { ExtensionInstance } from './extension-instance.js'
 export { createExtensionModuleLoader } from './extension-modules.js'
@@ -84,11 +84,13 @@ export class ExtensionRuntime {
     finally { signal.removeEventListener('abort', abort) }
   }
   /** 身份来自专用 IPC 通道；调用方无法以公开参数选择另一激活。 */
-  async invoke(identity: ExtensionActivationIdentity, kind: 'commands' | 'tools', localId: string, input: JsonValue,
-    call: Omit<ExtensionHostCallContext, keyof ExtensionActivationIdentity>): Promise<JsonValue> {
+  async invoke(identity: ExtensionActivationIdentity, invocation: ExtensionHostInvocation, signal: AbortSignal): Promise<JsonValue> {
     const record = this.instances.get(identity.extensionId)
     if (this.closing || !record || record.identity.activationId !== identity.activationId || record.identity.generation !== identity.generation) throw failure('EXTENSION_ACTIVATION_STALE')
-    return kind === 'tools' ? record.instance.invokeTool(localId, input, call) : record.instance.invoke(localId, input, call)
+    const { localId, input, callId } = invocation
+    if (invocation.kind === 'commands') return record.instance.invoke(localId, input, { callId, signal })
+    const { agentId, sessionId, runId, toolCallId } = invocation
+    return record.instance.invokeTool(localId, invocation.input, { callId, agentId, sessionId, runId, toolCallId, signal })
   }
   /** 撤回未被 Gateway 接受的激活。保留加载记录，阻止在本代重复运行入口。 */
   async disposeActivation(identity: ExtensionActivationIdentity): Promise<void> {

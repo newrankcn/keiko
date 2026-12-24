@@ -14,7 +14,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ExtensionManager } from './infrastructure/extension-manager.js'
-import { validateExtensionToolSelection } from '@keiko/protocol/extension/host'
 import { AgentConfigurationService } from './infrastructure/agent-configuration-service.js'
 import type { FastifyInstance } from 'fastify'
 import { WorkspaceService } from '@keiko/workspace'
@@ -105,6 +104,8 @@ import {
   expandChannelBindings,
   normalizeWecomEndpoint,
   resolveSessionRoutingSettings,
+  selectAgentDefinitions,
+  selectAgentFields,
   validateSettingsSchema,
 } from './infrastructure/settings-manager.js'
 import { buildServer } from './transport/http/server.js'
@@ -295,7 +296,19 @@ export class KeikoApp {
   private readonly shutdownDrainTimeoutMs: number
   private readonly shutdownHardTimeoutMs: number
 
-  constructor(config: AppConfig = {}) {
+  constructor(input: AppConfig = {}) {
+    // 嵌入式输入只读取 Agent 服务字段，不将附加数据带入默认值或宿主管理标记。
+    const defaultsInput = input.agentConfig === undefined ? undefined : selectAgentFields(input.agentConfig)
+    if (defaultsInput) {
+      validateSettingsSchema({ version: 1, agents: [{ ...defaultsInput,
+        id: defaultsInput.id === undefined ? 'main' : defaultsInput.id,
+        modelId: defaultsInput.modelId === '' ? undefined : defaultsInput.modelId,
+      }] })
+    }
+    const config: AppConfig = { ...input,
+      agentConfig: defaultsInput && Object.keys(defaultsInput).length ? defaultsInput : undefined,
+      agents: input.agents === undefined ? undefined : selectAgentDefinitions(input.agents),
+    }
     this.desktopOwner = config.desktopOwner
     this.shutdownDrainTimeoutMs = config.shutdownDrainTimeoutMs ?? 12_000
     this.shutdownHardTimeoutMs = config.shutdownHardTimeoutMs ?? 5_000
@@ -426,14 +439,12 @@ export class KeikoApp {
       }
 
       // 6. 初始化模型适配器与 Agent 配置（优先 config，次选 settings，兜底默认）
-      if (config.agentConfig?.extensionTools !== undefined) validateExtensionToolSelection(config.agentConfig.extensionTools)
       const defaults: AgentConfig = {
         id: normalizeConfiguredAgentId(config.agentConfig?.id ?? settings.defaultAgentId ?? 'main'),
         name: config.agentConfig?.name,
         modelId: config.agentConfig?.modelId ?? settings.defaultModelId ?? '',
         workspace: config.agentConfig?.workspace,
         accessMode: config.agentConfig?.accessMode ?? 'auto',
-        extensionTools: config.agentConfig?.extensionTools,
         limits: {
           ...DEFAULT_AGENT_LIMITS,
           ...settings.limits,
@@ -491,7 +502,6 @@ export class KeikoApp {
           modelId: definition.modelId ?? defaults.modelId,
           workspace: workspace === undefined ? undefined : expandTilde(workspace),
           accessMode: definition.accessMode ?? defaults.accessMode ?? 'auto',
-          extensionTools: definition.extensionTools ?? defaults.extensionTools,
           limits: { ...defaults.limits, ...definition.limits },
         }
         if (agent.accessMode !== 'auto' && agent.accessMode !== 'full') {
@@ -529,7 +539,7 @@ export class KeikoApp {
       }
 
       const managedAgentFields = new Set<keyof UpdateAgentConfigurationInput>()
-      for (const field of ['name', 'modelId', 'workspace', 'accessMode', 'extensionTools'] as const) {
+      for (const field of ['name', 'modelId', 'workspace', 'accessMode'] as const) {
         if (config.agents !== undefined || config.agentConfig?.[field] !== undefined) managedAgentFields.add(field)
       }
       if (config.modelResolver) managedAgentFields.add('modelId')

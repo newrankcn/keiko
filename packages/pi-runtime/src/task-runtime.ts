@@ -1024,13 +1024,12 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       ...(contextDocuments?.memoryEnabled ? MEMORY_TOOL_NAMES : []),
       ...(!isManualCompaction ? this.options.additionalTools?.(input.execution) ?? [] : []),
     ])]
-    const extensionTools = isManualCompaction ? [] : await this.tools.snapshotExtensions(agent.extensionTools, controller.signal).catch((cause: unknown) => {
+    const extensionTools = isManualCompaction ? [] : await this.tools.snapshotExtensions(controller.signal).catch((cause: unknown) => {
       this.assertPreparationActive(controller.signal)
       throw cause
     })
     this.assertPreparationActive(controller.signal)
     scope.resourceAccess.enabledTools = [...scope.resourceAccess.enabledTools, ...extensionTools.map((tool) => tool.name)]
-    scope.resourceAccess.toolPolicy = { ...scope.resourceAccess.toolPolicy, ...agent.extensionTools }
     const toolVersions = this.tools.getVersions(scope.resourceAccess.enabledTools, extensionTools)
     const mcp = await this.mcpSnapshots?.createSnapshot()
     const historicalNames = (await this.store.getSessionMessageIndex(sessionId)).toolNames
@@ -1336,7 +1335,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       assertRunExecutionSessionBinding(run.execution, session)
       assertContextDocuments(config.contextDocuments)
       if (config.agentId !== session.agentId) throw new Error('Run Agent does not match its Session')
-      execution.releaseExtensionTools = this.tools.retainExtensions(config, runId)
+      execution.releaseExtensionTools = this.tools.retainExtensions(config, runId, session.id)
     } catch (error) {
       return this.fail(runId, 'RUN_DEPENDENCY_CHANGED', formatErrorDetails(error))
     }

@@ -49,7 +49,7 @@
 
 ## AgentConfigurationView
 
-返回 [AgentSummary](#agentsummary) 字段及可选的 `extensionTools`。用于 Agent 管理详情、创建和更新响应，档案正文通过独立接口管理。
+返回 [AgentSummary](#agentsummary) 的有效字段。用于 Agent 管理详情、创建和更新响应，档案正文通过独立接口管理。
 
 源码：[AgentConfigurationView](../../../packages/protocol/src/gateway/index.ts)。
 
@@ -85,7 +85,6 @@ Agent 专属 `AGENTS.md` 的完整正文与版本，由 [默认工作约定接�
 | `modelId` | string | 否 | 已启用模型的 providerId/modelId 复合 ID |
 | `workspace` | string | 否 | 绝对路径或 ~/，新 Run 校验存在性与授权 |
 | `accessMode` | `"auto" \| "full"` | 否 | 同一 Agent 共享的访问模式 |
-| `extensionTools` | `ExtensionToolSelection` | 否 | 整体替换扩展工具策略，空对象清除 |
 
 源码：[UpdateAgentConfigurationInput](../../../packages/protocol/src/gateway/index.ts)。
 
@@ -100,7 +99,6 @@ Agent 专属 `AGENTS.md` 的完整正文与版本，由 [默认工作约定接�
 | `modelId` | string | 否 | 已启用模型的复合 ID；省略时默认未分配（已有 `agents[]` 且手工配置顶层 `defaultModelId` 时继承该默认值） |
 | `workspace` | string | 否 | 显式路径沿用更新格式；省略创建或复用 Agent 专属工作目录 |
 | `accessMode` | `"auto" \| "full"` | 否 | 默认 auto |
-| `extensionTools` | `ExtensionToolSelection` | 否 | 稳定扩展工具名到 allow、ask 或 deny 的对象 |
 
 源码：[CreateAgentInput](../../../packages/protocol/src/gateway/index.ts)。
 
@@ -1717,7 +1715,7 @@ Trace 为可重建观察摘要，不代表 Run 的业务状态。
 | `permissions` | `ExtensionPermission[]` | 否 | 申请权限，缺省空；实际调用还须核验安装批准权限 |
 | `activationEvents` | `ExtensionActivationEvents` | 否 | 各域的激活事件，省略某域时使用 `onStartupFinished` |
 | `services` | `ExtensionServicesDeclaration` | 否 | 按 Host 与 Client 声明服务依赖与提供项 |
-| `contributes` | `ExtensionManifest['contributes']` | 否 | 配置声明及 Host 命令、RPC 和工具元数据 |
+| `contributes` | `ExtensionManifest['contributes']` | 否 | 配置声明、Host 命令及 [工具声明](#extensiontooldeclaration) |
 
 源码：[ExtensionManifest](../../../packages/protocol/src/extension/manifest.ts)。贡献字段见下方对应声明。
 
@@ -2593,9 +2591,13 @@ Record<string, JsonValue>
 
 源码：[ExtensionCommandDeclaration](../../../packages/protocol/src/extension/manifest.ts)。
 
+## ExtensionToolDeclaration
+
+`keiko.contributes.tools[]` 每项必须包含包内唯一的 `id`、非空 `description`、副作用 `effect` 和对象根 JSON Schema `parameters`。仅限 Host，详见[工具声明与注册](../../extensions/api/contributions.md#host-模型工具)。
+
 ## HostToolDescriptor
 
-内部底座保留类型（扩展模型工具暂不对外部扩展暴露）。`{ extensionId, toolId, name, version, description, effect, parameters }`。`name` 使用规范的 `ext/<编码包名>/<工具 ID>`。`effect` 为 `read`、`write` 或 `execute`，`parameters` 为 JSON Schema。
+`ExtensionView.hostTools[]` 返回已应用工具的描述：`{ extensionId, toolId, name, version, description, effect, parameters }`。`name` 使用规范的 `ext/<编码包名>/<工具 ID>`。`effect` 为 `read`、`write` 或 `execute`，`parameters` 为 JSON Schema。
 
 ## ExtensionHostPhase
 

@@ -88,7 +88,7 @@ Host 变更通过「重启扩展」统一生效：先核对 Run 持有的工具�
 
 Client 的 `ui / runtime / models / features / app` 五层单向依赖。`models` 持有 React-free 会话状态、SSE、消息队列和草稿。`app` 装配内置插件到 Client Cordis。`AppFrame` 渲染 `sidebar.left`、`main`、`sidebar.right` 和 `overlay`。宽屏与抽屉共用项目及对话状态。项目树为单值插槽，按 Client 依赖规划加载顺序后者覆盖前者，项目菜单动作、右侧标签和设置区为列表。认证、审批、待答、Vault 与恢复入口由宿主持有。[Client 插槽](../extensions/api/contributions.md#client-视图与动作)
 
-Run 准备时，Agent 选用且策略允许的静态工具可触发其 Host 激活。随后 `PiToolRuntime` 从活动目录获取本次 Run 的工具快照。快照固定版本、摘要、激活 ID 和代际。完整模型调用经 Schema、策略与审批后先持久化意图，再由私有 IPC 分发并保存结果。已派发写入未知以 `TOOL_OUTCOME_UNKNOWN` 收口。历史或跨代际的未完成调用禁止重新分发。Vault 写入逐次审批，`secretBindings` 只交付宿主受管 MCP 执行器。类型化 Host 业务调用也走私有 IPC，并复用 Gateway 业务校验与持久化规则。
+普通 Run 自动发现已应用且可用的 Host 工具，不需要逐 Agent 配置。静态目录来自 `keiko.contributes.tools`，发现不激活也不占用实例。快照固定版本、摘要、激活 ID 和代际。完整模型调用校验参数后取得目标扩展引用，Auto 每次审批（含读取），Full 免工具审批。获准后才等待同代按需激活，核对 `ctx.tools.register` 绑定的完整目录。复核权限并确认执行意图持久化后，由私有 IPC 回调原实例。工具的 `ctx.api` 反向请求只允许免权限点的基础只读操作。已分发的写入或执行结果不明时以 `TOOL_OUTCOME_UNKNOWN` 收口。历史或跨代际的未完成调用禁止重新分发。Vault 写入逐次审批，`secretBindings` 只交付宿主受管 MCP 执行器。类型化 Host 业务调用也走私有 IPC，并复用 Gateway 业务校验与持久化规则。
 
 管理员信任授权覆盖 Host 的系统账户权限及 Client 的同源页面权限。子进程退出隔离故障并回收其 ESM。客户端按独立目录同步激活，旧门面失效后停止处理。扩展卸载保留私有数据与密钥。v5 继续读取原安装记录、会话和工具审计。[安装及数据记录](../database-schema.md#extensions)
 
@@ -146,7 +146,7 @@ Gateway 创建 Run 时把当前日期、时间和时区附加到系统提示词�
 3. 在存储准入门禁内复核实际选中的项目目录未变化（名称/简介不参与），于所属 Agent 库事务中创建 Run 和 `run.created` 事件；新输入的消息 ID、顺序与角色作为事件提交索引保存；显式编辑和继续走原 Run 重开入口。
 4. 唯一 Runtime 在启动异步驱动前同步登记 `active` Map 和 Session 执行所有权，同一 Run 的并发入口共用执行器；旧 Run 即使已写终态，也须等工具、嵌套调用、输入提交与事件投影全部退出后才释放 Session 门禁。Pi Runtime 的 RunConcurrencyGate 按全局 8、单 Agent 4 限制占用；渠道/本地持久队列在创建 Run 前同步预约，满载时原队列回退，不留空悬 Run。实例锁保证同一数据集合只有一个 Gateway 驱动。
 5. 从 Agent SQLite 按追加顺序恢复内存 SessionManager，并捕获后续完整 Entry。
-6. Keiko 显式装配本次执行的资源、已选 Host 工具和受控 Code Mode，按内存配置注入指定 Skill 目录。Pi 默认工具、扩展、技能发现、模板和工作目录上下文发现关闭。
+6. Keiko 显式装配本次执行的资源、已应用的可用 Host 工具和受控 Code Mode，按内存配置注入指定 Skill 目录。Pi 默认工具、扩展、技能发现、模板和工作目录上下文发现关闭。
 7. 仅把 Keiko 当前策略允许的 Pi 原生工具定义注入 `createAgentSession`。
 8. 调用 `session.prompt`，后续模型与工具轮次由 Pi 驱动。
 9. 把 Pi 文本增量、消息、模型用量和压缩事件投影到 SQLite。
@@ -290,7 +290,7 @@ header 临时构造，最后一条 Entry 仍为恢复叶子；所有公开 appen
 
 审批表通过独立的 `action`、`mode`、`targets` 保存授权请求，公开投影由三列组装，不保存请求哈希、原因或 recursive。名称和参数校验沿用工具调用登记，底层授权决定保留哈希和策略原因。
 
-Agent 配置继续以 `keiko.json` 为准，数据库发现和打开遵守现有删除门禁与角色校验；共享 Pi 设置仍在 `data/pi/`，不增加存储配置字段。
+文件顶层和 Agent 的非服务字段在读取时静默忽略，保存时按规范化 ID 保留附加数据；旧 `extensionTools` 不参与装配、审批或有效配置修订，管理写入不接受该字段。Agent 配置继续以 `keiko.json` 为准，数据库发现和打开遵守现有删除门禁与角色校验；共享 Pi 设置仍在 `data/pi/`，不增加存储配置字段。
 
 ## 9. 恢复
 

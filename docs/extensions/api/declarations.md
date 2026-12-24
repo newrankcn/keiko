@@ -114,6 +114,7 @@ API 版本：`1.0.0-alpha.1`。包未发布，尚未运行验收。下列类型�
 | `Host ctx.api.gateway.getStatus` | `(options?: RequestOptions): Promise<GatewayStatusSummary>` | 基础只读，读取当前 Gateway 的实例状态摘要。 |
 | `Host ctx.commands.register` | `(localId: string, handler: ExtensionHandler, options?: ExtensionCallableOptions): Disposable` |  |
 | `Host ctx.commands.execute` | `(localId: string, input: JsonValue, options?: RequestOptions): Promise<JsonValue>` |  |
+| `Host ctx.tools.register` | `(tool: ExtensionToolRegistration): Disposable` | 同一工具须且只能绑定一次；返回可交给 subscriptions 的释放句柄。 |
 | `Host ctx.services.get` | `<T = unknown>(serviceId: string): T &#124; undefined` | 读取已声明依赖的服务；可选依赖缺失时返回 undefined。 |
 | `Host ctx.services.require` | `<T = unknown>(serviceId: string): T` | 读取必需依赖的服务；缺失时抛出受管错误。 |
 | `Host ctx.services.provide` | `<T = unknown>(serviceId: string, service: T): void` | 激活时发布清单声明的服务；该服务随本次激活退场。 |
@@ -144,7 +145,7 @@ type AccessMode = 'auto' | 'full'
 [声明来源](../../../packages/protocol/src/gateway/index.ts)。Agent 管理详情与摘要共享结构化字段；档案正文通过独立接口管理。
 
 ```ts
-type AgentConfigurationView = AgentSummary & { extensionTools?: import('../domain/agent.js').ExtensionToolSelection }
+type AgentConfigurationView = AgentSummary
 ```
 
 ### AgentDeletionPreview
@@ -431,7 +432,6 @@ type ConversationQuery = ConversationPageInput
 | `modelId?` | `string &#124; undefined` |  |
 | `workspace?` | `string &#124; undefined` | 绝对路径或 ~/；保存时校验格式，新 Run 校验目录存在性与资源授权。 |
 | `accessMode?` | `AccessMode &#124; undefined` |  |
-| `extensionTools?` | `Readonly<Record<string, ToolPolicyAction>> &#124; undefined` | 整体替换扩展工具策略，空对象清除。 |
 
 ### CreateCurationInput
 
@@ -813,7 +813,7 @@ type ExtensionHostActivationEvent = 'onStartupFinished' | `onCommand:${string}`
 | `permissions?` | `("chat:write" &#124; "chat:approve" &#124; "chat:full_access" &#124; "project:write" &#124; "agent:manage" &#124; "provider:manage" &#124; "mcp:manage" &#124; "channel:manage" &#124; "memory:manage")[] &#124; undefined` |  |
 | `activationEvents?` | `ExtensionActivationEvents &#124; undefined` |  |
 | `services?` | `ExtensionServicesDeclaration &#124; undefined` |  |
-| `contributes?` | `{ commands?: ExtensionCommandDeclaration[]; configuration?: ExtensionConfigurationDeclaration; } &#124; undefined` |  |
+| `contributes?` | `{ commands?: ExtensionCommandDeclaration[]; tools?: ExtensionToolDeclaration[]; configuration?: ExtensionConfigurationDeclaration; } &#124; undefined` |  |
 
 ### ExtensionModule
 
@@ -891,6 +891,50 @@ type ExtensionPermission = (typeof EXTENSION_PERMISSIONS)[number]
 | --- | --- | --- |
 | `host?` | `ExtensionDomainServicesDeclaration &#124; undefined` |  |
 | `client?` | `ExtensionDomainServicesDeclaration &#124; undefined` |  |
+
+### ExtensionToolApi
+
+[声明来源](../../../packages/protocol/src/extension/lifecycle.ts)。仅 Host 激活期间可绑定本包声明的模型工具，目录随实例退出而撤销。
+
+| 字段 / 方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `register` | `(tool: ExtensionToolRegistration) => Disposable` | 同一工具须且只能绑定一次；返回可交给 subscriptions 的释放句柄。 |
+
+### ExtensionToolCallContext
+
+[声明来源](../../../packages/protocol/src/extension/lifecycle.ts)。宿主注入的单次模型工具调用身份；不从工具参数推断，取消不代表回滚。
+
+| 字段 / 方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `agentId` | `string` |  |
+| `sessionId` | `string` |  |
+| `runId` | `string` |  |
+| `toolCallId` | `string` |  |
+| `callId` | `string` |  |
+| `signal` | `AbortSignal` |  |
+
+### ExtensionToolDeclaration
+
+[声明来源](../../../packages/protocol/src/extension/manifest.ts)。Host 工具的静态声明；副作用分类用于审计和恢复，不是免审批授权。
+
+| 字段 / 方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `string` |  |
+| `description` | `string` |  |
+| `effect` | `ToolEffect` |  |
+| `parameters` | `JsonObject` |  |
+
+### ExtensionToolRegistration
+
+[声明来源](../../../packages/protocol/src/extension/lifecycle.ts)。仅 id 和 execute 必填；显式重复的描述必须与包清单一致。
+
+| 字段 / 方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `string` |  |
+| `execute` | `(input: JsonObject, call: ExtensionToolCallContext) => JsonValue &#124; Promise<JsonValue>` | 接收已校验的对象参数，返回有界纯 JSON；异常表示调用失败。 |
+| `description?` | `string &#124; undefined` |  |
+| `effect?` | `ToolEffect &#124; undefined` |  |
+| `parameters?` | `JsonObject &#124; undefined` |  |
 
 ### ExtensionUiApi
 
@@ -1095,6 +1139,7 @@ type GitStatus = | { status: 'branch'; branch: string }
 | `extensionDirectory` | `string` |  |
 | `dataDirectory` | `string` |  |
 | `secrets` | `SecretStorage` |  |
+| `tools` | `ExtensionToolApi` |  |
 | `commands` | `{ register(localId: string, handler: ExtensionHandler, options?: ExtensionCallableOptions): Disposable; execute(localId: string, input: JsonValue, options?: RequestOptions): Promise<JsonValue>; }` |  |
 | `api` | `ExtensionBusinessApi` |  |
 | `extension` | `ExtensionDescriptor` |  |
@@ -2024,6 +2069,14 @@ type SetAgentAccessModeInput = UpdateAgentAccessModeInput
 | `traces` | `readonly TelemetryTrace[]` |  |
 | `nextCursor` | `string &#124; null` |  |
 
+### ToolEffect
+
+[声明来源](../../../packages/protocol/src/domain/tool.ts)。工具副作用分类。
+
+```ts
+type ToolEffect = 'read' | 'write' | 'execute'
+```
+
 ### TracePageQuery
 
 [声明来源](../../../packages/protocol/src/extension/business.ts)。
@@ -2043,7 +2096,6 @@ type SetAgentAccessModeInput = UpdateAgentAccessModeInput
 | `modelId?` | `string &#124; undefined` |  |
 | `workspace?` | `string &#124; undefined` | 绝对路径或 ~/；保存时校验格式，新 Run 校验目录存在性与资源授权。 |
 | `accessMode?` | `AccessMode &#124; undefined` |  |
-| `extensionTools?` | `Readonly<Record<string, ToolPolicyAction>> &#124; undefined` | 整体替换扩展工具策略，空对象清除。 |
 
 ### UpdateAgentInstructionsInput
 

@@ -4,8 +4,8 @@ import { EXTENSION_API_VERSION, EXTENSION_ENFORCE_PERMISSIONS, EXTENSION_OPERATI
   type ExtensionModule, type Disposable, type JsonValue,
   type ExtensionOperationId, type ExtensionOperationArguments, type ExtensionOperationPermission, type ExtensionPermission, type RequestOptions,
   type ExtensionCallContext, type ExtensionCallableOptions, type ExtensionCommandDeclaration,
-  type HostToolDescriptor, type ExtensionServiceRegistry,
-  assertJsonValue, validateExtensionValue, isExtensionLocalId,
+  type HostToolDescriptor, type ExtensionServiceRegistry, type ExtensionToolCallContext, type ExtensionToolRegistration, type JsonObject,
+  assertJsonValue, canonicalJsonValue, describeExtensionTool, validateExtensionValue, isExtensionLocalId,
 } from '@keiko/protocol/extension/host'
 import { ExtensionResourceScope } from './extension-scope.js'
 
@@ -19,6 +19,9 @@ export class ExtensionInstance {
   private readonly scope = new ExtensionResourceScope()
   private state: 'loading' | 'configuring' | 'activating' | 'active' | 'closed' = 'loading'
   private readonly commands = new Map<string, Callable>()
+  private readonly tools = new Map<string, { descriptor: HostToolDescriptor; execute: ExtensionToolRegistration['execute'] }>()
+  private readonly registeredToolIds = new Set<string>()
+  private invalidToolRegistration = false
   private readonly work = new Set<Promise<unknown>>()
   private readonly iterators = new Set<AsyncIterator<unknown>>()
   private module?: ExtensionModule
@@ -51,6 +54,7 @@ export class ExtensionInstance {
       const secrets = environment.secrets
       this.context = Object.freeze({ ...common, runtime: 'host', extensionDirectory: environment.extensionDirectory,
         commands: Object.freeze({ execute, register: (id: string, handler: ExtensionHandler, options?: ExtensionCallableOptions) => this.register(id, handler, options) }),
+        tools: Object.freeze({ register: (tool: ExtensionToolRegistration) => this.registerTool(tool) }),
         api: this.createBusinessApi(), dataDirectory: environment.dataDirectory,
         secrets: Object.freeze({
           get: (key: string) => { this.assertValid(); return this.track(secrets.get(key)) },
@@ -78,6 +82,8 @@ export class ExtensionInstance {
         }
       }))
       this.assertValid()
+      if (this.context.runtime === 'host' && (this.invalidToolRegistration ||
+        this.environment.manifest.contributes?.tools?.some(({ id }) => !this.tools.has(id)))) throw failure('EXTENSION_REGISTRATION_INVALID')
       this.module = module
       this.state = 'active'
     } catch (error) {
@@ -134,13 +140,36 @@ export class ExtensionInstance {
   /** 交付已激活的纯数据注册快照，处理器留在所属子进程。 */
   inventory(): { commands: ExtensionCommandDeclaration[]; tools: HostToolDescriptor[] } {
     this.assertActive()
-    return { commands: [...this.commands.values()].map(({ declaration }) => declaration), tools: [] }
+    const inventory = { commands: [...this.commands.values()].map(({ declaration }) => declaration),
+      tools: [...this.tools.values()].map(({ descriptor }) => descriptor) }
+    // 在实例边界拒绝超出单帧预算的动态贡献，不让发送异常终止整个共享宿主。
+    assertJsonValue(inventory)
+    return inventory
   }
 
-  /** 模型工具已对外封口，保留内部底座调用入口以兼容宿主通道。 */
-  invokeTool(_localId: string, _input: JsonValue, _call: ExtensionCallContext): Promise<JsonValue> {
+  /** 只分发给本代已登记的处理器。身份不从 input 取值，也不向作者暴露 IPC 载荷。 */
+  invokeTool(localId: string, input: JsonObject, call: ExtensionToolCallContext): Promise<JsonValue> {
     this.assertActive(); this.assertEnvironment('host')
-    throw failure('EXTENSION_METHOD_NOT_FOUND')
+    const registered = this.tools.get(localId)
+    if (!registered) throw failure('EXTENSION_METHOD_NOT_FOUND')
+    assertJsonValue(input)
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.hasOwn(input, 'secretBindings') ||
+        !validateExtensionValue(registered.descriptor.parameters, input)) throw failure('TOOL_ARGUMENT_INVALID')
+    const { callId, agentId, sessionId, runId, toolCallId } = call
+    const signal = AbortSignal.any([call.signal, this.scope.controller.signal])
+    const { execute } = registered
+    return this.track(Promise.resolve().then(async () => {
+      this.assertActive()
+      if (signal.aborted) throw failure('CALL_CANCELLED')
+      let result: JsonValue
+      try { result = await execute(input, Object.freeze({ callId, agentId, sessionId, runId, toolCallId, signal })) }
+      catch {
+        throw new KeikoError({ code: 'EXTENSION_CALL_FAILED', message: '扩展工具执行失败', operationId: callId,
+          outcome: registered.descriptor.effect === 'read' ? 'known' : 'unknown' })
+      }
+      try { assertJsonValue(result); return structuredClone(result) }
+      catch { throw new KeikoError({ code: 'EXTENSION_RESULT_INVALID', message: '扩展工具必须返回有界 JSON', operationId: callId, outcome: 'unknown' }) }
+    }))
   }
 
   /** Client 动作受当前激活约束。退场会等待已开始的动作和资源清理。 */
@@ -167,6 +196,8 @@ export class ExtensionInstance {
       try { await this.module?.deactivate?.() } catch (error) { failures.push(error) }
       try { await this.scope.dispose() } catch (error) { failures.push(error) }
       this.commands.clear()
+      this.tools.clear()
+      this.registeredToolIds.clear()
       if (failures.length) throw new AggregateError(failures, 'Extension 资源未完整释放')
     })
     return this.disposal
@@ -210,6 +241,25 @@ export class ExtensionInstance {
     const declaration = freeze(structuredClone({ id: localId, ...(title !== undefined ? { title } : {}) }))
     this.commands.set(localId, { declaration, handler })
     return this.registration(() => { this.commands.delete(localId) })
+  }
+
+  /** 只绑定清单内的函数，即使作者捕获注册错误也不能发布不完整或矛盾的目录。 */
+  private registerTool(tool: ExtensionToolRegistration): Disposable {
+    this.assertEnvironment('host')
+    if (this.state !== 'activating') throw failure('EXTENSION_REGISTRATION_INVALID')
+    try {
+      const { id, execute, ...metadata } = tool
+      const declared = this.environment.manifest.contributes?.tools?.find((item) => item.id === id)
+      if (!declared || this.registeredToolIds.has(id) || typeof execute !== 'function' ||
+        canonicalJsonValue({ ...declared, ...metadata }) !== canonicalJsonValue(declared)) throw failure('EXTENSION_REGISTRATION_INVALID')
+      const descriptor = freeze(describeExtensionTool(this.environment.extension, declared))
+      this.registeredToolIds.add(id)
+      this.tools.set(id, { descriptor, execute })
+      return this.registration(() => { this.tools.delete(id) })
+    } catch {
+      this.invalidToolRegistration = true
+      throw failure('EXTENSION_REGISTRATION_INVALID')
+    }
   }
 
   /** Host 业务闭包直接绑定本次激活，激活期间只准入登记为 read 的普通操作。 */
