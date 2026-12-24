@@ -27,6 +27,11 @@ const CODEMODE_SOURCE_RULES = [
   'Code Mode source must be valid JavaScript. Ordinary single-quoted and double-quoted strings cannot contain physical line breaks; encode line breaks as \\n and escape quotes and backslashes at the JavaScript source layer.',
   'Prefer direct bash, powershell, write, or edit calls for multiline commands or file contents. A shell heredoc still needs valid JavaScript string encoding when embedded in Code Mode. If using a template literal, escape embedded backticks and literal ${...} sequences; do not interpolate command or file contents accidentally.',
 ].join('\n')
+const CODEMODE_SYNTAX_RECOVERY = [
+  'Prefer a direct tool call for the failed step.',
+  'Only use a corrected script if orchestration is needed or a tool is Code Mode-only.',
+  'Never retry the unchanged script or repeat completed steps.',
+].join('\n')
 const CODEMODE_GREP_RULES =
   'For a simple fixed-text search, call grep directly with literal=true (e.g. `constructor(`). Use literal=false only for rg regex. In Code Mode, use `[(]` for a literal `(` or preserve required backslashes with a raw template such as String.raw`^\\s*constructor\\(`. Try complex patterns on one file first and fix invalid patterns before retrying.'
 const CODEMODE_STORE_RULES =
@@ -41,7 +46,7 @@ export const CODEMODE_SYSTEM_RULES = [
   CODEMODE_SOURCE_RULES,
   CODEMODE_GREP_RULES,
   CODEMODE_STORE_RULES,
-  'If a script reports a syntax error before any tool calls, correct the source or use direct tools; never repeat the unchanged script.',
+  `If a script reports a syntax error before any tool calls: ${CODEMODE_SYNTAX_RECOVERY}`,
   'Keiko schedules tool calls sequentially, including calls submitted with Promise.allSettled(). Every nested call remains subject to its own policy and approval.',
   'Scripts have no models.* capability. A failed script does not roll back completed tools. Never blindly repeat a script that may already have changed resources.',
   'The host script budget equals the per-tool timeout, capped at 30 minutes, and pauses while nested tool calls are queued, executing, or awaiting approval. Each tool keeps its own timeout. A script timeout_ms option is a separate wall-clock deadline and may expire while waiting for tools or approval.',
@@ -168,16 +173,16 @@ export class CodemodeBudget {
   }
 }
 
-/** 仅识别原生单帧编译错误且调用列表明确为空的结果；宿主仍须核对持久子调用。 */
+/** 仅识别原生单帧语法错误。优先保留沙箱位置，不把包装后的列号当作源码列号；宿主另核对持久子调用。 */
 export function getCodemodeSyntaxGuidance(result: AgentToolResult<unknown>): string | undefined {
   const details = result.details
   if (!result.isError || !details || typeof details !== 'object' || !('calls' in details) ||
       !Array.isArray(details.calls) || details.calls.length !== 0) return undefined
   const output = result.content.filter((item) => item.type === 'text').map((item) => item.text).join('\n')
-  if (!/(?:^|\n)Script error:\nSyntaxError:[^\n]*\n[ \t]+at codemode\.js:\d+(?::\d+)?\n\nNo tool calls were made\.\s*$/.test(output)) {
-    return undefined
-  }
-  return `CODEMODE_SYNTAX_ERROR: The script reported a JavaScript syntax error; no tools were called. Correct the source or use direct tools; do not retry the unchanged script.\n${CODEMODE_SOURCE_RULES}`
+  const match = /(?:^|\n)Script error:\n(SyntaxError:[^\n]*)\n[ \t]+at (codemode\.js:\d+(?::\d+)?)\n\nNo tool calls were made\.\s*$/.exec(output)
+  if (!match) return undefined
+  const [, message, location] = match
+  return `CODEMODE_SYNTAX_ERROR: ${location} (sandbox) ${message}\nNo tools were called by this script. ${CODEMODE_SYNTAX_RECOVERY}`
 }
 
 /** 命中原生 store 总量或单值超限时，从当前分支投影已持久化 key 及占用字符数供模型精准清理。 */

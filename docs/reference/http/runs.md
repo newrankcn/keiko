@@ -205,7 +205,7 @@ Web 对最后一轮失败或停止任务提供“重试”或“继续对话”�
 
 `tool.started`、`tool.authorization`、`tool.finished` 增加可选 `parentToolCallId`，表示同 Run 的父脚本；顶层调用省略。子调用保留完整调用审计，只向主对话提交父脚本输出，SSE 仍沿用原序号和断线续读机制。参数、完整结果及文件差异保存于同库 `run_events` 的 Pi Entry，工具表只保存通用调用身份、原始声明事件、父内部身份、状态及时间；实际输入和结果由调用关联事件定位，执行安全上下文保存在不公开的内部记录。`parentToolCallId` 仍由父关系投影，`tool.started` 对外仍携带参数，但 SQLite 事件只存引用。根调用的 `finished_at` 表示自身结果与全部直接子调用都已提交，子调用的完成时间保持各自执行结果的提交边界。
 
-Gateway 重启不自动接续未完成脚本，Run 以 `CODEMODE_INTERRUPTED` 失败并取消待决审批；已完成操作不回滚。已分发副作用结果未知时优先使用 `TOOL_OUTCOME_UNKNOWN`。普通工具恢复沿用原规则。原生结果明确报告 `SyntaxError`、调用列表为空且宿主持久化记录无子调用时，返回 `CODEMODE_SYNTAX_ERROR`，在原生错误前附加字符串转义与直接调用工具的修正指引，Web 明确展示本次未调用工具。其余脚本错误为 `CODEMODE_EXECUTION_FAILED`，沙箱资源加载失败为 `CODEMODE_UNAVAILABLE`，其余超时、参数及取消沿用现有错误码；宿主不自动改写或重试脚本。预算与生效边界见[配置参考](../../configuration.md#code-mode)。
+Gateway 重启不自动接续未完成脚本，Run 以 `CODEMODE_INTERRUPTED` 失败并取消待决审批；已完成操作不回滚。已分发副作用结果未知时优先使用 `TOOL_OUTCOME_UNKNOWN`。普通工具恢复沿用原规则。原生结果明确报告单帧 `SyntaxError`、调用列表为空且宿主持久化记录无子调用时，返回 `CODEMODE_SYNTAX_ERROR`。工具输出在原始日志前列出沙箱位置与错误信息，提示优先直接调用所需工具，只补做失败的步骤；确需编排或工具仅支持 Code Mode 时才修正脚本后重新调用。Web 在输出前明确展示本次未调用子工具。其余脚本错误为 `CODEMODE_EXECUTION_FAILED`，沙箱资源加载失败为 `CODEMODE_UNAVAILABLE`，其余超时、参数及取消沿用现有错误码；宿主不自动改写或重试脚本。预算与生效边界见[配置参考](../../configuration.md#code-mode)。
 
 ## 对话展示与续读水位
 

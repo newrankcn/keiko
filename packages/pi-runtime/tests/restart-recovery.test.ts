@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ExtensionToolContext, ToolDefinition } from '@earendil-works/pi-coding-agent'
+import { Type } from 'typebox'
 import type {
   AgentCatalog,
   Approval,
@@ -285,6 +287,10 @@ function createRuntimeHarness(options: {
       toolNames: ReturnType<typeof createToolNameMap>,
       activeExecution: typeof execution,
     ) => Promise<Array<{ name: string; execute: (...args: unknown[]) => Promise<unknown> }>>
+    executeCodemode: (
+      currentRun: Run, activeExecution: typeof execution, definition: Pick<ToolDefinition, 'parameters' | 'execute'>,
+      ...args: Parameters<ToolDefinition['execute']>
+    ) => ReturnType<ToolDefinition['execute']>
     handleExecutionAbort: (currentRun: Run, activeExecution: typeof execution) => Promise<void>
     reconcileUncommittedToolResults: (manager: unknown, currentRun: Run) => Promise<void>
   }
@@ -355,6 +361,65 @@ describe('ApprovalExpiryScheduler', () => {
     scheduler.schedule('run-after-reset', 'appr-after-reset', new Date(now + 100).toISOString())
     expect(scheduler.size).toBe(1)
     scheduler.stop()
+  })
+})
+
+describe('PiTaskRuntime 脚本失败后的接续', () => {
+  const nativeError = 'Script error:\nSyntaxError: unexpected token\n    at codemode.js:1:23\n\nNo tool calls were made.'
+
+  // 模拟 Pi 返回空调用列表，独立验证宿主对持久子调用的复核和 Run 的收口行为。
+  async function scriptFailure(harness: ReturnType<typeof createRuntimeHarness>) {
+    const definition = {
+      parameters: Type.Object({ code: Type.String() }),
+      execute: vi.fn(async () => ({ content: [{ type: 'text' as const, text: nativeError }], details: { calls: [] }, isError: true })),
+    }
+    const ctx = { sessionManager: { getBranch: () => [] } } as unknown as ExtensionToolContext
+    const result = await harness.internals.executeCodemode(harness.run, harness.execution, definition, 'script', { code: 'return )' },
+      undefined, undefined, ctx)
+    expect(definition.execute).toHaveBeenCalledTimes(1)
+    return result
+  }
+
+  it('保留原始错误并返回模型，只有收到新的直接调用才补做失败步骤', async () => {
+    const invokeTool = vi.fn(async (call: ToolCall): Promise<ToolDispatch> => ({
+      type: 'result', result: { toolCallId: call.toolCallId, status: 'succeeded', output: 'ok', isTruncated: false, durationMs: 1 },
+    }))
+    const harness = createRuntimeHarness({ invokeTool })
+    const result = await scriptFailure(harness)
+    expect(result.isError).toBe(true)
+    expect(result.content).toEqual([
+      { type: 'text', text: expect.stringContaining('Prefer a direct tool call') },
+      { type: 'text', text: nativeError },
+    ])
+    expect(harness.invocations.get('script')?.result).toMatchObject({
+      errorCode: 'CODEMODE_SYNTAX_ERROR', status: 'failed', output: expect.stringContaining(nativeError),
+    })
+    expect(invokeTool).not.toHaveBeenCalled()
+    expect(harness.run.status).toBe('running')
+    expect(harness.execution.controller.signal.aborted).toBe(false)
+
+    const defs = await harness.internals.createTools(harness.context, harness.execution.toolNames, harness.execution)
+    await defs.find((item) => item.name === 'read')!.execute('direct', { path: 'a.txt' }, undefined, undefined, undefined)
+    expect(invokeTool).toHaveBeenCalledTimes(1)
+    expect(harness.invocations.get('direct')).toMatchObject({ runId: harness.run.id, parentToolCallId: null, status: 'succeeded' })
+    expect([...harness.invocations.keys()]).toEqual(['script', 'direct'])
+  })
+
+  it.each([
+    ['succeeded', 'CODEMODE_EXECUTION_FAILED', 'running'],
+    ['unknown', 'TOOL_OUTCOME_UNKNOWN', 'failed'],
+  ] as const)('已有 %s 子调用时不追加无调用的恢复提示', async (status, errorCode, runStatus) => {
+    const harness = createRuntimeHarness({ invokeTool: vi.fn() })
+    harness.invocations.set('child', {
+      id: 'child', eventId: '1', parentInvocationId: 'inv_script', parentToolCallId: 'script', toolCallId: 'child',
+      runId: harness.run.id, name: 'write', arguments: '{}', toolVersion: 'builtin', effect: 'write', status,
+      createdAt: harness.run.createdAt, updatedAt: harness.run.createdAt,
+      result: { toolCallId: 'child', status: status === 'unknown' ? 'failed' : 'succeeded', output: '',
+        errorCode: status === 'unknown' ? 'TOOL_OUTCOME_UNKNOWN' : undefined, isTruncated: false, durationMs: 1 },
+    })
+    await scriptFailure(harness)
+    expect(harness.invocations.get('script')?.result).toMatchObject({ errorCode, output: nativeError })
+    expect(harness.run.status).toBe(runStatus)
   })
 })
 

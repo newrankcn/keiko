@@ -29,9 +29,6 @@ export const ToolExecutionItem = memo(function ToolExecutionItem({ tool, nestedT
   const icon = risk === 'unknown' ? AlertTriangle : ICONS[presentation.icon]
   const running = active && (tool.status === 'pending' || tool.status === 'running')
   const isScriptGroup = tool.name === 'codemode' && nestedTools.length > 0
-  const errorCode = open ? (ownRisk === 'unknown' ? 'TOOL_OUTCOME_UNKNOWN' : tool.errorCode ?? tool.result?.errorCode) : undefined
-  const errorInfo = errorCode ? formatErrorCode(errorCode) : null
-  const output = open ? tool.result?.output : undefined
 
   return <Trace label={presentation.label} icon={icon} description={presentation.target} running={running}
     open={open} onOpenChange={setOpen}
@@ -44,16 +41,28 @@ export const ToolExecutionItem = memo(function ToolExecutionItem({ tool, nestedT
     </>}>
     {open && <>
       {children && <ScrollFade className="max-h-80 border-l border-border/70 pl-3" contentClassName="space-y-0.5">{children}</ScrollFade>}
-      {output ? <CodeBlock title={isScriptGroup ? '脚本输出' : undefined} code={output} maxHeight="288px" />
-        : !isScriptGroup && !running && !children && <p className="text-[11px] text-muted-foreground">{tool.result ? '（无输出）' : '未记录输出'}</p>}
-      {errorInfo && <div className={`space-y-1 rounded-md border p-2.5 text-[11px] ${errorInfo.isUnknownOutcome
-        ? 'border-warning/40 bg-warning-muted text-warning' : 'border-destructive/40 bg-destructive-muted text-destructive'}`}>
-        <div className="flex items-center gap-1.5 font-semibold">
-          {errorInfo.isUnknownOutcome ? <AlertTriangle className="h-3.5 w-3.5 shrink-0" /> : <Info className="h-3.5 w-3.5 shrink-0" />}
-          {errorInfo.title}
-        </div>
-        <p className="leading-relaxed">{errorInfo.detail}</p>
-      </div>}
+      <ToolExecutionDetails errorCode={presentation.errorCode} output={tool.result?.output} isScriptGroup={isScriptGroup}
+        emptyLabel={isScriptGroup || running || children ? undefined : tool.result ? '（无输出）' : '未记录输出'} />
     </>}
   </Trace>
 })
+
+/** 语法错误先解释影响和恢复方式，再展示可复制的原始输出；其他工具保留原顺序。 */
+export function ToolExecutionDetails({ errorCode, output, isScriptGroup, emptyLabel }: {
+  errorCode?: string; output?: string; isScriptGroup?: boolean; emptyLabel?: string
+}) {
+  const errorInfo = errorCode ? formatErrorCode(errorCode) : null
+  const syntaxError = errorCode === 'CODEMODE_SYNTAX_ERROR'
+  const title = syntaxError ? '脚本错误详情' : isScriptGroup ? '脚本输出' : undefined
+  const content = output ? <CodeBlock title={title} code={output} maxHeight="288px" />
+    : emptyLabel && <p className="text-[11px] text-muted-foreground">{emptyLabel}</p>
+  const notice = errorInfo && <div className={`space-y-1 rounded-md border p-2.5 text-[11px] ${errorInfo.isUnknownOutcome
+    ? 'border-warning/40 bg-warning-muted text-warning' : 'border-destructive/40 bg-destructive-muted text-destructive'}`}>
+    <div className="flex items-center gap-1.5 font-semibold">
+      {errorInfo.isUnknownOutcome ? <AlertTriangle className="h-3.5 w-3.5 shrink-0" /> : <Info className="h-3.5 w-3.5 shrink-0" />}
+      {errorInfo.title}
+    </div>
+    <p className="leading-relaxed">{errorInfo.detail}</p>
+  </div>
+  return syntaxError ? <>{notice}{content}</> : <>{content}{notice}</>
+}

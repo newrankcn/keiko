@@ -40,6 +40,8 @@ export interface ToolPresentation {
   target: string | null
   category: string
   icon: ToolIcon
+  /** 折叠摘要与展开详情共用的错误码，结果未知优先。 */
+  errorCode?: string
 }
 
 function kindOf(tool: ConversationToolView): ToolKind {
@@ -85,14 +87,20 @@ export function collectToolCalls(roots: readonly ConversationToolView[], all: re
 export function presentTool(tool: ConversationToolView, active: boolean, children: readonly ConversationToolView[] = []): ToolPresentation {
   const kind = kindOf(tool)
   const risk = getToolRisk([tool])
+  const reported = tool.errorCode ?? tool.result?.errorCode
+  // 仅在失败脚本与实际子调用记录一致时，才可断言没有调用子工具。
+  const errorCode = risk === 'unknown' ? 'TOOL_OUTCOME_UNKNOWN'
+    : reported === 'CODEMODE_SYNTAX_ERROR' && (tool.name !== 'codemode' || children.length > 0 || risk !== 'failed') ? undefined
+    : reported
   const label = risk === 'unknown' ? '执行结果未知'
+    : errorCode === 'CODEMODE_SYNTAX_ERROR' ? '脚本语法错误 · 本次未调用子工具'
     : risk === 'failed' ? `${kind.category}失败`
     : tool.status === 'succeeded' ? kind.completed
     : active && tool.status === 'waiting_input' ? '等待你的回答'
     : active && tool.status === 'waiting_approval' ? `等待审批 · ${kind.category}`
     : !active ? `结果未记录 · ${kind.category}`
     : tool.status === 'pending' ? `等待执行 · ${kind.category}` : kind.running
-  const presentation = { label, target: targetOf(tool), category: kind.category, icon: kind.icon }
+  const presentation = { label, target: targetOf(tool), category: kind.category, icon: kind.icon, errorCode }
   if (tool.name !== 'codemode' || !children.length) return presentation
   const unique = [...new Map(children.map((child) => [child.toolCallId, child])).values()]
   const current = active && tool.status !== 'succeeded' && tool.status !== 'failed' && tool.status !== 'unknown'
