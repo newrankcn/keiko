@@ -9,6 +9,7 @@ import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
 import { MessageImages } from './MessageImages.js'
 import { Attachment, AttachmentActions, AttachmentContent, AttachmentGroup, AttachmentMedia, AttachmentTitle } from '../../ui/attachment.js'
 import { Button } from '../../ui/button.js'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../../ui/dropdown-menu.js'
 import { Textarea } from '../../ui/textarea.js'
 
 /** 编辑状态属于队列项，不能覆盖输入框里正在编写的下一条消息。 */
@@ -17,24 +18,41 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
   onSnapshot: (snapshot: SessionInputSnapshot) => void
 }) {
   const [editing, setEditing] = useState(false)
-  const [more, setMore] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
   const [draft, setDraft] = useState(item.input)
   const [references, setReferences] = useState(item.references)
   const [attachments, setAttachments] = useState(item.attachments)
   const [revision, setRevision] = useState(item.revision)
   const [busy, setBusy] = useState(false)
   const lock = useRef(false)
-  useEffect(() => { if (item.state !== 'queued') setEditing(false) }, [item.state])
+  const editorRef = useRef<HTMLTextAreaElement>(null)
+  const editable = item.state === 'queued'
+  const menuDisabled = disabled || busy || !editable
+
+  useEffect(() => {
+    if (!editable) setEditing(false)
+    if (menuDisabled) setMenuOpen(false)
+  }, [editable, menuDisabled])
+
+  // 从最新队列快照初始化行内草稿，只有保存时才提交改动。
+  const startEditing = () => {
+    if (menuDisabled) return
+    setDraft(item.input)
+    setReferences(item.references)
+    setAttachments(item.attachments)
+    setRevision(item.revision)
+    setMenuOpen(false)
+    setEditing(true)
+  }
   const act = async (operation: () => Promise<SessionInputSnapshot>) => {
     if (lock.current || disabled) return
     lock.current = true; setBusy(true)
-    try { onSnapshot(await operation()); setEditing(false); setMore(false) }
+    try { onSnapshot(await operation()); setEditing(false) }
     catch (cause) {
       toast.error((cause as Error).message)
       void gatewayClient.getSessionInputs(sessionId).then(onSnapshot).catch(() => undefined)
     } finally { lock.current = false; setBusy(false) }
   }
-  const editable = item.state === 'queued'
   const failure = item.state === 'failed' ? formatErrorCode(item.errorCode) : null
   return <div className="rounded-xl border border-border bg-card px-3 py-2 text-[12px]">
     <div className="flex items-start gap-3">
@@ -43,7 +61,7 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
         {item.replyTarget && <span className="ml-2 break-all text-[11px] text-muted-foreground">同步至 {replyTargetLabel(item.replyTarget)}</span>}
         {failure && <p role="status" className="text-xs text-destructive">{failure.title}：{failure.detail} 处理后点击“继续发送”。</p>}
         {editing ? <>
-          <Textarea aria-label="编辑待发送消息" autoFocus value={draft} disabled={busy} onChange={(event) => setDraft(event.target.value)} className="min-h-20 text-[13px]"
+          <Textarea ref={editorRef} aria-label="编辑待发送消息" autoFocus value={draft} disabled={busy} onChange={(event) => setDraft(event.target.value)} className="min-h-20 text-[13px]"
             onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setEditing(false) }} />
           {references.length > 0 && <ContentReferenceCards references={references} disabled={busy} onRemove={(id) => setReferences((current) => current.filter((item) => item.id !== id))} />}
           {attachments.length > 0 && <AttachmentGroup>
@@ -78,11 +96,20 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
           className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-accent disabled:opacity-40"><CornerDownLeft className="h-3.5 w-3.5" />引导</button>}
         <button type="button" aria-label="删除待发送消息" disabled={disabled || busy || !editable && item.state !== 'failed'}
           onClick={() => void act(() => gatewayClient.cancelSessionInput(sessionId, item.id, item.revision))} className="rounded-md p-1.5 hover:bg-accent disabled:opacity-40"><Trash2 className="h-3.5 w-3.5" /></button>
-        <div className="relative">
-          <button type="button" aria-label="更多消息操作" aria-expanded={more} disabled={disabled || busy || !editable} onClick={() => setMore(!more)} className="rounded-md p-1.5 hover:bg-accent disabled:opacity-40"><MoreHorizontal className="h-3.5 w-3.5" /></button>
-          {more && <div className="absolute right-0 top-8 z-30 rounded-lg border bg-popover p-1 shadow-md"><button type="button" className="flex items-center gap-2 whitespace-nowrap rounded px-3 py-2 hover:bg-accent"
-            onClick={() => { setDraft(item.input); setReferences(item.references); setAttachments(item.attachments); setRevision(item.revision); setEditing(true); setMore(false) }}><Pencil className="h-3 w-3" />编辑消息</button></div>}
-        </div>
+        <DropdownMenu modal={false} open={menuOpen && !menuDisabled} onOpenChange={setMenuOpen}>
+          <DropdownMenuTrigger type="button" aria-label="更多消息操作" disabled={menuDisabled}
+            className="rounded-md p-1.5 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:bg-accent disabled:opacity-40">
+            <MoreHorizontal aria-hidden="true" className="h-3.5 w-3.5" />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent side="top" align="end" onCloseAutoFocus={(event) => {
+            // 进入编辑时保留编辑框的自动焦点，其他关闭方式沿用菜单默认行为。
+            if (editorRef.current) event.preventDefault()
+          }}>
+            <DropdownMenuItem className="whitespace-nowrap" disabled={menuDisabled} onSelect={startEditing}>
+              <Pencil aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />编辑消息
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>}
     </div>
   </div>
