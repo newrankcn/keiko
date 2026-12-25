@@ -12,6 +12,12 @@ function getRipgrepPath(): string {
   return configured
 }
 
+/** streamRipgrep 可选行为控制。 */
+export interface StreamRipgrepOptions {
+  /** 单条输出记录超过 1 MiB 时的跳过回调；提供后以 O(1) 内存丢弃超长行而不中断后续搜索，未提供时维持严格报错。 */
+  onOversizedRecord?: () => void
+}
+
 /** 流式消费 rg 行记录；取消、解析失败及输出限额均终止子进程，等待退出后才结束工具调用。 */
 export async function streamRipgrep(
   args: string[],
@@ -19,14 +25,17 @@ export async function streamRipgrep(
   signal: AbortSignal | undefined,
   onLine: (line: string) => boolean | void,
   delimiter: '\n' | '\0' = '\n',
+  options?: StreamRipgrepOptions,
 ): Promise<void> {
   signal?.throwIfAborted()
   const executable = getRipgrepPath()
+  const onOversizedRecord = options?.onOversizedRecord
   await new Promise<void>((resolve, reject) => {
     const child = spawn(executable, ['--no-config', ...args], {
       cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     })
     let pending = ''
+    let droppingOversized = false
     let stderr = ''
     let stopped = false
     let failure: unknown
@@ -40,7 +49,13 @@ export async function streamRipgrep(
     }
     const abort = () => { stop() }
     const consume = (line: string) => {
-      if (Buffer.byteLength(line, 'utf8') > MAX_RECORD_BYTES) throw new Error('ripgrep output record exceeds 1 MiB')
+      if (Buffer.byteLength(line, 'utf8') > MAX_RECORD_BYTES) {
+        if (onOversizedRecord) {
+          onOversizedRecord()
+          return
+        }
+        throw new Error('ripgrep output record exceeds 1 MiB')
+      }
       if (onLine(line) === false) stop()
     }
     child.stdout.setEncoding('utf8')
@@ -48,7 +63,15 @@ export async function streamRipgrep(
     child.stdout.on('data', (chunk: string) => {
       if (stopped) return
       try {
-        pending += chunk
+        let data = chunk
+        if (droppingOversized) {
+          const end = data.indexOf(delimiter)
+          if (end === -1) return
+          droppingOversized = false
+          data = data.slice(end + 1)
+          if (!data) return
+        }
+        pending += data
         let newline = pending.indexOf(delimiter)
         while (newline !== -1 && !stopped) {
           const line = pending.slice(0, newline)
@@ -57,7 +80,13 @@ export async function streamRipgrep(
           newline = pending.indexOf(delimiter)
         }
         if (!stopped && Buffer.byteLength(pending, 'utf8') > MAX_RECORD_BYTES) {
-          throw new Error('ripgrep output record exceeds 1 MiB')
+          if (onOversizedRecord) {
+            droppingOversized = true
+            pending = ''
+            onOversizedRecord()
+          } else {
+            throw new Error('ripgrep output record exceeds 1 MiB')
+          }
         }
       } catch (error) {
         failure = error
@@ -78,7 +107,7 @@ export async function streamRipgrep(
       try {
         signal?.throwIfAborted()
         if (failure) throw failure
-        if (!stopped && pending) consume(pending)
+        if (!stopped && !droppingOversized && pending) consume(pending)
         if (!stopped && code !== 0 && code !== 1) throw new Error(stderr.trim() || `ripgrep exited with code ${code}`)
         resolve()
       } catch (error) { reject(error) }

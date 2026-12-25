@@ -231,10 +231,10 @@ const AUTO_COMPACTION_THRESHOLD = 0.9
 // 每次接管执行重新装配搜索规则，作为 Pi 原生工具指引的补充。
 const FILE_SEARCH_SYSTEM_RULES = [
   'File search rules:',
-  '- Use find for file names, grep for contents, and ls/read for known directories or files.',
-  '- Start with relevant paths and file types. Respect ignore rules; exclude dependencies and generated files unless needed.',
-  '- Grep defaults to literal text for code, paths and fixed strings. Set literal=false only for intentional regex; escape literal metacharacters and double backslashes in JSON.',
-  '- Keep searches bounded. Refine truncated results, read relevant context, and correct failed arguments before retrying.',
+  '- Use find for file names (smart-case glob), grep for contents (rg regex and smart-case by default), and ls/read for known directories or files.',
+  '- Start with relevant paths, glob, type, or outputMode="files_with_matches" for broad searches. Respect ignore rules; pass includeIgnored=true only when intentionally inspecting ignored files.',
+  '- Set literal=true for fixed code or JSON snippets; use patterns[] with literal=true for multi-term OR search instead of hand-joining regex alternations. In regex mode, escape literal metacharacters and double backslashes in JSON.',
+  '- Keep searches bounded. Use offset or narrow path/maxPerFile on truncated results, read relevant context, and correct failed arguments before retrying.',
   '- When shell search is needed, prefer rg/rg --files, quote arguments, and exclude directories before traversal. Use a fallback only if rg is unavailable.',
 ].join('\n')
 const SKILL_SYSTEM_RULES = [

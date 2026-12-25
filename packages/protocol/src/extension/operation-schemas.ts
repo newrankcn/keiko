@@ -61,7 +61,7 @@ export const EXTENSION_OPERATION_SCHEMAS = {
     "T57": {"anyOf":[{"const":"image/png","type":"string"},{"const":"image/jpeg","type":"string"},{"const":"image/webp","type":"string"}]},
     "T58": {"$ref":"#/definitions/T59"},
     "T59": {"type":"array","items":{"$ref":"#/definitions/T60"}},
-    "T60": {"type":"object","properties":{"id":{"type":"string"},"content":{"type":"string"}},"required":["id","content"],"additionalProperties":false},
+    "T60": {"type":"object","properties":{"id":{"type":"string"},"content":{"type":"string"},"comment":{"$ref":"#/definitions/T4"}},"required":["id","content"],"additionalProperties":false},
     "T61": {"$ref":"#/definitions/T62"},
     "T62": {"type":"array","items":{"$ref":"#/definitions/T63"}},
     "T63": {"type":"object","properties":{"start":{"type":"number"},"end":{"type":"number"}},"required":["start","end"],"additionalProperties":false},

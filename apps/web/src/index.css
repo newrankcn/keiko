@@ -110,6 +110,10 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
+
+  ::highlight(keiko-reference-anchor) {
+    background-color: color-mix(in srgb, var(--brand-accent) 24%, transparent);
+  }
 }
 
 @theme {

@@ -33,7 +33,7 @@ const CODEMODE_SYNTAX_RECOVERY = [
   'Never retry the unchanged script or repeat completed steps.',
 ].join('\n')
 const CODEMODE_GREP_RULES =
-  'For a simple fixed-text search, call grep directly with literal=true (e.g. `constructor(`). Use literal=false only for rg regex. In Code Mode, use `[(]` for a literal `(` or preserve required backslashes with a raw template such as String.raw`^\\s*constructor\\(`. Try complex patterns on one file first and fix invalid patterns before retrying.'
+  'grep defaults to rg regex and smart-case. For fixed text or multiple code/JSON snippets, call grep directly with literal=true (and patterns[] for OR search, e.g. `constructor(`). In Code Mode regex calls, use `[(]` for a literal `(` or preserve required backslashes with a raw template such as String.raw`^\\s*constructor\\(`. Try complex patterns on one file first and fix invalid patterns before retrying.'
 const CODEMODE_STORE_RULES =
   `store(key, value) is only for small cross-call state (IDs, cursors, summaries): max ${CODEMODE_STORE_MAX_VALUE_CHARS} JSON chars per value and ${CODEMODE_STORE_MAX_TOTAL_CHARS} total across the session. Keep large data in local variables or write it to a file with a tool, delete temporary keys with store(key, undefined), and note that keys only written before compacted history are cleared on context compaction.`
 const CODEMODE_STORE_GLOBAL_LINE =

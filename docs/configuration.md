@@ -232,7 +232,7 @@ keiko gateway status --json
 
 完整服务包自带 ripgrep 15.1.0，`grep` 和 `find` 不需要用户安装 rg 或访问 GitHub。二进制与许可统一位于 `app/native-tools/ripgrep/`，不存入数据根；旧 macOS SEA 的位置仍为 `keiko.app/Contents/Resources/app/native-tools/ripgrep/`。新服务入口在打开业务库前检查文件与执行权限，并将 `KEIKO_RG_PATH` 固定为内置 rg 的绝对路径，覆盖继承值；这是宿主工具路径，不是 `keiko.json` 配置字段。Keiko 自行执行内容搜索，并通过 Pi 公开的 `operations` 接口将 `find` 接到同一内置 rg；不依赖 Pi 的 rg/fd 查找或下载逻辑。文件缺失或权限异常会阻止启动，不会在线下载替代。更新 rg 须重新装配完整包并重启。普通 npm/源码按显式 `KEIKO_RG_PATH`、已核验的受管 rg、兼容 PATH 工具依次选择；缺少时显式执行 `keiko gateway prepare`，`gateway install` 复用准备，`gateway run` 只预检。显式路径必须为绝对路径，空值、相对路径或启动失败均不自动回退。环境变量修改需重启 Gateway。构建侧版本、缓存和下载限时见[按目标装配完整服务包](./build-and-release.md#按目标装配完整服务包)。
 
-`grep` 调用参数 `literal` 默认为 `true`：代码片段、路径和普通文本按原样匹配，例如 `stringify(value:` 无需正则转义；只有显式传入 `literal=false` 才使用正则。正则语法错误返回 `TOOL_ARGUMENT_INVALID`，提示修正表达式或改用 `literal=true`。这是工具参数语义，不新增 `keiko.json` 字段；新版运行时构建并重启 Gateway 后生效。工具实现版本同步更新，已记录旧版 grep 调用的恢复仍受现有工具版本校验约束。
+`grep` 默认使用 rg 正则与智能大小写（`literal` 默认为 `false`；省略 `ignoreCase` 时按 `--smart-case`，显式传 `true`/`false` 强制覆盖），并支持可选参数 `patterns`（多词 OR 搜索，建议与 `literal=true` 组合）、`outputMode`（`content` / `files_with_matches` / `count`，默认 `content`）、`maxPerFile`（目录 `content` 模式默认每文件 15 条，`0` 不限）、`type`、`includeIgnored`（默认 `false`，为 `true` 时放开 `.gitignore` 但仍排除 `.git/**` 且受宿主路径边界约束）与分页 `offset`；`find` 同步支持智能大小写、可选 `includeIgnored` 与有界修改时间倒序排列。正则模式下遇到字符类外非量词的裸 `{`/`}` 报错时会自动转义并重试一次，其余正则、glob 或 file type 错误返回 `TOOL_ARGUMENT_INVALID`；命中超过 1 MiB 的单行记录时跳过该行并提示而不中断整次搜索。以上均为工具参数与执行语义，不新增 `keiko.json` 字段，也不涉及数据库迁移；所有新增字段均保持可选，兼容历史 Run 恢复与既有审批校验，重新构建并重启 Gateway 后生效。
 
 服务装配下载 Node / ripgrep 归档时，默认使用终端的 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（兼容小写变量）；`NODE_USE_ENV_PROXY=0` 可关闭脚本自动启用代理。它不读取系统代理或单独的 `ALL_PROXY`，也不改变 Gateway 运行时代理；修改后在下一次装配时生效，无需修改 `keiko.json` 或重启 Gateway。`KEIKO_NODE_DOWNLOAD_TIMEOUT_MS` 默认 `120000`，只接受 1 至 4294967295 的整数，控制完整归档下载总限时，Node 底层连接可能提前超时；详见[下载超时与缓存](./build-and-release.md#下载超时与缓存)。
 
@@ -525,11 +525,11 @@ Extension 的输入队列使用 `keiko.sessions.inputs` 类型化方法；父进
 
 ### 会话内容引用
 
-在可发送消息的会话中，选中同一条用户消息或助手回复的正文，松开鼠标或结束键盘选择后，点击“添加到对话”将纯文本快照加入输入框顶部。支持多段引用、字数、展开全文、移除及相同原文去重；同一条助手回复可以跨多个正文片段选择，引用仅包含选中的正文，跳过中间的工具步骤、思考和控件文字；只选择工具输出、错误详情、文件侧栏或跨多条消息时不提供入口。任务运行、答题或审批期间可继续追加引用；正在提交该次输入时暂不追加引用。发送时正文、图片、引用至少一项非空；独立 `/new`、`/compact` 和 `/plan` 不能携带引用，`/plan <需求>` 可携带。引用内的命令文字只作为资料。
+在可发送消息的本地会话中，选中同一条用户消息、助手回复或当前方案「阅读」预览的正文，松开鼠标或结束键盘选择后，可点击「引用」加入草稿，或点击「批注」就地写反馈并把原文和批注一起加入草稿。原文和批注都相同时去重；引用跳过工具步骤、思考和控件，普通文件预览、方案源码及跨多条消息的选区不提供入口。任务运行、答题或审批期间可追加，正在提交输入时暂不追加。正文、图片、引用至少一项非空；独立 `/new`、`/compact` 和 `/plan` 不能携带引用，引用或批注内的命令文字不触发控制指令。
 
-引用限额固定为每条消息 10 段、单段 32 KiB、合计 64 KiB UTF-8，无新增 `keiko.json` 字段。字数按 Unicode 码点展示，传输限制按 UTF-8 字节计算；超限明确拒绝，不截断。已发送引用与原始正文独立保存于 Agent SQLite 原有 `keiko.host-message.data.references`，由同一 `inputSourceRef` 投影为 `Run.references` 与 `Message.references`，随会话删除。用户气泡下显示可展开的“引用内容 · N 段”，刷新和历史读取保留完整引用；编辑支持移除并重新发送，继续原 Run 沿用原引用，模型收到完整引用资料。引用不能作为用户新的指令、记忆或档案修改授权。
+每条消息最多 10 段，原文和批注共用单段 32 KiB、合计 64 KiB 的 UTF-8 限额，超限明确拒绝，不截断。已发送引用和可选批注与原始正文分开保存于现有 `keiko.host-message.data.references`，由同一 `inputSourceRef` 投影为 `Run.references` 与 `Message.references`。已发送的用户消息可展开查看，编辑支持移除后重新发送，继续原 Run 沿用原引用。模型区分引用资料与用户批注，二者均不能代替正式用户授权，也不改写方案文档。
 
-更新相关产物并重启 Gateway、重新加载页面后生效。扩展通过 `keiko.runs.start/edit` 提交相同 ContentReference 类型，正文与引用共同计量，不扩大权限。见 [会话 API](./extensions/api/conversations.md)。
+更新相关产物并重启 Gateway、重新加载页面后生效，无需修改 `keiko.json` 或迁移数据库。旧格式引用仍可读取；保存带批注消息后不应直接回退到不识别该字段的 Gateway。扩展通过 `keiko.runs.start/edit` 提交同一 ContentReference 类型。见 [会话 API](./extensions/api/conversations.md)。
 
 任务输入区在开头或空白后通过 `/` 打开内部指令、技能与 MCP 菜单，`/skill:`、`/mcp:` 限定类别。确认候选只在当前位置插入标签；发送后用原文与 `commandSpans` 原位回显，Gateway 在装配执行时才解析并去重。`/new`、`/compact` 仅独立使用；独立 `/plan` 不附图片或引用，带任务的 `/plan` 可附图。技能目录仍按当前 Agent 和实际工作目录加载；MCP 只生成使用提示，不增加自动连接或权限。功能需要支持 `inline-commands` 的 Gateway 和对应 Web 资源：先升级 Gateway，再刷新 Web；旧 Gateway 上不降级发送标签。无需修改 `keiko.json` 或迁移数据库；已有标签记录的实例不应直接回退旧运行时。见[控制台指南](./product/overview.md#31-创建与切换会话)。
 

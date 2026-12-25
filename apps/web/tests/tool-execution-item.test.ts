@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { ConversationToolView } from '@keiko/protocol/gateway'
 import { ToolExecutionDetails, ToolExecutionItem } from '../src/features/conversation/ToolExecutionItem.js'
-import { presentTool } from '../src/models/conversation/tool-presentation.js'
+import { getToolRisk, presentTool } from '../src/models/conversation/tool-presentation.js'
 import { TooltipProvider } from '../src/ui/tooltip.js'
 
 const timestamp = '2026-12-24T00:00:00.000Z'
@@ -48,5 +48,51 @@ describe('Code Mode 失败展示', () => {
     }
     const unknown = presentTool({ ...script, errorCode: 'TOOL_OUTCOME_UNKNOWN' }, false)
     expect(unknown).toMatchObject({ label: '执行结果未知', errorCode: 'TOOL_OUTCOME_UNKNOWN' })
+  })
+})
+
+describe('工具参数错误与多词搜索展示', () => {
+  const invalidGrep: ConversationToolView = {
+    toolCallId: 'grep_1',
+    name: 'grep',
+    arguments: { patterns: ['{"type":"string"}', 'orderedRef'], literal: true },
+    status: 'failed',
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    result: {
+      toolCallId: 'grep_1',
+      status: 'failed',
+      errorCode: 'TOOL_ARGUMENT_INVALID',
+      output: 'Invalid grep regular expression.',
+      isTruncated: false,
+      durationMs: 12,
+    },
+  }
+
+  it('grep 仅传 patterns 时提取目标摘要，并对 TOOL_ARGUMENT_INVALID 使用 warning 色调与专用文案', () => {
+    const view = presentTool(invalidGrep, false)
+    expect(view).toMatchObject({
+      label: '代码搜索参数需修正',
+      target: '{"type":"string"} | orderedRef',
+      errorCode: 'TOOL_ARGUMENT_INVALID',
+    })
+    expect(getToolRisk([invalidGrep])).toBe('argument_invalid')
+
+    const itemHtml = renderToStaticMarkup(createElement(ToolExecutionItem, { tool: invalidGrep }))
+    expect(itemHtml).toContain('代码搜索参数需修正')
+    expect(itemHtml).toContain('text-warning')
+    expect(itemHtml).not.toContain('text-destructive')
+
+    const detailsHtml = renderDetails('TOOL_ARGUMENT_INVALID')
+    expect(detailsHtml).toContain('调用参数无效')
+    expect(detailsHtml).toContain('bg-warning-muted')
+    expect(detailsHtml).not.toContain('执行异常')
+  })
+
+  it('风险优先级保持 unknown > failed > argument_invalid', () => {
+    const realFail: ConversationToolView = { ...invalidGrep, toolCallId: 'grep_2', result: { ...invalidGrep.result!, errorCode: 'TOOL_EXECUTION_FAILED' } }
+    const unknown: ConversationToolView = { ...invalidGrep, toolCallId: 'grep_3', status: 'unknown', errorCode: 'TOOL_OUTCOME_UNKNOWN', result: undefined }
+    expect(getToolRisk([invalidGrep, realFail])).toBe('failed')
+    expect(getToolRisk([invalidGrep, realFail, unknown])).toBe('unknown')
   })
 })

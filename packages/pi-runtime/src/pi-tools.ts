@@ -23,7 +23,7 @@ import {
 } from '@earendil-works/pi-coding-agent'
 import { executeTrackedFileTool, getToolFileChange } from './file-change-tracking.js'
 import { createLocalEditDefinition } from './edit-tool.js'
-import { createLocalFindDefinition, createLocalGrepDefinition, normalizeFindPattern } from './search-tools.js'
+import { createLocalFindDefinition, createLocalGrepDefinition, isSmartCaseInsensitive, matchPosixGlob, normalizeFindPattern } from './search-tools.js'
 import { isShellTool } from './tool-timeout.js'
 import type { SkillResourceDescription, Tool, ToolContext, ToolEffect, ToolResult } from '@keiko/protocol'
 
@@ -74,14 +74,14 @@ const factories: ReadonlyArray<{
   {
     effect: 'read',
     create: createKeikoGrepDefinition,
-    description: `Search file contents as literal text by default; set literal=false for regex. Returns path:line matches and respects .gitignore. Default: 100 matches, max ${DEFAULT_MAX_BYTES / 1024}KB; lines capped at 500 characters.`,
-    promptSnippet: 'Search file contents',
+    description: `Search file contents with rg regex and smart-case by default; set literal=true for fixed text or pass patterns[] for multi-term OR search. Supports outputMode (content, files_with_matches, count), glob, type, includeIgnored, maxPerFile, and offset. Respects .gitignore by default. Default: 100 results, 15 matches/file in directory content mode, max ${DEFAULT_MAX_BYTES / 1024}KB; lines capped at 500 characters.`,
+    promptSnippet: 'Search file contents (regex & smart-case by default)',
   },
   {
     effect: 'read',
-    create: createLocalFindDefinition,
-    description: `Find files by glob; respects .gitignore. Returns relative paths. Default: 1000 results, max ${DEFAULT_MAX_BYTES / 1024}KB.`,
-    promptSnippet: 'Find files by glob',
+    create: createKeikoFindDefinition,
+    description: `Find files by glob with smart-case (all-lowercase ignores case); respects .gitignore by default (set includeIgnored=true to include ignored files). Returns relative paths sorted by recent modification. Default: 1000 results, max ${DEFAULT_MAX_BYTES / 1024}KB.`,
+    promptSnippet: 'Find files by glob (smart-case)',
   },
   {
     effect: 'read',
@@ -128,24 +128,92 @@ function createKeikoReadDefinition(cwd: string): ReturnType<typeof createReadToo
   }
 }
 
-/** 沿用 Pi 搜索参数结构，显式声明宿主的字面量默认值，避免代码片段被当作正则。 */
+/** 扩展 Pi grep 参数契约：默认正则与 smart-case，支持多词 patterns、输出模式、单文件限额、忽略覆盖与分页。 */
 function createKeikoGrepDefinition(cwd: string, redactSecrets?: (value: string) => string): ReturnType<typeof createLocalGrepDefinition> {
   const definition = createLocalGrepDefinition(cwd, redactSecrets)
+  const parameters = Type.Object({
+    pattern: Type.Optional(Type.String({
+      description: 'Search pattern (rg regex by default; set literal=true for fixed text). Omit when using patterns.',
+    })),
+    patterns: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
+      minItems: 1,
+      maxItems: 20,
+      description: 'Multiple patterns combined with OR (rg -e). Prefer patterns with literal=true for searching multiple literal code/JSON snippets.',
+    })),
+    path: Type.Optional(Type.String({
+      description: 'Directory or file to search (default: current directory).',
+    })),
+    glob: Type.Optional(Type.String({
+      description: "Filter files by glob pattern relative to path, e.g. 'src/**/*.ts' or '!dist/**'. Without '/', e.g. '*.ts', matches file names at any depth.",
+    })),
+    type: Type.Optional(Type.String({
+      description: "Filter files by ripgrep file type, e.g. 'ts', 'js', 'py', 'rust', 'md'.",
+    })),
+    outputMode: Type.Optional(Type.String({
+      enum: ['content', 'files_with_matches', 'count'],
+      description: "Output format: 'content' (default, path:line matches), 'files_with_matches' (matching file paths only), or 'count' (match count per file).",
+    })),
+    literal: Type.Optional(Type.Boolean({
+      description: 'Treat pattern(s) as literal text instead of rg regex (default: false).',
+      default: false,
+    })),
+    ignoreCase: Type.Optional(Type.Boolean({
+      description: 'Override case sensitivity. Omit for smart-case (all-lowercase ignores case; uppercase is case-sensitive); set true/false to force.',
+    })),
+    includeIgnored: Type.Optional(Type.Boolean({
+      description: 'Include files ignored by .gitignore (default: false). Still excludes .git and respects host path boundaries.',
+      default: false,
+    })),
+    context: Type.Optional(Type.Number({
+      minimum: 0,
+      description: 'Number of lines to show before and after each match in content mode (default: 0).',
+    })),
+    limit: Type.Optional(Type.Number({
+      minimum: 1,
+      description: 'Maximum results to return: matches in content mode, or files in files_with_matches/count mode (default: 100).',
+    })),
+    maxPerFile: Type.Optional(Type.Number({
+      minimum: 0,
+      description: 'Maximum matches per file in directory content mode (default: 15; set 0 for unlimited).',
+    })),
+    offset: Type.Optional(Type.Number({
+      minimum: 0,
+      description: 'Number of results to skip for pagination (default: 0).',
+    })),
+  })
+  const baseRenderCall = definition.renderCall
   return {
     ...definition,
-    parameters: {
-      ...definition.parameters,
-      properties: {
-        ...definition.parameters.properties,
-        pattern: Type.With(definition.parameters.properties.pattern, {
-          description: 'Literal text to search by default; no regex escaping needed. With literal=false, use rg regex syntax and double backslashes in JSON.',
-        }),
-        literal: Type.With(definition.parameters.properties.literal, {
-          description: 'Treat pattern as literal text (default: true). Set false explicitly to use regex.',
-          default: true,
-        }),
+    promptGuidelines: [
+      'grep uses rg regex and smart-case by default. For fixed code or JSON snippets, set literal=true; for multiple literal snippets, pass patterns[] with literal=true instead of hand-joining regex alternations.',
+      'For broad searches across a repo, use outputMode="files_with_matches", path, glob, or type first to avoid truncation. Pass includeIgnored=true only when intentionally inspecting gitignored files.',
+    ],
+    parameters: parameters as unknown as typeof definition.parameters,
+    ...(baseRenderCall ? {
+      renderCall: (args, theme, context) => {
+        const record = args as Record<string, unknown> | undefined
+        if (record && record.pattern === undefined && Array.isArray(record.patterns)) {
+          const joined = record.patterns.filter((item): item is string => typeof item === 'string').join(' | ')
+          return baseRenderCall({ ...args, pattern: joined }, theme, context)
+        }
+        return baseRenderCall(args, theme, context)
       },
-    },
+    } : {}),
+  }
+}
+
+/** 扩展 Pi find 参数契约：在保留原生字段的基础上增加可选 includeIgnored。 */
+function createKeikoFindDefinition(cwd: string): ReturnType<typeof createLocalFindDefinition> {
+  const definition = createLocalFindDefinition(cwd)
+  return {
+    ...definition,
+    parameters: Type.Object({
+      ...definition.parameters.properties,
+      includeIgnored: Type.Optional(Type.Boolean({
+        description: 'Include files ignored by .gitignore (default: false). Still excludes .git and respects host path boundaries.',
+        default: false,
+      })),
+    }) as unknown as typeof definition.parameters,
   }
 }
 
@@ -392,7 +460,7 @@ function createSkillLsOperations(resource: SkillResourceDescription): LsOperatio
   }
 }
 
-/** 对齐 Pi 1.6.0+ find 语义：剥离前导 `./`，不含 `/` 匹配任意深度文件名，含 `/` 锚定相对搜索目录。 */
+/** 对齐 Pi 1.6.0+ find 语义与 smart-case：剥离前导 `./`，全小写忽略大小写，不含 `/` 匹配任意深度文件名，含 `/` 锚定相对搜索目录。 */
 export function matchesSkillFindPattern(
   relative: string,
   pattern: string,
@@ -400,10 +468,11 @@ export function matchesSkillFindPattern(
 ): boolean {
   const effectivePattern = normalizeFindPattern(pattern, platform)
   if (!effectivePattern) return false
+  const ignoreCase = isSmartCaseInsensitive(effectivePattern)
   if (!effectivePattern.includes('/')) {
-    return path.matchesGlob(relative, effectivePattern) || path.matchesGlob(relative, `**/${effectivePattern}`)
+    return matchPosixGlob(relative, effectivePattern, ignoreCase) || matchPosixGlob(relative, `**/${effectivePattern}`, ignoreCase)
   }
-  return path.matchesGlob(relative, effectivePattern)
+  return matchPosixGlob(relative, effectivePattern, ignoreCase)
 }
 
 function createSkillFindOperations(resource: SkillResourceDescription): FindOperations {

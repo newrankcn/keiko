@@ -27,7 +27,7 @@ import {
   type TimelineWindowRow,
 } from './conversation-render-window.js'
 import { LocalConversationMessage } from './LocalConversationMessage.js'
-import { SelectionReferenceMenu } from './SelectionReferenceMenu.js'
+import { SelectionReferenceMenu, type AddSelectionReference } from './SelectionReferenceMenu.js'
 import type { PendingConversationInput } from './useConversationSubmission.js'
 
 const EMPTY_RUNS: readonly ConversationRunView[] = []
@@ -52,7 +52,7 @@ interface MessageTimelineProps {
   replies?: readonly WebReplyStatus[]
   replyTargets?: readonly WebReplyTarget[]
   onReplyTo?: (target: WebReplyTarget) => void
-  onAddReference?: (content: string) => void
+  onAddReference?: AddSelectionReference
   onRetrySend?: (id: string) => Promise<boolean>
   onResend: (run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) => Promise<boolean>
   onContinue: (run: Run) => Promise<boolean>

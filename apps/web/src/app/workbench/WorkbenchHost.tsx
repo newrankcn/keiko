@@ -1057,18 +1057,26 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   }, [])
 
   const promptInputRef = useRef<PromptEditorHandle>(null)
-  const canAddReference = Boolean(currentSession && currentSessionCapabilities?.canStartRun) &&
+  const canAddReference = Boolean(currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun && canWriteChat) &&
     isGatewayHealthy && !currentSessionExpired && !conversation.isLoading && !conversation.error &&
-    !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode &&
-    !submission.pending
-  const handleAddReference = useCallback((content: string) => {
-    if (appStore.getState().currentSessionId !== sessionId || !promptInputRef.current || promptInputRef.current.disabled) return
+    !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode && !submission.pending
+  const handleAddReference = useCallback((content: string, comment?: string, fromPlan = false) => {
+    const editor = promptInputRef.current
+    if (!sessionId || appStore.getState().currentSessionId !== sessionId || !editor || editor.disabled) return false
     try {
-      const added = promptDraftStore.getState().addReference(promptDraftKey, content)
+      const added = promptDraftStore.getState().addReference(promptDraftKey, content, comment)
       if (!added) toast.info('该内容已在引用中')
-      promptInputRef.current.focus()
-    } catch (cause) { toast.error((cause as Error).message) }
-  }, [sessionId, promptDraftKey])
+      else if (comment) toast.success('批注已加入草稿')
+      // 批注完成后保持阅读位置，连续标注不抢回输入焦点；窄屏纯引用直接返回草稿。
+      if (!comment) {
+        if (fromPlan && !isWide) handleCloseRightSidebar()
+        else editor.focus()
+      }
+      return true
+    } catch (cause) { toast.error((cause as Error).message); return false }
+  }, [sessionId, promptDraftKey, isWide, handleCloseRightSidebar])
+  const handleAddPlanReference = useCallback((content: string, comment?: string) =>
+    handleAddReference(content, comment, true), [handleAddReference])
 
   const sidebarSnapshot: SidebarProjectSnapshot = useMemo(() => readonlySnapshot({ projects, sessions, agents,
     currentSessionId: currentSession?.id ?? null, draftProjectId, searchQuery,
@@ -1439,6 +1447,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
         line: tab.line,
         reloadKey: tab.planReloadKey,
         isActive: active,
+        onAddReference: canAddReference ? handleAddPlanReference : undefined,
         onNavigate: (nextPath, nextLine) => handleNavigateFileTab(tab.id, nextPath, nextLine),
         onTitleResolved: (title) => handleFileTabTitleResolved(tab.id, title),
       }} />

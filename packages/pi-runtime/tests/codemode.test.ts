@@ -58,8 +58,9 @@ describe('Code Mode Pi 1.10.0 integration', () => {
     createManagedCodemodeExtension((definition) => definition)(mock.api)
 
     for (const guidance of [CODEMODE_SYSTEM_RULES, mock.getRegistered()?.promptGuidelines?.join('\n')]) {
+      expect(guidance).toContain('grep defaults to rg regex and smart-case')
       expect(guidance).toContain('call grep directly with literal=true')
-      expect(guidance).toContain('literal=false only for rg regex')
+      expect(guidance).toContain('patterns[]')
       expect(guidance).toContain('`[(]`')
       expect(guidance).toContain('String.raw`^\\s*constructor\\(`')
     }

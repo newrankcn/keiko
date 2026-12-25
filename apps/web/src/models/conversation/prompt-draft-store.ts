@@ -33,8 +33,8 @@ interface PromptDraftStore {
   updateDraft: (key: string, update: (draft: PromptDraft) => Pick<PromptDraft, 'input' | 'images' | 'references' | 'tags'>) => void
   /** 同步选择可先于正文，刷新目标时保留正文修订号。 */
   setReply: (key: string, reply: ReplySelection) => void
-  /** 添加通过共享校验的引用；相同原文复用已有条目，返回 false。 */
-  addReference: (key: string, content: string) => boolean
+  /** 添加通过共享校验的引用；原文和批注均相同时复用已有条目，返回 false。 */
+  addReference: (key: string, content: string, comment?: string) => boolean
   moveDraft: (from: string, to: string) => void
   completeDraft: (key: string, submitted: PromptDraft) => void
   addLocalMessage: (key: string, message: LocalConversationMessage) => void
@@ -75,10 +75,10 @@ export const promptDraftStore = createStore<PromptDraftStore>()((set, get) => ({
     set({ drafts: { ...get().drafts, [key]: { ...current, reply } } })
   },
 
-  addReference: (key, content) => {
+  addReference: (key, content, comment) => {
     const current = get().drafts[key] ?? EMPTY_PROMPT_DRAFT
-    if (current.references.some((reference) => reference.content === content)) return false
-    const references = parseContentReferences([...current.references, { id: `ref_${createUuid()}`, content }])
+    if (current.references.some((reference) => reference.content === content && reference.comment === comment)) return false
+    const references = parseContentReferences([...current.references, { id: `ref_${createUuid()}`, content, comment }])
     get().updateDraft(key, (draft) => ({ ...draft, references }))
     return true
   },

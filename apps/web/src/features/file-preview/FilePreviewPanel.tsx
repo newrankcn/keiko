@@ -6,6 +6,7 @@ import { Button } from '../../ui/button.js'
 import { parseLocalFileLink } from '../../ui/file-links.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { MarkdownContent } from '../../ui/MarkdownContent.js'
+import { SelectionReferenceMenu, type AddSelectionReference } from '../conversation/SelectionReferenceMenu.js'
 import { hasLeadingMarkdownH1 } from './plan-markdown.js'
 
 export interface FilePreviewPanelProps {
@@ -16,6 +17,7 @@ export interface FilePreviewPanelProps {
   /** 从对话或列表再次打开同一计划时，读取当前文档而不重挂面板。 */
   reloadKey?: number
   isActive?: boolean
+  onAddReference?: AddSelectionReference
   onNavigate: (path: string, line?: number) => void
   onTitleResolved?: (title: string) => void
   onClose?: () => void
@@ -29,6 +31,7 @@ export function FilePreviewPanel({
   line,
   reloadKey,
   isActive = true,
+  onAddReference,
   onNavigate,
   onTitleResolved,
   onClose,
@@ -46,6 +49,7 @@ export function FilePreviewPanel({
   const [downloading, setDownloading] = useState(false)
   const [downloadError, setDownloadError] = useState('')
 
+  const viewport = useRef<HTMLDivElement>(null)
   const selectedLineRef = useRef<HTMLSpanElement>(null)
   const downloadController = useRef<AbortController | null>(null)
   const titleCallback = useRef(onTitleResolved)
@@ -224,7 +228,7 @@ export function FilePreviewPanel({
           )}
         </div>
       ) : planContent ? (
-        <div className="min-h-0 flex-1 overflow-auto [&_.conversation-markdown]:[overflow-wrap:anywhere]">
+        <div ref={viewport} className="min-h-0 flex-1 overflow-auto [&_.conversation-markdown]:[overflow-wrap:anywhere]">
           {!planContent.content ? (
             <div className="mx-auto w-full max-w-3xl px-6 py-5">
               <p className="text-xs text-muted-foreground">（空文件）</p>
@@ -252,7 +256,7 @@ export function FilePreviewPanel({
               </pre>
             </div>
           ) : (
-            <article className="mx-auto w-full max-w-3xl px-6 py-5">
+            <article data-reference-message="" data-reference-source="" className="mx-auto w-full max-w-3xl px-6 py-5">
               {showDocumentTitle && (
                 <h1 className="mb-4 border-b border-border pb-2.5 text-[1.375rem] font-semibold leading-[1.35] tracking-[-0.01em] text-foreground">
                   {planContent.title}
@@ -263,6 +267,10 @@ export function FilePreviewPanel({
           )}
         </div>
       ) : null}
+      {isActive && !sourceMode && !loading && !loadError && planContent?.content && onAddReference && (
+        <SelectionReferenceMenu key={`${planId}:${reloadKey ?? 0}:${reloadNonce}`}
+          rootRef={viewport} sessionId={sessionId} onAdd={onAddReference} />
+      )}
     </aside>
   )
 }

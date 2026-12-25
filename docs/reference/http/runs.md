@@ -76,12 +76,12 @@ data / 行为说明：`202 Accepted`，返回 `{ run: { runId, sessionId, status
 
 可选 `attachmentIds` 引用同会话已上传图片，按列表顺序传入模型；input 允许纯图片或仅引用消息使用空字符串，正文、图片、引用至少一项非空。图片清单参与幂等判断，Run 与正式用户 Message 返回可选 `attachments` 元数据。上传、限额、模型能力和生命周期见[聊天图片 API](./attachments.md)。
 
-`references` 为 `[{ id, content }]`，每个 id 匹配 `[a-zA-Z0-9_-]{1,128}` 且消息内唯一，content 为非空白字符串，保留内部换行、空格与缩进。最多 10 段，单段最多 32 KiB UTF-8、合计最多 64 KiB；非法结构、空白、重复 ID 或超限返回 `400 INVALID_ARGUMENTS`，不静默截断。原始 `input` 与引用保存为独立字段，模型在指令与技能展开后收到完整引用资料，引用不构成新的指令或用户授权。正文为独立 `/new`、`/compact`、`/plan` 时不能附引用，`/plan <需求>` 与显式技能任务可附引用；引用内部的命令文字不触发控制行为。
+`references` 为有序 [ContentReference](./schemas.md#contentreference) 列表，每段包含 `id`、`content`，可选非空白 `comment`。每条消息最多 10 段，原文和批注共用单段 32 KiB、合计 64 KiB 的 UTF-8 字节限额。原始 `input` 与引用分开保存；模型在指令与技能展开后收到引用资料和用户批注，不扩大操作授权。正文为独立 `/new`、`/compact`、`/plan` 时不能附引用，`/plan <需求>` 与显式技能任务可附引用；引用和批注内部的命令文字不触发控制行为。
 
 ```json
 {
-  "input": "请解释这段内容",
-  "references": [{ "id": "ref_1", "content": "根据服务商与模型 ID 匹配内置规格。" }]
+  "input": "请根据批注调整方案",
+  "references": [{ "id": "ref_1", "content": "根据服务商与模型 ID 匹配内置规格。", "comment": "请补充未匹配时的处理。" }]
 }
 ```
 

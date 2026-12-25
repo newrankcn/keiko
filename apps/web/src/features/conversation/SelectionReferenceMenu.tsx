@@ -1,14 +1,21 @@
-import { useEffect, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
-import { MessageSquarePlus } from 'lucide-react'
+import { MessageSquarePlus, MessageSquareText } from 'lucide-react'
+import { Button } from '../../ui/button.js'
+
+/** 返回草稿是否已接收选区（含去重）；校验失败时保留打开的批注供修正。 */
+export type AddSelectionReference = (content: string, comment?: string) => boolean
 
 interface SelectedContent {
   sessionId: string
   text: string
   source: Element
-  left: number
-  top: number
+  ranges: Range[]
+  rect: DOMRect
 }
+
+const REFERENCE_SOURCE = '[data-reference-source]'
+const COMMENT_HIGHLIGHT = 'keiko-reference-anchor'
 
 const EXCLUDED_CONTENT = 'button, [role="button"], input, textarea, summary, [hidden], [aria-hidden="true"], [data-reference-excluded]'
 const BLOCK_TAGS = /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|DD|DIV|DL|DT|FIGCAPTION|FIGURE|FOOTER|H[1-6]|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|TABLE|TBODY|TD|TFOOT|TH|THEAD|TR|UL)$/
@@ -32,25 +39,38 @@ function selectedBodyText(node: Node): string {
   return text
 }
 
-/** 同一条用户消息或助手回复可跨正文片段引用；工具记录与控件不进入引用快照。 */
+/** 仅引用同一条消息或同一份方案的正文；内联批注使用选区快照，不修改源内容。 */
 export function SelectionReferenceMenu({ rootRef, sessionId, onAdd }: {
   rootRef: RefObject<HTMLDivElement | null>
   sessionId: string | null
-  onAdd?: (content: string) => void
+  onAdd?: AddSelectionReference
 }) {
   const [selected, setSelected] = useState<SelectedContent | null>(null)
-  const buttonRef = useRef<HTMLButtonElement>(null)
-  useEffect(() => {
+  const [commentDraft, setCommentDraft] = useState<string | null>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const commentOpen = useRef(false)
+  const close = useCallback(() => {
+    commentOpen.current = false
+    setCommentDraft(null)
     setSelected(null)
+  }, [])
+  const dismiss = useCallback(() => {
+    close()
+    const selection = window.getSelection()
+    if (selection?.anchorNode && rootRef.current?.contains(selection.anchorNode)) selection.removeAllRanges()
+  }, [close, rootRef])
+
+  useEffect(() => {
+    close()
     if (!sessionId || !onAdd) return
     let pointerSelecting = false
     let keyboardSelecting = false
-    const close = () => setSelected(null)
     const update = () => {
-      if (pointerSelecting || keyboardSelecting) return
+      if (pointerSelecting || keyboardSelecting || commentOpen.current) return
       const root = rootRef.current
       const selection = window.getSelection()
-      if (selection?.isCollapsed && document.activeElement === buttonRef.current) return
+      if (selection?.isCollapsed && menuRef.current?.contains(document.activeElement)) return
       if (!root || !selection || selection.isCollapsed || selection.rangeCount !== 1 ||
           root.querySelector('[data-editing-user-message]')) { close(); return }
       const range = selection.getRangeAt(0)
@@ -61,8 +81,10 @@ export function SelectionReferenceMenu({ rootRef, sessionId, onAdd }: {
       const source = messageOf(range.startContainer)
       if (!source || source !== messageOf(range.endContainer) || !root.contains(source)) { close(); return }
       const parts: string[] = []
+      const ranges: Range[] = []
       const rects: DOMRect[] = []
-      for (const body of source.querySelectorAll('[data-reference-source]')) {
+      const bodies = source.matches(REFERENCE_SOURCE) ? [source] : source.querySelectorAll(REFERENCE_SOURCE)
+      for (const body of bodies) {
         if (!range.intersectsNode(body)) continue
         const bodyRange = document.createRange()
         bodyRange.selectNodeContents(body)
@@ -75,21 +97,20 @@ export function SelectionReferenceMenu({ rootRef, sessionId, onAdd }: {
         const text = selectedBodyText(fragment)
         if (!text.trim()) continue
         parts.push(text)
+        ranges.push(portion)
         rects.push(...portion.getClientRects())
       }
       const text = parts.join('\n\n')
       if (!text.trim()) { close(); return }
       const bounds = root.getBoundingClientRect()
       const rect = rects.filter((item) => item.width > 0 && item.height > 0 &&
-        item.bottom > Math.max(0, bounds.top) && item.top < Math.min(window.innerHeight, bounds.bottom)).at(-1)
+        item.bottom > Math.max(0, bounds.top) && item.top < Math.min(window.innerHeight, bounds.bottom) &&
+        item.right > Math.max(0, bounds.left) && item.left < Math.min(window.innerWidth, bounds.right)).at(-1)
       if (!rect) { close(); return }
-      const width = Math.min(164, window.innerWidth - 16)
-      const left = Math.max(8, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 8))
-      const top = Math.max(8, Math.min(rect.top > 52 ? rect.top - 44 : rect.bottom + 8, window.innerHeight - 44))
-      setSelected({ sessionId, text, source, left, top })
+      setSelected({ sessionId, text, source, ranges, rect })
     }
     const pointerdown = (event: PointerEvent) => {
-      if (!event.isPrimary || event.button !== 0 || buttonRef.current?.contains(event.target as Node)) return
+      if (!event.isPrimary || event.button !== 0 || menuRef.current?.contains(event.target as Node)) return
       pointerSelecting = true
       close()
     }
@@ -98,19 +119,26 @@ export function SelectionReferenceMenu({ rootRef, sessionId, onAdd }: {
       pointerSelecting = false
       update()
     }
+    const closeMenuOnly = () => { if (!commentOpen.current) close() }
     const cancelSelection = () => {
       pointerSelecting = false
       keyboardSelecting = false
-      close()
+      closeMenuOnly()
     }
     const keyup = (event: KeyboardEvent) => {
       keyboardSelecting = false
       if (event.key !== 'Escape') update()
     }
     const keydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { cancelSelection(); return }
-      if (event.shiftKey && /^(ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$/.test(event.key) ||
-          (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+      if (event.isComposing || event.keyCode === 229) return
+      if (event.key === 'Escape') {
+        cancelSelection()
+        if (menuRef.current) dismiss()
+        return
+      }
+      if (commentOpen.current) return
+      if ((event.shiftKey && /^(ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$/.test(event.key)) ||
+          ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a')) {
         keyboardSelecting = true
         close()
       }
@@ -121,8 +149,8 @@ export function SelectionReferenceMenu({ rootRef, sessionId, onAdd }: {
     document.addEventListener('pointercancel', cancelSelection)
     document.addEventListener('keyup', keyup)
     document.addEventListener('keydown', keydown)
-    window.addEventListener('scroll', close, true)
-    window.addEventListener('resize', close)
+    window.addEventListener('scroll', closeMenuOnly, true)
+    window.addEventListener('resize', closeMenuOnly)
     window.addEventListener('blur', cancelSelection)
     return () => {
       document.removeEventListener('selectionchange', update)
@@ -131,22 +159,87 @@ export function SelectionReferenceMenu({ rootRef, sessionId, onAdd }: {
       document.removeEventListener('pointercancel', cancelSelection)
       document.removeEventListener('keyup', keyup)
       document.removeEventListener('keydown', keydown)
-      window.removeEventListener('scroll', close, true)
-      window.removeEventListener('resize', close)
+      window.removeEventListener('scroll', closeMenuOnly, true)
+      window.removeEventListener('resize', closeMenuOnly)
       window.removeEventListener('blur', cancelSelection)
     }
-  }, [rootRef, sessionId, onAdd])
+  }, [rootRef, sessionId, onAdd, close, dismiss])
 
-  if (!onAdd || !selected || selected.sessionId !== sessionId) return null
-  return createPortal(<button ref={buttonRef} type="button"
-    className="fixed z-50 flex h-9 w-[164px] max-w-[calc(100vw-16px)] items-center justify-center gap-2 rounded-lg border border-border bg-popover px-3 text-[13px] font-medium text-popover-foreground shadow-md hover:bg-accent"
-    style={{ left: selected.left, top: selected.top }}
-    onPointerDown={(event) => event.preventDefault()}
-    onClick={() => {
-      if (selected.sessionId !== sessionId || !rootRef.current?.contains(selected.source) ||
-          !selected.source.isConnected || rootRef.current.querySelector('[data-editing-user-message]')) { setSelected(null); return }
-      onAdd(selected.text)
-      window.getSelection()?.removeAllRanges()
-      setSelected(null)
-    }}><MessageSquarePlus aria-hidden="true" className="h-4 w-4" />添加到对话</button>, document.body)
+  const commenting = commentDraft !== null
+  useEffect(() => {
+    if (!commenting || !selected) return
+    textareaRef.current?.focus({ preventScroll: true })
+    if (typeof Highlight === 'undefined' || !CSS.highlights) return
+    const highlight = new Highlight(...selected.ranges)
+    CSS.highlights.set(COMMENT_HIGHLIGHT, highlight)
+    return () => {
+      if (CSS.highlights.get(COMMENT_HIGHLIGHT) === highlight) CSS.highlights.delete(COMMENT_HIGHLIGHT)
+    }
+  }, [commenting, selected])
+
+  const root = rootRef.current
+  if (!root || !onAdd || !selected || selected.sessionId !== sessionId) return null
+  const add = (comment?: string) => {
+    if (!root.contains(selected.source) || !selected.source.isConnected || root.querySelector('[data-editing-user-message]')) {
+      dismiss()
+      return
+    }
+    if (onAdd(selected.text, comment)) dismiss()
+  }
+
+  // 窄屏方案位于模态抽屉内，菜单也必须留在抽屉的焦点与点击边界内。
+  const dialog = root.closest<HTMLElement>('[role="dialog"]')
+  const bounds = dialog?.getBoundingClientRect()
+  const originX = (bounds?.left ?? 0) + (dialog?.clientLeft ?? 0)
+  const originY = (bounds?.top ?? 0) + (dialog?.clientTop ?? 0)
+  const availableWidth = dialog?.clientWidth ?? window.innerWidth
+  const availableHeight = dialog?.clientHeight ?? window.innerHeight
+  const width = Math.min(commenting ? 340 : 232, availableWidth - 16)
+  const height = commenting ? 152 : 36
+  const before = selected.rect.top - originY - height - 8
+  const after = selected.rect.bottom - originY + 8
+  const preferredTop = (commenting ? after + height > availableHeight - 8 : before >= 8) ? before : after
+  const style = {
+    width,
+    maxHeight: availableHeight - 16,
+    left: Math.max(8, Math.min(selected.rect.left + selected.rect.width / 2 - originX - width / 2, availableWidth - width - 8)),
+    top: Math.max(8, Math.min(preferredTop, availableHeight - height - 8)),
+  }
+  const className = `${dialog ? 'absolute' : 'fixed'} z-50 rounded-lg border border-border bg-popover text-popover-foreground shadow-md`
+
+  return createPortal(commenting ? (
+    <div ref={menuRef} data-selection-reference-menu="" role="dialog" aria-label="批注" style={style}
+      className={`${className} overflow-y-auto p-2.5`}>
+      <form onSubmit={(event) => {
+        event.preventDefault()
+        const comment = commentDraft.trim()
+        if (comment) add(comment)
+      }}>
+        <p className="mb-2 truncate border-l-2 border-foreground/25 pl-2 text-xs text-muted-foreground">
+          {selected.text.replace(/\s+/g, ' ')}
+        </p>
+        <textarea ref={textareaRef} rows={2} value={commentDraft} aria-label="批注内容" placeholder="写下批注…"
+          className="w-full resize-none rounded-md border bg-muted/40 px-2.5 py-2 text-sm outline-none focus:border-ring"
+          onChange={(event) => setCommentDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+            event.preventDefault()
+            event.currentTarget.form?.requestSubmit()
+          }} />
+        <div className="mt-1.5 flex items-center justify-end gap-2">
+          <Button type="button" size="sm" variant="ghost" onClick={dismiss}>取消</Button>
+          <Button type="submit" size="sm" disabled={!commentDraft.trim()}>确定</Button>
+        </div>
+      </form>
+    </div>
+  ) : (
+    <div ref={menuRef} data-selection-reference-menu="" role="group" aria-label="引用所选文字" style={style}
+      className={`${className} flex h-9 items-center divide-x divide-border overflow-hidden whitespace-nowrap text-xs font-medium`}
+      onPointerDown={(event) => event.preventDefault()}>
+      <button type="button" className="flex h-full flex-1 items-center justify-center gap-1.5 px-2 hover:bg-accent focus-visible:bg-accent"
+        onClick={() => add()}><MessageSquarePlus aria-hidden="true" className="size-4" />引用</button>
+      <button type="button" className="flex h-full flex-1 items-center justify-center gap-1.5 px-2 hover:bg-accent focus-visible:bg-accent"
+        onClick={() => { commentOpen.current = true; setCommentDraft('') }}><MessageSquareText aria-hidden="true" className="size-4" />批注</button>
+    </div>
+  ), dialog ?? document.body)
 }

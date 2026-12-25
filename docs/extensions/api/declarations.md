@@ -356,6 +356,7 @@ type AssignAgentModelInput = UpdateAgentModelInput
 | --- | --- | --- |
 | `id` | `string` |  |
 | `content` | `string` |  |
+| `comment?` | `string &#124; undefined` | 用户针对这段原文补充的反馈，与引用原文和消息正文分开保存。 |
 
 ### ConversationBlock
 

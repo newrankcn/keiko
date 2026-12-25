@@ -1,4 +1,4 @@
-import { useEffect, useMemo, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, type ReactNode } from 'react'
 import type {
   RightSidebarExtensionDescriptor,
   RightSidebarExtensionTab,
@@ -66,6 +66,7 @@ export function RightSidebar({
   renderTabContent,
 }: RightSidebarProps) {
   const host = useClientHost()
+  const sheetContent = useRef<HTMLDivElement>(null)
   useEffect(() => { if (open) host?.visitView('onView:sidebar.right.tab') }, [host, open])
   const contributions = host?.slots.views('sidebar.right.tab') ?? []
   const extensionSignature = JSON.stringify(
@@ -187,7 +188,12 @@ export function RightSidebar({
       }}
     >
       <SheetContent
+        ref={sheetContent}
         side="right"
+        onEscapeKeyDown={(event) => {
+          // 先由选区菜单处理 Escape，取消批注时不关闭整个方案抽屉。
+          if (sheetContent.current?.querySelector('[data-selection-reference-menu]')) event.preventDefault()
+        }}
         className="w-[min(560px,100vw)] gap-0 p-0 sm:max-w-[560px] [&>button]:hidden"
       >
         <SheetTitle className="sr-only">会话详情</SheetTitle>

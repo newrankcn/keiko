@@ -426,7 +426,7 @@ HTTP 创建 Run 的公开输入；来源与执行身份由宿主派生，不允�
 
 ## EditRunRequest
 
-结构与 [StartRunRequest](#startrunrequest) 相同，用于编辑最后一轮用户消息。`input` 必填；省略 `attachmentIds` 或 `references` 保留原值，显式数组替换，空数组清除。正文、图片、引用至少一项非空，引用的 ID、原文、顺序和命令位置参与操作幂等判断。`commandSpans: []` 清除标签；省略时仅原文不变才可保留原位置。
+结构与 [StartRunRequest](#startrunrequest) 相同，用于编辑最后一轮用户消息。`input` 必填；省略 `attachmentIds` 或 `references` 保留原值，显式数组替换，空数组清除。正文、图片、引用至少一项非空，引用的 ID、原文、批注、顺序和命令位置参与操作幂等判断。`commandSpans: []` 清除标签；省略时仅原文不变才可保留原位置。
 
 源码：[EditRunRequest](../../../packages/protocol/src/gateway/index.ts)。
 
@@ -441,9 +441,10 @@ HTTP 创建 Run 的公开输入；来源与执行身份由宿主派生，不允�
 | 字段 | 类型 | 必有 | 说明 |
 | --- | --- | --- | --- |
 | `id` | `string` | 是 | 消息内唯一，匹配 `[a-zA-Z0-9_-]{1,128}` |
-| `content` | `string` | 是 | 非空白原文，保留内部空格、换行和缩进；单段最多 32 KiB UTF-8 |
+| `content` | `string` | 是 | 非空白原文，保留空格、换行和缩进 |
+| `comment` | `string` | 否 | 用户针对这段原文的非空白批注，省略时为普通引用 |
 
-每条消息最多 10 段，合计最多 64 KiB UTF-8；数量与字节限制由 `CONTENT_REFERENCE_LIMITS` 定义。未知字段、非法或重复 ID、空白内容与超限返回 `INVALID_ARGUMENTS`；不截断原文。未提供引用时按空列表读取，非空引用仍受完整 HTTP / IPC JSON 预算限制。引用作为资料附加到模型输入，不提高为系统消息，也不能作为修改记忆或档案的用户授权。
+每条消息最多 10 段，原文和批注共用单段 32 KiB、合计 64 KiB 的 UTF-8 字节限额，由 `CONTENT_REFERENCE_LIMITS` 定义。未知字段、非法或重复 ID、空白原文或批注与超限返回 `INVALID_ARGUMENTS`；不截断内容。未提供引用时按空列表读取，非空引用仍受完整 HTTP / IPC JSON 预算限制。原文作为资料、批注作为用户对原文的反馈附加到模型输入，不提高为系统消息，也不能代替用户授权修改记忆或档案。
 
 源码：[ContentReference](../../../packages/protocol/src/domain/content-reference.ts)。
 

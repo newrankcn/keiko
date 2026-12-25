@@ -180,6 +180,7 @@ export function formatErrorCode(errorCode?: string | null): {
   title: string
   detail: string
   isUnknownOutcome: boolean
+  tone?: 'warning' | 'error'
 } {
   if (!errorCode) {
     return {
@@ -230,6 +231,15 @@ export function formatErrorCode(errorCode?: string | null): {
   }
   if (errorCode === 'EDIT_RANGES_OVERLAP') {
     return { title: '编辑区间重叠', detail: '本次编辑未写入文件。请合并重叠修改，或使用互不重叠的原文区段。', isUnknownOutcome: false }
+  }
+
+  if (errorCode === 'TOOL_ARGUMENT_INVALID') {
+    return {
+      title: '调用参数无效',
+      detail: '本次工具参数未通过校验，未产生副作用；模型可根据错误详情修正参数后重试。',
+      isUnknownOutcome: false,
+      tone: 'warning',
+    }
   }
 
   if (errorCode.includes('TOOL_SKIPPED')) {

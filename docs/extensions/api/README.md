@@ -63,7 +63,7 @@ export interface ListResult<T> {
 | RunHandle | runId、sessionId、status 等受理结果；受理不表示生成已结束 |
 | RunWatchInput | after?: number；只读取 seq 大于给定水位的事件，省略从头读取 |
 | RunEventQuery | after?: number、limit?: number；有界读取持久事件，返回 RunEventPage |
-| ContentReference | id、text；有序纯文本资料，每次最多 10 段、单段 32 KiB、合计 64 KiB |
+| ContentReference | id、content、comment?；有序纯文本资料及可选批注，合计最多 10 段、单段 32 KiB、总计 64 KiB |
 | ConversationQuery | before?: string、limit?: number；按 Run 获取历史展示页 |
 | ConversationSnapshot | sessionId、runs、activeRunId、nextCursor、capabilities、contextUsage、performance、inputQueue、mode |
 | ImageUploadInput | fileName、mimeType、bytes: Uint8Array；图片限制由 attachments.getLimits 返回 |
