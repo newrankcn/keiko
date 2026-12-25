@@ -2,7 +2,7 @@ import type { StateCreator } from 'zustand/vanilla'
 import type { Run, Approval, RunEvent, RunQuestion, SessionMode, SessionTaskGroup, TaskGroupUpdatedEventData, WebReplyStatus } from '@keiko/protocol/domain'
 import { isRunTerminalStatus } from '@keiko/protocol/domain'
 import { reduceConversationEvent } from '@keiko/protocol/gateway'
-import type { SessionPerformance, ConversationContextUsage, ConversationRunView, ConversationSnapshot } from '@keiko/protocol/gateway'
+import type { SessionPerformance, ConversationContextUsage, ConversationRunView, ConversationSnapshotResponse, SessionModelStatisticsResponse } from '@keiko/protocol/gateway'
 import type { AppStore } from '../workspace/app-store.js'
 
 /** 标记已由服务端快照权威投影的视图，终态快照合并时可走 O(1) 引用复用快路径。 */
@@ -145,7 +145,9 @@ export interface RunSlice {
   pendingQuestion: RunQuestion | null
   resetRunState: () => void
   /** 最新页刷新保留已加载历史，并重放快照读取期间到达的新事件。 */
-  applyConversationSnapshot: (snapshot: ConversationSnapshot, replay?: readonly RunEvent[], prepend?: boolean) => void
+  applyConversationSnapshot: (snapshot: ConversationSnapshotResponse, replay?: readonly RunEvent[], prepend?: boolean) => void
+  /** 只更新当前会话的统计数字，配置窗口仍以最新对话快照为准。 */
+  applySessionModelStatistics: (statistics: SessionModelStatisticsResponse) => void
   /** 按顺序批量归并已提交事件，一个动画帧只通知一次订阅方。 */
   applyRunEvents: (events: readonly RunEvent[]) => void
   /** 应用控制面 WS 下发的会话级非 Run 元数据变更（工作模式与当前任务组）。 */
@@ -196,16 +198,31 @@ export const createRunSlice: StateCreator<AppStore, [], [], RunSlice> = (set) =>
     const hasOlder = oldest && previous.some((view) => view.run.createdAt < oldest.createdAt ||
       (view.run.createdAt === oldest.createdAt && view.run.id < oldest.id))
     const overlaps = snapshot.runs.some((view) => previous.some((prior) => prior.run.id === view.run.id))
+    const sameSessionHistory = sameSession && prepend
+    const keepStatistics = sameSession && (prepend || snapshot.statisticsIncluded === false)
+    let contextUsage: ConversationContextUsage | null = snapshot.contextUsage ?? null
+    if (sameSessionHistory) contextUsage = state.contextUsage
+    else if (keepStatistics && state.contextUsage) {
+      contextUsage = !contextUsage || state.contextUsage.contextWindow === contextUsage.contextWindow
+        ? state.contextUsage : { ...state.contextUsage, contextWindow: contextUsage.contextWindow }
+    }
     return { conversationSessionId: snapshot.sessionId, conversationRuns: views,
       ...(snapshot.mode !== undefined && !prepend ? {
         sessions: state.sessions.map((session) => session.id === snapshot.sessionId && session.mode !== snapshot.mode
           ? { ...session, mode: snapshot.mode } : session),
       } : {}),
-      contextUsage: prepend && sameSession ? state.contextUsage : snapshot.contextUsage ?? null,
-      performance: prepend && sameSession ? state.performance : snapshot.performance ?? null,
+      contextUsage,
+      performance: keepStatistics ? state.performance : snapshot.performance ?? null,
       currentTaskGroup,
       conversationCursor: prepend || !hasOlder || !overlaps ? snapshot.nextCursor : state.conversationCursor,
       ...executionState(views) }
+  }),
+  applySessionModelStatistics: (statistics) => set((state) => {
+    if (statistics.sessionId !== state.currentSessionId || statistics.sessionId !== state.conversationSessionId) return state
+    return {
+      contextUsage: { ...statistics.contextUsage, contextWindow: state.contextUsage?.contextWindow ?? null },
+      performance: statistics.performance,
+    }
   }),
   applyRunEvents: (events) => set((state) => {
     if (state.conversationSessionId !== state.currentSessionId || !events.length) return state

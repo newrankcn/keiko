@@ -359,6 +359,7 @@ data / 行为说明：`200 OK`，返回 `{ messages: SessionMessageView[] }`；�
 | path | `sessionId` | `string` | 是 | 所属会话 ID |
 | query | `limit` | `integer` | 否 | 按Run计数，默认20，1～100 |
 | query | `before` | `string` | 否 | 上页nextCursor，省略取最新页 |
+| query | `includeStatistics` | `true` \| `false` | 否 | 默认 `true`；传 `false` 跳过观测聚合，仍返回配置窗口 |
 | body | `—` | `—` | 否 | 无请求体 |
 
 **响应字段**
@@ -367,7 +368,7 @@ data / 行为说明：`200 OK`，返回 `{ messages: SessionMessageView[] }`；�
 | --- | --- | --- | --- |
 | `code` | number | 是 | 成功固定为 0；失败为[数字业务码](./errors.md) |
 | `msg` | string | 是 | 成功为 success；错误时为可读说明 |
-| `data` | `ConversationSnapshot` | 是 | [ConversationSnapshot](./schemas.md#conversationsnapshot) |
+| `data` | `ConversationSnapshotResponse` | 是 | HTTP 对话快照；基础字段见 [ConversationSnapshot](./schemas.md#conversationsnapshot) |
 | `data.sessionId` | `string` | 是 | 所属会话 ID  |
 | `data.mode` | `"normal" \| "plan"` | 是 | 当前会话模式，用于校准输入区 |
 | `data.runs` | `readonly ConversationRunView[]` | 是 | 业务字段 [ConversationRunView](./schemas.md#conversationrunview) |
@@ -376,6 +377,7 @@ data / 行为说明：`200 OK`，返回 `{ messages: SessionMessageView[] }`；�
 | `data.inputQueue` | `SessionInputSnapshot` | 是 | 同一读事务捕获的当前输入队列 |
 | `data.nextCursor` | `string \| null` | 是 | 下一页或续读游标；null 表示无后续页  |
 | `data.capabilities` | `SessionCapabilities` | 是 | 能力或入口权限，具体值见类型列 [SessionCapabilities](./schemas.md#sessioncapabilities) |
+| `data.statisticsIncluded` | `false` | 否 | 仅跳过统计聚合时返回；此时空值不代表真实无样本，不能覆盖客户端已有统计 |
 | `data.contextUsage` | `ConversationContextUsage` | 是 | 业务字段 [ConversationContextUsage](./schemas.md#conversationcontextusage) |
 | `data.performance` | `SessionPerformance` | 是 | 业务字段 [SessionPerformance](./schemas.md#sessionperformance) |
 
@@ -390,7 +392,7 @@ Gateway 能力标识为 `conversation-history`。
 - `tools` 只投影展示所需的调用 ID、父调用 ID、名称、参数、真实状态、文本结果和时间，不附带凭据、MCP 运行身份或扩展依赖。已有真实子调用且结果为成功的 Code Mode 父脚本不返回，子调用提升为独立展示项（`parentToolCallId: null`），并在原脚本展示块的位置展开。活跃或异常的父脚本仍保留身份及已记录状态，等待后续 SSE 或供展开查看；没有子调用的脚本仍返回自身输出和状态。响应中的 `messages` 同时移除这些父脚本的工具调用参数及工具结果消息，避免重复传输脚本源码和聚合输出。这里只裁剪对话响应，持久化消息、执行记录、审批和原始 SSE 不变，工具返回不作为独立助手正文。
 - 客户端应用快照后，从活跃 Run 的 `lastEventSeq` 之后订阅 SSE。刷新期间缓存新事件，应用快照后只重放水位之后的事件；`message.committed` 携带已提交助手 Message、`tool.finished` 携带白名单 ToolResult，直接更新正式内容。快照已省略父脚本时，后续 SSE 子调用接续为独立展示项；原始 SSE 仍可能携带父脚本事件，客户端继续按子调用优先的规则展示。终态只作展示，查看历史不会恢复执行。
 
-`contextUsage` 与 `performance` 由 Telemetry Worker 从当前 Session 保留期内的模型 Span 聚合，不受 `limit` 或 `before` 影响。统计在业务快照事务之外读取，允许观察缺失、延迟及清理，不保证与消息提交同一时点；观察故障不阻断历史读取。
+`contextUsage` 与 `performance` 由 Telemetry Worker 从当前 Session 保留期内的模型 Span 聚合，不受 `limit` 或 `before` 影响。统计在业务快照事务之外读取，允许观察缺失、延迟及清理，不保证与消息提交同一时点；观察故障不阻断历史读取。指定 `includeStatistics=false` 后不调用 Worker，保留响应结构及 `contextUsage.contextWindow`，其余统计按空值返回。需要单独更新数字时，使用[会话模型统计接口](#会话模型统计)。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -405,13 +407,37 @@ Gateway 能力标识为 `conversation-history`。
 
 `performance` 仅取保留期内**最近 20 次**有效成功普通请求（`keiko.model.request`，按开始时间倒序）：`averageFirstTokenMs` 为该窗口内有效首段延迟均值，从实际模型流调用开始计时，不要求提供 Token 用量；`tokensPerSecond` 为该窗口内同一批有效样本的累计输出 Token / 同一批调用的累计请求秒数（端到端请求耗时）。两项在该窗口内分别筛选，失败、中止、未结束、压缩和后台标题请求不计，无有效样本时为 null。统计跨 Run、跨模型，但仅覆盖仍保留的观察；关闭采集后不再增加新样本，清除、到期或丢失观察会减少统计，不回填历史调用表。`contextUsage` 仍保持保留期内累计语义。见 [Trace API](./traces.md)。
 
-Desktop 右上角以圆环和百分比展示上下文使用率，悬停、聚焦或点击可查看统计浮层。使用率为最近有效 `contextTokens / contextWindow`；切换模型后按当前配置窗口计算，仅供参考。未设置窗口时显示“不限制”，不计算百分比、不启用自动压缩。有上限时可显示超过 100% 的比例，圆环最多填满一圈。近期缓存率为 `totalCacheReadTokens / totalInputTokens`，按同一批有效样本的 Token 总量计算，不平均各次调用的百分比；没有有效计量或累计输入为 0 时显示未知。输入框右下角的首 token 平均与平均速度仍为会话级统计，不因切换模型清空。模型保存成功、消息发送、压缩完成、Run 终态及手动刷新时更新统计，不为每次模型请求额外刷新。切换会话清空旧统计，加载历史不覆盖最新统计。
+Desktop 右上角以圆环和百分比展示上下文使用率，悬停、聚焦或点击可查看统计浮层。使用率为最近有效 `contextTokens / contextWindow`；切换模型后按当前配置窗口计算，仅供参考。未设置窗口时显示“不限制”，不计算百分比、不启用自动压缩。有上限时可显示超过 100% 的比例，圆环最多填满一圈。近期缓存率为 `totalCacheReadTokens / totalInputTokens`，按同一批有效样本的 Token 总量计算，不平均各次调用的百分比；没有有效计量或累计输入为 0 时显示未知。输入框右下角的首 token 平均与平均速度仍为会话级统计，不因切换模型清空。切换会话清空旧统计，加载历史不覆盖当前统计或窗口。更新频率见[会话模型统计](#会话模型统计)。
 
 Desktop 默认折叠思考和工具过程，正文支持安全 Markdown、表格与代码块及回复复制。任务执行期间仍禁用输入；发送失败保留原输入，相同提交重试沿用幂等键。上滚停止输出跟随，加载更早历史保持当前阅读位置。空闲会话不定时轮询；进入或切换会话、相关操作、窗口重新聚焦、页面恢复可见及主动刷新时同步快照，以发现其他客户端和渠道产生的新任务。活动 Run 通过 SSE 接收增量和已提交正文，终态及重连以快照校准。
 
 Web 按一个 Run 展示一轮用户输入与助手回复。显式继续保留原 `runId`，正文、部分回复和工具过程原位追加；编辑覆盖该轮原文并删除旧输出。状态和回复操作取当前 Run，不需要跨 Run 归组或额外补页。
 
 连续工具、技能和思考摘要按原顺序收进默认折叠的过程组。正文和用户交互保持原位置。已关联 `toolCallId` 的技能在对应 `read` 行标注技能名，保留原调用详情；显式加载及旧的无关联事件留在组内原位置，不记为一次调用。折叠标题显示当前工具状态或汇总已完成动作，如“读取了技能，运行了 2 条命令”。右侧统计实际展示且去重的调用次数；单次调用直接展示工具记录。脚本已有真实子调用时以子调用展示，不重复计入纯包装；父脚本自身有异常时保留对应行及状态，不解析脚本推测操作。调用行展示目标摘要与已记录的执行耗时，参数放在二级展开中；运行期间显示本次页面观察后的近似等待时间，不把缺失耗时补为零。参数生成过程不展示、不统计字符数，不计入调用次数；完整 assistant 响应提交后才展示工具步骤。审批、失败及结果未知保持独立文案，子调用的审批或异常也会提示在折叠入口。展示不触发工具执行或重放。
+
+## 会话模型统计
+
+| 项目 | 内容 |
+| --- | --- |
+| path | `/v1/sessions/:sessionId/model-statistics` |
+| method | `GET` |
+| 鉴权 | Bearer Token，沿用对话快照的会话读取规则 |
+| 成功 HTTP 状态 | 200 |
+| request body/params | path：`sessionId`（必填，URL 编码）；无查询参数或请求体 |
+| response body | `{ code: 0, data, msg: "success" }`；响应设置 `Cache-Control: no-store` |
+
+| 字段 | 类型 | 必返 | 说明 |
+| --- | --- | --- | --- |
+| `code` | `number` | 是 | 成功为 0，失败为[数字业务码](./errors.md) |
+| `msg` | `string` | 是 | 成功为 success，失败为可读说明 |
+| `data` | [`SessionModelStatisticsResponse`](./schemas.md#sessionmodelstatisticsresponse) | 是 | 会话归属与观测聚合结果 |
+| `data.sessionId` | `string` | 是 | 所属会话 ID；Agent 由服务端根据会话判定 |
+| `data.contextUsage` | `Omit<ConversationContextUsage, 'contextWindow'>` | 是 | 和对话快照采用同一统计口径，不含配置窗口 |
+| `data.performance` | [`SessionPerformance`](./schemas.md#sessionperformance) | 是 | 会话首段耗时与平均速度 |
+
+- 不读取消息、工具或 Run 历史。合并待写与已落盘的已结束模型 Span，不等待导出周期。真实无有效样本返回 `200`，用量与性能保持未知，请求数为已取得的样本数（无样本为 `0`）。会话不存在返回 `404 SESSION_NOT_FOUND`；观测繁忙或不可用分别返回 `503 TELEMETRY_BUSY` 或 `503 TELEMETRY_UNAVAILABLE`。关闭采集不影响读取仍保留的样本。
+- Web 首屏先用对话快照的统计。没有有效用量或性能数值时，第一次成功模型请求结束或成功压缩触发一次快读；即使返回空结果也不逐个事件快读。普通模型请求结束（含失败）和成功压缩仅标记统计待更新，运行中常规查询的启动间隔至少 30 秒。没有变化不轮询，模型开始、流式增量与普通工具完成不触发查询。
+- Run 终态、手动刷新和重连时校准最新统计，不等满 30 秒。在途只允许一次查询，期间的新结束事件合并补读，重连重放不重复查询。暂态失败保留上次成功值并有限重试；常规重试同样受 30 秒约束。首次快照之后，支持该接口的客户端用 `includeStatistics=false` 跳过快照聚合，模型配置窗口仍从最新快照读取；旧 Gateway 回退到原快照策略。
 
 ## 会话诊断导出
 

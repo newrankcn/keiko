@@ -134,9 +134,10 @@ import type {
   SessionSummaryItem,
   SessionMessageView,
   TelemetryTracePage, TelemetrySpanPage, TelemetryEventPage, TelemetryQuery, TelemetryStatus,
-  ConversationSnapshot,
-  ConversationPageInput,
+  ConversationSnapshotInput,
+  ConversationSnapshotResponse,
   SessionDiagnosticPage,
+  SessionModelStatisticsResponse,
   MemoryRecallAudit, RecallGetInput, MemoryFragment, HistorySearchInput, HistoryGetInput, HistorySearchResult, HistoryFragment, RecallSearchInput, RecallSearchResult, MemoryExplainInput, MemoryExplanation, CreateCurationInput, ApplyCurationInput, CurationJobSummary, CurationPreview, CurationControlSummary,
   MemoryInfo,
   MemoryDocument,
@@ -1529,11 +1530,17 @@ export class KeikoGatewayClient {
   clearSystemTraces(): Promise<void> { return this.request('/v1/system/traces', { method: 'DELETE' }) }
 
   /** 读取事务一致的对话快照；before 仅接受同一 Session 返回的 nextCursor。 */
-  getConversation(sessionId: string, input: ConversationPageInput = {}, signal?: AbortSignal): Promise<ConversationSnapshot> {
+  getConversation(sessionId: string, input: ConversationSnapshotInput = {}, signal?: AbortSignal): Promise<ConversationSnapshotResponse> {
     const query = new URLSearchParams()
     if (input.before !== undefined) query.set('before', input.before)
     if (input.limit !== undefined) query.set('limit', String(input.limit))
+    if (input.includeStatistics !== undefined) query.set('includeStatistics', String(input.includeStatistics))
     return this.request(`/v1/sessions/${encodeURIComponent(sessionId)}/conversation?${query.toString()}`, { signal })
+  }
+
+  /** 单独读取会话统计；观测繁忙或不可用时返回可区分的 Gateway 错误。 */
+  getSessionModelStatistics(sessionId: string, signal?: AbortSignal): Promise<SessionModelStatisticsResponse> {
+    return this.request(`/v1/sessions/${encodeURIComponent(sessionId)}/model-statistics`, { signal })
   }
 
   /** 分页读取当前会话的诊断记录，按 Run 创建顺序组装 JSON。任一页失败则不返回文件。 */

@@ -83,8 +83,8 @@ export class SystemTelemetry implements TelemetryPort, TraceQueryPort {
     return this.read(() => this.eventPage(traceId, spanId, after, limit))
   }
 
-  /** 统计按会话聚合；观察降级、读通道繁忙或从未建库时均不阻断会话查询。 */
-  async sessionStatistics(agentId: string, sessionId: string): Promise<SessionModelStatistics> {
+  /** 严格读取区分观察忙态与真实空样本；对话快照和扩展仍默认使用降级结果。 */
+  async sessionStatistics(agentId: string, sessionId: string, { throwOnError = false } = {}): Promise<SessionModelStatistics> {
     try {
       return await this.read(async () => {
         await this.store.start()
@@ -94,7 +94,11 @@ export class SystemTelemetry implements TelemetryPort, TraceQueryPort {
           ['keiko.model.request', 'keiko.model.compaction'].includes(span.name))
         return this.store.request<SessionModelStatistics>('sessionStatistics', { agentId, sessionId, memory })
       })
-    } catch { return emptyModelStatistics() }
+    } catch (cause) {
+      if (!throwOnError) return emptyModelStatistics()
+      if ((cause as { code?: unknown } | null)?.code === 'TELEMETRY_BUSY') throw cause
+      throw Object.assign(new Error('TELEMETRY_UNAVAILABLE', { cause }), { code: 'TELEMETRY_UNAVAILABLE' })
+    }
   }
 
   private async read<T>(operation: () => Promise<T>): Promise<T> {

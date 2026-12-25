@@ -1,4 +1,4 @@
-import type { SessionPerformance } from '../domain/trace.js'
+import type { SessionModelStatistics, SessionPerformance } from '../domain/trace.js'
 export type { ConversationContextUsage } from '../domain/session.js'
 import { assertRunExecutionSessionBinding, isRunTerminalStatus } from '../domain/session.js'
 import type { ConversationContextUsage, Message, Run, RunExecutionSnapshot, Session } from '../domain/session.js'
@@ -68,6 +68,16 @@ export interface ConversationPageInput {
   limit?: number
 }
 
+/** HTTP 对话快照可跳过会话统计聚合，仍返回当前配置的上下文窗口。 */
+export interface ConversationSnapshotInput extends ConversationPageInput {
+  includeStatistics?: boolean
+}
+
+/** 单独读取的会话统计，不附带配置窗口、对话历史或执行状态。 */
+export interface SessionModelStatisticsResponse extends SessionModelStatistics {
+  sessionId: string
+}
+
 /** 同一 Agent 库读事务捕获的对话页；runs 按创建顺序排列。 */
 export interface ConversationSnapshot {
   sessionId: string
@@ -84,6 +94,11 @@ export interface ConversationSnapshot {
   inputQueue: import('../domain/session-input.js').SessionInputSnapshot
   /** 当前会话优先展示的任务组（active 优先，否则最近 paused，否则 null）。 */
   currentTaskGroup: import('../domain/todo.js').SessionTaskGroup | null
+}
+
+/** HTTP 快照的统计投影标记；旧响应不带此标记，沿用原统计语义。 */
+export interface ConversationSnapshotResponse extends ConversationSnapshot {
+  statisticsIncluded?: false
 }
 
 /** 一轮诊断记录。工具保留 Code Mode 父子关系及已记录的授权结果。 */

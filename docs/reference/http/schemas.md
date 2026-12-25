@@ -699,6 +699,8 @@ Run 操作的即时状态快照，不等待后台执行结束。
 
 关联类型：[SessionCapabilities](#sessioncapabilities)、[Run](#run)、[ConversationRunView](#conversationrunview)、[ConversationContextUsage](#conversationcontextusage)、[SessionPerformance](#sessionperformance)。
 
+HTTP 的 `ConversationSnapshotResponse` 在显式跳过聚合时附带 `statisticsIncluded: false`；保留配置窗口及原字段结构，空值不能覆盖客户端已有统计。Extension 的 `ConversationSnapshot` 不变。
+
 源码：[ConversationSnapshot](../../../packages/protocol/src/gateway/conversation.ts)。
 
 ## ConversationRunView
@@ -1658,6 +1660,18 @@ Trace 为可重建观察摘要，不代表 Run 的业务状态。
 | `tokensPerSecond` | `number \| null` | 是 | 最近 20 次有效样本中有效成功普通调用的累计输出 token / 同一批调用的累计请求秒数（端到端请求耗时）；缺少用量或有效请求耗时的调用跳过，无有效样本为 null |
 
 源码：[SessionPerformance](../../../packages/protocol/src/domain/trace.ts)。
+
+## SessionModelStatisticsResponse
+
+独立的会话模型观察聚合，不含消息、工具历史或配置窗口。无样本与不可用的响应语义见[会话模型统计](./sessions.md#会话模型统计)。
+
+| 字段 | 类型 | 必有 | 说明 |
+| --- | --- | --- | --- |
+| `sessionId` | `string` | 是 | 所属会话 ID |
+| `contextUsage` | `Omit<ConversationContextUsage, 'contextWindow'>` | 是 | 复用[上下文统计字段](#conversationcontextusage)，不含配置窗口 |
+| `performance` | `SessionPerformance` | 是 | 复用[会话性能](#sessionperformance) |
+
+源码：[SessionModelStatisticsResponse](../../../packages/protocol/src/gateway/conversation.ts)。
 
 ## ExtensionListResponse
 

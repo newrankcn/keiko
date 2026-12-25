@@ -1,9 +1,10 @@
-import type { RunEvent, SessionInputSnapshot } from '@keiko/protocol/domain'
+import type { ModelRequestFinishedEventData, RunEvent, SessionInputSnapshot } from '@keiko/protocol/domain'
 import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
-import type { ConversationSnapshot, SessionCapabilities } from '@keiko/protocol/gateway'
+import type { ConversationSnapshotInput, SessionCapabilities } from '@keiko/protocol/gateway'
 import { getConversation, isGatewayAuthenticationError, subscribeSessionEvents } from '../gateway/api.js'
 import { appStore } from '../workspace/app-store.js'
 import { createRunEventBatcher } from './run-event-batcher.js'
+import { createSessionModelStatisticsRefresh } from './session-model-statistics.js'
 
 export const IDLE_CONVERSATION = {
   isLoading: false,
@@ -32,6 +33,8 @@ const STRUCTURAL_OR_TERMINAL_EVENTS = new Set<RunEvent['type']>([
 export interface ConversationRefreshOptions {
   /** 仅拉取最近 2 轮增量快照；无重叠时自动回退至默认 20 轮全页拉取，保证不产生历史空洞。 */
   incremental?: boolean
+  /** 用户主动刷新时一并校准独立统计；业务快照刷新不重复查询。 */
+  refreshStatistics?: boolean
 }
 
 const INCREMENTAL_SNAPSHOT_LIMIT = 2
@@ -87,6 +90,9 @@ export function createConversationModel(
   let retryAttempt = 0
   let scheduledRefreshMode: 'full' | 'incremental' | null = null
   let historyLoading = false
+  let initialSnapshotApplied = false
+  let reconnecting = false
+  let statisticsReplayThrough: bigint | null = null
   let unsubscribeStream: (() => void) | null = null
   let observedQueueActiveRunId: string | null | undefined
   let observedQueueLatestRunId: string | null | undefined
@@ -106,11 +112,28 @@ export function createConversationModel(
     retryTimer = setTimeout(() => {
       retryTimer = null
       if (!isCurrent() || unsubscribeStream) return
-      void refresh({ incremental: false }).catch(() => undefined)
+      void refreshSnapshot({ incremental: false }).catch(() => undefined)
     }, delayMs)
   }
 
   const isCurrent = () => !disposed && appStore.getState().currentSessionId === selectedId
+  const statistics = createSessionModelStatisticsRefresh(selectedId, requests.signal, isCurrent, onAuthError)
+  const statisticsOption = (): Pick<ConversationSnapshotInput, 'includeStatistics'> =>
+    initialSnapshotApplied && !statistics.usesSnapshotFallback() ? { includeStatistics: false } : {}
+
+  const observeStatisticsEvent = (event: RunEvent & { recordId: string }) => {
+    const finishedRun = event.type === 'run.completed' || event.type === 'run.failed' || event.type === 'run.cancelled'
+    if (!finishedRun && event.type !== 'model.request_finished' && event.type !== 'context.compacted') return
+    // 重连校准已覆盖首帧水位内的样本；再重放这些终态不重复查询。
+    if (reconnecting || (statisticsReplayThrough !== null && /^\d{1,19}$/.test(event.recordId) &&
+        BigInt(event.recordId) <= statisticsReplayThrough)) return
+    if (finishedRun) statistics.calibrate()
+    else if (event.type === 'context.compacted') statistics.markChanged(true)
+    else {
+      const result = event.data as ModelRequestFinishedEventData
+      statistics.markChanged(result?.errorCode === null && result.finishReason !== 'error' && result.finishReason !== 'aborted')
+    }
+  }
 
   const acceptInputSnapshot = (snapshot: SessionInputSnapshot): boolean => {
     if (disposed || snapshot.sessionId !== selectedId) return false
@@ -134,7 +157,7 @@ export function createConversationModel(
       const mode = scheduledRefreshMode ?? 'full'
       refreshTimer = null
       scheduledRefreshMode = null
-      void refresh({ incremental: mode === 'incremental' }).catch(() => undefined)
+      void refreshSnapshot({ incremental: mode === 'incremental' }).catch(() => undefined)
     }, 80)
   }
 
@@ -144,6 +167,11 @@ export function createConversationModel(
       afterId,
       onSnapshot: (snapshot) => {
         if (!isCurrent()) return
+        if (reconnecting) {
+          reconnecting = false
+          statisticsReplayThrough = /^\d{1,19}$/.test(snapshot.latestRecordId) ? BigInt(snapshot.latestRecordId) : null
+          statistics.calibrate(true)
+        }
         set({ error: null, inputQueueError: null })
         onCapabilities(selectedId, snapshot.capabilities)
         appStore.getState().applySessionState(selectedId, {
@@ -167,7 +195,8 @@ export function createConversationModel(
         const knownRun = state.conversationSessionId === selectedId &&
           state.conversationRuns.some((view) => view.run.id === event.runId)
         batcher.push(event)
-        if (!knownRun || STRUCTURAL_OR_TERMINAL_EVENTS.has(event.type)) {
+        observeStatisticsEvent(event)
+        if ((!knownRun && event.type !== 'model.request_finished') || STRUCTURAL_OR_TERMINAL_EVENTS.has(event.type)) {
           scheduleRefresh(true)
         }
       },
@@ -203,6 +232,7 @@ export function createConversationModel(
       onDeleted: () => {
         if (disposed) return
         unsubscribeStream = null
+        close()
         appStore.getState().removeSession(selectedId)
       },
       onDisconnected: (cause) => {
@@ -211,6 +241,7 @@ export function createConversationModel(
       },
       onReconnected: () => {
         if (!isCurrent()) return
+        reconnecting = true
         set({ error: null, inputQueueError: null })
         scheduleRefresh(false)
       },
@@ -224,7 +255,7 @@ export function createConversationModel(
     })
   }
 
-  const refresh = (options?: ConversationRefreshOptions): Promise<void> => {
+  const refreshSnapshot = (options?: ConversationRefreshOptions): Promise<void> => {
     if (!isCurrent()) return Promise.resolve()
     const requestedMode: 'full' | 'incremental' = options?.incremental ? 'incremental' : 'full'
     if (pendingRefresh) {
@@ -250,11 +281,11 @@ export function createConversationModel(
           const stateBefore = appStore.getState()
           const hasExistingRuns = stateBefore.conversationSessionId === selectedId && stateBefore.conversationRuns.length > 0
           const useIncremental = mode === 'incremental' && hasExistingRuns
-          let snapshot: ConversationSnapshot = await getConversation(
-            selectedId,
-            useIncremental ? { limit: INCREMENTAL_SNAPSHOT_LIMIT } : {},
-            requests.signal,
-          )
+          const startedAt = performance.now()
+          let snapshot = await getConversation(selectedId, {
+            ...statisticsOption(),
+            ...(useIncremental ? { limit: INCREMENTAL_SNAPSHOT_LIMIT } : {}),
+          }, requests.signal)
           if (!isCurrent()) return
           // 增量页与当前已知 Run 无任何交集时（例如离线期间新增多轮），自动补拉完整一页避免历史空洞。
           if (useIncremental && snapshot.runs.length > 0) {
@@ -264,12 +295,16 @@ export function createConversationModel(
             const knownIds = new Set(currentRuns.map((view) => view.run.id))
             const overlaps = snapshot.runs.some((view) => knownIds.has(view.run.id))
             if (!overlaps) {
-              snapshot = await getConversation(selectedId, {}, requests.signal)
+              snapshot = await getConversation(selectedId, statisticsOption(), requests.signal)
               if (!isCurrent()) return
             }
           }
           batcher.flush()
           appStore.getState().applyConversationSnapshot(snapshot, buffer ?? [])
+          if (!initialSnapshotApplied) {
+            initialSnapshotApplied = true
+            statistics.seed(startedAt)
+          }
           buffer = null
           onCapabilities(selectedId, snapshot.capabilities)
           if (snapshot.inputQueue) {
@@ -329,7 +364,7 @@ export function createConversationModel(
     historyLoading = true
     setIsLoadingHistory(true)
     try {
-      const snapshot = await getConversation(selectedId, { before: cursor }, requests.signal)
+      const snapshot = await getConversation(selectedId, { ...statisticsOption(), before: cursor }, requests.signal)
       if (!isCurrent() || appStore.getState().conversationCursor !== cursor) return
       appStore.getState().applyConversationSnapshot(snapshot, [], true)
       setError(null)
@@ -342,24 +377,31 @@ export function createConversationModel(
     }
   }
 
-  void refresh().catch(() => undefined)
+  function close() {
+    if (disposed) return
+    disposed = true
+    requests.abort()
+    statistics.close()
+    unsubscribeStream?.()
+    unsubscribeStream = null
+    batcher.cancel()
+    if (refreshTimer !== null) clearTimeout(refreshTimer)
+    clearRetryTimer()
+    listeners.clear()
+  }
+
+  void refreshSnapshot().catch(() => undefined)
 
   return {
     sessionId: selectedId,
-    refresh,
+    refresh: (options?: ConversationRefreshOptions) => {
+      if (initialSnapshotApplied && options?.refreshStatistics) statistics.calibrate()
+      return refreshSnapshot(options)
+    },
     loadOlder,
     acceptInputSnapshot,
     getSnapshot: () => status,
     subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener) },
-    close: () => {
-      disposed = true
-      requests.abort()
-      unsubscribeStream?.()
-      unsubscribeStream = null
-      batcher.cancel()
-      if (refreshTimer !== null) clearTimeout(refreshTimer)
-      clearRetryTimer()
-      listeners.clear()
-    },
+    close,
   }
 }

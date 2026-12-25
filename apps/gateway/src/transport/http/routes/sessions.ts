@@ -1,9 +1,10 @@
 import { updateSessionSettings } from '../../../infrastructure/session-update.js'
+import { emptyModelStatistics } from '../../../infrastructure/telemetry/model-statistics.js'
 import { parseIfMatch, setEntityTag } from '../concurrency.js'
 import { createLocalSession } from '../../../infrastructure/session-creation.js'
 import { principalHasPermission } from '../../../infrastructure/rbac/auth-service.js'
 import { readKeikoVersion } from '../../../infrastructure/keiko-version.js'
-import { GATEWAY_ERROR_CODES, gatewaySuccess, type SessionDiagnosticPage, type SessionDiagnosticRun } from '@keiko/protocol/gateway'
+import { GATEWAY_ERROR_CODES, gatewaySuccess, type ConversationSnapshotResponse, type SessionDiagnosticPage, type SessionDiagnosticRun, type SessionModelStatisticsResponse } from '@keiko/protocol/gateway'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import {
   normalizeAgentId,
@@ -39,7 +40,7 @@ export function registerSessionRoutes(
     store: SessionStore
     agentConfig: AgentConfig
     agents?: AgentCatalog
-    telemetry?: TraceQueryPort
+    telemetry?: Pick<TraceQueryPort, 'sessionStatistics'>
   },
 ): void {
   const { store } = dependencies
@@ -227,18 +228,33 @@ export function registerSessionRoutes(
     return snapshot
   }
 
-  app.get('/v1/sessions/:sessionId/conversation', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply) => {
+  app.get('/v1/sessions/:sessionId/conversation', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply): Promise<ConversationSnapshotResponse> => {
     reply.header('Cache-Control', 'no-store')
+    const { includeStatistics } = request.query as { includeStatistics?: unknown }
+    if (includeStatistics !== undefined && includeStatistics !== 'true' && includeStatistics !== 'false') {
+      throw Object.assign(new Error('includeStatistics must be true or false'), { code: 'INVALID_ARGUMENTS' })
+    }
     const snapshot = await readConversationPage(request)
-    const sessionId = snapshot.session.id
-    const statistics = await dependencies.telemetry?.sessionStatistics(snapshot.session.agentId, sessionId)
-    const contextUsage = { contextTokens: null, measurement: null, inputTokens: null, cacheReadTokens: null,
-      cacheWriteTokens: null, totalInputTokens: null, totalCacheReadTokens: null, modelCalls: 0,
-      ...statistics?.contextUsage, contextWindow: snapshot.contextWindow }
-    const performance = statistics?.performance ?? { averageFirstTokenMs: null, tokensPerSecond: null }
+    const { id: sessionId, agentId } = snapshot.session
+    const skipStatistics = includeStatistics === 'false'
+    const statistics = (skipStatistics ? undefined : await dependencies.telemetry?.sessionStatistics(agentId, sessionId))
+      ?? emptyModelStatistics()
     return { sessionId, mode: snapshot.session.mode, runs: snapshot.runs.map((source) => projectConversationRun(source, snapshot.session)),
-      activeRunId: snapshot.activeRunId, latestRecordId: snapshot.latestRecordId ?? '0', inputQueue: snapshot.inputQueue, currentTaskGroup: snapshot.currentTaskGroup, nextCursor: snapshot.nextCursor, contextUsage, performance,
+      activeRunId: snapshot.activeRunId, latestRecordId: snapshot.latestRecordId ?? '0', inputQueue: snapshot.inputQueue, currentTaskGroup: snapshot.currentTaskGroup, nextCursor: snapshot.nextCursor,
+      ...(skipStatistics ? { statisticsIncluded: false } : {}),
+      contextUsage: { ...statistics.contextUsage, contextWindow: snapshot.contextWindow }, performance: statistics.performance,
       capabilities: capabilities(snapshot.session) }
+  })
+
+  /** 只定位 Session 归属，不构建历史快照；观察故障作为可重试错误返回。 */
+  app.get('/v1/sessions/:sessionId/model-statistics', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply): Promise<SessionModelStatisticsResponse> => {
+    reply.header('Cache-Control', 'no-store')
+    const { sessionId } = request.params as { sessionId: string }
+    const session = await store.getSession(sessionId)
+    if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
+    if (!dependencies.telemetry) throw Object.assign(new Error('TELEMETRY_UNAVAILABLE'), { code: 'TELEMETRY_UNAVAILABLE' })
+    const statistics = await dependencies.telemetry.sessionStatistics(session.agentId, session.id, { throwOnError: true })
+    return { sessionId: session.id, ...statistics }
   })
 
   app.get('/v1/sessions/:sessionId/diagnostics', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply: FastifyReply): Promise<SessionDiagnosticPage> => {

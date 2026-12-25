@@ -677,6 +677,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     () => refreshConversation({ incremental: true }),
     [refreshConversation],
   )
+  const refreshConversationManually = useCallback(
+    () => refreshConversation({ refreshStatistics: true }),
+    [refreshConversation],
+  )
   const refreshSessionData = useCallback(async () => {
     await Promise.all([refreshConversation(), refreshSessions(true)])
   }, [refreshConversation, refreshSessions])
@@ -687,8 +691,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const handleRefreshGateway = useCallback(() => {
     setWorkspaceBusyReason(null)
     void initGatewayData({ verifyGateway: true })
-    void refreshConversation().catch(() => undefined)
-  }, [initGatewayData, refreshConversation])
+    void refreshConversationManually().catch(() => undefined)
+  }, [initGatewayData, refreshConversationManually])
   // 实施不入队：需要已加载、可直接发送且没有在途输入的本地会话。
   const queueInputs = channelQueue || hasQueuedInputs || Boolean(inputQueue.snapshot?.activeRunId) ||
     Boolean(activeRun && !isRunTerminalStatus(activeRun.status))
@@ -1385,7 +1389,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
           key={currentSession?.id ?? 'draft'} props={{
             sessionId: currentSession?.id ?? null, loading: conversation.isLoading,
             loadingHistory: conversation.isLoadingHistory, error: conversation.error,
-            onLoadHistory: conversation.loadOlder, onRefresh: conversation.refresh,
+            onLoadHistory: conversation.loadOlder, onRefresh: refreshConversationManually,
           }} />
       }
       if (!gitDirectory || !effectiveAgent) {

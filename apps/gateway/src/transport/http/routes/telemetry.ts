@@ -7,7 +7,9 @@ export function registerTelemetryRoutes(app: FastifyInstance, telemetry: Telemet
   const spans = new WeakMap<object, TelemetrySpanHandle>()
   app.addHook('onRequest', (request, _reply, done) => {
     const path = gatewayRoutePath(request) ?? ''
-    if (!path.startsWith('/v1/') || path === '/v1/gateway/status' || request.routeOptions.config.publicExtensionAsset || /^\/v1\/system\/(?:telemetry|traces)(?:\/|$)/.test(path) || /^\/v1\/runs\/[^/]+\/traces$/.test(path)) { done(); return }
+    if (!path.startsWith('/v1/') || path === '/v1/gateway/status' || request.routeOptions.config.publicExtensionAsset ||
+        path === '/v1/sessions/:sessionId/model-statistics' || /^\/v1\/system\/(?:telemetry|traces)(?:\/|$)/.test(path) ||
+        /^\/v1\/runs\/[^/]+\/traces$/.test(path)) { done(); return }
     const route = gatewayRoutePath(request)
     const span = telemetry.startSpan(`${request.method}${route ? ` ${route}` : ''}`, { kind: 'SERVER', scope: 'keiko.gateway.http', parent: telemetry.currentContext() ?? null,
       attributes: { 'http.request.method': request.method, ...(route ? { 'http.route': route } : {}) } })

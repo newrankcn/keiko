@@ -55,8 +55,9 @@ import type {
   SkillInstallTarget,
   SkillListResponse,
   SkillSource,
-  ConversationPageInput,
-  ConversationSnapshot,
+  ConversationSnapshotInput,
+  ConversationSnapshotResponse,
+  SessionModelStatisticsResponse,
 } from '@keiko/protocol/gateway'
 import type {
   AgentConfigurationView,
@@ -990,8 +991,13 @@ export function getSessionByKey(sessionKey: SessionKey): Promise<SessionRouteRes
 }
 
 /** 获取同一事务捕获的会话快照与历史过程，允许取消已失效的页面请求。 */
-export function getConversation(sessionId: string, input: ConversationPageInput = {}, signal?: AbortSignal): Promise<ConversationSnapshot> {
+export function getConversation(sessionId: string, input: ConversationSnapshotInput = {}, signal?: AbortSignal): Promise<ConversationSnapshotResponse> {
   return gatewayClient.getConversation(sessionId, input, signal)
+}
+
+/** 仅刷新用量和性能，不请求会话正文。 */
+export function getSessionModelStatistics(sessionId: string, signal?: AbortSignal): Promise<SessionModelStatisticsResponse> {
+  return gatewayClient.getSessionModelStatistics(sessionId, signal)
 }
 
 /** 获取当前会话的完整诊断 JSON，复用 Gateway 认证与会话历史分页。 */
