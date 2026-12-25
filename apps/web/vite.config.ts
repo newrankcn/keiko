@@ -6,8 +6,6 @@ import tailwindcss from '@tailwindcss/vite'
 import path from 'node:path'
 import fs from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
-import { stripVTControlCharacters } from 'node:util'
-import { WEB_BUILD_TARGET } from './build-target.js'
 
 /** 等待 Gateway 完成初始化，避免页面首批请求早于后端就绪；超时则终止 Vite 启动。 */
 async function waitForGateway(gatewayTarget: string): Promise<void> {
@@ -47,13 +45,6 @@ function ignoreKnownMermaidChunkWarning(): Plugin {
     apply: 'build',
     configResolved(config) {
       chunkLimit = config.build.chunkSizeWarningLimit
-      const warn = config.logger.warn.bind(config.logger)
-      // Vite reporter 直接调用 logger，Rollup 的 onwarn 无法拦截这条汇总提示。
-      config.logger.warn = (message, options) => {
-        const warningPrefix = `\n(!) Some chunks are larger than ${chunkLimit} kB after minification. Consider:\n`
-        if (onlyKnownMermaidChunks && stripVTControlCharacters(message).startsWith(warningPrefix)) return
-        warn(message, options)
-      }
     },
     renderStart() {
       onlyKnownMermaidChunks = false
@@ -66,10 +57,7 @@ function ignoreKnownMermaidChunkWarning(): Plugin {
         onlyKnownMermaidChunks = largeChunks.length > 0 && largeChunks.every((chunk) => {
           if (chunk.type !== 'chunk') return false
           const moduleIds = Object.entries(chunk.modules)
-            // ELK 同时使用 CommonJS 转换和动态 require 胶水；仅豁免这两个 Rollup 通用模块。
-            .filter(([id, module]) => module.renderedLength > 0
-              && id !== '\0commonjsHelpers.js'
-              && id !== '\0commonjs-dynamic-modules')
+            .filter(([, module]) => module.renderedLength > 0)
             .map(([id]) => id.replaceAll('\\', '/'))
           return moduleIds.length > 0 && moduleIds.every((id) => {
             // 取最内层 node_modules，避免把 Mermaid 目录中的其他依赖误判为 Mermaid 本身。
@@ -80,13 +68,20 @@ function ignoreKnownMermaidChunkWarning(): Plugin {
         })
       },
     },
+    onLog(level, log) {
+      // Vite 8 由内置 builtin:vite-reporter 经 Rolldown onLog 输出超限汇总告警。
+      const warningPrefix = `\n(!) Some chunks are larger than ${chunkLimit} kB after minification. Consider:\n`
+      if (onlyKnownMermaidChunks && level === 'warn' && log.plugin === 'builtin:vite-reporter' && log.message.startsWith(warningPrefix)) {
+        return false
+      }
+    },
   }
 }
 
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
   // 显式远端地址包含其部署前缀；省略时开发代理继续共用 PORT 与默认开发端口。
-  const gatewayTarget = (loadEnv(mode, __dirname, 'VITE_KEIKO_GATEWAY_URL').VITE_KEIKO_GATEWAY_URL ||
+  const gatewayTarget = (loadEnv(mode, import.meta.dirname, 'VITE_KEIKO_GATEWAY_URL').VITE_KEIKO_GATEWAY_URL ||
     `http://127.0.0.1:${process.env.PORT || '16370'}`).replace(/\/+$/, '')
   return {
     // 入口 HTML 由 Gateway 按运行时 basePath 装配，动态资源相对模块地址加载。
@@ -109,45 +104,57 @@ export default defineConfig(({ mode }) => {
       ignoreKnownMermaidChunkWarning(),
     ],
     resolve: {
-      alias: {
-        '@': path.resolve(__dirname, './src'),
-      },
+      // 复用 tsconfig.json 的 paths 映射（@/* -> ./src/*），无需重复维护路径别名。
+      tsconfigPaths: true,
     },
     build: {
-      target: WEB_BUILD_TARGET,
       // 页面随 Gateway 一起发布；只清理 Web 目录，不触碰服务端编译产物。
-      outDir: path.resolve(__dirname, '../gateway/dist/web'),
+      outDir: path.resolve(import.meta.dirname, '../gateway/dist/web'),
       emptyOutDir: true,
-      rollupOptions: {
+      rolldownOptions: {
         output: {
           // 拆分基础框架、Markdown/KaTeX 渲染依赖与绘图依赖，避免入口与工作台共享分块膨胀；图表类型仍由 Mermaid 按需加载。
-          manualChunks(id) {
-            // 将公共虚拟辅助模块固定到首屏已加载的 react-vendor，避免入口反向静态依赖懒加载的 Markdown/Mermaid 分块。
-            if (id === '\0vite/preload-helper.js' || id === '\0commonjsHelpers.js') {
-              return 'react-vendor'
-            }
-            const moduleId = id.replaceAll('\\', '/')
-            if (/\/node_modules\/(?:react|react-dom|scheduler|react-router|clsx)\//.test(moduleId)) {
-              return 'react-vendor'
-            }
-            if (/\/node_modules\/katex\//.test(moduleId)) {
-              return 'markdown-katex'
-            }
-            if (/\/node_modules\/(?:parse5|entities)\//.test(moduleId)) {
-              return 'markdown-html'
-            }
-            if (/\/node_modules\/(?:streamdown|@streamdown\/(?:cjk|math)|remend|micromark(?:-[^/]+)?|mdast-[^/]+|hast-[^/]+|hastscript|unist-[^/]+|remark-[^/]+|rehype-[^/]+|unified|vfile(?:-[^/]+)?|property-information|markdown-table|trough|zwitch|bail|ccount|longest-streak|devlop|decode-named-character-reference|character-entities(?:-[^/]+)?|stringify-entities|comma-separated-tokens|space-separated-tokens|web-namespaces|html-void-elements|trim-lines)\//.test(moduleId)) {
-              return 'markdown-engine'
-            }
-            if (/\/node_modules\/mermaid\/dist\/(?:mermaid\.core\.mjs|chunks\/mermaid\.core\/chunk-[^/]+\.mjs)$/.test(moduleId)) {
-              return 'diagram-mermaid'
-            }
-            if (/\/node_modules\/(?:d3(?:-[^/]+)?|internmap|delaunator|robust-predicates)\//.test(moduleId)) {
-              return 'diagram-d3'
-            }
-            if (/\/node_modules\/(?:es-toolkit|khroma|stylis|dompurify|roughjs|ts-dedent|dayjs|@braintree\/sanitize-url|lodash-es|marked|dagre-d3-es|@iconify\/utils|fastdom)\//.test(moduleId)) {
-              return 'diagram-utils'
-            }
+          codeSplitting: {
+            groups: [
+              {
+                name: 'react-vendor',
+                priority: 40,
+                // 将公共预加载辅助模块固定到首屏已加载的 react-vendor，避免入口反向静态依赖懒加载的 Markdown/Mermaid 分块。
+                test: (id) =>
+                  id === '\0vite/preload-helper.js'
+                  || /[\\/]node_modules[\\/](?:react|react-dom|scheduler|react-router|clsx)[\\/]/.test(id),
+              },
+              {
+                name: 'markdown-katex',
+                priority: 30,
+                test: /[\\/]node_modules[\\/]katex[\\/]/,
+              },
+              {
+                name: 'markdown-html',
+                priority: 30,
+                test: /[\\/]node_modules[\\/](?:parse5|entities)[\\/]/,
+              },
+              {
+                name: 'diagram-d3',
+                priority: 30,
+                test: /[\\/]node_modules[\\/](?:d3(?:-[^\\/]+)?|internmap|delaunator|robust-predicates)[\\/]/,
+              },
+              {
+                name: 'diagram-utils',
+                priority: 25,
+                test: /[\\/]node_modules[\\/](?:es-toolkit|khroma|stylis|dompurify|roughjs|ts-dedent|dayjs|@braintree[\\/]sanitize-url|lodash-es|marked|dagre-d3-es|@iconify[\\/]utils|fastdom)[\\/]/,
+              },
+              {
+                name: 'markdown-engine',
+                priority: 20,
+                test: /[\\/]node_modules[\\/](?:streamdown|@streamdown[\\/](?:cjk|math)|remend|micromark(?:-[^\\/]+)?|mdast-[^\\/]+|hast-[^\\/]+|hastscript|unist-[^\\/]+|remark-[^\\/]+|rehype-[^\\/]+|unified|vfile(?:-[^\\/]+)?|property-information|markdown-table|trough|zwitch|bail|ccount|longest-streak|devlop|decode-named-character-reference|character-entities(?:-[^\\/]+)?|stringify-entities|comma-separated-tokens|space-separated-tokens|web-namespaces|html-void-elements|trim-lines)[\\/]/,
+              },
+              {
+                name: 'diagram-mermaid',
+                priority: 15,
+                test: /[\\/]node_modules[\\/]mermaid[\\/]dist[\\/](?:mermaid\.core\.mjs|chunks[\\/]mermaid\.core[\\/]chunk-[^\\/]+\.mjs)$/,
+              },
+            ],
           },
         },
       },

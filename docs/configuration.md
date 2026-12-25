@@ -535,9 +535,7 @@ Extension 的输入队列使用 `keiko.sessions.inputs` 类型化方法；父进
 
 会话正文及 Markdown 文件阅读模式支持将标记为 `mermaid` 的围栏代码块渲染为图表，首次使用时按需加载渲染器。图表提供“查看源码／查看图表”和“复制”，复制代码块内的 Mermaid 源码；整条回复的复制仍保留完整 Markdown 原文与围栏标记。流式生成阶段先显示源码，当前模型消息提交后显示图表，无需等待整个 Run 结束；语法错误或渲染加载失败时保留源码和复制入口。同页多图使用独立 SVG ID 与临时渲染容器，容器在成功或失败后清理，切换内容或离开页面时忽略旧渲染结果。渲染器采用严格安全模式、纯 SVG 标签，不绑定图表中的交互回调。此功能无需配置字段或数据库迁移；更新 Web 依赖和构建产物并重新加载页面后生效。
 
-Web 构建在 `apps/web/vite.config.ts` 中通过 `build.rollupOptions.output.manualChunks` 将基础框架依赖（`react-vendor`）、Markdown／KaTeX／HTML 解析依赖（`markdown-engine`、`markdown-katex`、`markdown-html`）以及 Mermaid 核心、D3 绘图依赖与图表辅助依赖（`diagram-mermaid`、`diagram-d3`、`diagram-utils`）拆为独立分块，保留 Mermaid 的图表按需加载及 Vite 默认 `500` kB 告警阈值。构建扩展核对超限分块的实际模块来源：仅当全部超限分块都由 `mermaid`、`elkjs`、`@mermaid-js/parser` 组成时，忽略 Vite 的体积汇总告警；不计无输出的模块及 Rollup 生成的 `commonjsHelpers.js`、`commonjs-dynamic-modules` 两种通用辅助模块，其他虚拟模块仍须检查。任一超限分块含业务代码、其他包或未知来源时，保留原告警；其他类型的告警始终保留，产物体积清单仍正常输出。该规则仅控制已知大依赖的体积提示，不减少实际产物体积，在下一次 Web 构建生效，无需修改 `keiko.json`。
-
-Web 生产构建与终端回归测试共用 `apps/web/build-target.ts` 中的目标：`es2020`、`edge88`、`firefox78`、`chrome87`、`safari14.1`。相比 Vite 6 的默认目标，仅提高了 Safari 下限，因为当前 esbuild 无法为 Safari 14.0 降级解构语法。该目标在重新构建 Web 时生效，不是 Gateway 运行时配置。
+Web 构建在 `apps/web/vite.config.ts` 中使用 Vite 8（Rolldown + Oxc）默认浏览器目标基线（`baseline-widely-available`）及 `resolve.tsconfigPaths`，并通过 `build.rolldownOptions.output.codeSplitting.groups` 将基础框架依赖（`react-vendor`）、Markdown／KaTeX／HTML 解析依赖（`markdown-engine`、`markdown-katex`、`markdown-html`）以及 Mermaid 核心、D3 绘图依赖与图表辅助依赖（`diagram-mermaid`、`diagram-d3`、`diagram-utils`）拆为独立分块，保留 Mermaid 的图表按需加载及 Vite 默认 `500` kB 告警阈值。构建扩展通过 Rolldown `onLog` 核对超限分块的实际模块来源：仅当全部超限分块都由 `mermaid`、`elkjs`、`@mermaid-js/parser` 组成（不计无输出模块）时，忽略 `builtin:vite-reporter` 的体积汇总告警；任一超限分块含业务代码、其他包或未知来源时，保留原告警；其他类型的告警始终保留，产物体积清单仍正常输出。该规则仅控制已知大依赖的体积提示，不减少实际产物体积，在下一次 Web 构建生效，无需修改 `keiko.json`。
 
 会话正文中的本地文件链接使用右侧文件预览，窄屏改为右侧抽屉。预览按当前 Session 的 Agent 与目录配置请求 Gateway，在当前授权和该目录范围内读取文件的当前正文；Markdown 支持阅读与源码切换，行号链接定位到源码。仅支持不超过 512 KiB 的 UTF-8 普通文本；该固定限制不新增配置字段或数据库存储。更新 Protocol、Gateway Client、Gateway 与 Web 产物并重启 Gateway、重新加载页面后生效，接口与边界见[文件预览 API](./reference/http/gateway.md#6-读取本地文件预览)。
 

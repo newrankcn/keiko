@@ -63,7 +63,6 @@
     "@keiko/typescript-config": "workspace:*",
     "@types/node": "^24.0.0",
     "@types/semver": "7.7.1",
-    "typescript": "^5.8.2",
-    "vitest": "^3.0.8"
+    "typescript": "^5.8.2"
   }
 }
