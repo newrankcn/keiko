@@ -1,4 +1,5 @@
 import type { ApprovalDecision, ApprovalStatus } from './approval.js'
+import type { ImageInputModelError } from './attachment.js'
 
 /** 外部消息渠道支持的稳定对端形态。 */
 export type PeerKind = 'direct' | 'group' | 'channel'
@@ -61,18 +62,20 @@ export interface ChannelInboundBase {
  */
 export type ChannelCommand = 'new' | 'clear' | 'stop'
 
-/** 渠道输入沿用 Web 文本语义；仅会话重置和停止映射为宿主控制操作。 */
+/** 入站无需创建任务即能确认的拒绝原因；文案由渠道投递端按码渲染。 */
+export type ChannelInboundRejectionReason = 'CHANNEL_INPUT_TOO_LARGE' | 'CHANNEL_IMAGE_CONTROL_UNSUPPORTED' |
+  'CHANNEL_IMAGE_BUSY' | 'ATTACHMENT_INVALID' | 'ATTACHMENT_LIMIT_EXCEEDED' | ImageInputModelError
+
+/** 普通输入仅携带图片数量；供应商媒体地址和密钥不进入领域记录。 */
 export type ChannelInboundMessage = ChannelInboundBase & (
-  | { kind: 'input'; input: string }
+  | { kind: 'input'; input: string; imageCount?: number }
   | { kind: 'command'; command: ChannelCommand }
-  | {
-      kind: 'ignored'
-      reason:
-        | 'CHANNEL_INPUT_EMPTY'
-        | 'CHANNEL_MESSAGE_UNSUPPORTED'
-    }
-  | { kind: 'rejected'; reason: 'CHANNEL_INPUT_TOO_LARGE' }
+  | { kind: 'ignored'; reason: 'CHANNEL_INPUT_EMPTY' | 'CHANNEL_MESSAGE_UNSUPPORTED' }
+  | { kind: 'rejected'; reason: ChannelInboundRejectionReason }
 )
+
+/** 按原消息内的顺序读取单张图片，仅供已授权且首次受理的回调使用；失败必须明确抛出。 */
+export type ChannelInboundImageReader = (index: number, maxBytes: number, signal: AbortSignal) => Promise<Uint8Array>
 
 /** 宿主持久化入站结果后的回执；不表示已经向供应商发送回复。 */
 export interface ChannelInboundReceipt {
@@ -85,6 +88,8 @@ export type ChannelInboundConsumer = (
   message: ChannelInboundMessage,
   /** 连接中断、关闭或换代后失效；存储提交前须复核。 */
   isCurrent?: () => boolean,
+  /** 仅在当前回调内有效，不能持久化或从消息正文构造。 */
+  readImage?: ChannelInboundImageReader,
 ) => Promise<ChannelInboundReceipt>
 
 /** 卡片回调的审批请求；身份必须来自已认证渠道，宿主另行核验原始任务发起人。 */
@@ -187,7 +192,7 @@ export interface ChannelOutboundBase {
   externalMessageId: string
   peer: ChannelPeer
   messageId: string
-  /** 仅文本主回复使用原输入的被动回调；审批/状态独立主动发送。 */
+  /** 文本主回复和支持被动回复的入站提示可使用原回调；审批等独立主动发送。 */
   replyContext: boolean
   /** 截至当前事件的完整可见文本，而不是单个增量。 */
   content: string
@@ -262,7 +267,7 @@ export interface ChannelAccount {
   retiredAt: string | null
 }
 
-/** 持久化后的渠道入站类型；控制消息与普通文本共用收件记录，但使用不同语义。 */
+/** 持久化后的渠道入站类型；`text` 承载普通文字和图片输入，控制消息使用独立语义。 */
 export type ChannelInboxMessageKind = 'text' | 'session_reset' | 'run_stop'
 
 /** 正式发件箱的业务内容类别；实际正文从引用事实投影，固定提示使用 contentCode。 */
@@ -322,6 +327,10 @@ export interface ChannelInboundRecord extends Omit<ChannelInboxMessage, 'senderI
   sessionKey: string
   /** 从统一输入记录或其正式提交正文读取，不在渠道表保存副本。 */
   input: string | null
+  /** 待发送的有序附件 ID，仅从统一输入记录投影。 */
+  attachmentIds?: readonly string[]
+  /** 仅已占队列位置、尚未发布这批图片的普通输入为 true。 */
+  channelImagesPending?: true
 }
 
 /** Web 主动回复的 source 仅用于寻址，正文由独立的 Web Run 终态提供。 */

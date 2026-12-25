@@ -15,7 +15,7 @@ import {
   type FailChannelInboundInput,
   type FailChannelQueuedInput,
   type RevokeChannelAccessInput,
-  type RunExecutionSnapshot,
+  type ValidateChannelRunStartInput,
   type RunEvent,
   type Session,
   type ChannelDeliveryRecord,
@@ -49,6 +49,7 @@ export class ChannelStorageFacade implements ChannelMessageStore {
         session,
         runInput: params.run.input,
         execution: params.run.execution,
+        attachmentIds: params.run.attachments?.map((attachment) => attachment.id) ?? [],
       })
       if (origin.kind === 'channel' && !this.accountAllowsWork(origin.channelType, origin.accountId)) {
         throw channelError('CHANNEL_ACCOUNT_BUSY', 'Channel account is not accepting new Runs')
@@ -112,11 +113,7 @@ export class ChannelStorageFacade implements ChannelMessageStore {
   }
 
   /** 调用方可在存储门禁内再次执行此校验，防止接收后来源被替换。 */
-  async validateRunStartSource(input: {
-    session: Session
-    runInput: string
-    execution: RunExecutionSnapshot
-  }): Promise<string | null> {
+  async validateRunStartSource(input: ValidateChannelRunStartInput): Promise<string | null> {
     if (input.execution.origin.kind !== 'channel') {
       throw channelError('CHANNEL_ROUTE_INVALID', 'Run source is not a channel inbound message')
     }

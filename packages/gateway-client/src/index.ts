@@ -112,6 +112,7 @@ import type {
   CompleteMcpOAuthInput,
   CompleteMcpOAuthResult,
   DisconnectMcpOAuthResult,
+  ReloadMcpServersResult,
   UpdateMcpServerInput,
   UpdateModelConfigInput,
   UpdateModelProviderInput,
@@ -149,6 +150,7 @@ import type {
   LoginInput,
   LoginResponse,
   LogoutInput,
+  RenewSessionResponse,
   PermissionCatalogResponse,
   ResetUserPasswordInput,
   RoleView,
@@ -165,9 +167,9 @@ import {
   connectBrowserFrames,
   type BrowserFrameConnection, type BrowserFrameOptions,
 } from './browser-stream.js'
-import type { EventStreamTicket, TerminalEvent, TerminalOpenInput, TerminalTicket } from '@keiko/protocol/gateway'
-import { openTerminalStream, type TerminalConnection } from './terminal-stream.js'
-export type { TerminalConnection } from './terminal-stream.js'
+import type { EventStreamTicket, TerminalSessionAccess, TerminalTicket, TerminalTicketInput } from '@keiko/protocol/gateway'
+import { isTerminalTicket, openTerminalStream, type TerminalConnection, type TerminalStreamEvent } from './terminal-stream.js'
+export type { TerminalConnection, TerminalStreamEvent } from './terminal-stream.js'
 export { parseBrowserVideoFrame } from './browser-stream.js'
 export type { BrowserFrameConnection, BrowserFrameOptions, BrowserVideoFrame } from './browser-stream.js'
 export {
@@ -390,16 +392,31 @@ export class KeikoGatewayClient {
     })
   }
 
-  /** 为当前管理员申请一次性票据；连接独占 PTY，取消信号同时释放已建立的连接。 */
-  async connectTerminal(
-    input: TerminalOpenInput, onEvent: (event: TerminalEvent) => void, signal?: AbortSignal,
-  ): Promise<TerminalConnection> {
-    const page = (globalThis as { location?: { href: string } }).location
-    const endpoint = new URL(this.endpoint.baseUrl + '/v1/streams/terminal', page?.href)
+  /** 为当前管理员申请首次附着或恢复的单次票据。调用方须在握手前保留同页恢复凭据。 */
+  async issueTerminalTicket(input: TerminalTicketInput, signal?: AbortSignal): Promise<TerminalTicket> {
     const ticket = await this.request<TerminalTicket>('/v1/terminal/tickets', {
       method: 'POST', body: JSON.stringify(input), signal, cache: 'no-store', redirect: 'error',
     })
+    if (!isTerminalTicket(ticket) || 'terminalId' in input &&
+        (ticket.terminalId !== input.terminalId || ticket.resumeToken !== input.resumeToken)) {
+      throw new GatewayConnectionError('终端协议不匹配，请同步更新 Gateway 和工作台', 'GATEWAY_PROTOCOL_MISMATCH')
+    }
+    return ticket
+  }
+
+  /** 用已签发的票据附着一次。取消连接时由 Gateway 保留原终端。 */
+  connectTerminal(ticket: TerminalTicket, onEvent: (event: TerminalStreamEvent) => void, signal?: AbortSignal): TerminalConnection {
+    const page = (globalThis as { location?: { href: string } }).location
+    const endpoint = new URL(this.endpoint.baseUrl + '/v1/streams/terminal', page?.href)
+    if (!isTerminalTicket(ticket)) throw new GatewayConnectionError('终端连接票据无效', 'TERMINAL_TICKET_INVALID')
     return openTerminalStream(endpoint, ticket, onEvent, signal)
+  }
+
+  /** 显式结束同页终端。关闭页面时也尽力交付，服务端保留期限负责失联后的回收。 */
+  async closeTerminal({ terminalId, resumeToken }: TerminalSessionAccess): Promise<void> {
+    await this.request('/v1/terminal/close', {
+      method: 'POST', body: JSON.stringify({ terminalId, resumeToken }), cache: 'no-store', redirect: 'error', keepalive: true,
+    })
   }
 
   private async browserStateRequest(path: string, init: RequestInit): Promise<BrowserStateView> {
@@ -1221,6 +1238,11 @@ export class KeikoGatewayClient {
     return response.servers
   }
 
+  /** 显式重新读取并校验 mcp.json；提交成功后退役旧连接，并自动发现已启用的未就绪目录。 */
+  async reloadMcpServers(): Promise<ReloadMcpServersResult> {
+    return this.request<ReloadMcpServersResult>('/v1/mcp/reload', { method: 'POST' })
+  }
+
   /** 创建默认禁用且不含凭据的 MCP Server。 */
   async createMcpServer(input: CreateMcpServerInput): Promise<McpServerView> {
     const response = await this.request<{ server: McpServerView }>('/v1/mcp/servers', {
@@ -1866,6 +1888,15 @@ export class KeikoGatewayClient {
     return this.request<ChangeMyPasswordResponse>('/v1/auth/password', {
       method: 'POST',
       body: JSON.stringify(input),
+    })
+  }
+
+  /** 活跃会话续期；服务端校验当前 JWT 后返回完整有效期的新凭据。 */
+  renewSession(signal?: AbortSignal): Promise<RenewSessionResponse> {
+    return this.request<RenewSessionResponse>('/v1/auth/session/renew', {
+      method: 'POST',
+      body: JSON.stringify({}),
+      signal,
     })
   }
 

@@ -13,6 +13,8 @@ export interface VerifiedJwtPayload {
   sub: string
   /** 对应 users.token_version，用于安全变更后即时作废旧令牌。 */
   ver: number
+  /** 同一次登录跨普通续期保持稳定，独立登录使用不同标识。 */
+  loginId: string
   /** 签发时间戳（秒）。 */
   iat: number
   /** 过期时间戳（秒）。 */
@@ -80,7 +82,7 @@ export function deriveJwtSecret(gatewayToken: string | undefined, instanceId: st
 
 /** 签发标准三段式 HS256 JWT。同一用户在同一秒发起的不同登录也具有独立凭据。 */
 export function signJwt(
-  input: { sub: string; ver: number },
+  input: { sub: string; ver: number; loginId?: string },
   secret: Buffer,
   ttlSeconds: number,
   nowMs: number = Date.now(),
@@ -88,7 +90,8 @@ export function signJwt(
   const iat = Math.floor(nowMs / 1000)
   const exp = iat + Math.max(60, Math.floor(ttlSeconds))
   const payloadSegment = Buffer.from(
-    JSON.stringify({ sub: input.sub, ver: input.ver, iat, exp, jti: crypto.randomUUID() }),
+    JSON.stringify({ sub: input.sub, ver: input.ver, iat, exp, jti: crypto.randomUUID(),
+      ...(input.loginId ? { sid: input.loginId } : {}) }),
   ).toString('base64url')
   const signingInput = `${JWT_HEADER_SEGMENT}.${payloadSegment}`
   const signature = crypto.createHmac('sha256', secret).update(signingInput).digest('base64url')
@@ -150,5 +153,9 @@ export function verifyJwt(token: string, secret: Buffer, nowMs: number = Date.no
   }
   const nowSec = Math.floor(nowMs / 1000)
   if (record.exp <= nowSec) return null
-  return { sub: record.sub, ver: record.ver, iat: record.iat, exp: record.exp }
+  const { sub, ver, iat, exp, sid, jti } = record
+  // 旧凭据仍可登录。带 jti 的凭据以其作为登录标识，更早的凭据使用已验签的原始声明。
+  const loginId = typeof sid === 'string' && sid ? sid : typeof jti === 'string' && jti ? jti
+    : crypto.createHash('sha256').update(JSON.stringify([sub, ver, iat, exp])).digest('base64url')
+  return { sub, ver, iat, exp, loginId }
 }

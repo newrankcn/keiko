@@ -26,7 +26,7 @@ import {
   type FailChannelInboundInput,
   type FailChannelQueuedInput,
   type RevokeChannelAccessInput,
-  type RunExecutionSnapshot,
+  type ValidateChannelRunStartInput,
   type Session,
   type WebReplyTarget,
   type ChannelDeliveryVersion,
@@ -121,8 +121,11 @@ export class AgentChannelStore {
       }
 
       if (status === 'queued' && input.message.kind === 'input') {
-        eventId = new SqliteSessionInputs(this.sqlite).enqueue(session!.id, { input: input.message.input },
-          `channel:${input.recordId}`, input.queueLimit, input.receivedAt)
+        const inputs = new SqliteSessionInputs(this.sqlite)
+        const key = `channel:${input.recordId}`
+        eventId = input.pendingImageIds?.length
+          ? inputs.enqueueChannelImages(session!.id, input.message.input, input.pendingImageIds, key, input.queueLimit, input.receivedAt)
+          : inputs.enqueue(session!.id, { input: input.message.input }, key, input.queueLimit, input.receivedAt)
         // 输入引用不再依赖条件唯一索引，关联检查和插入必须处于同一即时事务。
         if (this.sqlite.prepare("SELECT 1 FROM channel_inbox_messages WHERE message_kind = 'text' AND event_id = ? LIMIT 1").get(conversationRecordId(eventId))) {
           throw channelError('STORAGE_CONSISTENCY_ERROR', 'Input event already belongs to a channel message')
@@ -144,6 +147,30 @@ export class AgentChannelStore {
       }
       return { record, ...(commandRunId ? { commandRunId } : {}) }
     }).immediate()
+  }
+
+  /** 只发布仍处在原版本的收件；附件 ready 与队列解锁必须同库、同事务成功。 */
+  finishImagePreparation(expected: ChannelInboundRecord, publish: () => void, now: string): ChannelInboundRecord {
+    return this.sqlite.transaction(() => {
+      const current = this.readInbound(expected.id)
+      if (!current?.channelImagesPending || !current.sessionId || !current.eventId || current.inputRevision === null ||
+          current.sessionId !== expected.sessionId || current.eventId !== expected.eventId || current.inputRevision !== expected.inputRevision ||
+          JSON.stringify(current.attachmentIds) !== JSON.stringify(expected.attachmentIds) || this.isSessionDeleting(current.sessionId)) {
+        throw channelError('CHANNEL_IMAGE_PREPARATION_INTERRUPTED', 'Original channel image input is no longer preparing')
+      }
+      publish()
+      new SqliteSessionInputs(this.sqlite).completeChannelImages(current.sessionId, current.eventId, current.inputRevision, now)
+      return this.readInbound(expected.id)!
+    }).immediate()
+  }
+
+  /** 进程退出后供应商凭据不再可用；仅结束未发布的批次，保留已就绪消息的队列位置。 */
+  async recoverImagePreparations(now: string): Promise<void> {
+    const pending = this.sqlite.prepare(`SELECT i.id FROM run_events e JOIN channel_inbox_messages i
+      ON i.event_id = e.id AND i.session_id = e.session_id AND i.message_kind = 'text'
+      WHERE e.session_id IS NOT NULL AND e.type = 'session.input.queued' AND json_extract(e.data, '$.channelImagesPending') = 1`).all() as { id: string }[]
+    for (const { id } of pending) await this.failBeforeRun({ agentId: this.agentId, messageId: id,
+      outcomeCode: 'CHANNEL_IMAGE_PREPARATION_INTERRUPTED', updatedAt: now })
   }
 
   /** 到期发件先清理；有正式 Run 的收件是执行来源，随原 Session 清退。 */
@@ -195,16 +222,19 @@ export class AgentChannelStore {
   async getInboundByRunId(runId: string): Promise<ChannelInboundRecord | null> { return this.readInboundByRunId(runId) }
 
   /** Run 创建前复核来源；已同事务绑定的消息返回原 Run ID。 */
-  async validateRunStartSource(input: { session: Session; runInput: string; execution: RunExecutionSnapshot }): Promise<string | null> {
+  async validateRunStartSource(input: ValidateChannelRunStartInput): Promise<string | null> {
     assertRunExecutionSessionBinding(input.execution, input.session)
     if (input.execution.origin.kind !== 'channel') throw channelError('CHANNEL_ROUTE_INVALID', 'Run has no channel source')
     const record = this.readInbound(input.execution.origin.inboundMessageId)
     if (!record || !matchesChannelExecutionSnapshot(input.execution, record) || record.agentId !== this.agentId ||
-        record.sessionId !== input.session.id || record.sessionKey !== input.session.sessionKey) {
+        record.sessionId !== input.session.id || record.sessionKey !== input.session.sessionKey ||
+        input.inputRef !== undefined && record.eventId !== input.inputRef) {
       throw channelError('CHANNEL_ROUTE_INVALID', 'Run differs from its persisted inbound source')
     }
     if (record.status === 'processed' && record.runId) return record.runId
-    if (record.status !== 'starting' || record.runId !== null || record.input !== input.runInput) {
+    if (record.status !== 'starting' || record.runId !== null || record.input !== input.runInput ||
+        input.inputRevision !== undefined && record.inputRevision !== input.inputRevision ||
+        JSON.stringify(record.attachmentIds ?? []) !== JSON.stringify(input.attachmentIds)) {
       throw channelError('CHANNEL_ROUTE_INVALID', 'Inbound source is not ready for Run creation')
     }
     return null
@@ -486,15 +516,22 @@ export class AgentChannelStore {
       : input?.state === 'dispatching' ? input.delivery === 'queue' ? 'starting' : 'queued'
       : input?.state === 'delivered' ? 'processed'
       : ['CHANNEL_INPUT_EMPTY', 'CHANNEL_MESSAGE_UNSUPPORTED', 'CHANNEL_INPUT_MERGED'].includes(input?.errorCode ?? fact.resultCode ?? '') ? 'ignored'
-      : ['CHANNEL_QUEUE_FULL', 'CHANNEL_INPUT_TOO_LARGE'].includes(fact.resultCode ?? '') ? 'rejected' : 'failed'
+      : ['CHANNEL_QUEUE_FULL', 'CHANNEL_INPUT_TOO_LARGE', 'CHANNEL_IMAGE_CONTROL_UNSUPPORTED', 'CHANNEL_IMAGE_BUSY',
+          'ATTACHMENT_INVALID', 'ATTACHMENT_LIMIT_EXCEEDED', 'MODEL_NOT_FOUND', 'MODEL_IMAGE_UNSUPPORTED'].includes(fact.resultCode ?? '') ? 'rejected' : 'failed'
     return { ...fact, senderId: fact.senderId!, agentId: this.agentId, status,
       runId: input?.state === 'delivered' && input.delivery === 'queue' ? input.runId : null,
       inputRevision: input?.revision ?? null, input: input && session ? inputs.readInput(fact.eventId!, session.id) : null,
+      ...(input?.attachmentIds.length ? { attachmentIds: input.attachmentIds } : {}),
+      ...(input?.channelImagesPending ? { channelImagesPending: true } : {}),
       sessionKey: session?.sessionKey ?? '', baseSessionKey: route?.baseSessionKey ?? '', runtimeKey: route?.runtimeKey ?? '', dmScope: route?.dmScope ?? null }
   }
 
   private assertInput(input: ApplyChannelInboundInput): void {
     const { message, route, newSession } = input
+    const expectedImages = message.kind === 'input' && input.admission === 'accepted' ? message.imageCount ?? 0 : 0
+    if ((input.pendingImageIds?.length ?? 0) !== expectedImages) {
+      throw channelError('ATTACHMENT_INVALID', 'Pending attachment list differs from the accepted channel input')
+    }
     if ((message.peer.kind === 'direct' && ![
           'main', 'per-channel-peer', 'per-account-channel-peer',
         ].includes(route.dmScope ?? '')) ||

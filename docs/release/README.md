@@ -52,7 +52,7 @@
    git push origin refs/tags/v0.1.25-alpha.1
    ```
 
-   在 GitHub 核对标签对应提交及说明；自动发布流水线以附注标签正文作为 GitHub Release 说明。推送 tag 与发行资产上传是两件事；存在 tag 不表示安装包已可用。脚本不自动推送分支或标签。
+   在 GitHub 核对标签对应提交及说明；自动发布流水线以附注标签正文作为 GitHub Release 说明，并发布 Linux 服务资产及对应渠道（OSS 同步取决于流水线凭据配置）。该 Tag 流程不会发布 npm 六包；推送 tag 与发行资产上传是两件事，存在 tag 不表示安装包已可用。脚本不自动推送分支或标签。
 
 6. 明确要求本地导出后执行：
 
@@ -61,7 +61,7 @@
    pnpm release:export:oss
    ```
 
-   从固定六包与生产快照装配明确选择的服务目标（示例 linux-x64，可替换或重复 --target），成功后自动整理 release；export 只重新整理已完成目标。由外部系统按 [OSS 上传顺序](../build-and-release.md#上传与下载配置) 先上传完整包及不可变版本清单，再更新对应目标的渠道指针。新版安装/更新链尚待接入，不能交给旧 registry 安装脚本。npm 发布独立执行 `pnpm run deploy`，只上传五个运行时库及 `keiko`，不上传平台服务包，也不要求 OSS 已发布。
+   从固定六包与生产快照装配明确选择的服务目标（示例 linux-x64，可替换或重复 --target），成功后自动整理 release；export 只重新整理已完成目标。由外部系统按 [OSS 上传顺序](../build-and-release.md#上传与下载配置) 先上传完整包及不可变版本清单，再更新对应目标的渠道指针。新版安装/更新链尚待接入，不能交给旧 registry 安装脚本。npm 六包发布不属于 Tag/GitHub/OSS 发行流程；只有单独明确要求发布 npm 包时，才执行 `pnpm run deploy`（上传五个运行时库及 `keiko`，不上传平台服务包）。
 
 ## 附注正文格式
 

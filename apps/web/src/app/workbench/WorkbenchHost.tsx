@@ -107,8 +107,8 @@ import { SystemUpdateButton } from '../SystemUpdateButton.js'
 
 /** 工作台路由装配入口，连接会话模型与各区域的固定操作。 */
 export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
-  /** 鉴权失效时卸载任务台，交回 Token 输入页。 */
-  onAuthenticationRequired?: () => void
+  /** 鉴权失效时先验证最新凭据，确认失效后卸载任务台并交回登录页。 */
+  onAuthenticationRequired?: () => void | Promise<unknown>
   /** 仅退出客户端连接，服务端任务继续运行。 */
   onDisconnect?: (options?: { revokeAll?: boolean }) => void
 }) {
@@ -173,7 +173,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const handleOpenFile = useCallback((href: string, run: Run) => {
     const plan = parseSessionPlanLink(href)
     if (plan) {
-      if (plan.sessionId !== run.sessionId) return
+      if (plan.sessionId !== run.sessionId || plan.sessionId !== appStore.getState().currentSessionId) return
       setRightSidebar((current) =>
         openOrFocusTab(current, {
           id: getFileTabId(href, { sessionId: plan.sessionId, planId: plan.planId }),
@@ -294,6 +294,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   ), [])
   const [modelProviders, setModelProviders] = useState<ModelProviderView[]>([])
   const [isRefreshingGateway, setIsRefreshingGateway] = useState(false)
+  const [gatewayRecoveryTick, setGatewayRecoveryTick] = useState(0)
   const gatewayInitRequest = useRef<{ promise: Promise<void>; verified: boolean } | null>(null)
   const sessionListRequest = useRef<Promise<void> | null>(null)
   const sessionListRefreshAgain = useRef(false)
@@ -558,11 +559,21 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
         setModelProviders(loadedProviders)
       } catch (err) {
         if (!alive.current || gatewayInitRequest.current !== request) return
-        setGatewayHealthy(false)
         if (isGatewayAuthenticationError(err)) {
-          onAuthenticationRequired?.()
+          const recovery = onAuthenticationRequired?.()
+          if (recovery && typeof (recovery as PromiseLike<unknown>).then === 'function') {
+            void Promise.resolve(recovery).then((outcome) => {
+              if (!alive.current) return
+              const status = outcome && typeof outcome === 'object' ? (outcome as { status?: unknown }).status : undefined
+              if (status === 'recovered' || status === 'ignored') {
+                setGatewayHealthy(true)
+                setGatewayRecoveryTick((value) => value + 1)
+              }
+            })
+          }
           return
         }
+        setGatewayHealthy(false)
         console.warn('Gateway health check / data sync error:', err)
       } finally {
         if (gatewayInitRequest.current === request) {
@@ -587,6 +598,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   useEffect(() => {
     void initGatewayData({ verifyGateway: false })
   }, [initGatewayData])
+
+  useEffect(() => {
+    if (gatewayRecoveryTick > 0) void initGatewayData({ verifyGateway: true })
+  }, [gatewayRecoveryTick, initGatewayData])
 
   useSessionOverview({
     enabled: isGatewayHealthy,
@@ -672,6 +687,14 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     void initGatewayData({ verifyGateway: true })
     void refreshConversation().catch(() => undefined)
   }, [initGatewayData, refreshConversation])
+  // 实施不入队：需要已加载、可直接发送且没有在途输入的本地会话。
+  const queueInputs = channelQueue || hasQueuedInputs || Boolean(inputQueue.snapshot?.activeRunId) ||
+    Boolean(activeRun && !isRunTerminalStatus(activeRun.status))
+  const canImplementPlan = Boolean(currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun &&
+    canWriteChat && isGatewayHealthy && !currentSessionExpired &&
+    (canFullAccess || (currentSession.permissionMode ?? effectiveAgent?.accessMode) !== 'full') &&
+    inputQueue.snapshot?.sessionId === currentSession.id && !inputQueue.error && !queueInputs && !conversation.isLoading && !conversation.error &&
+    !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode)
   const submission = useConversationSubmission({
     draftKey: promptDraftKey,
     session: currentSession, agentId: effectiveAgentId || null, projectId: draftProjectId,
@@ -681,7 +704,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     modelId: effectiveModelId,
     thinkingLevel: effectiveThinkingLevel,
     canStartRun: canSubmitInput,
-    queueInputs: channelQueue || hasQueuedInputs || Boolean(inputQueue.snapshot?.activeRunId) || Boolean(activeRun && !isRunTerminalStatus(activeRun.status)),
+    canImplementPlan,
+    queueInputs,
     targetInboxId: replies.selected?.inboxId,
     onTargetInvalid: replies.invalidate,
     refresh: refreshSessionData,
@@ -752,14 +776,17 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     } finally { if (alive.current) setIsUpdatingSessionMode(false) }
   }
 
-  /** 模型与等级属于会话；切换模型时清除旧等级，随后继承新模型默认值。 */
+  /** 保存会话模型后增量刷新窗口与会话统计，清除旧等级以继承新模型默认值。 */
   const handleSelectModel = async (modelId: string) => {
     if (!effectiveAgentId || isUpdatingPermission) return
     if (!currentSession) { appStore.getState().setLastModelSelection(modelId); return }
     setIsUpdatingPermission(true)
     try {
       const updated = await updateSession(currentSession.id, { modelId, thinkingLevel: null }, currentSession.revision)
-      if (alive.current) updateSessionInStore(updated)
+      if (alive.current) {
+        updateSessionInStore(updated)
+        void refreshConversationIncremental().catch(() => undefined)
+      }
       appStore.getState().setLastModelSelection(modelId)
     } catch (cause) {
       if (isVersionConflictError(cause)) {
@@ -1001,13 +1028,13 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     [currentSession, effectiveDraftPermissionMode],
   )
   const { principal } = useAuth()
-  const terminalOwner = principal?.isAdmin && isTerminalAvailable() ? principal.userId : undefined
-  const terminalTarget = useMemo(() => terminalOwner && gitDirectory && isGatewayHealthy && !currentSessionExpired &&
+  const terminalOwner = principal?.isAdmin && isTerminalAvailable() ? principal.kind + ':' + principal.userId : undefined
+  const terminalTarget = useMemo(() => terminalOwner && gitDirectory &&
     effectiveAgent?.id === effectiveAgentId && (!sessionId || currentSession) && (!effectiveProjectId || effectiveProject)
     ? { agentId: effectiveAgentId, path: gitDirectory, ...gitAccess } : null,
-  [terminalOwner, gitDirectory, isGatewayHealthy, currentSessionExpired, effectiveAgent, effectiveAgentId, sessionId,
+  [terminalOwner, gitDirectory, effectiveAgent, effectiveAgentId, sessionId,
     currentSession, effectiveProjectId, effectiveProject, gitAccess])
-  const terminal = useTerminalWorkspace(terminalOwner, terminalTarget)
+  const terminal = useTerminalWorkspace(terminalOwner, terminalTarget, isGatewayHealthy && !currentSessionExpired, onAuthenticationRequired)
   const fileManagerAvailable = canReadFileManager && fileManagerRoots.length > 0
   const fileManagerUnavailableReason = !canReadFileManager
     ? ('no-permission' as const)
@@ -1132,6 +1159,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     onApprovalResolved={refreshCurrentData}
     onOpenFile={handleOpenFile}
     onOpenFileChange={handleOpenFileChange}
+    onImplementPlan={canImplementPlan ? submission.implementPlan : undefined}
     currentAgent={effectiveAgent}
     hideApproval={currentSessionExpired}
     replies={inputQueue.snapshot?.replies}
@@ -1165,7 +1193,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     draftKey={promptDraftKey}
     inputRef={promptInputRef}
     replyControl={<ChannelReplyControl key={timelineKey} replies={replies} disabled={!!submission.pending || isUpdatingPermission} />}
-    supportsImages={!currentSessionSource?.isExternal}
+    supportsImages={canWriteChat && (!currentSessionSource?.isExternal || channelQueue)}
     directoryDisabled={currentSessionSource?.isExternal}
     sessionMode={currentSession ? currentSession.mode : draftSessionMode}
     onSelectSessionMode={handleSelectSessionMode}
@@ -1407,6 +1435,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
         planId: tab.planId,
         path: tab.path,
         line: tab.line,
+        reloadKey: tab.planReloadKey,
         isActive: active,
         onNavigate: (nextPath, nextLine) => handleNavigateFileTab(tab.id, nextPath, nextLine),
         onTitleResolved: (title) => handleFileTabTitleResolved(tab.id, title),
@@ -1470,7 +1499,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
             agentId: currentSession.agentId,
             path: plan.fileName,
             planId: plan.id,
-            label: plan.fileName,
+            label: plan.title || plan.fileName,
           }),
         )
         setPlansSessionId(null)

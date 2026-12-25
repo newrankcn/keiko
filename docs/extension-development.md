@@ -1,6 +1,6 @@
 # Keiko 插件开发指南
 
-Keiko 的插件在界面中称为「扩展」。一个扩展是标准 ESM npm 包，可以提供 Host、Client 或两个入口。Host 运行在 Keiko 后台，提供命令和后台能力。Client 运行在控制台页面，提供 React 面板和项目菜单动作。
+Keiko 的插件在界面中称为「扩展」。一个扩展是标准 ESM npm 包，可以提供 Host、Client 或两个入口。Host 运行在 Keiko 后台，提供命令、模型工具和后台能力。Client 运行在控制台页面，提供 React 面板和项目菜单动作。
 
 本文对应当前源码中的 Extension API `1.0.0-alpha.1`。公开类型包待发布，宿主安装与运行待验收。以下示例使用 JavaScript，可用 `pnpm pack` 生成本地安装包。
 
@@ -31,7 +31,7 @@ keiko-extension-agent-count/
   },
   "files": ["host.js", "client.js"],
   "engines": {
-    "keiko": ">=0.2.6-alpha <0.3.0"
+    "keiko": ">=0.3.5-alpha.1 <0.4.0"
   },
   "keiko": {
     "manifestVersion": 1,
@@ -136,7 +136,7 @@ keiko extension list
 | `onView:settings.section` | 当前控制台首次打开「扩展中心」时激活 Client。 |
 | `onView:sidebar.right.tab` | 当前控制台首次展开右侧栏时激活 Client。 |
 
-Host 从静态命令声明推断对应事件，因此 `host: []` 可以让这些贡献按需加载。同域的必需服务会在消费者之前激活。首次触发的并发请求共用一次激活。
+Host 从静态命令和工具声明推断触发条件，`host: []` 可以让这些贡献按需加载。模型工具在首次获准调用时触发激活，而不是在发现时激活。同域的必需服务会在消费者之前激活。首次触发的并发请求共用一次激活。
 
 在 `activate(ctx)` 中注册贡献并把资源的释放句柄加入 `ctx.subscriptions`。激活期间可用 `ctx.api` 做已获授权的普通只读初始化。激活成功后，宿主公布贡献并开放写操作、流式订阅及命令调用。
 
@@ -147,13 +147,14 @@ Host 从静态命令声明推断对应事件，因此 `host: []` 可以让这些
 | 能力 | 开发入口 |
 | --- | --- |
 | Host 命令 | `ctx.commands.register(id, handler, options?)`。同包 Client 使用 `ctx.commands.execute(id, input, options)`。 |
+| Host 模型工具 | 在 `keiko.contributes.tools` 声明，使用 `ctx.tools.register({ id, execute })` 绑定。启用 Host 并重启扩展后所有 Agent 自动发现，Auto 逐次审批，Full 免工具审批。[完整示例](./extensions/api/contributions.md#host-模型工具) |
 | Client 视图 | `ctx.ui.registerView` 支持 `sidebar.left.project`、`sidebar.right.tab` 和 `settings.section`。 |
 | Client 项目动作 | `ctx.ui.registerAction` 使用 `sidebar.left.project.action`。 |
 | 同域服务 | 在 `keiko.services.host` 或 `keiko.services.client` 声明依赖及提供项，通过 `ctx.services` 注册和读取。 |
 
 命令使用纯 JSON 输入与输出，宿主只检查纯 JSON 大小和深度边界，业务参数由处理器自行校验。需要按需激活时，在 `keiko.contributes.commands` 中声明局部 ID（`title` 可选）。Host 在 `activate` 中为同一个 ID 注册处理器。视图与动作都填写 `contractVersion: 1`。[贡献参考](./extensions/api/contributions.md)
 
-普通配置通过 `ctx.configuration` 读取。Host 将自有数据放在 `ctx.dataDirectory`，通过 `ctx.secrets` 管理密钥。扩展按 `keiko.permissions` 申请业务 API 权限。Host 代码具有服务账户的权限，Client 代码具有控制台页面的同源权限。Host 处理器抛出的业务错误可以通过 `message` 展示给用户。收到 `outcome: 'unknown'` 时，先核对业务结果再决定是否重试。[权限与错误](./extensions/api/permissions-and-errors.md)
+普通配置通过 `ctx.configuration` 读取。Host 将自有数据放在 `ctx.dataDirectory`，通过 `ctx.secrets` 管理密钥。扩展按 `keiko.permissions` 申请业务 API 权限。Host 代码具有服务账户的权限，Client 代码具有控制台页面的同源权限。Host 命令处理器抛出的业务错误可以通过 `message` 展示给用户。收到 `outcome: 'unknown'` 时，先核对业务结果再决定是否重试。[权限与错误](./extensions/api/permissions-and-errors.md)
 
 ## 参考
 

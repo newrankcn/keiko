@@ -104,7 +104,23 @@ export function validateExtensionPackage(value: unknown, options: { keikoVersion
   if (plain(contributes) && Object.hasOwn(contributes, 'views')) {
     invalid('请在 ./client 入口中通过 ui.registerView 注册视图')
   }
-  fields(contributes, ['commands', 'configuration'])
+  fields(contributes, ['commands', 'tools', 'configuration'])
+  const tools = contributes.tools
+  if (tools !== undefined) {
+    if (!host || !Array.isArray(tools) || tools.length > 256) invalid('工具需要 Host 入口，且每包最多 256 项')
+    const ids = new Set<string>()
+    for (const tool of tools) {
+      fields(tool, ['id', 'description', 'effect', 'parameters'])
+      if (!isExtensionLocalId(tool.id) || ids.has(tool.id)) invalid('工具 ID 无效或重复')
+      if (!text(tool.description) || tool.description.length > 4096) invalid('工具描述为空或超长')
+      if (tool.effect !== 'read' && tool.effect !== 'write' && tool.effect !== 'execute') invalid('工具副作用分类无效')
+      schema(tool.parameters, true)
+      if (declaresSecretBindings(tool.parameters)) invalid('工具参数 secretBindings 仅供 MCP 使用')
+      ids.add(tool.id)
+    }
+    // 为激活上报的完整工具名、提供者和命令目录预留传输空间。
+    try { assertJsonValue(tools, 512 * 1024) } catch { invalid('工具声明合计不能超过 512 KiB') }
+  }
   const commands = contributes.commands
   if (commands !== undefined) {
     if (!Array.isArray(commands) || commands.length > 256) invalid('贡献清单必须为有界数组')
@@ -155,7 +171,7 @@ function validateActivationEvents(value: unknown, manifest: ExtensionManifest, h
         invalid('Host 激活事件需要对应的静态贡献')
       }
     }
-    const hasStaticContributions = domain === 'host' && Boolean(manifest.contributes?.commands?.length)
+    const hasStaticContributions = domain === 'host' && Boolean(manifest.contributes?.commands?.length || manifest.contributes?.tools?.length)
     if (events.length === 0 && !hasStaticContributions && !Object.keys(manifest.services?.[domain]?.provides ?? {}).length) {
       invalid(`activationEvents.${domain} 为空时需要静态贡献或可提供的服务`)
     }
@@ -165,6 +181,15 @@ function validateActivationEvents(value: unknown, manifest: ExtensionManifest, h
 /** 省略该域的事件时沿用启动激活。显式事件和静态贡献决定其他触发点。 */
 export function activatesAtStartup(manifest: ExtensionManifest, domain: 'host' | 'client'): boolean {
   return manifest.activationEvents?.[domain]?.includes('onStartupFinished') ?? true
+}
+
+/** 仅检查参数根及作用于根的组合分支，嵌套业务对象的同名属性并非宿主保留位。 */
+function declaresSecretBindings(value: unknown): boolean {
+  if (!plain(value)) return false
+  return (plain(value.properties) && Object.hasOwn(value.properties, 'secretBindings')) ||
+    (Array.isArray(value.required) && value.required.includes('secretBindings')) ||
+    ['oneOf', 'anyOf', 'allOf'].some((key) => Array.isArray(value[key]) && value[key].some(declaresSecretBindings)) ||
+    declaresSecretBindings(value.not)
 }
 
 function plain(value: unknown): value is Record<string, unknown> {

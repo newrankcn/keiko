@@ -4,7 +4,7 @@
 
 本文普通 JSON 响应统一为 `code / data / msg`，成功 `code = 0`。下方响应对象与历史字段说明均指 `data` 内部；[公共对象字段](./schemas.md)与[数字错误码](./errors.md)可直接跳转查阅。
 
-Gateway 声明 `chat-images` 能力后，Desktop/Web 支持文件选择、粘贴与拖拽图片。仅本地及当前主会话可以上传和从 HTTP 创建含图 Run，渠道/扩展入站暂不接受图片。
+Gateway 声明 `chat-images` 能力后，Desktop/Web 的普通对话、项目对话和可在 Web 续聊的渠道会话均支持选择、粘贴与拖拽图片。纯图可用空正文，图文按整条消息交给模型；模型能力不可用时不自动换模型或丢图。企微单聊、群聊的图片入站复用同一附件存储，扩展上传仍限本地会话。
 
 所有端点沿用 Bearer、Origin 和 Gateway 就绪门禁。图片 URL 不包含 Token；浏览器必须使用带鉴权 fetch 获取 Blob，并在结束使用后释放 object URL。
 
@@ -96,11 +96,13 @@ data / 行为说明：`201 Created`，返回 `{ attachment }`：
 }
 ```
 
+Web 上传要求 `chat:write`。服务端在落盘前检查目标会话可用性及其当前模型（会话模型优先，再取 Agent 默认模型）；模型未启用或未找到返回 `MODEL_NOT_FOUND`，明确不支持图片返回 `MODEL_IMAGE_UNSUPPORTED`。客户端已知模型不支持时在选图、粘贴或拖入时提示，不添加或上传，也不清空草稿。
+
 Web 移除草稿只释放选择与预览。队列编辑、取消及消息编辑只更新各自附件清单，不删除文件。取消 Run 同样不删除文件。ready 文件不再适用 24 小时 TTL 和原 40 MiB 草稿配额，当前不新增会话总量上限；每次上传、每条输入及队列载荷仍独立限额。全服务最多同时解码 4 张上传。
 
 ## 创建含图 Run
 
-该场景使用 [创建 Run](./runs.md#创建-run) 接口，完整请求字段与响应以该节为准：
+只有符合原有直发条件的本地会话使用 [创建 Run](./runs.md#创建-run)；Web 在渠道会话中续聊时，上传后把 ID 发给[会话输入队列](./session-inputs.md#1-受理待发送输入)，不开放渠道会话直接创建 Run。下表说明本地直发，完整字段以 Run API 为准：
 
 | 项目 | 内容 |
 | --- | --- |
@@ -197,6 +199,7 @@ Run 和正式用户 Message 返回可选 `attachments` 元数据数组；Run.att
 | ATTACHMENT_LIMIT_EXCEEDED | 400 | 张数、合计大小或上传配额超限 |
 | ATTACHMENT_NOT_FOUND | 404 | 图片缺失、归属不符或尚未就绪 |
 | ATTACHMENT_DELETE_UNSUPPORTED | 405 | 附件随会话保存，不支持单独删除 |
+| MODEL_NOT_FOUND | 404 | 模型不存在或未启用 |
 | MODEL_IMAGE_UNSUPPORTED | 400 | 选定模型不支持图片输入 |
 
 恢复时的图片身份差异使用 `RUN_DEPENDENCY_CHANGED`。现有会话过期、删除、来源、并发和幂等错误沿用原码。
@@ -205,7 +208,7 @@ Run 和正式用户 Message 返回可选 `attachments` 元数据数组；Run.att
 
 文件直接位于 `<dataRoot>/agents/<agentId>/sessions/<sessionId>/attachments/<attachmentId>.<实际后缀>`；没有日期目录或共享 Blob 层。旧无后缀文件按登记继续读取。用户文件名只用于显示；写入中使用同目录 `.<attachmentId>.tmp`，独占发布完整文件后改 ready。
 
-`attachments` 表字段为 id、session_id、metadata、storage_key、state、created_at，没有 run_id、input_ref、retained_at 或引用计数。状态仅描述文件：先登记 staging，成功为 ready，失败为 deleting。每分钟有界维护只恢复或清理未完成写入，不清理 ready 文件。所有 I/O 纳入 Session 删除门禁，最终由会话目录异步清理覆盖。
+`attachments` 表字段为 id、session_id、metadata、storage_key、state、created_at，没有 run_id、input_ref、retained_at 或引用计数。状态仅描述文件：先登记 staging，成功为 ready，失败为 deleting。企微批次仅在原队列输入同时解锁的事务中整批转为 ready；启动后维护不会单独发布其半成品。每分钟有界维护只恢复或清理未完成写入，不清理 ready 文件。所有 I/O 纳入 Session 删除门禁，最终由会话目录异步清理覆盖。
 
 `runs` 表不保存附件清单副本。队列载荷和正式 Message 正文保存各自的有序附件清单；Run.attachments 从原始输入正文投影。入队、送达、编辑或取消不改变附件所有权。引导图片由具体正式 Message 表达，不并入初始 Run.attachments。见[会话输入 API](./session-inputs.md)。
 
@@ -223,6 +226,7 @@ Run 和正式用户 Message 返回可选 `attachments` 元数据数组；Run.att
 | 50201 | 503 | `GATEWAY_NOT_READY` | Gateway 尚未就绪或正在排空 |
 | 50602 | 409 | `IDEMPOTENCY_CONFLICT` | 幂等键对应不同请求 |
 | 50606 | 409 | `RUN_DEPENDENCY_CHANGED` | 任务执行依赖已变化 |
+| 50802 | 404 | `MODEL_NOT_FOUND` | 模型不存在或未启用 |
 | 51301 | 400 | `ATTACHMENT_INVALID` | 附件 ID、格式或内容不合法 |
 | 51302 | 413 | `ATTACHMENT_TOO_LARGE` | 附件超过字节限制 |
 | 51303 | 400 | `ATTACHMENT_LIMIT_EXCEEDED` | 附件数量或配额超限 |

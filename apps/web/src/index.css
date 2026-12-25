@@ -368,20 +368,62 @@
 .conversation-markdown h1 { font-size: 1.25rem; }
 .conversation-markdown h2 { font-size: 1.125rem; }
 .conversation-markdown h3 { font-size: 1rem; }
-.conversation-markdown ul { margin: .5rem 0; padding-left: 1.5rem; list-style: disc; }
-.conversation-markdown ol { margin: .5rem 0; padding-left: 1.5rem; list-style: decimal; }
+.conversation-markdown ul { margin: .5rem 0; padding-left: 1.5rem; list-style: disc outside; }
+.conversation-markdown ol { margin: .5rem 0; padding-left: 1.5rem; list-style: decimal outside; }
 .conversation-markdown li > p { margin: .25rem 0; }
-.conversation-markdown a { text-decoration: underline; text-underline-offset: 3px; transition: opacity 150ms var(--ease-keiko-out); }
-.conversation-markdown a:hover { opacity: 0.78; }
+.conversation-markdown a:not(.markdown-file-chip) { text-decoration: underline; text-underline-offset: 3px; transition: opacity 150ms var(--ease-keiko-out); }
+.conversation-markdown a:not(.markdown-file-chip):hover { opacity: 0.78; }
+.conversation-markdown a.markdown-file-chip { text-decoration: none; }
 .conversation-markdown blockquote { margin: .75rem 0; border-left: 2px solid var(--border-strong); padding-left: .875rem; color: var(--muted-foreground); }
+.conversation-markdown .markdown-callout-body > :first-child { margin-top: 0; }
+.conversation-markdown .markdown-callout-body > :last-child { margin-bottom: 0; }
 .conversation-markdown pre { max-width: 100%; overflow-x: auto; margin: .75rem 0; padding: .75rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--code-background); font-size: 12px; line-height: 1.6; }
 .conversation-markdown .markdown-code-block pre { margin: 0; border: 0; background: transparent; }
 .conversation-markdown :not(pre) > code { padding: .15rem .4rem; border-radius: .375rem; background: var(--muted); font-size: .88em; }
+.conversation-markdown a.markdown-file-chip code { padding: 0; border-radius: 0; background: transparent; font-size: inherit; }
 .conversation-markdown table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .conversation-markdown th, .conversation-markdown td { border: 1px solid var(--border); padding: .45rem .65rem; text-align: left; vertical-align: top; }
 .conversation-markdown th { background: var(--muted); font-weight: 600; }
 .conversation-markdown .katex-display { max-width: 100%; overflow-x: auto; overflow-y: hidden; padding-block: .25rem; }
 .conversation-markdown hr { margin: 1rem 0; border-top: 1px solid var(--border); }
+
+/* 计划与 Markdown 长文档排版：提供更舒展的段落节奏、清晰标题层级与重点对比度。 */
+.conversation-markdown.document-markdown { color: color-mix(in srgb, var(--foreground) 90%, transparent); }
+.conversation-markdown.document-markdown p { margin: .75rem 0; line-height: 1.75; }
+.conversation-markdown.document-markdown h1,
+.conversation-markdown.document-markdown h2,
+.conversation-markdown.document-markdown h3,
+.conversation-markdown.document-markdown h4,
+.conversation-markdown.document-markdown h5,
+.conversation-markdown.document-markdown h6 {
+  color: var(--foreground);
+  letter-spacing: -0.01em;
+}
+.conversation-markdown.document-markdown h1 {
+  margin: 1.5rem 0 1rem;
+  padding-bottom: .6rem;
+  border-bottom: 1px solid var(--border);
+  font-size: 1.375rem;
+  line-height: 1.35;
+}
+.conversation-markdown.document-markdown h2 { margin: 1.75rem 0 .75rem; font-size: 1.125rem; line-height: 1.4; }
+.conversation-markdown.document-markdown h3 { margin: 1.25rem 0 .5rem; font-size: .95rem; line-height: 1.45; }
+.conversation-markdown.document-markdown h4 { margin: 1rem 0 .4rem; font-size: .875rem; }
+.conversation-markdown.document-markdown ul,
+.conversation-markdown.document-markdown ol { margin: .75rem 0; padding-left: 1.4rem; }
+.conversation-markdown.document-markdown li { margin: .35rem 0; line-height: 1.7; }
+.conversation-markdown.document-markdown li > ul,
+.conversation-markdown.document-markdown li > ol { margin: .35rem 0; }
+.conversation-markdown.document-markdown strong,
+.conversation-markdown.document-markdown [data-streamdown="strong"] { color: var(--foreground); font-weight: 600; }
+.conversation-markdown.document-markdown hr { margin: 1.5rem 0; }
+.conversation-markdown.document-markdown .markdown-code-block { margin: 1rem 0; }
+.conversation-markdown.document-markdown :not(pre) > code { font-size: .85em; }
+.conversation-markdown.document-markdown table { font-size: 13px; }
+.conversation-markdown.document-markdown th,
+.conversation-markdown.document-markdown td { padding: .55rem .75rem; }
+.conversation-markdown.document-markdown > div > :first-child { margin-top: 0; }
+.conversation-markdown.document-markdown > div > :last-child { margin-bottom: 0; }
 
 /*
  * 宽屏主对话流下，顶层表格、代码块和 Mermaid 突破 780px 阅读列自适应扩展：

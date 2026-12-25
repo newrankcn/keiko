@@ -28,11 +28,11 @@ export class ModelStatisticsAccumulator {
   private latestUsage: { time: number; key: string } | undefined
   private latestContext: { time: number; key: string } | undefined
 
-  constructor(private readonly agentId: string, private readonly sessionId: string, private readonly modelId: string | null) {}
+  constructor(private readonly agentId: string, private readonly sessionId: string) {}
 
   /** 复制当前聚合基线，供 Worker 缓存叠加内存未落盘 Span 而不污染缓存状态。 */
   clone(): ModelStatisticsAccumulator {
-    const copy = new ModelStatisticsAccumulator(this.agentId, this.sessionId, this.modelId)
+    const copy = new ModelStatisticsAccumulator(this.agentId, this.sessionId)
     Object.assign(copy.result.contextUsage, this.result.contextUsage)
     Object.assign(copy.result.performance, this.result.performance)
     copy.meteredCalls = this.meteredCalls
@@ -58,7 +58,8 @@ export class ModelStatisticsAccumulator {
     const input = number('gen_ai.usage.input_tokens')
     const cacheRead = number('keiko.model.cache_read_tokens')
     const cacheWrite = number('keiko.model.cache_write_tokens')
-    if (input !== null && cacheRead !== null && cacheWrite !== null) {
+    const hasCompleteInputUsage = input !== null && cacheRead !== null && cacheWrite !== null
+    if (hasCompleteInputUsage) {
       this.meteredCalls++
       usage.totalInputTokens = (usage.totalInputTokens ?? 0) + input
       usage.totalCacheReadTokens = (usage.totalCacheReadTokens ?? 0) + cacheRead
@@ -68,7 +69,8 @@ export class ModelStatisticsAccumulator {
       typeof reason === 'string' && reason !== 'error' && reason !== 'aborted'
     if (!success) return
     const spanKey = `${span.context.traceId}:${span.context.spanId}`
-    if (span.name === 'keiko.model.request') {
+    const isRequest = span.name === 'keiko.model.request'
+    if (isRequest) {
       const firstTokenMs = number('keiko.model.first_token_ms')
       const output = number('gen_ai.usage.output_tokens')
       const duration = number('keiko.model.request_duration_ms')
@@ -85,15 +87,16 @@ export class ModelStatisticsAccumulator {
     }
     const order = { time: span.endTime[0] * 1000 + span.endTime[1] / 1e6, key: spanKey }
     const newer = (prior: typeof order | undefined) => !prior || order.time > prior.time || order.time === prior.time && order.key > prior.key
-    if (span.name === 'keiko.model.request' && newer(this.latestUsage)) {
+    // 只在收到更晚的有效计量时替换；模型变化或缺值不清空已有数据。
+    if (isRequest && hasCompleteInputUsage && newer(this.latestUsage)) {
       this.latestUsage = order
       usage.inputTokens = input; usage.cacheReadTokens = cacheRead; usage.cacheWriteTokens = cacheWrite
     }
-    if (newer(this.latestContext)) {
+    const contextTokens = number(isRequest ? 'keiko.model.total_tokens' : 'keiko.model.context_tokens')
+    if (contextTokens !== null && newer(this.latestContext)) {
       this.latestContext = order
-      usage.contextTokens = attrs['keiko.model.id'] === this.modelId
-        ? number(span.name === 'keiko.model.compaction' ? 'keiko.model.context_tokens' : 'keiko.model.total_tokens') : null
-      usage.measurement = usage.contextTokens === null ? null : span.name === 'keiko.model.compaction' ? 'estimate' : 'usage'
+      usage.contextTokens = contextTokens
+      usage.measurement = isRequest ? 'usage' : 'estimate'
     }
   }
 

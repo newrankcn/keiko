@@ -1,8 +1,9 @@
 import type { JsonObject, JsonSchema, JsonValue } from './common.js'
 import type { ToolEffect } from '../domain/tool.js'
-import type { ExtensionPackage, ExtensionCommandDeclaration } from './manifest.js'
+import type { ExtensionToolCallContext } from './lifecycle.js'
+import type { ExtensionPackage, ExtensionCommandDeclaration, ExtensionToolDeclaration } from './manifest.js'
 
-/** 可跨 IPC 同步至 Gateway 的受管模型工具元数据快照（内部底座保留，暂不向外部扩展公开）。 */
+/** 由宿主按扩展身份和静态声明派生的工具描述，不包含执行函数。 */
 export interface HostToolDescriptor {
   readonly extensionId: string
   readonly toolId: string
@@ -24,6 +25,14 @@ export const EXTENSION_TOOL_PREFIX = 'ext/'
 /** 将扩展包名与局部工具 ID 编码为唯一内部稳定工具名。 */
 export function formatExtensionToolName(extensionId: string, toolId: string): string {
   return `${EXTENSION_TOOL_PREFIX}${encodeURIComponent(extensionId)}/${toolId}`
+}
+
+/** 待触发目录和激活上报使用同一种投影；工具不能自行指定提供者、版本或内部名。 */
+export function describeExtensionTool(extension: { name: string; version: string }, tool: ExtensionToolDeclaration): HostToolDescriptor {
+  return {
+    extensionId: extension.name, toolId: tool.id, name: formatExtensionToolName(extension.name, tool.id),
+    version: extension.version, description: tool.description, effect: tool.effect, parameters: structuredClone(tool.parameters),
+  }
 }
 
 /** 解析新版受管扩展工具名；非 `ext/` 工具返回 undefined。 */
@@ -81,14 +90,10 @@ export type ExtensionDisposer = () => void | Promise<void>
 /** 单次激活的只读配置快照，不包含只写配置输入。 */
 export interface ExtensionConfiguration { readonly schemaVersion: number | null; readonly values: Readonly<Record<string, JsonValue>> }
 
-/** 专用宿主通道核验的调用归属，作者不能通过公开参数指定身份。 */
-export interface ExtensionHostCallContext {
-  readonly callId: string
-  readonly extensionId: string
-  readonly activationId: string
-  readonly generation: number
-  readonly signal: AbortSignal
-}
+/** invoke 的两类载荷；工具身份与业务输入分开，实例身份在 IPC scope 中单独校验。 */
+export type ExtensionHostInvocation =
+  | { kind: 'commands'; localId: string; callId: string; input: JsonValue; clientId: string }
+  | ({ kind: 'tools'; localId: string; input: JsonObject } & Omit<ExtensionToolCallContext, 'signal'>)
 
 /** 可传入宿主的纯数据候选；路径由 Gateway 核验，不携带数据库、函数或认证材料。 */
 export interface ExtensionHostCandidate {
@@ -126,11 +131,20 @@ export interface ExtensionToolSnapshot extends HostToolDescriptor {
   readonly generation: number
 }
 
-/** 由 Gateway 提供的受管工具端口；执行只在 Pi 审批与意图提交之后调用。 */
+/** 由 TaskRuntime 在接管执行时登记的归属，不随模型输入传入。 */
+export type ExtensionToolOwner = Pick<ExtensionToolCallContext, 'agentId' | 'sessionId' | 'runId'>
+
+/** 发现、占用、激活与分发分开；只有最后一步可进入工具回调。 */
 export interface ExtensionToolPort {
-  /** 等待选中工具的 Host 激活，再固定本次准备可用的代际。 */
-  prepareTools(names: readonly string[], signal: AbortSignal): Promise<readonly ExtensionToolSnapshot[]>
-  holdTools(tools: readonly ExtensionToolSnapshot[], owner: { agentId: string; runId: string }): () => void
+  /** 枚举已应用的可用 Host 声明，不启动按需实例。 */
+  prepareTools(signal: AbortSignal): Promise<readonly ExtensionToolSnapshot[]>
+  /** 登记本次执行的可见集合；返回的释放函数只在执行器物理退出时调用。 */
+  holdTools(tools: readonly ExtensionToolSnapshot[], owner: ExtensionToolOwner): () => void
+  /** 通过参数检查后、审批前固定该扩展的代际，同一 Run 重复取得不增加占用。 */
+  retainTool(tool: ExtensionToolSnapshot, runId: string): void
+  /** 获准后等待同代激活，返回时尚未分发，调用方仍须复核权限。 */
+  activateTool(tool: ExtensionToolSnapshot, runId: string, signal: AbortSignal): Promise<void>
+  /** 仅在工具意图已持久化后调用，响应不明的写入不得自动重放。 */
   invokeTool(tool: ExtensionToolSnapshot, input: JsonObject, call: {
     runId: string; toolCallId: string; deadline: number; signal: AbortSignal
   }): Promise<JsonValue>

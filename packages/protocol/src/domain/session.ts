@@ -461,10 +461,12 @@ export interface ContextCompactionFailedEventData {
   aborted: boolean
 }
 
-/** 保留期内会话模型观察的上下文统计；计量或观察缺失时保持 null。
+/**
+ * 保留期内会话模型观察的上下文统计；切换模型或新请求缺少计量时沿用最近有效样本。
  * 缓存率按输入计量完整的已结束 Span 累计，不受历史分页影响，允许随观察清理而减少。
  */
 export interface ConversationContextUsage {
+  /** 最近成功操作的有效用量或压缩估算，无可用样本时为 null。 */
   contextTokens: number | null
   /** 本地配置的上下文上限；未设置或模型不可用时为 null，不回退默认窗口。 */
   contextWindow: number | null

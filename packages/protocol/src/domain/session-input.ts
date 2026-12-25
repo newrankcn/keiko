@@ -24,9 +24,14 @@ export interface WebReplyStatus extends WebReplyTarget {
   status: ChannelOutboxStatus
 }
 
+/** 独立控制指令不接收图片，也没有可同步到渠道的模型回答。 */
+export function isStandaloneSessionControlInput(input: string): boolean {
+  return ['/new', '/clear', '/stop', '/compact'].includes(input.trim()) || parsePlanCommand(input) === ''
+}
+
 /** 宿主直接完成的命令只有控制回执。带需求的 /plan 仍由 Agent 正常回答。 */
 export function canSyncWebReply(input: string): boolean {
-  return !['/new', '/clear', '/stop', '/compact'].includes(input.trim()) && parsePlanCommand(input) !== ''
+  return !isStandaloneSessionControlInput(input)
 }
 
 /** 只校验已认证来源的持久格式，目标归属由存储事务验证。 */
@@ -46,6 +51,8 @@ export interface SessionInputRecord {
   requestHash: string
   input: string | null
   attachmentIds: readonly string[]
+  /** 渠道图片准备中：预分配 ID 已固定，媒体就绪前只能整批发布或取消。 */
+  channelImagesPending?: true
   references: readonly ContentReference[]
   runId: string | null
   targetEventRef: string | null
@@ -122,6 +129,9 @@ export function parseSessionInputRecord(value: unknown): SessionInputRecord {
       !nullableString(value.runId) || !reference(value.targetEventRef) || !reference(value.commitEventRef) ||
       !nullableString(value.errorCode) || !(value.finishedAt === null || date(value.finishedAt)) ||
       (value.webOrigin !== undefined && (!isWebInputOrigin(value.webOrigin) || value.delivery !== 'queue' || value.channelBatch !== undefined)) ||
+      (value.channelImagesPending !== undefined && (value.channelImagesPending !== true || value.state !== 'queued' ||
+        value.delivery !== 'queue' || value.webOrigin !== undefined || value.channelBatch !== undefined ||
+        !Array.isArray(value.attachmentIds) || !value.attachmentIds.length || !Array.isArray(value.references) || value.references.length !== 0)) ||
       (value.channelBatch !== undefined && (!object(value.channelBatch) ||
         !reference(value.channelBatch.firstInputRef) || value.channelBatch.firstInputRef === null || !date(value.channelBatch.readyAt)))) throw corrupt()
   const terminal = value.state === 'delivered' || value.state === 'cancelled'
@@ -150,7 +160,9 @@ export function assertSessionInputTransition(previous: SessionInputRecord, next:
   parseSessionInputRecord(next)
   if (!allowed[previous.state].includes(next.state) || next.revision !== previous.revision + 1 ||
       previous.keyHash !== next.keyHash || previous.requestHash !== next.requestHash ||
-      JSON.stringify(previous.webOrigin) !== JSON.stringify(next.webOrigin) ||
+      JSON.stringify(previous.webOrigin) !== JSON.stringify(next.webOrigin) || next.channelImagesPending ||
+      (previous.channelImagesPending && next.state !== 'cancelled' && (next.state !== 'queued' ||
+        JSON.stringify([previous.input, previous.attachmentIds]) !== JSON.stringify([next.input, next.attachmentIds]) || next.references.length !== 0)) ||
       (!(previous.state === 'queued' && next.state === 'queued') && !['delivered', 'cancelled'].includes(next.state) &&
         JSON.stringify([previous.input, previous.attachmentIds, previous.references]) !== JSON.stringify([next.input, next.attachmentIds, next.references]))) {
     throw Object.assign(new Error('消息已变化，请刷新后重试'), { code: 'IDEMPOTENCY_CONFLICT' })

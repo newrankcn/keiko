@@ -1,11 +1,9 @@
 import { isAcceptedExtensionPermission } from './common.js'
-import { formatExtensionToolName, parseExtensionToolName } from './runtime.js'
-import type { ExtensionToolSelection } from '../domain/agent.js'
 import type { JsonValue, JsonSchema } from './common.js'
 import type { ExtensionManifest, ExtensionPackage } from './manifest.js'
 import type { ExtensionSource } from './installation.js'
 import type { ExtensionRecord, ExtensionSetting } from './runtime.js'
-import { isExtensionLocalId, isExtensionName, validateExtensionPackage } from './manifest-validation.js'
+import { isExtensionName, validateExtensionPackage } from './manifest-validation.js'
 import { assertJsonValue, getExtensionValueError } from './json-validation.js'
 
 const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\da-zA-Z-]+(?:\.[\da-zA-Z-]+)*))?(?:\+([\da-zA-Z-]+(?:\.[\da-zA-Z-]+)*))?$/
@@ -146,15 +144,5 @@ export function validateExtensionSetting(value: unknown): asserts value is Exten
   if (value.config !== undefined) {
     if (!object(value.config)) fail(code, '扩展 config 须为对象')
     try { assertJsonValue(value.config) } catch { fail(code, '扩展 config 超出 JSON 边界') }
-  }
-}
-
-/** 允许保留暂未激活的配置，拒绝含糊的别名、通配与非规范编码。 */
-export function validateExtensionToolSelection(value: unknown, code = 'SETTINGS_INVALID'): asserts value is ExtensionToolSelection {
-  if (!object(value) || Object.keys(value).length > 256) fail(code, 'extensionTools 必须为有界策略对象')
-  for (const [name, policy] of Object.entries(value)) {
-    const tool = parseExtensionToolName(name)
-    if (!tool || !isExtensionId(tool.extensionId) || !isExtensionLocalId(tool.toolId) ||
-      formatExtensionToolName(tool.extensionId, tool.toolId) !== name || !['allow', 'ask', 'deny'].includes(String(policy))) fail(code, 'extensionTools 包含无效的工具名或策略')
   }
 }

@@ -12,7 +12,7 @@ export async function registerAttachmentRoutes(app: FastifyInstance, service: Im
       const mime = request.headers['content-type']?.split(';')[0]?.trim() ?? ''
       let fileName = '图片'
       try { fileName = decodeURIComponent(String(request.headers['x-keiko-file-name'] ?? '图片')) } catch { /* 文件名不影响图片内容验证。 */ }
-      const attachment = await service.upload(request.params.sessionId, request.body, mime, fileName)
+      const attachment = await service.uploadFromWeb(request.params.sessionId, request.body, mime, fileName)
       return reply.status(201).send({ attachment })
     })
     scope.get<{ Params: { sessionId: string; attachmentId: string } }>('/v1/sessions/:sessionId/attachments/:attachmentId/content', { config: { authenticatedOnly: true } }, async (request, reply) => {

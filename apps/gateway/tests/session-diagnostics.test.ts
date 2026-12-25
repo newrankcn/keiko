@@ -26,7 +26,7 @@ it('导出已保存的对话、工具父子关系与授权，并仅返回诊断�
         patch: '+file contents', patchTruncated: false } },
   }
   const snapshot: ConversationReadSnapshot = {
-    session, modelId: 'provider/model', contextWindow: null, activeRunId: null, nextCursor: 'older', currentTaskGroup: null,
+    session, contextWindow: null, activeRunId: null, nextCursor: 'older', currentTaskGroup: null,
     inputQueue: { sessionId: session.id, revision: 0, pausedReason: null, inputs: [], activeRunId: null },
     runs: [{
       run: { id: runId, sessionId: session.id, agentId: session.agentId, status: 'completed', input: '检查仓库',

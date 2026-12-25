@@ -45,6 +45,7 @@ interface MessageTimelineProps {
   onApprovalResolved: () => void
   onOpenFile: (href: string, run: Run) => void
   onOpenFileChange: (path: string, views: readonly ConversationRunView[]) => void
+  onImplementPlan?: (planId: string, run: Run) => Promise<boolean>
   currentAgent: AgentSummary | null
   hideApproval: boolean
   canEditMessages: boolean
@@ -86,6 +87,7 @@ const TimelineRunItem = memo(function TimelineRunItem({
   onApprovalResolved,
   onOpenFile,
   onOpenFileChange,
+  onImplementPlan,
   editDisabled,
   onContinue,
   onResend,
@@ -100,6 +102,7 @@ const TimelineRunItem = memo(function TimelineRunItem({
   onApprovalResolved: () => void
   onOpenFile: (href: string, run: Run) => void
   onOpenFileChange: (path: string, views: readonly ConversationRunView[]) => void
+  onImplementPlan?: MessageTimelineProps['onImplementPlan']
   editDisabled: boolean
   onContinue?: (run: Run) => Promise<boolean>
   onResend?: (run: Run, input: string, references: readonly ContentReference[]) => Promise<boolean>
@@ -130,6 +133,7 @@ const TimelineRunItem = memo(function TimelineRunItem({
           onApprovalResolved={onApprovalResolved}
           onOpenFile={onOpenFile}
           onOpenFileChange={onOpenFileChange}
+          onImplementPlan={onImplementPlan}
           editDisabled={editDisabled}
           onContinue={onContinue}
           onResend={onResend}
@@ -143,7 +147,7 @@ const TimelineRunItem = memo(function TimelineRunItem({
 
 /** 对话细粒度订阅执行快照；自动吸底、上滚脱离、历史前插与视口窗口化由同一滚动容器协作处理。 */
 export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftKey, promotingSessionId, pendingInput, isLoading, isLoadingHistory, loadingError,
-  replies, replyTargets, onReplyTo, onLoadHistory, onRetry, onApprovalResolved, onOpenFile, onOpenFileChange,
+  replies, replyTargets, onReplyTo, onLoadHistory, onRetry, onApprovalResolved, onOpenFile, onOpenFileChange, onImplementPlan,
   currentAgent, hideApproval, canEditMessages, onAddReference, onRetrySend, onResend, onContinue }: MessageTimelineProps) {
   const storedSessionId = useStore(appStore, (state) => state.conversationSessionId)
   const runs = useStore(appStore, (state) => state.conversationSessionId === sessionId ? state.conversationRuns : EMPTY_RUNS)
@@ -205,7 +209,8 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
             <MessageScrollerContent className="pb-6">
               {rows.map((row) => {
                 if ('message' in row) return <MessageScrollerItem key={row.key} messageId={row.key}>
-                  <LocalConversationMessage message={row.message} agentName={agentName} onRetry={onRetrySend} onDismiss={dismiss} />
+                  <LocalConversationMessage message={row.message} agentName={agentName} onDismiss={dismiss}
+                    onRetry={row.message.implementationPlanId && !onImplementPlan ? undefined : onRetrySend} />
                 </MessageScrollerItem>
                 const { view } = row
                 const editable = view === editableRun && view.origin?.kind === 'local'
@@ -223,6 +228,7 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
                     onApprovalResolved={onApprovalResolved}
                     onOpenFile={onOpenFile}
                     onOpenFileChange={onOpenFileChange}
+                    onImplementPlan={interactionsDisabled ? undefined : onImplementPlan}
                     editDisabled={editable || canReply ? interactionsDisabled : false}
                     onContinue={editable && view.run.input.trim() !== '/compact' && !isPlanModeOnlyRun(view.run) &&
                       (view.run.status === 'failed' || view.run.status === 'cancelled') ? onContinue : undefined}

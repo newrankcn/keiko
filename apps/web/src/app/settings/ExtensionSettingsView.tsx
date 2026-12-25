@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { GatewayConnectionError } from '@keiko/gateway-client'
-import { EXTENSION_TRUST_NOTICE, isHostExtensionEnabled, isClientExtensionEnabled, resolveExtensionEntry, type ExtensionInstallPreview, type JsonValue, type ExtensionListResponse, type ExtensionSetting, type ExtensionView, type ExtensionHostStatus, type ExtensionHostPhase } from '@keiko/protocol/extension/host'
+import { EXTENSION_TRUST_NOTICE, isHostExtensionEnabled, isClientExtensionEnabled, resolveExtensionEntry, type ExtensionInstallPreview, type JsonValue, type ExtensionListResponse, type ExtensionSetting, type ExtensionView, type ExtensionHostStatus, type ExtensionHostPhase, type ExtensionToolDeclaration, type HostToolDescriptor } from '@keiko/protocol/extension/host'
 import { gatewayClient } from '../../models/gateway/api.js'
 import { ContributionView, useClientHost } from '../../runtime/slot-renderer.js'
 import { ExtensionConfigForm } from './ExtensionConfigForm.js'
@@ -131,6 +131,7 @@ export function ExtensionSettingsView() {
       <p className="break-all text-xs">摘要 {preview.value.candidate.digest}</p>
       <p className="text-xs">Keiko 版本要求：{preview.value.candidate.package.engines.keiko} · API：{preview.value.candidate.package.keiko.api}</p>
       <p className="text-xs">权限：{preview.value.installation.approvedPermissions.join('、') || '无'} · 固定依赖 {preview.value.installation.dependencies.length} 项 · 安装脚本禁用</p>
+      <ToolCatalog declared={preview.value.candidate.package.keiko.contributes?.tools} />
       <p className="text-xs">安装保留当前配置和默认数据，完成后选择版本、保存并重启扩展生效。</p>
       {stale && <p role="alert" className="text-destructive">配置已变化，请重新预检。</p>}
       <Button disabled={locked || stale} onClick={() => void act(async () => {
@@ -147,6 +148,30 @@ export function ExtensionSettingsView() {
         extensionId, theme: document.documentElement.classList.contains('dark') ? 'dark' : 'light', locale: document.documentElement.lang || 'zh-CN',
       }} />
     </section>)}
+  </div>
+}
+
+/** 所选安装包和已应用 Host 可能不同；分开列出，避免把待重启的声明当成当前能力。 */
+function ToolCatalog({ declared, applied }: {
+  declared?: readonly ExtensionToolDeclaration[]
+  applied?: readonly HostToolDescriptor[]
+}) {
+  if (!declared?.length && !applied?.length) return null
+  const effects = { read: '读取', write: '写入', execute: '执行' }
+  const list = (label: string, tools: readonly (ExtensionToolDeclaration | HostToolDescriptor)[]) => <div>
+    <p className="font-medium">{label}（{tools.length}）</p>
+    <ul className="max-h-48 space-y-1 overflow-auto" aria-label={label}>
+      {tools.map((tool) => {
+        const name = 'name' in tool ? tool.name : tool.id
+        return <li key={name} className="break-words"><code className="break-all">{name}</code> · 声明：{effects[tool.effect]}（{tool.effect}） · {tool.description}</li>
+      })}
+    </ul>
+  </div>
+  return <div className="space-y-2 rounded bg-muted/50 p-2 text-xs">
+    {declared && list('所选版本声明的模型工具', declared)}
+    {applied && list('当前 Host 已应用的模型工具', applied)}
+    <p>启用 Host 并重启扩展后，所有智能体的新任务都可使用这些工具。Auto 每次审批（包括读取），Full 免工具审批。</p>
+    <p>旧的智能体工具策略（包括 deny）不再生效。要对所有智能体停用，请停用 Host 并重启扩展。</p>
   </div>
 }
 
@@ -190,9 +215,8 @@ function ExtensionRow({ extension, busy, save, remove, diagnostic }: {
     <p className="text-xs text-muted-foreground">{extension.extensionId} · Host {extension.hostStatus === 'registered' ? '待触发' : extension.hostStatus} · Client {extension.clientStatus}{extension.pendingChanges ? ' · 需重启扩展' : ''}</p>
     {[...new Set([extension.hostDiagnostic?.message, extension.clientDiagnostic?.message, diagnostic])].filter(Boolean).map((message) =>
       <p key={message} role="status" className="whitespace-pre-wrap break-words text-xs text-destructive">{message}</p>)}
-    {Boolean(extension.hostTools?.length) && <ul className="space-y-1 text-xs" aria-label="扩展模型工具">
-      {extension.hostTools?.map((tool) => <li key={tool.name}><code>{tool.name}</code> · {tool.effect}</li>)}
-    </ul>}
+    <ToolCatalog declared={extension.pendingChanges || draft || !extension.hostTools?.length ? pkg?.keiko.contributes?.tools : undefined}
+      applied={extension.hostTools} />
     {setting && <>
       <div className="flex flex-wrap items-center gap-3">
         {hasHost && <Button variant="outline" disabled={busy || Boolean(draft)} onClick={() => toggleDomain('host')}>{isHostExtensionEnabled(setting) ? '停用 Host' : '启用 Host'}</Button>}

@@ -71,10 +71,10 @@ export function ContextUsageIndicator({ contextWindow }: { contextWindow?: numbe
             </div>)}
           </dl>
           {ratio !== null && ratio > 1 && <p className="mt-3 text-xs leading-relaxed text-destructive">
-            最近用量已超过配置窗口。请在模型供应商中按实际模型核对上下文窗口。
+            最近记录的用量高于当前配置窗口，仅供参考。
           </p>}
           <p className="mt-3 border-t border-border pt-2 text-[11px] leading-relaxed text-muted-foreground">
-            上下文取最近成功请求的模型用量，压缩后显示估算值；使用率按配置窗口计算，未设置窗口时不限制，也不自动压缩。近期缓存率为有效样本的累计缓存读取 / 累计输入。统计仅覆盖近期可用数据，可能随清理减少；暂无有效用量或累计输入为零时显示未知。
+            显示本会话最近有效用量，压缩后显示估算值；使用率按当前配置窗口计算，仅供参考。未设置窗口时不限制，也不自动压缩。近期缓存率为有效样本的累计缓存读取 / 累计输入。统计可能随清理减少；无有效样本或缓存率分母为零时显示未知。
           </p>
         </section>
       </div>}

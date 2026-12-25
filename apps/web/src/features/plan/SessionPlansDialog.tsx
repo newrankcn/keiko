@@ -46,9 +46,13 @@ export function SessionPlansDialog({ sessionId, onSelect, onClose }: {
       <div className="space-y-2">{plans.map((plan) => <button key={plan.id} type="button" onClick={() => onSelect(plan)}
         className="flex w-full items-start gap-3 rounded-lg border border-border p-3 text-left hover:bg-accent/50">
         <FileText className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
-        <span className="min-w-0 flex-1"><span className="block break-words text-sm font-medium">{plan.title}</span>
-          <span className="mt-1 block break-all text-xs text-muted-foreground">{plan.fileName}</span>
-          <span className="mt-1 block text-xs text-muted-foreground">更新于 {new Date(plan.updatedAt).toLocaleString()}</span>
+        <span className="min-w-0 flex-1">
+          <span className="block break-words text-sm font-medium text-foreground">{plan.title}</span>
+          <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+            <span>更新于 {new Date(plan.updatedAt).toLocaleString()}</span>
+            <span aria-hidden="true">·</span>
+            <span className="break-all font-mono text-[11px]">{plan.fileName}</span>
+          </span>
         </span>
       </button>)}</div>
     </DialogContent>

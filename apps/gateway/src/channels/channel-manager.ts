@@ -6,7 +6,7 @@ import type {
   ChannelAccountSummary,
   ChannelAdapter,
   ChannelBinding,
-  ChannelInboundMessage,
+  ChannelInboundConsumer,
   ChannelMessageStore,
   ChannelRouter,
 } from '@keiko/protocol'
@@ -446,8 +446,8 @@ export class ChannelManager {
   }
 
   /** 迟到的连接回调按原适配器和已认证配置核验，不可进入替换后的账号。 */
-  private inboundConsumer(key: string, configured: ConfiguredAccount, adapter: ChannelAdapter) {
-    return async (message: ChannelInboundMessage, connectionIsCurrent?: () => boolean) => {
+  private inboundConsumer(key: string, configured: ConfiguredAccount, adapter: ChannelAdapter): ChannelInboundConsumer {
+    return async (message, connectionIsCurrent, readImage) => {
       const isCurrent = () => {
         const authenticated = this.authenticatedIdentities.get(key)
         return this.isAccountAdmissionOpen(configured.channelType, configured.accountId) && this.adapters.get(key) === adapter &&
@@ -458,7 +458,7 @@ export class ChannelManager {
       if (!isCurrent()) {
         throw channelError(GATEWAY_ERROR_CODES.CHANNEL_AUTH_FAILED, 'Inbound channel connection has not authenticated its current configuration')
       }
-      return this.orchestrator.acceptInbound(message, isCurrent)
+      return readImage ? this.orchestrator.acceptInbound(message, isCurrent, readImage) : this.orchestrator.acceptInbound(message, isCurrent)
     }
   }
 

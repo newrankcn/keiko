@@ -1,5 +1,7 @@
 import { QuestionSummary } from './QuestionSummary.js'
 import { RunFileChanges } from './RunFileChanges.js'
+import { RunPlanCard } from './RunPlanCard.js'
+import { collectRunPlanChanges } from '../../models/conversation/run-plans.js'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isRunTerminalStatus, type ContentReference, type Message, type Run, type WebReplyStatus, type WebReplyTarget } from '@keiko/protocol/domain'
 import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
@@ -192,12 +194,14 @@ const replyLabels: Record<WebReplyStatus['status'], string> = {
 }
 
 /** 已完成的历史直接复用原视图；继续执行仍在同一 Run 中更新。 */
-export const ConversationRun = memo(function ConversationRun({ view, agentName, hideApproval, onApprovalResolved, onOpenFile, onOpenFileChange, onResend, onContinue, onReply, reply, editDisabled = false }: {
+export const ConversationRun = memo(function ConversationRun({ view, agentName, hideApproval, onApprovalResolved, onOpenFile, onOpenFileChange,
+  onImplementPlan, onResend, onContinue, onReply, reply, editDisabled = false }: {
   reply?: WebReplyStatus
   onReply?: (target: WebReplyTarget) => void
   view: ConversationRunView; agentName: string; hideApproval: boolean; onApprovalResolved: () => void
   onOpenFile: (href: string, run: Run) => void
   onOpenFileChange: (path: string, views: readonly ConversationRunView[]) => void
+  onImplementPlan?: (planId: string, run: Run) => Promise<boolean>
   onResend?: (run: Run, input: string, references: readonly ContentReference[]) => Promise<boolean>
   onContinue?: (run: Run) => Promise<boolean>
   editDisabled?: boolean
@@ -224,6 +228,7 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
   const source = origin?.kind === 'web' ? `Web · ${origin.operatorId}` : origin?.kind === 'local' ? 'Web' : origin?.kind === 'channel'
     ? `${origin.channelType} · ${origin.accountId} · ${origin.peer.kind}:${origin.peer.id}` : null
   const terminal = isRunTerminalStatus(run.status)
+  const planChanges = useMemo(() => collectRunPlanChanges({ run, tools: view.tools }), [run, view.tools])
   const runViews = useMemo(() => [view], [view])
   const copy = async () => {
     const text = [...view.blocks.flatMap((block) => block.type === 'text' ? [block.text] : []), view.interruptedText].filter(Boolean).join('\n\n')
@@ -280,6 +285,9 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
             {view.retry.delayMs ? `，等待 ${Math.ceil(view.retry.delayMs / 1000)} 秒` : ''}</span>
         </div>}
         {terminal && <RunFileChanges views={runViews} onOpenFileChange={onOpenFileChange} />}
+        {planChanges.map((change) => <RunPlanCard key={change.plan.id} change={change}
+          onPreview={() => onOpenFile(change.plan.href, run)}
+          onImplement={onImplementPlan ? () => onImplementPlan(change.plan.id, run) : undefined} />)}
         {isGenerating && !hasReply && <ReplyProgress />}
         {terminal && (hasReply || view.interruptedText?.trim()) &&
           <button type="button" onClick={() => void copy()} onMouseLeave={() => setCopied(false)}

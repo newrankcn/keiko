@@ -33,6 +33,7 @@ const GATEWAY_TOKEN = 'test-super-gateway-token-1234567890'
 function createFakeDeps(options: {
   allowGatewayTokenWebLogin?: boolean
   persistDisableGatewayTokenWebLogin?: () => void
+  sessionTtlHours?: number
 } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-rbac-http-')))
   // 业务表使用内存库以消除 CI 虚拟盘 fsync 抖动；dir 仍保留供工作区排除目录与文件管理器路由测试使用。
@@ -45,6 +46,7 @@ function createFakeDeps(options: {
     gatewayToken: GATEWAY_TOKEN,
     allowGatewayTokenWebLogin: options.allowGatewayTokenWebLogin,
     persistDisableGatewayTokenWebLogin: options.persistDisableGatewayTokenWebLogin,
+    sessionTtlHours: options.sessionTtlHours,
   })
 
   const sessions = new Map<string, Session>()
@@ -569,6 +571,34 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(originlessResult.statusCode).toBe(201)
   })
 
+  it('issues renewed JWT with the configured sessionTtlHours', async () => {
+    const env = createFakeDeps({ sessionTtlHours: 1 })
+    const app = await buildServer(env.serverDeps)
+    cleanups.push(async () => {
+      await app.close()
+      env.db.close()
+      fs.rmSync(env.dir, { recursive: true, force: true })
+    })
+    const boot = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/bootstrap',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}` },
+      payload: { username: 'admin', nickname: '管理员', password: 'AdminPassword123' },
+    })
+    expect(boot.statusCode).toBe(201)
+    const before = Date.now()
+    const renew = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/session/renew',
+      headers: { authorization: `Bearer ${boot.json().data.token as string}`, 'x-keiko-client': 'web' },
+      payload: {},
+    })
+    expect(renew.statusCode).toBe(200)
+    const expiresAt = Date.parse(renew.json().data.expiresAt as string)
+    expect(expiresAt).toBeGreaterThan(before + 59 * 60 * 1000)
+    expect(expiresAt).toBeLessThan(Date.now() + 61 * 60 * 1000)
+  })
+
   it('supports bootstrap, HS256 JWT login, immediate revocation, API key redaction, and full_access guard', async () => {
     const env = createFakeDeps()
     const app = await buildServer(env.serverDeps)
@@ -716,7 +746,50 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(freshMe.statusCode).toBe(200)
     expect(freshMe.json().data.principal.userId).toBe(devUserId)
 
-    // 9. 管理员强制下线后，最新 JWT 也立即失效
+    // 9. 用户 JWT 可在有效期内续期；Gateway Token 不参与续期；旧 JWT 改密后不可续期
+    const renewRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/session/renew',
+      headers: { authorization: `Bearer ${refreshedJwt}`, 'x-keiko-client': 'web' },
+      payload: {},
+    })
+    expect(renewRes.statusCode).toBe(200)
+    expect(renewRes.headers['cache-control']).toBe('no-store')
+    const renewedJwt = renewRes.json().data.token as string
+    expect(renewedJwt).not.toBe(refreshedJwt)
+    expect(Number.isFinite(Date.parse(renewRes.json().data.expiresAt as string))).toBe(true)
+    expect((await app.inject({
+      method: 'GET',
+      url: '/v1/auth/me',
+      headers: { authorization: `Bearer ${renewedJwt}` },
+    })).statusCode).toBe(200)
+
+    const staleRenewRes = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/session/renew',
+      headers: { authorization: `Bearer ${devJwt}` },
+      payload: {},
+    })
+    expect(staleRenewRes.statusCode).toBe(401)
+    expect(staleRenewRes.json().code).toBe(50102)
+
+    const gatewayTokenRenew = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/session/renew',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}` },
+      payload: {},
+    })
+    expect(gatewayTokenRenew.statusCode).toBe(400)
+
+    const invalidBodyRenew = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/session/renew',
+      headers: { authorization: `Bearer ${renewedJwt}` },
+      payload: { unexpected: true },
+    })
+    expect(invalidBodyRenew.statusCode).toBe(400)
+
+    // 10. 管理员强制下线后，最新 JWT 也立即失效且不能续期
     const revokeRes = await app.inject({
       method: 'POST',
       url: `/v1/users/${devUserId}/revoke-sessions`,
@@ -730,6 +803,12 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       headers: { authorization: `Bearer ${refreshedJwt}` },
     })
     expect(revokedMe.statusCode).toBe(401)
+    expect((await app.inject({
+      method: 'POST',
+      url: '/v1/auth/session/renew',
+      headers: { authorization: `Bearer ${renewedJwt}` },
+      payload: {},
+    })).statusCode).toBe(401)
   })
 
   it('blocks web gateway-token access when allowGatewayTokenWebLogin is false while allowing loopback non-web CLI', async () => {

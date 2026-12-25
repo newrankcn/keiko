@@ -35,6 +35,8 @@ export function PromptModelMenu({
   const unavailable = disabled || (!canSelectModel && !canSelectThinking)
   const thinkingLabel = thinkingLevel ? THINKING_LEVEL_LABELS[thinkingLevel] : '关闭'
   const displayName = providerName ? `${providerName} / ${modelLabel}` : modelLabel
+  const triggerLabel = canSelectThinking ? `${displayName}，${thinkingLabel}` : displayName
+  const triggerTitle = currentModelId && currentModelId !== displayName ? `${triggerLabel}\n${currentModelId}` : triggerLabel
 
   useEffect(() => {
     if (unavailable) setOpen(false)
@@ -55,14 +57,16 @@ export function PromptModelMenu({
 
   return (
     <DropdownMenu modal={false} open={open && !unavailable} onOpenChange={setOpen}>
-      <DropdownMenuTrigger type="button" disabled={unavailable} title={currentModelId || modelLabel}
-        aria-label={`模型与推理设置：${displayName}${canSelectThinking ? `，${thinkingLabel}` : ''}`}
-        className="group flex h-7 max-w-[320px] items-center gap-1.5 rounded-full border border-border bg-secondary/60 px-3 text-[12px] font-medium text-foreground/85 transition-[transform,border-color,background-color] duration-150 ease-[var(--ease-keiko-out)] hover:border-border-strong hover:bg-secondary active:scale-[0.98] motion-reduce:active:scale-100 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-default disabled:opacity-50">
+      <DropdownMenuTrigger type="button" disabled={unavailable} title={triggerTitle}
+        aria-label={`模型与推理设置：${triggerLabel}`}
+        className={`group flex h-7 max-w-[320px] items-center gap-1.5 rounded-full border border-border bg-secondary/60 px-3 text-[12px] font-medium text-foreground/85 transition-[transform,border-color,background-color] duration-150 ease-[var(--ease-keiko-out)] hover:border-border-strong hover:bg-secondary active:scale-[0.98] motion-reduce:active:scale-100 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-default disabled:opacity-50 ${
+          canSelectThinking ? 'min-w-24' : 'min-w-14'
+        }`}>
         <span className="min-w-0 truncate">
           {providerName && <span className="text-muted-foreground">{providerName}<span className="px-1 text-border-strong" aria-hidden="true">/</span></span>}
           {modelLabel}
         </span>
-        {canSelectThinking && <><span className="text-border-strong" aria-hidden="true">|</span><span className="shrink-0 text-muted-foreground">{thinkingLabel}</span></>}
+        {canSelectThinking && <><span className="text-border-strong" aria-hidden="true">|</span><span className="shrink-0 whitespace-nowrap text-muted-foreground">{thinkingLabel}</span></>}
         <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-muted-foreground transition-transform duration-200 ease-[var(--ease-keiko-spring)] group-data-[state=open]:rotate-180 motion-reduce:transition-none" />
       </DropdownMenuTrigger>
       <DropdownMenuContent side="top" align="end" className="w-[min(16rem,46vw)]">

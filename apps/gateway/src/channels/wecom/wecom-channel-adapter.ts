@@ -24,6 +24,7 @@ import {
   type WsFrameHeaders,
 } from '@wecom/aibot-node-sdk'
 import { mapWecomMessage, DEFAULT_CHANNEL_INPUT_MAX_BYTES } from './wecom-message-mapper.js'
+import { downloadWecomImage } from './wecom-image-download.js'
 
 const DEFAULT_CALLBACK_LIMIT = 1_000
 const DEFAULT_CALLBACK_BYTES = 8 * 1024 * 1024
@@ -119,6 +120,8 @@ export interface WecomChannelAdapterOptions {
   secret: string
   endpoint: string
   clientFactory?: WecomSdkClientFactory
+  /** 默认按受限 HTTPS 拉取和解密，可在确定性测试中替换。 */
+  downloadImage?: typeof downloadWecomImage
   maxInputBytes?: number
   callbackLimit?: number
   callbackBytes?: number
@@ -148,6 +151,7 @@ interface ReplyContext {
   expiresAt: number
   generation: number
   released: boolean
+  imageDownload?: AbortController
 }
 
 /** 企业微信长连接适配器；原始回调帧只存在于当前账号的有界内存中。 */
@@ -158,6 +162,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
   private readonly secret: string
   private readonly endpoint: string
   private readonly clientFactory: WecomSdkClientFactory
+  private readonly downloadImage: typeof downloadWecomImage
   private readonly maxInputBytes: number
   private readonly callbackLimit: number
   private readonly callbackBytesLimit: number
@@ -205,6 +210,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
     this.secret = options.secret
     this.endpoint = options.endpoint
     this.clientFactory = options.clientFactory ?? createOfficialWecomClient
+    this.downloadImage = options.downloadImage ?? downloadWecomImage
     this.maxInputBytes = options.maxInputBytes ?? DEFAULT_CHANNEL_INPUT_MAX_BYTES
     this.callbackLimit = options.callbackLimit ?? DEFAULT_CALLBACK_LIMIT
     this.callbackBytesLimit = options.callbackBytes ?? DEFAULT_CALLBACK_BYTES
@@ -297,6 +303,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
   async beginDrain(): Promise<void> {
     this.accepting = false
     this.clearIdentityRetry()
+    for (const context of this.pendingFrames) context.imageDownload?.abort()
     await Promise.allSettled([...this.inboundOperations])
     this.clearPendingFrames()
   }
@@ -524,14 +531,18 @@ export class WecomChannelAdapter implements ChannelAdapter {
   }
 
   private dispatchFrame(context: ReplyContext): void {
-    let message
+    let mapped: ReturnType<typeof mapWecomMessage>
     try {
-      message = mapWecomMessage(extractBody(context.frame), {
+      mapped = mapWecomMessage(extractBody(context.frame), {
         accountId: this.accountId,
         authenticatedBotId: this.botId,
         maxInputBytes: this.maxInputBytes,
       })
-      context.peer = message.peer
+      context.peer = mapped.message.peer
+      // 等待回复时只保留 SDK 所需的请求标识；不把回调正文和媒体凭据留在回复缓存中。
+      const headers = isPlainObject(context.frame) ? context.frame.headers : undefined
+      const reqId = isPlainObject(headers) && isStableProviderId(headers.req_id) ? headers.req_id : ''
+      context.frame = { headers: { req_id: reqId } }
       this.onIngressLogEvent('adapter_message_mapped')
     } catch {
       this.pendingFrames.delete(context)
@@ -539,10 +550,22 @@ export class WecomChannelAdapter implements ChannelAdapter {
       this.emitDiagnostic('CHANNEL_MESSAGE_INVALID')
       return
     }
+    const { message, images } = mapped
     const messageId = message.externalMessageId
+    const isCurrent = () => this.accepting && !this.stopped && this.isUsableContext(context)
+    const imageDownload = images ? new AbortController() : undefined
+    context.imageDownload = imageDownload
     const task = (async () => {
       try {
-        const receipt = await this.consumer!(message, () => this.accepting && !this.stopped && this.isUsableContext(context))
+        const receipt = images && imageDownload
+          ? await this.consumer!(message, isCurrent, (index, maxBytes, signal) => {
+              const source = images[index]
+              if (!source || !isCurrent() || imageDownload.signal.aborted) {
+                throw Object.assign(new Error('企业微信图片回调已失效'), { code: 'CHANNEL_IMAGE_PREPARATION_INTERRUPTED' })
+              }
+              return this.downloadImage(source, maxBytes, AbortSignal.any([signal, imageDownload.signal]))
+            })
+          : await this.consumer!(message, isCurrent)
         if (receipt.passiveNotice && receipt.retainReplyContext && this.accepting && this.isUsableContext(context)) {
           const notice: ChannelOutboundMessage = {
             kind: 'status', channelType: this.channelType, accountId: this.accountId,
@@ -571,6 +594,9 @@ export class WecomChannelAdapter implements ChannelAdapter {
         }
       } catch (error) {
         this.emitDiagnostic(stableCode(error, 'CHANNEL_INGRESS_FAILED'))
+      } finally {
+        imageDownload?.abort()
+        context.imageDownload = undefined
       }
       this.pendingFrames.delete(context)
       this.releaseContextBytes(context)
@@ -793,6 +819,7 @@ export class WecomChannelAdapter implements ChannelAdapter {
   private releaseContextBytes(context: ReplyContext): void {
     if (context.released) return
     context.released = true
+    context.imageDownload?.abort()
     this.callbackBytes = Math.max(0, this.callbackBytes - context.bytes)
   }
 

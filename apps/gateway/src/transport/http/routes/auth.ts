@@ -9,8 +9,9 @@ import {
   type LoginInput,
   type LoginResponse,
   type LogoutInput,
+  type RenewSessionResponse,
 } from '@keiko/protocol/gateway'
-import type { AuthService } from '../../../infrastructure/rbac/auth-service.js'
+import type { AuthPrincipal, AuthService } from '../../../infrastructure/rbac/auth-service.js'
 
 function invalid(message: string): Error & { code: string } {
   return Object.assign(new Error(message), { code: 'INVALID_ARGUMENTS' })
@@ -28,7 +29,7 @@ function requireJsonObject<T>(value: unknown, allowedKeys: readonly string[]): T
   return value as T
 }
 
-function toPrincipalView(principal: import('../../../infrastructure/rbac/auth-service.js').AuthPrincipal): AuthPrincipalView {
+function toPrincipalView(principal: AuthPrincipal): AuthPrincipalView {
   return {
     kind: principal.kind,
     userId: principal.userId,
@@ -41,7 +42,10 @@ function toPrincipalView(principal: import('../../../infrastructure/rbac/auth-se
 }
 
 /** 注册登录、模式探测、首个管理员初始化、当前身份查询、改密与退出登录路由。 */
-export function registerAuthRoutes(app: FastifyInstance, authService: AuthService, onLogout?: (token: string) => void): void {
+export function registerAuthRoutes(app: FastifyInstance, authService: AuthService, hooks?: {
+  onLogout(token: string, principal: AuthPrincipal, revokeAll: boolean): void
+  onRenew(principal: AuthPrincipal, token: string): void
+}): void {
   app.get('/v1/auth/mode', { config: { publicAuth: true } }, async (_request, reply): Promise<AuthModeResponse> => {
     reply.header('Cache-Control', 'no-store')
     return authService.getAuthMode()
@@ -101,9 +105,36 @@ export function registerAuthRoutes(app: FastifyInstance, authService: AuthServic
       if (request.authPrincipal) {
         authService.logout(request.authPrincipal, body.revokeAll)
         const bearer = request.headers.authorization
-        if (onLogout && bearer?.startsWith('Bearer ')) onLogout(bearer.slice(7).trim())
+        if (bearer?.startsWith('Bearer ')) hooks?.onLogout(bearer.slice(7).trim(), request.authPrincipal, body.revokeAll === true)
       }
       return reply.status(200).send(gatewaySuccess(null))
+    },
+  )
+
+  app.post<{ Body: Record<string, never> }>(
+    '/v1/auth/session/renew',
+    { config: { authenticatedOnly: true }, bodyLimit: 1024 },
+    async (request, reply): Promise<RenewSessionResponse> => {
+      reply.header('Cache-Control', 'no-store')
+      const raw: unknown = request.body
+      if (raw !== undefined && raw !== null && raw !== '') {
+        requireJsonObject(raw, [])
+      }
+      const principal = request.authPrincipal
+      if (!principal) {
+        throw Object.assign(new Error('Gateway authentication token is required'), { code: 'GATEWAY_AUTH_REQUIRED' })
+      }
+      if (principal.kind !== 'user') {
+        throw invalid('仅账号登录凭据支持续期')
+      }
+      const bearer = request.headers.authorization
+      const token = bearer?.startsWith('Bearer ') ? bearer.slice('Bearer '.length).trim() : ''
+      if (!token) {
+        throw Object.assign(new Error('Gateway authentication token is required'), { code: 'GATEWAY_AUTH_REQUIRED' })
+      }
+      const renewed = authService.renewSession(token)
+      hooks?.onRenew(principal, renewed.token)
+      return renewed
     },
   )
 

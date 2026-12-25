@@ -61,7 +61,8 @@ function isTransientGatewayError(cause: unknown): boolean {
 export function createConversationModel(
   selectedId: string,
   onCapabilities: (sessionId: string, capabilities: SessionCapabilities) => void,
-  onAuthError?: () => void,
+  /** 认证失败回调；返回恢复结果 Promise 时由模型据此决定清除错误或回退到失效提示。 */
+  onAuthError?: () => void | Promise<unknown>,
   modelOptions?: ConversationModelOptions,
 ) {
   let status = {
@@ -289,8 +290,23 @@ export function createConversationModel(
         buffer = null
         if (isGatewayAuthenticationError(cause)) {
           clearRetryTimer()
-          onAuthError?.()
-          setError('登录凭据已失效，请重新登录。')
+          const recovery = onAuthError?.()
+          if (recovery && typeof (recovery as PromiseLike<unknown>).then === 'function') {
+            void Promise.resolve(recovery).then((outcome) => {
+              if (!isCurrent()) return
+              const status = outcome && typeof outcome === 'object' ? (outcome as { status?: unknown }).status : undefined
+              if (status === 'recovered' || status === 'ignored') {
+                setError(null)
+                scheduleRefresh(false)
+              } else {
+                setError('登录凭据已失效，请重新登录。')
+              }
+            }, () => {
+              if (isCurrent()) setError('登录凭据已失效，请重新登录。')
+            })
+          } else {
+            setError('登录凭据已失效，请重新登录。')
+          }
         } else if (!unsubscribeStream && isTransientGatewayError(cause)) {
           setError('服务正在重启或恢复会话，正在自动重连…')
           scheduleTransientRetry()

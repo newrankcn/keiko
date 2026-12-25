@@ -7,6 +7,9 @@ export const CHAT_IMAGE_LIMITS = {
   mimeTypes: ['image/png', 'image/jpeg', 'image/webp'] as const,
 } as const
 
+/** 已知目标模型不能接收当前图片输入的原因；不会触发模型切换。 */
+export type ImageInputModelError = 'MODEL_NOT_FOUND' | 'MODEL_IMAGE_UNSUPPORTED'
+
 /** Session 内不可变文件描述；归属与磁盘文件名由宿主登记，不携带输入业务绑定。 */
 export interface Attachment {
   id: string

@@ -5,7 +5,7 @@ import {
   type CompleteChannelDeliveryInput, type MessageCommittedEventData, type RunEvent, type SessionStore, type TelemetryPort,
 } from '@keiko/protocol'
 import type { ChannelManager } from './channel-manager.js'
-import { noRunMessage } from './channel-message-text.js'
+import { channelImageFailureText, noRunMessage } from './channel-message-text.js'
 
 const EVENT_BATCH_LIMIT = 100
 export const DEFAULT_CHANNEL_DELIVERY_MAX_CONCURRENT = 8
@@ -352,6 +352,8 @@ function terminalText(event: RunEvent): string {
   if (event.type === 'run.completed') return eventString(event, 'result') || '任务已完成。'
   if (event.type === 'run.cancelled') return '任务已取消。'
   const reason = eventString(event, 'errorReason')
+  const imageFailure = channelImageFailureText(reason)
+  if (imageFailure) return imageFailure
   if (reason === 'MODEL_NOT_FOUND') return '当前智能体未配置可用模型，请在控制台启用并分配模型后重试。'
   if (reason === 'MAX_TURNS_EXCEEDED') return '本次任务已达到模型调用轮数上限。可在当前聊天发送消息继续任务。'
   if (reason === 'TOOL_TIMEOUT') return '工具执行超时，任务已停止。请缩小单次操作范围后重试，详情可在控制台查看。'

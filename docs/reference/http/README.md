@@ -40,7 +40,7 @@
   * Token 默认保存在 `<dataRoot>/config/gateway-token`，或通过环境变量 `KEIKO_GATEWAY_TOKEN` 注入。未提供或校验失败返回 `401 GATEWAY_AUTH_REQUIRED` 或 `401 GATEWAY_AUTH_INVALID`。
   * `GET/HEAD /`、`/index.html` 和 `/assets/*` 公开提供 Web 任务台页面及静态资源，仍受 Origin 校验。新实例默认引导创建管理员账号，首次建号不要求 Token 或限制访问来源；已初始化的实例默认使用账号密码登录。通过 `GET /v1/gateway/status` 验证后进入任务台；桌面打开可使用下述单次授权自动连接，业务接口鉴权不变。
   * 桌面以本机 Bearer 请求 `POST /v1/gateway/browser-authorizations` 创建 60 秒有效的授权码，经 URL fragment 交给网页。网页立即清除 fragment，使用 `POST /v1/gateway/browser-authorizations/redeem` 提交 `{ code }` 单次兑换 `{ token, instanceId }`；兑换无需已有 Bearer，但须直连回环地址，Host 为实际本机端口，Origin 与创建时的来源精确一致。授权码只保存在当前进程的有界内存中，重启失效；详情见 [Gateway 接口](./gateway.md#21-桌面浏览器自动连接)。
-  * Web 端登录凭据（含账号密码登录 JWT 与 Gateway Token）统一按持久 `instanceId` 保存在浏览器的 `localStorage`（键 `keiko.auth:<instanceId>`，禁用时降级至 `sessionStorage`），HTTP/SSE 请求均通过 Bearer 请求头携带，不进入 URL 或 Cookie。多个 Keiko 实例登录态相互独立；重启 Gateway 或关闭浏览器重开后在有效期内无需重新登录。禁用 Web 端 Gateway Token 登录后会自动移除本地保存的 `gateway-token`；点击“退出登录”清除当前实例凭据并同步登出同实例其他标签页，不停止 Gateway 或取消任务；鉴权失效时返回登录页。
+  * Web 端登录凭据（含账号密码登录 JWT 与 Gateway Token）统一按持久 `instanceId` 保存在浏览器的 `localStorage`（键 `keiko.auth:<instanceId>`，禁用时降级至 `sessionStorage`），HTTP/SSE 请求均通过 Bearer 请求头携带，不进入 URL 或 Cookie。多个 Keiko 实例登录态相互独立；重启 Gateway 或关闭浏览器重开后在有效期内无需重新登录，账号登录页面活跃期间在到期前自动续签并同步同实例其他标签页，鉴权失败先验证最新凭据再决定恢复或登出。禁用 Web 端 Gateway Token 登录后会自动移除本地保存的 `gateway-token`；点击“退出登录”清除当前实例凭据并同步登出同实例其他标签页，不停止 Gateway 或取消任务；确认凭据失效时返回登录页。
 * **安全域与跨域防护**：
   * 常规业务接口不校验请求 Host 白名单；一次性浏览器授权接口额外要求本机 Host 与实际监听端口。浏览器来源默认允许本地与桌面来源，通过 `gateway.controlUi.allowedOrigins` 追加远程来源，CORS 违规返回 `403 FORBIDDEN_CORS`；首次建号接口不限制 Origin。`gateway.bind` 默认回环，显式 `0.0.0.0` 监听全部 IPv4 网卡；业务接口仍使用 Bearer Token。
 
@@ -88,7 +88,7 @@ HTTP 状态继续表示请求结果：创建为 201、异步受理为 202，异�
 | [**`agents.md`**](./agents.md) | 智能体发现、选择与配置管理 | • `GET/POST /v1/agents`：查询摘要与默认目标，或在线创建 Agent<br/>• `GET/POST/DELETE /v1/agents/:agentId`：读取配置、原子保存四项配置，或同步永久删除空闲的非默认 Agent（先 GET deletion-preview 确认范围）<br/>• `GET /v1/agents/:agentId/skills`：查询 Skill 摘要<br/>• `PUT /v1/agents/:agentId/model`：分配已配置模型<br/>• `PUT /v1/agents/:agentId/access-mode`：保存 Agent 共享访问模式 |
 | [**`event-stream.md`**](./event-stream.md) | 控制面多路复用事件流 (WebSocket) | • `POST /v1/events/tickets`：申请一次性票据<br/>• `WebSocket /v1/streams/events`：单连接复用全局会话概览、当前会话事件/队列与浏览器状态 |
 | [**`browser.md`**](./browser.md) | 托管浏览器 | `GET /v1/browser/status`、`POST /v1/browser/{detect,open,stop,takeover,release,tickets}`，`WebSocket /v1/streams/browser/media`（兼容 `/v1/browser/stream` 与 SSE `/v1/browser/events`） |
-| [**`terminal.md`**](./terminal.md) | 工作区终端 | `POST /v1/terminal/tickets`、`WebSocket /v1/streams/terminal`（兼容 `/v1/terminal/stream`）：管理员交互式 Shell |
+| [**`terminal.md`**](./terminal.md) | 工作区终端 | `POST /v1/terminal/tickets`、`POST /v1/terminal/close`、`WebSocket /v1/streams/terminal`：管理员交互式 Shell 与断线恢复 |
 | [**`jobs.md`**](./jobs.md) | 共享业务操作 | • `GET /v1/jobs`、`GET /v1/jobs/:jobId`：状态与脱敏结果<br/>• `POST /v1/jobs/:jobId/retry`：业务校验后重试<br/>• `POST /v1/jobs/:jobId/cancel`：安全取消 |
 | [**`session-inputs.md`**](./session-inputs.md) | 运行中输入、持久队列与引导 | • `GET/POST /v1/sessions/:sessionId/inputs`：快照、更新流与入队<br/>• `POST/DELETE .../inputs/:inputRef`：编辑/取消<br/>• `POST .../inputs/:inputRef/steer`：引导<br/>• `POST .../inputs/resume`：恢复队列 |
 | [**`memory.md`**](./memory.md) | Agent 记忆与历史召回 | • 只读能力信息与 Markdown 文件 CRUD<br/>• 记忆/历史搜索、片段读取、来源解释及使用审计<br/>• 整理任务创建、分页、预览、审核与起点重建 |

@@ -13,8 +13,10 @@ import {
   subscribeAuthSync,
   subscribeGatewayTokenWebLoginDisabled,
 } from '../models/auth/auth-policy-sync.js'
+import { startSessionRenewal } from '../models/auth/session-renewal.js'
 import { authStore } from '../models/auth/auth-store.js'
 import { useAuth, usePermission } from '../features/auth/usePermission.js'
+import { disposeWorkspaceTerminals } from '../features/terminal/workspace.js'
 import {
   activateStoredAuth,
   clearDisabledGatewayTokenAuth,
@@ -33,9 +35,11 @@ import {
   logoutSession,
   markExtensionDocumentUsed,
   prepareGatewayConnection,
+  recoverAuthentication,
   rememberAuthenticatedPrincipal,
   restoreDesktopGatewayConnection,
   syncUserAuthFromStorage,
+  type AuthRecoveryResult,
 } from '../models/gateway/api.js'
 import { ClientCordisHost } from '../runtime/cordis-host.js'
 import { ClientHostContext } from '../runtime/slot-renderer.js'
@@ -83,55 +87,85 @@ export function App() {
     }
   }, [])
 
+  /** 统一认证失败恢复：先同步/验证最新凭据，确认失效才走 CAS 清理并回到登录页。 */
+  const requireAuthentication = useCallback((failedToken?: string): Promise<AuthRecoveryResult> => {
+    const principal = authStore.getState().principal
+    const expectedUserId = principal?.kind === 'user' ? principal.userId : undefined
+    return recoverAuthentication({ failedToken, expectedUserId }).then((result) => {
+      if (!mountedRef.current) return result
+      if (result.status === 'ignored') return result
+      if (result.status === 'recovered') {
+        if (result.principal) {
+          rememberAuthenticatedPrincipal(result.principal)
+          authStore.getState().setPrincipal(result.principal)
+        }
+        setConnectionError('')
+        setReconnectPending(false)
+        return result
+      }
+      if (result.status === 'logged-out') {
+        clearTimeout(reconnectTimerRef.current)
+        promptDraftStore.getState().clearDrafts()
+        appStore.getState().setGatewayHealthy(false)
+        authStore.getState().clearAuth()
+        setSetupSkipped(false)
+        setReconnectPending(false)
+        setConnected(false)
+        setConnectionError('登录凭据已失效，请重新登录。')
+      }
+      return result
+    })
+  }, [])
+
   // 认证并固定实例 ID 后同步主体权限并恢复本地偏好，避免业务页重复前置状态探测。
   const finishConnection = useCallback(async (
     options: { readonly propagateNetworkError?: boolean } = {},
   ): Promise<boolean> => {
-    const attemptedToken = getGatewayToken()
-    try {
-      const [currentPrincipal, mode] = await Promise.all([
-        getCurrentUser(),
-        getAuthMode().catch(() => authStore.getState().authMode),
-      ])
-      rememberAuthenticatedPrincipal(currentPrincipal)
-      authStore.getState().setPrincipal(currentPrincipal)
-      if (mode) authStore.getState().setAuthMode(mode)
-    } catch (error) {
-      if (isGatewayAuthenticationError(error)) {
-        const currentToken = getGatewayToken()
-        if (attemptedToken && currentToken && currentToken !== attemptedToken) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const attemptedToken = getGatewayToken()
+      try {
+        const [currentPrincipal, mode] = await Promise.all([
+          getCurrentUser(),
+          getAuthMode().catch(() => authStore.getState().authMode),
+        ])
+        rememberAuthenticatedPrincipal(currentPrincipal)
+        authStore.getState().setPrincipal(currentPrincipal)
+        if (mode) authStore.getState().setAuthMode(mode)
+      } catch (error) {
+        if (isGatewayAuthenticationError(error)) {
+          const recovery = await requireAuthentication(attemptedToken)
+          if (attempt === 0 && (recovery.status === 'recovered' || recovery.status === 'ignored')) continue
+          if (recovery.status === 'unreachable') {
+            setReconnectPending(true)
+            setConnectionError('Gateway 暂不可达或正在重启，服务恢复后将自动重新连接。')
+          }
           return false
         }
-        clearGatewayToken({ expectedToken: attemptedToken })
-        authStore.getState().clearAuth()
-        setConnected(false)
-        setReconnectPending(false)
-        setSetupSkipped(false)
-        setConnectionError('登录凭据已失效，请重新登录。')
+        if (options.propagateNetworkError) throw error
+        setConnectionError('无法连接 Gateway，请确认服务已启动后重试。')
         return false
       }
-      if (options.propagateNetworkError) throw error
-      setConnectionError('无法连接 Gateway，请确认服务已启动后重试。')
-      return false
+      const preferences = loadDesktopPreferences()
+      setSetupSkipped(Boolean(preferences.setupSkipped))
+      appStore.setState({
+        isGatewayHealthy: true,
+        homeDirectory: getGatewayHomeDirectory(),
+        lastModelId: preferences.lastModelId,
+        thinkingSelections: preferences.thinkingSelections,
+        railPreferences: preferences.rail,
+        leftSidebarWidth: preferences.leftSidebarWidth ?? LEFT_SIDEBAR_DEFAULT_WIDTH,
+      })
+      setReconnectPending(false)
+      setConnectionError('')
+      setConnected(true)
+      return true
     }
-    const preferences = loadDesktopPreferences()
-    setSetupSkipped(Boolean(preferences.setupSkipped))
-    appStore.setState({
-      isGatewayHealthy: true,
-      homeDirectory: getGatewayHomeDirectory(),
-      lastModelId: preferences.lastModelId,
-      thinkingSelections: preferences.thinkingSelections,
-      railPreferences: preferences.rail,
-      leftSidebarWidth: preferences.leftSidebarWidth ?? LEFT_SIDEBAR_DEFAULT_WIDTH,
-    })
-    setReconnectPending(false)
-    setConnectionError('')
-    setConnected(true)
-    return true
-  }, [])
+    return false
+  }, [requireAuthentication])
 
   const disconnect = useCallback((options?: { revokeAll?: boolean }) => {
     clearTimeout(reconnectTimerRef.current)
+    disposeWorkspaceTerminals()
     const currentPrincipal = authStore.getState().principal
     if (currentPrincipal?.kind === 'user') {
       void logoutSession({ revokeAll: options?.revokeAll }).catch(() => undefined)
@@ -144,23 +178,6 @@ export function App() {
     if (clearGatewayToken({ broadcastClear: true })) return
     setConnected(false)
     setConnectionError('')
-  }, [])
-
-  const requireAuthentication = useCallback((failedToken?: string) => {
-    const currentToken = getGatewayToken()
-    if (failedToken && currentToken && currentToken !== failedToken) {
-      // 其他标签页已完成续签（如修改密码），忽略迟到旧请求的 401。
-      return
-    }
-    clearTimeout(reconnectTimerRef.current)
-    promptDraftStore.getState().clearDrafts()
-    appStore.getState().setGatewayHealthy(false)
-    authStore.getState().clearAuth()
-    setSetupSkipped(false)
-    setReconnectPending(false)
-    if (clearGatewayToken({ expectedToken: failedToken })) return
-    setConnected(false)
-    setConnectionError('登录凭据已失效，请重新登录。')
   }, [])
 
   const handleSetupAlreadyInitialized = useCallback((message: string) => {
@@ -223,12 +240,19 @@ export function App() {
         await getGatewayStatus()
         if (isDisposed()) return 'stopped'
         const ok = await finishConnection({ propagateNetworkError: true })
-        return ok ? 'connected' : 'need-login'
+        if (ok) return 'connected'
+        // 恢复期间网关不可达时保留凭据并进入退避重连；仅确认凭据已清理才回到登录页。
+        return getGatewayToken() || hasPersistentAuth() ? 'retry' : 'need-login'
       } catch (error) {
         if (isDisposed()) return 'stopped'
         if (isGatewayAuthenticationError(error)) {
-          requireAuthentication(attemptedToken)
-          return 'need-login'
+          const recovery = await requireAuthentication(attemptedToken)
+          if (isDisposed()) return 'stopped'
+          if (recovery.status === 'logged-out') return 'need-login'
+          if (recovery.status === 'recovered' || recovery.status === 'ignored') return 'retry'
+          setReconnectPending(true)
+          setConnectionError('Gateway 暂不可达或正在重启，服务恢复后将自动重新连接。')
+          return 'retry'
         }
         // 非 401 错误（网络中断 / Gateway 正在重启 / 503）：保留本地凭据并进入自动退避重连等待。
         setReconnectPending(true)
@@ -280,6 +304,12 @@ export function App() {
     if (connected && !needsSetup && canManageSystem) return startSystemUpdateMonitoring(requireAuthentication)
   }, [connected, needsSetup, canManageSystem, requireAuthentication])
 
+  // 活跃账号会话在到期前自动续签；Gateway Token 不参与排程，认证失败统一交由恢复入口处理。
+  useEffect(() => {
+    if (!connected || needsSetup || principal?.kind !== 'user') return
+    return startSessionRenewal({ onAuthError: () => requireAuthentication() })
+  }, [connected, needsSetup, principal?.kind, requireAuthentication])
+
   // 同一实例在其他标签页关闭 Web 端 Token 登录、改密续签或退出登录时，精准按实例同步状态，不影响其他 Keiko 实例。
   useEffect(() => {
     if (!connected) return
@@ -307,11 +337,12 @@ export function App() {
         onAuthUpdated: (event) => {
           const currentPrincipal = authStore.getState().principal
           if (currentPrincipal?.kind === 'user' && currentPrincipal.userId === event.userId) {
-            syncUserAuthFromStorage(event.userId)
+            if (syncUserAuthFromStorage(event.userId)) setConnectionError('')
           }
         },
         onAuthCleared: () => {
           clearTimeout(reconnectTimerRef.current)
+          disposeWorkspaceTerminals()
           promptDraftStore.getState().clearDrafts()
           appStore.getState().setGatewayHealthy(false)
           authStore.getState().clearAuth()

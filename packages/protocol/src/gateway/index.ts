@@ -221,7 +221,7 @@ export interface AgentSummary {
 }
 
 /** Agent 管理详情与摘要共享结构化字段；档案正文通过独立接口管理。 */
-export type AgentConfigurationView = AgentSummary & { extensionTools?: import('../domain/agent.js').ExtensionToolSelection }
+export type AgentConfigurationView = AgentSummary
 
 /** Agent 默认工作约定的完整正文与字节版本；仅对应专属目录中的 AGENTS.md。 */
 export interface AgentInstructionsDocument {
@@ -242,8 +242,6 @@ export interface UpdateAgentConfigurationInput {
   /** 绝对路径或 ~/；保存时校验格式，新 Run 校验目录存在性与资源授权。 */
   workspace?: string
   accessMode?: AccessMode
-  /** 整体替换扩展工具策略，空对象清除。 */
-  extensionTools?: import('../domain/agent.js').ExtensionToolSelection
 }
 
 /** 创建 Agent；ID 大小写不敏感，其余字段省略时继承应用默认值，不接受 null。 */
@@ -408,6 +406,27 @@ export interface UpdateMcpServerInput {
   credentials?: Readonly<Record<string, string>> | null
   /** 单独更新或清除预注册 OAuth Client Secret；不得与 name/enabled/transport 混合提交。 */
   oauthClientSecret?: string | null
+}
+
+/** 显式重载 mcp.json 时单个 Server 的运行时清理或自动发现失败；不回滚已提交配置。 */
+export interface ReloadMcpServersFailure {
+  serverId: string
+  error: string
+  /** 失败时的稳定错误码（如 MCP_AUTH_REQUIRED、MCP_CONNECTION_FAILED）；非网关异常时省略。 */
+  code?: string
+}
+
+/** 显式重载 mcp.json 后的脱敏视图与变更摘要。 */
+export interface ReloadMcpServersResult {
+  servers: McpServerView[]
+  /** 新文件中新增的 Server ID，按文件登记顺序。 */
+  added: string[]
+  /** 名称、启用状态或配置指纹发生变化的 Server ID。 */
+  updated: string[]
+  /** 新文件中已移除的 Server ID。 */
+  removed: string[]
+  /** 已提交配置后运行时清理或自动发现失败的条目，不回滚本次重载。 */
+  failures: ReloadMcpServersFailure[]
 }
 
 /** 进行中的 MCP OAuth 授权会话状态；仅保存在内存，永不返回 codeVerifier 或 Token。 */
@@ -750,6 +769,7 @@ export const GATEWAY_ERROR_CODES = {
   BROWSER_INSTALL_FAILED: 'BROWSER_INSTALL_FAILED',
   TERMINAL_TICKET_INVALID: 'TERMINAL_TICKET_INVALID',
   TERMINAL_LIMIT: 'TERMINAL_LIMIT',
+  TERMINAL_SESSION_ENDED: 'TERMINAL_SESSION_ENDED',
   STREAM_TICKET_INVALID: 'STREAM_TICKET_INVALID',
   STREAM_LIMIT: 'STREAM_LIMIT',
 } as const

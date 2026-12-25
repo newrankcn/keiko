@@ -22,7 +22,7 @@ import {
   KeikoStorageError,
 } from '@keiko/protocol'
 import { expandTilde } from './storage-path.js'
-import { canonicalJsonValue, isExtensionId, validateExtensionSetting, validateExtensionToolSelection, type ExtensionSetting } from '@keiko/protocol/extension/host'
+import { canonicalJsonValue, isExtensionId, validateExtensionSetting, type ExtensionSetting } from '@keiko/protocol/extension/host'
 import type {
   BrowserSettings,
   ChannelBindingSetting,
@@ -137,6 +137,53 @@ const KNOWN_SETTINGS_KEYS = new Set([
   'channels',
   'bindings',
 ])
+
+const KNOWN_AGENT_KEYS = new Set<string>(
+  ['id', 'name', 'modelId', 'workspace', 'limits', 'accessMode'] satisfies (keyof AgentDefinition)[],
+)
+
+/** 仅启动读取使用。投影发生在默认值合并前；无效的容器不能变成空配置。 */
+export function selectAgentFields<T extends Partial<AgentDefinition>>(agent: T): Pick<T, keyof T & keyof AgentDefinition> {
+  if (!isPlainObject(agent)) throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Each agent must be an object')
+  const keys = Object.keys(agent).filter((key): key is keyof AgentDefinition => KNOWN_AGENT_KEYS.has(key))
+  return Object.fromEntries(keys.map((key) => [key, agent[key]])) as Pick<T, keyof T & keyof AgentDefinition>
+}
+
+/** 文件和嵌入式名单共用字段选择，嵌套的服务配置仍由原校验器严格检查。 */
+export function selectAgentDefinitions(agents: AgentDefinition[]): AgentDefinition[] {
+  if (!Array.isArray(agents)) throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'agents must be a non-empty array')
+  return agents.map((agent) => selectAgentFields(agent))
+}
+
+/** 原始文档只供冲突检测及写回使用，不能交付给运行时或管理 API。 */
+interface SettingsDocument {
+  effective: KeikoSettings
+  source?: { parsed: KeikoSettings & Record<string, unknown>; content: string }
+}
+
+/** 对普通 JSON 按内容比较；附加数据超出规范化预算时仍可用原文检测冲突。 */
+function settingsDocumentRevision(source: SettingsDocument['source']): string {
+  if (!source) return 'absent'
+  try { return hashCanonicalRevision(source.parsed) }
+  catch (cause) {
+    const code = (cause as { code?: string } | null)?.code
+    if (code !== 'EXTENSION_PAYLOAD_TOO_LARGE' && code !== 'EXTENSION_JSON_INVALID') throw cause
+    return `sha256:${crypto.createHash('sha256').update(source.content).digest('hex')}`
+  }
+}
+
+/** 仅合回原文件的扩展字段，名单按新值重建，不能通过位置继承或复活已删除项。 */
+function preserveAdditionalFields(next: KeikoSettings, source?: KeikoSettings): KeikoSettings {
+  validateSettingsSchema(next)
+  if (!source) return next
+  const extras = (value: object, known: ReadonlySet<string>) => Object.fromEntries(Object.entries(value).filter(([key]) => !known.has(key)))
+  const root = extras(source, KNOWN_SETTINGS_KEYS)
+  delete root.uiComposition // 专门废弃的旧字段仍沿用原写回规则。
+  const previous = new Map(source.agents?.map((agent) => [normalizeAgentId(agent.id), extras(agent, KNOWN_AGENT_KEYS)]))
+  const result = { ...root, ...next }
+  if (next.agents) result.agents = next.agents.map((agent) => ({ ...previous.get(normalizeAgentId(agent.id)), ...agent }))
+  return result
+}
 
 const KNOWN_LIMIT_KEYS = new Set([
   'toolTimeoutMs',
@@ -368,9 +415,8 @@ export function validateSettingsSchema(obj: any): void {
       if (!agent || typeof agent !== 'object' || Array.isArray(agent)) {
         throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Each agent must be an object')
       }
-      if (agent.extensionTools !== undefined) validateExtensionToolSelection(agent.extensionTools)
       for (const key of Object.keys(agent)) {
-        if (!['id', 'name', 'modelId', 'workspace', 'limits', 'accessMode', 'extensionTools'].includes(key)) {
+        if (!KNOWN_AGENT_KEYS.has(key)) {
           throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, `Unknown agent field: "${key}"`)
         }
       }
@@ -1012,7 +1058,7 @@ function isHttpUrl(value: string): boolean {
   }
 }
 
-/** 非敏感应用设置管理器：严格校验配置，以原子文件替换保存 keiko.json。 */
+/** 非敏感应用设置管理器：读取有效字段，附加数据仅保留给修订核验和原子写回。 */
 export class SettingsManager {
   private readonly settingsFilePath: string
 
@@ -1021,15 +1067,19 @@ export class SettingsManager {
   }
 
   /**
-   * 加载并严格校验当前配置，兼容忽略已废弃的字段，不自动回写文件。
+   * 只加载并严格校验服务字段，忽略根及 Agent 的非服务字段，不自动回写已有文件。
    * createIfMissing 默认为 true；只读预检传 false，文件缺失时仅返回默认值。
-   * @throws KeikoStorageError(SETTINGS_INVALID) 当文件格式非法、未知字段或包含凭据时
+   * @throws KeikoStorageError(SETTINGS_INVALID) 当文件格式、服务字段或凭据检查未通过时
    */
   loadSettings(options: { createIfMissing?: boolean } = {}): KeikoSettings {
+    return this.readDocument(options.createIfMissing !== false).effective
+  }
+
+  private readDocument(createIfMissing = false): SettingsDocument {
     if (!fs.existsSync(this.settingsFilePath)) {
       const defaults = { ...DEFAULT_SETTINGS }
-      if (options.createIfMissing !== false) this.writeSettingsFile(defaults)
-      return defaults
+      if (createIfMissing) this.writeSettingsFile(defaults)
+      return { effective: defaults }
     }
 
     let content: string
@@ -1049,29 +1099,38 @@ export class SettingsManager {
       throw settingsJsonSyntaxError(this.settingsFilePath, content, error)
     }
 
-    // 兼容忽略历史配置中的已废弃 uiComposition 字段，不自动回写磁盘。
-    const normalized = isPlainObject(parsed) && Object.hasOwn(parsed, 'uiComposition')
-      ? Object.fromEntries(Object.entries(parsed).filter(([key]) => key !== 'uiComposition'))
-      : parsed
-
-    // 仅加载旧文件时丢弃原版本合法的码率值，不接受新写入，也不自动改写磁盘。
-    const media = isPlainObject(normalized) && isPlainObject(normalized.browser) ? normalized.browser.selkies : undefined
-    if (isPlainObject(media)) {
-      const legacy = media.maxBitrateKbps
-      if (typeof legacy === 'number' && Number.isInteger(legacy) && legacy >= 500 && legacy <= 20_000) {
-        delete media.maxBitrateKbps
-      }
-    }
-
     try {
+      if (!isPlainObject(parsed)) throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Settings root must be a JSON object')
+      // uiComposition 已整体废弃；除此以外，文件凭据检查先于字段筛选。
+      const raw = { ...parsed }
+      delete raw.uiComposition
+      assertNoCredentials(raw)
+      const normalized = Object.fromEntries(Object.entries(raw).filter(([key]) => KNOWN_SETTINGS_KEYS.has(key)))
+      if (raw.agents !== undefined) normalized.agents = selectAgentDefinitions(raw.agents as AgentDefinition[])
+      // 只读兼容旧版合法码率，不在原文档上删键。
+      const browser = normalized.browser
+      if (isPlainObject(browser) && isPlainObject(browser.selkies)) {
+        const media = { ...browser.selkies }
+        const legacy = media.maxBitrateKbps
+        if (typeof legacy === 'number' && Number.isInteger(legacy) && legacy >= 500 && legacy <= 20_000) {
+          delete media.maxBitrateKbps
+          normalized.browser = { ...browser, selkies: media }
+        }
+      }
       validateSettingsSchema(normalized)
+      return { effective: normalized as unknown as KeikoSettings,
+        source: { parsed: parsed as KeikoSettings & Record<string, unknown>, content } }
     } catch (error) {
       if (error instanceof KeikoStorageError) {
         throw new KeikoStorageError(error.code, `Invalid settings file at ${this.settingsFilePath}: ${error.message}`)
       }
       throw error
     }
-    return normalized as KeikoSettings
+  }
+
+  /** 供按项恢复在自己的文件回滚边界内写入；不创建文件、不接受新的非服务字段。 */
+  prepareSettingsFile(next: KeikoSettings): KeikoSettings {
+    return preserveAdditionalFields(next, this.readDocument().source?.parsed)
   }
 
   /**
@@ -1079,36 +1138,24 @@ export class SettingsManager {
    * @throws KeikoStorageError(SETTINGS_INVALID) 当尝试写入未知字段或敏感凭据时
    */
   saveSettings(patch: Partial<KeikoSettings>): KeikoSettings {
-    const current = this.loadSettings()
-
-    const merged: any = {
-      ...current,
-      ...patch,
-      version: 1, // 保证版本固定为 1
-    }
-
-    validateSettingsSchema(merged)
-    this.writeSettingsFile(merged as KeikoSettings)
-    return merged as KeikoSettings
+    const { effective, source } = this.readDocument()
+    const merged: KeikoSettings = { ...effective, ...patch, version: 1 }
+    this.writeSettingsFile(preserveAdditionalFields(merged, source?.parsed))
+    return merged
   }
 
-  /** 整份文件内容修订；空白变化不冲突，其他设置变化同样导致扩展配置更新冲突。 */
-  revision(): string {
-    if (!fs.existsSync(this.settingsFilePath)) return 'absent'
-    return hashCanonicalRevision(this.loadSettings())
-  }
+  /** 整份文件的修订，包含忽略的附加数据；常规情况下不受空白和键顺序影响。 */
+  revision(): string { return settingsDocumentRevision(this.readDocument().source) }
 
   /** 同步读-核验-合并-写与其他保存入口共享事件循环门禁，不覆盖可检测的外部修改。 */
   replaceExtension(id: string, setting: ExtensionSetting | undefined, expectedRevision: string): string {
-    const revision = this.revision()
+    const { effective, source } = this.readDocument()
+    const revision = settingsDocumentRevision(source)
     if (revision !== expectedRevision) throw Object.assign(new Error('配置已变更，请重新读取并合并'), { code: 'CONFIG_REVISION_CONFLICT', settingsRevision: revision })
-    const current = this.loadSettings()
-    const extensions = { ...current.extensions }
+    const extensions = { ...effective.extensions }
     if (setting) extensions[id] = setting
     else delete extensions[id]
-    const next = { ...current, extensions }
-    validateSettingsSchema(next)
-    this.writeSettingsFile(next)
+    this.writeSettingsFile(preserveAdditionalFields({ ...effective, extensions }, source?.parsed))
     return this.revision()
   }
 
@@ -1195,7 +1242,6 @@ export function computeAgentRevision(agent: {
   modelId: string
   workspace?: string
   accessMode?: 'auto' | 'full'
-  extensionTools?: unknown
 }): string {
   return hashCanonicalRevision({
     id: agent.id,
@@ -1203,6 +1249,5 @@ export function computeAgentRevision(agent: {
     modelId: agent.modelId,
     workspace: agent.workspace ?? null,
     accessMode: agent.accessMode ?? 'auto',
-    extensionTools: agent.extensionTools ?? {},
   })
 }

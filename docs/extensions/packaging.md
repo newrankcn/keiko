@@ -12,7 +12,7 @@
   "type": "module",
   "exports": { ".": "./dist/extension.js" },
   "files": ["dist", "README.md", "LICENSE"],
-  "engines": { "node": ">=24.18.0", "keiko": ">=0.2.0-alpha.8 <0.3.0" },
+  "engines": { "node": ">=24.18.0", "keiko": ">=0.3.5-alpha.1 <0.4.0" },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "pnpm run build"
@@ -53,7 +53,7 @@
 | keiko.permissions | 明确申请的权限字符串，见[权限表](./api/permissions-and-errors.md) |
 | keiko.activationEvents | 可选，按 `host` 和 `client` 声明 [激活事件](./lifecycle.md#激活事件)。某域省略时使用启动激活 |
 | keiko.services | `host` 和 `client` 各自声明服务 `requires` 与 `provides` |
-| keiko.contributes | configuration 声明，以及 commands 的可选静态元数据 |
+| keiko.contributes | configuration 声明、commands 的可选静态元数据及 tools 的静态声明 |
 
 条件导出按清单顺序选择第一个适用条件。Host 使用 `node`、`import`、`default`，Client 使用 `browser`、`import`、`default`。纯 Client 包只需声明 `exports["./client"]`。浏览器资源仅公布该入口可达的白名单。
 
@@ -62,6 +62,7 @@
 | contributes 字段 | 条目必填字段 | 约束 |
 | --- | --- | --- |
 | commands | id | 可选 title；供 Client 或同扩展 Host 发起的具名/内部命令 |
+| tools | id、description、effect、parameters | 仅 Host，所有工具必须静态声明并在激活时逐一注册，见[模型工具](./api/contributions.md#host-模型工具) |
 | configuration | schemaVersion、schema | inputSchema 可选，描述只写字符串输入；schemaVersion 为正整数 |
 
 清单使用有界 JSON Schema，安装预检核对字段、入口和 ID。Client 插槽在激活注册时按契约检查。命令以完整包名和本地 ID 定位。

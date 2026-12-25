@@ -189,6 +189,14 @@ export function formatErrorCode(errorCode?: string | null): {
     }
   }
 
+  if (errorCode === 'MODEL_IMAGE_UNSUPPORTED') {
+    return {
+      title: '当前模型不支持图片',
+      detail: '请在输入框切换到支持视觉的模型后重试。',
+      isUnknownOutcome: false,
+    }
+  }
+
   if (errorCode === 'MODEL_NOT_FOUND') {
     return {
       title: '模型不可用',
@@ -238,8 +246,12 @@ export function formatErrorCode(errorCode?: string | null): {
   if (errorCode.includes('CODEMODE_UNAVAILABLE')) {
     return { title: '工具脚本暂不可用', detail: '脚本沙箱未能加载，可使用普通工具继续任务。', isUnknownOutcome: false }
   }
-  if (errorCode.includes('CODEMODE_SYNTAX_ERROR')) {
-    return { title: '工具脚本语法错误', detail: '脚本未通过 JavaScript 语法解析，本次未调用任何工具。请修正脚本中的引号和换行，或直接调用所需工具。', isUnknownOutcome: false }
+  if (errorCode === 'CODEMODE_SYNTAX_ERROR') {
+    return {
+      title: '脚本语法错误',
+      detail: '本次未调用子工具。可让助手直接调用所需工具，只补做失败步骤。若必须使用 Code Mode，请先修正脚本。沙箱报告的首行列号可能与原脚本不同。',
+      isUnknownOutcome: false,
+    }
   }
   if (errorCode.includes('CODEMODE_EXECUTION_FAILED')) {
     return { title: '工具脚本执行失败', detail: '脚本未成功结束，已完成的工具操作不会回滚，请结合子调用记录处理。', isUnknownOutcome: false }

@@ -620,7 +620,8 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | code | 内部标识 | HTTP | 默认说明 |
 | --- | --- | --- | --- |
 | 52501 | `TERMINAL_TICKET_INVALID` | 401 | 终端连接票据无效或已过期 |
-| 52502 | `TERMINAL_LIMIT` | 429 | 终端连接或待用票据已达上限，请关闭空闲终端 |
+| 52502 | `TERMINAL_LIMIT` | 429 | 终端会话已达上限，请关闭不用的终端 |
+| 52503 | `TERMINAL_SESSION_ENDED` | 410 | 原终端会话已结束，重新连接会在当前标签打开新会话 |
 
 <a id="52600"></a>
 

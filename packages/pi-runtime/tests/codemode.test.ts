@@ -1,13 +1,15 @@
-import { describe, expect, it } from 'vitest'
-import type { ExtensionAPI, SessionEntry, ToolDefinition, ToolInfo } from '@earendil-works/pi-coding-agent'
+import { describe, expect, it, vi } from 'vitest'
+import type { ExtensionAPI, ExtensionToolContext, SessionEntry, ToolDefinition, ToolInfo } from '@earendil-works/pi-coding-agent'
 import type { McpRunSnapshot, SessionStore, ToolCatalogPort, ToolContext } from '@keiko/protocol'
 import {
+  CODEMODE_SYSTEM_RULES,
   CODEMODE_TOOL_NAME,
   createManagedCodemodeExtension,
   enhanceCodemodeDescription,
   getCodemodeStoreErrorGuidance,
   getCodemodeSyntaxGuidance,
   getCompactedCodemodeStoreKeys,
+  limitCodemodeOutput,
 } from '../src/codemode.js'
 import { MCP_SEARCH_TOOL_NAME, PiToolRuntime } from '../src/tool-runtime.js'
 
@@ -49,6 +51,18 @@ describe('Code Mode Pi 1.10.0 integration', () => {
     // 原地替换后不应出现重复的 store(key, value) 片段
     expect(registered!.description.match(/`store\(key, value\)`/g)?.length).toBe(1)
     expect(enhanceCodemodeDescription(registered!.description)).toBe(registered!.description)
+  })
+
+  it('shows safe grep examples with preserved regex escapes in both prompt surfaces', () => {
+    const mock = createMockExtensionApi()
+    createManagedCodemodeExtension((definition) => definition)(mock.api)
+
+    for (const guidance of [CODEMODE_SYSTEM_RULES, mock.getRegistered()?.promptGuidelines?.join('\n')]) {
+      expect(guidance).toContain('call grep directly with literal=true')
+      expect(guidance).toContain('literal=false only for rg regex')
+      expect(guidance).toContain('`[(]`')
+      expect(guidance).toContain('String.raw`^\\s*constructor\\(`')
+    }
   })
 
   it('retains compatibility with legacy bullet format and fallback append', () => {
@@ -147,14 +161,56 @@ describe('Code Mode Pi 1.10.0 integration', () => {
     ])
   })
 
-  it('keeps syntax, store quota diagnostic, and compaction key cleanup behavior intact', () => {
-    const syntax = getCodemodeSyntaxGuidance({
-      content: [{ type: 'text', text: 'Script error:\nSyntaxError: unexpected token\n    at codemode.js:1:5\n\nNo tool calls were made.' }],
+  it('脚本末尾有语法错误时，Pi 沙箱不分发前面的工具调用', async () => {
+    const mock = createMockExtensionApi()
+    createManagedCodemodeExtension((definition) => definition)(mock.api)
+    const executeTool = vi.fn()
+    const context = {
+      tools: [{ name: 'read', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } } } }],
+      sessionManager: { getBranch: () => [] },
+      executeTool,
+    } as unknown as ExtensionToolContext
+    const result = await mock.getRegistered()!.execute('script', { code: 'await tools.read({ path: "a.txt" }); )' },
+      undefined, undefined, context)
+
+    expect(executeTool).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ isError: true, details: { calls: [] } })
+    expect(getCodemodeSyntaxGuidance(result)).toMatch(/^CODEMODE_SYNTAX_ERROR: codemode\.js:1.*SyntaxError:/)
+  })
+
+  it('输出限额较小时优先保留沙箱位置和原生错误，而不是通用转义说明', () => {
+    const firstLine = "CODEMODE_SYNTAX_ERROR: codemode.js:1:168 (sandbox) SyntaxError: Unexpected token ')'"
+    const guidance = getCodemodeSyntaxGuidance({
+      content: [{ type: 'text', text: 'Script failed\nWall time 0.1 seconds\nOutput:\n' },
+        { type: 'text', text: "Script error:\nSyntaxError: Unexpected token ')'\n    at codemode.js:1:168\n\nNo tool calls were made." }],
       details: { calls: [] },
       isError: true,
     })
-    expect(syntax).toContain('CODEMODE_SYNTAX_ERROR:')
+    expect(guidance?.split('\n')[0]).toBe(firstLine)
+    for (const prompt of [guidance, CODEMODE_SYSTEM_RULES]) {
+      expect(prompt).toContain('Prefer a direct tool call for the failed step')
+      expect(prompt).toContain('Code Mode-only')
+      expect(prompt).toContain('Never retry the unchanged script or repeat completed steps')
+    }
+    const limited = limitCodemodeOutput({ content: [{ type: 'text', text: guidance! }], details: {}, isError: true }, 128)
+    expect(limited.truncated).toBe(true)
+    expect(limited.result.content[0]).toMatchObject({ text: expect.stringContaining(firstLine) })
+  })
 
+  it('仅接受明确无子调用的单帧语法错误，不从运行期异常或不完整结果推断', () => {
+    const text = 'Script error:\nSyntaxError: invalid expression\n    at codemode.js:2\n\nNo tool calls were made.'
+    const syntax = { content: [{ type: 'text' as const, text }], details: { calls: [] }, isError: true }
+    expect(getCodemodeSyntaxGuidance(syntax)).toContain('codemode.js:2 (sandbox)')
+    expect(getCodemodeSyntaxGuidance({ ...syntax, isError: false })).toBeUndefined()
+    expect(getCodemodeSyntaxGuidance({ ...syntax, details: {} })).toBeUndefined()
+    expect(getCodemodeSyntaxGuidance({ ...syntax, details: { calls: [{ name: 'read' }] } })).toBeUndefined()
+    for (const output of [text.replace('SyntaxError:', 'TypeError:'), text.replace('    at', '    at parse (native)\n    at'),
+      text.replace('No tool calls were made.', '[Keiko: output truncated]')]) {
+      expect(getCodemodeSyntaxGuidance({ ...syntax, content: [{ type: 'text', text: output }] })).toBeUndefined()
+    }
+  })
+
+  it('keeps store quota diagnostic and compaction key cleanup behavior intact', () => {
     const branch: SessionEntry[] = [
       {
         type: 'custom',

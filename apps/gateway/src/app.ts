@@ -14,7 +14,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ExtensionManager } from './infrastructure/extension-manager.js'
-import { validateExtensionToolSelection } from '@keiko/protocol/extension/host'
 import { AgentConfigurationService } from './infrastructure/agent-configuration-service.js'
 import type { FastifyInstance } from 'fastify'
 import { WorkspaceService } from '@keiko/workspace'
@@ -91,6 +90,7 @@ import type {
   ChannelBinding,
   GatewayState,
   GatewayStatusResponse,
+  ImageInputModelError,
   McpCatalogLimits,
   SessionRoutingSettings,
   RunFailureDiagnostic,
@@ -105,6 +105,8 @@ import {
   expandChannelBindings,
   normalizeWecomEndpoint,
   resolveSessionRoutingSettings,
+  selectAgentDefinitions,
+  selectAgentFields,
   validateSettingsSchema,
 } from './infrastructure/settings-manager.js'
 import { buildServer } from './transport/http/server.js'
@@ -295,7 +297,19 @@ export class KeikoApp {
   private readonly shutdownDrainTimeoutMs: number
   private readonly shutdownHardTimeoutMs: number
 
-  constructor(config: AppConfig = {}) {
+  constructor(input: AppConfig = {}) {
+    // 嵌入式输入只读取 Agent 服务字段，不将附加数据带入默认值或宿主管理标记。
+    const defaultsInput = input.agentConfig === undefined ? undefined : selectAgentFields(input.agentConfig)
+    if (defaultsInput) {
+      validateSettingsSchema({ version: 1, agents: [{ ...defaultsInput,
+        id: defaultsInput.id === undefined ? 'main' : defaultsInput.id,
+        modelId: defaultsInput.modelId === '' ? undefined : defaultsInput.modelId,
+      }] })
+    }
+    const config: AppConfig = { ...input,
+      agentConfig: defaultsInput && Object.keys(defaultsInput).length ? defaultsInput : undefined,
+      agents: input.agents === undefined ? undefined : selectAgentDefinitions(input.agents),
+    }
     this.desktopOwner = config.desktopOwner
     this.shutdownDrainTimeoutMs = config.shutdownDrainTimeoutMs ?? 12_000
     this.shutdownHardTimeoutMs = config.shutdownHardTimeoutMs ?? 5_000
@@ -426,14 +440,12 @@ export class KeikoApp {
       }
 
       // 6. 初始化模型适配器与 Agent 配置（优先 config，次选 settings，兜底默认）
-      if (config.agentConfig?.extensionTools !== undefined) validateExtensionToolSelection(config.agentConfig.extensionTools)
       const defaults: AgentConfig = {
         id: normalizeConfiguredAgentId(config.agentConfig?.id ?? settings.defaultAgentId ?? 'main'),
         name: config.agentConfig?.name,
         modelId: config.agentConfig?.modelId ?? settings.defaultModelId ?? '',
         workspace: config.agentConfig?.workspace,
         accessMode: config.agentConfig?.accessMode ?? 'auto',
-        extensionTools: config.agentConfig?.extensionTools,
         limits: {
           ...DEFAULT_AGENT_LIMITS,
           ...settings.limits,
@@ -491,7 +503,6 @@ export class KeikoApp {
           modelId: definition.modelId ?? defaults.modelId,
           workspace: workspace === undefined ? undefined : expandTilde(workspace),
           accessMode: definition.accessMode ?? defaults.accessMode ?? 'auto',
-          extensionTools: definition.extensionTools ?? defaults.extensionTools,
           limits: { ...defaults.limits, ...definition.limits },
         }
         if (agent.accessMode !== 'auto' && agent.accessMode !== 'full') {
@@ -510,6 +521,12 @@ export class KeikoApp {
         this.paths.configPath,
         () => this.modelProviderService?.getPiProviderDefinitions() ?? [],
       )
+      // 入站预检仅查看目录声明，运行时仍以新建或恢复时的实际模型为准。
+      const imageModelError = (agentId: string, sessionModelId?: string | null): ImageInputModelError | undefined => {
+        const modelId = sessionModelId ?? agents.get(agentId)?.modelId
+        const supports = modelId ? modelResolver.supportsImageInput(modelId) : undefined
+        return supports === undefined ? 'MODEL_NOT_FOUND' : supports ? undefined : 'MODEL_IMAGE_UNSUPPORTED'
+      }
       // 未绑定模型的 Agent 允许启动后配置；只校验显式指定或继承的非空模型 ID。
       for (const agent of agents.values()) {
         if (agent.modelId && !modelResolver.hasModel(agent.modelId)) {
@@ -529,7 +546,7 @@ export class KeikoApp {
       }
 
       const managedAgentFields = new Set<keyof UpdateAgentConfigurationInput>()
-      for (const field of ['name', 'modelId', 'workspace', 'accessMode', 'extensionTools'] as const) {
+      for (const field of ['name', 'modelId', 'workspace', 'accessMode'] as const) {
         if (config.agents !== undefined || config.agentConfig?.[field] !== undefined) managedAgentFields.add(field)
       }
       if (config.modelResolver) managedAgentFields.add('modelId')
@@ -554,8 +571,9 @@ export class KeikoApp {
         this.agentStores.assertAvailable(agentId)
         if (!agents.has(agentId)) throw Object.assign(new Error('Agent not found'), { code: 'AGENT_NOT_FOUND' })
       })
+      this.imageAttachments = new ImageAttachmentService(this.paths, this.agentStores, this.store, this.storageCoordinator, imageModelError)
       this.channelIngress = new ChannelIngressCoordinator(
-        this.agentStores, this.store, this.storageCoordinator,
+        this.agentStores, this.store, this.storageCoordinator, { attachments: this.imageAttachments, modelError: imageModelError },
       )
       this.channelStore = new ChannelStorageFacade(
         this.agentStores, this.store,
@@ -570,7 +588,6 @@ export class KeikoApp {
         this.logger?.log('warn', 'MemoryCuration', (error as { code?: string })?.code ?? 'MEMORY_CURATION_UNAVAILABLE')
       }, this.telemetry)
       this.sessionPlans = new SessionPlanService(this.paths, this.store)
-      this.imageAttachments = new ImageAttachmentService(this.paths, this.agentStores, this.store, this.storageCoordinator)
       this.sessionInputs = new SessionInputService(this.agentStores, this.store, this.storageCoordinator,
         conversationStore, () => this.taskRuntime, (sessionId) => Boolean(runtime?.isSessionActive(sessionId) || runtime?.isSessionPreparing(sessionId)),
         (error) => this.logger?.log('warn', 'SessionInputs', (error as { code?: string }).code ?? 'INPUT_FAILED'), this.channelStore)
@@ -1037,6 +1054,7 @@ export class KeikoApp {
       await this.channelManager.populateIngressAccounts(this.channelIngressAccounts)
       signal.throwIfAborted()
       await this.channelStore.recoverDeliveryAttempts(new Date().toISOString())
+      await this.channelIngress.recoverImagePreparations(new Date().toISOString())
       await this.channelOrchestrator.recoverAssociations()
       signal.throwIfAborted()
       await this.channelManager.reconcileConfiguredLifecycle()

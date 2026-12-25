@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ExtensionToolContext, ToolDefinition } from '@earendil-works/pi-coding-agent'
+import { Type } from 'typebox'
 import type {
   AgentCatalog,
   Approval,
@@ -285,6 +287,10 @@ function createRuntimeHarness(options: {
       toolNames: ReturnType<typeof createToolNameMap>,
       activeExecution: typeof execution,
     ) => Promise<Array<{ name: string; execute: (...args: unknown[]) => Promise<unknown> }>>
+    executeCodemode: (
+      currentRun: Run, activeExecution: typeof execution, definition: Pick<ToolDefinition, 'parameters' | 'execute'>,
+      ...args: Parameters<ToolDefinition['execute']>
+    ) => ReturnType<ToolDefinition['execute']>
     handleExecutionAbort: (currentRun: Run, activeExecution: typeof execution) => Promise<void>
     reconcileUncommittedToolResults: (manager: unknown, currentRun: Run) => Promise<void>
   }
@@ -355,6 +361,65 @@ describe('ApprovalExpiryScheduler', () => {
     scheduler.schedule('run-after-reset', 'appr-after-reset', new Date(now + 100).toISOString())
     expect(scheduler.size).toBe(1)
     scheduler.stop()
+  })
+})
+
+describe('PiTaskRuntime 脚本失败后的接续', () => {
+  const nativeError = 'Script error:\nSyntaxError: unexpected token\n    at codemode.js:1:23\n\nNo tool calls were made.'
+
+  // 模拟 Pi 返回空调用列表，独立验证宿主对持久子调用的复核和 Run 的收口行为。
+  async function scriptFailure(harness: ReturnType<typeof createRuntimeHarness>) {
+    const definition = {
+      parameters: Type.Object({ code: Type.String() }),
+      execute: vi.fn(async () => ({ content: [{ type: 'text' as const, text: nativeError }], details: { calls: [] }, isError: true })),
+    }
+    const ctx = { sessionManager: { getBranch: () => [] } } as unknown as ExtensionToolContext
+    const result = await harness.internals.executeCodemode(harness.run, harness.execution, definition, 'script', { code: 'return )' },
+      undefined, undefined, ctx)
+    expect(definition.execute).toHaveBeenCalledTimes(1)
+    return result
+  }
+
+  it('保留原始错误并返回模型，只有收到新的直接调用才补做失败步骤', async () => {
+    const invokeTool = vi.fn(async (call: ToolCall): Promise<ToolDispatch> => ({
+      type: 'result', result: { toolCallId: call.toolCallId, status: 'succeeded', output: 'ok', isTruncated: false, durationMs: 1 },
+    }))
+    const harness = createRuntimeHarness({ invokeTool })
+    const result = await scriptFailure(harness)
+    expect(result.isError).toBe(true)
+    expect(result.content).toEqual([
+      { type: 'text', text: expect.stringContaining('Prefer a direct tool call') },
+      { type: 'text', text: nativeError },
+    ])
+    expect(harness.invocations.get('script')?.result).toMatchObject({
+      errorCode: 'CODEMODE_SYNTAX_ERROR', status: 'failed', output: expect.stringContaining(nativeError),
+    })
+    expect(invokeTool).not.toHaveBeenCalled()
+    expect(harness.run.status).toBe('running')
+    expect(harness.execution.controller.signal.aborted).toBe(false)
+
+    const defs = await harness.internals.createTools(harness.context, harness.execution.toolNames, harness.execution)
+    await defs.find((item) => item.name === 'read')!.execute('direct', { path: 'a.txt' }, undefined, undefined, undefined)
+    expect(invokeTool).toHaveBeenCalledTimes(1)
+    expect(harness.invocations.get('direct')).toMatchObject({ runId: harness.run.id, parentToolCallId: null, status: 'succeeded' })
+    expect([...harness.invocations.keys()]).toEqual(['script', 'direct'])
+  })
+
+  it.each([
+    ['succeeded', 'CODEMODE_EXECUTION_FAILED', 'running'],
+    ['unknown', 'TOOL_OUTCOME_UNKNOWN', 'failed'],
+  ] as const)('已有 %s 子调用时不追加无调用的恢复提示', async (status, errorCode, runStatus) => {
+    const harness = createRuntimeHarness({ invokeTool: vi.fn() })
+    harness.invocations.set('child', {
+      id: 'child', eventId: '1', parentInvocationId: 'inv_script', parentToolCallId: 'script', toolCallId: 'child',
+      runId: harness.run.id, name: 'write', arguments: '{}', toolVersion: 'builtin', effect: 'write', status,
+      createdAt: harness.run.createdAt, updatedAt: harness.run.createdAt,
+      result: { toolCallId: 'child', status: status === 'unknown' ? 'failed' : 'succeeded', output: '',
+        errorCode: status === 'unknown' ? 'TOOL_OUTCOME_UNKNOWN' : undefined, isTruncated: false, durationMs: 1 },
+    })
+    await scriptFailure(harness)
+    expect(harness.invocations.get('script')?.result).toMatchObject({ errorCode, output: nativeError })
+    expect(harness.run.status).toBe(runStatus)
   })
 })
 
@@ -873,6 +938,41 @@ describe('PiRecoveryService two-phase startup recovery', () => {
     expect(fixture.approvalById.get('appr_decide')?.status).toBe('pending')
     expect(fixture.runMap.get('run_appr_decide')?.status).toBe('waiting_approval')
     await fixture.recovery.stop()
+  })
+
+  it('只恢复已确认的扩展工具结果；未进入执行的审批不跨实例，未确认的写入不重放', async () => {
+    const waiting = makeRun({ id: 'run_ext_wait', sessionId: 'sess_ext_wait', status: 'waiting_approval' })
+    const inFlight = makeRun({ id: 'run_ext_write', sessionId: 'sess_ext_write' })
+    const confirmed = makeRun({ id: 'run_ext_confirmed', sessionId: 'sess_ext_confirmed' })
+    const invocation = (run: Run, status: ToolInvocationRecord['status']): ToolInvocationRecord => ({
+      id: `call_${run.id}`, eventId: '1', runId: run.id, parentInvocationId: null, toolCallId: 'tool_ext',
+      name: 'ext/%40example%2Fsample/change', toolVersion: '1.0.0', effect: 'write', arguments: '{}', status,
+      extensionProvider: { kind: 'extension', extensionId: '@example/sample', toolId: 'change', effect: 'write' },
+      createdAt: run.createdAt, updatedAt: run.createdAt,
+    })
+    const approval: Approval = {
+      id: 'appr_ext', runId: waiting.id, toolCallId: 'tool_ext', toolName: invocation(waiting, 'waiting_approval').name,
+      toolVersion: '1.0.0', status: 'pending', createdAt: waiting.createdAt, expiresAt: '2026-12-22T00:10:00.000Z',
+      authorizationRequest: { mode: 'auto', action: 'write' }, argumentsSummary: '{}', decision: null,
+    }
+    const fixture = createRecoveryFixture({ runs: [waiting, inFlight, confirmed],
+      approvals: new Map([[waiting.id, [approval]]]), now: () => Date.parse(waiting.createdAt),
+      invocations: new Map([
+        [waiting.id, [invocation(waiting, 'waiting_approval')]],
+        [inFlight.id, [invocation(inFlight, 'running')]],
+        [confirmed.id, [{ ...invocation(confirmed, 'succeeded'), finishedAt: confirmed.createdAt,
+          result: { toolCallId: 'tool_ext', status: 'succeeded', output: 'confirmed', isTruncated: false, durationMs: 1 } }]],
+      ]),
+    })
+    const prepared = await fixture.recovery.prepareStartupRecovery()
+    expect(prepared.resumeQueue).toEqual([confirmed.id])
+    expect(fixture.runMap.get(waiting.id)).toMatchObject({ status: 'failed', errorReason: 'RUN_DEPENDENCY_CHANGED' })
+    expect(fixture.runMap.get(inFlight.id)).toMatchObject({ status: 'failed', errorReason: 'TOOL_OUTCOME_UNKNOWN' })
+    expect(fixture.store.cancelPendingApprovalsAtomic).toHaveBeenCalledWith(waiting.id, expect.any(String))
+    expect(fixture.store.saveToolResultAtomic).toHaveBeenCalledWith(expect.objectContaining({
+      runId: inFlight.id, result: expect.objectContaining({ errorCode: 'TOOL_OUTCOME_UNKNOWN' }),
+    }))
+    expect(fixture.store.saveToolResultAtomic).not.toHaveBeenCalledWith(expect.objectContaining({ runId: confirmed.id }))
   })
 
   it('orders resume priority, normalizes resumable runs to pending, and isolates per-run errors', async () => {

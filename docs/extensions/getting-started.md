@@ -119,4 +119,6 @@ keiko extension restart
 
 安装器解析版本与依赖，展示安装计划、权限及兼容检查，按宿主授权规则登记安装；再显式启用并重启扩展生效。CLI 显示已安装、待触发、已激活和激活失败的状态。离线分发支持标准本地 `.tgz`，无需作者另造归档格式。
 
-需要模型工具时在 Host 注册，再在 Agent 的「扩展模型工具」中设置策略。Client 在同包 `./client` 入口注册项目视图或动作。[Host 与 Client 完整示例](../extension-development.md#第一个插件)
+需要模型工具时，先在 `keiko.contributes.tools` 声明，再通过 Host 的 `ctx.tools.register` 注册。应用 Host 后，所有 Agent 的下一次普通任务自动发现，无需逐个配置。[工具示例](./api/contributions.md#host-模型工具)
+
+Client 在同包 `./client` 入口注册项目视图或动作。[Host 与 Client 完整示例](../extension-development.md#第一个插件)

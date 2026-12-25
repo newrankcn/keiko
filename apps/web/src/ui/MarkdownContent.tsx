@@ -3,13 +3,22 @@ import type { ComponentProps } from 'react'
 import { cjk } from '@streamdown/cjk'
 import { math } from '@streamdown/math'
 import { createMermaidPlugin } from '@streamdown/mermaid'
+import { FileCode2, FileText } from 'lucide-react'
 import remarkBreaks from 'remark-breaks'
 import { toast } from 'sonner'
 import { Streamdown, defaultComponents, defaultRemarkPlugins, useIsCodeFenceIncomplete } from 'streamdown'
 import type { Components, ControlsConfig, ExtraProps, StreamdownProps, UrlTransform } from 'streamdown'
+import { parseSessionPlanLink } from '../models/workspace/plan-link.js'
 import { parseLocalFileLink } from './file-links.js'
 import { CodeBlock } from './code-block.js'
+import { MarkdownBlockquote } from './markdown-callout.js'
 import { useTheme, type ResolvedTheme } from '../models/theme/theme-store.js'
+
+/** Markdown 排版变体：chat 用于紧凑对话流，document 用于计划与长文档预览。 */
+export type MarkdownVariant = 'chat' | 'document'
+
+const CODE_FILE_EXTENSION =
+  /\.(?:[cm]?[jt]sx?|json|ya?ml|toml|rs|py|go|java|kt|swift|c|cc|cpp|h|hpp|cs|rb|php|sh|zsh|bash|sql|css|scss|less|html|xml|svg|vue|svelte|graphql|prisma)$/i
 
 const OpenFileContext = createContext<((href: string) => void) | undefined>(undefined)
 const remarkPlugins = [...Object.values(defaultRemarkPlugins), remarkBreaks]
@@ -227,17 +236,36 @@ const filterUrl: UrlTransform = (url) => {
 const filterUrlWithFilePreview: UrlTransform = (url, key, node) =>
   key === 'href' && node.tagName === 'a' && parseLocalFileLink(url) ? url : filterUrl(url, key, node)
 
-function MarkdownLink({ node: _node, href, children, ...props }: ComponentProps<'a'> & ExtraProps) {
+function MarkdownLink({ node: _node, href, children, className, ...props }: ComponentProps<'a'> & ExtraProps) {
   const openFile = useContext(OpenFileContext)
   if (!href) return <span>{children}</span>
-  if (openFile && parseLocalFileLink(href)) {
-    return <a {...props} href="#" title="在右侧查看文件" onClick={(event) => {
-      event.preventDefault()
-      openFile(href)
-    }}>{children}</a>
+  const planLink = openFile ? parseSessionPlanLink(href) : null
+  const localFile = openFile && !planLink ? parseLocalFileLink(href) : null
+  if (openFile && (planLink || localFile)) {
+    const FileIcon = localFile && CODE_FILE_EXTENSION.test(localFile.path) ? FileCode2 : FileText
+    const tooltip = planLink
+      ? '在右侧查看计划文档'
+      : localFile?.line
+        ? `${localFile.path}:${localFile.line}`
+        : localFile?.path ?? '在右侧查看文件'
+    return (
+      <a
+        {...props}
+        href="#"
+        title={tooltip}
+        className={`markdown-file-chip inline-flex max-w-full items-center gap-[0.32em] rounded-md border border-brand-accent/25 bg-brand-accent/[0.08] px-1.5 py-0.5 align-middle font-mono text-[0.84em] font-medium leading-snug text-brand-accent transition-colors hover:border-brand-accent/45 hover:bg-brand-accent/[0.14] [&_code]:bg-transparent [&_code]:p-0 [&_code]:text-inherit${className ? ` ${className}` : ''}`}
+        onClick={(event) => {
+          event.preventDefault()
+          openFile(href)
+        }}
+      >
+        <FileIcon aria-hidden="true" strokeWidth={1.65} className="size-[1em] shrink-0 opacity-70" />
+        <span className="min-w-0 break-words">{children}</span>
+      </a>
+    )
   }
-  if (href.startsWith('#')) return <a {...props} href={href}>{children}</a>
-  return <a {...props} href={href} target="_blank" rel="noreferrer noopener">{children}</a>
+  if (href.startsWith('#')) return <a {...props} className={className} href={href}>{children}</a>
+  return <a {...props} className={className} href={href} target="_blank" rel="noreferrer noopener">{children}</a>
 }
 
 function MarkdownCode({ node, className, children, ...props }: ComponentProps<'code'> & ExtraProps & { 'data-block'?: string }) {
@@ -265,6 +293,7 @@ function MarkdownCode({ node, className, children, ...props }: ComponentProps<'c
 
 const components: Components = {
   a: MarkdownLink,
+  blockquote: MarkdownBlockquote,
   code: MarkdownCode,
   table: ({ children }) => (
     <div className="markdown-breakout markdown-breakout-fit my-3">
@@ -279,7 +308,14 @@ const components: Components = {
 }
 
 /** 以增量模式显示草稿，正式消息和侧栏共用静态排版。原始 HTML 不进入 DOM，本地路径由宿主预览。 */
-export const MarkdownContent = memo(function MarkdownContent({ text, onOpenFile, provisional = false, referenceSource = false, wideBlocks = false }: {
+export const MarkdownContent = memo(function MarkdownContent({
+  text,
+  onOpenFile,
+  provisional = false,
+  referenceSource = false,
+  wideBlocks = false,
+  variant = 'chat',
+}: {
   text: string
   onOpenFile?: (href: string) => void
   provisional?: boolean
@@ -287,16 +323,19 @@ export const MarkdownContent = memo(function MarkdownContent({ text, onOpenFile,
   referenceSource?: boolean
   /** 仅主对话宽屏视口下允许顶层表格、代码块和 Mermaid 突破正文列宽自适应扩展。 */
   wideBlocks?: boolean
+  /** 排版模式：chat 用于紧凑对话流，document 用于计划和 Markdown 文档预览。 */
+  variant?: MarkdownVariant
 }) {
   const { resolvedTheme } = useTheme()
   const deferredText = useDeferredValue(text)
   // 只让同一段流式追加让位给输入和滚动；替换、提交或中断时立即展示真实正文。
   const displayedText = provisional && text.startsWith(deferredText) ? deferredText : text
   const content = useMemo(() => normalizeLatexMathDelimiters(displayedText), [displayedText])
+  const isDocument = variant === 'document'
   return <OpenFileContext.Provider value={onOpenFile}>
     <div
       data-reference-source={referenceSource ? '' : undefined}
-      className={`conversation-markdown${wideBlocks ? ' conversation-markdown-wide' : ''} min-w-0 break-words text-[13px] leading-6`}
+      className={`conversation-markdown${isDocument ? ' document-markdown' : ''}${wideBlocks ? ' conversation-markdown-wide' : ''} min-w-0 break-words ${isDocument ? 'text-[14px] leading-7' : 'text-[13px] leading-6'}`}
     >
       <Streamdown mode={provisional ? 'streaming' : 'static'} isAnimating={provisional} parseIncompleteMarkdown={provisional}
         className="space-y-0" controls={controls} translations={translations} plugins={pluginsByTheme[resolvedTheme]} remend={remend} components={components}

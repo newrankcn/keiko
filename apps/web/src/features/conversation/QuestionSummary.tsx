@@ -10,7 +10,7 @@ export function QuestionSummary({ question }: { question: RunQuestion }) {
       const answer = question.answers?.find((answer) => answer.questionId === item.id)
       const selected = (item.options ?? []).filter((option) => answer?.selectedOptionIds.includes(option.id)).map((option) => option.label)
       return <div key={item.id} className="space-y-1">
-        <div className="whitespace-pre-wrap font-medium">{item.prompt}</div>
+        <div className="whitespace-pre-wrap break-words font-medium">{item.prompt}</div>
         {answer && <div className="whitespace-pre-wrap break-words text-muted-foreground">{[selected.join('、'), answer.text].filter(Boolean).join('\n')}</div>}
       </div>
     })}</div>

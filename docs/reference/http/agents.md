@@ -312,7 +312,7 @@ data / 行为说明：`200 OK`，返回 `{ agent: AgentSummary }`。
 | `workspace` | string | 否 | 显式路径沿用第 7 节格式校验，不自动创建；省略创建或复用 `<dataRoot>/workspace/<id>` |
 | `accessMode` | `"auto" \| "full"` | 否 | 默认 `auto` |
 
-运行限额继承顶层默认值。可选 `extensionTools` 以稳定工具名记录后续 Run 对已应用 Host 工具的显式策略。选用的静态工具可在生成 Run 工具快照之前触发扩展激活。省略时继承默认值。请求校验及字段见 [CreateAgentInput](./schemas.md#createagentinput)。
+运行限额继承顶层默认值。已应用的 Host 工具对所有 Agent 的后续普通 Run 可见。创建或更新时提交 `extensionTools` 返回 `INVALID_ARGUMENTS`，查询不返回旧字段。请求校验及字段见 [CreateAgentInput](./schemas.md#createagentinput)。
 
 ```json
 {

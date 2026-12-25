@@ -264,10 +264,12 @@ describe('备份范围', () => {
     const target = fixture()
     const other = { ...model, id: 'target-only' }
     const currentModelId = other.id + '/' + other.models[0]!.id
-    target.settings.saveSettings({
-      modelProviders: [other], defaultAgentId: 'main',
-      agents: [{ id: 'main', ...(alreadyBound ? { modelId: currentModelId } : {}) }, { id: 'other' }],
-    })
+    const extensionTools = { 'ext/sample/lookup': 'deny' }
+    const companion = { layout: 'grid' }
+    fs.writeFileSync(target.paths.settingsFilePath, JSON.stringify({
+      version: 1, modelProviders: [other], defaultAgentId: 'main', companion,
+      agents: [{ id: 'main', ...(alreadyBound ? { modelId: currentModelId } : {}), extensionTools }, { id: 'other', panel: 'list' }],
+    }))
     const inspection = await target.backup.inspectRestore(upload(target.backup, await download(source.backup, ['providers'])))
     expect(inspection.scopeSummary).toEqual(alreadyBound
       ? { added: 1, conflicts: [{ scope: 'providers', id: 'settings.defaultModelId' }] }
@@ -275,8 +277,12 @@ describe('备份范围', () => {
     target.backup.applyRestore(inspection.restoreId, {}, 'apply-test')
     expect(target.restart()).toMatchObject({ status: 'succeeded' })
     const settings = target.settings.loadSettings()
-    expect(settings.agents).toEqual([{ id: 'main', modelId: alreadyBound ? currentModelId : defaultModelId }, { id: 'other' }])
+    const modelId = alreadyBound ? currentModelId : defaultModelId
+    expect(settings.agents).toEqual([{ id: 'main', modelId }, { id: 'other' }])
     expect(settings.defaultModelId).toBeUndefined()
+    expect(JSON.parse(fs.readFileSync(target.paths.settingsFilePath, 'utf8'))).toMatchObject({ companion,
+      agents: [{ id: 'main', modelId, extensionTools }, { id: 'other', panel: 'list' }],
+    })
   })
 
   it('保留同名目标配置、手工目录中的 Skill，并在重启时检查预检后新增的冲突', async () => {

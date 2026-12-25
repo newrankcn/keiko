@@ -134,6 +134,8 @@ export interface AuthServiceOptions {
 
 /** 请求级已认证主体；用于路由鉴权与审计日志。 */
 export interface AuthPrincipal extends AuthPrincipalView {
+  /** 只用于宿主绑定一次用户登录及其续期凭据，不列入公开主体视图。 */
+  readonly loginId?: string
   readonly permissionSet: ReadonlySet<PermissionCode>
 }
 
@@ -241,6 +243,21 @@ export class AuthService {
     return this.getAuthMode()
   }
 
+  /**
+   * 续期当前用户 JWT：重新校验原凭据签名、用户启用状态与 token_version 后签发完整有效期的新 JWT。
+   * 已过期、被禁用、已改密/重置或主动吊销的凭据均拒绝续期；Gateway Token 不参与续期。
+   */
+  renewSession(presentedToken: string): { token: string; expiresAt: string } {
+    const payload = verifyJwt(presentedToken.trim(), this.jwtSecret)
+    const record = payload ? this.options.store.getAuthRecordById(payload.sub) : undefined
+    if (!payload || !record || record.status !== 'active' || record.tokenVersion !== payload.ver) {
+      throw authError(GATEWAY_ERROR_CODES.GATEWAY_AUTH_INVALID, '登录凭据已失效，请重新登录')
+    }
+    // 校验与签发保持同步，沿用同一次登录的标识。
+    return signJwt({ sub: record.id, ver: record.tokenVersion, loginId: payload.loginId },
+      this.jwtSecret, this.sessionTtlSeconds)
+  }
+
   /** 校验 Bearer Token（支持 gateway-token 与标准 HS256 JWT）；无效或被禁用返回 null。 */
   authenticateBearerToken(token: string, context: AuthRequestContext = {}): AuthPrincipal | null {
     const trimmed = token.trim()
@@ -269,6 +286,7 @@ export class AuthService {
     if (!view) return null
     return {
       ...view,
+      loginId: payload.loginId,
       permissionSet: new Set<PermissionCode>(view.permissions),
     }
   }

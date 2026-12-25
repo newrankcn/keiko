@@ -90,8 +90,7 @@ export interface ConversationRunSource {
 export interface ConversationReadSnapshot {
   session: Session
   runs: readonly ConversationRunSource[]
-  /** 本次读取解析的当前模型，仅用于展示统计筛选；观察不可用不影响业务快照。 */
-  modelId: string | null
+  /** 本次读取解析的当前模型窗口；独立于会话级统计，未配置时为 null。 */
   contextWindow: number | null
   activeRunId: string | null
   /** 同一读事务内最新一条公开 Run 事件的记录 ID（无事件时为 "0"）。 */

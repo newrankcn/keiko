@@ -278,8 +278,9 @@ export class PiRecoveryService {
       }
     }
     // 恢复只使用已完成结果，未完成的扩展调用保留原代际归属。
-    const retiredToolPending = toolInvocations.some((tool) => (tool.name.startsWith('extension/') || tool.name.startsWith('ext/')) && !tool.result)
-    if (!session || !agent || !executionMatches || retiredToolPending) {
+    const unboundExtensionCall = toolInvocations.some((tool) => !tool.result &&
+      (tool.extensionProvider || tool.name.startsWith('extension/') || tool.name.startsWith('ext/')))
+    if (!session || !agent || !executionMatches || unboundExtensionCall) {
       await this.fail(run, 'RUN_DEPENDENCY_CHANGED')
       report.failedUnknownRuns.push(run.id)
       return

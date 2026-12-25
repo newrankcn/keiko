@@ -1,76 +1,113 @@
 import {
-  TERMINAL_INPUT_BYTES, TERMINAL_PROTOCOL, TERMINAL_TICKET_PREFIX,
+  TERMINAL_ERROR_CODES, TERMINAL_INPUT_BYTES, TERMINAL_PROTOCOL, TERMINAL_TICKET_PREFIX,
   type TerminalControl, type TerminalEvent, type TerminalTicket,
 } from '@keiko/protocol/gateway'
 
-/** 单个终端连接。写入失败时禁止自动重试，避免重复执行已经送达的输入。 */
+/** 连接丢失是客户端事件，区别于 Gateway 返回的终端退出或业务错误。 */
+export type TerminalStreamEvent = TerminalEvent | { type: 'disconnected'; reason: 'network' | 'timeout' }
+
+/** 单条连接。只有渲染完成才能 ACK，发送失败的输入由用户决定是否再次输入。 */
 export interface TerminalConnection {
   write(bytes: Uint8Array): boolean
   resize(cols: number, rows: number): void
-  /** 仅在终端完成渲染后确认对应的字符串长度。 */
-  acknowledge(length: number): void
+  acknowledge(seq: number): void
+  probe(id: number): void
   close(): void
 }
 
-/** 票据仅通过子协议传输；任何中断都需要用户重新创建终端。 */
+/** 验证票据包络，避免旧服务的响应被误认为可恢复会话。 */
+export function isTerminalTicket(value: TerminalTicket | null | undefined): value is TerminalTicket {
+  return !!value && typeof value.ticket === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value.ticket) &&
+    typeof value.terminalId === 'string' && /^[A-Za-z0-9_-]{22}$/.test(value.terminalId) &&
+    typeof value.resumeToken === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value.resumeToken)
+}
+
+/** 票据仅通过 WebSocket 子协议提交，单条连接的终止不负责创建新会话。 */
 export function openTerminalStream(
-  endpoint: URL, { ticket }: TerminalTicket, onEvent: (event: TerminalEvent) => void, signal?: AbortSignal,
+  endpoint: URL, { ticket }: TerminalTicket, onEvent: (event: TerminalStreamEvent) => void, signal?: AbortSignal,
 ): TerminalConnection {
-  if (!/^https?:$/.test(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash ||
-      !/^[A-Za-z0-9_-]{43}$/.test(ticket)) throw new Error('终端连接参数无效')
-  signal?.throwIfAborted()
+  if (!/^https?:$/.test(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error('终端连接地址无效')
+  }
+  if (signal?.aborted) throw new DOMException('终端连接已取消', 'AbortError')
   const url = new URL(endpoint)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-  const socket = new WebSocket(url, [TERMINAL_PROTOCOL, TERMINAL_TICKET_PREFIX + ticket])
+  const socket = new WebSocket(url.toString(), [TERMINAL_PROTOCOL, TERMINAL_TICKET_PREFIX + ticket])
   let ready = false
   let ended = false
   const close = () => {
+    if (ended) return
     ended = true
     clearTimeout(timeout)
     signal?.removeEventListener('abort', close)
     if (socket.readyState < WebSocket.CLOSING) socket.close()
   }
-  const fail = (message: string) => {
+  const finish = (event: TerminalStreamEvent) => {
     if (ended) return
     close()
-    onEvent({ type: 'error', message })
+    onEvent(event)
   }
-  const timeout = setTimeout(() => fail('终端连接超时'), 20_000)
+  const protocolError = () => finish({
+    type: 'error', code: 'TERMINAL_PROTOCOL_ERROR', message: '终端协议不匹配，请刷新页面后重试',
+  })
+  const disconnected = () => finish({ type: 'disconnected', reason: 'network' })
+  const timeout = setTimeout(() => finish({ type: 'disconnected', reason: 'timeout' }), 20_000)
+  const isOpen = () => !ended && socket.readyState === WebSocket.OPEN
+  const control = (event: TerminalControl): boolean => {
+    if (!isOpen()) return false
+    try { socket.send(JSON.stringify(event)); return true }
+    catch { disconnected(); return false }
+  }
   signal?.addEventListener('abort', close, { once: true })
-  socket.addEventListener('close', () => fail(ready ? '终端连接已断开' : '无法连接终端，请检查权限和 WebSocket 代理'))
+  socket.addEventListener('close', disconnected)
   socket.addEventListener('open', () => {
-    if (socket.protocol !== TERMINAL_PROTOCOL) fail('终端协议不匹配')
+    if (socket.protocol !== TERMINAL_PROTOCOL) protocolError()
   })
   socket.addEventListener('message', ({ data }) => {
     if (ended) return
     let event: TerminalEvent
-    try { event = JSON.parse(String(data)) }
-    catch { return fail('无效的终端消息') }
-    if (event?.type === 'ready' && !ready) {
-      clearTimeout(timeout)
-      ready = true
-    } else if ((event?.type === 'exit' && Number.isInteger(event.code)) ||
-        (event?.type === 'error' && typeof event.message === 'string')) {
-      close()
-    } else if (!ready || event?.type !== 'output' || typeof event.data !== 'string') {
-      return fail('无效的终端消息')
+    try { event = JSON.parse(String(data)) as TerminalEvent }
+    catch { return protocolError() }
+    switch (event?.type) {
+      case 'ready':
+        if (ready) return
+        if (!control({ type: 'attached' })) return
+        clearTimeout(timeout)
+        ready = true
+        break
+      case 'output':
+        if (!Number.isSafeInteger(event.seq) || event.seq <= 0 || typeof event.data !== 'string') return protocolError()
+        break
+      case 'gap':
+        if (!Number.isSafeInteger(event.afterSeq) || event.afterSeq < 0) return protocolError()
+        break
+      case 'pong':
+        if (!Number.isSafeInteger(event.id) || event.id <= 0) return protocolError()
+        break
+      case 'exit':
+        if (!Number.isInteger(event.code) || (event.signal !== undefined && !Number.isInteger(event.signal))) return protocolError()
+        return finish(event)
+      case 'error':
+        if (!TERMINAL_ERROR_CODES.includes(event.code) || typeof event.message !== 'string') return protocolError()
+        return finish(event)
+      default:
+        return protocolError()
     }
     onEvent(event)
   })
-  const writable = () => ready && !ended && socket.readyState === WebSocket.OPEN
-  const control = (event: TerminalControl) => {
-    if (writable()) socket.send(JSON.stringify(event))
-  }
   return {
     write(bytes) {
-      if (!writable() || socket.bufferedAmount + bytes.byteLength > 1024 * 1024) return false
-      for (let offset = 0; offset < bytes.byteLength; offset += TERMINAL_INPUT_BYTES) {
-        socket.send(bytes.slice(offset, offset + TERMINAL_INPUT_BYTES))
-      }
-      return true
+      if (!ready || !isOpen() || socket.bufferedAmount + bytes.byteLength > 1024 * 1024) return false
+      try {
+        for (let offset = 0; offset < bytes.byteLength; offset += TERMINAL_INPUT_BYTES) {
+          socket.send(bytes.slice(offset, offset + TERMINAL_INPUT_BYTES))
+        }
+        return true
+      } catch { disconnected(); return false }
     },
-    resize: (cols, rows) => control({ type: 'resize', cols, rows }),
-    acknowledge: length => control({ type: 'ack', length }),
+    resize: (cols, rows) => { if (ready) control({ type: 'resize', cols, rows }) },
+    acknowledge: seq => { control({ type: 'ack', seq }) },
+    probe: id => { if (ready) control({ type: 'probe', id }) },
     close,
   }
 }

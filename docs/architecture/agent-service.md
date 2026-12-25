@@ -88,13 +88,13 @@ Host 变更通过「重启扩展」统一生效：先核对 Run 持有的工具�
 
 Client 的 `ui / runtime / models / features / app` 五层单向依赖。`models` 持有 React-free 会话状态、SSE、消息队列和草稿。`app` 装配内置插件到 Client Cordis。`AppFrame` 渲染 `sidebar.left`、`main`、`sidebar.right` 和 `overlay`。宽屏与抽屉共用项目及对话状态。项目树为单值插槽，按 Client 依赖规划加载顺序后者覆盖前者，项目菜单动作、右侧标签和设置区为列表。认证、审批、待答、Vault 与恢复入口由宿主持有。[Client 插槽](../extensions/api/contributions.md#client-视图与动作)
 
-Run 准备时，Agent 选用且策略允许的静态工具可触发其 Host 激活。随后 `PiToolRuntime` 从活动目录获取本次 Run 的工具快照。快照固定版本、摘要、激活 ID 和代际。完整模型调用经 Schema、策略与审批后先持久化意图，再由私有 IPC 分发并保存结果。已派发写入未知以 `TOOL_OUTCOME_UNKNOWN` 收口。历史或跨代际的未完成调用禁止重新分发。Vault 写入逐次审批，`secretBindings` 只交付宿主受管 MCP 执行器。类型化 Host 业务调用也走私有 IPC，并复用 Gateway 业务校验与持久化规则。
+普通 Run 自动发现已应用且可用的 Host 工具，不需要逐 Agent 配置。静态目录来自 `keiko.contributes.tools`，发现不激活也不占用实例。快照固定版本、摘要、激活 ID 和代际。完整模型调用校验参数后取得目标扩展引用，Auto 每次审批（含读取），Full 免工具审批。获准后才等待同代按需激活，核对 `ctx.tools.register` 绑定的完整目录。复核权限并确认执行意图持久化后，由私有 IPC 回调原实例。工具的 `ctx.api` 反向请求只允许免权限点的基础只读操作。已分发的写入或执行结果不明时以 `TOOL_OUTCOME_UNKNOWN` 收口。历史或跨代际的未完成调用禁止重新分发。Vault 写入逐次审批，`secretBindings` 只交付宿主受管 MCP 执行器。类型化 Host 业务调用也走私有 IPC，并复用 Gateway 业务校验与持久化规则。
 
 管理员信任授权覆盖 Host 的系统账户权限及 Client 的同源页面权限。子进程退出隔离故障并回收其 ESM。客户端按独立目录同步激活，旧门面失效后停止处理。扩展卸载保留私有数据与密钥。v5 继续读取原安装记录、会话和工具审计。[安装及数据记录](../database-schema.md#extensions)
 
 Gateway 根路径承载 Web 客户端的构建产物，页面与 `/assets/*` 仅在 GET/HEAD 请求中公开加载，并保留 Origin 校验，不校验请求 Host 白名单。无有效凭据时，Web 通过 `/v1/auth/mode` 区分首次建号与账号登录。尚未初始化时，可从任意来源创建首个管理员并取得用户 JWT，不要求 Gateway Token，详见[认证接口](../reference/http/rbac.md)。跳过建号进入单机模式仍使用 Gateway Token。Web 通过受保护的 `/v1/gateway/status` 确认实例身份，按实例保存登录凭据；业务 HTTP/SSE 继续使用 Bearer 鉴权。退出登录清除凭据但不取消服务端任务。Web 资源输出到 Gateway 的 `dist/web/`，随源码包与原生产物共同分发，不形成应用之间的运行时依赖。
 
-[工作区终端](../reference/http/terminal.md) 是已认证管理员直接操作 Gateway 主机的入口。每个 WebSocket 使用绑定来源的一次性票据，独占一个以服务账号运行的 PTY。工作区校验决定初始目录，不构成 Shell 沙箱。连接由工作台管理，断开时回收，不写入会话历史或向模型注册工具。
+[工作区终端](../reference/http/terminal.md) 是已认证管理员直接操作 Gateway 主机的入口。Gateway 进程内的终端会话持有以服务账号运行的 PTY，工作区校验决定初始目录，不构成 Shell 沙箱。同一时刻只有一条 WebSocket 可操作该终端；连接通过绑定来源的一次性票据附着。异常断线时保留原 PTY 5 分钟，同一页面可按已渲染序号续传有限输出，不重放输入；显式关闭、注销、授权失效和停机时回收。终端不写入会话历史或向模型注册工具，不跨页面刷新或 Gateway 重启恢复。
 
 当前页面工程为 `apps/web`（`@keiko/web`）。React Router 在 `App.tsx` 装配连接、会话及设置页面，具体实现位于 `src/pages/`。URL 决定会话选择与设置分类；根路径为新会话草稿，数据刷新不恢复本地会话偏好。任务台基础配置进入页面时加载，之后按操作、页面激活及任务事件同步相关数据，空闲会话、待生成标题和展开的执行链路不再定时轮询。未连接时保留目标页面并转到 `/connect`，鉴权失效时卸载业务页面；业务页面离开时释放请求与订阅。Gateway 按明确的页面路由模板提供 GET/HEAD HTML 回退，不放宽 API 和静态资源的访问边界。路径和生效方式见[Web 页面与路由](../configuration.md#web-页面与路由)。`apps/desktop` 使用 Swift/AppKit 与 Windows WinForms 提供菜单栏/托盘及独立 guardian，通过私有管道启动随附 Gateway，复用系统浏览器中的同一 Web；不内嵌 Chromium，不直接跨应用导入源码。共享契约位于 Protocol。当前宿主与打包已接源码，尚未构建或运行验收，桌面更新执行器仍待实现。Web 请求显式使用 `web` 客户端标识，本地对话来源显示为 `Web`；SDK 默认使用 `web` 标识。
 
@@ -146,7 +146,7 @@ Gateway 创建 Run 时把当前日期、时间和时区附加到系统提示词�
 3. 在存储准入门禁内复核实际选中的项目目录未变化（名称/简介不参与），于所属 Agent 库事务中创建 Run 和 `run.created` 事件；新输入的消息 ID、顺序与角色作为事件提交索引保存；显式编辑和继续走原 Run 重开入口。
 4. 唯一 Runtime 在启动异步驱动前同步登记 `active` Map 和 Session 执行所有权，同一 Run 的并发入口共用执行器；旧 Run 即使已写终态，也须等工具、嵌套调用、输入提交与事件投影全部退出后才释放 Session 门禁。Pi Runtime 的 RunConcurrencyGate 按全局 8、单 Agent 4 限制占用；渠道/本地持久队列在创建 Run 前同步预约，满载时原队列回退，不留空悬 Run。实例锁保证同一数据集合只有一个 Gateway 驱动。
 5. 从 Agent SQLite 按追加顺序恢复内存 SessionManager，并捕获后续完整 Entry。
-6. Keiko 显式装配本次执行的资源、已选 Host 工具和受控 Code Mode，按内存配置注入指定 Skill 目录。Pi 默认工具、扩展、技能发现、模板和工作目录上下文发现关闭。
+6. Keiko 显式装配本次执行的资源、已应用的可用 Host 工具和受控 Code Mode，按内存配置注入指定 Skill 目录。Pi 默认工具、扩展、技能发现、模板和工作目录上下文发现关闭。
 7. 仅把 Keiko 当前策略允许的 Pi 原生工具定义注入 `createAgentSession`。
 8. 调用 `session.prompt`，后续模型与工具轮次由 Pi 驱动。
 9. 把 Pi 文本增量、消息、模型用量和压缩事件投影到 SQLite。
@@ -158,7 +158,9 @@ Gateway 创建 Run 时把当前日期、时间和时区附加到系统提示词�
 
 `/plan` 进入会话计划模式，`/plan <需求>` 进入后开展调查；Web 独立指令复用 Session POST，不创建 Run 或调用模型，空白草稿在首次创建会话时保存选择。HTTP/渠道直接发送时复用 Run 并以固定确认完成，不启动 Pi AgentSession 或请求模型；带需求时仅将需求作为模型输入，原始指令仍保留在 SQLite 正式历史。每次新建或恢复执行从当前 Session.mode 装配调查及计划保存指引，普通模式显式覆盖历史计划指引；同一次执行的压缩沿用本轮内存配置，恢复重新装配。Session `mode` 是控制事实，切换在统一存储准入与空闲检查后保存；模式切换不改变工具集合、Auto/Full 或审批规则，不提供强制副作用隔离。
 
-普通本地及渠道新 Run 默认追加 `plan_list/get/write` 受控工具，由 Gateway 的 `SessionPlanService` 通过 Protocol 端口管理当前会话计划，不扩大通用文件访问。计划模式形成方案后必须保存 Markdown 文档，后续讨论更新原计划；唯一允许的文件写入是 `plan_write`，其他实施须退出模式。文档保存在 `<dataRoot>/agents/<agentId>/sessions/<sessionId>/plans/<主题>-<6位随机字符>.md`，主题和随机后缀由宿主规范化、生成，文件名固定，随机字符使用 `a-z0-9`；与项目及工作树无关。工具意图先持久化，文件队列内复核 Run/Session 生命周期及来源，更新使用 revision 与原子替换；同一创建调用不重复落盘，结果未知不重放。列表、预览和下载按会话鉴权读取，Web 复用 Markdown 侧栏，不提供任意宿主路径。读写计入删除占用，逻辑删除后不可访问，现有清理 Worker 在本地删除事务提交后删除整个会话目录并重试失败清理。退出模式保留，重置后仍归属旧实体。不新增数据库表或迁移，恢复按当前配置重新装配工具。字段、命名、限额及生效边界见[计划模式](../configuration.md#计划模式)和[会话计划文档 API](../reference/http/plans.md)。
+普通本地及渠道新 Run 默认追加 `plan_list/get/write` 受控工具，由 Gateway 的 `SessionPlanService` 通过 Protocol 端口管理当前会话计划，不扩大通用文件访问。计划模式先核查现状、澄清影响方案的决策，不安排依赖未决答案的步骤；形成可实施方案后保存 Markdown 文档，同一需求的方案变更更新原计划。唯一允许的文件写入是 `plan_write`，其他实施须退出模式。文档保存在 `<dataRoot>/agents/<agentId>/sessions/<sessionId>/plans/<主题>-<6位随机字符>.md`，主题和随机后缀由宿主规范化、生成，文件名固定，随机字符使用 `a-z0-9`；与项目及工作树无关。工具意图先持久化，文件队列内复核 Run/Session 生命周期及来源，更新使用 revision 与原子替换；同一创建调用不重复落盘，结果未知不重放。列表、预览和下载按会话鉴权读取，Web 复用 Markdown 侧栏，不提供任意宿主路径。读写计入删除占用，逻辑删除后不可访问，现有清理 Worker 在本地删除事务提交后删除整个会话目录并重试失败清理。退出模式保留，重置后仍归属旧实体。不新增数据库表或迁移，恢复按当前配置重新装配工具。字段、命名、限额及生效边界见[计划模式](../configuration.md#计划模式)和[会话计划文档 API](../reference/http/plans.md)。
+
+Web 从本轮正式 `plan_write` 成功结果生成回复末尾卡片，按计划 ID 保留该轮最后一次实际变更；不从正文猜测写入，不新增持久化状态。新旧卡片均按稳定 ID 打开同一文档的当前版本。空闲且允许直接发送的本地会话点击“实施”不二次确认：读取方案当前修订，必要时带会话 revision 显式退出计划模式，再按普通新 Run 提交实施请求。不入队、不修改输入草稿及工具权限；切换和提交不保证原子，不自动回滚或重发。见[方案卡片与实施入口](../reference/http/plans.md#web-入口与计划模式)。
 
 精确、独立的 `/compact` 仍创建 Run 并遵守 Session 并发互斥，但跳过普通 `session.prompt`，直接调用 Pi `AgentSession.compact()`。指令沿用 Run 原始输入，固定确认保存于同库非模型 custom Entry，提交索引保存在事件中，不注入 Pi 模型上下文；所有渠道会话（包括 `main` 不隔离共享私聊会话）均复用同一 TaskRuntime 行为，已授权用户的指令沿用普通输入的队列容量控制。
 
@@ -210,7 +212,7 @@ Pi 默认工具不通过自动装配通道启用，避免绕过 Keiko 策略层�
 - Gateway 启动时尽力刷新已启用且缺失或过期的 Catalog；单个 Server 失败不阻塞其他任务，禁用 Server 不建立连接。
 - MCP Tool 在审批后执行 `prepare`，将 `running` 状态与 Server 执行身份原子落库，再执行 `dispatch`；任何已进入 `running` 但未确认结果的调用都禁止重放。
 
-MCP 连接、协议协商与物理调用统一使用 `@earendil-works/pi-mcp`，不再依赖独立的官方 MCP SDK。Keiko 通过 Pi 的公开接口施加连接总时限、环境白名单、同源请求与消息大小限制；目录逐页读取以保留宿主上限，Catalog 变更通知立即使当前连接的目录校验失效。Pi 内置 MCP Extension 仍不自动加载，远端 Tool 必须经过 `PiToolRuntime`，配置与凭据仅由 Gateway 的 `mcp.json` 保存，数据库不保存 MCP 配置镜像与目录表；Catalog 放在内存，每次启动重新发现后再恢复 Run，本次执行内配置与 Schema 不匹配时拒绝分发。管理 API 原子替换文件后发布内存配置，手工编辑需重启；Run 创建、删除占用检查及目录替换共享存储准入。执行摘要由实际配置与凭据计算；恢复按当前 MCP 配置和目录重新装配，不比较旧 Run 指纹，执行事实与禁止重放边界不变。OAuth 登录仍需另行接入。
+MCP 连接、协议协商与物理调用统一使用 `@earendil-works/pi-mcp`，不再依赖独立的官方 MCP SDK。Keiko 通过 Pi 的公开接口施加连接总时限、环境白名单、同源请求与消息大小限制；目录逐页读取以保留宿主上限，Catalog 变更通知立即使当前连接的目录校验失效。Pi 内置 MCP Extension 仍不自动加载，远端 Tool 必须经过 `PiToolRuntime`，配置与凭据仅由 Gateway 的 `mcp.json` 保存，数据库不保存 MCP 配置镜像与目录表；Catalog 放在内存，每次启动重新发现后再恢复 Run，本次执行内配置与 Schema 不匹配时拒绝分发。管理 API 原子替换文件后发布内存配置，手工编辑通过显式重载接口重新校验后原子发布（不监视文件）；Run 创建、删除占用检查、目录替换与显式重载共享存储准入。执行摘要由实际配置与凭据计算；恢复按当前 MCP 配置和目录重新装配，不比较旧 Run 指纹，执行事实与禁止重放边界不变。OAuth 登录仍需另行接入。
 
 1. 检查内置工具是否注册并出现在 Run 的 `enabledTools` 中；MCP Tool 检查其是否属于本次配置并已按需激活。
 2. 对内置工具校验策略值只能是 `allow`、`ask` 或 `deny`；MCP Tool 在 Auto access 下固定进入审批，Full access 自动放行但仍校验 Server、快照和 Schema。
@@ -290,7 +292,7 @@ header 临时构造，最后一条 Entry 仍为恢复叶子；所有公开 appen
 
 审批表通过独立的 `action`、`mode`、`targets` 保存授权请求，公开投影由三列组装，不保存请求哈希、原因或 recursive。名称和参数校验沿用工具调用登记，底层授权决定保留哈希和策略原因。
 
-Agent 配置继续以 `keiko.json` 为准，数据库发现和打开遵守现有删除门禁与角色校验；共享 Pi 设置仍在 `data/pi/`，不增加存储配置字段。
+文件顶层和 Agent 的非服务字段在读取时静默忽略，保存时按规范化 ID 保留附加数据；旧 `extensionTools` 不参与装配、审批或有效配置修订，管理写入不接受该字段。Agent 配置继续以 `keiko.json` 为准，数据库发现和打开遵守现有删除门禁与角色校验；共享 Pi 设置仍在 `data/pi/`，不增加存储配置字段。
 
 ## 9. 恢复
 
@@ -397,7 +399,8 @@ Gateway 默认监听回环地址，`keiko.json` 的 `gateway.port` 指定监听�
 | 不同 Session 共用目录 | 可并行执行且上下文隔离 |
 | SSE 断线续读 | 按序号返回未消费事件，不重复物理执行 |
 | 上下文接近窗口 | Pi 压缩内存上下文并提交完整 Entry并继续，Keiko 投影压缩事件；Desktop 与消息渠道在压缩期间显示“上下文压缩中” |
-| 计划模式 | 独立 /plan 不请求模型；带需求调查并保存会话计划文档、修订冲突拒绝覆盖、显式退出、刷新恢复；计划与项目无关并随会话清理，恢复沿用原 Run 模式 |
+| 计划模式 | 独立 `/plan` 不请求模型；带需求调查并保存会话计划文档，修订冲突拒绝覆盖；计划与项目无关、退出后保留并随会话清理 |
+| Web 方案卡片 | 创建与后续修订各显示在对应轮尾，同轮同方案去重，刷新恢复；查看打开当前版本，点击实施必要时先切回普通模式，再在原会话提交且不入队 |
 | 独立 `/compact` | 跳过普通模型回答并手动压缩当前 Session；无可压缩历史时固定提示且不请求模型 |
 | 崩溃恢复 | 只恢复可确认安全的检查点，未知副作用不重放 |
 
@@ -406,9 +409,11 @@ Gateway 默认监听回环地址，`keiko.json` 的 `gateway.port` 指定监听�
 
 ## 聊天图片输入
 
-本地 HTTP/Desktop/Web 图片沿既有 Pi 执行链路：宿主上传并在 Agent 库 attachments 登记 Session 文件，队列载荷及正式用户消息正文保存有序附件清单；Run.attachments 从创建事件引用的原始输入正文投影，runs 表不保存附件副本，也不向附件表写 Run 或输入绑定。业务事务校验 Session、ready 和不可变描述，允许同会话复用。PiTaskRuntime 经 Protocol ImageAttachmentPort 校验实际输入后调用 `AgentSession.prompt(text, { images })`。不新增 Agent 内核或 Provider 调用实现，实际模型 image 能力在创建及恢复推理前校验。
+本地 HTTP、Desktop/Web（普通、项目和可续聊的渠道会话）及企微入站图片沿同一 Pi 执行链路：宿主上传并在 Agent 库 attachments 登记 Session 文件，队列载荷及正式用户消息正文保存有序附件清单；Run.attachments 从创建事件引用的原始输入正文投影，runs 表不保存附件副本，也不向附件表写 Run 或输入绑定。业务事务校验 Session、ready 和不可变描述，允许同会话复用。PiTaskRuntime 经 Protocol ImageAttachmentPort 校验实际输入后调用 `AgentSession.prompt(text, { images })`。不新增 Agent 内核或 Provider 调用实现，实际模型 image 能力在创建及恢复推理前校验。
 
 原图直接存入 Session attachments 根，文件名为附件 ID 加实际格式后缀，不扩大通用文件授权。所有 ready 文件保留到 Session 删除，移除草稿、编辑、取消和失败不物理删除；维护只恢复或清理 staging/deleting。新增 Pi Entry 的图片外置，正文同记录保存 keikoAttachments v1 恢复清单，异步文件准备先于同步事务；有效上下文恢复后再还原原生图片，以保持 token 估算和压缩语义。用户原图继续禁用 Pi 隐式缩放。内置工具、MCP 和 Code Mode 图片复用该存储边界，子结果保存附件描述。上传、归档、读取和维护纳入 Session 删除/关闭门禁，数据库事实与会话目录沿既有流程清理。持久化图片必须使用外置附件及恢复清单。具体 API、限制和状态见[聊天图片 API](../reference/http/attachments.md)。
+
+企微图片先授权、去重、核对模型能力并占原队列位置，在存储准入锁和执行槽外取已授权回调媒体；附件整批变为 ready 与原输入解锁在同一 Agent 事务完成。中断只关闭未完成批次，不重新下载已就绪项。Web 渠道续聊走上传与输入队列，不开放直接创建 Run 或扩展渠道上传。同步到企微的仍只是成功完成后的最终文字回答。
 
 ### 渠道收发消息
 

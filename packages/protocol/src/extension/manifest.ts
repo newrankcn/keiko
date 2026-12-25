@@ -1,4 +1,13 @@
+import type { ToolEffect } from '../domain/tool.js'
 import type { ExtensionPermission, JsonSchema } from './common.js'
+
+/** Host 工具的静态声明；副作用分类用于审计和恢复，不是免审批授权。 */
+export interface ExtensionToolDeclaration {
+  id: string
+  description: string
+  effect: ToolEffect
+  parameters: JsonSchema
+}
 
 /** 扩展可在清单声明命令的局部标识与可选展示标题，并在 Host 激活时注册处理器。 */
 export interface ExtensionCommandDeclaration {
@@ -54,6 +63,7 @@ export interface ExtensionManifest {
   services?: ExtensionServicesDeclaration
   contributes?: {
     commands?: ExtensionCommandDeclaration[]
+    tools?: ExtensionToolDeclaration[]
     configuration?: ExtensionConfigurationDeclaration
   }
 }

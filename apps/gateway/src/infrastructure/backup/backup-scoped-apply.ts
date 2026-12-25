@@ -4,6 +4,7 @@ import path from 'node:path'
 import type { BackupScopeSummary } from '@keiko/protocol/gateway'
 import { SqliteGlobalStore } from '../database/sqlite-global-store.js'
 import type { StorageInstanceLock } from '../instance-lock.js'
+import { SettingsManager } from '../settings-manager.js'
 import type { StoragePaths } from '../storage-path.js'
 import { encodeScopedJson, planScopedRestore, scopedAssetPaths, skillPaths } from './backup-scoped.js'
 import type { readScopedBackup } from './backup-scoped.js'
@@ -30,7 +31,10 @@ export function applyScopedBackup(
       for (const name of plan.skillNames) installDirectory(scopedAssetPaths(staged, 'skills', name), path.join(root, name))
       if (plan.skillLock) replaceJson(lockPath, '.skill-lock.json', plan.skillLock)
     }
-    if (plan.settings) replaceJson(paths.settingsFilePath, 'keiko.json', plan.settings)
+    if (plan.settings) {
+      const settings = new SettingsManager(paths.settingsFilePath).prepareSettingsFile(plan.settings)
+      replaceJson(paths.settingsFilePath, 'keiko.json', settings)
+    }
     if (plan.mcp) replaceJson(paths.mcpConfigFilePath, 'mcp.json', plan.mcp)
     return plan.summary
   }

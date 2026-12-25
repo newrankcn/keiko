@@ -1,4 +1,6 @@
-import { getModelThinkingLevels, getDefaultThinkingLevel, parsePlanCommand, assertContentReferenceCommand, canSyncWebReply, type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
+import { getModelThinkingLevels, getDefaultThinkingLevel, parsePlanCommand, assertContentReferenceCommand, canSyncWebReply,
+  isStandaloneSessionControlInput, type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
+import { chatImageModelError } from '../../models/conversation/chat-images.js'
 import { ContentReferenceCards } from './ContentReferences.js'
 import { PromptModelMenu } from './PromptModelMenu.js'
 import { appStore } from '../../models/workspace/app-store.js'
@@ -139,6 +141,11 @@ function formatDirectoryBasename(dirPath?: string | null): string | null {
   return segments.at(-1) || dirPath
 }
 
+/** 智能体胶囊和原生菜单共用名称回退规则。 */
+function formatAgentOptionLabel(agent: AgentSummary, defaultAgentId?: string): string {
+  return agent.name || (agent.id === defaultAgentId ? '默认智能体' : agent.id)
+}
+
 /** 提取简短模型显示名（去除 providerId/ 前缀）；模型缺失时明确展示未配置状态。 */
 function formatShortModelId(modelId?: string | null): string {
   if (!modelId) return '未配置模型'
@@ -220,7 +227,9 @@ export function PromptComposer({
   const fileInput = useRef<HTMLInputElement>(null)
   const activeDraftKey = useRef(draftKey)
   activeDraftKey.current = draftKey
-  useEffect(() => { setImageError(null) }, [draftKey])
+  const modelImageError = chatImageModelError(modelSupportsImages)
+  const visibleImageError = images.length && modelImageError ? modelImageError : imageError
+  useEffect(() => { setImageError(null) }, [draftKey, modelId, modelSupportsImages])
   useEffect(() => {
     if (!supportsImages || !isGatewayHealthy) { setImageLimits(null); return }
     const controller = new AbortController()
@@ -229,9 +238,12 @@ export function PromptComposer({
     }).catch(() => { if (!controller.signal.aborted) setImageError('图片上传限制加载失败，请检查 Gateway 连接') })
     return () => controller.abort()
   }, [supportsImages, isGatewayHealthy])
+  // 文件选择、粘贴和拖放共用能力与限制检查，拒绝时不更改文字或图片草稿。
+  const imageAdditionError = modelImageError ?? (imageLimits ? null : '图片上传限制暂不可用，请稍后重试')
   const addImages = (files: readonly File[]) => {
-    if (disabled || submitting || !supportsImages || !imageLimits) return
-    if (modelSupportsImages === false) { setImageError('当前模型不支持图片，请选择支持视觉的模型'); return }
+    if (disabled || submitting || !supportsImages || !files.length) return
+    if (imageAdditionError) { setImageError(imageAdditionError); return }
+    if (!imageLimits) return
     const previous = promptDraftStore.getState().drafts[draftKey]?.images ?? []
     if (previous.length + files.length > imageLimits.maxCount) { setImageError(`每条消息最多添加 ${imageLimits.maxCount} 张图片`); return }
     if (files.some((file) => !(imageLimits.mimeTypes as readonly string[]).includes(file.type) || !file.size || file.size > imageLimits.maxFileBytes)) {
@@ -254,13 +266,13 @@ export function PromptComposer({
     const submitted = promptDraftStore.getState().drafts[draftKey] ?? EMPTY_PROMPT_DRAFT
     const { input, images, references } = submitted
     const trimmed = input.trim()
-    if ((!trimmed && !images.length && !references.length) || (images.length && modelSupportsImages === false) || disabled || isSyncing || submitting || isComposingRef.current) {
+    if ((!trimmed && !images.length && !references.length) || (images.length && modelImageError) || disabled || isSyncing || submitting || isComposingRef.current) {
       return
     }
 
     try { assertContentReferenceCommand(trimmed, references) }
     catch (cause) { setImageError((cause as Error).message); return }
-    if (images.length && (trimmed === '/new' || trimmed === '/compact' || parsePlanCommand(trimmed) === '')) {
+    if (images.length && isStandaloneSessionControlInput(trimmed)) {
       setImageError('独立指令不能附带图片；计划模式可在填写需求后附图')
       return
     }
@@ -347,11 +359,10 @@ export function PromptComposer({
   const accessMode = effectiveAccessMode ?? permissionMode ?? currentAgent?.accessMode ?? 'auto'
   const isFullAccess = accessMode === 'full'
 
-  const activeAgentLabel = currentAgent
-    ? currentAgent.id === defaultAgentId && !currentAgent.name
-      ? '默认智能体'
-      : currentAgent.name || currentAgent.id
-    : '默认智能体'
+  const agentSelectValue = currentAgent?.id ?? defaultAgentId ?? ''
+  const selectedAgent = agents.find((agent) => agent.id === agentSelectValue) ?? agents[0] ?? currentAgent
+  const activeAgentLabel = selectedAgent ? formatAgentOptionLabel(selectedAgent, defaultAgentId) : '默认智能体'
+  const agentSelectDisabled = disabled || isRunning || submitting || agents.length === 0
 
   const currentModelId = modelId ?? currentAgent?.modelId ?? ''
   const currentModel = availableModels.find((model) => model.compositeId === currentModelId)
@@ -449,7 +460,7 @@ export function PromptComposer({
       <div className="max-w-[780px] mx-auto w-full">
         {queueContent}
         {/* 圆角输入主卡片 */}
-        <div className="relative rounded-[24px] border border-border bg-card shadow-[var(--shadow-keiko-md)] focus-within:border-border-strong focus-within:ring-2 focus-within:ring-ring/10 transition-[border-color,box-shadow] duration-200 ease-[var(--ease-keiko-out)]">
+        <div className="@container/prompt-composer relative rounded-[24px] border border-border bg-card shadow-[var(--shadow-keiko-md)] focus-within:border-border-strong focus-within:ring-2 focus-within:ring-ring/10 transition-[border-color,box-shadow] duration-200 ease-[var(--ease-keiko-out)]">
           {hasQuestion && <div className="border-b border-border">{questionContent}</div>}
           <>
             {sessionMode === 'plan' && <div role="status" className="flex items-center justify-between gap-3 border-b border-border px-4 py-2 text-xs text-muted-foreground">
@@ -483,7 +494,7 @@ export function PromptComposer({
                 </Attachment>
               ))}
             </AttachmentGroup>}
-            {(imageError || (images.length > 0 && modelSupportsImages === false)) && <div role="alert" className="px-4 pt-2 text-xs text-destructive">{images.length > 0 && modelSupportsImages === false ? '当前模型不支持图片，请选择支持视觉的模型' : imageError}</div>}
+            {visibleImageError && <div role="alert" className="px-4 pt-2 text-xs text-destructive">{visibleImageError}</div>}
             {references.length > 0 && <div className="mx-4 mt-3 border-b border-border pb-3">
               <ContentReferenceCards references={references} disabled={disabled || submitting}
                 onRemove={(id) => updateDraft(draftKey, (current) => ({ ...current,
@@ -525,9 +536,9 @@ export function PromptComposer({
           </>
 
           {/* 卡片底部胶囊工具栏 */}
-          <div className={`flex flex-wrap items-center justify-between gap-2 pb-2.5 ${hasQuestion ? 'mx-3 border-t border-border/60 pt-2.5' : 'px-3 pt-1'}`}>
+          <div className={`flex flex-wrap items-center gap-x-1.5 gap-y-2 pb-2.5 ${hasQuestion ? 'mx-3 border-t border-border/60 pt-2.5' : 'px-3 pt-1'}`}>
             {/* 左侧：+ 按钮、访问模式胶囊、智能体胶囊 */}
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-2">
               {/* 按当前目录选择技能、MCP 或文件夹 */}
               <PromptAddMenu
                 agentId={currentAgent?.id}
@@ -537,7 +548,10 @@ export function PromptComposer({
                 disabled={disabled || submitting}
                 directoryDisabled={directoryDisabled || isRunning || hasQuestion}
                 isPickingDirectory={isPickingDirectory}
-                onAddImages={supportsImages && imageLimits ? () => fileInput.current?.click() : undefined}
+                onAddImages={supportsImages ? () => {
+                  if (imageAdditionError) setImageError(imageAdditionError)
+                  else fileInput.current?.click()
+                } : undefined}
                 onSelectSkill={handleSelectSkill}
                 onSelectMcp={handleSelectMcp}
                 onPickDirectory={onPickDirectory}
@@ -547,7 +561,7 @@ export function PromptComposer({
               {/* 访问模式胶囊 */}
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <div className="relative inline-flex items-center">
+                  <div className="relative inline-flex min-w-0 max-w-full items-center">
                     <Shield className={`h-3.5 w-3.5 absolute left-2.5 pointer-events-none ${isFullAccess ? 'text-destructive' : 'text-foreground/80'}`} />
                     <select
                       aria-label="选择权限策略"
@@ -558,7 +572,7 @@ export function PromptComposer({
                         if (value === 'inherit') void onSelectPermissionMode?.(null)
                         else if (value === 'auto' || value === 'full') void onSelectPermissionMode?.(value)
                       }}
-                      className={`h-7 appearance-none rounded-full border pl-7 pr-6 text-[12px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 cursor-pointer transition-[border-color,background-color,color] duration-150 disabled:opacity-50 disabled:cursor-not-allowed ${
+                      className={`h-7 min-w-0 max-w-full truncate appearance-none rounded-full border pl-7 pr-6 text-[12px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 cursor-pointer transition-[border-color,background-color,color] duration-150 disabled:opacity-50 disabled:cursor-not-allowed ${
                         isFullAccess
                           ? 'border-destructive/35 bg-destructive-muted text-destructive hover:border-destructive/50'
                           : 'border-border bg-secondary/60 text-foreground/85 hover:border-border-strong hover:bg-secondary'
@@ -589,35 +603,41 @@ export function PromptComposer({
                 </TooltipContent>
               </Tooltip>
 
-              {/* 智能体选择胶囊 */}
-              <div className="relative inline-flex items-center">
-                <Bot className="h-3.5 w-3.5 text-muted-foreground absolute left-2.5 pointer-events-none" />
+              {/* 独立渲染选中项，避免原生选择框按最长选项占宽，同时保留系统菜单。 */}
+              <div
+                title={activeAgentLabel}
+                className={`relative inline-flex h-7 min-w-0 max-w-44 items-center gap-1 rounded-full border border-border bg-secondary/60 pl-2.5 pr-2 text-[12px] font-medium text-foreground/85 transition-[border-color,background-color] duration-150 focus-within:ring-2 focus-within:ring-ring/30 ${
+                  agentSelectDisabled ? 'opacity-50' : 'hover:border-border-strong hover:bg-secondary'
+                }`}
+              >
+                <Bot aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                <span aria-hidden="true" className="min-w-0 truncate">{activeAgentLabel}</span>
+                <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
                 <select
                   aria-label="选择负责的智能体"
-                  value={currentAgent?.id ?? defaultAgentId ?? ''}
-                  disabled={disabled || isRunning || submitting || agents.length === 0}
+                  value={agents.length === 0 ? '' : agentSelectValue}
+                  disabled={agentSelectDisabled}
                   onChange={(event) => onSelectAgent?.(event.target.value)}
-                  className="h-7 appearance-none rounded-full border border-border bg-secondary/60 hover:border-border-strong hover:bg-secondary pl-7 pr-6 text-[12px] font-medium text-foreground/85 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 cursor-pointer transition-[border-color,background-color] duration-150 disabled:opacity-50"
+                  className="absolute inset-0 size-full cursor-pointer opacity-0 disabled:pointer-events-none"
                 >
                   {agents.length === 0 ? (
                     <option value="">{activeAgentLabel}</option>
                   ) : (
                     agents.map((agent) => (
                       <option key={agent.id} value={agent.id}>
-                        {agent.name || (agent.id === defaultAgentId ? '默认智能体' : agent.id)}
+                        {formatAgentOptionLabel(agent, defaultAgentId)}
                       </option>
                     ))
                   )}
                 </select>
-                <ChevronDown className="h-3 w-3 text-muted-foreground absolute right-2 pointer-events-none" />
               </div>
               {hasQuestion && sessionMode === 'plan' && <span className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-secondary/60 px-2.5 text-xs text-muted-foreground">
                 <ClipboardList aria-hidden="true" className="h-3.5 w-3.5" />计划模式
               </span>}
             </div>
 
-            {/* 右侧：模型选择胶囊与圆形发送按钮 */}
-            <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+            {/* 较宽卡片优先为右侧保留一行，窄卡片按控件的实际占宽换行。 */}
+            <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1.5 gap-y-2 @sm/prompt-composer:flex-nowrap @xl/prompt-composer:grow @xl/prompt-composer:basis-64">
               <PromptModelMenu
                 contextKey={`${draftKey}:${currentAgent?.id}`}
                 models={availableModels}
@@ -639,7 +659,7 @@ export function PromptComposer({
                       type="button"
                       aria-label="中止任务"
                       onClick={onCancelRun}
-                      className={`h-8 w-8 rounded-full flex items-center justify-center shadow-[var(--shadow-keiko-sm)] transition-[transform,opacity,background-color] duration-150 ease-[var(--ease-keiko-spring)] hover:scale-105 hover:opacity-90 active:scale-95 motion-reduce:transform-none cursor-pointer ${hasQuestion ? 'bg-destructive text-destructive-foreground' : 'bg-primary text-primary-foreground'}`}
+                      className={`size-8 shrink-0 rounded-full flex items-center justify-center shadow-[var(--shadow-keiko-sm)] transition-[transform,opacity,background-color] duration-150 ease-[var(--ease-keiko-spring)] hover:scale-105 hover:opacity-90 active:scale-95 motion-reduce:transform-none cursor-pointer ${hasQuestion ? 'bg-destructive text-destructive-foreground' : 'bg-primary text-primary-foreground'}`}
                     >
                       <Square className="h-3 w-3 fill-current" />
                     </button>
@@ -653,8 +673,8 @@ export function PromptComposer({
                       type="button"
                       aria-label={isRunning ? '排队发送' : '发送消息'}
                       onClick={() => void handleSubmit()}
-                      disabled={(!input.trim() && !images.length && !references.length) || (images.length > 0 && modelSupportsImages === false) || disabled || isSyncing || submitting}
-                      className="h-8 w-8 rounded-full bg-primary text-primary-foreground shadow-[var(--shadow-keiko-sm)] hover:scale-105 hover:opacity-90 active:scale-95 disabled:scale-100 disabled:bg-accent disabled:text-muted-foreground/60 disabled:shadow-none flex items-center justify-center transition-[transform,background-color,color,opacity,box-shadow] duration-150 ease-[var(--ease-keiko-spring)] motion-reduce:transform-none cursor-pointer disabled:cursor-default"
+                      disabled={(!input.trim() && !images.length && !references.length) || Boolean(images.length && modelImageError) || disabled || isSyncing || submitting}
+                      className="size-8 shrink-0 rounded-full bg-primary text-primary-foreground shadow-[var(--shadow-keiko-sm)] hover:scale-105 hover:opacity-90 active:scale-95 disabled:scale-100 disabled:bg-accent disabled:text-muted-foreground/60 disabled:shadow-none flex items-center justify-center transition-[transform,background-color,color,opacity,box-shadow] duration-150 ease-[var(--ease-keiko-spring)] motion-reduce:transform-none cursor-pointer disabled:cursor-default"
                     >
                       {submitting ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -803,7 +823,7 @@ export function PromptComposer({
           </div>
 
           {/* 右侧：首 token 平均与平均速度指标位 */}
-          <div className="hidden sm:flex items-center gap-3 shrink-0 text-muted-foreground/85" title="统计基于最近 20 次可用的成功模型请求">
+          <div className="hidden sm:flex items-center gap-3 shrink-0 text-muted-foreground/85" title="统计基于本会话最近 20 次有效的成功模型请求，跨模型统计">
             <span>
               首 token 平均 {performance?.averageFirstTokenMs == null ? '--' : `${(performance.averageFirstTokenMs / 1000).toFixed(1)}s`}
             </span>
