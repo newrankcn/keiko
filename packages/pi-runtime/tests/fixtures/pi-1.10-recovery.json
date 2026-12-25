@@ -1,0 +1,7 @@
+{"generatedWith":"1.10.0","entries":[
+  {"type":"custom","customType":"keiko.run","data":{"runId":"run_1"},"id":"db8ebe09","parentId":null,"timestamp":"2026-12-22T00:00:00.000Z"},
+  {"type":"message","id":"f57c3c7e","parentId":"db8ebe09","timestamp":"2026-12-22T00:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"continue task"}],"timestamp":1797897600000}},
+  {"type":"message","id":"ba7b3e18","parentId":"f57c3c7e","timestamp":"2026-12-22T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_saved","name":"read","arguments":{"path":"notes.md"}},{"type":"toolCall","id":"call_pending","name":"write","arguments":{"path":"out.md","content":"fixture"}}],"api":"openai-responses","provider":"openai","model":"gpt-5","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":1797897600000}},
+  {"type":"message","id":"9989c102","parentId":"ba7b3e18","timestamp":"2026-12-22T00:00:00.000Z","message":{"role":"toolResult","toolCallId":"call_saved","toolName":"read","content":[{"type":"text","text":"committed content"}],"isError":false,"timestamp":1797897600000}},
+  {"type":"message","id":"cc72ff0a","parentId":"9989c102","timestamp":"2026-12-22T00:00:00.000Z","message":{"role":"toolResult","toolCallId":"call_pending","toolName":"write","content":[{"type":"text","text":"shutdown placeholder"}],"isError":true,"timestamp":1797897600000}}
+]}

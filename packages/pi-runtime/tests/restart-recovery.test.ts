@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ExtensionToolContext, ToolDefinition } from '@earendil-works/pi-coding-agent'
+import type { ExtensionToolContext, SessionManager, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
 import type {
   AgentCatalog,
   Approval,
+  ConversationEntryStoragePort,
   Run,
   RunContext,
   RunExecutionConfig,
@@ -22,11 +23,13 @@ import type {
 } from '@keiko/protocol'
 import { buildKeikoSessionKey, DEFAULT_AGENT_LIMITS, QUESTION_TOOL_NAME } from '@keiko/protocol'
 import { ApprovalExpiryScheduler } from '../src/approval-expiry-scheduler.js'
+import { PiConversationStore } from '../src/conversation-store.js'
 import { PiRecoveryService } from '../src/recovery.js'
 import { isRunShutdownSuspendedError, RUN_SHUTDOWN_SUSPENDED_CODE } from '../src/shutdown-signal.js'
 import { PiTaskRuntime } from '../src/task-runtime.js'
 import { createToolNameMap } from '../src/tool-name-map.js'
 import type { PiToolRuntime } from '../src/tool-runtime.js'
+import legacyPiSession from './fixtures/pi-1.10-recovery.json' with { type: 'json' }
 
 afterEach(() => {
   vi.useRealTimers()
@@ -293,6 +296,7 @@ function createRuntimeHarness(options: {
     ) => ReturnType<ToolDefinition['execute']>
     handleExecutionAbort: (currentRun: Run, activeExecution: typeof execution) => Promise<void>
     reconcileUncommittedToolResults: (manager: unknown, currentRun: Run) => Promise<void>
+    resumePendingToolCalls: (manager: SessionManager, context: RunContext, toolNames: ReturnType<typeof createToolNameMap>) => Promise<void>
   }
   internals.active.set(run.id, execution)
   internals.executionConfigurations.set(run.id, { config })
@@ -784,6 +788,84 @@ describe('PiTaskRuntime safe-point drain and shutdown preservation', () => {
 
     await harness.internals.reconcileUncommittedToolResults(fakeManager, harness.run)
     expect(edited).toEqual(['entry_uncommitted', 'entry_sentinel'])
+  })
+})
+
+describe('使用 Pi 1.10 落盘 Entry 恢复同一 Run', () => {
+  it.each(['approved', 'unknown', 'truncated', 'codemode-only'] as const)('从 %s 检查点恢复', async (checkpoint) => {
+    const toolCallId = 'call_pending'
+    const args = JSON.stringify({ path: 'out.md', content: 'fixture' })
+    const approval: Approval = {
+      id: 'appr_legacy', runId: 'run_1', toolCallId, toolName: 'write', argumentsSummary: args,
+      status: 'approved', createdAt: '2026-12-22T00:00:00.000Z', expiresAt: '2026-12-22T00:05:00.000Z',
+      resolvedAt: '2026-12-22T00:01:00.000Z',
+    }
+    const invokeTool = vi.fn(async (call: ToolCall): Promise<ToolDispatch> => ({
+      type: 'result', result: { toolCallId: call.toolCallId, output: 'written', status: 'succeeded', isTruncated: false, durationMs: 1 },
+    }))
+    if (checkpoint === 'approved') invokeTool.mockResolvedValueOnce({ type: 'approval_required', approvalId: approval.id, approval })
+    const harness = createRuntimeHarness({ invokeTool, approvals: new Map([[approval.id, approval]]) })
+    const { run, store, internals, context, execution } = harness
+    if (checkpoint === 'codemode-only') execution.codemodeOnlyTools.add('write')
+    const rows = structuredClone(legacyPiSession.entries).map((entry, index) => ({
+      entry, sourceRef: String(index + 1), runId: run.id,
+    }))
+    if (checkpoint === 'truncated') {
+      const assistant = rows.find(({ entry }) => entry.message?.role === 'assistant')!.entry.message!
+      assistant.stopReason = 'length'
+    }
+    const conversation = new PiConversationStore({
+      session: () => ({ id: run.sessionId, createdAt: run.createdAt }),
+      readContext: () => rows,
+    } as ConversationEntryStoragePort)
+    const manager = await conversation.open({ id: run.sessionId, agentId: run.agentId }, context.config.workingDirectory.path!, run.id)
+    await store.recordToolInvocation({
+      runId: run.id, toolCallId: 'call_saved', name: 'read', arguments: '{"path":"notes.md"}', status: 'succeeded',
+    })
+    await store.saveToolResultAtomic({ runId: run.id, toolCallId: 'call_saved', result: {
+      toolCallId: 'call_saved', output: 'committed content', status: 'succeeded', isTruncated: false, durationMs: 1,
+    } })
+    if (checkpoint === 'approved' || checkpoint === 'unknown') {
+      await store.recordToolInvocation({
+        runId: run.id, toolCallId, name: 'write', arguments: args,
+        status: checkpoint === 'approved' ? 'waiting_approval' : 'running', effect: 'write',
+      })
+    } else {
+      // 没有进入宿主执行的调用没有正式工具结果。
+      manager.appendContextEdit('cc72ff0a', null)
+    }
+
+    await internals.reconcileUncommittedToolResults(manager, run)
+    const resume = () => internals.resumePendingToolCalls(manager, context, execution.toolNames)
+    if (checkpoint === 'unknown') {
+      await expect(resume()).rejects.toMatchObject({ code: 'TOOL_OUTCOME_UNKNOWN' })
+    } else {
+      await resume()
+    }
+
+    expect(manager.sessionId).toBe(run.sessionId)
+    const history = manager.buildSessionContext().messages
+    expect(history.filter((message) => message.role === 'user')).toHaveLength(1)
+    const results = history.filter((message) => message.role === 'toolResult')
+    expect(results.filter((message) => message.toolCallId === 'call_saved')).toMatchObject([
+      { content: [{ type: 'text', text: 'committed content' }], isError: false },
+    ])
+    expect(results.some((message) => JSON.stringify(message.content).includes('shutdown placeholder'))).toBe(false)
+    if (checkpoint === 'approved') {
+      expect(invokeTool).toHaveBeenCalledTimes(2)
+      expect(invokeTool.mock.calls.map(([{ toolCallId, name, arguments: parameters }]) => ({ toolCallId, name, arguments: parameters })))
+        .toEqual(Array.from({ length: 2 }, () => ({ toolCallId, name: 'write', arguments: args })))
+      expect(store.transitionRunStatus).toHaveBeenCalledWith(expect.objectContaining({
+        runId: run.id, toStatus: 'waiting_approval', event: expect.objectContaining({ data: expect.objectContaining({ approvalId: approval.id }) }),
+      }))
+      expect(results.filter((message) => message.toolCallId === toolCallId)).toMatchObject([
+        { content: [{ type: 'text', text: 'written' }], isError: false },
+      ])
+    } else {
+      expect(invokeTool).not.toHaveBeenCalled()
+    }
+    if (checkpoint === 'truncated') expect(harness.invocations.get(toolCallId)?.result?.errorCode).toBe('TOOL_ARGUMENT_INVALID')
+    if (checkpoint === 'codemode-only') expect(harness.invocations.get(toolCallId)?.result?.errorCode).toBe('TOOL_DENIED')
   })
 })
 

@@ -8,6 +8,8 @@ MCP Server 静态配置和静态凭据统一保存在 `<dataRoot>/mcp.json`，St
 
 底层统一使用 Pi MCP Client 与 stdio / Streamable HTTP Transport，并基于 `@earendil-works/pi-mcp/oauth` 支持 **OAuth 2.1 授权与后台自动续期**（RFC 9728 受保护资源元数据、RFC 8414 / OIDC 发现、PKCE S256、RFC 8707 `resource`、RFC 9207 `iss` 校验、DCR 动态客户端注册、预注册客户端与手动自定义端点）。Keiko 负责配置、目录快照、审批、调用落库和恢复约束；不读取 Pi 用户或项目 MCP 配置，也不自动加载 Pi MCP Extension。OAuth 授权统一采用本机临时 Loopback 回调服务器 + 手动粘贴回调 URL 兜底，不在 Gateway 主端口暴露公共（`publicAuth`）回调路由。
 
+Gateway 对 OAuth 元数据发现、动态客户端注册、换码和令牌刷新统一使用受控 HTTP 请求。端点须为 HTTPS 或本机回环 HTTP，响应头与响应体各自受 `min(maxMessageBytes, 1 MiB)` 限制，同一请求最多跟随五次重定向。授权服务器可与 MCP Server 属于不同源。跨源重定向只接受无请求体的 GET 或 HEAD，并只转发发现所需的请求头。注册、换码和刷新请求若遇到跨源重定向会失败，配置或元数据需提供最终端点。普通 MCP RPC 按配置的 Server URL 限制在同源。
+
 ## 配置格式
 
 `mcp.json` 首版格式号为 `version: 1`，只接受当前扁平结构；其他版本及 `transport`、`credentials`、`agentBindings`、Server `version` 等字段均拒绝加载，不自动转换旧文件。`enabled` 缺省为 `true`，`name` 缺省为 Server ID。

@@ -2571,11 +2571,14 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           data: { toolCallId: call.toolCallId, name: call.name },
         })
       }
-      // 恢复保留已登记参数；新调用才采用准备结果，残缺响应和无效参数只补失败结果。
+      // 恢复保留已登记参数；新调用才采用准备结果。未声明的直接调用或残缺响应只补失败结果。
+      const failure = call.error ?? (execution?.codemodeOnlyTools.has(call.providerName)
+        ? `Tool ${call.providerName} is unavailable for direct calls in this run`
+        : undefined)
       try {
-        const dispatch: ToolDispatch = call.error
+        const dispatch: ToolDispatch = failure
           ? { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed',
-            output: call.error, errorCode: 'TOOL_ARGUMENT_INVALID', isTruncated: false, durationMs: 0 } }
+            output: failure, errorCode: call.error ? 'TOOL_ARGUMENT_INVALID' : 'TOOL_DENIED', isTruncated: false, durationMs: 0 } }
           : await this.invokeWithApproval(call, context)
         if (dispatch.type !== 'result') throw new Error('Approval did not resolve')
         const result = dispatch.result

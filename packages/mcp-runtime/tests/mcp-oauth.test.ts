@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import http from 'node:http'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_USER_AGENT } from '@keiko/protocol/http'
 import type {
   McpOAuthStoredState,
   McpOAuthStore,
@@ -8,7 +9,7 @@ import type {
   McpStore,
   McpToolDescriptor,
 } from '@keiko/protocol'
-import { McpRuntime, fingerprintMcpServerConfig } from '../src/index.js'
+import { McpRuntime, createOAuthFetch, fingerprintMcpServerConfig } from '../src/index.js'
 
 class MemoryMcpStore implements McpStore {
   private readonly servers = new Map<string, McpServer>()
@@ -462,15 +463,87 @@ async function waitForFlowCompletion(runtime: McpRuntime, serverId: string, flow
 const cleanups: Array<() => Promise<void>> = []
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   while (cleanups.length > 0) {
     await cleanups.pop()!().catch(() => {})
   }
+})
+
+describe('OAuth 请求边界', () => {
+  const endpoint = 'https://issuer.example.test/oauth/token'
+  const destination = 'https://other.example.test/oauth/token'
+
+  it('跨源发现只保留元数据请求头，并沿用取消信号', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: destination } }))
+      .mockResolvedValueOnce(new Response('{}'))
+    const signal = new AbortController().signal
+    const result = await createOAuthFetch()(endpoint, { signal, headers: {
+      accept: 'application/json', 'mcp-protocol-version': '2025-11-25',
+      authorization: 'Bearer fixture', cookie: 'session=fixture', 'x-client-secret': 'fixture',
+    } })
+    expect(await result.json()).toEqual({})
+    expect(fetch.mock.calls.map(([input]) => String(input))).toEqual([endpoint, destination])
+    const redirected = fetch.mock.calls[1]?.[1]
+    expect(redirected).toMatchObject({ method: 'GET', redirect: 'manual', signal })
+    expect(Object.fromEntries(new Headers(redirected?.headers))).toEqual({
+      accept: 'application/json', 'mcp-protocol-version': '2025-11-25', 'user-agent': DEFAULT_USER_AGENT,
+    })
+  })
+
+  it.each([302, 307, 308])('跨源 %s 跳转拒绝转发令牌请求', async (status) => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status, headers: { location: destination } }))
+    await expect(createOAuthFetch()(endpoint, {
+      method: 'POST', headers: { authorization: 'Basic fixture' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: 'fixture' }),
+    })).rejects.toMatchObject({ code: 'MCP_OAUTH_FAILED', message: expect.stringContaining('Cross-origin redirect') })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([[302, 'GET'], [307, 'POST']] as const)('按 Fetch 语义跟随同源 %s 跳转', async (status, method) => {
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status, headers: { location: '/oauth/final' } }))
+      .mockResolvedValueOnce(new Response('{}'))
+    const body = new URLSearchParams({ code: 'fixture' })
+    const response = await createOAuthFetch()(endpoint, {
+      method: 'POST', body, headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    })
+    expect(await response.json()).toEqual({})
+    const redirected = fetch.mock.calls[1]?.[1]
+    expect(redirected?.method).toBe(method)
+    expect(redirected?.body).toBe(method === 'POST' ? body : undefined)
+    expect(new Headers(redirected?.headers).has('content-type')).toBe(method === 'POST')
+  })
+
+  it('在发出请求前拒绝非回环 HTTP，包含重定向目标', async () => {
+    const insecure = 'http://issuer.example.test/oauth/metadata'
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: insecure } }))
+    const oauthFetch = createOAuthFetch()
+    await expect(oauthFetch(insecure)).rejects.toMatchObject({ name: 'OAuthInsecureEndpointError' })
+    expect(fetch).not.toHaveBeenCalled()
+    await expect(oauthFetch(endpoint)).rejects.toMatchObject({ name: 'OAuthInsecureEndpointError' })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('限制响应头、已知长度和流式响应体', async () => {
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { headers: { 'x-size': 'a'.repeat(256) } }))
+      .mockResolvedValueOnce(new Response(null, { headers: { 'content-length': '256' } }))
+      .mockResolvedValueOnce(new Response('a'.repeat(256), { status: 307 }))
+    const oauthFetch = createOAuthFetch(128)
+    await expect(oauthFetch(endpoint)).rejects.toMatchObject({ code: 'MCP_OAUTH_FAILED', message: expect.stringContaining('headers') })
+    await expect(oauthFetch(endpoint)).rejects.toMatchObject({ code: 'MCP_OAUTH_FAILED', message: expect.stringContaining('response exceeds') })
+    await expect((await oauthFetch(endpoint)).text()).rejects.toMatchObject({ code: 'MCP_OAUTH_FAILED', message: expect.stringContaining('response exceeds') })
+  })
 })
 
 describe('McpRuntime OAuth 2.1 integration', () => {
   it('detects 401 on zero-config HTTP server, completes cross-origin DCR + PKCE loopback flow, refreshes rotating tokens, and redacts tokens from tool outputs', async () => {
     const stack = await startMockOAuthStack()
     cleanups.push(stack.close)
+    const network = vi.spyOn(globalThis, 'fetch')
 
     const store = new MemoryMcpStore()
     const oauthStore = new MemoryOAuthStore()
@@ -565,6 +638,30 @@ describe('McpRuntime OAuth 2.1 integration', () => {
     expect(execution.result.output).toContain('[REDACTED]')
     // 刷新后 configFingerprint 保持稳定
     expect((await store.getServer(server.id))?.configFingerprint).toBe(server.configFingerprint)
+
+    // 标记本地过期，保留旧 Token 在资源服务器上仍有效，以区分主动续期和 401 续期。
+    const refreshedState = (await oauthStore.load(server.id))!
+    await oauthStore.save(server.id, { ...refreshedState, tokensExpireAt: Date.now() - 1 })
+    const connections = await Promise.all([runtime.test(server, {}), runtime.test(server, {})])
+    expect(connections.map(({ serverName }) => serverName)).toEqual(['mock-oauth-mcp', 'mock-oauth-mcp'])
+    expect(stack.stats.tokenRefreshCalls).toBe(2)
+    expect((await oauthStore.load(server.id))?.tokens?.access_token).not.toBe(refreshedToken)
+
+    await expect(runtime.startOAuthSignIn(server)).resolves.toMatchObject({ kind: 'authorized' })
+    expect(stack.stats.tokenRefreshCalls).toBe(3)
+    for (const target of [
+      new URL('/.well-known/oauth-protected-resource/mcp', stack.mcpUrl).href,
+      `${stack.authOrigin}/.well-known/oauth-authorization-server`,
+      `${stack.authOrigin}/register`,
+      `${stack.authOrigin}/token`,
+    ]) {
+      const requests = network.mock.calls.filter(([url]) => String(url) === target)
+      expect(requests.length).toBeGreaterThan(0)
+      for (const [, init] of requests) {
+        expect(init?.redirect).toBe('manual')
+        expect(new Headers(init?.headers).get('user-agent')).toBe(DEFAULT_USER_AGENT)
+      }
+    }
 
     // 5. 服务端返回 403 insufficient_scope 升权质询 -> 映射 MCP_AUTH_REQUIRED 且再次授权自动合并新旧 scope
     stack.requireScope = 'write'

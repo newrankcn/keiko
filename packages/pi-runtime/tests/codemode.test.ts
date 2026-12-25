@@ -1,5 +1,12 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent'
 import type { ExtensionAPI, ExtensionToolContext, SessionEntry, ToolDefinition, ToolInfo } from '@earendil-works/pi-coding-agent'
+import type { AssistantMessage } from '@earendil-works/pi-ai'
+import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream'
+import { Type } from 'typebox'
 import type { McpRunSnapshot, SessionStore, ToolCatalogPort, ToolContext } from '@keiko/protocol'
 import {
   CODEMODE_SYSTEM_RULES,
@@ -11,6 +18,7 @@ import {
   getCompactedCodemodeStoreKeys,
   limitCodemodeOutput,
 } from '../src/codemode.js'
+import { CustomPiModelCatalog } from '../src/model-catalog.js'
 import { MCP_SEARCH_TOOL_NAME, PiToolRuntime } from '../src/tool-runtime.js'
 
 function createMockExtensionApi(tools: readonly ToolInfo[] = []) {
@@ -36,8 +44,8 @@ function createMockExtensionApi(tools: readonly ToolInfo[] = []) {
   }
 }
 
-describe('Code Mode Pi 1.10.0 integration', () => {
-  it('replaces Pi 1.10.0 inline store/load phrasing in-place and stays idempotent', () => {
+describe('Code Mode Pi integration', () => {
+  it('replaces Pi inline store/load phrasing in-place and stays idempotent', () => {
     const mock = createMockExtensionApi()
     const extension = createManagedCodemodeExtension((definition) => definition)
     extension(mock.api)
@@ -77,7 +85,7 @@ describe('Code Mode Pi 1.10.0 integration', () => {
     expect(enhanceCodemodeDescription(fallback)).toBe(fallback)
   })
 
-  it('uses Pi 1.10.0 default inlineBudget (0) so codemode-only MCP tools list compactly without inline declarations', () => {
+  it('uses the default inlineBudget (0) so codemode-only MCP tools list compactly without inline declarations', () => {
     const codemodeOnlyTool: ToolInfo = {
       name: 'mcp__demo__vector_query',
       description: 'Run vector search query',
@@ -99,6 +107,55 @@ describe('Code Mode Pi 1.10.0 integration', () => {
 
     expect(sections[CODEMODE_TOOL_NAME]).toBe('Tools scripts can call: mcp__demo__vector_query')
     expect(sections[CODEMODE_TOOL_NAME]).not.toContain('### `mcp__demo__vector_query`')
+  })
+
+  it('returns the native Code Mode hint for a direct call of a script-only tool', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'keiko-codemode-'))
+    const toolName = 'mcp__demo__inspect'
+    const execute = vi.fn(async () => ({ content: [], details: undefined }))
+    const modelId = 'offline'
+    let turn = 0
+    try {
+      const { runtime, model } = await new CustomPiModelCatalog(cwd, [{
+        modelId, providerModelId: modelId, name: 'Offline test', reasoning: false, input: ['text'], maxTokens: 1024,
+        streamSimple: (model) => {
+          const stream = new AssistantMessageEventStream()
+          const first = ++turn === 1
+          const message: AssistantMessage = {
+            role: 'assistant', api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: first ? 'toolUse' : 'stop',
+            content: first ? [{ type: 'toolCall', id: 'call_direct', name: toolName, arguments: {} }] : [{ type: 'text', text: 'done' }],
+          }
+          stream.push({ type: 'done', reason: first ? 'toolUse' : 'stop', message })
+          return stream
+        },
+      }]).resolve(modelId)
+      try {
+        const settingsManager = SettingsManager.inMemory({ cacheWarming: 'off' })
+        const resourceLoader = new DefaultResourceLoader({
+          cwd, agentDir: cwd, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true,
+          noPromptTemplates: true, noThemes: true, extensionFactories: [createManagedCodemodeExtension((definition) => definition)],
+        })
+        await resourceLoader.reload()
+        const { session } = await createAgentSession({
+          cwd, agentDir: cwd, model, modelRuntime: runtime, settingsManager, resourceLoader,
+          sessionManager: SessionManager.inMemory(cwd), noTools: 'builtin',
+          customTools: [{ name: toolName, label: toolName, description: 'Inspect the fixture', exposure: 'codemode', parameters: Type.Object({}), execute }],
+        })
+        try {
+          session.setActiveToolsByName([CODEMODE_TOOL_NAME])
+          await session.prompt('Inspect the fixture.')
+          expect(execute).not.toHaveBeenCalled()
+          expect(session.messages.find((message) => message.role === 'toolResult')).toMatchObject({
+            toolCallId: 'call_direct', isError: true,
+            content: [{ type: 'text', text: expect.stringContaining(`await tools.${toolName}(args)`) }],
+          })
+          expect(session.getLastAssistantText()).toBe('done')
+        } finally { session.dispose() }
+      } finally { await runtime.dispose() }
+    } finally { await rm(cwd, { recursive: true, force: true }) }
   })
 
   it('projects codemodeOnly flag in mcp_search output only for non-declarable MCP tools', async () => {

@@ -17,6 +17,7 @@ import {
   createPowerShellToolDefinition,
   createReadToolDefinition,
   createWriteToolDefinition,
+  detectSupportedImageMimeTypeFromFile,
   type FindOperations,
   type LsOperations,
   type ReadOperations,
@@ -262,17 +263,26 @@ export class PiBuiltinTool implements Tool {
     onUpdate?: AgentToolUpdateCallback<any>,
     extensionContext?: ExtensionToolContext,
   ): Promise<AgentToolResult<any>> {
+    const name = this.definition.name
+    const cwd = context.workingDirectory ?? process.cwd()
+    const isDirectoryLookup = name === 'ls' || name === 'find'
+    let target: string | undefined
     try {
-      authorizeInput(this.definition.name, input, context)
-      const cwd = context.workingDirectory ?? process.cwd()
-      const target = resolveInputPath(this.definition.name, input, context)
-      // Full 模式也先确认目录存在，避免 find 将缺失目录包装成没有错误码的进程失败。
-      if ((this.definition.name === 'ls' || this.definition.name === 'find') && target && !findSkillResource(context, target)) {
-        await fs.promises.stat(target)
+      target = resolveInputPath(name, input, context)
+      authorizeInput(name, target, context)
+      // 目录查询用已授权目标作为 cwd，`.` 不会触发 Pi 的路径拼写回退。
+      if (isDirectoryLookup && target && !findSkillResource(context, target)) {
+        if (!(await fs.promises.stat(target)).isDirectory()) {
+          throw toolError('NOT_A_DIRECTORY', `Not a directory: ${target}`)
+        }
       }
-      const nativeContext = extensionContext?.cwd === cwd ? extensionContext : undefined
+      const nativeCwd = isDirectoryLookup && target ? target : cwd
+      const nativeContext = extensionContext?.cwd === nativeCwd ? extensionContext : undefined
       let nativeInput = input
-      if (isShellTool(this.definition.name)) {
+      if (target && (isDirectoryLookup || name === 'read' || name === 'write')) {
+        // Pi 的原生工具只接收授权目标的执行副本，已登记参数和审批身份保持原值。
+        nativeInput = { ...(input as Record<string, unknown>), path: isDirectoryLookup ? '.' : target }
+      } else if (isShellTool(name)) {
         // Keiko 已合并模型参数与宿主上限，统一通过 signal 超时；避免 Pi 独立计时抢先丢失错误语义。
         const shellInput = { ...(input as Record<string, unknown>) }
         delete shellInput.timeout
@@ -285,18 +295,16 @@ export class PiBuiltinTool implements Tool {
         onUpdate,
         nativeContext as ExtensionToolContext,
       )
-      if (this.definition.name === 'edit' || this.definition.name === 'write') {
-        return await executeTrackedFileTool(this.definition.name, cwd, execute)
+      if (name === 'edit' || name === 'write') {
+        return await executeTrackedFileTool(name, cwd, execute)
       }
-      return await execute(this.createSkillAwareDefinition(cwd, context, input))
+      return await execute(this.createExecutionDefinition(nativeCwd, context, target))
     } catch (error) {
       // 查询目标不存在是正常结果；权限拒绝、资源变更、路径类型不符及其他 IO 错误仍按失败处理。
       const cause = error as NodeJS.ErrnoException | null
       const code = cause?.code
-      const target = resolveInputPath(this.definition.name, input, context)
-      const isRead = this.definition.name === 'read'
-      const isGrep = this.definition.name === 'grep'
-      const isDirectoryLookup = this.definition.name === 'ls' || this.definition.name === 'find'
+      const isRead = name === 'read'
+      const isGrep = name === 'grep'
       // grep 仅将目标 stat 的 ENOENT 视为路径缺失，不能吞掉 rg 可执行文件或进程工作目录缺失。
       // Pi 的目录存在性检查可能只抛文本错误，严格匹配当前目标以避免吞掉其他异常。
       const isMissing = (code === 'ENOENT' && (!isGrep || (cause?.syscall === 'stat' && cause.path === target)))
@@ -308,20 +316,20 @@ export class PiBuiltinTool implements Tool {
     }
   }
 
-  private createSkillAwareDefinition(cwd: string, context: ToolContext, input: unknown): PiToolDefinition<any, any> {
+  private createExecutionDefinition(cwd: string, context: ToolContext, target: string | undefined): PiToolDefinition<any, any> {
     if (this.definition.name === 'grep' && context.redactSecrets) {
       return createKeikoGrepDefinition(cwd, context.redactSecrets)
     }
-    const target = resolveInputPath(this.definition.name, input, context)
     const resource = target ? findSkillResource(context, target)?.resource : undefined
-    if (!resource) return this.createDefinition(cwd)
-    if (this.definition.name === 'read') {
-      return createReadToolDefinition(cwd, { operations: createSkillReadOperations(resource) })
+    if (target && this.definition.name === 'read') {
+      return createReadToolDefinition(cwd, {
+        operations: resource ? createSkillReadOperations(resource, target) : createExactReadOperations(target),
+      })
     }
-    if (this.definition.name === 'ls') {
+    if (resource && this.definition.name === 'ls') {
       return createLsToolDefinition(cwd, { operations: createSkillLsOperations(resource) })
     }
-    if (this.definition.name === 'find') {
+    if (resource && this.definition.name === 'find') {
       return createFindToolDefinition(cwd, { operations: createSkillFindOperations(resource) })
     }
     return this.createDefinition(cwd)
@@ -329,7 +337,7 @@ export class PiBuiltinTool implements Tool {
 
   /** 恢复路径使用文本投影；活动 Pi 会话直接消费 executePi 的富内容。 */
   async execute(input: unknown, context: ToolContext): Promise<ToolResult> {
-    const definition = this.createSkillAwareDefinition(context.workingDirectory ?? process.cwd(), context, input)
+    const definition = this.createDefinition(context.workingDirectory ?? process.cwd())
     const prepared = definition.prepareArguments?.(input) ?? input
     const result = await this.executePi(prepared, context)
     return toToolResult(context.toolCallId, result)
@@ -356,19 +364,12 @@ export function toToolResult(toolCallId: string, result: AgentToolResult<any>): 
   }
 }
 
-function authorizeInput(toolName: string, input: unknown, context: ToolContext): void {
-  const args = input && typeof input === 'object' ? input as Record<string, unknown> : {}
-  const requestedPath = typeof args.path === 'string'
-    ? args.path
-    : toolName === 'grep' || toolName === 'find' || toolName === 'ls' ? '.' : undefined
-  const resolvedRequestedPath = requestedPath
-    ? path.resolve(context.workingDirectory ?? path.parse(requestedPath).root, requestedPath)
-    : undefined
-  if (resolvedRequestedPath && context.isPublishedSkillPath?.(resolvedRequestedPath)) {
+function authorizeInput(toolName: string, target: string | undefined, context: ToolContext): void {
+  if (target && context.isPublishedSkillPath?.(target)) {
     if (toolName === 'write' || toolName === 'edit') {
       throw toolError('TOOL_DENIED', 'Published Skill bundles are read-only (skill_bundle_read_only)')
     }
-    const skillPath = findSkillResource(context, resolvedRequestedPath)
+    const skillPath = findSkillResource(context, target)
     if (skillPath && (toolName === 'read' || toolName === 'ls' || toolName === 'find')) return
     if (toolName === 'grep' && context.accessMode !== 'full') {
       throw toolError('PATH_FORBIDDEN', 'Skill bundles are not available to grep in Auto access')
@@ -376,22 +377,12 @@ function authorizeInput(toolName: string, input: unknown, context: ToolContext):
     if (toolName === 'grep') return
     throw toolError('PATH_FORBIDDEN', 'Path is outside the current Skill bundle manifest')
   }
-  if (context.accessMode === 'full') {
-    if (toolName === 'bash' || toolName === 'powershell') {
-      if (!context.workingDirectory) throw toolError('WORKING_DIRECTORY_REQUIRED', 'A working directory is required')
-    }
-    if (requestedPath && !path.isAbsolute(requestedPath) && !context.workingDirectory) {
-      throw toolError('WORKING_DIRECTORY_REQUIRED', 'A working directory is required for relative paths')
-    }
-    return
-  }
-  if (toolName === 'bash' || toolName === 'powershell') {
+  if (isShellTool(toolName)) {
     if (!context.workingDirectory) throw toolError('WORKING_DIRECTORY_REQUIRED', 'A working directory is required')
-    assertAuthorizedPath(context.workingDirectory, context, true)
-    return
+    if (context.accessMode === 'auto') assertAuthorizedPath(context.workingDirectory, context, true)
+  } else if (target && context.accessMode === 'auto') {
+    assertAuthorizedPath(target, context, toolName === 'find' || toolName === 'ls', toolName === 'write')
   }
-  if (!requestedPath) return
-  assertAuthorizedPath(requestedPath, context, toolName === 'find' || toolName === 'ls', toolName === 'write')
 }
 
 function findSkillResource(context: ToolContext, target: string): { resource: SkillResourceDescription; path: string } | undefined {
@@ -405,15 +396,49 @@ function findSkillResource(context: ToolContext, target: string): { resource: Sk
   return undefined
 }
 
+/** 解析与审批一致的宿主字面路径。工具前缀和空格是文件名的一部分。 */
 function resolveInputPath(toolName: string, input: unknown, context: ToolContext): string | undefined {
+  if (isShellTool(toolName)) return undefined
   const args = input && typeof input === 'object' ? input as Record<string, unknown> : {}
-  const requested = (typeof args.path === 'string' ? args.path : undefined)
-    || (toolName === 'grep' || toolName === 'find' || toolName === 'ls' ? '.' : undefined)
-  if (!requested) return undefined
+  const requested = typeof args.path === 'string' ? args.path :
+    toolName === 'grep' || toolName === 'find' || toolName === 'ls' ? '.' : undefined
+  if (requested === undefined) return undefined
+  if (requested.includes('\0')) throw toolError('INVALID_PATH', 'Access denied: null byte detected')
+  if (!path.isAbsolute(requested) && !context.workingDirectory) {
+    throw toolError('WORKING_DIRECTORY_REQUIRED', 'A working directory is required for relative paths')
+  }
   return path.resolve(context.workingDirectory ?? path.parse(requested).root, requested)
 }
 
-function createSkillReadOperations(resource: SkillResourceDescription): ReadOperations {
+/** 原生 read 处理截断和图片格式；文件操作只使用已授权的目标。 */
+function createExactReadOperations(target: string): ReadOperations {
+  return {
+    access: async (candidate) => {
+      assertExactReadPath(candidate, target)
+      await fs.promises.access(target, fs.constants.R_OK)
+    },
+    readFile: () => fs.promises.readFile(target),
+    detectImageMimeType: () => detectSupportedImageMimeTypeFromFile(target),
+    async *createReadStream() {
+      const file = await fs.promises.open(target, 'r')
+      try {
+        const stat = await file.stat()
+        // 规则与 Pi 本地读取一致，普通文件只读取打开后的长度，迭代结束时关闭文件。
+        const end = stat.isFile() && stat.size > 0 ? stat.size - 1 : undefined
+        yield* file.createReadStream({ end, autoClose: false })
+      } finally {
+        await file.close()
+      }
+    },
+  }
+}
+
+function assertExactReadPath(candidate: string, target: string): void {
+  // Pi 只会在 ENOENT 后继续试探；对其他拼写直接返回缺失，不访问磁盘或 Skill 清单。
+  if (candidate !== target) throw toolError('ENOENT', `Path not found: ${target}`)
+}
+
+function createSkillReadOperations(resource: SkillResourceDescription, target: string): ReadOperations {
   const cache = new Map<string, Buffer>()
   const load = async (absolutePath: string): Promise<Buffer> => {
     const relative = skillRelativePath(resource, absolutePath)
@@ -424,7 +449,11 @@ function createSkillReadOperations(resource: SkillResourceDescription): ReadOper
     return bytes
   }
   return {
-    access: async (absolutePath) => { await verifySkillBundle(resource); await load(absolutePath) },
+    access: async (absolutePath) => {
+      assertExactReadPath(absolutePath, target)
+      await verifySkillBundle(resource)
+      await load(absolutePath)
+    },
     readFile: async (absolutePath) => cache.get(path.resolve(absolutePath)) ?? load(absolutePath),
     detectImageMimeType: async (absolutePath) => detectImageMimeType(cache.get(path.resolve(absolutePath)) ?? await load(absolutePath)),
   }
@@ -580,18 +609,14 @@ function detectImageMimeType(bytes: Buffer): string | undefined {
 }
 
 function assertAuthorizedPath(
-  inputPath: string,
-  context: Pick<ToolContext, 'workingDirectory' | 'excludedRoots' | 'excludedRootExceptions'>,
+  target: string,
+  context: Pick<ToolContext, 'excludedRoots' | 'excludedRootExceptions'>,
   requireDirectory = false,
   allowMissing = false,
 ): void {
-  if (inputPath.includes('\0')) throw toolError('INVALID_PATH', 'Access denied: null byte detected')
-  if (!path.isAbsolute(inputPath) && !context.workingDirectory) {
-    throw toolError('WORKING_DIRECTORY_REQUIRED', 'A working directory is required for relative paths')
-  }
-  const resolved = path.resolve(context.workingDirectory ?? path.parse(inputPath).root, inputPath)
-  const exists = fs.existsSync(resolved)
-  const boundary = exists ? resolved : findExistingAncestor(resolved)
+  // lstat 只把 ENOENT 视作缺失；保留权限错误，并让悬空链接经过真实路径检查。
+  const exists = fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined
+  const boundary = exists ? target : findExistingAncestor(target)
   const realBoundary = fs.realpathSync(boundary)
   if (
     context.excludedRoots?.some((root) => isWithin(root, realBoundary)) &&
@@ -600,16 +625,16 @@ function assertAuthorizedPath(
     throw toolError('PATH_ESCAPE', 'Access denied: path is inside an excluded root')
   }
   if (!exists && !allowMissing) {
-    throw toolError(requireDirectory ? 'DIRECTORY_NOT_FOUND' : 'FILE_NOT_FOUND', `Path not found: ${inputPath}`)
+    throw toolError(requireDirectory ? 'DIRECTORY_NOT_FOUND' : 'FILE_NOT_FOUND', `Path not found: ${target}`)
   }
-  if (exists && requireDirectory && !fs.statSync(resolved).isDirectory()) {
-    throw toolError('NOT_A_DIRECTORY', `Not a directory: ${inputPath}`)
+  if (exists && requireDirectory && !fs.statSync(target).isDirectory()) {
+    throw toolError('NOT_A_DIRECTORY', `Not a directory: ${target}`)
   }
 }
 
 function findExistingAncestor(candidate: string): string {
   let current = path.dirname(candidate)
-  while (!fs.existsSync(current)) {
+  while (fs.lstatSync(current, { throwIfNoEntry: false }) === undefined) {
     const parent = path.dirname(current)
     if (parent === current) throw toolError('PARENT_DIRECTORY_NOT_FOUND', `Parent directory not found: ${candidate}`)
     current = parent

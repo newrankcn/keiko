@@ -124,7 +124,7 @@ export class McpOAuthController {
     return server.transport.type === 'streamable-http' && !hasStaticAuthorizationHeader(server.transport.headerKeys)
   }
 
-  /** 获取或创建该 Server 共享的 `McpAuthProvider`；替换 `onUnauthorized.fetch` 为受控跨源 `oauthFetch`。 */
+  /** 共用同一 AuthProvider 和刷新锁，主动刷新与 401 后刷新使用同一受控请求。 */
   getAuthProvider(
     server: McpServer,
     getClientSecret: () => string | undefined,
@@ -142,6 +142,7 @@ export class McpOAuthController {
       serverUrl,
       store: serverStore,
       clientName: this.clientName,
+      fetch: this.oauthFetch,
       settings: () => toPiOAuthSettings(oauthConfig, getClientSecret()),
       onChallenge: (challenge) => {
         this.recordChallenge(server.id, challenge, describeChallenge(challenge))
@@ -249,6 +250,7 @@ export class McpOAuthController {
         clientName: this.clientName,
         redirectUrl: loopback.redirectUrl,
         challenge,
+        fetch: this.oauthFetch,
         signal: abortController.signal,
       })
     } catch (error) {
@@ -510,6 +512,7 @@ export class McpOAuthController {
           challenge: flow.challenge,
           authorization: flow.authorization,
           response,
+          fetch: this.oauthFetch,
           signal: flow.abortController.signal,
         })
       } catch (error) {
@@ -606,14 +609,17 @@ export class McpOAuthController {
   }
 }
 
-/** 构造受控的跨源 OAuth Fetch：允许跨源发现与换码，禁止明文非回环 HTTP 与跨源转发 Authorization。 */
+/** OAuth 可直接访问独立授权服务器。跨源跳转仅跟随无请求体的 GET/HEAD，仅保留发现协议使用的头。 */
 export function createOAuthFetch(maxBytes = MAX_OAUTH_RESPONSE_BYTES): McpFetch {
   return async (input: string | URL, init?: RequestInit): Promise<Response> => {
-    let current = new URL(input instanceof URL ? input.href : String(input))
-    let headers = new Headers(init?.headers)
+    let current = new URL(input)
+    const headers = new Headers(init?.headers)
+    let method = (init?.method ?? 'GET').toUpperCase()
+    let body = init?.body
+    const canRedirectAcrossOrigins = (method === 'GET' || method === 'HEAD') && body == null
     for (let redirect = 0; redirect <= 5; redirect += 1) {
       assertSecureOAuthUrl(current)
-      const response = await keikoFetch(current, { ...init, headers, redirect: 'manual' })
+      const response = await keikoFetch(current, { ...init, method, body, headers, redirect: 'manual' })
       const headerBytes = [...response.headers].reduce(
         (total, [name, value]) => total + Buffer.byteLength(`${name}:${value}\r\n`),
         0,
@@ -622,47 +628,58 @@ export function createOAuthFetch(maxBytes = MAX_OAUTH_RESPONSE_BYTES): McpFetch 
         await response.body?.cancel().catch(() => {})
         throw oauthRuntimeError('MCP_OAUTH_FAILED', 'OAuth server response headers exceed the size limit')
       }
-      if (response.status < 300 || response.status >= 400) {
-        const length = Number(response.headers.get('content-length'))
-        if (Number.isFinite(length) && length > maxBytes) {
-          await response.body?.cancel().catch(() => {})
-          throw oauthRuntimeError('MCP_OAUTH_FAILED', 'OAuth server response exceeds the size limit')
+      const location = [301, 302, 303, 307, 308].includes(response.status) ? response.headers.get('location') : null
+      if (location) {
+        await response.body?.cancel().catch(() => {})
+        const next = new URL(location, current)
+        if (next.origin !== current.origin) {
+          if (!canRedirectAcrossOrigins) {
+            throw oauthRuntimeError('MCP_OAUTH_FAILED', 'Cross-origin redirect for OAuth requests with a body or a non-read method is forbidden')
+          }
+          for (const name of [...headers.keys()]) {
+            if (name !== 'accept' && name !== 'mcp-protocol-version') headers.delete(name)
+          }
         }
-        if (!response.body) return response
-        let received = 0
-        const reader = response.body.getReader()
-        const limitedBody = new ReadableStream<Uint8Array>({
-          async pull(controller) {
-            const chunk = await reader.read()
-            if (chunk.done) {
-              controller.close()
-              return
-            }
-            received += chunk.value.byteLength
-            if (received > maxBytes) {
-              await reader.cancel()
-              controller.error(oauthRuntimeError('MCP_OAUTH_FAILED', 'OAuth server response exceeds the size limit'))
-              return
-            }
-            controller.enqueue(chunk.value)
-          },
-          async cancel(reason) { await reader.cancel(reason) },
-        })
-        return new Response(limitedBody, {
-          status: response.status,
-          statusText: response.statusText,
-          headers: response.headers,
-        })
+        // 同源跳转沿用 Fetch 对 301/302 POST 和 303 的方法切换规则。
+        if (([301, 302].includes(response.status) && method === 'POST') ||
+            (response.status === 303 && method !== 'GET' && method !== 'HEAD')) {
+          method = 'GET'
+          body = undefined
+          for (const name of ['content-encoding', 'content-language', 'content-location', 'content-type', 'content-length']) headers.delete(name)
+        }
+        current = next
+        continue
       }
-      const location = response.headers.get('location')
-      if (!location) return response
-      await response.body?.cancel().catch(() => {})
-      const next = new URL(location, current)
-      if (next.origin !== current.origin) {
-        headers = new Headers(headers)
-        headers.delete('authorization')
+      const length = Number(response.headers.get('content-length'))
+      if (Number.isFinite(length) && length > maxBytes) {
+        await response.body?.cancel().catch(() => {})
+        throw oauthRuntimeError('MCP_OAUTH_FAILED', 'OAuth server response exceeds the size limit')
       }
-      current = next
+      if (!response.body) return response
+      let received = 0
+      const reader = response.body.getReader()
+      const limitedBody = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          const chunk = await reader.read()
+          if (chunk.done) {
+            controller.close()
+            return
+          }
+          received += chunk.value.byteLength
+          if (received > maxBytes) {
+            await reader.cancel().catch(() => {})
+            controller.error(oauthRuntimeError('MCP_OAUTH_FAILED', 'OAuth server response exceeds the size limit'))
+            return
+          }
+          controller.enqueue(chunk.value)
+        },
+        async cancel(reason) { await reader.cancel(reason) },
+      })
+      return new Response(limitedBody, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      })
     }
     throw oauthRuntimeError('MCP_OAUTH_FAILED', 'OAuth redirect limit exceeded')
   }

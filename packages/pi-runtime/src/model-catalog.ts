@@ -1,5 +1,5 @@
 import { THINKING_LEVELS, type PromptCacheKeyMode, type ReasoningSummary, type ThinkingLevel, type ThinkingMode } from '@keiko/protocol'
-import { findPiThinkingModel } from './model-thinking.js'
+import { findOfficialGeminiCompat, findPiThinkingModel } from './model-thinking.js'
 import { DEFAULT_USER_AGENT } from '@keiko/protocol/http'
 import crypto from 'node:crypto'
 import path from 'node:path'
@@ -142,7 +142,9 @@ export class PiModelCatalog implements PiModelResolver {
           // Pi 的原生请求预算以 0 表示不按上下文窗口裁减；对外仍保留省略语义。
           contextWindow: model.contextWindow ?? 0,
           maxTokens: model.maxTokens,
-          compat: buildModelCompat(provider.api, model),
+          compat: buildModelCompat(provider.api, model, provider.api === 'google-generative-ai'
+            ? findOfficialGeminiCompat(model.providerModelId, provider.baseUrl)
+            : undefined),
         })),
       })
     }
@@ -244,6 +246,7 @@ export class CustomPiModelCatalog implements PiModelResolver {
 export function buildModelCompat(
   api: Api,
   model: Pick<PiModelDefinition, 'thinkingMode' | 'strictTools' | 'promptCacheKeyMode'>,
+  googleDefaults?: Model<'google-generative-ai'>['compat'],
 ): Model<Api>['compat'] {
   if (api === 'openai-completions') {
     return {
@@ -261,7 +264,12 @@ export function buildModelCompat(
     return Object.keys(compat).length > 0 ? compat : undefined
   }
   if (api === 'google-generative-ai') {
-    return model.strictTools !== undefined ? { supportsStrictMode: model.strictTools } : undefined
+    if (!googleDefaults) return model.strictTools !== undefined ? { supportsStrictMode: model.strictTools } : undefined
+    return {
+      thinkingConfig: googleDefaults.thinkingConfig,
+      requiresToolCallId: googleDefaults.requiresToolCallId,
+      supportsStrictMode: model.strictTools ?? googleDefaults.supportsStrictMode,
+    }
   }
   if (api === 'anthropic-messages' && model.thinkingMode) {
     return { forceAdaptiveThinking: model.thinkingMode === 'adaptive' }

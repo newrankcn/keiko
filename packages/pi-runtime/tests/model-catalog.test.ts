@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
 import {
   PiModelCatalog,
   buildModelCompat,
@@ -96,7 +99,7 @@ describe('PiModelCatalog 图片能力预检', () => {
   })
 })
 
-describe('createThinkingLevelMap and Pi 1.10.0 model defaults', () => {
+describe('createThinkingLevelMap and Pi model defaults', () => {
   it('maps Google xhigh natively while keeping max placeholder mapping', () => {
     const map = createThinkingLevelMap(['off', 'low', 'medium', 'high', 'xhigh', 'max'], undefined, 'google-generative-ai')
     expect(map).toEqual({
@@ -106,7 +109,7 @@ describe('createThinkingLevelMap and Pi 1.10.0 model defaults', () => {
     })
   })
 
-  it('recognizes Pi 1.10.0 built-in models in getPiThinkingDefaults', () => {
+  it('recognizes built-in GPT models in getPiThinkingDefaults', () => {
     const gpt62 = getPiThinkingDefaults('openai-responses', 'gpt-6.2-sol', 'https://api.openai.com/v1')
     expect(gpt62.recognized).toBe(true)
     expect(gpt62.thinkingLevels.length).toBeGreaterThan(0)
@@ -143,3 +146,88 @@ describe('createThinkingLevelMap and Pi 1.10.0 model defaults', () => {
       .not.toBe(strictCatalog.getModelConfigFingerprint('proxy/my-gemini'))
   })
 })
+
+const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
+
+describe('Gemini Developer API', () => {
+  it('uses the updated default thinking levels for gemini-flash-latest', () => {
+    expect(getPiThinkingDefaults('google-generative-ai', 'gemini-flash-latest', GEMINI_BASE_URL)).toMatchObject({
+      recognized: true,
+      thinkingLevels: ['low', 'medium', 'high'],
+      defaultThinkingLevel: 'medium',
+    })
+  })
+
+  it.each([
+    ['gemini-pro-latest', undefined, 'medium', 'MEDIUM'],
+    ['gemini-flash-latest', undefined, 'medium', 'MEDIUM'],
+    ['gemini-pro-latest', false, 'medium', 'MEDIUM'],
+    ['gemini-helium', undefined, 'xhigh', 'XHIGH'],
+    ['gemini-helium', undefined, 'max', 'MAX'],
+  ] as const)('serializes %s with strictTools=%s and reasoning=%s', async (id, strictTools, reasoning, expectedLevel) => {
+    const dir = await mkdtemp(join(tmpdir(), 'keiko-gemini-'))
+    try {
+      const { runtime, model } = await createGeminiCatalog(dir, id, `${GEMINI_BASE_URL}/`, strictTools).resolve(`fixture/${id}`)
+      try {
+        const timestamp = Date.now()
+        const toolName = 'inspect_fixture'
+        const toolCallId = 'call_fixture'
+        const chunk = JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'done' }] }, finishReason: 'STOP' }] })
+        const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(`data: ${chunk}\n\n`, {
+          headers: { 'content-type': 'text/event-stream' },
+        }))
+        const reply = await runtime.completeSimple(model, {
+          tools: [{ name: toolName, description: 'Inspect the fixture', parameters: { type: 'object', properties: {} },
+            constrainedSampling: { type: 'json_schema', strict: 'prefer' } }],
+          messages: [
+            { role: 'user', content: 'Inspect the fixture.', timestamp },
+            { role: 'assistant', api: model.api, provider: model.provider, model: model.id, timestamp, stopReason: 'toolUse',
+              usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+              content: [{ type: 'toolCall', id: toolCallId, name: toolName, arguments: {} }] },
+            { role: 'toolResult', toolName, toolCallId, content: [{ type: 'text', text: 'OK' }], isError: false, timestamp },
+          ],
+        }, { reasoning, fetch })
+        expect(reply).toMatchObject({ stopReason: 'stop', content: [{ type: 'text', text: 'done' }] })
+        expect(fetch).toHaveBeenCalledTimes(1)
+        const [input, init] = fetch.mock.calls[0]!
+        const body = await new Request(input, init).json()
+        expect(body.generationConfig.thinkingConfig).toEqual({ includeThoughts: true, thinkingLevel: expectedLevel })
+        expect(body.contents).toEqual(expect.arrayContaining([
+          expect.objectContaining({ parts: [expect.objectContaining({ functionCall: { id: toolCallId, name: toolName, args: {} } })] }),
+          expect.objectContaining({ parts: [expect.objectContaining({ functionResponse: { id: toolCallId, name: toolName, response: { output: 'OK' } } })] }),
+        ]))
+        if (strictTools === false) {
+          expect(body.toolConfig?.functionCallingConfig?.mode).not.toBe('VALIDATED')
+        } else {
+          expect(body.toolConfig?.functionCallingConfig?.mode).toBe('VALIDATED')
+        }
+      } finally { await runtime.dispose() }
+    } finally { await rm(dir, { recursive: true, force: true }) }
+  })
+
+  it.each([
+    ['gemini-pro-latest', 'https://proxy.example.test/v1beta'],
+    ['gemini-pro-latest', 'https://generativelanguage.googleapis.com/v1'],
+    ['models/gemini-pro-latest', GEMINI_BASE_URL],
+    ['custom-gemini', GEMINI_BASE_URL],
+  ])('leaves default protocol inference in place for %s at %s', async (id, baseUrl) => {
+    const dir = await mkdtemp(join(tmpdir(), 'keiko-gemini-'))
+    try {
+      const { runtime, model } = await createGeminiCatalog(dir, id, baseUrl).resolve(`fixture/${id}`)
+      try { expect(model.compat).toBeUndefined() }
+      finally { await runtime.dispose() }
+    } finally { await rm(dir, { recursive: true, force: true }) }
+  })
+})
+
+function createGeminiCatalog(dir: string, id: string, baseUrl: string, strictTools?: boolean): PiModelCatalog {
+  return new PiModelCatalog(dir, () => [{
+    id: 'fixture', name: 'Test provider', api: 'google-generative-ai', baseUrl, apiKey: 'fixture-key',
+    models: [{
+      modelId: `fixture/${id}`, providerModelId: id, name: id, reasoning: true, input: ['text'], maxTokens: 8192,
+      thinkingLevels: id === 'gemini-helium' ? ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] : undefined,
+      strictTools,
+    }],
+  }])
+}
