@@ -48,8 +48,8 @@ export function buildTaskContextInstructions(
     const inProgress = currentTaskGroup.todos.find((todo) => todo.status === 'in_progress')
     lines.push(
       inProgress
-        ? `Active task group "${currentTaskGroup.groupId}" currently has step "${inProgress.content}" marked in_progress. Before announcing this step/stage completed, moving to the next step, or giving a progress/final report, call ${TODO_WRITE_TOOL_NAME} (groupId="${currentTaskGroup.groupId}", title=null) to sync actual outcomes first.`
-        : `Active task group "${currentTaskGroup.groupId}" is owned by this run. Before announcing completed steps, transitioning stages, or giving a progress/final report, sync the latest statuses with ${TODO_WRITE_TOOL_NAME} (groupId="${currentTaskGroup.groupId}", title=null).`,
+        ? `Active task group "${currentTaskGroup.groupId}" currently has step "${inProgress.content}" marked in_progress. Before announcing this step/stage completed, moving to the next step, or giving a milestone or final summary, call ${TODO_WRITE_TOOL_NAME} (groupId="${currentTaskGroup.groupId}", title=null) to sync actual outcomes first.`
+        : `Active task group "${currentTaskGroup.groupId}" is owned by this run. Before announcing completed steps, transitioning stages, or giving a milestone or final summary, sync the latest statuses with ${TODO_WRITE_TOOL_NAME} (groupId="${currentTaskGroup.groupId}", title=null).`,
       `If you finish a milestone and pause before remaining steps, mark completed steps done and set status="paused" via ${TODO_WRITE_TOOL_NAME} before presenting the summary.`,
     )
   } else if (currentTaskGroup) {

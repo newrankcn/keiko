@@ -23,14 +23,7 @@ import { ReplyHeading, ReplyProgress, UserMessageBubble } from './ConversationMe
 import { ToolExecutionItem } from './ToolExecutionItem.js'
 import { ToolDuration } from './ToolDuration.js'
 import { ScrollFade } from '../../ui/scroll-fade.js'
-import { collectToolCalls, getToolRisk, presentToolGroup } from '../../models/conversation/tool-presentation.js'
-
-/** 脚本已有真实子调用时仅展示子调用；无子调用的脚本保留自身输出与错误。 */
-function visibleToolCalls(tools: readonly ConversationToolView[], all: readonly ConversationToolView[]) {
-  const calls = collectToolCalls(tools, all)
-  const parents = new Set(calls.filter((tool) => tool.parentToolCallId !== tool.toolCallId).map((tool) => tool.parentToolCallId))
-  return calls.filter((tool) => tool.name !== 'codemode' || !parents.has(tool.toolCallId))
-}
+import { collectToolCalls, filterVisibleToolCalls, formatSkillTitle, presentToolGroup } from '../../models/conversation/tool-presentation.js'
 
 const localTimeFormatter = new Intl.DateTimeFormat(undefined, {
   hour: '2-digit',
@@ -51,31 +44,38 @@ const ReasoningTrace = memo(function ReasoningTrace({ text }: { text: string }) 
   </Trace>
 })
 
-/** 连续工具按实际展示的调用归组；正文增量不重新计算未变化的过程组。 */
-const ProcessGroup = memo(function ProcessGroup({ items, allTools, active }: {
-  items: readonly ConversationProcessItem[]; allTools: readonly ConversationToolView[]; active: boolean
+/** 无对应 read 的显式或历史技能事件不提供虚构的工具详情。 */
+function LoadedSkillTrace({ name }: { name: string }) {
+  return <div title={name} className="flex items-center gap-2 px-2 py-1.5 text-[12px] text-muted-foreground">
+    <BookOpen aria-hidden="true" className="size-3.5 shrink-0" />已加载 {formatSkillTitle(name)} 技能
+  </div>
+}
+
+/** 连续步骤按实际展示的调用归组；正文增量不重新计算未变化的过程组。 */
+const ProcessGroup = memo(function ProcessGroup({ items, allTools, skillReads, active }: {
+  items: readonly ConversationProcessItem[]; allTools: readonly ConversationToolView[]; skillReads: ReadonlyMap<string, string>; active: boolean
 }) {
   const [open, setOpen] = useState(false)
   const first = items[0]
   if (items.length === 1 && first?.type === 'reasoning') return <ReasoningTrace text={first.text} />
+  if (items.length === 1 && first?.type === 'skill') return <LoadedSkillTrace name={first.name} />
 
   const tools = items.flatMap((item) => item.type === 'tool' ? [item.tool] : [])
-  const visible = visibleToolCalls(tools, allTools)
+  const summary = presentToolGroup(tools, allTools, active, skillReads, items.filter((item) => item.type === 'skill').length)
+  const { visible, risk } = summary
   const only = visible[0]
-  if (items.length === 1 && first?.type === 'tool' && visible.length === 1 && only?.toolCallId === first.tool.toolCallId) {
-    return <ToolExecutionItem tool={only} active={active} />
+  // 成功脚本只有一个子步骤时，与省略包装的历史快照一样展示该行。
+  if (items.length === 1 && first?.type === 'tool' && visible.length === 1 && only &&
+      (only.toolCallId === first.tool.toolCallId || first.tool.status === 'succeeded' && !risk)) {
+    return <ToolExecutionItem tool={only} skillName={skillReads.get(only.toolCallId)} active={active} />
   }
-
-  const summary = presentToolGroup(visible, allTools, active)
-  // 折叠入口仍包含隐藏的脚本父调用和子步骤的风险。
-  const risk = getToolRisk(collectToolCalls(tools, allTools))
   const renderedCalls = new Set<string>()
   return <Trace label={summary.label} icon={BookOpen} open={open} onOpenChange={setOpen}
     running={Boolean(summary.current && summary.current.status !== 'waiting_approval')}
-    tone={risk === 'unknown' || risk === 'argument_invalid' ? 'warning' : risk === 'failed' ? 'error' : undefined}
+    tone={risk === 'failed' ? 'error' : risk || summary.waiting ? 'warning' : undefined}
     trailing={<>
-      {summary.count > 0 && <span className="shrink-0 whitespace-nowrap tabular-nums">{summary.count} 次调用</span>}
-      {summary.waiting && <span className="shrink-0 text-warning">待审批</span>}
+      {visible.length > 0 && <span className="shrink-0 whitespace-nowrap tabular-nums">{visible.length} 次调用</span>}
+      {summary.waiting && summary.current?.status !== 'waiting_approval' && <span className="shrink-0 text-warning">待审批</span>}
       {risk && <span className={risk === 'failed' ? 'shrink-0 text-destructive' : 'shrink-0 text-warning'}>
         {risk === 'unknown' ? '结果未知' : risk === 'argument_invalid' ? '参数需修正' : '有失败'}
       </span>}
@@ -84,19 +84,22 @@ const ProcessGroup = memo(function ProcessGroup({ items, allTools, active }: {
     {open && <ScrollFade className="mt-1 max-h-80 border-l border-border/70 pl-3" contentClassName="space-y-0.5">
       {items.map((item) => {
         if (item.type === 'reasoning') return <ReasoningTrace key={item.id} text={item.text} />
-        return visibleToolCalls([item.tool], allTools).flatMap((tool) => {
+        if (item.type === 'skill') return <LoadedSkillTrace key={item.id} name={item.name} />
+        return filterVisibleToolCalls(collectToolCalls([item.tool], allTools)).flatMap((tool) => {
           if (renderedCalls.has(tool.toolCallId)) return []
           renderedCalls.add(tool.toolCallId)
-          return <ToolExecutionItem key={tool.toolCallId} tool={tool} active={active} />
+          return <ToolExecutionItem key={tool.toolCallId} tool={tool} skillName={skillReads.get(tool.toolCallId)} active={active} />
         })
       })}
     </ScrollFade>}
   </Trace>
 }, (previous, next) => previous.active === next.active && previous.allTools === next.allTools &&
+  previous.skillReads.size === next.skillReads.size && [...previous.skillReads].every(([id, name]) => next.skillReads.get(id) === name) &&
   previous.items.length === next.items.length && previous.items.every((item, index) => {
     const other = next.items[index]
     if (!other || item.id !== other.id) return false
     if (item.type === 'reasoning') return other.type === 'reasoning' && item.text === other.text
+    if (item.type === 'skill') return other.type === 'skill' && item.name === other.name
     return other.type === 'tool' && item.tool === other.tool
   }))
 
@@ -158,7 +161,7 @@ const ConversationRunContent = memo(function ConversationRunContent({ view, onOp
   view: ConversationRunView; onOpenFile: (href: string, run: Run) => void
 }) {
   const { blocks, tools, questions, messages, interruptedText, run } = view
-  const items = useMemo(() => buildConversationRenderItems({ blocks, tools, questions }), [blocks, tools, questions])
+  const { items, skillReads } = useMemo(() => buildConversationRenderItems({ blocks, tools, questions }), [blocks, tools, questions])
   const messageById = useMemo(() => new Map(messages.map((message) => [message.id, message])), [messages])
   const openFile = useCallback((href: string) => onOpenFile(href, run), [onOpenFile, run])
   const interrupted = run.status === 'failed' || run.status === 'cancelled' ? interruptedText : undefined
@@ -178,10 +181,7 @@ const ConversationRunContent = memo(function ConversationRunContent({ view, onOp
           </div>
         }
         case 'question': return <QuestionSummary key={item.id} question={item.question} />
-        case 'process': return <ProcessGroup key={item.id} items={item.items} allTools={tools} active={active} />
-        case 'skill': return <div key={item.id} className="flex items-center gap-2 text-[12px] text-muted-foreground">
-          <BookOpen className="h-3.5 w-3.5" />加载技能：{item.name}
-        </div>
+        case 'process': return <ProcessGroup key={item.id} items={item.items} allTools={tools} skillReads={skillReads} active={active} />
       }
     })}
     {interrupted && <div className="space-y-1">

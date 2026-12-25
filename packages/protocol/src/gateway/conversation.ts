@@ -5,7 +5,7 @@ import type { ConversationContextUsage, Message, Run, RunExecutionSnapshot, Sess
 import type { RunQuestion } from '../domain/question.js'
 import type { Approval, AuthorizationDecision } from '../domain/approval.js'
 import type { AccessMode } from '../domain/agent.js'
-import type { RunEvent, TypedRunEvent } from '../domain/event.js'
+import type { MessageCommittedEventData, RunEvent, TypedRunEvent } from '../domain/event.js'
 import type { ToolInvocationStatus, ToolResult } from '../domain/tool.js'
 export type { ToolFileChange } from '../domain/tool.js'
 import type { ConversationRunSource, ToolInvocationRecord } from '../ports/store.js'
@@ -15,7 +15,8 @@ import type { SessionCapabilities } from './index.js'
 export type ConversationBlock =
   | { id: string; type: 'text' | 'reasoning'; text: string; messageId?: string; provisional: boolean }
   | { id: string; type: 'tool'; toolCallId: string }
-  | { id: string; type: 'skill'; name: string; bundleId: string }
+  /** 自动读取可以关联原工具；显式调用和历史事件允许无调用 ID。 */
+  | { id: string; type: 'skill'; name: string; bundleId: string; toolCallId?: string }
   /** 运行中追加的正式引导；初始用户输入由 messages 独立展示。 */
   | { id: string; type: 'user'; messageId: string }
 
@@ -235,7 +236,8 @@ export function reduceConversationEvent(view: ConversationRunView, event: RunEve
     case 'skill.loaded':
       return view.blocks.some((block) => block.type === 'skill' && block.bundleId === typed.data.bundleId && block.name === typed.data.name)
         ? next : { ...next, blocks: [...view.blocks, { id: `${event.runId}:skill:${event.seq}`,
-            type: 'skill', name: typed.data.name, bundleId: typed.data.bundleId }] }
+            type: 'skill', name: typed.data.name, bundleId: typed.data.bundleId,
+            ...(typed.data.toolCallId ? { toolCallId: typed.data.toolCallId } : {}) }] }
     case 'run.completed':
       return finish(next, { ...view.run, status: 'completed', result: typed.data.result ?? view.run.result })
     case 'run.failed':
@@ -307,13 +309,13 @@ export function projectConversationRun(source: ConversationRunSource, session: S
       continue
     }
     if (event.type === 'message.committed') {
-      const message = messages.get((event.data as { messageId?: string }).messageId ?? '')
-      if (message?.role === 'user') view = withUserMessage(view, message)
-      if (message?.role === 'assistant') {
-        view = reconcileMessage(view, message)
-      }
+      const data = event.data as MessageCommittedEventData
+      const message = messages.get(data.messageId ?? data.messageCommit?.messageId ?? '') ?? data.message
+      // 快照可能同时持有正文和内联事件；同一次提交只归并一次，避免正文移到工具块之后。
+      view = reduceConversationEvent(view, message ? { ...event, data: { ...data, message } } : event)
+    } else {
+      view = reduceConversationEvent(view, event)
     }
-    view = reduceConversationEvent(view, event)
   }
   for (const record of source.tools) {
     const args: unknown = JSON.parse(record.arguments)
@@ -329,7 +331,7 @@ export function projectConversationRun(source: ConversationRunSource, session: S
     retry: isRunTerminalStatus(source.run.status) ? null : view.retry })
 }
 
-/** 对话响应省略已有子调用的脚本包装与重复输出；原始执行事实仍供审计、恢复和 SSE 使用。 */
+/** 仅省略已有子调用且已成功的父脚本，保留异常结果及活跃脚本续接 SSE 所需的身份。 */
 function projectConversationDisplay(view: ConversationRunView): ConversationRunView {
   const children = new Map<string, ConversationToolView[]>()
   for (const tool of view.tools) {
@@ -338,7 +340,7 @@ function projectConversationDisplay(view: ConversationRunView): ConversationRunV
     group.push(tool)
     children.set(tool.parentToolCallId, group)
   }
-  const hidden = new Set(view.tools.filter((tool) => tool.name === 'codemode' && children.has(tool.toolCallId))
+  const hidden = new Set(view.tools.filter((tool) => tool.name === 'codemode' && tool.status === 'succeeded' && children.has(tool.toolCallId))
     .map((tool) => tool.toolCallId))
   if (!hidden.size) return view
 

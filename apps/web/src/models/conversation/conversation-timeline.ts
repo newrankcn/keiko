@@ -38,26 +38,33 @@ export function buildConversationTimeline(runs: readonly ConversationRunView[], 
   return { rows, linked }
 }
 
-/** 连续思考及工具共用折叠组；正文打断分组，保持实际执行顺序。 */
+/** 连续思考、工具和技能共用折叠组；正文和用户交互仍是独立边界。 */
 export type ConversationRenderItem =
   | { type: 'text'; block: Extract<ConversationBlock, { type: 'text' | 'reasoning' }> }
   | { type: 'question'; id: string; question: RunQuestion }
   | { type: 'process'; id: string; items: readonly ConversationProcessItem[] }
-  | Extract<ConversationBlock, { type: 'skill' | 'user' }>
+  | Extract<ConversationBlock, { type: 'user' }>
 
-/** 过程组的展示内容；Code Mode 子步骤仅在父工具详情中显示。 */
+/** 过程组保留原有步骤；有对应工具的技能只为原读取行提供名称。 */
 export type ConversationProcessItem =
   | { type: 'reasoning'; id: string; text: string }
   | { type: 'tool'; id: string; tool: ConversationToolView }
+  | Extract<ConversationBlock, { type: 'skill' }>
 
-/** 将同一 Run 的可信展示块投影为正文和折叠过程组，不解析工具参数来推断运行状态。 */
-export function buildConversationRenderItems({ blocks, tools, questions }: Pick<ConversationRunView, 'blocks' | 'tools' | 'questions'>): ConversationRenderItem[] {
-  const result: ConversationRenderItem[] = []
+/** 仅按宿主记录的调用 ID 关联技能，不从文件路径或工具输出猜测。 */
+export function buildConversationRenderItems({ blocks, tools, questions }: Pick<ConversationRunView, 'blocks' | 'tools' | 'questions'>) {
+  const items: ConversationRenderItem[] = []
   let process: ConversationProcessItem[] = []
   const toolById = new Map(tools.map((tool) => [tool.toolCallId, tool]))
   const questionByTool = new Map(questions?.map((question) => [question.toolCallId, question]))
+  const skillReads = new Map<string, string>()
+  for (const block of blocks) {
+    if (block.type !== 'skill' || !block.toolCallId) continue
+    const tool = toolById.get(block.toolCallId)
+    if (tool?.name === 'read' && tool.status === 'succeeded') skillReads.set(tool.toolCallId, block.name)
+  }
   const flush = () => {
-    if (process.length) result.push({ type: 'process', id: process[0].id, items: process })
+    if (process.length) items.push({ type: 'process', id: process[0].id, items: process })
     process = []
   }
   for (const block of blocks) {
@@ -66,17 +73,20 @@ export function buildConversationRenderItems({ blocks, tools, questions }: Pick<
     } else if (block.type === 'tool') {
       const tool = toolById.get(block.toolCallId)
       const question = questionByTool.get(block.toolCallId)
-      if (question) { flush(); result.push({ type: 'question', id: block.id, question }) }
+      if (question) { flush(); items.push({ type: 'question', id: block.id, question }) }
       else if (tool && !tool.parentToolCallId) process.push({ type: 'tool', id: block.id, tool })
+    } else if (block.type === 'skill') {
+      // 无关联（显式、旧记录或无法定位工具）保留事件位置，但不打断过程组。
+      if (!block.toolCallId || !skillReads.has(block.toolCallId)) process.push(block)
     } else if (block.type === 'text') {
       if (!/\S/.test(block.text)) continue
       flush()
-      result.push({ type: 'text', block })
-    } else if (block.type === 'skill' || block.type === 'user') {
+      items.push({ type: 'text', block })
+    } else if (block.type === 'user') {
       flush()
-      result.push(block)
+      items.push(block)
     }
   }
   flush()
-  return result
+  return { items, skillReads }
 }

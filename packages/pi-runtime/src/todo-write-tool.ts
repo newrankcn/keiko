@@ -21,7 +21,7 @@ export const TODO_WRITE_SYSTEM_RULES = [
   'Session task group synchronization:',
   `- Use ${TODO_WRITE_TOOL_NAME} only for complex, multi-stage work (or when the user asks for a plan). Skip it for simple questions or small direct edits.`,
   `- To start a new goal, call ${TODO_WRITE_TOOL_NAME} with groupId=null and a concise title (fixed after creation). To update or resume an existing group, pass its groupId with title=null.`,
-  `- Before announcing a completed step, switching stages, or giving a progress/final report, call ${TODO_WRITE_TOOL_NAME} with the updated full todos list and wait for success. Mark only verified work completed and at most one current step in_progress.`,
+  `- For an active task group, before announcing a completed step, switching stages, or giving a milestone or final summary, call ${TODO_WRITE_TOOL_NAME} with the updated full todos list and wait for success. Mark only verified work completed and at most one current step in_progress.`,
   `- If you stop at an intermediate milestone with remaining steps, mark verified steps completed and set the group status to paused (or leave remaining steps pending) via ${TODO_WRITE_TOOL_NAME} before presenting the summary.`,
   `- Updating a Markdown checklist, narrating progress, or finishing a tool batch does not update the task panel; only a successful ${TODO_WRITE_TOOL_NAME} call does.`,
   `- A follow-up user message may be a side question or a new goal. Never resume a paused task group unless the user asks to continue it; use ${TODO_READ_TOOL_NAME} when you need full details of another group in the session.`,

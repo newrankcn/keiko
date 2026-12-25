@@ -1,6 +1,6 @@
 import { memo, useState, type ReactNode } from 'react'
 import type { ConversationToolView } from '@keiko/protocol/gateway'
-import { AlertTriangle, FilePenLine, FileText, FolderOpen, Globe, Info, ListTodo, Search, SquareTerminal, Wrench } from 'lucide-react'
+import { AlertTriangle, BookOpen, FilePenLine, FileText, FolderOpen, Globe, Info, ListTodo, Search, SquareTerminal, Wrench } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { getToolRisk, presentTool } from '../../models/conversation/tool-presentation.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
@@ -12,18 +12,19 @@ import { ToolDuration } from './ToolDuration.js'
 interface ToolExecutionItemProps {
   tool: ConversationToolView
   nestedTools?: readonly ConversationToolView[]
+  skillName?: string
   active?: boolean
   children?: ReactNode
 }
 
 const ICONS: Record<ReturnType<typeof presentTool>['icon'], LucideIcon> = {
-  file: FileText, edit: FilePenLine, search: Search, folder: FolderOpen, terminal: SquareTerminal, plan: ListTodo, web: Globe, tool: Wrench,
+  file: FileText, edit: FilePenLine, search: Search, folder: FolderOpen, terminal: SquareTerminal, plan: ListTodo, web: Globe, tool: Wrench, skill: BookOpen,
 }
 
 /** 紧凑工具记录行；收起态跳过输出与错误详情子树构造，未知副作用始终保留风险提示。 */
-export const ToolExecutionItem = memo(function ToolExecutionItem({ tool, nestedTools = [], active = false, children }: ToolExecutionItemProps) {
+export const ToolExecutionItem = memo(function ToolExecutionItem({ tool, nestedTools = [], skillName, active = false, children }: ToolExecutionItemProps) {
   const [open, setOpen] = useState(false)
-  const presentation = presentTool(tool, active, nestedTools)
+  const presentation = presentTool(tool, active, nestedTools, skillName)
   const ownRisk = getToolRisk([tool])
   const risk = getToolRisk([tool, ...nestedTools])
   const icon = risk === 'unknown' ? AlertTriangle : ICONS[presentation.icon]

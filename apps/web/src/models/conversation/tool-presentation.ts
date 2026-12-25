@@ -1,6 +1,6 @@
 import type { ConversationToolView } from '@keiko/protocol/gateway'
 
-type ToolIcon = 'file' | 'edit' | 'search' | 'folder' | 'terminal' | 'plan' | 'web' | 'tool'
+type ToolIcon = 'file' | 'edit' | 'search' | 'folder' | 'terminal' | 'plan' | 'web' | 'tool' | 'skill'
 
 /** 工具展示只读取真实调用名、参数和状态；不从脚本源码猜测子调用或成功结果。 */
 interface ToolKind {
@@ -100,8 +100,19 @@ export function collectToolCalls(roots: readonly ConversationToolView[], all: re
   return calls
 }
 
-/** 根据真实生命周期生成文案；非活动 Run 的悬空状态不能被展示成成功或正在执行。 */
-export function presentTool(tool: ConversationToolView, active: boolean, children: readonly ConversationToolView[] = []): ToolPresentation {
+/** 以实际子调用替代脚本包装，但仍可查看脚本自身的异常或无子调用的结果。 */
+export function filterVisibleToolCalls(calls: readonly ConversationToolView[]): ConversationToolView[] {
+  const parents = new Set(calls.filter((tool) => tool.parentToolCallId !== tool.toolCallId).map((tool) => tool.parentToolCallId))
+  return calls.filter((tool) => tool.name !== 'codemode' || !parents.has(tool.toolCallId) || getToolRisk([tool]) !== null)
+}
+
+/** 技能标识用空格分词显示；关联调用和原始标识不变。 */
+export function formatSkillTitle(name: string): string {
+  return name.split('-').map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')
+}
+
+/** 根据真实生命周期生成文案；仅已确认成功的 read 可以显示为技能读取。 */
+export function presentTool(tool: ConversationToolView, active: boolean, children: readonly ConversationToolView[] = [], skillName?: string): ToolPresentation {
   const kind = kindOf(tool)
   const risk = getToolRisk([tool])
   const reported = tool.errorCode ?? tool.result?.errorCode
@@ -118,7 +129,12 @@ export function presentTool(tool: ConversationToolView, active: boolean, childre
     : active && tool.status === 'waiting_approval' ? `等待审批 · ${kind.category}`
     : !active ? `结果未记录 · ${kind.category}`
     : tool.status === 'pending' ? `等待执行 · ${kind.category}` : kind.running
-  const presentation = { label, target: targetOf(tool), category: kind.category, icon: kind.icon, errorCode }
+  const readSkill = tool.name === 'read' && tool.status === 'succeeded' && !risk ? skillName : undefined
+  const presentation: ToolPresentation = {
+    label: readSkill ? `已读取 ${formatSkillTitle(readSkill)} 技能` : label,
+    target: targetOf(tool), category: readSkill ? '技能读取' : kind.category,
+    icon: readSkill ? 'skill' : kind.icon, errorCode,
+  }
   if (tool.name !== 'codemode' || !children.length) return presentation
   const unique = [...new Map(children.map((child) => [child.toolCallId, child])).values()]
   const current = active && tool.status !== 'succeeded' && tool.status !== 'failed' && tool.status !== 'unknown'
@@ -138,19 +154,40 @@ export function presentTool(tool: ConversationToolView, active: boolean, childre
     target: firstTarget ? `${firstTarget}${unique.length > 1 ? ` 等 ${unique.length} 项` : ''}` : null }
 }
 
-/** 分组标题包含实际子调用类别；次数只统计顶层调用，避免脚本与子调用重复计数。 */
-export function presentToolGroup(tools: readonly ConversationToolView[], all: readonly ConversationToolView[], active: boolean) {
-  const unique = [...new Map(tools.map((tool) => [tool.toolCallId, tool])).values()]
-  const calls = collectToolCalls(unique, all)
-  const current = active ? calls.filter((tool) => tool.status === 'running').at(-1)
-    ?? calls.filter((tool) => tool.status === 'waiting_approval' || tool.status === 'pending').at(-1) : undefined
-  const categories = [...new Set(calls.map((tool) => kindOf(tool).category))]
+/** 已完成动作只统计真实成功的调用；独立技能事件不冒充工具调用。 */
+function completedActions(calls: readonly ConversationToolView[], skillReads: ReadonlyMap<string, string>, loadedSkills: number): string {
+  const counts = new Map<string, number>()
+  for (const call of calls) {
+    if (call.status !== 'succeeded' || getToolRisk([call])) continue
+    const action = skillReads.has(call.toolCallId) ? 'skill'
+      : call.name === 'bash' || call.name === 'powershell' ? 'command'
+      : call.name === 'codemode' ? '已运行脚本' : kindOf(call).completed
+    counts.set(action, (counts.get(action) ?? 0) + 1)
+  }
+  const actions = [...counts].map(([action, count]) => {
+    if (action === 'skill') return count === 1 ? '读取了技能' : `读取了 ${count} 个技能`
+    if (action === 'command') return `运行了 ${count} 条命令`
+    return count === 1 ? action : `${action} ×${count}`
+  })
+  if (loadedSkills > 0) actions.push(loadedSkills === 1 ? '加载了技能' : `加载了 ${loadedSkills} 个技能`)
+  return actions.join('，')
+}
+
+/** 优先显示正在进行或等待审批的步骤；次数按实际展示的工具去重。 */
+export function presentToolGroup(tools: readonly ConversationToolView[], all: readonly ConversationToolView[], active: boolean,
+  skillReads: ReadonlyMap<string, string>, loadedSkills: number) {
+  const calls = collectToolCalls(tools, all)
+  const visible = filterVisibleToolCalls(calls)
+  const current = active ? visible.filter((tool) => tool.status === 'running').at(-1)
+    ?? visible.filter((tool) => tool.status === 'waiting_approval').at(-1)
+    ?? visible.filter((tool) => tool.status === 'pending').at(-1) : undefined
   const presentation = current ? presentTool(current, true) : undefined
   return {
-    label: presentation ? [presentation.label, presentation.target].filter(Boolean).join(' ') : categories.join('、') || '思考摘要',
-    count: unique.length,
+    label: presentation ? [presentation.label, presentation.target].filter(Boolean).join(' ')
+      : completedActions(visible, skillReads, loadedSkills) || (visible.length ? '工具调用' : '思考摘要'),
+    visible,
     current,
-    risk: getToolRisk(calls),
+    risk: getToolRisk(visible),
     waiting: active && calls.some((tool) => tool.status === 'waiting_approval'),
   }
 }

@@ -814,6 +814,8 @@ Auto → Full 后，仍有效的未决 Auto 审批变为 `superseded`，等待�
 
 每次执行把所选 Skill 的入口和参考资源发布为 `<dataRoot>/data/skill-bundles/<bundleId>/` 下的不可变 Bundle，并在内存中引用摘要和版本。更新指南后，后续新建和恢复执行选择当前 Bundle；已接管的执行保持本轮 Bundle。指南正文更新本身无需重启；首次接入此内置来源或升级 Gateway 代码仍需构建并重启后生效。加载 Skill 不改变目录授权或工具审批。
 
+技能仍按需读取，不新增预载开关。运行时指引要求在首批工具步骤优先读取明显匹配的技能，依赖它的操作等待完整入口；调查中才匹配的技能在后续首次依赖前读取。多步骤任务用可见正文简短交代第一步，只有重要发现、方向变化或需要用户介入才更新；简单任务可直接回答。这是模型指引，不是硬性调度。
+
 Web 设置页「技能管理」（位于「Agent 记忆」后、路由 `/settings/skills`）将**全局技能**与**本地技能（Agent 专属）**分开展示，并内置遵循 `npx skills` 流程的 4 步安装向导（获取与暂存预检 → 勾选合规技能 → 选择全局或 1..N 个目标 Agent → 实体复制 `--copy` 原子落盘）：
 
 - **落盘位置与锁文件**：全局安装落盘至 `~/.agents/skills/<name>/`（锁文件 `~/.agents/.skill-lock.json`，与外部 `npx skills -g` 互通）；Agent 安装落盘至 `<dataRoot>/agents/<agentId>/skills/<name>/`（锁文件 `<dataRoot>/agents/<agentId>/skills-lock.json`）。安装始终采用实体复制而非符号链接，严格遵守 `AgentSkillStore` 无符号链接约束；内置 `builtin` 技能在全局视图中标记为只读且不可卸载。

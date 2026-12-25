@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { ConversationToolView } from '@keiko/protocol/gateway'
 import { ToolExecutionDetails, ToolExecutionItem } from '../src/features/conversation/ToolExecutionItem.js'
-import { getToolRisk, presentTool } from '../src/models/conversation/tool-presentation.js'
+import { getToolRisk, presentTool, presentToolGroup } from '../src/models/conversation/tool-presentation.js'
 import { TooltipProvider } from '../src/ui/tooltip.js'
 
 const timestamp = '2026-12-24T00:00:00.000Z'
@@ -94,5 +94,40 @@ describe('工具参数错误与多词搜索展示', () => {
     const unknown: ConversationToolView = { ...invalidGrep, toolCallId: 'grep_3', status: 'unknown', errorCode: 'TOOL_OUTCOME_UNKNOWN', result: undefined }
     expect(getToolRisk([invalidGrep, realFail])).toBe('failed')
     expect(getToolRisk([invalidGrep, realFail, unknown])).toBe('unknown')
+  })
+})
+
+describe('技能与折叠过程组', () => {
+  const skillName = 'karpathy-guidelines'
+  const path = '/bundles/skill/SKILL.md'
+  const read: ConversationToolView = { toolCallId: 'read-skill', name: 'read', arguments: { path }, status: 'succeeded',
+    createdAt: timestamp, updatedAt: timestamp,
+    result: { toolCallId: 'read-skill', status: 'succeeded', output: '原始工具输出', isTruncated: false, durationMs: 3 } }
+
+  it('已成功读取的技能保留真实工具入口；失败不会改成读取成功', () => {
+    const html = renderToStaticMarkup(createElement(ToolExecutionItem, { tool: read, skillName }))
+    expect(html).toContain('已读取 Karpathy Guidelines 技能')
+    expect(html).toContain(path)
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain('原始工具输出')
+    expect(presentTool({ ...read, status: 'failed', result: undefined }, false, [], skillName).label).toBe('文件读取失败')
+  })
+
+  it('审批等待优先于未开始步骤，失败与未知不计作已完成动作', () => {
+    const reads = new Map([[read.toolCallId, skillName]])
+    const waiting: ConversationToolView = { ...read, toolCallId: 'waiting', name: 'bash', arguments: { command: 'printenv MODE' },
+      status: 'waiting_approval', result: undefined }
+    const pending: ConversationToolView = { ...waiting, toolCallId: 'pending', status: 'pending' }
+    const needsApproval = presentToolGroup([read, waiting, pending], [], true, reads, 0)
+    expect(needsApproval).toMatchObject({ label: '等待审批 · 命令执行 printenv MODE', waiting: true, current: waiting })
+
+    const parent = { ...script, status: 'succeeded' as const, result: undefined }
+    const child = { ...read, parentToolCallId: parent.toolCallId }
+    const failed = { ...waiting, status: 'failed' as const, parentToolCallId: parent.toolCallId }
+    const unknown = { ...pending, status: 'unknown' as const, parentToolCallId: parent.toolCallId }
+    expect(presentToolGroup([parent], [child, failed], false, reads, 0)).toMatchObject({ label: '读取了技能', risk: 'failed' })
+    const result = presentToolGroup([parent], [child, failed, unknown], false, reads, 1)
+    expect(result).toMatchObject({ label: '读取了技能，加载了技能', risk: 'unknown' })
+    expect(result.visible.map((tool) => tool.toolCallId)).toEqual([child.toolCallId, failed.toolCallId, unknown.toolCallId])
   })
 })

@@ -13,12 +13,12 @@ const commandSpans = [{ start: 3, end: 8 }, { start: 12, end: 20 }, { start: 24,
 const references = [{ id: 'ref-1', content: '引用一次' }]
 const execution = { version: 1, baseSessionKey: sessionKey, runtimeKey: sessionKey, origin: { kind: 'local' } } as const
 
-function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 B' }) {
+function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 B' }, explicitOnly = true) {
   const session = { id: 's', agentId: 'main', sessionKey, projectId: null, modelId: 'model', mode: 'normal' } as Session
   const run: Run = { id: 'r', sessionId: session.id, agentId: session.agentId, status: 'running', modelTurns: 0, input, commandSpans,
     references, execution, createdAt: timestamp, updatedAt: timestamp, result: null, errorReason: null }
   const snapshot: SkillCatalogSnapshot = { version: 1, rulesVersion: SKILL_RULES_VERSION, catalogDigest: 'catalog', diagnostics: [],
-    entries: Object.keys(contents).map((name) => ({ name, entry: 'SKILL.md', description: name, bundleId: `bundle-${name}`, source: 'builtin', explicitOnly: true })) }
+    entries: Object.keys(contents).map((name) => ({ name, entry: 'SKILL.md', description: name, bundleId: `bundle-${name}`, source: 'builtin', explicitOnly })) }
   const readEntry = vi.fn<NonNullable<ConstructorParameters<typeof PiTaskRuntime>[8]>['readEntry']>(async (_snapshot, name) => {
     if (!Object.hasOwn(contents, name)) throw Object.assign(new Error(`没有 ${name}`), { code: 'SKILL_NOT_FOUND' })
     return { name, source: 'builtin', bundleId: `bundle-${name}`, root: `/bundle/${name}`, content: contents[name]! }
@@ -41,7 +41,7 @@ function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 
   {} as RuntimeArgs[4], { hasModel: () => true, getModelConfigFingerprint: () => 'model-fingerprint', getContextWindow: () => 2048,
     resolve: async () => ({ model: { id: 'model', reasoning: false } }) } as unknown as RuntimeArgs[5], undefined,
   { inputs, attachments: { resolve: async () => [image], readInput } } as unknown as RuntimeArgs[7],
-  { prepare, readEntry, resolve: async () => [] } as unknown as RuntimeArgs[8])
+  { prepare, readEntry, resolve: async () => [], emptySnapshot: () => ({ ...snapshot, entries: [] }) } as unknown as RuntimeArgs[8])
   const internals = runtime as unknown as {
     prepareConfigurationSnapshot: (run: Run, session: Session, agent: AgentConfig, limits: RunExecutionConfig['limits'],
       controller: AbortController, access: RunAccessPolicySnapshot) => Promise<{ config: RunExecutionConfig; explicitSkillBlocks?: readonly string[] }>
@@ -56,8 +56,8 @@ function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 
   const active = { token: 'run', acceptingInputs: true, controller: new AbortController(), inputSubmissions: new Set(),
     session: { isStreaming: true, model: { input: ['text', 'image'] }, sessionManager: { getBranch }, sendCustomMessage } }
   internals.active.set(run.id, active)
-  const configure = async () => {
-    const candidate = await internals.prepareConfigurationSnapshot(run, session, { id: 'main', modelId: 'model' } as AgentConfig,
+  const configure = async (source: Run = run) => {
+    const candidate = await internals.prepareConfigurationSnapshot(source, session, { id: 'main', modelId: 'model' } as AgentConfig,
       DEFAULT_AGENT_LIMITS, new AbortController(), { revision: 1, policy: { version: 1, mode: 'auto', rulesVersion: '1' } })
     internals.executionConfigurations.set(run.id, candidate)
     return candidate.config
@@ -69,6 +69,32 @@ function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 
 const block = (name: string, body: string) => `<keiko-skill name="${name}" source="builtin" bundle="bundle-${name}" base="/bundle/${name}">\n${body}\n</keiko-skill>`
 
 describe('任务执行的行内命令', () => {
+  it('首轮给出技能读取与公开进度指引，但不预读未显式选择的技能', async () => {
+    const body = '技能入口的完整正文'
+    const h = harness({ 'karpathy-guidelines': body }, false)
+    const config = await h.configure({ ...h.run, input: '安装打开后白屏了', commandSpans: undefined })
+    expect(config.skills?.entries).toMatchObject([{ name: 'karpathy-guidelines', explicitOnly: false }])
+    expect(config.systemPrompt).toContain('read the complete SKILL.md from the current Run bundle in your first tool step')
+    expect(config.systemPrompt).toContain('wait for the full entry before starting any work that depends on it')
+    expect(config.systemPrompt).toContain('do not re-read entries already received in full')
+    expect(config.systemPrompt).toContain('one short sentence in your public reply')
+    expect(config.systemPrompt).toContain('For simple questions or quick checks, skip the preamble')
+    expect(config.systemPrompt).not.toContain(body)
+    expect(h.readEntry).not.toHaveBeenCalled()
+  })
+
+  it('无技能时仍提供公开进度指引，独立压缩不追加两个指引', async () => {
+    const h = harness({})
+    const run = { ...h.run, input: '调查白屏', commandSpans: undefined, references: undefined }
+    const ordinary = await h.configure(run)
+    expect(ordinary.systemPrompt).toContain('one short sentence in your public reply')
+    expect(ordinary.systemPrompt).not.toContain('read the complete SKILL.md')
+    const compact = await h.configure({ ...run, input: '/compact' })
+    expect(compact.systemPrompt).not.toContain('one short sentence in your public reply')
+    expect(compact.systemPrompt).not.toContain('read the complete SKILL.md')
+    expect(h.prepare).toHaveBeenCalledTimes(1)
+  })
+
   it('一次装配两个入口，重复标签只加载一次，正式输入不变', async () => {
     const h = harness()
     expect(await h.configure()).toMatchObject({ sessionMode: 'plan', skills: { requestedSkills: ['b', 'a'] } })

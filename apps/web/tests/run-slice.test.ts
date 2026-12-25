@@ -126,6 +126,15 @@ describe('run-slice 零 JSON.stringify 合并与增量更新引用稳定性', ()
     expect(appStore.getState().conversationRuns[0]).toBe(run1a)
   })
 
+  it('同一事件水位的技能调用关联变化不会复用旧活动视图', () => {
+    const view = makeRunView('run-1', '2026-01-01T00:01:00.000Z', 'running')
+    const skill = { id: 'skill', type: 'skill', name: 'keiko-guide', bundleId: 'bundle' } as const
+    const prior = { ...view, blocks: [skill] }
+    const linked = { ...view, blocks: [{ ...skill, toolCallId: 'read-guide' }] }
+    expect(isSameConversationRunView(prior, linked)).toBe(false)
+    expect(isSameConversationRunView(linked, { ...linked })).toBe(true)
+  })
+
   it('applyRunEvents 只更新目标 Run 引用，未受影响的历史 Run 保持引用不变', () => {
     const sess = makeSession('sess-slice')
     appStore.getState().setSessions([sess])

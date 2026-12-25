@@ -91,7 +91,7 @@ export function isSameConversationRunView(
     } else if (a.type === 'tool') {
       if (b.type !== 'tool' || a.toolCallId !== b.toolCallId) return false
     } else if (a.type === 'skill') {
-      if (b.type !== 'skill' || a.bundleId !== b.bundleId || a.name !== b.name) return false
+      if (b.type !== 'skill' || a.bundleId !== b.bundleId || a.name !== b.name || a.toolCallId !== b.toolCallId) return false
     } else if (b.type !== 'user' || a.messageId !== b.messageId) {
       return false
     }

@@ -744,8 +744,10 @@ Web 提问及答复事实，来自原 Run 的完整工具调用；不会改写 R
 对话内容的稳定展示单元；provisional 只表示尚未提交的模型输出。
 
 ```ts
-| { id: string; type: 'text' | 'reasoning'; text: string; messageId?: string; provisional: boolean } | { id: string; type: 'tool'; toolCallId: string } | { id: string; type: 'skill'; name: string; bundleId: string } | { id: string; type: 'user'; messageId: string }
+| { id: string; type: 'text' | 'reasoning'; text: string; messageId?: string; provisional: boolean } | { id: string; type: 'tool'; toolCallId: string } | { id: string; type: 'skill'; name: string; bundleId: string; toolCallId?: string } | { id: string; type: 'user'; messageId: string }
 ```
+
+技能块的可选 `toolCallId` 取自原始 `skill.loaded` 事件，用于关联已提交的读取调用。显式调用或没有关联记录的旧事件可以缺省。
 
 源码：[ConversationBlock](../../../packages/protocol/src/gateway/conversation.ts)。
 
