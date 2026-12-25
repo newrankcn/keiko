@@ -144,7 +144,7 @@ data / 行为说明：`200 OK`，返回 `GatewayStatusResponse`：
   * `instanceId` (`string`)：数据目录的持久身份，保存在 `<dataRoot>/config/gateway-identity.json`，仅文件缺失时生成；同一次启动须结合 `pid`、`startedAt` 或进程指纹确认。参见[持久实例身份](../../configuration.md#gateway-持久实例身份)。
   * `state` (`GatewayState`)：生命周期状态，取值包含：`starting`（启动中）、`ready`（就绪可用）、`draining`（排空中，仅允许只读查询与取消）、`stopped`（已停止）、`failed`（失败）。
   * `dataRoot` (`string`)：当前 Gateway 所使用的数据根目录（默认 `~/.keiko`）。
-  * `capabilities` (`string[]`)：服务支持的核心能力清单。`conversation-history` 对应[事务一致的对话快照与过程历史](./sessions.md#对话快照与历史分页)。`agents` 对应[智能体查询与选择](./agents.md)，`agent-management` 表示支持[配置详情与部分更新](./agents.md#6-查询智能体配置详情)，以及[在线新增与删除](./agents.md#8-新增智能体)，`agent-permanent-deletion` 表示支持带预览确认的同步永久删除，`jobs` 对应[共享业务操作记录与重试](./jobs.md)，`message-channels` 对应[消息渠道状态与收口](./channels.md)，`agent-memory` 对应 [Agent 文件记忆](./memory.md)，`system-settings` 对应[系统更新通道和检查更新](#7-读取系统设置)，`system-update` 对应[页面更新状态与提交](#10-页面更新状态)，`session-plans` 对应[会话计划文档的列表、预览和下载](./plans.md)，`projects` 对应 [Project 管理](./projects.md)、Session 项目归属/筛选及 session 目录选择。
+  * `capabilities` (`string[]`)：服务支持的核心能力清单。`conversation-history` 对应[事务一致的对话快照与过程历史](./sessions.md#对话快照与历史分页)。`agents` 对应[智能体查询与选择](./agents.md)，`agent-management` 表示支持[配置详情与部分更新](./agents.md#6-查询智能体配置详情)，以及[在线新增与删除](./agents.md#8-新增智能体)，`agent-permanent-deletion` 表示支持带预览确认的同步永久删除，`jobs` 对应[共享业务操作记录与重试](./jobs.md)，`message-channels` 对应[消息渠道状态与收口](./channels.md)，`agent-memory` 对应 [Agent 文件记忆](./memory.md)，`system-settings` 对应[系统更新通道和检查更新](#7-读取系统设置)，`system-update` 对应[页面更新状态与提交](#10-页面更新状态)，`session-plans` 对应[会话计划文档的列表、预览和下载](./plans.md)，`plan-implementation` 对应[固定方案修订的实施入口](./plans.md#实施指定修订)，`projects` 对应 [Project 管理](./projects.md)、Session 项目归属/筛选及 session 目录选择。
 
 ---
 

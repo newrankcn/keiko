@@ -210,7 +210,7 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
               {rows.map((row) => {
                 if ('message' in row) return <MessageScrollerItem key={row.key} messageId={row.key}>
                   <LocalConversationMessage message={row.message} agentName={agentName} onDismiss={dismiss}
-                    onRetry={row.message.implementationPlanId && !onImplementPlan ? undefined : onRetrySend} />
+                    onRetry={onRetrySend} />
                 </MessageScrollerItem>
                 const { view } = row
                 const editable = view === editableRun && view.origin?.kind === 'local'
@@ -232,7 +232,7 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
                     editDisabled={editable || canReply ? interactionsDisabled : false}
                     onContinue={editable && view.run.input.trim() !== '/compact' && !isPlanModeOnlyRun(view.run) &&
                       (view.run.status === 'failed' || view.run.status === 'cancelled') ? onContinue : undefined}
-                    onResend={editable ? onResend : undefined}
+                    onResend={editable && !view.run.planImplementation ? onResend : undefined}
                   />
                 )
               })}

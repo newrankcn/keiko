@@ -45,6 +45,29 @@ function createFixture(status: Run['status'] = 'running') {
 }
 
 describe('projectConversationRun 流式增量合并投影', () => {
+  it('实施首条真实引导在流式与历史中均留在助手进度之后，不投影为初始输入', () => {
+    const { session, run } = createFixture()
+    const target = { planId: 'plan_abcd1234-1234-4567-8abc-0123456789ab', revision: 'a'.repeat(64) }
+    const promptless = { ...run, input: '', planImplementation: target }
+    const steer: Message = { id: 'msg-steer', runId: run.id, sessionId: session.id, recordId: '9',
+      role: 'user', content: '先保留现有单测', createdAt: createdAt }
+    const progress: RunEvent = { runId: run.id, seq: 1, timestamp: createdAt, type: 'model.text_delta', data: { delta: '正在处理' } }
+    const commit: RunEvent = { runId: run.id, seq: 2, timestamp: createdAt, type: 'message.committed',
+      data: { messageId: steer.id, message: steer } }
+    const source: ConversationRunSource = { run: promptless, events: [progress], messages: [], tools: [], pendingApproval: null }
+    const initial = projectConversationRun(source, session)
+    expect(initial.messages).toEqual([])
+    const live = reduceConversationEvent(initial, commit)
+    const history = projectConversationRun({ ...source, messages: [steer], events: [progress, commit] }, session)
+    for (const view of [live, history]) {
+      expect(view.messages).toEqual([steer])
+      expect(view.blocks.map(({ type }) => type)).toEqual(['text', 'user'])
+      expect(view.blocks.at(-1)).toMatchObject({ messageId: steer.id })
+    }
+    const ordinary = projectConversationRun({ ...source, run, messages: [steer], events: [commit] }, session)
+    expect(ordinary.blocks).toEqual([])
+  })
+
   it('合并相邻同类型 text/reasoning delta 后与逐事件 reduce 结果完全一致（含空增量与交替块）', () => {
     const { session, run } = createFixture('running')
     const events: RunEvent[] = [

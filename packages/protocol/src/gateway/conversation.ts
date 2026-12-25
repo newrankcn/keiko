@@ -366,11 +366,11 @@ function projectConversationDisplay(view: ConversationRunView): ConversationRunV
   }
 }
 
-/** 保留用户消息的提交顺序；首条是初始输入，仅后续引导形成独立块，不结束尚未提交的助手正文。 */
+/** 普通 Run 的首条用户消息是初始输入；方案实施 Run 的所有用户消息都是显式引导。 */
 function withUserMessage(view: ConversationRunView, message: Message): ConversationRunView {
   const exists = view.messages.some((prior) => prior.id === message.id)
   const messages = exists ? view.messages.map((prior) => prior.id === message.id ? message : prior) : [...view.messages, message]
-  const initial = messages.find((prior) => prior.role === 'user')?.id === message.id
+  const initial = !view.run.planImplementation && messages.find((prior) => prior.role === 'user')?.id === message.id
   return { ...view, messages,
     blocks: initial || view.blocks.some((block) => block.type === 'user' && block.messageId === message.id) ? view.blocks :
       [...view.blocks, { id: message.id, type: 'user', messageId: message.id }] }

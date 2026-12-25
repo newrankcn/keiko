@@ -76,8 +76,8 @@ export function assertStoredRecord(db: Database.Database, record: SessionRecordE
         throw consistencyError('Tool result reference differs from its call')
       }
     }
-    if (record.type === 'run.created' && entryRole(readBody(data.inputSourceRef).entry) !== 'user') {
-      throw consistencyError('Run creation requires a user input body')
+    if (record.type === 'run.created' && data.planImplementation === undefined && entryRole(readBody(data.inputSourceRef).entry) !== 'user') {
+      throw consistencyError('Run creation requires a user input body or a plan implementation target')
     }
   }
   const toolEvent = ['tool.started', 'tool.authorization', 'tool.finished'].includes(record.type)

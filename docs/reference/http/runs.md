@@ -97,7 +97,7 @@ Run 创建按 `(sessionId, Idempotency-Key)` 在当前 Gateway Runtime 内存中
 
 创建幂等键不写入数据库或事件。Gateway 重启、缓存过期或容量淘汰后，原键可能创建新的 Run；结果未知时应先查询会话对话核对事实。同 Session 单活跃约束继续由数据库保证。渠道消息另以持久入站身份排重，Run 与入站绑定同事务提交，重启后通过入站记录的 `run_id` 恢复，不依赖创建请求缓存。编辑和继续的操作键仍保存在 `run.reopened` 事件中。
 
-编辑和继续直接复用原 Run，不保存跨 Run 关联。原始提交保存在所属 Agent SQLite 的 Pi Entry，由 `run.created.data.inputSourceRef` 引用，API 的 `Run.input` 从原文投影，不对应 runs 表字段；普通用户消息复用该引用，继续不创建新的用户输入。必返 `execution` 是只读来源投影，包含 `baseSessionKey` 和 `runtimeKey`。`local` 从 Session 派生，`channel` 沿 `run.created.data.inputRef` 关联原收件，`web` 从该引用的已送达输入读取操作者及可选同步目标。HTTP 请求体不得指定来源或身份。模型、提示词、资源授权、工具版本、MCP、Skill 和扩展依赖只在新建或恢复执行时从当前配置装配到内存；执行期间不热替换。准备至准入期间 MCP 配置变化仍返回 `409 MCP_VERSION_CONFLICT`；恢复不再与旧配置指纹比较，来源不一致仍以 `RUN_DEPENDENCY_CHANGED` 收口。
+编辑和继续直接复用原 Run，不保存跨 Run 关联。普通聊天的原始提交保存在所属 Agent SQLite 的 Pi Entry，由 `run.created.data.inputSourceRef` 引用，API 的 `Run.input` 从原文投影，不对应 runs 表字段；普通用户消息复用该引用，继续不创建新的用户输入。必返 `execution` 是只读来源投影，包含 `baseSessionKey` 和 `runtimeKey`。`local` 从 Session 派生，`channel` 沿 `run.created.data.inputRef` 关联原收件，`web` 从该引用的已送达输入读取操作者及可选同步目标。HTTP 请求体不得指定来源或身份。模型、提示词、资源授权、工具版本、MCP、Skill 和扩展依赖只在新建或恢复执行时从当前配置装配到内存；执行期间不热替换。准备至准入期间 MCP 配置变化仍返回 `409 MCP_VERSION_CONFLICT`；恢复不再与旧配置指纹比较，来源不一致仍以 `RUN_DEPENDENCY_CHANGED` 收口。 [方案实施](./plans.md#实施指定修订)例外：`run.created.data.planImplementation` 记录 `{ planId, revision }`，`Run.input` 为空串且无原始用户消息引用；拒绝整轮编辑，最后一轮失败或取消后可在普通模式继续。引导消息按实际提交位置显示，包括第一条引导。
 
 普通本地执行（手动 `/compact` 除外）将当前所属项目 ID/名称和实际目录作为数据写入本次内存 systemPrompt；未归组或无目录明确为 null。恢复重新读取项目。实际选中目录在准备至最终准入间变化时返回 `409 WORKING_DIRECTORY_CHANGED`；新建时不写入 Run、消息或事件，项目名称或简介变化不触发该错误。
 

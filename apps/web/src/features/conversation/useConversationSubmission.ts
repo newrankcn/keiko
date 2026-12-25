@@ -4,7 +4,7 @@ import { assertContentReferenceCommand, canSyncWebReply, parseContentReferences,
 import { toast } from 'sonner'
 import type { LocalConversationImage } from '../../models/conversation/chat-images.js'
 import type { ConversationSendRequest, LocalConversationInput } from '../../models/conversation/conversation-submission.js'
-import { preparePlanImplementation } from '../../models/conversation/plan-implementation.js'
+import { submitPlanImplementation, type PlanImplementationRequest } from '../../models/conversation/plan-implementation.js'
 import { promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
 import { createUuid } from '../../ui/uuid.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
@@ -60,11 +60,12 @@ export interface PendingConversationInput {
 }
 
 /**
- * 本地空闲时直接创建任务，忙碌或在渠道会话中则持久排队；方案实施只允许直接发送。
+ * 普通消息在本地空闲时直接创建任务，忙碌或在渠道会话中则持久排队；卡片动作独立提交。
  * 只有正式回执能关联 Run，未知结果保留原请求供显式重试。导航只阻止影响当前页面的回调。
  */
 export function useConversationSubmission(options: SubmissionOptions) {
   const controlRetry = useRef<ConversationSendRequest | undefined>(undefined)
+  const implementationRetries = useRef(new Map<string, PlanImplementationRequest>())
   const inFlight = useRef(false)
   const uploadController = useRef<AbortController | null>(null)
   const creating = useRef(false)
@@ -98,24 +99,19 @@ export function useConversationSubmission(options: SubmissionOptions) {
   }, [updatePending])
 
   const submit = useCallback(async ({ input, workDirectory, images = [], thinkingLevel, references: rawReferences, commandSpans,
-    onPresented, editedRun, continuedRun, retryId, implementation }: Pick<ConversationDraftSubmission, 'input'> &
+    onPresented, editedRun, continuedRun, retryId }: Pick<ConversationDraftSubmission, 'input'> &
       Partial<Omit<ConversationDraftSubmission, 'input'>> & {
-        editedRun?: Run; continuedRun?: Run; retryId?: string; implementation?: { sessionId: string; planId: string }
+        editedRun?: Run; continuedRun?: Run; retryId?: string
       }): Promise<boolean> => {
     if (inFlight.current || pendingRunId.current) return false
     const options = selection.current
-    if (implementation && options.session?.id !== implementation.sessionId) return false
     let key = options.draftKey
     const drafts = promptDraftStore.getState()
     const entries = drafts.localMessages[key]
     if (entries?.some((item) => item.status === 'sending')) return false
-    // 卡片重按与失败气泡重试都使用原本地消息，不为未确认的发送另建幂等键。
-    const retry = retryId ? entries?.find((item) => item.id === retryId) : implementation
-      ? entries?.find((item) => item.status === 'failed' && item.implementationPlanId === implementation.planId) : undefined
+    const retry = retryId ? entries?.find((item) => item.id === retryId) : undefined
     if (retryId && retry?.status !== 'failed') return false
     const previous = retry?.status === 'failed' ? retry : undefined
-    const implementationPlanId = implementation?.planId ?? previous?.implementationPlanId
-    if (implementationPlanId && (!options.session || !options.canImplementPlan)) return false
     const isControl = Boolean(editedRun || continuedRun)
     if (previous) { input = previous.input; images = previous.images; rawReferences = previous.references; commandSpans = previous.commandSpans }
     let references: readonly ContentReference[]
@@ -125,7 +121,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
       if ((commandSpans.length || editedRun?.commandSpans?.length) && !isInlineCommandsAvailable()) throw new Error('当前 Gateway 不支持命令标签，请先升级')
       assertContentReferenceCommand(input, references, commandSpans)
     } catch (cause) { toast.error((cause as Error).message); return false }
-    if (!implementationPlanId && !input.trim() && !images.length && !editedRun?.attachments?.length && !references.length) return false
+    if (!input.trim() && !images.length && !editedRun?.attachments?.length && !references.length) return false
 
     inFlight.current = true
     const controller = new AbortController()
@@ -140,20 +136,9 @@ export function useConversationSubmission(options: SubmissionOptions) {
     const sendingImages = images.map(({ id, file, uploaded }) => ({ id, file, uploaded }))
     const preparedImages = [...sendingImages]
     let request = isControl ? controlRetry.current : previous?.request
-    const targetInboxId = implementationPlanId ? undefined : previous ? previous.targetInboxId : canSyncWebReply(input, commandSpans) ? options.targetInboxId : undefined
-    const queued = !implementationPlanId && (request?.queued ?? (options.queueInputs && !isControl))
+    const targetInboxId = previous ? previous.targetInboxId : canSyncWebReply(input, commandSpans) ? options.targetInboxId : undefined
+    const queued = request?.queued ?? (options.queueInputs && !isControl)
     let local: LocalConversationInput | null = null
-    let exitedPlanMode = false
-    let dispatched = false
-    const assertPlanImplementationAvailable = () => {
-      const store = appStore.getState()
-      const session = store.sessions.find((item) => item.id === target?.id)
-      if (!isCurrent() || controller.signal.aborted) throw new Error('原会话已切换。')
-      if (!selection.current.canImplementPlan || !store.isGatewayHealthy || session?.status !== 'active' ||
-        (session.expiresAt && Date.parse(session.expiresAt) <= Date.now()) || store.activeRun) {
-        throw new Error('当前会话无法直接发起实施，请稍后重试。')
-      }
-    }
     const failLocal = (error: string) => {
       const entry = local
       if (!entry) return
@@ -164,28 +149,13 @@ export function useConversationSubmission(options: SubmissionOptions) {
     try {
       if (!isCurrent()) return false
       options.onBusy(null)
-      if (implementationPlanId && target) {
-        // 在读取计划和退出模式前先占用普通提交门禁，不消费输入框草稿。
-        updatePending({ sessionId: target.id, isControl: true })
-        input = await preparePlanImplementation(target.id, implementationPlanId, previous?.request ? previous.input : undefined, {
-          assertAvailable: assertPlanImplementationAvailable,
-          readPlan: (sessionId, planId) => gatewayClient.getSessionPlan(sessionId, planId, controller.signal),
-          readSession: (sessionId) => gatewayClient.getSession(sessionId),
-          exitPlanMode: (sessionId, revision) => gatewayClient.updateSession(sessionId, { mode: 'normal' }, revision),
-          onModeChanged: (session) => {
-            exitedPlanMode = true
-            if (alive.current) appStore.getState().updateSessionInStore(session)
-          },
-        })
-        assertPlanImplementationAvailable()
-      }
       const storeBeforeSend = appStore.getState()
       local = isControl ? null : {
         id: previous?.id ?? `local:${createUuid()}`,
         afterRunId: previous ? previous.afterRunId : (storeBeforeSend.conversationSessionId === (target?.id ?? null)
           ? storeBeforeSend.conversationRuns.at(-1)?.run.id ?? null : null),
         createdAt: previous?.createdAt ?? new Date().toISOString(),
-        input, references, commandSpans, images: sendingImages, targetInboxId, implementationPlanId, queued,
+        input, references, commandSpans, images: sendingImages, targetInboxId, queued,
       }
       const localMessageId = local?.id
       const scrollId = previous ? undefined : localMessageId
@@ -232,15 +202,12 @@ export function useConversationSubmission(options: SubmissionOptions) {
         attachmentIds.push(attachment.id)
       }
       if (!isCurrent() || controller.signal.aborted) return false
-      if (implementationPlanId) assertPlanImplementationAvailable()
       const signature = JSON.stringify([target.id, input, ...(commandSpans.length ? [commandSpans] : []), attachmentIds, references, editedRun?.id, continuedRun?.id, targetInboxId])
       if (!request || request.signature !== signature || request.queued !== queued) {
-        if (implementationPlanId && request) throw new Error('无法复用原实施请求，请刷新核对。')
         request = { signature, key: `desktop_${createUuid()}`, queued }
       }
       if (isControl) controlRetry.current = request
 
-      dispatched = true
       if (request.queued) {
         const { queue } = await gatewayClient.submitSessionInput(target.id, { input, attachmentIds, references, ...(commandSpans.length ? { commandSpans } : {}), targetInboxId }, request.key)
         if (isCurrent()) options.onQueued(queue)
@@ -275,26 +242,17 @@ export function useConversationSubmission(options: SubmissionOptions) {
       const error = cause as Error & { code?: string; status?: number }
       const code = error.code ?? ''
       const busy = code === 'WORKSPACE_BUSY' || code === 'SESSION_BUSY'
-      if (!implementationPlanId && (code === 'ATTACHMENT_NOT_FOUND' || code === 'ATTACHMENT_INVALID')) {
+      if (code === 'ATTACHMENT_NOT_FOUND' || code === 'ATTACHMENT_INVALID') {
         for (const [index, image] of preparedImages.entries()) preparedImages[index] = { ...image, uploaded: undefined }
         request = undefined
       }
-      if (busy && !implementationPlanId) { request = undefined; if (isControl) controlRetry.current = undefined }
-      const unknownOutcome = Boolean(request && (!implementationPlanId || dispatched) &&
-        (!error.status || error.status >= 500 || implementationPlanId && error.status < 400))
-      if (implementationPlanId && !unknownOutcome && !previous?.request) request = undefined
+      if (busy) { request = undefined; if (isControl) controlRetry.current = undefined }
+      const unknownOutcome = Boolean(request && (!error.status || error.status >= 500))
       const detail = controller.signal.aborted ? '发送已中断，可以重试。' : busy
         ? '当前会话已有未结束的任务，请稍后重试。' : code === 'MODEL_NOT_FOUND'
-          ? formatErrorCode(code).detail : unknownOutcome
-            ? (implementationPlanId ? '未收到服务端的发送确认，刷新核对后可重试原消息。' : '未收到服务端的发送确认，可以重试。') : error.message
-      const failure = exitedPlanMode ? `已退出计划模式。${detail}` : detail
-      failLocal(failure)
-      if (isCurrent() && implementationPlanId) {
-        if (!local) toast.error(`未能发起实施：${failure}`)
-        if (busy) options.onBusy(detail)
-        // 未知结果不自动补发；先校准会话，后续显式重试沿用失败气泡中的请求。
-        await options.refresh().catch(() => undefined)
-      } else if (isCurrent()) {
+          ? formatErrorCode(code).detail : unknownOutcome ? '未收到服务端的发送确认，可以重试。' : error.message
+      failLocal(detail)
+      if (isCurrent()) {
         updatePending(null)
         if (targetInboxId && targetInboxId === selection.current.targetInboxId && (code === 'CHANNEL_ROUTE_INVALID' || code === 'PERMISSION_DENIED')) {
           selection.current.onTargetInvalid?.()
@@ -322,7 +280,57 @@ export function useConversationSubmission(options: SubmissionOptions) {
   const resend = useCallback((run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) => submit({ input, references, commandSpans, editedRun: run }), [submit])
   const continueRun = useCallback((run: Run) => submit({ input: '继续', continuedRun: run }), [submit])
   const retry = useCallback((id: string) => submit({ input: '', retryId: id }), [submit])
-  const implementPlan = useCallback((planId: string, run: Run) =>
-    submit({ input: '', implementation: { planId, sessionId: run.sessionId } }), [submit])
+  /** 卡片动作只占用提交门禁。发送失败不写入草稿或时间线，网络疑义只在用户重按时重试。 */
+  const implementPlan = useCallback(async (planId: string, run: Run) => {
+    const options = selection.current
+    const sessionId = run.sessionId
+    if (inFlight.current || pendingRunId.current || options.session?.id !== sessionId || !options.canImplementPlan ||
+        promptDraftStore.getState().localMessages[options.draftKey]?.some((entry) => entry.status === 'sending')) return false
+    const controller = new AbortController()
+    const epoch = navigation.current.epoch
+    const isCurrent = () => alive.current && navigation.current.epoch === epoch && appStore.getState().currentSessionId === sessionId
+    inFlight.current = true
+    uploadController.current = controller
+    updatePending({ sessionId, isControl: true })
+    try {
+      options.onBusy(null)
+      const result = await submitPlanImplementation(sessionId, planId, implementationRetries.current, {
+        assertAvailable: () => {
+          const store = appStore.getState()
+          const session = store.sessions.find((item) => item.id === sessionId)
+          if (!isCurrent() || controller.signal.aborted) throw new Error('原会话已切换。')
+          if (!selection.current.canImplementPlan || !store.isGatewayHealthy || session?.status !== 'active' ||
+              (session.expiresAt && Date.parse(session.expiresAt) <= Date.now()) || store.activeRun) {
+            throw new Error('当前会话无法直接发起实施，请稍后重试。')
+          }
+        },
+        readPlan: () => gatewayClient.getSessionPlan(sessionId, planId, controller.signal),
+        readSession: () => gatewayClient.getSession(sessionId),
+        newKey: () => `desktop_${createUuid()}`,
+        dispatch: ({ revision, key }) => gatewayClient.implementSessionPlan(sessionId, planId, { expectedRevision: revision }, key, controller.signal),
+      })
+      if (isCurrent()) {
+        const store = appStore.getState()
+        const runId = result.run.runId
+        store.updateSessionInStore(result.session)
+        const hasRun = store.conversationSessionId === sessionId && store.conversationRuns.some((view) => view.run.id === runId)
+        updatePending(hasRun ? null : { sessionId, runId, isControl: true })
+        void (options.refreshAfterSend ?? options.refresh)().catch(() => undefined)
+      }
+      return true
+    } catch (cause) {
+      if (isCurrent()) {
+        const error = cause as Error & { code?: string }
+        if (error.code === 'WORKSPACE_BUSY' || error.code === 'SESSION_BUSY') options.onBusy(error.message)
+        toast.error(`未能发起实施：${error.message}`)
+        await options.refresh().catch(() => undefined)
+      }
+      return false
+    } finally {
+      if (isCurrent() && !pendingRunId.current) updatePending(null)
+      inFlight.current = false
+      if (uploadController.current === controller) uploadController.current = null
+    }
+  }, [updatePending])
   return { send, resend, continueRun, retry, implementPlan, pending }
 }

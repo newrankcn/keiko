@@ -167,6 +167,7 @@ let gatewayHomeDirectory: string | null = null
 let managedBrowserAvailable = false
 let terminalAvailable = false
 let inlineCommandsAvailable = false
+let planImplementationAvailable = false
 let extensionDocumentUsed = false
 let runtimeLoggedOut = typeof location !== 'undefined' && new URL(location.href).searchParams.get('keiko_logout') === '1'
 try {
@@ -228,12 +229,16 @@ export function isTerminalAvailable(): boolean { return terminalAvailable }
 /** 未确认网关支持时不降级发送带标签的消息。 */
 export function isInlineCommandsAvailable(): boolean { return inlineCommandsAvailable }
 
+/** 卡片实施只使用专用入口；未确认支持时仍允许预览。 */
+export function isPlanImplementationAvailable(): boolean { return planImplementationAvailable }
+
 function rememberGatewayStatus(status: GatewayStatusResponse): void {
   bindGatewayInstance(status.instanceId)
   if (status.homeDirectory) gatewayHomeDirectory = status.homeDirectory
   managedBrowserAvailable = status.capabilities.includes('managed-browser')
   terminalAvailable = status.capabilities.includes('workspace-terminal')
   inlineCommandsAvailable = status.capabilities.includes('inline-commands')
+  planImplementationAvailable = status.capabilities.includes('plan-implementation')
 }
 
 /** 页面只属于一个持久实例；同地址切换到其他实例时清除当前实例凭据并重建整个文档。 */
@@ -493,6 +498,7 @@ export function clearGatewayToken(options: ClearGatewayTokenOptions = {}): boole
   managedBrowserAvailable = false
   terminalAvailable = false
   inlineCommandsAvailable = false
+  planImplementationAvailable = false
   pendingAuthInstanceId = undefined
   gatewayClient.disconnectEventStream()
   notifyGatewaySessionChanged()

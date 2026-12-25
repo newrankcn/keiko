@@ -10,7 +10,7 @@ import {
 } from './session-key.js'
 import type { McpRunSnapshot } from './mcp.js'
 import type { SkillCatalogSnapshot } from './skill.js'
-import type { SessionMode } from './planning.js'
+import type { PlanImplementationTarget, SessionMode } from './planning.js'
 import type {
   ChannelInboundRecord,
   ChannelPeer,
@@ -371,8 +371,10 @@ export interface Run {
   sessionId: string
   /** 当前状态 */
   status: RunStatus
-  /** 从 SQLite 输入引用投影的原始提交，不对应 runs 表字段。 */
+  /** 从 SQLite 输入引用投影的原始提交，不对应 runs 表字段；方案实施时为空。 */
   input: string
+  /** 方案卡片发起的目标，从创建事件投影，不对应正式用户消息。 */
+  planImplementation?: PlanImplementationTarget
   /** 从原始输入记录投影的有序图片元数据，不对应 runs 表字段；无图片时可省略。 */
   attachments?: readonly import('./attachment.js').ImageAttachment[]
   /** 从原始输入 JSON 投影的有序引用快照，不对应 runs 表字段。 */

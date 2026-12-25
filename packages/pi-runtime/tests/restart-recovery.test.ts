@@ -319,6 +319,89 @@ function createRuntimeHarness(options: {
   }
 }
 
+describe('方案实施的原生输入与接续', () => {
+  const target = { planId: 'plan_abcd1234-1234-4567-8abc-0123456789ab', revision: 'a'.repeat(64) }
+
+  it.each([false, true])('原始 Pi 输入已落盘：%s；只在缺失时补齐，继续边界不会重发', async (persisted) => {
+    const { run, store, runtime } = createRuntimeHarness({ invokeTool: vi.fn(), runOverrides: { input: '', planImplementation: target } })
+    const internals = runtime as unknown as {
+      resolvePromptInput(current: Run, source?: Pick<Run, 'input'>): Promise<string>
+      prepareContinuationContext(manager: unknown, current: Run): Promise<string | undefined>
+    }
+    const prompt = await internals.resolvePromptInput(run)
+    expect(prompt).toContain(target.planId)
+    expect(prompt).toContain(target.revision)
+    expect(prompt).toContain('plan_get')
+    expect(await internals.resolvePromptInput(run, { input: '我自己的引导' })).toBe('我自己的引导')
+    const branch: unknown[] = [{ type: 'custom', customType: 'keiko.run', data: { runId: run.id } }]
+    const manager = {
+      getBranch: () => branch,
+      appendMessage: vi.fn((message: unknown) => { branch.push({ type: 'message', message }) }),
+      appendCustomEntry: vi.fn((customType: string, data: unknown) => { branch.push({ type: 'custom', customType, data }) }),
+    }
+    if (persisted) branch.push({ type: 'message', message: { role: 'user', content: '原生执行提示' } })
+    const saveMessageAtomic = vi.fn()
+    Object.assign(store, { saveMessageAtomic, getRunReopen: async () => ({ data: { kind: 'continue', idempotencyKey: 'resume-1' } }), getEvents: async () => [] })
+    const continuation = await internals.prepareContinuationContext(manager, run)
+    expect(continuation).toBeTruthy()
+    expect(manager.appendMessage).toHaveBeenCalledTimes(persisted ? 0 : 1)
+    if (!persisted) expect(manager.appendMessage).toHaveBeenCalledWith(expect.objectContaining({ role: 'user', content: [{ type: 'text', text: prompt }] }))
+    branch.push({ type: 'custom_message', customType: 'keiko.continuation', content: continuation })
+    await expect(internals.prepareContinuationContext(manager, run)).resolves.toBeUndefined()
+    expect(manager.appendMessage).toHaveBeenCalledTimes(persisted ? 0 : 1)
+    expect(run.input).toBe('')
+    expect(saveMessageAtomic).not.toHaveBeenCalled()
+  })
+
+  it('恢复时对齐已持久化的原生回答，只补交助手消息', async () => {
+    const { run, store, runtime } = createRuntimeHarness({ invokeTool: vi.fn(), runOverrides: { input: '', planImplementation: target } })
+    const internals = runtime as unknown as {
+      reconcilePersistedCompletion(manager: unknown, current: Run, toolNames: ReturnType<typeof createToolNameMap>): Promise<{ result: string } | null>
+    }
+    const saveMessageAtomic = vi.fn(async () => undefined)
+    Object.assign(store, { getMessagesByRun: async () => [], saveMessageAtomic })
+    const marker = { type: 'custom', customType: 'keiko.run', data: { runId: run.id } }
+    const input = { type: 'message', message: { role: 'user', content: '原生执行提示' } }
+    const answer = { id: 'entry_answer', type: 'message', timestamp: run.createdAt,
+      message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '实施完成' }] } }
+    const check = (branch: unknown[]) => internals.reconcilePersistedCompletion({ getBranch: () => branch }, run, createToolNameMap([]))
+    await expect(check([input, answer, marker])).resolves.toBeNull()
+    expect(saveMessageAtomic).not.toHaveBeenCalled()
+    await expect(check([marker, input, answer])).resolves.toEqual({ result: '实施完成' })
+    expect(saveMessageAtomic).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ role: 'assistant', content: '实施完成' }),
+      expect.objectContaining({ type: 'message.committed' }), { requireNative: true })
+  })
+
+  it('并发同键共享一次核版；修订变化后同键仍取原 Run，换目标或改发聊天必须冲突', async () => {
+    const { runtime, store, run } = createRuntimeHarness({ invokeTool: vi.fn(), runOverrides: { input: '', planImplementation: target } })
+    const session = makeSession({ mode: 'plan' })
+    const internals = runtime as unknown as {
+      options: { plans?: { get: () => Promise<{ id: string; revision: string }> } }
+      prepareAndCreateRun: (input: unknown, current: Session) => Promise<{ runId: string; sessionId: string; status: string }>
+    }
+    Object.assign(store, { getSession: async () => session })
+    Object.assign(runtime, { agents: { get: () => ({ id: session.agentId }) } })
+    const read = vi.fn(async () => ({ id: target.planId, revision: target.revision }))
+    internals.options.plans = { get: read }
+    const create = vi.spyOn(internals, 'prepareAndCreateRun').mockResolvedValue({ runId: run.id, sessionId: run.sessionId, status: 'pending' })
+    const input = { input: '', sessionId: session.id, execution: run.execution, planImplementation: target, idempotencyKey: 'once' }
+    read.mockRejectedValueOnce(Object.assign(new Error('计划不存在'), { code: 'PLAN_NOT_FOUND' }))
+    await expect(runtime.start(input)).rejects.toMatchObject({ code: 'PLAN_NOT_FOUND' })
+    await expect(runtime.start({ ...input, planImplementation: { ...target, revision: 'b'.repeat(64) } })).rejects.toMatchObject({ code: 'PLAN_VERSION_CONFLICT' })
+    expect(create).not.toHaveBeenCalled()
+    const results = await Promise.all([runtime.start(input), runtime.start(input)])
+    expect(results.map((result) => result.runId)).toEqual([run.id, run.id])
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(create.mock.calls[0]?.[1].mode).toBe('normal')
+    expect(session.mode).toBe('plan')
+    read.mockRejectedValue(new Error('计划已删除'))
+    await expect(runtime.start(input)).resolves.toMatchObject({ runId: run.id })
+    await expect(runtime.start({ ...input, planImplementation: { ...target, revision: 'b'.repeat(64) } })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' })
+    await expect(runtime.start({ ...input, planImplementation: undefined, input: '普通聊天' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' })
+    expect(read).toHaveBeenCalledTimes(3)
+  })
+})
+
 describe('ApprovalExpiryScheduler', () => {
   it('fires on deadline, honors cancel/stop/reset, and segments deadlines beyond 24 days', async () => {
     vi.useFakeTimers()

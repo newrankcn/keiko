@@ -24,7 +24,7 @@ function maskImage({ top, bottom }: { top: boolean; bottom: boolean }): string |
  * 限高滚动容器：内容超出后在容器内滚动，并用渐隐代替截断，提示下方仍有记录。
  *
  * 约束与边界：
- * - 滚动只发生在本容器内，`overscroll-contain` 阻止滚动传给外层对话列表；
+ * - 内容不足以滚动或已到达当前方向的边界时，由浏览器将滚动交给外层容器；
  * - 边界状态只在布尔值变化时更新，滚动过程中不每帧重渲染；
  * - 工具记录会持续追加、详情展开也会改变高度，因此用尺寸观察而不是挂载时测量一次；
  * - 未超出限高时不加遮罩，容器按内容自然高度显示。
@@ -52,7 +52,7 @@ export function ScrollFade({ children, className = '', contentClassName = '' }: 
   }, [])
   const mask = maskImage(edges)
   return <div ref={viewport} data-scroll-fade=""
-    className={`overflow-y-auto overscroll-contain [scrollbar-width:thin] ${className}`}
+    className={`overflow-y-auto [scrollbar-width:thin] ${className}`}
     style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined}>
     <div className={contentClassName}>{children}</div>
   </div>

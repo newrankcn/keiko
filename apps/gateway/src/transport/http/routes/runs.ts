@@ -7,8 +7,8 @@ import type {
   SessionStore,
   TaskRuntime,
 } from '@keiko/protocol'
-import { isRunTerminalStatus, parseSessionKey } from '@keiko/protocol'
-import { GATEWAY_ERROR_CODES, type RunEventPage } from '@keiko/protocol/gateway'
+import { isPlanImplementationTarget, isRunTerminalStatus, parseSessionKey } from '@keiko/protocol'
+import { GATEWAY_ERROR_CODES, type ImplementSessionPlanResponse, type RunEventPage } from '@keiko/protocol/gateway'
 import { principalHasPermission } from '../../../infrastructure/rbac/auth-service.js'
 import { isAllowedOrigin } from '../security.js'
 
@@ -18,6 +18,7 @@ export function registerRunRoutes(
   dependencies: {
     store: SessionStore
     runtime: TaskRuntime
+    plans?: import('@keiko/protocol').SessionPlanPort
     agentConfig?: AgentConfig
     agents?: AgentCatalog
   },
@@ -51,6 +52,47 @@ export function registerRunRoutes(
     for (const close of streams) close()
   })
 
+  /** 卡片动作与聊天使用同一本地执行和权限门禁，来源一律由宿主构造。 */
+  const localAdmission = async (request: FastifyRequest, sessionId: string) => {
+    const session = await store.getSession(sessionId)
+    if (!session) {
+      throw Object.assign(new Error(`Session not found: ${sessionId}`), {
+        code: 'SESSION_NOT_FOUND',
+      })
+    }
+    assertSessionFullAccessAllowed(request, session)
+    const sessionParts = parseSessionKey(session.sessionKey)
+    await store.assertSessionUsable(session.id)
+    if (sessionParts.kind !== 'local') {
+      throw Object.assign(new Error('HTTP clients cannot drive external channel Sessions'), {
+        code: 'SESSION_CHANNEL_MISMATCH',
+      })
+    }
+
+    const baseSessionKey = session.sessionKey
+    return { version: 1, runtimeKey: baseSessionKey, baseSessionKey, origin: { kind: 'local' } } as const
+  }
+
+  if (dependencies.plans) app.post<{ Params: { sessionId: string; planId: string } }>(
+    '/v1/sessions/:sessionId/plans/:planId/implement', { config: { requiredPermission: 'chat:write' } }, async (request, reply) => {
+      const { sessionId, planId } = request.params
+      const idempotencyKey = requireOperationKey(request)
+      const body = request.body as { expectedRevision?: unknown } | undefined
+      const target = { planId, revision: body?.expectedRevision }
+      if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 ||
+          !Object.hasOwn(body, 'expectedRevision') || !isPlanImplementationTarget(target)) {
+        throw Object.assign(new Error('实施需要合法的方案 ID 和 expectedRevision'), { code: 'INVALID_ARGUMENTS' })
+      }
+      const execution = await localAdmission(request, sessionId)
+      const allowFullAccess = Boolean(request.authPrincipal && principalHasPermission(request.authPrincipal, 'chat:full_access'))
+      // 读取与核版必须在 Runtime 幂等合并之后，避免重放已受理请求时误用新修订。
+      const run = await runtime.start({ sessionId, input: '', idempotencyKey, planImplementation: target, execution, allowFullAccess })
+      const session = await store.getSession(sessionId)
+      if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
+      return reply.status(202).send({ run, session } satisfies ImplementSessionPlanResponse)
+    },
+  )
+
   app.post('/v1/sessions/:sessionId/runs', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { sessionId } = request.params as { sessionId: string }
     const idempotencyKey = request.headers['idempotency-key'] as string
@@ -74,22 +116,7 @@ export function registerRunRoutes(
     const attachmentIds = parseImageAttachmentIds(body.attachmentIds)
     const references = parseContentReferences(body.references)
     if (!body.input.trim() && !attachmentIds.length && !references.length) throw Object.assign(new Error('请输入文字、添加图片或引用内容'), { code: 'INVALID_ARGUMENTS' })
-    const session = await store.getSession(sessionId)
-    if (!session) {
-      throw Object.assign(new Error(`Session not found: ${sessionId}`), {
-        code: 'SESSION_NOT_FOUND',
-      })
-    }
-    assertSessionFullAccessAllowed(request, session)
-    const sessionParts = parseSessionKey(session.sessionKey)
-    await store.assertSessionUsable(session.id)
-    if (sessionParts.kind !== 'local') {
-      throw Object.assign(new Error('HTTP clients cannot drive external channel Sessions'), {
-        code: 'SESSION_CHANNEL_MISMATCH',
-      })
-    }
-
-    const baseSessionKey = session.sessionKey
+    const execution = await localAdmission(request, sessionId)
     const runHandle = await runtime.start({
       sessionId,
       input: body.input,
@@ -97,12 +124,7 @@ export function registerRunRoutes(
       references,
       commandSpans: parseCommandSpans(body.input, body.commandSpans),
       idempotencyKey,
-      execution: {
-        version: 1,
-        runtimeKey: baseSessionKey,
-        baseSessionKey,
-        origin: { kind: 'local' },
-      },
+      execution,
     })
 
     reply.status(202).send({ run: runHandle })
@@ -318,7 +340,7 @@ function parseEventCursor(value: string | undefined): number {
   return cursor
 }
 
-/** 显式重开操作必须带独立幂等键，避免网络重试重复清理或执行。 */
+/** 实施、编辑和继续必须带幂等键，避免网络重试重复执行。 */
 function requireOperationKey(request: FastifyRequest): string {
   const key = request.headers['idempotency-key']
   if (typeof key !== 'string' || !key.trim()) throw Object.assign(new Error('Idempotency-Key header is required'), { code: 'MISSING_IDEMPOTENCY_KEY' })

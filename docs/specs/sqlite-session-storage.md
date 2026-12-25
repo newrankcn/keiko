@@ -139,7 +139,8 @@ Pi Entry 格式由当前存储契约校验，不执行历史格式转换；结�
 | --- | --- |
 | tool_invocations.event_id | 延迟外键，指向同 Session/Run 的原始 Assistant 声明；子调用继承父声明 |
 | run_events.tool_invocation_id | 专属正文及调用事件关联内部调用；共享 Assistant 为 NULL |
-| run.created.data.inputSourceRef | 原始用户输入行的规范十进制 ID 字符串 |
+| run.created.data.inputSourceRef | 普通提交的原始用户输入行的规范十进制 ID 字符串 |
+| run.created.data.planImplementation | 仅本地方案实施提供 `{ planId, revision }`，禁止同时携带 `inputRef` 或 `inputSourceRef`。创建事务不写初始 `keiko.host-message` 或 `message.committed(user)`；Pi 原生提示属于执行上下文，不是正式用户正文 |
 | tool.started.data.inputSourceRef | 实际参数正文引用，校验调用身份和参数结构 |
 | tool.finished.data.resultSourceRef | 完整工具结果正文引用；公开读取时投影 ToolResult |
 | message.committed.data.messageCommit.sourceRef | 正式消息正文引用；角色及工具身份与正文一致 |

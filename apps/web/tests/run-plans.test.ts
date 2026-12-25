@@ -112,6 +112,21 @@ describe('回复尾部的计划变更', () => {
     expect(collectRunPlanChanges(regenerated)).toEqual([])
   })
 
+  it('实施 Run 没有用户气泡或编辑入口，保留助手正文与继续入口', () => {
+    const view = makeRun('implementation', [], 'cancelled')
+    const html = renderToStaticMarkup(createElement(ConversationRun, {
+      view: { ...view, run: { ...view.run, input: '', planImplementation: { planId, revision: created.plan.revision } },
+        blocks: [{ type: 'text', id: 'text', text: '开始执行', provisional: false }] },
+      agentName: 'Keiko', hideApproval: true, onApprovalResolved: vi.fn(), onContinue: vi.fn(), onResend: vi.fn(), onOpenFile: vi.fn(), onOpenFileChange: vi.fn(),
+    }))
+    expect(html).toContain('开始执行')
+    expect(html).toContain('继续对话')
+    expect(html).not.toContain('编辑消息')
+    expect(html).not.toContain('data-reference-source=""')
+    expect(html).not.toContain(planId)
+    expect(html).not.toContain(created.plan.revision)
+  })
+
   it('在回复正文之后渲染卡片，只读回复仍可预览，但不能实施', () => {
     const view = makeRun('read-only', [makeWrite('write', 1, created)])
     const html = renderToStaticMarkup(createElement(ConversationRun, {

@@ -359,6 +359,67 @@ describe('Agent 库查询索引迁移与长会话存储优化', () => {
     expect(afterDelete.toolNames).toEqual([])
   })
 
+  it('方案实施与模式同事务受理，刷新后没有初始用户提交，仍能继续但不能整轮编辑', async () => {
+    const { agentDb, facade, content } = createMemoryStoreFixture()
+    const session = await createTestSession(facade, 'sess-plan-implementation')
+    const planImplementation = { planId: 'plan_abcdef01-1234-4567-8abc-0123456789ab', revision: 'c'.repeat(64) }
+    const config = { ...buildConfig(session), sessionMode: 'normal' as const }
+    const runId = 'run_implement'
+    const createdAt = '2026-02-01T00:00:00.000Z'
+    const run: Run = {
+      id: runId,
+      sessionId: session.id,
+      agentId: session.agentId,
+      input: '', planImplementation,
+      status: 'running',
+      modelTurns: 0,
+      execution: config.execution,
+      createdAt,
+      updatedAt: createdAt,
+      result: null,
+      errorReason: null,
+    }
+    const createdEvent: RunEvent = { runId, seq: 1, type: 'run.created', timestamp: createdAt,
+      data: { runId, sessionId: session.id, planImplementation } }
+    const create = () => facade.createRunAtomic({ run, config, createdEvent })
+    const prior = await createRun(facade, session, 'run-plan', session.createdAt, '/plan')
+    const before = await facade.getSession(session.id)
+    await expect(create()).rejects.toMatchObject({ code: 'WORKSPACE_BUSY' })
+    expect(await facade.getSession(session.id)).toMatchObject({ mode: 'plan', revision: before!.revision })
+    await facade.transitionRunStatus({ runId: prior.id, fromStatuses: ['running'], toStatus: 'completed',
+      event: { runId: prior.id, seq: 0, type: 'run.completed', timestamp: prior.createdAt, data: { result: 'ok' } } })
+    const baseline = await facade.captureHistoryBaseline(session.agentId)
+    await expect(facade.createRunAtomic({ run, config, createdEvent: { ...createdEvent,
+      data: { runId, sessionId: 'other-session', planImplementation } } }))
+      .rejects.toMatchObject({ code: 'STORAGE_CONSISTENCY_ERROR' })
+    expect(await facade.getSession(session.id)).toMatchObject({ mode: 'plan', revision: before!.revision })
+    expect(await facade.getRun(run.id)).toBeNull()
+    await create()
+    expect(await facade.getSession(session.id)).toMatchObject({ mode: 'normal', title: null, revision: String(Number(before!.revision) + 1) })
+    expect(await facade.getRun(run.id)).toMatchObject({ input: '', planImplementation })
+    expect((await facade.getConversationSnapshot(session.id))?.runs.at(-1)).toMatchObject({ run: { input: '', planImplementation }, messages: [] })
+    expect((await facade.getSessionEvents(session.id)).filter((event) => event.runId === run.id)).toEqual([
+      expect.objectContaining({ type: 'run.created', data: expect.objectContaining({ planImplementation }) }),
+    ])
+    const manager = await content.open(session, '/agent', runId)
+    try {
+      manager.appendCustomEntry('keiko.run', { runId })
+      manager.appendMessage({ role: 'user', content: '仅供模型的实施提示', timestamp: Date.parse(createdAt) })
+      await facade.appendEvent({ runId, seq: 0, type: 'model.request_started', timestamp: createdAt,
+        data: { modelAttemptId: 'attempt-implementation', turn: 1 } })
+    } finally { content.detach(session.id) }
+    expect(agentDb.prepare("SELECT 1 FROM run_events WHERE run_id = ? AND type = 'pi.message'").get(runId)).toBeTruthy()
+    expect(await facade.getMessagesByRun(run.id)).toEqual([])
+    await facade.transitionRunStatus({ runId, fromStatuses: ['running'], toStatus: 'cancelled',
+      event: { runId, seq: 0, type: 'run.cancelled', timestamp: createdAt, data: { reason: 'USER_CANCELLED' } } })
+    expect(await facade.historyNewUsers({ agentId: session.agentId, after: baseline.sessions, excludedRunIds: [], limit: 8 })).toEqual([])
+    await expect(facade.reopenRunAtomic({ runId, config, input: { kind: 'edit', input: '覆盖', idempotencyKey: 'edit-1' } }))
+      .rejects.toMatchObject({ code: 'MESSAGE_EDIT_CONFLICT' })
+    await expect(facade.reopenRunAtomic({ runId, config, input: { kind: 'continue', idempotencyKey: 'continue-1' } }))
+      .resolves.toMatchObject({ changed: true, run: { id: run.id, input: '', planImplementation } })
+    expect(await facade.getMessagesByRun(run.id)).toEqual([])
+  })
+
   it('从同一原文记录投影行内标签，支持位置编辑与清除', async () => {
     const { facade } = createMemoryStoreFixture()
     const session = await createTestSession(facade, 'sess-inline')

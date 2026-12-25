@@ -31,6 +31,7 @@ import {
   restoreChannelRoute,
   classifyInput, parseCommandSpans, editCommandSpans,
   isPlanModeOnlyRun,
+  isPlanImplementationTarget,
   isSessionMode,
   isAccessMode,
   DEFAULT_SESSION_ROUTING_SETTINGS,
@@ -683,11 +684,11 @@ export class SqliteAgentStore {
     })()
   }
 
-  /** 原始输入写入同库 Pi Entry；单活跃占用、渠道绑定和消息引用在本 Agent 事务提交。 */
+  /** 原始输入或方案目标与 Run 同事务提交；实施可同时退出计划模式，但不提交初始聊天消息。 */
   async createRunAtomic(params: {
     run: Run
     config: import('@keiko/protocol').RunExecutionConfig
-    userMessage: Message
+    userMessage?: Message
     createdEvent: RunEvent
     inputRevision?: number
   }, admission: {
@@ -699,16 +700,25 @@ export class SqliteAgentStore {
     mcp: false, channel: false,
   }): Promise<Run> {
     const { run, userMessage, createdEvent } = params
-    const inputRef = (createdEvent.data as RunCreatedEventData).inputRef
-    if (
-      normalizeAgentId(run.agentId) !== this.agentId ||
-      userMessage.runId !== run.id || userMessage.sessionId !== run.sessionId || userMessage.role !== 'user' ||
-      userMessage.content !== run.input ||
-      JSON.stringify(userMessage.references ?? []) !== JSON.stringify(run.references ?? []) ||
-      JSON.stringify(userMessage.commandSpans ?? []) !== JSON.stringify(run.commandSpans ?? []) ||
-      JSON.stringify(userMessage.attachments ?? []) !== JSON.stringify(run.attachments ?? []) ||
-      createdEvent.runId !== run.id || createdEvent.type !== 'run.created'
-    ) throw storageConflict('Run creation facts do not share one Agent and Run', 'INVALID_ARGUMENTS')
+    const data = createdEvent.data as RunCreatedEventData
+    const inputRef = data.inputRef
+    if (normalizeAgentId(run.agentId) !== this.agentId || createdEvent.runId !== run.id || createdEvent.type !== 'run.created' ||
+        data.inputSourceRef !== undefined || !isDeepStrictEqual(data.planImplementation, run.planImplementation)) {
+      throw storageConflict('Run creation facts do not share one Agent and Run', 'INVALID_ARGUMENTS')
+    }
+    if (run.planImplementation !== undefined) {
+      if (!isPlanImplementationTarget(run.planImplementation) || run.execution.origin.kind !== 'local' || run.input !== '' ||
+          userMessage !== undefined || inputRef !== undefined || params.inputRevision !== undefined ||
+          run.references?.length || run.commandSpans?.length || run.attachments?.length || params.config.sessionMode !== 'normal') {
+        throw storageConflict('方案实施只能由本地卡片发起，不能携带消息', 'INVALID_ARGUMENTS')
+      }
+    } else if (!userMessage || userMessage.runId !== run.id || userMessage.sessionId !== run.sessionId || userMessage.role !== 'user' ||
+        userMessage.content !== run.input ||
+        JSON.stringify(userMessage.references ?? []) !== JSON.stringify(run.references ?? []) ||
+        JSON.stringify(userMessage.commandSpans ?? []) !== JSON.stringify(run.commandSpans ?? []) ||
+        JSON.stringify(userMessage.attachments ?? []) !== JSON.stringify(run.attachments ?? [])) {
+      throw storageConflict('Run creation requires the original user message', 'INVALID_ARGUMENTS')
+    }
 
     parseContentReferences(run.references)
     parseCommandSpans(run.input, run.commandSpans)
@@ -758,7 +768,12 @@ export class SqliteAgentStore {
         inArray(runs.status, [...ACTIVE_RUN_STATUSES]),
       )).get()
       if (active) throw storageConflict(`Session ${run.sessionId} is busy`, 'WORKSPACE_BUSY')
-      if (params.config.sessionMode !== undefined) {
+      if (run.planImplementation) {
+        // 与创建同事务切换；忙碌、目录或其他准入失败不得提前退出计划模式。
+        if (session.status !== 'active') throw storageConflict('仅活动本地会话可以实施方案', 'INVALID_ARGUMENTS')
+        if (session.mode === 'plan') transaction.update(sessions).set({ mode: 'normal', version: session.version + 1 })
+          .where(eq(sessions.id, run.sessionId)).run()
+      } else if (params.config.sessionMode !== undefined) {
         const planCommand = classifyInput(run.input, run.commandSpans).plan
         const mode = planCommand ? 'plan' : session.mode
         if (!isSessionMode(params.config.sessionMode) || mode !== params.config.sessionMode) {
@@ -773,7 +788,7 @@ export class SqliteAgentStore {
           eq(runs.sessionId, run.sessionId),
         )).all().some((candidate) => {
           const source = this.readRunInputContent(candidate, transaction as unknown as AgentDatabase, contents)
-          return classifyInput(source.content, source.commandSpans).control !== '/plan'
+          return !source.planImplementation && classifyInput(source.input, source.commandSpans).control !== '/plan'
         })
         if (!previousInput) {
           const autoTitle = normalizeSessionTitle(run.input, 40)
@@ -787,7 +802,8 @@ export class SqliteAgentStore {
         }
       }
       const { execution: _derivedSource, input: _derivedInput, attachments: _derivedAttachments,
-        references: _derivedReferences, commandSpans: _derivedSpans, modelTurns: _derivedModelTurns, ...storedRun } = run
+        references: _derivedReferences, commandSpans: _derivedSpans, planImplementation: _derivedPlan,
+        modelTurns: _derivedModelTurns, ...storedRun } = run
       transaction.insert(runs).values(storedRun).run()
       if (execution.origin.kind === 'channel') {
         const source = this.sqlite.prepare(`SELECT ${inboxColumns} FROM channel_inbox_messages i WHERE i.id = ?`)
@@ -804,9 +820,13 @@ export class SqliteAgentStore {
           .get(attachment.id, run.sessionId) as { metadata: string } | undefined
         if (!row || !isDeepStrictEqual(JSON.parse(row.metadata), attachment)) throw storageConflict('图片不属于当前会话或尚未就绪', 'ATTACHMENT_INVALID')
       }
+      // 实施目标仅存在于创建事件。没有原始正文或正式首条消息，后续真实引导仍照常提交。
+      if (!userMessage) {
+        this.insertEvent(createdEvent, transaction as unknown as AgentDatabase)
+        return run
+      }
       // 原始提交复用正文存储；仅在事件中保存引用，Pi 提示词展开不会覆盖原文。
       const inputSourceRef = this.content.persist(mapSession(session), userMessage, [], false)
-      const data = createdEvent.data && typeof createdEvent.data === 'object' ? createdEvent.data : {}
       const eventWithInput: RunEvent = { ...createdEvent, data: { ...data, inputSourceRef } }
       this.insertEvent(eventWithInput, transaction as unknown as AgentDatabase)
       const committed = this.withMessageCommit({ runId: run.id, seq: 0, type: 'message.committed', timestamp: userMessage.createdAt,
@@ -847,6 +867,9 @@ export class SqliteAgentStore {
         .orderBy(desc(sql`${runs}.rowid`)).get()
       const session = transaction.select().from(sessions).where(eq(sessions.id, run.sessionId)).get()
       if (!session || this.isExpired(session)) throw storageConflict('Session history has expired', 'SESSION_EXPIRED')
+      if (run.planImplementation && (params.input.kind === 'edit' || session.mode !== 'normal')) {
+        throw storageConflict('实施任务无可编辑正文，只能在普通模式下继续', conflict)
+      }
       if (last?.id !== run.id || run.execution.origin.kind !== 'local' || !isRunTerminalStatus(run.status) ||
           (params.input.kind === 'continue' && (run.status === 'completed' || run.input.trim() === '/compact' || isPlanModeOnlyRun(run)))) {
         throw storageConflict('Only the last eligible local Run can be reopened', conflict)
@@ -2141,10 +2164,9 @@ export class SqliteAgentStore {
       }
 
       const created = createdByRun.get(row.id)
-      const reference = created?.inputSourceRef
-      const input = reference ? contents.get(reference) : undefined
-      if (!input || input.runId !== row.id || input.role !== 'user') {
-        throw storageConflict('Run input is missing from conversation storage', 'STORAGE_CONSISTENCY_ERROR')
+      const input = projectRunInput(row, created, contents)
+      if (input.planImplementation && sessionKind !== 'local') {
+        throw storageConflict('Implementation must belong to a local Session', 'STORAGE_CONSISTENCY_ERROR')
       }
 
       const inputRef = created?.inputRef
@@ -2173,10 +2195,7 @@ export class SqliteAgentStore {
       return {
         ...mapRun(row, this.agentId),
         modelTurns,
-        input: input.content,
-        ...(input.attachments?.length ? { attachments: input.attachments } : {}),
-        ...(input.references?.length ? { references: input.references } : {}),
-        ...(input.commandSpans?.length ? { commandSpans: input.commandSpans } : {}),
+        ...input,
         execution,
         result,
         ...(policy ? { effectiveAccessPolicy: policy } : {}),
@@ -2210,14 +2229,15 @@ export class SqliteAgentStore {
       errorDetails = (failed?.data as RunFailedEventData | undefined)?.errorDetails
     }
     const input = this.readRunInputContent(row, database, contents)
+    const execution = this.readRunExecution(row, database)
+    if (input.planImplementation && execution.origin.kind !== 'local') {
+      throw storageConflict('Implementation must belong to a local Session', 'STORAGE_CONSISTENCY_ERROR')
+    }
     return {
       ...mapRun(row, this.agentId),
       modelTurns,
-      input: input.content,
-      ...(input.attachments?.length ? { attachments: input.attachments } : {}),
-      ...(input.references?.length ? { references: input.references } : {}),
-      ...(input.commandSpans?.length ? { commandSpans: input.commandSpans } : {}),
-      execution: this.readRunExecution(row, database),
+      ...input,
+      execution,
       result,
       ...(policy ? { effectiveAccessPolicy: policy } : {}),
       ...(errorDetails ? { errorDetails } : {}),
@@ -2225,17 +2245,12 @@ export class SqliteAgentStore {
   }
 
 
-  /** 原文、附件和引用从同一提交记录读取，避免将展示投影写入 Run 表。 */
-  private readRunInputContent(row: RunRow, database: AgentDatabase, contents?: ContentIndex): ConversationContent {
+  /** 原文与方案目标均从创建事件还原，不将展示投影写入 Run 表。 */
+  private readRunInputContent(row: RunRow, database: AgentDatabase, contents?: ContentIndex) {
     const event = database.select({ data: runEvents.data }).from(runEvents).where(and(
       this.eventRunScope(row.id), eq(runEvents.type, 'run.created'),
     )).orderBy(asc(runEvents.seq)).get()
-    const reference = (event?.data as RunCreatedEventData | undefined)?.inputSourceRef
-    const content = reference ? (contents ?? this.readContentIndex(row.sessionId, database)).get(reference) : undefined
-    if (!content || content.runId !== row.id || content.role !== 'user') {
-      throw storageConflict('Run input is missing from conversation storage', 'STORAGE_CONSISTENCY_ERROR')
-    }
-    return content
+    return projectRunInput(row, event?.data as RunCreatedEventData | undefined, contents ?? this.readContentIndex(row.sessionId, database))
   }
 
   /** 查询期间仅按命中引用读取正文，局部结果随本次调用释放，不建立整会话缓存。 */
@@ -2490,7 +2505,27 @@ function mapSession(row: typeof sessions.$inferSelect): Session {
   }
 }
 
-function mapRun(row: RunRow, agentId: string): Omit<Run, 'result' | 'execution' | 'input' | 'attachments' | 'references' | 'commandSpans' | 'modelTurns'> {
+/** 单轮与批量快照共用互斥校验；不能将普通消息引用损坏降级为空输入任务。 */
+function projectRunInput(row: RunRow, created: RunCreatedEventData | undefined, contents: ContentIndex):
+    Pick<Run, 'input' | 'planImplementation' | 'attachments' | 'references' | 'commandSpans'> {
+  if (created?.planImplementation !== undefined) {
+    if (!isPlanImplementationTarget(created.planImplementation) || created.runId !== row.id || created.sessionId !== row.sessionId ||
+        created.inputSourceRef !== undefined || created.inputRef !== undefined) {
+      throw storageConflict('Invalid plan implementation target', 'STORAGE_CONSISTENCY_ERROR')
+    }
+    return { input: '', planImplementation: created.planImplementation }
+  }
+  const content = created?.inputSourceRef ? contents.get(created.inputSourceRef) : undefined
+  if (!content || content.runId !== row.id || content.role !== 'user') {
+    throw storageConflict('Run input is missing from conversation storage', 'STORAGE_CONSISTENCY_ERROR')
+  }
+  return { input: content.content,
+    ...(content.attachments?.length ? { attachments: content.attachments } : {}),
+    ...(content.references?.length ? { references: content.references } : {}),
+    ...(content.commandSpans?.length ? { commandSpans: content.commandSpans } : {}) }
+}
+
+function mapRun(row: RunRow, agentId: string): Omit<Run, 'result' | 'execution' | 'input' | 'planImplementation' | 'attachments' | 'references' | 'commandSpans' | 'modelTurns'> {
   return {
     id: row.id,
     sessionId: row.sessionId,

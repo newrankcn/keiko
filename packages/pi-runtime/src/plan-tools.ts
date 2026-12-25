@@ -30,7 +30,13 @@ export function createPlanTools(plans: SessionPlanPort, store: SessionStore, cha
         parameters: { type: 'object', properties: { planId: planIdSchema }, required: ['planId'], additionalProperties: false },
       },
       async execute(input, context) {
-        const output = await plans.get(context.sessionId!, (input as { planId: string }).planId, createGuard(store, channels, context, 'plan_get'))
+        const planId = (input as { planId: string }).planId
+        const guard = createGuard(store, channels, context, 'plan_get')
+        const output = await plans.get(context.sessionId!, planId, guard)
+        // 文件可能在准入后变化，不将新修订作为本次授权的正文交给模型。
+        if (guard.target?.planId === planId && output.revision !== guard.target.revision) {
+          throw failure('PLAN_VERSION_CONFLICT', '目标方案已变化，停止实施并说明，不能改用其他修订')
+        }
         return result(context, output)
       },
     },
@@ -64,9 +70,9 @@ export function createPlanTools(plans: SessionPlanPort, store: SessionStore, cha
 }
 
 /** 在宿主文件队列内核对持久 Run、Session 和渠道来源，不信任模型提供的会话身份。 */
-function createGuard(store: SessionStore, channels: ChannelMessageStore, context: ToolContext, toolName: string): PlanOperationGuard {
+function createGuard(store: SessionStore, channels: ChannelMessageStore, context: ToolContext, toolName: string) {
   if (!context.agentId || !context.runId || !context.sessionId) throw failure('INVALID_ARGUMENTS', '计划工具缺少受信执行归属')
-  return {
+  const guard: PlanOperationGuard & { target?: import('@keiko/protocol').PlanImplementationTarget } = {
     signal: context.signal, deadline: context.deadline, maxOutputBytes: context.maxOutputBytes,
     async validate() {
       const run = await store.getRun(context.runId!)
@@ -79,6 +85,10 @@ function createGuard(store: SessionStore, channels: ChannelMessageStore, context
       if (!session || session.agentId !== context.agentId) throw failure('TOOL_CANCELLED', '原会话不存在或归属不符')
       await store.assertSessionUsable(run.sessionId)
       assertRunExecutionSessionBinding(run.execution, session)
+      if (run.planImplementation) {
+        if (session.mode !== 'normal') throw failure('PLAN_FORBIDDEN', '仅普通模式可以实施方案')
+        guard.target = run.planImplementation
+      }
       const execution = run.execution
       if (execution.origin.kind === 'channel') {
         const inbound = await channels.getInboundByRunId(run.id)
@@ -90,6 +100,7 @@ function createGuard(store: SessionStore, channels: ChannelMessageStore, context
       }
     },
   }
+  return guard
 }
 function result(context: ToolContext, output: unknown) {
   return { toolCallId: context.toolCallId, status: 'succeeded' as const, output: JSON.stringify(output), isTruncated: false, durationMs: 0 }

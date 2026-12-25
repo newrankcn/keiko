@@ -1,6 +1,6 @@
 import { sessionPlanHref, type Session, type SessionPlanSummary } from '@keiko/protocol/domain'
 import { describe, expect, it, vi } from 'vitest'
-import { preparePlanImplementation } from '../src/models/conversation/plan-implementation.js'
+import { submitPlanImplementation, type PlanImplementationRequest } from '../src/models/conversation/plan-implementation.js'
 
 const timestamp = '2026-01-01T00:00:00.000Z'
 const session: Session = {
@@ -13,82 +13,77 @@ const plan: SessionPlanSummary = {
   id: planId, title: '最新方案', fileName: '方案-abc123.md', revision: 'a'.repeat(64), createdAt: timestamp,
   updatedAt: timestamp, href: sessionPlanHref(session.id, planId),
 }
+const accepted = { session: normal, run: { runId: 'run_1', sessionId: session.id, status: 'pending' as const } }
 
-type Preparation = Parameters<typeof preparePlanImplementation>[3]
+type Actions = Parameters<typeof submitPlanImplementation>[3]
 
-function preparation(current = session) {
-  return {
-    assertAvailable: vi.fn<Preparation['assertAvailable']>(),
-    readPlan: vi.fn<Preparation['readPlan']>().mockResolvedValue(plan),
-    readSession: vi.fn<Preparation['readSession']>().mockResolvedValue({ session: current, activeRunId: null, capabilities: { canStartRun: true } }),
-    exitPlanMode: vi.fn<Preparation['exitPlanMode']>().mockResolvedValue(normal),
-    onModeChanged: vi.fn<Preparation['onModeChanged']>(),
+function setup() {
+  const retries = new Map<string, PlanImplementationRequest>()
+  const actions = {
+    assertAvailable: vi.fn<Actions['assertAvailable']>(),
+    readPlan: vi.fn<Actions['readPlan']>().mockResolvedValue(plan),
+    readSession: vi.fn<Actions['readSession']>().mockResolvedValue({ session, activeRunId: null, capabilities: { canStartRun: true } }),
+    newKey: vi.fn<Actions['newKey']>().mockReturnValue('desktop_once'),
+    dispatch: vi.fn<Actions['dispatch']>().mockResolvedValue(accepted),
   }
+  return { ...actions, retries, submit: () => submitPlanImplementation(session.id, planId, retries, actions) }
 }
 
-describe('直接实施前的方案与会话校验', () => {
-  it('按方案稳定 ID 读取当前修订，获知退出计划模式成功后才返回实施消息', async () => {
-    const deps = preparation()
-    const input = await preparePlanImplementation(session.id, planId, undefined, deps)
-
-    expect(deps.readPlan).toHaveBeenCalledExactlyOnceWith(session.id, planId)
-    expect(deps.readSession).toHaveBeenCalledExactlyOnceWith(session.id)
-    expect(deps.exitPlanMode).toHaveBeenCalledExactlyOnceWith(session.id, session.revision)
-    expect(deps.onModeChanged).toHaveBeenCalledExactlyOnceWith(normal)
-    expect(input).toContain(planId)
-    expect(input).toContain(`revision 为 ${plan.revision}`)
-    expect(input).toContain('修订匹配时实施，否则停止')
+describe('实施卡片不发送聊天消息', () => {
+  it('只提交目标和原请求键，由同一受理回执更新模式并定位 Run', async () => {
+    const h = setup()
+    await expect(h.submit()).resolves.toEqual(accepted)
+    expect(h.dispatch).toHaveBeenCalledExactlyOnceWith({ sessionId: session.id, planId, revision: plan.revision, key: 'desktop_once' })
+    expect(h.retries.size).toBe(0)
   })
 
-  it('普通模式跳过切换；结果未知的重试保留原输入和修订', async () => {
-    const deps = preparation(normal)
-    const original = `请实施方案 ${planId}，修订为 ${'b'.repeat(64)}。`
-    await expect(preparePlanImplementation(session.id, planId, original, deps)).resolves.toBe(original)
-    expect(deps.readSession).toHaveBeenCalledExactlyOnceWith(session.id)
-    expect(deps.readPlan).not.toHaveBeenCalled()
-    expect(deps.exitPlanMode).not.toHaveBeenCalled()
-    expect(deps.onModeChanged).not.toHaveBeenCalled()
+  it('结果未知不自动重试；显式重试不更换目标、修订或幂等键', async () => {
+    const h = setup()
+    h.dispatch.mockRejectedValueOnce(new Error('断线'))
+    await expect(h.submit()).rejects.toThrow('未收到实施确认')
+    expect(h.dispatch).toHaveBeenCalledTimes(1)
+    h.readPlan.mockResolvedValue({ ...plan, revision: 'b'.repeat(64) })
+    await expect(h.submit()).resolves.toEqual(accepted)
+    expect(h.dispatch.mock.calls[1]).toEqual(h.dispatch.mock.calls[0])
+    expect(h.readPlan).toHaveBeenCalledTimes(1)
+    expect(h.newKey).toHaveBeenCalledTimes(1)
+    expect(h.retries.size).toBe(0)
+  })
+
+  it('明确的修订冲突丢弃过期请求，下次点击重新读取', async () => {
+    const h = setup()
+    h.dispatch.mockRejectedValueOnce(Object.assign(new Error('修订冲突'), { status: 409 }))
+    await expect(h.submit()).rejects.toThrow('修订冲突')
+    expect(h.retries.size).toBe(0)
+    h.readPlan.mockResolvedValue({ ...plan, revision: 'b'.repeat(64) })
+    h.newKey.mockReturnValue('desktop_new')
+    await h.submit()
+    expect(h.dispatch).toHaveBeenLastCalledWith({ sessionId: session.id, planId, revision: 'b'.repeat(64), key: 'desktop_new' })
   })
 
   it.each([
     { activeRunId: 'run_busy', capabilities: { canStartRun: true } },
     { activeRunId: null, capabilities: { canStartRun: false } },
-    { activeRunId: null, capabilities: { canStartRun: false, canQueueWebInput: true } },
-  ])('有活动任务或不允许直接发送时不切换模式：%j', async (availability) => {
-    const deps = preparation()
-    deps.readSession.mockResolvedValueOnce({ session, ...availability })
-    await expect(preparePlanImplementation(session.id, planId, undefined, deps)).rejects.toThrow('无法直接发起实施')
-    expect(deps.exitPlanMode).not.toHaveBeenCalled()
+    { activeRunId: null, capabilities: { canStartRun: true, canQueueWebInput: true } },
+  ])('忙碌、渠道或只读会话不提交：%j', async (availability) => {
+    const h = setup()
+    h.readSession.mockResolvedValueOnce({ session, ...availability })
+    await expect(h.submit()).rejects.toThrow('无法直接发起实施')
+    expect(h.dispatch).not.toHaveBeenCalled()
   })
 
-  it('计划读取失败或切换冲突时不返回可发送的实施消息', async () => {
-    const deps = preparation()
-    deps.readPlan.mockRejectedValueOnce(new Error('方案已不存在'))
-    await expect(preparePlanImplementation(session.id, planId, undefined, deps)).rejects.toThrow('方案已不存在')
-    expect(deps.exitPlanMode).not.toHaveBeenCalled()
-
-    deps.exitPlanMode.mockRejectedValueOnce(new Error('会话修订冲突'))
-    await expect(preparePlanImplementation(session.id, planId, undefined, deps)).rejects.toThrow('会话修订冲突')
-    expect(deps.onModeChanged).not.toHaveBeenCalled()
-  })
-
-  it('切换会话或会话开始运行后，不继续执行下一项操作', async () => {
-    const deps = preparation()
+  it('读取失败、归属不符或导航切换时不提交', async () => {
+    const h = setup()
+    h.readPlan.mockRejectedValueOnce(new Error('方案已不存在'))
+    await expect(h.submit()).rejects.toThrow('方案已不存在')
+    h.readPlan.mockResolvedValueOnce({ ...plan, href: sessionPlanHref('other', planId) })
+    await expect(h.submit()).rejects.toThrow('方案的修订')
     let available = true
-    deps.assertAvailable.mockImplementation(() => {
-      if (!available) throw new Error('原会话已切换或变忙')
-    })
-    const reading = preparePlanImplementation(session.id, planId, undefined, deps)
+    h.assertAvailable.mockImplementation(() => { if (!available) throw new Error('会话已切换') })
+    const reading = h.submit()
     available = false
-    await expect(reading).rejects.toThrow('原会话已切换或变忙')
-    expect(deps.exitPlanMode).not.toHaveBeenCalled()
-
-    available = true
-    deps.exitPlanMode.mockImplementationOnce(() => {
-      available = false
-      return Promise.resolve(normal)
-    })
-    await expect(preparePlanImplementation(session.id, planId, undefined, deps)).rejects.toThrow('原会话已切换或变忙')
-    expect(deps.onModeChanged).toHaveBeenCalledExactlyOnceWith(normal)
+    await expect(reading).rejects.toThrow('会话已切换')
+    expect(h.dispatch).not.toHaveBeenCalled()
+    expect(h.retries.size).toBe(0)
   })
 })

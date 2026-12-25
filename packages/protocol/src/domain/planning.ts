@@ -33,6 +33,20 @@ export interface SessionPlanDocument extends SessionPlanSummary {
   content: string
 }
 
+/** 执行入口固定当前会话的方案身份和修订；不是用户聊天正文。 */
+export interface PlanImplementationTarget {
+  planId: string
+  revision: string
+}
+
+/** 校验实施请求和持久化目标；不从文字或链接推断执行来源。 */
+export function isPlanImplementationTarget(value: unknown): value is PlanImplementationTarget {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const target = value as Partial<PlanImplementationTarget>
+  return Object.keys(value).length === 2 && Object.hasOwn(value, 'planId') && Object.hasOwn(value, 'revision') &&
+    isSessionPlanId(target.planId) && typeof target.revision === 'string' && /^[a-f0-9]{64}$/.test(target.revision)
+}
+
 /** 新建时两个字段均为 null；更新时必须使用最新完整读取的 ID 和 revision。 */
 export interface WriteSessionPlanInput {
   planId: string | null

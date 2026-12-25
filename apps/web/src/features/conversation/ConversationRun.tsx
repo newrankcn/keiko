@@ -47,7 +47,7 @@ function formatLocalTime(timestamp: string): string {
 const ReasoningTrace = memo(function ReasoningTrace({ text }: { text: string }) {
   const [open, setOpen] = useState(false)
   return <Trace label="思考摘要" icon={BookOpen} open={open} onOpenChange={setOpen} contentClassName="py-1 pl-5">
-    {open && <div className="max-h-[30rem] overflow-y-auto overscroll-contain whitespace-pre-wrap break-words border-l-2 border-border pl-3 leading-6">{text}</div>}
+    {open && <div className="max-h-[30rem] overflow-y-auto whitespace-pre-wrap break-words border-l-2 border-border pl-3 leading-6">{text}</div>}
   </Trace>
 })
 
@@ -223,7 +223,7 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
     try { await onContinue(run) } finally { continuePending.current = false; setContinuing(false) }
   }
   const userMessages = useMemo(() => view.messages.filter((message) => message.role === 'user'), [view.messages])
-  const containsSteering = userMessages.length > 1
+  const containsSteering = userMessages.length > 1 || Boolean(run.planImplementation)
   const inlineUsers = containsSteering ? new Set(view.blocks.flatMap((block) => block.type === 'user' ? [block.messageId] : [])) : null
   const users = inlineUsers ? userMessages.filter((message) => !inlineUsers.has(message.id)) : userMessages
   const isGenerating = run.status === 'pending' || run.status === 'running' || run.status === 'cancelling'

@@ -20,6 +20,7 @@ import {
   prepareGatewayConnection,
   isGatewayAuthenticationError,
   isManagedBrowserAvailable,
+  isPlanImplementationAvailable,
   isTerminalAvailable,
   listModelProviders,
 } from '../../models/gateway/api.js'
@@ -691,7 +692,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   // 实施不入队：需要已加载、可直接发送且没有在途输入的本地会话。
   const queueInputs = channelQueue || hasQueuedInputs || Boolean(inputQueue.snapshot?.activeRunId) ||
     Boolean(activeRun && !isRunTerminalStatus(activeRun.status))
-  const canImplementPlan = Boolean(currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun &&
+  const canImplementPlan = Boolean(isPlanImplementationAvailable() && currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun &&
     canWriteChat && isGatewayHealthy && !currentSessionExpired &&
     (canFullAccess || (currentSession.permissionMode ?? effectiveAgent?.accessMode) !== 'full') &&
     inputQueue.snapshot?.sessionId === currentSession.id && !inputQueue.error && !queueInputs && !conversation.isLoading && !conversation.error &&

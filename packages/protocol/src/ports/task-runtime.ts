@@ -2,6 +2,7 @@ import type { RunAccessPolicy, RunCancelReason, RunExecutionConfig, RunExecution
 import type { SkillResourceDescription } from '../domain/skill.js'
 import type { ModelRequestFinishedEventData } from '../domain/event.js'
 import type { RunAccessControl } from './access-policy.js'
+import type { PlanImplementationTarget } from '../domain/planning.js'
 
 /** 创建并启动一次 Run 所需的稳定输入。 */
 export interface StartRunInput {
@@ -13,6 +14,10 @@ export interface StartRunInput {
   /** 持久队列在执行容量已满时要求立即拒绝，不能创建空悬 pending Run。 */
   requireImmediateCapacity?: boolean
   input: string
+  /** 仅可信宿主通过方案实施入口提供；有目标时原文为空且不能携带聊天载荷。 */
+  planImplementation?: PlanImplementationTarget
+  /** 显式为 false 时，仅允许以 Auto 准入；宿主用于防止 Full 权限在配置准备期间变化。 */
+  allowFullAccess?: boolean
   /** 已上传到同一会话的有序图片 ID；与文本共同参与幂等判断。 */
   attachmentIds?: readonly string[]
   /** 用户提交的有序引用快照，与正文共同参与幂等判断。 */

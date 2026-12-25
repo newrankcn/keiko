@@ -8,6 +8,7 @@ import type {
 } from './session.js'
 import type { ApprovalDecision } from './approval.js'
 import type { RunQuestion } from './question.js'
+import type { PlanImplementationTarget } from './planning.js'
 import type { SessionTaskGroup, TaskGroupChangeReason } from './todo.js'
 
 /**
@@ -54,6 +55,8 @@ export interface RunCreatedEventData {
   inputRef?: string
   /** 用户原始提交在 SQLite 中的正文引用；编辑覆盖原文，继续沿用原引用。 */
   inputSourceRef?: string
+  /** 方案实施没有正式用户输入，与两个输入引用互斥。 */
+  planImplementation?: PlanImplementationTarget
   /** 仅作为恢复观察关联，不参与恢复执行决策。 */
   observation?: TelemetryContext
   runId: string

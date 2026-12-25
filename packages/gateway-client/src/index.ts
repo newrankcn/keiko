@@ -65,6 +65,8 @@ import type {
   CreateMcpServerInput,
   CreateSessionOptions,
   StartRunRequest,
+  ImplementSessionPlanRequest,
+  ImplementSessionPlanResponse,
   EditRunRequest,
   DiscoveredModel,
   GatewayStatusResponse,
@@ -795,6 +797,15 @@ export class KeikoGatewayClient {
   /** 列出会话专属计划；读取不依赖项目目录，可取消页面请求。 */
   async listSessionPlans(sessionId: string, signal?: AbortSignal): Promise<SessionPlanSummary[]> {
     return (await this.request<{ plans: SessionPlanSummary[] }>(`/v1/sessions/${encodeURIComponent(sessionId)}/plans`, { signal })).plans
+  }
+
+  /** 直接实施固定修订；不得降级为聊天消息，结果未知时显式复用原幂等键。 */
+  async implementSessionPlan(sessionId: string, planId: string, input: ImplementSessionPlanRequest,
+    idempotencyKey: string, signal?: AbortSignal): Promise<ImplementSessionPlanResponse> {
+    return this.request<ImplementSessionPlanResponse>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/plans/${encodeURIComponent(planId)}/implement`,
+      { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(input), signal },
+    )
   }
 
   /** 读取计划当前正文；ID 必须归属指定会话。 */

@@ -605,7 +605,8 @@ Run 实体只包含业务事实；不返回提示词、资源授权或依赖配�
 | `id` | `string` | 是 | Run 唯一标识 |
 | `sessionId` | `string` | 是 | 所属 Session 标识 |
 | `status` | `RunStatus` | 是 | 当前状态；取消中的 Run 为 `cancelling`，它仍占用会话活跃位 |
-| `input` | `string` | 是 | 按 run.created.data.inputSourceRef 从同库 Pi Entry 投影的原始提交，不对应 runs 表字段 |
+| `input` | `string` | 是 | 按 run.created.data.inputSourceRef 从同库 Pi Entry 投影的原始提交，不对应 runs 表字段；实施 Run 为空串 |
+| `planImplementation` | `{ planId: string; revision: string }` | 否 | [方案实施](./plans.md#实施指定修订)固定目标，不是聊天正文，不能编辑 |
 | `attachments` | `readonly ImageAttachment[]` | 否 | 从原始输入正文投影的有序图片元数据，与初始用户消息共用记录；不对应 runs 表列，无图片时可省略。 |
 | `references` | `readonly ContentReference[]` | 否 | 与原始输入同记录保存的有序引用快照；不对应 runs 表列，缺省为空。 |
 | `commandSpans` | `readonly CommandSpan[]` | 否 | 从初始用户原文记录一同投影，与 `input` 对齐。 |
@@ -2011,7 +2012,7 @@ Gateway 进程生命周期状态。 `ready` 之前不接受业务写请求，`dr
 Gateway 对客户端公开的能力标识。
 
 ```ts
-| 'runs' | 'sse' | 'approvals' | 'recovery' | 'agents' | 'agent-management' | 'agent-permanent-deletion' | 'jobs' | 'global-sessions' | 'run-working-directory' | 'projects' | 'model-providers' | 'mcp-management' | 'message-channels' | 'agent-access-modes' | 'agent-skills' | 'agent-memory' | 'conversation-history' | 'system-traces' | 'chat-images' | 'session-input-queue' | 'session-plans' | 'system-settings' | 'system-update'
+| 'runs' | 'sse' | 'approvals' | 'recovery' | 'agents' | 'agent-management' | 'agent-permanent-deletion' | 'jobs' | 'global-sessions' | 'run-working-directory' | 'projects' | 'model-providers' | 'mcp-management' | 'message-channels' | 'agent-access-modes' | 'agent-skills' | 'agent-memory' | 'conversation-history' | 'system-traces' | 'chat-images' | 'session-input-queue' | 'session-plans' | 'plan-implementation' | 'system-settings' | 'system-update'
 ```
 
 源码：[GatewayCapability](../../../packages/protocol/src/gateway/index.ts)。

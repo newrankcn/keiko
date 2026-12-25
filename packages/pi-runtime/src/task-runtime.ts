@@ -88,6 +88,7 @@ import {
   parseSessionKey,
   isStandaloneSessionControlInput,
   isPlanModeOnlyRun,
+  isPlanImplementationTarget,
   requiresVaultApproval,
   EXECUTION_CAPACITY_FULL_CODE,
 } from '@keiko/protocol'
@@ -268,6 +269,8 @@ const MEMORY_SYSTEM_RULES = [
 export interface PiTaskRuntimeOptions {
   /** 与 Gateway 共用的正文存储；宿主确认只能追加到当前 Manager。 */
   conversationStore?: PiConversationStore
+  /** 仅首次准入校验当前会话的方案；已受理请求和恢复不重新绑定修订。 */
+  plans?: import('@keiko/protocol').SessionPlanPort
   /** 持久输入由 Gateway 协调；Pi 只投递当前执行器的安全边界。 */
   inputs?: SessionInputRuntimePort
   /** 观察旁路由宿主注入，缺省不采集，不改变执行门禁。 */
@@ -467,13 +470,21 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   private async startAdmitted(input: StartRunInput): Promise<RunHandle> {
     if (this.stopped || this.drainingSafePoint) throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
     if (!input.idempotencyKey?.trim()) throw invalidArguments('创建任务需要幂等键')
+    assertRunExecutionSnapshot(input.execution)
     const attachmentIds = parseImageAttachmentIds(input.attachmentIds)
     const references = parseContentReferences(input.references)
     const commandSpans = parseCommandSpans(input.input, input.commandSpans)
     assertContentReferenceCommand(input.input, references, commandSpans)
-    if (!input.input.trim() && !attachmentIds.length && !references.length) throw invalidArguments('请输入文字、添加图片或引用内容')
+    if (input.planImplementation !== undefined) {
+      if (!isPlanImplementationTarget(input.planImplementation) || input.execution.origin.kind !== 'local' || input.input !== '' ||
+          input.inputRef !== undefined || input.inputRevision !== undefined || attachmentIds.length || references.length || commandSpans.length) {
+        throw invalidArguments('方案实施只能由当前本地会话发起，不能携带聊天输入')
+      }
+      // 复制并固定目标，避免异步准备期间调用方修改修订或扰动幂等指纹。
+      const { planId, revision } = input.planImplementation
+      input = { ...input, planImplementation: { planId, revision } }
+    } else if (!input.input.trim() && !attachmentIds.length && !references.length) throw invalidArguments('请输入文字、添加图片或引用内容')
     if (references.length && input.execution.origin.kind !== 'local') throw invalidArguments('当前仅本地聊天支持内容引用')
-    assertRunExecutionSnapshot(input.execution)
     if (commandSpans.length && !['local', 'web'].includes(input.execution.origin.kind)) throw invalidArguments('当前输入来源不支持命令标签')
     if (attachmentIds.length && (commandSpans.length || input.execution.origin.kind !== 'local') &&
         isStandaloneSessionControlInput(input.input, commandSpans)) {
@@ -512,7 +523,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     this.pruneRunSubmissions()
     const key = JSON.stringify([input.sessionId, input.idempotencyKey])
     const fingerprint = crypto.createHash('sha256')
-      .update(JSON.stringify([input.input, ...(commandSpans.length ? [commandSpans] : []), attachmentIds, references, input.execution, input.inputRef ?? null])).digest('hex')
+      .update(JSON.stringify([input.input, ...(commandSpans.length ? [commandSpans] : []), attachmentIds, references, input.execution, input.inputRef ?? null,
+        input.planImplementation ?? null])).digest('hex')
     const previous = this.runSubmissions.get(key)
     if (previous) {
       if (previous.fingerprint !== fingerprint) {
@@ -569,6 +581,18 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const currentSession = await this.store.getSession(session.id)
       if (!currentSession) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
       session = currentSession
+      if (input.planImplementation) {
+        if (session.status !== 'active') throw invalidArguments('只能在当前活动会话中实施方案')
+        if (!this.options.plans) throw Object.assign(new Error('会话计划服务不可用'), { code: 'PLAN_UNAVAILABLE' })
+        const { planId, revision } = input.planImplementation
+        const plan = await this.options.plans.get(session.id, planId)
+        if (plan.id !== planId || plan.revision !== revision) {
+          throw Object.assign(new Error('方案已更新，请重新查看后再实施'), { code: 'PLAN_VERSION_CONFLICT' })
+        }
+        this.assertPreparationActive(preparation.controller.signal)
+        // 仅为新建预装普通模式，实际切换由创建事务完成；继续和恢复必须读取真实模式。
+        session = { ...session, mode: 'normal' }
+      }
       // 固定本次 Agent 配置；会话权限由共享运行期状态在准备与最终准入时解析。
       const agent = { ...this.resolveAgent(session.agentId) }
       if (attachmentIds.length) {
@@ -600,6 +624,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     let access: ReturnType<SessionAccessPolicies['retain']> | undefined
     try {
       const run = await this.requireRun(runId)
+      if (run.planImplementation && input.kind === 'edit') {
+        throw Object.assign(new Error('方案实施没有可编辑的用户原文'), { code: 'MESSAGE_EDIT_CONFLICT' })
+      }
       const previous = await this.store.getRunReopen(runId)
       const ids = input.kind === 'edit' ? parseImageAttachmentIds(input.attachmentIds ?? run.attachments?.map((item) => item.id)) : undefined
       const references = input.kind === 'edit'
@@ -632,6 +659,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const session = await this.store.getSession(run.sessionId)
       if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
       await this.store.assertSessionUsable(session.id)
+      if (run.planImplementation && session.mode !== 'normal') {
+        throw Object.assign(new Error('请先退出计划模式再继续实施'), { code: 'RUN_CONTINUATION_CONFLICT' })
+      }
       const attachments = input.kind === 'edit' && ids?.length
         ? await this.options.attachments?.resolve(session.id, ids) : input.kind === 'edit' ? [] : run.attachments
       if (ids?.length && !attachments) throw invalidArguments('图片服务不可用')
@@ -934,7 +964,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
 
   /** 从当前 Session、Agent 和资源目录装配一次执行；不读取旧配置，不设置 Run 总时限。 */
   private async prepareConfiguration(
-    input: Pick<Run, 'input' | 'execution' | 'commandSpans'>,
+    input: Pick<Run, 'input' | 'execution' | 'commandSpans' | 'planImplementation'>,
     session: Session,
     agent: AgentConfig,
     limits: RunExecutionConfig['limits'],
@@ -959,7 +989,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
 
   /** 长耗时资源准备使用一份固定权限；成功或失败返回后由外层复核修订。 */
   private async prepareConfigurationSnapshot(
-    input: Pick<Run, 'input' | 'execution' | 'commandSpans'>,
+    input: Pick<Run, 'input' | 'execution' | 'commandSpans' | 'planImplementation'>,
     session: Session,
     agent: AgentConfig,
     limits: RunExecutionConfig['limits'],
@@ -990,6 +1020,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const command = classifyInput(input.input, input.commandSpans)
     if (command.invalidSkill) throw invalidArguments('Skill command name is invalid')
     const sessionMode = command.plan ? 'plan' : session.mode
+    if (input.planImplementation && sessionMode !== 'normal') {
+      throw invalidArguments('仅普通模式可以继续实施方案')
+    }
     const requestedSkills = command.skills
     const isManualCompaction = command.control === '/compact'
     const project = !isManualCompaction && session.projectId ? await this.store.getProject(session.projectId) : null
@@ -1124,6 +1157,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       sessionId,
       status: 'pending',
       input: input.input,
+      ...(input.planImplementation ? { planImplementation: input.planImplementation } : {}),
       ...(input.references?.length ? { references: input.references } : {}),
       ...(input.commandSpans?.length ? { commandSpans: input.commandSpans } : {}),
       ...(attachments?.length ? { attachments } : {}),
@@ -1140,6 +1174,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const { config } = prepared
       const admitted = await access.admit(prepared.accessRevision, async () => {
         this.assertPreparationActive(controller.signal)
+        if (input.allowFullAccess === false && config.accessPolicy.mode === 'full') {
+          throw Object.assign(new Error('当前会话处于免审批 Full 模式，账号缺少 chat:full_access 权限'), { code: 'PERMISSION_DENIED' })
+        }
         if (this.storageFailures.has(agent.id)) throw Object.assign(new Error('Agent storage requires recovery'), { code: 'STORAGE_WRITE_FAILED' })
         let reservationId: string | undefined
         if (input.requireImmediateCapacity) {
@@ -1156,7 +1193,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           created = await this.store.createRunAtomic({
             run, config,
             inputRevision: input.inputRevision,
-            userMessage: {
+            userMessage: run.planImplementation ? undefined : {
               id: `msg_${crypto.randomUUID().slice(0, 8)}`,
               sessionId,
               runId: run.id,
@@ -1174,6 +1211,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
               type: 'run.created',
               timestamp: now,
               data: { runId: run.id, sessionId, observation: this.telemetry.currentContext(),
+                ...(run.planImplementation ? { planImplementation: run.planImplementation } : {}),
                 ...(input.inputRef ? { inputRef: input.inputRef } : {}) },
             },
             ...(prepared.projectDirectory ? { projectDirectory: prepared.projectDirectory } : {}),
@@ -3534,6 +3572,14 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
 
   /** 按当前配置展开原文、技能及引用；引导复用解析规则并独立保留正式原文。 */
   private async resolvePromptInput(run: Run, source: Pick<Run, 'input' | 'references' | 'commandSpans'> = run): Promise<string> {
+    // 卡片不是聊天提交。首次执行与继续补齐复用同一原生提示，真实引导仍走下面的正文路径。
+    if (source === run && run.planImplementation) {
+      const { planId, revision } = run.planImplementation
+      return [
+        `请实施当前会话的方案 ${planId}。`,
+        `先用 plan_get 读取完整正文并核对 revision 为 ${revision}；仅在普通模式、正文可读且修订匹配时实施，否则停止并说明。`,
+      ].join('\n')
+    }
     const command = classifyInput(source.input, source.commandSpans)
     if (command.invalidSkill) throw invalidArguments('Skill command name is invalid')
     const prepared = source === run ? this.executionConfigurations.get(run.id)?.explicitSkillBlocks : undefined

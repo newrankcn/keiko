@@ -166,7 +166,7 @@ export interface SessionStore {
   // --- Run ---
   getRunState(id: string): Promise<RunState | null>
   /**
-   * 原子检查占用和 MCP 依赖，创建 Run 与事件；同时记录原始用户消息提交身份。
+   * 原子检查占用和 MCP 依赖，创建 Run 与事件；普通 Run 同时提交原始用户消息，方案实施只记录目标。
    * 创建请求的幂等合并由 Runtime 在内存中完成。
    * @throws WORKSPACE_BUSY 或 MCP_VERSION_CONFLICT
    */
@@ -174,7 +174,8 @@ export interface SessionStore {
     run: Run
     /** 本次装配值仅用于准入校验与标题任务，不写入 Run。 */
     config: RunExecutionConfig
-    userMessage: Message
+    /** 普通 Run 必填；方案实施不创建正式用户输入。 */
+    userMessage?: Message
     createdEvent: RunEvent
     /** 持久输入开始准备 Run 时捕获的认领版本。 */
     inputRevision?: number

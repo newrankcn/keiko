@@ -1,6 +1,7 @@
 import { RUN_EVENT_TYPES, type RunEventType } from './event.js'
 import { parseToolExecutionContext } from './tool-execution-context.js'
 import { classifyInput, parseCommandSpans } from './command.js'
+import { isPlanImplementationTarget } from './planning.js'
 import { parseSessionInputQueueState, parseSessionInputRecord, type SessionInputRecord } from './session-input.js'
 import { parseTaskGroupStateRecord, TASK_GROUP_STATE_RECORD_TYPE } from './todo.js'
 
@@ -131,6 +132,9 @@ export function assertSessionRecord(record: SessionRecordEnvelope): void {
       if (!object(commit) || !text(commit.messageId) || !text(commit.sourceRef) ||
           !['user', 'assistant', 'tool'].includes(String(commit.role)) || !text(commit.createdAt)) fail('message commit')
     } else if (data.messageCommit !== undefined) fail('message commit type')
+    if (record.type === 'run.created' && data.planImplementation !== undefined &&
+        (!isPlanImplementationTarget(data.planImplementation) || data.runId !== record.runId || data.sessionId !== record.sessionId ||
+          data.inputRef !== undefined || data.inputSourceRef !== undefined)) fail('plan implementation')
   } else fail('type')
   const metadata = sessionRecordMetadata(record)
   if (record.type !== 'pi.entry' && record.type !== 'session.input' && record.type !== 'tool.execution_context' && record.type !== metadata.type) fail('type projection')

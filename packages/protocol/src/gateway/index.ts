@@ -71,6 +71,7 @@ export type GatewayCapability =
   | 'chat-images'
   | 'session-input-queue'
   | 'session-plans'
+  | 'plan-implementation'
   | 'inline-commands'
   | 'questions'
   | 'system-settings'
@@ -509,6 +510,17 @@ export interface StartRunRequest {
 
 /** 编辑时省略附件或引用保留原值，显式数组替换，空数组清除。 */
 export type EditRunRequest = StartRunRequest
+
+/** 点击实施时固定当前方案修订；不接受聊天正文或调用方指定来源。 */
+export interface ImplementSessionPlanRequest {
+  expectedRevision: string
+}
+
+/** 受理后返回 Run 句柄与当前会话设置，不等待模型完成。 */
+export interface ImplementSessionPlanResponse {
+  run: import('../domain/session.js').RunHandle
+  session: import('../domain/session.js').Session
+}
 
 /** Session 入口能力；由 Gateway 根据会话来源与生命周期计算。 */
 export interface SessionCapabilities {

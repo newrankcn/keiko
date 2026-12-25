@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { Folder, FolderPlus, Plus, Pin } from 'lucide-react'
+import { ChevronDown, Folder, FolderOpen, FolderPlus, Plus, Pin } from 'lucide-react'
 import type { Session } from '@keiko/protocol/domain'
 import type { SidebarProjectViewProps } from '@keiko/protocol/extension'
 import { IconButton } from '../../ui/icon-button.js'
@@ -20,7 +20,19 @@ export function ProjectTree({ snapshot, actions, getProjectActions, sorting, pro
   const { openCreateProject: onCreateProject, openEditProject: onEditProject, openDeleteProject: onDeleteProject, startNewSession: onStartNewSession } = actions
   const normalizedQuery = searchQuery.trim()
   const { projectGroups } = groupSidebarSessions(snapshot)
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({})
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({})
+
+  const toggleProjectCollapse = (projectId: string) => {
+    if (normalizedQuery) return
+    setCollapsedProjects((prev) => ({ ...prev, [projectId]: !prev[projectId] }))
+  }
+
+  const startProjectSession = (projectId: string) => {
+    setCollapsedProjects((prev) => (prev[projectId] ? { ...prev, [projectId]: false } : prev))
+    onStartNewSession(projectId)
+  }
+
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between px-1.5 py-1 text-[12px] text-muted-foreground font-medium">
@@ -45,11 +57,13 @@ export function ProjectTree({ snapshot, actions, getProjectActions, sorting, pro
       ) : (
         <div className="space-y-3">
           {projectGroups.map(({ project, sessions: projSessions }) => {
-            const isExpanded = Boolean(expandedProjects[project.id])
-            const visibleList = isExpanded
+            const isCollapsed = !normalizedQuery && Boolean(collapsedProjects[project.id])
+            const showAll = Boolean(expandedProjects[project.id]) || Boolean(normalizedQuery)
+            const visibleList = showAll
               ? projSessions
               : projSessions.slice(0, DEFAULT_VISIBLE_PROJECT_SESSIONS)
-            const hasMore = projSessions.length > DEFAULT_VISIBLE_PROJECT_SESSIONS
+            const hasMore = !normalizedQuery && projSessions.length > DEFAULT_VISIBLE_PROJECT_SESSIONS
+            const toggleLabel = isCollapsed ? '展开' : '收起'
             const isDraftForProject =
               currentSessionId === null && draftProjectId === project.id
 
@@ -58,8 +72,10 @@ export function ProjectTree({ snapshot, actions, getProjectActions, sorting, pro
                 {/* 项目标题行 */}
                 <div
                   {...sorting.getItemProps(project.id, projectSortGroup(project.id))}
-                  onClick={() => onStartNewSession(project.id)}
-                  className={`group flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl cursor-pointer transition-[transform,background-color,color,box-shadow] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.985] motion-reduce:active:scale-100 ${
+                  onClick={() => toggleProjectCollapse(project.id)}
+                  className={`group flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl transition-[transform,background-color,color,box-shadow] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.985] motion-reduce:active:scale-100 ${
+                    normalizedQuery ? 'cursor-default' : 'cursor-pointer'
+                  } ${
                     isDraftForProject
                       ? 'bg-card text-foreground shadow-[var(--shadow-keiko-sm)] ring-1 ring-border/70 dark:bg-accent dark:ring-border'
                       : 'hover:bg-accent/60 text-foreground'
@@ -67,7 +83,24 @@ export function ProjectTree({ snapshot, actions, getProjectActions, sorting, pro
                 >
                   <div className="flex flex-1 items-center gap-1.5 min-w-0">
                     {renderSortHandle(project.id, projectSortGroup(project.id), project.name)}
-                    <Folder className="h-4 w-4 text-muted-foreground shrink-0" />
+                    <IconButton
+                      type="button"
+                      aria-label={`${toggleLabel} ${project.name} 的会话列表`}
+                      aria-expanded={!isCollapsed}
+                      aria-disabled={Boolean(normalizedQuery)}
+                      tooltip={normalizedQuery ? '搜索时自动展开会话列表' : `${toggleLabel}会话列表`}
+                      size="icon-sm"
+                      className="h-5 w-5 text-muted-foreground hover:text-foreground aria-disabled:cursor-default"
+                      onClick={(event) => {
+                        // 搜索期间不修改折叠偏好，同时阻止冒泡避免与标题行重复切换。
+                        event.stopPropagation()
+                        toggleProjectCollapse(project.id)
+                      }}
+                    >
+                      {isCollapsed
+                        ? <Folder aria-hidden="true" className="h-4 w-4 shrink-0" />
+                        : <FolderOpen aria-hidden="true" className="h-4 w-4 shrink-0" />}
+                    </IconButton>
                     {pinnedProjects.has(project.id) && <Pin aria-label="已置顶" className="h-3 w-3 shrink-0 text-muted-foreground" />}
                     <span
                       className="text-[13px] font-semibold truncate"
@@ -90,7 +123,7 @@ export function ProjectTree({ snapshot, actions, getProjectActions, sorting, pro
                       className="h-5 w-5 text-muted-foreground hover:text-foreground"
                       onClick={(event) => {
                         event.stopPropagation()
-                        onStartNewSession(project.id)
+                        startProjectSession(project.id)
                       }}
                     >
                       <Plus className="h-3.5 w-3.5" />
@@ -99,21 +132,45 @@ export function ProjectTree({ snapshot, actions, getProjectActions, sorting, pro
                 </div>
 
                 {/* 项目下属会话 */}
-                {visibleList.map((sess) => renderSessionItem(sess, true))}
+                {!isCollapsed && (
+                  <>
+                    {visibleList.map((sess) => renderSessionItem(sess, true))}
 
-                {hasMore && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpandedProjects((prev) => ({
-                        ...prev,
-                        [project.id]: !isExpanded,
-                      }))
-                    }
-                    className="w-full text-left pl-5 pr-2 py-1 text-[12px] text-muted-foreground hover:text-foreground transition-colors"
-                  >
-                    {isExpanded ? '收起显示' : '展开显示'}
-                  </button>
+                    {hasMore && (
+                      <button
+                        type="button"
+                        aria-expanded={showAll}
+                        onClick={() =>
+                          setExpandedProjects((prev) => ({
+                            ...prev,
+                            [project.id]: !prev[project.id],
+                          }))
+                        }
+                        className="flex w-full items-center gap-1.5 rounded-xl pl-5 pr-2 py-1.5 text-left text-[12px] text-muted-foreground transition-[background-color,color] duration-150 ease-[var(--ease-keiko-out)] hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20 cursor-pointer"
+                      >
+                        <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                          <ChevronDown
+                            aria-hidden="true"
+                            className={`h-3.5 w-3.5 transition-transform duration-150 ease-[var(--ease-keiko-out)] motion-reduce:transition-none ${
+                              showAll ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </span>
+                        <span className="truncate">
+                          {showAll ? (
+                            '收起显示'
+                          ) : (
+                            <>
+                              展开显示
+                              <span className="ml-1 tabular-nums text-muted-foreground/75">
+                                ({projSessions.length}条)
+                              </span>
+                            </>
+                          )}
+                        </span>
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             )

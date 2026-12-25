@@ -42,7 +42,6 @@ import {
   type ToolInvocationRecord,
   type ToolResult,
   type Project,
-  type ProjectDirectoryBinding,
   type UpdateProjectInput,
   type SessionStore,
   type SessionPermissionRuntimePort,
@@ -740,14 +739,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   }
 
   /** 统一准入核对实体归属与资源；Run、渠道绑定和事件留在本地事务。 */
-  createRunAtomic(params: {
-    run: Run
-    inputRevision?: number
-    config: import('@keiko/protocol').RunExecutionConfig
-    userMessage: Message
-    createdEvent: RunEvent
-    projectDirectory?: ProjectDirectoryBinding
-  }): Promise<Run> {
+  createRunAtomic(params: Parameters<SessionStore['createRunAtomic']>[0]): Promise<Run> {
     return this.coordinator.withAdmission(async () => {
       this.coordinator.assertAdmissionHealthy()
       const agent = this.agent(params.run.agentId)
@@ -757,8 +749,9 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       }
       await agent.assertSessionUsable(session.id)
       if (
-        params.userMessage.runId !== params.run.id ||
-        params.userMessage.sessionId !== params.run.sessionId || params.userMessage.role !== 'user' ||
+        (params.userMessage ? params.run.planImplementation !== undefined || params.userMessage.runId !== params.run.id ||
+          params.userMessage.sessionId !== params.run.sessionId || params.userMessage.role !== 'user'
+          : !params.run.planImplementation || params.run.execution.origin.kind !== 'local' || params.run.input !== '') ||
         params.createdEvent.runId !== params.run.id ||
         params.createdEvent.type !== 'run.created'
       ) throw consistencyError('Run creation facts do not share one Run')
