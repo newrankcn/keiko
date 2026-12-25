@@ -71,6 +71,7 @@ export type GatewayCapability =
   | 'chat-images'
   | 'session-input-queue'
   | 'session-plans'
+  | 'inline-commands'
   | 'questions'
   | 'system-settings'
   | 'system-update'
@@ -502,6 +503,8 @@ export interface StartRunRequest {
   attachmentIds?: readonly string[]
   /** 有序引用快照；正文、图片与引用至少一项非空。 */
   references?: readonly import('../domain/content-reference.js').ContentReference[]
+  /** 用户确认的命令在原文中的位置。 */
+  commandSpans?: readonly import('../domain/command.js').CommandSpan[]
 }
 
 /** 编辑时省略附件或引用保留原值，显式数组替换，空数组清除。 */

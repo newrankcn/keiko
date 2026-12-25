@@ -1,5 +1,5 @@
 import {
-  canSyncWebReply, conversationRecordId, parseSessionKey,
+  canSyncWebReply, conversationRecordId, editCommandSpans, parseSessionKey,
   type ChannelMessageStore,
   type ClaimedSessionInput,
   type ConversationContentPort, type Session, type SessionInputRuntimePort,
@@ -140,7 +140,10 @@ export class SessionInputService implements SessionInputRuntimePort {
   async edit(sessionId: string, ref: string, revision: number, input: SubmitSessionInput, operatorId?: string): Promise<void> {
     await this.withSession(sessionId, (session, repository) => {
       const origin = this.assertWebInput(session, repository, ref, operatorId)
-      if (origin) this.assertChannelWebInput(input, origin)
+      if (origin) {
+        const commandSpans = editCommandSpans(repository.get(ref, session.id).record, input.input, input.commandSpans)
+        this.assertChannelWebInput({ ...input, commandSpans }, origin)
+      }
       repository.edit(session.id, ref, revision, input)
     }, true, !!operatorId)
   }
@@ -176,7 +179,7 @@ export class SessionInputService implements SessionInputRuntimePort {
       const segment = db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND run_id = ? AND type IN ('run.created','run.reopened') AND seq IS NOT NULL ORDER BY seq DESC LIMIT 1")
         .get(session.id, runId) as { id: string } | undefined
       const current = repository.get(ref, session.id).record
-      if (current.revision !== revision || current.input === null || isSessionInputControl(current.input) || !active || !segment) {
+      if (current.revision !== revision || current.input === null || isSessionInputControl(current.input, current.commandSpans) || !active || !segment) {
         throw busy('当前任务或输入队列已经变化')
       }
       const target = { runId, eventRef: segment.id }
@@ -272,7 +275,7 @@ export class SessionInputService implements SessionInputRuntimePort {
   /** Web 续聊允许已上传的图片，不开放内容引用，也不把控制指令当作图文消息执行。 */
   private assertChannelWebInput(input: SubmitSessionInput, origin?: WebInputOrigin): void {
     if (input.references?.length) throw Object.assign(new Error('渠道会话暂不支持内容引用'), { code: 'INVALID_ARGUMENTS' })
-    if (!canSyncWebReply(input.input)) {
+    if (!canSyncWebReply(input.input, input.commandSpans)) {
       if (input.attachmentIds?.length) throw Object.assign(new Error('独立控制指令不能附带图片，请分开发送'), { code: 'INVALID_ARGUMENTS' })
       if (origin?.targetInboxId) throw Object.assign(new Error('独立控制指令不能同步至渠道'), { code: 'INVALID_ARGUMENTS' })
     }
@@ -442,7 +445,7 @@ export class SessionInputService implements SessionInputRuntimePort {
     try {
       const { session, ref, record } = selected
       await this.runtime().start({ sessionId, inputRef: ref, inputRevision: record.revision, input: record.input!, attachmentIds: record.attachmentIds,
-        references: record.references, idempotencyKey: `queued:${ref}`, requireImmediateCapacity: true,
+        references: record.references, commandSpans: record.commandSpans, idempotencyKey: `queued:${ref}`, requireImmediateCapacity: true,
         execution: { version: 1, runtimeKey: session.sessionKey, baseSessionKey: session.sessionKey, origin: record.webOrigin ?? { kind: 'local' } } })
     } catch (cause) {
       const code = (cause as { code?: string }).code

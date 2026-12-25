@@ -28,6 +28,7 @@ Web 始终回显回答。同步时提交一个 `targetInboxId`，可取候选项
 | body | `input` | string | 是 | 原始正文，可为空；正文、图片、引用至少一项非空 |
 | body | `attachmentIds` | string[] | 否 | 同会话 ready 图片，最多 4 张；顺序保留，可在不同输入复用 |
 | body | `references` | ContentReference[] | 否 | 原有引用结构与限额，省略为空 |
+| body | `commandSpans` | CommandSpan[] | 否 | 原文中用户确认的命令范围，规则同 [Run API](./runs.md#创建-run) |
 | body | `targetInboxId` | string | 否 | 当前渠道会话的目标收件引用，需 `channel:reply`。省略时回答在 Web 展示。 |
 
 渠道会话可提交纯文字、纯图片（`input: ""`）或图文，`references` 须为空；独立控制指令不能附图。图片先按[聊天图片 API](./attachments.md#上传会话图片)上传到同一会话，再按原顺序提交 `attachmentIds`。Web 操作者取自认证主体，幂等键按操作者隔离，首次请求摘要包含目标。每条 Web 输入独立创建一轮，和渠道消息按 FIFO 执行。Web 只能编辑、取消本人在该会话提交的待发送项，目标随首次提交固定。手动引导限本地会话，渠道自动引导要求账号、Peer 与发起人均匹配。
@@ -59,7 +60,7 @@ Web 始终回显回答。同步时提交一个 `targetInboxId`，可取候选项
 
 服务端在同一 Agent 事务受理并核对 Session 附件清单，不写入附件表占用；空闲时立即尝试创建 Run，已有任务时等待旧执行器、投影、工具和扩展引用全部退出。Web 默认每个会话最多 20 条 queued/dispatching/failed 输入；按数据库整数 ID 的数值顺序逐项创建独立 Run 执行。排队期间若模型变为不支持图片，失败项保留原内容和 `MODEL_IMAGE_UNSUPPORTED`；可检查模型后恢复，不会静默丢图。
 
-幂等键和首次载荷摘要持久保存于内部记录。同键同原始载荷返回原 inputRef 的现状；同键不同原始载荷返回冲突；不同键相同文字允许独立发送。队列编辑和送达清理不改变首次摘要，延迟重试不会撤销编辑。`inputRef` 是 SQLite INTEGER 的规范十进制字符串，不能经 JavaScript Number 中转。正文和引用的既有命令校验仍适用。
+幂等键和首次载荷摘要持久保存于内部记录。同键同原始载荷返回原 inputRef 的现状；同键不同原始载荷返回冲突；不同键相同文字允许独立发送。队列编辑和送达清理不改变首次摘要，延迟重试不会撤销编辑。`inputRef` 是 SQLite INTEGER 的规范十进制字符串，不能经 JavaScript Number 中转。原文与命令位置一起参与幂等和送达核对，队列快照回显原位置；取消或送达后清理队列副本。含标签或显式技能前缀的输入不与相邻文本合并。正文和引用的既有命令校验仍适用。
 
 ## 2. 读取快照
 
@@ -103,10 +104,10 @@ data: {"sessionId":"sess_123","revision":2,"pausedReason":null,"activeRunId":"ru
 | method | `POST` |
 | 鉴权 | Bearer Token |
 | 成功 HTTP 状态 | 200 |
-| 请求体 | `{ revision: number, input: string, attachmentIds?: string[], references?: ContentReference[] }` |
+| 请求体 | `{ revision: number, input: string, attachmentIds?: string[], references?: ContentReference[], commandSpans?: CommandSpan[] }` |
 | 响应 | `{ code: 0, data: { queue: SessionInputSnapshot }, msg: "success" }` |
 
-sessionId/inputRef 为必填路径参数，revision 为读取到的正整数版本。仅 queued 可编辑，保留位置；正文、引用、附件为完整替换清单，省略列表表示空列表。事务内 CAS 核对当前状态和版本，不能覆盖已被认领的正文。移除图片只更新本项清单，已上传文件仍保存到 Session 删除。Web 使用独立编辑区，可修改文字、移除图片及引用，不覆盖主输入框草稿。
+sessionId/inputRef 为必填路径参数，revision 为读取到的正整数版本。仅 queued 可编辑，保留位置；正文、引用、附件为完整替换清单，省略引用或附件列表表示空列表。`commandSpans` 显式数组替换、空数组清除；未提供新范围不能改写带标签的正文。事务内 CAS 核对当前状态和版本，不能覆盖已被认领的正文。移除图片只更新本项清单，已上传文件仍保存到 Session 删除。Web 使用独立编辑区，可修改文字、移除图片及引用，不覆盖主输入框草稿。
 
 ## 5. 删除待发送项
 
@@ -132,9 +133,9 @@ sessionId/inputRef 为必填路径参数。仅 queued/failed 可以取消。重�
 | 请求体 | `{ revision: number, runId: string }` |
 | 响应 | `{ code: 0, data: { queue: SessionInputSnapshot }, msg: "success" }` |
 
-sessionId/inputRef 为必填路径参数。仅当前 running 的本地 Run 和 queued 项可被认领；目标同时绑定最近一次 run.created/run.reopened 执行段。waiting_approval、waiting_input、cancelling、interrupted、已终态、手动压缩及其他来源不接受引导。`/new`、`/compact`、`/plan` 控制指令只能走其原有入口或普通队列。
+sessionId/inputRef 为必填路径参数。仅当前 running 的本地 Run 和 queued 项可被认领；目标同时绑定最近一次 run.created/run.reopened 执行段。waiting_approval、waiting_input、cancelling、interrupted、已终态、手动压缩及其他来源不接受引导。`/new`、`/compact`、`/plan`（包括行内计划标签）只能走原有入口或普通队列。引导里的技能与 MCP 标签按该条原文和当前执行快照解析；技能缺失时不部分投递。
 
-宿主使用公开 Pi `sendCustomMessage(..., { deliverAs: 'steer' })`，不打断当前模型/工具，每个安全边界消费一条。被 Pi 接收后显示 dispatching+steer，不再允许编辑或撤回。正式用户原文、具体图片/引用、原生上下文 Entry、提交事件及 delivered 状态在同一事务提交，下一次模型请求等待该屏障。认领后目标结束或投递准备失败，输入回到 queued，队列暂停为 INPUT_FAILED；不会转投下一个 Run。
+宿主使用公开 Pi `sendCustomMessage(..., { deliverAs: 'steer' })`，不打断当前模型/工具，每个安全边界消费一条。被 Pi 接收后显示 dispatching+steer，不再允许编辑或撤回。正式用户原文与标签位置、具体图片/引用、原生上下文 Entry、提交事件及 delivered 状态在同一事务提交，下一次模型请求等待该屏障。认领后目标结束或投递准备失败，输入回到 queued，队列暂停为 INPUT_FAILED；不会转投下一个 Run。
 
 已送达项从卡片移除，在助手内容之间按真实提交顺序显示。Run.input 保留初始原文。只有本 Run 已正式提交的用户原文或原有正式问答可以作为记忆/档案来源；队列、引用及原生 custom 内容不能授权。含引导的 Run 首版不支持旧的整轮编辑，仍可按既有规则继续。
 

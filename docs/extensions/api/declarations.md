@@ -42,8 +42,8 @@ API 版本：`1.0.0-alpha.1`。包未发布，尚未运行验收。下列类型�
 | `Host ctx.api.runs.resume` | `(runId: string, options?: RequestOptions): Promise<RunHandle>` | chat:write（full 会话另需 chat:full_access）；恢复可恢复的未结束执行，受原准入限制 |
 | `Host ctx.api.runs.listEvents` | `(runId: string, input: RunEventQuery, options?: RequestOptions): Promise<RunEventPage>` | 基础只读；读取已持久化 JSON 事件页 |
 | `Host ctx.api.runs.watch` | `(runId: string, input: RunWatchInput, options?: RequestOptions): AsyncIterable<RunEvent>` | 基础只读；从 seq 水位读取并监听到本次终态 |
-| `Host ctx.api.approvals.resolve` | `(approvalId: string, input: ApprovalDecision, options?: RequestOptions): Promise<Approval>` | chat:approve；提交真实用户决定 |
-| `Host ctx.api.questions.answer` | `(input: AnswerQuestionInput, options?: RequestOptions): Promise<RunQuestion>` | chat:write；runId、questionId、答案或显式 skip |
+| `Host ctx.api.approvals.resolve` | `(approvalId: string, input: ApprovalDecision, options?: RequestOptions): Promise<Approval>` |  |
+| `Host ctx.api.questions.answer` | `(input: AnswerQuestionInput, options?: RequestOptions): Promise<RunQuestion>` |  |
 | `Host ctx.api.plans.list` | `(sessionId: string, options?: RequestOptions): Promise<ListResult<SessionPlanSummary>>` | 基础只读；会话计划目录 |
 | `Host ctx.api.plans.get` | `(sessionId: string, planId: string, options?: RequestOptions): Promise<SessionPlanDocument>` | 基础只读；Markdown 正文及修订 |
 | `Host ctx.api.plans.download` | `(sessionId: string, planId: string, options?: RequestOptions): Promise<BinaryContent>` | 基础只读；导出原 Markdown |
@@ -63,7 +63,7 @@ API 版本：`1.0.0-alpha.1`。包未发布，尚未运行验收。下列类型�
 | `Host ctx.api.workspace.listFileMentions` | `(input: FileMentionQuery, options?: RequestOptions): Promise<FileMentionList>` | 基础只读（以 full 模式浏览目录另需 chat:full_access）；有界路径候选，不读取正文 |
 | `Host ctx.api.workspace.previewFile` | `(input: FilePreviewInput, options?: RequestOptions): Promise<FilePreview>` | 基础只读（以 full 模式浏览目录另需 chat:full_access）；目录和文件授权、大小及类型限制 |
 | `Host ctx.api.workspace.pickDirectory` | `(input: PickDirectoryInput, options?: RequestOptions): Promise<DirectoryPickResult>` | chat:write &#124; project:write &#124; agent:manage；必须有明确用户交互 |
-| `Host ctx.api.skills.list` | `(agentId: string, input: SkillQuery, options?: RequestOptions): Promise<SkillListResponse>` | 基础只读（以 full 模式解析目录另需 chat:full_access）；只读摘要和诊断 |
+| `Host ctx.api.skills.list` | `(agentId: string, input: SkillQuery, options?: RequestOptions): Promise<SkillListResponse>` |  |
 | `Host ctx.api.models.providers.list` | `(options?: RequestOptions): Promise<ListResult<ModelProviderView>>` | 基础只读；脱敏摘要 |
 | `Host ctx.api.models.providers.create` | `(input: CreateModelProviderInput, options?: RequestOptions): Promise<ModelProviderView>` | provider:manage |
 | `Host ctx.api.models.providers.update` | `(providerId: string, input: UpdateModelProviderInput, options?: RequestOptions): Promise<ModelProviderView>` | provider:manage；凭据只写，返回掩码/是否配置 |
@@ -99,7 +99,7 @@ API 版本：`1.0.0-alpha.1`。包未发布，尚未运行验收。下列类型�
 | `Host ctx.api.memory.curations.cancel` | `(agentId: string, jobId: string, input: CurationRevision, options?: RequestOptions): Promise<CurationJobSummary>` | memory:manage；expectedRevision |
 | `Host ctx.api.memory.curations.discard` | `(agentId: string, jobId: string, input: CurationRevision, options?: RequestOptions): Promise<CurationJobSummary>` | memory:manage；丢弃未接受内容 |
 | `Host ctx.api.memory.curations.rebaseline` | `(agentId: string, options?: RequestOptions): Promise<CurationControlSummary>` | memory:manage；从当前正式历史重建来源起点 |
-| `Host ctx.api.channels.accounts.list` | `(options?: RequestOptions): Promise<ListResult<ChannelAccountSummary>>` | channel:manage；脱敏连接、认证和错误状态 |
+| `Host ctx.api.channels.accounts.list` | `(options?: RequestOptions): Promise<ListResult<ChannelAccountSummary>>` |  |
 | `Host ctx.api.channels.wecom.getConfiguration` | `(options?: RequestOptions): Promise<WecomChannelConfiguration>` | channel:manage；普通配置及 settingsRevision |
 | `Host ctx.api.channels.wecom.updateConfiguration` | `(input: UpdateWecomChannelConfigurationInput, options?: RequestOptions): Promise<WecomChannelConfigurationResult>` | channel:manage；expectedRevision、账号、路由及访问策略 |
 | `Host ctx.api.channels.wecom.setCredential` | `(accountId: string, input: UpdateWecomChannelCredentialInput, options?: RequestOptions): Promise<UpdateWecomChannelCredentialResult>` | channel:manage；保存 Secret 或显式 null 删除 |
@@ -319,7 +319,7 @@ type AssignAgentModelInput = UpdateAgentModelInput
 | `waitingApprovalRunCount` | `number` |  |
 | `lastConnectedAt` | `string &#124; null` |  |
 | `lastErrorCode` | `string &#124; null` |  |
-| `lastErrorMessage` | `string &#124; null` |  |
+| `lastErrorMessage` | `string &#124; null` | 脱敏后的最近错误摘要；无错误或无可用摘要时为 null。 |
 | `lastErrorAt` | `string &#124; null` |  |
 
 ### ClientExtensionContext
@@ -338,6 +338,15 @@ type AssignAgentModelInput = UpdateAgentModelInput
 | `subscriptions` | `Disposable[]` |  |
 | `services` | `ExtensionServiceRegistry` |  |
 | `permissions` | `{ has(permission: ExtensionPermission): boolean; }` |  |
+
+### CommandSpan
+
+[声明来源](../../../packages/protocol/src/domain/command.ts)。用户确认的命令在原文中的 UTF-16 半开区间，按文档顺序排列。
+
+| 字段 / 方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `start` | `number` |  |
+| `end` | `number` |  |
 
 ### ContentReference
 
@@ -375,8 +384,9 @@ type ConversationQuery = ConversationPageInput
 | 字段 / 方法 | 类型 | 说明 |
 | --- | --- | --- |
 | `run` | `Run` |  |
+| `reply?` | `WebReplyStatus &#124; undefined` | 历史页的投递快照，当前页还可由队列订阅更新。 |
 | `messages` | `readonly Message[]` |  |
-| `origin` | `{ kind: "local"; } &#124; { kind: "channel"; channelType: string; accountId: string; peer: ChannelPeer; senderId: string; inboundMessageId: string; } &#124; null` |  |
+| `origin` | `{ kind: "local"; } &#124; WebInputOrigin &#124; { kind: "channel"; channelType: string; accountId: string; peer: ChannelPeer; senderId: string; inboundMessageId: string; } &#124; null` |  |
 | `blocks` | `readonly ConversationBlock[]` |  |
 | `tools` | `readonly ConversationToolView[]` |  |
 | `pendingApproval` | `Approval &#124; null` |  |
@@ -397,6 +407,7 @@ type ConversationQuery = ConversationPageInput
 | `mode` | `SessionMode` | 当前会话模式，用于刷新和多入口提交后校准输入区。 |
 | `runs` | `readonly ConversationRunView[]` |  |
 | `activeRunId` | `string &#124; null` |  |
+| `latestRecordId?` | `string &#124; undefined` | 同一读事务内最新一条公开 Run 事件的数据库记录 ID（无事件时为 "0"），供控制面 WS 续读。 |
 | `nextCursor` | `string &#124; null` |  |
 | `capabilities` | `SessionCapabilities` |  |
 | `contextUsage` | `ConversationContextUsage` |  |
@@ -659,6 +670,7 @@ type DeleteAgentConfirmation = Pick<DeleteAgentInput, 'impactRevision'>
 | `input` | `string` |  |
 | `attachmentIds?` | `readonly string[] &#124; undefined` |  |
 | `references?` | `readonly ContentReference[] &#124; undefined` |  |
+| `commandSpans?` | `readonly CommandSpan[] &#124; undefined` | 用户确认的命令位置，按原文顺序保存。 |
 
 ### EditRunInput
 
@@ -1311,6 +1323,7 @@ type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string
 | `connectionStatus` | `"connected" &#124; "disconnected"` |  |
 | `environmentKeys?` | `readonly string[] &#124; undefined` |  |
 | `headerKeys?` | `readonly string[] &#124; undefined` |  |
+| `oauth?` | `McpOAuthStateSummary &#124; undefined` | 仅 streamable-http Server 返回；包含非敏感 OAuth 授权摘要，不含密钥或 Token。 |
 | `id` | `string` |  |
 | `name` | `string` |  |
 | `enabled` | `boolean` |  |
@@ -1642,6 +1655,7 @@ type ResolveQuestionInput = { action: 'answer'; answers: readonly QuestionAnswer
 | `input` | `string` | 从 SQLite 输入引用投影的原始提交，不对应 runs 表字段。 |
 | `attachments?` | `readonly ImageAttachment[] &#124; undefined` | 从原始输入记录投影的有序图片元数据，不对应 runs 表字段；无图片时可省略。 |
 | `references?` | `readonly ContentReference[] &#124; undefined` | 从原始输入 JSON 投影的有序引用快照，不对应 runs 表字段。 |
+| `commandSpans?` | `readonly CommandSpan[] &#124; undefined` | 用户确认的命令在原文中的位置。 |
 | `agentId` | `string` | 从所属 Session 投影的固定 Agent 归属。 |
 | `execution` | `RunExecutionSnapshot` | 从 Session 与渠道入站关联派生的来源；Run 表不保存副本。 |
 | `effectiveAccessPolicy?` | `RunAccessPolicy &#124; undefined` | 最近一次接管执行时记录的访问策略，仅用于审计和审批状态判断。 |
@@ -1771,6 +1785,8 @@ type RunEventPage = Omit<RunEventPage, 'events'> & { events: readonly RunEvent[]
 | `revision` | `number` |  |
 | `pausedReason` | `"USER_CANCELLED" &#124; "RUN_FAILED" &#124; "INPUT_FAILED" &#124; null` |  |
 | `inputs` | `readonly SessionInputView[]` |  |
+| `replies?` | `readonly WebReplyStatus[] &#124; undefined` | 渠道会话近期 Web 任务的实际投递状态，回执独立于执行终态。 |
+| `latestRunId?` | `string &#124; null &#124; undefined` | 外部会话最近创建的任务；即使两次快照间任务已结束，客户端也可发现新增对话。 |
 | `activeRunId` | `string &#124; null` |  |
 
 ### SessionKey
@@ -2011,6 +2027,7 @@ type SetAgentAccessModeInput = UpdateAgentAccessModeInput
 | `input` | `string` |  |
 | `attachmentIds?` | `readonly string[] &#124; undefined` |  |
 | `references?` | `readonly ContentReference[] &#124; undefined` | 有序引用快照；正文、图片与引用至少一项非空。 |
+| `commandSpans?` | `readonly CommandSpan[] &#124; undefined` | 用户确认的命令在原文中的位置。 |
 
 ### SteerQueuedInput
 
@@ -2031,6 +2048,7 @@ type SetAgentAccessModeInput = UpdateAgentAccessModeInput
 | `input` | `string` |  |
 | `attachmentIds?` | `readonly string[] &#124; undefined` |  |
 | `references?` | `readonly ContentReference[] &#124; undefined` |  |
+| `commandSpans?` | `readonly CommandSpan[] &#124; undefined` | 用户确认的命令位置，按原文顺序保存。 |
 
 ### TelemetryEventPage
 
@@ -2117,6 +2135,7 @@ type ToolEffect = 'read' | 'write' | 'execute'
 | `enabled?` | `boolean &#124; undefined` |  |
 | `transport?` | `McpTransportConfig &#124; undefined` |  |
 | `credentials?` | `Readonly<Record<string, string>> &#124; null &#124; undefined` |  |
+| `oauthClientSecret?` | `string &#124; null &#124; undefined` | 单独更新或清除预注册 OAuth Client Secret；不得与 name/enabled/transport 混合提交。 |
 
 ### UpdateModelConfigInput
 
@@ -2182,7 +2201,7 @@ type ToolEffect = 'read' | 'write' | 'execute'
 | `expectedRevision` | `string` |  |
 | `configuration` | `WecomChannelSetting` |  |
 | `bindings` | `ChannelBindingSetting[]` |  |
-| `replacement?` | `{ accountId: string; secret: string } &#124; undefined` | 更换该账号的 Bot ID 时使用；先验证新凭据，成功后由 Gateway 分配新的账号 ID。 |
+| `replacement?` | `{ accountId: string; secret: string; } &#124; undefined` | 更换该账号的 Bot ID 时使用；先验证新凭据，成功后由 Gateway 分配新的账号 ID。 |
 
 ### UpdateWecomChannelCredentialInput
 

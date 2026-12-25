@@ -418,6 +418,7 @@ HTTP 创建 Run 的公开输入；来源与执行身份由宿主派生，不允�
 | `input` | `string` | 是 | 用户原始文字；正文、图片、引用至少一项非空 |
 | `attachmentIds` | `string[]` | 否 | 同会话已上传图片 ID，最多 4 项且不重复 |
 | `references` | `readonly ContentReference[]` | 否 | 有序纯文本引用快照；缺省为空，最多 10 段 |
+| `commandSpans` | `readonly CommandSpan[]` | 否 | 已确认的命令范围，最多 128 枚；不改写原文 |
 
 模型、思考等级、目录与权限由当前 Session 提供，不属于创建 Run 的请求字段。
 
@@ -425,9 +426,13 @@ HTTP 创建 Run 的公开输入；来源与执行身份由宿主派生，不允�
 
 ## EditRunRequest
 
-结构与 [StartRunRequest](#startrunrequest) 相同，用于编辑最后一轮用户消息。`input` 必填；省略 `attachmentIds` 或 `references` 保留原值，显式数组替换，空数组清除。正文、图片、引用至少一项非空，引用的 ID、原文和顺序参与操作幂等判断。
+结构与 [StartRunRequest](#startrunrequest) 相同，用于编辑最后一轮用户消息。`input` 必填；省略 `attachmentIds` 或 `references` 保留原值，显式数组替换，空数组清除。正文、图片、引用至少一项非空，引用的 ID、原文、顺序和命令位置参与操作幂等判断。`commandSpans: []` 清除标签；省略时仅原文不变才可保留原位置。
 
 源码：[EditRunRequest](../../../packages/protocol/src/gateway/index.ts)。
+
+## CommandSpan
+
+用户确认的命令在原始文字中的 UTF-16 代码单元半开区间 `{ start: number, end: number }`。必须严格按起点排序，不重叠、不越界或切断代理对；切片必须是 `/plan`、`/new`、`/compact`、`/skill:名称` 或 `/mcp:服务ID`。仅允许 `start` 与 `end`；未标注的同名文字仍按既有规则处理。源码：[command.ts](../../../packages/protocol/src/domain/command.ts)。
 
 ## ContentReference
 
@@ -583,6 +588,7 @@ Session 入口能力；由 Gateway 根据当前路由指针计算。
 | `toolCallId` | `string` | 否 | tool 角色对应的 toolCallId |
 | `createdAt` | `string` | 是 | 创建时间（ISO 8601） |
 | `references` | `readonly ContentReference[]` | 否 | 用户显式提交的有序引用资料，与正文独立；缺省为空。 |
+| `commandSpans` | `readonly CommandSpan[]` | 否 | 用户消息中相对 `content` 的命令范围；缺省为空。 |
 
 关联类型：[Session](#session)、[Run](#run)、[ImageAttachment](#imageattachment)、[ContentReference](#contentreference)、[ToolCall](#toolcall)、[MessageRole](#messagerole)。
 
@@ -602,6 +608,7 @@ Run 实体只包含业务事实；不返回提示词、资源授权或依赖配�
 | `input` | `string` | 是 | 按 run.created.data.inputSourceRef 从同库 Pi Entry 投影的原始提交，不对应 runs 表字段 |
 | `attachments` | `readonly ImageAttachment[]` | 否 | 从原始输入正文投影的有序图片元数据，与初始用户消息共用记录；不对应 runs 表列，无图片时可省略。 |
 | `references` | `readonly ContentReference[]` | 否 | 与原始输入同记录保存的有序引用快照；不对应 runs 表列，缺省为空。 |
+| `commandSpans` | `readonly CommandSpan[]` | 否 | 从初始用户原文记录一同投影，与 `input` 对齐。 |
 | `agentId` | `string` | 是 | 从所属 Session 投影的固定 Agent 归属 |
 | `execution` | `RunExecutionSnapshot` | 是 | 从 Session 与入站关联派生的可信来源和 runtimeKey；不对应 runs 表字段，恢复不得改成其他来源 |
 | `effectiveAccessPolicy` | `RunAccessPolicy` | 否 | 最近一次接管或会话实时切换记录的生效策略；已准入调用保留当次授权，恢复重新计算。 |
@@ -666,10 +673,11 @@ Run 操作的即时状态快照，不等待后台执行结束。
 | `delivery` | queue / steer | 是 | 后续独立 Run 或当前 Run 引导 |
 | `input` | string | 是 | 尚未送达的原始正文 |
 | `references` | ContentReference[] | 是 | 有序资料快照 |
+| `commandSpans` | CommandSpan[] | 否 | 队列原文中的标签位置 |
 | `attachments` | ImageAttachment[] | 是 | 当前队列项占用的图片 |
 | `errorCode` | string / null | 是 | 准备失败原因 |
 
-提交 `SubmitSessionInput` 为 `{ input, attachmentIds?, references? }`；编辑额外携带 revision，引导为 `{ revision, runId }`。完整行为与各方法响应见[会话输入 API](./session-inputs.md)。源码：[session-input.ts](../../../packages/protocol/src/domain/session-input.ts)。
+提交 `SubmitSessionInput` 为 `{ input, attachmentIds?, references?, commandSpans? }`；编辑额外携带 revision，引导为 `{ revision, runId }`。完整行为与各方法响应见[会话输入 API](./session-inputs.md)。源码：[session-input.ts](../../../packages/protocol/src/domain/session-input.ts)。
 
 ## ConversationSnapshot
 
@@ -2322,7 +2330,7 @@ Gateway 为本次执行在内存中装配的资源访问策略，不持久化为
 | `catalogDigest` | `string` | 是 | Skill 目录摘要 |
 | `entries` | `readonly SkillSnapshotEntry[]` | 是 | 已发现的目录项或 Skill 条目 |
 | `diagnostics` | `readonly SkillDiagnostic[]` | 是 | 可展示的脱敏诊断列表 |
-| `requestedSkill` | `string` | 否 | 本轮显式请求的 Skill 名称 |
+| `requestedSkills` | `readonly string[]` | 否 | 按首次出现顺序去重的显式技能名称 |
 
 关联类型：[SkillDiagnostic](#skilldiagnostic)、[SkillSnapshotEntry](#skillsnapshotentry)。
 

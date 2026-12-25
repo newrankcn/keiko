@@ -12,8 +12,8 @@ interface PromptAddMenuProps {
   disabled: boolean
   directoryDisabled?: boolean
   isPickingDirectory: boolean
-  onSelectSkill: (name: string) => void
-  onSelectMcp: (serverId: string) => void
+  onSelectSkill: (name: string, description: string) => void
+  onSelectMcp: (serverId: string, description: string) => void
   onPickDirectory: () => Promise<void>
   onAddImages?: () => void
   onSaveProject?: () => void
@@ -151,7 +151,7 @@ export function PromptAddMenu({
                   type="button"
                   data-menu-item
                   title={`${skill.name}\n${skill.description}`}
-                  onClick={() => { setOpen(false); onSelectSkill(skill.name) }}
+                  onClick={() => { setOpen(false); onSelectSkill(skill.name, skill.description) }}
                   className={itemClassName}
                 >
                   <Sparkles className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -180,7 +180,7 @@ export function PromptAddMenu({
                     data-menu-item
                     disabled={Boolean(reason)}
                     title={reason ?? `在消息中指定使用 MCP ${server.id}`}
-                    onClick={() => { setOpen(false); onSelectMcp(server.id) }}
+                    onClick={() => { setOpen(false); onSelectMcp(server.id, server.name || server.id) }}
                     className={itemClassName}
                   >
                     <Plug className="h-4 w-4 shrink-0 text-muted-foreground" />

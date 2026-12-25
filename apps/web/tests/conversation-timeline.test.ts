@@ -80,6 +80,23 @@ describe('本地消息生命周期', () => {
     expect(promptDraftStore.getState().localMessages[session]).toEqual([sending])
   })
 
+  it('标签与正文同修订，旧发送完成不清理新草稿中的标签', () => {
+    const store = promptDraftStore.getState()
+    const key = getNewSessionDraftKey(null)
+    const session = 'session:s-command'
+    store.updateDraft(key, (current) => ({ ...current, input: '排查 /plan' }))
+    const plain = promptDraftStore.getState().drafts[key]!
+    const tags = [{ start: 3, end: 8, description: '制定计划' }]
+    store.updateDraft(key, (current) => ({ ...current, tags }))
+    const tagged = promptDraftStore.getState().drafts[key]!
+    expect(tagged.revision).toBeGreaterThan(plain.revision)
+    store.moveDraft(key, session)
+    store.completeDraft(session, plain)
+    expect(promptDraftStore.getState().drafts[session]).toMatchObject({ input: plain.input, tags })
+    store.completeDraft(session, promptDraftStore.getState().drafts[session]!)
+    expect(promptDraftStore.getState().drafts[session]).toBeUndefined()
+  })
+
   it('丢弃会话后，导航前发出的迟到回执不能复活本地气泡', () => {
     const store = promptDraftStore.getState()
     const key = 'session:s1'

@@ -8,7 +8,9 @@ import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
 import type { ConversationRunView, ConversationToolView } from '@keiko/protocol/gateway'
 import { BookOpen, Check, Copy, Loader2, Pencil, Play, RefreshCw, Send } from 'lucide-react'
 import { Button } from '../../ui/button.js'
-import { Textarea } from '../../ui/textarea.js'
+import { PromptEditor } from './PromptEditor.js'
+import { UserInputText } from './UserInputText.js'
+import type { CommandSpan } from '@keiko/protocol/domain'
 import { Trace } from '../../ui/trace.js'
 import { buildConversationRenderItems } from '../../models/conversation/conversation-timeline.js'
 import type { ConversationProcessItem } from '../../models/conversation/conversation-timeline.js'
@@ -101,11 +103,12 @@ const ProcessGroup = memo(function ProcessGroup({ items, allTools, active }: {
 /** 原位编辑正文与引用并保留原图；取消保留正式记录，失败保留草稿，重复提交由同步锁拦截。 */
 const EditableUserMessage = memo(function EditableUserMessage({ message, onResend, disabled }: {
   message: Message
-  onResend?: (input: string, references: readonly ContentReference[]) => Promise<boolean>
+  onResend?: (input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) => Promise<boolean>
   disabled: boolean
 }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(message.content)
+  const [tags, setTags] = useState<readonly CommandSpan[]>(message.commandSpans ?? [])
   const [references, setReferences] = useState<readonly ContentReference[]>(message.references ?? [])
   const [sending, setSending] = useState(false)
   const inFlight = useRef(false)
@@ -114,7 +117,7 @@ const EditableUserMessage = memo(function EditableUserMessage({ message, onResen
     if (!onResend || disabled || inFlight.current || (!draft.trim() && !message.attachments?.length && !references.length)) return
     inFlight.current = true
     setSending(true)
-    try { if (await onResend(draft, references)) setEditing(false) }
+    try { if (await onResend(draft, references, tags)) setEditing(false) }
     finally { inFlight.current = false; setSending(false) }
   }
   return <>
@@ -123,10 +126,9 @@ const EditableUserMessage = memo(function EditableUserMessage({ message, onResen
       {editing ? <>
         {references.length > 0 && <ContentReferenceCards references={references} disabled={sending || disabled}
           onRemove={(id) => setReferences((current) => current.filter((reference) => reference.id !== id))} />}
-        <Textarea autoFocus aria-label="编辑最后一条用户消息" value={draft} disabled={sending}
-          className="min-h-28 resize-y" onChange={(event) => setDraft(event.target.value)}
+        <PromptEditor autoFocus label="编辑最后一条用户消息" input={draft} tags={tags} disabled={sending}
+          onChange={(input, spans) => { setDraft(input); setTags(spans) }}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing) return
             if (event.key === 'Escape' && !sending) setEditing(false)
             if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void resend() }
           }} />
@@ -138,12 +140,12 @@ const EditableUserMessage = memo(function EditableUserMessage({ message, onResen
           </Button>
         </div>
       </> : <>
-        {message.content && <div data-reference-source="">{message.content}</div>}
+        {message.content && <div data-reference-source=""><UserInputText input={message.content} commandSpans={message.commandSpans} /></div>}
         <MessageReferences references={message.references} />
       </>}
     </UserMessageBubble>
     {onResend && !editing && <button type="button" disabled={disabled} onClick={() => {
-      setDraft(message.content); setReferences(message.references ?? []); setEditing(true)
+      setDraft(message.content); setTags(message.commandSpans ?? []); setReferences(message.references ?? []); setEditing(true)
     }}
       className="mt-1 flex items-center gap-1 rounded-full px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer disabled:opacity-50">
       <Pencil className="h-3 w-3" />编辑消息
@@ -202,7 +204,7 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
   onOpenFile: (href: string, run: Run) => void
   onOpenFileChange: (path: string, views: readonly ConversationRunView[]) => void
   onImplementPlan?: (planId: string, run: Run) => Promise<boolean>
-  onResend?: (run: Run, input: string, references: readonly ContentReference[]) => Promise<boolean>
+  onResend?: (run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) => Promise<boolean>
   onContinue?: (run: Run) => Promise<boolean>
   editDisabled?: boolean
 }) {
@@ -210,8 +212,8 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
   const [copied, setCopied] = useState(false)
   const [continuing, setContinuing] = useState(false)
   const continuePending = useRef(false)
-  const resend = useCallback((input: string, references: readonly ContentReference[]) =>
-    onResend?.(run, input, references) ?? Promise.resolve(false), [onResend, run])
+  const resend = useCallback((input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) =>
+    onResend?.(run, input, references, commandSpans) ?? Promise.resolve(false), [onResend, run])
   const hasReply = view.blocks.some((block) => block.type === 'text' && /\S/.test(block.text))
   const retryResponse = Boolean(onContinue && run.status === 'failed' && !view.interruptedText?.trim() && !hasReply && !view.tools.length)
   const continueResponse = async () => {

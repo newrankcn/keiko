@@ -1,12 +1,16 @@
-import { parseContentReferences, type ContentReference } from '@keiko/protocol/domain'
+import { parseContentReferences, type CommandSpan, type ContentReference } from '@keiko/protocol/domain'
 import { createStore } from 'zustand/vanilla'
 import type { ReplySelection } from './channel-replies.js'
 import type { DraftImage } from './chat-images.js'
 import type { LocalConversationMessage } from './conversation-submission.js'
 import { createUuid } from '../../ui/uuid.js'
 
-/** 尚未发送的输入；修订号跟随正文、图片和引用编辑，不影响同步目标选择。 */
+/** 描述只用于本地悬停，提交时仅传原文位置。 */
+export interface PromptTag extends CommandSpan { description?: string }
+
+/** 正文、标签和附件共用一个草稿修订。 */
 interface PromptDraft {
+  tags: readonly PromptTag[]
   input: string
   images: DraftImage[]
   references: readonly ContentReference[]
@@ -15,7 +19,7 @@ interface PromptDraft {
 }
 
 /** 无草稿时共用稳定空值，避免 Store 选择器生成新引用。 */
-export const EMPTY_PROMPT_DRAFT: PromptDraft = { input: '', images: [], references: [], revision: 0 }
+export const EMPTY_PROMPT_DRAFT: PromptDraft = { input: '', tags: [], images: [], references: [], revision: 0 }
 
 /** 新会话按项目分组；未归组入口独立保存，同一项目的智能体共享草稿。 */
 export function getNewSessionDraftKey(projectId: string | null): string {
@@ -26,7 +30,7 @@ export function getNewSessionDraftKey(projectId: string | null): string {
 interface PromptDraftStore {
   drafts: Record<string, PromptDraft>
   localMessages: Record<string, readonly LocalConversationMessage[]>
-  updateDraft: (key: string, update: (draft: PromptDraft) => Pick<PromptDraft, 'input' | 'images' | 'references'>) => void
+  updateDraft: (key: string, update: (draft: PromptDraft) => Pick<PromptDraft, 'input' | 'images' | 'references' | 'tags'>) => void
   /** 同步选择可先于正文，刷新目标时保留正文修订号。 */
   setReply: (key: string, reply: ReplySelection) => void
   /** 添加通过共享校验的引用；相同原文复用已有条目，返回 false。 */
@@ -55,7 +59,7 @@ export const promptDraftStore = createStore<PromptDraftStore>()((set, get) => ({
   updateDraft: (key, update) => {
     const current = get().drafts[key] ?? EMPTY_PROMPT_DRAFT
     const next = update(current)
-    if (next.input === current.input && next.images === current.images && next.references === current.references) return
+    if (next.input === current.input && next.tags === current.tags && next.images === current.images && next.references === current.references) return
     releaseImages(current.images.filter((image) => !next.images.some((item) => item.id === image.id)))
     const drafts = { ...get().drafts }
     if (next.input || next.images.length || next.references.length || current.reply) {
@@ -101,7 +105,7 @@ export const promptDraftStore = createStore<PromptDraftStore>()((set, get) => ({
     const input = current.revision === submitted.revision ? '' : current.input
     const reply = current.reply === submitted.reply ? undefined : current.reply
     const drafts = { ...get().drafts }
-    if (input || images.length || references.length || reply) drafts[key] = { input, images, references, reply, revision: ++nextRevision }
+    if (input || images.length || references.length || reply) drafts[key] = { input, tags: input ? current.tags : EMPTY_PROMPT_DRAFT.tags, images, references, reply, revision: ++nextRevision }
     else delete drafts[key]
     set({ drafts })
   },

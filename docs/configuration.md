@@ -292,7 +292,7 @@ Linux 系统级 Gateway 的工作目录由 unit 的 `WorkingDirectory=~` 按 `Us
 
 Gateway 在监听前完成配置加载、全局库及全部已发现 Agent 库的 SQL 迁移、结构校验和必要恢复。每库的 SQL、迁移记录、`user_version` 及结果校验在同一事务内提交，失败回滚并保留原数据。首次启用 Kit 基线支持全新安装。v5 使用已建立基线的现有数据目录，常规升级保留用户数据。迁移入口按安装包中的 `drizzle/` 解析资源，不新增配置字段；源码已接入，尚未运行验证。
 
-仓库根目录的 `pnpm dev` 在启动时编译 Gateway 及依赖，后端不监听源码变化自动重启。Web 的 Vite 开发端口默认为 `16270`，在 `apps/web/vite.config.ts` 的 `server.port` 中设置，修改后需重启 Vite 开发进程；`PORT` 仅覆盖 Gateway 及开发代理目标端口，不改变 Web 监听端口。Vite 开发服务器会先等待代理目标的 `/health` 返回 `service: "keiko-gateway"` 且 `ready: true`，再监听 Web 端口，避免 Gateway 初始化期间页面请求出现 `ECONNREFUSED`；最多等待 60 秒，超时则终止 Vite 启动并提示 Gateway 地址。单独启动 `@keiko/web` 开发服务器时也遵循此等待逻辑，需先启动 Gateway 或在等待期限内将其启动。Web 客户端（`apps/web` / `@keiko/web`）的 Vite 开发配置固定设置 `server.hmr: false`，关闭前端热更新与源码变化触发的自动页面刷新，便于 Keiko 在任务中修改自身源码。该配置需重启 Vite 开发进程后生效；后续前端源码修改通过手动刷新页面加载，后端源码修改应在任务完成后停止并重新执行 `pnpm dev`，重新编译后生效。
+仓库根目录的 `pnpm dev` 在启动前按拓扑顺序编译 Gateway、Web 及相关工作区依赖（将 Web 静态产物输出到 `apps/gateway/dist/web`），随后仅前台运行 `development` 环境的 Gateway（默认监听 `http://127.0.0.1:16370`，数据目录默认 `~/.keiko-dev`，可通过 `PORT` 或透传 CLI 参数覆盖）并由 Gateway 直接托管静态页面。运行期间前后端均不监听源码变化自动生效，便于 Keiko 在任务中修改自身源码；前后端源码修改需在任务完成后停止并重新执行 `pnpm dev` 重新编译后生效（重启后手动刷新浏览器加载新前端；仅改前端时也可单独执行 `pnpm --filter @keiko/web build` 后手动刷新页面）。如需单独启动前端 Vite 开发服务器（`pnpm --filter @keiko/web dev`），默认端口为 `16270`（在 `apps/web/vite.config.ts` 的 `server.port` 中设置，修改后需重启 Vite 进程；`PORT` 仅覆盖代理目标端口，不改变 Web 监听端口）；Vite 启动前仍会等待代理目标的 `/health` 返回 `service: "keiko-gateway"` 且 `ready: true`（最多 60 秒，超时终止并提示 Gateway 地址），且固定设置 `server.hmr: false` 关闭热更新与源码变化触发的自动页面刷新，后续前端源码修改需手动刷新页面加载。
 
 ### Gateway 持久实例身份
 
@@ -531,7 +531,7 @@ Extension 的输入队列使用 `keiko.sessions.inputs` 类型化方法；父进
 
 更新相关产物并重启 Gateway、重新加载页面后生效。扩展通过 `keiko.runs.start/edit` 提交相同 ContentReference 类型，正文与引用共同计量，不扩大权限。见 [会话 API](./extensions/api/conversations.md)。
 
-任务输入区在消息开头通过 `/` 按需打开内部指令、技能与 MCP 菜单，`/skill:`、`/mcp:` 限定类别；`/new` 打开保留当前智能体和项目的新会话草稿，`/compact` 沿用运行时的上下文压缩，`/plan` 进入持续的计划模式。候选选择只修改草稿，发送时才执行；`/new`、`/compact` 及独立 `/plan` 不能附带图片，`/plan <需求>` 可随需求附图。技能目录复用当前 Agent 与实际工作目录的查询接口，MCP 列表复用管理接口并展示不可用原因，不增加自动连接、权限或配置开关。该交互随更新后的 Web 资源加载生效，无需修改 `keiko.json` 或迁移数据库；开发环境关闭 HMR，更新资源后需按既有开发流程重新加载页面。具体操作见[控制台指南](./product/overview.md#31-创建与切换会话)。
+任务输入区在开头或空白后通过 `/` 打开内部指令、技能与 MCP 菜单，`/skill:`、`/mcp:` 限定类别。确认候选只在当前位置插入标签；发送后用原文与 `commandSpans` 原位回显，Gateway 在装配执行时才解析并去重。`/new`、`/compact` 仅独立使用；独立 `/plan` 不附图片或引用，带任务的 `/plan` 可附图。技能目录仍按当前 Agent 和实际工作目录加载；MCP 只生成使用提示，不增加自动连接或权限。功能需要支持 `inline-commands` 的 Gateway 和对应 Web 资源：先升级 Gateway，再刷新 Web；旧 Gateway 上不降级发送标签。无需修改 `keiko.json` 或迁移数据库；已有标签记录的实例不应直接回退旧运行时。见[控制台指南](./product/overview.md#31-创建与切换会话)。
 
 会话正文及 Markdown 文件阅读模式支持将标记为 `mermaid` 的围栏代码块渲染为图表，首次使用时按需加载渲染器。图表提供“查看源码／查看图表”和“复制”，复制代码块内的 Mermaid 源码；整条回复的复制仍保留完整 Markdown 原文与围栏标记。流式生成阶段先显示源码，当前模型消息提交后显示图表，无需等待整个 Run 结束；语法错误或渲染加载失败时保留源码和复制入口。同页多图使用独立 SVG ID 与临时渲染容器，容器在成功或失败后清理，切换内容或离开页面时忽略旧渲染结果。渲染器采用严格安全模式、纯 SVG 标签，不绑定图表中的交互回调。此功能无需配置字段或数据库迁移；更新 Web 依赖和构建产物并重新加载页面后生效。
 

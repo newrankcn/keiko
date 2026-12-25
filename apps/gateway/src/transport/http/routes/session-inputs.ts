@@ -97,7 +97,7 @@ export function registerSessionInputRoutes(
     const key = request.headers['idempotency-key']
     if (typeof key !== 'string' || !key.trim()) throw Object.assign(new Error('Idempotency-Key is required'), { code: 'MISSING_IDEMPOTENCY_KEY' })
     await assertSessionFullAccessAllowed(request, sessionId)
-    const { targetInboxId, ...payload } = object(request.body, ['input', 'attachmentIds', 'references', 'targetInboxId'])
+    const { targetInboxId, ...payload } = object(request.body, ['input', 'attachmentIds', 'references', 'commandSpans', 'targetInboxId'])
     const principal = request.authPrincipal
     if (targetInboxId !== undefined) {
       if (typeof targetInboxId !== 'string' || !targetInboxId.trim()) throw invalid()
@@ -110,7 +110,7 @@ export function registerSessionInputRoutes(
   })
   app.post('/v1/sessions/:sessionId/inputs/:inputRef', { config: { requiredPermission: 'chat:write' } }, async (request) => {
     const { sessionId, inputRef } = request.params as { sessionId: string; inputRef: string }
-    const body = object(request.body, ['revision', 'input', 'attachmentIds', 'references'])
+    const body = object(request.body, ['revision', 'input', 'attachmentIds', 'references', 'commandSpans'])
     const { revision, ...payload } = body
     await assertSessionFullAccessAllowed(request, sessionId)
     await inputs.edit(sessionId, inputRef, version(revision), parseSessionInputPayload(payload), request.authPrincipal?.userId)

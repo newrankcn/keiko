@@ -1,17 +1,25 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import type { KeyboardEvent, RefObject } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
+import type { RefObject } from 'react'
+import type { PromptEditorHandle } from './PromptEditor.js'
+import type { CommandSpan } from '@keiko/protocol/domain'
 import type { DirectoryAccessContext, FileMentionEntry, FileMentionList } from '@keiko/protocol/gateway'
 import { gatewayClient } from '../../models/gateway/api.js'
 
 /** 在光标处识别尚未完成的 @路径；邮箱和已加引号的引用不触发选择。 */
-function findMention(value: string, start: number, end: number) {
+function findMention(value: string, start: number, end: number, spans: readonly CommandSpan[]) {
   if (start === 0 || start !== end) return null
+  let left = 0, right = value.length
+  for (const tag of spans) {
+    if (tag.end <= start) left = tag.end
+    else if (tag.start < start) return null
+    else { right = tag.start; break }
+  }
   const at = value.lastIndexOf('@', start - 1)
-  if (at < 0 || (at > 0 && /[\w@]/.test(value[at - 1]!))) return null
+  if (at < left || (at > left && /[\w@]/.test(value[at - 1]!))) return null
   const query = value.slice(at + 1, start)
   if (/[\s@"'`<>]/.test(query) || query.length > 256) return null
-  const suffix = value.slice(start).match(/^[^\s@"'`<>]*/)?.[0] ?? ''
-  return { start: at, end: start + suffix.length, query }
+  const suffix = value.slice(start, right).match(/^[^\s@"'`<>]*/)?.[0] ?? ''
+  return { start: at, end: start + suffix.length, query, cursor: start, value }
 }
 
 /**
@@ -20,21 +28,19 @@ function findMention(value: string, start: number, end: number) {
  */
 export function useFileMentions(options: {
   input: string
-  setInput: (value: string) => void
-  textareaRef: RefObject<HTMLTextAreaElement | null>
+  editorRef: RefObject<PromptEditorHandle | null>
   agentId?: string
   directoryAccess?: DirectoryAccessContext
   directory: string | null
   contextKey: string
   disabled: boolean
 }) {
-  const { input, setInput, textareaRef, agentId, directoryAccess, directory, contextKey, disabled } = options
+  const { input, editorRef, agentId, directoryAccess, directory, contextKey, disabled } = options
   const [mention, setMention] = useState<(NonNullable<ReturnType<typeof findMention>> & { contextKey: string }) | null>(null)
   const [directories, setDirectories] = useState<string[]>([])
   const [activeIndex, setActiveIndex] = useState(0)
   const [revision, setRevision] = useState(0)
   const [result, setResult] = useState<{ key: string; data?: FileMentionList; error?: string } | null>(null)
-  const selectionFrame = useRef<number | null>(null)
   const listId = useId()
   const accessSessionId = directoryAccess?.sessionId
   const accessPermissionMode = directoryAccess?.permissionMode
@@ -45,7 +51,7 @@ export function useFileMentions(options: {
       ...(accessPermissionMode !== undefined ? { permissionMode: accessPermissionMode } : {}),
     }
   }, [accessSessionId, accessPermissionMode])
-  const currentMention = !disabled && mention?.contextKey === contextKey ? mention : null
+  const currentMention = !disabled && mention?.contextKey === contextKey && mention.value === input ? mention : null
   const mentionQuery = currentMention?.query
   const open = currentMention !== null
   const browseDirectory = directories.at(-1) ?? directory
@@ -56,14 +62,7 @@ export function useFileMentions(options: {
   const activeEntry = entries[activeIndex]
 
   const close = () => { setMention(null); setDirectories([]); setActiveIndex(0) }
-  useEffect(() => {
-    close()
-    if (selectionFrame.current !== null) cancelAnimationFrame(selectionFrame.current)
-  }, [contextKey, disabled])
-  useEffect(() => () => {
-    if (selectionFrame.current !== null) cancelAnimationFrame(selectionFrame.current)
-  }, [])
-
+  useEffect(() => { close() }, [contextKey, disabled])
   useEffect(() => {
     if (!requestKey || !agentId || !browseDirectory || mentionQuery === undefined) return
     const controller = new AbortController()
@@ -80,18 +79,9 @@ export function useFileMentions(options: {
     if (open && activeEntry) document.getElementById(`${listId}-${activeIndex}`)?.scrollIntoView({ block: 'nearest' })
   }, [open, activeIndex, activeEntry, listId])
 
-  const focusAt = (position: number) => {
-    if (selectionFrame.current !== null) cancelAnimationFrame(selectionFrame.current)
-    selectionFrame.current = requestAnimationFrame(() => {
-      textareaRef.current?.focus()
-      textareaRef.current?.setSelectionRange(position, position)
-      selectionFrame.current = null
-    })
-  }
-
-  const sync = (value: string, start: number, end: number) => {
+  const sync = (value: string, start: number, end: number, spans: readonly CommandSpan[]) => {
     if (disabled) return
-    const next = findMention(value, start, end)
+    const next = findMention(value, start, end, spans)
     if (!next) { close(); return }
     if (!currentMention || currentMention.start !== next.start) setDirectories([])
     setMention({ ...next, contextKey })
@@ -103,23 +93,20 @@ export function useFileMentions(options: {
     // JSON 引号保留空格、反斜杠和特殊字符，目录以分隔符结尾以便模型识别。
     const target = entry.kind === 'directory' && !/[\\/]$/.test(entry.path) ? `${entry.path}/` : entry.path
     const reference = `@${JSON.stringify(target)} `
-    setInput(input.slice(0, currentMention.start) + reference + input.slice(currentMention.end))
-    focusAt(currentMention.start + reference.length)
+    editorRef.current?.replace(currentMention.start, currentMention.end, reference, { value: input, cursor: currentMention.cursor })
     close()
   }
 
   const browse = (path?: string) => {
     if (!currentMention) return
+    if (!editorRef.current?.replace(currentMention.start, currentMention.end, '@', { value: input, cursor: currentMention.cursor })) { close(); return }
     setDirectories((previous) => path ? [...previous, path] : previous.slice(0, -1))
-    setInput(input.slice(0, currentMention.start) + '@' + input.slice(currentMention.end))
-    setMention({ ...currentMention, end: currentMention.start + 1, query: '' })
     setActiveIndex(0)
-    focusAt(currentMention.start + 1)
   }
 
   /** 候选菜单优先处理确认键，加载中按 Enter 也不会误发送消息。 */
-  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): boolean => {
-    if (!open || event.nativeEvent.isComposing) return false
+  const handleKeyDown = (event: KeyboardEvent): boolean => {
+    if (!open || event.isComposing) return false
     if (event.key === 'Escape') { event.preventDefault(); close(); return true }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()

@@ -1,4 +1,4 @@
-import { parsePlanCommand } from './planning.js'
+import { classifyInput, type CommandSpan } from './command.js'
 
 /** 用户选中后随消息提交的纯文本快照；不依赖来源消息或 DOM 偏移。 */
 export interface ContentReference {
@@ -44,8 +44,9 @@ export function parseContentReferences(value: unknown): readonly ContentReferenc
 }
 
 /** 独立控制指令不能消费引用；只检查用户正文，引用内的命令文字始终作为数据。 */
-export function assertContentReferenceCommand(input: string, references: readonly ContentReference[]): void {
-  if (references.length && (input.trim() === '/new' || input.trim() === '/compact' || parsePlanCommand(input) === '')) {
+export function assertContentReferenceCommand(input: string, references: readonly ContentReference[], spans?: readonly CommandSpan[]): void {
+  const control = classifyInput(input, spans).control
+  if (references.length && (control === '/new' || control === '/compact' || control === '/plan')) {
     throw invalidReferences('独立指令不能附带引用，请先移除引用或补充需求')
   }
 }

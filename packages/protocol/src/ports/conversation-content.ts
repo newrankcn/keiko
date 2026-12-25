@@ -11,6 +11,8 @@ export interface ConversationContent {
   content: string
   /** 与原始正文同记录保存的引用快照；不解析展开后的模型提示词。 */
   references?: readonly import('../domain/content-reference.js').ContentReference[]
+  /** 用户确认的命令在原文中的位置。 */
+  commandSpans?: readonly import('../domain/command.js').CommandSpan[]
   /** 与用户正文同记录保存的有序图片清单；Run 只投影初始输入，补充图片属于各自消息。 */
   attachments?: readonly import('../domain/attachment.js').ImageAttachment[]
   toolCalls?: readonly ToolCall[]
@@ -87,7 +89,7 @@ export interface ConversationEntryStoragePort {
     entries: readonly ConversationEntry[]): readonly ConversationEntryRecord[]
   /** 编辑先由业务事务清除旧提交/工具引用，再修剪原生依赖并覆盖保留的输入。 */
   replaceInput(session: Pick<Session, 'id' | 'agentId'>, runId: string, sourceRef: string, input: string,
-    references?: readonly import('../domain/content-reference.js').ContentReference[], attachments?: readonly import('../domain/attachment.js').ImageAttachment[]): void
+    references?: readonly import('../domain/content-reference.js').ContentReference[], attachments?: readonly import('../domain/attachment.js').ImageAttachment[], commandSpans?: readonly import('../domain/command.js').CommandSpan[]): void
 }
 
 /** 校验正文记录引用并精确转换为 SQLite 整数；不接受文件引用或非规范数字。 */
@@ -114,7 +116,7 @@ export interface ConversationContentPort {
   persistToolResult(session: Pick<Session, 'id' | 'agentId'>, runId: string, result: ToolResult): string
   /** 覆盖最后一轮原始输入并截去其模型上下文；调用前须确认执行器已完全退出。 */
   replaceInput(session: Pick<Session, 'id' | 'agentId'>, runId: string, sourceRef: string, input: string,
-    references?: readonly import('../domain/content-reference.js').ContentReference[], attachments?: readonly import('../domain/attachment.js').ImageAttachment[]): void
+    references?: readonly import('../domain/content-reference.js').ContentReference[], attachments?: readonly import('../domain/attachment.js').ImageAttachment[], commandSpans?: readonly import('../domain/command.js').CommandSpan[]): void
   /** 完整模型消息必须已存在；原始输入与宿主确认可追加非模型 custom Entry，重试沿用原引用。 */
   persist(session: Pick<Session, 'id' | 'agentId'>, message: Message,
     usedRefs: readonly string[], requireNative: boolean, inputRef?: string): string

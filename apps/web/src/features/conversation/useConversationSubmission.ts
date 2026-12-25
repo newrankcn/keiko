@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { AccessMode, ContentReference, Run, Session, SessionInputSnapshot, SessionMode, ThinkingLevel } from '@keiko/protocol/domain'
-import { assertContentReferenceCommand, canSyncWebReply, parseContentReferences, parsePlanCommand } from '@keiko/protocol/domain'
+import type { AccessMode, ContentReference, CommandSpan, Run, Session, SessionInputSnapshot, SessionMode, ThinkingLevel } from '@keiko/protocol/domain'
+import { assertContentReferenceCommand, canSyncWebReply, parseContentReferences, classifyInput, parseCommandSpans } from '@keiko/protocol/domain'
 import { toast } from 'sonner'
 import type { LocalConversationImage } from '../../models/conversation/chat-images.js'
 import type { ConversationSendRequest, LocalConversationInput } from '../../models/conversation/conversation-submission.js'
@@ -8,7 +8,7 @@ import { preparePlanImplementation } from '../../models/conversation/plan-implem
 import { promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
 import { createUuid } from '../../ui/uuid.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
-import { gatewayClient, createSession } from '../../models/gateway/api.js'
+import { gatewayClient, createSession, isInlineCommandsAvailable } from '../../models/gateway/api.js'
 import { appStore } from '../../models/workspace/app-store.js'
 
 interface SubmissionOptions {
@@ -44,6 +44,7 @@ export interface ConversationDraftSubmission {
   workDirectory: string | null
   images: readonly LocalConversationImage[]
   references: readonly ContentReference[]
+  commandSpans?: readonly CommandSpan[]
   thinkingLevel?: ThinkingLevel
   onPresented: () => void
 }
@@ -96,7 +97,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
     return () => { alive.current = false; nav.epoch += 1; uploadController.current?.abort(); unsubscribe() }
   }, [updatePending])
 
-  const submit = useCallback(async ({ input, workDirectory, images = [], thinkingLevel, references: rawReferences,
+  const submit = useCallback(async ({ input, workDirectory, images = [], thinkingLevel, references: rawReferences, commandSpans,
     onPresented, editedRun, continuedRun, retryId, implementation }: Pick<ConversationDraftSubmission, 'input'> &
       Partial<Omit<ConversationDraftSubmission, 'input'>> & {
         editedRun?: Run; continuedRun?: Run; retryId?: string; implementation?: { sessionId: string; planId: string }
@@ -116,11 +117,13 @@ export function useConversationSubmission(options: SubmissionOptions) {
     const implementationPlanId = implementation?.planId ?? previous?.implementationPlanId
     if (implementationPlanId && (!options.session || !options.canImplementPlan)) return false
     const isControl = Boolean(editedRun || continuedRun)
-    if (previous) { input = previous.input; images = previous.images; rawReferences = previous.references }
+    if (previous) { input = previous.input; images = previous.images; rawReferences = previous.references; commandSpans = previous.commandSpans }
     let references: readonly ContentReference[]
     try {
       references = parseContentReferences(rawReferences === undefined ? editedRun?.references : rawReferences)
-      assertContentReferenceCommand(input, references)
+      commandSpans = parseCommandSpans(input, commandSpans)
+      if ((commandSpans.length || editedRun?.commandSpans?.length) && !isInlineCommandsAvailable()) throw new Error('当前 Gateway 不支持命令标签，请先升级')
+      assertContentReferenceCommand(input, references, commandSpans)
     } catch (cause) { toast.error((cause as Error).message); return false }
     if (!implementationPlanId && !input.trim() && !images.length && !editedRun?.attachments?.length && !references.length) return false
 
@@ -137,7 +140,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
     const sendingImages = images.map(({ id, file, uploaded }) => ({ id, file, uploaded }))
     const preparedImages = [...sendingImages]
     let request = isControl ? controlRetry.current : previous?.request
-    const targetInboxId = implementationPlanId ? undefined : previous ? previous.targetInboxId : canSyncWebReply(input) ? options.targetInboxId : undefined
+    const targetInboxId = implementationPlanId ? undefined : previous ? previous.targetInboxId : canSyncWebReply(input, commandSpans) ? options.targetInboxId : undefined
     const queued = !implementationPlanId && (request?.queued ?? (options.queueInputs && !isControl))
     let local: LocalConversationInput | null = null
     let exitedPlanMode = false
@@ -182,7 +185,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
         afterRunId: previous ? previous.afterRunId : (storeBeforeSend.conversationSessionId === (target?.id ?? null)
           ? storeBeforeSend.conversationRuns.at(-1)?.run.id ?? null : null),
         createdAt: previous?.createdAt ?? new Date().toISOString(),
-        input, references, images: sendingImages, targetInboxId, implementationPlanId, queued,
+        input, references, commandSpans, images: sendingImages, targetInboxId, implementationPlanId, queued,
       }
       const localMessageId = local?.id
       const scrollId = previous ? undefined : localMessageId
@@ -230,7 +233,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
       }
       if (!isCurrent() || controller.signal.aborted) return false
       if (implementationPlanId) assertPlanImplementationAvailable()
-      const signature = JSON.stringify([target.id, input, attachmentIds, references, editedRun?.id, continuedRun?.id, targetInboxId])
+      const signature = JSON.stringify([target.id, input, ...(commandSpans.length ? [commandSpans] : []), attachmentIds, references, editedRun?.id, continuedRun?.id, targetInboxId])
       if (!request || request.signature !== signature || request.queued !== queued) {
         if (implementationPlanId && request) throw new Error('无法复用原实施请求，请刷新核对。')
         request = { signature, key: `desktop_${createUuid()}`, queued }
@@ -239,7 +242,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
 
       dispatched = true
       if (request.queued) {
-        const { queue } = await gatewayClient.submitSessionInput(target.id, { input, attachmentIds, references, targetInboxId }, request.key)
+        const { queue } = await gatewayClient.submitSessionInput(target.id, { input, attachmentIds, references, ...(commandSpans.length ? { commandSpans } : {}), targetInboxId }, request.key)
         if (isCurrent()) options.onQueued(queue)
         if (local) drafts.updateLocalMessage(key, local.id, () => null)
         if (options.modelId) appStore.getState().setLastModelSelection(options.modelId, selectedThinkingLevel)
@@ -248,8 +251,9 @@ export function useConversationSubmission(options: SubmissionOptions) {
       }
       const handle = continuedRun
         ? await gatewayClient.continueRun(continuedRun.id, request.key)
-        : editedRun ? await gatewayClient.editRun(editedRun.id, input, request.key, attachmentIds, references)
-          : await gatewayClient.startRun(target.id, input, request.key, attachmentIds, references)
+        : editedRun ? await gatewayClient.editRun(editedRun.id, input, request.key, attachmentIds, references,
+          commandSpans.length || editedRun.commandSpans?.length ? commandSpans : undefined)
+          : await gatewayClient.startRun(target.id, input, request.key, attachmentIds, references, commandSpans)
       if (isControl) controlRetry.current = undefined
       const store = appStore.getState()
       const submittedSessionId = target.id
@@ -260,7 +264,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
         : { ...entry, images: preparedImages, runId: handle.runId, status: 'accepted' })
       if (options.modelId) store.setLastModelSelection(options.modelId, selectedThinkingLevel)
       const storedSession = store.sessions.find((item) => item.id === submittedSessionId)
-      if (storedSession && parsePlanCommand(input) !== null) store.updateSessionInStore({ ...storedSession, mode: 'plan' })
+      if (storedSession && classifyInput(input, commandSpans).plan) store.updateSessionInStore({ ...storedSession, mode: 'plan' })
       // 受理后的快照读取失败不是发送失败，禁止据此创建另一条消息。
       if (isCurrent()) {
         updatePending(hasRun ? null : { sessionId: submittedSessionId, runId: handle.runId, isControl, localMessageId, scrollId })
@@ -315,7 +319,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
   }, [updatePending])
 
   const send = useCallback((draft: ConversationDraftSubmission) => submit(draft), [submit])
-  const resend = useCallback((run: Run, input: string, references: readonly ContentReference[]) => submit({ input, references, editedRun: run }), [submit])
+  const resend = useCallback((run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) => submit({ input, references, commandSpans, editedRun: run }), [submit])
   const continueRun = useCallback((run: Run) => submit({ input: '继续', continuedRun: run }), [submit])
   const retry = useCallback((id: string) => submit({ input: '', retryId: id }), [submit])
   const implementPlan = useCallback((planId: string, run: Run) =>

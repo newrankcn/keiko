@@ -39,22 +39,21 @@ cd keiko
 # 2. 安装工作区依赖
 pnpm install --frozen-lockfile
 
-# 3. 启动 Gateway 与 Web 开发模式
+# 3. 构建 Gateway 与 Web 静态产物并启动开发模式 Gateway
 pnpm dev
 ```
 
 开发环境默认约定：
 
-- **Gateway 开发端口**：`http://127.0.0.1:16370`（可通过 `PORT` 覆盖）
-- **Web 控制台开发端口**：`http://127.0.0.1:16270`
-- **Gateway Token**：开发模式自动读取或生成（默认路径 `~/.keiko/config/gateway-token`，可通过 `KEIKO_GATEWAY_TOKEN` 或 `KEIKO_GATEWAY_TOKEN_FILE` 覆盖）
-- 按 `Ctrl+C` 优雅停止全部本地开发进程。
+- **Gateway 与 Web 控制台开发地址**：`http://127.0.0.1:16370`（可通过 `PORT` 覆盖；直接托管 `apps/gateway/dist/web` 静态产物，运行期间不动态加载源码改动）
+- **Gateway Token**：开发模式自动读取或生成（默认路径 `~/.keiko-dev/config/gateway-token`，可通过 `KEIKO_GATEWAY_TOKEN` 或 `KEIKO_GATEWAY_TOKEN_FILE` 覆盖）
+- 按 `Ctrl+C` 优雅停止开发服务；修改源码后重新执行 `pnpm dev` 并手动刷新浏览器生效。如需前端 Vite 开发服务（`http://127.0.0.1:16270`），可另行执行 `pnpm --filter @keiko/web dev`。
 
 ### 常用研发命令
 
 | 命令 | 作用 |
 | --- | --- |
-| `pnpm dev` | 构建必要依赖并并行启动 Gateway 与 Web 开发服务 |
+| `pnpm dev` | 构建 Gateway、Web 静态产物及工作区依赖，并前台启动开发模式 Gateway（`16370`） |
 | `pnpm build:source` | 按拓扑顺序全量编译所有工作区包 |
 | `pnpm --filter <pkg> build` | 编译单个包（如 `@keiko/protocol`、`@keiko/pi-runtime`、`keiko`、`@keiko/web`） |
 | `pnpm run check` | 运行本地全套验收门禁（`check:arch` + `build:source` + `lint` + `test`） |

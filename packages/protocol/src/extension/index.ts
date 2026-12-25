@@ -7,7 +7,7 @@ export type * from './manifest.js'
 
 // 仅导出扩展使用的类型，不把内部存储端口、宿主管理或传输工具作为公开开发接口。
 export type { AccessMode, ToolEffect, Session, SessionKey, UpdateSessionInput, Run, RunHandle, RunQuestion,
-  Approval, ApprovalDecision, QuestionAnswer, ResolveQuestionInput, ContentReference,
+  Approval, ApprovalDecision, QuestionAnswer, ResolveQuestionInput, ContentReference, CommandSpan,
   SessionInputSnapshot, SubmitSessionInput, SessionPlanDocument, SessionPlanSummary, ImageAttachment,
   Project, CreateProjectInput, UpdateProjectInput, GitWorktree, ProjectWorktrees, CreateProjectWorktreeInput,
   WorktreeRemovalPreview, RemoveProjectWorktreeInput, DeleteMemoryDocumentInput, McpToolDescriptor,

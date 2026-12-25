@@ -35,6 +35,7 @@ export function isSameConversationRunView(
     prior.run.updatedAt !== incoming.run.updatedAt ||
     prior.run.errorReason !== incoming.run.errorReason ||
     prior.run.result !== incoming.run.result ||
+    JSON.stringify(prior.run.commandSpans) !== JSON.stringify(incoming.run.commandSpans) ||
     !isSameReply(prior.reply, incoming.reply)
   ) {
     return false
@@ -74,7 +75,8 @@ export function isSameConversationRunView(
   for (let i = 0; i < prior.messages.length; i += 1) {
     const a = prior.messages[i]!
     const b = incoming.messages[i]!
-    if (a.id !== b.id || a.role !== b.role || a.content !== b.content || a.createdAt !== b.createdAt) {
+    if (a.id !== b.id || a.role !== b.role || a.content !== b.content || a.createdAt !== b.createdAt ||
+        JSON.stringify(a.commandSpans) !== JSON.stringify(b.commandSpans)) {
       return false
     }
   }

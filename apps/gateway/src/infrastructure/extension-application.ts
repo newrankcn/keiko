@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import crypto from 'node:crypto'
 import { normalizeAgentId, parseSessionKey, parseSessionInputPayload, parseQuestionResolution,
-  parseImageAttachmentIds, parseContentReferences, isRunTerminalStatus, projectConversationRun, assertRunExecutionSessionBinding,
+  parseImageAttachmentIds, parseContentReferences, parseCommandSpans, isRunTerminalStatus, projectConversationRun, assertRunExecutionSessionBinding,
   resolveSessionPermissionMode, CHAT_IMAGE_LIMITS, type Session, type AgentConfig } from '@keiko/protocol'
 import { EXTENSION_OPERATIONS, KeikoError, isKeikoError, validateExtensionOperation, readExtensionResult, type ExtensionBusinessApi, type ExtensionOperationRequest,
   type ExtensionPermission, type JsonValue, type ListResult } from '@keiko/protocol/extension/host'
@@ -296,7 +296,7 @@ export class ExtensionApplication {
           assertSessionFullAccess(s)
           await store.assertSessionUsable(s.id)
           if (parts.kind !== 'local') throw error('SESSION_CHANNEL_MISMATCH')
-          const payload = parseSessionInputPayload({ input: input.input, ...(input.attachmentIds ? { attachmentIds: input.attachmentIds } : {}), ...(input.references ? { references: input.references } : {}) })
+          const payload = parseSessionInputPayload({ input: input.input, commandSpans: input.commandSpans, ...(input.attachmentIds ? { attachmentIds: input.attachmentIds } : {}), ...(input.references ? { references: input.references } : {}) })
           return d.runtime.start({ sessionId: s.id, ...payload, idempotencyKey: options.idempotencyKey,
             execution: { version: 1, runtimeKey: s.sessionKey, baseSessionKey: s.sessionKey, origin: { kind: 'local' } } })
         },
@@ -306,6 +306,7 @@ export class ExtensionApplication {
           await assertRunFullAccess(id)
           return d.runtime.reopen(id, { kind: 'edit', input: input.input, idempotencyKey: options.idempotencyKey,
             ...(input.attachmentIds !== undefined ? { attachmentIds: parseImageAttachmentIds(input.attachmentIds) } : {}),
+            ...(input.commandSpans !== undefined ? { commandSpans: parseCommandSpans(input.input, input.commandSpans) } : {}),
             ...(input.references !== undefined ? { references: parseContentReferences(input.references) } : {}) })
         },
         continue: async (id, options) => {

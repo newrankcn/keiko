@@ -1,4 +1,4 @@
-import { parsePlanCommand, type SessionInputRecord } from '@keiko/protocol'
+import { classifyInput, type CommandSpan, type SessionInputRecord } from '@keiko/protocol'
 
 /** 普通输入静音窗口；持久化接收时间只决定是否到期，不被轮询重置。 */
 export const SESSION_INPUT_DEBOUNCE_QUIET_MS = 800
@@ -8,9 +8,9 @@ export const SESSION_INPUT_DEBOUNCE_MAX_WAIT_MS = 2_500
 export const SESSION_INPUT_MERGED_MAX_BYTES = 32 * 1024
 
 /** 仅宿主控制指令免除普通文本防抖与合并。 */
-export function isSessionInputControl(input: string): boolean {
+export function isSessionInputControl(input: string, spans?: readonly CommandSpan[]): boolean {
   const normalized = input.trim()
-  return ['/compact', '/new', '/clear'].includes(normalized) || parsePlanCommand(normalized) !== null
+  return ['/compact', '/new', '/clear'].includes(normalized) || classifyInput(input, spans).plan
 }
 
 /** 普通文本到期时间由最后一条静音窗口与首条最大等待窗口共同限定。 */
@@ -35,9 +35,9 @@ export function isWithinSessionInputDebounceWindow(firstReceivedAt: string, prev
     next - first < SESSION_INPUT_DEBOUNCE_MAX_WAIT_MS
 }
 
-/** 含附件或引用的输入仍防抖，但不与相邻文本拼接。 */
+/** 含附件、引用、标签或显式技能前缀的输入仍防抖，但不与相邻文本拼接。 */
 export function isMergeableSessionInput(record: SessionInputRecord): boolean {
-  return record.input !== null && !isSessionInputControl(record.input) &&
+  return record.input !== null && !record.commandSpans?.length && !record.input.trimStart().startsWith('/skill:') && !isSessionInputControl(record.input) &&
     record.attachmentIds.length === 0 && record.references.length === 0
 }
 

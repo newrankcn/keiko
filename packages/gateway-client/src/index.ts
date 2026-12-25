@@ -2,6 +2,7 @@ import { RUN_EVENT_TYPES } from '@keiko/protocol/domain'
 import type {
   AccessMode,
   ContentReference,
+  CommandSpan,
   Approval,
   ApprovalDecision,
   CreateProjectInput,
@@ -1587,10 +1588,12 @@ export class KeikoGatewayClient {
     idempotencyKey: string,
     attachmentIds?: readonly string[],
     references?: readonly ContentReference[],
+    commandSpans?: readonly CommandSpan[],
   ): Promise<RunHandle> {
     const body: StartRunRequest = { input,
       ...(attachmentIds?.length ? { attachmentIds } : {}),
-      ...(references?.length ? { references } : {}) }
+      ...(references?.length ? { references } : {}),
+      ...(commandSpans?.length ? { commandSpans } : {}) }
     const response = await this.request<{ run: RunHandle }>(
       `/v1/sessions/${encodeURIComponent(sessionId)}/runs`,
       {
@@ -1603,9 +1606,10 @@ export class KeikoGatewayClient {
   }
 
   /** 覆盖最后一轮原始输入并重新生成；保留原 runId，不保存编辑版本。 */
-  async editRun(runId: string, input: string, idempotencyKey: string, attachmentIds?: readonly string[], references?: readonly ContentReference[]): Promise<RunHandle> {
+  async editRun(runId: string, input: string, idempotencyKey: string, attachmentIds?: readonly string[], references?: readonly ContentReference[], commandSpans?: readonly CommandSpan[]): Promise<RunHandle> {
     const body: EditRunRequest = { input, ...(attachmentIds !== undefined ? { attachmentIds } : {}),
-      ...(references !== undefined ? { references } : {}) }
+      ...(references !== undefined ? { references } : {}),
+      ...(commandSpans !== undefined ? { commandSpans } : {}) }
     const response = await this.request<{ run: RunHandle }>(`/v1/runs/${encodeURIComponent(runId)}/input`, {
       method: 'POST', headers: { 'Idempotency-Key': idempotencyKey },
       body: JSON.stringify(body),

@@ -377,6 +377,8 @@ export interface Run {
   attachments?: readonly import('./attachment.js').ImageAttachment[]
   /** 从原始输入 JSON 投影的有序引用快照，不对应 runs 表字段。 */
   references?: readonly import('./content-reference.js').ContentReference[]
+  /** 用户确认的命令在原文中的位置。 */
+  commandSpans?: readonly import('./command.js').CommandSpan[]
   /** 从所属 Session 投影的固定 Agent 归属。 */
   agentId: string
   /** 从 Session 与渠道入站关联派生的来源；Run 表不保存副本。 */
@@ -420,6 +422,8 @@ export interface Message {
   attachments?: readonly import('./attachment.js').ImageAttachment[]
   /** 用户显式提交的引用资料，与正文及其授权语义分开保存。 */
   references?: readonly import('./content-reference.js').ContentReference[]
+  /** 用户确认的命令在原文中的位置。 */
+  commandSpans?: readonly import('./command.js').CommandSpan[]
   /** assistant 角色发起的工具调用清单（若有） */
   toolCalls?: readonly ToolCall[]
   /** tool 角色对应的 toolCallId */

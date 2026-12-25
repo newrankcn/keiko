@@ -17,6 +17,8 @@ export interface StartRunInput {
   attachmentIds?: readonly string[]
   /** 用户提交的有序引用快照，与正文共同参与幂等判断。 */
   references?: readonly import('../domain/content-reference.js').ContentReference[]
+  /** 用户确认的命令在原文中的位置。 */
+  commandSpans?: readonly import('../domain/command.js').CommandSpan[]
   /** 当前 Gateway 进程内、Session 维度的创建幂等键；成功记录最多保留 1 小时及 1000 条。 */
   idempotencyKey: string
   /** 由可信宿主提供；HTTP 客户端不得直接传入。 */
@@ -25,7 +27,7 @@ export interface StartRunInput {
 
 /** 用户显式重开最后一个本地 Run；编辑替换输入，继续保留原始输入。 */
 export type ReopenRunInput =
-  | { kind: 'edit'; input: string; attachmentIds?: readonly string[]; references?: readonly import('../domain/content-reference.js').ContentReference[]; idempotencyKey: string }
+  | { kind: 'edit'; input: string; attachmentIds?: readonly string[]; references?: readonly import('../domain/content-reference.js').ContentReference[]; commandSpans?: readonly import('../domain/command.js').CommandSpan[]; idempotencyKey: string }
   | { kind: 'continue'; idempotencyKey: string }
 
 /** 工具策略与执行器共享的单次 Run 上下文。 */

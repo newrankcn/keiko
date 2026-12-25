@@ -1,4 +1,4 @@
-import { parseContentReferences, type ContentReference } from '@keiko/protocol'
+import { parseContentReferences, parseCommandSpans, type CommandSpan, type ContentReference } from '@keiko/protocol'
 import { uuidv7 } from '@earendil-works/pi-ai'
 import { CURRENT_SESSION_VERSION, SessionManager, type FileEntry, type SessionEntry } from '@earendil-works/pi-coding-agent'
 import { assertNoInlineConversationImages, conversationImageAttachments, externalizeConversationImages, hasConversationAttachmentManifest, hasConversationImages, hydrateConversationImages } from './conversation-attachments.js'
@@ -197,9 +197,9 @@ export class PiConversationStore implements ConversationContentPort {
     return sourceRefs.length ? this.project(session, this.storage.read(session, { sourceRefs })) : []
   }
 
-  replaceInput(session: Identity, runId: string, sourceRef: string, input: string, references?: readonly ContentReference[], attachments?: readonly import('@keiko/protocol').ImageAttachment[]): void {
+  replaceInput(session: Identity, runId: string, sourceRef: string, input: string, references?: readonly ContentReference[], attachments?: readonly import('@keiko/protocol').ImageAttachment[], commandSpans?: readonly CommandSpan[]): void {
     if (this.opened.has(session.id) || this.opening.has(session.id)) throw Object.assign(new Error('会话执行器尚未退出'), { code: 'WORKSPACE_BUSY' })
-    this.storage.replaceInput(session, runId, sourceRef, input, references, attachments)
+    this.storage.replaceInput(session, runId, sourceRef, input, references, attachments, commandSpans)
   }
 
   persistToolCall(session: Identity, runId: string, call: ToolCall): string {
@@ -226,9 +226,10 @@ export class PiConversationStore implements ConversationContentPort {
     const calls = message.toolCalls?.map((call) => call.toolCallId) ?? []
     const candidates = inputRef ? [] : nativeIds.length ? this.project(session, nativeIds.flatMap((entryId) => this.storage.read(session, { entryId })))
       : this.runContents(session, message.runId)
-    const match = candidates.find((entry) => !entry.toolCallOnly && !used.has(entry.sourceRef) &&
+    const match = message.commandSpans?.length ? undefined : candidates.find((entry) => !entry.toolCallOnly && !used.has(entry.sourceRef) &&
       entry.role === message.role && entry.toolCallId === message.toolCallId && entry.content === message.content &&
       JSON.stringify(entry.references ?? []) === JSON.stringify(message.references ?? []) &&
+      !entry.commandSpans?.length &&
       JSON.stringify(entry.toolCalls?.map((call) => call.toolCallId) ?? []) === JSON.stringify(calls))
     if (match) return match.sourceRef
     if (requireNative) throw consistencyError('Committed model message has no complete Pi Entry')
@@ -236,6 +237,7 @@ export class PiConversationStore implements ConversationContentPort {
       messageId: message.id, runId: message.runId, role: message.role, content: message.content,
       toolCalls: message.toolCalls, toolCallId: message.toolCallId,
       ...(message.references?.length ? { references: message.references } : {}),
+      ...(message.commandSpans?.length ? { commandSpans: message.commandSpans } : {}),
       ...(message.role === 'user' ? { attachments: message.attachments ?? [] } : {}),
     }, inputRef)
   }
@@ -297,9 +299,15 @@ export class PiConversationStore implements ConversationContentPort {
       } else {
         if (typeof data.content !== 'string') throw consistencyError('Host message content is missing')
         const references = parseContentReferences(data.references)
+        let commandSpans: readonly CommandSpan[]
+        try {
+          commandSpans = parseCommandSpans(data.content, data.commandSpans)
+          if (commandSpans.length && data.role !== 'user') throw consistencyError('Non-user command spans')
+        } catch { throw consistencyError('Invalid stored command spans') }
         contents.push({ ...base, role: data.role as Message['role'], content: data.content,
           ...(Array.isArray(data.attachments) ? { attachments: data.attachments as import('@keiko/protocol').ImageAttachment[] } : {}),
           ...(references.length ? { references } : {}),
+          ...(commandSpans.length ? { commandSpans } : {}),
           ...(data.toolCalls ? { toolCalls: data.toolCalls as readonly ToolCall[] } : {}),
           ...(typeof data.toolCallId === 'string' ? { toolCallId: data.toolCallId } : {}),
         })

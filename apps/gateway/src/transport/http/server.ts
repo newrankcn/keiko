@@ -237,6 +237,7 @@ function createDefaultGatewayStatus(deps: Pick<
       'conversation-history',
       ...(deps.telemetry ? ['system-traces' as const] : []),
       ...(deps.plans ? ['session-plans' as const] : []),
+      'inline-commands',
       ...(deps.managedBrowser ? ['managed-browser' as const] : []),
       ...(deps.authService && (deps.requireAuth ?? Boolean(deps.gatewayToken)) ? ['workspace-terminal' as const] : []),
       ...(deps.systemSettings ? ['system-settings' as const] : []),

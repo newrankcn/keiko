@@ -6,6 +6,7 @@ import {
   buildChannelSessionKey,
   buildKeikoSessionKey,
   DEFAULT_AGENT_LIMITS,
+  classifyInput,
   parseSessionKey,
   type Approval,
   type Message,
@@ -194,15 +195,16 @@ async function createRun(
   createdAt: string,
   input: string,
   agentDb?: Database.Database,
+  commandSpans?: Run['commandSpans'],
 ): Promise<Run> {
-  const config = buildConfig(session)
+  const config = { ...buildConfig(session), sessionMode: classifyInput(input, commandSpans).plan ? 'plan' as const : session.mode }
   const isWebOnChannel = config.execution.origin.kind === 'web'
   let inputRef: string | undefined
   let inputRevision: number | undefined
   if (isWebOnChannel) {
     const inputs = new SqliteSessionInputs(agentDb!)
     const claimed = agentDb!.transaction(() => {
-      const id = inputs.enqueue(session.id, { input }, `key-${runId}`, 20, createdAt, {
+      const id = inputs.enqueue(session.id, { input, commandSpans }, `key-${runId}`, 20, createdAt, {
         origin: config.execution.origin as { kind: 'web'; operatorId: string },
         assertTarget: () => undefined,
       })
@@ -216,7 +218,7 @@ async function createRun(
     id: runId,
     sessionId: session.id,
     agentId: session.agentId,
-    input,
+    input, commandSpans,
     status: 'running',
     modelTurns: 0,
     execution: config.execution,
@@ -230,7 +232,7 @@ async function createRun(
     sessionId: session.id,
     runId,
     role: 'user',
-    content: input,
+    content: input, commandSpans, recordId: '0',
     createdAt,
   }
   const createdEvent: RunEvent = {
@@ -355,6 +357,34 @@ describe('Agent 库查询索引迁移与长会话存储优化', () => {
     await facade.deleteSession(session.id)
     const afterDelete = await facade.getSessionMessageIndex(session.id)
     expect(afterDelete.toolNames).toEqual([])
+  })
+
+  it('从同一原文记录投影行内标签，支持位置编辑与清除', async () => {
+    const { facade } = createMemoryStoreFixture()
+    const session = await createTestSession(facade, 'sess-inline')
+    const input = '  排查 /plan登录 /skill:a\n  日志 /plan  '
+    const commandSpans = [{ start: 5, end: 10 }, { start: 13, end: 21 }]
+    const run = await createRun(facade, session, 'run-inline', '2026-01-01T00:01:00.000Z', input, undefined, commandSpans)
+    expect(await facade.getSession(session.id)).toMatchObject({ mode: 'plan' })
+    expect(await facade.getRun(run.id)).toMatchObject({ input, commandSpans })
+    const user = { role: 'user', content: input, commandSpans }
+    expect(await facade.getMessagesBySession(session.id)).toMatchObject([user])
+    expect((await facade.getConversationSnapshot(session.id))?.runs).toMatchObject([{ run: { input, commandSpans }, messages: [user] }])
+    expect(await facade.getSessionEvents(session.id)).toEqual(expect.arrayContaining([expect.objectContaining({
+      type: 'message.committed', data: expect.objectContaining({ message: expect.objectContaining(user) }),
+    })]))
+    await facade.transitionRunStatus({ runId: run.id, fromStatuses: ['running'], toStatus: 'completed',
+      event: { runId: run.id, seq: 0, type: 'run.completed', timestamp: run.createdAt, data: { result: 'done' } } })
+    const edit = (input: string, commandSpans?: Run['commandSpans']) => facade.reopenRunAtomic({ runId: run.id,
+      input: { kind: 'edit', input, commandSpans, idempotencyKey: 'edit-inline' }, config: buildConfig(session),
+    })
+    await expect(edit('旧客户端修改正文')).rejects.toMatchObject({ code: 'INVALID_ARGUMENTS' })
+    expect(await facade.getRun(run.id)).toMatchObject({ input, commandSpans, status: 'completed' })
+    await edit(input, [])
+    const [message] = await facade.getMessagesBySession(session.id)
+    expect(message).toMatchObject({ content: input })
+    expect(message?.commandSpans).toBeUndefined()
+    await expect(edit(input, commandSpans)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' })
   })
 
   it('getConversationSnapshot 批量查询完整返回多轮消息、工具、审批、渠道回复与分页游标', async () => {

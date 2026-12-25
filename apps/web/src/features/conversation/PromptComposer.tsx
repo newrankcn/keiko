@@ -1,17 +1,17 @@
-import { getModelThinkingLevels, getDefaultThinkingLevel, parsePlanCommand, assertContentReferenceCommand, canSyncWebReply,
-  isStandaloneSessionControlInput, type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
+import { getModelThinkingLevels, getDefaultThinkingLevel, classifyInput, MAX_COMMAND_SPANS, assertContentReferenceCommand,
+  type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
 import { chatImageModelError } from '../../models/conversation/chat-images.js'
 import { ContentReferenceCards } from './ContentReferences.js'
 import { PromptModelMenu } from './PromptModelMenu.js'
 import { appStore } from '../../models/workspace/app-store.js'
 import { useStore } from 'zustand'
-import { EMPTY_PROMPT_DRAFT, promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
-import React, { useState, useRef, useEffect, useLayoutEffect, useMemo } from 'react'
+import { EMPTY_PROMPT_DRAFT, promptDraftStore, type PromptTag } from '../../models/conversation/prompt-draft-store.js'
+import React, { useState, useRef, useEffect, useMemo } from 'react'
 import type { CHAT_IMAGE_LIMITS } from '@keiko/protocol/domain'
 import type { GitStatus } from '@keiko/protocol/gateway'
 import type { ConversationDraftSubmission } from './useConversationSubmission.js'
 import { createUuid } from '../../ui/uuid.js'
-import { gatewayClient } from '../../models/gateway/api.js'
+import { gatewayClient, isInlineCommandsAvailable } from '../../models/gateway/api.js'
 import {
   ArrowUp,
   Bot,
@@ -37,7 +37,7 @@ import { PromptAddMenu } from './PromptAddMenu.js'
 import { Attachment, AttachmentActions, AttachmentContent, AttachmentGroup, AttachmentMedia, AttachmentTitle } from '../../ui/attachment.js'
 import { Badge } from '../../ui/badge.js'
 import { ImagePreview } from '../../ui/ImagePreview.js'
-import { Textarea } from '../../ui/textarea.js'
+import { PromptEditor, type PromptEditorHandle } from './PromptEditor.js'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../ui/tooltip.js'
 
 export interface AvailableModelOption {
@@ -56,7 +56,7 @@ export interface AvailableModelOption {
 interface PromptComposerProps {
   draftKey: string
   /** 选中文本添加引用后，由页面恢复同一个输入框的焦点。 */
-  inputRef?: React.RefObject<HTMLTextAreaElement | null>
+  inputRef?: React.RefObject<PromptEditorHandle | null>
   /** 在原输入卡片内展示答题正文；普通草稿独立保留，权限仍可运行中切换。 */
   questionContent?: React.ReactNode
   queueContent?: React.ReactNode
@@ -218,10 +218,8 @@ export function PromptComposer({
     state.conversationSessionId === state.currentSessionId ? state.performance : null)
   const draft = useStore(promptDraftStore, (state) => state.drafts[draftKey] ?? EMPTY_PROMPT_DRAFT)
   const updateDraft = useStore(promptDraftStore, (state) => state.updateDraft)
-  const { input, images, references } = draft
-  const setInput = (value: React.SetStateAction<string>) => updateDraft(draftKey, (current) => ({
-    ...current, input: typeof value === 'function' ? value(current.input) : value,
-  }))
+  const { input, images, references, tags } = draft
+  const setInput = (input: string, tags: readonly PromptTag[]) => updateDraft(draftKey, (current) => ({ ...current, input, tags }))
   const [imageError, setImageError] = useState<string | null>(null)
   const [imageLimits, setImageLimits] = useState<typeof CHAT_IMAGE_LIMITS | null>(null)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -258,26 +256,28 @@ export function PromptComposer({
   }
   const [submitting, setSubmitting] = useState(false)
   const isComposingRef = useRef(false)
-  const localTextareaRef = useRef<HTMLTextAreaElement>(null)
-  const textareaRef = inputRef ?? localTextareaRef
+  const localEditorRef = useRef<PromptEditorHandle>(null)
+  const editorRef = inputRef ?? localEditorRef
   useEffect(() => { isComposingRef.current = false }, [draftKey, hasQuestion])
 
   const handleSubmit = async () => {
     const submitted = promptDraftStore.getState().drafts[draftKey] ?? EMPTY_PROMPT_DRAFT
     const { input, images, references } = submitted
-    const trimmed = input.trim()
-    if ((!trimmed && !images.length && !references.length) || (images.length && modelImageError) || disabled || isSyncing || submitting || isComposingRef.current) {
-      return
-    }
-
-    try { assertContentReferenceCommand(trimmed, references) }
-    catch (cause) { setImageError((cause as Error).message); return }
-    if (images.length && isStandaloneSessionControlInput(trimmed)) {
+    const text = submitted.tags.length ? input : input.trim()
+    if ((!text.trim() && !images.length && !references.length) || (images.length && modelImageError) || disabled || isSyncing || submitting || isComposingRef.current) return
+    const commandSpans = submitted.tags.map(({ start, end }) => ({ start, end }))
+    let control: string | undefined
+    try {
+      if (commandSpans.length && !isInlineCommandsAvailable()) throw new Error('当前 Gateway 不支持命令标签，请先升级')
+      assertContentReferenceCommand(text, references, commandSpans)
+      control = classifyInput(text, commandSpans).control
+    } catch (cause) { setImageError((cause as Error).message); return }
+    if (images.length && control) {
       setImageError('独立指令不能附带图片；计划模式可在填写需求后附图')
       return
     }
-    if (trimmed === '/new' && onNewSession) {
-      setInput('')
+    if (control === '/new' && onNewSession) {
+      setInput('', [])
       fileMentions.close()
       slashCommands.close()
       onNewSession()
@@ -294,21 +294,18 @@ export function PromptComposer({
       }
     }
     try {
-      if (parsePlanCommand(trimmed) === '' && onSelectSessionMode && !isRunning) {
+      if (control === '/plan' && onSelectSessionMode && !isRunning) {
         if (await onSelectSessionMode('plan')) complete()
       } else {
         // 本地气泡出现时即清空已转移的草稿，不等网络回执才折叠输入区。
-        await onSubmit({ input: trimmed, workDirectory, images, references, thinkingLevel: selectedThinkingLevel, onPresented: complete })
+        await onSubmit({ input: text, commandSpans, workDirectory, images, references, thinkingLevel: selectedThinkingLevel, onPresented: complete })
       }
     } finally {
       setSubmitting(false)
     }
   }
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (isComposingRef.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) {
-      return
-    }
+  const handleKeyDown = (e: KeyboardEvent) => {
     if (slashCommands.handleKeyDown(e) || fileMentions.handleKeyDown(e)) return
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
@@ -316,39 +313,11 @@ export function PromptComposer({
     }
   }
 
-  /** 菜单选择后恢复输入焦点与末尾光标，方便继续填写任务。 */
-  const focusInputEnd = () => {
-    fileMentions.close()
-    slashCommands.close()
-    requestAnimationFrame(() => {
-      const textarea = textareaRef.current
-      if (!textarea) return
-      textarea.focus()
-      textarea.setSelectionRange(textarea.value.length, textarea.value.length)
-    })
+  const insertTag = (token: string, description: string) => {
+    closeInputMenus()
+    if (tags.length >= MAX_COMMAND_SPANS) { setImageError(`每条消息最多 ${MAX_COMMAND_SPANS} 枚命令标签`); return }
+    editorRef.current?.insertTag(token, description)
   }
-
-  /** 显式技能命令必须位于消息开头；切换技能时替换旧前缀并保留任务正文。 */
-  const handleSelectSkill = (name: string) => {
-    setInput((value) => `/skill:${name} ${value.replace(/^\s*\/skill:\S+\s*/, '')}`)
-    focusInputEnd()
-  }
-
-  /** MCP 选择作为用户消息中的使用提示，实际发现、调用与审批仍由 Runtime 执行。 */
-  const handleSelectMcp = (serverId: string) => {
-    setInput((value) => value.trim()
-      ? `${value.trimEnd()}\n\n请使用 MCP 服务 ${serverId} 协助完成任务。`
-      : `请使用 MCP 服务 ${serverId} 完成以下任务：\n`)
-    focusInputEnd()
-  }
-
-  // 在绘制前和消息插入一起调整高度，避免列表先滚到底、下一帧再因输入区缩小而回跳。
-  useLayoutEffect(() => {
-    const textarea = textareaRef.current
-    if (!textarea) return
-    textarea.style.height = '64px'
-    if (input) textarea.style.height = `${Math.min(180, Math.max(textarea.scrollHeight, 64))}px`
-  }, [input, textareaRef])
 
   const placeholderText = disabled
     ? disabledReason || '当前状态下不可输入...'
@@ -380,21 +349,23 @@ export function PromptComposer({
   const inputContextKey = JSON.stringify([draftKey, currentAgent?.id, workingDirectoryPath, accessMode])
   const inputMenusDisabled = disabled || submitting || !isGatewayHealthy
   const fileMentions = useFileMentions({
-    input, setInput, textareaRef, agentId: currentAgent?.id, directory: workingDirectoryPath,
+    input, editorRef, agentId: currentAgent?.id, directory: workingDirectoryPath,
     contextKey: inputContextKey, directoryAccess, disabled: inputMenusDisabled,
   })
   const slashCommands = useSlashCommands({
-    input, setInput, textareaRef, agentId: currentAgent?.id, directory: workingDirectoryPath,
+    input, tags, editorRef, agentId: currentAgent?.id, directory: workingDirectoryPath,
     contextKey: inputContextKey, directoryAccess, disabled: inputMenusDisabled,
-    canStartNewSession: Boolean(onNewSession), hasImages: images.length > 0,
+    canStartNewSession: Boolean(onNewSession), hasImages: images.length > 0, hasReferences: references.length > 0,
   })
   const inputMenu = slashCommands.open ? slashCommands : fileMentions
   const closeInputMenus = () => { fileMentions.close(); slashCommands.close() }
-  const syncInputMenus = (textarea: HTMLTextAreaElement) => {
-    if (isComposingRef.current) return
-    fileMentions.sync(textarea.value, textarea.selectionStart, textarea.selectionEnd)
-    slashCommands.sync(textarea.value, textarea.selectionStart, textarea.selectionEnd)
+  const syncInputMenus = (value: string, start: number, end: number, spans: readonly PromptTag[]) => {
+    if (slashCommands.sync(value, start, end, spans)) fileMentions.close()
+    else fileMentions.sync(value, start, end, spans)
   }
+  const canSyncReply = useMemo(() => {
+    try { return !classifyInput(input, tags).control } catch { return false }
+  }, [input, tags])
   const effectiveWorkspaceRoots = useMemo<readonly FileRootDescriptor[]>(() => {
     if (workspaceRoots && workspaceRoots.length > 0) return workspaceRoots
     if (!workingDirectoryPath) return []
@@ -502,36 +473,17 @@ export function PromptComposer({
             </div>}
             <FileMentionMenu menu={fileMentions} />
             <SlashCommandMenu menu={slashCommands} />
-            <Textarea
-              ref={textareaRef}
-              value={input}
-              onChange={(event) => {
-                setInput(event.target.value)
-                syncInputMenus(event.target)
-              }}
-              onSelect={(event) => syncInputMenus(event.currentTarget)}
-              onBlur={closeInputMenus}
-              aria-expanded={inputMenu.open}
-              aria-controls={inputMenu.open ? inputMenu.listId : undefined}
-              aria-activedescendant={inputMenu.open && inputMenu.activeEntry ? `${inputMenu.listId}-${inputMenu.activeIndex}` : undefined}
-              aria-autocomplete="list"
-              onKeyDown={handleKeyDown}
+            <PromptEditor key={draftKey} editorRef={editorRef} input={input} tags={tags} onChange={setInput}
+              label="任务指令输入" menu={inputMenu} onSelection={syncInputMenus} onBlur={closeInputMenus}
+              onKeyDown={handleKeyDown} placeholder={placeholderText} disabled={disabled}
               onPaste={(event) => {
-                const files = Array.from(event.clipboardData.items).filter((item) => item.kind === 'file').map((item) => item.getAsFile()).filter((file): file is File => file !== null)
+                const files = Array.from(event.clipboardData?.files ?? [])
                 if (supportsImages && files.length) { event.preventDefault(); addImages(files) }
               }}
-              onCompositionStart={() => {
-                isComposingRef.current = true
-                closeInputMenus()
+              onComposition={(active) => {
+                isComposingRef.current = active
+                if (active) closeInputMenus()
               }}
-              onCompositionEnd={(event) => {
-                isComposingRef.current = false
-                syncInputMenus(event.currentTarget)
-              }}
-              placeholder={placeholderText}
-              disabled={disabled}
-              rows={2}
-              className="border-0 bg-transparent shadow-none resize-none px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-foreground placeholder:text-muted-foreground/80 focus-visible:ring-0 focus-visible:ring-offset-0 max-h-[180px]"
             />
           </>
 
@@ -552,8 +504,8 @@ export function PromptComposer({
                   if (imageAdditionError) setImageError(imageAdditionError)
                   else fileInput.current?.click()
                 } : undefined}
-                onSelectSkill={handleSelectSkill}
-                onSelectMcp={handleSelectMcp}
+                onSelectSkill={(name, description) => insertTag(`/skill:${name}`, description)}
+                onSelectMcp={(id, description) => insertTag(`/mcp:${id}`, description)}
                 onPickDirectory={onPickDirectory}
                 onSaveProject={workDirectory ? onSaveProject : undefined}
               />
@@ -650,7 +602,7 @@ export function PromptComposer({
                 onSelectModel={onSelectModel}
                 onSelectThinkingLevel={(level) => { void onSelectThinkingLevel?.(level) }}
               />
-              {canSyncWebReply(input) && replyControl}
+              {canSyncReply && replyControl}
               {/* 圆形发送或停止按钮 */}
               {(isRunning || hasQuestion) && onCancelRun && (
                 <Tooltip>

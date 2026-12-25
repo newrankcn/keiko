@@ -8,7 +8,9 @@ import type {
 } from '@keiko/protocol'
 import { SKILL_RULES_VERSION } from '@keiko/protocol'
 
-const EMPTY_DIGEST = '832a0cefd5787c901f4d333a2759100410242ee83767adf1e5186e86d81d8f31'
+import { createHash } from 'node:crypto'
+
+const EMPTY_DIGEST = createHash('sha256').update(JSON.stringify({ rulesVersion: SKILL_RULES_VERSION, entries: [] })).digest('hex')
 
 /** 内存测试默认使用的空 Skill 目录，禁止扫描宿主真实目录。 */
 export class EmptySkillCatalog implements SkillCatalogPort {
@@ -31,7 +33,8 @@ export class EmptySkillCatalog implements SkillCatalogPort {
     }
   }
 
-  prepare(_context: SkillDiscoveryContext): Promise<SkillCatalogSnapshot> {
+  prepare(_context: SkillDiscoveryContext, options?: { requestedSkills?: readonly string[] }): Promise<SkillCatalogSnapshot> {
+    if (options?.requestedSkills?.length) return Promise.reject(Object.assign(new Error(`Skill is not available: ${options.requestedSkills[0]}`), { code: 'SKILL_NOT_FOUND' }))
     return Promise.resolve(this.emptySnapshot())
   }
 

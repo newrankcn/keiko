@@ -2,7 +2,10 @@
 export type SkillSource = 'agent' | 'workspace' | 'user' | 'builtin'
 
 /** 当前宿主发现、提示规则、显式展开和 Pi 适配规则版本。 */
-export const SKILL_RULES_VERSION = 'keiko-skills-v1'
+export const SKILL_RULES_VERSION = 'keiko-skills-v2'
+
+/** 技能目录与显式命令共用的名称规则。 */
+export const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
 /** Skill 目录扫描所需的宿主上下文；workingDirectory 不提供默认值。 */
 export interface SkillDiscoveryContext {
@@ -35,7 +38,8 @@ export interface SkillCatalogSnapshot {
   catalogDigest: string
   entries: readonly SkillSnapshotEntry[]
   diagnostics: readonly SkillDiagnostic[]
-  requestedSkill?: string
+  /** 按用户首次选择顺序去重的显式技能，独立于目录排序。 */
+  requestedSkills?: readonly string[]
 }
 
 /** Bundle manifest 中的单个文件；path 始终是包内相对 POSIX 路径。 */

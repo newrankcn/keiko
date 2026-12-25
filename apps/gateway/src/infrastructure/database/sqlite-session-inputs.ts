@@ -11,7 +11,7 @@ import crypto from 'node:crypto'
 import type Database from 'better-sqlite3'
 import {
   assertSessionRecord, assertSessionInputTransition, conversationRecordId,
-  parseSessionInputPayload, parseSessionInputQueueState, parseSessionInputRecord, CHAT_IMAGE_LIMITS,
+  editCommandSpans, parseSessionInputPayload, parseSessionInputQueueState, parseSessionInputRecord, CHAT_IMAGE_LIMITS,
   type ImageAttachment, type Message, type SessionInputRecord, type SessionInputQueueState,
   type SessionInputSnapshot, type SubmitSessionInput, type WebInputOrigin, type WebReplyStatus, type WebReplyTarget,
 } from '@keiko/protocol'
@@ -82,7 +82,7 @@ export class SqliteSessionInputs {
         return { id, revision: record.revision, state: record.state, delivery: record.delivery,
           ...(record.webOrigin ? { webOrigin: record.webOrigin } : {}),
           ...(replyTarget ? { replyTarget } : {}),
-          input: record.input ?? '', references: record.references, attachments: this.validateAttachments(sessionId, record.attachmentIds), errorCode: record.errorCode }
+          input: record.input ?? '', references: record.references, ...(record.commandSpans?.length ? { commandSpans: record.commandSpans } : {}), attachments: this.validateAttachments(sessionId, record.attachmentIds), errorCode: record.errorCode }
       }) }
   }
 
@@ -123,10 +123,10 @@ export class SqliteSessionInputs {
     receivedAt: string, web?: { origin: WebInputOrigin; assertTarget(inboxId: string): void }, channelImagesPending = false): string {
     this.assertTransaction()
     if (!idempotencyKey.trim()) throw conflict('发送消息需要幂等键')
-    const payload = parseSessionInputPayload(value)
+    const { commandSpans, ...payload } = parseSessionInputPayload(value)
     const webOrigin = web?.origin
     const keyHash = hash(webOrigin ? JSON.stringify(['web', webOrigin.operatorId, idempotencyKey]) : idempotencyKey)
-    const requestHash = hash(JSON.stringify([payload.input, payload.attachmentIds, payload.references,
+    const requestHash = hash(JSON.stringify([payload.input, payload.attachmentIds, payload.references, ...(commandSpans?.length ? [commandSpans] : []),
       ...(webOrigin ? [webOrigin.operatorId, webOrigin.targetInboxId ?? null] : [])]))
     const matches = this.db.prepare("SELECT CAST(id AS TEXT) AS id FROM run_events WHERE session_id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.delivered','session.input.cancelled','session.input.failed') AND data_id = ?").all(sessionId, keyHash) as { id: string }[]
     if (matches.length > 1) throw corrupt('输入幂等身份重复')
@@ -142,7 +142,7 @@ export class SqliteSessionInputs {
     this.ensureQueue(sessionId)
     const now = receivedAt
     const record: SessionInputRecord = { version: 1, revision: 1, state: 'queued', delivery: 'queue', keyHash, requestHash,
-      ...payload, ...(webOrigin ? { webOrigin } : {}), ...(channelImagesPending ? { channelImagesPending: true } : {}),
+      ...payload, ...(commandSpans?.length ? { commandSpans } : {}), ...(webOrigin ? { webOrigin } : {}), ...(channelImagesPending ? { channelImagesPending: true } : {}),
       runId: null, targetEventRef: null, commitEventRef: null, errorCode: null, finishedAt: null, updatedAt: now }
     assertSessionRecord({ sessionId, runId: null, seq: null, type: 'session.input', timestamp: now, data: record })
     const row = this.db.prepare("INSERT INTO run_events(session_id, run_id, seq, type, data_id, timestamp, data) VALUES (?,NULL,NULL,'session.input.queued',?,?,?) RETURNING CAST(id AS TEXT) AS id").get(sessionId, keyHash, now, stringifyStorageJson(record)) as { id: string }
@@ -164,16 +164,18 @@ export class SqliteSessionInputs {
   edit(sessionId: string, inputRef: string, revision: number, value: SubmitSessionInput): void {
     const { record } = this.get(inputRef, sessionId)
     if (record.state !== 'queued' || record.channelImagesPending || record.revision !== revision) throw conflict('消息已经开始发送或已被编辑')
-    const payload = parseSessionInputPayload(value)
+    const commandSpans = editCommandSpans(record, value.input, value.commandSpans)
+    const { commandSpans: _validated, ...payload } = parseSessionInputPayload({ ...value, commandSpans })
     this.validateAttachments(sessionId, payload.attachmentIds)
-    this.update(inputRef, { ...record, ...payload, revision: record.revision + 1, updatedAt: new Date().toISOString() })
+    const { commandSpans: _old, ...rest } = record
+    this.update(inputRef, { ...rest, ...payload, ...(commandSpans.length ? { commandSpans } : {}), revision: record.revision + 1, updatedAt: new Date().toISOString() })
   }
 
   cancel(sessionId: string, inputRef: string, revision: number, errorCode: string | null = null, now = new Date().toISOString()): void {
     const { record } = this.get(inputRef, sessionId)
     if (record.state === 'cancelled' && record.revision === revision + 1) return
     if (!['queued', 'failed'].includes(record.state) || record.revision !== revision) throw conflict('消息已经开始发送或已变化')
-    const { channelImagesPending: _, ...closed } = record
+    const { channelImagesPending: _, commandSpans: _spans, ...closed } = record
     this.update(inputRef, { ...closed, state: 'cancelled', input: null, attachmentIds: [], references: [], errorCode,
       finishedAt: now, updatedAt: now, revision: record.revision + 1 })
   }
@@ -194,7 +196,7 @@ export class SqliteSessionInputs {
     if (!head?.id || head.ref !== inputRef) return null
     const first = this.get(head.ref, sessionId).record
     if (first.revision !== revision || first.input === null || first.channelImagesPending) return null
-    if (isSessionInputControl(first.input)) return target ? null : { ref: head.ref, record: this.claim(head.ref, revision) }
+    if (isSessionInputControl(first.input, first.commandSpans)) return target ? null : { ref: head.ref, record: this.claim(head.ref, revision) }
     if (first.channelBatch) return Date.parse(now) >= Date.parse(first.channelBatch.readyAt)
       ? { ref: head.ref, record: this.claim(head.ref, revision, target) } : null
 
@@ -234,7 +236,7 @@ export class SqliteSessionInputs {
     if (!firstRow) return null
     const first = this.get(firstRow.id, sessionId).record
     if (first.input === null) throw corrupt('排队输入正文缺失')
-    if (isSessionInputControl(first.input)) return { ref: firstRow.id, record: this.claim(firstRow.id, first.revision) }
+    if (isSessionInputControl(first.input, first.commandSpans)) return { ref: firstRow.id, record: this.claim(firstRow.id, first.revision) }
 
     const group = [{ ...firstRow, record: first }]
     let mergedText = first.input
@@ -306,6 +308,7 @@ export class SqliteSessionInputs {
     if (record.state !== 'dispatching' || record.runId !== null && record.runId !== message.runId ||
         message.role !== 'user' || message.content !== record.input ||
         JSON.stringify(message.references ?? []) !== JSON.stringify(record.references) ||
+        JSON.stringify(message.commandSpans ?? []) !== JSON.stringify(record.commandSpans ?? []) ||
         JSON.stringify(message.attachments?.map((image) => image.id) ?? []) !== JSON.stringify(record.attachmentIds)) throw conflict('正式消息与已认领输入不一致')
     const event = this.db.prepare('SELECT session_id AS sessionId, run_id AS runId, type, data FROM run_events WHERE id = ?').get(conversationRecordId(eventRef)) as { sessionId: string; runId: string; type: string; data: string } | undefined
     const data = event ? JSON.parse(event.data) as { inputRef?: string; messageCommit?: { role?: string; messageId?: string } } : null
@@ -320,7 +323,8 @@ export class SqliteSessionInputs {
     const attachments = this.validateAttachments(sessionId, record.attachmentIds)
     if (JSON.stringify(attachments) !== JSON.stringify(message.attachments ?? [])) throw conflict('队列图片清单已变化')
     const now = new Date().toISOString()
-    this.update(inputRef, { ...record, state: 'delivered', input: null, references: [], attachmentIds: [], runId: message.runId,
+    const { commandSpans: _spans, ...delivered } = record
+    this.update(inputRef, { ...delivered, state: 'delivered', input: null, references: [], attachmentIds: [], runId: message.runId,
       commitEventRef: eventRef, finishedAt: now, updatedAt: now, revision: record.revision + 1 })
   }
 

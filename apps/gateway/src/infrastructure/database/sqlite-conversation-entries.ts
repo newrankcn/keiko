@@ -1,7 +1,7 @@
 import { stringifyStorageJson } from './sqlite-value-validation.js'
 import { SqliteSessionInputs } from './sqlite-session-inputs.js'
 import { isDeepStrictEqual } from 'node:util'
-import { PI_ENTRY_RECORD_TYPES, sessionRecordMetadata, CONVERSATION_CONTEXT_ANCESTOR_TYPE, assertSessionRecord, conversationRecordId, parseContentReferences, type ContentReference, type ConversationEntry, type ConversationEntryRecord,
+import { PI_ENTRY_RECORD_TYPES, sessionRecordMetadata, CONVERSATION_CONTEXT_ANCESTOR_TYPE, assertSessionRecord, conversationRecordId, parseContentReferences, editCommandSpans, type CommandSpan, type ContentReference, type ConversationEntry, type ConversationEntryRecord,
   type ConversationEntryStoragePort, type Session, type TransactionCommitNotice } from '@keiko/protocol'
 import type Database from 'better-sqlite3'
 import type { AgentStoreManager } from './agent-store-manager.js'
@@ -199,7 +199,7 @@ export class SqliteConversationEntries implements ConversationEntryStoragePort {
   }
 
   /** 业务引用须先移除；保留旧祖先和其他 Run 的宿主记录，并按原生依赖逆序修剪。 */
-  replaceInput(identity: Identity, runId: string, sourceRef: string, input: string, references?: readonly ContentReference[], attachments?: readonly import('@keiko/protocol').ImageAttachment[]): void {
+  replaceInput(identity: Identity, runId: string, sourceRef: string, input: string, references?: readonly ContentReference[], attachments?: readonly import('@keiko/protocol').ImageAttachment[], commandSpans?: readonly CommandSpan[]): void {
     const db = this.database(identity)
     this.assertTransaction(db)
     const rows = this.read(identity, {})
@@ -233,12 +233,14 @@ export class SqliteConversationEntries implements ConversationEntryStoragePort {
     const nextReferences = parseContentReferences(references === undefined ? (data as { references?: unknown }).references : references)
     if (typeof input !== 'string') throw consistencyError('Replacement input is not text')
     const nextAttachments = attachments ?? (data as { attachments?: readonly import('@keiko/protocol').ImageAttachment[] }).attachments ?? []
-    const nextData = { ...data, content: input, references: nextReferences, attachments: nextAttachments } as Record<string, unknown>
+    const nextSpans = editCommandSpans({ input: data.content ?? null, commandSpans: (data as { commandSpans?: readonly CommandSpan[] }).commandSpans }, input, commandSpans)
+    const nextData = { ...data, content: input, references: nextReferences, attachments: nextAttachments, commandSpans: nextSpans } as Record<string, unknown>
     delete nextData.reference
+    if (!nextSpans.length) delete nextData.commandSpans
     assertStoredRecord(db, { sessionId: identity.id, runId, seq: null, type: 'pi.entry', timestamp: original.entry.timestamp,
       data: { ...original.entry, data: nextData } }, sourceRef)
-    db.prepare("UPDATE run_events SET data = json_set(json_remove(data, '$.data.reference'), '$.data.content', ?, '$.data.references', json(?), '$.data.attachments', json(?)) WHERE id = ?")
-      .run(input, JSON.stringify(nextReferences), JSON.stringify(nextAttachments), conversationRecordId(sourceRef))
+    db.prepare("UPDATE run_events SET data = json_set(data, '$.data', json(?)) WHERE id = ?")
+      .run(stringifyStorageJson(nextData), conversationRecordId(sourceRef))
     deleteConversationEntries(db, identity.id, removed.map((row) => row.sourceRef))
   }
 

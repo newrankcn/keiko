@@ -39,22 +39,21 @@ cd keiko
 # 2. Install workspace dependencies
 pnpm install --frozen-lockfile
 
-# 3. Start Gateway + Web Console in development mode
+# 3. Build Gateway + Web Console and start the development Gateway
 pnpm dev
 ```
 
 Development defaults:
 
-- **Gateway (dev)**: `http://127.0.0.1:16370` (override with `PORT`)
-- **Web Console (dev)**: `http://127.0.0.1:16270`
-- **Gateway Token**: automatically read or generated in dev mode (default `~/.keiko/config/gateway-token`, override with `KEIKO_GATEWAY_TOKEN` or `KEIKO_GATEWAY_TOKEN_FILE`)
-- Press `Ctrl+C` to stop all development processes cleanly.
+- **Gateway & Web Console (dev)**: `http://127.0.0.1:16370` (override with `PORT`; serves built static assets from `apps/gateway/dist/web` without live reload)
+- **Gateway Token**: automatically read or generated in dev mode (default `~/.keiko-dev/config/gateway-token`, override with `KEIKO_GATEWAY_TOKEN` or `KEIKO_GATEWAY_TOKEN_FILE`)
+- Press `Ctrl+C` to stop the development server cleanly; re-run `pnpm dev` and refresh the browser to load code changes. Run `pnpm --filter @keiko/web dev` (`http://127.0.0.1:16270`) separately if you need the Vite dev server.
 
 ### Common Development Commands
 
 | Command | Purpose |
 | --- | --- |
-| `pnpm dev` | Build required packages and start Gateway + Web Console dev servers |
+| `pnpm dev` | Build Gateway, Web Console static bundle, and dependencies, then start the development Gateway (`16370`) |
 | `pnpm build:source` | Compile all workspace packages in topological order |
 | `pnpm --filter <pkg> build` | Rebuild a single package (e.g. `@keiko/protocol`, `@keiko/pi-runtime`, `keiko`, `@keiko/web`) |
 | `pnpm run check` | Run the full local acceptance gate (`check:arch` + `build:source` + `lint` + `test`) |

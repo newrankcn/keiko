@@ -54,6 +54,8 @@ CreateSessionInput 字段见[公共输入](./README.md)。Agent 和项目归属�
 
 同一 Session 最多一个未结束 Run；冲突为 WORKSPACE_BUSY。模型参数必须整轮提交后才执行工具；终态不可被自动回调覆盖。编辑/继续原 Run 前必须等待旧执行器实际退出。
 
+Run 与队列输入支持可选 `commandSpans`，用于保留已确认的行内命令；有标签时发送原文和位置，不改写 `input`。编辑时更改带标签的原文必须声明新位置，空数组清除。见 [CommandSpan](../../reference/http/schemas.md#commandspan)。
+
 Run 创建键在当前 Gateway 进程内排重，成功结果保留最多一小时/1000 条；重启、过期或淘汰后先查事实，不能把 API 类型化误解为获得永久幂等。编辑和继续保留各自操作键及原业务提交边界。
 
 ```ts

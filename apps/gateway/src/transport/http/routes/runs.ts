@@ -1,4 +1,4 @@
-import { parseContentReferences, parseImageAttachmentIds, parseQuestionResolution, resolveSessionPermissionMode } from '@keiko/protocol'
+import { parseContentReferences, parseCommandSpans, parseImageAttachmentIds, parseQuestionResolution, resolveSessionPermissionMode } from '@keiko/protocol'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type {
   AgentCatalog,
@@ -60,10 +60,10 @@ export function registerRunRoutes(
       throw err
     }
 
-    const body = request.body as { input?: unknown; attachmentIds?: unknown; references?: unknown } | undefined
+    const body = request.body as { input?: unknown; attachmentIds?: unknown; references?: unknown; commandSpans?: unknown } | undefined
     if (
       !body || typeof body !== 'object' || Array.isArray(body) ||
-      Object.keys(body).some((key) => key !== 'input' && key !== 'attachmentIds' && key !== 'references') ||
+      Object.keys(body).some((key) => key !== 'input' && key !== 'attachmentIds' && key !== 'references' && key !== 'commandSpans') ||
       typeof body.input !== 'string'
     ) {
       const err = new Error('input string is required in request body')
@@ -95,6 +95,7 @@ export function registerRunRoutes(
       input: body.input,
       attachmentIds,
       references,
+      commandSpans: parseCommandSpans(body.input, body.commandSpans),
       idempotencyKey,
       execution: {
         version: 1,
@@ -110,14 +111,15 @@ export function registerRunRoutes(
   app.post('/v1/runs/:runId/input', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { runId } = request.params as { runId: string }
     const idempotencyKey = requireOperationKey(request)
-    const body = request.body as { input?: unknown; attachmentIds?: unknown; references?: unknown } | undefined
+    const body = request.body as { input?: unknown; attachmentIds?: unknown; references?: unknown; commandSpans?: unknown } | undefined
     if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.input !== 'string' ||
-        Object.keys(body).some((key) => key !== 'input' && key !== 'attachmentIds' && key !== 'references')) {
+        Object.keys(body).some((key) => key !== 'input' && key !== 'attachmentIds' && key !== 'references' && key !== 'commandSpans')) {
       throw Object.assign(new Error('input string is required'), { code: 'INVALID_ARGUMENTS' })
     }
     await assertRunFullAccessAllowed(request, runId)
     const handle = await runtime.reopen(runId, { kind: 'edit', input: body.input, idempotencyKey,
       ...(body.attachmentIds !== undefined ? { attachmentIds: parseImageAttachmentIds(body.attachmentIds) } : {}),
+      ...(body.commandSpans !== undefined ? { commandSpans: parseCommandSpans(body.input, body.commandSpans) } : {}),
       ...(body.references !== undefined ? { references: parseContentReferences(body.references) } : {}) })
     return reply.status(202).send({ run: handle })
   })

@@ -1264,6 +1264,7 @@ export class KeikoApp {
         'chat-images',
         'session-input-queue',
         'session-plans',
+        'inline-commands',
         'managed-browser',
         ...(this.requireAuth || !isLoopbackHost(this.gatewayHost) ? ['workspace-terminal' as const] : []),
         'questions',

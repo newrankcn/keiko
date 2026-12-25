@@ -1,4 +1,4 @@
-import type { ContentReference } from '@keiko/protocol/domain'
+import type { ContentReference, CommandSpan } from '@keiko/protocol/domain'
 import type { LocalConversationImage } from './chat-images.js'
 
 /** 未确认受理时，显式重试必须复用原请求的幂等键和投递方式。 */
@@ -16,6 +16,7 @@ export interface LocalConversationInput {
   readonly createdAt: string
   readonly images: readonly LocalConversationImage[]
   readonly references: readonly ContentReference[]
+  readonly commandSpans?: readonly CommandSpan[]
   readonly targetInboxId?: string
   /** 仅一键实施消息记录方案 ID，用于从卡片复用尚未确认的发送。 */
   readonly implementationPlanId?: string

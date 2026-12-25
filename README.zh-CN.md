@@ -102,13 +102,13 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-`pnpm dev` 会先编译 Gateway、Gateway Client 及相关工作区依赖，随后并行启动本地开发服务：
+`pnpm dev` 会先编译 Gateway、Web 控制台静态产物及相关工作区依赖，随后前台启动开发模式 Gateway 并直接托管 Web 页面：
 
-- **Gateway 开发端口**：`http://127.0.0.1:16370`（生产默认 `16369`，可通过 `PORT` 覆盖）
-- **Web 控制台开发端口**：`http://127.0.0.1:16270`
-- **Gateway Token**：开发模式自动读取或生成（默认路径 `~/.keiko/config/gateway-token`，可通过 `KEIKO_GATEWAY_TOKEN` 或 `KEIKO_GATEWAY_TOKEN_FILE` 覆盖）
+- **Gateway 与 Web 控制台开发地址**：`http://127.0.0.1:16370`（生产默认 `16369`，可通过 `PORT` 覆盖）
+- **Gateway Token**：开发模式自动读取或生成（默认路径 `~/.keiko-dev/config/gateway-token`，可通过 `KEIKO_GATEWAY_TOKEN` 或 `KEIKO_GATEWAY_TOKEN_FILE` 覆盖）
+- 运行期间前后端均不监听源码变化动态生效，修改后停止并重新执行 `pnpm dev`（再手动刷新页面）生效；如需单独使用前端 Vite 开发服务（`http://127.0.0.1:16270`），可在 Gateway 运行时另行执行 `pnpm --filter @keiko/web dev`。
 
-按 `Ctrl+C` 即可优雅停止全部本地开发进程。
+按 `Ctrl+C` 即可优雅停止本地开发服务。
 
 ### 首次配置
 

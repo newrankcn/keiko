@@ -84,7 +84,7 @@ import {
   isRunCancelPending,
   RUN_CANCELLABLE_STATUSES,
   getRunCancelReason,
-  parsePlanCommand,
+  classifyInput, parseCommandSpans, editCommandSpans,
   parseSessionKey,
   isStandaloneSessionControlInput,
   isPlanModeOnlyRun,
@@ -206,6 +206,8 @@ interface PreparingOperation {
 interface PreparedExecution {
   config: RunExecutionConfig
   projectDirectory?: ProjectDirectoryBinding
+  /** 显式入口在准入时完整验证，进入模型和事件投影时复用同一副本。 */
+  explicitSkillBlocks?: readonly string[]
   accessRevision: number
 }
 
@@ -221,12 +223,10 @@ import type { PiConversationStore } from './conversation-store.js'
 const RUN_MARKER_TYPE = 'keiko.run'
 const RUN_SUBMISSION_TTL_MS = 60 * 60 * 1_000
 const MAX_COMPLETED_RUN_SUBMISSIONS = 1_000
-const MANUAL_COMPACTION_COMMAND = '/compact'
 const MANUAL_COMPACTION_COMPLETED = '上下文压缩完成。'
 const MANUAL_COMPACTION_NOT_NEEDED = '当前上下文无需压缩。'
 /** Pi 在上下文用量超过模型窗口的 90% 时自动压缩。 */
 const AUTO_COMPACTION_THRESHOLD = 0.9
-const SKILL_NAME_PATTERN = /^(?!-)(?!.*--)[a-z0-9]+(?:-[a-z0-9]+)*(?<!-)$/
 // 每次接管执行重新装配搜索规则，作为 Pi 原生工具指引的补充。
 const FILE_SEARCH_SYSTEM_RULES = [
   'File search rules:',
@@ -303,7 +303,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   private readonly streamBudget = new StreamEventBudget()
   private readonly storageFailures = new Map<string, unknown>()
   /** 仅持有本次执行配置，执行器退出即释放；恢复必须重新装配。 */
-  private readonly executionConfigurations = new Map<string, { config: RunExecutionConfig; projectDirectory?: ProjectDirectoryBinding }>()
+  private readonly executionConfigurations = new Map<string, PreparedExecution>()
   private readonly preparing = new Map<string, PreparingOperation>()
   private readonly preparingSessions = new Map<string, string>()
   /** 创建幂等只在当前 Runtime 内保留，不随 Run 写入数据库或事件。 */
@@ -469,11 +469,14 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (!input.idempotencyKey?.trim()) throw invalidArguments('创建任务需要幂等键')
     const attachmentIds = parseImageAttachmentIds(input.attachmentIds)
     const references = parseContentReferences(input.references)
-    assertContentReferenceCommand(input.input, references)
+    const commandSpans = parseCommandSpans(input.input, input.commandSpans)
+    assertContentReferenceCommand(input.input, references, commandSpans)
     if (!input.input.trim() && !attachmentIds.length && !references.length) throw invalidArguments('请输入文字、添加图片或引用内容')
     if (references.length && input.execution.origin.kind !== 'local') throw invalidArguments('当前仅本地聊天支持内容引用')
     assertRunExecutionSnapshot(input.execution)
-    if (attachmentIds.length && input.execution.origin.kind !== 'local' && isStandaloneSessionControlInput(input.input)) {
+    if (commandSpans.length && !['local', 'web'].includes(input.execution.origin.kind)) throw invalidArguments('当前输入来源不支持命令标签')
+    if (attachmentIds.length && (commandSpans.length || input.execution.origin.kind !== 'local') &&
+        isStandaloneSessionControlInput(input.input, commandSpans)) {
       throw invalidArguments('独立指令不能附带图片，请分开发送')
     }
     const session = await this.store.getSession(input.sessionId)
@@ -509,7 +512,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     this.pruneRunSubmissions()
     const key = JSON.stringify([input.sessionId, input.idempotencyKey])
     const fingerprint = crypto.createHash('sha256')
-      .update(JSON.stringify([input.input, attachmentIds, references, input.execution, input.inputRef ?? null])).digest('hex')
+      .update(JSON.stringify([input.input, ...(commandSpans.length ? [commandSpans] : []), attachmentIds, references, input.execution, input.inputRef ?? null])).digest('hex')
     const previous = this.runSubmissions.get(key)
     if (previous) {
       if (previous.fingerprint !== fingerprint) {
@@ -519,7 +522,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     }
     const submission: RunSubmission = {
       fingerprint,
-      promise: this.createRun({ ...input, attachmentIds, references }, session),
+      promise: this.createRun({ ...input, attachmentIds, references, commandSpans }, session),
       expiresAt: null,
     }
     this.runSubmissions.set(key, submission)
@@ -571,8 +574,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       if (attachmentIds.length) {
         const selected = await this.models.resolve(session.modelId ?? agent.modelId)
         if (!selected.model.input.includes('image')) throw Object.assign(new Error('当前模型不支持图片，请选择支持视觉的模型'), { code: 'MODEL_IMAGE_UNSUPPORTED' })
-        if (isManualCompactionCommand(input.input)) throw invalidArguments('/compact 不能附带图片')
-        if (parsePlanCommand(input.input) === '') throw invalidArguments('单独的 /plan 不能附带图片，请填写计划需求')
+        if (isManualCompactionCommand(input.input, input.commandSpans)) throw invalidArguments('/compact 不能附带图片')
+        if (classifyInput(input.input, input.commandSpans).control === '/plan') throw invalidArguments('单独的 /plan 不能附带图片，请填写计划需求')
       }
       const limits = { ...DEFAULT_AGENT_LIMITS, ...agent.limits }
       const now = new Date().toISOString()
@@ -602,12 +605,14 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const references = input.kind === 'edit'
         ? parseContentReferences(input.references === undefined ? run.references : input.references) : run.references
       if (input.kind === 'edit') {
-        assertContentReferenceCommand(input.input, references ?? [])
-        input = { ...input, references }
+        const commandSpans = editCommandSpans(run, input.input, input.commandSpans)
+        assertContentReferenceCommand(input.input, references ?? [], commandSpans)
+        input = { ...input, references, commandSpans }
       }
       if (previous?.data.idempotencyKey === input.idempotencyKey) {
         if (previous.data.kind !== input.kind || input.kind === 'edit' &&
-            (run.input !== input.input || JSON.stringify(references ?? []) !== JSON.stringify(run.references ?? []) ||
+            (run.input !== input.input || JSON.stringify(input.commandSpans ?? []) !== JSON.stringify(run.commandSpans ?? []) ||
+              JSON.stringify(references ?? []) !== JSON.stringify(run.references ?? []) ||
               JSON.stringify(ids) !== JSON.stringify(run.attachments?.map((item) => item.id) ?? []))) {
           throw Object.assign(new Error('重开操作的幂等键与输入不一致'), { code: 'IDEMPOTENCY_CONFLICT' })
         }
@@ -615,7 +620,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       }
       const conflict = input.kind === 'edit' ? 'MESSAGE_EDIT_CONFLICT' : 'RUN_CONTINUATION_CONFLICT'
       if (run.execution.origin.kind !== 'local' || !isRunTerminalStatus(run.status) ||
-          input.kind === 'continue' && (run.status === 'completed' || isManualCompactionCommand(run.input) || isPlanModeOnlyRun(run))) {
+          input.kind === 'continue' && (run.status === 'completed' || isManualCompactionCommand(run.input, run.commandSpans) || isPlanModeOnlyRun(run))) {
         throw Object.assign(new Error('当前任务不允许此操作'), { code: conflict })
       }
       if (this.isSessionActive(run.sessionId) || [...this.preparingSessions.values()].includes(run.sessionId)) {
@@ -630,9 +635,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const attachments = input.kind === 'edit' && ids?.length
         ? await this.options.attachments?.resolve(session.id, ids) : input.kind === 'edit' ? [] : run.attachments
       if (ids?.length && !attachments) throw invalidArguments('图片服务不可用')
-      const candidate = input.kind === 'edit' ? { ...run, input: input.input, attachments, references } : run
+      const candidate = input.kind === 'edit' ? { ...run, input: input.input, commandSpans: input.commandSpans, attachments, references } : run
       if (input.kind === 'edit' && (!input.input.trim() && !attachments?.length && !references?.length ||
-          attachments?.length && (isManualCompactionCommand(input.input) || parsePlanCommand(input.input) === ''))) {
+          attachments?.length && (input.commandSpans?.length ? isStandaloneSessionControlInput(input.input, input.commandSpans)
+            : isManualCompactionCommand(input.input) || classifyInput(input.input).control === '/plan'))) {
         throw invalidArguments('请输入文字、添加图片或引用内容；独立控制指令不能附图')
       }
       const agent = { ...this.resolveAgent(session.agentId) }
@@ -796,7 +802,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         }
         const images = await Promise.all(attachments.map(async (attachment) => ({ type: 'image' as const,
           ...await this.options.attachments!.readInput(claimedInputRef, run.sessionId, attachment) })))
-        const text = await this.resolvePromptInput(run, { input: input.input!, references: input.references })
+        const text = await this.resolvePromptInput(run, { input: input.input!, references: input.references, commandSpans: input.commandSpans })
         if (!available() || (await this.requireRun(runId)).status !== 'running') throw Object.assign(new Error('引导目标已经结束'), { code: 'WORKSPACE_BUSY' })
         // 检查与入 Pi 队列之间不让出执行权；sendCustomMessage 在返回 Promise 前同步完成队列受理。
         if (!available()) throw Object.assign(new Error('引导目标已经结束'), { code: 'WORKSPACE_BUSY' })
@@ -928,7 +934,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
 
   /** 从当前 Session、Agent 和资源目录装配一次执行；不读取旧配置，不设置 Run 总时限。 */
   private async prepareConfiguration(
-    input: Pick<Run, 'input' | 'execution'>,
+    input: Pick<Run, 'input' | 'execution' | 'commandSpans'>,
     session: Session,
     agent: AgentConfig,
     limits: RunExecutionConfig['limits'],
@@ -953,7 +959,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
 
   /** 长耗时资源准备使用一份固定权限；成功或失败返回后由外层复核修订。 */
   private async prepareConfigurationSnapshot(
-    input: Pick<Run, 'input' | 'execution'>,
+    input: Pick<Run, 'input' | 'execution' | 'commandSpans'>,
     session: Session,
     agent: AgentConfig,
     limits: RunExecutionConfig['limits'],
@@ -981,12 +987,14 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const thinkingLevel = session.thinkingLevel ?? this.models.getDefaultThinkingLevel?.(modelId) ??
       (supportedThinkingLevels.includes('medium') ? 'medium' : supportedThinkingLevels[0] ?? 'off')
     if (!supportedThinkingLevels.includes(thinkingLevel)) throw invalidArguments('当前模型不支持所选思考等级')
-    const planCommand = parsePlanCommand(input.input)
-    const sessionMode = planCommand !== null ? 'plan' : session.mode
-    const requestedSkill = parseExplicitSkillCommand(planCommand ?? input.input)?.name
-    const isManualCompaction = isManualCompactionCommand(input.input)
+    const command = classifyInput(input.input, input.commandSpans)
+    if (command.invalidSkill) throw invalidArguments('Skill command name is invalid')
+    const sessionMode = command.plan ? 'plan' : session.mode
+    const requestedSkills = command.skills
+    const isManualCompaction = command.control === '/compact'
     const project = !isManualCompaction && session.projectId ? await this.store.getProject(session.projectId) : null
     let skillSnapshot
+    let explicitSkillBlocks: readonly string[] | undefined
     if (this.skills) {
       if (isManualCompaction) {
         skillSnapshot = this.skills.emptySnapshot()
@@ -995,9 +1003,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           try {
             skillSnapshot = await this.skills.prepare(
               { agentId: agent.id, workingDirectory: scope.workingDirectory },
-              { ...(requestedSkill ? { requestedSkill } : {}), signal: controller.signal },
+              { ...(requestedSkills.length ? { requestedSkills } : {}), signal: controller.signal },
             )
             const resources = await this.skills.resolve(skillSnapshot)
+            if (requestedSkills.length) explicitSkillBlocks = await this.expandSkills(skillSnapshot, requestedSkills)
             const readAvailable = isToolAvailable(scope.resourceAccess, 'read')
             const bashAvailable = Boolean(scope.workingDirectory) && isToolAvailable(scope.resourceAccess, 'bash')
             const formatted = formatSkillsForPrompt(
@@ -1015,8 +1024,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           }
         }
       }
-    } else if (requestedSkill) {
-      throw Object.assign(new Error(`Skill is not available: ${requestedSkill}`), { code: 'SKILL_NOT_FOUND' })
+    } else if (requestedSkills.length) {
+      throw Object.assign(new Error(`Skill is not available: ${requestedSkills[0]}`), { code: 'SKILL_NOT_FOUND' })
     }
     this.assertPreparationActive(controller.signal)
     const contextDocuments = !isManualCompaction && this.memory
@@ -1092,7 +1101,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       ...(skillSnapshot ? { skills: skillSnapshot } : {}),
       limits,
     }
-    return { config, accessRevision: accessSnapshot.revision,
+    return { config, accessRevision: accessSnapshot.revision, explicitSkillBlocks,
       ...(scope.projectDirectory ? { projectDirectory: scope.projectDirectory } : {}) }
   }
 
@@ -1116,6 +1125,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       status: 'pending',
       input: input.input,
       ...(input.references?.length ? { references: input.references } : {}),
+      ...(input.commandSpans?.length ? { commandSpans: input.commandSpans } : {}),
       ...(attachments?.length ? { attachments } : {}),
       agentId: session.agentId,
       execution: input.execution,
@@ -1154,6 +1164,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
               role: 'user' as const,
               content: input.input,
               ...(input.references?.length ? { references: input.references } : {}),
+              ...(input.commandSpans?.length ? { commandSpans: input.commandSpans } : {}),
               ...(attachments?.length ? { attachments } : {}),
               createdAt: now,
             },
@@ -1324,7 +1335,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     }
     this.beginSegment(execution)
     if (execution.controller.signal.aborted) { await this.handleExecutionAbort(await this.requireRun(runId), execution); return }
-    const isManualCompaction = isManualCompactionCommand(run.input)
+    const isManualCompaction = isManualCompactionCommand(run.input, run.commandSpans)
     if (this.stopped || this.drainingSafePoint || execution.controller.signal.reason === 'shutdown') {
       const latest = await this.store.getRun(runId)
       if (latest?.status === 'waiting_approval' || latest?.status === 'waiting_input') return
@@ -1845,7 +1856,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       markerIndex = entries.length - 1
     }
     if (
-      isManualCompactionCommand(run.input) &&
+      isManualCompactionCommand(run.input, run.commandSpans) &&
       entries.slice(markerIndex + 1).some((entry) => entry.type === 'compaction')
     ) {
       return {
@@ -3336,8 +3347,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       if (!attachments) throw invalidArguments('图片服务不可用')
       const messageId = `msg_input_${details.inputRef}`
       await this.store.saveMessageAtomic({ id: messageId, sessionId: run.sessionId, runId: run.id, recordId: '0',
-        role: 'user', content: input.input!, references: input.references, attachments, createdAt: observedAt },
+        role: 'user', content: input.input!, references: input.references, commandSpans: input.commandSpans, attachments, createdAt: observedAt },
       { runId: run.id, seq: 0, type: 'message.committed', timestamp: observedAt, data: { messageId, inputRef: details.inputRef } })
+      const snapshot = this.configFor(run).skills
+      if (snapshot) await this.recordExplicitSkills(run.id, snapshot, classifyInput(input.input!, input.commandSpans).skills)
       return
     }
     if (event.type === 'auto_retry_start' || event.type === 'auto_retry_end' ||
@@ -3520,23 +3533,29 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   }
 
   /** 按当前配置展开原文、技能及引用；引导复用解析规则并独立保留正式原文。 */
-  private async resolvePromptInput(run: Run, source: Pick<Run, 'input' | 'references'> = run): Promise<string> {
-    const config = this.configFor(run)
-    const input = config.sessionMode === 'plan'
-      ? parsePlanCommand(source.input) ?? source.input : source.input
-    const command = parseExplicitSkillCommand(input)
-    if (!command) return appendContentReferences(input, source.references)
-    if (!config.skills || !this.skills) {
-      throw Object.assign(new Error(`Skill is not available: ${command.name}`), { code: 'SKILL_NOT_FOUND' })
+  private async resolvePromptInput(run: Run, source: Pick<Run, 'input' | 'references' | 'commandSpans'> = run): Promise<string> {
+    const command = classifyInput(source.input, source.commandSpans)
+    if (command.invalidSkill) throw invalidArguments('Skill command name is invalid')
+    const prepared = source === run ? this.executionConfigurations.get(run.id)?.explicitSkillBlocks : undefined
+    const blocks = prepared ?? await this.expandSkills(this.configFor(run).skills, command.skills)
+    return appendContentReferences([...blocks, command.task].join('\n\n'), source.references)
+  }
+
+  /** 准入和引导共用同一总预算；任一入口失败时不提交部分提示词。 */
+  private async expandSkills(snapshot: RunExecutionConfig['skills'], names: readonly string[]): Promise<string[]> {
+    const blocks: string[] = []
+    let bytes = 0
+    for (const name of names) {
+      if (!snapshot || !this.skills) throw Object.assign(new Error(`Skill is not available: ${name}`), { code: 'SKILL_NOT_FOUND' })
+      const loaded = await this.skills.readEntry(snapshot, name)
+      bytes += Buffer.byteLength(loaded.content, 'utf8')
+      if (bytes > 64 * 1024) throw Object.assign(new Error(`Explicit skills exceed 64 KiB: ${name}`), { code: 'SKILL_CATALOG_TOO_LARGE' })
+      blocks.push([
+        `<keiko-skill name="${loaded.name}" source="${loaded.source}" bundle="${loaded.bundleId}" base="${loaded.root}">`,
+        loaded.content, '</keiko-skill>',
+      ].join('\n'))
     }
-    const loaded = await this.skills.readEntry(config.skills, command.name)
-    return appendContentReferences([
-      `<keiko-skill name="${loaded.name}" source="${loaded.source}" bundle="${loaded.bundleId}" base="${loaded.root}">`,
-      loaded.content,
-      '</keiko-skill>',
-      '',
-      command.task,
-    ].join('\n'), source.references)
+    return blocks
   }
 
   /** 把本次配置转换成 Pi 公开 Skill 类型；只传入口路径和摘要，不预读正文。 */
@@ -3572,30 +3591,37 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     })
   }
 
+  /** 仅在完整原生输入已提交后投影；恢复时不把新的 Bundle 误记为已加载。 */
   private async projectExplicitSkillLoaded(run: Run): Promise<void> {
-    const config = this.configFor(run)
-    const input = config.sessionMode === 'plan'
-      ? parsePlanCommand(run.input) ?? run.input : run.input
-    const command = parseExplicitSkillCommand(input)
-    if (!command || !config.skills) return
-    const entry = config.skills.entries.find((candidate) => candidate.name === command.name)
-    if (!entry) return
-    const expandedInput = await this.resolvePromptInput(run)
-    if (!await this.hasPersistedRunUserInput(run, expandedInput)) return
-    await this.store.appendSkillLoadedOnce(run.id, {
-      name: entry.name,
-      source: entry.source,
-      bundleId: entry.bundleId,
-      trigger: 'explicit',
-    }, new Date().toISOString())
+    const snapshot = this.configFor(run).skills
+    const { skills } = classifyInput(run.input, run.commandSpans)
+    if (!skills.length || !snapshot) return
+    if (!await this.hasPersistedRunUserInput(run, await this.resolvePromptInput(run))) return
+    await this.recordExplicitSkills(run.id, snapshot, skills)
+  }
+
+  private async recordExplicitSkills(runId: string, snapshot: NonNullable<RunExecutionConfig['skills']>, skills: readonly string[]): Promise<void> {
+    for (const name of skills) {
+      const entry = snapshot.entries.find((candidate) => candidate.name === name)
+      if (!entry) continue
+      await this.store.appendSkillLoadedOnce(runId, {
+        name, source: entry.source, bundleId: entry.bundleId, trigger: 'explicit',
+      }, new Date().toISOString())
+    }
   }
 
   private async hasPersistedRunUserInput(run: Run, expected: string): Promise<boolean> {
     const manager = this.active.get(run.id)?.session?.sessionManager
     if (!manager) return false
     const entries = manager.getBranch()
-    const markerIndex = entries.findLastIndex((entry) => getRunMarkerId(entry) === run.id)
-    return markerIndex >= 0 && entries.slice(markerIndex + 1).some((entry) => {
+    const markerIndex = entries.findIndex((entry) => getRunMarkerId(entry) === run.id)
+    if (markerIndex < 0) return false
+    // 同一轮显式继续会追加标记；输入仍来自当前分支的首次提交。
+    const nextRun = entries.findIndex((entry, index) => {
+      const owner = getRunMarkerId(entry)
+      return index > markerIndex && owner !== undefined && owner !== run.id
+    })
+    return entries.slice(markerIndex + 1, nextRun < 0 ? undefined : nextRun).some((entry) => {
       if (entry.type !== 'message' || entry.message.role !== 'user') return false
       const content = entry.message.content
       const text = typeof content === 'string' ? content : content.filter((item) => item.type === 'text').map((item) => item.text).join('')
@@ -4073,8 +4099,8 @@ function invalidArguments(message: string): Error {
   return Object.assign(new Error(message), { code: 'INVALID_ARGUMENTS' })
 }
 
-function isManualCompactionCommand(input: string): boolean {
-  return input.trim() === MANUAL_COMPACTION_COMMAND
+function isManualCompactionCommand(input: string, spans?: Run['commandSpans']): boolean {
+  return classifyInput(input, spans).control === '/compact'
 }
 
 function isToolAvailable(access: ResourceAccessSnapshot, name: string): boolean {
@@ -4132,16 +4158,6 @@ function renderContextDocuments(snapshot: AgentContextSnapshot): string {
   ).join('\n\n') + (snapshot.memoryTimeNotes?.length ? `\n\n## 宿主时效核对\n${snapshot.memoryTimeNotes.join('\n')}\n期限只反映明确标记，缺失时间或依据的旧文本仍需确认。` : '')
 }
 
-function parseExplicitSkillCommand(input: string): { name: string; task: string } | undefined {
-  const trimmed = input.trim()
-  if (!trimmed.startsWith('/skill:')) return undefined
-  const remainder = trimmed.slice('/skill:'.length)
-  const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(remainder)
-  if (!match || !SKILL_NAME_PATTERN.test(match[1])) {
-    throw Object.assign(new Error('Skill command name is invalid'), { code: 'INVALID_ARGUMENTS' })
-  }
-  return { name: match[1], task: match[2] ?? '' }
-}
 
 function createPreparingOperation(): PreparingOperation {
   let finish!: () => void

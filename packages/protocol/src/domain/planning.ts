@@ -1,15 +1,12 @@
+import { classifyInput, type CommandSpan } from './command.js'
+export { parsePlanCommand } from './command.js'
+
 /** 会话工作流程与工具访问权限独立；计划模式调查、讨论并保存会话计划，普通模式可实施。 */
 export type SessionMode = 'normal' | 'plan'
 
 /** 校验 API 和存储边界的工作模式，不将未知值静默降级。 */
 export function isSessionMode(value: unknown): value is SessionMode {
   return value === 'normal' || value === 'plan'
-}
-
-/** 仅识别消息开头的完整 /plan 词元；null 表示普通输入，空字符串表示仅切换模式。 */
-export function parsePlanCommand(input: string): string | null {
-  const match = /^\s*\/plan(?:\s+([\s\S]*))?$/u.exec(input)
-  return match ? (match[1] ?? '').trim() : null
 }
 
 /** 会话计划工具不依赖工作目录，恢复时仍须匹配原 Run 的工具版本。 */
@@ -61,6 +58,6 @@ export function sessionPlanHref(sessionId: string, planId: string): string {
 }
 
 /** 独立 /plan 仅对本地和渠道输入生效；从持久化输入推导，不另存布尔状态。 */
-export function isPlanModeOnlyRun(run: { input: string; execution: { origin: { kind: string } } }): boolean {
-  return ['local', 'channel', 'web'].includes(run.execution.origin.kind) && parsePlanCommand(run.input) === ''
+export function isPlanModeOnlyRun(run: { input: string; commandSpans?: readonly CommandSpan[]; execution: { origin: { kind: string } } }): boolean {
+  return ['local', 'channel', 'web'].includes(run.execution.origin.kind) && classifyInput(run.input, run.commandSpans).control === '/plan'
 }

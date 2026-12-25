@@ -238,7 +238,7 @@ Gateway CLI 位于 `apps/gateway/dist/cli.js`。开发环境也可以直接前�
 pnpm keiko gateway run --env development
 ```
 
-Gateway 开发环境默认端口为 `16370`，发布/生产环境默认端口为 `16369`；可用 `--port` 或 `PORT` 覆盖，`--port` 优先。根目录 `pnpm dev` 的 Desktop 代理默认连接 `16370`，也会跟随 `PORT` 覆盖。
+Gateway 开发环境默认端口为 `16370`，发布/生产环境默认端口为 `16369`；可用 `--port` 或 `PORT` 覆盖，`--port` 优先。根目录 `pnpm dev` 构建 Gateway 与 Web 静态产物后直接前台运行开发模式 Gateway（`http://127.0.0.1:16370`）；若单独运行 `@keiko/web` 的 Vite 开发服务器，其代理目标默认连接 `16370`，也会跟随 `PORT` 覆盖。
 
 前台 `gateway run` 与直接执行 `dist/index.js` 使用同一退出协调：启动中收到 `SIGINT` / `SIGTERM` 时停止后续启动和就绪公布，等待已进入的阶段收口后关闭资源；正常退出只在关闭成功后返回。停机失败会报告原因并保留进程、未释放的保护资源和信号处理器，可再次发送上述信号重试。不会在停机 `finally` 中强制退出。此行为已接入源码，尚未构建或运行验收，不新增配置项。
 
@@ -607,7 +607,7 @@ Linux 容器若未以 systemd 作为 init 进程，无法注册 systemd 服务�
 
 CLI、环境变量、数据目录和系统服务标识均统一使用 `keiko` 命名。
 
-Gateway 在服务端保留实例 Token。服务安装命令会自动创建并保存 Token；直接运行 `gateway run` 时，如果未设置 `KEIKO_GATEWAY_TOKEN` 或 `KEIKO_GATEWAY_TOKEN_FILE`，会在默认数据根目录的 `config/gateway-token` 中自动生成并复用 Token。根目录 `pnpm dev` 会将同一个 Token 注入 Gateway 与 Desktop。
+Gateway 在服务端保留实例 Token。服务安装命令会自动创建并保存 Token；直接运行 `gateway run` 时，如果未设置 `KEIKO_GATEWAY_TOKEN` 或 `KEIKO_GATEWAY_TOKEN_FILE`，会在默认数据根目录的 `config/gateway-token` 中自动生成并复用 Token。根目录 `pnpm dev` 直接通过 Gateway CLI 前台运行 `development` 环境实例，沿用上述 Token 读取与自动生成逻辑。
 
 安装后的浏览器入口为 `http://127.0.0.1:16369/`。首次打开时填写管理员用户名、昵称和密码即可创建账号并自动登录，不论从本机还是远程访问都无需填写 Token。之后默认使用用户名和密码登录。未初始化实例可由任何能访问它的客户端尝试创建首个管理员，不设抢注防护。
 

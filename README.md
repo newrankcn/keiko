@@ -102,13 +102,13 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-`pnpm dev` builds the Gateway, Gateway Client, and required workspace dependencies, then launches both services in parallel:
+`pnpm dev` builds the Gateway, Web Console static bundle, and required workspace dependencies, then launches the development Gateway hosting the Web Console on a single origin:
 
-- **Gateway (dev)**: `http://127.0.0.1:16370` (production default: `16369`, override via `PORT`)
-- **Web Console (dev)**: `http://127.0.0.1:16270`
-- **Gateway Token**: automatically read or generated in dev mode (default `~/.keiko/config/gateway-token`, override via `KEIKO_GATEWAY_TOKEN` or `KEIKO_GATEWAY_TOKEN_FILE`)
+- **Gateway & Web Console (dev)**: `http://127.0.0.1:16370` (production default: `16369`, override via `PORT`)
+- **Gateway Token**: automatically read or generated in dev mode (default `~/.keiko-dev/config/gateway-token`, override via `KEIKO_GATEWAY_TOKEN` or `KEIKO_GATEWAY_TOKEN_FILE`)
+- Source edits do not hot-reload while running; stop and re-run `pnpm dev` (then refresh the browser) to apply changes. For standalone Vite frontend dev (`http://127.0.0.1:16270`), run `pnpm --filter @keiko/web dev` separately while Gateway is running.
 
-Press `Ctrl+C` to stop all local development processes cleanly.
+Press `Ctrl+C` to stop the local development server cleanly.
 
 ### First-Run Configuration
 

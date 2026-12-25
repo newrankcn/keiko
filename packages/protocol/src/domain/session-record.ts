@@ -1,5 +1,6 @@
 import { RUN_EVENT_TYPES, type RunEventType } from './event.js'
 import { parseToolExecutionContext } from './tool-execution-context.js'
+import { classifyInput, parseCommandSpans } from './command.js'
 import { parseSessionInputQueueState, parseSessionInputRecord, type SessionInputRecord } from './session-input.js'
 import { parseTaskGroupStateRecord, TASK_GROUP_STATE_RECORD_TYPE } from './todo.js'
 
@@ -97,6 +98,14 @@ export function assertSessionRecord(record: SessionRecordEnvelope): void {
         !(data.parentId === null || text(data.parentId)) || !(nativeTypes as readonly unknown[]).includes(data.type) || !text(data.timestamp) || !Number.isFinite(Date.parse(String(data.timestamp)))) fail('entry')
     if ((data.type === 'custom' || data.type === 'custom_message') && !text(data.customType)) fail('custom type')
     if (typeof data.customType === 'string' && Object.hasOwn(customKinds, data.customType) && customKinds[data.customType] !== data.type) fail('custom kind')
+    if (data.type === 'custom' && data.customType === 'keiko.host-message' && object(data.data) && data.data.commandSpans !== undefined) {
+      const payload = data.data
+      if (payload.role !== 'user' || typeof payload.content !== 'string' || payload.reference !== undefined) fail('command spans owner')
+      try {
+        const input = payload.content as string
+        classifyInput(input, parseCommandSpans(input, payload.commandSpans))
+      } catch { fail('command spans') }
+    }
     if (data.type === 'custom_message' && data.customType === 'keiko.user-input') {
       const details = data.details
       if (!object(details) || details.runId !== record.runId || typeof details.inputRef !== 'string' ||

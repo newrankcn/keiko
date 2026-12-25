@@ -1,6 +1,6 @@
 import { isPlanModeOnlyRun, isRunTerminalStatus } from '@keiko/protocol/domain'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { ContentReference, Run, WebReplyStatus, WebReplyTarget } from '@keiko/protocol/domain'
+import type { ContentReference, CommandSpan, Run, WebReplyStatus, WebReplyTarget } from '@keiko/protocol/domain'
 import type { AgentSummary, ConversationRunView } from '@keiko/protocol/gateway'
 import { Bot, Loader2 } from 'lucide-react'
 import { useStore } from 'zustand'
@@ -54,7 +54,7 @@ interface MessageTimelineProps {
   onReplyTo?: (target: WebReplyTarget) => void
   onAddReference?: (content: string) => void
   onRetrySend?: (id: string) => Promise<boolean>
-  onResend: (run: Run, input: string, references: readonly ContentReference[]) => Promise<boolean>
+  onResend: (run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) => Promise<boolean>
   onContinue: (run: Run) => Promise<boolean>
 }
 
@@ -105,7 +105,7 @@ const TimelineRunItem = memo(function TimelineRunItem({
   onImplementPlan?: MessageTimelineProps['onImplementPlan']
   editDisabled: boolean
   onContinue?: (run: Run) => Promise<boolean>
-  onResend?: (run: Run, input: string, references: readonly ContentReference[]) => Promise<boolean>
+  onResend?: (run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) => Promise<boolean>
 }) {
   const subscribe = useCallback(
     (listener: () => void) => renderWindow.subscribe(row.key, listener),

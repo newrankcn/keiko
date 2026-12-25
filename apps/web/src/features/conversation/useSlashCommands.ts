@@ -1,27 +1,16 @@
-import { useEffect, useId, useRef, useState } from 'react'
-import type { KeyboardEvent, RefObject } from 'react'
+import { useEffect, useId, useState } from 'react'
+import type { RefObject } from 'react'
+import type { PromptEditorHandle } from './PromptEditor.js'
+import { MAX_COMMAND_SPANS, type CommandSpan } from '@keiko/protocol/domain'
 import type { DirectoryAccessContext } from '@keiko/protocol/gateway'
 import { getMcpUnavailableReason, usePromptCatalog } from './usePromptCatalog.js'
+import { findCommand } from './prompt-tags.js'
 
-/** 仅识别消息开头、光标所在的斜杠词元，避免路径和正文中的斜杠触发指令。 */
-function findCommand(value: string, start: number, end: number) {
-  if (start !== end) return null
-  const match = /^(\s*)\/([^\s/]*)/.exec(value)
-  if (!match) return null
-  const tokenStart = match[1].length
-  const tokenEnd = match[0].length
-  if (start <= tokenStart || start > tokenEnd) return null
-  return { start: tokenStart, end: tokenEnd, query: value.slice(tokenStart + 1, start), value }
-}
-
-/**
- * 管理输入区的 / 候选、键盘选择与草稿插入；选择本身不执行任何操作。
- * 技能沿用 /skill: 前缀，MCP 沿用明确的用户使用提示，内部指令等待正式提交。
- */
+/** 只在用户确认候选后插入标签，不执行指令或重排正文。 */
 export function useSlashCommands(options: {
   input: string
-  setInput: (value: string) => void
-  textareaRef: RefObject<HTMLTextAreaElement | null>
+  editorRef: RefObject<PromptEditorHandle | null>
+  tags: readonly CommandSpan[]
   agentId?: string
   directoryAccess?: DirectoryAccessContext
   directory: string | null
@@ -29,11 +18,11 @@ export function useSlashCommands(options: {
   disabled: boolean
   canStartNewSession: boolean
   hasImages: boolean
+  hasReferences: boolean
 }) {
-  const { input, setInput, textareaRef, agentId, directoryAccess, directory, contextKey, disabled, canStartNewSession, hasImages } = options
+  const { input, editorRef, agentId, directoryAccess, directory, contextKey, disabled, canStartNewSession, hasImages } = options
   const [command, setCommand] = useState<(NonNullable<ReturnType<typeof findCommand>> & { contextKey: string }) | null>(null)
   const [activeId, setActiveId] = useState<string | null>(null)
-  const selectionFrame = useRef<number | null>(null)
   const listId = useId()
   const currentCommand = !disabled && command?.contextKey === contextKey && command.value === input ? command : null
   const open = currentCommand !== null
@@ -41,8 +30,8 @@ export function useSlashCommands(options: {
   const query = currentCommand?.query.toLowerCase() ?? ''
   const scope = query.startsWith('skill:') ? 'skill' : query.startsWith('mcp:') ? 'mcp' : null
   const search = scope ? query.slice(scope.length + 1) : query
-  const commandUnavailableReason = hasImages ? '内部指令不能附带图片'
-    : currentCommand && input.slice(currentCommand.end).trim() ? '内部指令需单独发送' : undefined
+  const commandUnavailableReason = options.hasReferences ? '内部指令不能附带引用' : hasImages ? '内部指令不能附带图片'
+    : currentCommand && (input.slice(0, currentCommand.start).trim() || input.slice(currentCommand.end).trim()) ? '内部指令需单独发送' : undefined
   const allEntries: {
     id: string
     kind: 'command' | 'skill' | 'mcp'
@@ -58,51 +47,38 @@ export function useSlashCommands(options: {
   ]
   const entries = allEntries.filter((entry) => (!scope || entry.kind === scope) &&
     `${entry.name} ${entry.description} ${entry.kind === 'command' ? '内部指令 command' : entry.kind === 'skill' ? '技能 skill' : 'MCP'}`.toLowerCase().includes(search))
+    .map((entry) => options.tags.length >= MAX_COMMAND_SPANS
+      ? { ...entry, disabledReason: `每条消息最多 ${MAX_COMMAND_SPANS} 枚命令标签` } : entry)
   const selectable = entries.filter((entry) => !entry.disabledReason)
   const activeEntry = selectable.find((entry) => entry.id === activeId) ?? selectable[0]
   const activeIndex = entries.findIndex((entry) => entry.id === activeEntry?.id)
 
   const close = () => { setCommand(null); setActiveId(null) }
-  useEffect(() => {
-    close()
-    if (selectionFrame.current !== null) cancelAnimationFrame(selectionFrame.current)
-  }, [contextKey, disabled])
-  useEffect(() => () => {
-    if (selectionFrame.current !== null) cancelAnimationFrame(selectionFrame.current)
-  }, [])
+  useEffect(() => { close() }, [contextKey, disabled])
   const activeEntryId = activeEntry?.id
   useEffect(() => {
     if (open && activeEntryId) document.getElementById(`${listId}-${activeIndex}`)?.scrollIntoView({ block: 'nearest' })
   }, [open, activeEntryId, activeIndex, listId])
 
-  const sync = (value: string, start: number, end: number) => {
-    if (disabled) { close(); return }
-    const next = findCommand(value, start, end)
-    if (!next) { close(); return }
+  const sync = (value: string, start: number, end: number, spans: readonly CommandSpan[]) => {
+    const next = disabled ? null : findCommand(value, start, end, spans)
+    if (!next) { close(); return false }
     if (next.query !== currentCommand?.query) setActiveId(null)
     setCommand({ ...next, contextKey })
+    return true
   }
 
   const select = (entry: (typeof entries)[number]) => {
     if (!currentCommand || entry.disabledReason) return
-    const task = input.slice(currentCommand.end).trimStart()
-    const prefix = entry.kind === 'command' ? `${entry.name} `
-      : entry.kind === 'skill' ? `/skill:${entry.name} `
-        : `请使用 MCP 服务 ${entry.name} 协助完成以下任务：\n`
-    setInput(input.slice(0, currentCommand.start) + prefix + task)
-    const position = currentCommand.start + prefix.length
+    const token = entry.kind === 'command' ? entry.name : `/${entry.kind}:${entry.name}`
+    editorRef.current?.replace(currentCommand.start, currentCommand.end, token,
+      { value: input, cursor: currentCommand.end }, entry.description)
     close()
-    if (selectionFrame.current !== null) cancelAnimationFrame(selectionFrame.current)
-    selectionFrame.current = requestAnimationFrame(() => {
-      textareaRef.current?.focus()
-      textareaRef.current?.setSelectionRange(position, position)
-      selectionFrame.current = null
-    })
   }
 
   /** 菜单先消费选择键；目录加载中或没有可选项时，Enter 不得误发消息。 */
-  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): boolean => {
-    if (!open || event.nativeEvent.isComposing) return false
+  const handleKeyDown = (event: KeyboardEvent): boolean => {
+    if (!open || event.isComposing) return false
     if (event.key === 'Escape') { event.preventDefault(); close(); return true }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()

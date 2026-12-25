@@ -1,6 +1,6 @@
 import { parseImageAttachmentIds, type ImageAttachment } from './attachment.js'
 import type { ChannelOutboxStatus, ChannelPeer } from './channel.js'
-import { parsePlanCommand } from './planning.js'
+import { classifyInput, parseCommandSpans, type CommandSpan } from './command.js'
 import { assertContentReferenceCommand, parseContentReferences, type ContentReference } from './content-reference.js'
 
 /** 外部会话中由 Web 发起的一轮。操作者由宿主认证，目标只引用本会话的真实收件。 */
@@ -25,13 +25,13 @@ export interface WebReplyStatus extends WebReplyTarget {
 }
 
 /** 独立控制指令不接收图片，也没有可同步到渠道的模型回答。 */
-export function isStandaloneSessionControlInput(input: string): boolean {
-  return ['/new', '/clear', '/stop', '/compact'].includes(input.trim()) || parsePlanCommand(input) === ''
+export function isStandaloneSessionControlInput(input: string, spans?: readonly CommandSpan[]): boolean {
+  return !!classifyInput(input, spans).control
 }
 
 /** 宿主直接完成的命令只有控制回执。带需求的 /plan 仍由 Agent 正常回答。 */
-export function canSyncWebReply(input: string): boolean {
-  return !isStandaloneSessionControlInput(input)
+export function canSyncWebReply(input: string, spans?: readonly CommandSpan[]): boolean {
+  return !isStandaloneSessionControlInput(input, spans)
 }
 
 /** 只校验已认证来源的持久格式，目标归属由存储事务验证。 */
@@ -54,6 +54,8 @@ export interface SessionInputRecord {
   /** 渠道图片准备中：预分配 ID 已固定，媒体就绪前只能整批发布或取消。 */
   channelImagesPending?: true
   references: readonly ContentReference[]
+  /** 用户确认的命令位置，按原文顺序保存。 */
+  commandSpans?: readonly CommandSpan[]
   runId: string | null
   targetEventRef: string | null
   commitEventRef: string | null
@@ -82,6 +84,8 @@ export interface SessionInputView {
   delivery: SessionInputRecord['delivery']
   input: string
   references: readonly ContentReference[]
+  /** 用户确认的命令位置，按原文顺序保存。 */
+  commandSpans?: readonly CommandSpan[]
   attachments: readonly ImageAttachment[]
   errorCode: string | null
   webOrigin?: WebInputOrigin
@@ -107,17 +111,21 @@ export interface SubmitSessionInput {
   input: string
   attachmentIds?: readonly string[]
   references?: readonly ContentReference[]
+  /** 用户确认的命令位置，按原文顺序保存。 */
+  commandSpans?: readonly CommandSpan[]
 }
 
 /** 完整运行时校验队列内容；正文、图片、引用至少一项非空。 */
-export function parseSessionInputPayload(value: unknown): Required<SubmitSessionInput> {
+export function parseSessionInputPayload(value: unknown): Required<Omit<SubmitSessionInput, 'commandSpans'>> & Pick<SubmitSessionInput, 'commandSpans'> {
   if (!object(value) || typeof value.input !== 'string' ||
-      Object.keys(value).some((key) => !['input', 'attachmentIds', 'references'].includes(key))) throw invalid('输入结构无效')
+      Object.keys(value).some((key) => !['input', 'attachmentIds', 'references', 'commandSpans'].includes(key))) throw invalid('输入结构无效')
   const attachmentIds = parseImageAttachmentIds(value.attachmentIds)
   const references = parseContentReferences(value.references)
   if (!value.input.trim() && !attachmentIds.length && !references.length) throw invalid('请输入文字、添加图片或引用内容')
-  assertContentReferenceCommand(value.input, references)
-  return { input: value.input, attachmentIds, references }
+  const commandSpans = parseCommandSpans(value.input, value.commandSpans)
+  assertContentReferenceCommand(value.input, references, commandSpans)
+  if (commandSpans.length && attachmentIds.length && isStandaloneSessionControlInput(value.input, commandSpans)) throw invalid('独立指令不能附带图片')
+  return { input: value.input, attachmentIds, references, ...(value.commandSpans !== undefined ? { commandSpans } : {}) }
 }
 
 /** 读取持久记录也必须验证；损坏记录不能被当成新输入重新发送。 */
@@ -129,17 +137,17 @@ export function parseSessionInputRecord(value: unknown): SessionInputRecord {
       !nullableString(value.runId) || !reference(value.targetEventRef) || !reference(value.commitEventRef) ||
       !nullableString(value.errorCode) || !(value.finishedAt === null || date(value.finishedAt)) ||
       (value.webOrigin !== undefined && (!isWebInputOrigin(value.webOrigin) || value.delivery !== 'queue' || value.channelBatch !== undefined)) ||
-      (value.channelImagesPending !== undefined && (value.channelImagesPending !== true || value.state !== 'queued' ||
+      (value.channelImagesPending !== undefined && (value.commandSpans !== undefined || value.channelImagesPending !== true || value.state !== 'queued' ||
         value.delivery !== 'queue' || value.webOrigin !== undefined || value.channelBatch !== undefined ||
         !Array.isArray(value.attachmentIds) || !value.attachmentIds.length || !Array.isArray(value.references) || value.references.length !== 0)) ||
       (value.channelBatch !== undefined && (!object(value.channelBatch) ||
         !reference(value.channelBatch.firstInputRef) || value.channelBatch.firstInputRef === null || !date(value.channelBatch.readyAt)))) throw corrupt()
   const terminal = value.state === 'delivered' || value.state === 'cancelled'
   if (terminal) {
-    if (value.input !== null || !Array.isArray(value.attachmentIds) || value.attachmentIds.length ||
+    if (value.commandSpans !== undefined || value.input !== null || !Array.isArray(value.attachmentIds) || value.attachmentIds.length ||
         !Array.isArray(value.references) || value.references.length) throw corrupt()
   } else {
-    try { parseSessionInputPayload({ input: value.input, attachmentIds: value.attachmentIds, references: value.references }) }
+    try { parseSessionInputPayload({ input: value.input, attachmentIds: value.attachmentIds, references: value.references, commandSpans: value.commandSpans }) }
     catch { throw corrupt() }
   }
   if ((value.state === 'delivered') !== (value.commitEventRef !== null) ||
@@ -162,9 +170,9 @@ export function assertSessionInputTransition(previous: SessionInputRecord, next:
       previous.keyHash !== next.keyHash || previous.requestHash !== next.requestHash ||
       JSON.stringify(previous.webOrigin) !== JSON.stringify(next.webOrigin) || next.channelImagesPending ||
       (previous.channelImagesPending && next.state !== 'cancelled' && (next.state !== 'queued' ||
-        JSON.stringify([previous.input, previous.attachmentIds]) !== JSON.stringify([next.input, next.attachmentIds]) || next.references.length !== 0)) ||
+        JSON.stringify([previous.input, previous.attachmentIds, previous.commandSpans]) !== JSON.stringify([next.input, next.attachmentIds, next.commandSpans]) || next.references.length !== 0)) ||
       (!(previous.state === 'queued' && next.state === 'queued') && !['delivered', 'cancelled'].includes(next.state) &&
-        JSON.stringify([previous.input, previous.attachmentIds, previous.references]) !== JSON.stringify([next.input, next.attachmentIds, next.references]))) {
+        JSON.stringify([previous.input, previous.attachmentIds, previous.commandSpans, previous.references]) !== JSON.stringify([next.input, next.attachmentIds, next.commandSpans, next.references]))) {
     throw Object.assign(new Error('消息已变化，请刷新后重试'), { code: 'IDEMPOTENCY_CONFLICT' })
   }
 }

@@ -29,7 +29,7 @@ import {
   normalizeSessionTitle,
   parseSessionKey,
   restoreChannelRoute,
-  parsePlanCommand,
+  classifyInput, parseCommandSpans, editCommandSpans,
   isPlanModeOnlyRun,
   isSessionMode,
   isAccessMode,
@@ -705,11 +705,13 @@ export class SqliteAgentStore {
       userMessage.runId !== run.id || userMessage.sessionId !== run.sessionId || userMessage.role !== 'user' ||
       userMessage.content !== run.input ||
       JSON.stringify(userMessage.references ?? []) !== JSON.stringify(run.references ?? []) ||
+      JSON.stringify(userMessage.commandSpans ?? []) !== JSON.stringify(run.commandSpans ?? []) ||
       JSON.stringify(userMessage.attachments ?? []) !== JSON.stringify(run.attachments ?? []) ||
       createdEvent.runId !== run.id || createdEvent.type !== 'run.created'
     ) throw storageConflict('Run creation facts do not share one Agent and Run', 'INVALID_ARGUMENTS')
 
     parseContentReferences(run.references)
+    parseCommandSpans(run.input, run.commandSpans)
     parseImageAttachmentIds(run.attachments?.map((item) => item.id))
     if ((run.attachments ?? []).reduce((sum, image) => sum + image.byteSize, 0) > CHAT_IMAGE_LIMITS.maxTotalBytes) {
       throw storageConflict('图片总大小超过限制', 'ATTACHMENT_LIMIT_EXCEEDED')
@@ -757,7 +759,7 @@ export class SqliteAgentStore {
       )).get()
       if (active) throw storageConflict(`Session ${run.sessionId} is busy`, 'WORKSPACE_BUSY')
       if (params.config.sessionMode !== undefined) {
-        const planCommand = parsePlanCommand(run.input) !== null
+        const planCommand = classifyInput(run.input, run.commandSpans).plan
         const mode = planCommand ? 'plan' : session.mode
         if (!isSessionMode(params.config.sessionMode) || mode !== params.config.sessionMode) {
           throw storageConflict('会话工作模式已变化，请重新提交任务', 'SESSION_BUSY')
@@ -769,7 +771,10 @@ export class SqliteAgentStore {
         const contents = this.readContentIndex(run.sessionId, transaction as unknown as AgentDatabase)
         const previousInput = transaction.select().from(runs).where(and(
           eq(runs.sessionId, run.sessionId),
-        )).all().some((candidate) => parsePlanCommand(this.readRunInput(candidate, transaction as unknown as AgentDatabase, contents)) !== '')
+        )).all().some((candidate) => {
+          const source = this.readRunInputContent(candidate, transaction as unknown as AgentDatabase, contents)
+          return classifyInput(source.content, source.commandSpans).control !== '/plan'
+        })
         if (!previousInput) {
           const autoTitle = normalizeSessionTitle(run.input, 40)
           transaction.update(sessions).set({ title: autoTitle ?? (run.references?.length ? '引用消息' : '图片消息') })
@@ -782,7 +787,7 @@ export class SqliteAgentStore {
         }
       }
       const { execution: _derivedSource, input: _derivedInput, attachments: _derivedAttachments,
-        references: _derivedReferences, modelTurns: _derivedModelTurns, ...storedRun } = run
+        references: _derivedReferences, commandSpans: _derivedSpans, modelTurns: _derivedModelTurns, ...storedRun } = run
       transaction.insert(runs).values(storedRun).run()
       if (execution.origin.kind === 'channel') {
         const source = this.sqlite.prepare(`SELECT ${inboxColumns} FROM channel_inbox_messages i WHERE i.id = ?`)
@@ -827,6 +832,7 @@ export class SqliteAgentStore {
         if (previous.data.kind !== params.input.kind || (params.input.kind === 'edit' &&
             (run.input !== params.input.input ||
               JSON.stringify(params.input.references ?? run.references ?? []) !== JSON.stringify(run.references ?? []) ||
+              JSON.stringify(params.input.commandSpans ?? run.commandSpans ?? []) !== JSON.stringify(run.commandSpans ?? []) ||
               JSON.stringify(run.attachments ?? []) !== JSON.stringify(params.attachments ?? [])))) {
           throw storageConflict('Reopen key has different input', 'IDEMPOTENCY_CONFLICT')
         }
@@ -865,10 +871,11 @@ export class SqliteAgentStore {
         transaction.delete(toolInvocations).where(eq(toolInvocations.runId, run.id)).run()
         transaction.delete(runEvents).where(and(this.eventRunScope(run.id), isNotNull(runEvents.seq), sql`${runEvents.type} <> 'run.created' AND NOT (${runEvents.type} = 'message.committed' AND json_extract(${runEvents.data}, '$.messageCommit.sourceRef') = ${reference})`)).run()
         this.taskGroups.rebuildForSession(run.sessionId)
-        this.content.replaceInput(mapSession(session), run.id, reference, params.input.input, params.input.references, params.attachments ?? [])
+        const commandSpans = editCommandSpans(run, params.input.input, params.input.commandSpans)
+        this.content.replaceInput(mapSession(session), run.id, reference, params.input.input, params.input.references, params.attachments ?? [], commandSpans)
         this.messageIndexCache.delete(run.sessionId)
-        const plan = parsePlanCommand(params.input.input)
-        if (plan !== null) transaction.update(sessions).set({ mode: 'plan' }).where(eq(sessions.id, run.sessionId)).run()
+        const plan = classifyInput(params.input.input, commandSpans).plan
+        if (plan) transaction.update(sessions).set({ mode: 'plan' }).where(eq(sessions.id, run.sessionId)).run()
       }
       transaction.update(runs).set({ status: 'pending', errorReason: null,
         updatedAt: timestamp,
@@ -1264,6 +1271,7 @@ export class SqliteAgentStore {
         const message: Message = {
           id: commit.messageId, sessionId, runId, recordId, role: commit.role,
           content: body.content,
+          ...(commit.role === 'user' && body.commandSpans?.length ? { commandSpans: body.commandSpans } : {}),
           ...(commit.role === 'user' && body.references?.length ? { references: body.references } : {}),
           createdAt: commit.createdAt,
           ...(commit.role === 'user' ? { attachments: body.attachments ?? [] } : {}),
@@ -1395,6 +1403,7 @@ export class SqliteAgentStore {
       if (prior) {
         const existing = this.readSessionMessages(run.sessionId, undefined, [run.id], { messageId: message.id, limit: 1 })[0]
         if (prior.runId !== run.id || !existing || existing.content !== message.content || existing.role !== message.role ||
+            JSON.stringify(existing.commandSpans ?? []) !== JSON.stringify(message.commandSpans ?? []) ||
             JSON.stringify(existing.toolCalls?.map((call) => call.toolCallId) ?? []) !== JSON.stringify(message.toolCalls?.map((call) => call.toolCallId) ?? [])) {
           throw storageConflict('Message ID belongs to another committed message', 'STORAGE_ID_CONFLICT')
         }
@@ -2167,6 +2176,7 @@ export class SqliteAgentStore {
         input: input.content,
         ...(input.attachments?.length ? { attachments: input.attachments } : {}),
         ...(input.references?.length ? { references: input.references } : {}),
+        ...(input.commandSpans?.length ? { commandSpans: input.commandSpans } : {}),
         execution,
         result,
         ...(policy ? { effectiveAccessPolicy: policy } : {}),
@@ -2206,6 +2216,7 @@ export class SqliteAgentStore {
       input: input.content,
       ...(input.attachments?.length ? { attachments: input.attachments } : {}),
       ...(input.references?.length ? { references: input.references } : {}),
+      ...(input.commandSpans?.length ? { commandSpans: input.commandSpans } : {}),
       execution: this.readRunExecution(row, database),
       result,
       ...(policy ? { effectiveAccessPolicy: policy } : {}),
@@ -2213,10 +2224,6 @@ export class SqliteAgentStore {
     }
   }
 
-  /** 原始输入只从创建事件引用的 SQLite 正文读取，不能用展开后的模型提示词替代。 */
-  private readRunInput(row: RunRow, database: AgentDatabase = this.database, contents?: ContentIndex): string {
-    return this.readRunInputContent(row, database, contents).content
-  }
 
   /** 原文、附件和引用从同一提交记录读取，避免将展示投影写入 Run 表。 */
   private readRunInputContent(row: RunRow, database: AgentDatabase, contents?: ContentIndex): ConversationContent {
@@ -2403,6 +2410,7 @@ export class SqliteAgentStore {
       })
       return { id: commit.messageId, sessionId, runId, recordId, role: commit.role,
         content: body.content,
+        ...(commit.role === 'user' && body.commandSpans?.length ? { commandSpans: body.commandSpans } : {}),
         ...(commit.role === 'user' && body.references?.length ? { references: body.references } : {}),
         createdAt: commit.createdAt, ...(commit.role === 'user' ? { attachments: body.attachments ?? [] } : {}),
         ...(calls?.length ? { toolCalls: calls } : {}), ...(commit.toolCallId ? { toolCallId: commit.toolCallId } : {}) }
@@ -2482,7 +2490,7 @@ function mapSession(row: typeof sessions.$inferSelect): Session {
   }
 }
 
-function mapRun(row: RunRow, agentId: string): Omit<Run, 'result' | 'execution' | 'input' | 'attachments' | 'references' | 'modelTurns'> {
+function mapRun(row: RunRow, agentId: string): Omit<Run, 'result' | 'execution' | 'input' | 'attachments' | 'references' | 'commandSpans' | 'modelTurns'> {
   return {
     id: row.id,
     sessionId: row.sessionId,
@@ -2527,6 +2535,7 @@ function projectToolEvent(event: RunEvent, contents: ContentIndex, sessionId?: s
     const message: Message = { id: commit.messageId, sessionId, runId: event.runId, recordId: event.recordId!,
       role: commit.role, content: body.content, createdAt: commit.createdAt,
       ...(commit.role === 'user' ? { attachments: body.attachments ?? [], references: body.references ?? [] } : {}),
+      ...(commit.role === 'user' && body.commandSpans?.length ? { commandSpans: body.commandSpans } : {}),
       ...(body.toolCalls?.length ? { toolCalls: body.toolCalls.map((call) => ({ ...call, name: commit.toolNames?.[call.toolCallId] ?? call.name })) } : {}) }
     return { ...event, data: { messageId: commit.messageId, messageCommit: commit, message,
       ...(data.inputRef ? { inputRef: data.inputRef } : {}) } }

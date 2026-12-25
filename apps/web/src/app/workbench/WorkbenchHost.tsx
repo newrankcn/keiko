@@ -47,6 +47,7 @@ import { MessageTimeline } from '../../features/conversation/MessageTimeline.js'
 import { SessionTodoList } from '../../features/conversation/SessionTodoList.js'
 import { QuestionComposer, type QuestionDraft } from '../../features/conversation/QuestionComposer.js'
 import { PromptComposer, type AvailableModelOption } from '../../features/conversation/PromptComposer.js'
+import type { PromptEditorHandle } from '../../features/conversation/PromptEditor.js'
 import { ProjectManager } from '../../features/project/ProjectManager.js'
 import { SystemDirectoryPicker } from '../../features/directory-picker/SystemDirectoryPicker.js'
 import { ProjectWorktreePicker } from '../../features/project/ProjectWorktreePicker.js'
@@ -1054,7 +1055,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     )
   }, [])
 
-  const promptInputRef = useRef<HTMLTextAreaElement>(null)
+  const promptInputRef = useRef<PromptEditorHandle>(null)
   const canAddReference = Boolean(currentSession && currentSessionCapabilities?.canStartRun) &&
     isGatewayHealthy && !currentSessionExpired && !conversation.isLoading && !conversation.error &&
     !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode &&

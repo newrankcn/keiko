@@ -23,7 +23,7 @@ export interface SkillCatalogPort {
   /** 为新 Run 完整发现并固化 Skill，workingDirectory 必须显式传入。 */
   prepare(
     context: SkillDiscoveryContext,
-    options?: { requestedSkill?: string; deadline?: string; signal?: AbortSignal },
+    options?: { requestedSkills?: readonly string[]; deadline?: string; signal?: AbortSignal },
   ): Promise<SkillCatalogSnapshot>
   /** 解析当前快照引用的 Bundle；校验失败时抛出 RUN_DEPENDENCY_CHANGED。 */
   resolve(snapshot: SkillCatalogSnapshot): Promise<readonly SkillResourceDescription[]>

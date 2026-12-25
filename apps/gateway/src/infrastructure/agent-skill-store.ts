@@ -15,7 +15,7 @@ import type {
   SkillSnapshotEntry,
   SkillSource,
 } from '@keiko/protocol'
-import { SKILL_RULES_VERSION } from '@keiko/protocol'
+import { SKILL_RULES_VERSION, SKILL_NAME_PATTERN } from '@keiko/protocol'
 
 export const MAX_SCAN_ENTRIES = 8192
 export const MAX_SCAN_DEPTH = 8
@@ -26,7 +26,7 @@ export const MAX_BUNDLE_FILES = 1024
 export const MAX_BUNDLE_BYTES = 32 * 1024 * 1024
 export const MAX_RESOURCE_BYTES = 8 * 1024 * 1024
 const MAX_RUN_BUNDLE_BYTES = 128 * 1024 * 1024
-export const SKILL_NAME_PATTERN = /^(?!-)(?!.*--)[a-z0-9]+(?:-[a-z0-9]+)*(?<!-)$/
+export { SKILL_NAME_PATTERN }
 const NAME_PATTERN = SKILL_NAME_PATTERN
 
 export interface SkillPackageFile {
@@ -106,7 +106,7 @@ export class AgentSkillStore implements SkillCatalogPort {
 
   async prepare(
     context: SkillDiscoveryContext,
-    options: { requestedSkill?: string; deadline?: string; signal?: AbortSignal } = {},
+    options: { requestedSkills?: readonly string[]; deadline?: string; signal?: AbortSignal } = {},
   ): Promise<SkillCatalogSnapshot> {
     const sources = await this.discover(context, options)
     const merged = mergeCandidates(sources)
@@ -115,8 +115,8 @@ export class AgentSkillStore implements SkillCatalogPort {
       throw skillError('SKILL_CATALOG_TOO_LARGE', 'Skill catalog exceeds the maximum number of entries', diagnostics)
     }
 
-    const requested = options.requestedSkill
-    if (requested) {
+    const requestedSkills = [...new Set(options.requestedSkills)]
+    for (const requested of requestedSkills) {
       const candidate = merged.byName.get(requested)
       if (!candidate) {
         const occupied = merged.invalidByName.get(requested)
@@ -168,7 +168,7 @@ export class AgentSkillStore implements SkillCatalogPort {
       catalogDigest,
       entries: sortedEntries,
       diagnostics,
-      ...(requested ? { requestedSkill: requested } : {}),
+      ...(requestedSkills.length ? { requestedSkills } : {}),
     }
   }
 

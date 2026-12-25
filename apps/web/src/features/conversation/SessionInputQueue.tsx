@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import type { SessionInputSnapshot, SessionInputView } from '@keiko/protocol/domain'
+import { classifyInput, type CommandSpan, type SessionInputSnapshot, type SessionInputView } from '@keiko/protocol/domain'
 import { CornerDownLeft, Image as ImageIcon, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { gatewayClient } from '../../models/gateway/api.js'
+import { gatewayClient, isInlineCommandsAvailable } from '../../models/gateway/api.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
 import { ContentReferenceCards } from './ContentReferences.js'
 import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
@@ -10,7 +10,8 @@ import { MessageImages } from './MessageImages.js'
 import { Attachment, AttachmentActions, AttachmentContent, AttachmentGroup, AttachmentMedia, AttachmentTitle } from '../../ui/attachment.js'
 import { Button } from '../../ui/button.js'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../../ui/dropdown-menu.js'
-import { Textarea } from '../../ui/textarea.js'
+import { PromptEditor, type PromptEditorHandle } from './PromptEditor.js'
+import { UserInputText } from './UserInputText.js'
 
 /** 编辑状态属于队列项，不能覆盖输入框里正在编写的下一条消息。 */
 function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }: {
@@ -20,12 +21,13 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
   const [editing, setEditing] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [draft, setDraft] = useState(item.input)
+  const [tags, setTags] = useState<readonly CommandSpan[]>(item.commandSpans ?? [])
   const [references, setReferences] = useState(item.references)
   const [attachments, setAttachments] = useState(item.attachments)
   const [revision, setRevision] = useState(item.revision)
   const [busy, setBusy] = useState(false)
   const lock = useRef(false)
-  const editorRef = useRef<HTMLTextAreaElement>(null)
+  const editorRef = useRef<PromptEditorHandle>(null)
   const editable = item.state === 'queued'
   const menuDisabled = disabled || busy || !editable
 
@@ -38,6 +40,7 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
   const startEditing = () => {
     if (menuDisabled) return
     setDraft(item.input)
+    setTags(item.commandSpans ?? [])
     setReferences(item.references)
     setAttachments(item.attachments)
     setRevision(item.revision)
@@ -53,6 +56,13 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
       void gatewayClient.getSessionInputs(sessionId).then(onSnapshot).catch(() => undefined)
     } finally { lock.current = false; setBusy(false) }
   }
+  const save = () => {
+    const hasTags = tags.length || item.commandSpans?.length
+    if (hasTags && !isInlineCommandsAvailable()) { toast.error('当前 Gateway 不支持命令标签，请先升级'); return }
+    void act(() => gatewayClient.editSessionInput(sessionId, item.id, {
+      revision, input: draft, references, ...(hasTags ? { commandSpans: tags } : {}), attachmentIds: attachments.map(({ id }) => id),
+    }))
+  }
   const failure = item.state === 'failed' ? formatErrorCode(item.errorCode) : null
   return <div className="rounded-xl border border-border bg-card px-3 py-2 text-[12px]">
     <div className="flex items-start gap-3">
@@ -61,7 +71,8 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
         {item.replyTarget && <span className="ml-2 break-all text-[11px] text-muted-foreground">同步至 {replyTargetLabel(item.replyTarget)}</span>}
         {failure && <p role="status" className="text-xs text-destructive">{failure.title}：{failure.detail} 处理后点击“继续发送”。</p>}
         {editing ? <>
-          <Textarea ref={editorRef} aria-label="编辑待发送消息" autoFocus value={draft} disabled={busy} onChange={(event) => setDraft(event.target.value)} className="min-h-20 text-[13px]"
+          <PromptEditor editorRef={editorRef} label="编辑待发送消息" autoFocus input={draft} tags={tags} disabled={busy}
+            onChange={(input, spans) => { setDraft(input); setTags(spans) }}
             onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setEditing(false) }} />
           {references.length > 0 && <ContentReferenceCards references={references} disabled={busy} onRemove={(id) => setReferences((current) => current.filter((item) => item.id !== id))} />}
           {attachments.length > 0 && <AttachmentGroup>
@@ -82,16 +93,15 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
             </Attachment>)}
           </AttachmentGroup>}
           <div className="flex justify-end gap-2"><Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(false)}>取消</Button>
-            <Button size="sm" disabled={busy || (!draft.trim() && !references.length && !attachments.length)} onClick={() => void act(() => gatewayClient.editSessionInput(sessionId, item.id,
-              { revision, input: draft, references, attachmentIds: attachments.map((image) => image.id) }))}>保存</Button></div>
+            <Button size="sm" disabled={busy || (!draft.trim() && !references.length && !attachments.length)} onClick={save}>保存</Button></div>
         </> : <>
-          {item.input && <p className="line-clamp-3 whitespace-pre-wrap break-words text-[13px]">{item.input}</p>}
+          {item.input && <p className="line-clamp-3 whitespace-pre-wrap break-words text-[13px]"><UserInputText input={item.input} commandSpans={item.commandSpans} /></p>}
           {item.attachments.length > 0 && <MessageImages sessionId={sessionId} attachments={item.attachments} />}
           {item.references.length > 0 && <span className="text-muted-foreground">{item.references.length} 条引用</span>}
         </>}
       </div>
       {!editing && <div className="flex shrink-0 items-center gap-1">
-        {!item.webOrigin && <button type="button" disabled={disabled || busy || !editable || !canSteer || !runId} title="提交，但不中断模型运行"
+        {!item.webOrigin && <button type="button" disabled={disabled || busy || !editable || !canSteer || !runId || classifyInput(item.input, item.commandSpans).plan} title="提交，但不中断模型运行"
           onClick={() => void act(() => gatewayClient.steerSessionInput(sessionId, item.id, { revision: item.revision, runId: runId! }))}
           className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-accent disabled:opacity-40"><CornerDownLeft className="h-3.5 w-3.5" />引导</button>}
         <button type="button" aria-label="删除待发送消息" disabled={disabled || busy || !editable && item.state !== 'failed'}

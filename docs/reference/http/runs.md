@@ -64,6 +64,7 @@ data / 行为说明：`202 Accepted`，返回 `{ run: { runId, sessionId, status
 | `input` | string | 是 | 正文、图片、引用至少一项非空 |
 | `attachmentIds` | string[] | 否 | 同会话图片，最多 4 张、不可重复 |
 | `references` | ContentReference[] | 否 | 按数组顺序发送完整引用，独立于正文 |
+| `commandSpans` | [CommandSpan](./schemas.md#commandspan)[] | 否 | 原文中用户确认的行内命令位置，最多 128 枚 |
 
 请求示例：
 
@@ -86,11 +87,13 @@ data / 行为说明：`202 Accepted`，返回 `{ run: { runId, sessionId, status
 
 Run 查询返回 `run.references`，消息和 `/conversation` 返回 `Message.references`；缺失字段按空列表处理。引用快照与原始正文存入同一 `keiko.host-message` JSON，沿原 `inputSourceRef` 投影，继续原 Run 不重复附加引用。
 
+`commandSpans` 仅标注 `input` 中已有的命令文字。例如 `{"input":"排查 /plan登录","commandSpans":[{"start":3,"end":8}]}`。Gateway 校验顺序、范围和词元；不扩大区间、不自动扫描普通正文。Run、正式用户消息和 SSE 回显同一原文与位置。带标签请求需要 Gateway 的 `inline-commands` 能力；没有标签仍支持既有首部语法。
+
 模型、思考等级和目录路径由当前 Session 提供，通过[Session 创建和更新接口](./sessions.md)设置。每次新建或恢复执行重新解析会话偏好：模型未指定时继承当前 Agent，等级未指定时继承当前模型默认值，本地目录未指定时跟随项目或 Agent 默认目录；渠道固定使用 Agent 目录。实际目录必须存在且通过资源校验，否则失败，不静默回退。
 
 Agent 配置的 `workspace` 支持 `~/...` 并由 Gateway 展开；显式目录不代为创建，运行期间删除的自动目录也不在请求处理中重建。项目、文件夹和默认目录可位于任意磁盘，不设置宿主目录白名单。Auto access 选择当前 `<dataRoot>/workspace` 真实子树内的目录时，只有所选目录获得宿主数据排除例外，其他宿主数据仍不可访问。`folder.path` 仍须传入绝对路径，Full access 保持原有权限语义。
 
-Run 创建按 `(sessionId, Idempotency-Key)` 在当前 Gateway Runtime 内存中合并请求：输入、附件顺序、引用 ID/原文/顺序和来源相同则返回原 Run 的当前句柄，不重新执行；同键不同载荷返回 `409 IDEMPOTENCY_CONFLICT`。并发相同提交共享创建结果，失败的创建不保留缓存；成功提交从受理成功起保留 1 小时，全 Runtime 最多保留 1000 条，超过容量按成功受理顺序淘汰，在途请求不淘汰。会话偏好变化不改变已有幂等提交；恢复则读取当前 Session 偏好和依赖配置。
+Run 创建按 `(sessionId, Idempotency-Key)` 在当前 Gateway Runtime 内存中合并请求：原文、命令位置、附件顺序、引用 ID/原文/顺序和来源相同则返回原 Run 的当前句柄，不重新执行；同键不同载荷返回 `409 IDEMPOTENCY_CONFLICT`。并发相同提交共享创建结果，失败的创建不保留缓存；成功提交从受理成功起保留 1 小时，全 Runtime 最多保留 1000 条，超过容量按成功受理顺序淘汰，在途请求不淘汰。会话偏好变化不改变已有幂等提交；恢复则读取当前 Session 偏好和依赖配置。
 
 创建幂等键不写入数据库或事件。Gateway 重启、缓存过期或容量淘汰后，原键可能创建新的 Run；结果未知时应先查询会话对话核对事实。同 Session 单活跃约束继续由数据库保证。渠道消息另以持久入站身份排重，Run 与入站绑定同事务提交，重启后通过入站记录的 `run_id` 恢复，不依赖创建请求缓存。编辑和继续的操作键仍保存在 `run.reopened` 事件中。
 
@@ -107,16 +110,16 @@ Run 创建按 `(sessionId, Idempotency-Key)` 在当前 Gateway Runtime 内存中
 | path | `/v1/runs/:runId/input` |
 | method | `POST` |
 | header | `Idempotency-Key` 必填；一次编辑的不确定重试复用原值 |
-| request body | `{ input: string, attachmentIds?: string[], references?: ContentReference[] }` |
+| request body | `{ input: string, attachmentIds?: string[], references?: ContentReference[], commandSpans?: CommandSpan[] }` |
 | response | `202`，`{ code: 0, data: { run: RunHandle }, msg: "success" }` |
 
 Extension 编辑与继续分别调用 `keiko.runs.edit`、`keiko.runs.continue`，通过 IdempotentOptions 传入稳定键并复用本页生命周期；见 [会话 API](../../extensions/api/conversations.md)。
 
 只允许编辑本 Session 最新创建且已结束、没有已送达引导的 local Run；复用原 `runId` 和用户消息 ID，在同一事务覆盖 SQLite 中的原始正文、清除旧业务引用并逆序修剪该轮 Entry；保留此前祖先及其他 Run 的宿主记录。旧回答、工具调用、审批、问题和旧执行事件删除，不保留编辑版本；`run.created` 及其正文引用保留，`modelTurns` 重置为 0，状态重新进入 `pending`。已发生的文件修改和外部操作不会回滚。
 
-目标不是最后一轮、未结束或来源不符时返回 `409 MESSAGE_EDIT_CONFLICT`；旧执行器尚未退出、已有活动任务或待处理渠道输入时返回 `409 WORKSPACE_BUSY`，主会话路由已切换时返回 `409 SESSION_ROUTE_CHANGED`。参数错误返回 `400 INVALID_ARGUMENTS`，最近一次同操作键对应不同正文、附件或引用时返回 `409 IDEMPOTENCY_CONFLICT`。本次重新生成读取当前 Session 的模型、思考等级、目录、权限和模式，以及当前 Agent 配置。原文引用或文件不可用时拒绝编辑，不猜测上下文。
+目标不是最后一轮、未结束或来源不符时返回 `409 MESSAGE_EDIT_CONFLICT`；旧执行器尚未退出、已有活动任务或待处理渠道输入时返回 `409 WORKSPACE_BUSY`，主会话路由已切换时返回 `409 SESSION_ROUTE_CHANGED`。参数错误返回 `400 INVALID_ARGUMENTS`，最近一次同操作键对应不同正文、命令位置、附件或引用时返回 `409 IDEMPOTENCY_CONFLICT`。本次重新生成读取当前 Session 的模型、思考等级、目录、权限和模式，以及当前 Agent 配置。原文引用或文件不可用时拒绝编辑，不猜测上下文。
 
-Web 在可发送本地会话的最后一轮结束后提供“编辑消息”，支持取消、保存并重新发送、Escape 取消及 Ctrl/Cmd+Enter 提交；请求失败保留草稿，提交期间阻止重复操作。省略 `attachmentIds` 保留原图，显式数组替换有序清单，空数组清除图片；可复用同会话的任意合法 ready 图片；旧文件仍随 Session 保留。正文、图片、引用至少一项非空。`references` 省略保留原引用，数组替换有序清单，空数组清除；Web 编辑区可查看和移除引用，取消编辑不修改正式消息。引用与正文在同一编辑事务中更新。对话与历史接口只返回修改后的内容，不提供旧版本或已替换 Run 列表。
+Web 在可发送本地会话的最后一轮结束后提供“编辑消息”，支持取消、保存并重新发送、Escape 取消及 Ctrl/Cmd+Enter 提交；请求失败保留草稿，提交期间阻止重复操作。省略 `attachmentIds` 保留原图，显式数组替换有序清单，空数组清除图片；可复用同会话的任意合法 ready 图片；旧文件仍随 Session 保留。正文、图片、引用至少一项非空。`references` 省略保留原引用，数组替换有序清单，空数组清除；Web 编辑区可查看和移除引用，取消编辑不修改正式消息。引用、正文和标签位置在同一编辑事务中更新；`commandSpans` 显式数组替换，空数组清除。省略时仅在正文未改变的情况下保留原位置；旧客户端改写带标签的正文而不提交位置时返回 `400 INVALID_ARGUMENTS`。对话与历史接口只返回修改后的内容，不提供旧版本或已替换 Run 列表。
 
 ### 异常重试与继续对话
 
@@ -151,9 +154,9 @@ Web 对最后一轮失败或停止任务提供“重试”或“继续对话”�
 
 ### 计划指令
 
-本地和渠道输入以完整 `/plan` 词元开头时进入计划模式。独立 `/plan` 创建正常幂等 Run，将模式与 Run、用户消息及事件原子保存，以“已进入计划模式。请描述需求；需要实施时，请先在输入区退出计划模式。”固定确认完成，不启动 Pi AgentSession、不请求模型或自动生成标题。控制任务由原始输入和 local/channel/web 来源推导，不保存独立标记；不能附带图片，也不提供失败后的接续入口。Web 输入区空闲时独立指令直接切换会话或草稿模式。
+本地和渠道输入以完整 `/plan` 词元开头时进入计划模式；用户也可通过 `commandSpans` 标注正文任意位置的 `/plan`。独立 `/plan` 创建正常幂等 Run，将模式与 Run、用户消息及事件原子保存，以“已进入计划模式。请描述需求；需要实施时，请先在输入区退出计划模式。”固定确认完成，不启动 Pi AgentSession、不请求模型或自动生成标题。控制任务由原始输入和 local/channel/web 来源推导，不保存独立标记；不能附带图片，也不提供失败后的接续入口。Web 输入区空闲时独立指令直接切换会话或草稿模式。
 
-`/plan <需求>` 在同一事务进入计划模式并创建普通模型 Run；原始指令保留在同库 Entry，模型只接收去除前缀后的需求，需求可以附图或以显式 `/skill:名称` 开头。`/planner` 或正文中间出现 `/plan` 沿用普通输入。扩展任务不解析计划指令。
+`/plan <需求>` 或含 `/plan` 标签的任务在同一事务内切换模式并创建模型 Run。后端仅在执行副本中提取计划和技能命令，按原文顺序加载不同技能，各加载一次；任一技能缺失、无效或显式入口正文合计超出 64 KiB 时整体失败。模型收到任务、引用和图片各一次，历史仍保留完整原文和标签。未标注的正文 `/plan`、`/skill:名称` 仍是普通文字，旧的单技能前缀保持兼容。扩展任务不接受命令标签。
 
 每次新建或恢复普通 Run 都读取当前 Session 模式并装配对应提示词，同一次执行的内部轮次保持一致。后续消息继承模式，`/compact` 不改变模式；退出通过 Session POST，仅空闲且无待处理渠道输入时允许；单独切换模式不触发实施。Web 方案卡片的“实施”由用户主动点击，必要时先调用 Session POST 退出计划模式，再提交新 Run。模式不改变工具集合、审批和 Auto/Full。计划模式先核查、澄清，仅在形成可实施方案后通过 `plan_write` 保存，后续方案变化时更新原文档；独立 `/plan` 不创建空文档。见[计划模式成稿规则](./plans.md#web-入口与计划模式)。
 
