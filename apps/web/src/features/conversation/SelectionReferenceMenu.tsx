@@ -194,8 +194,8 @@ export function SelectionReferenceMenu({ rootRef, sessionId, onAdd }: {
   const originY = (bounds?.top ?? 0) + (dialog?.clientTop ?? 0)
   const availableWidth = dialog?.clientWidth ?? window.innerWidth
   const availableHeight = dialog?.clientHeight ?? window.innerHeight
-  const width = Math.min(commenting ? 340 : 232, availableWidth - 16)
-  const height = commenting ? 152 : 36
+  const width = Math.min(commenting ? 340 : 136, availableWidth - 16)
+  const height = commenting ? 152 : 30
   const before = selected.rect.top - originY - height - 8
   const after = selected.rect.bottom - originY + 8
   const preferredTop = (commenting ? after + height > availableHeight - 8 : before >= 8) ? before : after
@@ -233,8 +233,8 @@ export function SelectionReferenceMenu({ rootRef, sessionId, onAdd }: {
       </form>
     </div>
   ) : (
-    <div ref={menuRef} data-selection-reference-menu="" role="group" aria-label="引用所选文字" style={style}
-      className={`${className} flex h-9 items-center divide-x divide-border overflow-hidden whitespace-nowrap text-xs font-medium`}
+    <div ref={menuRef} data-selection-reference-menu="" role="group" aria-label="引用所选文字" style={{ ...style, height }}
+      className={`${className} flex items-center divide-x divide-border overflow-hidden whitespace-nowrap text-xs font-medium`}
       onPointerDown={(event) => event.preventDefault()}>
       <button type="button" className="flex h-full flex-1 items-center justify-center gap-1.5 px-2 hover:bg-accent focus-visible:bg-accent"
         onClick={() => add()}><MessageSquarePlus aria-hidden="true" className="size-4" />引用</button>
