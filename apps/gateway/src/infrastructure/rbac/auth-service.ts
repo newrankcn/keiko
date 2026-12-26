@@ -185,7 +185,8 @@ export function principalHasPermission(
 
 /**
  * RBAC 认证、标准 HS256 JWT 签发校验与用户/角色管理服务。
- * 保持单机 gateway-token 向后兼容，启用内置用户后同时提供账号密码登录与实时权限校验。
+ * 默认关闭 Web 端 Gateway Token 登录，仅在 `keiko.json` 显式配置为 true 并重启后作为应急入口开放；
+ * 本机回环 CLI 与内部探测仍保留底层 `gateway-token` 兼容。
  */
 export class AuthService {
   private readonly jwtSecret: Buffer
@@ -196,7 +197,7 @@ export class AuthService {
 
   constructor(private readonly options: AuthServiceOptions) {
     this.jwtSecret = deriveJwtSecret(options.gatewayToken, options.instanceId)
-    this.allowGatewayTokenWebLogin = options.allowGatewayTokenWebLogin ?? true
+    this.allowGatewayTokenWebLogin = options.allowGatewayTokenWebLogin ?? false
     this.sessionTtlSeconds = (options.sessionTtlHours ?? DEFAULT_SESSION_TTL_HOURS) * 3600
     const windowMs = options.rateLimit?.windowMs ?? LOGIN_RATE_WINDOW_MS
     const maxBuckets = options.rateLimit?.maxBuckets ?? LOGIN_RATE_MAX_BUCKETS
@@ -223,9 +224,9 @@ export class AuthService {
   }
 
   /**
-   * 在线单向关闭 Web 端 Gateway Token 登录入口并立即生效。
+   * 在线单向关闭 Web 端 Gateway Token 应急登录入口并立即生效。
    * 前置要求已初始化且至少存在一名活跃管理员，先落盘至 keiko.json 再更新内存状态；
-   * 应急恢复需由宿主机管理员修改 keiko.json 中的 gateway.auth.allowGatewayTokenWebLogin 为 true 并重启 Gateway。
+   * 应急重新开启需由宿主机管理员在 keiko.json 中显式设置 gateway.auth.allowGatewayTokenWebLogin 为 true 并重启 Gateway。
    */
   disableGatewayTokenWebLogin(actorId: string): AuthModeResponse {
     if (!this.options.store.hasUsers() || !this.options.store.hasActiveAdmin()) {
@@ -263,7 +264,7 @@ export class AuthService {
     const trimmed = token.trim()
     if (!trimmed) return null
 
-    // 1. 优先核对实例 gateway-token（单机兼容、本机回环 CLI/Desktop 及允许时的 Web 应急入口）
+    // 1. 核对实例 gateway-token（本机回环 CLI/内部探测，以及显式开启时的 Web 应急入口）
     if (this.options.gatewayToken && safeTokenEqual(trimmed, this.options.gatewayToken)) {
       const initialized = this.options.store.hasUsers()
       if (initialized && !this.allowGatewayTokenWebLogin) {

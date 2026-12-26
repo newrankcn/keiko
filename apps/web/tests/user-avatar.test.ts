@@ -25,8 +25,8 @@ describe('UserAvatar helpers', () => {
     expect(getUserAvatarTone('')).toBe(USER_AVATAR_TONES[0])
   })
 
-  it('builds consistent title and subtitle for RBAC users, standalone mode, and emergency gateway token', () => {
-    const standalonePrincipal: AuthPrincipalView = {
+  it('builds consistent title and subtitle for RBAC users and emergency gateway token', () => {
+    const emergencyPrincipal: AuthPrincipalView = {
       kind: 'gateway-token',
       userId: 'system:gateway',
       username: 'gateway-token',
@@ -35,11 +35,7 @@ describe('UserAvatar helpers', () => {
       roles: [{ id: 'admin', name: '管理员' }],
       permissions: [],
     }
-    expect(getPrincipalDisplayMeta(standalonePrincipal, false)).toEqual({
-      title: '单机模式',
-      subtitle: 'Gateway Token',
-    })
-    expect(getPrincipalDisplayMeta(standalonePrincipal, true)).toEqual({
+    expect(getPrincipalDisplayMeta(emergencyPrincipal)).toEqual({
       title: 'Gateway Token',
       subtitle: '管理员',
     })
@@ -53,7 +49,7 @@ describe('UserAvatar helpers', () => {
       roles: [{ id: 'admin', name: '管理员' }],
       permissions: [],
     }
-    expect(getPrincipalDisplayMeta(singleRoleUser, true)).toEqual({
+    expect(getPrincipalDisplayMeta(singleRoleUser)).toEqual({
       title: 'javed deng',
       subtitle: '管理员',
     })
@@ -66,7 +62,7 @@ describe('UserAvatar helpers', () => {
         { id: 'reviewer', name: '审批员' },
       ],
     }
-    expect(getPrincipalDisplayMeta(multiRoleUser, true)).toEqual({
+    expect(getPrincipalDisplayMeta(multiRoleUser)).toEqual({
       title: 'javed deng',
       subtitle: '普通成员 +1',
     })
@@ -76,7 +72,7 @@ describe('UserAvatar helpers', () => {
       isAdmin: false,
       roles: [],
     }
-    expect(getPrincipalDisplayMeta(noRoleUser, true)).toEqual({
+    expect(getPrincipalDisplayMeta(noRoleUser)).toEqual({
       title: 'javed deng',
       subtitle: '@javed',
     })

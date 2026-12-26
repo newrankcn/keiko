@@ -125,17 +125,15 @@ export function stageOssReleaseAssets(options) {
       throw new Error(`平台版本清单无效或版本不匹配：${manifestFile}`);
     }
 
-    // 核验清单声明的全部产物存在且大小与摘要完全匹配后再复制。
-    for (const product of ['service', 'desktop']) {
-      for (const artifact of index[product]?.artifacts ?? []) {
-        const filename = path.posix.basename(artifact.path);
-        const file = path.join(targetDir, filename);
-        const stat = fs.lstatSync(file);
-        if (!stat.isFile() || stat.size !== artifact.size || sha256(fs.readFileSync(file)) !== artifact.sha256) {
-          throw new Error(`发行产物大小或摘要与清单不符：${artifact.path}`);
-        }
-        copyImmutableFile(artifact.path, file);
+    // 核验清单声明的全部服务产物存在且大小与摘要完全匹配后再复制。
+    for (const artifact of index.service?.artifacts ?? []) {
+      const filename = path.posix.basename(artifact.path);
+      const file = path.join(targetDir, filename);
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size !== artifact.size || sha256(fs.readFileSync(file)) !== artifact.sha256) {
+        throw new Error(`发行产物大小或摘要与清单不符：${artifact.path}`);
       }
+      copyImmutableFile(artifact.path, file);
     }
 
     copyImmutableFile(`${relativeDir}/manifest.json`, manifestFile);

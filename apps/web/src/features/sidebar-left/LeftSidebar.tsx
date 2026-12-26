@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { KeyRound, LogOut, Search, Settings, ShieldAlert, ShieldCheck, X } from 'lucide-react'
+import { KeyRound, LogOut, Search, Settings, ShieldAlert, X } from 'lucide-react'
 import { useAuth } from '../auth/usePermission.js'
 import { ChangePasswordDialog } from '../auth/ChangePasswordDialog.js'
 import { UserAvatar, getPrincipalDisplayMeta } from '../auth/UserAvatar.js'
@@ -27,7 +27,6 @@ export function LeftSidebar({
   setSearchQuery,
   updateAction,
   onOpenSettings,
-  onOpenSetup,
   onDisconnect,
   children,
 }: {
@@ -37,15 +36,11 @@ export function LeftSidebar({
   /** 宿主按权限与更新状态装配的可选入口，放在设置按钮左侧。 */
   updateAction?: ReactNode
   onOpenSettings: () => void
-  onOpenSetup?: () => void
   onDisconnect?: (options?: { revokeAll?: boolean }) => void
 }) {
-  const { authMode, principal } = useAuth()
+  const { principal } = useAuth()
   const [changePasswordOpen, setChangePasswordOpen] = useState(false)
-  const displayMeta = principal ? getPrincipalDisplayMeta(principal, authMode?.initialized) : null
-  const isStandaloneGateway = Boolean(
-    principal?.kind === 'gateway-token' && authMode && !authMode.initialized,
-  )
+  const displayMeta = principal ? getPrincipalDisplayMeta(principal) : null
 
   const content = (
       <nav
@@ -55,8 +50,10 @@ export function LeftSidebar({
         className={`relative border-r border-border bg-sidebar flex flex-col h-full select-none shrink-0 ${narrow ? 'w-full' : ''}`}
       >
         {!narrow && resizeHandle}
+        {/* macOS 桌面端预留与顶栏等高的交通灯安全区与窗口拖拽区，普通浏览器与 Windows 下隐藏。 */}
+        <div className={`desktop-mac-sidebar-drag shrink-0 ${narrow ? '' : 'desktop-drag-region'}`} aria-hidden="true" />
         {/* 1. 顶部搜索框 */}
-        <div className="px-3 pt-3 pb-2 shrink-0">
+        <div className="desktop-mac-sidebar-search px-3 pt-3 pb-2 shrink-0">
           <div className="relative flex items-center">
             <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-3 pointer-events-none" />
             <input
@@ -111,11 +108,9 @@ export function LeftSidebar({
                     <div className="mt-0.5 text-xs font-mono text-muted-foreground truncate">
                       {principal.kind === 'user'
                         ? `${principal.userId} (@${principal.username})`
-                        : isStandaloneGateway
-                          ? 'Gateway Token · 未启用多用户'
-                          : 'Gateway Token 超级凭据'}
+                        : '应急管理员凭据'}
                     </div>
-                    {!isStandaloneGateway && principal.roles.length > 0 && (
+                    {principal.roles.length > 0 && (
                       <div className="mt-1.5 flex flex-wrap gap-1">
                         {principal.roles.map((role) => (
                           <span key={role.id} className="rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
@@ -126,15 +121,6 @@ export function LeftSidebar({
                     )}
                   </DropdownMenuLabel>
                   <DropdownMenuSeparator />
-                  {isStandaloneGateway && onOpenSetup && (
-                    <>
-                      <DropdownMenuItem onSelect={onOpenSetup}>
-                        <ShieldCheck className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-                        初始化管理员账号…
-                      </DropdownMenuItem>
-                      <DropdownMenuSeparator />
-                    </>
-                  )}
                   {principal.kind === 'user' && (
                     <>
                       <DropdownMenuItem onSelect={() => setChangePasswordOpen(true)}>

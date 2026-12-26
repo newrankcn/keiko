@@ -14,11 +14,12 @@ export function createKeikoEslintConfig() {
       ignores: [
         '**/node_modules/**',
         '**/dist/**',
+        '**/out/**',
+        '**/dist-release/**',
         '**/coverage/**',
         '.keiko-release/**',
         'release/**',
         'native/**',
-        'apps/desktop/**',
         'examples/**',
         'packages/protocol/src/extension/operation-schemas.ts',
       ],
@@ -55,10 +56,18 @@ export function createKeikoEslintConfig() {
       },
     },
     {
-      files: ['**/*.{js,mjs,cjs}', 'apps/gateway/**/*.ts', 'packages/**/*.ts'],
+      files: ['**/*.{js,mjs,cjs}', 'apps/gateway/**/*.ts', 'apps/desktop/src/main/**/*.ts', 'apps/desktop/src/preload/**/*.ts', 'apps/desktop/tests/**/*.ts', 'apps/desktop/electron.vite.config.ts', 'packages/**/*.ts'],
       languageOptions: {
         globals: {
           ...globals.node,
+        },
+      },
+    },
+    {
+      files: ['apps/desktop/src/shell/**/*.ts'],
+      languageOptions: {
+        globals: {
+          ...globals.browser,
         },
       },
     },

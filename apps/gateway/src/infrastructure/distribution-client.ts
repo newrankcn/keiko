@@ -24,7 +24,7 @@ const sha256 = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).dige
  * 服务和桌面共用目标目录的渠道与版本清单，只选取所请求的产品条目。
  * 显式完整版本直接读取对应清单，不依赖 npm registry 或旧 registry/ 元数据。
  */
-export async function selectDistribution(source: string, kind: 'service' | 'desktop', target: KeikoDistributionTarget,
+export async function selectDistribution(source: string, kind: 'service', target: KeikoDistributionTarget,
   options: { channel?: string; version?: string; signal?: AbortSignal } = {}): Promise<KeikoSelectedDistribution> {
   source = directRegistry(source)
   const channel = normalizeDirectChannel(options.channel ?? 'stable')
@@ -40,11 +40,11 @@ export async function selectDistribution(source: string, kind: 'service' | 'desk
     const channelPath = `${target}/channels/${channel}.json`
     const bytes = await readObject(source, channelPath, options.signal)
     const pointer: unknown = JSON.parse(bytes.toString('utf8'))
-    if (!isKeikoDistributionChannel(pointer) || pointer.target !== target || pointer.channel !== channel || !pointer[kind]) {
+    if (!isKeikoDistributionChannel(pointer) || pointer.target !== target || pointer.channel !== channel || !pointer.service) {
       throw updateError('KEIKO_UPDATE_INVALID_RESULT', '发行渠道格式、产品或目标不匹配。')
     }
-    const entry = pointer[kind]!
-    selectedVersion = kind === 'desktop' ? entry.appVersion! : entry.serviceVersion
+    const entry = pointer.service
+    selectedVersion = entry.serviceVersion
     selectedServiceVersion = entry.serviceVersion
     manifestPath = entry.manifest.path
     expectedDigest = entry.manifest.sha256
@@ -56,9 +56,9 @@ export async function selectDistribution(source: string, kind: 'service' | 'desk
   if (!isKeikoDistributionVersionManifest(index) || index.target !== target || index.version !== selectedVersion) {
     throw updateError('KEIKO_UPDATE_INVALID_RESULT', '平台版本清单格式、版本或目标不匹配。')
   }
-  const manifest = index[kind]
+  const manifest = index.service
   if (!manifest || manifest.kind !== kind || manifest.target !== target ||
-    (kind === 'desktop' ? manifest.appVersion : manifest.serviceVersion) !== selectedVersion ||
+    manifest.serviceVersion !== selectedVersion ||
     selectedServiceVersion !== undefined && manifest.serviceVersion !== selectedServiceVersion ||
     manifest.releaseNotes !== undefined && !isKeikoRelease(manifest.releaseNotes)) {
     throw updateError('KEIKO_UPDATE_INVALID_RESULT', '发行清单格式、版本、目标或控制协议不兼容。')
@@ -70,8 +70,7 @@ export async function selectDistribution(source: string, kind: 'service' | 'desk
 export function assertSelectedDistribution(candidate: KeikoSelectedDistribution): void {
   if (!candidate || !isKeikoDistributionManifest(candidate.manifest) || directRegistry(candidate.source) !== candidate.source ||
     normalizeDirectChannel(candidate.channel) !== candidate.channel || !/^[a-f0-9]{64}$/.test(candidate.manifestSha256) ||
-    candidate.manifestPath !== `${keikoDistributionDirectory(candidate.manifest.kind === 'desktop'
-      ? candidate.manifest.appVersion! : candidate.manifest.serviceVersion, candidate.manifest.target)}/manifest.json`) {
+    candidate.manifestPath !== `${keikoDistributionDirectory(candidate.manifest.serviceVersion, candidate.manifest.target)}/manifest.json`) {
     throw updateError('KEIKO_UPDATE_INVALID_RESULT', '已固定的发行候选身份无效。')
   }
 }

@@ -50,7 +50,7 @@ export function SidebarResizeHandle({
       aria-valuemax={max}
       aria-valuenow={value}
       tabIndex={0}
-      className={`absolute inset-y-0 ${side === 'left' ? '-right-1' : '-left-1'} z-20 w-2 touch-none cursor-col-resize select-none focus-visible:outline-none ${
+      className={`desktop-no-drag absolute inset-y-0 ${side === 'left' ? '-right-1' : '-left-1'} z-20 w-2 touch-none cursor-col-resize select-none focus-visible:outline-none ${
         dragging ? 'bg-primary/20' : 'hover:bg-primary/20 focus-visible:bg-primary/20'
       }`}
       onPointerDown={(event) => {

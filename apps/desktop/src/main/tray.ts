@@ -1,0 +1,161 @@
+import path from 'node:path'
+import { Menu, nativeImage, nativeTheme, shell, Tray } from 'electron'
+import type { DesktopRuntimeEnvironment } from './env.js'
+import type { GatewaySupervisor, GatewaySupervisorSnapshot } from './gateway-supervisor.js'
+import type { DesktopSettingsStore } from './settings.js'
+import type { DesktopUpdater } from './updater.js'
+import type { MainWindowManager } from './window-manager.js'
+
+/**
+ * 跨平台系统托盘 / macOS 菜单栏管理器：
+ * - macOS 使用模板图自动适配深浅色菜单栏；
+ * - Windows 监听系统主题切换自动更换黑白托盘图标；
+ * - 提供打开主窗口、系统浏览器打开控制台、检查更新、打开数据/日志目录与安全退出。
+ */
+export class DesktopTrayManager {
+  private tray: Tray | null = null
+
+  constructor(
+    private readonly runtimeEnv: DesktopRuntimeEnvironment,
+    private readonly settings: DesktopSettingsStore,
+    private readonly supervisor: GatewaySupervisor,
+    private readonly updater: DesktopUpdater,
+    private readonly windowManager: MainWindowManager,
+    private readonly actions: {
+      onToggleLaunchAtLogin: (enabled: boolean) => void
+      onQuitRequested: () => void
+    },
+  ) {}
+
+  init(): void {
+    if (this.tray) return
+    this.tray = new Tray(this.createTrayIcon())
+    this.tray.setToolTip(this.runtimeEnv.appDisplayName)
+
+    if (process.platform === 'win32') {
+      this.tray.on('click', () => {
+        void this.windowManager.showOrCreate()
+      })
+    }
+
+    nativeTheme.on('updated', () => {
+      if (this.tray && !this.tray.isDestroyed() && process.platform === 'win32') {
+        this.tray.setImage(this.createTrayIcon())
+      }
+    })
+
+    this.supervisor.subscribe(() => this.refreshMenu())
+    this.updater.subscribe(() => this.refreshMenu())
+    this.refreshMenu()
+  }
+
+  refreshMenu(): void {
+    if (!this.tray || this.tray.isDestroyed()) return
+    const snapshot = this.supervisor.getSnapshot()
+    const updateState = this.updater.getState()
+    const prefs = this.settings.getPreferences()
+    const isReady = snapshot.phase === 'ready'
+
+    const updateLabel = updateState.status === 'downloaded'
+      ? `重启并安装 v${updateState.latestVersion ?? ''}`
+      : updateState.status === 'available'
+        ? `发现新版本 v${updateState.latestVersion ?? ''}`
+        : updateState.status === 'checking'
+          ? '正在检查更新…'
+          : '检查更新'
+
+    const template: Electron.MenuItemConstructorOptions[] = [
+      { label: statusSummary(snapshot), enabled: false },
+      { type: 'separator' },
+      {
+        label: `打开 ${this.runtimeEnv.appDisplayName}`,
+        click: () => { void this.windowManager.showOrCreate() },
+      },
+      {
+        label: '在系统浏览器中打开',
+        enabled: isReady,
+        click: () => {
+          if (snapshot.phase === 'ready') {
+            void shell.openExternal(snapshot.url)
+          }
+        },
+      },
+      { type: 'separator' },
+      {
+        label: updateLabel,
+        enabled: updateState.status !== 'checking' && updateState.status !== 'downloading',
+        click: () => {
+          if (updateState.status === 'downloaded') {
+            void this.updater.quitAndInstall()
+          } else if (updateState.status === 'available') {
+            if (updateState.signingMode === 'signed') void this.updater.downloadUpdate()
+            else void this.updater.openDownloadPage()
+          } else {
+            void this.updater.checkForUpdates()
+          }
+        },
+      },
+      {
+        label: '开机自动启动',
+        type: 'checkbox',
+        checked: prefs.launchAtLogin,
+        click: (menuItem) => {
+          this.actions.onToggleLaunchAtLogin(menuItem.checked)
+          this.refreshMenu()
+        },
+      },
+      { type: 'separator' },
+      {
+        label: '打开数据目录',
+        click: () => { void shell.openPath(this.runtimeEnv.dataRoot) },
+      },
+      {
+        label: '打开日志目录',
+        click: () => { void shell.openPath(path.join(this.runtimeEnv.dataRoot, 'logs')) },
+      },
+      { type: 'separator' },
+      {
+        label: `退出 ${this.runtimeEnv.appDisplayName}`,
+        click: () => this.actions.onQuitRequested(),
+      },
+    ]
+
+    this.tray.setContextMenu(Menu.buildFromTemplate(template))
+  }
+
+  destroy(): void {
+    if (this.tray && !this.tray.isDestroyed()) {
+      this.tray.destroy()
+    }
+    this.tray = null
+  }
+
+  private createTrayIcon(): Electron.NativeImage {
+    if (process.platform === 'darwin') {
+      const icon = nativeImage.createFromPath(path.join(this.runtimeEnv.assetsDirectory, 'macos', 'TrayIcon.png'))
+      icon.setTemplateImage(true)
+      return icon
+    }
+    const filename = nativeTheme.shouldUseDarkColors ? 'TrayIconLight.ico' : 'TrayIcon.ico'
+    return nativeImage.createFromPath(path.join(this.runtimeEnv.assetsDirectory, 'windows', filename))
+  }
+}
+
+function statusSummary(snapshot: GatewaySupervisorSnapshot): string {
+  switch (snapshot.phase) {
+    case 'ready':
+      return snapshot.mode === 'external'
+        ? `已连接外部服务（端口 ${snapshot.gateway.port}）`
+        : `本地服务运行中（端口 ${snapshot.gateway.port}）`
+    case 'starting':
+      return '正在启动本地服务…'
+    case 'external-detected':
+      return '发现已有本地服务（待确认）'
+    case 'stopping':
+      return '正在安全停机…'
+    case 'error':
+      return '本地服务异常（点击打开查看详情）'
+    default:
+      return '服务未启动'
+  }
+}

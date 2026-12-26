@@ -37,7 +37,7 @@ export function getSystemUpdateActivity({ settings, status, submitting, connecti
 
   const recorded = new Set(operation.progress.map(({ stage }) => stage))
   const failed = operation.state === 'failed' || operation.state === 'interrupted'
-  const desktop = operation.candidate ? operation.candidate.manifest.kind === 'desktop' : settings?.product === 'desktop'
+  const desktop = settings?.product === 'desktop'
   const step = connectionLost || operation.state !== 'running' ? '最后步骤' : '当前步骤'
   return {
     kind: 'stages',

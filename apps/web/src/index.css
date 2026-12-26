@@ -110,10 +110,6 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
-
-  ::highlight(keiko-reference-anchor) {
-    background-color: color-mix(in srgb, var(--brand-accent) 24%, transparent);
-  }
 }
 
 @theme {
@@ -463,4 +459,80 @@
     min-width: 0;
     margin-inline: 0;
   }
+}
+
+/*
+ * Electron 桌面端无边框标题栏适配：
+ * - macOS（hiddenInset）：左上角避让红黄绿窗口控制按钮，顶栏空白区支持拖拽窗口；
+ * - Windows（hidden + titleBarOverlay）：右上角避让系统窗口控制按钮，顶栏空白区支持拖拽窗口；
+ * - 普通浏览器环境不设置 data-keiko-desktop-platform，所有桌面适配规则保持惰性。
+ */
+[data-keiko-desktop-platform] {
+  --desktop-titlebar-height: 48px;
+  --desktop-mac-controls-inset: 88px;
+  --desktop-win-controls-inset: 148px;
+}
+
+.desktop-mac-sidebar-drag,
+.desktop-window-drag-strip {
+  display: none;
+}
+
+[data-keiko-desktop-platform] .desktop-drag-region {
+  -webkit-app-region: drag;
+}
+
+[data-keiko-desktop-platform] .desktop-drag-region :is(
+  button,
+  a,
+  input,
+  select,
+  textarea,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [data-desktop-no-drag]
+),
+[data-keiko-desktop-platform] .desktop-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+[data-keiko-desktop-platform="darwin"] .desktop-mac-sidebar-drag {
+  display: block;
+  height: var(--desktop-titlebar-height);
+}
+
+[data-keiko-desktop-platform="darwin"] .desktop-mac-sidebar-search {
+  padding-top: 0;
+}
+
+[data-keiko-desktop-platform="darwin"] .desktop-mac-left-inset {
+  padding-left: var(--desktop-mac-controls-inset);
+}
+
+[data-keiko-desktop-platform="win32"] .desktop-win-right-inset {
+  padding-right: var(--desktop-win-controls-inset);
+}
+
+[data-keiko-desktop-platform] .desktop-window-drag-strip {
+  display: block;
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: var(--desktop-titlebar-height);
+  z-index: 10;
+  background: color-mix(in srgb, var(--background) 85%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-app-region: drag;
+}
+
+[data-keiko-desktop-platform] .desktop-standalone-page {
+  padding-top: calc(var(--desktop-titlebar-height) + 1rem);
+}
+
+[data-keiko-desktop-platform="win32"] .desktop-standalone-theme-toggle {
+  top: calc(var(--desktop-titlebar-height) + 0.75rem);
+}
+
+[data-keiko-desktop-platform] .desktop-modal-top-inset {
+  padding-top: var(--desktop-titlebar-height);
 }

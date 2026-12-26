@@ -688,12 +688,12 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       fs.rmSync(env.dir, { recursive: true, force: true })
     })
 
-    // 1. 单机初始态
+    // 1. 未初始化初始态（默认关闭 Web 端 Gateway Token 应急登录）
     const modeBefore = await app.inject({ method: 'GET', url: '/v1/auth/mode' })
     expect(modeBefore.statusCode).toBe(200)
     expect(modeBefore.json().data).toEqual({
       initialized: false,
-      allowGatewayTokenWebLogin: true,
+      allowGatewayTokenWebLogin: false,
       instanceId: 'inst-rbac-test',
     })
 
@@ -891,8 +891,8 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     })).statusCode).toBe(401)
   })
 
-  it('blocks web gateway-token access when allowGatewayTokenWebLogin is false while allowing loopback non-web CLI', async () => {
-    const env = createFakeDeps({ allowGatewayTokenWebLogin: false })
+  it('blocks web gateway-token access by default (allowGatewayTokenWebLogin defaults to false) while allowing loopback non-web CLI and removes browser-authorization routes', async () => {
+    const env = createFakeDeps()
     const app = await buildServer(env.serverDeps)
     cleanups.push(async () => {
       await app.close()
@@ -900,16 +900,33 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
       fs.rmSync(env.dir, { recursive: true, force: true })
     })
 
-    // 初始化首个管理员（使用 CLI 客户端身份）
+    expect((await app.inject({ method: 'GET', url: '/v1/auth/mode' })).json().data).toEqual({
+      initialized: false,
+      allowGatewayTokenWebLogin: false,
+      instanceId: 'inst-rbac-test',
+    })
+
+    // 已下线的桌面自动配对端点返回 404
+    expect((await app.inject({
+      method: 'POST',
+      url: '/v1/gateway/browser-authorizations',
+      headers: { authorization: `Bearer ${GATEWAY_TOKEN}`, 'x-keiko-client': 'cli' },
+    })).statusCode).toBe(404)
+    expect((await app.inject({
+      method: 'POST',
+      url: '/v1/gateway/browser-authorizations/redeem',
+      payload: { code: 'a'.repeat(43) },
+    })).statusCode).toBe(404)
+
+    // 初始化首个管理员（无 Token 建号）
     const bootRes = await app.inject({
       method: 'POST',
       url: '/v1/auth/bootstrap',
-      headers: { authorization: `Bearer ${GATEWAY_TOKEN}`, 'x-keiko-client': 'cli' },
       payload: { username: 'admin', nickname: '管理员', password: 'AdminPassword123' },
     })
     expect(bootRes.statusCode).toBe(201)
 
-    // Web 客户端携带 gateway-token 被拒 401
+    // 默认配置下，初始化后 Web 客户端携带 gateway-token 被拒 401
     const webAttempt = await app.inject({
       method: 'GET',
       url: '/v1/gateway/status',
@@ -1996,7 +2013,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(modeAfterRestart.statusCode).toBe(200)
     expect(modeAfterRestart.json().data).toEqual({
       initialized: true,
-      allowGatewayTokenWebLogin: true,
+      allowGatewayTokenWebLogin: false,
       instanceId: firstInstanceId,
     })
 

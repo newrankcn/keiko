@@ -1,6 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { Link } from 'react-router'
-import { Eye, EyeOff, KeyRound, Loader2, ShieldCheck, UserPlus } from 'lucide-react'
+import { Eye, EyeOff, Loader2, ShieldCheck, UserPlus } from 'lucide-react'
 import { GatewayConnectionError } from '@keiko/gateway-client'
 import {
   GATEWAY_ERROR_CODES,
@@ -10,46 +9,30 @@ import {
 import { authStore } from '../../models/auth/auth-store.js'
 import {
   bootstrapAdminAccount,
-  connectGateway,
   gatewayBaseUrl,
   getAuthMode,
-  isGatewayAuthenticationError,
   prepareGatewayConnection,
 } from '../../models/gateway/api.js'
-import { rememberSetupSkipped } from '../../models/gateway/desktop-preferences.js'
 import { Button } from '../../ui/button.js'
 import { Input } from '../../ui/input.js'
 import { ThemeToggleButton } from '../../ui/ThemeToggle.js'
 import { TooltipProvider } from '../../ui/tooltip.js'
 
 export interface SetupPageProps {
-  /** 当前页面是否已通过 Gateway Token 建立连接（如桌面自动授权或从工作台主动进入）。 */
-  connected: boolean
-  /** 当前实例此前是否已选择跳过初始化（用于从账号菜单重新进入时展示「返回任务台」）。 */
-  previouslySkipped?: boolean
   /** 首个管理员创建完成后通知宿主刷新主体状态并进入工作台。 */
   onCompleted: () => void | Promise<void>
-  /** 用户明确选择跳过初始化、暂以单机模式继续时通知宿主进入工作台。 */
-  onSkipped: () => void | Promise<void>
   /** 检测到并发初始化（实例已被其他管理员初始化）时回退至账号密码登录页。 */
   onAlreadyInitialized: (message: string) => void
 }
 
 /**
  * 新实例默认初始化页面（`/setup`）。
- * 本机直连时只需填写账号信息；需要额外验证或选择单机模式时才展示 Token 输入框。
+ * 首次使用直接创建管理员账号并签发持久化 JWT，不再提供基于 Gateway Token 的跳过路径。
  */
 export function SetupPage({
-  connected,
-  previouslySkipped = false,
   onCompleted,
-  onSkipped,
   onAlreadyInitialized,
 }: SetupPageProps) {
-  const [tokenRequested, setTokenRequested] = useState(false)
-  const [token, setToken] = useState('')
-  const [showToken, setShowToken] = useState(false)
-
   const [username, setUsername] = useState('admin')
   const [nickname, setNickname] = useState('管理员')
   const [password, setPassword] = useState('')
@@ -58,15 +41,13 @@ export function SetupPage({
   const [showConfirmPassword, setShowConfirmPassword] = useState(false)
 
   const [submitting, setSubmitting] = useState(false)
-  const [skipping, setSkipping] = useState(false)
   const [error, setError] = useState('')
 
   const address = new URL(gatewayBaseUrl || '/', window.location.href).toString()
-  const busy = submitting || skipping
 
   const handleBootstrapSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (busy) return
+    if (submitting) return
 
     const trimmedUsername = username.trim().toLowerCase()
     const trimmedNickname = nickname.trim()
@@ -95,19 +76,16 @@ export function SetupPage({
         username: trimmedUsername,
         nickname: trimmedNickname,
         password,
-      }, token.trim() || undefined)
+      })
       const currentMode = authStore.getState().authMode
       authStore.getState().setPrincipal(result.principal)
       authStore.getState().setAuthMode({
         initialized: true,
-        allowGatewayTokenWebLogin: currentMode?.allowGatewayTokenWebLogin ?? true,
+        allowGatewayTokenWebLogin: currentMode?.allowGatewayTokenWebLogin ?? false,
         ...(currentMode?.instanceId ? { instanceId: currentMode.instanceId } : {}),
       })
-      rememberSetupSkipped(false)
-      setToken('')
       setPassword('')
       setConfirmPassword('')
-      setShowToken(false)
       setShowPassword(false)
       setShowConfirmPassword(false)
       await onCompleted()
@@ -120,7 +98,7 @@ export function SetupPage({
         authStore.getState().setAuthMode(
           latestMode ?? {
             initialized: true,
-            allowGatewayTokenWebLogin: authStore.getState().authMode?.allowGatewayTokenWebLogin ?? true,
+            allowGatewayTokenWebLogin: authStore.getState().authMode?.allowGatewayTokenWebLogin ?? false,
             ...(authStore.getState().authMode?.instanceId
               ? { instanceId: authStore.getState().authMode!.instanceId }
               : {}),
@@ -129,12 +107,7 @@ export function SetupPage({
         onAlreadyInitialized('该实例已由其他管理员完成初始化，请使用账号密码登录。')
         return
       }
-      if (isGatewayAuthenticationError(cause)) {
-        setTokenRequested(true)
-        setError(token.trim() || connected
-          ? 'Gateway Token 无效，请核对后重试。'
-          : '请在运行 Gateway 的电脑上直接打开初始化页面，或填写 Gateway Token 后重试。')
-      } else if (cause instanceof GatewayConnectionError) {
+      if (cause instanceof GatewayConnectionError) {
         setError(cause.message || '初始化失败，请检查表单后重试。')
       } else {
         setError('无法连接 Gateway，请确认服务地址和运行状态后重试。')
@@ -144,39 +117,11 @@ export function SetupPage({
     }
   }
 
-  const handleSkipSetup = async () => {
-    if (busy) return
-    const trimmedToken = token.trim()
-    if (!connected && !trimmedToken) {
-      setTokenRequested(true)
-      setError('单机模式需要 Gateway Token，填写后再次点击「以单机模式继续」。')
-      return
-    }
-
-    setSkipping(true)
-    setError('')
-    try {
-      if (!connected) {
-        await prepareGatewayConnection()
-        await connectGateway(trimmedToken)
-      }
-      rememberSetupSkipped(true)
-      await onSkipped()
-    } catch (cause) {
-      if (isGatewayAuthenticationError(cause)) {
-        setError('Gateway Token 不正确，请核对后重试。')
-      } else {
-        setError('无法连接 Gateway，请确认服务地址和运行状态后重试。')
-      }
-    } finally {
-      setSkipping(false)
-    }
-  }
-
   return (
     <TooltipProvider delayDuration={200}>
-      <main className="relative flex h-dvh items-start justify-center overflow-y-auto bg-background px-5 py-6 text-foreground">
-        <div className="fixed right-4 top-4 z-10">
+      <main className="desktop-standalone-page relative flex h-dvh items-start justify-center overflow-y-auto bg-background px-5 py-6 text-foreground">
+        <div className="desktop-window-drag-strip" aria-hidden="true" />
+        <div className="desktop-no-drag desktop-standalone-theme-toggle fixed right-4 top-4 z-20">
           <ThemeToggleButton
             tooltipSide="left"
             className="h-9 w-9 border border-border bg-card/85 backdrop-blur-md shadow-[var(--shadow-keiko-sm)]"
@@ -220,7 +165,7 @@ export function SetupPage({
                   autoFocus
                   spellCheck={false}
                   required
-                  disabled={busy}
+                  disabled={submitting}
                   className="h-10 font-mono"
                 />
               </div>
@@ -235,7 +180,7 @@ export function SetupPage({
                   onChange={(event) => { setNickname(event.target.value); setError('') }}
                   placeholder="例如 管理员"
                   required
-                  disabled={busy}
+                  disabled={submitting}
                   className="h-10"
                 />
               </div>
@@ -255,7 +200,7 @@ export function SetupPage({
                     placeholder="至少 8 位字符"
                     autoComplete="new-password"
                     required
-                    disabled={busy}
+                    disabled={submitting}
                     className="h-10 pr-9"
                   />
                   <button
@@ -282,7 +227,7 @@ export function SetupPage({
                     placeholder="再次输入密码"
                     autoComplete="new-password"
                     required
-                    disabled={busy}
+                    disabled={submitting}
                     className="h-10 pr-9"
                   />
                   <button
@@ -298,55 +243,18 @@ export function SetupPage({
               </div>
             </div>
 
-            {tokenRequested && (
-              <div>
-                <label htmlFor="setup-gateway-token" className="mb-1.5 flex items-center gap-1.5 text-sm font-medium">
-                  <KeyRound className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-                  Gateway Token
-                </label>
-                <div className="relative">
-                  <Input
-                    id="setup-gateway-token"
-                    type={showToken ? 'text' : 'password'}
-                    value={token}
-                    onChange={(event) => { setToken(event.target.value); setError('') }}
-                    placeholder="粘贴实例 Gateway Token"
-                    autoComplete="off"
-                    autoFocus
-                    spellCheck={false}
-                    disabled={busy}
-                    error={!!error}
-                    aria-describedby="setup-token-help"
-                    className="h-10 pr-10 font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowToken((visible) => !visible)}
-                    aria-label={showToken ? '隐藏 token' : '显示 token'}
-                    aria-pressed={showToken}
-                    className="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    {showToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
-                </div>
-                <p id="setup-token-help" className="mt-1.5 text-xs leading-5 text-muted-foreground">
-                  仅远程初始化或进入单机模式时需要。默认位于 <code className="break-all">~/.keiko/config/gateway-token</code>（开发环境为 <code className="break-all">~/.keiko-dev/config/gateway-token</code>）。
-                </p>
-              </div>
-            )}
-
             {error && (
               <p id="setup-error" role="alert" className="text-xs leading-5 text-destructive">
                 {error}
               </p>
             )}
 
-            <div className="space-y-2.5 pt-1">
+            <div className="pt-1">
               <Button
                 type="submit"
                 size="lg"
                 className="w-full gap-2"
-                disabled={busy || !username.trim() || !nickname.trim() || !password || !confirmPassword}
+                disabled={submitting || !username.trim() || !nickname.trim() || !password || !confirmPassword}
               >
                 {submitting ? (
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -355,34 +263,7 @@ export function SetupPage({
                 )}
                 {submitting ? '正在创建管理员…' : '创建管理员并进入'}
               </Button>
-
-              <Button
-                type="button"
-                variant="outline"
-                size="lg"
-                className="w-full gap-2"
-                disabled={busy}
-                onClick={() => void handleSkipSetup()}
-              >
-                {skipping && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-                {connected && previouslySkipped
-                  ? '返回任务台'
-                  : skipping
-                    ? '正在进入单机模式…'
-                    : '以单机模式继续'}
-              </Button>
             </div>
-
-            {!connected && (
-              <div className="pt-1 text-center">
-                <Link
-                  to="/connect"
-                  className="text-xs text-muted-foreground hover:text-foreground transition-colors"
-                >
-                  改为直接打开连接登录页
-                </Link>
-              </div>
-            )}
           </form>
         </section>
       </main>

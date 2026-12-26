@@ -7,6 +7,13 @@ import type { GatewayLaunchCommand, KeikoServiceBundleManifest, KeikoDistributio
 import { MAX_DISTRIBUTION_DESCRIPTION, MAX_DISTRIBUTION_FILES, parentDirectories } from './distribution-archive.js'
 import { assertUpdatePath } from './web-update-state.js'
 
+/** 判断当前随附服务包是否内嵌于 Electron 桌面应用资源目录中。 */
+export function isEmbeddedDesktopServiceBundle(): boolean {
+  const bundle = currentServiceBundle()
+  if (!bundle || path.basename(bundle.root) !== 'service') return false
+  return fs.existsSync(path.join(path.dirname(bundle.root), 'desktop-build-meta.json'))
+}
+
 /** 从当前业务入口的固定相对位置识别完整服务包，不接受环境变量指定的任意清单。 */
 export function currentServiceBundle(): { root: string; manifest: KeikoServiceBundleManifest } | undefined {
   const root = fileURLToPath(new URL('../../../', import.meta.url))

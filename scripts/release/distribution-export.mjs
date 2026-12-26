@@ -14,41 +14,34 @@ export function stageDistributionExport(manifest, artifactsRoot, channel, stagin
     throw new Error('待导出的发行产品或渠道无效');
   }
   const { kind, target } = manifest;
-  const version = kind === 'desktop' ? manifest.appVersion : manifest.serviceVersion;
+  const version = manifest.serviceVersion;
   const relative = keikoDistributionDirectory(version, target);
   const destination = path.join(repo, 'release', relative);
   const previous = readOptionalJson(path.join(destination, 'manifest.json'));
   if (previous && (!isKeikoDistributionVersionManifest(previous) || previous.target !== target || previous.version !== version)) {
     throw new Error(`已有平台版本清单无效：${relative}`);
   }
-  const index = { schemaVersion: 2, target, version, service: previous?.service, desktop: previous?.desktop, [kind]: manifest };
+  const index = { schemaVersion: 2, target, version, service: manifest };
   if (!isKeikoDistributionVersionManifest(index)) throw new Error('合并后的平台版本清单无效或产物文件名冲突');
   const source = path.join(staging, relative);
   fs.mkdirSync(source, { recursive: true });
   const sums = new Map();
-  for (const product of ['service', 'desktop']) {
-    for (const artifact of index[product]?.artifacts ?? []) {
-      const name = path.posix.basename(artifact.path);
-      const file = path.join(product === kind ? artifactsRoot : destination, name);
-      const stat = fs.lstatSync(file);
-      if (!stat.isFile() || stat.size !== artifact.size || sha256(fs.readFileSync(file)) !== artifact.sha256) {
-        throw new Error(`发行包大小、摘要或文件类型不符：${artifact.path}`);
-      }
-      fs.copyFileSync(file, path.join(source, name));
-      sums.set(name, artifact.sha256);
+  for (const artifact of index.service.artifacts) {
+    const name = path.posix.basename(artifact.path);
+    const file = path.join(artifactsRoot, name);
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size !== artifact.size || sha256(fs.readFileSync(file)) !== artifact.sha256) {
+      throw new Error(`发行包大小、摘要或文件类型不符：${artifact.path}`);
     }
+    fs.copyFileSync(file, path.join(source, name));
+    sums.set(name, artifact.sha256);
   }
   const bytes = jsonBytes(index), digest = sha256(bytes);
   fs.writeFileSync(path.join(source, 'manifest.json'), bytes);
   fs.writeFileSync(path.join(source, 'SHA256SUMS'), [...sums].sort(([a], [b]) => a.localeCompare(b))
     .map(([name, hash]) => `${hash}  ${name}\n`).join('') + `${digest}  manifest.json\n`);
   const manifestPath = `${relative}/manifest.json`;
-  const entry = (product) => {
-    const selected = index[product];
-    if (!selected) throw new Error(`渠道引用了未完成的产品：${relative}/${product}`);
-    return { serviceVersion: selected.serviceVersion,
-      ...(product === 'desktop' ? { appVersion: selected.appVersion } : {}), manifest: { path: manifestPath, sha256: digest } };
-  };
+  const serviceEntry = { serviceVersion: index.service.serviceVersion, manifest: { path: manifestPath, sha256: digest } };
   const channelsRoot = path.join(repo, 'release', target, 'channels');
   const channels = new Map();
   if (fs.existsSync(channelsRoot)) for (const name of fs.readdirSync(channelsRoot).sort()) {
@@ -59,15 +52,12 @@ export function stageDistributionExport(manifest, artifactsRoot, channel, stagin
     }
     channels.set(pointer.channel, pointer);
   }
-  const pointer = channels.get(channel) ?? { schemaVersion: 2, target, channel };
-  pointer[kind] = entry(kind);
+  const pointer = channels.get(channel) ?? { schemaVersion: 2, target, channel, service: serviceEntry };
+  pointer[kind] = serviceEntry;
   channels.set(channel, pointer);
   const outputs = [{ source, destination }];
   for (const [name, value] of channels) {
-    // 另一产品也可能指向同一份清单；只刷新引用，不推进其他产品或渠道的版本。
-    for (const product of ['service', 'desktop']) {
-      if (value[product]?.manifest.path === manifestPath) value[product] = entry(product);
-    }
+    if (value.service?.manifest.path === manifestPath) value.service = serviceEntry;
     if (!isKeikoDistributionChannel(value)) throw new Error(`合并后的平台渠道无效：${target}/${name}`);
     const file = path.join(staging, target, 'channels', `${name}.json`);
     const current = path.join(channelsRoot, `${name}.json`);

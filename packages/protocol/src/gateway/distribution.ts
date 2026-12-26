@@ -1,5 +1,4 @@
 import type { KeikoRelease } from './release.js'
-import type { KeikoDesktopHostRuntime } from './desktop.js'
 
 /** 官方预置发行源；默认使用 GitHub Releases，国内环境可切换至 Newrank 阿里云 OSS 镜像。 */
 export const KEIKO_DISTRIBUTION_SOURCES = {
@@ -218,17 +217,11 @@ export interface KeikoDistributionArtifact {
   purpose: ('install' | 'update')[]
 }
 
-/** 平台版本清单中的产品条目；桌面应用版本与随附服务版本分别追溯。 */
+/** 平台版本清单中的服务产品条目。 */
 export interface KeikoDistributionManifest {
   schemaVersion: 1
-  kind: 'service' | 'desktop'
+  kind: 'service'
   serviceVersion: string
-  appVersion?: string
-  /** 桌面宿主与打包源码身份；服务发行省略。 */
-  hostSourceSha256?: string
-  hostRuntime?: KeikoDesktopHostRuntime
-  /** Windows 桌面宿主/.NET 文件清单摘要，绑定完整安装器解出的运行环境。 */
-  hostFilesSha256?: string
   target: KeikoDistributionTarget
   sourceSha256: string
   businessSha256: string
@@ -244,29 +237,26 @@ export interface KeikoDistributionManifest {
   licenses: string
 }
 
-/** 同平台同版本的统一发行清单；只包含实际完成的产品，Linux 不包含桌面条目。 */
+/** 同平台同版本的服务发行清单。 */
 export interface KeikoDistributionVersionManifest {
   schemaVersion: 2
   target: KeikoDistributionTarget
   version: string
   service?: KeikoDistributionManifest
-  desktop?: KeikoDistributionManifest
 }
 
-/** 单个产品的渠道指针；摘要绑定整个版本清单，桌面另保留随附服务版本。 */
+/** 单个产品的渠道指针；摘要绑定整个版本清单。 */
 export interface KeikoDistributionChannelEntry {
   serviceVersion: string
-  appVersion?: string
   manifest: { path: string; sha256: string }
 }
 
-/** 同平台共用渠道文件；服务和桌面分别推进版本，选定后不重新解析渠道。 */
+/** 同平台服务渠道文件；选定后不重新解析渠道。 */
 export interface KeikoDistributionChannel {
   schemaVersion: 2
   channel: string
   target: KeikoDistributionTarget
   service?: KeikoDistributionChannelEntry
-  desktop?: KeikoDistributionChannelEntry
 }
 
 /** 已固定的产品候选；manifest 是产品条目，manifestPath / manifestSha256 绑定整份统一清单。 */
@@ -318,71 +308,51 @@ export function isKeikoDistributionVersion(value: unknown): value is string {
     !match[4]?.split('.').some((part) => /^0\d+$/.test(part)))
 }
 
-/** 验证来自下载源的版本清单；路径必须属于该产品/版本/目标，未知协议拒绝安装。 */
+/** 验证来自下载源的服务版本清单；路径必须属于该版本/目标，未知协议拒绝安装。 */
 export function isKeikoDistributionManifest(value: unknown): value is KeikoDistributionManifest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const item = value as KeikoDistributionManifest
   const digest = (entry: unknown) => typeof entry === 'string' && /^[a-f0-9]{64}$/.test(entry)
   const runtime = (entry: KeikoDistributionManifest['node'] | undefined) => entry &&
     typeof entry.version === 'string' && /^\d+\.\d+\.\d+$/.test(entry.version) && digest(entry.archiveSha256)
-  const hostRuntime = item.hostRuntime
-  const validHost = typeof item.target === 'string' && item.target.startsWith('win32-')
-    ? hostRuntime?.kind === 'dotnet' && typeof hostRuntime.version === 'string' && /^\d+\.\d+\.\d+$/.test(hostRuntime.version)
-    : hostRuntime?.kind === 'system' && typeof hostRuntime.minimumSystemVersion === 'string' && /^\d+\.\d+\.\d+$/.test(hostRuntime.minimumSystemVersion)
-  if (item.schemaVersion !== 1 || !['service', 'desktop'].includes(item.kind) || !isKeikoDistributionVersion(item.serviceVersion) ||
+  if (item.schemaVersion !== 1 || item.kind !== 'service' || !isKeikoDistributionVersion(item.serviceVersion) ||
     !KEIKO_DISTRIBUTION_TARGETS.includes(item.target) || item.controlProtocol?.minimum !== 1 || item.controlProtocol.maximum !== 1 ||
     !digest(item.sourceSha256) || !digest(item.businessSha256) || !digest(item.dependencySnapshotSha256) ||
     !runtime(item.node) || !runtime(item.ripgrep) || !['unsigned', 'signed'].includes(item.signing?.status) ||
     (item.signing.status === 'signed' ? !digest(item.signing.identitySha256) : item.signing.identitySha256 !== undefined) ||
     (item.signing.certificateSha256 !== undefined && !digest(item.signing.certificateSha256)) ||
-    (item.kind === 'desktop' && item.signing.status === 'signed' && !digest(item.signing.certificateSha256)) ||
     (item.signing.status === 'unsigned' && item.signing.certificateSha256 !== undefined) ||
-    (item.kind === 'desktop' && item.target?.startsWith('win32-') ? !digest(item.hostFilesSha256) : item.hostFilesSha256 !== undefined) ||
     typeof item.licenses !== 'string' || !item.licenses.trim() || item.licenses.length > 2048 ||
-    (item.kind === 'desktop' ? !isKeikoDistributionVersion(item.appVersion) || !digest(item.hostSourceSha256) || !validHost || item.target.startsWith('linux-')
-      : item.appVersion !== undefined || item.hostSourceSha256 !== undefined || item.hostRuntime !== undefined) ||
-    !Array.isArray(item.artifacts) || !item.artifacts.length || item.artifacts.length > 4) return false
-  const prefix = `${keikoDistributionDirectory(item.kind === 'desktop' ? item.appVersion! : item.serviceVersion, item.target)}/`
-  return item.artifacts.every((artifact) => artifact && isKeikoDistributionPath(artifact.path) && artifact.path.startsWith(prefix) &&
-    !artifact.path.slice(prefix.length).includes('/') && !['manifest.json', 'SHA256SUMS'].includes(artifact.path.slice(prefix.length)) &&
+    !Array.isArray(item.artifacts) || item.artifacts.length !== 1) return false
+  const prefix = `${keikoDistributionDirectory(item.serviceVersion, item.target)}/`
+  const artifact = item.artifacts[0]
+  return Boolean(artifact && isKeikoDistributionPath(artifact.path) &&
+    artifact.path === `${prefix}keiko-${item.serviceVersion}-${item.target}.${item.target.startsWith('win32-') ? 'zip' : 'tar.gz'}` &&
     digest(artifact.sha256) && Number.isSafeInteger(artifact.size) && artifact.size > 0 && artifact.size <= 2 * 1024 ** 3 &&
     Array.isArray(artifact.purpose) && artifact.purpose.length > 0 && new Set(artifact.purpose).size === artifact.purpose.length &&
-    artifact.purpose.every((purpose) => purpose === 'install' || purpose === 'update')) &&
-    new Set(item.artifacts.map((artifact) => artifact.path.toLowerCase())).size === item.artifacts.length &&
-    (item.kind !== 'service' || item.artifacts.length === 1 && item.artifacts[0]!.path ===
-      `${prefix}keiko-${item.serviceVersion}-${item.target}.${item.target.startsWith('win32-') ? 'zip' : 'tar.gz'}`)
+    artifact.purpose.every((purpose) => purpose === 'install' || purpose === 'update'))
 }
 
-/** 校验统一清单及产品归属；所有产物必须位于同一平台版本目录，且文件名不能冲突。 */
+/** 校验服务版本清单及产物归属。 */
 export function isKeikoDistributionVersionManifest(value: unknown): value is KeikoDistributionVersionManifest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const item = value as KeikoDistributionVersionManifest
   if (item.schemaVersion !== 2 || !KEIKO_DISTRIBUTION_TARGETS.includes(item.target) || !isKeikoDistributionVersion(item.version) ||
-    !item.service && !item.desktop) return false
-  const paths: string[] = []
-  for (const kind of ['service', 'desktop'] as const) {
-    const entry = item[kind]
-    if (entry === undefined) continue
-    if (!isKeikoDistributionManifest(entry) || entry.kind !== kind || entry.target !== item.target ||
-      (kind === 'desktop' ? entry.appVersion : entry.serviceVersion) !== item.version) return false
-    paths.push(...entry.artifacts.map((artifact) => artifact.path.toLowerCase()))
-  }
-  return new Set(paths).size === paths.length
+    !item.service) return false
+  return isKeikoDistributionManifest(item.service) && item.service.kind === 'service' &&
+    item.service.target === item.target && item.service.serviceVersion === item.version
 }
 
-/** 渠道只用于发现已完成发行；两个产品分别绑定本平台的完整版本清单及摘要。 */
+/** 渠道只用于发现已完成的服务发行，绑定本平台的完整版本清单及摘要。 */
 export function isKeikoDistributionChannel(value: unknown): value is KeikoDistributionChannel {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const item = value as KeikoDistributionChannel
   if (item.schemaVersion !== 2 || typeof item.channel !== 'string' || !/^[A-Za-z][A-Za-z0-9._-]{0,127}$/.test(item.channel) ||
-    !KEIKO_DISTRIBUTION_TARGETS.includes(item.target) || !item.service && !item.desktop) return false
-  return (['service', 'desktop'] as const).every((kind) => {
-    const entry = item[kind]
-    return entry === undefined || Boolean(entry && isKeikoDistributionVersion(entry.serviceVersion) &&
-      (kind === 'desktop' ? isKeikoDistributionVersion(entry.appVersion) && !item.target.startsWith('linux-') : entry.appVersion === undefined) &&
-      entry.manifest?.path === `${keikoDistributionDirectory(kind === 'desktop' ? entry.appVersion! : entry.serviceVersion, item.target)}/manifest.json` &&
-      typeof entry.manifest.sha256 === 'string' && /^[a-f0-9]{64}$/.test(entry.manifest.sha256))
-  })
+    !KEIKO_DISTRIBUTION_TARGETS.includes(item.target) || !item.service) return false
+  const entry = item.service
+  return Boolean(isKeikoDistributionVersion(entry.serviceVersion) &&
+    entry.manifest?.path === `${keikoDistributionDirectory(entry.serviceVersion, item.target)}/manifest.json` &&
+    typeof entry.manifest.sha256 === 'string' && /^[a-f0-9]{64}$/.test(entry.manifest.sha256))
 }
 
 /** 只检查目标原生格式及 CPU，不执行文件；用于构建和客户端安装的同一架构核验。 */

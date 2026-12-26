@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { KeikoSelectedDistribution, KeikoServiceInstallTransaction , KEIKO_DISTRIBUTION_TARGETS } from '@keiko/protocol/gateway'
 import { isKeikoDistributionSourceId, isKeikoDistributionVersion, KEIKO_DISTRIBUTION_SOURCES } from '@keiko/protocol/gateway'
-import { currentServiceBundle } from './service-bundle.js'
+import { currentServiceBundle, isEmbeddedDesktopServiceBundle } from './service-bundle.js'
 import { currentServiceInstallation, serviceInstallDefaults } from './service-installation.js'
 import { assertSelectedDistribution, DEFAULT_DISTRIBUTION_SOURCE, selectDistribution } from './distribution-client.js'
 import { applyServiceDistribution } from './service-install-transaction.js'
@@ -11,11 +11,10 @@ import { readUpdateJson, assertUpdatePath } from './web-update-state.js'
 import { normalizeDirectChannel, directRegistry, environmentDistributionSource } from './registry-download.js'
 import { updateError } from './update-error.js'
 import { readUpdatePreferences } from './update-preferences.js'
-import { currentDesktopBundle } from './desktop-bundle.js'
 
 /** 完整包安装脚本的唯一交接；候选来自已校验本地文件，普通 npm 入口不能冒充完整包安装器。 */
 export async function runServiceBundleInstall(argv: readonly string[]): Promise<number> {
-  if (currentDesktopBundle()) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '桌面随附服务不能登记为独立服务安装，请安装完整应用。')
+  if (isEmbeddedDesktopServiceBundle()) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '桌面随附服务不能登记为独立服务安装，请安装完整应用。')
   const bundle = currentServiceBundle()
   if (!bundle) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '完整服务包安装交接必须使用随附 Node 和 CLI。')
   const defaults = serviceInstallDefaults()
@@ -58,7 +57,7 @@ export async function runServiceBundleInstall(argv: readonly string[]): Promise<
 
 /** 新完整包由自己的独立 CLI/协调器升级；普通 npm 来源明确交给 npm，不回退旧 registry 链。 */
 export async function runServiceBundleUpdate(argv: readonly string[]): Promise<number> {
-  if (currentDesktopBundle()) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '桌面随附服务只能随完整应用更新，不能单独运行 keiko update 替换。')
+  if (isEmbeddedDesktopServiceBundle()) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '桌面随附服务只能随完整应用更新，不能单独运行 keiko update 替换。')
   const installation = currentServiceInstallation()
   if (!installation) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '当前不是受管完整服务包；普通 npm 安装请显式停机后使用 npm 升级。')
   const preferences = installation.dataRoot ? readUpdatePreferences(path.join(installation.dataRoot, 'config/update.json')) : undefined

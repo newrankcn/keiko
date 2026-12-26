@@ -22,7 +22,7 @@ Keiko 是一个本地 Agent 服务：接收任务 → 调用模型 → 执行工
 | 通用业务构建（Linux glibc/macOS/Windows x64、arm64，默认复制当前工作区，生成六包与依赖快照） | `pnpm build`；读取根 `package.json` 版本并校验六包一致；严格标签构建加 `--from-tag`；附带目标用 `--target linux-x64`（Windows 宿主仅允许 win32 目标） |
 | 从固定业务输入装配完整服务包并整理本地 OSS 目录 | `pnpm release:service --target linux-x64`；可重复 `--target`，全部服务目标须显式 `--all` |
 | 从已完成服务包记录重新导出本地 OSS 目录（不构建、不上传） | `pnpm release:export:oss` |
-| 原生桌面打包（自动补齐所选服务包，不上传） | `pnpm release:desktop --target darwin-arm64`；应用版本读取根 `package.json` 并校验六包一致；先完成通用业务构建，Windows 目标须在 Windows 执行 |
+| Electron 桌面打包（自动补齐所选服务包，不上传） | `pnpm release:desktop --target darwin-arm64`；应用版本读取根 `package.json` 并校验六包一致；先完成 `pnpm build`，Windows 目标须在 Windows 执行；本地开发运行 `pnpm dev:desktop`（无热重载） |
 | 独立导出新版通用安装脚本（不构建、不联网、不上传） | `pnpm release:installers` |
 | 发布六个 npm 业务包（跳过 Git 检查） | `pnpm run deploy`，不要使用 pnpm 内置的 `pnpm deploy` |
 | 单包构建 | `pnpm --filter @keiko/pi-runtime build` |
@@ -55,7 +55,7 @@ Keiko 是一个本地 Agent 服务：接收任务 → 调用模型 → 执行工
 | `packages/extension-runtime` | 受信扩展的激活、注册归属、作用域、调用引用及就绪端口 |
 | `packages/testkit` | 确定性测试替身 |
 | `apps/gateway` | Fastify HTTP / SSE 装配入口，以及 Drizzle/SQLite、路径、设置、日志、实例锁等宿主基础设施 |
-| `apps/web` | React + Vite Web 交互客户端，通过 `@keiko/gateway-client` 访问服务；`apps/desktop` 为 Swift/AppKit 与 Windows WinForms 原生启动宿主及 guardian，不内嵌业务 Web；源码尚未运行验收 |
+| `apps/web` | React + Vite Web 交互客户端，通过 `@keiko/gateway-client` 访问服务；`apps/desktop` 为 Electron + TypeScript 跨平台独立桌面客户端（`electron-vite` + `electron-builder` + `electron-updater`），沙箱加载本机 Gateway 托管页面 |
 | `packages/gateway-client` | Gateway HTTP/SSE 客户端与凭据提供器边界 |
 
 ## 4. 必须遵守的架构约束

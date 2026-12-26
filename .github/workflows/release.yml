@@ -21,6 +21,11 @@ on:
         required: true
         default: true
         type: boolean
+      build_desktop:
+        description: 'Build Electron desktop installers for macOS and Windows'
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -244,12 +249,117 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-desktop-mac:
+    name: Build Desktop (macOS)
+    needs: build-core
+    if: github.event_name == 'push' || inputs.build_desktop == true
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download core build snapshot
+        uses: actions/download-artifact@v8
+        with:
+          name: keiko-core-${{ needs.build-core.outputs.version }}
+          path: .keiko-release
+
+      - name: Cache Node.js and ripgrep archives
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/keiko/node-archives
+            ~/.cache/keiko/ripgrep-archives
+          key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-desktop
+          restore-keys: |
+            keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-
+
+      - name: Build macOS Electron desktop installers (arm64 & x64)
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          pnpm release:desktop --target darwin-arm64 --channel "${{ needs.build-core.outputs.channel }}"
+          pnpm release:desktop --target darwin-x64 --channel "${{ needs.build-core.outputs.channel }}"
+
+      - name: Upload macOS desktop outputs
+        uses: actions/upload-artifact@v7
+        with:
+          name: keiko-desktop-mac-${{ needs.build-core.outputs.version }}
+          path: release/desktop
+          if-no-files-found: error
+          retention-days: 7
+
+  build-desktop-windows:
+    name: Build Desktop (Windows)
+    needs: build-core
+    if: github.event_name == 'push' || inputs.build_desktop == true
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download core build snapshot
+        uses: actions/download-artifact@v8
+        with:
+          name: keiko-core-${{ needs.build-core.outputs.version }}
+          path: .keiko-release
+
+      - name: Build Windows Electron desktop installer (x64)
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          pnpm release:desktop --target win32-x64 --channel "${{ needs.build-core.outputs.channel }}"
+
+      - name: Upload Windows desktop outputs
+        uses: actions/upload-artifact@v7
+        with:
+          name: keiko-desktop-win-${{ needs.build-core.outputs.version }}
+          path: release/desktop
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish Release
     needs:
       - build-core
       - build-linux
-    if: github.event_name == 'push' || inputs.publish == true
+      - build-desktop-mac
+      - build-desktop-windows
+    if: always() && needs.build-core.result == 'success' && needs.build-linux.result == 'success' && (needs.build-desktop-mac.result == 'success' || needs.build-desktop-mac.result == 'skipped') && (needs.build-desktop-windows.result == 'success' || needs.build-desktop-windows.result == 'skipped') && (github.event_name == 'push' || inputs.publish == true)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -276,6 +386,72 @@ jobs:
         with:
           name: keiko-release-linux-${{ needs.build-core.outputs.version }}
           path: release/
+
+      - name: Download macOS desktop outputs (if built)
+        if: needs.build-desktop-mac.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: keiko-desktop-mac-${{ needs.build-core.outputs.version }}
+          path: release/desktop/
+
+      - name: Download Windows desktop outputs (if built)
+        if: needs.build-desktop-windows.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: keiko-desktop-win-${{ needs.build-core.outputs.version }}
+          path: release/desktop/
+
+      - name: Flatten desktop assets and merge updater metadata
+        env:
+          RELEASE_VERSION: ${{ needs.build-core.outputs.version }}
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs'
+          import path from 'node:path'
+          import YAML from 'yaml'
+
+          const version = process.env.RELEASE_VERSION
+          const desktopRoot = path.join('release', 'desktop', version)
+          const flatDir = path.join('.keiko-release', 'desktop-flat')
+          fs.mkdirSync(flatDir, { recursive: true })
+          if (!fs.existsSync(desktopRoot)) process.exit(0)
+
+          const mergedYaml = new Map()
+          for (const targetEntry of fs.readdirSync(desktopRoot, { withFileTypes: true })) {
+            if (!targetEntry.isDirectory()) continue
+            const targetDir = path.join(desktopRoot, targetEntry.name)
+            for (const fileEntry of fs.readdirSync(targetDir, { withFileTypes: true })) {
+              if (!fileEntry.isFile()) continue
+              const src = path.join(targetDir, fileEntry.name)
+              if (fileEntry.name === 'SHA256SUMS') {
+                fs.copyFileSync(src, path.join(flatDir, `SHA256SUMS-desktop-${targetEntry.name}`))
+                continue
+              }
+              if (fileEntry.name.endsWith('.yml')) {
+                const parsed = YAML.parse(fs.readFileSync(src, 'utf8'))
+                const prev = mergedYaml.get(fileEntry.name)
+                if (!prev) {
+                  mergedYaml.set(fileEntry.name, parsed)
+                } else if (Array.isArray(parsed?.files)) {
+                  const files = Array.isArray(prev.files) ? [...prev.files] : []
+                  const seen = new Set(files.map((item) => item?.url))
+                  for (const item of parsed.files) {
+                    if (item?.url && !seen.has(item.url)) {
+                      files.push(item)
+                      seen.add(item.url)
+                    }
+                  }
+                  prev.files = files
+                }
+                continue
+              }
+              fs.copyFileSync(src, path.join(flatDir, fileEntry.name))
+            }
+          }
+          for (const [filename, doc] of mergedYaml) {
+            fs.writeFileSync(path.join(flatDir, filename), YAML.stringify(doc), 'utf8')
+          }
+          NODE
 
       - name: Fetch existing rolling Linux channel pointers (if present)
         env:
@@ -344,6 +520,11 @@ jobs:
               CREATE_ARGS+=(--prerelease)
             fi
             gh release create "$TAG" .keiko-release/github-release/version/* "${CREATE_ARGS[@]}"
+          fi
+          shopt -s nullglob
+          DESKTOP_FILES=(.keiko-release/desktop-flat/*)
+          if [[ ${#DESKTOP_FILES[@]} -gt 0 ]]; then
+            gh release upload "$TAG" "${DESKTOP_FILES[@]}" --clobber
           fi
 
       - name: Update rolling channels release and Linux installer
@@ -526,3 +707,18 @@ jobs:
             "oss://${OSS_BUCKET}/keiko/releases/" \
             .keiko-release/oss-checkpoint/channels \
             "no-cache"
+
+          # 4. 如本次包含 Electron 桌面产物，同步至 OSS 桌面镜像目录供国内 electron-updater 与下载使用。
+          if [[ -n "$(ls -A .keiko-release/desktop-flat 2>/dev/null || true)" ]]; then
+            VERSION="${{ needs.build-core.outputs.version }}"
+            oss_cp_with_retry \
+              .keiko-release/desktop-flat/ \
+              "oss://${OSS_BUCKET}/keiko/desktop/${VERSION}/" \
+              .keiko-release/oss-checkpoint/desktop-version \
+              "public, max-age=31536000, immutable"
+            oss_cp_with_retry \
+              .keiko-release/desktop-flat/ \
+              "oss://${OSS_BUCKET}/keiko/desktop/${CHANNEL}/" \
+              .keiko-release/oss-checkpoint/desktop-channel \
+              "no-cache"
+          fi

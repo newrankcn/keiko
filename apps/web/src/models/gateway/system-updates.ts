@@ -298,10 +298,8 @@ export function startSystemUpdateMonitoring(onAuthenticationRequired: () => void
         try { wasObserved ||= Boolean(operation && sessionStorage.getItem('keiko.update.observed:' + gatewayIdentity()) === operation.id) } catch { /* 内存有效。 */ }
         if (operation && wasObserved && !status.active && operation.state === 'succeeded' && !reloaded.has(operation.id)) {
           const gateway = await getGatewayStatus()
-          const desktop = operation.candidate?.manifest.kind === 'desktop'
-          const targetServiceVersion = desktop ? operation.candidate!.manifest.serviceVersion : operation.result?.targetVersion
-          const applicationMatches = !desktop || gateway.runtimeMode === 'desktop' && gateway.desktopOwner?.appVersion === operation.targetVersion
-          if (!controller.signal.aborted && gateway.state === 'ready' && applicationMatches && gateway.version === targetServiceVersion &&
+          const targetServiceVersion = operation.result?.targetVersion
+          if (!controller.signal.aborted && gateway.state === 'ready' && gateway.version === targetServiceVersion &&
               operation.result?.gateway.runningVersion === gateway.version) {
             reloaded.add(operation.id)
             try { sessionStorage.removeItem('keiko.update.observed:' + gatewayIdentity()) } catch { /* 不跨重载承诺存储可用。 */ }

@@ -1,6 +1,7 @@
 import { ArrowUpCircle, Loader2 } from 'lucide-react'
 import { useNavigate } from 'react-router'
 import { usePermission } from '../features/auth/usePermission.js'
+import { useDesktopUpdateState } from '../models/desktop/bridge.js'
 import { getSystemUpdateActivity } from '../models/gateway/system-update-presentation.js'
 import { shouldNotifyUpdate } from '../models/gateway/system-updates.js'
 import { IconButton } from '../ui/icon-button.js'
@@ -22,8 +23,36 @@ export function SystemUpdateButton({ returnTo, onOpen, tooltipSide = 'top' }: {
 }) {
   const canManageSystem = usePermission('system:manage')
   const state = useSystemUpdates()
+  const desktopUpdate = useDesktopUpdateState()
   const navigate = useNavigate()
   if (!canManageSystem) return null
+
+  if (desktopUpdate) {
+    const downloading = desktopUpdate.status === 'downloading'
+    const hasUpdate = desktopUpdate.status === 'available' || desktopUpdate.status === 'downloaded' || downloading
+    if (!hasUpdate) return null
+    const description = desktopUpdate.status === 'downloaded'
+      ? `v${desktopUpdate.latestVersion ?? ''} 已就绪，点击重启安装`
+      : downloading
+        ? `正在下载桌面更新（${desktopUpdate.progressPercent ?? 0}%）`
+        : `发现桌面新版本 v${desktopUpdate.latestVersion ?? ''}`
+    return (
+      <IconButton
+        type="button"
+        size="icon-sm"
+        aria-label={`查看桌面更新 · ${description}`}
+        tooltip={description}
+        tooltipSide={tooltipSide}
+        className="text-primary hover:text-primary"
+        onClick={() => {
+          navigate(SYSTEM_UPDATE_PATH, { state: { returnTo } })
+          onOpen?.()
+        }}
+      >
+        {downloading ? <Loader2 className="size-4 motion-safe:animate-spin" aria-hidden="true" /> : <ArrowUpCircle className="size-4" aria-hidden="true" />}
+      </IconButton>
+    )
+  }
 
   const activity = getSystemUpdateActivity(state)
   const version = !activity && shouldNotifyUpdate(state) ? state.result?.latestVersion : undefined

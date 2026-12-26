@@ -1120,7 +1120,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     searchQuery, setSearchQuery,
     updateAction: <SystemUpdateButton returnTo={settingsReturnTo} onOpen={() => setSessionDrawerOpen(false)} />,
     onOpenSettings: () => { navigate('/settings', { state: { returnTo: settingsReturnTo } }); setSessionDrawerOpen(false) },
-    onOpenSetup: () => { navigate('/setup', { state: { from: settingsReturnTo } }); setSessionDrawerOpen(false) },
     onDisconnect,
     children: <><InternalRegion slot="sidebar.left.pinned" fallback={PinnedSessionList} props={{
       snapshot: sidebarSnapshot, renderPinnedSessionItem: rows.renderPinnedSessionItem,
@@ -1149,7 +1148,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     onOpenPlans={() => setPlansSessionId(currentSession?.id ?? null)}
     terminalOpen={terminal.open} onToggleTerminal={terminal.toggle}
     fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} browserAvailable={browserAvailable}
-    rightSidebarOpen={rightSidebar.open} activeBuiltinPage={activeRightPage}
+    rightSidebarOpen={rightSidebar.open} rightSidebarDocked={isWide && rightSidebar.open} activeBuiltinPage={activeRightPage}
     onToggleBuiltinTab={handleToggleBuiltinTab} onToggleDetails={handleToggleRightSidebar} />
   const replyToStateRef = useRef({ pending: submission.pending, select: replies.select })
   replyToStateRef.current = { pending: submission.pending, select: replies.select }
@@ -1487,7 +1486,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
         onClick={event => {
           if (event.target === event.currentTarget) setBrowserExpanded(false)
         }}
-        className="fixed inset-0 z-40 flex items-center justify-center bg-overlay/70 p-3 backdrop-blur-[2px]"
+        className="desktop-modal-top-inset fixed inset-0 z-40 flex items-center justify-center bg-overlay/70 p-3 backdrop-blur-[2px]"
       >
         <div
           ref={setExpandedBrowserHost}

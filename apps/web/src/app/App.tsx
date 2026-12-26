@@ -4,6 +4,7 @@ import { Loader2, LogOut, RefreshCw, WifiOff } from 'lucide-react'
 import type { AuthModeResponse } from '@keiko/protocol/gateway'
 import { ConnectionPage } from './connect/ConnectionPage.js'
 import { SetupPage } from './setup/SetupPage.js'
+import { getDesktopBridge } from '../models/desktop/bridge.js'
 import { startSystemUpdateMonitoring } from '../models/gateway/system-updates.js'
 import { promptDraftStore } from '../models/conversation/prompt-draft-store.js'
 import { appStore } from '../models/workspace/app-store.js'
@@ -37,7 +38,6 @@ import {
   prepareGatewayConnection,
   recoverAuthentication,
   rememberAuthenticatedPrincipal,
-  restoreDesktopGatewayConnection,
   syncUserAuthFromStorage,
   type AuthRecoveryResult,
 } from '../models/gateway/api.js'
@@ -67,7 +67,6 @@ export function App() {
   const navigate = useNavigate()
   const { authMode, principal } = useAuth()
   const [connected, setConnected] = useState(false)
-  const [setupSkipped, setSetupSkipped] = useState(false)
   const [checking, setChecking] = useState(true)
   const [reconnectPending, setReconnectPending] = useState(false)
   const [reconnecting, setReconnecting] = useState(false)
@@ -81,11 +80,26 @@ export function App() {
 
   useEffect(() => {
     mountedRef.current = true
+    const desktopBridge = getDesktopBridge()
+    if (desktopBridge) {
+      document.documentElement.dataset.keikoDesktopPlatform = desktopBridge.platform
+      const unsubscribeNotification = desktopBridge.notifications.onNotificationClick(({ sessionId }) => {
+        if (sessionId) {
+          navigate(`/sessions/${encodeURIComponent(sessionId)}`)
+        }
+      })
+      return () => {
+        mountedRef.current = false
+        clearTimeout(reconnectTimerRef.current)
+        unsubscribeNotification()
+        delete document.documentElement.dataset.keikoDesktopPlatform
+      }
+    }
     return () => {
       mountedRef.current = false
       clearTimeout(reconnectTimerRef.current)
     }
-  }, [])
+  }, [navigate])
 
   /** 统一认证失败恢复：先同步/验证最新凭据，确认失效才走 CAS 清理并回到登录页。 */
   const requireAuthentication = useCallback((failedToken?: string): Promise<AuthRecoveryResult> => {
@@ -108,7 +122,6 @@ export function App() {
         promptDraftStore.getState().clearDrafts()
         appStore.getState().setGatewayHealthy(false)
         authStore.getState().clearAuth()
-        setSetupSkipped(false)
         setReconnectPending(false)
         setConnected(false)
         setConnectionError('登录凭据已失效，请重新登录。')
@@ -146,7 +159,6 @@ export function App() {
         return false
       }
       const preferences = loadDesktopPreferences()
-      setSetupSkipped(Boolean(preferences.setupSkipped))
       appStore.setState({
         isGatewayHealthy: true,
         homeDirectory: getGatewayHomeDirectory(),
@@ -173,7 +185,6 @@ export function App() {
     promptDraftStore.getState().clearDrafts()
     appStore.getState().setGatewayHealthy(false)
     authStore.getState().clearAuth()
-    setSetupSkipped(false)
     setReconnectPending(false)
     if (clearGatewayToken({ broadcastClear: true })) return
     setConnected(false)
@@ -188,7 +199,6 @@ export function App() {
     clearGatewayToken()
     setConnected(false)
     setReconnectPending(false)
-    setSetupSkipped(false)
     setConnectionError(message)
     navigate('/connect', { replace: true })
   }, [navigate])
@@ -201,17 +211,6 @@ export function App() {
     setReconnecting(true)
     try {
       await prepareGatewayConnection()
-      try {
-        await restoreDesktopGatewayConnection()
-      } catch {
-        if (isDisposed()) return 'stopped'
-        // 桌面一次性授权码失效时仅清理当前内存态，不删除浏览器中已持久化的登录凭据。
-        clearGatewayToken({ clearStorage: false })
-        authStore.getState().clearAuth()
-        setReconnectPending(false)
-        setConnectionError('自动连接已失效或暂不可用，请从桌面菜单重新打开控制台，或使用账号/Token 登录。')
-        return 'need-login'
-      }
 
       if (!getGatewayToken()) {
         let mode: AuthModeResponse
@@ -277,7 +276,7 @@ export function App() {
 
   const isUninitialized = Boolean(authMode && !authMode.initialized)
   const needsSetup = Boolean(
-    connected && isUninitialized && principal?.kind === 'gateway-token' && !setupSkipped,
+    connected && isUninitialized && principal?.kind === 'gateway-token',
   )
 
   useEffect(() => {
@@ -346,7 +345,6 @@ export function App() {
           promptDraftStore.getState().clearDrafts()
           appStore.getState().setGatewayHealthy(false)
           authStore.getState().clearAuth()
-          setSetupSkipped(false)
           setReconnectPending(false)
           if (clearGatewayToken({ clearStorage: false })) return
           setConnected(false)
@@ -446,25 +444,17 @@ export function App() {
       <Routes>
         <Route path="/connect" element={connected
           ? <Navigate to={needsSetup ? '/setup' : returnPath} replace />
-          : <ConnectionPage connectionError={connectionError} onConnected={() => { void finishConnection() }} />} />
+          : isUninitialized
+            ? <Navigate to="/setup" replace state={location.state} />
+            : <ConnectionPage connectionError={connectionError} onConnected={() => { void finishConnection() }} />} />
         <Route path="/setup" element={authMode?.initialized
           ? <Navigate to={connected ? returnPath : '/connect'} replace />
           : (
             <SetupPage
-              connected={connected}
-              previouslySkipped={setupSkipped}
               onCompleted={async () => {
-                setSetupSkipped(false)
                 if (await finishConnection()) {
                   navigate(returnPath, { replace: true })
                 }
-              }}
-              onSkipped={async () => {
-                setSetupSkipped(true)
-                if (!connected) {
-                  if (!(await finishConnection())) return
-                }
-                navigate(returnPath, { replace: true })
               }}
               onAlreadyInitialized={handleSetupAlreadyInitialized}
             />
@@ -482,7 +472,8 @@ export function App() {
 /** 页面切换与首次连接校验共用的加载反馈。 */
 function PageLoading() {
   return (
-    <main className="flex h-dvh items-center justify-center gap-2 bg-background text-sm text-muted-foreground" role="status">
+    <main className="relative flex h-dvh items-center justify-center gap-2 bg-background text-sm text-muted-foreground" role="status">
+      <div className="desktop-window-drag-strip" aria-hidden="true" />
       <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />正在加载 Keiko…
     </main>
   )
@@ -503,8 +494,9 @@ function GatewayReconnectView({
   const address = new URL(gatewayBaseUrl || '/', window.location.href).toString()
   return (
     <TooltipProvider delayDuration={200}>
-      <main className="relative flex h-dvh items-start justify-center overflow-y-auto bg-background px-5 py-6 text-foreground">
-        <div className="fixed right-4 top-4 z-10">
+      <main className="desktop-standalone-page relative flex h-dvh items-start justify-center overflow-y-auto bg-background px-5 py-6 text-foreground">
+        <div className="desktop-window-drag-strip" aria-hidden="true" />
+        <div className="desktop-no-drag desktop-standalone-theme-toggle fixed right-4 top-4 z-20">
           <ThemeToggleButton tooltipSide="left" className="h-9 w-9 border border-border bg-card/85 backdrop-blur-md shadow-[var(--shadow-keiko-sm)]" />
         </div>
         <section className="my-auto w-full max-w-[420px] rounded-3xl border border-border bg-card p-7 shadow-[var(--shadow-keiko-md)] sm:p-9" aria-labelledby="reconnect-title">

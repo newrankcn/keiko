@@ -1,13 +1,12 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import type { KeikoDesktopInstallation, KeikoUpdateResult } from '@keiko/protocol/gateway'
+import type { KeikoUpdateResult } from '@keiko/protocol/gateway'
 import { resolveWebUpdateLauncher } from './web-update-launcher.js'
 import { beginTrackedUpdateSpawn, changeUpdateOperation, isUpdateProcessAlive, readUpdateJson, readUpdateOperation, reportUpdateStage, updateProcessIdentity } from './web-update-state.js'
 import { WebUpdateTask } from './web-update-task.js'
 import { updateError } from './update-error.js'
 import { applyServiceDistributionOperation } from './service-distribution-worker.js'
-import { applyDesktopDistributionOperation } from './desktop-update-worker.js'
 import { currentUpdateWorkerArtifact, verifyUpdateWorkerArtifact } from './update-worker-artifact.js'
 
 /** 新完整包只转交显式 Keiko HTTP 凭据及代理配置，不包含 npm 配置或 Gateway Token。 */
@@ -22,55 +21,43 @@ export const UPDATE_ENVIRONMENT_KEYS = [...DISTRIBUTION_ENVIRONMENT_KEYS,
 ] as const
 
 /** 一次性执行器：结果落盘后释放所有计时器和句柄；硬超时只记录中断，不伪造恢复成功。 */
-export async function runWebUpdateWorker(dataRoot: string, operationId: string, resumeDesktop = false): Promise<number> {
+export async function runWebUpdateWorker(dataRoot: string, operationId: string): Promise<number> {
   if (!path.isAbsolute(dataRoot)) throw updateError('INVALID_ARGUMENTS', '更新数据目录必须为绝对路径。')
   const task = new WebUpdateTask(dataRoot, operationId)
   const original = readUpdateOperation(dataRoot)
-  if (!original || original.id !== operationId || (resumeDesktop ? original.candidate?.manifest.kind !== 'desktop' || original.state === 'succeeded'
-    : original.state !== 'running')) throw updateError('KEIKO_UPDATE_STATE_INVALID', '更新操作已结束或不存在。')
+  if (!original || original.id !== operationId || original.state !== 'running') {
+    throw updateError('KEIKO_UPDATE_STATE_INVALID', '更新操作已结束或不存在。')
+  }
   if (original.candidate) {
     const worker = currentUpdateWorkerArtifact()
     if (!worker || path.resolve(worker.root) !== path.join(task.directory, 'artifact')) {
       throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '完整包更新必须由原操作的独立运行环境执行。')
     }
-    const desktop = original.candidate.manifest.kind === 'desktop'
-      ? readUpdateJson(path.join(task.directory, 'desktop-installation.json')) as KeikoDesktopInstallation | undefined : undefined
-    await verifyUpdateWorkerArtifact(worker, original.previousGatewayVersion, { appVersion: desktop?.bundle.appVersion, recheck: resumeDesktop })
-  }
-  if (resumeDesktop) {
-    if (original.pendingSpawns.length || original.processes.some(isUpdateProcessAlive) || await task.isActive()) {
-      throw updateError('KEIKO_UPDATE_BUSY', '原更新任务或子进程仍在运行，或启动事实未知，保留原记录。')
-    }
-    // 原系统任务已确认结束；恢复在独立副本执行，保留代码与候选，只移除旧任务定义/退出结果。
-    await task.cleanup(true)
+    await verifyUpdateWorkerArtifact(worker, original.previousGatewayVersion)
   }
   const contextFile = path.join(task.directory, 'context.json')
   const context = readUpdateJson(contextFile) as Record<string, unknown> | undefined
-  if (!context && !resumeDesktop) throw updateError('KEIKO_UPDATE_STATE_INVALID', '更新临时上下文不存在。')
-  if (context) fs.rmSync(contextFile)
+  if (!context) throw updateError('KEIKO_UPDATE_STATE_INVALID', '更新临时上下文不存在。')
+  fs.rmSync(contextFile)
   for (const key of original.candidate ? DISTRIBUTION_ENVIRONMENT_KEYS : UPDATE_ENVIRONMENT_KEYS) {
-    if (typeof context?.[key] === 'string') process.env[key] = context[key]
+    if (typeof context[key] === 'string') process.env[key] = context[key]
   }
   process.env.KEIKO_WEB_UPDATE_ROOT = dataRoot
   process.env.KEIKO_WEB_UPDATE_ID = operationId
-  process.env.KEIKO_WEB_UPDATE_DEADLINE = String((resumeDesktop ? Date.now() : Date.parse(original.startedAt)) + 60 * 60_000)
+  process.env.KEIKO_WEB_UPDATE_DEADLINE = String(Date.parse(original.startedAt) + 60 * 60_000)
   const identity = updateProcessIdentity(process.pid)
   if (!identity) throw updateError('KEIKO_UPDATE_STATE_INVALID', '更新执行器身份不可确认。')
   changeUpdateOperation(dataRoot, (current) => {
-    if (!current || current.id !== operationId || (!resumeDesktop && current.processes.length)) throw updateError('KEIKO_UPDATE_STATE_INVALID', '更新执行器已被接管。')
-    if (resumeDesktop && (current.state !== original.state || JSON.stringify(current.processes) !== JSON.stringify(original.processes) ||
-        current.pendingSpawns.length || current.processes.some(isUpdateProcessAlive))) throw updateError('KEIKO_UPDATE_BUSY', '原更新事实已变化或其他恢复器已启动。')
+    if (!current || current.id !== operationId || current.processes.length) throw updateError('KEIKO_UPDATE_STATE_INVALID', '更新执行器已被接管。')
     return { ...current, state: 'running', finishedAt: undefined, error: undefined, processes: [identity] }
   })
   let exitCode = 1
   let wasInterrupted = false
   try {
-    console.error('Keiko update started:', JSON.stringify({ operationId, targetVersion: original.targetVersion, resumeDesktop }))
+    console.error('Keiko update started:', JSON.stringify({ operationId, targetVersion: original.targetVersion }))
     reportUpdateStage('preparing')
     if (original.candidate) {
-      const result = original.candidate.manifest.kind === 'desktop'
-        ? await applyDesktopDistributionOperation(dataRoot, task.directory, original)
-        : await applyServiceDistributionOperation(dataRoot, task.directory, original)
+      const result = await applyServiceDistributionOperation(dataRoot, task.directory, original)
       changeUpdateOperation(dataRoot, (current) => {
         if (!current || current.id !== operationId) throw updateError('KEIKO_UPDATE_STATE_INVALID', '更新操作已变化。')
         return { ...current, state: 'succeeded', finishedAt: new Date().toISOString(), result, error: undefined }

@@ -40,44 +40,11 @@ Unix 资源预检/解压的子命令额外保存 `processGroupId`。根进程退
 
 新 Unix 进程归属记录增加 `fingerprintVersion: 2`：Linux 绑定 boot_id 与内核 starttime，不依赖 sudo 后通常不可读的 exe 链接；macOS 的瞬时 R/S 状态只用于识别僵尸，不进入指纹。实际可执行文件归属另行核对。旧无版本指纹遇到仍存活的 PID 时保持未知并阻塞接管，不能因算法差异判定原协调器已退出；PID 明确不存在后才允许既有恢复流程继续。
 
-桌面私有 Gateway 入口 `__desktop-gateway`、Swift/AppKit 菜单栏与 Windows WinForms 托盘宿主已接源码，尚未生成或运行完整应用。仅允许随附 `service/` 的固定父目录存在合法 `keiko-desktop.json`，其格式 1、kind=desktop、appVersion/serviceVersion、hostSourceSha256、hostRuntime（系统最低版本或固定自包含 .NET 版本）、目标、协议范围、serviceDirectory=service、source/channel 须匹配当前包。stdin/stdout 为 guardian 继承的私有 JSON 行管道，握手固定 launchId、宿主及 guardian PID/启动指纹、绝对数据根；普通日志转 stderr，Token 仅应答显式 credential 请求，不写入运行记录或浏览器 URL。
+桌面私有 Gateway 入口 `__desktop-gateway` 供 Electron 桌面端（`@keiko/desktop`）通过私有 `stdin`/`stdout` JSON 行管道托管本地服务，业务日志统一输出至 `stderr`。桌面端严格沿用标准数据目录约定：正式安装包默认 `~/.keiko`（`production`，端口 `16369`），本地开发 `pnpm dev:desktop` 默认 `~/.keiko-dev`（`development`，端口 `16370`），两者通过独立 `userData`（`Keiko` / `Keiko-Dev`）与单实例锁完全隔离，可并行运行；均支持环境变量 `KEIKO_HOME` 覆盖。
 
-私有入口固定生产模式及当前用户主目录 cwd，移除 HOST/PORT/DB_PATH/NODE_OPTIONS 等覆盖，开库前拒绝非回环配置及程序/业务数据根重叠；最终端口仍来自该数据根配置。就绪、启动取消、停机重试、管道断开及宿主/guardian 失联共用生命周期，停机失败保留进程保护状态。HTTP 与 runtime/gateway.json 新增 runtimeMode 和 desktopOwner 非敏感归属，缺字段的旧记录仍按服务处理。同目录桌面存活时拒绝 gateway install/start，随附桌面 CLI 也不能单独注册或更新其服务。原生 guardian 持有数据根对应的 desktop-leases/ 独占 lease；Unix 在执行 Node 前建进程组，Windows 在恢复 Node 前加入自身 Job 且仅继承私有标准句柄。正常停机先请求 Gateway、等待根及进程树退出；宿主失联有 30 秒宽限再兜底回收，guardian 自身崩溃的 Job 关闭属于最后强杀兜底，不冒充优雅停机。停机失败保留 lease 与托盘入口供重试；身份或进程树未知时禁止重试启动。以上及独立桌面更新链均已接源码，须实机验证。
+桌面模式强制本机回环监听（拒绝 `gateway.bind = 0.0.0.0`），移除 `HOST`/`PORT`/`DB_PATH`/`NODE_OPTIONS`/`ELECTRON_RUN_AS_NODE` 等外部覆盖项；启动、取消、优雅停机重试与主进程异常退出（`stdin` EOF）共用 `GatewayLifecycle`。主窗口直接沙箱加载本机回环 Gateway 控制台，沿用账号初始化（`/setup`）与持久化用户 JWT 认证，不再签发 `#keiko_pair` 或向产品界面暴露长期 Token。同数据目录已有运行中的外部本机 Gateway 时，桌面端提示连接外部服务且退出桌面不停止外部进程。
 
-guardian 确认整棵进程树退出后，由其随附 helper 原子写入 `<dataRoot>/runtime/desktop-exit.json`，保存格式 1、原 owner、是否正常停机、退出码及时间；不保存 Token 或代理认证。写入前核验真实原生宿主/guardian、helper 的实际父进程，以及原 Gateway 不再存活。该记录只作为后续更新的交接证据，不能替代宿主和 guardian 均已退出的核对；写入失败不报告正常交接。
-
-桌面宿主在启动预检、外部实例身份查询或凭据 helper 尚未返回时收到退出请求，会保留 UI 并等待 helper 结束；结果返回后不再启动 guardian、打开浏览器或复制凭据。helper 的正常等待期限为 60 秒，macOS 超时先请求终止，5 秒后仍未退出才回收该直接子进程；成功完成清理后应用才退出。Windows 的 Job 配置、管道与进程属性列表创建失败均进入部分资源清理；进程等待 API 失败保持错误，不当作正常存活或退出。macOS 写退出交接失败时 guardian 同样返回失败退出码。以上为源码边界，尚待平台运行核验。
-
-桌面启动配置为 macOS `~/Library/Application Support/Keiko/desktop.json`、Windows `%APPDATA%/Keiko/desktop.json`。查询缺失文件不创建，存在则只接受格式 1 及如下字段，权限/格式错误不静默回退默认数据根。POSIX 文件须 0600、父目录 0700 且归当前账号；Windows 需当前账号所有、ACL 只允许当前账号与系统，不继承其他账号访问。
-
-```json
-{
-  "version": 1,
-  "dataRoot": "~/.keiko",
-  "executableSearchPaths": ["/opt/homebrew/bin"],
-  "environment": { "HTTPS_PROXY": "http://127.0.0.1:7890" }
-}
-```
-
-| 字段 | 默认/优先级与限制 |
-| --- | --- |
-| dataRoot | 显式应用参数 --data-root → desktop.json → GUI 实际 KEIKO_HOME → ~/.keiko；仅绝对或 ~/ 路径，按真实父目录规范化以建立单实例键 |
-| executableSearchPaths | 默认空；仅绝对非空目录，去重；不执行 profile 或猜测 Homebrew/nvm 等终端目录 |
-| environment | 默认 GUI 实际代理；只允许 HTTP_PROXY/HTTPS_PROXY/NO_PROXY 及小写别名，显式空值删除该代理，同名大小写同时设置拒绝；不保存任意执行代码 |
-
-Gateway cwd 固定当前用户主目录。PATH 为随附 Node/命令/rg 目录 → 显式外部目录 → GUI 绝对 PATH 项 → 系统基础目录，保序去重；剔除空项/相对项、NODE_OPTIONS/NODE_PATH 及 loader 注入和服务专用覆盖。MCP/任务仍沿现有白名单继承，不读取 shell profile。配置修改后退出并重开应用，不在运行中切换数据根或环境；宿主/guardian 交接及重试会核对有效上下文摘要，变化时拒绝继续启动。外部服务只在进程与 Bearer 状态均匹配时呈现连接选择；本机状态查询强制直连回环、禁用代理且不跟随重定向，Token 不交给代理或 URL。
-
-macOS 菜单栏与 Windows 托盘提供打开控制台、复制凭据、诊断目录、重试和退出。首次就绪才打开默认浏览器，关闭浏览器不停止服务。首次打开和菜单“打开控制台”通过私有 `__desktop-console` helper 为原实例创建 60 秒、单次兑换的授权码，浏览器自动连接，无需手动粘贴 Token。宿主核对实例 ID、PID、启动时间、进程指纹及原控制台地址；退出时等待 helper 结束且不打开浏览器。授权码只存在当前 Gateway 的有界内存中（最多 32 个），重启失效；通过 URL fragment 交给网页，网页初始化即移除，再经严格本机同源 POST 兑换。长期 Token 仍只保存在当前标签页并通过 Bearer 请求头传递。自动授权失败时保留普通控制台及复制凭据手动连接方式；不新增配置字段或数据库变更。此行为须同步更新桌面宿主、Gateway 和 Web 资源后生效，目前尚未运行验收。Windows 首次安装目录默认 `%LOCALAPPDATA%/Programs/Keiko`，程序版本位于 releases/；它与上述 APPDATA 私有启动配置及业务数据根分别管理。macOS 复制 DMG 中 Keiko.app 到 Applications；退出/删除程序默认保留启动配置及业务数据。原生宿主与打包的静态证据及限制见[独立桌面打包](./build-and-release.md#独立桌面打包)。
-
-桌面页面更新已接入独立事务源码，不增加 `keiko.json` 字段或数据库迁移。操作副本、候选与日志位于 `<dataRoot>/runtime/update-runner/<operationId>/`，`desktop-installation.json` 由服务端保存真实应用位置、原 appVersion/serviceVersion、`applicationSha256` 和 host/guardian/Gateway 指纹。`applicationFingerprint: metadata-v1` 表示摘要绑定应用清单、服务清单及宿主文件。历史记录没有该字段时按原文件树算法恢复。等待退出及切换恢复仍核对原应用身份。应用级互斥和 `operation.json` 位于私有启动状态根的 `desktop-installations/<安装根SHA-256>/`；`runtime/desktop-update.json` 只保存固定事务索引，不能引用该私有根外文件。事务记录 preparing、prepared、waiting_exit、switching、starting、committing、succeeded 及候选是否可能开过数据；启动/替换动作前先保存意图，程序目录与数据根独立。
-
-协调器完整核验候选后写 `runtime/desktop-update-exit.json`，固定原 launchId、操作 ID、清单摘要及协调器身份。Gateway 核对已接受操作、准备阶段及活协调器后，经原私有管道通知宿主正常退出；不增加公开停机 HTTP 端点。协调器核验正常退出交接、三方指纹均退出及程序目录无其他进程引用，才替换完整应用。macOS 使用同卷 `.keiko-<operationId>-candidate.app` / `-previous.app` 保留候选与旧程序，通过 LaunchServices 重开；Windows 只使用 HKCU 中 Inno 确认的原安装根，静默执行完整安装器，再核验宿主/.NET 文件清单、服务快照、签名和架构。
-
-Windows 新应用使用另一个无触发器、无自动重试的一次性启动任务，避开更新器 Job；正常应用无任务运行时长限制，就绪后只注销该任务定义，不停止应用。更新器 Job 启动器在根退出后继续等待整棵 Job 为空，兜底回收返回非零，页面核对系统任务最终结果，不把 worker 提前写下的成功当作最终成功。正式签名应用禁止降为 unsigned，更新保持同一 macOS 团队或 Windows 发布者；同一发布者有效证书续期可以升级。
-
-Windows 重跑中断的完整安装器前，先独立核对 HKCU 安装根及注册表视图一致性；只接受原应用或固定候选版本，第三个版本、不同安装根及缺失登记保持阻塞，不把这些异常当作候选文件未完成而自动重装。macOS 换入候选或恢复已换入状态时也重新核对保留旧 APP 的文件摘要与签名发布者。
-
-候选启动至提交继续关闭业务写入。协调器失联、未知子命令或未提交事务使重开应用在开库前阻塞，切换数据根也不能绕过同一应用安装的互斥。失败保留完整运行副本、原程序和候选，用原账号执行操作目录的 `resume.sh` / `resume.ps1` 恢复同一候选；恢复先核验旧系统任务和全部登记进程退出，未知 spawn 保持阻塞，不重新解析渠道。候选可能开过数据后不自动启动旧程序、不降级数据库。成功后清理更新运行副本，保留旧 APP/版本和诊断记录；旧程序不在仍有引用时自动删除。该链尚未平台运行验收。
+桌面客户端自身的界面偏好（关闭窗口默认销毁渲染页并托盘保活或直接退出、开机自启、全局唤起快捷键、更新源/通道、窗口位置与网络代理）保存在 Electron `userData` 下的 `desktop-settings.json`（不修改 `keiko.json`）；包含用户名密码的代理地址通过 Electron `safeStorage`（macOS Keychain / Windows DPAPI）加密落盘。桌面应用打包、无证书发布说明及后续 GitHub Secrets 正式签名配置见 [独立桌面打包](./build-and-release.md#独立桌面打包) 与 [apps/desktop/README.md](../apps/desktop/README.md)。
 
 如果当前文件只有下面内容：
 
@@ -208,7 +175,7 @@ Gateway 安装、启动和重启会在变更服务或切换原生版本前校验
 | 扩展启停、配置保存、重启与卸载 | 否，显式操作 | 安装登记产物。Client 保存后同步，Host 变更在重启扩展后生效。重启扩展核对进程归属和 Run 工具引用，排空在途调用后重建共享宿主。 |
 | 手工修改企业微信凭据 | 是，或通过管理 API 应用 | 不自动重建现有连接；修复缺失或不可读凭据后可重新保存渠道配置，替换已连接账号的 Secret 应通过凭据 API 保存或重启。 |
 | 通过系统设置页或 API 修改更新通道或更新源 | 否 | 即时保存到独立的 `config/update.json`（桌面为 `config/desktop-update.json`）；后续版本检查和同数据根的 CLI 更新读取最新值。 |
-| 通过系统设置页或 `POST /v1/auth/gateway-token-web-login/disable` 关闭 Web 端 Token 登录 | 否 | 单向关闭：先原子写入 `keiko.json` 的 `gateway.auth.allowGatewayTokenWebLogin: false`，随后立即生效（Web 登录页隐藏 Token 入口，服务端拒绝 Web 与非回环 `gateway-token`）。应急重新开启需在宿主机手工修改 `keiko.json` 并重启 Gateway。 |
+| 通过系统设置页或 `POST /v1/auth/gateway-token-web-login/disable` 关闭 Web 端应急 Token 登录 | 否 | 单向关闭：先原子写入 `keiko.json` 的 `gateway.auth.allowGatewayTokenWebLogin: false`，随后立即生效（Web 登录页隐藏应急 Token 入口，服务端拒绝 Web 与非回环 `gateway-token`）。应急开启需在宿主机手工修改 `keiko.json` 为 `true` 并重启 Gateway。 |
 | 顶层 `timeZone` | 是，统一生效 | Agent 时间上下文和渠道时间展示启动读取；新整理任务的日记时区读取当前配置。 |
 | 操作系统或服务启动环境变量 | 是 | 先刷新启动源环境，再重启 Gateway；命令工具继承 Gateway 已获得的环境。 |
 
@@ -310,7 +277,7 @@ Gateway 的 `instanceId` 固定到数据根目录，保存在 `<dataRoot>/config
 
 重启、升级、修改端口和基础路径、搬迁或备份恢复整个数据目录均保留此 ID。复制整个数据目录作为独立实例时也会复制身份；须在副本停止期间移除副本的身份文件，下次正式启动才生成新 ID。ID 不绑定机器、安装位置或数据库文件，也不替代 Bearer Token。`runtime/gateway.json` 仍是退出时清理的运行记录；进程归属须同时核对 PID、启动时间或进程指纹，不能仅凭持久 `instanceId` 判定同一次启动。
 
-新实例默认进入 `/setup` 创建首个管理员，无论本机、远程或反向代理访问均不要求 Gateway Token 或来源校验，创建后自动使用用户 JWT 登录。任何能访问未初始化实例的客户端都可以尝试注册首个管理员；此入口不实施抢注防护。`gateway.auth.allowGatewayTokenWebLogin` 只控制建号后的 Web Token 登录入口，`gateway.controlUi.allowedOrigins` 不限制首次建号。跳过建号进入单机模式仍需 Gateway Token。详见[首个管理员初始化](./reference/http/rbac.md#首个管理员初始化)。
+新实例默认进入 `/setup` 创建首个管理员，无论本机、远程或反向代理访问均不要求 Gateway Token 或来源校验，创建后自动使用用户 JWT 登录。任何能访问未初始化实例的客户端都可以尝试注册首个管理员；此入口不实施抢注防护。`gateway.auth.allowGatewayTokenWebLogin` 默认关闭，只控制建号后的 Web 应急 Token 登录入口，`gateway.controlUi.allowedOrigins` 不限制首次建号。详见[首个管理员初始化](./reference/http/rbac.md#首个管理员初始化)。
 
 Web 支持在同一浏览器的多个标签页分别连接不同 Keiko 实例；每个文档先通过免鉴权 `/v1/auth/mode` 识别持久 `instanceId`，再通过认证后的 `/v1/gateway/status` 响应固定实例身份；状态核对发现同地址更换实例时，清除当前文档凭据并重建文档。扩展同步前同样核对身份。同源不同基础路径的实例可以并存；本地 UI 偏好、更新缓存与登录凭据均按持久 `instanceId` 分开（登录凭据以 `keiko.auth:<instanceId>` 持久化保存在 `localStorage`，涵盖有效期内用户 JWT 与 `gateway-token`，禁用 Web 端 Token 登录时自动移除本地 `gateway-token`；若浏览器禁用 `localStorage` 则降级写入 `sessionStorage`）。同源页面仍共享浏览器权限，不构成扩展安全沙箱。
 
@@ -338,12 +305,12 @@ Gateway 默认监听回环地址，仅信任本地浏览器和桌面客户端来
 | `gateway.publicUrl` | 可选 HTTP(S) 绝对 URL，默认不设置 | 浏览器使用的对外基址，如 `https://tools.example.com/keiko`，不改变实际监听。允许指定端口和部署路径；规范化默认端口与末尾 `/`，拒绝凭据、查询、片段、通配主机或监听通配地址。路径须通过 `basePath` 规则，`https://` 才启用 MCP 自动回跳。 |
 | `gateway.basePath` | 字符串；省略时取 `publicUrl` 的路径，两者都省略时为 `/` | 整套 HTTP 服务的挂载路径，如 `/keiko`、`/tools/keiko`；若两项均写则规范化后的路径必须一致，显式 `/` 同样参与校验。非根路径末尾 `/` 自动移除。每段仅允许 ASCII 字母、数字及 `._~-`，不得有空段、`.` / `..` 段、百分号编码、反斜杠、空白、协议、查询或片段。 |
 | `gateway.controlUi.allowedOrigins` | 字符串数组，默认 `[]` | 额外信任的 HTTP(S) 浏览器来源，精确匹配协议、主机与端口，例如 `https://keiko.example.com`；允许末尾 `/`，默认端口归一化。不得带凭据、非根路径、查询参数或片段。 |
-| `gateway.auth.allowGatewayTokenWebLogin` | 布尔值，默认 `true` | 开启内置用户认证与权限管理后，是否允许 Web 端折叠切换使用 `gateway-token` 登录。设为 `false` 时，Web 隐藏该入口且服务端拒绝 Web 或非回环地址使用 `gateway-token`，本机回环 CLI 与原生 Desktop 不受影响。支持在系统设置页或通过 `POST /v1/auth/gateway-token-web-login/disable` 单向在线关闭（立即生效并写入 `keiko.json`）；应急重新开启须在宿主机手工修改为 `true`（或删除该字段）并重启 Gateway。 |
+| `gateway.auth.allowGatewayTokenWebLogin` | 布尔值，默认 `false` | 开启内置用户认证与权限管理后，是否允许 Web 端折叠切换使用 `gateway-token` 应急登录。默认 `false` 时，Web 隐藏该入口且服务端拒绝 Web 或非回环地址使用 `gateway-token`，本机回环 CLI 与内部探测不受影响。应急开启须在宿主机手工修改 `keiko.json` 为 `true` 并重启 Gateway；恢复后可在系统设置页或通过 `POST /v1/auth/gateway-token-web-login/disable` 单向在线关闭（立即生效并写入 `keiko.json`），或删除该字段并重启以恢复默认关闭。 |
 | `gateway.auth.sessionTtlHours` | 整数，范围 1–720，默认 `168`（7 天） | 账号密码登录后签发的标准 HS256 JWT 单次有效期（小时），也是活跃页面自动续期的排程依据。修改后重启生效，对后续登录、改密与续签签发的新 JWT 生效。账号登录的 Web 页面在到期前自动续签，持续活跃时不因固定有效期强制重登；关闭页面或休眠超过有效期后需重新登录。 |
 
 显式配置的 `gateway.port` / `gateway.bind` 优先于旧服务定义中的 `--port` / `--host`、`PORT` / `HOST`；未配置的项继续沿用旧参数。`AppConfig.gateway` 可由嵌入式宿主显式覆盖文件中的整个 gateway 配置。配置按严格 JSON 读取，不支持注释、无引号字段或尾逗号。
 
-显式配置 `publicUrl` 后，其精确 Origin（协议、主机、端口，不含路径）成为可信 Web 来源，HTTP、预检、SSE 和 WebSocket 票据／升级共用启动时的来源配置。`controlUi.allowedOrigins` 继续追加其他精确来源，原本允许的本机与桌面入口不变。业务接口仍要求 Bearer Token，非回环监听始终开启认证。常规业务接口不校验请求 Host 白名单；一次性浏览器授权入口仍限本机直连。Gateway 不根据 `Host` 或转发头推断规范地址，也不会把本机入口重定向到该域名。共享域名的不同路径不提供浏览器 Origin 隔离，不互信的应用应使用不同域名。
+显式配置 `publicUrl` 后，其精确 Origin（协议、主机、端口，不含路径）成为可信 Web 来源，HTTP、预检、SSE 和 WebSocket 票据／升级共用启动时的来源配置。`controlUi.allowedOrigins` 继续追加其他精确来源，原本允许的本机与桌面入口不变。业务接口仍要求 Bearer Token，非回环监听始终开启认证。常规业务接口不校验请求 Host 白名单。Gateway 不根据 `Host` 或转发头推断规范地址，也不会把本机入口重定向到该域名。共享域名的不同路径不提供浏览器 Origin 隔离，不互信的应用应使用不同域名。
 
 在「设置 → 系统运维 → 系统设置 → 网络访问」可查看已保存值、实际监听地址与生效路径；管理员可修改对外地址，保存只会更新 `gateway.publicUrl`，重启后才生效。清空后使用显式 `basePath` 或 `/`，派生路径不会写回文件。若清空地址但想保留原子路径，先在文件中显式固定等价的 `basePath`。由 `AppConfig.gateway` 托管时该卡片只读，保存不验证 DNS、证书或代理。降级到不识别 `publicUrl` 的版本前须删除字段，必要时保留等价的 `basePath`，并将外部 Web Origin 另列到 `controlUi.allowedOrigins`。详见[网络访问接口](./reference/http/gateway.md#网络访问设置)和 [Nginx 示例](./gateway-installation.md#nginx-反向代理)。
 
@@ -440,7 +407,7 @@ Web 客户端显式使用 `clientId: 'web'`，HTTP/SSE 请求携带 `X-Keiko-Cli
 | --- | --- |
 | 新 OSS 完整服务包 | `sourceType: oss-distribution`、`product: service`、明确 `target`；读取 `<target>/channels/<channel>.json` 的 service 节点及其固定摘要的 `<target>/<serviceVersion>/manifest.json`，从统一清单选择 service 条目 |
 | 普通 npm / 源码 | `sourceType: npm`，返回 `manual_update` 与显式停机、手动升级说明；不查询 OSS、不执行 npm、不转换安装来源；registry 展示 npm 环境指定地址或公开默认地址，不追溯历史安装仓库 |
-| 桌面应用 | 从固定父目录 `keiko-desktop.json` 识别应用；product=desktop，以 appVersion 比较并展示“当前版本”，仅在通道版本不同时展示“通道最新版本”；随附服务版本保留作内部核验。查询声明的桌面源/目标，由独立协调器替换完整应用，不单独更新随附服务 |
+| 桌面应用 | 由 `@keiko/desktop`（Electron）原生 `electron-updater` 管理，支持 GitHub Releases 与 Newrank 阿里云 OSS 镜像及 `stable`/`beta`/`alpha` 通道；`signed` 构建支持后台下载并先停机再重启安装，`unsigned` 构建自动检测版本并引导打开新版下载页覆盖安装（保留 `~/.keiko` 数据） |
 | 历史 SEA | `sourceType: legacy-oss`，按当前平台/架构读取新版服务渠道和清单，返回 `manual_update`、真实通道版本及手动换装说明；不返回可执行候选，页面不自动转换安装格式 |
 
 新服务源采用 `KEIKO_REGISTRY` → `KEIKO_SOURCE` → `config/update.json` 显式保存的官方预置源 `source` → 可确认安装记录的实际来源 → 默认 `github`（`https://github.com/newrankcn/keiko/releases/`）；CLI 额外以显式 `--source` 或 `--registry` 优先（两者互斥）。官方内置两个预置发行源：`github`（`https://github.com/newrankcn/keiko/releases/`，自动将逻辑对象路径映射至 `download/channels/channel-<target>-<channel>.json`、`download/v<version>/manifest-<target>.json` 与 `download/v<version>/<filename>`）和 `newrankcn`（`https://niop-github-obj.newrank.cn/keiko/releases/`，标准 OSS 嵌套目录布局，国内网络环境推荐）；`--registry` / `KEIKO_REGISTRY` 同时接受上述预设名与任意无凭据静态 HTTPS 目录镜像，不读取旧 `/registry/` 记录来转换来源。历史 SEA 的页面检查采用 `KEIKO_REGISTRY` → `KEIKO_SOURCE` → `config/update.json` 的 `source` → 默认 `github`，只继承原通道，不请求旧 `registry/keiko`；历史 SEA CLI 更新不再内置默认旧源，需显式传入 `--registry` 或设置 `KEIKO_REGISTRY`。新版安装器、完整服务/桌面包更新及历史 SEA 的页面检查默认匿名下载，不读取用户 `.npmrc`、`NPM_CONFIG_USERCONFIG`（含小写变量）、`NPM_TOKEN` 或 `NODE_AUTH_TOKEN`；受限源仅支持显式 `KEIKO_REGISTRY_AUTH`，值为完整的 `Bearer <token>` 或 `Basic <base64>`，仅在实际请求仍位于所选下载根内时发送（重定向至外域 CDN 时不转发）。独立更新上下文只转交该凭据及代理/CA 配置，不转交 npm 配置或 Gateway Token，执行器读取后删除。脚本修改随重新导出的入口生效，页面检查修正须运行包含修改的 Gateway 并刷新 Web，已安装的旧二进制不会随源码修改生效；凭据不写入安装记录。历史 SEA CLI 的旧归档认证兼容行为和构建/npm 发布配置保持原规则。

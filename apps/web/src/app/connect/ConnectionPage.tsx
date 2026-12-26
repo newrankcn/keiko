@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { Link } from 'react-router'
+import { useNavigate } from 'react-router'
 import { ChevronDown, ChevronUp, Eye, EyeOff, KeyRound, Loader2, UserRound } from 'lucide-react'
 import { GatewayConnectionError } from '@keiko/gateway-client'
 import { GATEWAY_ERROR_CODES, type AuthModeResponse } from '@keiko/protocol/gateway'
@@ -9,8 +9,6 @@ import {
   connectGateway,
   gatewayBaseUrl,
   getAuthMode,
-  getGatewayCredentialKind,
-  getGatewayToken,
   isGatewayAuthenticationError,
   loginWithPassword,
   prepareGatewayConnection,
@@ -21,14 +19,15 @@ import { ThemeToggleButton } from '../../ui/ThemeToggle.js'
 import { TooltipProvider } from '../../ui/tooltip.js'
 
 /**
- * Gateway 连接与账号登录页面。
- * 未启用内置用户时仅展示 Gateway Token 输入；启用 RBAC 后默认展示账号密码登录，
- * 并在服务端允许时于底部折叠保留 Gateway Token 应急连接入口。
+ * 账号登录页面。
+ * 常规场景始终展示用户名和密码登录；未初始化实例自动跳转 `/setup`，
+ * 仅在服务端于 keiko.json 显式开启 `gateway.auth.allowGatewayTokenWebLogin: true` 时于底部折叠保留应急 Token 入口。
  */
 export function ConnectionPage({ onConnected, connectionError = '' }: {
   onConnected: () => void
   connectionError?: string
 }) {
+  const navigate = useNavigate()
   const [authMode, setAuthMode] = useState<AuthModeResponse | null>(authStore.getState().authMode)
   const [loadingMode, setLoadingMode] = useState(!authStore.getState().authMode)
   const [useTokenLogin, setUseTokenLogin] = useState(false)
@@ -37,7 +36,7 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
 
-  const [token, setToken] = useState(getGatewayCredentialKind() === 'gateway-token' ? (getGatewayToken() ?? '') : '')
+  const [token, setToken] = useState('')
   const [showToken, setShowToken] = useState(false)
 
   const [submitting, setSubmitting] = useState(false)
@@ -57,24 +56,28 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
         if (controller.signal.aborted) return
         authStore.getState().setAuthMode(mode)
         setAuthMode(mode)
-        if (mode.initialized && !mode.allowGatewayTokenWebLogin) {
+        if (!mode.initialized) {
+          clearDisabledGatewayTokenAuth(mode.instanceId)
+          navigate('/setup', { replace: true })
+          return
+        }
+        if (!mode.allowGatewayTokenWebLogin) {
           setUseTokenLogin(false)
           setToken('')
           clearDisabledGatewayTokenAuth(mode.instanceId)
         }
       } catch {
-        // 服务暂时不可达时默认展示 Gateway Token 输入，提交时再给出明确网络错误提示。
+        // 服务暂时不可达时保持账号密码登录表单，提交时给出明确网络错误提示。
       } finally {
         if (!controller.signal.aborted) setLoadingMode(false)
       }
     }
     void loadMode()
     return () => controller.abort()
-  }, [])
+  }, [navigate])
 
-  const authInitialized = Boolean(authMode?.initialized)
-  const allowTokenFallback = !authInitialized || (authMode?.allowGatewayTokenWebLogin ?? true)
-  const showPasswordForm = authInitialized && !useTokenLogin
+  const allowEmergencyTokenLogin = Boolean(authMode?.initialized && authMode.allowGatewayTokenWebLogin)
+  const showEmergencyTokenForm = allowEmergencyTokenLogin && useTokenLogin
 
   const handlePasswordSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -120,7 +123,7 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
       onConnected()
     } catch (cause) {
       setError(isGatewayAuthenticationError(cause)
-        ? 'Token 不正确或当前实例已禁用 Web 端 Token 登录，请检查后重试。'
+        ? 'Token 不正确或当前实例未开启 Web 端应急 Token 登录，请检查后重试。'
         : '无法连接 Gateway，请确认服务地址和运行状态后重试。')
     } finally {
       setSubmitting(false)
@@ -129,8 +132,9 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
 
   return (
     <TooltipProvider delayDuration={200}>
-      <main className="relative flex h-dvh items-start justify-center overflow-y-auto bg-background px-5 py-6 text-foreground">
-        <div className="fixed right-4 top-4 z-10">
+      <main className="desktop-standalone-page relative flex h-dvh items-start justify-center overflow-y-auto bg-background px-5 py-6 text-foreground">
+        <div className="desktop-window-drag-strip" aria-hidden="true" />
+        <div className="desktop-no-drag desktop-standalone-theme-toggle fixed right-4 top-4 z-20">
           <ThemeToggleButton tooltipSide="left" className="h-9 w-9 border border-border bg-card/85 backdrop-blur-md shadow-[var(--shadow-keiko-sm)]" />
         </div>
         <section className="my-auto w-full max-w-[420px] rounded-3xl border border-border bg-card p-7 shadow-[var(--shadow-keiko-md)] sm:p-9" aria-labelledby="connection-title">
@@ -144,7 +148,7 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
               正在检查服务登录方式…
             </div>
-          ) : showPasswordForm ? (
+          ) : !showEmergencyTokenForm ? (
             <>
               <UserRound className="mb-4 h-6 w-6 text-primary" aria-hidden="true" />
               <h1 id="connection-title" className="text-xl font-semibold">登录 Keiko</h1>
@@ -202,7 +206,7 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
                   {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
                   {submitting ? '登录中…' : '登录并进入'}
                 </Button>
-                {allowTokenFallback && (
+                {allowEmergencyTokenLogin && (
                   <div className="pt-2 text-center">
                     <button
                       type="button"
@@ -210,7 +214,7 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
                       className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
                     >
                       <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                      使用管理员 Gateway Token 连接
+                      使用管理员 Gateway Token 连接（应急）
                     </button>
                   </div>
                 )}
@@ -220,8 +224,8 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
           ) : (
             <>
               <KeyRound className="mb-4 h-6 w-6 text-primary" aria-hidden="true" />
-              <h1 id="connection-title" className="text-xl font-semibold">连接到 Keiko</h1>
-              <p className="mt-2 text-sm leading-6 text-muted-foreground">输入 Gateway token，进入你的 Agent 任务台。</p>
+              <h1 id="connection-title" className="text-xl font-semibold">应急连接到 Keiko</h1>
+              <p className="mt-2 text-sm leading-6 text-muted-foreground">当前实例已显式开启应急 Token 登录。完成后建议在「系统设置」中关闭此入口。</p>
               <div className="mt-5 rounded-xl bg-secondary px-3.5 py-2.5 text-xs text-muted-foreground">
                 <span className="mb-1 block">服务地址</span>
                 <span className="break-all font-mono text-foreground">{address}</span>
@@ -260,33 +264,21 @@ export function ConnectionPage({ onConnected, connectionError = '' }: {
                 {error && <p id="connection-error" role="alert" className="text-xs leading-5 text-destructive">{error}</p>}
                 <Button type="submit" size="lg" className="w-full gap-2" disabled={submitting || !token.trim()}>
                   {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-                  {submitting ? '连接中…' : '连接并进入'}
+                  {submitting ? '连接中…' : '应急连接并进入'}
                 </Button>
-                {authInitialized ? (
-                  <div className="pt-1 text-center">
-                    <button
-                      type="button"
-                      onClick={() => { setUseTokenLogin(false); setError('') }}
-                      className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-                    >
-                      <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                      返回账号密码登录
-                    </button>
-                  </div>
-                ) : authMode && !authMode.initialized ? (
-                  <div className="pt-1 text-center">
-                    <Link
-                      to="/setup"
-                      className="text-xs text-muted-foreground hover:text-foreground transition-colors"
-                    >
-                      首次使用此实例？前往初始化管理员账号 →
-                    </Link>
-                  </div>
-                ) : null}
+                <div className="pt-1 text-center">
+                  <button
+                    type="button"
+                    onClick={() => { setUseTokenLogin(false); setError('') }}
+                    className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                  >
+                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    返回账号密码登录
+                  </button>
+                </div>
                 <p id="token-help" className="text-xs leading-5 text-muted-foreground">
                   默认 token 位于 <code className="break-all">~/.keiko/config/gateway-token</code>；开发环境位于 <code className="break-all">~/.keiko-dev/config/gateway-token</code>。自定义配置请使用实际的 Token 文件或环境变量值。
                 </p>
-                <p className="text-xs leading-5 text-muted-foreground">连接凭据按实例保存在当前浏览器中，不同实例独立管理。如在公共设备上使用，请在任务台左下角账号菜单中退出登录。</p>
               </form>
             </>
           )}

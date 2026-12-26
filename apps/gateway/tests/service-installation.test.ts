@@ -120,8 +120,7 @@ describe('service installation directory ownership and permissions', () => {
     locate.mockReturnValue(undefined)
     const unpackaged = create()
     expect(unpackaged.isBlocked()).toBe(false)
-    writeUpdateJson(path.join(root, 'data/runtime/desktop-update.json'), { version: 0 })
-    expect(() => unpackaged.isBlocked()).toThrow(/桌面更新索引无效/)
+    expect(unpackaged.isBlocked()).toBe(false)
     expect(locate).toHaveBeenCalledTimes(2)
   })
 

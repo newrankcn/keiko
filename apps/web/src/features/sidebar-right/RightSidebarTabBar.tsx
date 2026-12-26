@@ -73,9 +73,9 @@ export function RightSidebarTabBar({
   }
 
   return (
-    <div className="flex h-[48px] shrink-0 items-center border-b border-border/60 bg-background/85 backdrop-blur-md px-1.5 gap-1 select-none">
+    <div className="desktop-drag-region desktop-win-right-inset flex h-[48px] shrink-0 items-center border-b border-border/60 bg-background/85 backdrop-blur-md px-1.5 gap-1 select-none">
       <div className="flex min-w-0 flex-1 items-center overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        <div role="tablist" aria-label="右侧详情标签" className="flex items-center gap-1 py-1">
+        <div role="tablist" data-desktop-no-drag aria-label="右侧详情标签" className="flex items-center gap-1 py-1">
           {tabs.map((tab, index) => {
             const isActive = tab.id === activeTabId
             const closable = !(tabs.length === 1 && tab.kind === 'new-tab')

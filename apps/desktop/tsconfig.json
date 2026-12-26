@@ -1,0 +1,8 @@
+{
+  "extends": "@keiko/typescript-config/base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "ES2023", "DOM", "DOM.Iterable"],
+    "noEmit": true
+  },
+  "include": ["src/**/*", "tests/**/*", "electron.vite.config.ts"]
+}

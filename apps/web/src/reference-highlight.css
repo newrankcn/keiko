@@ -1,0 +1,5 @@
+/* 独立于 Tailwind 入口：@tailwindcss/node 4.3.3 固定使用 lightningcss 1.32，尚不识别 ::highlight()；
+ * 拆出后跳过 Tailwind 优化器，由 Vite 8 内置 lightningcss 1.33 直接处理，避免构建告警。 */
+::highlight(keiko-reference-anchor) {
+  background-color: color-mix(in srgb, var(--brand-accent) 24%, transparent);
+}

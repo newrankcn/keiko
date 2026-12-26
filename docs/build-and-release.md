@@ -202,49 +202,24 @@ pnpm release:export:oss
 
 ## 独立桌面打包
 
-源码工程位于 `apps/desktop/`：macOS 使用 Swift/AppKit 菜单栏，Windows 使用 WinForms 托盘、自包含 .NET 应用；不携带 Chromium。原生宿主通过随附 CLI 的私有入口取得启动上下文并启动独立 guardian，不导入 Gateway 源码。当前 macOS Swift 静态类型检查通过；尚未生成或运行 APP/DMG，当前机器无 .NET SDK，Windows 代码及 Inno Setup 脚本尚未编译验收。
+桌面工程位于 `apps/desktop/`（`@keiko/desktop`），采用 **Electron + TypeScript + electron-vite + electron-builder + electron-updater** 标准技术栈，不再依赖 Swift 宿主源码或 `.NET SDK` / Inno Setup。应用图标沿用 `apps/desktop/assets/` 下的 `Keiko.icns`、`TrayIcon*.png`、`Keiko.ico` 与 `TrayIcon*.ico`。
 
-应用与托盘图标保存在 `apps/desktop/assets/`，`source/` 保留原始 PNG，macOS 标准 `Keiko.iconset/` 和 Windows `png/` 保留各尺寸 PNG，派生 ICNS/ICO 用于实际打包；打包不额外安装图片处理工具。macOS 将 ICNS 与普通/Retina 菜单栏 PNG 从私有源码快照复制到 APP Resources，以 `CFBundleIconFile` 声明应用图标，菜单栏按模板图适配主题；Windows 将彩色 ICO 编入 EXE 并用于安装器，黑白托盘 ICO 内嵌到宿主程序集并随任务栏主题切换。图标受桌面源码摘要及最终签名/文件清单覆盖；本次图标接入尚未构建或运行验收。
-
-桌面构建须先完成 `pnpm build`，准备 `.keiko-release/release.json`、六包及固定生产快照/输入；可将 `.keiko-release/` 转交对应原生构建机，记录中已有的服务目标及其 `bundles/` 一并保留。随后直接执行 `pnpm release:desktop --target <目标>`，应用版本读取当前代码清单，随附服务版本来自固定构建记录，二者必须一致；不一致时在装配和打包前报错，须先重新执行 `pnpm build`。无需单独执行 `release:service`：所选服务目标尚无记录或清单/归档/摘要文件缺失时，在同一发行锁内自动装配该目标并整理本地服务交付目录；已有完整服务目标核验后复用，内容损坏或身份不符时明确报错。桌面目标每次重新打包，允许替换同版本本地成品。自动装配仍从固定生产输入冻结安装依赖，不重新编译业务代码或解析新的依赖版本。嵌入的服务包必须包含桌面上下文、`__desktop-console`、浏览器授权路由及其服务端注册入口；缺少时拒绝打包，不能用新宿主搭配没有自动连接能力的旧业务归档。`pnpm build:source` 只编译源码，不更新 `.keiko-release/` 固定输入。
-
-macOS 例子（应用版本只读代码，不修改业务版本）：
+桌面构建先执行 `pnpm build` 准备 `.keiko-release/release.json`、六个业务包归档及生产依赖快照，再在目标操作系统执行：
 
 ```sh
+# macOS
 pnpm release:desktop --target darwin-arm64
 pnpm release:desktop --target darwin-x64
-```
 
-需要 Xcode Command Line Tools 的 swiftc、codesign、hdiutil、xcrun。最低 macOS 版本按随附 Node 的 Mach-O 声明与宿主要求取较高值。默认只有 ad-hoc 签名，清单明确为 unsigned；正式分发同时提供：
-
-```sh
-pnpm release:desktop --target darwin-arm64 \
-  --sign-identity 'Developer ID Application: <真实身份>' \
-  --notary-profile '<已配置的 Keychain profile>'
-```
-
-先签 Node/原生模块并重建包内文件摘要，再签 APP、提交公证及装订，最后生成完整 ZIP 和 DMG 并公证 DMG。脚本对最终 ZIP 实际解压往返，比较文件内容/执行位，并重新核验解出 APP 和 DMG 输入副本的签名；正式签名产物额外核验 APP/DMG 公证票据，最终 DMG 检查映像完整性，失败不提交发行目录。身份与凭据须事先准备，命令不会创建证书或保存密码。DMG 内含 Keiko.app 与 Applications 链接；ZIP 用于独立协调器的完整应用更新，尚未实际运行验收。
-
-Windows 例子：
-
-```powershell
+# Windows
 pnpm release:desktop --target win32-x64
 pnpm release:desktop --target win32-arm64
 ```
 
-自动补齐 Windows 服务包时，优先自动发现已装的 MSVC C++ 工具及标准头文件，缺少时回退 PATH 中的 `clang`、`llvm-dlltool`、`lld-link`；已有完整服务目标可直接复用。macOS 同样自动补齐 `darwin-*` 服务包。Linux 当前只提供 `release:service` 的 `.tar.gz` 完整服务包与 Shell 安装器，未提供 Linux 桌面包、DEB 或 RPM。
+脚本会校验根 `package.json` 版本与固定业务记录一致，自动复用或装配所选目标的完整服务包并作为 `extraResources/service/` 嵌入 Electron 应用；构建后钩子 `apps/desktop/build/after-pack.mjs` 会写入 `desktop-build-meta.json`（固化 `signingMode`）、执行 `@electron/fuses` 安全锁位，并在 macOS 下对随附 Mach-O 二进制签名。最终安装包、`.blockmap`、`latest-mac.yml` / `latest.yml` 与 `SHA256SUMS` 输出到 `release/desktop/<版本>/<目标>/`。
 
-构建机需要 .NET 10.0 或更高版本的正式版 SDK，以及 Inno Setup 6 的 ISCC.exe；可用 `--iscc <绝对路径>` 选择安装器编译器。`apps/desktop/windows/global.json` 以首个 10.0 正式版 SDK `10.0.100` 为最低基线，通过 `latestMajor` 选择已安装且不低于该基线的最高正式版 SDK，允许跨主/次版本（例如 11.x），不接受预览版；规则见[微软 SDK 版本选择文档](https://learn.microsoft.com/en-us/dotnet/core/tools/global-json#rollforward)。补齐服务包前先在工程目录执行 `dotnet --version` 预检，实际发布继续使用源码快照内的同一版本配置；不修改系统环境或临时生成另一份 SDK 版本策略。
-
-SDK 是编译工具，自包含运行时仍独立固定为 10.0.0。此链会在构建端准备固定 .NET 运行时包，并显式保留其许可和第三方声明；用户不需要预装 .NET 或 Node。不同兼容 SDK 可能生成不同产物；运行时升级通过修改固定声明、重新打包并验证完整应用完成，本地打包不强制提高应用版本。输出 EXE 为当前用户安装，版本程序位于 `%LOCALAPPDATA%/Programs/Keiko/releases/<应用版本>/`；快捷方式指向该版本。安装/卸载遇到仍运行的宿主或 guardian 会要求先正常退出，不按进程名强杀，业务数据默认保留。SDK 选择已做只读预检，实际桌面打包仍待验收。
-
-正式 Windows 签名可加 `--windows-certificate <当前证书存储中的40位SHA-1指纹>`，需 signtool.exe。应用 EXE、安装器及卸载器使用 SHA-256 与时间戳签名；不接受私钥文件或口令。省略时清单为 unsigned。
-
-Windows 在签宿主后生成 `resources/keiko-desktop-files.json`，覆盖宿主、自包含 .NET、许可及桌面声明，服务目录另用自己的文件清单核验。其摘要 `hostFilesSha256` 进入不可变桌面发行清单，防止仅核验签名 EXE 而漏掉 DLL/运行环境。更新器安装后、首次启动前核对该完整文件树和宿主架构；旧桌面产物缺少该身份时拒绝冒充新格式。
-
-输出位于 `release/<目标>/<应用版本>/`，macOS 为 DMG/ZIP，Windows 为 setup.exe；manifest.json 与 SHA256SUMS 合并该目录已有的服务产品。桌面渠道写入 `<目标>/channels/<渠道>.json` 的 desktop 节点，保留 service 节点。`--source` 指定嵌入应用的无凭据 HTTPS 静态根（包含所有平台目录），`--channel` 指定桌面默认渠道，服务 KEIKO_REGISTRY 不覆盖它。
-
-桌面先复制并核验私有源码快照，编译和安装器只读取该快照，拒绝复制中发生的变化；不携带本机调试符号。源码摘要与快照复制统一排除 `node_modules`、`bin`、`obj`、`.vs`，依赖目录中的 pnpm 链接不参与校验，其余源码仍拒绝链接或特殊文件。桌面源码摘要覆盖两平台宿主、构建声明及打包脚本，写入本次产物用于溯源；不再读写 `.keiko-release/desktop-identities/<应用版本>.json`，已有身份文件无需清理。允许来源、随附服务、宿主或签名身份/状态变化后以相同应用版本重新打包；完整产物、清单和对应渠道一起替换，提交失败时恢复本批旧内容，保留其他版本和未选择目标。签名身份参数摘要为 `signing.identitySha256`，正式桌面发行另记录实际叶证书 DER 的 `signing.certificateSha256`。Windows 应用与安装器须为同一受信证书；unsigned 不得携带证书字段。客户端准备器据此核验实际 APP/EXE，身份参数摘要不能代替证书验证。本命令不实现流水线、跨平台汇总、上传或发布续发。
+- **无证书发版（当前默认）**：不配置任何证书变量即可直接本地打包或在 `.github/workflows/release.yml` 中发布到 GitHub Releases。macOS 自动做 ad-hoc 签名并跳过公证，Windows 输出标准未签名 NSIS 安装器，应用内更新器自动以 `unsigned` 模式运行（检测版本并引导打开下载页）。
+- **正式签名与公证（后续无缝接入）**：无需修改代码或自建服务，将证书文件（`.p12` / `.pfx`）转成 Base64 文本填入 GitHub Actions Secrets（macOS：`MAC_CSC_LINK`、`MAC_CSC_KEY_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`；Windows：`WIN_CSC_LINK`、`WIN_CSC_KEY_PASSWORD`）后，自动产出正式签名产物并启用 `electron-updater` 后台下载与重启安装。
 
 ## npm 发布与续发
 

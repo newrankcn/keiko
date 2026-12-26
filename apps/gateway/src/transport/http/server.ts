@@ -72,7 +72,6 @@ import { registerVaultRoutes } from './routes/vault.js'
 import type { VaultService } from '../../infrastructure/vault-service.js'
 import { registerGatewayRoutes } from './routes/gateway.js'
 import { registerGatewayAccessRoutes } from './routes/gateway-access.js'
-import { registerBrowserAuthorizationRoutes } from './routes/browser-authorization.js'
 import { registerTerminalRoutes } from './routes/terminal.js'
 import { registerManagedBrowserRoutes } from './routes/browser.js'
 import type { ManagedBrowser } from '../../infrastructure/browser/managed-browser.js'
@@ -365,7 +364,6 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       if (
         config.publicAuth ||
         routePath === '/health' ||
-        (request.method === 'POST' && routePath === '/v1/gateway/browser-authorizations/redeem') ||
         isWebUiRequest(request.method, routePath) ||
         config.publicExtensionAsset
       ) return
@@ -518,7 +516,6 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       })
       registerRbacRoutes(app, deps.authService)
     }
-    if (requireAuth && deps.gatewayToken) registerBrowserAuthorizationRoutes(app, getGatewayStatus, deps.gatewayToken)
     if (deps.managedBrowser) registerManagedBrowserRoutes(app, deps.managedBrowser, {
       authService: deps.authService,
       allowAnonymous: !requireAuth,

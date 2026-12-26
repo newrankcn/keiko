@@ -9,6 +9,7 @@
     { "path": "./packages/testkit" },
     { "path": "./packages/gateway-client" },
     { "path": "./apps/gateway" },
-    { "path": "./apps/web" }
+    { "path": "./apps/web" },
+    { "path": "./apps/desktop" }
   ]
 }

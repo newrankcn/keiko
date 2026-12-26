@@ -43,7 +43,7 @@ export function ContextUsageIndicator({ contextWindow }: { contextWindow?: numbe
   const color = ratio !== null && ratio >= 0.9 ? 'text-destructive' : ratio !== null && ratio >= 0.7 ? 'text-amber-500' : 'text-primary'
 
   return (
-    <div ref={rootRef} className="relative" onMouseEnter={() => setOpen(true)}
+    <div ref={rootRef} data-desktop-no-drag className="relative" onMouseEnter={() => setOpen(true)}
       onMouseLeave={() => { if (!rootRef.current?.contains(document.activeElement)) setOpen(false) }}
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOpen(false) }}
       onKeyDown={(event) => {

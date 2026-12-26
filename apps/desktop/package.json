@@ -1,0 +1,27 @@
+{
+  "name": "@keiko/desktop",
+  "version": "0.3.5",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Keiko 独立跨平台桌面客户端（Electron）",
+  "type": "module",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "build": "tsc --noEmit && electron-vite build",
+    "start:dev": "electron . --keiko-env=development"
+  },
+  "dependencies": {
+    "@keiko/protocol": "workspace:*",
+    "electron-updater": "^6.8.11"
+  },
+  "devDependencies": {
+    "@electron/fuses": "^2.1.3",
+    "@keiko/typescript-config": "workspace:*",
+    "@types/node": "^24.0.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "typescript": "^5.8.2",
+    "vite": "^8.4.0"
+  }
+}

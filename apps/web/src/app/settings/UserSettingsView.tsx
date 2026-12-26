@@ -9,7 +9,6 @@ import {
   type UserView,
 } from '@keiko/protocol/gateway'
 import { authStore } from '../../models/auth/auth-store.js'
-import { rememberSetupSkipped } from '../../models/gateway/desktop-preferences.js'
 import { useAuth } from '../../features/auth/usePermission.js'
 import {
   bootstrapAdminAccount,
@@ -170,10 +169,9 @@ export function UserSettingsView({
       authStore.getState().setPrincipal(result.principal)
       authStore.getState().setAuthMode({
         initialized: true,
-        allowGatewayTokenWebLogin: authMode?.allowGatewayTokenWebLogin ?? true,
+        allowGatewayTokenWebLogin: authMode?.allowGatewayTokenWebLogin ?? false,
         ...(authMode?.instanceId ? { instanceId: authMode.instanceId } : {}),
       })
-      rememberSetupSkipped(false)
       setBootPassword('')
       setBootConfirm('')
       toast.success(`已启用团队用户管理并自动以管理员「${result.principal.nickname}」身份登录`)
@@ -354,7 +352,7 @@ export function UserSettingsView({
             <h2 className="text-base font-semibold">启用团队用户与权限管理</h2>
           </div>
           <p className="mt-2 text-sm leading-6 text-muted-foreground">
-            当前实例运行在单机模式（仅使用 Gateway Token）。创建首个内置管理员账号后，系统将启用团队多用户登录与自定义角色分权，原有本机 CLI、Desktop 及折叠 Token 入口继续保持兼容。
+            当前实例尚未创建内置管理员账号。创建首个管理员后，系统将切换为账号密码登录与自定义角色权限管理。
           </p>
           <form onSubmit={handleBootstrap} className="mt-5 space-y-4">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -460,7 +458,7 @@ export function UserSettingsView({
           {authMode?.allowGatewayTokenWebLogin && onOpenSystemSettings && (
             <div className="mb-1.5 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3 py-2.5 text-[11px] leading-4 text-muted-foreground">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-foreground">Web Token 登录仍开启</span>
+                <span className="font-medium text-foreground">Web 应急 Token 登录已开启</span>
                 <button
                   type="button"
                   onClick={onOpenSystemSettings}
@@ -469,7 +467,7 @@ export function UserSettingsView({
                   前往关闭
                 </button>
               </div>
-              <p className="mt-1">可在「系统设置」中手动关闭，仅保留账号密码登录。</p>
+              <p className="mt-1">应急处理完成后请在「系统设置」中关闭，仅保留账号密码登录。</p>
             </div>
           )}
           {filteredUsers.map((user) => {

@@ -4,8 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GatewayLaunchCommand, KeikoServiceInstallation, KeikoServiceInstallTransaction, KeikoServiceUninstallOperation } from '@keiko/protocol/gateway'
-import { currentDesktopBundle } from './desktop-bundle.js'
-import { currentServiceBundle, serviceBundleForCommand, verifyServiceBundleDirectory, verifyServiceBundleLayout } from './service-bundle.js'
+import { currentServiceBundle, isEmbeddedDesktopServiceBundle, serviceBundleForCommand, verifyServiceBundleDirectory, verifyServiceBundleLayout } from './service-bundle.js'
 import { currentUpdateWorkerArtifact, stageUpdateWorkerArtifact, verifyUpdateWorkerArtifact } from './update-worker-artifact.js'
 import { assertOwnedProgramDirectory, assertServiceInstallation, currentServiceInstallation, readServiceInstallation,
   serviceCommandPath, serviceCommandText, serviceReleaseDirectory, serviceUninstallMarker } from './service-installation.js'
@@ -28,7 +27,7 @@ const ps = (value: string) => "'" + value.replace(/'/g, "''") + "'"
  * 返回只代表任务受理；最终结果保存在外部 operation.json，不提前声称程序已经删除。
  */
 export async function runServiceBundleUninstall(argv: readonly string[]): Promise<number> {
-  if (currentDesktopBundle()) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '桌面应用请通过系统应用卸载方式移除。')
+  if (isEmbeddedDesktopServiceBundle()) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '桌面应用请通过系统应用卸载方式移除。')
   const installation = currentServiceInstallation()
   const bundle = currentServiceBundle()
   if (!installation || !bundle) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '完整程序卸载仅支持新格式官方受管服务包；npm 安装请先注销服务，再用 npm 移除。')

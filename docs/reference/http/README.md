@@ -33,16 +33,15 @@
 
 ### 1.2 安全与鉴权
 * **Bearer Token 鉴权**：
-  * 除 `/health`、[认证模式探测、账号登录和仅在未初始化实例上开放的首个管理员建号](./rbac.md#1-认证接口v1auth)以及下述一次性浏览器授权兑换外，业务接口默认要求携带 HTTP 请求头：
+  * 除 `/health` 及[认证模式探测、账号登录和仅在未初始化实例上开放的首个管理员建号](./rbac.md#1-认证接口v1auth)外，业务接口默认要求携带 HTTP 请求头：
     ```http
     Authorization: Bearer <用户 JWT 或 Gateway Token>
     ```
-  * Token 默认保存在 `<dataRoot>/config/gateway-token`，或通过环境变量 `KEIKO_GATEWAY_TOKEN` 注入。未提供或校验失败返回 `401 GATEWAY_AUTH_REQUIRED` 或 `401 GATEWAY_AUTH_INVALID`。
-  * `GET/HEAD /`、`/index.html` 和 `/assets/*` 公开提供 Web 任务台页面及静态资源，仍受 Origin 校验。新实例默认引导创建管理员账号，首次建号不要求 Token 或限制访问来源；已初始化的实例默认使用账号密码登录。通过 `GET /v1/gateway/status` 验证后进入任务台；桌面打开可使用下述单次授权自动连接，业务接口鉴权不变。
-  * 桌面以本机 Bearer 请求 `POST /v1/gateway/browser-authorizations` 创建 60 秒有效的授权码，经 URL fragment 交给网页。网页立即清除 fragment，使用 `POST /v1/gateway/browser-authorizations/redeem` 提交 `{ code }` 单次兑换 `{ token, instanceId }`；兑换无需已有 Bearer，但须直连回环地址，Host 为实际本机端口，Origin 与创建时的来源精确一致。授权码只保存在当前进程的有界内存中，重启失效；详情见 [Gateway 接口](./gateway.md#21-桌面浏览器自动连接)。
-  * Web 端登录凭据（含账号密码登录 JWT 与 Gateway Token）统一按持久 `instanceId` 保存在浏览器的 `localStorage`（键 `keiko.auth:<instanceId>`，禁用时降级至 `sessionStorage`），HTTP/SSE 请求均通过 Bearer 请求头携带，不进入 URL 或 Cookie。多个 Keiko 实例登录态相互独立；重启 Gateway 或关闭浏览器重开后在有效期内无需重新登录，账号登录页面活跃期间在到期前自动续签并同步同实例其他标签页，鉴权失败先验证最新凭据再决定恢复或登出。禁用 Web 端 Gateway Token 登录后会自动移除本地保存的 `gateway-token`；点击“退出登录”清除当前实例凭据并同步登出同实例其他标签页，不停止 Gateway 或取消任务；确认凭据失效时返回登录页。
+  * 底层实例 Token 默认保存在 `<dataRoot>/config/gateway-token`，或通过环境变量 `KEIKO_GATEWAY_TOKEN` 注入，主要用于本机回环 CLI、进程探测与 JWT 密钥派生；默认关闭 Web 端及非回环 `gateway-token` 登录（`gateway.auth.allowGatewayTokenWebLogin: false`）。未提供或校验失败返回 `401 GATEWAY_AUTH_REQUIRED` 或 `401 GATEWAY_AUTH_INVALID`。
+  * `GET/HEAD /`、`/index.html` 和 `/assets/*` 公开提供 Web / Desktop 任务台页面及静态资源，仍受 Origin 校验。新实例统一引导至 `/setup` 创建管理员账号（免 Token、不限制访问来源），创建后自动签发持久化用户 JWT；已初始化实例统一使用用户名和密码登录，仅在宿主机 `keiko.json` 显式设为 `true` 并重启后开放折叠应急 Token 入口。
+  * Web / Desktop 端登录凭据统一按持久 `instanceId` 保存在本地 `localStorage`（键 `keiko.auth:<instanceId>`，禁用时降级至 `sessionStorage`），HTTP/SSE 请求均通过 Bearer 请求头携带，不进入 URL 或 Cookie。多个 Keiko 实例登录态相互独立；重启 Gateway、关闭桌面窗口到托盘重开或关闭浏览器重开后在有效期内无需重新登录，账号登录页面活跃期间在到期前自动续签并同步同实例其他标签页，鉴权失败先验证最新凭据再决定恢复或登出。未初始化实例或默认关闭 Web 端应急 Token 登录时会自动移除本地残留的 `gateway-token`；点击“退出登录”清除当前实例凭据并同步登出同实例其他标签页，不停止 Gateway 或取消任务；确认凭据失效时返回登录页。
 * **安全域与跨域防护**：
-  * 常规业务接口不校验请求 Host 白名单；一次性浏览器授权接口额外要求本机 Host 与实际监听端口。浏览器来源默认允许本地与桌面来源，通过 `gateway.controlUi.allowedOrigins` 追加远程来源，CORS 违规返回 `403 FORBIDDEN_CORS`；首次建号接口不限制 Origin。`gateway.bind` 默认回环，显式 `0.0.0.0` 监听全部 IPv4 网卡；业务接口仍使用 Bearer Token。
+  * 常规业务接口不校验请求 Host 白名单。浏览器来源默认允许本地与桌面来源，通过 `gateway.controlUi.allowedOrigins` 追加远程来源，CORS 违规返回 `403 FORBIDDEN_CORS`；首次建号接口不限制 Origin。`gateway.bind` 默认回环，显式 `0.0.0.0` 监听全部 IPv4 网卡；业务接口仍使用 Bearer Token。
 
 ### 1.3 统一响应与错误载荷
 

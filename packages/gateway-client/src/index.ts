@@ -75,8 +75,6 @@ import type {
   EditRunRequest,
   DiscoveredModel,
   GatewayStatusResponse,
-  GatewayBrowserCredential,
-  RedeemGatewayBrowserAuthorizationInput,
   GitStatus,
   GitStatusBatchResult,
   GitChanges,
@@ -392,13 +390,6 @@ export class KeikoGatewayClient {
 
   async health(): Promise<{ status: string; service: string; ready: boolean }> {
     return this.request('/health', { auth: false })
-  }
-
-  /** 以同源 POST 单次兑换桌面授权码；无需预先持有 Token，失败后由用户重新打开控制台。 */
-  redeemBrowserAuthorization(input: RedeemGatewayBrowserAuthorizationInput): Promise<GatewayBrowserCredential> {
-    return this.request('/v1/gateway/browser-authorizations/redeem', {
-      method: 'POST', body: JSON.stringify(input), auth: false, redirect: 'error', credentials: 'omit', cache: 'no-store',
-    })
   }
 
   /** 为当前管理员申请首次附着或恢复的单次票据。调用方须在握手前保留同页恢复凭据。 */

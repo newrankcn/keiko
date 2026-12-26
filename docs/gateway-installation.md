@@ -455,10 +455,6 @@ server {
     proxy_read_timeout 3600s;
     proxy_send_timeout 3600s;
 
-    # 桌面一次性连接授权只走本机直连。
-    location = /keiko/v1/gateway/browser-authorizations { return 404; }
-    location = /keiko/v1/gateway/browser-authorizations/redeem { return 404; }
-
     location = /keiko/v1/auth/login {
         limit_req zone=keiko_login burst=10 nodelay;
         proxy_pass http://127.0.0.1:16369;
@@ -694,8 +690,6 @@ CLI、环境变量、数据目录和系统服务标识均统一使用 `keiko` �
 Gateway 在服务端保留实例 Token。服务安装命令会自动创建并保存 Token；直接运行 `gateway run` 时，如果未设置 `KEIKO_GATEWAY_TOKEN` 或 `KEIKO_GATEWAY_TOKEN_FILE`，会在默认数据根目录的 `config/gateway-token` 中自动生成并复用 Token。根目录 `pnpm dev` 直接通过 Gateway CLI 前台运行 `development` 环境实例，沿用上述 Token 读取与自动生成逻辑。
 
 安装后的浏览器入口为 `http://127.0.0.1:16369/`。首次打开时填写管理员用户名、昵称和密码即可创建账号并自动登录，不论从本机还是远程访问都无需填写 Token。之后默认使用用户名和密码登录。未初始化实例可由任何能访问它的客户端尝试创建首个管理员，不设抢注防护。
-
-选择“以单机模式继续”仍需 Gateway Token。默认文件是 `~/.keiko/config/gateway-token`，自定义数据目录或 Token 文件时使用对应位置。开发环境使用 `16370`，默认 Token 文件为 `~/.keiko-dev/config/gateway-token`。
 
 ## 发布 npm 包
 

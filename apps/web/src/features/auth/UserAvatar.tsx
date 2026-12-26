@@ -45,15 +45,11 @@ export function getUserAvatarTone(seed: string): string {
 /** 计算当前登录主体在侧栏底栏中的双行展示文案（主标题与副标题）。 */
 export function getPrincipalDisplayMeta(
   principal: AuthPrincipalView,
-  initialized?: boolean,
 ): { title: string; subtitle: string } {
   if (principal.kind === 'gateway-token') {
-    if (initialized === false) {
-      return { title: '单机模式', subtitle: 'Gateway Token' }
-    }
     return {
       title: 'Gateway Token',
-      subtitle: principal.roles[0]?.name ?? '超级凭据',
+      subtitle: principal.roles[0]?.name ?? '应急管理员',
     }
   }
 

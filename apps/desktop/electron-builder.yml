@@ -1,0 +1,63 @@
+appId: cn.newrank.keiko.desktop
+productName: Keiko
+copyright: Copyright © Newrank Keiko Contributors
+asar: true
+npmRebuild: false
+nodeGypRebuild: false
+directories:
+  buildResources: assets
+  output: dist-release
+files:
+  - out/**/*
+  - package.json
+  - '!**/*.map'
+extraResources:
+  - from: assets/macos/TrayIcon.png
+    to: assets/macos/TrayIcon.png
+  - from: assets/macos/TrayIcon@2x.png
+    to: assets/macos/TrayIcon@2x.png
+  - from: assets/windows/Keiko.ico
+    to: assets/windows/Keiko.ico
+  - from: assets/windows/TrayIcon.ico
+    to: assets/windows/TrayIcon.ico
+  - from: assets/windows/TrayIconLight.ico
+    to: assets/windows/TrayIconLight.ico
+afterPack: ./build/after-pack.mjs
+mac:
+  category: public.app-category.developer-tools
+  icon: assets/macos/Keiko.icns
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  target:
+    - target: dmg
+    - target: zip
+  artifactName: Keiko-${version}-darwin-${arch}.${ext}
+dmg:
+  title: Keiko
+  contents:
+    - x: 140
+      y: 180
+    - x: 420
+      y: 180
+      type: link
+      path: /Applications
+win:
+  icon: assets/windows/Keiko.ico
+  target:
+    - target: nsis
+  artifactName: Keiko-${version}-win32-${arch}-setup.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Keiko
+  uninstallDisplayName: Keiko
+publish:
+  provider: github
+  owner: newrankcn
+  repo: keiko
+  releaseType: release

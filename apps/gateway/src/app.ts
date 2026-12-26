@@ -147,8 +147,8 @@ import {
 } from './channels/index.js'
 
 export interface AppConfig {
-  /** 仅由校验过继承管道的桌面入口注入；不从环境或业务配置推断生命周期归属。 */
-  desktopOwner?: import('@keiko/protocol/gateway').KeikoDesktopOwner
+  /** 生命周期归属由启动入口显式注入，默认 service；桌面入口注入 desktop。 */
+  runtimeMode?: 'service' | 'desktop'
   /** 仅 Windows 进程入口注入；经独立重启任务确认后复用进程的正常退出协调。 */
   requestRestartShutdown?: () => Promise<void>
   /** 监听、对外地址、挂载路径与 Web 来源；显式提供时接管 keiko.json 的整个 gateway 配置。 */
@@ -299,7 +299,7 @@ export class KeikoApp {
   private gatewayHost = '127.0.0.1'
   private gatewayPort: number
   private startedAt = new Date().toISOString()
-  private readonly desktopOwner?: import('@keiko/protocol/gateway').KeikoDesktopOwner
+  private readonly runtimeMode: 'service' | 'desktop'
   private readonly shutdownDrainTimeoutMs: number
   private readonly shutdownHardTimeoutMs: number
 
@@ -316,7 +316,7 @@ export class KeikoApp {
       agentConfig: defaultsInput && Object.keys(defaultsInput).length ? defaultsInput : undefined,
       agents: input.agents === undefined ? undefined : selectAgentDefinitions(input.agents),
     }
-    this.desktopOwner = config.desktopOwner
+    this.runtimeMode = config.runtimeMode ?? 'service'
     this.shutdownDrainTimeoutMs = config.shutdownDrainTimeoutMs ?? 12_000
     this.shutdownHardTimeoutMs = config.shutdownHardTimeoutMs ?? 5_000
     const env = config.env ?? process.env.KEIKO_ENV
@@ -327,7 +327,7 @@ export class KeikoApp {
       dbPath: config.dbPath,
       env,
     })
-    this.systemSettings = new SystemSettingsService(this.paths.dataRoot, this.version)
+    this.systemSettings = new SystemSettingsService(this.paths.dataRoot, this.version, this.runtimeMode)
     this.gatewayPort = config.port ?? resolveDefaultGatewayPort(env)
     this.gatewayHost = config.host ?? '127.0.0.1'
     this.agentProfileStore = new AgentProfileStore(this.paths.agentsPath)
@@ -359,7 +359,7 @@ export class KeikoApp {
       settings = this.settingsManager.loadSettings()
       this.gatewayAccessManaged = config.gateway !== undefined
       this.gatewayAccess = parseGatewayAccessSettings(config.gateway ?? settings.gateway)
-      if (this.desktopOwner && this.gatewayAccess.bind === '0.0.0.0') {
+      if (this.runtimeMode === 'desktop' && this.gatewayAccess.bind === '0.0.0.0') {
         throw Object.assign(new Error('桌面模式只允许本机回环监听；请调整 gateway.bind 或改用服务模式。'), { code: 'GATEWAY_SERVICE_CONFLICT' })
       }
       this.instanceId = loadOrCreateGatewayInstanceId(this.paths.configPath, this.instanceLock)
@@ -954,7 +954,7 @@ export class KeikoApp {
         assertMaintenanceIdle('KEIKO_UPDATE_BUSY', '仍有删除任务或渠道入站事务正在执行，请完成后再更新。'), {
         inspectActiveWork, onDrainStart: beginDrain, onDrainRevert: revertDrain,
         isRestarting: () => this.systemRestart.isReserving(),
-      })
+      }, this.runtimeMode)
       this.systemRestart = new GatewayRestartService(this.paths.dataRoot, {
         gateway: () => this.getGatewayStatus(), maintenanceBusy: () => this.systemUpdates.isApplying(),
         assertIdle: () => assertMaintenanceIdle('GATEWAY_RESTART_BUSY', '请等删除或入站任务完成后再重启。'),
@@ -966,7 +966,7 @@ export class KeikoApp {
         paths: this.paths,
         globalStore: this.globalStore,
         agentStores: this.agentStores,
-        runtimeMode: this.desktopOwner ? 'desktop' : 'service',
+        runtimeMode: this.runtimeMode,
         backupTelemetry: (destinationPath) => this.telemetry.backup(destinationPath),
       })
       this.jobs.installAdmission(blockedByMaintenance)
@@ -1145,8 +1145,7 @@ export class KeikoApp {
       const address = server.server.address()
       this.gatewayPort = typeof address === 'object' && address ? address.port : port
       this.gatewayRuntime.write({
-        runtimeMode: this.desktopOwner ? 'desktop' : 'service',
-        ...(this.desktopOwner ? { desktopOwner: this.desktopOwner } : {}),
+        runtimeMode: this.runtimeMode,
         instanceId: this.instanceId,
         pid: process.pid,
         version: this.version,
@@ -1261,8 +1260,7 @@ export class KeikoApp {
   /** 返回可供 `/v1/gateway/status` 使用的非敏感状态快照。 */
   getGatewayStatus(): GatewayStatusResponse {
     return {
-      runtimeMode: this.desktopOwner ? 'desktop' : 'service',
-      ...(this.desktopOwner ? { desktopOwner: this.desktopOwner } : {}),
+      runtimeMode: this.runtimeMode,
       instanceId: this.instanceId,
       pid: process.pid,
       version: this.version,

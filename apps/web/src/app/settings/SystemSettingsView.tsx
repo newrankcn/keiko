@@ -25,6 +25,8 @@ import { EmptyState } from '../../ui/empty-state.js'
 import { VersionConflictBanner } from '../../ui/version-conflict-banner.js'
 import { GatewayAccessCard } from './GatewayAccessCard.js'
 import { GatewayRestartCard } from './GatewayRestartCard.js'
+import { getDesktopBridge } from '../../models/desktop/bridge.js'
+import { DesktopUpdateCard } from './DesktopUpdateCard.js'
 import { SYSTEM_UPDATE_HEADING_ID } from './settings-routes.js'
 import { SystemUpdateProgress } from './SystemUpdateProgress.js'
 import { SystemReleaseNotes } from './SystemReleaseNotes.js'
@@ -190,9 +192,8 @@ export function SystemSettingsView({
   const resultSourceLabel = sources.find((item) => item.value === resultSourceId)?.label ?? result?.registry
   const ResultIcon = result?.status === 'update_available' ? ArrowUpCircle : CheckCircle2
   const operation = status?.operation
-  const desktop = settings.product === 'desktop'
-  const previousDesktopFailure = desktop && status?.active === false && operation?.candidate?.manifest.kind === 'desktop' &&
-    (operation.state === 'failed' || operation.state === 'interrupted') && operation.targetVersion === settings.currentVersion
+  const desktopBridge = getDesktopBridge()
+  const desktop = Boolean(desktopBridge) || settings.product === 'desktop'
   const skipped = isSystemUpdateSkipped()
   const failure = error || state.error
   return (
@@ -208,18 +209,18 @@ export function SystemSettingsView({
               <div className="flex items-center gap-2">
                 <h2 id="system-auth-security-heading" className="text-[14px] font-semibold">登录与认证安全</h2>
                 {!authMode?.initialized ? (
-                  <Badge variant="secondary" className="text-[11px]">单机 Token 模式</Badge>
+                  <Badge variant="secondary" className="text-[11px]">待初始化管理员</Badge>
                 ) : authMode.allowGatewayTokenWebLogin ? (
-                  <Badge variant="secondary" className="text-[11px]">Web Token 登录已开启</Badge>
+                  <Badge variant="secondary" className="text-[11px]">应急 Token 登录已开启</Badge>
                 ) : (
                   <Badge variant="outline" className="gap-1 border-emerald-500/40 text-[11px] text-emerald-700 dark:text-emerald-400">
                     <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                    Web Token 登录已关闭
+                    仅账号密码登录
                   </Badge>
                 )}
               </div>
               <p className="text-[12px] leading-5 text-muted-foreground">
-                控制 Web 浏览器与非回环客户端是否允许使用 Gateway Token 登录；本机回环 CLI 与原生桌面宿主不受此限制。
+                Web 浏览器、Desktop 控制台与非回环客户端默认仅允许账号密码登录；本机回环 CLI 不受此限制。
               </p>
             </div>
             {!authMode?.initialized ? (
@@ -238,31 +239,31 @@ export function SystemSettingsView({
                 onClick={() => { setAuthSecurityError(''); setDisableDialogOpen(true) }}
               >
                 <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-                关闭 Web 端 Token 登录
+                关闭 Web 端应急 Token 登录
               </Button>
             ) : null}
           </div>
 
           {!authMode?.initialized ? (
             <p className="rounded-lg border border-border/80 bg-secondary/40 px-3.5 py-2.5 text-[12px] leading-5 text-muted-foreground">
-              当前实例尚未创建内置用户，仍仅支持通过 Gateway Token 登录。请先在「用户管理」中创建首个管理员账号，之后可在此关闭 Web 端 Token 登录入口。
+              当前实例尚未创建内置管理员账号。请先在「用户管理」中创建首个管理员账号。
             </p>
           ) : authMode.allowGatewayTokenWebLogin ? (
             <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3.5 py-3 text-[12px] leading-5 text-muted-foreground">
-              <p className="font-medium text-foreground">建议在团队共享或公网部署时关闭 Web 端 Gateway Token 登录</p>
+              <p className="font-medium text-foreground">当前已显式开启 Web 端应急 Gateway Token 登录</p>
               <p>
-                关闭后将立即生效并写入 <code className="font-mono text-foreground">keiko.json</code>，Web 登录页将隐藏 Token 切换入口，仅允许使用用户名和密码登录。
-                为防止误操作扩大暴露面，页面不提供重新开启按钮；应急场景下需由服务器管理员手动修改 <code className="font-mono text-foreground">keiko.json</code> 并重启 Gateway 恢复。
+                完成管理员密码重置等应急操作后，请立即点击右上角按钮关闭（会同步写入 <code className="font-mono text-foreground">keiko.json</code>），恢复仅允许用户名和密码登录。
+                后续如需再次应急恢复，须在宿主机手动修改 <code className="font-mono text-foreground">keiko.json</code> 为 <code className="font-mono text-foreground">true</code> 并重启 Gateway。
               </p>
             </div>
           ) : (
             <div className="space-y-2.5 rounded-lg border border-border/80 bg-secondary/40 px-3.5 py-3 text-[12px] leading-5 text-muted-foreground">
-              <p className="font-medium text-foreground">已仅允许账号密码登录（应急恢复指引）</p>
+              <p className="font-medium text-foreground">默认仅允许账号密码登录（应急恢复指引）</p>
               <p>
-                页面不支持在线重新开启 Web 端 Token 登录。如遇所有管理员忘记密码等应急情况，请在 Gateway 所在主机编辑
-                <code className="mx-1 font-mono text-foreground">&lt;dataRoot&gt;/keiko.json</code>，保留其他配置并将
+                页面不提供在线开启 Web 端 Token 登录入口。如遇所有管理员忘记密码等应急情况，请在 Gateway 所在主机编辑
+                <code className="mx-1 font-mono text-foreground">&lt;dataRoot&gt;/keiko.json</code>，保留其他配置并显式设置
                 <code className="mx-1 font-mono text-foreground">gateway.auth.allowGatewayTokenWebLogin</code>
-                改为 <code className="font-mono text-foreground">true</code>（或删除该字段），然后重启 Gateway（如 <code className="font-mono text-foreground">keiko gateway restart</code>）：
+                为 <code className="font-mono text-foreground">true</code>，然后重启 Gateway（如 <code className="font-mono text-foreground">keiko gateway restart</code>）；恢复完成后可在此在线关闭，或删除该字段并重启以回到默认关闭状态：
               </p>
               <pre className="overflow-x-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-[11px] leading-5 text-foreground">
                 {EMERGENCY_TOKEN_RECOVERY_SNIPPET}
@@ -272,6 +273,9 @@ export function SystemSettingsView({
         </section>
         {networkAccess}
         {restart}
+        {desktopBridge ? (
+          <DesktopUpdateCard headingId={SYSTEM_UPDATE_HEADING_ID} />
+        ) : (
         <section className="space-y-5 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-keiko-sm)]" aria-labelledby={SYSTEM_UPDATE_HEADING_ID}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 id={SYSTEM_UPDATE_HEADING_ID} ref={updateHeading} tabIndex={-1} className="scroll-mt-4 text-[14px] font-semibold">版本与更新</h2>
@@ -362,23 +366,18 @@ export function SystemSettingsView({
                 operation?.state === 'succeeded' ? '最近一次更新成功' : operation?.state === 'interrupted' ? '最近一次更新中断，请确认实际版本' : '最近一次更新失败'}
             </p>
             {operation && <p className="text-muted-foreground">开始时间：<time dateTime={operation.startedAt}>{new Date(operation.startedAt).toLocaleString()}</time>；目标版本：<span className="font-mono">{operation.targetVersion}</span></p>}
-            {previousDesktopFailure && <p className="text-muted-foreground">当前应用已运行 {settings.currentVersion}，这条提示是此前更新操作的失败记录。</p>}
             {operation && <SystemUpdateProgress operation={operation}
-              desktop={operation.candidate ? operation.candidate.manifest.kind === 'desktop' : desktop}
+              desktop={false}
               active={Boolean(status?.active && operation.state === 'running')} connectionLost={state.connectionLost} />}
             {operation?.error && <p className="break-words text-destructive">{operation.error.message}</p>}
             {operation?.result && <p className="text-muted-foreground">
-              {operation.candidate?.manifest.kind === 'desktop' ? `应用版本：${operation.result.targetVersion ?? '未知'}` :
-                `CLI：${operation.result.cliVersion ?? '未知'}；Gateway 运行版本：${operation.result.gateway.runningVersion ?? '未知'}`}</p>}
+              {`CLI：${operation.result.cliVersion ?? '未知'}；Gateway 运行版本：${operation.result.gateway.runningVersion ?? '未知'}`}</p>}
             {operation && (operation.error || state.connectionLost) && <p className="text-muted-foreground">详细诊断位于 Gateway 设备的 runtime/update-runner/{operation.id}/update.log。</p>}
-            {operation?.candidate?.manifest.kind === 'desktop' && operation.error && !previousDesktopFailure && <p className="text-muted-foreground">完整恢复入口保留在同一操作目录的 resume.sh（macOS）或 resume.ps1（Windows），须由原安装账号执行。</p>}
-            <p className="text-muted-foreground">{desktop ? status?.active || state.connectionLost
-              ? '关闭页面不会取消更新。更新完成后应用会自动重新打开。'
-              : '更新记录在重启后保留，当前运行版本以上方显示为准。'
-              : '关闭页面不会取消更新。候选运行前失败可恢复原服务；新版本运行后不会自动降级数据库或启动不兼容的旧程序。'}</p>
+            <p className="text-muted-foreground">关闭页面不会取消更新。候选运行前失败可恢复原服务；新版本运行后不会自动降级数据库或启动不兼容的旧程序。</p>
           </div>}
         </section>
-        <div className="space-y-1.5 px-1 text-[12px] text-muted-foreground"><p>当前检查源</p><p className="break-all font-mono">{settings.registry}</p></div>
+        )}
+        {!desktopBridge && <div className="space-y-1.5 px-1 text-[12px] text-muted-foreground"><p>当前检查源</p><p className="break-all font-mono">{settings.registry}</p></div>}
       </div>
 
       <Dialog open={updateConfirmOpen} onOpenChange={(open) => { if (!state.submitting) setUpdateConfirmOpen(open) }}>
@@ -448,16 +447,16 @@ export function SystemSettingsView({
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <ShieldAlert className="h-4 w-4 text-destructive" aria-hidden="true" />
-              确认关闭 Web 端 Gateway Token 登录？
+              确认关闭 Web 端应急 Gateway Token 登录？
             </DialogTitle>
             <DialogDescription>
-              关闭后立即生效并持久化至 keiko.json，所有 Web 浏览器及非回环连接将只能使用账号密码登录。
+              关闭后立即生效并持久化至 keiko.json，所有 Web 浏览器、Desktop 控制台及非回环连接将只能使用账号密码登录。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 text-[13px] leading-6 text-muted-foreground">
             <ul className="list-disc space-y-1 pl-5">
-              <li>本机回环的 CLI 命令与原生桌面客户端不受影响。</li>
-              <li>页面不提供重新开启入口；如需应急恢复，须在服务器修改 <code className="font-mono text-foreground">keiko.json</code> 中的 <code className="font-mono text-foreground">gateway.auth.allowGatewayTokenWebLogin</code> 为 <code className="font-mono text-foreground">true</code> 并重启 Gateway。</li>
+              <li>本机回环的 CLI 命令不受影响。</li>
+              <li>页面不提供重新开启入口；如需再次应急恢复，须在宿主机将 <code className="font-mono text-foreground">keiko.json</code> 中的 <code className="font-mono text-foreground">gateway.auth.allowGatewayTokenWebLogin</code> 显式设为 <code className="font-mono text-foreground">true</code> 并重启 Gateway。</li>
             </ul>
             {principal?.kind === 'gateway-token' && (
               <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-[12px] leading-5 text-destructive" role="alert">

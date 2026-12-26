@@ -62,7 +62,7 @@ export function readUpdateOperation(dataRoot: string): KeikoUpdateOperation | nu
   } catch { throw updateError('KEIKO_UPDATE_STATE_INVALID', '更新记录的目标版本无效。') }
   if (value.candidate && (!isKeikoDistributionManifest(value.candidate.manifest) ||
       value.candidate.source !== value.registry || value.candidate.channel !== value.channel ||
-      (value.candidate.manifest.kind === 'service' ? value.candidate.manifest.serviceVersion : value.candidate.manifest.appVersion) !== value.targetVersion ||
+      value.candidate.manifest.serviceVersion !== value.targetVersion ||
       !/^[a-f0-9]{64}$/.test(value.candidate.manifestSha256))) {
     throw updateError('KEIKO_UPDATE_STATE_INVALID', '更新记录的完整候选身份无效。')
   }

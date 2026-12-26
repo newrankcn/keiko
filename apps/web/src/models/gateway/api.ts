@@ -184,9 +184,6 @@ let gatewayUserId: string | undefined
 let gatewaySessionExpiresAt: string | undefined
 // 认证凭据或有效期变更通知；续期调度器依赖它在登录、续签、跨标签页同步与清理后重排定时器。
 const gatewaySessionListeners = new Set<() => void>()
-// 页面初始化即从地址栏移除一次性授权码；StrictMode 的重复挂载共用一次兑换。
-const desktopAuthorizationCode = takeDesktopAuthorizationCode()
-let desktopConnection: Promise<void> | undefined
 
 /** 清理当前连接凭据的选项。 */
 export interface ClearGatewayTokenOptions {
@@ -261,20 +258,6 @@ export const gatewayClient = new KeikoGatewayClient({
   credentialProvider: { getGatewayToken: () => gatewayToken },
   clientId: 'web',
 })
-
-/** 恢复桌面发起的单次授权；只向当前页面对应的同源 Gateway 兑换，不转交给覆盖配置中的其他地址。 */
-export function restoreDesktopGatewayConnection(): Promise<void> {
-  return desktopConnection ??= (async () => {
-    if (!desktopAuthorizationCode) return
-    const target = new URL(gatewayAddress)
-    if (window.location.protocol !== 'http:' || target.origin !== window.location.origin ||
-        normalizeGatewayBasePath(target.pathname) !== webBasePath) {
-      throw new Error('桌面自动连接必须使用当前页面的本机 Gateway。')
-    }
-    const credential = await gatewayClient.redeemBrowserAuthorization({ code: desktopAuthorizationCode })
-    await connectGateway(credential.token)
-  })()
-}
 
 /** 读取内存中的当前 Token；未注入或尚未连接时返回 undefined。 */
 export function getGatewayToken(): string | undefined {
@@ -360,7 +343,7 @@ export function hasPersistentAuth(): boolean {
 
 /**
  * 按持久 instanceId 从本地存储载入登录凭据到内存。
- * 若服务端已启用用户管理并关闭 Web 端 Gateway Token 登录，遇到本地 gateway-token 会立即移除并返回 false。
+ * 当实例尚未初始化或服务端未开启 Web 端应急 Gateway Token 登录时，自动移除本地残留的 gateway-token 并返回 false。
  */
 export function activateStoredAuth(instanceId: string | undefined, mode?: AuthModeResponse): boolean {
   const normalizedId = normalizeToken(instanceId)
@@ -368,7 +351,7 @@ export function activateStoredAuth(instanceId: string | undefined, mode?: AuthMo
   const stored = readStoredAuth(normalizedId)
   if (!stored) return false
 
-  if (stored.kind === 'gateway-token' && mode?.initialized && mode.allowGatewayTokenWebLogin === false) {
+  if (stored.kind === 'gateway-token' && mode && (!mode.initialized || !mode.allowGatewayTokenWebLogin)) {
     clearStoredAuth(normalizedId, { expectedKind: 'gateway-token' })
     return false
   }
@@ -603,16 +586,6 @@ export function isGatewayPermissionError(error: unknown): boolean {
     error.code === GATEWAY_ERROR_CODES.PERMISSION_DENIED ||
     (error.status === 403 && error.code !== 'FORBIDDEN_CORS')
   )
-}
-
-/** fragment 不发送给服务器；读取后立即移除，刷新、路由跳转或退出连接均不重用授权码。 */
-function takeDesktopAuthorizationCode(): string | undefined {
-  const address = new URL(window.location.href)
-  if (!address.hash.startsWith('#keiko_pair=')) return undefined
-  const code = address.hash.slice('#keiko_pair='.length)
-  address.hash = ''
-  window.history.replaceState(window.history.state, '', address)
-  return /^[A-Za-z0-9_-]{43}$/.test(code) ? code : undefined
 }
 
 function clearLogoutMarkers(): void {
@@ -1187,7 +1160,7 @@ export async function getAuthMode(signal?: AbortSignal): Promise<AuthModeRespons
     return await gatewayClient.getAuthMode(signal)
   } catch (error) {
     if (error instanceof GatewayConnectionError && error.status === 404) {
-      return { initialized: false, allowGatewayTokenWebLogin: true }
+      return { initialized: false, allowGatewayTokenWebLogin: false }
     }
     throw error
   }
@@ -1213,9 +1186,13 @@ export async function loginWithPassword(input: LoginInput, signal?: AbortSignal)
   return result
 }
 
-/** 创建首个管理员；手填的 Token 仅用于本次请求，成功后只保存新管理员的 JWT。 */
+/** 创建首个管理员；默认免凭据提交，仅在显式提供 token 时附加 Authorization，成功后只保存新管理员的 JWT。 */
 export async function bootstrapAdminAccount(input: BootstrapAdminInput, token?: string): Promise<LoginResponse> {
-  const client = token ? new KeikoGatewayClient({ baseUrl: gatewayBaseUrl, token, clientId: 'web' }) : gatewayClient
+  const client = new KeikoGatewayClient({
+    baseUrl: gatewayBaseUrl,
+    ...(token ? { token } : {}),
+    clientId: 'web',
+  })
   const result = await client.bootstrapAdmin(input)
   const normalizedToken = result.token.trim()
   let targetInstanceId = gatewayInstanceId ?? pendingAuthInstanceId

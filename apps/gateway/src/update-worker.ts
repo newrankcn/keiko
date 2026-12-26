@@ -15,13 +15,13 @@ async function main(argv = process.argv.slice(2)): Promise<number> {
     return 1
   }
   const command = argv[0]
-  if (command === '__web-update-run' || command === '__desktop-update-resume') {
+  if (command === '__web-update-run') {
     if (argv.length !== 3) {
       console.error('Keiko: 无效的独立更新协调器参数。')
       return 1
     }
     try {
-      return await runWebUpdateWorker(argv[1]!, argv[2]!, command === '__desktop-update-resume')
+      return await runWebUpdateWorker(argv[1]!, argv[2]!)
     } catch (error) {
       const reason = error instanceof Error ? error.message : '更新入口失败。'
       console.error(redactSensitiveText('Keiko: ' + reason))

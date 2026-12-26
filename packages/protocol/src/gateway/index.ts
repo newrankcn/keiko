@@ -559,7 +559,6 @@ export type SessionMessageView = import('../domain/session.js').Message & {
 export interface GatewayRuntimeMetadata {
   /** 生命周期归属由启动入口注入，缺省历史记录按 service 处理。 */
   runtimeMode?: 'service' | 'desktop'
-  desktopOwner?: import('./desktop.js').KeikoDesktopOwner
   /** 数据目录的持久实例标识；首次启动生成 16 个 URL 安全随机字符，重启和迁移保持不变。 */
   instanceId: string
   /** Gateway 进程 ID。 */

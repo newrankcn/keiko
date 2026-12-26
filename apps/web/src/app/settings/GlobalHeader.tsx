@@ -59,12 +59,12 @@ export function GlobalHeader({
   isModelProviderView = false,
   isMcpView = false,
 }: GlobalHeaderProps) {
-  const { authMode, principal } = useAuth()
+  const { principal } = useAuth()
   const [changePasswordOpen, setChangePasswordOpen] = useState(false)
-  const displayMeta = principal ? getPrincipalDisplayMeta(principal, authMode?.initialized) : null
+  const displayMeta = principal ? getPrincipalDisplayMeta(principal) : null
 
   return (
-    <header className="h-[48px] border-b border-border bg-card px-4 flex items-center justify-between select-none shrink-0 z-20">
+    <header className="desktop-drag-region desktop-mac-left-inset desktop-win-right-inset h-[48px] border-b border-border bg-card px-4 flex items-center justify-between select-none shrink-0 z-20">
       {/* 左侧：抽屉触发与 Keiko 品牌 */}
       <div className="flex items-center gap-3">
         {showSessionDrawerTrigger && (
@@ -193,9 +193,7 @@ export function GlobalHeader({
                 <div className="mt-0.5 text-xs font-mono text-muted-foreground truncate">
                   {principal.kind === 'user'
                     ? `${principal.userId} (@${principal.username})`
-                    : authMode && !authMode.initialized
-                      ? 'Gateway Token · 未启用多用户'
-                      : 'Gateway Token 超级凭据'}
+                    : '应急管理员凭据'}
                 </div>
                 {principal.roles.length > 0 && (
                   <div className="mt-1.5 flex flex-wrap gap-1">

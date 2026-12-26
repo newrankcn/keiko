@@ -15,7 +15,6 @@ import { currentServiceBundle } from './service-bundle.js'
 import { currentServiceInstallation } from './service-installation.js'
 import { DEFAULT_DISTRIBUTION_SOURCE, selectDistribution } from './distribution-client.js'
 import { normalizeUpdateRegistry } from './update-support.js'
-import { currentDesktopBundle } from './desktop-bundle.js'
 import { hashCanonicalRevision } from './settings-manager.js'
 import { resourceVersionConflict } from '../transport/http/concurrency.js'
 
@@ -23,8 +22,12 @@ import { resourceVersionConflict } from '../transport/http/concurrency.js'
 export class SystemSettingsService {
   private readonly preferencesFile: string
 
-  constructor(dataRoot: string, private readonly currentVersion: string) {
-    this.preferencesFile = path.join(dataRoot, currentDesktopBundle() ? 'config/desktop-update.json' : 'config/update.json')
+  constructor(
+    dataRoot: string,
+    private readonly currentVersion: string,
+    private readonly runtimeMode: 'service' | 'desktop' = 'service',
+  ) {
+    this.preferencesFile = path.join(dataRoot, 'config/update.json')
   }
 
   /** 只继承已有通道；更新源采用显式环境或 OSS，避免旧 npm 偏好继续影响检查。 */
@@ -78,19 +81,20 @@ export class SystemSettingsService {
   }
 
   private resolveSnapshot(preferences: ReturnType<typeof readUpdatePreferences>): Omit<SystemSettings, 'revision'> {
-    const desktop = currentDesktopBundle()
-    if (desktop) {
-      const registry = preferences?.source ? KEIKO_DISTRIBUTION_SOURCES[preferences.source] : desktop.source
+    if (this.runtimeMode === 'desktop') {
+      const preferred = preferences?.source ? KEIKO_DISTRIBUTION_SOURCES[preferences.source] : undefined
+      const registry = directRegistry(environmentDistributionSource() ?? preferred ?? DEFAULT_DISTRIBUTION_SOURCE)
       const source = identifyKeikoDistributionSource(registry)
+      const target = KEIKO_DISTRIBUTION_TARGETS.find((value) => value === `${process.platform}-${process.arch}`)
       return {
-        channel: preferences?.channel ?? desktop.channel,
-        currentVersion: desktop.appVersion,
+        channel: preferences?.channel ?? 'stable',
+        currentVersion: this.currentVersion,
         currentServiceVersion: this.currentVersion,
         registry,
         ...(source ? { source } : {}),
         sourceType: 'oss-distribution',
         product: 'desktop',
-        target: desktop.target,
+        ...(target ? { target } : {}),
       }
     }
     const bundle = currentServiceBundle()
@@ -136,12 +140,14 @@ export class SystemSettingsService {
     const signal = interrupted ? AbortSignal.any([timeout, interrupted]) : timeout
     try {
       signal.throwIfAborted()
+      if (settings.product === 'desktop') return { ...settings, latestVersion: settings.currentVersion,
+        status: 'manual_update', checkedAt: new Date().toISOString(), reason: '桌面应用更新由 Keiko Desktop 客户端原生更新器管理。' }
       if (settings.sourceType === 'npm') return { ...settings, latestVersion: settings.currentVersion,
         status: 'manual_update', checkedAt: new Date().toISOString(), reason: '当前为普通 npm 或源码安装。请在终端显式停机后使用原 npm 仓库升级；页面不会转换安装来源。' }
       compareVersions(settings.currentVersion, settings.currentVersion)
-      const candidate = await selectDistribution(settings.registry, settings.product ?? 'service', settings.target!, { channel: settings.channel, signal })
+      const candidate = await selectDistribution(settings.registry, 'service', settings.target!, { channel: settings.channel, signal })
       signal.throwIfAborted()
-      const latestVersion = settings.product === 'desktop' ? candidate.manifest.appVersion! : candidate.manifest.serviceVersion
+      const latestVersion = candidate.manifest.serviceVersion
       const result = { ...settings, latestVersion, checkedAt: new Date().toISOString(),
         ...(candidate.manifest.releaseNotes ? { releaseNotes: candidate.manifest.releaseNotes } : {}) }
       if (settings.sourceType === 'legacy-oss') return { ...result, status: 'manual_update',

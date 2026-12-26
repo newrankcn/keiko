@@ -22,7 +22,7 @@ import {
   SettingsManager,
 } from './infrastructure/index.js'
 import { runGatewayProcess } from './infrastructure/gateway-lifecycle.js'
-import { currentServiceBundle } from './infrastructure/service-bundle.js'
+import { currentServiceBundle, isEmbeddedDesktopServiceBundle } from './infrastructure/service-bundle.js'
 import { prepareGatewayResources } from './infrastructure/gateway-resources.js'
 import { runServiceBundleInstall, runServiceBundleUpdate } from './infrastructure/service-distribution-cli.js'
 import { runServiceInspect } from './infrastructure/service-install-transaction.js'
@@ -38,12 +38,8 @@ import { discoverGatewayService, defaultGatewayServiceScope, ensureGatewayServic
 import { runGatewayCommand } from './infrastructure/gateway-command.js'
 import { linkDirectCommand, resolveDirectInstallation } from './infrastructure/direct-installation.js'
 import { runDesktopGateway } from './infrastructure/desktop-gateway.js'
-import { currentDesktopBundle } from './infrastructure/desktop-bundle.js'
-import { desktopConsoleConnection, desktopLaunchContext } from './infrastructure/desktop-context.js'
-import { updateProcessIdentity } from './infrastructure/web-update-state.js'
 import { redactSensitiveText } from './infrastructure/file-logger.js'
 import { runServiceBundleUninstall, runServiceUninstallWorker } from './infrastructure/service-uninstall.js'
-import { recordDesktopTreeExit } from './infrastructure/desktop-stop.js'
 
 interface GatewayCliOptions {
   command: 'prepare' | 'install' | 'start' | 'stop' | 'restart' | 'status' | 'uninstall' | 'run'
@@ -141,45 +137,6 @@ export async function runGatewayCli(argv = process.argv.slice(2)): Promise<numbe
       if (argv.length !== 2) throw cliError('无效的完整卸载协调器参数。')
       return await runServiceUninstallWorker(argv[1]!)
     }
-    if (argv[0] === '__desktop-process') {
-      if (!currentDesktopBundle() || argv.length !== 2 || !/^[1-9]\d*$/.test(argv[1]!)) throw cliError('无效的桌面进程身份查询。')
-      console.log(JSON.stringify(updateProcessIdentity(Number(argv[1]))))
-      return 0
-    }
-    if (argv[0] === '__desktop-stopped') {
-      if (argv.length !== 6 || argv[5] !== '--json' || !['true', 'false'].includes(argv[3]!) ||
-          !(argv[4] === 'null' || /^\d{1,10}$/.test(argv[4]!))) throw cliError('无效的桌面退出交接参数。')
-      recordDesktopTreeExit(argv[1]!, JSON.parse(argv[2]!), argv[3] === 'true', argv[4] === 'null' ? null : Number(argv[4]))
-      console.log(JSON.stringify({ ok: true }))
-      return 0
-    }
-    if (argv[0] === '__desktop-context' || argv[0] === '__desktop-external-credential' || argv[0] === '__desktop-console') {
-      const options: { dataRoot?: string; hostPid?: number; guardianPid?: number } = {}
-      for (let index = 1; index < argv.length; index++) {
-        if (argv[index] === '--json') continue
-        const option = argv[index]
-        const value = argv[++index]
-        if (!value || value.startsWith('--')) throw cliError('桌面准备选项缺少值。')
-        if (option === '--data-root') options.dataRoot = value
-        else if ((option === '--host-pid' || option === '--guardian-pid') && /^[1-9]\d*$/.test(value)) {
-          if (option === '--host-pid') options.hostPid = Number(value)
-          else options.guardianPid = Number(value)
-        } else throw cliError('未知桌面准备选项。')
-      }
-      const context = await desktopLaunchContext(options)
-      if (argv[0] === '__desktop-console') {
-        console.log(JSON.stringify(await desktopConsoleConnection(context)))
-      } else if (argv[0] === '__desktop-external-credential') {
-        if (!context.existing) throw cliError('已连接的外部服务不再可核验。')
-        const token = new GatewayCredentialStore(path.join(context.dataRoot, 'config', GATEWAY_TOKEN_FILE_NAME)).read()
-        if (!token) throw cliError('外部实例的连接凭据不可用。')
-        const { gateway, process: gatewayProcess } = context.existing
-        console.log(JSON.stringify({ token, instanceId: gateway.instanceId, pid: gateway.pid,
-          startedAt: gateway.startedAt, processFingerprint: gatewayProcess.fingerprint,
-        } satisfies import('@keiko/protocol/gateway').KeikoDesktopExternalCredential))
-      } else console.log(JSON.stringify(context))
-      return 0
-    }
     if (argv[0] === '__desktop-gateway') {
       if (argv.length !== 1) throw cliError('桌面 Gateway 不接受公开命令参数。')
       return await runDesktopGateway()
@@ -198,11 +155,11 @@ export async function runGatewayCli(argv = process.argv.slice(2)): Promise<numbe
       const { runGatewayRestartWorker } = await import('./infrastructure/gateway-restart.js')
       return await runGatewayRestartWorker(argv[1]!, argv[2]!)
     }
-    if (argv[0] === '__web-update-run' || argv[0] === '__desktop-update-resume') {
+    if (argv[0] === '__web-update-run') {
       if ((!isSea() && !currentServiceBundle()) || argv.length !== 3) throw cliError('Invalid internal update worker arguments')
       // 专用一次性进程在结果收尾后明确退出，不让意外残留的流句柄延长生命周期。
       let exitCode = 1
-      try { exitCode = await runWebUpdateWorker(argv[1]!, argv[2]!, argv[0] === '__desktop-update-resume') }
+      try { exitCode = await runWebUpdateWorker(argv[1]!, argv[2]!) }
       catch (error) {
         const reason = error instanceof Error ? error.message : '更新入口失败。'
         console.error(redactSensitiveText('Keiko: ' + reason))
@@ -222,7 +179,7 @@ export async function runGatewayCli(argv = process.argv.slice(2)): Promise<numbe
     }
 
     let options = parseGatewayCliOptions(argv)
-    if (currentDesktopBundle()) throw cliError('桌面随附 CLI 不提供系统服务注册或前台启动，请通过 Keiko 应用管理它拥有的 Gateway。')
+    if (isEmbeddedDesktopServiceBundle()) throw cliError('桌面随附 CLI 不提供系统服务注册或前台启动，请通过 Keiko 应用管理它拥有的 Gateway。')
     if (['install', 'start', 'restart', 'run'].includes(options.command)) {
       const bundle = currentServiceBundle()
       if (bundle && path.basename(path.dirname(bundle.root)) === 'releases') assertServiceNotUninstalling(path.dirname(path.dirname(bundle.root)))

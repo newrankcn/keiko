@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { isSea } from 'node:sea'
-import type { ApplyKeikoUpdateInput, KeikoDesktopInstallation, KeikoUpdateActiveWorkSummary, KeikoUpdateStatus } from '@keiko/protocol/gateway'
+import type { ApplyKeikoUpdateInput, KeikoUpdateActiveWorkSummary, KeikoUpdateStatus } from '@keiko/protocol/gateway'
 import type { SystemSettingsService } from './system-settings-service.js'
 import { GatewayServiceManager } from './service-manager/index.js'
 import { discoverGatewayService } from './service-manager/discovery.js'
@@ -14,8 +14,6 @@ import { updateError } from './update-error.js'
 import { createServiceInstallationMaintenanceCheck, currentServiceInstallation, serviceReleaseDirectory } from './service-installation.js'
 import { currentServiceBundle, verifyServiceBundleDirectory } from './service-bundle.js'
 import { stageUpdateWorkerArtifact } from './update-worker-artifact.js'
-import { currentDesktopBundle } from './desktop-bundle.js'
-import { captureDesktopInstallation, desktopUpdateMaintenanceActive } from './desktop-update-state.js'
 import { assertGatewayCommandPermission } from './gateway-command.js'
 
 /** 在线更新与宿主执行生命周期的协同钩子；均由 KeikoApp 显式注入。 */
@@ -43,7 +41,8 @@ export class WebUpdateService {
 
   constructor(private readonly dataRoot: string, private readonly currentVersion: string,
     private readonly settings: SystemSettingsService, private readonly assertIdle: () => Promise<void>,
-    private readonly hooks?: WebUpdateLifecycleHooks) {
+    private readonly hooks?: WebUpdateLifecycleHooks,
+    private readonly runtimeMode: 'service' | 'desktop' = 'service') {
     try {
       const operation = readUpdateOperation(dataRoot)
       this.blocked = Boolean(operation && (operation.state === 'running' || operation.pendingSpawns.length ||
@@ -52,7 +51,7 @@ export class WebUpdateService {
   }
 
   /** 所有新任务和 HTTP 写入口共享本门禁；读取和收尾继续开放。 */
-  isBlocked(): boolean { return this.blocked || this.serviceMaintenanceActive() || desktopUpdateMaintenanceActive(this.dataRoot) }
+  isBlocked(): boolean { return this.blocked || this.serviceMaintenanceActive() }
 
   /** 提交预检也占用维护入口，避免在关业务门禁前同时受理重启。 */
   isApplying(): boolean { return this.submitting || this.isBlocked() }
@@ -87,7 +86,7 @@ export class WebUpdateService {
       if (status.operation?.idempotencyKey === idempotencyKey) return status
       if (status.active || this.blocked) throw updateError('KEIKO_UPDATE_BUSY', '上一次更新进程尚未完全退出。')
       if (!status.supported) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', status.reason ?? '请使用终端更新。')
-      const { systemTask, desktopInstallation } = await this.assertSupported()
+      const { systemTask } = await this.assertSupported()
       this.blocked = true
       let stagedTask: WebUpdateTask | undefined
       try {
@@ -111,16 +110,11 @@ export class WebUpdateService {
         const artifact = path.join(task.directory, 'artifact')
         const bundle = currentServiceBundle()
         if (!bundle) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '页面更新仅接受完整包安装。')
-        if (desktopInstallation) {
-          if (settings.candidate.manifest.kind !== 'desktop') throw updateError('KEIKO_UPDATE_TARGET_CHANGED', '桌面运行只能接受完整应用候选。')
-          writeUpdateJson(path.join(task.directory, 'desktop-installation.json'), desktopInstallation)
-        } else {
-          const installation = currentServiceInstallation()
-          if (!installation || !settings.candidate) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '完整服务安装归属不可确认。')
-          verifyServiceBundleDirectory(bundle.root, installation.current.manifest)
-          writeUpdateJson(path.join(task.directory, 'installation.json'), installation)
-        }
-        const { command, windowsLauncher } = await stageUpdateWorkerArtifact(bundle, artifact, desktopInstallation?.bundle.appVersion)
+        const installation = currentServiceInstallation()
+        if (!installation || !settings.candidate) throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '完整服务安装归属不可确认。')
+        verifyServiceBundleDirectory(bundle.root, installation.current.manifest)
+        writeUpdateJson(path.join(task.directory, 'installation.json'), installation)
+        const { command, windowsLauncher } = await stageUpdateWorkerArtifact(bundle, artifact)
         // 系统任务具有独立环境；只传递 registry 所需的私有临时上下文，执行器读后立即删除。
         writeUpdateJson(path.join(task.directory, 'context.json'), Object.fromEntries(
           DISTRIBUTION_ENVIRONMENT_KEYS.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key]]]),
@@ -190,8 +184,7 @@ export class WebUpdateService {
           })
         }
       }
-      const desktopNeedsRecovery = operation.candidate?.manifest.kind === 'desktop' && operation.state !== 'succeeded'
-      if (!this.blocked && !desktopNeedsRecovery && !this.cleaned.has(operation.id)) {
+      if (!this.blocked && !this.cleaned.has(operation.id)) {
         try { await task.cleanup(); this.cleaned.add(operation.id) } catch { /* 任务不自动重试，保留定义及日志供后续清理。 */ }
       }
     } else this.blocked = this.submitting && this.blocked
@@ -216,11 +209,9 @@ export class WebUpdateService {
     }
   }
 
-  private async assertSupported(): Promise<{ systemTask: boolean; desktopInstallation?: KeikoDesktopInstallation }> {
-    if (currentDesktopBundle()) {
-      const desktopInstallation = await captureDesktopInstallation(this.dataRoot)
-      await WebUpdateTask.assertAvailable()
-      return { systemTask: false, desktopInstallation }
+  private async assertSupported(): Promise<{ systemTask: boolean }> {
+    if (this.runtimeMode === 'desktop') {
+      throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '桌面应用更新由 Keiko Desktop 客户端原生更新器管理。')
     }
     const bundle = currentServiceBundle()
     if (bundle) {

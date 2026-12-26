@@ -35,6 +35,7 @@
     "version:sync": "node scripts/release/version.mjs sync",
     "keiko": "node apps/gateway/dist/cli.js",
     "dev": "pnpm --filter keiko... --filter @keiko/web... build && node scripts/dev.mjs",
+    "dev:desktop": "pnpm --filter keiko... --filter @keiko/web... --filter @keiko/desktop... build && pnpm --filter @keiko/desktop start:dev",
     "native:pack": "node scripts/native/pack.mjs",
     "native:pack:all": "node scripts/native/pack.mjs --all",
     "native:check": "node scripts/native/check-package.mjs --all",

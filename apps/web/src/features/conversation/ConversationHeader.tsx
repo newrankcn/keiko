@@ -16,21 +16,25 @@ import { SessionActionsMenu } from './SessionActionsMenu.js'
 export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, activeRun, effectiveProject, onRename,
   handleResumeRun, isGatewayHealthy, prepareGatewayAndInitialize, isRunActive, contextWindow, handleRefreshGateway,
   isRefreshing, onOpenPlans, fileManagerAvailable, gitAvailable, browserAvailable, terminalOpen, onToggleTerminal,
-  rightSidebarOpen, activeBuiltinPage, onToggleBuiltinTab, onToggleDetails }: {
+  rightSidebarOpen, rightSidebarDocked = false, activeBuiltinPage, onToggleBuiltinTab, onToggleDetails }: {
   isNarrow: boolean; onOpenSidebar: () => void; currentSession: Session | null; activeRun: Run | null; effectiveProject?: Project
   onRename: (id: string, title: string | null) => Promise<void>; handleResumeRun: () => void
   isGatewayHealthy: boolean; prepareGatewayAndInitialize: () => void; isRunActive: boolean; contextWindow?: number
   handleRefreshGateway: () => void; isRefreshing: boolean; onOpenPlans: () => void; fileManagerAvailable: boolean; gitAvailable: boolean
   browserAvailable: boolean
   terminalOpen: boolean; onToggleTerminal?: () => void
-  rightSidebarOpen: boolean; activeBuiltinPage: BuiltinSidebarPageId | null
+  rightSidebarOpen: boolean; rightSidebarDocked?: boolean; activeBuiltinPage: BuiltinSidebarPageId | null
   onToggleBuiltinTab: (pageId: BuiltinSidebarPageId) => void; onToggleDetails: () => void
 }) {
   const [isEditingTitle, setIsEditingTitle] = useState(false)
   const [editedTitle, setEditedTitle] = useState('')
   useEffect(() => { setIsEditingTitle(false) }, [currentSession?.id])
   return (
-  <header className="h-[48px] border-b border-border/60 bg-background/85 backdrop-blur-md px-4 flex items-center justify-between select-none shrink-0 z-10">
+  <header
+    className={`desktop-drag-region h-[48px] border-b border-border/60 bg-background/85 backdrop-blur-md px-4 flex items-center justify-between select-none shrink-0 z-10 ${
+      isNarrow ? 'desktop-mac-left-inset' : ''
+    } ${rightSidebarDocked ? '' : 'desktop-win-right-inset'}`}
+  >
     {/* 左侧：移动端侧栏抽屉开关 + 会话标题 (支持行内重命名) + 活跃任务状态与快捷中止/恢复 */}
     <div className="flex items-center gap-2 min-w-0 flex-1">
       {isNarrow && (
@@ -45,7 +49,7 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ac
       )}
 
       {currentSession ? (
-        <div className="flex items-center gap-2 min-w-0 group/title">
+        <div data-desktop-no-drag className="flex items-center gap-2 min-w-0 group/title">
           {isEditingTitle ? (
             <form
               onSubmit={(e) => {

@@ -23,17 +23,19 @@ describe('首个管理员账号初始化', () => {
     vi.resetModules()
   })
 
-  it('未连接时先展示账号和密码，不要求预先验证 Token', async () => {
+  it('仅展示创建管理员表单，不展示 Gateway Token 输入或单机模式跳过入口', async () => {
     await setupBrowser()
     const { SetupPage } = await import('../src/app/setup/SetupPage.js')
     const page = createElement(SetupPage, {
-      connected: false, onCompleted: vi.fn(), onSkipped: vi.fn(), onAlreadyInitialized: vi.fn(),
+      onCompleted: vi.fn(), onAlreadyInitialized: vi.fn(),
     })
     const html = renderToStaticMarkup(createElement(MemoryRouter, { initialEntries: ['/setup'] }, page))
     expect(html).toContain('管理员用户名')
     expect(html).toContain('登录密码')
     expect(html).toContain('创建管理员并进入')
     expect(html).not.toContain('Gateway Token')
+    expect(html).not.toContain('以单机模式继续')
+    expect(html).not.toContain('改为直接打开连接登录页')
   })
 
   it.each([false, true])('本机直连或按需补充远程授权后仅保存账号 JWT（远程：%s）', async remote => {

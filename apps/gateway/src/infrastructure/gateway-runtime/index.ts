@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { GATEWAY_ERROR_CODES, isKeikoDesktopOwner, normalizeGatewayBasePath } from '@keiko/protocol/gateway'
+import { GATEWAY_ERROR_CODES, normalizeGatewayBasePath } from '@keiko/protocol/gateway'
 import type { GatewayRuntimeMetadata } from '@keiko/protocol/gateway'
 
 /** Gateway 运行时元数据文件名。 */
@@ -135,9 +135,7 @@ function isGatewayRuntimeMetadata(value: unknown): value is GatewayRuntimeMetada
   // 运行记录只接受规范化前缀；旧记录缺省仍兼容根路径，损坏记录不能改变管理命令目标。
   if (metadata.basePath !== undefined && normalizeGatewayBasePath(metadata.basePath) !== metadata.basePath) return false
   return (
-    (metadata.runtimeMode === undefined || metadata.runtimeMode === 'service' ||
-      metadata.runtimeMode === 'desktop' && isKeikoDesktopOwner(metadata.desktopOwner)) &&
-    (metadata.runtimeMode === 'desktop' || metadata.desktopOwner === undefined) &&
+    (metadata.runtimeMode === undefined || metadata.runtimeMode === 'service' || metadata.runtimeMode === 'desktop') &&
     typeof metadata.instanceId === 'string' &&
     typeof metadata.pid === 'number' &&
     typeof metadata.version === 'string' &&

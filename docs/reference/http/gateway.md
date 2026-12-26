@@ -148,19 +148,6 @@ data / 行为说明：`200 OK`，返回 `GatewayStatusResponse`：
 
 ---
 
-### 2.1 桌面浏览器自动连接
-
-以下路径均相对于 Gateway 基础路径，普通 JSON 响应仍使用统一包络。两个端点均禁止缓存，只接受直连回环地址，Host 须为 `127.0.0.1`、`localhost` 或 `[::1]` 加实际监听端口；受现有就绪和更新门禁约束。
-
-| 方法与路径 | 鉴权和请求 | 成功响应的 data |
-| --- | --- | --- |
-| `POST /v1/gateway/browser-authorizations` | 本机 Bearer；无请求体。若携带 Origin，须与本机请求地址完全一致。 | `{ code: string, expiresAt: string, instanceId: string }` |
-| `POST /v1/gateway/browser-authorizations/redeem` | 无需已有 Bearer；请求体 `{ code: string }`，上限 1 KiB；必须携带与创建时本机来源完全一致的 Origin。 | `{ token: string, instanceId: string }` |
-
-授权码为 32 字节随机数的 base64url 编码，60 秒有效，成功兑换前同步消费，不能重复使用。每个 HTTP 实例仅在内存中保留最多 32 个未兑换授权码；满额时最早的链接失效，服务关闭或重启清空。过期、已使用、未知授权码返回 `401 GATEWAY_AUTH_INVALID`；非本机或来源不匹配返回 `403 FORBIDDEN_CORS`，请求格式错误返回 `400 INVALID_ARGUMENTS`。
-
-桌面通过私有 helper 获得 `#keiko_pair=<code>` 地址，在打开浏览器前核对原实例的 ID、PID、启动时间、进程指纹和地址。网页初始化即清除 fragment，仅向当前页面对应的同源 Gateway 兑换，不跟随重定向，随后以返回的 Token 验证 `/v1/gateway/status`。长期 Token 不进入 URL 或 Cookie，按实例保存在本地 `keiko.auth:<instanceId>`（禁用 Web 端 Token 登录时自动移除），并通过 Bearer 请求头访问 HTTP/SSE。手动输入、复制凭据及退出连接继续可用；退出后不自动重用已消费的授权码。此链路已接源码，尚未运行验收。
-
 ## 3. 唤起系统原生目录选择器 (Native Directory Picker)
 
 由 Gateway 宿主借助操作系统原生能力（macOS `osascript`、Windows `PowerShell FolderBrowserDialog`、Linux `zenity/kdialog`）唤起系统的文件夹选择窗口。窗口出现在 Gateway 主机上，仅适用于具备交互式桌面的本机连接。Web 项目和会话目录选择使用下方的宿主目录浏览接口，无需服务器安装图形桌面。

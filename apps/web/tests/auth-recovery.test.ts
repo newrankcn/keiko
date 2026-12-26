@@ -148,4 +148,31 @@ describe('认证失败自愈与凭据清理', () => {
     const stored = readStoredAuth('inst-a', { localStorage, sessionStorage: new MemoryStorage() })
     expect(stored).toMatchObject({ kind: 'user', token: 'jwt-renewed', userId: principal.userId })
   })
+
+  it('未初始化实例或默认关闭 Web Token 登录时自动清理本地 gateway-token，不影响用户 JWT', async () => {
+    const localStorage = new MemoryStorage()
+    const sessionStorage = new MemoryStorage()
+    writeStoredAuth('inst-uninit', { kind: 'gateway-token', token: 'gw-legacy' }, { localStorage, sessionStorage })
+    writeStoredAuth('inst-closed', { kind: 'gateway-token', token: 'gw-closed' }, { localStorage, sessionStorage })
+    writeStoredAuth('inst-user', { kind: 'user', token: 'jwt-valid', expiresAt: FUTURE(), userId: principal.userId }, { localStorage, sessionStorage })
+    writeStoredAuth('inst-emergency', { kind: 'gateway-token', token: 'gw-emergency' }, { localStorage, sessionStorage })
+
+    const api = await setupBrowser(localStorage, vi.fn() as unknown as typeof fetch)
+
+    // 1) 未初始化实例：自动清除残留 gateway-token，强制走 /setup
+    expect(api.activateStoredAuth('inst-uninit', { initialized: false, allowGatewayTokenWebLogin: false, instanceId: 'inst-uninit' })).toBe(false)
+    expect(readStoredAuth('inst-uninit', { localStorage, sessionStorage })).toBeUndefined()
+
+    // 2) 已初始化且默认关闭 Web Token 登录：自动清除 gateway-token
+    expect(api.activateStoredAuth('inst-closed', { initialized: true, allowGatewayTokenWebLogin: false, instanceId: 'inst-closed' })).toBe(false)
+    expect(readStoredAuth('inst-closed', { localStorage, sessionStorage })).toBeUndefined()
+
+    // 3) 显式开启应急开关时允许激活 gateway-token
+    expect(api.activateStoredAuth('inst-emergency', { initialized: true, allowGatewayTokenWebLogin: true, instanceId: 'inst-emergency' })).toBe(true)
+    expect(api.getGatewayToken()).toBe('gw-emergency')
+
+    // 4) 用户 JWT 不受影响
+    expect(api.activateStoredAuth('inst-user', { initialized: true, allowGatewayTokenWebLogin: false, instanceId: 'inst-user' })).toBe(true)
+    expect(api.getGatewayToken()).toBe('jwt-valid')
+  })
 })
