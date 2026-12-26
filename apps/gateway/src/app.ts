@@ -148,7 +148,7 @@ import {
 export interface AppConfig {
   /** 仅由校验过继承管道的桌面入口注入；不从环境或业务配置推断生命周期归属。 */
   desktopOwner?: import('@keiko/protocol/gateway').KeikoDesktopOwner
-  /** 监听、整体挂载路径与 Web 来源配置；未提供时读取 keiko.json，显式 port / bind 优先于旧启动参数。 */
+  /** 监听、对外地址、挂载路径与 Web 来源；显式提供时接管 keiko.json 的整个 gateway 配置。 */
   gateway?: GatewayAccessSettings
   /** 本地系统观察设置；未提供时读取 keiko.json，重启生效。 */
   telemetry?: import('@keiko/protocol').TelemetrySettings
@@ -284,6 +284,7 @@ export class KeikoApp {
   private readonly requireAuth: boolean
   private readonly isDevelopment: boolean
   private gatewayAccess: GatewayAccessSettings
+  private readonly gatewayAccessManaged: boolean
   private readonly version = readKeikoVersion()
   private gatewayState: GatewayState = 'starting'
   /** 健康与版本可先供安装器核验；普通业务须等安装提交和历史恢复完成。 */
@@ -351,6 +352,7 @@ export class KeikoApp {
         readGatewayTokenFile(this.gatewayTokenFile)
       this.settingsManager = new SettingsManager(this.paths.settingsFilePath)
       settings = this.settingsManager.loadSettings()
+      this.gatewayAccessManaged = config.gateway !== undefined
       this.gatewayAccess = parseGatewayAccessSettings(config.gateway ?? settings.gateway)
       if (this.desktopOwner && this.gatewayAccess.bind === '0.0.0.0') {
         throw Object.assign(new Error('桌面模式只允许本机回环监听；请调整 gateway.bind 或改用服务模式。'), { code: 'GATEWAY_SERVICE_CONFLICT' })
@@ -616,9 +618,7 @@ export class KeikoApp {
           this.logger?.log('warn', 'MCP', `${serverId}: ${message}`)
         },
       })
-      this.mcpServerService = new McpServerService(
-        mcpRegistry, this.mcpRuntime,
-      )
+      this.mcpServerService = new McpServerService(mcpRegistry, this.mcpRuntime, this.gatewayAccess.publicUrl)
       this.workspaceService = new WorkspaceService({
         excludedRoots: [
           this.paths.dataRoot,
@@ -1107,6 +1107,7 @@ export class KeikoApp {
         gatewayToken: this.gatewayToken,
         requireAuth: this.requireAuth || !isLoopbackHost(host),
         gatewayAccess: this.gatewayAccess,
+        gatewayAccessManagement: this.settingsManager && { settings: this.settingsManager, managed: this.gatewayAccessManaged },
         getGatewayStatus: () => this.getGatewayStatus(),
         isBusinessReady: () => this.businessReady,
         modelProviderService: this.modelProviderService,

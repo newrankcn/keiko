@@ -6,7 +6,7 @@
 
 MCP Server 静态配置和静态凭据统一保存在 `<dataRoot>/mcp.json`，Streamable HTTP Server 的 OAuth 2.1 运行态（`access_token`、`refresh_token`、DCR 客户端信息与元数据发现缓存）独立保存在 `<dataRoot>/config/mcp-oauth.json`。Gateway 启动时加载文件到内存，并为已启用 Server 重新发现 Tool Catalog，不再维护 SQLite 配置镜像或工具目录表；手工编辑文件后可通过 `POST /v1/mcp/reload` 显式重载（运行中不监视文件）。MCP 依赖在每次新建或恢复执行时装配到内存，不持久化为 Run 配置快照。调用状态、审批与结果引用保存在各 Agent SQLite，工具参数、完整结果及 Pi 执行上下文保存在 Session JSONL。API 永不返回凭据、Client Secret 或 OAuth Token 明文。文件和父目录在 POSIX 平台分别保持 `0600` 和 `0700`。
 
-底层统一使用 Pi MCP Client 与 stdio / Streamable HTTP Transport，并基于 `@earendil-works/pi-mcp/oauth` 支持 **OAuth 2.1 授权与后台自动续期**（RFC 9728 受保护资源元数据、RFC 8414 / OIDC 发现、PKCE S256、RFC 8707 `resource`、RFC 9207 `iss` 校验、DCR 动态客户端注册、预注册客户端与手动自定义端点）。Keiko 负责配置、目录快照、审批、调用落库和恢复约束；不读取 Pi 用户或项目 MCP 配置，也不自动加载 Pi MCP Extension。OAuth 授权统一采用本机临时 Loopback 回调服务器 + 手动粘贴回调 URL 兜底，不在 Gateway 主端口暴露公共（`publicAuth`）回调路由。
+底层统一使用 Pi MCP Client 与 stdio / Streamable HTTP Transport，并基于 `@earendil-works/pi-mcp/oauth` 支持 **OAuth 2.1 授权与后台自动续期**（RFC 9728 受保护资源元数据、RFC 8414 / OIDC 发现、PKCE S256、RFC 8707 `resource`、RFC 9207 `iss` 校验、DCR 动态客户端注册、预注册客户端与手动自定义端点）。Keiko 负责配置、目录快照、审批、调用落库和恢复约束；不读取 Pi 用户或项目 MCP 配置，也不自动加载 Pi MCP Extension。MCP 可通过 Gateway 的 HTTPS 对外地址或本机临时回环接收 OAuth 回调，无法自动回跳时仍可手动粘贴回调 URL。
 
 Gateway 对 OAuth 元数据发现、动态客户端注册、换码和令牌刷新统一使用受控 HTTP 请求。端点须为 HTTPS 或本机回环 HTTP，响应头与响应体各自受 `min(maxMessageBytes, 1 MiB)` 限制，同一请求最多跟随五次重定向。授权服务器可与 MCP Server 属于不同源。跨源重定向只接受无请求体的 GET 或 HEAD，并只转发发现所需的请求头。注册、换码和刷新请求若遇到跨源重定向会失败，配置或元数据需提供最终端点。普通 MCP RPC 按配置的 Server URL 限制在同源。
 
@@ -382,7 +382,17 @@ data / 行为说明：`200 OK`，返回 `{ catalogStatus: "missing" | "fresh" | 
 | request body/params | 仅路径参数 `serverId` |
 | response body | `{ code: 0, data, msg: "success" }`；`data` 为 [StartMcpOAuthResult](./schemas.md#startmcpoauthresult) |
 
-data / 行为说明：仅适用于未配置静态 `Authorization` Header 的 `streamable-http` Server。若本地已有可用 `refresh_token` 且非 `insufficient_scope` 升权，则优先静默刷新并返回 `{ kind: "authorized", server }`；否则在内存中启动临时本机 loopback 回调服务器并返回 `{ kind: "redirect", server, flow }`（`flow.authorizationUrl` 供浏览器打开，会话默认 5 分钟过期）。
+data / 行为说明：仅适用于未配置静态 `Authorization` Header 的 `streamable-http` Server。若本地已有可用 `refresh_token` 且非 `insufficient_scope` 升权，优先静默刷新并返回 `{ kind: "authorized", server }`。否则返回 `{ kind: "redirect", server, flow }`；授权会话保存在内存，回调须在 5 分钟内到达。浏览器打开 `flow.authorizationUrl`，`flow.redirectUrl` 是本次授权实际使用的 URI。并发发起同一个 Server 或该 Server 正在换码时，返回 `MCP_OAUTH_FLOW_CONFLICT`。
+
+回调选择顺序：显式配置的 `oauth.callbackUrl` 或 `oauth.callbackPort` → 生效的 HTTPS `gateway.publicUrl` → 临时本机回环。HTTPS 分支不打开临时监听端口。MCP 服务页会显示并可复制 HTTPS URI（API 字段 `server.publicOAuthRedirectUrl`）；预注册客户端须在提供方登记这个完整 URI。修改对外地址不主动清除旧令牌，需要再次浏览器授权且旧动态客户端的 URI 不匹配时才重新 DCR。
+
+### Gateway HTTPS 自动回调
+
+仅在 MCP OAuth 已装配且 [Gateway 对外地址](../../configuration.md#gateway-监听与远程访问)为 HTTPS 时注册 `GET /v1/mcp/oauth/callback/:serverId`，受实际挂载路径约束。例如 `https://tools.example.com/keiko/v1/mcp/oauth/callback/notion`，非 ASCII Server ID 按单个路径段编码。反代保留原始路径和查询参数。
+
+此入口不要求 Bearer；它只接受与当前 HTTPS 授权会话的 Server、实际路径及一次性 `state` 匹配的回跳，换码前复核配置指纹，并沿用 PKCE 与 `iss` 验证。未就绪、排空或更新阻塞时不换码。`HEAD` 和其他方法不触发处理；过期、取消、重启后到达或已完成的重复回跳均不再换码。
+
+回调页仅提示结果（成功 HTTP 200、未完成 HTTP 400、当前不可写 HTTP 503），不返回 OAuth 参数、令牌或 Server 数据，不跳转第三方地址；响应禁止缓存并设置 `Referrer-Policy: no-referrer`。Gateway 不记录回调查询参数，外层代理及日志采集也应屏蔽这些参数并限流。设置页通过受保护的会话状态接口取得最终结果。
 
 ### 查询 OAuth 授权会话状态
 
@@ -395,7 +405,7 @@ data / 行为说明：仅适用于未配置静态 `Authorization` Header 的 `st
 | request body/params | 路径参数 `serverId`、`flowId` |
 | response body | `{ code: 0, data: { flow, server }, msg: "success" }` |
 
-data / 行为说明：轮询内存授权会话状态（`pending` / `completed` / `failed` / `cancelled` / `expired`）及最新脱敏 `McpServerView`，永不返回 `codeVerifier`、`state` 或 Token。
+data / 行为说明：轮询内存授权会话状态（`pending` / `completed` / `failed` / `cancelled` / `expired`）及最新脱敏 `McpServerView`；不返回 `codeVerifier`、独立 `state` 字段或 Token。`pending` 返回的授权链接含 OAuth 所需的 `state`，只用于打开授权页。
 
 ### 手动提交回调 URL 完成 OAuth 授权
 
@@ -408,7 +418,7 @@ data / 行为说明：轮询内存授权会话状态（`pending` / `completed` /
 | request body/params | `body.redirectUrl`（必填，浏览器跳转后的完整回调 URL） |
 | response body | `{ code: 0, data: { flow, server }, msg: "success" }` |
 
-data / 行为说明：用于远程部署、SSH 隧道或无法自动触发本机 loopback 回调的场景。校验失败返回 `MCP_OAUTH_CALLBACK_INVALID` 并保留会话为 `pending` 允许修正重试；与自动 loopback 回调共用单飞换码锁。
+data / 行为说明：HTTPS 或回环地址无法自动回调时，可提交浏览器地址栏中的完整 URL。必须是本次授权实际使用的回调 URI，不能在进行中改换地址；回调匹配失败返回 `MCP_OAUTH_CALLBACK_INVALID` 并保留会话以便修正。手动提交与自动回调共用一次换码门禁。
 
 ### 取消 OAuth 授权会话
 
@@ -421,7 +431,7 @@ data / 行为说明：用于远程部署、SSH 隧道或无法自动触发本机
 | request body/params | 路径参数 `serverId`、`flowId` |
 | response body | `{ code: 0, data: { flow, server }, msg: "success" }` |
 
-data / 行为说明：取消挂起的授权会话并立即释放临时 loopback 回调端口。
+data / 行为说明：取消挂起的授权会话；如使用回环，关闭临时监听。取消后到达的回跳不换码。
 
 ### 断开 OAuth 授权
 

@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  Copy,
   Eye,
   EyeOff,
   Globe,
@@ -77,6 +78,13 @@ export type McpServerEditor =
   | { mode: 'create' }
   | { mode: 'edit'; server: McpServerView }
 
+async function copyOAuthRedirectUrl(url: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(url)
+    toast.success('回调 URI 已复制')
+  } catch { toast.error('复制失败，请手动选中地址复制') }
+}
+
 /**
  * MCP 服务管理视图（三栏设计规范）
  *
@@ -96,6 +104,7 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
     () => servers.find((server) => server.id === selectedId) ?? servers[0],
     [servers, selectedId],
   )
+  const publicOAuthRedirectUrl = selected?.publicOAuthRedirectUrl
 
   const refreshServers = useCallback(async () => {
     const loaded = await listMcpServers()
@@ -578,6 +587,7 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
               {selected.oauth?.supported &&
                 (selected.oauth.configured ||
                   selected.oauth.hasTokens ||
+                  publicOAuthRedirectUrl ||
                   selected.oauth.status === 'authorization_required' ||
                   selected.oauth.status === 'authorizing') && (
                 <div className="rounded-lg border border-border bg-card p-4 space-y-3">
@@ -585,7 +595,9 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
                     <div>
                       <h3 className="text-[13px] font-semibold text-foreground">OAuth 2.1 授权</h3>
                       <p className="text-[11px] text-muted-foreground">
-                        使用本机回环回调与 PKCE 安全完成授权，远程场景支持粘贴回调 URL 手动换码
+                        {publicOAuthRedirectUrl
+                          ? '使用 Gateway 的 HTTPS 对外地址自动回调，也可手动粘贴。'
+                          : '使用本机回环回调；无法自动回调时可手动粘贴回调 URL。'}
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
@@ -613,6 +625,20 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
                       )}
                     </div>
                   </div>
+
+                  {publicOAuthRedirectUrl && (
+                    <div className="space-y-1 text-[11px] text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span>登记到授权提供方的回调 URI</span>
+                        <Button type="button" variant="outline" size="sm" className="h-7 gap-1.5 text-[11px]"
+                          onClick={() => { void copyOAuthRedirectUrl(publicOAuthRedirectUrl) }}>
+                          <Copy className="h-3 w-3" aria-hidden="true" />
+                          复制回调 URI
+                        </Button>
+                      </div>
+                      <code className="break-all font-mono text-foreground">{publicOAuthRedirectUrl}</code>
+                    </div>
+                  )}
 
                   {selected.oauth.lastError && (
                     <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-[12px] text-amber-900 dark:text-amber-200">
@@ -846,7 +872,7 @@ export function McpSettingsView({ searchQuery = '' }: McpSettingsViewProps) {
         onSaved={handleServerSaved}
       />
 
-      {/* OAuth 2.1 授权交互弹窗（支持本机自动回调与手动粘贴回调 URL） */}
+      {/* OAuth 2.1 授权交互弹窗（自动回调与手动粘贴共用会话） */}
       <McpOAuthDialog
         server={oauthSession?.server ?? null}
         flow={oauthSession?.flow ?? null}

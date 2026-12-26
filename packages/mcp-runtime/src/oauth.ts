@@ -70,7 +70,8 @@ interface PendingOAuthFlow {
   manualDiscovery?: OAuthDiscoveryState
   challenge?: OAuthChallenge
   authorization: McpSignInRedirect
-  loopbackRedirectUrl: string
+  redirectUrl: string
+  publicCallback: boolean
   callback?: McpLoopbackCallback['callback']
   abortController: AbortController
   status: McpOAuthFlowStatus
@@ -99,7 +100,7 @@ export interface StartOAuthSignInOutcome {
 /**
  * 封装 `@earendil-works/pi-mcp/oauth` 的运行时控制器：
  * 管理每 Server 共享的 `McpAuthProvider`、受控跨源 `oauthFetch`、401/403 质询追踪，
- * 以及基于临时本机 loopback 回调 + 手动粘贴 URL 兜底的两段式授权会话。
+ * 以及支持 Gateway HTTPS、本机回环及手动粘贴的两段式授权会话。
  */
 export class McpOAuthController {
   private readonly store: McpOAuthStore
@@ -110,6 +111,9 @@ export class McpOAuthController {
   private readonly providers = new Map<string, CachedAuthProvider>()
   private readonly challenges = new Map<string, LastAuthChallenge>()
   private readonly flows = new Map<string, PendingOAuthFlow>()
+  private readonly starting = new Map<string, { abortController: AbortController; promise: Promise<StartOAuthSignInOutcome> }>()
+  private readonly disconnecting = new Map<string, Promise<void>>()
+  private closed = false
 
   constructor(options: McpOAuthControllerOptions) {
     this.store = options.store
@@ -201,65 +205,79 @@ export class McpOAuthController {
     }
   }
 
-  /** 发起两段式本机 loopback OAuth 授权流程；若可凭借已有 refresh_token 直接续签则无需浏览器交互。 */
+  /** 使用宿主确认的 HTTPS 回调或临时本机回环发起授权；已有 Refresh Token 可用时优先续期。 */
   async startSignIn(
     server: McpServer,
     oauthClientSecret?: string,
+    publicRedirectUrl?: string,
   ): Promise<StartOAuthSignInOutcome> {
-    if (server.transport.type !== 'streamable-http') {
+    const transport = server.transport
+    if (transport.type !== 'streamable-http') {
       throw oauthRuntimeError('MCP_CONFIG_INVALID', 'Only Streamable HTTP MCP servers support OAuth')
     }
-    if (hasStaticAuthorizationHeader(server.transport.headerKeys)) {
+    if (hasStaticAuthorizationHeader(transport.headerKeys)) {
       throw oauthRuntimeError('MCP_CONFIG_INVALID', 'Cannot start OAuth when a static Authorization header is configured')
     }
     this.pruneFlows()
-    // 同一 Server 同时只保留一个活跃流程；先关闭旧 loopback 服务器以释放固定端口。
-    await this.cancelServerPendingFlows(server.id)
-    const activeCount = [...this.flows.values()].filter((flow) => flow.status === 'pending').length
-    if (activeCount >= MAX_ACTIVE_OAUTH_FLOWS) {
+    const active = [...this.flows.values()].filter((flow) => flow.status === 'pending' || flow.completingPromise)
+    if (this.closed || this.starting.has(server.id) || this.disconnecting.has(server.id) ||
+        active.some((flow) => flow.serverId === server.id && flow.completingPromise)) {
+      throw oauthRuntimeError('MCP_OAUTH_FLOW_CONFLICT', 'MCP OAuth sign-in is busy')
+    }
+    const occupied = new Set([...this.starting.keys(), ...active.map((flow) => flow.serverId)])
+    if (!occupied.has(server.id) && occupied.size >= MAX_ACTIVE_OAUTH_FLOWS) {
       throw oauthRuntimeError('MCP_OAUTH_FLOW_CONFLICT', 'Too many pending MCP OAuth sign-in sessions')
     }
 
-    const serverUrl = new URL(server.transport.url).toString()
-    const oauthConfig = server.transport.oauth
-    const settings = toPiOAuthSettings(oauthConfig, oauthClientSecret)
-    const manualDiscovery = buildManualDiscovery(oauthConfig, oauthClientSecret)
+    // 在第一个异步步骤前预留 Server 槽位，防止启动竞态覆盖 Pi 保存的 state 和 verifier。
+    const abortController = new AbortController()
+    const promise = this.prepareSignIn(server, transport, abortController, oauthClientSecret, publicRedirectUrl)
+    this.starting.set(server.id, { abortController, promise })
+    try { return await promise }
+    finally { this.starting.delete(server.id) }
+  }
+
+  private async prepareSignIn(
+    server: McpServer,
+    transport: Extract<McpServer['transport'], { type: 'streamable-http' }>,
+    abortController: AbortController,
+    oauthClientSecret?: string,
+    publicRedirectUrl?: string,
+  ): Promise<StartOAuthSignInOutcome> {
+    // 先结束旧流程，释放回环端口；公网模式本身不启动临时监听。
+    await this.cancelServerPendingFlows(server.id)
+    const serverUrl = new URL(transport.url).toString()
+    const settings = toPiOAuthSettings(transport.oauth, oauthClientSecret)
+    const manualDiscovery = buildManualDiscovery(transport.oauth, oauthClientSecret)
     const serverStore = this.createServerStore(server.id, serverUrl, manualDiscovery)
     const challenge = this.challenges.get(server.id)?.challenge
     const secrets = await this.getSecretValues(server.id, oauthClientSecret)
 
-    let loopback: McpLoopbackCallback
-    try {
-      loopback = await listenForLoopbackSignIn({
-        serverUrl,
-        store: serverStore,
-        settings,
-        renderPage: renderOAuthCallbackPage,
-      })
-    } catch (error) {
-      throw normalizeOAuthError(error, 'MCP_OAUTH_FAILED', secrets)
-    }
-
-    const abortController = new AbortController()
+    let loopback: McpLoopbackCallback | undefined
+    let redirectUrl: string
     let started: Awaited<ReturnType<typeof startMcpSignIn>>
     try {
+      if (abortController.signal.aborted) throw new McpSignInCancelledError()
+      if (publicRedirectUrl !== undefined) redirectUrl = publicRedirectUrl
+      else {
+        loopback = await listenForLoopbackSignIn({ serverUrl, store: serverStore, settings, renderPage: renderOAuthCallbackPage })
+        redirectUrl = loopback.redirectUrl
+      }
       started = await startMcpSignIn({
-        serverUrl,
-        store: serverStore,
-        settings,
-        clientName: this.clientName,
-        redirectUrl: loopback.redirectUrl,
-        challenge,
-        fetch: this.oauthFetch,
-        signal: abortController.signal,
+        serverUrl, store: serverStore, settings, clientName: this.clientName, redirectUrl, challenge,
+        fetch: this.oauthFetch, signal: abortController.signal,
       })
+      if (abortController.signal.aborted) throw new McpSignInCancelledError()
+      if (publicRedirectUrl !== undefined && started.kind === 'redirect' && started.redirectUrl !== redirectUrl) {
+        throw oauthRuntimeError('MCP_OAUTH_FAILED', 'OAuth authorization used an unexpected HTTPS redirect URI')
+      }
     } catch (error) {
-      await loopback.callback.close().catch(() => {})
+      await loopback?.callback.close().catch(() => {})
       throw normalizeOAuthError(error, 'MCP_OAUTH_FAILED', secrets)
     }
 
     if (started.kind === 'authorized') {
-      await loopback.callback.close().catch(() => {})
+      await loopback?.callback.close().catch(() => {})
       this.challenges.delete(server.id)
       this.providers.delete(server.id)
       await this.onAuthorized?.(server.id).catch(() => {})
@@ -275,17 +293,21 @@ export class McpOAuthController {
       manualDiscovery,
       challenge,
       authorization: started,
-      loopbackRedirectUrl: loopback.redirectUrl,
-      callback: loopback.callback,
+      redirectUrl,
+      publicCallback: publicRedirectUrl !== undefined,
+      callback: loopback?.callback,
       abortController,
       status: 'pending',
       expiresAt: Date.now() + OAUTH_FLOW_TIMEOUT_MS,
     }
     this.flows.set(flow.flowId, flow)
+    if (loopback) this.waitForLoopbackCallback(flow, loopback.callback)
+    return { kind: 'redirect', flow: toFlowView(flow) }
+  }
 
-    // 后台等待浏览器访问本机 loopback 回调，与手动粘贴共用单飞换码锁。
-    const callbackPath = new URL(started.redirectUrl).pathname
-    void loopback.callback.waitForCallback(started.state, callbackPath).then(
+  private waitForLoopbackCallback(flow: PendingOAuthFlow, callback: McpLoopbackCallback['callback']): void {
+    const callbackPath = new URL(flow.authorization.redirectUrl).pathname
+    void callback.waitForCallback(flow.authorization.state, callbackPath).then(
       async (response) => {
         try {
           await this.completeFlowWithResponse(flow, response)
@@ -301,7 +323,9 @@ export class McpOAuthController {
           flow.error = 'OAuth 授权回调已超时，请重新发起授权'
           flow.errorCode = 'MCP_TIMEOUT'
         } else {
-          const normalized = normalizeOAuthError(error, 'MCP_OAUTH_FAILED', await this.getSecretValues(server.id, settings.clientSecret))
+          const secrets = await this.getSecretValues(flow.serverId, flow.settings.clientSecret)
+          if (flow.status !== 'pending' || flow.completingPromise) return
+          const normalized = normalizeOAuthError(error, 'MCP_OAUTH_FAILED', [...secrets, flow.authorization.state])
           flow.status = 'failed'
           flow.error = normalized.message
           flow.errorCode = normalized.code
@@ -310,8 +334,29 @@ export class McpOAuthController {
         await this.closeFlowCallback(flow)
       },
     )
+  }
 
-    return { kind: 'redirect', flow: toFlowView(flow) }
+  /** 接收 Gateway 回跳；仅匹配当前 HTTPS 流程的原始路径和 state，不从请求确定 Origin 或令牌端点。 */
+  async completeByGatewayCallback(serverId: string, requestTarget: string): Promise<boolean> {
+    this.pruneFlows()
+    const queryStart = requestTarget.indexOf('?')
+    if (queryStart < 0 || requestTarget.length > 8192) return false
+    const response = parseGatewayCallbackQuery(requestTarget.slice(queryStart + 1))
+    if (!response) return false
+    const path = requestTarget.slice(0, queryStart)
+    const flow = [...this.flows.values()].find((candidate) =>
+      candidate.publicCallback && candidate.serverId === serverId && candidate.status === 'pending' &&
+      candidate.authorization.state === response.state && new URL(candidate.authorization.redirectUrl).pathname === path)
+    if (!flow || flow.completingPromise) return false
+    if ('denied' in response) {
+      flow.status = 'failed'
+      flow.errorCode = 'MCP_OAUTH_FAILED'
+      flow.error = '授权服务拒绝了本次授权，请重新发起授权。'
+      flow.finishedAt = Date.now()
+      return false
+    }
+    await this.completeFlowWithResponse(flow, response)
+    return true
   }
 
   /** 查询指定授权会话当前视图（不含 codeVerifier、state 或 Token）。 */
@@ -361,10 +406,12 @@ export class McpOAuthController {
 
     let response: McpAuthorizationResponse
     try {
-      response = responseFromRedirectUrl(redirectUrl, flow.authorization)
+      response = flow.publicCallback ? responseFromGatewayRedirectUrl(redirectUrl, flow.authorization)
+        : responseFromRedirectUrl(redirectUrl, flow.authorization)
     } catch (error) {
       const secrets = await this.getSecretValues(server.id, flow.settings.clientSecret)
-      const message = redactSecretText(error instanceof Error ? error.message : String(error), secrets)
+      const message = flow.publicCallback ? '回调 URL 无效或与当前授权会话不匹配。'
+        : redactSecretText(error instanceof Error ? error.message : String(error), [...secrets, flow.authorization.state])
       // 粘贴内容校验失败时保持会话为 pending，允许用户修正回调链接后重试。
       throw oauthRuntimeError('MCP_OAUTH_CALLBACK_INVALID', message)
     }
@@ -380,18 +427,25 @@ export class McpOAuthController {
     if (!flow || flow.serverId !== serverId) {
       throw oauthRuntimeError('MCP_OAUTH_FLOW_NOT_FOUND', 'MCP OAuth sign-in session not found or expired')
     }
-    if (flow.status === 'pending') {
-      flow.status = 'cancelled'
-      flow.finishedAt = Date.now()
-      flow.abortController.abort()
-      await this.closeFlowCallback(flow)
-    }
+    if (flow.status === 'pending') await this.cancelFlows([flow])
     return toFlowView(flow)
   }
 
-  /** 断开 OAuth 授权：取消挂起流程、等待在途刷新结束、在刷新锁内删除持久化状态并清理缓存。 */
+  /** 断开 OAuth 授权：等待发起、换码与在途刷新结束后，在刷新锁内删除持久化状态。 */
   async disconnect(serverId: string): Promise<void> {
+    const existing = this.disconnecting.get(serverId)
+    if (existing) return existing
+    const operation = this.disconnectServer(serverId)
+    this.disconnecting.set(serverId, operation)
+    try { await operation }
+    finally { this.disconnecting.delete(serverId) }
+  }
+
+  private async disconnectServer(serverId: string): Promise<void> {
+    const starting = this.starting.get(serverId)
+    starting?.abortController.abort()
     await this.cancelServerPendingFlows(serverId)
+    await starting?.promise.catch(() => {})
     await this.settleProvider(serverId)
     await this.store.withRefreshLock(serverId, async () => {
       await this.store.remove(serverId)
@@ -462,15 +516,16 @@ export class McpOAuthController {
     }
   }
 
-  /** Gateway 停机时取消所有挂起授权流程、关闭全部 loopback 回调端口并等待在途刷新落盘。 */
+  /** Gateway 停机时停止新授权、关闭回环监听，等待已发起的换码与刷新收口。 */
   async close(): Promise<void> {
-    const pending = [...this.flows.values()].filter((flow) => flow.status === 'pending')
-    for (const flow of pending) {
-      flow.status = 'cancelled'
-      flow.finishedAt = Date.now()
-      flow.abortController.abort()
-    }
-    await Promise.allSettled(pending.map((flow) => this.closeFlowCallback(flow)))
+    this.closed = true
+    const starting = [...this.starting.values()]
+    for (const { abortController } of starting) abortController.abort()
+    await Promise.allSettled([
+      this.cancelFlows([...this.flows.values()]),
+      ...starting.map(({ promise }) => promise),
+      ...this.disconnecting.values(),
+    ])
     const providers = [...this.providers.values()]
     this.providers.clear()
     await Promise.allSettled(providers.map(({ provider }) => provider.settled()))
@@ -489,36 +544,42 @@ export class McpOAuthController {
       throw oauthRuntimeError('MCP_OAUTH_FLOW_CONFLICT', `MCP OAuth sign-in session is already ${flow.status}`)
     }
     const run = (async () => {
-      await this.closeFlowCallback(flow)
-      if (this.verifyServerContext) {
-        const stillValid = await this.verifyServerContext(flow.serverId, flow.configFingerprint)
-        if (!stillValid) {
-          flow.status = 'failed'
-          flow.errorCode = 'MCP_OAUTH_FLOW_CONFLICT'
-          flow.error = 'MCP server changed or was removed during OAuth sign-in'
-          flow.finishedAt = Date.now()
-          throw oauthRuntimeError('MCP_OAUTH_FLOW_CONFLICT', flow.error)
-        }
+      const { signal } = flow.abortController
+      const assertContext = async () => {
+        if (signal.aborted) throw new McpSignInCancelledError()
+        const valid = await this.verifyServerContext?.(flow.serverId, flow.configFingerprint)
+        if (signal.aborted) throw new McpSignInCancelledError()
+        if (valid === false) throw oauthRuntimeError('MCP_OAUTH_FLOW_CONFLICT', 'MCP server changed or was removed during OAuth sign-in')
       }
-      const serverStore = this.createServerStore(flow.serverId, flow.serverUrl, flow.manualDiscovery)
-      const secretsBefore = await this.getSecretValues(flow.serverId, flow.settings.clientSecret)
+      await this.closeFlowCallback(flow)
+      const secretsBefore = flow.publicCallback ? [] : await this.getSecretValues(flow.serverId, flow.settings.clientSecret)
       try {
+        await assertContext()
         await completeMcpSignIn({
           serverUrl: flow.serverUrl,
-          store: serverStore,
+          // 上游已响应也不能越过取消或配置变更后再落盘。
+          store: this.createServerStore(flow.serverId, flow.serverUrl, flow.manualDiscovery, assertContext),
           settings: flow.settings,
           clientName: this.clientName,
-          redirectUrl: flow.loopbackRedirectUrl,
+          redirectUrl: flow.redirectUrl,
           challenge: flow.challenge,
           authorization: flow.authorization,
           response,
           fetch: this.oauthFetch,
-          signal: flow.abortController.signal,
+          signal,
         })
+        if (signal.aborted) throw new McpSignInCancelledError()
       } catch (error) {
-        const secretsAfter = await this.getSecretValues(flow.serverId, flow.settings.clientSecret)
-        const normalized = normalizeOAuthError(error, 'MCP_OAUTH_FAILED', [...secretsBefore, ...secretsAfter])
-        flow.status = error instanceof McpSignInCancelledError ? 'cancelled' : 'failed'
+        if (signal.aborted) throw oauthRuntimeError('MCP_OAUTH_FLOW_CONFLICT', 'MCP OAuth 授权已取消')
+        // Pi 在访问换码端点前验证 issuer；错误回跳不能消费合法 HTTPS 会话。
+        if (flow.publicCallback && error instanceof OAuthIssuerMismatchError) {
+          throw oauthRuntimeError('MCP_OAUTH_CALLBACK_INVALID', 'OAuth 回调的签发方不匹配。')
+        }
+        const secretsAfter = flow.publicCallback ? [] : await this.getSecretValues(flow.serverId, flow.settings.clientSecret)
+        if (signal.aborted) throw oauthRuntimeError('MCP_OAUTH_FLOW_CONFLICT', 'MCP OAuth 授权已取消')
+        const normalized = normalizeOAuthError(error, 'MCP_OAUTH_FAILED', [...secretsBefore, ...secretsAfter, response.code, response.state])
+        if (flow.publicCallback) normalized.message = '未能完成 OAuth 授权，请检查服务配置后重新授权。'
+        flow.status = 'failed'
         flow.errorCode = normalized.code
         flow.error = normalized.message
         flow.finishedAt = Date.now()
@@ -541,14 +602,18 @@ export class McpOAuthController {
     }
   }
 
-  private async cancelServerPendingFlows(serverId: string): Promise<void> {
-    const pending = [...this.flows.values()].filter((flow) => flow.serverId === serverId && flow.status === 'pending')
-    for (const flow of pending) {
+  private cancelServerPendingFlows(serverId: string): Promise<void> {
+    return this.cancelFlows([...this.flows.values()].filter((flow) => flow.serverId === serverId))
+  }
+
+  private async cancelFlows(flows: PendingOAuthFlow[]): Promise<void> {
+    for (const flow of flows) {
+      if (flow.status !== 'pending') continue
       flow.status = 'cancelled'
       flow.finishedAt = Date.now()
       flow.abortController.abort()
     }
-    await Promise.allSettled(pending.map((flow) => this.closeFlowCallback(flow)))
+    await Promise.allSettled(flows.flatMap((flow) => [this.closeFlowCallback(flow), flow.completingPromise]))
   }
 
   private async closeFlowCallback(flow: PendingOAuthFlow): Promise<void> {
@@ -569,8 +634,11 @@ export class McpOAuthController {
   private pruneFlows(): void {
     const now = Date.now()
     for (const [id, flow] of this.flows) {
-      if (flow.status === 'pending' && now > flow.expiresAt) {
+      if (flow.completingPromise) continue
+      if (flow.status === 'pending' && now >= flow.expiresAt) {
         flow.status = 'expired'
+        flow.error = 'OAuth 授权回调已超时，请重新发起授权'
+        flow.errorCode = 'MCP_TIMEOUT'
         flow.finishedAt = now
         void this.closeFlowCallback(flow)
       }
@@ -581,7 +649,7 @@ export class McpOAuthController {
     if (this.flows.size <= MAX_RETAINED_OAUTH_FLOWS) return
     for (const [id, flow] of this.flows) {
       if (this.flows.size <= MAX_RETAINED_OAUTH_FLOWS) break
-      if (flow.status !== 'pending') this.flows.delete(id)
+      if (flow.status !== 'pending' && !flow.completingPromise) this.flows.delete(id)
     }
   }
 
@@ -589,6 +657,7 @@ export class McpOAuthController {
     serverId: string,
     serverUrl: string,
     manualDiscovery?: OAuthDiscoveryState,
+    beforeSave?: () => Promise<void>,
   ): McpOAuthServerStore {
     return {
       load: async (): Promise<McpOAuthState | undefined> => {
@@ -602,6 +671,7 @@ export class McpOAuthController {
         }
       },
       save: async (state: McpOAuthState): Promise<void> => {
+        if (beforeSave) await beforeSave()
         await this.store.save(serverId, state as unknown as McpOAuthStoredState)
       },
       withRefreshLock: <T>(fn: () => Promise<T>): Promise<T> => this.store.withRefreshLock(serverId, fn),
@@ -781,6 +851,34 @@ function describeChallenge(challenge: OAuthChallenge): string | undefined {
   if (challenge.errorDescription) return challenge.errorDescription
   if (challenge.error) return `OAuth 质询失败：${challenge.error}`
   return undefined
+}
+
+// URLSearchParams 会容忍非法转义；在匹配会话前先拒绝这些输入及多义响应。
+function parseGatewayCallbackQuery(query: string): McpAuthorizationResponse | { state: string; denied: true } | undefined {
+  try {
+    if (query.includes('#') || /[\u0000-\u001f\u007f]/u.test(decodeURIComponent(query))) return undefined
+  } catch { return undefined }
+  const params = new URLSearchParams(query)
+  if (['state', 'code', 'iss', 'error', 'error_description', 'error_uri'].some((key) => params.getAll(key).length > 1)) return undefined
+  const state = params.get('state')
+  const code = params.get('code')
+  const iss = params.get('iss')
+  const error = params.get('error')
+  if (!state?.trim() || (iss !== null && !iss.trim())) return undefined
+  if (error !== null) return error.trim() && code === null ? { state, denied: true } : undefined
+  if (!code?.trim() || params.has('error_description') || params.has('error_uri')) return undefined
+  return { state, code, ...(iss !== null ? { iss } : {}) }
+}
+
+function responseFromGatewayRedirectUrl(input: string, authorization: McpSignInRedirect): McpAuthorizationResponse {
+  const url = new URL(input.trim())
+  const redirect = new URL(authorization.redirectUrl)
+  const response = parseGatewayCallbackQuery(url.search.slice(1))
+  if (url.origin !== redirect.origin || url.pathname !== redirect.pathname || url.username || url.password || url.href.includes('#') ||
+      !response || 'denied' in response || response.state !== authorization.state) {
+    throw oauthRuntimeError('MCP_OAUTH_CALLBACK_INVALID', '回调 URL 无效或与当前授权会话不匹配。')
+  }
+  return response
 }
 
 function toFlowView(flow: PendingOAuthFlow): McpOAuthFlowView {

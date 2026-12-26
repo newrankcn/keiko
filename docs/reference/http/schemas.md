@@ -1073,6 +1073,7 @@ MCP Server 管理 API 的非敏感视图与请求 DTO。
 | `environmentKeys` | `readonly string[]` | 否 | stdio 所需环境变量名称，不含值 |
 | `headerKeys` | `readonly string[]` | 否 | HTTP 所需请求头名称，不含值 |
 | `oauth` | `McpOAuthStateSummary` | 否 | 仅 `streamable-http` 返回的非敏感 OAuth 授权状态摘要，不含密钥与 Token |
+| `publicOAuthRedirectUrl` | `string` | 否 | 使用 Gateway HTTPS 自动回调时提供的完整 `redirect_uri`，可用于第三方预注册 |
 | `id` | `string` | 是 | 稳定唯一标识 |
 | `name` | `string` | 是 | 显示名称或资源名称 |
 | `enabled` | `boolean` | 是 | 是否启用 |
@@ -1168,7 +1169,7 @@ Streamable HTTP MCP Server 的非敏感 OAuth 状态摘要。
 
 ## McpOAuthFlowView
 
-内存中的 MCP OAuth 授权会话视图（不含 `codeVerifier`、`state` 或 Token）。
+内存中的 MCP OAuth 授权会话视图（不含 `codeVerifier`、独立 `state` 字段或 Token）。
 
 | 字段 | 类型 | 必有 | 说明 |
 | --- | --- | --- | --- |
@@ -1176,7 +1177,7 @@ Streamable HTTP MCP Server 的非敏感 OAuth 状态摘要。
 | `serverId` | `string` | 是 | 目标 MCP Server ID |
 | `status` | `"pending" \| "completed" \| "failed" \| "cancelled" \| "expired"` | 是 | 当前会话状态 |
 | `authorizationUrl` | `string` | 否 | 待打开的授权页 URL（仅 `pending` 返回） |
-| `redirectUrl` | `string` | 否 | 本次使用的本机 loopback 回调 URI |
+| `redirectUrl` | `string` | 否 | 本次使用的 Gateway HTTPS 或本机回环回调 URI，不含响应参数 |
 | `scope` | `string` | 否 | 本次请求的 Scope |
 | `expiresAt` | `string` | 是 | 会话过期时间（ISO-8601） |
 | `error` | `string` | 否 | 失败或超时时的脱敏原因 |

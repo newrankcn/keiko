@@ -40,7 +40,7 @@ export interface McpOAuthDialogProps {
 /**
  * MCP OAuth 2.1 授权交互弹窗。
  * 同时支持：
- * 1. 本机自动 loopback 回调轮询（打开浏览器完成授权后自动收口）；
+ * 1. Gateway HTTPS 或本机回环自动回调（原窗口轮询授权状态）；
  * 2. 常驻手动粘贴回调 URL 兜底（适配远程/SSH 部署或手动跨浏览器登录）。
  */
 export function McpOAuthDialog({
@@ -88,7 +88,7 @@ export function McpOAuthDialog({
     return () => window.clearInterval(timer)
   }, [expiresAt, isPending])
 
-  // 定时轮询 Gateway 内存授权会话，感知本机 loopback 自动回调结果
+  // 定时轮询原授权会话，回调页面不向设置页传递任何凭据。
   useEffect(() => {
     if (!isPending || serverId === undefined || flowId === undefined) return
     let disposed = false
@@ -177,6 +177,7 @@ export function McpOAuthDialog({
 
   const open = Boolean(server && flow)
   const isFailed = flow?.status === 'failed' || flow?.status === 'expired'
+  const httpsCallback = flow?.redirectUrl?.startsWith('https://')
 
   return (
     <Dialog
@@ -192,7 +193,9 @@ export function McpOAuthDialog({
             <span>OAuth 2.1 登录授权{server ? ` (${server.id})` : ''}</span>
           </DialogTitle>
           <DialogDescription>
-            在浏览器中完成授权登录；本机访问将自动通过本地回环回调完成，远程访问可粘贴浏览器回调 URL 手动完成。
+            {httpsCallback
+              ? '在浏览器中完成授权后，将通过 Gateway 的 HTTPS 地址自动回调。'
+              : '在浏览器中完成授权后，将尝试通过本机回环回调；无法回调时可手动粘贴。'}
           </DialogDescription>
         </DialogHeader>
 
@@ -240,7 +243,7 @@ export function McpOAuthDialog({
 
                   {flow.redirectUrl && (
                     <div className="text-[11px] text-muted-foreground break-all">
-                      本机回调地址：<code className="font-mono text-foreground">{flow.redirectUrl}</code>
+                      {httpsCallback ? 'HTTPS 回调地址：' : '本机回调地址：'}<code className="font-mono text-foreground">{flow.redirectUrl}</code>
                     </div>
                   )}
                   {flow.scope && (
@@ -257,10 +260,10 @@ export function McpOAuthDialog({
                       htmlFor="mcp-oauth-manual-callback"
                       className="block text-[12px] font-medium text-foreground"
                     >
-                      手动完成授权（远程部署 / 无法自动回调时）
+                      手动完成授权（无法自动回调时）
                     </label>
                     <p className="mt-0.5 text-[11px] text-muted-foreground">
-                      在浏览器完成授权后，如果页面提示无法连接本地回调或未自动关闭，请复制浏览器地址栏中的完整 URL（含 <code className="font-mono">code</code> 与 <code className="font-mono">state</code> 参数）粘贴到下方：
+                      如果浏览器无法连接回调地址，请复制授权后浏览器地址栏中的完整 URL（含 <code className="font-mono">code</code> 与 <code className="font-mono">state</code> 参数）粘贴到下方：
                     </p>
                   </div>
                   <div className="flex items-center gap-2">

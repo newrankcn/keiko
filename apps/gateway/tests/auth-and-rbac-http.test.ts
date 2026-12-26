@@ -327,7 +327,87 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(missingConfigRoutes).toEqual([])
   })
 
-  it('enforces managed-browser RBAC, one-use Origin-bound tickets, and status and frame shutdown under a nested prefix', async () => {
+  it('网络访问保存只改 publicUrl，按修订和管理员权限控制并在新进程生效', async () => {
+    const env = createFakeDeps()
+    cleanups.push(() => { env.db.close(); fs.rmSync(env.dir, { recursive: true, force: true }) })
+    const file = path.join(env.dir, 'keiko.json')
+    const original = { version: 1, companion: { layout: 'compact' }, gateway: {
+      bind: 'loopback', port: 16369, controlUi: { allowedOrigins: ['https://extra.example.test'] },
+    } }
+    fs.writeFileSync(file, JSON.stringify(original))
+    const settings = new SettingsManager(file)
+    const createServer = async (managed = false) => {
+      const app = await buildServer({ ...env.serverDeps, gatewayAccessManagement: { settings, managed },
+        gatewayAccess: managed ? { publicUrl: 'https://managed.example.test' } : settings.loadSettings().gateway,
+      })
+      cleanups.push(() => app.close())
+      return app
+    }
+    const app = await createServer()
+    const admin = await env.authService.bootstrapAdmin({ username: 'admin', nickname: '管理员', password: 'AdminPassword123!' }, 'system:gateway')
+    const createAccount = async (username: string, permission: PermissionCode) => {
+      const role = env.authService.createRole({ name: username, permissions: [permission] }, admin.principal.userId)
+      const password = 'AccountPassword123!'
+      await env.authService.createUser({ username, nickname: username, password, roleIds: [role.id] }, admin.principal.userId)
+      return `Bearer ${(await env.authService.login(username, password)).token}`
+    }
+    const systemManager = await createAccount('ops', 'system:manage')
+    const mcpManager = await createAccount('mcp', 'mcp:manage')
+    const authorization = `Bearer ${GATEWAY_TOKEN}`
+    const url = '/v1/system/gateway-access'
+    expect((await app.inject({ method: 'GET', url })).statusCode).toBe(401)
+    expect((await app.inject({ method: 'GET', url, headers: { authorization: mcpManager } })).statusCode).toBe(403)
+    const initial = await app.inject({ method: 'GET', url, headers: { authorization: systemManager } })
+    expect(initial.json().data).toMatchObject({ managed: false, restartRequired: false,
+      saved: { publicUrl: null, basePath: '/', explicitBasePath: null }, effective: { publicUrl: null, basePath: '/' },
+    })
+    const tag = initial.headers.etag as string
+    expect(tag).toBe(`"${initial.json().data.revision}"`)
+    expect((await app.inject({ method: 'PUT', url, headers: { authorization: systemManager, 'if-match': tag },
+      payload: { publicUrl: 'https://keiko.example.test/keiko' },
+    })).statusCode).toBe(403)
+    const update = (payload: object, revision?: string) => app.inject({ method: 'PUT', url, headers: {
+      authorization, ...(revision ? { 'if-match': revision } : {}),
+    }, payload })
+    expect((await update({ publicUrl: null })).statusCode).toBe(428)
+    expect((await update({ publicUrl: null, basePath: '/extra' }, tag)).statusCode).toBe(400)
+    expect((await update({ publicUrl: 'https://keiko.example.test/keiko/../other' }, tag)).statusCode).toBe(400)
+
+    const publicUrl = 'https://keiko.example.test/keiko'
+    const saved = await update({ publicUrl: `${publicUrl}/` }, tag)
+    expect(saved.statusCode).toBe(200)
+    expect(saved.json().data).toMatchObject({ restartRequired: true, saved: { publicUrl, basePath: '/keiko', explicitBasePath: null },
+      effective: { publicUrl: null, basePath: '/' },
+    })
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ ...original, gateway: { ...original.gateway, publicUrl } })
+    expect((await update({ publicUrl: null }, tag)).statusCode).toBe(409)
+    expect((await app.inject({ url: '/health' })).statusCode).toBe(200)
+    expect((await app.inject({ url: '/keiko/health' })).statusCode).toBe(404)
+
+    const restarted = await createServer()
+    const newUrl = `/keiko${url}`
+    const current = await restarted.inject({ url: newUrl, headers: { authorization } })
+    expect(current.json().data).toMatchObject({ restartRequired: false, effective: { basePath: '/keiko', publicUrl } })
+    expect((await restarted.inject({ url: '/health' })).statusCode).toBe(404)
+    for (const origin of ['https://keiko.example.test', 'https://extra.example.test']) {
+      const health = await restarted.inject({ url: '/keiko/health', headers: { origin } })
+      expect(health.statusCode).toBe(200)
+      expect(health.headers['access-control-allow-origin']).toBe(origin)
+    }
+    expect((await restarted.inject({ url: '/keiko/health', headers: { origin: 'https://other.example.test' } })).statusCode).toBe(403)
+    const cleared = await restarted.inject({ method: 'PUT', url: newUrl, headers: { authorization, 'if-match': current.headers.etag as string }, payload: { publicUrl: null } })
+    expect(cleared.json().data).toMatchObject({ restartRequired: true, saved: { publicUrl: null, basePath: '/' }, effective: { publicUrl, basePath: '/keiko' } })
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(original)
+
+    const managed = await createServer(true)
+    const override = await managed.inject({ url, headers: { authorization } })
+    expect(override.json().data).toMatchObject({ managed: true, restartRequired: false,
+      saved: { publicUrl: null }, effective: { publicUrl: 'https://managed.example.test', basePath: '/' },
+    })
+    expect((await managed.inject({ method: 'PUT', url, headers: { authorization, 'if-match': override.headers.etag as string }, payload: { publicUrl } })).statusCode).toBe(403)
+  })
+
+  it('enforces managed-browser RBAC and Origin-bound tickets with the publicUrl-derived prefix', async () => {
     const env = createFakeDeps()
     const prefix = '/tools/keiko'
     const origin = 'https://console.example'
@@ -335,7 +415,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     const fixture = createManagedBrowserFixture({})
     cleanups.push(() => { env.db.close(); fs.rmSync(env.dir, { recursive: true, force: true }) })
     const app = await buildServer({ ...env.serverDeps, managedBrowser: fixture.browser, gatewayAccess: {
-      basePath: prefix, controlUi: { allowedOrigins: [origin, otherOrigin] },
+      publicUrl: origin + prefix, controlUi: { allowedOrigins: [otherOrigin] },
     } })
     cleanups.push(async () => { await app.close(); await fixture.browser.stop(); fixture.dispose() })
     const address = await app.listen({ host: '127.0.0.1', port: 0 })

@@ -37,6 +37,7 @@ declare module 'fastify' {
 }
 import fastify, {
   type FastifyInstance,
+  type FastifyReply,
   type FastifyRequest,
 } from 'fastify'
 import type {
@@ -63,13 +64,14 @@ import type { WorkspaceService } from '@keiko/workspace'
 import { isAllowedOrigin } from './security.js'
 import { registerGatewayResponses } from './response.js'
 import { parseIfMatch, setEntityTag } from './concurrency.js'
-import { computeAgentRevision } from '../../infrastructure/settings-manager.js'
+import { computeAgentRevision, type SettingsManager } from '../../infrastructure/settings-manager.js'
 import { gatewayRoutePath } from './request-path.js'
 import { isWebUiRequest, registerWebUiRoutes } from './web-ui.js'
 import { registerApprovalRoutes } from './routes/approvals.js'
 import { registerVaultRoutes } from './routes/vault.js'
 import type { VaultService } from '../../infrastructure/vault-service.js'
 import { registerGatewayRoutes } from './routes/gateway.js'
+import { registerGatewayAccessRoutes } from './routes/gateway-access.js'
 import { registerBrowserAuthorizationRoutes } from './routes/browser-authorization.js'
 import { registerTerminalRoutes } from './routes/terminal.js'
 import { registerManagedBrowserRoutes } from './routes/browser.js'
@@ -120,8 +122,10 @@ const LOCAL_BROWSER_DEVELOPMENT_ORIGINS = ['http://localhost:16270', 'http://127
 export interface ServerDependencies {
   /** 与应用生命周期共用诊断日志；失败请求不依赖 Fastify 的独立日志开关。 */
   logger?: Pick<FileLogger, 'log'>
-  /** 启动访问配置；HTTP 与 SSE 使用其中 controlUi.allowedOrigins 的同一快照。 */
+  /** 启动访问配置；HTTP、SSE 和 WS 共用对外 URL 与额外来源的快照。 */
   gatewayAccess?: GatewayAccessSettings
+  /** 宿主显式提供时，允许读取网络设置；managed 表示配置由 AppConfig 全量接管。 */
+  gatewayAccessManagement?: { settings: SettingsManager; managed: boolean }
   /** 实例级观察采集与查询；缺失时不公开系统观察能力。 */
   telemetry?: import('@keiko/protocol').TelemetryPort & import('@keiko/protocol').TraceQueryPort
   attachments?: ImageAttachmentService
@@ -260,9 +264,22 @@ function createDefaultGatewayStatus(deps: Pick<
  */
 export async function buildServer(deps: ServerDependencies, onCreate?: (server: FastifyInstance) => void): Promise<FastifyInstance> {
   const gatewayAccess = parseGatewayAccessSettings(deps.gatewayAccess)
-  const basePath = gatewayAccess.basePath ?? '/'
-  const allowedOrigins = gatewayAccess.controlUi?.allowedOrigins
-  const app = fastify({ logger: false, requestIdHeader: false, genReqId: () => crypto.randomUUID(), routerOptions: { maxParamLength: 256 } })
+  const { basePath = '/', publicUrl } = gatewayAccess
+  const allowedOrigins = [...new Set([
+    ...(gatewayAccess.controlUi?.allowedOrigins ?? []),
+    ...(publicUrl ? [new URL(publicUrl).origin] : []),
+  ])]
+  const app = fastify({
+    logger: false, requestIdHeader: false, genReqId: () => crypto.randomUUID(), routerOptions: { maxParamLength: 256 },
+    frameworkErrors: (error, _request, reply: FastifyReply) => {
+      // URL 在路由匹配前被拒绝时，Fastify 的默认消息可能带整个请求目标，包括 OAuth 查询参数。
+      if (error.code === 'FST_ERR_BAD_URL' || error.code === 'FST_ERR_MAX_PARAM_LENGTH') {
+        return reply.header('Cache-Control', 'no-store').header('Referrer-Policy', 'no-referrer')
+          .code(error.statusCode ?? 400).send({ code: error.code, message: '请求地址格式无效', statusCode: error.statusCode ?? 400 })
+      }
+      return reply.send(error)
+    },
+  })
   onCreate?.(app)
   registerGatewayResponses(app, deps.logger)
   const requireAuth = deps.requireAuth ?? Boolean(deps.gatewayToken)
@@ -462,8 +479,8 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     registerWebUiRoutes(app, basePath)
     registerGatewayRoutes(app, getGatewayStatus)
     const streamOrigins = deps.allowLocalBrowserDevelopmentOrigins
-      ? [...(allowedOrigins ?? []), ...LOCAL_BROWSER_DEVELOPMENT_ORIGINS]
-      : allowedOrigins ?? []
+      ? [...allowedOrigins, ...LOCAL_BROWSER_DEVELOPMENT_ORIGINS]
+      : allowedOrigins
     const writesAllowed = () => getGatewayStatus().state === 'ready' && deps.isBusinessReady?.() !== false && !deps.systemUpdates?.isBlocked()
     const disconnectEventStreams = registerEventStreamRoutes(app, {
       store: deps.store,
@@ -497,6 +514,9 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       allowedOrigins: streamOrigins, writesAllowed,
     })
     registerSystemRoutes(app, deps)
+    if (deps.gatewayAccessManagement) {
+      registerGatewayAccessRoutes(app, { ...deps.gatewayAccessManagement, publicUrl, getStatus: getGatewayStatus })
+    }
     await registerFileManagerRoutes(app)
     if (deps.gitCommits) {
       registerGitRoutes(app, {
@@ -574,7 +594,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     if (deps.modelProviderService) {
       registerModelProviderRoutes(app, deps.modelProviderService)
     }
-    if (deps.mcpServerService) registerMcpRoutes(app, deps.mcpServerService)
+    if (deps.mcpServerService) registerMcpRoutes(app, deps.mcpServerService, writesAllowed)
     if (deps.extensions) registerExtensionRoutes(app, deps.extensions)
     if (deps.channelManager) registerChannelRoutes(app, deps.channelManager, deps.channelConfiguration)
     if (deps.memory) registerMemoryRoutes(app, deps.memory, deps.recall, deps.memoryFacts)

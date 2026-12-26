@@ -68,6 +68,8 @@ import type {
   UpdateAgentConfigurationInput,
   SystemSettings,
   UpdateSystemSettingsInput,
+  GatewayAccessView,
+  UpdateGatewayAccessInput,
   KeikoUpdateCheckResult,
   KeikoUpdateStatus,
   ApplyKeikoUpdateInput,
@@ -666,6 +668,16 @@ export async function getGatewayStatus(signal?: AbortSignal): Promise<GatewaySta
 /** 读取 Gateway 版本与持久化更新偏好，不访问发布源。 */
 export function getSystemSettings(signal?: AbortSignal): Promise<SystemSettings> {
   return gatewayClient.getSystemSettings(signal)
+}
+
+/** 获取当前连接实例的网络访问设置。 */
+export function getGatewayAccess(signal?: AbortSignal): Promise<GatewayAccessView> {
+  return gatewayClient.getGatewayAccess(signal)
+}
+
+/** 保存下次启动使用的规范对外地址。 */
+export function updateGatewayAccess(input: UpdateGatewayAccessInput, expectedRevision: string): Promise<GatewayAccessView> {
+  return gatewayClient.updateGatewayAccess(input, expectedRevision)
 }
 
 /** 保存系统更新通道；失败不改变页面当前已确认的设置，携带 expectedRevision 时发送 If-Match。 */

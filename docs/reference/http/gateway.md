@@ -495,6 +495,20 @@ Web 正文中的本地文件链接在右侧预览，窄屏使用右侧抽屉；�
 
 `channel` 为 `stable`、`beta`、`alpha`；`source` 为官方预置源 `github` 或 `newrankcn`（普通 npm / 源码安装不允许切换 `source`），其他字段拒绝。保存即时生效，原子合并通道、预置源、当前实际源及来源类型到 `<dataRoot>/config/update.json`（桌面为 `config/desktop-update.json`）；不修改业务配置或程序安装记录，不验证远端渠道。响应为 SystemSettings。非法参数 `50002`、偏好损坏 `51702`、保存冲突 `51703`、写入失败 `51704`。
 
+### 网络访问设置
+
+`GET /v1/system/gateway-access` 和 `PUT /v1/system/gateway-access` 需要 Bearer Token 与 `system:manage`。写入额外要求管理员身份（包括现有实例 Gateway Token 管理员）。响应 HTTP 200，禁止缓存，带强 `ETag`；标准包络中 `data` 为：
+
+| 字段 | 说明 |
+| --- | --- |
+| `revision` | `keiko.json` 的当前修订，供 `If-Match` 使用 |
+| `managed` | 是否由 `AppConfig.gateway` 接管；为 `true` 时只读 |
+| `saved` | 已保存 `publicUrl`（可为 `null`）、下次启动的 `basePath` 与显式 `explicitBasePath`（未配置为 `null`） |
+| `effective` | 进程当前使用的 `publicUrl`、`basePath`，实际绑定 `host` 和监听 `port` |
+| `restartRequired` | 未被宿主接管且对外地址或挂载路径与启动快照不一致 |
+
+PUT 请求体只能是 `{ "publicUrl": "https://tools.example.com/keiko" }` 或 `{ "publicUrl": null }`（清空），必须带 `If-Match`。写入只原子合并此字段到 `<dataRoot>/keiko.json`，不检测地址可达性、不重启 Gateway；清空后回到显式路径或 `/`。非法参数返回 HTTP 400 `INVALID_ARGUMENTS`，无权限或托管返回 403 `PERMISSION_DENIED`，缺少修订返回 428 `PRECONDITION_REQUIRED`，冲突返回 409 `CONFIG_REVISION_CONFLICT`。部署与生效规则见 [Gateway 访问配置](../../configuration.md#gateway-监听与远程访问)。
+
 ## 9. 手动检查更新
 
 `POST /v1/system/updates/check`，Bearer Token 鉴权，无请求正文，HTTP 200，禁止缓存。通道、源、当前版本和目标来自服务端。返回 [KeikoUpdateCheckResult](./schemas.md#keikoupdatecheckresult)，继承 SystemSettings：

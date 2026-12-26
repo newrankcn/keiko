@@ -23,6 +23,7 @@ import {
 } from '../../ui/dialog.js'
 import { EmptyState } from '../../ui/empty-state.js'
 import { VersionConflictBanner } from '../../ui/version-conflict-banner.js'
+import { GatewayAccessCard } from './GatewayAccessCard.js'
 import { SYSTEM_UPDATE_HEADING_ID } from './settings-routes.js'
 import { SystemUpdateProgress } from './SystemUpdateProgress.js'
 import { SystemReleaseNotes } from './SystemReleaseNotes.js'
@@ -58,7 +59,7 @@ export function SystemSettingsView({
   onAuthenticationRequired: () => void
   onOpenUserSettings?: () => void
 }) {
-  const { authMode, principal } = useAuth()
+  const { authMode, principal, isAdmin } = useAuth()
   const state = useSystemUpdates()
   const { settings, result, status } = state
   const [loading, setLoading] = useState(!settings)
@@ -161,8 +162,14 @@ export function SystemSettingsView({
   if (loading) return <div className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
     <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />正在加载系统设置…
   </div>
-  if (!settings) return <EmptyState className="flex-1" icon={Settings2} title="系统设置暂不可用" description={error}
-    action={<Button type="button" variant="outline" onClick={() => setReload((value) => value + 1)}>重新加载</Button>} />
+  const networkAccess = <GatewayAccessCard canEdit={isAdmin} onAuthenticationRequired={onAuthenticationRequired} />
+  if (!settings) return <div className="min-w-0 flex-1 overflow-y-auto">
+    <div className="mx-auto w-full max-w-3xl space-y-5 p-6">
+      {networkAccess}
+      <EmptyState icon={Settings2} title="版本与更新暂不可用" description={error}
+        action={<Button type="button" variant="outline" onClick={() => setReload((value) => value + 1)}>重新加载</Button>} />
+    </div>
+  </div>
 
   const busy = state.checking || state.saving || state.submitting || Boolean(status?.active)
   const selected = channels.find((item) => item.value === settings.channel)
@@ -181,7 +188,7 @@ export function SystemSettingsView({
     <div className="min-w-0 flex-1 overflow-y-auto">
       <div className="border-b border-border px-6 py-4">
         <h1 className="text-[15px] font-semibold">系统设置</h1>
-        <p className="mt-1 text-[12px] text-muted-foreground">{desktop ? '管理更新通道，检查和更新 Keiko 桌面应用。' : '管理更新通道，检查和更新当前连接的 Gateway。'}</p>
+        <p className="mt-1 text-[12px] text-muted-foreground">{desktop ? '管理网络访问、登录策略和 Keiko 桌面应用更新。' : '管理当前 Gateway 的网络访问、登录策略与版本更新。'}</p>
       </div>
       <div className="mx-auto w-full max-w-3xl space-y-5 p-6">
         <section className="space-y-4 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-keiko-sm)]" aria-labelledby="system-auth-security-heading">
@@ -252,6 +259,7 @@ export function SystemSettingsView({
             </div>
           )}
         </section>
+        {networkAccess}
         <section className="space-y-5 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-keiko-sm)]" aria-labelledby={SYSTEM_UPDATE_HEADING_ID}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 id={SYSTEM_UPDATE_HEADING_ID} ref={updateHeading} tabIndex={-1} className="scroll-mt-4 text-[14px] font-semibold">版本与更新</h2>

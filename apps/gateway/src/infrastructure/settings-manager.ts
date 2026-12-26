@@ -88,7 +88,7 @@ export interface ModelSetting {
  */
 export interface KeikoSettings {
   version: 1
-  /** Gateway 监听端口、绑定地址和 Web 来源；手工修改后重启生效。 */
+  /** Gateway 监听、规范对外地址、挂载路径和 Web 来源；重启生效。 */
   gateway?: GatewayAccessSettings
   /** 实例级托管浏览器；手工修改后重启生效。 */
   browser?: BrowserSettings
@@ -1146,6 +1146,29 @@ export class SettingsManager {
 
   /** 整份文件的修订，包含忽略的附加数据；常规情况下不受空白和键顺序影响。 */
   revision(): string { return settingsDocumentRevision(this.readDocument().source) }
+
+  /** 从同一文件快照读取网络访问设置与修订，保留显式和派生挂载路径的区别。 */
+  readGatewayAccessSettings(): { settings: GatewayAccessSettings | undefined; revision: string } {
+    const { effective, source } = this.readDocument()
+    return { settings: effective.gateway, revision: settingsDocumentRevision(source) }
+  }
+
+  /** 按文件修订原子替换对外地址，保留其他字段；派生路径和生效状态不落盘。 */
+  saveGatewayPublicUrl(publicUrl: string | null, expectedRevision: string): ReturnType<SettingsManager['readGatewayAccessSettings']> {
+    const { effective, source } = this.readDocument()
+    const revision = settingsDocumentRevision(source)
+    if (revision !== expectedRevision) throw Object.assign(new Error('配置已变更，请重新读取并合并'), { code: 'CONFIG_REVISION_CONFLICT', settingsRevision: revision })
+
+    const gateway = { ...effective.gateway }
+    if (publicUrl === null) delete gateway.publicUrl
+    else {
+      try { gateway.publicUrl = parseGatewayAccessSettings({ ...gateway, publicUrl }).publicUrl }
+      catch (cause) { throw Object.assign(new Error((cause as Error).message), { code: 'INVALID_ARGUMENTS' }) }
+    }
+    if (gateway.publicUrl === effective.gateway?.publicUrl) return { settings: effective.gateway, revision }
+    this.writeSettingsFile(preserveAdditionalFields({ ...effective, gateway }, source?.parsed))
+    return this.readGatewayAccessSettings()
+  }
 
   /** 同步读-核验-合并-写与其他保存入口共享事件循环门禁，不覆盖可检测的外部修改。 */
   replaceExtension(id: string, setting: ExtensionSetting | undefined, expectedRevision: string): string {

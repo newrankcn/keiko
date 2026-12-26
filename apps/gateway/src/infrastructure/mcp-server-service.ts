@@ -23,6 +23,9 @@ import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
 import { normalizeMcpOAuthTransportConfig } from './mcp-config-store.js'
 import { shouldInvalidateMcpOAuthState, type McpServerRegistry } from './mcp-server-registry.js'
 
+/** OAuth 回跳的固定路由前缀，生成登记 URI 和注册 HTTP 路由共用。 */
+export const MCP_OAUTH_CALLBACK_PREFIX = '/v1/mcp/oauth/callback'
+
 /** 管理面按需连接 MCP Server 与驱动 OAuth 授权流程的运行时边界。 */
 export interface McpManagementRuntime {
   test(
@@ -41,7 +44,8 @@ export interface McpManagementRuntime {
   }>
   retire(serverId: string): Promise<void>
   getConnectionStatus?(serverId: string): 'disconnected' | 'connected'
-  startOAuthSignIn?(server: McpServer, oauthClientSecret?: string): Promise<{ kind: 'authorized' | 'redirect'; flow?: McpOAuthFlowView }>
+  startOAuthSignIn?(server: McpServer, oauthClientSecret?: string, publicRedirectUrl?: string): Promise<{ kind: 'authorized' | 'redirect'; flow?: McpOAuthFlowView }>
+  completeGatewayOAuthSignIn?(serverId: string, requestTarget: string): Promise<boolean>
   getOAuthFlow?(serverId: string, flowId: string): McpOAuthFlowView
   completeOAuthSignIn?(server: McpServer, flowId: string, redirectUrl: string): Promise<McpOAuthFlowView>
   cancelOAuthSignIn?(serverId: string, flowId: string): Promise<McpOAuthFlowView>
@@ -54,7 +58,13 @@ export class McpServerService {
   constructor(
     private readonly registry: McpServerRegistry,
     private readonly runtime?: McpManagementRuntime,
+    private readonly publicUrl?: string,
   ) {}
+
+  /** 仅当启动快照提供 HTTPS 对外地址且支持两段式授权时开放回调。 */
+  get supportsGatewayOAuthCallback(): boolean {
+    return Boolean(this.publicUrl?.startsWith('https://') && this.runtime?.startOAuthSignIn && this.runtime?.completeGatewayOAuthSignIn)
+  }
 
   /** 每次启动或显式重载时重新发现已启用 Server；单个失败仅保留 missing/stale，不阻塞其他 Server。 */
   async refreshEnabledCatalogs(): Promise<readonly ReloadMcpServersFailure[]> {
@@ -254,19 +264,25 @@ export class McpServerService {
     return { tools, warnings: result.warnings }
   }
 
-  /** 发起指定 Streamable HTTP MCP Server 的本机 Loopback OAuth 登录流程。 */
+  /** 为指定 Streamable HTTP Server 发起生效模式的 OAuth 授权流程。 */
   async startOAuth(serverId: string): Promise<StartMcpOAuthResult> {
     const server = await this.requireServer(serverId)
     if (!this.runtime?.startOAuthSignIn) {
       throw serviceError(GATEWAY_ERROR_CODES.MCP_OAUTH_FAILED, 'MCP OAuth runtime is not configured')
     }
     const oauthClientSecret = await this.registry.getOAuthClientSecret(server.id, server.configFingerprint)
-    const outcome = await this.runtime.startOAuthSignIn(server, oauthClientSecret)
+    const outcome = await this.runtime.startOAuthSignIn(server, oauthClientSecret, this.getGatewayOAuthRedirectUrl(server))
     return {
       kind: outcome.kind,
       server: await this.toView(await this.requireServer(serverId)),
       ...(outcome.flow ? { flow: outcome.flow } : {}),
     }
+  }
+
+  /** 公开回调只交给现有内存会话处理，不返回 Server、流程详情或凭据。 */
+  async completeGatewayOAuthCallback(serverId: string, requestTarget: string): Promise<boolean> {
+    if (!this.supportsGatewayOAuthCallback) return false
+    return await this.runtime?.completeGatewayOAuthSignIn?.(serverId, requestTarget) ?? false
   }
 
   /** 查询进行中或刚结束的 OAuth 授权会话状态，同时返回最新脱敏 Server 视图。 */
@@ -340,6 +356,13 @@ export class McpServerService {
     return values
   }
 
+  private getGatewayOAuthRedirectUrl(server: McpServer): string | undefined {
+    if (!this.supportsGatewayOAuthCallback || server.transport.type !== 'streamable-http' ||
+        hasStaticAuthorizationHeader(server.transport.headerKeys) ||
+        server.transport.oauth?.callbackUrl !== undefined || server.transport.oauth?.callbackPort !== undefined) return undefined
+    return `${this.publicUrl}${MCP_OAUTH_CALLBACK_PREFIX}/${encodeURIComponent(server.id)}`
+  }
+
   private async toView(server: McpServer): Promise<McpServerView> {
     const [values, oauthClientSecret] = await Promise.all([
       this.registry.get(server.id, server.configFingerprint),
@@ -349,8 +372,10 @@ export class McpServerService {
     const oauth = server.transport.type === 'streamable-http'
       ? (await this.runtime?.getOAuthSummary?.(server, hasClientSecret) ?? fallbackOAuthSummary(server, hasClientSecret))
       : undefined
+    const publicOAuthRedirectUrl = this.getGatewayOAuthRedirectUrl(server)
     return {
       ...server,
+      ...(publicOAuthRedirectUrl ? { publicOAuthRedirectUrl } : {}),
       transport: cloneTransport(server.transport),
       hasCredentials: Boolean(values && Object.keys(values).length > 0),
       connectionStatus: this.runtime?.getConnectionStatus?.(server.id) ?? 'disconnected',

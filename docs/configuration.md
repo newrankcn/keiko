@@ -203,6 +203,7 @@ Gateway 安装、启动和重启会在变更服务或切换原生版本前校验
 | Web 输入区选择模型与思考等级 | 否 | 通过 Session 创建或更新接口保存模型和思考等级，同时将最近模型和按模型保存的思考等级写入当前设备 localStorage 的 `keiko.preferences`（按持久实例 ID 分组，`{ "<instanceId>": { "version": 1, ... } }`）；认证后按持久实例 ID 恢复，新会话继承最近可用选择，不修改 Agent 默认绑定。 |
 | 手工修改 Agent 名单、默认 Agent、模型绑定、工作目录、访问模式、限额 | 是 | 启动重新装配；未结束 Run 恢复时读取重新装配后的当前配置。 |
 | 手工修改 `gateway`、`browser`、`session`、`channels`、`bindings`、`logging`、`telemetry`、`mcpCatalogLimits` | 是 | 启动读取；运行期间不自动监视文件变更。 |
+| 通过系统设置的「网络访问」或 `PUT /v1/system/gateway-access` 修改 Gateway 对外访问地址 | 是 | 只保存 `keiko.json` 的 `gateway.publicUrl`；当前挂载路径、来源及 MCP 回调保持不变，直至重启。 |
 | 通过渠道配置页或 API 保存企业微信设置、路由和 Secret | 否 | 在线替换访问策略与路由，重建受影响账号连接；已有 Run 和已接收消息保留原路由，实际认证结果另读账号状态。 |
 | 扩展启停、配置保存、重启与卸载 | 否，显式操作 | 安装登记产物。Client 保存后同步，Host 变更在重启扩展后生效。重启扩展核对进程归属和 Run 工具引用，排空在途调用后重建共享宿主。 |
 | 手工修改企业微信凭据 | 是，或通过管理 API 应用 | 不自动重建现有连接；修复缺失或不可读凭据后可重新保存渠道配置，替换已连接账号的 Secret 应通过凭据 API 保存或重启。 |
@@ -324,10 +325,8 @@ Gateway 默认监听回环地址，仅信任本地浏览器和桌面客户端来
   "version": 1,
   "gateway": {
     "port": 16369,
-    "bind": "0.0.0.0",
-    "controlUi": {
-      "allowedOrigins": ["http://47.99.176.156:26100"]
-    }
+    "bind": "loopback",
+    "publicUrl": "https://tools.example.com/keiko"
   }
 }
 ```
@@ -336,54 +335,29 @@ Gateway 默认监听回环地址，仅信任本地浏览器和桌面客户端来
 | --- | --- | --- |
 | `gateway.port` | 整数；未配置时沿用 CLI / PORT，最终默认生产 `16369`、开发 `16370` | Gateway 实际监听端口，范围 1–65535；与公网映射端口可以不同。 |
 | `gateway.bind` | `"loopback"` 或 `"0.0.0.0"`；未配置时沿用 CLI / HOST，最终默认回环 | `loopback` 绑定 `127.0.0.1`；`0.0.0.0` 监听全部 IPv4 网卡。 |
-| `gateway.basePath` | 字符串，默认 `"/"` | 整套 HTTP 服务的挂载路径，如 `/keiko`、`/tools/keiko`；非根路径末尾 `/` 自动移除。每段仅允许 ASCII 字母、数字及 `._~-`，不得有空段、`.` / `..` 段、百分号编码、反斜杠、空白、协议、查询参数或片段。 |
+| `gateway.publicUrl` | 可选 HTTP(S) 绝对 URL，默认不设置 | 浏览器使用的对外基址，如 `https://tools.example.com/keiko`，不改变实际监听。允许指定端口和部署路径；规范化默认端口与末尾 `/`，拒绝凭据、查询、片段、通配主机或监听通配地址。路径须通过 `basePath` 规则，`https://` 才启用 MCP 自动回跳。 |
+| `gateway.basePath` | 字符串；省略时取 `publicUrl` 的路径，两者都省略时为 `/` | 整套 HTTP 服务的挂载路径，如 `/keiko`、`/tools/keiko`；若两项均写则规范化后的路径必须一致，显式 `/` 同样参与校验。非根路径末尾 `/` 自动移除。每段仅允许 ASCII 字母、数字及 `._~-`，不得有空段、`.` / `..` 段、百分号编码、反斜杠、空白、协议、查询或片段。 |
 | `gateway.controlUi.allowedOrigins` | 字符串数组，默认 `[]` | 额外信任的 HTTP(S) 浏览器来源，精确匹配协议、主机与端口，例如 `https://keiko.example.com`；允许末尾 `/`，默认端口归一化。不得带凭据、非根路径、查询参数或片段。 |
 | `gateway.auth.allowGatewayTokenWebLogin` | 布尔值，默认 `true` | 开启内置用户认证与权限管理后，是否允许 Web 端折叠切换使用 `gateway-token` 登录。设为 `false` 时，Web 隐藏该入口且服务端拒绝 Web 或非回环地址使用 `gateway-token`，本机回环 CLI 与原生 Desktop 不受影响。支持在系统设置页或通过 `POST /v1/auth/gateway-token-web-login/disable` 单向在线关闭（立即生效并写入 `keiko.json`）；应急重新开启须在宿主机手工修改为 `true`（或删除该字段）并重启 Gateway。 |
 | `gateway.auth.sessionTtlHours` | 整数，范围 1–720，默认 `168`（7 天） | 账号密码登录后签发的标准 HS256 JWT 单次有效期（小时），也是活跃页面自动续期的排程依据。修改后重启生效，对后续登录、改密与续签签发的新 JWT 生效。账号登录的 Web 页面在到期前自动续签，持续活跃时不因固定有效期强制重登；关闭页面或休眠超过有效期后需重新登录。 |
 
 显式配置的 `gateway.port` / `gateway.bind` 优先于旧服务定义中的 `--port` / `--host`、`PORT` / `HOST`；未配置的项继续沿用旧参数。`AppConfig.gateway` 可由嵌入式宿主显式覆盖文件中的整个 gateway 配置。配置按严格 JSON 读取，不支持注释、无引号字段或尾逗号。
 
-常规业务接口不配置或校验请求 Host 白名单；一次性浏览器授权接口额外限定字面回环 Host 与实际监听端口。`allowedOrigins` 只追加可信浏览器来源，本地与桌面来源继续可用；不接受 `*` 或子域通配符。HTTP、预检和两类 SSE 共用同一来源白名单，业务接口仍需 Bearer Token；非回环监听始终开启认证。未知字段、错误类型和非法条目会阻止配置加载。
+显式配置 `publicUrl` 后，其精确 Origin（协议、主机、端口，不含路径）成为可信 Web 来源，HTTP、预检、SSE 和 WebSocket 票据／升级共用启动时的来源配置。`controlUi.allowedOrigins` 继续追加其他精确来源，原本允许的本机与桌面入口不变。业务接口仍要求 Bearer Token，非回环监听始终开启认证。常规业务接口不校验请求 Host 白名单；一次性浏览器授权入口仍限本机直连。Gateway 不根据 `Host` 或转发头推断规范地址，也不会把本机入口重定向到该域名。共享域名的不同路径不提供浏览器 Origin 隔离，不互信的应用应使用不同域名。
 
-例中的 Gateway 监听容器 `16369`，公网 `26100` 需转发到该端口，云安全组和防火墙仍须放行公网入口。已有 LXC 转发或同容器反向代理指向 `127.0.0.1` 时，可保持 `bind: "loopback"`，只追加公网页面来源。`0.0.0.0` 是监听地址，浏览器仍使用实际公网 IP 或域名。先升级到包含此配置的新版本，修改文件后重启 Gateway 生效，运行中不热更新；健康检查和本地 CLI 通过运行时元数据读取实际端口，通配监听通过回环地址连接。公网 Web 建议使用 HTTPS。Web 内部 UUID 统一通过 `crypto.getRandomValues()` 生成，支持普通 HTTP 页面；此行为随前端资源更新并刷新页面生效。
+在「设置 → 系统运维 → 系统设置 → 网络访问」可查看已保存值、实际监听地址与生效路径；管理员可修改对外地址，保存只会更新 `gateway.publicUrl`，重启后才生效。清空后使用显式 `basePath` 或 `/`，派生路径不会写回文件。若清空地址但想保留原子路径，先在文件中显式固定等价的 `basePath`。由 `AppConfig.gateway` 托管时该卡片只读，保存不验证 DNS、证书或代理。降级到不识别 `publicUrl` 的版本前须删除字段，必要时保留等价的 `basePath`，并将外部 Web Origin 另列到 `controlUi.allowedOrigins`。详见[网络访问接口](./reference/http/gateway.md#网络访问设置)和 [Nginx 示例](./gateway-installation.md#nginx-反向代理)。
+
+同机代理可将 `https://tools.example.com/keiko/` 转发到实际监听的 `127.0.0.1:16369`；也可按部署需要通过容器或端口映射对外提供服务。`0.0.0.0` 是监听地址，不是用户访问地址。CLI、原生 Desktop、安装及更新探测均按运行记录本机直连，不依赖外部 DNS、TLS 或反代。公网 Web 建议使用 HTTPS。Web 内部 UUID 统一通过 `crypto.getRandomValues()` 生成，支持普通 HTTP 页面。
 
 ### URL 基础路径
 
-在已有配置的 `gateway` 中添加 `"basePath": "/keiko"`，重启后页面入口为 `/keiko/`，API、两类 SSE、图片和下载、Web 静态资源、Extension 静态资源及健康探测均位于该前缀下，例如 `/keiko/v1/agents`、`/keiko/assets/*` 和 `/keiko/health`。省略或设为 `/` 沿用原访问路径。配置非根路径后，旧根路径不再提供同一套接口；`GET/HEAD /keiko` 以 308 跳转到 `/keiko/`，保留查询参数。未知 API 与资源不会回退为 HTML。
+`gateway.basePath: "/keiko"` 或带同一路径的 `gateway.publicUrl` 使页面入口在重启后成为 `/keiko/`，API、SSE、WebSocket、图片和下载、Web 与 Extension 静态资源、健康探测均位于该前缀下，例如 `/keiko/v1/agents`、`/keiko/assets/*` 和 `/keiko/health`。生效路径为 `/` 时沿用根访问路径。若为子路径，旧根路径不再提供同一套接口；`GET/HEAD /keiko` 以 308 跳转到 `/keiko/`，保留查询参数。未知 API 与资源不会回退为 HTML。
 
 此前缀在启动时确定，不支持热更新。同一份新版 Web 产物可用于不同前缀，修改配置无需重新构建；首次使用须包含本次服务端与 Web 源码改动的新产物。服务端返回页面时注入公开路径并装配入口资源地址，BrowserRouter 与同源 Gateway 请求使用同一前缀；外部模型供应商的 baseUrl 不受影响。
 
-反向代理须保留前缀转发，不支持代理剥离前缀或通过 `X-Forwarded-Prefix` 改写路径。所有 WebSocket 长连接已统一收口至 `/v1/streams/`（控制面 `/v1/streams/events`、托管浏览器画面 `/v1/streams/browser/media`、工作区终端 `/v1/streams/terminal`），普通 HTTP 票据申请端点留在各自业务路径，可按需使用单条 `/v1/streams/` 规则转发 WebSocket：
+反向代理须保留前缀转发，不支持代理剥离前缀或通过 `X-Forwarded-Prefix` 改写路径。控制面、托管浏览器画面与工作区终端的 WebSocket 都在 `/v1/streams/` 下，HTTP 票据申请端点留在各自业务路径。部署示例见 [Nginx 反向代理](./gateway-installation.md#nginx-反向代理)。
 
-```nginx
-map $http_upgrade $keiko_connection_upgrade {
-    default upgrade;
-    ''      close;
-}
-
-location = /keiko {
-    return 308 /keiko/$is_args$args;
-}
-location ^~ /keiko/v1/streams/ {
-    proxy_pass http://127.0.0.1:16369;
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection $keiko_connection_upgrade;
-    proxy_set_header Origin $http_origin;
-    proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;
-    proxy_buffering off;
-    proxy_read_timeout 3600s;
-    proxy_send_timeout 3600s;
-}
-location /keiko/ {
-    proxy_pass http://127.0.0.1:16369;
-    proxy_http_version 1.1;
-    proxy_buffering off;
-    proxy_read_timeout 3600s;
-}
-```
-
-远程浏览器仍需把 `https://实际域名` 加入 `gateway.controlUi.allowedOrigins`，其中不附加 `/keiko`，业务请求继续携带 Bearer Token。`runtime/gateway.json` 与状态响应增加非敏感 `basePath`；CLI、服务安装/更新探测和原生桌面入口使用实际运行记录，缺字段的历史记录按 `/` 处理，不以尚未重启的新配置改变当前连接。此变更不涉及业务数据库或迁移；同源不同基础路径的浏览器多实例访问已完成验收。
+`runtime/gateway.json` 与状态响应中的非敏感 `basePath` 为生效挂载路径（含从 `publicUrl` 派生的路径）；缺字段的历史记录按 `/` 处理。只设置 `basePath` 不会生成对外 URL 或信任新的来源，需继续通过 `gateway.controlUi.allowedOrigins` 配置外部页面来源。此设置不涉及数据库或迁移。
 
 Vite 开发页面仍挂载根路径。连接带前缀的 Gateway 时，显式设置 `VITE_KEIKO_GATEWAY_URL=http://127.0.0.1:16370/keiko`；它同时用于启动前的健康等待和开发代理目标。独立 Web 部署若设置此变量或宿主注入 `__KEIKO_GATEWAY__.baseUrl`，地址须包含完整 Gateway 前缀；Web 自身部署到子路径时，静态托管方还须注入 `<meta name="keiko-base-path" content="/页面前缀" />` 并调整 HTML 入口资源路径及页面回退。
 
@@ -1001,7 +975,7 @@ mcp.json v1 是配置与凭据的唯一权威，Tool Catalog、连接及发现�
 | `maxToolDescriptionBytes` | `16384` |
 | `maxSchemaDepth` | `64` |
 
-OAuth 元数据发现、注册、换码和刷新请求的响应头与响应体各自受 `min(maxMessageBytes, 1 MiB)` 限制。见 [MCP 管理接口](./reference/http/mcp.md)。
+OAuth 元数据发现、注册、换码和刷新请求的响应头与响应体各自受 `min(maxMessageBytes, 1 MiB)` 限制。MCP 授权优先沿用显式 `oauth.callbackUrl` 或 `oauth.callbackPort` 的本机回环；未配置时，有生效的 HTTPS `gateway.publicUrl` 则由 Gateway 生成自动回调，否则使用临时回环。所有模式均能手动提交本次回调 URL；第三方预注册使用 MCP 服务页展示的完整 URI。见 [MCP 管理接口](./reference/http/mcp.md#gateway-https-自动回调)。
 
 MCP Server 本身不写入 `keiko.json`，静态配置与静态凭据统一保存在 `<dataRoot>/mcp.json`，OAuth 2.1 动态令牌、DCR 客户端与发现缓存保存在 `<dataRoot>/config/mcp-oauth.json`（后台刷新轮换 Token 不改变 `mcp.json`、管理 `version` 或 Run 配置指纹；整机加密备份随 `config/` 一并纳入，Scoped 便携导出会自动剥离 `oauth.clientSecret` 且不包含 `mcp-oauth.json`）。`mcp.json` 只接受严格 v1 扁平格式，支持可选字段 `protocol`（`"auto"` 或 `"2026-07-28"`，省略或 `"auto"` 时先执行 `initialize` 并在被拒时自动降级到无状态 MCP `2026-07-28`，设为 `"2026-07-28"` 时直接使用无状态协议并参与配置指纹；序列化时省略默认 `"auto"`），以及仅适用于 Streamable HTTP Server 的可选 `oauth` 对象（可为 `{}` 开启零配置自动发现 + DCR；支持 `clientId`、`clientSecret`、`callbackPort`、`callbackUrl`、`scope`、`clientName`、`authServerMetadataUrl` 及成对手动端点 `authorizationEndpoint`/`tokenEndpoint` 与可选 `issuer`；不可与静态 `Authorization` Header 同时配置；未显式配置 `oauth` 且无静态 `Authorization` Header 的 HTTP Server 也可手动发起或在收到 401 质询后完成 OAuth 授权）。Windows 下 stdio 的 `command` 仅填写可执行文件名或路径，参数须拆到 `args` 中填写（因 `cross-spawn@7.1.2` 安全修复，不再隐式拆分内嵌参数）。Server 的 `enabled` 是唯一访问开关，不配置 Agent 或逐 Tool 访问策略。可通过 `/v1/mcp/*` API 或 Web 控制台的 MCP 管理页面修改。详见 [MCP 管理接口](./reference/http/mcp.md)。
 

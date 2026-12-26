@@ -1,12 +1,14 @@
 import type { GatewayRuntimeMetadata } from './index.js'
 
-/** Gateway 启动监听、整体挂载路径与 Web 来源配置；手工修改后重启生效，业务接口仍使用 Bearer Token。 */
+/** Gateway 的启动监听、对外入口与 Web 来源配置；写入配置后重启生效。 */
 export interface GatewayAccessSettings {
   /** 显式监听端口，范围 1–65535；省略时沿用启动参数或开发／生产默认值。 */
   port?: number
   /** loopback 绑定 127.0.0.1，0.0.0.0 绑定全部 IPv4 网卡；省略时沿用启动参数或回环默认值。 */
   bind?: 'loopback' | '0.0.0.0'
-  /** HTTP 整体挂载路径，默认 /；允许多级路径，重启生效，不包含协议、主机或查询参数。 */
+  /** 浏览器访问的规范 HTTP(S) 基址，可含部署路径；不是本机监听地址。 */
+  publicUrl?: string
+  /** 显式 HTTP 挂载路径；省略时由 publicUrl 派生，两者都未配置时为 /。 */
   basePath?: string
   controlUi?: {
     /** 额外信任的 HTTP(S) 浏览器来源，精确到协议、主机与端口；省略时不追加来源。 */
@@ -19,6 +21,21 @@ export interface GatewayAccessSettings {
     /** 用户 JWT 有效期（小时），范围 1–720，默认 168（7 天）。 */
     sessionTtlHours?: number
   }
+}
+
+/** 网络访问管理视图；磁盘配置与本次进程使用的地址独立显示。 */
+export interface GatewayAccessView {
+  revision: string
+  managed: boolean
+  restartRequired: boolean
+  /** explicitBasePath 表示文件是否固定挂载路径；清空 publicUrl 时仍保留该路径。 */
+  saved: { publicUrl: string | null; basePath: string; explicitBasePath: string | null }
+  effective: { publicUrl: string | null; basePath: string; host: string; port: number }
+}
+
+/** 只更新规范对外地址；null 删除该字段，不修改监听配置或显式挂载路径。 */
+export interface UpdateGatewayAccessInput {
+  publicUrl: string | null
 }
 
 /** 规范化部署前缀；省略为根路径，移除非根路径末尾的 /，非法路径抛出 TypeError。 */
@@ -50,18 +67,43 @@ export function normalizeGatewayOrigin(value: unknown): string | undefined {
   }
 }
 
-/** 严格解析启动访问配置并复制白名单；省略时返回空配置，未知字段或非法条目抛出 TypeError。 */
+function parseGatewayPublicUrl(value: unknown): { publicUrl: string; basePath: string } {
+  const invalid = () => new TypeError('gateway.publicUrl must be an absolute HTTP(S) URL with a valid host, port and basePath, without credentials, query or fragment')
+  if (typeof value !== 'string' || /[\s\u0000-\u001f\u007f\\@%]/u.test(value)) throw invalid()
+  const parts = /^(https?:\/\/[^/?#]+)(\/[^?#]*)?$/iu.exec(value)
+  if (!parts || parts[1].endsWith(':')) throw invalid()
+  try {
+    // 校验原始路径，不能让 WHATWG URL 解析器先消除 .、.. 等段。
+    const basePath = normalizeGatewayBasePath(parts[2])
+    const url = new URL(parts[1])
+    if (!/^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?|\[[a-f0-9:]+\])$/i.test(url.hostname) ||
+        url.hostname === '0.0.0.0' || url.hostname === '[::]' || url.port === '0') throw invalid()
+    return { publicUrl: url.origin + (basePath === '/' ? '' : basePath), basePath }
+  } catch {
+    throw invalid()
+  }
+}
+
+/** 严格解析启动访问配置，规范化对外 URL 并派生挂载路径；非法条目抛出 TypeError，不回写原配置。 */
 export function parseGatewayAccessSettings(value: unknown): GatewayAccessSettings {
   if (value === undefined) return {}
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('gateway must be an object')
   const settings = value as Record<string, unknown>
   for (const field of Object.keys(settings)) {
-    if (field !== 'port' && field !== 'bind' && field !== 'basePath' && field !== 'controlUi' && field !== 'auth') {
+    if (field !== 'port' && field !== 'bind' && field !== 'basePath' && field !== 'publicUrl' && field !== 'controlUi' && field !== 'auth') {
       throw new TypeError(`Unknown field: gateway.${field}`)
     }
   }
   const result: GatewayAccessSettings = {}
   if (settings.basePath !== undefined) result.basePath = normalizeGatewayBasePath(settings.basePath)
+  if (settings.publicUrl !== undefined) {
+    const { publicUrl, basePath } = parseGatewayPublicUrl(settings.publicUrl)
+    if (result.basePath !== undefined && result.basePath !== basePath) {
+      throw new TypeError('gateway.publicUrl path must match gateway.basePath')
+    }
+    result.publicUrl = publicUrl
+    result.basePath = basePath
+  }
   if (settings.port !== undefined) {
     if (typeof settings.port !== 'number' || !Number.isInteger(settings.port) || settings.port < 1 || settings.port > 65535) {
       throw new TypeError('gateway.port must be an integer from 1 to 65535')

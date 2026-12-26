@@ -5,11 +5,11 @@ import type {
   CreateMcpServerInput,
   UpdateMcpServerInput,
 } from '@keiko/protocol/gateway'
-import type { McpServerService } from '../../../infrastructure/mcp-server-service.js'
+import { MCP_OAUTH_CALLBACK_PREFIX, type McpServerService } from '../../../infrastructure/mcp-server-service.js'
 import { parseIfMatch, parsePositiveVersion, setEntityTag } from '../concurrency.js'
 
-/** 注册 MCP Server 与 Tool Catalog 管理端点。 */
-export function registerMcpRoutes(app: FastifyInstance, service: McpServerService): void {
+/** 注册 MCP 管理端点；显式启用时单独挂载 HTTPS 回跳，回跳不继承管理权限或返回管理数据。 */
+export function registerMcpRoutes(app: FastifyInstance, service: McpServerService, writesAllowed: () => boolean): void {
   const manage = { config: { requiredPermission: 'mcp:manage' as const } }
   app.get('/v1/mcp/servers', { config: { authenticatedOnly: true } }, async () => ({ servers: await service.listServers() }))
 
@@ -88,6 +88,34 @@ export function registerMcpRoutes(app: FastifyInstance, service: McpServerServic
     const { serverId } = request.params as { serverId: string }
     return service.disconnectOAuth(serverId)
   })
+
+  if (service.supportsGatewayOAuthCallback) {
+    app.get<{ Params: { serverId: string } }>(`${MCP_OAUTH_CALLBACK_PREFIX}/:serverId`, {
+      exposeHeadRoute: false,
+      config: { publicAuth: true },
+      onSend: async (_request, reply, payload) => {
+        reply.header('Cache-Control', 'no-store').header('Referrer-Policy', 'no-referrer')
+          .header('Content-Security-Policy', "default-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+          .header('X-Content-Type-Options', 'nosniff')
+        return payload
+      },
+    }, async (request, reply) => {
+      reply.type('text/html; charset=utf-8')
+      if (!writesAllowed()) {
+        return reply.status(503).send(callbackPage('Gateway 暂时不能完成授权，请返回 Keiko 后重试。'))
+      }
+      let completed = false
+      try { completed = await service.completeGatewayOAuthCallback(request.params.serverId, request.raw.url ?? '') }
+      catch { /* 上游响应可能含授权参数；此入口只给固定提示，详情由受保护的流程查询收口。 */ }
+      return completed
+        ? reply.send(callbackPage('授权已完成。请关闭此页面，返回 Keiko。'))
+        : reply.status(400).send(callbackPage('未能完成授权。请返回 Keiko 查看或重新发起授权。'))
+    })
+  }
+}
+
+function callbackPage(message: string): string {
+  return `<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><title>Keiko OAuth</title><p>${message}</p></html>`
 }
 
 function requireBody<T>(value: unknown): T {

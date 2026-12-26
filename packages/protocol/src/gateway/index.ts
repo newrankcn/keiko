@@ -392,6 +392,8 @@ export interface McpServerView extends McpServer {
   headerKeys?: readonly string[]
   /** 仅 streamable-http Server 返回；包含非敏感 OAuth 授权摘要，不含密钥或 Token。 */
   oauth?: McpOAuthStateSummary
+  /** 当使用 Gateway HTTPS 自动回调时，返回可在 OAuth 提供方登记的完整 redirect_uri。 */
+  publicOAuthRedirectUrl?: string
 }
 
 export interface CreateMcpServerInput {
@@ -440,7 +442,7 @@ export interface McpOAuthFlowView {
   status: McpOAuthFlowStatus
   /** 待用户在浏览器打开的授权页面 URL（仅 pending 状态返回）。 */
   authorizationUrl?: string
-  /** 本次授权使用的 loopback 回调地址，便于用户核对或在远程场景手动粘贴回调 URL。 */
+  /** 本次授权实际使用的 HTTPS 或本机回环回调地址，不含响应参数。 */
   redirectUrl?: string
   /** 本次授权请求的 Scope（空格分隔）。 */
   scope?: string
@@ -463,7 +465,7 @@ export interface StartMcpOAuthResult {
 }
 
 export interface CompleteMcpOAuthInput {
-  /** 远程/SSH 等无法自动触发本机 loopback 回调时，用户从浏览器地址栏粘贴的完整回调 URL。 */
+  /** 无法自动回调时从浏览器地址栏粘贴的本次授权完整回调 URL。 */
   redirectUrl: string
 }
 

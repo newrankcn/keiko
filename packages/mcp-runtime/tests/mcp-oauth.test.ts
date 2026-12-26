@@ -238,7 +238,7 @@ async function startMockOAuthStack(options: {
         const code = params.get('code') ?? ''
         const verifier = params.get('code_verifier') ?? ''
         const record = issuedCodes.get(code)
-        if (!record || record.clientId !== clientId) {
+        if (!record || record.clientId !== clientId || record.redirectUri !== params.get('redirect_uri')) {
           res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'invalid_grant' }))
           return
         }
@@ -709,6 +709,96 @@ describe('McpRuntime OAuth 2.1 integration', () => {
 
     const conn = await runtime.test(server, {})
     expect(conn.serverName).toBe('mock-oauth-mcp')
+  })
+
+  it('预注册 HTTPS 客户端在拒绝错误 issuer 后仍可用原回调完成换码', async () => {
+    const clientId = 'pre-registered-https'
+    const clientSecret = 'fixture-client-secret'
+    const issuer = 'https://idp.example.test/oauth2'
+    const redirectUri = 'https://gateway.example.test/keiko/v1/mcp/oauth/callback/remote'
+    const stack = await startMockOAuthStack({ preRegisteredClient: { clientId, clientSecret }, issuerOverride: issuer, sendIssParam: true })
+    cleanups.push(stack.close)
+    const store = new MemoryMcpStore()
+    const oauthStore = new MemoryOAuthStore()
+    const server = buildHttpServer('remote', stack.mcpUrl, {
+      clientId, issuer, authorizationEndpoint: `${stack.authOrigin}/authorize`, tokenEndpoint: `${stack.authOrigin}/token`,
+    }, clientSecret)
+    store.setServer(server)
+    const runtime = new McpRuntime(store, { get: async () => ({}) }, { oauthStore })
+    cleanups.push(() => runtime.close())
+
+    const { flow } = await runtime.startOAuthSignIn(server, clientSecret, redirectUri)
+    expect(flow?.redirectUrl).toBe(redirectUri)
+    const redirect = new URL((await fetch(flow!.authorizationUrl!, { redirect: 'manual' })).headers.get('location')!)
+    const badRedirect = new URL(redirect)
+    badRedirect.searchParams.set('iss', 'https://other.example.test')
+    await expect(runtime.completeOAuthSignIn(server, flow!.flowId, badRedirect.href)).rejects.toMatchObject({ code: 'MCP_OAUTH_CALLBACK_INVALID' })
+    expect(runtime.getOAuthFlow(server.id, flow!.flowId).status).toBe('pending')
+    expect(stack.stats.tokenCodeCalls).toBe(0)
+
+    const callback = runtime.completeGatewayOAuthSignIn(server.id, redirect.pathname + redirect.search)
+    const pasted = runtime.completeOAuthSignIn(server, flow!.flowId, redirect.href)
+    await expect(callback).resolves.toBe(true)
+    await expect(pasted).resolves.toMatchObject({ status: 'completed' })
+    expect(stack.stats).toMatchObject({ registerCalls: 0, tokenCodeCalls: 1 })
+    expect(stack.stats.lastTokenAuthHeader).toContain('Basic ')
+  })
+
+  it('拒绝已取消、已过期或旧进程的 HTTPS 回调；同一 Server 并发发起只保留一条', async () => {
+    const stack = await startMockOAuthStack()
+    cleanups.push(stack.close)
+    const store = new MemoryMcpStore()
+    const oauthStore = new MemoryOAuthStore()
+    const server = buildHttpServer('remote', stack.mcpUrl, {})
+    store.setServer(server)
+    const newRuntime = () => {
+      const runtime = new McpRuntime(store, { get: async () => ({}) }, { oauthStore })
+      cleanups.push(() => runtime.close())
+      return runtime
+    }
+    const runtime = newRuntime()
+    const redirectUrl = 'https://gateway.example.test/v1/mcp/oauth/callback/remote'
+    const start = () => runtime.startOAuthSignIn(server, undefined, redirectUrl)
+    const callback = async (authorizationUrl: string) => {
+      const response = await fetch(authorizationUrl, { redirect: 'manual' })
+      return new URL(response.headers.get('location')!)
+    }
+    const target = (url: URL) => url.pathname + url.search
+
+    const first = start()
+    await expect(start()).rejects.toMatchObject({ code: 'MCP_OAUTH_FLOW_CONFLICT' })
+    const cancelled = (await first).flow!
+    const cancelledRedirect = await callback(cancelled.authorizationUrl!)
+    await runtime.cancelOAuthSignIn(server.id, cancelled.flowId)
+    await expect(runtime.completeGatewayOAuthSignIn(server.id, target(cancelledRedirect))).resolves.toBe(false)
+
+    const denied = (await start()).flow!
+    const deniedRedirect = new URL(redirectUrl)
+    deniedRedirect.searchParams.set('state', new URL(denied.authorizationUrl!).searchParams.get('state')!)
+    deniedRedirect.searchParams.set('error', 'access_denied')
+    deniedRedirect.searchParams.set('error_description', 'provider-only-description')
+    await expect(runtime.completeGatewayOAuthSignIn(server.id, target(deniedRedirect))).resolves.toBe(false)
+    const deniedFlow = runtime.getOAuthFlow(server.id, denied.flowId)
+    expect(deniedFlow.status).toBe('failed')
+    expect(deniedFlow.error).not.toContain('provider-only-description')
+
+    const changed = (await start()).flow!
+    const changedRedirect = await callback(changed.authorizationUrl!)
+    store.setServer({ ...server, configFingerprint: 'different-server-configuration' })
+    await expect(runtime.completeGatewayOAuthSignIn(server.id, target(changedRedirect))).rejects.toMatchObject({ code: 'MCP_OAUTH_FLOW_CONFLICT' })
+    expect(runtime.getOAuthFlow(server.id, changed.flowId).status).toBe('failed')
+    store.setServer(server)
+
+    const expired = (await start()).flow!
+    const expiredRedirect = await callback(expired.authorizationUrl!)
+    const restarted = newRuntime()
+    await expect(restarted.completeGatewayOAuthSignIn(server.id, target(expiredRedirect))).resolves.toBe(false)
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse(expired.expiresAt))
+    await expect(runtime.completeGatewayOAuthSignIn(server.id, target(expiredRedirect))).resolves.toBe(false)
+    expect(runtime.getOAuthFlow(server.id, expired.flowId).status).toBe('expired')
+
+    expect(stack.stats.tokenCodeCalls).toBe(0)
+    expect((await oauthStore.load(server.id))?.tokens).toBeUndefined()
   })
 
   it('supports manual OAuth endpoints without .well-known discovery and enforces pre-registered clientSecret and RFC 9207 issuer validation', async () => {

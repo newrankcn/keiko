@@ -405,7 +405,85 @@ Gateway 内置 Web 页面，远程访问使用同一 HTTP 端口，不需要单�
 keiko gateway restart
 ```
 
-新版 CLI 自动识别用户级／系统级服务，系统级重启需要时由 CLI 调用 sudo。文件中显式配置的端口和绑定地址优先于服务定义中的旧参数，无需重装服务；已有 LXC 代理指向容器 `127.0.0.1` 时，`bind` 可保持 `loopback`。浏览器打开公网地址，输入 `<dataRoot>/config/gateway-token` 中的 Token 完成连接。公网 Web 建议使用 HTTPS，避免普通 HTTP 下浏览器安全上下文功能不可用；域名、端口或协议变化时同步调整来源白名单。完整规则见[Gateway 监听与远程访问](./configuration.md#gateway-监听与远程访问)。
+新版 CLI 自动识别用户级／系统级服务，系统级重启需要时由 CLI 调用 sudo。文件中显式配置的端口和绑定地址优先于服务定义中的旧参数，无需重装服务；已有 LXC 代理指向容器 `127.0.0.1` 时，`bind` 可保持 `loopback`。使用下文的 `publicUrl` 时，其 Origin 自动生效，无需在白名单中重复填写；仅使用旧式端口映射与 `allowedOrigins` 时，域名、端口或协议变化须同步调整白名单。公网 Web 建议使用 HTTPS。完整规则见 [Gateway 监听与远程访问](./configuration.md#gateway-监听与远程访问)。
+
+### Nginx 反向代理
+
+先在受信网络初始化 Keiko 管理员，再将站点对外开放。将下面的 `gateway` 字段合并到 `<dataRoot>/keiko.json`（或在「系统设置 → 网络访问」保存 `publicUrl`），并重启 Gateway：
+
+```json
+{
+  "version": 1,
+  "gateway": {
+    "bind": "loopback",
+    "port": 16369,
+    "publicUrl": "https://tools.example.com/keiko"
+  }
+}
+```
+
+Nginx 在同机时可连 `http://127.0.0.1:16369`，跨容器时改为代理可达的实际地址和端口。`publicUrl` 描述浏览器看到的协议、端口和路径，而非上游监听；DNS、证书、安全组和 Nginx 均由部署方管理。若现有 `basePath` 已显式配置，必须与 URL 路径一致。若前置负载均衡终止 TLS 或映射端口，`publicUrl` 仍填用户实际访问的地址。
+
+以下为直接由 Nginx 终止 HTTPS 的子路径示例。替换证书文件与域名，将 `map`、`limit_req_zone`、`log_format` 和 `server` 放在 `http {}` 内：
+
+```nginx
+map $http_upgrade $keiko_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+limit_req_zone $binary_remote_addr zone=keiko_login:10m rate=5r/s;
+limit_req_zone $binary_remote_addr zone=keiko_oauth:10m rate=5r/s;
+log_format keiko_no_query '$remote_addr [$time_local] "$request_method $uri $server_protocol" $status $body_bytes_sent';
+
+server {
+    listen 443 ssl;
+    server_name tools.example.com;
+    ssl_certificate     /etc/nginx/tls/tools.example.com.fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/tools.example.com.key;
+
+    access_log /var/log/nginx/keiko-access.log keiko_no_query;
+    limit_req_status 429;
+    proxy_http_version 1.1;
+    proxy_set_header Host tools.example.com;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+
+    # 桌面一次性连接授权只走本机直连。
+    location = /keiko/v1/gateway/browser-authorizations { return 404; }
+    location = /keiko/v1/gateway/browser-authorizations/redeem { return 404; }
+
+    location = /keiko/v1/auth/login {
+        limit_req zone=keiko_login burst=10 nodelay;
+        proxy_pass http://127.0.0.1:16369;
+    }
+    location ^~ /keiko/v1/mcp/oauth/callback/ {
+        limit_req zone=keiko_oauth burst=10 nodelay;
+        access_log off;
+        # OSS Nginx 错误日志可能包含原始请求行；此敏感入口关闭该输出。
+        error_log /dev/null crit;
+        proxy_pass http://127.0.0.1:16369;
+    }
+    location ^~ /keiko/v1/streams/ {
+        proxy_set_header Host tools.example.com;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $keiko_connection_upgrade;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;
+        proxy_pass http://127.0.0.1:16369;
+    }
+    location = /keiko {
+        proxy_pass http://127.0.0.1:16369;
+    }
+    location ^~ /keiko/ {
+        proxy_pass http://127.0.0.1:16369;
+    }
+}
+```
+
+- **根路径部署**：设 `publicUrl` 为 `https://tools.example.com`，删除 `location = /keiko`，把 `location ^~ /keiko/` 改成 `location /`，其余各 `location` 从 `/keiko/v1/...` 改成 `/v1/...`。子路径部署保留 `/keiko` 规则，让 Gateway 将该入口 308 到 `/keiko/`。
+- **不剥前缀**：`proxy_pass` 的端口后不要加 `/` 或 URI，不用 rewrite 或 `X-Forwarded-Prefix`。查询参数须原样送到回调，不能写入 Nginx、负载均衡、WAF 或采集平台日志；上例访问日志只用 `$uri`，不使用 `$request_uri` 或 `$request`。若有额外反代，按其能力遮蔽同样的敏感路径和查询参数。限流示例按代理看到的客户端 IP；在负载均衡后由部署方在可信入口做真正的客户端限流，不改变 Gateway 的代理信任策略。
+- **切换和验证**：变更前缀时同步修改 Gateway、Nginx `location` 与预注册 OAuth 客户端的回调 URI；域名或端口变化也须更新第三方登记。由部署方执行 `nginx -t`、重载代理后，核对 `/keiko/health`（根部署为 `/health`）、页面及深链接、SSE 和 `/v1/streams/` 下的 WebSocket，最后为测试 MCP Server 跑一次 HTTPS 回跳。Keiko 不修改或重载 Nginx。
 
 ## 更新 CLI 与 Gateway
 

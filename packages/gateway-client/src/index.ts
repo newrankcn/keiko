@@ -37,6 +37,8 @@ import type {
   AgentDeletionPreview, DeleteAgentInput, DeleteAgentResponse, JobSummary, JobListInput,
   SystemSettings,
   UpdateSystemSettingsInput,
+  GatewayAccessView,
+  UpdateGatewayAccessInput,
   KeikoUpdateCheckResult,
   KeikoUpdateStatus,
   ApplyKeikoUpdateInput,
@@ -536,6 +538,16 @@ export class KeikoGatewayClient {
   /** 读取连接的 Gateway 版本与更新偏好，不访问发布源。 */
   getSystemSettings(signal?: AbortSignal): Promise<SystemSettings> {
     return this.request('/v1/system/settings', { signal })
+  }
+
+  /** 查询网络访问的已保存值、当前监听与已生效的对外地址。 */
+  getGatewayAccess(signal?: AbortSignal): Promise<GatewayAccessView> {
+    return this.request('/v1/system/gateway-access', { signal })
+  }
+
+  /** 原子保存对外地址，不改变本次连接；要求当前配置修订。 */
+  updateGatewayAccess(input: UpdateGatewayAccessInput, expectedRevision: string): Promise<GatewayAccessView> {
+    return this.request('/v1/system/gateway-access', { method: 'PUT', headers: ifMatchHeaders(expectedRevision), body: JSON.stringify(input) })
   }
 
   /** 读取当前待重启恢复事务与最近一次启动期恢复结果。 */

@@ -225,10 +225,15 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     }
   }
 
-  /** 发起指定 Server 的本机 Loopback OAuth 授权流程。 */
-  async startOAuthSignIn(server: McpServer, oauthClientSecret?: string): Promise<StartOAuthSignInOutcome> {
+  /** 发起 OAuth 授权；第三个参数仅接受宿主从生效配置构造的 HTTPS 回调 URI。 */
+  async startOAuthSignIn(server: McpServer, oauthClientSecret?: string, publicRedirectUrl?: string): Promise<StartOAuthSignInOutcome> {
     if (!this.oauth) throw runtimeError('MCP_OAUTH_FAILED', 'MCP OAuth is not configured on this runtime')
-    return this.oauth.startSignIn(server, oauthClientSecret)
+    return this.oauth.startSignIn(server, oauthClientSecret, publicRedirectUrl)
+  }
+
+  /** 接收宿主路由转发的 HTTPS 回跳；失败或无匹配流程时不返回授权数据。 */
+  async completeGatewayOAuthSignIn(serverId: string, requestTarget: string): Promise<boolean> {
+    return await this.oauth?.completeByGatewayCallback(serverId, requestTarget) ?? false
   }
 
   /** 查询指定 Server 进行中或近期结束的 OAuth 授权会话状态。 */
