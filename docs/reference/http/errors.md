@@ -131,6 +131,9 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 50210 | `GATEWAY_SERVICE_UNSUPPORTED` | 400 | 不支持当前服务管理方式 |
 | 50211 | `RUNTIME_STOPPED` | 503 | 执行器已停止 |
 | 50212 | `RUNTIME_STOP_TIMEOUT` | 503 | 执行器停止超时 |
+| 50213 | `GATEWAY_RESTART_UNAVAILABLE` | 409 | 当前服务不支持在页面重启 |
+| 50214 | `GATEWAY_RESTART_BUSY` | 409 | 服务正在重启或有其他维护操作 |
+| 50215 | `GATEWAY_RESTART_CHANGED` | 409 | 服务或待恢复的备份已变化，请重新确认 |
 
 <a id="50300"></a>
 

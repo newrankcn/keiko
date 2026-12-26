@@ -23,6 +23,7 @@ export * from './runtime-resources.js'
 export * from './service-installation.js'
 export * from './desktop.js'
 export * from './backup.js'
+export * from './restart.js'
 export * from './rbac.js'
 
 export type { GatewayLaunchCommand, KeikoNativeManifest, KeikoNativeFile } from './native.js'
@@ -645,6 +646,9 @@ export const GATEWAY_ERROR_CODES = {
   GATEWAY_SERVICE_COMMAND_FAILED: 'GATEWAY_SERVICE_COMMAND_FAILED',
   GATEWAY_SERVICE_INVALID: 'GATEWAY_SERVICE_INVALID',
   GATEWAY_SERVICE_UNSUPPORTED: 'GATEWAY_SERVICE_UNSUPPORTED',
+  GATEWAY_RESTART_UNAVAILABLE: 'GATEWAY_RESTART_UNAVAILABLE',
+  GATEWAY_RESTART_BUSY: 'GATEWAY_RESTART_BUSY',
+  GATEWAY_RESTART_CHANGED: 'GATEWAY_RESTART_CHANGED',
   MODEL_PROVIDER_NOT_FOUND: 'MODEL_PROVIDER_NOT_FOUND',
   MODEL_PROVIDER_CONFLICT: 'MODEL_PROVIDER_CONFLICT',
   MODEL_NOT_FOUND: 'MODEL_NOT_FOUND',

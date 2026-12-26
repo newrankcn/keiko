@@ -102,7 +102,9 @@ export async function runGatewayProcess(
   process.on('SIGTERM', signalShutdown)
 
   try {
-    const result = await lifecycle.start(prepare())
+    const result = await lifecycle.start({ ...prepare(),
+      ...(process.platform === 'win32' ? { requestRestartShutdown: shutdown } : {}),
+    })
     if (!requested) onReady(result)
   } catch (error) {
     // 请求退出造成的 AbortError 属于正常停机；其他启动错误仍以失败退出码收尾。

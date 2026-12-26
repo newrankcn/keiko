@@ -26,6 +26,8 @@ export interface WebUpdateLifecycleHooks {
   onDrainStart?: () => void
   /** 更新未触发停机即失败或回退并解除门禁时触发，原地恢复被软排空挂起的会话。 */
   onDrainRevert?: () => Promise<void> | void
+  /** 重启预检预留与更新提交互斥，检查后须在同一同步段登记提交。 */
+  isRestarting?: () => boolean
 }
 
 /** 宿主一次性更新协调；状态文件跨 Gateway 重启，实际安装继续由现有 CLI 承担。 */
@@ -52,6 +54,9 @@ export class WebUpdateService {
   /** 所有新任务和 HTTP 写入口共享本门禁；读取和收尾继续开放。 */
   isBlocked(): boolean { return this.blocked || this.serviceMaintenanceActive() || desktopUpdateMaintenanceActive(this.dataRoot) }
 
+  /** 提交预检也占用维护入口，避免在关业务门禁前同时受理重启。 */
+  isApplying(): boolean { return this.submitting || this.isBlocked() }
+
   /** ready 前恢复门禁，定时确认执行器收尾；关闭 Gateway 只停观察，不取消更新。 */
   async start(): Promise<void> {
     await this.status()
@@ -74,6 +79,7 @@ export class WebUpdateService {
   /** 关闭准入后核对页面快照并固定目标；幂等重试返回原操作，不重新解析或改变已接受版本。 */
   async apply(idempotencyKey: string, input: ApplyKeikoUpdateInput): Promise<KeikoUpdateStatus> {
     if (!/^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/.test(idempotencyKey)) throw updateError('INVALID_ARGUMENTS', '必须提供有效的 Idempotency-Key。')
+    if (this.hooks?.isRestarting?.()) throw updateError('GATEWAY_RESTART_BUSY', '服务正在重启，请稍后再试。')
     if (this.submitting) throw updateError('KEIKO_UPDATE_BUSY', '更新请求正在提交。')
     this.submitting = true
     try {

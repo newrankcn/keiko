@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router'
 import { identifyKeikoDistributionSource } from '@keiko/protocol/gateway'
 import type { KeikoDistributionSourceId, KeikoUpdateChannel } from '@keiko/protocol/gateway'
@@ -24,6 +24,7 @@ import {
 import { EmptyState } from '../../ui/empty-state.js'
 import { VersionConflictBanner } from '../../ui/version-conflict-banner.js'
 import { GatewayAccessCard } from './GatewayAccessCard.js'
+import { GatewayRestartCard } from './GatewayRestartCard.js'
 import { SYSTEM_UPDATE_HEADING_ID } from './settings-routes.js'
 import { SystemUpdateProgress } from './SystemUpdateProgress.js'
 import { SystemReleaseNotes } from './SystemReleaseNotes.js'
@@ -51,13 +52,15 @@ const EMERGENCY_TOKEN_RECOVERY_SNIPPET = `{
   }
 }`
 
-/** 按安装产品展示版本、更新状态与登录认证安全策略；桌面只展示应用版本，离开页面不取消已提交的更新。 */
+/** 管理网络、认证与服务维护；离开页面不会取消已提交的重启或更新。 */
 export function SystemSettingsView({
   onAuthenticationRequired,
   onOpenUserSettings,
+  onRefreshAgents,
 }: {
   onAuthenticationRequired: () => void
   onOpenUserSettings?: () => void
+  onRefreshAgents: () => void
 }) {
   const { authMode, principal, isAdmin } = useAuth()
   const state = useSystemUpdates()
@@ -66,6 +69,11 @@ export function SystemSettingsView({
   const [error, setError] = useState('')
   const [savedNotice, setSavedNotice] = useState('')
   const [reload, setReload] = useState(0)
+  const refreshAfterRestart = useCallback(() => {
+    setError('')
+    onRefreshAgents()
+    setReload((value) => value + 1)
+  }, [onRefreshAgents])
   const [disableDialogOpen, setDisableDialogOpen] = useState(false)
   const [disablingTokenLogin, setDisablingTokenLogin] = useState(false)
   const [authSecurityError, setAuthSecurityError] = useState('')
@@ -162,10 +170,13 @@ export function SystemSettingsView({
   if (loading) return <div className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground" role="status">
     <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />正在加载系统设置…
   </div>
-  const networkAccess = <GatewayAccessCard canEdit={isAdmin} onAuthenticationRequired={onAuthenticationRequired} />
+  const networkAccess = <GatewayAccessCard key={reload} canEdit={isAdmin} onAuthenticationRequired={onAuthenticationRequired} />
+  const restart = <GatewayRestartCard updating={state.submitting || Boolean(status?.active)}
+    onAuthenticationRequired={onAuthenticationRequired} onRestarted={refreshAfterRestart} />
   if (!settings) return <div className="min-w-0 flex-1 overflow-y-auto">
     <div className="mx-auto w-full max-w-3xl space-y-5 p-6">
       {networkAccess}
+      {restart}
       <EmptyState icon={Settings2} title="版本与更新暂不可用" description={error}
         action={<Button type="button" variant="outline" onClick={() => setReload((value) => value + 1)}>重新加载</Button>} />
     </div>
@@ -260,6 +271,7 @@ export function SystemSettingsView({
           )}
         </section>
         {networkAccess}
+        {restart}
         <section className="space-y-5 rounded-2xl border border-border bg-card p-5 shadow-[var(--shadow-keiko-sm)]" aria-labelledby={SYSTEM_UPDATE_HEADING_ID}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 id={SYSTEM_UPDATE_HEADING_ID} ref={updateHeading} tabIndex={-1} className="scroll-mt-4 text-[14px] font-semibold">版本与更新</h2>

@@ -28,10 +28,11 @@ export async function runGatewayCommand(
 }
 
 /** 页面在停机前核对固定服务命令的 sudo 策略；授权随后仍可能失效，执行失败继续按事务保留恢复事实。 */
-export async function assertGatewayCommandPermission(executable: string, args: readonly string[]): Promise<void> {
+export async function assertGatewayCommandPermission(executable: string, args: readonly string[],
+  message = '页面更新缺少所需非交互 sudo 授权；请由原安装账号在终端执行 keiko update。'): Promise<void> {
   if (process.geteuid?.() === 0) return
   try { await executeResourceCommand(gatewaySudo(), ['-n', '-l', '--', executable, ...args], { timeout: 15_000 }) }
   catch (cause) {
-    throw Object.assign(updateError('GATEWAY_SERVICE_PERMISSION_REQUIRED', '页面更新缺少所需非交互 sudo 授权；请由原安装账号在终端执行 keiko update。'), { cause })
+    throw Object.assign(updateError('GATEWAY_SERVICE_PERMISSION_REQUIRED', message), { cause })
   }
 }

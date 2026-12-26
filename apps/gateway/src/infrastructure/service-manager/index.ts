@@ -41,6 +41,7 @@ import { GatewayRuntimeMetadataStore, isGatewayProcessAlive } from '../gateway-r
 import { GatewayCredentialStore } from '../gateway-credentials.js'
 import { resolveDefaultGatewayPort } from '../gateway-port.js'
 import { parseInstalledDefinition, readInstalledVersion } from './installed-config.js'
+import { runGatewayCommand } from '../gateway-command.js'
 import { compareVersions } from '../semver.js'
 import { redactSensitiveText } from '../file-logger.js'
 import { SettingsManager } from '../settings-manager.js'
@@ -58,7 +59,15 @@ const GATEWAY_READY_TIMEOUT_MS = 10 * 60_000
 const GATEWAY_READY_POLL_INTERVAL_MS = 250
 const WINDOWS_STOP_TIMEOUT_MS = 25_000
 const WINDOWS_TASK_POLL_INTERVAL_MS = 1_000
-const WINDOWS_TASK_QUERY_TIMEOUT_MS = 15_000
+const SERVICE_QUERY_TIMEOUT_MS = 15_000
+
+interface ManagedRestart {
+  pid: number
+  verify: () => Promise<GatewayInstalledConfiguration>
+  /** 页面只允许固定服务命令的既有非交互权限。 */
+  systemctl?: string
+  stopWindows: () => Promise<void>
+}
 
 interface ServiceDefinitionBackup {
   content?: string
@@ -276,7 +285,7 @@ export class GatewayServiceManager {
   }
 
   /** 仅激活尚未应用的版本；就绪和版本共用一次等待，普通启动不进入无变更的升级回滚。 */
-  private async startService(restart = false, expectedInstallation?: NativeInstallation): Promise<GatewayServiceStatus> {
+  private async startService(restart = false, expectedInstallation?: NativeInstallation, managed?: ManagedRestart): Promise<GatewayServiceStatus> {
     this.assertNoDesktopInstance()
     await this.requireInstalled()
     if (!this.installing) {
@@ -286,6 +295,7 @@ export class GatewayServiceManager {
       if (path.resolve(configuration.dataRoot) !== this.dataRoot || configuration.host !== this.host ||
         configuration.port !== this.port || configuration.environment !== this.environment ||
         configuration.gatewayTokenFile !== this.gatewayTokenFile) {
+        if (managed) throw serviceError('GATEWAY_RESTART_CHANGED', '服务配置已变化，请重新确认。')
         const manager = new GatewayServiceManager({
           dataRoot: configuration.dataRoot, host: configuration.host, port: configuration.port,
           environment: configuration.environment, gatewayTokenFile: configuration.gatewayTokenFile,
@@ -303,27 +313,44 @@ export class GatewayServiceManager {
       const installation = this.nativeStore.configuredInstallation(configuration.launchCommand.executable)
       if (installation) {
         const active = this.nativeStore.serviceInstallation()
-        if (active?.manifest.digest !== installation.manifest.digest) return this.startNativeInstallation(installation)
+        if (active?.manifest.digest !== installation.manifest.digest) {
+          if (managed) throw serviceError('GATEWAY_RESTART_CHANGED', '已有其他版本待启用，请在终端处理后重试。')
+          return this.startNativeInstallation(installation)
+        }
         expectedInstallation = installation
       }
     }
     // 记录本次请求前的运行时间，避免把旧任务退出结果误当作此次启动失败。
     const previousWindowsRunTime = this.platform === 'win32'
       ? (await this.readWindowsTaskResult()).lastRunTime : undefined
+    // 搬出旧进程树不会授予协调器接管别的服务的权限；读完定义和配置后、首次变更前再核对。
+    const verified = await managed?.verify()
     let startupRequestedAt = Date.now()
     if (this.platform === 'linux') {
-      await this.runOrThrow('systemctl', this.systemctlArgs(restart ? 'restart' : 'start', this.platformServiceName))
+      const args = this.systemctlArgs(restart ? 'restart' : 'start', this.platformServiceName)
+      if (managed) await runGatewayCommand(managed.systemctl ?? 'systemctl', args, Boolean(managed.systemctl), undefined, true)
+      else await this.runOrThrow('systemctl', args)
     } else if (this.platform === 'darwin') {
       // start 与 restart 都重新读取磁盘定义，应用 --no-start 留下的待应用更新。
-      await this.bootoutLaunchAgent()
-      await this.loadMacOSLaunchAgent()
+      await this.bootoutLaunchAgent(managed?.pid)
+      if (managed && verified) {
+        this.assertRestartDefinition(verified)
+        // RunAtLoad=true，不再用 kickstart -k 杀掉刚启动的进程。
+        await runGatewayCommand('launchctl', ['bootstrap', `gui/${this.launchctlTarget().uid}`, this.definitionPath])
+      } else await this.loadMacOSLaunchAgent()
     } else {
-      if (restart) await this.stop()
+      if (managed && verified) {
+        await managed.stopWindows()
+        this.assertRestartDefinition(verified)
+        await this.assertWindowsRestartTask(verified)
+      } else if (restart) await this.stop()
       startupRequestedAt = Date.now()
-      await this.runOrThrow('schtasks.exe', ['/Run', '/TN', this.platformServiceName])
+      const args = ['/Run', '/TN', this.platformServiceName]
+      if (managed) await runGatewayCommand('schtasks.exe', args)
+      else await this.runOrThrow('schtasks.exe', args)
     }
     const status = await this.waitForStartupStatus(startupRequestedAt, previousWindowsRunTime, expectedInstallation)
-    if (!this.installing && status.state === 'running') {
+    if (!managed && !this.installing && status.state === 'running') {
       // 缺失指针只能在已校验的固定副本启动就绪、运行版本核对成功后补回。
       if (expectedInstallation && !this.nativeStore.currentName()) this.nativeStore.commit(expectedInstallation)
       this.cleanupNativeArtifacts()
@@ -354,9 +381,57 @@ export class GatewayServiceManager {
     return this.status()
   }
 
-  /** 通过服务管理器重启并等待就绪；超时返回实际状态和原因，不自行 fork 替代进程。 */
-  async restart(): Promise<GatewayServiceStatus> {
-    return this.startService(true)
+  /** 通过服务管理器重启并等待就绪；页面协调器可附加归属校验及 Windows 优雅交接。 */
+  async restart(managed?: ManagedRestart): Promise<GatewayServiceStatus> {
+    return this.startService(true, undefined, managed)
+  }
+
+  /** 只验证平台管理器确实拥有该 PID；落盘定义、端口和健康探针都不能单独证明归属。 */
+  async assertOwnsRunningGateway(runtime: GatewayRuntimeMetadata, configuration: GatewayInstalledConfiguration): Promise<void> {
+    if (this.platform === 'win32') return this.assertWindowsRestartTask(configuration, runtime.pid)
+    if (this.platform === 'linux') {
+      const args = this.systemctlArgs('show', this.platformServiceName, '--property=MainPID,FragmentPath,NeedDaemonReload,ActiveState')
+      const result = await this.run('systemctl', args)
+      if (result.exitCode !== 0) throw commandError('systemctl', result, args)
+      const values = new Map(result.stdout.trim().split(/\r?\n/).map((line) => {
+        const i = line.indexOf('=')
+        return [line.slice(0, i), line.slice(i + 1)]
+      }))
+      if (values.get('MainPID') === String(runtime.pid) && values.get('ActiveState') === 'active' &&
+          values.get('NeedDaemonReload') === 'no' && this.matchesDefinitionPath(values.get('FragmentPath') ?? undefined)) return
+    } else {
+      const args = ['print', this.launchctlTarget().serviceTarget]
+      const result = await this.run('launchctl', args)
+      if (result.exitCode !== 0) throw commandError('launchctl', result, args)
+      if (/^\s*pid = (\d+)\s*$/m.exec(result.stdout)?.[1] === String(runtime.pid) &&
+          this.matchesDefinitionPath(/^\s*path = (.+)$/m.exec(result.stdout)?.[1]?.trim())) return
+    }
+    throw serviceError('GATEWAY_RESTART_UNAVAILABLE', '当前进程不属于已登记的服务。')
+  }
+
+  private assertRestartDefinition(configuration: GatewayInstalledConfiguration): void {
+    const hash = crypto.createHash('sha256').update(fs.readFileSync(this.definitionPath)).digest('hex')
+    if (!this.isOwnedDefinition() || hash !== configuration.definitionHash) {
+      throw serviceError('GATEWAY_RESTART_CHANGED', '服务定义已变化，未继续启动。')
+    }
+  }
+
+  private matchesDefinitionPath(value: string | undefined): boolean {
+    return Boolean(value && path.isAbsolute(value) && fs.realpathSync(value) === fs.realpathSync(this.definitionPath))
+  }
+
+  /** Windows 只等待原进程与任务自然退出；不把关不掉的服务交给 /End 或 Kill。 */
+  async waitForRestartTaskExit(): Promise<void> {
+    const deadline = Date.now() + 35_000
+    while (true) {
+      const status = await this.readWindowsTaskResult()
+      if (!status.active && status.lastTaskResult === 0) return
+      // 任务状态可能先变为非活跃，LastTaskResult 随后才从「运行中」切换为实际退出码。
+      if (!status.active && status.lastTaskResult !== 0x41301 || Date.now() >= deadline) {
+        throw serviceError('GATEWAY_SERVICE_COMMAND_FAILED', '服务未能正常退出，未尝试强制停止。')
+      }
+      await new Promise((resolve) => setTimeout(resolve, WINDOWS_TASK_POLL_INTERVAL_MS))
+    }
   }
 
   /** 读取已安装服务的实际配置；未安装返回 null，归属冲突、未知版本或定制覆盖拒绝更新。 */
@@ -793,17 +868,22 @@ export class GatewayServiceManager {
   }
 
   /** 等待旧注册和进程都退出后才返回，避免固定目录替换时破坏仍在读取资源的旧 Gateway。 */
-  private async bootoutLaunchAgent(): Promise<void> {
+  private async bootoutLaunchAgent(expectedPid?: number): Promise<void> {
     const target = this.launchctlTarget()
     const before = await this.run('launchctl', ['print', target.serviceTarget])
     if (before.exitCode !== 0) {
-      if (LAUNCHCTL_SERVICE_MISSING_PATTERN.test(before.stderr)) return
+      if (expectedPid === undefined && LAUNCHCTL_SERVICE_MISSING_PATTERN.test(before.stderr)) return
       throw commandError('launchctl', before)
     }
     const pid = /^\s*pid = (\d+)\s*$/m.exec(before.stdout)?.[1]
-    const result = await this.run('launchctl', ['bootout', target.serviceTarget])
-    if (result.exitCode !== 0 && !LAUNCHCTL_SERVICE_MISSING_PATTERN.test(result.stderr)) {
-      throw commandError('launchctl', result)
+    if (expectedPid !== undefined && pid !== String(expectedPid)) {
+      throw serviceError('GATEWAY_RESTART_CHANGED', '服务进程已变化，请重新确认。')
+    }
+    const args = ['bootout', target.serviceTarget]
+    if (expectedPid !== undefined) await runGatewayCommand('launchctl', args)
+    else {
+      const result = await this.run('launchctl', args)
+      if (result.exitCode !== 0 && !LAUNCHCTL_SERVICE_MISSING_PATTERN.test(result.stderr)) throw commandError('launchctl', result)
     }
     const deadline = Date.now() + LAUNCHCTL_UNLOAD_TIMEOUT_MS
     while (await this.isLaunchAgentLoaded(target.serviceTarget) || (pid && isProcessAlive(Number(pid)))) {
@@ -1017,21 +1097,51 @@ export class GatewayServiceManager {
     ].join('\n')
   }
 
+  /** 对照同账号任务的真实动作和运行实例；源码服务需匹配 cmd 包装器，完整包需匹配原生启动器。 */
+  private async assertWindowsRestartTask(configuration: GatewayInstalledConfiguration, gatewayPid?: number): Promise<void> {
+    const command = configuration.launchCommand
+    const launcherPath = this.windowsLauncherPath()
+    const bundle = serviceBundleForCommand(command)
+    const nativeLauncher = bundle?.manifest.windowsServiceLauncher && path.join(bundle.root, bundle.manifest.windowsServiceLauncher)
+    if (!nativeLauncher && (!fs.lstatSync(launcherPath).isFile() ||
+        fs.readFileSync(launcherPath, 'utf8') !== renderWindowsLauncher(configuration))) {
+      throw serviceError('GATEWAY_RESTART_UNAVAILABLE', 'Windows 服务启动器无法确认。')
+    }
+    const quote = (value: string) => "'" + value.replace(/'/g, "''") + "'"
+    const actionArguments = nativeLauncher
+      ? [path.join(configuration.dataRoot, 'logs', 'gateway-console.log'), command.executable, ...command.args].map(windowsQuote).join(' ')
+      : `/d /s /c ${windowsQuote(launcherPath)}`
+    const script = `$ErrorActionPreference='Stop'; $s=New-Object -ComObject Schedule.Service; $s.Connect(); ` +
+      `$t=$s.GetFolder('\\').GetTask(${quote(this.platformServiceName)}); $d=$t.Definition; ` +
+      `$user=$d.Principal.UserId; if ($user -notmatch '^S-1-') { ` +
+      `$user=(New-Object Security.Principal.NTAccount($user)).Translate([Security.Principal.SecurityIdentifier]).Value }; ` +
+      `if ($user -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -or $d.Principal.RunLevel -ne 0 -or $d.Actions.Count -ne 1) { return 'false' }; ` +
+      `$a=$d.Actions.Item(1); $cmd=Join-Path $env:SystemRoot 'System32\\cmd.exe'; ` +
+      `if ($a.Type -ne 0 -or $a.WorkingDirectory -or $a.Arguments -ine ${quote(actionArguments)} -or ` +
+      (nativeLauncher ? `$a.Path -ine ${quote(nativeLauncher)}` : `($a.Path -ine 'cmd.exe' -and $a.Path -ine $cmd)`) +
+      `) { return 'false' }; $runs=$t.GetInstances(0); ` +
+      (gatewayPid === undefined
+        ? `($runs.Count -eq 0 -and $t.State -ne 2 -and $t.State -ne 4) | ConvertTo-Json -Compress`
+        : `$p=Get-CimInstance Win32_Process -Filter 'ProcessId=${gatewayPid}'; ` +
+          `if (!$p -or $p.ExecutablePath -ine ${quote(command.executable)}) { return 'false' }; ` +
+          `$parent=Get-CimInstance Win32_Process -Filter ('ProcessId='+$p.ParentProcessId); ` +
+          `if (!$parent -or $parent.ExecutablePath -ine ${nativeLauncher ? quote(nativeLauncher) : '$cmd'} -or ` +
+          `$parent.CreationDate -gt $p.CreationDate) { return 'false' }; ` +
+          `for ($i=1; $i -le $runs.Count; $i++) { $engine=$runs.Item($i).EnginePID; $n=$parent; ` +
+          `for ($j=0; $n -and $j -lt 8; $j++) { if ($engine -gt 0 -and $n.ProcessId -eq $engine) { return 'true' }; ` +
+          `$up=Get-CimInstance Win32_Process -Filter ('ProcessId='+$n.ParentProcessId); ` +
+          `if (!$up -or $up.CreationDate -gt $n.CreationDate) { break }; $n=$up } }; 'false'`)
+    const result = await this.run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script])
+    if (result.exitCode !== 0 || result.stdout.trim() !== 'true') {
+      throw serviceError('GATEWAY_RESTART_UNAVAILABLE', '无法确认 Windows 计划任务的归属或其退出状态。')
+    }
+  }
+
   private writeWindowsLauncher(): void {
-    const launcher = [
-      '@echo off',
-      `set "KEIKO_HOME=${windowsBatchValue(this.dataRoot)}"`,
-      `set "KEIKO_ENV=${windowsBatchValue(this.environment)}"`,
-      `set "HOST=${windowsBatchValue(this.host)}"`,
-      `set "PORT=${windowsBatchValue(String(this.port))}"`,
-      ...(this.ripgrepPath ? [`set "KEIKO_RG_PATH=${windowsBatchValue(this.ripgrepPath)}"`] : []),
-      ...(this.gatewayTokenFile
-        ? [`set "KEIKO_GATEWAY_TOKEN_FILE=${windowsBatchValue(this.gatewayTokenFile)}"`]
-        : []),
-      [this.launchCommand.executable, ...this.launchCommand.args].map(windowsQuote).join(' '),
-      '',
-    ].join('\r\n')
-    this.writeAtomic(launcher, this.windowsLauncherPath())
+    this.writeAtomic(renderWindowsLauncher({
+      dataRoot: this.dataRoot, environment: this.environment, host: this.host, port: this.port,
+      ripgrepPath: this.ripgrepPath, gatewayTokenFile: this.gatewayTokenFile, launchCommand: this.launchCommand,
+    }), this.windowsLauncherPath())
   }
 
   private writeAtomic(content: string, targetPath = this.definitionPath): void {
@@ -1435,11 +1545,12 @@ function isGatewayState(value: unknown): value is GatewayState {
 }
 
 async function defaultCommandRunner(command: string, args: readonly string[]): Promise<GatewayServiceCommandResult> {
+  // 单次平台状态查询有界；不对系统自身负责计时的停启命令套用查询超时。
+  const query = command === 'powershell.exe' || command === 'plutil' || command === 'launchctl' && args[0] === 'print' ||
+    command === 'systemctl' && ['show', 'is-active'].includes(args[args[0] === '--user' ? 1 : 0] ?? '')
   try {
     const result = await execFileAsync(command, [...args], {
-      encoding: 'buffer', windowsHide: true,
-      // 单次 PowerShell 查询也须有界，避免系统命令卡住后绕过外层就绪与停止期限。
-      timeout: command === 'powershell.exe' ? WINDOWS_TASK_QUERY_TIMEOUT_MS : undefined,
+      encoding: 'buffer', windowsHide: true, timeout: query ? SERVICE_QUERY_TIMEOUT_MS : undefined,
     })
     const [stdout, stderr] = await Promise.all([decodeCommandOutput(result.stdout), decodeCommandOutput(result.stderr)])
     return { exitCode: 0, stdout, stderr }
@@ -1447,8 +1558,8 @@ async function defaultCommandRunner(command: string, args: readonly string[]): P
     return {
       exitCode: typeof error?.code === 'number' ? error.code : 1,
       stdout: await decodeCommandOutput(error?.stdout),
-      stderr: command === 'powershell.exe' && error?.killed
-        ? `Gateway Task Scheduler query timed out after ${WINDOWS_TASK_QUERY_TIMEOUT_MS / 1_000} seconds`
+      stderr: query && error?.killed
+        ? `Gateway service query timed out after ${SERVICE_QUERY_TIMEOUT_MS / 1_000} seconds`
         : await decodeCommandOutput(error?.stderr) || String(error?.message ?? ''),
     }
   }
@@ -1468,7 +1579,7 @@ async function decodeCommandOutput(output: Buffer | string | undefined): Promise
       `[Convert]::FromBase64String('${output.toString('base64')}')))`
     try {
       const decoded = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-        encoding: 'utf8', windowsHide: true, timeout: WINDOWS_TASK_QUERY_TIMEOUT_MS,
+        encoding: 'utf8', windowsHide: true, timeout: SERVICE_QUERY_TIMEOUT_MS,
       })
       return decoded.stdout
     } catch { /* 转码失败保留命令输出，不覆盖原始操作错误。 */ }
@@ -1559,6 +1670,21 @@ function windowsQuote(value: string): string {
     throw serviceError(GATEWAY_ERROR_CODES.GATEWAY_SERVICE_INVALID, 'Windows command argument is invalid')
   }
   return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1')}"`
+}
+
+function renderWindowsLauncher(options: Pick<GatewayInstalledConfiguration, 'dataRoot' | 'environment' | 'host' | 'port' |
+  'ripgrepPath' | 'launchCommand'> & { gatewayTokenFile?: string }): string {
+  return [
+    '@echo off',
+    `set "KEIKO_HOME=${windowsBatchValue(options.dataRoot)}"`,
+    `set "KEIKO_ENV=${windowsBatchValue(options.environment)}"`,
+    `set "HOST=${windowsBatchValue(options.host)}"`,
+    `set "PORT=${windowsBatchValue(String(options.port))}"`,
+    ...(options.ripgrepPath ? [`set "KEIKO_RG_PATH=${windowsBatchValue(options.ripgrepPath)}"`] : []),
+    ...(options.gatewayTokenFile ? [`set "KEIKO_GATEWAY_TOKEN_FILE=${windowsBatchValue(options.gatewayTokenFile)}"`] : []),
+    [options.launchCommand.executable, ...options.launchCommand.args].map(windowsQuote).join(' '),
+    '',
+  ].join('\r\n')
 }
 
 function windowsBatchValue(value: string): string {

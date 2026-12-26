@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Navigate, useLocation, useNavigate, useParams } from 'react-router'
 import { useStore } from 'zustand'
 import { SystemUpdateButton } from '../SystemUpdateButton.js'
@@ -26,6 +26,7 @@ export function SettingsPage({ onAuthenticationRequired, onDisconnect }: {
   const defaultAgentId = useStore(appStore, (state) => state.defaultAgentId)
   const isGatewayHealthy = useStore(appStore, (state) => state.isGatewayHealthy)
   const [retry, setRetry] = useState(0)
+  const refreshAgents = useCallback(() => setRetry((value) => value + 1), [])
   const [agentsLoading, setAgentsLoading] = useState(true)
   const [agentsError, setAgentsError] = useState('')
   const agentRevision = useRef(0)
@@ -94,7 +95,7 @@ export function SettingsPage({ onAuthenticationRequired, onDisconnect }: {
       <div className="flex h-screen w-screen flex-col overflow-hidden bg-background text-foreground font-sans antialiased">
         <GlobalHeader
           isGatewayHealthy={isGatewayHealthy}
-          onRetryHealthCheck={loadAgents ? () => setRetry((value) => value + 1) : undefined}
+          onRetryHealthCheck={loadAgents ? refreshAgents : undefined}
           onDisconnect={onDisconnect}
           updateAction={activeTab !== 'system' && <SystemUpdateButton returnTo={returnTo} tooltipSide="bottom" />}
           onOpenSettings={close}
@@ -108,7 +109,7 @@ export function SettingsPage({ onAuthenticationRequired, onDisconnect }: {
             defaultAgentId={defaultAgentId}
             agentsLoading={agentsLoading}
             agentsError={agentsError}
-            onRefreshAgents={() => setRetry((value) => value + 1)}
+            onRefreshAgents={refreshAgents}
             onAgentUpdated={(agent) => {
               if (!mounted.current) return
               agentRevision.current += 1

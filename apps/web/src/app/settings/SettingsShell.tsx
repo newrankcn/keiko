@@ -290,6 +290,7 @@ export function SettingsShell({
           {activeTab === 'system' && (
             <SystemSettingsView
               onAuthenticationRequired={onAuthenticationRequired}
+              onRefreshAgents={onRefreshAgents}
               onOpenUserSettings={hasPermission('user:manage') ? () => onTabChange('users') : undefined}
             />
           )}

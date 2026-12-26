@@ -5,22 +5,24 @@ import os from 'node:os'
 import { promisify } from 'node:util'
 import type { GatewayLaunchCommand, KeikoUpdateTaskContext } from '@keiko/protocol/gateway'
 import { updateError } from './update-support.js'
-import { runGatewayCommand } from './gateway-command.js'
+import { assertGatewayCommandPermission, runGatewayCommand } from './gateway-command.js'
 import { readUpdateJson, writeUpdateJson } from './web-update-state.js'
 
 const execute = promisify(execFile)
 const ps = (value: string) => "'" + value.replace(/'/g, "''") + "'"
 const xml = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
-/** 固定 UUID 标识隔离临时任务，所有平台都只执行一次，不配置自动重试。 */
+/** 固定 UUID 隔离一次性系统任务；重启复用进程隔离，不读写更新事务。 */
 export class WebUpdateTask {
   readonly name: string
   readonly directory: string
+  readonly logFile: string
 
-  constructor(private readonly dataRoot: string, readonly operationId: string) {
-    if (!/^[a-f0-9-]{36}$/.test(operationId)) throw updateError('KEIKO_UPDATE_STATE_INVALID', '无效的更新任务 ID。')
-    this.name = 'keiko-update-' + operationId
-    this.directory = path.join(dataRoot, 'runtime/update-runner', operationId)
+  constructor(private readonly dataRoot: string, readonly operationId: string, private readonly purpose: 'update' | 'restart' = 'update') {
+    if (!/^[a-f0-9-]{36}$/.test(operationId)) throw updateError('KEIKO_UPDATE_STATE_INVALID', '无效的系统任务 ID。')
+    this.name = `keiko-${purpose}-${operationId}`
+    this.directory = path.join(dataRoot, 'runtime', `${purpose}-runner`, operationId)
+    this.logFile = path.join(this.directory, `${purpose}.log`)
   }
 
   /** 预检任务设施；systemTask 只选择 Linux 系统管理器，不将更新进程改为 root。 */
@@ -62,15 +64,31 @@ export class WebUpdateTask {
     else await this.launch(command)
   }
 
+  /** 无用户 bus 时只核对本次固定系统任务的已有授权，不提示输入口令。 */
+  async assertRestartPermission(command: GatewayLaunchCommand, systemTask: boolean): Promise<void> {
+    if (systemTask) await assertGatewayCommandPermission('/usr/bin/systemd-run', this.systemTaskArguments(command),
+      '无法启动独立重启任务。请在服务所在设备执行 keiko gateway restart。')
+  }
+
+  /** 在独立控制组或计划任务中执行重启，不继承待停止服务的进程归属。 */
+  async startRestart(command: GatewayLaunchCommand, windowsLauncher: string | undefined, systemTask: boolean): Promise<void> {
+    this.saveContext(systemTask)
+    if (systemTask) await this.launchSystemTask(command, true)
+    else await this.launch(command, windowsLauncher)
+  }
+
   private async launchSystemTask(command: GatewayLaunchCommand, nonInteractive: boolean): Promise<void> {
     if (process.platform !== 'linux') throw updateError('KEIKO_UPDATE_UNSUPPORTED_INSTALLATION', '系统级独立任务只支持 Linux。')
-    await runGatewayCommand('/usr/bin/systemd-run', ['--unit', this.name, '--collect', '--property=Type=exec',
-        '--property=Restart=no', '--property=RuntimeMaxSec=66min', '--property=KillMode=control-group',
-        '--uid=' + process.getuid!(), '--gid=' + process.getgid!(), '--property=WorkingDirectory=' + os.homedir(),
-        '--property=StandardOutput=append:' + path.join(this.directory, 'update.log'),
-        '--property=StandardError=append:' + path.join(this.directory, 'update.log'),
-        '--setenv=HOME=' + os.homedir(), '--setenv=USER=' + os.userInfo().username, '--setenv=LOGNAME=' + os.userInfo().username,
-        '--', command.executable, ...command.args], process.geteuid?.() !== 0, undefined, nonInteractive)
+    await runGatewayCommand('/usr/bin/systemd-run', this.systemTaskArguments(command), process.geteuid?.() !== 0, undefined, nonInteractive)
+  }
+
+  private systemTaskArguments(command: GatewayLaunchCommand): string[] {
+    return ['--unit', this.name, '--collect', '--property=Type=exec',
+      '--property=Restart=no', `--property=RuntimeMaxSec=${this.purpose === 'restart' ? 15 : 66}min`, '--property=KillMode=control-group',
+      '--uid=' + process.getuid!(), '--gid=' + process.getgid!(), '--property=WorkingDirectory=' + os.homedir(),
+      '--property=StandardOutput=append:' + this.logFile, '--property=StandardError=append:' + this.logFile,
+      '--setenv=HOME=' + os.homedir(), '--setenv=USER=' + os.userInfo().username, '--setenv=LOGNAME=' + os.userInfo().username,
+      '--', command.executable, ...command.args]
   }
 
   private saveContext(systemTask: boolean): void {
@@ -94,10 +112,11 @@ export class WebUpdateTask {
 
   private async launch(command: GatewayLaunchCommand, windowsLauncher?: string): Promise<void> {
     const { executable, args } = command
-    const log = path.join(this.directory, 'update.log')
+    const log = this.logFile
+    const minutes = this.purpose === 'restart' ? 15 : 66
     if (process.platform === 'linux') {
       await this.run('systemd-run', ['--user', '--unit', this.name, '--collect', '--property=Type=exec',
-        '--property=Restart=no', '--property=RuntimeMaxSec=66min', '--property=KillMode=control-group',
+        '--property=Restart=no', `--property=RuntimeMaxSec=${minutes}min`, '--property=KillMode=control-group',
         '--property=StandardOutput=append:' + log, '--property=StandardError=append:' + log, '--', executable, ...args])
     } else if (process.platform === 'darwin') {
       const plist = '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>' +
@@ -114,7 +133,8 @@ export class WebUpdateTask {
         "$ErrorActionPreference='Stop'; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; " +
         '$a=New-ScheduledTaskAction -Execute ' + ps(windowsLauncher ?? executable) + ' -Argument ' + ps(argumentsText) + '; ' +
         '$p=New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited; ' +
-        '$s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 66) -MultipleInstances IgnoreNew; ' +
+        `$s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes ${minutes}) -MultipleInstances IgnoreNew` +
+        (this.purpose === 'restart' ? ' -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; ' : '; ') +
         '$t=New-ScheduledTask -Action $a -Principal $p -Settings $s; ' +
         'Register-ScheduledTask -TaskName ' + ps(this.name) + ' -InputObject $t | Out-Null; ' +
         'Start-ScheduledTask -TaskName ' + ps(this.name),
@@ -123,10 +143,18 @@ export class WebUpdateTask {
   }
 
   /** 进程尚未完成登记时核对系统任务；查询异常不当作任务已退出。 */
-  async isActive(): Promise<boolean> {
-    const systemTask = this.systemTask()
+  async isActive(systemTask = this.systemTask()): Promise<boolean> {
     if (process.platform === 'linux') {
-      const output = await this.run('systemctl', [...(systemTask ? [] : ['--user']), 'show', this.name, '--property=ActiveState', '--value'])
+      const scope = systemTask ? [] : ['--user']
+      if (this.purpose === 'restart') {
+        // --collect 会注销已退出的瞬态服务；list-units 可区分不存在和查询失败。
+        const output = await this.run('systemctl', [...scope, 'list-units', `${this.name}.service`, '--all', '--plain', '--no-legend', '--no-pager'])
+        return output.split(/\r?\n/).some((line) => {
+          const [unit, , active] = line.trim().split(/\s+/)
+          return unit === `${this.name}.service` && active !== 'inactive' && active !== 'failed'
+        })
+      }
+      const output = await this.run('systemctl', [...scope, 'show', this.name, '--property=ActiveState', '--value'])
       return ['active', 'activating', 'deactivating', 'reloading'].includes(output.trim())
     }
     if (process.platform === 'darwin') {

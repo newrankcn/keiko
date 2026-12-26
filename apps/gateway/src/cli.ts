@@ -193,6 +193,11 @@ export async function runGatewayCli(argv = process.argv.slice(2)): Promise<numbe
       return 0
     }
 
+    if (argv[0] === '__gateway-restart') {
+      if (argv.length !== 3 || isSea()) throw cliError('无效的重启任务参数。')
+      const { runGatewayRestartWorker } = await import('./infrastructure/gateway-restart.js')
+      return await runGatewayRestartWorker(argv[1]!, argv[2]!)
+    }
     if (argv[0] === '__web-update-run' || argv[0] === '__desktop-update-resume') {
       if ((!isSea() && !currentServiceBundle()) || argv.length !== 3) throw cliError('Invalid internal update worker arguments')
       // 专用一次性进程在结果收尾后明确退出，不让意外残留的流句柄延长生命周期。

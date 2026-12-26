@@ -26,7 +26,7 @@ function requireJsonObject<T>(value: unknown, allowedKeys: readonly string[]): T
 }
 
 /** 注册备份导出与分片上传恢复路由。全部响应禁用缓存，权限由外层守卫校验。 */
-export async function registerBackupRoutes(app: FastifyInstance, backups: BackupService): Promise<void> {
+export async function registerBackupRoutes(app: FastifyInstance, backups: BackupService, assertRestoreWritable: () => void): Promise<void> {
   app.addHook('onSend', async (request, reply) => {
     if (gatewayRoutePath(request)?.startsWith('/v1/system/backups')) {
       reply.header('Cache-Control', 'no-store')
@@ -119,10 +119,14 @@ export async function registerBackupRoutes(app: FastifyInstance, backups: Backup
     if (typeof key !== 'string') {
       throw Object.assign(new Error('必须提供 Idempotency-Key'), { code: 'MISSING_IDEMPOTENCY_KEY' })
     }
+    assertRestoreWritable()
     const status = backups.applyRestore(request.params.restoreId, body, key)
     return reply.status(202).send(status)
   })
 
   // 重启前撤销待生效的恢复标记（方案 A）
-  app.delete('/v1/system/backups/restore/pending', manage, () => backups.cancelPendingRestore())
+  app.delete('/v1/system/backups/restore/pending', manage, () => {
+    assertRestoreWritable()
+    return backups.cancelPendingRestore()
+  })
 }

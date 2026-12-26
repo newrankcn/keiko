@@ -110,6 +110,7 @@ import { readKeikoVersion } from '../../infrastructure/keiko-version.js'
 import { resolveHomeDirectory } from '../../infrastructure/storage-path.js'
 import type { SystemSettingsService } from '../../infrastructure/system-settings-service.js'
 import type { WebUpdateService } from '../../infrastructure/web-update-service.js'
+import type { GatewayRestartService } from '../../infrastructure/gateway-restart.js'
 import type { BackupService } from '../../infrastructure/backup/backup-service.js'
 import { registerBackupRoutes } from './routes/backup.js'
 
@@ -139,6 +140,8 @@ export interface ServerDependencies {
   systemSettings?: SystemSettingsService
   /** 一次性更新协调与统一写入口门禁。 */
   systemUpdates?: WebUpdateService
+  /** 独立服务重启；缺失时不开放提交。 */
+  systemRestart?: Pick<GatewayRestartService, 'status' | 'operation' | 'submit' | 'isBlocked'>
   /** 整机加密备份导出与待重启恢复协调。 */
   systemBackups?: BackupService
   extensions?: ExtensionManager
@@ -421,6 +424,11 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       request.authPrincipal = createGatewayTokenPrincipal()
     })
 
+    const assertRestartWritable = () => {
+      if (deps.systemRestart?.isBlocked()) {
+        throw Object.assign(new Error('服务正在重启，请稍后再试。'), { code: 'GATEWAY_RESTART_BUSY' })
+      }
+    }
     app.addHook('onRequest', async (request) => {
       if (request.routeOptions.config.publicExtensionAsset) return
       const requestPath = gatewayRoutePath(request) ?? ''
@@ -437,8 +445,10 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       if (state === 'ready' && deps.isBusinessReady?.() === false) {
         throw Object.assign(new Error('Gateway 正在完成安装或恢复历史任务，请稍后重试。'), { code: GATEWAY_ERROR_CODES.GATEWAY_NOT_READY })
       }
-      if (deps.systemUpdates?.isBlocked() && (request.method !== 'GET' || request.ws) &&
-          !requestPath.endsWith('/cancel') && requestPath !== '/v1/system/updates/apply') {
+      const writes = request.method !== 'GET' || request.ws
+      if (writes && !requestPath.endsWith('/cancel') && requestPath !== '/v1/system/restart') assertRestartWritable()
+      if (deps.systemUpdates?.isBlocked() && writes && !requestPath.endsWith('/cancel') &&
+          requestPath !== '/v1/system/updates/apply' && requestPath !== '/v1/system/restart') {
         throw Object.assign(new Error('Gateway 正在更新，请稍后重试。'), { code: 'KEIKO_UPDATE_BUSY' })
       }
       const allowedWhileDraining = !request.ws && (request.method === 'GET' || requestPath.endsWith('/cancel'))
@@ -481,7 +491,8 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     const streamOrigins = deps.allowLocalBrowserDevelopmentOrigins
       ? [...allowedOrigins, ...LOCAL_BROWSER_DEVELOPMENT_ORIGINS]
       : allowedOrigins
-    const writesAllowed = () => getGatewayStatus().state === 'ready' && deps.isBusinessReady?.() !== false && !deps.systemUpdates?.isBlocked()
+    const writesAllowed = () => getGatewayStatus().state === 'ready' && deps.isBusinessReady?.() !== false &&
+      !deps.systemUpdates?.isBlocked() && !deps.systemRestart?.isBlocked()
     const disconnectEventStreams = registerEventStreamRoutes(app, {
       store: deps.store,
       inputs: deps.inputs,
@@ -513,7 +524,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       allowAnonymous: !requireAuth,
       allowedOrigins: streamOrigins, writesAllowed,
     })
-    registerSystemRoutes(app, deps)
+    registerSystemRoutes(app, requireAuth ? deps : { ...deps, systemRestart: undefined })
     if (deps.gatewayAccessManagement) {
       registerGatewayAccessRoutes(app, { ...deps.gatewayAccessManagement, publicUrl, getStatus: getGatewayStatus })
     }
@@ -600,7 +611,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     if (deps.memory) registerMemoryRoutes(app, deps.memory, deps.recall, deps.memoryFacts)
     if (deps.curations) registerMemoryCurationRoutes(app, deps.curations)
     if (deps.skillManagement) await registerSkillRoutes(app, deps.skillManagement)
-    if (deps.systemBackups) await registerBackupRoutes(app, deps.systemBackups)
+    if (deps.systemBackups) await registerBackupRoutes(app, deps.systemBackups, assertRestartWritable)
   }, { prefix: basePath === '/' ? '' : basePath })
 
   return app

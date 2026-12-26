@@ -63,6 +63,9 @@ export const GATEWAY_HTTP_ERRORS = {
   GATEWAY_SERVICE_UNSUPPORTED: { code: 50210, status: 400, message: '不支持当前服务管理方式' },
   RUNTIME_STOPPED: { code: 50211, status: 503, message: '执行器已停止' },
   RUNTIME_STOP_TIMEOUT: { code: 50212, status: 503, message: '执行器停止超时' },
+  GATEWAY_RESTART_UNAVAILABLE: { code: 50213, status: 409, message: '当前服务不支持在页面重启' },
+  GATEWAY_RESTART_BUSY: { code: 50214, status: 409, message: '服务正在重启或有其他维护操作' },
+  GATEWAY_RESTART_CHANGED: { code: 50215, status: 409, message: '服务或待恢复的备份已变化，请重新确认' },
   // 50300–50399：Agent 与 Skill
   AGENT_NOT_FOUND: { code: 50301, status: 404, message: 'Agent 不存在' },
   AGENT_ACCESS_MODE_MANAGED_EXTERNALLY: { code: 50302, status: 409, message: 'Agent 访问模式由宿主管理' },

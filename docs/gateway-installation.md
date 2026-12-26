@@ -52,7 +52,13 @@ powershell.exe -NoProfile -File scripts/distribution/install.ps1 -Version <完�
 
 这里的 registry 指 OSS/HTTPS 静态下载根。新版安装器及完整服务包、桌面应用的更新只下载清单和完整包，不执行 npm/pnpm，也不读取用户 `.npmrc`、`NPM_CONFIG_USERCONFIG`、`NPM_TOKEN` 或 `NODE_AUTH_TOKEN`。公开源默认匿名访问；受限自定义源仅使用显式 `KEIKO_REGISTRY_AUTH`（完整的 `Bearer <token>` 或 `Basic <base64>`），且只向所选下载根内的地址发送，不随重定向转发到其他范围。遇到 HTTP 401/403，应检查对象访问权限和下载源访问规则。
 
-后续受管更新：
+### 从系统设置重启
+
+在 Web 控制台打开「系统设置 → 服务」，点击「重启」。操作等同于对当前受管服务执行 `keiko gateway restart`，不检查或安装更新。连接会暂时中断，页面确认新进程就绪后自动重连；在途会话按原有规则恢复，部分任务可能需要手动继续。若有待恢复的备份，确认后会在启动时生效。
+
+页面只支持能够核实进程归属、账号和数据根的 Keiko 后台服务（包括符合条件的 npm 注册服务），且需有可用的一次性系统任务设施。Linux 系统服务只用现有非交互授权，不收集口令；不具备条件时在服务所在设备使用 CLI。前台或容器按原启动方式重启，桌面应用退出后重新打开。如果地址或登录凭据在重启后变化，请使用 `keiko gateway status` 查看实际监听地址，并按需重新连接或登录。
+
+以下是后续受管更新命令：
 
 ```sh
 keiko update --channel alpha

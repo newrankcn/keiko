@@ -1,12 +1,13 @@
 import { homedir } from 'node:os'
-import type { FastifyInstance, FastifyRequest } from 'fastify'
+import type { FastifyInstance, FastifyRequest, RouteShorthandOptions } from 'fastify'
 import type { AccessMode, AgentCatalog, AgentConfig, SessionStore } from '@keiko/protocol'
 import { normalizeAgentId } from '@keiko/protocol'
 import type { WorkspaceService } from '@keiko/workspace'
 import type { ApplyKeikoUpdateInput, GitStatusBatchItem, GitStatusBatchResult, UpdateSystemSettingsInput } from '@keiko/protocol/gateway'
-import { compareKeikoVersions } from '@keiko/protocol/gateway'
+import { compareKeikoVersions, gatewaySuccess } from '@keiko/protocol/gateway'
 import type { SystemSettingsService } from '../../../infrastructure/system-settings-service.js'
 import type { WebUpdateService } from '../../../infrastructure/web-update-service.js'
+import { parseRestartRequest, type GatewayRestartService } from '../../../infrastructure/gateway-restart.js'
 import { readGitStatus } from '../../../infrastructure/git-status.js'
 import { pickDirectoryNative } from '../../../infrastructure/native-directory-picker.js'
 import { listSystemDirectories } from '../../../infrastructure/system-directories.js'
@@ -23,6 +24,7 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
   agents?: AgentCatalog
   systemSettings?: SystemSettingsService
   systemUpdates?: WebUpdateService
+  systemRestart?: Pick<GatewayRestartService, 'status' | 'operation' | 'submit'>
 }): void {
   const settings = () => {
     if (!dependencies.systemSettings) {
@@ -30,6 +32,34 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
     }
     return dependencies.systemSettings
   }
+
+  const restartRoute: RouteShorthandOptions = { config: { requiredPermission: 'system:manage' },
+    onSend: async (_request, reply, payload) => { reply.header('Cache-Control', 'no-store'); return payload },
+  }
+  app.get('/v1/system/restart', restartRoute, async (request) => {
+    const query = request.query as { key?: unknown }
+    if (Object.keys(query).some((key) => key !== 'key') || query.key !== undefined && typeof query.key !== 'string') {
+      throw Object.assign(new Error('重启查询只接受操作键。'), { code: 'INVALID_ARGUMENTS' })
+    }
+    const service = dependencies.systemRestart
+    if (typeof query.key === 'string') return gatewaySuccess(await service?.operation(query.key) ?? null)
+    return service?.status() ?? { supported: false, reason: '请按原启动方式重启服务。', operation: null }
+  })
+  app.post('/v1/system/restart', restartRoute, async (request, reply) => {
+    const { key, input } = parseRestartRequest(request.headers['idempotency-key'], request.body)
+    const service = dependencies.systemRestart
+    if (!service) throw Object.assign(new Error('请按原启动方式重启服务。'), { code: 'GATEWAY_RESTART_UNAVAILABLE' })
+    const { operation, launch } = await service.submit(key, input)
+    if (launch) {
+      const afterResponse = () => {
+        reply.raw.off('finish', afterResponse).off('close', afterResponse)
+        setImmediate(launch)
+      }
+      if (reply.raw.destroyed || reply.raw.writableFinished) afterResponse()
+      else reply.raw.once('finish', afterResponse).once('close', afterResponse)
+    }
+    return reply.status(202).send(operation)
+  })
 
   app.get('/v1/system/updates/status', { config: { requiredPermission: 'system:manage' } }, async (_request, reply) => {
     reply.header('Cache-Control', 'no-store')

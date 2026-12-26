@@ -554,6 +554,16 @@ operation.progress 记录实际进入阶段与开始时间，不推算下载量�
 
 存在正在执行的破坏性删除任务（`agent.delete` / `session.delete`）、未完成的渠道入站操作或其他进行中的更新操作时返回 `51715`；普通进行中会话、等待审批/提问会话与排队输入不再阻断更新（将在重启后自动恢复）；不支持的安装返回 `51716`。客户端只有在操作成功、工作进程退出及实际运行版本相符后确认成功，不能仅凭断连或 ready 推断。
 
+## 12. 重启服务
+
+`GET /v1/system/restart` 与 `POST /v1/system/restart` 均要求 `system:manage`，响应禁止缓存。页面只重启当前已核实归属的受管服务，复用 `keiko gateway restart` 的平台管理路径，不更新程序。
+
+- **GET** 返回 `supported`、可选 `reason`（不支持）或 `blockedReason`（暂不可用）、最近的 `operation`（没有则为 `null`），以及可选的在途工作 `activeWork`、待恢复摘要 `pendingRestore` 和可提交的 `confirmation`。`GET /v1/system/restart?key=<Idempotency-Key>` 只查匹配的 `operation`，没有则返回 `null`。
+- **POST** 传有效的 1–128 位 `Idempotency-Key`，请求体原样提交 `confirmation`：`source` 为确认时的 `{ instanceId, pid, startedAt }`；`restoreRevision` 为待恢复记录的修订（没有则为 `null`）；`previousOperationId` 为最近一次操作 ID（没有则为 `null`）。这些字段只作前置条件，不指定目标。接受后返回 HTTP 202 和 `operation`，应答结束或断开后由独立系统任务执行。相同的最近请求键及快照只返回原操作。
+- `operation` 包含 `id`、`idempotencyKey`、`source`、`startedAt` 和 `state`。`running` 表示已受理；`succeeded` 附带已验证的 `replacement` 进程身份；`failed` 或 `unconfirmed` 附带可公开的原因。客户端仅在读到匹配的成功结果且已认证的新服务就绪时确认重启；应答丢失只查询，不自动重发。
+
+无法核实归属或权限不足返回 `50213 GATEWAY_RESTART_UNAVAILABLE`；已有维护、删除或在途渠道入站事务返回 `50214 GATEWAY_RESTART_BUSY`；确认快照变化返回 `50215 GATEWAY_RESTART_CHANGED`，须重新查看影响。待恢复的备份仍按原有启动流程生效。诊断位于数据根的 `runtime/restart-runner/<operationId>/restart.log`。
+
 ## HTTP 数字错误码对照
 
 文中的大写标识用于描述内部语义，HTTP 外层 `code` 返回下列数字。通用请求错误、未知异常及全部固定编号见[完整字典](./errors.md)。查询到的任务、工具或扩展对象自身的失败原因仍保留字符串。

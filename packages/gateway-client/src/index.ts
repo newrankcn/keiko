@@ -42,6 +42,9 @@ import type {
   KeikoUpdateCheckResult,
   KeikoUpdateStatus,
   ApplyKeikoUpdateInput,
+  GatewayRestartInput,
+  GatewayRestartOperation,
+  GatewayRestartStatus,
   BackupExportInput,
   BackupStatusResponse,
   BackupUploadInitResponse,
@@ -522,7 +525,7 @@ export class KeikoGatewayClient {
   }
 
   async status(signal?: AbortSignal): Promise<GatewayStatusResponse> {
-    const status = await this.request<GatewayStatusResponse>('/v1/gateway/status', { signal })
+    const status = await this.request<GatewayStatusResponse>('/v1/gateway/status', { signal, cache: 'no-store' })
     if (
       this.endpoint.protocolVersion !== undefined &&
       status.protocolVersion !== this.endpoint.protocolVersion
@@ -653,6 +656,23 @@ export class KeikoGatewayClient {
   /** 按已保存通道手动检查新版本，不安装更新；离开页面可取消请求。 */
   checkForUpdates(signal?: AbortSignal): Promise<KeikoUpdateCheckResult> {
     return this.request('/v1/system/updates/check', { method: 'POST', signal })
+  }
+
+  /** 获取能否重启及本次确认快照，不启动系统任务。 */
+  getRestartStatus(signal?: AbortSignal): Promise<GatewayRestartStatus> {
+    return this.request('/v1/system/restart', { signal, cache: 'no-store', redirect: 'error' })
+  }
+
+  /** 只查同一操作，提交响应丢失时也不自动重发。 */
+  async getRestartOperation(key: string, signal?: AbortSignal): Promise<GatewayRestartOperation | null> {
+    return await this.request<GatewayRestartOperation | undefined>(`/v1/system/restart?key=${encodeURIComponent(key)}`,
+      { signal, cache: 'no-store', redirect: 'error' }) ?? null
+  }
+
+  /** 提交当前服务的单次重启，服务端复核确认时的进程与待恢复备份。 */
+  restart(key: string, input: GatewayRestartInput, signal?: AbortSignal): Promise<GatewayRestartOperation> {
+    return this.request('/v1/system/restart', { method: 'POST', headers: { 'Idempotency-Key': key }, body: JSON.stringify(input),
+      signal, cache: 'no-store', redirect: 'error' })
   }
 
   /** 查询独立更新执行器及最近结果，Gateway 重启后仍可恢复读取。 */

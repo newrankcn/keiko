@@ -122,6 +122,7 @@ import { GitCommitService } from './infrastructure/git-commit-service.js'
 import { readKeikoVersion } from './infrastructure/keiko-version.js'
 import { SystemSettingsService } from './infrastructure/system-settings-service.js'
 import { WebUpdateService } from './infrastructure/web-update-service.js'
+import { GatewayRestartService } from './infrastructure/gateway-restart.js'
 import { BackupService } from './infrastructure/backup/backup-service.js'
 import { applyPendingBackupRestore } from './infrastructure/backup/backup-apply.js'
 import { updateError } from './infrastructure/update-error.js'
@@ -148,6 +149,8 @@ import {
 export interface AppConfig {
   /** 仅由校验过继承管道的桌面入口注入；不从环境或业务配置推断生命周期归属。 */
   desktopOwner?: import('@keiko/protocol/gateway').KeikoDesktopOwner
+  /** 仅 Windows 进程入口注入；经独立重启任务确认后复用进程的正常退出协调。 */
+  requestRestartShutdown?: () => Promise<void>
   /** 监听、对外地址、挂载路径与 Web 来源；显式提供时接管 keiko.json 的整个 gateway 配置。 */
   gateway?: GatewayAccessSettings
   /** 本地系统观察设置；未提供时读取 keiko.json，重启生效。 */
@@ -210,8 +213,10 @@ export class KeikoApp {
   readonly instanceLock?: StorageInstanceLock
   readonly settingsManager?: SettingsManager
   readonly systemSettings: SystemSettingsService
-  /** 页面更新及重启后恢复的任务准入门禁。 */
+  /** 页面更新的维护门禁。 */
   readonly systemUpdates: WebUpdateService
+  /** 页面重启的受理、准入及独立任务状态。 */
+  readonly systemRestart: GatewayRestartService
   /** 整机加密备份导出与待重启恢复协调。 */
   readonly systemBackups: BackupService
   readonly modelProviderService?: ModelProviderService
@@ -912,45 +917,50 @@ export class KeikoApp {
           remove: (agentId, input) => this.agentDeletion.delete(agentId, input),
           preview: (agentId) => this.agentDeletion.preview(agentId),
         }, this.agentProfileStore)
-      this.systemUpdates = new WebUpdateService(this.paths.dataRoot, this.version, this.systemSettings, async () => {
-        // 等此前已进入存储准入的写入完成；门禁已经关闭，后继新 Run/渠道输入将被拒绝。
+      const hasBlockingDeletion = () => this.jobs.hasActive(undefined, 'agent.delete') || this.jobs.hasActive(undefined, 'session.delete')
+      const assertMaintenanceIdle = async (code: string, message: string) => {
+        // 关准入后等待此前已进入的写入完成，再确认没有不能中断的删除或入站事务。
         await this.storageCoordinator.withAdmission(async () => undefined)
-        const hasBlockingDeletionJob =
-          this.jobs.hasActive(undefined, 'agent.delete') ||
-          this.jobs.hasActive(undefined, 'session.delete')
-        if (hasBlockingDeletionJob || this.channelOrchestrator.hasPendingOperations()) {
-          throw updateError('KEIKO_UPDATE_BUSY', '仍有删除任务或渠道入站事务正在执行，请完成后再更新。')
+        if (hasBlockingDeletion() || this.channelOrchestrator.hasPendingOperations()) throw updateError(code, message)
+      }
+      const inspectActiveWork = async () => {
+        const activeRuns = await this.store.listActiveRuns()
+        const runtimeWork = this.taskRuntime.getActiveWorkSummary()
+        return {
+          resumableRuns: activeRuns.filter((run) => run.status !== 'cancelling').length,
+          waitingRuns: activeRuns.filter((run) => run.status === 'waiting_approval' || run.status === 'waiting_input').length,
+          sideEffectingTools: runtimeWork.sideEffectingTools,
+          queuedInputs: this.sessionInputs.countQueuedInputs(),
+          blockingJobs: Number(this.jobs.hasActive(undefined, 'agent.delete')) + Number(this.jobs.hasActive(undefined, 'session.delete')),
         }
-      }, {
-        inspectActiveWork: async () => {
-          const activeRuns = await this.store.listActiveRuns()
-          const runtimeWork = this.taskRuntime.getActiveWorkSummary()
-          const waitingRuns = activeRuns.filter((run) => run.status === 'waiting_approval' || run.status === 'waiting_input').length
-          const blockingJobs =
-            (this.jobs.hasActive(undefined, 'agent.delete') ? 1 : 0) +
-            (this.jobs.hasActive(undefined, 'session.delete') ? 1 : 0)
-          return {
-            resumableRuns: activeRuns.filter((run) => run.status !== 'cancelling').length,
-            waitingRuns,
-            sideEffectingTools: runtimeWork.sideEffectingTools,
-            queuedInputs: this.sessionInputs.countQueuedInputs(),
-            blockingJobs,
-          }
-        },
-        onDrainStart: () => {
-          this.sessionInputs.pauseForUpdate()
-          this.recoveryService.beginDrain()
-          this.taskRuntime.enterSafePointDrain()
-        },
-        onDrainRevert: async () => {
-          if (this.startupController.signal.aborted || this.gatewayState !== 'ready') return
-          this.taskRuntime.exitSafePointDrain()
-          this.recoveryService.reset()
+      }
+      const beginDrain = () => {
+        this.sessionInputs.pauseForUpdate()
+        this.recoveryService.beginDrain()
+        this.taskRuntime.enterSafePointDrain()
+      }
+      const revertDrain = async () => {
+        if (this.startupController.signal.aborted || this.gatewayState !== 'ready') return
+        this.taskRuntime.exitSafePointDrain()
+        this.recoveryService.reset()
+        try {
           const prepared = await this.recoveryService.prepareStartupRecovery(this.startupController.signal)
           void this.recoveryService.dispatchStartupResumes(prepared.resumeQueue, this.startupController.signal)
-            .catch((error: unknown) => { this.logger?.log('warn', 'Recovery', `Update revert resume failed: ${String(error)}`) })
-          this.sessionInputs.resumeFromUpdate()
-        },
+            .catch((error: unknown) => { this.logger?.log('warn', 'Recovery', `Maintenance revert resume failed: ${String(error)}`) })
+        } finally { this.sessionInputs.resumeFromUpdate() }
+      }
+      const blockedByMaintenance = () => this.systemRestart.isBlocked() || this.systemUpdates.isBlocked()
+      this.systemUpdates = new WebUpdateService(this.paths.dataRoot, this.version, this.systemSettings, () =>
+        assertMaintenanceIdle('KEIKO_UPDATE_BUSY', '仍有删除任务或渠道入站事务正在执行，请完成后再更新。'), {
+        inspectActiveWork, onDrainStart: beginDrain, onDrainRevert: revertDrain,
+        isRestarting: () => this.systemRestart.isReserving(),
+      })
+      this.systemRestart = new GatewayRestartService(this.paths.dataRoot, {
+        gateway: () => this.getGatewayStatus(), maintenanceBusy: () => this.systemUpdates.isApplying(),
+        assertIdle: () => assertMaintenanceIdle('GATEWAY_RESTART_BUSY', '请等删除或入站任务完成后再重启。'),
+        activeWork: inspectActiveWork, beginDrain, revertDrain,
+        stopWindows: config.requestRestartShutdown,
+        log: (message) => this.logger?.log('warn', 'GatewayRestart', message),
       })
       this.systemBackups = new BackupService({
         paths: this.paths,
@@ -959,11 +969,11 @@ export class KeikoApp {
         runtimeMode: this.desktopOwner ? 'desktop' : 'service',
         backupTelemetry: (destinationPath) => this.telemetry.backup(destinationPath),
       })
-      this.jobs.installAdmission(() => this.systemUpdates.isBlocked())
+      this.jobs.installAdmission(blockedByMaintenance)
       this.storageCoordinator.installUpdateAdmission(() => { if (this.gatewayState === 'ready') this.assertUpdateAdmission() })
-      this.channelOrchestrator.installUpdateAdmission(() => this.systemUpdates.isBlocked())
-      this.sessionTitleWorker.installUpdateAdmission(() => this.systemUpdates.isBlocked())
-      this.memoryCurationWorker.installUpdateAdmission(() => this.systemUpdates.isBlocked())
+      this.channelOrchestrator.installUpdateAdmission(blockedByMaintenance)
+      this.sessionTitleWorker.installUpdateAdmission(blockedByMaintenance)
+      this.memoryCurationWorker.installUpdateAdmission(blockedByMaintenance)
       this.memoryCurationService.installUpdateAdmission(() => this.assertUpdateAdmission())
     } catch (err: unknown) {
       this.vault?.clearSecrets()
@@ -1034,6 +1044,8 @@ export class KeikoApp {
       signal.throwIfAborted()
       await this.systemUpdates.start()
       signal.throwIfAborted()
+      await this.systemRestart.start()
+      signal.throwIfAborted()
       await this.jobs.recover()
       signal.throwIfAborted()
       this.logStartupStage('storage reconciliation')
@@ -1097,6 +1109,7 @@ export class KeikoApp {
         allowLocalBrowserDevelopmentOrigins: this.isDevelopment && isLoopbackHost(host),
         systemSettings: this.systemSettings,
         systemUpdates: this.systemUpdates,
+        systemRestart: this.systemRestart,
         systemBackups: this.systemBackups,
         agentConfig: this.agentConfig,
         agents: this.agents,
@@ -1148,7 +1161,8 @@ export class KeikoApp {
       this.logger?.log('info', 'KeikoApp', `Keiko Gateway listening on ${getGatewayBaseUrl(this.getGatewayStatus())}`)
       // 健康检查已可用，安装器可核验版本并提交；业务执行仍受更新门禁保护。
       if (this.systemUpdates.isBlocked()) this.logStartupStage('waiting for installation commit')
-      while (this.systemUpdates.isBlocked()) {
+      else if (this.systemRestart.isBlocked()) this.logStartupStage('waiting for restart completion')
+      while (this.systemUpdates.isBlocked() || this.systemRestart.isBlocked()) {
         signal.throwIfAborted()
         assertServiceStartupAllowed()
         try { await delay(250, undefined, { signal }) }
@@ -1309,6 +1323,7 @@ export class KeikoApp {
         code: GATEWAY_ERROR_CODES.GATEWAY_NOT_READY,
       })
     }
+    if (this.systemRestart?.isBlocked()) throw updateError('GATEWAY_RESTART_BUSY', '服务正在重启，请稍后再试。')
     if (this.systemUpdates?.isBlocked()) throw updateError('KEIKO_UPDATE_BUSY', 'Gateway 正在更新，请稍后重试。')
   }
 
@@ -1361,6 +1376,7 @@ export class KeikoApp {
   /** 两阶段串行关闭资源：先宽限等待在途副作用工具自然落盘至安全检查点，超时再硬收口；失败阶段保留库与锁。 */
   private async stopResources(drainTimeoutMs: number, hardTimeoutMs: number): Promise<void> {
     this.systemUpdates?.stop()
+    this.systemRestart?.stop()
     this.systemBackups?.stop()
     if (this.gatewayState === 'stopped') return
     if (this.gatewayState !== 'failed') {

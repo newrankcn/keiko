@@ -303,6 +303,11 @@ function currentBundleTransaction(): { root: string; transaction: KeikoServiceIn
   return transaction && { root: bundle.root, transaction }
 }
 
+/** 重启不能接管仍待提交或恢复的安装、更新和卸载事务。 */
+export function hasPendingServiceMaintenance(installDir: string): boolean {
+  return Boolean(serviceUninstallMarker(installDir) || readPendingServiceTransaction(installDir))
+}
+
 /** 启动恢复和运行期准入共用同一套未提交事务归属校验。 */
 function readPendingServiceTransaction(installDir: string): KeikoServiceInstallTransaction | undefined {
   const transaction = readUpdateJson(path.join(installDir, 'service-operation.json')) as KeikoServiceInstallTransaction | undefined
