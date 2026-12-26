@@ -32,7 +32,7 @@ export function SettingsPage({ onAuthenticationRequired, onDisconnect }: {
   const agentRevision = useRef(0)
   const mounted = useRef(false)
   const activeTab = resolveSettingsTab(tab, hasPermission)
-  const loadAgents = tab === activeTab && activeTab !== 'appearance'
+  const loadAgents = tab === activeTab && activeTab !== 'appearance' && activeTab !== 'notifications'
   const previousPath: unknown = location.state?.returnTo
   const returnTo = typeof previousPath === 'string' && /^\/sessions\/[^/?#]+$/.test(previousPath)
     ? previousPath : '/'

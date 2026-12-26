@@ -44,7 +44,7 @@ Unix 资源预检/解压的子命令额外保存 `processGroupId`。根进程退
 
 桌面模式强制本机回环监听（拒绝 `gateway.bind = 0.0.0.0`），移除 `HOST`/`PORT`/`DB_PATH`/`NODE_OPTIONS`/`ELECTRON_RUN_AS_NODE` 等外部覆盖项；启动、取消、优雅停机重试与主进程异常退出（`stdin` EOF）共用 `GatewayLifecycle`。主窗口直接沙箱加载本机回环 Gateway 控制台，沿用账号初始化（`/setup`）与持久化用户 JWT 认证，不再签发 `#keiko_pair` 或向产品界面暴露长期 Token。同数据目录已有运行中的外部本机 Gateway 时，桌面端提示连接外部服务且退出桌面不停止外部进程。
 
-桌面客户端自身的界面偏好（关闭窗口默认销毁渲染页并托盘保活或直接退出、开机自启、全局唤起快捷键、更新源/通道、窗口位置与网络代理）保存在 Electron `userData` 下的 `desktop-settings.json`（不修改 `keiko.json`）；包含用户名密码的代理地址通过 Electron `safeStorage`（macOS Keychain / Windows DPAPI）加密落盘。桌面应用打包、无证书发布说明及后续 GitHub Secrets 正式签名配置见 [独立桌面打包](./build-and-release.md#独立桌面打包) 与 [apps/desktop/README.md](../apps/desktop/README.md)。
+桌面客户端自身的界面偏好（关闭窗口默认销毁渲染页并托盘保活或直接退出、开机自启、全局唤起快捷键、更新源/通道、窗口位置、网络代理与消息通知偏好 `notifications`）保存在 Electron `userData` 下的 `desktop-settings.json`（不修改 `keiko.json`）；包含用户名密码的代理地址通过 Electron `safeStorage`（macOS Keychain / Windows DPAPI）加密落盘。`notifications` 包含总开关 `enabled`（默认 `true`）、前台触发策略 `triggerPolicy`（`background_or_other_session` / `background_only` / `always`，默认 `background_or_other_session`）、提示音 `soundEnabled`（默认 `true`）、内容预览 `showPreview`（默认 `true`）及 5 类事件子开关（`approvalRequested`、`questionRequested`、`runCompleted`、`runFailed`、`runInterrupted`，默认全开），修改后立即生效并在桌面关闭主窗口进托盘保活后由主进程直接读取用于后台原生通知。Web 浏览器端的同类通知偏好按 Gateway `instanceId` 独立保存在本机 `localStorage`（`keiko.notifications.preferences.v1`），均不随账号跨设备同步。桌面应用打包、无证书发布说明及后续 GitHub Secrets 正式签名配置见 [独立桌面打包](./build-and-release.md#独立桌面打包) 与 [apps/desktop/README.md](../apps/desktop/README.md)。
 
 如果当前文件只有下面内容：
 

@@ -4,6 +4,8 @@ import { app, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
 import type {
   KeikoDesktopNotificationInput,
   KeikoDesktopPreferences,
+  KeikoDesktopPreferencesPatch,
+  KeikoDesktopRendererNotificationState,
   KeikoDistributionSourceId,
   KeikoUpdateChannel,
 } from '@keiko/protocol/gateway'
@@ -92,6 +94,16 @@ export function registerDesktopIpc(deps: DesktopIpcDependencies): void {
   handle('keiko:notifications:badge', { allowGateway: true, allowShell: false }, (count: number) => {
     deps.notifications.setBadgeCount(count)
   })
+  handle(
+    'keiko:notifications:sync-renderer-state',
+    { allowGateway: true, allowShell: false },
+    (state: KeikoDesktopRendererNotificationState) => {
+      deps.notifications.syncRendererState(state)
+    },
+  )
+  handle('keiko:notifications:consume-handoff', { allowGateway: true, allowShell: false }, () => (
+    deps.notifications.consumeHandoff()
+  ))
 
   // ---- 原生文件/目录对话框 ----
   handle('keiko:dialog:select-directory', { allowGateway: true, allowShell: false }, async (defaultPath?: string) => {
@@ -127,7 +139,7 @@ export function registerDesktopIpc(deps: DesktopIpcDependencies): void {
   handle(
     'keiko:window:update-preferences',
     { allowGateway: true, allowShell: true },
-    (patch: Partial<KeikoDesktopPreferences>) => {
+    (patch: KeikoDesktopPreferencesPatch) => {
       const updated = deps.settings.updatePreferences(patch ?? {})
       deps.onPreferencesUpdated(updated)
       return updated

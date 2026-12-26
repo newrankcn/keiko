@@ -2,7 +2,7 @@ import { stringifyStorageJson } from './sqlite-value-validation.js'
 import { SqliteSessionInputs } from './sqlite-session-inputs.js'
 import { isDeepStrictEqual } from 'node:util'
 import { PI_ENTRY_RECORD_TYPES, sessionRecordMetadata, CONVERSATION_CONTEXT_ANCESTOR_TYPE, assertSessionRecord, conversationRecordId, parseContentReferences, editCommandSpans, type CommandSpan, type ContentReference, type ConversationEntry, type ConversationEntryRecord,
-  type ConversationEntryStoragePort, type Session, type TransactionCommitNotice } from '@keiko/protocol'
+  type ConversationEntryStoragePort, type NotificationEventPayload, type Session, type TransactionCommitNotice } from '@keiko/protocol'
 import type Database from 'better-sqlite3'
 import type { AgentStoreManager } from './agent-store-manager.js'
 import { assertStoredRecord, deleteConversationEntries } from './sqlite-record-validation.js'
@@ -18,13 +18,28 @@ export interface MergedCommitNotice {
   sessionIds: ReadonlySet<string> | null
   /** 整个事务是否仅包含流式正文/思考增量；只要混入任一非 delta 写入即降级为 false。 */
   deltasOnly: boolean
+  /** 本次事务中产生、待提交后派发的离散业务通知事件（回滚时自动丢弃）。 */
+  notifications?: readonly NotificationEventPayload[]
 }
 
 /** 原生 Entry 使用已有 Agent 连接，所有正文追加都参与调用方的同一业务事务。 */
 export class SqliteConversationEntries implements ConversationEntryStoragePort {
-  private readonly pendingNotices = new Map<string, { affectsOverview: boolean; sessionIds: Set<string> | null; deltasOnly: boolean }>()
+  private readonly pendingNotices = new Map<string, {
+    affectsOverview: boolean
+    sessionIds: Set<string> | null
+    deltasOnly: boolean
+    notifications: NotificationEventPayload[]
+  }>()
 
   constructor(private readonly manager: AgentStoreManager, private readonly onCommit: (agentId: string, notice: MergedCommitNotice) => void = () => {}) {}
+
+  /** 在当前外层 SQLite 事务中暂存通知事件；仅最外层事务提交后由 onCommit 统一发布，回滚自动丢弃。 */
+  stageNotification(agentId: string, event: NotificationEventPayload): boolean {
+    const pending = this.pendingNotices.get(agentId)
+    if (!pending) return false
+    pending.notifications.push(event)
+    return true
+  }
 
   transaction<T>(agentId: string, mutation: () => T, notice?: TransactionCommitNotice): T {
     const db = this.manager.getDatabase(agentId)
@@ -38,6 +53,7 @@ export class SqliteConversationEntries implements ConversationEntryStoragePort {
       affectsOverview: notice?.affectsOverview !== false,
       sessionIds: notice?.sessionId ? new Set([notice.sessionId]) : null,
       deltasOnly: notice?.deltasOnly === true,
+      notifications: [] as NotificationEventPayload[],
     }
     this.pendingNotices.set(agentId, merged)
     try {

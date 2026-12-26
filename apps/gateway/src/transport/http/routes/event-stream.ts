@@ -12,6 +12,8 @@ import {
   type EventStreamServerMessage,
   type EventStreamTicket,
   type GatewayHttpErrorName,
+  type NotificationEventPayload,
+  type NotificationsSnapshot,
   type SessionListItem,
 } from '@keiko/protocol/gateway'
 import { browserAuthenticationId } from '../../../infrastructure/browser/access.js'
@@ -92,6 +94,10 @@ function parseClientMessage(raw: string): EventStreamClientMessage | null {
   if (record.channel === 'browser.status') {
     if (Object.keys(record).some((key) => key !== 'type' && key !== 'subId' && key !== 'channel')) return null
     return { type: 'subscribe', subId: record.subId, channel: 'browser.status' }
+  }
+  if (record.channel === 'notifications') {
+    if (Object.keys(record).some((key) => key !== 'type' && key !== 'subId' && key !== 'channel')) return null
+    return { type: 'subscribe', subId: record.subId, channel: 'notifications' }
   }
   if (record.channel === 'session') {
     if (Object.keys(record).some((key) => !['type', 'subId', 'channel', 'sessionId', 'afterId'].includes(key))) return null
@@ -459,6 +465,103 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
     send({ type: 'event', subId, event: 'browser.state', data: browser.state })
   }
 
+  const mountNotificationsChannel = (subId: string): void => {
+    let disposed = false
+    let initialized = false
+    let dirtyAttention = false
+    let flushingAttention = false
+    let attentionTimer: ReturnType<typeof setTimeout> | undefined
+    let lastAttentionFp = ''
+    const bufferedEvents: NotificationEventPayload[] = []
+    const deliveredDuringInit = new Set<string>()
+
+    const readAttention = async (): Promise<NotificationsSnapshot> => {
+      if (typeof deps.store.listNotificationAttentionItems !== 'function') {
+        return { attention: [] }
+      }
+      const attention = await deps.store.listNotificationAttentionItems()
+      return { attention }
+    }
+
+    const flushAttention = async (): Promise<void> => {
+      if (disposed || closed || flushingAttention) return
+      flushingAttention = true
+      try {
+        while (dirtyAttention && !disposed && !closed) {
+          dirtyAttention = false
+          const snapshot = await readAttention()
+          if (disposed || closed) return
+          const nextFp = JSON.stringify(snapshot.attention)
+          if (nextFp !== lastAttentionFp) {
+            lastAttentionFp = nextFp
+            if (!send({ type: 'event', subId, event: 'notifications.attention_changed', data: snapshot })) return
+          }
+        }
+      } catch {
+        if (!disposed && !closed) sendChannelError(subId, 'INTERNAL_ERROR', '同步通知待处理状态失败')
+      } finally {
+        flushingAttention = false
+      }
+    }
+
+    const scheduleAttentionFlush = () => {
+      if (disposed || closed) return
+      dirtyAttention = true
+      if (!initialized || flushingAttention || attentionTimer) return
+      attentionTimer = setTimeout(() => {
+        attentionTimer = undefined
+        void flushAttention()
+      }, OVERVIEW_DEBOUNCE_MS)
+      attentionTimer.unref()
+    }
+
+    const unsubscribeEvents = typeof deps.store.subscribeNotificationEvents === 'function'
+      ? deps.store.subscribeNotificationEvents((event) => {
+          if (disposed || closed) return
+          if (!initialized) {
+            if (bufferedEvents.length < 100) bufferedEvents.push(event)
+            return
+          }
+          send({ type: 'event', subId, event: 'notification.event', data: event })
+        })
+      : () => undefined
+
+    const unsubscribeOverview = typeof deps.store.subscribeOverviewChanges === 'function'
+      ? deps.store.subscribeOverviewChanges(() => { scheduleAttentionFlush() })
+      : () => undefined
+
+    const dispose = () => {
+      if (disposed) return
+      disposed = true
+      if (attentionTimer) clearTimeout(attentionTimer)
+      attentionTimer = undefined
+      unsubscribeEvents()
+      unsubscribeOverview()
+    }
+
+    subscriptions.set(subId, { dispose })
+
+    void (async () => {
+      try {
+        const snapshot = await readAttention()
+        if (disposed || closed) return
+        lastAttentionFp = JSON.stringify(snapshot.attention)
+        if (!send({ type: 'event', subId, event: 'notifications.snapshot', data: snapshot })) return
+        initialized = true
+        // 补发首帧读取期间新提交的离散通知，按事件 ID 去重。
+        for (const pendingEvent of bufferedEvents.splice(0)) {
+          if (disposed || closed) return
+          if (deliveredDuringInit.has(pendingEvent.id)) continue
+          deliveredDuringInit.add(pendingEvent.id)
+          if (!send({ type: 'event', subId, event: 'notification.event', data: pendingEvent })) return
+        }
+        if (dirtyAttention) void flushAttention()
+      } catch {
+        if (!disposed && !closed) sendChannelError(subId, 'INTERNAL_ERROR', '初始化消息通知流失败')
+      }
+    })()
+  }
+
   const cleanup = () => {
     if (closed) return
     closed = true
@@ -525,6 +628,8 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
       mountSessionChannel(message.subId, message.sessionId, message.afterId)
     } else if (message.channel === 'browser.status') {
       mountBrowserStatusChannel(message.subId)
+    } else if (message.channel === 'notifications') {
+      mountNotificationsChannel(message.subId)
     }
   })
 

@@ -223,6 +223,7 @@ function createDefaultGatewayStatus(deps: Pick<
       'runs',
       'sse',
       'event-stream-ws',
+      'notifications-stream',
       'approvals',
       ...(deps.vault ? ['secret-vault' as const] : []),
       ...(deps.authService ? ['user-auth' as const] : []),

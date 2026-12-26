@@ -1,5 +1,6 @@
 import { EMPTY_RUN_STATE } from '../conversation/run-slice.js'
 import { getNewSessionDraftKey, promptDraftStore } from '../conversation/prompt-draft-store.js'
+import { notificationStore } from '../notifications/notification-store.js'
 import type { StateCreator } from 'zustand/vanilla'
 import type { ThinkingLevel } from '@keiko/protocol/domain'
 import type {
@@ -146,6 +147,7 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
 
   removeSession: (sessionId) => {
     promptDraftStore.getState().discardDraft(`session:${sessionId}`)
+    notificationStore.getState().removeSession(sessionId)
     const state = get()
     const deletedIndex = state.sessions.findIndex((session) => session.id === sessionId)
     if (deletedIndex < 0) return

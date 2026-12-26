@@ -1,11 +1,12 @@
 import React, { lazy, Suspense, useState } from 'react'
 import type { AgentSummary, PermissionCode } from '@keiko/protocol/gateway'
-import { Archive, ArrowLeft, Bot, Brain, Globe, KeyRound, Loader2, MessageSquare, Palette, Plug, Puzzle, Search, ServerCog, Settings2, Shield, Sparkles, Users } from 'lucide-react'
+import { Archive, ArrowLeft, Bell, Bot, Brain, Globe, KeyRound, Loader2, MessageSquare, Palette, Plug, Puzzle, Search, ServerCog, Settings2, Shield, Sparkles, Users } from 'lucide-react'
 import { useAuth } from '../../features/auth/usePermission.js'
 import { canAccessBrowserSettings } from '../../models/gateway/settings-access.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Input } from '../../ui/input.js'
 import { AppearanceSettingsView } from './AppearanceSettingsView.js'
+import { NotificationsSettingsView } from './NotificationsSettingsView.js'
 
 // 各管理设置分类独立分块，只下载当前打开的管理功能。
 const AgentSettingsView = lazy(() => import('./AgentSettingsView.js')
@@ -29,7 +30,7 @@ const SystemSettingsView = lazy(() => import('./SystemSettingsView.js').then((mo
 const UserSettingsView = lazy(() => import('./UserSettingsView.js').then((module) => ({ default: module.UserSettingsView })))
 const RoleSettingsView = lazy(() => import('./RoleSettingsView.js').then((module) => ({ default: module.RoleSettingsView })))
 
-export type SettingsTab = 'agents' | 'providers' | 'mcp' | 'channels' | 'memory' | 'skills' | 'extensions' | 'browser' | 'vault' | 'backup' | 'system' | 'users' | 'roles' | 'appearance'
+export type SettingsTab = 'agents' | 'providers' | 'mcp' | 'channels' | 'memory' | 'skills' | 'extensions' | 'browser' | 'vault' | 'backup' | 'system' | 'users' | 'roles' | 'appearance' | 'notifications'
 
 export type SettingsNavGroupId = 'agent' | 'integrations' | 'access' | 'system' | 'app'
 
@@ -89,7 +90,10 @@ export const SETTINGS_NAV_GROUPS: readonly [SettingsNavGroup, ...SettingsNavGrou
   {
     id: 'app',
     label: '应用',
-    items: [{ id: 'appearance', label: '外观', icon: Palette, requiredPermission: null }],
+    items: [
+      { id: 'appearance', label: '外观', icon: Palette, requiredPermission: null },
+      { id: 'notifications', label: '消息通知', icon: Bell, requiredPermission: null },
+    ],
   },
 ]
 
@@ -305,6 +309,7 @@ export function SettingsShell({
             <RoleSettingsView searchQuery={searchQuery} onAuthenticationRequired={onAuthenticationRequired} />
           )}
           {activeTab === 'appearance' && <AppearanceSettingsView />}
+          {activeTab === 'notifications' && <NotificationsSettingsView onOpenWorkbench={onClose} />}
         </Suspense>
       </main>
     </div>

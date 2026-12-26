@@ -185,12 +185,14 @@ export {
   defaultEventStreamBackoffMs,
   type BrowserStatusSubscriptionHandlers,
   type EventStreamClientOptions,
+  type NotificationsSubscriptionHandlers,
   type SessionEventsSubscriptionOptions,
   type SessionOverviewSubscriptionHandlers,
 } from './event-stream.js'
 import {
   EventStreamClient,
   type BrowserStatusSubscriptionHandlers,
+  type NotificationsSubscriptionHandlers,
   type SessionEventsSubscriptionOptions,
   type SessionOverviewSubscriptionHandlers,
 } from './event-stream.js'
@@ -376,6 +378,11 @@ export class KeikoGatewayClient {
   /** 通过控制面单条 WebSocket 订阅托管浏览器运行状态。 */
   subscribeBrowserStatus(handlers: BrowserStatusSubscriptionHandlers): () => void {
     return this.getEventStream().subscribeBrowserStatus(handlers)
+  }
+
+  /** 通过控制面单条 WebSocket 订阅实时消息通知与待处理提醒状态。 */
+  subscribeNotifications(handlers: NotificationsSubscriptionHandlers): () => void {
+    return this.getEventStream().subscribeNotifications(handlers)
   }
 
   /** 显式断开当前控制面 WebSocket 并取消重连（用于登出或切换实例）。 */

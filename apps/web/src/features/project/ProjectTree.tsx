@@ -1,9 +1,11 @@
 import { useState, type ReactNode } from 'react'
+import { useStore } from 'zustand'
 import { ChevronDown, Folder, FolderOpen, FolderPlus, Plus, Pin } from 'lucide-react'
 import type { Session } from '@keiko/protocol/domain'
 import type { SidebarProjectViewProps } from '@keiko/protocol/extension'
 import { IconButton } from '../../ui/icon-button.js'
 import type { useRailSorting } from '../../ui/useRailSorting.js'
+import { notificationStore } from '../../models/notifications/notification-store.js'
 import { groupSidebarSessions } from '../../models/workspace/sidebar.js'
 import { ProjectActionsMenu } from './ProjectActionsMenu.js'
 
@@ -20,6 +22,8 @@ export function ProjectTree({ snapshot, actions, getProjectActions, sorting, pro
   const { openCreateProject: onCreateProject, openEditProject: onEditProject, openDeleteProject: onDeleteProject, startNewSession: onStartNewSession } = actions
   const normalizedQuery = searchQuery.trim()
   const { projectGroups } = groupSidebarSessions(snapshot)
+  const attentionBySession = useStore(notificationStore, (state) => state.attentionBySession)
+  const unreadBySession = useStore(notificationStore, (state) => state.unreadBySession)
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({})
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({})
 
@@ -66,6 +70,13 @@ export function ProjectTree({ snapshot, actions, getProjectActions, sorting, pro
             const toggleLabel = isCollapsed ? '展开' : '收起'
             const isDraftForProject =
               currentSessionId === null && draftProjectId === project.id
+            const hasCollapsedAlert = isCollapsed && projSessions.some((sess) => (
+              Boolean(attentionBySession[sess.id]) ||
+              snapshot.runStatuses[sess.id] === 'waiting_approval' ||
+              snapshot.runStatuses[sess.id] === 'waiting_input' ||
+              snapshot.runStatuses[sess.id] === 'interrupted' ||
+              Boolean(unreadBySession[sess.id])
+            ))
 
             return (
               <div key={project.id} className="space-y-0.5">
@@ -108,6 +119,13 @@ export function ProjectTree({ snapshot, actions, getProjectActions, sorting, pro
                     >
                       {project.name}
                     </span>
+                    {hasCollapsedAlert && (
+                      <span
+                        title="包含待处理或未读会话"
+                        className="h-2 w-2 shrink-0 rounded-full bg-amber-500"
+                        aria-label="包含待处理或未读会话"
+                      />
+                    )}
                   </div>
                   <div className="flex shrink-0 items-center gap-0.5">
                     <span className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">

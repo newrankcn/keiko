@@ -100,6 +100,52 @@ describe('Desktop settings & gateway child environment', () => {
     expect(normalized.updateChannel).toBe('stable')
     expect(normalized.updateSource).toBe('github')
     expect(normalized.globalShortcut).toBe('')
+    expect(normalized.notifications.enabled).toBe(true)
+    expect(normalized.notifications.triggerPolicy).toBe('background_or_other_session')
+  })
+
+  it('persists desktop notification preferences and backfills legacy settings files', () => {
+    const dir = makeTempDir()
+    fs.writeFileSync(
+      path.join(dir, 'desktop-settings.json'),
+      JSON.stringify({
+        version: 1,
+        preferences: {
+          closeBehavior: 'tray',
+          launchAtLogin: false,
+          globalShortcut: '',
+          updateChannel: 'stable',
+          updateSource: 'github',
+        },
+      }),
+    )
+
+    const loaded = new DesktopSettingsStore(dir)
+    expect(loaded.getPreferences().notifications.enabled).toBe(true)
+    expect(loaded.getPreferences().notifications.events.approvalRequested).toBe(true)
+
+    loaded.updatePreferences({
+      notifications: {
+        soundEnabled: false,
+        showPreview: false,
+        events: { runCompleted: false },
+      },
+    })
+
+    const reloaded = new DesktopSettingsStore(dir)
+    expect(reloaded.getPreferences().notifications).toEqual({
+      enabled: true,
+      triggerPolicy: 'background_or_other_session',
+      soundEnabled: false,
+      showPreview: false,
+      events: {
+        approvalRequested: true,
+        questionRequested: true,
+        runCompleted: false,
+        runFailed: true,
+        runInterrupted: true,
+      },
+    })
   })
 
   it('strips NODE_OPTIONS/ELECTRON_RUN_AS_NODE and injects standard KEIKO_* values', () => {

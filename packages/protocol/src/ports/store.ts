@@ -7,6 +7,7 @@ import type { RunEvent, RunCancelRequestedEventData, RunReopenedEventData } from
 import type { SkillLoadedEventData } from '../domain/event.js'
 import type { SessionKey } from '../domain/session-key.js'
 import type { SessionTaskGroup, SessionTaskGroupPage, TaskGroupChangeReason, WriteTaskGroupInput } from '../domain/todo.js'
+import type { NotificationAttentionItem, NotificationEventPayload } from '../gateway/notifications.js'
 
 /** 高频状态/归属查询不加载输入正文、结果或模型上下文。 */
 export type RunState = Pick<Run, 'id' | 'sessionId' | 'agentId' | 'status' | 'errorReason'>
@@ -336,6 +337,10 @@ export interface SessionStore {
   ): () => void
   /** 订阅跨所有 Agent 的会话概览与活跃状态变更唤醒（屏蔽高频流式 delta）。 */
   subscribeOverviewChanges(listener: (agentId?: string) => void): () => void
+  /** 聚合所有 Agent 当前处于待审批、待回答或中断状态的待处理提醒清单。 */
+  listNotificationAttentionItems?(): Promise<readonly NotificationAttentionItem[]>
+  /** 订阅事务提交后发布的实时离散通知事件（审批、提问、完成、失败、显式中断）。 */
+  subscribeNotificationEvents?(listener: (event: NotificationEventPayload) => void): () => void
   /** 原子追加一次 Skill 加载事实；终态、取消或同 Bundle 重复加载时返回 false。 */
   appendSkillLoadedOnce(runId: string, data: SkillLoadedEventData, timestamp: string): Promise<boolean>
   getEvents(runId: string, afterSeq?: number, limit?: number, agentId?: string): Promise<readonly RunEvent[]>

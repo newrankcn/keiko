@@ -2,6 +2,7 @@ import {
   GatewayConnectionError,
   KeikoGatewayClient,
   type BrowserStatusSubscriptionHandlers,
+  type NotificationsSubscriptionHandlers,
   type SessionEventsSubscriptionOptions,
   type SessionOverviewSubscriptionHandlers,
 } from '@keiko/gateway-client'
@@ -171,6 +172,7 @@ let managedBrowserAvailable = false
 let terminalAvailable = false
 let inlineCommandsAvailable = false
 let planImplementationAvailable = false
+let notificationsStreamAvailable = false
 let extensionDocumentUsed = false
 let runtimeLoggedOut = typeof location !== 'undefined' && new URL(location.href).searchParams.get('keiko_logout') === '1'
 try {
@@ -232,6 +234,9 @@ export function isInlineCommandsAvailable(): boolean { return inlineCommandsAvai
 /** 卡片实施只使用专用入口；未确认支持时仍允许预览。 */
 export function isPlanImplementationAvailable(): boolean { return planImplementationAvailable }
 
+/** 已验证的 Gateway 是否支持控制面实时消息通知频道。 */
+export function isNotificationsStreamAvailable(): boolean { return notificationsStreamAvailable }
+
 function rememberGatewayStatus(status: GatewayStatusResponse): void {
   bindGatewayInstance(status.instanceId)
   if (status.homeDirectory) gatewayHomeDirectory = status.homeDirectory
@@ -239,6 +244,7 @@ function rememberGatewayStatus(status: GatewayStatusResponse): void {
   terminalAvailable = status.capabilities.includes('workspace-terminal')
   inlineCommandsAvailable = status.capabilities.includes('inline-commands')
   planImplementationAvailable = status.capabilities.includes('plan-implementation')
+  notificationsStreamAvailable = status.capabilities.includes('notifications-stream')
 }
 
 /** 页面只属于一个持久实例；同地址切换到其他实例时清除当前实例凭据并重建整个文档。 */
@@ -485,6 +491,7 @@ export function clearGatewayToken(options: ClearGatewayTokenOptions = {}): boole
   terminalAvailable = false
   inlineCommandsAvailable = false
   planImplementationAvailable = false
+  notificationsStreamAvailable = false
   pendingAuthInstanceId = undefined
   gatewayClient.disconnectEventStream()
   notifyGatewaySessionChanged()
@@ -1144,6 +1151,11 @@ export function subscribeSessionEvents(sessionId: string, options: SessionEvents
 /** 通过控制面单条 WebSocket 订阅托管浏览器运行状态。 */
 export function subscribeBrowserStatus(handlers: BrowserStatusSubscriptionHandlers): () => void {
   return gatewayClient.subscribeBrowserStatus(handlers)
+}
+
+/** 通过控制面单条 WebSocket 订阅实时消息通知与待处理提醒状态。 */
+export function subscribeNotifications(handlers: NotificationsSubscriptionHandlers): () => void {
+  return gatewayClient.subscribeNotifications(handlers)
 }
 
 /** 使用 Gateway 客户端读取 Run SSE，并将去重后的事件交给调用方（保留兼容）。 */

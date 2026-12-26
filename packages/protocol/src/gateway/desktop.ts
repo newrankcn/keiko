@@ -1,5 +1,6 @@
 import type { GatewayStatusResponse } from './index.js'
 import type { KeikoDistributionSourceId } from './distribution.js'
+import type { NotificationPreferences, NotificationPreferencesPatch } from './notifications.js'
 import type { KeikoUpdateChannel } from './update.js'
 
 /** 桌面运行环境：正式安装包固定走 production（~/.keiko），本地开发固定走 development（~/.keiko-dev）。 */
@@ -63,13 +64,40 @@ export interface KeikoDesktopPreferences {
   updateChannel: KeikoUpdateChannel
   updateSource: KeikoDistributionSourceId
   proxyUrl: string
+  /** 桌面原生通知与托盘后台通知偏好；窗口关闭销毁后仍由主进程读取生效。 */
+  notifications: NotificationPreferences
+}
+
+/** 桌面偏好更新补丁；允许局部更新通知子项。 */
+export type KeikoDesktopPreferencesPatch = Omit<Partial<KeikoDesktopPreferences>, 'notifications'> & {
+  notifications?: NotificationPreferencesPatch
 }
 
 /** 桌面原生通知载荷；仅允许非敏感短文案与可选目标会话 ID。 */
 export interface KeikoDesktopNotificationInput {
+  /** 稳定去重 ID，用于主进程防止窗口切换或重连边界重复弹窗。 */
+  id?: string
   title: string
   body: string
   sessionId?: string
+  /** 是否静默展示系统通知（关闭系统提示音）；省略时跟随系统默认。 */
+  silent?: boolean
+  /** 高优先级需人工介入事件（待审批/待回答/中断），可在未聚焦时触发系统任务栏或 Dock 轻提醒。 */
+  urgency?: 'normal' | 'critical'
+}
+
+/** 渲染页向桌面主进程同步的认证与当前查看会话状态，用于决定托盘无窗口态是否启用后台监听。 */
+export interface KeikoDesktopRendererNotificationState {
+  authenticated: boolean
+  activeSessionId: string | null
+}
+
+/** 窗口重新打开后主进程向渲染页交接的待处理导航与托盘期间未读终态摘要。 */
+export interface KeikoDesktopNotificationHandoff {
+  /** 由通知点击触发但尚未消费的目标会话 ID（冷启动/托盘重建兜底）。 */
+  pendingSessionId?: string
+  /** 托盘无窗口期间新产生且尚未查看的终态通知会话，供前端恢复侧栏未读红点。 */
+  unreadSessions: ReadonlyArray<{ sessionId: string; kind: 'run_completed' | 'run_failed' }>
 }
 
 /**
@@ -93,6 +121,8 @@ export interface KeikoDesktopBridge {
   readonly notifications: {
     notify(input: KeikoDesktopNotificationInput): Promise<void>
     setBadgeCount(count: number): Promise<void>
+    syncRendererState(state: KeikoDesktopRendererNotificationState): Promise<void>
+    consumeHandoff(): Promise<KeikoDesktopNotificationHandoff>
     onNotificationClick(listener: (payload: { sessionId?: string }) => void): () => void
   }
   readonly dialog: {
@@ -102,6 +132,6 @@ export interface KeikoDesktopBridge {
   readonly window: {
     focus(): Promise<void>
     getPreferences(): Promise<KeikoDesktopPreferences>
-    updatePreferences(patch: Partial<KeikoDesktopPreferences>): Promise<KeikoDesktopPreferences>
+    updatePreferences(patch: KeikoDesktopPreferencesPatch): Promise<KeikoDesktopPreferences>
   }
 }

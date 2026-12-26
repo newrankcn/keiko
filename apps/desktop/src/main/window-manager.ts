@@ -17,6 +17,7 @@ export class MainWindowManager {
   private window: BrowserWindow | null = null
   private quitting = false
   private boundsTimer: ReturnType<typeof setTimeout> | undefined
+  private readonly lifecycleListeners = new Set<(event: 'created' | 'focused' | 'closed', win: BrowserWindow) => void>()
   readonly shellPageUrl: string
   private readonly preloadPath: string
 
@@ -39,17 +40,34 @@ export class MainWindowManager {
     return this.window && !this.window.isDestroyed() ? this.window : null
   }
 
+  /** 判断当前主窗口是否已加载并停留在可信的本机 Gateway 控制台页。 */
+  isShowingGatewayConsole(): boolean {
+    const win = this.getWindow()
+    if (!win) return false
+    return isAllowedGatewayNavigation(win.webContents.getURL(), this.supervisor.getAllowedOrigin())
+  }
+
+  /** 订阅主窗口创建、聚焦与关闭销毁事件，供通知与托盘监听协同。 */
+  onLifecycle(listener: (event: 'created' | 'focused' | 'closed', win: BrowserWindow) => void): () => void {
+    this.lifecycleListeners.add(listener)
+    return () => { this.lifecycleListeners.delete(listener) }
+  }
+
   setQuitting(value: boolean): void {
     this.quitting = value
   }
 
-  /** 确保主窗口存在、可见并聚焦；若 Gateway 已就绪但当前在壳层页，则自动切入控制台。 */
-  async showOrCreate(): Promise<BrowserWindow> {
+  /** 确保主窗口存在、可见并聚焦；若 Gateway 已就绪但当前在壳层页，则自动切入控制台并支持直达指定会话。 */
+  async showOrCreate(options?: { initialSessionId?: string }): Promise<BrowserWindow> {
     const existing = this.getWindow()
     if (existing) {
       if (existing.isMinimized()) existing.restore()
       existing.show()
       existing.focus()
+      const state = this.supervisor.getSnapshot()
+      if (state.phase === 'ready' && !this.isShowingGatewayConsole()) {
+        await this.loadGatewayConsole(existing, options?.initialSessionId)
+      }
       return existing
     }
 
@@ -97,6 +115,7 @@ export class MainWindowManager {
 
     this.attachSecurityHandlers(win)
     this.attachLifecycleHandlers(win)
+    this.emitLifecycle('created', win)
 
     win.once('ready-to-show', () => {
       if (!win.isDestroyed()) {
@@ -107,7 +126,7 @@ export class MainWindowManager {
 
     const state = this.supervisor.getSnapshot()
     if (state.phase === 'ready') {
-      await this.loadGatewayConsole(win)
+      await this.loadGatewayConsole(win, options?.initialSessionId)
     } else {
       await win.loadURL(this.shellPageUrl)
     }
@@ -115,11 +134,17 @@ export class MainWindowManager {
   }
 
   /** 切换已打开窗口到本机 Gateway 控制台（交由控制台按账号初始化或持久化 JWT 认证）。 */
-  async loadGatewayConsole(targetWindow = this.getWindow()): Promise<void> {
+  async loadGatewayConsole(targetWindow = this.getWindow(), initialSessionId?: string): Promise<void> {
     if (!targetWindow || targetWindow.isDestroyed()) return
     const snapshot = this.supervisor.getSnapshot()
     if (snapshot.phase === 'ready' && !targetWindow.isDestroyed()) {
-      await targetWindow.loadURL(snapshot.url)
+      const targetUrl = initialSessionId
+        ? new URL(
+            `./sessions/${encodeURIComponent(initialSessionId)}`,
+            snapshot.url.endsWith('/') ? snapshot.url : `${snapshot.url}/`,
+          ).toString()
+        : snapshot.url
+      await targetWindow.loadURL(targetUrl)
     }
   }
 
@@ -213,11 +238,22 @@ export class MainWindowManager {
       }
     })
 
+    win.on('focus', () => {
+      this.emitLifecycle('focused', win)
+    })
+
     win.on('closed', () => {
       if (this.window === win) {
         this.window = null
       }
+      this.emitLifecycle('closed', win)
     })
+  }
+
+  private emitLifecycle(event: 'created' | 'focused' | 'closed', win: BrowserWindow): void {
+    for (const listener of [...this.lifecycleListeners]) {
+      try { listener(event, win) } catch { /* 忽略单个订阅者异常 */ }
+    }
   }
 
   /**

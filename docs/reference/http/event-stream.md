@@ -38,6 +38,7 @@
 - 订阅全局会话概览：`{"type":"subscribe","subId":"s1","channel":"sessions.overview"}`
 - 订阅单个会话：`{"type":"subscribe","subId":"s2","channel":"session","sessionId":"<id>","afterId":"<recordId>"}`（`afterId` 可选，为非负 64 位整数字符串；省略时从首帧快照水位追尾）
 - 订阅托管浏览器状态：`{"type":"subscribe","subId":"s3","channel":"browser.status"}`（需要 `browser:view` 权限）
+- 订阅实时消息通知：`{"type":"subscribe","subId":"s4","channel":"notifications"}`（需 `GET /v1/gateway/status` 声明 `notifications-stream` 能力）
 - 取消订阅：`{"type":"unsubscribe","subId":"s2"}`
 
 ### 服务端推送帧（Server → Client）
@@ -54,6 +55,9 @@
 | `event` / `session.state` | 会话级非 Run 状态变化（`mode`、`capabilities`、`currentTaskGroup`）。 |
 | `event` / `session.deleted` | 订阅目标会话已删除，服务端自动释放该频道。 |
 | `event` / `browser.state` | 托管浏览器状态快照（`BrowserStateView`）。 |
+| `event` / `notifications.snapshot` | `{ attention }`：首帧权威待处理提醒快照（当前处于 `waiting_approval`、`waiting_input`、`interrupted` 的会话投影，用于初始化角标与侧栏标识，不触发历史弹窗）。 |
+| `event` / `notification.event` | 事务提交后推送的实时离散通知事件（`approval_requested`、`question_requested`、`run_completed`、`run_failed`、`run_interrupted`，仅携带脱敏短摘要与稳定去重 `id`；静默停机中断不推送）。 |
+| `event` / `notifications.attention_changed` | `{ attention }`：待审批、待回答或中断状态变化/消解后推送的最新待处理快照，用于跨端实时对齐角标与侧栏状态。 |
 | `channel.error` | `{ subId, code, message }`：单频道业务或权限异常（如 `SESSION_NOT_FOUND`、`PERMISSION_DENIED`），不影响同连接其他健康频道。 |
 | `unsubscribed` | `{ subId }`：确认已取消指定频道订阅。 |
 

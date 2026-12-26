@@ -1,7 +1,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import type { KeikoDesktopPreferences, KeikoDistributionSourceId, KeikoUpdateChannel } from '@keiko/protocol/gateway'
-import { isKeikoDistributionSourceId } from '@keiko/protocol/gateway'
+import type {
+  KeikoDesktopPreferences,
+  KeikoDesktopPreferencesPatch,
+  KeikoDistributionSourceId,
+  KeikoUpdateChannel,
+} from '@keiko/protocol/gateway'
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  isKeikoDistributionSourceId,
+  normalizeNotificationPreferences,
+} from '@keiko/protocol/gateway'
 import type { WindowBounds } from './window-bounds.js'
 
 /** 桌面应用持久化配置文件结构（存于 Electron userData，与 ~/.keiko 业务数据隔离）。 */
@@ -28,14 +37,20 @@ const DEFAULT_PREFERENCES: KeikoDesktopPreferences = {
   updateChannel: 'stable',
   updateSource: 'github',
   proxyUrl: '',
+  notifications: DEFAULT_NOTIFICATION_PREFERENCES,
 }
 
 /** 校验并规范化桌面偏好补丁，丢弃非法字段或包含控制字符的代理配置。 */
 export function normalizeDesktopPreferences(
-  input: Partial<KeikoDesktopPreferences> | undefined,
-  defaults: Partial<KeikoDesktopPreferences> = {},
+  input: KeikoDesktopPreferencesPatch | undefined,
+  defaults: KeikoDesktopPreferencesPatch = {},
 ): KeikoDesktopPreferences {
-  const base: KeikoDesktopPreferences = { ...DEFAULT_PREFERENCES, ...defaults }
+  const baseNotifications = normalizeNotificationPreferences(defaults.notifications, DEFAULT_NOTIFICATION_PREFERENCES)
+  const base: KeikoDesktopPreferences = {
+    ...DEFAULT_PREFERENCES,
+    ...defaults,
+    notifications: baseNotifications,
+  }
   if (!input || typeof input !== 'object') return base
 
   const closeBehavior = input.closeBehavior === 'tray' || input.closeBehavior === 'quit'
@@ -52,8 +67,9 @@ export function normalizeDesktopPreferences(
     ? input.updateSource
     : base.updateSource
   const proxyUrl = normalizeProxyUrl(input.proxyUrl, base.proxyUrl)
+  const notifications = normalizeNotificationPreferences(input.notifications, base.notifications)
 
-  return { closeBehavior, launchAtLogin, globalShortcut, updateChannel, updateSource, proxyUrl }
+  return { closeBehavior, launchAtLogin, globalShortcut, updateChannel, updateSource, proxyUrl, notifications }
 }
 
 /** 仅允许空字符串或合法 http/https/socks 代理 URL，禁止控制字符。 */
@@ -137,7 +153,7 @@ export class DesktopSettingsStore {
 
   constructor(
     userDataDir: string,
-    private readonly defaults: Partial<KeikoDesktopPreferences> = {},
+    private readonly defaults: KeikoDesktopPreferencesPatch = {},
     private readonly cipher?: SecretCipher,
   ) {
     this.filePath = path.join(userDataDir, 'desktop-settings.json')
@@ -146,15 +162,27 @@ export class DesktopSettingsStore {
   }
 
   getPreferences(): KeikoDesktopPreferences {
-    return { ...this.preferences }
+    return {
+      ...this.preferences,
+      notifications: {
+        ...this.preferences.notifications,
+        events: { ...this.preferences.notifications.events },
+      },
+    }
   }
 
   getWindowBounds(): WindowBounds | undefined {
     return this.windowBounds ? { ...this.windowBounds } : undefined
   }
 
-  updatePreferences(patch: Partial<KeikoDesktopPreferences>): KeikoDesktopPreferences {
-    this.preferences = normalizeDesktopPreferences({ ...this.preferences, ...patch }, this.defaults)
+  updatePreferences(patch: KeikoDesktopPreferencesPatch): KeikoDesktopPreferences {
+    const mergedNotifications = patch.notifications
+      ? normalizeNotificationPreferences(patch.notifications, this.preferences.notifications)
+      : this.preferences.notifications
+    this.preferences = normalizeDesktopPreferences(
+      { ...this.preferences, ...patch, notifications: mergedNotifications },
+      this.defaults,
+    )
     this.save()
     return this.getPreferences()
   }

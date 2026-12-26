@@ -2,6 +2,7 @@ import path from 'node:path'
 import { Menu, nativeImage, nativeTheme, shell, Tray } from 'electron'
 import type { DesktopRuntimeEnvironment } from './env.js'
 import type { GatewaySupervisor, GatewaySupervisorSnapshot } from './gateway-supervisor.js'
+import type { DesktopNotificationSummary } from './notifications.js'
 import type { DesktopSettingsStore } from './settings.js'
 import type { DesktopUpdater } from './updater.js'
 import type { MainWindowManager } from './window-manager.js'
@@ -10,10 +11,11 @@ import type { MainWindowManager } from './window-manager.js'
  * 跨平台系统托盘 / macOS 菜单栏管理器：
  * - macOS 使用模板图自动适配深浅色菜单栏；
  * - Windows 监听系统主题切换自动更换黑白托盘图标；
- * - 提供打开主窗口、系统浏览器打开控制台、检查更新、打开数据/日志目录与安全退出。
+ * - 提供打开主窗口、在系统浏览器打开控制台、未读/待处理提醒入口、检查更新、打开数据/日志目录与安全退出。
  */
 export class DesktopTrayManager {
   private tray: Tray | null = null
+  private notificationSummary: DesktopNotificationSummary = { totalCount: 0, attentionCount: 0 }
 
   constructor(
     private readonly runtimeEnv: DesktopRuntimeEnvironment,
@@ -49,6 +51,19 @@ export class DesktopTrayManager {
     this.refreshMenu()
   }
 
+  /** 同步最新提醒计数至托盘悬浮提示与快捷菜单入口。 */
+  setNotificationSummary(summary: DesktopNotificationSummary): void {
+    this.notificationSummary = summary
+    if (!this.tray || this.tray.isDestroyed()) return
+    const countLabel = summary.totalCount > 99 ? '99+' : String(summary.totalCount)
+    this.tray.setToolTip(
+      summary.totalCount > 0
+        ? `${this.runtimeEnv.appDisplayName}（${countLabel} 项提醒）`
+        : this.runtimeEnv.appDisplayName,
+    )
+    this.refreshMenu()
+  }
+
   refreshMenu(): void {
     if (!this.tray || this.tray.isDestroyed()) return
     const snapshot = this.supervisor.getSnapshot()
@@ -64,8 +79,28 @@ export class DesktopTrayManager {
           ? '正在检查更新…'
           : '检查更新'
 
+    const notificationCount = this.notificationSummary.totalCount
+    const notificationLabel = this.notificationSummary.attentionCount > 0
+      ? `查看待处理提醒（${this.notificationSummary.attentionCount > 99 ? '99+' : this.notificationSummary.attentionCount} 项）`
+      : `查看未读通知（${notificationCount > 99 ? '99+' : notificationCount} 项）`
+
     const template: Electron.MenuItemConstructorOptions[] = [
       { label: statusSummary(snapshot), enabled: false },
+      ...(notificationCount > 0 && isReady
+        ? [{
+            label: notificationLabel,
+            click: () => {
+              const targetSessionId = this.notificationSummary.firstSessionId
+              if (targetSessionId && this.windowManager.getWindow() && this.windowManager.isShowingGatewayConsole()) {
+                void this.windowManager.showOrCreate().then(() => {
+                  this.windowManager.sendToRenderer('keiko:notification-click', { sessionId: targetSessionId })
+                })
+              } else {
+                void this.windowManager.showOrCreate(targetSessionId ? { initialSessionId: targetSessionId } : undefined)
+              }
+            },
+          }]
+        : []),
       { type: 'separator' },
       {
         label: `打开 ${this.runtimeEnv.appDisplayName}`,

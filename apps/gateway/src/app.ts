@@ -565,15 +565,17 @@ export class KeikoApp {
       this.logStartupStage('runtime assembly')
       this.storageCoordinator = new StorageCoordinator()
       let runtime: PiTaskRuntime | undefined
-      const conversationStore = new PiConversationStore(new SqliteConversationEntries(this.agentStores,
+      const conversationEntries = new SqliteConversationEntries(this.agentStores,
         (agentId, notice) => {
           this.store?.notifyEventsCommitted(agentId, notice)
-        }), () => this.imageAttachments)
+        })
+      const conversationStore = new PiConversationStore(conversationEntries, () => this.imageAttachments)
       this.store = new StorageFacade(this.globalStore, this.agentStores,
         this.storageCoordinator, (sessionId) => runtime?.isSessionActive(sessionId) ?? false,
         sessionRoutingSettings.historyCleanup, (sessionId) =>
           Boolean(runtime?.isSessionPreparing(sessionId) || this.sessionInputs?.isSessionActive(sessionId) || this.imageAttachments?.isSessionActive(sessionId) || this.sessionPlans?.isSessionActive(sessionId) ||
             this.channelMessageDelivery?.isSessionActive(sessionId)), conversationStore)
+      this.store.installNotificationStager((agentId, event) => conversationEntries.stageNotification(agentId, event))
       this.store.installAgentAdmission((agentId) => {
         this.agentStores.assertAvailable(agentId)
         if (!agents.has(agentId)) throw Object.assign(new Error('Agent not found'), { code: 'AGENT_NOT_FOUND' })
@@ -1288,6 +1290,7 @@ export class KeikoApp {
         'system-backup',
         'sse',
         'event-stream-ws',
+        'notifications-stream',
         'approvals',
         'recovery',
         'agents',

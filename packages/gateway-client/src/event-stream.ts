@@ -9,6 +9,8 @@ import {
   type EventStreamSubscribeTarget,
   type EventStreamTicket,
   type GatewayHttpErrorName,
+  type NotificationEventPayload,
+  type NotificationsSnapshot,
   type SessionEventSnapshot,
   type SessionEventStatePatch,
   type SessionListItem,
@@ -65,6 +67,17 @@ export interface SessionEventsSubscriptionOptions {
 /** 托管浏览器状态频道回调；断连时立即通知上层取消未决输入。 */
 export interface BrowserStatusSubscriptionHandlers {
   onState: (state: BrowserStateView) => void
+  onError?: (error: Error) => void
+  onAuthError?: (error: Error) => void
+  onDisconnected?: (error?: Error) => void
+  onReconnected?: () => void
+}
+
+/** 实时消息通知频道回调；复用控制面单条 WebSocket 接收待处理快照与离散通知事件。 */
+export interface NotificationsSubscriptionHandlers {
+  onSnapshot: (snapshot: NotificationsSnapshot) => void
+  onEvent: (event: NotificationEventPayload) => void
+  onAttentionChanged: (snapshot: NotificationsSnapshot) => void
   onError?: (error: Error) => void
   onAuthError?: (error: Error) => void
   onDisconnected?: (error?: Error) => void
@@ -249,6 +262,33 @@ export class EventStreamClient {
           handlers.onState(state)
         } catch (cause) {
           handlers.onError?.(cause instanceof Error ? cause : new Error(String(cause)))
+        }
+      },
+      onChannelError: (error) => {
+        unsubscribe()
+        handlers.onError?.(error)
+      },
+      onDisconnected: handlers.onDisconnected,
+      onReconnected: handlers.onReconnected,
+      onAuthError: (error) => {
+        handlers.onAuthError?.(error)
+        handlers.onError?.(error)
+      },
+    })
+    return unsubscribe
+  }
+
+  /** 订阅全局消息通知与待处理提醒频道，复用控制面单条 WebSocket。 */
+  subscribeNotifications(handlers: NotificationsSubscriptionHandlers): () => void {
+    const unsubscribe = this.mount({
+      buildTarget: () => ({ channel: 'notifications' }),
+      onMessage: (message) => {
+        if (message.event === 'notifications.snapshot') {
+          handlers.onSnapshot(message.data)
+        } else if (message.event === 'notification.event') {
+          handlers.onEvent(message.data)
+        } else if (message.event === 'notifications.attention_changed') {
+          handlers.onAttentionChanged(message.data)
         }
       },
       onChannelError: (error) => {

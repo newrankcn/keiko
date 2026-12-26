@@ -5,6 +5,7 @@ import { resolveDesktopEnvironment } from './env.js'
 import { GatewaySupervisor } from './gateway-supervisor.js'
 import { registerDesktopIpc } from './ipc.js'
 import { installApplicationMenu } from './menu.js'
+import { DesktopNotificationMonitor } from './notification-monitor.js'
 import { DesktopNotificationManager } from './notifications.js'
 import { DesktopSettingsStore } from './settings.js'
 import { GlobalShortcutManager } from './shortcuts.js'
@@ -38,6 +39,7 @@ function bootstrapDesktopApp(): void {
   let windowManager: MainWindowManager | undefined
   let trayManager: DesktopTrayManager | undefined
   let shortcutManager: GlobalShortcutManager | undefined
+  let notificationMonitor: DesktopNotificationMonitor | undefined
   let supervisor: GatewaySupervisor | undefined
   let isGracefullyQuitting = false
   let allowExitNow = false
@@ -63,6 +65,7 @@ function bootstrapDesktopApp(): void {
     windowManager?.setQuitting(true)
     void (async () => {
       try {
+        notificationMonitor?.stop()
         await supervisor?.stop()
         shortcutManager?.dispose()
         trayManager?.destroy()
@@ -96,7 +99,36 @@ function bootstrapDesktopApp(): void {
 
     supervisor = new GatewaySupervisor(runtimeEnv, () => settings.getPreferences().proxyUrl)
     windowManager = new MainWindowManager(runtimeEnv, settings, supervisor, initiateGracefulQuit)
-    const notifications = new DesktopNotificationManager(windowManager)
+    const notifications = new DesktopNotificationManager(windowManager, {
+      onSummaryChange: (summary) => {
+        trayManager?.setNotificationSummary(summary)
+      },
+    })
+
+    notificationMonitor = new DesktopNotificationMonitor({
+      resolveTarget: () => {
+        if (windowManager?.getWindow()) return null
+        if (!notifications.isRendererAuthenticated()) return null
+        const snapshot = supervisor?.getSnapshot()
+        if (!snapshot || snapshot.phase !== 'ready') return null
+        return { baseUrl: snapshot.url, dataRoot: runtimeEnv.dataRoot }
+      },
+      getPreferences: () => settings.getPreferences().notifications,
+      notifications,
+    })
+
+    windowManager.onLifecycle((event, win) => {
+      if (event === 'created') {
+        notifications.handleWindowCreated(win)
+      } else if (event === 'focused') {
+        notifications.handleWindowFocused(win)
+      } else if (event === 'closed') {
+        notificationMonitor?.reconcile()
+      }
+    })
+    notifications.onRendererStateChange(() => {
+      notificationMonitor?.reconcile()
+    })
 
     const updater = new DesktopUpdater(
       app.getVersion(),
@@ -105,6 +137,7 @@ function bootstrapDesktopApp(): void {
       settings,
       async () => {
         windowManager?.setQuitting(true)
+        notificationMonitor?.stop()
         await supervisor?.stop()
         shortcutManager?.dispose()
         trayManager?.destroy()
@@ -132,6 +165,7 @@ function bootstrapDesktopApp(): void {
       }
       shortcutManager?.apply(prefs.globalShortcut)
       trayManager?.refreshMenu()
+      notificationMonitor?.reconcile()
     }
 
     trayManager = new DesktopTrayManager(runtimeEnv, settings, supervisor, updater, windowManager, {
@@ -160,6 +194,7 @@ function bootstrapDesktopApp(): void {
       },
       onRetryStopAndQuit: initiateGracefulQuit,
       onForceQuit: () => {
+        notificationMonitor?.stop()
         supervisor?.forceTerminateManaged()
         shortcutManager?.dispose()
         trayManager?.destroy()
@@ -179,6 +214,7 @@ function bootstrapDesktopApp(): void {
       } else if (snapshot.phase === 'error' || snapshot.phase === 'external-detected') {
         void windowManager?.showShellPage(true)
       }
+      notificationMonitor?.reconcile()
     })
 
     // 启动即打开窗口展示轻量启动页，同时异步拉起或探测本地 Gateway。

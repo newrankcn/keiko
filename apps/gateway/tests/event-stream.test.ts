@@ -102,6 +102,7 @@ async function createEventStreamFixture(options?: {
     content,
   )
   facadeRef.current = facade
+  facade.installNotificationStager((agentId, event) => entries.stageNotification(agentId, event))
   const deletions = new Map<string, import('@keiko/protocol').SessionDeleteArgs>()
   facade.installSessionDeletions({
     find: (id) => deletions.get(id) ?? null,
@@ -293,6 +294,48 @@ async function createEventStreamFixture(options?: {
     })
   }
 
+  const commitToolCall = async (params: {
+    session: Session
+    runId: string
+    messageId: string
+    toolCallId: string
+    name: string
+    args: Record<string, unknown>
+    timestamp: string
+  }) => {
+    const manager = await content.open(params.session, '/agent', params.runId)
+    try {
+      manager.appendMessage({
+        role: 'assistant',
+        content: [{ type: 'toolCall', id: params.toolCallId, name: params.name, arguments: params.args }],
+        api: 'openai-responses',
+        provider: 'openai',
+        model: 'gpt-5',
+        usage: {
+          input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: 'toolUse',
+        timestamp: Date.parse(params.timestamp),
+      })
+      await facade.saveMessageAtomic(
+        {
+          id: params.messageId,
+          sessionId: params.session.id,
+          runId: params.runId,
+          role: 'assistant',
+          content: '',
+          toolCalls: [{ toolCallId: params.toolCallId, name: params.name, arguments: JSON.stringify(params.args) }],
+          createdAt: params.timestamp,
+        },
+        { runId: params.runId, seq: 0, type: 'message.committed', timestamp: params.timestamp, data: { messageId: params.messageId } },
+        { requireNative: true },
+      )
+    } finally {
+      content.detach(params.session.id)
+    }
+  }
+
   return {
     app,
     facade,
@@ -303,6 +346,7 @@ async function createEventStreamFixture(options?: {
     connect,
     createSession,
     startRun,
+    commitToolCall,
     setBrowserState(next: BrowserStateView) {
       browserState = next
       for (const listener of browserListeners) listener(next)
@@ -572,5 +616,228 @@ describe('控制面多路复用 WebSocket（/v1/events/tickets + /v1/streams/eve
     expect(fx.inputsService?.snapshot).toHaveBeenCalledTimes(1)
     expect(getSessionSpy).toHaveBeenCalledTimes(1)
     expect(getTaskGroupSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('notifications 频道推送待处理快照、事务后置离散事件，并过滤静默停机中断与脱敏密钥', async () => {
+    const fx = await createEventStreamFixture()
+    const session = await fx.createSession('sess-notify', '通知验收会话')
+    const run = await fx.startRun(session, 'run-notify-1', '2026-01-01T00:10:00.000Z')
+
+    // 先产生一条待审批工具调用，验证首帧 snapshot 投影
+    await fx.commitToolCall({
+      session,
+      runId: run.id,
+      messageId: 'msg-assist-notify-1',
+      toolCallId: 'tc-notify-1',
+      name: 'bash',
+      args: { command: 'echo hi' },
+      timestamp: '2026-01-01T00:10:01.000Z',
+    })
+    await fx.facade.recordToolInvocation({
+      runId: run.id,
+      toolCallId: 'tc-notify-1',
+      name: 'bash',
+      toolVersion: '1',
+      arguments: '{"command":"echo hi"}',
+      status: 'waiting_approval',
+    }, {
+      runId: run.id,
+      seq: 0,
+      type: 'tool.started',
+      timestamp: '2026-01-01T00:10:01.000Z',
+      data: { toolCallId: 'tc-notify-1', name: 'bash', arguments: { command: 'echo hi' } },
+    })
+    await fx.facade.createApprovalAtomic({
+      id: 'ap-notify-1',
+      runId: run.id,
+      toolCallId: 'tc-notify-1',
+      toolName: 'bash',
+      toolVersion: '1',
+      argumentsSummary: 'echo hi',
+      status: 'pending',
+      createdAt: '2026-01-01T00:10:02.000Z',
+      expiresAt: '2026-01-01T00:20:02.000Z',
+      authorizationRequest: { action: 'execute', mode: 'auto', targets: ['/tmp'] },
+    }, {
+      runId: run.id,
+      seq: 0,
+      type: 'approval.requested',
+      timestamp: '2026-01-01T00:10:02.000Z',
+      data: {
+        approvalId: 'ap-notify-1',
+        toolCallId: 'tc-notify-1',
+        toolName: 'bash',
+        toolVersion: '1',
+        argumentsSummary: 'echo hi',
+        expiresAt: '2026-01-01T00:20:02.000Z',
+        authorizationRequest: { action: 'execute', mode: 'auto', targets: ['/tmp'] },
+      },
+    })
+    await fx.facade.transitionRunStatus({
+      runId: run.id,
+      fromStatuses: ['running'],
+      toStatus: 'waiting_approval',
+    })
+
+    const client = await fx.connect(await fx.getTicket())
+    await vi.waitFor(() => expect(client.messages).toContainEqual({ type: 'ready' }))
+
+    client.send({ type: 'subscribe', subId: 'nt', channel: 'notifications' })
+    await vi.waitFor(() => {
+      expect(client.messages).toContainEqual(expect.objectContaining({
+        type: 'event',
+        subId: 'nt',
+        event: 'notifications.snapshot',
+        data: {
+          attention: [expect.objectContaining({
+            id: 'approval:ap-notify-1',
+            kind: 'waiting_approval',
+            sessionId: session.id,
+            sessionTitle: '通知验收会话',
+            approvalId: 'ap-notify-1',
+          })],
+        },
+      }))
+    })
+
+    // 批准审批并恢复运行：attention_changed 自动清空待审批项
+    await fx.facade.resolveApprovalAtomic({
+      approvalId: 'ap-notify-1',
+      decision: 'approve',
+      resolvedAt: '2026-01-01T00:10:05.000Z',
+      event: {
+        runId: run.id,
+        seq: 0,
+        type: 'approval.resolved',
+        timestamp: '2026-01-01T00:10:05.000Z',
+        data: { approvalId: 'ap-notify-1', decision: 'approve' },
+      },
+    })
+    await fx.facade.transitionRunStatus({
+      runId: run.id,
+      fromStatuses: ['waiting_approval'],
+      toStatus: 'running',
+    })
+    await vi.waitFor(() => {
+      expect(client.messages).toContainEqual({
+        type: 'event',
+        subId: 'nt',
+        event: 'notifications.attention_changed',
+        data: { attention: [] },
+      })
+    })
+
+    // 发起提问：推送 question_requested 离散事件 + attention_changed
+    const questionItems = [{ id: 'q1', prompt: '确认继续部署吗？', type: 'text' as const }]
+    await fx.commitToolCall({
+      session,
+      runId: run.id,
+      messageId: 'msg-assist-question-1',
+      toolCallId: 'tc-question-1',
+      name: 'question',
+      args: { questions: questionItems },
+      timestamp: '2026-01-01T00:10:06.000Z',
+    })
+    await fx.facade.recordToolInvocation({
+      runId: run.id,
+      toolCallId: 'tc-question-1',
+      name: 'question',
+      toolVersion: 'question-v1',
+      arguments: JSON.stringify({ questions: questionItems }),
+      status: 'running',
+    }, {
+      runId: run.id,
+      seq: 0,
+      type: 'tool.started',
+      timestamp: '2026-01-01T00:10:06.000Z',
+      data: { toolCallId: 'tc-question-1', name: 'question', arguments: { questions: questionItems } },
+    })
+    const question = await fx.facade.createQuestionAtomic({
+      runId: run.id,
+      toolCallId: 'tc-question-1',
+      questions: questionItems,
+    })
+    await vi.waitFor(() => {
+      expect(client.messages).toContainEqual(expect.objectContaining({
+        type: 'event',
+        subId: 'nt',
+        event: 'notification.event',
+        data: expect.objectContaining({
+          id: `question:${question.id}`,
+          kind: 'question_requested',
+          sessionId: session.id,
+          summary: '确认继续部署吗？',
+          questionCount: 1,
+        }),
+      }))
+    })
+
+    // 回答提问并完成任务（包含敏感 Token 应自动脱敏）
+    await fx.facade.resolveQuestionAtomic(run.id, question.id, {
+      action: 'answer',
+      answers: [{ questionId: 'q1', selectedOptionIds: [], text: '确认' }],
+    })
+    await fx.facade.transitionRunStatus({
+      runId: run.id,
+      fromStatuses: ['waiting_input'],
+      toStatus: 'completed',
+      event: {
+        runId: run.id,
+        seq: 0,
+        type: 'run.completed',
+        timestamp: '2026-01-01T00:10:10.000Z',
+        data: { result: '部署完成，Bearer sk-secret-token-1234567890 已校验' },
+      },
+    })
+    await vi.waitFor(() => {
+      const completed = client.messages.find(
+        (m) => m.type === 'event' && m.subId === 'nt' && m.event === 'notification.event' && m.data.kind === 'run_completed',
+      )
+      expect(completed).toBeDefined()
+      if (completed && completed.type === 'event' && completed.event === 'notification.event') {
+        expect(completed.data.summary).toContain('部署完成')
+        expect(completed.data.summary).not.toContain('sk-secret-token-1234567890')
+      }
+    })
+
+    // 新起一轮任务并模拟停机静默 interrupted（无显式事件）：不应推送 run_interrupted 离散弹窗
+    const run2 = await fx.startRun(session, 'run-notify-2', '2026-01-01T00:11:00.000Z')
+    await fx.facade.transitionRunStatus({
+      runId: run2.id,
+      fromStatuses: ['running'],
+      toStatus: 'interrupted',
+    })
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    const silentInterrupted = client.messages.filter(
+      (m) => m.type === 'event' && m.subId === 'nt' && m.event === 'notification.event' && m.data.kind === 'run_interrupted',
+    )
+    expect(silentInterrupted).toHaveLength(0)
+
+    // 显式写入失败事件：推送 run_failed 离散事件
+    await fx.facade.transitionRunStatus({
+      runId: run2.id,
+      fromStatuses: ['interrupted'],
+      toStatus: 'failed',
+      patch: { errorReason: 'MODEL_TIMEOUT' },
+      event: {
+        runId: run2.id,
+        seq: 0,
+        type: 'run.failed',
+        timestamp: '2026-01-01T00:11:05.000Z',
+        data: { errorReason: 'MODEL_TIMEOUT' },
+      },
+    })
+    await vi.waitFor(() => {
+      expect(client.messages).toContainEqual(expect.objectContaining({
+        type: 'event',
+        subId: 'nt',
+        event: 'notification.event',
+        data: expect.objectContaining({
+          kind: 'run_failed',
+          runId: run2.id,
+          errorReason: 'MODEL_TIMEOUT',
+        }),
+      }))
+    })
   })
 })

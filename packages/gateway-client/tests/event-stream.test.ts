@@ -194,4 +194,90 @@ describe('EventStreamClient 多路复用控制面客户端', () => {
     unsubscribe()
     gateway.disconnectEventStream()
   })
+
+  it('支持订阅 notifications 频道并在重连后自动恢复订阅', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('WebSocket', FakeEventSocket)
+    const issueTicket = vi.fn()
+      .mockResolvedValueOnce({ ticket: TICKET_A })
+      .mockResolvedValueOnce({ ticket: TICKET_B })
+    const client = new EventStreamClient({
+      getEndpoint: () => new URL('https://gateway.example/v1/streams/events'),
+      issueTicket,
+      backoffMs: () => 40,
+    })
+
+    const onSnapshot = vi.fn()
+    const onEvent = vi.fn()
+    const onAttentionChanged = vi.fn()
+    const onReconnected = vi.fn()
+    const unsub = client.subscribeNotifications({
+      onSnapshot,
+      onEvent,
+      onAttentionChanged,
+      onReconnected,
+    })
+
+    await vi.advanceTimersByTimeAsync(0)
+    const first = FakeEventSocket.instances[0]!
+    first.emitOpen()
+    first.emitServer({ type: 'ready' })
+    expect(first.sent).toContainEqual({ type: 'subscribe', subId: 's1', channel: 'notifications' })
+
+    first.emitServer({
+      type: 'event',
+      subId: 's1',
+      event: 'notifications.snapshot',
+      data: { attention: [] },
+    })
+    first.emitServer({
+      type: 'event',
+      subId: 's1',
+      event: 'notification.event',
+      data: {
+        id: 'completed:r1:10',
+        kind: 'run_completed',
+        sessionId: 'sess-1',
+        agentId: 'main',
+        runId: 'r1',
+        sessionTitle: '测试会话',
+        timestamp: '2026-01-01T00:00:00.000Z',
+        summary: '已完成',
+      },
+    })
+    first.emitServer({
+      type: 'event',
+      subId: 's1',
+      event: 'notifications.attention_changed',
+      data: {
+        attention: [{
+          id: 'approval:ap-1',
+          kind: 'waiting_approval',
+          sessionId: 'sess-1',
+          agentId: 'main',
+          runId: 'r2',
+          sessionTitle: '测试会话',
+          timestamp: '2026-01-01T00:00:05.000Z',
+          summary: 'bash',
+          approvalId: 'ap-1',
+        }],
+      },
+    })
+
+    expect(onSnapshot).toHaveBeenCalledWith({ attention: [] })
+    expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ id: 'completed:r1:10', kind: 'run_completed' }))
+    expect(onAttentionChanged).toHaveBeenCalledWith(expect.objectContaining({
+      attention: [expect.objectContaining({ id: 'approval:ap-1' })],
+    }))
+
+    // 断线后自动重连并恢复 notifications 订阅
+    first.drop(1006)
+    await vi.advanceTimersByTimeAsync(40)
+    const second = FakeEventSocket.instances[1]!
+    second.emitOpen()
+    second.emitServer({ type: 'ready' })
+    expect(onReconnected).toHaveBeenCalledTimes(1)
+    expect(second.sent).toContainEqual({ type: 'subscribe', subId: 's1', channel: 'notifications' })
+    unsub()
+  })
 })

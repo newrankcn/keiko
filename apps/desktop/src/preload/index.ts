@@ -2,8 +2,11 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type {
   KeikoDesktopBridge,
   KeikoDesktopEnvironment,
+  KeikoDesktopNotificationHandoff,
   KeikoDesktopNotificationInput,
   KeikoDesktopPreferences,
+  KeikoDesktopPreferencesPatch,
+  KeikoDesktopRendererNotificationState,
   KeikoDesktopSigningMode,
   KeikoDesktopUpdateState,
   KeikoDistributionSourceId,
@@ -47,6 +50,9 @@ const keikoDesktop: KeikoDesktopBridge = {
   notifications: {
     notify: (input: KeikoDesktopNotificationInput) => ipcRenderer.invoke('keiko:notifications:notify', input) as Promise<void>,
     setBadgeCount: (count: number) => ipcRenderer.invoke('keiko:notifications:badge', count) as Promise<void>,
+    syncRendererState: (state: KeikoDesktopRendererNotificationState) =>
+      ipcRenderer.invoke('keiko:notifications:sync-renderer-state', state) as Promise<void>,
+    consumeHandoff: () => ipcRenderer.invoke('keiko:notifications:consume-handoff') as Promise<KeikoDesktopNotificationHandoff>,
     onNotificationClick: (listener: (payload: { sessionId?: string }) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, payload: { sessionId?: string }) => { listener(payload) }
       ipcRenderer.on('keiko:notification-click', handler)
@@ -60,7 +66,7 @@ const keikoDesktop: KeikoDesktopBridge = {
   window: {
     focus: () => ipcRenderer.invoke('keiko:window:focus') as Promise<void>,
     getPreferences: () => ipcRenderer.invoke('keiko:window:get-preferences') as Promise<KeikoDesktopPreferences>,
-    updatePreferences: (patch: Partial<KeikoDesktopPreferences>) =>
+    updatePreferences: (patch: KeikoDesktopPreferencesPatch) =>
       ipcRenderer.invoke('keiko:window:update-preferences', patch) as Promise<KeikoDesktopPreferences>,
   },
 }

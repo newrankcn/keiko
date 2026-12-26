@@ -1,7 +1,9 @@
 import { useState, type ReactNode } from 'react'
+import { useStore } from 'zustand'
 import { Bot, ChevronRight, Plus } from 'lucide-react'
 import type { Session } from '@keiko/protocol/domain'
 import type { SidebarProjectSnapshot } from '@keiko/protocol/extension'
+import { notificationStore } from '../../models/notifications/notification-store.js'
 import { groupSidebarSessions } from '../../models/workspace/sidebar.js'
 import { IconButton } from '../../ui/icon-button.js'
 
@@ -17,6 +19,8 @@ export function ConversationList({ snapshot, activeAgentId, onStartNewSession, r
   const { currentSessionId, draftProjectId, searchQuery } = snapshot
   const normalizedQuery = searchQuery.trim()
   const { agentGroups } = groupSidebarSessions(snapshot)
+  const attentionBySession = useStore(notificationStore, (state) => state.attentionBySession)
+  const unreadBySession = useStore(notificationStore, (state) => state.unreadBySession)
   const [collapsedAgents, setCollapsedAgents] = useState<Record<string, boolean>>({})
   const [expandedAllAgents, setExpandedAllAgents] = useState<Record<string, boolean>>({})
 
@@ -42,6 +46,13 @@ export function ConversationList({ snapshot, activeAgentId, onStartNewSession, r
             const hasMore = !normalizedQuery && agentSessions.length > DEFAULT_VISIBLE_AGENT_SESSIONS
             const isDraftForAgent =
               currentSessionId === null && draftProjectId === null && activeAgentId === agent.id
+            const hasCollapsedAlert = isCollapsed && agentSessions.some((sess) => (
+              Boolean(attentionBySession[sess.id]) ||
+              snapshot.runStatuses[sess.id] === 'waiting_approval' ||
+              snapshot.runStatuses[sess.id] === 'waiting_input' ||
+              snapshot.runStatuses[sess.id] === 'interrupted' ||
+              Boolean(unreadBySession[sess.id])
+            ))
 
             return (
               <div key={agent.id} className="space-y-0.5">
@@ -68,6 +79,13 @@ export function ConversationList({ snapshot, activeAgentId, onStartNewSession, r
                     <span className="text-[13px] font-semibold truncate" title={`${agentLabel} (${agent.id})`}>
                       {agentLabel}
                     </span>
+                    {hasCollapsedAlert && (
+                      <span
+                        title="包含待处理或未读会话"
+                        className="h-2 w-2 shrink-0 rounded-full bg-amber-500"
+                        aria-label="包含待处理或未读会话"
+                      />
+                    )}
                   </div>
                   <div className="flex shrink-0 items-center gap-0.5">
                     <IconButton

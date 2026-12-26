@@ -6,7 +6,8 @@ import { SqliteTaskGroups, type TaskGroupMutationOutcome } from './sqlite-task-g
 import { assertStoredRecord, insertStoredRecord, bindToolEntry } from './sqlite-record-validation.js'
 import { projectToolContexts, recordToolContexts, resolveToolOrigin, type ToolContextSelection } from './sqlite-tool-context.js'
 import { parsePositiveVersion, resourceVersionConflict } from '../../transport/http/concurrency.js'
-import { assertSessionRecord, conversationRecordId, TASK_GROUP_STATE_RECORD_TYPE, TOOL_CONTEXT_RECORD_TYPES } from '@keiko/protocol'
+import { redactSensitiveText } from '../file-logger.js'
+import { assertSessionRecord, compactNotificationText, conversationRecordId, TASK_GROUP_STATE_RECORD_TYPE, TOOL_CONTEXT_RECORD_TYPES } from '@keiko/protocol'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { QUESTION_TOOL_NAME, QUESTION_LIMITS, parseQuestionItems, parseQuestionResolution, questionResultOutput, type RunQuestion, type QuestionItem, type ResolveQuestionInput } from '@keiko/protocol'
@@ -43,6 +44,9 @@ import {
   type ConversationContent,
   type Approval,
   type ApprovalDecision,
+  type ApprovalRequestedEventData,
+  type NotificationAttentionItem,
+  type NotificationEventPayload,
   type Run,
   type RunExecutionSnapshot,
   type RunCreatedEventData,
@@ -165,6 +169,8 @@ export class SqliteAgentStore {
   private deltaInsert?: Database.Statement
   /** 按会话缓存正式消息提交水位与去重工具名集合（不缓存任何消息正文），消除发消息全表扫描。 */
   private readonly messageIndexCache = new Map<string, { watermarkId: bigint; toolNames: Set<string> }>()
+  /** 未安装外层事务暂存器时的回退收集栈；严格在最外层事务成功提交后释放，回滚即丢弃。 */
+  private readonly localNotificationStack: NotificationEventPayload[][] = []
   readonly inputs: SqliteSessionInputs
   readonly taskGroups: SqliteTaskGroups
 
@@ -172,7 +178,11 @@ export class SqliteAgentStore {
     private readonly historyCleanup: SessionHistoryCleanupSettings = DEFAULT_SESSION_ROUTING_SETTINGS.historyCleanup,
     private readonly content: import('@keiko/protocol').ConversationContentPort,
     private readonly currentRunConfiguration: (run: Run, session: Session) => Pick<import('@keiko/protocol').RunExecutionConfig, 'modelId' | 'contextWindow' | 'limits'> | undefined,
-    private readonly deletions: SessionDeletionPort) {
+    private readonly deletions: SessionDeletionPort,
+    private readonly notifications?: {
+      stage?: (event: NotificationEventPayload) => boolean
+      publishCommitted?: (events: readonly NotificationEventPayload[]) => void
+    }) {
     this.agentId = normalizeAgentId(agentId)
     this.sqlite = manager.getDatabase(this.agentId)
     this.inputs = new SqliteSessionInputs(this.sqlite)
@@ -188,11 +198,33 @@ export class SqliteAgentStore {
 
   /** 正文与业务写入共用最外层事务，确认 Pi 待提交记录仅发生在提交成功后。 */
   private writeTransaction<T>(mutation: (transaction: AgentDatabase) => T, notice?: TransactionCommitNotice): T {
-    return this.content.transaction(this.agentId, () => this.database.transaction((transaction) => mutation(transaction as unknown as AgentDatabase)), notice)
+    const bucket: NotificationEventPayload[] = []
+    this.localNotificationStack.push(bucket)
+    try {
+      const result = this.content.transaction(this.agentId, () => this.database.transaction((transaction) => mutation(transaction as unknown as AgentDatabase)), notice)
+      if (bucket.length > 0 && !this.sqlite.inTransaction) {
+        this.notifications?.publishCommitted?.(bucket)
+      }
+      return result
+    } finally {
+      this.localNotificationStack.pop()
+    }
   }
 
   private writeSqliteTransaction<T>(mutation: () => T, notice?: TransactionCommitNotice): () => T {
-    return () => this.content.transaction(this.agentId, () => this.sqlite.transaction(mutation)(), notice)
+    return () => {
+      const bucket: NotificationEventPayload[] = []
+      this.localNotificationStack.push(bucket)
+      try {
+        const result = this.content.transaction(this.agentId, () => this.sqlite.transaction(mutation)(), notice)
+        if (bucket.length > 0 && !this.sqlite.inTransaction) {
+          this.notifications?.publishCommitted?.(bucket)
+        }
+        return result
+      } finally {
+        this.localNotificationStack.pop()
+      }
+    }
   }
 
   /** 只准备本次业务写入所属会话，文件失败不能阻塞其他 Session 的事务。 */
@@ -503,6 +535,109 @@ export class SqliteAgentStore {
         activeRunStatus: row.activeRunStatus ?? null,
       }
     })
+  }
+
+  /** 投影当前 Agent 库中等待审批、等待回答或异常中断的待处理提醒项（实时读取 SQLite 真相）。 */
+  listNotificationAttentionItems(): readonly NotificationAttentionItem[] {
+    const rows = this.sqlite.prepare(`
+      SELECT
+        r.id AS runId,
+        r.session_id AS sessionId,
+        r.status AS status,
+        r.updated_at AS updatedAt,
+        r.result_code AS errorReason,
+        s.title AS sessionTitle,
+        (SELECT a.id FROM run_approvals a
+          INNER JOIN tool_invocations t ON t.id = a.tool_invocation_id
+          WHERE t.run_id = r.id AND a.status = 'pending'
+          ORDER BY a.created_at DESC LIMIT 1) AS approvalId,
+        (SELECT t.name FROM run_approvals a
+          INNER JOIN tool_invocations t ON t.id = a.tool_invocation_id
+          WHERE t.run_id = r.id AND a.status = 'pending'
+          ORDER BY a.created_at DESC LIMIT 1) AS approvalToolName,
+        (SELECT a.arguments_summary FROM run_approvals a
+          INNER JOIN tool_invocations t ON t.id = a.tool_invocation_id
+          WHERE t.run_id = r.id AND a.status = 'pending'
+          ORDER BY a.created_at DESC LIMIT 1) AS approvalSummary,
+        (SELECT a.created_at FROM run_approvals a
+          INNER JOIN tool_invocations t ON t.id = a.tool_invocation_id
+          WHERE t.run_id = r.id AND a.status = 'pending'
+          ORDER BY a.created_at DESC LIMIT 1) AS approvalCreatedAt,
+        (SELECT q.id FROM run_questions q
+          WHERE q.run_id = r.id AND q.status = 'pending'
+          ORDER BY q.created_at DESC LIMIT 1) AS questionId,
+        (SELECT q.questions FROM run_questions q
+          WHERE q.run_id = r.id AND q.status = 'pending'
+          ORDER BY q.created_at DESC LIMIT 1) AS questionPayload,
+        (SELECT q.created_at FROM run_questions q
+          WHERE q.run_id = r.id AND q.status = 'pending'
+          ORDER BY q.created_at DESC LIMIT 1) AS questionCreatedAt
+      FROM runs r
+      INNER JOIN sessions s ON s.id = r.session_id
+      WHERE r.status IN ('waiting_approval', 'waiting_input', 'interrupted')
+      ORDER BY r.updated_at DESC, r.id DESC
+    `).all() as Array<{
+      runId: string
+      sessionId: string
+      status: 'waiting_approval' | 'waiting_input' | 'interrupted'
+      updatedAt: string
+      errorReason: string | null
+      sessionTitle: string | null
+      approvalId: string | null
+      approvalToolName: string | null
+      approvalSummary: string | null
+      approvalCreatedAt: string | null
+      questionId: string | null
+      questionPayload: string | null
+      questionCreatedAt: string | null
+    }>
+
+    const items: NotificationAttentionItem[] = []
+    for (const row of rows) {
+      if (this.deletions.find(row.sessionId)) continue
+      const sessionTitle = normalizeSessionTitle(row.sessionTitle, 80)
+      if (row.status === 'waiting_approval') {
+        const id = row.approvalId ? `approval:${row.approvalId}` : `approval-run:${row.runId}`
+        const summary = buildApprovalSummary(row.approvalToolName, row.approvalSummary)
+        items.push({
+          id,
+          kind: 'waiting_approval',
+          sessionId: row.sessionId,
+          agentId: this.agentId,
+          runId: row.runId,
+          sessionTitle,
+          timestamp: row.approvalCreatedAt ?? row.updatedAt,
+          ...(summary ? { summary } : {}),
+          ...(row.approvalId ? { approvalId: row.approvalId } : {}),
+        })
+      } else if (row.status === 'waiting_input') {
+        const id = row.questionId ? `question:${row.questionId}` : `question-run:${row.runId}`
+        const summary = extractFirstQuestionPromptFromJson(row.questionPayload)
+        items.push({
+          id,
+          kind: 'waiting_input',
+          sessionId: row.sessionId,
+          agentId: this.agentId,
+          runId: row.runId,
+          sessionTitle,
+          timestamp: row.questionCreatedAt ?? row.updatedAt,
+          ...(summary ? { summary } : {}),
+          ...(row.questionId ? { questionId: row.questionId } : {}),
+        })
+      } else {
+        items.push({
+          id: `interrupted:${row.runId}`,
+          kind: 'interrupted',
+          sessionId: row.sessionId,
+          agentId: this.agentId,
+          runId: row.runId,
+          sessionTitle,
+          timestamp: row.updatedAt,
+          ...(row.errorReason ? { summary: sanitizeNotificationText(row.errorReason, 120) } : {}),
+        })
+      }
+    }
+    return items
   }
 
   /** 外部会话的渠道标签来自实际收件，Web 续聊不会使单渠道私聊显示成多渠道。 */
@@ -2433,7 +2568,10 @@ export class SqliteAgentStore {
   }
   /** 工具事件统一按固定调用 ID 关联；SSE 参数和正文引用保持既有公开契约。 */
   private insertEvent(event: RunEvent, database: AgentDatabase): string {
-    const owner = database.select({ sessionId: runs.sessionId }).from(runs).where(eq(runs.id, event.runId)).get()
+    const owner = database.select({ sessionId: runs.sessionId, sessionTitle: sessions.title, errorReason: runs.errorReason })
+      .from(runs)
+      .innerJoin(sessions, eq(sessions.id, runs.sessionId))
+      .where(eq(runs.id, event.runId)).get()
     if (!owner) throw storageConflict('Event has no Run', 'STORAGE_CONSISTENCY_ERROR')
     this.content.flush({ id: owner.sessionId, agentId: this.agentId }, event.type === 'model.output_discarded')
     const current = database.select({ value: max(runEvents.seq) }).from(runEvents)
@@ -2461,8 +2599,152 @@ export class SqliteAgentStore {
         event.type === 'run.status_changed' && (event.data as { to?: string }).to === 'interrupted') {
       saveChannelRunOutput(this.sqlite, event.runId, ref, event.timestamp, (sessionId) => Boolean(this.deletions.find(sessionId)))
     }
+    if (!this.deletions.find(owner.sessionId)) {
+      const notification = buildNotificationEventPayload({
+        agentId: this.agentId,
+        sessionId: owner.sessionId,
+        sessionTitle: owner.sessionTitle,
+        runErrorReason: owner.errorReason,
+        recordId: ref,
+        event,
+      })
+      if (notification) {
+        const stagedExternally = this.notifications?.stage?.(notification) === true
+        if (!stagedExternally) {
+          this.localNotificationStack[this.localNotificationStack.length - 1]?.push(notification)
+        }
+      }
+    }
     return ref
   }
+}
+
+function sanitizeNotificationText(raw: string | null | undefined, maxLength: number): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const redacted = redactSensitiveText(raw)
+    .replace(/```[\s\S]*?```/g, ' [代码片段] ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '[图片]')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+  const compact = compactNotificationText(redacted, maxLength)
+  return compact || undefined
+}
+
+function buildApprovalSummary(toolName: string | null | undefined, argumentsSummary: string | null | undefined): string | undefined {
+  const safeArgs = sanitizeNotificationText(argumentsSummary, 100)
+  if (safeArgs) return safeArgs
+  const safeTool = compactNotificationText(toolName, 40)
+  return safeTool || undefined
+}
+
+function extractFirstQuestionPromptFromJson(raw: string | null): string | undefined {
+  if (!raw) return undefined
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed) || parsed.length === 0) return undefined
+    const first = parsed[0] as { prompt?: unknown }
+    return sanitizeNotificationText(typeof first?.prompt === 'string' ? first.prompt : undefined, 120)
+  } catch {
+    return undefined
+  }
+}
+
+/** 仅从五类面向用户的已落库 Run 事件投影非敏感离散通知载荷；静默停机中断不产生事件。 */
+function buildNotificationEventPayload(params: {
+  agentId: string
+  sessionId: string
+  sessionTitle: string | null
+  runErrorReason: string | null
+  recordId: string
+  event: RunEvent
+}): NotificationEventPayload | null {
+  const { agentId, sessionId, runErrorReason, recordId, event } = params
+  const sessionTitle = normalizeSessionTitle(params.sessionTitle, 80)
+
+  if (event.type === 'approval.requested') {
+    const data = event.data as ApprovalRequestedEventData
+    const toolName = compactNotificationText(data?.toolName, 40) || undefined
+    const summary = sanitizeNotificationText(data?.argumentsSummary, 100)
+    return {
+      id: data?.approvalId ? `approval:${data.approvalId}` : `approval:${event.runId}:${recordId}`,
+      kind: 'approval_requested',
+      sessionId,
+      agentId,
+      runId: event.runId,
+      sessionTitle,
+      timestamp: event.timestamp,
+      ...(summary ? { summary } : {}),
+      ...(toolName ? { toolName } : {}),
+      ...(data?.approvalId ? { approvalId: data.approvalId } : {}),
+    }
+  }
+
+  if (event.type === 'question.requested') {
+    const data = event.data as { question?: RunQuestion }
+    const question = data?.question
+    const firstPrompt = sanitizeNotificationText(question?.questions?.[0]?.prompt, 120)
+    return {
+      id: question?.id ? `question:${question.id}` : `question:${event.runId}:${recordId}`,
+      kind: 'question_requested',
+      sessionId,
+      agentId,
+      runId: event.runId,
+      sessionTitle,
+      timestamp: event.timestamp,
+      ...(firstPrompt ? { summary: firstPrompt } : {}),
+      ...(question?.id ? { questionId: question.id } : {}),
+      ...(question?.questions?.length ? { questionCount: question.questions.length } : {}),
+    }
+  }
+
+  if (event.type === 'run.completed') {
+    const data = event.data as RunCompletedEventData
+    const summary = sanitizeNotificationText(data?.result, 120)
+    return {
+      id: `completed:${event.runId}:${recordId}`,
+      kind: 'run_completed',
+      sessionId,
+      agentId,
+      runId: event.runId,
+      sessionTitle,
+      timestamp: event.timestamp,
+      ...(summary ? { summary } : {}),
+    }
+  }
+
+  if (event.type === 'run.failed') {
+    const data = event.data as RunFailedEventData
+    const errorReason = compactNotificationText(data?.errorReason ?? runErrorReason, 80) || undefined
+    const summary = sanitizeNotificationText(data?.errorDetails, 120)
+    return {
+      id: `failed:${event.runId}:${recordId}`,
+      kind: 'run_failed',
+      sessionId,
+      agentId,
+      runId: event.runId,
+      sessionTitle,
+      timestamp: event.timestamp,
+      ...(summary ? { summary } : {}),
+      ...(errorReason ? { errorReason } : {}),
+    }
+  }
+
+  if (event.type === 'run.status_changed' && (event.data as { to?: string })?.to === 'interrupted') {
+    const errorReason = compactNotificationText(runErrorReason, 80) || undefined
+    return {
+      id: `interrupted:${event.runId}:${recordId}`,
+      kind: 'run_interrupted',
+      sessionId,
+      agentId,
+      runId: event.runId,
+      sessionTitle,
+      timestamp: event.timestamp,
+      ...(errorReason ? { errorReason } : {}),
+    }
+  }
+
+  return null
 }
 
 /** Session 枚举在创建、读取和更新事务内核验；内部归档及计划切换只写固定合法值。 */

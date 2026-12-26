@@ -1,11 +1,13 @@
 import { useState, type FormEvent, type MouseEvent } from 'react'
+import { useStore } from 'zustand'
 import type { SidebarProjectSnapshot, SidebarProjectHostActions } from '@keiko/protocol/extension'
-import type { Session } from '@keiko/protocol/domain'
-import { Bot, Folder, GripVertical, Loader2, Pencil, Pin, PinOff, Trash2 } from 'lucide-react'
+import type { RunStatus, Session } from '@keiko/protocol/domain'
+import { AlertTriangle, Bot, Folder, GripVertical, HelpCircle, Loader2, Pencil, Pin, PinOff, ShieldAlert, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '../../ui/badge.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { useRailSorting } from '../../ui/useRailSorting.js'
+import { notificationStore, type UnreadTerminalKind } from '../../models/notifications/notification-store.js'
 import { getSessionDisplayTitle, type SidebarPinnedSession } from '../../models/workspace/sidebar.js'
 import { getSessionChannelLabel } from '../../models/workspace/session-source.js'
 import { moveRailItem, toggleRailPin } from '../../models/workspace/rail-order.js'
@@ -15,6 +17,8 @@ const PINNED_SESSIONS_SORT_GROUP = JSON.stringify(['sessions', 'pinned'])
 /** 共享行交互和排序，实现与槽位选择、左右布局生命周期独立。 */
 export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: SidebarProjectHostActions) {
   const { projects, sessions, runStatuses, currentSessionId } = snapshot
+  const attentionBySession = useStore(notificationStore, (state) => state.attentionBySession)
+  const unreadBySession = useStore(notificationStore, (state) => state.unreadBySession)
   const { renameSession: onRenameSession, deleteSession: onDeleteSession, selectSession: onSelectSession } = actions
   const railPreferences = { projects: snapshot.preferences.projects, sessions: snapshot.preferences.conversations }
   const onRailPreferencesChange = (kind: 'projects' | 'sessions', prefs: SidebarProjectSnapshot['preferences']['projects']) => {
@@ -121,17 +125,86 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
     }
   }
 
-  const renderSessionActions = (sess: Session, isRunning: boolean) => (
-    <div className="group/actions relative flex shrink-0 items-center [@media(hover:none)]:gap-0.5">
-      {isRunning && (
-        <span
-          role="status"
-          className="pointer-events-none absolute inset-y-0 right-0 my-auto flex h-5 w-5 items-center justify-center text-muted-foreground opacity-100 transition-opacity group-hover:opacity-0 [@media(hover:hover)]:group-focus-within/actions:opacity-0 [@media(hover:none)]:static"
-        >
+  type SessionIndicatorKind =
+    | 'waiting_approval'
+    | 'waiting_input'
+    | 'interrupted'
+    | 'running'
+    | 'unread_failed'
+    | 'unread_completed'
+    | null
+
+  const resolveSessionIndicator = (
+    sessId: string,
+    runStatus: RunStatus | null | undefined,
+    unreadKind: UnreadTerminalKind | undefined,
+  ): SessionIndicatorKind => {
+    const attention = attentionBySession[sessId]
+    if (runStatus === 'waiting_approval' || attention?.kind === 'waiting_approval') return 'waiting_approval'
+    if (runStatus === 'waiting_input' || attention?.kind === 'waiting_input') return 'waiting_input'
+    if (runStatus === 'interrupted' || attention?.kind === 'interrupted') return 'interrupted'
+    if (runStatus === 'pending' || runStatus === 'running' || runStatus === 'cancelling') return 'running'
+    if (unreadKind === 'run_failed') return 'unread_failed'
+    if (unreadKind === 'run_completed') return 'unread_completed'
+    return null
+  }
+
+  const renderSessionStatusIndicator = (indicator: SessionIndicatorKind) => {
+    if (!indicator) return null
+    const baseClass =
+      'pointer-events-none absolute inset-y-0 right-0 my-auto flex h-5 w-5 items-center justify-center opacity-100 transition-opacity group-hover:opacity-0 [@media(hover:hover)]:group-focus-within/actions:opacity-0 [@media(hover:none)]:static'
+
+    if (indicator === 'waiting_approval') {
+      return (
+        <span role="status" title="等待工具审批" className={`${baseClass} text-amber-500`}>
+          <ShieldAlert aria-hidden="true" className="h-3.5 w-3.5" />
+          <span className="sr-only">等待工具审批</span>
+        </span>
+      )
+    }
+    if (indicator === 'waiting_input') {
+      return (
+        <span role="status" title="等待回答问题" className={`${baseClass} text-primary`}>
+          <HelpCircle aria-hidden="true" className="h-3.5 w-3.5" />
+          <span className="sr-only">等待回答问题</span>
+        </span>
+      )
+    }
+    if (indicator === 'interrupted') {
+      return (
+        <span role="status" title="任务已中断" className={`${baseClass} text-amber-600 dark:text-amber-400`}>
+          <AlertTriangle aria-hidden="true" className="h-3.5 w-3.5" />
+          <span className="sr-only">任务已中断</span>
+        </span>
+      )
+    }
+    if (indicator === 'running') {
+      return (
+        <span role="status" className={`${baseClass} text-muted-foreground`}>
           <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
           <span className="sr-only">会话运行中</span>
         </span>
-      )}
+      )
+    }
+    if (indicator === 'unread_failed') {
+      return (
+        <span role="status" title="任务执行失败（未读）" className={baseClass}>
+          <span aria-hidden="true" className="h-2 w-2 rounded-full bg-destructive" />
+          <span className="sr-only">任务执行失败，未读</span>
+        </span>
+      )
+    }
+    return (
+      <span role="status" title="任务已完成（未读）" className={baseClass}>
+        <span aria-hidden="true" className="h-2 w-2 rounded-full bg-emerald-500" />
+        <span className="sr-only">任务已完成，未读</span>
+      </span>
+    )
+  }
+
+  const renderSessionActions = (sess: Session, indicator: SessionIndicatorKind) => (
+    <div className="group/actions relative flex shrink-0 items-center [@media(hover:none)]:gap-0.5">
+      {renderSessionStatusIndicator(indicator)}
       <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity">
         {renderPinButton('sessions', sess.id)}
         <IconButton
@@ -161,13 +234,12 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
     isSelected: currentSessionId === sess.id,
     title: getSessionDisplayTitle(sess),
     channelLabel: getSessionChannelLabel(sess),
-    isRunning: runStatuses[sess.id] === 'pending' || runStatuses[sess.id] === 'running' ||
-      runStatuses[sess.id] === 'cancelling',
+    indicator: resolveSessionIndicator(sess.id, runStatuses[sess.id], unreadBySession[sess.id]),
     expired: Boolean(sess.expiresAt && Date.parse(sess.expiresAt) <= Date.now()),
   })
 
   const renderSessionItem = (sess: Session, indented = false) => {
-    const { isSelected, title, channelLabel, isRunning, expired } = getSessionRowMeta(sess)
+    const { isSelected, title, channelLabel, indicator, expired } = getSessionRowMeta(sess)
 
     return (
       <div
@@ -198,14 +270,14 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
           )}
         </span>
 
-        {renderSessionActions(sess, isRunning)}
+        {renderSessionActions(sess, indicator)}
       </div>
     )
   }
 
   /** 渲染独立「置顶会话」区域的双行条目（首行标题与状态，次行所属项目或智能体）。 */
   const renderPinnedSessionItem = ({ session: sess, ownerKind, ownerLabel }: SidebarPinnedSession) => {
-    const { isSelected, title, channelLabel, isRunning, expired } = getSessionRowMeta(sess)
+    const { isSelected, title, channelLabel, indicator, expired } = getSessionRowMeta(sess)
 
     return (
       <div
@@ -235,7 +307,7 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
                 </Badge>
               )}
             </span>
-            {renderSessionActions(sess, isRunning)}
+            {renderSessionActions(sess, indicator)}
           </div>
           <div
             className="flex min-w-0 items-center gap-1 text-[12px] font-normal text-muted-foreground"

@@ -4,6 +4,7 @@ import type { SessionInputSnapshot } from '../domain/session-input.js'
 import type { SessionTaskGroup } from '../domain/todo.js'
 import type { BrowserStateView } from './browser.js'
 import type { SessionCapabilities, SessionListItem } from './index.js'
+import type { NotificationEventPayload, NotificationsSnapshot } from './notifications.js'
 import type { GatewayHttpErrorName } from './response.js'
 
 /** 控制面多路复用 WebSocket 子协议；凭据仅经一次性票据子协议传递，不进入 URL。 */
@@ -40,11 +41,12 @@ export interface SessionEventStatePatch {
   currentTaskGroup: SessionTaskGroup | null
 }
 
-/** 客户端订阅目标；后续可扩展系统更新、备份、通知等新频道而无需新增连接。 */
+/** 客户端订阅目标；单条控制面连接可同时订阅概览、会话、托管浏览器与消息通知频道。 */
 export type EventStreamSubscribeTarget =
   | { channel: 'sessions.overview' }
   | { channel: 'session'; sessionId: string; afterId?: string }
   | { channel: 'browser.status' }
+  | { channel: 'notifications' }
 
 /** 客户端经由控制面 WebSocket 发送的订阅控制消息。 */
 export type EventStreamClientMessage =
@@ -68,6 +70,9 @@ export type EventStreamServerMessage =
   | { type: 'event'; subId: string; event: 'session.state'; data: SessionEventStatePatch }
   | { type: 'event'; subId: string; event: 'session.deleted'; data: { sessionId: string } }
   | { type: 'event'; subId: string; event: 'browser.state'; data: BrowserStateView }
+  | { type: 'event'; subId: string; event: 'notifications.snapshot'; data: NotificationsSnapshot }
+  | { type: 'event'; subId: string; event: 'notification.event'; data: NotificationEventPayload }
+  | { type: 'event'; subId: string; event: 'notifications.attention_changed'; data: NotificationsSnapshot }
   /** 单频道鉴权或业务异常（如 SESSION_NOT_FOUND / PERMISSION_DENIED），不中断同连接其他频道。 */
   | { type: 'channel.error'; subId: string; code: GatewayHttpErrorName; message: string }
   | { type: 'unsubscribed'; subId: string }

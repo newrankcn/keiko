@@ -25,6 +25,8 @@ import {
   type ApprovalDecision,
   type AuthorizationDecision,
   type Message,
+  type NotificationAttentionItem,
+  type NotificationEventPayload,
   type Run,
   type RunEvent,
   type RunStatus,
@@ -166,10 +168,17 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   private readonly eventListeners = new Map<string, Set<() => void>>()
   private readonly sessionEventListeners = new Map<string, Map<string, Set<(notice?: { deltasOnly?: boolean }) => void>>>()
   private readonly overviewListeners = new Set<(agentId?: string) => void>()
+  private readonly notificationListeners = new Set<(event: NotificationEventPayload) => void>()
+  private notificationStager?: (agentId: string, event: NotificationEventPayload) => boolean
   private wakeChannelDelivery: () => void = () => undefined
 
   /** 只在可能登记正式发件的事务提交后唤醒；流式事件由投递侧按内存预览节奏读取。 */
   installChannelDeliveryWake(wake: () => void): void { this.wakeChannelDelivery = wake }
+
+  /** 安装外层事务通知暂存器，使跨存储组件的嵌套事务也在最外层提交成功后统一发布通知。 */
+  installNotificationStager(stage: (agentId: string, event: NotificationEventPayload) => boolean): void {
+    this.notificationStager = stage
+  }
 
   /** 订阅前先注册监听，之后读取持久事件；注销时清除空集合。 */
   subscribeEvents(agentId: string, listener: () => void): () => void {
@@ -208,6 +217,22 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     return () => { this.overviewListeners.delete(listener) }
   }
 
+  /** 订阅事务提交后发布的实时离散业务通知事件（审批、提问、完成、失败、显式中断）。 */
+  subscribeNotificationEvents(listener: (event: NotificationEventPayload) => void): () => void {
+    this.notificationListeners.add(listener)
+    return () => { this.notificationListeners.delete(listener) }
+  }
+
+  /** 在 SQLite 最外层事务提交后向通知监听者派发离散事件；单个监听者异常互不影响。 */
+  publishNotificationEvents(events: readonly NotificationEventPayload[]): void {
+    if (!events.length || !this.notificationListeners.size) return
+    for (const event of events) {
+      for (const listener of [...this.notificationListeners]) {
+        try { listener(event) } catch { /* 单个客户端异常不得阻断其他通知订阅者。 */ }
+      }
+    }
+  }
+
   /** 显式通知概览监听者（如 Agent 增删等非单库事务路径）。 */
   notifyOverviewChanged(agentId?: string): void {
     for (const listener of this.overviewListeners) {
@@ -218,7 +243,12 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   /** 仅在 SQLite 最外层事务已提交后调用，不携带正文或推进任何事件序号。 */
   notifyEventsCommitted(
     agentId: string,
-    notice?: { affectsOverview: boolean; sessionIds: ReadonlySet<string> | null; deltasOnly?: boolean },
+    notice?: {
+      affectsOverview: boolean
+      sessionIds: ReadonlySet<string> | null
+      deltasOnly?: boolean
+      notifications?: readonly NotificationEventPayload[]
+    },
   ): void {
     for (const listener of this.eventListeners.get(agentId) ?? []) {
       try { listener() } catch { /* 通知失败由客户端持久游标和兜底检查补读。 */ }
@@ -242,6 +272,9 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     }
     if (notice?.affectsOverview !== false) {
       this.notifyOverviewChanged(agentId)
+    }
+    if (notice?.notifications?.length) {
+      this.publishNotificationEvents(notice.notifications)
     }
   }
 
@@ -609,6 +642,18 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       }
       return rows.sort((left, right) =>
         Buffer.compare(Buffer.from(right.createdAt), Buffer.from(left.createdAt)) ||
+        Buffer.compare(Buffer.from(right.id), Buffer.from(left.id)),
+      )
+    })
+  }
+
+  /** 聚合所有 Agent 当前待审批、待回答与中断态提醒清单，按时间倒序排列。 */
+  listNotificationAttentionItems(): Promise<readonly NotificationAttentionItem[]> {
+    return this.coordinator.withAdmission(async () => {
+      const items = this.manager.listDatabases()
+        .flatMap((identity) => this.agent(identity.agentId!).listNotificationAttentionItems())
+      return items.sort((left, right) =>
+        Buffer.compare(Buffer.from(right.timestamp), Buffer.from(left.timestamp)) ||
         Buffer.compare(Buffer.from(right.id), Buffer.from(left.id)),
       )
     })
@@ -1393,6 +1438,9 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
         list: (id) => this.deletions().list(id),
         prepare: (session, source, now) => this.deletions().prepare(session, source, now),
         assertCreationKeyUnused: (hash) => this.deletions().assertCreationKeyUnused(hash),
+      }, {
+        stage: (event) => this.notificationStager?.(normalized, event) === true,
+        publishCommitted: (events) => this.publishNotificationEvents(events),
       })
       this.agents.set(normalized, store)
     }

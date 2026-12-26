@@ -6,6 +6,12 @@ import { ConnectionPage } from './connect/ConnectionPage.js'
 import { SetupPage } from './setup/SetupPage.js'
 import { getDesktopBridge } from '../models/desktop/bridge.js'
 import { startSystemUpdateMonitoring } from '../models/gateway/system-updates.js'
+import {
+  clearClientNotificationSession,
+  extractSessionIdFromPath,
+  startNotificationRuntime,
+  type NotificationRuntimeHandle,
+} from '../models/notifications/notification-service.js'
 import { promptDraftStore } from '../models/conversation/prompt-draft-store.js'
 import { appStore } from '../models/workspace/app-store.js'
 import { loadDesktopPreferences } from '../models/gateway/desktop-preferences.js'
@@ -57,7 +63,7 @@ const RECONNECT_BACKOFF_MS = [1000, 2000, 3000, 5000] as const
 /** 只允许返回应用内业务页面，避免凭据验证后跳到外部或形成连接页循环。 */
 function getReturnPath(value: unknown): string {
   if (typeof value !== 'string') return '/'
-  return /^\/(?:sessions\/[^/?#]+|settings(?:\/(?:agents|providers|mcp|channels|memory|skills|extensions|vault|backup|system|users|roles|appearance))?)$/.test(value)
+  return /^\/(?:sessions\/[^/?#]+|settings(?:\/(?:agents|providers|mcp|channels|memory|skills|extensions|vault|backup|system|users|roles|appearance|notifications))?)$/.test(value)
     ? value : '/'
 }
 
@@ -77,6 +83,10 @@ export function App() {
   const restoreInFlightRef = useRef(false)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const reconnectAttemptRef = useRef(0)
+  const notificationRuntimeRef = useRef<NotificationRuntimeHandle | null>(null)
+  const activeRouteSessionId = extractSessionIdFromPath(location.pathname)
+  const activeRouteSessionIdRef = useRef<string | null>(activeRouteSessionId)
+  activeRouteSessionIdRef.current = activeRouteSessionId
 
   useEffect(() => {
     mountedRef.current = true
@@ -119,6 +129,7 @@ export function App() {
       }
       if (result.status === 'logged-out') {
         clearTimeout(reconnectTimerRef.current)
+        clearClientNotificationSession()
         promptDraftStore.getState().clearDrafts()
         appStore.getState().setGatewayHealthy(false)
         authStore.getState().clearAuth()
@@ -178,6 +189,7 @@ export function App() {
   const disconnect = useCallback((options?: { revokeAll?: boolean }) => {
     clearTimeout(reconnectTimerRef.current)
     disposeWorkspaceTerminals()
+    clearClientNotificationSession()
     const currentPrincipal = authStore.getState().principal
     if (currentPrincipal?.kind === 'user') {
       void logoutSession({ revokeAll: options?.revokeAll }).catch(() => undefined)
@@ -193,6 +205,7 @@ export function App() {
 
   const handleSetupAlreadyInitialized = useCallback((message: string) => {
     clearTimeout(reconnectTimerRef.current)
+    clearClientNotificationSession()
     promptDraftStore.getState().clearDrafts()
     appStore.getState().setGatewayHealthy(false)
     authStore.getState().clearAuth()
@@ -303,6 +316,27 @@ export function App() {
     if (connected && !needsSetup && canManageSystem) return startSystemUpdateMonitoring(requireAuthentication)
   }, [connected, needsSetup, canManageSystem, requireAuthentication])
 
+  // 全局多端消息通知运行时：工作台与设置页全程在线，复用控制面单条 WebSocket。
+  useEffect(() => {
+    if (!connected || needsSetup) return
+    const runtime = startNotificationRuntime({
+      initialSessionId: activeRouteSessionIdRef.current,
+      navigateToSession: (targetSessionId) => {
+        navigate(`/sessions/${encodeURIComponent(targetSessionId)}`)
+      },
+      onAuthError: () => { void requireAuthentication() },
+    })
+    notificationRuntimeRef.current = runtime
+    return () => {
+      notificationRuntimeRef.current = null
+      runtime.dispose()
+    }
+  }, [connected, needsSetup, navigate, requireAuthentication])
+
+  useEffect(() => {
+    notificationRuntimeRef.current?.setActiveSessionId(activeRouteSessionId)
+  }, [activeRouteSessionId])
+
   // 活跃账号会话在到期前自动续签；Gateway Token 不参与排程，认证失败统一交由恢复入口处理。
   useEffect(() => {
     if (!connected || needsSetup || principal?.kind !== 'user') return
@@ -342,6 +376,7 @@ export function App() {
         onAuthCleared: () => {
           clearTimeout(reconnectTimerRef.current)
           disposeWorkspaceTerminals()
+          clearClientNotificationSession()
           promptDraftStore.getState().clearDrafts()
           appStore.getState().setGatewayHealthy(false)
           authStore.getState().clearAuth()
@@ -403,6 +438,7 @@ export function App() {
     clearTimeout(reconnectTimerRef.current)
     reconnectAttemptRef.current = 0
     setReconnectPending(false)
+    clearClientNotificationSession()
     clearGatewayToken({ clearStorage: Boolean(getGatewayToken()) })
     authStore.getState().clearAuth()
     setConnectionError('')
