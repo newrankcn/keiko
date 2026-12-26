@@ -19,7 +19,7 @@ export const LocalConversationMessage = memo(function LocalConversationMessage({
       <UserMessageBubble failed={message.status === 'failed'}>
         <LocalMessageImages images={message.images} />
         {message.input && <div><UserInputText input={message.input} commandSpans={message.commandSpans} /></div>}
-        <MessageReferences references={message.references} />
+        <MessageReferences references={message.references} showPreview={!message.input && !message.images.length} />
       </UserMessageBubble>
       <div className="mt-1 max-w-full break-all text-right text-[11px] text-muted-foreground">
         Web · {time}

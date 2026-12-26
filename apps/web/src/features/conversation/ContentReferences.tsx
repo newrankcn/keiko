@@ -1,53 +1,66 @@
 import type { ContentReference } from '@keiko/protocol/domain'
-import { ChevronDown, Quote, X } from 'lucide-react'
+import { ChevronDown, MessageSquareText, Quote, X } from 'lucide-react'
 
-/** 引用原文与用户批注均按纯文本展示；展开状态不改变发送内容，移除由所属草稿管理。 */
-export function ContentReferenceCards({ references, onRemove, disabled = false }: {
+const summaryClassName = 'flex min-w-0 cursor-pointer list-none items-center gap-1.5 rounded-md px-1 py-0.5 text-xs leading-5 text-muted-foreground hover:bg-accent/70 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden'
+const textClassName = 'overflow-y-auto whitespace-pre-wrap wrap-anywhere leading-relaxed text-foreground scrollbar-thin focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
+
+/** 批注与原文独立呈现，收起只隐藏原文；移除仍由所属草稿管理。 */
+export function ContentReferenceCards({ references, showPreview = false, onRemove, disabled = false }: {
   references: readonly ContentReference[]
+  showPreview?: boolean
   onRemove?: (id: string) => void
   disabled?: boolean
 }) {
-  return <div className={`min-w-0 space-y-2 ${onRemove ? 'max-h-[min(12rem,30dvh)] overflow-y-auto' : ''}`}>
-    {references.map((reference, index) => <div key={reference.id}
-      className="flex min-w-0 items-start gap-1 border-l-2 border-foreground/25 bg-muted/40 px-2 py-1.5">
-      <details className="group/reference min-w-0 flex-1">
-        <summary className="cursor-pointer list-none rounded py-1 text-[12px] text-muted-foreground focus-visible:outline focus-visible:outline-2 [&::-webkit-details-marker]:hidden">
-          <span className="flex min-w-0 items-center gap-2">
-            <Quote aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-            <span className="shrink-0 font-medium text-foreground">引用 {index + 1}</span>
-            <span className="min-w-0 flex-1 truncate">{reference.content.replace(/\s+/g, ' ')}</span>
-            <span className="shrink-0 tabular-nums">{Array.from(reference.content).length} 字</span>
-            <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 shrink-0 transition-transform group-open/reference:rotate-180" />
-          </span>
-          {reference.comment && <span className="mt-1 flex min-w-0 gap-1.5 pl-5 group-open/reference:hidden">
-            <span className="shrink-0 font-medium">批注</span>
-            <span className="min-w-0 truncate text-foreground">{reference.comment.replace(/\s+/g, ' ').slice(0, 120)}</span>
-          </span>}
-        </summary>
-        <div className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap break-words pb-1 text-[12px] leading-6 text-foreground">
-          {reference.content}
-          {reference.comment && <div className="mt-1 border-t border-border/60 pt-1">
-            <span className="mr-1.5 font-medium text-muted-foreground">批注</span>{reference.comment}
+  return <div className={`min-w-0 space-y-1.5 ${onRemove ? 'max-h-[min(12rem,30dvh)] overflow-y-auto scrollbar-thin' : ''}`}>
+    {references.map(({ id, content, comment }, index) => {
+      const label = `${comment ? '批注' : '引用'}${references.length > 1 ? ` ${index + 1}` : ''}`
+      return <div key={id}
+        className={`flex min-w-0 items-start gap-1 rounded-lg border-l-2 bg-muted/40 px-2 py-1 ${comment ? 'border-brand-accent/50' : 'border-foreground/15'}`}>
+        <div className="min-w-0 flex-1">
+          {comment && <div className="mb-0.5 px-1">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+              <MessageSquareText aria-hidden="true" className="size-3.5 shrink-0" />{label}
+            </div>
+            <p tabIndex={0} className={`max-h-32 text-[13px] ${textClassName}`}>{comment}</p>
           </div>}
+          <details className="group/reference min-w-0">
+            <summary className={summaryClassName} aria-label={comment && references.length > 1 ? `查看原文（${label}）` : undefined}>
+              {comment ? <span>查看原文</span> : <>
+                <Quote aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="shrink-0 font-medium">{label}</span>
+                {showPreview && <span className="min-w-0 flex-1 truncate group-open/reference:hidden">{content.replace(/\s+/g, ' ')}</span>}
+              </>}
+              <ChevronDown aria-hidden="true" className="ml-auto size-3.5 shrink-0 transition-transform group-open/reference:rotate-180 motion-reduce:transition-none" />
+            </summary>
+            <div className="mt-1 rounded-md bg-background/60 px-2 py-1.5">
+              <div className="text-[11px] tabular-nums text-muted-foreground">{Array.from(content).length} 字</div>
+              <p tabIndex={0} className={`max-h-48 text-xs ${textClassName}`}>{content}</p>
+            </div>
+          </details>
         </div>
-      </details>
-      {onRemove && <button type="button" disabled={disabled} aria-label={`移除引用 ${index + 1}`}
-        className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
-        onClick={() => onRemove(reference.id)}><X aria-hidden="true" className="h-3.5 w-3.5" /></button>}
-    </div>)}
+        {onRemove && <button type="button" disabled={disabled} aria-label={`移除${label}`}
+          className="grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
+          onClick={() => onRemove(id)}><X aria-hidden="true" className="size-3.5" /></button>}
+      </div>
+    })}
   </div>
 }
 
-/** 正式消息与提交占位共用折叠摘要；保留完整引用，无引用时不渲染入口。 */
-export function MessageReferences({ references }: { references?: readonly ContentReference[] }) {
+/** 正式消息与发送占位共用展示；仅多段纯引用收进分组，避免藏起用户批注。 */
+export function MessageReferences({ references, showPreview = false }: {
+  references?: readonly ContentReference[]
+  showPreview?: boolean
+}) {
   if (!references?.length) return null
-  return <details className="group/references min-w-0 border-t border-foreground/10 pt-2">
-    <summary className="flex min-w-0 cursor-pointer list-none items-center gap-2 rounded text-[12px] text-muted-foreground focus-visible:outline focus-visible:outline-2 [&::-webkit-details-marker]:hidden">
-      <Quote aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-      <span className="shrink-0">引用内容 · {references.length} 段</span>
-      <span className="min-w-0 flex-1 truncate">{references[0].content.replace(/\s+/g, ' ')}</span>
-      <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 shrink-0 transition-transform group-open/references:rotate-180" />
+  if (references.length === 1 || references.some((reference) => reference.comment)) {
+    return <ContentReferenceCards references={references} showPreview={showPreview && references.length === 1} />
+  }
+  return <details className="group/references min-w-0">
+    <summary className={summaryClassName}>
+      <Quote aria-hidden="true" className="size-3.5 shrink-0" />
+      <span className="font-medium">{references.length} 段引用</span>
+      <ChevronDown aria-hidden="true" className="ml-auto size-3.5 shrink-0 transition-transform group-open/references:rotate-180 motion-reduce:transition-none" />
     </summary>
-    <div className="mt-2"><ContentReferenceCards references={references} /></div>
+    <div className="mt-1.5"><ContentReferenceCards references={references} /></div>
   </details>
 }

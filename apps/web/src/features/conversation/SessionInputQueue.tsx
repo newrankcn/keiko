@@ -64,6 +64,9 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
     }))
   }
   const failure = item.state === 'failed' ? formatErrorCode(item.errorCode) : null
+  const commentCount = item.references.filter((reference) => reference.comment).length
+  const quoteCount = item.references.length - commentCount
+  const referenceSummary = [commentCount ? `${commentCount} 条批注` : '', quoteCount ? `${quoteCount} 段引用` : ''].filter(Boolean).join(' · ')
   return <div className="rounded-xl border border-border bg-card px-3 py-2 text-[12px]">
     <div className="flex items-start gap-3">
       <div className="min-w-0 flex-1 space-y-1.5">
@@ -97,7 +100,7 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
         </> : <>
           {item.input && <p className="line-clamp-3 whitespace-pre-wrap break-words text-[13px]"><UserInputText input={item.input} commandSpans={item.commandSpans} /></p>}
           {item.attachments.length > 0 && <MessageImages sessionId={sessionId} attachments={item.attachments} />}
-          {item.references.length > 0 && <span className="text-muted-foreground">{item.references.length} 条引用</span>}
+          {referenceSummary && <p className="text-muted-foreground">{referenceSummary}</p>}
         </>}
       </div>
       {!editing && <div className="flex shrink-0 items-center gap-1">

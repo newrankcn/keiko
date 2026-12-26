@@ -144,7 +144,7 @@ const EditableUserMessage = memo(function EditableUserMessage({ message, onResen
         </div>
       </> : <>
         {message.content && <div data-reference-source=""><UserInputText input={message.content} commandSpans={message.commandSpans} /></div>}
-        <MessageReferences references={message.references} />
+        <MessageReferences references={message.references} showPreview={!message.content && !message.attachments?.length} />
       </>}
     </UserMessageBubble>
     {onResend && !editing && <button type="button" disabled={disabled} onClick={() => {
