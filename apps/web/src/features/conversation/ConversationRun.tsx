@@ -77,7 +77,7 @@ const ProcessGroup = memo(function ProcessGroup({ items, allTools, skillReads, a
       {visible.length > 0 && <span className="shrink-0 whitespace-nowrap tabular-nums">{visible.length} 次调用</span>}
       {summary.waiting && summary.current?.status !== 'waiting_approval' && <span className="shrink-0 text-warning">待审批</span>}
       {risk && <span className={risk === 'failed' ? 'shrink-0 text-destructive' : 'shrink-0 text-warning'}>
-        {risk === 'unknown' ? '结果未知' : risk === 'argument_invalid' ? '参数需修正' : '有失败'}
+        {risk === 'unknown' ? '结果未知' : '有失败'}
       </span>}
       {!open && summary.current?.status === 'running' && <ToolDuration key={summary.current.toolCallId} tool={summary.current} active={active} />}
     </>}>

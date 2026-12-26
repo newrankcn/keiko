@@ -70,13 +70,10 @@ function targetOf(tool: ConversationToolView): string | null {
   return null
 }
 
-/** 显式记录的未知结果优先于失败；仅含可自纠参数错误时降级为 argument_invalid，子调用风险在折叠入口可见。 */
-export function getToolRisk(tools: readonly ConversationToolView[]): 'unknown' | 'failed' | 'argument_invalid' | null {
+/** 显式记录的未知结果优先于失败；子调用风险在折叠入口可见。 */
+export function getToolRisk(tools: readonly ConversationToolView[]): 'unknown' | 'failed' | null {
   if (tools.some((tool) => tool.status === 'unknown' || tool.errorCode === 'TOOL_OUTCOME_UNKNOWN' || tool.result?.errorCode === 'TOOL_OUTCOME_UNKNOWN')) return 'unknown'
-  const failed = tools.filter((tool) => tool.status === 'failed' || tool.result?.status === 'failed')
-  if (failed.length === 0) return null
-  if (failed.every((tool) => (tool.errorCode ?? tool.result?.errorCode) === 'TOOL_ARGUMENT_INVALID')) return 'argument_invalid'
-  return 'failed'
+  return tools.some((tool) => tool.status === 'failed' || tool.result?.status === 'failed') ? 'failed' : null
 }
 
 /** 沿真实父子关系收集调用，按 ID 去重；损坏的循环或重复记录不重复计数。 */
@@ -122,7 +119,6 @@ export function presentTool(tool: ConversationToolView, active: boolean, childre
     : reported
   const label = risk === 'unknown' ? '执行结果未知'
     : errorCode === 'CODEMODE_SYNTAX_ERROR' ? '脚本语法错误 · 本次未调用子工具'
-    : risk === 'argument_invalid' ? `${kind.category}参数需修正`
     : risk === 'failed' ? `${kind.category}失败`
     : tool.status === 'succeeded' ? kind.completed
     : active && tool.status === 'waiting_input' ? '等待你的回答'

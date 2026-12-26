@@ -14,8 +14,8 @@ const script: ConversationToolView = {
   result: { toolCallId: 'script', status: 'failed', errorCode: syntaxCode, output, isTruncated: false, durationMs: 147 },
 }
 
-function renderDetails(errorCode: string) {
-  const details = createElement(ToolExecutionDetails, { errorCode, output })
+function renderDetails(errorCode: string, toolOutput = output) {
+  const details = createElement(ToolExecutionDetails, { errorCode, output: toolOutput })
   return renderToStaticMarkup(createElement(TooltipProvider, {}, details))
 }
 
@@ -52,10 +52,11 @@ describe('Code Mode 失败展示', () => {
 })
 
 describe('工具参数错误与多词搜索展示', () => {
+  const grepOutput = 'Tool execution failed: Grep pattern entries must be non-empty strings.'
   const invalidGrep: ConversationToolView = {
     toolCallId: 'grep_1',
     name: 'grep',
-    arguments: { patterns: ['{"type":"string"}', 'orderedRef'], literal: true },
+    arguments: { patterns: ['{"type":"string"}', 'orderedRef', ''], literal: true },
     status: 'failed',
     createdAt: timestamp,
     updatedAt: timestamp,
@@ -63,37 +64,38 @@ describe('工具参数错误与多词搜索展示', () => {
       toolCallId: 'grep_1',
       status: 'failed',
       errorCode: 'TOOL_ARGUMENT_INVALID',
-      output: 'Invalid grep regular expression.',
+      output: grepOutput,
       isTruncated: false,
       durationMs: 12,
     },
   }
 
-  it('grep 仅传 patterns 时提取目标摘要，并对 TOOL_ARGUMENT_INVALID 使用 warning 色调与专用文案', () => {
+  it('grep 仅传 patterns 时提取目标摘要，参数错误沿用普通失败状态', () => {
     const view = presentTool(invalidGrep, false)
     expect(view).toMatchObject({
-      label: '代码搜索参数需修正',
+      label: '代码搜索失败',
       target: '{"type":"string"} | orderedRef',
       errorCode: 'TOOL_ARGUMENT_INVALID',
     })
-    expect(getToolRisk([invalidGrep])).toBe('argument_invalid')
+    expect(presentToolGroup([invalidGrep], [], false, new Map(), 0)).toMatchObject({ label: '工具调用', risk: 'failed' })
 
     const itemHtml = renderToStaticMarkup(createElement(ToolExecutionItem, { tool: invalidGrep }))
-    expect(itemHtml).toContain('代码搜索参数需修正')
-    expect(itemHtml).toContain('text-warning')
-    expect(itemHtml).not.toContain('text-destructive')
+    expect(itemHtml).toContain('代码搜索失败')
+    expect(itemHtml).toContain('text-destructive')
+    expect(itemHtml).not.toContain('text-warning')
+  })
 
-    const detailsHtml = renderDetails('TOOL_ARGUMENT_INVALID')
-    expect(detailsHtml).toContain('调用参数无效')
-    expect(detailsHtml).toContain('bg-warning-muted')
+  it('参数无效时只显示可复制的原始工具报错', () => {
+    const detailsHtml = renderDetails('TOOL_ARGUMENT_INVALID', grepOutput)
+    expect(detailsHtml).toContain(grepOutput)
+    expect(detailsHtml).toContain('aria-label="复制内容"')
+    expect(detailsHtml).not.toContain('调用参数无效')
     expect(detailsHtml).not.toContain('执行异常')
   })
 
-  it('风险优先级保持 unknown > failed > argument_invalid', () => {
-    const realFail: ConversationToolView = { ...invalidGrep, toolCallId: 'grep_2', result: { ...invalidGrep.result!, errorCode: 'TOOL_EXECUTION_FAILED' } }
-    const unknown: ConversationToolView = { ...invalidGrep, toolCallId: 'grep_3', status: 'unknown', errorCode: 'TOOL_OUTCOME_UNKNOWN', result: undefined }
-    expect(getToolRisk([invalidGrep, realFail])).toBe('failed')
-    expect(getToolRisk([invalidGrep, realFail, unknown])).toBe('unknown')
+  it('结果未知仍优先于参数校验失败', () => {
+    const unknown: ConversationToolView = { ...invalidGrep, toolCallId: 'grep_2', status: 'unknown', errorCode: 'TOOL_OUTCOME_UNKNOWN', result: undefined }
+    expect(getToolRisk([invalidGrep, unknown])).toBe('unknown')
   })
 })
 

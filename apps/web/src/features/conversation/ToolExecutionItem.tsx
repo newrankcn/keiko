@@ -33,12 +33,11 @@ export const ToolExecutionItem = memo(function ToolExecutionItem({ tool, nestedT
 
   return <Trace label={presentation.label} icon={icon} description={presentation.target} running={running}
     open={open} onOpenChange={setOpen}
-    tone={risk === 'unknown' || risk === 'argument_invalid' ? 'warning' : risk === 'failed' ? 'error' : undefined}
+    tone={risk === 'unknown' ? 'warning' : risk === 'failed' ? 'error' : undefined}
     contentClassName="space-y-2 px-1.5 pb-1.5 pt-1"
     trailing={<>
       {risk === 'unknown' && ownRisk !== 'unknown' && <span className="shrink-0 text-warning">子调用结果未知</span>}
       {risk === 'failed' && ownRisk !== 'failed' && <span className="shrink-0 text-destructive">有子调用失败</span>}
-      {risk === 'argument_invalid' && ownRisk !== 'argument_invalid' && <span className="shrink-0 text-warning">子调用参数需修正</span>}
       <ToolDuration tool={tool} active={active} />
     </>}>
     {open && <>
@@ -49,17 +48,16 @@ export const ToolExecutionItem = memo(function ToolExecutionItem({ tool, nestedT
   </Trace>
 })
 
-/** 语法错误先解释影响和恢复方式，再展示可复制的原始输出；其他工具保留原顺序。 */
+/** 语法错误先解释影响与恢复方式；参数校验失败只展示原始输出，避免重复提示。 */
 export function ToolExecutionDetails({ errorCode, output, isScriptGroup, emptyLabel }: {
   errorCode?: string; output?: string; isScriptGroup?: boolean; emptyLabel?: string
 }) {
-  const errorInfo = errorCode ? formatErrorCode(errorCode) : null
+  const errorInfo = errorCode && errorCode !== 'TOOL_ARGUMENT_INVALID' ? formatErrorCode(errorCode) : null
   const syntaxError = errorCode === 'CODEMODE_SYNTAX_ERROR'
   const title = syntaxError ? '脚本错误详情' : isScriptGroup ? '脚本输出' : undefined
   const content = output ? <CodeBlock title={title} code={output} maxHeight="288px" />
     : emptyLabel && <p className="text-[11px] text-muted-foreground">{emptyLabel}</p>
-  const useWarningTone = Boolean(errorInfo && (errorInfo.isUnknownOutcome || errorInfo.tone === 'warning'))
-  const notice = errorInfo && <div className={`space-y-1 rounded-md border p-2.5 text-[11px] ${useWarningTone
+  const notice = errorInfo && <div className={`space-y-1 rounded-md border p-2.5 text-[11px] ${errorInfo.isUnknownOutcome
     ? 'border-warning/40 bg-warning-muted text-warning' : 'border-destructive/40 bg-destructive-muted text-destructive'}`}>
     <div className="flex items-center gap-1.5 font-semibold">
       {errorInfo.isUnknownOutcome ? <AlertTriangle className="h-3.5 w-3.5 shrink-0" /> : <Info className="h-3.5 w-3.5 shrink-0" />}
