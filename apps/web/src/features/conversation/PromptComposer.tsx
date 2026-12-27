@@ -1,7 +1,8 @@
 import { getModelThinkingLevels, getDefaultThinkingLevel, classifyInput, MAX_COMMAND_SPANS, assertContentReferenceCommand,
   type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
 import { chatImageModelError } from '../../models/conversation/chat-images.js'
-import { ContentReferenceCards } from './ContentReferences.js'
+import { ContentReferenceDraftList } from './ContentReferences.js'
+import { updateReferenceComment } from '../../models/conversation/content-reference-draft.js'
 import { PromptModelMenu } from './PromptModelMenu.js'
 import { appStore } from '../../models/workspace/app-store.js'
 import { useStore } from 'zustand'
@@ -467,7 +468,9 @@ export function PromptComposer({
             </AttachmentGroup>}
             {visibleImageError && <div role="alert" className="px-4 pt-2 text-xs text-destructive">{visibleImageError}</div>}
             {references.length > 0 && <div className="mx-4 mt-3 border-b border-border pb-3">
-              <ContentReferenceCards references={references} disabled={disabled || submitting}
+              <ContentReferenceDraftList references={references} disabled={disabled || submitting}
+                onCommentChange={(id, comment) => updateDraft(draftKey, (current) => ({ ...current,
+                  references: updateReferenceComment(current.references, id, comment) }))}
                 onRemove={(id) => updateDraft(draftKey, (current) => ({ ...current,
                   references: current.references.filter((reference) => reference.id !== id) }))} />
             </div>}

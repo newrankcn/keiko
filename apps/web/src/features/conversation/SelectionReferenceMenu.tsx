@@ -212,8 +212,7 @@ export function SelectionReferenceMenu({ rootRef, sessionId, onAdd }: {
       className={`${className} overflow-y-auto p-2.5`}>
       <form onSubmit={(event) => {
         event.preventDefault()
-        const comment = commentDraft.trim()
-        if (comment) add(comment)
+        if (commentDraft.trim()) add(commentDraft)
       }}>
         <p className="mb-2 truncate border-l-2 border-foreground/25 pl-2 text-xs text-muted-foreground">
           {selected.text.replace(/\s+/g, ' ')}

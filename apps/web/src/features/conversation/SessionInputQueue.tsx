@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { classifyInput, type CommandSpan, type SessionInputSnapshot, type SessionInputView } from '@keiko/protocol/domain'
+import { assertContentReferenceCommand, classifyInput, type CommandSpan, type SessionInputSnapshot, type SessionInputView } from '@keiko/protocol/domain'
 import { CornerDownLeft, Image as ImageIcon, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { gatewayClient, isInlineCommandsAvailable } from '../../models/gateway/api.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
-import { ContentReferenceCards } from './ContentReferences.js'
+import { prepareDraftReferences, updateReferenceComment } from '../../models/conversation/content-reference-draft.js'
+import { ContentReferenceDraftList } from './ContentReferences.js'
 import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
 import { MessageImages } from './MessageImages.js'
 import { Attachment, AttachmentActions, AttachmentContent, AttachmentGroup, AttachmentMedia, AttachmentTitle } from '../../ui/attachment.js'
@@ -57,11 +58,16 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
     } finally { lock.current = false; setBusy(false) }
   }
   const save = () => {
+    if (menuDisabled || lock.current) return
     const hasTags = tags.length || item.commandSpans?.length
-    if (hasTags && !isInlineCommandsAvailable()) { toast.error('当前 Gateway 不支持命令标签，请先升级'); return }
-    void act(() => gatewayClient.editSessionInput(sessionId, item.id, {
-      revision, input: draft, references, ...(hasTags ? { commandSpans: tags } : {}), attachmentIds: attachments.map(({ id }) => id),
-    }))
+    try {
+      if (hasTags && !isInlineCommandsAvailable()) throw new Error('当前 Gateway 不支持命令标签，请先升级')
+      const submitted = prepareDraftReferences(references)
+      assertContentReferenceCommand(draft, submitted, tags)
+      void act(() => gatewayClient.editSessionInput(sessionId, item.id, {
+        revision, input: draft, references: submitted, ...(hasTags ? { commandSpans: tags } : {}), attachmentIds: attachments.map(({ id }) => id),
+      }))
+    } catch (cause) { toast.error((cause as Error).message) }
   }
   const failure = item.state === 'failed' ? formatErrorCode(item.errorCode) : null
   const commentCount = item.references.filter((reference) => reference.comment).length
@@ -74,10 +80,12 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
         {item.replyTarget && <span className="ml-2 break-all text-[11px] text-muted-foreground">同步至 {replyTargetLabel(item.replyTarget)}</span>}
         {failure && <p role="status" className="text-xs text-destructive">{failure.title}：{failure.detail} 处理后点击“继续发送”。</p>}
         {editing ? <>
+          <ContentReferenceDraftList references={references} disabled={menuDisabled}
+            onCommentChange={(id, comment) => setReferences((current) => updateReferenceComment(current, id, comment))}
+            onRemove={(id) => setReferences((current) => current.filter((item) => item.id !== id))} />
           <PromptEditor editorRef={editorRef} label="编辑待发送消息" autoFocus input={draft} tags={tags} disabled={busy}
             onChange={(input, spans) => { setDraft(input); setTags(spans) }}
             onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setEditing(false) }} />
-          {references.length > 0 && <ContentReferenceCards references={references} disabled={busy} onRemove={(id) => setReferences((current) => current.filter((item) => item.id !== id))} />}
           {attachments.length > 0 && <AttachmentGroup>
             {attachments.map((image) => <Attachment key={image.id} size="sm" className="max-w-56">
               <AttachmentMedia variant="icon" className="size-5">
@@ -96,7 +104,7 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
             </Attachment>)}
           </AttachmentGroup>}
           <div className="flex justify-end gap-2"><Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(false)}>取消</Button>
-            <Button size="sm" disabled={busy || (!draft.trim() && !references.length && !attachments.length)} onClick={save}>保存</Button></div>
+            <Button size="sm" disabled={menuDisabled || (!draft.trim() && !references.length && !attachments.length)} onClick={save}>保存</Button></div>
         </> : <>
           {item.input && <p className="line-clamp-3 whitespace-pre-wrap break-words text-[13px]"><UserInputText input={item.input} commandSpans={item.commandSpans} /></p>}
           {item.attachments.length > 0 && <MessageImages sessionId={sessionId} attachments={item.attachments} />}

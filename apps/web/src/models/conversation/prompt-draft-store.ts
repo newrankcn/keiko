@@ -1,5 +1,6 @@
-import { parseContentReferences, type CommandSpan, type ContentReference } from '@keiko/protocol/domain'
+import type { CommandSpan, ContentReference } from '@keiko/protocol/domain'
 import { createStore } from 'zustand/vanilla'
+import { prepareDraftReferences } from './content-reference-draft.js'
 import type { ReplySelection } from './channel-replies.js'
 import type { DraftImage } from './chat-images.js'
 import type { LocalConversationMessage } from './conversation-submission.js'
@@ -33,7 +34,7 @@ interface PromptDraftStore {
   updateDraft: (key: string, update: (draft: PromptDraft) => Pick<PromptDraft, 'input' | 'images' | 'references' | 'tags'>) => void
   /** 同步选择可先于正文，刷新目标时保留正文修订号。 */
   setReply: (key: string, reply: ReplySelection) => void
-  /** 添加通过共享校验的引用；原文和批注均相同时复用已有条目，返回 false。 */
+  /** 校验添加后的引用列表；原文和批注相同（含未填写）时复用已有条目，返回 false。 */
   addReference: (key: string, content: string, comment?: string) => boolean
   moveDraft: (from: string, to: string) => void
   completeDraft: (key: string, submitted: PromptDraft) => void
@@ -77,8 +78,12 @@ export const promptDraftStore = createStore<PromptDraftStore>()((set, get) => ({
 
   addReference: (key, content, comment) => {
     const current = get().drafts[key] ?? EMPTY_PROMPT_DRAFT
-    if (current.references.some((reference) => reference.content === content && reference.comment === comment)) return false
-    const references = parseContentReferences([...current.references, { id: `ref_${createUuid()}`, content, comment }])
+    const newComment = comment?.trim() ? comment : undefined
+    if (current.references.some((reference) => reference.content === content &&
+        (reference.comment?.trim() ? reference.comment : undefined) === newComment)) return false
+    const references = [...current.references, { id: `ref_${createUuid()}`, content, comment: newComment }]
+    // 只验证提交副本，不替换仍在编辑的空白批注或已提交快照中的条目身份。
+    prepareDraftReferences(references)
     get().updateDraft(key, (draft) => ({ ...draft, references }))
     return true
   },
@@ -100,8 +105,9 @@ export const promptDraftStore = createStore<PromptDraftStore>()((set, get) => ({
     const sentIds = new Set(submitted.images.map((image) => image.id))
     const images = current.images.filter((image) => !sentIds.has(image.id))
     releaseImages(current.images.filter((image) => sentIds.has(image.id)))
-    const referenceIds = new Set(submitted.references.map((reference) => reference.id))
-    const references = current.references.filter((reference) => !referenceIds.has(reference.id))
+    // 同 ID 的新批注是未提交内容；只移除本次原始快照中未被替换的条目。
+    const sentReferences = new Set(submitted.references)
+    const references = current.references.filter((reference) => !sentReferences.has(reference))
     const input = current.revision === submitted.revision ? '' : current.input
     const reply = current.reply === submitted.reply ? undefined : current.reply
     const drafts = { ...get().drafts }

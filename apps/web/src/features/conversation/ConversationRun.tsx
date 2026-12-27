@@ -2,6 +2,7 @@ import { QuestionSummary } from './QuestionSummary.js'
 import { RunFileChanges } from './RunFileChanges.js'
 import { RunPlanCard } from './RunPlanCard.js'
 import { collectRunPlanChanges } from '../../models/conversation/run-plans.js'
+import { updateReferenceComment } from '../../models/conversation/content-reference-draft.js'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isRunTerminalStatus, type ContentReference, type Message, type Run, type WebReplyStatus, type WebReplyTarget } from '@keiko/protocol/domain'
 import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
@@ -9,7 +10,6 @@ import type { ConversationRunView, ConversationToolView } from '@keiko/protocol/
 import { Activity, BookOpen, Check, Copy, Loader2, Pencil, Play, RefreshCw, Send } from 'lucide-react'
 import { Button } from '../../ui/button.js'
 import { PromptEditor } from './PromptEditor.js'
-import { UserInputText } from './UserInputText.js'
 import type { CommandSpan } from '@keiko/protocol/domain'
 import { Trace } from '../../ui/trace.js'
 import { buildConversationRenderItems } from '../../models/conversation/conversation-timeline.js'
@@ -17,7 +17,7 @@ import type { ConversationProcessItem } from '../../models/conversation/conversa
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
 import { ApprovalActionArea } from './ApprovalActionArea.js'
 import { MarkdownContent } from '../../ui/MarkdownContent.js'
-import { ContentReferenceCards, MessageReferences } from './ContentReferences.js'
+import { ContentReferenceDraftList, UserMessageContent } from './ContentReferences.js'
 import { MessageImages } from './MessageImages.js'
 import { ReplyHeading, RunReplyProgress, UserMessageBubble } from './ConversationMessageLayout.js'
 import { ToolExecutionItem } from './ToolExecutionItem.js'
@@ -126,8 +126,9 @@ const EditableUserMessage = memo(function EditableUserMessage({ message, onResen
     <UserMessageBubble editing={editing} referenceSource>
       <MessageImages sessionId={message.sessionId} attachments={message.attachments} />
       {editing ? <>
-        {references.length > 0 && <ContentReferenceCards references={references} disabled={sending || disabled}
-          onRemove={(id) => setReferences((current) => current.filter((reference) => reference.id !== id))} />}
+        <ContentReferenceDraftList references={references} disabled={sending || disabled}
+          onCommentChange={(id, comment) => setReferences((current) => updateReferenceComment(current, id, comment))}
+          onRemove={(id) => setReferences((current) => current.filter((reference) => reference.id !== id))} />
         <PromptEditor autoFocus label="编辑最后一条用户消息" input={draft} tags={tags} disabled={sending}
           onChange={(input, spans) => { setDraft(input); setTags(spans) }}
           onKeyDown={(event) => {
@@ -141,10 +142,7 @@ const EditableUserMessage = memo(function EditableUserMessage({ message, onResen
             {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}保存并重新发送
           </Button>
         </div>
-      </> : <>
-        {message.content && <div data-reference-source=""><UserInputText input={message.content} commandSpans={message.commandSpans} /></div>}
-        <MessageReferences references={message.references} showPreview={!message.content && !message.attachments?.length} />
-      </>}
+      </> : <UserMessageContent input={message.content} commandSpans={message.commandSpans} references={message.references} referenceSource />}
     </UserMessageBubble>
     {onResend && !editing && <button type="button" disabled={disabled} onClick={() => {
       setDraft(message.content); setTags(message.commandSpans ?? []); setReferences(message.references ?? []); setEditing(true)
@@ -174,7 +172,7 @@ const ConversationRunContent = memo(function ConversationRunContent({ view, onOp
           text={item.block.text} provisional={item.block.provisional} onOpenFile={openFile} />
         case 'user': {
           const message = messageById.get(item.messageId)
-          return <div key={item.id} className="ml-auto flex w-[85%] flex-col items-end">
+          return <div key={item.id} className="@container ml-auto flex w-[85%] flex-col items-end">
             {message && <EditableUserMessage message={message} disabled />}
             <span className="mt-1 text-[11px] text-muted-foreground">引导消息</span>
           </div>
@@ -237,7 +235,7 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
     try { await navigator.clipboard.writeText(text); setCopied(true) } catch { setCopied(false) }
   }
   return <article data-conversation-run={run.id} className="space-y-5">
-    {users.map((message, index) => <div key={message.id} className="ml-auto flex w-[85%] flex-col items-end">
+    {users.map((message, index) => <div key={message.id} className="@container ml-auto flex w-[85%] flex-col items-end">
       <EditableUserMessage message={message} onResend={onResend && !containsSteering && index === users.length - 1 ? resend : undefined} disabled={editDisabled} />
       <div className="mt-1 max-w-full break-all text-right text-[11px] text-muted-foreground">
         {source && `${source} · `}{formatLocalTime(message.createdAt)}
