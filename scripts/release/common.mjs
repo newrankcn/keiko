@@ -139,10 +139,19 @@ export async function projectRegistry(directory = repo) {
   return `${url.href.replace(/\/+$/, '')}/`;
 }
 
+/** Windows 下优先使用系统自带的 System32/tar.exe（bsdtar），避免 Git Bash / MSYS2 的 GNU tar 误解析盘符路径或无法解压 .zip。 */
+function resolveCommand(command) {
+  if (command === 'tar' && process.platform === 'win32') {
+    const systemTar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    if (fs.existsSync(systemTar)) return systemTar;
+  }
+  return command;
+}
+
 /** 参数不经过 shell，env 仅覆盖子进程环境；非零退出默认中止，查询可保留失败结果，始终等 close 后返回。 */
 export async function run(command, args, { capture = false, allowFailure = false, cwd = repo, env = {} } = {}) {
   checkInterrupted();
-  const current = spawn(command, args, {
+  const current = spawn(resolveCommand(command), args, {
     cwd, env: { ...process.env, FORCE_COLOR: '0', ...env },
     detached: process.platform !== 'win32',
     stdio: capture ? ['inherit', 'pipe', 'pipe'] : 'inherit',

@@ -7,7 +7,7 @@ import {
   releaseRecord,
   readJson,
   readReleaseVersion,
-  run,
+  runPnpm,
   releaseTag,
   withReleaseLock,
   main,
@@ -132,8 +132,8 @@ async function buildDesktop(options) {
   await verifyBusinessInputs(record);
   await ensureServiceTarget(record, options.target);
 
-  // 确保 @keiko/desktop 源码最新编译产出位于 apps/desktop/out
-  await timed('编译 @keiko/desktop', () => run('pnpm', ['--filter', '@keiko/desktop', 'build'], { cwd: repo }));
+  // 按拓扑顺序先编译 @keiko/desktop 及其工作区依赖（如 @keiko/protocol），避免干净工作区缺少 dist/ 产物与类型声明。
+  await timed('编译 @keiko/desktop', () => runPnpm(['--filter', '@keiko/desktop...', '-r', 'run', 'build'], { cwd: repo }));
 
   const work = fs.mkdtempSync(path.join(releaseRoot, '.desktop-electron-'));
   const stagedService = path.join(work, 'service');
@@ -191,13 +191,12 @@ async function buildDesktop(options) {
     ];
 
     const builderEnv = {
-      ...process.env,
       KEIKO_DESKTOP_CHANNEL: options.channel,
       KEIKO_DESKTOP_SOURCE: options.source,
     };
 
     await timed(`Electron 打包 (${options.target})`, () =>
-      run('pnpm', builderArgs, { cwd: desktopDir, env: builderEnv }),
+      runPnpm(builderArgs, { cwd: desktopDir, env: builderEnv }),
     );
 
     const outputDir = path.join(repo, 'release', 'desktop', options.version, options.target);

@@ -336,7 +336,6 @@ jobs:
           path: .keiko-release
 
       - name: Build Windows Electron desktop installer (x64)
-        shell: bash
         env:
           CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
