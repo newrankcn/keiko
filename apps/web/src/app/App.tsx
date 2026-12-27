@@ -50,6 +50,7 @@ import {
 import { ClientCordisHost } from '../runtime/cordis-host.js'
 import { ClientHostContext } from '../runtime/slot-renderer.js'
 import { Button } from '../ui/button.js'
+import { KeikoLogo } from '../ui/KeikoLogo.js'
 import { ThemeToggleButton } from '../ui/ThemeToggle.js'
 import { TooltipProvider } from '../ui/tooltip.js'
 
@@ -537,7 +538,7 @@ function GatewayReconnectView({
         </div>
         <section className="my-auto w-full max-w-[420px] rounded-3xl border border-border bg-card p-7 shadow-[var(--shadow-keiko-md)] sm:p-9" aria-labelledby="reconnect-title">
           <div className="mb-8 flex items-center gap-2.5">
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-primary text-lg font-bold text-primary-foreground shadow-[var(--shadow-keiko-sm)]">K</span>
+            <KeikoLogo size={32} className="rounded-[9px] shadow-[var(--shadow-keiko-sm)]" />
             <span className="text-sm font-bold tracking-widest">KEIKO</span>
           </div>
           <WifiOff className="mb-4 h-6 w-6 text-primary" aria-hidden="true" />

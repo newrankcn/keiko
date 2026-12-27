@@ -30,11 +30,61 @@ interface KeikoShellApi {
 
 const shellApi = (window as unknown as { keikoShell?: KeikoShellApi }).keikoShell
 const root = document.getElementById('root')!
+const SVG_NS = 'http://www.w3.org/2000/svg'
+const KEIKO_FIN_PATH =
+  'M179 772C242 764 273 720 304 650C348 548 398 426 486 322C551 250 621 216 691 217C713 218 719 237 704 262C660 340 632 437 634 522C637 616 668 710 730 751C749 763 769 769 795 772Z'
+
+function svgEl(tag: string, attrs: Record<string, string>, children: SVGElement[] = []): SVGElement {
+  const node = document.createElementNS(SVG_NS, tag)
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value)
+  for (const child of children) node.append(child)
+  return node
+}
+
+/** 以安全 DOM API 构造同源破冰一鳍品牌图标，遵守壳层页面严格 CSP。 */
+function createBrandBadge(): SVGSVGElement {
+  const defs = svgEl('defs', {}, [
+    svgEl('radialGradient', { id: 'ksSky', cx: '50%', cy: '14%', r: '84%' }, [
+      svgEl('stop', { offset: '0%', 'stop-color': '#222C36' }),
+      svgEl('stop', { offset: '56%', 'stop-color': '#111A21' }),
+      svgEl('stop', { offset: '100%', 'stop-color': '#080B10' }),
+    ]),
+    svgEl('radialGradient', { id: 'ksWater', cx: '50%', cy: '0%', r: '58%' }, [
+      svgEl('stop', { offset: '0%', 'stop-color': '#38BDF8', 'stop-opacity': '0.42' }),
+      svgEl('stop', { offset: '48%', 'stop-color': '#305366', 'stop-opacity': '0.18' }),
+      svgEl('stop', { offset: '100%', 'stop-color': '#090C11', 'stop-opacity': '0' }),
+    ]),
+    svgEl('linearGradient', { id: 'ksRefl', gradientUnits: 'userSpaceOnUse', x1: '512', y1: '772', x2: '512', y2: '210' }, [
+      svgEl('stop', { offset: '0%', 'stop-color': '#8FD8F8', 'stop-opacity': '0.46' }),
+      svgEl('stop', { offset: '48%', 'stop-color': '#305366', 'stop-opacity': '0.2' }),
+      svgEl('stop', { offset: '100%', 'stop-color': '#090C11', 'stop-opacity': '0' }),
+    ]),
+    svgEl('linearGradient', { id: 'ksLine', x1: '0%', y1: '0%', x2: '100%', y2: '0%' }, [
+      svgEl('stop', { offset: '0%', 'stop-color': '#7DD3FC', 'stop-opacity': '0' }),
+      svgEl('stop', { offset: '18%', 'stop-color': '#B8D4E3', 'stop-opacity': '0.62' }),
+      svgEl('stop', { offset: '50%', 'stop-color': '#FFFFFF' }),
+      svgEl('stop', { offset: '82%', 'stop-color': '#B8D4E3', 'stop-opacity': '0.62' }),
+      svgEl('stop', { offset: '100%', 'stop-color': '#7DD3FC', 'stop-opacity': '0' }),
+    ]),
+  ])
+
+  return svgEl('svg', { class: 'brand-mark', viewBox: '0 0 1024 1024', 'aria-hidden': 'true' }, [
+    defs,
+    svgEl('rect', { width: '1024', height: '1024', fill: 'url(#ksSky)' }),
+    svgEl('rect', { y: '772', width: '1024', height: '252', fill: '#070A0F' }),
+    svgEl('ellipse', { cx: '512', cy: '780', rx: '380', ry: '165', fill: 'url(#ksWater)' }),
+    svgEl('g', { transform: 'translate(0 1251) scale(1 -0.62)' }, [
+      svgEl('path', { d: KEIKO_FIN_PATH, fill: 'url(#ksRefl)' }),
+    ]),
+    svgEl('path', { d: KEIKO_FIN_PATH, fill: '#FFFFFF' }),
+    svgEl('rect', { x: '64', y: '765', width: '896', height: '14', rx: '7', fill: 'url(#ksLine)' }),
+  ]) as SVGSVGElement
+}
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   attrs: Record<string, string> = {},
-  children: (HTMLElement | string)[] = [],
+  children: (Element | string)[] = [],
 ): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag)
   for (const [key, value] of Object.entries(attrs)) {
@@ -50,7 +100,10 @@ function el<K extends keyof HTMLElementTagNameMap>(
 function render(status: ShellStatus): void {
   root.replaceChildren()
   const header = el('div', { className: 'header' }, [
-    el('h1', {}, [status.title ?? status.appDisplayName]),
+    el('div', { className: 'brand' }, [
+      createBrandBadge(),
+      el('h1', {}, [status.title ?? status.appDisplayName]),
+    ]),
     el('span', { className: 'badge' }, [
       status.environment === 'development' ? `DEV · v${status.appVersion}` : `v${status.appVersion}`,
     ]),

@@ -4,6 +4,7 @@ import { useAuth } from '../../features/auth/usePermission.js'
 import { ChangePasswordDialog } from '../../features/auth/ChangePasswordDialog.js'
 import { UserAvatar, getPrincipalDisplayMeta } from '../../features/auth/UserAvatar.js'
 import { IconButton } from '../../ui/icon-button.js'
+import { KeikoLogo } from '../../ui/KeikoLogo.js'
 import { Button } from '../../ui/button.js'
 import {
   DropdownMenu,
@@ -79,9 +80,7 @@ export function GlobalHeader({
         )}
 
         <div className="flex items-center gap-2">
-          <div className="flex h-6 w-6 items-center justify-center rounded-[4px] bg-primary text-primary-foreground font-bold shadow-xs">
-            <span className="text-[12px] leading-none">K</span>
-          </div>
+          <KeikoLogo size={24} className="rounded-[6px] shadow-xs" />
           <span className="font-bold text-[14px] tracking-wider text-foreground">
             KEIKO
           </span>

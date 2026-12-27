@@ -69,6 +69,19 @@
         gap: 12px;
         margin-bottom: 12px;
       }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .brand-mark {
+        width: 28px;
+        height: 28px;
+        border-radius: 7px;
+        overflow: hidden;
+        flex-shrink: 0;
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+      }
       h1 { margin: 0; font-size: 20px; font-weight: 600; }
       .badge {
         font-size: 12px;
@@ -147,7 +160,43 @@
     <main>
       <section class="card" id="root">
         <div class="header">
-          <h1>Keiko</h1>
+          <div class="brand">
+            <svg class="brand-mark" viewBox="0 0 1024 1024" aria-hidden="true">
+              <defs>
+                <radialGradient id="keikoShellSky" cx="50%" cy="14%" r="84%">
+                  <stop offset="0%" stop-color="#222C36" />
+                  <stop offset="56%" stop-color="#111A21" />
+                  <stop offset="100%" stop-color="#080B10" />
+                </radialGradient>
+                <radialGradient id="keikoShellWater" cx="50%" cy="0%" r="58%">
+                  <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.42" />
+                  <stop offset="48%" stop-color="#305366" stop-opacity="0.18" />
+                  <stop offset="100%" stop-color="#090C11" stop-opacity="0" />
+                </radialGradient>
+                <linearGradient id="keikoShellRefl" gradientUnits="userSpaceOnUse" x1="512" y1="772" x2="512" y2="210">
+                  <stop offset="0%" stop-color="#8FD8F8" stop-opacity="0.46" />
+                  <stop offset="48%" stop-color="#305366" stop-opacity="0.2" />
+                  <stop offset="100%" stop-color="#090C11" stop-opacity="0" />
+                </linearGradient>
+                <linearGradient id="keikoShellLine" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0" />
+                  <stop offset="18%" stop-color="#B8D4E3" stop-opacity="0.62" />
+                  <stop offset="50%" stop-color="#FFFFFF" />
+                  <stop offset="82%" stop-color="#B8D4E3" stop-opacity="0.62" />
+                  <stop offset="100%" stop-color="#7DD3FC" stop-opacity="0" />
+                </linearGradient>
+              </defs>
+              <rect width="1024" height="1024" fill="url(#keikoShellSky)" />
+              <rect y="772" width="1024" height="252" fill="#070A0F" />
+              <ellipse cx="512" cy="780" rx="380" ry="165" fill="url(#keikoShellWater)" />
+              <g transform="translate(0 1251) scale(1 -0.62)">
+                <path d="M179 772C242 764 273 720 304 650C348 548 398 426 486 322C551 250 621 216 691 217C713 218 719 237 704 262C660 340 632 437 634 522C637 616 668 710 730 751C749 763 769 769 795 772Z" fill="url(#keikoShellRefl)" />
+              </g>
+              <path d="M179 772C242 764 273 720 304 650C348 548 398 426 486 322C551 250 621 216 691 217C713 218 719 237 704 262C660 340 632 437 634 522C637 616 668 710 730 751C749 763 769 769 795 772Z" fill="#FFFFFF" />
+              <rect x="64" y="765" width="896" height="14" rx="7" fill="url(#keikoShellLine)" />
+            </svg>
+            <h1>Keiko</h1>
+          </div>
           <span class="badge">初始化中</span>
         </div>
         <p><span class="spinner"></span>正在准备本地服务…</p>

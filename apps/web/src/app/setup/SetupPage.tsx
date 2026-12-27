@@ -15,6 +15,7 @@ import {
 } from '../../models/gateway/api.js'
 import { Button } from '../../ui/button.js'
 import { Input } from '../../ui/input.js'
+import { KeikoLogo } from '../../ui/KeikoLogo.js'
 import { ThemeToggleButton } from '../../ui/ThemeToggle.js'
 import { TooltipProvider } from '../../ui/tooltip.js'
 
@@ -132,9 +133,7 @@ export function SetupPage({
           aria-labelledby="setup-title"
         >
           <div className="mb-7 flex items-center gap-2.5">
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-primary text-lg font-bold text-primary-foreground shadow-[var(--shadow-keiko-sm)]">
-              K
-            </span>
+            <KeikoLogo size={32} className="rounded-[9px] shadow-[var(--shadow-keiko-sm)]" />
             <span className="text-sm font-bold tracking-widest">KEIKO</span>
           </div>
 
