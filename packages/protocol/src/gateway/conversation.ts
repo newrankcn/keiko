@@ -38,6 +38,8 @@ export interface ConversationToolView {
 /** 一次 Run 的正式消息、可见过程和事件水位；不作为模型执行输入。 */
 export interface ConversationRunView {
   run: Run
+  /** 本次启动或中断后接续进入运行的事件时间；不因审批或提问恢复而重置。 */
+  executionStartedAt?: string
   /** 历史页的投递快照，当前页还可由队列订阅更新。 */
   reply?: ConversationRunSource['reply']
   messages: readonly Message[]
@@ -150,7 +152,7 @@ export function reduceConversationEvent(view: ConversationRunView, event: RunEve
     const interrupted = view.interruptedText?.trim()
     const blocks = interrupted ? [...view.blocks, { id: `${event.runId}:partial:${event.seq}`, type: 'text' as const,
       text: interrupted, provisional: false }] : view.blocks
-    return { ...next, run, blocks: data.kind === 'edit' ? [] : blocks,
+    return { ...next, run, executionStartedAt: undefined, blocks: data.kind === 'edit' ? [] : blocks,
       messages: data.kind === 'edit' ? view.messages.filter((message) => message.role === 'user') : view.messages,
       tools: data.kind === 'edit' ? [] : view.tools, questions: data.kind === 'edit' ? [] : view.questions,
       pendingQuestion: null, pendingApproval: null, interruptedText: undefined, compactionAttemptId: null, retry: null }
@@ -238,9 +240,13 @@ export function reduceConversationEvent(view: ConversationRunView, event: RunEve
     case 'approval.resolved':
     case 'approval.superseded':
       return view.pendingApproval?.id === typed.data.approvalId ? { ...next, pendingApproval: null } : next
-    case 'run.status_changed':
-      return { ...next, run: { ...view.run, status: typed.data.to }, tools: typed.data.to === 'running'
-        ? view.tools.map((tool) => tool.status === 'waiting_approval' || tool.status === 'waiting_input' ? { ...tool, status: 'running' } : tool) : view.tools }
+    case 'run.status_changed': {
+      const { from, to } = typed.data
+      return { ...next, run: { ...view.run, status: to },
+        ...(to === 'running' && (from === 'pending' || from === 'interrupted') ? { executionStartedAt: event.timestamp } : {}),
+        tools: to === 'running'
+          ? view.tools.map((tool) => tool.status === 'waiting_approval' || tool.status === 'waiting_input' ? { ...tool, status: 'running' } : tool) : view.tools }
+    }
     case 'run.access_policy_changed':
       return { ...next, run: { ...view.run, effectiveAccessPolicy: typed.data.to } }
     case 'context.compacting':

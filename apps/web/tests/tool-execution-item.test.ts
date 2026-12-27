@@ -77,7 +77,7 @@ describe('工具参数错误与多词搜索展示', () => {
       target: '{"type":"string"} | orderedRef',
       errorCode: 'TOOL_ARGUMENT_INVALID',
     })
-    expect(presentToolGroup([invalidGrep], [], false, new Map(), 0)).toMatchObject({ label: '工具调用', risk: 'failed' })
+    expect(presentToolGroup([invalidGrep], [], false)).toMatchObject({ label: '工具记录', risk: 'failed' })
 
     const itemHtml = renderToStaticMarkup(createElement(ToolExecutionItem, { tool: invalidGrep }))
     expect(itemHtml).toContain('代码搜索失败')
@@ -115,21 +115,38 @@ describe('技能与折叠过程组', () => {
     expect(presentTool({ ...read, status: 'failed', result: undefined }, false, [], skillName).label).toBe('文件读取失败')
   })
 
-  it('审批等待优先于未开始步骤，失败与未知不计作已完成动作', () => {
-    const reads = new Map([[read.toolCallId, skillName]])
-    const waiting: ConversationToolView = { ...read, toolCallId: 'waiting', name: 'bash', arguments: { command: 'printenv MODE' },
-      status: 'waiting_approval', result: undefined }
-    const pending: ConversationToolView = { ...waiting, toolCallId: 'pending', status: 'pending' }
-    const needsApproval = presentToolGroup([read, waiting, pending], [], true, reads, 0)
-    expect(needsApproval).toMatchObject({ label: '等待审批 · 命令执行 printenv MODE', waiting: true, current: waiting })
+  it('收起时只显示当前动作，不暴露参数或复述已完成动作', () => {
+    const running: ConversationToolView = { ...read, toolCallId: 'search', name: 'grep', arguments: { pattern: 'orderedRef' },
+      status: 'running', result: undefined }
+    const pending: ConversationToolView = { ...running, toolCallId: 'pending', status: 'pending' }
+    expect(presentToolGroup([read, running, pending], [], true)).toMatchObject({ label: '正在搜索代码', current: running })
+    expect(presentToolGroup([read, pending], [], true)).toMatchObject({ label: '等待执行 · 代码搜索', current: pending })
+    expect(presentToolGroup([read, running], [], false)).toMatchObject({ label: '工具记录', current: undefined })
+  })
 
-    const parent = { ...script, status: 'succeeded' as const, result: undefined }
+  it('需要审批或回答时优先提示，脚本没有当前子步骤时才显示脚本在运行', () => {
+    const parent: ConversationToolView = { ...script, status: 'running', result: undefined }
     const child = { ...read, parentToolCallId: parent.toolCallId }
-    const failed = { ...waiting, status: 'failed' as const, parentToolCallId: parent.toolCallId }
-    const unknown = { ...pending, status: 'unknown' as const, parentToolCallId: parent.toolCallId }
-    expect(presentToolGroup([parent], [child, failed], false, reads, 0)).toMatchObject({ label: '读取了技能', risk: 'failed' })
-    const result = presentToolGroup([parent], [child, failed, unknown], false, reads, 1)
-    expect(result).toMatchObject({ label: '读取了技能，加载了技能', risk: 'unknown' })
+    const running: ConversationToolView = { ...child, toolCallId: 'running', status: 'running', result: undefined }
+    const waiting: ConversationToolView = { ...running, toolCallId: 'waiting', name: 'bash', arguments: { command: 'printenv MODE' },
+      status: 'waiting_approval' }
+    const input: ConversationToolView = { ...running, toolCallId: 'input', name: 'question', status: 'waiting_input' }
+    expect(presentToolGroup([parent], [running, waiting], true)).toMatchObject({ label: '等待审批 · 命令执行', current: waiting })
+    expect(presentToolGroup([parent], [running, input], true)).toMatchObject({ label: '等待你的回答', current: input })
+    expect(presentToolGroup([parent], [running], true)).toMatchObject({ label: '正在读取文件', current: running })
+    expect(presentToolGroup([parent], [child], true)).toMatchObject({ label: '正在执行脚本', current: parent, visible: [child] })
+    expect(presentToolGroup([parent], [child], false)).toMatchObject({ label: '工具记录', current: undefined, visible: [child] })
+  })
+
+  it('工具记录保留真实子调用，未知结果优先于失败', () => {
+    const parent: ConversationToolView = { ...script, status: 'succeeded', result: undefined }
+    const child = { ...read, parentToolCallId: parent.toolCallId }
+    const failed: ConversationToolView = { ...child, toolCallId: 'failed', name: 'bash', status: 'failed', result: undefined }
+    const unknown: ConversationToolView = { ...failed, toolCallId: 'unknown', status: 'unknown' }
+    expect(presentToolGroup([parent], [child, failed], false)).toMatchObject({ label: '工具记录', risk: 'failed' })
+    const result = presentToolGroup([parent], [child, failed, unknown, child], false, true)
+    expect(result).toMatchObject({ label: '工具记录', risk: 'unknown' })
     expect(result.visible.map((tool) => tool.toolCallId)).toEqual([child.toolCallId, failed.toolCallId, unknown.toolCallId])
+    expect(presentToolGroup([], [], false, true)).toMatchObject({ label: '过程记录', visible: [] })
   })
 })

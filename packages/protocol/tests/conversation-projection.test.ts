@@ -44,6 +44,32 @@ function createFixture(status: Run['status'] = 'running') {
   return { session, run }
 }
 
+describe('projectConversationRun 计时起点', () => {
+  it.each(['continue', 'edit'])('显式重开后以本次启动为起点，审批后不重置（%s）', (kind) => {
+    const { session, run } = createFixture()
+    const startedAt = '2026-01-01T00:00:05.000Z'
+    const restartedAt = '2026-01-02T00:00:10.000Z'
+    const event = { runId: run.id, timestamp: createdAt }
+    const events: RunEvent[] = [
+      { ...event, seq: 1, type: 'run.status_changed', timestamp: startedAt, data: { from: 'pending', to: 'running' } },
+      { ...event, seq: 2, type: 'run.completed', timestamp: '2026-01-01T00:00:06.000Z', data: {} },
+      { ...event, seq: 3, type: 'run.reopened', timestamp: '2026-01-02T00:00:00.000Z', data: { kind, idempotencyKey: 'reopen' } },
+      { ...event, seq: 4, type: 'run.status_changed', timestamp: restartedAt, data: { from: 'pending', to: 'running' } },
+      { ...event, seq: 5, type: 'run.status_changed', timestamp: '2026-01-02T00:00:20.000Z', data: { from: 'running', to: 'waiting_approval' } },
+      { ...event, seq: 6, type: 'run.status_changed', timestamp: '2026-01-02T00:10:30.000Z', data: { from: 'waiting_approval', to: 'running' } },
+    ]
+    const source: ConversationRunSource = { run, events, messages: [], tools: [], pendingApproval: null }
+    const initial = projectConversationRun({ ...source, events: events.slice(0, 1) }, session)
+    expect(initial.executionStartedAt).toBe(startedAt)
+    const pending = events.slice(1, 3).reduce(reduceConversationEvent, initial)
+    expect(pending.executionStartedAt).toBeUndefined()
+    const live = events.slice(3).reduce(reduceConversationEvent, pending)
+    const snapshot = projectConversationRun(source, session)
+    expect(live.executionStartedAt).toBe(restartedAt)
+    expect(snapshot.executionStartedAt).toBe(restartedAt)
+  })
+})
+
 describe('projectConversationRun 流式增量合并投影', () => {
   it('实施首条真实引导在流式与历史中均留在助手进度之后，不投影为初始输入', () => {
     const { session, run } = createFixture()

@@ -1,10 +1,16 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Message, RunEvent, RunQuestion, Session } from '@keiko/protocol/domain'
 import { projectConversationRun, reduceConversationEvent, type ConversationRunView, type ConversationToolView } from '@keiko/protocol/gateway'
+import { ConversationRun } from '../src/features/conversation/ConversationRun.js'
 import type { LocalConversationInput } from '../src/models/conversation/conversation-submission.js'
 import { buildConversationRenderItems, buildConversationTimeline } from '../src/models/conversation/conversation-timeline.js'
 import { presentTool, presentToolGroup } from '../src/models/conversation/tool-presentation.js'
 import { getNewSessionDraftKey, promptDraftStore } from '../src/models/conversation/prompt-draft-store.js'
+
+vi.mock('../src/models/gateway/api.js', () => ({ gatewayClient: {}, getVault: vi.fn(), resolveApproval: vi.fn() }))
+vi.mock('../src/ui/MarkdownContent.js', () => ({ MarkdownContent: ({ text }: { text: string }) => text }))
 
 const createdAt = '2026-01-01T00:00:00.000Z'
 const sessionKey = 'agent:main:keiko:desktop:local:route-1'
@@ -124,6 +130,54 @@ it('正文增量只改变对应文本的投影，已完成的工具保持原记�
   expect(after[1]).toEqual({ type: 'text', block: next })
 })
 
+it('Run 尾部按实际启动计时，正文出现后继续显示，非运行状态不计时', () => {
+  const view = makeView('elapsed')
+  const executionStartedAt = '2026-01-02T00:00:00.000Z'
+  const now = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(executionStartedAt) + 3_723_000)
+  const render = (status: ConversationRunView['run']['status'], blocks: ConversationRunView['blocks'] = []) => renderToStaticMarkup(createElement(ConversationRun, {
+    view: { ...view, run: { ...view.run, status }, blocks, executionStartedAt }, agentName: 'Keiko', hideApproval: true,
+    onApprovalResolved: vi.fn(), onOpenFile: vi.fn(), onOpenFileChange: vi.fn(),
+  }))
+  try {
+    expect(render('running')).toMatch(/role="timer"[^>]*>已运行 1时2分3秒</)
+    now.mockReturnValue(Date.parse(executionStartedAt) + 62_000)
+    expect(render('running')).toContain('已运行 1分2秒')
+    now.mockReturnValue(Date.parse(executionStartedAt) + 2_000)
+    expect(render('running')).toContain('已运行 2秒')
+    const reply = { type: 'text', id: 'reply', text: '首段回复', provisional: true } as const
+    expect(render('running', [reply])).toMatch(/首段回复[\s\S]*已运行 2秒/)
+    expect(render('completed', [{ ...reply, provisional: false }])).not.toContain('已运行')
+    expect(render('pending')).toContain('等待执行')
+    expect(render('cancelling')).toContain('正在停止')
+    for (const status of ['pending', 'cancelling', 'waiting_approval', 'waiting_input', 'completed'] as const) {
+      expect(render(status)).not.toContain('role="timer"')
+    }
+  } finally {
+    now.mockRestore()
+  }
+})
+
+it('收起的工具组只展示当前动作或记录入口，次数和参数不占用主视图', () => {
+  const view = makeView('tool-activity')
+  const read: ConversationToolView = { toolCallId: 'read', name: 'read', arguments: { path: 'notes.md' },
+    status: 'succeeded', createdAt, updatedAt: createdAt }
+  const search: ConversationToolView = { ...read, toolCallId: 'search', name: 'grep', arguments: { pattern: 'orderedRef' }, status: 'running' }
+  const blocks = [read, search].map(({ toolCallId }) => ({ type: 'tool' as const, id: toolCallId, toolCallId }))
+  const render = (status: ConversationRunView['run']['status'], tool: ConversationToolView) => renderToStaticMarkup(createElement(ConversationRun, {
+    view: { ...view, run: { ...view.run, status }, tools: [read, tool], blocks }, agentName: 'Keiko', hideApproval: true,
+    onApprovalResolved: vi.fn(), onOpenFile: vi.fn(), onOpenFileChange: vi.fn(),
+  }))
+  const running = render('running', search)
+  const history = render('completed', { ...search, status: 'unknown' })
+  expect(running).toContain('title="正在搜索代码"')
+  expect(history).toContain('title="工具记录"')
+  expect(history).toContain('结果未知')
+  for (const html of [running, history]) {
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toMatch(/次调用|已读取文件|notes\.md|orderedRef/)
+  }
+})
+
 it.each([
   { scenario: '顶层调用', nested: false, scriptError: undefined },
   { scenario: '脚本成功', nested: true, scriptError: undefined },
@@ -176,8 +230,8 @@ it.each([
     if (group?.type !== 'process') throw new Error('缺少工具过程组')
     expect(group.items.every((item) => item.type === 'tool')).toBe(true)
     const roots = group.items.flatMap((item) => item.type === 'tool' ? [item.tool] : [])
-    const summary = presentToolGroup(roots, view.tools, false, skillReads, 0)
-    expect(summary.label).toBe('读取了技能，运行了 2 条命令')
+    const summary = presentToolGroup(roots, view.tools, false)
+    expect(summary.label).toBe('工具记录')
     expect(summary.visible.map((tool) => tool.toolCallId)).toEqual([
       ...(scriptError ? [script.toolCallId] : []), ...calls.map((call) => call.toolCallId),
     ])

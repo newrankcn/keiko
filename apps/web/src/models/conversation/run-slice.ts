@@ -33,6 +33,7 @@ export function isSameConversationRunView(
   if (
     prior.run.status !== incoming.run.status ||
     prior.run.updatedAt !== incoming.run.updatedAt ||
+    prior.executionStartedAt !== incoming.executionStartedAt ||
     prior.run.errorReason !== incoming.run.errorReason ||
     prior.run.result !== incoming.run.result ||
     JSON.stringify(prior.run.commandSpans) !== JSON.stringify(incoming.run.commandSpans) ||

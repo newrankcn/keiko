@@ -6,7 +6,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isRunTerminalStatus, type ContentReference, type Message, type Run, type WebReplyStatus, type WebReplyTarget } from '@keiko/protocol/domain'
 import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
 import type { ConversationRunView, ConversationToolView } from '@keiko/protocol/gateway'
-import { BookOpen, Check, Copy, Loader2, Pencil, Play, RefreshCw, Send } from 'lucide-react'
+import { Activity, BookOpen, Check, Copy, Loader2, Pencil, Play, RefreshCw, Send } from 'lucide-react'
 import { Button } from '../../ui/button.js'
 import { PromptEditor } from './PromptEditor.js'
 import { UserInputText } from './UserInputText.js'
@@ -19,7 +19,7 @@ import { ApprovalActionArea } from './ApprovalActionArea.js'
 import { MarkdownContent } from '../../ui/MarkdownContent.js'
 import { ContentReferenceCards, MessageReferences } from './ContentReferences.js'
 import { MessageImages } from './MessageImages.js'
-import { ReplyHeading, ReplyProgress, UserMessageBubble } from './ConversationMessageLayout.js'
+import { ReplyHeading, RunReplyProgress, UserMessageBubble } from './ConversationMessageLayout.js'
 import { ToolExecutionItem } from './ToolExecutionItem.js'
 import { ToolDuration } from './ToolDuration.js'
 import { ScrollFade } from '../../ui/scroll-fade.js'
@@ -61,8 +61,7 @@ const ProcessGroup = memo(function ProcessGroup({ items, allTools, skillReads, a
   if (items.length === 1 && first?.type === 'skill') return <LoadedSkillTrace name={first.name} />
 
   const tools = items.flatMap((item) => item.type === 'tool' ? [item.tool] : [])
-  const summary = presentToolGroup(tools, allTools, active, skillReads, items.filter((item) => item.type === 'skill').length)
-  const { visible, risk } = summary
+  const { label, visible, current, risk } = presentToolGroup(tools, allTools, active, items.some((item) => item.type === 'skill'))
   const only = visible[0]
   // 成功脚本只有一个子步骤时，与省略包装的历史快照一样展示该行。
   if (items.length === 1 && first?.type === 'tool' && visible.length === 1 && only &&
@@ -70,18 +69,18 @@ const ProcessGroup = memo(function ProcessGroup({ items, allTools, skillReads, a
     return <ToolExecutionItem tool={only} skillName={skillReads.get(only.toolCallId)} active={active} />
   }
   const renderedCalls = new Set<string>()
-  return <Trace label={summary.label} icon={BookOpen} open={open} onOpenChange={setOpen}
-    running={Boolean(summary.current && summary.current.status !== 'waiting_approval')}
-    tone={risk === 'failed' ? 'error' : risk || summary.waiting ? 'warning' : undefined}
+  const hasTools = visible.length > 0
+  return <Trace label={label} icon={hasTools ? Activity : BookOpen} compact={hasTools} open={open} onOpenChange={setOpen}
+    running={current?.status === 'running'}
+    tone={risk === 'failed' ? 'error' : risk || current?.status === 'waiting_approval' ? 'warning' : undefined}
     trailing={<>
-      {visible.length > 0 && <span className="shrink-0 whitespace-nowrap tabular-nums">{visible.length} 次调用</span>}
-      {summary.waiting && summary.current?.status !== 'waiting_approval' && <span className="shrink-0 text-warning">待审批</span>}
       {risk && <span className={risk === 'failed' ? 'shrink-0 text-destructive' : 'shrink-0 text-warning'}>
         {risk === 'unknown' ? '结果未知' : '有失败'}
       </span>}
-      {!open && summary.current?.status === 'running' && <ToolDuration key={summary.current.toolCallId} tool={summary.current} active={active} />}
+      {!open && current?.status === 'running' && <ToolDuration key={current.toolCallId} tool={current} active={active} />}
     </>}>
     {open && <ScrollFade className="mt-1 max-h-80 border-l border-border/70 pl-3" contentClassName="space-y-0.5">
+      {hasTools && <p className="px-2 py-1 text-[11px] tabular-nums">{visible.length} 次调用</p>}
       {items.map((item) => {
         if (item.type === 'reasoning') return <ReasoningTrace key={item.id} text={item.text} />
         if (item.type === 'skill') return <LoadedSkillTrace key={item.id} name={item.name} />
@@ -226,7 +225,8 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
   const containsSteering = userMessages.length > 1 || Boolean(run.planImplementation)
   const inlineUsers = containsSteering ? new Set(view.blocks.flatMap((block) => block.type === 'user' ? [block.messageId] : [])) : null
   const users = inlineUsers ? userMessages.filter((message) => !inlineUsers.has(message.id)) : userMessages
-  const isGenerating = run.status === 'pending' || run.status === 'running' || run.status === 'cancelling'
+  const { status } = run
+  const isGenerating = status === 'pending' || status === 'running' || status === 'cancelling'
   const source = origin?.kind === 'web' ? `Web · ${origin.operatorId}` : origin?.kind === 'local' ? 'Web' : origin?.kind === 'channel'
     ? `${origin.channelType} · ${origin.accountId} · ${origin.peer.kind}:${origin.peer.id}` : null
   const terminal = isRunTerminalStatus(run.status)
@@ -290,7 +290,7 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
         {planChanges.map((change) => <RunPlanCard key={change.plan.id} change={change}
           onPreview={() => onOpenFile(change.plan.href, run)}
           onImplement={onImplementPlan ? () => onImplementPlan(change.plan.id, run) : undefined} />)}
-        {isGenerating && !hasReply && <ReplyProgress />}
+        {isGenerating && <RunReplyProgress status={status} startedAt={view.executionStartedAt ?? run.createdAt} />}
         {terminal && (hasReply || view.interruptedText?.trim()) &&
           <button type="button" onClick={() => void copy()} onMouseLeave={() => setCopied(false)}
             className="flex items-center gap-1.5 rounded-full px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer disabled:opacity-50">

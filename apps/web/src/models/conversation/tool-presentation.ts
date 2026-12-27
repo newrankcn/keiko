@@ -150,41 +150,21 @@ export function presentTool(tool: ConversationToolView, active: boolean, childre
     target: firstTarget ? `${firstTarget}${unique.length > 1 ? ` 等 ${unique.length} 项` : ''}` : null }
 }
 
-/** 已完成动作只统计真实成功的调用；独立技能事件不冒充工具调用。 */
-function completedActions(calls: readonly ConversationToolView[], skillReads: ReadonlyMap<string, string>, loadedSkills: number): string {
-  const counts = new Map<string, number>()
-  for (const call of calls) {
-    if (call.status !== 'succeeded' || getToolRisk([call])) continue
-    const action = skillReads.has(call.toolCallId) ? 'skill'
-      : call.name === 'bash' || call.name === 'powershell' ? 'command'
-      : call.name === 'codemode' ? '已运行脚本' : kindOf(call).completed
-    counts.set(action, (counts.get(action) ?? 0) + 1)
-  }
-  const actions = [...counts].map(([action, count]) => {
-    if (action === 'skill') return count === 1 ? '读取了技能' : `读取了 ${count} 个技能`
-    if (action === 'command') return `运行了 ${count} 条命令`
-    return count === 1 ? action : `${action} ×${count}`
-  })
-  if (loadedSkills > 0) actions.push(loadedSkills === 1 ? '加载了技能' : `加载了 ${loadedSkills} 个技能`)
-  return actions.join('，')
-}
-
-/** 优先显示正在进行或等待审批的步骤；次数按实际展示的工具去重。 */
-export function presentToolGroup(tools: readonly ConversationToolView[], all: readonly ConversationToolView[], active: boolean,
-  skillReads: ReadonlyMap<string, string>, loadedSkills: number) {
+/** 折叠过程优先展示需要回应或正在执行的真实调用；无当前步骤时保留中性的记录入口。 */
+export function presentToolGroup(tools: readonly ConversationToolView[], all: readonly ConversationToolView[], active: boolean, hasLoadedSkills = false) {
   const calls = collectToolCalls(tools, all)
   const visible = filterVisibleToolCalls(calls)
-  const current = active ? visible.filter((tool) => tool.status === 'running').at(-1)
-    ?? visible.filter((tool) => tool.status === 'waiting_approval').at(-1)
-    ?? visible.filter((tool) => tool.status === 'pending').at(-1) : undefined
-  const presentation = current ? presentTool(current, true) : undefined
+  const current = active ? calls.filter((tool) => tool.status === 'waiting_approval').at(-1)
+    ?? calls.filter((tool) => tool.status === 'waiting_input').at(-1)
+    ?? visible.filter((tool) => tool.status === 'running').at(-1)
+    ?? visible.filter((tool) => tool.status === 'pending').at(-1)
+    // 子调用之间若脚本本身仍在运行，可以展示脚本状态，但不增加详情条数。
+    ?? calls.filter((tool) => tool.status === 'running').at(-1) : undefined
   return {
-    label: presentation ? [presentation.label, presentation.target].filter(Boolean).join(' ')
-      : completedActions(visible, skillReads, loadedSkills) || (visible.length ? '工具调用' : '思考摘要'),
+    label: current ? presentTool(current, true).label : visible.length ? '工具记录' : hasLoadedSkills ? '过程记录' : '思考摘要',
     visible,
     current,
     risk: getToolRisk(visible),
-    waiting: active && calls.some((tool) => tool.status === 'waiting_approval'),
   }
 }
 
