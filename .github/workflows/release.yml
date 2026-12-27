@@ -288,7 +288,7 @@ jobs:
           restore-keys: |
             keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-
 
-      - name: Build macOS Electron desktop installers (arm64 & x64)
+      - name: Build macOS Electron desktop installer (arm64)
         env:
           CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
@@ -297,7 +297,6 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           pnpm release:desktop --target darwin-arm64 --channel "${{ needs.build-core.outputs.channel }}"
-          pnpm release:desktop --target darwin-x64 --channel "${{ needs.build-core.outputs.channel }}"
 
       - name: Upload macOS desktop outputs
         uses: actions/upload-artifact@v7

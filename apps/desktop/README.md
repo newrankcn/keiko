@@ -1,6 +1,6 @@
 # Keiko Desktop（Electron 跨平台桌面客户端）
 
-`@keiko/desktop` 是基于 **Electron + TypeScript + electron-vite + electron-builder + electron-updater** 构建的独立桌面应用，覆盖 macOS（`arm64` / `x64`）与 Windows（`x64` / `arm64`）。
+`@keiko/desktop` 是基于 **Electron + TypeScript + electron-vite + electron-builder + electron-updater** 构建的独立桌面应用，覆盖 macOS（`arm64`）与 Windows（`x64` / `arm64`）。
 
 ## 架构要点
 
@@ -28,7 +28,6 @@ pnpm build
 
 # 2. 在对应平台构建桌面安装包（自动按需补齐目标服务包）
 pnpm release:desktop --target darwin-arm64
-pnpm release:desktop --target darwin-x64
 pnpm release:desktop --target win32-x64
 ```
 

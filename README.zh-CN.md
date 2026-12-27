@@ -39,7 +39,6 @@ Keiko 支持 **macOS**、**Windows** 与 **Linux (glibc)**（均支持 `x64` 与
 | 平台 | 目标目录（`<target>`） | 安装包文件名（`<filename>`） | 安装方式 |
 | --- | --- | --- | --- |
 | macOS（Apple Silicon） | `darwin-arm64` | `Keiko-<version>-darwin-arm64.dmg` | 打开 `.dmg` 并将 `Keiko.app` 拖入「应用程序」 |
-| macOS（Intel） | `darwin-x64` | `Keiko-<version>-darwin-x64.dmg` | 打开 `.dmg` 并将 `Keiko.app` 拖入「应用程序」 |
 | Windows（x64） | `win32-x64` | `Keiko-<version>-win32-x64-setup.exe` | 双击运行当前用户安装程序 |
 | Windows（ARM64） | `win32-arm64` | `Keiko-<version>-win32-arm64-setup.exe` | 双击运行当前用户安装程序 |
 

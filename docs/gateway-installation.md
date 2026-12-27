@@ -104,7 +104,6 @@ keiko uninstall --scope system --json
 | 平台 | `<target>` | 安装包文件名（`<filename>`） |
 | --- | --- | --- |
 | macOS（Apple Silicon） | `darwin-arm64` | `Keiko-<version>-darwin-arm64.dmg` |
-| macOS（Intel） | `darwin-x64` | `Keiko-<version>-darwin-x64.dmg` |
 | Windows（x64） | `win32-x64` | `Keiko-<version>-win32-x64-setup.exe` |
 | Windows（ARM64） | `win32-arm64` | `Keiko-<version>-win32-arm64-setup.exe` |
 

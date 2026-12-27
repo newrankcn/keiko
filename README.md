@@ -39,7 +39,6 @@ Download the desktop installer for your platform (no local Node.js or terminal s
 | Platform | Target (`<target>`) | Installer (`<filename>`) | How to Install |
 | --- | --- | --- | --- |
 | macOS (Apple Silicon) | `darwin-arm64` | `Keiko-<version>-darwin-arm64.dmg` | Open the `.dmg` and drag `Keiko.app` into **Applications** |
-| macOS (Intel) | `darwin-x64` | `Keiko-<version>-darwin-x64.dmg` | Open the `.dmg` and drag `Keiko.app` into **Applications** |
 | Windows (x64) | `win32-x64` | `Keiko-<version>-win32-x64-setup.exe` | Run the per-user installer |
 | Windows (ARM64) | `win32-arm64` | `Keiko-<version>-win32-arm64-setup.exe` | Run the per-user installer |
 
