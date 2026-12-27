@@ -1139,10 +1139,13 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     promotingDraft || conversation.isLoading ||
     Boolean(currentSession && currentSessionCapabilities === undefined) ||
     Boolean(sessionId && !currentSession && !hasLoadedSessions)
+  // 受理回执先于正式快照时可显示「准备中」，但只展示当前标题对应的会话状态。
+  const headerRunStatus: RunStatus | undefined = activeRun && activeRun.sessionId === activeSessionId ? activeRun.status
+    : submission.pending?.runId && submission.pending.sessionId === activeSessionId ? 'pending' : undefined
   const header = <ConversationHeader isNarrow={isNarrow} onOpenSidebar={() => setSessionDrawerOpen(true)}
-    currentSession={currentSession} activeRun={activeRun} effectiveProject={effectiveProject} onRename={handleRenameSession}
+    currentSession={currentSession} runStatus={headerRunStatus} effectiveProject={effectiveProject} onRename={handleRenameSession}
     handleResumeRun={handleResumeRun} isGatewayHealthy={isGatewayHealthy} prepareGatewayAndInitialize={prepareGatewayAndInitialize}
-    isRunActive={isRunActive} contextWindow={modelProviders.flatMap((provider) => provider.models
+    contextWindow={modelProviders.flatMap((provider) => provider.models
       .filter((model) => `${provider.id}/${model.id}` === effectiveModelId))[0]?.contextWindow}
     handleRefreshGateway={handleRefreshGateway} isRefreshing={isRefreshing}
     onOpenPlans={() => setPlansSessionId(currentSession?.id ?? null)}
