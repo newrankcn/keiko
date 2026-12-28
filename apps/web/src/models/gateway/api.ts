@@ -83,6 +83,8 @@ import type {
   BackupRestoreApplyInput,
   ListSystemDirectoriesInput,
   SystemDirectoryList,
+  CreateSystemDirectoryInput,
+  CreateSystemDirectoryResult,
   ListDirectoryInput,
   DirectoryListing,
   FileSearchInput,
@@ -1116,6 +1118,11 @@ export function cancelPendingBackupRestore(): Promise<BackupStatusResponse> {
 /** 浏览 Gateway 所在机器的文件夹，远程部署时路径属于服务器。 */
 export function listSystemDirectories(input: ListSystemDirectoriesInput = {}, signal?: AbortSignal): Promise<SystemDirectoryList> {
   return gatewayClient.listSystemDirectories(input, signal)
+}
+
+/** 在 Gateway 所在机器的已存在目录内新建单个文件夹，返回校验后的真实路径。 */
+export function createSystemDirectory(input: CreateSystemDirectoryInput): Promise<CreateSystemDirectoryResult> {
+  return gatewayClient.createSystemDirectory(input)
 }
 
 /** 懒加载列出单个目录下的直属条目（目录、文件、只读符号链接）。 */

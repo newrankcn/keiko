@@ -285,6 +285,25 @@ export interface SystemDirectoryList {
   truncated: boolean
 }
 
+/**
+ * 在已存在的宿主目录内新建单个直属文件夹；沿用浏览时的权限上下文与敏感目录排除。
+ * 只创建一层，不递归、不覆盖已有条目，也不会因此授予工具权限。
+ */
+export interface CreateSystemDirectoryInput extends DirectoryAccessContext {
+  /** 父目录的宿主绝对路径，必须已存在。 */
+  path: string
+  /** 单个文件夹名称：不含路径分隔符与控制字符，最长 255 个字符。 */
+  name: string
+  /** 仅会话目录选择携带；sessionId/permissionMode 必须与 agentId 一同提供。 */
+  agentId?: string
+}
+
+/** 新建文件夹的结果；path 为创建后重新校验的真实绝对路径，可直接用于后续浏览与选择。 */
+export interface CreateSystemDirectoryResult {
+  name: string
+  path: string
+}
+
 /** 文件引用候选只包含路径元数据，选中不会读取正文或扩大工具授权。 */
 export interface FileMentionEntry {
   name: string

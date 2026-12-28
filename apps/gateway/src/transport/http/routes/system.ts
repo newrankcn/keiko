@@ -10,7 +10,7 @@ import type { WebUpdateService } from '../../../infrastructure/web-update-servic
 import { parseRestartRequest, type GatewayRestartService } from '../../../infrastructure/gateway-restart.js'
 import { readGitStatus } from '../../../infrastructure/git-status.js'
 import { pickDirectoryNative } from '../../../infrastructure/native-directory-picker.js'
-import { listSystemDirectories } from '../../../infrastructure/system-directories.js'
+import { createSystemDirectory, listSystemDirectories } from '../../../infrastructure/system-directories.js'
 import { listFileMentions } from '../../../infrastructure/file-mentions.js'
 import { readFilePreview } from '../../../infrastructure/file-preview.js'
 import { resolveDirectoryAccessMode } from '../directory-access.js'
@@ -110,6 +110,22 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
     }
   })
 
+  /** 目录浏览与新建共用同一权限上下文；省略 agentId 时固定按 Auto access 校验。 */
+  const resolveSystemDirectoryMode = async (
+    request: FastifyRequest,
+    context: { agentId?: unknown; sessionId?: unknown; permissionMode?: unknown },
+  ): Promise<AccessMode> => {
+    if (typeof context.agentId !== 'string') return 'auto'
+    const agentId = normalizeAgentId(context.agentId)
+    const agent = dependencies.agents?.get(agentId) ??
+      (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
+    if (!agent) throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
+    return resolveDirectoryAccessMode(agent, dependencies.store, context, {
+      principal: request.authPrincipal,
+      enforcePrincipal: true,
+    })
+  }
+
   // Web 目录选择直接浏览宿主文件夹，无需服务器具备图形桌面。
   app.get('/v1/system/directories', { config: { authenticatedOnly: true } }, async (request: FastifyRequest, reply) => {
     reply.header('Cache-Control', 'no-store')
@@ -121,18 +137,28 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
     ) {
       throw Object.assign(new Error('path 必须为有效绝对路径，权限上下文须同时提供 agentId。'), { code: 'INVALID_ARGUMENTS' })
     }
-    let mode: AccessMode = 'auto'
-    if (typeof query.agentId === 'string') {
-      const agentId = normalizeAgentId(query.agentId)
-      const agent = dependencies.agents?.get(agentId) ??
-        (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
-      if (!agent) throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
-      mode = await resolveDirectoryAccessMode(agent, dependencies.store, query, {
-        principal: request.authPrincipal,
-        enforcePrincipal: true,
-      })
-    }
+    const mode = await resolveSystemDirectoryMode(request, query)
     return listSystemDirectories(dependencies.workspaceService, typeof query.path === 'string' ? query.path : homedir(), mode)
+  })
+
+  // 在已存在的宿主目录内新建单个直属文件夹；写入需要写权限，只读账号仅可浏览。
+  app.post('/v1/system/directories', { config: { requiredPermission: ['chat:write', 'project:write', 'agent:manage'] } }, async (request: FastifyRequest, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    const raw = request.body
+    const body = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>
+    const { path: parent, name, agentId, sessionId, permissionMode } = body
+    if (
+      Object.keys(body).some((key) => !['path', 'name', 'agentId', 'sessionId', 'permissionMode'].includes(key)) ||
+      typeof parent !== 'string' || !parent.trim() || parent.length > 8192 || parent.includes('\0') ||
+      typeof name !== 'string' || !name || name.length > 255 ||
+      (agentId !== undefined && (typeof agentId !== 'string' || !agentId.trim())) ||
+      (agentId === undefined && (sessionId !== undefined || permissionMode !== undefined))
+    ) {
+      throw Object.assign(new Error('path 与 name 必须有效，权限上下文须同时提供 agentId。'), { code: 'INVALID_ARGUMENTS' })
+    }
+    const mode = await resolveSystemDirectoryMode(request, { agentId, sessionId, permissionMode })
+    const created = await createSystemDirectory(dependencies.workspaceService, parent, name, mode)
+    return reply.status(201).send(created)
   })
 
   app.post('/v1/system/pick-directory', { config: { requiredPermission: ['chat:write', 'project:write', 'agent:manage'] } }, async (request: FastifyRequest) => {

@@ -92,6 +92,8 @@ import type {
   FileMentionList,
   ListSystemDirectoriesInput,
   SystemDirectoryList,
+  CreateSystemDirectoryInput,
+  CreateSystemDirectoryResult,
   DirectoryAccessContext,
   FilePreview,
   ListDirectoryInput,
@@ -1781,6 +1783,15 @@ export class KeikoGatewayClient {
     if (input.sessionId !== undefined) query.set('sessionId', input.sessionId)
     if (input.permissionMode != null) query.set('permissionMode', input.permissionMode)
     return this.request(`/v1/system/directories?${query.toString()}`, { signal })
+  }
+
+  /** 在 Gateway 宿主已存在的目录内新建单个直属文件夹；不递归、不覆盖已有条目。 */
+  async createSystemDirectory(input: CreateSystemDirectoryInput): Promise<CreateSystemDirectoryResult> {
+    const body: Record<string, string> = { path: input.path, name: input.name }
+    if (input.agentId !== undefined) body.agentId = input.agentId
+    if (input.sessionId !== undefined) body.sessionId = input.sessionId
+    if (input.permissionMode != null) body.permissionMode = input.permissionMode
+    return this.request('/v1/system/directories', { method: 'POST', body: JSON.stringify(body) })
   }
 
   /** 在 Gateway 宿主弹出原生目录窗口；仅适用于具备交互式桌面的本机连接。 */
