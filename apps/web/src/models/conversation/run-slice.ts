@@ -125,6 +125,8 @@ export const EMPTY_RUN_STATE = {
   conversationSessionId: null as string | null,
   conversationRuns: [] as readonly ConversationRunView[],
   conversationCursor: null as string | null,
+  conversationPrevCursor: null as string | null,
+  conversationIsLatestPage: true,
   contextUsage: null as ConversationContextUsage | null,
   performance: null as SessionPerformance | null,
   currentTaskGroup: null as SessionTaskGroup | null,
@@ -133,11 +135,17 @@ export const EMPTY_RUN_STATE = {
   pendingQuestion: null as RunQuestion | null,
 }
 
+export type ConversationSnapshotMergeMode = boolean | 'replace' | 'prepend' | 'append'
+
 /** 正式快照与 SSE 共用的对话状态；展示过程不能反向驱动执行器。 */
 export interface RunSlice {
   conversationSessionId: string | null
   conversationRuns: readonly ConversationRunView[]
   conversationCursor: string | null
+  /** 向更新方向翻页游标；仅在定位历史轮次窗口且尚未抵达最新页时非空。 */
+  conversationPrevCursor: string | null
+  /** 当前展示窗口是否已包含会话最新一页；历史定位窗口为 false，此时屏蔽尾部实时追加。 */
+  conversationIsLatestPage: boolean
   contextUsage: ConversationContextUsage | null
   performance: SessionPerformance | null
   currentTaskGroup: SessionTaskGroup | null
@@ -145,8 +153,8 @@ export interface RunSlice {
   pendingApproval: Approval | null
   pendingQuestion: RunQuestion | null
   resetRunState: () => void
-  /** 最新页刷新保留已加载历史，并重放快照读取期间到达的新事件。 */
-  applyConversationSnapshot: (snapshot: ConversationSnapshotResponse, replay?: readonly RunEvent[], prepend?: boolean) => void
+  /** 最新页刷新保留已加载历史，并重放快照读取期间到达的新事件；支持向更早/更新双向分页与锚点替换。 */
+  applyConversationSnapshot: (snapshot: ConversationSnapshotResponse, replay?: readonly RunEvent[], mode?: ConversationSnapshotMergeMode) => void
   /** 只更新当前会话的统计数字，配置窗口仍以最新对话快照为准。 */
   applySessionModelStatistics: (statistics: SessionModelStatisticsResponse) => void
   /** 按顺序批量归并已提交事件，一个动画帧只通知一次订阅方。 */
@@ -164,15 +172,20 @@ function executionState(views: readonly ConversationRunView[]) {
 export const createRunSlice: StateCreator<AppStore, [], [], RunSlice> = (set) => ({
   ...EMPTY_RUN_STATE,
   resetRunState: () => set({ ...EMPTY_RUN_STATE }),
-  applyConversationSnapshot: (snapshot, replay = [], prepend = false) => set((state) => {
+  applyConversationSnapshot: (snapshot, replay = [], mode: ConversationSnapshotMergeMode = false) => set((state) => {
     if (state.currentSessionId !== snapshot.sessionId) return state
+    const mergeKind: 'default' | 'replace' | 'prepend' | 'append' =
+      mode === true ? 'prepend' : mode === false ? 'default' : mode
+    const prepend = mergeKind === 'prepend'
+    const append = mergeKind === 'append'
+    const replaceWindow = mergeKind === 'replace' || snapshot.isLatestPage === false && mergeKind === 'default'
     const sameSession = state.conversationSessionId === snapshot.sessionId
-    const previous = sameSession ? state.conversationRuns : []
+    const previous = sameSession && !replaceWindow ? state.conversationRuns : []
     const byId = new Map(previous.map((view) => [view.run.id, view]))
     for (const incoming of snapshot.runs) {
       serverProjectedViews.add(incoming)
       const prior = byId.get(incoming.run.id)
-      if (prepend && prior) continue
+      if ((prepend || append) && prior) continue
       // 未改变的历史保持引用，流式刷新不触发整页 Markdown 重解析。
       if (prior && isSameConversationRunView(prior, incoming)) {
         if (isRunTerminalStatus(prior.run.status)) serverProjectedViews.add(prior)
@@ -181,7 +194,7 @@ export const createRunSlice: StateCreator<AppStore, [], [], RunSlice> = (set) =>
         byId.set(incoming.run.id, incoming)
       }
     }
-    let currentTaskGroup = prepend && sameSession ? state.currentTaskGroup : (snapshot.currentTaskGroup ?? null)
+    let currentTaskGroup = (prepend || append) && sameSession ? state.currentTaskGroup : (snapshot.currentTaskGroup ?? null)
     for (const event of replay) {
       const view = byId.get(event.runId)
       if (!view) continue
@@ -199,23 +212,34 @@ export const createRunSlice: StateCreator<AppStore, [], [], RunSlice> = (set) =>
     const hasOlder = oldest && previous.some((view) => view.run.createdAt < oldest.createdAt ||
       (view.run.createdAt === oldest.createdAt && view.run.id < oldest.id))
     const overlaps = snapshot.runs.some((view) => previous.some((prior) => prior.run.id === view.run.id))
-    const sameSessionHistory = sameSession && prepend
-    const keepStatistics = sameSession && (prepend || snapshot.statisticsIncluded === false)
+    const sameSessionHistory = sameSession && (prepend || append)
+    const keepStatistics = sameSession && (prepend || append || snapshot.statisticsIncluded === false)
     let contextUsage: ConversationContextUsage | null = snapshot.contextUsage ?? null
     if (sameSessionHistory) contextUsage = state.contextUsage
     else if (keepStatistics && state.contextUsage) {
       contextUsage = !contextUsage || state.contextUsage.contextWindow === contextUsage.contextWindow
         ? state.contextUsage : { ...state.contextUsage, contextWindow: contextUsage.contextWindow }
     }
+    const nextIsLatestPage = prepend
+      ? (sameSession ? state.conversationIsLatestPage : (snapshot.isLatestPage ?? true))
+      : (snapshot.isLatestPage ?? (snapshot.prevCursor == null))
+    const nextPrevCursor = prepend
+      ? (sameSession ? state.conversationPrevCursor : (snapshot.prevCursor ?? null))
+      : (snapshot.prevCursor ?? null)
+    const nextOlderCursor = append
+      ? (sameSession ? state.conversationCursor : snapshot.nextCursor)
+      : (replaceWindow || prepend || !hasOlder || !overlaps ? snapshot.nextCursor : state.conversationCursor)
     return { conversationSessionId: snapshot.sessionId, conversationRuns: views,
-      ...(snapshot.mode !== undefined && !prepend ? {
+      ...(snapshot.mode !== undefined && !prepend && !append ? {
         sessions: state.sessions.map((session) => session.id === snapshot.sessionId && session.mode !== snapshot.mode
           ? { ...session, mode: snapshot.mode } : session),
       } : {}),
       contextUsage,
       performance: keepStatistics ? state.performance : snapshot.performance ?? null,
       currentTaskGroup,
-      conversationCursor: prepend || !hasOlder || !overlaps ? snapshot.nextCursor : state.conversationCursor,
+      conversationCursor: nextOlderCursor,
+      conversationPrevCursor: nextPrevCursor,
+      conversationIsLatestPage: nextIsLatestPage,
       ...executionState(views) }
   }),
   applySessionModelStatistics: (statistics) => set((state) => {

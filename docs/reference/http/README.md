@@ -107,6 +107,7 @@ HTTP 状态继续表示请求结果：创建为 201、异步受理为 202，异�
 | [**`approvals.md`**](./approvals.md) | 人工审批介入 (Human-in-the-loop) | • `POST /v1/approvals/:approvalId/decision`：提交批准/拒绝决定、一次性保险库安全输入并异步唤醒驱动 |
 | [**`vault.md`**](./vault.md) | 实例级密码保险库 | • `GET /v1/vault`：状态与非敏感记录元数据<br/>• `POST /v1/vault/initialize`：初始化<br/>• `POST /v1/vault/unlock`、`POST /v1/vault/lock`：解锁与锁定<br/>• `POST /v1/vault/password`：修改口令 |
 | [**`backups.md`**](./backups.md) | 数据备份与恢复 | • `GET /v1/system/backups/status`：按项范围、待重启状态与恢复结果<br/>• `POST /v1/system/backups/export`：选择范围与口令加密<br/>• `/v1/system/backups/restore/*`：分片上传、口令预检、提交与撤销 |
+| [**`automations.md`**](./automations.md) | 自动化规则与定时调度 | • `GET/POST /v1/automations`、`GET/PATCH/DELETE /v1/automations/:automationId`：规则管理<br/>• `POST .../enable` / `pause` / `archive` / `run-now`、`GET .../logs`、`POST .../logs/:logId/stop`<br/>• `POST /v1/automations/preview-schedule`、`POST /v1/automations/optimize-draft` |
 
 ---
 

@@ -47,7 +47,8 @@ function ConversationHeaderStatus({ runStatus, isGatewayHealthy, onReconnect, on
 export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, runStatus, effectiveProject, onRename,
   handleResumeRun, isGatewayHealthy, prepareGatewayAndInitialize, contextWindow,
   fileManagerAvailable, gitAvailable, browserAvailable, terminalOpen, onToggleTerminal,
-  rightSidebarOpen, rightSidebarDocked = false, activeBuiltinPage, onToggleBuiltinTab, onToggleDetails }: {
+  rightSidebarOpen, rightSidebarDocked = false, activeBuiltinPage, onToggleBuiltinTab, onToggleDetails,
+  isAutomation = false }: {
   isNarrow: boolean; onOpenSidebar: () => void; currentSession: Session | null; runStatus?: RunStatus; effectiveProject?: Project
   onRename: (id: string, title: string | null) => Promise<void>; handleResumeRun: () => void
   isGatewayHealthy: boolean; prepareGatewayAndInitialize: () => void; contextWindow?: number
@@ -56,6 +57,7 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ru
   terminalOpen: boolean; onToggleTerminal?: () => void
   rightSidebarOpen: boolean; rightSidebarDocked?: boolean; activeBuiltinPage: BuiltinSidebarPageId | null
   onToggleBuiltinTab: (pageId: BuiltinSidebarPageId) => void; onToggleDetails: () => void
+  isAutomation?: boolean
 }) {
   const [isEditingTitle, setIsEditingTitle] = useState(false)
   const [editedTitle, setEditedTitle] = useState('')
@@ -132,9 +134,9 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ru
           ) : (
             <div className="flex items-center gap-1.5 min-w-0">
               <span
-                className="text-[14px] font-semibold text-foreground truncate cursor-pointer hover:text-foreground/80 transition-colors"
-                title="点击重命名会话"
-                onClick={() => {
+                className={`text-[14px] font-semibold text-foreground truncate ${isAutomation ? '' : 'cursor-pointer hover:text-foreground/80 transition-colors'}`}
+                title={isAutomation ? getSessionDisplayTitle(currentSession) : '点击重命名会话'}
+                onClick={isAutomation ? undefined : () => {
                   setEditedTitle(currentSession.title || '')
                   setIsEditingTitle(true)
                 }}
@@ -152,18 +154,20 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ru
                   </Badge>
                 ) : null
               })()}
-              <IconButton
-                aria-label="重命名会话"
-                tooltip="重命名会话"
-                size="icon-sm"
-                className="h-6 w-6 opacity-0 group-hover/title:opacity-100 transition-opacity text-muted-foreground hover:text-foreground"
-                onClick={() => {
-                  setEditedTitle(currentSession.title || '')
-                  setIsEditingTitle(true)
-                }}
-              >
-                <Pencil className="h-3 w-3" />
-              </IconButton>
+              {!isAutomation && (
+                <IconButton
+                  aria-label="重命名会话"
+                  tooltip="重命名会话"
+                  size="icon-sm"
+                  className="h-6 w-6 opacity-0 group-hover/title:opacity-100 transition-opacity text-muted-foreground hover:text-foreground"
+                  onClick={() => {
+                    setEditedTitle(currentSession.title || '')
+                    setIsEditingTitle(true)
+                  }}
+                >
+                  <Pencil className="h-3 w-3" />
+                </IconButton>
+              )}
             </div>
           )}
         </div>

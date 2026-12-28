@@ -39,8 +39,12 @@ interface MessageTimelineProps {
   pendingInput: PendingConversationInput | null
   isLoading: boolean
   isLoadingHistory: boolean
+  isLoadingNewer?: boolean
   loadingError: string | null
+  anchorRunId?: string | null
   onLoadHistory: () => Promise<void>
+  onLoadNewer?: () => Promise<void>
+  onJumpToLatest?: () => Promise<void>
   onRetry: () => void
   onApprovalResolved: () => void
   onOpenFile: (href: string, run: Run) => void
@@ -89,6 +93,7 @@ const TimelineRunItem = memo(function TimelineRunItem({
   onOpenFileChange,
   onImplementPlan,
   editDisabled,
+  highlighted,
   onContinue,
   onResend,
 }: {
@@ -104,6 +109,7 @@ const TimelineRunItem = memo(function TimelineRunItem({
   onOpenFileChange: (path: string, views: readonly ConversationRunView[]) => void
   onImplementPlan?: MessageTimelineProps['onImplementPlan']
   editDisabled: boolean
+  highlighted?: boolean
   onContinue?: (run: Run) => Promise<boolean>
   onResend?: (run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) => Promise<boolean>
 }) {
@@ -135,6 +141,7 @@ const TimelineRunItem = memo(function TimelineRunItem({
           onOpenFileChange={onOpenFileChange}
           onImplementPlan={onImplementPlan}
           editDisabled={editDisabled}
+          highlighted={highlighted}
           onContinue={onContinue}
           onResend={onResend}
         />
@@ -146,12 +153,14 @@ const TimelineRunItem = memo(function TimelineRunItem({
 })
 
 /** 对话细粒度订阅执行快照；自动吸底、上滚脱离、历史前插与视口窗口化由同一滚动容器协作处理。 */
-export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftKey, promotingSessionId, pendingInput, isLoading, isLoadingHistory, loadingError,
-  replies, replyTargets, onReplyTo, onLoadHistory, onRetry, onApprovalResolved, onOpenFile, onOpenFileChange, onImplementPlan,
+export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftKey, promotingSessionId, pendingInput, isLoading, isLoadingHistory, isLoadingNewer = false, loadingError, anchorRunId,
+  replies, replyTargets, onReplyTo, onLoadHistory, onLoadNewer, onJumpToLatest, onRetry, onApprovalResolved, onOpenFile, onOpenFileChange, onImplementPlan,
   currentAgent, hideApproval, canEditMessages, onAddReference, onRetrySend, onResend, onContinue }: MessageTimelineProps) {
   const storedSessionId = useStore(appStore, (state) => state.conversationSessionId)
   const runs = useStore(appStore, (state) => state.conversationSessionId === sessionId ? state.conversationRuns : EMPTY_RUNS)
   const cursor = useStore(appStore, (state) => state.conversationCursor)
+  const prevCursor = useStore(appStore, (state) => state.conversationPrevCursor)
+  const isLatestPage = useStore(appStore, (state) => state.conversationIsLatestPage)
   const messages = useStore(promptDraftStore, (state) => state.localMessages[draftKey] ?? NO_LOCAL_CONVERSATION_MESSAGES)
   const promoted = useStore(promptDraftStore, (state) => {
     // 新会话创建后，路由提交前仍在原时间线展示同一条气泡。
@@ -173,6 +182,23 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
   const deliveryByRun = useMemo(() => new Map(replies?.map((item) => [item.runId, item] as const)), [replies])
   const viewport = useRef<HTMLDivElement>(null)
   const { renderWindow, attachViewport, pinnedIds } = useConversationRenderWindow(viewport, rows)
+  const scrolledAnchorRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!anchorRunId || storedSessionId !== sessionId || isLoading) return
+    const key = `${sessionId}:${anchorRunId}`
+    if (scrolledAnchorRef.current === key) return
+    if (!runs.some((view) => view.run.id === anchorRunId)) return
+    const timer = window.setTimeout(() => {
+      const container = viewport.current
+      if (!container) return
+      const target = container.querySelector<HTMLElement>(`[data-conversation-run="${CSS.escape(anchorRunId)}"]`)
+      if (target) {
+        scrolledAnchorRef.current = key
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
+    }, 60)
+    return () => window.clearTimeout(timer)
+  }, [anchorRunId, isLoading, runs, sessionId, storedSessionId])
   const agentName = currentAgent?.name || currentAgent?.id || 'Keiko'
   const editableRun = canEditMessages && runs.every((view) => isRunTerminalStatus(view.run.status)) ? runs.at(-1) : undefined
   const interactionsDisabled = isLoading || Boolean(loadingError) || Boolean(pendingInput)
@@ -186,7 +212,7 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
   }, [awaitingInitialLoad])
 
   return (
-    <MessageScrollerProvider autoScroll defaultScrollPosition="end" scrollEdgeThreshold={48}>
+    <MessageScrollerProvider autoScroll={isLatestPage && !anchorRunId} defaultScrollPosition={anchorRunId ? 'start' : 'end'} scrollEdgeThreshold={48}>
       <MessageScroller>
         <MessageScrollerViewport ref={attachViewport} aria-label="对话消息" preserveScrollOnPrepend className="conversation-scroll-viewport px-4 pt-6">
           <div className="mx-auto max-w-[780px] space-y-6">
@@ -213,6 +239,7 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
                     onRetry={onRetrySend} />
                 </MessageScrollerItem>
                 const { view } = row
+                const isAnchorTarget = Boolean(anchorRunId && view.run.id === anchorRunId)
                 const editable = view === editableRun && view.origin?.kind === 'local'
                 const canReply = Boolean(view.origin?.kind === 'channel' && addresses.has(replyAddress(view.origin)) && onReplyTo)
                 return (
@@ -220,7 +247,7 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
                     key={row.key}
                     row={row}
                     renderWindow={renderWindow}
-                    pinned={pinnedIds.has(row.key)}
+                    pinned={pinnedIds.has(row.key) || isAnchorTarget}
                     agentName={agentName}
                     reply={deliveryByRun.get(view.run.id) ?? view.reply}
                     onReply={canReply ? onReplyTo : undefined}
@@ -230,6 +257,7 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
                     onOpenFileChange={onOpenFileChange}
                     onImplementPlan={interactionsDisabled ? undefined : onImplementPlan}
                     editDisabled={editable || canReply ? interactionsDisabled : false}
+                    highlighted={isAnchorTarget}
                     onContinue={editable && view.run.input.trim() !== '/compact' && !isPlanModeOnlyRun(view.run) &&
                       (view.run.status === 'failed' || view.run.status === 'cancelled') ? onContinue : undefined}
                     onResend={editable && !view.run.planImplementation ? onResend : undefined}
@@ -237,6 +265,20 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
                 )
               })}
             </MessageScrollerContent>
+            {!isLatestPage && storedSessionId === sessionId && (
+              <div className="flex items-center justify-center gap-2 pb-6">
+                {prevCursor && onLoadNewer && (
+                  <Button size="sm" variant="outline" disabled={isLoadingNewer} onClick={() => void onLoadNewer().catch(() => undefined)}>
+                    {isLoadingNewer ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : '加载更新对话'}
+                  </Button>
+                )}
+                {onJumpToLatest && (
+                  <Button size="sm" variant="secondary" onClick={() => void onJumpToLatest().catch(() => undefined)}>
+                    回到最新
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
         </MessageScrollerViewport>
         <SelectionReferenceMenu rootRef={viewport} sessionId={sessionId} onAdd={onAddReference} />

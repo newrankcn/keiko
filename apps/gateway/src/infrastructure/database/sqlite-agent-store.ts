@@ -311,6 +311,7 @@ export class SqliteAgentStore {
   private withSessionChannel(session: Session): Session {
     const parts = parseSessionKey(session.sessionKey)
     if (parts.kind === 'local') return { ...session, channel: 'keiko' }
+    if (parts.kind === 'automation') return { ...session, channel: 'automation' }
     if (parts.channel) return { ...session, channel: parts.channel }
     const inbound = this.sqlite.prepare(
       'SELECT count(DISTINCT channel_type) AS count, max(channel_type) AS channel FROM channel_inbox_messages WHERE session_id = ?',
@@ -338,6 +339,9 @@ export class SqliteAgentStore {
     return this.writeTransaction((transaction) => {
       const existing = transaction.select().from(sessions).where(eq(sessions.id, id)).get()
       if (!existing) return null
+      if (parseSessionKey(existing.sessionKey).kind === 'automation') {
+        throw storageConflict('自动化专属会话配置由所属规则统一管理，不可直接修改', 'SESSION_CHANNEL_MISMATCH')
+      }
       if (expectedRevision !== undefined) {
         const expectedVersion = parsePositiveVersion(expectedRevision)
         if (expectedVersion === null || existing.version !== expectedVersion) {
@@ -375,6 +379,16 @@ export class SqliteAgentStore {
       }
       return mapSession({ ...existing, ...patch, version: nextVersion })
     })
+  }
+
+  /** 仅由自动化规则改标题时内部同步已绑定的专属会话显示标题。 */
+  syncAutomationSessionTitle(sessionId: string, title: string): void {
+    const normalized = normalizeSessionTitle(title, 120)
+    if (!normalized) return
+    this.database.update(sessions)
+      .set({ title: normalized, version: sql`${sessions.version} + 1` })
+      .where(eq(sessions.id, sessionId))
+      .run()
   }
 
   /** 条件替换兜底标题；null 保留原值，命中更新时递增 version 防止并发手动编辑静默互覆。 */
@@ -460,7 +474,8 @@ export class SqliteAgentStore {
 
   async getSessionByKey(sessionKey: SessionKey): Promise<Session | null> {
     const normalized = this.assertSessionKey(sessionKey)
-    if (parseSessionKey(normalized).kind !== 'local') {
+    const kind = parseSessionKey(normalized).kind
+    if (kind !== 'local' && kind !== 'automation') {
       return (await this.getSessionRoute(normalized))?.session ?? null
     }
     const row = this.database.select().from(sessions)
@@ -534,7 +549,8 @@ export class SqliteAgentStore {
       const base = mapSession(row)
       const parts = parseSessionKey(base.sessionKey)
       const channel = parts.kind === 'local' ? 'keiko'
-        : parts.channel ?? (row.sourceCount > 1 ? 'mixed' : row.originChannel)
+        : parts.kind === 'automation' ? 'automation'
+          : parts.channel ?? (row.sourceCount > 1 ? 'mixed' : row.originChannel)
       return {
         ...base,
         channel: channel ?? null,
@@ -554,6 +570,10 @@ export class SqliteAgentStore {
         r.updated_at AS updatedAt,
         r.result_code AS errorReason,
         s.title AS sessionTitle,
+        s.session_key AS sessionKey,
+        (SELECT json_extract(e.data, '$.automation.automationId') FROM run_events e
+          WHERE e.session_id = r.session_id AND e.run_id = r.id AND e.type = 'run.created'
+          ORDER BY e.seq ASC LIMIT 1) AS automationId,
         (SELECT a.id FROM run_approvals a
           INNER JOIN tool_invocations t ON t.id = a.tool_invocation_id
           WHERE t.run_id = r.id AND a.status = 'pending'
@@ -590,6 +610,8 @@ export class SqliteAgentStore {
       updatedAt: string
       errorReason: string | null
       sessionTitle: string | null
+      sessionKey: string
+      automationId: string | null
       approvalId: string | null
       approvalToolName: string | null
       approvalSummary: string | null
@@ -603,6 +625,7 @@ export class SqliteAgentStore {
     for (const row of rows) {
       if (this.deletions.find(row.sessionId)) continue
       const sessionTitle = normalizeSessionTitle(row.sessionTitle, 80)
+      const automationId = resolveAttentionAutomationId(row.sessionKey, row.automationId)
       if (row.status === 'waiting_approval') {
         const id = row.approvalId ? `approval:${row.approvalId}` : `approval-run:${row.runId}`
         const summary = buildApprovalSummary(row.approvalToolName, row.approvalSummary)
@@ -612,6 +635,7 @@ export class SqliteAgentStore {
           sessionId: row.sessionId,
           agentId: this.agentId,
           runId: row.runId,
+          ...(automationId ? { automationId } : {}),
           sessionTitle,
           timestamp: row.approvalCreatedAt ?? row.updatedAt,
           ...(summary ? { summary } : {}),
@@ -626,6 +650,7 @@ export class SqliteAgentStore {
           sessionId: row.sessionId,
           agentId: this.agentId,
           runId: row.runId,
+          ...(automationId ? { automationId } : {}),
           sessionTitle,
           timestamp: row.questionCreatedAt ?? row.updatedAt,
           ...(summary ? { summary } : {}),
@@ -638,6 +663,7 @@ export class SqliteAgentStore {
           sessionId: row.sessionId,
           agentId: this.agentId,
           runId: row.runId,
+          ...(automationId ? { automationId } : {}),
           sessionTitle,
           timestamp: row.updatedAt,
           ...(row.errorReason ? { summary: sanitizeNotificationText(row.errorReason, 120) } : {}),
@@ -686,7 +712,8 @@ export class SqliteAgentStore {
     return rows.map((row) => {
       const parts = parseSessionKey(row.sessionKey)
       const channel = parts.kind === 'local' ? 'keiko'
-        : parts.channel ?? (row.sourceCount > 1 ? 'mixed' : row.originChannel)
+        : parts.kind === 'automation' ? 'automation'
+          : parts.channel ?? (row.sourceCount > 1 ? 'mixed' : row.originChannel)
       return {
         id: row.id, sessionKey: row.sessionKey, agentId: row.agentId, projectId: row.projectId, workDirectory: row.workDirectory ?? null,
         title: row.title ?? null,
@@ -699,7 +726,7 @@ export class SqliteAgentStore {
         modelId: row.modelId ?? null, thinkingLevel: row.thinkingLevel ?? null,
         messageCount: row.messageCount,
         updatedAt: row.updatedAt, activeRunStatus: row.activeStatus ?? null,
-        isCurrent: parts.kind === 'local' || row.currentSessionId === row.id,
+        isCurrent: parts.kind === 'local' || parts.kind === 'automation' || row.currentSessionId === row.id,
       }
     })
   }
@@ -911,20 +938,32 @@ export class SqliteAgentStore {
         inArray(runs.status, [...ACTIVE_RUN_STATUSES]),
       )).get()
       if (active) throw storageConflict(`Session ${run.sessionId} is busy`, 'WORKSPACE_BUSY')
+      if (execution.origin.kind === 'automation') {
+        const expected = {
+          automationId: execution.origin.automationId,
+          triggerId: execution.origin.triggerId,
+          source: execution.origin.source,
+        }
+        if (!isDeepStrictEqual(data.automation, expected)) {
+          throw storageConflict('Automation Run creation event does not match execution origin', 'INVALID_ARGUMENTS')
+        }
+      } else if (data.automation !== undefined) {
+        throw storageConflict('Non-automation Run cannot carry automation origin metadata', 'INVALID_ARGUMENTS')
+      }
       if (run.planImplementation) {
         // 与创建同事务切换；忙碌、目录或其他准入失败不得提前退出计划模式。
         if (session.status !== 'active') throw storageConflict('仅活动本地会话可以实施方案', 'INVALID_ARGUMENTS')
         if (session.mode === 'plan') transaction.update(sessions).set({ mode: 'normal', version: session.version + 1 })
           .where(eq(sessions.id, run.sessionId)).run()
       } else if (params.config.sessionMode !== undefined) {
-        const planCommand = classifyInput(run.input, run.commandSpans).plan
+        const planCommand = execution.origin.kind === 'automation' ? false : classifyInput(run.input, run.commandSpans).plan
         const mode = planCommand ? 'plan' : session.mode
         if (!isSessionMode(params.config.sessionMode) || mode !== params.config.sessionMode) {
           throw storageConflict('会话工作模式已变化，请重新提交任务', 'SESSION_BUSY')
         }
         if (planCommand) transaction.update(sessions).set({ mode: 'plan' }).where(eq(sessions.id, run.sessionId)).run()
       }
-      if (userMessage && session.title === null && !isPlanModeOnlyRun(run)) {
+      if (userMessage && execution.origin.kind !== 'automation' && session.title === null && !isPlanModeOnlyRun(run)) {
         // 只为首次实际输入命名；清空已有对话的标题不会重新触发，独立 /plan 不占用首次输入。
         const contents = this.readContentIndex(run.sessionId, transaction as unknown as AgentDatabase)
         const previousInput = transaction.select().from(runs).where(and(
@@ -1330,33 +1369,111 @@ export class SqliteAgentStore {
     })
   }
 
-  /** 在一个只读事务中批量捕获历史、工具结果、审批与事件水位，避免 GET/SSE 间出现空洞与 N+1 查询。 */
-  async getConversationSnapshot(sessionId: string, before?: string, limit = 20): Promise<ConversationReadSnapshot | null> {
+  /** 在一个只读事务中批量捕获历史、工具结果、审批与事件水位；支持 before/after 双向游标与 anchorRunId 精准定位。 */
+  async getConversationSnapshot(
+    sessionId: string,
+    before?: string,
+    limit = 20,
+    options?: { after?: string; anchorRunId?: string },
+  ): Promise<ConversationReadSnapshot | null> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
       throw storageConflict('Conversation limit must be between 1 and 100', 'INVALID_ARGUMENTS')
+    }
+    const after = options?.after
+    const anchorRunId = options?.anchorRunId
+    const modeCount = Number(before !== undefined) + Number(after !== undefined) + Number(anchorRunId !== undefined)
+    if (modeCount > 1) {
+      throw storageConflict('before、after 与 anchorRunId 参数互斥，一次只能指定其一', 'INVALID_ARGUMENTS')
     }
     return this.sqlite.transaction(() => {
       const sessionRow = this.database.select().from(sessions).where(eq(sessions.id, sessionId)).get()
       if (!sessionRow) return null
       const mappedSession = mapSession(sessionRow)
       const sessionKind = parseSessionKey(sessionRow.sessionKey).kind
-      let boundary: RunRow | undefined
-      if (before !== undefined) {
+      const parseCursorBoundary = (raw: string): RunRow => {
         try {
-          if (before.length > 4096) throw new Error('Invalid cursor')
-          const cursor: unknown = JSON.parse(Buffer.from(before, 'base64url').toString('utf8'))
+          if (raw.length > 4096) throw new Error('Invalid cursor')
+          const cursor: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'))
           if (!Array.isArray(cursor) || cursor.length !== 2 || cursor[0] !== sessionId || typeof cursor[1] !== 'string') throw new Error('Invalid cursor')
-          boundary = this.database.select().from(runs).where(and(eq(runs.id, cursor[1]), eq(runs.sessionId, sessionId))).get()
-          if (!boundary) throw new Error('Invalid cursor')
+          const row = this.database.select().from(runs).where(and(eq(runs.id, cursor[1]), eq(runs.sessionId, sessionId))).get()
+          if (!row) throw new Error('Invalid cursor')
+          return row
         } catch {
           throw storageConflict('Invalid conversation cursor for this Session', 'INVALID_ARGUMENTS')
         }
       }
-      const page = this.database.select().from(runs).where(and(eq(runs.sessionId, sessionId),
-        boundary ? or(lt(runs.createdAt, boundary.createdAt), and(eq(runs.createdAt, boundary.createdAt), lt(runs.id, boundary.id))) : undefined,
-      )).orderBy(desc(runs.createdAt), desc(runs.id)).limit(limit + 1).all()
-      const hasMore = page.length > limit
-      const selected = page.slice(0, limit).reverse()
+      const encodeCursor = (runId: string) => Buffer.from(JSON.stringify([sessionId, runId])).toString('base64url')
+
+      let selected: RunRow[]
+      let hasOlder = false
+      let hasNewer = false
+
+      if (anchorRunId !== undefined) {
+        const target = this.database.select().from(runs).where(and(eq(runs.id, anchorRunId), eq(runs.sessionId, sessionId))).get()
+        if (!target) {
+          throw storageConflict(`Run not found in Session: ${anchorRunId}`, 'RUN_NOT_FOUND')
+        }
+        const olderBudget = Math.floor((limit - 1) / 2)
+        const newerBudget = limit - 1 - olderBudget
+        const olderPage = olderBudget > 0
+          ? this.database.select().from(runs).where(and(
+              eq(runs.sessionId, sessionId),
+              or(lt(runs.createdAt, target.createdAt), and(eq(runs.createdAt, target.createdAt), lt(runs.id, target.id))),
+            )).orderBy(desc(runs.createdAt), desc(runs.id)).limit(olderBudget + 1).all()
+          : []
+        const newerPage = newerBudget > 0
+          ? this.database.select().from(runs).where(and(
+              eq(runs.sessionId, sessionId),
+              or(gt(runs.createdAt, target.createdAt), and(eq(runs.createdAt, target.createdAt), gt(runs.id, target.id))),
+            )).orderBy(asc(runs.createdAt), asc(runs.id)).limit(newerBudget + 1).all()
+          : []
+        hasOlder = olderBudget > 0
+          ? olderPage.length > olderBudget
+          : Boolean(this.database.select({ id: runs.id }).from(runs).where(and(
+              eq(runs.sessionId, sessionId),
+              or(lt(runs.createdAt, target.createdAt), and(eq(runs.createdAt, target.createdAt), lt(runs.id, target.id))),
+            )).limit(1).get())
+        hasNewer = newerBudget > 0
+          ? newerPage.length > newerBudget
+          : Boolean(this.database.select({ id: runs.id }).from(runs).where(and(
+              eq(runs.sessionId, sessionId),
+              or(gt(runs.createdAt, target.createdAt), and(eq(runs.createdAt, target.createdAt), gt(runs.id, target.id))),
+            )).limit(1).get())
+        selected = [
+          ...olderPage.slice(0, olderBudget).reverse(),
+          target,
+          ...newerPage.slice(0, newerBudget),
+        ]
+      } else if (after !== undefined) {
+        const boundary = parseCursorBoundary(after)
+        const page = this.database.select().from(runs).where(and(
+          eq(runs.sessionId, sessionId),
+          or(gt(runs.createdAt, boundary.createdAt), and(eq(runs.createdAt, boundary.createdAt), gt(runs.id, boundary.id))),
+        )).orderBy(asc(runs.createdAt), asc(runs.id)).limit(limit + 1).all()
+        hasNewer = page.length > limit
+        selected = page.slice(0, limit)
+        const first = selected[0]
+        hasOlder = first
+          ? Boolean(this.database.select({ id: runs.id }).from(runs).where(and(
+              eq(runs.sessionId, sessionId),
+              or(lt(runs.createdAt, first.createdAt), and(eq(runs.createdAt, first.createdAt), lt(runs.id, first.id))),
+            )).limit(1).get())
+          : true
+      } else {
+        const boundary = before !== undefined ? parseCursorBoundary(before) : undefined
+        const page = this.database.select().from(runs).where(and(eq(runs.sessionId, sessionId),
+          boundary ? or(lt(runs.createdAt, boundary.createdAt), and(eq(runs.createdAt, boundary.createdAt), lt(runs.id, boundary.id))) : undefined,
+        )).orderBy(desc(runs.createdAt), desc(runs.id)).limit(limit + 1).all()
+        hasOlder = page.length > limit
+        selected = page.slice(0, limit).reverse()
+        const last = selected.at(-1)
+        hasNewer = before !== undefined && (last
+          ? Boolean(this.database.select({ id: runs.id }).from(runs).where(and(
+              eq(runs.sessionId, sessionId),
+              or(gt(runs.createdAt, last.createdAt), and(eq(runs.createdAt, last.createdAt), gt(runs.id, last.id))),
+            )).limit(1).get())
+          : true)
+      }
       const ids = selected.map((row) => row.id)
 
       const commits = this.readMessageCommits(sessionId, ids)
@@ -1465,7 +1582,7 @@ export class SqliteAgentStore {
       const active = this.database.select({ id: runs.id }).from(runs)
         .where(and(eq(runs.sessionId, sessionId), inArray(runs.status, [...ACTIVE_RUN_STATUSES]))).get()
       let latestRun: Run | undefined
-      if (before === undefined) {
+      if (!hasNewer) {
         latestRun = hydratedRuns.at(-1)
       } else {
         const latestRow = this.database.select().from(runs).where(eq(runs.sessionId, sessionId))
@@ -1473,7 +1590,7 @@ export class SqliteAgentStore {
         latestRun = latestRow ? hydratedRunById.get(latestRow.id) ?? this.readRun(latestRow, this.database, contents) : undefined
       }
       const contextWindow = latestRun ? this.currentRunConfiguration(latestRun, mappedSession)?.contextWindow ?? null : null
-      const replyByRun = sessionKind === 'local'
+      const replyByRun = sessionKind === 'local' || sessionKind === 'automation'
         ? new Map<string, import('@keiko/protocol').WebReplyStatus>()
         : new Map(this.inputs.replyStatuses(sessionId, ids).map((item) => [item.runId, item]))
       return {
@@ -1482,7 +1599,9 @@ export class SqliteAgentStore {
         contextWindow,
         inputQueue: this.inputs.snapshot(sessionId),
         currentTaskGroup: this.taskGroups.current(sessionId),
-        nextCursor: hasMore && selected[0] ? Buffer.from(JSON.stringify([sessionId, selected[0].id])).toString('base64url') : null,
+        nextCursor: hasOlder && selected[0] ? encodeCursor(selected[0].id) : null,
+        prevCursor: hasNewer && selected.at(-1) ? encodeCursor(selected.at(-1)!.id) : null,
+        isLatestPage: !hasNewer,
         runs: selected.map((row, index) => ({
           run: hydratedRuns[index]!,
           reply: replyByRun.get(row.id),
@@ -1820,7 +1939,8 @@ export class SqliteAgentStore {
       const session = run && transaction.select().from(sessions).where(eq(sessions.id, run.sessionId)).get()
       if (!run || !session) throw storageConflict('原任务不存在', 'RUN_NOT_FOUND')
       assertRunExecutionSessionBinding(this.readRunExecution(run), mapSession(session))
-      if (this.readRunExecution(run).origin.kind !== 'local') throw storageConflict('本任务不能使用 Web 提问', 'QUESTION_FORBIDDEN')
+      const originKind = this.readRunExecution(run).origin.kind
+      if (originKind !== 'local' && originKind !== 'automation') throw storageConflict('本任务不能使用 Web 提问', 'QUESTION_FORBIDDEN')
       const call = transaction.select(TOOL_SELECTION).from(toolInvocations).where(and(eq(toolInvocations.runId, run.id), eq(toolInvocations.toolCallId, input.toolCallId))).get()
       if (!call || call.resultRef || call.name !== QUESTION_TOOL_NAME || call.parentToolCallId ||
           JSON.stringify(parseQuestionItems(JSON.parse(mapToolInvocation(call,
@@ -1876,7 +1996,8 @@ export class SqliteAgentStore {
       mapQuestion(current)
       const run = transaction.select().from(runs).where(eq(runs.id, runId)).get()
       const session = run && transaction.select().from(sessions).where(eq(sessions.id, run.sessionId)).get()
-      if (!run || !session || this.readRunExecution(run).origin.kind !== 'local') throw storageConflict('问题来源不允许回答', 'QUESTION_FORBIDDEN')
+      const resolveOriginKind = run && session ? this.readRunExecution(run).origin.kind : null
+      if (!run || !session || (resolveOriginKind !== 'local' && resolveOriginKind !== 'automation')) throw storageConflict('问题来源不允许回答', 'QUESTION_FORBIDDEN')
       assertRunExecutionSessionBinding(this.readRunExecution(run), mapSession(session))
       const resolved = parseQuestionResolution(current, input)
       const status = resolved.action === 'answer' ? 'answered' : 'skipped'
@@ -2326,6 +2447,17 @@ export class SqliteAgentStore {
         execution = this.channelExecution(inbound, sessionRow.sessionKey)
       } else if (sessionKind === 'local') {
         execution = { version: 1, runtimeKey: sessionRow.sessionKey, baseSessionKey: sessionRow.sessionKey, origin: { kind: 'local' } }
+      } else if (sessionKind === 'automation') {
+        const auto = created?.automation
+        if (!auto) {
+          throw storageConflict('Automation Run creation event is missing origin metadata', 'STORAGE_CONSISTENCY_ERROR')
+        }
+        execution = {
+          version: 1,
+          runtimeKey: sessionRow.sessionKey,
+          baseSessionKey: sessionRow.sessionKey,
+          origin: { kind: 'automation', automationId: auto.automationId, triggerId: auto.triggerId, source: auto.source },
+        }
       } else {
         const claimed = inputRef ? this.inputs.get(inputRef, sessionRow.id).record : null
         if (!claimed?.webOrigin || claimed.state !== 'delivered' || claimed.delivery !== 'queue' || claimed.runId !== row.id) {
@@ -2438,6 +2570,17 @@ export class SqliteAgentStore {
       const kind = parseSessionKey(session.sessionKey).kind
       if (kind === 'local') {
         execution = { version: 1, runtimeKey: session.sessionKey, baseSessionKey: session.sessionKey, origin: { kind: 'local' } }
+      } else if (kind === 'automation') {
+        const auto = (created?.data as RunCreatedEventData | undefined)?.automation
+        if (!auto) {
+          throw storageConflict('Automation Run creation event is missing origin metadata', 'STORAGE_CONSISTENCY_ERROR')
+        }
+        execution = {
+          version: 1,
+          runtimeKey: session.sessionKey,
+          baseSessionKey: session.sessionKey,
+          origin: { kind: 'automation', automationId: auto.automationId, triggerId: auto.triggerId, source: auto.source },
+        }
       } else {
         const input = inputRef ? this.inputs.get(inputRef, session.id).record : null
         if (!input?.webOrigin || input.state !== 'delivered' || input.delivery !== 'queue' || input.runId !== row.id) {
@@ -2493,8 +2636,9 @@ export class SqliteAgentStore {
     if (session.permissionMode != null && !isAccessMode(session.permissionMode)) {
       throw storageConflict('Invalid Session permission mode', 'INVALID_ARGUMENTS')
     }
-    if (session.projectId && parseSessionKey(sessionKey).kind !== 'local') {
-      throw storageConflict('Only local Sessions can belong to a project', 'INVALID_ARGUMENTS')
+    const sessionKind = parseSessionKey(sessionKey).kind
+    if (session.projectId && sessionKind !== 'local' && sessionKind !== 'automation') {
+      throw storageConflict('Only local or automation Sessions can belong to a project', 'INVALID_ARGUMENTS')
     }
     const normalized: Session = {
       id: session.id,
@@ -2576,7 +2720,12 @@ export class SqliteAgentStore {
   }
   /** 工具事件统一按固定调用 ID 关联；SSE 参数和正文引用保持既有公开契约。 */
   private insertEvent(event: RunEvent, database: AgentDatabase): string {
-    const owner = database.select({ sessionId: runs.sessionId, sessionTitle: sessions.title, errorReason: runs.errorReason })
+    const owner = database.select({
+      sessionId: runs.sessionId,
+      sessionTitle: sessions.title,
+      sessionKey: sessions.sessionKey,
+      errorReason: runs.errorReason,
+    })
       .from(runs)
       .innerJoin(sessions, eq(sessions.id, runs.sessionId))
       .where(eq(runs.id, event.runId)).get()
@@ -2608,14 +2757,28 @@ export class SqliteAgentStore {
       saveChannelRunOutput(this.sqlite, event.runId, ref, event.timestamp, (sessionId) => Boolean(this.deletions.find(sessionId)))
     }
     if (!this.deletions.find(owner.sessionId)) {
-      const notification = buildNotificationEventPayload({
-        agentId: this.agentId,
-        sessionId: owner.sessionId,
-        sessionTitle: owner.sessionTitle,
-        runErrorReason: owner.errorReason,
-        recordId: ref,
-        event,
-      })
+      const sessionKind = (() => { try { return parseSessionKey(owner.sessionKey).kind } catch { return null } })()
+      let automationId: string | undefined
+      if (sessionKind === 'automation') {
+        const created = database.select({ data: runEvents.data }).from(runEvents)
+          .where(and(this.eventRunScope(event.runId), eq(runEvents.type, 'run.created')))
+          .orderBy(asc(runEvents.seq)).get()
+        const rawAutoId = (created?.data as RunCreatedEventData | undefined)?.automation?.automationId ?? null
+        automationId = resolveAttentionAutomationId(owner.sessionKey, rawAutoId)
+      }
+      // 自动化高频正常完成不触发桌面离散弹窗轰炸；审批、提问、失败与中断正常推送。
+      const skipAutomationCompletion = sessionKind === 'automation' && event.type === 'run.completed'
+      const notification = skipAutomationCompletion
+        ? null
+        : buildNotificationEventPayload({
+            agentId: this.agentId,
+            sessionId: owner.sessionId,
+            sessionTitle: owner.sessionTitle,
+            ...(automationId ? { automationId } : {}),
+            runErrorReason: owner.errorReason,
+            recordId: ref,
+            event,
+          })
       if (notification) {
         const stagedExternally = this.notifications?.stage?.(notification) === true
         if (!stagedExternally) {
@@ -2663,11 +2826,12 @@ function buildNotificationEventPayload(params: {
   agentId: string
   sessionId: string
   sessionTitle: string | null
+  automationId?: string
   runErrorReason: string | null
   recordId: string
   event: RunEvent
 }): NotificationEventPayload | null {
-  const { agentId, sessionId, runErrorReason, recordId, event } = params
+  const { agentId, sessionId, automationId, runErrorReason, recordId, event } = params
   const sessionTitle = normalizeSessionTitle(params.sessionTitle, 80)
 
   if (event.type === 'approval.requested') {
@@ -2680,6 +2844,7 @@ function buildNotificationEventPayload(params: {
       sessionId,
       agentId,
       runId: event.runId,
+      ...(automationId ? { automationId } : {}),
       sessionTitle,
       timestamp: event.timestamp,
       ...(summary ? { summary } : {}),
@@ -2698,6 +2863,7 @@ function buildNotificationEventPayload(params: {
       sessionId,
       agentId,
       runId: event.runId,
+      ...(automationId ? { automationId } : {}),
       sessionTitle,
       timestamp: event.timestamp,
       ...(firstPrompt ? { summary: firstPrompt } : {}),
@@ -2715,6 +2881,7 @@ function buildNotificationEventPayload(params: {
       sessionId,
       agentId,
       runId: event.runId,
+      ...(automationId ? { automationId } : {}),
       sessionTitle,
       timestamp: event.timestamp,
       ...(summary ? { summary } : {}),
@@ -2731,6 +2898,7 @@ function buildNotificationEventPayload(params: {
       sessionId,
       agentId,
       runId: event.runId,
+      ...(automationId ? { automationId } : {}),
       sessionTitle,
       timestamp: event.timestamp,
       ...(summary ? { summary } : {}),
@@ -2746,6 +2914,7 @@ function buildNotificationEventPayload(params: {
       sessionId,
       agentId,
       runId: event.runId,
+      ...(automationId ? { automationId } : {}),
       sessionTitle,
       timestamp: event.timestamp,
       ...(errorReason ? { errorReason } : {}),
@@ -2753,6 +2922,15 @@ function buildNotificationEventPayload(params: {
   }
 
   return null
+}
+
+function resolveAttentionAutomationId(sessionKey: string, fromEvent: string | null): string | undefined {
+  if (typeof fromEvent === 'string' && fromEvent.trim()) return fromEvent.trim()
+  try {
+    const parts = parseSessionKey(sessionKey)
+    if (parts.kind === 'automation' && parts.routeId.startsWith('auto_')) return parts.routeId
+  } catch { /* ignore */ }
+  return undefined
 }
 
 /** Session 枚举在创建、读取和更新事务内核验；内部归档及计划切换只写固定合法值。 */

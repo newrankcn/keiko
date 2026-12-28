@@ -26,6 +26,7 @@ export * from './desktop.js'
 export * from './backup.js'
 export * from './restart.js'
 export * from './rbac.js'
+export * from './automations.js'
 
 export type { GatewayLaunchCommand, KeikoNativeManifest, KeikoNativeFile } from './native.js'
 export type {
@@ -82,6 +83,7 @@ export type GatewayCapability =
   | 'system-backup'
   | 'secret-vault'
   | 'user-auth'
+  | 'automations'
 
 /** Gateway 支持的模型调用协议；Claude 和 Gemini 使用各自原生 API。 */
 export type ModelProviderApi = 'openai-responses' | 'openai-chat-completions' | 'anthropic-messages' | 'google-generative-ai'
@@ -532,6 +534,10 @@ export interface SessionCapabilities {
   canStartRun: boolean
   /** 外部会话从统一输入队列追加独立的 Web 任务。 */
   canQueueWebInput?: boolean
+  /** 是否为自动化专属会话。 */
+  isAutomation?: boolean
+  /** 仅自动化专属会话提供所属规则 ID（供会话页只读关联）。 */
+  automationId?: string
 }
 
 /** Session 列表条目；能力仅是服务端计算的入口视图，不写入 Session 实体。 */
@@ -794,6 +800,21 @@ export const GATEWAY_ERROR_CODES = {
   TERMINAL_SESSION_ENDED: 'TERMINAL_SESSION_ENDED',
   STREAM_TICKET_INVALID: 'STREAM_TICKET_INVALID',
   STREAM_LIMIT: 'STREAM_LIMIT',
+  AUTOMATION_NOT_FOUND: 'AUTOMATION_NOT_FOUND',
+  AUTOMATION_LOG_NOT_FOUND: 'AUTOMATION_LOG_NOT_FOUND',
+  AUTOMATION_SCHEDULE_INVALID: 'AUTOMATION_SCHEDULE_INVALID',
+  AUTOMATION_TIMEZONE_INVALID: 'AUTOMATION_TIMEZONE_INVALID',
+  AUTOMATION_ONE_SHOT_IN_PAST: 'AUTOMATION_ONE_SHOT_IN_PAST',
+  AUTOMATION_DST_NONEXISTENT: 'AUTOMATION_DST_NONEXISTENT',
+  AUTOMATION_STATE_CONFLICT: 'AUTOMATION_STATE_CONFLICT',
+  AUTOMATION_BUSY: 'AUTOMATION_BUSY',
+  AUTOMATION_TARGET_LOCKED: 'AUTOMATION_TARGET_LOCKED',
+  AUTOMATION_SESSION_UNAVAILABLE: 'AUTOMATION_SESSION_UNAVAILABLE',
+  AUTOMATION_FORBIDDEN: 'AUTOMATION_FORBIDDEN',
+  AUTOMATION_REAL_USER_REQUIRED: 'AUTOMATION_REAL_USER_REQUIRED',
+  AUTOMATION_OPTIMIZE_BUSY: 'AUTOMATION_OPTIMIZE_BUSY',
+  AUTOMATION_OPTIMIZE_TIMEOUT: 'AUTOMATION_OPTIMIZE_TIMEOUT',
+  AUTOMATION_HIGH_FREQUENCY_CONFIRMATION_REQUIRED: 'AUTOMATION_HIGH_FREQUENCY_CONFIRMATION_REQUIRED',
 } as const
 
 export type GatewayErrorCode = (typeof GATEWAY_ERROR_CODES)[keyof typeof GATEWAY_ERROR_CODES]

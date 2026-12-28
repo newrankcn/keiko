@@ -747,6 +747,10 @@ Auto → Full 后，仍有效的未决 Auto 审批变为 `superseded`，等待�
 
 每次新建和恢复执行时，Gateway 把当时的日期、时间和时区附加到内存系统提示词。`timeZone: "system"` 会让 Agent 时间上下文及企业微信审批卡片等 Gateway 生成内容跟随宿主时区，但不改变 SQLite、HTTP 或 SSE 中统一使用的 ISO 8601 UTC 时间戳；恢复使用本次接管时的当前时间上下文。
 
+### 自动化规则（Automations）
+
+自动化规则通过 HTTP 管理接口与 Web 页面在线创建、编辑、启停、归档和删除，**即时生效且不新增 `keiko.json` 开关或环境变量**。规则配置与独立执行日志保存在全局业务库的 `automations` 与 `automation_logs` 表，实际会话与 Run 复用目标 Agent 事实库。每条规则保存具体 IANA 时区（如 `Asia/Shanghai`、`UTC`），新建表单默认从顶层 `timeZone`（`UTC` 直接取 `UTC`，`system` 解析宿主当前 IANA 时区）推导，**不扩大 `keiko.json` 顶层 `timeZone` 的取值范围**。自动化执行权限跟随目标智能体当前 `accessMode`（`auto` 或 `full`），且仅限真实 RBAC 登录账号管理与触发，详细接口见[自动化 API](./reference/http/automations.md)。
+
 ### 内置使用指南与 Skill
 
 `keiko-guide` 随 Gateway 安装包的 `skills/keiko-guide/` 分发，不复制到用户或 Agent 目录，不新增配置开关。按名称和描述发现，先读 `SKILL.md` 索引，再只读取当前问题所需的档案设置、记忆或配置专题；常规 Run 不注入完整指南，也不注入档案设置流程。可以发送 `/skill:keiko-guide 设置一下助手` 显式使用；自动发现需要本轮可用的 read 或带工作目录的 bash 工具。

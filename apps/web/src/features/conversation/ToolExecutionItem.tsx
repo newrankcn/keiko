@@ -31,7 +31,7 @@ export const ToolExecutionItem = memo(function ToolExecutionItem({ tool, nestedT
   const running = active && (tool.status === 'pending' || tool.status === 'running')
   const isScriptGroup = tool.name === 'codemode' && nestedTools.length > 0
 
-  return <Trace label={presentation.label} icon={icon} description={presentation.target} running={running}
+  return <Trace label={presentation.label} icon={icon} description={presentation.target} descriptionTooltip={presentation.targetTooltip} running={running}
     open={open} onOpenChange={setOpen}
     tone={risk === 'unknown' ? 'warning' : risk === 'failed' ? 'error' : undefined}
     contentClassName="space-y-2 px-1.5 pb-1.5 pt-1"

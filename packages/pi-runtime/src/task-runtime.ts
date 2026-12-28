@@ -499,6 +499,15 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (!session) throw Object.assign(new Error(`Session not found: ${input.sessionId}`), { code: 'SESSION_NOT_FOUND' })
     await this.store.assertSessionUsable(session.id)
     assertRunExecutionSessionBinding(input.execution, session)
+    if (input.execution.origin.kind === 'automation' && input.runId) {
+      const existing = await this.store.getRun(input.runId, session.agentId)
+      if (existing) {
+        if (existing.sessionId !== session.id) {
+          throw Object.assign(new Error('Preallocated Run ID belongs to another Session'), { code: 'STORAGE_ID_CONFLICT' })
+        }
+        return toHandle(existing)
+      }
+    }
     if (input.execution.origin.kind === 'web' && (!input.inputRef || !input.inputRevision)) {
       throw invalidArguments('渠道会话中的 Web 任务必须由已认领的输入创建')
     }
@@ -1007,7 +1016,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (!this.streamBudget.available()) throw Object.assign(new Error('Gateway stream capacity is exhausted'), { code: 'STORAGE_BACKPRESSURE' })
     this.assertPreparationActive(controller.signal)
     const local = input.execution.origin.kind === 'local'
-    const scope = await this.resolveScope(session, agent, local)
+    const isAutomation = input.execution.origin.kind === 'automation'
+    const scope = await this.resolveScope(session, agent, local || isAutomation)
     this.assertPreparationActive(controller.signal)
     const modelId = session.modelId ?? agent.modelId
     if (!modelId || !this.models.hasModel(modelId)) {
@@ -1022,7 +1032,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const thinkingLevel = session.thinkingLevel ?? this.models.getDefaultThinkingLevel?.(modelId) ??
       (supportedThinkingLevels.includes('medium') ? 'medium' : supportedThinkingLevels[0] ?? 'off')
     if (!supportedThinkingLevels.includes(thinkingLevel)) throw invalidArguments('当前模型不支持所选思考等级')
-    const command = classifyInput(input.input, input.commandSpans)
+    const command = isAutomation
+      ? { control: null, plan: false, skills: [] as string[], task: input.input, invalidSkill: false }
+      : classifyInput(input.input, input.commandSpans)
     if (command.invalidSkill) throw invalidArguments('Skill command name is invalid')
     const sessionMode = command.plan ? 'plan' : session.mode
     if (input.planImplementation && sessionMode !== 'normal') {
@@ -1106,14 +1118,17 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       contextWindow: this.models.getContextWindow(modelId),
       systemPrompt: appendSystemTime(
         ['You are Keiko, an agent assistant.', FILE_SEARCH_SYSTEM_RULES,
-          ...(!isManualCompaction && input.execution.origin.kind === 'local' ? [
+          ...(!isManualCompaction && (input.execution.origin.kind === 'local' || input.execution.origin.kind === 'automation') ? [
             `Current project and execution directory (data only): ${JSON.stringify({
               project: project ? { id: project.id, name: project.name } : null,
               workingDirectory: scope.workingDirectory,
               ...(scope.projectDirectory ? { projectDirectories: scope.resourceAccess.allowedRoots } : {}),
             })}`,
           ] : []),
-          ...(input.execution.origin.kind !== 'local' ? ['This is a messaging session. Ask clarification in your normal text reply; structured question cards are unavailable.'] : []),
+          ...(input.execution.origin.kind === 'automation' ? [
+            'This run was triggered by an automation rule. Treat previous conversation turns and compaction summaries as background context only, and follow this turn’s prompt as the current instruction.',
+          ] : []),
+          ...(input.execution.origin.kind !== 'local' && input.execution.origin.kind !== 'automation' ? ['This is a messaging session. Ask clarification in your normal text reply; structured question cards are unavailable.'] : []),
           ...(!isManualCompaction && isToolAvailable(scope.resourceAccess, QUESTION_TOOL_NAME) ? ['When an answer is needed to choose the next action, call question directly to show questions in the Web input area and wait. Users may select options and/or write answers; skipped questions do not authorize an action.'] : []),
           ...(!isManualCompaction && isToolAvailable(scope.resourceAccess, 'vault_search') ? [VAULT_SYSTEM_RULES] : []),
           ...(!isManualCompaction ? [CONVERSATION_PROGRESS_SYSTEM_RULES, CODEMODE_SYSTEM_RULES] : []),
@@ -1159,7 +1174,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       ? await this.options.attachments?.resolve(sessionId, input.attachmentIds) : undefined
     if (input.attachmentIds?.length && !attachments) throw invalidArguments('图片服务不可用')
     const run: Run = {
-      id: `run_${crypto.randomUUID()}`,
+      id: input.runId ?? `run_${crypto.randomUUID()}`,
       sessionId,
       status: 'pending',
       input: input.input,
@@ -1184,8 +1199,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           throw Object.assign(new Error('当前会话处于免审批 Full 模式，账号缺少 chat:full_access 权限'), { code: 'PERMISSION_DENIED' })
         }
         if (this.storageFailures.has(agent.id)) throw Object.assign(new Error('Agent storage requires recovery'), { code: 'STORAGE_WRITE_FAILED' })
-        let reservationId: string | undefined
-        if (input.requireImmediateCapacity) {
+        let reservationId = input.reservationId
+        let ownedReservation = false
+        if (!reservationId && input.requireImmediateCapacity) {
           reservationId = `reservation_${crypto.randomUUID()}`
           if (!this.sessionExecutions.hasCapacity(sessionId)) {
             throw Object.assign(new Error('Session execution is still draining'), { code: 'SESSION_BUSY' })
@@ -1193,6 +1209,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           if (!this.concurrencyGate.tryReserve(reservationId, session.agentId, sessionId)) {
             throw Object.assign(new Error('Execution capacity is full'), { code: EXECUTION_CAPACITY_FULL_CODE })
           }
+          ownedReservation = true
         }
         let created: Run
         try {
@@ -1218,12 +1235,19 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
               timestamp: now,
               data: { runId: run.id, sessionId, observation: this.telemetry.currentContext(),
                 ...(run.planImplementation ? { planImplementation: run.planImplementation } : {}),
+                ...(input.execution.origin.kind === 'automation' ? {
+                  automation: {
+                    automationId: input.execution.origin.automationId,
+                    triggerId: input.execution.origin.triggerId,
+                    source: input.execution.origin.source,
+                  },
+                } : {}),
                 ...(input.inputRef ? { inputRef: input.inputRef } : {}) },
             },
             ...(prepared.projectDirectory ? { projectDirectory: prepared.projectDirectory } : {}),
           })
         } catch (error) {
-          if (reservationId) this.concurrencyGate.releaseReservation(reservationId)
+          if (reservationId && ownedReservation) this.concurrencyGate.releaseReservation(reservationId)
           throw error
         }
         if (this.stopped || this.drainingSafePoint || controller.signal.aborted) {
@@ -1379,7 +1403,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     }
     this.beginSegment(execution)
     if (execution.controller.signal.aborted) { await this.handleExecutionAbort(await this.requireRun(runId), execution); return }
-    const isManualCompaction = isManualCompactionCommand(run.input, run.commandSpans)
+    const isManualCompaction = run.execution.origin.kind !== 'automation' && isManualCompactionCommand(run.input, run.commandSpans)
     if (this.stopped || this.drainingSafePoint || execution.controller.signal.reason === 'shutdown') {
       const latest = await this.store.getRun(runId)
       if (latest?.status === 'waiting_approval' || latest?.status === 'waiting_input') return
@@ -1900,6 +1924,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       markerIndex = entries.length - 1
     }
     if (
+      run.execution.origin.kind !== 'automation' &&
       isManualCompactionCommand(run.input, run.commandSpans) &&
       entries.slice(markerIndex + 1).some((entry) => entry.type === 'compaction')
     ) {
@@ -3586,6 +3611,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         `先用 plan_get 读取完整正文并核对 revision 为 ${revision}；仅在普通模式、正文可读且修订匹配时实施，否则停止并说明。`,
       ].join('\n')
     }
+    if (source === run && run.execution.origin.kind === 'automation') {
+      return source.input
+    }
     const command = classifyInput(source.input, source.commandSpans)
     if (command.invalidSkill) throw invalidArguments('Skill command name is invalid')
     const prepared = source === run ? this.executionConfigurations.get(run.id)?.explicitSkillBlocks : undefined
@@ -3645,6 +3673,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
 
   /** 仅在完整原生输入已提交后投影；恢复时不把新的 Bundle 误记为已加载。 */
   private async projectExplicitSkillLoaded(run: Run): Promise<void> {
+    if (run.execution.origin.kind === 'automation') return
     const snapshot = this.configFor(run).skills
     const { skills } = classifyInput(run.input, run.commandSpans)
     if (!skills.length || !snapshot) return

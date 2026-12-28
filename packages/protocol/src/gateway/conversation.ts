@@ -64,9 +64,12 @@ export interface ConversationResponseView {
   runs: readonly ConversationRunView[]
 }
 
-/** 对话页参数；before 是服务端签发的会话内历史游标，limit 按 Run 计数。 */
+/** 对话页参数；before/after 为服务端签发的双向历史游标，anchorRunId 直接定位目标轮次，limit 按 Run 计数。 */
 export interface ConversationPageInput {
   before?: string
+  after?: string
+  /** 直接定位包含指定 runId 的历史页（与 before/after 互斥）。 */
+  anchorRunId?: string
   limit?: number
 }
 
@@ -90,6 +93,10 @@ export interface ConversationSnapshot {
   /** 同一读事务内最新一条公开 Run 事件的数据库记录 ID（无事件时为 "0"），供控制面 WS 续读。 */
   latestRecordId?: string
   nextCursor: string | null
+  /** 存在更新方向历史页时返回，用于历史锚点页向最新方向翻页。 */
+  prevCursor?: string | null
+  /** 当前页是否已到达会话最新一轮；false 时客户端不向尾部叠加实时 SSE。 */
+  isLatestPage?: boolean
   capabilities: SessionCapabilities
   contextUsage: ConversationContextUsage
   performance: SessionPerformance

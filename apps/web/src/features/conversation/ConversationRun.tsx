@@ -3,7 +3,7 @@ import { RunFileChanges } from './RunFileChanges.js'
 import { RunPlanCard } from './RunPlanCard.js'
 import { collectRunPlanChanges } from '../../models/conversation/run-plans.js'
 import { updateReferenceComment } from '../../models/conversation/content-reference-draft.js'
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { isRunTerminalStatus, type ContentReference, type Message, type Run, type WebReplyStatus, type WebReplyTarget } from '@keiko/protocol/domain'
 import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
 import type { ConversationRunView, ConversationToolView } from '@keiko/protocol/gateway'
@@ -23,7 +23,7 @@ import { ReplyHeading, RunReplyProgress, UserMessageBubble } from './Conversatio
 import { ToolExecutionItem } from './ToolExecutionItem.js'
 import { ToolDuration } from './ToolDuration.js'
 import { ScrollFade } from '../../ui/scroll-fade.js'
-import { collectToolCalls, filterVisibleToolCalls, formatSkillTitle, presentToolGroup } from '../../models/conversation/tool-presentation.js'
+import { collectToolCalls, createToolGroupDisplayController, filterVisibleToolCalls, formatSkillTitle, presentToolGroup, type ToolGroupDisplayInput, type ToolGroupPresentation } from '../../models/conversation/tool-presentation.js'
 
 const localTimeFormatter = new Intl.DateTimeFormat(undefined, {
   hour: '2-digit',
@@ -51,33 +51,69 @@ function LoadedSkillTrace({ name }: { name: string }) {
   </div>
 }
 
+/** 仅对折叠过程组顶行的普通运行态切换做固定窗口合并；切会话或卸载时立即清理定时器。 */
+function useStabilizedToolGroup(input: ToolGroupDisplayInput, resetKey: string): ToolGroupPresentation {
+  const controller = useMemo(
+    () => createToolGroupDisplayController(input),
+    // 仅在会话或过程组身份变更时重建控制器，保留同组内跨渲染的合并窗口。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [resetKey],
+  )
+  const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
+  useEffect(() => {
+    controller.update(input)
+  }, [controller, input])
+  useEffect(() => () => controller.cancel(), [controller])
+  return snapshot
+}
+
 /** 连续步骤按实际展示的调用归组；正文增量不重新计算未变化的过程组。 */
-const ProcessGroup = memo(function ProcessGroup({ items, allTools, skillReads, active }: {
-  items: readonly ConversationProcessItem[]; allTools: readonly ConversationToolView[]; skillReads: ReadonlyMap<string, string>; active: boolean
+const ProcessGroup = memo(function ProcessGroup({ items, allTools, skillReads, active, resetKey }: {
+  items: readonly ConversationProcessItem[]; allTools: readonly ConversationToolView[]; skillReads: ReadonlyMap<string, string>; active: boolean; resetKey: string
 }) {
   const [open, setOpen] = useState(false)
+  const tools = useMemo(() => items.flatMap((item) => item.type === 'tool' ? [item.tool] : []), [items])
+  const loadedSkills = useMemo(() => items.filter((item) => item.type === 'skill').length, [items])
+  const displayInput = useMemo<ToolGroupDisplayInput>(
+    () => ({ tools, allTools, active, skillReads, loadedSkills }),
+    [tools, allTools, active, skillReads, loadedSkills],
+  )
+  const stabilized = useStabilizedToolGroup(displayInput, resetKey)
   const first = items[0]
   if (items.length === 1 && first?.type === 'reasoning') return <ReasoningTrace text={first.text} />
   if (items.length === 1 && first?.type === 'skill') return <LoadedSkillTrace name={first.name} />
 
-  const tools = items.flatMap((item) => item.type === 'tool' ? [item.tool] : [])
-  const { label, visible, current, risk } = presentToolGroup(tools, allTools, active, items.some((item) => item.type === 'skill'))
+  const live = presentToolGroup(tools, allTools, active, {
+    skillReads,
+    loadedSkills,
+    preferredToolCallId: stabilized.current?.toolCallId,
+  })
+  const { visible } = live
   const only = visible[0]
   // 成功脚本只有一个子步骤时，与省略包装的历史快照一样展示该行。
   if (items.length === 1 && first?.type === 'tool' && visible.length === 1 && only &&
-      (only.toolCallId === first.tool.toolCallId || first.tool.status === 'succeeded' && !risk)) {
+      (only.toolCallId === first.tool.toolCallId || first.tool.status === 'succeeded' && !live.risk)) {
     return <ToolExecutionItem tool={only} skillName={skillReads.get(only.toolCallId)} active={active} />
   }
+  const immediate = !active ||
+    live.risk !== stabilized.risk ||
+    live.current?.status === 'waiting_approval' ||
+    live.current?.status === 'waiting_input' ||
+    stabilized.current?.status === 'waiting_approval' ||
+    stabilized.current?.status === 'waiting_input'
+  const header = immediate ? live : stabilized
   const renderedCalls = new Set<string>()
   const hasTools = visible.length > 0
-  return <Trace label={label} icon={hasTools ? Activity : BookOpen} compact={hasTools} open={open} onOpenChange={setOpen}
-    running={current?.status === 'running'}
-    tone={risk === 'failed' ? 'error' : risk || current?.status === 'waiting_approval' ? 'warning' : undefined}
+  return <Trace label={header.label} icon={hasTools ? Activity : BookOpen}
+    description={header.target} descriptionTooltip={header.targetTooltip}
+    compact={hasTools} open={open} onOpenChange={setOpen}
+    running={header.current?.status === 'running'}
+    tone={header.risk === 'failed' ? 'error' : header.risk || header.current?.status === 'waiting_approval' ? 'warning' : undefined}
     trailing={<>
-      {risk && <span className={risk === 'failed' ? 'shrink-0 text-destructive' : 'shrink-0 text-warning'}>
-        {risk === 'unknown' ? '结果未知' : '有失败'}
+      {header.risk && <span className={header.risk === 'failed' ? 'shrink-0 text-destructive' : 'shrink-0 text-warning'}>
+        {header.risk === 'unknown' ? '结果未知' : '有失败'}
       </span>}
-      {!open && current?.status === 'running' && <ToolDuration key={current.toolCallId} tool={current} active={active} />}
+      {!open && header.current?.status === 'running' && <ToolDuration key={header.current.toolCallId} tool={header.current} active={active} />}
     </>}>
     {open && <ScrollFade className="mt-1 max-h-80 border-l border-border/70 pl-3" contentClassName="space-y-0.5">
       {hasTools && <p className="px-2 py-1 text-[11px] tabular-nums">{visible.length} 次调用</p>}
@@ -92,7 +128,7 @@ const ProcessGroup = memo(function ProcessGroup({ items, allTools, skillReads, a
       })}
     </ScrollFade>}
   </Trace>
-}, (previous, next) => previous.active === next.active && previous.allTools === next.allTools &&
+}, (previous, next) => previous.active === next.active && previous.resetKey === next.resetKey && previous.allTools === next.allTools &&
   previous.skillReads.size === next.skillReads.size && [...previous.skillReads].every(([id, name]) => next.skillReads.get(id) === name) &&
   previous.items.length === next.items.length && previous.items.every((item, index) => {
     const other = next.items[index]
@@ -178,7 +214,7 @@ const ConversationRunContent = memo(function ConversationRunContent({ view, onOp
           </div>
         }
         case 'question': return <QuestionSummary key={item.id} question={item.question} />
-        case 'process': return <ProcessGroup key={item.id} items={item.items} allTools={tools} skillReads={skillReads} active={active} />
+        case 'process': return <ProcessGroup key={item.id} resetKey={`${run.sessionId}:${run.id}:${item.id}`} items={item.items} allTools={tools} skillReads={skillReads} active={active} />
       }
     })}
     {interrupted && <div className="space-y-1">
@@ -194,7 +230,7 @@ const replyLabels: Record<WebReplyStatus['status'], string> = {
 
 /** 已完成的历史直接复用原视图；继续执行仍在同一 Run 中更新。 */
 export const ConversationRun = memo(function ConversationRun({ view, agentName, hideApproval, onApprovalResolved, onOpenFile, onOpenFileChange,
-  onImplementPlan, onResend, onContinue, onReply, reply, editDisabled = false }: {
+  onImplementPlan, onResend, onContinue, onReply, reply, editDisabled = false, highlighted = false }: {
   reply?: WebReplyStatus
   onReply?: (target: WebReplyTarget) => void
   view: ConversationRunView; agentName: string; hideApproval: boolean; onApprovalResolved: () => void
@@ -204,6 +240,7 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
   onResend?: (run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) => Promise<boolean>
   onContinue?: (run: Run) => Promise<boolean>
   editDisabled?: boolean
+  highlighted?: boolean
 }) {
   const { run, origin } = view
   const [copied, setCopied] = useState(false)
@@ -225,8 +262,15 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
   const users = inlineUsers ? userMessages.filter((message) => !inlineUsers.has(message.id)) : userMessages
   const { status } = run
   const isGenerating = status === 'pending' || status === 'running' || status === 'cancelling'
-  const source = origin?.kind === 'web' ? `Web · ${origin.operatorId}` : origin?.kind === 'local' ? 'Web' : origin?.kind === 'channel'
-    ? `${origin.channelType} · ${origin.accountId} · ${origin.peer.kind}:${origin.peer.id}` : null
+  const source = origin?.kind === 'web'
+    ? `Web · ${origin.operatorId}`
+    : origin?.kind === 'local'
+      ? 'Web'
+      : origin?.kind === 'automation'
+        ? `自动化 · ${origin.source === 'manual' ? '手动触发' : '定时触发'}`
+        : origin?.kind === 'channel'
+          ? `${origin.channelType} · ${origin.accountId} · ${origin.peer.kind}:${origin.peer.id}`
+          : null
   const terminal = isRunTerminalStatus(run.status)
   const planChanges = useMemo(() => collectRunPlanChanges({ run, tools: view.tools }), [run, view.tools])
   const runViews = useMemo(() => [view], [view])
@@ -234,7 +278,10 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
     const text = [...view.blocks.flatMap((block) => block.type === 'text' ? [block.text] : []), view.interruptedText].filter(Boolean).join('\n\n')
     try { await navigator.clipboard.writeText(text); setCopied(true) } catch { setCopied(false) }
   }
-  return <article data-conversation-run={run.id} className="space-y-5">
+  return <article
+    data-conversation-run={run.id}
+    className={`space-y-5 transition-shadow ${highlighted ? 'rounded-2xl bg-primary/[0.04] p-3 ring-2 ring-primary/40' : ''}`}
+  >
     {users.map((message, index) => <div key={message.id} className="@container ml-auto flex w-[85%] flex-col items-end">
       <EditableUserMessage message={message} onResend={onResend && !containsSteering && index === users.length - 1 ? resend : undefined} disabled={editDisabled} />
       <div className="mt-1 max-w-full break-all text-right text-[11px] text-muted-foreground">

@@ -1,6 +1,7 @@
 import {
   GatewayConnectionError,
   KeikoGatewayClient,
+  type AutomationsSubscriptionHandlers,
   type BrowserStatusSubscriptionHandlers,
   type NotificationsSubscriptionHandlers,
   type SessionEventsSubscriptionOptions,
@@ -141,6 +142,20 @@ import type {
   UpdateRoleInput,
   UpdateUserInput,
   UserView,
+  AutomationView,
+  AutomationLogView,
+  AutomationListResponse,
+  AutomationLogListResponse,
+  CreateAutomationInput,
+  UpdateAutomationInput,
+  EnableAutomationInput,
+  ListAutomationsQuery,
+  PreviewAutomationScheduleInput,
+  PreviewAutomationScheduleResponse,
+  OptimizeAutomationDraftInput,
+  OptimizeAutomationDraftResponse,
+  RunAutomationNowResponse,
+  DeleteAutomationResponse,
 } from '@keiko/protocol/gateway'
 import type { McpToolDescriptor } from '@keiko/protocol/domain'
 
@@ -173,6 +188,7 @@ let terminalAvailable = false
 let inlineCommandsAvailable = false
 let planImplementationAvailable = false
 let notificationsStreamAvailable = false
+let automationsAvailable = false
 let extensionDocumentUsed = false
 let runtimeLoggedOut = typeof location !== 'undefined' && new URL(location.href).searchParams.get('keiko_logout') === '1'
 try {
@@ -237,6 +253,9 @@ export function isPlanImplementationAvailable(): boolean { return planImplementa
 /** 已验证的 Gateway 是否支持控制面实时消息通知频道。 */
 export function isNotificationsStreamAvailable(): boolean { return notificationsStreamAvailable }
 
+/** 已验证的 Gateway 是否启用自动化管理能力。 */
+export function isAutomationsAvailable(): boolean { return automationsAvailable }
+
 function rememberGatewayStatus(status: GatewayStatusResponse): void {
   bindGatewayInstance(status.instanceId)
   if (status.homeDirectory) gatewayHomeDirectory = status.homeDirectory
@@ -245,6 +264,7 @@ function rememberGatewayStatus(status: GatewayStatusResponse): void {
   inlineCommandsAvailable = status.capabilities.includes('inline-commands')
   planImplementationAvailable = status.capabilities.includes('plan-implementation')
   notificationsStreamAvailable = status.capabilities.includes('notifications-stream')
+  automationsAvailable = status.capabilities.includes('automations')
 }
 
 /** 页面只属于一个持久实例；同地址切换到其他实例时清除当前实例凭据并重建整个文档。 */
@@ -1353,4 +1373,79 @@ export function revokeUserSessions(userId: string): Promise<UserView> {
 
 export function deleteUser(userId: string, expectedRevision?: string): Promise<void> {
   return gatewayClient.deleteUser(userId, expectedRevision)
+}
+
+/** 订阅自动化规则与执行日志变更唤醒频道。 */
+export function subscribeAutomations(handlers: AutomationsSubscriptionHandlers): () => void {
+  return gatewayClient.subscribeAutomations(handlers)
+}
+
+export function listAutomations(query: ListAutomationsQuery = {}, signal?: AbortSignal): Promise<AutomationListResponse> {
+  return gatewayClient.listAutomations(query, signal)
+}
+
+export function getAutomation(automationId: string, signal?: AbortSignal): Promise<AutomationView> {
+  return gatewayClient.getAutomation(automationId, signal)
+}
+
+export function createAutomation(input: CreateAutomationInput, idempotencyKey?: string): Promise<AutomationView> {
+  return gatewayClient.createAutomation(input, idempotencyKey)
+}
+
+export function updateAutomation(
+  automationId: string,
+  input: UpdateAutomationInput,
+  expectedRevision?: string,
+): Promise<AutomationView> {
+  return gatewayClient.updateAutomation(automationId, input, expectedRevision)
+}
+
+export function enableAutomation(
+  automationId: string,
+  input: EnableAutomationInput = {},
+  expectedRevision?: string,
+): Promise<AutomationView> {
+  return gatewayClient.enableAutomation(automationId, input, expectedRevision)
+}
+
+export function pauseAutomation(automationId: string, expectedRevision?: string): Promise<AutomationView> {
+  return gatewayClient.pauseAutomation(automationId, expectedRevision)
+}
+
+export function archiveAutomation(automationId: string, expectedRevision?: string): Promise<AutomationView> {
+  return gatewayClient.archiveAutomation(automationId, expectedRevision)
+}
+
+export function deleteAutomation(automationId: string, expectedRevision?: string): Promise<DeleteAutomationResponse> {
+  return gatewayClient.deleteAutomation(automationId, expectedRevision)
+}
+
+export function runAutomationNow(automationId: string, idempotencyKey?: string): Promise<RunAutomationNowResponse> {
+  return gatewayClient.runAutomationNow(automationId, idempotencyKey)
+}
+
+export function stopAutomationLog(automationId: string, logId: string): Promise<AutomationLogView> {
+  return gatewayClient.stopAutomationLog(automationId, logId)
+}
+
+export function listAutomationLogs(
+  automationId: string,
+  options: { cursor?: string; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<AutomationLogListResponse> {
+  return gatewayClient.listAutomationLogs(automationId, options, signal)
+}
+
+export function previewAutomationSchedule(
+  input: PreviewAutomationScheduleInput,
+  signal?: AbortSignal,
+): Promise<PreviewAutomationScheduleResponse> {
+  return gatewayClient.previewAutomationSchedule(input, signal)
+}
+
+export function optimizeAutomationDraft(
+  input: OptimizeAutomationDraftInput,
+  signal?: AbortSignal,
+): Promise<OptimizeAutomationDraftResponse> {
+  return gatewayClient.optimizeAutomationDraft(input, signal)
 }

@@ -97,6 +97,10 @@ export interface ConversationReadSnapshot {
   /** 同一读事务内最新一条公开 Run 事件的记录 ID（无事件时为 "0"）。 */
   latestRecordId?: string
   nextCursor: string | null
+  /** 存在更新方向历史页时返回，用于锚点定位页向最新方向翻页。 */
+  prevCursor?: string | null
+  /** 当前页是否已包含会话最新一轮。 */
+  isLatestPage?: boolean
   /** 同一读事务内的待发送状态。 */
   inputQueue: import('../domain/session-input.js').SessionInputSnapshot
   /** 同一读事务内的当前任务组（active 优先，否则最近 paused，否则 null）。 */
@@ -231,7 +235,12 @@ export interface SessionStore {
 
   // --- Message ---
   /** 在读事务捕获 Run、提交引用和展示水位；正文按引用读取，不暴露未提交 Entry。 */
-  getConversationSnapshot(sessionId: string, before?: string, limit?: number): Promise<ConversationReadSnapshot | null>
+  getConversationSnapshot(
+    sessionId: string,
+    before?: string,
+    limit?: number,
+    options?: { after?: string; anchorRunId?: string },
+  ): Promise<ConversationReadSnapshot | null>
   /** 按正式提交行 ID 升序分页；省略 afterId 或传 "0" 从首条开始。 */
   getMessagesBySession(sessionId: string, afterId?: string, limit?: number): Promise<readonly Message[]>
   /** 执行恢复只读取所属 Run 的正式消息，不装载其他轮次正文。 */

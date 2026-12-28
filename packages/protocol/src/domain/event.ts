@@ -9,6 +9,7 @@ import type {
 import type { ApprovalDecision } from './approval.js'
 import type { RunQuestion } from './question.js'
 import type { PlanImplementationTarget } from './planning.js'
+import type { AutomationTriggerSource } from './automation.js'
 import type { SessionTaskGroup, TaskGroupChangeReason } from './todo.js'
 
 /**
@@ -57,6 +58,12 @@ export interface RunCreatedEventData {
   inputSourceRef?: string
   /** 方案实施没有正式用户输入，与两个输入引用互斥。 */
   planImplementation?: PlanImplementationTarget
+  /** 仅由宿主为自动化 Run 写入的可信来源事实；不接受普通 HTTP 客户端注入。 */
+  automation?: {
+    automationId: string
+    triggerId: string
+    source: AutomationTriggerSource
+  }
   /** 仅作为恢复观察关联，不参与恢复执行决策。 */
   observation?: TelemetryContext
   runId: string

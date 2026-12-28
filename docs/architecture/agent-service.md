@@ -344,7 +344,7 @@ Run 创建要求 `Idempotency-Key`。当前 Gateway 进程的缓存有效期内�
 
 SSE 从 SQLite 读取，不直接订阅 Pi 内存事件。客户端可用 `after` 序号断线续读，事件顺序由持久化层保证。
 
-Desktop 通过只读 `GET /v1/sessions/:sessionId/conversation` 按 Run 分页读取对话；默认最新 20 个 Run，可用绑定 Session 的游标加载更早历史。消息提交引用、事件、工具结果、审批、状态和事件水位在同一 Agent 库读事务中捕获，助手正文按提交引用从同库 Pi Entry 读取；不暴露尚未提交的原生 Entry。Protocol 提供实时与历史共用的纯展示投影，正文以正式消息为准，可见思考按实际事件恢复，失败轮次未提交输出丢弃。正文与用户交互分隔折叠过程组。工具过程组收起时只显示当前调用状态或「工具记录」入口，不逐项汇总历史动作；按实际展示调用去重的次数仅在展开后显示。单次调用直接展示紧凑记录行。技能按宿主记录的调用 ID 标注原读取行，显式或未关联的技能按事件顺序收在组内。Code Mode 以真实子调用替代纯脚本包装，父脚本自身的异常仍可查看。参数二级展开，已确认执行耗时与近似等待时间分开显示；审批、失败和结果未知在折叠入口保持可见，不改变执行边界。
+Desktop 通过只读 `GET /v1/sessions/:sessionId/conversation` 按 Run 分页读取对话；默认最新 20 个 Run，可用绑定 Session 的游标加载更早历史。消息提交引用、事件、工具结果、审批、状态和事件水位在同一 Agent 库读事务中捕获，助手正文按提交引用从同库 Pi Entry 读取；不暴露尚未提交的原生 Entry。Protocol 提供实时与历史共用的纯展示投影，正文以正式消息为准，可见思考按实际事件恢复，失败轮次未提交输出丢弃。正文与用户交互分隔折叠过程组。工具过程组收起时优先显示当前调用的动作与目标（并发调用不抢占仍在运行的代表项，普通切换按约 250 ms 固定窗口合并，命令单行省略且悬停显示完整原文）；无活跃步骤后按实际成功的调用简短汇总（如「编辑文件 ×2，运行 2 条命令」），无成功记录时保留「工具记录」入口；按实际展示调用去重的次数仅在展开后显示。单次调用直接展示紧凑记录行。技能按宿主记录的调用 ID 标注原读取行，显式或未关联的技能按事件顺序收在组内。Code Mode 以真实子调用替代纯脚本包装，父脚本自身的异常仍可查看。参数二级展开，已确认执行耗时与近似等待时间分开显示；审批、失败和结果未知在折叠入口保持可见，不改变执行边界。
 
 客户端先应用快照，再从活跃 Run 水位之后续读 SSE；刷新期间缓存事件并在快照生效后重放水位之后的部分，会话切换取消旧请求、连接和批处理。正文与思考增量按动画帧合并，结构事件立即处理；Web 流式 Markdown 渲染让位于输入和滚动，正式正文立即校准展示。发送、新建会话、加载历史和事件连接由专用 Hook 管理。普通发送立即清空已提交草稿并显示本地气泡，只有首次插入主动滚到底部；收到 Run ID 后由正式快照原位接管，提交失败在气泡上保留正文、附件和重试入口，不写入正式历史。空闲且没有待处理输入时直接创建 Run，不创建队列项；同一次提交在结果未确认时复用原幂等键和投递方式，不自动重发。声明 `session-input-queue` 后，执行期间或已有待处理输入时，Enter 受理到服务端队列，受理后由现有队列和正式对话展示；问题答复与审批仍使用原入口。
 
@@ -426,3 +426,12 @@ Gateway 默认监听回环地址，`keiko.json` 的 `gateway.port` 指定监听�
 流式预览按已提交事件增量在内存生成，不更新发件版本。发送前校验当前权限、原来源、内容引用及网络状态，为 `pending` 待办记录 `sending` 和尝试 ID，回执按版本与尝试匹配。平台明确成功或拒绝分别记 `sent` 或 `failed`；收不到明确结果记 `unknown`，重启不会主动重发。
 
 Agent 0004 将旧 `channel_messages` 事务迁移到收件和发件表，保留用户数据和可追溯引用。清理复用 `channel.messages_cleanup`，先删符合保留期的已收口发件，再清理无引用收件。`session.delete` 在清理 Job 登记前保持未收口。运行语义见[渠道消息规格](../specs/channel-messages.md)。
+
+## 自动化（Automations）
+
+自动化由在线 Gateway 内置的有限批次后台调度器驱动，不引入独立调度智能体，也不复用会话输入队列或通用 `jobs` 表承担 Agent 执行：
+
+- **专属会话与来源**：固定 6 段 canonical SessionKey `agent:<agentId>:keiko:automation:automation:<routeId>`（`reuse` 模式 `routeId = automationId`，复用单一专属会话；`isolated` 模式 `routeId = logId`，每次执行新建独立会话），并在列表中投影 `channel = 'automation'`。Run 的执行快照使用版本化 `origin.kind = 'automation'`（携带 `automationId`、`triggerId`、`source`），写入 `run.created` 事件事实；专属会话只能由自动化入口创建 Run，禁止普通聊天、入队、重命名或修改模型/目录/权限，但支持审批、回答提问、停止与按权限恢复。
+- **权限与工具**：仅真实 RBAC 用户（具备 `automation:manage` 与 `chat:write`）可创建与触发，禁用 `gateway-token`。执行权限实时跟随目标 Agent 当前 `accessMode`（若为 `full`，实时复核创建者是否仍具备 `chat:full_access`）；工具集合与普通本地 Run 一致，仅关闭斜杠命令解析与自动标题生成。
+- **跨库防重与单执行位**：全局库 `automations` 与 `automation_logs`（`user_version = 8`）管理计划游标、单活跃执行位（`UNIQUE(automation_id) WHERE status IN ('queued','running')`）与独立执行/跳过/错过日志，Agent 库不新增表或迁移。后台派发前先在全局日志预分配 `session_id` 与 `run_id`，再经 `getOrCreateSessionByKey` 与 `TaskRuntime.start({ runId })` 提交，利用 Agent 库 `runs.id` 主键实现跨库崩溃幂等；释放执行位同时确认 Agent Run 终态与进程内执行器退出。
+- **恢复与联防门禁**：普通重启在 `PiRecoveryService` 之前先对账未收口日志，恢复阶段对自动化 Run 复核规则状态与创建者当前权限；全量备份恢复启动时将所有启用规则自动暂停（`status_reason = 'BACKUP_RESTORED'`）并将未收口日志标为 `needs_review`，阻断自动补跑或重放。`TOOL_OUTCOME_UNKNOWN` 同样自动暂停规则并标为 `needs_review`。删除项目或删除智能体若存在任意状态关联自动化一律拦截，须先取消关联或经 `DELETE /v1/automations/:automationId` 删除规则及关联会话。

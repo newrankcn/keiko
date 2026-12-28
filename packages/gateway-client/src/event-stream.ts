@@ -3,6 +3,7 @@ import {
   EVENT_STREAM_PROTOCOL,
   EVENT_STREAM_TICKET_PREFIX,
   GATEWAY_ERROR_CODES,
+  type AutomationChangeEvent,
   type BrowserStateView,
   type EventStreamClientMessage,
   type EventStreamServerMessage,
@@ -78,6 +79,15 @@ export interface NotificationsSubscriptionHandlers {
   onSnapshot: (snapshot: NotificationsSnapshot) => void
   onEvent: (event: NotificationEventPayload) => void
   onAttentionChanged: (snapshot: NotificationsSnapshot) => void
+  onError?: (error: Error) => void
+  onAuthError?: (error: Error) => void
+  onDisconnected?: (error?: Error) => void
+  onReconnected?: () => void
+}
+
+/** 自动化规则与执行日志轻量变更唤醒频道回调。 */
+export interface AutomationsSubscriptionHandlers {
+  onChanged: (event: AutomationChangeEvent) => void
   onError?: (error: Error) => void
   onAuthError?: (error: Error) => void
   onDisconnected?: (error?: Error) => void
@@ -289,6 +299,29 @@ export class EventStreamClient {
           handlers.onEvent(message.data)
         } else if (message.event === 'notifications.attention_changed') {
           handlers.onAttentionChanged(message.data)
+        }
+      },
+      onChannelError: (error) => {
+        unsubscribe()
+        handlers.onError?.(error)
+      },
+      onDisconnected: handlers.onDisconnected,
+      onReconnected: handlers.onReconnected,
+      onAuthError: (error) => {
+        handlers.onAuthError?.(error)
+        handlers.onError?.(error)
+      },
+    })
+    return unsubscribe
+  }
+
+  /** 订阅自动化规则与执行日志变更唤醒频道，复用控制面单条 WebSocket。 */
+  subscribeAutomations(handlers: AutomationsSubscriptionHandlers): () => void {
+    const unsubscribe = this.mount({
+      buildTarget: () => ({ channel: 'automations' }),
+      onMessage: (message) => {
+        if (message.event === 'automations.changed') {
+          handlers.onChanged(message.data)
         }
       },
       onChannelError: (error) => {

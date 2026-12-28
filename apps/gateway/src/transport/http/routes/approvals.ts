@@ -6,9 +6,15 @@ import type { VaultService } from '../../../infrastructure/vault-service.js'
 /** 注册工具审批决策端点，并在决策持久化后唤醒对应 Run。 */
 export function registerApprovalRoutes(
   app: FastifyInstance,
-  dependencies: { store: SessionStore; runtime: TaskRuntime; vault?: VaultService; onApprovalResolved?: (approvalId: string) => void },
+  dependencies: {
+    store: SessionStore
+    runtime: TaskRuntime
+    vault?: VaultService
+    onApprovalResolved?: (approvalId: string) => void
+    automations?: import('../../../infrastructure/automations/automation-service.js').AutomationService
+  },
 ): void {
-  const { store, runtime, vault, onApprovalResolved } = dependencies
+  const { store, runtime, vault, onApprovalResolved, automations } = dependencies
   const decisionChains = new Map<string, Promise<unknown>>()
 
   /** 同一审批的读取、输入暂存与决策串行执行，后到请求不能覆盖已批准请求的输入。 */
@@ -41,7 +47,17 @@ export function registerApprovalRoutes(
       }
       const securityInput = parseVaultApprovalInput(body.vault)
       const run = await store.getRun(approval.runId)
-      if (run) await store.assertSessionUsable(run.sessionId)
+      if (run) {
+        await store.assertSessionUsable(run.sessionId)
+        if (body.decision === 'approve' && run.execution.origin.kind === 'automation' && automations) {
+          const verdict = await automations.verifyRunResumeEligibility(run)
+          if (!verdict.allowResume) {
+            throw Object.assign(new Error(verdict.errorDetails ?? '自动化规则当前不允许批准继续执行'), {
+              code: verdict.errorReason ?? 'AUTOMATION_STATE_CONFLICT',
+            })
+          }
+        }
+      }
 
       if (
         approval.status === 'expired' ||

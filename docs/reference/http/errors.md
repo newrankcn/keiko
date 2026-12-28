@@ -84,6 +84,7 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 52400–52499 | [托管浏览器](#52400) |
 | 52500–52599 | [工作区终端](#52500) |
 | 52600–52699 | [控制面事件流](#52600) |
+| 52700–52799 | [自动化](#52700) |
 
 <a id="50000"></a>
 
@@ -634,3 +635,25 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | --- | --- | --- | --- |
 | 52601 | `STREAM_TICKET_INVALID` | 401 | 事件流连接票据无效或已过期 |
 | 52602 | `STREAM_LIMIT` | 429 | 事件流连接或待用票据已达上限 |
+
+<a id="52700"></a>
+
+## 自动化
+
+| code | 内部标识 | HTTP | 默认说明 |
+| --- | --- | --- | --- |
+| 52701 | `AUTOMATION_NOT_FOUND` | 404 | 自动化规则不存在 |
+| 52702 | `AUTOMATION_LOG_NOT_FOUND` | 404 | 自动化执行日志不存在 |
+| 52703 | `AUTOMATION_SCHEDULE_INVALID` | 400 | 自动化调度计划配置不合法 |
+| 52704 | `AUTOMATION_TIMEZONE_INVALID` | 400 | 自动化时区不合法 |
+| 52705 | `AUTOMATION_ONE_SHOT_IN_PAST` | 400 | 一次性计划触发时间必须晚于当前时间 |
+| 52706 | `AUTOMATION_DST_NONEXISTENT` | 400 | 所选本地时间落在夏令时不存在时段，请重新选择 |
+| 52707 | `AUTOMATION_STATE_CONFLICT` | 409 | 当前自动化规则状态不允许此操作 |
+| 52708 | `AUTOMATION_BUSY` | 409 | 自动化规则仍有未结束的执行任务 |
+| 52709 | `AUTOMATION_TARGET_LOCKED` | 409 | 已创建专属会话后不可修改执行智能体、项目或会话模式，请新建规则 |
+| 52710 | `AUTOMATION_SESSION_UNAVAILABLE` | 409 | 自动化专属会话不可用或已被删除 |
+| 52711 | `AUTOMATION_FORBIDDEN` | 403 | 无权操作该自动化规则 |
+| 52712 | `AUTOMATION_REAL_USER_REQUIRED` | 403 | 自动化仅支持真实登录账号使用，不支持 Gateway Token |
+| 52713 | `AUTOMATION_OPTIMIZE_BUSY` | 429 | 草稿优化正在进行中，请稍候 |
+| 52714 | `AUTOMATION_OPTIMIZE_TIMEOUT` | 504 | 草稿优化超时，请稍后重试 |
+| 52715 | `AUTOMATION_HIGH_FREQUENCY_CONFIRMATION_REQUIRED` | 428 | 高频执行会显著增加模型与存储消耗，请确认后再启用 |

@@ -7,6 +7,10 @@ import type { PlanImplementationTarget } from '../domain/planning.js'
 /** 创建并启动一次 Run 所需的稳定输入。 */
 export interface StartRunInput {
   sessionId: string
+  /** 仅可信宿主预分配的稳定 Run ID（如自动化跨库崩溃防重）；HTTP 客户端不接受此字段。 */
+  runId?: string
+  /** 仅可信宿主传入的已预留并发槽标识；Run 创建提交后无缝交接给正式租约。 */
+  reservationId?: string
   /** 仅可信宿主传入的已认领队列记录；HTTP 创建 Run 不接受此字段。 */
   inputRef?: string
   /** 随 inputRef 传入的已认领版本；创建事务据此拒绝旧认领。 */

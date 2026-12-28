@@ -112,6 +112,8 @@ import type { WebUpdateService } from '../../infrastructure/web-update-service.j
 import type { GatewayRestartService } from '../../infrastructure/gateway-restart.js'
 import type { BackupService } from '../../infrastructure/backup/backup-service.js'
 import { registerBackupRoutes } from './routes/backup.js'
+import type { AutomationService } from '../../infrastructure/automations/automation-service.js'
+import { registerAutomationRoutes } from './routes/automations.js'
 
 export { isAllowedOrigin } from './security.js'
 
@@ -192,6 +194,8 @@ export interface ServerDependencies {
   /** 主会话当前指针与 CAS reset 能力。 */
   sessionRoutes?: SessionRouteStore
   sessionRoutingSettings?: ResolvedSessionRoutingSettings
+  /** 自动化规则管理、调度预览与草稿优化服务。 */
+  automations?: AutomationService
 }
 
 function safeTokenEqual(actual: string, expected: string): boolean {
@@ -205,7 +209,7 @@ function safeTokenEqual(actual: string, expected: string): boolean {
 
 function createDefaultGatewayStatus(deps: Pick<
   ServerDependencies,
-  'modelProviderService' | 'agentConfiguration' | 'jobs' | 'agentDeletion' | 'mcpServerService' | 'channelManager' | 'memory' | 'attachments' | 'inputs' | 'worktrees' | 'gitCommits' | 'plans' | 'systemSettings' | 'systemUpdates' | 'systemBackups' | 'telemetry' | 'vault' | 'authService' | 'skillManagement' | 'managedBrowser' | 'requireAuth' | 'gatewayToken'
+  'modelProviderService' | 'agentConfiguration' | 'jobs' | 'agentDeletion' | 'mcpServerService' | 'channelManager' | 'memory' | 'attachments' | 'inputs' | 'worktrees' | 'gitCommits' | 'plans' | 'systemSettings' | 'systemUpdates' | 'systemBackups' | 'telemetry' | 'vault' | 'authService' | 'skillManagement' | 'managedBrowser' | 'requireAuth' | 'gatewayToken' | 'automations'
 >): GatewayStatusResponse {
   return {
     instanceId: 'test-instance',
@@ -256,6 +260,7 @@ function createDefaultGatewayStatus(deps: Pick<
       ...(deps.modelProviderService ? ['model-providers' as const] : []),
       ...(deps.mcpServerService ? ['mcp-management' as const] : []),
       ...(deps.channelManager ? ['message-channels' as const] : []),
+      ...(deps.automations ? ['automations' as const] : []),
     ],
   }
 }
@@ -496,6 +501,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       store: deps.store,
       inputs: deps.inputs,
       managedBrowser: deps.managedBrowser,
+      automations: deps.automations,
       authService: deps.authService,
       requireAuth,
       allowedOrigins: streamOrigins,
@@ -610,6 +616,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     if (deps.curations) registerMemoryCurationRoutes(app, deps.curations)
     if (deps.skillManagement) await registerSkillRoutes(app, deps.skillManagement)
     if (deps.systemBackups) await registerBackupRoutes(app, deps.systemBackups, assertRestartWritable)
+    if (deps.automations) registerAutomationRoutes(app, deps.automations)
   }, { prefix: basePath === '/' ? '' : basePath })
 
   return app

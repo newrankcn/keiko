@@ -89,17 +89,10 @@ function createProfileGuard(
       if (typeof quote !== 'string' || !quote.trim()) {
         throw profileError('INVALID_ARGUMENTS', '档案修改必须引用当前正式用户输入')
       }
-      let after = '0'
-      while (true) {
-        if (context.signal.aborted) throw profileError('TOOL_CANCELLED', '档案来源校验已取消')
-        if (Date.now() >= Date.parse(context.deadline)) throw profileError('TOOL_TIMEOUT', '档案来源校验超时')
-        const messages = await store.getMessagesBySession(run.sessionId, after, 200)
-        if (messages.some((message) => message.runId === run.id && message.role === 'user' && message.content.includes(quote))) return
-        if (messages.length < 200) break
-        const next = messages[messages.length - 1].recordId
-        if (BigInt(next) <= BigInt(after)) break
-        after = next
-      }
+      if (context.signal.aborted) throw profileError('TOOL_CANCELLED', '档案来源校验已取消')
+      if (Date.now() >= Date.parse(context.deadline)) throw profileError('TOOL_TIMEOUT', '档案来源校验超时')
+      const messages = await store.getMessagesByRun(run.id)
+      if (messages.some((message) => message.runId === run.id && message.role === 'user' && message.content.includes(quote))) return
       throw profileError('INVALID_ARGUMENTS', '没有可核对的当前正式用户消息')
     },
   }

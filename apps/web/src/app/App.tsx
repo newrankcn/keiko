@@ -64,7 +64,7 @@ const RECONNECT_BACKOFF_MS = [1000, 2000, 3000, 5000] as const
 /** 只允许返回应用内业务页面，避免凭据验证后跳到外部或形成连接页循环。 */
 function getReturnPath(value: unknown): string {
   if (typeof value !== 'string') return '/'
-  return /^\/(?:sessions\/[^/?#]+|settings(?:\/(?:agents|providers|mcp|channels|memory|skills|extensions|vault|backup|system|users|roles|appearance|notifications))?)$/.test(value)
+  return /^\/(?:sessions\/[^/?#]+(?:\?runId=[^&#]+)?|automations(?:\/(?:new|[^/?#]+(?:\/edit)?))?|settings(?:\/(?:agents|providers|mcp|channels|memory|skills|extensions|vault|backup|system|users|roles|appearance|notifications))?)$/.test(value)
     ? value : '/'
 }
 
@@ -322,8 +322,9 @@ export function App() {
     if (!connected || needsSetup) return
     const runtime = startNotificationRuntime({
       initialSessionId: activeRouteSessionIdRef.current,
-      navigateToSession: (targetSessionId) => {
-        navigate(`/sessions/${encodeURIComponent(targetSessionId)}`)
+      navigateToSession: (targetSessionId, targetRunId) => {
+        const suffix = targetRunId ? `?runId=${encodeURIComponent(targetRunId)}` : ''
+        navigate(`/sessions/${encodeURIComponent(targetSessionId)}${suffix}`)
       },
       onAuthError: () => { void requireAuthentication() },
     })
@@ -464,7 +465,7 @@ export function App() {
       <Navigate
         to={isUninitialized ? '/setup' : '/connect'}
         replace
-        state={{ from: location.pathname }}
+        state={{ from: `${location.pathname}${location.search}` }}
       />
     )
   }
@@ -498,6 +499,10 @@ export function App() {
           )} />
         <Route path="/" element={<WorkbenchHost {...pageProps} />} />
         <Route path="/sessions/:sessionId" element={<WorkbenchHost {...pageProps} />} />
+        <Route path="/automations" element={<WorkbenchHost {...pageProps} automationView="list" />} />
+        <Route path="/automations/new" element={<WorkbenchHost {...pageProps} automationView="create" />} />
+        <Route path="/automations/:automationId" element={<WorkbenchHost {...pageProps} automationView="detail" />} />
+        <Route path="/automations/:automationId/edit" element={<WorkbenchHost {...pageProps} automationView="edit" />} />
         <Route path="/settings/:tab?" element={<SettingsPage {...pageProps} />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

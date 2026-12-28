@@ -61,8 +61,14 @@ export function createMemoryTools(memory: AgentMemoryPort, store: SessionStore, 
       const agentId = context.agentId!
       const run = await store.getRun(context.runId!)
       if (!run) throw memoryError('TOOL_CANCELLED', '原 Run 不存在')
-      const access = { agentId, runtimeKey: run.execution.origin.kind !== 'local' ? run.execution.runtimeKey : null,
-        workingDirectory: context.workingDirectory, historyAllowed: context.runConfig?.contextDocuments?.memoryEnabled === true }
+      const access = {
+        agentId,
+        runtimeKey: run.execution.origin.kind !== 'local' && run.execution.origin.kind !== 'automation'
+          ? run.execution.runtimeKey
+          : null,
+        workingDirectory: context.workingDirectory,
+        historyAllowed: context.runConfig?.contextDocuments?.memoryEnabled === true,
+      }
       const output = name === 'memory_search' ? await recall.search(access, input as RecallSearchInput, guard)
         : name === 'memory_get' ? await recall.get(access, input as RecallGetInput, guard)
         : name === 'memory_explain' ? await recall.explain(access, input as MemoryExplainInput, guard)
@@ -94,18 +100,11 @@ function createMemoryGuard(store: SessionStore, context: ToolContext, quote: str
       if (typeof quote !== 'string' || !quote.trim()) {
         throw memoryError('INVALID_ARGUMENTS', '记忆变更必须引用当前正式用户消息中的明确要求')
       }
-      // 只读取本 Run 已正式提交的原文；引导已送达才可作为来源，引用正文不参与。
-      let after = '0'
-      while (true) {
-        if (context.signal.aborted) throw memoryError('TOOL_CANCELLED', '记忆操作已取消')
-        if (Date.now() >= Date.parse(context.deadline)) throw memoryError('TOOL_TIMEOUT', '记忆来源校验超时')
-        const messages = await store.getMessagesBySession(run.sessionId, after, 200)
-        if (messages.some((message) => message.runId === run.id && message.role === 'user' && message.content.includes(quote))) return
-        if (messages.length < 200) break
-        const next = messages[messages.length - 1].recordId
-        if (BigInt(next) <= BigInt(after)) break
-        after = next
-      }
+      // 只读取本 Run 已正式提交的原文；避免在长会话中全表扫描其他历史轮次。
+      if (context.signal.aborted) throw memoryError('TOOL_CANCELLED', '记忆操作已取消')
+      if (Date.now() >= Date.parse(context.deadline)) throw memoryError('TOOL_TIMEOUT', '记忆来源校验超时')
+      const messages = await store.getMessagesByRun(run.id)
+      if (messages.some((message) => message.runId === run.id && message.role === 'user' && message.content.includes(quote))) return
       throw memoryError('INVALID_ARGUMENTS', '没有可核对的当前正式用户消息')
     },
   }

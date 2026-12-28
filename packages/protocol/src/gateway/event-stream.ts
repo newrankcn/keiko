@@ -3,6 +3,7 @@ import type { SessionMode } from '../domain/planning.js'
 import type { SessionInputSnapshot } from '../domain/session-input.js'
 import type { SessionTaskGroup } from '../domain/todo.js'
 import type { BrowserStateView } from './browser.js'
+import type { AutomationChangeEvent } from './automations.js'
 import type { SessionCapabilities, SessionListItem } from './index.js'
 import type { NotificationEventPayload, NotificationsSnapshot } from './notifications.js'
 import type { GatewayHttpErrorName } from './response.js'
@@ -47,6 +48,7 @@ export type EventStreamSubscribeTarget =
   | { channel: 'session'; sessionId: string; afterId?: string }
   | { channel: 'browser.status' }
   | { channel: 'notifications' }
+  | { channel: 'automations' }
 
 /** 客户端经由控制面 WebSocket 发送的订阅控制消息。 */
 export type EventStreamClientMessage =
@@ -73,6 +75,7 @@ export type EventStreamServerMessage =
   | { type: 'event'; subId: string; event: 'notifications.snapshot'; data: NotificationsSnapshot }
   | { type: 'event'; subId: string; event: 'notification.event'; data: NotificationEventPayload }
   | { type: 'event'; subId: string; event: 'notifications.attention_changed'; data: NotificationsSnapshot }
+  | { type: 'event'; subId: string; event: 'automations.changed'; data: AutomationChangeEvent }
   /** 单频道鉴权或业务异常（如 SESSION_NOT_FOUND / PERMISSION_DENIED），不中断同连接其他频道。 */
   | { type: 'channel.error'; subId: string; code: GatewayHttpErrorName; message: string }
   | { type: 'unsubscribed'; subId: string }

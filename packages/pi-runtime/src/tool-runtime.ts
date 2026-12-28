@@ -151,7 +151,9 @@ export class PiToolRuntime {
     const enabled = new Set(context.config.resourceAccess.enabledTools)
     const policy = context.config.resourceAccess.toolPolicy
     const builtins = [...this.tools.values(), ...(context.config.extensionTools ?? []).map((tool) => this.fromExtension(tool))].filter((tool) => {
-      if (tool.definition.name === QUESTION_TOOL_NAME && context.config.execution.origin.kind !== 'local') return false
+      if (tool.definition.name === QUESTION_TOOL_NAME &&
+          context.config.execution.origin.kind !== 'local' &&
+          context.config.execution.origin.kind !== 'automation') return false
       if (tool.definition.name === MCP_SEARCH_TOOL_NAME) return Boolean(context.config.mcp)
       if (!enabled.has(tool.definition.name)) return false
       return resolvePolicy(tool, policy[tool.definition.name], resolveAccessPolicy(context).mode) !== 'deny'
@@ -224,8 +226,11 @@ export class PiToolRuntime {
   /** 策略与意图持久化完成前，不能创建物理执行区间。 */
   private async invokeAuthorized(call: ToolCall, context: RunContext, executor: InternalToolExecutor, authorize: TelemetrySpanHandle, parent?: TelemetryContext): Promise<ToolDispatch> {
     const startedAt = Date.now()
-    if (call.name === QUESTION_TOOL_NAME && (context.parentToolCallId || context.config.execution.origin.kind !== 'local')) {
-      return result(call.toolCallId, 'Call question directly from a local Web conversation, outside codemode', 'QUESTION_FORBIDDEN', startedAt)
+    if (call.name === QUESTION_TOOL_NAME && (
+      context.parentToolCallId ||
+      (context.config.execution.origin.kind !== 'local' && context.config.execution.origin.kind !== 'automation')
+    )) {
+      return result(call.toolCallId, 'Call question directly from a local or automation Web conversation, outside codemode', 'QUESTION_FORBIDDEN', startedAt)
     }
     if (context.signal.aborted) {
       return result(call.toolCallId, 'Tool execution cancelled', 'TOOL_CANCELLED', startedAt)

@@ -25,6 +25,7 @@ export function LeftSidebar({
   resizeHandle,
   searchQuery,
   setSearchQuery,
+  automationsNav,
   updateAction,
   onOpenSettings,
   onDisconnect,
@@ -33,6 +34,8 @@ export function LeftSidebar({
   narrow: boolean; open: boolean; onOpenChange: (open: boolean) => void
   width?: number; resizeHandle?: ReactNode
   searchQuery: string; setSearchQuery: (query: string) => void; children: ReactNode
+  /** 宿主按能力与权限装配的可选「自动化」导航入口。 */
+  automationsNav?: ReactNode
   /** 宿主按权限与更新状态装配的可选入口，放在设置按钮左侧。 */
   updateAction?: ReactNode
   onOpenSettings: () => void
@@ -78,6 +81,7 @@ export function LeftSidebar({
         </div>
 
         {/* 使用块布局约束滚动内容，避免长标题撑宽默认表格布局并挤出右侧按钮。 */}
+        {automationsNav && <div className="px-2.5 pb-1.5 shrink-0">{automationsNav}</div>}
         <ScrollArea className="flex-1 min-h-0 px-2.5 py-1 [&_[data-radix-scroll-area-viewport]>div]:block!">
           <div className="space-y-5 pb-4">{children}</div>
         </ScrollArea>

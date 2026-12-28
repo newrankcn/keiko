@@ -164,6 +164,20 @@ import type {
   UpdateRoleInput,
   UpdateUserInput,
   UserView,
+  AutomationView,
+  AutomationLogView,
+  AutomationListResponse,
+  AutomationLogListResponse,
+  CreateAutomationInput,
+  UpdateAutomationInput,
+  EnableAutomationInput,
+  ListAutomationsQuery,
+  PreviewAutomationScheduleInput,
+  PreviewAutomationScheduleResponse,
+  OptimizeAutomationDraftInput,
+  OptimizeAutomationDraftResponse,
+  RunAutomationNowResponse,
+  DeleteAutomationResponse,
 } from '@keiko/protocol/gateway'
 import type { SessionInputSnapshot, WebReplyTarget } from '@keiko/protocol/domain'
 import type { EditSessionInputRequest, SessionInputResponse, SteerSessionInputRequest, SubmitWebSessionInput } from '@keiko/protocol/gateway'
@@ -183,6 +197,7 @@ export {
   EventStreamChannelError,
   EventStreamClient,
   defaultEventStreamBackoffMs,
+  type AutomationsSubscriptionHandlers,
   type BrowserStatusSubscriptionHandlers,
   type EventStreamClientOptions,
   type NotificationsSubscriptionHandlers,
@@ -191,6 +206,7 @@ export {
 } from './event-stream.js'
 import {
   EventStreamClient,
+  type AutomationsSubscriptionHandlers,
   type BrowserStatusSubscriptionHandlers,
   type NotificationsSubscriptionHandlers,
   type SessionEventsSubscriptionOptions,
@@ -383,6 +399,11 @@ export class KeikoGatewayClient {
   /** 通过控制面单条 WebSocket 订阅实时消息通知与待处理提醒状态。 */
   subscribeNotifications(handlers: NotificationsSubscriptionHandlers): () => void {
     return this.getEventStream().subscribeNotifications(handlers)
+  }
+
+  /** 通过控制面单条 WebSocket 订阅自动化规则与执行日志变更唤醒事件。 */
+  subscribeAutomations(handlers: AutomationsSubscriptionHandlers): () => void {
+    return this.getEventStream().subscribeAutomations(handlers)
   }
 
   /** 显式断开当前控制面 WebSocket 并取消重连（用于登出或切换实例）。 */
@@ -1559,10 +1580,12 @@ export class KeikoGatewayClient {
   /** 明确清除当前已接纳观察；不改变业务记录或取消执行。 */
   clearSystemTraces(): Promise<void> { return this.request('/v1/system/traces', { method: 'DELETE' }) }
 
-  /** 读取事务一致的对话快照；before 仅接受同一 Session 返回的 nextCursor。 */
+  /** 读取事务一致的对话快照；before / after 仅接受同一 Session 返回的游标，anchorRunId 定位指定 Run 窗口。 */
   getConversation(sessionId: string, input: ConversationSnapshotInput = {}, signal?: AbortSignal): Promise<ConversationSnapshotResponse> {
     const query = new URLSearchParams()
     if (input.before !== undefined) query.set('before', input.before)
+    if (input.after !== undefined) query.set('after', input.after)
+    if (input.anchorRunId !== undefined) query.set('anchorRunId', input.anchorRunId)
     if (input.limit !== undefined) query.set('limit', String(input.limit))
     if (input.includeStatistics !== undefined) query.set('includeStatistics', String(input.includeStatistics))
     return this.request(`/v1/sessions/${encodeURIComponent(sessionId)}/conversation?${query.toString()}`, { signal })
@@ -2047,6 +2070,166 @@ export class KeikoGatewayClient {
     await this.request<void>(`/v1/users/${encodeURIComponent(userId)}`, {
       method: 'DELETE',
       headers: ifMatchHeaders(expectedRevision),
+    })
+  }
+
+  /** 列出当前账号可见的自动化规则与实例默认 IANA 时区。 */
+  listAutomations(query: ListAutomationsQuery = {}, signal?: AbortSignal): Promise<AutomationListResponse> {
+    const params = new URLSearchParams()
+    if (query.status) params.set('status', query.status)
+    if (query.agentId) params.set('agentId', query.agentId)
+    if (query.projectId) params.set('projectId', query.projectId)
+    if (query.createdBy) params.set('createdBy', query.createdBy)
+    const suffix = params.toString() ? `?${params.toString()}` : ''
+    return this.request<AutomationListResponse>(`/v1/automations${suffix}`, { signal })
+  }
+
+  /** 查询单条自动化规则详情。 */
+  async getAutomation(automationId: string, signal?: AbortSignal): Promise<AutomationView> {
+    return (await this.request<{ automation: AutomationView }>(
+      `/v1/automations/${encodeURIComponent(automationId)}`,
+      { signal },
+    )).automation
+  }
+
+  /** 创建自动化规则；支持 Idempotency-Key 防重提交。 */
+  async createAutomation(input: CreateAutomationInput, idempotencyKey?: string): Promise<AutomationView> {
+    const headers = idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined
+    return (await this.request<{ automation: AutomationView }>('/v1/automations', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(input),
+    })).automation
+  }
+
+  /** 更新自动化规则（支持 If-Match 乐观锁）。 */
+  async updateAutomation(
+    automationId: string,
+    input: UpdateAutomationInput,
+    expectedRevision?: string,
+  ): Promise<AutomationView> {
+    return (await this.request<{ automation: AutomationView }>(
+      `/v1/automations/${encodeURIComponent(automationId)}`,
+      {
+        method: 'PATCH',
+        headers: ifMatchHeaders(expectedRevision),
+        body: JSON.stringify(input),
+      },
+    )).automation
+  }
+
+  /** 启用自动化规则（支持高频二次确认与 If-Match 乐观锁）。 */
+  async enableAutomation(
+    automationId: string,
+    input: EnableAutomationInput = {},
+    expectedRevision?: string,
+  ): Promise<AutomationView> {
+    return (await this.request<{ automation: AutomationView }>(
+      `/v1/automations/${encodeURIComponent(automationId)}/enable`,
+      {
+        method: 'POST',
+        headers: ifMatchHeaders(expectedRevision),
+        body: JSON.stringify(input),
+      },
+    )).automation
+  }
+
+  /** 暂停自动化规则（不中止已在途执行，支持 If-Match 乐观锁）。 */
+  async pauseAutomation(automationId: string, expectedRevision?: string): Promise<AutomationView> {
+    return (await this.request<{ automation: AutomationView }>(
+      `/v1/automations/${encodeURIComponent(automationId)}/pause`,
+      {
+        method: 'POST',
+        headers: ifMatchHeaders(expectedRevision),
+        body: JSON.stringify({}),
+      },
+    )).automation
+  }
+
+  /** 归档自动化规则（要求无在途执行，支持 If-Match 乐观锁）。 */
+  async archiveAutomation(automationId: string, expectedRevision?: string): Promise<AutomationView> {
+    return (await this.request<{ automation: AutomationView }>(
+      `/v1/automations/${encodeURIComponent(automationId)}/archive`,
+      {
+        method: 'POST',
+        headers: ifMatchHeaders(expectedRevision),
+        body: JSON.stringify({}),
+      },
+    )).automation
+  }
+
+  /** 删除非启用且无在途执行的自动化规则并清理全部关联会话与执行日志。 */
+  deleteAutomation(automationId: string, expectedRevision?: string): Promise<DeleteAutomationResponse> {
+    return this.request<DeleteAutomationResponse>(
+      `/v1/automations/${encodeURIComponent(automationId)}`,
+      {
+        method: 'DELETE',
+        headers: ifMatchHeaders(expectedRevision),
+      },
+    )
+  }
+
+  /** 手动立即执行一次自动化规则（不消耗一次性计划，不移动下次定时游标）。 */
+  runAutomationNow(automationId: string, idempotencyKey?: string): Promise<RunAutomationNowResponse> {
+    const headers = idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined
+    return this.request<RunAutomationNowResponse>(
+      `/v1/automations/${encodeURIComponent(automationId)}/run-now`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      },
+    )
+  }
+
+  /** 停止排队中或运行中的单条自动化执行日志。 */
+  async stopAutomationLog(automationId: string, logId: string): Promise<AutomationLogView> {
+    return (await this.request<{ log: AutomationLogView }>(
+      `/v1/automations/${encodeURIComponent(automationId)}/logs/${encodeURIComponent(logId)}/stop`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    )).log
+  }
+
+  /** 分页读取自动化规则的独立执行日志（不合并区间）。 */
+  listAutomationLogs(
+    automationId: string,
+    options: { cursor?: string; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<AutomationLogListResponse> {
+    const params = new URLSearchParams()
+    if (options.cursor) params.set('cursor', options.cursor)
+    if (options.limit !== undefined) params.set('limit', String(options.limit))
+    const suffix = params.toString() ? `?${params.toString()}` : ''
+    return this.request<AutomationLogListResponse>(
+      `/v1/automations/${encodeURIComponent(automationId)}/logs${suffix}`,
+      { signal },
+    )
+  }
+
+  /** 服务端校验并预览未来触发时间点与高频告警状态。 */
+  previewAutomationSchedule(
+    input: PreviewAutomationScheduleInput,
+    signal?: AbortSignal,
+  ): Promise<PreviewAutomationScheduleResponse> {
+    return this.request<PreviewAutomationScheduleResponse>('/v1/automations/preview-schedule', {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    })
+  }
+
+  /** 使用目标智能体模型执行无工具草稿描述优化，仅返回建议正文不改标题不保存。 */
+  optimizeAutomationDraft(
+    input: OptimizeAutomationDraftInput,
+    signal?: AbortSignal,
+  ): Promise<OptimizeAutomationDraftResponse> {
+    return this.request<OptimizeAutomationDraftResponse>('/v1/automations/optimize-draft', {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
     })
   }
 

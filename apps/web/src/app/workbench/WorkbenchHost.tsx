@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
-import { useNavigate, useParams } from 'react-router'
+import React, { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
 import type { AccessMode, SessionMode } from '@keiko/protocol'
 import { getDefaultThinkingLevel, getModelThinkingLevels, isRunTerminalStatus } from '@keiko/protocol/domain'
 import type { DeleteFileEntryResult, RenameFileEntryResult, SessionCapabilities, ModelProviderView, ConversationRunView } from '@keiko/protocol/gateway'
@@ -19,6 +19,7 @@ import {
   resumeRun,
   prepareGatewayConnection,
   isGatewayAuthenticationError,
+  isAutomationsAvailable,
   isManagedBrowserAvailable,
   isPlanImplementationAvailable,
   isTerminalAvailable,
@@ -57,7 +58,10 @@ import { parseLocalFileLink } from '../../ui/file-links.js'
 import { parseSessionPlanLink } from '../../models/workspace/plan-link.js'
 
 import type { SidebarProjectHostActions, SidebarProjectSnapshot } from '@keiko/protocol/extension'
-import { FolderGit2, ShieldAlert } from 'lucide-react'
+import { CalendarClock, ExternalLink, FolderGit2, Loader2, Play, ShieldAlert, Square } from 'lucide-react'
+import { notificationStore } from '../../models/notifications/notification-store.js'
+import { Badge } from '../../ui/badge.js'
+import { Button } from '../../ui/button.js'
 import { InternalRegion, ProjectSlot } from '../../runtime/slot-renderer.js'
 import { AppFrame } from '../../features/layout/AppFrame.js'
 import { BrowserPanelPortal } from '../../features/managed-browser/BrowserPanelPortal.js'
@@ -104,24 +108,43 @@ import { subscribeViewport, getViewportWidth, LEFT_SIDEBAR_MIN_WIDTH, RIGHT_SIDE
 import { RIGHT_SIDEBAR_DEFAULT_WIDTH, resolveSidebarLayoutWidths } from '../../models/layout/sidebar-width.js'
 import { useAnyPermission, useAuth, usePermission } from '../../features/auth/usePermission.js'
 import { useTerminalWorkspace } from '../../features/terminal/TerminalPanel.js'
+import { AutomationsWorkbenchLayoutContext } from '../../features/automations/AutomationsShell.js'
 import { SystemUpdateButton } from '../SystemUpdateButton.js'
 
+const AutomationsListPage = lazy(() => import('../../features/automations/AutomationsListPage.js')
+  .then((module) => ({ default: module.AutomationsListPage })))
+const AutomationFormPage = lazy(() => import('../../features/automations/AutomationFormPage.js')
+  .then((module) => ({ default: module.AutomationFormPage })))
+const AutomationDetailPage = lazy(() => import('../../features/automations/AutomationDetailPage.js')
+  .then((module) => ({ default: module.AutomationDetailPage })))
+
+export type WorkbenchAutomationView = 'list' | 'create' | 'detail' | 'edit'
+
 /** 工作台路由装配入口，连接会话模型与各区域的固定操作。 */
-export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
+export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automationView }: {
   /** 鉴权失效时先验证最新凭据，确认失效后卸载任务台并交回登录页。 */
   onAuthenticationRequired?: () => void | Promise<unknown>
   /** 仅退出客户端连接，服务端任务继续运行。 */
   onDisconnect?: (options?: { revokeAll?: boolean }) => void
+  /** 传入时在主内容区渲染自动化管理视图，同时保持左侧导航区域可见。 */
+  automationView?: WorkbenchAutomationView
 }) {
+  const isAutomationView = Boolean(automationView)
   const canWriteChat = usePermission('chat:write')
   const canReply = usePermission('channel:reply')
   const canFullAccess = usePermission('chat:full_access')
   const canWriteProjects = usePermission('project:write')
+  const canManageAutomations = usePermission('automation:manage')
   const canReadFileManager = useAnyPermission(['file_manager:read', 'file_manager:write'])
   const canWriteFileManager = usePermission('file_manager:write')
   const canViewBrowser = usePermission('browser:view')
   const canOperateBrowser = usePermission('browser:operate')
   const isGatewayHealthy = useStore(appStore, (state) => state.isGatewayHealthy)
+  const attentionBySession = useStore(notificationStore, (state) => state.attentionBySession)
+  const automationAttentionCount = useMemo(
+    () => Object.values(attentionBySession).filter((item) => Boolean(item.automationId)).length,
+    [attentionBySession],
+  )
   const browserAvailable = canViewBrowser && isGatewayHealthy && isManagedBrowserAvailable()
   const effectiveFileManagerAdapter = useMemo(
     () => (canWriteFileManager
@@ -138,8 +161,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     alive.current = true
     return () => { alive.current = false }
   }, [])
+  const location = useLocation()
   const navigate = useNavigate()
-  const { sessionId } = useParams<{ sessionId: string }>()
+  const { sessionId, automationId } = useParams<{ sessionId: string; automationId: string }>()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const anchorRunId = searchParams.get('runId')
   const windowWidth = useSyncExternalStore(subscribeViewport, getViewportWidth)
   const isWide = windowWidth >= RIGHT_SIDEBAR_MIN_WIDTH
   const isNarrow = windowWidth < LEFT_SIDEBAR_MIN_WIDTH
@@ -328,7 +354,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
 
   // Zustand Store Selectors
   const activeRightPage = getActiveBuiltinPage(rightSidebar)
-  const browserMounted = browserAvailable && rightSidebar.open && activeRightPage === 'browser'
+  const browserMounted = !isAutomationView && browserAvailable && rightSidebar.open && activeRightPage === 'browser'
   useEffect(() => {
     if (!browserMounted && browserExpanded) setBrowserExpanded(false)
   }, [browserExpanded, browserMounted])
@@ -354,7 +380,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   } = resolveSidebarLayoutWidths({
     windowWidth,
     isWide,
-    rightOpen: rightSidebar.open,
+    rightOpen: !isAutomationView && rightSidebar.open,
     leftWidth: draggingLeftWidth ?? leftSidebarWidth,
     rightWidth: filePanelWidth,
   })
@@ -369,6 +395,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const currentSessionCapabilities = currentSession
     ? sessionCapabilities[currentSession.id]
     : undefined
+  const isAutomationSession = Boolean(
+    currentSession && (currentSessionCapabilities?.isAutomation || currentSessionSource?.isAutomation),
+  )
+  const automationRuleId = currentSessionCapabilities?.automationId
   const channelQueue = Boolean(currentSessionCapabilities?.canQueueWebInput)
   const canSubmitInput = Boolean(currentSessionCapabilities?.canStartRun || channelQueue)
   const currentAgent = useStore(appStore, selectCurrentAgent)
@@ -455,7 +485,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
 
   // 选择器只服务于打开时的会话和权限上下文，切换后销毁并取消旧目录请求。
   useEffect(() => { setIsPickingRunDirectory(false) }, [
-    effectiveAgentId, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveDraftPermissionMode, isGatewayHealthy,
+    effectiveAgentId, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveDraftPermissionMode, isGatewayHealthy, isAutomationView,
   ])
   // 切换会话、项目、智能体或显式工作目录后，文件管理器回归对应上下文的默认起点（智能体对话默认回到 ~）。
   useEffect(() => { setCustomFileManagerRoot(null) }, [
@@ -620,7 +650,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       ))
       setSessionCapabilities((current) => (
         current[session.id]?.canStartRun === session.capabilities.canStartRun &&
-        current[session.id]?.canQueueWebInput === session.capabilities.canQueueWebInput
+        current[session.id]?.canQueueWebInput === session.capabilities.canQueueWebInput &&
+        current[session.id]?.isAutomation === session.capabilities.isAutomation &&
+        current[session.id]?.automationId === session.capabilities.automationId
           ? current
           : { ...current, [session.id]: session.capabilities }
       ))
@@ -647,11 +679,17 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const conversation = useConversation(currentSession?.id ?? null, isGatewayHealthy, (sessionId, capabilities) => {
     setSessionCapabilities((current) =>
       current[sessionId]?.canStartRun === capabilities.canStartRun &&
-      current[sessionId]?.canQueueWebInput === capabilities.canQueueWebInput
+      current[sessionId]?.canQueueWebInput === capabilities.canQueueWebInput &&
+      current[sessionId]?.isAutomation === capabilities.isAutomation &&
+      current[sessionId]?.automationId === capabilities.automationId
         ? current
         : { ...current, [sessionId]: capabilities },
     )
-  }, onAuthenticationRequired)
+  }, onAuthenticationRequired, anchorRunId)
+  const handleJumpToLatest = useCallback(async () => {
+    if (anchorRunId) setSearchParams({}, { replace: true })
+    await conversation.jumpToLatest()
+  }, [anchorRunId, conversation, setSearchParams])
   const refreshConversation = conversation.refresh
   const inputQueue = useMemo(() => ({
     snapshot: conversation.inputQueue,
@@ -1026,7 +1064,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     ? { agentId: effectiveAgentId, path: gitDirectory, ...gitAccess } : null,
   [terminalOwner, gitDirectory, effectiveAgent, effectiveAgentId, sessionId,
     currentSession, effectiveProjectId, effectiveProject, gitAccess])
-  const terminal = useTerminalWorkspace(terminalOwner, terminalTarget, isGatewayHealthy && !currentSessionExpired, onAuthenticationRequired)
+  const terminal = useTerminalWorkspace(
+    terminalOwner,
+    isAutomationView ? null : terminalTarget,
+    isGatewayHealthy && !currentSessionExpired && !isAutomationView,
+    onAuthenticationRequired,
+  )
   const fileManagerAvailable = canReadFileManager && fileManagerRoots.length > 0
   const fileManagerUnavailableReason = !canReadFileManager
     ? ('no-permission' as const)
@@ -1069,10 +1112,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     handleAddReference(content, comment, true), [handleAddReference])
 
   const sidebarSnapshot: SidebarProjectSnapshot = useMemo(() => readonlySnapshot({ projects, sessions, agents,
-    currentSessionId: currentSession?.id ?? null, draftProjectId, searchQuery,
+    currentSessionId: isAutomationView ? null : (currentSession?.id ?? null),
+    draftProjectId: isAutomationView ? null : draftProjectId,
+    searchQuery,
     capabilities: sessionCapabilities, runStatuses: visibleSessionRunStatuses,
     preferences: { projects: railPreferences.projects, conversations: railPreferences.sessions },
-  }), [projects, sessions, agents, currentSession?.id, draftProjectId, searchQuery, sessionCapabilities, visibleSessionRunStatuses, railPreferences])
+  }), [projects, sessions, agents, isAutomationView, currentSession?.id, draftProjectId, searchQuery, sessionCapabilities, visibleSessionRunStatuses, railPreferences])
   const sidebarActions: SidebarProjectHostActions = {
     selectSession: (id) => { selectSession(id); setSessionDrawerOpen(false) },
     startNewSession: (id, agentId) => { handleStartNewSession(id, agentId); setSessionDrawerOpen(false) },
@@ -1084,7 +1129,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     updateConversationPreferences: (v) => setRailPreferences('sessions', { pinnedIds: [...v.pinnedIds], orderedIds: [...v.orderedIds] }),
   }
   const rows = useSidebarRows(sidebarSnapshot, sidebarActions)
-  const settingsReturnTo = sessionId ? `/sessions/${encodeURIComponent(sessionId)}` : '/'
+  const settingsReturnTo = isAutomationView
+    ? location.pathname
+    : sessionId
+      ? `/sessions/${encodeURIComponent(sessionId)}`
+      : '/'
   const left = <InternalRegion slot="sidebar.left" fallback={LeftSidebar} props={{
     narrow: isNarrow, open: sessionDrawerOpen, onOpenChange: setSessionDrawerOpen,
     width: visibleLeftWidth,
@@ -1104,6 +1153,31 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       />
     ),
     searchQuery, setSearchQuery,
+    automationsNav: isGatewayHealthy && isAutomationsAvailable() && principal?.kind === 'user' && canManageAutomations ? (
+      <button
+        type="button"
+        aria-current={isAutomationView ? 'page' : undefined}
+        onClick={() => {
+          navigate('/automations')
+          setSessionDrawerOpen(false)
+        }}
+        className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-[13px] font-medium transition-[transform,background-color,color,box-shadow] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.985] motion-reduce:active:scale-100 cursor-pointer ${
+          isAutomationView
+            ? 'bg-card text-foreground shadow-[var(--shadow-keiko-sm)] ring-1 ring-border/70 dark:bg-accent dark:ring-border'
+            : 'text-foreground/85 hover:bg-accent/70 hover:text-foreground'
+        }`}
+      >
+        <span className="flex items-center gap-2">
+          <CalendarClock className={`h-4 w-4 ${isAutomationView ? 'text-foreground' : 'text-muted-foreground'}`} aria-hidden="true" />
+          <span>自动化</span>
+        </span>
+        {automationAttentionCount > 0 && (
+          <Badge variant="warning" className="h-5 min-w-5 justify-center px-1.5 text-[11px] tabular-nums">
+            {automationAttentionCount > 99 ? '99+' : automationAttentionCount}
+          </Badge>
+        )}
+      </button>
+    ) : undefined,
     updateAction: <SystemUpdateButton returnTo={settingsReturnTo} onOpen={() => setSessionDrawerOpen(false)} />,
     onOpenSettings: () => { navigate('/settings', { state: { returnTo: settingsReturnTo } }); setSessionDrawerOpen(false) },
     onDisconnect,
@@ -1112,7 +1186,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     }} /><ProjectSlot snapshot={sidebarSnapshot} actions={sidebarActions} fallback={(props) =>
       <InternalRegion slot="sidebar.left.project" fallback={ProjectTree} props={{ ...props, ...rows }} />}
     /><InternalRegion slot="sidebar.left.conversation" fallback={ConversationList} props={{ snapshot: sidebarSnapshot,
-      activeAgentId: draftAgentId || undefined,
+      activeAgentId: isAutomationView ? undefined : (draftAgentId || undefined),
       onStartNewSession: sidebarActions.startNewSession, renderSessionItem: rows.renderSessionItem }} /></>,
   }} />
 
@@ -1136,7 +1210,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     terminalOpen={terminal.open} onToggleTerminal={terminal.toggle}
     fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} browserAvailable={browserAvailable}
     rightSidebarOpen={rightSidebar.open} rightSidebarDocked={isWide && rightSidebar.open} activeBuiltinPage={activeRightPage}
-    onToggleBuiltinTab={handleToggleBuiltinTab} onToggleDetails={handleToggleRightSidebar} />
+    onToggleBuiltinTab={handleToggleBuiltinTab} onToggleDetails={handleToggleRightSidebar}
+    isAutomation={isAutomationSession} />
   const replyToStateRef = useRef({ pending: submission.pending, select: replies.select })
   replyToStateRef.current = { pending: submission.pending, select: replies.select }
   const handleReplyTo = useCallback((target: import('@keiko/protocol/domain').WebReplyTarget) => {
@@ -1153,8 +1228,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     pendingInput={submission.pending}
     isLoading={conversation.isLoading}
     isLoadingHistory={conversation.isLoadingHistory}
+    isLoadingNewer={conversation.isLoadingNewer}
     loadingError={conversation.error}
+    anchorRunId={anchorRunId}
     onLoadHistory={conversation.loadOlder}
+    onLoadNewer={conversation.loadNewer}
+    onJumpToLatest={handleJumpToLatest}
     onRetry={refreshCurrentData}
     onApprovalResolved={refreshCurrentData}
     onOpenFile={handleOpenFile}
@@ -1174,7 +1253,60 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     onResend={submission.resend}
   />
   )
-  const composer = <>
+  const composer = isAutomationSession ? (
+    <div className="shrink-0">
+      <div hidden={Boolean(pendingQuestion)}>
+        <SessionTodoList key={`todos:${timelineKey}`} sessionId={currentSession?.id ?? null} pendingInput={null} />
+      </div>
+      {pendingQuestion && (
+        <div className="mx-auto max-w-[780px] px-4 pb-3">
+          <QuestionComposer
+            key={`${pendingQuestion.runId}:${pendingQuestion.id}`}
+            question={pendingQuestion}
+            drafts={questionDrafts.current}
+            disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || conversation.isLoading}
+            onResolved={conversation.refresh}
+            onStop={() => void handleCancelRun()}
+          />
+        </div>
+      )}
+      <div className="border-t border-border/70 bg-card/60 px-4 py-3">
+        <div className="mx-auto flex max-w-[780px] flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2 text-[12px] text-muted-foreground">
+            <CalendarClock className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+            <span className="truncate">
+              自动化专属会话 · 仅可通过自动化规则定时或手动触发执行，支持在此查看记录、审批与回答提问
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {activeRun?.status === 'interrupted' && canWriteChat && (
+              <Button type="button" size="sm" variant="secondary" onClick={() => void handleResumeRun()}>
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>恢复执行</span>
+              </Button>
+            )}
+            {isRunActive && activeRun?.status !== 'interrupted' && canWriteChat && (
+              <Button type="button" size="sm" variant="outline" onClick={() => void handleCancelRun()}>
+                <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>停止本次执行</span>
+              </Button>
+            )}
+            {automationRuleId && principal?.kind === 'user' && canManageAutomations && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => navigate(`/automations/${encodeURIComponent(automationRuleId)}`)}
+              >
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>查看自动化规则</span>
+              </Button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  ) : <>
   <div hidden={Boolean(pendingQuestion)}>
     <SessionTodoList key={`todos:${timelineKey}`} sessionId={currentSession?.id ?? null} pendingInput={submission.pending} />
   </div>
@@ -1304,7 +1436,34 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     onSubmit={submission.send}
   />
   </>
-  const main = <InternalRegion slot="main" fallback={ConversationPane} props={{ header, timeline, composer, terminal: terminal.panel }} />
+  const automationsLayout = useMemo(
+    () => ({ isNarrow, onOpenSidebar: () => setSessionDrawerOpen(true) }),
+    [isNarrow],
+  )
+  const main = isAutomationView ? (
+    <AutomationsWorkbenchLayoutContext.Provider value={automationsLayout}>
+      <Suspense fallback={<AutomationPaneLoading />}>
+        {automationView === 'list' && (
+          <AutomationsListPage onAuthenticationRequired={onAuthenticationRequired} />
+        )}
+        {automationView === 'create' && (
+          <AutomationFormPage key="create" mode="create" onAuthenticationRequired={onAuthenticationRequired} />
+        )}
+        {automationView === 'detail' && (
+          <AutomationDetailPage key={automationId ?? 'detail'} onAuthenticationRequired={onAuthenticationRequired} />
+        )}
+        {automationView === 'edit' && (
+          <AutomationFormPage
+            key={`edit:${automationId ?? ''}`}
+            mode="edit"
+            onAuthenticationRequired={onAuthenticationRequired}
+          />
+        )}
+      </Suspense>
+    </AutomationsWorkbenchLayoutContext.Provider>
+  ) : (
+    <InternalRegion slot="main" fallback={ConversationPane} props={{ header, timeline, composer, terminal: terminal.panel }} />
+  )
   const renderRightTabContent = (tab: RenderableRightSidebarTab, active: boolean) => {
     if (tab.kind === 'builtin') {
       if (tab.pageId === 'browser') {
@@ -1447,7 +1606,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       views: tab.changeViews, path: tab.path,
     }} />
   }
-  const right = <InternalRegion slot="sidebar.right" fallback={RightSidebar} props={{
+  const right = isAutomationView ? null : <InternalRegion slot="sidebar.right" fallback={RightSidebar} props={{
     wide: isWide, open: rightSidebar.open && (isWide || !browserExpanded), tabs: rightSidebar.tabs, activeTabId: rightSidebar.activeTabId,
     fileManagerAvailable, fileManagerUnavailableReason, browserAvailable, gitAvailable, gitDirectory, gitRootCount: workspaceRoots.length, sessionId: currentSession?.id ?? null, agentId: effectiveAgent?.id ?? null,
     width: visibleFilePanelWidth, onSelectTab: handleSelectRightTab, onCloseTab: handleCloseRightTab,
@@ -1490,7 +1649,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       />
     )}
     <InternalRegion slot="overlay" id="session-edit" fallback={SessionDialogs} props={rows.dialogs} />
-    {isPickingRunDirectory && isGatewayHealthy && effectiveAgent && <InternalRegion slot="overlay" id="directory" fallback={SystemDirectoryPicker}
+    {!isAutomationView && isPickingRunDirectory && isGatewayHealthy && effectiveAgent && <InternalRegion slot="overlay" id="directory" fallback={SystemDirectoryPicker}
       key={JSON.stringify([effectiveAgent.id, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveDraftPermissionMode])} props={{
         title: '选择会话工作目录', initialPath: effectiveWorkDirectory ?? effectiveProject?.directory ?? effectiveAgent.workspace,
         context: { agentId: effectiveAgent.id, ...(currentSession ? { sessionId: currentSession.id } : { permissionMode: effectiveDraftPermissionMode }) },
@@ -1512,6 +1671,16 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     }} />
   </>
   return <InternalRegion slot="root" fallback={AppFrame} props={{ left, main, right, overlay }} />
+}
+
+/** 自动化分块加载期间仅在工作台主区显示加载状态，避免闪烁或覆盖左侧导航栏。 */
+function AutomationPaneLoading() {
+  return (
+    <main className="relative flex h-full min-w-0 flex-1 items-center justify-center gap-2 bg-background text-sm text-muted-foreground" role="status">
+      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+      正在加载自动化…
+    </main>
+  )
 }
 
 /** 插件收到独立只读投影，原 Store 保持宿主所有。 */

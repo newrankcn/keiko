@@ -21,6 +21,8 @@ import {
   channelSessionRoutes,
   attachments,
   projects,
+  automations,
+  automationLogs,
   vaultItems,
   users,
   roles,
@@ -134,6 +136,8 @@ export const extensions = sqliteTable('extensions', {
 /** 全局业务库 使用的 Drizzle 映射。 */
 export const globalDatabaseSchema = {
   projects,
+  automations,
+  automationLogs,
   vaultItems,
   users,
   roles,

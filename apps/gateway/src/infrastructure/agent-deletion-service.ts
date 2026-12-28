@@ -53,7 +53,8 @@ export class AgentDeletionService implements BusinessJobHandler {
     private readonly sessionCleanup: SessionCleanupWorker,
     private readonly lifecycle: { defaultAgentId: string; hostManaged: boolean;
       isBusy: (agentId: string) => boolean; isAccountBusy: (accountId: string, exceptAgentId: string) => boolean;
-      resourceRoots: () => readonly string[]; forget: (agentId: string) => void }) {
+      resourceRoots: () => readonly string[]; forget: (agentId: string) => void;
+      getAutomationBlockers?: (agentId: string) => readonly string[] }) {
     for (const job of runner.store.byType('agent.delete')) {
       if (!['succeeded', 'cancelled'].includes(job.status)) this.channelDeletionJobs.set(job.id, agentDeleteArgs(job).accounts)
     }
@@ -211,6 +212,8 @@ export class AgentDeletionService implements BusinessJobHandler {
     if (this.channelManager.isApplyingConfiguration()) blockers.push('渠道配置正在切换')
     if (accounts.length && !this.channels.getWecomConfiguration().editable) blockers.push('受影响渠道由宿主管理')
     if (this.busy(id) || this.runner.hasActive(id)) blockers.push('智能体仍有后台操作未退出')
+    const automationBlockers = this.lifecycle.getAutomationBlockers?.(id) ?? []
+    blockers.push(...automationBlockers)
     try {
       await this.storage.assertAgentIdleWithinAdmission(id)
       await this.assertReferences(id, accounts, projects.map((project) => project.id), workspace !== null)
@@ -243,6 +246,8 @@ export class AgentDeletionService implements BusinessJobHandler {
     }
   }
   private async assertReferences(id: string, accounts: readonly string[], projectIds: readonly string[], workspace: boolean): Promise<void> {
+    const automationBlockers = this.lifecycle.getAutomationBlockers?.(id) ?? []
+    if (automationBlockers.length > 0) throw problem('AGENT_IN_USE', automationBlockers.join('；'))
     if (accounts.some((account) => this.lifecycle.isAccountBusy(account, id))) throw problem('AGENT_IN_USE', '共享渠道账号仍有其他智能体的执行器未退出')
     const ownedRoots = [path.join(this.paths.agentsPath, id), ...(workspace ? [path.join(this.paths.dataRoot, 'workspace', id)] : [])]
     const projects = await this.global.listProjects()
