@@ -24,8 +24,8 @@ const TOOL_KINDS: Readonly<Record<string, ToolKind>> = {
   grep: { category: '代码搜索', running: '搜索代码', completed: '搜索代码', targetKey: 'pattern', icon: 'search' },
   find: { category: '文件搜索', running: '搜索文件', completed: '搜索文件', targetKey: 'pattern', icon: 'search' },
   ls: { category: '目录查看', running: '查看目录', completed: '查看目录', targetKey: 'path', icon: 'folder' },
-  bash: { category: '命令执行', running: '运行命令', completed: '运行命令', targetKey: 'command', icon: 'terminal' },
-  powershell: { category: '命令执行', running: '运行命令', completed: '运行命令', targetKey: 'command', icon: 'terminal' },
+  bash: { category: '命令执行', running: '执行命令', completed: '执行命令', targetKey: 'command', icon: 'terminal' },
+  powershell: { category: '命令执行', running: '执行命令', completed: '执行命令', targetKey: 'command', icon: 'terminal' },
   websearch: { category: '网页搜索', running: '搜索网页', completed: '搜索网页', targetKey: 'query', icon: 'web' },
   webfetch: { category: '网页读取', running: '读取网页', completed: '读取网页', targetKey: 'url', icon: 'web' },
 }
@@ -223,14 +223,11 @@ function completedActions(
   const counts = new Map<string, number>()
   for (const call of calls) {
     if (call.status !== 'succeeded' || getToolRisk([call])) continue
-    const action = skillReads.has(call.toolCallId) ? 'skill'
-      : isCommandTool(call.name) ? 'command'
-      : kindOf(call).running
+    const action = skillReads.has(call.toolCallId) ? 'skill' : kindOf(call).running
     counts.set(action, (counts.get(action) ?? 0) + 1)
   }
   const actions = [...counts].map(([action, count]) => {
     if (action === 'skill') return count === 1 ? '读取技能' : `读取 ${count} 个技能`
-    if (action === 'command') return `运行 ${count} 条命令`
     return count === 1 ? action : `${action} ×${count}`
   })
   if (loadedSkills > 0) actions.push(loadedSkills === 1 ? '加载技能' : `加载 ${loadedSkills} 个技能`)

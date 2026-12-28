@@ -186,9 +186,9 @@ it('单条调用与折叠组的运行文案一致，执行中展示动作与目�
   const singleCmd = render('running', [bash])
   const groupCmd = render('running', [read, bash])
   for (const html of [singleCmd, groupCmd]) {
-    expect(html).toContain('title="运行命令"')
+    expect(html).toContain('title="执行命令"')
     expect(html).toContain(longCmdHtml)
-    expect(html).not.toContain('正在运行命令')
+    expect(html).not.toContain('正在执行命令')
   }
 
   const history = render('completed', [read, { ...search, status: 'unknown' }])
@@ -251,7 +251,7 @@ it.each([
     expect(group.items.every((item) => item.type === 'tool')).toBe(true)
     const roots = group.items.flatMap((item) => item.type === 'tool' ? [item.tool] : [])
     const summary = presentToolGroup(roots, view.tools, false, { skillReads })
-    expect(summary.label).toBe('读取技能，运行 2 条命令')
+    expect(summary.label).toBe('读取技能，执行命令 ×2')
     expect(summary.visible.map((tool) => tool.toolCallId)).toEqual([
       ...(scriptError ? [script.toolCallId] : []), ...calls.map((call) => call.toolCallId),
     ])
@@ -334,7 +334,7 @@ it('实时结束与重载历史对同文件多次编辑、脚本子调用和异�
       view, agentName: 'Keiko', hideApproval: true,
       onApprovalResolved: vi.fn(), onOpenFile: vi.fn(), onOpenFileChange: vi.fn(),
     })))
-    expect(html).toContain('title="编辑文件 ×2，运行 2 条命令"')
+    expect(html).toContain('title="编辑文件 ×2，执行命令 ×2"')
     expect(html).toContain('结果未知')
     expect(html).not.toContain('已编辑文件')
     expect(html).not.toContain('运行了')

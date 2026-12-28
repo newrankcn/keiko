@@ -139,8 +139,8 @@ describe('技能与折叠过程组', () => {
       ['grep', { patterns: ['alpha', 'beta'], path: 'apps/web/src' }, '搜索代码', 'alpha | beta'],
       ['find', { pattern: '*.test.ts', path: 'apps/web' }, '搜索文件', '*.test.ts'],
       ['ls', { path: 'apps/web/src' }, '查看目录', 'apps/web/src'],
-      ['bash', { command: 'git status --short' }, '运行命令', 'git status --short'],
-      ['powershell', { command: "Get-ChildItem -Path ./apps/web/src -Filter '*.tsx' -Recurse" }, '运行命令', "Get-ChildItem -Path ./apps/web/src -Filter '*.tsx' -Recurse"],
+      ['bash', { command: 'git status --short' }, '执行命令', 'git status --short'],
+      ['powershell', { command: "Get-ChildItem -Path ./apps/web/src -Filter '*.tsx' -Recurse" }, '执行命令', "Get-ChildItem -Path ./apps/web/src -Filter '*.tsx' -Recurse"],
       ['websearch', { query: 'React useEffect' }, '搜索网页', 'React useEffect'],
       ['webfetch', { url: 'https://example.com/guide' }, '读取网页', 'https://example.com/guide'],
       ['codemode', { code: 'return 1' }, '执行脚本', null],
@@ -186,7 +186,7 @@ describe('技能与折叠过程组', () => {
         result: { toolCallId: `cmd-${name}`, status: 'succeeded', output: 'STDOUT_SHOULD_NOT_APPEAR', isTruncated: false, durationMs: 5 },
       }
       const view = presentTool(tool, true)
-      expect(view.label).toBe('运行命令')
+      expect(view.label).toBe('执行命令')
       expect(view.target).toContain(longTail)
       expect(view.target).not.toContain('\n')
       expect(view.targetTooltip).toBe(command)
@@ -279,7 +279,7 @@ describe('技能与折叠过程组', () => {
       [editChild, psOk, failed, unknown, editChild],
       false,
     )
-    expect(mixed).toMatchObject({ label: '编辑文件 ×2，运行 2 条命令', target: null, targetTooltip: null, risk: 'unknown' })
+    expect(mixed).toMatchObject({ label: '编辑文件 ×2，执行命令 ×2', target: null, targetTooltip: null, risk: 'unknown' })
     expect(mixed.visible.map((tool) => tool.toolCallId)).toEqual(['edit-1', 'edit-2', 'cmd-2', 'failed', 'unknown', 'cmd-1'])
 
     expect(presentToolGroup([read, failed], [], false, { skillReads: reads, loadedSkills: 1 })).toMatchObject({
@@ -352,12 +352,12 @@ describe('过程组运行态合并窗口与并发稳定性', () => {
     // 到达首个 250ms 边界（t = 1250），动作、行内目标与悬停原文同步切到 cmd3
     vi.advanceTimersByTime(TOOL_GROUP_SWITCH_WINDOW_MS - 210)
     expect(controller.getSnapshot()).toMatchObject({
-      label: '运行命令',
+      label: '执行命令',
       target: 'Get-Location',
       targetTooltip: 'Get-Location',
       current: cmd3,
     })
-    expect(snapshots).toEqual([{ label: '运行命令', target: 'Get-Location' }])
+    expect(snapshots).toEqual([{ label: '执行命令', target: 'Get-Location' }])
   })
 
   it('审批、提问、风险变化与终态立即更新，取消控制器后旧定时器不回写', () => {
@@ -389,11 +389,11 @@ describe('过程组运行态合并窗口与并发稳定性', () => {
     vi.advanceTimersByTime(20)
     const cmdDone: ConversationToolView = { ...cmd1, status: 'succeeded' }
     controller.update({ tools: [editDone, cmdDone], allTools: [editDone, cmdDone], active: false })
-    expect(controller.getSnapshot()).toMatchObject({ label: '编辑文件，运行 1 条命令', target: null, current: undefined })
+    expect(controller.getSnapshot()).toMatchObject({ label: '编辑文件，执行命令', target: null, current: undefined })
     const afterTerminal = notifications
     vi.advanceTimersByTime(500)
     expect(notifications).toBe(afterTerminal)
-    expect(controller.getSnapshot()).toMatchObject({ label: '编辑文件，运行 1 条命令', current: undefined })
+    expect(controller.getSnapshot()).toMatchObject({ label: '编辑文件，执行命令', current: undefined })
 
     // 模拟切换会话 / 卸载取消待更新定时器
     const nextController = createToolGroupDisplayController({ tools: [edit1], allTools: [edit1], active: true })
