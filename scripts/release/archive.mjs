@@ -51,7 +51,8 @@ export function distributionFiles(root) {
 }
 
 /** 规范化归档元数据，保留内容与可执行位；不把本机文件属主、时间或扩展属性带入最终包。 */
-export async function createTarArchive(directory, destination) {
+export async function createTarArchive(directory, destination, options = {}) {
+  const compress = options.compress !== false;
   const files = distributionFiles(directory);
   for (const file of files) { fs.chmodSync(path.join(directory, file.path), file.mode); fs.utimesSync(path.join(directory, file.path), 0, 0); }
   const listing = `${destination}.files`;
@@ -63,7 +64,7 @@ export async function createTarArchive(directory, destination) {
       ? ['--owner=0', '--group=0']
       : [...(process.platform === 'darwin' ? ['--disable-copyfile'] : []),
         '--no-xattrs', '--no-acls', '--no-fflags', '--uid', '0', '--gid', '0', '--uname', 'root', '--gname', 'root'];
-    await run('tar', [...metadata, '-czf', destination, '-C', directory, '--no-recursion', '--null', '-T', listing], {
+    await run('tar', [...metadata, compress ? '-czf' : '-cf', destination, '-C', directory, '--no-recursion', '--null', '-T', listing], {
       env: { COPYFILE_DISABLE: '1' },
     });
   } finally { fs.rmSync(listing, { force: true }); }

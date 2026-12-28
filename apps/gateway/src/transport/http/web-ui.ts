@@ -1,10 +1,10 @@
 import { readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
+import { resolveGatewayDistPath } from '../../infrastructure/app-root.js'
 
 // Web 构建产物随 Gateway dist 一起分发，源码包和原生产物使用同一路径。
-const webRoot = fileURLToPath(new URL('../../web/', import.meta.url))
+const webRoot = resolveGatewayDistPath('web')
 const assetTypes: Record<string, string> = {
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',

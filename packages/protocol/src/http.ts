@@ -1,10 +1,25 @@
 import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-/** 读取随发行版统一更新的 Protocol 包版本；缺失元数据时仍保留应用标识。 */
+/** 读取随发行版统一更新的 Protocol/Keiko 包版本；兼容未打包与单文件打包布局，缺失元数据时仍保留应用标识。 */
 function readVersion(): string {
   try {
-    const manifest = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown }
-    return typeof manifest.version === 'string' && manifest.version.trim() ? manifest.version.trim() : 'unknown'
+    let current = path.dirname(fileURLToPath(import.meta.url))
+    for (let depth = 0; depth < 6; depth++) {
+      const candidate = path.join(current, 'package.json')
+      if (fs.existsSync(candidate)) {
+        const manifest = JSON.parse(fs.readFileSync(candidate, 'utf8')) as { name?: unknown; version?: unknown }
+        if ((manifest.name === '@keiko/protocol' || manifest.name === 'keiko') &&
+          typeof manifest.version === 'string' && manifest.version.trim()) {
+          return manifest.version.trim()
+        }
+      }
+      const parent = path.dirname(current)
+      if (parent === current) break
+      current = parent
+    }
+    return 'unknown'
   } catch {
     return 'unknown'
   }

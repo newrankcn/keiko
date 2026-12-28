@@ -3,8 +3,8 @@ import fs from 'node:fs/promises'
 import fsSync from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { fileURLToPath } from 'node:url'
 import { parseSkillFrontmatter } from '@keiko/pi-runtime'
+import { resolveGatewaySkillsDir } from './app-root.js'
 import type {
   SkillCatalogPort,
   SkillCatalogSnapshot,
@@ -39,7 +39,7 @@ type BundleFile = SkillPackageFile
 
 /** 返回安装包内置 Skill 根目录（解析真实路径，包内仍遵循无符号链接约束）。 */
 export function resolveBuiltinSkillsRoot(): string {
-  return path.join(fsSync.realpathSync(fileURLToPath(new URL('../../', import.meta.url))), 'skills')
+  return resolveGatewaySkillsDir()
 }
 
 interface Candidate {

@@ -2,7 +2,6 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { createGzip } from 'node:zlib'
 import type { Readable } from 'node:stream'
 import Database from 'better-sqlite3'
@@ -24,6 +23,7 @@ import {
 import type { StoragePaths } from '../storage-path.js'
 import type { SqliteGlobalStore } from '../database/sqlite-global-store.js'
 import type { AgentStoreManager } from '../database/agent-store-manager.js'
+import { resolveGatewayDrizzleDir } from '../app-root.js'
 import { readKeikoVersion } from '../keiko-version.js'
 import {
   createBackupContainerTransform,
@@ -865,7 +865,7 @@ function readMigrationChain(role: 'global' | 'agent' | 'telemetry'): readonly Mi
   const cached = migrationChains.get(role)
   if (cached) return cached
   const migrations = readMigrationFiles({
-    migrationsFolder: fileURLToPath(new URL(`../../../drizzle/${role}/`, import.meta.url)),
+    migrationsFolder: resolveGatewayDrizzleDir(role),
   })
   migrationChains.set(role, migrations)
   return migrations

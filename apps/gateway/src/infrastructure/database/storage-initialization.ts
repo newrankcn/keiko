@@ -1,7 +1,7 @@
-import { fileURLToPath } from 'node:url'
 import Database from 'better-sqlite3'
 import { readMigrationFiles, type MigrationMeta } from 'drizzle-orm/migrator'
 import { KeikoStorageError, STORAGE_ERROR_CODES, type StorageRole } from '@keiko/protocol'
+import { resolveGatewayDrizzleDir } from '../app-root.js'
 import { TELEMETRY_FORMAT_VERSION } from '../telemetry/format.js'
 import { assertStorageSchema, readStorageSchema } from './storage-schema-validation.js'
 
@@ -80,7 +80,7 @@ function readChain(role: DatabaseRole): MigrationChain {
   const cached = chains.get(role)
   if (cached) return cached
   const migrations = readMigrationFiles({
-    migrationsFolder: fileURLToPath(new URL(`../../../drizzle/${role}/`, import.meta.url)),
+    migrationsFolder: resolveGatewayDrizzleDir(role),
   })
   if (!migrations.length || migrations.some((migration, index) =>
     !Number.isSafeInteger(migration.folderMillis) || migration.folderMillis <= (migrations[index - 1]?.folderMillis ?? 0) ||
