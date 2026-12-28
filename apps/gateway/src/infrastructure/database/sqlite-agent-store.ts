@@ -7,7 +7,14 @@ import { assertStoredRecord, insertStoredRecord, bindToolEntry } from './sqlite-
 import { projectToolContexts, recordToolContexts, resolveToolOrigin, type ToolContextSelection } from './sqlite-tool-context.js'
 import { parsePositiveVersion, resourceVersionConflict } from '../../transport/http/concurrency.js'
 import { redactSensitiveText } from '../file-logger.js'
-import { assertSessionRecord, compactNotificationText, conversationRecordId, TASK_GROUP_STATE_RECORD_TYPE, TOOL_CONTEXT_RECORD_TYPES } from '@keiko/protocol'
+import {
+  CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE,
+  TASK_GROUP_STATE_RECORD_TYPE,
+  TOOL_CONTEXT_RECORD_TYPES,
+  assertSessionRecord,
+  compactNotificationText,
+  conversationRecordId,
+} from '@keiko/protocol'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { QUESTION_TOOL_NAME, QUESTION_LIMITS, parseQuestionItems, parseQuestionResolution, questionResultOutput, type RunQuestion, type QuestionItem, type ResolveQuestionInput } from '@keiko/protocol'
@@ -728,6 +735,7 @@ export class SqliteAgentStore {
         throw storageConflict('Session deletion lost its local fact', 'STORAGE_CONSISTENCY_ERROR')
       }
       this.messageIndexCache.delete(sessionId)
+      this.content.invalidateSession(sessionId)
       return true
     })()
   }
@@ -1025,7 +1033,7 @@ export class SqliteAgentStore {
           if (!row || !isDeepStrictEqual(JSON.parse(row.metadata), attachment)) throw storageConflict('图片不属于当前会话或尚未就绪', 'ATTACHMENT_INVALID')
         }
         transaction.delete(runQuestions).where(eq(runQuestions.runId, run.id)).run()
-        transaction.delete(runEvents).where(and(this.eventRunScope(run.id), inArray(runEvents.type, [...TOOL_CONTEXT_RECORD_TYPES, TASK_GROUP_STATE_RECORD_TYPE]))).run()
+        transaction.delete(runEvents).where(and(this.eventRunScope(run.id), inArray(runEvents.type, [...TOOL_CONTEXT_RECORD_TYPES, TASK_GROUP_STATE_RECORD_TYPE, CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE]))).run()
         transaction.delete(toolInvocations).where(eq(toolInvocations.runId, run.id)).run()
         transaction.delete(runEvents).where(and(this.eventRunScope(run.id), isNotNull(runEvents.seq), sql`${runEvents.type} <> 'run.created' AND NOT (${runEvents.type} = 'message.committed' AND json_extract(${runEvents.data}, '$.messageCommit.sourceRef') = ${reference})`)).run()
         this.taskGroups.rebuildForSession(run.sessionId)

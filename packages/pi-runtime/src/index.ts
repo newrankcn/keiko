@@ -1,4 +1,6 @@
-export { PiConversationStore, createSessionId } from './conversation-store.js'
+export { PiConversationStore, createSessionId, type PiConversationCacheOptions } from './conversation-store.js'
+export { WindowedSessionManager, type WindowedSessionManagerOptions } from './windowed-session-manager.js'
+export { foldSessionContextPrefixEntries, materializeContextPrefixEntries } from './context-prefix.js'
 export { PiTaskRuntime } from './task-runtime.js'
 export { RunConcurrencyGate, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_CONCURRENT_RUNS_PER_AGENT } from './run-concurrency-gate.js'
 export type { RunConcurrencyGateOptions } from './run-concurrency-gate.js'

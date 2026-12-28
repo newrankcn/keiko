@@ -816,8 +816,24 @@ describe('使用 Pi 1.10 落盘 Entry 恢复同一 Run', () => {
     }
     const conversation = new PiConversationStore({
       session: () => ({ id: run.sessionId, createdAt: run.createdAt }),
-      readContext: () => rows,
-    } as ConversationEntryStoragePort)
+      readContextWatermark: () => ({
+        latestRowId: rows.at(-1)?.sourceRef ?? null,
+        leafRowId: rows.at(-1)?.sourceRef ?? null,
+        leafEntryId: rows.at(-1)?.entry.id ?? null,
+      }),
+      readContextWindow: () => ({
+        latestRowId: rows.at(-1)?.sourceRef ?? null,
+        leafRowId: rows.at(-1)?.sourceRef ?? null,
+        leafEntryId: rows.at(-1)?.entry.id ?? null,
+        boundaryRowId: rows[0]?.sourceRef ?? null,
+        truncated: false,
+        prefixEntries: [],
+        entries: rows,
+      }),
+      readEntriesAfter: () => [],
+      saveContextAnchor: () => undefined,
+      readBranchRange: () => [],
+    } as unknown as ConversationEntryStoragePort)
     const manager = await conversation.open({ id: run.sessionId, agentId: run.agentId }, context.config.workingDirectory.path!, run.id)
     await store.recordToolInvocation({
       runId: run.id, toolCallId: 'call_saved', name: 'read', arguments: '{"path":"notes.md"}', status: 'succeeded',

@@ -11,7 +11,6 @@ import { ConversationPane } from '../../features/conversation/ConversationPane.j
 import { SessionDialogs } from '../../features/conversation/SessionDialogs.js'
 import { CreateSessionDialog } from '../../features/conversation/CreateSessionDialog.js'
 import { SystemDirectoryPicker } from '../../features/directory-picker/SystemDirectoryPicker.js'
-import { SessionPlansDialog } from '../../features/plan/SessionPlansDialog.js'
 import { GitBatchCommitDialog } from '../../features/git/GitBatchCommitDialog.js'
 import { GitCommitDialog } from '../../features/git/GitCommitDialog.js'
 import { GitChangesPanel } from '../../features/git/GitChangesPanel.js'
@@ -47,7 +46,6 @@ export async function registerWorkbenchBuiltins(host: ClientCordisHost): Promise
       const releaseDiff = slots.registerInternal('sidebar.right.tab', 'diff', RunFileChangePanel)
       return () => { releaseDiff(); releasePlan() }
     }),
-    host.useBuiltin('keiko.plan', (slots) => slots.registerInternal('overlay', 'plan', SessionPlansDialog)),
     host.useBuiltin('keiko.project', (slots) => {
       const dispose = [slots.registerInternal('sidebar.left.project', 'project-tree', ProjectTree),
         slots.registerInternal('overlay', 'project', ProjectManager), slots.registerInternal('overlay', 'project-save', SaveProjectDialog)]

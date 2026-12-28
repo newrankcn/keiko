@@ -110,6 +110,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       for (const session of sessions) this.sessionTitleJobs.delete(session.id)
     }
     this.agents.delete(agentId)
+    this.content.invalidateAgent(agentId)
     this.manager.closeAgent(agentId)
   }
   private directoryAdmission: (path: string) => void = () => undefined

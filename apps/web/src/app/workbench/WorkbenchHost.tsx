@@ -33,7 +33,6 @@ import { ChannelReplyControl, useChannelReplies } from '../../features/conversat
 import { SessionInputQueue } from '../../features/conversation/SessionInputQueue.js'
 import { ContextInspector } from '../../features/context-inspector/ContextInspector.js'
 import { ExecutionTracePanel } from '../../features/execution-trace/ExecutionTracePanel.js'
-import { SessionPlansDialog } from '../../features/plan/SessionPlansDialog.js'
 import { GitChangesPanel } from '../../features/git/GitChangesPanel.js'
 import { FileEditorPanel } from '../../features/file-manager/FileEditorPanel.js'
 import { FileManagerPanel } from '../../features/file-manager/FileManagerPanel.js'
@@ -152,7 +151,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const [expandedBrowserHost, setExpandedBrowserHost] = useState<HTMLDivElement | null>(null)
   const rightSidebarRef = useRef(rightSidebar)
   rightSidebarRef.current = rightSidebar
-  const [plansSessionId, setPlansSessionId] = useState<string | null>(null)
   const [gitRefreshKey, setGitRefreshKey] = useState(0)
   const [focusedGitRoot, setFocusedGitRoot] = useState<{ path: string; nonce: number } | null>(null)
   const [fileTreeRefreshKey, setFileTreeRefreshKey] = useState(0)
@@ -162,7 +160,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
   const [filePanelWidth, setFilePanelWidth] = useState(RIGHT_SIDEBAR_DEFAULT_WIDTH)
   const fileManagerRootsRef = useRef<readonly FileRootDescriptor[]>([])
   useEffect(() => {
-    setPlansSessionId(null)
     setRightSidebar((current) => reconcileRightSidebarForSession(current, sessionId ?? null))
   }, [sessionId])
   useEffect(() => {
@@ -295,7 +292,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     hasDirtyFileTabsUnderPath(rightSidebarRef.current, absolutePath, 'file')
   ), [])
   const [modelProviders, setModelProviders] = useState<ModelProviderView[]>([])
-  const [isRefreshingGateway, setIsRefreshingGateway] = useState(false)
   const [gatewayRecoveryTick, setGatewayRecoveryTick] = useState(0)
   const gatewayInitRequest = useRef<{ promise: Promise<void>; verified: boolean } | null>(null)
   const sessionListRequest = useRef<Promise<void> | null>(null)
@@ -528,7 +524,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
 
   /**
    * 同步工作台基础配置与会话列表；合并同类在途请求，避免 StrictMode 重复挂载或连点触发冗余请求。
-   * 首次进入已由 App 完成鉴权和状态校验时跳过前置 status 探测，手动刷新或重试连接时显式重新校验。
+   * 首次进入已由 App 完成鉴权和状态校验时跳过前置 status 探测，重试连接时显式重新校验。
    */
   const initGatewayData = useCallback((options: { verifyGateway?: boolean } = {}): Promise<void> => {
     const verifyGateway = options.verifyGateway ?? true
@@ -538,7 +534,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     const request = { promise: Promise.resolve(), verified: verifyGateway }
     gatewayInitRequest.current = request
     request.promise = (async () => {
-      setIsRefreshingGateway(true)
       try {
         if (verifyGateway) {
           const status = await getGatewayStatus()
@@ -578,10 +573,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
         setGatewayHealthy(false)
         console.warn('Gateway health check / data sync error:', err)
       } finally {
-        if (gatewayInitRequest.current === request) {
-          gatewayInitRequest.current = null
-          if (alive.current) setIsRefreshingGateway(false)
-        }
+        if (gatewayInitRequest.current === request) gatewayInitRequest.current = null
       }
     })()
     return request.promise
@@ -672,7 +664,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     currentSessionSource?.channel === 'shared', inputQueue.snapshot?.latestRunId)
   const hasQueuedInputs = Boolean(inputQueue.snapshot?.inputs.length)
   const hasPendingDispatch = inputQueue.snapshot?.inputs.some((item) => item.state !== 'failed')
-  const isRefreshing = conversation.isRefreshing || isRefreshingGateway
   const refreshConversationIncremental = useCallback(
     () => refreshConversation({ incremental: true }),
     [refreshConversation],
@@ -688,11 +679,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     setWorkspaceBusyReason(null)
     void refreshSessionData().catch(() => undefined)
   }, [refreshSessionData])
-  const handleRefreshGateway = useCallback(() => {
-    setWorkspaceBusyReason(null)
-    void initGatewayData({ verifyGateway: true })
-    void refreshConversationManually().catch(() => undefined)
-  }, [initGatewayData, refreshConversationManually])
   // 实施不入队：需要已加载、可直接发送且没有在途输入的本地会话。
   const queueInputs = channelQueue || hasQueuedInputs || Boolean(inputQueue.snapshot?.activeRunId) ||
     Boolean(activeRun && !isRunTerminalStatus(activeRun.status))
@@ -1147,8 +1133,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
     handleResumeRun={handleResumeRun} isGatewayHealthy={isGatewayHealthy} prepareGatewayAndInitialize={prepareGatewayAndInitialize}
     contextWindow={modelProviders.flatMap((provider) => provider.models
       .filter((model) => `${provider.id}/${model.id}` === effectiveModelId))[0]?.contextWindow}
-    handleRefreshGateway={handleRefreshGateway} isRefreshing={isRefreshing}
-    onOpenPlans={() => setPlansSessionId(currentSession?.id ?? null)}
     terminalOpen={terminal.open} onToggleTerminal={terminal.toggle}
     fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} browserAvailable={browserAvailable}
     rightSidebarOpen={rightSidebar.open} rightSidebarDocked={isWide && rightSidebar.open} activeBuiltinPage={activeRightPage}
@@ -1506,22 +1490,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect }: {
       />
     )}
     <InternalRegion slot="overlay" id="session-edit" fallback={SessionDialogs} props={rows.dialogs} />
-    {currentSession && plansSessionId === currentSession.id && <InternalRegion key={currentSession.id} slot="overlay" id="plan" fallback={SessionPlansDialog} props={{
-      sessionId: currentSession.id, onClose: () => setPlansSessionId(null), onSelect: (plan) => {
-        setRightSidebar((current) =>
-          openOrFocusTab(current, {
-            id: getFileTabId(plan.fileName, { sessionId: currentSession.id, planId: plan.id }),
-            kind: 'file',
-            sessionId: currentSession.id,
-            agentId: currentSession.agentId,
-            path: plan.fileName,
-            planId: plan.id,
-            label: plan.title || plan.fileName,
-          }),
-        )
-        setPlansSessionId(null)
-      },
-    }} />}
     {isPickingRunDirectory && isGatewayHealthy && effectiveAgent && <InternalRegion slot="overlay" id="directory" fallback={SystemDirectoryPicker}
       key={JSON.stringify([effectiveAgent.id, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveDraftPermissionMode])} props={{
         title: '选择会话工作目录', initialPath: effectiveWorkDirectory ?? effectiveProject?.directory ?? effectiveAgent.workspace,
