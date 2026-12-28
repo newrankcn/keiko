@@ -66,6 +66,7 @@ import type {
 import {
   parseImageAttachmentIds,
   parseContentReferences,
+  editContentReferences,
   assertContentReferenceCommand,
   appendContentReferences,
   BUILTIN_TOOL_NAMES,
@@ -477,8 +478,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (!input.idempotencyKey?.trim()) throw invalidArguments('创建任务需要幂等键')
     assertRunExecutionSnapshot(input.execution)
     const attachmentIds = parseImageAttachmentIds(input.attachmentIds)
-    const references = parseContentReferences(input.references)
     const commandSpans = parseCommandSpans(input.input, input.commandSpans)
+    const references = parseContentReferences(input.references, input.input, commandSpans)
     assertContentReferenceCommand(input.input, references, commandSpans)
     if (input.planImplementation !== undefined) {
       if (!isPlanImplementationTarget(input.planImplementation) || input.execution.origin.kind !== 'local' || input.input !== '' ||
@@ -643,11 +644,11 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       }
       const previous = await this.store.getRunReopen(runId)
       const ids = input.kind === 'edit' ? parseImageAttachmentIds(input.attachmentIds ?? run.attachments?.map((item) => item.id)) : undefined
-      const references = input.kind === 'edit'
-        ? parseContentReferences(input.references === undefined ? run.references : input.references) : run.references
+      let references = run.references
       if (input.kind === 'edit') {
         const commandSpans = editCommandSpans(run, input.input, input.commandSpans)
-        assertContentReferenceCommand(input.input, references ?? [], commandSpans)
+        references = editContentReferences(run, input.input, input.references, commandSpans)
+        assertContentReferenceCommand(input.input, references, commandSpans)
         input = { ...input, references, commandSpans }
       }
       if (previous?.data.idempotencyKey === input.idempotencyKey) {
@@ -838,6 +839,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         claimed = true
         claimedInputRef = claimedInput.inputRef
         const input = claimedInput.record
+        const commandSpans = parseCommandSpans(input.input!, input.commandSpans)
+        const references = parseContentReferences(input.references, input.input!, commandSpans)
+        assertContentReferenceCommand(input.input!, references, commandSpans)
         const attachments = input.attachmentIds.length ? await this.options.attachments?.resolve(run.sessionId, input.attachmentIds) : []
         if (!attachments) throw invalidArguments('图片服务不可用')
         // 引导沿用正在运行的实际模型，而不是可能已热更新的模型目录声明。
@@ -846,7 +850,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         }
         const images = await Promise.all(attachments.map(async (attachment) => ({ type: 'image' as const,
           ...await this.options.attachments!.readInput(claimedInputRef, run.sessionId, attachment) })))
-        const text = await this.resolvePromptInput(run, { input: input.input!, references: input.references, commandSpans: input.commandSpans })
+        const text = await this.resolvePromptInput(run, { input: input.input!, references, commandSpans })
         if (!available() || (await this.requireRun(runId)).status !== 'running') throw Object.assign(new Error('引导目标已经结束'), { code: 'WORKSPACE_BUSY' })
         // 检查与入 Pi 队列之间不让出执行权；sendCustomMessage 在返回 Promise 前同步完成队列受理。
         if (!available()) throw Object.assign(new Error('引导目标已经结束'), { code: 'WORKSPACE_BUSY' })

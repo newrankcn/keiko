@@ -468,9 +468,9 @@ Extension 的输入队列使用 `keiko.sessions.inputs` 类型化方法；父进
 
 在可发送消息的本地会话中，选中同一条用户消息、助手回复或当前方案「阅读」预览的正文，松开鼠标或结束键盘选择后，可点击「引用」加入草稿，或点击「批注」就地写反馈并把原文和批注一起加入草稿。原文和批注都相同时去重；引用跳过工具步骤、思考和控件，普通文件预览、方案源码及跨多条消息的选区不提供入口。任务运行、答题或审批期间可追加，正在提交输入时暂不追加。正文、图片、引用至少一项非空；独立 `/new`、`/compact` 和 `/plan` 不能携带引用，引用或批注内的命令文字不触发控制指令。
 
-每条消息最多 10 段，原文和批注共用单段 32 KiB、合计 64 KiB 的 UTF-8 限额，超限明确拒绝，不截断。已发送引用和可选批注与原始正文分开保存于现有 `keiko.host-message.data.references`，由同一 `inputSourceRef` 投影为 `Run.references` 与 `Message.references`。已发送的用户消息可展开查看，编辑支持移除后重新发送，继续原 Run 沿用原引用。模型区分引用资料与用户批注，二者均不能代替正式用户授权，也不改写方案文档。
+每条消息最多 10 段，原文和批注共用单段 32 KiB、合计 64 KiB 的 UTF-8 限额，超限明确拒绝，不截断。引用插在正文光标处，位置 `offset` 随引用写入队列及正式消息的 `references`，排队、送达、刷新和编辑均按原顺序显示。继续原 Run 沿用原引用。模型接收独立的引用资料与用户批注，不接收展示位置或方案标题；两者均不能代替正式用户授权，也不改写方案文档。
 
-更新相关产物并重启 Gateway、重新加载页面后生效，无需修改 `keiko.json` 或迁移数据库。旧格式引用仍可读取；保存带批注消息后不应直接回退到不识别该字段的 Gateway。扩展通过 `keiko.runs.start/edit` 提交同一 ContentReference 类型。见 [会话 API](./extensions/api/conversations.md)。
+先升级并重启声明 `inline-references` 能力的 Gateway，再刷新 Web。未确认支持时，Web 提示升级并保留当前草稿，不去掉位置信息重发。无需修改 `keiko.json` 或迁移数据库。旧消息没有位置时，引用仍在正文之前；写入带位置的消息或队列项后，不应直接回退到不识别 `offset` 的运行时。扩展的 Run 与队列操作使用同一 [ContentReference](./reference/http/schemas.md#contentreference)，见 [会话 API](./extensions/api/conversations.md)。
 
 任务输入区在开头或空白后通过 `/` 打开内部指令、技能与 MCP 菜单，`/skill:`、`/mcp:` 限定类别。确认候选只在当前位置插入标签；发送后用原文与 `commandSpans` 原位回显，Gateway 在装配执行时才解析并去重。`/new`、`/compact` 仅独立使用；独立 `/plan` 不附图片或引用，带任务的 `/plan` 可附图。技能目录仍按当前 Agent 和实际工作目录加载；MCP 只生成使用提示，不增加自动连接或权限。功能需要支持 `inline-commands` 的 Gateway 和对应 Web 资源：先升级 Gateway，再刷新 Web；旧 Gateway 上不降级发送标签。无需修改 `keiko.json` 或迁移数据库；已有标签记录的实例不应直接回退旧运行时。见[控制台指南](./product/overview.md#31-创建与切换会话)。
 

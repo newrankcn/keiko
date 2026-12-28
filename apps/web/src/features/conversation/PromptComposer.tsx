@@ -1,8 +1,7 @@
 import { getModelThinkingLevels, getDefaultThinkingLevel, classifyInput, MAX_COMMAND_SPANS, assertContentReferenceCommand,
   type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
 import { chatImageModelError } from '../../models/conversation/chat-images.js'
-import { ContentReferenceDraftList } from './ContentReferences.js'
-import { updateReferenceComment } from '../../models/conversation/content-reference-draft.js'
+import type { DraftReference } from '../../models/conversation/content-reference-draft.js'
 import { PromptModelMenu } from './PromptModelMenu.js'
 import { appStore } from '../../models/workspace/app-store.js'
 import { useStore } from 'zustand'
@@ -220,7 +219,8 @@ export function PromptComposer({
   const draft = useStore(promptDraftStore, (state) => state.drafts[draftKey] ?? EMPTY_PROMPT_DRAFT)
   const updateDraft = useStore(promptDraftStore, (state) => state.updateDraft)
   const { input, images, references, tags } = draft
-  const setInput = (input: string, tags: readonly PromptTag[]) => updateDraft(draftKey, (current) => ({ ...current, input, tags }))
+  const setInput = (input: string, tags: readonly PromptTag[], references: readonly DraftReference[]) =>
+    updateDraft(draftKey, (current) => ({ ...current, input, tags, references }))
   const [imageError, setImageError] = useState<string | null>(null)
   const [imageLimits, setImageLimits] = useState<typeof CHAT_IMAGE_LIMITS | null>(null)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -264,7 +264,8 @@ export function PromptComposer({
   const handleSubmit = async () => {
     const submitted = promptDraftStore.getState().drafts[draftKey] ?? EMPTY_PROMPT_DRAFT
     const { input, images, references } = submitted
-    const text = submitted.tags.length ? input : input.trim()
+    // 引用和命令都以未裁剪的正文为坐标系，空白只用于判断能否发送。
+    const text = submitted.tags.length || references[0]?.offset !== undefined ? input : input.trim()
     if ((!text.trim() && !images.length && !references.length) || (images.length && modelImageError) || disabled || isSyncing || submitting || isComposingRef.current) return
     const commandSpans = submitted.tags.map(({ start, end }) => ({ start, end }))
     let control: string | undefined
@@ -278,7 +279,7 @@ export function PromptComposer({
       return
     }
     if (control === '/new' && onNewSession) {
-      setInput('', [])
+      setInput('', [], [])
       fileMentions.close()
       slashCommands.close()
       onNewSession()
@@ -467,16 +468,10 @@ export function PromptComposer({
               ))}
             </AttachmentGroup>}
             {visibleImageError && <div role="alert" className="px-4 pt-2 text-xs text-destructive">{visibleImageError}</div>}
-            {references.length > 0 && <div className="mx-4 mt-3 border-b border-border pb-3">
-              <ContentReferenceDraftList references={references} disabled={disabled || submitting}
-                onCommentChange={(id, comment) => updateDraft(draftKey, (current) => ({ ...current,
-                  references: updateReferenceComment(current.references, id, comment) }))}
-                onRemove={(id) => updateDraft(draftKey, (current) => ({ ...current,
-                  references: current.references.filter((reference) => reference.id !== id) }))} />
-            </div>}
             <FileMentionMenu menu={fileMentions} />
             <SlashCommandMenu menu={slashCommands} />
             <PromptEditor key={draftKey} editorRef={editorRef} input={input} tags={tags} onChange={setInput}
+              references={references} referencesDisabled={submitting}
               label="任务指令输入" menu={inputMenu} onSelection={syncInputMenus} onBlur={closeInputMenus}
               onKeyDown={handleKeyDown} placeholder={placeholderText} disabled={disabled}
               onPaste={(event) => {

@@ -33,7 +33,7 @@ export function parseCommandSpans(input: string, value: unknown): readonly Comma
         !Object.hasOwn(item, 'start') || !Object.hasOwn(item, 'end')) throw invalid('命令标签只允许 start 和 end')
     const { start, end } = item as CommandSpan
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < previous || end <= start || end > input.length ||
-        end - start > 71 || splitsPair(input, start) || splitsPair(input, end)) throw invalid('命令标签位置无效或重叠')
+        end - start > 71 || splitsSurrogatePair(input, start) || splitsSurrogatePair(input, end)) throw invalid('命令标签位置无效或重叠')
     parseCommandToken(input.slice(start, end))
     spans.push({ start, end })
     previous = end
@@ -41,7 +41,8 @@ export function parseCommandSpans(input: string, value: unknown): readonly Comma
   return spans
 }
 
-function splitsPair(input: string, at: number): boolean {
+/** 命令边界和行内引用共用正文的 UTF-16 坐标，不允许落在代理对中间。 */
+export function splitsSurrogatePair(input: string, at: number): boolean {
   return /[\uD800-\uDBFF]/.test(input.charAt(at - 1)) && /[\uDC00-\uDFFF]/.test(input.charAt(at))
 }
 

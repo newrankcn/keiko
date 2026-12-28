@@ -83,7 +83,7 @@ afterEach(() => {
 })
 
 describe('run-slice 零 JSON.stringify 合并与增量更新引用稳定性', () => {
-  it('终态服务端投影 Run 走 O(1) 引用复用快路径，仅 reply 变化时才生成新引用', () => {
+  it('终态服务端投影复用等价视图，reply 变化时生成新视图', () => {
     const sess = makeSession('sess-slice')
     appStore.getState().setSessions([sess])
     appStore.getState().selectSession(sess.id)
@@ -124,6 +124,23 @@ describe('run-slice 零 JSON.stringify 合并与增量更新引用稳定性', ()
     appStore.getState().applyConversationSnapshot(makeSnapshot([run2WithReply, run3], 'cursor-incremental'))
     expect(appStore.getState().conversationRuns[1]).toBe(run2WithReply)
     expect(appStore.getState().conversationRuns[0]).toBe(run1a)
+  })
+
+  it.each(['running', 'completed'] as const)('相同事件水位的 %s 快照仍检查 Run 和引导消息的引用位置及批注', (status) => {
+    const session = makeSession('sess-slice')
+    appStore.getState().setSessions([session])
+    appStore.getState().selectSession(session.id)
+    const view = makeRunView('run-1', '2026-01-01T00:01:00.000Z', status)
+    const ref = { id: 'ref', content: '原文', offset: 1 }
+    const message = { id: 'm', role: 'user' as const, sessionId: session.id, runId: view.run.id, recordId: '2',
+      createdAt: view.run.createdAt, content: '引导', references: [ref] }
+    const prior = { ...view, run: { ...view.run, references: [ref] }, messages: [message] }
+    appStore.getState().applyConversationSnapshot(makeSnapshot([prior]))
+    expect(isSameConversationRunView(prior, structuredClone(prior))).toBe(true)
+    for (const changed of [{ ...ref, offset: 0 }, { ...ref, comment: '新的批注' }]) {
+      expect(isSameConversationRunView(prior, { ...prior, run: { ...prior.run, references: [changed] } })).toBe(false)
+      expect(isSameConversationRunView(prior, { ...prior, messages: [{ ...message, references: [changed] }] })).toBe(false)
+    }
   })
 
   it('同一事件水位的技能调用关联变化不会复用旧活动视图', () => {

@@ -890,8 +890,7 @@ export class SqliteAgentStore {
       throw storageConflict('Run creation requires the original user message', 'INVALID_ARGUMENTS')
     }
 
-    parseContentReferences(run.references)
-    parseCommandSpans(run.input, run.commandSpans)
+    parseContentReferences(run.references, run.input, parseCommandSpans(run.input, run.commandSpans))
     parseImageAttachmentIds(run.attachments?.map((item) => item.id))
     if ((run.attachments ?? []).reduce((sum, image) => sum + image.byteSize, 0) > CHAT_IMAGE_LIMITS.maxTotalBytes) {
       throw storageConflict('图片总大小超过限制', 'ATTACHMENT_LIMIT_EXCEEDED')

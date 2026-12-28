@@ -2,17 +2,16 @@ import { useEffect, useRef, useState } from 'react'
 import { assertContentReferenceCommand, classifyInput, type CommandSpan, type SessionInputSnapshot, type SessionInputView } from '@keiko/protocol/domain'
 import { CornerDownLeft, Image as ImageIcon, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { gatewayClient, isInlineCommandsAvailable } from '../../models/gateway/api.js'
+import { assertInlineReferencesAvailable, gatewayClient, isInlineCommandsAvailable } from '../../models/gateway/api.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
-import { prepareDraftReferences, updateReferenceComment } from '../../models/conversation/content-reference-draft.js'
-import { ContentReferenceDraftList } from './ContentReferences.js'
+import { prepareDraftReferences } from '../../models/conversation/content-reference-draft.js'
 import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
 import { MessageImages } from './MessageImages.js'
 import { Attachment, AttachmentActions, AttachmentContent, AttachmentGroup, AttachmentMedia, AttachmentTitle } from '../../ui/attachment.js'
 import { Button } from '../../ui/button.js'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../../ui/dropdown-menu.js'
 import { PromptEditor, type PromptEditorHandle } from './PromptEditor.js'
-import { UserInputText } from './UserInputText.js'
+import { UserMessageContent } from './ContentReferences.js'
 
 /** 编辑状态属于队列项，不能覆盖输入框里正在编写的下一条消息。 */
 function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }: {
@@ -62,7 +61,8 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
     const hasTags = tags.length || item.commandSpans?.length
     try {
       if (hasTags && !isInlineCommandsAvailable()) throw new Error('当前 Gateway 不支持命令标签，请先升级')
-      const submitted = prepareDraftReferences(references)
+      const submitted = prepareDraftReferences(references, draft, tags)
+      assertInlineReferencesAvailable(submitted, item.references)
       assertContentReferenceCommand(draft, submitted, tags)
       void act(() => gatewayClient.editSessionInput(sessionId, item.id, {
         revision, input: draft, references: submitted, ...(hasTags ? { commandSpans: tags } : {}), attachmentIds: attachments.map(({ id }) => id),
@@ -80,11 +80,9 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
         {item.replyTarget && <span className="ml-2 break-all text-[11px] text-muted-foreground">同步至 {replyTargetLabel(item.replyTarget)}</span>}
         {failure && <p role="status" className="text-xs text-destructive">{failure.title}：{failure.detail} 处理后点击“继续发送”。</p>}
         {editing ? <>
-          <ContentReferenceDraftList references={references} disabled={menuDisabled}
-            onCommentChange={(id, comment) => setReferences((current) => updateReferenceComment(current, id, comment))}
-            onRemove={(id) => setReferences((current) => current.filter((item) => item.id !== id))} />
-          <PromptEditor editorRef={editorRef} label="编辑待发送消息" autoFocus input={draft} tags={tags} disabled={busy}
-            onChange={(input, spans) => { setDraft(input); setTags(spans) }}
+          <PromptEditor editorRef={editorRef} label="编辑待发送消息" autoFocus input={draft} tags={tags} disabled={menuDisabled}
+            references={references}
+            onChange={(input, spans, refs) => { setDraft(input); setTags(spans); setReferences(refs) }}
             onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setEditing(false) }} />
           {attachments.length > 0 && <AttachmentGroup>
             {attachments.map((image) => <Attachment key={image.id} size="sm" className="max-w-56">
@@ -106,7 +104,9 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
           <div className="flex justify-end gap-2"><Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(false)}>取消</Button>
             <Button size="sm" disabled={menuDisabled || (!draft.trim() && !references.length && !attachments.length)} onClick={save}>保存</Button></div>
         </> : <>
-          {item.input && <p className="line-clamp-3 whitespace-pre-wrap break-words text-[13px]"><UserInputText input={item.input} commandSpans={item.commandSpans} /></p>}
+          {(item.input || item.references.length > 0) && <p className={`text-[13px] ${item.references.length ? '' : 'line-clamp-3'}`}>
+            <UserMessageContent input={item.input} commandSpans={item.commandSpans} references={item.references} />
+          </p>}
           {item.attachments.length > 0 && <MessageImages sessionId={sessionId} attachments={item.attachments} />}
           {referenceSummary && <p className="text-muted-foreground">{referenceSummary}</p>}
         </>}

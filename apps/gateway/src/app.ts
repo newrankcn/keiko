@@ -1335,6 +1335,7 @@ export class KeikoApp {
         'session-plans',
         'plan-implementation',
         'inline-commands',
+        'inline-references',
         'managed-browser',
         ...(this.requireAuth || !isLoopbackHost(this.gatewayHost) ? ['workspace-terminal' as const] : []),
         'questions',

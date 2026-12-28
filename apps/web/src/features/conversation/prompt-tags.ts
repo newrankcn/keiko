@@ -30,7 +30,11 @@ const replaceTags = StateEffect.define<readonly PromptTag[]>({ map: mapTags })
 export const promptTags = StateField.define<readonly PromptTag[]>({
   create: () => [],
   update(tags, tr) {
-    for (const effect of tr.effects) if (effect.is(replaceTags)) return effect.value
+    // 连续删除合并为一次撤销时，逆操作按新到旧排列；最后一份快照才包含最初的全部标签。
+    for (let i = tr.effects.length - 1; i >= 0; i--) {
+      const effect = tr.effects[i]!
+      if (effect.is(replaceTags)) return effect.value
+    }
     return tr.docChanged && tags.length ? mapTags(tags, tr.changes) : tags
   },
 })

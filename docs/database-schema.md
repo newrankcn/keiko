@@ -28,6 +28,8 @@ SQLite 使用主键、NOT NULL、唯一约束和库内外键。渠道账号和�
 
 行内命令仅在 Agent 库现有 `session.input.*` 和用户 `keiko.host-message` Entry 的 JSON 中增加可选 `commandSpans`。范围与原文一起校验、写入和投影；送达后只保留正式消息中的位置，不保留队列副本。已存在的正文不回填或改写，不增加表、列、索引或 SQL 迁移。含标签记录的实例不直接回退至不理解该字段的旧运行时。
 
+行内引用只在现有 `session.input.*` 记录的 `references[]` 和正式用户消息 `keiko.host-message.data.references[]` 中增加可选 `offset`。它与 `commandSpans` 共用未裁剪正文的 UTF-16 坐标，位置相同按数组顺序显示。位置随引用参与首次请求摘要和送达一致性核对；送达时在同一事务写入正式消息并清理队列副本。Run 与首条用户消息沿用同一 `inputSourceRef` 投影，后续引导用各自的正文和引用。旧列表不补位置，不新增表、列、索引或迁移。写入带位置的记录后不直接回退旧运行时。详见 [ContentReference](./reference/http/schemas.md#contentreference)。
+
 ## 2. 当前表与索引
 
 以下列出三个角色的迁移累计形成的当前目标结构。显式索引数量包含 Drizzle 为部分唯一约束生成的具名唯一索引，不计 SQLite 内部对象。

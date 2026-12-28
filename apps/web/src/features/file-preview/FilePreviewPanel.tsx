@@ -269,7 +269,7 @@ export function FilePreviewPanel({
       ) : null}
       {isActive && !sourceMode && !loading && !loadError && planContent?.content && onAddReference && (
         <SelectionReferenceMenu key={`${planId}:${reloadKey ?? 0}:${reloadNonce}`}
-          rootRef={viewport} sessionId={sessionId} onAdd={onAddReference} />
+          rootRef={viewport} sessionId={sessionId} planTitle={headerTitle} onAdd={onAddReference} />
       )}
     </aside>
   )

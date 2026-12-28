@@ -1,6 +1,7 @@
 import { RUN_EVENT_TYPES, type RunEventType } from './event.js'
 import { parseToolExecutionContext } from './tool-execution-context.js'
-import { classifyInput, parseCommandSpans } from './command.js'
+import { parseCommandSpans } from './command.js'
+import { assertContentReferenceCommand, parseContentReferences } from './content-reference.js'
 import { isPlanImplementationTarget } from './planning.js'
 import { parseSessionInputQueueState, parseSessionInputRecord, type SessionInputRecord } from './session-input.js'
 import { parseTaskGroupStateRecord, TASK_GROUP_STATE_RECORD_TYPE } from './todo.js'
@@ -108,13 +109,15 @@ export function assertSessionRecord(record: SessionRecordEnvelope): void {
         !(nativeTypes as readonly unknown[]).includes(data.type) || !text(data.timestamp) || !Number.isFinite(Date.parse(String(data.timestamp)))) fail('entry')
     if ((data.type === 'custom' || data.type === 'custom_message') && !text(data.customType)) fail('custom type')
     if (typeof data.customType === 'string' && Object.hasOwn(customKinds, data.customType) && customKinds[data.customType] !== data.type) fail('custom kind')
-    if (data.type === 'custom' && data.customType === 'keiko.host-message' && object(data.data) && data.data.commandSpans !== undefined) {
+    if (data.type === 'custom' && data.customType === 'keiko.host-message' && object(data.data) &&
+        (data.data.commandSpans !== undefined || data.data.references !== undefined)) {
       const payload = data.data
-      if (payload.role !== 'user' || typeof payload.content !== 'string' || payload.reference !== undefined) fail('command spans owner')
+      if (payload.role !== 'user' || typeof payload.content !== 'string' || payload.reference !== undefined) fail('inline content owner')
       try {
         const input = payload.content as string
-        classifyInput(input, parseCommandSpans(input, payload.commandSpans))
-      } catch { fail('command spans') }
+        const spans = parseCommandSpans(input, payload.commandSpans)
+        assertContentReferenceCommand(input, parseContentReferences(payload.references, input, spans), spans)
+      } catch { fail('command spans or content references') }
     }
     if (data.type === 'custom_message' && data.customType === 'keiko.user-input') {
       const details = data.details

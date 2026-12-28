@@ -77,6 +77,7 @@ export type GatewayCapability =
   | 'session-plans'
   | 'plan-implementation'
   | 'inline-commands'
+  | 'inline-references'
   | 'questions'
   | 'system-settings'
   | 'system-update'
@@ -534,7 +535,7 @@ export interface StartRunRequest {
   commandSpans?: readonly import('../domain/command.js').CommandSpan[]
 }
 
-/** 编辑时省略附件或引用保留原值，显式数组替换，空数组清除。 */
+/** 编辑时可省略附件或旧格式引用；改写带行内引用或命令的正文须同时提交相应位置，空数组清除。 */
 export type EditRunRequest = StartRunRequest
 
 /** 点击实施时固定当前方案修订；不接受聊天正文或调用方指定来源。 */

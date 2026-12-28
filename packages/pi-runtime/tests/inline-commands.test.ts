@@ -26,12 +26,13 @@ function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 
   const prepare = vi.fn<SkillCatalogPort['prepare']>(async (_context, options) => ({ ...snapshot, requestedSkills: options?.requestedSkills }))
   const readInput = vi.fn(async () => ({ data: 'AA==', mimeType: 'image/png' }))
   const image = { id: 'img_00000000-0000-4000-8000-000000000001', mimeType: 'image/png' } as ImageAttachment
-  let queued = { input, commandSpans, references, attachmentIds: [image.id] } as SessionInputRecord
+  let queued: Partial<SessionInputRecord> = { input, commandSpans, references, attachmentIds: [image.id] }
   const inputs = {
     claimSteer: vi.fn(async (_runId: string, inputRef: string) => ({ inputRef, record: queued })),
     release: vi.fn(async () => undefined), get: vi.fn(async () => queued),
   }
-  const store = { getRun: vi.fn(async () => run), getSessionMessageIndex: vi.fn(async () => ({ toolNames: [] })),
+  const store = { getRun: vi.fn(async () => run), getSession: vi.fn(async () => session), assertSessionUsable: vi.fn(async () => undefined),
+    getSessionMessageIndex: vi.fn(async () => ({ toolNames: [] })),
     appendSkillLoadedOnce: vi.fn(async (_runId: string, _event: SkillLoadedEventData, _timestamp: string) => true),
     saveMessageAtomic: vi.fn(async () => undefined) }
   type RuntimeArgs = ConstructorParameters<typeof PiTaskRuntime>
@@ -69,6 +70,18 @@ function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 
 const block = (name: string, body: string) => `<keiko-skill name="${name}" source="builtin" bundle="bundle-${name}" base="/bundle/${name}">\n${body}\n</keiko-skill>`
 
 describe('任务执行的行内命令', () => {
+  it('创建请求仅改变引用位置也不能复用幂等键，完全相同的重试只受理一次', async () => {
+    const h = harness()
+    const handle = { runId: h.run.id, sessionId: h.run.sessionId, status: h.run.status }
+    const create = vi.spyOn(h.runtime as unknown as { createRun: () => Promise<typeof handle> }, 'createRun').mockResolvedValue(handle)
+    const submit = (offset: number) => h.runtime.start({ sessionId: h.run.sessionId, input, commandSpans,
+      references: [{ ...references[0]!, offset }], idempotencyKey: 'same-input', execution })
+    await expect(submit(3)).resolves.toMatchObject(handle)
+    await expect(submit(3)).resolves.toMatchObject(handle)
+    await expect(submit(8)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' })
+    expect(create).toHaveBeenCalledTimes(1)
+  })
+
   it('首轮给出技能读取与公开进度指引，但不预读未显式选择的技能', async () => {
     const body = '技能入口的完整正文'
     const h = harness({ 'karpathy-guidelines': body }, false)
@@ -142,7 +155,8 @@ describe('任务执行的行内命令', () => {
     await h.configure()
     const input = '补充 /skill:a /skill:b'
     const commandSpans = [{ start: 3, end: 11 }, { start: 12, end: 20 }]
-    h.setQueued({ input, commandSpans })
+    const positioned = [{ ...references[0]!, comment: '/new 只是批注', offset: 3 }]
+    h.setQueued({ input, commandSpans, references: positioned })
     await h.runtime.steer(h.run.id, '7', 2)
     expect(h.readInput).toHaveBeenCalledTimes(1)
     const [message, options] = h.sendCustomMessage.mock.calls[0]!
@@ -153,8 +167,10 @@ describe('任务执行的行内命令', () => {
     ] })
     const { content } = message as { content: Array<{ text?: string }> }
     expect(content[0]?.text?.match(/引用一次/g)).toHaveLength(1)
+    expect(content[0]?.text).toContain('/new 只是批注')
+    expect(content[0]?.text).not.toContain('"offset"')
     await h.internals.projectEvent(h.run, { type: 'message_end', message: { role: 'custom', ...(message as object) } }, h.active, 1)
-    expect(h.store.saveMessageAtomic).toHaveBeenCalledWith(expect.objectContaining({ content: input, commandSpans, attachments: [h.image], references }), expect.any(Object))
+    expect(h.store.saveMessageAtomic).toHaveBeenCalledWith(expect.objectContaining({ content: input, commandSpans, attachments: [h.image], references: positioned }), expect.any(Object))
     const unknown = '补充 /skill:missing'
     h.setQueued({ input: unknown, commandSpans: [{ start: 3, end: unknown.length }] })
     await expect(h.runtime.steer(h.run.id, '8', 2)).rejects.toMatchObject({ code: 'SKILL_NOT_FOUND' })

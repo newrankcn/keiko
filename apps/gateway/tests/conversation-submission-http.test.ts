@@ -26,22 +26,64 @@ function setup() {
   const app = Fastify()
   registerGatewayResponses(app)
   const store = { getSession: vi.fn<SessionStore['getSession']>().mockResolvedValue(session),
+    getRun: vi.fn().mockResolvedValue({ id: run.runId, sessionId: session.id }),
     assertSessionUsable: vi.fn<SessionStore['assertSessionUsable']>().mockResolvedValue(undefined) } as unknown as SessionStore
   const start = vi.fn<TaskRuntime['start']>().mockResolvedValue(run)
+  const reopen = vi.fn<TaskRuntime['reopen']>().mockResolvedValue(run)
   const submit = vi.fn<SessionInputService['submit']>().mockResolvedValue(inputRef)
+  const edit = vi.fn<SessionInputService['edit']>().mockResolvedValue(undefined)
   const snapshot = vi.fn<SessionInputService['snapshot']>().mockResolvedValue(queue)
-  registerRunRoutes(app, { store, runtime: { start } as unknown as TaskRuntime })
-  registerSessionInputRoutes(app, { submit, snapshot } as unknown as SessionInputService, store)
+  registerRunRoutes(app, { store, runtime: { start, reopen } as unknown as TaskRuntime })
+  registerSessionInputRoutes(app, { submit, snapshot, edit } as unknown as SessionInputService, store)
   const post = (route: 'runs' | 'inputs', payload: StartRunRequest) => app.inject({
     method: 'POST', url: `/v1/sessions/${session.id}/${route}`, payload, headers: { 'idempotency-key': key },
   })
-  return { app, post, start, submit }
+  const replace = (route: 'runs' | 'inputs', payload: StartRunRequest) => app.inject({
+    method: 'POST', headers: { 'idempotency-key': key },
+    url: route === 'runs' ? `/v1/runs/${run.runId}/input` : `/v1/sessions/${session.id}/inputs/${inputRef}`,
+    payload: route === 'runs' ? payload : { ...payload, revision: 2 },
+  })
+  return { app, post, replace, start, submit, reopen, edit }
 }
 
 describe.each([
   { name: '直接发送', route: 'runs' },
   { name: '排队发送', route: 'inputs' },
 ] as const)('对话 HTTP：$name', ({ route }) => {
+  it('接收和编辑均按未裁剪的正文校验位置，保留同位置顺序和命令边界', async () => {
+    const { app, post, replace, start, submit, reopen, edit } = setup()
+    try {
+      const input = '  🐋/plan 任务\n '
+      const commandSpans = [{ start: 4, end: 9 }]
+      const references = [0, 4, 4, 9, input.length].map((offset, i) => ({ ...reference, id: `r_${i}`, offset }))
+      const payload = { input, references, commandSpans, attachmentIds: [] }
+      expect((await post(route, payload)).statusCode).toBe(202)
+      expect((await replace(route, payload)).statusCode).toBe(route === 'runs' ? 202 : 200)
+      if (route === 'runs') {
+        expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(payload))
+        expect(reopen).toHaveBeenCalledExactlyOnceWith(run.runId, { ...payload, kind: 'edit', idempotencyKey: key })
+      } else {
+        expect(submit).toHaveBeenCalledExactlyOnceWith(session.id, payload, key, undefined)
+        expect(edit).toHaveBeenCalledExactlyOnceWith(session.id, inputRef, 2, payload, undefined)
+      }
+    } finally { await app.close() }
+  })
+
+  it('非法位置在交给运行时或队列前即被拒绝，不丢弃位置后重试', async () => {
+    const { app, post, replace, start, submit, reopen, edit } = setup()
+    try {
+      for (const offset of [1, 3, 99]) {
+        const payload = { input: '🐋/plan 任务', commandSpans: [{ start: 2, end: 7 }], references: [{ ...reference, offset }] }
+        for (const send of [post, replace]) {
+          const response = await send(route, payload)
+          expect(response.statusCode).toBe(400)
+          expect(response.json()).toMatchObject({ code: getGatewayHttpError('INVALID_ARGUMENTS').code })
+        }
+      }
+      for (const handler of [start, submit, reopen, edit]) expect(handler).not.toHaveBeenCalled()
+    } finally { await app.close() }
+  })
+
   it.each(contentCases)('接受空正文：$name', async ({ attachmentIds, references }) => {
     const { app, post, start, submit } = setup()
     try {

@@ -249,6 +249,7 @@ function createDefaultGatewayStatus(deps: Pick<
       ...(deps.telemetry ? ['system-traces' as const] : []),
       ...(deps.plans ? ['session-plans' as const, 'plan-implementation' as const] : []),
       'inline-commands',
+      'inline-references',
       ...(deps.managedBrowser ? ['managed-browser' as const] : []),
       ...(deps.authService && (deps.requireAuth ?? Boolean(deps.gatewayToken)) ? ['workspace-terminal' as const] : []),
       ...(deps.systemSettings ? ['system-settings' as const] : []),

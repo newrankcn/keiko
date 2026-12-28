@@ -4,7 +4,7 @@ import { MessageSquarePlus, MessageSquareText } from 'lucide-react'
 import { Button } from '../../ui/button.js'
 
 /** 返回草稿是否已接收选区（含去重）；校验失败时保留打开的批注供修正。 */
-export type AddSelectionReference = (content: string, comment?: string) => boolean
+export type AddSelectionReference = (content: string, comment?: string, planTitle?: string) => boolean
 
 interface SelectedContent {
   sessionId: string
@@ -40,9 +40,10 @@ function selectedBodyText(node: Node): string {
 }
 
 /** 仅引用同一条消息或同一份方案的正文；内联批注使用选区快照，不修改源内容。 */
-export function SelectionReferenceMenu({ rootRef, sessionId, onAdd }: {
+export function SelectionReferenceMenu({ rootRef, sessionId, planTitle, onAdd }: {
   rootRef: RefObject<HTMLDivElement | null>
   sessionId: string | null
+  planTitle?: string
   onAdd?: AddSelectionReference
 }) {
   const [selected, setSelected] = useState<SelectedContent | null>(null)
@@ -184,7 +185,7 @@ export function SelectionReferenceMenu({ rootRef, sessionId, onAdd }: {
       dismiss()
       return
     }
-    if (onAdd(selected.text, comment)) dismiss()
+    if (onAdd(selected.text, comment, planTitle)) dismiss()
   }
 
   // 窄屏方案位于模态抽屉内，菜单也必须留在抽屉的焦点与点击边界内。

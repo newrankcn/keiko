@@ -1090,26 +1090,34 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   }, [])
 
   const promptInputRef = useRef<PromptEditorHandle>(null)
+  const focusAfterDrawerClose = useRef<PromptEditorHandle>(null)
+  const handleDrawerCloseAutoFocus = useCallback((event: Event) => {
+    const editor = focusAfterDrawerClose.current
+    focusAfterDrawerClose.current = null
+    if (!editor || editor !== promptInputRef.current || editor.disabled) return
+    event.preventDefault()
+    editor.focus()
+  }, [])
   const canAddReference = Boolean(currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun && canWriteChat) &&
     isGatewayHealthy && !currentSessionExpired && !conversation.isLoading && !conversation.error &&
     !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode && !submission.pending
-  const handleAddReference = useCallback((content: string, comment?: string, fromPlan = false) => {
+  const handleAddReference = useCallback((content: string, comment?: string, planTitle?: string) => {
     const editor = promptInputRef.current
     if (!sessionId || appStore.getState().currentSessionId !== sessionId || !editor || editor.disabled) return false
     try {
-      const added = promptDraftStore.getState().addReference(promptDraftKey, content, comment)
+      const added = promptDraftStore.getState().addReference(promptDraftKey, content, comment, planTitle, editor.insertionPoint)
       if (!added) toast.info('该内容已在引用中')
       else if (comment) toast.success('批注已加入草稿')
-      // 批注完成后保持阅读位置，连续标注不抢回输入焦点；窄屏纯引用直接返回草稿。
+      // 连续批注不打断阅读；窄屏引用等抽屉解除焦点限制后再回到原编辑器。
       if (!comment) {
-        if (fromPlan && !isWide) handleCloseRightSidebar()
-        else editor.focus()
+        if (planTitle && !isWide) {
+          focusAfterDrawerClose.current = editor
+          handleCloseRightSidebar()
+        } else editor.focus()
       }
       return true
     } catch (cause) { toast.error((cause as Error).message); return false }
   }, [sessionId, promptDraftKey, isWide, handleCloseRightSidebar])
-  const handleAddPlanReference = useCallback((content: string, comment?: string) =>
-    handleAddReference(content, comment, true), [handleAddReference])
 
   const sidebarSnapshot: SidebarProjectSnapshot = useMemo(() => readonlySnapshot({ projects, sessions, agents,
     currentSessionId: isAutomationView ? null : (currentSession?.id ?? null),
@@ -1596,7 +1604,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
         line: tab.line,
         reloadKey: tab.planReloadKey,
         isActive: active,
-        onAddReference: canAddReference ? handleAddPlanReference : undefined,
+        onAddReference: canAddReference ? handleAddReference : undefined,
         onNavigate: (nextPath, nextLine) => handleNavigateFileTab(tab.id, nextPath, nextLine),
         onTitleResolved: (title) => handleFileTabTitleResolved(tab.id, title),
       }} />
@@ -1611,7 +1619,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     fileManagerAvailable, fileManagerUnavailableReason, browserAvailable, gitAvailable, gitDirectory, gitRootCount: workspaceRoots.length, sessionId: currentSession?.id ?? null, agentId: effectiveAgent?.id ?? null,
     width: visibleFilePanelWidth, onSelectTab: handleSelectRightTab, onCloseTab: handleCloseRightTab,
     onNewTab: handleNewRightTab, onSelectPage: handleSelectRightPage, onSyncExtensions: handleSyncRightExtensions,
-    onCloseSidebar: handleCloseRightSidebar, renderTabContent: renderRightTabContent,
+    onCloseSidebar: handleCloseRightSidebar, onCloseAutoFocus: handleDrawerCloseAutoFocus, renderTabContent: renderRightTabContent,
     resizeHandle: (
       <SidebarResizeHandle
         side="right"

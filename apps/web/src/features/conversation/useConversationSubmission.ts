@@ -9,7 +9,7 @@ import { submitPlanImplementation, type PlanImplementationRequest } from '../../
 import { promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
 import { createUuid } from '../../ui/uuid.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
-import { gatewayClient, createSession, isInlineCommandsAvailable } from '../../models/gateway/api.js'
+import { assertInlineReferencesAvailable, gatewayClient, createSession, isInlineCommandsAvailable } from '../../models/gateway/api.js'
 import { appStore } from '../../models/workspace/app-store.js'
 
 interface SubmissionOptions {
@@ -118,8 +118,9 @@ export function useConversationSubmission(options: SubmissionOptions) {
     if (previous) { input = previous.input; images = previous.images; rawReferences = previous.references; commandSpans = previous.commandSpans }
     let references: readonly ContentReference[]
     try {
-      references = prepareDraftReferences(rawReferences === undefined ? editedRun?.references : rawReferences)
       commandSpans = parseCommandSpans(input, commandSpans)
+      references = prepareDraftReferences(rawReferences ?? editedRun?.references, input, commandSpans)
+      assertInlineReferencesAvailable(references, editedRun?.references)
       if ((commandSpans.length || editedRun?.commandSpans?.length) && !isInlineCommandsAvailable()) throw new Error('当前 Gateway 不支持命令标签，请先升级')
       assertContentReferenceCommand(input, references, commandSpans)
     } catch (cause) { toast.error((cause as Error).message); return false }

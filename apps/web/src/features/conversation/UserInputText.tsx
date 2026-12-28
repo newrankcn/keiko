@@ -13,10 +13,13 @@ export function commandLabel(token: string, description?: string) {
 
 export const tagClassName = 'mx-0.5 inline-flex max-w-full items-center gap-1 rounded-md bg-secondary px-1.5 align-baseline font-medium text-foreground'
 
-/** 只按已确认的区间渲染，保留完整原文供选区和剪贴板使用。 */
-export function UserInputText({ input, commandSpans = [] }: { input: string; commandSpans?: readonly CommandSpan[] }) {
-  let offset = 0
+/** 分段渲染仍按完整正文的命令坐标取词，引用只能落在标签外。 */
+export function UserInputText({ input, commandSpans = [], from = 0, to = input.length }: {
+  input: string; commandSpans?: readonly CommandSpan[]; from?: number; to?: number
+}) {
+  let offset = from
   return <>{commandSpans.map(({ start, end }) => {
+    if (start < from || end > to) return null
     const prefix = input.slice(offset, start)
     offset = end
     const token = input.slice(start, end)
@@ -25,5 +28,5 @@ export function UserInputText({ input, commandSpans = [] }: { input: string; com
       <Icon aria-hidden="true" className="size-3.5 shrink-0 select-none text-muted-foreground" />
       <span className="min-w-0 truncate"><span className="text-[0px]">{token.slice(0, -label.length)}</span>{label}</span>
     </span></span>
-  })}{input.slice(offset)}</>
+  })}{input.slice(offset, to)}</>
 }

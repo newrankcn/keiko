@@ -2,7 +2,6 @@ import { QuestionSummary } from './QuestionSummary.js'
 import { RunFileChanges } from './RunFileChanges.js'
 import { RunPlanCard } from './RunPlanCard.js'
 import { collectRunPlanChanges } from '../../models/conversation/run-plans.js'
-import { updateReferenceComment } from '../../models/conversation/content-reference-draft.js'
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { isRunTerminalStatus, type ContentReference, type Message, type Run, type WebReplyStatus, type WebReplyTarget } from '@keiko/protocol/domain'
 import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
@@ -17,7 +16,7 @@ import type { ConversationProcessItem } from '../../models/conversation/conversa
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
 import { ApprovalActionArea } from './ApprovalActionArea.js'
 import { MarkdownContent } from '../../ui/MarkdownContent.js'
-import { ContentReferenceDraftList, UserMessageContent } from './ContentReferences.js'
+import { UserMessageContent } from './ContentReferences.js'
 import { MessageImages } from './MessageImages.js'
 import { ReplyHeading, RunReplyProgress, UserMessageBubble } from './ConversationMessageLayout.js'
 import { ToolExecutionItem } from './ToolExecutionItem.js'
@@ -162,11 +161,9 @@ const EditableUserMessage = memo(function EditableUserMessage({ message, onResen
     <UserMessageBubble editing={editing} referenceSource>
       <MessageImages sessionId={message.sessionId} attachments={message.attachments} />
       {editing ? <>
-        <ContentReferenceDraftList references={references} disabled={sending || disabled}
-          onCommentChange={(id, comment) => setReferences((current) => updateReferenceComment(current, id, comment))}
-          onRemove={(id) => setReferences((current) => current.filter((reference) => reference.id !== id))} />
-        <PromptEditor autoFocus label="编辑最后一条用户消息" input={draft} tags={tags} disabled={sending}
-          onChange={(input, spans) => { setDraft(input); setTags(spans) }}
+        <PromptEditor autoFocus label="编辑最后一条用户消息" input={draft} tags={tags} disabled={sending || disabled}
+          references={references}
+          onChange={(input, spans, refs) => { setDraft(input); setTags(spans); setReferences(refs) }}
           onKeyDown={(event) => {
             if (event.key === 'Escape' && !sending) setEditing(false)
             if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void resend() }

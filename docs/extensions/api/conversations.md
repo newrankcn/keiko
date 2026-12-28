@@ -56,6 +56,8 @@ CreateSessionInput 字段见[公共输入](./README.md)。Agent 和项目归属�
 
 Run 与队列输入支持可选 `commandSpans`，用于保留已确认的行内命令；有标签时发送原文和位置，不改写 `input`。编辑时更改带标签的原文必须声明新位置，空数组清除。见 [CommandSpan](../../reference/http/schemas.md#commandspan)。
 
+本地会话的 `runs.start/edit` 和 `sessions.inputs.enqueue/edit` 使用相同的 [ContentReference](../../reference/http/schemas.md#contentreference)。行内引用按未裁剪 `input` 的 UTF-16 插入点 `offset` 排列，不能切开字符代理对或命令标签。旧列表可全部省略位置；已有位置时不能降级。编辑 Run 时，正文不变可省略引用，改写正文须同步更新已有位置或传 `references: []` 清除。编辑队列项是完整替换，省略引用即清除。按原数组顺序读取快照即可还原同位置的多段引用。位置不进入模型提示词。
+
 Run 创建键在当前 Gateway 进程内排重，成功结果保留最多一小时/1000 条；重启、过期或淘汰后先查事实，不能把 API 类型化误解为获得永久幂等。编辑和继续保留各自操作键及原业务提交边界。
 
 ```ts

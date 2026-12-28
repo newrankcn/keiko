@@ -1,7 +1,7 @@
 import { parseImageAttachmentIds, type ImageAttachment } from './attachment.js'
 import type { ChannelOutboxStatus, ChannelPeer } from './channel.js'
 import { classifyInput, parseCommandSpans, type CommandSpan } from './command.js'
-import { assertContentReferenceCommand, parseContentReferences, type ContentReference } from './content-reference.js'
+import { assertContentReferenceCommand, assertReferencePositionsPreserved, parseContentReferences, type ContentReference } from './content-reference.js'
 
 /** 外部会话中由 Web 发起的一轮。操作者由宿主认证，目标只引用本会话的真实收件。 */
 export interface WebInputOrigin {
@@ -120,9 +120,9 @@ export function parseSessionInputPayload(value: unknown): Required<Omit<SubmitSe
   if (!object(value) || typeof value.input !== 'string' ||
       Object.keys(value).some((key) => !['input', 'attachmentIds', 'references', 'commandSpans'].includes(key))) throw invalid('输入结构无效')
   const attachmentIds = parseImageAttachmentIds(value.attachmentIds)
-  const references = parseContentReferences(value.references)
-  if (!value.input.trim() && !attachmentIds.length && !references.length) throw invalid('请输入文字、添加图片或引用内容')
   const commandSpans = parseCommandSpans(value.input, value.commandSpans)
+  const references = parseContentReferences(value.references, value.input, commandSpans)
+  if (!value.input.trim() && !attachmentIds.length && !references.length) throw invalid('请输入文字、添加图片或引用内容')
   assertContentReferenceCommand(value.input, references, commandSpans)
   if (commandSpans.length && attachmentIds.length && isStandaloneSessionControlInput(value.input, commandSpans)) throw invalid('独立指令不能附带图片')
   return { input: value.input, attachmentIds, references, ...(value.commandSpans !== undefined ? { commandSpans } : {}) }
@@ -166,6 +166,7 @@ export function assertSessionInputTransition(previous: SessionInputRecord, next:
     failed: ['queued', 'cancelled'], delivered: [], cancelled: [],
   }
   parseSessionInputRecord(next)
+  if (previous.state === 'queued' && next.state === 'queued') assertReferencePositionsPreserved(previous.references, next.references)
   if (!allowed[previous.state].includes(next.state) || next.revision !== previous.revision + 1 ||
       previous.keyHash !== next.keyHash || previous.requestHash !== next.requestHash ||
       JSON.stringify(previous.webOrigin) !== JSON.stringify(next.webOrigin) || next.channelImagesPending ||

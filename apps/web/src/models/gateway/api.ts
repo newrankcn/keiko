@@ -25,6 +25,7 @@ import type {
   AccessMode,
   Approval,
   ApprovalDecision,
+  ContentReference,
   Project,
   CreateProjectInput,
   UpdateProjectInput,
@@ -188,6 +189,7 @@ let gatewayHomeDirectory: string | null = null
 let managedBrowserAvailable = false
 let terminalAvailable = false
 let inlineCommandsAvailable = false
+let inlineReferencesAvailable = false
 let planImplementationAvailable = false
 let notificationsStreamAvailable = false
 let automationsAvailable = false
@@ -249,6 +251,13 @@ export function isTerminalAvailable(): boolean { return terminalAvailable }
 /** 未确认网关支持时不降级发送带标签的消息。 */
 export function isInlineCommandsAvailable(): boolean { return inlineCommandsAvailable }
 
+/** 发送或编辑前检查新旧快照；旧网关不接受位置字段，禁止去掉坐标后重发。 */
+export function assertInlineReferencesAvailable(next?: readonly ContentReference[], previous?: readonly ContentReference[]): void {
+  if (!inlineReferencesAvailable && (next?.[0]?.offset !== undefined || previous?.[0]?.offset !== undefined)) {
+    throw new Error('当前 Gateway 不支持行内引用，请先升级 Gateway')
+  }
+}
+
 /** 卡片实施只使用专用入口；未确认支持时仍允许预览。 */
 export function isPlanImplementationAvailable(): boolean { return planImplementationAvailable }
 
@@ -264,6 +273,7 @@ function rememberGatewayStatus(status: GatewayStatusResponse): void {
   managedBrowserAvailable = status.capabilities.includes('managed-browser')
   terminalAvailable = status.capabilities.includes('workspace-terminal')
   inlineCommandsAvailable = status.capabilities.includes('inline-commands')
+  inlineReferencesAvailable = status.capabilities.includes('inline-references')
   planImplementationAvailable = status.capabilities.includes('plan-implementation')
   notificationsStreamAvailable = status.capabilities.includes('notifications-stream')
   automationsAvailable = status.capabilities.includes('automations')
@@ -512,6 +522,7 @@ export function clearGatewayToken(options: ClearGatewayTokenOptions = {}): boole
   managedBrowserAvailable = false
   terminalAvailable = false
   inlineCommandsAvailable = false
+  inlineReferencesAvailable = false
   planImplementationAvailable = false
   notificationsStreamAvailable = false
   pendingAuthInstanceId = undefined
@@ -1030,8 +1041,9 @@ export function startRun(
   input: string,
   idempotencyKey = `key_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
   attachmentIds?: readonly string[],
-  references?: readonly import('@keiko/protocol/domain').ContentReference[],
+  references?: readonly ContentReference[],
 ): Promise<RunHandle> {
+  assertInlineReferencesAvailable(references)
   return gatewayClient.startRun(sessionId, input, idempotencyKey, attachmentIds, references)
 }
 

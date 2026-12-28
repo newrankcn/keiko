@@ -41,6 +41,12 @@ const PRIVATE_SDK_METHODS = new Set([
   '_appendEntry',
 ])
 
+/** 冷读分支时仅检查匹配的自定义记录，不将普通模型消息误当作宿主数据。 */
+function findCustomData(branch: readonly SessionEntry[], customType: string) {
+  const entry = branch.findLast((item) => item.type === 'custom' && item.customType === customType)
+  return entry?.type === 'custom' ? entry.data : undefined
+}
+
 function makeHeader(id = 'sess_window_1', cwd = '/workspace/demo'): SessionHeader {
   return {
     type: 'session',
@@ -246,8 +252,7 @@ describe('WindowedSessionManager 契约与行为等价性', () => {
       .toEqual(fullPreviewProjection.entries.map((item) => ({ id: item.sourceEntry.id, messages: item.messages })))
 
     // 4. 虚拟模型路由状态在折叠前后一致
-    const findVirtualState = (branch: readonly SessionEntry[]) =>
-      branch.findLast((entry) => entry.type === 'custom' && entry.customType === 'pi.virtual-model-state')?.data
+    const findVirtualState = (branch: readonly SessionEntry[]) => findCustomData(branch, 'pi.virtual-model-state')
     expect(findVirtualState(windowedManager.getBranch())).toEqual(findVirtualState(fullManager.getBranch()))
 
     // 5. codemode-store 下次压缩待回收 key 集合完全一致
@@ -385,6 +390,29 @@ describe('PiConversationStore 热窗口缓存与增量追平', () => {
 
     return { storage, records, anchors, readContextWindow, readContextWatermark, readEntriesAfter, saveContextAnchor }
   }
+
+  it('正式用户消息重新投影时保留正文、引用位置与同位置顺序，兼容旧记录且拒绝损坏坐标', async () => {
+    const session = { id: 'sess_refs', agentId: 'main' }
+    const { storage, records } = createMockStorage()
+    const store = new PiConversationStore(storage)
+    const content = '改成每天一次。再补一句。'
+    const references = [{ id: 'first', content: '执行频率', offset: 0 }, { id: 'second', content: '失败重试', comment: '最多三次。', offset: 7 },
+      { id: 'third', content: '同一位置', offset: 7 }]
+    const message = { id: 'm1', recordId: '0', role: 'user' as const, runId: 'run_1', sessionId: session.id,
+      content, references, createdAt: '2026-01-01T00:00:00.000Z' }
+    const source = store.persist(session, message, [], false)
+    const read = () => new PiConversationStore(storage).readReferences(session, [source])[0]
+    expect(read()).toMatchObject({ sourceRef: source, role: 'user', content, references })
+    const cold = new PiConversationStore(storage)
+    const manager = await cold.open(session, '/work', 'run_2')
+    expect(findCustomData(manager.getBranch(), 'keiko.host-message')).toMatchObject({ content, references })
+    cold.detach(session.id)
+    const data = records[0]!.entry.data as { references: unknown }
+    data.references = [{ id: 'legacy', content: '旧引用' }]
+    expect(read()?.references).toStrictEqual(data.references)
+    data.references = [{ ...references[0], offset: content.length + 1 }]
+    expect(read).toThrow(expect.objectContaining({ code: 'STORAGE_CONSISTENCY_ERROR' }))
+  })
 
   it('支持完全命中、O(Δ) 增量追平、压缩后内存滑窗裁剪，以及同 Run 重开安全冷读', async () => {
     const mock = createMockStorage()

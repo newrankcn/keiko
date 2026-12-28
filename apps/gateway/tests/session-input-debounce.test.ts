@@ -66,6 +66,7 @@ describe('Session input debounce', () => {
     expect(isSessionInputControl('please continue')).toBe(false)
     expect(isMergeableSessionInput(makeInput({ input: '/compact' }))).toBe(false)
     expect(isMergeableSessionInput(makeInput({ attachmentIds: ['image-1'] }))).toBe(false)
-    expect(isMergeableSessionInput(makeInput({ references: [{ kind: 'file', path: 'README.md' }] as never }))).toBe(false)
+    expect(isMergeableSessionInput(makeInput({ references: [{ id: 'one', content: '旧引用' }] }))).toBe(false)
+    expect(isMergeableSessionInput(makeInput({ references: [{ id: 'two', content: '句中引用', comment: '意见', offset: 2 }] }))).toBe(false)
   })
 })

@@ -1,12 +1,22 @@
 import type { StateCreator } from 'zustand/vanilla'
-import type { Run, Approval, RunEvent, RunQuestion, SessionMode, SessionTaskGroup, TaskGroupUpdatedEventData, WebReplyStatus } from '@keiko/protocol/domain'
+import type { Run, Approval, ContentReference, RunEvent, RunQuestion, SessionMode, SessionTaskGroup, TaskGroupUpdatedEventData, WebReplyStatus } from '@keiko/protocol/domain'
 import { isRunTerminalStatus } from '@keiko/protocol/domain'
 import { reduceConversationEvent } from '@keiko/protocol/gateway'
 import type { SessionPerformance, ConversationContextUsage, ConversationRunView, ConversationSnapshotResponse, SessionModelStatisticsResponse } from '@keiko/protocol/gateway'
 import type { AppStore } from '../workspace/app-store.js'
 
-/** 标记已由服务端快照权威投影的视图，终态快照合并时可走 O(1) 引用复用快路径。 */
+/** 终态权威快照可跳过工具输出、过程块和问题的深比较。 */
 const serverProjectedViews = new WeakSet<ConversationRunView>()
+
+/** 相同位置的显示顺序取决于数组顺序；避免将可能很长的摘录序列化成临时字符串。 */
+function sameReferences(a?: readonly ContentReference[], b?: readonly ContentReference[]): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  return a.every(({ id, content, comment, offset }, index) => {
+    const other = b[index]
+    return id === other.id && content === other.content && comment === other.comment && offset === other.offset
+  })
+}
 
 function isSameReply(a: WebReplyStatus | undefined, b: WebReplyStatus | undefined): boolean {
   if (a === b) return true
@@ -36,12 +46,17 @@ export function isSameConversationRunView(
     prior.executionStartedAt !== incoming.executionStartedAt ||
     prior.run.errorReason !== incoming.run.errorReason ||
     prior.run.result !== incoming.run.result ||
+    prior.run.input !== incoming.run.input ||
+    !sameReferences(prior.run.references, incoming.run.references) ||
     JSON.stringify(prior.run.commandSpans) !== JSON.stringify(incoming.run.commandSpans) ||
+    prior.messages.length !== incoming.messages.length ||
     !isSameReply(prior.reply, incoming.reply)
   ) {
     return false
   }
-  // 终态且源于服务端权威快照的 Run 仅 reply 可能后续更新，标量一致即可 O(1) 复用引用。
+  // 引导消息不一定出现在 Run 的首条输入中；复用终态前也要核对各条消息的引用。
+  if (prior.messages !== incoming.messages && prior.messages.some((message, index) =>
+    !sameReferences(message.references, incoming.messages[index].references))) return false
   if (
     serverProjectedViews.has(prior) &&
     isRunTerminalStatus(prior.run.status) &&
@@ -51,7 +66,6 @@ export function isSameConversationRunView(
   }
   if (
     prior.run.modelTurns !== incoming.run.modelTurns ||
-    prior.run.input !== incoming.run.input ||
     prior.run.errorDetails !== incoming.run.errorDetails ||
     prior.run.effectiveAccessPolicy?.mode !== incoming.run.effectiveAccessPolicy?.mode ||
     prior.interruptedText !== incoming.interruptedText ||
@@ -66,7 +80,6 @@ export function isSameConversationRunView(
     prior.retry?.attempt !== incoming.retry?.attempt ||
     prior.retry?.maxAttempts !== incoming.retry?.maxAttempts ||
     prior.retry?.delayMs !== incoming.retry?.delayMs ||
-    prior.messages.length !== incoming.messages.length ||
     prior.blocks.length !== incoming.blocks.length ||
     prior.tools.length !== incoming.tools.length ||
     prior.questions.length !== incoming.questions.length

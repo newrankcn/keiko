@@ -128,7 +128,8 @@ export function registerRunRoutes(
     }
 
     const attachmentIds = parseImageAttachmentIds(body.attachmentIds)
-    const references = parseContentReferences(body.references)
+    const commandSpans = parseCommandSpans(body.input, body.commandSpans)
+    const references = parseContentReferences(body.references, body.input, commandSpans)
     if (!body.input.trim() && !attachmentIds.length && !references.length) throw Object.assign(new Error('请输入文字、添加图片或引用内容'), { code: 'INVALID_ARGUMENTS' })
     const execution = await localAdmission(request, sessionId)
     const runHandle = await runtime.start({
@@ -136,7 +137,7 @@ export function registerRunRoutes(
       input: body.input,
       attachmentIds,
       references,
-      commandSpans: parseCommandSpans(body.input, body.commandSpans),
+      commandSpans,
       idempotencyKey,
       execution,
     })
@@ -153,10 +154,11 @@ export function registerRunRoutes(
       throw Object.assign(new Error('input string is required'), { code: 'INVALID_ARGUMENTS' })
     }
     await assertRunFullAccessAllowed(request, runId)
+    const commandSpans = body.commandSpans === undefined ? undefined : parseCommandSpans(body.input, body.commandSpans)
     const handle = await runtime.reopen(runId, { kind: 'edit', input: body.input, idempotencyKey,
       ...(body.attachmentIds !== undefined ? { attachmentIds: parseImageAttachmentIds(body.attachmentIds) } : {}),
-      ...(body.commandSpans !== undefined ? { commandSpans: parseCommandSpans(body.input, body.commandSpans) } : {}),
-      ...(body.references !== undefined ? { references: parseContentReferences(body.references) } : {}) })
+      ...(commandSpans !== undefined ? { commandSpans } : {}),
+      ...(body.references !== undefined ? { references: parseContentReferences(body.references, body.input, commandSpans) } : {}) })
     return reply.status(202).send({ run: handle })
   })
 

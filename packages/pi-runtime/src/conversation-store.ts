@@ -719,14 +719,15 @@ export class PiConversationStore implements ConversationContentPort {
         contents.push({ ...target, ...base })
       } else {
         if (typeof data.content !== 'string') throw consistencyError('Host message content is missing')
-        const references = parseContentReferences(data.references)
+        let references: readonly ContentReference[]
         let commandSpans: readonly CommandSpan[]
         try {
           commandSpans = parseCommandSpans(data.content, data.commandSpans)
-          if (commandSpans.length && data.role !== 'user') throw consistencyError('Non-user command spans')
+          references = parseContentReferences(data.references, data.content, commandSpans)
         } catch {
-          throw consistencyError('Invalid stored command spans')
+          throw consistencyError('Invalid stored command spans or content references')
         }
+        if ((commandSpans.length || references.length) && data.role !== 'user') throw consistencyError('Non-user inline content')
         contents.push({
           ...base,
           role: data.role as Message['role'],

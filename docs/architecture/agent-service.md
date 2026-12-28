@@ -262,7 +262,7 @@ Web 可查看当前工作目录的未提交文件及单文件差异，并执行�
 
 输入区支持在消息光标处输入 `@` 选择当前工作目录下的文件或目录，通过 `GET /v1/system/file-mentions` 有界列举和搜索路径元数据，支持子目录浏览和键盘选择。宿主按会话权限偏好优先、Agent 默认模式兜底校验目录，未创建会话的草稿可提供权限偏好；搜索不读取正文或跟随符号链接；选中路径以带引号的绝对路径进入既有用户消息，不新增附件、Run 字段或模型上下文通道。Agent 后续读取内容继续通过原工具策略与审批链路；切换会话、Agent、目录或访问模式后旧候选失效。接口边界见 [Gateway API](../reference/http/gateway.md#5-查询文件与目录引用候选)。
 
-Web 本地会话正文与方案阅读预览支持选中文字后直接引用、或与内联批注一起加入消息草稿。引用是有序纯文本快照，以 Protocol 的 `ContentReference` 独立于 `input/content` 传递，可选 `comment` 与原文共用最多 10 段、单段 32 KiB、合计 64 KiB 的 UTF-8 预算。草稿沿用当前页面内存生命周期，引用与批注不写回来源；正文、图片、引用至少一项非空，独立控制指令不能附引用。原始正文与引用同事务保存于现有 `keiko.host-message` JSON，Run 和 Message 从同一引用投影。资料与批注在技能展开后随原 Pi prompt 提交，保持正式用户授权来源为原始正文，恢复与继续不重复注入。扩展通过 `runs.start/edit` 及会话类型化查询复用同一规则。字段及预算见 [Run API](../reference/http/runs.md#创建-run) 和[Extension 会话 API](../extensions/api/conversations.md)。
+Web 本地会话正文与方案阅读预览支持选中文字后直接引用、或与内联批注一起加入消息草稿。引用是有序纯文本快照，以 Protocol 的 `ContentReference` 独立于 `input/content` 传递，可选 `comment` 与原文共用最多 10 段、单段 32 KiB、合计 64 KiB 的 UTF-8 预算。草稿沿用当前页面内存生命周期，引用与批注不写回来源；正文、图片、引用至少一项非空，独立控制指令不能附引用。原始正文与引用同事务保存于现有 `keiko.host-message` JSON，Run 和 Message 从同一引用投影。支持 `inline-references` 的 Gateway 在队列和正式消息中保留各引用相对原始正文的 UTF-16 插入点 `offset`，同位置按数组顺序显示。旧列表不补位置，按原顺序前置。展示位置和草稿方案标题不送入模型。资料与批注在技能展开后随原 Pi prompt 提交，保持正式用户授权来源为原始正文，恢复与继续不重复注入。扩展通过 `runs.start/edit` 及会话类型化查询复用同一规则。字段及预算见 [Run API](../reference/http/runs.md#创建-run) 和[Extension 会话 API](../extensions/api/conversations.md)。
 
 ## 8. 会话 SQLite 持久化
 

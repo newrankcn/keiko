@@ -8,9 +8,9 @@ import {
   assertSessionRecord,
   conversationRecordId,
   editCommandSpans,
+  editContentReferences,
   foldConversationContextPrefixEntries,
   isSyntheticContextPrefixEntryId,
-  parseContentReferences,
   parseConversationContextAnchor,
   sessionRecordMetadata,
   type CommandSpan,
@@ -462,7 +462,8 @@ export class SqliteConversationEntries implements ConversationEntryStoragePort {
       FROM run_events WHERE id = ? AND session_id = ? AND entry_id IS NOT NULL LIMIT 1`)
       .get(sourceRefId, identity.id) as EntryRow | undefined
     const original = originalRow ? mapEntry(originalRow, identity.id) : undefined
-    const data = original?.entry.data as { runId?: string; role?: string; content?: string } | undefined
+    const data = original?.entry.data as { runId?: string; role?: string; content?: string;
+      references?: readonly ContentReference[]; commandSpans?: readonly CommandSpan[] } | undefined
     if (!original || original.runId !== runId || original.entry.type !== 'custom' ||
         !['keiko.host-message'].includes(String(original.entry.customType)) || data?.runId !== runId || data.role !== 'user') {
       throw consistencyError('Run input cannot be replaced')
@@ -508,10 +509,11 @@ export class SqliteConversationEntries implements ConversationEntryStoragePort {
       parentId = row.entry.id
     }
     // 先解除旧 alias，再检查其原生目标是否仍被其他记录引用。
-    const nextReferences = parseContentReferences(references === undefined ? (data as { references?: unknown }).references : references)
     if (typeof input !== 'string') throw consistencyError('Replacement input is not text')
     const nextAttachments = attachments ?? (data as { attachments?: readonly import('@keiko/protocol').ImageAttachment[] }).attachments ?? []
-    const nextSpans = editCommandSpans({ input: data.content ?? null, commandSpans: (data as { commandSpans?: readonly CommandSpan[] }).commandSpans }, input, commandSpans)
+    const previous = { input: data.content ?? null, commandSpans: data.commandSpans, references: data.references }
+    const nextSpans = editCommandSpans(previous, input, commandSpans)
+    const nextReferences = editContentReferences(previous, input, references, nextSpans)
     const nextData = { ...data, content: input, references: nextReferences, attachments: nextAttachments, commandSpans: nextSpans } as Record<string, unknown>
     delete nextData.reference
     if (!nextSpans.length) delete nextData.commandSpans
