@@ -10,6 +10,7 @@ import { createTarArchive, createZipArchive, extractTarArchive, distributionFile
 import { loadNodeRuntime, assertTargetBinary, NODE_VERSION, NODE_TARGETS } from './node-runtime.mjs';
 import { loadRipgrep, copyRipgrep, RIPGREP_VERSION, RIPGREP_TARGETS } from '../native/ripgrep.mjs';
 import { planProductionTree } from '../native/production-tree.mjs';
+import { bundleServiceApp, SERVICE_EXTERNAL_PACKAGES } from '../native/bundle-service-app.mjs';
 import { checkWindowsServiceToolchain, buildWindowsServiceLauncher } from '../native/windows-service.mjs';
 import { exportServiceArtifacts } from './service-export.mjs';
 
@@ -24,7 +25,7 @@ export function serviceAssemblyIdentity(root = repo) {
   return sha256(jsonBytes([
     'scripts/release/service.mjs', 'scripts/release/service-export.mjs', 'scripts/release/distribution-export.mjs', 'scripts/release/archive.mjs',
     'scripts/release/node-runtime.mjs', 'scripts/release/common.mjs', 'scripts/release/dependency-snapshot.mjs',
-    'scripts/release/record.mjs', 'scripts/native/production-tree.mjs', 'scripts/native/ripgrep.mjs',
+    'scripts/release/record.mjs', 'scripts/native/production-tree.mjs', 'scripts/native/bundle-service-app.mjs', 'scripts/native/ripgrep.mjs',
     'scripts/native/download.mjs', 'scripts/native/windows-service.mjs', 'packages/protocol/src/gateway/distribution.ts',
     'packages/protocol/src/gateway/runtime-resources.ts',
   ].map((file) => ({ file, sha256: sha256(fs.readFileSync(path.join(root, file))) }))));
@@ -82,13 +83,19 @@ export async function assembleServiceArtifacts(record, targets) {
       const tree = planProductionTree(path.join(input, 'apps/gateway'), { platform, arch, dependencySnapshot: snapshot });
       const runtime = await loadNodeRuntime(target, targetWork, timeoutMs);
       const rg = await loadRipgrep(target, targetWork, timeoutMs);
+      const stagedApp = path.join(targetWork, 'staged-app');
+      tree.copyTo(stagedApp);
       const payload = path.join(targetWork, 'payload');
       const app = path.join(payload, 'app');
-      tree.copyTo(app);
-      // 旧 SEA 的源码助手不属于新服务交付，仅保留现有模块导入所需的清单读取器。
-      for (const name of fs.readdirSync(path.join(app, 'native'))) {
-        if (name !== 'manifest.cjs') fs.rmSync(path.join(app, 'native', name), { recursive: true, force: true });
-      }
+      await bundleServiceApp({
+        stagedAppDir: stagedApp,
+        outputAppDir: app,
+        repoRoot: repo,
+        externals: SERVICE_EXTERNAL_PACKAGES,
+      });
+      tree.copyExternalsTo(app, SERVICE_EXTERNAL_PACKAGES);
+      // 完整生产依赖树仅用于 esbuild 打包解析，打包完成后立即释放临时目录。
+      fs.rmSync(stagedApp, { recursive: true, force: true });
       const nodePath = platform === 'win32' ? 'runtime/node.exe' : 'runtime/bin/node';
       fs.mkdirSync(path.dirname(path.join(payload, nodePath)), { recursive: true });
       fs.copyFileSync(runtime.node, path.join(payload, nodePath));

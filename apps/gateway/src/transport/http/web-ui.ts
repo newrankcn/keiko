@@ -1,10 +1,10 @@
 import { readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
+import { resolveGatewayDistPath } from '../../infrastructure/app-root.js'
 
 // Web 构建产物随 Gateway dist 一起分发，源码包和原生产物使用同一路径。
-const webRoot = fileURLToPath(new URL('../../web/', import.meta.url))
+const webRoot = resolveGatewayDistPath('web')
 const assetTypes: Record<string, string> = {
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -21,7 +21,7 @@ const assetTypes: Record<string, string> = {
 }
 
 /** 浏览器可直接访问的页面路由；仅这些模板公开 HTML，不对未知 API 做通配回退。 */
-const pageRoutes = ['/', '/index.html', '/connect', '/setup', '/sessions/:sessionId', '/settings', '/settings/:tab'] as const
+const pageRoutes = ['/', '/index.html', '/connect', '/setup', '/sessions/:sessionId', '/automations', '/automations/new', '/automations/:automationId', '/settings', '/settings/:tab'] as const
 
 /** 按 Fastify 已匹配的路由模板公开 GET/HEAD 页面资源，避免路径前缀误放行业务 API。 */
 export function isWebUiRequest(method: string, routePath: string | undefined): boolean {

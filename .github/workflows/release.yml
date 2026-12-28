@@ -414,6 +414,7 @@ jobs:
           fs.mkdirSync(flatDir, { recursive: true })
           if (!fs.existsSync(desktopRoot)) process.exit(0)
 
+          const updaterMetadataPattern = /^(?:latest|alpha|beta|rc|next)(?:-[a-z0-9]+)*\.yml$/i
           const mergedYaml = new Map()
           for (const targetEntry of fs.readdirSync(desktopRoot, { withFileTypes: true })) {
             if (!targetEntry.isDirectory()) continue
@@ -421,11 +422,12 @@ jobs:
             for (const fileEntry of fs.readdirSync(targetDir, { withFileTypes: true })) {
               if (!fileEntry.isFile()) continue
               const src = path.join(targetDir, fileEntry.name)
-              if (fileEntry.name === 'SHA256SUMS') {
-                fs.copyFileSync(src, path.join(flatDir, `SHA256SUMS-desktop-${targetEntry.name}`))
+              // 统一由后续步骤汇总单份 SHA256SUMS，不再发布碎片化的 SHA256SUMS-desktop-*；同时兜底过滤调试与无用 blockmap。
+              if (fileEntry.name === 'SHA256SUMS' || /\.dmg\.blockmap$/i.test(fileEntry.name)) {
                 continue
               }
               if (fileEntry.name.endsWith('.yml')) {
+                if (!updaterMetadataPattern.test(fileEntry.name)) continue
                 const parsed = YAML.parse(fs.readFileSync(src, 'utf8'))
                 const prev = mergedYaml.get(fileEntry.name)
                 if (!prev) {
@@ -469,6 +471,33 @@ jobs:
           pnpm run release:export:github \
             --version "${{ needs.build-core.outputs.version }}" \
             --merge-channels-dir .keiko-release/existing-channels
+
+      - name: Build unified GitHub Release SHA256SUMS
+        run: |
+          node --input-type=module <<'NODE'
+          import crypto from 'node:crypto'
+          import fs from 'node:fs'
+          import path from 'node:path'
+
+          const versionDir = path.join('.keiko-release', 'github-release', 'version')
+          const desktopDir = path.join('.keiko-release', 'desktop-flat')
+          const entries = new Map()
+          for (const dir of [versionDir, desktopDir]) {
+            if (!fs.existsSync(dir)) continue
+            for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (!item.isFile() || item.name === 'SHA256SUMS') continue
+              const full = path.join(dir, item.name)
+              const digest = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex')
+              entries.set(item.name, digest)
+            }
+          }
+          const lines = [...entries.entries()]
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([name, digest]) => `${digest}  ${name}\n`)
+            .join('')
+          fs.writeFileSync(path.join(versionDir, 'SHA256SUMS'), lines, 'utf8')
+          console.log(`Generated unified SHA256SUMS covering ${entries.size} release assets.`)
+          NODE
 
       - name: Publish version release assets
         env:

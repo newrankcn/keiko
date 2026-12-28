@@ -17,11 +17,56 @@ import {
 import { assertBusinessRecord, verifyBusinessInputs } from './record.mjs';
 import { assembleServiceArtifacts } from './service.mjs';
 import { sha256 } from './dependency-snapshot.mjs';
-import { distributionFiles, extractTarArchive } from './archive.mjs';
+import { createTarArchive, distributionFiles, extractTarArchive } from './archive.mjs';
 import { isKeikoDistributionManifest, isKeikoServiceBundleManifest } from '../../packages/protocol/src/gateway/distribution.ts';
 
 const VALID_TARGETS = ['darwin-arm64', 'darwin-x64', 'win32-x64', 'win32-arm64'];
 const desktopDir = path.join(repo, 'apps/desktop');
+const UPDATER_METADATA_PATTERN = /^(?:latest|alpha|beta|rc|next)(?:-[a-z0-9]+)*\.yml$/i;
+
+/**
+ * 判定 electron-builder 输出文件是否应纳入桌面发行目录：
+ * - 剔除 builder-debug.yml 等非更新清单 .yml；
+ * - 剔除无任何更新器消费的 *.dmg.blockmap；
+ * - 其余 *.blockmap 仅在正式签名模式（可启用差分自动更新）下保留。
+ * @param {string} filename 文件名
+ * @param {{ signed: boolean }} options 签名状态
+ */
+export function shouldCollectDesktopArtifact(filename, { signed }) {
+  if (/\.dmg\.blockmap$/i.test(filename)) return false;
+  if (/\.blockmap$/i.test(filename)) return Boolean(signed);
+  if (/\.yml$/i.test(filename)) return UPDATER_METADATA_PATTERN.test(filename);
+  return /\.(?:dmg|zip|exe)$/i.test(filename);
+}
+
+/**
+ * 根据目标平台与签名状态构造按需裁剪后的 electron-builder 目标覆写：
+ * - macOS 无正式签名/公证时仅构建 dmg（跳过 181 MB zip），仍生成 latest-mac.yml 供版本检查；
+ * - macOS 正式签名+公证时同时构建 dmg 与 zip，并关闭 dmg 的 blockmap/updateInfo（由 zip 负责自动更新）；
+ * - Windows 无正式签名时关闭 differentialPackage（跳过无用的 .exe.blockmap 计算，仍生成 latest.yml）。
+ * @param {{ isMac: boolean; hasMacOfficialCert: boolean; hasMacNotarize: boolean; hasWinOfficialCert: boolean }} options
+ */
+export function buildDesktopTargetOverrides({
+  isMac,
+  hasMacOfficialCert,
+  hasMacNotarize,
+  hasWinOfficialCert,
+}) {
+  if (isMac) {
+    return {
+      mac: {
+        // 无正式证书时禁用自动搜索本机未知证书，交由 afterPack 执行确定性 ad-hoc 签名。
+        ...(hasMacOfficialCert ? {} : { identity: null }),
+        notarize: hasMacNotarize,
+        target: hasMacNotarize ? [{ target: 'dmg' }, { target: 'zip' }] : [{ target: 'dmg' }],
+      },
+      ...(hasMacNotarize ? { dmg: { writeUpdateInfo: false } } : {}),
+    };
+  }
+  return {
+    ...(hasWinOfficialCert ? {} : { nsis: { differentialPackage: false } }),
+  };
+}
 
 /**
  * 解析命令行选项；应用版本只读根 package.json 并校验六个业务包一致，不回写版本号。
@@ -145,6 +190,19 @@ async function buildDesktop(options) {
     const isMac = platform === 'darwin';
     const hasMacOfficialCert = isMac && Boolean(process.env.CSC_LINK || process.env.CSC_NAME);
     const hasMacNotarize = hasMacOfficialCert && Boolean(process.env.APPLE_ID && process.env.APPLE_APP_SPECIFIC_PASSWORD && process.env.APPLE_TEAM_ID);
+    const hasWinOfficialCert = !isMac && Boolean(process.env.CSC_LINK || process.env.WIN_CSC_LINK);
+    const isSignedDesktop = isMac ? hasMacNotarize : hasWinOfficialCert;
+
+    // Windows NSIS 默认先将 app-64.7z 解压到临时目录再 CopyFiles 二次拷贝；
+    // 将随附服务包打包为单个未压缩 service.tar（交由外层 7z 一次固实压缩），
+    // 安装时由 build/installer.nsh 一次直接解压至 resources/service，消除小文件二次拷贝与临时目录删除开销。
+    const serviceResource = isMac
+      ? { from: stagedService, to: 'service' }
+      : await timed('归档 Windows 随附服务包 (service.tar)', async () => {
+          const serviceTar = path.join(work, 'service.tar');
+          await createTarArchive(stagedService, serviceTar, { compress: false });
+          return { from: serviceTar, to: 'service.tar' };
+        });
 
     // 动态生成供本次 electron-builder 使用的扩展配置，避免污染仓库内文件。
     const runtimeConfigPath = path.join(work, 'electron-builder.runtime.json');
@@ -154,7 +212,7 @@ async function buildDesktop(options) {
       { from: 'assets/windows/Keiko.ico', to: 'assets/windows/Keiko.ico' },
       { from: 'assets/windows/TrayIcon.ico', to: 'assets/windows/TrayIcon.ico' },
       { from: 'assets/windows/TrayIconLight.ico', to: 'assets/windows/TrayIconLight.ico' },
-      { from: stagedService, to: 'service' },
+      serviceResource,
     ];
     const runtimeConfig = {
       extends: path.join(desktopDir, 'electron-builder.yml'),
@@ -165,11 +223,12 @@ async function buildDesktop(options) {
         output: builderOut,
       },
       extraResources: baseExtraResources,
-      mac: {
-        // 无正式证书时禁用自动搜索本机未知证书，交由 afterPack 执行确定性 ad-hoc 签名。
-        ...(hasMacOfficialCert ? {} : { identity: null }),
-        notarize: hasMacNotarize,
-      },
+      ...buildDesktopTargetOverrides({
+        isMac,
+        hasMacOfficialCert,
+        hasMacNotarize,
+        hasWinOfficialCert,
+      }),
       publish: {
         provider: 'github',
         owner: 'newrankcn',
@@ -206,7 +265,7 @@ async function buildDesktop(options) {
     const copied = [];
     for (const entry of fs.readdirSync(builderOut, { withFileTypes: true })) {
       if (!entry.isFile()) continue;
-      if (!/\.(?:dmg|zip|exe|blockmap|yml)$/i.test(entry.name)) continue;
+      if (!shouldCollectDesktopArtifact(entry.name, { signed: isSignedDesktop })) continue;
       const src = path.join(builderOut, entry.name);
       const dst = path.join(outputDir, entry.name);
       fs.copyFileSync(src, dst);
@@ -223,7 +282,7 @@ async function buildDesktop(options) {
       .join('');
     fs.writeFileSync(path.join(outputDir, 'SHA256SUMS'), sums, 'utf8');
 
-    const signingStatus = isMac ? (hasMacNotarize ? 'signed' : 'unsigned') : (process.env.CSC_LINK || process.env.WIN_CSC_LINK ? 'signed' : 'unsigned');
+    const signingStatus = isSignedDesktop ? 'signed' : 'unsigned';
     console.log(`桌面产物已生成：${outputDir}（${signingStatus}，共 ${copied.length} 个文件）；未自动上传或发布。`);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });

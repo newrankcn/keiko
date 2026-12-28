@@ -38,6 +38,8 @@ export interface ConversationToolView {
 /** 一次 Run 的正式消息、可见过程和事件水位；不作为模型执行输入。 */
 export interface ConversationRunView {
   run: Run
+  /** 本次启动或中断后接续进入运行的事件时间；不因审批或提问恢复而重置。 */
+  executionStartedAt?: string
   /** 历史页的投递快照，当前页还可由队列订阅更新。 */
   reply?: ConversationRunSource['reply']
   messages: readonly Message[]
@@ -62,9 +64,12 @@ export interface ConversationResponseView {
   runs: readonly ConversationRunView[]
 }
 
-/** 对话页参数；before 是服务端签发的会话内历史游标，limit 按 Run 计数。 */
+/** 对话页参数；before/after 为服务端签发的双向历史游标，anchorRunId 直接定位目标轮次，limit 按 Run 计数。 */
 export interface ConversationPageInput {
   before?: string
+  after?: string
+  /** 直接定位包含指定 runId 的历史页（与 before/after 互斥）。 */
+  anchorRunId?: string
   limit?: number
 }
 
@@ -88,6 +93,10 @@ export interface ConversationSnapshot {
   /** 同一读事务内最新一条公开 Run 事件的数据库记录 ID（无事件时为 "0"），供控制面 WS 续读。 */
   latestRecordId?: string
   nextCursor: string | null
+  /** 存在更新方向历史页时返回，用于历史锚点页向最新方向翻页。 */
+  prevCursor?: string | null
+  /** 当前页是否已到达会话最新一轮；false 时客户端不向尾部叠加实时 SSE。 */
+  isLatestPage?: boolean
   capabilities: SessionCapabilities
   contextUsage: ConversationContextUsage
   performance: SessionPerformance
@@ -150,7 +159,7 @@ export function reduceConversationEvent(view: ConversationRunView, event: RunEve
     const interrupted = view.interruptedText?.trim()
     const blocks = interrupted ? [...view.blocks, { id: `${event.runId}:partial:${event.seq}`, type: 'text' as const,
       text: interrupted, provisional: false }] : view.blocks
-    return { ...next, run, blocks: data.kind === 'edit' ? [] : blocks,
+    return { ...next, run, executionStartedAt: undefined, blocks: data.kind === 'edit' ? [] : blocks,
       messages: data.kind === 'edit' ? view.messages.filter((message) => message.role === 'user') : view.messages,
       tools: data.kind === 'edit' ? [] : view.tools, questions: data.kind === 'edit' ? [] : view.questions,
       pendingQuestion: null, pendingApproval: null, interruptedText: undefined, compactionAttemptId: null, retry: null }
@@ -238,9 +247,13 @@ export function reduceConversationEvent(view: ConversationRunView, event: RunEve
     case 'approval.resolved':
     case 'approval.superseded':
       return view.pendingApproval?.id === typed.data.approvalId ? { ...next, pendingApproval: null } : next
-    case 'run.status_changed':
-      return { ...next, run: { ...view.run, status: typed.data.to }, tools: typed.data.to === 'running'
-        ? view.tools.map((tool) => tool.status === 'waiting_approval' || tool.status === 'waiting_input' ? { ...tool, status: 'running' } : tool) : view.tools }
+    case 'run.status_changed': {
+      const { from, to } = typed.data
+      return { ...next, run: { ...view.run, status: to },
+        ...(to === 'running' && (from === 'pending' || from === 'interrupted') ? { executionStartedAt: event.timestamp } : {}),
+        tools: to === 'running'
+          ? view.tools.map((tool) => tool.status === 'waiting_approval' || tool.status === 'waiting_input' ? { ...tool, status: 'running' } : tool) : view.tools }
+    }
     case 'run.access_policy_changed':
       return { ...next, run: { ...view.run, effectiveAccessPolicy: typed.data.to } }
     case 'context.compacting':

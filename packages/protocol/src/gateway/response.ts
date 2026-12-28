@@ -411,6 +411,23 @@ export const GATEWAY_HTTP_ERRORS = {
   // 52600–52699：控制面事件流。
   STREAM_TICKET_INVALID: { code: 52601, status: 401, message: '事件流连接票据无效或已过期' },
   STREAM_LIMIT: { code: 52602, status: 429, message: '事件流连接或待用票据已达上限' },
+
+  // 52700–52799：自动化（Automations）。
+  AUTOMATION_NOT_FOUND: { code: 52701, status: 404, message: '自动化规则不存在' },
+  AUTOMATION_LOG_NOT_FOUND: { code: 52702, status: 404, message: '自动化执行日志不存在' },
+  AUTOMATION_SCHEDULE_INVALID: { code: 52703, status: 400, message: '自动化调度计划配置不合法' },
+  AUTOMATION_TIMEZONE_INVALID: { code: 52704, status: 400, message: '自动化时区不合法' },
+  AUTOMATION_ONE_SHOT_IN_PAST: { code: 52705, status: 400, message: '一次性计划触发时间必须晚于当前时间' },
+  AUTOMATION_DST_NONEXISTENT: { code: 52706, status: 400, message: '所选本地时间落在夏令时不存在时段，请重新选择' },
+  AUTOMATION_STATE_CONFLICT: { code: 52707, status: 409, message: '当前自动化规则状态不允许此操作' },
+  AUTOMATION_BUSY: { code: 52708, status: 409, message: '自动化规则仍有未结束的执行任务' },
+  AUTOMATION_TARGET_LOCKED: { code: 52709, status: 409, message: '已创建专属会话后不可修改执行智能体、项目或会话模式，请新建规则' },
+  AUTOMATION_SESSION_UNAVAILABLE: { code: 52710, status: 409, message: '自动化专属会话不可用或已被删除' },
+  AUTOMATION_FORBIDDEN: { code: 52711, status: 403, message: '无权操作该自动化规则' },
+  AUTOMATION_REAL_USER_REQUIRED: { code: 52712, status: 403, message: '自动化仅支持真实登录账号使用，不支持 Gateway Token' },
+  AUTOMATION_OPTIMIZE_BUSY: { code: 52713, status: 429, message: '草稿优化正在进行中，请稍候' },
+  AUTOMATION_OPTIMIZE_TIMEOUT: { code: 52714, status: 504, message: '草稿优化超时，请稍后重试' },
+  AUTOMATION_HIGH_FREQUENCY_CONFIRMATION_REQUIRED: { code: 52715, status: 428, message: '高频执行会显著增加模型与存储消耗，请确认后再启用' },
 } as const satisfies Record<string, GatewayHttpErrorDefinition>
 
 export type GatewayHttpErrorName = keyof typeof GATEWAY_HTTP_ERRORS

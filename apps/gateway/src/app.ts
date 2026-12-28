@@ -35,6 +35,7 @@ import {
   PiMemoryCurationGenerator,
   PiSessionTitleGenerator,
   PiCommitMessageGenerator,
+  PiAutomationDraftOptimizer,
   type PiModelResolver,
 } from '@keiko/pi-runtime'
 import {
@@ -125,6 +126,9 @@ import { WebUpdateService } from './infrastructure/web-update-service.js'
 import { GatewayRestartService } from './infrastructure/gateway-restart.js'
 import { BackupService } from './infrastructure/backup/backup-service.js'
 import { applyPendingBackupRestore } from './infrastructure/backup/backup-apply.js'
+import { AutomationStore } from './infrastructure/automations/automation-store.js'
+import { AutomationService } from './infrastructure/automations/automation-service.js'
+import { AutomationSchedulerWorker } from './infrastructure/automations/automation-scheduler-worker.js'
 import { updateError } from './infrastructure/update-error.js'
 import { assertServiceStartupAllowed } from './infrastructure/service-installation.js'
 import { GatewayInitializationError } from './infrastructure/gateway-initialization-error.js'
@@ -234,6 +238,9 @@ export class KeikoApp {
   readonly vault!: VaultService
   readonly rbacStore!: RbacStore
   readonly authService!: AuthService
+  readonly automationStore!: AutomationStore
+  readonly automationService!: AutomationService
+  readonly automationScheduler!: AutomationSchedulerWorker
   readonly toolRuntime: PiToolRuntime
   readonly taskRuntime: PiTaskRuntime
   readonly recoveryService: PiRecoveryService
@@ -302,6 +309,7 @@ export class KeikoApp {
   private readonly runtimeMode: 'service' | 'desktop'
   private readonly shutdownDrainTimeoutMs: number
   private readonly shutdownHardTimeoutMs: number
+  private readonly fullBackupRestored: boolean = false
 
   constructor(input: AppConfig = {}) {
     // 嵌入式输入只读取 Agent 服务字段，不将附加数据带入默认值或宿主管理标记。
@@ -346,6 +354,7 @@ export class KeikoApp {
       this.instanceLock.acquire()
       // 启动期如有待生效的整机恢复事务，在读取配置和打开任何数据库之前原子切换目录。
       const pendingRestoreResult = applyPendingBackupRestore(this.paths, this.instanceLock)
+      this.fullBackupRestored = pendingRestoreResult?.status === 'succeeded' && !pendingRestoreResult.scopes
       const restoredToken =
         pendingRestoreResult?.status === 'succeeded' && !pendingRestoreResult.preserveGatewayToken && this.gatewayTokenFile
           ? readGatewayTokenFile(this.gatewayTokenFile)
@@ -713,10 +722,16 @@ export class KeikoApp {
           sanitizeErrorDetails: (details) => this.sanitizeRunErrorDetails(details),
           onDiagnostic: (diagnostic) => this.logRunFailure(diagnostic),
           onModelDiagnostic: (diagnostic) => this.logger?.log('info', 'TaskRuntime', diagnostic.type, diagnostic),
-          onExecutionCapacityAvailable: () => this.sessionInputs?.capacityAvailable(),
-          onSessionRunSettled: ({ agentId, sessionId }) => { void this.sessionInputs?.wakeSession(agentId, sessionId) },
+          onExecutionCapacityAvailable: () => {
+            this.sessionInputs?.capacityAvailable()
+            this.automationScheduler?.wake()
+          },
+          onSessionRunSettled: ({ agentId, sessionId }) => {
+            void this.sessionInputs?.wakeSession(agentId, sessionId)
+            this.automationScheduler?.wake()
+          },
           additionalTools: (execution) => [
-            ...(execution.origin.kind === 'local' ? [QUESTION_TOOL_NAME, ...VAULT_TOOL_NAMES] : []),
+            ...(execution.origin.kind === 'local' || execution.origin.kind === 'automation' ? [QUESTION_TOOL_NAME, ...VAULT_TOOL_NAMES] : []),
             ...PROFILE_TOOL_NAMES,
             ...PLAN_TOOL_NAMES,
           ],
@@ -734,6 +749,33 @@ export class KeikoApp {
           limits: { ...DEFAULT_AGENT_LIMITS, ...agent?.limits } } : undefined
       }, () => this.taskRuntime.getExecutionConfigurations())
       this.store.installSessionPermissions(this.taskRuntime)
+      this.automationStore = new AutomationStore(this.globalStore.getDatabase())
+      this.automationService = new AutomationService({
+        store: this.automationStore,
+        rbacStore: this.rbacStore,
+        sessionStore: this.store,
+        agents: this.agents,
+        defaultAgentId: defaultId,
+        runtime: this.taskRuntime,
+        optimizer: new PiAutomationDraftOptimizer(modelResolver, this.paths.configPath),
+        getSystemTimeZone: () => config.timeZone ?? this.settingsManager?.loadSettings().timeZone ?? 'system',
+        syncSessionTitle: (sessionId, title) => this.store.syncAutomationSessionTitle(sessionId, title),
+        isModelAvailable: (modelId) => modelResolver.hasModel(modelId),
+      })
+      this.automationScheduler = new AutomationSchedulerWorker({
+        store: this.automationStore,
+        service: this.automationService,
+        sessionStore: this.store,
+        runtime: this.taskRuntime,
+        isSessionExecutorActive: (sessionId) => this.store.isSessionExecutorActive(sessionId),
+        logger: this.logger,
+      })
+      this.automationService.setSchedulerWakeHandler(() => this.automationScheduler.wake())
+      this.store.setAutomationGuards({
+        assertProjectDeletable: (projectId) => this.automationService.assertProjectDeletable(projectId),
+        prepareSessionDeletion: (sessionId, sessionKey) =>
+          this.automationService.prepareAutomationSessionDeletion(sessionId, sessionKey),
+      })
       this.recoveryService = new PiRecoveryService(
         this.store,
         this.taskRuntime,
@@ -741,6 +783,8 @@ export class KeikoApp {
         this.toolRuntime,
         this.channelStore,
         (diagnostic) => this.logRunFailure(diagnostic),
+        undefined,
+        (run) => this.automationService.verifyRunResumeEligibility(run),
       )
       this.channelOrchestrator = new ChannelOrchestrator(
         this.store,
@@ -892,6 +936,7 @@ export class KeikoApp {
             this.memoryCurationWorker.forgetAgent(id)
             this.store?.notifyOverviewChanged(id)
           },
+          getAutomationBlockers: (id) => this.automationService.getAgentDeletionBlockers(id),
         })
       this.jobs.register('agent.delete', this.agentDeletion)
       this.channelManager.installDeletionAdmission((channelType, accountId) =>
@@ -937,6 +982,7 @@ export class KeikoApp {
         }
       }
       const beginDrain = () => {
+        this.automationScheduler.beginDrain()
         this.sessionInputs.pauseForUpdate()
         this.recoveryService.beginDrain()
         this.taskRuntime.enterSafePointDrain()
@@ -949,7 +995,10 @@ export class KeikoApp {
           const prepared = await this.recoveryService.prepareStartupRecovery(this.startupController.signal)
           void this.recoveryService.dispatchStartupResumes(prepared.resumeQueue, this.startupController.signal)
             .catch((error: unknown) => { this.logger?.log('warn', 'Recovery', `Maintenance revert resume failed: ${String(error)}`) })
-        } finally { this.sessionInputs.resumeFromUpdate() }
+        } finally {
+          this.sessionInputs.resumeFromUpdate()
+          this.automationScheduler.resumeFromMaintenance()
+        }
       }
       const blockedByMaintenance = () => this.systemRestart.isBlocked() || this.systemUpdates.isBlocked()
       this.systemUpdates = new WebUpdateService(this.paths.dataRoot, this.version, this.systemSettings, () =>
@@ -1135,6 +1184,7 @@ export class KeikoApp {
         recall: this.agentHistoryService,
         curations: this.memoryCurationService,
         memoryFacts: this.store,
+        automations: this.automationService,
       } satisfies import('./transport/http/server.js').ServerDependencies
       const extensionApplication = new ExtensionApplication(serverDependencies)
       this.extensions.runtime.bindOperations((input, signal, execution) => extensionApplication.invoke(input, signal, execution))
@@ -1171,6 +1221,8 @@ export class KeikoApp {
       }
       signal.throwIfAborted()
       this.logStartupStage('run recovery')
+      await this.automationScheduler.reconcileOnStartup(this.fullBackupRestored)
+      signal.throwIfAborted()
       await this.sessionInputs.recover()
       signal.throwIfAborted()
       const preparedRecovery = await this.recoveryService.prepareStartupRecovery(signal)
@@ -1192,6 +1244,7 @@ export class KeikoApp {
       void this.recoveryService.dispatchStartupResumes(preparedRecovery.resumeQueue, signal)
         .catch((error: unknown) => { this.logger?.log('error', 'Recovery', String(error)) })
       this.sessionInputs.start()
+      this.automationScheduler.start()
       // Gateway 就绪后才激活后台客户端，避免首条对话早于 HTTP 装配。
       void this.extensions.start().catch((error: unknown) => { this.logger?.log('error', 'Extension', String(error)) })
       this.logger?.log('info', 'KeikoApp', 'Gateway business recovery completed; execution admission is open')
@@ -1282,6 +1335,7 @@ export class KeikoApp {
         'session-plans',
         'plan-implementation',
         'inline-commands',
+        'inline-references',
         'managed-browser',
         ...(this.requireAuth || !isLoopbackHost(this.gatewayHost) ? ['workspace-terminal' as const] : []),
         'questions',
@@ -1313,6 +1367,7 @@ export class KeikoApp {
         'secret-vault',
         'user-auth',
         'message-channels',
+        'automations',
       ],
     }
   }
@@ -1349,6 +1404,7 @@ export class KeikoApp {
     if (this.stopPromise) return this.stopPromise
     this.stopPromise = (async () => {
       // 先封闭所有调度入口并通知 TaskRuntime 进入安全检查点软排空，等待尚未返回的启动工作后再两阶段停机。
+      this.automationScheduler.beginDrain()
       this.channelManager.closeAdmission()
       this.recoveryService.beginDrain()
       this.managedBrowser.beginDrain()
@@ -1384,6 +1440,7 @@ export class KeikoApp {
       this.gatewayState = 'draining'
     }
     this.sessionCleanupWorker.beginDrain()
+    this.automationScheduler.beginDrain()
     await this.channelMaintenanceWorker.stop()
     this.jobs.beginDrain()
     await this.jobs.stop()
@@ -1441,6 +1498,7 @@ export class KeikoApp {
     await this.sessionPlans.stop()
     await this.managedBrowser.stop()
     await this.sessionInputs.stop()
+    await this.automationScheduler.stop()
     await this.imageAttachments.stop()
     await this.sessionCleanupWorker.stop()
     await this.channelManager.stop()

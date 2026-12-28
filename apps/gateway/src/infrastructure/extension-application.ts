@@ -304,10 +304,11 @@ export class ExtensionApplication {
           pendingQuestion: r.status === 'waiting_input' ? await store.getPendingQuestionByRun(id) : null } },
         edit: async (id, input, options) => {
           await assertRunFullAccess(id)
+          const commandSpans = input.commandSpans === undefined ? undefined : parseCommandSpans(input.input, input.commandSpans)
           return d.runtime.reopen(id, { kind: 'edit', input: input.input, idempotencyKey: options.idempotencyKey,
             ...(input.attachmentIds !== undefined ? { attachmentIds: parseImageAttachmentIds(input.attachmentIds) } : {}),
-            ...(input.commandSpans !== undefined ? { commandSpans: parseCommandSpans(input.input, input.commandSpans) } : {}),
-            ...(input.references !== undefined ? { references: parseContentReferences(input.references) } : {}) })
+            ...(commandSpans !== undefined ? { commandSpans } : {}),
+            ...(input.references !== undefined ? { references: parseContentReferences(input.references, input.input, commandSpans) } : {}) })
         },
         continue: async (id, options) => {
           await assertRunFullAccess(id)

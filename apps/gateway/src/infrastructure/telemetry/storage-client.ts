@@ -1,5 +1,8 @@
+import fs from 'node:fs'
+import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import type { TelemetryStatus } from '@keiko/protocol'
+import { resolveGatewayDistPath } from '../app-root.js'
 
 const OPEN_TIMEOUT_MS = 15_000
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000
@@ -61,7 +64,11 @@ export class TelemetryStorageClient {
     // 只传递可克隆的存储参数，避免结构兼容的宿主配置夹带 diagnostic 等函数。
     const options = { file: this.options.file, enabled: this.options.enabled, historyDays: this.options.historyDays }
     try {
-      const worker = this.worker = new Worker(new URL('./storage-worker.js', import.meta.url), { workerData: options, execArgv: [] })
+      const localWorker = new URL('./storage-worker.js', import.meta.url)
+      const workerUrl = import.meta.url.endsWith('.ts') || fs.existsSync(localWorker)
+        ? localWorker
+        : pathToFileURL(resolveGatewayDistPath('infrastructure', 'telemetry', 'storage-worker.js'))
+      const worker = this.worker = new Worker(workerUrl, { workerData: options, execArgv: [] })
       const timer = setTimeout(() => {
         if (this.worker === worker) this.fail('TELEMETRY_OPEN_TIMEOUT', true, `timeoutMs=${OPEN_TIMEOUT_MS}`)
       }, OPEN_TIMEOUT_MS)

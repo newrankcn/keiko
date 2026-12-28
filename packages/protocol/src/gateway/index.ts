@@ -26,6 +26,7 @@ export * from './desktop.js'
 export * from './backup.js'
 export * from './restart.js'
 export * from './rbac.js'
+export * from './automations.js'
 
 export type { GatewayLaunchCommand, KeikoNativeManifest, KeikoNativeFile } from './native.js'
 export type {
@@ -76,12 +77,14 @@ export type GatewayCapability =
   | 'session-plans'
   | 'plan-implementation'
   | 'inline-commands'
+  | 'inline-references'
   | 'questions'
   | 'system-settings'
   | 'system-update'
   | 'system-backup'
   | 'secret-vault'
   | 'user-auth'
+  | 'automations'
 
 /** Gateway 支持的模型调用协议；Claude 和 Gemini 使用各自原生 API。 */
 export type ModelProviderApi = 'openai-responses' | 'openai-chat-completions' | 'anthropic-messages' | 'google-generative-ai'
@@ -281,6 +284,25 @@ export interface SystemDirectoryList {
   directories: { name: string; path: string }[]
   /** 达到扫描或返回数量上限时，可输入完整路径继续浏览。 */
   truncated: boolean
+}
+
+/**
+ * 在已存在的宿主目录内新建单个直属文件夹；沿用浏览时的权限上下文与敏感目录排除。
+ * 只创建一层，不递归、不覆盖已有条目，也不会因此授予工具权限。
+ */
+export interface CreateSystemDirectoryInput extends DirectoryAccessContext {
+  /** 父目录的宿主绝对路径，必须已存在。 */
+  path: string
+  /** 单个文件夹名称：不含路径分隔符与控制字符，最长 255 个字符。 */
+  name: string
+  /** 仅会话目录选择携带；sessionId/permissionMode 必须与 agentId 一同提供。 */
+  agentId?: string
+}
+
+/** 新建文件夹的结果；path 为创建后重新校验的真实绝对路径，可直接用于后续浏览与选择。 */
+export interface CreateSystemDirectoryResult {
+  name: string
+  path: string
 }
 
 /** 文件引用候选只包含路径元数据，选中不会读取正文或扩大工具授权。 */
@@ -513,7 +535,7 @@ export interface StartRunRequest {
   commandSpans?: readonly import('../domain/command.js').CommandSpan[]
 }
 
-/** 编辑时省略附件或引用保留原值，显式数组替换，空数组清除。 */
+/** 编辑时可省略附件或旧格式引用；改写带行内引用或命令的正文须同时提交相应位置，空数组清除。 */
 export type EditRunRequest = StartRunRequest
 
 /** 点击实施时固定当前方案修订；不接受聊天正文或调用方指定来源。 */
@@ -532,6 +554,10 @@ export interface SessionCapabilities {
   canStartRun: boolean
   /** 外部会话从统一输入队列追加独立的 Web 任务。 */
   canQueueWebInput?: boolean
+  /** 是否为自动化专属会话。 */
+  isAutomation?: boolean
+  /** 仅自动化专属会话提供所属规则 ID（供会话页只读关联）。 */
+  automationId?: string
 }
 
 /** Session 列表条目；能力仅是服务端计算的入口视图，不写入 Session 实体。 */
@@ -794,6 +820,21 @@ export const GATEWAY_ERROR_CODES = {
   TERMINAL_SESSION_ENDED: 'TERMINAL_SESSION_ENDED',
   STREAM_TICKET_INVALID: 'STREAM_TICKET_INVALID',
   STREAM_LIMIT: 'STREAM_LIMIT',
+  AUTOMATION_NOT_FOUND: 'AUTOMATION_NOT_FOUND',
+  AUTOMATION_LOG_NOT_FOUND: 'AUTOMATION_LOG_NOT_FOUND',
+  AUTOMATION_SCHEDULE_INVALID: 'AUTOMATION_SCHEDULE_INVALID',
+  AUTOMATION_TIMEZONE_INVALID: 'AUTOMATION_TIMEZONE_INVALID',
+  AUTOMATION_ONE_SHOT_IN_PAST: 'AUTOMATION_ONE_SHOT_IN_PAST',
+  AUTOMATION_DST_NONEXISTENT: 'AUTOMATION_DST_NONEXISTENT',
+  AUTOMATION_STATE_CONFLICT: 'AUTOMATION_STATE_CONFLICT',
+  AUTOMATION_BUSY: 'AUTOMATION_BUSY',
+  AUTOMATION_TARGET_LOCKED: 'AUTOMATION_TARGET_LOCKED',
+  AUTOMATION_SESSION_UNAVAILABLE: 'AUTOMATION_SESSION_UNAVAILABLE',
+  AUTOMATION_FORBIDDEN: 'AUTOMATION_FORBIDDEN',
+  AUTOMATION_REAL_USER_REQUIRED: 'AUTOMATION_REAL_USER_REQUIRED',
+  AUTOMATION_OPTIMIZE_BUSY: 'AUTOMATION_OPTIMIZE_BUSY',
+  AUTOMATION_OPTIMIZE_TIMEOUT: 'AUTOMATION_OPTIMIZE_TIMEOUT',
+  AUTOMATION_HIGH_FREQUENCY_CONFIRMATION_REQUIRED: 'AUTOMATION_HIGH_FREQUENCY_CONFIRMATION_REQUIRED',
 } as const
 
 export type GatewayErrorCode = (typeof GATEWAY_ERROR_CODES)[keyof typeof GATEWAY_ERROR_CODES]

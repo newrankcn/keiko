@@ -22,6 +22,13 @@ import type {
   ToolInvocationStatus,
   TaskGroupStatus,
   TodoItem,
+  AutomationSessionMode,
+  AutomationScheduleKind,
+  AutomationScheduleConfig,
+  AutomationStatus,
+  AutomationStatusReason,
+  AutomationTriggerSource,
+  AutomationLogStatus,
 } from '@keiko/protocol'
 
 /** 实例级保险库记录；业务 ID 与名称各自唯一，密文与包装 DEK 绑定不可变 ID，明文秘密只短暂驻留内存。 */
@@ -101,6 +108,83 @@ export const projects = sqliteTable(
     version: integer('version').notNull().default(1),
   },
   (table) => [index('idx_projects_agent_id').on(table.agentId)],
+)
+
+/** 全局自动化规则表；推进调度游标 next_run_at 不递增乐观锁 version。 */
+export const automations = sqliteTable(
+  'automations',
+  {
+    id: text('id').primaryKey().notNull(),
+    title: text('title').notNull(),
+    description: text('description').notNull(),
+    agentId: text('agent_id').notNull(),
+    projectId: text('project_id'),
+    sessionMode: text('session_mode').$type<AutomationSessionMode>().notNull().default('reuse'),
+    scheduleKind: text('schedule_kind').$type<AutomationScheduleKind>().notNull(),
+    scheduleConfig: text('schedule_config', { mode: 'json' }).$type<AutomationScheduleConfig>().notNull(),
+    timeZone: text('time_zone').notNull(),
+    status: text('status').$type<AutomationStatus>().notNull().default('paused'),
+    statusReason: text('status_reason').$type<AutomationStatusReason>(),
+    statusMessage: text('status_message'),
+    sessionId: text('session_id'),
+    nextRunAt: text('next_run_at'),
+    createdBy: text('created_by').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+    version: integer('version').notNull().default(1),
+  },
+  (table) => [
+    index('idx_automations_due').on(table.nextRunAt, table.id).where(sql`${table.status} = 'enabled' AND ${table.nextRunAt} IS NOT NULL`),
+    index('idx_automations_creator_updated').on(table.createdBy, sql`${table.updatedAt} desc`, sql`${table.id} desc`),
+    index('idx_automations_agent').on(table.agentId),
+    index('idx_automations_project').on(table.projectId).where(sql`${table.projectId} IS NOT NULL`),
+    index('idx_automations_session').on(table.sessionId).where(sql`${table.sessionId} IS NOT NULL`),
+    check('chk_automations_session_mode', sql`${table.sessionMode} IN ('reuse', 'isolated')`),
+    check('chk_automations_schedule_kind', sql`${table.scheduleKind} IN ('once', 'interval', 'cron')`),
+    check('chk_automations_status', sql`${table.status} IN ('enabled', 'paused', 'completed', 'archived')`),
+    check('chk_automations_version', sql`${table.version} > 0`),
+  ],
+)
+
+/** 全局自动化独立执行与调度日志表；queued/running 部分唯一索引保证同一规则单执行位。 */
+export const automationLogs = sqliteTable(
+  'automation_logs',
+  {
+    id: text('id').primaryKey().notNull(),
+    automationId: text('automation_id').notNull().references(() => automations.id, { onDelete: 'cascade' }),
+    source: text('source').$type<AutomationTriggerSource>().notNull(),
+    status: text('status').$type<AutomationLogStatus>().notNull(),
+    scheduledAt: text('scheduled_at'),
+    agentId: text('agent_id').notNull(),
+    sessionId: text('session_id'),
+    runId: text('run_id'),
+    reasonCode: text('reason_code'),
+    createdAt: text('created_at').notNull(),
+    startedAt: text('started_at'),
+    finishedAt: text('finished_at'),
+  },
+  (table) => [
+    uniqueIndex('idx_automation_logs_active')
+      .on(table.automationId)
+      .where(sql`${table.status} IN ('queued', 'running')`),
+    uniqueIndex('idx_automation_logs_schedule_unique')
+      .on(table.automationId, table.scheduledAt)
+      .where(sql`${table.source} = 'schedule' AND ${table.scheduledAt} IS NOT NULL AND ${table.status} NOT IN ('skipped', 'missed')`),
+    index('idx_automation_logs_dispatch')
+      .on(table.status, table.createdAt, table.id)
+      .where(sql`${table.status} IN ('queued', 'running')`),
+    index('idx_automation_logs_history')
+      .on(table.automationId, sql`${table.createdAt} desc`, sql`${table.id} desc`),
+    index('idx_automation_logs_session')
+      .on(table.sessionId)
+      .where(sql`${table.sessionId} IS NOT NULL`),
+    check('chk_automation_logs_source', sql`${table.source} IN ('schedule', 'manual')`),
+    check(
+      'chk_automation_logs_status',
+      sql`${table.status} IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'blocked', 'needs_review', 'skipped', 'missed')`,
+    ),
+    check('chk_automation_logs_scheduled_at', sql`(${table.source} = 'schedule') = (${table.scheduledAt} IS NOT NULL)`),
+  ],
 )
 
 /** 会话实体由 ID 区分；同一逻辑路由最多保留一个 active 实体，version 用于并发乐观锁。 */

@@ -99,6 +99,13 @@ export const PERMISSIONS = [
     extensionGrantable: true,
   },
   {
+    code: 'automation:manage',
+    group: 'workbench',
+    label: '自动化管理',
+    description: '创建、编辑、启停、手动运行、归档与删除自动化规则；执行任务须同时具备对话执行权限。',
+    highRisk: true,
+  },
+  {
     code: 'file_manager:read',
     group: 'workbench',
     label: '文件管理器查看',

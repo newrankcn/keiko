@@ -115,6 +115,36 @@ export function planProductionTree(gatewayRoot, { platform, arch, dependencySnap
       copyPackage(root, destination, true, platform, arch);
       for (const [name, node] of top) emit(node, path.join(destination, 'node_modules', name), [top]);
     },
+    /**
+     * 仅将指定外部根包及其传递运行时依赖闭包复制到 destination/node_modules/。
+     * 供完整服务包在 esbuild 打包纯 JS 依赖后保留原生二进制、WASM 与 npm 工具链，
+     * 同时仍复用完整依赖图校验与平台/架构裁剪逻辑。
+     */
+    copyExternalsTo(destination, externalNames) {
+      const wanted = new Set(externalNames);
+      const retained = new Set();
+      const collect = (node) => {
+        if (retained.has(node.source)) return;
+        retained.add(node.source);
+        for (const dependency of node.edges.values()) collect(dependency);
+      };
+      for (const node of graph.values()) {
+        if (wanted.has(node.manifest.name)) collect(node);
+      }
+      const retainedTop = new Map();
+      for (const [name, node] of top) {
+        if (retained.has(node.source)) retainedTop.set(name, node);
+      }
+      for (const node of graph.values()) {
+        if (wanted.has(node.manifest.name) && !retainedTop.has(node.manifest.name)) {
+          retainedTop.set(node.manifest.name, node);
+        }
+      }
+      fs.mkdirSync(path.join(destination, 'node_modules'), { recursive: true });
+      for (const [name, node] of retainedTop) {
+        emit(node, path.join(destination, 'node_modules', name), [retainedTop]);
+      }
+    },
     identities: [...new Set([...graph.values()].map((node) => node.identity).filter(Boolean))].sort(),
   };
 }

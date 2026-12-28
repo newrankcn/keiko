@@ -1,4 +1,5 @@
-import { memo, type ReactNode } from 'react'
+import { memo, useEffect, useState, type ReactNode } from 'react'
+import type { RunStatus } from '@keiko/protocol/domain'
 import { cn } from '../../ui/utils.js'
 
 /** 本地消息、正式历史和原位编辑共用气泡的尺寸；失败仅改变配色。 */
@@ -23,11 +24,37 @@ export const ReplyHeading = memo(function ReplyHeading({ agentName, time, childr
   </div>
 })
 
-/** 流式运行和等待受理共用等高的进度占位。 */
+/** 本地消息等待正式 Run 接管时的占位，与正式 Run 的提示等高。 */
 export function ReplyProgress({ label = '正在生成回复' }: { label?: string }) {
   return <div role="status" aria-label={label} className="flex h-4 items-center gap-1 text-muted-foreground">
     {[0, 140, 280].map((delay) => <span key={delay} aria-hidden="true"
       className="h-1.5 w-1.5 animate-run-dot-bounce rounded-full bg-current motion-reduce:animate-none"
       style={{ animationDelay: `${delay}ms` }} />)}
   </div>
+}
+
+function formatRunElapsed(seconds: number): string {
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor(seconds / 60) % 60
+  return `${hours ? `${hours}时` : ''}${hours || minutes ? `${minutes}分` : ''}${seconds % 60}秒`
+}
+
+/** 按本次开始时间显示经过时长；每秒重算以避免后台节流积累误差，卸载或离开运行态时停止刷新。 */
+export function RunReplyProgress({ status, startedAt }: {
+  status: Extract<RunStatus, 'pending' | 'running' | 'cancelling'>; startedAt: string
+}) {
+  const start = Date.parse(startedAt)
+  const ticking = status === 'running' && Number.isFinite(start)
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (!ticking) return
+    const update = () => setNow(Date.now())
+    update()
+    const timer = window.setInterval(update, 1_000)
+    return () => window.clearInterval(timer)
+  }, [ticking])
+
+  const label = ticking ? `已运行 ${formatRunElapsed(Math.max(0, Math.floor((now - start) / 1_000)))}`
+    : status === 'pending' ? '等待执行' : status === 'cancelling' ? '正在停止…' : '运行中'
+  return <div role={ticking ? 'timer' : 'status'} className="flex h-4 items-center text-[12px] text-muted-foreground tabular-nums">{label}</div>
 }

@@ -336,6 +336,7 @@ function attentionItemToEvent(item: NotificationAttentionItem): NotificationEven
       timestamp: item.timestamp,
       ...(item.summary ? { summary: item.summary } : {}),
       ...(item.approvalId ? { approvalId: item.approvalId } : {}),
+      ...(item.automationId ? { automationId: item.automationId } : {}),
     }
   }
   if (item.kind === 'waiting_input') {
@@ -349,6 +350,7 @@ function attentionItemToEvent(item: NotificationAttentionItem): NotificationEven
       timestamp: item.timestamp,
       ...(item.summary ? { summary: item.summary } : {}),
       ...(item.questionId ? { questionId: item.questionId } : {}),
+      ...(item.automationId ? { automationId: item.automationId } : {}),
     }
   }
   return null
@@ -391,7 +393,7 @@ export function clearClientNotificationSession(): void {
  */
 export function startNotificationRuntime(options: {
   initialSessionId: string | null
-  navigateToSession: (sessionId: string) => void
+  navigateToSession: (sessionId: string, runId?: string) => void
   onAuthError?: () => void
 }): NotificationRuntimeHandle {
   let disposed = false
@@ -481,7 +483,7 @@ export function startNotificationRuntime(options: {
 
     const formatted = formatNotificationMessage(event, { showPreview: preferences.showPreview })
     const jumpToSession = () => {
-      options.navigateToSession(event.sessionId)
+      options.navigateToSession(event.sessionId, event.automationId ? event.runId : undefined)
     }
 
     if (plan.channel === 'desktop' && desktopBridge) {

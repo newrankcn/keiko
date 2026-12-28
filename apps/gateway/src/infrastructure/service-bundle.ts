@@ -1,9 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { fileURLToPath } from 'node:url'
 import { isKeikoServiceBundleManifest, isKeikoDistributionBinary } from '@keiko/protocol/gateway'
 import type { GatewayLaunchCommand, KeikoServiceBundleManifest, KeikoDistributionManifest } from '@keiko/protocol/gateway'
+import { resolveGatewayServiceBundleRoot } from './app-root.js'
 import { MAX_DISTRIBUTION_DESCRIPTION, MAX_DISTRIBUTION_FILES, parentDirectories } from './distribution-archive.js'
 import { assertUpdatePath } from './web-update-state.js'
 
@@ -16,7 +16,7 @@ export function isEmbeddedDesktopServiceBundle(): boolean {
 
 /** 从当前业务入口的固定相对位置识别完整服务包，不接受环境变量指定的任意清单。 */
 export function currentServiceBundle(): { root: string; manifest: KeikoServiceBundleManifest } | undefined {
-  const root = fileURLToPath(new URL('../../../', import.meta.url))
+  const root = resolveGatewayServiceBundleRoot()
   const bundle = readBundle(root)
   if (!bundle) return undefined
   const { manifest } = bundle

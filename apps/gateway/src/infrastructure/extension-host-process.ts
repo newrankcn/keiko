@@ -12,6 +12,7 @@ import { performance } from 'node:perf_hooks'
 import { ExtensionIpcChannel, extensionBounded } from '@keiko/extension-runtime'
 import { extensionGatewayCallBudget, EXTENSION_HOST_LIMITS, type ExtensionActivationIdentity, type ExtensionHostMethod, type JsonValue, type ExtensionLogger } from '@keiko/protocol/extension/host'
 import { getGatewayHttpError, getGatewayHttpErrorName } from '@keiko/protocol/gateway'
+import { resolveGatewayDistPath } from './app-root.js'
 import { readKeikoVersion } from './keiko-version.js'
 import { windowsExtensionGuardian } from './extension-host-windows.js'
 import { describeLogError, redactSensitiveText } from './file-logger.js'
@@ -79,7 +80,8 @@ export class ExtensionHostProcess {
     const environment: NodeJS.ProcessEnv = {}
     for (const name of ['PATH', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ']) if (process.env[name]) environment[name] = process.env[name]
     // NODE_OPTIONS 和 Gateway 认证变量不继承；源码入口与 SEA 内部模式都只加载扩展宿主。
-    const entry = fileURLToPath(new URL('../extension-host-entry.js', import.meta.url))
+    const localEntry = fileURLToPath(new URL('../extension-host-entry.js', import.meta.url))
+    const entry = fs.existsSync(localEntry) ? localEntry : resolveGatewayDistPath('extension-host-entry.js')
     const child = fork(entry, isSea() ? [] : [hostId], { execPath: process.execPath, execArgv: [], env: environment,
       ...(isSea() ? { execArgv: ['--keiko-extension-host', hostId] } : {}), serialization: 'json', stdio: ['ignore', 'ignore', 'pipe', 'ipc'], windowsHide: true })
     this.child = child; this.hostId = hostId

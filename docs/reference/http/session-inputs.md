@@ -27,7 +27,7 @@ Web 始终回显回答。同步时提交一个 `targetInboxId`，可取候选项
 | header | `Idempotency-Key` | string | 是 | 同一次提交的不确定重试复用原值 |
 | body | `input` | string | 是 | 原始正文，可为空；正文、图片、引用至少一项非空 |
 | body | `attachmentIds` | string[] | 否 | 同会话 ready 图片，最多 4 张；顺序保留，可在不同输入复用 |
-| body | `references` | ContentReference[] | 否 | 原有引用结构与限额，省略为空 |
+| body | `references` | [ContentReference](./schemas.md#contentreference)[] | 否 | 本地会话有序引用；省略为空，带 `offset` 须支持 `inline-references` |
 | body | `commandSpans` | CommandSpan[] | 否 | 原文中用户确认的命令范围，规则同 [Run API](./runs.md#创建-run) |
 | body | `targetInboxId` | string | 否 | 当前渠道会话的目标收件引用，需 `channel:reply`。省略时回答在 Web 展示。 |
 
@@ -60,7 +60,7 @@ Web 始终回显回答。同步时提交一个 `targetInboxId`，可取候选项
 
 服务端在同一 Agent 事务受理并核对 Session 附件清单，不写入附件表占用；空闲时立即尝试创建 Run，已有任务时等待旧执行器、投影、工具和扩展引用全部退出。Web 默认每个会话最多 20 条 queued/dispatching/failed 输入；按数据库整数 ID 的数值顺序逐项创建独立 Run 执行。排队期间若模型变为不支持图片，失败项保留原内容和 `MODEL_IMAGE_UNSUPPORTED`；可检查模型后恢复，不会静默丢图。
 
-幂等键和首次载荷摘要持久保存于内部记录。同键同原始载荷返回原 inputRef 的现状；同键不同原始载荷返回冲突；不同键相同文字允许独立发送。队列编辑和送达清理不改变首次摘要，延迟重试不会撤销编辑。`inputRef` 是 SQLite INTEGER 的规范十进制字符串，不能经 JavaScript Number 中转。原文与命令位置一起参与幂等和送达核对，队列快照回显原位置；取消或送达后清理队列副本。含标签或显式技能前缀的输入不与相邻文本合并。正文和引用的既有命令校验仍适用。
+幂等键和首次载荷摘要持久保存于内部记录。同键同原始载荷返回原 inputRef 的现状；同键不同原始载荷返回冲突；不同键相同文字允许独立发送。队列编辑和送达清理不改变首次摘要，延迟重试不会撤销编辑。`inputRef` 是 SQLite INTEGER 的规范十进制字符串，不能经 JavaScript Number 中转。原文、命令范围及完整引用（含批注、顺序和 `offset`）一起参与幂等和送达核对，队列快照和引导送达的正式消息回显原位置；取消或送达后清理队列副本。带引用、标签或显式技能前缀的输入不与相邻文本合并。正文和引用的既有命令校验仍适用。
 
 ## 2. 读取快照
 
@@ -107,7 +107,7 @@ data: {"sessionId":"sess_123","revision":2,"pausedReason":null,"activeRunId":"ru
 | 请求体 | `{ revision: number, input: string, attachmentIds?: string[], references?: ContentReference[], commandSpans?: CommandSpan[] }` |
 | 响应 | `{ code: 0, data: { queue: SessionInputSnapshot }, msg: "success" }` |
 
-sessionId/inputRef 为必填路径参数，revision 为读取到的正整数版本。仅 queued 可编辑，保留位置；正文、引用、附件为完整替换清单，省略引用或附件列表表示空列表。`commandSpans` 显式数组替换、空数组清除；未提供新范围不能改写带标签的正文。事务内 CAS 核对当前状态和版本，不能覆盖已被认领的正文。移除图片只更新本项清单，已上传文件仍保存到 Session 删除。Web 使用独立编辑区，可修改文字、移除图片及引用，不覆盖主输入框草稿。
+sessionId/inputRef 为必填路径参数，revision 为读取到的正整数版本。仅 queued 可编辑，保留队列顺序；正文、引用、附件为完整替换清单，省略引用或附件列表表示空列表。保留行内引用时，必须以替换后的正文提供全部 `offset`，拒绝降级为无位置的非空列表。`commandSpans` 显式数组替换、空数组清除；未提供新范围不能改写带标签的正文。事务内 CAS 核对当前状态和版本，不能覆盖已被认领的正文。移除图片只更新本项清单，已上传文件仍保存到 Session 删除。Web 使用独立编辑区，可修改文字、移除图片及引用，不覆盖主输入框草稿。
 
 ## 5. 删除待发送项
 

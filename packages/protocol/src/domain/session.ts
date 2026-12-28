@@ -1,5 +1,6 @@
 import { isThinkingLevel } from './model.js'
 import type { AccessMode, AgentConfig, AgentLimits } from './agent.js'
+import { isAutomationOrigin, type AutomationOrigin } from './automation.js'
 import type { ToolCall } from './tool.js'
 import { isWebInputOrigin, type WebInputOrigin } from './session-input.js'
 import {
@@ -26,7 +27,7 @@ export type RunExecutionSnapshot =
       version: 1
       runtimeKey: string
       baseSessionKey: SessionKey
-      origin: { kind: 'local' } | WebInputOrigin
+      origin: { kind: 'local' } | WebInputOrigin | AutomationOrigin
     }
   | {
       version: 1
@@ -72,8 +73,18 @@ export function assertRunExecutionSnapshot(execution: RunExecutionSnapshot): voi
     return
   }
   if (execution.origin.kind === 'web') {
-    if (!isWebInputOrigin(execution.origin) || baseParts.kind === 'local' || execution.runtimeKey !== execution.baseSessionKey ||
+    if (!isWebInputOrigin(execution.origin) || baseParts.kind === 'local' || baseParts.kind === 'automation' ||
+        execution.runtimeKey !== execution.baseSessionKey ||
         ('dmScope' in execution && execution.dmScope !== undefined)) throw invalidExecution('Invalid Web input origin')
+    return
+  }
+  if (execution.origin.kind === 'automation') {
+    if (!isAutomationOrigin(execution.origin) || baseParts.kind !== 'automation' ||
+        execution.runtimeKey !== execution.baseSessionKey ||
+        ('dmScope' in execution && execution.dmScope !== undefined) ||
+        (baseParts.routeId !== execution.origin.automationId && baseParts.routeId !== execution.origin.triggerId)) {
+      throw invalidExecution('Invalid automation execution origin')
+    }
     return
   }
   if (execution.origin.kind !== 'channel') {
@@ -130,7 +141,9 @@ export function assertRunExecutionSessionBinding(
       session.agentId !== baseParts.agentId ||
       session.sessionKey !== execution.baseSessionKey ||
       (execution.origin.kind === 'local' && sessionParts.kind !== 'local') ||
-      (execution.origin.kind !== 'local' && sessionParts.kind === 'local')
+      (execution.origin.kind === 'automation' && sessionParts.kind !== 'automation') ||
+      ((execution.origin.kind === 'web' || execution.origin.kind === 'channel') &&
+        (sessionParts.kind === 'local' || sessionParts.kind === 'automation'))
     ) {
       throw new Error()
     }

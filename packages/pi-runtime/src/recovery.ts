@@ -73,6 +73,8 @@ export class PiRecoveryService {
     /** 启动恢复也报告已提交的失败事实；回调只用于宿主诊断，不参与状态决策。 */
     private readonly onDiagnostic?: (diagnostic: RunFailureDiagnostic) => void,
     private readonly now: () => number = () => Date.now(),
+    /** 启动恢复遇到自动化 Run 前由宿主复核规则状态与授权；返回拒绝时阻断自动接续。 */
+    private readonly automationRecoveryGuard?: (run: Run) => Promise<{ allowResume: boolean; errorReason?: string; errorDetails?: string }>,
   ) {
     this.approvalExpiry = new ApprovalExpiryScheduler(
       ({ runId, approvalId }) => this.handleScheduledApprovalExpiry(runId, approvalId),
@@ -284,6 +286,14 @@ export class PiRecoveryService {
       await this.fail(run, 'RUN_DEPENDENCY_CHANGED')
       report.failedUnknownRuns.push(run.id)
       return
+    }
+    if (run.execution.origin.kind === 'automation' && this.automationRecoveryGuard) {
+      const verdict = await this.automationRecoveryGuard(run)
+      if (!verdict.allowResume) {
+        await this.fail(run, verdict.errorReason ?? 'RUN_DEPENDENCY_CHANGED', verdict.errorDetails)
+        report.failedUnknownRuns.push(run.id)
+        return
+      }
     }
 
     const messages = await this.loadRunMessages(run.id)

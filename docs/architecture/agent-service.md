@@ -262,7 +262,7 @@ Web 可查看当前工作目录的未提交文件及单文件差异，并执行�
 
 输入区支持在消息光标处输入 `@` 选择当前工作目录下的文件或目录，通过 `GET /v1/system/file-mentions` 有界列举和搜索路径元数据，支持子目录浏览和键盘选择。宿主按会话权限偏好优先、Agent 默认模式兜底校验目录，未创建会话的草稿可提供权限偏好；搜索不读取正文或跟随符号链接；选中路径以带引号的绝对路径进入既有用户消息，不新增附件、Run 字段或模型上下文通道。Agent 后续读取内容继续通过原工具策略与审批链路；切换会话、Agent、目录或访问模式后旧候选失效。接口边界见 [Gateway API](../reference/http/gateway.md#5-查询文件与目录引用候选)。
 
-Web 本地会话正文与方案阅读预览支持选中文字后直接引用、或与内联批注一起加入消息草稿。引用是有序纯文本快照，以 Protocol 的 `ContentReference` 独立于 `input/content` 传递，可选 `comment` 与原文共用最多 10 段、单段 32 KiB、合计 64 KiB 的 UTF-8 预算。草稿沿用当前页面内存生命周期，引用与批注不写回来源；正文、图片、引用至少一项非空，独立控制指令不能附引用。原始正文与引用同事务保存于现有 `keiko.host-message` JSON，Run 和 Message 从同一引用投影。资料与批注在技能展开后随原 Pi prompt 提交，保持正式用户授权来源为原始正文，恢复与继续不重复注入。扩展通过 `runs.start/edit` 及会话类型化查询复用同一规则。字段及预算见 [Run API](../reference/http/runs.md#创建-run) 和[Extension 会话 API](../extensions/api/conversations.md)。
+Web 本地会话正文与方案阅读预览支持选中文字后直接引用、或与内联批注一起加入消息草稿。引用是有序纯文本快照，以 Protocol 的 `ContentReference` 独立于 `input/content` 传递，可选 `comment` 与原文共用最多 10 段、单段 32 KiB、合计 64 KiB 的 UTF-8 预算。草稿沿用当前页面内存生命周期，引用与批注不写回来源；正文、图片、引用至少一项非空，独立控制指令不能附引用。原始正文与引用同事务保存于现有 `keiko.host-message` JSON，Run 和 Message 从同一引用投影。支持 `inline-references` 的 Gateway 在队列和正式消息中保留各引用相对原始正文的 UTF-16 插入点 `offset`，同位置按数组顺序显示。旧列表不补位置，按原顺序前置。展示位置和草稿方案标题不送入模型。资料与批注在技能展开后随原 Pi prompt 提交，保持正式用户授权来源为原始正文，恢复与继续不重复注入。扩展通过 `runs.start/edit` 及会话类型化查询复用同一规则。字段及预算见 [Run API](../reference/http/runs.md#创建-run) 和[Extension 会话 API](../extensions/api/conversations.md)。
 
 ## 8. 会话 SQLite 持久化
 
@@ -274,7 +274,7 @@ Web 本地会话正文与方案阅读预览支持选中文字后直接引用、�
 
 新 Session 使用 Pi 的公开 `uuidv7()`，应用和 Pi ID 一致。创建幂等键的 hash 在内部行绑定最终实体，跨库准入拒绝冲突；实体删除后保留绑定至文件清理完成，同键随后创建使用新 ID。Session、Run 和 Approval 仍按公开 ID 遍历已发现库定位，跨库重复拒绝访问；配置内 Agent 和已发现历史库沿用现有管理边界。
 
-Pi 使用内存 SessionManager，启动执行器时从最后一条 Entry 沿活动父链定位最新压缩检查点。检查点具有完整 `systemMessage` 且 `firstKeptEntryId` 可在父链定位（或指向检查点自身）时，仅加载保留区间、后续记录及当前 Run 所需的完整恢复正文；模型/思考状态、Run 标记和自定义状态保留，边界前最后一条助手消息及必要的最后物理模型响应保留以维持 Pi 的模型状态推导。已摘要的旧消息、工具正文和旧压缩记录在 SQLite 查询结果中替换为只读 `keiko.context-ancestor` 占位，保留原 ID、父链及时间，避免破坏分支遍历、原生短 ID 去重和新记录的真实父引用。占位不参与模型上下文、不能追加落库，完整物理 Entry 与正式历史不变；无安全检查点时完整读取。查询逐行转换，避免同时持有全量 JSON 字符串与解析后的快照。轻量身份元数据仍随历史条数增长，本版不在执行中热裁剪 Pi 内存。
+Pi 通过 `@keiko/pi-runtime` 的有界窗口适配器 `WindowedSessionManager` 接入，启动执行器时按当前活跃分支叶子沿 `parent_entry_id` 反向早停定位最新安全压缩检查点（具备完整 `systemMessage`、有效 `firstKeptEntryId` 且不晚于当前 Run 恢复边界）。压缩检查点落库同事务会在 `run_events` 中写入绑定 `data_id = compactionEntryId` 的不可变内部锚点 `conversation.context_anchor`，记录边界前折叠后的最小只读状态前缀（最新模型/思考状态、必要的最后助手与物理模型元信息、虚拟模型状态、存活 `codemode-store` 快照、`session_info` 与前序 `keiko.run` 标记），天然支持多分支独立截断；升级前缺失锚点的存量检查点自动走只读骨架折叠兼容。装载与运行期内存仅持有常数级折叠前缀与 `O(K)` 保留窗口，不再为旧条目构造 `keiko.context-ancestor` 全历史占位；新追加 Entry 使用 `uuidv7()` 消除短 ID 碰撞，前缀禁止进入真实 `byId` 或持久化落库，完整物理 Entry 与正式历史不变。`PiConversationStore` 同时维护有界 LRU 热窗口缓存，启动时通过 `O(1)` 水位校验实现完全命中或 `O(Δ)` 增量追平，并在 Run 正常退出且包含新安全压缩时直接在内存滑窗裁剪；编辑、删除、回滚及 Agent 关闭均立即失效对应缓存。
 
 header 临时构造，最后一条 Entry 仍为恢复叶子；所有公开 append API 的完整变更由适配器捕获，不允许独立切换叶子。新运行时不创建、读取或追加会话 JSONL，活动模型上下文继续由 Pi 维护。执行准备的历史工具名和压缩水位从正式提交元数据读取；消息提交统一记录工具名；恢复和结果核对按 Run 读取正式正文，不再为这些用途装载整会话正文。记录分类、索引及消息游标以本节当前共表契约为准。
 
@@ -344,7 +344,7 @@ Run 创建要求 `Idempotency-Key`。当前 Gateway 进程的缓存有效期内�
 
 SSE 从 SQLite 读取，不直接订阅 Pi 内存事件。客户端可用 `after` 序号断线续读，事件顺序由持久化层保证。
 
-Desktop 通过只读 `GET /v1/sessions/:sessionId/conversation` 按 Run 分页读取对话；默认最新 20 个 Run，可用绑定 Session 的游标加载更早历史。消息提交引用、事件、工具结果、审批、状态和事件水位在同一 Agent 库读事务中捕获，助手正文按提交引用从同库 Pi Entry 读取；不暴露尚未提交的原生 Entry。Protocol 提供实时与历史共用的纯展示投影，正文以正式消息为准，可见思考按实际事件恢复，失败轮次未提交输出丢弃。正文与用户交互分隔折叠过程组。连续工具以真实状态和已完成的动作汇总，次数按展示调用去重；单次调用直接展示紧凑记录行。技能按宿主记录的调用 ID 标注原读取行，显式或未关联的技能按事件顺序收在组内。Code Mode 以真实子调用替代纯脚本包装，父脚本自身的异常仍可查看。参数二级展开，已确认执行耗时与近似等待时间分开显示；审批、失败和结果未知在折叠入口保持可见，不改变执行边界。
+Desktop 通过只读 `GET /v1/sessions/:sessionId/conversation` 按 Run 分页读取对话；默认最新 20 个 Run，可用绑定 Session 的游标加载更早历史。消息提交引用、事件、工具结果、审批、状态和事件水位在同一 Agent 库读事务中捕获，助手正文按提交引用从同库 Pi Entry 读取；不暴露尚未提交的原生 Entry。Protocol 提供实时与历史共用的纯展示投影，正文以正式消息为准，可见思考按实际事件恢复，失败轮次未提交输出丢弃。正文与用户交互分隔折叠过程组。工具过程组收起时优先显示当前调用的动作与目标（并发调用不抢占仍在运行的代表项，普通切换按约 250 ms 固定窗口合并，命令单行省略且悬停显示完整原文）；无活跃步骤后按实际成功的调用简短汇总（如「编辑文件 ×2，执行命令 ×2」），无成功记录时保留「工具记录」入口；按实际展示调用去重的次数仅在展开后显示。单次调用直接展示紧凑记录行。技能按宿主记录的调用 ID 标注原读取行，显式或未关联的技能按事件顺序收在组内。Code Mode 以真实子调用替代纯脚本包装，父脚本自身的异常仍可查看。参数二级展开，已确认执行耗时与近似等待时间分开显示；审批、失败和结果未知在折叠入口保持可见，不改变执行边界。
 
 客户端先应用快照，再从活跃 Run 水位之后续读 SSE；刷新期间缓存事件并在快照生效后重放水位之后的部分，会话切换取消旧请求、连接和批处理。正文与思考增量按动画帧合并，结构事件立即处理；Web 流式 Markdown 渲染让位于输入和滚动，正式正文立即校准展示。发送、新建会话、加载历史和事件连接由专用 Hook 管理。普通发送立即清空已提交草稿并显示本地气泡，只有首次插入主动滚到底部；收到 Run ID 后由正式快照原位接管，提交失败在气泡上保留正文、附件和重试入口，不写入正式历史。空闲且没有待处理输入时直接创建 Run，不创建队列项；同一次提交在结果未确认时复用原幂等键和投递方式，不自动重发。声明 `session-input-queue` 后，执行期间或已有待处理输入时，Enter 受理到服务端队列，受理后由现有队列和正式对话展示；问题答复与审批仍使用原入口。
 
@@ -426,3 +426,12 @@ Gateway 默认监听回环地址，`keiko.json` 的 `gateway.port` 指定监听�
 流式预览按已提交事件增量在内存生成，不更新发件版本。发送前校验当前权限、原来源、内容引用及网络状态，为 `pending` 待办记录 `sending` 和尝试 ID，回执按版本与尝试匹配。平台明确成功或拒绝分别记 `sent` 或 `failed`；收不到明确结果记 `unknown`，重启不会主动重发。
 
 Agent 0004 将旧 `channel_messages` 事务迁移到收件和发件表，保留用户数据和可追溯引用。清理复用 `channel.messages_cleanup`，先删符合保留期的已收口发件，再清理无引用收件。`session.delete` 在清理 Job 登记前保持未收口。运行语义见[渠道消息规格](../specs/channel-messages.md)。
+
+## 自动化（Automations）
+
+自动化由在线 Gateway 内置的有限批次后台调度器驱动，不引入独立调度智能体，也不复用会话输入队列或通用 `jobs` 表承担 Agent 执行：
+
+- **专属会话与来源**：固定 6 段 canonical SessionKey `agent:<agentId>:keiko:automation:automation:<routeId>`（`reuse` 模式 `routeId = automationId`，复用单一专属会话；`isolated` 模式 `routeId = logId`，每次执行新建独立会话），并在列表中投影 `channel = 'automation'`。Run 的执行快照使用版本化 `origin.kind = 'automation'`（携带 `automationId`、`triggerId`、`source`），写入 `run.created` 事件事实；专属会话只能由自动化入口创建 Run，禁止普通聊天、入队、重命名或修改模型/目录/权限，但支持审批、回答提问、停止与按权限恢复。
+- **权限与工具**：仅真实 RBAC 用户（具备 `automation:manage` 与 `chat:write`）可创建与触发，禁用 `gateway-token`。执行权限实时跟随目标 Agent 当前 `accessMode`（若为 `full`，实时复核创建者是否仍具备 `chat:full_access`）；工具集合与普通本地 Run 一致，仅关闭斜杠命令解析与自动标题生成。
+- **跨库防重与单执行位**：全局库 `automations` 与 `automation_logs`（`user_version = 8`）管理计划游标、单活跃执行位（`UNIQUE(automation_id) WHERE status IN ('queued','running')`）与独立执行/跳过/错过日志，Agent 库不新增表或迁移。后台派发前先在全局日志预分配 `session_id` 与 `run_id`，再经 `getOrCreateSessionByKey` 与 `TaskRuntime.start({ runId })` 提交，利用 Agent 库 `runs.id` 主键实现跨库崩溃幂等；释放执行位同时确认 Agent Run 终态与进程内执行器退出。
+- **恢复与联防门禁**：普通重启在 `PiRecoveryService` 之前先对账未收口日志，恢复阶段对自动化 Run 复核规则状态与创建者当前权限；全量备份恢复启动时将所有启用规则自动暂停（`status_reason = 'BACKUP_RESTORED'`）并将未收口日志标为 `needs_review`，阻断自动补跑或重放。`TOOL_OUTCOME_UNKNOWN` 同样自动暂停规则并标为 `needs_review`。删除项目或删除智能体若存在任意状态关联自动化一律拦截，须先取消关联或经 `DELETE /v1/automations/:automationId` 删除规则及关联会话。

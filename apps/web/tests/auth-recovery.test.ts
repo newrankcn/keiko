@@ -1,3 +1,4 @@
+import { GATEWAY_PROTOCOL_VERSION } from '@keiko/protocol/gateway'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   clearStoredAuth,
@@ -68,6 +69,29 @@ afterEach(() => {
 })
 
 describe('认证失败自愈与凭据清理', () => {
+  it('未声明行内引用能力或已断开时拒绝带位置的发送与编辑，不降级或清除草稿', async () => {
+    const capabilities: string[] = []
+    const api = await setupBrowser(new MemoryStorage(), async () => authEnvelope(200, {
+      instanceId: 'inst-a', protocolVersion: GATEWAY_PROTOCOL_VERSION, capabilities,
+    }))
+    const { promptDraftStore } = await import('../src/models/conversation/prompt-draft-store.js')
+    promptDraftStore.getState().addReference('test', '执行频率')
+    const draft = promptDraftStore.getState().drafts.test
+    const send = vi.spyOn(api.gatewayClient, 'startRun')
+    await api.getGatewayStatus()
+    expect(() => api.startRun('test', '', 'key', [], draft.references)).toThrow('请先升级 Gateway')
+    expect(send).not.toHaveBeenCalled()
+    expect(promptDraftStore.getState().drafts.test).toBe(draft)
+    expect(() => api.assertInlineReferencesAvailable([], draft.references)).toThrow('行内引用')
+    expect(() => api.assertInlineReferencesAvailable([{ id: 'old', content: '旧引用' }])).not.toThrow()
+    capabilities.push('inline-references')
+    await api.getGatewayStatus()
+    expect(() => api.assertInlineReferencesAvailable(draft.references)).not.toThrow()
+    api.clearGatewayToken()
+    expect(() => api.assertInlineReferencesAvailable(draft.references)).toThrow('行内引用')
+    promptDraftStore.getState().clearDrafts()
+  })
+
   it('旧 Token 401 时先采纳本地更新的有效凭据并恢复，不要求重新登录', async () => {
     const localStorage = new MemoryStorage()
     writeStoredAuth('inst-a', { kind: 'user', token: 'jwt-old', expiresAt: FUTURE(), userId: principal.userId }, { localStorage, sessionStorage: new MemoryStorage() })

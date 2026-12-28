@@ -243,6 +243,25 @@ data / 行为说明：`200 OK`，返回 `GatewayStatusResponse`：
 
 Web 的“添加文件夹”和“选择工作目录”通过此接口浏览，可返回上级、跳转主目录或输入服务器绝对路径；确认后才将路径加入项目表单或保存会话，后续保存和执行继续校验当前目录。关闭弹窗、切换浏览路径或切换会话／权限上下文会取消旧请求，迟到响应不会回填。此能力已接入源码，尚未运行验收。
 
+### 3.2 新建 Gateway 主机文件夹
+
+`POST /v1/system/directories` 需要 Bearer Token 与 `chat:write`、`project:write`、`agent:manage` 之一（只读账号仅可浏览），成功返回 `201` 与普通 JSON 包络，并设置 `Cache-Control: no-store`。用于在已浏览到的宿主目录内新建单个文件夹，供网页选择器直接选用。
+
+| body 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `path` | `string` | 是 | 已存在的宿主父目录绝对路径，最长 8192 字符 |
+| `name` | `string` | 是 | 单个文件夹名称：不含路径分隔符与控制字符，最长 255 个字符 |
+| `agentId` | `string` | 否 | 会话或草稿所属 Agent；省略时固定按 Auto access 校验，适用于项目表单 |
+| `sessionId` | `string` | 否 | 与 `agentId` 一同提供，按已有会话权限偏好校验 |
+| `permissionMode` | `"auto" \| "full"` | 否 | 与 `agentId` 一同提供，草稿偏好；省略继承 Agent，已有会话优先使用其持久化偏好 |
+
+| data 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `string` | 新建文件夹名称 |
+| `path` | `string` | 新建文件夹的真实绝对路径，可直接用于继续浏览与选择 |
+
+只创建一层，不递归、不覆盖已有条目，也不会因此授予工具权限；请求体不接受其他字段。父目录与新建目录均沿用 `WorkspaceService` 的真实路径与敏感目录排除校验：名称非法返回 `INVALID_ARGUMENTS`，父目录不存在返回 `DIRECTORY_NOT_FOUND`，目标位于敏感目录内返回 `PATH_ESCAPE`（且不会创建），同名文件或文件夹已存在返回 `FILE_ALREADY_EXISTS`，服务账号无写入权限返回 `PATH_FORBIDDEN`。此能力已接入源码，尚未运行验收。
+
 ## 4. 查询工作目录 Git 状态
 
 | 项目 | 内容 |

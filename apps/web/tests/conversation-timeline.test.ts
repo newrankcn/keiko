@@ -1,10 +1,17 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Message, RunEvent, RunQuestion, Session } from '@keiko/protocol/domain'
 import { projectConversationRun, reduceConversationEvent, type ConversationRunView, type ConversationToolView } from '@keiko/protocol/gateway'
+import { ConversationRun } from '../src/features/conversation/ConversationRun.js'
 import type { LocalConversationInput } from '../src/models/conversation/conversation-submission.js'
 import { buildConversationRenderItems, buildConversationTimeline } from '../src/models/conversation/conversation-timeline.js'
 import { presentTool, presentToolGroup } from '../src/models/conversation/tool-presentation.js'
 import { getNewSessionDraftKey, promptDraftStore } from '../src/models/conversation/prompt-draft-store.js'
+import { TooltipProvider } from '../src/ui/tooltip.js'
+
+vi.mock('../src/models/gateway/api.js', () => ({ gatewayClient: {}, getVault: vi.fn(), resolveApproval: vi.fn() }))
+vi.mock('../src/ui/MarkdownContent.js', () => ({ MarkdownContent: ({ text }: { text: string }) => text }))
 
 const createdAt = '2026-01-01T00:00:00.000Z'
 const sessionKey = 'agent:main:keiko:desktop:local:route-1'
@@ -124,6 +131,73 @@ it('正文增量只改变对应文本的投影，已完成的工具保持原记�
   expect(after[1]).toEqual({ type: 'text', block: next })
 })
 
+it('Run 尾部按实际启动计时，正文出现后继续显示，非运行状态不计时', () => {
+  const view = makeView('elapsed')
+  const executionStartedAt = '2026-01-02T00:00:00.000Z'
+  const now = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(executionStartedAt) + 3_723_000)
+  const render = (status: ConversationRunView['run']['status'], blocks: ConversationRunView['blocks'] = []) => renderToStaticMarkup(createElement(ConversationRun, {
+    view: { ...view, run: { ...view.run, status }, blocks, executionStartedAt }, agentName: 'Keiko', hideApproval: true,
+    onApprovalResolved: vi.fn(), onOpenFile: vi.fn(), onOpenFileChange: vi.fn(),
+  }))
+  try {
+    expect(render('running')).toMatch(/role="timer"[^>]*>已运行 1时2分3秒</)
+    now.mockReturnValue(Date.parse(executionStartedAt) + 62_000)
+    expect(render('running')).toContain('已运行 1分2秒')
+    now.mockReturnValue(Date.parse(executionStartedAt) + 2_000)
+    expect(render('running')).toContain('已运行 2秒')
+    const reply = { type: 'text', id: 'reply', text: '首段回复', provisional: true } as const
+    expect(render('running', [reply])).toMatch(/首段回复[\s\S]*已运行 2秒/)
+    expect(render('completed', [{ ...reply, provisional: false }])).not.toContain('已运行')
+    expect(render('pending')).toContain('等待执行')
+    expect(render('cancelling')).toContain('正在停止')
+    for (const status of ['pending', 'cancelling', 'waiting_approval', 'waiting_input', 'completed'] as const) {
+      expect(render(status)).not.toContain('role="timer"')
+    }
+  } finally {
+    now.mockRestore()
+  }
+})
+
+it('单条调用与折叠组的运行文案一致，执行中展示动作与目标，完成后按成功动作汇总', () => {
+  const view = makeView('tool-activity')
+  const read: ConversationToolView = { toolCallId: 'read', name: 'read', arguments: { path: 'notes.md' },
+    status: 'succeeded', createdAt, updatedAt: createdAt }
+  const search: ConversationToolView = { ...read, toolCallId: 'search', name: 'grep', arguments: { pattern: 'orderedRef' }, status: 'running' }
+  const longCmd = `git status --short && echo ${'x'.repeat(220)}`
+  const longCmdHtml = longCmd.replaceAll('&', '&amp;')
+  const bash: ConversationToolView = { ...read, toolCallId: 'bash', name: 'bash', arguments: { command: longCmd }, status: 'running' }
+  const render = (status: ConversationRunView['run']['status'], tools: readonly ConversationToolView[]) => renderToStaticMarkup(
+    createElement(TooltipProvider, {}, createElement(ConversationRun, {
+      view: { ...view, run: { ...view.run, status }, tools, blocks: tools.map(({ toolCallId }) => ({ type: 'tool' as const, id: toolCallId, toolCallId })) },
+      agentName: 'Keiko', hideApproval: true,
+      onApprovalResolved: vi.fn(), onOpenFile: vi.fn(), onOpenFileChange: vi.fn(),
+    })),
+  )
+
+  const singleRunning = render('running', [search])
+  const groupRunning = render('running', [read, search])
+  for (const html of [singleRunning, groupRunning]) {
+    expect(html).toContain('title="搜索代码"')
+    expect(html).toContain('orderedRef')
+    expect(html).not.toContain('正在搜索代码')
+    expect(html).toContain('aria-expanded="false"')
+  }
+
+  const singleCmd = render('running', [bash])
+  const groupCmd = render('running', [read, bash])
+  for (const html of [singleCmd, groupCmd]) {
+    expect(html).toContain('title="执行命令"')
+    expect(html).toContain(longCmdHtml)
+    expect(html).not.toContain('正在执行命令')
+  }
+
+  const history = render('completed', [read, { ...search, status: 'unknown' }])
+  expect(history).toContain('title="读取文件"')
+  expect(history).toContain('结果未知')
+  expect(history).toContain('aria-expanded="false"')
+  expect(history).not.toMatch(/次调用|已读取文件|notes\.md|orderedRef/)
+})
+
 it.each([
   { scenario: '顶层调用', nested: false, scriptError: undefined },
   { scenario: '脚本成功', nested: true, scriptError: undefined },
@@ -176,8 +250,8 @@ it.each([
     if (group?.type !== 'process') throw new Error('缺少工具过程组')
     expect(group.items.every((item) => item.type === 'tool')).toBe(true)
     const roots = group.items.flatMap((item) => item.type === 'tool' ? [item.tool] : [])
-    const summary = presentToolGroup(roots, view.tools, false, skillReads, 0)
-    expect(summary.label).toBe('读取了技能，运行了 2 条命令')
+    const summary = presentToolGroup(roots, view.tools, false, { skillReads })
+    expect(summary.label).toBe('读取技能，执行命令 ×2')
     expect(summary.visible.map((tool) => tool.toolCallId)).toEqual([
       ...(scriptError ? [script.toolCallId] : []), ...calls.map((call) => call.toolCallId),
     ])
@@ -212,4 +286,57 @@ it('显式和旧技能保留事件位次，不猜测对应文件；提问和用�
   expect(items.map((item) => item.type)).toEqual(['process', 'question', 'process', 'user'])
   expect(items[0]).toMatchObject({ items: [{ id: 'read' }, { id: 'explicit' }, { id: 'cmd' }] })
   expect(items[2]).toMatchObject({ items: [{ id: 'legacy' }] })
+})
+
+it('实时结束与重载历史对同文件多次编辑、脚本子调用和异常记录展示一致的完成汇总', () => {
+  const initial = makeView('summary-parity')
+  const { run } = initial
+  const session: Session = { id: run.sessionId, sessionKey, agentId: run.agentId, projectId: null,
+    mode: 'normal', status: 'active', createdAt }
+  const editTop = { toolCallId: 'edit-1', name: 'edit', arguments: { path: 'src/app.ts', edits: [{ oldText: 'a', newText: 'b' }] } }
+  const script = { toolCallId: 'script', name: 'codemode', arguments: {} }
+  const editChild = { toolCallId: 'edit-2', parentToolCallId: script.toolCallId, name: 'edit', arguments: { path: 'src/app.ts', edits: [{ oldText: 'b', newText: 'c' }] } }
+  const cmd1 = { toolCallId: 'cmd-1', name: 'bash', arguments: { command: 'pnpm test' } }
+  const cmd2 = { toolCallId: 'cmd-2', parentToolCallId: script.toolCallId, name: 'powershell', arguments: { command: 'Get-Date' } }
+  const failedCmd = { toolCallId: 'cmd-fail', parentToolCallId: script.toolCallId, name: 'bash', arguments: { command: 'exit 1' } }
+  const unknownCmd = { toolCallId: 'cmd-unknown', parentToolCallId: script.toolCallId, name: 'bash', arguments: { command: 'sleep 10' } }
+
+  const intro: Message = {
+    id: 'intro', runId: run.id, sessionId: session.id, recordId: '2', role: 'assistant', createdAt,
+    content: '',
+    toolCalls: [editTop, script, cmd1].map((call) => ({ ...call, arguments: JSON.stringify(call.arguments) })),
+  }
+  const done: Message = { ...intro, id: 'done', recordId: '3', toolCalls: undefined, content: '已完成。' }
+  const events: RunEvent[] = []
+  const emit = (type: RunEvent['type'], data: unknown) => events.push({ runId: run.id, seq: events.length + 1, timestamp: createdAt, type, data })
+  emit('run.status_changed', { from: 'pending', to: 'running' })
+  emit('message.committed', { messageId: intro.id, message: intro })
+  for (const call of [editTop, script, editChild, cmd1, cmd2, failedCmd, unknownCmd]) emit('tool.started', call)
+  for (const id of [editTop.toolCallId, editChild.toolCallId, cmd1.toolCallId, cmd2.toolCallId, script.toolCallId]) {
+    emit('tool.finished', { toolCallId: id, status: 'succeeded' })
+  }
+  emit('tool.finished', { toolCallId: failedCmd.toolCallId, status: 'failed', errorCode: 'TOOL_EXECUTION_FAILED' })
+  emit('tool.finished', { toolCallId: unknownCmd.toolCallId, status: 'unknown', errorCode: 'TOOL_OUTCOME_UNKNOWN' })
+  emit('message.committed', { messageId: done.id, message: done })
+  emit('run.completed', { result: done.content })
+
+  const live = events.reduce(reduceConversationEvent, { ...initial, lastEventSeq: 0 })
+  const history = projectConversationRun({
+    run: { ...run, status: 'completed', result: done.content },
+    events,
+    messages: [intro, done],
+    tools: [],
+    pendingApproval: null,
+  }, session)
+
+  for (const view of [live, history]) {
+    const html = renderToStaticMarkup(createElement(TooltipProvider, {}, createElement(ConversationRun, {
+      view, agentName: 'Keiko', hideApproval: true,
+      onApprovalResolved: vi.fn(), onOpenFile: vi.fn(), onOpenFileChange: vi.fn(),
+    })))
+    expect(html).toContain('title="编辑文件 ×2，执行命令 ×2"')
+    expect(html).toContain('结果未知')
+    expect(html).not.toContain('已编辑文件')
+    expect(html).not.toContain('运行了')
+  }
 })

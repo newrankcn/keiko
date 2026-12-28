@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { AccessMode, ContentReference, CommandSpan, Run, Session, SessionInputSnapshot, SessionMode, ThinkingLevel } from '@keiko/protocol/domain'
-import { assertContentReferenceCommand, canSyncWebReply, parseContentReferences, classifyInput, parseCommandSpans } from '@keiko/protocol/domain'
+import { assertContentReferenceCommand, canSyncWebReply, classifyInput, parseCommandSpans } from '@keiko/protocol/domain'
 import { toast } from 'sonner'
+import { prepareDraftReferences } from '../../models/conversation/content-reference-draft.js'
 import type { LocalConversationImage } from '../../models/conversation/chat-images.js'
 import type { ConversationSendRequest, LocalConversationInput } from '../../models/conversation/conversation-submission.js'
 import { submitPlanImplementation, type PlanImplementationRequest } from '../../models/conversation/plan-implementation.js'
 import { promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
 import { createUuid } from '../../ui/uuid.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
-import { gatewayClient, createSession, isInlineCommandsAvailable } from '../../models/gateway/api.js'
+import { assertInlineReferencesAvailable, gatewayClient, createSession, isInlineCommandsAvailable } from '../../models/gateway/api.js'
 import { appStore } from '../../models/workspace/app-store.js'
 
 interface SubmissionOptions {
@@ -43,6 +44,7 @@ export interface ConversationDraftSubmission {
   input: string
   workDirectory: string | null
   images: readonly LocalConversationImage[]
+  /** 草稿原样传入；校验和省略空白批注只作用于提交副本。 */
   references: readonly ContentReference[]
   commandSpans?: readonly CommandSpan[]
   thinkingLevel?: ThinkingLevel
@@ -116,8 +118,9 @@ export function useConversationSubmission(options: SubmissionOptions) {
     if (previous) { input = previous.input; images = previous.images; rawReferences = previous.references; commandSpans = previous.commandSpans }
     let references: readonly ContentReference[]
     try {
-      references = parseContentReferences(rawReferences === undefined ? editedRun?.references : rawReferences)
       commandSpans = parseCommandSpans(input, commandSpans)
+      references = prepareDraftReferences(rawReferences ?? editedRun?.references, input, commandSpans)
+      assertInlineReferencesAvailable(references, editedRun?.references)
       if ((commandSpans.length || editedRun?.commandSpans?.length) && !isInlineCommandsAvailable()) throw new Error('当前 Gateway 不支持命令标签，请先升级')
       assertContentReferenceCommand(input, references, commandSpans)
     } catch (cause) { toast.error((cause as Error).message); return false }

@@ -19,6 +19,7 @@ import {
 import { browserAuthenticationId } from '../../../infrastructure/browser/access.js'
 import type { ManagedBrowser } from '../../../infrastructure/browser/managed-browser.js'
 import { principalHasPermission, type AuthPrincipal, type AuthService } from '../../../infrastructure/rbac/auth-service.js'
+import type { AutomationService } from '../../../infrastructure/automations/automation-service.js'
 import type { SessionInputService } from '../../../infrastructure/session-input-service.js'
 import { isAllowedOrigin } from '../security.js'
 import { computeSessionCapabilities } from './sessions.js'
@@ -41,6 +42,7 @@ export interface EventStreamRouteDependencies {
   store: SessionStore
   inputs?: SessionInputService
   managedBrowser?: ManagedBrowser
+  automations?: AutomationService
   authService?: AuthService
   requireAuth: boolean
   allowedOrigins: readonly string[]
@@ -99,6 +101,10 @@ function parseClientMessage(raw: string): EventStreamClientMessage | null {
     if (Object.keys(record).some((key) => key !== 'type' && key !== 'subId' && key !== 'channel')) return null
     return { type: 'subscribe', subId: record.subId, channel: 'notifications' }
   }
+  if (record.channel === 'automations') {
+    if (Object.keys(record).some((key) => key !== 'type' && key !== 'subId' && key !== 'channel')) return null
+    return { type: 'subscribe', subId: record.subId, channel: 'automations' }
+  }
   if (record.channel === 'session') {
     if (Object.keys(record).some((key) => !['type', 'subId', 'channel', 'sessionId', 'afterId'].includes(key))) return null
     if (typeof record.sessionId !== 'string' || !record.sessionId.trim()) return null
@@ -115,19 +121,22 @@ function parseClientMessage(raw: string): EventStreamClientMessage | null {
 }
 
 /** 读取聚合后的会话列表条目；测试局部替身未实现聚合方法时回退到基础接口。 */
-async function readOverviewItems(store: SessionStore): Promise<readonly SessionListItem[]> {
+async function readOverviewItems(store: SessionStore, automations?: AutomationService): Promise<readonly SessionListItem[]> {
+  const resolveAutomationId = automations
+    ? (sessionId: string, sessionKey: string) => automations.resolveAutomationIdForSession(sessionId, sessionKey)
+    : undefined
   if (typeof store.listSessionsWithActiveStatus === 'function') {
     const items = await store.listSessionsWithActiveStatus()
     return items.map((session) => ({
       ...session,
-      capabilities: computeSessionCapabilities(session),
+      capabilities: computeSessionCapabilities(session, resolveAutomationId),
     }))
   }
   const items = await store.listSessions()
   return Promise.all(items.map(async (session) => ({
     ...session,
     activeRunStatus: (await store.getActiveRunBySession(session.id))?.status ?? null,
-    capabilities: computeSessionCapabilities(session),
+    capabilities: computeSessionCapabilities(session, resolveAutomationId),
   })))
 }
 
@@ -225,7 +234,7 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
       try {
         while (dirty && !disposed && !closed) {
           dirty = false
-          const items = await readOverviewItems(deps.store)
+          const items = await readOverviewItems(deps.store, deps.automations)
           if (disposed || closed) return
           const seen = new Set<string>()
           for (const item of items) {
@@ -254,7 +263,7 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
 
     void (async () => {
       try {
-        const items = await readOverviewItems(deps.store)
+        const items = await readOverviewItems(deps.store, deps.automations)
         if (disposed || closed) return
         emitSnapshotBatches(items)
         initialized = true
@@ -346,7 +355,12 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
                 ? await deps.store.getCurrentTaskGroup(sessionId)
                 : null
               if (disposed || closed) return
-              const capabilities = computeSessionCapabilities(currentSession)
+              const capabilities = computeSessionCapabilities(
+                currentSession,
+                deps.automations
+                  ? (id, key) => deps.automations!.resolveAutomationIdForSession(id, key)
+                  : undefined,
+              )
               const statePayload = {
                 sessionId,
                 mode: currentSession.mode,
@@ -387,7 +401,12 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
         ])
         if (disposed || closed) return
 
-        const capabilities = computeSessionCapabilities(session)
+        const capabilities = computeSessionCapabilities(
+          session,
+          deps.automations
+            ? (id, key) => deps.automations!.resolveAutomationIdForSession(id, key)
+            : undefined,
+        )
         cursor = afterId ?? latestRecordId
         if (inputQueue) {
           inputFingerprint = JSON.stringify([inputQueue.revision, inputQueue.activeRunId, inputQueue.latestRunId, inputQueue.replies])
@@ -562,6 +581,41 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
     })()
   }
 
+  const mountAutomationsChannel = (subId: string, principal: AuthPrincipal): void => {
+    const automations = deps.automations
+    if (!automations) {
+      sendChannelError(subId, 'ROUTE_NOT_FOUND', '当前服务未启用自动化功能')
+      return
+    }
+    if (principal.kind !== 'user') {
+      sendChannelError(subId, 'AUTOMATION_REAL_USER_REQUIRED', '自动化仅支持真实登录账号订阅')
+      return
+    }
+    if (!principalHasPermission(principal, 'automation:manage')) {
+      sendChannelError(subId, 'PERMISSION_DENIED', '当前账号缺少自动化管理权限（automation:manage）')
+      return
+    }
+    let disposed = false
+    const unsubscribe = automations.subscribe((event) => {
+      if (disposed || closed) return
+      send({ type: 'event', subId, event: 'automations.changed', data: event })
+    })
+    const dispose = () => {
+      if (disposed) return
+      disposed = true
+      unsubscribe()
+    }
+    subscriptions.set(subId, {
+      dispose,
+      checkAuth: (current) => {
+        if (current.kind !== 'user' || !principalHasPermission(current, 'automation:manage')) {
+          removeSubscription(subId)
+          sendChannelError(subId, 'PERMISSION_DENIED', '当前账号已失去自动化管理权限')
+        }
+      },
+    })
+  }
+
   const cleanup = () => {
     if (closed) return
     closed = true
@@ -630,6 +684,8 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
       mountBrowserStatusChannel(message.subId)
     } else if (message.channel === 'notifications') {
       mountNotificationsChannel(message.subId)
+    } else if (message.channel === 'automations') {
+      mountAutomationsChannel(message.subId, principal)
     }
   })
 

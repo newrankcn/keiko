@@ -38,6 +38,8 @@ export interface RightSidebarProps {
   onSelectPage: (page: SelectableRightSidebarPage) => void
   onSyncExtensions: (extensions: readonly RightSidebarExtensionDescriptor[]) => void
   onCloseSidebar: () => void
+  /** 窄屏抽屉释放焦点时，由触发关闭的操作决定是否指定新的焦点目标。 */
+  onCloseAutoFocus?: (event: Event) => void
   renderTabContent: (tab: RenderableRightSidebarTab, active: boolean) => ReactNode
 }
 
@@ -63,6 +65,7 @@ export function RightSidebar({
   onSelectPage,
   onSyncExtensions,
   onCloseSidebar,
+  onCloseAutoFocus,
   renderTabContent,
 }: RightSidebarProps) {
   const host = useClientHost()
@@ -190,6 +193,7 @@ export function RightSidebar({
       <SheetContent
         ref={sheetContent}
         side="right"
+        onCloseAutoFocus={onCloseAutoFocus}
         onEscapeKeyDown={(event) => {
           // 先由选区菜单处理 Escape，取消批注时不关闭整个方案抽屉。
           if (sheetContent.current?.querySelector('[data-selection-reference-menu]')) event.preventDefault()

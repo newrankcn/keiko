@@ -83,7 +83,7 @@ HTTP 状态继续表示请求结果：创建为 201、异步受理为 202，异�
 
 | 模块文档 | 覆盖功能领域 | 包含的核心端点 |
 | :--- | :--- | :--- |
-| [**`gateway.md`**](./gateway.md) | 网关状态与系统能力 | • `GET /health`：存活与就绪探针<br/>• `GET /v1/gateway/status`：运行时元数据与能力<br/>• `GET /v1/system/directories`：浏览 Gateway 主机已有文件夹，支持远程和无桌面部署<br/>• `POST /v1/system/pick-directory`：唤起 Gateway 主机原生目录选择器（需要桌面）<br/>• `GET /v1/system/git-status`：查询工作目录 Git 分支<br/>• `GET /v1/system/file-mentions`：列出或搜索文件与目录引用候选<br/>• `GET /v1/system/file-preview`：读取目录内文本预览<br/>• `GET/PUT /v1/system/settings`：读取版本与保存更新通道<br/>• `POST /v1/system/updates/check`：手动检查新版本 |
+| [**`gateway.md`**](./gateway.md) | 网关状态与系统能力 | • `GET /health`：存活与就绪探针<br/>• `GET /v1/gateway/status`：运行时元数据与能力<br/>• `GET /v1/system/directories`：浏览 Gateway 主机已有文件夹，支持远程和无桌面部署<br/>• `POST /v1/system/directories`：在已浏览的宿主目录内新建单个文件夹（需写权限）<br/>• `POST /v1/system/pick-directory`：唤起 Gateway 主机原生目录选择器（需要桌面）<br/>• `GET /v1/system/git-status`：查询工作目录 Git 分支<br/>• `GET /v1/system/file-mentions`：列出或搜索文件与目录引用候选<br/>• `GET /v1/system/file-preview`：读取目录内文本预览<br/>• `GET/PUT /v1/system/settings`：读取版本与保存更新通道<br/>• `POST /v1/system/updates/check`：手动检查新版本 |
 | [**`agents.md`**](./agents.md) | 智能体发现、选择与配置管理 | • `GET/POST /v1/agents`：查询摘要与默认目标，或在线创建 Agent<br/>• `GET/POST/DELETE /v1/agents/:agentId`：读取配置、原子保存四项配置，或同步永久删除空闲的非默认 Agent（先 GET deletion-preview 确认范围）<br/>• `GET /v1/agents/:agentId/skills`：查询 Skill 摘要<br/>• `PUT /v1/agents/:agentId/model`：分配已配置模型<br/>• `PUT /v1/agents/:agentId/access-mode`：保存 Agent 共享访问模式 |
 | [**`event-stream.md`**](./event-stream.md) | 控制面多路复用事件流 (WebSocket) | • `POST /v1/events/tickets`：申请一次性票据<br/>• `WebSocket /v1/streams/events`：单连接复用全局会话概览、当前会话事件/队列与浏览器状态 |
 | [**`browser.md`**](./browser.md) | 托管浏览器 | `GET /v1/browser/status`、`POST /v1/browser/{detect,open,stop,takeover,release,tickets}`，`WebSocket /v1/streams/browser/media`（兼容 `/v1/browser/stream` 与 SSE `/v1/browser/events`） |
@@ -107,6 +107,7 @@ HTTP 状态继续表示请求结果：创建为 201、异步受理为 202，异�
 | [**`approvals.md`**](./approvals.md) | 人工审批介入 (Human-in-the-loop) | • `POST /v1/approvals/:approvalId/decision`：提交批准/拒绝决定、一次性保险库安全输入并异步唤醒驱动 |
 | [**`vault.md`**](./vault.md) | 实例级密码保险库 | • `GET /v1/vault`：状态与非敏感记录元数据<br/>• `POST /v1/vault/initialize`：初始化<br/>• `POST /v1/vault/unlock`、`POST /v1/vault/lock`：解锁与锁定<br/>• `POST /v1/vault/password`：修改口令 |
 | [**`backups.md`**](./backups.md) | 数据备份与恢复 | • `GET /v1/system/backups/status`：按项范围、待重启状态与恢复结果<br/>• `POST /v1/system/backups/export`：选择范围与口令加密<br/>• `/v1/system/backups/restore/*`：分片上传、口令预检、提交与撤销 |
+| [**`automations.md`**](./automations.md) | 自动化规则与定时调度 | • `GET/POST /v1/automations`、`GET/PATCH/DELETE /v1/automations/:automationId`：规则管理<br/>• `POST .../enable` / `pause` / `archive` / `run-now`、`GET .../logs`、`POST .../logs/:logId/stop`<br/>• `POST /v1/automations/preview-schedule`、`POST /v1/automations/optimize-draft` |
 
 ---
 

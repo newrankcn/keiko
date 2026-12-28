@@ -8,7 +8,7 @@ Extension v5 使用既有的 `extensions` 表和 Agent 库中的工具审计记�
 
 | 数据库 | 默认位置 | 业务表 | 显式索引 |
 | --- | --- | ---: | ---: |
-| 全局业务库 | `<dataRoot>/data/keiko.sqlite`，可由 `DB_PATH` 覆盖 | 8 | 9 |
+| 全局业务库 | `<dataRoot>/data/keiko.sqlite`，可由 `DB_PATH` 覆盖 | 10 | 19 |
 | Agent 事实库 | `<dataRoot>/agents/<agentId>/agent.sqlite`，每个 Agent 独立一份 | 12 | 38 |
 | 独立观测库 | `<dataRoot>/data/telemetry.sqlite` | 4 | 3 |
 
@@ -27,6 +27,8 @@ SQLite 使用主键、NOT NULL、唯一约束和库内外键。渠道账号和�
 工具参数统一校验不修改表、索引、迁移或记录格式：原始 Pi Assistant Entry 保留模型输入；新工具调用的参数正文在首次登记前由 Pi 预处理及同版 `pi-schema` 转换、校验确定，转换后与原生正文不同的值沿用现有 `keiko.tool-call.v1` 正文保存。调用登记、审批和实际执行引用同一份有效参数，后续更新仍只更新允许变化的状态及时间。恢复核对原始输入或当前准备值以确认来源，始终使用已登记参数，不回写存量正文、不改变旧审批身份；当前 Schema 不接受旧值时形成工具失败，已完成调用不重复执行，未知副作用不重放。此项只完成源码静态核对，未操作实际数据库或运行验收。
 
 行内命令仅在 Agent 库现有 `session.input.*` 和用户 `keiko.host-message` Entry 的 JSON 中增加可选 `commandSpans`。范围与原文一起校验、写入和投影；送达后只保留正式消息中的位置，不保留队列副本。已存在的正文不回填或改写，不增加表、列、索引或 SQL 迁移。含标签记录的实例不直接回退至不理解该字段的旧运行时。
+
+行内引用只在现有 `session.input.*` 记录的 `references[]` 和正式用户消息 `keiko.host-message.data.references[]` 中增加可选 `offset`。它与 `commandSpans` 共用未裁剪正文的 UTF-16 坐标，位置相同按数组顺序显示。位置随引用参与首次请求摘要和送达一致性核对；送达时在同一事务写入正式消息并清理队列副本。Run 与首条用户消息沿用同一 `inputSourceRef` 投影，后续引导用各自的正文和引用。旧列表不补位置，不新增表、列、索引或迁移。写入带位置的记录后不直接回退旧运行时。详见 [ContentReference](./reference/http/schemas.md#contentreference)。
 
 ## 2. 当前表与索引
 
@@ -173,6 +175,71 @@ CREATE TABLE channel_accounts (
 ~~~
 
 status 只接受 active、disabled、retired；active 和 disabled 的 retired_at 必须为空，retired 账号必须记录退役时间。
+
+#### `automations` / `automation_logs`
+
+迁移 `0007_automations.sql` 在全局业务库新增 `automations` 与 `automation_logs` 2 张表及 10 个显式索引（全局库 `user_version` 升至 8）。Agent 事实库与独立观测库**不新增任何表、列或迁移**：自动化专属会话与每轮执行完全复用 Agent 库既有 `sessions`、`runs`、`run_events` 表，通过在全局 `automation_logs` 预分配确定性 `session_id` 与 `run_id` 实现跨库崩溃防重与启动对账。
+
+```sql
+CREATE TABLE `automations` (
+	`id` text PRIMARY KEY NOT NULL,
+	`title` text NOT NULL,
+	`description` text NOT NULL,
+	`agent_id` text NOT NULL,
+	`project_id` text,
+	`session_mode` text DEFAULT 'reuse' NOT NULL,
+	`schedule_kind` text NOT NULL,
+	`schedule_config` text NOT NULL,
+	`time_zone` text NOT NULL,
+	`status` text DEFAULT 'paused' NOT NULL,
+	`status_reason` text,
+	`status_message` text,
+	`session_id` text,
+	`next_run_at` text,
+	`created_by` text NOT NULL,
+	`created_at` text NOT NULL,
+	`updated_at` text NOT NULL,
+	`version` integer DEFAULT 1 NOT NULL,
+	CONSTRAINT "chk_automations_session_mode" CHECK("automations"."session_mode" IN ('reuse', 'isolated')),
+	CONSTRAINT "chk_automations_schedule_kind" CHECK("automations"."schedule_kind" IN ('once', 'interval', 'cron')),
+	CONSTRAINT "chk_automations_status" CHECK("automations"."status" IN ('enabled', 'paused', 'completed', 'archived')),
+	CONSTRAINT "chk_automations_version" CHECK("automations"."version" > 0)
+);
+
+CREATE INDEX `idx_automations_due` ON `automations` (`next_run_at`,`id`) WHERE "automations"."status" = 'enabled' AND "automations"."next_run_at" IS NOT NULL;
+CREATE INDEX `idx_automations_creator_updated` ON `automations` (`created_by`,"updated_at" desc,"id" desc);
+CREATE INDEX `idx_automations_agent` ON `automations` (`agent_id`);
+CREATE INDEX `idx_automations_project` ON `automations` (`project_id`) WHERE "automations"."project_id" IS NOT NULL;
+CREATE INDEX `idx_automations_session` ON `automations` (`session_id`) WHERE "automations"."session_id" IS NOT NULL;
+
+CREATE TABLE `automation_logs` (
+	`id` text PRIMARY KEY NOT NULL,
+	`automation_id` text NOT NULL,
+	`source` text NOT NULL,
+	`status` text NOT NULL,
+	`scheduled_at` text,
+	`agent_id` text NOT NULL,
+	`session_id` text,
+	`run_id` text,
+	`reason_code` text,
+	`created_at` text NOT NULL,
+	`started_at` text,
+	`finished_at` text,
+	FOREIGN KEY (`automation_id`) REFERENCES `automations`(`id`) ON UPDATE no action ON DELETE cascade,
+	CONSTRAINT "chk_automation_logs_source" CHECK("automation_logs"."source" IN ('schedule', 'manual')),
+	CONSTRAINT "chk_automation_logs_status" CHECK("automation_logs"."status" IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'blocked', 'needs_review', 'skipped', 'missed')),
+	CONSTRAINT "chk_automation_logs_scheduled_at" CHECK(("automation_logs"."source" = 'schedule') = ("automation_logs"."scheduled_at" IS NOT NULL))
+);
+
+CREATE UNIQUE INDEX `idx_automation_logs_active` ON `automation_logs` (`automation_id`) WHERE "automation_logs"."status" IN ('queued', 'running');
+CREATE UNIQUE INDEX `idx_automation_logs_schedule_unique` ON `automation_logs` (`automation_id`,`scheduled_at`) WHERE "automation_logs"."source" = 'schedule' AND "automation_logs"."scheduled_at" IS NOT NULL AND "automation_logs"."status" NOT IN ('skipped', 'missed');
+CREATE INDEX `idx_automation_logs_dispatch` ON `automation_logs` (`status`,`created_at`,`id`) WHERE "automation_logs"."status" IN ('queued', 'running');
+CREATE INDEX `idx_automation_logs_history` ON `automation_logs` (`automation_id`,"created_at" desc,"id" desc);
+CREATE INDEX `idx_automation_logs_session` ON `automation_logs` (`session_id`) WHERE "automation_logs"."session_id" IS NOT NULL;
+```
+
+- `idx_automation_logs_active` 硬保证同一自动化规则最多只有一个排队或运行中的在途执行（定时与手动触发共用执行位）；`finished_at` 仅在 Agent 库 Run 进入终态且进程内物理执行器完全退出后落盘释放。
+- `idx_automation_logs_schedule_unique` 保证同一定时计划点最多受理一次有效执行；`skipped` 与 `missed` 为独立日志记录，离线任意时长仅写一条 `missed` 日志并直接推进 `next_run_at` 至下一个未来计划点。
 
 ### 2.2 Agent 事实库
 

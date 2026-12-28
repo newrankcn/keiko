@@ -426,7 +426,7 @@ HTTP 创建 Run 的公开输入；来源与执行身份由宿主派生，不允�
 
 ## EditRunRequest
 
-结构与 [StartRunRequest](#startrunrequest) 相同，用于编辑最后一轮用户消息。`input` 必填；省略 `attachmentIds` 或 `references` 保留原值，显式数组替换，空数组清除。正文、图片、引用至少一项非空，引用的 ID、原文、批注、顺序和命令位置参与操作幂等判断。`commandSpans: []` 清除标签；省略时仅原文不变才可保留原位置。
+结构与 [StartRunRequest](#startrunrequest) 相同，用于编辑最后一轮用户消息。`input` 必填；省略 `attachmentIds` 保留原图。`references` 省略时保留原引用，但改写含位置的正文须同时提交完整的新引用位置或显式 `[]` 清除，不能换成无位置的非空列表。`commandSpans` 同样在改写带标签的正文时必传，`[]` 清除标签。正文、图片、引用至少一项非空。引用 ID、原文、批注、位置、顺序和命令范围均参与操作幂等判断。
 
 源码：[EditRunRequest](../../../packages/protocol/src/gateway/index.ts)。
 
@@ -443,6 +443,9 @@ HTTP 创建 Run 的公开输入；来源与执行身份由宿主派生，不允�
 | `id` | `string` | 是 | 消息内唯一，匹配 `[a-zA-Z0-9_-]{1,128}` |
 | `content` | `string` | 是 | 非空白原文，保留空格、换行和缩进 |
 | `comment` | `string` | 否 | 用户针对这段原文的非空白批注，省略时为普通引用 |
+| `offset` | `number` | 否 | 相对于本条原始 `input`（消息的 `content`）的 UTF-16 插入点，安全整数，含两端 `0..input.length` |
+
+提交位置需要 `inline-references` 能力。列表必须全部提供 `offset` 或全部省略。位置非递减，同位置保留数组顺序；不允许切开代理对或落在 [CommandSpan](#commandspan) 内部，允许与标签两端重合。首尾空白和换行属于原文；引用、图标、批注、冒号及显示间距均不占正文字符。旧列表按原顺序显示在正文前。位置只用于展示，不随资料发送给模型，方案标题也不是协议字段。
 
 每条消息最多 10 段，原文和批注共用单段 32 KiB、合计 64 KiB 的 UTF-8 字节限额，由 `CONTENT_REFERENCE_LIMITS` 定义。未知字段、非法或重复 ID、空白原文或批注与超限返回 `INVALID_ARGUMENTS`；不截断内容。未提供引用时按空列表读取，非空引用仍受完整 HTTP / IPC JSON 预算限制。原文作为资料、批注作为用户对原文的反馈附加到模型输入，不提高为系统消息，也不能代替用户授权修改记忆或档案。
 

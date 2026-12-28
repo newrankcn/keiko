@@ -258,13 +258,11 @@ Pi 的默认会话 ID 生成器调用 UUIDv7，`pi-ai` 公开导出 `uuidv7()`�
 
 在 `packages/pi-runtime` 创建受控的内存 Manager 适配器，实际 SQLite 读写经 `packages/protocol` 定义的端口注入，宿主实现在 Gateway。
 
-- 启动执行器时按 `session_id` 读取 `run_events` 的只读执行快照，核对数据库支持的格式与归属。SQLite 沿活动父链定位最新压缩；有完整 `systemMessage` 且保留边界有效时，加载保留区间及当前 Run 恢复记录，更早已摘要正文替换为保留原 ID、parentId 和时间的 `keiko.context-ancestor` custom 占位。必要模型/思考状态、Run 标记和自定义状态保持；边界前最后一条助手消息及必要的最后物理模型响应保留，维持 Pi 原生模型推导。无安全检查点时不裁剪。占位只用于内存父链及 ID 索引，禁止追加落库；完整物理 Entry 和历史查询不变，轻量元数据仍随记录条数增长。
-- 根据已有 Session 信息和本次实际目录临时构造 header，使用原 `sessions.id` 初始化 `inMemory()`。按追加顺序载入后，以最后一条原生 Entry 作为叶子，不读取额外指针。快照装配只发生在执行器创建、显式编辑后重建等边界，不在执行中热替换。历史工具名与压缩水位优先读正式提交元数据，当前 Run 恢复按 Run 读正式消息，不为这些用途读取整会话正文；无需数据库迁移。
-- 在该实例的公开追加方法外包一层变更捕获：根据方法返回的原生 Entry ID 或 Entry 对象，通过 `getEntry()` 取得新增记录，按原生追加顺序写为内部 Pi Entry。原生 Entry ID 与 SQLite 稳定记录 ID 分别保存，不混用；仅移动叶子而不追加的操作按第 4.3 节拒绝。
-- 覆盖 SDK 当前公开的消息、模型、思考等级、usage、压缩、custom、custom message、context_edit、标签、会话信息及 branch summary 追加入口。嵌套调用按 Entry ID 去重。
-- 不按 token 调用 `getEntries()`、复制整棵树或计算整会话 hash。边界处可以用 `getEntryCount()` 检查捕获数量，避免 SDK 升级后静默漏记。
-- `newSession`、切换会话、独立分支导航和文件导出不能绕过 Keiko 生命周期；恢复时显式传入原 ID，不因重新创建内存 Manager 再分配身份。
-- 不修改 `node_modules`，不覆盖 `_persist`、`_appendEntry`、`_rewriteFile` 等私有或内部钩子。若公开入口无法完整覆盖实际调用，先完善受支持的 SDK 适配契约，不能以静默漏记录或临时 JSONL 作为完成方案。
+- 启动执行器时通过 `readContextWindow` 沿当前活跃分支叶子（缺省为最新 Pi Entry，预留显式 `leafEntryId` 以支持多分支）沿 `parent_entry_id` 反向早停定位最新安全压缩检查点。当检查点具备完整 `systemMessage`、有效 `firstKeptEntryId` 且不晚于当前 Run 恢复边界时，通过 `idx_run_events_data_record` 读取绑定该检查点的不可变 `conversation.context_anchor` 内部记录（`seq = NULL`, `entry_id = NULL`, `data_id = compactionEntryId`），仅向内存加载常数级折叠状态前缀与 `O(K)` 保留窗口；存量无锚点的老压缩点自动通过轻骨架只读折叠兼容。不再为旧历史生成全量 `keiko.context-ancestor` 占位，无安全检查点时完整返回活跃分支。
+- `packages/pi-runtime` 提供自包含的 `WindowedSessionManager` 适配器（完整实现 `SessionManager` 公开方法并由公开方法反射测试防 SDK 升级漂移，不修改 `node_modules` 或触碰私有钩子）：新追加 Entry 使用 `uuidv7()` 消除 8 位短 ID 碰撞，合成前缀以 `keiko-prefix:` 隔离在只读视图层，不进入真实 `byId`、禁止编辑/引用/落库，窗口首条真实 `parentId` 保持原貌；同时维护基于修订号的分支/投影缓存。
+- `PiConversationStore` 维护有界 LRU 热窗口缓存（受会话数、字节预算与空闲 TTL 约束），`open` 先走 `O(1)` 水位校验实现零重载命中或 `O(Δ)` 增量追平；`flush` 在同事务写入 `pi.compaction` 与对应 `conversation.context_anchor`；`detach` 在干净退出且出现新安全压缩时直接于内存滑窗裁剪，编辑重开、会话删除、事务回滚或关闭 Agent 时立即失效缓存。
+- 历史工具名与压缩水位继续读取正式提交元数据，当前 Run 恢复按 Run 读取正式消息；`replaceInput` 仅扫描最后一轮起点之后的尾部 Entry，删除校验仅核对 `id > minRemovedId` 的后续记录并同事务级联清理对应 `conversation.context_anchor`；无需新增数据库表或 DDL 迁移。
+- `newSession`、切换会话、独立分支导航和文件导出继续受 Keiko 生命周期门禁约束（预留 `readBranchRange` 供未来跨检查点分支摘要按需拉取，不将全树装入执行内存）。
 
 公开 Manager 方法是同步的，捕获时先形成有界待提交变更；数据库确认通过宿主的异步屏障完成。模型流调用包装器允许返回 Promise，因此可在真正请求模型前等待此前投影及检查点事务。工具执行入口继续等待模型完整响应的提交结果。
 

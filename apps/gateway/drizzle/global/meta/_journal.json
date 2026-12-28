@@ -50,6 +50,13 @@
       "when": 1797747341223,
       "tag": "0006_long_satana",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798439444010,
+      "tag": "0007_automations",
+      "breakpoints": true
     }
   ]
 }

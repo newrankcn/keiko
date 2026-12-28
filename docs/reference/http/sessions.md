@@ -166,9 +166,9 @@ Session、列表及对话快照返回 `mode: "normal" | "plan"`，默认 normal�
 
 Web 独立 `/plan` 使用该 POST，空白草稿仅保存本页选择；`/plan <需求>` 交给 Run 入口，在创建事务中将模式与任务一起保存。计划模式持续至显式退出；有具体需求后，模型使用 `plan_write` 保存并持续更新会话专属 Markdown 文档，聊天返回摘要和链接。文档位于 Keiko 的会话目录，与项目及工作目录无关，退出模式保留，删除会话时清理；列表、读取和下载见[会话计划文档 API](./plans.md)。模式与工具权限独立，完整指令与恢复行为见[Run 计划指令](./runs.md#计划指令)和[配置参考](../../configuration.md#计划模式)。
 
-## 外部渠道与扩展会话项目约束
+## 外部渠道与自动化会话约束
 
-外部渠道及扩展任务会话的 `projectId` 始终为 null，项目只用于普通本地会话。
+外部渠道及扩展任务会话的 `projectId` 始终为 null；自动化专属会话（固定 6 段 Key `agent:<agentId>:keiko:automation:automation:<routeId>`）允许携带可选 `projectId`，在列表与摘要中投影 `channel = "automation"`，并在 `capabilities` 中返回 `{ canStartRun: false, isAutomation: true, automationId? }`。自动化专属会话不可经由普通聊天入口新建 Run、入队、重命名或修改模型/目录/权限，但支持查看、审批、回答提问、停止与按权限恢复原 Run。
 
 ## 查询
 
@@ -358,7 +358,9 @@ data / 行为说明：`200 OK`，返回 `{ messages: SessionMessageView[] }`；�
 | --- | --- | --- | --- | --- |
 | path | `sessionId` | `string` | 是 | 所属会话 ID |
 | query | `limit` | `integer` | 否 | 按Run计数，默认20，1～100 |
-| query | `before` | `string` | 否 | 上页nextCursor，省略取最新页 |
+| query | `before` | `string` | 否 | 上页 `nextCursor`，向更早方向翻页；省略且未传 `after`/`anchorRunId` 时取最新页（与 `after`、`anchorRunId` 互斥） |
+| query | `after` | `string` | 否 | 历史定位窗口返回的 `prevCursor`，向更新方向翻页（与 `before`、`anchorRunId` 互斥） |
+| query | `anchorRunId` | `string` | 否 | 按指定 `runId` 定位其所在分页窗口（供自动化执行日志与通知直达历史轮次；与 `before`、`after` 互斥） |
 | query | `includeStatistics` | `true` \| `false` | 否 | 默认 `true`；传 `false` 跳过观测聚合，仍返回配置窗口 |
 | body | `—` | `—` | 否 | 无请求体 |
 
@@ -375,7 +377,9 @@ data / 行为说明：`200 OK`，返回 `{ messages: SessionMessageView[] }`；�
 | `data.activeRunId` | `string \| null` | 是 | 业务字段  |
 | `data.latestRecordId` | `string` | 新源码返回 | 同一读事务内最新一条公开 Run 事件的记录 ID（无事件时为 `"0"`），供控制面 WebSocket `session` 频道作为 `afterId` 续读 |
 | `data.inputQueue` | `SessionInputSnapshot` | 是 | 同一读事务捕获的当前输入队列 |
-| `data.nextCursor` | `string \| null` | 是 | 下一页或续读游标；null 表示无后续页  |
+| `data.nextCursor` | `string \| null` | 是 | 向更早方向翻页游标；null 表示已到最早页  |
+| `data.prevCursor` | `string \| null` | 否 | 向更新方向翻页游标；仅历史定位窗口且尚未到达最新页时非空 |
+| `data.isLatestPage` | `boolean` | 否 | 当前窗口是否包含最新页；历史定位未触顶时为 `false` |
 | `data.capabilities` | `SessionCapabilities` | 是 | 能力或入口权限，具体值见类型列 [SessionCapabilities](./schemas.md#sessioncapabilities) |
 | `data.statisticsIncluded` | `false` | 否 | 仅跳过统计聚合时返回；此时空值不代表真实无样本，不能覆盖客户端已有统计 |
 | `data.contextUsage` | `ConversationContextUsage` | 是 | 业务字段 [ConversationContextUsage](./schemas.md#conversationcontextusage) |
@@ -411,9 +415,9 @@ Desktop 右上角以圆环和百分比展示上下文使用率，悬停、聚焦
 
 Desktop 默认折叠思考和工具过程，正文支持安全 Markdown、表格与代码块及回复复制。任务执行期间仍禁用输入；发送失败保留原输入，相同提交重试沿用幂等键。上滚停止输出跟随，加载更早历史保持当前阅读位置。空闲会话不定时轮询；进入或切换会话、相关操作、窗口重新聚焦、页面恢复可见及主动刷新时同步快照，以发现其他客户端和渠道产生的新任务。活动 Run 通过 SSE 接收增量和已提交正文，终态及重连以快照校准。
 
-Web 按一个 Run 展示一轮用户输入与助手回复。显式继续保留原 `runId`，正文、部分回复和工具过程原位追加；编辑覆盖该轮原文并删除旧输出。状态和回复操作取当前 Run，不需要跨 Run 归组或额外补页。
+Web 按一个 Run 展示一轮用户输入与助手回复。显式继续保留原 `runId`，正文、部分回复和工具过程原位追加；编辑覆盖该轮原文并删除旧输出。状态和回复操作取当前 Run，不需要跨 Run 归组或额外补页。运行中的 Run 在尾部每秒更新「已运行」时长，回复正文出现后仍显示。有 `executionStartedAt` 时从本次启动事件计时，否则从 `run.createdAt` 计时；等待执行、停止和用户交互不显示计时。
 
-连续工具、技能和思考摘要按原顺序收进默认折叠的过程组。正文和用户交互保持原位置。已关联 `toolCallId` 的技能在对应 `read` 行标注技能名，保留原调用详情；显式加载及旧的无关联事件留在组内原位置，不记为一次调用。折叠标题显示当前工具状态或汇总已完成动作，如“读取了技能，运行了 2 条命令”。右侧统计实际展示且去重的调用次数；单次调用直接展示工具记录。脚本已有真实子调用时以子调用展示，不重复计入纯包装；父脚本自身有异常时保留对应行及状态，不解析脚本推测操作。调用行展示目标摘要与已记录的执行耗时，参数放在二级展开中；运行期间显示本次页面观察后的近似等待时间，不把缺失耗时补为零。参数生成过程不展示、不统计字符数，不计入调用次数；完整 assistant 响应提交后才展示工具步骤。审批、失败及结果未知保持独立文案，子调用的审批或异常也会提示在折叠入口。展示不触发工具执行或重放。
+连续工具、技能和思考摘要按原顺序收进默认折叠的过程组。正文和用户交互保持原位置。已关联 `toolCallId` 的技能在对应 `read` 行标注技能名，保留原调用详情；显式加载及旧的无关联事件留在组内原位置，不记为一次调用。工具过程组收起时优先显示等待审批、等待回答或当前执行的动作及目标，例如“搜索代码 · fallback”“执行命令 · git status --short”；并发执行时不抢占仍在运行的代表调用，普通切换按约 250 ms 固定窗口合并，审批、提问、风险提示与任务结束立即更新。Bash 与 PowerShell 命令单行展示并以 CSS 省略，悬停提示浮层展示保留原始换行的完整命令。无活跃步骤后按成功调用简短汇总，例如“编辑文件 ×3，执行命令 ×2”，无成功记录时显示“工具记录”。调用次数按实际展示记录去重，仅在展开后显示；单次调用直接展示工具记录。脚本已有真实子调用时以子调用展示，不重复计入纯包装；父脚本自身有异常时保留对应行及状态，不解析脚本推测操作。调用行展示目标摘要与已记录的执行耗时，参数放在二级展开中；运行期间显示本次页面观察后的近似等待时间，不把缺失耗时补为零。参数生成过程不展示、不统计字符数，不计入调用次数；完整 assistant 响应提交后才展示工具步骤。审批、失败及结果未知保持独立文案，子调用的审批或异常也会提示在折叠入口。展示不触发工具执行或重放。
 
 ## 会话模型统计
 

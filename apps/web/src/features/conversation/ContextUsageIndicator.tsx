@@ -5,7 +5,7 @@ import { useStore } from 'zustand'
 
 const formatTokens = (value: number | null | undefined) => value == null ? '未知' : value.toLocaleString('en-US')
 
-/** 顶栏上下文占用与会话级缓存统计；悬停、键盘聚焦和点击均可展开。 */
+/** 顶栏上下文用量固定占宽；完整数值可悬停、聚焦或点击查看。 */
 export function ContextUsageIndicator({ contextWindow }: { contextWindow?: number }) {
   const usage = useStore(appStore, (state) => state.contextUsage)
   const sessionId = useStore(appStore, (state) => state.currentSessionId)
@@ -43,7 +43,8 @@ export function ContextUsageIndicator({ contextWindow }: { contextWindow?: numbe
   const color = ratio !== null && ratio >= 0.9 ? 'text-destructive' : ratio !== null && ratio >= 0.7 ? 'text-amber-500' : 'text-primary'
 
   return (
-    <div ref={rootRef} data-desktop-no-drag className="relative" onMouseEnter={() => setOpen(true)}
+    <div ref={rootRef} data-slot="conversation-header-context-usage" data-desktop-no-drag
+      className="w-7 shrink-0 @min-[28rem]/conversation-header:w-20 @min-[42rem]/conversation-header:relative" onMouseEnter={() => setOpen(true)}
       onMouseLeave={() => { if (!rootRef.current?.contains(document.activeElement)) setOpen(false) }}
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOpen(false) }}
       onKeyDown={(event) => {
@@ -52,17 +53,18 @@ export function ContextUsageIndicator({ contextWindow }: { contextWindow?: numbe
       <button ref={triggerRef} type="button" aria-label={`上下文使用：${percentage}`}
         aria-expanded={open} aria-controls={open ? panelId : undefined}
         onFocus={() => setOpen(true)} onClick={() => setOpen(true)}
-        className="flex h-7 items-center gap-1.5 rounded-full bg-secondary/70 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-        <svg viewBox="0 0 20 20" className={`h-4 w-4 -rotate-90 ${color}`} aria-hidden="true">
+        className="flex h-7 w-full items-center justify-center gap-1.5 rounded-full bg-secondary/70 px-1.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <svg viewBox="0 0 20 20" className={`size-4 shrink-0 -rotate-90 ${color}`} aria-hidden="true">
           <circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" strokeWidth="2.5" className="text-muted-foreground/20" />
           {ratio !== null && <circle cx="10" cy="10" r="7" fill="none" stroke="currentColor" strokeWidth="2.5"
             pathLength="100" strokeDasharray={`${Math.min(100, Math.max(0, ratio * 100))} 100`} strokeLinecap="round" />}
         </svg>
-        <span className="tabular-nums">{windowTokens !== null && ratio === null ? '--' : percentage}</span>
+        <span className="hidden min-w-0 truncate tabular-nums @min-[28rem]/conversation-header:block">{windowTokens !== null && ratio === null ? '--' : percentage}</span>
       </button>
-      {open && <div className="absolute right-0 top-full z-50 pt-2">
+      {/* 窄主栏按顶栏居中展开，避免浮层的左侧被对话区裁切。 */}
+      {open && <div className="absolute left-0 right-0 top-[calc(50%+0.875rem)] z-50 mx-auto w-[min(340px,calc(100%-1rem))] pt-2 @min-[42rem]/conversation-header:left-auto @min-[42rem]/conversation-header:top-full @min-[42rem]/conversation-header:w-[340px]">
         <section id={panelId} aria-label="上下文使用统计"
-          className="w-[min(340px,calc(100vw-2rem))] rounded-xl border border-border bg-popover p-4 text-popover-foreground shadow-lg">
+          className="rounded-xl border border-border bg-popover p-4 text-popover-foreground shadow-lg">
           <h2 className="mb-3 text-sm font-semibold">上下文使用</h2>
           <dl className="space-y-2 text-xs">
             {rows.map(([label, value]) => <div key={label} className="flex items-center justify-between gap-4">

@@ -141,16 +141,21 @@ export function exportGitHubReleaseAssets(options) {
     }
 
     copyVersionAsset(`${relativeDir}/manifest.json`, manifestFile);
-    const sumsFile = path.join(targetDir, 'SHA256SUMS');
-    if (fs.existsSync(sumsFile)) {
-      copyVersionAsset(`${relativeDir}/SHA256SUMS`, sumsFile);
-    }
     targets.push(target);
   }
 
   if (targets.length === 0) {
     throw new Error(`在 ${releaseDir} 下未找到版本 ${version} 的任何平台产物，请先执行 pnpm release:service 或 pnpm release:desktop`);
   }
+
+  // 为所有扁平版本资产生成单份统一 SHA256SUMS，使用实际 GitHub Release 资产名，便于直接 sha256sum -c 校验。
+  const unifiedSums = [...versionAssets]
+    .sort((a, b) => a.assetName.localeCompare(b.assetName))
+    .map(({ assetName, file }) => `${sha256(fs.readFileSync(file))}  ${assetName}\n`)
+    .join('');
+  const unifiedSumsFile = path.join(versionOut, 'SHA256SUMS');
+  fs.writeFileSync(unifiedSumsFile, unifiedSums, 'utf8');
+  versionAssets.push({ relative: 'SHA256SUMS', assetName: 'SHA256SUMS', file: unifiedSumsFile });
 
   // 合并已有远程 channels 指针与本次本地导出的渠道指针。
   const mergedChannels = loadExistingChannels(mergeChannelsDir);

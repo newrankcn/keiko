@@ -2,13 +2,13 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { isSea } from 'node:sea'
 import { getGatewayBaseUrl, isGatewayResponse } from '@keiko/protocol/gateway'
 import type { GatewayLaunchCommand, GatewayRestartIdentity, GatewayRestartInput, GatewayRestartOperation,
   GatewayRestartStatus, GatewayRuntimeMetadata, GatewayStatusResponse, KeikoUpdateActiveWorkSummary,
   KeikoUpdateProcess } from '@keiko/protocol/gateway'
 import { keikoFetch } from '@keiko/protocol/http'
+import { resolveGatewayDistPath } from './app-root.js'
 import { PENDING_RESTORE_FILE, readPendingBackupRestore } from './backup/backup-apply.js'
 import { redactSensitiveText } from './file-logger.js'
 import { assertGatewayCommandPermission } from './gateway-command.js'
@@ -181,7 +181,7 @@ async function resolveTarget(dataRoot: string, runtime: GatewayRuntimeMetadata, 
 }
 
 function workerCommand(dataRoot: string, id: string): GatewayLaunchCommand {
-  return { executable: process.execPath, args: [fs.realpathSync(fileURLToPath(new URL('../cli.js', import.meta.url))), '__gateway-restart', dataRoot, id] }
+  return { executable: process.execPath, args: [fs.realpathSync(resolveGatewayDistPath('cli.js')), '__gateway-restart', dataRoot, id] }
 }
 
 function log(task: WebUpdateTask, message: string): void {

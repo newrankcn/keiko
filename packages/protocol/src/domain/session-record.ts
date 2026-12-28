@@ -1,9 +1,15 @@
 import { RUN_EVENT_TYPES, type RunEventType } from './event.js'
 import { parseToolExecutionContext } from './tool-execution-context.js'
-import { classifyInput, parseCommandSpans } from './command.js'
+import { parseCommandSpans } from './command.js'
+import { assertContentReferenceCommand, parseContentReferences } from './content-reference.js'
 import { isPlanImplementationTarget } from './planning.js'
 import { parseSessionInputQueueState, parseSessionInputRecord, type SessionInputRecord } from './session-input.js'
 import { parseTaskGroupStateRecord, TASK_GROUP_STATE_RECORD_TYPE } from './todo.js'
+import {
+  CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE,
+  isSyntheticContextPrefixEntryId,
+  parseConversationContextAnchor,
+} from './conversation-context-anchor.js'
 
 /** 内置正文分类固定登记；外部 Custom 使用固定 Pi 类别，保留原始 JSON。 */
 export const CUSTOM_ENTRY_RECORD_TYPES = {
@@ -29,7 +35,8 @@ export const SESSION_INPUT_RECORD_TYPES = SESSION_INPUT_STATES.map((state) => `s
 export const TOOL_CONTEXT_RECORD_TYPES = ['tool.execution_context.definition', 'tool.execution_context.dispatch', 'tool.execution_context.authorization'] as const
 /** 物理分类与公开事件分类分开；内部记录不占 Run 序号。 */
 export type SessionRecordType = RunEventType | PiEntryRecordType | `session.input.${SessionInputRecord['state']}`
-  | 'session.input_queue' | 'session.idempotency' | typeof TASK_GROUP_STATE_RECORD_TYPE | typeof TOOL_CONTEXT_RECORD_TYPES[number]
+  | 'session.input_queue' | 'session.idempotency' | typeof TASK_GROUP_STATE_RECORD_TYPE
+  | typeof CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE | typeof TOOL_CONTEXT_RECORD_TYPES[number]
 
 /** 存储边界接收逻辑类别，并在同一正文快照上生成全部查询投影。 */
 export interface SessionRecordEnvelope {
@@ -67,6 +74,7 @@ export function sessionRecordMetadata(record: SessionRecordEnvelope): {
     dataId = data.keyHash as string
   } else if (record.type === 'session.idempotency') dataId = data.keyHash as string
   else if (record.type === TASK_GROUP_STATE_RECORD_TYPE) dataId = (data.group as { groupId: string }).groupId
+  else if (record.type === CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE) dataId = data.compactionEntryId as string
   else if (record.type === 'tool.execution_context' || isToolContextRecordType(record.type)) {
     type = `tool.execution_context.${data.phase}` as typeof TOOL_CONTEXT_RECORD_TYPES[number]
   } else if (record.type === 'message.committed') dataId = (data.messageCommit as { messageId: string }).messageId
@@ -96,16 +104,20 @@ export function assertSessionRecord(record: SessionRecordEnvelope): void {
   if (record.toolInvocationId != null && (!text(record.toolInvocationId) || !text(record.runId) || !text(record.sessionId))) fail('tool invocation envelope')
   if (record.type === 'pi.entry' || isPiEntryRecordType(record.type)) {
     if (!text(record.sessionId) || record.seq !== null || !text(data.id) ||
-        !(data.parentId === null || text(data.parentId)) || !(nativeTypes as readonly unknown[]).includes(data.type) || !text(data.timestamp) || !Number.isFinite(Date.parse(String(data.timestamp)))) fail('entry')
+        isSyntheticContextPrefixEntryId(data.id) ||
+        !(data.parentId === null || (text(data.parentId) && !isSyntheticContextPrefixEntryId(data.parentId))) ||
+        !(nativeTypes as readonly unknown[]).includes(data.type) || !text(data.timestamp) || !Number.isFinite(Date.parse(String(data.timestamp)))) fail('entry')
     if ((data.type === 'custom' || data.type === 'custom_message') && !text(data.customType)) fail('custom type')
     if (typeof data.customType === 'string' && Object.hasOwn(customKinds, data.customType) && customKinds[data.customType] !== data.type) fail('custom kind')
-    if (data.type === 'custom' && data.customType === 'keiko.host-message' && object(data.data) && data.data.commandSpans !== undefined) {
+    if (data.type === 'custom' && data.customType === 'keiko.host-message' && object(data.data) &&
+        (data.data.commandSpans !== undefined || data.data.references !== undefined)) {
       const payload = data.data
-      if (payload.role !== 'user' || typeof payload.content !== 'string' || payload.reference !== undefined) fail('command spans owner')
+      if (payload.role !== 'user' || typeof payload.content !== 'string' || payload.reference !== undefined) fail('inline content owner')
       try {
         const input = payload.content as string
-        classifyInput(input, parseCommandSpans(input, payload.commandSpans))
-      } catch { fail('command spans') }
+        const spans = parseCommandSpans(input, payload.commandSpans)
+        assertContentReferenceCommand(input, parseContentReferences(payload.references, input, spans), spans)
+      } catch { fail('command spans or content references') }
     }
     if (data.type === 'custom_message' && data.customType === 'keiko.user-input') {
       const details = data.details
@@ -121,6 +133,9 @@ export function assertSessionRecord(record: SessionRecordEnvelope): void {
   } else if (record.type === TASK_GROUP_STATE_RECORD_TYPE) {
     if (!text(record.sessionId) || record.seq !== null) fail('task group envelope')
     parseTaskGroupStateRecord(data)
+  } else if (record.type === CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE) {
+    if (!text(record.sessionId) || record.seq !== null) fail('context anchor envelope')
+    parseConversationContextAnchor(data)
   } else if (record.type === 'session.input' || isSessionInputRecordType(record.type) || record.type === 'session.input_queue') {
     if (!text(record.sessionId) || record.runId !== null || record.seq !== null) fail('input envelope')
     if (record.type === 'session.input_queue') parseSessionInputQueueState(data)

@@ -34,7 +34,7 @@ export function SettingsPage({ onAuthenticationRequired, onDisconnect }: {
   const activeTab = resolveSettingsTab(tab, hasPermission)
   const loadAgents = tab === activeTab && activeTab !== 'appearance' && activeTab !== 'notifications'
   const previousPath: unknown = location.state?.returnTo
-  const returnTo = typeof previousPath === 'string' && /^\/sessions\/[^/?#]+$/.test(previousPath)
+  const returnTo = typeof previousPath === 'string' && /^\/(?:sessions\/[^/?#]+|automations(?:\/(?:new|[^/?#]+(?:\/edit)?))?)$/.test(previousPath)
     ? previousPath : '/'
   const close = () => navigate(returnTo)
 

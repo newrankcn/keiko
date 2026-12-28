@@ -44,7 +44,7 @@
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /v1/permissions` | 返回 2 大分组与 20 项原子权限点定义目录（需 `role:manage`） |
+| `GET /v1/permissions` | 返回 2 大分组与 21 项原子权限点定义目录（需 `role:manage`） |
 | `GET /v1/roles` | 列出全部角色及绑定人数，`admin` 置顶（需 `role:manage` 或 `user:manage`） |
 | `GET /v1/roles/:roleId` | 查询单个角色详情并设置 `ETag`（需 `role:manage`） |
 | `POST /v1/roles` | 创建自定义角色（`{ id?, name, description?, permissions }`，需 `role:manage`） |
@@ -58,12 +58,14 @@
 | `POST /v1/users/:userId/revoke-sessions` | 递增 `token_version` 强制下线该用户全部设备（需 `user:manage`） |
 | `DELETE /v1/users/:userId` | 删除用户，保护最后一位活跃 `admin`（需 `user:manage`） |
 
-## 3. 原子权限点目录（20 项）
+## 3. 原子权限点目录（21 项）
 
 所有已认证用户默认具备工作台基础只读浏览能力（查看会话、对话、项目、工作树、Git 差异、智能体、技能与脱敏模型列表）；以下权限控制写操作、敏感读取与后台管理边界：
 
-- **工作台操作（10 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`channel:reply`、`project:write`、`file_manager:read`（高危）、`file_manager:write`（高危，包含上传与按版本覆盖文件）、`git:write`、`browser:view`、`browser:operate`（高危）
+- **工作台操作（11 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`channel:reply`、`project:write`、`file_manager:read`（高危）、`file_manager:write`（高危，包含上传与按版本覆盖文件）、`git:write`、`browser:view`、`browser:operate`（高危）、`automation:manage`（自动化规则管理，默认授予管理员，不开放给扩展）
 - **设置与系统管理（10 项）**：`agent:manage`、`provider:manage`（含查看明文 `apiKey`）、`mcp:manage`、`channel:manage`、`memory:manage`、`extension:manage`（高危）、`vault:manage`（高危）、`system:manage`（高危）、`user:manage`（高危）、`role:manage`（高危）
+
+`automation:manage` 仅对真实登录用户（`principal.kind === 'user'`）有效；应急 `gateway-token` 调用自动化接口统一返回 `403 AUTOMATION_REAL_USER_REQUIRED`。创建、编辑、启用与立即运行自动化同时要求 `chat:write`；当目标智能体处于免审批 `full` 模式时，派发与恢复均实时校验创建者的 `chat:full_access` 权限。
 
 `channel:reply` 和 `chat:write` 共同授权查看同步目标及将本轮回答同步到当前会话的一个渠道对端。管理员默认拥有，普通成员需要单独授予。该权限独立于 `channel:manage`，仅供 HTTP 入口使用。实际投递前重新验证操作者权限。
 

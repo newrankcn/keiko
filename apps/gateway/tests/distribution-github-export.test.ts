@@ -130,7 +130,11 @@ describe('GitHub Releases flat asset export', () => {
     const exportedManifest = fs.readFileSync(path.join(outputDir, 'version', 'manifest-linux-x64.json'))
     expect(sha256(exportedManifest)).toBe(manifestDigest)
     expect(fs.existsSync(path.join(outputDir, 'version', archiveName))).toBe(true)
-    expect(fs.existsSync(path.join(outputDir, 'version', 'SHA256SUMS-linux-x64'))).toBe(true)
+    expect(fs.existsSync(path.join(outputDir, 'version', 'SHA256SUMS-linux-x64'))).toBe(false)
+    const unifiedSums = fs.readFileSync(path.join(outputDir, 'version', 'SHA256SUMS'), 'utf8')
+    expect(unifiedSums).toBe(
+      `${archiveDigest}  ${archiveName}\n${manifestDigest}  manifest-linux-x64.json\n`,
+    )
 
     expect(fs.existsSync(path.join(outputDir, 'channels', 'channel-linux-x64-stable.json'))).toBe(true)
     expect(fs.existsSync(path.join(outputDir, 'channels', 'channel-darwin-arm64-beta.json'))).toBe(true)

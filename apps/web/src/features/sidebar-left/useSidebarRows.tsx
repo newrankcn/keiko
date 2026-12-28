@@ -9,7 +9,7 @@ import { IconButton } from '../../ui/icon-button.js'
 import { useRailSorting } from '../../ui/useRailSorting.js'
 import { notificationStore, type UnreadTerminalKind } from '../../models/notifications/notification-store.js'
 import { getSessionDisplayTitle, type SidebarPinnedSession } from '../../models/workspace/sidebar.js'
-import { getSessionChannelLabel } from '../../models/workspace/session-source.js'
+import { getSessionChannelLabel, getSessionSource } from '../../models/workspace/session-source.js'
 import { moveRailItem, toggleRailPin } from '../../models/workspace/rail-order.js'
 
 const PINNED_SESSIONS_SORT_GROUP = JSON.stringify(['sessions', 'pinned'])
@@ -97,7 +97,9 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
       toast.error(
         code === 'SESSION_BUSY'
           ? '当前会话仍有未结束的任务，请先等待任务结束或取消任务。'
-          : `删除会话失败: ${(error as Error).message}`,
+          : code === 'AUTOMATION_STATE_CONFLICT'
+            ? (error as Error).message
+            : `删除会话失败: ${(error as Error).message}`,
       )
     } finally {
       setIsDeleting(false)
@@ -202,33 +204,38 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
     )
   }
 
-  const renderSessionActions = (sess: Session, indicator: SessionIndicatorKind) => (
-    <div className="group/actions relative flex shrink-0 items-center [@media(hover:none)]:gap-0.5">
-      {renderSessionStatusIndicator(indicator)}
-      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity">
-        {renderPinButton('sessions', sess.id)}
-        <IconButton
-          aria-label="重命名会话"
-          size="icon-sm"
-          className="h-5 w-5 text-muted-foreground hover:text-foreground"
-          onClick={(event) => handleOpenRename(sess, event)}
-        >
-          <Pencil className="h-3 w-3" />
-        </IconButton>
-        <IconButton
-          aria-label="删除会话"
-          size="icon-sm"
-          className="h-5 w-5 text-muted-foreground hover:text-destructive"
-          onClick={(event) => {
-            event.stopPropagation()
-            setDeleteTarget(sess)
-          }}
-        >
-          <Trash2 className="h-3 w-3" />
-        </IconButton>
+  const renderSessionActions = (sess: Session, indicator: SessionIndicatorKind) => {
+    const isAutomation = getSessionSource(sess.sessionKey).isAutomation
+    return (
+      <div className="group/actions relative flex shrink-0 items-center [@media(hover:none)]:gap-0.5">
+        {renderSessionStatusIndicator(indicator)}
+        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity">
+          {renderPinButton('sessions', sess.id)}
+          {!isAutomation && (
+            <IconButton
+              aria-label="重命名会话"
+              size="icon-sm"
+              className="h-5 w-5 text-muted-foreground hover:text-foreground"
+              onClick={(event) => handleOpenRename(sess, event)}
+            >
+              <Pencil className="h-3 w-3" />
+            </IconButton>
+          )}
+          <IconButton
+            aria-label="删除会话"
+            size="icon-sm"
+            className="h-5 w-5 text-muted-foreground hover:text-destructive"
+            onClick={(event) => {
+              event.stopPropagation()
+              setDeleteTarget(sess)
+            }}
+          >
+            <Trash2 className="h-3 w-3" />
+          </IconButton>
+        </div>
       </div>
-    </div>
-  )
+    )
+  }
 
   const getSessionRowMeta = (sess: Session) => ({
     isSelected: currentSessionId === sess.id,

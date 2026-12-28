@@ -28,6 +28,41 @@ function enqueue(db: Database.Database, repository: SqliteSessionInputs, input: 
 }
 
 describe('SqliteSessionInputs.claimDebounced', () => {
+  it('同键改位置冲突；队列编辑、重新读取与送达核对完整行内引用', () => {
+    const { db, repository } = createRepository()
+    try {
+      const sessionId = 'session-1'
+      const input = '改成每天一次。再补一句。'
+      const first = { id: 'one', content: '执行频率', offset: 0 }
+      const second = { id: 'two', content: '失败重试', comment: '最多三次。', offset: 7 }
+      const add = (offset: number) => db.transaction(() => repository.enqueue(sessionId,
+        { input, references: [first, { ...second, offset }] }, 'same-key', 20, '2026-12-17T00:00:00.000Z'))()
+      const ref = add(7)
+      expect(add(7)).toBe(ref)
+      expect(() => add(0)).toThrow(expect.objectContaining({ code: 'IDEMPOTENCY_CONFLICT' }))
+      expect(() => db.transaction(() => repository.edit(sessionId, ref, 1, { input, references: [{ id: 'one', content: first.content }] }))())
+        .toThrow(expect.objectContaining({ code: 'INVALID_ARGUMENTS' }))
+      const revised = { input: ` ${input}`, references: [first, { ...second, offset: 8 }] }
+      db.transaction(() => repository.edit(sessionId, ref, 1, revised))()
+      expect(add(7)).toBe(ref)
+      const resumed = new SqliteSessionInputs(db)
+      expect(resumed.snapshot(sessionId).inputs).toMatchObject([{ ...revised, id: ref, revision: 2 }])
+      db.transaction(() => {
+        resumed.claim(ref, 2)
+        insertRunCreatedEvent(db, 'run-refs')
+        const createdAt = '2026-12-17T00:00:02.000Z'
+        const result = db.prepare(`INSERT INTO run_events(session_id,run_id,seq,type,data_id,timestamp,data)
+          VALUES (?, 'run-refs', 2, 'message.committed', 'msg-refs', ?, ?)`).run(sessionId, createdAt,
+          JSON.stringify({ inputRef: ref, messageCommit: { role: 'user', messageId: 'msg-refs' } }))
+        const message = { id: 'msg-refs', recordId: String(result.lastInsertRowid), runId: 'run-refs', sessionId, createdAt,
+          role: 'user' as const, content: revised.input, references: revised.references }
+        expect(() => resumed.consume(ref, { ...message, references: [first, second] }, message.recordId)).toThrow('正式消息与已认领输入不一致')
+        resumed.consume(ref, message, message.recordId)
+      })()
+      expect(resumed.get(ref, sessionId).record).toMatchObject({ state: 'delivered', input: null, references: [] })
+    } finally { db.close() }
+  })
+
   it('保留标签消息边界，恢复认领后原文、位置和幂等身份一致', () => {
     const { db, repository } = createRepository()
     try {

@@ -17,6 +17,8 @@ export interface NotificationAttentionItem {
   sessionId: string
   agentId: string
   runId: string
+  /** 若属于自动化专属会话，提供所属规则 ID 以聚合侧栏角标。 */
+  automationId?: string
   /** 会话显示标题；未命名会话为 null。 */
   sessionTitle: string | null
   /** 事件或状态更新时间（ISO 8601）。 */
@@ -35,6 +37,8 @@ export interface NotificationEventPayload {
   sessionId: string
   agentId: string
   runId: string
+  /** 若属于自动化专属会话，提供所属规则 ID。 */
+  automationId?: string
   sessionTitle: string | null
   timestamp: string
   /** 脱敏裁剪后的短摘要。 */

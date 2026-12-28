@@ -76,12 +76,15 @@ data / 行为说明：`202 Accepted`，返回 `{ run: { runId, sessionId, status
 
 可选 `attachmentIds` 引用同会话已上传图片，按列表顺序传入模型；input 允许纯图片或仅引用消息使用空字符串，正文、图片、引用至少一项非空。图片清单参与幂等判断，Run 与正式用户 Message 返回可选 `attachments` 元数据。上传、限额、模型能力和生命周期见[聊天图片 API](./attachments.md)。
 
-`references` 为有序 [ContentReference](./schemas.md#contentreference) 列表，每段包含 `id`、`content`，可选非空白 `comment`。每条消息最多 10 段，原文和批注共用单段 32 KiB、合计 64 KiB 的 UTF-8 字节限额。原始 `input` 与引用分开保存；模型在指令与技能展开后收到引用资料和用户批注，不扩大操作授权。正文为独立 `/new`、`/compact`、`/plan` 时不能附引用，`/plan <需求>` 与显式技能任务可附引用；引用和批注内部的命令文字不触发控制行为。
+`references` 为有序 [ContentReference](./schemas.md#contentreference) 列表，每段包含 `id`、`content`，可选非空白 `comment`。Gateway 声明 `inline-references` 时，可为每段提供 `offset`，相对于未经裁剪的 `input` 按 UTF-16 计数。位置与正文一起回显，不送入模型。每条消息最多 10 段，原文和批注共用单段 32 KiB、合计 64 KiB 的 UTF-8 字节限额。原始 `input` 与引用分开保存；模型在指令与技能展开后收到引用资料和用户批注，不扩大操作授权。正文为独立 `/new`、`/compact`、`/plan` 时不能附引用，`/plan <需求>` 与显式技能任务可附引用；引用和批注内部的命令文字不触发控制行为。
 
 ```json
 {
-  "input": "请根据批注调整方案",
-  "references": [{ "id": "ref_1", "content": "根据服务商与模型 ID 匹配内置规格。", "comment": "请补充未匹配时的处理。" }]
+  "input": "改成每天一次。再补一句。",
+  "references": [
+    { "id": "ref_1", "content": "执行频率", "offset": 0 },
+    { "id": "ref_2", "content": "失败重试", "comment": "最多三次。", "offset": 7 }
+  ]
 }
 ```
 
@@ -93,7 +96,7 @@ Run 查询返回 `run.references`，消息和 `/conversation` 返回 `Message.re
 
 Agent 配置的 `workspace` 支持 `~/...` 并由 Gateway 展开；显式目录不代为创建，运行期间删除的自动目录也不在请求处理中重建。项目、文件夹和默认目录可位于任意磁盘，不设置宿主目录白名单。Auto access 选择当前 `<dataRoot>/workspace` 真实子树内的目录时，只有所选目录获得宿主数据排除例外，其他宿主数据仍不可访问。`folder.path` 仍须传入绝对路径，Full access 保持原有权限语义。
 
-Run 创建按 `(sessionId, Idempotency-Key)` 在当前 Gateway Runtime 内存中合并请求：原文、命令位置、附件顺序、引用 ID/原文/顺序和来源相同则返回原 Run 的当前句柄，不重新执行；同键不同载荷返回 `409 IDEMPOTENCY_CONFLICT`。并发相同提交共享创建结果，失败的创建不保留缓存；成功提交从受理成功起保留 1 小时，全 Runtime 最多保留 1000 条，超过容量按成功受理顺序淘汰，在途请求不淘汰。会话偏好变化不改变已有幂等提交；恢复则读取当前 Session 偏好和依赖配置。
+Run 创建按 `(sessionId, Idempotency-Key)` 在当前 Gateway Runtime 内存中合并请求：原文、命令位置、附件顺序、引用 ID/原文/批注/位置/顺序和来源相同则返回原 Run 的当前句柄，不重新执行；同键不同载荷返回 `409 IDEMPOTENCY_CONFLICT`。并发相同提交共享创建结果，失败的创建不保留缓存；成功提交从受理成功起保留 1 小时，全 Runtime 最多保留 1000 条，超过容量按成功受理顺序淘汰，在途请求不淘汰。会话偏好变化不改变已有幂等提交；恢复则读取当前 Session 偏好和依赖配置。
 
 创建幂等键不写入数据库或事件。Gateway 重启、缓存过期或容量淘汰后，原键可能创建新的 Run；结果未知时应先查询会话对话核对事实。同 Session 单活跃约束继续由数据库保证。渠道消息另以持久入站身份排重，Run 与入站绑定同事务提交，重启后通过入站记录的 `run_id` 恢复，不依赖创建请求缓存。编辑和继续的操作键仍保存在 `run.reopened` 事件中。
 
@@ -119,7 +122,7 @@ Extension 编辑与继续分别调用 `keiko.runs.edit`、`keiko.runs.continue`�
 
 目标不是最后一轮、未结束或来源不符时返回 `409 MESSAGE_EDIT_CONFLICT`；旧执行器尚未退出、已有活动任务或待处理渠道输入时返回 `409 WORKSPACE_BUSY`，主会话路由已切换时返回 `409 SESSION_ROUTE_CHANGED`。参数错误返回 `400 INVALID_ARGUMENTS`，最近一次同操作键对应不同正文、命令位置、附件或引用时返回 `409 IDEMPOTENCY_CONFLICT`。本次重新生成读取当前 Session 的模型、思考等级、目录、权限和模式，以及当前 Agent 配置。原文引用或文件不可用时拒绝编辑，不猜测上下文。
 
-Web 在可发送本地会话的最后一轮结束后提供“编辑消息”，支持取消、保存并重新发送、Escape 取消及 Ctrl/Cmd+Enter 提交；请求失败保留草稿，提交期间阻止重复操作。省略 `attachmentIds` 保留原图，显式数组替换有序清单，空数组清除图片；可复用同会话的任意合法 ready 图片；旧文件仍随 Session 保留。正文、图片、引用至少一项非空。`references` 省略保留原引用，数组替换有序清单，空数组清除；Web 编辑区可查看和移除引用，取消编辑不修改正式消息。引用、正文和标签位置在同一编辑事务中更新；`commandSpans` 显式数组替换，空数组清除。省略时仅在正文未改变的情况下保留原位置；旧客户端改写带标签的正文而不提交位置时返回 `400 INVALID_ARGUMENTS`。对话与历史接口只返回修改后的内容，不提供旧版本或已替换 Run 列表。
+Web 在可发送本地会话的最后一轮结束后提供“编辑消息”，支持取消、保存并重新发送、Escape 取消及 Ctrl/Cmd+Enter 提交；请求失败保留草稿，提交期间阻止重复操作。省略 `attachmentIds` 保留原图，显式数组替换有序清单，空数组清除图片；可复用同会话的任意合法 ready 图片；旧文件仍随 Session 保留。正文、图片、引用至少一项非空。`references` 显式数组替换，空数组清除；省略时只可沿用无位置的旧引用，或在正文不变时沿用已有位置。改写带行内引用的正文必须同时提交更新后的完整位置或 `[]`，不能降级为无位置的非空列表。即使正文不变也要与新的命令范围一起校验。Web 编辑区可查看原文、修改批注和移除引用，取消编辑不修改正式消息。引用、正文和标签位置在同一编辑事务中更新；`commandSpans` 显式数组替换，空数组清除。省略时仅在正文未改变的情况下保留原位置；旧客户端改写带标签的正文而不提交位置时返回 `400 INVALID_ARGUMENTS`。对话与历史接口只返回修改后的内容，不提供旧版本或已替换 Run 列表。
 
 ### 异常重试与继续对话
 

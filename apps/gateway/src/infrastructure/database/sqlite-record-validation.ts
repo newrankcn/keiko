@@ -1,7 +1,18 @@
 import { stringifyStorageJson } from './sqlite-value-validation.js'
 import { isDeepStrictEqual } from 'node:util'
 import type Database from 'better-sqlite3'
-import { PI_ENTRY_RECORD_TYPES, isPiEntryRecordType, isToolContextRecordType, sessionRecordMetadata, assertSessionRecord, conversationRecordId, type ConversationEntry, type SessionRecordEnvelope } from '@keiko/protocol'
+import {
+  CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE,
+  PI_ENTRY_RECORD_TYPES,
+  assertSessionRecord,
+  conversationRecordId,
+  isPiEntryRecordType,
+  isToolContextRecordType,
+  parseConversationContextAnchor,
+  sessionRecordMetadata,
+  type ConversationEntry,
+  type SessionRecordEnvelope,
+} from '@keiko/protocol'
 
 /** 在写入所属的同步事务内核验归属与 JSON 引用；更新时传入稳定行 ID，禁止父链指向后续记录。 */
 export function assertStoredRecord(db: Database.Database, record: SessionRecordEnvelope, sourceRef?: string): void {
@@ -51,6 +62,22 @@ export function assertStoredRecord(db: Database.Database, record: SessionRecordE
           typeof payload.role !== 'string' || payload.role !== entryRole(body.entry)) {
         throw consistencyError('Host message has an invalid alias or role')
       }
+    }
+  }
+  if (record.type === CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE) {
+    const anchor = parseConversationContextAnchor(data)
+    const compactionRow = db.prepare(`SELECT CAST(id AS TEXT) AS id, data FROM run_events
+      WHERE session_id = ? AND type = 'pi.compaction' AND entry_id = ? LIMIT 1`)
+      .get(record.sessionId, anchor.compactionEntryId) as { id: string; data: string } | undefined
+    if (!compactionRow) throw consistencyError('Context anchor has no matching compaction Entry')
+    const compactionData = object(JSON.parse(compactionRow.data))
+    if (compactionData.firstKeptEntryId !== anchor.firstKeptEntryId) {
+      throw consistencyError('Context anchor boundary differs from compaction Entry')
+    }
+    if (anchor.firstKeptEntryId !== anchor.compactionEntryId && !db.prepare(`SELECT 1 FROM run_events
+      WHERE session_id = ? AND entry_id IS NOT NULL AND entry_id = ? AND id < CAST(? AS INTEGER) LIMIT 1`)
+      .get(record.sessionId, anchor.firstKeptEntryId, compactionRow.id)) {
+      throw consistencyError('Context anchor firstKeptEntryId is invalid')
     }
   }
   if (record.type === 'session.idempotency' && !db.prepare('SELECT 1 FROM sessions WHERE id = ?').get(data.targetSessionId)) {
@@ -118,15 +145,21 @@ export function deleteConversationEntries(db: Database.Database, sessionId: stri
     .all(sessionId, JSON.stringify(sourceRefs)) as { id: string; entryId: string }[]
   if (rows.length !== removed.size) throw consistencyError('Conversation Entry to delete is missing')
   const entryIds = new Set(rows.map((row) => row.entryId))
+  let minRemovedId = conversationRecordId(rows[0]!.id)
+  for (let index = 1; index < rows.length; index += 1) {
+    const candidate = conversationRecordId(rows[index]!.id)
+    if (candidate < minRemovedId) minRemovedId = candidate
+  }
   const types = [...PI_ENTRY_RECORD_TYPES, 'run.created', 'tool.started', 'tool.finished', 'message.committed']
+  // 写入事务保证全部正向/父链引用只指向更早行 ID，因此只需核对 minRemovedId 之后的后续记录。
   const query = db.prepare(`SELECT CAST(id AS TEXT) AS id,
     json_extract(data, '$.inputSourceRef') AS inputRef, json_extract(data, '$.resultSourceRef') AS resultRef,
     json_extract(data, '$.messageCommit.sourceRef') AS messageRef, json_extract(data, '$.data.reference') AS aliasRef,
     parent_entry_id AS parentId, json_extract(data, '$.targetId') AS targetId,
     json_extract(data, '$.firstKeptEntryId') AS keptId, json_extract(data, '$.fromId') AS fromId
-    FROM run_events WHERE session_id = ? AND type = ?`)
+    FROM run_events WHERE session_id = ? AND type = ? AND id > ?`)
   for (const type of types) {
-    for (const row of query.iterate(sessionId, type) as Iterable<Record<string, string | null>>) {
+    for (const row of query.iterate(sessionId, type, minRemovedId) as Iterable<Record<string, string | null>>) {
       if (removed.has(row.id!)) continue
       if (['inputRef', 'resultRef', 'messageRef', 'aliasRef'].some((key) => row[key] != null && removed.has(row[key]!)) ||
           ['parentId', 'targetId', 'keptId', 'fromId'].some((key) => row[key] != null && entryIds.has(row[key]!))) {
@@ -134,6 +167,10 @@ export function deleteConversationEntries(db: Database.Database, sessionId: stri
       }
     }
   }
+  // 绑定到被删 compaction Entry 的派生上下文锚点同事务级联清理，避免遗留孤立锚点。
+  db.prepare(`DELETE FROM run_events
+    WHERE session_id = ? AND type = ? AND data_id IN (SELECT value FROM json_each(?))`)
+    .run(sessionId, CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE, JSON.stringify([...entryIds]))
   db.prepare('DELETE FROM run_events WHERE session_id = ? AND id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))')
     .run(sessionId, JSON.stringify(sourceRefs))
 }

@@ -10,6 +10,7 @@ export const IDLE_CONVERSATION = {
   isLoading: false,
   isRefreshing: false,
   isLoadingHistory: false,
+  isLoadingNewer: false,
   error: null as string | null,
   inputQueue: null as SessionInputSnapshot | null,
   inputQueueError: null as string | null,
@@ -43,6 +44,8 @@ const DEFAULT_RETRY_BACKOFF_MS = [1000, 2000, 3000, 5000] as const
 export interface ConversationModelOptions {
   /** 仅用于确定性测试覆盖首屏瞬态断连重试退避序列。 */
   retryBackoffMs?: readonly number[]
+  /** 按指定 runId 锚定历史分页窗口，供自动化日志「查看本次执行」直达原轮次。 */
+  anchorRunId?: string | null
 }
 
 /** 判断拉取对话快照的失败是否属于服务重启、更新切换或短暂断网导致的可自动重试瞬态错误。 */
@@ -79,6 +82,7 @@ export function createConversationModel(
   }
   const setIsRefreshing = (isRefreshing: boolean) => set({ isRefreshing })
   const setIsLoadingHistory = (isLoadingHistory: boolean) => set({ isLoadingHistory })
+  const setIsLoadingNewer = (isLoadingNewer: boolean) => set({ isLoadingNewer })
   const setError = (error: string | null) => set({ error })
   const requests = new AbortController()
   let disposed = false
@@ -90,6 +94,8 @@ export function createConversationModel(
   let retryAttempt = 0
   let scheduledRefreshMode: 'full' | 'incremental' | null = null
   let historyLoading = false
+  let newerLoading = false
+  let activeAnchorRunId: string | null = modelOptions?.anchorRunId ?? null
   let initialSnapshotApplied = false
   let reconnecting = false
   let statisticsReplayThrough: bigint | null = null
@@ -184,7 +190,7 @@ export function createConversationModel(
           observedQueueLatestRunId = snapshot.inputQueue.latestRunId
         }
         const currentActiveRunId = appStore.getState().activeRun?.id ?? null
-        if (snapshot.activeRunId !== currentActiveRunId) {
+        if (appStore.getState().conversationIsLatestPage && snapshot.activeRunId !== currentActiveRunId) {
           scheduleRefresh(false)
         }
       },
@@ -194,10 +200,12 @@ export function createConversationModel(
         const state = appStore.getState()
         const knownRun = state.conversationSessionId === selectedId &&
           state.conversationRuns.some((view) => view.run.id === event.runId)
+        // 查看历史定位窗口时屏蔽非窗口内新轮次的尾部追加与自动刷新，避免跳回最新页。
+        if (!state.conversationIsLatestPage && !knownRun) return
         batcher.push(event)
         observeStatisticsEvent(event)
-        if ((!knownRun && event.type !== 'model.request_finished') || STRUCTURAL_OR_TERMINAL_EVENTS.has(event.type)) {
-          scheduleRefresh(true)
+        if ((!knownRun && event.type !== 'model.request_finished') || (state.conversationIsLatestPage && STRUCTURAL_OR_TERMINAL_EVENTS.has(event.type)) || (knownRun && STRUCTURAL_OR_TERMINAL_EVENTS.has(event.type))) {
+          if (state.conversationIsLatestPage) scheduleRefresh(true)
         }
       },
       onInputs: (queue) => {
@@ -280,10 +288,12 @@ export function createConversationModel(
           buffer ??= []
           const stateBefore = appStore.getState()
           const hasExistingRuns = stateBefore.conversationSessionId === selectedId && stateBefore.conversationRuns.length > 0
-          const useIncremental = mode === 'incremental' && hasExistingRuns
+          const anchorId = activeAnchorRunId
+          const useIncremental = !anchorId && mode === 'incremental' && hasExistingRuns && stateBefore.conversationIsLatestPage
           const startedAt = performance.now()
           let snapshot = await getConversation(selectedId, {
             ...statisticsOption(),
+            ...(anchorId ? { anchorRunId: anchorId } : {}),
             ...(useIncremental ? { limit: INCREMENTAL_SNAPSHOT_LIMIT } : {}),
           }, requests.signal)
           if (!isCurrent()) return
@@ -300,7 +310,12 @@ export function createConversationModel(
             }
           }
           batcher.flush()
-          appStore.getState().applyConversationSnapshot(snapshot, buffer ?? [])
+          appStore.getState().applyConversationSnapshot(
+            snapshot,
+            buffer ?? [],
+            anchorId ? 'replace' : false,
+          )
+          if (anchorId) activeAnchorRunId = null
           if (!initialSnapshotApplied) {
             initialSnapshotApplied = true
             statistics.seed(startedAt)
@@ -366,7 +381,7 @@ export function createConversationModel(
     try {
       const snapshot = await getConversation(selectedId, { ...statisticsOption(), before: cursor }, requests.signal)
       if (!isCurrent() || appStore.getState().conversationCursor !== cursor) return
-      appStore.getState().applyConversationSnapshot(snapshot, [], true)
+      appStore.getState().applyConversationSnapshot(snapshot, [], 'prepend')
       setError(null)
     } catch (cause) {
       if (isCurrent()) setError(`加载历史失败：${(cause as Error).message}`)
@@ -375,6 +390,34 @@ export function createConversationModel(
       historyLoading = false
       if (isCurrent()) setIsLoadingHistory(false)
     }
+  }
+
+  const loadNewer = async () => {
+    const prevCursor = appStore.getState().conversationPrevCursor
+    if (!isCurrent() || newerLoading || !prevCursor) return
+    newerLoading = true
+    setIsLoadingNewer(true)
+    try {
+      const snapshot = await getConversation(selectedId, { ...statisticsOption(), after: prevCursor }, requests.signal)
+      if (!isCurrent() || appStore.getState().conversationPrevCursor !== prevCursor) return
+      appStore.getState().applyConversationSnapshot(snapshot, [], 'append')
+      setError(null)
+    } catch (cause) {
+      if (isCurrent()) setError(`加载更新记录失败：${(cause as Error).message}`)
+      throw cause
+    } finally {
+      newerLoading = false
+      if (isCurrent()) setIsLoadingNewer(false)
+    }
+  }
+
+  const jumpToLatest = async () => {
+    activeAnchorRunId = null
+    if (!isCurrent()) return
+    const snapshot = await getConversation(selectedId, statisticsOption(), requests.signal)
+    if (!isCurrent()) return
+    appStore.getState().applyConversationSnapshot(snapshot, [], 'replace')
+    setError(null)
   }
 
   function close() {
@@ -399,6 +442,8 @@ export function createConversationModel(
       return refreshSnapshot(options)
     },
     loadOlder,
+    loadNewer,
+    jumpToLatest,
     acceptInputSnapshot,
     getSnapshot: () => status,
     subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener) },

@@ -3,6 +3,9 @@ import Database from 'better-sqlite3'
 import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE,
+  CONVERSATION_CONTEXT_ANCESTOR_TYPE,
+  CONVERSATION_CONTEXT_PREFIX_ID_PREFIX,
   buildChannelSessionKey,
   buildKeikoSessionKey,
   DEFAULT_AGENT_LIMITS,
@@ -123,7 +126,7 @@ function createMemoryStoreFixture() {
   })
   facade.installChannelRunAdmission(async () => undefined)
 
-  return { agentDb, facade, content }
+  return { agentDb, facade, content, entries }
 }
 
 async function commitNativeAssistantToolCall(params: {
@@ -625,5 +628,286 @@ describe('Agent 库查询索引迁移与长会话存储优化', () => {
     const page3 = await facade.getConversationSnapshot(session.id, page2!.nextCursor!, 2)
     expect(page3!.runs.map((item) => item.run.id)).toEqual(['run-1'])
     expect(page3!.nextCursor).toBeNull()
+  })
+
+  it('长会话基于 conversation.context_anchor 实现 O(K) 有界窗口截断，拒绝伪造前缀落库', async () => {
+    const { agentDb, facade, content, entries } = createMemoryStoreFixture()
+    const session = await createTestSession(facade, 'sess-windowed-long')
+    const run1 = await createRun(facade, session, 'run-1', '2026-01-01T00:01:00.000Z', 'start', agentDb)
+    const usage = {
+      input: 800,
+      output: 120,
+      cacheRead: 200,
+      cacheWrite: 50,
+      totalTokens: 1170,
+      cost: { input: 0.01, output: 0.01, cacheRead: 0.001, cacheWrite: 0.001, total: 0.022 },
+    }
+
+    // 写入 600 条历史 Entry（模拟大量旧轮次），再追加模型/思考/codemode-store 与安全压缩检查点
+    const m1 = await content.open(session, '/agent', run1.id)
+    m1.appendMessage({ role: 'system', content: 'System prompt v1', timestamp: 1000 })
+    m1.appendModelChange('openai', 'gpt-5')
+    m1.appendThinkingLevelChange('high')
+    m1.appendCustomEntry('codemode-store', { set: { token: 'alive-before-compact', oldKey: 'gone' }, delete: [] })
+    m1.appendCustomEntry('codemode-store', { set: {}, delete: ['oldKey'] })
+    for (let i = 0; i < 600; i += 1) {
+      m1.appendMessage({ role: 'user', content: `old user turn ${i}`, timestamp: 1001 + i })
+    }
+    const keptUserId = m1.appendMessage({ role: 'user', content: 'kept recent prompt', timestamp: 5000 })
+    const keptAssistantId = m1.appendMessage({
+      role: 'assistant',
+      content: [{ type: 'text', text: 'kept recent reply' }],
+      api: 'openai-responses',
+      provider: 'openai',
+      model: 'gpt-5',
+      usage,
+      stopReason: 'stop',
+      timestamp: 5001,
+    })
+    const compactionId = m1.appendCompaction('Compacted 600 old turns', keptUserId, 90000)
+    content.transaction('main', () => {
+      content.flush(session, true)
+    })
+    content.detach(session.id)
+
+    // 锚点已同事务落盘在 run_events
+    const anchorCount = agentDb.prepare(
+      'SELECT COUNT(*) FROM run_events WHERE session_id = ? AND type = ? AND data_id = ?',
+    ).pluck().get(session.id, CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE, compactionId)
+    expect(anchorCount).toBe(1)
+
+    // 新 Run 启动冷读（清空缓存验证 SQLite 早停查询本身严格 O(K)）
+    content.invalidateSession(session.id)
+    const window = entries.readContextWindow(session, 'run-next')
+    expect(window.truncated).toBe(true)
+    expect(window.entries.map((item) => item.entry.id)).toEqual([keptUserId, keptAssistantId, compactionId])
+    expect(window.entries.some((item) => item.entry.customType === CONVERSATION_CONTEXT_ANCESTOR_TYPE)).toBe(false)
+    expect(window.prefixEntries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'model_change', provider: 'openai', modelId: 'gpt-5' }),
+      expect.objectContaining({ kind: 'thinking_level_change', thinkingLevel: 'high' }),
+      expect.objectContaining({ kind: 'codemode_store', set: { token: 'alive-before-compact' } }),
+    ]))
+
+    // 校验核心点查命中既有索引
+    const anchorPlan = agentDb.prepare(
+      'EXPLAIN QUERY PLAN SELECT data FROM run_events WHERE session_id = ? AND type = ? AND data_id = ? ORDER BY id DESC LIMIT 1',
+    ).all(session.id, CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE, compactionId) as { detail: string }[]
+    expect(anchorPlan.some((row) => row.detail.includes('idx_run_events_data_record'))).toBe(true)
+
+    // 校验存储层拒绝合成前缀 ID 与旧祖先占位落库
+    expect(() => entries.transaction('main', () => {
+      entries.append(session, run1.id, [{
+        id: `${CONVERSATION_CONTEXT_PREFIX_ID_PREFIX}0`,
+        parentId: compactionId,
+        type: 'custom',
+        customType: 'keiko.run',
+        timestamp: '2026-01-01T00:02:00.000Z',
+        data: { runId: run1.id },
+      }])
+    })).toThrow(/cannot be persisted/)
+    expect(() => entries.transaction('main', () => {
+      entries.append(session, run1.id, [{
+        id: 'fake-ancestor-1',
+        parentId: compactionId,
+        type: 'custom',
+        customType: CONVERSATION_CONTEXT_ANCESTOR_TYPE,
+        timestamp: '2026-01-01T00:02:00.000Z',
+      }])
+    })).toThrow(/cannot be persisted/)
+  })
+
+  it('原生支持多分支独立压缩窗口隔离、根节点空窗口与按需分支区间读取', async () => {
+    const { agentDb, facade, content, entries } = createMemoryStoreFixture()
+    const session = await createTestSession(facade, 'sess-branches')
+    const run1 = await createRun(facade, session, 'run-1', '2026-01-01T00:01:00.000Z', 'root prompt', agentDb)
+    const rootEntry = entries.read(session, { latest: true })[0]!.entry
+
+    // 构造共同分叉点，再分叉出 Branch A（openai + anchor A）和 Branch B（anthropic + anchor B）
+    const ts = '2026-01-01T00:01:10.000Z'
+    entries.transaction('main', () => {
+      entries.append(session, run1.id, [
+        { id: 'sys-root', parentId: rootEntry.id, type: 'message', timestamp: ts, message: { role: 'system', content: 'Root Sys', timestamp: 1 } },
+        { id: 'fork-point', parentId: 'sys-root', type: 'message', timestamp: ts, message: { role: 'user', content: 'fork point', timestamp: 2 } },
+        // Branch A
+        { id: 'a-model', parentId: 'fork-point', type: 'model_change', timestamp: ts, provider: 'openai', modelId: 'gpt-5' },
+        { id: 'a-old', parentId: 'a-model', type: 'message', timestamp: ts, message: { role: 'user', content: 'branch A old', timestamp: 3 } },
+        { id: 'a-kept', parentId: 'a-old', type: 'message', timestamp: ts, message: { role: 'user', content: 'branch A kept', timestamp: 4 } },
+        {
+          id: 'a-compact', parentId: 'a-kept', type: 'compaction', timestamp: ts,
+          summary: 'Branch A summary', firstKeptEntryId: 'a-kept', tokensBefore: 5000,
+          systemMessage: { role: 'system', content: 'Sys A', timestamp: 5 },
+        },
+        { id: 'a-leaf', parentId: 'a-compact', type: 'message', timestamp: ts, message: { role: 'user', content: 'branch A leaf', timestamp: 6 } },
+        // Branch B（在 SQLite 行 ID 上更晚，但父链独立于 Branch A）
+        { id: 'b-model', parentId: 'fork-point', type: 'model_change', timestamp: ts, provider: 'anthropic', modelId: 'claude-4' },
+        { id: 'b-old', parentId: 'b-model', type: 'message', timestamp: ts, message: { role: 'user', content: 'branch B old', timestamp: 7 } },
+        { id: 'b-kept', parentId: 'b-old', type: 'message', timestamp: ts, message: { role: 'user', content: 'branch B kept', timestamp: 8 } },
+        {
+          id: 'b-compact', parentId: 'b-kept', type: 'compaction', timestamp: ts,
+          summary: 'Branch B summary', firstKeptEntryId: 'b-kept', tokensBefore: 6000,
+          systemMessage: { role: 'system', content: 'Sys B', timestamp: 9 },
+        },
+        { id: 'b-leaf', parentId: 'b-compact', type: 'message', timestamp: ts, message: { role: 'user', content: 'branch B leaf', timestamp: 10 } },
+      ])
+      entries.saveContextAnchor(session, run1.id, {
+        version: 1,
+        compactionEntryId: 'a-compact',
+        firstKeptEntryId: 'a-kept',
+        prefixEntries: [{ kind: 'model_change', timestamp: ts, provider: 'openai', modelId: 'gpt-5' }],
+      })
+      entries.saveContextAnchor(session, run1.id, {
+        version: 1,
+        compactionEntryId: 'b-compact',
+        firstKeptEntryId: 'b-kept',
+        prefixEntries: [{ kind: 'model_change', timestamp: ts, provider: 'anthropic', modelId: 'claude-4' }],
+      })
+    })
+
+    // 1. 分别读取 Branch A 与 Branch B：各自严格隔离、不互串
+    const winA = entries.readContextWindow(session, 'run-next', { leafEntryId: 'a-leaf' })
+    expect(winA.truncated).toBe(true)
+    expect(winA.entries.map((item) => item.entry.id)).toEqual(['a-kept', 'a-compact', 'a-leaf'])
+    expect(winA.prefixEntries).toEqual([{ kind: 'model_change', timestamp: ts, provider: 'openai', modelId: 'gpt-5' }])
+
+    const winB = entries.readContextWindow(session, 'run-next', { leafEntryId: 'b-leaf' })
+    expect(winB.truncated).toBe(true)
+    expect(winB.entries.map((item) => item.entry.id)).toEqual(['b-kept', 'b-compact', 'b-leaf'])
+    expect(winB.prefixEntries).toEqual([{ kind: 'model_change', timestamp: ts, provider: 'anthropic', modelId: 'claude-4' }])
+
+    // 2. 显式切到根节点 null 返回空窗口
+    const winRoot = entries.readContextWindow(session, 'run-next', { leafEntryId: null })
+    expect(winRoot.entries).toEqual([])
+    expect(winRoot.leafEntryId).toBeNull()
+
+    // 3. readBranchRange 仅读取 b-leaf 到 fork-point（不含）之间的分支区间
+    const range = entries.readBranchRange(session, 'b-leaf', 'fork-point')
+    expect(range.map((item) => item.entry.id)).toEqual(['b-model', 'b-old', 'b-kept', 'b-compact', 'b-leaf'])
+
+    // 4. 通过 PiConversationStore.open 指定分支叶子可独立装配对应模型上下文
+    const managerA = await content.open(session, '/agent', 'run-next', { leafEntryId: 'a-leaf' })
+    expect(managerA.buildSessionContext().model).toEqual({ provider: 'openai', modelId: 'gpt-5' })
+    content.detach(session.id)
+    const managerB = await content.open(session, '/agent', 'run-next', { leafEntryId: 'b-leaf' })
+    expect(managerB.buildSessionContext().model).toEqual({ provider: 'anthropic', modelId: 'claude-4' })
+    content.detach(session.id)
+  })
+
+  it('当前 Run 中途压缩后重启恢复自动回退到更早安全锚点，且兼容存量无锚点老压缩点', async () => {
+    const { agentDb, facade, entries } = createMemoryStoreFixture()
+    const session = await createTestSession(facade, 'sess-recovery-boundary')
+    const ts = '2026-01-01T00:01:00.000Z'
+    const run1 = await createRun(facade, session, 'run-1', ts, 'first', agentDb)
+    await facade.transitionRunStatus({
+      runId: run1.id,
+      fromStatuses: ['running'],
+      toStatus: 'completed',
+      event: { runId: run1.id, seq: 0, type: 'run.completed', timestamp: ts, data: { result: 'r1' } },
+    })
+    const rootId = entries.read(session, { latest: true })[0]!.entry.id
+
+    // run-1 留下老压缩点 c0（故意不写 anchor，验证存量无锚点骨架折叠兼容）
+    entries.transaction('main', () => {
+      entries.append(session, run1.id, [
+        { id: 'r1-think', parentId: rootId, type: 'thinking_level_change', timestamp: ts, thinkingLevel: 'low' },
+        { id: 'r1-old', parentId: 'r1-think', type: 'message', timestamp: ts, message: { role: 'user', content: 'old body', timestamp: 1 } },
+        { id: 'r1-kept', parentId: 'r1-old', type: 'message', timestamp: ts, message: { role: 'user', content: 'r1 kept', timestamp: 2 } },
+        {
+          id: 'c0', parentId: 'r1-kept', type: 'compaction', timestamp: ts,
+          summary: 'legacy compaction without anchor', firstKeptEntryId: 'r1-kept', tokensBefore: 3000,
+          systemMessage: { role: 'system', content: 'Sys 0', timestamp: 3 },
+        },
+      ])
+    })
+
+    // run-2 开始后中途又触发压缩 c1（带 anchor，但 c1.firstKept 晚于 run-2 起始标记）
+    const run2 = await createRun(facade, session, 'run-2', '2026-01-01T00:02:00.000Z', 'second', agentDb)
+    const run2HostId = entries.read(session, { latest: true })[0]!.entry.id
+    entries.transaction('main', () => {
+      entries.append(session, run2.id, [
+        { id: 'r2-marker', parentId: run2HostId, type: 'custom', customType: 'keiko.run', timestamp: ts, data: { runId: run2.id } },
+        { id: 'r2-think', parentId: 'r2-marker', type: 'thinking_level_change', timestamp: ts, thinkingLevel: 'high' },
+        { id: 'r2-kept', parentId: 'r2-think', type: 'message', timestamp: ts, message: { role: 'user', content: 'r2 kept', timestamp: 4 } },
+        {
+          id: 'c1', parentId: 'r2-kept', type: 'compaction', timestamp: ts,
+          summary: 'mid-run compaction', firstKeptEntryId: 'r2-kept', tokensBefore: 8000,
+          systemMessage: { role: 'system', content: 'Sys 1', timestamp: 5 },
+        },
+      ])
+      entries.saveContextAnchor(session, run2.id, {
+        version: 1,
+        compactionEntryId: 'c1',
+        firstKeptEntryId: 'r2-kept',
+        prefixEntries: [
+          { kind: 'thinking_level_change', timestamp: ts, thinkingLevel: 'high' },
+          { kind: 'run_marker', timestamp: ts, runId: run2.id },
+        ],
+      })
+    })
+
+    // 恢复 run-2：不能截断在 c1（会丢 run2HostId/r2-marker），应自动回退到 c0 并通过骨架折叠恢复 r1-think
+    const recoveryWindow = entries.readContextWindow(session, run2.id)
+    expect(recoveryWindow.truncated).toBe(true)
+    expect(recoveryWindow.entries[0]?.entry.id).toBe('r1-kept')
+    expect(recoveryWindow.entries.some((item) => item.entry.id === 'r2-marker')).toBe(true)
+    expect(recoveryWindow.prefixEntries).toEqual([
+      expect.objectContaining({ kind: 'thinking_level_change', thinkingLevel: 'low' }),
+    ])
+    // 确认存量兼容纯只读，没有隐式写库
+    expect(agentDb.prepare(
+      'SELECT COUNT(*) FROM run_events WHERE session_id = ? AND type = ? AND data_id = ?',
+    ).pluck().get(session.id, CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE, 'c0')).toBe(0)
+
+    // 开启全新 run-3：直接命中最新 c1 锚点，严格 O(K)
+    const nextRunWindow = entries.readContextWindow(session, 'run-3')
+    expect(nextRunWindow.truncated).toBe(true)
+    expect(nextRunWindow.entries.map((item) => item.entry.id)).toEqual(['r2-kept', 'c1'])
+    expect(nextRunWindow.prefixEntries).toEqual([
+      { kind: 'thinking_level_change', timestamp: ts, thinkingLevel: 'high' },
+      { kind: 'run_marker', timestamp: ts, runId: run2.id },
+    ])
+  })
+
+  it('编辑最后一轮仅修剪尾部、同事务清理对应上下文锚点并失效热缓存', async () => {
+    const { agentDb, facade, content } = createMemoryStoreFixture()
+    const session = await createTestSession(facade, 'sess-edit-anchor')
+    const ts = '2026-01-01T00:01:00.000Z'
+    const run1 = await createRun(facade, session, 'run-1', ts, 'original prompt', agentDb)
+
+    const manager = await content.open(session, '/agent', run1.id)
+    manager.appendCustomEntry('keiko.run', { runId: run1.id })
+    manager.appendMessage({ role: 'system', content: 'Sys', timestamp: 1 })
+    const keptId = manager.appendMessage({ role: 'user', content: 'original prompt', timestamp: 2 })
+    const compId = manager.appendCompaction('to be removed on edit', keptId, 2000)
+    content.transaction('main', () => {
+      content.flush(session, true)
+    })
+    content.detach(session.id)
+    expect(content.getCacheStats().sessions).toBe(1)
+    expect(agentDb.prepare(
+      'SELECT COUNT(*) FROM run_events WHERE session_id = ? AND type = ? AND data_id = ?',
+    ).pluck().get(session.id, CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE, compId)).toBe(1)
+
+    await facade.transitionRunStatus({
+      runId: run1.id,
+      fromStatuses: ['running'],
+      toStatus: 'completed',
+      event: { runId: run1.id, seq: 0, type: 'run.completed', timestamp: ts, data: { result: 'ok' } },
+    })
+
+    await facade.reopenRunAtomic({
+      runId: run1.id,
+      input: { kind: 'edit', input: 'edited prompt', idempotencyKey: 'edit-anchor-1' },
+      config: buildConfig(session),
+    })
+
+    // 锚点已被级联清理且热缓存已被失效
+    expect(agentDb.prepare(
+      'SELECT COUNT(*) FROM run_events WHERE session_id = ? AND type = ?',
+    ).pluck().get(session.id, CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE)).toBe(0)
+    expect(content.getCacheStats().sessions).toBe(0)
+
+    const reopenedManager = await content.open(session, '/agent', run1.id)
+    expect(reopenedManager.getEntry(compId)).toBeUndefined()
+    content.detach(session.id)
   })
 })

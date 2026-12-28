@@ -8,7 +8,7 @@ import { validateExtensionPackage } from '@keiko/protocol/extension/host'
 import type { ExtensionActivationIdentity, ExtensionHostInvocation, ExtensionHostCandidate, JsonValue, ExtensionLogger } from '@keiko/protocol/extension/host'
 export { ExtensionIpcChannel, extensionBounded } from './ipc.js'
 export { ExtensionInstance } from './extension-instance.js'
-export { createExtensionModuleLoader } from './extension-modules.js'
+export { createExtensionModuleLoader, extensionCreateRequire } from './extension-modules.js'
 
 interface Instance {
   identity: ExtensionActivationIdentity

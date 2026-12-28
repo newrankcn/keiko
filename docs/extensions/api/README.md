@@ -57,13 +57,13 @@ export interface ListResult<T> {
 | --- | --- |
 | AgentList | ListResult<AgentSummary> 加 defaultAgentId；完整摘要列表，不隐含取得全部管理配置 |
 | CreateSessionInput | agentId、sessionKey、projectId、workDirectory、modelId、thinkingLevel、mode、permissionMode、title；会话固定 Agent，创建后不能改绑 |
-| StartRunInput | sessionId、input、attachmentIds?、references?；来源和执行配置由宿主解析 |
-| EditRunInput | input、attachmentIds?、references?；省略附件/引用保留原值，空数组清除 |
+| StartRunInput | sessionId、input、attachmentIds?、references?、commandSpans?；来源和执行配置由宿主解析 |
+| EditRunInput | input、attachmentIds?、references?、commandSpans?；改写正文时须更新已存在的引用位置和命令范围，空数组清除 |
 | RunDetails | run、pendingApproval、pendingQuestion；不公开内部执行配置或持久化参数 |
 | RunHandle | runId、sessionId、status 等受理结果；受理不表示生成已结束 |
 | RunWatchInput | after?: number；只读取 seq 大于给定水位的事件，省略从头读取 |
 | RunEventQuery | after?: number、limit?: number；有界读取持久事件，返回 RunEventPage |
-| ContentReference | id、content、comment?；有序纯文本资料及可选批注，合计最多 10 段、单段 32 KiB、总计 64 KiB |
+| ContentReference | id、content、comment?、offset?；[引用位置](../../reference/http/schemas.md#contentreference)按完整正文的 UTF-16 计数，最多 10 段，原文和批注单段 32 KiB、总计 64 KiB |
 | ConversationQuery | before?: string、limit?: number；按 Run 获取历史展示页 |
 | ConversationSnapshot | sessionId、runs、activeRunId、nextCursor、capabilities、contextUsage、performance、inputQueue、mode |
 | ImageUploadInput | fileName、mimeType、bytes: Uint8Array；图片限制由 attachments.getLimits 返回 |

@@ -1,8 +1,7 @@
 import { memo } from 'react'
 import { CircleAlert, RotateCw } from 'lucide-react'
 import type { LocalConversationMessage as LocalMessage } from '../../models/conversation/conversation-submission.js'
-import { MessageReferences } from './ContentReferences.js'
-import { UserInputText } from './UserInputText.js'
+import { UserMessageContent } from './ContentReferences.js'
 import { LocalMessageImages } from './MessageImages.js'
 import { ReplyHeading, ReplyProgress, UserMessageBubble } from './ConversationMessageLayout.js'
 
@@ -15,11 +14,10 @@ export const LocalConversationMessage = memo(function LocalConversationMessage({
 }) {
   const time = new Date(message.createdAt).toLocaleTimeString()
   return <article className="space-y-5" data-local-message={message.status}>
-    <div className="ml-auto flex w-[85%] flex-col items-end">
+    <div className="@container ml-auto flex w-[85%] flex-col items-end">
       <UserMessageBubble failed={message.status === 'failed'}>
         <LocalMessageImages images={message.images} />
-        {message.input && <div><UserInputText input={message.input} commandSpans={message.commandSpans} /></div>}
-        <MessageReferences references={message.references} showPreview={!message.input && !message.images.length} />
+        <UserMessageContent input={message.input} commandSpans={message.commandSpans} references={message.references} />
       </UserMessageBubble>
       <div className="mt-1 max-w-full break-all text-right text-[11px] text-muted-foreground">
         Web · {time}

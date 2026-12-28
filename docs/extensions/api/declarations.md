@@ -357,6 +357,7 @@ type AssignAgentModelInput = UpdateAgentModelInput
 | `id` | `string` |  |
 | `content` | `string` |  |
 | `comment?` | `string &#124; undefined` | 用户针对这段原文补充的反馈，与引用原文和消息正文分开保存。 |
+| `offset?` | `number &#124; undefined` | 在本条原始正文中的 UTF-16 插入点（不是摘录来源的位置）；旧列表全量缺省。 |
 
 ### ConversationBlock
 

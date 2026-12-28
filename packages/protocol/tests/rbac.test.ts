@@ -31,10 +31,14 @@ import {
 } from '../src/extension/host.js'
 
 describe('Auth & permission protocol contracts', () => {
-  it('exposes 20 unique permission codes grouped into workbench and settings', () => {
+  it('exposes 21 unique permission codes grouped into workbench and settings', () => {
     expect(ADMIN_ROLE_ID).toBe('admin')
-    expect(PERMISSIONS).toHaveLength(20)
-    expect(new Set(ALL_PERMISSION_CODES).size).toBe(20)
+    expect(PERMISSIONS).toHaveLength(21)
+    expect(new Set(ALL_PERMISSION_CODES).size).toBe(21)
+    expect(isPermissionCode('automation:manage')).toBe(true)
+    expect(DEFAULT_MEMBER_PERMISSIONS).not.toContain('automation:manage')
+    expect(EXTENSION_GRANTABLE_PERMISSION_CODES).not.toContain('automation:manage')
+    expect(isAcceptedExtensionPermission('automation:manage')).toBe(false)
     expect(isPermissionCode('project:write')).toBe(true)
     expect(isPermissionCode('file_manager:read')).toBe(true)
     expect(isPermissionCode('file_manager:write')).toBe(true)

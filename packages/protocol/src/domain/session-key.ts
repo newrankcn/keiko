@@ -14,6 +14,13 @@ export interface LocalSessionKeyParts {
   routeId: string
 }
 
+/** 自动化专属会话键；reuse 模式 routeId 为 automationId，isolated 模式 routeId 为触发日志 ID。 */
+export interface AutomationSessionKeyParts {
+  kind: 'automation'
+  agentId: string
+  routeId: string
+}
+
 /** 外部私信会话键；字段形态与 dmScope 一一对应。 */
 export type DirectSessionKeyParts =
   | {
@@ -48,6 +55,7 @@ export interface SharedPeerSessionKeyParts {
 /** canonical SessionKey 的判别联合。 */
 type CanonicalSessionKeyParts =
   | LocalSessionKeyParts
+  | AutomationSessionKeyParts
   | DirectSessionKeyParts
   | SharedPeerSessionKeyParts
 
@@ -81,6 +89,13 @@ export function buildSessionKey(parts: SessionKeyParts): SessionKey {
     ].join(':')
   }
 
+  if (parts.kind === 'automation') {
+    return [
+      'agent', agentId, 'keiko', 'automation', 'automation',
+      canonicalSegment(parts.routeId),
+    ].join(':')
+  }
+
   if (parts.kind === 'direct') {
     return directSessionSegments(agentId, parts).join(':')
   }
@@ -94,6 +109,11 @@ export function buildSessionKey(parts: SessionKeyParts): SessionKey {
 /** 使用独立路由 ID 构造本地会话键；路由 ID 不等于实体 Session ID。 */
 export function buildKeikoSessionKey(agentId: string, routeId: string): SessionKey {
   return buildSessionKey({ kind: 'local', agentId, routeId })
+}
+
+/** 构造自动化专属会话键；reuse 模式传 automationId，isolated 模式传触发日志 ID。 */
+export function buildAutomationSessionKey(agentId: string, routeId: string): SessionKey {
+  return buildSessionKey({ kind: 'automation', agentId, routeId })
 }
 
 /**
@@ -237,6 +257,13 @@ function parseSessionKeySegments(agentId: string, segments: string[]): SessionKe
       throw invalidSessionKey('Local SessionKey must use keiko:desktop')
     }
     return { kind: 'local', agentId, routeId: decodeCanonicalSegment(targetSeg, 'route') }
+  }
+
+  if (kindSeg === 'automation') {
+    if (channelSeg !== 'keiko' || accountSeg !== 'automation') {
+      throw invalidSessionKey('Automation SessionKey must use keiko:automation')
+    }
+    return { kind: 'automation', agentId, routeId: decodeCanonicalSegment(targetSeg, 'route') }
   }
 
   if (kindSeg === 'direct') {

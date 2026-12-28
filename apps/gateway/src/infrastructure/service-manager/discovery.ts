@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { isSea } from 'node:sea'
-import { fileURLToPath } from 'node:url'
+import { resolveGatewayDistPath } from '../app-root.js'
 import { parseInstalledDefinition } from './installed-config.js'
 import type { GatewayLaunchCommand } from '@keiko/protocol/gateway'
 import type { GatewayLinuxServiceScope } from './types.js'
@@ -25,7 +25,7 @@ export async function ensureGatewayServiceReadable(scope?: GatewayLinuxServiceSc
   }
   const args = ['__repair-service-access', '--json']
   await runGatewayCommand(repair?.executable ?? process.execPath,
-    repair ? [...repair.args, ...args] : isSea() ? args : [fileURLToPath(new URL('../../cli.js', import.meta.url)), ...args], true, runner)
+    repair ? [...repair.args, ...args] : isSea() ? args : [resolveGatewayDistPath('cli.js'), ...args], true, runner)
   fs.accessSync(SYSTEM_GATEWAY_UNIT, fs.constants.R_OK)
 }
 

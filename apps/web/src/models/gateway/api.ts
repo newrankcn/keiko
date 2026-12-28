@@ -1,6 +1,7 @@
 import {
   GatewayConnectionError,
   KeikoGatewayClient,
+  type AutomationsSubscriptionHandlers,
   type BrowserStatusSubscriptionHandlers,
   type NotificationsSubscriptionHandlers,
   type SessionEventsSubscriptionOptions,
@@ -24,6 +25,7 @@ import type {
   AccessMode,
   Approval,
   ApprovalDecision,
+  ContentReference,
   Project,
   CreateProjectInput,
   UpdateProjectInput,
@@ -82,6 +84,8 @@ import type {
   BackupRestoreApplyInput,
   ListSystemDirectoriesInput,
   SystemDirectoryList,
+  CreateSystemDirectoryInput,
+  CreateSystemDirectoryResult,
   ListDirectoryInput,
   DirectoryListing,
   FileSearchInput,
@@ -141,6 +145,20 @@ import type {
   UpdateRoleInput,
   UpdateUserInput,
   UserView,
+  AutomationView,
+  AutomationLogView,
+  AutomationListResponse,
+  AutomationLogListResponse,
+  CreateAutomationInput,
+  UpdateAutomationInput,
+  EnableAutomationInput,
+  ListAutomationsQuery,
+  PreviewAutomationScheduleInput,
+  PreviewAutomationScheduleResponse,
+  OptimizeAutomationDraftInput,
+  OptimizeAutomationDraftResponse,
+  RunAutomationNowResponse,
+  DeleteAutomationResponse,
 } from '@keiko/protocol/gateway'
 import type { McpToolDescriptor } from '@keiko/protocol/domain'
 
@@ -171,8 +189,10 @@ let gatewayHomeDirectory: string | null = null
 let managedBrowserAvailable = false
 let terminalAvailable = false
 let inlineCommandsAvailable = false
+let inlineReferencesAvailable = false
 let planImplementationAvailable = false
 let notificationsStreamAvailable = false
+let automationsAvailable = false
 let extensionDocumentUsed = false
 let runtimeLoggedOut = typeof location !== 'undefined' && new URL(location.href).searchParams.get('keiko_logout') === '1'
 try {
@@ -231,11 +251,21 @@ export function isTerminalAvailable(): boolean { return terminalAvailable }
 /** 未确认网关支持时不降级发送带标签的消息。 */
 export function isInlineCommandsAvailable(): boolean { return inlineCommandsAvailable }
 
+/** 发送或编辑前检查新旧快照；旧网关不接受位置字段，禁止去掉坐标后重发。 */
+export function assertInlineReferencesAvailable(next?: readonly ContentReference[], previous?: readonly ContentReference[]): void {
+  if (!inlineReferencesAvailable && (next?.[0]?.offset !== undefined || previous?.[0]?.offset !== undefined)) {
+    throw new Error('当前 Gateway 不支持行内引用，请先升级 Gateway')
+  }
+}
+
 /** 卡片实施只使用专用入口；未确认支持时仍允许预览。 */
 export function isPlanImplementationAvailable(): boolean { return planImplementationAvailable }
 
 /** 已验证的 Gateway 是否支持控制面实时消息通知频道。 */
 export function isNotificationsStreamAvailable(): boolean { return notificationsStreamAvailable }
+
+/** 已验证的 Gateway 是否启用自动化管理能力。 */
+export function isAutomationsAvailable(): boolean { return automationsAvailable }
 
 function rememberGatewayStatus(status: GatewayStatusResponse): void {
   bindGatewayInstance(status.instanceId)
@@ -243,8 +273,10 @@ function rememberGatewayStatus(status: GatewayStatusResponse): void {
   managedBrowserAvailable = status.capabilities.includes('managed-browser')
   terminalAvailable = status.capabilities.includes('workspace-terminal')
   inlineCommandsAvailable = status.capabilities.includes('inline-commands')
+  inlineReferencesAvailable = status.capabilities.includes('inline-references')
   planImplementationAvailable = status.capabilities.includes('plan-implementation')
   notificationsStreamAvailable = status.capabilities.includes('notifications-stream')
+  automationsAvailable = status.capabilities.includes('automations')
 }
 
 /** 页面只属于一个持久实例；同地址切换到其他实例时清除当前实例凭据并重建整个文档。 */
@@ -490,6 +522,7 @@ export function clearGatewayToken(options: ClearGatewayTokenOptions = {}): boole
   managedBrowserAvailable = false
   terminalAvailable = false
   inlineCommandsAvailable = false
+  inlineReferencesAvailable = false
   planImplementationAvailable = false
   notificationsStreamAvailable = false
   pendingAuthInstanceId = undefined
@@ -1008,8 +1041,9 @@ export function startRun(
   input: string,
   idempotencyKey = `key_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
   attachmentIds?: readonly string[],
-  references?: readonly import('@keiko/protocol/domain').ContentReference[],
+  references?: readonly ContentReference[],
 ): Promise<RunHandle> {
+  assertInlineReferencesAvailable(references)
   return gatewayClient.startRun(sessionId, input, idempotencyKey, attachmentIds, references)
 }
 
@@ -1096,6 +1130,11 @@ export function cancelPendingBackupRestore(): Promise<BackupStatusResponse> {
 /** 浏览 Gateway 所在机器的文件夹，远程部署时路径属于服务器。 */
 export function listSystemDirectories(input: ListSystemDirectoriesInput = {}, signal?: AbortSignal): Promise<SystemDirectoryList> {
   return gatewayClient.listSystemDirectories(input, signal)
+}
+
+/** 在 Gateway 所在机器的已存在目录内新建单个文件夹，返回校验后的真实路径。 */
+export function createSystemDirectory(input: CreateSystemDirectoryInput): Promise<CreateSystemDirectoryResult> {
+  return gatewayClient.createSystemDirectory(input)
 }
 
 /** 懒加载列出单个目录下的直属条目（目录、文件、只读符号链接）。 */
@@ -1353,4 +1392,79 @@ export function revokeUserSessions(userId: string): Promise<UserView> {
 
 export function deleteUser(userId: string, expectedRevision?: string): Promise<void> {
   return gatewayClient.deleteUser(userId, expectedRevision)
+}
+
+/** 订阅自动化规则与执行日志变更唤醒频道。 */
+export function subscribeAutomations(handlers: AutomationsSubscriptionHandlers): () => void {
+  return gatewayClient.subscribeAutomations(handlers)
+}
+
+export function listAutomations(query: ListAutomationsQuery = {}, signal?: AbortSignal): Promise<AutomationListResponse> {
+  return gatewayClient.listAutomations(query, signal)
+}
+
+export function getAutomation(automationId: string, signal?: AbortSignal): Promise<AutomationView> {
+  return gatewayClient.getAutomation(automationId, signal)
+}
+
+export function createAutomation(input: CreateAutomationInput, idempotencyKey?: string): Promise<AutomationView> {
+  return gatewayClient.createAutomation(input, idempotencyKey)
+}
+
+export function updateAutomation(
+  automationId: string,
+  input: UpdateAutomationInput,
+  expectedRevision?: string,
+): Promise<AutomationView> {
+  return gatewayClient.updateAutomation(automationId, input, expectedRevision)
+}
+
+export function enableAutomation(
+  automationId: string,
+  input: EnableAutomationInput = {},
+  expectedRevision?: string,
+): Promise<AutomationView> {
+  return gatewayClient.enableAutomation(automationId, input, expectedRevision)
+}
+
+export function pauseAutomation(automationId: string, expectedRevision?: string): Promise<AutomationView> {
+  return gatewayClient.pauseAutomation(automationId, expectedRevision)
+}
+
+export function archiveAutomation(automationId: string, expectedRevision?: string): Promise<AutomationView> {
+  return gatewayClient.archiveAutomation(automationId, expectedRevision)
+}
+
+export function deleteAutomation(automationId: string, expectedRevision?: string): Promise<DeleteAutomationResponse> {
+  return gatewayClient.deleteAutomation(automationId, expectedRevision)
+}
+
+export function runAutomationNow(automationId: string, idempotencyKey?: string): Promise<RunAutomationNowResponse> {
+  return gatewayClient.runAutomationNow(automationId, idempotencyKey)
+}
+
+export function stopAutomationLog(automationId: string, logId: string): Promise<AutomationLogView> {
+  return gatewayClient.stopAutomationLog(automationId, logId)
+}
+
+export function listAutomationLogs(
+  automationId: string,
+  options: { cursor?: string; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<AutomationLogListResponse> {
+  return gatewayClient.listAutomationLogs(automationId, options, signal)
+}
+
+export function previewAutomationSchedule(
+  input: PreviewAutomationScheduleInput,
+  signal?: AbortSignal,
+): Promise<PreviewAutomationScheduleResponse> {
+  return gatewayClient.previewAutomationSchedule(input, signal)
+}
+
+export function optimizeAutomationDraft(
+  input: OptimizeAutomationDraftInput,
+  signal?: AbortSignal,
+): Promise<OptimizeAutomationDraftResponse> {
+  return gatewayClient.optimizeAutomationDraft(input, signal)
 }

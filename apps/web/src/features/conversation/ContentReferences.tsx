@@ -1,66 +1,92 @@
-import type { ContentReference } from '@keiko/protocol/domain'
-import { ChevronDown, MessageSquareText, Quote, X } from 'lucide-react'
+import type { CommandSpan, ContentReference } from '@keiko/protocol/domain'
+import { Fragment, useState } from 'react'
+import { FileText, MessageSquareText } from 'lucide-react'
+import { updateReferenceComment, type DraftReference } from '../../models/conversation/content-reference-draft.js'
+import { Button } from '../../ui/button.js'
+import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from '../../ui/dialog.js'
+import { UserInputText } from './UserInputText.js'
 
-const summaryClassName = 'flex min-w-0 cursor-pointer list-none items-center gap-1.5 rounded-md px-1 py-0.5 text-xs leading-5 text-muted-foreground hover:bg-accent/70 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden'
-const textClassName = 'overflow-y-auto whitespace-pre-wrap wrap-anywhere leading-relaxed text-foreground scrollbar-thin focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
-
-/** 批注与原文独立呈现，收起只隐藏原文；移除仍由所属草稿管理。 */
-export function ContentReferenceCards({ references, showPreview = false, onRemove, disabled = false }: {
-  references: readonly ContentReference[]
-  showPreview?: boolean
-  onRemove?: (id: string) => void
-  disabled?: boolean
-}) {
-  return <div className={`min-w-0 space-y-1.5 ${onRemove ? 'max-h-[min(12rem,30dvh)] overflow-y-auto scrollbar-thin' : ''}`}>
-    {references.map(({ id, content, comment }, index) => {
-      const label = `${comment ? '批注' : '引用'}${references.length > 1 ? ` ${index + 1}` : ''}`
-      return <div key={id}
-        className={`flex min-w-0 items-start gap-1 rounded-lg border-l-2 bg-muted/40 px-2 py-1 ${comment ? 'border-brand-accent/50' : 'border-foreground/15'}`}>
-        <div className="min-w-0 flex-1">
-          {comment && <div className="mb-0.5 px-1">
-            <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-              <MessageSquareText aria-hidden="true" className="size-3.5 shrink-0" />{label}
-            </div>
-            <p tabIndex={0} className={`max-h-32 text-[13px] ${textClassName}`}>{comment}</p>
-          </div>}
-          <details className="group/reference min-w-0">
-            <summary className={summaryClassName} aria-label={comment && references.length > 1 ? `查看原文（${label}）` : undefined}>
-              {comment ? <span>查看原文</span> : <>
-                <Quote aria-hidden="true" className="size-3.5 shrink-0" />
-                <span className="shrink-0 font-medium">{label}</span>
-                {showPreview && <span className="min-w-0 flex-1 truncate group-open/reference:hidden">{content.replace(/\s+/g, ' ')}</span>}
-              </>}
-              <ChevronDown aria-hidden="true" className="ml-auto size-3.5 shrink-0 transition-transform group-open/reference:rotate-180 motion-reduce:transition-none" />
-            </summary>
-            <div className="mt-1 rounded-md bg-background/60 px-2 py-1.5">
-              <div className="text-[11px] tabular-nums text-muted-foreground">{Array.from(content).length} 字</div>
-              <p tabIndex={0} className={`max-h-48 text-xs ${textClassName}`}>{content}</p>
-            </div>
-          </details>
-        </div>
-        {onRemove && <button type="button" disabled={disabled} aria-label={`移除${label}`}
-          className="grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
-          onClick={() => onRemove(id)}><X aria-hidden="true" className="size-3.5" /></button>}
-      </div>
-    })}
-  </div>
+/** 只折叠预览中的空白；省略发生在引号内，原文与提交快照不变。 */
+function ReferenceExcerpt({ content, annotated }: { content: string; annotated: boolean }) {
+  return <>
+    <span aria-hidden="true" className="shrink-0">“</span>
+    {annotated && <MessageSquareText role="img" aria-label="含批注" className="mr-1 size-[1em] shrink-0 self-center" />}
+    <span className="min-w-0 truncate">{content.replace(/\s+/g, ' ').trim()}</span>
+    <span aria-hidden="true" className="shrink-0">”</span>
+  </>
 }
 
-/** 正式消息与发送占位共用展示；仅多段纯引用收进分组，避免藏起用户批注。 */
-export function MessageReferences({ references, showPreview = false }: {
-  references?: readonly ContentReference[]
-  showPreview?: boolean
+function ReferenceOriginal({ content }: { content: string }) {
+  return <>
+    <DialogTitle className="pr-8">引用原文</DialogTitle>
+    <div tabIndex={0} role="region" aria-label="完整原文"
+      className="max-h-[min(65dvh,26rem)] min-w-0 overflow-y-auto overscroll-contain whitespace-pre-wrap wrap-anywhere rounded-sm text-sm leading-relaxed focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">{content}</div>
+  </>
+}
+
+/** 基于调用方的最新草稿修改引用，不覆盖并行加入的条目。 */
+export type ChangeReferences = (update: (current: readonly DraftReference[]) => readonly DraftReference[]) => void
+
+/** 草稿和消息共用摘录与批注；仅摘录单行省略，批注在按钮外随正文换行。 */
+export function InlineReference({ reference, onChange, onClose }: {
+  reference: DraftReference
+  onChange?: ChangeReferences
+  onClose?: () => void
 }) {
-  if (!references?.length) return null
-  if (references.length === 1 || references.some((reference) => reference.comment)) {
-    return <ContentReferenceCards references={references} showPreview={showPreview && references.length === 1} />
-  }
-  return <details className="group/references min-w-0">
-    <summary className={summaryClassName}>
-      <Quote aria-hidden="true" className="size-3.5 shrink-0" />
-      <span className="font-medium">{references.length} 段引用</span>
-      <ChevronDown aria-hidden="true" className="ml-auto size-3.5 shrink-0 transition-transform group-open/references:rotate-180 motion-reduce:transition-none" />
-    </summary>
-    <div className="mt-1.5"><ContentReferenceCards references={references} /></div>
-  </details>
+  const { id, content, comment, planTitle } = reference
+  const [editing, setEditing] = useState<string | null>(null)
+  const hasComment = Boolean(comment?.trim())
+  return <span data-reference-excluded="" className="mx-0.5 whitespace-pre-wrap wrap-anywhere"><Dialog onOpenChange={(open) => { if (open) setEditing(null) }}>
+    <DialogTrigger asChild>
+      <button type="button" className="inline-flex max-w-[min(80%,30em)] cursor-pointer items-baseline align-baseline whitespace-nowrap text-left text-[#4d75a6] hover:underline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring dark:text-sky-300/85">
+        <span className="sr-only">查看原文：</span>
+        {planTitle && <>
+          <FileText aria-hidden="true" className="mr-1 size-[1em] shrink-0 self-center text-[#185a9d] dark:text-sky-200" />
+          <span className="mr-1 max-w-[min(32cqi,14em)] shrink-0 truncate font-medium text-[#185a9d] dark:text-sky-200">{planTitle}</span>
+        </>}
+        <ReferenceExcerpt content={content} annotated={hasComment} />
+      </button>
+    </DialogTrigger>
+    <DialogContent aria-describedby={undefined} className="max-h-[calc(100dvh_-_2rem)] w-[calc(100%_-_2rem)] gap-3 overflow-y-auto p-4 sm:p-6"
+      onCloseAutoFocus={(event) => { if (onClose) { event.preventDefault(); onClose() } }}>
+      <ReferenceOriginal content={content} />
+      {editing === null ? <>
+        {hasComment && onChange && <p className="whitespace-pre-wrap wrap-anywhere text-sm">{comment}</p>}
+        {onChange && <div className="flex justify-between gap-2">
+          <DialogClose asChild><Button size="sm" variant="ghost" className="text-destructive"
+            onClick={() => onChange((current) => current.filter((item) => item.id !== id))}>移除引用</Button></DialogClose>
+          <Button size="sm" variant="outline" onClick={() => setEditing(comment ?? '')}>{hasComment ? '编辑批注' : '添加批注'}</Button>
+        </div>}
+      </> : <>
+        <textarea autoFocus rows={3} aria-label="批注内容" placeholder="写下批注…" value={editing} disabled={!onChange}
+          className="w-full resize-y rounded-md border px-2.5 py-2 text-sm outline-none focus:border-ring"
+          onChange={(event) => setEditing(event.currentTarget.value)} />
+        <div className="flex justify-end gap-2">
+          <Button size="sm" variant="ghost" onClick={() => setEditing(null)}>取消</Button>
+          <DialogClose asChild><Button size="sm" disabled={!onChange || (!hasComment && !editing.trim())}
+            onClick={() => onChange?.((current) => updateReferenceComment(current, id, editing))}>保存</Button></DialogClose>
+        </div>
+      </>}
+    </DialogContent>
+  </Dialog>{hasComment && <>：{comment}</>}</span>
+}
+
+/** 同一正文只标记一个选区来源。跨引用划选时去掉排除节点即可还原原文，不拼入人为换行。 */
+export function UserMessageContent({ input, commandSpans, references = [], referenceSource }: {
+  input: string
+  commandSpans?: readonly CommandSpan[]
+  references?: readonly ContentReference[]
+  referenceSource?: boolean
+}) {
+  if (!input && !references.length) return null
+  const body = (from: number, to: number) => from < to
+    ? <UserInputText input={input} commandSpans={commandSpans} from={from} to={to} /> : null
+  // 旧列表均位于开头；同一位置按提交顺序渲染，不按是否带批注重新分组。
+  return <span data-reference-source={referenceSource && input.trim() ? '' : undefined} className="whitespace-pre-wrap wrap-anywhere">
+    {references.map((reference, index) => <Fragment key={reference.id}>
+      {body(references[index - 1]?.offset ?? 0, reference.offset ?? 0)}
+      <InlineReference reference={reference} />
+    </Fragment>)}
+    {body(references.at(-1)?.offset ?? 0, input.length)}
+  </span>
 }

@@ -1,7 +1,18 @@
 import type { Message, Session } from '../domain/session.js'
 import type { ToolCall, ToolResult } from '../domain/tool.js'
+import type { ConversationContextAnchor, ConversationContextPrefixEntry } from '../domain/conversation-context-anchor.js'
 
 export type { SessionRecordType } from '../domain/session-record.js'
+export {
+  CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE,
+  CONVERSATION_CONTEXT_PREFIX_ID_PREFIX,
+  isSyntheticContextPrefixEntryId,
+  parseConversationContextAnchor,
+  foldConversationContextPrefixEntries,
+  type ConversationAssistantUsageSummary,
+  type ConversationContextAnchor,
+  type ConversationContextPrefixEntry,
+} from '../domain/conversation-context-anchor.js'
 
 /** 从完整物理历史读取的正文；不使用压缩后的模型上下文，也不触发执行。 */
 export interface ConversationContent {
@@ -51,8 +62,43 @@ export interface ConversationEntryRecord {
   entry: ConversationEntry
 }
 
-/** 仅用于执行快照的无正文祖先；保留原生身份与父链，禁止作为真实 Entry 追加落库。 */
+/** 历史兼容常量：早期全历史祖先占位类型，禁止作为真实 Entry 持久化落库。 */
 export const CONVERSATION_CONTEXT_ANCESTOR_TYPE = 'keiko.context-ancestor'
+
+/** 读取分支执行窗口时的可选定位参数；缺省时沿用该会话最新一条 Pi Entry 作为叶子。 */
+export interface ConversationContextReadOptions {
+  /** 指定目标分支叶子 Entry ID；传 null 表示切回空根位置，undefined 表示取最新 Pi Entry。 */
+  leafEntryId?: string | null
+}
+
+/** O(1) 水位采样结果，用于热窗口缓存一致性校验与增量追平判断。 */
+export interface ConversationContextWatermark {
+  /** 该会话最新一条 Pi Entry 的 SQLite 行 ID；空会话为 null。 */
+  latestRowId: string | null
+  /** 当前目标分支叶子的 SQLite 行 ID；空窗口或根节点为 null。 */
+  leafRowId: string | null
+  /** 当前目标分支叶子的原生 Entry ID；空窗口或根节点为 null。 */
+  leafEntryId: string | null
+}
+
+/**
+ * 面向执行器的有界上下文窗口快照。
+ * 存在安全压缩检查点时仅返回边界前折叠后的最小前置状态与窗口内真实 Entry（O(K)），
+ * 完整物理 Entry 与历史查询仍保留在 SQLite。
+ */
+export interface ConversationContextWindow {
+  latestRowId: string | null
+  leafRowId: string | null
+  leafEntryId: string | null
+  /** 窗口首条真实 Entry 的 SQLite 行 ID；空窗口为 null。 */
+  boundaryRowId: string | null
+  /** 是否基于安全压缩检查点进行了前置截断。 */
+  truncated: boolean
+  /** 截断边界之前按原始拓扑序折叠的最小只读前置状态；未截断时为空数组。 */
+  prefixEntries: readonly ConversationContextPrefixEntry[]
+  /** 当前活跃分支从边界到叶子的有序真实 Entry，保留原 id 与 parentId。 */
+  entries: readonly ConversationEntryRecord[]
+}
 
 /** 事务提交后的内存唤醒元信息；用于把高频流式 delta 与概览、控制面变更通知解耦。 */
 export interface TransactionCommitNotice {
@@ -69,11 +115,38 @@ export interface ConversationEntryStoragePort {
   transaction<T>(agentId: string, mutation: () => T, notice?: TransactionCommitNotice): T
   session(session: Pick<Session, 'id' | 'agentId'>): Pick<Session, 'id' | 'createdAt'>
   /**
-   * 读取执行快照：安全压缩边界之前的旧正文使用只读祖先占位，原 ID、父链及叶子不变。
-   * 必须保留有效上下文、模型状态与当前 Run 的完整恢复记录；无安全检查点时读取完整历史。
-   * 返回值不用于历史展示或回写；完整物理 Entry 仍通过 read 查询。
+   * 沿当前活跃分支叶子反向早停装载有界执行窗口：
+   * 命中安全压缩检查点时仅加载保留区间与当前 Run 所需记录，并附带边界前折叠后的最小只读状态前缀；
+   * 无安全检查点时返回该活跃分支的完整记录。返回值不用于历史展示或回写。
    */
-  readContext(session: Pick<Session, 'id' | 'agentId'>, runId: string): readonly ConversationEntryRecord[]
+  readContextWindow(
+    session: Pick<Session, 'id' | 'agentId'>,
+    runId: string,
+    options?: ConversationContextReadOptions,
+  ): ConversationContextWindow
+  /** O(1) 查询会话当前 Pi Entry 水位与目标叶子位置，用于热窗口缓存校验。 */
+  readContextWatermark(
+    session: Pick<Session, 'id' | 'agentId'>,
+    leafEntryId?: string | null,
+  ): ConversationContextWatermark
+  /** 读取指定行 ID 之后追加的 Pi Entry，用于热窗口缓存的增量追平。 */
+  readEntriesAfter(
+    session: Pick<Session, 'id' | 'agentId'>,
+    afterRowId: string,
+    limit?: number,
+  ): readonly ConversationEntryRecord[]
+  /** 在当前业务写事务中保存绑定到指定 compaction Entry 的不可变上下文锚点。 */
+  saveContextAnchor(
+    session: Pick<Session, 'id' | 'agentId'>,
+    runId: string | null,
+    anchor: ConversationContextAnchor,
+  ): void
+  /** 沿父链按需读取从 fromEntryId 回溯至 stopAtEntryId（不含）的有序真实 Entry，供分支摘要使用。 */
+  readBranchRange(
+    session: Pick<Session, 'id' | 'agentId'>,
+    fromEntryId: string,
+    stopAtEntryId: string | null,
+  ): readonly ConversationEntryRecord[]
   read(session: Pick<Session, 'id' | 'agentId'>, query: {
     sourceRefs?: readonly string[]
     runId?: string
@@ -120,4 +193,8 @@ export interface ConversationContentPort {
   /** 完整模型消息必须已存在；原始输入与宿主确认可追加非模型 custom Entry，重试沿用原引用。 */
   persist(session: Pick<Session, 'id' | 'agentId'>, message: Message,
     usedRefs: readonly string[], requireNative: boolean, inputRef?: string): string
+  /** 失效单个会话的内存热上下文窗口缓存（删除、重置或外部写入后调用）。 */
+  invalidateSession(sessionId: string): void
+  /** 失效指定 Agent 下全部会话的内存热上下文窗口缓存（关闭或隔离 Agent 库时调用）。 */
+  invalidateAgent(agentId: string): void
 }

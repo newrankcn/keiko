@@ -22,14 +22,26 @@ import {
 } from '@keiko/protocol'
 
 /** 按会话状态、来源与过期时间计算只读入口能力，供 REST 列表与控制面事件流共用。 */
-export function computeSessionCapabilities(session: Session) {
+export function computeSessionCapabilities(
+  session: Session,
+  resolveAutomationId?: (sessionId: string, sessionKey: string) => string | undefined,
+) {
+  const parts = parseSessionKey(session.sessionKey)
+  if (parts.kind === 'automation') {
+    const automationId = resolveAutomationId?.(session.id, session.sessionKey)
+      ?? (parts.routeId.startsWith('auto_') ? parts.routeId : undefined)
+    return {
+      canStartRun: false,
+      isAutomation: true as const,
+      ...(automationId ? { automationId } : {}),
+    }
+  }
   if (session.expiresAt && Date.parse(session.expiresAt) <= Date.now()) {
     return { canStartRun: false }
   }
-  const kind = parseSessionKey(session.sessionKey).kind
   return {
-    canStartRun: session.status === 'active' && kind === 'local',
-    ...(kind !== 'local' ? { canQueueWebInput: true } : {}),
+    canStartRun: session.status === 'active' && parts.kind === 'local',
+    ...(parts.kind !== 'local' ? { canQueueWebInput: true } : {}),
   }
 }
 
@@ -41,11 +53,17 @@ export function registerSessionRoutes(
     agentConfig: AgentConfig
     agents?: AgentCatalog
     telemetry?: Pick<TraceQueryPort, 'sessionStatistics'>
+    automations?: import('../../../infrastructure/automations/automation-service.js').AutomationService
   },
 ): void {
   const { store } = dependencies
   const gatewayVersion = readKeikoVersion()
-  const capabilities = computeSessionCapabilities
+  const capabilities = (session: Session) => computeSessionCapabilities(
+    session,
+    dependencies.automations
+      ? (sessionId, sessionKey) => dependencies.automations!.resolveAutomationIdForSession(sessionId, sessionKey)
+      : undefined,
+  )
 
   const resolveAgent = (agentId: string): AgentConfig | undefined =>
     dependencies.agents?.get(agentId) ?? (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
@@ -214,16 +232,23 @@ export function registerSessionRoutes(
     return reply.status(200).send(gatewaySuccess(null))
   })
 
-  /** 对话读取与诊断导出使用相同的会话归属、游标和提交水位。 */
+  /** 对话读取与诊断导出使用相同的会话归属、游标、锚点定位和提交水位。 */
   async function readConversationPage(request: FastifyRequest) {
     const { sessionId } = request.params as { sessionId: string }
-    const query = request.query as { before?: unknown; limit?: unknown }
+    const query = request.query as { before?: unknown; after?: unknown; anchorRunId?: unknown; limit?: unknown }
     if ((query.before !== undefined && (typeof query.before !== 'string' || !query.before)) ||
+        (query.after !== undefined && (typeof query.after !== 'string' || !query.after)) ||
+        (query.anchorRunId !== undefined && (typeof query.anchorRunId !== 'string' || !query.anchorRunId.trim())) ||
         (query.limit !== undefined && (typeof query.limit !== 'string' || !/^[1-9]\d*$/.test(query.limit)))) {
       throw Object.assign(new Error('Invalid conversation page parameters'), { code: 'INVALID_ARGUMENTS' })
     }
-    const snapshot = await store.getConversationSnapshot(sessionId, query.before as string | undefined,
-      query.limit === undefined ? 20 : Number(query.limit))
+    const limit = query.limit === undefined ? 20 : Number(query.limit)
+    const snapshot = (query.after !== undefined || query.anchorRunId !== undefined)
+      ? await store.getConversationSnapshot(sessionId, query.before as string | undefined, limit, {
+          ...(query.after !== undefined ? { after: query.after as string } : {}),
+          ...(query.anchorRunId !== undefined ? { anchorRunId: (query.anchorRunId as string).trim() } : {}),
+        })
+      : await store.getConversationSnapshot(sessionId, query.before as string | undefined, limit)
     if (!snapshot) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
     return snapshot
   }
@@ -240,7 +265,10 @@ export function registerSessionRoutes(
     const statistics = (skipStatistics ? undefined : await dependencies.telemetry?.sessionStatistics(agentId, sessionId))
       ?? emptyModelStatistics()
     return { sessionId, mode: snapshot.session.mode, runs: snapshot.runs.map((source) => projectConversationRun(source, snapshot.session)),
-      activeRunId: snapshot.activeRunId, latestRecordId: snapshot.latestRecordId ?? '0', inputQueue: snapshot.inputQueue, currentTaskGroup: snapshot.currentTaskGroup, nextCursor: snapshot.nextCursor,
+      activeRunId: snapshot.activeRunId, latestRecordId: snapshot.latestRecordId ?? '0', inputQueue: snapshot.inputQueue, currentTaskGroup: snapshot.currentTaskGroup,
+      nextCursor: snapshot.nextCursor,
+      ...(snapshot.prevCursor !== undefined ? { prevCursor: snapshot.prevCursor } : {}),
+      ...(snapshot.isLatestPage !== undefined ? { isLatestPage: snapshot.isLatestPage } : {}),
       ...(skipStatistics ? { statisticsIncluded: false } : {}),
       contextUsage: { ...statistics.contextUsage, contextWindow: snapshot.contextWindow }, performance: statistics.performance,
       capabilities: capabilities(snapshot.session) }
@@ -263,7 +291,8 @@ export function registerSessionRoutes(
     const { session } = snapshot
     const { id, agentId, projectId, title, status, mode, createdAt, channel } = session
     const agent = resolveAgent(agentId)
-    const local = parseSessionKey(session.sessionKey).kind === 'local'
+    const kind = parseSessionKey(session.sessionKey).kind
+    const local = kind === 'local' || kind === 'automation'
     const workDirectory = session.workDirectory ?? null
     const project = local && workDirectory === null && projectId ? await store.getProject(projectId) : null
     const configuredWorkingDirectory = local

@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto'
 import { request } from 'node:http'
-import { createRequire } from 'node:module'
 import type { RawData, WebSocket } from 'ws'
 import {
   BROWSER_BINARY_FRAME_PADDING, BROWSER_BINARY_FRAME_VIDEO, BROWSER_VIDEO_FRAME_HEADER_BYTES,
@@ -8,6 +7,7 @@ import {
   type BrowserCursorImage, type BrowserStreamStats, type BrowserViewport,
 } from '@keiko/protocol/gateway'
 import { parseSelkiesCursorMessage, SelkiesClipboardAssembler } from './selkies-input.js'
+import { loadWsClient } from './ws-client.js'
 
 const WEBSOCKETS_PATH = '/api/websockets'
 const HEALTH_PATH = '/api/health'
@@ -153,11 +153,6 @@ function localRequest(socketPath: string, requestPath: string, master?: string, 
     req.once('error', reject)
     req.end(body)
   })
-}
-
-function loadWsClient(): typeof WebSocket {
-  const plugin = createRequire(import.meta.url).resolve('@fastify/websocket')
-  return createRequire(plugin)('ws') as typeof WebSocket
 }
 
 /** Selkies 首条设置消息建立显示归属，控制连接同时提供期望的初始视口。 */

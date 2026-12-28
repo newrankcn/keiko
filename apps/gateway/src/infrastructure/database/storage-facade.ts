@@ -110,6 +110,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       for (const session of sessions) this.sessionTitleJobs.delete(session.id)
     }
     this.agents.delete(agentId)
+    this.content.invalidateAgent(agentId)
     this.manager.closeAgent(agentId)
   }
   private directoryAdmission: (path: string) => void = () => undefined
@@ -170,6 +171,27 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   private readonly overviewListeners = new Set<(agentId?: string) => void>()
   private readonly notificationListeners = new Set<(event: NotificationEventPayload) => void>()
   private notificationStager?: (agentId: string, event: NotificationEventPayload) => boolean
+  private automationGuards?: {
+    assertProjectDeletable: (projectId: string) => void
+    prepareSessionDeletion: (sessionId: string, sessionKey: string) => (() => void) | null
+  }
+
+  /** 注册自动化联防钩子：拦截删项目关联自动化，并校验/收口专属会话手动删除。 */
+  setAutomationGuards(guards: {
+    assertProjectDeletable: (projectId: string) => void
+    prepareSessionDeletion: (sessionId: string, sessionKey: string) => (() => void) | null
+  }): void {
+    this.automationGuards = guards
+  }
+
+  /** 仅由自动化规则改标题时内部同步已绑定的专属会话显示标题。 */
+  async syncAutomationSessionTitle(sessionId: string, title: string): Promise<void> {
+    return this.coordinator.withAdmission(async () => {
+      const session = await this.resolveSession(sessionId)
+      if (!session || parseSessionKey(session.sessionKey).kind !== 'automation') return
+      this.agent(session.agentId).syncAutomationSessionTitle(session.id, title)
+    })
+  }
   private wakeChannelDelivery: () => void = () => undefined
 
   /** 只在可能登记正式发件的事务提交后唤醒；流式事件由投递侧按内存预览节奏读取。 */
@@ -382,6 +404,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       if (expectedRevision !== undefined && current.revision !== expectedRevision) {
         throw resourceVersionConflict('项目已被其他操作修改，请刷新后重试', current.revision)
       }
+      this.automationGuards?.assertProjectDeletable(id)
       const agents = this.manager.listDatabases().map((identity) => this.agent(identity.agentId!))
       for (const agent of agents) {
         for (const session of agent.listProjectReferences(id)) {
@@ -867,7 +890,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   private async assertRunProjectDirectory(
     params: Pick<Parameters<SessionStore['createRunAtomic']>[0], 'config' | 'projectDirectory'> & { run: Pick<Run, 'id' | 'sessionId' | 'agentId' | 'status'> }, session: Session,
   ): Promise<void> {
-    if (params.config.execution.origin.kind !== 'local') return
+    if (params.config.execution.origin.kind !== 'local' && params.config.execution.origin.kind !== 'automation') return
     if ((params.config.workingDirectory.workDirectory ?? null) !== (session.workDirectory ?? null) ||
         session.workDirectory && await realpath(session.workDirectory) !== params.config.workingDirectory.path) {
       throw Object.assign(new Error('Session directory has changed'), { code: 'WORKING_DIRECTORY_CHANGED' })
@@ -1162,10 +1185,15 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   }
 
   /** 通过 Session 本地事实定位 Agent，在该库内原子读取对话页。 */
-  async getConversationSnapshot(sessionId: string, before?: string, limit = 20): Promise<ConversationReadSnapshot | null> {
+  async getConversationSnapshot(
+    sessionId: string,
+    before?: string,
+    limit = 20,
+    options?: { after?: string; anchorRunId?: string },
+  ): Promise<ConversationReadSnapshot | null> {
     return this.coordinator.withAdmission(async () => {
       const session = await this.resolveSession(sessionId)
-      return session ? this.agent(session.agentId).getConversationSnapshot(sessionId, before, limit) : null
+      return session ? this.agent(session.agentId).getConversationSnapshot(sessionId, before, limit, options) : null
     })
   }
 
@@ -1350,7 +1378,9 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       if (await this.isSessionExecutorActive(sessionId) || agent.isSessionDeletionBlocked(sessionId, false)) {
         throw Object.assign(new Error('Session is still executing'), { code: 'SESSION_BUSY' })
       }
+      const markAutomationDeleted = this.automationGuards?.prepareSessionDeletion(session.id, session.sessionKey) ?? null
       const operation = this.deletions().prepare(session, 'manual', new Date().toISOString())
+      markAutomationDeleted?.()
       return this.commitSessionDeletionWithinAdmission(operation)
     })
   }
@@ -1508,8 +1538,9 @@ function normalizeSessionCandidate(session: Session): Session {
     throw consistencyError('SessionKey belongs to another Agent')
   }
   const projectId = session.projectId ?? null
-  if (projectId !== null && (typeof projectId !== 'string' || !projectId.trim() || parseSessionKey(sessionKey).kind !== 'local')) {
-    throw Object.assign(new Error('Only local Sessions can be associated with a project'), { code: 'INVALID_ARGUMENTS' })
+  const sessionKind = parseSessionKey(sessionKey).kind
+  if (projectId !== null && (typeof projectId !== 'string' || !projectId.trim() || (sessionKind !== 'local' && sessionKind !== 'automation'))) {
+    throw Object.assign(new Error('Only local or automation Sessions can be associated with a project'), { code: 'INVALID_ARGUMENTS' })
   }
   return { ...session, agentId, sessionKey, projectId }
 }
