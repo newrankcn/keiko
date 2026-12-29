@@ -36,6 +36,7 @@ import type {
   ModelRequestDiagnostic,
   ModelRequestFinishedEventData,
   RunHandle,
+  RunSubmissionReceipt,
   RunCancelReason,
   Message,
   McpSnapshotProvider,
@@ -65,7 +66,7 @@ import type {
   WorkspaceResolver,
 } from '@keiko/protocol'
 import {
-  parseImageAttachmentIds,
+  parseChatAttachmentIds, isImageAttachmentId, type ChatAttachment,
   parseContentReferences,
   editContentReferences,
   assertContentReferenceCommand,
@@ -107,6 +108,7 @@ import { isPiBuiltinTool, type PiBuiltinTool, toToolResult } from './pi-tools.js
 import { assertToolArgumentsValid, prepareToolArguments, toolArgumentErrorMessage, type ToolArgumentDefinition } from './tool-arguments.js'
 import { getTaskGroupToolPromptMeta, TODO_WRITE_SYSTEM_RULES } from './todo-write-tool.js'
 import { createTaskContextExtension } from './task-context-extension.js'
+import { attachmentManifest } from './attachment-tool.js'
 import { renderSessionModeRules } from './planning.js'
 import { formatErrorDetails, reportRunFailure } from './diagnostics.js'
 import { assertContextDocuments } from './context-documents.js'
@@ -300,8 +302,8 @@ export interface PiTaskRuntimeOptions {
   assertExecutionAdmission?: () => void
   /** 宿主为每次普通执行追加当前已注册工具，新建和恢复共用同一装配规则。 */
   additionalTools?: (execution: Run['execution']) => readonly string[]
-  /** 已上传图片的宿主读取边界；不授予通用文件工具权限。 */
-  attachments?: import('@keiko/protocol').ImageAttachmentPort
+  /** 已上传附件的宿主读取边界；不授予通用文件工具权限。 */
+  attachments?: import('@keiko/protocol').ChatAttachmentPort
   timeZone?: SystemTimeZone
   currentTime?: () => Date
   /** 在持久化与投递错误详情前移除凭据；脱敏失败时仅保留固定占位信息。 */
@@ -330,7 +332,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   private readonly executionConfigurations = new Map<string, PreparedExecution>()
   private readonly preparing = new Map<string, PreparingOperation>()
   private readonly preparingSessions = new Map<string, string>()
-  /** 创建幂等只在当前 Runtime 内保留，不随 Run 写入数据库或事件。 */
+  /** 合并在途请求并短期缓存回执；本地直发另在受理事务中保存首次摘要供重启后核实。 */
   private readonly runSubmissions = new Map<string, RunSubmission>()
   private stopped = false
   private drainingSafePoint = false
@@ -492,10 +494,11 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (this.stopped || this.drainingSafePoint) throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
     if (!input.idempotencyKey?.trim()) throw invalidArguments('创建任务需要幂等键')
     assertRunExecutionSnapshot(input.execution)
-    const attachmentIds = parseImageAttachmentIds(input.attachmentIds)
+    const attachmentIds = parseChatAttachmentIds(input.attachmentIds)
     const commandSpans = parseCommandSpans(input.input, input.commandSpans)
     const references = parseContentReferences(input.references, input.input, commandSpans)
-    assertContentReferenceCommand(input.input, references, commandSpans)
+    const localCount = input.execution.origin.kind === 'local' ? attachmentIds.length : 0
+    assertContentReferenceCommand(input.input, references, commandSpans, localCount)
     if (input.planImplementation !== undefined) {
       if (!isPlanImplementationTarget(input.planImplementation) || input.execution.origin.kind !== 'local' || input.input !== '' ||
           input.inputRef !== undefined || input.inputRevision !== undefined || attachmentIds.length || references.length || commandSpans.length) {
@@ -504,12 +507,11 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       // 复制并固定目标，避免异步准备期间调用方修改修订或扰动幂等指纹。
       const { planId, revision } = input.planImplementation
       input = { ...input, planImplementation: { planId, revision } }
-    } else if (!input.input.trim() && !attachmentIds.length && !references.length) throw invalidArguments('请输入文字、添加图片或引用内容')
+    } else if (!input.input.trim() && !attachmentIds.length && !references.length) throw invalidArguments('请输入文字、添加附件或引用内容')
     if (references.length && input.execution.origin.kind !== 'local') throw invalidArguments('当前仅本地聊天支持内容引用')
     if (commandSpans.length && !['local', 'web'].includes(input.execution.origin.kind)) throw invalidArguments('当前输入来源不支持命令标签')
-    if (attachmentIds.length && (commandSpans.length || input.execution.origin.kind !== 'local') &&
-        isStandaloneSessionControlInput(input.input, commandSpans)) {
-      throw invalidArguments('独立指令不能附带图片，请分开发送')
+    if (attachmentIds.length && isStandaloneSessionControlInput(input.input, commandSpans, localCount)) {
+      throw invalidArguments('独立指令不能附带附件，请分开发送')
     }
     const session = await this.store.getSession(input.sessionId)
     if (!session) throw Object.assign(new Error(`Session not found: ${input.sessionId}`), { code: 'SESSION_NOT_FOUND' })
@@ -562,9 +564,11 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       }
       return toHandle(await this.requireRun((await previous.promise).runId))
     }
+    const receipt = input.execution.origin.kind === 'local' && !input.inputRef && !input.planImplementation
+      ? { keyHash: crypto.createHash('sha256').update(key).digest('hex'), requestHash: fingerprint } : undefined
     const submission: RunSubmission = {
       fingerprint,
-      promise: this.createRun({ ...input, attachmentIds, references, commandSpans }, session),
+      promise: this.createRun({ ...input, attachmentIds, references, commandSpans }, session, receipt),
       expiresAt: null,
     }
     this.runSubmissions.set(key, submission)
@@ -599,7 +603,12 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   }
 
   /** 仅首次提交进入配置准备与持久化；同键并发由进程内提交记录合并。 */
-  private async createRun(input: StartRunInput, session: Session): Promise<RunHandle> {
+  private async createRun(input: StartRunInput, session: Session, receipt?: RunSubmissionReceipt): Promise<RunHandle> {
+    // 回执必须早于模型、工作区和附件准备；历史消息即使已编辑或移除附件，也不再创建第二个 Run。
+    if (receipt && this.store.findRunSubmission) {
+      const previous = await this.store.findRunSubmission(session.id, receipt)
+      if (previous) return toHandle(previous)
+    }
     const attachmentIds = input.attachmentIds ?? []
     const preparation = createPreparingOperation()
     const preparationId = crypto.randomUUID()
@@ -625,15 +634,13 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       }
       // 固定本次 Agent 配置；会话权限由共享运行期状态在准备与最终准入时解析。
       const agent = { ...this.resolveAgent(session.agentId) }
-      if (attachmentIds.length) {
+      if (attachmentIds.some(isImageAttachmentId)) {
         const selected = await this.models.resolve(session.modelId ?? agent.modelId)
         if (!selected.model.input.includes('image')) throw Object.assign(new Error('当前模型不支持图片，请选择支持视觉的模型'), { code: 'MODEL_IMAGE_UNSUPPORTED' })
-        if (isManualCompactionCommand(input.input, input.commandSpans)) throw invalidArguments('/compact 不能附带图片')
-        if (classifyInput(input.input, input.commandSpans).control === '/plan') throw invalidArguments('单独的 /plan 不能附带图片，请填写计划需求')
       }
       const limits = { ...DEFAULT_AGENT_LIMITS, ...agent.limits }
       const now = new Date().toISOString()
-      return await this.prepareAndCreateRun(input, session, agent, limits, now, preparation.controller, access.state)
+      return await this.prepareAndCreateRun(input, session, agent, limits, now, preparation.controller, access.state, receipt)
     } finally {
       this.preparing.delete(preparationId)
       this.preparingSessions.delete(preparationId)
@@ -658,12 +665,12 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         throw Object.assign(new Error('方案实施没有可编辑的用户原文'), { code: 'MESSAGE_EDIT_CONFLICT' })
       }
       const previous = await this.store.getRunReopen(runId)
-      const ids = input.kind === 'edit' ? parseImageAttachmentIds(input.attachmentIds ?? run.attachments?.map((item) => item.id)) : undefined
+      const ids = input.kind === 'edit' ? parseChatAttachmentIds(input.attachmentIds ?? run.attachments?.map((item) => item.id)) : undefined
       let references = run.references
       if (input.kind === 'edit') {
         const commandSpans = editCommandSpans(run, input.input, input.commandSpans)
         references = editContentReferences(run, input.input, input.references, commandSpans)
-        assertContentReferenceCommand(input.input, references, commandSpans)
+        assertContentReferenceCommand(input.input, references, commandSpans, ids?.length)
         input = { ...input, references, commandSpans }
       }
       if (previous?.data.idempotencyKey === input.idempotencyKey) {
@@ -693,19 +700,18 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         throw Object.assign(new Error('请先退出计划模式再继续实施'), { code: 'RUN_CONTINUATION_CONFLICT' })
       }
       const attachments = input.kind === 'edit' && ids?.length
-        ? await this.options.attachments?.resolve(session.id, ids) : input.kind === 'edit' ? [] : run.attachments
-      if (ids?.length && !attachments) throw invalidArguments('图片服务不可用')
+        ? await this.options.attachments?.resolve(session.id, ids, true) : input.kind === 'edit' ? [] : run.attachments
+      if (ids?.length && !attachments) throw invalidArguments('附件服务不可用')
       const candidate = input.kind === 'edit' ? { ...run, input: input.input, commandSpans: input.commandSpans, attachments, references } : run
       if (input.kind === 'edit' && (!input.input.trim() && !attachments?.length && !references?.length ||
-          attachments?.length && (input.commandSpans?.length ? isStandaloneSessionControlInput(input.input, input.commandSpans)
-            : isManualCompactionCommand(input.input) || classifyInput(input.input).control === '/plan'))) {
-        throw invalidArguments('请输入文字、添加图片或引用内容；独立控制指令不能附图')
+          attachments?.length && isStandaloneSessionControlInput(input.input, input.commandSpans, attachments.length))) {
+        throw invalidArguments('请输入文字、添加附件或引用内容；独立控制指令不能附带附件')
       }
       const agent = { ...this.resolveAgent(session.agentId) }
       while (true) {
         const prepared = await this.prepareConfiguration(candidate, session, agent,
           { ...DEFAULT_AGENT_LIMITS, ...agent.limits }, preparation.controller, access.state)
-        if (attachments?.length && !(await this.models.resolve(prepared.config.modelId)).model.input.includes('image')) {
+        if (attachments?.some((item) => item.kind === 'image') && !(await this.models.resolve(prepared.config.modelId)).model.input.includes('image')) {
           throw Object.assign(new Error('当前模型不支持图片'), { code: 'MODEL_IMAGE_UNSUPPORTED' })
         }
         const admitted = await access.state.admit(prepared.accessRevision, async () => {
@@ -856,16 +862,18 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         const input = claimedInput.record
         const commandSpans = parseCommandSpans(input.input!, input.commandSpans)
         const references = parseContentReferences(input.references, input.input!, commandSpans)
-        assertContentReferenceCommand(input.input!, references, commandSpans)
-        const attachments = input.attachmentIds.length ? await this.options.attachments?.resolve(run.sessionId, input.attachmentIds) : []
-        if (!attachments) throw invalidArguments('图片服务不可用')
+        assertContentReferenceCommand(input.input!, references, commandSpans, run.execution.origin.kind === 'local' ? input.attachmentIds.length : 0)
+        const attachments = input.attachmentIds.length ? await this.options.attachments?.resolve(run.sessionId, input.attachmentIds, run.execution.origin.kind === 'local') : []
+        if (!attachments) throw invalidArguments('附件服务不可用')
         // 引导沿用正在运行的实际模型，而不是可能已热更新的模型目录声明。
-        if (attachments.length && !execution.session?.model?.input.includes('image')) {
+        if (attachments.some((item) => item.kind === 'file') && !isToolAvailable(this.configFor(run).resourceAccess, 'attachment_read')) {
+          throw attachmentReadUnavailable()
+        }
+        if (attachments.some((item) => item.kind === 'image') && !execution.session?.model?.input.includes('image')) {
           throw Object.assign(new Error('当前模型不支持图片'), { code: 'MODEL_IMAGE_UNSUPPORTED' })
         }
-        const images = await Promise.all(attachments.map(async (attachment) => ({ type: 'image' as const,
-          ...await this.options.attachments!.readInput(claimedInputRef, run.sessionId, attachment) })))
-        const text = await this.resolvePromptInput(run, { input: input.input!, references, commandSpans })
+        const images = await this.inputImages(run, attachments, claimedInputRef)
+        const text = await this.resolvePromptInput(run, { input: input.input!, references, commandSpans, attachments })
         if (!available() || (await this.requireRun(runId)).status !== 'running') throw Object.assign(new Error('引导目标已经结束'), { code: 'WORKSPACE_BUSY' })
         // 检查与入 Pi 队列之间不让出执行权；sendCustomMessage 在返回 Promise 前同步完成队列受理。
         if (!available()) throw Object.assign(new Error('引导目标已经结束'), { code: 'WORKSPACE_BUSY' })
@@ -997,7 +1005,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
 
   /** 从当前 Session、Agent 和资源目录装配一次执行；不读取旧配置，不设置 Run 总时限。 */
   private async prepareConfiguration(
-    input: Pick<Run, 'input' | 'execution' | 'commandSpans' | 'planImplementation'>,
+    input: Pick<Run, 'input' | 'execution' | 'commandSpans' | 'planImplementation' | 'attachments'>,
     session: Session,
     agent: AgentConfig,
     limits: RunExecutionConfig['limits'],
@@ -1022,7 +1030,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
 
   /** 长耗时资源准备使用一份固定权限；成功或失败返回后由外层复核修订。 */
   private async prepareConfigurationSnapshot(
-    input: Pick<Run, 'input' | 'execution' | 'commandSpans' | 'planImplementation'>,
+    input: Pick<Run, 'input' | 'execution' | 'commandSpans' | 'planImplementation' | 'attachments'>,
     session: Session,
     agent: AgentConfig,
     limits: RunExecutionConfig['limits'],
@@ -1060,7 +1068,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (!supportedThinkingLevels.includes(thinkingLevel)) throw invalidArguments('当前模型不支持所选思考等级')
     const command = isAutomation
       ? { control: null, plan: false, skills: [] as string[], task: input.input, invalidSkill: false }
-      : classifyInput(input.input, input.commandSpans)
+      : classifyInput(input.input, input.commandSpans, local ? input.attachments?.length : 0)
     if (command.invalidSkill) throw invalidArguments('Skill command name is invalid')
     const sessionMode = command.plan ? 'plan' : session.mode
     if (input.planImplementation && sessionMode !== 'normal') {
@@ -1227,6 +1235,12 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       ...hostMemoryTools,
       ...hostAdditionalTools,
     ])]
+    if (!local || thinkingModel.supportsTools === false || !this.tools.get('attachment_read')) {
+      scope.resourceAccess.enabledTools = scope.resourceAccess.enabledTools.filter((name) => name !== 'attachment_read')
+    }
+    if (input.attachments?.some((item) => item.kind === 'file') && !isToolAvailable(scope.resourceAccess, 'attachment_read')) {
+      throw attachmentReadUnavailable()
+    }
     const extensionTools = isManualCompaction ? [] : await this.tools.snapshotExtensions(controller.signal).catch((cause: unknown) => {
       this.assertPreparationActive(controller.signal)
       throw cause
@@ -1306,11 +1320,12 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     now: string,
     controller: AbortController,
     access: SessionAccessState,
+    submission?: RunSubmissionReceipt,
   ): Promise<RunHandle> {
     const sessionId = session.id
     const attachments = input.attachmentIds?.length
-      ? await this.options.attachments?.resolve(sessionId, input.attachmentIds) : undefined
-    if (input.attachmentIds?.length && !attachments) throw invalidArguments('图片服务不可用')
+      ? await this.options.attachments?.resolve(sessionId, input.attachmentIds, input.execution.origin.kind === 'local') : undefined
+    if (input.attachmentIds?.length && !attachments) throw invalidArguments('附件服务不可用')
     const run: Run = {
       id: input.runId ?? `run_${crypto.randomUUID()}`,
       sessionId,
@@ -1329,7 +1344,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       errorReason: null,
     }
     while (true) {
-      const prepared = await this.prepareConfiguration(input, session, agent, limits, controller, access)
+      const prepared = await this.prepareConfiguration(run, session, agent, limits, controller, access)
       const { config } = prepared
       const admitted = await access.admit(prepared.accessRevision, async () => {
         this.assertPreparationActive(controller.signal)
@@ -1352,7 +1367,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         let created: Run
         try {
           created = await this.store.createRunAtomic({
-            run, config,
+            run, config, submission,
             inputRevision: input.inputRevision,
             userMessage: run.planImplementation ? undefined : {
               id: `msg_${crypto.randomUUID().slice(0, 8)}`,
@@ -1896,10 +1911,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           details: { runId },
         }, { triggerTurn: true })
       } else if (opened.shouldPromptInput) {
-        const images = await Promise.all((run.attachments ?? []).map(async (attachment) => {
-          if (!this.options.attachments) throw invalidArguments('图片服务不可用')
-          return { type: 'image' as const, ...await this.options.attachments.read(run.id, run.sessionId, attachment) }
-        }))
+        const images = await this.inputImages(run, run.attachments ?? [])
         const prompt = await this.resolvePromptInput(run)
         if (execution.controller.signal.aborted) { await this.handleExecutionAbort(await this.requireRun(runId), execution); return }
         await piSession.prompt(prompt, { expandPromptTemplates: false, images })
@@ -2076,9 +2088,11 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       (entry) => (entry.type === 'message' && entry.message.role === 'user') ||
         (entry.type === 'custom_message' && entry.customType === 'keiko.continuation'),
     )
-    const currentInput = entries.slice(markerIndex + 1).find((entry) => entry.type === 'message' && entry.message.role === 'user')
+    // 显式继续会新增执行段标记；已存在的原始用户输入仍位于首段，不能只检查最新段。
+    const firstMarker = entries.findIndex((entry) => getRunMarkerId(entry) === run.id)
+    const currentInput = entries.slice(firstMarker + 1).find((entry) => entry.type === 'message' && entry.message.role === 'user')
     if (currentInput?.type === 'message' && currentInput.message.role === 'user' &&
-        !this.matchesImageInput(run, currentInput.message.content)) throw Object.assign(new Error('Persisted image input does not match Run'), { code: 'RUN_DEPENDENCY_CHANGED' })
+        !this.matchesAttachmentInput(run, currentInput.message.content)) throw Object.assign(new Error('Persisted attachment input does not match Run'), { code: 'RUN_DEPENDENCY_CHANGED' })
     const settings = SettingsManager.create(cwd, this.piSettingsDirectory())
     const skillResources = config.skills && this.skills
       ? await this.skills.resolve(config.skills)
@@ -2127,7 +2141,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         code: 'RUN_DEPENDENCY_CHANGED',
       })
     }
-    if (!selection.model.input.includes('image') && ((run.attachments?.length ?? 0) > 0 ||
+    if (!selection.model.input.includes('image') && (run.attachments?.some((item) => item.kind === 'image') ||
         manager.buildSessionContext().messages.some((message) => 'content' in message && Array.isArray(message.content) &&
           message.content.some((item) => item.type === 'image')))) {
       throw Object.assign(new Error('当前模型不支持会话中的图片，请选择支持视觉的模型'), { code: 'MODEL_IMAGE_UNSUPPORTED' })
@@ -2232,10 +2246,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         original = branch.length - 1
       }
       if (!branch.slice(original + 1).some((entry) => entry.type === 'message' && entry.message.role === 'user')) {
-        const images = await Promise.all((run.attachments ?? []).map(async (attachment) => {
-          if (!this.options.attachments) throw invalidArguments('图片服务不可用')
-          return { type: 'image' as const, ...await this.options.attachments.read(run.id, run.sessionId, attachment) }
-        }))
+        const images = await this.inputImages(run, run.attachments ?? [])
         manager.appendMessage({ role: 'user', content: [{ type: 'text', text: await this.resolvePromptInput(run) }, ...images], timestamp: Date.now() })
       }
       manager.appendCustomEntry(RUN_MARKER_TYPE, { runId: run.id, reopenKey: key })
@@ -2320,6 +2331,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           status: persisted.isError ? 'failed' : 'succeeded',
           ...(persisted.isError ? { errorCode: invocation ? 'CODEMODE_EXECUTION_FAILED' : 'TOOL_ARGUMENT_INVALID' } : {}),
           isTruncated: limited.truncated }
+        await this.archiveCodemodeImages(run, result, limited.result.content)
         await this.store.saveToolResultAtomic({ runId: run.id, toolCallId: call.toolCallId, result,
           toolMessage: { id: `msg_${crypto.randomUUID().slice(0, 8)}`, sessionId: run.sessionId, runId: run.id,
             recordId: '0', role: 'tool', content: result.output, toolCallId: call.toolCallId, createdAt: new Date().toISOString() },
@@ -2334,7 +2346,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       if (invocation.result.errorCode === 'CODEMODE_INTERRUPTED') {
         throw Object.assign(new Error(invocation.result.output), { code: 'CODEMODE_INTERRUPTED' })
       }
-      if (!persisted) manager.appendMessage(toPiToolResult(call.toolCallId, call.name, invocation.result.output, invocation.result.status === 'failed'))
+      if (!persisted) manager.appendMessage(await this.restoreCommittedResult(run.sessionId, run.agentId, call.name, invocation.result))
     }
   }
 
@@ -2546,6 +2558,16 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     return { projection, modified }
   }
 
+  /** 检查点缺失原生工具消息时，以已提交结果补齐；文件仍是描述，图片从受管归档加载。 */
+  private async restoreCommittedResult(sessionId: string, agentId: string, name: string, result: ToolResult): Promise<ToolResultMessage> {
+    const message = toPiToolResult(result.toolCallId, name, result.output, result.status === 'failed')
+    if (!result.attachments?.length) return message
+    const store = this.options.conversationStore
+    if (!store) throw Object.assign(new Error('附件恢复服务不可用'), { code: 'RUN_DEPENDENCY_CHANGED' })
+    const { content } = await store.restoreToolResult({ id: sessionId, agentId }, result)
+    return { ...message, content, details: { attachments: result.attachments.map((item) => ({ ...item })) } }
+  }
+
   /**
    * 只补齐有效上下文末尾尚未闭合的旧 Run 工具调用，不执行历史工具。
    * 已跨过用户或完整助手消息边界的缺失结果由 Pi 补失败占位，不能追加到末尾形成孤立结果。
@@ -2605,12 +2627,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         invocation?.result &&
         this.matchesToolCallIdentity(invocation, call, call.rawArguments)
       ) {
-        manager.appendMessage(toPiToolResult(
-          call.toolCallId,
-          call.providerName,
-          invocation.result.output,
-          invocation.result.status === 'failed',
-        ))
+        manager.appendMessage(await this.restoreCommittedResult(currentRun.sessionId, currentRun.agentId, call.providerName, invocation.result))
         continue
       }
       manager.appendMessage(toPiToolResult(
@@ -2695,12 +2712,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         invocation?.result &&
         (invocation.status === 'succeeded' || invocation.status === 'failed')
       ) {
-        manager.appendMessage(toPiToolResult(
-          call.toolCallId,
-          call.providerName,
-          invocation.result.output,
-          invocation.result.status === 'failed',
-        ))
+        manager.appendMessage(await this.restoreCommittedResult(context.sessionId, context.config.agentId, call.providerName, invocation.result))
         continue
       }
       if (call.name === CODEMODE_TOOL_NAME) {
@@ -2756,7 +2768,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           { id: context.sessionId, agentId: context.config.agentId },
           { content: dispatch.content ?? [], details: undefined },
         )
-        if (images?.length) result.attachments = images
+        if (images?.length) result.attachments = [...(result.attachments ?? []), ...images]
         const taskGroupWrite = call.name === TODO_WRITE_TOOL_NAME && result.status === 'succeeded'
           ? parseWriteTaskGroupInput(JSON.parse(call.arguments))
           : undefined
@@ -2787,9 +2799,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
             },
           },
         })
-        manager.appendMessage(
-          toPiToolResult(call.toolCallId, call.providerName, committed.output, committed.status === 'failed', dispatch.content),
-        )
+        manager.appendMessage(result.stagedFileIds?.length || taskGroupWrite
+          ? await this.restoreCommittedResult(context.sessionId, context.config.agentId, call.providerName, committed)
+          : toPiToolResult(call.toolCallId, call.providerName, committed.output, committed.status === 'failed', dispatch.content))
         if (committed.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
           throw Object.assign(
             new Error(formatUnknownOutcomeDetails(call.name, committed.output)),
@@ -2929,7 +2941,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
               { id: context.sessionId, agentId: context.config.agentId },
               nativeResult && !hasSecretBindings ? nativeResult : { content: dispatch.content ?? [], details: undefined },
             )
-            if (images?.length) result.attachments = images
+            if (images?.length) result.attachments = [...(result.attachments ?? []), ...images]
             if (call.name === MCP_SEARCH_TOOL_NAME && result.status === 'succeeded') {
               const activeExecution = this.active.get(context.runId)
               const session = activeExecution?.session
@@ -2976,6 +2988,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           if (committed.status === 'failed') {
             throw Object.assign(new Error(committed.output), { code: committed.errorCode })
           }
+          if (dispatch.result.stagedFileIds?.length) {
+            const { content } = await this.restoreCommittedResult(context.sessionId, context.config.agentId, call.name, committed)
+            return { content, details: committed }
+          }
           return nativeResult && !hasSecretBindings ? nativeResult : {
             content: dispatch.content && !taskGroupWrite
               ? [...dispatch.content]
@@ -3009,6 +3025,13 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     return pending
   }
 
+  /** 父脚本已提交但原生消息尚未写入时，也能恢复最终输出的图片，不重放脚本或子调用。 */
+  private async archiveCodemodeImages(run: Run, result: ToolResult, content: readonly ToolResultContent[]): Promise<void> {
+    if (!content.some((item) => item.type === 'image')) return
+    const images = await this.options.conversationStore?.archiveToolImages({ id: run.sessionId, agentId: run.agentId }, { content })
+    if (images?.length) result.attachments = images
+  }
+
   /** 执行 Pi 原生脚本；父调用只管理预算和审计，子工具逐次经过现有权限与审批。 */
   private async executeCodemode(
     run: Run,
@@ -3031,7 +3054,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (existing) {
       this.assertToolCallIdentity(existing, call)
       if (!existing.result) throw Object.assign(new Error('Code Mode call is already in progress'), { code: 'TOOL_CALL_IN_PROGRESS' })
-      return { content: [{ type: 'text', text: existing.result.output }], details: existing.result, isError: existing.result.status === 'failed' }
+      const { content, isError } = await this.restoreCommittedResult(run.sessionId, run.agentId, call.name, existing.result)
+      return { content, details: existing.result, isError }
     }
     await this.recordToolInvocation({ ...call, runId: run.id, status: 'pending' }, {
       runId: run.id, seq: 0, type: 'tool.started', timestamp: new Date().toISOString(),
@@ -3119,6 +3143,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         status: errorCode ? 'failed' : 'succeeded', errorCode,
         isTruncated: limited.truncated, durationMs: Math.round(performance.now() - startedAt),
       }
+      await this.archiveCodemodeImages(run, result, limited.result.content)
       await this.store.saveToolResultAtomic({
         runId: run.id, toolCallId, result,
         toolMessage: { id: `msg_${crypto.randomUUID().slice(0, 8)}`, sessionId: run.sessionId, runId: run.id,
@@ -3557,8 +3582,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const details = event.message.details as { runId?: string; inputRef?: string } | undefined
       if (details?.runId !== run.id || !details.inputRef || !this.options.inputs) throw invalidArguments('引导来源无效')
       const input = await this.options.inputs.get(run.id, details.inputRef)
-      const attachments = input.attachmentIds.length ? await this.options.attachments?.resolve(run.sessionId, input.attachmentIds) : []
-      if (!attachments) throw invalidArguments('图片服务不可用')
+      const attachments = input.attachmentIds.length ? await this.options.attachments?.resolve(run.sessionId, input.attachmentIds, run.execution.origin.kind === 'local') : []
+      if (!attachments) throw invalidArguments('附件服务不可用')
       const messageId = `msg_input_${details.inputRef}`
       await this.store.saveMessageAtomic({ id: messageId, sessionId: run.sessionId, runId: run.id, recordId: '0',
         role: 'user', content: input.input!, references: input.references, commandSpans: input.commandSpans, attachments, createdAt: observedAt },
@@ -3746,8 +3771,18 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     return agent
   }
 
+  /** 仅在进入 Pi 时提取原生图片子序列；初始输入、引导和继续补齐共用。 */
+  private async inputImages(run: Run, items: readonly ChatAttachment[], inputRef?: string) {
+    return Promise.all(items.filter((item) => item.kind === 'image').map(async (image) => {
+      const port = this.options.attachments
+      if (!port) throw invalidArguments('附件服务不可用')
+      const content = inputRef ? await port.readInput(inputRef, run.sessionId, image) : await port.read(run.id, run.sessionId, image)
+      return { type: 'image' as const, ...content }
+    }))
+  }
+
   /** 按当前配置展开原文、技能及引用；引导复用解析规则并独立保留正式原文。 */
-  private async resolvePromptInput(run: Run, source: Pick<Run, 'input' | 'references' | 'commandSpans'> = run): Promise<string> {
+  private async resolvePromptInput(run: Run, source: Pick<Run, 'input' | 'references' | 'commandSpans' | 'attachments'> = run): Promise<string> {
     // 卡片不是聊天提交。首次执行与继续补齐复用同一原生提示，真实引导仍走下面的正文路径。
     if (source === run && run.planImplementation) {
       const { planId, revision } = run.planImplementation
@@ -3759,11 +3794,13 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (source === run && run.execution.origin.kind === 'automation') {
       return source.input
     }
-    const command = classifyInput(source.input, source.commandSpans)
+    const command = classifyInput(source.input, source.commandSpans, source.attachments?.length)
     if (command.invalidSkill) throw invalidArguments('Skill command name is invalid')
     const prepared = source === run ? this.executionConfigurations.get(run.id)?.explicitSkillBlocks : undefined
     const blocks = prepared ?? await this.expandSkills(this.configFor(run).skills, command.skills)
-    return appendContentReferences([...blocks, command.task].join('\n\n'), source.references)
+    const prompt = appendContentReferences([...blocks, command.task].join('\n\n'), source.references)
+    const manifest = attachmentManifest(source.attachments)
+    return manifest ? [prompt, manifest].filter(Boolean).join('\n\n') : prompt
   }
 
   /** 准入和引导共用同一总预算；任一入口失败时不提交部分提示词。 */
@@ -3851,14 +3888,17 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       if (entry.type !== 'message' || entry.message.role !== 'user') return false
       const content = entry.message.content
       const text = typeof content === 'string' ? content : content.filter((item) => item.type === 'text').map((item) => item.text).join('')
-      return text === expected && this.matchesImageInput(run, content)
+      return text === expected && this.matchesAttachmentInput(run, content)
     })
   }
 
-  /** 比较原始图片摘要与顺序；Pi prompt 原样持久化 ImageContent，不能只按文字判重。 */
-  private matchesImageInput(run: Run, content: string | readonly { type: string; data?: string; mimeType?: string }[]): boolean {
+  /** 分别校验原始有序清单和 Pi 原生图片的摘要、MIME、顺序。 */
+  private matchesAttachmentInput(run: Run, content: string | readonly { type: string; text?: string; data?: string; mimeType?: string }[]): boolean {
     const images = typeof content === 'string' ? [] : content.filter((item) => item.type === 'image')
-    const expected = run.attachments ?? []
+    const manifest = attachmentManifest(run.attachments)
+    const text = typeof content === 'string' ? content : content.filter((item) => item.type === 'text').map((item) => item.text).join('')
+    if (manifest && !text.endsWith(manifest)) return false
+    const expected = (run.attachments ?? []).filter((item) => item.kind === 'image')
     return images.length === expected.length && images.every((image, index) => image.mimeType === expected[index]!.mimeType &&
       typeof image.data === 'string' && crypto.createHash('sha256').update(Buffer.from(image.data, 'base64')).digest('hex') === expected[index]!.sha256)
   }
@@ -4332,6 +4372,10 @@ function getRunMarkerId(entry: {
   }
   const runId = (entry.data as { runId?: unknown } | undefined)?.runId
   return typeof runId === 'string' && runId ? runId : undefined
+}
+
+function attachmentReadUnavailable(): Error {
+  return Object.assign(new Error('当前无法读取文件附件，请选择支持工具调用的模型并检查附件工具权限'), { code: 'ATTACHMENT_READ_UNAVAILABLE' })
 }
 
 function invalidArguments(message: string): Error {

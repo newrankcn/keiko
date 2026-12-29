@@ -73,6 +73,7 @@ export type GatewayCapability =
   | 'conversation-history'
   | 'system-traces'
   | 'chat-images'
+  | 'chat-attachments'
   | 'session-input-queue'
   | 'session-plans'
   | 'plan-implementation'
@@ -540,7 +541,7 @@ export type { UpdateSessionInput } from '../domain/session.js'
 export interface StartRunRequest {
   input: string
   attachmentIds?: readonly string[]
-  /** 有序引用快照；正文、图片与引用至少一项非空。 */
+  /** 有序引用快照；正文、附件与引用至少一项非空。 */
   references?: readonly import('../domain/content-reference.js').ContentReference[]
   /** 用户确认的命令在原文中的位置。 */
   commandSpans?: readonly import('../domain/command.js').CommandSpan[]
@@ -671,6 +672,8 @@ export const GATEWAY_ERROR_CODES = {
   PLAN_FORBIDDEN: 'PLAN_FORBIDDEN',
   ATTACHMENT_INVALID: 'ATTACHMENT_INVALID',
   ATTACHMENT_TOO_LARGE: 'ATTACHMENT_TOO_LARGE',
+  ATTACHMENT_STORAGE_FULL: 'ATTACHMENT_STORAGE_FULL',
+  ATTACHMENT_READ_UNAVAILABLE: 'ATTACHMENT_READ_UNAVAILABLE',
   ATTACHMENT_LIMIT_EXCEEDED: 'ATTACHMENT_LIMIT_EXCEEDED',
   ATTACHMENT_NOT_FOUND: 'ATTACHMENT_NOT_FOUND',
   ATTACHMENT_ALREADY_BOUND: 'ATTACHMENT_ALREADY_BOUND',

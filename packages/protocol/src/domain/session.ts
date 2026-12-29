@@ -394,8 +394,8 @@ export interface Run {
   input: string
   /** 方案卡片发起的目标，从创建事件投影，不对应正式用户消息。 */
   planImplementation?: PlanImplementationTarget
-  /** 从原始输入记录投影的有序图片元数据，不对应 runs 表字段；无图片时可省略。 */
-  attachments?: readonly import('./attachment.js').ImageAttachment[]
+  /** 从原始输入记录投影的有序附件元数据，不对应 runs 表字段；无附件时可省略。 */
+  attachments?: readonly import('./attachment.js').ChatAttachment[]
   /** 从原始输入 JSON 投影的有序引用快照，不对应 runs 表字段。 */
   references?: readonly import('./content-reference.js').ContentReference[]
   /** 用户确认的命令在原文中的位置。 */
@@ -439,8 +439,8 @@ export interface Message {
   role: MessageRole
   /** 消息文本正文 */
   content: string
-  /** 用户显式提交的图片，正文不包含 Base64 或本地路径。 */
-  attachments?: readonly import('./attachment.js').ImageAttachment[]
+  /** 用户显式提交的附件，正文不包含 Base64 或本地路径。 */
+  attachments?: readonly import('./attachment.js').ChatAttachment[]
   /** 用户显式提交的引用资料，与正文及其授权语义分开保存。 */
   references?: readonly import('./content-reference.js').ContentReference[]
   /** 用户确认的命令在原文中的位置。 */

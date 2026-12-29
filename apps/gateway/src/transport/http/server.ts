@@ -81,7 +81,7 @@ import { registerRunRoutes } from './routes/runs.js'
 import { registerSessionInputRoutes } from './routes/session-inputs.js'
 import type { SessionInputService } from '../../infrastructure/session-input-service.js'
 import { registerAttachmentRoutes } from './routes/attachments.js'
-import type { ImageAttachmentService } from '../../infrastructure/image-attachment-service.js'
+import type { ChatAttachmentService } from '../../infrastructure/chat-attachment-service.js'
 import type { SandboxFileStore } from '../../infrastructure/sandbox/sandbox-file-store.js'
 import { registerPlanRoutes } from './routes/plans.js'
 import { registerTaskGroupRoutes } from './routes/task-groups.js'
@@ -132,7 +132,7 @@ export interface ServerDependencies {
   gatewayAccessManagement?: { settings: SettingsManager; managed: boolean }
   /** 实例级观察采集与查询；缺失时不公开系统观察能力。 */
   telemetry?: import('@keiko/protocol').TelemetryPort & import('@keiko/protocol').TraceQueryPort
-  attachments?: ImageAttachmentService
+  attachments?: ChatAttachmentService
   inputs?: SessionInputService
   plans?: SessionPlanService
   /** 当前 Gateway 实例共享的网页浏览器；缺失时不注册页面控制入口。 */
@@ -215,7 +215,7 @@ function safeTokenEqual(actual: string, expected: string): boolean {
 
 function createDefaultGatewayStatus(deps: Pick<
   ServerDependencies,
-  'modelProviderService' | 'agentConfiguration' | 'jobs' | 'agentDeletion' | 'mcpServerService' | 'channelManager' | 'memory' | 'attachments' | 'inputs' | 'worktrees' | 'gitCommits' | 'plans' | 'systemSettings' | 'systemUpdates' | 'systemBackups' | 'telemetry' | 'vault' | 'authService' | 'skillManagement' | 'managedBrowser' | 'requireAuth' | 'gatewayToken' | 'automations' | 'sandboxCapabilities'
+  'modelProviderService' | 'agentConfiguration' | 'jobs' | 'agentDeletion' | 'mcpServerService' | 'channelManager' | 'memory' | 'attachments' | 'sandboxFiles' | 'inputs' | 'worktrees' | 'gitCommits' | 'plans' | 'systemSettings' | 'systemUpdates' | 'systemBackups' | 'telemetry' | 'vault' | 'authService' | 'skillManagement' | 'managedBrowser' | 'requireAuth' | 'gatewayToken' | 'automations' | 'sandboxCapabilities'
 >): GatewayStatusResponse {
   const sandbox = deps.sandboxCapabilities?.getSummary()
   return {
@@ -266,6 +266,7 @@ function createDefaultGatewayStatus(deps: Pick<
       ...(deps.systemUpdates ? ['system-update' as const] : []),
       ...(deps.systemBackups ? ['system-backup' as const] : []),
       ...(deps.attachments ? ['chat-images' as const] : []),
+      ...(deps.attachments && deps.sandboxFiles && deps.inputs ? ['chat-attachments' as const] : []),
       ...(deps.inputs ? ['session-input-queue' as const] : []),
       ...(deps.memory ? ['agent-memory' as const] : []),
       ...(deps.modelProviderService ? ['model-providers' as const] : []),

@@ -1,13 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import { assertContentReferenceCommand, classifyInput, type CommandSpan, type SessionInputSnapshot, type SessionInputView } from '@keiko/protocol/domain'
-import { CornerDownLeft, Image as ImageIcon, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react'
+import { CornerDownLeft, MoreHorizontal, Pencil, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { assertInlineReferencesAvailable, gatewayClient, isInlineCommandsAvailable } from '../../models/gateway/api.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
 import { prepareDraftReferences } from '../../models/conversation/content-reference-draft.js'
 import { replyTargetLabel } from '../../models/conversation/channel-replies.js'
-import { MessageImages } from './MessageImages.js'
-import { Attachment, AttachmentActions, AttachmentContent, AttachmentGroup, AttachmentMedia, AttachmentTitle } from '../../ui/attachment.js'
+import { MessageAttachments } from './MessageAttachments.js'
 import { Button } from '../../ui/button.js'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../../ui/dropdown-menu.js'
 import { PromptEditor, type PromptEditorHandle } from './PromptEditor.js'
@@ -63,7 +62,7 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
       if (hasTags && !isInlineCommandsAvailable()) throw new Error('当前 Gateway 不支持命令标签，请先升级')
       const submitted = prepareDraftReferences(references, draft, tags)
       assertInlineReferencesAvailable(submitted, item.references)
-      assertContentReferenceCommand(draft, submitted, tags)
+      assertContentReferenceCommand(draft, submitted, tags, item.webOrigin ? 0 : attachments.length)
       void act(() => gatewayClient.editSessionInput(sessionId, item.id, {
         revision, input: draft, references: submitted, ...(hasTags ? { commandSpans: tags } : {}), attachmentIds: attachments.map(({ id }) => id),
       }))
@@ -84,30 +83,15 @@ function QueuedInput({ item, sessionId, runId, canSteer, disabled, onSnapshot }:
             references={references}
             onChange={(input, spans, refs) => { setDraft(input); setTags(spans); setReferences(refs) }}
             onKeyDown={(event) => { if (event.key === 'Escape' && !busy) setEditing(false) }} />
-          {attachments.length > 0 && <AttachmentGroup>
-            {attachments.map((image) => <Attachment key={image.id} size="sm" className="max-w-56">
-              <AttachmentMedia variant="icon" className="size-5">
-                <ImageIcon aria-hidden="true" className="size-3" />
-              </AttachmentMedia>
-              <AttachmentContent>
-                <AttachmentTitle title={image.fileName}>{image.fileName}</AttachmentTitle>
-              </AttachmentContent>
-              <AttachmentActions>
-                <button type="button" aria-label={`移除图片 ${image.fileName}`} disabled={busy}
-                  className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
-                  onClick={() => setAttachments((current) => current.filter((item) => item.id !== image.id))}>
-                  <X aria-hidden="true" className="h-3 w-3" />
-                </button>
-              </AttachmentActions>
-            </Attachment>)}
-          </AttachmentGroup>}
+          <MessageAttachments sessionId={sessionId} attachments={attachments} disabled={busy}
+            onRemove={(id) => setAttachments((current) => current.filter((attachment) => attachment.id !== id))} />
           <div className="flex justify-end gap-2"><Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(false)}>取消</Button>
             <Button size="sm" disabled={menuDisabled || (!draft.trim() && !references.length && !attachments.length)} onClick={save}>保存</Button></div>
         </> : <>
           {(item.input || item.references.length > 0) && <p className={`text-[13px] ${item.references.length ? '' : 'line-clamp-3'}`}>
             <UserMessageContent input={item.input} commandSpans={item.commandSpans} references={item.references} />
           </p>}
-          {item.attachments.length > 0 && <MessageImages sessionId={sessionId} attachments={item.attachments} />}
+          {item.attachments.length > 0 && <MessageAttachments sessionId={sessionId} attachments={item.attachments} />}
           {referenceSummary && <p className="text-muted-foreground">{referenceSummary}</p>}
         </>}
       </div>

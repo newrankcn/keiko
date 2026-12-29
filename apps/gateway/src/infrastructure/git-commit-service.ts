@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { copyFile, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { CommitMessageGenerator } from '@keiko/protocol'
@@ -7,7 +7,6 @@ import { withWorktreeRepository, worktreeRepository } from '@keiko/workspace'
 import {
   collectCommitEvidence, gitEnvironment, gitError, locateRepository, optionalGit, readBranchState, readGitChanges, readGitFileDiff, readStatus, runGit,
 } from './git-changes.js'
-import { containsPath } from './worktree-paths.js'
 
 const COMMIT_TIMEOUT_MS = 120_000
 const PUSH_TIMEOUT_MS = 300_000
@@ -16,12 +15,11 @@ const GENERATION_TIMEOUT_MS = 60_000
 /**
  * 用户在已认证 HTTP 请求中显式发起的提交、推送和提交信息生成。
  * 不是模型工具调用，不经过 allow / ask / deny；写操作只在仓库根目录执行，与同仓库工作树管理串行，
- * 目录或其上下级仍有执行器、或正在删除工作树时拒绝。不暴露任意 Git 参数。
+ * 不因任务执行而拒绝写入，但仍保护正在删除的工作树和 Agent 目录。不暴露任意 Git 参数。
  */
 export class GitCommitService {
   constructor(
     private readonly assertDirectoryAvailable: (directory: string) => void,
-    private readonly executingRoots: () => readonly string[],
     private readonly generator: CommitMessageGenerator,
     private readonly onGenerationFailure?: (code: string) => void,
   ) {}
@@ -44,7 +42,7 @@ export class GitCommitService {
   /**
    * 创建一次本地提交。使用临时索引：失败时不改变用户原有的暂存选择；
    * 成功后把真实暂存区同步到新 HEAD，不改动工作区文件。
-   * @throws GIT_CONFLICTS / GIT_NOTHING_TO_COMMIT / GIT_COMMIT_FAILED / GIT_INDEX_SYNC_FAILED / GIT_OPERATION_BUSY
+   * @throws GIT_CONFLICTS / GIT_NOTHING_TO_COMMIT / GIT_COMMIT_FAILED / GIT_INDEX_SYNC_FAILED
    */
   commit(directory: string, input: { message: string; includeUnstaged: boolean }): Promise<GitCommitResult> {
     return this.write(directory, async () => {
@@ -63,7 +61,7 @@ export class GitCommitService {
   /**
    * 推送当前分支：remote 为 null 时使用已配置上游，否则推送到已有远端并设置上游。
    * 不使用 force，禁止凭据交互，超时 300 秒。
-   * @throws GIT_DETACHED_HEAD / GIT_REMOTE_NOT_FOUND / GIT_UPSTREAM_NOT_CONFIGURED / GIT_PUSH_FAILED / GIT_OPERATION_BUSY
+   * @throws GIT_DETACHED_HEAD / GIT_REMOTE_NOT_FOUND / GIT_UPSTREAM_NOT_CONFIGURED / GIT_PUSH_FAILED
    */
   push(directory: string, remote: string | null): Promise<GitPushResult> {
     return this.write(directory, async () => {
@@ -129,22 +127,15 @@ export class GitCommitService {
     }
   }
 
-  /** 写操作门禁：仓库根目录 → 同仓库串行 → 工作树未在删除 → 目录无执行器。 */
+  /** 写操作只允许仓库根目录，进入同仓库串行队列后复核目录未在删除。 */
   private async write<T>(directory: string, action: () => Promise<T>): Promise<T> {
     await requireRepositoryRoot(directory)
     let repository: string
     try { repository = await worktreeRepository(directory) } catch {
       throw gitError('GIT_UNAVAILABLE', '无法读取 Git 仓库，请在终端检查 Git。')
     }
-    return withWorktreeRepository(repository, async () => {
+    return withWorktreeRepository(repository, () => {
       this.assertDirectoryAvailable(directory)
-      const canonical = await realpath(directory)
-      for (const root of this.executingRoots()) {
-        const executing = await realpath(root).catch(() => resolve(root))
-        if (containsPath(canonical, executing) || containsPath(executing, canonical)) {
-          throw gitError('GIT_OPERATION_BUSY', '该目录仍有任务执行或执行器尚未退出，请结束后再提交或推送。')
-        }
-      }
       return action()
     })
   }

@@ -141,7 +141,7 @@ Gateway 创建 Run 时把当前日期、时间和时区附加到系统提示词�
 
 `PiTaskRuntime.start` 的执行顺序：
 
-1. 校验 Session 生命周期与可信执行来源，在当前 Runtime 内存中按 Session 和幂等键合并提交；匹配时共享创建结果或返回原 Run 的当前句柄，不重新执行，不重新读取 Project 或 Agent 默认目录。成功记录最多保留 1 小时和 1000 条，重启、过期或容量淘汰后不保证复用。新建再校验 Agent、模型和工作目录选择；渠道 Run 必须匹配持久化入站来源，已绑定时直接读取原 Run，待创建时必须为 `starting`；扩展通过普通 API 创建本地 Run，不再新增扩展来源。
+1. 校验 Session 生命周期与可信执行来源，在当前 Runtime 内存中按 Session 和幂等键合并提交；匹配时共享创建结果或返回原 Run 的当前句柄，不重新执行，不重新读取 Project 或 Agent 默认目录。内存最多缓存 1 小时和 1000 条成功记录；本地直发另在准备附件、模型和工作区之前查询首次受理摘要，重启、缓存过期或淘汰不影响同会话重试。新建再校验 Agent、模型和工作目录选择；渠道 Run 必须匹配持久化入站来源，已绑定时直接读取原 Run，待创建时必须为 `starting`；扩展通过普通 API 创建本地 Run，不再新增扩展来源。
 2. 解析实际目录、资源授权、工具策略和工具版本。
 3. 在存储准入门禁内复核实际选中的项目目录未变化（名称/简介不参与），于所属 Agent 库事务中创建 Run 和 `run.created` 事件；新输入的消息 ID、顺序与角色作为事件提交索引保存；显式编辑和继续走原 Run 重开入口。
 4. 唯一 Runtime 在启动异步驱动前同步登记 `active` Map 和 Session 执行所有权，同一 Run 的并发入口共用执行器；旧 Run 即使已写终态，也须等工具、嵌套调用、输入提交与事件投影全部退出后才释放 Session 门禁。Pi Runtime 的 RunConcurrencyGate 按全局 8、单 Agent 4 限制占用；渠道/本地持久队列在创建 Run 前同步预约，满载时原队列回退，不留空悬 Run。实例锁保证同一数据集合只有一个 Gateway 驱动。
@@ -156,7 +156,7 @@ Gateway 创建 Run 时把当前日期、时间和时区附加到系统提示词�
 
 宿主诊断统一由 FileLogger 写入有界文件：HTTP 失败边界与异步宿主操作分别记录请求 ID、操作 ID、失败阶段和脱敏异常链，普通 JSON 错误及页面提示提供相同定位标识。扩展操作在静态预检前建立，版本不兼容显示实际插件和当前／要求版本，并在所有管理入口映射为固定 400；共享宿主仍校验全部启用目标。子进程启动诊断有界保留，激活错误在公开归一化前通过 IPC 记录；日志文件不可写时回退 stderr。诊断不采集请求体、配置、工具参数或业务正文，不作为调度事实或重试依据。实现及默认过滤、生效方式见[日志配置](../configuration.md#日志)，源码尚未运行验收。
 
-`/plan` 进入会话计划模式，`/plan <需求>` 进入后开展调查；Web 独立指令复用 Session POST，不创建 Run 或调用模型，空白草稿在首次创建会话时保存选择。HTTP/渠道直接发送时复用 Run 并以固定确认完成，不启动 Pi AgentSession 或请求模型；带需求时仅将需求作为模型输入，原始指令仍保留在 SQLite 正式历史。每次新建或恢复执行从当前 Session.mode 装配调查及计划保存指引，普通模式显式覆盖历史计划指引；同一次执行的压缩沿用本轮内存配置，恢复重新装配。Session `mode` 是控制事实，切换在统一存储准入与空闲检查后保存；模式切换不改变工具集合、Auto/Full 或审批规则，不提供强制副作用隔离。
+无任务且无附件的 `/plan` 只进入会话计划模式；本地 `/plan` 携文件、图片或混排附件与 `/plan <需求>` 一样交由模型，标签形式同理，不要求额外正文。Web 独立指令复用 Session POST，不创建 Run 或调用模型，空白草稿在首次创建会话时保存选择。HTTP/渠道发送独立控制指令时复用 Run 并以固定确认完成，不启动 Pi AgentSession 或请求模型；带需求时在执行视图去除命令，保留任务、引用及附件，原始指令仍保留在 SQLite 正式历史。每次新建或恢复执行从当前 Session.mode 装配调查及计划保存指引，普通模式显式覆盖历史计划指引；同一次执行的压缩沿用本轮内存配置，恢复重新装配。Session `mode` 是控制事实，切换在统一存储准入与空闲检查后保存；模式切换不改变工具集合、Auto/Full 或审批规则，不提供强制副作用隔离。
 
 普通本地及渠道新 Run 默认追加 `plan_list/get/write` 受控工具，由 Gateway 的 `SessionPlanService` 通过 Protocol 端口管理当前会话计划，不扩大通用文件访问。计划模式先核查现状、澄清影响方案的决策，不安排依赖未决答案的步骤；形成可实施方案后保存 Markdown 文档，同一需求的方案变更更新原计划。唯一允许的文件写入是 `plan_write`，其他实施须退出模式。文档保存在 `<dataRoot>/agents/<agentId>/sessions/<sessionId>/plans/<主题>-<6位随机字符>.md`，主题和随机后缀由宿主规范化、生成，文件名固定，随机字符使用 `a-z0-9`；与项目及工作树无关。工具意图先持久化，文件队列内复核 Run/Session 生命周期及来源，更新使用 revision 与原子替换；同一创建调用不重复落盘，结果未知不重放。列表、预览和下载按会话鉴权读取，Web 复用 Markdown 侧栏，不提供任意宿主路径。读写计入删除占用，逻辑删除后不可访问，现有清理 Worker 在本地删除事务提交后删除整个会话目录并重试失败清理。退出模式保留，重置后仍归属旧实体。不新增数据库表或迁移，恢复按当前配置重新装配工具。字段、命名、限额及生效边界见[计划模式](../configuration.md#计划模式)和[会话计划文档 API](../reference/http/plans.md)。
 
@@ -179,7 +179,7 @@ Run 不设置总时限。普通模型请求从实际调用流开始，独立执�
 
 自动驱动和迟到回调不能改写终态 `completed`、`failed`、`cancelled`。用户显式编辑或继续可重开最后一个已结束的本地 Run，必须等待旧执行器、工具与事件投影全部退出，再在事务中检查 Session 单活跃和渠道队列。取消传播 `AbortSignal` 并中止 Pi Session，但不回滚已经发生的物理副作用。
 
-用户仅可对最后一轮失败或停止的普通 local Run 发起继续，正常完成、独立 `/compact` 和独立 `/plan` 拒绝继续。`POST /v1/runs/:runId/continue` 将原 Run 重新置为 pending，保留原文、正文、工具结果与执行历史，不创建新 Run 或正式用户消息；Pi 写入新的执行段标记，通过隐藏 custom message 继续原上下文。配置从当前 Session 与 Agent 读取，轮数继续累计。`run.reopened` 和其操作幂等键确定恢复边界，自动恢复仅处理本段工具与审批；历史未知副作用只提示模型核对，不重放旧调用。Pi 输入写入前失败可补齐原文字和图片，已执行但原上下文缺失时拒绝猜测。Web 原位追加正文和工具过程，复制、文件修改和 Todo 均取同一 Run。详见 [Run API](../reference/http/runs.md#异常重试与继续对话)。
+用户仅可对最后一轮失败或停止的普通 local Run 发起继续，正常完成、独立 `/compact` 和独立 `/plan` 拒绝继续。`POST /v1/runs/:runId/continue` 将原 Run 重新置为 pending，保留原文、正文、工具结果与执行历史，不创建新 Run 或正式用户消息；Pi 写入新的执行段标记，通过隐藏 custom message 继续原上下文。配置从当前 Session 与 Agent 读取，轮数继续累计。`run.reopened` 和其操作幂等键确定恢复边界，自动恢复仅处理本段工具与审批；历史未知副作用只提示模型核对，不重放旧调用。Pi 输入写入前失败可补齐原文字、附件和引用，已执行但原上下文缺失时拒绝猜测。Web 原位追加正文和工具过程，复制、文件修改和 Todo 均取同一 Run。详见 [Run API](../reference/http/runs.md#异常重试与继续对话)。
 
 ## 6. 工具与审批
 
@@ -258,11 +258,11 @@ Project 契约无 version，局部更新在存储准入内仅合并提交字段�
 
 项目支持通过 Git 管理工作树：列表、创建新分支、会话选择与删除预览复用现有项目和 Run 目录边界，不新增执行内核或工作树数据库表。普通本地及当前主会话在空闲时可更新 `workDirectory`，新 Run 按真实目录和资源权限重新解析，并在最终准入核对会话位置未变；已接管执行保持本轮内存目录，恢复重新读取当前选择，历史工具差异保留原绝对路径与补丁。默认目录与 Meerkat 一致，位于独立的 `<dataRoot>/worktrees/`，与 workspace 目录并列；当前 Auto access 只为所选工作树目录生成资源排除例外，Full access 沿用自身权限语义。相同仓库的创建与删除串行；删除先关闭新目录引用，再检查全部 Agent 会话、活动任务和仍在退出的执行器、已登记目录及本地状态，并按预览修订调用无 force 的 Git remove。外部写入不受应用内锁保护，不宣称与 Git／SQLite 原子化；详细契约见[工作树 API](../reference/http/worktrees.md)。
 
-Web 可查看当前工作目录的未提交文件及单文件差异，并执行用户显式发起的 Git 提交与推送：只支持仓库根目录，差异只读取 status 列出的文件并沿用宿主敏感目录排除；写操作与同仓库工作树管理串行，目录仍有执行器时拒绝；不属于模型工具调用，不经过工具审批，也不新增持久化表。提交信息生成使用当前会话模型的独立无工具 Pi Session，生成器接口位于 `packages/protocol` 的 ports；详细契约见[Git 提交与推送 API](../reference/http/git.md)。
+Web 可查看当前工作目录的未提交文件及单文件差异，并执行用户显式发起的 Git 提交与推送：只支持仓库根目录，差异只读取 status 列出的文件并沿用宿主敏感目录排除；写操作与同仓库工作树管理串行，不因任务占用目录而拒绝。当前会话有任务或排队输入时，Web 仅提醒用户核对改动。用户发起的 Git 操作不属于模型工具调用，不经过工具审批，也不新增持久化表。提交信息生成使用当前会话模型的独立无工具 Pi Session，生成器接口位于 `packages/protocol` 的 ports；详细契约见[Git 提交与推送 API](../reference/http/git.md)。
 
 输入区支持在消息光标处输入 `@` 选择当前工作目录下的文件或目录，通过 `GET /v1/system/file-mentions` 有界列举和搜索路径元数据，支持子目录浏览和键盘选择。宿主按会话权限偏好优先、Agent 默认模式兜底校验目录，未创建会话的草稿可提供权限偏好；搜索不读取正文或跟随符号链接；选中路径以带引号的绝对路径进入既有用户消息，不新增附件、Run 字段或模型上下文通道。Agent 后续读取内容继续通过原工具策略与审批链路；切换会话、Agent、目录或访问模式后旧候选失效。接口边界见 [Gateway API](../reference/http/gateway.md#5-查询文件与目录引用候选)。
 
-Web 本地会话正文与方案阅读预览支持选中文字后直接引用、或与内联批注一起加入消息草稿。引用是有序纯文本快照，以 Protocol 的 `ContentReference` 独立于 `input/content` 传递，可选 `comment` 与原文共用最多 10 段、单段 32 KiB、合计 64 KiB 的 UTF-8 预算。草稿沿用当前页面内存生命周期，引用与批注不写回来源；正文、图片、引用至少一项非空，独立控制指令不能附引用。原始正文与引用同事务保存于现有 `keiko.host-message` JSON，Run 和 Message 从同一引用投影。支持 `inline-references` 的 Gateway 在队列和正式消息中保留各引用相对原始正文的 UTF-16 插入点 `offset`，同位置按数组顺序显示。旧列表不补位置，按原顺序前置。展示位置和草稿方案标题不送入模型。资料与批注在技能展开后随原 Pi prompt 提交，保持正式用户授权来源为原始正文，恢复与继续不重复注入。扩展通过 `runs.start/edit` 及会话类型化查询复用同一规则。字段及预算见 [Run API](../reference/http/runs.md#创建-run) 和[Extension 会话 API](../extensions/api/conversations.md)。
+Web 本地会话正文与方案阅读预览支持选中文字后直接引用、或与内联批注一起加入消息草稿。引用是有序纯文本快照，以 Protocol 的 `ContentReference` 独立于 `input/content` 传递，可选 `comment` 与原文共用最多 10 段、单段 32 KiB、合计 64 KiB 的 UTF-8 预算。草稿沿用当前页面内存生命周期，引用与批注不写回来源；正文、附件、引用至少一项非空，独立控制指令不能附引用。原始正文与引用同事务保存于现有 `keiko.host-message` JSON，Run 和 Message 从同一引用投影。支持 `inline-references` 的 Gateway 在队列和正式消息中保留各引用相对原始正文的 UTF-16 插入点 `offset`，同位置按数组顺序显示。旧列表不补位置，按原顺序前置。展示位置和草稿方案标题不送入模型。资料与批注在技能展开后随原 Pi prompt 提交，保持正式用户授权来源为原始正文，恢复与继续不重复注入。扩展通过 `runs.start/edit` 及会话类型化查询复用同一规则。字段及预算见 [Run API](../reference/http/runs.md#创建-run) 和[Extension 会话 API](../extensions/api/conversations.md)。
 
 ## 8. 会话 SQLite 持久化
 
@@ -270,7 +270,7 @@ Web 本地会话正文与方案阅读预览支持选中文字后直接引用、�
 
 复用 `run_events`，不新增消息表、队列表、检查点表或 Session 字段。表为 11 列、8 个显式索引；新增 entry_id、parent_entry_id、data_id，从同一已校验正文生成。Pi 原生类别及内置 Custom 分别使用固定 pi.* / custom.* 分类。公开事件使用 `(session_id, run_id, seq)`；正式消息统一由 message.committed 确认，消息历史、召回及压缩水位使用提交记录 id 的十进制字符串，取消独立消息 seq。工具事件通过 tool_invocation_id 关联内部调用，正文仍按精确记录引用读取；共享多调用的 Assistant 不绑定单一调用。内部记录不公开。
 
-所有 Run 查询先取得 Session 归属。Entry、工具固定事实、队列及创建幂等查重收口到最外层 BEGIN IMMEDIATE 事务：相同内容复用原 ID、序号及时间，冲突或现存重复报一致性错误。数据库继续保证公开事件 seq、活动 Run 唯一性和外键，不设置 JSON 表达式或分类唯一索引。创建幂等使用 NULL Session 范围、固定类型和 data_id；删除目标反查只扫描该类别。编辑批量检查保留记录的引用后删除正文，保留原用户提交行和输入消费引用；整 Session 在一个事务内清除同会话事实及对应创建幂等绑定。
+所有 Run 查询先取得 Session 归属。Entry、工具固定事实、队列及创建幂等查重收口到最外层 BEGIN IMMEDIATE 事务：相同内容复用原 ID、序号及时间，冲突或现存重复报一致性错误。数据库继续保证公开事件 seq、活动 Run 唯一性和外键，不以 JSON 表达式唯一索引代替业务校验。Session 创建幂等使用 NULL Session 范围、固定类型和 data_id；删除目标反查只扫描该类别。编辑批量检查保留记录的引用后删除正文，保留原用户提交行和输入消费引用；整 Session 在一个事务内清除同会话事实及对应创建幂等绑定。
 
 新 Session 使用 Pi 的公开 `uuidv7()`，应用和 Pi ID 一致。创建幂等键的 hash 在内部行绑定最终实体，跨库准入拒绝冲突；实体删除后保留绑定至文件清理完成，同键随后创建使用新 ID。Session、Run 和 Approval 仍按公开 ID 遍历已发现库定位，跨库重复拒绝访问；配置内 Agent 和已发现历史库沿用现有管理边界。
 
@@ -329,7 +329,7 @@ Auto → Full 后，尚未执行的工具使用 Full；Full → Auto 后，尚�
 
 当前 HTTP 协议版本为 3，路由前缀继续使用 `/v1`。普通 JSON 统一返回 `{ code, data, msg }`：成功 code 为数字 0，原业务对象放入 data，无数据成功为 HTTP 200 / data null；失败保留 HTTP 4xx/5xx，并映射为 Protocol 集中登记的数字业务码，从 50001 起按每 100 个号码划分模块。错误 data 默认为 null，只有必要的脱敏 diagnostics 或最新 settingsRevision。未登记异常使用 50001，不把底层异常栈交给调用方。
 
-SDK 校验包络后解包 data，异常保留数字 responseCode、可读内部 code 和 HTTP status。服务端、SDK、CLI、服务探测与 Web 同步切换。SSE、图片、HTML、静态资源和 HEAD 保持各自内容语义，传输开始前的失败统一 JSON，SSE 开始后的任务失败通过终态事件表达。Run.errorReason、工具结果、扩展诊断和事件 data 内的领域原因仍使用字符串，不重写历史事实。字段与编号见 [API 文档](../reference/http/README.md)、[错误码字典](../reference/http/errors.md)。
+SDK 校验包络后解包 data，异常保留数字 responseCode、可读内部 code 和 HTTP status。服务端、SDK、CLI、服务探测与 Web 同步切换。SSE、附件内容、HTML、静态资源和 HEAD 保持各自内容语义，传输开始前的失败统一 JSON，SSE 开始后的任务失败通过终态事件表达。Run.errorReason、工具结果、扩展诊断和事件 data 内的领域原因仍使用字符串，不重写历史事实。字段与编号见 [API 文档](../reference/http/README.md)、[错误码字典](../reference/http/errors.md)。
 
 Gateway 提供：
 
@@ -340,7 +340,7 @@ Gateway 提供：
 - 企业微信多账号配置、独立 Secret 管理与脱敏运行状态；设置中心保存后在线应用并按需重建连接。
 - 按 Run 顺序号续读的 SSE 事件。
 
-Run 创建要求 `Idempotency-Key`。当前 Gateway 进程的缓存有效期内，同一 Session 相同键和相同输入、附件顺序及来源返回原 Run；相同键但载荷不同返回 `IDEMPOTENCY_CONFLICT`。并发相同提交共享创建结果，失败创建不保留缓存；成功记录保留 1 小时、最多 1000 条，按成功受理顺序淘汰，不持久化创建幂等键。重启、过期或淘汰后应先查询会话事实，原键可能创建新 Run。渠道跨重启排重依赖入站消息身份和同事务提交的 `run_id`；编辑、继续的操作键仍保存在 `run.reopened` 事件。
+Run 创建要求 `Idempotency-Key`。同一 Session 相同键和相同输入、附件顺序及来源返回原 Run；相同键但载荷不同返回 `IDEMPOTENCY_CONFLICT`。并发相同提交共享创建结果，失败创建不保留缓存；成功记录保留 1 小时、最多 1000 条，按成功受理顺序淘汰。本地直发另将键和首次请求的摘要作为内部 `session.run_submission` 与 Run 同事务保存，不保存原始创建键，不占 SSE 序号；排队输入使用自身持久化摘要，编辑和取消不改变原始幂等身份。方案实施不使用直发回执。渠道跨重启排重依赖入站消息身份和同事务提交的 `run_id`；编辑、继续的操作键仍保存在 `run.reopened` 事件。
 
 SSE 从 SQLite 读取，不直接订阅 Pi 内存事件。客户端可用 `after` 序号断线续读，事件顺序由持久化层保证。
 
@@ -356,11 +356,11 @@ Web 通过 `ConversationSnapshot.currentTaskGroup` 与实时 `task_group.updated
 
 普通队列逐项调用 TaskRuntime.start 创建独立 Run，不采用 Pi followUp；旧执行器、投影和工具退出后才唤醒。停止/失败持久化暂停，明确恢复后再发送。计划内优雅停机释放未送达的本地队列与本地引导项回到 `queued` 且不置 `INPUT_FAILED` 暂停，重启后随恢复自动续跑；启动恢复时未开始分发的队列项同样直接回队续跑，而异常崩溃遗留、投递结果不明的本地引导项仍保守暂停队列，已送达项不重发。不接受外部渠道会话的本地追加；Web 手动引导仅限当前本地 running 执行器，渠道宿主可将同账号、Peer 和发送者的队首普通文本自动引导当前渠道 running 执行器，二者不交叉注入。
 
-引导采用公开 Pi sendCustomMessage 的 steer 方式，宿主专属 customType=`keiko.user-input`、details.inputRef 及 runId 标识来源，认领绑定最新 run.created/run.reopened。当前模型和工具自然完成，每个安全边界消费一条。原生 Entry、正式 user 原文/图片/引用、提交事件与 delivered 状态同事务落库；普通 Entry 刷新不能抢先提交引导，下一次模型分发等待投影屏障并再次核对 Run 状态。待发送项不构成当前用户授权，记忆与档案只核对本 Run 正式用户原文或正式问答。
+引导采用公开 Pi sendCustomMessage 的 steer 方式，宿主专属 customType=`keiko.user-input`、details.inputRef 及 runId 标识来源，认领绑定最新 run.created/run.reopened。当前模型和工具自然完成，每个安全边界消费一条。原生 Entry、正式 user 原文/有序附件/引用、提交事件与 delivered 状态同事务落库；普通 Entry 刷新不能抢先提交引导，下一次模型分发等待投影屏障并再次核对 Run 状态。待发送项不构成当前用户授权，记忆与档案只核对本 Run 正式用户原文或正式问答。
 
 对话投影增加 user 块，保证助手正文/工具、引导和后续回复按真实顺序排列。run.input 始终为初始原文；含引导的 Run 不支持旧整轮编辑，继续保留原历史。独立会话 SSE 发送完整队列快照及 activeRunId，重连重新读取，不占 Run SSE seq。关闭页面后调度继续，宿主关闭先停止认领，再等待执行器与协调器退出。
 
-Protocol 与存储读写边界校验记录结构及状态机，SQLite 保留基础完整性与唯一索引，不增加队列专属业务表或数据库触发器。附件按 Session 登记，队列只保存自己的清单，ready 文件统一随会话保留。完整字段与接口见[会话输入 API](../reference/http/session-inputs.md)、[数据库 DDL 维护](../database-schema.md)及[配置参考](../configuration.md#运行中输入排队与引导)。
+Protocol 与存储读写边界校验记录结构及状态机，SQLite 保留基础完整性与唯一索引，不增加队列专属业务表或数据库触发器。附件按 Session 登记，队列只保存自己的有序 ID，送达时与正式消息同事务交接。正式编辑省略清单时保留，队列编辑省略视为空；两者显式数组均为全量替换。完整字段与接口见[会话输入 API](../reference/http/session-inputs.md)、[数据库 DDL 维护](../database-schema.md)及[配置参考](../configuration.md#运行中输入排队与引导)。
 
 ## 11. 生命周期与安全
 
@@ -403,7 +403,7 @@ Gateway 默认监听回环地址，`keiko.json` 的 `gateway.port` 指定监听�
 | 不同 Session 共用目录 | 可并行执行且上下文隔离 |
 | SSE 断线续读 | 按序号返回未消费事件，不重复物理执行 |
 | 上下文接近窗口 | Pi 压缩内存上下文并提交完整 Entry并继续，Keiko 投影压缩事件；Desktop 与消息渠道在压缩期间显示“上下文压缩中” |
-| 计划模式 | 独立 `/plan` 不请求模型；带需求调查并保存会话计划文档，修订冲突拒绝覆盖；计划与项目无关、退出后保留并随会话清理 |
+| 计划模式 | 无任务且无附件的 `/plan` 不请求模型；本地携附件时由模型处理；带需求调查并保存会话计划文档，修订冲突拒绝覆盖；计划与项目无关、退出后保留并随会话清理 |
 | Web 方案卡片 | 创建与后续修订各显示在对应轮尾，同轮同方案去重，刷新恢复；查看打开当前版本，点击实施在同一事务切回普通模式并创建 Run，不入队、不新增用户消息 |
 | 独立 `/compact` | 跳过普通模型回答并手动压缩当前 Session；无可压缩历史时固定提示且不请求模型 |
 | 崩溃恢复 | 只恢复可确认安全的检查点，未知副作用不重放 |
@@ -411,11 +411,17 @@ Gateway 默认监听回环地址，`keiko.json` 的 `gateway.port` 指定监听�
 默认测试使用 Pi 原生流协议的确定性模型和逐例独立的临时磁盘数据根目录。真实 Provider 只用于显式联调。
 
 
-## 聊天图片输入
+## 对话附件与会话文件
 
-本地 HTTP、Desktop/Web（普通、项目和可续聊的渠道会话）及企微入站图片沿同一 Pi 执行链路：宿主上传并在 Agent 库 attachments 登记 Session 文件，队列载荷及正式用户消息正文保存有序附件清单；Run.attachments 从创建事件引用的原始输入正文投影，runs 表不保存附件副本，也不向附件表写 Run 或输入绑定。业务事务校验 Session、ready 和不可变描述，允许同会话复用。PiTaskRuntime 经 Protocol ImageAttachmentPort 校验实际输入后调用 `AgentSession.prompt(text, { images })`。不新增 Agent 内核或 Provider 调用实现，实际模型 image 能力在创建及恢复推理前校验。
+本地普通及项目会话（含首轮和计划模式）使用一份有序清单。先在页面草稿按添加顺序占位，文件拖放在编辑器默认处理前接管，不把 XML 等文件展开到正文。发送时才上传，按原位置回填 ID；结果未知用原投递方式、原键和原序核实，只补传确认未受理的失效项。`chat-attachments` 是完整链路的能力标识，`chat-images` 保留给旧端。渠道、自动化和沙盒不新增聊天文件权限。
 
-原图直接存入 Session attachments 根，文件名为附件 ID 加实际格式后缀，不扩大通用文件授权。所有 ready 文件保留到 Session 删除，移除草稿、编辑、取消和失败不物理删除；维护只恢复或清理 staging/deleting。新增 Pi Entry 的图片外置，正文同记录保存 keikoAttachments v1 恢复清单，异步文件准备先于同步事务；有效上下文恢复后再还原原生图片，以保持 token 估算和压缩语义。用户原图继续禁用 Pi 隐式缩放。内置工具、MCP 和 Code Mode 图片复用该存储边界，子结果保存附件描述。上传、归档、读取和维护纳入 Session 删除/关闭门禁，数据库事实与会话目录沿既有流程清理。持久化图片必须使用外置附件及恢复清单。具体 API、限制和状态见[聊天图片 API](../reference/http/attachments.md)。
+Protocol 的 `ChatAttachmentPort` 解析 `attachmentIds`，对同一会话逐个核对字节、类型和来源；正式用户消息、历史及事件按原序投影 `attachments: ChatAttachment[]`。队列不合并含附件的输入。`Run.attachments` 只投影原始首条输入，`runs` 不复制清单。文件只投影公开描述，不包含虚拟路径、来源和内部摘要。每条最多 8 件、其中图片最多 4 张，单件 10 MiB、合计 20 MiB、单图 2500 万像素。
+
+PiTaskRuntime 仅在含文件时追加编号清单，图片按相对顺序传入原生 `images` 槽位，纯图沿用原输入。文件为非空 UTF-8 文本，要求模型支持工具调用。受管只读工具 `attachment_read` 按 ID、行列及可选字面关键词有界读取；读取前后核验活动 Run、Agent、Session 和仍存在的正式用户消息引用。排队、暂存或工具结果不能单独授权，附件名称和内容不扩大目录、指令或记忆授权。仅实际图片及有效上下文中的图片要求视觉能力。恢复核对有序附件清单和原生图片子序列；`keikoAttachments` v1 只外置图片，保留原图、禁用隐式缩放。首条输入与引导按各自清单绑定图片槽位，字节相同也不合并用户选择的不同 ID。内置工具、MCP 与 Code Mode 的混合结果只恢复图片槽位，文件保留描述，不重新执行工具。
+
+聊天副本在 Session 的 `attachments/` 独占发布，异步 I/O 先于同步受理事务。新上传暂存 1 小时，不可下载或读取；初次受理同事务转 ready。同会话复用 ID。编辑或取消只核查移除项；正式历史、未送达有效输入、可重试失败、工具结果和 Pi 恢复仍依赖的副本不能删除。最后依赖消失才标为 deleting，后台避开在途操作、重试删除并在重启后继续。停止生成或失败不影响正式附件。旧记录、独立资源和工具产物不按聊天引用清理。
+
+普通、项目及沙盒会话均不限制累计文件数和容量。独立文件与 MCP 数据单件 50 MiB；Python 单次交付最多 20 件、单件 50 MiB、合计 100 MiB，超限整批拒绝。写入检查目标卷，处理磁盘与系统配额错误；批次失败撤销未提交链接。按会话和键摘要查重，独占创建有界重名候选，不枚举历史。新文件列表按 `(created_at, id)` 降序分页，文件条及 `sandbox_files` 均可续读，旧列表仍完整返回。沙盒回收仅释放临时环境；已提交资源保留到会话删除。见[对话附件与会话文件 API](../reference/http/attachments.md)和[数据库说明](../database-schema.md#attachments)。
 
 企微图片先授权、去重、核对模型能力并占原队列位置，在存储准入锁和执行槽外取已授权回调媒体；附件整批变为 ready 与原输入解锁在同一 Agent 事务完成。中断只关闭未完成批次，不重新下载已就绪项。Web 渠道续聊走上传与输入队列，不开放直接创建 Run 或扩展渠道上传。同步到企微的仍只是成功完成后的最终文字回答。
 

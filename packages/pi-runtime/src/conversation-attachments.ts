@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { Attachment, ConversationAttachmentBinding, ConversationAttachmentManifest,
   ConversationEntry, Session, SessionAttachmentPort } from '@keiko/protocol'
 
@@ -48,16 +49,29 @@ export function assertNoInlineConversationImages(entry: ConversationEntry): void
 
 /** 克隆后归档二进制，活动 Pi 消息保持原生图片；同一 pending Entry 的调用结果由上层缓存。 */
 export async function externalizeConversationImages(
-  session: Identity, original: ConversationEntry, files: SessionAttachmentPort | undefined,
+  session: Identity, original: ConversationEntry, files: SessionAttachmentPort | undefined, runId?: string,
 ): Promise<ConversationEntry> {
   if (Object.hasOwn(original, MANIFEST)) throw invalid('Native Entry contains a reserved attachment manifest')
   const entry = structuredClone(original)
   const slots = imageSlots(entry)
   if (!slots.length) return entry
   if (!files) throw invalid('Session attachment storage is unavailable')
+  // 相同字节也可能来自不同上传。用户输入按消息内的图片顺序绑定，不从历史摘要猜测 ID。
+  const initial = entry.type === 'message' && isObject(entry.message) && entry.message.role === 'user'
+  const steer = entry.type === 'custom_message' && entry.customType === 'keiko.user-input'
+  const inputRef = steer && isObject(entry.details) && typeof entry.details.inputRef === 'string' ? entry.details.inputRef : undefined
+  if (steer && !inputRef) throw invalid('Missing steering input identity')
+  const images = runId && (initial || steer)
+    ? files.inputAttachments?.(session, runId, inputRef).filter((item) => item.kind === 'image') : undefined
+  if (images && images.length !== slots.length) throw invalid('Image count differs from user input')
   const bindings: ConversationAttachmentBinding[] = []
-  for (const slot of slots) {
-    const attachment = await files.archive(session, { data: slot.object[slot.key] as string, mimeType: slot.mimeType })
+  for (const [index, slot] of slots.entries()) {
+    const data = slot.object[slot.key] as string
+    const source = images?.[index]
+    if (source && (source.mimeType !== slot.mimeType || createHash('sha256').update(data, 'base64').digest('hex') !== source.sha256)) {
+      throw invalid('Image content differs from user input')
+    }
+    const attachment = source ?? await files.archive(session, { data, mimeType: slot.mimeType })
     slot.object[slot.key] = ''
     bindings.push({ path: slot.path, attachment })
   }

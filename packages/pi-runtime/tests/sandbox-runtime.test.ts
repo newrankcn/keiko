@@ -87,7 +87,7 @@ function createRunContext(
     },
     toolVersions: {
       sandbox_python: 'sandbox-python-v1',
-      sandbox_files: 'sandbox-files-v1',
+      sandbox_files: 'sandbox-files-v2',
       bash: '1',
       read: '1',
       vault_search: '1',
@@ -132,6 +132,7 @@ describe('PiToolRuntime & PiRecoveryService sandbox isolation', () => {
     }
     const fileStore: SandboxFileStorePort = {
       listFiles: vi.fn(async () => []),
+      listFilePage: vi.fn(async () => ({ items: [], nextCursor: null })),
       uploadFile: vi.fn(),
       readFileContent: vi.fn(),
       stageMcpStructuredResult: vi.fn(),

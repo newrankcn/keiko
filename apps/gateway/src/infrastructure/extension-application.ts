@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import crypto from 'node:crypto'
 import { normalizeAgentId, parseSessionKey, parseSessionInputPayload, parseQuestionResolution,
-  parseImageAttachmentIds, parseContentReferences, parseCommandSpans, isRunTerminalStatus, projectConversationRun, assertRunExecutionSessionBinding,
-  resolveSessionPermissionMode, CHAT_IMAGE_LIMITS, isFileAttachmentId, type Session, type AgentConfig } from '@keiko/protocol'
+  parseChatAttachmentIds, parseContentReferences, parseCommandSpans, isRunTerminalStatus, projectConversationRun, assertRunExecutionSessionBinding,
+  resolveSessionPermissionMode, CHAT_ATTACHMENT_LIMITS, CHAT_IMAGE_LIMITS, isFileAttachmentId, type Session, type AgentConfig } from '@keiko/protocol'
 import { EXTENSION_OPERATIONS, KeikoError, isKeikoError, validateExtensionOperation, readExtensionResult, type ExtensionBusinessApi, type ExtensionOperationRequest,
   type ExtensionPermission, type JsonValue, type ListResult } from '@keiko/protocol/extension/host'
 import { assertJsonValue } from '@keiko/protocol/extension/host'
@@ -69,9 +69,9 @@ export class ExtensionApplication {
       const args: unknown[] = [...input.args]
       if (definition.binary === 'input') {
         const value = args[1] as { bytes: string }
-        if (!value || typeof value.bytes !== 'string' || value.bytes.length > Math.ceil(CHAT_IMAGE_LIMITS.maxFileBytes / 3) * 4) throw error('ATTACHMENT_TOO_LARGE')
+        if (!value || typeof value.bytes !== 'string' || value.bytes.length > Math.ceil(CHAT_ATTACHMENT_LIMITS.maxFileBytes / 3) * 4) throw error('ATTACHMENT_TOO_LARGE')
         const bytes = Buffer.from(value.bytes, 'base64')
-        if (bytes.byteLength > CHAT_IMAGE_LIMITS.maxFileBytes || bytes.toString('base64') !== value.bytes) throw error('ATTACHMENT_INVALID')
+        if (bytes.byteLength > CHAT_ATTACHMENT_LIMITS.maxFileBytes || bytes.toString('base64') !== value.bytes) throw error('ATTACHMENT_INVALID')
         args[1] = { ...value, bytes }
       }
       if (signal.aborted) throw error('CALL_CANCELLED')
@@ -280,6 +280,10 @@ export class ExtensionApplication {
           await session(id)
           return list(await required(d.sandboxFiles).listFiles(id))
         },
+        listFilePage: async (id, query) => {
+          await session(id)
+          return required(d.sandboxFiles).listFilePage(id, query)
+        },
         uploadFile: async (id, input, options) => {
           await session(id)
           return required(d.sandboxFiles).uploadFile({
@@ -336,7 +340,7 @@ export class ExtensionApplication {
           await assertRunFullAccess(id)
           const commandSpans = input.commandSpans === undefined ? undefined : parseCommandSpans(input.input, input.commandSpans)
           return d.runtime.reopen(id, { kind: 'edit', input: input.input, idempotencyKey: options.idempotencyKey,
-            ...(input.attachmentIds !== undefined ? { attachmentIds: parseImageAttachmentIds(input.attachmentIds) } : {}),
+            ...(input.attachmentIds !== undefined ? { attachmentIds: parseChatAttachmentIds(input.attachmentIds) } : {}),
             ...(commandSpans !== undefined ? { commandSpans } : {}),
             ...(input.references !== undefined ? { references: parseContentReferences(input.references, input.input, commandSpans) } : {}) })
         },
@@ -381,10 +385,10 @@ export class ExtensionApplication {
       } },
       plans: { list: async (id) => list(await required(d.plans).list(id)), get: (id, planId) => required(d.plans).get(id, planId),
         download: async (id, planId) => { const result = await required(d.plans).download(id, planId); return { bytes: new TextEncoder().encode(result.content), mimeType: 'text/markdown', fileName: result.fileName } } },
-      attachments: { getLimits: async () => CHAT_IMAGE_LIMITS,
+      attachments: { getLimits: async () => ({ ...CHAT_IMAGE_LIMITS, attachmentLimits: CHAT_ATTACHMENT_LIMITS }),
         upload: (id, input) => required(d.attachments).upload(id, Buffer.from(input.bytes), input.mimeType, input.fileName),
         get: async (id, attachmentId) => {
-          if (isFileAttachmentId(attachmentId)) {
+          if (!d.attachments && isFileAttachmentId(attachmentId)) {
             const result = await required(d.sandboxFiles).readFileContent(id, attachmentId)
             return { bytes: result.bytes, mimeType: result.attachment.mimeType, fileName: result.attachment.fileName }
           }

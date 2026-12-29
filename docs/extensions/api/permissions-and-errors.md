@@ -8,7 +8,7 @@ Host 扩展复用 Keiko 统一 RBAC 权限目录，通过**显式白名单机制
 
 | 权限 | 覆盖范围 |
 | --- | --- |
-| `chat:write` | 会话创建/更新/删除、Run 启停/编辑/继续/取消/恢复、输入队列控制、回答提问、图片上传及原生目录选择 |
+| `chat:write` | 会话创建/更新/删除、Run 启停/编辑/继续/取消/恢复、输入队列控制、回答提问、对话附件及会话文件上传、原生目录选择 |
 | `chat:approve` | 提交真实用户的工具调用审批决定 |
 | `chat:full_access` | 新建/更新会话启用或继承免审批 Full 模式、在 Full 会话上发起或恢复执行及以 Full 模式访问目录（高危） |
 | `project:write` | 项目增删改、Git 工作树创建/预览/删除及原生目录选择 |
@@ -61,7 +61,12 @@ export interface KeikoErrorDetails {
 | OPERATION_OUTCOME_UNKNOWN | 写入分发后结果无法核实，按原键和业务引用查询事实 |
 | MESSAGE_TOO_LARGE | 请求、响应、深度或二进制预算超限，不截断 |
 | WORKSPACE_BUSY / SESSION_BUSY | 当前生命周期/并发冲突，先查占用 |
-| IDEMPOTENCY_CONFLICT | 同一键提交了不同业务载荷，不能直接换键重试 |
+| IDEMPOTENCY_CONFLICT | 同一键提交了不同业务载荷（含附件换序），不能直接换键重试 |
+| ATTACHMENT_INVALID / ATTACHMENT_TOO_LARGE / ATTACHMENT_LIMIT_EXCEEDED | 核对来源、内容和本次上传或整条消息限制，IPC 仍有独立预算 |
+| ATTACHMENT_NOT_FOUND | 检查会话归属及受理状态，未受理的暂存副本不可下载；先核对原提交再决定是否补传 |
+| ATTACHMENT_STORAGE_FULL | 释放实际存储空间后重试；不必为历史文件数新建会话 |
+| ATTACHMENT_READ_UNAVAILABLE | 选用支持工具调用的模型，检查附件读取工具权限 |
+| MODEL_IMAGE_UNSUPPORTED | 仅对图片和含原生图片的有效上下文检查视觉能力 |
 
 领域错误继续采用明确的已登记名称，例如 MODEL_IN_USE、MCP_SERVER_IN_USE、QUESTION_CONFLICT、JOB_CONFLICT。不得把所有失败合并成 EXTENSION_CALL_FAILED 而丢失业务冲突信息。旧 EXTENSION 前缀的开发错误在切换时映射至本版错误；HTTP 业务数字码仍由传输适配器维护。
 

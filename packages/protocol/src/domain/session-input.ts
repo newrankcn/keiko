@@ -1,4 +1,4 @@
-import { parseImageAttachmentIds, type ImageAttachment } from './attachment.js'
+import { parseChatAttachmentIds, parseImageAttachmentIds, type ChatAttachment } from './attachment.js'
 import type { ChannelOutboxStatus, ChannelPeer } from './channel.js'
 import { classifyInput, parseCommandSpans, type CommandSpan } from './command.js'
 import { assertContentReferenceCommand, assertReferencePositionsPreserved, parseContentReferences, type ContentReference } from './content-reference.js'
@@ -24,9 +24,9 @@ export interface WebReplyStatus extends WebReplyTarget {
   status: ChannelOutboxStatus
 }
 
-/** 独立控制指令不接收图片，也没有可同步到渠道的模型回答。 */
-export function isStandaloneSessionControlInput(input: string, spans?: readonly CommandSpan[]): boolean {
-  return !!classifyInput(input, spans).control
+/** 独立控制指令不接收附件，也没有可同步到渠道的模型回答。 */
+export function isStandaloneSessionControlInput(input: string, spans?: readonly CommandSpan[], attachmentCount = 0): boolean {
+  return !!classifyInput(input, spans, attachmentCount).control
 }
 
 /** 宿主直接完成的命令只有控制回执。带需求的 /plan 仍由 Agent 正常回答。 */
@@ -86,7 +86,7 @@ export interface SessionInputView {
   references: readonly ContentReference[]
   /** 用户确认的命令位置，按原文顺序保存。 */
   commandSpans?: readonly CommandSpan[]
-  attachments: readonly ImageAttachment[]
+  attachments: readonly ChatAttachment[]
   errorCode: string | null
   webOrigin?: WebInputOrigin
   /** 排队期间只读展示提交时选定的目标。 */
@@ -115,16 +115,16 @@ export interface SubmitSessionInput {
   commandSpans?: readonly CommandSpan[]
 }
 
-/** 完整运行时校验队列内容；正文、图片、引用至少一项非空。 */
+/** 完整运行时校验队列内容；正文、附件、引用至少一项非空。 */
 export function parseSessionInputPayload(value: unknown): Required<Omit<SubmitSessionInput, 'commandSpans'>> & Pick<SubmitSessionInput, 'commandSpans'> {
   if (!object(value) || typeof value.input !== 'string' ||
       Object.keys(value).some((key) => !['input', 'attachmentIds', 'references', 'commandSpans'].includes(key))) throw invalid('输入结构无效')
-  const attachmentIds = parseImageAttachmentIds(value.attachmentIds)
+  const attachmentIds = parseChatAttachmentIds(value.attachmentIds)
   const commandSpans = parseCommandSpans(value.input, value.commandSpans)
   const references = parseContentReferences(value.references, value.input, commandSpans)
-  if (!value.input.trim() && !attachmentIds.length && !references.length) throw invalid('请输入文字、添加图片或引用内容')
-  assertContentReferenceCommand(value.input, references, commandSpans)
-  if (commandSpans.length && attachmentIds.length && isStandaloneSessionControlInput(value.input, commandSpans)) throw invalid('独立指令不能附带图片')
+  if (!value.input.trim() && !attachmentIds.length && !references.length) throw invalid('请输入文字、添加附件或引用内容')
+  assertContentReferenceCommand(value.input, references, commandSpans, attachmentIds.length)
+  if (attachmentIds.length && isStandaloneSessionControlInput(value.input, commandSpans, attachmentIds.length)) throw invalid('独立指令不能附带附件')
   return { input: value.input, attachmentIds, references, ...(value.commandSpans !== undefined ? { commandSpans } : {}) }
 }
 
@@ -147,7 +147,10 @@ export function parseSessionInputRecord(value: unknown): SessionInputRecord {
     if (value.commandSpans !== undefined || value.input !== null || !Array.isArray(value.attachmentIds) || value.attachmentIds.length ||
         !Array.isArray(value.references) || value.references.length) throw corrupt()
   } else {
-    try { parseSessionInputPayload({ input: value.input, attachmentIds: value.attachmentIds, references: value.references, commandSpans: value.commandSpans }) }
+    try {
+      if (value.channelImagesPending || value.webOrigin || value.channelBatch) parseImageAttachmentIds(value.attachmentIds)
+      parseSessionInputPayload({ input: value.input, attachmentIds: value.attachmentIds, references: value.references, commandSpans: value.commandSpans })
+    }
     catch { throw corrupt() }
   }
   if ((value.state === 'delivered') !== (value.commitEventRef !== null) ||

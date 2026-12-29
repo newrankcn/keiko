@@ -13,7 +13,7 @@ const commandSpans = [{ start: 3, end: 8 }, { start: 12, end: 20 }, { start: 24,
 const references = [{ id: 'ref-1', content: '引用一次' }]
 const execution = { version: 1, baseSessionKey: sessionKey, runtimeKey: sessionKey, origin: { kind: 'local' } } as const
 
-function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 B' }, explicitOnly = true) {
+function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 B' }, explicitOnly = true, supportsTools = true) {
   const session = { id: 's', agentId: 'main', sessionKey, projectId: null, modelId: 'model', mode: 'normal' } as Session
   const run: Run = { id: 'r', sessionId: session.id, agentId: session.agentId, status: 'running', modelTurns: 0, input, commandSpans,
     references, execution, createdAt: timestamp, updatedAt: timestamp, result: null, errorReason: null }
@@ -25,7 +25,7 @@ function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 
   })
   const prepare = vi.fn<SkillCatalogPort['prepare']>(async (_context, options) => ({ ...snapshot, requestedSkills: options?.requestedSkills }))
   const readInput = vi.fn(async () => ({ data: 'AA==', mimeType: 'image/png' }))
-  const image = { id: 'img_00000000-0000-4000-8000-000000000001', mimeType: 'image/png' } as ImageAttachment
+  const image = { kind: 'image', id: 'img_00000000-0000-4000-8000-000000000001', mimeType: 'image/png' } as ImageAttachment
   let queued: Partial<SessionInputRecord> = { input, commandSpans, references, attachmentIds: [image.id] }
   const inputs = {
     claimSteer: vi.fn(async (_runId: string, inputRef: string) => ({ inputRef, record: queued })),
@@ -37,11 +37,11 @@ function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 
     saveMessageAtomic: vi.fn(async () => undefined) }
   type RuntimeArgs = ConstructorParameters<typeof PiTaskRuntime>
   const runtime = new PiTaskRuntime(store as unknown as RuntimeArgs[0], {
-    get: () => undefined, snapshotExtensions: async () => [], getVersions: () => ({}), getNames: () => [],
+    get: (name: string) => name === 'attachment_read' ? {} : undefined, snapshotExtensions: async () => [], getVersions: () => ({}), getNames: () => [],
   } as unknown as RuntimeArgs[1], { getExcludedRoots: () => [] } as unknown as RuntimeArgs[2], {} as RuntimeArgs[3],
   {} as RuntimeArgs[4], { hasModel: () => true, getModelConfigFingerprint: () => 'model-fingerprint', getContextWindow: () => 2048,
-    resolve: async () => ({ model: { id: 'model', reasoning: false } }) } as unknown as RuntimeArgs[5], undefined,
-  { inputs, attachments: { resolve: async () => [image], readInput } } as unknown as RuntimeArgs[7],
+    resolve: async () => ({ supportsTools, model: { id: 'model', reasoning: false, input: ['text'] } }) } as unknown as RuntimeArgs[5], undefined,
+  { inputs, additionalTools: () => ['attachment_read'], attachments: { resolve: async () => [image], readInput } } as unknown as RuntimeArgs[7],
   { prepare, readEntry, resolve: async () => [], emptySnapshot: () => ({ ...snapshot, entries: [] }) } as unknown as RuntimeArgs[8])
   const internals = runtime as unknown as {
     prepareConfigurationSnapshot: (run: Run, session: Session, agent: AgentConfig, limits: RunExecutionConfig['limits'],
@@ -80,6 +80,35 @@ describe('任务执行的行内命令', () => {
     await expect(submit(3)).resolves.toMatchObject(handle)
     await expect(submit(8)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' })
     expect(create).toHaveBeenCalledTimes(1)
+  })
+
+  it('直发回执在重启后的模型与附件准备前核实，换序不共用首次摘要', async () => {
+    const first = harness()
+    const second = harness()
+    const attachmentIds = ['fil_' + crypto.randomUUID(), first.image.id]
+    const submit = { sessionId: first.run.sessionId, input: '/plan', attachmentIds, execution, idempotencyKey: 'mixed' }
+    const lookup = vi.fn(async (_session: string, _receipt: { keyHash: string; requestHash: string }) => first.run)
+    Object.assign(first.store, { findRunSubmission: lookup })
+    Object.assign(second.store, { findRunSubmission: lookup })
+    await expect(first.runtime.start(submit)).resolves.toMatchObject({ runId: first.run.id })
+    await expect(second.runtime.start(submit)).resolves.toMatchObject({ runId: first.run.id })
+    expect(lookup.mock.calls[0]).toEqual(lookup.mock.calls[1])
+    await expect(second.runtime.start({ ...submit, attachmentIds: [...attachmentIds].reverse() }))
+      .rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' })
+    expect(second.prepare).not.toHaveBeenCalled()
+  })
+
+  it('非视觉模型可直接处理带文件的 /plan，未声明工具调用的模型不能接收文件', async () => {
+    const file = { id: 'fil_' + crypto.randomUUID(), kind: 'file' as const, mimeType: 'text/plain', fileName: 'log', byteSize: 1, sha256: 'a'.repeat(64) }
+    const h = harness({})
+    const task = { ...h.run, input: '/plan', commandSpans: undefined, references: [], attachments: [file] }
+    const config = await h.configure(task)
+    expect(config.sessionMode).toBe('plan')
+    expect(config.resourceAccess.enabledTools).toContain('attachment_read')
+    expect(await h.internals.resolvePromptInput(task)).toContain(file.id)
+    const noTools = harness({}, true, false)
+    await expect(noTools.configure(task)).rejects.toMatchObject({ code: 'ATTACHMENT_READ_UNAVAILABLE' })
+    expect((await noTools.configure({ ...task, input: '仅文字', attachments: [] })).resourceAccess.enabledTools).not.toContain('attachment_read')
   })
 
   it('首轮给出技能读取与公开进度指引，但不预读未显式选择的技能', async () => {

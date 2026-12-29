@@ -1,7 +1,7 @@
 import { resizeImage } from '@earendil-works/pi-coding-agent'
 import { CHAT_IMAGE_LIMITS, type ImageAttachment } from '@keiko/protocol'
 
-/** 按实际容器和像素预算复用 Pi 的 Photon 校验；Web 传声明 MIME，可信媒体入口可省略。原图不变。 */
+/** 按实际容器和像素预算复用 Pi 的 Photon 校验；仅要求校验声明 MIME 的图片专用入口传第二个参数。原图不变。 */
 export async function inspectChatImage(bytes: Uint8Array, claimedMime?: string): Promise<Pick<ImageAttachment, 'mimeType' | 'width' | 'height'>> {
   const buffer = Buffer.from(bytes)
   if (!buffer.length || buffer.length > CHAT_IMAGE_LIMITS.maxFileBytes) {

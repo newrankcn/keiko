@@ -1,4 +1,5 @@
 import { assertSessionRecord, parseSessionExecutionSettings } from '@keiko/protocol'
+import { attachmentStorageError } from '../attachment-space.js'
 import { resourceVersionConflict } from '../../transport/http/concurrency.js'
 import type { RunQuestion, QuestionItem, ResolveQuestionInput } from '@keiko/protocol'
 import type { HistoryBaseline, HistoryBatchInput, HistoryMessage, HistoryNewInput, HistoryPageInput } from '@keiko/protocol'
@@ -116,6 +117,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   private directoryAdmission: (path: string) => void = () => undefined
   private agentAdmission: (agentId: string) => void = () => undefined
   private sandboxRunAdmission?: (session: Session) => void
+  private discardToolFiles?: import('@keiko/protocol').SandboxFileStorePort['discardStagedFiles']
   private toolResultFileCommitter?: (
     session: Pick<Session, 'id' | 'agentId'>,
     stagedFileIds: readonly string[],
@@ -152,8 +154,10 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   /** 沙盒暂存文件同事务提交钩子：在工具结果写入 Agent SQLite 事务内同步发布文件。 */
   installToolResultFileCommitter(
     commit: (session: Pick<Session, 'id' | 'agentId'>, stagedFileIds: readonly string[]) => readonly import('@keiko/protocol').FileAttachment[],
+    discard?: import('@keiko/protocol').SandboxFileStorePort['discardStagedFiles'],
   ): void {
     this.toolResultFileCommitter = commit
+    this.discardToolFiles = discard
   }
   private channelRunAdmission?: (
     params: { run: Run; userMessage: Message },
@@ -834,6 +838,14 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     })
   }
 
+  /** 只查询目标会话所属的 Agent 库，绝不通过摘要跨会话查找。 */
+  findRunSubmission(sessionId: string, receipt: import('@keiko/protocol').RunSubmissionReceipt): Promise<Run | null> {
+    return this.coordinator.withAdmission(async () => {
+      const session = await this.assertSessionUsableWithinAdmission(sessionId)
+      return this.agent(session.agentId).findRunSubmission(sessionId, receipt)
+    })
+  }
+
   /** 统一准入核对实体归属与资源；Run、渠道绑定和事件留在本地事务。 */
   createRunAtomic(params: Parameters<SessionStore['createRunAtomic']>[0]): Promise<Run> {
     return this.coordinator.withAdmission(async () => {
@@ -880,7 +892,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       return agent.createRunAtomic(params, {
         mcp: true, channel: channelSource,
         onSessionTitle: (job) => this.sessionTitleJobs.set(job.sessionId, job),
-      })
+      }).catch((error) => { throw params.run.attachments?.length ? attachmentStorageError(error) : error })
     })
   }
 
@@ -902,7 +914,9 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
         if (params.config.mcp && !this.mcpAdmission) throw consistencyError('MCP admission is unavailable')
         if (params.config.mcp) this.mcpAdmission!(params.config.mcp)
       }
-      return this.agent(run.agentId).reopenRunAtomic(params)
+      return this.agent(run.agentId).reopenRunAtomic(params).catch((error) => {
+        throw params.input.kind === 'edit' ? attachmentStorageError(error) : error
+      })
     })
   }
 
@@ -1268,6 +1282,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     }
     await this.agent(run.agentId)
       .saveMessageAtomic(message, event, options)
+      .catch((error) => { throw message.attachments?.length ? attachmentStorageError(error) : error })
   }
 
   async recordToolInvocation(
@@ -1295,17 +1310,25 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   async saveToolResultAtomic(params: Parameters<SessionStore['saveToolResultAtomic']>[0]): Promise<ToolResult> {
     const run = await this.resolveRunState(params.runId)
     if (!run) {
-      return params.taskGroupWrite
-        ? { ...params.result, status: 'failed', errorCode: 'TOOL_CANCELLED', output: 'TOOL_CANCELLED: Run is no longer executable' }
+      return params.taskGroupWrite || params.result.stagedFileIds?.length
+        ? { ...params.result, stagedFileIds: undefined, status: 'failed', errorCode: 'TOOL_CANCELLED', output: 'TOOL_CANCELLED: Run is no longer executable' }
         : params.result
     }
     if (params.toolMessage && params.toolMessage.sessionId !== run.sessionId) {
       throw consistencyError('Tool result message belongs to another Session')
     }
-    return this.agent(run.agentId).saveToolResultAtomic({
-      ...params,
-      ...(this.toolResultFileCommitter ? { commitStagedFiles: this.toolResultFileCommitter } : {}),
-    })
+    const staged = params.result.stagedFileIds
+    try {
+      return await this.agent(run.agentId).saveToolResultAtomic({
+        ...params,
+        ...(this.toolResultFileCommitter ? { commitStagedFiles: this.toolResultFileCommitter } : {}),
+      })
+    } catch (error) {
+      throw staged?.length ? attachmentStorageError(error) : error
+    } finally {
+      // 外层事务已结束；取消、失败和回滚的批次不能等到下次启动才释放暂存空间。
+      if (staged?.length) await this.discardToolFiles?.({ id: run.sessionId, agentId: run.agentId }, staged).catch(() => undefined)
+    }
   }
 
   getCurrentTaskGroup(sessionId: string): ReturnType<SessionStore['getCurrentTaskGroup']> {

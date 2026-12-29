@@ -3,7 +3,7 @@ import { useStore } from 'zustand'
 import { FILE_ATTACHMENT_LIMITS, type FileAttachment, type FileAttachmentCategory } from '@keiko/protocol/domain'
 import { ChevronDown, ChevronRight, Download, FileSpreadsheet, FileText, Loader2, Upload } from 'lucide-react'
 import { toast } from 'sonner'
-import { listSessionFiles, uploadSessionFile } from '../../models/gateway/api.js'
+import { gatewayClient, uploadSessionFile } from '../../models/gateway/api.js'
 import { appStore } from '../../models/workspace/app-store.js'
 import { Badge } from '../../ui/badge.js'
 import { Button } from '../../ui/button.js'
@@ -23,6 +23,25 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
 }
 
+interface PendingUpload {
+  file: File
+  idempotencyKey: string
+}
+
+/** 同一批只重试未收到成功回执的尾段，保留原始文件和逐项幂等键。切换会话后停止派发。 */
+export async function uploadSandboxFiles(sessionId: string, items: readonly PendingUpload[], signal: AbortSignal) {
+  for (const [index, { file, idempotencyKey }] of items.entries()) {
+    signal.throwIfAborted()
+    try {
+      await uploadSessionFile(sessionId, file, file.name, { idempotencyKey, signal })
+    } catch (error) {
+      signal.throwIfAborted()
+      return { confirmed: index, remaining: items.slice(index), error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+  return { confirmed: items.length, remaining: [] }
+}
+
 interface SandboxFilesBarProps {
   /** 已有会话 ID；新对话草稿态为 null，首次上传文件时通过 onEnsureSession 自动创建沙盒会话。 */
   sessionId: string | null
@@ -30,7 +49,7 @@ interface SandboxFilesBarProps {
   canUpload: boolean
   isGatewayHealthy: boolean
   /** 草稿态上传文件前按当前沙盒智能体自动创建会话并返回新 sessionId。 */
-  onEnsureSession?: () => Promise<string | null>
+  onEnsureSession?: (signal: AbortSignal) => Promise<string | null>
 }
 
 /**
@@ -40,7 +59,15 @@ interface SandboxFilesBarProps {
 export function SandboxFilesBar({ sessionId, canUpload, isGatewayHealthy, onEnsureSession }: SandboxFilesBarProps) {
   const [files, setFiles] = useState<readonly FileAttachment[]>([])
   const [loading, setLoading] = useState(false)
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const pageRequest = useRef<AbortController | null>(null)
+  const currentSession = useRef(sessionId)
+  currentSession.current = sessionId
   const [uploading, setUploading] = useState(false)
+  const upload = useRef<AbortController | null>(null)
+  useEffect(() => () => upload.current?.abort(), [])
+  const [retry, setRetry] = useState<{ sessionId: string; items: PendingUpload[] } | null>(null)
   const [downloadingId, setDownloadingId] = useState<string | null>(null)
   const [expanded, setExpanded] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -50,59 +77,74 @@ export function SandboxFilesBar({ sessionId, canUpload, isGatewayHealthy, onEnsu
     return state.conversationRuns.map((item) => `${item.run.id}:${item.run.status}:${item.tools.length}`).join('|')
   })
 
-  const refresh = useCallback(async (targetSessionId: string | null = sessionId, signal?: AbortSignal) => {
-    if (!targetSessionId || !isGatewayHealthy) {
-      if (!targetSessionId) setFiles([])
-      return
-    }
+  const refresh = useCallback(async (cursor?: string) => {
+    const target = currentSession.current
+    pageRequest.current?.abort()
+    if (!target || !isGatewayHealthy) { setLoading(false); return }
+    const controller = new AbortController()
+    pageRequest.current = controller
     setLoading(true)
+    setLoadFailed(false)
     try {
-      const items = await listSessionFiles(targetSessionId, signal)
-      if (!signal?.aborted) setFiles(items)
+      const page = await gatewayClient.listSessionFilePage(target, { cursor }, controller.signal)
+      if (controller.signal.aborted || currentSession.current !== target) return
+      setFiles((previous) => cursor ? [...previous, ...page.items] : page.items)
+      setNextCursor(page.nextCursor)
     } catch {
-      /* 文件条加载失败不阻断对话主流程。 */
+      if (!controller.signal.aborted) setLoadFailed(true)
     } finally {
-      if (!signal?.aborted) setLoading(false)
+      if (!controller.signal.aborted) { pageRequest.current = null; setLoading(false) }
     }
-  }, [sessionId, isGatewayHealthy])
+  }, [isGatewayHealthy])
 
   useEffect(() => {
-    const controller = new AbortController()
-    void refresh(sessionId, controller.signal)
-    return () => controller.abort()
-  }, [refresh, sessionId, runSignal])
+    setFiles([]); setNextCursor(null); setLoadFailed(false); setLoading(false)
+    setRetry((batch) => batch?.sessionId === sessionId ? batch : null)
+  }, [sessionId])
+  useEffect(() => {
+    void refresh()
+    return () => pageRequest.current?.abort()
+  }, [refresh, runSignal, sessionId])
 
-  const handleUpload = async (selected: FileList | null) => {
+  const handleUpload = (selected: FileList | null) => {
     if (!selected?.length || !canUpload || uploading) return
-    const items = Array.from(selected)
-    const validFiles: File[] = []
-    for (const file of items) {
+    const items: PendingUpload[] = []
+    for (const file of Array.from(selected)) {
       if (file.size > FILE_ATTACHMENT_LIMITS.maxFileBytes) {
         toast.error(`文件 ${file.name} 超过单文件 ${Math.floor(FILE_ATTACHMENT_LIMITS.maxFileBytes / (1024 * 1024))} MiB 限制`)
         continue
       }
-      validFiles.push(file)
+      items.push({ file, idempotencyKey: `upload_${createUuid()}` })
     }
-    if (validFiles.length === 0) return
+    if (items.length) void uploadBatch(items)
+  }
 
+  const uploadBatch = async (items: PendingUpload[]) => {
+    if (!canUpload || upload.current || !isGatewayHealthy) return
+    const controller = new AbortController()
+    upload.current = controller
     setUploading(true)
-    let uploadedCount = 0
     try {
-      const targetSessionId = sessionId ?? (await onEnsureSession?.()) ?? null
-      if (!targetSessionId) return
-      for (const file of validFiles) {
-        await uploadSessionFile(targetSessionId, file, file.name, { idempotencyKey: `upload_${createUuid()}` })
-        uploadedCount += 1
+      const target = sessionId ?? await onEnsureSession?.(controller.signal)
+      if (!target || controller.signal.aborted) return
+      const result = await uploadSandboxFiles(target, items, controller.signal)
+      if (controller.signal.aborted || (currentSession.current && currentSession.current !== target)) return
+      if (result.remaining.length) {
+        setRetry({ sessionId: target, items: result.remaining })
+        toast.error(`上传失败：${result.error}`)
+      } else {
+        setRetry(null)
+        toast.success(`已上传 ${result.confirmed} 个文件至会话 /inputs/ 只读区`)
       }
-      if (uploadedCount > 0) {
-        toast.success(`已上传 ${uploadedCount} 个文件至会话 /inputs/ 只读区`)
+      if (result.confirmed) {
         setExpanded(true)
-        await refresh(targetSessionId)
+        if (currentSession.current === target) await refresh()
       }
     } catch (error) {
-      toast.error(`上传失败：${error instanceof Error ? error.message : String(error)}`)
+      if (!controller.signal.aborted) toast.error(`上传失败：${error instanceof Error ? error.message : String(error)}`)
     } finally {
-      setUploading(false)
+      upload.current = null
+      if (!controller.signal.aborted) setUploading(false)
     }
   }
 
@@ -131,7 +173,7 @@ export function SandboxFilesBar({ sessionId, canUpload, isGatewayHealthy, onEnsu
             <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
             <span>沙盒会话文件（/inputs/ 只读）</span>
             <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-              {loading && !files.length ? '加载中' : `${files.length} 个`}
+              {loading && !files.length ? '加载中' : files.length + (nextCursor ? '+ 个' : ' 个')}
             </Badge>
           </button>
 
@@ -146,7 +188,12 @@ export function SandboxFilesBar({ sessionId, canUpload, isGatewayHealthy, onEnsu
                 event.target.value = ''
               }}
             />
-            {canUpload && (
+            {canUpload && retry && retry.sessionId === sessionId && <>
+              <Button type="button" size="sm" variant="outline" disabled={uploading || !isGatewayHealthy}
+                onClick={() => void uploadBatch(retry.items)}>重试剩余 {retry.items.length} 个文件</Button>
+              <Button type="button" size="sm" variant="ghost" disabled={uploading} onClick={() => setRetry(null)}>取消</Button>
+            </>}
+            {canUpload && retry?.sessionId !== sessionId && (
               <Button
                 type="button"
                 variant="outline"
@@ -164,7 +211,8 @@ export function SandboxFilesBar({ sessionId, canUpload, isGatewayHealthy, onEnsu
 
         {expanded && (
           <div className="mt-2 border-t border-border/60 pt-2">
-            {files.length === 0 ? (
+            {loadFailed && <button type="button" className="text-destructive" onClick={() => void refresh()}>文件列表加载失败，重试</button>}
+            {files.length === 0 && !loading && !loadFailed ? (
               <p className="text-[11px] text-muted-foreground">
                 暂无已提交文件。可点击右侧「上传文件」导入 CSV / JSON / Excel 等数据，或由助手通过 MCP 取数与 Python 分析自动生成报告。
               </p>
@@ -200,6 +248,8 @@ export function SandboxFilesBar({ sessionId, canUpload, isGatewayHealthy, onEnsu
                 ))}
               </ul>
             )}
+            {nextCursor && <Button type="button" size="sm" variant="ghost" disabled={loading || !isGatewayHealthy}
+              onClick={() => void refresh(nextCursor)}>{loading ? '加载中…' : '加载更多'}</Button>}
           </div>
         )}
       </div>

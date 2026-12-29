@@ -300,8 +300,17 @@ export function formatErrorCode(errorCode?: string | null): {
   if (errorCode === 'SANDBOX_CAPACITY_EXCEEDED') {
     return { title: '沙盒执行容量已满', detail: '当前服务端沙盒并发执行数已达上限，请稍后重试。', isUnknownOutcome: false }
   }
+  if (errorCode === 'ATTACHMENT_READ_UNAVAILABLE') {
+    return { title: '当前无法读取文件附件', detail: '请选择支持工具调用的模型并检查附件工具权限。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'ATTACHMENT_STORAGE_FULL') {
+    return { title: '附件存储空间不足', detail: '请在 Gateway 所在磁盘释放空间后重试。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'ATTACHMENT_NOT_FOUND' || errorCode === 'ATTACHMENT_INVALID') {
+    return { title: '附件不可用', detail: '请检查文件是否有效，必要时重新添加。', isUnknownOutcome: false }
+  }
   if (errorCode === 'SANDBOX_QUOTA_EXCEEDED') {
-    return { title: '会话文件超出配额', detail: '当前沙盒会话的已保存文件数量或总大小已超过上限。', isUnknownOutcome: false }
+    return { title: '沙盒文件超过单次限制', detail: '单件最多 50 MiB；每次 Python 执行最多交付 20 件，合计不超过 100 MiB。', isUnknownOutcome: false }
   }
   if (errorCode === 'SANDBOX_FILE_DELIVERY_FAILED') {
     return { title: '沙盒文件交付失败', detail: '数据或报告文件未能提交至会话存储区，未自动重放远端调用。', isUnknownOutcome: false }

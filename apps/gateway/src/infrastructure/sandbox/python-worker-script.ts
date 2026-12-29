@@ -1,3 +1,5 @@
+import { SANDBOX_OUTPUT_LIMITS } from '@keiko/protocol'
+
 /**
  * 内嵌只读 Python 沙盒执行器源码。
  * 编译为普通 TS 字符串随包分发，运行时按只读文件写入 `<dataRoot>/runtime/sandbox/worker.py`
@@ -5,7 +7,7 @@
  *
  * 通信协议：
  * - FD 3：宿主 → 容器 换行分隔 JSON 请求帧 `{ gen, toolCallId, code, maxOutputBytes, outputFiles }`
- * - FD 4：容器 → 宿主 换行分隔 JSON 响应帧 `{ gen, toolCallId, status, stdout, stderr, isTruncated, outputs }`
+ * - FD 4：容器 → 宿主 换行分隔 JSON 响应帧 `{ gen, toolCallId, status, stdout, stderr, isTruncated, outputs, outputLimitExceeded }`
  * - 与用户脚本的 stdout/stderr 完全分离，避免 `print()` 破坏协议帧。
  */
 export const SANDBOX_PYTHON_WORKER_SOURCE = String.raw`import base64
@@ -21,9 +23,9 @@ import traceback
 
 CONTROL_IN_FD = 3
 CONTROL_OUT_FD = 4
-MAX_DELIVERED_FILES = 20
-MAX_SINGLE_OUTPUT_BYTES = 50 * 1024 * 1024
-MAX_TOTAL_OUTPUT_BYTES = 100 * 1024 * 1024
+MAX_DELIVERED_FILES = ${SANDBOX_OUTPUT_LIMITS.maxCount}
+MAX_SINGLE_OUTPUT_BYTES = ${SANDBOX_OUTPUT_LIMITS.maxFileBytes}
+MAX_TOTAL_OUTPUT_BYTES = ${SANDBOX_OUTPUT_LIMITS.maxTotalBytes}
 OUTPUTS_ROOT = "/outputs"
 
 
@@ -117,8 +119,6 @@ def collect_outputs(before_state, declared_files):
                 candidates.append(name)
 
     for rel in candidates:
-        if len(delivered) >= MAX_DELIVERED_FILES:
-            break
         if not rel or "/" in rel or "\\" in rel or rel in (".", "..") or rel in seen:
             continue
         seen.add(rel)
@@ -127,14 +127,13 @@ def collect_outputs(before_state, declared_files):
             if os.path.islink(full_path) or not os.path.isfile(full_path):
                 continue
             st = os.lstat(full_path)
-            if st.st_size > MAX_SINGLE_OUTPUT_BYTES:
-                continue
-            if total_bytes + st.st_size > MAX_TOTAL_OUTPUT_BYTES:
-                continue
+            # 超限时不返回半批结果；宿主统一报告本次交付限制。
+            if len(delivered) >= MAX_DELIVERED_FILES or st.st_size > MAX_SINGLE_OUTPUT_BYTES or total_bytes + st.st_size > MAX_TOTAL_OUTPUT_BYTES:
+                return None
             with open(full_path, "rb") as fh:
                 data = fh.read(MAX_SINGLE_OUTPUT_BYTES + 1)
-            if len(data) > MAX_SINGLE_OUTPUT_BYTES:
-                continue
+            if len(data) > MAX_SINGLE_OUTPUT_BYTES or total_bytes + len(data) > MAX_TOTAL_OUTPUT_BYTES:
+                return None
             total_bytes += len(data)
             guessed_mime, _ = mimetypes.guess_type(rel)
             delivered.append({
@@ -201,7 +200,8 @@ def main():
             "stdout": stdout_buf.getvalue(),
             "stderr": stderr_buf.getvalue(),
             "isTruncated": bool(stdout_buf.truncated or stderr_buf.truncated),
-            "outputs": outputs,
+            "outputs": outputs or [],
+            "outputLimitExceeded": outputs is None,
         }
         ctrl_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
         ctrl_out.flush()

@@ -1,3 +1,4 @@
+import { SANDBOX_OUTPUT_LIMITS } from '@keiko/protocol'
 import type {
   SandboxExecutorPort,
   SandboxFileStorePort,
@@ -17,37 +18,44 @@ export function createSandboxTools(
   fileStore: SandboxFileStorePort,
 ): Tool[] {
   const sandboxFilesTool: Tool = {
-    version: 'sandbox-files-v1',
+    version: 'sandbox-files-v2',
     defaultPolicy: 'allow',
     definition: {
       name: 'sandbox_files',
       description:
-        'List committed read-only files available in this sandbox session under /inputs/ (uploaded data files, saved MCP datasets and generated reports), including file IDs, virtual paths, sizes and structural summaries.',
+        'List committed read-only files available in this sandbox session under /inputs/ (uploaded data files, saved MCP datasets and generated reports), including file IDs, virtual paths, sizes and structural summaries. Pass nextCursor as cursor to get the next page.',
       effect: 'read',
       parameters: {
         type: 'object',
-        properties: {},
+        properties: {
+          limit: { type: 'integer', minimum: 1, maximum: 100 },
+          cursor: { type: 'string', pattern: '^fil_[a-f0-9-]{36}$' },
+        },
         additionalProperties: false,
       },
     },
-    async execute(_input: unknown, context: ToolContext): Promise<ToolResult> {
+    async execute(input: unknown, context: ToolContext): Promise<ToolResult> {
       const startedAt = Date.now()
       assertSandboxContext(context)
-      const files = await fileStore.listFiles(context.sessionId!)
-      const projected = files.map((file) => ({
-        id: file.id,
-        category: file.category,
-        fileName: file.fileName,
-        virtualPath: file.virtualPath,
-        mimeType: file.mimeType,
-        byteSize: file.byteSize,
-        ...(file.summary ? { summary: file.summary } : {}),
-        ...(file.committedAt ? { committedAt: file.committedAt } : {}),
-      }))
+      const page = await fileStore.listFilePage(context.sessionId!, input as import('@keiko/protocol').SessionFileQuery)
+      const files: unknown[] = []
+      let nextCursor = page.nextCursor
+      for (const file of page.items) {
+        const { id, category, fileName, virtualPath, mimeType, byteSize, summary, committedAt } = file
+        const item = { id, category, fileName, virtualPath, mimeType, byteSize, committedAt }
+        const fits = (entry: unknown) => Buffer.byteLength(JSON.stringify({ files: [...files, entry], nextCursor: id })) <= context.maxOutputBytes
+        if (summary && fits({ ...item, summary })) files.push({ ...item, summary })
+        else if (fits(item)) files.push(item)
+        else {
+          if (!files.length) throw Object.assign(new Error('工具输出预算不足'), { code: 'TOOL_OUTPUT_TOO_LARGE' })
+          nextCursor = page.items[files.length - 1]!.id
+          break
+        }
+      }
       return {
         toolCallId: context.toolCallId,
         status: 'succeeded',
-        output: JSON.stringify({ files: projected }, null, 2),
+        output: JSON.stringify({ files, nextCursor }),
         isTruncated: false,
         durationMs: Date.now() - startedAt,
       }
@@ -73,7 +81,7 @@ export function createSandboxTools(
           },
           outputFiles: {
             type: 'array',
-            maxItems: 20,
+            maxItems: SANDBOX_OUTPUT_LIMITS.maxCount,
             items: {
               type: 'string',
               minLength: 1,

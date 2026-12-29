@@ -29,7 +29,7 @@ import {
   createWebTools,
   createMemoryTools,
   createProfileTools,
-  createPlanTools,
+  createAttachmentReadTool, createPlanTools,
   createTaskGroupTools,
   createQuestionTool,
   createSandboxTools,
@@ -120,7 +120,7 @@ import { SessionTitleWorker } from './infrastructure/session-title-worker.js'
 import { ChannelConfigurationService } from './infrastructure/channel-configuration-service.js'
 import { SessionPlanService } from './infrastructure/session-plan-service.js'
 import { ManagedBrowser } from './infrastructure/browser/managed-browser.js'
-import { ImageAttachmentService } from './infrastructure/image-attachment-service.js'
+import { ChatAttachmentService } from './infrastructure/chat-attachment-service.js'
 import { SessionInputService } from './infrastructure/session-input-service.js'
 import { ProjectWorktreeService } from './infrastructure/project-worktree-service.js'
 import { GitCommitService } from './infrastructure/git-commit-service.js'
@@ -263,7 +263,7 @@ export class KeikoApp {
   /** 渠道消息的预览和正式发送，由 Gateway 统一启停。 */
   readonly channelMessageDelivery: ChannelMessageDelivery
   readonly channelMaintenanceWorker: ChannelMaintenanceWorker
-  readonly imageAttachments: ImageAttachmentService
+  readonly chatAttachments: ChatAttachmentService
   /** 实例级本地沙盒平台检测与隔离自检服务。 */
   readonly sandboxCapabilities: SandboxCapabilityService
   /** 会话级通用与沙盒文件存储（复用 Agent 库 attachments 表 kind='file'）。 */
@@ -598,11 +598,11 @@ export class KeikoApp {
         (agentId, notice) => {
           this.store?.notifyEventsCommitted(agentId, notice)
         })
-      const conversationStore = new PiConversationStore(conversationEntries, () => this.imageAttachments)
+      const conversationStore = new PiConversationStore(conversationEntries, () => this.chatAttachments)
       this.store = new StorageFacade(this.globalStore, this.agentStores,
         this.storageCoordinator, (sessionId) => runtime?.isSessionActive(sessionId) ?? false,
         sessionRoutingSettings.historyCleanup, (sessionId) =>
-          Boolean(runtime?.isSessionPreparing(sessionId) || this.sessionInputs?.isSessionActive(sessionId) || this.imageAttachments?.isSessionActive(sessionId) || this.sessionPlans?.isSessionActive(sessionId) ||
+          Boolean(runtime?.isSessionPreparing(sessionId) || this.sessionInputs?.isSessionActive(sessionId) || this.chatAttachments?.isSessionActive(sessionId) || this.sessionPlans?.isSessionActive(sessionId) ||
             this.sandboxFiles?.isSessionActive(sessionId) || this.sandboxPool?.isSessionActive(sessionId) ||
             this.channelMessageDelivery?.isSessionActive(sessionId)), conversationStore)
       this.store.installNotificationStager((agentId, event) => conversationEntries.stageNotification(agentId, event))
@@ -626,11 +626,13 @@ export class KeikoApp {
       })
       this.sandboxFiles = new SandboxFileStore(this.paths, this.agentStores, this.store, this.storageCoordinator)
       this.sandboxPool = new LinuxSandboxInterpreterPool(this.paths.runtimePath, this.sandboxCapabilities, this.sandboxFiles)
-      this.store.installToolResultFileCommitter((session, stagedFileIds) =>
-        this.sandboxFiles.commitStagedFilesInTransaction(session, stagedFileIds))
-      this.imageAttachments = new ImageAttachmentService(this.paths, this.agentStores, this.store, this.storageCoordinator, imageModelError)
+      this.store.installToolResultFileCommitter(
+        (session, ids) => this.sandboxFiles.commitStagedFilesInTransaction(session, ids),
+        (session, ids) => this.sandboxFiles.discardStagedFiles(session, ids),
+      )
+      this.chatAttachments = new ChatAttachmentService(this.paths, this.agentStores, this.store, this.storageCoordinator, imageModelError, this.sandboxFiles)
       this.channelIngress = new ChannelIngressCoordinator(
-        this.agentStores, this.store, this.storageCoordinator, { attachments: this.imageAttachments, modelError: imageModelError },
+        this.agentStores, this.store, this.storageCoordinator, { attachments: this.chatAttachments, modelError: imageModelError },
       )
       this.channelStore = new ChannelStorageFacade(
         this.agentStores, this.store,
@@ -647,7 +649,7 @@ export class KeikoApp {
       this.sessionPlans = new SessionPlanService(this.paths, this.store)
       this.sessionInputs = new SessionInputService(this.agentStores, this.store, this.storageCoordinator,
         conversationStore, () => this.taskRuntime, (sessionId) => Boolean(runtime?.isSessionActive(sessionId) || runtime?.isSessionPreparing(sessionId)),
-        (error) => this.logger?.log('warn', 'SessionInputs', (error as { code?: string }).code ?? 'INPUT_FAILED'), this.channelStore)
+        (error) => this.logger?.log('warn', 'SessionInputs', (error as { code?: string }).code ?? 'INPUT_FAILED'), this.channelStore, this.chatAttachments)
       this.agentMemoryStore.installAgentAdmission((id) => this.store.assertAgentAvailable(id))
       this.memoryCurationService.installAgentAdmission((id) => this.store.assertAgentAvailable(id))
       this.memoryCurationWorker.installAgentAdmission((id) => this.agentStores.isBlocked(id))
@@ -695,12 +697,11 @@ export class KeikoApp {
         this.worktrees.assertAvailable(directory)
         this.agentDeletion?.assertDirectoryAvailable(directory)
       })
-      // 显式 Git 提交与工作树管理共用仓库串行与执行器引用，提交信息使用请求解析出的会话模型。
+      // Git 写操作与工作树管理按仓库串行，不等待会话任务结束；提交信息使用请求解析出的会话模型。
       this.gitCommits = new GitCommitService((directory) => {
         this.worktrees.assertAvailable(directory)
         this.agentDeletion?.assertDirectoryAvailable(directory)
       },
-        () => runtime?.getExecutionConfigurations().flatMap((config) => config.resourceAccess.allowedRoots) ?? [],
         new PiCommitMessageGenerator(modelResolver, this.paths.configPath),
         (code) => this.logger?.log('warn', 'GitCommitMessage', code))
       this.vault = new VaultService(this.paths.vaultConfigFilePath, this.globalStore.getDatabase())
@@ -742,6 +743,7 @@ export class KeikoApp {
       this.toolRuntime = new PiToolRuntime(this.store,
         [...createPiTools(), ...createWebTools(), ...createTaskGroupTools(this.store), ...createMemoryTools(this.agentMemoryStore, this.store, this.agentHistoryService),
           ...createProfileTools(this.agentProfileService, this.store, this.channelStore), createQuestionTool(),
+          createAttachmentReadTool(this.chatAttachments),
           ...createPlanTools(this.sessionPlans, this.store, this.channelStore), ...createVaultTools(this.vault),
           ...createSandboxTools(this.sandboxPool, this.sandboxFiles)], this.mcpRuntime, this.telemetry, this.vault, this.extensions.runtime)
 
@@ -760,7 +762,7 @@ export class KeikoApp {
           sandboxEmptyWorkingDirectory: () => this.sandboxPool.ensureEmptyWorkingDirectory(),
           telemetry: this.telemetry,
           assertExecutionAdmission: () => this.assertUpdateAdmission(),
-          attachments: this.imageAttachments,
+          attachments: this.chatAttachments,
           inputs: this.sessionInputs,
           plans: this.sessionPlans,
           timeZone: config.timeZone ?? settings.timeZone ?? 'system',
@@ -776,6 +778,7 @@ export class KeikoApp {
             this.automationScheduler?.wake()
           },
           additionalTools: (execution) => [
+            ...(execution.origin.kind === 'local' ? ['attachment_read'] : []),
             ...(execution.origin.kind === 'local' || execution.origin.kind === 'automation' ? [QUESTION_TOOL_NAME, ...VAULT_TOOL_NAMES] : []),
             ...PROFILE_TOOL_NAMES,
             ...PLAN_TOOL_NAMES,
@@ -1244,7 +1247,7 @@ export class KeikoApp {
         onApprovalResolved: (approvalId: string) => this.recoveryService.cancelScheduledApprovalExpiry(approvalId),
         vault: this.vault,
         authService: this.authService,
-        attachments: this.imageAttachments,
+        attachments: this.chatAttachments,
         sandboxCapabilities: this.sandboxCapabilities,
         sandboxFiles: this.sandboxFiles,
         inputs: this.sessionInputs,
@@ -1344,7 +1347,7 @@ export class KeikoApp {
       this.channelMessageDelivery.start()
       this.channelMaintenanceWorker.start()
       this.jobs.start((error) => this.logger?.log('warn', 'BusinessJob', (error as { code?: string })?.code ?? 'JOB_FAILED'))
-      this.imageAttachments.start((error) => this.logger?.log('warn', 'ImageAttachments', String(error)))
+      this.chatAttachments.start((error) => this.logger?.log('warn', 'ChatAttachments', String(error)))
       this.sessionHistoryWorker.start()
       this.sessionTitleWorker.start()
       // 临时关闭记忆整理后台任务：每分钟维护会全量校验任务与记忆文件，造成周期性 CPU 尖峰，优化后恢复。
@@ -1419,6 +1422,7 @@ export class KeikoApp {
         'runs',
         'sandbox-execution',
         'chat-images',
+        'chat-attachments',
         'session-input-queue',
         'session-plans',
         'plan-implementation',
@@ -1587,7 +1591,7 @@ export class KeikoApp {
     await this.managedBrowser.stop()
     await this.sessionInputs.stop()
     await this.automationScheduler.stop()
-    await this.imageAttachments.stop()
+    await this.chatAttachments.stop()
     await this.sandboxPool.stop()
     await this.sandboxFiles.stop()
     await this.sessionCleanupWorker.stop()

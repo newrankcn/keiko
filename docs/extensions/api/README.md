@@ -12,7 +12,7 @@ Host 与 Client 共用类型入口，宿主通过 `activate(ctx)` 提供运行�
 
 | 参考 | 命名空间与内容 |
 | --- | --- |
-| [智能体、会话与运行](./conversations.md) | agents、sessions、runs、approvals、questions、输入队列、计划和图片 |
+| [智能体、会话与运行](./conversations.md) | agents、sessions、runs、approvals、questions、输入队列、计划、对话附件与会话文件 |
 | [项目、工作目录、模型与 MCP](./resources.md) | projects、worktrees、workspace、models、skills、mcp |
 | [记忆、渠道与业务操作](./management.md) | memory、channels、jobs、gateway |
 | [Host 贡献与 Client 插槽](./contributions.md) | commands、tools、ui、services |
@@ -66,7 +66,9 @@ export interface ListResult<T> {
 | ContentReference | id、content、comment?、offset?；[引用位置](../../reference/http/schemas.md#contentreference)按完整正文的 UTF-16 计数，最多 10 段，原文和批注单段 32 KiB、总计 64 KiB |
 | ConversationQuery | before?: string、limit?: number；按 Run 获取历史展示页 |
 | ConversationSnapshot | sessionId、runs、activeRunId、nextCursor、capabilities、contextUsage、performance、inputQueue、mode |
-| ImageUploadInput | fileName、mimeType、bytes: Uint8Array；图片限制由 attachments.getLimits 返回 |
+| AttachmentUploadInput | fileName、mimeType、bytes: Uint8Array；ImageUploadInput 为兼容别名，统一限制见 `(await ctx.api.attachments.getLimits()).attachmentLimits` |
+| ChatAttachment | 图片或文本的公开描述，按 kind 区分，提交时只传同一有序 attachmentIds |
+| SessionFilePage | items、nextCursor；独立资源按页读取，和聊天附件清单无关 |
 | BinaryContent | bytes: Uint8Array、mimeType、fileName?；Web 可自行转换为 Blob，释放 object URL |
 
 完整字段见 [声明生成参考](./declarations.md)，以相应命名类型为准；字段来自共享类型。领域字段也可查 [HTTP 公共对象资料](../../reference/http/schemas.md)，其中 Extension 前缀类型属于私有宿主管理契约。

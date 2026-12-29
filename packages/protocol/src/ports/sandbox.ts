@@ -1,4 +1,4 @@
-import type { FileAttachment, FileAttachmentCategory } from '../domain/attachment.js'
+import type { FileAttachment, FileAttachmentCategory, SessionFilePage, SessionFileQuery } from '../domain/attachment.js'
 import type {
   SandboxCapabilitySummary,
   SandboxEffectiveLimits,
@@ -51,8 +51,10 @@ export interface SandboxFileStagingPort {
 
 /** 会话级沙盒文件存储端口（复用 Agent 库 attachments 表 kind='file'）。 */
 export interface SandboxFileStorePort extends SandboxFileStagingPort {
-  /** 列出指定会话全部已提交（ready）的 kind='file' 附件。 */
+  /** 列出指定会话全部已提交的独立资源，不返回聊天副本。 */
   listFiles(sessionId: string): Promise<readonly FileAttachment[]>
+  /** 按稳定游标分页；不传参数的旧 listFiles 仍返回完整列表。 */
+  listFilePage(sessionId: string, query: SessionFileQuery): Promise<SessionFilePage>
   /** 任务前上传通用数据文件并立即发布为 ready；支持 Idempotency-Key 去重。 */
   uploadFile(input: {
     sessionId: string

@@ -1,3 +1,4 @@
+import { messageAttachments, releaseRemovedAttachments } from './sqlite-chat-attachments.js'
 import { stringifyStorageJson } from './sqlite-value-validation.js'
 import {
   appendSessionInputText,
@@ -8,11 +9,12 @@ import {
   sessionInputDebounceDeadline,
 } from '../session-input-debounce.js'
 import crypto from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type Database from 'better-sqlite3'
 import {
   assertSessionRecord, assertSessionInputTransition, conversationRecordId,
-  editCommandSpans, parseSessionInputPayload, parseSessionInputQueueState, parseSessionInputRecord, CHAT_IMAGE_LIMITS,
-  type ImageAttachment, type Message, type SessionInputRecord, type SessionInputQueueState,
+  editCommandSpans, parseSessionInputPayload, parseSessionInputQueueState, parseSessionInputRecord, parseImageAttachmentIds,
+  type ChatAttachment, type Message, type SessionInputRecord, type SessionInputQueueState,
   type SessionInputSnapshot, type SubmitSessionInput, type WebInputOrigin, type WebReplyStatus, type WebReplyTarget,
 } from '@keiko/protocol'
 
@@ -108,6 +110,12 @@ export class SqliteSessionInputs {
     return rows.map(({ kind, peerId, ...row }) => ({ ...row, peer: { kind, id: peerId } }))
   }
 
+  /** 重放时先查原请求，再由受理事务核对首次摘要，避免已移除的附件妨碍回执核实。 */
+  hasSubmission(sessionId: string, key: string, operatorId?: string): boolean {
+    const keyHash = hash(operatorId ? JSON.stringify(['web', operatorId, key]) : key)
+    return !!this.db.prepare("SELECT 1 FROM run_events WHERE session_id = ? AND data_id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.delivered','session.input.cancelled','session.input.failed')").get(sessionId, keyHash)
+  }
+
   /** 已准备的输入共用现有队列；Web 目标与原有幂等指纹在同一写事务内核对。 */
   enqueue(sessionId: string, value: SubmitSessionInput, idempotencyKey: string, limit = 20,
     receivedAt = new Date().toISOString(), web?: { origin: WebInputOrigin; assertTarget(inboxId: string): void }): string {
@@ -124,6 +132,7 @@ export class SqliteSessionInputs {
     this.assertTransaction()
     if (!idempotencyKey.trim()) throw conflict('发送消息需要幂等键')
     const { commandSpans, ...payload } = parseSessionInputPayload(value)
+    if (web || channelImagesPending) parseImageAttachmentIds(payload.attachmentIds)
     const webOrigin = web?.origin
     const keyHash = hash(webOrigin ? JSON.stringify(['web', webOrigin.operatorId, idempotencyKey]) : idempotencyKey)
     const requestHash = hash(JSON.stringify([payload.input, payload.attachmentIds, payload.references, ...(commandSpans?.length ? [commandSpans] : []),
@@ -146,7 +155,7 @@ export class SqliteSessionInputs {
       runId: null, targetEventRef: null, commitEventRef: null, errorCode: null, finishedAt: null, updatedAt: now }
     assertSessionRecord({ sessionId, runId: null, seq: null, type: 'session.input', timestamp: now, data: record })
     const row = this.db.prepare("INSERT INTO run_events(session_id, run_id, seq, type, data_id, timestamp, data) VALUES (?,NULL,NULL,'session.input.queued',?,?,?) RETURNING CAST(id AS TEXT) AS id").get(sessionId, keyHash, now, stringifyStorageJson(record)) as { id: string }
-    if (!channelImagesPending) this.validateAttachments(sessionId, payload.attachmentIds)
+    if (!channelImagesPending) messageAttachments(this.db, sessionId, payload.attachmentIds, true)
     this.touch(sessionId)
     return conversationRecordId(row.id).toString()
   }
@@ -166,7 +175,7 @@ export class SqliteSessionInputs {
     if (record.state !== 'queued' || record.channelImagesPending || record.revision !== revision) throw conflict('消息已经开始发送或已被编辑')
     const commandSpans = editCommandSpans(record, value.input, value.commandSpans)
     const { commandSpans: _validated, ...payload } = parseSessionInputPayload({ ...value, commandSpans })
-    this.validateAttachments(sessionId, payload.attachmentIds)
+    messageAttachments(this.db, sessionId, payload.attachmentIds, true)
     const { commandSpans: _old, ...rest } = record
     this.update(inputRef, { ...rest, ...payload, ...(commandSpans.length ? { commandSpans } : {}), revision: record.revision + 1, updatedAt: new Date().toISOString() })
   }
@@ -309,7 +318,7 @@ export class SqliteSessionInputs {
         message.role !== 'user' || message.content !== record.input ||
         JSON.stringify(message.references ?? []) !== JSON.stringify(record.references) ||
         JSON.stringify(message.commandSpans ?? []) !== JSON.stringify(record.commandSpans ?? []) ||
-        JSON.stringify(message.attachments?.map((image) => image.id) ?? []) !== JSON.stringify(record.attachmentIds)) throw conflict('正式消息与已认领输入不一致')
+        JSON.stringify(message.attachments?.map((item) => item.id) ?? []) !== JSON.stringify(record.attachmentIds)) throw conflict('正式消息与已认领输入不一致')
     const event = this.db.prepare('SELECT session_id AS sessionId, run_id AS runId, type, data FROM run_events WHERE id = ?').get(conversationRecordId(eventRef)) as { sessionId: string; runId: string; type: string; data: string } | undefined
     const data = event ? JSON.parse(event.data) as { inputRef?: string; messageCommit?: { role?: string; messageId?: string } } : null
     if (!event || event.sessionId !== sessionId || event.runId !== message.runId || data?.inputRef !== inputRef ||
@@ -321,7 +330,7 @@ export class SqliteSessionInputs {
       if (segment?.id !== record.targetEventRef) throw conflict('引导目标执行段已变化')
     }
     const attachments = this.validateAttachments(sessionId, record.attachmentIds)
-    if (JSON.stringify(attachments) !== JSON.stringify(message.attachments ?? [])) throw conflict('队列图片清单已变化')
+    if (!isDeepStrictEqual(attachments, message.attachments ?? [])) throw conflict('队列附件清单已变化')
     const now = new Date().toISOString()
     const { commandSpans: _spans, ...delivered } = record
     this.update(inputRef, { ...delivered, state: 'delivered', input: null, references: [], attachmentIds: [], runId: message.runId,
@@ -387,27 +396,14 @@ export class SqliteSessionInputs {
     }
   }
 
-  attachments(inputRef: string, ids: readonly string[]): readonly ImageAttachment[] {
+  attachments(inputRef: string, ids: readonly string[]): readonly ChatAttachment[] {
     const { sessionId } = this.get(inputRef)
     return this.validateAttachments(sessionId, ids)
   }
 
   /** 队列载荷保存自己的附件清单；同 Session 的 ready 文件可被多项复用。 */
-  private validateAttachments(sessionId: string, ids: readonly string[]): readonly ImageAttachment[] {
-    const attachments = ids.map((id) => {
-      const row = this.db.prepare("SELECT metadata FROM attachments WHERE id = ? AND session_id = ? AND state = 'ready'")
-        .get(id, sessionId) as { metadata: string } | undefined
-      if (!row) throw conflict('图片不存在或尚未就绪')
-      const attachment = JSON.parse(row.metadata) as ImageAttachment
-      if (attachment.kind !== 'image' || !(CHAT_IMAGE_LIMITS.mimeTypes as readonly string[]).includes(attachment.mimeType) ||
-          !Number.isInteger(attachment.width) || !Number.isInteger(attachment.height) || attachment.width <= 0 || attachment.height <= 0 ||
-          attachment.byteSize <= 0 || attachment.byteSize > CHAT_IMAGE_LIMITS.maxFileBytes || attachment.width * attachment.height > CHAT_IMAGE_LIMITS.maxPixels) {
-        throw conflict('附件不符合聊天图片输入要求')
-      }
-      return attachment
-    })
-    if (attachments.reduce((sum, attachment) => sum + attachment.byteSize, 0) > CHAT_IMAGE_LIMITS.maxTotalBytes) throw conflict('每条消息图片不能超过 20 MiB')
-    return attachments
+  private validateAttachments(sessionId: string, ids: readonly string[]): readonly ChatAttachment[] {
+    return messageAttachments(this.db, sessionId, ids)
   }
 
   private update(inputRef: string, next: SessionInputRecord): void {
@@ -416,6 +412,7 @@ export class SqliteSessionInputs {
     assertSessionInputTransition(record, next)
     const result = this.db.prepare("UPDATE run_events SET type = ?, data = ? WHERE id = ? AND type IN ('session.input.queued','session.input.dispatching','session.input.delivered','session.input.cancelled','session.input.failed') AND json_extract(data, '$.revision') = ? AND json_extract(data, '$.state') = ?").run(`session.input.${next.state}`, stringifyStorageJson(next), conversationRecordId(inputRef), record.revision, record.state)
     if (result.changes !== 1) throw conflict('消息已变化')
+    if (next.state === 'queued' || next.state === 'cancelled') releaseRemovedAttachments(this.db, sessionId, record.attachmentIds, next.attachmentIds)
     this.touch(sessionId)
   }
 

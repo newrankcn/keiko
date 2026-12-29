@@ -72,6 +72,6 @@ export function sessionPlanHref(sessionId: string, planId: string): string {
 }
 
 /** 独立 /plan 仅对本地和渠道输入生效；从持久化输入推导，不另存布尔状态。 */
-export function isPlanModeOnlyRun(run: { input: string; commandSpans?: readonly CommandSpan[]; execution: { origin: { kind: string } } }): boolean {
-  return ['local', 'channel', 'web'].includes(run.execution.origin.kind) && classifyInput(run.input, run.commandSpans).control === '/plan'
+export function isPlanModeOnlyRun(run: { input: string; attachments?: readonly unknown[]; commandSpans?: readonly CommandSpan[]; execution: { origin: { kind: string } } }): boolean {
+  return ['local', 'channel', 'web'].includes(run.execution.origin.kind) && classifyInput(run.input, run.commandSpans, run.execution.origin.kind === 'local' ? run.attachments?.length : 0).control === '/plan'
 }

@@ -14,7 +14,7 @@
 - [UpdateProjectInput](#updateprojectinput) · [CreateSessionOptions](#createsessionoptions) · [UpdateSessionInput](#updatesessioninput) · [StartRunRequest](#startrunrequest) · [EditRunRequest](#editrunrequest) · [ContentReference](#contentreference) · [Session](#session) · [SessionListItem](#sessionlistitem)
 - [SessionSummary](#sessionsummary) · [SessionCapabilities](#sessioncapabilities) · [SessionRouteResponse](#sessionrouteresponse) · [SessionMessageView](#sessionmessageview) · [Message](#message) · [Run](#run) · [RunHandle](#runhandle) · [RunAccessPolicy](#runaccesspolicy)
 - [ConversationSnapshot](#conversationsnapshot) · [ConversationRunView](#conversationrunview) · [ConversationBlock](#conversationblock) · [ConversationToolView](#conversationtoolview) · [ConversationContextUsage](#conversationcontextusage) · [Approval](#approval) · [AuthorizationRequest](#authorizationrequest)
-- [AuthorizationDecision](#authorizationdecision) · [ImageAttachment](#imageattachment) · [ToolCall](#toolcall) · [ToolResult](#toolresult) · [ToolFileChange](#toolfilechange) · [ModelProviderView](#modelproviderview) · [ModelConfigView](#modelconfigview) · [ModelThinkingDefaults](#modelthinkingdefaults)
+- [AuthorizationDecision](#authorizationdecision) · [ChatAttachment](#chatattachment) · [FileAttachment](#fileattachment) · [ImageAttachment](#imageattachment) · [ToolCall](#toolcall) · [ToolResult](#toolresult) · [ToolFileChange](#toolfilechange) · [ModelProviderView](#modelproviderview) · [ModelConfigView](#modelconfigview) · [ModelThinkingDefaults](#modelthinkingdefaults)
 - [DiscoveredModel](#discoveredmodel) · [CreateModelProviderInput](#createmodelproviderinput) · [UpdateModelProviderInput](#updatemodelproviderinput) · [CreateModelConfigInput](#createmodelconfiginput) · [UpdateModelConfigInput](#updatemodelconfiginput) · [McpServerView](#mcpserverview) · [McpToolDescriptor](#mcptooldescriptor) · [McpTransportConfig](#mcptransportconfig)
 - [CreateMcpServerInput](#createmcpserverinput) · [UpdateMcpServerInput](#updatemcpserverinput) · [ChannelAccountSummary](#channelaccountsummary) · [MemoryInfo](#memoryinfo) · [MemoryDocument](#memorydocument) · [MemoryDocumentSummary](#memorydocumentsummary)
 - [MemoryMutationResult](#memorymutationresult) · [MemoryFragment](#memoryfragment) · [WriteMemoryDocumentInput](#writememorydocumentinput) · [RecallSearchInput](#recallsearchinput) · [RecallSearchResult](#recallsearchresult) · [HistorySearchInput](#historysearchinput) · [HistorySearchResult](#historysearchresult) · [RecallGetInput](#recallgetinput)
@@ -415,8 +415,8 @@ HTTP 创建 Run 的公开输入；来源与执行身份由宿主派生，不允�
 
 | 字段 | 类型 | 必有 | 说明 |
 | --- | --- | --- | --- |
-| `input` | `string` | 是 | 用户原始文字；正文、图片、引用至少一项非空 |
-| `attachmentIds` | `string[]` | 否 | 同会话已上传图片 ID，最多 4 项且不重复 |
+| `input` | `string` | 是 | 用户原始文字；正文、附件、引用至少一项非空 |
+| `attachmentIds` | `string[]` | 否 | 同会话有序附件 ID，最多 8 件、其中图片最多 4 张，不重复；不接受附件描述或文件路径 |
 | `references` | `readonly ContentReference[]` | 否 | 有序纯文本引用快照；缺省为空，最多 10 段 |
 | `commandSpans` | `readonly CommandSpan[]` | 否 | 已确认的命令范围，最多 128 枚；不改写原文 |
 
@@ -426,7 +426,7 @@ HTTP 创建 Run 的公开输入；来源与执行身份由宿主派生，不允�
 
 ## EditRunRequest
 
-结构与 [StartRunRequest](#startrunrequest) 相同，用于编辑最后一轮用户消息。`input` 必填；省略 `attachmentIds` 保留原图。`references` 省略时保留原引用，但改写含位置的正文须同时提交完整的新引用位置或显式 `[]` 清除，不能换成无位置的非空列表。`commandSpans` 同样在改写带标签的正文时必传，`[]` 清除标签。正文、图片、引用至少一项非空。引用 ID、原文、批注、位置、顺序和命令范围均参与操作幂等判断。
+结构与 [StartRunRequest](#startrunrequest) 相同，用于编辑最后一轮用户消息。`input` 必填；省略 `attachmentIds` 保留原清单，显式数组按新顺序替换，`[]` 清空。`references` 省略时保留原引用，但改写含位置的正文须同时提交完整的新引用位置或显式 `[]` 清除，不能换成无位置的非空列表。`commandSpans` 同样在改写带标签的正文时必传，`[]` 清除标签。正文、附件、引用至少一项非空。附件顺序、引用 ID、原文、批注、位置、顺序和命令范围均参与操作幂等判断。
 
 源码：[EditRunRequest](../../../packages/protocol/src/gateway/index.ts)。
 
@@ -564,14 +564,14 @@ Session 入口能力；由 Gateway 根据当前路由指针计算。
 | `recordId` | `string` | 是 | 正式消息提交行的精确十进制 ID，用于排序与分页 |
 | `role` | `MessageRole` | 是 | 角色 |
 | `content` | `string` | 是 | 消息文本正文 |
-| `attachments` | `readonly ImageAttachment[]` | 否 | 用户显式提交的图片，正文不包含 Base64 或本地路径。 |
+| `attachments` | `readonly ChatAttachment[]` | 否 | 用户的同一份有序附件清单，缺省为空；正文不内联文件字节。 |
 | `toolCalls` | `readonly ToolCall[]` | 否 | assistant 角色发起的工具调用清单（若有） |
 | `toolCallId` | `string` | 否 | tool 角色对应的 toolCallId |
 | `createdAt` | `string` | 是 | 创建时间（ISO 8601） |
 | `origin` | `RunExecutionSnapshot['origin'] \| null` | 否 | 本地或渠道来源；乐观消息可省略，无法验证时为 null。 |
 | `references` | `readonly ContentReference[]` | 否 | 用户显式提交的有序引用资料，独立于正文；缺省为空。 |
 
-关联类型：[Session](#session)、[Run](#run)、[ImageAttachment](#imageattachment)、[ToolCall](#toolcall)、[ChannelPeer](#channelpeer)、[MessageRole](#messagerole)。
+关联类型：[Session](#session)、[Run](#run)、[ChatAttachment](#chatattachment)、[ToolCall](#toolcall)、[ChannelPeer](#channelpeer)、[MessageRole](#messagerole)。
 
 源码：[SessionMessageView](../../../packages/protocol/src/gateway/index.ts)。
 
@@ -587,14 +587,14 @@ Session 入口能力；由 Gateway 根据当前路由指针计算。
 | `recordId` | `string` | 是 | 正式消息提交行的精确十进制 ID，用于排序与分页 |
 | `role` | `MessageRole` | 是 | 角色 |
 | `content` | `string` | 是 | 消息文本正文 |
-| `attachments` | `readonly ImageAttachment[]` | 否 | 用户显式提交的图片，正文不包含 Base64 或本地路径。 |
+| `attachments` | `readonly ChatAttachment[]` | 否 | 用户的同一份有序附件清单，缺省为空；正文不内联文件字节。 |
 | `toolCalls` | `readonly ToolCall[]` | 否 | assistant 角色发起的工具调用清单（若有） |
 | `toolCallId` | `string` | 否 | tool 角色对应的 toolCallId |
 | `createdAt` | `string` | 是 | 创建时间（ISO 8601） |
 | `references` | `readonly ContentReference[]` | 否 | 用户显式提交的有序引用资料，与正文独立；缺省为空。 |
 | `commandSpans` | `readonly CommandSpan[]` | 否 | 用户消息中相对 `content` 的命令范围；缺省为空。 |
 
-关联类型：[Session](#session)、[Run](#run)、[ImageAttachment](#imageattachment)、[ContentReference](#contentreference)、[ToolCall](#toolcall)、[MessageRole](#messagerole)。
+关联类型：[Session](#session)、[Run](#run)、[ChatAttachment](#chatattachment)、[ContentReference](#contentreference)、[ToolCall](#toolcall)、[MessageRole](#messagerole)。
 
 源码：[Message](../../../packages/protocol/src/domain/session.ts)。
 
@@ -611,7 +611,7 @@ Run 实体只包含业务事实；不返回提示词、资源授权或依赖配�
 | `status` | `RunStatus` | 是 | 当前状态；取消中的 Run 为 `cancelling`，它仍占用会话活跃位 |
 | `input` | `string` | 是 | 按 run.created.data.inputSourceRef 从同库 Pi Entry 投影的原始提交，不对应 runs 表字段；实施 Run 为空串 |
 | `planImplementation` | `{ planId: string; revision: string }` | 否 | [方案实施](./plans.md#实施指定修订)固定目标，不是聊天正文，不能编辑 |
-| `attachments` | `readonly ImageAttachment[]` | 否 | 从原始输入正文投影的有序图片元数据，与初始用户消息共用记录；不对应 runs 表列，无图片时可省略。 |
+| `attachments` | `readonly ChatAttachment[]` | 否 | 与初始用户消息共用有序清单；不合并引导附件，不对应 runs 表列，无附件时可省略。 |
 | `references` | `readonly ContentReference[]` | 否 | 与原始输入同记录保存的有序引用快照；不对应 runs 表列，缺省为空。 |
 | `commandSpans` | `readonly CommandSpan[]` | 否 | 从初始用户原文记录一同投影，与 `input` 对齐。 |
 | `agentId` | `string` | 是 | 从所属 Session 投影的固定 Agent 归属 |
@@ -624,7 +624,7 @@ Run 实体只包含业务事实；不返回提示词、资源授权或依赖配�
 | `errorReason` | `string \| null` | 是 | 失败或异常终止的原因码与描述（如 MODEL_TIMEOUT、TOOL_OUTCOME_UNKNOWN） |
 | `errorDetails` | `string` | 否 | 失败事件中的错误详情；凭据脱敏并由持久化事件投影，未取得详情时省略。 |
 
-关联类型：[Session](#session)、[RunAccessPolicy](#runaccesspolicy)、[RunExecutionSnapshot](#runexecutionsnapshot)、[WorkingDirectorySnapshot](#workingdirectorysnapshot)、[ImageAttachment](#imageattachment)、[RunStatus](#runstatus)。
+关联类型：[Session](#session)、[RunAccessPolicy](#runaccesspolicy)、[RunExecutionSnapshot](#runexecutionsnapshot)、[WorkingDirectorySnapshot](#workingdirectorysnapshot)、[ChatAttachment](#chatattachment)、[RunStatus](#runstatus)。
 
 源码：[Run](../../../packages/protocol/src/domain/session.ts)。
 
@@ -679,10 +679,10 @@ Run 操作的即时状态快照，不等待后台执行结束。
 | `input` | string | 是 | 尚未送达的原始正文 |
 | `references` | ContentReference[] | 是 | 有序资料快照 |
 | `commandSpans` | CommandSpan[] | 否 | 队列原文中的标签位置 |
-| `attachments` | ImageAttachment[] | 是 | 当前队列项占用的图片 |
+| `attachments` | ChatAttachment[] | 是 | 按当前队列项的 `attachmentIds` 原序返回 |
 | `errorCode` | string / null | 是 | 准备失败原因 |
 
-提交 `SubmitSessionInput` 为 `{ input, attachmentIds?, references?, commandSpans? }`；编辑额外携带 revision，引导为 `{ revision, runId }`。完整行为与各方法响应见[会话输入 API](./session-inputs.md)。源码：[session-input.ts](../../../packages/protocol/src/domain/session-input.ts)。
+提交 `SubmitSessionInput` 为 `{ input, attachmentIds?, references?, commandSpans? }`；队列编辑额外携带 revision，省略 `attachmentIds` 表示清空，引导为 `{ revision, runId }`。完整行为与各方法响应见[会话输入 API](./session-inputs.md)。源码：[session-input.ts](../../../packages/protocol/src/domain/session-input.ts)。
 
 ## ConversationSnapshot
 
@@ -848,9 +848,19 @@ Web 提问及答复事实，来自原 Run 的完整工具调用；不会改写 R
 
 ## Attachment
 
-Session 内不可变文件描述：id、kind、fileName、mimeType、byteSize、sha256。kind 为 image 或 file，首版仅提供现有图片能力；不包含宿主路径、Run/队列绑定或二进制。上传图片的尺寸和 MIME 子集由 ImageAttachment 扩展。工具结果中的图片描述可不带宽高，不受用户上传入口限额直接约束。
+Session 内不可变文件描述：id、kind、fileName、mimeType、byteSize、sha256。`kind` 为 `image` 或 `file`；不包含宿主路径、Run/队列绑定或二进制。上传图片的尺寸和 MIME 子集由 ImageAttachment 扩展。工具结果中的图片描述可不带宽高，不受用户上传入口限额直接约束。
 
 源码：[Attachment](../../../packages/protocol/src/domain/attachment.ts)。
+
+## ChatAttachment
+
+唯一消息清单的元素为 `ImageAttachment | ChatFileAttachment`。共同字段为 `id`（`img_` 或 `fil_` 加 UUID）、`kind`、`fileName`、`mimeType`、`byteSize`（原始字节数）、`sha256`（64 位小写十六进制）。`kind: "image"` 的额外字段见 [ImageAttachment](#imageattachment)。`ChatFileAttachment` 固定 `kind: "file"`，仅有共同字段，不能携带路径、来源、幂等摘要、宽高或二进制。只有非空 UTF-8 文件可作为聊天文件；同名项以 ID 区分。
+
+`attachmentIds` 用于请求，`attachments` 用于响应。直发、队列、历史、正式消息和 SSE 均不拆分图片与文件。每条最多 8 件、其中最多 4 张图，单件最多 10 MiB、合计最多 20 MiB。见[对话附件 API](./attachments.md)。
+
+## FileAttachment
+
+[独立会话文件](./attachments.md#会话文件)在 `kind: "file"` 的共同字段外提供 `category`（upload、mcp_data、script、report）、`source`、`virtualPath` 和可选的 `summary`、`committedAt`、`idempotencyKeyHash`。它不是消息的文件描述。`SessionFileQuery` 接受可选 `cursor`、`limit`（1–100）。`SessionFilePage` 返回 `items` 与 `nextCursor: string | null`；HTTP 将 `items` 命名为 `files`。
 
 ## ImageAttachment
 
@@ -894,7 +904,7 @@ Session 内不可变文件描述：id、kind、fileName、mimeType、byteSize、
 | `isTruncated` | `boolean` | 是 | 输出是否发生截断。 |
 | `durationMs` | `number` | 是 | 执行耗时（毫秒）。 |
 | `fileChange` | `ToolFileChange \| null` | 否 | 原生 edit/write 的历史差异；null 表示确认无内容变化，省略表示未采集。 |
-| `attachments` | `readonly Attachment[]` | 否 | 已归档工具图片描述；子调用可保存图片事实，正文不内联 Base64。 |
+| `attachments` | `readonly Attachment[]` | 否 | 归档的工具图片及文件描述；仅图片还原为原生图片槽位，不自动授予用户附件读取权限。 |
 
 关联类型：[ToolFileChange](#toolfilechange)。
 
@@ -2033,7 +2043,7 @@ Gateway 进程生命周期状态。 `ready` 之前不接受业务写请求，`dr
 Gateway 对客户端公开的能力标识。
 
 ```ts
-| 'runs' | 'sse' | 'approvals' | 'recovery' | 'agents' | 'agent-management' | 'agent-permanent-deletion' | 'jobs' | 'global-sessions' | 'run-working-directory' | 'projects' | 'model-providers' | 'mcp-management' | 'message-channels' | 'agent-access-modes' | 'agent-skills' | 'agent-memory' | 'conversation-history' | 'system-traces' | 'chat-images' | 'session-input-queue' | 'session-plans' | 'plan-implementation' | 'system-settings' | 'system-update'
+| 'runs' | 'sse' | 'event-stream-ws' | 'notifications-stream' | 'approvals' | 'recovery' | 'agents' | 'agent-management' | 'agent-permanent-deletion' | 'jobs' | 'global-sessions' | 'run-working-directory' | 'projects' | 'project-worktrees' | 'file-manager' | 'managed-browser' | 'workspace-terminal' | 'git-commits' | 'model-providers' | 'mcp-management' | 'message-channels' | 'agent-access-modes' | 'agent-skills' | 'skill-management' | 'agent-memory' | 'conversation-history' | 'system-traces' | 'chat-images' | 'chat-attachments' | 'session-input-queue' | 'session-plans' | 'plan-implementation' | 'inline-commands' | 'inline-references' | 'questions' | 'system-settings' | 'system-update' | 'system-backup' | 'secret-vault' | 'user-auth' | 'automations' | 'sandbox-execution'
 ```
 
 源码：[GatewayCapability](../../../packages/protocol/src/gateway/index.ts)。

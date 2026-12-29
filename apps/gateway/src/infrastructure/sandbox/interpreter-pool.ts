@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
+import { SANDBOX_OUTPUT_LIMITS } from '@keiko/protocol'
 import type {
   SandboxExecutorPort,
   SandboxPythonExecuteInput,
@@ -35,6 +36,7 @@ interface WorkerResponseFrame {
   stderr?: string
   isTruncated?: boolean
   outputs?: WorkerDeliveredOutput[]
+  outputLimitExceeded?: boolean
 }
 
 interface ResidentInterpreter {
@@ -186,10 +188,17 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
           entry.paused = true
         }
 
+        // 宿主独立核验本次响应的整体预算；不能把只交付了前几件当作成功。
+        const outputs = frame.outputs ?? []
+        if (frame.outputLimitExceeded || outputs.length > SANDBOX_OUTPUT_LIMITS.maxCount ||
+            outputs.some((file) => file.byteSize > SANDBOX_OUTPUT_LIMITS.maxFileBytes) ||
+            outputs.reduce((total, file) => total + file.byteSize, 0) > SANDBOX_OUTPUT_LIMITS.maxTotalBytes) {
+          throw Object.assign(new Error('本次沙盒产物未保存：最多 20 件，单件 50 MiB，合计 100 MiB'), { code: 'SANDBOX_QUOTA_EXCEEDED' })
+        }
         const stagedFiles: StagedSandboxFileRef[] = []
         try {
           // 仅将 /outputs/ 返回的有界报告与图表字节流校验并落盘暂存；脚本源码保留在工具调用参数中内联展示。
-          for (const delivered of frame.outputs ?? []) {
+          for (const delivered of outputs) {
             const bytes = Buffer.from(delivered.base64, 'base64')
             const actualSha = crypto.createHash('sha256').update(bytes).digest('hex')
             if (bytes.byteLength !== delivered.byteSize || actualSha !== delivered.sha256) {
@@ -257,7 +266,7 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
             ...(resetNotice ? { resetNotice } : {}),
           }
         }
-        if (!entry.closed && code !== 'SANDBOX_FILE_DELIVERY_FAILED') {
+        if (!entry.closed && code !== 'SANDBOX_FILE_DELIVERY_FAILED' && code !== 'ATTACHMENT_STORAGE_FULL' && code !== 'SANDBOX_QUOTA_EXCEEDED') {
           await this.destroyEntry(entry, 'oom_or_crashed', true)
         }
         throw error
@@ -372,7 +381,7 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
       '--setenv', 'PYTHONNOUSERSITE', '1',
       '--setenv', 'PYTHONDONTWRITEBYTECODE', '1',
       '--setenv', 'KEIKO_RLIMIT_AS', String(limits.addressSpaceBytes),
-      '--setenv', 'KEIKO_RLIMIT_FSIZE', String(50 * 1024 * 1024),
+      '--setenv', 'KEIKO_RLIMIT_FSIZE', String(SANDBOX_OUTPUT_LIMITS.maxFileBytes),
       '--setenv', 'KEIKO_RLIMIT_NOFILE', '256',
       ...systemMounts,
       '--ro-bind', workerScript, '/keiko/worker.py',

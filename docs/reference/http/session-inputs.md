@@ -25,13 +25,15 @@ Web 始终回显回答。同步时提交一个 `targetInboxId`，可取候选项
 | --- | --- | --- | --- | --- |
 | path | `sessionId` | string | 是 | 本地会话或保留期内的外部会话 |
 | header | `Idempotency-Key` | string | 是 | 同一次提交的不确定重试复用原值 |
-| body | `input` | string | 是 | 原始正文，可为空；正文、图片、引用至少一项非空 |
-| body | `attachmentIds` | string[] | 否 | 同会话 ready 图片，最多 4 张；顺序保留，可在不同输入复用 |
+| body | `input` | string | 是 | 原始正文，可为空；正文、附件、引用至少一项非空 |
+| body | `attachmentIds` | string[] | 否 | 同会话有序附件 ID；最多 8 件、其中图片最多 4 张，不重复，可跨输入复用 |
 | body | `references` | [ContentReference](./schemas.md#contentreference)[] | 否 | 本地会话有序引用；省略为空，带 `offset` 须支持 `inline-references` |
 | body | `commandSpans` | CommandSpan[] | 否 | 原文中用户确认的命令范围，规则同 [Run API](./runs.md#创建-run) |
 | body | `targetInboxId` | string | 否 | 当前渠道会话的目标收件引用，需 `channel:reply`。省略时回答在 Web 展示。 |
 
-渠道会话可提交纯文字、纯图片（`input: ""`）或图文，`references` 须为空；独立控制指令不能附图。图片先按[聊天图片 API](./attachments.md#上传会话图片)上传到同一会话，再按原顺序提交 `attachmentIds`。Web 操作者取自认证主体，幂等键按操作者隔离，首次请求摘要包含目标。每条 Web 输入独立创建一轮，和渠道消息按 FIFO 执行。Web 只能编辑、取消本人在该会话提交的待发送项，目标随首次提交固定。手动引导限本地会话，渠道自动引导要求账号、Peer 与发起人均匹配。
+本地普通及项目会话使用[统一上传入口](./attachments.md#上传对话附件)，可只发文件或图片，也可混排；`/plan` 带附件按模型任务排队，无需补正文。同键换序冲突；确认响应丢失时用原键、完整清单和队列入口核实，不改为直发。
+
+渠道会话可提交纯文字、纯图片（`input: ""`）或图文，`references` 须为空；独立控制指令不能附图。图片先上传到同一会话，再按原顺序提交 `attachmentIds`。Web 操作者取自认证主体，幂等键按操作者隔离，首次请求摘要包含目标。每条 Web 输入独立创建一轮，和渠道消息按 FIFO 执行。Web 只能编辑、取消本人在该会话提交的待发送项，目标随首次提交固定。手动引导限本地会话，渠道自动引导要求账号、Peer 与发起人均匹配。
 
 ```json
 {
@@ -58,7 +60,7 @@ Web 始终回显回答。同步时提交一个 `targetInboxId`，可取候选项
 }
 ```
 
-服务端在同一 Agent 事务受理并核对 Session 附件清单，不写入附件表占用；空闲时立即尝试创建 Run，已有任务时等待旧执行器、投影、工具和扩展引用全部退出。Web 默认每个会话最多 20 条 queued/dispatching/failed 输入；按数据库整数 ID 的数值顺序逐项创建独立 Run 执行。排队期间若模型变为不支持图片，失败项保留原内容和 `MODEL_IMAGE_UNSUPPORTED`；可检查模型后恢复，不会静默丢图。
+服务端在同一 Agent 事务中核对有序清单，将合规暂存副本转为 `ready`，含附件的输入不合并；空闲时立即尝试创建 Run，已有任务时等待旧执行器、投影、工具和扩展引用全部退出。Web 默认每个会话最多 20 条 queued/dispatching/failed 输入；按数据库整数 ID 的数值顺序逐项创建独立 Run 执行。排队期间若模型变为不支持图片，失败项保留原内容和 `MODEL_IMAGE_UNSUPPORTED`；可检查模型后恢复，不会静默丢图。
 
 幂等键和首次载荷摘要持久保存于内部记录。同键同原始载荷返回原 inputRef 的现状；同键不同原始载荷返回冲突；不同键相同文字允许独立发送。队列编辑和送达清理不改变首次摘要，延迟重试不会撤销编辑。`inputRef` 是 SQLite INTEGER 的规范十进制字符串，不能经 JavaScript Number 中转。原文、命令范围及完整引用（含批注、顺序和 `offset`）一起参与幂等和送达核对，队列快照和引导送达的正式消息回显原位置；取消或送达后清理队列副本。带引用、标签或显式技能前缀的输入不与相邻文本合并。正文和引用的既有命令校验仍适用。
 
@@ -107,7 +109,7 @@ data: {"sessionId":"sess_123","revision":2,"pausedReason":null,"activeRunId":"ru
 | 请求体 | `{ revision: number, input: string, attachmentIds?: string[], references?: ContentReference[], commandSpans?: CommandSpan[] }` |
 | 响应 | `{ code: 0, data: { queue: SessionInputSnapshot }, msg: "success" }` |
 
-sessionId/inputRef 为必填路径参数，revision 为读取到的正整数版本。仅 queued 可编辑，保留队列顺序；正文、引用、附件为完整替换清单，省略引用或附件列表表示空列表。保留行内引用时，必须以替换后的正文提供全部 `offset`，拒绝降级为无位置的非空列表。`commandSpans` 显式数组替换、空数组清除；未提供新范围不能改写带标签的正文。事务内 CAS 核对当前状态和版本，不能覆盖已被认领的正文。移除图片只更新本项清单，已上传文件仍保存到 Session 删除。Web 使用独立编辑区，可修改文字、移除图片及引用，不覆盖主输入框草稿。
+sessionId/inputRef 为必填路径参数，revision 为读取到的正整数版本。仅 queued 可编辑，保留队列顺序；正文、引用、附件为完整替换清单，省略引用或附件列表表示空列表。保留行内引用时，必须以替换后的正文提供全部 `offset`，拒绝降级为无位置的非空列表。`commandSpans` 显式数组替换、空数组清除；未提供新范围不能改写带标签的正文。事务内 CAS 核对当前状态和版本，不能覆盖已被认领的正文。例如仅改正文也要提交所有保留项的 `attachmentIds`，顺序与 `attachments.map(a => a.id)` 一致。成功移除最后引用后自动回收无其他依赖的聊天副本。Web 使用独立编辑区，可修改文字、移除附件及引用，不覆盖主输入框草稿。
 
 ## 5. 删除待发送项
 
@@ -120,7 +122,7 @@ sessionId/inputRef 为必填路径参数，revision 为读取到的正整数版�
 | 请求体 | `{ revision: number }`；Content-Type: application/json |
 | 响应 | `{ code: 0, data: { queue: SessionInputSnapshot }, msg: "success" }` |
 
-sessionId/inputRef 为必填路径参数。仅 queued/failed 可以取消。重复取消同一个已成功的 revision 操作返回当前快照；其他版本或已认领项返回冲突。取消清空 payload 及本项图片清单，保留幂等墓碑；文件继续随 Session 保存，不删除正式历史。
+sessionId/inputRef 为必填路径参数。仅 queued/failed 可以取消。重复取消同一个已成功的 revision 操作返回当前快照；其他版本或已认领项返回冲突。取消清空 payload 及本项附件清单，保留首次请求摘要；仅回收最后引用消失且无其他依赖的聊天副本，不删除正式历史或独立资源。
 
 ## 6. 将待发送项转为引导
 
@@ -135,7 +137,7 @@ sessionId/inputRef 为必填路径参数。仅 queued/failed 可以取消。重�
 
 sessionId/inputRef 为必填路径参数。仅当前 running 的本地 Run 和 queued 项可被认领；目标同时绑定最近一次 run.created/run.reopened 执行段。waiting_approval、waiting_input、cancelling、interrupted、已终态、手动压缩及其他来源不接受引导。`/new`、`/compact`、`/plan`（包括行内计划标签）只能走原有入口或普通队列。引导里的技能与 MCP 标签按该条原文和当前执行快照解析；技能缺失时不部分投递。
 
-宿主使用公开 Pi `sendCustomMessage(..., { deliverAs: 'steer' })`，不打断当前模型/工具，每个安全边界消费一条。被 Pi 接收后显示 dispatching+steer，不再允许编辑或撤回。正式用户原文与标签位置、具体图片/引用、原生上下文 Entry、提交事件及 delivered 状态在同一事务提交，下一次模型请求等待该屏障。认领后目标结束或投递准备失败，输入回到 queued，队列暂停为 INPUT_FAILED；不会转投下一个 Run。
+宿主使用公开 Pi `sendCustomMessage(..., { deliverAs: 'steer' })`，不打断当前模型/工具，每个安全边界消费一条。被 Pi 接收后显示 dispatching+steer，不再允许编辑或撤回。正式用户原文与标签位置、本条有序附件和引用、原生上下文 Entry、提交事件及 delivered 状态在同一事务提交，下一次模型请求等待该屏障。认领后目标结束或投递准备失败，输入回到 queued，队列暂停为 INPUT_FAILED；不会转投下一个 Run。
 
 已送达项从卡片移除，在助手内容之间按真实提交顺序显示。Run.input 保留初始原文。只有本 Run 已正式提交的用户原文或原有正式问答可以作为记忆/档案来源；队列、引用及原生 custom 内容不能授权。含引导的 Run 首版不支持旧的整轮编辑，仍可按既有规则继续。
 
@@ -162,7 +164,7 @@ IPC 固定返回 JSON，不提供此页的 SSE 订阅；可按需读取队列快
 
 | 数字码 | HTTP | 内部标识 | 触发条件 |
 | --- | --- | --- | --- |
-| 50002 | 400 | INVALID_ARGUMENTS | 参数、正文、图片/引用列表或 revision 无效 |
+| 50002 | 400 | INVALID_ARGUMENTS | 参数、正文、附件/引用列表或 revision 无效 |
 | 50501 | 404 | SESSION_NOT_FOUND | 会话不存在 |
 | 50602 | 409 | IDEMPOTENCY_CONFLICT | 同键异载荷、版本/状态冲突、输入不存在或队列容量超限 |
 | 50603 | 400 | MISSING_IDEMPOTENCY_KEY | 受理时缺少提交键 |
@@ -170,4 +172,4 @@ IPC 固定返回 JSON，不提供此页的 SSE 订阅；可按需读取队列快
 | 52301 | 403 | PERMISSION_DENIED | 缺少写入或同步权限、试图修改他人的 Web 队列项 |
 | 51410 | 500 | STORAGE_CONSISTENCY_ERROR | 持久记录结构、版本或引用事实损坏 |
 
-来源不符、主会话路由切换、历史过期、执行占用、图片与模型能力等错误继续使用[现有错误字典](./errors.md)。更新 Protocol、Pi Runtime、Gateway Client、Gateway 和 Web 后，重启 Gateway 并重新加载 Web 生效；无新增配置开关。队列与附件的当前存储结构见[数据库 DDL 维护](../../database-schema.md)。
+来源不符、主会话路由切换、历史过期、执行占用、附件与模型能力等错误继续使用[现有错误字典](./errors.md)。更新 Protocol、Pi Runtime、Gateway Client、Gateway 和 Web 后，重启 Gateway 并重新加载 Web 生效；无新增配置开关。队列与附件的当前存储结构见[数据库 DDL 维护](../../database-schema.md)。

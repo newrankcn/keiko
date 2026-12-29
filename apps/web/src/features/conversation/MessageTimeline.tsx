@@ -58,7 +58,7 @@ interface MessageTimelineProps {
   onReplyTo?: (target: WebReplyTarget) => void
   onAddReference?: AddSelectionReference
   onRetrySend?: (id: string) => Promise<boolean>
-  onResend: (run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) => Promise<boolean>
+  onResend: (run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[], attachmentIds: readonly string[]) => Promise<boolean>
   onContinue: (run: Run) => Promise<boolean>
 }
 
@@ -111,7 +111,7 @@ const TimelineRunItem = memo(function TimelineRunItem({
   editDisabled: boolean
   highlighted?: boolean
   onContinue?: (run: Run) => Promise<boolean>
-  onResend?: (run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) => Promise<boolean>
+  onResend?: (run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[], attachmentIds: readonly string[]) => Promise<boolean>
 }) {
   const subscribe = useCallback(
     (listener: () => void) => renderWindow.subscribe(row.key, listener),

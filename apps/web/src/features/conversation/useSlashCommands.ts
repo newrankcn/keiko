@@ -17,10 +17,10 @@ export function useSlashCommands(options: {
   contextKey: string
   disabled: boolean
   canStartNewSession: boolean
-  hasImages: boolean
+  hasAttachments: boolean
   hasReferences: boolean
 }) {
-  const { input, editorRef, agentId, directoryAccess, directory, contextKey, disabled, canStartNewSession, hasImages } = options
+  const { input, editorRef, agentId, directoryAccess, directory, contextKey, disabled, canStartNewSession, hasAttachments } = options
   const [command, setCommand] = useState<(NonNullable<ReturnType<typeof findCommand>> & { contextKey: string }) | null>(null)
   const [activeId, setActiveId] = useState<string | null>(null)
   const listId = useId()
@@ -30,7 +30,7 @@ export function useSlashCommands(options: {
   const query = currentCommand?.query.toLowerCase() ?? ''
   const scope = query.startsWith('skill:') ? 'skill' : query.startsWith('mcp:') ? 'mcp' : null
   const search = scope ? query.slice(scope.length + 1) : query
-  const commandUnavailableReason = options.hasReferences ? '内部指令不能附带引用' : hasImages ? '内部指令不能附带图片'
+  const commandUnavailableReason = options.hasReferences ? '内部指令不能附带引用' : hasAttachments ? '内部指令不能附带附件'
     : currentCommand && (input.slice(0, currentCommand.start).trim() || input.slice(currentCommand.end).trim()) ? '内部指令需单独发送' : undefined
   const allEntries: {
     id: string

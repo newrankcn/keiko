@@ -90,6 +90,7 @@ export const EXTENSION_OPERATIONS: Readonly<Record<ExtensionOperationId, Extensi
   'sessions.getConversation': read(null, 2),
   'sessions.listMessages': read(null, 2),
   'sessions.listFiles': read(null, 1),
+  'sessions.listFilePage': read(null, 2),
   'sessions.uploadFile': { ...write('chat:write', 2, true), binary: 'input' },
   'sessions.inputs.get': read(null, 1),
   'sessions.inputs.enqueue': write('chat:write', 2, true),

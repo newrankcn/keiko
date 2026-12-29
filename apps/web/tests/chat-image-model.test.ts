@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chatImageModelError } from '../src/models/conversation/chat-images.js'
+import { chatImageModelError } from '../src/models/conversation/chat-attachments.js'
 import { formatErrorCode } from '../src/models/conversation/status-mapping.js'
 
 describe('Web 聊天图片能力提示', () => {

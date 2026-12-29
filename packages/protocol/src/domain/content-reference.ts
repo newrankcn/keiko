@@ -82,8 +82,8 @@ export function editContentReferences(previous: { input: string | null; referenc
 }
 
 /** 独立控制指令不能消费引用；只检查用户正文，引用内的命令文字始终作为数据。 */
-export function assertContentReferenceCommand(input: string, references: readonly ContentReference[], spans?: readonly CommandSpan[]): void {
-  const control = classifyInput(input, spans).control
+export function assertContentReferenceCommand(input: string, references: readonly ContentReference[], spans?: readonly CommandSpan[], attachmentCount = 0): void {
+  const control = classifyInput(input, spans, attachmentCount).control
   if (references.length && (control === '/new' || control === '/compact' || control === '/plan')) {
     throw invalidReferences('独立指令不能附带引用，请先移除引用或补充需求')
   }

@@ -18,7 +18,7 @@
 
 - **确定性本地执行与安全恢复**：围绕 `Agent → Session → Run` 生命周期构建，基于 Fastify 与 SQLite（Drizzle ORM）持久化状态；同一 Session 同时最多一个未结束 Run（冲突返回 `409 WORKSPACE_BUSY`），不同 Session 可并发运行并支持崩溃安全恢复。
 - **严格的副作用与路径安全边界**：只读工具（`read`、`grep`、`find`、`ls`）与写入/命令工具（`edit`、`write`、`bash`、`powershell`）统一经过 Keiko 权限策略层（`allow` / `ask` / `deny`），分发前持久化意图并校验工作区授权快照与宿主敏感目录排除。
-- **多模型供应商与交互式控制台**：内置 React 19 + Vite Web 控制台，支持配置 OpenAI（Responses / Chat Completions）、Anthropic Messages、Google Gemini 供应商；提供 `/plan` 计划模式、`/compact` 上下文压缩、`@` 文件引用、消息选区引用、Mermaid 图表渲染与明暗主题。
+- **多模型供应商与交互式控制台**：内置 React 19 + Vite Web 控制台，支持配置 OpenAI（Responses / Chat Completions）、Anthropic Messages、Google Gemini 供应商；提供 `/plan` 计划模式、`/compact` 上下文压缩、[图片与文本文件附件](docs/product/overview.md#把文件交给助手)、`@` 文件引用、消息选区引用、Mermaid 图表渲染与明暗主题。
 - **多文件夹项目、Git 工作树与内置文件编辑**：按多文件夹项目组织会话，支持 Git Worktree 隔离并行开发，并内置基于 CodeMirror 6 的多根文件管理器与在线编辑器（单文件 `ETag` 乐观锁防静默覆盖）。
 - **MCP、Skills 与类型化扩展生态**：原生集成 stdio / Streamable HTTP MCP Server（带工具发现缓存与按需激活），支持可复用 Skill 管理与基于 [`@keiko/extension-api`](./packages/extension-api) 的独立 Host/Client 扩展开发。
 - **灵活部署方式**：提供原生桌面启动器（macOS 菜单栏 / Windows 系统托盘）、免 Node.js 完整 CLI / 后台服务一键安装脚本，也支持从源码直接启动开发。

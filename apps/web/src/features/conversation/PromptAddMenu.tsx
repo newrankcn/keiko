@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { DirectoryAccessContext } from '@keiko/protocol/gateway'
-import { BookmarkPlus, ImagePlus, FolderOpen, Loader2, Plug, Plus, RefreshCw, Search, Sparkles } from 'lucide-react'
+import { BookmarkPlus, Paperclip, FolderOpen, Loader2, Plug, Plus, RefreshCw, Search, Sparkles } from 'lucide-react'
 import { getMcpUnavailableReason, usePromptCatalog } from './usePromptCatalog.js'
 
 /** 输入区的能力选择入口；选择仅修改消息草稿，不直接执行技能、MCP 或修改配置。 */
@@ -15,7 +15,8 @@ interface PromptAddMenuProps {
   onSelectSkill: (name: string, description: string) => void
   onSelectMcp: (serverId: string, description: string) => void
   onPickDirectory: () => Promise<void>
-  onAddImages?: () => void
+  onAddAttachments?: () => void
+  imagesOnly?: boolean
   onSaveProject?: () => void
 }
 
@@ -32,7 +33,7 @@ export function PromptAddMenu({
   onSelectMcp,
   onPickDirectory,
   onSaveProject,
-  onAddImages,
+  onAddAttachments, imagesOnly,
 }: PromptAddMenuProps) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -74,7 +75,7 @@ export function PromptAddMenu({
       <button
         ref={triggerRef}
         type="button"
-        aria-label="添加技能、MCP 或目录"
+        aria-label="添加附件、技能、MCP 或目录"
         aria-haspopup="dialog"
         aria-expanded={isOpen}
         aria-controls={isOpen ? panelId : undefined}
@@ -92,7 +93,7 @@ export function PromptAddMenu({
         <div
           id={panelId}
           role="dialog"
-          aria-label="添加技能或 MCP"
+          aria-label="添加附件、技能或 MCP"
           className="absolute bottom-9 left-0 z-30 flex max-h-[min(480px,calc(100dvh-180px))] w-[360px] max-w-[calc(100vw-3rem)] flex-col overflow-hidden rounded-2xl border border-border bg-popover/95 backdrop-blur-md shadow-[var(--shadow-keiko-float)] animate-keiko-popover-in motion-reduce:animate-none"
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
@@ -112,8 +113,8 @@ export function PromptAddMenu({
             items[next]?.focus()
           }}
         >
-          {onAddImages && <button type="button" data-menu-item className={itemClassName} onClick={() => { setOpen(false); onAddImages() }}>
-            <ImagePlus className="h-4 w-4" /><span>添加图片</span>
+          {onAddAttachments && <button type="button" data-menu-item className={itemClassName} onClick={() => { setOpen(false); onAddAttachments() }}>
+            <Paperclip className="h-4 w-4" /><span>{imagesOnly ? '添加图片' : '添加图片或文件'}</span>
           </button>}
           <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
             <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />

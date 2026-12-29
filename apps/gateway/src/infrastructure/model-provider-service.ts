@@ -380,6 +380,7 @@ export class ModelProviderService {
               defaultThinkingLevel: getDefaultThinkingLevel(model),
             } : {}),
             input: model.capabilities.includes('vision') ? ['text', 'image'] : ['text'],
+            supportsTools: model.capabilities.includes('tools'),
             contextWindow: model.contextWindow,
             maxTokens: model.maxOutputTokens,
           })),

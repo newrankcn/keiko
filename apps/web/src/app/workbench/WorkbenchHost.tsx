@@ -743,7 +743,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const ensuringSandboxSessionRef = useRef<Promise<string | null> | null>(null)
 
   /** 新对话草稿态首次上传数据文件时，先创建该沙盒智能体会话并迁移输入草稿，再上传文件。 */
-  const handleEnsureSandboxSession = useCallback(async (): Promise<string | null> => {
+  const handleEnsureSandboxSession = useCallback(async (signal: AbortSignal): Promise<string | null> => {
     if (currentSession) return currentSession.id
     if (ensuringSandboxSessionRef.current) return ensuringSandboxSessionRef.current
     if (!effectiveAgentId || effectiveAgent?.executionMode !== 'sandbox' || !canWriteChat || !isGatewayHealthy || sandboxUnavailableForRun) {
@@ -759,7 +759,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
           modelId: effectiveModelId ?? null,
           thinkingLevel: effectiveThinkingLevel ?? null,
         })
-        if (!alive.current) return null
+        if (!alive.current || signal.aborted || appStore.getState().currentSessionId !== null) return null
         if ((created.executionMode ?? 'host') !== 'sandbox') {
           toast.error('新建会话的执行模式与所选智能体预期不一致，已取消上传，请刷新页面后重试。')
           return null
@@ -775,7 +775,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
         navigate(`/sessions/${encodeURIComponent(created.id)}`)
         return created.id
       } catch (failure) {
-        if (alive.current) {
+        if (alive.current && !signal.aborted) {
           toast.error(`创建沙盒会话失败：${failure instanceof Error ? failure.message : String(failure)}`)
         }
         return null
@@ -1402,6 +1402,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   </div>
   {isSandboxMode && (currentSession || (!sessionId && effectiveAgent?.executionMode === 'sandbox')) && (
     <SandboxFilesBar
+      key={`sandbox-files:${effectiveAgentId}:${timelineKey}`}
       sessionId={currentSession?.id ?? null}
       canUpload={currentSession
         ? (canWriteChat && isGatewayHealthy && !currentSessionExpired && !sandboxUnavailableForRun && !sandboxModeMismatched && Boolean(currentSessionCapabilities?.canStartRun))
@@ -1426,7 +1427,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     draftKey={promptDraftKey}
     inputRef={promptInputRef}
     replyControl={<ChannelReplyControl key={timelineKey} replies={replies} disabled={!!submission.pending || isUpdatingPermission} />}
-    supportsImages={!isSandboxMode && canWriteChat && (!currentSessionSource?.isExternal || channelQueue)}
+    attachmentMode={!isSandboxMode && canWriteChat && !isAutomationSession && (!currentSessionSource?.isExternal || channelQueue)
+      ? !currentSessionSource?.isExternal && gatewayCapabilities.chatAttachments ? 'all' : gatewayCapabilities.chatImages ? 'images' : 'off'
+      : 'off'}
     directoryDisabled={isSandboxMode || currentSessionSource?.isExternal}
     sessionMode={isSandboxMode ? 'normal' : (currentSession ? currentSession.mode : draftSessionMode)}
     onSelectSessionMode={handleSelectSessionMode}

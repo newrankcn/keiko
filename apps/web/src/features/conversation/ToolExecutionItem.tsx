@@ -24,14 +24,14 @@ const ICONS: Record<ReturnType<typeof presentTool>['icon'], LucideIcon> = {
   file: FileText, edit: FilePenLine, search: Search, folder: FolderOpen, terminal: SquareTerminal, plan: ListTodo, web: Globe, tool: Wrench, skill: BookOpen,
 }
 
-function formatByteSize(bytes: number): string {
+export function formatByteSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
 }
 
 /** 触发带鉴权的 Blob 文件下载，不把 Token 拼入 URL，也不在业务页同源内联渲染 HTML。 */
-export async function triggerAuthenticatedFileDownload(sessionId: string, file: FileAttachment): Promise<void> {
+export async function triggerAuthenticatedFileDownload(sessionId: string, file: Pick<FileAttachment, 'id' | 'fileName'>): Promise<void> {
   const { downloadSessionFile } = await import('../../models/gateway/api.js')
   const blob = await downloadSessionFile(sessionId, file.id)
   const url = URL.createObjectURL(blob)

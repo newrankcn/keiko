@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { EXTENSION_OPERATIONS, KeikoError, isKeikoError, type ExtensionOperationPort, type ExtensionOperationRequest, type ExtensionOperationId, type ExtensionOperationArguments, type ExtensionOperationResult } from '@keiko/protocol/extension/host'
-import { NOOP_TELEMETRY, type TelemetryPort } from '@keiko/protocol'
+import { CHAT_ATTACHMENT_LIMITS, NOOP_TELEMETRY, type TelemetryPort } from '@keiko/protocol'
 import { TelemetryObserver } from './infrastructure/telemetry/observer.js'
 import { IpcSpanExporter } from './infrastructure/telemetry/ipc-exporter.js'
 import { carrierContext } from './infrastructure/telemetry/snapshot.js'
@@ -65,7 +65,7 @@ export function runExtensionHost(hostId: string): void {
       const wireArgs = args.slice(0, definition.arguments)
       if (definition.binary === 'input') {
         const value = wireArgs[1] as { bytes?: Uint8Array; mimeType?: string; fileName?: string }
-        if (!(value?.bytes instanceof Uint8Array) || value.bytes.byteLength > 10 * 1024 * 1024) throw new KeikoError({ code: 'ATTACHMENT_TOO_LARGE', message: '图片二进制无效或超限', outcome: 'not-dispatched' })
+        if (!(value?.bytes instanceof Uint8Array) || value.bytes.byteLength > CHAT_ATTACHMENT_LIMITS.maxFileBytes) throw new KeikoError({ code: 'ATTACHMENT_TOO_LARGE', message: '附件二进制无效或超限', outcome: 'not-dispatched' })
         wireArgs[1] = { ...value, bytes: Buffer.from(value.bytes).toString('base64') }
       }
       const originCallId = origin?.callId

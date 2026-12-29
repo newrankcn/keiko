@@ -8,7 +8,7 @@ import { InlineReference, type ChangeReferences } from './ContentReferences.js'
 import { commandLabel, tagClassName } from './UserInputText.js'
 import {
   clearReferenceSelection, deleteReference, promptMenuBoundaries, promptReferences, referenceChange,
-  referenceDecorations, referencesLocked, selectReferenceOnly,
+  referenceDecorations, referenceSelection, referencesLocked, selectReferenceOnly,
 } from './prompt-references.js'
 import { promptTagRules, promptTags, tagTransaction } from './prompt-tags.js'
 import type { DraftReference } from '../../models/conversation/content-reference-draft.js'
@@ -84,7 +84,7 @@ function editorSettings({ disabled, referencesDisabled, label, menu, placeholder
     ...(menu?.open && menu.activeIndex >= 0 ? { 'aria-activedescendant': `${menu.listId}-${menu.activeIndex}` } : {}),
   }
   return [EditorState.readOnly.of(disabled), EditorView.editable.of(!disabled), referencesLocked.of(!!referencesDisabled),
-    EditorView.contentAttributes.of(attributes), hint && !references.length ? placeholder(hint) : []]
+    EditorView.contentAttributes.of(attributes), referenceSelection(references), hint && !references.length ? placeholder(hint) : []]
 }
 
 /** 每个草稿独立持有编辑器和撤销栈；订阅回显不重新赋值文档或移动光标。 */
@@ -152,7 +152,9 @@ export function PromptEditor(props: PromptEditorProps) {
             return false
           },
           pointerdown(_event, view) { clearReferenceSelection(view) },
-          paste(event) { latest.current.onPaste?.(event); return event.defaultPrevented },
+          // 输入卡片在捕获阶段接收文件。其他编辑器也不能让 CodeMirror 把文件展开为正文。
+          drop(event) { return Boolean(event.dataTransfer?.files.length) },
+          paste(event) { latest.current.onPaste?.(event); return event.defaultPrevented || Boolean(event.clipboardData?.files.length) },
           blur(_event, view) { clearReferenceSelection(view); latest.current.onBlur?.() },
           compositionstart() { composing = true; latest.current.onComposition?.(true) },
           compositionend() {
@@ -230,10 +232,11 @@ export function PromptEditor(props: PromptEditorProps) {
       editor.dispatch({ ...referenceChange(references), selection: { anchor: editor.state.selection.main.head }, scrollIntoView: editor.hasFocus })
     }
   }, [input, tags, references])
+  const selectionExtensions = referenceSelection(references)
   useLayoutEffect(() => {
     view.current?.editor.dispatch({ effects: settings.reconfigure(editorSettings(latest.current)) })
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅重配属性和占位提示，不重建文档。
-  }, [disabled, props.referencesDisabled, label, menu?.open, menu?.listId, menu?.activeIndex, props.placeholder, references.length])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 同一条引用增删批注时也要切换选区行为，不重建文档。
+  }, [disabled, props.referencesDisabled, label, menu?.open, menu?.listId, menu?.activeIndex, props.placeholder, references.length, selectionExtensions])
 
   const changeReferences: ChangeReferences = (change) => {
     const editor = view.current?.editor

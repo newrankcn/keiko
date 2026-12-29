@@ -1,6 +1,6 @@
 import {
   conversationRecordId,
-  parseCommandSpans,
+  parseChatAttachments, parseCommandSpans,
   parseContentReferences,
   type CommandSpan,
   type ContentReference,
@@ -125,7 +125,7 @@ export class PiConversationStore implements ConversationContentPort {
         if (!entry) break
         let preparing = live.preparing.get(entry.id)
         if (!preparing) {
-          preparing = externalizeConversationImages(live.identity, entry, this.files?.())
+          preparing = externalizeConversationImages(live.identity, entry, this.files?.(), live.runId)
           live.preparing.set(entry.id, preparing)
         }
         try {
@@ -161,6 +161,7 @@ export class PiConversationStore implements ConversationContentPort {
   async restoreToolResult(session: Identity, result: ToolResult): Promise<import('@earendil-works/pi-coding-agent').AgentToolResult<ToolResult>> {
     const content: import('@keiko/protocol').ToolResultContent[] = [{ type: 'text', text: result.output }]
     for (const attachment of result.attachments ?? []) {
+      if (attachment.kind !== 'image') continue
       const files = this.files?.()
       if (!files) throw consistencyError('Session attachment storage is unavailable')
       content.push({ type: 'image', ...await files.load(session, attachment) })
@@ -357,7 +358,7 @@ export class PiConversationStore implements ConversationContentPort {
     sourceRef: string,
     input: string,
     references?: readonly ContentReference[],
-    attachments?: readonly import('@keiko/protocol').ImageAttachment[],
+    attachments?: readonly import('@keiko/protocol').ChatAttachment[],
     commandSpans?: readonly CommandSpan[],
   ): void {
     if (this.opened.has(session.id) || this.opening.has(session.id)) {
@@ -394,6 +395,7 @@ export class PiConversationStore implements ConversationContentPort {
     const match = message.commandSpans?.length ? undefined : candidates.find((entry) => !entry.toolCallOnly && !used.has(entry.sourceRef) &&
       entry.role === message.role && entry.toolCallId === message.toolCallId && entry.content === message.content &&
       JSON.stringify(entry.references ?? []) === JSON.stringify(message.references ?? []) &&
+      JSON.stringify(entry.attachments ?? []) === JSON.stringify(message.attachments ?? []) &&
       !entry.commandSpans?.length &&
       JSON.stringify(entry.toolCalls?.map((call) => call.toolCallId) ?? []) === JSON.stringify(calls))
     if (match) return match.sourceRef
@@ -732,7 +734,7 @@ export class PiConversationStore implements ConversationContentPort {
           ...base,
           role: data.role as Message['role'],
           content: data.content,
-          ...(Array.isArray(data.attachments) ? { attachments: data.attachments as import('@keiko/protocol').ImageAttachment[] } : {}),
+          ...(data.attachments !== undefined ? { attachments: parseChatAttachments(data.attachments) } : {}),
           ...(references.length ? { references } : {}),
           ...(commandSpans.length ? { commandSpans } : {}),
           ...(data.toolCalls ? { toolCalls: data.toolCalls as readonly ToolCall[] } : {}),

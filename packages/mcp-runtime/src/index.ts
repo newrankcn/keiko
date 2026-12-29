@@ -695,10 +695,11 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
                     stageError instanceof Error ? stageError.message : String(stageError),
                     resultSecrets,
                   )
+                  const code = (stageError as { code?: string } | null)?.code
                   return failedExecution(
                     context.toolCallId,
                     `MCP 调用已返回结果，但沙盒文件暂存失败：${message}`,
-                    'SANDBOX_FILE_DELIVERY_FAILED',
+                    code === 'ATTACHMENT_STORAGE_FULL' || code === 'SANDBOX_QUOTA_EXCEEDED' ? code : 'SANDBOX_FILE_DELIVERY_FAILED',
                     true,
                   )
                 }

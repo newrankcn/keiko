@@ -253,6 +253,7 @@ function requireBrowserState(state: BrowserStateView): BrowserStateView {
 export class GatewayConnectionError extends Error {
   readonly code: string
   readonly status?: number
+  readonly unavailableAttachmentIds?: readonly string[]
   readonly diagnostics?: readonly SkillDiagnostic[]
   /** HTTP 响应中的固定数字业务码；网络或本地凭据错误没有该值。 */
   readonly responseCode?: number
@@ -279,6 +280,7 @@ export class GatewayConnectionError extends Error {
     requestId?: string,
     operationId?: string,
     currentRevision?: string,
+    unavailableAttachmentIds?: readonly string[],
   ) {
     super(message)
     this.name = 'GatewayConnectionError'
@@ -288,6 +290,7 @@ export class GatewayConnectionError extends Error {
     this.responseCode = responseCode
     this.settingsRevision = settingsRevision
     this.currentRevision = currentRevision
+    this.unavailableAttachmentIds = unavailableAttachmentIds
     this.job = job
     this.extensionError = extensionError
     this.requestId = requestId
@@ -1665,7 +1668,7 @@ export class KeikoGatewayClient {
     return this.request<import('@keiko/protocol/gateway').ModelThinkingDefaults>(`/v1/model-providers/${encodeURIComponent(providerId)}/model-thinking-defaults?modelId=${encodeURIComponent(modelId)}`, { signal })
   }
 
-  /** 创建本地任务；创建幂等仅在 Gateway 进程内保留，成功记录最多 1 小时及 1000 条。 */
+  /** 创建本地任务；回执丢失时用原键和原有序清单核实受理结果。 */
   async startRun(
     sessionId: string,
     input: string,
@@ -1709,14 +1712,29 @@ export class KeikoGatewayClient {
     return response.run
   }
 
-  /** 上传单张原始图片；重试由草稿保留已取得的附件 ID。 */
-  async uploadImage(sessionId: string, file: Blob, fileName: string, signal?: AbortSignal): Promise<import('@keiko/protocol/domain').ImageAttachment> {
-    const result = await this.request<{ attachment: import('@keiko/protocol/domain').ImageAttachment }>(
-      `/v1/sessions/${encodeURIComponent(sessionId)}/attachments`, {
-        method: 'POST', body: file, signal,
-        headers: { 'Content-Type': file.type, 'X-Keiko-File-Name': encodeURIComponent(fileName) },
+  /** 统一上传入口只返回单项描述；调用者按草稿位置记住受理 ID。 */
+  async uploadAttachment(sessionId: string, file: Blob, fileName: string, options?: { idempotencyKey?: string; signal?: AbortSignal }): Promise<import('@keiko/protocol/domain').ChatAttachment> {
+    const result = await this.request<{ attachment: import('@keiko/protocol/domain').ChatAttachment }>(
+      '/v1/sessions/' + encodeURIComponent(sessionId) + '/attachments', {
+        method: 'POST', body: file, signal: options?.signal,
+        headers: { 'Content-Type': file.type || 'application/octet-stream', 'X-Keiko-File-Name': encodeURIComponent(fileName),
+          ...(options?.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}) },
       })
     return result.attachment
+  }
+
+  /** 兼容旧图片入口，只负责收窄返回类型。 */
+  async uploadImage(sessionId: string, file: Blob, fileName: string, signal?: AbortSignal): Promise<import('@keiko/protocol/domain').ImageAttachment> {
+    const item = await this.uploadAttachment(sessionId, file, fileName, { signal })
+    if (item.kind !== 'image') throw new Error('所选附件不是图片')
+    return item
+  }
+
+  /** 新端按能力读取统一限制；旧 Gateway 仍使用 getImageLimits。 */
+  async getAttachmentLimits(signal?: AbortSignal): Promise<typeof import('@keiko/protocol/domain').CHAT_ATTACHMENT_LIMITS> {
+    const result = await this.request<{ attachmentLimits: typeof import('@keiko/protocol/domain').CHAT_ATTACHMENT_LIMITS }>('/v1/attachments/limits', { signal })
+    if (!result.attachmentLimits) throw new Error('请升级 Gateway 后再添加文件')
+    return result.attachmentLimits
   }
 
   /** 返回带鉴权的图片 Blob，不能把 Token 嵌入 img URL。 */
@@ -1729,6 +1747,15 @@ export class KeikoGatewayClient {
   async getImageLimits(signal?: AbortSignal): Promise<typeof import('@keiko/protocol/domain').CHAT_IMAGE_LIMITS> {
     const result = await this.request<{ limits: typeof import('@keiko/protocol/domain').CHAT_IMAGE_LIMITS }>('/v1/attachments/limits', { signal })
     return result.limits
+  }
+
+  /** 显式分页；旧服务若返回完整结果则没有续页。 */
+  async listSessionFilePage(sessionId: string, query: import('@keiko/protocol/domain').SessionFileQuery = {}, signal?: AbortSignal): Promise<import('@keiko/protocol/domain').SessionFilePage> {
+    const params = new URLSearchParams({ limit: String(query.limit ?? 30) })
+    if (query.cursor) params.set('cursor', query.cursor)
+    const result = await this.request<{ files: readonly import('@keiko/protocol/domain').FileAttachment[]; nextCursor?: string | null }>(
+      '/v1/sessions/' + encodeURIComponent(sessionId) + '/files?' + params, { signal })
+    return { items: result.files, nextCursor: result.nextCursor ?? null }
   }
 
   /** 列出指定会话已提交（ready）的通用/沙盒文件附件（含上传数据集、MCP 交付文件、脚本与报告）。 */
@@ -2330,6 +2357,7 @@ export class KeikoGatewayClient {
         typeof data?.requestId === 'string' ? data.requestId : response.headers.get('X-Keiko-Request-Id') ?? undefined,
         typeof data?.operationId === 'string' ? data.operationId : undefined,
         typeof data?.currentRevision === 'string' ? data.currentRevision : undefined,
+        Array.isArray(data?.unavailableAttachmentIds) ? data.unavailableAttachmentIds : undefined,
       )
     }
     return (payload.data === null ? undefined : payload.data) as T

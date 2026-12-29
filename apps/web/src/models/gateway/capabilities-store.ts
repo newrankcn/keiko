@@ -14,6 +14,8 @@ export interface GatewayCapabilitiesState {
   sandboxDeclared: boolean
   managedBrowser: boolean
   terminal: boolean
+  chatAttachments: boolean
+  chatImages: boolean
   inlineCommands: boolean
   inlineReferences: boolean
   planImplementation: boolean
@@ -38,6 +40,8 @@ const INITIAL_CAPABILITIES_STATE: GatewayCapabilitiesState = {
   sandboxDeclared: false,
   managedBrowser: false,
   terminal: false,
+  chatAttachments: false,
+  chatImages: false,
   inlineCommands: false,
   inlineReferences: false,
   planImplementation: false,
@@ -60,6 +64,8 @@ export function applyGatewayCapabilities(status: GatewayStatusResponse): void {
     sandboxDeclared,
     managedBrowser: status.capabilities.includes('managed-browser'),
     terminal: status.capabilities.includes('workspace-terminal'),
+    chatAttachments: status.capabilities.includes('chat-attachments'),
+    chatImages: status.capabilities.includes('chat-images'),
     inlineCommands: status.capabilities.includes('inline-commands'),
     inlineReferences: status.capabilities.includes('inline-references'),
     planImplementation: status.capabilities.includes('plan-implementation'),
