@@ -56,6 +56,7 @@ export class GatewaySupervisor {
   private pendingStop: PendingRequest<void> | undefined
   private stopInFlight: Promise<void> | undefined
   private startPromise: Promise<void> | undefined
+  private childGeneration = 0
 
   constructor(
     private readonly runtimeEnv: DesktopRuntimeEnvironment,
@@ -197,10 +198,18 @@ export class GatewaySupervisor {
       windowsHide: true,
     })
     this.child = child
+    const generation = ++this.childGeneration
 
     const parser = new JsonLineFrameParser<KeikoDesktopEvent>()
     let stderrRemainder = ''
     let settledStart = false
+
+    const flushStderrRemainder = () => {
+      if (stderrRemainder.trim()) {
+        this.pushLog(stderrRemainder.trim())
+        stderrRemainder = ''
+      }
+    }
 
     await new Promise<void>((resolve) => {
       const finishStart = () => {
@@ -211,6 +220,7 @@ export class GatewaySupervisor {
       }
 
       child.stderr.on('data', (chunk: Buffer) => {
+        if (this.childGeneration !== generation) return
         stderrRemainder += chunk.toString('utf8')
         let newline: number
         while ((newline = stderrRemainder.indexOf('\n')) !== -1) {
@@ -222,6 +232,7 @@ export class GatewaySupervisor {
       })
 
       child.stdout.on('data', (chunk: Buffer) => {
+        if (this.childGeneration !== generation) return
         try {
           parser.consume(chunk, (event) => {
             this.handleGatewayEvent(event, finishStart)
@@ -232,7 +243,13 @@ export class GatewaySupervisor {
       })
 
       child.once('error', (error) => {
-        this.child = undefined
+        if (this.childGeneration !== generation) {
+          finishStart()
+          return
+        }
+        if (this.child === child) {
+          this.child = undefined
+        }
         this.setSnapshot({
           phase: 'error',
           title: '无法启动 Keiko Gateway',
@@ -244,10 +261,11 @@ export class GatewaySupervisor {
       })
 
       child.once('exit', (code, signal) => {
-        if (stderrRemainder.trim()) {
-          this.pushLog(stderrRemainder.trim())
-          stderrRemainder = ''
+        if (this.childGeneration !== generation) {
+          finishStart()
+          return
         }
+        flushStderrRemainder()
         if (this.child === child) {
           this.child = undefined
         }
@@ -260,7 +278,9 @@ export class GatewaySupervisor {
           finishStart()
           return
         }
-        if (this.snapshot.phase !== 'error' && this.snapshot.phase !== 'idle') {
+        if (this.snapshot.phase === 'error') {
+          this.refreshErrorLogs()
+        } else if (this.snapshot.phase !== 'idle') {
           this.setSnapshot({
             phase: 'error',
             title: 'Keiko Gateway 意外退出',
@@ -272,6 +292,12 @@ export class GatewaySupervisor {
         finishStart()
       })
 
+      child.once('close', () => {
+        if (this.childGeneration !== generation) return
+        flushStderrRemainder()
+        this.refreshErrorLogs()
+      })
+
       this.sendCommand({
         version: 1,
         type: 'start',
@@ -281,6 +307,11 @@ export class GatewaySupervisor {
     })
   }
 
+  /**
+   * 处理子进程上报的控制帧事件：
+   * - 主动停机完成或零退出码正常停机时回到 idle；
+   * - 启动失败后子进程清理收尾发出的 stopped 事件不得覆盖既有的 error 快照，避免壳层页退回转圈状态。
+   */
   private handleGatewayEvent(event: KeikoDesktopEvent, finishStart: () => void): void {
     if (!event || event.version !== 1) return
     if (event.type === 'ready') {
@@ -301,6 +332,25 @@ export class GatewaySupervisor {
         const pending = this.pendingStop
         this.pendingStop = undefined
         pending.resolve()
+        this.setSnapshot({ phase: 'idle' })
+        finishStart()
+        return
+      }
+      if (this.snapshot.phase === 'error') {
+        this.refreshErrorLogs()
+        finishStart()
+        return
+      }
+      if (event.exitCode !== 0) {
+        this.setSnapshot({
+          phase: 'error',
+          title: 'Keiko Gateway 启动失败',
+          message: `服务进程异常结束（退出码 ${event.exitCode}）。可查看日志后重新启动。`,
+          canRetryStop: false,
+          recentLogs: [...this.recentLogs],
+        })
+        finishStart()
+        return
       }
       this.setSnapshot({ phase: 'idle' })
       finishStart()
@@ -332,6 +382,14 @@ export class GatewaySupervisor {
       })
       finishStart()
     }
+  }
+
+  /** 将 `failure` 之后异步冲刷出的 stderr 补充同步到当前错误快照。 */
+  private refreshErrorLogs(): void {
+    if (this.snapshot.phase !== 'error') return
+    const prev = this.snapshot.recentLogs
+    if (prev.length === this.recentLogs.length && prev.at(-1) === this.recentLogs.at(-1)) return
+    this.setSnapshot({ ...this.snapshot, recentLogs: [...this.recentLogs] })
   }
 
   private sendCommand(command: KeikoDesktopCommand): void {

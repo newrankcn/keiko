@@ -26,6 +26,11 @@ afterPack: ./build/after-pack.mjs
 mac:
   category: public.app-category.developer-tools
   icon: assets/macos/Keiko.icns
+  extendInfo:
+    CFBundleIconName: Keiko
+  extraResources:
+    - from: assets/macos/Assets.car
+      to: Assets.car
   hardenedRuntime: true
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist

@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -52,7 +53,8 @@ export default async function afterPack(context) {
   if (isMac) {
     const serviceDir = path.join(resourcesDir, 'service')
     if (fs.existsSync(serviceDir)) {
-      signMacServiceMachO(serviceDir, signingMode === 'signed' ? process.env.CSC_NAME : undefined)
+      const signedFiles = signMacServiceMachO(serviceDir, signingMode === 'signed' ? process.env.CSC_NAME : undefined)
+      syncSignedServiceManifest(serviceDir, signedFiles)
     }
     // 无正式证书时对整个 .app 补做 ad-hoc 签名，确保在 Apple Silicon 上直接通过内核签名检查。
     if (signingMode === 'unsigned') {
@@ -104,6 +106,44 @@ function signMacServiceMachO(serviceDir, identity) {
     args.push(file)
     execFileSync('codesign', args, { stdio: 'inherit' })
   }
+  return files
+}
+
+/**
+ * macOS 对随附服务包内 Mach-O 二进制重签后，同步刷新 `keiko-service.json` 中对应条目的体积与 SHA-256，
+ * 避免运行时服务包核验因签名段体积变化报错；必须在整包外层 `codesign` 之前执行，确保清单一同被封存。
+ * @param {string} serviceDir 随附服务包根目录（`Contents/Resources/service`）
+ * @param {readonly string[]} signedFiles 本次被 `codesign` 重签的 Mach-O 绝对路径列表
+ * @returns {number} 实际更新的清单条目数量
+ */
+export function syncSignedServiceManifest(serviceDir, signedFiles) {
+  if (!signedFiles || signedFiles.length === 0) return 0
+  const manifestPath = path.join(serviceDir, 'keiko-service.json')
+  if (!fs.existsSync(manifestPath)) return 0
+
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+  if (!manifest || !Array.isArray(manifest.files)) return 0
+
+  const resolvedRoot = path.resolve(serviceDir)
+  const signedRelatives = new Set(
+    signedFiles.map((file) => path.relative(resolvedRoot, path.resolve(file)).split(path.sep).join('/')),
+  )
+
+  let updated = 0
+  for (const entry of manifest.files) {
+    if (!entry || typeof entry.path !== 'string' || !signedRelatives.has(entry.path)) continue
+    const filePath = path.join(resolvedRoot, entry.path)
+    if (!fs.existsSync(filePath)) continue
+    const bytes = fs.readFileSync(filePath)
+    entry.size = bytes.length
+    entry.sha256 = crypto.createHash('sha256').update(bytes).digest('hex')
+    updated += 1
+  }
+
+  if (updated > 0) {
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+  }
+  return updated
 }
 
 function collectMachOFiles(dir, result = []) {

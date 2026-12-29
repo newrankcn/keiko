@@ -202,7 +202,7 @@ pnpm release:export:oss
 
 ## 独立桌面打包
 
-桌面工程位于 `apps/desktop/`（`@keiko/desktop`），采用 **Electron + TypeScript + electron-vite + electron-builder + electron-updater** 标准技术栈，不再依赖 Swift 宿主源码或 `.NET SDK` / Inno Setup。应用图标沿用 `apps/desktop/assets/` 下的 `Keiko.icns`、`TrayIcon*.png`、`Keiko.ico` 与 `TrayIcon*.ico`。
+桌面工程位于 `apps/desktop/`（`@keiko/desktop`），采用 **Electron + TypeScript + electron-vite + electron-builder + electron-updater** 标准技术栈，不再依赖 Swift 宿主源码或 `.NET SDK` / Inno Setup。应用图标沿用 `apps/desktop/assets/` 下的 `Assets.car`（macOS 26+ Liquid Glass 原生资产）、`Keiko.icns`、`TrayIcon*.png`、`Keiko.ico` 与 `TrayIcon*.ico`。
 
 桌面构建先执行 `pnpm build` 准备 `.keiko-release/release.json`、六个业务包归档及生产依赖快照，再在目标操作系统执行：
 
