@@ -5,7 +5,7 @@ import type { KeikoDistributionSourceId, KeikoUpdateChannel } from '@keiko/proto
 import { AlertCircle, ArrowUpCircle, CheckCircle2, KeyRound, Loader2, RefreshCw, Settings2, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
 import { authStore } from '../../models/auth/auth-store.js'
-import { useAuth } from '../../features/auth/usePermission.js'
+import { useAuth, usePermission } from '../../features/auth/usePermission.js'
 import { disableGatewayTokenWebLogin, getAuthMode, isGatewayAuthenticationError } from '../../models/gateway/api.js'
 import { getVersionConflictMessage, isVersionConflictError } from '../../models/gateway/version-conflict.js'
 import { checkSystemUpdates, isSystemUpdateSkipped, refreshSystemUpdates, saveSystemUpdateChannel,
@@ -25,6 +25,7 @@ import { EmptyState } from '../../ui/empty-state.js'
 import { VersionConflictBanner } from '../../ui/version-conflict-banner.js'
 import { GatewayAccessCard } from './GatewayAccessCard.js'
 import { GatewayRestartCard } from './GatewayRestartCard.js'
+import { SandboxStatusCard } from './SandboxStatusCard.js'
 import { getDesktopBridge } from '../../models/desktop/bridge.js'
 import { DesktopUpdateCard } from './DesktopUpdateCard.js'
 import { SYSTEM_UPDATE_HEADING_ID } from './settings-routes.js'
@@ -65,6 +66,7 @@ export function SystemSettingsView({
   onRefreshAgents: () => void
 }) {
   const { authMode, principal, isAdmin } = useAuth()
+  const canManageSystem = usePermission('system:manage')
   const state = useSystemUpdates()
   const { settings, result, status } = state
   const [loading, setLoading] = useState(!settings)
@@ -175,10 +177,12 @@ export function SystemSettingsView({
   const networkAccess = <GatewayAccessCard key={reload} canEdit={isAdmin} onAuthenticationRequired={onAuthenticationRequired} />
   const restart = <GatewayRestartCard updating={state.submitting || Boolean(status?.active)}
     onAuthenticationRequired={onAuthenticationRequired} onRestarted={refreshAfterRestart} />
+  const sandboxStatus = <SandboxStatusCard canProbe={canManageSystem} onAuthenticationRequired={onAuthenticationRequired} onProbed={onRefreshAgents} />
   if (!settings) return <div className="min-w-0 flex-1 overflow-y-auto">
     <div className="mx-auto w-full max-w-3xl space-y-5 p-6">
       {networkAccess}
       {restart}
+      {sandboxStatus}
       <EmptyState icon={Settings2} title="版本与更新暂不可用" description={error}
         action={<Button type="button" variant="outline" onClick={() => setReload((value) => value + 1)}>重新加载</Button>} />
     </div>
@@ -273,6 +277,7 @@ export function SystemSettingsView({
         </section>
         {networkAccess}
         {restart}
+        {sandboxStatus}
         {desktopBridge ? (
           <DesktopUpdateCard headingId={SYSTEM_UPDATE_HEADING_ID} />
         ) : (

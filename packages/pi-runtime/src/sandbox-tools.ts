@@ -22,7 +22,7 @@ export function createSandboxTools(
     definition: {
       name: 'sandbox_files',
       description:
-        'List committed read-only files available in this sandbox session under /inputs/ (uploaded data files, saved MCP datasets, prior scripts and generated reports), including file IDs, virtual paths, sizes and structural summaries.',
+        'List committed read-only files available in this sandbox session under /inputs/ (uploaded data files, saved MCP datasets and generated reports), including file IDs, virtual paths, sizes and structural summaries.',
       effect: 'read',
       parameters: {
         type: 'object',

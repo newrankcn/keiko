@@ -4,7 +4,7 @@ import {
   type AgentToolCapabilities,
   type ResolvedAgentToolCapabilities,
 } from '@keiko/protocol/domain'
-import { AlertTriangle, Box, Laptop, Wrench } from 'lucide-react'
+import { AlertTriangle, Box, Laptop, Loader2, RefreshCw, Wrench } from 'lucide-react'
 import { Badge } from '../../ui/badge.js'
 import type { SandboxSelectionState } from '../../models/gateway/capabilities-store.js'
 
@@ -18,6 +18,10 @@ interface ExecutionModeRadioGroupProps {
   sandboxState: SandboxSelectionState
   disabled?: boolean
   onChange: (mode: AgentExecutionMode) => void
+  /** Linux 自检未通过时可选提供的内联重新自检回调（仅 system:manage 传入）。 */
+  onReprobe?: () => void
+  /** 是否正在重新自检。 */
+  reprobing?: boolean
 }
 
 /**
@@ -32,6 +36,8 @@ export function ExecutionModeRadioGroup({
   sandboxState,
   disabled = false,
   onChange,
+  onReprobe,
+  reprobing = false,
 }: ExecutionModeRadioGroupProps) {
   const sandboxDisabled = disabled || !sandboxState.selectable
   const persistedUnavailableSandbox = persistedMode === 'sandbox' && !sandboxState.selectable
@@ -66,55 +72,70 @@ export function ExecutionModeRadioGroup({
         </span>
       </label>
 
-      <label
+      <div
         aria-disabled={sandboxDisabled || undefined}
-        className={`flex items-start gap-3 rounded-lg border p-3 transition-colors ${
+        className={`rounded-lg border p-3 transition-colors ${
           sandboxDisabled
-            ? 'cursor-not-allowed border-border/70 bg-muted/40 text-muted-foreground'
+            ? 'border-border/70 bg-muted/40 text-muted-foreground'
             : value === 'sandbox'
-              ? 'cursor-pointer border-primary/40 bg-primary/5'
-              : 'cursor-pointer border-border'
+              ? 'border-primary/40 bg-primary/5'
+              : 'border-border'
         }`}
       >
-        <input
-          type="radio"
-          name={name}
-          value="sandbox"
-          checked={value === 'sandbox'}
-          disabled={sandboxDisabled}
-          onChange={() => {
-            if (!sandboxDisabled) onChange('sandbox')
-          }}
-          className="mt-0.5 accent-primary disabled:cursor-not-allowed"
-        />
-        <span className="min-w-0 flex-1">
-          <span className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
-            <Box className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-            <span>{persistedUnavailableSandbox ? '沙盒（不可用）' : '沙盒'}</span>
-            {persistedUnavailableSandbox && (
-              <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
-                当前不可用
-              </Badge>
-            )}
+        <label className={`flex items-start gap-3 ${sandboxDisabled ? 'cursor-not-allowed' : 'cursor-pointer'}`}>
+          <input
+            type="radio"
+            name={name}
+            value="sandbox"
+            checked={value === 'sandbox'}
+            disabled={sandboxDisabled}
+            onChange={() => {
+              if (!sandboxDisabled) onChange('sandbox')
+            }}
+            className="mt-0.5 accent-primary disabled:cursor-not-allowed"
+          />
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
+              <Box className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+              <span>{persistedUnavailableSandbox ? '沙盒（不可用）' : '沙盒'}</span>
+              {persistedUnavailableSandbox && (
+                <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                  当前不可用
+                </Badge>
+              )}
+            </span>
+            <span className="mt-1 block text-xs leading-5 text-muted-foreground">
+              每个会话独立隔离且断网运行 Python，读取本会话只读文件并生成图表或报告；不绑定宿主目录，不开放宿主终端与文件工具。
+            </span>
           </span>
-          <span className="mt-1 block text-xs leading-5 text-muted-foreground">
-            每个会话独立隔离且断网运行 Python，读取本会话只读文件并生成图表或报告；不绑定宿主目录，不开放宿主终端与文件工具。
-          </span>
-          {!sandboxState.selectable && (
-            <span
-              role={sandboxState.kind === 'error' ? 'alert' : 'status'}
-              className={`mt-1.5 flex items-start gap-1.5 rounded-md px-2.5 py-1.5 text-xs leading-5 ${
-                sandboxState.kind === 'loading'
-                  ? 'bg-secondary/70 text-muted-foreground'
-                  : 'bg-warning-muted/70 text-warning'
-              }`}
-            >
+        </label>
+        {!sandboxState.selectable && (
+          <div
+            role={sandboxState.kind === 'error' ? 'alert' : 'status'}
+            className={`ml-6 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs leading-5 ${
+              sandboxState.kind === 'loading'
+                ? 'bg-secondary/70 text-muted-foreground'
+                : 'bg-warning-muted/70 text-warning'
+            }`}
+          >
+            <span className="flex min-w-0 flex-1 items-start gap-1.5">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>{sandboxState.reason}</span>
             </span>
-          )}
-        </span>
-      </label>
+            {onReprobe && (
+              <button
+                type="button"
+                disabled={reprobing}
+                onClick={onReprobe}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-current/30 bg-background/80 px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-background disabled:opacity-60"
+              >
+                {reprobing ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3 w-3" aria-hidden="true" />}
+                {reprobing ? '自检中…' : '重新自检'}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
 
       {persistedUnavailableSandbox && value === 'sandbox' && (
         <p className="rounded-md border border-warning/30 bg-warning-muted/40 px-3 py-2 text-xs leading-5 text-warning">
@@ -237,4 +258,11 @@ export function toResolvedToolCapabilities(
   configured?: AgentToolCapabilities,
 ): ResolvedAgentToolCapabilities {
   return resolveAgentToolCapabilities(executionMode, configured)
+}
+
+/** 生成已启用工具能力组的简短中文摘要，供折叠态展示。 */
+export function summarizeToolCapabilities(value: ResolvedAgentToolCapabilities): string {
+  const enabled = TOOL_CAPABILITY_ITEMS.filter((item) => value[item.key]).map((item) => item.label)
+  if (enabled.length === 0) return '已关闭全部可选工具'
+  return `已启用：${enabled.join('、')}`
 }

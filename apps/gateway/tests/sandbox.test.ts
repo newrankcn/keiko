@@ -25,7 +25,9 @@ import { StorageInstanceLock } from '../src/infrastructure/instance-lock.js'
 import {
   SandboxCapabilityService,
   formatPlatformUnsupportedMessage,
+  resolveSandboxExecutablePath,
 } from '../src/infrastructure/sandbox/capability-service.js'
+import { LinuxSandboxInterpreterPool } from '../src/infrastructure/sandbox/interpreter-pool.js'
 import { SandboxFileStore } from '../src/infrastructure/sandbox/sandbox-file-store.js'
 import { buildLinuxX64SeccompBpf } from '../src/infrastructure/sandbox/seccomp-bpf.js'
 import { createLocalSession } from '../src/infrastructure/session-creation.js'
@@ -56,10 +58,10 @@ afterEach(() => {
 })
 
 describe('Sandbox capability detection and cBPF seccomp generator', () => {
-  it('reports platform_unsupported on darwin and win32 without invoking Linux probes', async () => {
+  it('reports platform_unsupported on darwin and win32 without invoking Linux probes even when enabled is omitted', async () => {
     const probeRunner = vi.fn()
 
-    const mac = new SandboxCapabilityService({ enabled: true }, { platform: 'darwin', arch: 'arm64', probeRunner })
+    const mac = new SandboxCapabilityService(undefined, { platform: 'darwin', arch: 'arm64', probeRunner })
     const macSummary = await mac.initialize()
     expect(macSummary.available).toBe(false)
     expect(macSummary.status).toBe('platform_unsupported')
@@ -69,7 +71,7 @@ describe('Sandbox capability detection and cBPF seccomp generator', () => {
     expect(probeRunner).not.toHaveBeenCalled()
     expect(() => mac.assertAvailable()).toThrowError(/macOS/)
 
-    const win = new SandboxCapabilityService({ enabled: true }, { platform: 'win32', arch: 'x64', probeRunner })
+    const win = new SandboxCapabilityService(undefined, { platform: 'win32', arch: 'x64', probeRunner })
     const winSummary = await win.initialize()
     expect(winSummary.available).toBe(false)
     expect(winSummary.status).toBe('platform_unsupported')
@@ -78,42 +80,68 @@ describe('Sandbox capability detection and cBPF seccomp generator', () => {
     expect(probeRunner).not.toHaveBeenCalled()
   })
 
-  it('guards Linux disabled, unsupported arch, and probe pass/fail states without leaking host paths', async () => {
+  it('auto-enables on Linux x64 by default, honors explicit enabled=false, resolves PATH binaries, and coalesces concurrent reprobe()', async () => {
     const probeRunner = vi.fn()
 
     const disabled = new SandboxCapabilityService({ enabled: false }, { platform: 'linux', arch: 'x64', probeRunner })
-    expect((await disabled.initialize()).status).toBe('disabled')
+    const disabledSummary = await disabled.initialize()
+    expect(disabledSummary.status).toBe('disabled')
+    expect(disabledSummary.message).toContain('sandbox.enabled = false')
     expect(probeRunner).not.toHaveBeenCalled()
 
-    const arm = new SandboxCapabilityService({ enabled: true }, { platform: 'linux', arch: 'arm64', probeRunner })
+    const arm = new SandboxCapabilityService(undefined, { platform: 'linux', arch: 'arm64', probeRunner })
     const armSummary = await arm.initialize()
     expect(armSummary.status).toBe('arch_unsupported')
     expect(armSummary.reasonCode).toBe('SANDBOX_ARCH_UNSUPPORTED')
     expect(probeRunner).not.toHaveBeenCalled()
 
-    probeRunner.mockResolvedValueOnce({ ok: true })
+    // PATH 自动路径发现：省略配置时按 PATH 发现可执行文件，显式配置时严格使用配置路径不回退
+    const binDir = createTempDir('keiko-bin-')
+    const fakeBwrap = path.join(binDir, 'bwrap')
+    fs.writeFileSync(fakeBwrap, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    expect(resolveSandboxExecutablePath(undefined, 'bwrap', '/usr/bin/bwrap', binDir)).toBe(fakeBwrap)
+    expect(resolveSandboxExecutablePath('/explicit/only/bwrap', 'bwrap', '/usr/bin/bwrap', binDir)).toBe('/explicit/only/bwrap')
+
+    // Linux x64 省略 sandbox.enabled 时默认自动探测启用，并返回非敏感 runtime 摘要
+    probeRunner.mockResolvedValueOnce({
+      ok: true,
+      runtime: { pythonVersion: '3.12.3', packages: ['numpy', 'pandas'] },
+    })
     const okService = new SandboxCapabilityService(
-      { enabled: true, bwrapPath: '/opt/secret-host/bin/bwrap' },
+      { bwrapPath: '/opt/secret-host/bin/bwrap' },
       { platform: 'linux', arch: 'x64', resources: { effectiveCpus: 4, effectiveMemoryBytes: 8 * 1024 ** 3 }, probeRunner },
     )
     const okSummary: SandboxCapabilitySummary = await okService.initialize()
     expect(okSummary.available).toBe(true)
     expect(okSummary.status).toBe('available')
+    expect(okSummary.runtime).toEqual({ pythonVersion: '3.12.3', packages: ['numpy', 'pandas'] })
     expect(okSummary.effectiveLimits?.maxConcurrentExecutions).toBe(4)
     expect(JSON.stringify(okSummary)).not.toContain('/opt/secret-host')
     expect(() => okService.assertAvailable()).not.toThrow()
 
-    probeRunner.mockResolvedValueOnce({
-      ok: false,
-      reasonCode: 'SANDBOX_USERNS_RESTRICTED',
-      message: 'Linux 用户命名空间受限',
+    // 并发 reprobe() 合并为单次探测，且状态可从 probe_failed 热刷新为 available
+    let resolveDeferred!: (value: { ok: boolean; runtime?: { pythonVersion: string; packages: string[] } }) => void
+    const deferred = new Promise<{ ok: boolean; runtime?: { pythonVersion: string; packages: string[] } }>((resolve) => {
+      resolveDeferred = resolve
     })
-    const failService = new SandboxCapabilityService({ enabled: true }, { platform: 'linux', arch: 'x64', probeRunner })
-    const failSummary = await failService.initialize()
-    expect(failSummary.available).toBe(false)
-    expect(failSummary.status).toBe('probe_failed')
-    expect(failSummary.reasonCode).toBe('SANDBOX_USERNS_RESTRICTED')
-    expect(() => failService.assertAvailable()).toThrowError(/用户命名空间/)
+    const dynamicProbe = vi.fn()
+      .mockResolvedValueOnce({ ok: false, reasonCode: 'SANDBOX_BWRAP_MISSING', message: '未找到可用的 bwrap 可执行文件' })
+      .mockImplementationOnce(() => deferred)
+    const hotService = new SandboxCapabilityService(undefined, { platform: 'linux', arch: 'x64', probeRunner: dynamicProbe })
+    const initialFail = await hotService.initialize()
+    expect(initialFail.available).toBe(false)
+    expect(initialFail.status).toBe('probe_failed')
+    expect(initialFail.reasonCode).toBe('SANDBOX_BWRAP_MISSING')
+    expect(() => hotService.assertAvailable()).toThrowError(/bwrap/)
+
+    const p1 = hotService.reprobe()
+    const p2 = hotService.reprobe()
+    resolveDeferred({ ok: true, runtime: { pythonVersion: '3.11.9', packages: ['matplotlib'] } })
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(dynamicProbe).toHaveBeenCalledTimes(2)
+    expect(r1.available).toBe(true)
+    expect(r2.available).toBe(true)
+    expect(r1.runtime).toEqual({ pythonVersion: '3.11.9', packages: ['matplotlib'] })
   })
 
   it('builds a deterministic, 8-byte-aligned Linux x86_64 cBPF seccomp filter', () => {
@@ -518,6 +546,191 @@ describe('Sandbox SQLite storage, file delivery, cross-session history isolation
       expect(downloadRes.rawPayload.toString('utf8')).toContain('Report')
     } finally {
       await app.stop()
+    }
+  })
+
+  it('re-probes sandbox capability live via POST /v1/system/sandbox/probe without restart', async () => {
+    const dir = createTempDir('keiko-sandbox-probe-http-')
+    let bwrapInstalled = false
+    const linuxCap = new SandboxCapabilityService(undefined, {
+      platform: 'linux',
+      arch: 'x64',
+      probeRunner: async () => (bwrapInstalled
+        ? { ok: true, runtime: { pythonVersion: '3.12.5', packages: ['numpy', 'pandas'] } }
+        : { ok: false, reasonCode: 'SANDBOX_BWRAP_MISSING', message: '未找到可用的 bwrap 可执行文件，请安装 bubblewrap 后点击「重新自检」。' }),
+    })
+    const app = new KeikoApp({
+      dataRoot: dir,
+      requireAuth: false,
+      sandboxCapabilities: linuxCap,
+      agents: [{ id: 'analyst', name: 'Analyst', executionMode: 'sandbox' }],
+      defaultAgentId: 'analyst',
+    })
+    const { server } = await app.start(0, '127.0.0.1')
+    try {
+      const beforeStatus = (await server.inject({ method: 'GET', url: '/v1/gateway/status' })).json().data
+      expect(beforeStatus.sandbox.available).toBe(false)
+      expect(beforeStatus.sandbox.status).toBe('probe_failed')
+
+      // 非法参数体被拒绝
+      const badRes = await server.inject({
+        method: 'POST',
+        url: '/v1/system/sandbox/probe',
+        payload: { extra: true },
+      })
+      expect(badRes.statusCode).toBe(400)
+
+      // 模拟运维补装 bubblewrap 后在线点击「重新自检」免重启生效
+      bwrapInstalled = true
+      const probeRes = await server.inject({
+        method: 'POST',
+        url: '/v1/system/sandbox/probe',
+        payload: {},
+      })
+      expect(probeRes.statusCode).toBe(200)
+      expect(probeRes.headers['cache-control']).toBe('no-store')
+      const probed = probeRes.json().data.sandbox as SandboxCapabilitySummary
+      expect(probed.available).toBe(true)
+      expect(probed.runtime).toEqual({ pythonVersion: '3.12.5', packages: ['numpy', 'pandas'] })
+
+      const afterStatus = (await server.inject({ method: 'GET', url: '/v1/gateway/status' })).json().data
+      expect(afterStatus.sandbox.available).toBe(true)
+      expect(afterStatus.sandbox.runtime?.pythonVersion).toBe('3.12.5')
+
+      // 热恢复后立即可创建沙盒会话
+      const createRes = await server.inject({
+        method: 'POST',
+        url: '/v1/sessions',
+        payload: { agentId: 'analyst' },
+      })
+      expect(createRes.statusCode).toBe(201)
+      expect(createRes.json().data.session.executionMode).toBe('sandbox')
+    } finally {
+      await app.stop()
+    }
+  })
+
+  it('skips staging script_*.py attachments and auto-respawns interpreter when SIGCONT fails on a dead paused worker', async () => {
+    const dir = createTempDir('keiko-sandbox-pool-')
+    const paths = resolveStoragePaths({ dataRoot: dir })
+    initializeStorageDirectories(paths)
+    const lock = new StorageInstanceLock(paths)
+    lock.acquire()
+    const globalStore = new SqliteGlobalStore(paths, lock)
+    const agentStores = new AgentStoreManager(paths, ['analyst'])
+    const coordinator = new StorageCoordinator()
+    const conversationStore = new PiConversationStore(new SqliteConversationEntries(agentStores))
+    const store = new StorageFacade(globalStore, agentStores, coordinator, () => false, undefined, () => false, conversationStore)
+    store.installSessionDeletions({
+      find: () => null,
+      list: () => [],
+      assertCreationKeyUnused: () => undefined,
+      prepare: () => { throw new Error('unused') },
+    })
+    const fileStore = new SandboxFileStore(paths, agentStores, store, coordinator)
+
+    // 使用本地 mock bwrap 协议桩进程验证真实进程控制流（不保存 script_*.py、且空闲进程死亡时当轮自愈）
+    const fakeBwrapPath = path.join(dir, 'mock-bwrap')
+    const fakePidFile = path.join(dir, 'last-worker-pid')
+    const shimScript = [
+      `#!${process.execPath}`,
+      'const fs = require("node:fs");',
+      'const crypto = require("node:crypto");',
+      `fs.writeFileSync(${JSON.stringify(fakePidFile)}, String(process.pid));`,
+      'const ctrlIn = fs.createReadStream(null, { fd: 3, encoding: "utf8" });',
+      'const ctrlOut = fs.createWriteStream(null, { fd: 4 });',
+      'const infoOut = fs.createWriteStream(null, { fd: 5 });',
+      'infoOut.end(JSON.stringify({ "child-pid": process.pid }));',
+      'ctrlOut.write(JSON.stringify({ type: "ready" }) + "\\n");',
+      'let buf = "";',
+      'ctrlIn.on("data", (chunk) => {',
+      '  buf += chunk;',
+      '  let idx;',
+      '  while ((idx = buf.indexOf("\\n")) >= 0) {',
+      '    const line = buf.slice(0, idx).trim();',
+      '    buf = buf.slice(idx + 1);',
+      '    if (!line) continue;',
+      '    const req = JSON.parse(line);',
+      '    const content = Buffer.from("report-ok", "utf8");',
+      '    const outputs = req.code.includes("EMIT_REPORT") ? [{',
+      '      fileName: "summary.txt", mimeType: "text/plain", byteSize: content.byteLength,',
+      '      sha256: crypto.createHash("sha256").update(content).digest("hex"), base64: content.toString("base64")',
+      '    }] : [];',
+      '    ctrlOut.write(JSON.stringify({',
+      '      type: "result", gen: req.gen, toolCallId: req.toolCallId,',
+      '      status: "succeeded", stdout: "pid=" + process.pid, stderr: "", isTruncated: false, outputs',
+      '    }) + "\\n");',
+      '  }',
+      '});',
+    ].join('\n')
+    fs.writeFileSync(fakeBwrapPath, shimScript, { mode: 0o755 })
+
+    const cap = new SandboxCapabilityService(
+      { bwrapPath: fakeBwrapPath, pythonPath: process.execPath },
+      { platform: 'linux', arch: 'x64', probeRunner: async () => ({ ok: true }) },
+    )
+    await cap.initialize()
+    const agent: AgentConfig = {
+      id: 'analyst',
+      name: 'Analyst',
+      modelId: 'openai/gpt-5',
+      accessMode: 'auto',
+      executionMode: 'sandbox',
+      limits: DEFAULT_AGENT_LIMITS,
+    }
+    const session = (await createLocalSession(
+      { store, agentConfig: agent, agents: new Map([['analyst', agent]]), sandboxCapabilities: cap },
+      { agentId: 'analyst' },
+    )).session
+    const pool = new LinuxSandboxInterpreterPool(paths.runtimePath, cap, fileStore)
+
+    try {
+      const first = await pool.executePython({
+        agentId: 'analyst',
+        sessionId: session.id,
+        runId: 'run_pool_1',
+        toolCallId: 'tc_pool_1',
+        code: 'print("EMIT_REPORT")',
+        timeoutMs: 10_000,
+        maxOutputBytes: 4096,
+        signal: new AbortController().signal,
+      })
+      expect(first.status).toBe('succeeded')
+      expect(first.resetNotice).toBeUndefined()
+      // 仅暂存 /outputs 产物，不再自动生成 script_*.py 文件
+      expect(first.stagedFiles).toHaveLength(1)
+      expect(first.stagedFiles[0]?.category).toBe('report')
+      expect(first.stagedFiles[0]?.fileName).toBe('summary.txt')
+
+      // 模拟空闲暂停期间被宿主机 OOM 杀掉，且通过无效 childPid 强制触发 SIGCONT 失败分支
+      const firstPid = Number(fs.readFileSync(fakePidFile, 'utf8').trim())
+      try { process.kill(firstPid, 'SIGKILL') } catch { /* ignore */ }
+      const internalEntry = (pool as unknown as { interpreters: Map<string, { childPid?: number; paused: boolean }> })
+        .interpreters.get(`analyst:${session.id}`)
+      if (internalEntry) {
+        internalEntry.childPid = 999_999_999
+        internalEntry.paused = true
+      }
+
+      const second = await pool.executePython({
+        agentId: 'analyst',
+        sessionId: session.id,
+        runId: 'run_pool_2',
+        toolCallId: 'tc_pool_2',
+        code: 'print("after-oom")',
+        timeoutMs: 10_000,
+        maxOutputBytes: 4096,
+        signal: new AbortController().signal,
+      })
+      expect(second.status).toBe('succeeded')
+      expect(second.stagedFiles).toHaveLength(0)
+      expect(second.resetNotice?.reset).toBe(true)
+      expect(second.resetNotice?.reason).toBe('oom_or_crashed')
+    } finally {
+      await pool.stop()
+      agentStores.close()
+      globalStore.close()
+      lock.release()
     }
   })
 })

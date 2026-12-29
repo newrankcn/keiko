@@ -644,7 +644,7 @@ Agent 的 `modelId` 为 `gemini-main/gemini-2.5-flash`。模型 ID 不带 `model
 | `mcpCatalogLimits` | 对象 | MCP 发现和运行期 Catalog 的宿主硬上限；Agent 或远端 Server 不能提高。 |
 | `logging` | 对象 | 日志最低级别与保留策略；级别默认为 `info`。日志写入 `<dataRoot>/logs/keiko.log`，时间戳使用系统本地时区并包含时区偏移。 |
 | `browser` | 对象 | Gateway 主机的浏览器探测、启动和空闲回收设置。见[托管浏览器](#托管浏览器)。 |
-| `sandbox` | 对象 | 本地 Linux 沙盒开关、路径与并发/资源限额覆盖；默认 `enabled: false`，非 Linux 拒绝启用，手工修改需重启 Gateway。见[本地沙盒](#本地沙盒)。 |
+| `sandbox` | 对象 | 本地 Linux 沙盒可选覆写与显式关闭；Linux `x86_64` 默认自动探测启用（无需配置），非 Linux 始终拒绝启用，手工修改需重启 Gateway。见[本地沙盒](#本地沙盒)。 |
 | `session` | 对象 | 私信归并范围和历史自动清理；省略时 dmScope 为 main（不隔离），清理默认开启、保留 30 天。 |
 | `channels` | 对象 | 当前支持的消息渠道配置，目前只有 `wecom`。 |
 | `extensions` | 对象 | 完整 npm 包名到扩展目标配置，默认空；详见 Extension 配置。 |
@@ -702,11 +702,13 @@ HTTP 的 `GET /v1/agents/:agentId` 返回与 Agent 摘要相同的有效结构�
 
 顶层 `sandbox` 配置仅在 Gateway 运行于 Linux `x86_64` 时生效（无 cgroup v2 委派要求），采用 `bwrap`（`--unshare-all --die-with-parent --new-session --clearenv --info-fd --seccomp --size`）+ 纯 TypeScript Linux `x86_64` cBPF seccomp + `rlimit` + 进程组空闲 `SIGSTOP/SIGCONT` 冻结 + PID 命名空间 `SIGKILL` 回收。非 Linux 平台直接报告平台不支持（`SANDBOX_PLATFORM_UNSUPPORTED`），绝不执行 Linux 探测或降级运行宿主脚本。
 
+在 Linux `x86_64` 上无需预先修改 `keiko.json`：默认自动查找 `bwrap` 与 `python3` 并执行受限隔离自检，通过后立即可用；若启动时缺少依赖或权限受限，在宿主机修复后可通过系统设置页「本地沙盒 → 重新自检」（或 `POST /v1/system/sandbox/probe`）热刷新状态，无需重启服务。系统设置页以只读方式展示当前平台、自检状态、Python 版本与预装分析库，以及自动推导的默认/生效限额（暂不支持在页面直接覆盖数值）。
+
 | 字段 | 默认值 / 校验 | 说明与生效边界 |
 | --- | --- | --- |
-| `sandbox.enabled` | `false`（布尔） | 必须显式设为 `true` 且通过启动期受限探针自检后，才允许新建/切换沙盒智能体及执行沙盒会话；修改需重启 Gateway。 |
-| `sandbox.bwrapPath` | `/usr/bin/bwrap`（绝对路径） | 显式指定 Bubblewrap 可执行路径；不暴露于 `/v1/gateway/status`。 |
-| `sandbox.pythonPath` | `/usr/bin/python3`（绝对路径） | 显式指定预装只读 Python 解释器路径；不开放模型覆盖或运行时装包。 |
+| `sandbox.enabled` | `true`（布尔，Linux `x86_64` 默认自动探测启用） | 缺省时自动在 Linux `x86_64` 启动隔离自检；仅当显式设为 `false` 时跳过探针并禁用本地沙盒；修改需重启 Gateway。 |
+| `sandbox.bwrapPath` | 自动按 `PATH` 及 `/usr/bin`、`/usr/local/bin` 发现（显式值须为绝对路径） | 显式指定 Bubblewrap 可执行路径（配置后严格按指定路径检查，不回退 `PATH`）；不暴露于 `/v1/gateway/status`。 |
+| `sandbox.pythonPath` | 自动按 `PATH` 及 `/usr/bin`、`/usr/local/bin` 发现（显式值须为绝对路径） | 显式指定预装只读 Python 解释器路径（配置后严格按指定路径检查，不回退 `PATH`）；不开放模型覆盖或运行时装包。 |
 | `sandbox.maxConcurrentExecutions` | 自动推导（1–8） | 同时运行 Python 脚本的并发上限；缺省按有效 CPU 与容器只读内存配额自动计算。 |
 | `sandbox.maxResidentInterpreters` | 自动推导（2–16，且 ≥ 并发上限） | 解释器池最大常驻保活数（含 `SIGSTOP` 冻结的空闲会话进程），超额按 LRU 淘汰空闲项。 |
 | `sandbox.scriptTimeoutMs` | `120000`（5s–600s） | 单次 Python 脚本墙钟超时上限，执行时取与 Agent `toolTimeoutMs` 的较小值。 |
@@ -716,7 +718,7 @@ HTTP 的 `GET /v1/agents/:agentId` 返回与 Agent 摘要相同的有效结构�
 | `sandbox.workTmpfsBytes` / `outputsTmpfsBytes` / `tmpTmpfsBytes` | 自动按有效内存分档 | 容器内 `/work`、`/outputs`、`/tmp` 的 `bwrap --size` tmpfs 容量上限。 |
 | `sandbox.mcpFileDeliveryThresholdBytes` | `16384`（16 KiB） | 沙盒模式下 MCP 成功的 `structuredContent` 达到或超过该阈值时，自动脱敏并暂存为本会话 `/inputs/` 只读 JSON 文件，同工具结果事务原子发布。 |
 
-同一沙盒智能体下的不同会话严格隔离 Python 解释器进程、内存变量、`/inputs/` 文件与历史对话召回（`memory_search(sources: ['history'])` 仅限本会话）；沙盒会话不支持项目绑定、宿主目录选择、计划模式、Skill、渠道绑定与自动化规则。全量备份自动纳入已提交的 `sandbox/files/`，跳过未提交的 `sandbox/.staging/`。
+同一沙盒智能体下的不同会话严格隔离 Python 解释器进程、内存变量、`/inputs/` 文件与历史对话召回（`memory_search(sources: ['history'])` 仅限本会话）；`/inputs/` 仅保存用户上传数据、MCP 交付数据集与 `/outputs/` 报告/图表产物（执行的 Python 脚本源码直接展示在对应工具记录详情中，不再重复落盘为文件附件）。沙盒会话不支持项目绑定、宿主目录选择、计划模式、Skill、渠道绑定与自动化规则。全量备份自动纳入已提交的 `sandbox/files/`，跳过未提交的 `sandbox/.staging/`。
 
 每个 Agent 有独立档案目录 `<dataRoot>/agents/<agentId>/`。Gateway 补齐空的 `USER.md`（用户背景）、`IDENTITY.md`（Agent 名称和职责）、`SOUL.md`（性格语气）和 `AGENTS.md`（默认工作约定）。既有小写文件按大小写不敏感规则复用，不覆盖或重命名；多个匹配项、符号链接、非 UTF-8 或单文件超过 64 KiB 均拒绝加载。目录和宿主管理文件的 POSIX 权限为 `0700` / `0600`，当前工作区规则不会被修改权限。
 

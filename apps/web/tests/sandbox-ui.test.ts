@@ -11,14 +11,17 @@ import {
   resolveSandboxSelectionState,
 } from '../src/models/gateway/capabilities-store.js'
 import { ExecutionModeRadioGroup } from '../src/app/settings/AgentExecutionModeControls.js'
+import { SandboxStatusCard } from '../src/app/settings/SandboxStatusCard.js'
 import { ConversationHeader } from '../src/features/conversation/ConversationHeader.js'
-import { ToolExecutionItem } from '../src/features/conversation/ToolExecutionItem.js'
+import { ToolExecutionDetails, ToolExecutionItem } from '../src/features/conversation/ToolExecutionItem.js'
 import { TooltipProvider } from '../src/ui/tooltip.js'
 
 vi.mock('../src/models/gateway/api.js', () => ({
   getGatewayInstanceId: () => undefined,
   downloadSessionDiagnostics: vi.fn(),
   downloadSessionFile: vi.fn(),
+  probeSandboxCapabilities: vi.fn(),
+  isGatewayAuthenticationError: () => false,
 }))
 
 vi.mock('../src/ui/dropdown-menu.js', () => ({
@@ -138,6 +141,99 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
     }))
     expect(migratedHtml).toContain('沙盒（不可用）')
     expect(migratedHtml).toContain('不会自动改为本机执行')
+
+    const probeFailHtml = renderToStaticMarkup(createElement(ExecutionModeRadioGroup, {
+      name: 'probe-fail-mode',
+      value: 'host',
+      sandboxState: {
+        selectable: false,
+        kind: 'unavailable',
+        reason: '未找到可用的 bwrap 可执行文件，请安装 bubblewrap 后点击「重新自检」。',
+      },
+      onChange: () => undefined,
+      onReprobe: () => undefined,
+    }))
+    expect(probeFailHtml).toContain('重新自检')
+  })
+
+  it('renders read-only SandboxStatusCard with runtime packages, auto limits, zero override inputs, and Linux re-probe button', () => {
+    const linuxReadyHtml = renderToStaticMarkup(createElement(SandboxStatusCard, {
+      capabilities: {
+        phase: 'ready',
+        error: null,
+        platform: 'linux',
+        sandboxDeclared: true,
+        managedBrowser: false,
+        terminal: false,
+        inlineCommands: false,
+        inlineReferences: false,
+        planImplementation: false,
+        notificationsStream: false,
+        automations: false,
+        sandbox: {
+          available: true,
+          status: 'available',
+          platform: 'linux',
+          arch: 'x64',
+          runtime: { pythonVersion: '3.12.3', packages: ['numpy', 'pandas', 'matplotlib'] },
+          effectiveLimits: {
+            maxConcurrentExecutions: 4,
+            maxResidentInterpreters: 8,
+            scriptTimeoutMs: 120_000,
+            idleTtlMs: 1_200_000,
+            maxLifetimeMs: 7_200_000,
+            addressSpaceBytes: 4 * 1024 ** 3,
+            workTmpfsBytes: 256 * 1024 ** 2,
+            outputsTmpfsBytes: 256 * 1024 ** 2,
+            tmpTmpfsBytes: 64 * 1024 ** 2,
+            mcpFileDeliveryThresholdBytes: 16 * 1024,
+          },
+          checkedAt: '2026-12-29T09:00:00.000Z',
+        },
+      },
+    }))
+    expect(linuxReadyHtml).toContain('已就绪')
+    expect(linuxReadyHtml).toContain('Python 3.12.3')
+    expect(linuxReadyHtml).toContain('numpy')
+    expect(linuxReadyHtml).toContain('pandas')
+    expect(linuxReadyHtml).toContain('4 路')
+    expect(linuxReadyHtml).toContain('8 个')
+    expect(linuxReadyHtml).toContain('2 分钟')
+    expect(linuxReadyHtml).toContain('20 分钟 / 2 小时')
+    expect(linuxReadyHtml).toContain('4 GiB')
+    expect(linuxReadyHtml).toContain('16 KiB')
+    expect(linuxReadyHtml).toContain('重新自检')
+    // 只读展示，不允许出现覆盖输入框
+    expect(linuxReadyHtml).not.toContain('<input')
+
+    const macHtml = renderToStaticMarkup(createElement(SandboxStatusCard, {
+      capabilities: {
+        phase: 'ready',
+        error: null,
+        platform: 'darwin',
+        sandboxDeclared: true,
+        managedBrowser: false,
+        terminal: false,
+        inlineCommands: false,
+        inlineReferences: false,
+        planImplementation: false,
+        notificationsStream: false,
+        automations: false,
+        sandbox: {
+          available: false,
+          status: 'platform_unsupported',
+          platform: 'darwin',
+          arch: 'arm64',
+          reasonCode: 'SANDBOX_PLATFORM_UNSUPPORTED',
+          message: '沙盒仅支持 Linux，当前服务运行在 macOS。',
+          checkedAt: '2026-12-29T09:00:00.000Z',
+        },
+      },
+    }))
+    expect(macHtml).toContain('平台不支持')
+    expect(macHtml).toContain('macOS (arm64)')
+    expect(macHtml).not.toContain('重新自检')
+    expect(macHtml).not.toContain('<input')
   })
 
   it('hides host workspace tools in sandbox ConversationHeader and displays reset notice & file download chip in ToolExecutionItem', () => {
@@ -212,5 +308,15 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
     expect(toolHtml).toContain('计算环境已重置')
     expect(toolHtml).toContain('已保存的文件仍在 /inputs/ 中可重新加载')
     expect(toolHtml).toContain('regional-sales.png')
+
+    // 展开态内联展示 sandbox_python 执行的 Python 脚本源码与输出
+    const detailsHtml = renderToStaticMarkup(createElement(TooltipProvider, {}, createElement(ToolExecutionDetails, {
+      scriptCode: 'import pandas as pd\nprint(pd.__version__)',
+      output: '2.2.3',
+    })))
+    expect(detailsHtml).toContain('Python 脚本')
+    expect(detailsHtml).toContain('import pandas as pd')
+    expect(detailsHtml).toContain('执行输出')
+    expect(detailsHtml).toContain('2.2.3')
   })
 })

@@ -24,17 +24,20 @@ function formatSize(bytes: number): string {
 }
 
 interface SandboxFilesBarProps {
-  sessionId: string
+  /** 已有会话 ID；新对话草稿态为 null，首次上传文件时通过 onEnsureSession 自动创建沙盒会话。 */
+  sessionId: string | null
   /** 是否允许上传新数据文件；不可执行的历史沙盒会话仍可查看与下载既有文件。 */
   canUpload: boolean
   isGatewayHealthy: boolean
+  /** 草稿态上传文件前按当前沙盒智能体自动创建会话并返回新 sessionId。 */
+  onEnsureSession?: () => Promise<string | null>
 }
 
 /**
- * 沙盒会话专属文件条：展示本会话 `/inputs/` 只读区已提交的上传数据、MCP 数据集、脚本与报告，
- * 支持任务前/多轮分析期间上传数据文件及逐项安全下载。
+ * 沙盒会话专属文件条：展示本会话 `/inputs/` 只读区已提交的上传数据、MCP 数据集与报告，
+ * 支持草稿态直传与多轮分析期间继续上传数据文件及逐项安全下载。
  */
-export function SandboxFilesBar({ sessionId, canUpload, isGatewayHealthy }: SandboxFilesBarProps) {
+export function SandboxFilesBar({ sessionId, canUpload, isGatewayHealthy, onEnsureSession }: SandboxFilesBarProps) {
   const [files, setFiles] = useState<readonly FileAttachment[]>([])
   const [loading, setLoading] = useState(false)
   const [uploading, setUploading] = useState(false)
@@ -43,15 +46,18 @@ export function SandboxFilesBar({ sessionId, canUpload, isGatewayHealthy }: Sand
   const fileInputRef = useRef<HTMLInputElement>(null)
   // 当会话 Run 列表或最新结果刷新时自动同步最新交付的报告与 MCP 文件。
   const runSignal = useStore(appStore, (state) => {
-    if (state.conversationSessionId !== sessionId) return ''
+    if (!sessionId || state.conversationSessionId !== sessionId) return ''
     return state.conversationRuns.map((item) => `${item.run.id}:${item.run.status}:${item.tools.length}`).join('|')
   })
 
-  const refresh = useCallback(async (signal?: AbortSignal) => {
-    if (!isGatewayHealthy) return
+  const refresh = useCallback(async (targetSessionId: string | null = sessionId, signal?: AbortSignal) => {
+    if (!targetSessionId || !isGatewayHealthy) {
+      if (!targetSessionId) setFiles([])
+      return
+    }
     setLoading(true)
     try {
-      const items = await listSessionFiles(sessionId, signal)
+      const items = await listSessionFiles(targetSessionId, signal)
       if (!signal?.aborted) setFiles(items)
     } catch {
       /* 文件条加载失败不阻断对话主流程。 */
@@ -62,28 +68,36 @@ export function SandboxFilesBar({ sessionId, canUpload, isGatewayHealthy }: Sand
 
   useEffect(() => {
     const controller = new AbortController()
-    void refresh(controller.signal)
+    void refresh(sessionId, controller.signal)
     return () => controller.abort()
-  }, [refresh, runSignal])
+  }, [refresh, sessionId, runSignal])
 
   const handleUpload = async (selected: FileList | null) => {
     if (!selected?.length || !canUpload || uploading) return
     const items = Array.from(selected)
+    const validFiles: File[] = []
+    for (const file of items) {
+      if (file.size > FILE_ATTACHMENT_LIMITS.maxFileBytes) {
+        toast.error(`文件 ${file.name} 超过单文件 ${Math.floor(FILE_ATTACHMENT_LIMITS.maxFileBytes / (1024 * 1024))} MiB 限制`)
+        continue
+      }
+      validFiles.push(file)
+    }
+    if (validFiles.length === 0) return
+
     setUploading(true)
     let uploadedCount = 0
     try {
-      for (const file of items) {
-        if (file.size > FILE_ATTACHMENT_LIMITS.maxFileBytes) {
-          toast.error(`文件 ${file.name} 超过单文件 ${Math.floor(FILE_ATTACHMENT_LIMITS.maxFileBytes / (1024 * 1024))} MiB 限制`)
-          continue
-        }
-        await uploadSessionFile(sessionId, file, file.name, { idempotencyKey: `upload_${createUuid()}` })
+      const targetSessionId = sessionId ?? (await onEnsureSession?.()) ?? null
+      if (!targetSessionId) return
+      for (const file of validFiles) {
+        await uploadSessionFile(targetSessionId, file, file.name, { idempotencyKey: `upload_${createUuid()}` })
         uploadedCount += 1
       }
       if (uploadedCount > 0) {
         toast.success(`已上传 ${uploadedCount} 个文件至会话 /inputs/ 只读区`)
         setExpanded(true)
-        await refresh()
+        await refresh(targetSessionId)
       }
     } catch (error) {
       toast.error(`上传失败：${error instanceof Error ? error.message : String(error)}`)
@@ -93,7 +107,7 @@ export function SandboxFilesBar({ sessionId, canUpload, isGatewayHealthy }: Sand
   }
 
   const handleDownload = async (file: FileAttachment) => {
-    if (downloadingId) return
+    if (!sessionId || downloadingId) return
     setDownloadingId(file.id)
     try {
       await triggerAuthenticatedFileDownload(sessionId, file)

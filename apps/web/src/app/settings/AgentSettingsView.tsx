@@ -3,7 +3,8 @@ import type { AgentExecutionMode, ResolvedAgentToolCapabilities } from '@keiko/p
 import type { AgentSummary, ModelProviderView } from '@keiko/protocol/gateway'
 import { Bot, Box, FileText, FolderOpen, Loader2, Pencil, Plus, RefreshCw, Save, Search, Trash2, Wrench } from 'lucide-react'
 import { toast } from 'sonner'
-import { listModelProviders, updateAgentAccessMode, updateAgentConfiguration, updateAgentModel } from '../../models/gateway/api.js'
+import { usePermission } from '../../features/auth/usePermission.js'
+import { listModelProviders, probeSandboxCapabilities, updateAgentAccessMode, updateAgentConfiguration, updateAgentModel } from '../../models/gateway/api.js'
 import { resolveSandboxSelectionState, useGatewayCapabilities } from '../../models/gateway/capabilities-store.js'
 import { getVersionConflictMessage, isVersionConflictError, notifyVersionConflict } from '../../models/gateway/version-conflict.js'
 import { VersionConflictBanner } from '../../ui/version-conflict-banner.js'
@@ -50,8 +51,16 @@ export function AgentSettingsView({
   const [modelsError, setModelsError] = useState('')
   const [modelsReload, setModelsReload] = useState(0)
   const [pending, setPending] = useState<'model' | 'access' | 'executionMode' | 'toolCapabilities' | null>(null)
+  const [reprobingSandbox, setReprobingSandbox] = useState(false)
+  const canManageSystem = usePermission('system:manage')
   const gatewayCapabilities = useGatewayCapabilities()
   const sandboxState = resolveSandboxSelectionState(gatewayCapabilities)
+  const canReprobeSandbox = Boolean(
+    canManageSystem &&
+    gatewayCapabilities.sandboxDeclared &&
+    gatewayCapabilities.sandbox?.platform === 'linux' &&
+    gatewayCapabilities.sandbox?.status === 'probe_failed',
+  )
   const [editor, setEditor] = useState<{ mode: 'create' } | { mode: 'edit'; agentId: string } | null>(null)
   const [instructionsTarget, setInstructionsTarget] = useState<AgentSummary | null>(null)
   const [deletionRevision, setDeletionRevision] = useState(0)
@@ -106,6 +115,24 @@ export function AgentSettingsView({
   const executionModeDirty = !!agent && executionMode !== persistedExecutionMode
   const executionModeBlocked = executionMode === 'sandbox' && !sandboxState.selectable
   const toolsDirty = !!agent && !areToolCapabilitiesEqual(toolCapabilities, persistedTools)
+
+  const handleReprobeSandbox = async () => {
+    if (reprobingSandbox) return
+    setReprobingSandbox(true)
+    try {
+      const next = await probeSandboxCapabilities()
+      onRefresh()
+      if (next.available) {
+        toast.success('本地沙盒隔离自检已通过，现可切换或使用沙盒模式')
+      } else {
+        toast.warning(next.message || '本地沙盒隔离自检仍未通过，请按提示排查环境')
+      }
+    } catch (failure) {
+      toast.error(`重新自检失败：${failure instanceof Error ? failure.message : String(failure)}`)
+    } finally {
+      if (mounted.current) setReprobingSandbox(false)
+    }
+  }
 
   /** 成功后才回填共享摘要；保存失败保留草稿，不自动重试可能已提交的修改。 */
   const save = async (field: 'model' | 'access' | 'executionMode' | 'toolCapabilities') => {
@@ -282,6 +309,8 @@ export function AgentSettingsView({
                   onChange={(nextMode) =>
                     setDrafts((current) => ({ ...current, [agent.id]: { ...current[agent.id], executionMode: nextMode } }))
                   }
+                  onReprobe={canReprobeSandbox ? () => { void handleReprobeSandbox() } : undefined}
+                  reprobing={reprobingSandbox}
                 />
                 <p className="text-xs leading-5 text-muted-foreground">
                   切换执行模式仅决定后续新会话的运行环境。存在运行中任务、已绑定渠道或关联自动化时禁止切换；历史会话保留原环境，不会自动降级为本机。
@@ -419,6 +448,7 @@ export function AgentSettingsView({
       </section>
       {editor && <AgentConfigurationDialog editor={editor} agents={agents} providers={providers} modelsLoading={modelsLoading} modelsError={modelsError}
         onReloadModels={() => setModelsReload((value) => value + 1)} onClose={() => setEditor(null)}
+        onSandboxProbed={onRefresh}
         onSaved={(updated) => {
           onAgentUpdated(updated)
           if (!mounted.current) return

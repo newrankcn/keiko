@@ -11,6 +11,7 @@ import {
   type SandboxEffectiveLimits,
   type SandboxHostResources,
   type SandboxPlatform,
+  type SandboxRuntimeInfo,
   type SandboxSettings,
 } from '@keiko/protocol'
 import { buildLinuxX64SeccompBpf } from './seccomp-bpf.js'
@@ -19,6 +20,7 @@ export interface LinuxSandboxProbeOutcome {
   ok: boolean
   reasonCode?: SandboxCapabilityReasonCode
   message?: string
+  runtime?: SandboxRuntimeInfo
 }
 
 export type LinuxSandboxProbeRunner = (options: {
@@ -40,7 +42,41 @@ export interface SandboxCapabilityServiceOptions {
 
 const DEFAULT_BWRAP_PATH = '/usr/bin/bwrap'
 const DEFAULT_PYTHON_PATH = '/usr/bin/python3'
+const DEFAULT_SEARCH_DIRS = ['/usr/bin', '/usr/local/bin'] as const
 const PROBE_TIMEOUT_MS = 10_000
+const SANDBOX_DISABLED_MESSAGE = '沙盒模式已在服务端配置中显式关闭（sandbox.enabled = false）。'
+
+/**
+ * 解析沙盒依赖可执行文件（bwrap / python3）绝对路径。
+ * 显式配置了路径时严格使用配置值（不回退 PATH）；省略时依次扫描 PATH 与标准系统目录。
+ */
+export function resolveSandboxExecutablePath(
+  configured: string | undefined,
+  binaryName: string,
+  fallbackPath: string,
+  envPath: string | undefined = process.env.PATH,
+): string {
+  if (configured) return configured
+  const seenDirs = new Set<string>()
+  const searchDirs: string[] = []
+  for (const rawDir of (envPath ?? '').split(path.delimiter)) {
+    const trimmed = rawDir.trim()
+    if (!trimmed || !path.isAbsolute(trimmed) || seenDirs.has(trimmed)) continue
+    seenDirs.add(trimmed)
+    searchDirs.push(trimmed)
+  }
+  for (const dir of DEFAULT_SEARCH_DIRS) {
+    if (!seenDirs.has(dir)) {
+      seenDirs.add(dir)
+      searchDirs.push(dir)
+    }
+  }
+  for (const dir of searchDirs) {
+    const candidate = path.join(dir, binaryName)
+    if (isExecutableFile(candidate)) return candidate
+  }
+  return fallbackPath
+}
 
 /** 平台不支持文案：严格只显示当前 Gateway 所在系统名称。 */
 export function formatPlatformUnsupportedMessage(platform: SandboxPlatform): string {
@@ -94,7 +130,8 @@ export function detectSandboxHostResources(platform: string = process.platform):
 /**
  * 实例级本地沙盒能力服务。
  * 非 Linux 平台直接判定不支持且绝不执行任何 bwrap/Python 探针；
- * Linux 显式启用后通过固定无业务数据的受限探针验证命名空间、seccomp、tmpfs --size 与进程组暂停/终止闭环。
+ * Linux x86_64 默认启用（仅显式配置 sandbox.enabled = false 时关闭），通过固定无业务数据的受限探针
+ * 验证命名空间、seccomp、tmpfs --size 与进程组暂停/终止闭环，并收集非敏感 Python 版本与预装分析库清单。
  */
 export class SandboxCapabilityService implements SandboxCapabilityPort {
   private readonly platform: SandboxPlatform
@@ -103,6 +140,9 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
   private readonly effectiveLimits: SandboxEffectiveLimits
   private readonly probeRunner: LinuxSandboxProbeRunner
   private summary: SandboxCapabilitySummary
+  private probeInFlight?: Promise<SandboxCapabilitySummary>
+  private resolvedBwrapPath?: string
+  private resolvedPythonPath?: string
 
   constructor(settings?: SandboxSettings, options: SandboxCapabilityServiceOptions = {}) {
     this.platform = normalizeSandboxPlatform(options.platform ?? process.platform)
@@ -115,11 +155,19 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
   }
 
   getBwrapPath(): string {
-    return this.settings?.bwrapPath ?? DEFAULT_BWRAP_PATH
+    return this.resolvedBwrapPath ?? resolveSandboxExecutablePath(
+      this.settings?.bwrapPath,
+      'bwrap',
+      DEFAULT_BWRAP_PATH,
+    )
   }
 
   getPythonPath(): string {
-    return this.settings?.pythonPath ?? DEFAULT_PYTHON_PATH
+    return this.resolvedPythonPath ?? resolveSandboxExecutablePath(
+      this.settings?.pythonPath,
+      'python3',
+      DEFAULT_PYTHON_PATH,
+    )
   }
 
   getEffectiveLimits(): SandboxEffectiveLimits {
@@ -130,23 +178,49 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
     return {
       ...this.summary,
       ...(this.summary.effectiveLimits ? { effectiveLimits: { ...this.summary.effectiveLimits } } : {}),
+      ...(this.summary.runtime
+        ? {
+            runtime: {
+              pythonVersion: this.summary.runtime.pythonVersion,
+              packages: [...this.summary.runtime.packages],
+            },
+          }
+        : {}),
     }
   }
 
-  /** 启动期及按需执行真实 Linux 隔离自检；非 Linux / 未启用 / 不支持架构直接返回，不触发探针。 */
+  /** 启动期执行真实 Linux 隔离自检；非 Linux / 显式关闭 / 不支持架构直接返回，不触发探针。 */
   async initialize(): Promise<SandboxCapabilitySummary> {
+    return this.runProbeSerialized()
+  }
+
+  /** 重新执行实例级沙盒自检并热刷新缓存摘要；并发调用串行合并，避免竞态覆盖。 */
+  async reprobe(): Promise<SandboxCapabilitySummary> {
+    return this.runProbeSerialized()
+  }
+
+  private async runProbeSerialized(): Promise<SandboxCapabilitySummary> {
+    if (this.probeInFlight) return this.probeInFlight
+    const task = this.executeProbe().finally(() => {
+      if (this.probeInFlight === task) this.probeInFlight = undefined
+    })
+    this.probeInFlight = task
+    return task
+  }
+
+  private async executeProbe(): Promise<SandboxCapabilitySummary> {
     if (this.platform !== 'linux') {
       this.summary = this.computeInitialSummary()
       return this.getSummary()
     }
-    if (this.settings?.enabled !== true) {
+    if (this.settings?.enabled === false) {
       this.summary = {
         available: false,
         status: 'disabled',
         platform: this.platform,
         arch: this.arch,
         reasonCode: 'SANDBOX_DISABLED',
-        message: '沙盒模式未在服务配置中启用（请在 keiko.json 设置 sandbox.enabled 为 true 后重启）。',
+        message: SANDBOX_DISABLED_MESSAGE,
         effectiveLimits: this.effectiveLimits,
         checkedAt: new Date().toISOString(),
       }
@@ -166,9 +240,14 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
       return this.getSummary()
     }
 
+    const bwrapPath = resolveSandboxExecutablePath(this.settings?.bwrapPath, 'bwrap', DEFAULT_BWRAP_PATH)
+    const pythonPath = resolveSandboxExecutablePath(this.settings?.pythonPath, 'python3', DEFAULT_PYTHON_PATH)
+    this.resolvedBwrapPath = bwrapPath
+    this.resolvedPythonPath = pythonPath
+
     const outcome = await this.probeRunner({
-      bwrapPath: this.getBwrapPath(),
-      pythonPath: this.getPythonPath(),
+      bwrapPath,
+      pythonPath,
       limits: this.effectiveLimits,
     })
     this.summary = outcome.ok
@@ -178,6 +257,14 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
           platform: this.platform,
           arch: this.arch,
           effectiveLimits: this.effectiveLimits,
+          ...(outcome.runtime
+            ? {
+                runtime: {
+                  pythonVersion: outcome.runtime.pythonVersion,
+                  packages: [...outcome.runtime.packages],
+                },
+              }
+            : {}),
           checkedAt: new Date().toISOString(),
         }
       : {
@@ -221,14 +308,14 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
         checkedAt,
       }
     }
-    if (this.settings?.enabled !== true) {
+    if (this.settings?.enabled === false) {
       return {
         available: false,
         status: 'disabled',
         platform: this.platform,
         arch: this.arch,
         reasonCode: 'SANDBOX_DISABLED',
-        message: '沙盒模式未在服务配置中启用（请在 keiko.json 设置 sandbox.enabled 为 true 后重启）。',
+        message: SANDBOX_DISABLED_MESSAGE,
         effectiveLimits: this.effectiveLimits,
         checkedAt,
       }
@@ -251,7 +338,7 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
       platform: this.platform,
       arch: this.arch,
       reasonCode: 'SANDBOX_PROBE_FAILED',
-      message: 'Linux 本地沙盒尚未完成隔离自检。',
+      message: 'Linux 本地沙盒尚未完成隔离自检，请稍候或点击「重新自检」。',
       effectiveLimits: this.effectiveLimits,
       checkedAt,
     }
@@ -323,14 +410,22 @@ async function runRealLinuxSandboxProbe(options: {
   limits: SandboxEffectiveLimits
 }): Promise<LinuxSandboxProbeOutcome> {
   if (!isExecutableFile(options.bwrapPath)) {
-    return { ok: false, reasonCode: 'SANDBOX_BWRAP_MISSING', message: '未找到可用的 bwrap 可执行文件，请先安装 bubblewrap。' }
+    return {
+      ok: false,
+      reasonCode: 'SANDBOX_BWRAP_MISSING',
+      message: '未找到可用的 bwrap 可执行文件，请安装 bubblewrap 后点击「重新自检」。',
+    }
   }
   if (!isExecutableFile(options.pythonPath)) {
-    return { ok: false, reasonCode: 'SANDBOX_PYTHON_MISSING', message: '未找到可用的预装 Python 解释器。' }
+    return {
+      ok: false,
+      reasonCode: 'SANDBOX_PYTHON_MISSING',
+      message: '未找到可用的预装 Python 3 解释器，请安装 python3 后点击「重新自检」。',
+    }
   }
 
   const probeScript = [
-    'import errno, json, os, resource, socket, sys, time',
+    'import errno, importlib.util, json, os, platform, resource, socket, sys, time',
     'checks = {}',
     'try:',
     '  os.setsid()',
@@ -346,7 +441,16 @@ async function runRealLinuxSandboxProbe(options: {
     'checks["net_isolated"] = all(name == "lo" for name in ifaces)',
     'checks["root_isolated"] = not os.path.exists("/etc/passwd") and os.path.isdir("/tmp")',
     'checks["rlimit_ok"] = isinstance(resource.getrlimit(resource.RLIMIT_AS), tuple)',
-    'print("PROBE_READY:" + json.dumps(checks), flush=True)',
+    'pkg_specs = [("numpy","numpy"),("pandas","pandas"),("matplotlib","matplotlib"),("scipy","scipy"),("openpyxl","openpyxl"),("seaborn","seaborn"),("pillow","PIL"),("tabulate","tabulate"),("pypdf","pypdf"),("docx","docx")]',
+    'packages = []',
+    'for label, mod in pkg_specs:',
+    '  try:',
+    '    if importlib.util.find_spec(mod) is not None:',
+    '      packages.append(label)',
+    '  except Exception:',
+    '    pass',
+    'payload = {"checks": checks, "runtime": {"pythonVersion": platform.python_version(), "packages": packages}}',
+    'print("PROBE_READY:" + json.dumps(payload), flush=True)',
     'time.sleep(30)',
   ].join('\n')
 
@@ -393,11 +497,12 @@ async function runRealLinuxSandboxProbe(options: {
     let stderrText = ''
     let childPid: number | undefined
     let probeChecks: Record<string, boolean> | undefined
+    let probeRuntime: SandboxRuntimeInfo | undefined
     let signalTestStarted = false
 
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL') } catch { /* ignore */ }
-      finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: 'Linux 沙盒隔离自检超时。' })
+      finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: 'Linux 沙盒隔离自检超时，请检查宿主机负载后点击「重新自检」。' })
     }, PROBE_TIMEOUT_MS)
     timer.unref()
 
@@ -450,7 +555,20 @@ async function runRealLinuxSandboxProbe(options: {
       const line = stdoutText.split('\n').find((item) => item.startsWith('PROBE_READY:'))
       if (line && !probeChecks) {
         try {
-          probeChecks = JSON.parse(line.slice('PROBE_READY:'.length)) as Record<string, boolean>
+          const parsed = JSON.parse(line.slice('PROBE_READY:'.length)) as {
+            checks?: Record<string, boolean>
+            runtime?: { pythonVersion?: unknown; packages?: unknown }
+          }
+          probeChecks = parsed.checks ?? (parsed as unknown as Record<string, boolean>)
+          if (parsed.runtime && typeof parsed.runtime.pythonVersion === 'string') {
+            const packages = Array.isArray(parsed.runtime.packages)
+              ? parsed.runtime.packages.filter((pkg): pkg is string => typeof pkg === 'string')
+              : []
+            probeRuntime = {
+              pythonVersion: parsed.runtime.pythonVersion,
+              packages,
+            }
+          }
           maybeRunSignalCheck()
         } catch {
           finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: 'Linux 沙盒探针返回格式无效。' })
@@ -465,31 +583,39 @@ async function runRealLinuxSandboxProbe(options: {
 
     child.once('error', (error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') {
-        finish({ ok: false, reasonCode: 'SANDBOX_BWRAP_MISSING', message: '未找到可用的 bwrap 可执行文件。' })
+        finish({ ok: false, reasonCode: 'SANDBOX_BWRAP_MISSING', message: '未找到可用的 bwrap 可执行文件，请安装 bubblewrap 后点击「重新自检」。' })
         return
       }
-      finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: '启动 bwrap 沙盒探针失败。' })
+      finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: '启动 bwrap 沙盒探针失败，请检查环境后点击「重新自检」。' })
     })
 
     child.once('close', () => {
       if (signalTestStarted && probeChecks) {
-        finish({ ok: true })
+        finish({ ok: true, ...(probeRuntime ? { runtime: probeRuntime } : {}) })
         return
       }
       const lower = stderrText.toLowerCase()
       if (lower.includes('unprivileged') || lower.includes('user namespace') || lower.includes('operation not permitted') || lower.includes('permission denied')) {
-        finish({ ok: false, reasonCode: 'SANDBOX_USERNS_RESTRICTED', message: '当前 Linux 环境禁止非特权用户命名空间（请检查内核 userns 或 AppArmor 配置）。' })
+        finish({
+          ok: false,
+          reasonCode: 'SANDBOX_USERNS_RESTRICTED',
+          message: '当前 Linux 环境禁止非特权用户命名空间（请检查内核 userns 或 AppArmor 配置后点击「重新自检」）。',
+        })
         return
       }
       if (lower.includes('--size') || lower.includes('unknown option')) {
-        finish({ ok: false, reasonCode: 'SANDBOX_BWRAP_UNSUPPORTED', message: '当前 bwrap 版本过低，缺少必要的 --size / --info-fd / --seccomp 支持。' })
+        finish({
+          ok: false,
+          reasonCode: 'SANDBOX_BWRAP_UNSUPPORTED',
+          message: '当前 bwrap 版本过低，缺少必要的 --size / --info-fd / --seccomp 支持，请升级后点击「重新自检」。',
+        })
         return
       }
       if (lower.includes('seccomp')) {
         finish({ ok: false, reasonCode: 'SANDBOX_SECCOMP_UNSUPPORTED', message: '当前 Linux 环境不支持加载沙盒 seccomp 过滤策略。' })
         return
       }
-      finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: 'Linux 本地沙盒隔离自检失败。' })
+      finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: 'Linux 本地沙盒隔离自检失败，请排查后点击「重新自检」。' })
     })
   })
 }

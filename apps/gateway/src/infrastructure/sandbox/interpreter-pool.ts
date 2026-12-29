@@ -126,15 +126,32 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
 
     try {
       const pendingResetReason = this.resetNotices.get(input.sessionId)
-      const resetNotice: SandboxResetNotice | undefined = pendingResetReason
+      let resetNotice: SandboxResetNotice | undefined = pendingResetReason
         ? { reset: true, reason: pendingResetReason, message: RESET_MESSAGES[pendingResetReason] }
         : undefined
       if (pendingResetReason) this.resetNotices.delete(input.sessionId)
 
       let entry = this.interpreters.get(sessionKey)
       if (entry && (entry.closed || Date.now() - entry.createdAt >= limits.maxLifetimeMs)) {
-        await this.destroyEntry(entry, 'lifetime_expired', false)
+        const expireReason: SandboxResetReason = entry.closed ? 'oom_or_crashed' : 'lifetime_expired'
+        await this.destroyEntry(entry, expireReason, false)
+        resetNotice ??= { reset: true, reason: expireReason, message: RESET_MESSAGES[expireReason] }
         entry = undefined
+      }
+
+      if (entry?.busy) {
+        throw Object.assign(new Error('当前会话已有正在执行的沙盒脚本'), { code: 'WORKSPACE_BUSY' })
+      }
+
+      if (entry?.paused) {
+        if (!this.signalProcessGroup(entry, 'SIGCONT')) {
+          // 空闲期间进程若因宿主机 OOM 或外部终止失效，当轮自动销毁并拉起新解释器，避免白失败一轮。
+          await this.destroyEntry(entry, 'oom_or_crashed', false)
+          resetNotice = { reset: true, reason: 'oom_or_crashed', message: RESET_MESSAGES.oom_or_crashed }
+          entry = undefined
+        } else {
+          entry.paused = false
+        }
       }
 
       if (!entry) {
@@ -143,20 +160,9 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
         this.interpreters.set(sessionKey, entry)
       }
 
-      if (entry.busy) {
-        throw Object.assign(new Error('当前会话已有正在执行的沙盒脚本'), { code: 'WORKSPACE_BUSY' })
-      }
       entry.busy = true
 
       try {
-        if (entry.paused) {
-          if (!this.signalProcessGroup(entry, 'SIGCONT')) {
-            await this.destroyEntry(entry, 'oom_or_crashed', true)
-            throw Object.assign(new Error('无法恢复已暂停的沙盒计算进程'), { code: 'TOOL_EXECUTION_FAILED' })
-          }
-          entry.paused = false
-        }
-
         const frame = await this.runScriptFrame(entry, {
           gen: entry.generation,
           toolCallId: input.toolCallId,
@@ -182,21 +188,7 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
 
         const stagedFiles: StagedSandboxFileRef[] = []
         try {
-          // 宿主从已登记参数持久化脚本正文
-          const scriptBytes = Buffer.from(input.code, 'utf8')
-          const stagedScript = await this.fileStore.stageSandboxOutputFile({
-            agentId: input.agentId,
-            sessionId: input.sessionId,
-            runId: input.runId,
-            toolCallId: input.toolCallId,
-            category: 'script',
-            fileName: `script_${input.toolCallId.slice(-8)}.py`,
-            mimeType: 'text/x-python',
-            bytes: scriptBytes,
-          })
-          stagedFiles.push(stagedScript)
-
-          // 将 /outputs/ 返回的有界字节流校验并落盘暂存
+          // 仅将 /outputs/ 返回的有界报告与图表字节流校验并落盘暂存；脚本源码保留在工具调用参数中内联展示。
           for (const delivered of frame.outputs ?? []) {
             const bytes = Buffer.from(delivered.base64, 'base64')
             const actualSha = crypto.createHash('sha256').update(bytes).digest('hex')

@@ -59,6 +59,17 @@ export const ToolExecutionItem = memo(function ToolExecutionItem({ tool, nestedT
   const icon = risk === 'unknown' ? AlertTriangle : ICONS[presentation.icon]
   const running = active && (tool.status === 'pending' || tool.status === 'running')
   const isScriptGroup = tool.name === 'codemode' && nestedTools.length > 0
+  const rawScriptCode =
+    tool.name === 'sandbox_python' &&
+    tool.arguments &&
+    typeof tool.arguments === 'object' &&
+    !Array.isArray(tool.arguments)
+      ? (tool.arguments as Record<string, unknown>).code
+      : undefined
+  const pythonScriptCode =
+    typeof rawScriptCode === 'string' && rawScriptCode.trim().length > 0
+      ? rawScriptCode
+      : undefined
   const resetNotice = tool.result?.sandboxResetNotice
   const fileAttachments = (tool.result?.attachments ?? []).filter(
     (item): item is FileAttachment => 'kind' in item && item.kind === 'file',
@@ -91,6 +102,7 @@ export const ToolExecutionItem = memo(function ToolExecutionItem({ tool, nestedT
         {open && <>
           {children && <ScrollFade className="max-h-80 border-l border-border/70 pl-3" contentClassName="space-y-0.5">{children}</ScrollFade>}
           <ToolExecutionDetails errorCode={presentation.errorCode} output={tool.result?.output} isScriptGroup={isScriptGroup}
+            scriptCode={pythonScriptCode}
             emptyLabel={isScriptGroup || running || children ? undefined : tool.result ? '（无输出）' : '未记录输出'} />
         </>}
       </Trace>
@@ -124,13 +136,16 @@ export const ToolExecutionItem = memo(function ToolExecutionItem({ tool, nestedT
   )
 })
 
-/** 语法错误先解释影响与恢复方式；参数校验失败只展示原始输出，避免重复提示。 */
-export function ToolExecutionDetails({ errorCode, output, isScriptGroup, emptyLabel }: {
-  errorCode?: string; output?: string; isScriptGroup?: boolean; emptyLabel?: string
+/** 语法错误先解释影响与恢复方式；参数校验失败只展示原始输出，避免重复提示；沙盒 Python 展开时同时展示执行源码。 */
+export function ToolExecutionDetails({ errorCode, output, isScriptGroup, emptyLabel, scriptCode }: {
+  errorCode?: string; output?: string; isScriptGroup?: boolean; emptyLabel?: string; scriptCode?: string
 }) {
   const errorInfo = errorCode && errorCode !== 'TOOL_ARGUMENT_INVALID' ? formatErrorCode(errorCode) : null
   const syntaxError = errorCode === 'CODEMODE_SYNTAX_ERROR'
-  const title = syntaxError ? '脚本错误详情' : isScriptGroup ? '脚本输出' : undefined
+  const title = syntaxError ? '脚本错误详情' : isScriptGroup ? '脚本输出' : scriptCode ? '执行输出' : undefined
+  const scriptBlock = scriptCode
+    ? <CodeBlock title="Python 脚本" language="python" code={scriptCode} lineNumbers maxHeight="240px" />
+    : null
   const content = output ? <CodeBlock title={title} code={output} maxHeight="288px" />
     : emptyLabel && <p className="text-[11px] text-muted-foreground">{emptyLabel}</p>
   const notice = errorInfo && <div className={`space-y-1 rounded-md border p-2.5 text-[11px] ${errorInfo.isUnknownOutcome
@@ -141,5 +156,5 @@ export function ToolExecutionDetails({ errorCode, output, isScriptGroup, emptyLa
     </div>
     <p className="leading-relaxed">{errorInfo.detail}</p>
   </div>
-  return syntaxError ? <>{notice}{content}</> : <>{content}{notice}</>
+  return syntaxError ? <>{scriptBlock}{notice}{content}</> : <>{scriptBlock}{content}{notice}</>
 }

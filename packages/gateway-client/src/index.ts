@@ -20,6 +20,7 @@ import type {
   RunHandle,
   RunQuestion,
   ResolveQuestionInput,
+  SandboxCapabilitySummary,
   Session,
   SessionPlanDocument,
   SessionPlanSummary,
@@ -562,6 +563,16 @@ export class KeikoGatewayClient {
   /** 读取连接的 Gateway 版本与更新偏好，不访问发布源。 */
   getSystemSettings(signal?: AbortSignal): Promise<SystemSettings> {
     return this.request('/v1/system/settings', { signal })
+  }
+
+  /** 重新执行实例级沙盒隔离自检并热刷新服务端状态摘要；需持有 system:manage 权限。 */
+  async probeSandboxCapabilities(signal?: AbortSignal): Promise<SandboxCapabilitySummary> {
+    return (await this.request<{ sandbox: SandboxCapabilitySummary }>('/v1/system/sandbox/probe', {
+      method: 'POST',
+      body: JSON.stringify({}),
+      signal,
+      cache: 'no-store',
+    })).sandbox
   }
 
   /** 查询网络访问的已保存值、当前监听与已生效的对外地址。 */

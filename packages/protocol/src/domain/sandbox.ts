@@ -160,13 +160,21 @@ export interface SandboxEffectiveLimits {
   mcpFileDeliveryThresholdBytes: number
 }
 
+/** 自检通过后上报的沙盒 Python 运行时非敏感摘要（不含宿主机路径）。 */
+export interface SandboxRuntimeInfo {
+  /** 预装 Python 版本号（例如 3.12.3）。 */
+  pythonVersion: string
+  /** 已探测到的常用预装数据分析库名称列表。 */
+  packages: readonly string[]
+}
+
 /** 宿主 keiko.json 顶层 sandbox 配置；所有数值字段均可选，缺省按当前运行环境自动推导。 */
 export interface SandboxSettings {
-  /** 是否显式启用 Linux 本地沙盒；默认 false。 */
+  /** 是否启用 Linux 本地沙盒；在 Linux x86_64 上默认 true（启动自动隔离自检），仅显式设为 false 时关闭。 */
   enabled?: boolean
-  /** 显式指定 bwrap 可执行文件绝对路径；省略时默认 /usr/bin/bwrap。 */
+  /** 显式指定 bwrap 可执行文件绝对路径；省略时自动在 PATH 及 /usr/bin、/usr/local/bin 查找。 */
   bwrapPath?: string
-  /** 显式指定只读 Python 解释器绝对路径；省略时默认 /usr/bin/python3。 */
+  /** 显式指定只读 Python 解释器绝对路径；省略时自动在 PATH 及 /usr/bin、/usr/local/bin 查找。 */
   pythonPath?: string
   maxConcurrentExecutions?: number
   maxResidentInterpreters?: number
@@ -189,6 +197,7 @@ export interface SandboxCapabilitySummary {
   reasonCode?: SandboxCapabilityReasonCode
   message?: string
   effectiveLimits?: SandboxEffectiveLimits
+  runtime?: SandboxRuntimeInfo
   checkedAt: string
 }
 

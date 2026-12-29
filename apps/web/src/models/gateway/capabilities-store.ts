@@ -124,7 +124,7 @@ export function resolveSandboxSelectionState(state: GatewayCapabilitiesState): S
     : state.sandbox.platform === 'win32'
       ? '沙盒仅支持 Linux，当前服务运行在 Windows。'
       : state.sandbox.status === 'disabled'
-        ? '当前 Linux 服务尚未启用本地沙盒，请在服务端配置 sandbox.enabled=true 后重启。'
+        ? '沙盒模式已在服务端配置中显式关闭（sandbox.enabled = false）。'
         : '当前服务端沙盒隔离自检未通过，暂不可启用沙盒。'
   return {
     selectable: false,

@@ -16,6 +16,8 @@ export interface SandboxCapabilityPort {
   getEffectiveLimits(): SandboxEffectiveLimits
   /** 保存沙盒配置或发起沙盒执行前复核能力；不可用时抛出带稳定原因码的错误。 */
   assertAvailable(): void
+  /** 重新执行实例级沙盒自检并热刷新缓存摘要；非 Linux 或显式关闭时直接返回当前结果。 */
+  reprobe?(): Promise<SandboxCapabilitySummary>
 }
 
 /** MCP 大结果与沙盒产物暂存端口（在存储锁外落同盘 .staging，由上层同事务发布）。 */

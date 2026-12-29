@@ -9,6 +9,7 @@ import { useStore } from 'zustand'
 import {
   listProjects,
   createProject,
+  createSession,
   getGatewayHomeDirectory,
   getGatewayStatus,
   listAgents,
@@ -739,6 +740,65 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     (currentSession.executionMode ?? 'host') !== (effectiveAgent.executionMode ?? 'host'),
   )
   const sandboxUnavailableForRun = isSandboxMode && !sandboxState.selectable
+  const ensuringSandboxSessionRef = useRef<Promise<string | null> | null>(null)
+
+  /** 新对话草稿态首次上传数据文件时，先创建该沙盒智能体会话并迁移输入草稿，再上传文件。 */
+  const handleEnsureSandboxSession = useCallback(async (): Promise<string | null> => {
+    if (currentSession) return currentSession.id
+    if (ensuringSandboxSessionRef.current) return ensuringSandboxSessionRef.current
+    if (!effectiveAgentId || effectiveAgent?.executionMode !== 'sandbox' || !canWriteChat || !isGatewayHealthy || sandboxUnavailableForRun) {
+      toast.error(sandboxUnavailableForRun ? sandboxState.reason : '当前暂不可创建沙盒会话')
+      return null
+    }
+    const task = (async (): Promise<string | null> => {
+      try {
+        const created = await createSession({
+          agentId: effectiveAgentId,
+          mode: 'normal',
+          permissionMode: effectiveDraftPermissionMode,
+          modelId: effectiveModelId ?? null,
+          thinkingLevel: effectiveThinkingLevel ?? null,
+        })
+        if (!alive.current) return null
+        if ((created.executionMode ?? 'host') !== 'sandbox') {
+          toast.error('新建会话的执行模式与所选智能体预期不一致，已取消上传，请刷新页面后重试。')
+          return null
+        }
+        const nextDraftKey = `session:${created.id}`
+        appStore.getState().addSession(created)
+        promptDraftStore.getState().moveDraft(promptDraftKey, nextDraftKey)
+        setPromotedDraftSessionId(created.id)
+        setSessionCapabilities((current) => ({
+          ...current,
+          [created.id]: { canStartRun: true },
+        }))
+        navigate(`/sessions/${encodeURIComponent(created.id)}`)
+        return created.id
+      } catch (failure) {
+        if (alive.current) {
+          toast.error(`创建沙盒会话失败：${failure instanceof Error ? failure.message : String(failure)}`)
+        }
+        return null
+      }
+    })().finally(() => {
+      ensuringSandboxSessionRef.current = null
+    })
+    ensuringSandboxSessionRef.current = task
+    return task
+  }, [
+    currentSession,
+    effectiveAgentId,
+    effectiveAgent?.executionMode,
+    canWriteChat,
+    isGatewayHealthy,
+    sandboxUnavailableForRun,
+    sandboxState.reason,
+    effectiveDraftPermissionMode,
+    effectiveModelId,
+    effectiveThinkingLevel,
+    promptDraftKey,
+    navigate,
+  ])
 
   const submission = useConversationSubmission({
     draftKey: promptDraftKey,
@@ -1340,11 +1400,14 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   <div hidden={Boolean(pendingQuestion)}>
     <SessionTodoList key={`todos:${timelineKey}`} sessionId={currentSession?.id ?? null} pendingInput={submission.pending} />
   </div>
-  {currentSession && currentSession.executionMode === 'sandbox' && (
+  {isSandboxMode && (currentSession || (!sessionId && effectiveAgent?.executionMode === 'sandbox')) && (
     <SandboxFilesBar
-      sessionId={currentSession.id}
-      canUpload={canWriteChat && isGatewayHealthy && !currentSessionExpired && !sandboxUnavailableForRun && !sandboxModeMismatched && Boolean(currentSessionCapabilities?.canStartRun)}
+      sessionId={currentSession?.id ?? null}
+      canUpload={currentSession
+        ? (canWriteChat && isGatewayHealthy && !currentSessionExpired && !sandboxUnavailableForRun && !sandboxModeMismatched && Boolean(currentSessionCapabilities?.canStartRun))
+        : (canWriteChat && isGatewayHealthy && !sandboxUnavailableForRun && Boolean(effectiveAgentId) && !submission.pending)}
       isGatewayHealthy={isGatewayHealthy}
+      onEnsureSession={!currentSession ? handleEnsureSandboxSession : undefined}
     />
   )}
 

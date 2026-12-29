@@ -38,6 +38,7 @@ import type {
   Run,
   RunEvent,
   RunHandle,
+  SandboxCapabilitySummary,
   Session,
   SessionKey,
   VaultApprovalInput,
@@ -699,6 +700,21 @@ export function downloadSessionFile(sessionId: string, fileId: string, signal?: 
 /** 读取 Gateway 版本与持久化更新偏好，不访问发布源。 */
 export function getSystemSettings(signal?: AbortSignal): Promise<SystemSettings> {
   return gatewayClient.getSystemSettings(signal)
+}
+
+/** 重新执行服务端本地沙盒隔离自检，并热更新全页共享的沙盒能力状态。 */
+export async function probeSandboxCapabilities(signal?: AbortSignal): Promise<SandboxCapabilitySummary> {
+  const sandbox = await gatewayClient.probeSandboxCapabilities(signal)
+  gatewayCapabilitiesStore.setState((current) => ({
+    ...current,
+    phase: 'ready',
+    error: null,
+    platform: sandbox.platform,
+    sandbox,
+    sandboxDeclared: true,
+  }))
+  void gatewayClient.status(signal).then(rememberGatewayStatus).catch(() => undefined)
+  return sandbox
 }
 
 /** 获取当前连接实例的网络访问设置。 */
