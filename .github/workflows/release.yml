@@ -253,8 +253,8 @@ jobs:
     name: Build Desktop (macOS)
     needs: build-core
     if: github.event_name == 'push' || inputs.build_desktop == true
-    # 固定 Apple Silicon 运行器标签，避免 macos-latest 高峰队列拥堵。
-    runs-on: macos-15
+    # 固定 macOS 26 Apple Silicon 镜像，不随 macos-latest 自动切换系统版本。
+    runs-on: macos-26
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
