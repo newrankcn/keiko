@@ -36,6 +36,24 @@ function runTool(name: string, input: unknown, overrides?: Partial<ToolContext>)
   return tools.get(name)!.execute(input, context(overrides))
 }
 
+describe('read 分页', () => {
+  it('越界偏移给出总行数和纠正方式，有效偏移仍能读到最后一页', async () => {
+    const name = 'source.ts'
+    const lines = Array.from({ length: 1296 }, (_, index) => `line ${index + 1}`)
+    fs.writeFileSync(path.join(cwd, name), lines.join('\n'))
+
+    await expect(runTool('read', { path: name, offset: 3700 })).rejects.toMatchObject({
+      code: 'TOOL_ARGUMENT_INVALID',
+      message: expect.stringMatching(/^Offset 3700 is beyond end of file \(1296 lines total\)\..*omit offset to read from line 1\./),
+    })
+    const page = await runTool('read', { path: name, offset: 1295, limit: 1 })
+    expect(page.output).toContain('Use offset=1296 to continue.')
+    expect(await runTool('read', { path: name, offset: 1296, limit: 1 })).toMatchObject({
+      status: 'succeeded', output: 'line 1296',
+    })
+  })
+})
+
 describe('文件工具使用已授权的原始路径', () => {
   it('保留前导 @ 和 Unicode 空格，读写与差异均指向同一文件', async () => {
     const name = '@会議　メモ.md'
@@ -108,6 +126,9 @@ describe('文件工具使用已授权的原始路径', () => {
       isPublishedSkillPath: (target: string) => target === root || target.startsWith(root + path.sep),
     } satisfies Partial<ToolContext>
     expect((await runTool('read', { path: path.join(root, entry) }, overrides)).output).toBe(body)
+    await expect(runTool('read', { path: path.join(root, entry), offset: 2 }, overrides)).rejects.toMatchObject({
+      code: 'TOOL_ARGUMENT_INVALID',
+    })
     expect((await runTool('ls', { path: root }, overrides)).output).toBe(entry)
     expect((await runTool('find', { path: root, pattern: '*.md' }, overrides)).output).toBe(entry)
     await expect(runTool('read', { path: path.join(root, 'manifest.json') }, overrides)).rejects.toMatchObject({ code: 'PATH_FORBIDDEN' })

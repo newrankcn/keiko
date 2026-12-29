@@ -10,7 +10,7 @@
 - **低内存托盘保活**：默认点击窗口关闭按钮销毁 `BrowserWindow` 释放渲染进程内存，保留托盘/菜单栏与后台 Gateway；再次点击托盘/Dock/全局快捷键时重建窗口并自动重连。显式点击“退出 Keiko”才执行优雅停机。
 - **标准目录与环境隔离**：
   - 正式版（`production`）：业务数据位于标准 `~/.keiko`（端口 `16369`），Electron 界面配置位于 `Keiko` `userData`。
-  - 本地开发（`pnpm dev:desktop`）：业务数据位于标准 `~/.keiko-dev`（端口 `16370`，与 `pnpm dev` 一致），Electron 界面配置位于 `Keiko-Dev` `userData`。两者使用独立单实例锁，可同时运行。
+  - 本地开发（`pnpm dev:desktop`）：业务数据位于标准 `~/.keiko-dev`（端口 `16370`，与 `pnpm dev` 一致），Electron 界面配置位于 `Keiko-Dev` `userData`，并采用琥珀橙 `DEV` 专属应用与托盘图标，与正式版并行运行时可一眼区分。两者使用独立单实例锁，可同时运行。
 
 ## 本地开发（无热重载打扰）
 

@@ -21,6 +21,7 @@ import {
   type FindOperations,
   type LsOperations,
   type ReadOperations,
+  type ReadToolOptions,
 } from '@earendil-works/pi-coding-agent'
 import { executeTrackedFileTool, getToolFileChange } from './file-change-tracking.js'
 import { createLocalEditDefinition } from './edit-tool.js'
@@ -41,7 +42,7 @@ const factories: ReadonlyArray<{
   {
     effect: 'read',
     create: createKeikoReadDefinition,
-    description: `Read text or images (jpg, png, gif, webp, bmp). Text limit: ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB; follow the returned offset to continue.`,
+    description: `Read text or images (jpg, png, gif, webp, bmp). Text limit: ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB; use the continuation offset returned for the same file.`,
     promptSnippet: 'Read files or images',
   },
   {
@@ -104,27 +105,41 @@ function createKeikoEditDefinition(cwd: string): ReturnType<typeof createLocalEd
   }
 }
 
-/** 保留 Pi 原生读取定义，仅补充读取指引与参数说明。 */
-function createKeikoReadDefinition(cwd: string): ReturnType<typeof createReadToolDefinition> {
-  const definition = createReadToolDefinition(cwd)
+/** 保留 Pi 原生读取和返回类型，为越界偏移补充可纠正的参数错误。 */
+function createKeikoReadDefinition(cwd: string, options?: ReadToolOptions): ReturnType<typeof createReadToolDefinition> {
+  const definition = createReadToolDefinition(cwd, options)
   return {
     ...definition,
     promptGuidelines: [
       ...(definition.promptGuidelines ?? []),
       'Read complete relevant sections and reuse valid content. Reread after changes, truncation, context loss, missing sections or conflicting evidence.',
-      'For unknown ranges, omit offset or use 1. Later offsets need current-file read/search results or explicit line references; never guess.',
+      'For read, omit offset if the target line is unknown. Use line numbers verified for the same file, not offsets from another file.',
+      'For read pagination, use the exact continuation offset returned for that file. If none is shown, do not guess another page from the limit.',
     ],
     parameters: {
       ...definition.parameters,
       properties: {
         ...definition.parameters.properties,
         offset: Type.With(definition.parameters.properties.offset, {
-          description: 'Start line (1-based; default: 1). Omit for unknown ranges.',
+          description: 'Start line (1-based; default: 1). Use a line number verified for this file or omit when unknown.',
         }),
         limit: Type.With(definition.parameters.properties.limit, {
           description: 'Max lines (optional; defaults to the output limit).',
         }),
       },
+    },
+    async execute(...args) {
+      try {
+        return await definition.execute(...args)
+      } catch (error) {
+        // Pi 的越界异常没有错误码，只匹配本次 offset 对应的原生诊断，不转换其他错误。
+        const offset = args[1]?.offset
+        if (offset !== undefined && error instanceof Error && (error as NodeJS.ErrnoException).code === undefined &&
+            /^Offset (\S+) is beyond end of file \([1-9]\d* lines total\)$/.exec(error.message)?.[1] === String(offset)) {
+          throw toolError('TOOL_ARGUMENT_INVALID', `${error.message}. Verify the file path and target line with grep, or omit offset to read from line 1.`)
+        }
+        throw error
+      }
     },
   }
 }
@@ -322,7 +337,7 @@ export class PiBuiltinTool implements Tool {
     }
     const resource = target ? findSkillResource(context, target)?.resource : undefined
     if (target && this.definition.name === 'read') {
-      return createReadToolDefinition(cwd, {
+      return createKeikoReadDefinition(cwd, {
         operations: resource ? createSkillReadOperations(resource, target) : createExactReadOperations(target),
       })
     }

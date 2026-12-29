@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { Menu, nativeImage, nativeTheme, shell, Tray } from 'electron'
+import { resolveTrayIconSpec } from './desktop-icons.js'
 import type { DesktopRuntimeEnvironment } from './env.js'
 import type { GatewaySupervisor, GatewaySupervisorSnapshot } from './gateway-supervisor.js'
 import type { DesktopNotificationSummary } from './notifications.js'
@@ -9,8 +10,8 @@ import type { MainWindowManager } from './window-manager.js'
 
 /**
  * 跨平台系统托盘 / macOS 菜单栏管理器：
- * - macOS 使用模板图自动适配深浅色菜单栏；
- * - Windows 监听系统主题切换自动更换黑白托盘图标；
+ * - 正式态：macOS 使用模板图自动适配深浅色菜单栏，Windows 监听系统主题切换黑白托盘图标；
+ * - 开发态（`pnpm dev:desktop`）：使用琥珀橙专属托盘图标与正式版区分，避免并行运行时难以辨识；
  * - 提供打开主窗口、在系统浏览器打开控制台、未读/待处理提醒入口、检查更新、打开数据/日志目录与安全退出。
  */
 export class DesktopTrayManager {
@@ -166,13 +167,25 @@ export class DesktopTrayManager {
   }
 
   private createTrayIcon(): Electron.NativeImage {
-    if (process.platform === 'darwin') {
-      const icon = nativeImage.createFromPath(path.join(this.runtimeEnv.assetsDirectory, 'macos', 'TrayIcon.png'))
-      icon.setTemplateImage(true)
+    const spec = resolveTrayIconSpec(this.runtimeEnv, {
+      platform: process.platform,
+      shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
+    })
+    const icon = nativeImage.createFromPath(spec.path)
+    if (!icon.isEmpty()) {
+      if (process.platform === 'darwin') {
+        icon.setTemplateImage(spec.templateImage)
+      }
       return icon
     }
-    const filename = nativeTheme.shouldUseDarkColors ? 'TrayIconLight.ico' : 'TrayIcon.ico'
-    return nativeImage.createFromPath(path.join(this.runtimeEnv.assetsDirectory, 'windows', filename))
+    if (spec.fallbackPath) {
+      const fallback = nativeImage.createFromPath(spec.fallbackPath)
+      if (process.platform === 'darwin') {
+        fallback.setTemplateImage(spec.fallbackTemplateImage ?? true)
+      }
+      return fallback
+    }
+    return icon
   }
 }
 

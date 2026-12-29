@@ -41,37 +41,68 @@ function svgEl(tag: string, attrs: Record<string, string>, children: SVGElement[
   return node
 }
 
-/** 以安全 DOM API 构造同源破冰一鳍品牌图标，遵守壳层页面严格 CSP。 */
-function createBrandBadge(): SVGSVGElement {
+/** 以安全 DOM API 构造同源破冰一鳍品牌图标，开发态切换为琥珀橙配色以与正式版区分，遵守壳层页面严格 CSP。 */
+function createBrandBadge(isDev = false): SVGSVGElement {
+  const skyStops = isDev
+    ? [
+        svgEl('stop', { offset: '0%', 'stop-color': '#F98418' }),
+        svgEl('stop', { offset: '52%', 'stop-color': '#E8580C' }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#A6300A' }),
+      ]
+    : [
+        svgEl('stop', { offset: '0%', 'stop-color': '#222C36' }),
+        svgEl('stop', { offset: '56%', 'stop-color': '#111A21' }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#080B10' }),
+      ]
+  const waterStops = isDev
+    ? [
+        svgEl('stop', { offset: '0%', 'stop-color': '#FB923C', 'stop-opacity': '0.46' }),
+        svgEl('stop', { offset: '48%', 'stop-color': '#C2410C', 'stop-opacity': '0.2' }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#160903', 'stop-opacity': '0' }),
+      ]
+    : [
+        svgEl('stop', { offset: '0%', 'stop-color': '#38BDF8', 'stop-opacity': '0.42' }),
+        svgEl('stop', { offset: '48%', 'stop-color': '#305366', 'stop-opacity': '0.18' }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#090C11', 'stop-opacity': '0' }),
+      ]
+  const reflStops = isDev
+    ? [
+        svgEl('stop', { offset: '0%', 'stop-color': '#FDBA74', 'stop-opacity': '0.42' }),
+        svgEl('stop', { offset: '48%', 'stop-color': '#C2410C', 'stop-opacity': '0.18' }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#160903', 'stop-opacity': '0' }),
+      ]
+    : [
+        svgEl('stop', { offset: '0%', 'stop-color': '#8FD8F8', 'stop-opacity': '0.46' }),
+        svgEl('stop', { offset: '48%', 'stop-color': '#305366', 'stop-opacity': '0.2' }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#090C11', 'stop-opacity': '0' }),
+      ]
+  const lineStops = isDev
+    ? [
+        svgEl('stop', { offset: '0%', 'stop-color': '#FDBA74', 'stop-opacity': '0' }),
+        svgEl('stop', { offset: '18%', 'stop-color': '#FED7AA', 'stop-opacity': '0.72' }),
+        svgEl('stop', { offset: '50%', 'stop-color': '#FFFFFF' }),
+        svgEl('stop', { offset: '82%', 'stop-color': '#FED7AA', 'stop-opacity': '0.72' }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#FDBA74', 'stop-opacity': '0' }),
+      ]
+    : [
+        svgEl('stop', { offset: '0%', 'stop-color': '#7DD3FC', 'stop-opacity': '0' }),
+        svgEl('stop', { offset: '18%', 'stop-color': '#B8D4E3', 'stop-opacity': '0.62' }),
+        svgEl('stop', { offset: '50%', 'stop-color': '#FFFFFF' }),
+        svgEl('stop', { offset: '82%', 'stop-color': '#B8D4E3', 'stop-opacity': '0.62' }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#7DD3FC', 'stop-opacity': '0' }),
+      ]
+
   const defs = svgEl('defs', {}, [
-    svgEl('radialGradient', { id: 'ksSky', cx: '50%', cy: '14%', r: '84%' }, [
-      svgEl('stop', { offset: '0%', 'stop-color': '#222C36' }),
-      svgEl('stop', { offset: '56%', 'stop-color': '#111A21' }),
-      svgEl('stop', { offset: '100%', 'stop-color': '#080B10' }),
-    ]),
-    svgEl('radialGradient', { id: 'ksWater', cx: '50%', cy: '0%', r: '58%' }, [
-      svgEl('stop', { offset: '0%', 'stop-color': '#38BDF8', 'stop-opacity': '0.42' }),
-      svgEl('stop', { offset: '48%', 'stop-color': '#305366', 'stop-opacity': '0.18' }),
-      svgEl('stop', { offset: '100%', 'stop-color': '#090C11', 'stop-opacity': '0' }),
-    ]),
-    svgEl('linearGradient', { id: 'ksRefl', gradientUnits: 'userSpaceOnUse', x1: '512', y1: '772', x2: '512', y2: '210' }, [
-      svgEl('stop', { offset: '0%', 'stop-color': '#8FD8F8', 'stop-opacity': '0.46' }),
-      svgEl('stop', { offset: '48%', 'stop-color': '#305366', 'stop-opacity': '0.2' }),
-      svgEl('stop', { offset: '100%', 'stop-color': '#090C11', 'stop-opacity': '0' }),
-    ]),
-    svgEl('linearGradient', { id: 'ksLine', x1: '0%', y1: '0%', x2: '100%', y2: '0%' }, [
-      svgEl('stop', { offset: '0%', 'stop-color': '#7DD3FC', 'stop-opacity': '0' }),
-      svgEl('stop', { offset: '18%', 'stop-color': '#B8D4E3', 'stop-opacity': '0.62' }),
-      svgEl('stop', { offset: '50%', 'stop-color': '#FFFFFF' }),
-      svgEl('stop', { offset: '82%', 'stop-color': '#B8D4E3', 'stop-opacity': '0.62' }),
-      svgEl('stop', { offset: '100%', 'stop-color': '#7DD3FC', 'stop-opacity': '0' }),
-    ]),
+    svgEl('radialGradient', { id: 'ksSky', cx: '50%', cy: '14%', r: '84%' }, skyStops),
+    svgEl('radialGradient', { id: 'ksWater', cx: '50%', cy: '0%', r: '58%' }, waterStops),
+    svgEl('linearGradient', { id: 'ksRefl', gradientUnits: 'userSpaceOnUse', x1: '512', y1: '772', x2: '512', y2: '210' }, reflStops),
+    svgEl('linearGradient', { id: 'ksLine', x1: '0%', y1: '0%', x2: '100%', y2: '0%' }, lineStops),
   ])
 
   return svgEl('svg', { class: 'brand-mark', viewBox: '0 0 1024 1024', 'aria-hidden': 'true' }, [
     defs,
     svgEl('rect', { width: '1024', height: '1024', fill: 'url(#ksSky)' }),
-    svgEl('rect', { y: '772', width: '1024', height: '252', fill: '#070A0F' }),
+    svgEl('rect', { y: '772', width: '1024', height: '252', fill: isDev ? '#1D0C04' : '#070A0F' }),
     svgEl('ellipse', { cx: '512', cy: '780', rx: '380', ry: '165', fill: 'url(#ksWater)' }),
     svgEl('g', { transform: 'translate(0 1251) scale(1 -0.62)' }, [
       svgEl('path', { d: KEIKO_FIN_PATH, fill: 'url(#ksRefl)' }),
@@ -99,13 +130,14 @@ function el<K extends keyof HTMLElementTagNameMap>(
 
 function render(status: ShellStatus): void {
   root.replaceChildren()
+  const isDev = status.environment === 'development'
   const header = el('div', { className: 'header' }, [
     el('div', { className: 'brand' }, [
-      createBrandBadge(),
+      createBrandBadge(isDev),
       el('h1', {}, [status.title ?? status.appDisplayName]),
     ]),
     el('span', { className: 'badge' }, [
-      status.environment === 'development' ? `DEV · v${status.appVersion}` : `v${status.appVersion}`,
+      isDev ? `DEV · v${status.appVersion}` : `v${status.appVersion}`,
     ]),
   ])
   root.append(header)

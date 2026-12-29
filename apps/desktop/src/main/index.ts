@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { app, nativeImage, safeStorage } from 'electron'
 import type { KeikoDesktopPreferences } from '@keiko/protocol/gateway'
+import { resolveMacDockIconPath } from './desktop-icons.js'
 import { resolveDesktopEnvironment } from './env.js'
 import { GatewaySupervisor } from './gateway-supervisor.js'
 import { registerDesktopIpc } from './ipc.js'
@@ -88,11 +89,14 @@ function bootstrapDesktopApp(): void {
   })
 
   void app.whenReady().then(async () => {
-    // 非打包开发态主动设置 macOS Dock 图标，避免显示 Electron 默认占位图。
+    // 非打包开发态主动设置 macOS Dock 图标，使用开发态专属图标与正式版区分，避免显示 Electron 默认占位图或与正式版混淆。
     if (process.platform === 'darwin' && !runtimeEnv.isPackaged && app.dock) {
-      const dockIcon = nativeImage.createFromPath(
-        path.join(runtimeEnv.assetsDirectory, 'macos', 'Keiko.iconset', 'icon_512x512.png'),
-      )
+      let dockIcon = nativeImage.createFromPath(resolveMacDockIconPath(runtimeEnv))
+      if (dockIcon.isEmpty()) {
+        dockIcon = nativeImage.createFromPath(
+          resolveMacDockIconPath({ assetsDirectory: runtimeEnv.assetsDirectory, environment: 'production' }),
+        )
+      }
       if (!dockIcon.isEmpty()) {
         app.dock.setIcon(dockIcon)
       }

@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { BrowserWindow, nativeTheme, screen, shell } from 'electron'
+import { resolveWindowsAppIconPath } from './desktop-icons.js'
 import type { DesktopRuntimeEnvironment } from './env.js'
 import type { GatewaySupervisor } from './gateway-supervisor.js'
 import { isAllowedGatewayNavigation, isAllowedShellNavigation, isSafeExternalUrl } from './navigation-guard.js'
@@ -90,7 +91,7 @@ export class MainWindowManager {
       ...(isMac ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 18 } } : {}),
       ...(isWin
         ? {
-            icon: path.join(this.runtimeEnv.assetsDirectory, 'windows', 'Keiko.ico'),
+            icon: resolveWindowsAppIconPath(this.runtimeEnv),
             titleBarStyle: 'hidden',
             titleBarOverlay: this.windowsOverlayOptions(),
           }
