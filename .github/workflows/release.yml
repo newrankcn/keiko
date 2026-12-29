@@ -253,8 +253,8 @@ jobs:
     name: Build Desktop (macOS)
     needs: build-core
     if: github.event_name == 'push' || inputs.build_desktop == true
-    # 固定 Apple Silicon 运行器标签，避免 macos-latest 高峰队列拥堵。
-    runs-on: macos-15
+    # Intel Runner 仅用于交叉打包验证，桌面产物目标仍为 darwin-arm64。
+    runs-on: macos-26-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
