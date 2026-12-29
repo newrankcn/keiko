@@ -21,7 +21,7 @@ afterEach(() => {
 })
 
 describe('Automation DB migrations and 30-day long-session scale', () => {
-  it('initializes fresh global DB to user_version 8 while keeping agent DB unchanged at user_version 7', () => {
+  it('initializes fresh global DB to user_version 8 while keeping agent DB at current user_version 8', () => {
     const globalDb = new Database(':memory:')
     const agentDb = new Database(':memory:')
     dbs.push(globalDb, agentDb)
@@ -30,7 +30,7 @@ describe('Automation DB migrations and 30-day long-session scale', () => {
     migrateStorage(agentDb, 'agent')
 
     expect(globalDb.pragma('user_version', { simple: true })).toBe(8)
-    expect(agentDb.pragma('user_version', { simple: true })).toBe(7)
+    expect(agentDb.pragma('user_version', { simple: true })).toBe(8)
     expect(globalDb.pragma('foreign_key_check')).toEqual([])
     expect(globalDb.pragma('integrity_check')).toEqual([{ integrity_check: 'ok' }])
 

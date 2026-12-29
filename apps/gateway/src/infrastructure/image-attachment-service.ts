@@ -302,7 +302,7 @@ export class ImageAttachmentService implements ImageAttachmentPort, SessionAttac
       const db = this.databases.getDatabase(agentId)
       const after = this.maintenanceAfter.get(agentId)
       const limit = remaining
-      const rows = db.prepare("SELECT * FROM attachments WHERE state <> 'ready' AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id LIMIT ?")
+      const rows = db.prepare("SELECT * FROM attachments WHERE id LIKE 'img_%' AND state <> 'ready' AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id LIMIT ?")
         .all(after?.createdAt ?? '', after?.createdAt ?? '', after?.id ?? '', limit) as AttachmentRow[]
       remaining -= rows.length
       const last = rows.at(-1)

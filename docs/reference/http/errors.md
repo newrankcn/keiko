@@ -85,6 +85,7 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 52500–52599 | [工作区终端](#52500) |
 | 52600–52699 | [控制面事件流](#52600) |
 | 52700–52799 | [自动化](#52700) |
+| 52800–52899 | [本地沙盒](#52800) |
 
 <a id="50000"></a>
 
@@ -657,3 +658,17 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 52713 | `AUTOMATION_OPTIMIZE_BUSY` | 429 | 草稿优化正在进行中，请稍候 |
 | 52714 | `AUTOMATION_OPTIMIZE_TIMEOUT` | 504 | 草稿优化超时，请稍后重试 |
 | 52715 | `AUTOMATION_HIGH_FREQUENCY_CONFIRMATION_REQUIRED` | 428 | 高频执行会显著增加模型与存储消耗，请确认后再启用 |
+
+<a id="52800"></a>
+
+## 本地沙盒
+
+| code | 内部标识 | HTTP | 默认说明 |
+| --- | --- | --- | --- |
+| 52801 | `SANDBOX_PLATFORM_UNSUPPORTED` | 400 | 当前服务运行平台不支持沙盒执行模式 |
+| 52802 | `SANDBOX_UNAVAILABLE` | 503 | 沙盒执行环境当前不可用 |
+| 52803 | `SANDBOX_EXECUTION_MODE_MISMATCH` | 409 | 会话执行模式与智能体当前配置不一致，请新建会话 |
+| 52804 | `SANDBOX_AGENT_BUSY` | 409 | 智能体仍有在途任务、渠道绑定或自动化规则，暂不可切换执行模式 |
+| 52805 | `SANDBOX_CAPACITY_EXCEEDED` | 503 | 沙盒计算并发已满，请稍后重试 |
+| 52806 | `SANDBOX_QUOTA_EXCEEDED` | 413 | 会话沙盒文件数量或总容量超出配额 |
+| 52807 | `SANDBOX_FILE_DELIVERY_FAILED` | 500 | 工具结果已返回，但沙盒文件提交失败 |

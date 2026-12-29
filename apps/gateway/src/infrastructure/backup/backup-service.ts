@@ -281,12 +281,13 @@ export class BackupService {
             shouldSkip: (name) => isTransientName(name),
           })
 
-          // agents/ 目录（排除 SQLite 原文件及 WAL/SHM，已用在线快照替代）
+          // agents/ 目录（排除 SQLite 原文件、WAL/SHM 及沙盒未提交暂存目录 .staging）
           await addDirectoryRecursive(tarWriter, this.deps.paths.agentsPath, 'payload/agents', {
             seenPaths,
             signal,
             shouldSkip: (name) =>
               isTransientName(name) ||
+              name === '.staging' ||
               name === 'agent.sqlite' ||
               name === 'agent.sqlite-wal' ||
               name === 'agent.sqlite-shm',

@@ -1,7 +1,9 @@
 import { memo, useState, type ReactNode } from 'react'
+import type { FileAttachment } from '@keiko/protocol/domain'
 import type { ConversationToolView } from '@keiko/protocol/gateway'
-import { AlertTriangle, BookOpen, FilePenLine, FileText, FolderOpen, Globe, Info, ListTodo, Search, SquareTerminal, Wrench } from 'lucide-react'
+import { AlertTriangle, BookOpen, Download, FilePenLine, FileText, FolderOpen, Globe, Info, ListTodo, RefreshCw, Search, SquareTerminal, Wrench } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
+import { toast } from 'sonner'
 import { getToolRisk, presentTool } from '../../models/conversation/tool-presentation.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
 import { CodeBlock } from '../../ui/code-block.js'
@@ -14,6 +16,7 @@ interface ToolExecutionItemProps {
   nestedTools?: readonly ConversationToolView[]
   skillName?: string
   active?: boolean
+  sessionId?: string | null
   children?: ReactNode
 }
 
@@ -21,31 +24,104 @@ const ICONS: Record<ReturnType<typeof presentTool>['icon'], LucideIcon> = {
   file: FileText, edit: FilePenLine, search: Search, folder: FolderOpen, terminal: SquareTerminal, plan: ListTodo, web: Globe, tool: Wrench, skill: BookOpen,
 }
 
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+}
+
+/** 触发带鉴权的 Blob 文件下载，不把 Token 拼入 URL，也不在业务页同源内联渲染 HTML。 */
+export async function triggerAuthenticatedFileDownload(sessionId: string, file: FileAttachment): Promise<void> {
+  const { downloadSessionFile } = await import('../../models/gateway/api.js')
+  const blob = await downloadSessionFile(sessionId, file.id)
+  const url = URL.createObjectURL(blob)
+  try {
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = file.fileName
+    anchor.rel = 'noopener noreferrer'
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+}
+
 /** 紧凑工具记录行；收起态跳过输出与错误详情子树构造，未知副作用始终保留风险提示。 */
-export const ToolExecutionItem = memo(function ToolExecutionItem({ tool, nestedTools = [], skillName, active = false, children }: ToolExecutionItemProps) {
+export const ToolExecutionItem = memo(function ToolExecutionItem({ tool, nestedTools = [], skillName, active = false, sessionId, children }: ToolExecutionItemProps) {
   const [open, setOpen] = useState(false)
+  const [downloadingId, setDownloadingId] = useState<string | null>(null)
+  const currentSessionId = sessionId ?? null
   const presentation = presentTool(tool, active, nestedTools, skillName)
   const ownRisk = getToolRisk([tool])
   const risk = getToolRisk([tool, ...nestedTools])
   const icon = risk === 'unknown' ? AlertTriangle : ICONS[presentation.icon]
   const running = active && (tool.status === 'pending' || tool.status === 'running')
   const isScriptGroup = tool.name === 'codemode' && nestedTools.length > 0
+  const resetNotice = tool.result?.sandboxResetNotice
+  const fileAttachments = (tool.result?.attachments ?? []).filter(
+    (item): item is FileAttachment => 'kind' in item && item.kind === 'file',
+  )
 
-  return <Trace label={presentation.label} icon={icon} description={presentation.target} descriptionTooltip={presentation.targetTooltip} running={running}
-    open={open} onOpenChange={setOpen}
-    tone={risk === 'unknown' ? 'warning' : risk === 'failed' ? 'error' : undefined}
-    contentClassName="space-y-2 px-1.5 pb-1.5 pt-1"
-    trailing={<>
-      {risk === 'unknown' && ownRisk !== 'unknown' && <span className="shrink-0 text-warning">子调用结果未知</span>}
-      {risk === 'failed' && ownRisk !== 'failed' && <span className="shrink-0 text-destructive">有子调用失败</span>}
-      <ToolDuration tool={tool} active={active} />
-    </>}>
-    {open && <>
-      {children && <ScrollFade className="max-h-80 border-l border-border/70 pl-3" contentClassName="space-y-0.5">{children}</ScrollFade>}
-      <ToolExecutionDetails errorCode={presentation.errorCode} output={tool.result?.output} isScriptGroup={isScriptGroup}
-        emptyLabel={isScriptGroup || running || children ? undefined : tool.result ? '（无输出）' : '未记录输出'} />
-    </>}
-  </Trace>
+  const handleDownload = async (file: FileAttachment) => {
+    if (!currentSessionId || downloadingId) return
+    setDownloadingId(file.id)
+    try {
+      await triggerAuthenticatedFileDownload(currentSessionId, file)
+    } catch (error) {
+      toast.error(`下载失败：${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      setDownloadingId(null)
+    }
+  }
+
+  return (
+    <div className="space-y-1">
+      <Trace label={presentation.label} icon={icon} description={presentation.target} descriptionTooltip={presentation.targetTooltip} running={running}
+        open={open} onOpenChange={setOpen}
+        tone={risk === 'unknown' ? 'warning' : risk === 'failed' ? 'error' : undefined}
+        contentClassName="space-y-2 px-1.5 pb-1.5 pt-1"
+        trailing={<>
+          {resetNotice && <span className="shrink-0 text-[11px] text-warning">计算环境已重置</span>}
+          {risk === 'unknown' && ownRisk !== 'unknown' && <span className="shrink-0 text-warning">子调用结果未知</span>}
+          {risk === 'failed' && ownRisk !== 'failed' && <span className="shrink-0 text-destructive">有子调用失败</span>}
+          <ToolDuration tool={tool} active={active} />
+        </>}>
+        {open && <>
+          {children && <ScrollFade className="max-h-80 border-l border-border/70 pl-3" contentClassName="space-y-0.5">{children}</ScrollFade>}
+          <ToolExecutionDetails errorCode={presentation.errorCode} output={tool.result?.output} isScriptGroup={isScriptGroup}
+            emptyLabel={isScriptGroup || running || children ? undefined : tool.result ? '（无输出）' : '未记录输出'} />
+        </>}
+      </Trace>
+
+      {resetNotice && (
+        <div role="status" className="ml-5 flex items-start gap-2 rounded-md border border-warning/35 bg-warning-muted/60 px-2.5 py-1.5 text-[11px] leading-relaxed text-warning">
+          <RefreshCw className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{resetNotice.message}</span>
+        </div>
+      )}
+
+      {fileAttachments.length > 0 && currentSessionId && (
+        <div className="ml-5 flex flex-wrap gap-1.5">
+          {fileAttachments.map((file) => (
+            <button
+              key={file.id}
+              type="button"
+              disabled={downloadingId === file.id}
+              onClick={() => { void handleDownload(file) }}
+              title={`${file.virtualPath} · ${formatByteSize(file.byteSize)}（点击下载）`}
+              className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-secondary/50 px-2 py-1 text-[11px] text-foreground transition-colors hover:border-border-strong hover:bg-secondary disabled:opacity-60"
+            >
+              <Download className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span className="truncate font-medium">{file.fileName}</span>
+              <span className="shrink-0 text-muted-foreground">({formatByteSize(file.byteSize)})</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
 })
 
 /** 语法错误先解释影响与恢复方式；参数校验失败只展示原始输出，避免重复提示。 */

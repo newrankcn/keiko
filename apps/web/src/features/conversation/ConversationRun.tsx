@@ -67,8 +67,8 @@ function useStabilizedToolGroup(input: ToolGroupDisplayInput, resetKey: string):
 }
 
 /** 连续步骤按实际展示的调用归组；正文增量不重新计算未变化的过程组。 */
-const ProcessGroup = memo(function ProcessGroup({ items, allTools, skillReads, active, resetKey }: {
-  items: readonly ConversationProcessItem[]; allTools: readonly ConversationToolView[]; skillReads: ReadonlyMap<string, string>; active: boolean; resetKey: string
+const ProcessGroup = memo(function ProcessGroup({ items, allTools, skillReads, active, resetKey, sessionId }: {
+  items: readonly ConversationProcessItem[]; allTools: readonly ConversationToolView[]; skillReads: ReadonlyMap<string, string>; active: boolean; resetKey: string; sessionId: string
 }) {
   const [open, setOpen] = useState(false)
   const tools = useMemo(() => items.flatMap((item) => item.type === 'tool' ? [item.tool] : []), [items])
@@ -92,7 +92,7 @@ const ProcessGroup = memo(function ProcessGroup({ items, allTools, skillReads, a
   // 成功脚本只有一个子步骤时，与省略包装的历史快照一样展示该行。
   if (items.length === 1 && first?.type === 'tool' && visible.length === 1 && only &&
       (only.toolCallId === first.tool.toolCallId || first.tool.status === 'succeeded' && !live.risk)) {
-    return <ToolExecutionItem tool={only} skillName={skillReads.get(only.toolCallId)} active={active} />
+    return <ToolExecutionItem tool={only} skillName={skillReads.get(only.toolCallId)} active={active} sessionId={sessionId} />
   }
   const immediate = !active ||
     live.risk !== stabilized.risk ||
@@ -122,12 +122,12 @@ const ProcessGroup = memo(function ProcessGroup({ items, allTools, skillReads, a
         return filterVisibleToolCalls(collectToolCalls([item.tool], allTools)).flatMap((tool) => {
           if (renderedCalls.has(tool.toolCallId)) return []
           renderedCalls.add(tool.toolCallId)
-          return <ToolExecutionItem key={tool.toolCallId} tool={tool} skillName={skillReads.get(tool.toolCallId)} active={active} />
+          return <ToolExecutionItem key={tool.toolCallId} tool={tool} skillName={skillReads.get(tool.toolCallId)} active={active} sessionId={sessionId} />
         })
       })}
     </ScrollFade>}
   </Trace>
-}, (previous, next) => previous.active === next.active && previous.resetKey === next.resetKey && previous.allTools === next.allTools &&
+}, (previous, next) => previous.active === next.active && previous.resetKey === next.resetKey && previous.sessionId === next.sessionId && previous.allTools === next.allTools &&
   previous.skillReads.size === next.skillReads.size && [...previous.skillReads].every(([id, name]) => next.skillReads.get(id) === name) &&
   previous.items.length === next.items.length && previous.items.every((item, index) => {
     const other = next.items[index]
@@ -211,7 +211,7 @@ const ConversationRunContent = memo(function ConversationRunContent({ view, onOp
           </div>
         }
         case 'question': return <QuestionSummary key={item.id} question={item.question} />
-        case 'process': return <ProcessGroup key={item.id} resetKey={`${run.sessionId}:${run.id}:${item.id}`} items={item.items} allTools={tools} skillReads={skillReads} active={active} />
+        case 'process': return <ProcessGroup key={item.id} resetKey={`${run.sessionId}:${run.id}:${item.id}`} sessionId={run.sessionId} items={item.items} allTools={tools} skillReads={skillReads} active={active} />
       }
     })}
     {interrupted && <div className="space-y-1">

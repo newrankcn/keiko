@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { AccessMode, ContentReference, CommandSpan, Run, Session, SessionInputSnapshot, SessionMode, ThinkingLevel } from '@keiko/protocol/domain'
+import type { AccessMode, AgentExecutionMode, ContentReference, CommandSpan, Run, Session, SessionInputSnapshot, SessionMode, ThinkingLevel } from '@keiko/protocol/domain'
 import { assertContentReferenceCommand, canSyncWebReply, classifyInput, parseCommandSpans } from '@keiko/protocol/domain'
 import { toast } from 'sonner'
 import { prepareDraftReferences } from '../../models/conversation/content-reference-draft.js'
@@ -16,6 +16,8 @@ interface SubmissionOptions {
   draftKey: string
   session: Session | null
   agentId: string | null
+  /** 预期执行模式（仅用于核对新建会话与目标智能体一致，不作为创建覆盖值发送给服务端）。 */
+  expectedExecutionMode?: AgentExecutionMode
   /** 当前会话或新建草稿选定的模型，提交期间固定为本次选择。 */
   modelId?: string
   thinkingLevel?: ThinkingLevel
@@ -173,12 +175,23 @@ export function useConversationSubmission(options: SubmissionOptions) {
       if (continuedRun && (!target || continuedRun.sessionId !== target.id)) throw new Error('接续对话的会话已变化')
       if (!target) {
         if (!options.agentId) throw new Error('未找到可用的智能体，无法开始任务')
-        const projectId = options.projectId
-        const created = await createSession({ agentId: options.agentId, mode: options.sessionMode, permissionMode: options.permissionMode,
-          modelId: options.modelId ?? null, thinkingLevel: selectedThinkingLevel ?? null,
-          workDirectory: workDirectory === undefined ? options.workDirectory : workDirectory,
-          ...(projectId ? { projectId } : {}) })
+        const expectSandbox = options.expectedExecutionMode === 'sandbox'
+        const projectId = expectSandbox ? null : options.projectId
+        const effectiveDir = expectSandbox ? null : (workDirectory === undefined ? options.workDirectory : workDirectory)
+        // 不传 executionMode 覆盖值，由 Gateway 按目标智能体自动继承并固化；返回后核对一致才启动 Run。
+        const created = await createSession({
+          agentId: options.agentId,
+          mode: expectSandbox ? 'normal' : options.sessionMode,
+          permissionMode: options.permissionMode,
+          modelId: options.modelId ?? null,
+          thinkingLevel: selectedThinkingLevel ?? null,
+          ...(expectSandbox ? {} : { workDirectory: effectiveDir }),
+          ...(projectId ? { projectId } : {}),
+        })
         if (!isCurrent()) return false
+        if (options.expectedExecutionMode && (created.executionMode ?? 'host') !== options.expectedExecutionMode) {
+          throw new Error('新建会话的执行模式与所选智能体预期不一致，已取消发起任务，请刷新页面后重试。')
+        }
         const sessionKey = `session:${created.id}`
         creating.current = true
         try { appStore.getState().addSession(created) } finally { creating.current = false }

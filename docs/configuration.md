@@ -644,6 +644,7 @@ Agent 的 `modelId` 为 `gemini-main/gemini-2.5-flash`。模型 ID 不带 `model
 | `mcpCatalogLimits` | 对象 | MCP 发现和运行期 Catalog 的宿主硬上限；Agent 或远端 Server 不能提高。 |
 | `logging` | 对象 | 日志最低级别与保留策略；级别默认为 `info`。日志写入 `<dataRoot>/logs/keiko.log`，时间戳使用系统本地时区并包含时区偏移。 |
 | `browser` | 对象 | Gateway 主机的浏览器探测、启动和空闲回收设置。见[托管浏览器](#托管浏览器)。 |
+| `sandbox` | 对象 | 本地 Linux 沙盒开关、路径与并发/资源限额覆盖；默认 `enabled: false`，非 Linux 拒绝启用，手工修改需重启 Gateway。见[本地沙盒](#本地沙盒)。 |
 | `session` | 对象 | 私信归并范围和历史自动清理；省略时 dmScope 为 main（不隔离），清理默认开启、保留 30 天。 |
 | `channels` | 对象 | 当前支持的消息渠道配置，目前只有 `wecom`。 |
 | `extensions` | 对象 | 完整 npm 包名到扩展目标配置，默认空；详见 Extension 配置。 |
@@ -666,7 +667,7 @@ Agent 的 `modelId` 为 `gemini-main/gemini-2.5-flash`。模型 ID 不带 `model
 }
 ```
 
-`agents` 中的每一项只读取 `id`、`name`、`modelId`、`workspace`、`accessMode`、`limits`。模型和限额的省略项继承顶层默认值；访问模式默认是 auto，不存在顶层 accessMode。记忆内置常开，顶层或 Agent 项中的 memory 附加字段不起作用。
+`agents` 中的每一项只读取 `id`、`name`、`modelId`、`workspace`、`accessMode`、`executionMode`、`toolCapabilities`、`limits`。模型和限额的省略项继承顶层默认值；访问模式默认是 auto，执行模式默认是 host（仅通过隔离自检的 Linux Gateway 可启用 `sandbox`），不存在顶层 accessMode 或 executionMode。记忆内置常开，但可通过 `toolCapabilities` 细粒度控制是否装配记忆读写、MCP、任务清单或交互式提问工具。
 
 智能体职责和工作规则由 `IDENTITY.md`、`SOUL.md`、`USER.md`、`AGENTS.md` 维护。源码更新需构建并重启 Gateway、更新 Web 资源，已接管执行保留本轮上下文，后续新建或恢复执行读取当前档案。
 
@@ -692,8 +693,30 @@ HTTP 的 `GET /v1/agents/:agentId` 返回与 Agent 摘要相同的有效结构�
 | `name` | 可省略；声明时须为非空字符串。 | 界面显示名称，缺省显示 id。 |
 | `modelId` | 继承顶层 defaultModelId；均未配置时允许启动，任务执行前须选择可用模型。 | 显式配置须为已启用的 providerId/modelId；未绑定时运行时与查询响应返回空字符串。 |
 | `workspace` | 可省略；显式值须为绝对路径或以 ~ 展开后为绝对路径。 | 无项目归属或显式选择 agent 时的默认工作目录，缺省由 Gateway 创建专属目录。 |
-| `accessMode` | auto；仅接受 auto/full。 | Agent 默认工具访问模式；会话 permissionMode 非空时优先，内置记忆仍须遵守本轮工具权限。 |
+| `accessMode` | auto；仅接受 auto/full。 | Agent 默认工具访问模式；会话 permissionMode 非空时优先，沙盒模式下 `full` 仅影响 MCP 审批、绝不解锁宿主工具。 |
+| `executionMode` | `host`；仅接受 `host` / `sandbox`。 | 决定新会话运行在宿主机还是独立断网 Linux 沙盒。新建或从 `host` 切至 `sandbox` 时服务端强制校验沙盒能力；迁移至不支持平台后保留原值并标记不可用，不会静默降级为 `host`。 |
+| `toolCapabilities` | 可选对象（`mcp`、`memoryRead`、`memoryWrite`、`todo`、`question` 布尔值）。 | 按智能体细粒度开关可配置工具组；缺省时 `host` 五项全开，`sandbox` 默认 `{ mcp: true, memoryRead: true, memoryWrite: false, todo: true, question: false }`。沙盒模式下 `sandbox_python` / `sandbox_files` 始终启用，宿主文件/Shell/网络/Vault/Plan/扩展工具由隔离边界硬禁。 |
 | `limits` | 内置默认值 → 顶层 limits → 当前 Agent limits。 | 逐字段覆盖，每次新建和恢复执行时装配到内存。 |
+
+### 本地沙盒
+
+顶层 `sandbox` 配置仅在 Gateway 运行于 Linux `x86_64` 时生效（无 cgroup v2 委派要求），采用 `bwrap`（`--unshare-all --die-with-parent --new-session --clearenv --info-fd --seccomp --size`）+ 纯 TypeScript Linux `x86_64` cBPF seccomp + `rlimit` + 进程组空闲 `SIGSTOP/SIGCONT` 冻结 + PID 命名空间 `SIGKILL` 回收。非 Linux 平台直接报告平台不支持（`SANDBOX_PLATFORM_UNSUPPORTED`），绝不执行 Linux 探测或降级运行宿主脚本。
+
+| 字段 | 默认值 / 校验 | 说明与生效边界 |
+| --- | --- | --- |
+| `sandbox.enabled` | `false`（布尔） | 必须显式设为 `true` 且通过启动期受限探针自检后，才允许新建/切换沙盒智能体及执行沙盒会话；修改需重启 Gateway。 |
+| `sandbox.bwrapPath` | `/usr/bin/bwrap`（绝对路径） | 显式指定 Bubblewrap 可执行路径；不暴露于 `/v1/gateway/status`。 |
+| `sandbox.pythonPath` | `/usr/bin/python3`（绝对路径） | 显式指定预装只读 Python 解释器路径；不开放模型覆盖或运行时装包。 |
+| `sandbox.maxConcurrentExecutions` | 自动推导（1–8） | 同时运行 Python 脚本的并发上限；缺省按有效 CPU 与容器只读内存配额自动计算。 |
+| `sandbox.maxResidentInterpreters` | 自动推导（2–16，且 ≥ 并发上限） | 解释器池最大常驻保活数（含 `SIGSTOP` 冻结的空闲会话进程），超额按 LRU 淘汰空闲项。 |
+| `sandbox.scriptTimeoutMs` | `120000`（5s–600s） | 单次 Python 脚本墙钟超时上限，执行时取与 Agent `toolTimeoutMs` 的较小值。 |
+| `sandbox.idleTtlMs` | `1200000`（20 分钟） | 解释器空闲回收时限；回收后下次执行提示「计算环境已重置，文件仍在」。 |
+| `sandbox.maxLifetimeMs` | `7200000`（2 小时） | 单个解释器最长驻留时长。 |
+| `sandbox.addressSpaceBytes` | `4 GiB`（256 MiB–32 GiB） | 单进程 `RLIMIT_AS` 虚拟地址空间上限（同时固定 BLAS/NumExpr 单线程环境变量）。 |
+| `sandbox.workTmpfsBytes` / `outputsTmpfsBytes` / `tmpTmpfsBytes` | 自动按有效内存分档 | 容器内 `/work`、`/outputs`、`/tmp` 的 `bwrap --size` tmpfs 容量上限。 |
+| `sandbox.mcpFileDeliveryThresholdBytes` | `16384`（16 KiB） | 沙盒模式下 MCP 成功的 `structuredContent` 达到或超过该阈值时，自动脱敏并暂存为本会话 `/inputs/` 只读 JSON 文件，同工具结果事务原子发布。 |
+
+同一沙盒智能体下的不同会话严格隔离 Python 解释器进程、内存变量、`/inputs/` 文件与历史对话召回（`memory_search(sources: ['history'])` 仅限本会话）；沙盒会话不支持项目绑定、宿主目录选择、计划模式、Skill、渠道绑定与自动化规则。全量备份自动纳入已提交的 `sandbox/files/`，跳过未提交的 `sandbox/.staging/`。
 
 每个 Agent 有独立档案目录 `<dataRoot>/agents/<agentId>/`。Gateway 补齐空的 `USER.md`（用户背景）、`IDENTITY.md`（Agent 名称和职责）、`SOUL.md`（性格语气）和 `AGENTS.md`（默认工作约定）。既有小写文件按大小写不敏感规则复用，不覆盖或重命名；多个匹配项、符号链接、非 UTF-8 或单文件超过 64 KiB 均拒绝加载。目录和宿主管理文件的 POSIX 权限为 `0700` / `0600`，当前工作区规则不会被修改权限。
 

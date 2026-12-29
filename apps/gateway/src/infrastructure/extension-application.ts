@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import crypto from 'node:crypto'
 import { normalizeAgentId, parseSessionKey, parseSessionInputPayload, parseQuestionResolution,
   parseImageAttachmentIds, parseContentReferences, parseCommandSpans, isRunTerminalStatus, projectConversationRun, assertRunExecutionSessionBinding,
-  resolveSessionPermissionMode, CHAT_IMAGE_LIMITS, type Session, type AgentConfig } from '@keiko/protocol'
+  resolveSessionPermissionMode, CHAT_IMAGE_LIMITS, isFileAttachmentId, type Session, type AgentConfig } from '@keiko/protocol'
 import { EXTENSION_OPERATIONS, KeikoError, isKeikoError, validateExtensionOperation, readExtensionResult, type ExtensionBusinessApi, type ExtensionOperationRequest,
   type ExtensionPermission, type JsonValue, type ListResult } from '@keiko/protocol/extension/host'
 import { assertJsonValue } from '@keiko/protocol/extension/host'
@@ -10,6 +10,7 @@ import type { ServerDependencies } from '../transport/http/server.js'
 import { resolveDirectoryAccessMode } from '../transport/http/directory-access.js'
 import { principalHasPermission, type AuthPrincipal } from './rbac/auth-service.js'
 import { parseCreateProjectInput, parseProjectUpdate } from './project-input.js'
+import { buildAgentSummaryView } from './agent-configuration-service.js'
 import { updateSessionSettings } from './session-update.js'
 import { createLocalSession } from './session-creation.js'
 import { managementMemoryGuard } from './agent-history-service.js'
@@ -127,7 +128,16 @@ export class ExtensionApplication {
     const run = async (id: string) => required(await store.getRun(id), 'RUN_NOT_FOUND')
     const capabilities = (s: Session) => {
       const parts = parseSessionKey(s.sessionKey)
-      const current = s.status === 'active' && (!s.expiresAt || Date.parse(s.expiresAt) > Date.now()) && parts.kind === 'local'
+      let current = s.status === 'active' && (!s.expiresAt || Date.parse(s.expiresAt) > Date.now()) && parts.kind === 'local'
+      if (current) {
+        const sessionMode = s.executionMode ?? 'host'
+        const targetAgent = resolveAgent(s.agentId)
+        if (targetAgent && (targetAgent.executionMode ?? 'host') !== sessionMode) {
+          current = false
+        } else if (sessionMode === 'sandbox' && d.sandboxCapabilities && !d.sandboxCapabilities.getSummary().available) {
+          current = false
+        }
+      }
       return { canStartRun: current }
     }
     const route = async (s: Session) => ({ session: s, activeRunId: (await store.getActiveRunBySession(s.id))?.id ?? null, capabilities: capabilities(s) })
@@ -209,8 +219,14 @@ export class ExtensionApplication {
     }
     return {
       agents: {
-        list: async () => ({ ...list((d.agents ? [...d.agents.values()] : [d.agentConfig]).filter((a) => !d.agentDeletion?.isDeleting(a.id))
-          .map(({ id, name, modelId, workspace, accessMode }) => ({ id, ...(name ? { name } : {}), modelId, ...(workspace ? { workspace } : {}), accessMode: accessMode ?? 'auto' }))), defaultAgentId: d.agentConfig.id }),
+        list: async () => ({
+          ...list(
+            (d.agents ? [...d.agents.values()] : [d.agentConfig])
+              .filter((a) => !d.agentDeletion?.isDeleting(a.id))
+              .map((a) => buildAgentSummaryView(a, d.sandboxCapabilities)),
+          ),
+          defaultAgentId: d.agentConfig.id,
+        }),
         get: async (id) => required(d.agentConfiguration).get(id),
         create: async (input) => required(d.agentConfiguration).create(input),
         update: async (id, input) => required(d.agentConfiguration).update(id, input),
@@ -259,6 +275,20 @@ export class ExtensionApplication {
             return { ...message, origin }
           }))
           return { items, nextCursor: items.length === limit ? items.at(-1)!.recordId : null }
+        },
+        listFiles: async (id) => {
+          await session(id)
+          return list(await required(d.sandboxFiles).listFiles(id))
+        },
+        uploadFile: async (id, input, options) => {
+          await session(id)
+          return required(d.sandboxFiles).uploadFile({
+            sessionId: id,
+            fileName: input.fileName,
+            mimeType: input.mimeType,
+            bytes: Buffer.from(input.bytes),
+            ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+          })
         },
         inputs: {
           get: (id) => inputs().snapshot(id),
@@ -353,7 +383,14 @@ export class ExtensionApplication {
         download: async (id, planId) => { const result = await required(d.plans).download(id, planId); return { bytes: new TextEncoder().encode(result.content), mimeType: 'text/markdown', fileName: result.fileName } } },
       attachments: { getLimits: async () => CHAT_IMAGE_LIMITS,
         upload: (id, input) => required(d.attachments).upload(id, Buffer.from(input.bytes), input.mimeType, input.fileName),
-        get: async (id, attachmentId) => { const result = await required(d.attachments).content(id, attachmentId); return { bytes: result.bytes, mimeType: result.attachment.mimeType, fileName: result.attachment.fileName } } },
+        get: async (id, attachmentId) => {
+          if (isFileAttachmentId(attachmentId)) {
+            const result = await required(d.sandboxFiles).readFileContent(id, attachmentId)
+            return { bytes: result.bytes, mimeType: result.attachment.mimeType, fileName: result.attachment.fileName }
+          }
+          const result = await required(d.attachments).content(id, attachmentId)
+          return { bytes: result.bytes, mimeType: result.attachment.mimeType, fileName: result.attachment.fileName }
+        } },
       projects: {
         list: async (query) => list(await store.listProjects(query.agentId ? agent(query.agentId).id : undefined)),
         get: async (id) => required(await store.getProject(id), 'PROJECT_NOT_FOUND'),
@@ -378,7 +415,11 @@ export class ExtensionApplication {
         pickDirectory: async (input) => { const result = await pickDirectoryNative(input.prompt); return { path: result.path ?? null, cancelled: result.cancelled ?? !result.path } },
       },
       skills: { list: async (id, input) => {
-        const a = agent(id), mode = await resolveDirectoryAccessMode(a, store, input, directoryAccessOptions(input.permissionMode))
+        const a = agent(id)
+        if ((a.executionMode ?? 'host') === 'sandbox') {
+          return { agentId: a.id, directorySelection: 'agent' as const, skills: [], diagnostics: [] }
+        }
+        const mode = await resolveDirectoryAccessMode(a, store, input, directoryAccessOptions(input.permissionMode))
         const directorySelection = input.directory === undefined ? 'agent' : 'current', directory = input.directory === undefined ? a.workspace : input.directory
         const workingDirectory = directory ? d.workspaceService.resolveWorkingDirectory(directory, mode) : null
         return d.skillCatalog ? { ...await d.skillCatalog.list({ agentId: a.id, workingDirectory }), directorySelection }
@@ -427,8 +468,14 @@ export class ExtensionApplication {
       },
       gateway: {
         getStatus: async () => {
-          const { instanceId, version, state } = required(d.getGatewayStatus)()
-          return { instanceId, version, state }
+          const { instanceId, version, state, platform, sandbox } = required(d.getGatewayStatus)()
+          return {
+            instanceId,
+            version,
+            state,
+            ...(platform ? { platform } : {}),
+            ...(sandbox ? { sandbox } : {}),
+          }
         },
       },
     }

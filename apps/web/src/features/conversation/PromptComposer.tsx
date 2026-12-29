@@ -15,6 +15,7 @@ import { gatewayClient, isInlineCommandsAvailable } from '../../models/gateway/a
 import {
   ArrowUp,
   Bot,
+  Box,
   ChevronDown,
   ClipboardList,
   FolderOpen,
@@ -62,6 +63,8 @@ interface PromptComposerProps {
   queueContent?: React.ReactNode
   replyControl?: React.ReactNode
   directoryDisabled?: boolean
+  /** 沙盒会话/草稿隐藏宿主目录、项目、Git、@文件引用和 Full 提权入口。 */
+  isSandbox?: boolean
   supportsImages?: boolean
   modelSupportsImages?: boolean
   disabled?: boolean
@@ -168,6 +171,7 @@ export function PromptComposer({
   queueContent,
   replyControl,
   directoryDisabled = false,
+  isSandbox = false,
   supportsImages = false,
   modelSupportsImages,
   disabled: composerDisabled = false,
@@ -325,7 +329,9 @@ export function PromptComposer({
     ? disabledReason || '当前状态下不可输入...'
     : isRunning
       ? '补充消息，Enter 排队发送，Shift + Enter 换行…'
-      : '输入消息，/ 选择指令、技能或 MCP，@ 引用文件…'
+      : isSandbox
+        ? '输入数据分析需求，助手将在独立断网沙盒中读取 /inputs/ 并运行 Python…'
+        : '输入消息，/ 选择指令、技能或 MCP，@ 引用文件…'
 
   const accessMode = effectiveAccessMode ?? permissionMode ?? currentAgent?.accessMode ?? 'auto'
   const isFullAccess = accessMode === 'full'
@@ -345,18 +351,18 @@ export function PromptComposer({
       ? rememberedThinkingLevel : getDefaultThinkingLevel(currentModel)
     : undefined
 
-  // 与服务端保持一致：显式路径优先，其次所属项目和 Agent 默认目录。
-  const workingDirectoryPath = workDirectory ?? project?.directory ?? workspace ?? null
+  // 与服务端保持一致：显式路径优先，其次所属项目和 Agent 默认目录；沙盒会话不绑定任何宿主目录。
+  const workingDirectoryPath = isSandbox ? null : (workDirectory ?? project?.directory ?? workspace ?? null)
   const directoryAccess = sessionId ? { sessionId } : { permissionMode }
-  const inputContextKey = JSON.stringify([draftKey, currentAgent?.id, workingDirectoryPath, accessMode])
+  const inputContextKey = JSON.stringify([draftKey, currentAgent?.id, workingDirectoryPath, accessMode, isSandbox])
   const inputMenusDisabled = disabled || submitting || !isGatewayHealthy
   const fileMentions = useFileMentions({
     input, editorRef, agentId: currentAgent?.id, directory: workingDirectoryPath,
-    contextKey: inputContextKey, directoryAccess, disabled: inputMenusDisabled,
+    contextKey: inputContextKey, directoryAccess, disabled: inputMenusDisabled || isSandbox,
   })
   const slashCommands = useSlashCommands({
     input, tags, editorRef, agentId: currentAgent?.id, directory: workingDirectoryPath,
-    contextKey: inputContextKey, directoryAccess, disabled: inputMenusDisabled,
+    contextKey: inputContextKey, directoryAccess, disabled: inputMenusDisabled || isSandbox,
     canStartNewSession: Boolean(onNewSession), hasImages: images.length > 0, hasReferences: references.length > 0,
   })
   const inputMenu = slashCommands.open ? slashCommands : fileMentions
@@ -376,7 +382,7 @@ export function PromptComposer({
   const gitRootPaths = useMemo(() => effectiveWorkspaceRoots.map((root) => root.path), [effectiveWorkspaceRoots])
   const gitRootPathsKey = JSON.stringify(gitRootPaths)
   const gitStatuses = useGitStatuses(
-    currentAgent?.id, gitRootPaths, isGatewayHealthy && gitStatusTargetReady, isRunning, directoryAccess, gitRefreshKey,
+    currentAgent?.id, gitRootPaths, isGatewayHealthy && gitStatusTargetReady && !isSandbox, isRunning, directoryAccess, gitRefreshKey,
   )
   const primaryGitPath = effectiveWorkspaceRoots[0]?.path ?? workingDirectoryPath
   const gitStatus = primaryGitPath && gitStatuses ? (gitStatuses[primaryGitPath] ?? null) : null
@@ -489,69 +495,73 @@ export function PromptComposer({
           <div className={`flex flex-wrap items-center gap-x-1.5 gap-y-2 pb-2.5 ${hasQuestion ? 'mx-3 border-t border-border/60 pt-2.5' : 'px-3 pt-1'}`}>
             {/* 左侧：+ 按钮、访问模式胶囊、智能体胶囊 */}
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-2">
-              {/* 按当前目录选择技能、MCP 或文件夹 */}
-              <PromptAddMenu
-                agentId={currentAgent?.id}
-                directory={workingDirectoryPath}
-                directoryAccess={directoryAccess}
-                contextKey={inputContextKey}
-                disabled={disabled || submitting}
-                directoryDisabled={directoryDisabled || isRunning || hasQuestion}
-                isPickingDirectory={isPickingDirectory}
-                onAddImages={supportsImages ? () => {
-                  if (imageAdditionError) setImageError(imageAdditionError)
-                  else fileInput.current?.click()
-                } : undefined}
-                onSelectSkill={(name, description) => insertTag(`/skill:${name}`, description)}
-                onSelectMcp={(id, description) => insertTag(`/mcp:${id}`, description)}
-                onPickDirectory={onPickDirectory}
-                onSaveProject={workDirectory ? onSaveProject : undefined}
-              />
+              {/* 按当前目录选择技能、MCP 或文件夹；沙盒会话不提供宿主目录/技能入口 */}
+              {!isSandbox && (
+                <PromptAddMenu
+                  agentId={currentAgent?.id}
+                  directory={workingDirectoryPath}
+                  directoryAccess={directoryAccess}
+                  contextKey={inputContextKey}
+                  disabled={disabled || submitting}
+                  directoryDisabled={directoryDisabled || isRunning || hasQuestion}
+                  isPickingDirectory={isPickingDirectory}
+                  onAddImages={supportsImages ? () => {
+                    if (imageAdditionError) setImageError(imageAdditionError)
+                    else fileInput.current?.click()
+                  } : undefined}
+                  onSelectSkill={(name, description) => insertTag(`/skill:${name}`, description)}
+                  onSelectMcp={(id, description) => insertTag(`/mcp:${id}`, description)}
+                  onPickDirectory={onPickDirectory}
+                  onSaveProject={workDirectory ? onSaveProject : undefined}
+                />
+              )}
 
-              {/* 访问模式胶囊 */}
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <div className="relative inline-flex min-w-0 max-w-full items-center">
-                    <Shield className={`h-3.5 w-3.5 absolute left-2.5 pointer-events-none ${isFullAccess ? 'text-destructive' : 'text-foreground/80'}`} />
-                    <select
-                      aria-label="选择权限策略"
-                      value={permissionMode ?? 'inherit'}
-                      disabled={!canSelectPermissionMode || !currentAgent || !onSelectPermissionMode}
-                      onChange={(event) => {
-                        const value = event.target.value
-                        if (value === 'inherit') void onSelectPermissionMode?.(null)
-                        else if (value === 'auto' || value === 'full') void onSelectPermissionMode?.(value)
-                      }}
-                      className={`h-7 min-w-0 max-w-full truncate appearance-none rounded-full border pl-7 pr-6 text-[12px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 cursor-pointer transition-[border-color,background-color,color] duration-150 disabled:opacity-50 disabled:cursor-not-allowed ${
-                        isFullAccess
-                          ? 'border-destructive/35 bg-destructive-muted text-destructive hover:border-destructive/50'
-                          : 'border-border bg-secondary/60 text-foreground/85 hover:border-border-strong hover:bg-secondary'
-                      }`}
-                    >
-                      <option
-                        value="inherit"
-                        disabled={!allowFullAccess && currentAgent?.accessMode === 'full'}
+              {/* 访问模式胶囊；沙盒会话隐藏 Full 提权入口，遵循智能体自身配置 */}
+              {!isSandbox && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <div className="relative inline-flex min-w-0 max-w-full items-center">
+                      <Shield className={`h-3.5 w-3.5 absolute left-2.5 pointer-events-none ${isFullAccess ? 'text-destructive' : 'text-foreground/80'}`} />
+                      <select
+                        aria-label="选择权限策略"
+                        value={permissionMode ?? 'inherit'}
+                        disabled={!canSelectPermissionMode || !currentAgent || !onSelectPermissionMode}
+                        onChange={(event) => {
+                          const value = event.target.value
+                          if (value === 'inherit') void onSelectPermissionMode?.(null)
+                          else if (value === 'auto' || value === 'full') void onSelectPermissionMode?.(value)
+                        }}
+                        className={`h-7 min-w-0 max-w-full truncate appearance-none rounded-full border pl-7 pr-6 text-[12px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 cursor-pointer transition-[border-color,background-color,color] duration-150 disabled:opacity-50 disabled:cursor-not-allowed ${
+                          isFullAccess
+                            ? 'border-destructive/35 bg-destructive-muted text-destructive hover:border-destructive/50'
+                            : 'border-border bg-secondary/60 text-foreground/85 hover:border-border-strong hover:bg-secondary'
+                        }`}
                       >
-                        跟随智能体（{permissionMode == null && effectiveAccessMode ? '本次' : ''}{
-                          (permissionMode == null ? accessMode : currentAgent?.accessMode) === 'full'
-                            ? (allowFullAccess ? '完全访问' : '完全访问・无权限')
-                            : '自动访问'
-                        }）
-                      </option>
-                      <option value="auto">自动访问</option>
-                      <option value="full" disabled={!allowFullAccess}>
-                        {allowFullAccess ? '完全访问' : '完全访问（无权限）'}
-                      </option>
-                    </select>
-                    <ChevronDown className="h-3 w-3 absolute right-2 pointer-events-none opacity-60" />
-                  </div>
-                </TooltipTrigger>
-                <TooltipContent className="text-xs">
-                  {isFullAccess
-                    ? '完全访问：已启用且未禁用的工具自动授权；保存后尚未开始执行的工具操作立即生效'
-                    : '自动访问：按策略请求审批；保存后尚未开始执行的工具操作立即生效'}
-                </TooltipContent>
-              </Tooltip>
+                        <option
+                          value="inherit"
+                          disabled={!allowFullAccess && currentAgent?.accessMode === 'full'}
+                        >
+                          跟随智能体（{permissionMode == null && effectiveAccessMode ? '本次' : ''}{
+                            (permissionMode == null ? accessMode : currentAgent?.accessMode) === 'full'
+                              ? (allowFullAccess ? '完全访问' : '完全访问・无权限')
+                              : '自动访问'
+                          }）
+                        </option>
+                        <option value="auto">自动访问</option>
+                        <option value="full" disabled={!allowFullAccess}>
+                          {allowFullAccess ? '完全访问' : '完全访问（无权限）'}
+                        </option>
+                      </select>
+                      <ChevronDown className="h-3 w-3 absolute right-2 pointer-events-none opacity-60" />
+                    </div>
+                  </TooltipTrigger>
+                  <TooltipContent className="text-xs">
+                    {isFullAccess
+                      ? '完全访问：已启用且未禁用的工具自动授权；保存后尚未开始执行的工具操作立即生效'
+                      : '自动访问：按策略请求审批；保存后尚未开始执行的工具操作立即生效'}
+                  </TooltipContent>
+                </Tooltip>
+              )}
 
               {/* 独立渲染选中项，避免原生选择框按最长选项占宽，同时保留系统菜单。 */}
               <div
@@ -648,7 +658,26 @@ export function PromptComposer({
 
         {/* 卡片下方状态底栏 */}
         <div className="mt-2 px-1 flex items-center justify-between gap-3 text-xs text-muted-foreground select-none">
-          {/* 左侧按项目/目录、工作位置、Git 分支排列。 */}
+          {/* 左侧按项目/目录、工作位置、Git 分支排列；沙盒模式仅展示独立隔离状态。 */}
+          {isSandbox ? (
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="inline-flex h-7 items-center gap-1.5 px-1 text-muted-foreground">
+                <Box className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+                <span>独立断网 Python 沙盒 · 会话文件隔离</span>
+              </span>
+              {!isGatewayHealthy && (
+                <button
+                  type="button"
+                  onClick={onRetryHealthCheck}
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-destructive hover:bg-destructive/5"
+                  title="服务未连接，点击重试"
+                >
+                  <Laptop className="h-4 w-4 shrink-0" />
+                  <span>未连接</span>
+                </button>
+              )}
+            </div>
+          ) : (
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             {/* 项目/工作目录选择器：按当前名称占位，避免长选项撑大项间距。 */}
             <div title={workingDirectoryPath ?? undefined} className="relative -ml-1.5 inline-flex h-7 min-w-0 max-w-[174px] items-center gap-2 rounded-md px-1.5 transition-colors hover:text-foreground focus-within:text-foreground focus-within:ring-2 focus-within:ring-ring/30">
@@ -771,6 +800,7 @@ export function PromptComposer({
               </div>
             )}
           </div>
+          )}
 
           {/* 右侧：首 token 平均与平均速度指标位 */}
           <div className="hidden sm:flex items-center gap-3 shrink-0 text-muted-foreground/85" title="统计基于本会话最近 20 次有效的成功模型请求，跨模型统计">

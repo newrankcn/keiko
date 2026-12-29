@@ -1,15 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { isValidAgentId } from '@keiko/protocol'
+import { isValidAgentId, type AgentExecutionMode, type ResolvedAgentToolCapabilities } from '@keiko/protocol'
 import type { AgentConfigurationView, AgentSummary, ModelProviderView, UpdateAgentConfigurationInput } from '@keiko/protocol/gateway'
 import { Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { createAgent, getAgentConfiguration, updateAgentConfiguration } from '../../models/gateway/api.js'
+import { resolveSandboxSelectionState, useGatewayCapabilities } from '../../models/gateway/capabilities-store.js'
 import { getVersionConflictMessage, isVersionConflictError } from '../../models/gateway/version-conflict.js'
 import { Button } from '../../ui/button.js'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../../ui/dialog.js'
 import { Input } from '../../ui/input.js'
 import { VersionConflictBanner } from '../../ui/version-conflict-banner.js'
+import {
+  AgentToolCapabilitiesChecklist,
+  ExecutionModeRadioGroup,
+  areToolCapabilitiesEqual,
+  toResolvedToolCapabilities,
+} from './AgentExecutionModeControls.js'
 
 type AgentEditor = { mode: 'create' } | { mode: 'edit'; agentId: string }
 
@@ -33,6 +40,13 @@ export function AgentConfigurationDialog({ editor, agents, providers, modelsLoad
   const [workspace, setWorkspace] = useState('')
   const [modelId, setModelId] = useState('')
   const [accessMode, setAccessMode] = useState<'auto' | 'full'>('auto')
+  const [executionMode, setExecutionMode] = useState<AgentExecutionMode>('host')
+  const [toolCapabilities, setToolCapabilities] = useState<ResolvedAgentToolCapabilities>(() =>
+    toResolvedToolCapabilities('host'),
+  )
+  const [toolsCustomized, setToolsCustomized] = useState(false)
+  const gatewayCapabilities = useGatewayCapabilities()
+  const sandboxState = resolveSandboxSelectionState(gatewayCapabilities)
   const [loading, setLoading] = useState(agentId !== null)
   const [loadError, setLoadError] = useState('')
   const [saveError, setSaveError] = useState('')
@@ -66,12 +80,21 @@ export function AgentConfigurationDialog({ editor, agents, providers, modelsLoad
   const modelAvailable = !modelId || enabledProviders.some((provider) =>
     provider.models.some((model) => model.enabled && `${provider.id}/${model.id}` === modelId),
   )
-  const dirty = !initial || name.trim() !== (initial.name ?? '') || workspace.trim() !== (initial.workspace ?? '')
+  const isEditingSandbox = agentId !== null && initial?.executionMode === 'sandbox'
+  const createSandboxInvalid = agentId === null && executionMode === 'sandbox' && !sandboxState.selectable
+  const dirty = !initial || name.trim() !== (initial.name ?? '') || (!isEditingSandbox && workspace.trim() !== (initial.workspace ?? ''))
+
+  const handleCreateModeChange = (nextMode: AgentExecutionMode) => {
+    setExecutionMode(nextMode)
+    if (!toolsCustomized) {
+      setToolCapabilities(toResolvedToolCapabilities(nextMode))
+    }
+  }
 
   /** 写入失败保留输入；不自动重放结果未知的请求，也不覆盖未编辑的配置。 */
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (saving.current || loading || loadError || !dirty) return
+    if (saving.current || loading || loadError || !dirty || createSandboxInvalid) return
     setSaveError('')
     const input: UpdateAgentConfigurationInput = {}
     if (agentId !== null) {
@@ -80,7 +103,7 @@ export function AgentConfigurationDialog({ editor, agents, providers, modelsLoad
         if (!name.trim()) { setSaveError('显示名称不能为空。'); return }
         input.name = name.trim()
       }
-      if (workspace.trim() !== (initial.workspace ?? '')) {
+      if (!isEditingSandbox && workspace.trim() !== (initial.workspace ?? '')) {
         if (!workspace.trim()) { setSaveError('默认工作目录不能为空，请填写绝对路径或 ~/路径。'); return }
         input.workspace = workspace.trim()
       }
@@ -94,11 +117,19 @@ export function AgentConfigurationDialog({ editor, agents, providers, modelsLoad
         setSaveError('该智能体 ID 已存在，请使用其他 ID。')
         return
       }
+      if (executionMode === 'sandbox' && !sandboxState.selectable) {
+        setSaveError(sandboxState.reason)
+        return
+      }
       if (!modelAvailable || (modelId && (modelsLoading || modelsError))) return
       if (name.trim()) input.name = name.trim()
-      if (workspace.trim()) input.workspace = workspace.trim()
+      if (executionMode === 'host' && workspace.trim()) input.workspace = workspace.trim()
       if (modelId) input.modelId = modelId
       input.accessMode = accessMode
+      input.executionMode = executionMode
+      if (toolsCustomized || !areToolCapabilitiesEqual(toolCapabilities, toResolvedToolCapabilities(executionMode))) {
+        input.toolCapabilities = { ...toolCapabilities }
+      }
     }
     saving.current = true
     setPending(true)
@@ -150,10 +181,24 @@ export function AgentConfigurationDialog({ editor, agents, providers, modelsLoad
             <label className="block space-y-2 text-xs">显示名称
               <Input value={name} required={!!initial?.name} autoFocus={agentId !== null} placeholder={agentId ?? '留空使用 ID'} onChange={(event) => setName(event.target.value)} />
             </label>
-            <label className="block space-y-2 text-xs">默认工作目录
-              <Input value={workspace} required={!!initial?.workspace} placeholder="留空自动创建专属目录，或填写绝对路径 / ~/路径" onChange={(event) => setWorkspace(event.target.value)} />
-              <span className="block leading-5 text-muted-foreground">填写 Gateway 所在机器的目录。自定义目录须已存在；项目或任务选择的目录可覆盖此默认值。</span>
-            </label>
+            {agentId === null && (
+              <div className="space-y-2 text-xs">
+                <span className="block font-medium text-foreground">执行模式</span>
+                <ExecutionModeRadioGroup
+                  name="create-agent-execution-mode"
+                  value={executionMode}
+                  sandboxState={sandboxState}
+                  disabled={pending}
+                  onChange={handleCreateModeChange}
+                />
+              </div>
+            )}
+            {((agentId === null && executionMode === 'host') || (agentId !== null && !isEditingSandbox)) && (
+              <label className="block space-y-2 text-xs">默认工作目录
+                <Input value={workspace} required={!!initial?.workspace} placeholder="留空自动创建专属目录，或填写绝对路径 / ~/路径" onChange={(event) => setWorkspace(event.target.value)} />
+                <span className="block leading-5 text-muted-foreground">填写 Gateway 所在机器的目录。自定义目录须已存在；项目或任务选择的目录可覆盖此默认值。</span>
+              </label>
+            )}
             {agentId === null && <>
               <label className="block space-y-2 text-xs">默认模型
                 <select value={modelId} onChange={(event) => setModelId(event.target.value)}
@@ -174,8 +219,24 @@ export function AgentConfigurationDialog({ editor, agents, providers, modelsLoad
                   className="h-9 w-full rounded-md border border-border bg-background px-3 text-sm">
                   <option value="auto">自动访问</option><option value="full">完全访问</option>
                 </select>
-                <span className="block text-muted-foreground">自动访问按策略请求审批；完全访问扩大本地权限，通常跳过审批。</span>
+                <span className="block text-muted-foreground">
+                  {executionMode === 'sandbox'
+                    ? '在沙盒模式下仅控制 MCP 工具的自动执行与审批策略，完全访问不会解锁任何宿主工具。'
+                    : '自动访问按策略请求审批；完全访问扩大本地权限，通常跳过审批。'}
+                </span>
               </label>
+              <div className="space-y-2 text-xs">
+                <span className="block font-medium text-foreground">可用工具</span>
+                <AgentToolCapabilitiesChecklist
+                  executionMode={executionMode}
+                  value={toolCapabilities}
+                  disabled={pending}
+                  onChange={(next) => {
+                    setToolsCustomized(true)
+                    setToolCapabilities(next)
+                  }}
+                />
+              </div>
             </>}
           </fieldset>
           {saveError === '__CONFLICT__'
@@ -183,7 +244,7 @@ export function AgentConfigurationDialog({ editor, agents, providers, modelsLoad
             : saveError && <p role="alert" className="text-xs leading-5 text-destructive">保存失败：{saveError}</p>}
           <DialogFooter>
             <Button type="button" variant="outline" disabled={pending} onClick={onClose}>取消</Button>
-            <Button type="submit" disabled={pending || !dirty || (agentId === null && (!id.trim() || !modelAvailable || (!!modelId && (modelsLoading || !!modelsError))))}>
+            <Button type="submit" disabled={pending || !dirty || createSandboxInvalid || (agentId === null && (!id.trim() || !modelAvailable || (!!modelId && (modelsLoading || !!modelsError))))}>
               {pending && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}{agentId !== null ? '保存修改' : '创建智能体'}
             </Button>
           </DialogFooter>

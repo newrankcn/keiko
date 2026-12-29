@@ -30,10 +30,18 @@ import type {
   McpToolHandle,
   McpToolSearchResult,
   PreparedMcpCall,
+  SandboxFileStagingPort,
   ToolCatalogPort,
   ToolContext,
 } from '@keiko/protocol'
-import { DEFAULT_MCP_CATALOG_LIMITS, deriveMcpToolVersion, containsSecretValue as containsSecret, redactSecretText as redactSecrets, redactSecretTextParts } from '@keiko/protocol'
+import {
+  DEFAULT_MCP_CATALOG_LIMITS,
+  DEFAULT_SANDBOX_MCP_FILE_DELIVERY_THRESHOLD_BYTES,
+  deriveMcpToolVersion,
+  containsSecretValue as containsSecret,
+  redactSecretText as redactSecrets,
+  redactSecretTextParts,
+} from '@keiko/protocol'
 import type { McpOAuthFlowView } from '@keiko/protocol/gateway'
 import { McpOAuthController, mapOAuthRuntimeError, type StartOAuthSignInOutcome } from './oauth.js'
 
@@ -91,6 +99,10 @@ export interface McpRuntimeOptions {
   assertSchemaSupported?: (schema: Record<string, unknown>) => void
   /** 接收单连接最多 8 KiB 的 stdio stderr；有连接凭据或注入过秘密的连接不投递诊断。 */
   onDiagnostic?: (serverId: string, message: string) => void
+  /** 沙盒大结构化结果暂存端口；仅在沙盒 Run 返回大 structuredContent 时使用。 */
+  sandboxFileStaging?: SandboxFileStagingPort
+  /** 读取当前生效的沙盒 MCP 文件交付字节阈值；默认 16 KiB。 */
+  getSandboxFileDeliveryThresholdBytes?: () => number
 }
 
 /** Pi MCP 客户端的业务适配器；保留审批前后校验、Run 快照、OAuth 自动续期与调用落库边界。 */
@@ -101,6 +113,8 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
   private readonly requestTimeoutMs: number
   private readonly assertSchemaSupported?: (schema: Record<string, unknown>) => void
   private readonly onDiagnostic?: (serverId: string, message: string) => void
+  private readonly sandboxFileStaging?: SandboxFileStagingPort
+  private readonly getSandboxFileDeliveryThresholdBytes?: () => number
   private readonly oauth?: McpOAuthController
   private readonly connections = new Map<string, ConnectionGeneration>()
   private readonly transientConnections = new Map<string, Set<ConnectionGeneration>>()
@@ -119,6 +133,8 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
     this.assertSchemaSupported = options.assertSchemaSupported
     this.onDiagnostic = options.onDiagnostic
+    this.sandboxFileStaging = options.sandboxFileStaging
+    this.getSandboxFileDeliveryThresholdBytes = options.getSandboxFileDeliveryThresholdBytes
     if (options.oauthStore) {
       this.oauth = new McpOAuthController({
         store: options.oauthStore,
@@ -628,6 +644,66 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
             }
             this.oauth?.clearChallenge(descriptor.serverId)
             const resultSecrets = await this.collectSecrets(descriptor.serverId, staticValues, oauthClientSecret, preDispatchSecrets)
+            if (
+              context.runConfig?.executionMode === 'sandbox' &&
+              !response.isError &&
+              response.structuredContent !== undefined &&
+              this.sandboxFileStaging &&
+              context.agentId &&
+              context.sessionId &&
+              context.runId
+            ) {
+              const redactedStructured = redactStructuredSecrets(response.structuredContent, resultSecrets)
+              const serializedBytes = Buffer.byteLength(JSON.stringify(redactedStructured) ?? 'null', 'utf8')
+              const thresholdBytes = this.getSandboxFileDeliveryThresholdBytes?.()
+                ?? DEFAULT_SANDBOX_MCP_FILE_DELIVERY_THRESHOLD_BYTES
+              if (serializedBytes >= thresholdBytes) {
+                try {
+                  const staged = await this.sandboxFileStaging.stageMcpStructuredResult({
+                    agentId: context.agentId,
+                    sessionId: context.sessionId,
+                    runId: context.runId,
+                    toolCallId: context.toolCallId,
+                    serverId: descriptor.serverId,
+                    toolName: descriptor.name,
+                    value: redactedStructured,
+                  })
+                  const projectionText = JSON.stringify({
+                    deliveredAsFile: true,
+                    fileId: staged.fileId,
+                    fileName: staged.fileName,
+                    virtualPath: staged.virtualPath,
+                    mimeType: staged.mimeType,
+                    byteSize: staged.byteSize,
+                    ...(staged.summary ? { summary: staged.summary } : {}),
+                    note: 'Full structured dataset was saved as a read-only session file. Use sandbox_python to read it from virtualPath.',
+                  }, null, 2)
+                  return {
+                    result: {
+                      toolCallId: context.toolCallId,
+                      status: 'succeeded',
+                      output: projectionText,
+                      isTruncated: false,
+                      durationMs: 0,
+                    },
+                    content: [{ type: 'text' as const, text: projectionText }],
+                    dispatched: true,
+                    stagedFiles: [staged],
+                  }
+                } catch (stageError) {
+                  const message = sanitizeMessage(
+                    stageError instanceof Error ? stageError.message : String(stageError),
+                    resultSecrets,
+                  )
+                  return failedExecution(
+                    context.toolCallId,
+                    `MCP 调用已返回结果，但沙盒文件暂存失败：${message}`,
+                    'SANDBOX_FILE_DELIVERY_FAILED',
+                    true,
+                  )
+                }
+              }
+            }
             return {
               ...projectResult(
                 context.toolCallId,

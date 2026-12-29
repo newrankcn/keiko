@@ -258,6 +258,7 @@ CREATE TABLE `sessions` (
 	`model_id` text,
 	`thinking_level` text,
 	`mode` text DEFAULT 'normal' NOT NULL,
+	`execution_mode` text DEFAULT 'host' NOT NULL,
 	`title` text,
 	`version` integer DEFAULT 1 NOT NULL
 );
@@ -269,7 +270,7 @@ CREATE INDEX `idx_sessions_project_id` ON `sessions` (`project_id`);
 CREATE INDEX `idx_sessions_history_due` ON `sessions` (`status`,`created_at`,`id`);
 ```
 
-`version` 为单调递增乐观锁计数，对外以不透明字符串 `revision` 暴露（HTTP 写/删通过 `If-Match` 校验，后台自动标题命中替换时同步递增 `version`）。`0001_flimsy_sumo.sql` 为 `sessions` 追加 `version integer DEFAULT 1 NOT NULL`；`0002_fixed_session_keys.sql` 将存量 `sessions` 与 `session_routes` 中的旧变长 `session_key` 原地升级为固定 6 段格式 `agent:<agentId>:<channel>:<account>:<kind>:<targetId>`（纯本地旧主会话转为普通本地会话保留历史，纯渠道旧主会话转为 `shared:shared:direct:shared`），Agent 库应用该迁移后的 `user_version` 为 3。
+`version` 为单调递增乐观锁计数，对外以不透明字符串 `revision` 暴露（HTTP 写/删通过 `If-Match` 校验，后台自动标题命中替换时同步递增 `version`）。`0001_flimsy_sumo.sql` 为 `sessions` 追加 `version integer DEFAULT 1 NOT NULL`；`0002_fixed_session_keys.sql` 将存量 `sessions` 与 `session_routes` 中的旧变长 `session_key` 原地升级为固定 6 段格式 `agent:<agentId>:<channel>:<account>:<kind>:<targetId>`（纯本地旧主会话转为普通本地会话保留历史，纯渠道旧主会话转为 `shared:shared:direct:shared`），Agent 库应用该迁移后的 `user_version` 为 3；迁移 [Agent 0007](../apps/gateway/drizzle/agent/0007_flawless_wolverine.sql) 追加 `execution_mode text DEFAULT 'host' NOT NULL`（应用后 `user_version = 8`），固化会话创建时的执行环境（`host` 或 `sandbox`），既有存量会话自动默认 `'host'`，不破坏单活跃 Run 条件唯一索引。
 
 #### `runs`
 
@@ -451,7 +452,9 @@ CREATE UNIQUE INDEX `run_approvals_tool_invocation_unique` ON `run_approvals` (`
 
 #### `attachments`
 
-企微未发布附件仍使用 `staging`，仅在 `metadata` JSON 临时保存 `channelStaging: true`。同事务发布 ready 时去掉此标记；维护清理被中断的批次，不单独发布其中一张。媒体 URL、密钥和原始帧不写入数据库。
+本表统一持久化会话级聊天图片（`id` 前缀 `img_`，`metadata` 为图片元数据）与通用/沙盒文件附件（`id` 前缀 `fil_`，`metadata.kind = 'file'`），无需新增数据表。物理目录严格分域：图片位于 `sessions/<sessionId>/attachments/`；通用/沙盒文件暂存位于 `sessions/<sessionId>/sandbox/.staging/`（不进入全量备份、不挂载进容器），原子提交后硬链接发布至 `sessions/<sessionId>/sandbox/files/` 并仅将该目录 `--ro-bind` 挂载为容器内 `/inputs`。
+
+企微未发布图片仍使用 `staging`，仅在 `metadata` JSON 临时保存 `channelStaging: true`。沙盒 MCP 数据集与 Python 报告在工具结果事务前落盘暂存（`txStaging: true`），与 `tool_invocations` / `tool.finished` 在同一 SQLite 事务内原子转为 `ready`；图片清理维护限定 `id LIKE 'img_%'`，沙盒启动对账独立清理孤立 `.staging` 文件。媒体 URL、密钥和原始帧不写入数据库。
 
 ```sql
 CREATE TABLE `attachments` (

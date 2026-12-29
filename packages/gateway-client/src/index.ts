@@ -1720,6 +1720,50 @@ export class KeikoGatewayClient {
     return result.limits
   }
 
+  /** 列出指定会话已提交（ready）的通用/沙盒文件附件（含上传数据集、MCP 交付文件、脚本与报告）。 */
+  async listSessionFiles(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<readonly import('@keiko/protocol/domain').FileAttachment[]> {
+    const result = await this.request<{ files: readonly import('@keiko/protocol/domain').FileAttachment[] }>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/files`,
+      { signal },
+    )
+    return result.files
+  }
+
+  /** 向指定会话上传数据文件（用于沙盒 /inputs/ 分析）；支持 Idempotency-Key 幂等重试。 */
+  async uploadSessionFile(
+    sessionId: string,
+    file: Blob,
+    fileName: string,
+    options?: { idempotencyKey?: string; signal?: AbortSignal },
+  ): Promise<import('@keiko/protocol/domain').FileAttachment> {
+    const result = await this.request<{ file: import('@keiko/protocol/domain').FileAttachment }>(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/files`,
+      {
+        method: 'POST',
+        body: file,
+        signal: options?.signal,
+        headers: {
+          'Content-Type': file.type || 'application/octet-stream',
+          'X-Keiko-File-Name': encodeURIComponent(fileName),
+          ...(options?.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}),
+        },
+      },
+    )
+    return result.file
+  }
+
+  /** 带鉴权下载指定会话已提交文件二进制内容（复用附件内容端点并附带安全下载响应头）。 */
+  async downloadSessionFile(sessionId: string, fileId: string, signal?: AbortSignal): Promise<Blob> {
+    const response = await this.rawRequest(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(fileId)}/content`,
+      { signal },
+    )
+    return response.blob()
+  }
+
   async getRun(runId: string): Promise<{ run: Run; pendingApproval: Approval | null; pendingQuestion?: RunQuestion | null }> {
     return this.request(`/v1/runs/${encodeURIComponent(runId)}`)
   }

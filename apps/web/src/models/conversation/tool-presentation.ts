@@ -13,6 +13,8 @@ interface ToolKind {
 
 const TOOL_KINDS: Readonly<Record<string, ToolKind>> = {
   codemode: { category: '脚本编排', running: '执行脚本', completed: '脚本', targetKey: '', icon: 'terminal' },
+  sandbox_python: { category: '沙盒计算', running: '运行 Python 脚本', completed: '运行 Python 脚本', targetKey: '', icon: 'terminal' },
+  sandbox_files: { category: '沙盒文件', running: '查看会话文件', completed: '查看会话文件', targetKey: '', icon: 'folder' },
   todowrite: { category: '任务规划', running: '更新任务规划', completed: '更新任务规划', targetKey: '', icon: 'plan' },
   todoread: { category: '任务读取', running: '读取任务规划', completed: '读取任务规划', targetKey: '', icon: 'plan' },
   plan_list: { category: '计划列表', running: '查询计划文档', completed: '查询计划文档', targetKey: '', icon: 'plan' },

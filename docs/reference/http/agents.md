@@ -4,7 +4,7 @@
 
 本文普通 JSON 响应统一为 `code / data / msg`，成功 `code = 0`。下方响应对象与历史字段说明均指 `data` 内部；[公共对象字段](./schemas.md)与[数字错误码](./errors.md)可直接跳转查阅。
 
-一个 Gateway 可以装配多个独立 Agent，例如 `main`、`a2`。每个 Agent 使用自己的档案提示词、模型 ID、运行限额和默认工作目录；未配置目录时，Gateway 在启动或在线创建时自动创建 `<dataRoot>/workspace/<规范小写 agentId>`。创建 Session 时选择 Agent，后续 Run 始终使用该会话的绑定。
+一个 Gateway 可以装配多个独立 Agent，例如 `main`、`a2`。每个 Agent 使用自己的档案提示词、模型 ID、运行限额、执行模式（`executionMode`: `"host"` 或 `"sandbox"`）、可配置工具能力组（`toolCapabilities`: `mcp` / `memoryRead` / `memoryWrite` / `todo` / `question`）和默认工作目录（仅 `host` 模式自动创建 `<dataRoot>/workspace/<规范小写 agentId>`）。`AgentSummary` / `AgentConfigurationView` 同时返回运行时投影字段 `executionModeAvailable` 与 `executionModeUnavailableReason`（不参与配置修订号计算）。创建或切换至 `sandbox` 时服务端强制校验 Linux 沙盒自检能力；迁移到非 Linux 平台的既有沙盒配置原样保留并标记不可用，编辑名称、模型、工具等其他字段不重置 `executionMode`。创建 Session 时自动继承目标 Agent 的 `executionMode`，后续 Run 始终受该不可变绑定约束。
 
 ## 1. 查询可用智能体
 

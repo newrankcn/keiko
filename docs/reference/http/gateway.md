@@ -110,6 +110,8 @@
 | `data.executable` | `string` | 是 | 启动入口路径。  |
 | `data.runtimeMode` | service / desktop | 新源码返回 | 生命周期归属，历史省略按 service |
 | `data.desktopOwner` | KeikoDesktopOwner | 桌面有 | launchId、appVersion、宿主与 guardian PID/启动指纹，不含凭据 |
+| `data.platform` | `SandboxPlatform` | 新源码返回 | Gateway 进程运行平台（`linux` / `darwin` / `win32` / `other`），由服务端 `process.platform` 判定。 |
+| `data.sandbox` | `SandboxCapabilitySummary` | 新源码返回 | 实例级本地沙盒可用性摘要（`available`、`status`、`platform`、`arch`、`reasonCode`、`message`、`effectiveLimits`、`checkedAt`）；不含宿主机路径等敏感信息，供设置页与新建会话共用。 |
 
 data / 行为说明：`200 OK`，返回 `GatewayStatusResponse`：
   ```json

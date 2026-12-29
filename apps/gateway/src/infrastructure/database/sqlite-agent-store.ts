@@ -42,6 +42,7 @@ import {
   isPlanImplementationTarget,
   isSessionMode,
   isAccessMode,
+  isAgentExecutionMode,
   DEFAULT_SESSION_ROUTING_SETTINGS,
   getSessionExpiresAt,
   type SessionHistoryCleanupSettings,
@@ -416,7 +417,7 @@ export class SqliteAgentStore {
     const cutoff = new Date(Math.max(-8.64e15, Date.parse(input.now) - this.historyCleanup.retentionDays * 86_400_000)).toISOString()
     return (this.sqlite.prepare(`
       SELECT id, session_key AS sessionKey, agent_id AS agentId, project_id AS projectId, title, created_at AS createdAt,
-        status, permission_mode AS permissionMode FROM sessions
+        status, execution_mode AS executionMode, permission_mode AS permissionMode FROM sessions
       WHERE status = 'archived' AND created_at <= ?
         AND (? IS NULL OR created_at > ? OR (created_at = ? AND id > ?))
       ORDER BY created_at, id LIMIT ?
@@ -529,7 +530,7 @@ export class SqliteAgentStore {
       )
       SELECT s.id, s.session_key AS sessionKey, s.agent_id AS agentId, s.project_id AS projectId,
         s.work_directory AS workDirectory, s.model_id AS modelId, s.thinking_level AS thinkingLevel,
-        s.title, s.mode, s.created_at AS createdAt, s.status, s.permission_mode AS permissionMode,
+        s.title, s.mode, s.execution_mode AS executionMode, s.created_at AS createdAt, s.status, s.permission_mode AS permissionMode,
         s.version,
         sc.source AS originChannel,
         coalesce(sc.source_count, 0) AS sourceCount,
@@ -681,7 +682,7 @@ export class SqliteAgentStore {
         FROM channel_inbox_messages WHERE session_id IS NOT NULL GROUP BY session_id
       )
       SELECT s.id, s.session_key AS sessionKey, s.agent_id AS agentId, s.project_id AS projectId, s.title AS title,
-        s.work_directory AS workDirectory, s.mode AS mode,
+        s.work_directory AS workDirectory, s.mode AS mode, s.execution_mode AS executionMode,
         s.model_id AS modelId, s.thinking_level AS thinkingLevel,
         s.created_at AS createdAt, s.status, s.permission_mode AS permissionMode, s.version AS version,
         r.current_session_id AS currentSessionId,
@@ -814,7 +815,7 @@ export class SqliteAgentStore {
       if (route?.current_session_id) {
         const row = this.sqlite.prepare(`
           SELECT id, session_key AS sessionKey, agent_id AS agentId, project_id AS projectId, title,
-            created_at AS createdAt, status, permission_mode AS permissionMode, version
+            mode, execution_mode AS executionMode, created_at AS createdAt, status, permission_mode AS permissionMode, version
           FROM sessions WHERE id = ?
         `).get(route.current_session_id) as typeof sessions.$inferSelect | undefined
         if (
@@ -1271,15 +1272,18 @@ export class SqliteAgentStore {
     })
   }
 
-  /** 按创建位置分页，只读取本轮所需的 Session；不聚合全库列表。 */
+  /** 按创建位置分页，只读取本轮所需的 Session；不聚合全库列表，且默认排除沙盒会话避免跨会话泄漏。 */
   async historySessions(input: HistoryPageInput): Promise<readonly Session[]> {
     const after = input.after
     const rows = this.sqlite.prepare(`SELECT id, session_key AS sessionKey, agent_id AS agentId, project_id AS projectId, title,
-      created_at AS createdAt, status, permission_mode AS permissionMode
+      created_at AS createdAt, status, execution_mode AS executionMode, permission_mode AS permissionMode
       FROM sessions WHERE (? IS NULL OR id = ?)
+      AND (execution_mode = 'host' OR (? IS NOT NULL AND id = ?))
       AND (? IS NULL OR created_at < ? OR (created_at = ? AND (id < ? OR (id = ? AND ? = 1))))
       ORDER BY created_at DESC, id DESC LIMIT ?`).all(
-      input.sessionId ?? null, input.sessionId ?? null, after?.createdAt ?? null,
+      input.sessionId ?? null, input.sessionId ?? null,
+      input.sessionId ?? null, input.sessionId ?? null,
+      after?.createdAt ?? null,
       after?.createdAt ?? null, after?.createdAt ?? null, after?.sessionId ?? null, after?.sessionId ?? null, after?.beforeId !== undefined ? 1 : 0, input.limit,
     ) as Session[]
     return rows.map((row) => ({ ...row, title: row.title ?? null, expiresAt: this.sessionExpiresAt(row) }))
@@ -1295,6 +1299,7 @@ export class SqliteAgentStore {
     let remainingBytes = input.maxBytes ?? 2 * 1024 * 1024
     const candidates = this.database.select().from(sessions).orderBy(asc(sessions.id)).all()
     for (const session of candidates) {
+      if (session.executionMode === 'sandbox') continue
       if (parseSessionKey(session.sessionKey).kind !== 'local') continue
       const page = this.historyPage(session.id, { afterId: input.after[session.id] ?? '0',
         onlyUser: true, localOnly: true, excludedRunIds: input.excludedRunIds,
@@ -1310,10 +1315,10 @@ export class SqliteAgentStore {
     return this.historyPage(sessionId, { messageId, limit: 1 })[0] ?? null
   }
 
-  /** 起点只读取提交元数据，不为捕获水位加载正文。 */
+  /** 起点只读取提交元数据，不为捕获水位加载正文；排除沙盒会话避免进入共享记忆整理。 */
   async captureHistoryBaseline(): Promise<HistoryBaseline> {
     const rows = this.sqlite.prepare(
-      "SELECT s.id, COALESCE((SELECT CAST(e.id AS TEXT) FROM run_events e WHERE e.session_id = s.id AND e.type = 'message.committed' ORDER BY e.id DESC LIMIT 1), '0') AS recordId FROM sessions s LIMIT 10001",
+      "SELECT s.id, COALESCE((SELECT CAST(e.id AS TEXT) FROM run_events e WHERE e.session_id = s.id AND e.type = 'message.committed' ORDER BY e.id DESC LIMIT 1), '0') AS recordId FROM sessions s WHERE s.execution_mode = 'host' LIMIT 10001",
     ).all() as Array<{ id: string; recordId: string }>
     if (rows.length > 10000) throw storageConflict('整理起点超过 10000 个会话', 'MEMORY_CURATION_CAPACITY_EXCEEDED')
     const active = this.sqlite.prepare("SELECT id FROM runs WHERE status IN ('pending', 'running', 'waiting_approval', 'waiting_input', 'interrupted', 'cancelling') LIMIT 10001").all() as Array<{ id: string }>
@@ -1785,8 +1790,9 @@ export class SqliteAgentStore {
     toolMessage?: Message
     event: RunEvent
     taskGroupWrite?: WriteTaskGroupInput
+    commitStagedFiles?: (session: Pick<Session, 'id' | 'agentId'>, fileIds: readonly string[]) => readonly import('@keiko/protocol').FileAttachment[]
   }): Promise<ToolResult> {
-    const { runId, toolCallId, result, toolMessage, event, taskGroupWrite } = params
+    const { runId, toolCallId, result, toolMessage, event, taskGroupWrite, commitStagedFiles } = params
     if (result.toolCallId !== toolCallId || event.runId !== runId || event.type !== 'tool.finished' ||
         (event.data as { toolCallId?: string }).toolCallId !== toolCallId ||
         (toolMessage && (toolMessage.runId !== runId ||
@@ -1828,6 +1834,32 @@ export class SqliteAgentStore {
       if (!session) throw storageConflict('Tool result has no Session', 'STORAGE_CONSISTENCY_ERROR')
 
       let effectiveResult: ToolResult = result
+      if (effectiveResult.stagedFileIds?.length) {
+        if (isRunCancelPending(run) || effectiveResult.status !== 'succeeded') {
+          effectiveResult = { ...effectiveResult, stagedFileIds: undefined }
+        } else if (commitStagedFiles) {
+          try {
+            const committed = commitStagedFiles(mapSession(session), effectiveResult.stagedFileIds)
+            const mergedAttachments = [...(effectiveResult.attachments ?? []), ...committed]
+            effectiveResult = {
+              ...effectiveResult,
+              stagedFileIds: undefined,
+              ...(mergedAttachments.length ? { attachments: mergedAttachments } : {}),
+            }
+          } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error)
+            effectiveResult = {
+              ...effectiveResult,
+              stagedFileIds: undefined,
+              status: 'failed',
+              errorCode: 'SANDBOX_FILE_DELIVERY_FAILED',
+              output: `SANDBOX_FILE_DELIVERY_FAILED: ${message}`,
+            }
+          }
+        } else {
+          effectiveResult = { ...effectiveResult, stagedFileIds: undefined }
+        }
+      }
       let taskGroupMutation: TaskGroupMutationOutcome | undefined
       if (taskGroupWrite) {
         if (isRunCancelPending(run)) {
@@ -2639,13 +2671,32 @@ export class SqliteAgentStore {
     if (session.projectId && sessionKind !== 'local' && sessionKind !== 'automation') {
       throw storageConflict('Only local or automation Sessions can belong to a project', 'INVALID_ARGUMENTS')
     }
+    const executionMode = session.executionMode ?? 'host'
+    if (!isAgentExecutionMode(executionMode)) {
+      throw storageConflict('Invalid Session executionMode', 'INVALID_ARGUMENTS')
+    }
+    if (executionMode === 'sandbox') {
+      if (sessionKind !== 'local') {
+        throw storageConflict('Sandbox Sessions must be standalone local Sessions', 'INVALID_ARGUMENTS')
+      }
+      if (session.projectId != null) {
+        throw storageConflict('Sandbox Sessions cannot belong to a project', 'INVALID_ARGUMENTS')
+      }
+      if (session.workDirectory != null) {
+        throw storageConflict('Sandbox Sessions cannot bind a host workDirectory', 'INVALID_ARGUMENTS')
+      }
+      if (session.mode !== 'normal') {
+        throw storageConflict('Sandbox Sessions only support normal mode', 'INVALID_ARGUMENTS')
+      }
+    }
     const normalized: Session = {
       id: session.id,
       createdAt: session.createdAt,
       agentId: this.agentId,
       sessionKey,
-      projectId: session.projectId ?? null,
-      workDirectory: session.workDirectory ?? null,
+      executionMode,
+      projectId: executionMode === 'sandbox' ? null : (session.projectId ?? null),
+      workDirectory: executionMode === 'sandbox' ? null : (session.workDirectory ?? null),
       modelId: session.modelId ?? null,
       thinkingLevel: session.thinkingLevel ?? null,
       title: normalizeSessionTitle(session.title, 120),
@@ -2932,10 +2983,11 @@ function resolveAttentionAutomationId(sessionKey: string, fromEvent: string | nu
   return undefined
 }
 
-/** Session 枚举在创建、读取和更新事务内核验；内部归档及计划切换只写固定合法值。 */
-function assertSessionState(session: Pick<Session, 'mode' | 'status' | 'permissionMode'>): void {
+/** Session 枚举在创建、读取和更新事务内核验；未知 execution_mode 绝不降级推断为 host。 */
+function assertSessionState(session: Pick<Session, 'mode' | 'status' | 'permissionMode' | 'executionMode'>): void {
   assertStorageEnum(session.mode, ['normal', 'plan'], 'Session mode')
   assertStorageEnum(session.status, ['active', 'archived'], 'Session status')
+  assertStorageEnum(session.executionMode, ['host', 'sandbox'], 'Session executionMode')
   if (session.permissionMode !== null) assertStorageEnum(session.permissionMode, ['auto', 'full'], 'Session permission mode')
 }
 
@@ -2959,6 +3011,7 @@ function mapSession(row: typeof sessions.$inferSelect): Session {
     id: row.id,
     sessionKey: row.sessionKey,
     agentId: row.agentId,
+    executionMode: row.executionMode,
     projectId: row.projectId ?? null,
     workDirectory: row.workDirectory ?? null,
     modelId: row.modelId ?? null,

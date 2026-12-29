@@ -208,6 +208,7 @@ export class MemoryCurationService implements MemoryCurationPort {
   /** hourly 只采集起点后的本地新增 user；失败/中断不自动重试。 */
   async automatic(agentId: string): Promise<void> {
     if (this.draining || this.active) return
+    if (this.agents.get(agentId)?.executionMode === 'sandbox') return
     await this.exclusive(agentId, async () => {
       const info = await this.memory.getInfo(agentId)
       const control = await this.control.verify(agentId)

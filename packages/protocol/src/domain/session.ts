@@ -206,7 +206,9 @@ export interface Session {
   sessionKey: SessionKey
   /** 绑定的 Agent 标识（不可变） */
   agentId: string
-  /** 普通本地会话的固定项目归属；主会话和渠道会话为 null。 */
+  /** 会话创建时从 Agent 继承并固化的执行模式（不可变）；旧数据缺省投影为 host。 */
+  executionMode?: import('./sandbox.js').AgentExecutionMode
+  /** 普通本地会话的固定项目归属；主会话、渠道会话和沙盒会话为 null。 */
   projectId: string | null
   /** 会话显式选择的目录路径；null 或缺失时依次继承所属项目、Agent 默认目录，仅影响后续执行。 */
   workDirectory?: string | null
@@ -351,6 +353,10 @@ export interface RunAccessPolicy {
 /** 每次新建或恢复执行时从当前依赖装配的内存配置；不持久化，不用于历史配置重放。 */
 export interface RunExecutionConfig {
   agentId: string
+  /** 本次执行的不可变执行模式；由 Session 固化决定。 */
+  executionMode?: import('./sandbox.js').AgentExecutionMode
+  /** 本次执行生效的 Agent 工具能力组。 */
+  toolCapabilities?: import('./sandbox.js').ResolvedAgentToolCapabilities
   modelId: string
   thinkingLevel?: import('./model.js').ThinkingLevel
   /** 装配期间校验供应商身份，不作为跨执行恢复条件。 */

@@ -4,7 +4,7 @@
 
 本文普通 JSON 响应统一为 `code / data / msg`，成功 `code = 0`。下方响应对象与历史字段说明均指 `data` 内部；[公共对象字段](./schemas.md)与[数字错误码](./errors.md)可直接跳转查阅。
 
-Session 是持续对话和 Run 并发互斥单元，固定绑定 `agentId` 和可空 `projectId`。模型、思考等级和目录选择由 Session 保存；每次新建或恢复 Run 重新解析，实际目录仅保留在本次执行内存中。
+Session 是持续对话和 Run 并发互斥单元，固定绑定 `agentId`、不可变的 `executionMode`（`"host"` 或 `"sandbox"`，由 Gateway 从目标 Agent 自动继承，拒绝客户端通过请求体覆盖）和可空 `projectId`。模型、思考等级和目录选择由 Session 保存；沙盒会话禁止绑定 `projectId`、`workDirectory`、自定义路由键或 `mode: "plan"`，每次新建或恢复 Run 重新核验会话 `executionMode` 与 Agent 当前模式及沙盒能力一致，不一致或平台不支持时禁止发起/编辑/继续/恢复执行（`capabilities.canStartRun = false`），但仍允许只读查看历史与下载已提交文件。
 
 所有接口需要 Bearer Token；JSON 请求使用 `Content-Type: application/json`。`Session`、`Message` 与摘要的完整字段见 [Session 协议](../../../packages/protocol/src/domain/session.ts)，对话投影见 [Conversation 协议](../../../packages/protocol/src/gateway/conversation.ts)。
 

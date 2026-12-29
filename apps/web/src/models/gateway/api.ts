@@ -14,6 +14,12 @@ import {
   broadcastGatewayTokenWebLoginDisabled,
 } from '../auth/auth-policy-sync.js'
 import {
+  applyGatewayCapabilities,
+  gatewayCapabilitiesStore,
+  markGatewayCapabilitiesError,
+  resetGatewayCapabilities,
+} from './capabilities-store.js'
+import {
   clearStoredAuth,
   hasAnyStoredAuth,
   readStoredAuth,
@@ -186,13 +192,6 @@ const runtimeLogoutStorageKey = `keiko.gateway.logged-out.v2:${gatewayAddress}`
 let gatewayInstanceId: string | undefined
 let pendingAuthInstanceId: string | undefined
 let gatewayHomeDirectory: string | null = null
-let managedBrowserAvailable = false
-let terminalAvailable = false
-let inlineCommandsAvailable = false
-let inlineReferencesAvailable = false
-let planImplementationAvailable = false
-let notificationsStreamAvailable = false
-let automationsAvailable = false
 let extensionDocumentUsed = false
 let runtimeLoggedOut = typeof location !== 'undefined' && new URL(location.href).searchParams.get('keiko_logout') === '1'
 try {
@@ -243,40 +242,34 @@ export function getGatewayHomeDirectory(): string | null {
 }
 
 /** 已验证的 Gateway 是否公开托管浏览器 API；宿主能否启动由浏览器状态单独报告。 */
-export function isManagedBrowserAvailable(): boolean { return managedBrowserAvailable }
+export function isManagedBrowserAvailable(): boolean { return gatewayCapabilitiesStore.getState().managedBrowser }
 
 /** 已连接的 Gateway 是否提供经过认证的工作区终端。 */
-export function isTerminalAvailable(): boolean { return terminalAvailable }
+export function isTerminalAvailable(): boolean { return gatewayCapabilitiesStore.getState().terminal }
 
 /** 未确认网关支持时不降级发送带标签的消息。 */
-export function isInlineCommandsAvailable(): boolean { return inlineCommandsAvailable }
+export function isInlineCommandsAvailable(): boolean { return gatewayCapabilitiesStore.getState().inlineCommands }
 
 /** 发送或编辑前检查新旧快照；旧网关不接受位置字段，禁止去掉坐标后重发。 */
 export function assertInlineReferencesAvailable(next?: readonly ContentReference[], previous?: readonly ContentReference[]): void {
-  if (!inlineReferencesAvailable && (next?.[0]?.offset !== undefined || previous?.[0]?.offset !== undefined)) {
+  if (!gatewayCapabilitiesStore.getState().inlineReferences && (next?.[0]?.offset !== undefined || previous?.[0]?.offset !== undefined)) {
     throw new Error('当前 Gateway 不支持行内引用，请先升级 Gateway')
   }
 }
 
 /** 卡片实施只使用专用入口；未确认支持时仍允许预览。 */
-export function isPlanImplementationAvailable(): boolean { return planImplementationAvailable }
+export function isPlanImplementationAvailable(): boolean { return gatewayCapabilitiesStore.getState().planImplementation }
 
 /** 已验证的 Gateway 是否支持控制面实时消息通知频道。 */
-export function isNotificationsStreamAvailable(): boolean { return notificationsStreamAvailable }
+export function isNotificationsStreamAvailable(): boolean { return gatewayCapabilitiesStore.getState().notificationsStream }
 
 /** 已验证的 Gateway 是否启用自动化管理能力。 */
-export function isAutomationsAvailable(): boolean { return automationsAvailable }
+export function isAutomationsAvailable(): boolean { return gatewayCapabilitiesStore.getState().automations }
 
 function rememberGatewayStatus(status: GatewayStatusResponse): void {
   bindGatewayInstance(status.instanceId)
   if (status.homeDirectory) gatewayHomeDirectory = status.homeDirectory
-  managedBrowserAvailable = status.capabilities.includes('managed-browser')
-  terminalAvailable = status.capabilities.includes('workspace-terminal')
-  inlineCommandsAvailable = status.capabilities.includes('inline-commands')
-  inlineReferencesAvailable = status.capabilities.includes('inline-references')
-  planImplementationAvailable = status.capabilities.includes('plan-implementation')
-  notificationsStreamAvailable = status.capabilities.includes('notifications-stream')
-  automationsAvailable = status.capabilities.includes('automations')
+  applyGatewayCapabilities(status)
 }
 
 /** 页面只属于一个持久实例；同地址切换到其他实例时清除当前实例凭据并重建整个文档。 */
@@ -519,12 +512,7 @@ export function clearGatewayToken(options: ClearGatewayTokenOptions = {}): boole
   gatewayUserId = undefined
   gatewaySessionExpiresAt = undefined
   gatewayHomeDirectory = null
-  managedBrowserAvailable = false
-  terminalAvailable = false
-  inlineCommandsAvailable = false
-  inlineReferencesAvailable = false
-  planImplementationAvailable = false
-  notificationsStreamAvailable = false
+  resetGatewayCapabilities()
   pendingAuthInstanceId = undefined
   gatewayClient.disconnectEventStream()
   notifyGatewaySessionChanged()
@@ -673,9 +661,39 @@ export function checkHealth(): Promise<{ status: string; service: string; ready:
 
 /** 获取认证状态并核对本页面的持久实例归属；实例变化要求重建文档。 */
 export async function getGatewayStatus(signal?: AbortSignal): Promise<GatewayStatusResponse> {
-  const status = await gatewayClient.status(signal)
-  rememberGatewayStatus(status)
-  return status
+  try {
+    const status = await gatewayClient.status(signal)
+    rememberGatewayStatus(status)
+    return status
+  } catch (error) {
+    if (!signal?.aborted) {
+      markGatewayCapabilitiesError(error instanceof Error ? error.message : '无法读取 Gateway 状态')
+    }
+    throw error
+  }
+}
+
+/** 列出指定会话已提交的通用/沙盒文件附件（含上传文件、MCP 数据集、脚本与报告）。 */
+export function listSessionFiles(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<readonly import('@keiko/protocol/domain').FileAttachment[]> {
+  return gatewayClient.listSessionFiles(sessionId, signal)
+}
+
+/** 向指定会话上传数据文件（供沙盒 /inputs/ 只读分析）。 */
+export function uploadSessionFile(
+  sessionId: string,
+  file: Blob,
+  fileName: string,
+  options?: { idempotencyKey?: string; signal?: AbortSignal },
+): Promise<import('@keiko/protocol/domain').FileAttachment> {
+  return gatewayClient.uploadSessionFile(sessionId, file, fileName, options)
+}
+
+/** 下载指定会话已提交的文件附件二进制内容。 */
+export function downloadSessionFile(sessionId: string, fileId: string, signal?: AbortSignal): Promise<Blob> {
+  return gatewayClient.downloadSessionFile(sessionId, fileId, signal)
 }
 
 /** 读取 Gateway 版本与持久化更新偏好，不访问发布源。 */

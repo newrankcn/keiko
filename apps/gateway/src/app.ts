@@ -14,7 +14,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ExtensionManager } from './infrastructure/extension-manager.js'
-import { AgentConfigurationService } from './infrastructure/agent-configuration-service.js'
+import { AgentConfigurationService, buildAgentSummaryView } from './infrastructure/agent-configuration-service.js'
 import type { FastifyInstance } from 'fastify'
 import { WorkspaceService } from '@keiko/workspace'
 import { McpRuntime } from '@keiko/mcp-runtime'
@@ -32,6 +32,7 @@ import {
   createPlanTools,
   createTaskGroupTools,
   createQuestionTool,
+  createSandboxTools,
   PiMemoryCurationGenerator,
   PiSessionTitleGenerator,
   PiCommitMessageGenerator,
@@ -74,6 +75,9 @@ import {
   MemoryCurationWorker,
   AgentSkillStore,
   SkillManagementService,
+  SandboxCapabilityService,
+  SandboxFileStore,
+  LinuxSandboxInterpreterPool,
   type KeikoSettings,
   type ChannelBindingSetting,
   type ChannelSettings,
@@ -95,6 +99,7 @@ import type {
   McpCatalogLimits,
   SessionRoutingSettings,
   RunFailureDiagnostic,
+  SandboxSettings,
   SkillCatalogPort,
   SystemTimeZone,
 } from '@keiko/protocol'
@@ -102,7 +107,6 @@ import {
   DEFAULT_AGENT_LIMITS, GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, normalizeAgentId, PROFILE_TOOL_NAMES, PLAN_TOOL_NAMES, QUESTION_TOOL_NAME, VAULT_TOOL_NAMES,
 } from '@keiko/protocol'
 import {
-  computeAgentRevision,
   expandChannelBindings,
   normalizeWecomEndpoint,
   resolveSessionRoutingSettings,
@@ -159,6 +163,10 @@ export interface AppConfig {
   gateway?: GatewayAccessSettings
   /** 本地系统观察设置；未提供时读取 keiko.json，重启生效。 */
   telemetry?: import('@keiko/protocol').TelemetrySettings
+  /** 本地 Linux 沙盒配置覆盖；未提供时读取 keiko.json。 */
+  sandbox?: SandboxSettings
+  /** 测试或嵌入式宿主注入的实例级沙盒能力服务。 */
+  sandboxCapabilities?: SandboxCapabilityService
   /** 显式监听端口；默认开发 16370 / 生产 16369，runGateway 还支持 PORT 覆盖。 */
   port?: number
   host?: string
@@ -256,6 +264,12 @@ export class KeikoApp {
   readonly channelMessageDelivery: ChannelMessageDelivery
   readonly channelMaintenanceWorker: ChannelMaintenanceWorker
   readonly imageAttachments: ImageAttachmentService
+  /** 实例级本地沙盒平台检测与隔离自检服务。 */
+  readonly sandboxCapabilities: SandboxCapabilityService
+  /** 会话级通用与沙盒文件存储（复用 Agent 库 attachments 表 kind='file'）。 */
+  readonly sandboxFiles: SandboxFileStore
+  /** Linux 无 cgroup 本地 Python 解释器池。 */
+  readonly sandboxPool: LinuxSandboxInterpreterPool
   readonly sessionInputs: SessionInputService
   /** 会话专属计划文档，与项目目录和通用文件工具授权独立。 */
   readonly sessionPlans: SessionPlanService
@@ -419,6 +433,9 @@ export class KeikoApp {
       )
       const mcpConfigStore = this.mcpConfigStore =
         new McpJsonConfigStore(this.paths.mcpConfigFilePath)
+      const configuredSandboxSettings = config.sandbox ?? settings.sandbox
+      if (config.sandbox) validateSettingsSchema({ version: 1, sandbox: config.sandbox })
+      this.sandboxCapabilities = config.sandboxCapabilities ?? new SandboxCapabilityService(configuredSandboxSettings)
 
       this.logStartupStage('agent configuration')
       const hasExplicitAgentConfiguration = Boolean(
@@ -432,14 +449,7 @@ export class KeikoApp {
           new ModelCredentialStore(this.paths.modelCredentialsFilePath),
           {
             getAgents: () => runtimeAgents
-              ? [...runtimeAgents.values()].map((agent) => ({
-                  id: agent.id,
-                  name: agent.name,
-                  modelId: agent.modelId,
-                  workspace: agent.workspace,
-                  accessMode: agent.accessMode ?? 'auto',
-                  revision: computeAgentRevision(agent),
-                }))
+              ? [...runtimeAgents.values()].map((agent) => buildAgentSummaryView(agent, this.sandboxCapabilities))
               : [],
             ...(!hasExplicitAgentConfiguration
               ? {
@@ -462,6 +472,8 @@ export class KeikoApp {
         modelId: config.agentConfig?.modelId ?? settings.defaultModelId ?? '',
         workspace: config.agentConfig?.workspace,
         accessMode: config.agentConfig?.accessMode ?? 'auto',
+        executionMode: config.agentConfig?.executionMode ?? 'host',
+        ...(config.agentConfig?.toolCapabilities ? { toolCapabilities: { ...config.agentConfig.toolCapabilities } } : {}),
         limits: {
           ...DEFAULT_AGENT_LIMITS,
           ...settings.limits,
@@ -512,13 +524,21 @@ export class KeikoApp {
       const agents = new Map<string, AgentConfig>()
       for (const definition of definitions ?? [{ id: defaultId }]) {
         if (deletingAgents.has(definition.id)) continue
-        const workspace = definition.workspace ?? defaults.workspace
+        const executionMode = definition.executionMode ?? defaults.executionMode ?? 'host'
+        const workspace = executionMode === 'sandbox' ? undefined : (definition.workspace ?? defaults.workspace)
+        const mergedToolCapabilities = definition.toolCapabilities ?? defaults.toolCapabilities
+          ? { ...(defaults.toolCapabilities ?? {}), ...(definition.toolCapabilities ?? {}) }
+          : undefined
         const agent: AgentConfig = {
           id: definition.id,
           name: definition.name ?? defaults.name,
           modelId: definition.modelId ?? defaults.modelId,
           workspace: workspace === undefined ? undefined : expandTilde(workspace),
           accessMode: definition.accessMode ?? defaults.accessMode ?? 'auto',
+          executionMode,
+          ...(mergedToolCapabilities && Object.keys(mergedToolCapabilities).length > 0
+            ? { toolCapabilities: mergedToolCapabilities }
+            : {}),
           limits: { ...defaults.limits, ...definition.limits },
         }
         if (agent.accessMode !== 'auto' && agent.accessMode !== 'full') {
@@ -553,8 +573,8 @@ export class KeikoApp {
         }
       }
       for (const agent of agents.values()) {
-        // 仅在启动时补齐缺省目录；显式路径继续由创建 Run 时校验，不自动创建。
-        if (agent.workspace === undefined) {
+        // 沙盒智能体不准备默认宿主工作目录；本机智能体仅在启动时补齐缺省目录。
+        if ((agent.executionMode ?? 'host') !== 'sandbox' && agent.workspace === undefined) {
           agent.workspace = prepareAgentWorkingDirectory(this.paths, agent.id)
         }
         // 启动时只补齐档案，正文在每次新建或恢复执行时重新装配。
@@ -562,7 +582,7 @@ export class KeikoApp {
       }
 
       const managedAgentFields = new Set<keyof UpdateAgentConfigurationInput>()
-      for (const field of ['name', 'modelId', 'workspace', 'accessMode'] as const) {
+      for (const field of ['name', 'modelId', 'workspace', 'accessMode', 'executionMode', 'toolCapabilities'] as const) {
         if (config.agents !== undefined || config.agentConfig?.[field] !== undefined) managedAgentFields.add(field)
       }
       if (config.modelResolver) managedAgentFields.add('modelId')
@@ -583,12 +603,31 @@ export class KeikoApp {
         this.storageCoordinator, (sessionId) => runtime?.isSessionActive(sessionId) ?? false,
         sessionRoutingSettings.historyCleanup, (sessionId) =>
           Boolean(runtime?.isSessionPreparing(sessionId) || this.sessionInputs?.isSessionActive(sessionId) || this.imageAttachments?.isSessionActive(sessionId) || this.sessionPlans?.isSessionActive(sessionId) ||
+            this.sandboxFiles?.isSessionActive(sessionId) || this.sandboxPool?.isSessionActive(sessionId) ||
             this.channelMessageDelivery?.isSessionActive(sessionId)), conversationStore)
       this.store.installNotificationStager((agentId, event) => conversationEntries.stageNotification(agentId, event))
       this.store.installAgentAdmission((agentId) => {
         this.agentStores.assertAvailable(agentId)
         if (!agents.has(agentId)) throw Object.assign(new Error('Agent not found'), { code: 'AGENT_NOT_FOUND' })
       })
+      this.store.installSandboxRunAdmission((session) => {
+        const targetAgent = agents.get(session.agentId)
+        const sessionMode = session.executionMode ?? 'host'
+        const agentMode = targetAgent?.executionMode ?? 'host'
+        if (sessionMode !== agentMode) {
+          throw Object.assign(
+            new Error('当前会话的执行模式与智能体最新设置不一致，请新建对话继续。'),
+            { code: 'SANDBOX_EXECUTION_MODE_MISMATCH' },
+          )
+        }
+        if (sessionMode === 'sandbox') {
+          this.sandboxCapabilities.assertAvailable()
+        }
+      })
+      this.sandboxFiles = new SandboxFileStore(this.paths, this.agentStores, this.store, this.storageCoordinator)
+      this.sandboxPool = new LinuxSandboxInterpreterPool(this.paths.runtimePath, this.sandboxCapabilities, this.sandboxFiles)
+      this.store.installToolResultFileCommitter((session, stagedFileIds) =>
+        this.sandboxFiles.commitStagedFilesInTransaction(session, stagedFileIds))
       this.imageAttachments = new ImageAttachmentService(this.paths, this.agentStores, this.store, this.storageCoordinator, imageModelError)
       this.channelIngress = new ChannelIngressCoordinator(
         this.agentStores, this.store, this.storageCoordinator, { attachments: this.imageAttachments, modelError: imageModelError },
@@ -620,6 +659,7 @@ export class KeikoApp {
       })
       this.sessionCleanupWorker = new SessionCleanupWorker(this.paths, this.store, this.jobs, this.storageCoordinator, this.agentStores,
         (runId) => this.taskRuntime.cancel(runId, 'SESSION_EXPIRED'), this.telemetry)
+      this.sessionCleanupWorker.installSandboxCleanup((sessionId) => this.sandboxPool.destroySession(sessionId, 'cancelled'))
       this.jobs.register('session.delete', this.sessionCleanupWorker)
       this.store.installSessionDeletions(this.sessionCleanupWorker)
       const mcpOAuthStore = new McpFileOAuthStore(this.paths.mcpOAuthFilePath)
@@ -630,6 +670,8 @@ export class KeikoApp {
         catalogLimits: { ...settings.mcpCatalogLimits, ...config.mcpCatalogLimits },
         oauthStore: mcpOAuthStore,
         assertSchemaSupported: assertToolSchemaSupported,
+        sandboxFileStaging: this.sandboxFiles,
+        getSandboxFileDeliveryThresholdBytes: () => this.sandboxCapabilities.getEffectiveLimits().mcpFileDeliveryThresholdBytes,
         onDiagnostic: (serverId, message) => {
           this.logger?.log('warn', 'MCP', `${serverId}: ${message}`)
         },
@@ -700,7 +742,8 @@ export class KeikoApp {
       this.toolRuntime = new PiToolRuntime(this.store,
         [...createPiTools(), ...createWebTools(), ...createTaskGroupTools(this.store), ...createMemoryTools(this.agentMemoryStore, this.store, this.agentHistoryService),
           ...createProfileTools(this.agentProfileService, this.store, this.channelStore), createQuestionTool(),
-          ...createPlanTools(this.sessionPlans, this.store, this.channelStore), ...createVaultTools(this.vault)], this.mcpRuntime, this.telemetry, this.vault, this.extensions.runtime)
+          ...createPlanTools(this.sessionPlans, this.store, this.channelStore), ...createVaultTools(this.vault),
+          ...createSandboxTools(this.sandboxPool, this.sandboxFiles)], this.mcpRuntime, this.telemetry, this.vault, this.extensions.runtime)
 
       // Pi 消费宿主确认的 Session 路径，所有运行事实仍由分库 facade 协调。
       this.taskRuntime = runtime = new PiTaskRuntime(
@@ -713,6 +756,8 @@ export class KeikoApp {
         this.mcpRuntime,
         {
           conversationStore,
+          sandboxCapabilities: this.sandboxCapabilities,
+          sandboxEmptyWorkingDirectory: () => this.sandboxPool.ensureEmptyWorkingDirectory(),
           telemetry: this.telemetry,
           assertExecutionAdmission: () => this.assertUpdateAdmission(),
           attachments: this.imageAttachments,
@@ -923,6 +968,7 @@ export class KeikoApp {
               'SELECT id FROM sessions').all() as { id: string }[] : []
             sessions.push(...this.sessionCleanupWorker.list(id).map(({ sessionId }) => ({ id: sessionId })))
             return sessions.some((session) => this.taskRuntime.isSessionActive(session.id) || this.taskRuntime.isSessionPreparing(session.id) ||
+              this.sandboxFiles.isSessionActive(session.id) || this.sandboxPool.isSessionActive(session.id) ||
               this.sessionCleanupWorker.isSessionActive(session.id)) || this.memoryCurationWorker.isActive(id) ||
               this.memoryCurationService.hasPendingOperations(id) || this.agentMemoryStore.hasPendingOperations(id) ||
               this.agentProfileService.hasPendingOperations(id) || this.jobs.hasActive(id, 'session.delete')
@@ -954,7 +1000,9 @@ export class KeikoApp {
           hostManaged: config.agents !== undefined || config.agentConfig !== undefined ||
             config.modelResolver !== undefined || config.defaultAgentId !== undefined,
           prepare: (agent) => {
-            if (agent.workspace === undefined) agent.workspace = prepareAgentWorkingDirectory(this.paths, agent.id)
+            if ((agent.executionMode ?? 'host') !== 'sandbox' && agent.workspace === undefined) {
+              agent.workspace = prepareAgentWorkingDirectory(this.paths, agent.id)
+            }
             this.agentProfileStore.ensureAndLoad(agent.id)
             this.agentStores.ensureAgent(agent.id)
             this.store?.notifyOverviewChanged(agent.id)
@@ -963,6 +1011,40 @@ export class KeikoApp {
           assertDirectoryAvailable: (directory) => this.agentDeletion.assertDirectoryAvailable(directory),
           remove: (agentId, input) => this.agentDeletion.delete(agentId, input),
           preview: (agentId) => this.agentDeletion.preview(agentId),
+          sandboxCapabilities: this.sandboxCapabilities,
+          assertExecutionModeSwitchAllowed: (agentId, nextMode) => {
+            if (this.taskRuntime.getExecutionConfigurations().some((cfg) => cfg.agentId === agentId)) {
+              throw Object.assign(new Error('该智能体当前存在运行中的任务，请等待任务结束后再切换执行模式。'), {
+                code: 'SANDBOX_AGENT_BUSY',
+              })
+            }
+            if (this.agentStores.isOpen(agentId)) {
+              const activeRow = this.agentStores.getDatabase(agentId)
+                .prepare("SELECT 1 FROM runs WHERE status IN ('pending', 'running', 'waiting_approval', 'waiting_input', 'interrupted', 'cancelling') LIMIT 1")
+                .get()
+              if (activeRow) {
+                throw Object.assign(new Error('该智能体存在未结束的任务，请等待任务完成后再切换执行模式。'), {
+                  code: 'SANDBOX_AGENT_BUSY',
+                })
+              }
+            }
+            if (nextMode === 'sandbox') {
+              const currentSettings = this.settingsManager!.loadSettings()
+              if (currentSettings.bindings?.some((binding) => normalizeConfiguredAgentId(binding.agentId) === agentId)) {
+                throw Object.assign(new Error('该智能体已绑定消息渠道，请先解绑渠道后再切换为沙盒执行模式。'), {
+                  code: 'SANDBOX_AGENT_BUSY',
+                })
+              }
+              if (this.automationService.getAgentDeletionBlockers(agentId).length > 0) {
+                throw Object.assign(new Error('该智能体仍关联自动化规则，请先修改或删除相关自动化后再切换为沙盒执行模式。'), {
+                  code: 'SANDBOX_AGENT_BUSY',
+                })
+              }
+            }
+          },
+          onExecutionModeSwitched: (agentId) => {
+            void this.sandboxPool.reclaimAgentIdle(agentId)
+          },
         }, this.agentProfileStore)
       const hasBlockingDeletion = () => this.jobs.hasActive(undefined, 'agent.delete') || this.jobs.hasActive(undefined, 'session.delete')
       const assertMaintenanceIdle = async (code: string, message: string) => {
@@ -1129,6 +1211,15 @@ export class KeikoApp {
       await this.sessionHistoryWorker.prepareStartup()
       signal.throwIfAborted()
 
+      this.logStartupStage('sandbox capability probe')
+      const sandboxSummary = await this.sandboxCapabilities.initialize()
+      if (!sandboxSummary.available && sandboxSummary.status === 'probe_failed') {
+        this.logger?.log('warn', 'Sandbox', `Linux sandbox self-check failed (${sandboxSummary.reasonCode ?? 'SANDBOX_PROBE_FAILED'}): ${sandboxSummary.message ?? ''}`)
+      }
+      signal.throwIfAborted()
+      await this.sandboxFiles.reconcileOnStartup()
+      signal.throwIfAborted()
+
       this.logStartupStage('MCP catalogs')
       // 3. 从 mcp.json 的已加载配置重建内存目录，恢复前核对稳定的配置与 Schema 身份。
       for (const failure of await this.mcpServerService.refreshEnabledCatalogs()) {
@@ -1154,6 +1245,8 @@ export class KeikoApp {
         vault: this.vault,
         authService: this.authService,
         attachments: this.imageAttachments,
+        sandboxCapabilities: this.sandboxCapabilities,
+        sandboxFiles: this.sandboxFiles,
         inputs: this.sessionInputs,
         plans: this.sessionPlans,
         managedBrowser: this.managedBrowser,
@@ -1273,15 +1366,7 @@ export class KeikoApp {
 
   /** 先原子保存访问模式，再更新共享 Agent；携带 expectedRevision 时核验乐观锁，失败不改变运行时。 */
   private updateAgentAccessMode(agentId: string, accessMode: AccessMode, expectedRevision?: string): AgentSummary {
-    const agent = this.agentConfiguration.update(agentId, { accessMode }, expectedRevision)
-    return {
-      id: agent.id,
-      name: agent.name,
-      modelId: agent.modelId,
-      workspace: agent.workspace,
-      accessMode: agent.accessMode,
-      revision: agent.revision,
-    }
+    return this.agentConfiguration.update(agentId, { accessMode }, expectedRevision)
   }
 
   /** 在错误进入持久化、SSE 或文件日志前移除当前模型凭据，并保留非敏感的错误格式。 */
@@ -1328,8 +1413,11 @@ export class KeikoApp {
       dataRoot: this.paths.dataRoot,
       homeDirectory: resolveHomeDirectory(),
       executable: process.argv[1] ?? process.execPath,
+      platform: this.sandboxCapabilities.getSummary().platform,
+      sandbox: this.sandboxCapabilities.getSummary(),
       capabilities: [
         'runs',
+        'sandbox-execution',
         'chat-images',
         'session-input-queue',
         'session-plans',
@@ -1500,6 +1588,8 @@ export class KeikoApp {
     await this.sessionInputs.stop()
     await this.automationScheduler.stop()
     await this.imageAttachments.stop()
+    await this.sandboxPool.stop()
+    await this.sandboxFiles.stop()
     await this.sessionCleanupWorker.stop()
     await this.channelManager.stop()
     await this.mcpRuntime.close()

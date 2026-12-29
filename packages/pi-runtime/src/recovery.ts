@@ -287,6 +287,11 @@ export class PiRecoveryService {
       report.failedUnknownRuns.push(run.id)
       return
     }
+    if ((session.executionMode ?? 'host') !== (agent.executionMode ?? 'host')) {
+      await this.fail(run, 'SANDBOX_EXECUTION_MODE_MISMATCH', '会话执行模式与智能体当前配置不一致，无法自动恢复。')
+      report.failedRecoveryRuns.push({ runId: run.id, errorCode: 'SANDBOX_EXECUTION_MODE_MISMATCH' })
+      return
+    }
     if (run.execution.origin.kind === 'automation' && this.automationRecoveryGuard) {
       const verdict = await this.automationRecoveryGuard(run)
       if (!verdict.allowResume) {

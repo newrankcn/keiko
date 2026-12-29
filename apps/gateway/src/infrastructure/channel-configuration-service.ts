@@ -113,6 +113,10 @@ export class ChannelConfigurationService {
       const agentId = normalizeAgentId(binding.agentId)
       this.agentAdmission(agentId)
       if (!this.agents.has(agentId)) throw invalidConfiguration(`路由智能体不存在：${agentId}`)
+      const agent = typeof this.agents.get === 'function' ? this.agents.get(agentId) : undefined
+      if (agent?.executionMode === 'sandbox') {
+        throw invalidConfiguration(`沙盒模式智能体不支持绑定消息渠道：${agentId}`)
+      }
       return { ...binding, agentId }
     })
     return { channels: { ...current.channels, wecom: { ...input.configuration, accounts } }, bindings }

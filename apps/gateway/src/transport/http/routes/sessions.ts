@@ -17,14 +17,19 @@ import {
   type SessionStore,
   type RunExecutionSnapshot,
   type ConversationRunSource,
+  type SandboxCapabilityPort,
   type TraceQueryPort,
   type Session,
 } from '@keiko/protocol'
 
-/** 按会话状态、来源与过期时间计算只读入口能力，供 REST 列表与控制面事件流共用。 */
+/** 按会话状态、来源、执行模式一致性与过期时间计算只读入口能力，供 REST 列表与控制面事件流共用。 */
 export function computeSessionCapabilities(
   session: Session,
   resolveAutomationId?: (sessionId: string, sessionKey: string) => string | undefined,
+  executionContext?: {
+    resolveAgent?: (agentId: string) => AgentConfig | undefined
+    sandboxCapabilities?: SandboxCapabilityPort
+  },
 ) {
   const parts = parseSessionKey(session.sessionKey)
   if (parts.kind === 'automation') {
@@ -39,8 +44,19 @@ export function computeSessionCapabilities(
   if (session.expiresAt && Date.parse(session.expiresAt) <= Date.now()) {
     return { canStartRun: false }
   }
+  let canStartRun = session.status === 'active' && parts.kind === 'local'
+  if (canStartRun && executionContext) {
+    const sessionMode = session.executionMode ?? 'host'
+    const targetAgent = executionContext.resolveAgent?.(session.agentId)
+    if (targetAgent && (targetAgent.executionMode ?? 'host') !== sessionMode) {
+      canStartRun = false
+    } else if (sessionMode === 'sandbox' && executionContext.sandboxCapabilities &&
+        !executionContext.sandboxCapabilities.getSummary().available) {
+      canStartRun = false
+    }
+  }
   return {
-    canStartRun: session.status === 'active' && parts.kind === 'local',
+    canStartRun,
     ...(parts.kind !== 'local' ? { canQueueWebInput: true } : {}),
   }
 }
@@ -52,21 +68,23 @@ export function registerSessionRoutes(
     store: SessionStore
     agentConfig: AgentConfig
     agents?: AgentCatalog
+    sandboxCapabilities?: SandboxCapabilityPort
     telemetry?: Pick<TraceQueryPort, 'sessionStatistics'>
     automations?: import('../../../infrastructure/automations/automation-service.js').AutomationService
   },
 ): void {
   const { store } = dependencies
   const gatewayVersion = readKeikoVersion()
+  const resolveAgent = (agentId: string): AgentConfig | undefined =>
+    dependencies.agents?.get(agentId) ?? (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
+
   const capabilities = (session: Session) => computeSessionCapabilities(
     session,
     dependencies.automations
       ? (sessionId, sessionKey) => dependencies.automations!.resolveAutomationIdForSession(sessionId, sessionKey)
       : undefined,
+    { resolveAgent, sandboxCapabilities: dependencies.sandboxCapabilities },
   )
-
-  const resolveAgent = (agentId: string): AgentConfig | undefined =>
-    dependencies.agents?.get(agentId) ?? (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
 
   /** 校验新建会话时的有效权限模式：无论显式传 full 还是经 null/省略继承 full 智能体，均须具备 chat:full_access。 */
   const assertCreateFullAccessPermission = (request: FastifyRequest, body: unknown): void => {

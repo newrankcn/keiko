@@ -52,6 +52,10 @@ export interface AgentConfig {
   workspace?: string
   /** 会话未指定权限偏好时采用的默认工具访问模式。 */
   accessMode?: AccessMode
+  /** 新会话默认继承的执行模式；缺省为 host，sandbox 仅支持通过隔离自检的 Linux Gateway。 */
+  executionMode?: import('./sandbox.js').AgentExecutionMode
+  /** Agent 级可配置工具能力组；省略项按执行模式默认值解析。 */
+  toolCapabilities?: import('./sandbox.js').AgentToolCapabilities
   /** 运行限制配置 */
   limits: AgentLimits
 }
@@ -87,5 +91,9 @@ export interface AgentDefinition {
   workspace?: string
   /** 省略时使用 auto；未知值必须在配置加载阶段拒绝。 */
   accessMode?: AccessMode
+  /** 省略时使用 host；未知值必须在配置加载阶段拒绝。 */
+  executionMode?: import('./sandbox.js').AgentExecutionMode
+  /** 可选工具能力组配置；未知键或非布尔值拒绝。 */
+  toolCapabilities?: import('./sandbox.js').AgentToolCapabilities
   limits?: Partial<AgentLimits>
 }

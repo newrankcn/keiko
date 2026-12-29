@@ -17,6 +17,7 @@ export class SessionCleanupWorker implements BusinessJobHandler, SessionDeletion
   private readonly settlements = new Map<string, Promise<void>>()
   private stopping = false
   private messageCleanup: (operation: SessionDeleteArgs) => void = () => { throw factsConflict() }
+  private sandboxCleanup: (sessionId: string) => Promise<void> = async () => undefined
 
   constructor(private readonly paths: StoragePaths, private readonly storage: StorageFacade,
     private readonly runner: JobRunner, private readonly coordinator: StorageCoordinator,
@@ -29,6 +30,9 @@ export class SessionCleanupWorker implements BusinessJobHandler, SessionDeletion
 
   /** 消息清理必须持久登记，主删除 Job 才允许成功并释放文件/创建键门禁。 */
   installMessageCleanup(enqueue: (operation: SessionDeleteArgs) => void): void { this.messageCleanup = enqueue }
+
+  /** 删除会话目录前销毁关联的空闲沙盒解释器（不持存储锁等待退出）。 */
+  installSandboxCleanup(cleanup: (sessionId: string) => Promise<void>): void { this.sandboxCleanup = cleanup }
 
   /** 所有未解决状态都保持门禁，普通失败不会重新启用会话。 */
   find(sessionId: string): SessionDeleteArgs | null { return this.pending.get(sessionId)?.args ?? null }
@@ -105,6 +109,7 @@ export class SessionCleanupWorker implements BusinessJobHandler, SessionDeletion
     const span = this.telemetry.startSpan('keiko.background.execute', { scope: 'keiko.background', parent: null,
       attributes: { 'keiko.background.type': 'session_cleanup', 'keiko.session.id': args.sessionId, 'keiko.agent.id': args.agentId } })
     try {
+      await this.sandboxCleanup(args.sessionId)
       await span.run(() => removeOwnedDirectory(this.paths.dataRoot,
         resolveSessionStorageDirectory(this.paths, args.agentId, args.sessionId), args.directory))
       return { sessionDeleted: true, filesRemoved: true }

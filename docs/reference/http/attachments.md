@@ -186,9 +186,17 @@ Run 和正式用户 Message 返回可选 `attachments` 元数据数组；Run.att
 | path | `attachmentId` | `string` | 是 | 路由目标标识 |
 | body | `—` | `—` | 否 | 无请求体 |
 
-传输说明：`200 OK`，返回原始图片二进制，设置对应的 `Content-Type`、`Cache-Control: no-store` 和 `X-Content-Type-Options: nosniff`。
+传输说明：`200 OK`，返回原始二进制，设置对应的 `Content-Type`、`Cache-Control: no-store` 和 `X-Content-Type-Options: nosniff`。当 `attachmentId` 为通用/沙盒文件（`fil_` 前缀）时，额外强制返回 `Content-Disposition: attachment; filename*=UTF-8''...` 与 `Content-Security-Policy: sandbox`，阻止浏览器在业务页同源内联执行 HTML/SVG 脚本。
 
 查找校验会话归属，读取核对文件大小与 SHA-256。上传成功后即可读取，Session 存在期间不因未发送而到期。单图缺失不影响历史消息正文，客户端显示“图片不可用”。
+
+## 会话通用与沙盒文件（`/v1/sessions/:sessionId/files`）
+
+通用/沙盒文件复用 Agent 库 `attachments` 表（`id` 前缀 `fil_`，`metadata.kind = "file"`），单文件上限 `50 MiB`，单会话上限 `100` 个文件、总计 `200 MiB`。
+
+- `GET /v1/sessions/:sessionId/files`（需已登录认证）：返回 `{ files: FileAttachment[] }`，列出本会话所有已提交（`ready`）的上传数据文件、MCP 交付数据集、Python 脚本与生成报告。
+- `POST /v1/sessions/:sessionId/files`（需 `chat:write` 权限）：以原始二进制请求体上传数据文件至本会话 `/inputs/` 只读区，支持请求头 `X-Keiko-File-Name`（URL 编码文件名）、`Content-Type` 与可选 `Idempotency-Key`（同键同内容幂等返回原记录，同键异内容返回 `409 IDEMPOTENCY_CONFLICT`），成功返回 `201 { file: FileAttachment }`。
+- 下载直接复用 `GET /v1/sessions/:sessionId/attachments/:attachmentId/content`（携带 `fil_` ID）。
 
 ## 错误
 

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Project, RunStatus, Session } from '@keiko/protocol/domain'
-import { Activity, Check, FolderGit2, FolderTree, Globe, PanelLeft, PanelRight, Pencil, Play, SquareTerminal, WifiOff, X } from 'lucide-react'
+import { Activity, Box, Check, FolderGit2, FolderTree, Globe, PanelLeft, PanelRight, Pencil, Play, SquareTerminal, WifiOff, X } from 'lucide-react'
 import type { BuiltinSidebarPageId } from '../../models/layout/right-sidebar.js'
 import { getSessionDisplayTitle } from '../../models/workspace/sidebar.js'
 import { getSessionChannelLabel } from '../../models/workspace/session-source.js'
@@ -48,7 +48,7 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ru
   handleResumeRun, isGatewayHealthy, prepareGatewayAndInitialize, contextWindow,
   fileManagerAvailable, gitAvailable, browserAvailable, terminalOpen, onToggleTerminal,
   rightSidebarOpen, rightSidebarDocked = false, activeBuiltinPage, onToggleBuiltinTab, onToggleDetails,
-  isAutomation = false }: {
+  isAutomation = false, isSandbox = false, sandboxUnavailable = false }: {
   isNarrow: boolean; onOpenSidebar: () => void; currentSession: Session | null; runStatus?: RunStatus; effectiveProject?: Project
   onRename: (id: string, title: string | null) => Promise<void>; handleResumeRun: () => void
   isGatewayHealthy: boolean; prepareGatewayAndInitialize: () => void; contextWindow?: number
@@ -57,16 +57,18 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ru
   terminalOpen: boolean; onToggleTerminal?: () => void
   rightSidebarOpen: boolean; rightSidebarDocked?: boolean; activeBuiltinPage: BuiltinSidebarPageId | null
   onToggleBuiltinTab: (pageId: BuiltinSidebarPageId) => void; onToggleDetails: () => void
-  isAutomation?: boolean
+  isAutomation?: boolean; isSandbox?: boolean; sandboxUnavailable?: boolean
 }) {
   const [isEditingTitle, setIsEditingTitle] = useState(false)
   const [editedTitle, setEditedTitle] = useState('')
   useEffect(() => { setIsEditingTitle(false) }, [currentSession?.id])
   const tools: readonly SessionActionTool[] = [
-    { label: '工作区终端', description: 'Ctrl + ` · 在 Gateway 主机执行', Icon: SquareTerminal, onSelect: onToggleTerminal, expanded: terminalOpen },
-    { label: '文件管理器', Icon: FolderTree, onSelect: fileManagerAvailable ? () => onToggleBuiltinTab('file-manager') : undefined, expanded: activeBuiltinPage === 'file-manager' },
-    { label: 'Git', Icon: FolderGit2, onSelect: gitAvailable ? () => onToggleBuiltinTab('git') : undefined, expanded: activeBuiltinPage === 'git' },
-    { label: '浏览器', Icon: Globe, onSelect: browserAvailable ? () => onToggleBuiltinTab('browser') : undefined, expanded: activeBuiltinPage === 'browser' },
+    ...(!isSandbox ? [
+      { label: '工作区终端', description: 'Ctrl + ` · 在 Gateway 主机执行', Icon: SquareTerminal, onSelect: onToggleTerminal, expanded: terminalOpen },
+      { label: '文件管理器', Icon: FolderTree, onSelect: fileManagerAvailable ? () => onToggleBuiltinTab('file-manager') : undefined, expanded: activeBuiltinPage === 'file-manager' },
+      { label: 'Git', Icon: FolderGit2, onSelect: gitAvailable ? () => onToggleBuiltinTab('git') : undefined, expanded: activeBuiltinPage === 'git' },
+      { label: '浏览器', Icon: Globe, onSelect: browserAvailable ? () => onToggleBuiltinTab('browser') : undefined, expanded: activeBuiltinPage === 'browser' },
+    ] : []),
     { label: '执行链路', Icon: Activity, onSelect: () => onToggleBuiltinTab('trace'), expanded: activeBuiltinPage === 'trace' },
   ]
   return (
@@ -143,6 +145,15 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ru
               >
                 {getSessionDisplayTitle(currentSession)}
               </span>
+              {isSandbox && (
+                <Badge
+                  variant={sandboxUnavailable ? 'warning' : 'secondary'}
+                  className="shrink-0 gap-1 rounded-md px-1.5 py-0 h-5 text-[11px] font-normal"
+                >
+                  <Box className="h-3 w-3" aria-hidden="true" />
+                  <span>{sandboxUnavailable ? '沙盒（不可用）' : '沙盒'}</span>
+                </Badge>
+              )}
               {(() => {
                 const channelLabel = getSessionChannelLabel(currentSession)
                 return channelLabel ? (
@@ -176,7 +187,16 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ru
           <span className="truncate text-[14px] font-semibold text-foreground">
             新对话
           </span>
-          {effectiveProject && (
+          {isSandbox && (
+            <Badge
+              variant={sandboxUnavailable ? 'warning' : 'secondary'}
+              className="shrink-0 gap-1 rounded-md px-1.5 py-0 h-5 text-[11px] font-normal"
+            >
+              <Box className="h-3 w-3" aria-hidden="true" />
+              <span>{sandboxUnavailable ? '沙盒（不可用）' : '沙盒'}</span>
+            </Badge>
+          )}
+          {!isSandbox && effectiveProject && (
             <span title={effectiveProject.name} className="max-w-40 truncate rounded-full bg-secondary px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
               📁 {effectiveProject.name}
             </span>

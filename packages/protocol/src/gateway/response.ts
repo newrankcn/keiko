@@ -428,6 +428,15 @@ export const GATEWAY_HTTP_ERRORS = {
   AUTOMATION_OPTIMIZE_BUSY: { code: 52713, status: 429, message: '草稿优化正在进行中，请稍候' },
   AUTOMATION_OPTIMIZE_TIMEOUT: { code: 52714, status: 504, message: '草稿优化超时，请稍后重试' },
   AUTOMATION_HIGH_FREQUENCY_CONFIRMATION_REQUIRED: { code: 52715, status: 428, message: '高频执行会显著增加模型与存储消耗，请确认后再启用' },
+
+  // 52800–52899：本地沙盒执行与会话文件交付。
+  SANDBOX_PLATFORM_UNSUPPORTED: { code: 52801, status: 400, message: '当前服务运行平台不支持沙盒执行模式' },
+  SANDBOX_UNAVAILABLE: { code: 52802, status: 503, message: '沙盒执行环境当前不可用' },
+  SANDBOX_EXECUTION_MODE_MISMATCH: { code: 52803, status: 409, message: '会话执行模式与智能体当前配置不一致，请新建会话' },
+  SANDBOX_AGENT_BUSY: { code: 52804, status: 409, message: '智能体仍有在途任务、渠道绑定或自动化规则，暂不可切换执行模式' },
+  SANDBOX_CAPACITY_EXCEEDED: { code: 52805, status: 503, message: '沙盒计算并发已满，请稍后重试' },
+  SANDBOX_QUOTA_EXCEEDED: { code: 52806, status: 413, message: '会话沙盒文件数量或总容量超出配额' },
+  SANDBOX_FILE_DELIVERY_FAILED: { code: 52807, status: 500, message: '工具结果已返回，但沙盒文件提交失败' },
 } as const satisfies Record<string, GatewayHttpErrorDefinition>
 
 export type GatewayHttpErrorName = keyof typeof GATEWAY_HTTP_ERRORS

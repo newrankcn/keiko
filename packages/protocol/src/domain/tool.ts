@@ -50,8 +50,12 @@ export interface ToolResult {
   durationMs: number
   /** 原生 edit/write 的历史差异；null 表示确认无内容变化，省略表示未采集。 */
   fileChange?: ToolFileChange | null
-  /** 非模型子调用的图片描述；正文不内联图片，文件随所属 Session 保存。 */
+  /** 非模型子调用的图片或会话文件描述；正文不内联大文件，文件随所属 Session 保存。 */
   attachments?: readonly import('./attachment.js').Attachment[]
+  /** 仅进程内暂存句柄：待与工具结果在同一 SQLite 事务中原子发布的沙盒文件 ID，不直接持久化。 */
+  stagedFileIds?: readonly string[]
+  /** 沙盒解释器重置提示；若存在则一并呈现给用户与模型。 */
+  sandboxResetNotice?: import('./sandbox.js').SandboxResetNotice
 }
 
 /** 活动模型会话可消费的最小富工具结果；持久化结果从 Session 的 SQLite Entry 投影。 */

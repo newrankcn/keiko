@@ -26,6 +26,8 @@ import {
   listModelProviders,
 } from '../../models/gateway/api.js'
 import { isVersionConflictError, notifyVersionConflict } from '../../models/gateway/version-conflict.js'
+import { resolveSandboxSelectionState, useGatewayCapabilities } from '../../models/gateway/capabilities-store.js'
+import { SandboxFilesBar } from '../../features/conversation/SandboxFilesBar.js'
 import { getNewSessionDraftKey, promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
 import { useConversation } from '../../features/conversation/useConversation.js'
 import { useConversationSubmission } from '../../features/conversation/useConversationSubmission.js'
@@ -725,16 +727,32 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     (canFullAccess || (currentSession.permissionMode ?? effectiveAgent?.accessMode) !== 'full') &&
     inputQueue.snapshot?.sessionId === currentSession.id && !inputQueue.error && !queueInputs && !conversation.isLoading && !conversation.error &&
     !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode)
+  const gatewayCapabilities = useGatewayCapabilities()
+  const sandboxState = resolveSandboxSelectionState(gatewayCapabilities)
+  const expectedExecutionMode = currentSession
+    ? (currentSession.executionMode ?? 'host')
+    : (effectiveAgent?.executionMode ?? 'host')
+  const isSandboxMode = expectedExecutionMode === 'sandbox'
+  const sandboxModeMismatched = Boolean(
+    currentSession &&
+    effectiveAgent &&
+    (currentSession.executionMode ?? 'host') !== (effectiveAgent.executionMode ?? 'host'),
+  )
+  const sandboxUnavailableForRun = isSandboxMode && !sandboxState.selectable
+
   const submission = useConversationSubmission({
     draftKey: promptDraftKey,
-    session: currentSession, agentId: effectiveAgentId || null, projectId: draftProjectId,
-    workDirectory: effectiveWorkDirectory,
-    sessionMode: currentSession?.mode ?? draftSessionMode,
+    session: currentSession,
+    agentId: effectiveAgentId || null,
+    expectedExecutionMode,
+    projectId: isSandboxMode ? null : draftProjectId,
+    workDirectory: isSandboxMode ? null : effectiveWorkDirectory,
+    sessionMode: isSandboxMode ? 'normal' : (currentSession?.mode ?? draftSessionMode),
     permissionMode: (currentSession ? currentSession.permissionMode : effectiveDraftPermissionMode) ?? null,
     modelId: effectiveModelId,
     thinkingLevel: effectiveThinkingLevel,
-    canStartRun: canSubmitInput,
-    canImplementPlan,
+    canStartRun: canSubmitInput && !sandboxUnavailableForRun && !sandboxModeMismatched,
+    canImplementPlan: isSandboxMode ? false : canImplementPlan,
     queueInputs,
     targetInboxId: replies.selected?.inboxId,
     onTargetInvalid: replies.invalidate,
@@ -1006,6 +1024,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     promptDisabledReason = '服务未连接，请先确保本地 Keiko Gateway 已启动'
   } else if (currentSession && currentSessionExpired) {
     promptDisabledReason = '会话已过期，正在清理，请打开当前会话或新建会话'
+  } else if (sandboxModeMismatched) {
+    promptDisabledReason = '当前会话的执行模式与智能体最新设置不一致，历史记录与文件仍可查看下载，请新建对话继续。'
+  } else if (sandboxUnavailableForRun) {
+    promptDisabledReason = sandboxState.reason
   } else if (currentSession && currentSessionCapabilities !== undefined && !canSubmitInput) {
     promptDisabledReason = currentSessionSource?.isExternal
       ? '外部渠道会话只能由原消息渠道追加新任务'
@@ -1066,17 +1088,17 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     currentSession, effectiveProjectId, effectiveProject, gitAccess])
   const terminal = useTerminalWorkspace(
     terminalOwner,
-    isAutomationView ? null : terminalTarget,
-    isGatewayHealthy && !currentSessionExpired && !isAutomationView,
+    isAutomationView || isSandboxMode ? null : terminalTarget,
+    isGatewayHealthy && !currentSessionExpired && !isAutomationView && !isSandboxMode,
     onAuthenticationRequired,
   )
-  const fileManagerAvailable = canReadFileManager && fileManagerRoots.length > 0
+  const fileManagerAvailable = !isSandboxMode && canReadFileManager && fileManagerRoots.length > 0
   const fileManagerUnavailableReason = !canReadFileManager
     ? ('no-permission' as const)
     : fileManagerRoots.length === 0
       ? ('no-root' as const)
       : undefined
-  const gitAvailable = Boolean(gitDirectory && effectiveAgent)
+  const gitAvailable = !isSandboxMode && Boolean(gitDirectory && effectiveAgent)
   const handleOpenFileManagerFile = useCallback((target: { root: string; path: string; initialMode?: 'edit' | 'preview' }) => {
     setRightSidebar((current) =>
       openOrFocusTab(current, {
@@ -1219,7 +1241,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} browserAvailable={browserAvailable}
     rightSidebarOpen={rightSidebar.open} rightSidebarDocked={isWide && rightSidebar.open} activeBuiltinPage={activeRightPage}
     onToggleBuiltinTab={handleToggleBuiltinTab} onToggleDetails={handleToggleRightSidebar}
-    isAutomation={isAutomationSession} />
+    isAutomation={isAutomationSession} isSandbox={isSandboxMode} sandboxUnavailable={sandboxUnavailableForRun || sandboxModeMismatched} />
   const replyToStateRef = useRef({ pending: submission.pending, select: replies.select })
   replyToStateRef.current = { pending: submission.pending, select: replies.select }
   const handleReplyTo = useCallback((target: import('@keiko/protocol/domain').WebReplyTarget) => {
@@ -1318,13 +1340,21 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   <div hidden={Boolean(pendingQuestion)}>
     <SessionTodoList key={`todos:${timelineKey}`} sessionId={currentSession?.id ?? null} pendingInput={submission.pending} />
   </div>
+  {currentSession && currentSession.executionMode === 'sandbox' && (
+    <SandboxFilesBar
+      sessionId={currentSession.id}
+      canUpload={canWriteChat && isGatewayHealthy && !currentSessionExpired && !sandboxUnavailableForRun && !sandboxModeMismatched && Boolean(currentSessionCapabilities?.canStartRun)}
+      isGatewayHealthy={isGatewayHealthy}
+    />
+  )}
 
   {/* 底部任务 Prompt 输入区 */}
   <PromptComposer
+    isSandbox={isSandboxMode}
     queueContent={<SessionInputQueue key={timelineKey}
       snapshot={inputQueue.snapshot} error={inputQueue.error} onSnapshot={inputQueue.accept}
       operatorId={principal?.userId}
-      disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || !canSubmitInput || isUpdatingPermission}
+      disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || !canSubmitInput || isUpdatingPermission || sandboxUnavailableForRun || sandboxModeMismatched}
       canSteer={canWriteChat && activeRun?.status === 'running' && activeRun.execution.origin.kind === 'local' && !pendingApproval && !pendingQuestion} />}
     questionContent={pendingQuestion ? <QuestionComposer key={`${pendingQuestion.runId}:${pendingQuestion.id}`}
       question={pendingQuestion} drafts={questionDrafts.current}
@@ -1333,11 +1363,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     draftKey={promptDraftKey}
     inputRef={promptInputRef}
     replyControl={<ChannelReplyControl key={timelineKey} replies={replies} disabled={!!submission.pending || isUpdatingPermission} />}
-    supportsImages={canWriteChat && (!currentSessionSource?.isExternal || channelQueue)}
-    directoryDisabled={currentSessionSource?.isExternal}
-    sessionMode={currentSession ? currentSession.mode : draftSessionMode}
+    supportsImages={!isSandboxMode && canWriteChat && (!currentSessionSource?.isExternal || channelQueue)}
+    directoryDisabled={isSandboxMode || currentSessionSource?.isExternal}
+    sessionMode={isSandboxMode ? 'normal' : (currentSession ? currentSession.mode : draftSessionMode)}
     onSelectSessionMode={handleSelectSessionMode}
-    canSelectSessionMode={canWriteChat && isGatewayHealthy && !currentSessionExpired &&
+    canSelectSessionMode={!isSandboxMode && canWriteChat && isGatewayHealthy && !currentSessionExpired &&
       !isUpdatingSessionMode && !isUpdatingWorktree && !isUpdatingPermission && !submission.pending && !hasQueuedInputs}
     modelId={effectiveModelId}
     modelSupportsImages={effectiveModel?.supportsImages}
@@ -1346,6 +1376,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       isUpdatingPermission || isUpdatingWorktree || isUpdatingSessionMode ||
       !!conversation.error ||
       !isGatewayHealthy ||
+      sandboxUnavailableForRun ||
+      sandboxModeMismatched ||
       Boolean(sessionId && !currentSession && hasLoadedSessions) ||
       (currentSession ? (currentSessionExpired || (currentSessionCapabilities !== undefined && !canSubmitInput)) : false)
     }
@@ -1364,9 +1396,15 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     currentAgent={effectiveAgent}
     defaultAgentId={defaultAgentId}
     onSelectAgent={(agentId) => {
+      const nextAgent = agents.find((a) => a.id === agentId)
+      const nextIsSandbox = nextAgent?.executionMode === 'sandbox'
       if (!currentSession) {
         setDraftAgentId(agentId)
-        if (draftProjectId) {
+        if (nextIsSandbox) {
+          setDraftProjectId(null)
+          setDraftWorkDirectory(null)
+          setDraftSessionMode('normal')
+        } else if (draftProjectId) {
           const prj = projects.find((p) => p.id === draftProjectId)
           if (prj?.agentId && prj.agentId !== agentId) {
             setDraftProjectId(null)
@@ -1375,10 +1413,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
         }
       } else {
         setDraftAgentId(agentId)
-        setDraftProjectId(currentSession.projectId ?? null)
+        setDraftProjectId(nextIsSandbox ? null : (currentSession.projectId ?? null))
         setDraftWorkDirectory(null)
+        setDraftSessionMode('normal')
         selectSession(null)
-        toast.info(`已切换至智能体 ${agents.find((a) => a.id === agentId)?.name || agentId}，可直接输入开始新会话`)
+        toast.info(`已切换至智能体 ${nextAgent?.name || agentId}，可直接输入开始新会话`)
       }
     }}
     availableModels={availableModels}
