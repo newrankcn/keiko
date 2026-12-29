@@ -1,14 +1,21 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
+import type {
+  KeikoDistributionManifest,
+  KeikoDistributionTarget,
+  KeikoServiceBundleManifest,
+} from '@keiko/protocol/gateway'
 import {
   resolveGatewayAppRoot,
   resolveGatewayDistPath,
   resolveGatewayDrizzleDir,
   resolveGatewayPackageJsonPath,
 } from '../src/infrastructure/app-root.js'
+import { verifyServiceBundleDirectory } from '../src/infrastructure/service-bundle.js'
 import {
   bundleServiceApp,
   isAllowedServiceExternal,
@@ -272,6 +279,19 @@ export const hasResize = typeof photon.resize === 'function';
     expect(nsisHook).toContain('Delete "$INSTDIR\\resources\\service.tar"')
   })
 
+  it('wires macOS Liquid Glass Assets.car and standard fallback icon assets cleanly', () => {
+    const builderConfig = fs.readFileSync(path.join(REPO_ROOT, 'apps/desktop/electron-builder.yml'), 'utf8')
+
+    expect(builderConfig).toContain('icon: assets/macos/Keiko.icns')
+    expect(builderConfig).toContain('CFBundleIconName: Keiko')
+    expect(builderConfig).toContain('from: assets/macos/Assets.car')
+    expect(builderConfig).toContain('to: Assets.car')
+    expect(fs.existsSync(path.join(REPO_ROOT, 'apps/desktop/assets/macos/Assets.car'))).toBe(true)
+    expect(fs.existsSync(path.join(REPO_ROOT, 'apps/desktop/assets/macos/Keiko.icns'))).toBe(true)
+    expect(fs.existsSync(path.join(REPO_ROOT, 'apps/desktop/assets/macos/Keiko.icon/icon.json'))).toBe(true)
+    expect(fs.existsSync(path.join(REPO_ROOT, 'apps/desktop/assets/windows/Keiko.ico'))).toBe(true)
+  })
+
   it('filters debug metadata, dmg blockmaps, and unsigned differential artifacts cleanly', () => {
     expect(shouldCollectDesktopArtifact('builder-debug.yml', { signed: false })).toBe(false)
     expect(shouldCollectDesktopArtifact('builder-debug.yml', { signed: true })).toBe(false)
@@ -332,4 +352,181 @@ export const hasResize = typeof photon.resize === 'function';
       }),
     ).toEqual({})
   })
+})
+
+function buildSyntheticNativeHeader(target: KeikoDistributionTarget): Buffer {
+  const [platform, arch] = target.split('-')
+  if (platform === 'darwin') {
+    const buf = Buffer.alloc(16)
+    buf.writeUInt32LE(0xfeedfacf, 0)
+    buf.writeUInt32LE(arch === 'x64' ? 0x01000007 : 0x0100000c, 4)
+    return buf
+  }
+  if (platform === 'linux') {
+    const buf = Buffer.alloc(24)
+    buf[0] = 0x7f
+    buf[1] = 0x45
+    buf[2] = 0x4c
+    buf[3] = 0x46
+    buf[4] = 2
+    buf[5] = 1
+    buf.writeUInt16LE(arch === 'x64' ? 62 : 183, 18)
+    return buf
+  }
+  const buf = Buffer.alloc(80)
+  buf[0] = 0x4d
+  buf[1] = 0x5a
+  buf.writeUInt32LE(64, 0x3c)
+  buf.writeUInt32LE(0x00004550, 64)
+  buf.writeUInt16LE(arch === 'x64' ? 0x8664 : 0xaa64, 68)
+  return buf
+}
+
+function createSyntheticServiceBundle(root: string): {
+  target: KeikoDistributionTarget
+  manifest: KeikoServiceBundleManifest
+  distributionManifest: KeikoDistributionManifest
+} {
+  const target = `${process.platform}-${process.arch}` as KeikoDistributionTarget
+  const isWin = process.platform === 'win32'
+  const version = '0.3.7'
+  const digest = 'a'.repeat(64)
+  const nativeHeader = buildSyntheticNativeHeader(target)
+
+  const nodePath = isWin ? 'runtime/node.exe' : 'runtime/bin/node'
+  const rgPath = `app/native-tools/ripgrep/${isWin ? 'rg.exe' : 'rg'}`
+  const tuiAddon = `app/node_modules/@earendil-works/pi-tui/native/${process.platform}/prebuilds/${target}/${process.platform}-platform${process.platform === 'linux' ? '-x11' : ''}.node`
+  const sqliteAddon = `app/node_modules/better-sqlite3/prebuilds/${target}.node`
+
+  const snapshotBytes = Buffer.from(
+    JSON.stringify({ schemaVersion: 1, serviceVersion: version, sourceSha256: digest }),
+    'utf8',
+  )
+  const snapshotSha = crypto.createHash('sha256').update(snapshotBytes).digest('hex')
+
+  const specs: Array<{ relative: string; content: Buffer; mode: number }> = [
+    { relative: nodePath, content: nativeHeader, mode: 0o755 },
+    { relative: rgPath, content: nativeHeader, mode: 0o755 },
+    { relative: sqliteAddon, content: nativeHeader, mode: 0o644 },
+    { relative: tuiAddon, content: nativeHeader, mode: 0o755 },
+    ...(isWin ? [{ relative: 'bin/keiko-service.exe', content: nativeHeader, mode: 0o755 }] : []),
+    { relative: 'app/package.json', content: Buffer.from(JSON.stringify({ name: 'keiko', version })), mode: 0o644 },
+    { relative: 'app/dist/cli.js', content: Buffer.from('export {}\n'), mode: 0o755 },
+    { relative: 'app/dist/web/index.html', content: Buffer.from('<!doctype html>\n'), mode: 0o644 },
+    { relative: 'app/node_modules/npm/bin/npm-cli.js', content: Buffer.from('#!/usr/bin/env node\n'), mode: 0o755 },
+    { relative: 'app/node_modules/npm/bin/npx-cli.js', content: Buffer.from('#!/usr/bin/env node\n'), mode: 0o755 },
+    { relative: 'app/native-tools/ripgrep/COPYING', content: Buffer.from('MIT\n'), mode: 0o644 },
+    { relative: 'app/native-tools/ripgrep/LICENSE-MIT', content: Buffer.from('MIT\n'), mode: 0o644 },
+    { relative: 'app/native-tools/ripgrep/UNLICENSE', content: Buffer.from('Unlicense\n'), mode: 0o644 },
+    { relative: 'runtime/LICENSE', content: Buffer.from('MIT\n'), mode: 0o644 },
+    { relative: 'production-closure.json', content: Buffer.from('{}\n'), mode: 0o644 },
+    { relative: 'dependency-snapshot.json', content: snapshotBytes, mode: 0o644 },
+  ]
+
+  const files = specs.map((spec) => {
+    const fullPath = path.join(root, spec.relative)
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true })
+    fs.writeFileSync(fullPath, spec.content, { mode: spec.mode })
+    if (!isWin) fs.chmodSync(fullPath, spec.mode)
+    return {
+      path: spec.relative,
+      size: spec.content.length,
+      sha256: crypto.createHash('sha256').update(spec.content).digest('hex'),
+      mode: spec.mode,
+    }
+  })
+
+  const manifest: KeikoServiceBundleManifest = {
+    schemaVersion: 1,
+    kind: 'service',
+    serviceVersion: version,
+    target,
+    sourceSha256: digest,
+    businessSha256: digest,
+    dependencySnapshotSha256: snapshotSha,
+    controlProtocol: { minimum: 1, maximum: 1 },
+    node: { version: '24.21.0', path: nodePath, archiveSha256: digest },
+    ripgrep: { version: '15.1.0', path: rgPath, archiveSha256: digest },
+    cli: 'app/dist/cli.js',
+    ...(isWin ? { windowsServiceLauncher: 'bin/keiko-service.exe' } : {}),
+    files,
+  }
+  fs.writeFileSync(path.join(root, 'keiko-service.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8')
+
+  const archiveExt = isWin ? 'zip' : 'tar.gz'
+  const distributionManifest: KeikoDistributionManifest = {
+    schemaVersion: 1,
+    kind: 'service',
+    serviceVersion: version,
+    target,
+    sourceSha256: digest,
+    businessSha256: digest,
+    dependencySnapshotSha256: snapshotSha,
+    controlProtocol: { minimum: 1, maximum: 1 },
+    node: { version: '24.21.0', archiveSha256: digest },
+    ripgrep: { version: '15.1.0', archiveSha256: digest },
+    artifacts: [
+      {
+        path: `${target}/${version}/keiko-${version}-${target}.${archiveExt}`,
+        size: 1024,
+        sha256: digest,
+        purpose: ['install', 'update'],
+      },
+    ],
+    signing: { status: 'unsigned' },
+    licenses: 'Apache-2.0',
+  }
+
+  return { target, manifest, distributionManifest }
+}
+
+describe('verifyServiceBundleDirectory embedded macOS signing tolerance', () => {
+  it('enforces exact native binary size for standalone service bundles', () => {
+    const workspace = createTempDir()
+    const standaloneRoot = path.join(workspace, 'service')
+    const { manifest } = createSyntheticServiceBundle(standaloneRoot)
+
+    expect(verifyServiceBundleDirectory(standaloneRoot).serviceVersion).toBe(manifest.serviceVersion)
+
+    const nodeFile = path.join(standaloneRoot, manifest.node.path)
+    fs.appendFileSync(nodeFile, Buffer.from('appended-signature-bytes'))
+    expect(() => verifyServiceBundleDirectory(standaloneRoot)).toThrow(/完整服务包核心资源缺失或大小不符/)
+  })
+
+  it.skipIf(process.platform !== 'darwin')(
+    'allows signed Mach-O size drift on embedded macOS desktop bundles while keeping header, expected-manifest, and non-native checks strict',
+    () => {
+      const workspace = createTempDir()
+      const resourcesRoot = path.join(workspace, 'Resources')
+      const embeddedServiceRoot = path.join(resourcesRoot, 'service')
+      const { target, manifest, distributionManifest } = createSyntheticServiceBundle(embeddedServiceRoot)
+      writeText(path.join(resourcesRoot, 'desktop-build-meta.json'), JSON.stringify({ schemaVersion: 1, target }))
+
+      const nodeFile = path.join(embeddedServiceRoot, manifest.node.path)
+      const sqliteFile = path.join(embeddedServiceRoot, `app/node_modules/better-sqlite3/prebuilds/${target}.node`)
+      fs.appendFileSync(nodeFile, Buffer.from('simulated-codesign-blob'))
+      fs.appendFileSync(sqliteFile, Buffer.from('simulated-codesign-blob'))
+
+      // 启动核验（无外部 expected 清单）允许 macOS 桌面内嵌 Mach-O 签名后体积变化
+      expect(verifyServiceBundleDirectory(embeddedServiceRoot).serviceVersion).toBe(manifest.serviceVersion)
+
+      // 传入外部 expected 清单时仍严格校验体积，不放宽安装/更新链路
+      expect(() => verifyServiceBundleDirectory(embeddedServiceRoot, distributionManifest)).toThrow(
+        /完整服务包核心资源缺失或大小不符/,
+      )
+
+      // 非原生核心文件（如 cli.js）体积变化仍必须拒绝
+      const cliFile = path.join(embeddedServiceRoot, manifest.cli)
+      const originalCli = fs.readFileSync(cliFile)
+      fs.appendFileSync(cliFile, '// tampered\n')
+      expect(() => verifyServiceBundleDirectory(embeddedServiceRoot)).toThrow(/完整服务包核心资源缺失或大小不符/)
+      fs.writeFileSync(cliFile, originalCli, { mode: 0o755 })
+      fs.chmodSync(cliFile, 0o755)
+
+      // 破坏 Mach-O 平台头仍必须拒绝
+      fs.writeFileSync(nodeFile, Buffer.from('not-a-macho-binary'), { mode: 0o755 })
+      fs.chmodSync(nodeFile, 0o755)
+      expect(() => verifyServiceBundleDirectory(embeddedServiceRoot)).toThrow(/完整服务包原生资源平台不匹配/)
+    },
+  )
 })

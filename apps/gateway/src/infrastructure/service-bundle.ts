@@ -7,11 +7,16 @@ import { resolveGatewayServiceBundleRoot } from './app-root.js'
 import { MAX_DISTRIBUTION_DESCRIPTION, MAX_DISTRIBUTION_FILES, parentDirectories } from './distribution-archive.js'
 import { assertUpdatePath } from './web-update-state.js'
 
+/** 判断指定服务包根目录是否内嵌于 Electron 桌面应用资源目录中。 */
+function isEmbeddedDesktopServiceRoot(root: string): boolean {
+  const resolved = path.resolve(root)
+  return path.basename(resolved) === 'service' && fs.existsSync(path.join(path.dirname(resolved), 'desktop-build-meta.json'))
+}
+
 /** 判断当前随附服务包是否内嵌于 Electron 桌面应用资源目录中。 */
 export function isEmbeddedDesktopServiceBundle(): boolean {
   const bundle = currentServiceBundle()
-  if (!bundle || path.basename(bundle.root) !== 'service') return false
-  return fs.existsSync(path.join(path.dirname(bundle.root), 'desktop-build-meta.json'))
+  return bundle ? isEmbeddedDesktopServiceRoot(bundle.root) : false
 }
 
 /** 从当前业务入口的固定相对位置识别完整服务包，不接受环境变量指定的任意清单。 */
@@ -134,6 +139,13 @@ export function verifyServiceBundleDirectory(root: string, expected?: KeikoDistr
   const isNativeBinaryPath = (relative: string) =>
     relative === manifest.node.path || relative === manifest.ripgrep.path || relative.endsWith('.node') ||
     relative === manifest.windowsServiceLauncher || /node_modules\/@esbuild\/[^/]+\/(?:bin\/esbuild|esbuild.exe)$/.test(relative)
+  // macOS 桌面正式签名（@electron/osx-sign）在 afterPack 之后重签内嵌 Mach-O 并改变体积，
+  // 且签名后不能再修改受 CodeResources 封存的 keiko-service.json；仅对 macOS 桌面内嵌服务包
+  // 的启动核验（无外部 expected 清单）放宽原生二进制字节长度精确匹配，其余完整性与架构校验保持不变。
+  const allowMacEmbeddedNativeSizeDrift =
+    !expected &&
+    process.platform === 'darwin' &&
+    isEmbeddedDesktopServiceRoot(root)
   const corePaths = new Set(required)
   for (const entry of manifest.files) {
     if (isNativeBinaryPath(entry.path)) corePaths.add(entry.path)
@@ -143,13 +155,17 @@ export function verifyServiceBundleDirectory(root: string, expected?: KeikoDistr
     const file = path.join(root, relative)
     assertUpdatePath(file)
     const stat = fs.lstatSync(file)
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== entry.size) {
+    const isNativeBinary = isNativeBinaryPath(relative)
+    const sizeValid = allowMacEmbeddedNativeSizeDrift && isNativeBinary
+      ? stat.size > 0
+      : stat.size === entry.size
+    if (!stat.isFile() || stat.isSymbolicLink() || !sizeValid) {
       throw new Error(`完整服务包核心资源缺失或大小不符：${relative}；请重新取得完整包修复安装。`)
     }
     if (process.platform !== 'win32' && (stat.mode & 0o777) !== entry.mode) {
       throw new Error(`完整服务包权限不匹配：${relative}`)
     }
-    if (isNativeBinaryPath(relative) && !isKeikoDistributionBinary(readBinaryHeader(file), manifest.target)) {
+    if (isNativeBinary && !isKeikoDistributionBinary(readBinaryHeader(file), manifest.target)) {
       throw new Error(`完整服务包原生资源平台不匹配：${relative}`)
     }
   }
