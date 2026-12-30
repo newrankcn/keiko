@@ -386,9 +386,21 @@ export class AutomationSchedulerWorker {
         this.markNeedsReview(log.automationId, log.id, 'RECONCILE_CONFLICT', '运行中日志缺少会话或 Run 关联', nowIso)
         continue
       }
-      const run = await this.options.sessionStore.getRun(log.runId, log.agentId).catch(() => null)
+      let run
+      try {
+        run = await this.options.sessionStore.getRun(log.runId, log.agentId)
+      } catch (error) {
+        // 读取失败不能证明 Run 缺失；保留执行位，等下次对账确认终态。
+        this.options.logger?.log('warn', 'Automation', 'Could not read Run for reconciliation; will retry', {
+          automationId: log.automationId,
+          logId: log.id,
+          runId: log.runId,
+          errorCode: (error as { code?: string } | null)?.code,
+        })
+        continue
+      }
       if (!run) {
-        this.markNeedsReview(log.automationId, log.id, 'RECONCILE_CONFLICT', '无法从智能体库读取对应 Run 事实', nowIso)
+        this.markNeedsReview(log.automationId, log.id, 'RECONCILE_CONFLICT', '智能体库中缺少关联 Run，已暂停等待核对', nowIso)
         continue
       }
       if (!isRunTerminalStatus(run.status)) continue

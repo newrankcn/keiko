@@ -34,6 +34,8 @@
 - `interval`：`{ kind: "interval", every: number, unit: "minute" | "hour" }`（按 UTC 自然分钟递增，支持任意正整数分钟/小时）
 - `cron`：`{ kind: "cron", expression: "<分> <时> <日> <月> <周>" }`（标准 5 段 Cron；按规则 `timeZone` 计算当地时间，夏令时缺失时刻跳过、重复时刻仅取首次）
 
+周期任务的普通执行失败只影响本轮：保留失败记录，不自动重跑该轮，执行器退出后按原计划触发下一轮。在线核对执行状态时读取出错，会保留当前执行位并在后续核对时重试；确认关联记录缺失或工具副作用结果未知时，暂停规则并等待人工核对。
+
 ## 控制面实时唤醒（WebSocket）
 
 控制面多路复用事件流（`WebSocket /v1/streams/events`）新增 `automations` 频道（需真实用户且具备 `automation:manage`）：
