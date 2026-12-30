@@ -174,6 +174,15 @@ export class AutomationService {
         reasonCode: 'AGENT_NOT_FOUND',
       }
     }
+    if (agent.executionMode === 'sandbox') {
+      return {
+        eligible: false,
+        allowFullAccess: false,
+        statusReason: 'AGENT_UNAVAILABLE',
+        statusMessage: `目标智能体 ${agent.name ?? agentId} 为沙盒模式，不支持自动化任务，已自动暂停`,
+        reasonCode: 'SANDBOX_EXECUTION_MODE_MISMATCH',
+      }
+    }
     if (!agent.modelId || (this.deps.isModelAvailable && !this.deps.isModelAvailable(agent.modelId))) {
       return {
         eligible: false,
@@ -359,6 +368,9 @@ export class AutomationService {
     const agentId = normalizeAgentId(input.agentId?.trim() || this.deps.defaultAgentId)
     const agent = this.deps.agents.get(agentId)
     if (!agent) throw serviceError('AGENT_NOT_FOUND', `Agent not found: ${agentId}`)
+    if (agent.executionMode === 'sandbox') {
+      throw serviceError('INVALID_ARGUMENTS', '沙盒模式智能体不支持创建自动化规则')
+    }
     assertAgentAccessAllowed(principal, agent)
 
     let projectId: string | null = null

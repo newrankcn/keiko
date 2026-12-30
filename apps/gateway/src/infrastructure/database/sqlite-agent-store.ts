@@ -17,15 +17,15 @@ import {
 } from '@keiko/protocol'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { acceptMessageAttachments, markSandboxChatAttachmentsDelivered, releaseRemovedAttachments } from './sqlite-chat-attachments.js'
 import { QUESTION_TOOL_NAME, QUESTION_LIMITS, parseQuestionItems, parseQuestionResolution, questionResultOutput, type RunQuestion, type QuestionItem, type ResolveQuestionInput } from '@keiko/protocol'
 import type { HistoryBaseline, HistoryBatchInput, HistoryMessage, HistoryNewInput, HistoryPageInput } from '@keiko/protocol'
 import type Database from 'better-sqlite3'
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lt, max, or, sql } from 'drizzle-orm'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import {
-  CHAT_IMAGE_LIMITS,
   RUN_EVENT_TYPES,
-  parseImageAttachmentIds,
+  parseChatAttachments,
   parseContentReferences,
   isRunTerminalStatus,
   isRunCancelPending,
@@ -42,6 +42,7 @@ import {
   isPlanImplementationTarget,
   isSessionMode,
   isAccessMode,
+  isAgentExecutionMode,
   DEFAULT_SESSION_ROUTING_SETTINGS,
   getSessionExpiresAt,
   type SessionHistoryCleanupSettings,
@@ -416,7 +417,7 @@ export class SqliteAgentStore {
     const cutoff = new Date(Math.max(-8.64e15, Date.parse(input.now) - this.historyCleanup.retentionDays * 86_400_000)).toISOString()
     return (this.sqlite.prepare(`
       SELECT id, session_key AS sessionKey, agent_id AS agentId, project_id AS projectId, title, created_at AS createdAt,
-        status, permission_mode AS permissionMode FROM sessions
+        status, execution_mode AS executionMode, permission_mode AS permissionMode FROM sessions
       WHERE status = 'archived' AND created_at <= ?
         AND (? IS NULL OR created_at > ? OR (created_at = ? AND id > ?))
       ORDER BY created_at, id LIMIT ?
@@ -529,7 +530,7 @@ export class SqliteAgentStore {
       )
       SELECT s.id, s.session_key AS sessionKey, s.agent_id AS agentId, s.project_id AS projectId,
         s.work_directory AS workDirectory, s.model_id AS modelId, s.thinking_level AS thinkingLevel,
-        s.title, s.mode, s.created_at AS createdAt, s.status, s.permission_mode AS permissionMode,
+        s.title, s.mode, s.execution_mode AS executionMode, s.created_at AS createdAt, s.status, s.permission_mode AS permissionMode,
         s.version,
         sc.source AS originChannel,
         coalesce(sc.source_count, 0) AS sourceCount,
@@ -681,7 +682,7 @@ export class SqliteAgentStore {
         FROM channel_inbox_messages WHERE session_id IS NOT NULL GROUP BY session_id
       )
       SELECT s.id, s.session_key AS sessionKey, s.agent_id AS agentId, s.project_id AS projectId, s.title AS title,
-        s.work_directory AS workDirectory, s.mode AS mode,
+        s.work_directory AS workDirectory, s.mode AS mode, s.execution_mode AS executionMode,
         s.model_id AS modelId, s.thinking_level AS thinkingLevel,
         s.created_at AS createdAt, s.status, s.permission_mode AS permissionMode, s.version AS version,
         r.current_session_id AS currentSessionId,
@@ -814,7 +815,7 @@ export class SqliteAgentStore {
       if (route?.current_session_id) {
         const row = this.sqlite.prepare(`
           SELECT id, session_key AS sessionKey, agent_id AS agentId, project_id AS projectId, title,
-            created_at AS createdAt, status, permission_mode AS permissionMode, version
+            mode, execution_mode AS executionMode, created_at AS createdAt, status, permission_mode AS permissionMode, version
           FROM sessions WHERE id = ?
         `).get(route.current_session_id) as typeof sessions.$inferSelect | undefined
         if (
@@ -854,9 +855,26 @@ export class SqliteAgentStore {
     })()
   }
 
+  /** 使用会话、类型、data_id 复合索引读取首次受理记录，而不是重新摘要已编辑的消息。 */
+  async findRunSubmission(sessionId: string, receipt: import('@keiko/protocol').RunSubmissionReceipt): Promise<Run | null> {
+    const rows = this.sqlite.prepare(`SELECT session_id AS sessionId, run_id AS runId, type, seq, data_id AS dataId, timestamp, data
+      FROM run_events WHERE session_id = ? AND type = 'session.run_submission' AND data_id = ? LIMIT 2`)
+      .all(sessionId, receipt.keyHash) as (SessionRecordEnvelope & { data: string })[]
+    const row = rows[0]
+    if (!row) return null
+    const data = JSON.parse(row.data) as import('@keiko/protocol').RunSubmissionReceipt
+    assertSessionRecord({ ...row, data })
+    if (rows.length !== 1) throw storageConflict('直发回执重复', 'STORAGE_CONSISTENCY_ERROR')
+    if (data.requestHash !== receipt.requestHash) throw storageConflict('同一提交键对应了不同消息', 'IDEMPOTENCY_CONFLICT')
+    const run = await this.getRun(row.runId!)
+    if (!run || run.sessionId !== sessionId || run.execution.origin.kind !== 'local') throw storageConflict('直发回执归属异常', 'STORAGE_CONSISTENCY_ERROR')
+    return run
+  }
+
   /** 原始输入或方案目标与 Run 同事务提交；实施可同时退出计划模式，但不提交初始聊天消息。 */
   async createRunAtomic(params: {
     run: Run
+    submission?: import('@keiko/protocol').RunSubmissionReceipt
     config: import('@keiko/protocol').RunExecutionConfig
     userMessage?: Message
     createdEvent: RunEvent
@@ -886,15 +904,11 @@ export class SqliteAgentStore {
         userMessage.content !== run.input ||
         JSON.stringify(userMessage.references ?? []) !== JSON.stringify(run.references ?? []) ||
         JSON.stringify(userMessage.commandSpans ?? []) !== JSON.stringify(run.commandSpans ?? []) ||
-        JSON.stringify(userMessage.attachments ?? []) !== JSON.stringify(run.attachments ?? [])) {
+        !isDeepStrictEqual(userMessage.attachments ?? [], run.attachments ?? [])) {
       throw storageConflict('Run creation requires the original user message', 'INVALID_ARGUMENTS')
     }
 
     parseContentReferences(run.references, run.input, parseCommandSpans(run.input, run.commandSpans))
-    parseImageAttachmentIds(run.attachments?.map((item) => item.id))
-    if ((run.attachments ?? []).reduce((sum, image) => sum + image.byteSize, 0) > CHAT_IMAGE_LIMITS.maxTotalBytes) {
-      throw storageConflict('图片总大小超过限制', 'ATTACHMENT_LIMIT_EXCEEDED')
-    }
     let titleJob: SessionTitleJob | undefined
     await this.content.prepare(this.agentId, run.sessionId)
     const result = await this.writeTransaction((transaction) => {
@@ -910,6 +924,10 @@ export class SqliteAgentStore {
       assertRunExecutionSnapshot(run.execution)
       assertRunExecutionSessionBinding(run.execution, mapSession(session))
       const execution = run.execution
+      parseChatAttachments(run.attachments, session.executionMode)
+      if (run.attachments?.some((item) => item.kind === 'file') && execution.origin.kind !== 'local') {
+        throw storageConflict('当前来源不支持聊天文件', 'ATTACHMENT_INVALID')
+      }
       if (execution.origin.kind === 'web' || (execution.origin.kind === 'local' && this.inputs.hasPending(run.sessionId))) {
         if (!inputRef || this.inputs.queue(run.sessionId)?.pausedReason) throw storageConflict('会话仍有待发送消息', 'WORKSPACE_BUSY')
         const pending = this.inputs.get(inputRef, run.sessionId).record
@@ -969,11 +987,12 @@ export class SqliteAgentStore {
           eq(runs.sessionId, run.sessionId),
         )).all().some((candidate) => {
           const source = this.readRunInputContent(candidate, transaction as unknown as AgentDatabase, contents)
-          return !source.planImplementation && classifyInput(source.input, source.commandSpans).control !== '/plan'
+          return !source.planImplementation && classifyInput(source.input, source.commandSpans, source.attachments?.length).control !== '/plan'
         })
         if (!previousInput) {
-          const autoTitle = normalizeSessionTitle(run.input, 40)
-          transaction.update(sessions).set({ title: autoTitle ?? (run.references?.length ? '引用消息' : '图片消息') })
+          const titleInput = run.attachments?.length && classifyInput(run.input, run.commandSpans).control === '/plan' ? '' : run.input
+          const autoTitle = normalizeSessionTitle(titleInput, 40)
+          transaction.update(sessions).set({ title: autoTitle ?? (run.references?.length ? '引用消息' : run.attachments?.some((item) => item.kind === 'file') ? '附件消息' : '图片消息') })
             .where(eq(sessions.id, run.sessionId)).run()
           if (autoTitle) titleJob = {
             sessionId: run.sessionId, expectedTitle: autoTitle, input: run.input,
@@ -986,6 +1005,13 @@ export class SqliteAgentStore {
         references: _derivedReferences, commandSpans: _derivedSpans, planImplementation: _derivedPlan,
         modelTurns: _derivedModelTurns, ...storedRun } = run
       transaction.insert(runs).values(storedRun).run()
+      if (params.submission) {
+        if (!userMessage || inputRef || execution.origin.kind !== 'local') throw storageConflict('非本地直发消息不能登记回执', 'INVALID_ARGUMENTS')
+        if (this.sqlite.prepare("SELECT 1 FROM run_events WHERE session_id = ? AND type = 'session.run_submission' AND data_id = ?")
+          .get(run.sessionId, params.submission.keyHash)) throw storageConflict('直发消息已受理', 'IDEMPOTENCY_CONFLICT')
+        insertStoredRecord(this.sqlite, { sessionId: run.sessionId, runId: run.id, type: 'session.run_submission', seq: null,
+          timestamp: run.createdAt, data: params.submission })
+      }
       if (execution.origin.kind === 'channel') {
         const source = this.sqlite.prepare(`SELECT ${inboxColumns} FROM channel_inbox_messages i WHERE i.id = ?`)
           .get(execution.origin.inboundMessageId) as InboxRow | undefined
@@ -996,11 +1022,7 @@ export class SqliteAgentStore {
           throw storageConflict('Run differs from its claimed inbound source', 'CHANNEL_ROUTE_INVALID')
         }
       }
-      for (const attachment of run.attachments ?? []) {
-        const row = this.sqlite.prepare("SELECT metadata FROM attachments WHERE id = ? AND session_id = ? AND state = 'ready'")
-          .get(attachment.id, run.sessionId) as { metadata: string } | undefined
-        if (!row || !isDeepStrictEqual(JSON.parse(row.metadata), attachment)) throw storageConflict('图片不属于当前会话或尚未就绪', 'ATTACHMENT_INVALID')
-      }
+      acceptMessageAttachments(this.sqlite, run.sessionId, run.attachments ?? [])
       // 实施目标仅存在于创建事件。没有原始正文或正式首条消息，后续真实引导仍照常提交。
       if (!userMessage) {
         this.insertEvent(createdEvent, transaction as unknown as AgentDatabase)
@@ -1014,6 +1036,7 @@ export class SqliteAgentStore {
         data: { ...(inputRef ? { inputRef } : {}) } }, userMessage, transaction as unknown as AgentDatabase, inputSourceRef)
       const eventRef = this.insertEvent(committed, transaction as unknown as AgentDatabase)
       if (inputRef) this.inputs.consume(inputRef, userMessage, eventRef)
+      if (session.executionMode === 'sandbox') markSandboxChatAttachmentsDelivered(this.sqlite, run.sessionId, run.attachments ?? [])
       return run
     })
     if (titleJob) admission.onSessionTitle?.(titleJob)
@@ -1029,12 +1052,14 @@ export class SqliteAgentStore {
       if (!row) throw storageConflict('Run not found', 'RUN_NOT_FOUND')
       const run = this.readRun(row, database)
       const previous = this.readRunReopen(run.id, database)
+      const originalIds = run.attachments?.map((item) => item.id) ?? []
+      const requestedIds = params.input.kind === 'edit' ? params.input.attachmentIds ?? originalIds : originalIds
       if (previous?.data.idempotencyKey === params.input.idempotencyKey) {
         if (previous.data.kind !== params.input.kind || (params.input.kind === 'edit' &&
             (run.input !== params.input.input ||
               JSON.stringify(params.input.references ?? run.references ?? []) !== JSON.stringify(run.references ?? []) ||
               JSON.stringify(params.input.commandSpans ?? run.commandSpans ?? []) !== JSON.stringify(run.commandSpans ?? []) ||
-              JSON.stringify(run.attachments ?? []) !== JSON.stringify(params.attachments ?? [])))) {
+              !isDeepStrictEqual(originalIds, requestedIds)))) {
           throw storageConflict('Reopen key has different input', 'IDEMPOTENCY_CONFLICT')
         }
         return { run, changed: false }
@@ -1065,18 +1090,20 @@ export class SqliteAgentStore {
         const created = transaction.select(EVENT_SELECTION).from(runEvents).where(and(this.eventRunScope(run.id), eq(runEvents.type, 'run.created'))).get()
         const reference = (created?.data as RunCreatedEventData | undefined)?.inputSourceRef
         if (!reference) throw storageConflict('Original input reference is missing', 'STORAGE_CONSISTENCY_ERROR')
-        for (const attachment of params.attachments ?? []) {
-          const row = this.sqlite.prepare("SELECT metadata FROM attachments WHERE id = ? AND session_id = ? AND state = 'ready'")
-            .get(attachment.id, run.sessionId) as { metadata: string } | undefined
-          if (!row || !isDeepStrictEqual(JSON.parse(row.metadata), attachment)) throw storageConflict('图片不属于当前会话或尚未就绪', 'ATTACHMENT_INVALID')
+        const attachments = params.attachments ?? (params.input.attachmentIds === undefined ? run.attachments : undefined) ?? []
+        if (!isDeepStrictEqual(requestedIds, attachments.map((item) => item.id))) {
+          throw storageConflict('已解析附件与编辑请求不一致', 'ATTACHMENT_INVALID')
         }
+        acceptMessageAttachments(this.sqlite, run.sessionId, attachments)
         transaction.delete(runQuestions).where(eq(runQuestions.runId, run.id)).run()
         transaction.delete(runEvents).where(and(this.eventRunScope(run.id), inArray(runEvents.type, [...TOOL_CONTEXT_RECORD_TYPES, TASK_GROUP_STATE_RECORD_TYPE, CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE]))).run()
         transaction.delete(toolInvocations).where(eq(toolInvocations.runId, run.id)).run()
         transaction.delete(runEvents).where(and(this.eventRunScope(run.id), isNotNull(runEvents.seq), sql`${runEvents.type} <> 'run.created' AND NOT (${runEvents.type} = 'message.committed' AND json_extract(${runEvents.data}, '$.messageCommit.sourceRef') = ${reference})`)).run()
         this.taskGroups.rebuildForSession(run.sessionId)
         const commandSpans = editCommandSpans(run, params.input.input, params.input.commandSpans)
-        this.content.replaceInput(mapSession(session), run.id, reference, params.input.input, params.input.references, params.attachments ?? [], commandSpans)
+        this.content.replaceInput(mapSession(session), run.id, reference, params.input.input, params.input.references, attachments, commandSpans)
+        if (session.executionMode === 'sandbox') markSandboxChatAttachmentsDelivered(this.sqlite, run.sessionId, attachments)
+        releaseRemovedAttachments(this.sqlite, run.sessionId, originalIds, requestedIds)
         this.messageIndexCache.delete(run.sessionId)
         const plan = classifyInput(params.input.input, commandSpans).plan
         if (plan) transaction.update(sessions).set({ mode: 'plan' }).where(eq(sessions.id, run.sessionId)).run()
@@ -1271,15 +1298,18 @@ export class SqliteAgentStore {
     })
   }
 
-  /** 按创建位置分页，只读取本轮所需的 Session；不聚合全库列表。 */
+  /** 按创建位置分页，只读取本轮所需的 Session；不聚合全库列表，且默认排除沙盒会话避免跨会话泄漏。 */
   async historySessions(input: HistoryPageInput): Promise<readonly Session[]> {
     const after = input.after
     const rows = this.sqlite.prepare(`SELECT id, session_key AS sessionKey, agent_id AS agentId, project_id AS projectId, title,
-      created_at AS createdAt, status, permission_mode AS permissionMode
+      created_at AS createdAt, status, execution_mode AS executionMode, permission_mode AS permissionMode
       FROM sessions WHERE (? IS NULL OR id = ?)
+      AND (execution_mode = 'host' OR (? IS NOT NULL AND id = ?))
       AND (? IS NULL OR created_at < ? OR (created_at = ? AND (id < ? OR (id = ? AND ? = 1))))
       ORDER BY created_at DESC, id DESC LIMIT ?`).all(
-      input.sessionId ?? null, input.sessionId ?? null, after?.createdAt ?? null,
+      input.sessionId ?? null, input.sessionId ?? null,
+      input.sessionId ?? null, input.sessionId ?? null,
+      after?.createdAt ?? null,
       after?.createdAt ?? null, after?.createdAt ?? null, after?.sessionId ?? null, after?.sessionId ?? null, after?.beforeId !== undefined ? 1 : 0, input.limit,
     ) as Session[]
     return rows.map((row) => ({ ...row, title: row.title ?? null, expiresAt: this.sessionExpiresAt(row) }))
@@ -1295,6 +1325,7 @@ export class SqliteAgentStore {
     let remainingBytes = input.maxBytes ?? 2 * 1024 * 1024
     const candidates = this.database.select().from(sessions).orderBy(asc(sessions.id)).all()
     for (const session of candidates) {
+      if (session.executionMode === 'sandbox') continue
       if (parseSessionKey(session.sessionKey).kind !== 'local') continue
       const page = this.historyPage(session.id, { afterId: input.after[session.id] ?? '0',
         onlyUser: true, localOnly: true, excludedRunIds: input.excludedRunIds,
@@ -1310,10 +1341,10 @@ export class SqliteAgentStore {
     return this.historyPage(sessionId, { messageId, limit: 1 })[0] ?? null
   }
 
-  /** 起点只读取提交元数据，不为捕获水位加载正文。 */
+  /** 起点只读取提交元数据，不为捕获水位加载正文；排除沙盒会话避免进入共享记忆整理。 */
   async captureHistoryBaseline(): Promise<HistoryBaseline> {
     const rows = this.sqlite.prepare(
-      "SELECT s.id, COALESCE((SELECT CAST(e.id AS TEXT) FROM run_events e WHERE e.session_id = s.id AND e.type = 'message.committed' ORDER BY e.id DESC LIMIT 1), '0') AS recordId FROM sessions s LIMIT 10001",
+      "SELECT s.id, COALESCE((SELECT CAST(e.id AS TEXT) FROM run_events e WHERE e.session_id = s.id AND e.type = 'message.committed' ORDER BY e.id DESC LIMIT 1), '0') AS recordId FROM sessions s WHERE s.execution_mode = 'host' LIMIT 10001",
     ).all() as Array<{ id: string; recordId: string }>
     if (rows.length > 10000) throw storageConflict('整理起点超过 10000 个会话', 'MEMORY_CURATION_CAPACITY_EXCEEDED')
     const active = this.sqlite.prepare("SELECT id FROM runs WHERE status IN ('pending', 'running', 'waiting_approval', 'waiting_input', 'interrupted', 'cancelling') LIMIT 10001").all() as Array<{ id: string }>
@@ -1687,6 +1718,7 @@ export class SqliteAgentStore {
       if (prior) {
         const existing = this.readSessionMessages(run.sessionId, undefined, [run.id], { messageId: message.id, limit: 1 })[0]
         if (prior.runId !== run.id || !existing || existing.content !== message.content || existing.role !== message.role ||
+            !isDeepStrictEqual(existing.attachments ?? [], message.attachments ?? []) ||
             JSON.stringify(existing.commandSpans ?? []) !== JSON.stringify(message.commandSpans ?? []) ||
             JSON.stringify(existing.toolCalls?.map((call) => call.toolCallId) ?? []) !== JSON.stringify(message.toolCalls?.map((call) => call.toolCallId) ?? [])) {
           throw storageConflict('Message ID belongs to another committed message', 'STORAGE_ID_CONFLICT')
@@ -1704,7 +1736,9 @@ export class SqliteAgentStore {
       const inputRef = (committed.data as { inputRef?: string }).inputRef
       if (inputRef) {
         this.inputs.consume(inputRef, message, eventRef)
-
+        if (session.executionMode === 'sandbox' && message.role === 'user') {
+          markSandboxChatAttachmentsDelivered(this.sqlite, run.sessionId, message.attachments ?? [])
+        }
       }
     })
   }
@@ -1785,8 +1819,9 @@ export class SqliteAgentStore {
     toolMessage?: Message
     event: RunEvent
     taskGroupWrite?: WriteTaskGroupInput
+    commitStagedFiles?: (session: Pick<Session, 'id' | 'agentId'>, fileIds: readonly string[]) => readonly import('@keiko/protocol').FileAttachment[]
   }): Promise<ToolResult> {
-    const { runId, toolCallId, result, toolMessage, event, taskGroupWrite } = params
+    const { runId, toolCallId, result, toolMessage, event, taskGroupWrite, commitStagedFiles } = params
     if (result.toolCallId !== toolCallId || event.runId !== runId || event.type !== 'tool.finished' ||
         (event.data as { toolCallId?: string }).toolCallId !== toolCallId ||
         (toolMessage && (toolMessage.runId !== runId ||
@@ -1798,8 +1833,8 @@ export class SqliteAgentStore {
       const run = transaction.select({ sessionId: runs.sessionId, status: runs.status })
         .from(runs).where(eq(runs.id, runId)).get()
       if (!run || isRunTerminalStatus(run.status)) {
-        return taskGroupWrite
-          ? { ...result, status: 'failed', errorCode: 'TOOL_CANCELLED', output: 'TOOL_CANCELLED: Run is no longer executable' }
+        return taskGroupWrite || result.stagedFileIds?.length
+          ? { ...result, stagedFileIds: undefined, status: 'failed', errorCode: 'TOOL_CANCELLED', output: 'TOOL_CANCELLED: Run is no longer executable' }
           : result
       }
       if (toolMessage && toolMessage.sessionId !== run.sessionId) {
@@ -1828,6 +1863,34 @@ export class SqliteAgentStore {
       if (!session) throw storageConflict('Tool result has no Session', 'STORAGE_CONSISTENCY_ERROR')
 
       let effectiveResult: ToolResult = result
+      if (effectiveResult.stagedFileIds?.length) {
+        if (effectiveResult.status !== 'succeeded') {
+          effectiveResult = { ...effectiveResult, stagedFileIds: undefined }
+        } else if (isRunCancelPending(run)) {
+          effectiveResult = { ...effectiveResult, stagedFileIds: undefined, status: 'failed', errorCode: 'TOOL_CANCELLED', output: '任务已取消，本次文件未保存' }
+        } else if (commitStagedFiles) {
+          try {
+            const committed = commitStagedFiles(mapSession(session), effectiveResult.stagedFileIds)
+            const mergedAttachments = [...(effectiveResult.attachments ?? []), ...committed]
+            effectiveResult = {
+              ...effectiveResult,
+              stagedFileIds: undefined,
+              ...(mergedAttachments.length ? { attachments: mergedAttachments } : {}),
+            }
+          } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error)
+            effectiveResult = {
+              ...effectiveResult,
+              stagedFileIds: undefined,
+              status: 'failed',
+              errorCode: (error as NodeJS.ErrnoException | null)?.code === 'ATTACHMENT_STORAGE_FULL' ? 'ATTACHMENT_STORAGE_FULL' : 'SANDBOX_FILE_DELIVERY_FAILED',
+              output: message,
+            }
+          }
+        } else {
+          effectiveResult = { ...effectiveResult, stagedFileIds: undefined, status: 'failed', errorCode: 'SANDBOX_FILE_DELIVERY_FAILED', output: '沙盒文件存储服务不可用，本次文件未保存' }
+        }
+      }
       let taskGroupMutation: TaskGroupMutationOutcome | undefined
       if (taskGroupWrite) {
         if (isRunCancelPending(run)) {
@@ -2639,13 +2702,32 @@ export class SqliteAgentStore {
     if (session.projectId && sessionKind !== 'local' && sessionKind !== 'automation') {
       throw storageConflict('Only local or automation Sessions can belong to a project', 'INVALID_ARGUMENTS')
     }
+    const executionMode = session.executionMode ?? 'host'
+    if (!isAgentExecutionMode(executionMode)) {
+      throw storageConflict('Invalid Session executionMode', 'INVALID_ARGUMENTS')
+    }
+    if (executionMode === 'sandbox') {
+      if (sessionKind !== 'local') {
+        throw storageConflict('Sandbox Sessions must be standalone local Sessions', 'INVALID_ARGUMENTS')
+      }
+      if (session.projectId != null) {
+        throw storageConflict('Sandbox Sessions cannot belong to a project', 'INVALID_ARGUMENTS')
+      }
+      if (session.workDirectory != null) {
+        throw storageConflict('Sandbox Sessions cannot bind a host workDirectory', 'INVALID_ARGUMENTS')
+      }
+      if (session.mode !== 'normal') {
+        throw storageConflict('Sandbox Sessions only support normal mode', 'INVALID_ARGUMENTS')
+      }
+    }
     const normalized: Session = {
       id: session.id,
       createdAt: session.createdAt,
       agentId: this.agentId,
       sessionKey,
-      projectId: session.projectId ?? null,
-      workDirectory: session.workDirectory ?? null,
+      executionMode,
+      projectId: executionMode === 'sandbox' ? null : (session.projectId ?? null),
+      workDirectory: executionMode === 'sandbox' ? null : (session.workDirectory ?? null),
       modelId: session.modelId ?? null,
       thinkingLevel: session.thinkingLevel ?? null,
       title: normalizeSessionTitle(session.title, 120),
@@ -2932,10 +3014,11 @@ function resolveAttentionAutomationId(sessionKey: string, fromEvent: string | nu
   return undefined
 }
 
-/** Session 枚举在创建、读取和更新事务内核验；内部归档及计划切换只写固定合法值。 */
-function assertSessionState(session: Pick<Session, 'mode' | 'status' | 'permissionMode'>): void {
+/** Session 枚举在创建、读取和更新事务内核验；未知 execution_mode 绝不降级推断为 host。 */
+function assertSessionState(session: Pick<Session, 'mode' | 'status' | 'permissionMode' | 'executionMode'>): void {
   assertStorageEnum(session.mode, ['normal', 'plan'], 'Session mode')
   assertStorageEnum(session.status, ['active', 'archived'], 'Session status')
+  assertStorageEnum(session.executionMode, ['host', 'sandbox'], 'Session executionMode')
   if (session.permissionMode !== null) assertStorageEnum(session.permissionMode, ['auto', 'full'], 'Session permission mode')
 }
 
@@ -2959,6 +3042,7 @@ function mapSession(row: typeof sessions.$inferSelect): Session {
     id: row.id,
     sessionKey: row.sessionKey,
     agentId: row.agentId,
+    executionMode: row.executionMode,
     projectId: row.projectId ?? null,
     workDirectory: row.workDirectory ?? null,
     modelId: row.modelId ?? null,

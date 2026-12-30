@@ -23,7 +23,19 @@ import type {
   SecretBinding,
 } from '@keiko/protocol'
 import { NOOP_TELEMETRY, type TelemetryPort, type TelemetrySpanHandle, type TelemetryContext, QUESTION_TOOL_NAME, parseQuestionItems } from '@keiko/protocol'
-import { BUILTIN_TOOL_NAMES, DEFAULT_BUILTIN_TOOL_POLICY, MEMORY_TOOL_NAMES, VAULT_WRITE_TOOL_NAMES, requiresVaultApproval, parseSecretBindingApprovalSummary, parseVaultWriteApprovalSummary, redactSecretText } from '@keiko/protocol'
+import {
+  BUILTIN_TOOL_NAMES,
+  DEFAULT_BUILTIN_TOOL_POLICY,
+  MEMORY_TOOL_NAMES,
+  SANDBOX_TOOL_NAMES,
+  TASK_GROUP_TOOL_NAMES,
+  VAULT_WRITE_TOOL_NAMES,
+  resolveAgentToolCapabilities,
+  requiresVaultApproval,
+  parseSecretBindingApprovalSummary,
+  parseVaultWriteApprovalSummary,
+  redactSecretText,
+} from '@keiko/protocol'
 import { toModelToolName } from './tool-name-map.js'
 import { getToolFileChange } from './file-change-tracking.js'
 import { isShellTool, resolveToolTimeoutMs } from './tool-timeout.js'
@@ -146,11 +158,36 @@ export class PiToolRuntime {
     return [...this.tools.keys(), ...(context.config.extensionTools ?? []).map((tool) => tool.name), ...mcpTools.map((tool) => tool.definition.name)]
   }
 
+  /**
+   * 过滤沙盒不支持的仅 Code Mode MCP 工具；若无剩余可直接声明的工具则返回 undefined，
+   * 以便隐藏 mcp_search 避免向模型暴露空搜索目录。
+   */
+  async filterSandboxMcpSnapshot(snapshot: McpRunSnapshot): Promise<McpRunSnapshot | undefined> {
+    if (!this.catalog) return undefined
+    const handles = await this.catalog.listForRun(snapshot)
+    const allowedNames = new Set(
+      handles
+        .filter((tool) => tool.directDeclarable !== false)
+        .map((tool) => tool.definition.name),
+    )
+    const servers = snapshot.servers
+      .map((server) => ({
+        ...server,
+        tools: server.tools.filter((tool) => allowedNames.has(tool.canonicalName)),
+      }))
+      .filter((server) => server.tools.length > 0)
+    if (servers.length === 0) return undefined
+    return { ...snapshot, servers }
+  }
+
   /** 返回当前 Run 策略允许暴露给模型的工具。 */
   async list(context: RunContext): Promise<Array<Tool | McpToolHandle>> {
+    const isSandbox = context.config.executionMode === 'sandbox'
     const enabled = new Set(context.config.resourceAccess.enabledTools)
     const policy = context.config.resourceAccess.toolPolicy
-    const builtins = [...this.tools.values(), ...(context.config.extensionTools ?? []).map((tool) => this.fromExtension(tool))].filter((tool) => {
+    const builtins = [...this.tools.values(), ...(isSandbox ? [] : (context.config.extensionTools ?? []).map((tool) => this.fromExtension(tool)))].filter((tool) => {
+      if (isSandbox && !isToolAllowedInSandbox(tool.definition.name, context)) return false
+      if (!isSandbox && (SANDBOX_TOOL_NAMES as readonly string[]).includes(tool.definition.name)) return false
       if (tool.definition.name === QUESTION_TOOL_NAME &&
           context.config.execution.origin.kind !== 'local' &&
           context.config.execution.origin.kind !== 'automation') return false
@@ -159,7 +196,11 @@ export class PiToolRuntime {
       return resolvePolicy(tool, policy[tool.definition.name], resolveAccessPolicy(context).mode) !== 'deny'
     })
     if (!context.config.mcp || !this.catalog) return builtins
-    return [...builtins, ...await this.catalog.listForRun(context.config.mcp)]
+    const mcpTools = await this.catalog.listForRun(context.config.mcp)
+    return [
+      ...builtins,
+      ...(isSandbox ? mcpTools.filter((tool) => tool.directDeclarable !== false) : mcpTools),
+    ]
   }
 
   /** 校验快照中的工具均存在并返回真实版本。 */
@@ -226,6 +267,13 @@ export class PiToolRuntime {
   /** 策略与意图持久化完成前，不能创建物理执行区间。 */
   private async invokeAuthorized(call: ToolCall, context: RunContext, executor: InternalToolExecutor, authorize: TelemetrySpanHandle, parent?: TelemetryContext): Promise<ToolDispatch> {
     const startedAt = Date.now()
+    const isSandbox = context.config.executionMode === 'sandbox'
+    if (isSandbox && !isToolAllowedInSandbox(call.name, context)) {
+      return result(call.toolCallId, `Tool is not allowed in sandbox mode: ${call.name}`, 'TOOL_DENIED', startedAt)
+    }
+    if (!isSandbox && (SANDBOX_TOOL_NAMES as readonly string[]).includes(call.name)) {
+      return result(call.toolCallId, `Sandbox tool cannot run in host mode: ${call.name}`, 'TOOL_DENIED', startedAt)
+    }
     if (call.name === QUESTION_TOOL_NAME && (
       context.parentToolCallId ||
       (context.config.execution.origin.kind !== 'local' && context.config.execution.origin.kind !== 'automation')
@@ -256,7 +304,10 @@ export class PiToolRuntime {
     const mcpTool = mcpSnapshot && this.catalog
       ? (await this.catalog.listForRun(mcpSnapshot)).find((item) => item.definition.name === call.name)
       : undefined
-    const extension = context.config.extensionTools?.find((item) => item.name === call.name)
+    if (isSandbox && mcpTool && mcpTool.directDeclarable === false) {
+      return result(call.toolCallId, 'Code Mode-only MCP tools are not supported in sandbox mode', 'TOOL_DENIED', startedAt)
+    }
+    const extension = isSandbox ? undefined : context.config.extensionTools?.find((item) => item.name === call.name)
     const tool = this.tools.get(call.name) ?? mcpTool ?? (extension && this.fromExtension(extension))
     const access = context.config.resourceAccess
     const isMcpSearch = call.name === MCP_SEARCH_TOOL_NAME && Boolean(mcpSnapshot)
@@ -328,6 +379,7 @@ export class PiToolRuntime {
     }
     let secretBindings: readonly SecretBinding[] = []
     if (isPlainObject(input) && Object.hasOwn(input, 'secretBindings')) {
+      if (isSandbox) return result(call.toolCallId, 'Secret bindings are disabled in sandbox mode', 'SECRET_BINDING_FORBIDDEN', startedAt)
       if (extension) return result(call.toolCallId, 'Secret bindings are only supported by MCP tools', 'SECRET_BINDING_FORBIDDEN', startedAt)
       try {
         secretBindings = parseSecretBindings(input.secretBindings)
@@ -644,9 +696,12 @@ export class PiToolRuntime {
       const execution = await span.run(() => ready.dispatch(secrets))
       span.end(execution.result.status === 'failed' ? 'ERROR' : 'UNSET', execution.result.errorCode)
       prepared = undefined
+      const rawResult: ToolResult = execution.stagedFiles?.length
+        ? { ...execution.result, stagedFileIds: execution.stagedFiles.map((file) => file.fileId) }
+        : execution.result
       return {
         type: 'result',
-        result: truncate(redactToolResult(execution.result, secrets), context.config.limits.maxToolOutputBytes, startedAt),
+        result: truncate(redactToolResult(rawResult, secrets), context.config.limits.maxToolOutputBytes, startedAt),
         content: execution.content?.map((item) => item.type === 'text' ? { ...item, text: redactSecrets(item.text, secrets) } : item),
       }
     } catch (error) {
@@ -1142,6 +1197,24 @@ function hasMcpTool(snapshot: McpRunSnapshot, canonicalName: string): boolean {
   )
 }
 
+const SANDBOX_MEMORY_READ_TOOLS = new Set(['memory_search', 'memory_get', 'memory_explain'])
+const SANDBOX_MEMORY_WRITE_TOOLS = new Set(['memory_write', 'memory_delete'])
+
+/**
+ * 沙盒执行模式的硬编码工具白名单：在策略判断和 full 模式之前强制拦截一切宿主/扩展/Vault/Plan 工具。
+ * 无论 Agent 是否处于 full 模式，宿主文件、Shell、网络、Vault、Profile、Plan 与扩展工具均不可被分发。
+ */
+function isToolAllowedInSandbox(toolName: string, context: RunContext): boolean {
+  if ((SANDBOX_TOOL_NAMES as readonly string[]).includes(toolName) || toolName === 'attachment_read') return true
+  const capabilities = context.config.toolCapabilities ?? resolveAgentToolCapabilities('sandbox')
+  if (capabilities.todo && (TASK_GROUP_TOOL_NAMES as readonly string[]).includes(toolName)) return true
+  if (capabilities.memoryRead && SANDBOX_MEMORY_READ_TOOLS.has(toolName)) return true
+  if (capabilities.memoryWrite && SANDBOX_MEMORY_WRITE_TOOLS.has(toolName)) return true
+  if (capabilities.question && toolName === QUESTION_TOOL_NAME) return true
+  if (capabilities.mcp && (toolName === MCP_SEARCH_TOOL_NAME || toolName.startsWith('mcp/'))) return true
+  return false
+}
+
 function createMcpSearchTool(catalog: ToolCatalogPort): Tool {
   return {
     definition: {
@@ -1162,7 +1235,10 @@ function createMcpSearchTool(catalog: ToolCatalogPort): Tool {
     async execute(input, context) {
       if (!context.mcpSnapshot) return failedResult(context.toolCallId, 'No MCP catalog is available', 'MCP_TOOL_NOT_FOUND')
       const params = input as { query: string; limit?: number }
-      const matches = await catalog.search(context.mcpSnapshot, params.query, params.limit)
+      const rawMatches = await catalog.search(context.mcpSnapshot, params.query, params.limit)
+      const matches = context.runConfig?.executionMode === 'sandbox'
+        ? rawMatches.filter((match) => match.directDeclarable !== false)
+        : rawMatches
       return {
         toolCallId: context.toolCallId,
         status: 'succeeded',

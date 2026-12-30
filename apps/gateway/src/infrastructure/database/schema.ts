@@ -19,6 +19,7 @@ import type {
   SessionMode,
   SessionStatus,
   AccessMode,
+  AgentExecutionMode,
   ToolInvocationStatus,
   TaskGroupStatus,
   TodoItem,
@@ -194,6 +195,7 @@ export const sessions = sqliteTable('sessions', {
   agentId: text('agent_id').notNull(),
   createdAt: text('created_at').notNull(),
   status: text('status').$type<SessionStatus>().notNull().default('active'),
+  executionMode: text('execution_mode').$type<AgentExecutionMode>().notNull().default('host'),
   permissionMode: text('permission_mode').$type<AccessMode>(),
   projectId: text('project_id'),
   workDirectory: text('work_directory'),
@@ -251,6 +253,13 @@ export const attachments = sqliteTable('attachments', {
 }, (table) => [
   index('idx_attachments_session').on(table.sessionId),
   index('idx_attachments_maintenance').on(table.createdAt, table.id),
+  index('idx_attachments_pending').on(table.sessionId, table.createdAt, table.id).where(sql`state <> 'ready'`),
+  index('idx_attachments_files').on(table.sessionId, table.state, table.createdAt, table.id)
+    .where(sql`id GLOB 'fil_*' AND json_extract(metadata, '$.chatCopy') IS NULL`),
+  index('idx_attachments_upload').on(table.sessionId, sql`json_extract(metadata, '$.idempotencyKeyHash')`),
+  index('idx_attachments_image_digest').on(table.sessionId, sql`json_extract(metadata, '$.sha256')`,
+    sql`json_extract(metadata, '$.mimeType')`, table.createdAt, table.id)
+    .where(sql`state = 'ready' AND json_extract(metadata, '$.kind') = 'image'`),
 ])
 
 /** 工具意图、固定身份与完成事实；参数和完整结果通过 run_events 的调用关联投影。 */

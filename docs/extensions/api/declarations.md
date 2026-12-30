@@ -27,6 +27,9 @@ API 版本：`1.0.0-alpha.1`。包未发布，尚未运行验收。下列类型�
 | `Host ctx.api.sessions.delete` | `(sessionId: string, options?: RequestOptions): Promise<void>` | chat:write；关闭队列并按统一业务清理 |
 | `Host ctx.api.sessions.getConversation` | `(sessionId: string, input: ConversationQuery, options?: RequestOptions): Promise<ConversationSnapshot>` | 基础只读；历史展示快照 |
 | `Host ctx.api.sessions.listMessages` | `(sessionId: string, input: MessageQuery, options?: RequestOptions): Promise<ListResult<SessionMessageView>>` | 基础只读；精确字符串记录 ID 游标 |
+| `Host ctx.api.sessions.listFiles` | `(sessionId: string, options?: RequestOptions): Promise<ListResult<FileAttachment>>` | 基础只读；列出本会话已提交的通用/沙盒文件附件 |
+| `Host ctx.api.sessions.listFilePage` | `(sessionId: string, query: SessionFileQuery, options?: RequestOptions): Promise<SessionFilePage>` | 基础只读；有界分页读取，与全量接口分开。 |
+| `Host ctx.api.sessions.uploadFile` | `(sessionId: string, input: SessionFileUploadInput, options: IdempotentOptions): Promise<FileAttachment>` | chat:write；向本会话上传通用/沙盒数据文件（受 IPC 二进制输入上限约束） |
 | `Host ctx.api.sessions.inputs.get` | `(sessionId: string, options?: RequestOptions): Promise<SessionInputSnapshot>` | 基础只读；完整队列快照 |
 | `Host ctx.api.sessions.inputs.enqueue` | `(sessionId: string, input: SubmitSessionInput, options: IdempotentOptions): Promise<SessionInputResponse>` | chat:write（full 会话另需 chat:full_access）；inputRef 是字符串，可能立即送达 |
 | `Host ctx.api.sessions.inputs.edit` | `(sessionId: string, input: EditQueuedInput, options?: RequestOptions): Promise<SessionInputSnapshot>` | chat:write（full 会话另需 chat:full_access）；inputRef、revision 和编辑字段 |
@@ -47,8 +50,8 @@ API 版本：`1.0.0-alpha.1`。包未发布，尚未运行验收。下列类型�
 | `Host ctx.api.plans.list` | `(sessionId: string, options?: RequestOptions): Promise<ListResult<SessionPlanSummary>>` | 基础只读；会话计划目录 |
 | `Host ctx.api.plans.get` | `(sessionId: string, planId: string, options?: RequestOptions): Promise<SessionPlanDocument>` | 基础只读；Markdown 正文及修订 |
 | `Host ctx.api.plans.download` | `(sessionId: string, planId: string, options?: RequestOptions): Promise<BinaryContent>` | 基础只读；导出原 Markdown |
-| `Host ctx.api.attachments.getLimits` | `(options?: RequestOptions): Promise<ImageLimits>` | 基础只读；张数、字节、像素、格式 |
-| `Host ctx.api.attachments.upload` | `(sessionId: string, input: ImageUploadInput, options?: RequestOptions): Promise<ImageAttachment>` | chat:write；二进制独立传输预算 |
+| `Host ctx.api.attachments.getLimits` | `(options?: RequestOptions): Promise<ImageLimits & { attachmentLimits: typeof CHAT_ATTACHMENT_LIMITS; }>` | 基础只读；保留旧图片视图，attachmentLimits 为统一限制 |
+| `Host ctx.api.attachments.upload` | `(sessionId: string, input: AttachmentUploadInput, options?: RequestOptions): Promise<ChatAttachment>` | chat:write；二进制独立传输预算 |
 | `Host ctx.api.attachments.get` | `(sessionId: string, attachmentId: string, options?: RequestOptions): Promise<BinaryContent>` | 基础只读；按 Session 鉴权读取 |
 | `Host ctx.api.projects.list` | `(query: ProjectQuery, options?: RequestOptions): Promise<ListResult<Project>>` | 基础只读；按 Agent 范围查询 |
 | `Host ctx.api.projects.get` | `(projectId: string, options?: RequestOptions): Promise<Project>` | 基础只读 |
@@ -199,8 +202,12 @@ type AgentQuery = Readonly<Record<string, never>>
 | `id` | `string` |  |
 | `name?` | `string &#124; undefined` |  |
 | `modelId` | `string` | Agent 默认模型的复合 ID；空字符串表示尚未绑定模型，仍可通过管理接口完成配置。 |
-| `workspace?` | `string &#124; undefined` | 新 Run 将继承的目录，含 Gateway 自动创建的默认目录；实际路径与授权以 Run 快照为准。 |
+| `workspace?` | `string &#124; undefined` | 新 Run 将继承的目录，含 Gateway 自动创建的默认目录；沙盒模式下省略。 |
 | `accessMode` | `"auto" &#124; "full"` |  |
+| `executionMode?` | `AgentExecutionMode &#124; undefined` | Agent 配置的执行模式；缺省为 host。 |
+| `toolCapabilities?` | `AgentToolCapabilities &#124; undefined` | Agent 可配置工具能力组；省略项按执行模式默认值生效。 |
+| `executionModeAvailable?` | `boolean &#124; undefined` | 运行时投影：当前 Gateway 是否支持该 Agent 配置的 executionMode（不纳入 revision）。 |
+| `executionModeUnavailableReason?` | `SandboxCapabilityReasonCode &#124; undefined` | 运行时投影：当 executionModeAvailable 为 false 时的稳定不可用原因码（不纳入 revision）。 |
 | `revision?` | `string &#124; undefined` | 智能体配置的乐观锁修订令牌（不透明字符串，回传至 If-Match）。 |
 
 ### AnswerQuestionInput
@@ -254,6 +261,16 @@ type ApprovalDecision = 'approve' | 'reject'
 ```ts
 type AssignAgentModelInput = UpdateAgentModelInput
 ```
+
+### AttachmentUploadInput
+
+[声明来源](../../../packages/protocol/src/extension/business.ts)。名称与 MIME 仅作提示，最终类型由宿主检查二进制。
+
+| 字段 / 方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `fileName` | `string` |  |
+| `mimeType` | `string` |  |
+| `bytes` | `Uint8Array<ArrayBufferLike>` |  |
 
 ### BaseExtensionContext
 
@@ -322,6 +339,27 @@ type AssignAgentModelInput = UpdateAgentModelInput
 | `lastErrorMessage` | `string &#124; null` | 脱敏后的最近错误摘要；无错误或无可用摘要时为 null。 |
 | `lastErrorAt` | `string &#124; null` |  |
 
+### ChatAttachment
+
+[声明来源](../../../packages/protocol/src/domain/attachment.ts)。同一条消息按用户选择顺序排列的附件项，消费时才按 kind 区分。
+
+```ts
+type ChatAttachment = ImageAttachment | ChatFileAttachment
+```
+
+### ChatFileAttachment
+
+[声明来源](../../../packages/protocol/src/domain/attachment.ts)。消息只投影公开文件字段，不携带存储路径、来源或上传幂等键。
+
+| 字段 / 方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `kind` | `"file"` |  |
+| `id` | `string` |  |
+| `fileName` | `string` |  |
+| `mimeType` | `string` |  |
+| `byteSize` | `number` |  |
+| `sha256` | `string` |  |
+
 ### ClientExtensionContext
 
 [声明来源](../../../packages/protocol/src/extension/lifecycle.ts)。Client 侧运行上下文（浏览器及未来桌面客户端，对应 exports["./client"]）。
@@ -366,7 +404,8 @@ type AssignAgentModelInput = UpdateAgentModelInput
 ```ts
 type ConversationBlock = | { id: string; type: 'text' | 'reasoning'; text: string; messageId?: string; provisional: boolean }
   | { id: string; type: 'tool'; toolCallId: string }
-  | { id: string; type: 'skill'; name: string; bundleId: string }
+  /** 自动读取可以关联原工具；显式调用和历史事件允许无调用 ID。 */
+  | { id: string; type: 'skill'; name: string; bundleId: string; toolCallId?: string }
   /** 运行中追加的正式引导；初始用户输入由 messages 独立展示。 */
   | { id: string; type: 'user'; messageId: string }
 ```
@@ -386,9 +425,10 @@ type ConversationQuery = ConversationPageInput
 | 字段 / 方法 | 类型 | 说明 |
 | --- | --- | --- |
 | `run` | `Run` |  |
+| `executionStartedAt?` | `string &#124; undefined` | 本次启动或中断后接续进入运行的事件时间；不因审批或提问恢复而重置。 |
 | `reply?` | `WebReplyStatus &#124; undefined` | 历史页的投递快照，当前页还可由队列订阅更新。 |
 | `messages` | `readonly Message[]` |  |
-| `origin` | `{ kind: "local"; } &#124; WebInputOrigin &#124; { kind: "channel"; channelType: string; accountId: string; peer: ChannelPeer; senderId: string; inboundMessageId: string; } &#124; null` |  |
+| `origin` | `{ kind: "local"; } &#124; WebInputOrigin &#124; AutomationOrigin &#124; { kind: "channel"; channelType: string; accountId: string; peer: ChannelPeer; senderId: string; inboundMessageId: string; } &#124; null` |  |
 | `blocks` | `readonly ConversationBlock[]` |  |
 | `tools` | `readonly ConversationToolView[]` |  |
 | `pendingApproval` | `Approval &#124; null` |  |
@@ -411,6 +451,8 @@ type ConversationQuery = ConversationPageInput
 | `activeRunId` | `string &#124; null` |  |
 | `latestRecordId?` | `string &#124; undefined` | 同一读事务内最新一条公开 Run 事件的数据库记录 ID（无事件时为 "0"），供控制面 WS 续读。 |
 | `nextCursor` | `string &#124; null` |  |
+| `prevCursor?` | `string &#124; null &#124; undefined` | 存在更新方向历史页时返回，用于历史锚点页向最新方向翻页。 |
+| `isLatestPage?` | `boolean &#124; undefined` | 当前页是否已到达会话最新一轮；false 时客户端不向尾部叠加实时 SSE。 |
 | `capabilities` | `SessionCapabilities` |  |
 | `contextUsage` | `ConversationContextUsage` |  |
 | `performance` | `SessionPerformance` |  |
@@ -445,6 +487,8 @@ type ConversationQuery = ConversationPageInput
 | `modelId?` | `string &#124; undefined` |  |
 | `workspace?` | `string &#124; undefined` | 绝对路径或 ~/；保存时校验格式，新 Run 校验目录存在性与资源授权。 |
 | `accessMode?` | `AccessMode &#124; undefined` |  |
+| `executionMode?` | `AgentExecutionMode &#124; undefined` |  |
+| `toolCapabilities?` | `AgentToolCapabilities &#124; undefined` |  |
 
 ### CreateCurationInput
 
@@ -1005,6 +1049,25 @@ type ExtensionViewRegistration = {
 }[keyof ExtensionViewPropsBySlot]
 ```
 
+### FileAttachment
+
+[声明来源](../../../packages/protocol/src/domain/attachment.ts)。沙盒与通用会话文件描述；复用 Agent 库 attachments 表保存元数据与状态机。
+
+| 字段 / 方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `kind` | `"file"` |  |
+| `category` | `FileAttachmentCategory` |  |
+| `virtualPath` | `string` | 容器内只读虚拟路径（如 `/inputs/sales.csv`）。 |
+| `source` | `FileAttachmentSource` |  |
+| `summary?` | `Record<string, unknown> &#124; undefined` | 非敏感结构摘要（如行列数、列名或报告说明），供模型检索避免读入大表全文。 |
+| `idempotencyKeyHash?` | `string &#124; undefined` | 上传请求幂等键摘要；仅用于同会话重复上传去重。 |
+| `committedAt?` | `string &#124; undefined` | 原子发布进入 ready 的时间（ISO 8601）。 |
+| `id` | `string` |  |
+| `fileName` | `string` |  |
+| `mimeType` | `string` |  |
+| `byteSize` | `number` |  |
+| `sha256` | `string` |  |
+
 ### FileMentionList
 
 [声明来源](../../../packages/protocol/src/gateway/index.ts)。空 query 列出直属条目，非空 query 在目录下有界搜索；truncated 表示可缩小范围继续查找。
@@ -1058,6 +1121,8 @@ type ExtensionViewRegistration = {
 | `instanceId` | `string` | 数据目录的持久实例 ID，重启后保持不变。 |
 | `version` | `string` | 当前运行的 Gateway 版本。 |
 | `state` | `GatewayState` | Gateway 进程的生命周期状态。 |
+| `platform?` | `SandboxPlatform &#124; undefined` | Gateway 所在操作系统平台。 |
+| `sandbox?` | `SandboxCapabilitySummary &#124; undefined` | 实例级本地沙盒能力摘要。 |
 
 ### GitStatus
 
@@ -1198,13 +1263,11 @@ type ImageLimits = typeof CHAT_IMAGE_LIMITS
 
 ### ImageUploadInput
 
-[声明来源](../../../packages/protocol/src/extension/business.ts)。
+[声明来源](../../../packages/protocol/src/extension/business.ts)。旧图片上传类型保留为别名，返回值仍须按 kind 收窄。
 
-| 字段 / 方法 | 类型 | 说明 |
-| --- | --- | --- |
-| `fileName` | `string` |  |
-| `mimeType` | `string` |  |
-| `bytes` | `Uint8Array<ArrayBufferLike>` |  |
+```ts
+type ImageUploadInput = AttachmentUploadInput
+```
 
 ### JobListInput
 
@@ -1326,6 +1389,7 @@ type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string
 | `environmentKeys?` | `readonly string[] &#124; undefined` |  |
 | `headerKeys?` | `readonly string[] &#124; undefined` |  |
 | `oauth?` | `McpOAuthStateSummary &#124; undefined` | 仅 streamable-http Server 返回；包含非敏感 OAuth 授权摘要，不含密钥或 Token。 |
+| `publicOAuthRedirectUrl?` | `string &#124; undefined` | 当使用 Gateway HTTPS 自动回调时，返回可在 OAuth 提供方登记的完整 redirect_uri。 |
 | `id` | `string` |  |
 | `name` | `string` |  |
 | `enabled` | `boolean` |  |
@@ -1654,8 +1718,9 @@ type ResolveQuestionInput = { action: 'answer'; answers: readonly QuestionAnswer
 | `id` | `string` | Run 唯一标识 |
 | `sessionId` | `string` | 所属 Session 标识 |
 | `status` | `RunStatus` | 当前状态 |
-| `input` | `string` | 从 SQLite 输入引用投影的原始提交，不对应 runs 表字段。 |
-| `attachments?` | `readonly ImageAttachment[] &#124; undefined` | 从原始输入记录投影的有序图片元数据，不对应 runs 表字段；无图片时可省略。 |
+| `input` | `string` | 从 SQLite 输入引用投影的原始提交，不对应 runs 表字段；方案实施时为空。 |
+| `planImplementation?` | `PlanImplementationTarget &#124; undefined` | 方案卡片发起的目标，从创建事件投影，不对应正式用户消息。 |
+| `attachments?` | `readonly ChatAttachment[] &#124; undefined` | 从原始输入记录投影的有序附件元数据，不对应 runs 表字段；无附件时可省略。 |
 | `references?` | `readonly ContentReference[] &#124; undefined` | 从原始输入 JSON 投影的有序引用快照，不对应 runs 表字段。 |
 | `commandSpans?` | `readonly CommandSpan[] &#124; undefined` | 用户确认的命令在原文中的位置。 |
 | `agentId` | `string` | 从所属 Session 投影的固定 Agent 归属。 |
@@ -1755,7 +1820,8 @@ type RunEventPage = Omit<RunEventPage, 'events'> & { events: readonly RunEvent[]
 | `id` | `string` | Session 唯一标识 |
 | `sessionKey` | `string` | 逻辑路由的稳定键；同一路由的当前与历史会话实体共享此值。 |
 | `agentId` | `string` | 绑定的 Agent 标识（不可变） |
-| `projectId` | `string &#124; null` | 普通本地会话的固定项目归属；主会话和渠道会话为 null。 |
+| `executionMode?` | `AgentExecutionMode &#124; undefined` | 会话创建时从 Agent 继承并固化的执行模式（不可变）；旧数据缺省投影为 host。 |
+| `projectId` | `string &#124; null` | 普通本地会话的固定项目归属；主会话、渠道会话和沙盒会话为 null。 |
 | `workDirectory?` | `string &#124; null &#124; undefined` | 会话显式选择的目录路径；null 或缺失时依次继承所属项目、Agent 默认目录，仅影响后续执行。 |
 | `modelId?` | `string &#124; null &#124; undefined` | 会话模型覆盖；null 或缺失时继承当前 Agent。 |
 | `thinkingLevel?` | `"off" &#124; "minimal" &#124; "low" &#124; "medium" &#124; "high" &#124; "xhigh" &#124; "max" &#124; null &#124; undefined` | 会话思考等级；null 或缺失时继承当前模型默认值。 |
@@ -1767,6 +1833,34 @@ type RunEventPage = Omit<RunEventPage, 'events'> & { events: readonly RunEvent[]
 | `expiresAt?` | `string &#124; null &#124; undefined` | 宿主按当前启动策略投影的预计清理时间，不作为持久化输入。 |
 | `channel?` | `string &#124; null &#124; undefined` | 宿主按入站记录投影的只读实际渠道标识（如 wecom、mixed），不作为持久化写入字段。 |
 | `revision?` | `string &#124; undefined` | 持久化乐观锁修订令牌（不透明字符串，回传至 If-Match）；新建入参可省略。 |
+
+### SessionFilePage
+
+[声明来源](../../../packages/protocol/src/domain/attachment.ts)。列表中只返回已提交的独立资源，nextCursor 为 null 表示已读到末页。
+
+| 字段 / 方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `items` | `readonly FileAttachment[]` |  |
+| `nextCursor` | `string &#124; null` |  |
+
+### SessionFileQuery
+
+[声明来源](../../../packages/protocol/src/domain/attachment.ts)。旧列表接口仍返回全部；分页入口按提交记录的稳定顺序续读。
+
+| 字段 / 方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `cursor?` | `string &#124; undefined` |  |
+| `limit?` | `number &#124; undefined` |  |
+
+### SessionFileUploadInput
+
+[声明来源](../../../packages/protocol/src/extension/business.ts)。
+
+| 字段 / 方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `fileName` | `string` |  |
+| `mimeType` | `string` |  |
+| `bytes` | `Uint8Array<ArrayBufferLike>` |  |
 
 ### SessionInputResponse
 
@@ -2028,7 +2122,7 @@ type SetAgentAccessModeInput = UpdateAgentAccessModeInput
 | `sessionId` | `string` |  |
 | `input` | `string` |  |
 | `attachmentIds?` | `readonly string[] &#124; undefined` |  |
-| `references?` | `readonly ContentReference[] &#124; undefined` | 有序引用快照；正文、图片与引用至少一项非空。 |
+| `references?` | `readonly ContentReference[] &#124; undefined` | 有序引用快照；正文、附件与引用至少一项非空。 |
 | `commandSpans?` | `readonly CommandSpan[] &#124; undefined` | 用户确认的命令在原文中的位置。 |
 
 ### SteerQueuedInput
@@ -2116,6 +2210,8 @@ type ToolEffect = 'read' | 'write' | 'execute'
 | `modelId?` | `string &#124; undefined` |  |
 | `workspace?` | `string &#124; undefined` | 绝对路径或 ~/；保存时校验格式，新 Run 校验目录存在性与资源授权。 |
 | `accessMode?` | `AccessMode &#124; undefined` |  |
+| `executionMode?` | `AgentExecutionMode &#124; undefined` |  |
+| `toolCapabilities?` | `AgentToolCapabilities &#124; undefined` |  |
 
 ### UpdateAgentInstructionsInput
 

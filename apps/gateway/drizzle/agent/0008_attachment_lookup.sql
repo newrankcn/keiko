@@ -1,0 +1,4 @@
+CREATE INDEX `idx_attachments_pending` ON `attachments` (`session_id`,`created_at`,`id`) WHERE state <> 'ready';--> statement-breakpoint
+CREATE INDEX `idx_attachments_files` ON `attachments` (`session_id`,`state`,`created_at`,`id`) WHERE id GLOB 'fil_*' AND json_extract(metadata, '$.chatCopy') IS NULL;--> statement-breakpoint
+CREATE INDEX `idx_attachments_upload` ON `attachments` (`session_id`, json_extract(metadata, '$.idempotencyKeyHash'));--> statement-breakpoint
+CREATE INDEX `idx_attachments_image_digest` ON `attachments` (`session_id`, json_extract(metadata, '$.sha256'), json_extract(metadata, '$.mimeType'), `created_at`, `id`) WHERE state = 'ready' AND json_extract(metadata, '$.kind') = 'image';

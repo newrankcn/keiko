@@ -65,6 +65,7 @@ export type GatewayCapability =
   | 'git-commits'
   | 'model-providers'
   | 'mcp-management'
+  | 'mcp-direct-catalog'
   | 'message-channels'
   | 'agent-access-modes'
   | 'agent-skills'
@@ -73,6 +74,8 @@ export type GatewayCapability =
   | 'conversation-history'
   | 'system-traces'
   | 'chat-images'
+  | 'chat-attachments'
+  | 'sandbox-chat-attachments'
   | 'session-input-queue'
   | 'session-plans'
   | 'plan-implementation'
@@ -85,6 +88,7 @@ export type GatewayCapability =
   | 'secret-vault'
   | 'user-auth'
   | 'automations'
+  | 'sandbox-execution'
 
 /** Gateway 支持的模型调用协议；Claude 和 Gemini 使用各自原生 API。 */
 export type ModelProviderApi = 'openai-responses' | 'openai-chat-completions' | 'anthropic-messages' | 'google-generative-ai'
@@ -221,9 +225,17 @@ export interface AgentSummary {
   name?: string
   /** Agent 默认模型的复合 ID；空字符串表示尚未绑定模型，仍可通过管理接口完成配置。 */
   modelId: string
-  /** 新 Run 将继承的目录，含 Gateway 自动创建的默认目录；实际路径与授权以 Run 快照为准。 */
+  /** 新 Run 将继承的目录，含 Gateway 自动创建的默认目录；沙盒模式下省略。 */
   workspace?: string
   accessMode: 'auto' | 'full'
+  /** Agent 配置的执行模式；缺省为 host。 */
+  executionMode?: import('../domain/sandbox.js').AgentExecutionMode
+  /** Agent 可配置工具能力组；省略项按执行模式默认值生效。 */
+  toolCapabilities?: import('../domain/sandbox.js').AgentToolCapabilities
+  /** 运行时投影：当前 Gateway 是否支持该 Agent 配置的 executionMode（不纳入 revision）。 */
+  executionModeAvailable?: boolean
+  /** 运行时投影：当 executionModeAvailable 为 false 时的稳定不可用原因码（不纳入 revision）。 */
+  executionModeUnavailableReason?: import('../domain/sandbox.js').SandboxCapabilityReasonCode
   /** 智能体配置的乐观锁修订令牌（不透明字符串，回传至 If-Match）。 */
   revision?: string
 }
@@ -250,6 +262,8 @@ export interface UpdateAgentConfigurationInput {
   /** 绝对路径或 ~/；保存时校验格式，新 Run 校验目录存在性与资源授权。 */
   workspace?: string
   accessMode?: AccessMode
+  executionMode?: import('../domain/sandbox.js').AgentExecutionMode
+  toolCapabilities?: import('../domain/sandbox.js').AgentToolCapabilities
 }
 
 /** 创建 Agent；ID 大小写不敏感，其余字段省略时继承应用默认值，不接受 null。 */
@@ -304,6 +318,9 @@ export interface CreateSystemDirectoryResult {
   name: string
   path: string
 }
+
+/** 会话资源分页可按显示名查找，不把搜索词用于文件系统寻址。 */
+export type SessionFileSearchQuery = import('../domain/attachment.js').SessionFileQuery & { search?: string }
 
 /** 文件引用候选只包含路径元数据，选中不会读取正文或扩大工具授权。 */
 export interface FileMentionEntry {
@@ -529,7 +546,7 @@ export type { UpdateSessionInput } from '../domain/session.js'
 export interface StartRunRequest {
   input: string
   attachmentIds?: readonly string[]
-  /** 有序引用快照；正文、图片与引用至少一项非空。 */
+  /** 有序引用快照；正文、附件与引用至少一项非空。 */
   references?: readonly import('../domain/content-reference.js').ContentReference[]
   /** 用户确认的命令在原文中的位置。 */
   commandSpans?: readonly import('../domain/command.js').CommandSpan[]
@@ -615,6 +632,10 @@ export interface GatewayStatusResponse extends GatewayRuntimeMetadata {
   dataRoot: string
   /** Gateway 服务账号的用户主目录真实路径（`~` 展开结果）；旧版本服务端可能省略。 */
   homeDirectory?: string
+  /** Gateway 进程所在操作系统平台；旧版本服务端可能省略。 */
+  platform?: import('../domain/sandbox.js').SandboxPlatform
+  /** 实例级本地沙盒能力摘要（非敏感运行时状态，不暴露宿主路径）；旧版本服务端可能省略。 */
+  sandbox?: import('../domain/sandbox.js').SandboxCapabilitySummary
   /** 当前服务支持的能力。 */
   capabilities: readonly GatewayCapability[]
 }
@@ -656,6 +677,8 @@ export const GATEWAY_ERROR_CODES = {
   PLAN_FORBIDDEN: 'PLAN_FORBIDDEN',
   ATTACHMENT_INVALID: 'ATTACHMENT_INVALID',
   ATTACHMENT_TOO_LARGE: 'ATTACHMENT_TOO_LARGE',
+  ATTACHMENT_STORAGE_FULL: 'ATTACHMENT_STORAGE_FULL',
+  ATTACHMENT_READ_UNAVAILABLE: 'ATTACHMENT_READ_UNAVAILABLE',
   ATTACHMENT_LIMIT_EXCEEDED: 'ATTACHMENT_LIMIT_EXCEEDED',
   ATTACHMENT_NOT_FOUND: 'ATTACHMENT_NOT_FOUND',
   ATTACHMENT_ALREADY_BOUND: 'ATTACHMENT_ALREADY_BOUND',
@@ -835,6 +858,13 @@ export const GATEWAY_ERROR_CODES = {
   AUTOMATION_OPTIMIZE_BUSY: 'AUTOMATION_OPTIMIZE_BUSY',
   AUTOMATION_OPTIMIZE_TIMEOUT: 'AUTOMATION_OPTIMIZE_TIMEOUT',
   AUTOMATION_HIGH_FREQUENCY_CONFIRMATION_REQUIRED: 'AUTOMATION_HIGH_FREQUENCY_CONFIRMATION_REQUIRED',
+  SANDBOX_PLATFORM_UNSUPPORTED: 'SANDBOX_PLATFORM_UNSUPPORTED',
+  SANDBOX_UNAVAILABLE: 'SANDBOX_UNAVAILABLE',
+  SANDBOX_EXECUTION_MODE_MISMATCH: 'SANDBOX_EXECUTION_MODE_MISMATCH',
+  SANDBOX_AGENT_BUSY: 'SANDBOX_AGENT_BUSY',
+  SANDBOX_CAPACITY_EXCEEDED: 'SANDBOX_CAPACITY_EXCEEDED',
+  SANDBOX_QUOTA_EXCEEDED: 'SANDBOX_QUOTA_EXCEEDED',
+  SANDBOX_FILE_DELIVERY_FAILED: 'SANDBOX_FILE_DELIVERY_FAILED',
 } as const
 
 export type GatewayErrorCode = (typeof GATEWAY_ERROR_CODES)[keyof typeof GATEWAY_ERROR_CODES]

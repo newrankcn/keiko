@@ -8,6 +8,7 @@ import { Button } from '../../ui/button.js'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../ui/dialog.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Textarea } from '../../ui/textarea.js'
+import { GitTaskNotice } from './GitTaskNotice.js'
 
 /** 参与多仓库批量提交与推送的单个仓库上下文。 */
 export interface BatchGitRepositoryItem {
@@ -41,7 +42,7 @@ export function GitBatchCommitDialog({ agentId, access, repositories, modelId, i
   repositories: readonly BatchGitRepositoryItem[]
   /** 草稿生成提交信息使用的模型；已有会话由服务端读取会话模型。 */
   modelId?: string
-  /** 当前会话仍有任务或排队输入时禁止写操作。 */
+  /** 当前会话有任务或排队输入时，仅提醒用户核对改动。 */
   isRunning: boolean
   onClose: () => void
   /** 任意仓库提交或推送后通知侧栏刷新。 */
@@ -111,7 +112,7 @@ export function GitBatchCommitDialog({ agentId, access, repositories, modelId, i
 
   const anyGenerating = generatingAll || Object.values(drafts).some((item) => item.status === 'generating')
   const busy = action !== null || anyGenerating
-  const canExecute = !isRunning && !busy && selectedRepos.length > 0
+  const canExecute = !busy && selectedRepos.length > 0
 
   const generateForRepo = async (repo: BatchGitRepositoryItem, includeUnstaged: boolean): Promise<string | null> => {
     const previous = controllersRef.current.get(repo.path)
@@ -144,7 +145,7 @@ export function GitBatchCommitDialog({ agentId, access, repositories, modelId, i
 
   const handleGenerateOne = async (repo: BatchGitRepositoryItem) => {
     const draft = drafts[repo.path]
-    if (!draft || busyRef.current || isRunning || getDisabledReason(repo, draft)) return
+    if (!draft || busyRef.current || getDisabledReason(repo, draft)) return
     busyRef.current = true
     try {
       await generateForRepo(repo, draft.includeUnstaged)
@@ -285,10 +286,7 @@ export function GitBatchCommitDialog({ agentId, access, repositories, modelId, i
         </Button>
       </div>
 
-      {isRunning && <p role="alert" className="mx-5 mt-3 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive-muted px-3 py-2 text-[12px] text-destructive">
-        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-        <span>当前会话仍有任务执行或排队输入，结束后才能提交或推送。</span>
-      </p>}
+      {isRunning && <GitTaskNotice className="mx-5" />}
 
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4">
         {repositories.map((repo) => {
@@ -298,7 +296,7 @@ export function GitBatchCommitDialog({ agentId, access, repositories, modelId, i
           const hasUpstream = Boolean(repo.changes.upstream && repo.changes.upstreamRemote)
           const commitFiles = getCommitTargetCount(repo, draft)
           const canEditRepo = !busy && !hardDisabled && draft.checked && draft.status !== 'done'
-          const canGenerateRepo = !isRunning && !busy && !disabledReason && draft.checked && draft.status !== 'done'
+          const canGenerateRepo = canEditRepo && !disabledReason
 
           return <section key={repo.path} className={`rounded-lg border border-border bg-background p-3.5 ${hardDisabled ? 'opacity-70' : ''}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">

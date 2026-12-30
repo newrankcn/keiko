@@ -12,6 +12,8 @@ export interface GatewayResponse<T> {
 
 /** HTTP 失败提供请求定位标识，并按需补充公开诊断和最新修订；其他传输可省略定位标识。 */
 export interface GatewayErrorData {
+  /** 尚未受理的消息中已失效的暂存项，只回传请求本身携带的 ID。 */
+  unavailableAttachmentIds?: readonly string[]
   /** 本次 HTTP 请求的诊断标识，可在 Gateway 日志中查找，不参与业务幂等。 */
   requestId?: string
   /** 已建立的宿主操作标识；预检被拒绝时仍可查询该操作的结果。 */
@@ -290,10 +292,12 @@ export const GATEWAY_HTTP_ERRORS = {
   // 51300–51399：附件
   ATTACHMENT_INVALID: { code: 51301, status: 400, message: '附件 ID、格式或内容不合法' },
   ATTACHMENT_TOO_LARGE: { code: 51302, status: 413, message: '附件超过字节限制' },
-  ATTACHMENT_LIMIT_EXCEEDED: { code: 51303, status: 400, message: '附件数量或配额超限' },
+  ATTACHMENT_LIMIT_EXCEEDED: { code: 51303, status: 400, message: '单次附件数量或大小超限' },
   ATTACHMENT_NOT_FOUND: { code: 51304, status: 404, message: '附件不存在、尚未就绪或归属不符' },
   ATTACHMENT_ALREADY_BOUND: { code: 51305, status: 409, message: '已发送附件不能单独删除' },
   MODEL_IMAGE_UNSUPPORTED: { code: 51306, status: 400, message: '当前模型不支持图片输入' },
+  ATTACHMENT_STORAGE_FULL: { code: 51307, status: 507, message: '附件存储空间不足，请释放空间后重试' },
+  ATTACHMENT_READ_UNAVAILABLE: { code: 51308, status: 400, message: '当前无法读取文件附件，请选择支持工具调用的模型并检查附件工具权限' },
   // 51400–51499：存储
   STORAGE_LOCKED: { code: 51401, status: 503, message: '存储被其他实例锁定' },
   STORAGE_OPEN_FAILED: { code: 51402, status: 503, message: '存储打开失败' },
@@ -428,6 +432,15 @@ export const GATEWAY_HTTP_ERRORS = {
   AUTOMATION_OPTIMIZE_BUSY: { code: 52713, status: 429, message: '草稿优化正在进行中，请稍候' },
   AUTOMATION_OPTIMIZE_TIMEOUT: { code: 52714, status: 504, message: '草稿优化超时，请稍后重试' },
   AUTOMATION_HIGH_FREQUENCY_CONFIRMATION_REQUIRED: { code: 52715, status: 428, message: '高频执行会显著增加模型与存储消耗，请确认后再启用' },
+
+  // 52800–52899：本地沙盒执行与会话文件交付。
+  SANDBOX_PLATFORM_UNSUPPORTED: { code: 52801, status: 400, message: '当前服务运行平台不支持沙盒执行模式' },
+  SANDBOX_UNAVAILABLE: { code: 52802, status: 503, message: '沙盒执行环境当前不可用' },
+  SANDBOX_EXECUTION_MODE_MISMATCH: { code: 52803, status: 409, message: '会话执行模式与智能体当前配置不一致，请新建会话' },
+  SANDBOX_AGENT_BUSY: { code: 52804, status: 409, message: '智能体仍有在途任务、渠道绑定或自动化规则，暂不可切换执行模式' },
+  SANDBOX_CAPACITY_EXCEEDED: { code: 52805, status: 503, message: '沙盒计算并发已满，请稍后重试' },
+  SANDBOX_QUOTA_EXCEEDED: { code: 52806, status: 413, message: '沙盒文件超过单次数量或大小限制' },
+  SANDBOX_FILE_DELIVERY_FAILED: { code: 52807, status: 500, message: '工具结果已返回，但沙盒文件提交失败' },
 } as const satisfies Record<string, GatewayHttpErrorDefinition>
 
 export type GatewayHttpErrorName = keyof typeof GATEWAY_HTTP_ERRORS

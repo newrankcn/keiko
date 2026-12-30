@@ -12,6 +12,9 @@ import type { NotificationAttentionItem, NotificationEventPayload } from '../gat
 /** 高频状态/归属查询不加载输入正文、结果或模型上下文。 */
 export type RunState = Pick<Run, 'id' | 'sessionId' | 'agentId' | 'status' | 'errorReason'>
 
+/** 本地直发的首次受理身份；仅保存摘要，编辑和继续不能更改原请求的重放结果。 */
+export interface RunSubmissionReceipt { keyHash: string; requestHash: string }
+
 /** 正式消息的轻量提交索引；不包含历史正文或尚未提交的模型参数。 */
 export interface SessionMessageIndex {
   latestRecordId: string
@@ -170,13 +173,16 @@ export interface SessionStore {
 
   // --- Run ---
   getRunState(id: string): Promise<RunState | null>
+  /** 在解析附件前核实直发回执；键相同而请求不同必须报幂等冲突。 */
+  findRunSubmission?(sessionId: string, receipt: RunSubmissionReceipt): Promise<Run | null>
   /**
    * 原子检查占用和 MCP 依赖，创建 Run 与事件；普通 Run 同时提交原始用户消息，方案实施只记录目标。
-   * 创建请求的幂等合并由 Runtime 在内存中完成。
+   * Runtime 合并并发；本地直发消息与首次受理摘要同事务提交。
    * @throws WORKSPACE_BUSY 或 MCP_VERSION_CONFLICT
    */
   createRunAtomic(params: {
     run: Run
+    submission?: RunSubmissionReceipt
     /** 本次装配值仅用于准入校验与标题任务，不写入 Run。 */
     config: RunExecutionConfig
     /** 普通 Run 必填；方案实施不创建正式用户输入。 */

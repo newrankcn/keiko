@@ -55,7 +55,7 @@ export function GitChangesPanel({
   access: DirectoryAccessContext
   /** 草稿生成提交信息使用的模型；已有会话由服务端读取会话模型。 */
   modelId?: string
-  /** 当前会话仍有任务或排队输入时，弹窗禁止写操作。 */
+  /** 当前会话的任务或排队状态，用于刷新改动并在弹窗内提醒用户。 */
   isRunning: boolean
   /** 外部文件保存或文件管理器写操作完成后递增，驱动侧栏自动同步。 */
   refreshKey?: number

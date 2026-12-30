@@ -110,6 +110,8 @@
 | `data.executable` | `string` | 是 | 启动入口路径。  |
 | `data.runtimeMode` | service / desktop | 新源码返回 | 生命周期归属，历史省略按 service |
 | `data.desktopOwner` | KeikoDesktopOwner | 桌面有 | launchId、appVersion、宿主与 guardian PID/启动指纹，不含凭据 |
+| `data.platform` | `SandboxPlatform` | 新源码返回 | Gateway 进程运行平台（`linux` / `darwin` / `win32` / `other`），由服务端 `process.platform` 判定。 |
+| `data.sandbox` | `SandboxCapabilitySummary` | 新源码返回 | 实例级本地沙盒可用性摘要（`available`、`status`、`platform`、`arch`、`reasonCode`、`message`、`effectiveLimits`、`runtime`、`checkedAt`）；其中 `runtime` 在自检通过时返回非敏感的 `pythonVersion` 与已检测到常用数据分析库名称列表 `packages`，不含宿主机路径等敏感信息，供系统设置页、智能体管理与新建会话共用。 |
 
 data / 行为说明：`200 OK`，返回 `GatewayStatusResponse`：
   ```json
@@ -144,7 +146,7 @@ data / 行为说明：`200 OK`，返回 `GatewayStatusResponse`：
   * `instanceId` (`string`)：数据目录的持久身份，保存在 `<dataRoot>/config/gateway-identity.json`，仅文件缺失时生成；同一次启动须结合 `pid`、`startedAt` 或进程指纹确认。参见[持久实例身份](../../configuration.md#gateway-持久实例身份)。
   * `state` (`GatewayState`)：生命周期状态，取值包含：`starting`（启动中）、`ready`（就绪可用）、`draining`（排空中，仅允许只读查询与取消）、`stopped`（已停止）、`failed`（失败）。
   * `dataRoot` (`string`)：当前 Gateway 所使用的数据根目录（默认 `~/.keiko`）。
-  * `capabilities` (`string[]`)：服务支持的核心能力清单。`conversation-history` 对应[事务一致的对话快照与过程历史](./sessions.md#对话快照与历史分页)。`agents` 对应[智能体查询与选择](./agents.md)，`agent-management` 表示支持[配置详情与部分更新](./agents.md#6-查询智能体配置详情)，以及[在线新增与删除](./agents.md#8-新增智能体)，`agent-permanent-deletion` 表示支持带预览确认的同步永久删除，`jobs` 对应[共享业务操作记录与重试](./jobs.md)，`message-channels` 对应[消息渠道状态与收口](./channels.md)，`agent-memory` 对应 [Agent 文件记忆](./memory.md)，`system-settings` 对应[系统更新通道和检查更新](#7-读取系统设置)，`system-update` 对应[页面更新状态与提交](#10-页面更新状态)，`session-plans` 对应[会话计划文档的列表、预览和下载](./plans.md)，`plan-implementation` 对应[固定方案修订的实施入口](./plans.md#实施指定修订)，`projects` 对应 [Project 管理](./projects.md)、Session 项目归属/筛选及 session 目录选择。
+  * `capabilities` (`string[]`)：服务支持的核心能力清单。`conversation-history` 对应[事务一致的对话快照与过程历史](./sessions.md#对话快照与历史分页)。`agents` 对应[智能体查询与选择](./agents.md)，`agent-management` 表示支持[配置详情与部分更新](./agents.md#6-查询智能体配置详情)，以及[在线新增与删除](./agents.md#8-新增智能体)，`agent-permanent-deletion` 表示支持带预览确认的同步永久删除，`jobs` 对应[共享业务操作记录与重试](./jobs.md)，`message-channels` 对应[消息渠道状态与收口](./channels.md)，`agent-memory` 对应 [Agent 文件记忆](./memory.md)，`system-settings` 对应[系统更新通道和检查更新](#7-读取系统设置)，`system-update` 对应[页面更新状态与提交](#10-页面更新状态)，`chat-attachments` 和 `sandbox-chat-attachments` 分别支持[普通与沙盒消息附件](./attachments.md)，`chat-images` 保留旧图片输入能力，`mcp-direct-catalog` 支持[筛选可原生直调的 MCP 服务](./mcp.md#查询-server-列表)，`session-plans` 对应[会话计划文档的列表、预览和下载](./plans.md)，`plan-implementation` 对应[固定方案修订的实施入口](./plans.md#实施指定修订)，`projects` 对应 [Project 管理](./projects.md)、Session 项目归属/筛选及 session 目录选择。
 
 ---
 
@@ -569,6 +571,48 @@ operation.progress 记录实际进入阶段与开始时间，不推算下载量�
 - `operation` 包含 `id`、`idempotencyKey`、`source`、`startedAt` 和 `state`。`running` 表示已受理；`succeeded` 附带已验证的 `replacement` 进程身份；`failed` 或 `unconfirmed` 附带可公开的原因。客户端仅在读到匹配的成功结果且已认证的新服务就绪时确认重启；应答丢失只查询，不自动重发。
 
 无法核实归属或权限不足返回 `50213 GATEWAY_RESTART_UNAVAILABLE`；已有维护、删除或在途渠道入站事务返回 `50214 GATEWAY_RESTART_BUSY`；确认快照变化返回 `50215 GATEWAY_RESTART_CHANGED`，须重新查看影响。待恢复的备份仍按原有启动流程生效。诊断位于数据根的 `runtime/restart-runner/<operationId>/restart.log`。
+
+## 13. 重新执行本地沙盒隔离自检
+
+`POST /v1/system/sandbox/probe` 要求 Bearer Token 与 `system:manage` 权限，不接受额外请求参数（允许空体或 `{}`），HTTP 200，响应禁止缓存（`Cache-Control: no-store`）。
+
+- 触发服务端重新按配置或 `PATH` / 标准系统目录发现 `bwrap` 与 `python3`，执行一次无业务数据的受限隔离探针，并热刷新 `/v1/gateway/status` 中缓存的 `sandbox` 摘要；多个并发请求会自动串行合并为单次探测。
+- 运维在 Linux 宿主机补装 `bubblewrap`、`python3`、预装分析库或放开非特权 userns 权限后，可直接通过此接口或页面「重新自检」按钮免重启生效；不修改 `keiko.json`。
+- 非 Linux 平台或 `sandbox.enabled === false` 显式关闭时零探针直接返回当前摘要；请求体包含多余字段返回 `50002 INVALID_ARGUMENTS`。
+
+**响应示例**
+
+```json
+{
+  "code": 0,
+  "data": {
+    "sandbox": {
+      "available": true,
+      "status": "available",
+      "platform": "linux",
+      "arch": "x64",
+      "runtime": {
+        "pythonVersion": "3.12.3",
+        "packages": ["numpy", "pandas", "matplotlib"]
+      },
+      "effectiveLimits": {
+        "maxConcurrentExecutions": 4,
+        "maxResidentInterpreters": 8,
+        "scriptTimeoutMs": 120000,
+        "idleTtlMs": 1200000,
+        "maxLifetimeMs": 7200000,
+        "addressSpaceBytes": 4294967296,
+        "workTmpfsBytes": 268435456,
+        "outputsTmpfsBytes": 268435456,
+        "tmpTmpfsBytes": 67108864,
+        "mcpFileDeliveryThresholdBytes": 16384
+      },
+      "checkedAt": "2026-12-29T09:00:00.000Z"
+    }
+  },
+  "msg": "success"
+}
+```
 
 ## HTTP 数字错误码对照
 

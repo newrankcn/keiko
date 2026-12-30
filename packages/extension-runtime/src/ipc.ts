@@ -230,7 +230,7 @@ export class ExtensionIpcChannel {
     if (this.cancelledRequests.size >= 1024) this.cancelledRequests.delete(this.cancelledRequests.keys().next().value!)
     this.cancelledRequests.set(id, now + 60_000)
   }
-  /** 分片只在完整字节、顺序和摘要匹配后分发，半张图片不会触发上传。 */
+  /** 分片只在完整字节、顺序和摘要匹配后分发，不完整的附件不会触发上传。 */
   private receiveRequestChunk(frame: ExtensionHostRequestChunk): ExtensionHostMessage | undefined {
     if (typeof frame.requestId !== 'string' || !Number.isSafeInteger(frame.index) || !Number.isSafeInteger(frame.count) ||
       !Number.isSafeInteger(frame.totalBytes) || frame.totalBytes < 1 || frame.totalBytes > 16 * 1024 * 1024 ||

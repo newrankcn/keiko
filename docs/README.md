@@ -45,7 +45,7 @@
 - [共享业务 Job 查询、重试与取消](./reference/http/jobs.md)
 - [Agent 文件记忆接口](./reference/http/memory.md)
 - [系统 Trace 与性能统计接口](./reference/http/traces.md)
-- [聊天图片上传与读取接口](./reference/http/attachments.md)
+- [对话附件、鉴权下载与会话文件分页](./reference/http/attachments.md)
 - [消息渠道状态与收口接口](./reference/http/channels.md)
 - [模型供应商接口](./reference/http/model-providers.md)
 - [Project 与项目会话接口](./reference/http/projects.md)

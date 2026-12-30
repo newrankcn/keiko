@@ -61,15 +61,26 @@ export function createMemoryTools(memory: AgentMemoryPort, store: SessionStore, 
       const agentId = context.agentId!
       const run = await store.getRun(context.runId!)
       if (!run) throw memoryError('TOOL_CANCELLED', '原 Run 不存在')
+      const isSandbox = context.runConfig?.executionMode === 'sandbox'
+      if (writes && context.runConfig?.toolCapabilities?.memoryWrite === false) {
+        throw memoryError('TOOL_DENIED', '当前智能体未开启记忆写入工具')
+      }
+      if (!writes && context.runConfig?.toolCapabilities?.memoryRead === false) {
+        throw memoryError('TOOL_DENIED', '当前智能体未开启记忆检索工具')
+      }
       const access = {
         agentId,
-        runtimeKey: run.execution.origin.kind !== 'local' && run.execution.origin.kind !== 'automation'
+        // 沙盒会话严格绑定本会话 runtimeKey，允许查共享记忆文件但绝不跨沙盒会话召回对话历史。
+        runtimeKey: isSandbox || (run.execution.origin.kind !== 'local' && run.execution.origin.kind !== 'automation')
           ? run.execution.runtimeKey
           : null,
-        workingDirectory: context.workingDirectory,
+        workingDirectory: isSandbox ? null : context.workingDirectory,
         historyAllowed: context.runConfig?.contextDocuments?.memoryEnabled === true,
       }
-      const output = name === 'memory_search' ? await recall.search(access, input as RecallSearchInput, guard)
+      const scopedSearchInput = isSandbox && name === 'memory_search'
+        ? { ...(input as RecallSearchInput), sessionId: context.sessionId! }
+        : input as RecallSearchInput
+      const output = name === 'memory_search' ? await recall.search(access, scopedSearchInput, guard)
         : name === 'memory_get' ? await recall.get(access, input as RecallGetInput, guard)
         : name === 'memory_explain' ? await recall.explain(access, input as MemoryExplainInput, guard)
         : name === 'memory_write' ? await memory.write(agentId, input as WriteMemoryDocumentInput, guard)

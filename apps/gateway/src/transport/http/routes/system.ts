@@ -1,6 +1,6 @@
 import { homedir } from 'node:os'
 import type { FastifyInstance, FastifyRequest, RouteShorthandOptions } from 'fastify'
-import type { AccessMode, AgentCatalog, AgentConfig, SessionStore } from '@keiko/protocol'
+import type { AccessMode, AgentCatalog, AgentConfig, SandboxCapabilityPort, SessionStore } from '@keiko/protocol'
 import { normalizeAgentId } from '@keiko/protocol'
 import type { WorkspaceService } from '@keiko/workspace'
 import type { ApplyKeikoUpdateInput, GitStatusBatchItem, GitStatusBatchResult, UpdateSystemSettingsInput } from '@keiko/protocol/gateway'
@@ -25,6 +25,7 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
   systemSettings?: SystemSettingsService
   systemUpdates?: WebUpdateService
   systemRestart?: Pick<GatewayRestartService, 'status' | 'operation' | 'submit'>
+  sandboxCapabilities?: SandboxCapabilityPort
 }): void {
   const settings = () => {
     if (!dependencies.systemSettings) {
@@ -81,6 +82,25 @@ export function registerSystemRoutes(app: FastifyInstance, dependencies: {
     const key = request.headers['idempotency-key']
     if (typeof key !== 'string') throw Object.assign(new Error('必须提供 Idempotency-Key。'), { code: 'INVALID_ARGUMENTS' })
     return reply.status(202).send(await dependencies.systemUpdates.apply(key, input))
+  })
+
+  app.post('/v1/system/sandbox/probe', { config: { requiredPermission: 'system:manage' } }, async (request, reply) => {
+    reply.header('Cache-Control', 'no-store')
+    const raw = request.body
+    if (
+      raw !== undefined &&
+      raw !== null &&
+      (typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw as Record<string, unknown>).length > 0)
+    ) {
+      throw Object.assign(new Error('沙盒自检接口不接受额外请求参数。'), { code: 'INVALID_ARGUMENTS' })
+    }
+    if (!dependencies.sandboxCapabilities) {
+      throw Object.assign(new Error('当前 Gateway 未装配本地沙盒能力服务。'), { code: 'SANDBOX_UNAVAILABLE' })
+    }
+    const sandbox = dependencies.sandboxCapabilities.reprobe
+      ? await dependencies.sandboxCapabilities.reprobe()
+      : dependencies.sandboxCapabilities.getSummary()
+    return { sandbox }
   })
 
   app.get('/v1/system/settings', { config: { requiredPermission: 'system:manage' } }, async (_request, reply) => {

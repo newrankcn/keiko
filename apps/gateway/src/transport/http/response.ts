@@ -57,6 +57,7 @@ function extensionDiagnosticMessage(error: FastifyError, name: string): string {
 function errorData(value: GatewayErrorData): GatewayErrorData | null {
   const data: GatewayErrorData = {}
   if (value.diagnostics) data.diagnostics = value.diagnostics
+  if (value.unavailableAttachmentIds?.length) data.unavailableAttachmentIds = value.unavailableAttachmentIds
   if (value.settingsRevision) data.settingsRevision = value.settingsRevision
   if (value.currentRevision) data.currentRevision = value.currentRevision
   if (value.job) data.job = value.job

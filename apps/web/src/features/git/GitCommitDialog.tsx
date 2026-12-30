@@ -8,6 +8,7 @@ import { Button } from '../../ui/button.js'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../ui/dialog.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Textarea } from '../../ui/textarea.js'
+import { GitTaskNotice } from './GitTaskNotice.js'
 
 type GitAction = 'commit' | 'commit-push' | 'push'
 
@@ -22,7 +23,7 @@ export function GitCommitDialog({ location, changes, repositoryLabel, modelId, i
   repositoryLabel?: string
   /** 草稿使用的模型；已有会话由服务端读取会话模型。 */
   modelId?: string
-  /** 当前会话仍有任务或排队输入时禁止写操作。 */
+  /** 当前会话有任务或排队输入时，仅提醒用户核对改动。 */
   isRunning: boolean
   onClose: () => void
   /** 提交或推送后（包括提交成功但推送失败）通知侧栏刷新。 */
@@ -52,9 +53,9 @@ export function GitCommitDialog({ location, changes, repositoryLabel, modelId, i
   const hasTarget = includeUnstaged ? changes.totalFiles > 0 : changes.hasStagedChanges
   const hasUpstream = Boolean(changes.upstream && changes.upstreamRemote)
   const hasPushTarget = hasUpstream || remote.length > 0
-  const canCommit = !isRunning && !busy && hasTarget && !changes.hasConflicts
+  const canCommit = !busy && hasTarget && !changes.hasConflicts
   const canCommitAndPush = canCommit && Boolean(changes.branch) && hasPushTarget
-  const canPush = !isRunning && !busy && changes.hasHead && Boolean(changes.branch) && hasPushTarget
+  const canPush = !busy && changes.hasHead && Boolean(changes.branch) && hasPushTarget
   const pushRemote = hasUpstream ? null : remote
 
   /** 弹窗已关闭时改用全局提示，避免结果静默丢失。 */
@@ -150,7 +151,7 @@ export function GitCommitDialog({ location, changes, repositoryLabel, modelId, i
     onClose()
   }
 
-  const notice = noticeFor(changes, { isRunning, includeUnstaged })
+  const notice = noticeFor(changes, includeUnstaged)
 
   return <Dialog open onOpenChange={(open) => { if (!open) close() }}>
     <DialogContent className="flex max-h-[calc(100vh-3rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl">
@@ -200,6 +201,7 @@ export function GitCommitDialog({ location, changes, repositoryLabel, modelId, i
           </select>
         </label>}
 
+        {isRunning && <GitTaskNotice />}
         {notice && <InlineNotice message={notice.text} muted={notice.tone === 'muted'} />}
         {error && <InlineNotice message={error} />}
 
@@ -237,11 +239,10 @@ function InlineNotice({ message, muted = false }: { message: string; muted?: boo
   </p>
 }
 
-/** 按优先级返回一条提示；阻止写操作的状态为 warning。 */
-function noticeFor(changes: GitChanges, state: { isRunning: boolean; includeUnstaged: boolean }): { text: string; tone: 'warning' | 'muted' } | null {
-  if (state.isRunning) return { text: '当前会话仍有任务执行或排队输入，结束后才能提交或推送。', tone: 'warning' }
+/** 按优先级返回一条仓库状态提示，不受会话任务状态影响。 */
+function noticeFor(changes: GitChanges, includeUnstaged: boolean): { text: string; tone: 'warning' | 'muted' } | null {
   if (changes.hasConflicts) return { text: '存在未解决的冲突，请在终端处理后重试。', tone: 'warning' }
-  if (!state.includeUnstaged && !changes.hasStagedChanges) return { text: '没有已暂存的修改；勾选上方选项可提交全部改动。', tone: 'muted' }
+  if (!includeUnstaged && !changes.hasStagedChanges) return { text: '没有已暂存的修改；勾选上方选项可提交全部改动。', tone: 'muted' }
   if (!changes.upstream && !changes.remotes.length) return { text: '当前仓库没有配置远端，只能本地提交。', tone: 'muted' }
   if (!changes.branch) return { text: changes.hasHead ? '当前处于分离 HEAD，不能推送。' : '尚无提交，首次提交后才能推送。', tone: 'muted' }
   if (changes.behind) return { text: `本地落后远端 ${changes.behind} 个提交，推送前可能需要先拉取。`, tone: 'muted' }

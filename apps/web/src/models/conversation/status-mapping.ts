@@ -148,6 +148,8 @@ export const TOOL_STATUS_MAP: Record<
  */
 export const TOOL_SEMANTIC_NAMES: Record<string, string> = {
   codemode: '执行工具脚本',
+  sandbox_python: '沙盒 Python 分析',
+  sandbox_files: '查看沙盒文件',
   read: '读取文件',
   bash: '执行 Bash 命令',
   powershell: '执行 PowerShell 命令',
@@ -278,6 +280,40 @@ export function formatErrorCode(errorCode?: string | null): {
       detail: '模型未输出任何文本或工具调用意图。',
       isUnknownOutcome: false,
     }
+  }
+
+  if (errorCode === 'SANDBOX_PLATFORM_UNSUPPORTED') {
+    return { title: '沙盒不支持当前平台', detail: '本地沙盒仅支持运行在 Linux 的 Gateway 服务，当前服务平台不可启用或执行沙盒任务。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'SANDBOX_UNAVAILABLE' || errorCode === 'SANDBOX_DISABLED') {
+    return { title: '本地沙盒不可用', detail: '请在系统设置的「本地沙盒」查看原因，修复后重新自检。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'SANDBOX_PROBE_FAILED') {
+    return { title: '沙盒自检未通过', detail: '请检查沙盒工作目录和隔离环境，修复后在系统设置中重新自检。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'SANDBOX_EXECUTION_MODE_MISMATCH') {
+    return { title: '执行模式已变更', detail: '当前会话的执行模式与智能体最新设置不一致，旧会话仅支持查看历史和下载文件，请新建对话继续。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'SANDBOX_AGENT_BUSY') {
+    return { title: '智能体正在使用中', detail: '存在运行中任务、已绑定渠道或关联自动化，暂不允许切换执行模式。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'SANDBOX_CAPACITY_EXCEEDED') {
+    return { title: '沙盒执行容量已满', detail: '当前服务端沙盒并发执行数已达上限，请稍后重试。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'ATTACHMENT_READ_UNAVAILABLE') {
+    return { title: '当前无法读取文件附件', detail: '请选择支持工具调用的模型并检查附件工具权限。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'ATTACHMENT_STORAGE_FULL') {
+    return { title: '附件存储空间不足', detail: '请在 Gateway 所在磁盘释放空间后重试。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'ATTACHMENT_NOT_FOUND' || errorCode === 'ATTACHMENT_INVALID') {
+    return { title: '附件不可用', detail: '请检查文件是否有效，必要时重新添加。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'SANDBOX_QUOTA_EXCEEDED') {
+    return { title: '沙盒文件超过单次限制', detail: '单件最多 50 MiB；每次 Python 执行最多交付 20 件，合计不超过 100 MiB。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'SANDBOX_FILE_DELIVERY_FAILED') {
+    return { title: '沙盒文件交付失败', detail: '数据或报告文件未能提交至会话存储区，未自动重放远端调用。', isUnknownOutcome: false }
   }
 
   if (errorCode.includes('CONTEXT_COMPACTION_FAILED')) {

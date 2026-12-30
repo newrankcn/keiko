@@ -25,9 +25,9 @@
 | --- | --- | --- | --- | --- |
 | header | `Content-Type` | `string` | 是 | application/json |
 | path | `sessionId` | `string` | 是 | 所属会话 ID |
-| header | `Idempotency-Key` | `string` | 是 | 相同提交的短时重试沿用原值；创建幂等仅在当前 Gateway 进程的缓存有效期内保证 |
-| body | `input` | `string` | 是 | 用户原始文字；正文、图片、引用至少一项非空 |
-| body | `attachmentIds` | `string[]` | 否 | 同会话已上传图片 ID，最多 4 项且不重复 |
+| header | `Idempotency-Key` | `string` | 是 | 同一提交重试沿用原键；本地直发在所属会话持久化受理摘要 |
+| body | `input` | `string` | 是 | 用户原始文字；正文、附件、引用至少一项非空 |
+| body | `attachmentIds` | `string[]` | 否 | 同会话有序附件 ID，最多 8 件，其中图片最多 4 张，不重复 |
 | body | `references` | `ContentReference[]` | 否 | 有序纯文本引用快照，最多 10 段；缺省为空 |
 
 完整请求结构：[StartRunRequest](./schemas.md#startrunrequest)。
@@ -61,8 +61,8 @@ data / 行为说明：`202 Accepted`，返回 `{ run: { runId, sessionId, status
 
 | body 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `input` | string | 是 | 正文、图片、引用至少一项非空 |
-| `attachmentIds` | string[] | 否 | 同会话图片，最多 4 张、不可重复 |
+| `input` | string | 是 | 正文、附件、引用至少一项非空 |
+| `attachmentIds` | string[] | 否 | 同会话有序附件 ID，最多 8 件、4 张图片，不重复 |
 | `references` | ContentReference[] | 否 | 按数组顺序发送完整引用，独立于正文 |
 | `commandSpans` | [CommandSpan](./schemas.md#commandspan)[] | 否 | 原文中用户确认的行内命令位置，最多 128 枚 |
 
@@ -74,9 +74,9 @@ data / 行为说明：`202 Accepted`，返回 `{ run: { runId, sessionId, status
 }
 ```
 
-可选 `attachmentIds` 引用同会话已上传图片，按列表顺序传入模型；input 允许纯图片或仅引用消息使用空字符串，正文、图片、引用至少一项非空。图片清单参与幂等判断，Run 与正式用户 Message 返回可选 `attachments` 元数据。上传、限额、模型能力和生命周期见[聊天图片 API](./attachments.md)。
+`attachmentIds` 是唯一有序清单，`input` 在只有附件或引用时传空字符串。Run 和初始用户 Message 投影同序 `attachments`，引导使用各自消息清单。上传、纯文件及混排示例、按需读取和回收见[对话附件 API](./attachments.md)。
 
-`references` 为有序 [ContentReference](./schemas.md#contentreference) 列表，每段包含 `id`、`content`，可选非空白 `comment`。Gateway 声明 `inline-references` 时，可为每段提供 `offset`，相对于未经裁剪的 `input` 按 UTF-16 计数。位置与正文一起回显，不送入模型。每条消息最多 10 段，原文和批注共用单段 32 KiB、合计 64 KiB 的 UTF-8 字节限额。原始 `input` 与引用分开保存；模型在指令与技能展开后收到引用资料和用户批注，不扩大操作授权。正文为独立 `/new`、`/compact`、`/plan` 时不能附引用，`/plan <需求>` 与显式技能任务可附引用；引用和批注内部的命令文字不触发控制行为。
+`references` 为有序 [ContentReference](./schemas.md#contentreference) 列表，每段包含 `id`、`content`，可选非空白 `comment`。Gateway 声明 `inline-references` 时，可为每段提供 `offset`，相对于未经裁剪的 `input` 按 UTF-16 计数。位置与正文一起回显，不送入模型。每条消息最多 10 段，原文和批注共用单段 32 KiB、合计 64 KiB 的 UTF-8 字节限额。原始 `input` 与引用分开保存；模型在指令与技能展开后收到引用资料和用户批注，不扩大操作授权。独立 `/new`、`/compact` 以及无任务且无附件的 `/plan` 不能附引用；本地 `/plan` 携带任务或附件、显式技能任务都可以附引用；引用和批注内部的命令文字不触发控制行为。
 
 ```json
 {
@@ -98,7 +98,7 @@ Agent 配置的 `workspace` 支持 `~/...` 并由 Gateway 展开；显式目录�
 
 Run 创建按 `(sessionId, Idempotency-Key)` 在当前 Gateway Runtime 内存中合并请求：原文、命令位置、附件顺序、引用 ID/原文/批注/位置/顺序和来源相同则返回原 Run 的当前句柄，不重新执行；同键不同载荷返回 `409 IDEMPOTENCY_CONFLICT`。并发相同提交共享创建结果，失败的创建不保留缓存；成功提交从受理成功起保留 1 小时，全 Runtime 最多保留 1000 条，超过容量按成功受理顺序淘汰，在途请求不淘汰。会话偏好变化不改变已有幂等提交；恢复则读取当前 Session 偏好和依赖配置。
 
-创建幂等键不写入数据库或事件。Gateway 重启、缓存过期或容量淘汰后，原键可能创建新的 Run；结果未知时应先查询会话对话核对事实。同 Session 单活跃约束继续由数据库保证。渠道消息另以持久入站身份排重，Run 与入站绑定同事务提交，重启后通过入站记录的 `run_id` 恢复，不依赖创建请求缓存。编辑和继续的操作键仍保存在 `run.reopened` 事件中。
+本地直发在创建事务内写入内部 `session.run_submission`，只保存键与首次请求的摘要。重启或缓存淘汰后，先按原键和原清单核实受理结果，再决定是否准备新任务；原消息被编辑或附件被移除不改变首次摘要。此回执不追溯升级前的提交，也不适用于方案实施。同 Session 单活跃约束继续由数据库保证。渠道消息另以持久入站身份排重，Run 与入站绑定同事务提交，重启后通过入站记录的 `run_id` 恢复，不依赖创建请求缓存。编辑和继续的操作键仍保存在 `run.reopened` 事件中。
 
 编辑和继续直接复用原 Run，不保存跨 Run 关联。普通聊天的原始提交保存在所属 Agent SQLite 的 Pi Entry，由 `run.created.data.inputSourceRef` 引用，API 的 `Run.input` 从原文投影，不对应 runs 表字段；普通用户消息复用该引用，继续不创建新的用户输入。必返 `execution` 是只读来源投影，包含 `baseSessionKey` 和 `runtimeKey`。`local` 从 Session 派生，`channel` 沿 `run.created.data.inputRef` 关联原收件，`web` 从该引用的已送达输入读取操作者及可选同步目标。HTTP 请求体不得指定来源或身份。模型、提示词、资源授权、工具版本、MCP、Skill 和扩展依赖只在新建或恢复执行时从当前配置装配到内存；执行期间不热替换。准备至准入期间 MCP 配置变化仍返回 `409 MCP_VERSION_CONFLICT`；恢复不再与旧配置指纹比较，来源不一致仍以 `RUN_DEPENDENCY_CHANGED` 收口。 [方案实施](./plans.md#实施指定修订)例外：`run.created.data.planImplementation` 记录 `{ planId, revision }`，`Run.input` 为空串且无原始用户消息引用；拒绝整轮编辑，最后一轮失败或取消后可在普通模式继续。引导消息按实际提交位置显示，包括第一条引导。
 
@@ -122,7 +122,7 @@ Extension 编辑与继续分别调用 `keiko.runs.edit`、`keiko.runs.continue`�
 
 目标不是最后一轮、未结束或来源不符时返回 `409 MESSAGE_EDIT_CONFLICT`；旧执行器尚未退出、已有活动任务或待处理渠道输入时返回 `409 WORKSPACE_BUSY`，主会话路由已切换时返回 `409 SESSION_ROUTE_CHANGED`。参数错误返回 `400 INVALID_ARGUMENTS`，最近一次同操作键对应不同正文、命令位置、附件或引用时返回 `409 IDEMPOTENCY_CONFLICT`。本次重新生成读取当前 Session 的模型、思考等级、目录、权限和模式，以及当前 Agent 配置。原文引用或文件不可用时拒绝编辑，不猜测上下文。
 
-Web 在可发送本地会话的最后一轮结束后提供“编辑消息”，支持取消、保存并重新发送、Escape 取消及 Ctrl/Cmd+Enter 提交；请求失败保留草稿，提交期间阻止重复操作。省略 `attachmentIds` 保留原图，显式数组替换有序清单，空数组清除图片；可复用同会话的任意合法 ready 图片；旧文件仍随 Session 保留。正文、图片、引用至少一项非空。`references` 显式数组替换，空数组清除；省略时只可沿用无位置的旧引用，或在正文不变时沿用已有位置。改写带行内引用的正文必须同时提交更新后的完整位置或 `[]`，不能降级为无位置的非空列表。即使正文不变也要与新的命令范围一起校验。Web 编辑区可查看原文、修改批注和移除引用，取消编辑不修改正式消息。引用、正文和标签位置在同一编辑事务中更新；`commandSpans` 显式数组替换，空数组清除。省略时仅在正文未改变的情况下保留原位置；旧客户端改写带标签的正文而不提交位置时返回 `400 INVALID_ARGUMENTS`。对话与历史接口只返回修改后的内容，不提供旧版本或已替换 Run 列表。
+Web 在可发送本地会话的最后一轮结束后提供“编辑消息”，支持取消、保存并重新发送、Escape 取消及 Ctrl/Cmd+Enter 提交；请求失败保留草稿，提交期间阻止重复操作。省略 `attachmentIds` 保留原清单，显式数组按新顺序替换，`[]` 清空。只有编辑成功才回收无其他依赖的聊天副本；队列编辑省略清单则清空。正文、附件、引用至少一项非空。`references` 显式数组替换，空数组清除；省略时只可沿用无位置的旧引用，或在正文不变时沿用已有位置。改写带行内引用的正文必须同时提交更新后的完整位置或 `[]`，不能降级为无位置的非空列表。即使正文不变也要与新的命令范围一起校验。Web 编辑区可查看原文、修改批注和移除引用，取消编辑不修改正式消息。引用、正文和标签位置在同一编辑事务中更新；`commandSpans` 显式数组替换，空数组清除。省略时仅在正文未改变的情况下保留原位置；旧客户端改写带标签的正文而不提交位置时返回 `400 INVALID_ARGUMENTS`。对话与历史接口只返回修改后的内容，不提供旧版本或已替换 Run 列表。
 
 ### 异常重试与继续对话
 
@@ -140,7 +140,7 @@ Extension 编辑与继续分别调用 `keiko.runs.edit`、`keiko.runs.continue`�
 
 继续将同一 Run 重开为 `pending`，清除当前取消和失败状态，保留原始输入、已提交正文、部分回复、工具结果、审批、问题和模型请求登记事件。Pi 建立本次执行段标记，以隐藏的 custom message 继续原上下文。配置从当前 Session、Agent 及依赖重新装配；`modelTurns` 累计，不因继续清零，达到当前轮数上限仍受限，可调整限额或发新消息。模型、工具和审批各自计时，不设置 Run 总超时。
 
-宿主不重放已结束执行段的工具调用；未确认副作用与失败部分正文只作为历史数据交给模型核对，不恢复旧思考或执行残缺参数。原任务在 Pi 输入写入前失败时补齐原文字、图片和引用；已有执行但原上下文缺失时以 `RUN_DEPENDENCY_CHANGED` 失败。重启恢复只处理最新重开边界之后的工具与审批，不把旧记录当成本次待执行调用。
+宿主不重放已结束执行段的工具调用；未确认副作用与失败部分正文只作为历史数据交给模型核对，不恢复旧思考或执行残缺参数。原任务在 Pi 输入写入前失败时补齐原文字、有序附件和引用；已有执行但原上下文缺失时以 `RUN_DEPENDENCY_CHANGED` 失败。重启恢复只处理最新重开边界之后的工具与审批，不把旧记录当成本次待执行调用。
 
 Web 对最后一轮失败或停止任务提供“重试”或“继续对话”，新正文和工具过程追加到原助手回复，状态、复制与文件修改汇总均取同一 Run 的当前内容；不新增“继续”用户气泡。再次中断后仍可继续同一 Run。Pi 自动重试仍由 SDK 管理，通过 `model.retry` 展示次数与等待时间；`model.output_discarded.partialText` 只保存可见正文，失败或取消后可展示与复制，显式继续时保留为历史正文。思考和未完成工具参数不作为部分回复展示。
 
@@ -157,9 +157,9 @@ Web 对最后一轮失败或停止任务提供“重试”或“继续对话”�
 
 ### 计划指令
 
-本地和渠道输入以完整 `/plan` 词元开头时进入计划模式；用户也可通过 `commandSpans` 标注正文任意位置的 `/plan`。独立 `/plan` 创建正常幂等 Run，将模式与 Run、用户消息及事件原子保存，以“已进入计划模式。请描述需求；需要实施时，请先在输入区退出计划模式。”固定确认完成，不启动 Pi AgentSession、不请求模型或自动生成标题。控制任务由原始输入和 local/channel/web 来源推导，不保存独立标记；不能附带图片，也不提供失败后的接续入口。Web 输入区空闲时独立指令直接切换会话或草稿模式。
+本地和渠道输入以完整 `/plan` 词元开头时进入计划模式；用户也可通过 `commandSpans` 标注正文任意位置的 `/plan`。无任务且无附件的独立 `/plan` 创建正常幂等 Run，将模式与 Run、用户消息及事件原子保存，以“已进入计划模式。请描述需求；需要实施时，请先在输入区退出计划模式。”固定确认完成，不启动 Pi AgentSession、不请求模型或自动生成标题。控制任务由原始输入和 local/channel/web 来源推导，不保存独立标记，也不提供失败后的接续入口。Web 输入区空闲时独立指令直接切换会话或草稿模式。
 
-`/plan <需求>` 或含 `/plan` 标签的任务在同一事务内切换模式并创建模型 Run。后端仅在执行副本中提取计划和技能命令，按原文顺序加载不同技能，各加载一次；任一技能缺失、无效或显式入口正文合计超出 64 KiB 时整体失败。模型收到任务、引用和图片各一次，历史仍保留完整原文和标签。未标注的正文 `/plan`、`/skill:名称` 仍是普通文字，旧的单技能前缀保持兼容。扩展任务不接受命令标签。
+本地 `/plan` 带文件、图片或混排附件时即为模型任务，无需补正文，手写与标签形式一致，由模型判断如何回应或追问。与 `/plan <需求>` 一样，在同一事务内切换模式并创建模型 Run。后端仅在执行副本中提取计划和技能命令，按原文顺序加载不同技能，各加载一次；任一技能缺失、无效或显式入口正文合计超出 64 KiB 时整体失败。模型收到任务、引用及对应的附件清单和原生图片各一次，历史仍保留完整原文和标签。未标注的正文 `/plan`、`/skill:名称` 仍是普通文字，旧的单技能前缀保持兼容。扩展的本地会话输入沿用同一命令范围校验。
 
 每次新建或恢复普通 Run 都读取当前 Session 模式并装配对应提示词，同一次执行的内部轮次保持一致。后续消息继承模式，`/compact` 不改变模式；退出通过 Session POST，仅空闲且无待处理渠道输入时允许；单独切换模式不触发实施。Web 方案卡片的“实施”由用户主动点击，必要时先调用 Session POST 退出计划模式，再提交新 Run。模式不改变工具集合、审批和 Auto/Full。计划模式先核查、澄清，仅在形成可实施方案后通过 `plan_write` 保存，后续方案变化时更新原文档；独立 `/plan` 不创建空文档。见[计划模式成稿规则](./plans.md#web-入口与计划模式)。
 
@@ -338,7 +338,7 @@ data / 行为说明：`200 OK`，返回 `{ run: { runId, sessionId, status } }`�
 
 传输说明：默认 `200 OK`，`Content-Type: text/event-stream`；每条 SSE 的 `id` 为 `seq`，`event` 为事件类型，`data` 为完整 JSON 事件包络。非法游标或超过最新水位返回 `400 INVALID_ARGUMENTS`。
 
-仅返回公开 RunEvent，查询按公开类型白名单及非空 seq 过滤；内部 Pi Entry / `session.idempotency` 不占序号。文本与思考按模型调用/内容块/类型合并，50 ms 或 32 KiB 触发提交；边界等待末段提交，不保证模型 chunk 与事件一一对应。只有已提交事件可以发送。提交后唤醒并按游标补读，2 秒低频兜底；满页立即补读，慢连接等待发送缓冲可写，断开即释放订阅。
+仅返回公开 RunEvent，查询按公开类型白名单及非空 seq 过滤；内部 Pi Entry、`session.idempotency` 和 `session.run_submission` 不占序号。文本与思考按模型调用/内容块/类型合并，50 ms 或 32 KiB 触发提交；边界等待末段提交，不保证模型 chunk 与事件一一对应。只有已提交事件可以发送。提交后唤醒并按游标补读，2 秒低频兜底；满页立即补读，慢连接等待发送缓冲可写，断开即释放订阅。
 
 请求头为 `Accept: application/json` 时，同一端点返回短请求分页的普通成功包络，data 为 `{ events, tools, nextCursor, done }`。events 与 SSE 使用同一份 RunEvent，tools 补充持久工具结果；nextCursor 是最后返回的原始事件序号，无事件时沿用 after。额外 query 参数 limit 缺省 50、范围 1–100，done 仅在终态并排空事件后为 true。JSON 响应使用 Cache-Control: no-store；未显式请求 JSON 时原 SSE 行为不变。
 

@@ -206,7 +206,9 @@ export interface Session {
   sessionKey: SessionKey
   /** 绑定的 Agent 标识（不可变） */
   agentId: string
-  /** 普通本地会话的固定项目归属；主会话和渠道会话为 null。 */
+  /** 会话创建时从 Agent 继承并固化的执行模式（不可变）；旧数据缺省投影为 host。 */
+  executionMode?: import('./sandbox.js').AgentExecutionMode
+  /** 普通本地会话的固定项目归属；主会话、渠道会话和沙盒会话为 null。 */
   projectId: string | null
   /** 会话显式选择的目录路径；null 或缺失时依次继承所属项目、Agent 默认目录，仅影响后续执行。 */
   workDirectory?: string | null
@@ -351,6 +353,10 @@ export interface RunAccessPolicy {
 /** 每次新建或恢复执行时从当前依赖装配的内存配置；不持久化，不用于历史配置重放。 */
 export interface RunExecutionConfig {
   agentId: string
+  /** 本次执行的不可变执行模式；由 Session 固化决定。 */
+  executionMode?: import('./sandbox.js').AgentExecutionMode
+  /** 本次执行生效的 Agent 工具能力组。 */
+  toolCapabilities?: import('./sandbox.js').ResolvedAgentToolCapabilities
   modelId: string
   thinkingLevel?: import('./model.js').ThinkingLevel
   /** 装配期间校验供应商身份，不作为跨执行恢复条件。 */
@@ -388,8 +394,8 @@ export interface Run {
   input: string
   /** 方案卡片发起的目标，从创建事件投影，不对应正式用户消息。 */
   planImplementation?: PlanImplementationTarget
-  /** 从原始输入记录投影的有序图片元数据，不对应 runs 表字段；无图片时可省略。 */
-  attachments?: readonly import('./attachment.js').ImageAttachment[]
+  /** 从原始输入记录投影的有序附件元数据，不对应 runs 表字段；无附件时可省略。 */
+  attachments?: readonly import('./attachment.js').ChatAttachment[]
   /** 从原始输入 JSON 投影的有序引用快照，不对应 runs 表字段。 */
   references?: readonly import('./content-reference.js').ContentReference[]
   /** 用户确认的命令在原文中的位置。 */
@@ -433,8 +439,8 @@ export interface Message {
   role: MessageRole
   /** 消息文本正文 */
   content: string
-  /** 用户显式提交的图片，正文不包含 Base64 或本地路径。 */
-  attachments?: readonly import('./attachment.js').ImageAttachment[]
+  /** 用户显式提交的附件，正文不包含 Base64 或本地路径。 */
+  attachments?: readonly import('./attachment.js').ChatAttachment[]
   /** 用户显式提交的引用资料，与正文及其授权语义分开保存。 */
   references?: readonly import('./content-reference.js').ContentReference[]
   /** 用户确认的命令在原文中的位置。 */

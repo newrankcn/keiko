@@ -54,17 +54,18 @@ import type {
   SessionRouteStore,
   SessionStore,
   TaskRuntime,
+  SandboxCapabilityPort,
   SkillCatalogPort,
   SkillManagementPort,
 } from '@keiko/protocol'
-import { normalizeAgentId } from '@keiko/protocol'
+import { normalizeAgentId, normalizeSandboxPlatform } from '@keiko/protocol'
 import type { GatewayAccessSettings, GatewayStatusResponse, UpdateAgentAccessModeInput } from '@keiko/protocol/gateway'
 import { BROWSER_CONTROL_MAX_BYTES, BROWSER_STREAM_PROTOCOL, EVENT_STREAM_PROTOCOL, TERMINAL_PROTOCOL, GATEWAY_ERROR_CODES, GATEWAY_PROTOCOL_VERSION, parseGatewayAccessSettings } from '@keiko/protocol/gateway'
 import type { WorkspaceService } from '@keiko/workspace'
 import { isAllowedOrigin } from './security.js'
 import { registerGatewayResponses } from './response.js'
 import { parseIfMatch, setEntityTag } from './concurrency.js'
-import { computeAgentRevision, type SettingsManager } from '../../infrastructure/settings-manager.js'
+import type { SettingsManager } from '../../infrastructure/settings-manager.js'
 import { gatewayRoutePath } from './request-path.js'
 import { isWebUiRequest, registerWebUiRoutes } from './web-ui.js'
 import { registerApprovalRoutes } from './routes/approvals.js'
@@ -80,7 +81,8 @@ import { registerRunRoutes } from './routes/runs.js'
 import { registerSessionInputRoutes } from './routes/session-inputs.js'
 import type { SessionInputService } from '../../infrastructure/session-input-service.js'
 import { registerAttachmentRoutes } from './routes/attachments.js'
-import type { ImageAttachmentService } from '../../infrastructure/image-attachment-service.js'
+import type { ChatAttachmentService } from '../../infrastructure/chat-attachment-service.js'
+import type { SandboxFileStore } from '../../infrastructure/sandbox/sandbox-file-store.js'
 import { registerPlanRoutes } from './routes/plans.js'
 import { registerTaskGroupRoutes } from './routes/task-groups.js'
 import type { SessionPlanService } from '../../infrastructure/session-plan-service.js'
@@ -94,7 +96,7 @@ import type { ProjectWorktreeService } from '../../infrastructure/project-worktr
 import { registerGitRoutes } from './routes/git.js'
 import type { GitCommitService } from '../../infrastructure/git-commit-service.js'
 import { registerAgentConfigurationRoutes } from './routes/agents.js'
-import type { AgentConfigurationService } from '../../infrastructure/agent-configuration-service.js'
+import { buildAgentSummaryView, type AgentConfigurationService } from '../../infrastructure/agent-configuration-service.js'
 import { registerModelProviderRoutes } from './routes/model-providers.js'
 import type { ModelProviderService } from '../../infrastructure/model-provider-service.js'
 import type { McpServerService } from '../../infrastructure/mcp-server-service.js'
@@ -130,7 +132,7 @@ export interface ServerDependencies {
   gatewayAccessManagement?: { settings: SettingsManager; managed: boolean }
   /** 实例级观察采集与查询；缺失时不公开系统观察能力。 */
   telemetry?: import('@keiko/protocol').TelemetryPort & import('@keiko/protocol').TraceQueryPort
-  attachments?: ImageAttachmentService
+  attachments?: ChatAttachmentService
   inputs?: SessionInputService
   plans?: SessionPlanService
   /** 当前 Gateway 实例共享的网页浏览器；缺失时不注册页面控制入口。 */
@@ -196,6 +198,10 @@ export interface ServerDependencies {
   sessionRoutingSettings?: ResolvedSessionRoutingSettings
   /** 自动化规则管理、调度预览与草稿优化服务。 */
   automations?: AutomationService
+  /** 实例级本地沙盒平台检测与隔离自检端口。 */
+  sandboxCapabilities?: SandboxCapabilityPort
+  /** 会话级通用与沙盒文件存储服务。 */
+  sandboxFiles?: SandboxFileStore
 }
 
 function safeTokenEqual(actual: string, expected: string): boolean {
@@ -209,8 +215,9 @@ function safeTokenEqual(actual: string, expected: string): boolean {
 
 function createDefaultGatewayStatus(deps: Pick<
   ServerDependencies,
-  'modelProviderService' | 'agentConfiguration' | 'jobs' | 'agentDeletion' | 'mcpServerService' | 'channelManager' | 'memory' | 'attachments' | 'inputs' | 'worktrees' | 'gitCommits' | 'plans' | 'systemSettings' | 'systemUpdates' | 'systemBackups' | 'telemetry' | 'vault' | 'authService' | 'skillManagement' | 'managedBrowser' | 'requireAuth' | 'gatewayToken' | 'automations'
+  'modelProviderService' | 'agentConfiguration' | 'jobs' | 'agentDeletion' | 'mcpServerService' | 'channelManager' | 'memory' | 'attachments' | 'sandboxFiles' | 'inputs' | 'worktrees' | 'gitCommits' | 'plans' | 'systemSettings' | 'systemUpdates' | 'systemBackups' | 'telemetry' | 'vault' | 'authService' | 'skillManagement' | 'managedBrowser' | 'requireAuth' | 'gatewayToken' | 'automations' | 'sandboxCapabilities'
 >): GatewayStatusResponse {
+  const sandbox = deps.sandboxCapabilities?.getSummary()
   return {
     instanceId: 'test-instance',
     pid: process.pid,
@@ -223,8 +230,11 @@ function createDefaultGatewayStatus(deps: Pick<
     dataRoot: '',
     homeDirectory: resolveHomeDirectory(),
     executable: process.argv[1] ?? process.execPath,
+    platform: sandbox?.platform ?? normalizeSandboxPlatform(process.platform),
+    ...(sandbox ? { sandbox } : {}),
     capabilities: [
       'runs',
+      ...(deps.sandboxCapabilities ? ['sandbox-execution' as const] : []),
       'sse',
       'event-stream-ws',
       'notifications-stream',
@@ -256,10 +266,11 @@ function createDefaultGatewayStatus(deps: Pick<
       ...(deps.systemUpdates ? ['system-update' as const] : []),
       ...(deps.systemBackups ? ['system-backup' as const] : []),
       ...(deps.attachments ? ['chat-images' as const] : []),
+      ...(deps.attachments && deps.sandboxFiles && deps.inputs ? ['chat-attachments' as const, 'sandbox-chat-attachments' as const] : []),
       ...(deps.inputs ? ['session-input-queue' as const] : []),
       ...(deps.memory ? ['agent-memory' as const] : []),
       ...(deps.modelProviderService ? ['model-providers' as const] : []),
-      ...(deps.mcpServerService ? ['mcp-management' as const] : []),
+      ...(deps.mcpServerService ? ['mcp-management' as const, 'mcp-direct-catalog' as const] : []),
       ...(deps.channelManager ? ['message-channels' as const] : []),
       ...(deps.automations ? ['automations' as const] : []),
     ],
@@ -500,6 +511,9 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       !deps.systemUpdates?.isBlocked() && !deps.systemRestart?.isBlocked()
     const disconnectEventStreams = registerEventStreamRoutes(app, {
       store: deps.store,
+      agentConfig: deps.agentConfig,
+      agents: deps.agents,
+      sandboxCapabilities: deps.sandboxCapabilities,
       inputs: deps.inputs,
       managedBrowser: deps.managedBrowser,
       automations: deps.automations,
@@ -545,14 +559,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       defaultAgentId: deps.agentConfig.id,
       agents: (deps.agents ? [...deps.agents.values()] : [deps.agentConfig])
         .filter((agent) => !deps.agentDeletion?.isDeleting(agent.id))
-        .map((agent) => ({
-          id: agent.id,
-          name: agent.name,
-          modelId: agent.modelId,
-          workspace: agent.workspace,
-          accessMode: agent.accessMode ?? 'auto',
-          revision: computeAgentRevision(agent),
-        })),
+        .map((agent) => buildAgentSummaryView(agent, deps.sandboxCapabilities)),
     }))
     if (deps.agentConfiguration) registerAgentConfigurationRoutes(app, deps.agentConfiguration)
     app.put('/v1/agents/:agentId/access-mode', { config: { requiredPermission: 'agent:manage' } }, async (request, reply) => {
@@ -580,6 +587,9 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
       if (!agent) {
         throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
       }
+      if ((agent.executionMode ?? 'host') === 'sandbox') {
+        return { agentId, directorySelection: 'agent' as const, skills: [], diagnostics: [] }
+      }
       const query = request.query as { path?: unknown; sessionId?: unknown; permissionMode?: unknown }
       if (query.path !== undefined && typeof query.path !== 'string') {
         throw Object.assign(new Error('path must be a string'), { code: 'INVALID_ARGUMENTS' })
@@ -602,7 +612,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     registerSessionRoutes(app, deps)
     registerTaskGroupRoutes(app, deps.store)
     if (deps.plans) registerPlanRoutes(app, deps.plans)
-    if (deps.attachments) await registerAttachmentRoutes(app, deps.attachments)
+    if (deps.attachments || deps.sandboxFiles) await registerAttachmentRoutes(app, deps.attachments, deps.sandboxFiles)
     registerRunRoutes(app, deps, allowedOrigins)
     if (deps.inputs) registerSessionInputRoutes(app, deps.inputs, deps.store, allowedOrigins, deps)
     registerApprovalRoutes(app, deps)

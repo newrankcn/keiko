@@ -1,6 +1,6 @@
-import { Facet, StateEffect, StateField, type ChangeDesc, type EditorState, type StateCommand, type TransactionSpec } from '@codemirror/state'
+import { EditorSelection, Facet, StateEffect, StateField, type ChangeDesc, type EditorState, type Extension, type StateCommand, type TransactionSpec } from '@codemirror/state'
 import { invertedEffects, isolateHistory } from '@codemirror/commands'
-import { Decoration, EditorView, WidgetType } from '@codemirror/view'
+import { Decoration, EditorView, WidgetType, drawSelection } from '@codemirror/view'
 import type { DraftReference } from '../../models/conversation/content-reference-draft.js'
 import type { PromptTag } from '../../models/conversation/prompt-draft-store.js'
 
@@ -108,21 +108,77 @@ export function promptMenuBoundaries(tags: readonly PromptTag[], references: rea
   return [...tags, ...anchors].sort((a, b) => a.start - b.start || a.end - b.end)
 }
 
+/** 只接收当前编辑器内可编辑的文本节点。由 CodeMirror 换算偏移，不能把摘录和批注文字计入正文。 */
+function bodyPosition(view: EditorView, { clientX: x, clientY: y }: MouseEvent) {
+  const { contentDOM } = view
+  const doc = contentDOM.ownerDocument
+  const caret = doc.caretPositionFromPoint?.(x, y)
+  const range = caret ? null : doc.caretRangeFromPoint?.(x, y)
+  const node = caret?.offsetNode ?? range?.startContainer
+  const offset = caret?.offset ?? range?.startOffset
+  if (node?.nodeType !== 3 || offset === undefined || !contentDOM.contains(node) || !node.parentElement?.isContentEditable) return null
+  return view.posAtDOM(node, offset)
+}
+
+const nativeSelection: Extension = []
+const annotatedSelection: Extension = [
+  // 原生光标在不可编辑的行内组件旁可能不可见，让光标和插入点都使用编辑器选区。
+  drawSelection({ drawRangeCursor: false }),
+  EditorView.theme({
+    '.cm-cursor': { borderLeftColor: 'var(--foreground)' },
+    '.cm-selectionBackground': { backgroundColor: 'color-mix(in srgb, Highlight 35%, transparent) !important' },
+    // 只读批注不接管鼠标选区，摘录按钮仍可打开原文。
+    '.cm-reference': { pointerEvents: 'none', userSelect: 'none' },
+    '.cm-reference button': { pointerEvents: 'auto' },
+  }),
+  EditorView.mouseSelectionStyle.of((view, event) => {
+    if (event.button !== 0 || event.detail !== 1 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey ||
+        view.state.readOnly || view.compositionStarted) return null
+    const pos = bodyPosition(view, event)
+    if (pos === null || !view.state.field(promptReferences).some(({ offset = 0, comment }) => offset <= pos && comment?.trim())) return null
+    // 与 CodeMirror 默认手势用相同的坐标精度，位置一致时保留其换行侧和双向文本处理。
+    if (view.posAtCoords({ x: event.clientX, y: event.clientY }, false) === pos) return null
+    let anchor = pos
+    return {
+      get(current) {
+        const head = current === event ? anchor : bodyPosition(view, current) ?? view.posAtCoords({ x: current.clientX, y: current.clientY }, false)
+        return EditorSelection.single(anchor, head)
+      },
+      update({ docChanged, changes }) { if (docChanged) anchor = changes.mapPos(anchor) },
+    }
+  }),
+]
+
+/** 只有带批注的草稿需要校正点击位置；返回稳定扩展，正文输入时不重配编辑器。 */
+export function referenceSelection(references: readonly DraftReference[]): Extension {
+  return references.some(({ comment }) => comment?.trim()) ? annotatedSelection : nativeSelection
+}
+
 /** CodeMirror 负责位置，React 在独立挂载点中管理摘录、批注和弹窗。 */
 class ReferenceWidget extends WidgetType {
-  constructor(readonly host: HTMLSpanElement, readonly breaks: number) { super() }
-  get lineBreaks() { return this.breaks }
-  eq(other: ReferenceWidget) { return this.host === other.host && this.breaks === other.breaks }
-  toDOM() { return this.host }
+  constructor(readonly host: HTMLSpanElement, readonly reference: DraftReference) { super() }
+  get lineBreaks() {
+    const { comment } = this.reference
+    return comment?.trim() ? (comment.match(/\r\n?|\n/g)?.length ?? 0) : 0
+  }
+  eq(other: ReferenceWidget) {
+    // 即使换行数相同，批注宽度变化也需要重新测量后面的光标；仅移动锚点则复用组件。
+    return this.host === other.host && this.reference.content === other.reference.content &&
+      this.reference.comment === other.reference.comment && this.reference.planTitle === other.reference.planTitle
+  }
+  toDOM() {
+    this.host.className = 'cm-reference'
+    return this.host
+  }
 }
 
 /** 在文档变更的同一事务中移动组件，不等 React 回显旧位置；相同位置全部排在光标前。 */
 export function referenceDecorations(hostAt: (index: number) => HTMLSpanElement) {
   return EditorView.decorations.compute([promptReferences], (state) => {
     const references = state.field(promptReferences)
-    return Decoration.set(references.map(({ offset = 0, comment }, index) => Decoration.widget({
-      widget: new ReferenceWidget(hostAt(index), comment?.trim() ? (comment.match(/\r\n?|\n/g)?.length ?? 0) : 0),
+    return Decoration.set(references.map((reference, index) => Decoration.widget({
+      widget: new ReferenceWidget(hostAt(index), reference),
       side: index - references.length,
-    }).range(offset)))
+    }).range(reference.offset ?? 0)))
   })
 }

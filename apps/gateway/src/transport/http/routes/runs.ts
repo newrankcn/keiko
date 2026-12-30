@@ -1,4 +1,4 @@
-import { parseContentReferences, parseCommandSpans, parseImageAttachmentIds, parseQuestionResolution, resolveSessionPermissionMode } from '@keiko/protocol'
+import { parseContentReferences, parseCommandSpans, parseChatAttachmentIds, parseQuestionResolution, resolveSessionPermissionMode } from '@keiko/protocol'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type {
   AgentCatalog,
@@ -127,10 +127,10 @@ export function registerRunRoutes(
       throw err
     }
 
-    const attachmentIds = parseImageAttachmentIds(body.attachmentIds)
+    const attachmentIds = parseChatAttachmentIds(body.attachmentIds)
     const commandSpans = parseCommandSpans(body.input, body.commandSpans)
     const references = parseContentReferences(body.references, body.input, commandSpans)
-    if (!body.input.trim() && !attachmentIds.length && !references.length) throw Object.assign(new Error('请输入文字、添加图片或引用内容'), { code: 'INVALID_ARGUMENTS' })
+    if (!body.input.trim() && !attachmentIds.length && !references.length) throw Object.assign(new Error('请输入文字、添加附件或引用内容'), { code: 'INVALID_ARGUMENTS' })
     const execution = await localAdmission(request, sessionId)
     const runHandle = await runtime.start({
       sessionId,
@@ -156,7 +156,7 @@ export function registerRunRoutes(
     await assertRunFullAccessAllowed(request, runId)
     const commandSpans = body.commandSpans === undefined ? undefined : parseCommandSpans(body.input, body.commandSpans)
     const handle = await runtime.reopen(runId, { kind: 'edit', input: body.input, idempotencyKey,
-      ...(body.attachmentIds !== undefined ? { attachmentIds: parseImageAttachmentIds(body.attachmentIds) } : {}),
+      ...(body.attachmentIds !== undefined ? { attachmentIds: parseChatAttachmentIds(body.attachmentIds) } : {}),
       ...(commandSpans !== undefined ? { commandSpans } : {}),
       ...(body.references !== undefined ? { references: parseContentReferences(body.references, body.input, commandSpans) } : {}) })
     return reply.status(202).send({ run: handle })

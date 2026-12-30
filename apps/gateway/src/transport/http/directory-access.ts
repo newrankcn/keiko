@@ -25,6 +25,11 @@ export async function resolveDirectoryAccess(
   context: Partial<Record<keyof DirectoryAccessContext, unknown>>,
   options?: DirectoryAccessResolveOptions,
 ): Promise<{ mode: AccessMode; session?: Session }> {
+  if (agent.executionMode === 'sandbox') {
+    throw Object.assign(new Error('沙盒模式智能体不支持访问宿主机目录、Git 或终端'), {
+      code: 'PATH_FORBIDDEN',
+    })
+  }
   if (context.permissionMode != null && !isAccessMode(context.permissionMode)) {
     throw Object.assign(new Error('permissionMode must be auto, full or null'), { code: 'INVALID_ARGUMENTS' })
   }
@@ -43,6 +48,11 @@ export async function resolveDirectoryAccess(
     }
     session = await store.getSession(context.sessionId) ?? undefined
     if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
+    if (session.executionMode === 'sandbox') {
+      throw Object.assign(new Error('沙盒会话不支持访问宿主机目录、Git 或终端'), {
+        code: 'PATH_FORBIDDEN',
+      })
+    }
     if (session.agentId !== agent.id) {
       throw Object.assign(new Error('Session belongs to another Agent'), { code: 'INVALID_ARGUMENTS' })
     }

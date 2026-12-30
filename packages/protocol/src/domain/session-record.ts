@@ -1,3 +1,4 @@
+import { parseChatAttachments } from './attachment.js'
 import { RUN_EVENT_TYPES, type RunEventType } from './event.js'
 import { parseToolExecutionContext } from './tool-execution-context.js'
 import { parseCommandSpans } from './command.js'
@@ -35,7 +36,7 @@ export const SESSION_INPUT_RECORD_TYPES = SESSION_INPUT_STATES.map((state) => `s
 export const TOOL_CONTEXT_RECORD_TYPES = ['tool.execution_context.definition', 'tool.execution_context.dispatch', 'tool.execution_context.authorization'] as const
 /** 物理分类与公开事件分类分开；内部记录不占 Run 序号。 */
 export type SessionRecordType = RunEventType | PiEntryRecordType | `session.input.${SessionInputRecord['state']}`
-  | 'session.input_queue' | 'session.idempotency' | typeof TASK_GROUP_STATE_RECORD_TYPE
+  | 'session.input_queue' | 'session.idempotency' | 'session.run_submission' | typeof TASK_GROUP_STATE_RECORD_TYPE
   | typeof CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE | typeof TOOL_CONTEXT_RECORD_TYPES[number]
 
 /** 存储边界接收逻辑类别，并在同一正文快照上生成全部查询投影。 */
@@ -72,7 +73,7 @@ export function sessionRecordMetadata(record: SessionRecordEnvelope): {
   } else if (record.type === 'session.input' || isSessionInputRecordType(record.type)) {
     type = `session.input.${data.state as SessionInputRecord['state']}`
     dataId = data.keyHash as string
-  } else if (record.type === 'session.idempotency') dataId = data.keyHash as string
+  } else if (record.type === 'session.idempotency' || record.type === 'session.run_submission') dataId = data.keyHash as string
   else if (record.type === TASK_GROUP_STATE_RECORD_TYPE) dataId = (data.group as { groupId: string }).groupId
   else if (record.type === CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE) dataId = data.compactionEntryId as string
   else if (record.type === 'tool.execution_context' || isToolContextRecordType(record.type)) {
@@ -110,14 +111,14 @@ export function assertSessionRecord(record: SessionRecordEnvelope): void {
     if ((data.type === 'custom' || data.type === 'custom_message') && !text(data.customType)) fail('custom type')
     if (typeof data.customType === 'string' && Object.hasOwn(customKinds, data.customType) && customKinds[data.customType] !== data.type) fail('custom kind')
     if (data.type === 'custom' && data.customType === 'keiko.host-message' && object(data.data) &&
-        (data.data.commandSpans !== undefined || data.data.references !== undefined)) {
+        (data.data.commandSpans !== undefined || data.data.references !== undefined || data.data.attachments !== undefined)) {
       const payload = data.data
       if (payload.role !== 'user' || typeof payload.content !== 'string' || payload.reference !== undefined) fail('inline content owner')
       try {
         const input = payload.content as string
         const spans = parseCommandSpans(input, payload.commandSpans)
-        assertContentReferenceCommand(input, parseContentReferences(payload.references, input, spans), spans)
-      } catch { fail('command spans or content references') }
+        assertContentReferenceCommand(input, parseContentReferences(payload.references, input, spans), spans, parseChatAttachments(payload.attachments, 'sandbox').length)
+      } catch { fail('command spans, attachments or content references') }
     }
     if (data.type === 'custom_message' && data.customType === 'keiko.user-input') {
       const details = data.details
@@ -127,6 +128,10 @@ export function assertSessionRecord(record: SessionRecordEnvelope): void {
   } else if (record.type === 'tool.execution_context' || isToolContextRecordType(record.type)) {
     if (!text(record.sessionId) || !text(record.runId) || !text(record.toolInvocationId) || record.seq !== null) fail('tool context envelope')
     parseToolExecutionContext(data)
+  } else if (record.type === 'session.run_submission') {
+    if (!text(record.sessionId) || !text(record.runId) || record.seq !== null || Object.keys(data).length !== 2 ||
+        typeof data.keyHash !== 'string' || !/^[a-f0-9]{64}$/.test(data.keyHash) ||
+        typeof data.requestHash !== 'string' || !/^[a-f0-9]{64}$/.test(data.requestHash)) fail('run submission')
   } else if (record.type === 'session.idempotency') {
     if (record.sessionId !== null || record.runId !== null || record.seq !== null ||
         typeof data.keyHash !== 'string' || !/^[a-f0-9]{64}$/.test(data.keyHash) || !text(data.targetSessionId)) fail('idempotency')

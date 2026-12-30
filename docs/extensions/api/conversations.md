@@ -34,6 +34,9 @@ Agent 名称、模型、默认目录和访问模式使用明确字段，不允�
 | sessions.delete(sessionId: string) | void | chat:write；关闭队列并按统一业务清理 |
 | sessions.getConversation(sessionId: string, input: ConversationQuery) | ConversationSnapshot | 基础只读；历史展示快照 |
 | sessions.listMessages(sessionId: string, input: MessageQuery) | ListResult<SessionMessageView> | 基础只读；精确字符串记录 ID 游标 |
+| sessions.listFiles(sessionId: string) | ListResult<FileAttachment> | 基础只读；完整独立资源列表，不会用第一页替代 |
+| sessions.listFilePage(sessionId: string, query: SessionFileQuery) | SessionFilePage | 基础只读；按新到旧返回 items，将 nextCursor 传回 cursor，limit 默认 30、最多 100 |
+| sessions.uploadFile(sessionId: string, input: SessionFileUploadInput, options: IdempotentOptions) | FileAttachment | chat:write；独立资源上传；扩展二进制输入仍受单件 10 MiB 的 IPC 预算限制，不能绕过消息校验 |
 
 CreateSessionInput 字段见[公共输入](./README.md)。Agent 和项目归属受宿主校验；外部来源会话不能由普通客户端伪造入站。新 Run 按会话当前偏好解析配置；旧执行保持自己的配置快照。
 
@@ -58,7 +61,7 @@ Run 与队列输入支持可选 `commandSpans`，用于保留已确认的行内�
 
 本地会话的 `runs.start/edit` 和 `sessions.inputs.enqueue/edit` 使用相同的 [ContentReference](../../reference/http/schemas.md#contentreference)。行内引用按未裁剪 `input` 的 UTF-16 插入点 `offset` 排列，不能切开字符代理对或命令标签。旧列表可全部省略位置；已有位置时不能降级。编辑 Run 时，正文不变可省略引用，改写正文须同步更新已有位置或传 `references: []` 清除。编辑队列项是完整替换，省略引用即清除。按原数组顺序读取快照即可还原同位置的多段引用。位置不进入模型提示词。
 
-Run 创建键在当前 Gateway 进程内排重，成功结果保留最多一小时/1000 条；重启、过期或淘汰后先查事实，不能把 API 类型化误解为获得永久幂等。编辑和继续保留各自操作键及原业务提交边界。
+本地直发按会话保存首次受理的键摘要和请求摘要，重启或缓存淘汰后仍可用原键、原投递方式和原清单核对。附件顺序参与幂等；编辑不修改首次请求摘要。编辑和继续保留各自操作键及原业务提交边界。
 
 ```ts
 // 目标用法：在已激活的处理器中创建并观察一轮执行。
@@ -90,15 +93,28 @@ for await (const event of ctx.api.runs.watch(run.runId, {}, { signal: call.signa
 
 人工等待期间分别查询和提交，不挂起一个等待人操作的业务请求。相同最终决定/答案按原业务规则返回，冲突不得覆盖；成功后宿主唤醒原 Run，无需额外 resume。
 
-## 计划与图片
+## 计划与附件
 
 | 方法 | 返回类型 | 权限与行为 |
 | --- | --- | --- |
 | plans.list(sessionId: string) | ListResult<SessionPlanSummary> | 基础只读；会话计划目录 |
 | plans.get(sessionId: string, planId: string) | SessionPlanDocument | 基础只读；Markdown 正文及修订 |
 | plans.download(sessionId: string, planId: string) | BinaryContent | 基础只读；导出原 Markdown |
-| attachments.getLimits() | ImageLimits | 基础只读；张数、字节、像素、格式 |
-| attachments.upload(sessionId: string, input: ImageUploadInput) | ImageAttachment | chat:write；二进制独立传输预算 |
+| attachments.getLimits() | ImageLimits & { attachmentLimits } | 基础只读；顶层保留旧图片限制，统一限制在 attachmentLimits |
+| attachments.upload(sessionId: string, input: AttachmentUploadInput) | ChatAttachment | chat:write；一次一件，二进制独立传输预算 |
 | attachments.get(sessionId: string, attachmentId: string) | BinaryContent | 基础只读；按 Session 鉴权读取 |
 
-图片和计划均属于 Session 生命周期。API 不提供任意文件路径或独立提前删除图片的旁路；Run 引用、编辑、恢复仍由原附件事实支持。扩展的图片来源须经过用户操作及现有会话来源校验，类型化方法不自动开放外部渠道入站图片。
+附件限用户操作和原有会话来源。普通及项目本地会话支持 UTF-8 文本和静态 PNG、JPEG、WebP。每条最多 8 件、图片最多 4 张，单件最多 10 MiB、总计最多 20 MiB。暂存项不能下载；入队或直发受理后可通过 `attachments.get` 获取。没有任意路径或提前删除接口；不新增外部渠道、沙盒或自动化聊天文件权限。
+
+`runs.start/edit` 和 `sessions.inputs.enqueue/edit` 均只提交一份有序 `attachmentIds`。正式编辑省略时保留，队列编辑省略时清空；显式数组替换，空数组清空。取消或移除最后引用后自动回收无其他依赖的聊天副本。读取消息和队列时以 `attachments` 原序展示，按 `kind` 判断是否需要宽高。旧扩展若只识图，应同步升级；不能过滤文件。
+
+```ts
+// 用户选择顺序为 XML、截图、日志；即便响应乱序，Promise.all 的结果也按传入顺序排列。
+const attachments = await Promise.all(selected.map((item) =>
+  ctx.api.attachments.upload(sessionId, item, { signal: call.signal }),
+))
+const request = { sessionId, input: '/plan', attachmentIds: attachments.map(({ id }) => id) }
+const run = await ctx.api.runs.start(request, { idempotencyKey: operationKey, signal: call.signal })
+```
+
+示例中的 `selected` 是用户选定的 `AttachmentUploadInput[]`。普通模式也可用 `input: ''` 只发附件。结果未知时先核对原请求，不自动重传整批。独立资源分页与生命周期见[会话文件](../../reference/http/attachments.md#会话文件)。

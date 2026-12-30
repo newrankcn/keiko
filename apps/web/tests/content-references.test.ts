@@ -1,6 +1,6 @@
 import { EditorState, type Transaction } from '@codemirror/state'
 import { deleteCharBackward, deleteCharForward, history, redo, selectAll, undo } from '@codemirror/commands'
-import { EditorView } from '@codemirror/view'
+import { EditorView, getDrawSelectionConfig } from '@codemirror/view'
 import type { ContentReference, Message, Run, Session, SessionInputSnapshot } from '@keiko/protocol/domain'
 import { projectConversationRun, reduceConversationEvent, type ConversationRunView } from '@keiko/protocol/gateway'
 import { createElement } from 'react'
@@ -11,7 +11,7 @@ import { ConversationRun } from '../src/features/conversation/ConversationRun.js
 import { LocalConversationMessage } from '../src/features/conversation/LocalConversationMessage.js'
 import {
   clearReferenceSelection, deleteReference, promptMenuBoundaries, promptReferences, referenceChange,
-  referenceDecorations, referencesLocked, selectReferenceOnly,
+  referenceDecorations, referenceSelection, referencesLocked, selectReferenceOnly,
 } from '../src/features/conversation/prompt-references.js'
 import { findCommand, promptTagRules, promptTags, tagTransaction } from '../src/features/conversation/prompt-tags.js'
 import { SessionInputQueue } from '../src/features/conversation/SessionInputQueue.js'
@@ -41,7 +41,7 @@ function renderMessages(input: string, references: readonly ContentReference[]) 
     createdAt, updatedAt: createdAt, result: null, errorReason: null }
   const message: Message = { id: 'm1', runId: run.id, sessionId: session.id, role: 'user', content: input, references, createdAt, recordId: '1' }
   const local = renderToStaticMarkup(createElement(LocalConversationMessage, {
-    message: { id: 'local', afterRunId: null, input, references, createdAt, images: [], queued: false, status: 'sending' },
+    message: { id: 'local', afterRunId: null, input, references, createdAt, attachments: [], queued: false, status: 'sending' },
     agentName: 'Keiko', onDismiss: () => undefined,
   }))
   const initial = projectConversationRun({ run, messages: [], events: [], tools: [], pendingApproval: null }, session)
@@ -227,6 +227,76 @@ describe('对话中的引用批注排版', () => {
       cursor.next()
     }
     expect(cursor.value).toBeNull()
+  })
+
+  it('修改同一行批注后重新测量光标，移动锚点时仍可复用组件', () => {
+    const host = {} as HTMLSpanElement
+    let state = EditorState.create({ doc: '甲乙', extensions: [promptReferences, referenceDecorations(() => host)] })
+    const widget = (comment: string, offset: number) => {
+      state = state.update(referenceChange([{ ...note, comment, offset }])).state
+      const [decorations] = state.facet(EditorView.decorations)
+      if (!decorations || typeof decorations === 'function') throw new Error('缺少行内引用')
+      return decorations.iter().value!.spec.widget
+    }
+    const original = widget('备注', 0)
+    expect(original.eq(widget('改成更长的备注', 0))).toBe(false)
+    expect(original.eq(widget('备注', 1))).toBe(true)
+    expect(widget('两行\n备注', 1).lineBreaks).toBe(1)
+  })
+
+  it('批注后单击正文以命中的文字为准，插字和撤销不改变批注', () => {
+    const refs = [{ ...note, comment: '备注', offset: 0 }]
+    let state = EditorState.create({ extensions: [history(), promptReferences.init(() => refs), referenceSelection(refs)] })
+    state = state.update(state.replaceSelection('甲乙丙丁')).state
+    const [select] = state.facet(EditorView.mouseSelectionStyle)
+    const text = { nodeType: 3, parentElement: { isContentEditable: true } }
+    const view = {
+      state, contentDOM: {
+        contains: (node: unknown) => node === text,
+        ownerDocument: { caretPositionFromPoint: (x: number) => ({ offsetNode: text, offset: x / 10 }) },
+      },
+      // 行内组件的坐标命中锚点 0，实际点击的是「乙｜丙」。
+      posAtCoords: () => 0, posAtDOM: (_node: unknown, offset: number) => offset,
+    } as unknown as EditorView
+    const down = { button: 0, detail: 1, clientX: 20, clientY: 10 } as MouseEvent
+    expect(getDrawSelectionConfig(state).drawRangeCursor).toBe(false)
+    const gesture = select(view, down)!
+    const selection = gesture.get(down, false, false)
+    expect(selection.main).toMatchObject({ anchor: 2, head: 2 })
+    expect(gesture.get({ ...down, clientX: 10 }, false, false).main).toMatchObject({ anchor: 2, head: 1 })
+    state = state.update({ selection, userEvent: 'select.pointer' }).state
+    state = state.update(state.replaceSelection('中')).state
+    expect(state.doc.toString()).toBe('甲乙中丙丁')
+    expect(state.field(promptReferences)).toEqual(refs)
+    undo({ state, dispatch: (tr) => { state = tr.state } })
+    expect(state.doc.toString()).toBe('甲乙丙丁')
+    expect(state.selection.main.head).toBe(2)
+    expect(state.field(promptReferences)).toEqual(refs)
+  })
+
+  it('只修正批注后正文的错位，保留正常点击、只读组件、组字和多击的默认行为', () => {
+    const refs = [{ ...note, offset: 1 }]
+    const state = EditorState.create({ doc: '前甲乙', extensions: [promptReferences.init(() => refs), referenceSelection(refs)] })
+    const [select] = state.facet(EditorView.mouseSelectionStyle)
+    const text = { nodeType: 3, parentElement: { isContentEditable: true } }
+    const range = { startContainer: text, startOffset: 1 }
+    const view = {
+      state, contentDOM: { contains: () => true, ownerDocument: { caretRangeFromPoint: () => range } },
+      posAtCoords: () => 1, posAtDOM: (_node: unknown, offset: number) => 1 + offset,
+    } as unknown as EditorView
+    const down = { button: 0, detail: 1, clientX: 20, clientY: 10 } as MouseEvent
+    expect(select(view, down)?.get(down, false, false).main.head).toBe(2)
+    expect(select(view, { ...down, detail: 2 })).toBeNull()
+    expect(select(view, { ...down, shiftKey: true })).toBeNull()
+    expect(select({ ...view, compositionStarted: true } as EditorView, down)).toBeNull()
+    text.parentElement.isContentEditable = false
+    expect(select(view, down)).toBeNull()
+    text.parentElement.isContentEditable = true
+    range.startOffset = 0
+    expect(select(view, down)).toBeNull()
+    const plain = EditorState.create({ extensions: [referenceSelection([quote])] })
+    expect(plain.facet(EditorView.mouseSelectionStyle)).toHaveLength(0)
+    expect(referenceSelection([{ ...note, comment: '  ' }])).toBe(referenceSelection([]))
   })
 
   it.each([['Backspace', deleteCharBackward], ['Delete', deleteCharForward]] as const)('全选后按 %s 同时删除正文、命令和所有位置的引用批注，一次撤销恢复', (_, remove) => {

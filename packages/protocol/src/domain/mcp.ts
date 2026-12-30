@@ -204,6 +204,8 @@ export interface McpExecutionResult {
   content?: readonly ToolResultContent[]
   /** SDK 明确报告请求已发出时为 true；不得替代 SQLite running 边界。 */
   dispatched: boolean
+  /** 沙盒大结构化结果暂存句柄；由上层在工具结果 SQLite 事务内同事务提交。 */
+  stagedFiles?: readonly import('./sandbox.js').StagedSandboxFileRef[]
 }
 
 /** MCP Tool 的两阶段调用句柄，供 PiToolRuntime 编排审批与持久化时序。 */

@@ -111,7 +111,7 @@ CREATE TABLE run_events (
 
 `data_id` 按登记类型提取：正式消息为 messageId，输入和创建幂等为 keyHash，引导 Custom 为 inputRef，其他无单一查询对象的类别为空。输入按五种状态分类，状态及正文投影只允许在专用事务中更新。工具上下文按 definition / dispatch / authorization 分为三个内部类别。
 
-只有创建幂等绑定的 session_id 为空；所有 Pi、队列及工具记录有明确 Session。内部记录的 seq 均为空。父链、targetId、firstKeptEntryId、fromId 引用遵循 Pi 语义，允许压缩自引用和合法 root 哨兵，其余目标必须属于同会话的更早节点。
+只有 Session 创建幂等绑定的 session_id 为空；本地直发受理回执 `session.run_submission` 的 `session_id` 和 `run_id` 均非空，`data_id` 为键摘要，正文只保存 `keyHash` 和 `requestHash`，与 Run 同事务提交。所有 Pi、队列及工具记录有明确 Session。内部记录的 seq 均为空。父链、targetId、firstKeptEntryId、fromId 引用遵循 Pi 语义，允许压缩自引用和合法 root 哨兵，其余目标必须属于同会话的更早节点。
 
 ### 4.3 Session ID 与可派生的运行信息
 

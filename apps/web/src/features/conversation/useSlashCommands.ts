@@ -17,20 +17,27 @@ export function useSlashCommands(options: {
   contextKey: string
   disabled: boolean
   canStartNewSession: boolean
-  hasImages: boolean
+  allowPlan: boolean
+  allowSkills: boolean
+  allowMcp: boolean
+  directMcpOnly?: boolean
+  hasAttachments: boolean
   hasReferences: boolean
 }) {
-  const { input, editorRef, agentId, directoryAccess, directory, contextKey, disabled, canStartNewSession, hasImages } = options
+  const { input, editorRef, agentId, directoryAccess, directory, contextKey, disabled, canStartNewSession, hasAttachments,
+    allowPlan, allowSkills, allowMcp, directMcpOnly } = options
   const [command, setCommand] = useState<(NonNullable<ReturnType<typeof findCommand>> & { contextKey: string }) | null>(null)
   const [activeId, setActiveId] = useState<string | null>(null)
   const listId = useId()
   const currentCommand = !disabled && command?.contextKey === contextKey && command.value === input ? command : null
   const open = currentCommand !== null
-  const { current, loading, retry } = usePromptCatalog({ open, agentId, directoryAccess, directory, contextKey })
+  const { current, loading, retry } = usePromptCatalog({ open, agentId, directoryAccess, directory, contextKey, allowSkills, allowMcp, directMcpOnly })
+  const groups = ['command' as const, ...(allowSkills ? ['skill' as const] : []), ...(allowMcp ? ['mcp' as const] : [])]
+  const title = ['指令', ...(allowSkills ? ['技能'] : []), ...(allowMcp ? ['MCP'] : [])].join('、')
   const query = currentCommand?.query.toLowerCase() ?? ''
   const scope = query.startsWith('skill:') ? 'skill' : query.startsWith('mcp:') ? 'mcp' : null
   const search = scope ? query.slice(scope.length + 1) : query
-  const commandUnavailableReason = options.hasReferences ? '内部指令不能附带引用' : hasImages ? '内部指令不能附带图片'
+  const commandUnavailableReason = options.hasReferences ? '内部指令不能附带引用' : hasAttachments ? '内部指令不能附带附件'
     : currentCommand && (input.slice(0, currentCommand.start).trim() || input.slice(currentCommand.end).trim()) ? '内部指令需单独发送' : undefined
   const allEntries: {
     id: string
@@ -40,7 +47,7 @@ export function useSlashCommands(options: {
     disabledReason?: string
   }[] = [
     ...(canStartNewSession ? [{ id: 'command:new', kind: 'command' as const, name: '/new', description: '打开新会话，保留当前智能体与项目并恢复草稿', disabledReason: commandUnavailableReason }] : []),
-    { id: 'command:plan', kind: 'command', name: '/plan', description: '进入计划模式；可附需求，调查并保存会话计划文档' },
+    ...(allowPlan ? [{ id: 'command:plan', kind: 'command' as const, name: '/plan', description: '进入计划模式；可附需求，调查并保存会话计划文档' }] : []),
     { id: 'command:compact', kind: 'command', name: '/compact', description: '压缩当前会话上下文，保留对话记录', disabledReason: commandUnavailableReason },
     ...(current?.skills.map((skill) => ({ id: `skill:${skill.name}`, kind: 'skill' as const, name: skill.name, description: skill.description })) ?? []),
     ...(current?.servers.map((server) => ({ id: `mcp:${server.id}`, kind: 'mcp' as const, name: server.id, description: server.name || server.id, disabledReason: getMcpUnavailableReason(server) ?? undefined })) ?? []),
@@ -97,7 +104,7 @@ export function useSlashCommands(options: {
   }
 
   return {
-    open, listId, entries, activeEntry, activeIndex, scope, loading,
+    open, listId, entries, activeEntry, activeIndex, scope, loading, groups, title,
     skillError: !agentId ? '请选择智能体以加载技能' : current?.skillError ? '技能加载失败，可点击刷新重试' : null,
     mcpError: !agentId ? '请选择智能体以加载 MCP' : current?.mcpError ? 'MCP 加载失败，可点击刷新重试' : null,
     close, sync, select, handleKeyDown, retry,

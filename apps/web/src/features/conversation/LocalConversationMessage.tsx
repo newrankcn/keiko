@@ -2,7 +2,7 @@ import { memo } from 'react'
 import { CircleAlert, RotateCw } from 'lucide-react'
 import type { LocalConversationMessage as LocalMessage } from '../../models/conversation/conversation-submission.js'
 import { UserMessageContent } from './ContentReferences.js'
-import { LocalMessageImages } from './MessageImages.js'
+import { LocalMessageAttachments } from './MessageAttachments.js'
 import { ReplyHeading, ReplyProgress, UserMessageBubble } from './ConversationMessageLayout.js'
 
 /** 未收到正式快照时只渲染本地内容；失败保留原位，操作不修改历史记录。 */
@@ -16,7 +16,7 @@ export const LocalConversationMessage = memo(function LocalConversationMessage({
   return <article className="space-y-5" data-local-message={message.status}>
     <div className="@container ml-auto flex w-[85%] flex-col items-end">
       <UserMessageBubble failed={message.status === 'failed'}>
-        <LocalMessageImages images={message.images} />
+        <LocalMessageAttachments attachments={message.attachments} />
         <UserMessageContent input={message.input} commandSpans={message.commandSpans} references={message.references} />
       </UserMessageBubble>
       <div className="mt-1 max-w-full break-all text-right text-[11px] text-muted-foreground">

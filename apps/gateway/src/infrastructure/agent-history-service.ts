@@ -75,6 +75,12 @@ export class AgentHistoryService implements MemoryRecallPort {
       const sessions = await this.storage.historySessions({ agentId: access.agentId, after: position, sessionId: input.sessionId, limit: 1 })
       const session = sessions[0]
       if (!session) break
+      if (session.executionMode === 'sandbox' && access.runtimeKey !== session.sessionKey) {
+        result.scanned.excluded++
+        if (input.sessionId) break
+        position = { createdAt: session.createdAt, sessionId: session.id }
+        continue
+      }
       result.scanned.sessions++
       const inCurrentDirectory = !input.currentWorkspaceOnly || await this.matchesCurrentDirectory(session, access)
       let beforeId = position?.sessionId === session.id ? position.beforeId : undefined
@@ -132,6 +138,11 @@ export class AgentHistoryService implements MemoryRecallPort {
     await this.validate(access, guard)
     const ref = decodeReference(input.sourceRef)
     if (ref.agentId !== access.agentId) throw unavailable()
+    const targetSessions = await this.storage.historySessions({ agentId: access.agentId, sessionId: ref.sessionId, limit: 1 })
+    const targetSession = targetSessions[0]
+    if (!targetSession || (targetSession.executionMode === 'sandbox' && access.runtimeKey !== targetSession.sessionKey)) {
+      throw unavailable()
+    }
     const row = await this.storage.historyMessage(access.agentId, ref.sessionId, ref.messageId)
     if (!row || !permitted(row, access) || row.runId !== ref.runId || row.recordId !== ref.recordId) throw unavailable()
     if (row.content === null) throw documentError('MEMORY_CAPACITY_EXCEEDED', '原消息超过 64 KiB 读取上限')

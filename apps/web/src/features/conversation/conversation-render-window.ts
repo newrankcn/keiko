@@ -191,17 +191,26 @@ function hasProtectedInteraction(element: HTMLElement): boolean {
   return Boolean((anchor && element.contains(anchor)) || (focus && element.contains(focus)))
 }
 
+/** 每行以最高的卡片估算，文件卡不占图片缩略图的高度。 */
+function attachmentHeight(items: readonly { kind: string }[] = []): number {
+  let height = 0
+  for (let start = 0; start < items.length; start += 3) {
+    height += items.slice(start, start + 3).some((item) => item.kind === 'image') ? 124 : 56
+  }
+  return height
+}
+
 /** 为尚未挂载过的视口外历史轮次估算占位高度，减少向上滚动进入缓冲区时的高度修正幅度。 */
 export function estimateTimelineRowHeight(row: TimelineWindowRow): number {
   if ('message' in row) {
     const textLines = Math.ceil(row.message.input.length / 45)
-    const imageHeight = row.message.images.length > 0 ? 124 : 0
-    return Math.min(360, Math.max(120, 96 + textLines * 22 + imageHeight))
+    const attachmentsHeight = attachmentHeight(row.message.attachments)
+    return Math.min(360, Math.max(120, 96 + textLines * 22 + attachmentsHeight))
   }
   const { view } = row
   const userLength = view.run.input.length
   const userHeight = Math.min(240, Math.max(68, 48 + Math.ceil(userLength / 45) * 22))
-  const imageHeight = (view.run.attachments?.length ?? 0) > 0 ? 124 : 0
+  const attachmentsHeight = attachmentHeight(view.run.attachments)
   let textLength = view.interruptedText?.length ?? 0
   let processCount = 0
   for (const block of view.blocks) {
@@ -210,7 +219,7 @@ export function estimateTimelineRowHeight(row: TimelineWindowRow): number {
   }
   const replyHeight = Math.min(540, Math.max(64, 48 + Math.ceil(textLength / 65) * 24))
   const processHeight = Math.min(180, processCount * 32)
-  return Math.min(960, Math.max(160, userHeight + imageHeight + replyHeight + processHeight))
+  return Math.min(960, Math.max(160, userHeight + attachmentsHeight + replyHeight + processHeight))
 }
 
 /** 为单会话时间线管理 ConversationRenderWindow 生命周期、尾部常驻集合与视口绑定。 */

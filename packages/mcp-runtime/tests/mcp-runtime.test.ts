@@ -422,6 +422,13 @@ describe('McpRuntime MCP 2026-07-28 stateless support', () => {
       const vectorMatches = await runtime.search(snapshot, 'vector')
       expect(vectorMatches).toHaveLength(1)
       expect(vectorMatches[0]?.directDeclarable).toBe(false)
+
+      expect(await runtime.listDirectServerIds()).toEqual(new Set([server.id]))
+      const ready = (await store.getServer(server.id))!
+      store.setServer(ready, [vectorHandle!.descriptor])
+      expect(await runtime.listDirectServerIds()).toEqual(new Set())
+      store.setServer({ ...ready, enabled: false }, [echoHandle!.descriptor])
+      expect(await runtime.listDirectServerIds()).toEqual(new Set())
     } finally {
       await runtime.close()
     }

@@ -29,7 +29,7 @@
 ### 1.1 基础信息
 * **协议基准路径**：`http://<HOST>:<PORT>` 加上配置的 `gateway.basePath`（默认 `/`）；本参考中的 `/v1/*`、`/health` 和资源路径均相对于该基准。例如 basePath 为 `/keiko` 时，健康探测为 `/keiko/health`。发布/生产环境默认监听地址为 `http://127.0.0.1:16369`，开发环境为 `http://127.0.0.1:16370`；反向代理须保留前缀，见[配置参考](../../configuration.md#url-基础路径)。
 * **版本与前缀**：当前 HTTP 协议版本为 `3`，由 `/v1/gateway/status` 的 `data.protocolVersion` 返回；业务路由仍使用 `/v1` 前缀，存活探针为 `/health`。消息排序及历史游标使用精确记录 ID 字符串，普通 JSON 响应使用统一包络。
-* **数据编码**：请求体与常规响应体通常为 UTF-8 编码的 `application/json`；图片上传和读取使用原始图片二进制及对应 MIME，实时事件流为 `text/event-stream`。
+* **数据编码**：请求体与常规响应体通常为 UTF-8 编码的 `application/json`；附件上传和读取使用原始字节及对应 MIME，实时事件流为 `text/event-stream`。
 
 ### 1.2 安全与鉴权
 * **Bearer Token 鉴权**：
@@ -71,7 +71,7 @@
 }
 ```
 
-HTTP 状态继续表示请求结果：创建为 201、异步受理为 202，异常保留相应 4xx/5xx。原 204 空成功统一改为 HTTP 200、`data: null`。SSE、图片、HTML 和静态文件仍返回原始内容；HEAD 不返回正文，CORS OPTIONS 无业务包络。传输开始前发生错误时返回统一 JSON；SSE 传输开始后的任务失败由终态事件表达。
+HTTP 状态继续表示请求结果：创建为 201、异步受理为 202，异常保留相应 4xx/5xx。原 204 空成功统一改为 HTTP 200、`data: null`。SSE、附件内容、HTML 和静态文件仍返回原始内容；HEAD 不返回正文，CORS OPTIONS 无业务包络。传输开始前发生错误时返回统一 JSON；SSE 传输开始后的任务失败由终态事件表达。
 
 `code: 0` 表示本次查询或受理成功，异步任务结果仍须查看 `data.run.status`、任务查询或 SSE。业务对象中的 `errorReason`、`errorCode` 等领域字段继续使用可读字符串，和外层数字错误码分开。
 
@@ -101,7 +101,7 @@ HTTP 状态继续表示请求结果：创建为 201、异步受理为 202，异�
 | [**`git.md`**](./git.md) | Git 提交与推送 | • `GET /v1/system/git-changes`：未提交改动摘要<br/>• `GET /v1/system/git-diff`：单文件差异<br/>• `POST /v1/system/git-commit`：创建本地提交<br/>• `POST /v1/system/git-push`：推送当前分支<br/>• `POST /v1/system/git-commit-message`：用会话模型生成提交信息 |
 | [**`sessions.md`**](./sessions.md) | 会话与消息历史 | • `GET/POST /v1/sessions`：查询或创建固定 Agent 与可选 Project 归属的会话<br/>• `POST /v1/agents/:agentId/main-session`：获取或创建主会话<br/>• `POST /v1/agents/:agentId/main-session/reset`：重置主会话<br/>• `POST /v1/sessions/:sessionId`：更新标题、模型、思考等级、目录、权限或模式<br/>• `GET /v1/sessions/summary`：查询摘要<br/>• `GET /v1/sessions/by-key`：按 SessionKey 快速寻址<br/>• `GET /v1/sessions/:sessionId/conversation`：获取对话快照与历史过程<br/>• `GET /v1/sessions/:sessionId/model-statistics`：独立读取会话统计<br/>• `GET /v1/sessions/:sessionId/messages`：获取正式历史消息<br/>• `DELETE /v1/sessions/:sessionId`：删除无活动 Run 的会话及关联历史 |
 | [**`plans.md`**](./plans.md) | 会话计划文档 | • `GET /v1/sessions/:sessionId/plans`：列出计划<br/>• `GET /v1/sessions/:sessionId/plans/:planId`：读取完整正文<br/>• `GET /v1/sessions/:sessionId/plans/:planId/download`：下载 Markdown |
-| [**`attachments.md`**](./attachments.md) | 聊天图片上传与读取 | • `GET /v1/attachments/limits`：图片限制<br/>• `POST /v1/sessions/:sessionId/attachments`：上传图片<br/>• `GET /v1/sessions/:sessionId/attachments/:attachmentId/content`：读取图片，文件随会话保留 |
+| [**`attachments.md`**](./attachments.md) | 对话附件与会话文件 | • `GET /v1/attachments/limits`：单次限制<br/>• `POST /v1/sessions/:sessionId/attachments`：上传对话附件<br/>• `GET /v1/sessions/:sessionId/attachments/:attachmentId/content`：鉴权读取<br/>• `GET / POST /v1/sessions/:sessionId/files`：独立文件分页与上传 |
 | [**`runs.md`**](./runs.md) | 运行调度与流式事件 (SSE) | • `POST /v1/sessions/:sessionId/runs`：启动 Run（幂等与并发互斥）<br/>• `POST /v1/runs/:runId/input`：原位编辑并重新生成<br/>• `POST /v1/runs/:runId/continue`：继续最后一个失败或停止的 Run<br/>• `GET /v1/runs/:runId`：查询状态、待审批和待答问题<br/>• `POST /v1/runs/:runId/questions/:questionId/answer`：提交整组答案或跳过<br/>• `POST /v1/runs/:runId/cancel`：取消运行<br/>• `POST /v1/runs/:runId/resume`：恢复未结束的运行<br/>• `GET /v1/runs/:runId/events`：订阅可续读 SSE 事件流 |
 | [**`traces.md`**](./traces.md) | 系统链路与性能统计 | • `GET /v1/system/telemetry`：状态<br/>• `GET /v1/system/traces`：系统链路列表<br/>• `GET /v1/runs/:runId/traces`：Run 多链路引用<br/>• `GET /v1/system/traces/:traceId`：Span 页<br/>• `GET /v1/system/traces/:traceId/spans/:spanId/events`：Event 页<br/>• `DELETE /v1/system/traces`：显式清除 |
 | [**`approvals.md`**](./approvals.md) | 人工审批介入 (Human-in-the-loop) | • `POST /v1/approvals/:approvalId/decision`：提交批准/拒绝决定、一次性保险库安全输入并异步唤醒驱动 |

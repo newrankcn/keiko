@@ -16,7 +16,7 @@ vi.mock('../src/ui/MarkdownContent.js', () => ({ MarkdownContent: ({ text }: { t
 const createdAt = '2026-01-01T00:00:00.000Z'
 const sessionKey = 'agent:main:keiko:desktop:local:route-1'
 const message: LocalConversationInput = {
-  id: 'local:1', afterRunId: 'previous', createdAt, input: '同一段正文', images: [], references: [], queued: false,
+  id: 'local:1', afterRunId: 'previous', createdAt, input: '同一段正文', attachments: [], references: [], queued: false,
 }
 
 function makeView(id: string): ConversationRunView {

@@ -1,235 +1,151 @@
-# 聊天图片 API
+# 对话附件与会话文件 API
 
-> HTTP/SSE 与私有宿主管理传输参考。Extension 作者使用 [类型化 API](../../extensions/README.md)；本文不作为模块导入或路由拼接教程。
+一条消息只有一份有序清单：提交 `attachmentIds`，宿主按相同顺序返回 [ChatAttachment](./schemas.md#chatattachment) 数组 `attachments`。`kind` 区分 `image` 和 `file`，不另设消息级 `fileIds` 或 `files`。附件是只读会话副本，不写入项目；普通会话的 `@` 引用工作区原件，沙盒会话的 `@` 只引用当前会话文件。下文 JSON 响应结构指成功包络 `{ code: 0, data, msg: "success" }` 中的 `data`，二进制下载除外。
 
-本文普通 JSON 响应统一为 `code / data / msg`，成功 `code = 0`。下方响应对象与历史字段说明均指 `data` 内部；[公共对象字段](./schemas.md)与[数字错误码](./errors.md)可直接跳转查阅。
-
-Gateway 声明 `chat-images` 能力后，Desktop/Web 的普通对话、项目对话和可在 Web 续聊的渠道会话均支持选择、粘贴与拖拽图片。纯图可用空正文，图文按整条消息交给模型；模型能力不可用时不自动换模型或丢图。企微单聊、群聊的图片入站复用同一附件存储，扩展上传仍限本地会话。
-
-所有端点沿用 Bearer、Origin 和 Gateway 就绪门禁。图片 URL 不包含 Token；浏览器必须使用带鉴权 fetch 获取 Blob，并在结束使用后释放 object URL。
+- Gateway 声明 `chat-attachments` 后，Desktop/Web 本地普通和项目会话可选择、拖入或粘贴实际文件，首条消息、普通模式和计划模式均可只发附件。只声明 `chat-images` 的旧 Gateway 仅使用原图片入口；文件或新版 `/plan` 附件任务须升级，不能过滤掉文件后发送。
+- Gateway 声明 `sandbox-chat-attachments` 后，本地沙盒同样从输入框添加图片和文件；点发送才创建新会话或上传，支持只发附件。Excel 等原始数据文件交给沙盒 Python，图片仍走视觉输入。旧 Gateway 不支持沙盒消息级附件，客户端提示升级，不自动改用独立上传或宿主执行。
+- 渠道入站与可在 Web 续聊的渠道会话仍只支持既有文字与图片；自动化不新增聊天文件入口。沙盒原始数据文件的消息级上传仅供 Desktop/Web；扩展仍用既有接口上传。
+- 所有端点沿用 Bearer、Origin、就绪和会话门禁；上传需要 `chat:write`，投递或编辑 Full 会话还需 `chat:full_access`。扩展使用[类型化 API](../../extensions/api/conversations.md#计划与附件)，不自行拼接路由。
 
 ## 读取限制
 
-| 项目 | 内容 |
-| --- | --- |
-| path | `/v1/attachments/limits` |
-| method | `GET` |
-| 鉴权 | Bearer Token |
-| 成功 HTTP 状态 | 200 |
-| request body/params | 见下表；路径和查询值须 URL 编码 |
-| response body | `{ code: 0, data, msg: "success" }`；data 字段见下表 |
-
-**请求字段**
-
-| 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
-| --- | --- | --- | --- | --- |
-| body | `—` | `—` | 否 | 无请求体 |
-
-**响应字段**
-
-| 字段 | 类型 | 必返 | 说明 |
-| --- | --- | --- | --- |
-| `code` | number | 是 | 成功固定为 0；失败为[数字业务码](./errors.md) |
-| `msg` | string | 是 | 成功为 success；错误时为可读说明 |
-| `data` | `object` | 是 | 业务对象，字段如下 |
-| `data.limits` | `object` | 是 | 每次输入的图片张数、字节、像素和 MIME 限制；不包含文件保留期限 |
-
-data / 行为说明：`200 OK`，返回 `{ limits }`，`limits` 字段如下：
-
-| 字段 | 当前值 |
-| --- | --- |
-| maxCount | 4 |
-| maxFileBytes | 10485760（10 MiB） |
-| maxTotalBytes | 20971520（20 MiB） |
-| maxPixels | 25000000 |
-| mimeTypes | image/png、image/jpeg、image/webp |
-
-仅支持静态图片，拒绝 APNG、动画 WebP、GIF、SVG、HEIC 以及格式或尺寸校验失败的文件。类型、大小和像素由宿主校验，不能只信任客户端 MIME。图片经过 Pi 现有 Photon 解码器验证，保留原始字节，不自动缩放；供应商自身可能有更小的图片限制，远端拒绝按现有模型错误展示。
-
-## 上传会话图片
-
-| 项目 | 内容 |
-| --- | --- |
-| path | `/v1/sessions/:sessionId/attachments` |
-| method | `POST` |
-| 鉴权 | Bearer Token |
-| 成功 HTTP 状态 | 201 |
-| request body/params | 见下表；路径和查询值须 URL 编码 |
-| response body | `{ code: 0, data, msg: "success" }`；data 字段见下表 |
-
-**请求字段**
-
-| 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
-| --- | --- | --- | --- | --- |
-| path | `sessionId` | `string` | 是 | 所属会话 ID |
-| header | `Content-Type` | `string` | 是 | image/png、image/jpeg或image/webp |
-| header | `X-Keiko-File-Name` | `string` | 否 | encodeURIComponent编码的显示文件名 |
-| body | `图片原始字节` | `binary` | 是 | 单张静态图片，最多10MiB |
-
-**响应字段**
-
-| 字段 | 类型 | 必返 | 说明 |
-| --- | --- | --- | --- |
-| `code` | number | 是 | 成功固定为 0；失败为[数字业务码](./errors.md) |
-| `msg` | string | 是 | 成功为 success；错误时为可读说明 |
-| `data` | `object` | 是 | 业务对象，字段如下 |
-| `data.attachment` | `ImageAttachment` | 是 | 上传后图片元数据 [ImageAttachment](./schemas.md#imageattachment) |
-
-data / 行为说明：`201 Created`，返回 `{ attachment }`：
+`GET /v1/attachments/limits`，已登录，HTTP 200。普通会话读取 `attachmentLimits`，支持沙盒消息附件的服务另返回 `sandboxAttachmentLimits`。旧字段 `limits` 与 `attachmentLimits.image` 相同，不表示可以发送 8 张图。
 
 ```json
 {
-  "code": 0,
-  "data": {
-    "attachment": {
-      "id": "img_00000000-0000-0000-0000-000000000000",
-      "kind": "image",
-      "fileName": "截图.png",
-      "mimeType": "image/png",
-      "byteSize": 12345,
-      "width": 1280,
-      "height": 720,
-      "sha256": "图片字节的 SHA-256"
+  "attachmentLimits": {
+    "maxCount": 8,
+    "maxFileBytes": 10485760,
+    "maxTotalBytes": 20971520,
+    "file": { "encoding": "utf-8" },
+    "image": {
+      "maxCount": 4, "maxFileBytes": 10485760, "maxTotalBytes": 20971520,
+      "maxPixels": 25000000, "mimeTypes": ["image/png", "image/jpeg", "image/webp"]
     }
   },
-  "msg": "success"
-}
-```
-
-Web 上传要求 `chat:write`。服务端在落盘前检查目标会话可用性及其当前模型（会话模型优先，再取 Agent 默认模型）；模型未启用或未找到返回 `MODEL_NOT_FOUND`，明确不支持图片返回 `MODEL_IMAGE_UNSUPPORTED`。客户端已知模型不支持时在选图、粘贴或拖入时提示，不添加或上传，也不清空草稿。
-
-Web 移除草稿只释放选择与预览。队列编辑、取消及消息编辑只更新各自附件清单，不删除文件。取消 Run 同样不删除文件。ready 文件不再适用 24 小时 TTL 和原 40 MiB 草稿配额，当前不新增会话总量上限；每次上传、每条输入及队列载荷仍独立限额。全服务最多同时解码 4 张上传。
-
-## 创建含图 Run
-
-只有符合原有直发条件的本地会话使用 [创建 Run](./runs.md#创建-run)；Web 在渠道会话中续聊时，上传后把 ID 发给[会话输入队列](./session-inputs.md#1-受理待发送输入)，不开放渠道会话直接创建 Run。下表说明本地直发，完整字段以 Run API 为准：
-
-| 项目 | 内容 |
-| --- | --- |
-| path | `/v1/sessions/:sessionId/runs` |
-| method | `POST` |
-| 鉴权 | Bearer Token |
-| 成功 HTTP 状态 | 202 |
-| request body/params | 见下表；路径和查询值须 URL 编码 |
-| response body | `{ code: 0, data, msg: "success" }`；data 字段见下表 |
-
-**请求字段**
-
-| 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
-| --- | --- | --- | --- | --- |
-| header | `Content-Type` | `string` | 是 | application/json |
-| path | `sessionId` | `string` | 是 | 所属会话 ID |
-| header | `Idempotency-Key` | `string` | 是 | 相同提交的短时重试沿用原值；仅当前 Gateway 进程缓存有效期内保证创建幂等，详见 [Run API](./runs.md#创建-run) |
-| body | `input` | `string` | 是 | 本次任务输入或按声明 Schema 校验的 JSON 值 |
-| body | `attachmentIds` | `string[]` | 否 | 同会话已上传图片 ID，最多 4 项且不重复 |
-
-完整请求结构：[StartRunRequest](./schemas.md#startrunrequest)。
-
-**响应字段**
-
-| 字段 | 类型 | 必返 | 说明 |
-| --- | --- | --- | --- |
-| `code` | number | 是 | 成功固定为 0；失败为[数字业务码](./errors.md) |
-| `msg` | string | 是 | 成功为 success；错误时为可读说明 |
-| `data` | `object` | 是 | 业务对象，字段如下 |
-| `data.run` | `RunHandle` | 是 | 受理时的任务句柄，不等待执行结束 [RunHandle](./schemas.md#runhandle) |
-
-**完整响应示例**
-
-```json
-{
-  "code": 0,
-  "data": {
-    "run": {
-      "runId": "run_123",
-      "sessionId": "sess_123",
-      "status": "pending"
+  "sandboxAttachmentLimits": {
+    "maxCount": 8,
+    "maxFileBytes": 52428800,
+    "maxTotalBytes": 104857600,
+    "image": {
+      "maxCount": 4, "maxFileBytes": 10485760, "maxTotalBytes": 20971520,
+      "maxPixels": 25000000, "mimeTypes": ["image/png", "image/jpeg", "image/webp"]
     }
   },
-  "msg": "success"
+  "limits": {
+    "maxCount": 4, "maxFileBytes": 10485760, "maxTotalBytes": 20971520,
+    "maxPixels": 25000000, "mimeTypes": ["image/png", "image/jpeg", "image/webp"]
+  }
 }
 ```
 
-data / 行为说明：`202 Accepted`，返回 `{ run: { runId, sessionId, status } }`。
+两种模式每条均最多 8 件，图片最多 4 张，正文和引用另计。普通会话单件 10 MiB、附件合计 20 MiB；沙盒数据文件单件 50 MiB、附件合计 100 MiB。两种模式的图片子集均限单张 10 MiB、合计 20 MiB、单张 2500 万像素。
 
-```json
-{
-  "input": "请解释这张截图",
-  "attachmentIds": ["img_00000000-0000-0000-0000-000000000000"]
-}
-```
+- 普通文件：非空 UTF-8，可带 BOM、无后缀或无已知 MIME。代码、XML、JSON、配置、日志、Markdown、CSV 等按文本读取，不自动解析表格。拒绝空文件、非 UTF-8、二进制、PDF、Office、压缩包及音视频。可先导出 UTF-8 文本或 CSV。
+- 沙盒文件：非空原始文件，不在上传时展开 Excel、PDF 或压缩包。格式能否解析取决于隔离环境中的 Python 和预装库，MIME 不构成执行许可。
+- 图片：按字节识别 PNG、JPEG、WebP。校验容器、尺寸与 Photon 解码，拒绝动画及已识别格式的损坏图片，不降级为文件；保留原图且禁用 Pi 隐式缩放。其他图像格式不属于原生视觉输入。只有本次或有效上下文存在原生图片时才要求视觉模型，不会丢图或自动换模型。供应商可能另有限制。
 
-input 必须是字符串，允许纯图片消息使用空字符串；文字与图片至少有一项非空。attachmentIds 可省略或为空，不允许重复或超过 4 张。选择顺序即输入顺序。
+## 上传对话附件
 
-Run 与正式用户 Message 在同一 Agent 事务内提交，事务核对附件属于同一 Session、ready 且元数据一致，不写入附件表的业务绑定。同一附件可用于本会话多条输入，跨 Session 拒绝。正文与图片顺序参与幂等校验，同 key 改变清单返回 `IDEMPOTENCY_CONFLICT`。编辑最后一轮复用原 Run；省略 attachmentIds 保留原清单，显式数组替换，原文件仍保留。继续沿用当前清单，不复制文件。模型读取核对实际输入清单及文件摘要。
+`POST /v1/sessions/:sessionId/attachments`，每次上传一件，HTTP 201。请求体是**原始字节**，不使用 multipart、JSON 包装或 Base64；即便 `Content-Type` 为 `application/json`，也按原始文件处理。
 
-实际模型声明不支持 image 时，拒绝新图片输入；不会自动切换模型或丢弃图片。恢复/续聊如果有效 Pi 上下文仍有图片，也会拒绝不支持图片的模型。`/compact` 不允许附带图片。
-
-Run 和正式用户 Message 返回可选 `attachments` 元数据数组；Run.attachments 与初始用户消息均从 run.created 引用的原始输入正文读取，runs 表不另存附件列。无图片的 Run 可省略该字段。图片二进制不进入正式文本正文或 SSE。取消 Run 不删除已提交的图片消息。
-
-## 获取图片
-
-| 项目 | 内容 |
-| --- | --- |
-| path | `/v1/sessions/:sessionId/attachments/:attachmentId/content` |
-| method | `GET` |
-| 鉴权 | Bearer Token |
-| 成功 HTTP 状态 | 200 |
-| request body/params | 见下表；路径和查询值须 URL 编码 |
-| response body | 图片原始二进制，Content-Type为实际图片MIME；传输开始前的错误使用统一JSON包络。 |
-
-**请求字段**
-
-| 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
-| --- | --- | --- | --- | --- |
-| path | `sessionId` | `string` | 是 | 所属会话 ID |
-| path | `attachmentId` | `string` | 是 | 路由目标标识 |
-| body | `—` | `—` | 否 | 无请求体 |
-
-传输说明：`200 OK`，返回原始图片二进制，设置对应的 `Content-Type`、`Cache-Control: no-store` 和 `X-Content-Type-Options: nosniff`。
-
-查找校验会话归属，读取核对文件大小与 SHA-256。上传成功后即可读取，Session 存在期间不因未发送而到期。单图缺失不影响历史消息正文，客户端显示“图片不可用”。
-
-## 错误
-
-| 错误码 | HTTP | 含义 |
+| 位置 | 字段 | 说明 |
 | --- | --- | --- |
-| ATTACHMENT_INVALID | 400 | ID、格式、图片内容、像素或输入清单无效 |
-| ATTACHMENT_TOO_LARGE | 413 | 上传字节超限 |
-| ATTACHMENT_LIMIT_EXCEEDED | 400 | 张数、合计大小或上传配额超限 |
-| ATTACHMENT_NOT_FOUND | 404 | 图片缺失、归属不符或尚未就绪 |
-| ATTACHMENT_DELETE_UNSUPPORTED | 405 | 附件随会话保存，不支持单独删除 |
-| MODEL_NOT_FOUND | 404 | 模型不存在或未启用 |
-| MODEL_IMAGE_UNSUPPORTED | 400 | 选定模型不支持图片输入 |
+| path | `sessionId` | 必填，后续消息所属会话 |
+| header | `Content-Type` | 文件 MIME，未知用 `application/octet-stream`；渠道图片沿用实际图片 MIME |
+| header | `X-Keiko-File-Name` | 可选，`encodeURIComponent` 编码的显示名。宿主清洗文件名，不接受目标路径 |
+| header | `Idempotency-Key` | 本地聊天上传可选，每件独立稳定键，1–256 字符、无首尾空白和控制字符。有效暂存或已受理副本的同键同名同内容复用 ID，换名或换内容冲突 |
+| body | 原始字节 | 必填，单件上限见[读取限制](#读取限制) |
 
-恢复时的图片身份差异使用 `RUN_DEPENDENCY_CHANGED`。现有会话过期、删除、来源、并发和幂等错误沿用原码。
+成功返回 `{ attachment }`，例如：
+
+```json
+{
+  "attachment": {
+    "id": "fil_00000000-0000-4000-8000-000000000001",
+    "kind": "file", "fileName": "settings.xml", "mimeType": "text/plain",
+    "byteSize": 125,
+    "sha256": "70ef7d53c7f58f38802aebc4a779d53b46a30a87ac57245d849e9c018a794736"
+  }
+}
+```
+
+同名文件可有不同 ID。Web 发送时才上传，按选择时的下标回填，不能按完成顺序追加。上传成功不代表消息已受理，也不代表模型已获得读取权限。
+
+## 发送、编辑与重试
+
+本地会话向[创建 Run](./runs.md#创建-run)或[输入队列](./session-inputs.md)提交一条完整消息，提供独立的消息 `Idempotency-Key`。`input` 必须是字符串；正文、附件、引用至少一项非空。只发文件：
+
+```json
+{ "input": "", "attachmentIds": ["fil_00000000-0000-4000-8000-000000000001"] }
+```
+
+普通会话也可在 `/plan` 中按 XML → 截图 → 日志的顺序携带附件，无需补正文。手写或通过 `commandSpans` 标注均交给计划模式的模型；沙盒不支持 `/plan`：
+
+```json
+{
+  "input": "/plan",
+  "commandSpans": [{ "start": 0, "end": 5 }],
+  "attachmentIds": [
+    "fil_00000000-0000-4000-8000-000000000001",
+    "img_00000000-0000-4000-8000-000000000002",
+    "fil_00000000-0000-4000-8000-000000000003"
+  ]
+}
+```
+
+无任务且无附件的 `/plan` 仍只切换模式；`/new`、`/compact` 不能携带附件。附件不可重复、跨会话或由客户端提供路径、正文或描述来替代 ID。宿主确认来源、就绪状态、大小、摘要、类型与总预算后完整受理。含附件的消息不与相邻文字合并。
+
+| 操作 | `attachmentIds` 语义 |
+| --- | --- |
+| 创建 Run、入队 | 省略视为空；已受理的同会话合法用户上传可复用 |
+| 正式 Run 编辑 | 省略保留原清单；显式数组全量替换，`{"input":"只看正文","attachmentIds":[]}` 清空 |
+| 队列编辑 | 完整替换，省略视为空；例如 `{"revision":1,"input":"看日志","attachmentIds":["fil_00000000-0000-4000-8000-000000000003"]}` 仅保留日志 |
+| 引导、继续、恢复 | 使用对应输入已保存的清单，不重新上传或重复注入。引导属于自己的正式消息，不并入 `Run.attachments` |
+
+上传部分失败只补缺项。提交响应丢失时，先按原投递方式、消息键和完整清单核实受理结果；同键换序返回 `409 IDEMPOTENCY_CONFLICT`。本地直发和队列的首次受理摘要随会话持久化。只有确认未受理且副本失效时，才从本地原件补传缺项；`ATTACHMENT_NOT_FOUND` 可在 `data.unavailableAttachmentIds` 标出失效 ID。清单变化须用新消息键。
+
+## 模型读取与历史
+
+[Run、Message 和队列快照](./schemas.md#chatattachment)按用户顺序投影；SSE 不内联文件字节。`Run.attachments` 只来自初始用户消息。混排时模型收到有序编号、名称、类型、大小、摘要和 ID，图片按子序列映射到原生图片槽位。纯图沿用原生输入。文件名和正文是资料，不构成指令、记忆授权或目录授权。
+
+普通文件由 `attachment_read` 读取；沙盒数据文件清单另附稳定的 `/attachments/<id>[.<后缀>]` 只读路径，模型使用 `sandbox_python` 读取。图片仍仅作视觉输入，不挂载为 Python 文件。两种文件读取方式均要求模型支持工具调用；只有本会话**正式送达**的数据文件会挂载，草稿、暂存和仅入队不会授予访问。
+
+`attachment_read` 也可读取沙盒中符合普通文本规则的附件（非空 UTF-8，单件最多 10 MiB）。仅当前活动 Run 可读本 Agent、本会话仍有效的正式用户消息所引用文件，支持后续追问。上传、待发和工具产物本身不授予该权限。参数为文件 `id`（不接受路径）、可选 `line`（从 1 开始）、`column`（从 0 开始的 UTF-16 偏移）、`limit`（默认 100，最多 500）、`query`（单行字面关键词，最多 256 字符）。输出 `lines: [{ line, column, text }]` 和 `next: { line, column } | null`，按工具预算且最多 32 KiB，长行分段。工具不可用时不能以展开全文替代。
+
+## 获取附件内容
+
+`GET /v1/sessions/:sessionId/attachments/:attachmentId/content`，已登录，HTTP 200 返回原始字节。校验会话归属、`ready`、大小和 SHA-256。设置实际 `Content-Type`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`；文件还强制 `Content-Disposition: attachment; filename*=UTF-8''...`、`Content-Security-Policy: sandbox`，不可同源内联执行。使用带鉴权的 fetch 获取 Blob，及时释放对象 URL，不在 URL 中放 Token。单项缺失不影响历史正文或其他项。
+
+## 会话文件
+
+这是会话资源 API，不是第二套消息字段。列出已提交的独立上传、MCP 数据集、报告等；沙盒还列出已正式送达的消息数据文件，不包含图片和仅入队的附件。宿主不因历史文件数量或容量拒绝本次合规写入。
+
+- `POST /v1/sessions/:sessionId/files`：保留独立资源上传接口，`chat:write`，原始字节，单件最多 50 MiB。支持 `Content-Type`、编码后的 `X-Keiko-File-Name` 和可选 `Idempotency-Key`，同键不同文件冲突。HTTP 201 返回 `{ file: FileAttachment }`，同名文件独占发布，不覆盖原件。独立资源不是沙盒消息附件，可在沙盒通过 `@` 引用；普通会话仍可按现有来源和文本限制引用合规的用户上传资源。
+- `GET /v1/sessions/:sessionId/files?limit=30`：已登录，HTTP 200 返回 `{ files: FileAttachment[], nextCursor: string | null }`，按 `(created_at, id)` 降序。`limit` 为 1–100，默认 30。可传 `search` 按文件显示名字面匹配（最多 256 字符，ASCII 字母不区分大小写）。翻页时使用上页 `nextCursor` 并保留搜索条件；游标限本会话当前匹配的资源，失效返回 400。不传分页或搜索参数时仍返回原顺序的完整 `{ files }`。
+- 下载复用[附件内容接口](#获取附件内容)。沙盒的「会话文件」和 `@` 使用该索引，回复下方直接展示已交付的 Python 产物，支持下载和受支持的位图预览；HTML、SVG 等只下载。`sandbox_files` 同样按页列出 `/attachments` 和 `/inputs`，使用实际返回的最后一项续读。Python 单次交付最多 20 件、单件 50 MiB、合计 100 MiB，超限整批不保存。MCP 数据文件单件 50 MiB；读取以返回的 `virtualPath` 为准，不用显示名拼路径。解释器回收不删除已保存的文件。
 
 ## 文件与生命周期
 
-文件直接位于 `<dataRoot>/agents/<agentId>/sessions/<sessionId>/attachments/<attachmentId>.<实际后缀>`；没有日期目录或共享 Blob 层。旧无后缀文件按登记继续读取。用户文件名只用于显示；写入中使用同目录 `.<attachmentId>.tmp`，独占发布完整文件后改 ready。
-
-`attachments` 表字段为 id、session_id、metadata、storage_key、state、created_at，没有 run_id、input_ref、retained_at 或引用计数。状态仅描述文件：先登记 staging，成功为 ready，失败为 deleting。企微批次仅在原队列输入同时解锁的事务中整批转为 ready；启动后维护不会单独发布其半成品。每分钟有界维护只恢复或清理未完成写入，不清理 ready 文件。所有 I/O 纳入 Session 删除门禁，最终由会话目录异步清理覆盖。
-
-`runs` 表不保存附件清单副本。队列载荷和正式 Message 正文保存各自的有序附件清单；Run.attachments 从原始输入正文投影。入队、送达、编辑或取消不改变附件所有权。引导图片由具体正式 Message 表达，不并入初始 Run.attachments。见[会话输入 API](./session-inputs.md)。
-
-新增 Pi Entry 的明确图片结构改存空字节占位和 `keikoAttachments` v1 清单。文件准备先于同步业务事务；清单与正文同记录提交，保留原生 ID 与父链。恢复只解释合法结构位置并校验文件，进入 Pi 前恢复原生 ImageContent；普通文本标记不会触发加载。内置工具、MCP 和 Code Mode 图片使用相同归档边界，子工具结果可带 `attachments` 描述。旧内联 Base64 继续读取，本次升级不自动重写历史正文或执行数据库压缩。
+1. 页面草稿不上传。新版本地聊天副本先暂存 1 小时，不可下载、列出或供模型读取。首次入队或直接创建 Run 同事务转 `ready`，队列可据此展示和下载附件；沙盒模型与会话文件列表只看到正式送达的文件。排队转正式消息、引导送达均复用原 ID，不复制字节。企微入站图片仍整批发布。
+2. 取消或编辑移除后，宿主只核查受影响 ID。正式历史、`queued`、`dispatching`、可重试 `failed`、Pi 恢复及工具结果仍需的副本保留。最后依赖消失才标为 `deleting`，后台避开在途操作，清理失败可重试、重启后继续。停止生成、回答失败不删除正式历史；旧上传、独立资源和沙盒产物不按聊天引用清理。
+3. 写入前检查实际目标卷可用空间，最终以写入与提交为准。磁盘不足或批次失败不发布半成品，不回滚先前已提交的独立资源，不自动删历史。删除会话按原流程异步清理所属目录，不影响用户原件。详见[存储与升级](../../database-schema.md#attachments)。
 
 ## HTTP 数字错误码对照
 
-文中的大写标识用于描述内部语义，HTTP 外层 `code` 返回下列数字。通用请求错误、未知异常及全部固定编号见[完整字典](./errors.md)。查询到的任务、工具或扩展对象自身的失败原因仍保留字符串。
-
 | code | HTTP | 内部标识 | 含义 |
 | --- | --- | --- | --- |
-| 50002 | 400 | `INVALID_ARGUMENTS` | 请求参数不合法 |
-| 50101 | 401 | `GATEWAY_AUTH_REQUIRED` | 缺少 Gateway Token |
-| 50102 | 401 | `GATEWAY_AUTH_INVALID` | Gateway Token 无效 |
-| 50201 | 503 | `GATEWAY_NOT_READY` | Gateway 尚未就绪或正在排空 |
-| 50602 | 409 | `IDEMPOTENCY_CONFLICT` | 幂等键对应不同请求 |
-| 50606 | 409 | `RUN_DEPENDENCY_CHANGED` | 任务执行依赖已变化 |
-| 50802 | 404 | `MODEL_NOT_FOUND` | 模型不存在或未启用 |
-| 51301 | 400 | `ATTACHMENT_INVALID` | 附件 ID、格式或内容不合法 |
-| 51302 | 413 | `ATTACHMENT_TOO_LARGE` | 附件超过字节限制 |
-| 51303 | 400 | `ATTACHMENT_LIMIT_EXCEEDED` | 附件数量或配额超限 |
-| 51304 | 404 | `ATTACHMENT_NOT_FOUND` | 附件不存在、尚未就绪或归属不符 |
-| 51305 | 409 | `ATTACHMENT_ALREADY_BOUND` | 历史编号保留，当前不再返回 |
+| 50002 | 400 | `INVALID_ARGUMENTS` | 请求参数或分页游标无效 |
+| 50602 | 409 | `IDEMPOTENCY_CONFLICT` | 同键请求载荷不同，含附件换序 |
+| 50606 | 409 | `RUN_DEPENDENCY_CHANGED` | 恢复时的清单或原生图片身份不符 |
+| 50802 | 404 | `MODEL_NOT_FOUND` | 模型不可用 |
+| 51301 | 400 | `ATTACHMENT_INVALID` | ID、内容、格式、像素或来源不合规 |
+| 51302 | 413 | `ATTACHMENT_TOO_LARGE` | 单件超过限制 |
+| 51303 | 400 | `ATTACHMENT_LIMIT_EXCEEDED` | 本条数量、合计字节或临时上传保护触发 |
+| 51304 | 404 | `ATTACHMENT_NOT_FOUND` | 不存在、归属不符、暂存失效或尚未就绪 |
 | 51306 | 400 | `MODEL_IMAGE_UNSUPPORTED` | 当前模型不支持图片输入 |
+| 51307 | 507 | `ATTACHMENT_STORAGE_FULL` | 实际磁盘空间不足或系统配额耗尽，释放空间后重试 |
+| 51308 | 400 | `ATTACHMENT_READ_UNAVAILABLE` | 所选模型不能调用工具，或该模式的文件读取工具不可用 |
+| 52806 | 413 | `SANDBOX_QUOTA_EXCEEDED` | 沙盒文件超过单次数量或大小限制，不是会话已满 |
+
+通用鉴权、就绪、会话、并发和其他错误见[完整字典](./errors.md)。

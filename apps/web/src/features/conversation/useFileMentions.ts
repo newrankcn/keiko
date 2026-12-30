@@ -1,9 +1,10 @@
 import { useEffect, useId, useMemo, useState } from 'react'
 import type { RefObject } from 'react'
 import type { PromptEditorHandle } from './PromptEditor.js'
-import type { CommandSpan } from '@keiko/protocol/domain'
+import type { CommandSpan, SessionFilePage } from '@keiko/protocol/domain'
 import type { DirectoryAccessContext, FileMentionEntry, FileMentionList } from '@keiko/protocol/gateway'
 import { gatewayClient } from '../../models/gateway/api.js'
+import { formatByteSize } from './ToolExecutionItem.js'
 
 /** 在光标处识别尚未完成的 @路径；邮箱和已加引号的引用不触发选择。 */
 function findMention(value: string, start: number, end: number, spans: readonly CommandSpan[]) {
@@ -22,10 +23,24 @@ function findMention(value: string, start: number, end: number, spans: readonly 
   return { start: at, end: start + suffix.length, query, cursor: start, value }
 }
 
-/**
- * 管理光标处的文件引用与目录浏览；请求可取消，旧目录或旧搜索结果不得回填。
- * 选择仅向正式用户文本插入绝对路径，继续沿用现有消息提交和工具授权链路。
- */
+/** 使用服务端返回的确切路径；同名文件也不能用显示名拼接路径。 */
+export function toSessionFileMentions(page: SessionFilePage, search: string): FileMentionList {
+  const term = search.toLowerCase()
+  const matches = page.items.filter((file) => file.fileName.toLowerCase().includes(term))
+  const counts = new Map<string, number>()
+  for (const file of matches) counts.set(file.fileName, (counts.get(file.fileName) ?? 0) + 1)
+  return {
+    directory: '会话文件', truncated: page.nextCursor !== null,
+    entries: matches.map((file) => {
+      const date = file.committedAt ? new Date(file.committedAt).toLocaleString() : undefined
+      const suffix = (counts.get(file.fileName) ?? 0) > 1 ? file.id.slice(-8) : undefined
+      return { name: file.fileName, path: file.virtualPath, kind: 'file',
+        relativePath: [formatByteSize(file.byteSize), date, suffix].filter(Boolean).join(' · ') }
+    }),
+  }
+}
+
+/** 管理光标处的文件引用。沙盒只查询当前会话已送达文件，既不浏览也不回退到宿主目录。 */
 export function useFileMentions(options: {
   input: string
   editorRef: RefObject<PromptEditorHandle | null>
@@ -34,8 +49,10 @@ export function useFileMentions(options: {
   directory: string | null
   contextKey: string
   disabled: boolean
+  sessionFiles?: boolean
+  sessionId?: string
 }) {
-  const { input, editorRef, agentId, directoryAccess, directory, contextKey, disabled } = options
+  const { input, editorRef, agentId, directoryAccess, directory, contextKey, disabled, sessionId, sessionFiles = false } = options
   const [mention, setMention] = useState<(NonNullable<ReturnType<typeof findMention>> & { contextKey: string }) | null>(null)
   const [directories, setDirectories] = useState<string[]>([])
   const [activeIndex, setActiveIndex] = useState(0)
@@ -54,9 +71,10 @@ export function useFileMentions(options: {
   const currentMention = !disabled && mention?.contextKey === contextKey && mention.value === input ? mention : null
   const mentionQuery = currentMention?.query
   const open = currentMention !== null
-  const browseDirectory = directories.at(-1) ?? directory
-  const requestKey = open && agentId && browseDirectory && mentionQuery !== undefined
-    ? JSON.stringify([agentId, browseDirectory, mentionQuery, stableDirectoryAccess, contextKey, revision]) : null
+  const browseDirectory = sessionFiles ? null : directories.at(-1) ?? directory
+  const canSearch = sessionFiles ? Boolean(sessionId) : Boolean(agentId && browseDirectory)
+  const requestKey = open && canSearch && mentionQuery !== undefined
+    ? JSON.stringify([sessionFiles ? sessionId : [agentId, browseDirectory, stableDirectoryAccess], mentionQuery, contextKey, revision]) : null
   const current = result?.key === requestKey ? result : null
   const entries = current?.data?.entries ?? []
   const activeEntry = entries[activeIndex]
@@ -64,16 +82,21 @@ export function useFileMentions(options: {
   const close = () => { setMention(null); setDirectories([]); setActiveIndex(0) }
   useEffect(() => { close() }, [contextKey, disabled])
   useEffect(() => {
-    if (!requestKey || !agentId || !browseDirectory || mentionQuery === undefined) return
+    if (!requestKey || mentionQuery === undefined) return
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
-      void gatewayClient.listFileMentions(agentId, browseDirectory, mentionQuery, controller.signal, stableDirectoryAccess).then(
+      const request = sessionFiles
+        ? sessionId && gatewayClient.listSessionFilePage(sessionId, { search: mentionQuery }, controller.signal)
+          .then((page) => toSessionFileMentions(page, mentionQuery))
+        : agentId && browseDirectory && gatewayClient.listFileMentions(agentId, browseDirectory, mentionQuery, controller.signal, stableDirectoryAccess)
+      if (!request) return
+      void request.then(
         (data) => { if (!controller.signal.aborted) setResult({ key: requestKey, data }) },
-        () => { if (!controller.signal.aborted) setResult({ key: requestKey, error: '无法加载文件，请检查目录权限或重试' }) },
+        () => { if (!controller.signal.aborted) setResult({ key: requestKey, error: sessionFiles ? '会话文件加载失败，请重试' : '无法加载文件，请检查目录权限或重试' }) },
       )
     }, 150)
     return () => { window.clearTimeout(timer); controller.abort() }
-  }, [requestKey, agentId, browseDirectory, mentionQuery, stableDirectoryAccess])
+  }, [requestKey, agentId, browseDirectory, mentionQuery, stableDirectoryAccess, sessionFiles, sessionId])
 
   useEffect(() => {
     if (open && activeEntry) document.getElementById(`${listId}-${activeIndex}`)?.scrollIntoView({ block: 'nearest' })
@@ -98,7 +121,7 @@ export function useFileMentions(options: {
   }
 
   const browse = (path?: string) => {
-    if (!currentMention) return
+    if (!currentMention || sessionFiles) return
     if (!editorRef.current?.replace(currentMention.start, currentMention.end, '@', { value: input, cursor: currentMention.cursor })) { close(); return }
     setDirectories((previous) => path ? [...previous, path] : previous.slice(0, -1))
     setActiveIndex(0)
@@ -131,8 +154,9 @@ export function useFileMentions(options: {
 
   return {
     open, listId, entries, activeIndex, activeEntry, directory: current?.data?.directory ?? browseDirectory,
-    canGoBack: directories.length > 0, loading: Boolean(requestKey && !current),
-    error: !agentId ? '请选择智能体' : !directory ? '请先选择工作目录，再使用 @ 引用文件或目录' : current?.error,
+    canGoBack: !sessionFiles && directories.length > 0, loading: Boolean(requestKey && !current), canSearch, sessionFiles,
+    error: sessionFiles ? (!sessionId ? '发送文件后，可在这里引用会话文件' : current?.error)
+      : !agentId ? '请选择智能体' : !directory ? '请先选择工作目录，再使用 @ 引用文件或目录' : current?.error,
     truncated: current?.data?.truncated ?? false,
     close, sync, select, browse, handleKeyDown, retry: () => setRevision((value) => value + 1),
   }

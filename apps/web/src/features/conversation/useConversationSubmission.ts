@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { AccessMode, ContentReference, CommandSpan, Run, Session, SessionInputSnapshot, SessionMode, ThinkingLevel } from '@keiko/protocol/domain'
+import type { AccessMode, AgentExecutionMode, ContentReference, CommandSpan, Run, Session, SessionInputSnapshot, SessionMode, ThinkingLevel } from '@keiko/protocol/domain'
 import { assertContentReferenceCommand, canSyncWebReply, classifyInput, parseCommandSpans } from '@keiko/protocol/domain'
 import { toast } from 'sonner'
 import { prepareDraftReferences } from '../../models/conversation/content-reference-draft.js'
-import type { LocalConversationImage } from '../../models/conversation/chat-images.js'
+import { uploadChatAttachments, type LocalConversationAttachment } from '../../models/conversation/chat-attachments.js'
+import { gatewayCapabilitiesStore } from '../../models/gateway/capabilities-store.js'
 import type { ConversationSendRequest, LocalConversationInput } from '../../models/conversation/conversation-submission.js'
 import { submitPlanImplementation, type PlanImplementationRequest } from '../../models/conversation/plan-implementation.js'
 import { promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
@@ -16,6 +17,8 @@ interface SubmissionOptions {
   draftKey: string
   session: Session | null
   agentId: string | null
+  /** 预期执行模式（仅用于核对新建会话与目标智能体一致，不作为创建覆盖值发送给服务端）。 */
+  expectedExecutionMode?: AgentExecutionMode
   /** 当前会话或新建草稿选定的模型，提交期间固定为本次选择。 */
   modelId?: string
   thinkingLevel?: ThinkingLevel
@@ -43,7 +46,7 @@ interface SubmissionOptions {
 export interface ConversationDraftSubmission {
   input: string
   workDirectory: string | null
-  images: readonly LocalConversationImage[]
+  attachments: readonly LocalConversationAttachment[]
   /** 草稿原样传入；校验和省略空白批注只作用于提交副本。 */
   references: readonly ContentReference[]
   commandSpans?: readonly CommandSpan[]
@@ -100,10 +103,10 @@ export function useConversationSubmission(options: SubmissionOptions) {
     return () => { alive.current = false; nav.epoch += 1; uploadController.current?.abort(); unsubscribe() }
   }, [updatePending])
 
-  const submit = useCallback(async ({ input, workDirectory, images = [], thinkingLevel, references: rawReferences, commandSpans,
-    onPresented, editedRun, continuedRun, retryId }: Pick<ConversationDraftSubmission, 'input'> &
+  const submit = useCallback(async ({ input, workDirectory, attachments = [], thinkingLevel, references: rawReferences, commandSpans,
+    onPresented, editedRun, editedIds, continuedRun, retryId }: Pick<ConversationDraftSubmission, 'input'> &
       Partial<Omit<ConversationDraftSubmission, 'input'>> & {
-        editedRun?: Run; continuedRun?: Run; retryId?: string
+        editedRun?: Run; editedIds?: readonly string[]; continuedRun?: Run; retryId?: string
       }): Promise<boolean> => {
     if (inFlight.current || pendingRunId.current) return false
     const options = selection.current
@@ -115,16 +118,25 @@ export function useConversationSubmission(options: SubmissionOptions) {
     if (retryId && retry?.status !== 'failed') return false
     const previous = retry?.status === 'failed' ? retry : undefined
     const isControl = Boolean(editedRun || continuedRun)
-    if (previous) { input = previous.input; images = previous.images; rawReferences = previous.references; commandSpans = previous.commandSpans }
+    if (previous) { input = previous.input; attachments = previous.attachments; rawReferences = previous.references; commandSpans = previous.commandSpans }
+    const count = editedIds?.length ?? editedRun?.attachments?.length ?? attachments.length
     let references: readonly ContentReference[]
     try {
       commandSpans = parseCommandSpans(input, commandSpans)
       references = prepareDraftReferences(rawReferences ?? editedRun?.references, input, commandSpans)
       assertInlineReferencesAvailable(references, editedRun?.references)
       if ((commandSpans.length || editedRun?.commandSpans?.length) && !isInlineCommandsAvailable()) throw new Error('当前 Gateway 不支持命令标签，请先升级')
-      assertContentReferenceCommand(input, references, commandSpans)
+      assertContentReferenceCommand(input, references, commandSpans, count)
+      const capabilities = gatewayCapabilitiesStore.getState()
+      if (count && options.expectedExecutionMode === 'sandbox' && !capabilities.sandboxChatAttachments) {
+        throw new Error('请升级 Gateway 后再发送沙盒会话附件')
+      }
+      if (count && options.expectedExecutionMode !== 'sandbox' && !capabilities.chatAttachments &&
+          (attachments.some((item) => item.kind === 'file') || classifyInput(input, commandSpans).control === '/plan')) {
+        throw new Error('请升级 Gateway 后再发送文件或使用 /plan 携带附件')
+      }
     } catch (cause) { toast.error((cause as Error).message); return false }
-    if (!input.trim() && !images.length && !editedRun?.attachments?.length && !references.length) return false
+    if (!input.trim() && !count && !references.length) return false
 
     inFlight.current = true
     const controller = new AbortController()
@@ -136,8 +148,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
       (target !== null || (selection.current.draftKey === options.draftKey && selection.current.agentId === options.agentId &&
         selection.current.workDirectory === options.workDirectory && selection.current.permissionMode === options.permissionMode))
     const selectedThinkingLevel = thinkingLevel ?? options.thinkingLevel
-    const sendingImages = images.map(({ id, file, uploaded }) => ({ id, file, uploaded }))
-    const preparedImages = [...sendingImages]
+    const prepared = [...attachments]
     let request = isControl ? controlRetry.current : previous?.request
     const targetInboxId = previous ? previous.targetInboxId : canSyncWebReply(input, commandSpans) ? options.targetInboxId : undefined
     const queued = request?.queued ?? (options.queueInputs && !isControl)
@@ -146,7 +157,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
       const entry = local
       if (!entry) return
       drafts.updateLocalMessage(key, entry.id, (message) => message.status === 'sending'
-        ? { ...entry, images: preparedImages, status: 'failed', error, request } : message)
+        ? { ...entry, attachments: prepared, status: 'failed', error, request } : message)
     }
 
     try {
@@ -158,7 +169,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
         afterRunId: previous ? previous.afterRunId : (storeBeforeSend.conversationSessionId === (target?.id ?? null)
           ? storeBeforeSend.conversationRuns.at(-1)?.run.id ?? null : null),
         createdAt: previous?.createdAt ?? new Date().toISOString(),
-        input, references, commandSpans, images: sendingImages, targetInboxId, queued,
+        input, references, commandSpans, attachments, targetInboxId, queued,
       }
       const localMessageId = local?.id
       const scrollId = previous ? undefined : localMessageId
@@ -173,12 +184,23 @@ export function useConversationSubmission(options: SubmissionOptions) {
       if (continuedRun && (!target || continuedRun.sessionId !== target.id)) throw new Error('接续对话的会话已变化')
       if (!target) {
         if (!options.agentId) throw new Error('未找到可用的智能体，无法开始任务')
-        const projectId = options.projectId
-        const created = await createSession({ agentId: options.agentId, mode: options.sessionMode, permissionMode: options.permissionMode,
-          modelId: options.modelId ?? null, thinkingLevel: selectedThinkingLevel ?? null,
-          workDirectory: workDirectory === undefined ? options.workDirectory : workDirectory,
-          ...(projectId ? { projectId } : {}) })
+        const expectSandbox = options.expectedExecutionMode === 'sandbox'
+        const projectId = expectSandbox ? null : options.projectId
+        const effectiveDir = expectSandbox ? null : (workDirectory === undefined ? options.workDirectory : workDirectory)
+        // 不传 executionMode 覆盖值，由 Gateway 按目标智能体自动继承并固化；返回后核对一致才启动 Run。
+        const created = await createSession({
+          agentId: options.agentId,
+          mode: expectSandbox ? 'normal' : options.sessionMode,
+          permissionMode: options.permissionMode,
+          modelId: options.modelId ?? null,
+          thinkingLevel: selectedThinkingLevel ?? null,
+          ...(expectSandbox ? {} : { workDirectory: effectiveDir }),
+          ...(projectId ? { projectId } : {}),
+        })
         if (!isCurrent()) return false
+        if (options.expectedExecutionMode && (created.executionMode ?? 'host') !== options.expectedExecutionMode) {
+          throw new Error('新建会话的执行模式与所选智能体预期不一致，已取消发起任务，请刷新页面后重试。')
+        }
         const sessionKey = `session:${created.id}`
         creating.current = true
         try { appStore.getState().addSession(created) } finally { creating.current = false }
@@ -193,17 +215,11 @@ export function useConversationSubmission(options: SubmissionOptions) {
         throw new Error('当前会话暂不可发起任务')
       }
 
-      const attachmentIds = editedRun?.attachments?.map((attachment) => attachment.id) ?? []
-      for (const [index, image] of preparedImages.entries()) {
-        if (!isCurrent() || controller.signal.aborted) return false
-        if (image.uploaded?.sessionId === target.id) {
-          attachmentIds.push(image.uploaded.attachment.id)
-          continue
-        }
-        const attachment = await gatewayClient.uploadImage(target.id, image.file, image.file.name, controller.signal)
-        preparedImages[index] = { ...image, uploaded: { sessionId: target.id, attachment } }
-        attachmentIds.push(attachment.id)
-      }
+      // 回执未知时原清单全部已有 ID；先原样重放幂等请求，不重传文件或改投队列。
+      const sessionId = target.id
+      const attachmentIds = editedIds ?? editedRun?.attachments?.map((item) => item.id) ??
+        await uploadChatAttachments(sessionId, prepared, (item) => gatewayClient.uploadAttachment(sessionId, item.file, item.file.name,
+          { idempotencyKey: 'chat_' + item.id, signal: controller.signal }))
       if (!isCurrent() || controller.signal.aborted) return false
       const signature = JSON.stringify([target.id, input, ...(commandSpans.length ? [commandSpans] : []), attachmentIds, references, editedRun?.id, continuedRun?.id, targetInboxId])
       if (!request || request.signature !== signature || request.queued !== queued) {
@@ -231,7 +247,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
       const entry = local
       if (entry) drafts.updateLocalMessage(key, entry.id, () => hasRun
         ? { id: entry.id, runId: handle.runId, status: 'linked' }
-        : { ...entry, images: preparedImages, runId: handle.runId, status: 'accepted' })
+        : { ...entry, attachments: prepared, runId: handle.runId, status: 'accepted' })
       if (options.modelId) store.setLastModelSelection(options.modelId, selectedThinkingLevel)
       const storedSession = store.sessions.find((item) => item.id === submittedSessionId)
       if (storedSession && classifyInput(input, commandSpans).plan) store.updateSessionInStore({ ...storedSession, mode: 'plan' })
@@ -242,15 +258,18 @@ export function useConversationSubmission(options: SubmissionOptions) {
       }
       return true
     } catch (cause) {
-      const error = cause as Error & { code?: string; status?: number }
+      const error = cause as Error & { code?: string; status?: number; unavailableAttachmentIds?: readonly string[] }
       const code = error.code ?? ''
       const busy = code === 'WORKSPACE_BUSY' || code === 'SESSION_BUSY'
-      if (code === 'ATTACHMENT_NOT_FOUND' || code === 'ATTACHMENT_INVALID') {
-        for (const [index, image] of preparedImages.entries()) preparedImages[index] = { ...image, uploaded: undefined }
-        request = undefined
+      if (code === 'ATTACHMENT_NOT_FOUND' && error.unavailableAttachmentIds?.length && request) {
+        const missing = new Set(error.unavailableAttachmentIds)
+        for (const [index, item] of prepared.entries()) {
+          if (item.uploaded && missing.has(item.uploaded.attachment.id)) prepared[index] = { ...item, uploaded: undefined }
+        }
+        // 下一次显式重试补传缺项；清单变化由签名检查分配新请求键，保留投递方式。
       }
       if (busy) { request = undefined; if (isControl) controlRetry.current = undefined }
-      const unknownOutcome = Boolean(request && (!error.status || error.status >= 500))
+      const unknownOutcome = Boolean(request && code !== 'ATTACHMENT_STORAGE_FULL' && (!error.status || error.status >= 500))
       const detail = controller.signal.aborted ? '发送已中断，可以重试。' : busy
         ? '当前会话已有未结束的任务，请稍后重试。' : code === 'MODEL_NOT_FOUND'
           ? formatErrorCode(code).detail : unknownOutcome ? '未收到服务端的发送确认，可以重试。' : error.message
@@ -280,7 +299,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
   }, [updatePending])
 
   const send = useCallback((draft: ConversationDraftSubmission) => submit(draft), [submit])
-  const resend = useCallback((run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[]) => submit({ input, references, commandSpans, editedRun: run }), [submit])
+  const resend = useCallback((run: Run, input: string, references: readonly ContentReference[], commandSpans: readonly CommandSpan[], editedIds: readonly string[]) => submit({ input, references, commandSpans, editedRun: run, editedIds }), [submit])
   const continueRun = useCallback((run: Run) => submit({ input: '继续', continuedRun: run }), [submit])
   const retry = useCallback((id: string) => submit({ input: '', retryId: id }), [submit])
   /** 卡片动作只占用提交门禁。发送失败不写入草稿或时间线，网络疑义只在用户重按时重试。 */

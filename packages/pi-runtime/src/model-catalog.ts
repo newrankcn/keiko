@@ -36,6 +36,8 @@ export interface PiModelDefinition {
   /** OpenAI 提示词缓存键发送策略；省略时沿用 Pi 默认判断。 */
   promptCacheKeyMode?: PromptCacheKeyMode
   input: ('text' | 'image')[]
+  /** 宿主模型目录声明的工具调用能力；旧自定义适配器未声明时沿用原有工具装配。 */
+  supportsTools?: boolean
   /** 显式上下文上限；省略时不施加本地限制，也不触发自动压缩。 */
   contextWindow?: number
   maxTokens: number
@@ -57,6 +59,8 @@ export interface PiModelSelection {
   model: Model<Api>
   modelId: string
   modelConfigFingerprint: string
+  /** 与模型配置同一次读取，不能用视觉能力推断附件读取工具是否可用。 */
+  supportsTools?: boolean
 }
 
 /** TaskRuntime 使用的模型目录边界，返回同一快照中的 Pi Runtime 与 Model。 */
@@ -154,6 +158,7 @@ export class PiModelCatalog implements PiModelResolver {
       runtime,
       model,
       modelId,
+      supportsTools: found.model.supportsTools,
       modelConfigFingerprint: fingerprintProviderModel(found.provider, found.model),
     }
   }
@@ -237,6 +242,7 @@ export class CustomPiModelCatalog implements PiModelResolver {
       runtime,
       model,
       modelId,
+      supportsTools: definition.supportsTools,
       modelConfigFingerprint: fingerprintCustomModel(definition),
     }
   }
@@ -395,6 +401,7 @@ function fingerprintProviderModel(
 ): string {
   return fingerprint({
     kind: 'provider',
+    supportsTools: model.supportsTools,
     providerId: provider.id,
     api: provider.api,
     baseUrl: provider.baseUrl,
@@ -415,6 +422,7 @@ function fingerprintProviderModel(
 function fingerprintCustomModel(model: CustomPiModelDefinition): string {
   return fingerprint({
     kind: 'custom',
+    supportsTools: model.supportsTools,
     modelId: model.modelId,
     providerModelId: model.providerModelId,
     reasoning: model.reasoning,

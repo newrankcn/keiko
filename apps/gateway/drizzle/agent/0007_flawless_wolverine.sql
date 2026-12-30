@@ -1,0 +1,1 @@
+ALTER TABLE `sessions` ADD `execution_mode` text DEFAULT 'host' NOT NULL;

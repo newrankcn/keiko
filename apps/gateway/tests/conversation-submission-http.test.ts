@@ -17,6 +17,8 @@ const imageId = 'img_00000000-0000-4000-8000-000000000001'
 const reference = { id: 'ref_1', content: '  引用原文\n', comment: '补充验收条件。\n  保留缩进。' }
 const contentCases = [
   { name: '仅图片', attachmentIds: [imageId] },
+  { name: '仅文件', attachmentIds: ['fil_' + crypto.randomUUID()] },
+  { name: 'XML、截图、日志', attachmentIds: ['fil_' + crypto.randomUUID(), imageId, 'fil_' + crypto.randomUUID()] },
   { name: '仅批注引用', references: [reference] },
   { name: '图片与批注引用', attachmentIds: [imageId], references: [reference] },
 ]
@@ -103,7 +105,7 @@ describe.each([
   it.each([
     { name: '空字符串', payload: { input: '' } },
     { name: '只有空白', payload: { input: ' \n\t', attachmentIds: [], references: [] } },
-  ])('拒绝没有图片和引用的消息：$name', async ({ payload }) => {
+  ])('拒绝没有附件和引用的消息：$name', async ({ payload }) => {
     const { app, post, start, submit } = setup()
     try {
       const response = await post(route, payload)

@@ -40,6 +40,9 @@ const MAX_SQLITE_INT64 = 9223372036854775807n
 /** 控制面多路复用事件流路由依赖。 */
 export interface EventStreamRouteDependencies {
   store: SessionStore
+  agentConfig?: import('@keiko/protocol').AgentConfig
+  agents?: import('@keiko/protocol').AgentCatalog
+  sandboxCapabilities?: import('@keiko/protocol').SandboxCapabilityPort
   inputs?: SessionInputService
   managedBrowser?: ManagedBrowser
   automations?: AutomationService
@@ -121,7 +124,14 @@ function parseClientMessage(raw: string): EventStreamClientMessage | null {
 }
 
 /** 读取聚合后的会话列表条目；测试局部替身未实现聚合方法时回退到基础接口。 */
-async function readOverviewItems(store: SessionStore, automations?: AutomationService): Promise<readonly SessionListItem[]> {
+async function readOverviewItems(
+  store: SessionStore,
+  automations?: AutomationService,
+  executionContext?: {
+    resolveAgent?: (agentId: string) => import('@keiko/protocol').AgentConfig | undefined
+    sandboxCapabilities?: import('@keiko/protocol').SandboxCapabilityPort
+  },
+): Promise<readonly SessionListItem[]> {
   const resolveAutomationId = automations
     ? (sessionId: string, sessionKey: string) => automations.resolveAutomationIdForSession(sessionId, sessionKey)
     : undefined
@@ -129,14 +139,14 @@ async function readOverviewItems(store: SessionStore, automations?: AutomationSe
     const items = await store.listSessionsWithActiveStatus()
     return items.map((session) => ({
       ...session,
-      capabilities: computeSessionCapabilities(session, resolveAutomationId),
+      capabilities: computeSessionCapabilities(session, resolveAutomationId, executionContext),
     }))
   }
   const items = await store.listSessions()
   return Promise.all(items.map(async (session) => ({
     ...session,
     activeRunStatus: (await store.getActiveRunBySession(session.id))?.status ?? null,
-    capabilities: computeSessionCapabilities(session, resolveAutomationId),
+    capabilities: computeSessionCapabilities(session, resolveAutomationId, executionContext),
   })))
 }
 
@@ -145,6 +155,13 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
   const subscriptions = new Map<string, MountedSubscription>()
   let closed = false
   let alive = true
+  const executionContext = (deps.agents || deps.agentConfig || deps.sandboxCapabilities)
+    ? {
+        resolveAgent: (agentId: string) =>
+          deps.agents?.get(agentId) ?? (deps.agentConfig?.id === agentId ? deps.agentConfig : undefined),
+        sandboxCapabilities: deps.sandboxCapabilities,
+      }
+    : undefined
 
   const send = (message: EventStreamServerMessage): boolean => {
     if (closed || socket.readyState !== socket.OPEN) return false
@@ -234,7 +251,7 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
       try {
         while (dirty && !disposed && !closed) {
           dirty = false
-          const items = await readOverviewItems(deps.store, deps.automations)
+          const items = await readOverviewItems(deps.store, deps.automations, executionContext)
           if (disposed || closed) return
           const seen = new Set<string>()
           for (const item of items) {
@@ -263,7 +280,7 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
 
     void (async () => {
       try {
-        const items = await readOverviewItems(deps.store, deps.automations)
+        const items = await readOverviewItems(deps.store, deps.automations, executionContext)
         if (disposed || closed) return
         emitSnapshotBatches(items)
         initialized = true
@@ -360,6 +377,7 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
                 deps.automations
                   ? (id, key) => deps.automations!.resolveAutomationIdForSession(id, key)
                   : undefined,
+                executionContext,
               )
               const statePayload = {
                 sessionId,
@@ -406,6 +424,7 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
           deps.automations
             ? (id, key) => deps.automations!.resolveAutomationIdForSession(id, key)
             : undefined,
+          executionContext,
         )
         cursor = afterId ?? latestRecordId
         if (inputQueue) {

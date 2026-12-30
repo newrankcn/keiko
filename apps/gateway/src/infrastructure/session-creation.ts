@@ -13,13 +13,24 @@ import {
   parseSessionKey,
   type AgentConfig,
   type AgentCatalog,
+  type AgentExecutionMode,
+  type SandboxCapabilityPort,
   type SessionStore,
   type Session,
 } from '@keiko/protocol'
 
-/** HTTP 与 Extension 共用创建事务，幂等、来源和项目绑定规则只有这一份实现。 */
-export async function createLocalSession(dependencies: { store: SessionStore; agentConfig: AgentConfig; agents?: AgentCatalog }, input: CreateSessionOptions, options?: RequestOptions & { idempotencyKey?: string }): Promise<{ session: Session; created: boolean }> {
-  const { store, agentConfig, agents } = dependencies
+/** HTTP 与 Extension 共用创建事务，幂等、来源、执行模式继承和项目绑定规则只有这一份实现。 */
+export async function createLocalSession(
+  dependencies: {
+    store: SessionStore
+    agentConfig: AgentConfig
+    agents?: AgentCatalog
+    sandboxCapabilities?: SandboxCapabilityPort
+  },
+  input: CreateSessionOptions,
+  options?: RequestOptions & { idempotencyKey?: string },
+): Promise<{ session: Session; created: boolean }> {
+  const { store, agentConfig, agents, sandboxCapabilities } = dependencies
   const body = (input ?? {}) as {
     sessionKey?: unknown
     agentId?: unknown
@@ -50,6 +61,9 @@ export async function createLocalSession(dependencies: { store: SessionStore; ag
   }
   if (Object.hasOwn(body, 'workingDirectory')) {
     throw Object.assign(new Error('workingDirectory was removed; use workDirectory'), { code: 'INVALID_ARGUMENTS' })
+  }
+  if (Object.hasOwn(body, 'executionMode') || Object.hasOwn(body, 'executionEnvironment')) {
+    throw Object.assign(new Error('Session executionMode is inherited from the target Agent and cannot be overridden'), { code: 'INVALID_ARGUMENTS' })
   }
   const settings = parseSessionExecutionSettings(body)
   const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : null
@@ -101,6 +115,7 @@ export async function createLocalSession(dependencies: { store: SessionStore; ag
   const existing = prior ?? (requestedSessionKey ? await store.getSessionByKey(requestedSessionKey) : undefined)
 
   if (existing) {
+    const existingMode: AgentExecutionMode = existing.executionMode ?? 'host'
     for (const key of ['modelId', 'thinkingLevel', 'workDirectory'] as const) {
       if (settings[key] !== undefined && JSON.stringify(settings[key] ?? null) !== JSON.stringify(existing[key] ?? null)) {
         throw Object.assign(new Error('SessionKey is already using different execution preferences'), { code: 'IDEMPOTENCY_CONFLICT' })
@@ -120,14 +135,40 @@ export async function createLocalSession(dependencies: { store: SessionStore; ag
         code: 'SESSION_KEY_CONFLICT',
       })
     }
+    const targetAgent = agents ? agents.get(existing.agentId) : (existing.agentId === agentConfig.id ? agentConfig : undefined)
+    if (targetAgent && existingMode !== (targetAgent.executionMode ?? 'host')) {
+      throw Object.assign(new Error('会话执行模式与智能体当前配置不一致，请新建会话'), {
+        code: 'SANDBOX_EXECUTION_MODE_MISMATCH',
+      })
+    }
     await store.getOrCreateSessionByKey({ sessionKey: existing.sessionKey, session: existing,
       projectSpecified: body.projectId !== undefined, creationKeyHash: requestDigest })
     return { session: existing, created: false }
   }
 
   const agentId = explicitAgentId ?? keyAgentId ?? agentConfig.id
-  if (agents ? !agents.has(agentId) : agentId !== agentConfig.id) {
+  const targetAgent = agents ? agents.get(agentId) : (agentId === agentConfig.id ? agentConfig : undefined)
+  if (!targetAgent) {
     throw Object.assign(new Error(`Agent not found: ${agentId}`), { code: 'AGENT_NOT_FOUND' })
+  }
+  const executionMode: AgentExecutionMode = targetAgent.executionMode ?? 'host'
+  if (executionMode === 'sandbox') {
+    if (!sandboxCapabilities) {
+      throw Object.assign(new Error('沙盒执行环境当前不可用'), { code: 'SANDBOX_UNAVAILABLE' })
+    }
+    sandboxCapabilities.assertAvailable()
+    if (projectId !== null) {
+      throw Object.assign(new Error('沙盒模式会话不支持关联项目'), { code: 'INVALID_ARGUMENTS' })
+    }
+    if (body.workDirectory !== undefined && body.workDirectory !== null) {
+      throw Object.assign(new Error('沙盒模式会话不支持指定宿主工作目录'), { code: 'INVALID_ARGUMENTS' })
+    }
+    if (body.sessionKey !== undefined) {
+      throw Object.assign(new Error('沙盒模式会话不支持自定义会话路由键'), { code: 'INVALID_ARGUMENTS' })
+    }
+    if (body.mode !== undefined && body.mode !== 'normal') {
+      throw Object.assign(new Error('沙盒模式会话仅支持 normal 工作模式'), { code: 'INVALID_ARGUMENTS' })
+    }
   }
 
   const sessionKey = requestedSessionKey ?? buildKeikoSessionKey(agentId, requestDigest ? `request_${requestDigest}` : `local_${crypto.randomUUID()}`)
@@ -139,12 +180,15 @@ export async function createLocalSession(dependencies: { store: SessionStore; ag
       id: sessionId,
       sessionKey,
       agentId,
+      executionMode,
       title,
       ...settings,
       mode: (body.mode ?? 'normal') as Session['mode'],
       permissionMode: body.permissionMode as Session['permissionMode'],
       createdAt: new Date().toISOString(),
-      projectId, workDirectory: body.workDirectory as string | null | undefined, status: 'active',
+      projectId,
+      workDirectory: executionMode === 'sandbox' ? null : (body.workDirectory as string | null | undefined),
+      status: 'active',
     },
   })
   if (result.session.agentId !== agentId) {

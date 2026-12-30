@@ -53,7 +53,7 @@ export function editCommandSpans(previous: { input: string | null; commandSpans?
   return previous.commandSpans
 }
 
-/** 仅识别消息开头的完整 /plan 词元；null 表示普通输入，空字符串表示仅切换模式。 */
+/** 仅识别消息开头的完整 /plan 词元；null 表示普通输入，空字符串仅表示没有文字需求，是否只切换模式还需核对附件。 */
 export function parsePlanCommand(input: string): string | null {
   const match = /^\s*\/plan(?:\s+([\s\S]*))?$/u.exec(input)
   return match ? (match[1] ?? '').trim() : null
@@ -88,7 +88,7 @@ function leadingCommands(input: string, spans: readonly CommandSpan[]) {
 }
 
 /** 只生成执行视图，不修改消息原文；无标签时保留原有单技能语法。 */
-export function classifyInput(input: string, spans: readonly CommandSpan[] = []) {
+export function classifyInput(input: string, spans: readonly CommandSpan[] = [], attachmentCount = 0) {
   const trimmed = input.trim()
   let plan = false
   let control = ['/new', '/compact', '/clear', '/stop'].includes(trimmed) ? trimmed : undefined
@@ -138,7 +138,7 @@ export function classifyInput(input: string, spans: readonly CommandSpan[] = [])
     append(input.slice(offset))
     if (!task.trim()) task = ''
   }
-  if (plan && !skills.size && !task.trim() && !invalidSkill) control = '/plan'
+  if (plan && !attachmentCount && !skills.size && !task.trim() && !invalidSkill) control = '/plan'
   return { plan, control, skills: [...skills], task, invalidSkill }
 }
 

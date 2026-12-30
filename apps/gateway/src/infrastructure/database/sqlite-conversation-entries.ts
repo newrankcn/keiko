@@ -451,7 +451,7 @@ export class SqliteConversationEntries implements ConversationEntryStoragePort {
     sourceRef: string,
     input: string,
     references?: readonly ContentReference[],
-    attachments?: readonly import('@keiko/protocol').ImageAttachment[],
+    attachments?: readonly import('@keiko/protocol').ChatAttachment[],
     commandSpans?: readonly CommandSpan[],
   ): void {
     const db = this.database(identity)
@@ -510,7 +510,7 @@ export class SqliteConversationEntries implements ConversationEntryStoragePort {
     }
     // 先解除旧 alias，再检查其原生目标是否仍被其他记录引用。
     if (typeof input !== 'string') throw consistencyError('Replacement input is not text')
-    const nextAttachments = attachments ?? (data as { attachments?: readonly import('@keiko/protocol').ImageAttachment[] }).attachments ?? []
+    const nextAttachments = attachments ?? (data as { attachments?: readonly import('@keiko/protocol').ChatAttachment[] }).attachments ?? []
     const previous = { input: data.content ?? null, commandSpans: data.commandSpans, references: data.references }
     const nextSpans = editCommandSpans(previous, input, commandSpans)
     const nextReferences = editContentReferences(previous, input, references, nextSpans)

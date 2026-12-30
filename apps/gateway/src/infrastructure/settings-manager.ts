@@ -1,4 +1,16 @@
-import { isPromptCacheKeyMode, isReasoningSummary, isThinkingLevel, isValidMaxOutputTokens, getModelThinkingLevels, type ThinkingLevel } from '@keiko/protocol'
+import {
+  isAgentExecutionMode,
+  isPromptCacheKeyMode,
+  isReasoningSummary,
+  isThinkingLevel,
+  isValidMaxOutputTokens,
+  getModelThinkingLevels,
+  validateAgentToolCapabilities,
+  type AgentExecutionMode,
+  type AgentToolCapabilities,
+  type SandboxSettings,
+  type ThinkingLevel,
+} from '@keiko/protocol'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -92,6 +104,8 @@ export interface KeikoSettings {
   gateway?: GatewayAccessSettings
   /** 实例级托管浏览器；手工修改后重启生效。 */
   browser?: BrowserSettings
+  /** 实例级本地沙盒配置；仅在 Linux 生效，手工修改后重启生效。 */
+  sandbox?: SandboxSettings
   /** 全局扩展期望状态；安装事实由全局 SQLite 管理，正式扩展通过显式生命周期操作在线应用。 */
   extensions?: Record<string, ExtensionSetting>
   /** Agent 时间上下文和 Gateway 生成内容使用的时区；省略时跟随系统。 */
@@ -122,6 +136,7 @@ export const DEFAULT_SETTINGS: KeikoSettings = {
 const KNOWN_SETTINGS_KEYS = new Set([
   'gateway',
   'browser',
+  'sandbox',
   'extensions',
   'version',
   'timeZone',
@@ -139,7 +154,7 @@ const KNOWN_SETTINGS_KEYS = new Set([
 ])
 
 const KNOWN_AGENT_KEYS = new Set<string>(
-  ['id', 'name', 'modelId', 'workspace', 'limits', 'accessMode'] satisfies (keyof AgentDefinition)[],
+  ['id', 'name', 'modelId', 'workspace', 'limits', 'accessMode', 'executionMode', 'toolCapabilities'] satisfies (keyof AgentDefinition)[],
 )
 
 /** 仅启动读取使用。投影发生在默认值合并前；无效的容器不能变成空配置。 */
@@ -383,6 +398,7 @@ export function validateSettingsSchema(obj: any): void {
   }
 
   validateBrowserSettings(obj.browser)
+  validateSandboxSettings(obj.sandbox)
 
   // 3. 基础字段类型校验
   if (obj.timeZone !== undefined && obj.timeZone !== 'UTC' && obj.timeZone !== 'system') {
@@ -446,6 +462,16 @@ export function validateSettingsSchema(obj: any): void {
       }
       if (agent.accessMode !== undefined && agent.accessMode !== 'auto' && agent.accessMode !== 'full') {
         throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Agent accessMode must be either "auto" or "full"')
+      }
+      if (agent.executionMode !== undefined && !isAgentExecutionMode(agent.executionMode)) {
+        throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, 'Agent executionMode must be either "host" or "sandbox"')
+      }
+      if (agent.toolCapabilities !== undefined) {
+        try {
+          validateAgentToolCapabilities(agent.toolCapabilities)
+        } catch (error) {
+          throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, (error as Error).message)
+        }
       }
       validateSettingsSchema({ version: 1, limits: agent.limits })
     }
@@ -1258,19 +1284,72 @@ export function hashCanonicalRevision(value: unknown): string {
   return `sha256:${crypto.createHash('sha256').update(canonicalJsonValue(value)).digest('hex')}`
 }
 
-/** 计算单个 Agent 有效配置的规范化分域修订号，供列表、详情、资料更新及模型/权限切换共用。 */
+/** 计算单个 Agent 有效配置的规范化分域修订号，供列表、详情、资料更新及模型/权限/执行模式切换共用。 */
 export function computeAgentRevision(agent: {
   id: string
   name?: string
   modelId: string
   workspace?: string
   accessMode?: 'auto' | 'full'
+  executionMode?: AgentExecutionMode
+  toolCapabilities?: AgentToolCapabilities
 }): string {
-  return hashCanonicalRevision({
+  const mode = agent.executionMode ?? 'host'
+  const payload: Record<string, unknown> = {
     id: agent.id,
     name: agent.name ?? null,
     modelId: agent.modelId,
     workspace: agent.workspace ?? null,
     accessMode: agent.accessMode ?? 'auto',
-  })
+  }
+  if (mode !== 'host') payload.executionMode = mode
+  if (agent.toolCapabilities && Object.keys(agent.toolCapabilities).length > 0) {
+    payload.toolCapabilities = agent.toolCapabilities
+  }
+  return hashCanonicalRevision(payload)
+}
+
+const KNOWN_SANDBOX_SETTINGS_KEYS = new Set<string>([
+  'enabled',
+  'bwrapPath',
+  'pythonPath',
+  'maxConcurrentExecutions',
+  'maxResidentInterpreters',
+  'scriptTimeoutMs',
+  'idleTtlMs',
+  'maxLifetimeMs',
+  'addressSpaceBytes',
+  'workTmpfsBytes',
+  'outputsTmpfsBytes',
+  'tmpTmpfsBytes',
+  'mcpFileDeliveryThresholdBytes',
+] satisfies (keyof SandboxSettings)[])
+
+/** 校验顶层 sandbox 配置字段类型、绝对路径与正整数边界。 */
+function validateSandboxSettings(value: unknown): void {
+  if (value === undefined) return
+  const invalid = (message: string): never => {
+    throw new KeikoStorageError(STORAGE_ERROR_CODES.SETTINGS_INVALID, message)
+  }
+  if (!isPlainObject(value)) invalid('sandbox must be an object')
+  const record = value as Record<string, unknown>
+  for (const [key, item] of Object.entries(record)) {
+    if (!KNOWN_SANDBOX_SETTINGS_KEYS.has(key)) {
+      invalid(`Unknown sandbox setting: "${key}"`)
+    }
+    if (item === undefined) continue
+    if (key === 'enabled') {
+      if (typeof item !== 'boolean') invalid('sandbox.enabled must be a boolean')
+      continue
+    }
+    if (key === 'bwrapPath' || key === 'pythonPath') {
+      if (typeof item !== 'string' || !item.trim() || item.includes('\0') || !path.isAbsolute(item)) {
+        invalid(`sandbox.${key} must be an absolute path`)
+      }
+      continue
+    }
+    if (typeof item !== 'number' || !Number.isSafeInteger(item) || item <= 0) {
+      invalid(`sandbox.${key} must be a positive safe integer`)
+    }
+  }
 }

@@ -46,7 +46,9 @@ describe('原文与命令位置', () => {
     const commandSpans = [span(0, 5), span(5, 10)]
     expect(classifyInput(input, commandSpans).control).toBe('/plan')
     expect(canSyncWebReply(input, commandSpans)).toBe(false)
-    expect(() => parseSessionInputPayload({ input, commandSpans, attachmentIds: ['img_00000000-0000-4000-8000-000000000001'] })).toThrow(expect.objectContaining(invalid))
+    const attachmentIds = ['img_00000000-0000-4000-8000-000000000001']
+    expect(parseSessionInputPayload({ input, commandSpans, attachmentIds })).toMatchObject({ input, commandSpans, attachmentIds })
+    expect(classifyInput(input, commandSpans, attachmentIds.length).control).toBeUndefined()
     expect(() => parseSessionInputPayload({ input, commandSpans, references: [{ id: 'ref_1', content: '资料' }] })).toThrow(expect.objectContaining(invalid))
     expect(() => parseSessionInputPayload({ input: '任务 /compact', commandSpans: [span(3, 11)] })).toThrow(expect.objectContaining(invalid))
     expect(canSyncWebReply('/plan/skill:a', [span(0, 5), span(5, 13)])).toBe(true)

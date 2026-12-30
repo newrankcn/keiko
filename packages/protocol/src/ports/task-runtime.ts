@@ -22,13 +22,13 @@ export interface StartRunInput {
   planImplementation?: PlanImplementationTarget
   /** 显式为 false 时，仅允许以 Auto 准入；宿主用于防止 Full 权限在配置准备期间变化。 */
   allowFullAccess?: boolean
-  /** 已上传到同一会话的有序图片 ID；与文本共同参与幂等判断。 */
+  /** 已上传到同一会话的有序附件 ID；与文本共同参与幂等判断。 */
   attachmentIds?: readonly string[]
   /** 用户提交的有序引用快照，与正文共同参与幂等判断。 */
   references?: readonly import('../domain/content-reference.js').ContentReference[]
   /** 用户确认的命令在原文中的位置。 */
   commandSpans?: readonly import('../domain/command.js').CommandSpan[]
-  /** 当前 Gateway 进程内、Session 维度的创建幂等键；成功记录最多保留 1 小时及 1000 条。 */
+  /** 会话维度的创建幂等键。本地直发聊天由持久回执防重，其他来源沿用各自的受理机制。 */
   idempotencyKey: string
   /** 由可信宿主提供；HTTP 客户端不得直接传入。 */
   execution: RunExecutionSnapshot

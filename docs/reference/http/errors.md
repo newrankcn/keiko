@@ -18,7 +18,7 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 无数据成功 | HTTP 200，`{ "code": 0, "data": null, "msg": "success" }` |
 | 失败 | HTTP 4xx / 5xx，`code` 为下表固定数字，普通 JSON 失败的 `data.requestId` 用于定位日志，`msg` 为可读说明 |
 | 附加错误信息 | `data` 按需包含 `operationId`、`diagnostics`、最新 `settingsRevision` 或脱敏 `job`；仍是同一包络 |
-| 框架解析错误 | 无效 JSON、MIME、请求体大小、未知路由均有固定编号；图片上传超限使用附件码 |
+| 框架解析错误 | 无效 JSON、MIME、请求体大小、未知路由均有固定编号；对话附件上传超限使用附件码 |
 | 未登记异常 | 固定 `50001`，不把底层异常栈或未登记内部错误标识作为响应正文；扩展安装接口将此类异常归为 `51063`，并返回有界、脱敏的安装原因 |
 | 固定登记 | 不按排序、哈希或 HTTP 状态动态生成号码；已分配的数字不得重排、复用 |
 | SDK | 自动解包 `data`；错误保留 `responseCode` 数字、`code` 本地可读标识、`status` HTTP 状态，以及可取得的 `requestId`、`operationId` |
@@ -85,6 +85,7 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 52500–52599 | [工作区终端](#52500) |
 | 52600–52699 | [控制面事件流](#52600) |
 | 52700–52799 | [自动化](#52700) |
+| 52800–52899 | [本地沙盒](#52800) |
 
 <a id="50000"></a>
 
@@ -423,10 +424,12 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | --- | --- | --- | --- |
 | 51301 | `ATTACHMENT_INVALID` | 400 | 附件 ID、格式或内容不合法 |
 | 51302 | `ATTACHMENT_TOO_LARGE` | 413 | 附件超过字节限制 |
-| 51303 | `ATTACHMENT_LIMIT_EXCEEDED` | 400 | 附件数量或配额超限 |
+| 51303 | `ATTACHMENT_LIMIT_EXCEEDED` | 400 | 单次附件数量或大小超限 |
 | 51304 | `ATTACHMENT_NOT_FOUND` | 404 | 附件不存在、尚未就绪或归属不符 |
 | 51305 | `ATTACHMENT_ALREADY_BOUND` | 409 | 已发送附件不能单独删除 |
 | 51306 | `MODEL_IMAGE_UNSUPPORTED` | 400 | 当前模型不支持图片输入 |
+| 51307 | `ATTACHMENT_STORAGE_FULL` | 507 | 附件存储空间不足，请释放空间后重试 |
+| 51308 | `ATTACHMENT_READ_UNAVAILABLE` | 400 | 当前无法读取文件附件，请选择支持工具调用的模型并检查附件工具权限 |
 
 <a id="51400"></a>
 
@@ -527,6 +530,8 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 51910 | `GIT_PUSH_FAILED` | 502 | Git 推送失败 |
 | 51911 | `GIT_OPERATION_BUSY` | 409 | 目录仍有任务执行或 Git 操作进行中 |
 | 51912 | `GIT_CHANGE_NOT_FOUND` | 404 | 该文件当前没有未提交的改动 |
+
+`GIT_OPERATION_BUSY` 保留用于兼容旧版 Gateway。当前版本不再因目录有任务执行而拒绝提交或推送。
 
 消息只含固定说明或按有限特征归纳的处理建议，不返回 Git 或钩子的原始输出。提交信息生成复用 `MODEL_*` 与 `TOOL_CANCELLED`，接口见 [Git 提交与推送](./git.md)。
 
@@ -657,3 +662,17 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 52713 | `AUTOMATION_OPTIMIZE_BUSY` | 429 | 草稿优化正在进行中，请稍候 |
 | 52714 | `AUTOMATION_OPTIMIZE_TIMEOUT` | 504 | 草稿优化超时，请稍后重试 |
 | 52715 | `AUTOMATION_HIGH_FREQUENCY_CONFIRMATION_REQUIRED` | 428 | 高频执行会显著增加模型与存储消耗，请确认后再启用 |
+
+<a id="52800"></a>
+
+## 本地沙盒
+
+| code | 内部标识 | HTTP | 默认说明 |
+| --- | --- | --- | --- |
+| 52801 | `SANDBOX_PLATFORM_UNSUPPORTED` | 400 | 当前服务运行平台不支持沙盒执行模式 |
+| 52802 | `SANDBOX_UNAVAILABLE` | 503 | 沙盒执行环境当前不可用 |
+| 52803 | `SANDBOX_EXECUTION_MODE_MISMATCH` | 409 | 会话执行模式与智能体当前配置不一致，请新建会话 |
+| 52804 | `SANDBOX_AGENT_BUSY` | 409 | 智能体仍有在途任务、渠道绑定或自动化规则，暂不可切换执行模式 |
+| 52805 | `SANDBOX_CAPACITY_EXCEEDED` | 503 | 沙盒计算并发已满，请稍后重试 |
+| 52806 | `SANDBOX_QUOTA_EXCEEDED` | 413 | 沙盒文件超过单次数量或大小限制 |
+| 52807 | `SANDBOX_FILE_DELIVERY_FAILED` | 500 | 工具结果已返回，但沙盒文件提交失败 |

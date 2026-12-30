@@ -9,7 +9,7 @@ interface AttachmentProps extends ComponentProps<'div'> {
   size?: 'default' | 'sm'
 }
 
-/** 统一附件容器，供输入草稿、待发送队列编辑和历史消息图片共用。 */
+/** 统一附件容器，供输入草稿、待发送队列编辑和历史消息附件共用。 */
 export function Attachment({
   state = 'done',
   orientation = 'horizontal',

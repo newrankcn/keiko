@@ -9,7 +9,7 @@ Extension v5 使用既有的 `extensions` 表和 Agent 库中的工具审计记�
 | 数据库 | 默认位置 | 业务表 | 显式索引 |
 | --- | --- | ---: | ---: |
 | 全局业务库 | `<dataRoot>/data/keiko.sqlite`，可由 `DB_PATH` 覆盖 | 10 | 19 |
-| Agent 事实库 | `<dataRoot>/agents/<agentId>/agent.sqlite`，每个 Agent 独立一份 | 12 | 38 |
+| Agent 事实库 | `<dataRoot>/agents/<agentId>/agent.sqlite`，每个 Agent 独立一份 | 12 | 42 |
 | 独立观测库 | `<dataRoot>/data/telemetry.sqlite` | 4 | 3 |
 
 每个库另有一张 `__drizzle_migrations` 表，保存连续迁移序号、SQL SHA-256 与 Kit journal 时间。`PRAGMA user_version` 等于该库已应用迁移的数量，首个 `0000_baseline.sql` 应用后为 1；各角色随后独立演进。观测正文的 `telemetry_metadata.format_version` 仍为 0，与 SQL 结构版本分开管理。
@@ -258,6 +258,7 @@ CREATE TABLE `sessions` (
 	`model_id` text,
 	`thinking_level` text,
 	`mode` text DEFAULT 'normal' NOT NULL,
+	`execution_mode` text DEFAULT 'host' NOT NULL,
 	`title` text,
 	`version` integer DEFAULT 1 NOT NULL
 );
@@ -269,7 +270,7 @@ CREATE INDEX `idx_sessions_project_id` ON `sessions` (`project_id`);
 CREATE INDEX `idx_sessions_history_due` ON `sessions` (`status`,`created_at`,`id`);
 ```
 
-`version` 为单调递增乐观锁计数，对外以不透明字符串 `revision` 暴露（HTTP 写/删通过 `If-Match` 校验，后台自动标题命中替换时同步递增 `version`）。`0001_flimsy_sumo.sql` 为 `sessions` 追加 `version integer DEFAULT 1 NOT NULL`；`0002_fixed_session_keys.sql` 将存量 `sessions` 与 `session_routes` 中的旧变长 `session_key` 原地升级为固定 6 段格式 `agent:<agentId>:<channel>:<account>:<kind>:<targetId>`（纯本地旧主会话转为普通本地会话保留历史，纯渠道旧主会话转为 `shared:shared:direct:shared`），Agent 库应用该迁移后的 `user_version` 为 3。
+`version` 为单调递增乐观锁计数，对外以不透明字符串 `revision` 暴露（HTTP 写/删通过 `If-Match` 校验，后台自动标题命中替换时同步递增 `version`）。`0001_flimsy_sumo.sql` 为 `sessions` 追加 `version integer DEFAULT 1 NOT NULL`；`0002_fixed_session_keys.sql` 将存量 `sessions` 与 `session_routes` 中的旧变长 `session_key` 原地升级为固定 6 段格式 `agent:<agentId>:<channel>:<account>:<kind>:<targetId>`（纯本地旧主会话转为普通本地会话保留历史，纯渠道旧主会话转为 `shared:shared:direct:shared`），Agent 库应用该迁移后的 `user_version` 为 3；迁移 [Agent 0007](../apps/gateway/drizzle/agent/0007_flawless_wolverine.sql) 追加 `execution_mode text DEFAULT 'host' NOT NULL`（应用后 `user_version = 8`），固化会话创建时的执行环境（`host` 或 `sandbox`），既有存量会话自动默认 `'host'`，不破坏单活跃 Run 条件唯一索引。
 
 #### `runs`
 
@@ -321,6 +322,10 @@ CREATE UNIQUE INDEX `tool_invocations_run_call_unique` ON `tool_invocations` (`r
 #### `run_events`
 
 迁移 [Agent 0005](../apps/gateway/drizzle/agent/0005_pending_session_inputs.sql) 新增部分索引 `idx_run_events_pending_inputs`（`user_version = 6`）。首次建索引时扫描已有事件，索引只收录排队和认领中的输入。调度器每 2 秒按此索引补扫各 Agent 库，按每个 Session 最早的待处理记录排序。迁移 [Agent 0006](../apps/gateway/drizzle/agent/0006_conversation_query_indexes.sql) 新增部分索引 `idx_run_events_pi_entries`（与 `runs` 的 `idx_runs_session_created` 同属 `user_version = 7`），只收录 `entry_id IS NOT NULL` 的 Pi 上下文条目，用于启动 Run 读取上下文时跳过大量无 `entry_id` 的流式 delta 事件。
+
+本地直发在创建 Run 的同一事务写入内部 `session.run_submission`：`session_id`、`run_id` 均非空，`seq` 为空，`data_id` 为 `data.keyHash`，`data` 仅有键摘要和首次请求摘要 `requestHash`。通过 `idx_run_events_data_record` 定位，不进入 SSE。重启、编辑或继续后重试仍按首次正文、原序附件及其他提交字段校验，不追溯补写旧记录。不同于 `session_id IS NULL` 的 Session 创建绑定 `session.idempotency`，该回执随所属会话删除。
+
+本地队列 `session.input.*` 在 `data.attachmentIds` 保存唯一有序 ID 列表；首次请求摘要包含顺序，编辑、取消和送达不修改该摘要。正式用户消息的 `custom.host_message` 正文只保存有序公开 `attachments`，由 `message.committed` 引用，初始输入还由 `run.created.data.inputSourceRef` 引用。引导按各自消息投影，不追加到 `Run.attachments`，不向 `runs` 添加列。旧消息缺省附件视为空。队列送达与正式提交在同一事务交接，不复制文件。
 
 Web 在外部会话提交的 `session.input.*` 使用现有 `data` JSON 的可选 `webOrigin`，保存 `kind: "web"`、`operatorId` 和可选的 `targetInboxId`。送达后保留该来源，`run.created.data.inputRef` 指向本轮输入。选择同步时，成功完成事务在 `channel_outbox_messages` 登记 `web-final:<runId>`。`content_kind` 为 `web_final_text`，`content_ref` 指向本轮完成事件，`inbox_id` 指向同会话用于寻址的历史收件。该功能复用现有表和索引。
 
@@ -451,7 +456,13 @@ CREATE UNIQUE INDEX `run_approvals_tool_invocation_unique` ON `run_approvals` (`
 
 #### `attachments`
 
-企微未发布附件仍使用 `staging`，仅在 `metadata` JSON 临时保存 `channelStaging: true`。同事务发布 ready 时去掉此标记；维护清理被中断的批次，不单独发布其中一张。媒体 URL、密钥和原始帧不写入数据库。
+迁移 [Agent 0008](../apps/gateway/drizzle/agent/0008_attachment_lookup.sql) 将 Agent 库 `user_version` 升至 9，仅新增四个非唯一索引，不增表、不重写或淘汰既有附件。建索引时读取存量行；后续暂存查询使用未就绪部分索引，独立资源列表按会话、状态与 `(created_at, id)` 定位，上传按会话和幂等键摘要定向查询，图片归档按会话、内容摘要及 MIME 在已就绪图片中查重。JSON 表达式索引在 SQL 中保留表达式，不能把它当成带引号的列名。
+
+- 对话副本按 `metadata.kind` 区分图片（`img_`）和文件（`fil_`），保存在 `sessions/<sessionId>/attachments/`。新本地副本以 `chatCopy: true` 区分，暂存写完标记 `uploadComplete`，首次受理同事务移除该标记并转 `ready`。聊天文件的上传来源、幂等摘要和存储键不进入公开消息。未受理暂存不能下载或供工具读取，1 小时后可回收。
+- 沙盒消息数据文件在现有 JSON 中另标 `sandboxChat: true`；正式用户消息提交、引导送达或编辑在同一业务事务设置 `sandboxDelivered: 1`。仅 `ready` 且正式送达的沙盒数据文件可列入会话文件并链接为只读 `/attachments`；撤销最后一个正式引用即移除可见标记。`sandbox/.message-files/` 是可重建的硬链接投影，不备份，不改变消息清单、文件字节、表结构或迁移版本。
+- 取消或编辑时只核对被移除的 ID：仍被正式用户消息、有效队列、可重试失败、Pi 恢复清单或工具结果引用的副本保留。没有依赖的聊天副本转 `deleting`，提交后由有界维护任务避开在途操作异步删除；失败可重试、重启可继续。旧附件、独立资源、工具产物不按聊天引用删除。企微入站仍用 `channelStaging: true` 标记未发布图片，整批受理；媒体 URL、密钥和原始帧不落库。
+- 独立上传、MCP 数据集与 Python 报告使用 `fil_` 且无 `chatCopy`。暂存目录 `sessions/<sessionId>/sandbox/.staging/` 不备份、不挂载，`txStaging: true` 只在明确提交时移除。同盘硬链接独占发布到 `sandbox/files/`，该独立资源目录只读挂载为 `/inputs`。工具批次与工具结果同事务发布，保存点失败撤销本批链接，启动核对未完成暂存。回收解释器不清理已保存文件。
+- 不保存会话累计额度。写入先核对实际卷空间，磁盘或系统配额不足时撤销未完成发布，已成功提交的资源不变。单件及单次限制见[对话附件与会话文件](./reference/http/attachments.md)。
 
 ```sql
 CREATE TABLE `attachments` (
@@ -467,6 +478,11 @@ CREATE TABLE `attachments` (
 CREATE INDEX `idx_attachments_session` ON `attachments` (`session_id`);
 
 CREATE INDEX `idx_attachments_maintenance` ON `attachments` (`created_at`,`id`);
+
+CREATE INDEX `idx_attachments_pending` ON `attachments` (`session_id`,`created_at`,`id`) WHERE state <> 'ready';
+CREATE INDEX `idx_attachments_files` ON `attachments` (`session_id`,`state`,`created_at`,`id`) WHERE id GLOB 'fil_*' AND json_extract(metadata, '$.chatCopy') IS NULL;
+CREATE INDEX `idx_attachments_upload` ON `attachments` (`session_id`, json_extract(metadata, '$.idempotencyKeyHash'));
+CREATE INDEX `idx_attachments_image_digest` ON `attachments` (`session_id`, json_extract(metadata, '$.sha256'), json_extract(metadata, '$.mimeType'), `created_at`, `id`) WHERE state = 'ready' AND json_extract(metadata, '$.kind') = 'image';
 ```
 
 #### 渠道收件发件与序号

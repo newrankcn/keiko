@@ -11,7 +11,11 @@ import { parseIfMatch, parsePositiveVersion, setEntityTag } from '../concurrency
 /** 注册 MCP 管理端点；显式启用时单独挂载 HTTPS 回跳，回跳不继承管理权限或返回管理数据。 */
 export function registerMcpRoutes(app: FastifyInstance, service: McpServerService, writesAllowed: () => boolean): void {
   const manage = { config: { requiredPermission: 'mcp:manage' as const } }
-  app.get('/v1/mcp/servers', { config: { authenticatedOnly: true } }, async () => ({ servers: await service.listServers() }))
+  app.get<{ Querystring: { directOnly?: string } }>('/v1/mcp/servers', { config: { authenticatedOnly: true } }, async (request) => {
+    const { directOnly } = request.query
+    if (directOnly !== undefined && directOnly !== 'true' && directOnly !== 'false') throw invalidArguments('directOnly 必须为 true 或 false')
+    return { servers: await service.listServers(directOnly === 'true') }
+  })
 
   app.post('/v1/mcp/reload', manage, async () => service.reloadServers())
 

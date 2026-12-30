@@ -29,7 +29,11 @@ export interface SteerQueuedInput extends G.SteerSessionInputRequest { inputRef:
 export type AnswerQuestionInput = D.ResolveQuestionInput & { runId: string; questionId: string }
 /** 二进制独立计量，不转换为公开 JSON 数组或 Base64 参数。 */
 export interface BinaryContent { bytes: Uint8Array; mimeType: string; fileName?: string }
-export interface ImageUploadInput { fileName: string; mimeType: string; bytes: Uint8Array }
+/** 旧图片上传类型保留为别名，返回值仍须按 kind 收窄。 */
+export type ImageUploadInput = AttachmentUploadInput
+/** 名称与 MIME 仅作提示，最终类型由宿主检查二进制。 */
+export interface AttachmentUploadInput { fileName: string; mimeType: string; bytes: Uint8Array }
+export interface SessionFileUploadInput { fileName: string; mimeType: string; bytes: Uint8Array }
 export type ImageLimits = typeof D.CHAT_IMAGE_LIMITS
 export interface ProjectQuery { agentId?: string }
 export interface WorktreeTarget { path: string }
@@ -66,6 +70,10 @@ export interface GatewayStatusSummary {
   readonly version: string
   /** Gateway 进程的生命周期状态。 */
   readonly state: G.GatewayState
+  /** Gateway 所在操作系统平台。 */
+  readonly platform?: D.SandboxPlatform
+  /** 实例级本地沙盒能力摘要。 */
+  readonly sandbox?: D.SandboxCapabilitySummary
 }
 
 /** 内置业务 API 使用确定的输入和结果，传输路径与认证材料不属于作者契约。 */
@@ -115,6 +123,12 @@ export interface ExtensionBusinessApi {
     getConversation(sessionId: string, input: ConversationQuery, options?: RequestOptions): Promise<G.ConversationSnapshot>
     /** 基础只读；精确字符串记录 ID 游标 */
     listMessages(sessionId: string, input: MessageQuery, options?: RequestOptions): Promise<ListResult<G.SessionMessageView>>
+    /** 基础只读；列出本会话已提交的通用/沙盒文件附件 */
+    listFiles(sessionId: string, options?: RequestOptions): Promise<ListResult<D.FileAttachment>>
+    /** 基础只读；有界分页读取，与全量接口分开。 */
+    listFilePage(sessionId: string, query: D.SessionFileQuery, options?: RequestOptions): Promise<D.SessionFilePage>
+    /** chat:write；向本会话上传通用/沙盒数据文件（受 IPC 二进制输入上限约束） */
+    uploadFile(sessionId: string, input: SessionFileUploadInput, options: IdempotentOptions): Promise<D.FileAttachment>
     inputs: {
       /** 基础只读；完整队列快照 */
       get(sessionId: string, options?: RequestOptions): Promise<D.SessionInputSnapshot>
@@ -155,7 +169,7 @@ export interface ExtensionBusinessApi {
                resolve(approvalId: string, input: D.ApprovalDecision, options?: RequestOptions): Promise<D.Approval> }
   questions: { /** chat:write；runId、questionId、答案或显式 skip */
                answer(input: AnswerQuestionInput, options?: RequestOptions): Promise<D.RunQuestion> }
-  /** 计划和图片沿用所属 Session 的资源与生命周期校验。 */
+  /** 计划和附件沿用所属 Session 的资源与生命周期校验。 */
   plans: {
     /** 基础只读；会话计划目录 */
     list(sessionId: string, options?: RequestOptions): Promise<ListResult<D.SessionPlanSummary>>
@@ -165,10 +179,10 @@ export interface ExtensionBusinessApi {
     download(sessionId: string, planId: string, options?: RequestOptions): Promise<BinaryContent>
   }
   attachments: {
-    /** 基础只读；张数、字节、像素、格式 */
-    getLimits(options?: RequestOptions): Promise<ImageLimits>
+    /** 基础只读；保留旧图片视图，attachmentLimits 为统一限制 */
+    getLimits(options?: RequestOptions): Promise<ImageLimits & { attachmentLimits: typeof D.CHAT_ATTACHMENT_LIMITS }>
     /** chat:write；二进制独立传输预算 */
-    upload(sessionId: string, input: ImageUploadInput, options?: RequestOptions): Promise<D.ImageAttachment>
+    upload(sessionId: string, input: AttachmentUploadInput, options?: RequestOptions): Promise<D.ChatAttachment>
     /** 基础只读；按 Session 鉴权读取 */
     get(sessionId: string, attachmentId: string, options?: RequestOptions): Promise<BinaryContent>
   }

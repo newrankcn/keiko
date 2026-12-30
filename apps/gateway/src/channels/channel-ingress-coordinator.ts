@@ -4,7 +4,7 @@ import { CHAT_IMAGE_LIMITS, isStandaloneSessionControlInput, type AcceptChannelI
 import type { AgentStoreManager } from '../infrastructure/database/agent-store-manager.js'
 import type { StorageCoordinator } from '../infrastructure/database/storage-coordinator.js'
 import type { StorageFacade } from '../infrastructure/database/storage-facade.js'
-import type { ImageAttachmentService } from '../infrastructure/image-attachment-service.js'
+import type { ChatAttachmentService } from '../infrastructure/chat-attachment-service.js'
 import { AgentChannelStore } from './agent-channel-store.js'
 
 const MAX_CONCURRENT_CHANNEL_IMAGE_BATCHES = 2
@@ -15,7 +15,7 @@ export class ChannelIngressCoordinator {
 
   constructor(private readonly manager: AgentStoreManager, private readonly storage: StorageFacade,
     private readonly admission: StorageCoordinator, private readonly images?: {
-      attachments: Pick<ImageAttachmentService, 'prepareChannelImages'>
+      attachments: Pick<ChatAttachmentService, 'prepareChannelImages'>
       modelError(agentId: string, sessionModelId?: string | null): ImageInputModelError | undefined
     }) {}
 

@@ -1,4 +1,5 @@
 import { assertSessionRecord, parseSessionExecutionSettings } from '@keiko/protocol'
+import { attachmentStorageError } from '../attachment-space.js'
 import { resourceVersionConflict } from '../../transport/http/concurrency.js'
 import type { RunQuestion, QuestionItem, ResolveQuestionInput } from '@keiko/protocol'
 import type { HistoryBaseline, HistoryBatchInput, HistoryMessage, HistoryNewInput, HistoryPageInput } from '@keiko/protocol'
@@ -115,6 +116,12 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   }
   private directoryAdmission: (path: string) => void = () => undefined
   private agentAdmission: (agentId: string) => void = () => undefined
+  private sandboxRunAdmission?: (session: Session) => void
+  private discardToolFiles?: import('@keiko/protocol').SandboxFileStorePort['discardStagedFiles']
+  private toolResultFileCommitter?: (
+    session: Pick<Session, 'id' | 'agentId'>,
+    stagedFileIds: readonly string[],
+  ) => readonly import('@keiko/protocol').FileAttachment[]
 
   /** 宿主注入当前 Agent 名单检查；新引用必须在统一准入内复核，历史读取不受影响。 */
   installAgentAdmission(validate: (agentId: string) => void): void { this.agentAdmission = validate }
@@ -137,6 +144,20 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   /** 工作树删除先关闭新引用；所有目录持久化在同一存储准入内复核。 */
   installDirectoryAdmission(validate: (path: string) => void): void {
     this.directoryAdmission = validate
+  }
+
+  /** 沙盒执行准入校验：在新建与重开 Run 时核对会话执行模式、当前 Agent 配置与平台能力。 */
+  installSandboxRunAdmission(validate: (session: Session) => void): void {
+    this.sandboxRunAdmission = validate
+  }
+
+  /** 沙盒暂存文件同事务提交钩子：在工具结果写入 Agent SQLite 事务内同步发布文件。 */
+  installToolResultFileCommitter(
+    commit: (session: Pick<Session, 'id' | 'agentId'>, stagedFileIds: readonly string[]) => readonly import('@keiko/protocol').FileAttachment[],
+    discard?: import('@keiko/protocol').SandboxFileStorePort['discardStagedFiles'],
+  ): void {
+    this.toolResultFileCommitter = commit
+    this.discardToolFiles = discard
   }
   private channelRunAdmission?: (
     params: { run: Run; userMessage: Message },
@@ -494,6 +515,11 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       }
       const routed = bound ?? await agent.getSessionByKey(normalized.sessionKey)
       if (routed) {
+        if ((routed.executionMode ?? 'host') !== (normalized.executionMode ?? 'host')) {
+          throw Object.assign(new Error('SessionKey is already bound to another executionMode'), {
+            code: 'SANDBOX_EXECUTION_MODE_MISMATCH',
+          })
+        }
         if (params.projectSpecified !== false && routed.projectId !== normalized.projectId) {
           throw Object.assign(new Error('SessionKey is already bound to another project'), { code: 'SESSION_PROJECT_CONFLICT' })
         }
@@ -586,12 +612,18 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
         }
       }
       if (input.workDirectory !== undefined) {
+        if ((existing.executionMode ?? 'host') === 'sandbox') {
+          throw Object.assign(new Error('沙盒会话不支持修改宿主工作目录'), { code: 'INVALID_ARGUMENTS' })
+        }
         if (parseSessionKey(existing.sessionKey).kind !== 'local') {
           throw Object.assign(new Error('Only local Sessions can change directories'), { code: 'INVALID_ARGUMENTS' })
         }
         const candidate = { ...existing, ...input, workDirectory: input.workDirectory }
         await this.assertSessionProject(candidate)
         input = { ...input, workDirectory: candidate.workDirectory ?? null }
+      }
+      if (input.mode !== undefined && input.mode !== 'normal' && (existing.executionMode ?? 'host') === 'sandbox') {
+        throw Object.assign(new Error('沙盒会话仅支持 normal 工作模式'), { code: 'INVALID_ARGUMENTS' })
       }
       if (input.modelId !== undefined && input.modelId !== (existing.modelId ?? null) && input.thinkingLevel === undefined) {
         input = { ...input, thinkingLevel: null }
@@ -806,6 +838,14 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     })
   }
 
+  /** 只查询目标会话所属的 Agent 库，绝不通过摘要跨会话查找。 */
+  findRunSubmission(sessionId: string, receipt: import('@keiko/protocol').RunSubmissionReceipt): Promise<Run | null> {
+    return this.coordinator.withAdmission(async () => {
+      const session = await this.assertSessionUsableWithinAdmission(sessionId)
+      return this.agent(session.agentId).findRunSubmission(sessionId, receipt)
+    })
+  }
+
   /** 统一准入核对实体归属与资源；Run、渠道绑定和事件留在本地事务。 */
   createRunAtomic(params: Parameters<SessionStore['createRunAtomic']>[0]): Promise<Run> {
     return this.coordinator.withAdmission(async () => {
@@ -816,6 +856,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
         throw consistencyError('Run Session is missing or belongs to another Agent')
       }
       await agent.assertSessionUsable(session.id)
+      this.sandboxRunAdmission?.(session)
       if (
         (params.userMessage ? params.run.planImplementation !== undefined || params.userMessage.runId !== params.run.id ||
           params.userMessage.sessionId !== params.run.sessionId || params.userMessage.role !== 'user'
@@ -851,7 +892,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       return agent.createRunAtomic(params, {
         mcp: true, channel: channelSource,
         onSessionTitle: (job) => this.sessionTitleJobs.set(job.sessionId, job),
-      })
+      }).catch((error) => { throw params.run.attachments?.length ? attachmentStorageError(error) : error })
     })
   }
 
@@ -863,6 +904,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       const run = await this.resolveRunState(params.runId)
       if (!run) throw Object.assign(new Error('Run not found'), { code: 'RUN_NOT_FOUND' })
       const session = await this.assertSessionUsableWithinAdmission(run.sessionId)
+      this.sandboxRunAdmission?.(session)
       const previous = await this.agent(run.agentId).getRunReopen(run.id)
       if (previous?.data.idempotencyKey !== params.input.idempotencyKey) {
         if (await this.isExecutorActive(session.id)) throw Object.assign(new Error('旧执行器尚未退出'), { code: 'WORKSPACE_BUSY' })
@@ -872,7 +914,9 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
         if (params.config.mcp && !this.mcpAdmission) throw consistencyError('MCP admission is unavailable')
         if (params.config.mcp) this.mcpAdmission!(params.config.mcp)
       }
-      return this.agent(run.agentId).reopenRunAtomic(params)
+      return this.agent(run.agentId).reopenRunAtomic(params).catch((error) => {
+        throw params.input.kind === 'edit' ? attachmentStorageError(error) : error
+      })
     })
   }
 
@@ -1238,6 +1282,7 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     }
     await this.agent(run.agentId)
       .saveMessageAtomic(message, event, options)
+      .catch((error) => { throw message.attachments?.length ? attachmentStorageError(error) : error })
   }
 
   async recordToolInvocation(
@@ -1265,14 +1310,25 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   async saveToolResultAtomic(params: Parameters<SessionStore['saveToolResultAtomic']>[0]): Promise<ToolResult> {
     const run = await this.resolveRunState(params.runId)
     if (!run) {
-      return params.taskGroupWrite
-        ? { ...params.result, status: 'failed', errorCode: 'TOOL_CANCELLED', output: 'TOOL_CANCELLED: Run is no longer executable' }
+      return params.taskGroupWrite || params.result.stagedFileIds?.length
+        ? { ...params.result, stagedFileIds: undefined, status: 'failed', errorCode: 'TOOL_CANCELLED', output: 'TOOL_CANCELLED: Run is no longer executable' }
         : params.result
     }
     if (params.toolMessage && params.toolMessage.sessionId !== run.sessionId) {
       throw consistencyError('Tool result message belongs to another Session')
     }
-    return this.agent(run.agentId).saveToolResultAtomic(params)
+    const staged = params.result.stagedFileIds
+    try {
+      return await this.agent(run.agentId).saveToolResultAtomic({
+        ...params,
+        ...(this.toolResultFileCommitter ? { commitStagedFiles: this.toolResultFileCommitter } : {}),
+      })
+    } catch (error) {
+      throw staged?.length ? attachmentStorageError(error) : error
+    } finally {
+      // 外层事务已结束；取消、失败和回滚的批次不能等到下次启动才释放暂存空间。
+      if (staged?.length) await this.discardToolFiles?.({ id: run.sessionId, agentId: run.agentId }, staged).catch(() => undefined)
+    }
   }
 
   getCurrentTaskGroup(sessionId: string): ReturnType<SessionStore['getCurrentTaskGroup']> {
@@ -1537,12 +1593,27 @@ function normalizeSessionCandidate(session: Session): Session {
   if (parseSessionKey(sessionKey).agentId !== agentId) {
     throw consistencyError('SessionKey belongs to another Agent')
   }
+  const executionMode = session.executionMode ?? 'host'
+  if (executionMode !== 'host' && executionMode !== 'sandbox') {
+    throw Object.assign(new Error('Invalid Session executionMode'), { code: 'INVALID_ARGUMENTS' })
+  }
   const projectId = session.projectId ?? null
   const sessionKind = parseSessionKey(sessionKey).kind
+  if (executionMode === 'sandbox') {
+    if (sessionKind !== 'local') {
+      throw Object.assign(new Error('Sandbox Sessions must be local Sessions'), { code: 'INVALID_ARGUMENTS' })
+    }
+    if (projectId !== null || session.workDirectory != null) {
+      throw Object.assign(new Error('Sandbox Sessions cannot bind a project or host directory'), { code: 'INVALID_ARGUMENTS' })
+    }
+    if (session.mode !== 'normal') {
+      throw Object.assign(new Error('Sandbox Sessions only support normal mode'), { code: 'INVALID_ARGUMENTS' })
+    }
+  }
   if (projectId !== null && (typeof projectId !== 'string' || !projectId.trim() || (sessionKind !== 'local' && sessionKind !== 'automation'))) {
     throw Object.assign(new Error('Only local or automation Sessions can be associated with a project'), { code: 'INVALID_ARGUMENTS' })
   }
-  return { ...session, agentId, sessionKey, projectId }
+  return { ...session, agentId, sessionKey, executionMode, projectId }
 }
 
 function idConflict(message: string): KeikoStorageError {

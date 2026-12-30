@@ -26,6 +26,8 @@ export interface RightSidebarProps {
   fileManagerUnavailableReason?: 'no-permission' | 'no-root'
   gitAvailable: boolean
   browserAvailable?: boolean
+  /** 沙盒不在新建标签页提供宿主资源入口。 */
+  hideWorkspacePages?: boolean
   gitDirectory: string | null
   gitRootCount?: number
   sessionId: string | null
@@ -53,6 +55,7 @@ export function RightSidebar({
   fileManagerUnavailableReason,
   gitAvailable,
   browserAvailable,
+  hideWorkspacePages,
   gitDirectory,
   gitRootCount,
   sessionId,
@@ -123,6 +126,7 @@ export function RightSidebar({
             fileManagerUnavailableReason={fileManagerUnavailableReason}
             gitAvailable={gitAvailable}
             browserAvailable={browserAvailable}
+            hideWorkspacePages={hideWorkspacePages}
             extensions={extensions}
             onSelectPage={onSelectPage}
           />
@@ -149,6 +153,7 @@ export function RightSidebar({
                     fileManagerUnavailableReason={fileManagerUnavailableReason}
                     gitAvailable={gitAvailable}
                     browserAvailable={browserAvailable}
+                    hideWorkspacePages={hideWorkspacePages}
                     extensions={extensions}
                     onSelectPage={onSelectPage}
                   />

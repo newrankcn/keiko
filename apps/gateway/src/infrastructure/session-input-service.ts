@@ -1,5 +1,5 @@
 import {
-  canSyncWebReply, conversationRecordId, editCommandSpans, parseSessionKey,
+  canSyncWebReply, conversationRecordId, parseImageAttachmentIds, type ChatAttachmentPort, editCommandSpans, parseSessionKey,
   type ChannelMessageStore,
   type ClaimedSessionInput,
   type ConversationContentPort, type Session, type SessionInputRuntimePort,
@@ -9,6 +9,7 @@ import {
 import type { AgentStoreManager } from './database/agent-store-manager.js'
 import type { StorageFacade } from './database/storage-facade.js'
 import type { StorageCoordinator } from './database/storage-coordinator.js'
+import { attachmentStorageError } from './attachment-space.js'
 import { SqliteSessionInputs } from './database/sqlite-session-inputs.js'
 import { isSharedChannelSession } from './database/sqlite-session-controls.js'
 import { isSessionInputControl } from './session-input-debounce.js'
@@ -42,7 +43,8 @@ export class SessionInputService implements SessionInputRuntimePort {
     private readonly runtime: () => TaskRuntime,
     private readonly isRunActive: (sessionId: string) => boolean,
     private readonly onError: (error: unknown) => void,
-    private readonly channelMessages?: Pick<ChannelMessageStore, 'failBeforeRun' | 'webReplyTargets'>) {}
+    private readonly channelMessages?: Pick<ChannelMessageStore, 'failBeforeRun' | 'webReplyTargets'>,
+    private readonly attachments?: ChatAttachmentPort) {}
 
   /** 启动恢复先回收进程外的未送达认领，不创建新 Run。 */
   async recover(): Promise<void> {
@@ -119,6 +121,12 @@ export class SessionInputService implements SessionInputRuntimePort {
   /** 外部会话由 HTTP 入口传入已认证的来源，目标复核与入队共享写事务。 */
   async submit(sessionId: string, input: SubmitSessionInput, key: string, web?: WebInputOrigin): Promise<string> {
     if (this.closing) throw busy('服务正在关闭')
+    if (input.attachmentIds?.length) {
+      const previous = await this.withSession(sessionId, (session, repository) =>
+        repository.hasSubmission(sessionId, key, parseSessionKey(session.sessionKey).kind === 'local' ? undefined : web?.operatorId),
+      false, !!web, undefined, true)
+      if (!previous) await this.attachments?.resolve(sessionId, input.attachmentIds, true)
+    }
     const ref = await this.withSession(sessionId, (session, repository) => {
       const external = parseSessionKey(session.sessionKey).kind !== 'local'
       if (external) this.assertChannelWebInput(input, web)
@@ -132,12 +140,13 @@ export class SessionInputService implements SessionInputRuntimePort {
           }
         },
       })
-    }, true, !!web)
+    }, true, !!web).catch((error) => { throw input.attachmentIds?.length ? attachmentStorageError(error) : error })
     this.available(sessionId)
     return ref
   }
 
   async edit(sessionId: string, ref: string, revision: number, input: SubmitSessionInput, operatorId?: string): Promise<void> {
+    if (input.attachmentIds?.length) await this.attachments?.resolve(sessionId, input.attachmentIds, true)
     await this.withSession(sessionId, (session, repository) => {
       const origin = this.assertWebInput(session, repository, ref, operatorId)
       if (origin) {
@@ -145,7 +154,7 @@ export class SessionInputService implements SessionInputRuntimePort {
         this.assertChannelWebInput({ ...input, commandSpans }, origin)
       }
       repository.edit(session.id, ref, revision, input)
-    }, true, !!operatorId)
+    }, true, !!operatorId).catch((error) => { throw input.attachmentIds?.length ? attachmentStorageError(error) : error })
   }
 
   async cancel(sessionId: string, ref: string, revision: number, operatorId?: string): Promise<void> {
@@ -274,6 +283,7 @@ export class SessionInputService implements SessionInputRuntimePort {
 
   /** Web 续聊允许已上传的图片，不开放内容引用，也不把控制指令当作图文消息执行。 */
   private assertChannelWebInput(input: SubmitSessionInput, origin?: WebInputOrigin): void {
+    parseImageAttachmentIds(input.attachmentIds)
     if (input.references?.length) throw Object.assign(new Error('渠道会话暂不支持内容引用'), { code: 'INVALID_ARGUMENTS' })
     if (!canSyncWebReply(input.input, input.commandSpans)) {
       if (input.attachmentIds?.length) throw Object.assign(new Error('独立控制指令不能附带图片，请分开发送'), { code: 'INVALID_ARGUMENTS' })

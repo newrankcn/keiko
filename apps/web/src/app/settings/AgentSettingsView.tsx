@@ -1,14 +1,23 @@
 import { useEffect, useRef, useState } from 'react'
+import type { AgentExecutionMode, ResolvedAgentToolCapabilities } from '@keiko/protocol/domain'
 import type { AgentSummary, ModelProviderView } from '@keiko/protocol/gateway'
-import { Bot, FileText, FolderOpen, Loader2, Pencil, Plus, RefreshCw, Save, Search, Trash2 } from 'lucide-react'
+import { Bot, Box, FileText, FolderOpen, Loader2, Pencil, Plus, RefreshCw, Save, Search, Trash2, Wrench } from 'lucide-react'
 import { toast } from 'sonner'
-import { listModelProviders, updateAgentAccessMode, updateAgentModel } from '../../models/gateway/api.js'
+import { usePermission } from '../../features/auth/usePermission.js'
+import { listModelProviders, probeSandboxCapabilities, updateAgentAccessMode, updateAgentConfiguration, updateAgentModel } from '../../models/gateway/api.js'
+import { resolveSandboxSelectionState, useGatewayCapabilities } from '../../models/gateway/capabilities-store.js'
 import { getVersionConflictMessage, isVersionConflictError, notifyVersionConflict } from '../../models/gateway/version-conflict.js'
 import { VersionConflictBanner } from '../../ui/version-conflict-banner.js'
 import { AgentConfigurationDialog } from './AgentConfigurationDialog.js'
 import { AgentInstructionsDialog } from './AgentInstructionsDialog.js'
 import { AgentDeletionJobs } from './AgentDeletionJobs.js'
 import { AgentDeletionDialog } from './AgentDeletionDialog.js'
+import {
+  AgentToolCapabilitiesChecklist,
+  ExecutionModeRadioGroup,
+  areToolCapabilitiesEqual,
+  toResolvedToolCapabilities,
+} from './AgentExecutionModeControls.js'
 import { Badge } from '../../ui/badge.js'
 import { Button } from '../../ui/button.js'
 import { EmptyState } from '../../ui/empty-state.js'
@@ -26,7 +35,9 @@ export interface AgentSettingsViewProps {
   onAgentDeleted: (agentId: string) => void
 }
 
-type AgentDraft = Partial<Pick<AgentSummary, 'modelId' | 'accessMode'>>
+type AgentDraft = Partial<Pick<AgentSummary, 'modelId' | 'accessMode' | 'executionMode'>> & {
+  toolCapabilities?: ResolvedAgentToolCapabilities
+}
 
 /** 在线管理智能体资料、名单、模型及访问模式，刷新和切换选择均保留未保存草稿。 */
 export function AgentSettingsView({
@@ -39,7 +50,17 @@ export function AgentSettingsView({
   const [modelsLoading, setModelsLoading] = useState(true)
   const [modelsError, setModelsError] = useState('')
   const [modelsReload, setModelsReload] = useState(0)
-  const [pending, setPending] = useState<'model' | 'access' | null>(null)
+  const [pending, setPending] = useState<'model' | 'access' | 'executionMode' | 'toolCapabilities' | null>(null)
+  const [reprobingSandbox, setReprobingSandbox] = useState(false)
+  const canManageSystem = usePermission('system:manage')
+  const gatewayCapabilities = useGatewayCapabilities()
+  const sandboxState = resolveSandboxSelectionState(gatewayCapabilities)
+  const canReprobeSandbox = Boolean(
+    canManageSystem &&
+    gatewayCapabilities.sandboxDeclared &&
+    gatewayCapabilities.sandbox?.platform === 'linux' &&
+    gatewayCapabilities.sandbox?.status === 'probe_failed',
+  )
   const [editor, setEditor] = useState<{ mode: 'create' } | { mode: 'edit'; agentId: string } | null>(null)
   const [instructionsTarget, setInstructionsTarget] = useState<AgentSummary | null>(null)
   const [deletionRevision, setDeletionRevision] = useState(0)
@@ -81,17 +102,45 @@ export function AgentSettingsView({
     ?? filteredAgents[0]
   const modelId = agent ? drafts[agent.id]?.modelId ?? agent.modelId : ''
   const accessMode = agent ? drafts[agent.id]?.accessMode ?? agent.accessMode : 'auto'
+  const persistedExecutionMode: AgentExecutionMode = agent?.executionMode ?? 'host'
+  const executionMode: AgentExecutionMode = agent ? drafts[agent.id]?.executionMode ?? persistedExecutionMode : 'host'
+  const persistedTools = toResolvedToolCapabilities(persistedExecutionMode, agent?.toolCapabilities)
+  const toolCapabilities = agent ? drafts[agent.id]?.toolCapabilities ?? persistedTools : persistedTools
   const enabledProviders = providers.filter((provider) => provider.enabled && provider.models.some((model) => model.enabled))
   const modelAvailable = enabledProviders.some((provider) =>
     provider.models.some((model) => model.enabled && `${provider.id}/${model.id}` === modelId),
   )
   const modelDirty = !!agent && modelId !== agent.modelId
   const accessDirty = !!agent && accessMode !== agent.accessMode
+  const executionModeDirty = !!agent && executionMode !== persistedExecutionMode
+  const executionModeBlocked = executionMode === 'sandbox' && !sandboxState.selectable
+  const toolsDirty = !!agent && !areToolCapabilitiesEqual(toolCapabilities, persistedTools)
+
+  const handleReprobeSandbox = async () => {
+    if (reprobingSandbox) return
+    setReprobingSandbox(true)
+    try {
+      const next = await probeSandboxCapabilities()
+      onRefresh()
+      if (next.available) {
+        toast.success('本地沙盒隔离自检已通过，现可切换或使用沙盒模式')
+      } else {
+        toast.warning(next.message || '本地沙盒隔离自检仍未通过，请按提示排查环境')
+      }
+    } catch (failure) {
+      toast.error(`重新自检失败：${failure instanceof Error ? failure.message : String(failure)}`)
+    } finally {
+      if (mounted.current) setReprobingSandbox(false)
+    }
+  }
 
   /** 成功后才回填共享摘要；保存失败保留草稿，不自动重试可能已提交的修改。 */
-  const save = async (field: 'model' | 'access') => {
+  const save = async (field: 'model' | 'access' | 'executionMode' | 'toolCapabilities') => {
     if (!agent || saving.current) return
-    if (field === 'model' ? !modelDirty || !modelAvailable || modelsLoading || !!modelsError : !accessDirty) return
+    if (field === 'model' && (!modelDirty || !modelAvailable || modelsLoading || !!modelsError)) return
+    if (field === 'access' && !accessDirty) return
+    if (field === 'executionMode' && (!executionModeDirty || executionModeBlocked)) return
+    if (field === 'toolCapabilities' && !toolsDirty) return
     const targetId = agent.id
     saving.current = true
     setPending(field)
@@ -99,15 +148,29 @@ export function AgentSettingsView({
     try {
       const updated = field === 'model'
         ? await updateAgentModel(targetId, modelId, agent.revision)
-        : await updateAgentAccessMode(targetId, accessMode, agent.revision)
+        : field === 'access'
+          ? await updateAgentAccessMode(targetId, accessMode, agent.revision)
+          : field === 'executionMode'
+            ? await updateAgentConfiguration(targetId, { executionMode }, agent.revision)
+            : await updateAgentConfiguration(targetId, { toolCapabilities }, agent.revision)
       onAgentUpdated(updated)
       if (!mounted.current) return
       setDrafts((current) => {
         const draft = { ...current[targetId] }
-        delete draft[field === 'model' ? 'modelId' : 'accessMode']
+        delete draft[
+          field === 'model' ? 'modelId'
+            : field === 'access' ? 'accessMode'
+              : field === 'executionMode' ? 'executionMode'
+                : 'toolCapabilities'
+        ]
         return { ...current, [targetId]: draft }
       })
-      toast.success(field === 'model' ? '默认模型已保存，后续新任务生效' : '访问模式已保存，该智能体后续新任务生效')
+      toast.success(
+        field === 'model' ? '默认模型已保存，后续新任务生效'
+          : field === 'access' ? '访问模式已保存，该智能体后续新任务生效'
+            : field === 'executionMode' ? '执行模式已保存，后续新会话将按新模式创建'
+              : '可用工具配置已保存，后续新任务生效',
+      )
     } catch (failure) {
       if (!mounted.current) return
       const detail = failure as Error & { code?: string }
@@ -131,7 +194,9 @@ export function AgentSettingsView({
           ? '该智能体的模型由宿主管理，请在宿主配置中修改。'
           : detail.code === 'AGENT_ACCESS_MODE_MANAGED_EXTERNALLY'
             ? '该智能体的访问模式由宿主管理，请在宿主配置中修改。'
-            : detail.message
+            : detail.code === 'AGENT_CONFIGURATION_MANAGED_EXTERNALLY'
+              ? '该智能体的配置由宿主管理，请在宿主配置中修改。'
+              : detail.message
         setSaveError({ agentId: targetId, message })
         toast.error(`保存失败：${message}`)
       }
@@ -175,6 +240,15 @@ export function AgentSettingsView({
               <span className="flex items-center gap-2">
                 <Bot className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{item.name ?? item.id}</span>
+                {item.executionMode === 'sandbox' && (
+                  <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
+                    item.executionModeAvailable === false || !sandboxState.selectable
+                      ? 'bg-warning-muted text-warning'
+                      : 'bg-primary/10 text-primary'
+                  }`}>
+                    {item.executionModeAvailable === false || !sandboxState.selectable ? '沙盒（不可用）' : '沙盒'}
+                  </span>
+                )}
                 {item.id === defaultAgentId && <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">默认</span>}
               </span>
               <span className="mt-1 block truncate pl-6 font-mono text-[11px] text-muted-foreground">{item.id}</span>
@@ -199,6 +273,11 @@ export function AgentSettingsView({
               <h2 className="truncate text-base font-semibold">{agent.name ?? agent.id}</h2>
               <p className="mt-1 font-mono text-xs text-muted-foreground">{agent.id}</p>
             </div>
+            {persistedExecutionMode === 'sandbox' && (
+              <Badge variant={agent.executionModeAvailable === false || !sandboxState.selectable ? 'warning' : 'secondary'}>
+                {agent.executionModeAvailable === false || !sandboxState.selectable ? '沙盒（不可用）' : '沙盒执行'}
+              </Badge>
+            )}
             {agent.id === defaultAgentId && <Badge variant="secondary">默认智能体</Badge>}
             <Button type="button" variant="outline" size="sm" disabled={!!pending} onClick={() => setEditor({ mode: 'edit', agentId: agent.id })} className="shrink-0 gap-1.5">
               <Pencil className="h-3.5 w-3.5" />编辑资料
@@ -217,11 +296,52 @@ export function AgentSettingsView({
                   onRefresh()
                 }} />
                 : <p role="alert" className="rounded-lg border border-destructive/20 bg-destructive/5 px-4 py-3 text-xs leading-5 text-destructive">保存失败：{saveError.message}</p>)}
-              <section className="space-y-3 rounded-lg border border-border bg-card p-5" aria-labelledby="agent-directory-title">
-                <h3 id="agent-directory-title" className="flex items-center gap-2 text-sm font-semibold"><FolderOpen className="h-4 w-4 text-muted-foreground" />默认工作目录</h3>
-                <p className="break-all rounded-md bg-secondary/60 px-3 py-2 font-mono text-xs leading-5">{agent.workspace ?? '未配置默认工作目录'}</p>
-                <p className="text-xs leading-5 text-muted-foreground">新任务默认使用此目录，项目或任务中选择的目录可覆盖它。</p>
+              <section className="space-y-4 rounded-lg border border-border bg-card p-5" aria-labelledby="agent-execution-mode-title">
+                <h3 id="agent-execution-mode-title" className="flex items-center gap-2 text-sm font-semibold">
+                  <Box className="h-4 w-4 text-muted-foreground" />执行模式
+                </h3>
+                <ExecutionModeRadioGroup
+                  name={`agent-execution-mode-${agent.id}`}
+                  value={executionMode}
+                  persistedMode={persistedExecutionMode}
+                  sandboxState={sandboxState}
+                  disabled={!!pending}
+                  onChange={(nextMode) =>
+                    setDrafts((current) => ({ ...current, [agent.id]: { ...current[agent.id], executionMode: nextMode } }))
+                  }
+                  onReprobe={canReprobeSandbox ? () => { void handleReprobeSandbox() } : undefined}
+                  reprobing={reprobingSandbox}
+                />
+                <p className="text-xs leading-5 text-muted-foreground">
+                  切换执行模式仅决定后续新会话的运行环境。存在运行中任务、已绑定渠道或关联自动化时禁止切换；历史会话保留原环境，不会自动降级为本机。
+                </p>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs text-muted-foreground">
+                    {executionModeDirty
+                      ? '有未保存的执行模式修改'
+                      : `当前模式：${persistedExecutionMode === 'sandbox' ? (sandboxState.selectable ? '沙盒' : '沙盒（不可用）') : '本机'}`}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={!executionModeDirty || executionModeBlocked || !!pending}
+                    onClick={() => { void save('executionMode') }}
+                    className="shrink-0 gap-1.5"
+                  >
+                    {pending === 'executionMode' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                    保存执行模式
+                  </Button>
+                </div>
               </section>
+
+              {persistedExecutionMode !== 'sandbox' && (
+                <section className="space-y-3 rounded-lg border border-border bg-card p-5" aria-labelledby="agent-directory-title">
+                  <h3 id="agent-directory-title" className="flex items-center gap-2 text-sm font-semibold"><FolderOpen className="h-4 w-4 text-muted-foreground" />默认工作目录</h3>
+                  <p className="break-all rounded-md bg-secondary/60 px-3 py-2 font-mono text-xs leading-5">{agent.workspace ?? '未配置默认工作目录'}</p>
+                  <p className="text-xs leading-5 text-muted-foreground">新任务默认使用此目录，项目或任务中选择的目录可覆盖它。</p>
+                </section>
+              )}
 
               <section className="space-y-3 rounded-lg border border-border bg-card p-5" aria-labelledby="agent-instructions-title">
                 <div className="flex items-center justify-between gap-3">
@@ -290,6 +410,36 @@ export function AgentSettingsView({
                   </Button>
                 </div>
               </section>
+
+              <section className="space-y-4 rounded-lg border border-border bg-card p-5" aria-labelledby="agent-tools-title">
+                <h3 id="agent-tools-title" className="flex items-center gap-2 text-sm font-semibold">
+                  <Wrench className="h-4 w-4 text-muted-foreground" />可用工具
+                </h3>
+                <AgentToolCapabilitiesChecklist
+                  executionMode={persistedExecutionMode}
+                  value={toolCapabilities}
+                  disabled={!!pending}
+                  onChange={(next) =>
+                    setDrafts((current) => ({ ...current, [agent.id]: { ...current[agent.id], toolCapabilities: next } }))
+                  }
+                />
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs text-muted-foreground">
+                    {toolsDirty ? '有未保存的工具能力修改' : '当前已同步至服务端配置'}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={!toolsDirty || !!pending}
+                    onClick={() => { void save('toolCapabilities') }}
+                    className="shrink-0 gap-1.5"
+                  >
+                    {pending === 'toolCapabilities' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                    保存工具配置
+                  </Button>
+                </div>
+              </section>
             </div>
           </div>
         </> : <EmptyState icon={Bot} title={loading ? '正在加载智能体' : error ? '暂时无法加载智能体' : agents.length ? '没有匹配的智能体' : '暂无可管理的智能体'}
@@ -298,6 +448,7 @@ export function AgentSettingsView({
       </section>
       {editor && <AgentConfigurationDialog editor={editor} agents={agents} providers={providers} modelsLoading={modelsLoading} modelsError={modelsError}
         onReloadModels={() => setModelsReload((value) => value + 1)} onClose={() => setEditor(null)}
+        onSandboxProbed={onRefresh}
         onSaved={(updated) => {
           onAgentUpdated(updated)
           if (!mounted.current) return

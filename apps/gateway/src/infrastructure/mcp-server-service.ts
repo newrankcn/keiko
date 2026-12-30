@@ -43,6 +43,8 @@ export interface McpManagementRuntime {
     warnings: readonly string[]
   }>
   retire(serverId: string): Promise<void>
+  /** 读取现有目录中支持原生直调的服务，不连接远端。 */
+  listDirectServerIds?(): Promise<ReadonlySet<string>>
   getConnectionStatus?(serverId: string): 'disconnected' | 'connected'
   startOAuthSignIn?(server: McpServer, oauthClientSecret?: string, publicRedirectUrl?: string): Promise<{ kind: 'authorized' | 'redirect'; flow?: McpOAuthFlowView }>
   completeGatewayOAuthSignIn?(serverId: string, requestTarget: string): Promise<boolean>
@@ -112,9 +114,12 @@ export class McpServerService {
     }
   }
 
-  /** 返回不含凭据正文的当前进程管理视图。 */
-  async listServers(): Promise<McpServerView[]> {
-    return Promise.all((await this.registry.listServers()).map((server) => this.toView(server)))
+  /** 返回不含凭据正文的摘要；沙盒候选必须有当前可直调的工具。 */
+  async listServers(directOnly = false): Promise<McpServerView[]> {
+    const direct = directOnly ? await this.runtime?.listDirectServerIds?.() : undefined
+    const servers = (await this.registry.listServers()).filter((server) => !directOnly ||
+      server.enabled && server.catalogStatus === 'fresh' && direct?.has(server.id) === true)
+    return Promise.all(servers.map((server) => this.toView(server)))
   }
 
   /** 查询已加载的 Server 与本次进程的工具目录，不读取凭据正文到响应。 */

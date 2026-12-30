@@ -4,7 +4,7 @@
 
 本文普通 JSON 响应统一为 `code / data / msg`，成功 `code = 0`。下方响应对象与历史字段说明均指 `data` 内部；[公共对象字段](./schemas.md)与[数字错误码](./errors.md)可直接跳转查阅。
 
-MCP Server 静态配置和静态凭据统一保存在 `<dataRoot>/mcp.json`，Streamable HTTP Server 的 OAuth 2.1 运行态（`access_token`、`refresh_token`、DCR 客户端信息与元数据发现缓存）独立保存在 `<dataRoot>/config/mcp-oauth.json`。Gateway 启动时加载文件到内存，并为已启用 Server 重新发现 Tool Catalog，不再维护 SQLite 配置镜像或工具目录表；手工编辑文件后可通过 `POST /v1/mcp/reload` 显式重载（运行中不监视文件）。MCP 依赖在每次新建或恢复执行时装配到内存，不持久化为 Run 配置快照。调用状态、审批与结果引用保存在各 Agent SQLite，工具参数、完整结果及 Pi 执行上下文保存在 Session JSONL。API 永不返回凭据、Client Secret 或 OAuth Token 明文。文件和父目录在 POSIX 平台分别保持 `0600` 和 `0700`。
+MCP Server 静态配置和静态凭据统一保存在 `<dataRoot>/mcp.json`，Streamable HTTP Server 的 OAuth 2.1 运行态（`access_token`、`refresh_token`、DCR 客户端信息与元数据发现缓存）独立保存在 `<dataRoot>/config/mcp-oauth.json`。Gateway 启动时加载文件到内存，并为已启用 Server 重新发现 Tool Catalog，不再维护 SQLite 配置镜像或工具目录表；手工编辑文件后可通过 `POST /v1/mcp/reload` 显式重载（运行中不监视文件）。MCP 依赖在每次新建或恢复执行时装配到内存，不持久化为 Run 配置快照。调用状态、审批、工具参数、完整结果及 Pi 执行上下文均保存在所属 Agent SQLite（`run_events` 与 `tool_invocations`）。API 永不返回凭据、Client Secret 或 OAuth Token 明文。文件和父目录在 POSIX 平台分别保持 `0600` 和 `0700`。
 
 底层统一使用 Pi MCP Client 与 stdio / Streamable HTTP Transport，并基于 `@earendil-works/pi-mcp/oauth` 支持 **OAuth 2.1 授权与后台自动续期**（RFC 9728 受保护资源元数据、RFC 8414 / OIDC 发现、PKCE S256、RFC 8707 `resource`、RFC 9207 `iss` 校验、DCR 动态客户端注册、预注册客户端与手动自定义端点）。Keiko 负责配置、目录快照、审批、调用落库和恢复约束；不读取 Pi 用户或项目 MCP 配置，也不自动加载 Pi MCP Extension。MCP 可通过 Gateway 的 HTTPS 对外地址或本机临时回环接收 OAuth 回调，无法自动回跳时仍可手动粘贴回调 URL。
 
@@ -79,6 +79,8 @@ Server 是唯一 MCP 访问边界：`enabled: true` 时其完整 Catalog 对所�
 
 模型侧 `mcp_search` 结果包含 `modelToolName`，例如 `mcp__context7__resolve_library_id`，后续直接调用及 Code Mode 使用该名称。若工具输入 Schema 包含不被直调模型 API 接受的参数属性名（如 `$vectorSearch`、`StartTime<`），发现接口会返回对应告警，该工具在 `mcp_search` 结果中标注 `codemodeOnly: true`，不会被激活到直调工具声明（包括恢复路径），但可在 Code Mode 中通过 `api()` 查询签名并调用 `tools.<modelToolName>(args)`，仍经过完整审批、秘密绑定与落库边界。`canonicalName` 仍为 `mcp/<serverId>/<原始工具名>`，用于内部激活和审计；上游 MCP 请求使用原始工具名。所有模型入口采用相同[命名规则](../../configuration.md#agent-工具与启动)。
 
+在沙盒执行模式（`executionMode = "sandbox"`）下：当智能体开启 `toolCapabilities.mcp`（默认开启）时，仍沿用上述原生 `mcp_search` 与两阶段执行链，但自动过滤 `codemodeOnly` 工具（沙盒不装配 Code Mode）、禁用 `secretBindings` 注入；当远端返回成功且已脱敏的 `structuredContent` 字节数达到阈值（默认 `16 KiB`）时，自动将完整 JSON 暂存并在工具结果同一 SQLite 事务内发布至本会话 `/inputs/` 只读区，仅向模型、消息和事件返回文件 ID、虚拟路径与结构摘要，供后续 `sandbox_python` 分析。
+
 MCP 工具支持逐次审批的保险库 `secretBindings`，渠道来源调用须在 Keiko Web 控制台查看完整参数后批准。运行时对文本、结构化结果和异常在首次截断前按完整秘密、各个非空行及其 JSON 转义形式脱敏。检测与替换共用原文和单层 JSON 字符转义解码规则，覆盖 `\/`、`\uXXXX`（含十六进制大小写、代理对）及混合转义；文本整体无需是合法 JSON，无效转义保留原文。解码命中映射回原始文本的完整区间，与原文命中合并交叉重叠、自重叠和相邻区间后一次替换，未命中的内容保持原样。当前 stdio 依赖逐块解码 stderr，宿主不对这些已解码文本尝试跨块秘密匹配：有连接凭据的连接从建立时屏蔽诊断，携带秘密绑定的调用在分发前永久屏蔽该连接诊断，迟到输出或关闭失败也不会恢复诊断；无凭据且从未注入秘密的连接仍保留单连接最多 8 KiB 的诊断。
 
 所有结果文本块（包括 `structuredContent` 的文本投影）在首次截断前检查三种视图：按原始顺序拼接的原文、拼接后整体单层 JSON 解码的文本，以及各块独立单层 JSON 解码后再拼接的文本。最后一种视图保留各块独立的转义语义，同时识别分散在多块中的秘密，拼接后不再二次解码；整体解码视图继续覆盖转义序列本身跨块的情况。图片及其占位符不构成联合匹配的边界。各视图命中换算为联合原文的偏移，统一合并后再映射回各文本块，每个被覆盖的非空片段分别替换为脱敏标记，避免先替换破坏交叉命中；保留未命中文本和内容顺序，结果正文和模型内容使用同一份脱敏片段。
@@ -93,6 +95,8 @@ Extension 通过 [类型化 API](../../extensions/api/resources.md) 访问相应
 
 ### 查询 Server 列表
 
+Gateway 声明 `mcp-direct-catalog` 时，沙盒候选可使用 `?directOnly=true`。它仅按现有目录筛选已启用且工具可原生直调的服务，不连接服务、不执行工具，也不改变 Agent 能力和审批。
+
 | 项目 | 内容 |
 | --- | --- |
 | path | `/v1/mcp/servers` |
@@ -106,6 +110,7 @@ Extension 通过 [类型化 API](../../extensions/api/resources.md) 访问相应
 
 | 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
 | --- | --- | --- | --- | --- |
+| query | `directOnly` | `true` / `false` | 否 | 默认 `false`；为 `true` 时仅返回启用、目录就绪且至少有一个原生直调工具的服务 |
 | body | `—` | `—` | 否 | 无请求体 |
 
 **响应字段**

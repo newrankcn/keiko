@@ -1,13 +1,12 @@
-import { getModelThinkingLevels, getDefaultThinkingLevel, classifyInput, MAX_COMMAND_SPANS, assertContentReferenceCommand,
+import { getModelThinkingLevels, getDefaultThinkingLevel, classifyInput, MAX_COMMAND_SPANS, assertContentReferenceCommand, resolveAgentToolCapabilities,
   type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
-import { chatImageModelError } from '../../models/conversation/chat-images.js'
+import { chatImageModelError, draftAttachmentErrors, inspectDraftAttachment, type AttachmentLimits, type AttachmentMode, type DraftAttachment } from '../../models/conversation/chat-attachments.js'
 import type { DraftReference } from '../../models/conversation/content-reference-draft.js'
 import { PromptModelMenu } from './PromptModelMenu.js'
 import { appStore } from '../../models/workspace/app-store.js'
 import { useStore } from 'zustand'
 import { EMPTY_PROMPT_DRAFT, promptDraftStore, type PromptTag } from '../../models/conversation/prompt-draft-store.js'
 import React, { useState, useRef, useEffect, useMemo } from 'react'
-import type { CHAT_IMAGE_LIMITS } from '@keiko/protocol/domain'
 import type { GitStatus } from '@keiko/protocol/gateway'
 import type { ConversationDraftSubmission } from './useConversationSubmission.js'
 import { createUuid } from '../../ui/uuid.js'
@@ -15,6 +14,7 @@ import { gatewayClient, isInlineCommandsAvailable } from '../../models/gateway/a
 import {
   ArrowUp,
   Bot,
+  Box,
   ChevronDown,
   ClipboardList,
   FolderOpen,
@@ -23,7 +23,6 @@ import {
   Loader2,
   Shield,
   Square,
-  X,
 } from 'lucide-react'
 import type { AgentSummary, Project } from '../../models/types.js'
 import type { AccessMode } from '@keiko/protocol/domain'
@@ -34,9 +33,8 @@ import { FileMentionMenu } from './FileMentionMenu.js'
 import { useSlashCommands } from './useSlashCommands.js'
 import { SlashCommandMenu } from './SlashCommandMenu.js'
 import { PromptAddMenu } from './PromptAddMenu.js'
-import { Attachment, AttachmentActions, AttachmentContent, AttachmentGroup, AttachmentMedia, AttachmentTitle } from '../../ui/attachment.js'
+import { LocalMessageAttachments } from './MessageAttachments.js'
 import { Badge } from '../../ui/badge.js'
-import { ImagePreview } from '../../ui/ImagePreview.js'
 import { PromptEditor, type PromptEditorHandle } from './PromptEditor.js'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../ui/tooltip.js'
 
@@ -62,7 +60,11 @@ interface PromptComposerProps {
   queueContent?: React.ReactNode
   replyControl?: React.ReactNode
   directoryDisabled?: boolean
-  supportsImages?: boolean
+  /** 沙盒只提供当前会话的文件引用，不显示宿主目录、项目或 Git 入口。 */
+  isSandbox?: boolean
+  attachmentMode?: AttachmentMode
+  attachmentUnavailableReason?: string
+  sandboxDirectMcpAvailable?: boolean
   modelSupportsImages?: boolean
   disabled?: boolean
   disabledReason?: string
@@ -168,7 +170,10 @@ export function PromptComposer({
   queueContent,
   replyControl,
   directoryDisabled = false,
-  supportsImages = false,
+  isSandbox = false,
+  attachmentMode = 'off',
+  attachmentUnavailableReason,
+  sandboxDirectMcpAvailable = false,
   modelSupportsImages,
   disabled: composerDisabled = false,
   disabledReason,
@@ -218,44 +223,57 @@ export function PromptComposer({
     state.conversationSessionId === state.currentSessionId ? state.performance : null)
   const draft = useStore(promptDraftStore, (state) => state.drafts[draftKey] ?? EMPTY_PROMPT_DRAFT)
   const updateDraft = useStore(promptDraftStore, (state) => state.updateDraft)
-  const { input, images, references, tags } = draft
+  const { input, attachments, references, tags } = draft
   const setInput = (input: string, tags: readonly PromptTag[], references: readonly DraftReference[]) =>
     updateDraft(draftKey, (current) => ({ ...current, input, tags, references }))
-  const [imageError, setImageError] = useState<string | null>(null)
-  const [imageLimits, setImageLimits] = useState<typeof CHAT_IMAGE_LIMITS | null>(null)
+  const [submitting, setSubmitting] = useState(false)
+  const [composerError, setComposerError] = useState<string | null>(null)
+  const [limitsResult, setLimitsResult] = useState<{ mode: AttachmentMode; limits?: AttachmentLimits } | null>(null)
+  const [limitsAttempt, setLimitsAttempt] = useState(0)
   const fileInput = useRef<HTMLInputElement>(null)
   const activeDraftKey = useRef(draftKey)
   activeDraftKey.current = draftKey
-  const modelImageError = chatImageModelError(modelSupportsImages)
-  const visibleImageError = images.length && modelImageError ? modelImageError : imageError
-  useEffect(() => { setImageError(null) }, [draftKey, modelId, modelSupportsImages])
+  const allowsFiles = attachmentMode === 'all' || attachmentMode === 'sandbox'
+  const currentModelId = modelId ?? currentAgent?.modelId ?? ''
+  const currentModel = availableModels.find((model) => model.compositeId === currentModelId)
+  const toolCapabilities = resolveAgentToolCapabilities(isSandbox ? 'sandbox' : 'host', currentAgent?.toolCapabilities)
+  const allowSkills = !isSandbox
+  const allowMcp = toolCapabilities.mcp && (!isSandbox || (sandboxDirectMcpAvailable && Boolean(currentModel?.capabilities.includes('tools'))))
+  const limitInfo = isGatewayHealthy && limitsResult?.mode === attachmentMode ? limitsResult : null
+  const limits = limitInfo?.limits ?? null
+  const cannotAddAttachments = attachmentMode === 'off' ? attachmentUnavailableReason ?? '当前会话不支持添加附件'
+    : !isGatewayHealthy ? '服务未连接，连接后可添加附件'
+    : limits ? undefined : limitInfo ? '附件限制加载失败，请重试' : '正在加载附件限制…'
+  const fileError = !allowsFiles ? (directoryDisabled ? '当前会话不支持文件附件' : '请升级 Gateway 后再添加文件')
+    : currentModel?.capabilities.includes('tools') ? null : '请选用支持工具调用的模型读取文件'
+  const errors = draftAttachmentErrors(attachments, limits, fileError, chatImageModelError(modelSupportsImages), cannotAddAttachments)
+  const blocked = attachments.some((item) => item.checking) || errors.some(Boolean) || (attachments.length > 0 && attachmentMode === 'off')
+  useEffect(() => { setComposerError(null) }, [draftKey, input, attachments, modelId, modelSupportsImages])
   useEffect(() => {
-    if (!supportsImages || !isGatewayHealthy) { setImageLimits(null); return }
+    setLimitsResult(null)
+    if (attachmentMode === 'off' || !isGatewayHealthy) return
     const controller = new AbortController()
-    void gatewayClient.getImageLimits(controller.signal).then((limits) => {
-      if (!controller.signal.aborted) setImageLimits(limits)
-    }).catch(() => { if (!controller.signal.aborted) setImageError('图片上传限制加载失败，请检查 Gateway 连接') })
+    const request = attachmentMode === 'sandbox' ? gatewayClient.getSandboxAttachmentLimits(controller.signal)
+      : attachmentMode === 'all' ? gatewayClient.getAttachmentLimits(controller.signal)
+        : gatewayClient.getImageLimits(controller.signal).then((image) => ({ ...image, image }))
+    void request.then((limits) => { if (!controller.signal.aborted) setLimitsResult({ mode: attachmentMode, limits }) })
+      .catch(() => { if (!controller.signal.aborted) setLimitsResult({ mode: attachmentMode }) })
     return () => controller.abort()
-  }, [supportsImages, isGatewayHealthy])
-  // 文件选择、粘贴和拖放共用能力与限制检查，拒绝时不更改文字或图片草稿。
-  const imageAdditionError = modelImageError ?? (imageLimits ? null : '图片上传限制暂不可用，请稍后重试')
-  const addImages = (files: readonly File[]) => {
-    if (disabled || submitting || !supportsImages || !files.length) return
-    if (imageAdditionError) { setImageError(imageAdditionError); return }
-    if (!imageLimits) return
-    const previous = promptDraftStore.getState().drafts[draftKey]?.images ?? []
-    if (previous.length + files.length > imageLimits.maxCount) { setImageError(`每条消息最多添加 ${imageLimits.maxCount} 张图片`); return }
-    if (files.some((file) => !(imageLimits.mimeTypes as readonly string[]).includes(file.type) || !file.size || file.size > imageLimits.maxFileBytes)) {
-      setImageError('请选择不超过 10 MiB 的 PNG、JPEG 或 WebP 静态图片'); return
+  }, [attachmentMode, isGatewayHealthy, limitsAttempt])
+
+  // 先同步保留每个文件的位置，异步检查只更新自己的卡片，不改正文、选区和引用。
+  const addAttachments = (files: readonly File[]) => {
+    if (disabled || submitting || !files.length) return
+    if (!limits || attachmentMode === 'off') { setComposerError(cannotAddAttachments ?? '当前无法添加附件'); return }
+    const previous = promptDraftStore.getState().drafts[draftKey]?.attachments ?? []
+    if (previous.length + files.length > limits.maxCount) {
+      setComposerError('每条消息最多添加 ' + limits.maxCount + (allowsFiles ? ' 个附件' : ' 张图片'))
+      return
     }
-    if ([...previous.map((image) => image.file), ...files].reduce((sum, file) => sum + file.size, 0) > imageLimits.maxTotalBytes) {
-      setImageError('每条消息的图片合计不能超过 20 MiB'); return
-    }
-    const next = [...previous, ...files.map((file) => ({ id: createUuid(), file, previewUrl: URL.createObjectURL(file) }))]
-    updateDraft(draftKey, (current) => ({ ...current, images: next }))
-    setImageError(null)
+    const additions: DraftAttachment[] = files.map((file) => ({ id: createUuid(), file, kind: 'file', checking: true }))
+    updateDraft(draftKey, (current) => ({ ...current, attachments: [...current.attachments, ...additions] }))
+    for (const item of additions) void inspectDraftAttachment(item, limits, isSandbox ? 'sandbox' : 'host').then(promptDraftStore.getState().finishAttachment)
   }
-  const [submitting, setSubmitting] = useState(false)
   const isComposingRef = useRef(false)
   const localEditorRef = useRef<PromptEditorHandle>(null)
   const editorRef = inputRef ?? localEditorRef
@@ -263,19 +281,23 @@ export function PromptComposer({
 
   const handleSubmit = async () => {
     const submitted = promptDraftStore.getState().drafts[draftKey] ?? EMPTY_PROMPT_DRAFT
-    const { input, images, references } = submitted
+    const { input, attachments, references } = submitted
     // 引用和命令都以未裁剪的正文为坐标系，空白只用于判断能否发送。
     const text = submitted.tags.length || references[0]?.offset !== undefined ? input : input.trim()
-    if ((!text.trim() && !images.length && !references.length) || (images.length && modelImageError) || disabled || isSyncing || submitting || isComposingRef.current) return
+    if ((!text.trim() && !attachments.length && !references.length) || blocked || attachments.some((item) => item.checking) || disabled || isSyncing || submitting || isComposingRef.current) return
     const commandSpans = submitted.tags.map(({ start, end }) => ({ start, end }))
     let control: string | undefined
     try {
       if (commandSpans.length && !isInlineCommandsAvailable()) throw new Error('当前 Gateway 不支持命令标签，请先升级')
-      assertContentReferenceCommand(text, references, commandSpans)
-      control = classifyInput(text, commandSpans).control
-    } catch (cause) { setImageError((cause as Error).message); return }
-    if (images.length && control) {
-      setImageError('独立指令不能附带图片；计划模式可在填写需求后附图')
+      const count = allowsFiles ? attachments.length : 0
+      assertContentReferenceCommand(text, references, commandSpans, count)
+      const command = classifyInput(text, commandSpans, count)
+      if (isSandbox && command.plan) throw new Error('当前沙盒会话不支持计划模式，可直接描述需求')
+      if (isSandbox && (command.invalidSkill || command.skills.length)) throw new Error('当前沙盒会话不支持加载宿主技能')
+      control = command.control
+    } catch (cause) { setComposerError((cause as Error).message); return }
+    if (attachments.length && control) {
+      setComposerError(control === '/plan' && !directoryDisabled ? '请升级 Gateway 后再用 /plan 发送附件' : '独立指令不能附带附件')
       return
     }
     if (control === '/new' && onNewSession) {
@@ -292,7 +314,7 @@ export function PromptComposer({
       if (activeDraftKey.current === draftKey) {
         fileMentions.close()
         slashCommands.close()
-        setImageError(null)
+        setComposerError(null)
       }
     }
     try {
@@ -300,7 +322,7 @@ export function PromptComposer({
         if (await onSelectSessionMode('plan')) complete()
       } else {
         // 本地气泡出现时即清空已转移的草稿，不等网络回执才折叠输入区。
-        await onSubmit({ input: text, commandSpans, workDirectory, images, references, thinkingLevel: selectedThinkingLevel, onPresented: complete })
+        await onSubmit({ input: text, commandSpans, workDirectory, attachments, references, thinkingLevel: selectedThinkingLevel, onPresented: complete })
       }
     } finally {
       setSubmitting(false)
@@ -317,7 +339,7 @@ export function PromptComposer({
 
   const insertTag = (token: string, description: string) => {
     closeInputMenus()
-    if (tags.length >= MAX_COMMAND_SPANS) { setImageError(`每条消息最多 ${MAX_COMMAND_SPANS} 枚命令标签`); return }
+    if (tags.length >= MAX_COMMAND_SPANS) { setComposerError(`每条消息最多 ${MAX_COMMAND_SPANS} 枚命令标签`); return }
     editorRef.current?.insertTag(token, description)
   }
 
@@ -325,18 +347,18 @@ export function PromptComposer({
     ? disabledReason || '当前状态下不可输入...'
     : isRunning
       ? '补充消息，Enter 排队发送，Shift + Enter 换行…'
-      : '输入消息，/ 选择指令、技能或 MCP，@ 引用文件…'
+      : `输入消息，/ 选择指令${allowSkills ? '、技能' : ''}${allowMcp ? '或 MCP' : ''}，@ 引用文件…`
 
   const accessMode = effectiveAccessMode ?? permissionMode ?? currentAgent?.accessMode ?? 'auto'
   const isFullAccess = accessMode === 'full'
+  const autoAccessLabel = isSandbox ? '按需审批' : '自动访问'
+  const fullAccessLabel = isSandbox ? '免审批' : '完全访问'
 
   const agentSelectValue = currentAgent?.id ?? defaultAgentId ?? ''
   const selectedAgent = agents.find((agent) => agent.id === agentSelectValue) ?? agents[0] ?? currentAgent
   const activeAgentLabel = selectedAgent ? formatAgentOptionLabel(selectedAgent, defaultAgentId) : '默认智能体'
   const agentSelectDisabled = disabled || isRunning || submitting || agents.length === 0
 
-  const currentModelId = modelId ?? currentAgent?.modelId ?? ''
-  const currentModel = availableModels.find((model) => model.compositeId === currentModelId)
   const modelLabel = currentModel?.label ?? formatShortModelId(currentModelId)
   const thinkingLevels = currentModel ? getModelThinkingLevels(currentModel) : []
   const rememberedThinkingLevel = thinkingLevel
@@ -345,19 +367,20 @@ export function PromptComposer({
       ? rememberedThinkingLevel : getDefaultThinkingLevel(currentModel)
     : undefined
 
-  // 与服务端保持一致：显式路径优先，其次所属项目和 Agent 默认目录。
-  const workingDirectoryPath = workDirectory ?? project?.directory ?? workspace ?? null
+  // 与服务端保持一致：显式路径优先，其次所属项目和 Agent 默认目录；沙盒会话不绑定任何宿主目录。
+  const workingDirectoryPath = isSandbox ? null : (workDirectory ?? project?.directory ?? workspace ?? null)
   const directoryAccess = sessionId ? { sessionId } : { permissionMode }
-  const inputContextKey = JSON.stringify([draftKey, currentAgent?.id, workingDirectoryPath, accessMode])
+  const inputContextKey = JSON.stringify([draftKey, currentAgent?.id, workingDirectoryPath, accessMode, isSandbox])
   const inputMenusDisabled = disabled || submitting || !isGatewayHealthy
   const fileMentions = useFileMentions({
     input, editorRef, agentId: currentAgent?.id, directory: workingDirectoryPath,
-    contextKey: inputContextKey, directoryAccess, disabled: inputMenusDisabled,
+    contextKey: inputContextKey, directoryAccess, disabled: inputMenusDisabled, sessionFiles: isSandbox, sessionId,
   })
   const slashCommands = useSlashCommands({
     input, tags, editorRef, agentId: currentAgent?.id, directory: workingDirectoryPath,
     contextKey: inputContextKey, directoryAccess, disabled: inputMenusDisabled,
-    canStartNewSession: Boolean(onNewSession), hasImages: images.length > 0, hasReferences: references.length > 0,
+    canStartNewSession: Boolean(onNewSession), allowPlan: !isSandbox, allowSkills, allowMcp, directMcpOnly: isSandbox,
+    hasAttachments: attachments.length > 0, hasReferences: references.length > 0,
   })
   const inputMenu = slashCommands.open ? slashCommands : fileMentions
   const closeInputMenus = () => { fileMentions.close(); slashCommands.close() }
@@ -376,7 +399,7 @@ export function PromptComposer({
   const gitRootPaths = useMemo(() => effectiveWorkspaceRoots.map((root) => root.path), [effectiveWorkspaceRoots])
   const gitRootPathsKey = JSON.stringify(gitRootPaths)
   const gitStatuses = useGitStatuses(
-    currentAgent?.id, gitRootPaths, isGatewayHealthy && gitStatusTargetReady, isRunning, directoryAccess, gitRefreshKey,
+    currentAgent?.id, gitRootPaths, isGatewayHealthy && gitStatusTargetReady && !isSandbox, isRunning, directoryAccess, gitRefreshKey,
   )
   const primaryGitPath = effectiveWorkspaceRoots[0]?.path ?? workingDirectoryPath
   const gitStatus = primaryGitPath && gitStatuses ? (gitStatuses[primaryGitPath] ?? null) : null
@@ -422,11 +445,17 @@ export function PromptComposer({
   return (
     <div
       aria-label={hasQuestion ? '回答助手提问' : '任务指令输入'}
-      onDragOver={(event) => { if (supportsImages && event.dataTransfer.types.includes('Files')) event.preventDefault() }}
-      onDrop={(event) => {
-        if (!supportsImages || !event.dataTransfer.files.length) return
+      onDragOverCapture={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() }}
+      onDropCapture={(event) => {
+        const { files, items, types } = event.dataTransfer
+        if (!files.length && !types.includes('Files')) return
         event.preventDefault()
-        addImages(Array.from(event.dataTransfer.files))
+        event.stopPropagation()
+        if (Array.from(items ?? []).some((item) => item.webkitGetAsEntry?.()?.isDirectory)) {
+          setComposerError('暂不支持文件夹，请选择其中的文件')
+          return
+        }
+        addAttachments(Array.from(files))
       }}
       className="bg-background px-4 pt-2 pb-3 shrink-0 z-10"
     >
@@ -446,28 +475,14 @@ export function PromptComposer({
                   try { await onSelectSessionMode('normal') } finally { setSubmitting(false) }
                 }}>退出计划模式</button>
             </div>}
-            <input ref={fileInput} type="file" accept={imageLimits?.mimeTypes.join(',')} multiple className="hidden" aria-label="选择图片"
-              onChange={(event) => { addImages(Array.from(event.target.files ?? [])); event.target.value = '' }} />
-            {images.length > 0 && <AttachmentGroup className="px-4 pt-3">
-              {images.map((image) => (
-                <Attachment key={image.id} state="idle" orientation="vertical" className="w-28">
-                  <AttachmentMedia variant="image" className="h-20 w-full bg-muted/40">
-                    <ImagePreview src={image.previewUrl} fileName={image.file.name} className="h-20 w-full rounded-md object-cover" />
-                  </AttachmentMedia>
-                  <AttachmentActions className="absolute -right-1.5 -top-1.5 z-10">
-                    <button type="button" aria-label={`移除图片 ${image.file.name}`} disabled={submitting}
-                      className="flex size-5 items-center justify-center rounded-full border border-border bg-background text-muted-foreground shadow-xs transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                      onClick={() => updateDraft(draftKey, (current) => ({ ...current, images: current.images.filter((item) => item.id !== image.id) }))}>
-                      <X className="h-3 w-3" />
-                    </button>
-                  </AttachmentActions>
-                  <AttachmentContent>
-                    <AttachmentTitle title={image.file.name}>{image.file.name}</AttachmentTitle>
-                  </AttachmentContent>
-                </Attachment>
-              ))}
-            </AttachmentGroup>}
-            {visibleImageError && <div role="alert" className="px-4 pt-2 text-xs text-destructive">{visibleImageError}</div>}
+            <input key={draftKey} ref={fileInput} type="file" accept={allowsFiles ? undefined : limits?.image.mimeTypes.join(',')}
+              multiple className="hidden" aria-label={allowsFiles ? '选择图片或文件' : '选择图片'}
+              onChange={(event) => { addAttachments(Array.from(event.target.files ?? [])); event.target.value = '' }} />
+            {attachments.length > 0 && <div className="px-4 pt-3">
+              <LocalMessageAttachments attachments={attachments} errors={errors} disabled={submitting}
+                onRemove={(id) => updateDraft(draftKey, (current) => ({ ...current, attachments: current.attachments.filter((item) => item.id !== id) }))} />
+            </div>}
+            {composerError && <div role="alert" className="px-4 pt-2 text-xs text-destructive">{composerError}</div>}
             <FileMentionMenu menu={fileMentions} />
             <SlashCommandMenu menu={slashCommands} />
             <PromptEditor key={draftKey} editorRef={editorRef} input={input} tags={tags} onChange={setInput}
@@ -476,7 +491,7 @@ export function PromptComposer({
               onKeyDown={handleKeyDown} placeholder={placeholderText} disabled={disabled}
               onPaste={(event) => {
                 const files = Array.from(event.clipboardData?.files ?? [])
-                if (supportsImages && files.length) { event.preventDefault(); addImages(files) }
+                if (files.length) { event.preventDefault(); addAttachments(files) }
               }}
               onComposition={(active) => {
                 isComposingRef.current = active
@@ -489,7 +504,6 @@ export function PromptComposer({
           <div className={`flex flex-wrap items-center gap-x-1.5 gap-y-2 pb-2.5 ${hasQuestion ? 'mx-3 border-t border-border/60 pt-2.5' : 'px-3 pt-1'}`}>
             {/* 左侧：+ 按钮、访问模式胶囊、智能体胶囊 */}
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-2">
-              {/* 按当前目录选择技能、MCP 或文件夹 */}
               <PromptAddMenu
                 agentId={currentAgent?.id}
                 directory={workingDirectoryPath}
@@ -497,61 +511,65 @@ export function PromptComposer({
                 contextKey={inputContextKey}
                 disabled={disabled || submitting}
                 directoryDisabled={directoryDisabled || isRunning || hasQuestion}
-                isPickingDirectory={isPickingDirectory}
-                onAddImages={supportsImages ? () => {
-                  if (imageAdditionError) setImageError(imageAdditionError)
-                  else fileInput.current?.click()
-                } : undefined}
-                onSelectSkill={(name, description) => insertTag(`/skill:${name}`, description)}
-                onSelectMcp={(id, description) => insertTag(`/mcp:${id}`, description)}
-                onPickDirectory={onPickDirectory}
-                onSaveProject={workDirectory ? onSaveProject : undefined}
+                isPickingDirectory={!isSandbox && isPickingDirectory}
+                imagesOnly={attachmentMode === 'images'}
+                onAddAttachments={attachmentMode !== 'off' || attachmentUnavailableReason ? () => fileInput.current?.click() : undefined}
+                attachmentUnavailableReason={attachmentMode !== 'off' || attachmentUnavailableReason ? cannotAddAttachments : undefined}
+                onRetryAttachmentLimits={limitInfo && !limits ? () => { setComposerError(null); setLimitsAttempt((attempt) => attempt + 1) } : undefined}
+                onSelectSkill={allowSkills ? (name, description) => insertTag(`/skill:${name}`, description) : undefined}
+                onSelectMcp={allowMcp ? (id, description) => insertTag(`/mcp:${id}`, description) : undefined}
+                directMcpOnly={isSandbox}
+                onPickDirectory={!isSandbox ? onPickDirectory : undefined}
+                onSaveProject={!isSandbox && workDirectory ? onSaveProject : undefined}
               />
 
-              {/* 访问模式胶囊 */}
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <div className="relative inline-flex min-w-0 max-w-full items-center">
-                    <Shield className={`h-3.5 w-3.5 absolute left-2.5 pointer-events-none ${isFullAccess ? 'text-destructive' : 'text-foreground/80'}`} />
-                    <select
-                      aria-label="选择权限策略"
-                      value={permissionMode ?? 'inherit'}
-                      disabled={!canSelectPermissionMode || !currentAgent || !onSelectPermissionMode}
-                      onChange={(event) => {
-                        const value = event.target.value
-                        if (value === 'inherit') void onSelectPermissionMode?.(null)
-                        else if (value === 'auto' || value === 'full') void onSelectPermissionMode?.(value)
-                      }}
-                      className={`h-7 min-w-0 max-w-full truncate appearance-none rounded-full border pl-7 pr-6 text-[12px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 cursor-pointer transition-[border-color,background-color,color] duration-150 disabled:opacity-50 disabled:cursor-not-allowed ${
-                        isFullAccess
-                          ? 'border-destructive/35 bg-destructive-muted text-destructive hover:border-destructive/50'
-                          : 'border-border bg-secondary/60 text-foreground/85 hover:border-border-strong hover:bg-secondary'
-                      }`}
-                    >
-                      <option
-                        value="inherit"
-                        disabled={!allowFullAccess && currentAgent?.accessMode === 'full'}
+              {/* 沙盒内这项只控制现有工具的审批，不授权宿主资源。 */}
+              {(!isSandbox || allowMcp) && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <div className="relative inline-flex min-w-0 max-w-full items-center">
+                      <Shield className={`h-3.5 w-3.5 absolute left-2.5 pointer-events-none ${isFullAccess ? 'text-destructive' : 'text-foreground/80'}`} />
+                      <select
+                        aria-label={isSandbox ? '选择沙盒工具审批策略' : '选择权限策略'}
+                        value={permissionMode ?? 'inherit'}
+                        disabled={!canSelectPermissionMode || !currentAgent || !onSelectPermissionMode}
+                        onChange={(event) => {
+                          const value = event.target.value
+                          if (value === 'inherit') void onSelectPermissionMode?.(null)
+                          else if (value === 'auto' || value === 'full') void onSelectPermissionMode?.(value)
+                        }}
+                        className={`h-7 min-w-0 max-w-full truncate appearance-none rounded-full border pl-7 pr-6 text-[12px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 cursor-pointer transition-[border-color,background-color,color] duration-150 disabled:opacity-50 disabled:cursor-not-allowed ${
+                          isFullAccess
+                            ? 'border-destructive/35 bg-destructive-muted text-destructive hover:border-destructive/50'
+                            : 'border-border bg-secondary/60 text-foreground/85 hover:border-border-strong hover:bg-secondary'
+                        }`}
                       >
-                        跟随智能体（{permissionMode == null && effectiveAccessMode ? '本次' : ''}{
-                          (permissionMode == null ? accessMode : currentAgent?.accessMode) === 'full'
-                            ? (allowFullAccess ? '完全访问' : '完全访问・无权限')
-                            : '自动访问'
-                        }）
-                      </option>
-                      <option value="auto">自动访问</option>
-                      <option value="full" disabled={!allowFullAccess}>
-                        {allowFullAccess ? '完全访问' : '完全访问（无权限）'}
-                      </option>
-                    </select>
-                    <ChevronDown className="h-3 w-3 absolute right-2 pointer-events-none opacity-60" />
-                  </div>
-                </TooltipTrigger>
-                <TooltipContent className="text-xs">
-                  {isFullAccess
-                    ? '完全访问：已启用且未禁用的工具自动授权；保存后尚未开始执行的工具操作立即生效'
-                    : '自动访问：按策略请求审批；保存后尚未开始执行的工具操作立即生效'}
-                </TooltipContent>
-              </Tooltip>
+                        <option
+                          value="inherit"
+                          disabled={!allowFullAccess && currentAgent?.accessMode === 'full'}
+                        >
+                          跟随智能体（{permissionMode == null && effectiveAccessMode ? '本次' : ''}{
+                            (permissionMode == null ? accessMode : currentAgent?.accessMode) === 'full'
+                              ? (allowFullAccess ? fullAccessLabel : `${fullAccessLabel}・无权限`)
+                              : autoAccessLabel
+                          }）
+                        </option>
+                        <option value="auto">{autoAccessLabel}</option>
+                        <option value="full" disabled={!allowFullAccess}>
+                          {allowFullAccess ? fullAccessLabel : `${fullAccessLabel}（无权限）`}
+                        </option>
+                      </select>
+                      <ChevronDown className="h-3 w-3 absolute right-2 pointer-events-none opacity-60" />
+                    </div>
+                  </TooltipTrigger>
+                  <TooltipContent className="text-xs">
+                    {isSandbox ? '只调整已启用工具的审批方式，不开放宿主目录、终端或其他工具。'
+                      : isFullAccess
+                        ? '完全访问：已启用且未禁用的工具自动授权；保存后尚未开始执行的工具操作立即生效'
+                        : '自动访问：按策略请求审批；保存后尚未开始执行的工具操作立即生效'}
+                  </TooltipContent>
+                </Tooltip>
+              )}
 
               {/* 独立渲染选中项，避免原生选择框按最长选项占宽，同时保留系统菜单。 */}
               <div
@@ -623,7 +641,7 @@ export function PromptComposer({
                       type="button"
                       aria-label={isRunning ? '排队发送' : '发送消息'}
                       onClick={() => void handleSubmit()}
-                      disabled={(!input.trim() && !images.length && !references.length) || Boolean(images.length && modelImageError) || disabled || isSyncing || submitting}
+                      disabled={(!input.trim() && !attachments.length && !references.length) || blocked || disabled || isSyncing || submitting}
                       className="size-8 shrink-0 rounded-full bg-primary text-primary-foreground shadow-[var(--shadow-keiko-sm)] hover:scale-105 hover:opacity-90 active:scale-95 disabled:scale-100 disabled:bg-accent disabled:text-muted-foreground/60 disabled:shadow-none flex items-center justify-center transition-[transform,background-color,color,opacity,box-shadow] duration-150 ease-[var(--ease-keiko-spring)] motion-reduce:transform-none cursor-pointer disabled:cursor-default"
                     >
                       {submitting ? (
@@ -648,7 +666,25 @@ export function PromptComposer({
 
         {/* 卡片下方状态底栏 */}
         <div className="mt-2 px-1 flex items-center justify-between gap-3 text-xs text-muted-foreground select-none">
-          {/* 左侧按项目/目录、工作位置、Git 分支排列。 */}
+          {/* 左侧按项目/目录、工作位置、Git 分支排列；沙盒模式仅展示独立隔离状态。 */}
+          {isSandbox ? (
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="inline-flex h-7 items-center gap-1.5 px-1 text-muted-foreground" title="脚本在断网环境中执行，仅可读取当前会话的文件">
+                <Box className="h-4 w-4 shrink-0" aria-hidden="true" />沙盒
+              </span>
+              {!isGatewayHealthy && (
+                <button
+                  type="button"
+                  onClick={onRetryHealthCheck}
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-destructive hover:bg-destructive/5"
+                  title="服务未连接，点击重试"
+                >
+                  <Laptop className="h-4 w-4 shrink-0" />
+                  <span>未连接</span>
+                </button>
+              )}
+            </div>
+          ) : (
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             {/* 项目/工作目录选择器：按当前名称占位，避免长选项撑大项间距。 */}
             <div title={workingDirectoryPath ?? undefined} className="relative -ml-1.5 inline-flex h-7 min-w-0 max-w-[174px] items-center gap-2 rounded-md px-1.5 transition-colors hover:text-foreground focus-within:text-foreground focus-within:ring-2 focus-within:ring-ring/30">
@@ -771,6 +807,7 @@ export function PromptComposer({
               </div>
             )}
           </div>
+          )}
 
           {/* 右侧：首 token 平均与平均速度指标位 */}
           <div className="hidden sm:flex items-center gap-3 shrink-0 text-muted-foreground/85" title="统计基于本会话最近 20 次有效的成功模型请求，跨模型统计">
