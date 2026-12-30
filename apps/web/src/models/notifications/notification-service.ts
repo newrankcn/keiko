@@ -1,5 +1,8 @@
+import { createElement, Fragment } from 'react'
+import { Check } from 'lucide-react'
 import { toast } from 'sonner'
 import {
+  compactNotificationText,
   formatNotificationMessage,
   isNotificationEventEnabled,
   type NotificationAttentionItem,
@@ -305,20 +308,36 @@ export function showBrowserNativeNotification(options: {
 }
 
 function showInAppInteractiveToast(
-  kind: NotificationEventKind,
-  title: string,
-  body: string,
-  onNavigate?: () => void,
+  event: NotificationEventPayload,
+  showPreview: boolean,
+  onNavigate: () => void,
 ): void {
+  const { kind } = event
+  const duration = kind === 'approval_requested' || kind === 'question_requested' ? 8_000 : 5_000
+  if (kind === 'run_completed') {
+    const sessionLabel = compactNotificationText(event.sessionTitle, 40) || '未命名会话'
+    const summary = showPreview ? compactNotificationText(event.summary, 120) : ''
+    toast.success('任务已完成', {
+      className: 'task-completed-toast',
+      icon: createElement(Check, { size: 16, 'aria-hidden': true }),
+      description: createElement(Fragment, null,
+        createElement('div', null, sessionLabel),
+        summary ? createElement('div', null, summary) : null,
+      ),
+      duration,
+      action: { label: '查看结果', onClick: onNavigate },
+    })
+    return
+  }
+
+  const { title, body } = formatNotificationMessage(event, { showPreview })
   const options = {
     description: body,
-    duration: kind === 'approval_requested' || kind === 'question_requested' ? 8_000 : 5_000,
-    ...(onNavigate ? { action: { label: '查看', onClick: onNavigate } } : {}),
+    duration,
+    action: { label: '查看', onClick: onNavigate },
   }
   if (kind === 'run_failed' || kind === 'run_interrupted') {
     toast.error(title, options)
-  } else if (kind === 'run_completed') {
-    toast.success(title, options)
   } else {
     toast(title, options)
   }
@@ -481,12 +500,13 @@ export function startNotificationRuntime(options: {
       if (!won || disposed) return
     }
 
-    const formatted = formatNotificationMessage(event, { showPreview: preferences.showPreview })
+    const { showPreview } = preferences
     const jumpToSession = () => {
       options.navigateToSession(event.sessionId, event.automationId ? event.runId : undefined)
     }
 
     if (plan.channel === 'desktop' && desktopBridge) {
+      const formatted = formatNotificationMessage(event, { showPreview })
       await desktopBridge.notifications.notify({
         id: event.id,
         title: formatted.title,
@@ -503,6 +523,7 @@ export function startNotificationRuntime(options: {
     }
 
     if (plan.channel === 'web') {
+      const formatted = formatNotificationMessage(event, { showPreview })
       const shown = showBrowserNativeNotification({
         title: formatted.title,
         body: formatted.body,
@@ -511,13 +532,13 @@ export function startNotificationRuntime(options: {
         onClick: jumpToSession,
       })
       if (!shown && readWindowVisible()) {
-        showInAppInteractiveToast(event.kind, formatted.title, formatted.body, jumpToSession)
+        showInAppInteractiveToast(event, showPreview, jumpToSession)
       }
       return
     }
 
     if (plan.channel === 'toast') {
-      showInAppInteractiveToast(event.kind, formatted.title, formatted.body, jumpToSession)
+      showInAppInteractiveToast(event, showPreview, jumpToSession)
     }
   }
 
