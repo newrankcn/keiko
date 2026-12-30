@@ -2,15 +2,22 @@ import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import { constants, lstatSync, mkdirSync, linkSync, unlinkSync, rmSync, readdirSync } from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import {
   FILE_ATTACHMENT_LIMITS,
+  createSessionFileRef,
   isFileAttachmentId,
+  parseSessionFilePath,
   projectChatAttachment,
   sandboxChatFilePath,
   type FileAttachment,
   type FileAttachmentCategory,
   type FileAttachmentSource,
+  type McpResultFileStagingPort,
   type SandboxFileStorePort,
+  type SessionFileReaderPort,
+  type SessionFileReadRange,
+  type SessionFileRunScope,
   type Session, type SessionFilePage,
   type StagedSandboxFileRef,
 } from '@keiko/protocol'
@@ -22,6 +29,9 @@ import type { AgentStoreManager } from '../database/agent-store-manager.js'
 import type { StorageFacade } from '../database/storage-facade.js'
 import type { StorageCoordinator } from '../database/storage-coordinator.js'
 import { resolveSessionStorageDirectory, type StoragePaths } from '../storage-path.js'
+import { assertSessionFileRun, COMMITTED_SESSION_FILE, MANAGED_SESSION_FILE, SANDBOX_INPUT_PROJECTION,
+  SESSION_FILE_DIRECTORY, sessionFileUnavailable, UNMANAGED_SESSION_FILE, type McpResultFileSource } from '../database/sqlite-session-files.js'
+import { readVerifiedSessionFile, verifySessionFile } from './session-file-reader.js'
 
 type Identity = Pick<Session, 'id' | 'agentId'>
 
@@ -38,6 +48,7 @@ interface StoredFileMetadata extends FileAttachment {
   /** 标记该暂存记录必须由工具结果或上传事务显式提交，崩溃后后台维护不得自动转 ready。 */
   txStaging?: true
   chatCopy?: true
+  sessionFileVersion?: 1
 }
 
 const DELIVERED_CHAT_FILE = `json_extract(metadata, '$.chatCopy') = 1
@@ -46,11 +57,12 @@ const DELIVERED_CHAT_FILE = `json_extract(metadata, '$.chatCopy') = 1
 /**
  * 会话级通用与沙盒文件存储服务：
  * - 直接复用 Agent 库既有 `attachments` 表（`id = fil_<uuid>`, `metadata.kind = 'file'`），零新表；
- * - 物理目录与对话附件分离：暂存落 `sessions/<id>/sandbox/.staging/`，原子提交移至 `sessions/<id>/sandbox/files/`；
- * - `/inputs` 保留独立文件；`/attachments` 是已送达消息附件的可重建只读投影，不包含草稿和待发消息。
+ * - 复用同盘暂存和原子发布；新版 MCP 原件在 `session-files/`，旧沙盒文件仍在 `sandbox/files/`；
+ * - `/inputs` 与 `/attachments` 仅挂载可重建的只读投影，不能暴露暂存字节。
  */
-export class SandboxFileStore implements SandboxFileStorePort {
+export class SandboxFileStore implements SandboxFileStorePort, McpResultFileStagingPort, SessionFileReaderPort {
   private readonly active = new Map<string, number>()
+  private activeReads = 0
   private stopping = false
 
   constructor(
@@ -65,13 +77,68 @@ export class SandboxFileStore implements SandboxFileStorePort {
     return (this.active.get(sessionId) ?? 0) > 0
   }
 
-  /** 确保并返回会话的只读已提交文件目录（供 bwrap --ro-bind /inputs 挂载）。 */
+  /** 确保旧沙盒文件原件目录；解释器只挂载重新核验后的投影。 */
   ensureCommittedFilesDirectory(session: Identity): string {
     const dir = this.filesDirectory(session)
     this.assertRealDirectory(this.sandboxRoot(session))
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     this.assertRealDirectory(dir)
     return dir
+  }
+
+  /** 每次脚本前重建 /inputs；只有已提交且当前 Run 获准的文件进入隔离环境。 */
+  async prepareInputFilesDirectory(scope: SessionFileRunScope, mcpEnabled: boolean, signal: AbortSignal): Promise<{
+    directory: string; managed: ReadonlySet<string>
+  }> {
+    const session = { id: scope.sessionId, agentId: scope.agentId }
+    return this.usingSession(session.id, async () => {
+      const db = this.database(session)
+      assertSessionFileRun(db, scope)
+      if (scope.executionMode !== 'sandbox') throw sessionFileUnavailable()
+      const directory = path.join(this.sandboxRoot(session), SANDBOX_INPUT_PROJECTION)
+      this.assertRealDirectory(this.sandboxRoot(session))
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      this.assertRealDirectory(directory)
+      const legacyDir = this.filesDirectory(session)
+      this.assertRealDirectory(legacyDir)
+      const rows = db.prepare(`SELECT id, storage_key, metadata FROM attachments
+        WHERE session_id = ? AND id GLOB 'fil_*' AND state = 'ready' AND json_type(metadata, '$.chatCopy') IS NULL
+        AND (${UNMANAGED_SESSION_FILE}${mcpEnabled ? ` OR ${COMMITTED_SESSION_FILE}` : ''})`)
+        .all(session.id) as Pick<AttachmentRow, 'id' | 'storage_key' | 'metadata'>[]
+      const stale = new Set(readdirSync(directory))
+      const managed = new Set<string>()
+      for (const row of rows) {
+        signal.throwIfAborted()
+        const meta = JSON.parse(row.metadata) as StoredFileMetadata
+        const key = row.storage_key
+        if (meta.id !== row.id || meta.virtualPath !== `/inputs/${key}`) throw sessionFileUnavailable()
+        const isManaged = meta.sessionFileVersion === 1
+        const original = isManaged ? this.managedFilePath(session, row.id) : this.committedFilePath(session, key)
+        const stat = lstatSync(original, { bigint: true, throwIfNoEntry: false })
+        if (!stat?.isFile() || stat.size !== BigInt(meta.byteSize)) continue
+        if (isManaged) {
+          try { await verifySessionFile(original, meta, signal) } catch { signal.throwIfAborted(); continue }
+          if (this.committedManagedFile(db, session.id, row.id)?.metadata !== row.metadata) continue
+        }
+        const target = path.join(directory, key)
+        const existing = lstatSync(target, { bigint: true, throwIfNoEntry: false })
+        if (!existing?.isFile() || existing.ino !== stat.ino || existing.dev !== stat.dev) {
+          if (existing) unlinkSync(target)
+          linkSync(original, target)
+          const linked = lstatSync(target, { bigint: true })
+          if (!linked.isFile() || linked.dev !== stat.dev || linked.ino !== stat.ino) {
+            unlinkSync(target)
+            throw sessionFileUnavailable()
+          }
+        }
+        if (isManaged) managed.add(`${meta.id}:${meta.sha256}`)
+        stale.delete(key)
+      }
+      for (const key of stale) unlinkSync(path.join(directory, key))
+      signal.throwIfAborted()
+      assertSessionFileRun(db, scope)
+      return { directory, managed }
+    })
   }
 
   /** 在解释器拉起或恢复前重建只读文件名投影；只从已正式送达的本会话记录链接字节。 */
@@ -128,7 +195,7 @@ export class SandboxFileStore implements SandboxFileStorePort {
   }
 
   /** 按显示名检索已交付文件；游标与搜索同范围，返回最新的有界结果。 */
-  async listFilePage(sessionId: string, query: SessionFileSearchQuery): Promise<SessionFilePage> {
+  async listFilePage(sessionId: string, query: SessionFileSearchQuery, model?: { scope: SessionFileRunScope; mcpEnabled: boolean }): Promise<SessionFilePage> {
     const { limit = 30, cursor, search } = query
     if (search !== undefined && (typeof search !== 'string' || search.length > 256 || search.includes('\0'))) {
       throw failure('INVALID_ARGUMENTS', '文件搜索词无效或超过 256 字符')
@@ -138,8 +205,12 @@ export class SandboxFileStore implements SandboxFileStorePort {
     }
     const session = await this.requireSession(sessionId, 'read')
     const db = this.database(session)
+    if (model) {
+      if (model.scope.sessionId !== session.id || model.scope.executionMode !== 'sandbox') throw sessionFileUnavailable()
+      assertSessionFileRun(db, model.scope)
+    }
     const term = search?.trim()
-    const where = sessionFilePredicate(session) + (term ? " AND instr(lower(json_extract(metadata, '$.fileName')), lower(?)) > 0" : '')
+    const where = sessionFilePredicate(session, model?.mcpEnabled) + (term ? " AND instr(lower(json_extract(metadata, '$.fileName')), lower(?)) > 0" : '')
     const args = term ? [sessionId, term] : [sessionId]
     const anchor = cursor ? db.prepare('SELECT created_at FROM attachments WHERE ' + where + ' AND id = ?').get(...args, cursor) as { created_at: string } | undefined : undefined
     if (cursor && !anchor) throw failure('INVALID_ARGUMENTS', '文件列表游标失效，请刷新')
@@ -221,43 +292,20 @@ export class SandboxFileStore implements SandboxFileStorePort {
     })
   }
 
-  /** 将已脱敏的完整 MCP structuredContent 暂存为只读 JSON 文件；需由工具结果事务同事务发布。 */
-  async stageMcpStructuredResult(input: {
-    agentId: string
-    sessionId: string
-    runId: string
-    toolCallId: string
-    serverId: string
-    toolName: string
-    value: unknown
-    displayName?: string
-  }): Promise<StagedSandboxFileRef> {
-    const jsonText = JSON.stringify(input.value, null, 2) ?? 'null'
-    const bytes = Buffer.from(jsonText, 'utf8')
-    if (bytes.byteLength > FILE_ATTACHMENT_LIMITS.maxFileBytes) {
-      throw failure('SANDBOX_QUOTA_EXCEEDED', 'MCP 结构化结果超过单文件 50 MiB 上限')
+  /** 暂存由 MCP Runtime 验证及脱敏的原件，两种本地会话共用，不依赖沙盒。 */
+  async stageMcpStructuredResult(input: Parameters<McpResultFileStagingPort['stageMcpStructuredResult']>[0]): Promise<StagedSandboxFileRef> {
+    const session = { id: input.sessionId, agentId: input.agentId }
+    input.signal.throwIfAborted()
+    assertSessionFileRun(this.database(session), input)
+    const bytes = Buffer.from(input.jsonText, 'utf8')
+    if (!bytes.length || bytes.length > FILE_ATTACHMENT_LIMITS.maxFileBytes) {
+      throw failure('MCP_RESULT_DELIVERY_FAILED', 'MCP 结构化结果超出单文件存储限额')
     }
-    const baseName = input.displayName ?? `mcp_${input.serverId}_${input.toolName}.json`
-    const cleanName = sanitizeSandboxFileName(baseName.endsWith('.json') ? baseName : `${baseName}.json`)
-    const summary = summarizeStructuredData(input.value, bytes.byteLength)
-    return this.usingSession(input.sessionId, () =>
-      this.stageRawFile({
-        session: { id: input.sessionId, agentId: input.agentId },
-        category: 'mcp_data',
-        fileName: cleanName,
-        mimeType: 'application/json',
-        bytes,
-        sha256: digest(bytes),
-        source: {
-          kind: 'mcp',
-          runId: input.runId,
-          toolCallId: input.toolCallId,
-          serverId: input.serverId,
-          toolName: input.toolName,
-        },
-        summary,
-      }),
-    )
+    return this.usingSession(input.sessionId, () => this.stageRawFile({
+      session, category: 'mcp_data', fileName: sanitizeSandboxFileName(`mcp_${input.serverId}_${input.toolName}.json`),
+      mimeType: 'application/json', bytes, sha256: digest(bytes), sessionFileVersion: 1, signal: input.signal,
+      source: { kind: 'mcp', runId: input.runId, toolCallId: input.toolCallId, serverId: input.serverId, toolName: input.toolName },
+    }))
   }
 
   /** 将沙盒执行脚本或 /outputs/ 报告产物暂存至同盘 .staging，由工具结果事务原子发布。 */
@@ -297,9 +345,10 @@ export class SandboxFileStore implements SandboxFileStorePort {
 
   /**
    * 在当前 Agent SQLite 事务内原子发布暂存文件：
-   * 校验单件限制 -> 分配无冲突扁平安全名 -> 同盘 hardlink 独占发布到 `sandbox/files/` -> 更新 `attachments.state = 'ready'`。
+   * 受管文件先绑定真实 MCP 分发和交付包，随后独占发布至私有目录；旧版产物仍按原件目录发布。
    */
-  commitStagedFilesInTransaction(session: Identity, fileIds: readonly string[]): readonly FileAttachment[] {
+  commitStagedFilesInTransaction(session: Identity & Pick<Session, 'executionMode'>, fileIds: readonly string[],
+    mcp?: McpResultFileSource): readonly FileAttachment[] {
     if (!fileIds.length) return []
     const db = this.database(session)
     if (!db.inTransaction) {
@@ -311,7 +360,11 @@ export class SandboxFileStore implements SandboxFileStorePort {
     const now = new Date().toISOString()
 
     try {
-      const filesDir = this.ensureCommittedFilesDirectory(session)
+      const filesDir = mcp ? this.ensureManagedFileDirectory(session) : this.ensureCommittedFilesDirectory(session)
+      if (mcp) {
+        if (fileIds.length !== 1) throw sessionFileUnavailable()
+        assertSessionFileRun(db, { agentId: session.agentId, sessionId: session.id, runId: mcp.runId, executionMode: session.executionMode ?? 'host' })
+      }
       // 调用方会捕获发布失败并提交失败的工具结果，因此本批次需要独立保存点。
       db.transaction(() => {
         for (const fileId of fileIds) {
@@ -328,10 +381,22 @@ export class SandboxFileStore implements SandboxFileStorePort {
           if (!meta.txStaging || meta.chatCopy || meta.id !== fileId || meta.byteSize > FILE_ATTACHMENT_LIMITS.maxFileBytes) {
             throw failure('ATTACHMENT_INVALID', '不是有效的沙盒暂存文件')
           }
+          if (mcp) assertMcpFileDelivery(meta, mcp, session.executionMode === 'sandbox')
+          else if (meta.sessionFileVersion !== undefined || meta.category === 'mcp_data') throw sessionFileUnavailable()
           const stagedPath = this.stagingFilePath(session, fileId)
-          // MCP 的文本投影在暂存时已生成；同名数据集也必须始终指向自己的稳定路径。
-          const finalFlatName = meta.category === 'mcp_data' ? fileId + '.json' : publishExclusive(filesDir, stagedPath, meta.fileName)
-          if (meta.category === 'mcp_data') linkSync(stagedPath, path.join(filesDir, finalFlatName))
+          const stat = lstatSync(stagedPath)
+          if (!stat.isFile() || stat.size !== meta.byteSize) throw sessionFileUnavailable()
+          const finalFlatName = mcp ? fileId + '.json' : publishExclusive(filesDir, stagedPath, meta.fileName, (key) => {
+            const id = key.endsWith('.json') ? parseSessionFilePath(`session-file:/${key.slice(0, -5)}`) : undefined
+            return Boolean(id && db.prepare(`SELECT 1 FROM attachments WHERE id = ? AND session_id = ? AND ${MANAGED_SESSION_FILE}`).get(id, session.id))
+          })
+          if (mcp) {
+            const legacyDir = this.filesDirectory(session)
+            this.assertRealDirectory(this.sandboxRoot(session))
+            this.assertRealDirectory(legacyDir)
+            if (lstatSync(path.join(legacyDir, finalFlatName), { throwIfNoEntry: false })) throw new Error('沙盒文件虚拟路径冲突')
+            linkSync(stagedPath, path.join(filesDir, finalFlatName))
+          }
           publishedPaths.push(path.join(filesDir, finalFlatName))
           stagingToUnlink.push(stagedPath)
 
@@ -347,7 +412,7 @@ export class SandboxFileStore implements SandboxFileStorePort {
           if (updated.changes !== 1) {
             throw failure('STORAGE_CONSISTENCY_ERROR', '沙盒文件状态提交失败')
           }
-          committed.push(readyMeta)
+          committed.push(stripInternalMetadata(readyMeta))
         }
       })()
     } catch (error) {
@@ -379,16 +444,20 @@ export class SandboxFileStore implements SandboxFileStorePort {
     for (const fileId of fileIds) {
       if (!isFileAttachmentId(fileId)) continue
       // 仅处理本会话自己的暂存行。删除前保留原 inode，以便核对系统中断时遗留的未提交硬链接。
-      const pending = db.prepare(`SELECT 1 FROM attachments WHERE id = ? AND session_id = ? AND state <> 'ready'
-        AND json_extract(metadata, '$.chatCopy') IS NULL`).get(fileId, session.id)
+      const pending = db.prepare(`SELECT ${MANAGED_SESSION_FILE} AS managed FROM attachments WHERE id = ? AND session_id = ? AND state = 'staging'
+        AND json_extract(metadata, '$.chatCopy') IS NULL`).get(fileId, session.id) as { managed: number | null } | undefined
       if (!pending) continue
       const staged = this.stagingFilePath(session, fileId)
       const original = await fs.lstat(staged, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== 'ENOENT') throw error
         return null
       })
-      if (original?.isFile() && original.nlink > 1n) {
-        // 只有发布后中断或回滚时 unlink 失败才需检查目录；正常写入与启动不扫描已保存文件。
+      if (pending.managed && original?.isFile() && original.nlink > 1n) {
+        const target = this.managedFilePath(session, fileId)
+        const linked = lstatSync(target, { bigint: true, throwIfNoEntry: false })
+        if (linked && original.dev === linked.dev && original.ino === linked.ino) await fs.unlink(target)
+      } else if (!pending.managed && original?.isFile() && original.nlink > 1n) {
+        // 非受管产物在崩溃后按原 inode 定位未提交硬链接。
         const directory = this.filesDirectory(session)
         this.assertRealDirectory(directory)
         for await (const entry of await fs.opendir(directory)) {
@@ -402,12 +471,45 @@ export class SandboxFileStore implements SandboxFileStorePort {
         }
       }
       await fs.rm(staged, { force: true })
-      db.prepare("DELETE FROM attachments WHERE id = ? AND session_id = ? AND state <> 'ready' AND json_extract(metadata, '$.chatCopy') IS NULL")
+      db.prepare("DELETE FROM attachments WHERE id = ? AND session_id = ? AND state = 'staging' AND json_extract(metadata, '$.chatCopy') IS NULL")
         .run(fileId, session.id)
     }
   }
 
-  /** 按 ID 读取已提交文件字节与元数据，强制 O_NOFOLLOW 与 SHA-256 校验。 */
+  /** 分段读取受管原件；前后均复核本次 Run 与文件来源，在完整性校验成功前不返回内容。 */
+  async readSessionFile(scope: SessionFileRunScope, id: string, range: SessionFileReadRange, budget: number, parent: AbortSignal) {
+    const session = { id: scope.sessionId, agentId: scope.agentId }
+    if (this.activeReads >= 4) throw failure('TOOL_EXECUTION_FAILED', '会话文件正忙，请稍后重试')
+    this.activeReads++
+    const deadline = AbortSignal.timeout(10_000)
+    const signal = AbortSignal.any([parent, deadline])
+    try {
+      return await this.usingSession(session.id, async () => {
+        signal.throwIfAborted()
+        await this.store.assertSessionUsable(session.id, session.agentId)
+        const db = this.database(session)
+        assertSessionFileRun(db, scope)
+        const row = this.committedManagedFile(db, session.id, id)
+        if (!row) throw sessionFileUnavailable()
+        const expected = JSON.parse(row.metadata) as StoredFileMetadata
+        const page = await readVerifiedSessionFile(this.managedFilePath(session, id), expected, range, budget, signal)
+        await this.store.assertSessionUsable(session.id, session.agentId)
+        assertSessionFileRun(db, scope)
+        if (this.committedManagedFile(db, session.id, id)?.metadata !== row.metadata) throw sessionFileUnavailable()
+        signal.throwIfAborted()
+        return page
+      })
+    } catch (error) {
+      parent.throwIfAborted()
+      if (deadline.aborted) throw failure('TOOL_TIMEOUT', '会话文件读取超时')
+      if (['TOOL_ARGUMENT_INVALID', 'TOOL_OUTPUT_TOO_LARGE'].includes((error as NodeJS.ErrnoException | null)?.code ?? '')) throw error
+      throw sessionFileUnavailable()
+    } finally {
+      this.activeReads--
+    }
+  }
+
+  /** 按 ID 读取已提交文件字节与元数据；普通会话的受管原件不进入通用下载。 */
   async readFileContent(sessionId: string, fileId: string): Promise<{ bytes: Buffer; attachment: FileAttachment }> {
     if (!isFileAttachmentId(fileId)) {
       throw failure('ATTACHMENT_INVALID', '无效的文件附件 ID')
@@ -423,8 +525,10 @@ export class SandboxFileStore implements SandboxFileStorePort {
       const meta = JSON.parse(row.metadata) as StoredFileMetadata
       if (meta.id !== fileId || meta.kind !== 'file') throw failure('ATTACHMENT_INVALID', '文件记录不匹配')
       if (meta.chatCopy) throw failure('ATTACHMENT_NOT_FOUND', '对话副本不属于沙盒文件')
+      const managed = meta.sessionFileVersion !== undefined
+      if (managed && (session.executionMode !== 'sandbox' || !this.committedManagedFile(db, session.id, fileId))) throw sessionFileUnavailable()
       const attachment = stripInternalMetadata(meta)
-      const targetPath = this.committedFilePath(session, row.storage_key)
+      const targetPath = managed ? this.managedFilePath(session, fileId) : this.committedFilePath(session, row.storage_key)
       try {
         const handle = await fs.open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW)
         try {
@@ -436,6 +540,7 @@ export class SandboxFileStore implements SandboxFileStorePort {
           if (digest(bytes) !== attachment.sha256) {
             throw failure('ATTACHMENT_INVALID', '文件完整性校验失败')
           }
+          if (managed && this.committedManagedFile(db, session.id, fileId)?.metadata !== row.metadata) throw sessionFileUnavailable()
           return { bytes, attachment }
         } finally {
           await handle.close()
@@ -449,14 +554,31 @@ export class SandboxFileStore implements SandboxFileStorePort {
     })
   }
 
-  /** Gateway 启动对账：清理全部未完成暂存记录与孤立 `.staging/` 文件。 */
+  /** 编辑已提交后回收被撤销的原件及投影；保留删除标记直到所有物理路径都已清理。 */
+  async reclaimRevokedSessionFiles(session: Identity): Promise<void> {
+    const db = this.database(session)
+    const rows = db.prepare(`SELECT id FROM attachments WHERE session_id = ? AND state = 'deleting' AND ${MANAGED_SESSION_FILE}`)
+      .all(session.id) as { id: string }[]
+    for (const { id } of rows) {
+      const original = this.managedFilePath(session, id)
+      const projection = path.join(this.sandboxRoot(session), SANDBOX_INPUT_PROJECTION)
+      this.assertRealDirectory(this.sandboxRoot(session))
+      this.assertRealDirectory(projection)
+      await fs.rm(path.join(projection, `${id}.json`), { force: true })
+      await fs.rm(original, { force: true })
+      await fs.rm(this.stagingFilePath(session, id), { force: true })
+      db.prepare(`DELETE FROM attachments WHERE id = ? AND session_id = ? AND state = 'deleting' AND ${MANAGED_SESSION_FILE}`).run(id, session.id)
+    }
+  }
+
+  /** Gateway 启动对账：清理未完成暂存、无来源受管原件与遗留投影。 */
   async reconcileOnStartup(): Promise<void> {
     for (const identity of this.databases.listDatabases()) {
       const agentId = identity.agentId
       if (!agentId) continue
       const db = this.databases.getDatabase(agentId)
       const pending = db.prepare(
-        "SELECT id, session_id FROM attachments WHERE id GLOB 'fil_*' AND state <> 'ready' AND json_extract(metadata, '$.chatCopy') IS NULL",
+        "SELECT id, session_id FROM attachments WHERE id GLOB 'fil_*' AND state = 'staging' AND json_extract(metadata, '$.chatCopy') IS NULL",
       ).all() as Array<{ id: string; session_id: string }>
       for (const row of pending) {
         const session = { id: row.session_id, agentId }
@@ -465,7 +587,19 @@ export class SandboxFileStore implements SandboxFileStorePort {
       // 顺手清扫已打开 Agent 下所有 session 目录内残留的孤立 .staging 文件
       const sessionsRows = db.prepare('SELECT id FROM sessions').all() as Array<{ id: string }>
       for (const { id: sessionId } of sessionsRows) {
-        const stagingDir = this.stagingDirectory({ id: sessionId, agentId })
+        const session = { id: sessionId, agentId }
+        db.prepare(`UPDATE attachments SET state = 'deleting' WHERE session_id = ? AND ${MANAGED_SESSION_FILE}
+          AND NOT coalesce(${COMMITTED_SESSION_FILE}, 0)`).run(sessionId)
+        await this.reclaimRevokedSessionFiles(session)
+        const directory = this.managedDirectory(session)
+        this.assertRealDirectory(directory)
+        for (const entry of readdirIfPresent(directory)) {
+          const id = entry.endsWith('.json') ? entry.slice(0, -5) : ''
+          if (!this.committedManagedFile(db, sessionId, id)) await fs.rm(path.join(directory, entry), { force: true })
+        }
+        this.assertRealDirectory(this.sandboxRoot(session))
+        await fs.rm(path.join(this.sandboxRoot(session), SANDBOX_INPUT_PROJECTION), { recursive: true, force: true })
+        const stagingDir = this.stagingDirectory(session)
         try {
           const entries = await fs.readdir(stagingDir)
           for (const entry of entries) {
@@ -495,6 +629,8 @@ export class SandboxFileStore implements SandboxFileStorePort {
     source: FileAttachmentSource
     summary?: Record<string, unknown>
     idempotencyKeyHash?: string
+    sessionFileVersion?: 1
+    signal?: AbortSignal
   }): Promise<StagedSandboxFileRef> {
     const db = this.database(input.session)
     if (db.inTransaction) {
@@ -507,6 +643,7 @@ export class SandboxFileStore implements SandboxFileStorePort {
     await fs.mkdir(stagingDir, { recursive: true, mode: 0o700 })
     this.assertRealDirectory(stagingDir)
     await checkAttachmentSpace(stagingDir, input.bytes.length)
+    input.signal?.throwIfAborted()
 
     const stagingPath = this.stagingFilePath(input.session, fileId)
     const createdAt = new Date().toISOString()
@@ -522,6 +659,7 @@ export class SandboxFileStore implements SandboxFileStorePort {
       source: input.source,
       ...(input.summary ? { summary: input.summary } : {}),
       ...(input.idempotencyKeyHash ? { idempotencyKeyHash: input.idempotencyKeyHash } : {}),
+      ...(input.sessionFileVersion ? { sessionFileVersion: input.sessionFileVersion } : {}),
       txStaging: true,
     }
 
@@ -532,8 +670,9 @@ export class SandboxFileStore implements SandboxFileStorePort {
     try {
       const handle = await fs.open(stagingPath, 'wx', 0o600)
       try {
-        await handle.writeFile(input.bytes)
+        await handle.writeFile(input.bytes, { signal: input.signal })
         await handle.sync()
+        input.signal?.throwIfAborted()
       } finally {
         await handle.close()
       }
@@ -569,6 +708,30 @@ export class SandboxFileStore implements SandboxFileStorePort {
       await this.store.assertSessionUsable(id)
     }
     return session
+  }
+
+  private committedManagedFile(db: Database.Database, sessionId: string, id: string): Pick<AttachmentRow, 'metadata'> | undefined {
+    if (!parseSessionFilePath(`session-file:/${id}`)) return undefined
+    return db.prepare(`SELECT metadata FROM attachments WHERE id = ? AND session_id = ? AND ${COMMITTED_SESSION_FILE}`)
+      .get(id, sessionId) as Pick<AttachmentRow, 'metadata'> | undefined
+  }
+
+  private managedDirectory(session: Identity): string {
+    return path.join(resolveSessionStorageDirectory(this.paths, session.agentId, session.id), SESSION_FILE_DIRECTORY)
+  }
+
+  private ensureManagedFileDirectory(session: Identity): string {
+    const directory = this.managedDirectory(session)
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    this.assertRealDirectory(directory)
+    return directory
+  }
+
+  private managedFilePath(session: Identity, id: string): string {
+    if (!parseSessionFilePath(`session-file:/${id}`)) throw sessionFileUnavailable()
+    const directory = this.managedDirectory(session)
+    this.assertRealDirectory(directory)
+    return path.join(directory, `${id}.json`)
   }
 
   private sandboxRoot(session: Identity): string {
@@ -640,7 +803,7 @@ export function sanitizeSandboxFileName(raw: string): string {
 }
 
 /** 以硬链接的独占结果判定重名，不扫描历史，也不覆盖数据库外的同名文件。 */
-function publishExclusive(directory: string, staged: string, desired: string): string {
+function publishExclusive(directory: string, staged: string, desired: string, reserved: (candidate: string) => boolean): string {
   const ext = path.posix.extname(desired).slice(0, 32)
   const stem = path.posix.parse(desired).name
   for (let index = 1; index <= 8; index++) {
@@ -648,6 +811,7 @@ function publishExclusive(directory: string, staged: string, desired: string): s
     let name = stem.slice(0, FILE_ATTACHMENT_LIMITS.maxFileNameLength - suffix.length - ext.length)
     while (Buffer.byteLength(name + suffix + ext) > 255) name = name.slice(0, -1)
     const candidate = Buffer.from(name + suffix + ext).toString('utf8')
+    if (reserved(candidate)) continue
     try {
       linkSync(staged, path.join(directory, candidate))
       return candidate
@@ -658,36 +822,6 @@ function publishExclusive(directory: string, staged: string, desired: string): s
   throw failure('SANDBOX_FILE_DELIVERY_FAILED', '同名文件冲突，请重试')
 }
 
-/** 生成不含原始内容全文的非敏感结构化摘要（行数、键名与大小），供模型定位大表结构。 */
-export function summarizeStructuredData(value: unknown, byteSize: number): Record<string, unknown> {
-  if (Array.isArray(value)) {
-    const sample = value.find((item) => item && typeof item === 'object' && !Array.isArray(item)) as Record<string, unknown> | undefined
-    return {
-      format: 'json',
-      rootType: 'array',
-      itemCount: value.length,
-      ...(sample ? { sampleKeys: Object.keys(sample).slice(0, 30) } : {}),
-      byteSize,
-    }
-  }
-  if (value && typeof value === 'object') {
-    const record = value as Record<string, unknown>
-    const keys = Object.keys(record).slice(0, 30)
-    const arraySizes: Record<string, number> = {}
-    for (const key of keys) {
-      if (Array.isArray(record[key])) arraySizes[key] = (record[key] as unknown[]).length
-    }
-    return {
-      format: 'json',
-      rootType: 'object',
-      keys,
-      ...(Object.keys(arraySizes).length ? { arraySizes } : {}),
-      byteSize,
-    }
-  }
-  return { format: 'json', rootType: typeof value, byteSize }
-}
-
 function findReadyByIdempotencyKey(db: Database.Database, sessionId: string, keyHash: string): FileAttachment | null {
   const row = db.prepare(
     "SELECT metadata FROM attachments WHERE session_id = ? AND id LIKE 'fil_%' AND state = 'ready' AND json_extract(metadata, '$.idempotencyKeyHash') = ? LIMIT 1",
@@ -696,10 +830,28 @@ function findReadyByIdempotencyKey(db: Database.Database, sessionId: string, key
 }
 
 /** 沙盒展示同一份已送达消息文件；宿主仍沿用独立资源索引和查询。 */
-function sessionFilePredicate(session: Session): string {
-  const independent = "json_extract(metadata, '$.chatCopy') IS NULL"
-  const scope = session.executionMode === 'sandbox' ? `(${independent} OR (${DELIVERED_CHAT_FILE}))` : independent
+function sessionFilePredicate(session: Session, mcpEnabled = true): string {
+  const independent = `(json_extract(metadata, '$.chatCopy') IS NULL AND ${UNMANAGED_SESSION_FILE})`
+  const scope = session.executionMode === 'sandbox'
+    ? `(${independent} OR (${DELIVERED_CHAT_FILE})${mcpEnabled ? ` OR ${COMMITTED_SESSION_FILE}` : ''})` : independent
   return `session_id = ? AND id GLOB 'fil_*' AND state = 'ready' AND ${scope}`
+}
+
+function assertMcpFileDelivery(meta: StoredFileMetadata, mcp: McpResultFileSource, sandbox: boolean): void {
+  const { source } = meta
+  if (meta.sessionFileVersion !== 1 || meta.category !== 'mcp_data' || meta.kind !== 'file' || meta.mimeType !== 'application/json' ||
+      source.kind !== 'mcp' || source.runId !== mcp.runId || source.toolCallId !== mcp.toolCallId ||
+      source.serverId !== mcp.serverId || mcp.canonicalName !== `mcp/${source.serverId}/${source.toolName}` ||
+      meta.virtualPath !== `/inputs/${meta.id}.json`) throw sessionFileUnavailable()
+  const received = JSON.parse(mcp.output) as { text?: unknown } | null
+  const expected = { fileRef: createSessionFileRef(meta.id, meta.byteSize), ...(sandbox ? { virtualPath: meta.virtualPath } : {}),
+    ...(typeof received?.text === 'string' ? { text: received.text } : {}) }
+  if (!isDeepStrictEqual(received, expected)) throw sessionFileUnavailable()
+}
+
+function readdirIfPresent(directory: string): string[] {
+  try { return readdirSync(directory) }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error }
 }
 
 function projectSessionFile(meta: StoredFileMetadata & { sandboxChat?: true; sandboxDelivered?: number }): FileAttachment {
@@ -714,7 +866,7 @@ function projectSessionFile(meta: StoredFileMetadata & { sandboxChat?: true; san
 }
 
 function stripInternalMetadata(meta: StoredFileMetadata): FileAttachment {
-  const { txStaging: _txStaging, chatCopy: _chatCopy, ...clean } = meta
+  const { txStaging: _txStaging, chatCopy: _chatCopy, sessionFileVersion: _sessionFileVersion, ...clean } = meta
   return clean
 }
 

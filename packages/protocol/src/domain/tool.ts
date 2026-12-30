@@ -52,7 +52,9 @@ export interface ToolResult {
   fileChange?: ToolFileChange | null
   /** 非模型子调用的图片或会话文件描述；正文不内联大文件，文件随所属 Session 保存。 */
   attachments?: readonly import('./attachment.js').Attachment[]
-  /** 仅进程内暂存句柄：待与工具结果在同一 SQLite 事务中原子发布的沙盒文件 ID，不直接持久化。 */
+  /** 仅在来源调用与受管文件同事务提交成功后保存；普通结果不得伪造。 */
+  fileRef?: import('./session-file.js').FileRef
+  /** 仅进程内暂存句柄：待与结果同事务发布的文件 ID，不直接持久化。 */
   stagedFileIds?: readonly string[]
   /** 沙盒解释器重置提示；若存在则一并呈现给用户与模型。 */
   sandboxResetNotice?: import('./sandbox.js').SandboxResetNotice

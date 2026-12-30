@@ -204,7 +204,7 @@ export interface McpExecutionResult {
   content?: readonly ToolResultContent[]
   /** SDK 明确报告请求已发出时为 true；不得替代 SQLite running 边界。 */
   dispatched: boolean
-  /** 沙盒大结构化结果暂存句柄；由上层在工具结果 SQLite 事务内同事务提交。 */
+  /** 大结构化结果暂存句柄；只有工具结果事务成功后才可交付引用。 */
   stagedFiles?: readonly import('./sandbox.js').StagedSandboxFileRef[]
 }
 
@@ -223,7 +223,8 @@ export interface PreparedMcpCall {
   readonly serverId: string
   readonly credentialVersion: number
   readonly configFingerprint: string
-  dispatch(outputSecrets?: readonly string[]): Promise<McpExecutionResult>
+  /** 确认收到并选定本地文件交付时通知宿主；后续取消不能误报远端结果未知。 */
+  dispatch(outputSecrets?: readonly string[], onFileDelivery?: () => void): Promise<McpExecutionResult>
   dispose(): Promise<void> | void
 }
 

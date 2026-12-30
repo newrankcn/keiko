@@ -3,13 +3,13 @@
 一条消息只有一份有序清单：提交 `attachmentIds`，宿主按相同顺序返回 [ChatAttachment](./schemas.md#chatattachment) 数组 `attachments`。`kind` 区分 `image` 和 `file`，不另设消息级 `fileIds` 或 `files`。附件是只读会话副本，不写入项目；普通会话的 `@` 引用工作区原件，沙盒会话的 `@` 只引用当前会话文件。下文 JSON 响应结构指成功包络 `{ code: 0, data, msg: "success" }` 中的 `data`，二进制下载除外。
 
 - Gateway 声明 `chat-attachments` 后，Desktop/Web 本地普通和项目会话可选择、拖入或粘贴实际文件，首条消息、普通模式和计划模式均可只发附件。只声明 `chat-images` 的旧 Gateway 仅使用原图片入口；文件或新版 `/plan` 附件任务须升级，不能过滤掉文件后发送。
-- Gateway 声明 `sandbox-chat-attachments` 后，本地沙盒同样从输入框添加图片和文件；点发送才创建新会话或上传，支持只发附件。Excel 等原始数据文件交给沙盒 Python，图片仍走视觉输入。旧 Gateway 不支持沙盒消息级附件，客户端提示升级，不自动改用独立上传或宿主执行。
-- 渠道入站与可在 Web 续聊的渠道会话仍只支持既有文字与图片；自动化不新增聊天文件入口。沙盒原始数据文件的消息级上传仅供 Desktop/Web；扩展仍用既有接口上传。
+- Gateway 声明 `sandbox-chat-attachments` 后，本地沙盒也可从输入框添加图片和文件，使用相同的新版准入。两种模式都在点发送时才创建会话和上传，支持只发附件。不支持沙盒消息附件的旧 Gateway 提示升级，不自动改用独立上传或宿主执行。
+- 新版 PDF、Excel 上传仅供 Desktop/Web 本地会话。渠道入站和渠道 Web 续聊仍只支持已有文字与图片；自动化和扩展不扩大现有附件权限。
 - 所有端点沿用 Bearer、Origin、就绪和会话门禁；上传需要 `chat:write`，投递或编辑 Full 会话还需 `chat:full_access`。扩展使用[类型化 API](../../extensions/api/conversations.md#计划与附件)，不自行拼接路由。
 
 ## 读取限制
 
-`GET /v1/attachments/limits`，已登录，HTTP 200。普通会话读取 `attachmentLimits`，支持沙盒消息附件的服务另返回 `sandboxAttachmentLimits`。旧字段 `limits` 与 `attachmentLimits.image` 相同，不表示可以发送 8 张图。
+`GET /v1/attachments/limits`，已登录，HTTP 200。普通会话读取 `attachmentLimits`，支持沙盒消息附件的服务另返回 `sandboxAttachmentLimits`。新版两者值相同；以下示例省略与 `attachmentLimits` 相同的 `sandboxAttachmentLimits`。旧服务可能声明不同限额，客户端以实际响应为准。`limits` 为兼容图片视图，与 `attachmentLimits.image` 相同。仅在 `file.documentMimeTypes` 中声明的文档才能上传和读取；解析器缺失时无此字段。
 
 ```json
 {
@@ -17,16 +17,10 @@
     "maxCount": 8,
     "maxFileBytes": 10485760,
     "maxTotalBytes": 20971520,
-    "file": { "encoding": "utf-8" },
-    "image": {
-      "maxCount": 4, "maxFileBytes": 10485760, "maxTotalBytes": 20971520,
-      "maxPixels": 25000000, "mimeTypes": ["image/png", "image/jpeg", "image/webp"]
-    }
-  },
-  "sandboxAttachmentLimits": {
-    "maxCount": 8,
-    "maxFileBytes": 52428800,
-    "maxTotalBytes": 104857600,
+    "file": {
+      "encoding": "utf-8",
+      "documentMimeTypes": ["application/pdf", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.ms-excel"]
+    },
     "image": {
       "maxCount": 4, "maxFileBytes": 10485760, "maxTotalBytes": 20971520,
       "maxPixels": 25000000, "mimeTypes": ["image/png", "image/jpeg", "image/webp"]
@@ -39,10 +33,10 @@
 }
 ```
 
-两种模式每条均最多 8 件，图片最多 4 张，正文和引用另计。普通会话单件 10 MiB、附件合计 20 MiB；沙盒数据文件单件 50 MiB、附件合计 100 MiB。两种模式的图片子集均限单张 10 MiB、合计 20 MiB、单张 2500 万像素。
+两种模式每条最多 8 件、单件 10 MiB、合计 20 MiB；其中图片最多 4 张且单张最多 2500 万像素。正文和引用另计。
 
-- 普通文件：非空 UTF-8，可带 BOM、无后缀或无已知 MIME。代码、XML、JSON、配置、日志、Markdown、CSV 等按文本读取，不自动解析表格。拒绝空文件、非 UTF-8、二进制、PDF、Office、压缩包及音视频。可先导出 UTF-8 文本或 CSV。
-- 沙盒文件：非空原始文件，不在上传时展开 Excel、PDF 或压缩包。格式能否解析取决于隔离环境中的 Python 和预装库，MIME 不构成执行许可。
+- 文本：非空 UTF-8，可带 BOM、无后缀或无已知 MIME。代码、XML、JSON、日志、Markdown、CSV 等按文本读取，不自动解析表格。
+- 文档：PDF、Excel（`.xlsx`、`.xls`）。以实际字节和文档结构为准，不信任扩展名或客户端 MIME。上传校验结构并保存原字节，不抽取全文；不接受通用压缩包、其他 Office 格式、任意二进制或受密码保护的文档。
 - 图片：按字节识别 PNG、JPEG、WebP。校验容器、尺寸与 Photon 解码，拒绝动画及已识别格式的损坏图片，不降级为文件；保留原图且禁用 Pi 隐式缩放。其他图像格式不属于原生视觉输入。只有本次或有效上下文存在原生图片时才要求视觉模型，不会丢图或自动换模型。供应商可能另有限制。
 
 ## 上传对话附件
@@ -70,7 +64,7 @@
 }
 ```
 
-同名文件可有不同 ID。Web 发送时才上传，按选择时的下标回填，不能按完成顺序追加。上传成功不代表消息已受理，也不代表模型已获得读取权限。
+文档的 `kind` 仍为 `file`，成功校验后另含 `documentFormat: "pdf" | "xlsx" | "xls"` 和对应 MIME。客户端不提交此标记。文件同名可有不同 ID。Web 在发送时才上传，按选择下标回填，不按上传完成顺序追加。上传成功不代表消息已受理，也不代表模型可读。
 
 ## 发送、编辑与重试
 
@@ -103,15 +97,20 @@
 | 队列编辑 | 完整替换，省略视为空；例如 `{"revision":1,"input":"看日志","attachmentIds":["fil_00000000-0000-4000-8000-000000000003"]}` 仅保留日志 |
 | 引导、继续、恢复 | 使用对应输入已保存的清单，不重新上传或重复注入。引导属于自己的正式消息，不并入 `Run.attachments` |
 
+已正式发送或已受理入队的旧清单保留原 ID、字节和虚拟路径，含超出新版限额的沙盒旧附件；只改正文且有序清单不变可沿用。改变附件顺序或内容、新发消息按新版规则，旧沙盒文件 ID 不能绕开新准入。
+
 上传部分失败只补缺项。提交响应丢失时，先按原投递方式、消息键和完整清单核实受理结果；同键换序返回 `409 IDEMPOTENCY_CONFLICT`。本地直发和队列的首次受理摘要随会话持久化。只有确认未受理且副本失效时，才从本地原件补传缺项；`ATTACHMENT_NOT_FOUND` 可在 `data.unavailableAttachmentIds` 标出失效 ID。清单变化须用新消息键。
 
 ## 模型读取与历史
 
 [Run、Message 和队列快照](./schemas.md#chatattachment)按用户顺序投影；SSE 不内联文件字节。`Run.attachments` 只来自初始用户消息。混排时模型收到有序编号、名称、类型、大小、摘要和 ID，图片按子序列映射到原生图片槽位。纯图沿用原生输入。文件名和正文是资料，不构成指令、记忆授权或目录授权。
 
-普通文件由 `attachment_read` 读取；沙盒数据文件清单另附稳定的 `/attachments/<id>[.<后缀>]` 只读路径，模型使用 `sandbox_python` 读取。图片仍仅作视觉输入，不挂载为 Python 文件。两种文件读取方式均要求模型支持工具调用；只有本会话**正式送达**的数据文件会挂载，草稿、暂存和仅入队不会授予访问。
+文本和文档都需要支持工具调用的模型。仅当前活动 Run 可按文件 `id` 读取本 Agent、本会话仍有效的**正式用户消息**附件，不能传路径。上传、仅入队和工具产物不授予此权限。两种会话用同一工具，普通会话不依赖沙盒，也不会把文档原件自动上传给模型供应商。
 
-`attachment_read` 也可读取沙盒中符合普通文本规则的附件（非空 UTF-8，单件最多 10 MiB）。仅当前活动 Run 可读本 Agent、本会话仍有效的正式用户消息所引用文件，支持后续追问。上传、待发和工具产物本身不授予该权限。参数为文件 `id`（不接受路径）、可选 `line`（从 1 开始）、`column`（从 0 开始的 UTF-16 偏移）、`limit`（默认 100，最多 500）、`query`（单行字面关键词，最多 256 字符）。输出 `lines: [{ line, column, text }]` 和 `next: { line, column } | null`，按工具预算且最多 32 KiB，长行分段。工具不可用时不能以展开全文替代。
+- `attachment_read`：非空 UTF-8 文本。可传 `line`（从 1 开始）、`column`（从 0 开始的 UTF-16 偏移）、`limit`（默认 100，最多 500）、`query`（单行字面关键词，最多 256 字符）。输出 `lines: [{ line, column, text }]` 和 `next: { line, column } | null`，过长的行分段。
+- `attachment_document_read`：仅限带 `documentFormat` 的 PDF/Excel。不带范围时，PDF 返回 `pageCount`，Excel 返回 `sheetCount` 与工作表列表。PDF 传 `page`（从 1 开始）读文本，用 `nextOffset` 作为下次同页 `offset`（UTF-16）；`noText: true` 表示该页没有可提取正文，不做 OCR。Excel 传确切 `sheet` 和 `row`、`column`（从 1 开始）、`rows`（默认 20，最多 100）、`columns`（默认 12，最多 32），用 `nextRow` 续读，列出的 `truncatedColumns` 为文本已缩短的列。工作表列表可按 `nextOffset` 续读。不运行宏、公式，不追外部链接。
+
+两种工具均使用实际输出预算且最多 32 KiB；工具不可用时不展开原件替代。沙盒仍提供原来的 `/attachments/<id>[.<后缀>]` 只读路径，Python 可用于历史数据或额外计算。图片只走原生视觉输入，不挂载为 Python 文件。
 
 ## 获取附件内容
 
@@ -119,11 +118,11 @@
 
 ## 会话文件
 
-这是会话资源 API，不是第二套消息字段。列出已提交的独立上传、MCP 数据集、报告等；沙盒还列出已正式送达的消息数据文件，不包含图片和仅入队的附件。宿主不因历史文件数量或容量拒绝本次合规写入。
+这是会话资源 API，不是第二套消息字段。列出已提交的独立上传和报告等；沙盒还列出授权用户可见的 MCP 数据集与已正式送达的消息数据文件，不包含图片和仅入队的附件。普通会话的新版 MCP 原件仅通过模型侧 [受管 `read`](./mcp.md#大结构化结果与-read) 读取，不列出、不经此 API 下载。宿主不因历史文件数量或容量拒绝本次合规写入。
 
 - `POST /v1/sessions/:sessionId/files`：保留独立资源上传接口，`chat:write`，原始字节，单件最多 50 MiB。支持 `Content-Type`、编码后的 `X-Keiko-File-Name` 和可选 `Idempotency-Key`，同键不同文件冲突。HTTP 201 返回 `{ file: FileAttachment }`，同名文件独占发布，不覆盖原件。独立资源不是沙盒消息附件，可在沙盒通过 `@` 引用；普通会话仍可按现有来源和文本限制引用合规的用户上传资源。
 - `GET /v1/sessions/:sessionId/files?limit=30`：已登录，HTTP 200 返回 `{ files: FileAttachment[], nextCursor: string | null }`，按 `(created_at, id)` 降序。`limit` 为 1–100，默认 30。可传 `search` 按文件显示名字面匹配（最多 256 字符，ASCII 字母不区分大小写）。翻页时使用上页 `nextCursor` 并保留搜索条件；游标限本会话当前匹配的资源，失效返回 400。不传分页或搜索参数时仍返回原顺序的完整 `{ files }`。
-- 下载复用[附件内容接口](#获取附件内容)。沙盒的「会话文件」和 `@` 使用该索引，回复下方直接展示已交付的 Python 产物，支持下载和受支持的位图预览；HTML、SVG 等只下载。`sandbox_files` 同样按页列出 `/attachments` 和 `/inputs`，使用实际返回的最后一项续读。Python 单次交付最多 20 件、单件 50 MiB、合计 100 MiB，超限整批不保存。MCP 数据文件单件 50 MiB；读取以返回的 `virtualPath` 为准，不用显示名拼路径。解释器回收不删除已保存的文件。
+- 下载复用[附件内容接口](#获取附件内容)。沙盒的「会话文件」和 `@` 使用该索引，回复下方直接展示已交付的 Python 产物，支持下载和受支持的位图预览；HTML、SVG 等只下载。`sandbox_files` 同样按页列出 `/attachments` 和 `/inputs`，使用实际返回的最后一项续读。Python 单次交付最多 20 件、单件 50 MiB、合计 100 MiB，超限整批不保存。MCP 数据文件单件 50 MiB；沙盒 Python 使用返回的 `virtualPath`，共用 `read` 使用 `fileRef.path`，均不按显示名拼路径。关闭 MCP 工具组不改变已授权用户的历史界面，但后续 Run 的模型列表和 Python 不再得到新版 MCP 文件。解释器回收不删除已保存的文件。
 
 ## 文件与生命周期
 
@@ -141,11 +140,11 @@
 | 50802 | 404 | `MODEL_NOT_FOUND` | 模型不可用 |
 | 51301 | 400 | `ATTACHMENT_INVALID` | ID、内容、格式、像素或来源不合规 |
 | 51302 | 413 | `ATTACHMENT_TOO_LARGE` | 单件超过限制 |
-| 51303 | 400 | `ATTACHMENT_LIMIT_EXCEEDED` | 本条数量、合计字节或临时上传保护触发 |
+| 51303 | 400 | `ATTACHMENT_LIMIT_EXCEEDED` | 附件数量、合计字节、解析资源或临时上传保护触发 |
 | 51304 | 404 | `ATTACHMENT_NOT_FOUND` | 不存在、归属不符、暂存失效或尚未就绪 |
 | 51306 | 400 | `MODEL_IMAGE_UNSUPPORTED` | 当前模型不支持图片输入 |
 | 51307 | 507 | `ATTACHMENT_STORAGE_FULL` | 实际磁盘空间不足或系统配额耗尽，释放空间后重试 |
-| 51308 | 400 | `ATTACHMENT_READ_UNAVAILABLE` | 所选模型不能调用工具，或该模式的文件读取工具不可用 |
+| 51308 | 400 | `ATTACHMENT_READ_UNAVAILABLE` | 所选模型不能调用所需工具，或 Gateway 的文档读取不可用 |
 | 52806 | 413 | `SANDBOX_QUOTA_EXCEEDED` | 沙盒文件超过单次数量或大小限制，不是会话已满 |
 
 通用鉴权、就绪、会话、并发和其他错误见[完整字典](./errors.md)。

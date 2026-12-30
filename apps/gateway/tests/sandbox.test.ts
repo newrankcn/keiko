@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_AGENT_LIMITS,
+  createSessionFileRef,
   type AgentConfig,
   type FileAttachment,
   type SandboxCapabilitySummary,
@@ -263,8 +264,8 @@ describe('Sandbox SQLite storage, file delivery, cross-session history isolation
       prepare: () => { throw new Error('unused') },
     })
     const fileStore = new SandboxFileStore(paths, agentStores, store, coordinator)
-    store.installToolResultFileCommitter((session, stagedFileIds) =>
-      fileStore.commitStagedFilesInTransaction(session, stagedFileIds),
+    store.installToolResultFileCommitter((session, stagedFileIds, mcp) =>
+      fileStore.commitStagedFilesInTransaction(session, stagedFileIds, mcp), (session, ids) => fileStore.discardStagedFiles(session, ids),
     )
 
     const linuxCap = new SandboxCapabilityService(
@@ -411,16 +412,17 @@ describe('Sandbox SQLite storage, file delivery, cross-session history isolation
         name: 'mcp/sales/query',
         arguments: '{}',
         status: 'running',
+        mcpServerId: 'sales', mcpCredentialVersion: 1, mcpConfigFingerprint: 'sales-fixture',
       })
+      const signal = new AbortController().signal
+      const scope = { agentId: 'analyst', sessionId: s1.id, runId, executionMode: 'sandbox' as const }
+      const jsonText = '{"rows":[{"region":"East","revenue":500}]}'
       const staged = await fileStore.stageMcpStructuredResult({
-        agentId: 'analyst',
-        sessionId: s1.id,
-        runId,
-        toolCallId: 'tc_mcp_1',
-        serverId: 'sales',
-        toolName: 'query',
-        value: { rows: [{ region: 'East', revenue: 500 }] },
+        ...scope, toolCallId: 'tc_mcp_1', serverId: 'sales', toolName: 'query', jsonText, signal,
       })
+      const fileRef = createSessionFileRef(staged.fileId, staged.byteSize)
+      const output = JSON.stringify({ fileRef, virtualPath: staged.virtualPath })
+      await expect(fileStore.readSessionFile(scope, staged.fileId, {}, 4096, signal)).rejects.toMatchObject({ code: 'ATTACHMENT_NOT_FOUND' })
       // 尚未提交前 listFiles 不可见
       expect((await fileStore.listFiles(s1.id)).some((f) => f.id === staged.fileId)).toBe(false)
 
@@ -430,15 +432,24 @@ describe('Sandbox SQLite storage, file delivery, cross-session history isolation
         result: {
           toolCallId: 'tc_mcp_1',
           status: 'succeeded',
-          output: 'delivered',
+          output,
           isTruncated: false,
           durationMs: 10,
           stagedFileIds: [staged.fileId],
         },
-        toolMessage: { id: 'msg_t1', sessionId: s1.id, runId, recordId: '0', role: 'tool', content: 'delivered', toolCallId: 'tc_mcp_1', createdAt: now },
+        toolMessage: { id: 'msg_t1', sessionId: s1.id, runId, recordId: '0', role: 'tool', content: output, toolCallId: 'tc_mcp_1', createdAt: now },
         event: { runId, seq: 0, type: 'tool.finished', timestamp: now, data: { toolCallId: 'tc_mcp_1', status: 'succeeded' } },
       })
       expect(committedResult.stagedFileIds).toBeUndefined()
+      expect(committedResult.fileRef).toEqual(fileRef)
+      await expect(fileStore.readSessionFile(scope, staged.fileId, {}, 4096, signal)).resolves.toEqual({ text: jsonText, next: null })
+      const projected = await fileStore.prepareInputFilesDirectory(scope, true, signal)
+      expect(fs.readFileSync(path.join(projected.directory, `${staged.fileId}.json`), 'utf8')).toBe(jsonText)
+      expect(projected.managed.size).toBe(1)
+      expect((await fileStore.listFilePage(s1.id, {}, { scope, mcpEnabled: false })).items.map((file) => file.id)).toEqual([uploaded.id])
+      const restricted = await fileStore.prepareInputFilesDirectory(scope, false, signal)
+      expect(fs.readdirSync(restricted.directory)).toEqual(['sales.csv'])
+      expect(restricted.managed.size).toBe(0)
       const fileAtt = committedResult.attachments?.find((a): a is FileAttachment => 'kind' in a && a.kind === 'file')
       expect(fileAtt?.id).toBe(staged.fileId)
       expect((await fileStore.listFiles(s1.id)).some((f) => f.id === staged.fileId)).toBe(true)
@@ -685,6 +696,9 @@ describe('Sandbox SQLite storage, file delivery, cross-session history isolation
     const pool = new LinuxSandboxInterpreterPool(paths.runtimePath, cap, fileStore)
 
     try {
+      const now = new Date().toISOString()
+      agentStores.getDatabase('analyst').prepare("INSERT INTO runs (id, session_id, status, created_at, updated_at) VALUES (?, ?, 'running', ?, ?)")
+        .run('run_pool_1', session.id, now, now)
       const first = await pool.executePython({
         agentId: 'analyst',
         sessionId: session.id,
@@ -715,7 +729,7 @@ describe('Sandbox SQLite storage, file delivery, cross-session history isolation
       const second = await pool.executePython({
         agentId: 'analyst',
         sessionId: session.id,
-        runId: 'run_pool_2',
+        runId: 'run_pool_1',
         toolCallId: 'tc_pool_2',
         code: 'print("after-oom")',
         timeoutMs: 10_000,

@@ -32,6 +32,8 @@ export interface ToolContext {
   excludedRoots?: readonly string[]
   /** 环境配置引用（若有） */
   environmentRef?: string
+  /** 仅当当前本地 Run 有可用的受管 read 时，由 Pi 宿主允许 MCP 大结果暂存。 */
+  mcpResultFileDelivery?: true
   /** 当前 Run 的 MCP 依赖快照；仅供本地目录检索工具使用。 */
   mcpSnapshot?: McpRunSnapshot
   /** 当前 Run 可读取的已校验 Skill Bundle，不扩大通用 allowedRoots。 */

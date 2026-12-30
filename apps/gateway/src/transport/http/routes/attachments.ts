@@ -1,4 +1,4 @@
-import { CHAT_ATTACHMENT_LIMITS, CHAT_IMAGE_LIMITS, FILE_ATTACHMENT_LIMITS, SANDBOX_CHAT_ATTACHMENT_LIMITS, isFileAttachmentId } from '@keiko/protocol'
+import { CHAT_ATTACHMENT_LIMITS, CHAT_DOCUMENT_ATTACHMENT_LIMITS, CHAT_IMAGE_LIMITS, FILE_ATTACHMENT_LIMITS, isFileAttachmentId } from '@keiko/protocol'
 import type { FastifyInstance } from 'fastify'
 import type { ChatAttachmentService } from '../../../infrastructure/chat-attachment-service.js'
 import type { SandboxFileStore } from '../../../infrastructure/sandbox/sandbox-file-store.js'
@@ -12,11 +12,12 @@ export async function registerAttachmentRoutes(
   if (service) {
     await app.register(async (scope) => {
       scope.removeAllContentTypeParsers()
-      const bodyLimit = sandboxFiles ? SANDBOX_CHAT_ATTACHMENT_LIMITS.maxFileBytes : CHAT_ATTACHMENT_LIMITS.maxFileBytes
+      const bodyLimit = CHAT_ATTACHMENT_LIMITS.maxFileBytes
+      const attachmentLimits = service.supportsDocuments ? CHAT_DOCUMENT_ATTACHMENT_LIMITS : CHAT_ATTACHMENT_LIMITS
       scope.addContentTypeParser('*', { parseAs: 'buffer', bodyLimit }, (_request, body, done) => done(null, body))
       scope.get('/v1/attachments/limits', { config: { authenticatedOnly: true } }, async () => ({
-        limits: CHAT_IMAGE_LIMITS, attachmentLimits: CHAT_ATTACHMENT_LIMITS,
-        ...(sandboxFiles ? { sandboxAttachmentLimits: SANDBOX_CHAT_ATTACHMENT_LIMITS } : {}),
+        limits: CHAT_IMAGE_LIMITS, attachmentLimits,
+        ...(sandboxFiles ? { sandboxAttachmentLimits: attachmentLimits } : {}),
       }))
       scope.post<{ Params: { sessionId: string } }>('/v1/sessions/:sessionId/attachments', { bodyLimit, config: { requiredPermission: 'chat:write' } }, async (request, reply) => {
         if (!Buffer.isBuffer(request.body)) throw Object.assign(new Error('请以二进制请求体上传附件'), { code: 'ATTACHMENT_INVALID' })

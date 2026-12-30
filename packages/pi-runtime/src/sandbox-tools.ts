@@ -37,7 +37,10 @@ export function createSandboxTools(
     async execute(input: unknown, context: ToolContext): Promise<ToolResult> {
       const startedAt = Date.now()
       assertSandboxContext(context)
-      const page = await fileStore.listFilePage(context.sessionId!, input as import('@keiko/protocol').SessionFileQuery)
+      const page = await fileStore.listFilePage(context.sessionId!, input as import('@keiko/protocol').SessionFileQuery, {
+        scope: { agentId: context.agentId!, sessionId: context.sessionId!, runId: context.runId!, executionMode: 'sandbox' },
+        mcpEnabled: context.runConfig?.toolCapabilities?.mcp !== false,
+      })
       const files: unknown[] = []
       let nextCursor = page.nextCursor
       for (const file of page.items) {
@@ -108,6 +111,7 @@ export function createSandboxTools(
         ...(params.outputFiles?.length ? { outputFiles: params.outputFiles } : {}),
         timeoutMs: remainingMs,
         maxOutputBytes: context.maxOutputBytes,
+        mcpEnabled: context.runConfig?.toolCapabilities?.mcp !== false,
         signal: context.signal,
       })
 

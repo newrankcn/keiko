@@ -7,18 +7,23 @@ function fixture() {
   const limits = { maxConcurrentExecutions: 1, maxResidentInterpreters: 1, scriptTimeoutMs: 1_000, maxLifetimeMs: 60_000 }
   const capabilities = { assertAvailable: vi.fn(), getEffectiveLimits: () => limits }
   const files = { prepareMessageFilesDirectory: vi.fn(() => '/message-files'), stageSandboxOutputFile: vi.fn(),
+    prepareInputFilesDirectory: vi.fn(async () => ({ directory: '/inputs-files', managed: new Set<string>() })),
     discardStagedFiles: vi.fn().mockResolvedValue(undefined) }
   const pool = new LinuxSandboxInterpreterPool('', capabilities as never, files as never)
   const runScriptFrame = vi.fn()
   const spawnInterpreter = vi.fn(async () => ({ generation: 'test', createdAt: Date.now(), key: 'main:s' }))
-  const signalProcessGroup = vi.fn(() => true)
-  Object.assign(pool, { spawnInterpreter, runScriptFrame, signalProcessGroup, destroyEntry: async () => undefined })
-  const deliver = (outputs: { byteSize: number }[], outputLimitExceeded = false) => {
+  const signalProcessGroup = vi.fn((_entry: unknown, _signal: string) => true)
+  const destroyEntry = vi.fn(async (entry: { key: string }, _reason: string, _notify: boolean) => {
+    const resident = (pool as unknown as { interpreters: Map<string, unknown> }).interpreters
+    if (resident.get(entry.key) === entry) resident.delete(entry.key)
+  })
+  Object.assign(pool, { spawnInterpreter, runScriptFrame, signalProcessGroup, destroyEntry })
+  const deliver = (outputs: { byteSize: number }[], outputLimitExceeded = false, mcpEnabled = true) => {
     runScriptFrame.mockResolvedValueOnce({ type: 'result', status: 'succeeded', gen: 'test', toolCallId: 'tc', outputs, outputLimitExceeded })
     return pool.executePython({ agentId: 'main', sessionId: 's', runId: 'r', toolCallId: 'tc', code: 'pass',
-      maxOutputBytes: 512, timeoutMs: 1000, signal: new AbortController().signal })
+      maxOutputBytes: 512, timeoutMs: 1000, mcpEnabled, signal: new AbortController().signal })
   }
-  return { pool, deliver, files, spawnInterpreter, signalProcessGroup }
+  return { pool, deliver, files, spawnInterpreter, signalProcessGroup, destroyEntry }
 }
 
 describe('沙盒产物单次交付保护', () => {
@@ -27,11 +32,30 @@ describe('沙盒产物单次交付保护', () => {
     try {
       await deliver([])
       await deliver([])
-      expect(spawnInterpreter).toHaveBeenCalledExactlyOnceWith('main', 's', '/message-files')
+      expect(spawnInterpreter).toHaveBeenCalledExactlyOnceWith('main', 's', '/message-files', '/inputs-files')
       expect(files.prepareMessageFilesDirectory).toHaveBeenCalledTimes(2)
       expect(files.prepareMessageFilesDirectory).toHaveBeenLastCalledWith({ id: 's', agentId: 'main' })
       const resume = signalProcessGroup.mock.invocationCallOrder[1]!
       expect(files.prepareMessageFilesDirectory.mock.invocationCallOrder[1]!).toBeLessThan(resume)
+      expect(files.prepareInputFilesDirectory.mock.invocationCallOrder[1]!).toBeLessThan(resume)
+    } finally { await pool.stop() }
+  })
+
+  it('只新增受管输入时复用解释器，撤销时在执行前销毁旧解释器及已打开文件', async () => {
+    const { pool, deliver, files, spawnInterpreter, destroyEntry, signalProcessGroup } = fixture()
+    try {
+      files.prepareInputFilesDirectory.mockResolvedValueOnce({ directory: '/inputs-files', managed: new Set(['one']) })
+        .mockResolvedValueOnce({ directory: '/inputs-files', managed: new Set(['one', 'two']) })
+      await deliver([])
+      await deliver([])
+      expect(spawnInterpreter).toHaveBeenCalledTimes(1)
+      expect(destroyEntry).not.toHaveBeenCalled()
+      const result = await deliver([], false, false)
+      expect(result.resetNotice?.reason).toBe('inputs_revoked')
+      expect(destroyEntry).toHaveBeenCalledWith(expect.anything(), 'inputs_revoked', false)
+      expect(spawnInterpreter).toHaveBeenCalledTimes(2)
+      expect(destroyEntry.mock.invocationCallOrder[0]!).toBeLessThan(spawnInterpreter.mock.invocationCallOrder[1]!)
+      expect(signalProcessGroup.mock.calls.filter((args) => args[1] === 'SIGCONT')).toHaveLength(1)
     } finally { await pool.stop() }
   })
 

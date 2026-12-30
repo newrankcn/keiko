@@ -1,6 +1,6 @@
 import { getModelThinkingLevels, getDefaultThinkingLevel, classifyInput, MAX_COMMAND_SPANS, assertContentReferenceCommand, resolveAgentToolCapabilities,
-  type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
-import { chatImageModelError, draftAttachmentErrors, inspectDraftAttachment, type AttachmentLimits, type AttachmentMode, type DraftAttachment } from '../../models/conversation/chat-attachments.js'
+  type ChatAttachmentUploadLimits, type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
+import { attachmentFormatHint, chatImageModelError, draftAttachmentErrors, inspectDraftAttachment, type AttachmentMode, type DraftAttachment } from '../../models/conversation/chat-attachments.js'
 import type { DraftReference } from '../../models/conversation/content-reference-draft.js'
 import { PromptModelMenu } from './PromptModelMenu.js'
 import { appStore } from '../../models/workspace/app-store.js'
@@ -228,7 +228,7 @@ export function PromptComposer({
     updateDraft(draftKey, (current) => ({ ...current, input, tags, references }))
   const [submitting, setSubmitting] = useState(false)
   const [composerError, setComposerError] = useState<string | null>(null)
-  const [limitsResult, setLimitsResult] = useState<{ mode: AttachmentMode; limits?: AttachmentLimits } | null>(null)
+  const [limitsResult, setLimitsResult] = useState<{ mode: AttachmentMode; limits?: ChatAttachmentUploadLimits } | null>(null)
   const [limitsAttempt, setLimitsAttempt] = useState(0)
   const fileInput = useRef<HTMLInputElement>(null)
   const activeDraftKey = useRef(draftKey)
@@ -272,7 +272,7 @@ export function PromptComposer({
     }
     const additions: DraftAttachment[] = files.map((file) => ({ id: createUuid(), file, kind: 'file', checking: true }))
     updateDraft(draftKey, (current) => ({ ...current, attachments: [...current.attachments, ...additions] }))
-    for (const item of additions) void inspectDraftAttachment(item, limits, isSandbox ? 'sandbox' : 'host').then(promptDraftStore.getState().finishAttachment)
+    for (const item of additions) void inspectDraftAttachment(item, limits, attachmentMode === 'sandbox' ? 'sandbox' : 'host').then(promptDraftStore.getState().finishAttachment)
   }
   const isComposingRef = useRef(false)
   const localEditorRef = useRef<PromptEditorHandle>(null)
@@ -513,6 +513,7 @@ export function PromptComposer({
                 directoryDisabled={directoryDisabled || isRunning || hasQuestion}
                 isPickingDirectory={!isSandbox && isPickingDirectory}
                 imagesOnly={attachmentMode === 'images'}
+                attachmentHint={allowsFiles && limits ? attachmentFormatHint(limits) : undefined}
                 onAddAttachments={attachmentMode !== 'off' || attachmentUnavailableReason ? () => fileInput.current?.click() : undefined}
                 attachmentUnavailableReason={attachmentMode !== 'off' || attachmentUnavailableReason ? cannotAddAttachments : undefined}
                 onRetryAttachmentLimits={limitInfo && !limits ? () => { setComposerError(null); setLimitsAttempt((attempt) => attempt + 1) } : undefined}

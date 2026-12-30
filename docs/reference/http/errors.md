@@ -303,6 +303,7 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 50924 | `MCP_OAUTH_FLOW_NOT_FOUND` | 404 | MCP OAuth 授权会话不存在或已过期 |
 | 50925 | `MCP_OAUTH_FLOW_CONFLICT` | 409 | MCP OAuth 授权会话状态冲突 |
 | 50926 | `MCP_OAUTH_CALLBACK_INVALID` | 400 | MCP OAuth 回调地址无效或与当前授权会话不匹配 |
+| 50927 | `MCP_RESULT_DELIVERY_FAILED` | 500 | MCP 调用已返回，本地未保存结果文件 |
 
 <a id="51000"></a>
 

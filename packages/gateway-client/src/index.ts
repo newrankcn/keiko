@@ -5,6 +5,7 @@ import type {
   CommandSpan,
   Approval,
   ApprovalDecision,
+  ChatAttachmentUploadLimits,
   CreateProjectInput,
   CreateProjectWorktreeInput,
   GitWorktree,
@@ -1731,15 +1732,15 @@ export class KeikoGatewayClient {
   }
 
   /** 新端按能力读取统一限制；旧 Gateway 仍使用 getImageLimits。 */
-  async getAttachmentLimits(signal?: AbortSignal): Promise<typeof import('@keiko/protocol/domain').CHAT_ATTACHMENT_LIMITS> {
-    const result = await this.request<{ attachmentLimits: typeof import('@keiko/protocol/domain').CHAT_ATTACHMENT_LIMITS }>('/v1/attachments/limits', { signal })
+  async getAttachmentLimits(signal?: AbortSignal): Promise<Required<ChatAttachmentUploadLimits>> {
+    const result = await this.request<{ attachmentLimits?: Required<ChatAttachmentUploadLimits> }>('/v1/attachments/limits', { signal })
     if (!result.attachmentLimits) throw new Error('请升级 Gateway 后再添加文件')
     return result.attachmentLimits
   }
 
-  /** 沙盒附件与普通附件共用提交入口，但数据文件上限按服务端独立声明。 */
-  async getSandboxAttachmentLimits(signal?: AbortSignal): Promise<typeof import('@keiko/protocol/domain').SANDBOX_CHAT_ATTACHMENT_LIMITS> {
-    const result = await this.request<{ sandboxAttachmentLimits?: typeof import('@keiko/protocol/domain').SANDBOX_CHAT_ATTACHMENT_LIMITS }>(
+  /** 新 Gateway 两边声明同一限制；旧 Gateway 仍返回独立的沙盒限制。 */
+  async getSandboxAttachmentLimits(signal?: AbortSignal): Promise<ChatAttachmentUploadLimits> {
+    const result = await this.request<{ sandboxAttachmentLimits?: ChatAttachmentUploadLimits }>(
       '/v1/attachments/limits', { signal },
     )
     if (!result.sandboxAttachmentLimits) throw new Error('请升级 Gateway 后再发送沙盒附件')

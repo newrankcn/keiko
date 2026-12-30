@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
-import { sandboxChatFilePath, type ChatAttachment, type ToolContext } from '@keiko/protocol'
+import { ATTACHMENT_DOCUMENT_TOOL_NAME, sandboxChatFilePath, type ChatAttachment, type ChatAttachmentPort, type ChatFileAttachment, type ToolContext } from '@keiko/protocol'
 import { conversationImageAttachments, externalizeConversationImages, hydrateConversationImages } from '../src/conversation-attachments.js'
 import { PiTaskRuntime } from '../src/task-runtime.js'
 import { createToolNameMap } from '../src/tool-name-map.js'
-import { attachmentExcerpt, attachmentManifest, createAttachmentReadTool } from '../src/attachment-tool.js'
+import { attachmentExcerpt, attachmentManifest, createAttachmentDocumentReadTool, createAttachmentReadTool } from '../src/attachment-tool.js'
 import { PiConversationStore } from '../src/conversation-store.js'
 import { createSandboxTools } from '../src/sandbox-tools.js'
 
@@ -130,13 +130,39 @@ describe('模型按需读取附件', () => {
     expect(readText).toHaveBeenLastCalledWith({ sessionId: 's', agentId: 'main', runId: 'r' }, file.id, context.signal)
   })
 
+  it.each(['host', 'sandbox'] as const)('%s 文件清单和文档工具按已送达 ID 分段读取，不接收路径或宿主归属参数', async (executionMode) => {
+    const pdf: ChatFileAttachment = { ...file, fileName: 'report.pdf', mimeType: 'application/pdf', documentFormat: 'pdf' }
+    const manifest = attachmentManifest([image, pdf], executionMode)
+    expect(manifest).toContain(ATTACHMENT_DOCUMENT_TOOL_NAME)
+    const [, entry] = JSON.parse(manifest.split('\n')[1]!)
+    expect(entry).toMatchObject({ number: 2, documentFormat: 'pdf', id: pdf.id })
+    expect(entry.virtualPath).toBe(executionMode === 'sandbox' ? sandboxChatFilePath(pdf) : undefined)
+    const readDocument = vi.fn<NonNullable<ChatAttachmentPort['readDocument']>>(async () =>
+      ({ format: 'pdf', page: 2, text: '摘要', noText: false, nextOffset: null }))
+    const tool = createAttachmentDocumentReadTool({ readDocument })
+    const scope = { ...context, runConfig: { ...context.runConfig!, executionMode, resourceAccess: {
+      ...context.runConfig!.resourceAccess, enabledTools: [ATTACHMENT_DOCUMENT_TOOL_NAME],
+    } } }
+    const result = await tool.execute({ id: pdf.id, page: 2 }, scope)
+    expect(readDocument).toHaveBeenCalledExactlyOnceWith({ agentId: 'main', runId: 'r', sessionId: 's' }, pdf.id, { page: 2 }, 512, scope.signal)
+    expect(JSON.parse(result.output)).toMatchObject({ page: 2, text: '摘要' })
+    await expect(tool.execute({ id: '/attachments/report.pdf' }, scope)).rejects.toThrow()
+    await expect(tool.execute({ id: pdf.id, rows: 101 }, scope)).rejects.toThrow()
+    await expect(tool.execute({ id: pdf.id, sessionId: 'other' }, scope)).rejects.toThrow()
+    await expect(tool.execute({ id: pdf.id }, { ...scope, runConfig: undefined })).rejects.toMatchObject({ code: 'TOOL_DENIED' })
+    await expect(tool.execute({ id: pdf.id }, { ...scope, signal: AbortSignal.abort() })).rejects.toThrow()
+    expect(readDocument).toHaveBeenCalledTimes(1)
+  })
+
   it('sandbox_files 在预算不足时从最后实际返回的 ID 续读，不调用全量列表', async () => {
     const files = Array.from({ length: 4 }, () => ({ ...file, id: 'fil_' + crypto.randomUUID(), category: 'upload', virtualPath: '/inputs/settings.xml' }))
     const listFilePage = vi.fn(async () => ({ items: files, nextCursor: null }))
     const [tool] = createSandboxTools({} as never, { listFilePage } as never)
     const result = await tool!.execute({ limit: 4 }, { ...context, runConfig: { ...context.runConfig!, executionMode: 'sandbox' } })
     const page = JSON.parse(result.output)
-    expect(listFilePage).toHaveBeenCalledWith('s', { limit: 4 })
+    expect(listFilePage).toHaveBeenCalledWith('s', { limit: 4 }, {
+      scope: { agentId: 'main', sessionId: 's', runId: 'r', executionMode: 'sandbox' }, mcpEnabled: true,
+    })
     expect(Buffer.byteLength(result.output)).toBeLessThanOrEqual(context.maxOutputBytes)
     expect(page.files.length).toBeLessThan(4)
     expect(page.nextCursor).toBe(page.files.at(-1).id)

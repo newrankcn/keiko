@@ -55,6 +55,7 @@ import {
 } from '@keiko/protocol'
 import type { AgentStoreManager } from './agent-store-manager.js'
 import { SqliteAgentStore } from './sqlite-agent-store.js'
+import { failedMcpFileDelivery, type McpResultFileSource } from './sqlite-session-files.js'
 import type { SqliteGlobalStore } from './sqlite-global-store.js'
 import type { StorageCoordinator } from './storage-coordinator.js'
 
@@ -118,10 +119,8 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   private agentAdmission: (agentId: string) => void = () => undefined
   private sandboxRunAdmission?: (session: Session) => void
   private discardToolFiles?: import('@keiko/protocol').SandboxFileStorePort['discardStagedFiles']
-  private toolResultFileCommitter?: (
-    session: Pick<Session, 'id' | 'agentId'>,
-    stagedFileIds: readonly string[],
-  ) => readonly import('@keiko/protocol').FileAttachment[]
+  private toolResultFileCommitter?: NonNullable<Parameters<SqliteAgentStore['saveToolResultAtomic']>[0]['commitStagedFiles']>
+  private reclaimRevokedFiles?: (session: Pick<Session, 'id' | 'agentId'>) => Promise<void>
 
   /** 宿主注入当前 Agent 名单检查；新引用必须在统一准入内复核，历史读取不受影响。 */
   installAgentAdmission(validate: (agentId: string) => void): void { this.agentAdmission = validate }
@@ -151,13 +150,15 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     this.sandboxRunAdmission = validate
   }
 
-  /** 沙盒暂存文件同事务提交钩子：在工具结果写入 Agent SQLite 事务内同步发布文件。 */
+  /** 工具结果事务同步发布文件，事务外丢弃暂存及回收被编辑撤销的受管结果。 */
   installToolResultFileCommitter(
-    commit: (session: Pick<Session, 'id' | 'agentId'>, stagedFileIds: readonly string[]) => readonly import('@keiko/protocol').FileAttachment[],
+    commit: (session: Pick<Session, 'id' | 'agentId' | 'executionMode'>, fileIds: readonly string[], mcp?: McpResultFileSource) => readonly import('@keiko/protocol').FileAttachment[],
     discard?: import('@keiko/protocol').SandboxFileStorePort['discardStagedFiles'],
+    reclaim?: (session: Pick<Session, 'id' | 'agentId'>) => Promise<void>,
   ): void {
     this.toolResultFileCommitter = commit
     this.discardToolFiles = discard
+    this.reclaimRevokedFiles = reclaim
   }
   private channelRunAdmission?: (
     params: { run: Run; userMessage: Message },
@@ -897,8 +898,8 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   }
 
   /** 显式编辑/继续与新建共享准入；旧执行器和排队输入仍占用 Session。 */
-  reopenRunAtomic(params: Parameters<SessionStore['reopenRunAtomic']>[0]): ReturnType<SessionStore['reopenRunAtomic']> {
-    return this.coordinator.withAdmission(async () => {
+  async reopenRunAtomic(params: Parameters<SessionStore['reopenRunAtomic']>[0]): ReturnType<SessionStore['reopenRunAtomic']> {
+    const receipt = await this.coordinator.withAdmission(async () => {
       this.coordinator.assertAdmissionHealthy()
       // 已持有准入锁，直接解析 Run，避免经 getRun 再次排队造成死锁。
       const run = await this.resolveRunState(params.runId)
@@ -918,6 +919,11 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
         throw params.input.kind === 'edit' ? attachmentStorageError(error) : error
       })
     })
+    if (params.input.kind === 'edit' && receipt.changed) {
+      // 已在编辑事务中撤销权限；进程中断或删除失败时由启动对账补收，不改变实际编辑回执。
+      await this.reclaimRevokedFiles?.({ id: receipt.run.sessionId, agentId: receipt.run.agentId }).catch(() => undefined)
+    }
+    return receipt
   }
 
   async getRunReopen(runId: string): ReturnType<SessionStore['getRunReopen']> {
@@ -1318,13 +1324,28 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       throw consistencyError('Tool result message belongs to another Session')
     }
     const staged = params.result.stagedFileIds
+    const agent = this.agent(run.agentId)
     try {
-      return await this.agent(run.agentId).saveToolResultAtomic({
+      return await agent.saveToolResultAtomic({
         ...params,
         ...(this.toolResultFileCommitter ? { commitStagedFiles: this.toolResultFileCommitter } : {}),
       })
     } catch (error) {
-      throw staged?.length ? attachmentStorageError(error) : error
+      if (!staged?.length) throw error
+      const invocation = await agent.getToolInvocation(run.id, params.toolCallId)
+      if (!invocation?.name.startsWith('mcp/')) throw attachmentStorageError(error)
+      if (invocation.result?.fileRef && invocation.result.output === params.result.output) return invocation.result
+      if (params.fileCommitSignal?.aborted && invocation.result &&
+          (invocation.result.errorCode === 'TOOL_CANCELLED' || invocation.result.errorCode === 'MCP_RESULT_DELIVERY_FAILED')) {
+        // 并发收口先登记取消或停机，本次只清理迟到的暂存，不改写已提交结果。
+        return invocation.result
+      }
+      if (invocation.result || invocation.status !== 'running') throw attachmentStorageError(error)
+      // 远端已返回。只在确认未提交后补写本地失败，不重试远端或发布同一批文件。
+      const result = failedMcpFileDelivery(params.result, error)
+      return await agent.saveToolResultAtomic({ ...params, result }).catch((saveError) => {
+        throw Object.assign(new Error(result.output, { cause: saveError }), { code: result.errorCode })
+      })
     } finally {
       // 外层事务已结束；取消、失败和回滚的批次不能等到下次启动才释放暂存空间。
       if (staged?.length) await this.discardToolFiles?.({ id: run.sessionId, agentId: run.agentId }, staged).catch(() => undefined)

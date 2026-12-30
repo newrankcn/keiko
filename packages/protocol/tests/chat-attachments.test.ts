@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  CHAT_ATTACHMENT_LIMITS, CHAT_IMAGE_LIMITS, classifyInput, inspectChatBytes, isPlanModeOnlyRun, parseChatAttachmentIds,
+  CHAT_ATTACHMENT_LIMITS, CHAT_DOCUMENT_MIME_TYPES, CHAT_IMAGE_LIMITS, classifyInput, detectChatDocumentFormat,
+  inspectChatBytes, isPlanModeOnlyRun, parseChatAttachmentIds,
   parseChatAttachments, parseImageAttachmentIds, parseSessionInputPayload, projectChatAttachment,
   SANDBOX_CHAT_ATTACHMENT_LIMITS, sandboxChatFilePath,
 } from '../src/domain/index.js'
@@ -39,7 +40,20 @@ describe('有序聊天附件契约', () => {
     expect(() => parseChatAttachments([{ ...image, width: 5001, height: 5000 }])).toThrow()
   })
 
-  it('沙盒只扩大数据文件预算，图片上限不变，虚拟路径不采用原始文件名', () => {
+  it('新版文档与图片共用限额，格式标记出现在公开描述但不替代结构验证', () => {
+    const pdf = { ...file, mimeType: CHAT_DOCUMENT_MIME_TYPES.pdf, documentFormat: 'pdf', byteSize: CHAT_ATTACHMENT_LIMITS.maxFileBytes } as const
+    const xls = { ...items[2]!, mimeType: CHAT_DOCUMENT_MIME_TYPES.xls, documentFormat: 'xls', byteSize: pdf.byteSize - image.byteSize } as const
+    const mixed = [pdf, image, xls]
+    expect(parseChatAttachments(mixed)).toEqual(mixed)
+    validateExtensionOperation('sessions.inputs.get', 'output', { sessionId: 's', revision: 1, pausedReason: null, activeRunId: null,
+      inputs: [{ id: '1', revision: 1, state: 'queued', delivery: 'queue', input: '', references: [], attachments: mixed, errorCode: null }] })
+    expect(() => parseChatAttachments([{ ...pdf, byteSize: pdf.byteSize + 1 }])).toThrow(/10 MiB/)
+    expect(() => parseChatAttachments([pdf, image, { ...xls, byteSize: xls.byteSize + 1 }])).toThrow(/20 MiB/)
+    expect(() => parseChatAttachments([{ ...pdf, documentFormat: 'xlsx' }])).toThrow(/格式与类型不符/)
+    expect(detectChatDocumentFormat(Buffer.from('PK\x03\x04'))).toBe('xlsx') // 候选 ZIP 容器仍要交给 Gateway 验证
+  })
+
+  it('只在校验已受理的旧沙盒清单时使用历史数据预算，虚拟路径不采用原始文件名', () => {
     const big = { ...file, fileName: '销售 2026.XLSX', mimeType: 'application/octet-stream', byteSize: SANDBOX_CHAT_ATTACHMENT_LIMITS.maxFileBytes }
     const other = { ...big, id: items[2]!.id }
     expect(() => parseChatAttachments([big])).toThrow(/10 MiB/)

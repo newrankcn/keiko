@@ -854,7 +854,7 @@ Session 内不可变文件描述：id、kind、fileName、mimeType、byteSize、
 
 ## ChatAttachment
 
-唯一消息清单的元素为 `ImageAttachment | ChatFileAttachment`。共同字段为 `id`（`img_` 或 `fil_` 加 UUID）、`kind`、`fileName`、`mimeType`、`byteSize`（原始字节数）、`sha256`（64 位小写十六进制）。`kind: "image"` 的额外字段见 [ImageAttachment](#imageattachment)。`ChatFileAttachment` 固定 `kind: "file"`，仅有共同字段，不能携带路径、来源、幂等摘要、宽高或二进制。只有非空 UTF-8 文件可作为聊天文件；同名项以 ID 区分。
+唯一消息清单的元素为 `ImageAttachment | ChatFileAttachment`。共同字段为 `id`（`img_` 或 `fil_` 加 UUID）、`kind`、`fileName`、`mimeType`、`byteSize`（原始字节数）、`sha256`（64 位小写十六进制）。`kind: "image"` 的额外字段见 [ImageAttachment](#imageattachment)。`ChatFileAttachment` 固定 `kind: "file"`；仅经过宿主验证的 PDF/Excel 会另带 `documentFormat: "pdf" | "xlsx" | "xls"`。文本和历史未标记文件没有该字段。公开清单不包含路径、来源、幂等摘要、文件宽高或二进制；同名项以 ID 区分。
 
 `attachmentIds` 用于请求，`attachments` 用于响应。直发、队列、历史、正式消息和 SSE 均不拆分图片与文件。每条最多 8 件、其中最多 4 张图，单件最多 10 MiB、合计最多 20 MiB。见[对话附件 API](./attachments.md)。
 
@@ -905,8 +905,9 @@ Session 内不可变文件描述：id、kind、fileName、mimeType、byteSize、
 | `durationMs` | `number` | 是 | 执行耗时（毫秒）。 |
 | `fileChange` | `ToolFileChange \| null` | 否 | 原生 edit/write 的历史差异；null 表示确认无内容变化，省略表示未采集。 |
 | `attachments` | `readonly Attachment[]` | 否 | 归档的工具图片及文件描述；仅图片还原为原生图片槽位，不自动授予用户附件读取权限。 |
+| `fileRef` | [`FileRef`](../../../packages/protocol/src/domain/session-file.ts) | 否 | 只在受管原件和来源调用同事务提交后存在，含 `kind: "file"`、`version: 1`、`path`、`byteSize` 和可选结构摘要；仅当前有权的 `read` 可读，不是下载 URL。 |
 
-关联类型：[ToolFileChange](#toolfilechange)。
+关联类型：[ToolFileChange](#toolfilechange)、[MCP 大结果文件契约](./mcp.md#大结构化结果与-read)。
 
 源码：[ToolResult](../../../packages/protocol/src/domain/tool.ts)。
 

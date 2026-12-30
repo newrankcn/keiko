@@ -264,6 +264,9 @@ function createHarness(options: {
   const runtimeInternals = runtime as unknown as {
     active: Map<string, unknown>
     executionConfigurations: Map<string, { config: RunExecutionConfig }>
+    invokeToolWithTimeout(call: ToolCall, context: RunContext): Promise<ToolDispatch>
+    settleActiveToolInvocations(run: Run): Promise<void>
+    settleUnknownSideEffectInvocations(run: Run): Promise<void>
     createTools: (
       context: RunContext,
       toolNames: ReturnType<typeof createToolNameMap>,
@@ -498,6 +501,35 @@ describe('@keiko/pi-runtime shell timeout graceful settlement & cancel race', ()
     expect(harness.run.status).toBe('cancelled')
     expect(harness.run.errorReason).toBe('USER_CANCELLED')
     expect(harness.invocations.get('call_bash_cancel')?.status).toBe('unknown')
+  })
+})
+
+describe('MCP 本地交付中止', () => {
+  it.each([
+    { reason: 'tool-timeout', code: 'MCP_RESULT_DELIVERY_FAILED' },
+    { reason: 'shutdown', code: 'MCP_RESULT_DELIVERY_FAILED' },
+    { reason: 'cancelled', code: 'TOOL_CANCELLED' },
+  ])('收到远端结果后，$reason 不会变成远端结果未知', async ({ reason, code }) => {
+    vi.useFakeTimers()
+    let notifyDelivery!: () => void
+    const started = new Promise<void>((resolve) => { notifyDelivery = resolve })
+    const harness = createHarness({ toolTimeoutMs: 300, invokeTool: async (_call, ctx) => {
+      ctx.onMcpFileDelivery!()
+      notifyDelivery()
+      // 模拟远端已返回、暂存尚未收口。
+      return new Promise<ToolDispatch>(() => {})
+    } })
+    const pending = harness.runtimeInternals.invokeToolWithTimeout(
+      { toolCallId: 'mcp_delivery', name: 'mcp/sales/query', arguments: '{}' }, harness.context,
+    )
+    await started
+    if (reason === 'tool-timeout') await vi.advanceTimersByTimeAsync(300)
+    else harness.execution.controller.abort(reason)
+    const expected = { status: 'failed', errorCode: code, output: 'MCP 调用已返回，本地未保存结果文件。' }
+    if (reason === 'cancelled') await harness.runtimeInternals.settleActiveToolInvocations(harness.run)
+    if (reason === 'shutdown') await harness.runtimeInternals.settleUnknownSideEffectInvocations(harness.run)
+    if (reason !== 'tool-timeout') expect(harness.invocations.get('mcp_delivery')?.result).toMatchObject(expected)
+    await expect(pending).resolves.toMatchObject({ type: 'result', result: expected })
   })
 })
 

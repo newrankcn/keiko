@@ -146,7 +146,7 @@ export class SessionInputService implements SessionInputRuntimePort {
   }
 
   async edit(sessionId: string, ref: string, revision: number, input: SubmitSessionInput, operatorId?: string): Promise<void> {
-    if (input.attachmentIds?.length) await this.attachments?.resolve(sessionId, input.attachmentIds, true)
+    if (input.attachmentIds?.length) await this.attachments?.resolve(sessionId, input.attachmentIds, true, { kind: 'edit-input', inputRef: ref, revision })
     await this.withSession(sessionId, (session, repository) => {
       const origin = this.assertWebInput(session, repository, ref, operatorId)
       if (origin) {

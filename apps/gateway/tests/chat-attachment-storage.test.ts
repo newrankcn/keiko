@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto'
 import { linkSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import Database from 'better-sqlite3'
-import { buildKeikoSessionKey, sandboxChatFilePath, type RunExecutionConfig, type Session } from '@keiko/protocol'
+import { buildKeikoSessionKey, CHAT_ATTACHMENT_LIMITS, sandboxChatFilePath, type RunExecutionConfig, type Session } from '@keiko/protocol'
 import { PiConversationStore } from '@keiko/pi-runtime'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SqliteAgentStore } from '../src/infrastructure/database/sqlite-agent-store.js'
@@ -15,6 +16,7 @@ import { ChatAttachmentService } from '../src/infrastructure/chat-attachment-ser
 import { SandboxFileStore } from '../src/infrastructure/sandbox/sandbox-file-store.js'
 import { resolveSessionStorageDirectory, resolveStoragePaths } from '../src/infrastructure/storage-path.js'
 
+const documentFixture = (name: string) => readFileSync(new URL(`./fixtures/chat-documents/${name}`, import.meta.url))
 const cleanup: (() => void)[] = []
 afterEach(() => {
   vi.restoreAllMocks()
@@ -44,8 +46,9 @@ function fixture(executionMode: 'host' | 'sandbox' = 'host') {
   const modelError = vi.fn<() => import('@keiko/protocol').ImageInputModelError | undefined>(() => undefined)
   const service = () => new ChatAttachmentService(paths, manager as never, storage as never, coordinator, modelError, files)
   const chat = service()
+  const entries = new SqliteConversationEntries(manager as never)
   const agent = () => new SqliteAgentStore(manager as never, agentId, undefined,
-    new PiConversationStore(new SqliteConversationEntries(manager as never)), () => undefined, { find: () => null } as never)
+    new PiConversationStore(entries), () => undefined, { find: () => null } as never)
   const inputs = new SqliteSessionInputs(db)
   const state = (id: string) => db.prepare('SELECT state FROM attachments WHERE id = ?').pluck().get(id)
   const text = (key: string, content = '<xml/>') => chat.uploadFromWeb(sessionId, Buffer.from(content), '', 'settings.xml', key)
@@ -55,7 +58,7 @@ function fixture(executionMode: 'host' | 'sandbox' = 'host') {
   const read = (id: string) => chat.readText(context, id, new AbortController().signal)
   const report = (fileName: string) => files.stageSandboxOutputFile({ ...context, category: 'report', fileName, mimeType: 'text/plain',
     toolCallId: 'tc', bytes: Buffer.from(fileName) })
-  return { db, agent, files, chat, modelError, inputs, session, sessionId, other, root, state, text, upload, maintain, read, report, context, now }
+  return { db, agent, entries, files, chat, modelError, inputs, session, sessionId, other, root, state, text, upload, maintain, read, report, context, now }
 }
 
 describe('对话暂存、受理、授权与回收', () => {
@@ -155,10 +158,52 @@ describe('对话暂存、受理、授权与回收', () => {
   })
 })
 
+describe('文档准入与正式送达', () => {
+  it.each(['host', 'sandbox'] as const)('%s 引导落实后才授权同一文档片段，普通和沙盒均使用本地副本', async (mode) => {
+    const { chat, db, inputs, entries, agent, session, other, sessionId, context, now } = fixture(mode)
+    const bytes = documentFixture('sample.xlsx')
+    await expect(chat.uploadFromWeb(sessionId, documentFixture('not-a-workbook.zip'), '', 'report.xlsx'))
+      .rejects.toMatchObject({ code: 'ATTACHMENT_INVALID' })
+    await expect(chat.uploadFromWeb(sessionId, Buffer.of(0, 255), 'text/plain', 'fake.txt')).rejects.toMatchObject({ code: 'ATTACHMENT_INVALID' })
+    await expect(chat.uploadFromWeb(sessionId, Buffer.alloc(CHAT_ATTACHMENT_LIMITS.maxFileBytes + 1), '', 'huge.pdf'))
+      .rejects.toMatchObject({ code: 'ATTACHMENT_TOO_LARGE' })
+    await expect(chat.upload(sessionId, bytes, '', 'report.xlsx')).rejects.toMatchObject({ code: 'ATTACHMENT_INVALID' })
+    const item = await chat.uploadFromWeb(sessionId, bytes, 'text/plain', 'report.data', 'xlsx')
+    expect(item).toMatchObject({ kind: 'file', documentFormat: 'xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+    expect(await chat.uploadFromWeb(sessionId, bytes, '', 'report.data', 'xlsx')).toEqual(item)
+    const { agentId, runId } = context
+    const execution = { version: 1, baseSessionKey: session.sessionKey, runtimeKey: session.sessionKey, origin: { kind: 'local' } } as const
+    await agent().createRunAtomic({ run: { id: runId, sessionId, agentId, execution, status: 'running', modelTurns: 0, input: '检查资料',
+      createdAt: now, updatedAt: now, result: null, errorReason: null }, config: { modelId: 'test', execution, executionMode: mode } as RunExecutionConfig,
+      userMessage: { id: 'msg_1', recordId: '0', sessionId, runId, content: '检查资料', role: 'user', createdAt: now },
+      createdEvent: { runId, seq: 1, type: 'run.created', timestamp: now, data: { sessionId, runId } } })
+    const read = (scope = context) => chat.readDocument(scope, item.id, { sheet: 'Report', row: 4, column: 3, rows: 1, columns: 3 }, 512, new AbortController().signal)
+    await expect(read()).rejects.toMatchObject({ code: 'ATTACHMENT_NOT_FOUND' })
+    const eventRef = db.prepare("SELECT CAST(id AS TEXT) FROM run_events WHERE run_id = ? AND type = 'run.created'").pluck().get(runId) as string
+    const ref = db.transaction(() => inputs.enqueue(sessionId, { input: '', attachmentIds: [item.id] }, 'xlsx-message'))()
+    await expect(read()).rejects.toMatchObject({ code: 'ATTACHMENT_NOT_FOUND' })
+    const claimed = db.transaction(() => inputs.claim(ref, 1, { runId, eventRef }))()
+    await expect(read()).rejects.toMatchObject({ code: 'ATTACHMENT_NOT_FOUND' })
+    const attachments = await chat.resolve(sessionId, [item.id], true, { kind: 'queued', inputRef: ref, revision: claimed.revision, steerRunId: runId })
+    entries.transaction(agentId, () => entries.append(session, runId, [{ id: 'steer', parentId: null, timestamp: now, type: 'custom_message',
+      customType: 'keiko.user-input', content: [{ type: 'text', text: '模型清单' }], display: false, details: { runId, inputRef: ref } }]))
+    await expect(read()).rejects.toMatchObject({ code: 'ATTACHMENT_NOT_FOUND' })
+    const messageId = `msg_input_${ref}`
+    await agent().saveMessageAtomic({ id: messageId, recordId: '0', sessionId, runId, content: '', attachments, role: 'user', createdAt: now },
+      { runId, seq: 0, type: 'message.committed', timestamp: now, data: { messageId, inputRef: ref } })
+    expect(inputs.get(ref, sessionId).record.state).toBe('delivered')
+    await expect(read()).resolves.toEqual({ format: 'xlsx', sheet: 'Report', column: 3, rows: [{ row: 4, cells: ['detail', 42, 6] }], nextRow: 5 })
+    await expect(read({ ...context, sessionId: other.id })).rejects.toMatchObject({ code: 'ATTACHMENT_NOT_FOUND' })
+    await expect(read({ ...context, agentId: 'unrelated' })).rejects.toMatchObject({ code: 'ATTACHMENT_INVALID' })
+    await expect(read({ ...context, runId: 'unrelated' })).rejects.toMatchObject({ code: 'ATTACHMENT_NOT_FOUND' })
+    expect((await chat.content(sessionId, item.id)).bytes).toEqual(bytes)
+  })
+})
+
 describe('沙盒消息级附件', () => {
   it('只发附件可排队，正式送达才进入当前会话的只读投影，修改消息后撤销最后引用', async () => {
     const { db, session, sessionId, other, chat, files, text, agent, inputs, context, now, state, read, maintain } = fixture('sandbox')
-    const bytes = Buffer.from([0x50, 0x4b, 3, 4, 0, 0xff])
+    const bytes = documentFixture('sample.xlsx')
     const upload = () => chat.uploadFromWeb(sessionId, bytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '销售.XLSX', 'book')
     const binary = await upload()
     const csv = await text('table', '产品,销量\nA,2')
@@ -193,7 +238,7 @@ describe('沙盒消息级附件', () => {
     expect(await agent().getRun(runId)).toMatchObject({ input: '', attachments: [binary, csv] })
     expect(await chat.resolve(sessionId, ids, true)).toEqual(attachments)
     expect(await read(csv.id)).toBe('产品,销量\nA,2')
-    await expect(read(binary.id)).rejects.toThrow(/沙盒 Python/)
+    await expect(read(binary.id)).rejects.toThrow(/attachment_document_read/)
 
     const virtualPath = sandboxChatFilePath(binary)
     expect(virtualPath).toBe(`/attachments/${binary.id}.xlsx`)
@@ -214,6 +259,55 @@ describe('沙盒消息级附件', () => {
     expect(state(binary.id)).toBeUndefined()
   })
 
+  it('旧超限清单重启后可续发、改正文与下载，同键返回原记录但不能换序或重新发送', async () => {
+    const { db, session, sessionId, chat, files, agent, inputs, context, now, root } = fixture('sandbox')
+    const legacy = await chat.uploadFromWeb(sessionId, Buffer.from('占位'), '', 'legacy.dat')
+    const text = await chat.uploadFromWeb(sessionId, Buffer.from('资料'), '', 'notes.txt')
+    const ids = [legacy.id, text.id]
+    const request = { input: '', attachmentIds: ids }
+    const ref = db.transaction(() => inputs.enqueue(sessionId, request, 'before-upgrade'))()
+    // 模拟旧版本已经受理的沙盒副本：原标记和存储路径不变，没有新版内容准入标记。
+    const bytes = Buffer.alloc(CHAT_ATTACHMENT_LIMITS.maxFileBytes + 1, 0xff)
+    const sha = createHash('sha256').update(bytes).digest('hex')
+    const storageKey = db.prepare('SELECT storage_key FROM attachments WHERE id = ?').pluck().get(legacy.id) as string
+    writeFileSync(path.join(root, 'attachments', storageKey), bytes)
+    db.prepare(`UPDATE attachments SET metadata = json_set(json_remove(metadata, '$.chatFileAdmission'),
+      '$.byteSize', ?, '$.sha256', ?, '$.mimeType', 'application/octet-stream') WHERE id = ?`).run(bytes.length, sha, legacy.id)
+    expect(() => db.transaction(() => inputs.enqueue(sessionId, request, 'new-key'))()).toThrow(/新消息/)
+    await expect(chat.resolve(sessionId, ids, true)).rejects.toMatchObject({ code: 'ATTACHMENT_TOO_LARGE' })
+    expect(db.transaction(() => inputs.enqueue(sessionId, request, 'before-upgrade'))()).toBe(ref)
+    const edited = { ...request, input: '仅修改正文' }
+    const edit = { kind: 'edit-input', inputRef: ref, revision: 1 } as const
+    const original = await chat.resolve(sessionId, ids, true, edit)
+    await expect(chat.resolve(sessionId, [...ids].reverse(), true, edit)).rejects.toMatchObject({ code: 'ATTACHMENT_TOO_LARGE' })
+    db.transaction(() => { inputs.edit(sessionId, ref, 1, edited); inputs.claim(ref, 2) })()
+    const restored = new SqliteSessionInputs(db)
+    db.transaction(() => { restored.recover() })()
+    const claimed = db.transaction(() => restored.claim(ref, 4))()
+    const attachments = await chat.resolve(sessionId, ids, true, { kind: 'queued', inputRef: ref, revision: claimed.revision })
+    expect(attachments).toEqual(original)
+
+    const { agentId, runId } = context
+    const execution = { version: 1, baseSessionKey: session.sessionKey, runtimeKey: session.sessionKey, origin: { kind: 'local' } } as const
+    const config = { modelId: 'test', execution, executionMode: 'sandbox' } as RunExecutionConfig
+    await agent().createRunAtomic({ run: { id: runId, sessionId, agentId, execution, status: 'running', modelTurns: 0, input: edited.input, attachments,
+      createdAt: now, updatedAt: now, result: null, errorReason: null }, config, inputRevision: claimed.revision,
+      userMessage: { id: 'msg_1', recordId: '0', sessionId, runId, content: edited.input, attachments, role: 'user', createdAt: now },
+      createdEvent: { runId, seq: 1, type: 'run.created', timestamp: now, data: { sessionId, runId, inputRef: ref } } })
+    expect(restored.get(ref, sessionId).record.state).toBe('delivered')
+    const [item] = attachments
+    expect(item).toMatchObject({ id: legacy.id, byteSize: bytes.length, sha256: sha })
+    expect((await chat.content(sessionId, legacy.id)).bytes.equals(bytes)).toBe(true)
+    expect(await files.listFiles(sessionId)).toEqual(expect.arrayContaining([expect.objectContaining({ id: legacy.id, virtualPath: sandboxChatFilePath(legacy) })]))
+    db.prepare("UPDATE runs SET status = 'cancelled' WHERE id = ?").run(runId)
+    const reuse = { kind: 'edit-run', runId } as const
+    await expect(chat.resolve(sessionId, ids, true, reuse)).resolves.toEqual(attachments)
+    await expect(chat.resolve(sessionId, [...ids].reverse(), true, reuse)).rejects.toMatchObject({ code: 'ATTACHMENT_TOO_LARGE' })
+    await agent().reopenRunAtomic({ runId, input: { kind: 'edit', input: '保留原文件', idempotencyKey: 'edit', attachmentIds: ids }, attachments, config })
+    expect(await agent().getRun(runId)).toMatchObject({ input: '保留原文件', attachments })
+    expect(db.transaction(() => inputs.enqueue(sessionId, request, 'before-upgrade'))()).toBe(ref)
+  })
+
   it('识别为图片时仍要求视觉能力，不把图片存为 Python 数据文件', async () => {
     const { chat, files, sessionId, modelError } = fixture('sandbox')
     const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
@@ -227,7 +321,7 @@ describe('沙盒消息级附件', () => {
 
 describe('沙盒历史规模、发布与中断恢复', () => {
   it.each([[200, 1], [4, 50 * 1024 * 1024]])('历史已有 %i 份、每份 %i 字节仍可上传、交付与分页', async (count, size) => {
-    const { db, files, session, sessionId, other, context, text, upload, report, chat, inputs, now } = fixture()
+    const { db, files, session, sessionId, other, context, text, upload, report, chat, inputs, now } = fixture('sandbox')
     // 仅构造历史元数据，不分配 200 MiB；新保存的文件走真实临时目录和完整性校验。
     const insert = db.prepare("INSERT INTO attachments (id, session_id, state, metadata, storage_key, created_at) VALUES (?, ?, 'ready', ?, ?, ?)")
     db.transaction(() => {
@@ -243,11 +337,17 @@ describe('沙盒历史规模、发布与中断恢复', () => {
     const b = await upload('second')
     expect(a.virtualPath).not.toBe(b.virtualPath)
     expect((await upload('first')).id).toBe(a.id)
-    const mcp = await files.stageMcpStructuredResult({ ...context, toolCallId: 'tc', serverId: 'sales', toolName: 'data', value: [{ value: 1 }] })
+    // 用旧元数据建档，模拟升级前已交付的 MCP 文件，不向历史补写新标记或引用。
+    const id = `fil_${crypto.randomUUID()}`
+    const key = `${id}.json`
+    const legacy = Buffer.from('[{"value":1}]')
+    writeFileSync(path.join(files.ensureCommittedFilesDirectory(session), key), legacy)
+    insert.run(id, sessionId, JSON.stringify({ id, kind: 'file', category: 'mcp_data', fileName: 'sales.json',
+      source: { kind: 'mcp', runId: 'old', toolCallId: 'tc', serverId: 'sales', toolName: 'data' },
+      virtualPath: `/inputs/${key}`, mimeType: 'application/json', byteSize: legacy.length, sha256: createHash('sha256').update(legacy).digest('hex') }), key, now)
     const output = await report('log.txt')
-    const [dataset] = db.transaction(() => files.commitStagedFilesInTransaction(session, [mcp.fileId, output.fileId]))()
-    expect(dataset?.virtualPath).toBe(mcp.virtualPath)
-    await expect(chat.resolve(sessionId, [mcp.fileId], true)).rejects.toMatchObject({ code: 'ATTACHMENT_INVALID' })
+    db.transaction(() => files.commitStagedFilesInTransaction(session, [output.fileId]))()
+    await expect(chat.resolve(sessionId, [id], true)).rejects.toMatchObject({ code: 'ATTACHMENT_INVALID' })
     const listed: string[] = []
     let cursor: string | null = null
     do {
@@ -263,6 +363,11 @@ describe('沙盒历史规模、发布与中断恢复', () => {
     await files.reconcileOnStartup()
     expect((await files.readFileContent(sessionId, a.id)).bytes.toString()).toBe('first')
     expect((await files.readFileContent(sessionId, output.fileId)).bytes.toString()).toBe('log.txt')
+    expect((await files.readFileContent(sessionId, id)).bytes).toEqual(legacy)
+    db.prepare("INSERT INTO runs (id, session_id, status, created_at, updated_at) VALUES (?, ?, 'running', ?, ?)")
+      .run(context.runId, sessionId, now, now)
+    const projected = await files.prepareInputFilesDirectory({ ...context, executionMode: 'sandbox' }, false, new AbortController().signal)
+    expect(readFileSync(path.join(projected.directory, key))).toEqual(legacy)
   })
 
   it('批次中途失败、外层事务失败和进程中断不发布半批文件，不覆盖同名文件', async () => {

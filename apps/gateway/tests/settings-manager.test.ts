@@ -38,6 +38,14 @@ afterEach(() => {
 })
 
 describe('SettingsManager 启动读取与主动保存', () => {
+  it('保留已停用的沙盒 MCP 交付阈值，不改写旧配置', () => {
+    const file = path.join(createTempDir(), 'keiko.json')
+    const original = '{"version":1,"sandbox":{"mcpFileDeliveryThresholdBytes":32768}}'
+    fs.writeFileSync(file, original)
+    expect(new SettingsManager(file).loadSettings()).toMatchObject({ sandbox: { mcpFileDeliveryThresholdBytes: 32768 } })
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+  })
+
   it.each([
     { legacy: {} }, { legacy: { 'ext/sample/inspect': 'allow', 'ext/sample/change': 'deny', 'ext/sample/confirm': 'ask' } },
     { legacy: '不是策略对象' }, { legacy: [true, null] }, { legacy: null },

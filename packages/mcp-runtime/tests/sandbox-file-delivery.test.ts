@@ -7,8 +7,8 @@ import type {
   McpServer,
   McpStore,
   McpToolDescriptor,
+  McpResultFileStagingPort,
   RunExecutionConfig,
-  SandboxFileStagingPort,
   StagedSandboxFileRef,
   ToolContext,
 } from '@keiko/protocol'
@@ -145,20 +145,32 @@ rl.on('line', (line) => {
       return
     }
     const secret = msg.params?.arguments?.token ?? ''
+    const other = secret ? '-end' : ''
     const rows = Array.from({ length: 120 }, (_, i) => ({
       id: i,
       region: i % 2 === 0 ? '华东' : '华北',
       amount: (i + 1) * 100,
       note: secret ? 'leak-' + secret : 'normal',
     }))
+    const structuredContent = ['null', 'false', '0'].includes(mode) ? JSON.parse(mode)
+      : mode === 'boundary' ? { text: '中'.repeat(100) }
+        : mode === 'default-small' || mode === 'default-large' || mode === 'transport-limit'
+          ? { text: 'x'.repeat((mode === 'default-small' ? 40 : mode === 'default-large' ? 200 : 4096) * 1024 - 11) }
+          : mode === 'companion-large' ? { total: 42 }
+            : mode === 'collision' ? { [secret]: rows, '[REDACTED]': rows }
+              : mode === 'escaped' ? { [secret]: secret, rows }
+                : { rows, totalRows: rows.length }
+    const content = [{ type: 'text', text: 'rows returned' }]
+    if (mode === 'mirror') {
+      content.push({ type: 'text', text: JSON.stringify({ totalRows: rows.length, rows }, null, 2) })
+      if (secret) content.push({ type: 'text', text: secret }, { type: 'text', text: other })
+    }
+    if (mode === 'cross') content.push({ type: 'text', text: 'private-prefix' })
+    if (mode === 'default-large') content.push({ type: 'image', data: 'YQ==', mimeType: 'image/png' })
+    if (mode === 'text' || mode === 'companion-large') content.push({ type: 'text', text: 'x'.repeat(4000) })
     send({
-      jsonrpc: '2.0',
-      id: msg.id,
-      result: {
-        content: [{ type: 'text', text: 'rows returned' }],
-        structuredContent: { rows, totalRows: rows.length },
-        isError: false,
-      },
+      jsonrpc: '2.0', id: msg.id,
+      result: { content, ...(mode !== 'text' ? { structuredContent } : {}), isError: false },
     })
   }
 })
@@ -167,7 +179,7 @@ rl.on('line', (line) => {
   return scriptPath
 }
 
-function makeToolContext(executionMode: 'host' | 'sandbox'): ToolContext {
+function makeToolContext(executionMode: 'host' | 'sandbox', maxOutputBytes = 512, readable = true): ToolContext {
   const runConfig: RunExecutionConfig = {
     agentId: 'analyst',
     executionMode,
@@ -182,7 +194,7 @@ function makeToolContext(executionMode: 'host' | 'sandbox'): ToolContext {
       autoAllowedRoots: [],
       excludedRoots: [],
       excludedRootExceptions: [],
-      enabledTools: [],
+      enabledTools: readable ? ['read'] : [],
       toolPolicy: {},
     },
     toolVersions: {},
@@ -208,13 +220,14 @@ function makeToolContext(executionMode: 'host' | 'sandbox'): ToolContext {
     excludedRootExceptions: [],
     approvalGranted: true,
     deadline: new Date(Date.now() + 30_000).toISOString(),
-    maxOutputBytes: 16 * 1024,
+    maxOutputBytes,
+    ...(readable ? { mcpResultFileDelivery: true } : {}),
     signal: new AbortController().signal,
   }
 }
 
-describe('McpRuntime sandbox structuredContent file delivery', () => {
-  it('stages full redacted structuredContent in sandbox mode when exceeding threshold, and keeps small/host/error results as text', async () => {
+describe('McpRuntime managed structuredContent file delivery', () => {
+  it('uses the same budget, projection and failure rules across local executions', async () => {
     const dir = createTempDir()
     const scriptPath = writeStructuredServer(dir)
     const server: McpServer = {
@@ -239,29 +252,13 @@ describe('McpRuntime sandbox structuredContent file delivery', () => {
     const store = new MemoryMcpStore()
     store.setServer(server)
 
-    const stagedPayloads: unknown[] = []
-    const stageSpy = vi.fn<SandboxFileStagingPort['stageMcpStructuredResult']>(async (input) => {
-      stagedPayloads.push(input.value)
-      const ref: StagedSandboxFileRef = {
-        fileId: 'fil_staged_sales_001',
-        category: 'mcp_data',
-        virtualPath: '/inputs/sales_query_sales_staged.json',
-        fileName: 'sales_query_sales_staged.json',
-        mimeType: 'application/json',
-        byteSize: Buffer.byteLength(JSON.stringify(input.value), 'utf8'),
-        sha256: 'abc123',
-        summary: { type: 'object', keys: ['rows', 'totalRows'] },
-      }
-      return ref
-    })
-
-    const runtime = new McpRuntime(store, { get: () => ({}) }, {
-      sandboxFileStaging: {
-        stageMcpStructuredResult: stageSpy,
-        stageSandboxOutputFile: vi.fn(),
-        discardStagedFiles: vi.fn(),
-      },
-      getSandboxFileDeliveryThresholdBytes: () => 512,
+    const fileId = 'fil_01234567-89ab-4cde-8f01-23456789abcd'
+    const stageSpy = vi.fn<McpResultFileStagingPort['stageMcpStructuredResult']>(async (input) => ({
+      fileId, category: 'mcp_data', virtualPath: `/inputs/${fileId}.json`, fileName: 'sales.json',
+      mimeType: 'application/json', byteSize: Buffer.byteLength(input.jsonText), sha256: 'abc123',
+    } satisfies StagedSandboxFileRef))
+    const runtime = new McpRuntime(store, { get: async () => ({}) }, {
+      resultFileStaging: { stageMcpStructuredResult: stageSpy, discardStagedFiles: vi.fn() },
     })
 
     try {
@@ -269,6 +266,8 @@ describe('McpRuntime sandbox structuredContent file delivery', () => {
       await store.replaceCatalog({
         serverId: server.id,
         expectedVersion: server.version,
+        expectedUpdatedAt: server.updatedAt,
+        expectedCatalogStatus: server.catalogStatus,
         configFingerprint: server.catalogConfigFingerprint!,
         catalogHash: discovered.catalogHash,
         tools: discovered.tools,
@@ -276,37 +275,57 @@ describe('McpRuntime sandbox structuredContent file delivery', () => {
       const snapshot = await runtime.createSnapshot()
       const handle = (await runtime.listForRun(snapshot))[0]!
 
-      // 1. 沙盒大结构化结果：触发暂存、完成脱敏、正文仅返回文件引用与摘要
-      const largePrepared = await handle.prepare({ mode: 'large', token: 'TOP_SECRET_TOKEN' }, makeToolContext('sandbox'))
-      const largeExecution = await largePrepared.dispatch(['TOP_SECRET_TOKEN'])
-      expect(largeExecution.result.status).toBe('succeeded')
-      expect(stageSpy).toHaveBeenCalledTimes(1)
-      expect(largeExecution.stagedFiles).toHaveLength(1)
-      expect(largeExecution.stagedFiles?.[0]?.fileId).toBe('fil_staged_sales_001')
-      expect(largeExecution.result.output).toContain('/inputs/sales_query_sales_staged.json')
-      expect(largeExecution.result.output).not.toContain('TOP_SECRET_TOKEN')
-      expect(JSON.stringify(stagedPayloads[0])).not.toContain('TOP_SECRET_TOKEN')
-      expect((stagedPayloads[0] as { rows: unknown[] }).rows).toHaveLength(120)
+      const boundary = Buffer.byteLength(JSON.stringify({ text: '中'.repeat(100) }))
+      for (const mode of ['host', 'sandbox'] as const) {
+        const call = async (args: { mode: string; token?: string }, budget = 512, secrets: string[] = [], readable = true) =>
+          (await handle.prepare(args, makeToolContext(mode, budget, readable))).dispatch(secrets)
+        const equal = await call({ mode: 'boundary' }, boundary)
+        expect(equal.stagedFiles).toBeUndefined()
+        const over = await call({ mode: 'boundary' }, boundary - 1)
+        expect(over.stagedFiles?.[0]?.fileId).toBe(fileId)
+        expect(JSON.parse(over.result.output)).toMatchObject({ fileRef: { kind: 'file', version: 1, path: `session-file:/${fileId}` } })
+        expect('virtualPath' in JSON.parse(over.result.output)).toBe(mode === 'sandbox')
+        expect(over.result.fileRef).toBeUndefined() // 还未提交的调用不能签发公开引用
 
-      // 2. 沙盒小结构化结果（低于阈值）：走普通文本投影，不写文件
-      const smallPrepared = await handle.prepare({ mode: 'small' }, makeToolContext('sandbox'))
-      const smallExecution = await smallPrepared.dispatch([])
-      expect(smallExecution.stagedFiles).toBeUndefined()
-      expect(stageSpy).toHaveBeenCalledTimes(1)
-      expect(smallExecution.result.output).toContain('42')
+        const large = await call({ mode: 'mirror', token: 'PRIVATE_TEST_TOKEN' }, 512, ['PRIVATE_TEST_TOKEN', 'PRIVATE_TEST_TOKEN-end'])
+        const json = stageSpy.mock.lastCall?.[0].jsonText ?? ''
+        expect(JSON.parse(json).rows).toHaveLength(120)
+        expect(json).not.toContain('PRIVATE_TEST_TOKEN')
+        expect(JSON.parse(large.result.output).text).toContain('rows returned')
+        expect(large.result.output).not.toMatch(/totalRows|PRIVATE_TEST_TOKEN|-end/)
+        expect(large.result.isTruncated).toBe(false)
+        const token = 'private-"quoted"-\\key'
+        const escaped = await call({ mode: 'escaped', token }, 512, [token])
+        const redacted = stageSpy.mock.lastCall?.[0].jsonText ?? ''
+        expect(escaped.result.status).toBe('succeeded')
+        expect(JSON.parse(redacted)['[REDACTED]']).toBe('[REDACTED]')
+        expect(redacted).not.toContain('private-')
 
-      // 3. 沙盒报错结果：即使 structuredContent 很大也绝不暂存文件
-      const errPrepared = await handle.prepare({ mode: 'error' }, makeToolContext('sandbox'))
-      const errExecution = await errPrepared.dispatch([])
-      expect(errExecution.result.status).toBe('failed')
-      expect(errExecution.stagedFiles).toBeUndefined()
-      expect(stageSpy).toHaveBeenCalledTimes(1)
-
-      // 4. 本机模式大结果：沿用原有行为，不触发沙盒文件暂存
-      const hostPrepared = await handle.prepare({ mode: 'large' }, makeToolContext('host'))
-      const hostExecution = await hostPrepared.dispatch([])
-      expect(hostExecution.stagedFiles).toBeUndefined()
-      expect(stageSpy).toHaveBeenCalledTimes(1)
+        const defaultBudget = DEFAULT_AGENT_LIMITS.maxToolOutputBytes
+        expect((await call({ mode: 'default-small' }, defaultBudget)).stagedFiles).toBeUndefined()
+        const standard = await call({ mode: 'default-large' }, defaultBudget)
+        expect(standard.stagedFiles).toHaveLength(1)
+        expect(standard.content).toContainEqual({ type: 'image', data: 'YQ==', mimeType: 'image/png' })
+        const before = stageSpy.mock.calls.length
+        expect((await call({ mode: 'small' })).result.output).toContain('{"total":42}')
+        for (const mode of ['null', 'false', '0']) {
+          expect((await call({ mode })).result.output).toBe(`rows returned\n${mode}`)
+        }
+        expect((await call({ mode: 'text' })).result.isTruncated).toBe(true)
+        expect((await call({ mode: 'companion-large' })).result.isTruncated).toBe(true)
+        expect((await call({ mode: 'error' })).result.errorCode).toBe('MCP_TOOL_ERROR')
+        expect((await call({ mode: 'large' }, 512, [], false)).result.isTruncated).toBe(true)
+        expect((await call({ mode: 'large' }, 20)).result.errorCode).toBe('MCP_RESULT_DELIVERY_FAILED')
+        expect((await call({ mode: 'cross' }, 512, ['private-prefix{'])).result.errorCode).toBe('MCP_RESULT_DELIVERY_FAILED')
+        expect((await call({ mode: 'collision', token: 'SECRET_KEY' }, 512, ['SECRET_KEY'])).result.errorCode).toBe('MCP_RESULT_DELIVERY_FAILED')
+        expect(stageSpy).toHaveBeenCalledTimes(before)
+        stageSpy.mockRejectedValueOnce(Object.assign(new Error('secret on disk'), { code: 'ATTACHMENT_STORAGE_FULL' }))
+        const full = await call({ mode: 'large' })
+        expect(full.result).toMatchObject({ status: 'failed', errorCode: 'ATTACHMENT_STORAGE_FULL' })
+        expect(full.result.output).not.toContain('secret on disk')
+        await expect(call({ mode: 'transport-limit' }, defaultBudget)).rejects.toMatchObject({ code: 'MCP_SERVER_UNAVAILABLE' })
+        expect(stageSpy).toHaveBeenCalledTimes(before + 1)
+      }
     } finally {
       await runtime.close()
     }
