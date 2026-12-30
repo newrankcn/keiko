@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { buildLinuxReadOnlySystemMounts, SandboxCapabilityService } from '../src/infrastructure/sandbox/capability-service.js'
+import { prepareSandboxRuntime } from '../src/infrastructure/sandbox/runtime-directory.js'
 
 /** 仅替代 bwrap 可执行文件，保留真实探针的管道、错误分类、日志和能力摘要处理。 */
 function probeFixture(body: string) {
@@ -68,6 +69,44 @@ describe.skipIf(process.platform === 'win32')('Linux 沙盒探针失败诊断', 
     `)
     expect(await service.initialize()).toMatchObject({ available: false, reasonCode })
     expect(log).toHaveBeenCalledExactlyOnceWith('warn', 'Sandbox', expect.any(String), expect.objectContaining({ stage }))
+  })
+})
+
+describe.skipIf(process.platform !== 'linux')('沙盒自检与实际运行目录', () => {
+  it.each([false, true])('初始化新目录和遗留 0500 父目录（遗留：%s）', (legacy) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-runtime-'))
+    onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }))
+    const directory = path.join(root, 'sandbox')
+    if (legacy) fs.mkdirSync(directory, { mode: 0o500 })
+
+    const result = prepareSandboxRuntime(root)
+    expect(result.emptyCwd).toBe(path.join(directory, 'empty-cwd'))
+    expect(fs.statSync(directory).mode & 0o777).toBe(0o700)
+    expect(fs.statSync(result.emptyCwd).mode & 0o777).toBe(0o500)
+    expect(fs.readdirSync(result.emptyCwd)).toEqual([])
+    expect(fs.statSync(result.workerScript).mode & 0o777).toBe(0o444)
+    const inode = fs.statSync(result.workerScript).ino
+    expect(prepareSandboxRuntime(root)).toEqual(result)
+    expect(fs.statSync(result.workerScript).ino).toBe(inode)
+  })
+
+  it('目录是符号链接时自检失败且不修改其目标，排除目录异常后可在线重检', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keiko-runtime-'))
+    onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }))
+    const target = path.join(root, 'unrelated')
+    const directory = path.join(root, 'sandbox')
+    fs.mkdirSync(target, { mode: 0o500 })
+    fs.symlinkSync(target, directory)
+    const log = vi.fn()
+    const service = new SandboxCapabilityService(undefined, { platform: 'linux', arch: 'x64', logger: { log },
+      probeRunner: async () => ({ ok: true }) })
+    service.installRuntimeCheck(() => prepareSandboxRuntime(root))
+    expect(await service.initialize()).toMatchObject({ available: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: expect.stringContaining('重新自检') })
+    expect(log).toHaveBeenCalledExactlyOnceWith('warn', 'Sandbox', expect.stringContaining('工作目录'), expect.objectContaining({ stage: 'runtime-directory' }))
+    expect(fs.statSync(target).mode & 0o777).toBe(0o500)
+    expect(fs.readdirSync(target)).toEqual([])
+    fs.unlinkSync(directory)
+    expect(await service.reprobe()).toMatchObject({ available: true, status: 'available' })
   })
 })
 

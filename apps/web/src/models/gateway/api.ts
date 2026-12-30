@@ -939,7 +939,7 @@ export const updateWecomChannelConfiguration = (input: UpdateWecomChannelConfigu
 export const updateWecomChannelCredential = (accountId: string, input: UpdateWecomChannelCredentialInput): Promise<UpdateWecomChannelCredentialResult> => gatewayClient.updateWecomChannelCredential(accountId, input)
 
 /** 查询 MCP 摘要；菜单关闭或切换上下文时可取消。 */
-export const listMcpServers = (signal?: AbortSignal): Promise<McpServerView[]> => gatewayClient.listMcpServers(signal)
+export const listMcpServers = (signal?: AbortSignal, directOnly = false): Promise<McpServerView[]> => gatewayClient.listMcpServers(signal, directOnly)
 export const reloadMcpServers = (): Promise<ReloadMcpServersResult> => gatewayClient.reloadMcpServers()
 export const createMcpServer = (input: CreateMcpServerInput): Promise<McpServerView> => gatewayClient.createMcpServer(input)
 export const updateMcpServer = (serverId: string, input: UpdateMcpServerInput): Promise<McpServerView> => gatewayClient.updateMcpServer(serverId, input)

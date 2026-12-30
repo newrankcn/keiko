@@ -695,14 +695,14 @@ HTTP 的 `GET /v1/agents/:agentId` 返回与 Agent 摘要相同的有效结构�
 | `workspace` | 可省略；显式值须为绝对路径或以 ~ 展开后为绝对路径。 | 无项目归属或显式选择 agent 时的默认工作目录，缺省由 Gateway 创建专属目录。 |
 | `accessMode` | auto；仅接受 auto/full。 | Agent 默认工具访问模式；会话 permissionMode 非空时优先，沙盒模式下 `full` 仅影响 MCP 审批、绝不解锁宿主工具。 |
 | `executionMode` | `host`；仅接受 `host` / `sandbox`。 | 决定新会话运行在宿主机还是独立断网 Linux 沙盒。新建或从 `host` 切至 `sandbox` 时服务端强制校验沙盒能力；迁移至不支持平台后保留原值并标记不可用，不会静默降级为 `host`。 |
-| `toolCapabilities` | 可选对象（`mcp`、`memoryRead`、`memoryWrite`、`todo`、`question` 布尔值）。 | 按智能体细粒度开关可配置工具组；缺省时 `host` 五项全开，`sandbox` 默认 `{ mcp: true, memoryRead: true, memoryWrite: false, todo: true, question: false }`。沙盒模式下 `sandbox_python` / `sandbox_files` 始终启用，宿主文件/Shell/网络/Vault/Plan/扩展工具由隔离边界硬禁。 |
+| `toolCapabilities` | 可选对象（`mcp`、`memoryRead`、`memoryWrite`、`todo`、`question` 布尔值）。 | 按智能体细粒度开关可配置工具组；缺省时 `host` 五项全开，`sandbox` 默认 `{ mcp: true, memoryRead: true, memoryWrite: false, todo: true, question: false }`。沙盒脚本工具不受该配置开关影响，但要求模型支持工具调用；宿主文件/Shell/网络/Vault/Plan/扩展工具由隔离边界硬禁。 |
 | `limits` | 内置默认值 → 顶层 limits → 当前 Agent limits。 | 逐字段覆盖，每次新建和恢复执行时装配到内存。 |
 
 ### 本地沙盒
 
 顶层 `sandbox` 配置仅在 Gateway 运行于 Linux `x86_64` 时生效（无 cgroup v2 委派要求），采用 `bwrap`（`--unshare-all --die-with-parent --new-session --clearenv --info-fd --seccomp --size`）+ 纯 TypeScript Linux `x86_64` cBPF seccomp + `rlimit` + 进程组空闲 `SIGSTOP/SIGCONT` 冻结 + PID 命名空间 `SIGKILL` 回收。非 Linux 平台直接报告平台不支持（`SANDBOX_PLATFORM_UNSUPPORTED`），绝不执行 Linux 探测或降级运行宿主脚本。
 
-在 Linux `x86_64` 上无需预先修改 `keiko.json`：默认自动查找 `bwrap` 与 `python3` 并执行受限隔离自检，通过后立即可用；若启动时缺少依赖或权限受限，在宿主机修复后可通过系统设置页「本地沙盒 → 重新自检」（或 `POST /v1/system/sandbox/probe`）热刷新状态，无需重启服务。系统设置页以只读方式展示当前平台、自检状态、Python 版本与预装分析库，以及自动推导的默认/生效限额（暂不支持在页面直接覆盖数值）。
+在 Linux `x86_64` 上无需预先修改 `keiko.json`：默认自动查找 `bwrap` 与 `python3`，执行受限隔离自检并校验实际工作目录和 Worker 脚本，通过后立即可用。`runtime/sandbox` 为服务账号私有 `0700`，空 Pi 工作目录 `empty-cwd` 为 `0500`；只修复属于当前服务账号的旧版 `0500` 父目录，不追随符号链接。若启动时缺少依赖或权限受限，在宿主机修复后可通过系统设置页「本地沙盒 → 重新自检」（或 `POST /v1/system/sandbox/probe`）热刷新状态，无需重启服务。系统设置页以只读方式展示当前平台、自检状态、Python 版本与预装分析库，以及自动推导的默认/生效限额（暂不支持在页面直接覆盖数值）。
 
 | 字段 | 默认值 / 校验 | 说明与生效边界 |
 | --- | --- | --- |
@@ -718,9 +718,9 @@ HTTP 的 `GET /v1/agents/:agentId` 返回与 Agent 摘要相同的有效结构�
 | `sandbox.workTmpfsBytes` / `outputsTmpfsBytes` / `tmpTmpfsBytes` | 自动按有效内存分档 | 容器内 `/work`、`/outputs`、`/tmp` 的 `bwrap --size` tmpfs 容量上限。 |
 | `sandbox.mcpFileDeliveryThresholdBytes` | `16384`（16 KiB） | 沙盒模式下 MCP 成功的 `structuredContent` 达到或超过该阈值时，自动脱敏并暂存为本会话 `/inputs/` 只读 JSON 文件，同工具结果事务原子发布。 |
 
-同一沙盒智能体下的不同会话严格隔离 Python 解释器进程、内存变量、`/inputs/` 文件与历史对话召回（`memory_search(sources: ['history'])` 仅限本会话）；`/inputs/` 仅保存用户上传数据、MCP 交付数据集与 `/outputs/` 报告/图表产物（执行的 Python 脚本源码直接展示在对应工具记录详情中，不再重复落盘为文件附件）。沙盒会话不支持项目绑定、宿主目录选择、计划模式、Skill、渠道绑定与自动化规则。全量备份自动纳入已提交的 `sandbox/files/`，跳过未提交的 `sandbox/.staging/`。
+同一沙盒智能体下的不同会话隔离 Python 解释器、内存变量、文件与历史对话召回（`memory_search(sources: ['history'])` 仅限本会话）。已送达消息中的数据文件只读挂载到 `/attachments/`；旧独立上传、MCP 数据集和已保存产物仍在 `/inputs/`。执行过的脚本源码保留在工具记录中。沙盒会话不支持项目绑定、宿主目录选择、计划模式、Skill、渠道绑定与自动化规则。更改智能体执行模式不迁移既有会话；历史及文件仍可查看，不同模式下的后续任务请新建会话。全量备份包含附件原件及 `sandbox/files/`，跳过 `sandbox/.staging/` 和可重建的 `sandbox/.message-files/`。
 
-沙盒文件条和 `sandbox_files` 通过游标分批读取，默认每页 30 件，最多 100 件，模型输出仍受单次工具预算约束。独立资源上传及 MCP 数据单件最多 50 MiB；Python 单次交付最多 20 件、单件 50 MiB、合计 100 MiB。任一限制超出时不保存该批产物。没有会话累计数量或容量上限。解释器回收释放进程、内存及临时区，不删除已保存的数据、报告或图表；下次分析可以重新加载。删除会话才清理所属的持久化文件。
+标题栏「会话文件」与 `sandbox_files` 可分页读取（默认 30 件，最多 100 件）；`@` 支持按显示名查找当前会话文件，助手已交付的图表和报告可直接在回复下打开或下载。模型输出仍受单次工具预算约束。独立资源上传及 MCP 数据单件最多 50 MiB；Python 单次交付最多 20 件、单件 50 MiB、合计 100 MiB。任一限制超出时不保存该批产物。没有会话累计数量或容量上限。解释器回收释放进程、内存及临时区，不删除已保存的数据、报告或图表；下次分析可以重新加载。删除会话才清理所属的持久化文件。
 
 每个 Agent 有独立档案目录 `<dataRoot>/agents/<agentId>/`。Gateway 补齐空的 `USER.md`（用户背景）、`IDENTITY.md`（Agent 名称和职责）、`SOUL.md`（性格语气）和 `AGENTS.md`（默认工作约定）。既有小写文件按大小写不敏感规则复用，不覆盖或重命名；多个匹配项、符号链接、非 UTF-8 或单文件超过 64 KiB 均拒绝加载。目录和宿主管理文件的 POSIX 权限为 `0700` / `0600`，当前工作区规则不会被修改权限。
 
@@ -1337,19 +1337,19 @@ Client 开放 `sidebar.left.project`、`sidebar.left.project.action`、`sidebar.
 
 ## 对话附件
 
-Gateway 声明 `chat-attachments` 后，Desktop/Web 的本地普通及项目会话可添加非空 UTF-8 文本（含 BOM）和静态 PNG、JPEG、WebP。可以不选工作目录，首轮和计划模式都能只发附件。`chat-images` 及 `GET /v1/attachments/limits` 的 `limits` 保留旧图片视图；新客户端读取 `attachmentLimits`。没有新能力时保留图片入口和草稿，发送文件或仅用 `/plan` 加附件需升级。
+Gateway 声明 `chat-attachments` 后，Desktop/Web 的本地普通及项目会话可添加非空 UTF-8 文本（含 BOM）和静态 PNG、JPEG、WebP。可以不选工作目录，首轮和计划模式都能只发附件。`chat-images` 及 `GET /v1/attachments/limits` 的 `limits` 保留旧图片视图；新客户端读取 `attachmentLimits`。没有新能力时保留普通会话的旧图片入口和草稿，发送文件或仅用 `/plan` 加附件需升级。沙盒消息附件要求 `sandbox-chat-attachments` 能力，使用同一输入框，发送时才上传。
 
-- 限制由 Gateway 固定声明，不新增 `keiko.json` 字段：每条最多 8 件，其中图片最多 4 张，单件最多 10 MiB、合计最多 20 MiB，单图最多 2500 万像素。正文不占附件预算。宿主核验实际字节、UTF-8、图片格式、解码和像素。文本按需调用受管只读工具 `attachment_read`，模型须支持工具调用，不要求视觉能力。
-- 草稿仅在当前页面，发送时才上传。副本写入 `<dataRoot>/agents/<agentId>/sessions/<sessionId>/attachments/`，不进入项目或沙盒。暂存 1 小时，未受理不能下载或给模型读取；服务同时处理最多 8 件上传，每个会话最多保留 64 件有效待受理暂存项，不计入历史。入队或直发受理同事务转为 `ready`。回执未知按原方式和键核实；失败重试复用同会话有效 ID。
+- 限制由 Gateway 固定声明，不新增 `keiko.json` 字段：每条最多 8 件，其中图片最多 4 张，普通单件 10 MiB、合计 20 MiB；沙盒数据文件单件 50 MiB、所有附件合计 100 MiB；图片在两种模式都限单张 10 MiB、图片合计 20 MiB、单张 2500 万像素。正文不占附件预算。宿主核验普通文本的 UTF-8 与图片的实际格式、解码和像素；沙盒数据保留原始字节。文件需要支持工具调用的模型，只有图片需要视觉。
+- 草稿仅在当前页面，发送时才上传。副本写入 `<dataRoot>/agents/<agentId>/sessions/<sessionId>/attachments/`，不写入项目；沙盒数据文件只在正式送达后提供给本会话的 Python。暂存 1 小时，未受理不能下载或给模型读取；服务同时处理最多 8 件上传，每个会话最多保留 64 件有效待受理暂存项，不计入历史。入队或直发受理同事务转为 `ready`。回执未知按原方式和键核实；失败重试复用同会话有效 ID。
 - 只有本会话有效正式用户消息可以授权模型按 ID 读取文件。取消排队或编辑移除后，仅当没有正式历史、可重试或在途输入及其他依赖时才转 `deleting`。每分钟有界维护，过期暂存和删除失败项重启后继续清理。不按年龄删除已受理历史，停止或回答失败不删除附件。旧记录、独立资源和工具产物不受聊天回收影响；会话删除沿用整目录清理。
 - 普通、项目和沙盒均不限制会话历史文件数或合计容量。宿主检查写入目标卷的实际可用空间，写入或提交期间磁盘耗尽、触及系统配额时返回 `ATTACHMENT_STORAGE_FULL`。未完成批次撤销，不覆盖已有文件，不自行删除历史；释放空间后重试。
 - Pi 原生图片使用 `keikoAttachments` v1 恢复清单，继续禁用隐式缩放。只有实际图片需要原生图片槽位；文件和图片在消息中共用有序 `attachments`。文件名及内容不授予目录访问、指令执行或记忆写入权限。
 
-普通对话、项目对话和允许 Web 续聊的渠道会话共用图片输入。按会话指定模型或 Agent 默认模型判定，配置中的 `vision` 标签映射到 Pi 的 `image` 输入能力。不支持时 Web 在加图时提示并保留草稿，企微直接向原单聊或群聊提示而不下载；服务端使用 `MODEL_IMAGE_UNSUPPORTED`，模型不可用则使用 `MODEL_NOT_FOUND`。不自动换模型或忽略图片；切换模型后，若有效 Pi 上下文仍有图片，推理前仍会检查能力。
+普通对话、项目对话、沙盒和允许 Web 续聊的渠道会话共用图片输入。按会话指定模型或 Agent 默认模型判定，配置中的 `vision` 标签映射到 Pi 的 `image` 输入能力。不支持时 Web 在加图时提示并保留草稿，企微直接向原单聊或群聊提示而不下载；服务端使用 `MODEL_IMAGE_UNSUPPORTED`，模型不可用则使用 `MODEL_NOT_FOUND`。不自动换模型或忽略图片；切换模型后，若有效 Pi 上下文仍有图片，推理前仍会检查能力。
 
 企微单聊和群聊支持纯图片和图文，使用相同的文件限制；不读取引用图片或正文 URL，不新增机器人回图。默认 `dmScope: main` 下，同一 Agent 的不同私聊来源共享图文上下文，需隔离时使用既有 `per-channel-peer` 或 `per-account-channel-peer`。扩展上传仍限本地会话，GIF、SVG、HEIC 及用户提交的远程 URL 仍不支持。
 
-附件按 Session 登记，Run 与初始用户消息统一读取原始输入正文中的附件清单，`runs` 不保存附件副本。不新增配置项。同步更新 Gateway、运行时、客户端和扩展，重启 Gateway 以应用 [Agent 0008 索引迁移](./database-schema.md#attachments)，刷新页面或重新打开桌面端。模型绑定对新 Run 生效，恢复重新解析当前配置。写入混合消息后不要直接回退到只识别图片的运行时。接口与错误码见[对话附件 API](./reference/http/attachments.md)。
+附件按 Session 登记，Run 与初始用户消息统一读取原始输入正文中的附件清单，`runs` 不保存附件副本。沙盒消息附件不新增配置或数据库迁移。需同步更新 Gateway 和客户端，重启服务并刷新页面或重新打开桌面端。模型绑定对新 Run 生效，恢复重新解析当前配置。写入沙盒消息数据文件后不要直接回退到不支持该附件契约的旧运行时。接口与错误码见[对话附件 API](./reference/http/attachments.md)。
 
 ## 数据备份与恢复
 

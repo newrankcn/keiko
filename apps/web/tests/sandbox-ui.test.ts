@@ -1,7 +1,7 @@
 import { createElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { Session } from '@keiko/protocol/domain'
+import type { FileAttachment, Session } from '@keiko/protocol/domain'
 import type { ConversationToolView, GatewayStatusResponse } from '@keiko/protocol/gateway'
 import {
   applyGatewayCapabilities,
@@ -14,6 +14,8 @@ import { ExecutionModeRadioGroup } from '../src/app/settings/AgentExecutionModeC
 import { SandboxStatusCard } from '../src/app/settings/SandboxStatusCard.js'
 import { ConversationHeader } from '../src/features/conversation/ConversationHeader.js'
 import { ToolExecutionDetails, ToolExecutionItem } from '../src/features/conversation/ToolExecutionItem.js'
+import { RightSidebarNewTabPage } from '../src/features/sidebar-right/RightSidebarNewTabPage.js'
+import { collectRunReports } from '../src/models/conversation/conversation-timeline.js'
 import { TooltipProvider } from '../src/ui/tooltip.js'
 
 vi.mock('../src/models/gateway/api.js', () => ({
@@ -97,6 +99,7 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
     // Linux 通过自检：可选
     applyGatewayCapabilities(baseStatus({
       platform: 'linux',
+      capabilities: ['runs', 'sandbox-execution', 'sandbox-chat-attachments', 'mcp-direct-catalog'],
       sandbox: {
         available: true,
         status: 'available',
@@ -110,10 +113,9 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
       kind: 'available',
     })
 
-    // 重置清空所有标记（包含 automations）
+    expect(gatewayCapabilitiesStore.getState()).toMatchObject({ sandboxChatAttachments: true, mcpDirectCatalog: true })
     resetGatewayCapabilities()
-    expect(gatewayCapabilitiesStore.getState().automations).toBe(false)
-    expect(gatewayCapabilitiesStore.getState().phase).toBe('loading')
+    expect(gatewayCapabilitiesStore.getState()).toMatchObject({ phase: 'loading', automations: false, sandboxChatAttachments: false, mcpDirectCatalog: false })
   })
 
   it('renders disabled sandbox radio with inline OS reason and preserves migrated sandbox state without downgrading', () => {
@@ -195,6 +197,8 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
         managedBrowser: false,
         terminal: false,
         chatAttachments: false,
+        sandboxChatAttachments: false,
+        mcpDirectCatalog: false,
         chatImages: false,
         inlineCommands: false,
         inlineReferences: false,
@@ -246,6 +250,8 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
         managedBrowser: false,
         terminal: false,
         chatAttachments: false,
+        sandboxChatAttachments: false,
+        mcpDirectCatalog: false,
         chatImages: false,
         inlineCommands: false,
         inlineReferences: false,
@@ -281,7 +287,7 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
       status: 'active',
       createdAt: '2026-06-01T00:00:00.000Z',
     }
-    const headerHtml = renderToStaticMarkup(createElement(TooltipProvider, {}, createElement(ConversationHeader, {
+    const headerHtml = renderToStaticMarkup(createElement(TooltipProvider, { children: createElement(ConversationHeader, {
       isNarrow: false,
       onOpenSidebar: () => undefined,
       currentSession: sandboxSession,
@@ -299,16 +305,25 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
       onToggleBuiltinTab: () => undefined,
       onToggleDetails: () => undefined,
       isSandbox: true,
-    })))
+    }) }))
     expect(headerHtml).toContain('>沙盒<')
     expect(headerHtml).not.toContain('工作区终端')
     expect(headerHtml).not.toContain('文件管理器')
     expect(headerHtml).not.toContain('Git')
     expect(headerHtml).toContain('执行链路')
+    expect(headerHtml).toContain('aria-label="会话文件"')
+    const tabs = renderToStaticMarkup(createElement(RightSidebarNewTabPage, { openTabIds: new Set<string>(), fileManagerAvailable: true,
+      gitAvailable: true, browserAvailable: true, hideWorkspacePages: true, extensions: [], onSelectPage: vi.fn() }))
+    expect(tabs).toContain('执行链路')
+    expect(tabs).not.toMatch(/文件管理器|Git|浏览器/)
 
+    const report: FileAttachment = { id: 'fil_' + crypto.randomUUID(), kind: 'file', category: 'report', fileName: 'regional-sales.png',
+      virtualPath: '/inputs/regional-sales.png', mimeType: 'image/png', byteSize: 4096, sha256: 'a'.repeat(64),
+      source: { kind: 'script', runId: 'run_1', toolCallId: 'tc_py_1' } }
     const tool: ConversationToolView = {
       toolCallId: 'tc_py_1',
       name: 'sandbox_python',
+      arguments: { code: 'print(1)' },
       status: 'succeeded',
       createdAt: '2026-06-01T00:00:00.000Z',
       updatedAt: '2026-06-01T00:00:01.000Z',
@@ -323,19 +338,11 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
           reason: 'idle_reclaimed',
           message: '计算环境因空闲超时已回收重置，内存变量已清空，已保存的文件仍在 /inputs/ 中可重新加载。',
         },
-        attachments: [{
-          id: 'fil_report_1',
-          kind: 'file',
-          category: 'report',
-          fileName: 'regional-sales.png',
-          virtualPath: '/inputs/regional-sales.png',
-          mimeType: 'image/png',
-          byteSize: 4096,
-          sha256: 'abc',
-          source: { kind: 'sandbox_output', runId: 'run_1', toolCallId: 'tc_py_1' },
-        }],
+        attachments: [report],
       },
     }
+    expect(collectRunReports([tool, tool, { ...tool, name: 'mcp/sales/data' }])).toEqual([report])
+    expect(collectRunReports([{ ...tool, name: 'mcp/sales/data' }])).toEqual([])
     const toolHtml = renderToStaticMarkup(createElement(ToolExecutionItem, { tool, sessionId: 'sess_sbx_ui' }))
     expect(toolHtml).toContain('运行 Python 脚本')
     expect(toolHtml).toContain('计算环境已重置')
@@ -343,10 +350,10 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
     expect(toolHtml).toContain('regional-sales.png')
 
     // 展开态内联展示 sandbox_python 执行的 Python 脚本源码与输出
-    const detailsHtml = renderToStaticMarkup(createElement(TooltipProvider, {}, createElement(ToolExecutionDetails, {
+    const detailsHtml = renderToStaticMarkup(createElement(TooltipProvider, { children: createElement(ToolExecutionDetails, {
       scriptCode: 'import pandas as pd\nprint(pd.__version__)',
       output: '2.2.3',
-    })))
+    }) }))
     expect(detailsHtml).toContain('Python 脚本')
     expect(detailsHtml).toContain('import pandas as pd')
     expect(detailsHtml).toContain('执行输出')

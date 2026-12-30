@@ -5,8 +5,8 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { attachmentStorageError, checkAttachmentSpace } from './attachment-space.js'
 import { CHAT_STAGING_MS, deliveredAttachment, messageAttachments } from './database/sqlite-chat-attachments.js'
-import { sanitizeSandboxFileName, validateAndHashIdempotencyKey, type SandboxFileStore } from './sandbox/sandbox-file-store.js'
-import { CHAT_ATTACHMENT_LIMITS, inspectChatBytes, isFileAttachmentId, parseChatAttachmentIds, parseChatAttachments,
+import { normalizeSandboxFileMimeType, sanitizeSandboxFileName, validateAndHashIdempotencyKey, type SandboxFileStore } from './sandbox/sandbox-file-store.js'
+import { CHAT_ATTACHMENT_LIMITS, SANDBOX_CHAT_ATTACHMENT_LIMITS, hasChatImageHeader, inspectChatBytes, isFileAttachmentId, parseChatAttachmentIds, parseChatAttachments,
   projectChatAttachment, type ChatAttachment, type ChatAttachmentPort, CHAT_IMAGE_LIMITS, conversationRecordId, parseSessionInputRecord, parseImageAttachmentIds, parseSessionKey,
   type Attachment, type ChannelInboundImageReader, type ImageAttachment, type ImageInputModelError,
   type SessionAttachmentPort, type Session } from '@keiko/protocol'
@@ -51,20 +51,24 @@ export class ChatAttachmentService implements ChatAttachmentPort, SessionAttachm
     return this.uploadChat(sessionId, bytes, mimeType, fileName, false)
   }
 
-  /** 仅供已通过 Web 写入鉴权的 HTTP 入口。渠道及沙盒维持原图片权限。 */
+  /** 仅供已通过 Web 写入鉴权的 HTTP 入口；本地沙盒数据文件保留原始内容。 */
   uploadFromWeb(sessionId: string, bytes: Buffer, mimeType: string, fileName: string, key?: string): Promise<ChatAttachment> {
     return this.uploadChat(sessionId, bytes, mimeType, fileName, true, key)
   }
 
   private async uploadChat(sessionId: string, bytes: Buffer, mimeType: string, fileName: string, fromWeb: boolean, key?: string): Promise<ChatAttachment> {
-    if (bytes.length > CHAT_ATTACHMENT_LIMITS.maxFileBytes) throw failure('ATTACHMENT_TOO_LARGE', '单个附件不能超过 10 MiB')
+    if (!bytes.length) throw failure('ATTACHMENT_INVALID', '不能添加空文件')
     if (this.uploads >= CHAT_ATTACHMENT_LIMITS.maxCount) throw failure('ATTACHMENT_LIMIT_EXCEEDED', '同时上传的附件过多，请稍后重试')
     this.uploads++
     try {
       return await this.usingSession(sessionId, async () => {
         const session = await this.requireSession(sessionId, fromWeb ? 'chat-write' : 'local-write')
-        const local = parseSessionKey(session.sessionKey).kind === 'local' && session.executionMode !== 'sandbox'
-        const kind = local ? inspectChatBytes(bytes, fileName) : 'image'
+        const local = parseSessionKey(session.sessionKey).kind === 'local'
+        const sandbox = local && session.executionMode === 'sandbox'
+        const sandboxFile = sandbox && fromWeb && !hasChatImageHeader(bytes)
+        const maxBytes = sandboxFile ? SANDBOX_CHAT_ATTACHMENT_LIMITS.maxFileBytes : CHAT_ATTACHMENT_LIMITS.maxFileBytes
+        if (bytes.length > maxBytes) throw failure('ATTACHMENT_TOO_LARGE', `单个附件不能超过 ${maxBytes / (1024 ** 2)} MiB`)
+        const kind = sandboxFile ? 'file' : local && !sandbox ? inspectChatBytes(bytes, fileName) : 'image'
         if (fromWeb && kind === 'image') {
           const code = this.modelError(session.agentId, session.modelId)
           if (code) throw failure(code, code === 'MODEL_IMAGE_UNSUPPORTED'
@@ -72,7 +76,7 @@ export class ChatAttachmentService implements ChatAttachmentPort, SessionAttachm
         }
         const common = { fileName: sanitizeSandboxFileName(fileName), byteSize: bytes.length, sha256: digest(bytes) }
         const attachment: ChatAttachment = kind === 'file'
-          ? { ...common, id: 'fil_' + crypto.randomUUID(), kind, mimeType: 'text/plain' }
+          ? { ...common, id: 'fil_' + crypto.randomUUID(), kind, mimeType: sandboxFile ? normalizeSandboxFileMimeType(mimeType) : 'text/plain' }
           : { ...common, id: 'img_' + crypto.randomUUID(), kind, ...await inspectChatImage(bytes, local ? undefined : mimeType) }
         if (!local) {
           await this.persist(session, bytes, attachment)
@@ -81,12 +85,14 @@ export class ChatAttachmentService implements ChatAttachmentPort, SessionAttachm
         const db = this.database(session)
         const keyHash = key === undefined ? undefined : validateAndHashIdempotencyKey(key, 'chat.upload')
         if (keyHash) {
-          const previous = db.prepare(`SELECT metadata FROM attachments WHERE session_id = ? AND json_extract(metadata, '$.idempotencyKeyHash') = ?
+          const previous = db.prepare(`SELECT metadata FROM attachments WHERE session_id = ? AND json_extract(metadata, '$.chatCopy') = 1 AND json_extract(metadata, '$.idempotencyKeyHash') = ?
             AND (state = 'ready' OR (state = 'staging' AND created_at > ?)) LIMIT 1`)
             .get(sessionId, keyHash, new Date(Date.now() - CHAT_STAGING_MS).toISOString()) as { metadata: string } | undefined
           if (previous) {
             const meta = JSON.parse(previous.metadata) as Attachment & { uploadComplete?: boolean }
-            if (meta.fileName !== common.fileName || meta.sha256 !== common.sha256) throw failure('IDEMPOTENCY_CONFLICT', '上传键已绑定其他附件')
+            if (meta.fileName !== common.fileName || meta.sha256 !== common.sha256 || meta.mimeType !== attachment.mimeType || meta.kind !== kind) {
+              throw failure('IDEMPOTENCY_CONFLICT', '上传键已绑定其他附件')
+            }
             if (meta.uploadComplete === false) throw failure('SESSION_BUSY', '附件仍在上传，请稍后重试')
             return projectChatAttachment(meta)
           }
@@ -95,7 +101,8 @@ export class ChatAttachmentService implements ChatAttachmentPort, SessionAttachm
           AND created_at > ? AND json_extract(metadata, '$.chatCopy') = 1`).pluck().get(sessionId, new Date(Date.now() - CHAT_STAGING_MS).toISOString()) as number
         if (pending >= 64) throw failure('ATTACHMENT_LIMIT_EXCEEDED', '待发送的临时附件过多，请稍后重试')
         await this.stage(session, bytes, attachment, false, { chatCopy: true, uploadComplete: false,
-          ...(keyHash ? { idempotencyKeyHash: keyHash } : {}), ...(kind === 'file' ? { category: 'upload', source: { kind: 'upload' } } : {}) })
+          ...(keyHash ? { idempotencyKeyHash: keyHash } : {}), ...(kind === 'file' ? { category: 'upload', source: { kind: 'upload' } } : {}),
+          ...(sandboxFile ? { sandboxChat: true } : {}) })
         return attachment
       })
     } finally { this.uploads-- }
@@ -167,7 +174,7 @@ export class ChatAttachmentService implements ChatAttachmentPort, SessionAttachm
       AND b.type = 'custom.host_message' AND json_extract(b.data, '$.data.role') = 'user'`)
       .get(session.id, runId) as { data: string } | undefined
     if (!row) throw failure('ATTACHMENT_INVALID', '找不到原始任务输入')
-    return parseChatAttachments(JSON.parse(row.data).data.attachments)
+    return parseChatAttachments(JSON.parse(row.data).data.attachments, 'sandbox')
   }
 
   /** 受管上下文归档复用本会话相同字节的 ready 文件；不写输入绑定或跨会话共享关系。 */
@@ -208,12 +215,13 @@ export class ChatAttachmentService implements ChatAttachmentPort, SessionAttachm
     })
   }
 
-  /** 文本只允许本地普通及项目会话。文件 I/O 在受理事务前完成，事务内再核实身份。 */
+  /** 数据文件只允许本地输入；文件 I/O 在受理事务前完成，事务内再核对来源与会话模式。 */
   async resolve(sessionId: string, ids: readonly string[], local = false): Promise<readonly ChatAttachment[]> {
     parseChatAttachmentIds(ids)
     if (!ids.length) return []
     const session = await this.requireSession(sessionId, 'chat-write')
-    if (!local || parseSessionKey(session.sessionKey).kind !== 'local' || session.executionMode === 'sandbox') parseImageAttachmentIds(ids)
+    const sandbox = session.executionMode === 'sandbox'
+    if (!local || parseSessionKey(session.sessionKey).kind !== 'local') parseImageAttachmentIds(ids)
     return this.usingSession(sessionId, async () => {
       const db = this.database(session)
       const exists = db.prepare(`SELECT 1 FROM attachments WHERE session_id = ? AND id = ? AND (state = 'ready'
@@ -226,21 +234,22 @@ export class ChatAttachmentService implements ChatAttachmentPort, SessionAttachm
         const { bytes, attachment } = await this.readFile(session, id, true)
         if (attachment.id !== id) throw failure('ATTACHMENT_INVALID', '附件身份不符')
         if (attachment.kind === 'file') {
-          const file = attachment as import('@keiko/protocol').FileAttachment
-          if (file.category !== 'upload' || file.source?.kind !== 'upload' || inspectChatBytes(bytes, file.fileName) !== 'file') {
-            throw failure('ATTACHMENT_INVALID', '只能添加用户上传的 UTF-8 文本文件')
+          const file = attachment as import('@keiko/protocol').FileAttachment & { sandboxChat?: boolean }
+          if (file.category !== 'upload' || file.source?.kind !== 'upload' || Boolean(file.sandboxChat) !== sandbox ||
+              (!sandbox && inspectChatBytes(bytes, file.fileName) !== 'file')) {
+            throw failure('ATTACHMENT_INVALID', sandbox ? '请选择作为本会话消息上传的文件' : '只能添加用户上传的 UTF-8 文本文件')
           }
         }
         items.push(projectChatAttachment(attachment))
       }
-      return parseChatAttachments(items)
+      return parseChatAttachments(items, sandbox ? 'sandbox' : 'host')
     })
   }
 
   /** 不能依据附件表或工具输出单独授权；读取前后都核对活动任务与已提交的原始用户消息。 */
   async readText(context: { agentId: string; sessionId: string; runId: string }, id: string, signal: AbortSignal): Promise<string> {
     const session = await this.requireSession(context.sessionId)
-    if (!isFileAttachmentId(id) || session.agentId !== context.agentId || session.executionMode === 'sandbox' || parseSessionKey(session.sessionKey).kind !== 'local') {
+    if (!isFileAttachmentId(id) || session.agentId !== context.agentId || parseSessionKey(session.sessionKey).kind !== 'local') {
       throw failure('ATTACHMENT_INVALID', '仅限当前本地会话的文本附件')
     }
     return this.usingSession(session.id, async () => {
@@ -253,10 +262,17 @@ export class ChatAttachmentService implements ChatAttachmentPort, SessionAttachm
         }
         return item
       }
-      authorize()
+      const accepted = authorize()
+      const sandbox = session.executionMode === 'sandbox'
+      const dataFileError = () => failure('ATTACHMENT_INVALID', '此附件不适合按文本读取，请通过沙盒 Python 按附件路径处理')
+      if (sandbox && accepted.byteSize > CHAT_ATTACHMENT_LIMITS.maxFileBytes) throw dataFileError()
       const { bytes, attachment } = await this.readFile(session, id)
-      if (!isDeepStrictEqual(authorize(), projectChatAttachment(attachment)) || inspectChatBytes(bytes, attachment.fileName) !== 'file') {
-        throw failure('ATTACHMENT_INVALID', '附件身份或内容已变化')
+      if (!isDeepStrictEqual(authorize(), projectChatAttachment(attachment))) throw failure('ATTACHMENT_INVALID', '附件身份或内容已变化')
+      try {
+        if (inspectChatBytes(bytes, attachment.fileName) !== 'file') throw failure('ATTACHMENT_INVALID', '附件不是 UTF-8 文本')
+      } catch (error) {
+        if (sandbox) throw dataFileError()
+        throw error
       }
       return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
     })
@@ -366,10 +382,11 @@ export class ChatAttachmentService implements ChatAttachmentPort, SessionAttachm
     parseChatAttachmentIds([id])
     const row = this.database(session).prepare('SELECT * FROM attachments WHERE id = ? AND session_id = ?').get(id, session.id) as AttachmentRow | undefined
     if (row) assertStorageEnum(row.state, ['staging', 'ready', 'deleting'], 'attachment state')
-    const meta = row ? JSON.parse(row.metadata) as Attachment & { chatCopy?: boolean; uploadComplete?: boolean } : undefined
+    const meta = row ? JSON.parse(row.metadata) as Attachment & { chatCopy?: boolean; uploadComplete?: boolean; sandboxChat?: boolean } : undefined
     if (!row || !meta || row.state !== 'ready' && !(submitting && row.state === 'staging' && meta.chatCopy && meta.uploadComplete &&
         Date.parse(row.created_at) > Date.now() - CHAT_STAGING_MS)) throw failure('ATTACHMENT_NOT_FOUND', '附件不存在或尚未就绪')
-    if (submitting && meta.byteSize > CHAT_ATTACHMENT_LIMITS.maxFileBytes) throw failure('ATTACHMENT_TOO_LARGE', '单个附件不能超过 10 MiB')
+    const maxBytes = meta.kind === 'file' && meta.sandboxChat ? SANDBOX_CHAT_ATTACHMENT_LIMITS.maxFileBytes : CHAT_ATTACHMENT_LIMITS.maxFileBytes
+    if (submitting && meta.byteSize > maxBytes) throw failure('ATTACHMENT_TOO_LARGE', `单个附件不能超过 ${maxBytes / (1024 ** 2)} MiB`)
     if (isFileAttachmentId(id) && !meta.chatCopy) {
       if (!this.files) throw failure('ATTACHMENT_NOT_FOUND', '会话文件服务不可用')
       return this.files.readFileContent(session.id, id)
@@ -452,6 +469,8 @@ export class ChatAttachmentService implements ChatAttachmentPort, SessionAttachm
   private async removeIncomplete(session: Identity, row: AttachmentRow): Promise<void> {
     const db = this.database(session)
     if (!(db.prepare("SELECT 1 FROM attachments WHERE id = ? AND session_id = ? AND state = 'deleting'").get(row.id, session.id))) return
+    const meta = JSON.parse(row.metadata) as Attachment & { sandboxChat?: true }
+    if (meta.sandboxChat) this.files?.removeMessageFileProjection(session, meta)
     await fs.rm(this.temporary(session, row.id), { force: true })
     await fs.rm(this.filePath(session, row), { force: true })
     db.prepare("DELETE FROM attachments WHERE id = ? AND session_id = ? AND state = 'deleting'").run(row.id, session.id)

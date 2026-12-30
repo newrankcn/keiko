@@ -286,10 +286,10 @@ export function formatErrorCode(errorCode?: string | null): {
     return { title: '沙盒不支持当前平台', detail: '本地沙盒仅支持运行在 Linux 的 Gateway 服务，当前服务平台不可启用或执行沙盒任务。', isUnknownOutcome: false }
   }
   if (errorCode === 'SANDBOX_UNAVAILABLE' || errorCode === 'SANDBOX_DISABLED') {
-    return { title: '本地沙盒不可用', detail: '服务端尚未开启本地沙盒或隔离环境暂不可用，请检查服务端配置与自检状态。', isUnknownOutcome: false }
+    return { title: '本地沙盒不可用', detail: '请在系统设置的「本地沙盒」查看原因，修复后重新自检。', isUnknownOutcome: false }
   }
   if (errorCode === 'SANDBOX_PROBE_FAILED') {
-    return { title: '沙盒隔离自检未通过', detail: '服务端未能通过 Bubblewrap / seccomp 隔离探测，已拒绝执行沙盒任务。', isUnknownOutcome: false }
+    return { title: '沙盒自检未通过', detail: '请检查沙盒工作目录和隔离环境，修复后在系统设置中重新自检。', isUnknownOutcome: false }
   }
   if (errorCode === 'SANDBOX_EXECUTION_MODE_MISMATCH') {
     return { title: '执行模式已变更', detail: '当前会话的执行模式与智能体最新设置不一致，旧会话仅支持查看历史和下载文件，请新建对话继续。', isUnknownOutcome: false }

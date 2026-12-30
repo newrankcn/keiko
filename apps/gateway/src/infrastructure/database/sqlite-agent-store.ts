@@ -17,7 +17,7 @@ import {
 } from '@keiko/protocol'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { acceptMessageAttachments, releaseRemovedAttachments } from './sqlite-chat-attachments.js'
+import { acceptMessageAttachments, markSandboxChatAttachmentsDelivered, releaseRemovedAttachments } from './sqlite-chat-attachments.js'
 import { QUESTION_TOOL_NAME, QUESTION_LIMITS, parseQuestionItems, parseQuestionResolution, questionResultOutput, type RunQuestion, type QuestionItem, type ResolveQuestionInput } from '@keiko/protocol'
 import type { HistoryBaseline, HistoryBatchInput, HistoryMessage, HistoryNewInput, HistoryPageInput } from '@keiko/protocol'
 import type Database from 'better-sqlite3'
@@ -909,7 +909,6 @@ export class SqliteAgentStore {
     }
 
     parseContentReferences(run.references, run.input, parseCommandSpans(run.input, run.commandSpans))
-    parseChatAttachments(run.attachments)
     let titleJob: SessionTitleJob | undefined
     await this.content.prepare(this.agentId, run.sessionId)
     const result = await this.writeTransaction((transaction) => {
@@ -925,7 +924,8 @@ export class SqliteAgentStore {
       assertRunExecutionSnapshot(run.execution)
       assertRunExecutionSessionBinding(run.execution, mapSession(session))
       const execution = run.execution
-      if (run.attachments?.some((item) => item.kind === 'file') && (execution.origin.kind !== 'local' || session.executionMode === 'sandbox')) {
+      parseChatAttachments(run.attachments, session.executionMode)
+      if (run.attachments?.some((item) => item.kind === 'file') && execution.origin.kind !== 'local') {
         throw storageConflict('当前来源不支持聊天文件', 'ATTACHMENT_INVALID')
       }
       if (execution.origin.kind === 'web' || (execution.origin.kind === 'local' && this.inputs.hasPending(run.sessionId))) {
@@ -1036,6 +1036,7 @@ export class SqliteAgentStore {
         data: { ...(inputRef ? { inputRef } : {}) } }, userMessage, transaction as unknown as AgentDatabase, inputSourceRef)
       const eventRef = this.insertEvent(committed, transaction as unknown as AgentDatabase)
       if (inputRef) this.inputs.consume(inputRef, userMessage, eventRef)
+      if (session.executionMode === 'sandbox') markSandboxChatAttachmentsDelivered(this.sqlite, run.sessionId, run.attachments ?? [])
       return run
     })
     if (titleJob) admission.onSessionTitle?.(titleJob)
@@ -1093,9 +1094,6 @@ export class SqliteAgentStore {
         if (!isDeepStrictEqual(requestedIds, attachments.map((item) => item.id))) {
           throw storageConflict('已解析附件与编辑请求不一致', 'ATTACHMENT_INVALID')
         }
-        if (session.executionMode === 'sandbox' && attachments.some((item) => item.kind === 'file')) {
-          throw storageConflict('沙盒请使用文件条上传数据', 'ATTACHMENT_INVALID')
-        }
         acceptMessageAttachments(this.sqlite, run.sessionId, attachments)
         transaction.delete(runQuestions).where(eq(runQuestions.runId, run.id)).run()
         transaction.delete(runEvents).where(and(this.eventRunScope(run.id), inArray(runEvents.type, [...TOOL_CONTEXT_RECORD_TYPES, TASK_GROUP_STATE_RECORD_TYPE, CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE]))).run()
@@ -1104,6 +1102,7 @@ export class SqliteAgentStore {
         this.taskGroups.rebuildForSession(run.sessionId)
         const commandSpans = editCommandSpans(run, params.input.input, params.input.commandSpans)
         this.content.replaceInput(mapSession(session), run.id, reference, params.input.input, params.input.references, attachments, commandSpans)
+        if (session.executionMode === 'sandbox') markSandboxChatAttachmentsDelivered(this.sqlite, run.sessionId, attachments)
         releaseRemovedAttachments(this.sqlite, run.sessionId, originalIds, requestedIds)
         this.messageIndexCache.delete(run.sessionId)
         const plan = classifyInput(params.input.input, commandSpans).plan
@@ -1737,7 +1736,9 @@ export class SqliteAgentStore {
       const inputRef = (committed.data as { inputRef?: string }).inputRef
       if (inputRef) {
         this.inputs.consume(inputRef, message, eventRef)
-
+        if (session.executionMode === 'sandbox' && message.role === 'user') {
+          markSandboxChatAttachmentsDelivered(this.sqlite, run.sessionId, message.attachments ?? [])
+        }
       }
     })
   }

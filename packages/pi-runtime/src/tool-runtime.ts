@@ -1205,7 +1205,7 @@ const SANDBOX_MEMORY_WRITE_TOOLS = new Set(['memory_write', 'memory_delete'])
  * 无论 Agent 是否处于 full 模式，宿主文件、Shell、网络、Vault、Profile、Plan 与扩展工具均不可被分发。
  */
 function isToolAllowedInSandbox(toolName: string, context: RunContext): boolean {
-  if ((SANDBOX_TOOL_NAMES as readonly string[]).includes(toolName)) return true
+  if ((SANDBOX_TOOL_NAMES as readonly string[]).includes(toolName) || toolName === 'attachment_read') return true
   const capabilities = context.config.toolCapabilities ?? resolveAgentToolCapabilities('sandbox')
   if (capabilities.todo && (TASK_GROUP_TOOL_NAMES as readonly string[]).includes(toolName)) return true
   if (capabilities.memoryRead && SANDBOX_MEMORY_READ_TOOLS.has(toolName)) return true

@@ -438,6 +438,14 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     return handles
   }
 
+  /** 只从现有 Catalog 快照投影原生直调服务；不打开连接、不执行 MCP 工具。 */
+  async listDirectServerIds(): Promise<ReadonlySet<string>> {
+    const snapshot = await this.createSnapshot()
+    if (!snapshot) return new Set()
+    const handles = await this.listForRun(snapshot)
+    return new Set(handles.filter((tool) => tool.directDeclarable !== false).map((tool) => tool.descriptor.serverId))
+  }
+
   /** 离线派生当前工具版本，供恢复校验使用；依赖缺失时返回 null。 */
   async deriveVersion(serverId: string, toolName: string): Promise<string | null> {
     const [server, tool] = await Promise.all([this.store.getServer(serverId), this.store.getTool(serverId, toolName)])

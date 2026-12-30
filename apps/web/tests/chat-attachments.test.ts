@@ -1,14 +1,13 @@
-import { CHAT_ATTACHMENT_LIMITS, type ChatAttachment } from '@keiko/protocol/domain'
+import { CHAT_ATTACHMENT_LIMITS, SANDBOX_CHAT_ATTACHMENT_LIMITS, sandboxChatFilePath, type ChatAttachment, type FileAttachment } from '@keiko/protocol/domain'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { MessageAttachments } from '../src/features/conversation/MessageAttachments.js'
-import { uploadSandboxFiles } from '../src/features/conversation/SandboxFilesBar.js'
-import { uploadSessionFile } from '../src/models/gateway/api.js'
-import { promptDraftStore } from '../src/models/conversation/prompt-draft-store.js'
+import { MessageAttachments, SessionFileCards } from '../src/features/conversation/MessageAttachments.js'
+import { toSessionFileMentions } from '../src/features/conversation/useFileMentions.js'
+import { getNewSessionDraftKey, promptDraftStore } from '../src/models/conversation/prompt-draft-store.js'
 import { draftAttachmentErrors, inspectDraftAttachment, uploadChatAttachments, type LocalConversationAttachment } from '../src/models/conversation/chat-attachments.js'
 
-vi.mock('../src/models/gateway/api.js', () => ({ gatewayClient: {}, getGatewayInstanceId: () => undefined, uploadSessionFile: vi.fn() }))
+vi.mock('../src/models/gateway/api.js', () => ({ gatewayClient: {}, getGatewayInstanceId: () => undefined }))
 
 const local = (): LocalConversationAttachment[] => ['settings.xml', 'error.png', 'build.log'].map((name, i) => ({
   id: String(i), file: new File(['<xml/>'], name), kind: i === 1 ? 'image' : 'file',
@@ -66,20 +65,47 @@ describe('Web 有序草稿与回执', () => {
     } finally { drafts.clearDrafts() }
   })
 
-  it('沙盒批量上传重试只补未确认文件，使用原键，离开会话后不派发余项', async () => {
-    const batch = local().map(({ file, id }) => ({ file, idempotencyKey: 'upload_' + id }))
-    const api = vi.mocked(uploadSessionFile).mockReset()
-    const controller = new AbortController()
-    api.mockResolvedValueOnce({} as never).mockRejectedValueOnce(new Error('回执丢失'))
-    const result = await uploadSandboxFiles('s', batch, controller.signal)
-    expect(result).toMatchObject({ confirmed: 1, remaining: batch.slice(1), error: '回执丢失' })
-    expect(await uploadSandboxFiles('s', result.remaining, controller.signal)).toMatchObject({ confirmed: 2, remaining: [] })
-    expect(api.mock.calls.map(([id, , , options]) => [id, options?.idempotencyKey])).toEqual([
-      ['s', 'upload_0'], ['s', 'upload_1'], ['s', 'upload_1'], ['s', 'upload_2'],
-    ])
-    api.mockClear().mockImplementationOnce(async () => { controller.abort(); return {} as never })
-    await expect(uploadSandboxFiles('s', batch, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
-    expect(api).toHaveBeenCalledTimes(1)
+  it('沙盒草稿可添加原始二进制而不用提前上传，同名资料按实际路径区分且不串到其他智能体', async () => {
+    const item = { id: 'file', file: new File([Uint8Array.of(0x50, 0x4b, 3, 4, 0xff)], '2026.XLSX'), kind: 'file' as const, checking: true }
+    expect((await inspectDraftAttachment(item, CHAT_ATTACHMENT_LIMITS)).error).toContain('Excel')
+    const data = await inspectDraftAttachment(item, SANDBOX_CHAT_ATTACHMENT_LIMITS, 'sandbox')
+    expect(data).toMatchObject({ kind: 'file', checking: false, file: item.file })
+    expect(data).not.toHaveProperty('uploaded')
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+    const mislabeledImage = { ...item, file: new File([Uint8Array.from(png)], 'photo.bin') }
+    expect((await inspectDraftAttachment(mislabeledImage, SANDBOX_CHAT_ATTACHMENT_LIMITS, 'sandbox')).kind).toBe('image')
+    const sandbox = getNewSessionDraftKey(null, 'analyst')
+    const drafts = promptDraftStore.getState()
+    try {
+      drafts.updateDraft(sandbox, (draft) => ({ ...draft, attachments: [data] }))
+      expect(promptDraftStore.getState().drafts[sandbox]?.attachments).toEqual([data])
+      expect(promptDraftStore.getState().drafts[getNewSessionDraftKey(null, 'other')]).toBeUndefined()
+      expect(promptDraftStore.getState().drafts[getNewSessionDraftKey(null)]).toBeUndefined()
+    } finally { drafts.clearDrafts() }
+
+    const files = [0, 2].map((index): FileAttachment => {
+      const file = { ...attachments[index]!, kind: 'file' as const, fileName: '2026.XLSX' }
+      return { ...file, category: 'upload', source: { kind: 'upload' }, virtualPath: sandboxChatFilePath(file) }
+    })
+    const mentions = toSessionFileMentions({ items: files, nextCursor: files[1]!.id }, 'xlsx')
+    expect(mentions.entries.map(({ path }) => path)).toEqual(files.map(({ virtualPath }) => virtualPath))
+    expect(new Set(mentions.entries.map(({ relativePath }) => relativePath)).size).toBe(2)
+    expect(mentions.truncated).toBe(true)
+  })
+
+  it('产物按会话下载，只有支持的位图显示预览入口，不内联 HTML 或 SVG', () => {
+    const base = { id: 'fil_' + crypto.randomUUID(), kind: 'file', category: 'report', byteSize: 128, sha256: 'a'.repeat(64),
+      source: { kind: 'script', runId: 'run', toolCallId: 'tool' }, virtualPath: '/inputs/report' } as const
+    const html = renderToStaticMarkup(createElement(SessionFileCards, { sessionId: 's', files: [
+      { ...base, fileName: 'result.png', mimeType: 'image/png' },
+      { ...base, id: 'fil_' + crypto.randomUUID(), fileName: 'result.html', mimeType: 'text/html' },
+      { ...base, id: 'fil_' + crypto.randomUUID(), fileName: 'result.svg', mimeType: 'image/svg+xml' },
+    ] }))
+    expect(html).toContain('预览 result.png')
+    expect(html).toContain('下载 result.html')
+    expect(html).toContain('下载 result.svg')
+    expect(html).not.toContain('预览 result.html')
+    expect(html).not.toContain('预览 result.svg')
   })
 
   it('历史只为图片生成加载槽位，文件保留原序、下载按钮和移除操作', () => {

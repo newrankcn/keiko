@@ -12,10 +12,14 @@ interface PromptAddMenuProps {
   disabled: boolean
   directoryDisabled?: boolean
   isPickingDirectory: boolean
-  onSelectSkill: (name: string, description: string) => void
-  onSelectMcp: (serverId: string, description: string) => void
-  onPickDirectory: () => Promise<void>
+  onSelectSkill?: (name: string, description: string) => void
+  onSelectMcp?: (serverId: string, description: string) => void
+  /** 沙盒候选仅含 Gateway 当前可原生直调的 MCP。 */
+  directMcpOnly?: boolean
+  onPickDirectory?: () => Promise<void>
   onAddAttachments?: () => void
+  attachmentUnavailableReason?: string
+  onRetryAttachmentLimits?: () => void
   imagesOnly?: boolean
   onSaveProject?: () => void
 }
@@ -31,27 +35,33 @@ export function PromptAddMenu({
   isPickingDirectory,
   onSelectSkill,
   onSelectMcp,
+  directMcpOnly,
   onPickDirectory,
   onSaveProject,
-  onAddAttachments, imagesOnly,
+  onAddAttachments, attachmentUnavailableReason, onRetryAttachmentLimits, imagesOnly,
 }: PromptAddMenuProps) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const rootRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
   const panelId = useId()
   const isOpen = open && !disabled
+  const allowSkills = Boolean(onSelectSkill)
+  const allowMcp = Boolean(onSelectMcp)
+  const hasCatalog = allowSkills || allowMcp
+  const catalogLabel = allowSkills ? allowMcp ? '技能或 MCP' : '技能' : 'MCP'
 
-  useEffect(() => {
-    if (disabled) setOpen(false)
-  }, [disabled])
+  useEffect(() => { setOpen(false) }, [disabled, contextKey])
 
-  const { current, loading, retry } = usePromptCatalog({ open: isOpen, agentId, directoryAccess, directory, contextKey })
+  const { current, loading, retry } = usePromptCatalog({ open: isOpen, agentId, directoryAccess, directory, contextKey,
+    allowSkills, allowMcp, directMcpOnly })
 
   useEffect(() => {
     if (!isOpen) return
-    searchRef.current?.focus()
+    if (searchRef.current) searchRef.current.focus()
+    else panelRef.current?.focus()
     const closeOutside = (event: PointerEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false)
     }
@@ -75,7 +85,7 @@ export function PromptAddMenu({
       <button
         ref={triggerRef}
         type="button"
-        aria-label="添加附件、技能、MCP 或目录"
+        aria-label="添加到消息"
         aria-haspopup="dialog"
         aria-expanded={isOpen}
         aria-controls={isOpen ? panelId : undefined}
@@ -91,9 +101,11 @@ export function PromptAddMenu({
 
       {isOpen && (
         <div
+          ref={panelRef}
           id={panelId}
           role="dialog"
-          aria-label="添加附件、技能或 MCP"
+          tabIndex={-1}
+          aria-label="添加到消息"
           className="absolute bottom-9 left-0 z-30 flex max-h-[min(480px,calc(100dvh-180px))] w-[360px] max-w-[calc(100vw-3rem)] flex-col overflow-hidden rounded-2xl border border-border bg-popover/95 backdrop-blur-md shadow-[var(--shadow-keiko-float)] animate-keiko-popover-in motion-reduce:animate-none"
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
@@ -113,22 +125,28 @@ export function PromptAddMenu({
             items[next]?.focus()
           }}
         >
-          {onAddAttachments && <button type="button" data-menu-item className={itemClassName} onClick={() => { setOpen(false); onAddAttachments() }}>
+          {onAddAttachments && <button type="button" data-menu-item disabled={Boolean(attachmentUnavailableReason)} className={itemClassName}
+            onClick={() => { setOpen(false); onAddAttachments() }}>
             <Paperclip className="h-4 w-4" /><span>{imagesOnly ? '添加图片' : '添加图片或文件'}</span>
           </button>}
+          {attachmentUnavailableReason && <div className="flex items-center justify-between gap-2 px-3 py-2 text-[11px] text-muted-foreground">
+            <span>{attachmentUnavailableReason}</span>
+            {onRetryAttachmentLimits && <button type="button" data-menu-item className="shrink-0 hover:underline" onClick={onRetryAttachmentLimits}>重试</button>}
+          </div>}
+          {hasCatalog && <>
           <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
             <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
             <input
               ref={searchRef}
-              aria-label="搜索技能或 MCP"
-              placeholder="搜索技能或 MCP…"
+              aria-label={`搜索${catalogLabel}`}
+              placeholder={`搜索${catalogLabel}…`}
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               className="h-6 min-w-0 flex-1 bg-transparent text-[12px] text-foreground placeholder:text-muted-foreground focus:outline-none"
             />
             <button
               type="button"
-              aria-label="刷新技能与 MCP 列表"
+              aria-label={`刷新${catalogLabel}列表`}
               disabled={loading || !agentId}
               onClick={retry}
               className="rounded p-1 text-muted-foreground hover:bg-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
@@ -138,7 +156,7 @@ export function PromptAddMenu({
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5">
-            <section aria-label="技能">
+            {onSelectSkill && <section aria-label="技能">
               <div className="px-3 py-1.5 text-[11px] font-medium text-muted-foreground">技能</div>
               {loading ? (
                 <p role="status" className="px-3 py-2 text-[12px] text-muted-foreground">正在加载技能…</p>
@@ -162,16 +180,16 @@ export function PromptAddMenu({
                   </span>
                 </button>
               ))}
-            </section>
+            </section>}
 
-            <section aria-label="MCP" className="mt-2">
+            {onSelectMcp && <section aria-label="MCP" className="mt-2">
               <div className="px-3 py-1.5 text-[11px] font-medium text-muted-foreground">MCP</div>
               {loading ? (
                 <p role="status" className="px-3 py-2 text-[12px] text-muted-foreground">正在加载 MCP…</p>
               ) : current?.mcpError ? (
                 <p role="status" className="px-3 py-2 text-[12px] text-muted-foreground">MCP 加载失败，可点击右上角刷新</p>
               ) : servers.length === 0 ? (
-                <p className="px-3 py-2 text-[12px] text-muted-foreground">{search ? '没有匹配的 MCP' : '尚未配置 MCP'}</p>
+                <p className="px-3 py-2 text-[12px] text-muted-foreground">{search ? '没有匹配的 MCP' : '没有可用的 MCP'}</p>
               ) : servers.map((server) => {
                 const reason = getMcpUnavailableReason(server)
                 return (
@@ -192,10 +210,11 @@ export function PromptAddMenu({
                   </button>
                 )
               })}
-            </section>
+            </section>}
           </div>
+          </>}
 
-          <div className="shrink-0 border-t border-border p-1.5 text-[12px]">
+          {onPickDirectory && <div className="shrink-0 border-t border-border p-1.5 text-[12px]">
             <button type="button" data-menu-item disabled={directoryDisabled} onClick={() => { setOpen(false); void onPickDirectory() }} className={itemClassName}>
               <FolderOpen className="h-4 w-4 shrink-0 text-muted-foreground" />
               <span>选择本地文件夹…</span>
@@ -206,7 +225,7 @@ export function PromptAddMenu({
                 <span>保存当前目录为项目</span>
               </button>
             )}
-          </div>
+          </div>}
         </div>
       )}
     </div>

@@ -9,7 +9,6 @@ import { useStore } from 'zustand'
 import {
   listProjects,
   createProject,
-  createSession,
   getGatewayHomeDirectory,
   getGatewayStatus,
   listAgents,
@@ -28,7 +27,6 @@ import {
 } from '../../models/gateway/api.js'
 import { isVersionConflictError, notifyVersionConflict } from '../../models/gateway/version-conflict.js'
 import { resolveSandboxSelectionState, useGatewayCapabilities } from '../../models/gateway/capabilities-store.js'
-import { SandboxFilesBar } from '../../features/conversation/SandboxFilesBar.js'
 import { getNewSessionDraftKey, promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
 import { useConversation } from '../../features/conversation/useConversation.js'
 import { useConversationSubmission } from '../../features/conversation/useConversationSubmission.js'
@@ -199,9 +197,16 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   }, [rightSidebar.tabs, rightSidebar.activeTabId])
   const previewDirectory = useStore(appStore, (state) => selectSessionWorkingDirectory(state, sessionId))
   const handleOpenFile = useCallback((href: string, run: Run) => {
+    const state = appStore.getState()
+    const session = state.sessions.find((item) => item.id === run.sessionId)
+    if (!session || state.currentSessionId !== session.id) return
+    if (session.executionMode === 'sandbox') {
+      toast.info('请从回复下方的文件卡片或标题栏的「会话文件」打开沙盒文件。')
+      return
+    }
     const plan = parseSessionPlanLink(href)
     if (plan) {
-      if (plan.sessionId !== run.sessionId || plan.sessionId !== appStore.getState().currentSessionId) return
+      if (plan.sessionId !== session.id) return
       setRightSidebar((current) =>
         openOrFocusTab(current, {
           id: getFileTabId(href, { sessionId: plan.sessionId, planId: plan.planId }),
@@ -357,10 +362,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
 
   // Zustand Store Selectors
   const activeRightPage = getActiveBuiltinPage(rightSidebar)
-  const browserMounted = !isAutomationView && browserAvailable && rightSidebar.open && activeRightPage === 'browser'
-  useEffect(() => {
-    if (!browserMounted && browserExpanded) setBrowserExpanded(false)
-  }, [browserExpanded, browserMounted])
   const homeDirectory = useStore(appStore, (state) => state.homeDirectory)
   const sessions = useStore(appStore, (state) => state.sessions)
   const lastModelId = useStore(appStore, (state) => state.lastModelId)
@@ -477,6 +478,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   // 计算当前有效 Agent、项目与目录（支持会话态与未建会话的草稿态）
   const effectiveAgentId = currentSession ? currentSession.agentId : (draftAgentId || defaultAgentId || agents[0]?.id || '')
   const effectiveAgent = agents.find((a) => a.id === effectiveAgentId) || currentAgent || null
+  const expectedExecutionMode = (currentSession ? currentSession.executionMode : effectiveAgent?.executionMode) ?? 'host'
+  const isSandboxMode = expectedExecutionMode === 'sandbox'
+  const browserMounted = !isSandboxMode && !isAutomationView && browserAvailable && activeRightPage === 'browser'
+  useEffect(() => {
+    if (!browserMounted && browserExpanded) setBrowserExpanded(false)
+  }, [browserExpanded, browserMounted])
   const effectiveProjectId = currentSession ? currentSession.projectId : draftProjectId
   const effectiveProject = projects.find((p) => p.id === effectiveProjectId)
   const effectiveWorkDirectory = currentSession ? currentSession.workDirectory ?? null : draftWorkDirectory
@@ -488,7 +495,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
 
   // 选择器只服务于打开时的会话和权限上下文，切换后销毁并取消旧目录请求。
   useEffect(() => { setIsPickingRunDirectory(false) }, [
-    effectiveAgentId, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveDraftPermissionMode, isGatewayHealthy, isAutomationView,
+    effectiveAgentId, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveDraftPermissionMode, isGatewayHealthy, isAutomationView, isSandboxMode,
   ])
   // 切换会话、项目、智能体或显式工作目录后，文件管理器回归对应上下文的默认起点（智能体对话默认回到 ~）。
   useEffect(() => { setCustomFileManagerRoot(null) }, [
@@ -699,7 +706,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     error: conversation.inputQueueError,
     accept: conversation.acceptInputQueue,
   }), [conversation.inputQueue, conversation.inputQueueError, conversation.acceptInputQueue])
-  const promptDraftKey = sessionId ? `session:${sessionId}` : getNewSessionDraftKey(draftProjectId)
+  const promptDraftKey = sessionId ? `session:${sessionId}` : getNewSessionDraftKey(draftProjectId, isSandboxMode ? effectiveAgentId : undefined)
   const replies = useChannelReplies(promptDraftKey, channelQueue && currentSession?.status === 'active' && !currentSessionExpired &&
     canReply && canWriteChat && isGatewayHealthy ? currentSession.id : undefined,
     currentSessionSource?.channel === 'shared', inputQueue.snapshot?.latestRunId)
@@ -723,82 +730,22 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   // 实施不入队：需要已加载、可直接发送且没有在途输入的本地会话。
   const queueInputs = channelQueue || hasQueuedInputs || Boolean(inputQueue.snapshot?.activeRunId) ||
     Boolean(activeRun && !isRunTerminalStatus(activeRun.status))
-  const canImplementPlan = Boolean(isPlanImplementationAvailable() && currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun &&
+  const canImplementPlan = Boolean(!isSandboxMode && isPlanImplementationAvailable() && currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun &&
     canWriteChat && isGatewayHealthy && !currentSessionExpired &&
     (canFullAccess || (currentSession.permissionMode ?? effectiveAgent?.accessMode) !== 'full') &&
     inputQueue.snapshot?.sessionId === currentSession.id && !inputQueue.error && !queueInputs && !conversation.isLoading && !conversation.error &&
     !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode)
   const gatewayCapabilities = useGatewayCapabilities()
   const sandboxState = resolveSandboxSelectionState(gatewayCapabilities)
-  const expectedExecutionMode = currentSession
-    ? (currentSession.executionMode ?? 'host')
-    : (effectiveAgent?.executionMode ?? 'host')
-  const isSandboxMode = expectedExecutionMode === 'sandbox'
   const sandboxModeMismatched = Boolean(
     currentSession &&
     effectiveAgent &&
     (currentSession.executionMode ?? 'host') !== (effectiveAgent.executionMode ?? 'host'),
   )
   const sandboxUnavailableForRun = isSandboxMode && !sandboxState.selectable
-  const ensuringSandboxSessionRef = useRef<Promise<string | null> | null>(null)
-
-  /** 新对话草稿态首次上传数据文件时，先创建该沙盒智能体会话并迁移输入草稿，再上传文件。 */
-  const handleEnsureSandboxSession = useCallback(async (signal: AbortSignal): Promise<string | null> => {
-    if (currentSession) return currentSession.id
-    if (ensuringSandboxSessionRef.current) return ensuringSandboxSessionRef.current
-    if (!effectiveAgentId || effectiveAgent?.executionMode !== 'sandbox' || !canWriteChat || !isGatewayHealthy || sandboxUnavailableForRun) {
-      toast.error(sandboxUnavailableForRun ? sandboxState.reason : '当前暂不可创建沙盒会话')
-      return null
-    }
-    const task = (async (): Promise<string | null> => {
-      try {
-        const created = await createSession({
-          agentId: effectiveAgentId,
-          mode: 'normal',
-          permissionMode: effectiveDraftPermissionMode,
-          modelId: effectiveModelId ?? null,
-          thinkingLevel: effectiveThinkingLevel ?? null,
-        })
-        if (!alive.current || signal.aborted || appStore.getState().currentSessionId !== null) return null
-        if ((created.executionMode ?? 'host') !== 'sandbox') {
-          toast.error('新建会话的执行模式与所选智能体预期不一致，已取消上传，请刷新页面后重试。')
-          return null
-        }
-        const nextDraftKey = `session:${created.id}`
-        appStore.getState().addSession(created)
-        promptDraftStore.getState().moveDraft(promptDraftKey, nextDraftKey)
-        setPromotedDraftSessionId(created.id)
-        setSessionCapabilities((current) => ({
-          ...current,
-          [created.id]: { canStartRun: true },
-        }))
-        navigate(`/sessions/${encodeURIComponent(created.id)}`)
-        return created.id
-      } catch (failure) {
-        if (alive.current && !signal.aborted) {
-          toast.error(`创建沙盒会话失败：${failure instanceof Error ? failure.message : String(failure)}`)
-        }
-        return null
-      }
-    })().finally(() => {
-      ensuringSandboxSessionRef.current = null
-    })
-    ensuringSandboxSessionRef.current = task
-    return task
-  }, [
-    currentSession,
-    effectiveAgentId,
-    effectiveAgent?.executionMode,
-    canWriteChat,
-    isGatewayHealthy,
-    sandboxUnavailableForRun,
-    sandboxState.reason,
-    effectiveDraftPermissionMode,
-    effectiveModelId,
-    effectiveThinkingLevel,
-    promptDraftKey,
-    navigate,
-  ])
+  const attachmentMode = !canWriteChat || isAutomationSession || (currentSessionSource?.isExternal && !channelQueue) ? 'off'
+    : isSandboxMode ? (gatewayCapabilities.sandboxChatAttachments ? 'sandbox' : 'off')
+      : !currentSessionSource?.isExternal && gatewayCapabilities.chatAttachments ? 'all' : gatewayCapabilities.chatImages ? 'images' : 'off'
 
   const submission = useConversationSubmission({
     draftKey: promptDraftKey,
@@ -812,7 +759,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     modelId: effectiveModelId,
     thinkingLevel: effectiveThinkingLevel,
     canStartRun: canSubmitInput && !sandboxUnavailableForRun && !sandboxModeMismatched,
-    canImplementPlan: isSandboxMode ? false : canImplementPlan,
+    canImplementPlan,
     queueInputs,
     targetInboxId: replies.selected?.inboxId,
     onTargetInvalid: replies.invalidate,
@@ -1085,7 +1032,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   } else if (currentSession && currentSessionExpired) {
     promptDisabledReason = '会话已过期，正在清理，请打开当前会话或新建会话'
   } else if (sandboxModeMismatched) {
-    promptDisabledReason = '当前会话的执行模式与智能体最新设置不一致，历史记录与文件仍可查看下载，请新建对话继续。'
+    promptDisabledReason = '智能体已更改执行模式。历史记录和文件仍可查看，请新建对话继续。'
   } else if (sandboxUnavailableForRun) {
     promptDisabledReason = sandboxState.reason
   } else if (currentSession && currentSessionCapabilities !== undefined && !canSubmitInput) {
@@ -1131,7 +1078,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     : effectiveWorkDirectory
       ? '恢复当前工作目录'
       : '回到用户主目录 (~)'
-  const gitDirectory = effectiveWorkDirectory ?? effectiveProject?.directory ?? effectiveAgent?.workspace ?? null
+  const gitDirectory = isSandboxMode ? null : effectiveWorkDirectory ?? effectiveProject?.directory ?? effectiveAgent?.workspace ?? null
   // 有会话路由时等待目标会话加载；Store 已选中会话但路由仍在草稿页时，不再查询草稿目录。
   const gitStatusTargetReady = (sessionId ? currentSession !== null : selectedSessionId === null) &&
     (!effectiveProjectId || effectiveProject !== undefined) && effectiveAgent?.id === effectiveAgentId
@@ -1335,8 +1282,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     replyTargets={replies.targets}
     onReplyTo={handleReplyTo}
     onAddReference={canAddReference ? handleAddReference : undefined}
-    canEditMessages={canWriteChat && isGatewayHealthy && !hasQueuedInputs && !isUpdatingPermission && !currentSessionExpired && !!currentSessionCapabilities?.canStartRun}
+    canEditMessages={canWriteChat && isGatewayHealthy && !hasQueuedInputs && !isUpdatingPermission && !currentSessionExpired &&
+      !sandboxUnavailableForRun && !sandboxModeMismatched && !!currentSessionCapabilities?.canStartRun}
     onRetrySend={canWriteChat && isGatewayHealthy && !currentSessionExpired && !isSessionSyncing && !replies.loading &&
+      !sandboxUnavailableForRun && !sandboxModeMismatched &&
       !conversation.error && !submission.pending && !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode &&
       (currentSession ? canSubmitInput : !sessionId) ? submission.retry : undefined}
     onContinue={submission.continueRun}
@@ -1400,19 +1349,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   <div hidden={Boolean(pendingQuestion)}>
     <SessionTodoList key={`todos:${timelineKey}`} sessionId={currentSession?.id ?? null} pendingInput={submission.pending} />
   </div>
-  {isSandboxMode && (currentSession || (!sessionId && effectiveAgent?.executionMode === 'sandbox')) && (
-    <SandboxFilesBar
-      key={`sandbox-files:${effectiveAgentId}:${timelineKey}`}
-      sessionId={currentSession?.id ?? null}
-      canUpload={currentSession
-        ? (canWriteChat && isGatewayHealthy && !currentSessionExpired && !sandboxUnavailableForRun && !sandboxModeMismatched && Boolean(currentSessionCapabilities?.canStartRun))
-        : (canWriteChat && isGatewayHealthy && !sandboxUnavailableForRun && Boolean(effectiveAgentId) && !submission.pending)}
-      isGatewayHealthy={isGatewayHealthy}
-      onEnsureSession={!currentSession ? handleEnsureSandboxSession : undefined}
-    />
-  )}
-
-  {/* 底部任务 Prompt 输入区 */}
+  {/* 底部任务 Prompt 输入区：普通与沙盒模式均从草稿发起上传。 */}
   <PromptComposer
     isSandbox={isSandboxMode}
     queueContent={<SessionInputQueue key={timelineKey}
@@ -1427,9 +1364,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     draftKey={promptDraftKey}
     inputRef={promptInputRef}
     replyControl={<ChannelReplyControl key={timelineKey} replies={replies} disabled={!!submission.pending || isUpdatingPermission} />}
-    attachmentMode={!isSandboxMode && canWriteChat && !isAutomationSession && (!currentSessionSource?.isExternal || channelQueue)
-      ? !currentSessionSource?.isExternal && gatewayCapabilities.chatAttachments ? 'all' : gatewayCapabilities.chatImages ? 'images' : 'off'
-      : 'off'}
+    attachmentMode={attachmentMode}
+    attachmentUnavailableReason={isSandboxMode && !gatewayCapabilities.sandboxChatAttachments ? '请升级 Gateway 后再添加沙盒会话附件' : undefined}
+    sandboxDirectMcpAvailable={gatewayCapabilities.mcpDirectCatalog}
     directoryDisabled={isSandboxMode || currentSessionSource?.isExternal}
     sessionMode={isSandboxMode ? 'normal' : (currentSession ? currentSession.mode : draftSessionMode)}
     onSelectSessionMode={handleSelectSessionMode}
@@ -1455,8 +1392,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     onCancelRun={canWriteChat && isRunActive ? handleCancelRun : undefined}
     onNewSession={() => {
       if (!canWriteChat) return
-      setDraftAgentId(effectiveAgentId)
-      handleStartNewSession(currentSession ? currentSession.projectId : draftProjectId)
+      const projectId = isSandboxMode || effectiveAgent?.executionMode === 'sandbox' ? null : currentSession ? currentSession.projectId : draftProjectId
+      handleStartNewSession(projectId, effectiveAgentId)
     }}
     agents={agents}
     currentAgent={effectiveAgent}
@@ -1582,7 +1519,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       if (tab.pageId === 'browser') {
         // 右栏会保留后台标签的容器，浏览器只在可见时订阅状态并持有接管租约。
         if (!active) return null
-        if (browserAvailable) {
+        if (browserAvailable && !isSandboxMode) {
           return (
             <div className="relative h-full min-h-0 w-full">
               <div ref={setSidebarBrowserHost} className="h-full min-h-0 w-full" />
@@ -1603,12 +1540,13 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
         }
         return (
           <div role="status" className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
-            {!canViewBrowser ? '当前账号没有观看浏览器的权限。' : !isGatewayHealthy
+            {isSandboxMode ? '沙盒会话不使用宿主浏览器。' : !canViewBrowser ? '当前账号没有观看浏览器的权限。' : !isGatewayHealthy
               ? 'Gateway 当前无法连接，请重试连接。' : '当前 Gateway 未提供浏览器功能。'}
           </div>
         )
       }
       if (tab.pageId === 'file-manager') {
+        if (isSandboxMode) return <p role="status" className="p-5 text-sm text-muted-foreground">沙盒会话不使用宿主目录。请从标题栏查看「会话文件」。</p>
         if (!canReadFileManager) {
           return (
             <aside aria-label="文件管理器" className="flex h-full min-h-0 w-full flex-col items-center justify-center gap-2 bg-card p-6 text-center text-[12px] text-muted-foreground">
@@ -1654,7 +1592,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
         return (
           <aside aria-label="文件变更" className="flex h-full min-h-0 w-full flex-col items-center justify-center gap-2 bg-card p-6 text-center text-[12px] text-muted-foreground">
             <FolderGit2 aria-hidden="true" className="h-5 w-5" />
-            <p>当前会话未指定工作目录，暂无法查看 Git 文件变更。</p>
+            <p>{isSandboxMode ? '沙盒会话不使用宿主 Git。' : '当前会话未指定工作目录，暂无法查看 Git 文件变更。'}</p>
           </aside>
         )
       }
@@ -1685,21 +1623,27 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
           : targetRoot
             ? getSidebarPathFileName(targetRoot)
             : undefined
-        return <InternalRegion key={tab.instanceKey ?? tab.id} slot="sidebar.right.tab" id="file-editor" fallback={FileEditorPanel} props={{
-          root: targetRoot,
-          rootLabel,
-          path: tab.path,
-          adapter: effectiveFileManagerAdapter,
-          line: tab.line,
-          initialMode: tab.initialMode,
-          isActive: active,
-          onNavigate: (nextPath, nextLine) => handleNavigateFileTab(tab.id, nextPath, nextLine),
-          onDirtyChange: (dirty) => handleFileTabDirtyChange(tab.id, dirty),
-          onSaved: () => {
-            setGitRefreshKey((value) => value + 1)
-            setFileTreeRefreshKey((value) => value + 1)
-          },
-        }} />
+        return <>
+          {isSandboxMode && <p role="status" className="p-5 text-sm text-muted-foreground">切回普通会话即可继续查看或编辑宿主文件。</p>}
+          <div className={isSandboxMode ? 'hidden' : 'contents'}>
+            <InternalRegion key={tab.instanceKey ?? tab.id} slot="sidebar.right.tab" id="file-editor" fallback={FileEditorPanel} props={{
+              root: targetRoot,
+              rootLabel,
+              path: tab.path,
+              adapter: effectiveFileManagerAdapter,
+              line: tab.line,
+              initialMode: tab.initialMode,
+              isActive: active && !isSandboxMode,
+              suspended: isSandboxMode,
+              onNavigate: (nextPath, nextLine) => handleNavigateFileTab(tab.id, nextPath, nextLine),
+              onDirtyChange: (dirty) => handleFileTabDirtyChange(tab.id, dirty),
+              onSaved: () => {
+                setGitRefreshKey((value) => value + 1)
+                setFileTreeRefreshKey((value) => value + 1)
+              },
+            }} />
+          </div>
+        </>
       }
       if ((tab.sessionId ?? null) !== (sessionId ?? null)) return null
       return <InternalRegion key={tab.instanceKey ?? tab.id} slot="sidebar.right.tab" id="file" fallback={FilePreviewPanel} props={{
@@ -1721,7 +1665,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   }
   const right = isAutomationView ? null : <InternalRegion slot="sidebar.right" fallback={RightSidebar} props={{
     wide: isWide, open: rightSidebar.open && (isWide || !browserExpanded), tabs: rightSidebar.tabs, activeTabId: rightSidebar.activeTabId,
-    fileManagerAvailable, fileManagerUnavailableReason, browserAvailable, gitAvailable, gitDirectory, gitRootCount: workspaceRoots.length, sessionId: currentSession?.id ?? null, agentId: effectiveAgent?.id ?? null,
+    fileManagerAvailable, fileManagerUnavailableReason, browserAvailable: !isSandboxMode && browserAvailable, hideWorkspacePages: isSandboxMode, gitAvailable, gitDirectory, gitRootCount: workspaceRoots.length, sessionId: currentSession?.id ?? null, agentId: effectiveAgent?.id ?? null,
     width: visibleFilePanelWidth, onSelectTab: handleSelectRightTab, onCloseTab: handleCloseRightTab,
     onNewTab: handleNewRightTab, onSelectPage: handleSelectRightPage, onSyncExtensions: handleSyncRightExtensions,
     onCloseSidebar: handleCloseRightSidebar, onCloseAutoFocus: handleDrawerCloseAutoFocus, renderTabContent: renderRightTabContent,
@@ -1762,7 +1706,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       />
     )}
     <InternalRegion slot="overlay" id="session-edit" fallback={SessionDialogs} props={rows.dialogs} />
-    {!isAutomationView && isPickingRunDirectory && isGatewayHealthy && effectiveAgent && <InternalRegion slot="overlay" id="directory" fallback={SystemDirectoryPicker}
+    {!isSandboxMode && !isAutomationView && isPickingRunDirectory && isGatewayHealthy && effectiveAgent && <InternalRegion slot="overlay" id="directory" fallback={SystemDirectoryPicker}
       key={JSON.stringify([effectiveAgent.id, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveDraftPermissionMode])} props={{
         title: '选择会话工作目录', initialPath: effectiveWorkDirectory ?? effectiveProject?.directory ?? effectiveAgent.workspace,
         context: { agentId: effectiveAgent.id, ...(currentSession ? { sessionId: currentSession.id } : { permissionMode: effectiveDraftPermissionMode }) },

@@ -1312,9 +1312,9 @@ export class KeikoGatewayClient {
     return response.agent
   }
 
-  /** 查询全部 MCP Server；响应只包含凭据存在性和字段名。 */
-  async listMcpServers(signal?: AbortSignal): Promise<McpServerView[]> {
-    const response = await this.request<{ servers: McpServerView[] }>('/v1/mcp/servers', { signal })
+  /** 查询 MCP 摘要；沙盒选择器可限于具有原生直调工具的服务。 */
+  async listMcpServers(signal?: AbortSignal, directOnly = false): Promise<McpServerView[]> {
+    const response = await this.request<{ servers: McpServerView[] }>(directOnly ? '/v1/mcp/servers?directOnly=true' : '/v1/mcp/servers', { signal })
     return response.servers
   }
 
@@ -1737,6 +1737,15 @@ export class KeikoGatewayClient {
     return result.attachmentLimits
   }
 
+  /** 沙盒附件与普通附件共用提交入口，但数据文件上限按服务端独立声明。 */
+  async getSandboxAttachmentLimits(signal?: AbortSignal): Promise<typeof import('@keiko/protocol/domain').SANDBOX_CHAT_ATTACHMENT_LIMITS> {
+    const result = await this.request<{ sandboxAttachmentLimits?: typeof import('@keiko/protocol/domain').SANDBOX_CHAT_ATTACHMENT_LIMITS }>(
+      '/v1/attachments/limits', { signal },
+    )
+    if (!result.sandboxAttachmentLimits) throw new Error('请升级 Gateway 后再发送沙盒附件')
+    return result.sandboxAttachmentLimits
+  }
+
   /** 返回带鉴权的图片 Blob，不能把 Token 嵌入 img URL。 */
   async getImage(sessionId: string, attachmentId: string, signal?: AbortSignal): Promise<Blob> {
     const response = await this.rawRequest(`/v1/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}/content`, { signal })
@@ -1749,10 +1758,11 @@ export class KeikoGatewayClient {
     return result.limits
   }
 
-  /** 显式分页；旧服务若返回完整结果则没有续页。 */
-  async listSessionFilePage(sessionId: string, query: import('@keiko/protocol/domain').SessionFileQuery = {}, signal?: AbortSignal): Promise<import('@keiko/protocol/domain').SessionFilePage> {
+  /** 显式分页，可按文件显示名搜索；旧服务若返回完整结果则没有续页。 */
+  async listSessionFilePage(sessionId: string, query: import('@keiko/protocol/gateway').SessionFileSearchQuery = {}, signal?: AbortSignal): Promise<import('@keiko/protocol/domain').SessionFilePage> {
     const params = new URLSearchParams({ limit: String(query.limit ?? 30) })
     if (query.cursor) params.set('cursor', query.cursor)
+    if (query.search) params.set('search', query.search)
     const result = await this.request<{ files: readonly import('@keiko/protocol/domain').FileAttachment[]; nextCursor?: string | null }>(
       '/v1/sessions/' + encodeURIComponent(sessionId) + '/files?' + params, { signal })
     return { items: result.files, nextCursor: result.nextCursor ?? null }

@@ -51,6 +51,8 @@ export interface FileEditorPanelProps {
   initialMode?: 'edit' | 'preview'
   /** 所在标签是否处于可见激活态。 */
   isActive?: boolean
+  /** 切到沙盒时暂停宿主文件读取及保存，保留内存中的编辑草稿。 */
+  suspended?: boolean
   onNavigate?: (path: string, line?: number) => void
   onDirtyChange?: (dirty: boolean) => void
   onSaved?: () => void
@@ -69,6 +71,7 @@ export function FileEditorPanel({
   line,
   initialMode,
   isActive = true,
+  suspended = false,
   onNavigate,
   onDirtyChange,
   onSaved,
@@ -127,6 +130,7 @@ export function FileEditorPanel({
   }, [line])
 
   useEffect(() => {
+    if (suspended) return
     if (
       root &&
       dirtyRef.current &&
@@ -135,12 +139,11 @@ export function FileEditorPanel({
     ) {
       // 文件、上级目录或当前根目录在保留未保存草稿期间被重命名：仅同步目标路径与根目录，不丢失编辑器草稿。
       const nextRelative = toRelativeFilePath(root, path)
-      if (
-        nextRelative &&
-        (loadedTargetRef.current.root !== root || nextRelative !== loadedTargetRef.current.relativePath)
-      ) {
-        loadedTargetRef.current = { root, relativePath: nextRelative, reloadNonce }
-        setDocument((current) => (current ? { ...current, root, relativePath: nextRelative, path } : current))
+      if (nextRelative) {
+        if (loadedTargetRef.current.root !== root || nextRelative !== loadedTargetRef.current.relativePath) {
+          loadedTargetRef.current = { root, relativePath: nextRelative, reloadNonce }
+          setDocument((current) => (current ? { ...current, root, relativePath: nextRelative, path } : current))
+        }
         return
       }
     }
@@ -186,11 +189,11 @@ export function FileEditorPanel({
 
     return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅随目标文件、适配器与显式重载触发读取，避免编辑过程中被无关参数重置。
-  }, [root, path, adapter, canRead, reloadNonce])
+  }, [root, path, adapter, canRead, reloadNonce, suspended])
 
   /** 以单文件 SHA-256 ETag（If-Match）保存修改；发生冲突时保留当前草稿并提示刷新合并。 */
   const handleSave = useCallback(async () => {
-    if (!adapter.writeFile || !isEditing || !document || !root || fileRevision === null || !dirty || tooLarge || savingRef.current) {
+    if (suspended || !adapter.writeFile || !isEditing || !document || !root || fileRevision === null || !dirty || tooLarge || savingRef.current) {
       return
     }
     savingRef.current = true
@@ -225,7 +228,7 @@ export function FileEditorPanel({
       savingRef.current = false
       if (mountedRef.current) setSaving(false)
     }
-  }, [adapter, isEditing, document, root, fileRevision, dirty, tooLarge, draft])
+  }, [adapter, isEditing, document, root, fileRevision, dirty, tooLarge, draft, suspended])
 
   const handleEnterEdit = () => {
     if (!canWrite || !document) return

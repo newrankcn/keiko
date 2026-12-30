@@ -65,6 +65,7 @@ export type GatewayCapability =
   | 'git-commits'
   | 'model-providers'
   | 'mcp-management'
+  | 'mcp-direct-catalog'
   | 'message-channels'
   | 'agent-access-modes'
   | 'agent-skills'
@@ -74,6 +75,7 @@ export type GatewayCapability =
   | 'system-traces'
   | 'chat-images'
   | 'chat-attachments'
+  | 'sandbox-chat-attachments'
   | 'session-input-queue'
   | 'session-plans'
   | 'plan-implementation'
@@ -316,6 +318,9 @@ export interface CreateSystemDirectoryResult {
   name: string
   path: string
 }
+
+/** 会话资源分页可按显示名查找，不把搜索词用于文件系统寻址。 */
+export type SessionFileSearchQuery = import('../domain/attachment.js').SessionFileQuery & { search?: string }
 
 /** 文件引用候选只包含路径元数据，选中不会读取正文或扩大工具授权。 */
 export interface FileMentionEntry {

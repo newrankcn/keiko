@@ -1,9 +1,9 @@
-import { linkSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import Database from 'better-sqlite3'
-import { buildKeikoSessionKey, type RunExecutionConfig, type Session } from '@keiko/protocol'
+import { buildKeikoSessionKey, sandboxChatFilePath, type RunExecutionConfig, type Session } from '@keiko/protocol'
 import { PiConversationStore } from '@keiko/pi-runtime'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SqliteAgentStore } from '../src/infrastructure/database/sqlite-agent-store.js'
@@ -22,7 +22,7 @@ afterEach(() => {
 })
 
 /** 在临时目录与内存 Agent 库中走完整迁移链，图片解码复用 1 像素 PNG 样本。 */
-function fixture() {
+function fixture(executionMode: 'host' | 'sandbox' = 'host') {
   const dataRoot = realpathSync(mkdtempSync(path.join(tmpdir(), 'keiko-attachments-')))
   const db = new Database(':memory:')
   cleanup.push(() => { db.close(); rmSync(dataRoot, { recursive: true, force: true }) })
@@ -32,16 +32,16 @@ function fixture() {
   const now = new Date().toISOString()
   const sessionKey = buildKeikoSessionKey(agentId, sessionId)
   const manager = { getDatabase: () => db, assertAvailable: () => undefined, listDatabases: () => [{ agentId }] }
-  const session = { id: sessionId, agentId, sessionKey, executionMode: 'host', projectId: null, createdAt: now, status: 'active', mode: 'normal' } as Session
+  const session = { id: sessionId, agentId, sessionKey, executionMode, projectId: null, createdAt: now, status: 'active', mode: 'normal' } as Session
   const other = { ...session, id: 'session-b', sessionKey: buildKeikoSessionKey(agentId, 'session-b') }
-  for (const item of [session, other]) db.prepare('INSERT INTO sessions (id, session_key, agent_id, created_at) VALUES (?, ?, ?, ?)')
-    .run(item.id, item.sessionKey, agentId, now)
+  for (const item of [session, other]) db.prepare('INSERT INTO sessions (id, session_key, agent_id, created_at, execution_mode) VALUES (?, ?, ?, ?, ?)')
+    .run(item.id, item.sessionKey, agentId, now, executionMode)
   const paths = resolveStoragePaths({ dataRoot })
   const root = resolveSessionStorageDirectory(paths, agentId, sessionId)
   const coordinator = new StorageCoordinator()
   const storage = { getSession: async (id: string) => [session, other].find((item) => item.id === id), assertSessionUsable: vi.fn() }
   const files = new SandboxFileStore(paths, manager as never, storage as never, coordinator)
-  const modelError = vi.fn(() => undefined)
+  const modelError = vi.fn<() => import('@keiko/protocol').ImageInputModelError | undefined>(() => undefined)
   const service = () => new ChatAttachmentService(paths, manager as never, storage as never, coordinator, modelError, files)
   const chat = service()
   const agent = () => new SqliteAgentStore(manager as never, agentId, undefined,
@@ -152,6 +152,76 @@ describe('对话暂存、受理、授权与回收', () => {
     await maintain()
     expect(state(item.id)).toBeUndefined()
     expect((await text('stale')).id).not.toBe(item.id)
+  })
+})
+
+describe('沙盒消息级附件', () => {
+  it('只发附件可排队，正式送达才进入当前会话的只读投影，修改消息后撤销最后引用', async () => {
+    const { db, session, sessionId, other, chat, files, text, agent, inputs, context, now, state, read, maintain } = fixture('sandbox')
+    const bytes = Buffer.from([0x50, 0x4b, 3, 4, 0, 0xff])
+    const upload = () => chat.uploadFromWeb(sessionId, bytes, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '销售.XLSX', 'book')
+    const binary = await upload()
+    const csv = await text('table', '产品,销量\nA,2')
+    expect(await upload()).toEqual(binary)
+    await expect(chat.resolve(other.id, [binary.id], true)).rejects.toMatchObject({ code: 'ATTACHMENT_NOT_FOUND' })
+    await expect(chat.resolve(sessionId, [binary.id], false)).rejects.toMatchObject({ code: 'ATTACHMENT_INVALID' })
+    await expect(chat.content(sessionId, binary.id)).rejects.toMatchObject({ code: 'ATTACHMENT_NOT_FOUND' })
+    const mounted = files.prepareMessageFilesDirectory(session)
+    expect(readdirSync(mounted)).toEqual([])
+    expect(await files.listFiles(sessionId)).toEqual([])
+
+    const ids = [binary.id, csv.id]
+    const ref = db.transaction(() => inputs.enqueue(sessionId, { input: '', attachmentIds: ids }, 'only-files'))()
+    expect(inputs.snapshot(sessionId).inputs[0]).toMatchObject({ input: '', attachments: [binary, csv] })
+    const claimed = db.transaction(() => inputs.claim(ref, 1))()
+    expect(state(binary.id)).toBe('ready')
+    expect(await files.listFiles(sessionId)).toEqual([])
+    expect(readdirSync(files.prepareMessageFilesDirectory(session))).toEqual([])
+
+    const { agentId, runId } = context
+    const execution = { version: 1, baseSessionKey: session.sessionKey, runtimeKey: session.sessionKey, origin: { kind: 'local' } } as const
+    const config = { modelId: 'test', execution, executionMode: 'sandbox', sessionMode: 'normal' } as RunExecutionConfig
+    const attachments = await chat.resolve(sessionId, ids, true)
+    await agent().createRunAtomic({
+      run: { id: runId, sessionId, agentId, execution, status: 'running', modelTurns: 0, input: '', attachments,
+        createdAt: now, updatedAt: now, result: null, errorReason: null },
+      config, inputRevision: claimed.revision,
+      userMessage: { id: 'msg_run_1', recordId: '0', sessionId, runId, content: '', attachments, role: 'user', createdAt: now },
+      createdEvent: { runId, seq: 1, type: 'run.created', timestamp: now, data: { sessionId, runId, inputRef: ref } },
+    })
+    expect(inputs.get(ref, sessionId).record.state).toBe('delivered')
+    expect(await agent().getRun(runId)).toMatchObject({ input: '', attachments: [binary, csv] })
+    expect(await chat.resolve(sessionId, ids, true)).toEqual(attachments)
+    expect(await read(csv.id)).toBe('产品,销量\nA,2')
+    await expect(read(binary.id)).rejects.toThrow(/沙盒 Python/)
+
+    const virtualPath = sandboxChatFilePath(binary)
+    expect(virtualPath).toBe(`/attachments/${binary.id}.xlsx`)
+    expect(await files.listFilePage(sessionId, { search: '销售.xlsx' })).toMatchObject({ items: [{ id: binary.id, virtualPath }], nextCursor: null })
+    expect(await files.listFilePage(other.id, { search: '销售.xlsx' })).toEqual({ items: [], nextCursor: null })
+    await expect(files.listFilePage(sessionId, { search: 'other', cursor: binary.id })).rejects.toMatchObject({ code: 'INVALID_ARGUMENTS' })
+    expect(files.prepareMessageFilesDirectory(session)).toBe(mounted)
+    expect(readFileSync(path.join(mounted, path.posix.basename(virtualPath)))).toEqual(bytes)
+    expect(readdirSync(files.prepareMessageFilesDirectory(other))).toEqual([])
+    expect((await chat.content(sessionId, binary.id)).bytes).toEqual(bytes)
+
+    db.prepare("UPDATE runs SET status = 'cancelled' WHERE id = ?").run(runId)
+    await agent().reopenRunAtomic({ runId, input: { kind: 'edit', input: '只看正文', idempotencyKey: 'edit', attachmentIds: [] }, attachments: [], config })
+    expect(state(binary.id)).toBe('deleting')
+    expect(await files.listFiles(sessionId)).toEqual([])
+    expect(readdirSync(files.prepareMessageFilesDirectory(session))).toEqual([])
+    await maintain()
+    expect(state(binary.id)).toBeUndefined()
+  })
+
+  it('识别为图片时仍要求视觉能力，不把图片存为 Python 数据文件', async () => {
+    const { chat, files, sessionId, modelError } = fixture('sandbox')
+    const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+    modelError.mockReturnValueOnce('MODEL_IMAGE_UNSUPPORTED')
+    await expect(chat.uploadFromWeb(sessionId, bytes, 'application/octet-stream', 'scan.bin')).rejects.toMatchObject({ code: 'MODEL_IMAGE_UNSUPPORTED' })
+    const image = await chat.uploadFromWeb(sessionId, bytes, 'application/octet-stream', 'scan.bin')
+    expect(image).toMatchObject({ kind: 'image', mimeType: 'image/png', width: 1, height: 1 })
+    expect(await files.listFiles(sessionId)).toEqual([])
   })
 })
 

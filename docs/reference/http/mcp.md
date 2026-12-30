@@ -95,6 +95,8 @@ Extension 通过 [类型化 API](../../extensions/api/resources.md) 访问相应
 
 ### 查询 Server 列表
 
+Gateway 声明 `mcp-direct-catalog` 时，沙盒候选可使用 `?directOnly=true`。它仅按现有目录筛选已启用且工具可原生直调的服务，不连接服务、不执行工具，也不改变 Agent 能力和审批。
+
 | 项目 | 内容 |
 | --- | --- |
 | path | `/v1/mcp/servers` |
@@ -108,6 +110,7 @@ Extension 通过 [类型化 API](../../extensions/api/resources.md) 访问相应
 
 | 位置 | 字段 | 类型 | 必填 | 默认值 / 说明 |
 | --- | --- | --- | --- | --- |
+| query | `directOnly` | `true` / `false` | 否 | 默认 `false`；为 `true` 时仅返回启用、目录就绪且至少有一个原生直调工具的服务 |
 | body | `—` | `—` | 否 | 无请求体 |
 
 **响应字段**

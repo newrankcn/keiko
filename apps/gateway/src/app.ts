@@ -628,6 +628,7 @@ export class KeikoApp {
       })
       this.sandboxFiles = new SandboxFileStore(this.paths, this.agentStores, this.store, this.storageCoordinator)
       this.sandboxPool = new LinuxSandboxInterpreterPool(this.paths.runtimePath, this.sandboxCapabilities, this.sandboxFiles)
+      this.sandboxCapabilities.installRuntimeCheck(() => this.sandboxPool.ensureEmptyWorkingDirectory())
       this.store.installToolResultFileCommitter(
         (session, ids) => this.sandboxFiles.commitStagedFilesInTransaction(session, ids),
         (session, ids) => this.sandboxFiles.discardStagedFiles(session, ids),
@@ -1422,6 +1423,7 @@ export class KeikoApp {
         'sandbox-execution',
         'chat-images',
         'chat-attachments',
+        'sandbox-chat-attachments',
         'session-input-queue',
         'session-plans',
         'plan-implementation',
@@ -1455,6 +1457,7 @@ export class KeikoApp {
         'conversation-history',
         ...(this.modelProviderService ? ['model-providers' as const] : []),
         'mcp-management',
+        'mcp-direct-catalog',
         'secret-vault',
         'user-auth',
         'message-channels',

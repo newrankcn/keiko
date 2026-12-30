@@ -22,6 +22,14 @@ export const FILE_ATTACHMENT_LIMITS = {
   maxFileNameLength: 160,
 } as const
 
+/** 沙盒数据文件保留原始字节；视觉子序列仍使用相同的单图、像素和合计限制。 */
+export const SANDBOX_CHAT_ATTACHMENT_LIMITS = {
+  maxCount: CHAT_ATTACHMENT_LIMITS.maxCount,
+  maxFileBytes: FILE_ATTACHMENT_LIMITS.maxFileBytes,
+  maxTotalBytes: 100 * 1024 * 1024,
+  image: CHAT_IMAGE_LIMITS,
+} as const
+
 /** Python 每次执行只校验当批产物，不读取会话历史或扣减累计额度。 */
 export const SANDBOX_OUTPUT_LIMITS = {
   maxCount: 20,
@@ -66,7 +74,7 @@ export type ChatAttachment = ImageAttachment | ChatFileAttachment
 
 /** 旧列表接口仍返回全部；分页入口按提交记录的稳定顺序续读。 */
 export interface SessionFileQuery { cursor?: string; limit?: number }
-/** 列表中只返回已提交的独立资源，nextCursor 为 null 表示已读到末页。 */
+/** 独立资源与沙盒已送达的消息文件；nextCursor 为 null 表示已读到末页。 */
 export interface SessionFilePage { items: readonly FileAttachment[]; nextCursor: string | null }
 
 /** 沙盒与通用会话文件描述；复用 Agent 库 attachments 表保存元数据与状态机。 */
@@ -124,33 +132,51 @@ export function projectChatAttachment(item: Attachment): ChatAttachment {
   throw invalidAttachment('附件 ID 与类型不符')
 }
 
-/** 消息落库与重新投影共用校验；历史缺省清单按空处理。 */
-export function parseChatAttachments(value: unknown): readonly ChatAttachment[] {
+/** 消息清单的结构与预算校验；无会话上下文的历史读取可使用较宽的沙盒预算，准入仍须按实际模式校验。 */
+export function parseChatAttachments(value: unknown, mode: 'host' | 'sandbox' = 'host'): readonly ChatAttachment[] {
   if (value === undefined) return []
   if (!Array.isArray(value)) throw invalidAttachment('附件清单格式无效')
   parseChatAttachmentIds(value.map((item) => item?.id))
+  const limits = mode === 'sandbox' ? SANDBOX_CHAT_ATTACHMENT_LIMITS : CHAT_ATTACHMENT_LIMITS
   let total = 0
+  let imageBytes = 0
   const items = value.map((raw) => {
     const item = projectChatAttachment(raw as Attachment)
     if (Object.keys(raw).length !== Object.keys(item).length || typeof item.fileName !== 'string' || !item.fileName ||
         typeof item.mimeType !== 'string' || !item.mimeType || typeof item.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(item.sha256) ||
         !Number.isSafeInteger(item.byteSize) || item.byteSize <= 0) throw invalidAttachment('附件描述无效')
-    if (item.byteSize > CHAT_ATTACHMENT_LIMITS.maxFileBytes) throw invalidAttachment('单个附件不能超过 10 MiB', 'ATTACHMENT_TOO_LARGE')
+    const maxBytes = item.kind === 'image' ? limits.image.maxFileBytes : limits.maxFileBytes
+    if (item.byteSize > maxBytes) throw invalidAttachment(`单个${item.kind === 'image' ? '图片' : '附件'}不能超过 ${maxBytes / (1024 ** 2)} MiB`, 'ATTACHMENT_TOO_LARGE')
     if (item.kind === 'image' && (!CHAT_IMAGE_LIMITS.mimeTypes.includes(item.mimeType) || !Number.isSafeInteger(item.width) ||
         !Number.isSafeInteger(item.height) || item.width <= 0 || item.height <= 0 || item.width * item.height > CHAT_IMAGE_LIMITS.maxPixels)) {
       throw invalidAttachment('图片格式或尺寸无效')
     }
+    if (item.kind === 'image') imageBytes += item.byteSize
     total += item.byteSize
     return item
   })
-  if (total > CHAT_ATTACHMENT_LIMITS.maxTotalBytes) throw invalidAttachment('每条消息附件合计不能超过 20 MiB', 'ATTACHMENT_LIMIT_EXCEEDED')
+  if (imageBytes > limits.image.maxTotalBytes) throw invalidAttachment('每条消息图片合计不能超过 20 MiB', 'ATTACHMENT_LIMIT_EXCEEDED')
+  if (total > limits.maxTotalBytes) throw invalidAttachment(`每条消息附件合计不能超过 ${limits.maxTotalBytes / (1024 ** 2)} MiB`, 'ATTACHMENT_LIMIT_EXCEEDED')
   return items
 }
 
-/** 以字节而非扩展名判定聊天内容。识别出图片头后必须交给解码器，不能回退为文本。 */
-export function inspectChatBytes(bytes: Uint8Array, name: string): 'image' | 'file' {
+/** 仅识别图片头；命中后还须通过图片容器、像素与解码校验，不能自动回退为数据文件。 */
+export function hasChatImageHeader(bytes: Uint8Array): boolean {
   const head = String.fromCharCode(...bytes.subarray(0, 16))
-  if (head.startsWith('\x89PNG') || head.startsWith('\xff\xd8') || head.startsWith('RIFF') && head.slice(8, 12) === 'WEBP') return 'image'
+  return head.startsWith('\x89PNG') || head.startsWith('\xff\xd8') || head.startsWith('RIFF') && head.slice(8, 12) === 'WEBP'
+}
+
+/** 沙盒文件的稳定容器路径，不使用用户文件名作为路径段，仅保留安全的格式后缀。 */
+export function sandboxChatFilePath(item: Pick<Attachment, 'id' | 'fileName'>): string {
+  if (!isFileAttachmentId(item.id)) throw invalidAttachment('无效的会话附件 ID')
+  const suffix = /\.[a-z0-9]{1,16}$/i.exec(item.fileName)?.[0]?.toLowerCase() ?? ''
+  return `/attachments/${item.id}${suffix}`
+}
+
+/** 以字节而非扩展名判定普通聊天内容。识别出图片头后必须交给解码器。 */
+export function inspectChatBytes(bytes: Uint8Array, name: string): 'image' | 'file' {
+  if (hasChatImageHeader(bytes)) return 'image'
+  const head = String.fromCharCode(...bytes.subarray(0, 16))
   if (head.startsWith('%PDF-')) throw invalidAttachment('暂不支持 PDF，请导出 UTF-8 文本后添加')
   if (head.startsWith('PK\x03\x04') || head.startsWith('\xd0\xcf\x11\xe0')) {
     if (/\.xls[xmb]?$/i.test(name)) throw invalidAttachment('暂不支持 Excel，请导出 CSV 后添加')

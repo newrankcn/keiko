@@ -153,6 +153,7 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
   private readonly probeRunner: LinuxSandboxProbeRunner
   private readonly logger?: Pick<FileLogger, 'log'>
   private summary: SandboxCapabilitySummary
+  private runtimeCheck?: () => void
   private probeInFlight?: Promise<SandboxCapabilitySummary>
   private resolvedBwrapPath?: string
   private resolvedPythonPath?: string
@@ -201,6 +202,11 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
           }
         : {}),
     }
+  }
+
+  /** Gateway 装配后，启动与在线重检都须通过实际运行目录和脚本校验。 */
+  installRuntimeCheck(check: () => void): void {
+    this.runtimeCheck = check
   }
 
   /** 启动期执行真实 Linux 隔离自检；非 Linux / 显式关闭 / 不支持架构直接返回，不触发探针。 */
@@ -259,11 +265,20 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
     this.resolvedBwrapPath = bwrapPath
     this.resolvedPythonPath = pythonPath
 
-    const outcome = await this.probeRunner({
+    let outcome = await this.probeRunner({
       bwrapPath,
       pythonPath,
       limits: this.effectiveLimits,
     })
+    if (outcome.ok) {
+      try { this.runtimeCheck?.() } catch (error) {
+        outcome = {
+          ok: false, reasonCode: 'SANDBOX_PROBE_FAILED',
+          message: '无法准备沙盒工作目录，请检查运行账号的目录权限和可用空间后重新自检。',
+          diagnostic: { stage: 'runtime-directory', errorCode: (error as { systemCode?: string } | null)?.systemCode },
+        }
+      }
+    }
     this.summary = outcome.ok
       ? {
           available: true,

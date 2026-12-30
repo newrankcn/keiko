@@ -1,4 +1,4 @@
-import type { RunQuestion } from '@keiko/protocol/domain'
+import type { FileAttachment, RunQuestion } from '@keiko/protocol/domain'
 import type { ConversationBlock, ConversationRunView, ConversationToolView } from '@keiko/protocol/gateway'
 import type { LocalConversationMessage } from './conversation-submission.js'
 
@@ -36,6 +36,18 @@ export function buildConversationTimeline(runs: readonly ConversationRunView[], 
   }
   appendLocal(unanchored)
   return { rows, linked }
+}
+
+/** 只交付 Python 工具持久化结果中的报告；重复事件不生成重复卡片，不解析模型文本链接。 */
+export function collectRunReports(tools: readonly ConversationToolView[]): readonly FileAttachment[] {
+  const reports = new Map<string, FileAttachment>()
+  for (const tool of tools) {
+    if (tool.name !== 'sandbox_python') continue
+    for (const file of tool.result?.attachments ?? []) {
+      if (file.kind === 'file' && 'category' in file && file.category === 'report') reports.set(file.id, file as FileAttachment)
+    }
+  }
+  return [...reports.values()]
 }
 
 /** 连续思考、工具和技能共用折叠组；正文和用户交互仍是独立边界。 */

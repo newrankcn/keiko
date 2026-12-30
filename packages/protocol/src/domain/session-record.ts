@@ -117,7 +117,7 @@ export function assertSessionRecord(record: SessionRecordEnvelope): void {
       try {
         const input = payload.content as string
         const spans = parseCommandSpans(input, payload.commandSpans)
-        assertContentReferenceCommand(input, parseContentReferences(payload.references, input, spans), spans, parseChatAttachments(payload.attachments).length)
+        assertContentReferenceCommand(input, parseContentReferences(payload.references, input, spans), spans, parseChatAttachments(payload.attachments, 'sandbox').length)
       } catch { fail('command spans, attachments or content references') }
     }
     if (data.type === 'custom_message' && data.customType === 'keiko.user-input') {

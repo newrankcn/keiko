@@ -49,6 +49,7 @@ export interface RightSidebarNewTabPageProps {
   fileManagerUnavailableReason?: 'no-permission' | 'no-root'
   gitAvailable: boolean
   browserAvailable?: boolean
+  hideWorkspacePages?: boolean
   extensions: readonly RightSidebarExtensionDescriptor[]
   onSelectPage: (page: SelectableRightSidebarPage) => void
 }
@@ -60,6 +61,7 @@ export function RightSidebarNewTabPage({
   fileManagerUnavailableReason,
   gitAvailable,
   browserAvailable,
+  hideWorkspacePages,
   extensions,
   onSelectPage,
 }: RightSidebarNewTabPageProps) {
@@ -69,7 +71,8 @@ export function RightSidebarNewTabPage({
         <section aria-label="内置功能页面" className="space-y-3">
           <h2 className="text-[14px] font-semibold text-foreground">选择功能页面</h2>
           <div className="flex flex-col gap-2.5">
-            {BUILTIN_PAGE_OPTIONS.filter(option => option.pageId !== 'browser' || browserAvailable).map((option) => {
+            {BUILTIN_PAGE_OPTIONS.filter(({ pageId }) => (pageId !== 'browser' || browserAvailable) &&
+              (!hideWorkspacePages || pageId === 'trace' || pageId === 'context')).map((option) => {
               const Icon = option.icon
               const tabId = getBuiltinTabId(option.pageId)
               const alreadyOpen = openTabIds.has(tabId)

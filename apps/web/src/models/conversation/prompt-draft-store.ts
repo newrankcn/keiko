@@ -22,8 +22,9 @@ interface PromptDraft {
 /** 无草稿时共用稳定空值，避免 Store 选择器生成新引用。 */
 export const EMPTY_PROMPT_DRAFT: PromptDraft = { input: '', tags: [], attachments: [], references: [], revision: 0 }
 
-/** 新会话按项目分组；未归组入口独立保存，同一项目的智能体共享草稿。 */
-export function getNewSessionDraftKey(projectId: string | null): string {
+/** 本机沿用项目草稿；沙盒草稿按智能体独立保存，切换时不会带上其他环境的附件或命令。 */
+export function getNewSessionDraftKey(projectId: string | null, sandboxAgentId?: string): string {
+  if (sandboxAgentId !== undefined) return `draft:sandbox:${sandboxAgentId}`
   return projectId === null ? 'draft:ungrouped' : `draft:project:${projectId}`
 }
 

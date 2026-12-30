@@ -734,7 +734,7 @@ export class PiConversationStore implements ConversationContentPort {
           ...base,
           role: data.role as Message['role'],
           content: data.content,
-          ...(data.attachments !== undefined ? { attachments: parseChatAttachments(data.attachments) } : {}),
+          ...(data.attachments !== undefined ? { attachments: parseChatAttachments(data.attachments, 'sandbox') } : {}),
           ...(references.length ? { references } : {}),
           ...(commandSpans.length ? { commandSpans } : {}),
           ...(data.toolCalls ? { toolCalls: data.toolCalls as readonly ToolCall[] } : {}),

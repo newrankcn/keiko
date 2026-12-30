@@ -4,6 +4,7 @@ import type { useSlashCommands } from './useSlashCommands.js'
 /** 与输入框共享焦点的 / 菜单；按来源分组，禁用的 MCP 保留原因并跳过键盘选择。 */
 export function SlashCommandMenu({ menu }: { menu: ReturnType<typeof useSlashCommands> }) {
   if (!menu.open) return null
+  const groups = menu.groups.filter((kind) => !menu.scope || kind === menu.scope)
   return (
     <div
       className="absolute bottom-full left-0 z-30 mb-2 flex max-h-[min(400px,45dvh)] w-full flex-col overflow-hidden rounded-xl border border-border bg-popover shadow-lg"
@@ -11,13 +12,14 @@ export function SlashCommandMenu({ menu }: { menu: ReturnType<typeof useSlashCom
     >
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 text-xs">
         <Terminal className="h-3.5 w-3.5 text-muted-foreground" />
-        <span className="min-w-0 flex-1 font-medium">内部指令、技能与 MCP</span>
-        <button type="button" tabIndex={-1} aria-label="刷新技能与 MCP 列表" disabled={menu.loading}
-          onClick={menu.retry} className="rounded p-1 hover:bg-secondary disabled:opacity-40"><RefreshCw className={`h-3.5 w-3.5 ${menu.loading ? 'animate-spin' : ''}`} /></button>
+        <span className="min-w-0 flex-1 font-medium">{menu.title}</span>
+        {menu.groups.length > 1 && <button type="button" tabIndex={-1} aria-label="刷新列表" disabled={menu.loading}
+          onClick={menu.retry} className="rounded p-1 hover:bg-secondary disabled:opacity-40"><RefreshCw className={`h-3.5 w-3.5 ${menu.loading ? 'animate-spin' : ''}`} /></button>}
         <button type="button" tabIndex={-1} aria-label="关闭指令菜单" onClick={menu.close} className="rounded p-1 hover:bg-secondary"><X className="h-3.5 w-3.5" /></button>
       </div>
-      <div id={menu.listId} role="listbox" aria-label="内部指令、技能与 MCP" aria-busy={menu.loading} className="min-h-0 overflow-y-auto overscroll-contain p-1.5">
-        {(['command', 'skill', 'mcp'] as const).filter((kind) => !menu.scope || kind === menu.scope).map((kind) => {
+      <div id={menu.listId} role="listbox" aria-label={menu.title} aria-busy={menu.loading} className="min-h-0 overflow-y-auto overscroll-contain p-1.5">
+        {!groups.length && <p role="status" className="px-3 py-2 text-xs text-muted-foreground">当前会话不支持此类指令</p>}
+        {groups.map((kind) => {
           const entries = menu.entries.filter((entry) => entry.kind === kind)
           const label = kind === 'command' ? '内部指令' : kind === 'skill' ? '技能' : 'MCP'
           const loading = kind !== 'command' && menu.loading
@@ -50,7 +52,7 @@ export function SlashCommandMenu({ menu }: { menu: ReturnType<typeof useSlashCom
         })}
       </div>
       <div className="shrink-0 border-t border-border px-3 py-2 text-[10px] text-muted-foreground">
-        ↑↓ 选择 · Enter / Tab 填入 · Esc 关闭 · /skill: 或 /mcp: 按类别搜索
+        ↑↓ 选择 · Enter / Tab 填入 · Esc 关闭
       </div>
     </div>
   )

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   CHAT_ATTACHMENT_LIMITS, CHAT_IMAGE_LIMITS, classifyInput, inspectChatBytes, isPlanModeOnlyRun, parseChatAttachmentIds,
   parseChatAttachments, parseImageAttachmentIds, parseSessionInputPayload, projectChatAttachment,
+  SANDBOX_CHAT_ATTACHMENT_LIMITS, sandboxChatFilePath,
 } from '../src/domain/index.js'
 import { validateExtensionOperation } from '../src/extension/operation-validation.js'
 
@@ -36,6 +37,18 @@ describe('有序聊天附件契约', () => {
     expect(() => parseChatAttachments([...two, { ...items[2], byteSize: 1 }])).toThrow()
     expect(() => parseChatAttachments([{ ...file, byteSize: byteSize + 1 }])).toThrow()
     expect(() => parseChatAttachments([{ ...image, width: 5001, height: 5000 }])).toThrow()
+  })
+
+  it('沙盒只扩大数据文件预算，图片上限不变，虚拟路径不采用原始文件名', () => {
+    const big = { ...file, fileName: '销售 2026.XLSX', mimeType: 'application/octet-stream', byteSize: SANDBOX_CHAT_ATTACHMENT_LIMITS.maxFileBytes }
+    const other = { ...big, id: items[2]!.id }
+    expect(() => parseChatAttachments([big])).toThrow(/10 MiB/)
+    expect(parseChatAttachments([big, other], 'sandbox')).toEqual([big, other])
+    expect(() => parseChatAttachments([big, other, image], 'sandbox')).toThrow(/100 MiB/)
+    expect(() => parseChatAttachments([{ ...big, byteSize: big.byteSize + 1 }], 'sandbox')).toThrow(/50 MiB/)
+    expect(() => parseChatAttachments([{ ...image, byteSize: CHAT_IMAGE_LIMITS.maxFileBytes + 1 }], 'sandbox')).toThrow(/10 MiB/)
+    expect(sandboxChatFilePath(big)).toBe(`/attachments/${big.id}.xlsx`)
+    expect(sandboxChatFilePath({ ...big, fileName: '未知数据' })).toBe(`/attachments/${big.id}`)
   })
 
   it('按原始内容识别，拒绝只有 BOM、二进制、非 UTF-8 和伪装文档', () => {

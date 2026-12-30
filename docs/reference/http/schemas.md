@@ -2043,7 +2043,7 @@ Gateway 进程生命周期状态。 `ready` 之前不接受业务写请求，`dr
 Gateway 对客户端公开的能力标识。
 
 ```ts
-| 'runs' | 'sse' | 'event-stream-ws' | 'notifications-stream' | 'approvals' | 'recovery' | 'agents' | 'agent-management' | 'agent-permanent-deletion' | 'jobs' | 'global-sessions' | 'run-working-directory' | 'projects' | 'project-worktrees' | 'file-manager' | 'managed-browser' | 'workspace-terminal' | 'git-commits' | 'model-providers' | 'mcp-management' | 'message-channels' | 'agent-access-modes' | 'agent-skills' | 'skill-management' | 'agent-memory' | 'conversation-history' | 'system-traces' | 'chat-images' | 'chat-attachments' | 'session-input-queue' | 'session-plans' | 'plan-implementation' | 'inline-commands' | 'inline-references' | 'questions' | 'system-settings' | 'system-update' | 'system-backup' | 'secret-vault' | 'user-auth' | 'automations' | 'sandbox-execution'
+| 'runs' | 'sse' | 'event-stream-ws' | 'notifications-stream' | 'approvals' | 'recovery' | 'agents' | 'agent-management' | 'agent-permanent-deletion' | 'jobs' | 'global-sessions' | 'run-working-directory' | 'projects' | 'project-worktrees' | 'file-manager' | 'managed-browser' | 'workspace-terminal' | 'git-commits' | 'model-providers' | 'mcp-management' | 'mcp-direct-catalog' | 'message-channels' | 'agent-access-modes' | 'agent-skills' | 'skill-management' | 'agent-memory' | 'conversation-history' | 'system-traces' | 'chat-images' | 'chat-attachments' | 'sandbox-chat-attachments' | 'session-input-queue' | 'session-plans' | 'plan-implementation' | 'inline-commands' | 'inline-references' | 'questions' | 'system-settings' | 'system-update' | 'system-backup' | 'secret-vault' | 'user-auth' | 'automations' | 'sandbox-execution'
 ```
 
 源码：[GatewayCapability](../../../packages/protocol/src/gateway/index.ts)。

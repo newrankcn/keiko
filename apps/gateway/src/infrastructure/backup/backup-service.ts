@@ -281,13 +281,14 @@ export class BackupService {
             shouldSkip: (name) => isTransientName(name),
           })
 
-          // agents/ 目录（排除 SQLite 原文件、WAL/SHM 及沙盒未提交暂存目录 .staging）
+          // agents/ 目录（排除 SQLite 原文件、WAL/SHM、未提交文件与可重建的沙盒附件投影）
           await addDirectoryRecursive(tarWriter, this.deps.paths.agentsPath, 'payload/agents', {
             seenPaths,
             signal,
-            shouldSkip: (name) =>
+            shouldSkip: (name, archivePath) =>
               isTransientName(name) ||
               name === '.staging' ||
+              (name === '.message-files' && /^payload\/agents\/[^/]+\/sessions\/[^/]+\/sandbox\/\.message-files$/.test(archivePath)) ||
               name === 'agent.sqlite' ||
               name === 'agent.sqlite-wal' ||
               name === 'agent.sqlite-shm',
@@ -668,7 +669,7 @@ async function addDirectoryRecursive(
   options: {
     seenPaths: Set<string>
     signal?: AbortSignal
-    shouldSkip?: (name: string) => boolean
+    shouldSkip?: (name: string, archivePath: string) => boolean
   },
 ): Promise<void> {
   if (!fs.existsSync(diskRoot)) return
@@ -689,9 +690,9 @@ async function addDirectoryRecursive(
       return
     }
     for (const entry of entries) {
-      if (options.shouldSkip?.(entry.name)) continue
-      const nextDisk = path.join(currentDisk, entry.name)
       const nextArchive = `${currentArchive}/${entry.name}`
+      if (options.shouldSkip?.(entry.name, nextArchive)) continue
+      const nextDisk = path.join(currentDisk, entry.name)
       if (entry.isSymbolicLink()) continue
       if (entry.isDirectory()) {
         await walk(nextDisk, nextArchive)

@@ -11,13 +11,13 @@ import { Button } from '../../ui/button.js'
 import { PromptEditor } from './PromptEditor.js'
 import type { CommandSpan } from '@keiko/protocol/domain'
 import { Trace } from '../../ui/trace.js'
-import { buildConversationRenderItems } from '../../models/conversation/conversation-timeline.js'
+import { buildConversationRenderItems, collectRunReports } from '../../models/conversation/conversation-timeline.js'
 import type { ConversationProcessItem } from '../../models/conversation/conversation-timeline.js'
 import { formatErrorCode } from '../../models/conversation/status-mapping.js'
 import { ApprovalActionArea } from './ApprovalActionArea.js'
 import { MarkdownContent } from '../../ui/MarkdownContent.js'
 import { UserMessageContent } from './ContentReferences.js'
-import { MessageAttachments } from './MessageAttachments.js'
+import { MessageAttachments, SessionFileCards } from './MessageAttachments.js'
 import { ReplyHeading, RunReplyProgress, UserMessageBubble } from './ConversationMessageLayout.js'
 import { ToolExecutionItem } from './ToolExecutionItem.js'
 import { ToolDuration } from './ToolDuration.js'
@@ -195,11 +195,12 @@ const ConversationRunContent = memo(function ConversationRunContent({ view, onOp
   const { blocks, tools, questions, messages, interruptedText, run } = view
   const { items, skillReads } = useMemo(() => buildConversationRenderItems({ blocks, tools, questions }), [blocks, tools, questions])
   const messageById = useMemo(() => new Map(messages.map((message) => [message.id, message])), [messages])
+  const reports = useMemo(() => collectRunReports(tools), [tools])
   const openFile = useCallback((href: string) => onOpenFile(href, run), [onOpenFile, run])
   const interrupted = run.status === 'failed' || run.status === 'cancelled' ? interruptedText : undefined
   const active = !isRunTerminalStatus(run.status) && run.status !== 'interrupted'
   // 首个正文块之前不留空节点，确保服务端受理不额外撑高等待气泡。
-  if (!items.length && !interrupted) return null
+  if (!items.length && !interrupted && !reports.length) return null
   return <div data-conversation-segment={run.id} className="space-y-3">
     {items.map((item) => {
       switch (item.type) {
@@ -220,6 +221,10 @@ const ConversationRunContent = memo(function ConversationRunContent({ view, onOp
       <MarkdownContent referenceSource wideBlocks text={interrupted} onOpenFile={openFile} />
       <p className="text-[11px] text-muted-foreground">回复中断，以上为已保存的部分内容。</p>
     </div>}
+    {reports.length > 0 && <section aria-label="生成的文件" className="space-y-1.5">
+      <p className="text-xs font-medium text-muted-foreground">生成的文件</p>
+      <SessionFileCards sessionId={run.sessionId} files={reports} />
+    </section>}
   </div>
 })
 

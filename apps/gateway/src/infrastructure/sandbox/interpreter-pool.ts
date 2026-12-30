@@ -1,6 +1,4 @@
 import crypto from 'node:crypto'
-import fs from 'node:fs'
-import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { SANDBOX_OUTPUT_LIMITS } from '@keiko/protocol'
 import type {
@@ -16,7 +14,7 @@ import {
   buildLinuxReadOnlySystemMounts,
   type SandboxCapabilityService,
 } from './capability-service.js'
-import { SANDBOX_PYTHON_WORKER_SOURCE } from './python-worker-script.js'
+import { prepareSandboxRuntime } from './runtime-directory.js'
 import type { SandboxFileStore } from './sandbox-file-store.js'
 
 interface WorkerDeliveredOutput {
@@ -86,8 +84,6 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
   private activeExecutions = 0
   private stopping = false
   private sweepTimer?: ReturnType<typeof setInterval>
-  private workerScriptPath?: string
-  private emptyCwdPath?: string
 
   constructor(
     private readonly runtimeRoot: string,
@@ -102,11 +98,7 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
 
   /** 返回供 Pi AgentSession 使用的无业务数据只读空目录（禁止回退 process.cwd()）。 */
   ensureEmptyWorkingDirectory(): string {
-    if (this.emptyCwdPath && fs.existsSync(this.emptyCwdPath)) return this.emptyCwdPath
-    const dir = path.join(this.runtimeRoot, 'sandbox', 'empty-cwd')
-    fs.mkdirSync(dir, { recursive: true, mode: 0o500 })
-    this.emptyCwdPath = dir
-    return dir
+    return prepareSandboxRuntime(this.runtimeRoot).emptyCwd
   }
 
   isSessionActive(sessionId: string): boolean {
@@ -124,9 +116,15 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
     await this.acquireExecutionSlot(input.signal)
     const startedAt = Date.now()
     const sessionKey = `${input.agentId}:${input.sessionId}`
+    if (this.activeSessions.has(input.sessionId)) {
+      this.releaseExecutionSlot()
+      throw Object.assign(new Error('当前会话已有正在执行的沙盒脚本'), { code: 'WORKSPACE_BUSY' })
+    }
     this.activeSessions.add(input.sessionId)
 
     try {
+      // 解释器仍冻结或尚未启动，先从已提交状态同步本轮可见文件。
+      const messageFilesDir = this.fileStore.prepareMessageFilesDirectory({ id: input.sessionId, agentId: input.agentId })
       const pendingResetReason = this.resetNotices.get(input.sessionId)
       let resetNotice: SandboxResetNotice | undefined = pendingResetReason
         ? { reset: true, reason: pendingResetReason, message: RESET_MESSAGES[pendingResetReason] }
@@ -158,7 +156,7 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
 
       if (!entry) {
         await this.ensurePoolCapacity(limits.maxResidentInterpreters)
-        entry = await this.spawnInterpreter(input.agentId, input.sessionId)
+        entry = await this.spawnInterpreter(input.agentId, input.sessionId, messageFilesDir)
         this.interpreters.set(sessionKey, entry)
       }
 
@@ -328,37 +326,11 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
     }
   }
 
-  private ensureWorkerScriptFile(): string {
-    if (this.workerScriptPath && fs.existsSync(this.workerScriptPath)) return this.workerScriptPath
-    const sandboxDir = path.join(this.runtimeRoot, 'sandbox')
-    fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 })
-    const scriptPath = path.join(sandboxDir, 'worker.py')
-    const expectedHash = crypto.createHash('sha256').update(SANDBOX_PYTHON_WORKER_SOURCE).digest('hex')
-    let needsWrite = true
-    if (fs.existsSync(scriptPath)) {
-      try {
-        const existing = fs.readFileSync(scriptPath, 'utf8')
-        if (crypto.createHash('sha256').update(existing).digest('hex') === expectedHash) {
-          needsWrite = false
-        }
-      } catch {
-        needsWrite = true
-      }
-    }
-    if (needsWrite) {
-      try { fs.chmodSync(scriptPath, 0o600) } catch { /* ignore */ }
-      fs.writeFileSync(scriptPath, SANDBOX_PYTHON_WORKER_SOURCE, { mode: 0o444 })
-      fs.chmodSync(scriptPath, 0o444)
-    }
-    this.workerScriptPath = scriptPath
-    return scriptPath
-  }
-
-  private async spawnInterpreter(agentId: string, sessionId: string): Promise<ResidentInterpreter> {
+  private async spawnInterpreter(agentId: string, sessionId: string, messageFilesDir: string): Promise<ResidentInterpreter> {
     const limits = this.capabilities.getEffectiveLimits()
     const bwrapPath = this.capabilities.getBwrapPath()
     const pythonPath = this.capabilities.getPythonPath()
-    const workerScript = this.ensureWorkerScriptFile()
+    const { workerScript } = prepareSandboxRuntime(this.runtimeRoot)
     const sessionFilesDir = this.fileStore.ensureCommittedFilesDirectory({ id: sessionId, agentId })
     const seccompBpf = buildLinuxX64SeccompBpf()
     const systemMounts = buildLinuxReadOnlySystemMounts(pythonPath)
@@ -386,6 +358,7 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
       ...systemMounts,
       '--ro-bind', workerScript, '/keiko/worker.py',
       '--ro-bind', sessionFilesDir, '/inputs',
+      '--ro-bind', messageFilesDir, '/attachments',
       '--dev', '/dev',
       '--proc', '/proc',
       '--size', String(limits.workTmpfsBytes),

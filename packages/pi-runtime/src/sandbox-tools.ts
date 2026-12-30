@@ -23,7 +23,7 @@ export function createSandboxTools(
     definition: {
       name: 'sandbox_files',
       description:
-        'List committed read-only files available in this sandbox session under /inputs/ (uploaded data files, saved MCP datasets and generated reports), including file IDs, virtual paths, sizes and structural summaries. Pass nextCursor as cursor to get the next page.',
+        'List read-only files already delivered in this session, including message attachments, saved MCP datasets and generated reports, with their exact virtual paths and sizes. Pass nextCursor as cursor to get the next page.',
       effect: 'read',
       parameters: {
         type: 'object',
@@ -68,7 +68,7 @@ export function createSandboxTools(
     definition: {
       name: 'sandbox_python',
       description:
-        'Execute Python code inside an isolated, network-disabled sandbox dedicated to this session. Read session data files from /inputs/ (read-only), use /work/ for scratch files, and write charts or report artifacts to /outputs/ to deliver them back to the user. Variables persist across calls while the session interpreter stays alive.',
+        'Execute Python code inside an isolated, network-disabled sandbox dedicated to this session. Read session files at their virtual paths under /attachments/ or /inputs/ (read-only), use /work/ for scratch files, and write charts or report artifacts to /outputs/ to deliver them back to the user. Variables persist across calls while the session interpreter stays alive.',
       effect: 'execute',
       parameters: {
         type: 'object',

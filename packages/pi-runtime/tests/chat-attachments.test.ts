@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
-import type { ChatAttachment, ToolContext } from '@keiko/protocol'
+import { sandboxChatFilePath, type ChatAttachment, type ToolContext } from '@keiko/protocol'
 import { conversationImageAttachments, externalizeConversationImages, hydrateConversationImages } from '../src/conversation-attachments.js'
 import { PiTaskRuntime } from '../src/task-runtime.js'
 import { createToolNameMap } from '../src/tool-name-map.js'
@@ -26,6 +26,16 @@ describe('模型按需读取附件', () => {
     expect(load).toHaveBeenCalledTimes(1)
     expect(result.details.attachments).toEqual(items)
     expect(result.content).toEqual([{ type: 'text', text: '结果' }, { type: 'image', data: 'AA==', mimeType: 'image/png' }])
+  })
+
+  it('沙盒按同一清单提供只读虚拟路径，图片仍映射到视觉输入而非沙盒路径', () => {
+    const manifest = attachmentManifest(items, 'sandbox')
+    expect(manifest).toContain('sandbox_python')
+    const entries = JSON.parse(manifest.split('\n')[1]!)
+    expect(entries).toMatchObject([{ number: 1, id: file.id, virtualPath: sandboxChatFilePath(file) },
+      { number: 2, id: image.id, imageNumber: 1 }, { number: 3, id: items[2]!.id }])
+    expect(entries[1]).not.toHaveProperty('virtualPath')
+    expect(attachmentManifest([image], 'sandbox')).toBe('')
   })
 
   it.each(['initial', 'steer'])('%s：同字节的两张图也复用各自 ID，文件不创建图片槽位', async (kind) => {
@@ -115,6 +125,9 @@ describe('模型按需读取附件', () => {
     await expect(tool.execute({ id: file.id }, { ...context, runConfig: undefined })).rejects.toMatchObject({ code: 'TOOL_DENIED' })
     await expect(tool.execute({ id: file.id }, { ...context, signal: AbortSignal.abort() })).rejects.toThrow()
     expect(readText).toHaveBeenCalledTimes(1)
+    const isolated = { ...context, runConfig: { ...context.runConfig!, executionMode: 'sandbox' as const } }
+    await expect(tool.execute({ id: file.id }, isolated)).resolves.toMatchObject({ status: 'succeeded' })
+    expect(readText).toHaveBeenLastCalledWith({ sessionId: 's', agentId: 'main', runId: 'r' }, file.id, context.signal)
   })
 
   it('sandbox_files 在预算不足时从最后实际返回的 ID 续读，不调用全量列表', async () => {

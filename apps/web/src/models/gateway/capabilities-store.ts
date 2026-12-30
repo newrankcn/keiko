@@ -15,6 +15,8 @@ export interface GatewayCapabilitiesState {
   managedBrowser: boolean
   terminal: boolean
   chatAttachments: boolean
+  sandboxChatAttachments: boolean
+  mcpDirectCatalog: boolean
   chatImages: boolean
   inlineCommands: boolean
   inlineReferences: boolean
@@ -41,6 +43,8 @@ const INITIAL_CAPABILITIES_STATE: GatewayCapabilitiesState = {
   managedBrowser: false,
   terminal: false,
   chatAttachments: false,
+  sandboxChatAttachments: false,
+  mcpDirectCatalog: false,
   chatImages: false,
   inlineCommands: false,
   inlineReferences: false,
@@ -65,6 +69,8 @@ export function applyGatewayCapabilities(status: GatewayStatusResponse): void {
     managedBrowser: status.capabilities.includes('managed-browser'),
     terminal: status.capabilities.includes('workspace-terminal'),
     chatAttachments: status.capabilities.includes('chat-attachments'),
+    sandboxChatAttachments: status.capabilities.includes('sandbox-chat-attachments'),
+    mcpDirectCatalog: status.capabilities.includes('mcp-direct-catalog'),
     chatImages: status.capabilities.includes('chat-images'),
     inlineCommands: status.capabilities.includes('inline-commands'),
     inlineReferences: status.capabilities.includes('inline-references'),

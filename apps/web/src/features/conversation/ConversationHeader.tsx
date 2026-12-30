@@ -12,6 +12,7 @@ import { Badge } from '../../ui/badge.js'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../ui/tooltip.js'
 import { ContextUsageIndicator } from './ContextUsageIndicator.js'
 import { SessionActionsMenu, type SessionActionTool } from './SessionActionsMenu.js'
+import { SessionFilesButton } from './SessionFilesPanel.js'
 
 /** 连接与执行状态共用一个定宽槽，普通状态变化不挤占标题或其他按钮。 */
 function ConversationHeaderStatus({ runStatus, isGatewayHealthy, onReconnect, onResume }: {
@@ -210,6 +211,7 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ru
       <ConversationHeaderStatus runStatus={runStatus} isGatewayHealthy={isGatewayHealthy}
         onReconnect={prepareGatewayAndInitialize} onResume={handleResumeRun} />
       <ContextUsageIndicator contextWindow={contextWindow} />
+      {isSandbox && currentSession && <SessionFilesButton key={currentSession.id} sessionId={currentSession.id} isGatewayHealthy={isGatewayHealthy} />}
 
       <IconButton aria-label={rightSidebarOpen ? '收起右侧栏' : '打开右侧栏'} tooltip={rightSidebarOpen ? '收起右侧栏' : '打开右侧栏'} size="icon-sm"
         aria-expanded={rightSidebarOpen} onClick={onToggleDetails}

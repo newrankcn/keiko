@@ -1,4 +1,4 @@
-import { CHAT_ATTACHMENT_LIMITS, CHAT_IMAGE_LIMITS, FILE_ATTACHMENT_LIMITS, isFileAttachmentId } from '@keiko/protocol'
+import { CHAT_ATTACHMENT_LIMITS, CHAT_IMAGE_LIMITS, FILE_ATTACHMENT_LIMITS, SANDBOX_CHAT_ATTACHMENT_LIMITS, isFileAttachmentId } from '@keiko/protocol'
 import type { FastifyInstance } from 'fastify'
 import type { ChatAttachmentService } from '../../../infrastructure/chat-attachment-service.js'
 import type { SandboxFileStore } from '../../../infrastructure/sandbox/sandbox-file-store.js'
@@ -12,9 +12,13 @@ export async function registerAttachmentRoutes(
   if (service) {
     await app.register(async (scope) => {
       scope.removeAllContentTypeParsers()
-      scope.addContentTypeParser('*', { parseAs: 'buffer', bodyLimit: CHAT_ATTACHMENT_LIMITS.maxFileBytes }, (_request, body, done) => done(null, body))
-      scope.get('/v1/attachments/limits', { config: { authenticatedOnly: true } }, async () => ({ limits: CHAT_IMAGE_LIMITS, attachmentLimits: CHAT_ATTACHMENT_LIMITS }))
-      scope.post<{ Params: { sessionId: string } }>('/v1/sessions/:sessionId/attachments', { bodyLimit: CHAT_ATTACHMENT_LIMITS.maxFileBytes, config: { requiredPermission: 'chat:write' } }, async (request, reply) => {
+      const bodyLimit = sandboxFiles ? SANDBOX_CHAT_ATTACHMENT_LIMITS.maxFileBytes : CHAT_ATTACHMENT_LIMITS.maxFileBytes
+      scope.addContentTypeParser('*', { parseAs: 'buffer', bodyLimit }, (_request, body, done) => done(null, body))
+      scope.get('/v1/attachments/limits', { config: { authenticatedOnly: true } }, async () => ({
+        limits: CHAT_IMAGE_LIMITS, attachmentLimits: CHAT_ATTACHMENT_LIMITS,
+        ...(sandboxFiles ? { sandboxAttachmentLimits: SANDBOX_CHAT_ATTACHMENT_LIMITS } : {}),
+      }))
+      scope.post<{ Params: { sessionId: string } }>('/v1/sessions/:sessionId/attachments', { bodyLimit, config: { requiredPermission: 'chat:write' } }, async (request, reply) => {
         if (!Buffer.isBuffer(request.body)) throw Object.assign(new Error('请以二进制请求体上传附件'), { code: 'ATTACHMENT_INVALID' })
         const mime = request.headers['content-type']?.split(';')[0]?.trim() ?? ''
         let fileName = '附件'
@@ -58,13 +62,14 @@ export async function registerAttachmentRoutes(
   )
 
   if (sandboxFiles) {
-    app.get<{ Params: { sessionId: string }; Querystring: { cursor?: string; limit?: string } }>(
+    app.get<{ Params: { sessionId: string }; Querystring: { cursor?: string; limit?: string; search?: string } }>(
       '/v1/sessions/:sessionId/files',
       { config: { authenticatedOnly: true } },
       async (request) => {
-        const { cursor, limit } = request.query
-        if (cursor === undefined && limit === undefined) return { files: await sandboxFiles.listFiles(request.params.sessionId) }
-        const page = await sandboxFiles.listFilePage(request.params.sessionId, { cursor, limit: limit === undefined ? 30 : Number(limit) })
+        const { cursor, limit, search } = request.query
+        if (cursor === undefined && limit === undefined && search === undefined) return { files: await sandboxFiles.listFiles(request.params.sessionId) }
+        const page = await sandboxFiles.listFilePage(request.params.sessionId, { cursor, limit: limit === undefined ? 30 : Number(limit),
+          ...(search === undefined ? {} : { search }) })
         return { files: page.items, nextCursor: page.nextCursor }
       },
     )

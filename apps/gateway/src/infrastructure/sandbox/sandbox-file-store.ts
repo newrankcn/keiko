@@ -1,17 +1,20 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
-import { constants, lstatSync, mkdirSync, linkSync, unlinkSync, rmSync } from 'node:fs'
+import { constants, lstatSync, mkdirSync, linkSync, unlinkSync, rmSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import {
   FILE_ATTACHMENT_LIMITS,
   isFileAttachmentId,
+  projectChatAttachment,
+  sandboxChatFilePath,
   type FileAttachment,
   type FileAttachmentCategory,
   type FileAttachmentSource,
   type SandboxFileStorePort,
-  type Session, type SessionFilePage, type SessionFileQuery,
+  type Session, type SessionFilePage,
   type StagedSandboxFileRef,
 } from '@keiko/protocol'
+import type { SessionFileSearchQuery } from '@keiko/protocol/gateway'
 import type Database from 'better-sqlite3'
 import { attachmentStorageError, checkAttachmentSpace } from '../attachment-space.js'
 import { assertStorageEnum, stringifyStorageJson } from '../database/sqlite-value-validation.js'
@@ -37,11 +40,14 @@ interface StoredFileMetadata extends FileAttachment {
   chatCopy?: true
 }
 
+const DELIVERED_CHAT_FILE = `json_extract(metadata, '$.chatCopy') = 1
+  AND json_extract(metadata, '$.sandboxChat') = 1 AND json_extract(metadata, '$.sandboxDelivered') = 1`
+
 /**
  * 会话级通用与沙盒文件存储服务：
  * - 直接复用 Agent 库既有 `attachments` 表（`id = fil_<uuid>`, `metadata.kind = 'file'`），零新表；
  * - 物理目录与对话附件分离：暂存落 `sessions/<id>/sandbox/.staging/`，原子提交移至 `sessions/<id>/sandbox/files/`；
- * - 容器仅只读挂载 `sandbox/files/` 为 `/inputs`，暂存文件与对话副本不暴露给沙盒脚本。
+ * - `/inputs` 保留独立文件；`/attachments` 是已送达消息附件的可重建只读投影，不包含草稿和待发消息。
  */
 export class SandboxFileStore implements SandboxFileStorePort {
   private readonly active = new Map<string, number>()
@@ -62,38 +68,85 @@ export class SandboxFileStore implements SandboxFileStorePort {
   /** 确保并返回会话的只读已提交文件目录（供 bwrap --ro-bind /inputs 挂载）。 */
   ensureCommittedFilesDirectory(session: Identity): string {
     const dir = this.filesDirectory(session)
+    this.assertRealDirectory(this.sandboxRoot(session))
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     this.assertRealDirectory(dir)
     return dir
   }
 
-  /** 列出指定会话全部已提交（ready）的通用/沙盒文件附件。 */
+  /** 在解释器拉起或恢复前重建只读文件名投影；只从已正式送达的本会话记录链接字节。 */
+  prepareMessageFilesDirectory(session: Identity): string {
+    const dir = this.messageFilesDirectory(session)
+    const originals = path.join(resolveSessionStorageDirectory(this.paths, session.agentId, session.id), 'attachments')
+    this.assertRealDirectory(this.sandboxRoot(session))
+    this.assertRealDirectory(originals)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    this.assertRealDirectory(dir)
+    const rows = this.database(session).prepare(`SELECT id, metadata, storage_key FROM attachments
+      WHERE session_id = ? AND id GLOB 'fil_*' AND state = 'ready' AND (${DELIVERED_CHAT_FILE})
+      AND EXISTS (SELECT 1 FROM sessions WHERE id = attachments.session_id AND execution_mode = 'sandbox')`)
+      .iterate(session.id) as Iterable<Pick<AttachmentRow, 'id' | 'metadata' | 'storage_key'>>
+    const stale = new Set(readdirSync(dir))
+    for (const row of rows) {
+      const file = projectSessionFile(JSON.parse(row.metadata))
+      if (file.id !== row.id || !isFileAttachmentId(row.id) || !new RegExp(`^${row.id}\\.[a-z0-9]+$`).test(row.storage_key)) {
+        throw failure('ATTACHMENT_INVALID', '沙盒消息附件身份不符')
+      }
+      const name = path.posix.basename(file.virtualPath)
+      const source = path.join(originals, row.storage_key)
+      const target = path.join(dir, name)
+      const stat = lstatSync(source, { bigint: true, throwIfNoEntry: false })
+      if (!stat?.isFile() || stat.size !== BigInt(file.byteSize)) throw failure('ATTACHMENT_NOT_FOUND', '已送达的沙盒消息附件不可用')
+      const existing = lstatSync(target, { bigint: true, throwIfNoEntry: false })
+      if (!existing || !existing.isFile() || existing.dev !== stat.dev || existing.ino !== stat.ino) {
+        if (existing) unlinkSync(target)
+        linkSync(source, target)
+      }
+      stale.delete(name)
+    }
+    for (const name of stale) unlinkSync(path.join(dir, name))
+    return dir
+  }
+
+  /** 清理聊天副本时移除其投影；不存在时无需创建目录。 */
+  removeMessageFileProjection(session: Identity, file: Pick<FileAttachment, 'id' | 'fileName'>): void {
+    const dir = this.messageFilesDirectory(session)
+    this.assertRealDirectory(this.sandboxRoot(session))
+    this.assertRealDirectory(dir)
+    rmSync(path.join(dir, path.posix.basename(sandboxChatFilePath(file))), { force: true })
+  }
+
+  /** 列出已提交资源及沙盒会话中已正式送达的消息文件。 */
   async listFiles(sessionId: string): Promise<readonly FileAttachment[]> {
     const session = await this.requireSession(sessionId, 'read')
     return this.usingSession(session.id, async () => {
       const db = this.database(session)
-      const rows = db.prepare(
-        "SELECT * FROM attachments WHERE session_id = ? AND id GLOB 'fil_*' AND json_extract(metadata, '$.chatCopy') IS NULL AND state = 'ready' ORDER BY created_at ASC, id ASC",
-      ).all(session.id) as AttachmentRow[]
-      return rows.map((row) => stripInternalMetadata(JSON.parse(row.metadata) as StoredFileMetadata))
+      const rows = db.prepare(`SELECT metadata FROM attachments WHERE ${sessionFilePredicate(session)} ORDER BY created_at ASC, id ASC`)
+        .all(session.id) as Pick<AttachmentRow, 'metadata'>[]
+      return rows.map((row) => projectSessionFile(JSON.parse(row.metadata)))
     })
   }
 
-  /** 新文件优先，游标是最后一行的稳定 ID；用复合索引定位下一页，旧接口不截断。 */
-  async listFilePage(sessionId: string, query: SessionFileQuery): Promise<SessionFilePage> {
-    const { limit = 30, cursor } = query
+  /** 按显示名检索已交付文件；游标与搜索同范围，返回最新的有界结果。 */
+  async listFilePage(sessionId: string, query: SessionFileSearchQuery): Promise<SessionFilePage> {
+    const { limit = 30, cursor, search } = query
+    if (search !== undefined && (typeof search !== 'string' || search.length > 256 || search.includes('\0'))) {
+      throw failure('INVALID_ARGUMENTS', '文件搜索词无效或超过 256 字符')
+    }
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || cursor !== undefined && !isFileAttachmentId(cursor)) {
       throw failure('INVALID_ARGUMENTS', '文件列表游标无效或分页大小不在 1–100 之间')
     }
     const session = await this.requireSession(sessionId, 'read')
     const db = this.database(session)
-    const where = "session_id = ? AND id GLOB 'fil_*' AND json_extract(metadata, '$.chatCopy') IS NULL AND state = 'ready'"
-    const anchor = cursor ? db.prepare('SELECT created_at FROM attachments WHERE ' + where + ' AND id = ?').get(sessionId, cursor) as { created_at: string } | undefined : undefined
+    const term = search?.trim()
+    const where = sessionFilePredicate(session) + (term ? " AND instr(lower(json_extract(metadata, '$.fileName')), lower(?)) > 0" : '')
+    const args = term ? [sessionId, term] : [sessionId]
+    const anchor = cursor ? db.prepare('SELECT created_at FROM attachments WHERE ' + where + ' AND id = ?').get(...args, cursor) as { created_at: string } | undefined : undefined
     if (cursor && !anchor) throw failure('INVALID_ARGUMENTS', '文件列表游标失效，请刷新')
     const rows = db.prepare('SELECT id, metadata FROM attachments WHERE ' + where +
       (anchor ? ' AND (created_at, id) < (?, ?)' : '') + ' ORDER BY created_at DESC, id DESC LIMIT ?')
-      .all(sessionId, ...(anchor ? [anchor.created_at, cursor] : []), limit + 1) as AttachmentRow[]
-    return { items: rows.slice(0, limit).map((row) => stripInternalMetadata(JSON.parse(row.metadata))),
+      .all(...args, ...(anchor ? [anchor.created_at, cursor] : []), limit + 1) as AttachmentRow[]
+    return { items: rows.slice(0, limit).map((row) => projectSessionFile(JSON.parse(row.metadata))),
       nextCursor: rows.length > limit ? rows[limit - 1]!.id : null }
   }
 
@@ -110,7 +163,7 @@ export class SandboxFileStore implements SandboxFileStorePort {
       throw failure('ATTACHMENT_TOO_LARGE', `单文件大小不能超过 ${Math.floor(FILE_ATTACHMENT_LIMITS.maxFileBytes / (1024 * 1024))} MiB`)
     }
     const cleanName = sanitizeSandboxFileName(input.fileName)
-    const mimeType = normalizeMimeType(input.mimeType)
+    const mimeType = normalizeSandboxFileMimeType(input.mimeType)
     const sha256 = digest(input.bytes)
     const idempotencyKeyHash = input.idempotencyKey !== undefined
       ? validateAndHashIdempotencyKey(input.idempotencyKey)
@@ -223,7 +276,7 @@ export class SandboxFileStore implements SandboxFileStorePort {
       throw failure('SANDBOX_QUOTA_EXCEEDED', '沙盒产物超过单文件 50 MiB 上限')
     }
     const cleanName = sanitizeSandboxFileName(input.fileName)
-    const mimeType = normalizeMimeType(input.mimeType)
+    const mimeType = normalizeSandboxFileMimeType(input.mimeType)
     return this.usingSession(input.sessionId, () =>
       this.stageRawFile({
         session: { id: input.sessionId, agentId: input.agentId },
@@ -526,6 +579,10 @@ export class SandboxFileStore implements SandboxFileStorePort {
     return path.join(this.sandboxRoot(session), 'files')
   }
 
+  private messageFilesDirectory(session: Identity): string {
+    return path.join(this.sandboxRoot(session), '.message-files')
+  }
+
   private stagingDirectory(session: Identity): string {
     return path.join(this.sandboxRoot(session), '.staging')
   }
@@ -638,6 +695,24 @@ function findReadyByIdempotencyKey(db: Database.Database, sessionId: string, key
   return row ? stripInternalMetadata(JSON.parse(row.metadata) as StoredFileMetadata) : null
 }
 
+/** 沙盒展示同一份已送达消息文件；宿主仍沿用独立资源索引和查询。 */
+function sessionFilePredicate(session: Session): string {
+  const independent = "json_extract(metadata, '$.chatCopy') IS NULL"
+  const scope = session.executionMode === 'sandbox' ? `(${independent} OR (${DELIVERED_CHAT_FILE}))` : independent
+  return `session_id = ? AND id GLOB 'fil_*' AND state = 'ready' AND ${scope}`
+}
+
+function projectSessionFile(meta: StoredFileMetadata & { sandboxChat?: true; sandboxDelivered?: number }): FileAttachment {
+  if (meta.chatCopy && meta.sandboxChat && meta.sandboxDelivered === 1) {
+    const file = projectChatAttachment(meta)
+    if (file.kind !== 'file' || meta.category !== 'upload' || meta.source?.kind !== 'upload') {
+      throw failure('ATTACHMENT_INVALID', '无效的沙盒消息附件')
+    }
+    return { ...file, category: 'upload', source: { kind: 'upload' }, virtualPath: sandboxChatFilePath(file) }
+  }
+  return stripInternalMetadata(meta)
+}
+
 function stripInternalMetadata(meta: StoredFileMetadata): FileAttachment {
   const { txStaging: _txStaging, chatCopy: _chatCopy, ...clean } = meta
   return clean
@@ -650,7 +725,8 @@ export function validateAndHashIdempotencyKey(key: string, purpose = 'sandbox.fi
   return crypto.createHash('sha256').update(`${purpose}:${key}`).digest('hex')
 }
 
-function normalizeMimeType(raw: string): string {
+/** MIME 只是附件描述，不作脚本执行许可或内联预览依据。 */
+export function normalizeSandboxFileMimeType(raw: string): string {
   const cleaned = String(raw ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
   if (!cleaned || !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(cleaned)) {
     return 'application/octet-stream'

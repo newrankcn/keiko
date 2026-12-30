@@ -127,7 +127,11 @@ export function useConversationSubmission(options: SubmissionOptions) {
       assertInlineReferencesAvailable(references, editedRun?.references)
       if ((commandSpans.length || editedRun?.commandSpans?.length) && !isInlineCommandsAvailable()) throw new Error('当前 Gateway 不支持命令标签，请先升级')
       assertContentReferenceCommand(input, references, commandSpans, count)
-      if (count && !gatewayCapabilitiesStore.getState().chatAttachments &&
+      const capabilities = gatewayCapabilitiesStore.getState()
+      if (count && options.expectedExecutionMode === 'sandbox' && !capabilities.sandboxChatAttachments) {
+        throw new Error('请升级 Gateway 后再发送沙盒会话附件')
+      }
+      if (count && options.expectedExecutionMode !== 'sandbox' && !capabilities.chatAttachments &&
           (attachments.some((item) => item.kind === 'file') || classifyInput(input, commandSpans).control === '/plan')) {
         throw new Error('请升级 Gateway 后再发送文件或使用 /plan 携带附件')
       }

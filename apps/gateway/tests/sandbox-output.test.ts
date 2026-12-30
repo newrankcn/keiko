@@ -6,22 +6,35 @@ import { LinuxSandboxInterpreterPool } from '../src/infrastructure/sandbox/inter
 function fixture() {
   const limits = { maxConcurrentExecutions: 1, maxResidentInterpreters: 1, scriptTimeoutMs: 1_000, maxLifetimeMs: 60_000 }
   const capabilities = { assertAvailable: vi.fn(), getEffectiveLimits: () => limits }
-  const files = { stageSandboxOutputFile: vi.fn(), discardStagedFiles: vi.fn().mockResolvedValue(undefined) }
+  const files = { prepareMessageFilesDirectory: vi.fn(() => '/message-files'), stageSandboxOutputFile: vi.fn(),
+    discardStagedFiles: vi.fn().mockResolvedValue(undefined) }
   const pool = new LinuxSandboxInterpreterPool('', capabilities as never, files as never)
   const runScriptFrame = vi.fn()
-  Object.assign(pool, {
-    spawnInterpreter: async () => ({ generation: 'test', createdAt: Date.now(), key: 'main:s' }),
-    runScriptFrame, signalProcessGroup: () => true, destroyEntry: async () => undefined,
-  })
+  const spawnInterpreter = vi.fn(async () => ({ generation: 'test', createdAt: Date.now(), key: 'main:s' }))
+  const signalProcessGroup = vi.fn(() => true)
+  Object.assign(pool, { spawnInterpreter, runScriptFrame, signalProcessGroup, destroyEntry: async () => undefined })
   const deliver = (outputs: { byteSize: number }[], outputLimitExceeded = false) => {
     runScriptFrame.mockResolvedValueOnce({ type: 'result', status: 'succeeded', gen: 'test', toolCallId: 'tc', outputs, outputLimitExceeded })
     return pool.executePython({ agentId: 'main', sessionId: 's', runId: 'r', toolCallId: 'tc', code: 'pass',
       maxOutputBytes: 512, timeoutMs: 1000, signal: new AbortController().signal })
   }
-  return { pool, deliver, files }
+  return { pool, deliver, files, spawnInterpreter, signalProcessGroup }
 }
 
 describe('沙盒产物单次交付保护', () => {
+  it('首次启动和已有解释器继续执行前均同步会话附件', async () => {
+    const { pool, deliver, files, spawnInterpreter, signalProcessGroup } = fixture()
+    try {
+      await deliver([])
+      await deliver([])
+      expect(spawnInterpreter).toHaveBeenCalledExactlyOnceWith('main', 's', '/message-files')
+      expect(files.prepareMessageFilesDirectory).toHaveBeenCalledTimes(2)
+      expect(files.prepareMessageFilesDirectory).toHaveBeenLastCalledWith({ id: 's', agentId: 'main' })
+      const resume = signalProcessGroup.mock.invocationCallOrder[1]!
+      expect(files.prepareMessageFilesDirectory.mock.invocationCallOrder[1]!).toBeLessThan(resume)
+    } finally { await pool.stop() }
+  })
+
   it('宿主在暂存前核对 Worker 超限标记、件数、单件和合计，不能只提交前几件', async () => {
     const { pool, deliver, files } = fixture()
     const max = 50 * 1024 * 1024

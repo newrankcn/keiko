@@ -1,5 +1,5 @@
 import { statfs } from 'node:fs/promises'
-import { CHAT_ATTACHMENT_LIMITS, CHAT_IMAGE_LIMITS } from '@keiko/protocol'
+import { CHAT_ATTACHMENT_LIMITS, CHAT_IMAGE_LIMITS, SANDBOX_CHAT_ATTACHMENT_LIMITS } from '@keiko/protocol'
 import Fastify from 'fastify'
 import { describe, expect, it, vi } from 'vitest'
 import { attachmentStorageError, checkAttachmentSpace } from '../src/infrastructure/attachment-space.js'
@@ -36,7 +36,8 @@ describe('附件 HTTP 与磁盘边界', () => {
       const url = '/v1/sessions/s/attachments'
       const post = () => app.inject({ method: 'POST', url, headers: { 'content-type': 'application/json', 'idempotency-key': 'retry',
         'x-keiko-file-name': encodeURIComponent(file.fileName) }, payload: bytes })
-      expect((await app.inject('/v1/attachments/limits')).json().data).toEqual({ limits: CHAT_IMAGE_LIMITS, attachmentLimits: CHAT_ATTACHMENT_LIMITS })
+      expect((await app.inject('/v1/attachments/limits')).json().data).toEqual({ limits: CHAT_IMAGE_LIMITS, attachmentLimits: CHAT_ATTACHMENT_LIMITS,
+        sandboxAttachmentLimits: SANDBOX_CHAT_ATTACHMENT_LIMITS })
       const full = await post()
       expect(full.statusCode).toBe(507)
       expect(full.json().code).toBe(51307)
@@ -49,6 +50,8 @@ describe('附件 HTTP 与磁盘边界', () => {
       expect(download.headers['content-security-policy']).toBe('sandbox')
       expect((await app.inject('/v1/sessions/s/files?limit=1')).json().data).toEqual({ files: [file], nextCursor: file.id })
       expect(listFilePage).toHaveBeenCalledWith('s', { limit: 1, cursor: undefined })
+      expect((await app.inject('/v1/sessions/s/files?search=' + encodeURIComponent(file.fileName))).json().data).toEqual({ files: [file], nextCursor: file.id })
+      expect(listFilePage).toHaveBeenCalledWith('s', { limit: 30, cursor: undefined, search: file.fileName })
       expect((await app.inject('/v1/sessions/s/files')).json().data).toEqual({ files: [file, file] })
       expect(listFiles).toHaveBeenCalledTimes(1)
     } finally { await app.close() }
