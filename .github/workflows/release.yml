@@ -282,9 +282,10 @@ jobs:
       - name: Cache Node.js and ripgrep archives
         uses: actions/cache@v6
         with:
+          # 与 node-runtime.mjs / ripgrep.mjs 在 macOS 下的实际缓存目录保持一致。
           path: |
-            ~/.cache/keiko/node-archives
-            ~/.cache/keiko/ripgrep-archives
+            ~/Library/Caches/keiko/node-archives
+            ~/Library/Caches/keiko/ripgrep-archives
           key: keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-desktop
           restore-keys: |
             keiko-runtime-archives-${{ runner.os }}-${{ hashFiles('scripts/release/node-runtime.mjs', 'packages/protocol/src/gateway/runtime-resources.ts') }}-

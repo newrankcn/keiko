@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import YAML from 'yaml';
 import {
   repo,
   releaseRoot,
@@ -65,6 +66,53 @@ export function buildDesktopTargetOverrides({
   }
   return {
     ...(hasWinOfficialCert ? {} : { nsis: { differentialPackage: false } }),
+  };
+}
+
+/**
+ * 基于 `apps/desktop/electron-builder.yml` 显式合并运行时配置，避免使用 `extends` 时被
+ * `electron-builder` 的 `deepAssign` 拼接 `mac.target` / `extraResources` 等数组，
+ * 导致未签名 macOS 仍误构建 zip 及冗余 blockmap。
+ * @param {Record<string, any>} baseConfig 解析后的 `electron-builder.yml` 基础配置
+ * @param {{ version: string; outputDir: string; serviceResource: { from: string; to: string }; channel: string; isMac: boolean; hasMacOfficialCert: boolean; hasMacNotarize: boolean; hasWinOfficialCert: boolean }} options
+ */
+export function buildDesktopRuntimeConfig(baseConfig, {
+  version,
+  outputDir,
+  serviceResource,
+  channel,
+  isMac,
+  hasMacOfficialCert,
+  hasMacNotarize,
+  hasWinOfficialCert,
+}) {
+  const overrides = buildDesktopTargetOverrides({
+    isMac,
+    hasMacOfficialCert,
+    hasMacNotarize,
+    hasWinOfficialCert,
+  });
+  const baseResources = Array.isArray(baseConfig.extraResources) ? baseConfig.extraResources : [];
+  return {
+    ...baseConfig,
+    extraMetadata: {
+      ...baseConfig.extraMetadata,
+      version,
+    },
+    directories: {
+      ...baseConfig.directories,
+      output: outputDir,
+    },
+    extraResources: [...baseResources, serviceResource],
+    ...(overrides.mac ? { mac: { ...baseConfig.mac, ...overrides.mac } } : {}),
+    ...(overrides.dmg ? { dmg: { ...baseConfig.dmg, ...overrides.dmg } } : {}),
+    ...(overrides.nsis ? { nsis: { ...baseConfig.nsis, ...overrides.nsis } } : {}),
+    publish: {
+      provider: 'github',
+      owner: 'newrankcn',
+      repo: 'keiko',
+      channel: channel === 'stable' ? 'latest' : channel,
+    },
   };
 }
 
@@ -204,38 +252,22 @@ async function buildDesktop(options) {
           return { from: serviceTar, to: 'service.tar' };
         });
 
-    // 动态生成供本次 electron-builder 使用的扩展配置，避免污染仓库内文件。
+    // 直接解析基础配置并显式合并，避免 `extends` 触发 deepAssign 数组拼接导致目标裁剪失效。
     const runtimeConfigPath = path.join(work, 'electron-builder.runtime.json');
-    const baseExtraResources = [
-      { from: 'assets/macos/TrayIcon.png', to: 'assets/macos/TrayIcon.png' },
-      { from: 'assets/macos/TrayIcon@2x.png', to: 'assets/macos/TrayIcon@2x.png' },
-      { from: 'assets/windows/Keiko.ico', to: 'assets/windows/Keiko.ico' },
-      { from: 'assets/windows/TrayIcon.ico', to: 'assets/windows/TrayIcon.ico' },
-      { from: 'assets/windows/TrayIconLight.ico', to: 'assets/windows/TrayIconLight.ico' },
+    const baseConfig = YAML.parse(fs.readFileSync(path.join(desktopDir, 'electron-builder.yml'), 'utf8'));
+    if (!baseConfig || typeof baseConfig !== 'object' || Array.isArray(baseConfig)) {
+      throw new Error('无法解析 apps/desktop/electron-builder.yml 基础配置。');
+    }
+    const runtimeConfig = buildDesktopRuntimeConfig(baseConfig, {
+      version: options.version,
+      outputDir: builderOut,
       serviceResource,
-    ];
-    const runtimeConfig = {
-      extends: path.join(desktopDir, 'electron-builder.yml'),
-      extraMetadata: {
-        version: options.version,
-      },
-      directories: {
-        output: builderOut,
-      },
-      extraResources: baseExtraResources,
-      ...buildDesktopTargetOverrides({
-        isMac,
-        hasMacOfficialCert,
-        hasMacNotarize,
-        hasWinOfficialCert,
-      }),
-      publish: {
-        provider: 'github',
-        owner: 'newrankcn',
-        repo: 'keiko',
-        channel: options.channel === 'stable' ? 'latest' : options.channel,
-      },
-    };
+      channel: options.channel,
+      isMac,
+      hasMacOfficialCert,
+      hasMacNotarize,
+      hasWinOfficialCert,
+    });
     fs.writeFileSync(runtimeConfigPath, `${JSON.stringify(runtimeConfig, null, 2)}\n`, 'utf8');
 
     const builderArgs = [
