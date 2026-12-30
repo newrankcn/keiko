@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  ATTACHMENT_DOCUMENT_TOOL_NAME,
   DEFAULT_AGENT_LIMITS,
   resolveAgentToolCapabilities,
   type AgentCatalog,
@@ -16,6 +17,8 @@ import {
   type Tool,
   type ToolCatalogPort,
 } from '@keiko/protocol'
+import { createAttachmentDocumentReadTool } from '../src/attachment-tool.js'
+import { createPiTools } from '../src/pi-tools.js'
 import { createSandboxTools } from '../src/sandbox-tools.js'
 import { PiToolRuntime, MCP_SEARCH_TOOL_NAME } from '../src/tool-runtime.js'
 import { PiRecoveryService } from '../src/recovery.js'
@@ -114,6 +117,28 @@ function createRunContext(
 }
 
 describe('PiToolRuntime & PiRecoveryService sandbox isolation', () => {
+  it('routes session-file read before host path resolution, including malformed references in Full mode', async () => {
+    const readSessionFile = vi.fn(async () => ({ text: '汉字', next: { offset: 1, column: 2 } }))
+    const runtime = new PiToolRuntime(createFakeStore(), createPiTools({ readSessionFile }))
+    const uri = 'session-file:/fil_01234567-89ab-4cde-8f01-23456789abcd'
+    for (const mode of ['host', 'sandbox'] as const) {
+      const ctx = createRunContext(mode, { accessMode: 'full', enabledTools: ['read'] })
+      ctx.config.toolVersions = { read: 'builtin' }
+      const read = (path: string) => runtime.invoke({ toolCallId: 'tc_read', name: 'read', arguments: JSON.stringify({ path }) }, ctx)
+      expect((await runtime.list(ctx)).map((tool) => tool.definition.name)).toContain('read')
+      expect(await read(uri)).toMatchObject({ result: { status: 'succeeded', output: '{"text":"汉字","next":{"offset":1,"column":2}}' } })
+      expect(readSessionFile.mock.lastCall?.[0]).toMatchObject({ executionMode: mode, sessionId: ctx.sessionId })
+      for (const bad of [uri.toUpperCase(), ` ${uri}`, `${uri}\n`, `${uri}/extra`, `${uri}?x`, 'session-file://file/id', 'session-file:%2Ffil']) {
+        expect(await read(bad)).toMatchObject({ result: { errorCode: 'TOOL_ARGUMENT_INVALID' } })
+      }
+      if (mode === 'sandbox') for (const path of ['/etc/hosts', '/inputs/file.json', 'relative.txt']) {
+        expect(await read(path)).toMatchObject({ result: { errorCode: 'TOOL_DENIED' } })
+      }
+      ctx.config.toolCapabilities = resolveAgentToolCapabilities(mode, { mcp: false })
+      expect(await read(uri)).toMatchObject({ result: { errorCode: 'TOOL_DENIED' } })
+    }
+    expect(readSessionFile).toHaveBeenCalledTimes(2)
+  })
   it('hard-blocks host tools in sandbox mode even under accessMode=full, and blocks sandbox tools in host mode', async () => {
     const store = createFakeStore()
     const executor: SandboxExecutorPort = {
@@ -135,7 +160,6 @@ describe('PiToolRuntime & PiRecoveryService sandbox isolation', () => {
       listFilePage: vi.fn(async () => ({ items: [], nextCursor: null })),
       uploadFile: vi.fn(),
       readFileContent: vi.fn(),
-      stageMcpStructuredResult: vi.fn(),
       stageSandboxOutputFile: vi.fn(),
       discardStagedFiles: vi.fn(),
     }
@@ -191,6 +215,24 @@ describe('PiToolRuntime & PiRecoveryService sandbox isolation', () => {
       expect(hostSandboxDispatch.result.status).toBe('failed')
       expect(hostSandboxDispatch.result.errorCode).toBe('TOOL_DENIED')
     }
+  })
+
+  it.each(['host', 'sandbox'] as const)('%s：文档只读工具遵守已固化的工具清单', async (mode) => {
+    const id = 'fil_' + crypto.randomUUID()
+    const result = { format: 'pdf', pageCount: 2 } as const
+    const readDocument = vi.fn(async () => result)
+    const tool = createAttachmentDocumentReadTool({ readDocument })
+    const runtime = new PiToolRuntime(createFakeStore(), [tool])
+    const context = createRunContext(mode, { enabledTools: [ATTACHMENT_DOCUMENT_TOOL_NAME] })
+    context.config.toolVersions[ATTACHMENT_DOCUMENT_TOOL_NAME] = tool.version!
+    expect(await runtime.list(context)).toContain(tool)
+    const invoke = (toolCallId: string) => runtime.invoke({ toolCallId, name: ATTACHMENT_DOCUMENT_TOOL_NAME, arguments: JSON.stringify({ id }) }, context)
+    await expect(invoke('allowed')).resolves.toMatchObject({ type: 'result', result: { status: 'succeeded', output: JSON.stringify(result) } })
+    expect(readDocument).toHaveBeenCalledTimes(1)
+    context.config.resourceAccess.enabledTools = []
+    expect(await runtime.list(context)).not.toContain(tool)
+    await expect(invoke('disabled')).resolves.toMatchObject({ type: 'result', result: { status: 'failed', errorCode: 'TOOL_NOT_FOUND' } })
+    expect(readDocument).toHaveBeenCalledTimes(1)
   })
 
   it('filters codemodeOnly MCP tools, rejects secretBindings, and forwards stagedFileIds from MCP dispatch', async () => {

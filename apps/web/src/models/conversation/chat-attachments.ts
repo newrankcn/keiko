@@ -1,4 +1,5 @@
-import { hasChatImageHeader, inspectChatBytes, type CHAT_IMAGE_LIMITS, type ChatAttachment } from '@keiko/protocol/domain'
+import { CHAT_DOCUMENT_MIME_TYPES, detectChatDocumentFormat, hasChatImageHeader, inspectChatBytes,
+  type ChatAttachmentUploadLimits, type ChatAttachment } from '@keiko/protocol/domain'
 
 /** 沙盒和普通消息共用附件交互，内容规则按服务端声明切换。 */
 export type AttachmentMode = 'off' | 'images' | 'all' | 'sandbox'
@@ -23,24 +24,29 @@ export interface DraftAttachment extends LocalConversationAttachment {
   error?: string
 }
 
-export interface AttachmentLimits {
-  readonly maxCount: number
-  readonly maxFileBytes: number
-  readonly maxTotalBytes: number
-  readonly image: typeof CHAT_IMAGE_LIMITS
-}
-
 function formatMiB(bytes: number): string { return `${bytes / (1024 ** 2)} MiB` }
 
-/** 本地预检使用与 Gateway 相同的字节分类；服务端仍负责静态图格式、完整解码和上限。 */
-export async function inspectDraftAttachment(item: DraftAttachment, limits: AttachmentLimits, mode: 'host' | 'sandbox' = 'host'): Promise<DraftAttachment> {
+/** 只在 Gateway 声明相应读取能力后展示文档格式，不从会话执行模式推断。 */
+export function attachmentFormatHint(limits: ChatAttachmentUploadLimits): string | undefined {
+  if (!limits.file) return undefined
+  const mimes = limits.file.documentMimeTypes ?? []
+  return ['UTF-8 文本', '静态 PNG、JPEG、WebP', ...(mimes.includes(CHAT_DOCUMENT_MIME_TYPES.pdf) ? ['PDF'] : []),
+    ...(mimes.includes(CHAT_DOCUMENT_MIME_TYPES.xlsx) ? ['.xlsx'] : []), ...(mimes.includes(CHAT_DOCUMENT_MIME_TYPES.xls) ? ['.xls'] : []),
+    `单个最多 ${formatMiB(limits.maxFileBytes)}`].join(' · ')
+}
+
+/** 浏览器只预检候选类型；至多读 16 字节判定图片和文档，Gateway 仍校验实际内容。 */
+export async function inspectDraftAttachment(item: DraftAttachment, limits: ChatAttachmentUploadLimits, mode: 'host' | 'sandbox' = 'host'): Promise<DraftAttachment> {
   const { file } = item
   try {
     if (!file.size) throw new Error('不能添加空文件')
     if (file.size > limits.maxFileBytes) throw new Error(`单个附件不能超过 ${formatMiB(limits.maxFileBytes)}`)
-    // 沙盒数据不在浏览器展开；只读取文件头，图片仍以实际格式判定并走视觉输入。
-    const kind = mode === 'sandbox' ? (hasChatImageHeader(new Uint8Array(await file.slice(0, 16).arrayBuffer())) ? 'image' : 'file')
-      : inspectChatBytes(new Uint8Array(await file.arrayBuffer()), file.name)
+    const head = new Uint8Array(await file.slice(0, 16).arrayBuffer())
+    const document = detectChatDocumentFormat(head)
+    const legacySandbox = mode === 'sandbox' && !limits.file
+    const kind = hasChatImageHeader(head) ? 'image'
+      : legacySandbox || (document && limits.file?.documentMimeTypes?.includes(CHAT_DOCUMENT_MIME_TYPES[document])) ? 'file'
+        : inspectChatBytes(new Uint8Array(await file.arrayBuffer()), file.name)
     if (kind === 'image' && file.size > limits.image.maxFileBytes) throw new Error(`单张图片不能超过 ${formatMiB(limits.image.maxFileBytes)}`)
     if (kind === 'image' && typeof createImageBitmap === 'function') {
       const image = await createImageBitmap(file).catch(() => { throw new Error('图片无法解码，请使用静态 PNG、JPEG 或 WebP') })
@@ -55,7 +61,7 @@ export async function inspectDraftAttachment(item: DraftAttachment, limits: Atta
 }
 
 /** 只在出现问题的卡片上提示。删除或更换模型后，按现有清单重新计算。 */
-export function draftAttachmentErrors(items: readonly DraftAttachment[], limits: AttachmentLimits | null, fileError: string | null, imageError: string | null,
+export function draftAttachmentErrors(items: readonly DraftAttachment[], limits: ChatAttachmentUploadLimits | null, fileError: string | null, imageError: string | null,
   limitsUnavailable = '附件限制暂不可用，请检查连接') {
   let bytes = 0
   let images = 0
@@ -64,6 +70,7 @@ export function draftAttachmentErrors(items: readonly DraftAttachment[], limits:
     if (item.error) return item.error
     if (item.checking) return null
     if (!limits) return limitsUnavailable
+    if (item.file.size > limits.maxFileBytes) return `单个附件不能超过 ${formatMiB(limits.maxFileBytes)}`
     if (item.kind === 'file' && fileError) return fileError
     if (item.kind === 'image') {
       if (++images > limits.image.maxCount) return `每条消息最多 ${limits.image.maxCount} 张图片`

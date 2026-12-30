@@ -53,6 +53,8 @@ export interface RunContext {
   signal: AbortSignal
   /** 宿主为本次工具调用计算的绝对截止时间；重判权限时沿用，审批结束重新分发时重新计算。 */
   toolDeadline?: string
+  /** 只报告 MCP 已收到结果并选择文件交付，不携带原始结果或凭据。 */
+  onMcpFileDelivery?: () => void
   /** 仅宿主从 Pi 可信事件注入，用于子调用审计；不能由工具参数指定。 */
   parentToolCallId?: string
   /** 本次执行配置解析出的受信 Skill 资源，仅用于运行期授权与读取。 */

@@ -175,7 +175,7 @@ export class SqliteSessionInputs {
     if (record.state !== 'queued' || record.channelImagesPending || record.revision !== revision) throw conflict('消息已经开始发送或已被编辑')
     const commandSpans = editCommandSpans(record, value.input, value.commandSpans)
     const { commandSpans: _validated, ...payload } = parseSessionInputPayload({ ...value, commandSpans })
-    messageAttachments(this.db, sessionId, payload.attachmentIds, true)
+    messageAttachments(this.db, sessionId, payload.attachmentIds, !isDeepStrictEqual(payload.attachmentIds, record.attachmentIds))
     const { commandSpans: _old, ...rest } = record
     this.update(inputRef, { ...rest, ...payload, ...(commandSpans.length ? { commandSpans } : {}), revision: record.revision + 1, updatedAt: new Date().toISOString() })
   }

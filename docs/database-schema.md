@@ -459,9 +459,12 @@ CREATE UNIQUE INDEX `run_approvals_tool_invocation_unique` ON `run_approvals` (`
 迁移 [Agent 0008](../apps/gateway/drizzle/agent/0008_attachment_lookup.sql) 将 Agent 库 `user_version` 升至 9，仅新增四个非唯一索引，不增表、不重写或淘汰既有附件。建索引时读取存量行；后续暂存查询使用未就绪部分索引，独立资源列表按会话、状态与 `(created_at, id)` 定位，上传按会话和幂等键摘要定向查询，图片归档按会话、内容摘要及 MIME 在已就绪图片中查重。JSON 表达式索引在 SQL 中保留表达式，不能把它当成带引号的列名。
 
 - 对话副本按 `metadata.kind` 区分图片（`img_`）和文件（`fil_`），保存在 `sessions/<sessionId>/attachments/`。新本地副本以 `chatCopy: true` 区分，暂存写完标记 `uploadComplete`，首次受理同事务移除该标记并转 `ready`。聊天文件的上传来源、幂等摘要和存储键不进入公开消息。未受理暂存不能下载或供工具读取，1 小时后可回收。
+- 新版聊天文件在已有 JSON 元数据中写入 `chatFileAdmission: 1`；仅结构校验通过的 PDF/Excel 带 `documentFormat`，此字段进入公开文件描述。旧记录不回填；网关校验为原有序清单时，已受理旧沙盒文件按历史预算送达或保留，新的清单按新版预算。无表结构或迁移变更。
 - 沙盒消息数据文件在现有 JSON 中另标 `sandboxChat: true`；正式用户消息提交、引导送达或编辑在同一业务事务设置 `sandboxDelivered: 1`。仅 `ready` 且正式送达的沙盒数据文件可列入会话文件并链接为只读 `/attachments`；撤销最后一个正式引用即移除可见标记。`sandbox/.message-files/` 是可重建的硬链接投影，不备份，不改变消息清单、文件字节、表结构或迁移版本。
 - 取消或编辑时只核对被移除的 ID：仍被正式用户消息、有效队列、可重试失败、Pi 恢复清单或工具结果引用的副本保留。没有依赖的聊天副本转 `deleting`，提交后由有界维护任务避开在途操作异步删除；失败可重试、重启可继续。旧附件、独立资源、工具产物不按聊天引用删除。企微入站仍用 `channelStaging: true` 标记未发布图片，整批受理；媒体 URL、密钥和原始帧不落库。
-- 独立上传、MCP 数据集与 Python 报告使用 `fil_` 且无 `chatCopy`。暂存目录 `sessions/<sessionId>/sandbox/.staging/` 不备份、不挂载，`txStaging: true` 只在明确提交时移除。同盘硬链接独占发布到 `sandbox/files/`，该独立资源目录只读挂载为 `/inputs`。工具批次与工具结果同事务发布，保存点失败撤销本批链接，启动核对未完成暂存。回收解释器不清理已保存文件。
+- 独立上传、旧 MCP 数据集和 Python 报告原件仍位于 `sessions/<sessionId>/sandbox/files/`。新版 MCP 原件位于同会话私有 `session-files/<fileId>.json`，复用 `attachments` 和 `fil_`，以 `metadata.sessionFileVersion: 1` 区分旧格式，不改表也不回填。两者均使用同盘 `sandbox/.staging/` 暂存（不挂载、不备份字节），`txStaging: true` 只在明确提交时移除。
+- 新版文件、`keiko.tool-result.v1` 中的 `ToolResult.fileRef` 与 `tool.finished` 同事务提交。按附件 ID 指向的 Run/调用查询成功结果和专属正文，核对真实 MCP 分发与引用，不根据结果正文的同形 JSON 授权。整轮编辑在删除调用事实的同一事务标为 `deleting`，提交后删除原件和链接；启动回收遗留暂存、无来源文件和旧投影。
+- 沙盒 `/inputs` 来自可重建的 `sandbox/.inputs-files/`，只含当前执行可见的已提交独立资源；新版 MCP 文件投影和读回使用相同的来源校验。先撤销投影，必要时在下一次脚本前重置解释器；正常回收解释器不删除原件。全量备份单独核对快照中的有效原件，跳过临时文件和投影。
 - 不保存会话累计额度。写入先核对实际卷空间，磁盘或系统配额不足时撤销未完成发布，已成功提交的资源不变。单件及单次限制见[对话附件与会话文件](./reference/http/attachments.md)。
 
 ```sql

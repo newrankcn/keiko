@@ -19,6 +19,7 @@ interface PromptAddMenuProps {
   onPickDirectory?: () => Promise<void>
   onAddAttachments?: () => void
   attachmentUnavailableReason?: string
+  attachmentHint?: string
   onRetryAttachmentLimits?: () => void
   imagesOnly?: boolean
   onSaveProject?: () => void
@@ -38,7 +39,7 @@ export function PromptAddMenu({
   directMcpOnly,
   onPickDirectory,
   onSaveProject,
-  onAddAttachments, attachmentUnavailableReason, onRetryAttachmentLimits, imagesOnly,
+  onAddAttachments, attachmentUnavailableReason, attachmentHint, onRetryAttachmentLimits, imagesOnly,
 }: PromptAddMenuProps) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -127,7 +128,11 @@ export function PromptAddMenu({
         >
           {onAddAttachments && <button type="button" data-menu-item disabled={Boolean(attachmentUnavailableReason)} className={itemClassName}
             onClick={() => { setOpen(false); onAddAttachments() }}>
-            <Paperclip className="h-4 w-4" /><span>{imagesOnly ? '添加图片' : '添加图片或文件'}</span>
+            <Paperclip className="h-4 w-4 shrink-0" />
+            <span className="flex flex-col">
+              <span>{imagesOnly ? '添加图片' : '添加图片或文件'}</span>
+              {attachmentHint && <span className="text-[11px] text-muted-foreground">{attachmentHint}</span>}
+            </span>
           </button>}
           {attachmentUnavailableReason && <div className="flex items-center justify-between gap-2 px-3 py-2 text-[11px] text-muted-foreground">
             <span>{attachmentUnavailableReason}</span>

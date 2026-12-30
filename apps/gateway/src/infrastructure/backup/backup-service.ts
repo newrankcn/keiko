@@ -33,6 +33,7 @@ import {
 import { BackupTarWriter, extractBackupTarGz } from './backup-tar.js'
 import { invalidBackupArchive, parseBackupManifest, parseBackupScopes } from './backup-manifest.js'
 import { planScopedRestore, readScopedBackup, verifyScopedSkills, writeScopedBackup } from './backup-scoped.js'
+import { managedFileBackupEntries, pinSessionFileBackup, skipDerivedSessionFiles, verifySessionFileBackup } from './backup-session-files.js'
 import {
   BACKUP_RESTORE_DIR,
   PENDING_RESTORE_FILE,
@@ -149,6 +150,7 @@ export class BackupService {
     try {
       signal?.throwIfAborted()
       let vaultSnapshot: Buffer | undefined
+      const sessionFiles: Awaited<ReturnType<typeof pinSessionFileBackup>> = []
       const dbSnapshots: Array<{
         archivePath: string
         tempPath: string
@@ -182,6 +184,12 @@ export class BackupService {
           signal?.throwIfAborted()
           const agentTemp = path.join(tempDir, `agent-${agentDb.agentId}.sqlite`)
           await this.deps.agentStores.getDatabase(agentDb.agentId).backup(agentTemp)
+          try {
+            for (const file of await pinSessionFileBackup(this.deps.paths, agentDb.agentId, agentTemp, tempDir, signal)) sessionFiles.push(file)
+          } catch (error) {
+            signal?.throwIfAborted()
+            throw Object.assign(backupError(GATEWAY_ERROR_CODES.BACKUP_FAILED, '无法核对会话文件和数据库快照，请重试备份'), { cause: error })
+          }
           dbSnapshots.push({
             archivePath: `payload/agents/${agentDb.agentId}/agent.sqlite`,
             tempPath: agentTemp,
@@ -281,14 +289,22 @@ export class BackupService {
             shouldSkip: (name) => isTransientName(name),
           })
 
-          // agents/ 目录（排除 SQLite 原文件、WAL/SHM、未提交文件与可重建的沙盒附件投影）
+          for (const file of sessionFiles) {
+            const entry = await tarWriter.addDiskFile(file.archivePath, file.tempPath, signal)
+            if (entry?.sha256 !== file.sha256 || entry.bytes !== file.byteSize) {
+              throw backupError(GATEWAY_ERROR_CODES.BACKUP_FAILED, '会话文件与数据库快照不一致，未生成完整备份')
+            }
+            seenPaths.add(file.archivePath)
+          }
+
+          // agents/ 目录（排除 SQLite 原文件、暂存、受管原件的实时目录及沙盒投影）
           await addDirectoryRecursive(tarWriter, this.deps.paths.agentsPath, 'payload/agents', {
             seenPaths,
             signal,
             shouldSkip: (name, archivePath) =>
               isTransientName(name) ||
               name === '.staging' ||
-              (name === '.message-files' && /^payload\/agents\/[^/]+\/sessions\/[^/]+\/sandbox\/\.message-files$/.test(archivePath)) ||
+              skipDerivedSessionFiles(name, archivePath) ||
               name === 'agent.sqlite' ||
               name === 'agent.sqlite-wal' ||
               name === 'agent.sqlite-shm',
@@ -785,6 +801,7 @@ function verifyStagedDatabasesAndVault(
 ): { blockers: string[]; warnings: BackupWarning[] } {
   const blockers: string[] = []
   const warnings = backupPlatformWarnings(manifest)
+  const managedFiles = managedFileBackupEntries(manifest.files)
 
   let hasGlobalDb = false
   for (const dbEntry of manifest.databases) {
@@ -835,6 +852,10 @@ function verifyStagedDatabasesAndVault(
           break
         }
       }
+      if (dbEntry.role === 'agent') {
+        if (!dbEntry.agentId) throw new Error('Agent 备份缺少归属身份')
+        verifySessionFileBackup(db, dbEntry.agentId, managedFiles)
+      }
       // Vault 成对校验：全局库存在保险库密文时必须同时存在合法的 config/vault.json。
       if (dbEntry.role === 'global') {
         const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'vault_items'").get()
@@ -856,6 +877,7 @@ function verifyStagedDatabasesAndVault(
     }
   }
 
+  if (managedFiles.size) blockers.push('备份包含未与同一数据库快照绑定的会话文件')
   if (!hasGlobalDb) {
     blockers.push('备份中缺少核心全局数据库 keiko.sqlite')
   }

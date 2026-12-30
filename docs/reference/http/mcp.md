@@ -71,7 +71,7 @@ HTTP Server 使用 `url`、可选的 `type: "streamable_http"`、`protocol`、`h
 
 ## 访问与加载
 
-Server 是唯一 MCP 访问边界：`enabled: true` 时其完整 Catalog 对所有 Agent 可用，`enabled: false` 时全部 Tool 不可用。MCP 不配置 Agent 绑定、Tool 白名单或逐 Tool 策略。
+已开启 MCP 工具组的 Agent 可用 `enabled: true` 的 Server 完整 Catalog；停用 Server 阻止新远端调用，不撤回本地会话已授权的快照。MCP 不配置 Server–Agent 绑定、Tool 白名单或逐 Tool 策略。
 
 每次 Gateway 启动时，全部 Server 的内存 Catalog 从 missing 开始；已启用 Server 会尽力重新发现，单个连接失败只记录告警，不阻塞 Gateway，失败的 Server 工具暂不可用。Run 恢复时从当前配置与目录重新装配 MCP 依赖，不比较旧 Run 的配置或 Schema 指纹；已分发但结果未知的远端调用仍禁止重放。通过管理 API 启用或修改已启用 Server 的连接配置时，也会自动刷新 Catalog。禁用 Server 不会自动连接。
 
@@ -79,7 +79,29 @@ Server 是唯一 MCP 访问边界：`enabled: true` 时其完整 Catalog 对所�
 
 模型侧 `mcp_search` 结果包含 `modelToolName`，例如 `mcp__context7__resolve_library_id`，后续直接调用及 Code Mode 使用该名称。若工具输入 Schema 包含不被直调模型 API 接受的参数属性名（如 `$vectorSearch`、`StartTime<`），发现接口会返回对应告警，该工具在 `mcp_search` 结果中标注 `codemodeOnly: true`，不会被激活到直调工具声明（包括恢复路径），但可在 Code Mode 中通过 `api()` 查询签名并调用 `tools.<modelToolName>(args)`，仍经过完整审批、秘密绑定与落库边界。`canonicalName` 仍为 `mcp/<serverId>/<原始工具名>`，用于内部激活和审计；上游 MCP 请求使用原始工具名。所有模型入口采用相同[命名规则](../../configuration.md#agent-工具与启动)。
 
-在沙盒执行模式（`executionMode = "sandbox"`）下：当智能体开启 `toolCapabilities.mcp`（默认开启）时，仍沿用上述原生 `mcp_search` 与两阶段执行链，但自动过滤 `codemodeOnly` 工具（沙盒不装配 Code Mode）、禁用 `secretBindings` 注入；当远端返回成功且已脱敏的 `structuredContent` 字节数达到阈值（默认 `16 KiB`）时，自动将完整 JSON 暂存并在工具结果同一 SQLite 事务内发布至本会话 `/inputs/` 只读区，仅向模型、消息和事件返回文件 ID、虚拟路径与结构摘要，供后续 `sandbox_python` 分析。
+沙盒沿用 MCP 目录和两阶段执行，但不装配 Code Mode，过滤 `codemodeOnly` 工具，也不允许 `secretBindings`。
+
+### 大结构化结果与 `read`
+
+普通本地、项目和沙盒会话使用相同规则：仅当成功结果的最终脱敏紧凑 JSON **严格超过**本次 `limits.maxToolOutputBytes`（默认 64 KiB），且当前 Run 可调用受管 `read`，才保存本次已收到的 `structuredContent`。刚好等于预算仍直返；只有伴随文字或图片超出总预算时仍按原规则截断。纯文本、错误、渠道及自动化不转存。接收默认 4 MiB，单文件最多 50 MiB；不会自动请求上游其他页面。
+
+文件、来源工具结果和完成事件须同事务提交，才返回以下形态。转存后不再返回与结构化数据等值的独立 JSON 文本副本；其他说明和允许的图片受剩余预算约束。已选择交付却无法安全保存时返回 `MCP_RESULT_DELIVERY_FAILED`，磁盘容量耗尽仍为 `ATTACHMENT_STORAGE_FULL`；不自动重放调用。
+
+```json
+{
+  "fileRef": {
+    "kind": "file",
+    "version": 1,
+    "path": "session-file:/fil_01234567-89ab-4cde-8f01-23456789abcd",
+    "byteSize": 204800
+  }
+}
+```
+
+- `read({ path: fileRef.path })` 只接受原样的 `session-file:/<fil_UUID>`（小写，UUID 为 `8-4-4-4-12` 分组）。不解析为系统路径或下载地址；畸形、跨会话、缺少已提交来源、撤销或篡改时拒绝，任何权限模式都不会使受管路径回退到宿主文件系统。普通文件 `read` 仍走原有权限；沙盒不开放宿主文件读取。
+- 受管 `read` 返回 JSON 文本 `{ "text": "…", "next": { "offset": 8, "column": 1326 } }`。`offset` 从 1 起，`column` 是行内 0 基 UTF-16 偏移；续读原样使用返回位置，`next: null` 表示结束。`limit` 默认 100 行，最多 2,000 行；整页最多为本次工具预算与 32 KiB 中较小者。依次拼接各页的 `text` 可还原原件。
+- 普通本地 Code Mode 的 MCP 子调用只对已提交引用返回含 `fileRef` 的对象，小结果仍是文本，失败仍抛错；`tools.read` 的受管分页返回 JSON 文本。沙盒另提供 `virtualPath: "/inputs/<id>.json"` 供 Python 使用，它不是 `read` 的输入。
+- 后续本地或重新装配的 Run 关闭 MCP 工具组时，新版结果不会通过 `read`、`sandbox_files` 或 Python 挂载再次暴露；停用单个原 Server 不影响现有快照。整轮编辑撤销被删除调用的文件；旧沙盒文件 ID、历史与 `/inputs` 路径保持原样。普通会话不新增下载或文件列表入口。
 
 MCP 工具支持逐次审批的保险库 `secretBindings`，渠道来源调用须在 Keiko Web 控制台查看完整参数后批准。运行时对文本、结构化结果和异常在首次截断前按完整秘密、各个非空行及其 JSON 转义形式脱敏。检测与替换共用原文和单层 JSON 字符转义解码规则，覆盖 `\/`、`\uXXXX`（含十六进制大小写、代理对）及混合转义；文本整体无需是合法 JSON，无效转义保留原文。解码命中映射回原始文本的完整区间，与原文命中合并交叉重叠、自重叠和相邻区间后一次替换，未命中的内容保持原样。当前 stdio 依赖逐块解码 stderr，宿主不对这些已解码文本尝试跨块秘密匹配：有连接凭据的连接从建立时屏蔽诊断，携带秘密绑定的调用在分发前永久屏蔽该连接诊断，迟到输出或关闭失败也不会恢复诊断；无凭据且从未注入秘密的连接仍保留单连接最多 8 KiB 的诊断。
 
@@ -503,3 +525,4 @@ version 是配置内容摘要的数值编码，credentialVersion 是凭据内容
 | 50924 | 404 | `MCP_OAUTH_FLOW_NOT_FOUND` | MCP OAuth 授权会话不存在或已过期 |
 | 50925 | 409 | `MCP_OAUTH_FLOW_CONFLICT` | MCP OAuth 授权会话状态冲突 |
 | 50926 | 400 | `MCP_OAUTH_CALLBACK_INVALID` | MCP OAuth 回调地址无效或与当前授权会话不匹配 |
+| 50927 | 500 | `MCP_RESULT_DELIVERY_FAILED` | 远端已返回，本地未保存结果文件 |

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  buildKeikoSessionKey, DEFAULT_AGENT_LIMITS, SKILL_RULES_VERSION, type AgentConfig, type ImageAttachment, type Run,
+  ATTACHMENT_DOCUMENT_TOOL_NAME, buildKeikoSessionKey, DEFAULT_AGENT_LIMITS, SKILL_RULES_VERSION,
+  type AgentConfig, type ChatAttachment, type ImageAttachment, type Run,
   type RunAccessPolicySnapshot, type RunExecutionConfig, type Session, type SessionInputRecord, type SkillCatalogPort, type SkillCatalogSnapshot, type SkillLoadedEventData,
 } from '@keiko/protocol'
 import { PiTaskRuntime } from '../src/task-runtime.js'
@@ -13,8 +14,8 @@ const commandSpans = [{ start: 3, end: 8 }, { start: 12, end: 20 }, { start: 24,
 const references = [{ id: 'ref-1', content: '引用一次' }]
 const execution = { version: 1, baseSessionKey: sessionKey, runtimeKey: sessionKey, origin: { kind: 'local' } } as const
 
-function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 B' }, explicitOnly = true, supportsTools = true) {
-  const session = { id: 's', agentId: 'main', sessionKey, projectId: null, modelId: 'model', mode: 'normal' } as Session
+function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 B' }, explicitOnly = true, supportsTools = true, executionMode: 'host' | 'sandbox' = 'host') {
+  const session = { id: 's', agentId: 'main', sessionKey, projectId: null, modelId: 'model', mode: 'normal', executionMode } as Session
   const run: Run = { id: 'r', sessionId: session.id, agentId: session.agentId, status: 'running', modelTurns: 0, input, commandSpans,
     references, execution, createdAt: timestamp, updatedAt: timestamp, result: null, errorReason: null }
   const snapshot: SkillCatalogSnapshot = { version: 1, rulesVersion: SKILL_RULES_VERSION, catalogDigest: 'catalog', diagnostics: [],
@@ -27,6 +28,8 @@ function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 
   const readInput = vi.fn(async () => ({ data: 'AA==', mimeType: 'image/png' }))
   const image = { kind: 'image', id: 'img_00000000-0000-4000-8000-000000000001', mimeType: 'image/png' } as ImageAttachment
   let queued: Partial<SessionInputRecord> = { input, commandSpans, references, attachmentIds: [image.id] }
+  let attachments: ChatAttachment[] = [image]
+  const resolve = vi.fn(async () => attachments)
   const inputs = {
     claimSteer: vi.fn(async (_runId: string, inputRef: string) => ({ inputRef, record: queued })),
     release: vi.fn(async () => undefined), get: vi.fn(async () => queued),
@@ -37,11 +40,13 @@ function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 
     saveMessageAtomic: vi.fn(async () => undefined) }
   type RuntimeArgs = ConstructorParameters<typeof PiTaskRuntime>
   const runtime = new PiTaskRuntime(store as unknown as RuntimeArgs[0], {
-    get: (name: string) => name === 'attachment_read' ? {} : undefined, snapshotExtensions: async () => [], getVersions: () => ({}), getNames: () => [],
+    get: (name: string) => ['attachment_read', ATTACHMENT_DOCUMENT_TOOL_NAME].includes(name) ? {} : undefined,
+    hasSessionFileReader: () => false,
+    snapshotExtensions: async () => [], getVersions: () => ({}), getNames: () => [],
   } as unknown as RuntimeArgs[1], { getExcludedRoots: () => [] } as unknown as RuntimeArgs[2], {} as RuntimeArgs[3],
   {} as RuntimeArgs[4], { hasModel: () => true, getModelConfigFingerprint: () => 'model-fingerprint', getContextWindow: () => 2048,
     resolve: async () => ({ supportsTools, model: { id: 'model', reasoning: false, input: ['text'] } }) } as unknown as RuntimeArgs[5], undefined,
-  { inputs, additionalTools: () => ['attachment_read'], attachments: { resolve: async () => [image], readInput } } as unknown as RuntimeArgs[7],
+  { inputs, sandboxCapabilities: { assertAvailable: vi.fn() }, attachments: { resolve, readInput } } as unknown as RuntimeArgs[7],
   { prepare, readEntry, resolve: async () => [], emptySnapshot: () => ({ ...snapshot, entries: [] }) } as unknown as RuntimeArgs[8])
   const internals = runtime as unknown as {
     prepareConfigurationSnapshot: (run: Run, session: Session, agent: AgentConfig, limits: RunExecutionConfig['limits'],
@@ -58,13 +63,14 @@ function harness(contents: Record<string, string> = { a: '入口 A', b: '入口 
     session: { isStreaming: true, model: { input: ['text', 'image'] }, sessionManager: { getBranch }, sendCustomMessage } }
   internals.active.set(run.id, active)
   const configure = async (source: Run = run) => {
-    const candidate = await internals.prepareConfigurationSnapshot(source, session, { id: 'main', modelId: 'model' } as AgentConfig,
+    const candidate = await internals.prepareConfigurationSnapshot(source, session, { id: 'main', modelId: 'model', executionMode } as AgentConfig,
       DEFAULT_AGENT_LIMITS, new AbortController(), { revision: 1, policy: { version: 1, mode: 'auto', rulesVersion: '1' } })
     internals.executionConfigurations.set(run.id, candidate)
     return candidate.config
   }
   return { runtime, internals, run, snapshot, configure, prepare, readEntry, store, inputs, readInput, getBranch,
-    image, active, sendCustomMessage, setQueued: (record: Partial<SessionInputRecord>) => { queued = { ...queued, ...record } } }
+    image, active, sendCustomMessage, resolve, setAttachments: (items: ChatAttachment[]) => { attachments = items },
+    setQueued: (record: Partial<SessionInputRecord>) => { queued = { ...queued, ...record } } }
 }
 
 const block = (name: string, body: string) => `<keiko-skill name="${name}" source="builtin" bundle="bundle-${name}" base="/bundle/${name}">\n${body}\n</keiko-skill>`
@@ -109,6 +115,30 @@ describe('任务执行的行内命令', () => {
     const noTools = harness({}, true, false)
     await expect(noTools.configure(task)).rejects.toMatchObject({ code: 'ATTACHMENT_READ_UNAVAILABLE' })
     expect((await noTools.configure({ ...task, input: '仅文字', attachments: [] })).resourceAccess.enabledTools).not.toContain('attachment_read')
+  })
+
+  it.each(['host', 'sandbox'] as const)('%s 首次和引导只需共用文档工具，不依赖 Python 或视觉', async (mode) => {
+    const doc = { id: 'fil_' + crypto.randomUUID(), kind: 'file', documentFormat: 'pdf', mimeType: 'application/pdf',
+      fileName: '资料.pdf', byteSize: 1024, sha256: 'a'.repeat(64) } as const
+    const h = harness({}, true, true, mode)
+    const task = { ...h.run, input: '', commandSpans: undefined, references: [], attachments: [doc] }
+    const config = await h.configure(task)
+    expect(config.resourceAccess.enabledTools).toContain(ATTACHMENT_DOCUMENT_TOOL_NAME)
+    expect(config.resourceAccess.enabledTools).not.toContain('sandbox_python')
+    expect(await h.internals.resolvePromptInput(task)).toContain(doc.id)
+    h.setAttachments([doc])
+    h.setQueued({ input: '', revision: 3, attachmentIds: [doc.id], commandSpans: [], references: [] })
+    await h.runtime.steer(h.run.id, '7', 2)
+    expect(h.resolve).toHaveBeenCalledExactlyOnceWith(h.run.sessionId, [doc.id], true,
+      { kind: 'queued', inputRef: '7', revision: 3, steerRunId: h.run.id })
+    expect(h.sendCustomMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ content: [
+      { type: 'text', text: expect.stringContaining(ATTACHMENT_DOCUMENT_TOOL_NAME) },
+    ] }), { deliverAs: 'steer' })
+    config.resourceAccess.toolPolicy[ATTACHMENT_DOCUMENT_TOOL_NAME] = 'deny'
+    await expect(h.runtime.steer(h.run.id, '8', 2)).rejects.toMatchObject({ code: 'ATTACHMENT_READ_UNAVAILABLE' })
+    expect(h.inputs.release).toHaveBeenCalledExactlyOnceWith(h.run.id, '8', 'ATTACHMENT_READ_UNAVAILABLE')
+    const withoutTools = harness({}, true, false, mode)
+    await expect(withoutTools.configure(task)).rejects.toMatchObject({ code: 'ATTACHMENT_READ_UNAVAILABLE' })
   })
 
   it('首轮给出技能读取与公开进度指引，但不预读未显式选择的技能', async () => {

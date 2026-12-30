@@ -1,11 +1,11 @@
-import { CHAT_ATTACHMENT_LIMITS, SANDBOX_CHAT_ATTACHMENT_LIMITS, sandboxChatFilePath, type ChatAttachment, type FileAttachment } from '@keiko/protocol/domain'
+import { CHAT_ATTACHMENT_LIMITS, CHAT_DOCUMENT_ATTACHMENT_LIMITS, SANDBOX_CHAT_ATTACHMENT_LIMITS, sandboxChatFilePath, type ChatAttachment, type FileAttachment } from '@keiko/protocol/domain'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { MessageAttachments, SessionFileCards } from '../src/features/conversation/MessageAttachments.js'
 import { toSessionFileMentions } from '../src/features/conversation/useFileMentions.js'
 import { getNewSessionDraftKey, promptDraftStore } from '../src/models/conversation/prompt-draft-store.js'
-import { draftAttachmentErrors, inspectDraftAttachment, uploadChatAttachments, type LocalConversationAttachment } from '../src/models/conversation/chat-attachments.js'
+import { attachmentFormatHint, draftAttachmentErrors, inspectDraftAttachment, uploadChatAttachments, type LocalConversationAttachment } from '../src/models/conversation/chat-attachments.js'
 
 vi.mock('../src/models/gateway/api.js', () => ({ gatewayClient: {}, getGatewayInstanceId: () => undefined }))
 
@@ -26,6 +26,21 @@ describe('Web 有序草稿与回执', () => {
     expect(draftAttachmentErrors(items, CHAT_ATTACHMENT_LIMITS, null, '无视觉')).toEqual([null, '无视觉', null])
     expect(draftAttachmentErrors(items, CHAT_ATTACHMENT_LIMITS, '请升级', null)).toEqual(['请升级', null, '请升级'])
     expect((await inspectDraftAttachment({ ...xml, file: new File(['%PDF-1'], 'a.xml') }, CHAT_ATTACHMENT_LIMITS)).error).toContain('PDF')
+  })
+
+  it.each(['host', 'sandbox'] as const)('%s 按新版 Gateway 能力只预检支持的候选，不根据后缀或 MIME 判定，也不上传', async (mode) => {
+    const inspect = (payload: BlobPart, name: string) => inspectDraftAttachment({ id: 'local', kind: 'file', checking: true,
+      file: new File([payload], name, { type: 'application/octet-stream' }) }, CHAT_DOCUMENT_ATTACHMENT_LIMITS, mode)
+    expect(attachmentFormatHint(CHAT_DOCUMENT_ATTACHMENT_LIMITS)).toContain('PDF · .xlsx · .xls · 单个最多 10 MiB')
+    expect(attachmentFormatHint(CHAT_ATTACHMENT_LIMITS)).not.toContain('PDF')
+    for (const payload of ['%PDF-1.4\n', Uint8Array.of(0x50, 0x4b, 3, 4), Uint8Array.of(0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1)]) {
+      const candidate = await inspect(payload, '附件.bin')
+      expect(candidate).toMatchObject({ kind: 'file', checking: false })
+      expect(candidate).not.toHaveProperty('error')
+      expect(candidate).not.toHaveProperty('uploaded')
+    }
+    expect(await inspect(Uint8Array.of(0, 255), '伪装资料.xlsx')).toHaveProperty('error')
+    expect(await inspect('', '空文档.pdf')).toHaveProperty('error')
   })
 
   it('逆序完成、部分失败和同会话重试保持原序，仅缺项重传，另一会话不复用回执', async () => {
@@ -65,7 +80,7 @@ describe('Web 有序草稿与回执', () => {
     } finally { drafts.clearDrafts() }
   })
 
-  it('沙盒草稿可添加原始二进制而不用提前上传，同名资料按实际路径区分且不串到其他智能体', async () => {
+  it('连接旧沙盒 Gateway 保持旧附件能力，不提前上传；同名资料按服务端路径区分', async () => {
     const item = { id: 'file', file: new File([Uint8Array.of(0x50, 0x4b, 3, 4, 0xff)], '2026.XLSX'), kind: 'file' as const, checking: true }
     expect((await inspectDraftAttachment(item, CHAT_ATTACHMENT_LIMITS)).error).toContain('Excel')
     const data = await inspectDraftAttachment(item, SANDBOX_CHAT_ATTACHMENT_LIMITS, 'sandbox')

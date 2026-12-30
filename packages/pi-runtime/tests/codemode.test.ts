@@ -158,6 +158,41 @@ describe('Code Mode Pi integration', () => {
     } finally { await rm(cwd, { recursive: true, force: true }) }
   })
 
+  it('Pi 子调用只对声明 outputSchema 且实际提供结构化值的结果交付对象', async () => {
+    const mock = createMockExtensionApi()
+    createManagedCodemodeExtension((definition) => definition)(mock.api)
+    const schema = Type.Object({})
+    const fileRef = { kind: 'file', version: 1, path: 'session-file:/fil_01234567-89ab-4cde-8f01-23456789abcd', byteSize: 200_000 }
+    const executeTool = vi.fn(async (_name: string, args: { mode: string }) => ({
+      toolCall: { id: `child-${args.mode}` },
+      isError: args.mode === 'error',
+      result: {
+        content: [{ type: 'text', text: args.mode === 'error' ? 'remote error' : JSON.stringify({ fileRef }) }],
+        ...(args.mode === 'large' ? { structuredContent: { fileRef } } : {}),
+      },
+    }))
+    const context = {
+      tools: [
+        { name: 'mcp__demo__inspect', description: 'Read fixture', exposure: 'codemode',
+          parameters: schema, outputSchema: Type.Union([Type.String(), Type.Object({ fileRef: Type.Object({ path: Type.String() }) })]) },
+        { name: 'read', description: 'Read a file', parameters: schema, outputSchema: Type.String() },
+      ],
+      sessionManager: { getBranch: () => [] }, executeTool,
+    } as unknown as ExtensionToolContext
+    const result = await mock.getRegistered()!.execute('probe', { code: `
+      const large = await tools.mcp__demo__inspect({ mode: 'large' });
+      const small = await tools.mcp__demo__inspect({ mode: 'small' });
+      try { await tools.mcp__demo__inspect({ mode: 'error' }); } catch (e) { text(e.message); }
+      const readback = await tools.read({ mode: 'read', path: large.fileRef.path });
+      text([large.fileRef.path, typeof small, typeof readback].join('|'));
+    ` }, undefined, undefined, context)
+    expect(result.isError).not.toBe(true)
+    const output = result.content.flatMap((block) => block.type === 'text' ? [block.text] : []).join('\n')
+    expect(output).toContain(`${fileRef.path}|string|string`)
+    expect(output).toContain('remote error')
+    expect(executeTool).toHaveBeenLastCalledWith('read', { mode: 'read', path: fileRef.path }, expect.anything())
+  })
+
   it('projects codemodeOnly flag in mcp_search output only for non-declarable MCP tools', async () => {
     const catalog: ToolCatalogPort = {
       search: async () => [

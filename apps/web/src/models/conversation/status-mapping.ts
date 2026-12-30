@@ -312,6 +312,9 @@ export function formatErrorCode(errorCode?: string | null): {
   if (errorCode === 'SANDBOX_QUOTA_EXCEEDED') {
     return { title: '沙盒文件超过单次限制', detail: '单件最多 50 MiB；每次 Python 执行最多交付 20 件，合计不超过 100 MiB。', isUnknownOutcome: false }
   }
+  if (errorCode === 'MCP_RESULT_DELIVERY_FAILED') {
+    return { title: 'MCP 结果文件未保存', detail: '远端已返回结果，本地未保存文件。未自动重新调用远端。', isUnknownOutcome: false }
+  }
   if (errorCode === 'SANDBOX_FILE_DELIVERY_FAILED') {
     return { title: '沙盒文件交付失败', detail: '数据或报告文件未能提交至会话存储区，未自动重放远端调用。', isUnknownOutcome: false }
   }

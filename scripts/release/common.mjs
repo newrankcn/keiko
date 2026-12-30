@@ -270,8 +270,13 @@ export async function checkArchive(file, pkg, version, registry, releaseNotes) {
     // 内置指南与代码一同交付；只核对归档成员，不执行应用或 Skill。
     const { stdout: members } = await run('tar', ['-tf', file], { capture: true });
     const paths = new Set(members.split(/\r?\n/));
-    for (const resource of ['dist/cli.js', 'dist/index.js', 'dist/web/index.html', 'dist/update-worker.mjs']) {
-      if (!paths.has(`package/${resource}`)) throw new Error(`keiko 归档缺少运行入口：${resource}`);
+    const resources = ['dist/cli.js', 'dist/index.js', 'dist/web/index.html', 'dist/update-worker.mjs'];
+    // 旧冻结业务归档没有文档入口，仍可装配；含入口的新版必须同时交付独立解析器与许可。
+    if (paths.has('package/dist/infrastructure/attachment-document-reader.js')) {
+      resources.push('dist/attachment-document-worker.mjs', 'dist/attachment-document-NOTICES.md');
+    }
+    for (const resource of resources) {
+      if (!paths.has(`package/${resource}`)) throw new Error(`keiko 归档缺少运行资源：${resource}`);
     }
     for (const resource of ['SKILL.md', 'references/profile.md', 'references/memory.md', 'references/configuration.md']) {
       if (!paths.has(`package/skills/keiko-guide/${resource}`)) throw new Error(`keiko 归档缺少内置指南资源：${resource}`);

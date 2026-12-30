@@ -614,6 +614,8 @@ operation.progress 记录实际进入阶段与开始时间，不推算下载量�
 }
 ```
 
+`effectiveLimits.mcpFileDeliveryThresholdBytes` 仅为旧客户端保留，不再参与 MCP 转存判定。新版按本次 Run 的工具输出预算判定。
+
 ## HTTP 数字错误码对照
 
 文中的大写标识用于描述内部语义，HTTP 外层 `code` 返回下列数字。通用请求错误、未知异常及全部固定编号见[完整字典](./errors.md)。查询到的任务、工具或扩展对象自身的失败原因仍保留字符串。

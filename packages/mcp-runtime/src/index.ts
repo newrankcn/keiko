@@ -30,13 +30,15 @@ import type {
   McpToolHandle,
   McpToolSearchResult,
   PreparedMcpCall,
-  SandboxFileStagingPort,
+  McpResultFileStagingPort,
+  SessionFileDelivery,
   ToolCatalogPort,
   ToolContext,
 } from '@keiko/protocol'
 import {
   DEFAULT_MCP_CATALOG_LIMITS,
-  DEFAULT_SANDBOX_MCP_FILE_DELIVERY_THRESHOLD_BYTES,
+  FILE_ATTACHMENT_LIMITS,
+  createSessionFileRef,
   deriveMcpToolVersion,
   containsSecretValue as containsSecret,
   redactSecretText as redactSecrets,
@@ -99,10 +101,8 @@ export interface McpRuntimeOptions {
   assertSchemaSupported?: (schema: Record<string, unknown>) => void
   /** 接收单连接最多 8 KiB 的 stdio stderr；有连接凭据或注入过秘密的连接不投递诊断。 */
   onDiagnostic?: (serverId: string, message: string) => void
-  /** 沙盒大结构化结果暂存端口；仅在沙盒 Run 返回大 structuredContent 时使用。 */
-  sandboxFileStaging?: SandboxFileStagingPort
-  /** 读取当前生效的沙盒 MCP 文件交付字节阈值；默认 16 KiB。 */
-  getSandboxFileDeliveryThresholdBytes?: () => number
+  /** 本地会话的受管文件暂存端口；仅在当前 Run 可读回时使用。 */
+  resultFileStaging?: McpResultFileStagingPort
 }
 
 /** Pi MCP 客户端的业务适配器；保留审批前后校验、Run 快照、OAuth 自动续期与调用落库边界。 */
@@ -113,8 +113,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
   private readonly requestTimeoutMs: number
   private readonly assertSchemaSupported?: (schema: Record<string, unknown>) => void
   private readonly onDiagnostic?: (serverId: string, message: string) => void
-  private readonly sandboxFileStaging?: SandboxFileStagingPort
-  private readonly getSandboxFileDeliveryThresholdBytes?: () => number
+  private readonly resultFileStaging?: McpResultFileStagingPort
   private readonly oauth?: McpOAuthController
   private readonly connections = new Map<string, ConnectionGeneration>()
   private readonly transientConnections = new Map<string, Set<ConnectionGeneration>>()
@@ -133,8 +132,7 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
     this.assertSchemaSupported = options.assertSchemaSupported
     this.onDiagnostic = options.onDiagnostic
-    this.sandboxFileStaging = options.sandboxFileStaging
-    this.getSandboxFileDeliveryThresholdBytes = options.getSandboxFileDeliveryThresholdBytes
+    this.resultFileStaging = options.resultFileStaging
     if (options.oauthStore) {
       this.oauth = new McpOAuthController({
         store: options.oauthStore,
@@ -524,12 +522,19 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
           await this.releaseConnection(descriptor.serverId, expectedFingerprint, connection!)
           release()
         },
-        dispatch: async (outputSecrets: readonly string[] = []): Promise<McpExecutionResult> => {
+        dispatch: async (outputSecrets: readonly string[] = [], onFileDelivery?: () => void): Promise<McpExecutionResult> => {
           if (!owned) throw runtimeError('MCP_SERVER_UNAVAILABLE', 'Prepared MCP call was already released')
           owned = false
-          const preDispatchSecrets = await this.collectSecrets(descriptor.serverId, staticValues, oauthClientSecret, [...secrets, ...outputSecrets])
-          if (outputSecrets.length > 0) connection!.suppressDiagnostics?.()
+          let released = false
+          const finishConnection = async () => {
+            if (released) return
+            released = true
+            try { await this.releaseConnection(descriptor.serverId, expectedFingerprint, connection!) }
+            finally { release() }
+          }
           try {
+            const preDispatchSecrets = await this.collectSecrets(descriptor.serverId, staticValues, oauthClientSecret, [...secrets, ...outputSecrets])
+            if (outputSecrets.length > 0) connection!.suppressDiagnostics?.()
             try {
               // 审批已在 running 提交前完成；此处只复核物理依赖，不追溯已开始的调用。
               await this.validateForCall(snapshot, descriptor.canonicalName)
@@ -652,83 +657,53 @@ export class McpRuntime implements ToolCatalogPort, McpSnapshotProvider {
             }
             this.oauth?.clearChallenge(descriptor.serverId)
             const resultSecrets = await this.collectSecrets(descriptor.serverId, staticValues, oauthClientSecret, preDispatchSecrets)
-            if (
-              context.runConfig?.executionMode === 'sandbox' &&
-              !response.isError &&
-              response.structuredContent !== undefined &&
-              this.sandboxFileStaging &&
-              context.agentId &&
-              context.sessionId &&
-              context.runId
-            ) {
-              const redactedStructured = redactStructuredSecrets(response.structuredContent, resultSecrets)
-              const serializedBytes = Buffer.byteLength(JSON.stringify(redactedStructured) ?? 'null', 'utf8')
-              const thresholdBytes = this.getSandboxFileDeliveryThresholdBytes?.()
-                ?? DEFAULT_SANDBOX_MCP_FILE_DELIVERY_THRESHOLD_BYTES
-              if (serializedBytes >= thresholdBytes) {
-                try {
-                  const staged = await this.sandboxFileStaging.stageMcpStructuredResult({
-                    agentId: context.agentId,
-                    sessionId: context.sessionId,
-                    runId: context.runId,
-                    toolCallId: context.toolCallId,
-                    serverId: descriptor.serverId,
-                    toolName: descriptor.name,
-                    value: redactedStructured,
-                  })
-                  const projectionText = JSON.stringify({
-                    deliveredAsFile: true,
-                    fileId: staged.fileId,
-                    fileName: staged.fileName,
-                    virtualPath: staged.virtualPath,
-                    mimeType: staged.mimeType,
-                    byteSize: staged.byteSize,
-                    ...(staged.summary ? { summary: staged.summary } : {}),
-                    note: 'Full structured dataset was saved as a read-only session file. Use sandbox_python to read it from virtualPath.',
-                  }, null, 2)
-                  return {
-                    result: {
-                      toolCallId: context.toolCallId,
-                      status: 'succeeded',
-                      output: projectionText,
-                      isTruncated: false,
-                      durationMs: 0,
-                    },
-                    content: [{ type: 'text' as const, text: projectionText }],
-                    dispatched: true,
-                    stagedFiles: [staged],
-                  }
-                } catch (stageError) {
-                  const message = sanitizeMessage(
-                    stageError instanceof Error ? stageError.message : String(stageError),
-                    resultSecrets,
-                  )
-                  const code = (stageError as { code?: string } | null)?.code
-                  return failedExecution(
-                    context.toolCallId,
-                    `MCP 调用已返回结果，但沙盒文件暂存失败：${message}`,
-                    code === 'ATTACHMENT_STORAGE_FULL' || code === 'SANDBOX_QUOTA_EXCEEDED' ? code : 'SANDBOX_FILE_DELIVERY_FAILED',
-                    true,
-                  )
-                }
+            const projection = prepareResultProjection(response, resultSecrets)
+            const staging = this.resultFileStaging
+            if (staging && context.mcpResultFileDelivery && context.runConfig?.execution.origin.kind === 'local' &&
+                context.agentId && context.sessionId && context.runId && !response.isError && projection.structured &&
+                Buffer.byteLength(projection.structured.safeCompact) > context.maxOutputBytes) {
+              const session = { id: context.sessionId, agentId: context.agentId }
+              const executionMode = context.runConfig.executionMode ?? 'host'
+              let stagedId: string | undefined
+              onFileDelivery?.()
+              try {
+                // 卸下可能等待远端的连接清理，再落盘；取消不能使已创建的暂存句柄丢在网络等待中。
+                await finishConnection()
+                context.signal.throwIfAborted()
+                const { jsonText, companions } = prepareResultFile(projection, resultSecrets)
+                const byteSize = Buffer.byteLength(jsonText)
+                const templateId = 'fil_00000000-0000-0000-0000-000000000000'
+                const template: SessionFileDelivery = { fileRef: createSessionFileRef(templateId, byteSize),
+                  ...(executionMode === 'sandbox' ? { virtualPath: `/inputs/${templateId}.json` } : {}) }
+                // 引用比最小可推进的读回页面更长，故此门禁同时保证分页的最小预算。
+                if (Buffer.byteLength(JSON.stringify(template)) > context.maxOutputBytes) throw new Error('File reference exceeds output budget')
+                context.signal.throwIfAborted()
+                const staged = await staging.stageMcpStructuredResult({
+                  agentId: context.agentId, sessionId: context.sessionId, runId: context.runId, toolCallId: context.toolCallId,
+                  executionMode, serverId: descriptor.serverId, toolName: descriptor.name, jsonText, signal: context.signal,
+                })
+                stagedId = staged.fileId
+                context.signal.throwIfAborted()
+                if (staged.byteSize !== byteSize) throw new Error('Staged file size changed')
+                const delivery: SessionFileDelivery = { fileRef: createSessionFileRef(staged.fileId, staged.byteSize),
+                  ...(executionMode === 'sandbox' ? { virtualPath: staged.virtualPath } : {}) }
+                return projectFileDelivery(context.toolCallId, delivery, companions, context.maxOutputBytes,
+                  resultSecrets, outputSecrets.length > 0, staged)
+              } catch (error) {
+                if (stagedId) await staging.discardStagedFiles(session, [stagedId]).catch(() => undefined)
+                const code = (error as { code?: string } | null)?.code
+                const cancelled = context.signal.aborted && context.signal.reason !== 'tool-timeout' && context.signal.reason !== 'shutdown'
+                return failedExecution(context.toolCallId, 'MCP 调用已返回，本地未保存结果文件。',
+                  cancelled ? 'TOOL_CANCELLED' : code === 'ATTACHMENT_STORAGE_FULL' ? code : 'MCP_RESULT_DELIVERY_FAILED', true)
               }
             }
             return {
-              ...projectResult(
-                context.toolCallId,
-                response,
-                context.maxOutputBytes,
-                resultSecrets,
-                outputSecrets.length > 0,
-              ),
+              ...projectResult(context.toolCallId, response.isError === true, projection.items, context.maxOutputBytes,
+                resultSecrets, outputSecrets.length > 0),
               dispatched: true,
             }
           } finally {
-            try {
-              await this.releaseConnection(descriptor.serverId, expectedFingerprint, connection!)
-            } finally {
-              release()
-            }
+            if (!released) await finishConnection()
           }
         },
       }
@@ -1486,18 +1461,15 @@ export function fingerprintMcpServerConfig(
 }
 
 /** 将 Pi MCP 结果脱敏并限制大小；文本与图片供模型消费，不支持的内容返回稳定错误。 */
-function projectResult(
-  toolCallId: string,
-  response: Awaited<ReturnType<McpClient['callTool']>>,
-  maxOutputBytes: number,
-  secrets: readonly string[],
-  suppressImages: boolean,
-): Pick<McpExecutionResult, 'result' | 'content'> {
+type ResultItem = NonNullable<McpExecutionResult['content']>[number]
+
+/** 先校验完整形态，再对直返与落盘共用的结果块联合脱敏；图片不打断跨块匹配。 */
+function prepareResultProjection(response: Awaited<ReturnType<McpClient['callTool']>>, secrets: readonly string[]) {
   if ('toolResult' in response) throw runtimeError('MCP_RESULT_UNSUPPORTED', 'Task-based MCP tool results are not supported')
   if (response.isError !== undefined && typeof response.isError !== 'boolean') {
     throw runtimeError('MCP_PROTOCOL_ERROR', 'MCP result isError must be a boolean')
   }
-  const items: NonNullable<McpExecutionResult['content']>[number][] = []
+  const items: ResultItem[] = []
   for (const item of response.content) {
     if (!item || typeof item !== 'object') {
       throw runtimeError('MCP_RESULT_UNSUPPORTED', 'MCP result content must be an object')
@@ -1514,13 +1486,97 @@ function projectResult(
       throw runtimeError('MCP_RESULT_UNSUPPORTED', `Unsupported MCP result content: ${redactSecrets(String(item.type), secrets)}`)
     }
   }
-  // Pi 接受任意 JSON structuredContent；null、false 和 0 也必须进入文本投影。
-  if (response.structuredContent !== undefined) {
-    items.push({ type: 'text', text: stableStringify(redactStructuredSecrets(response.structuredContent, secrets)) })
-  }
-  // 图片和其占位符不打断秘密匹配；先跨所有文本块脱敏，再按原始顺序投影与截断。
-  const safeTextParts = redactSecretTextParts(items.flatMap((item) => item.type === 'text' ? [item.text] : []), secrets)
+  // Pi 允许 JSON 原始值；不能用真值判断省略 null、false 或 0。
+  const original = response.structuredContent
+  const shape = { collision: false, entries: 0, depth: 0 }
+  const value = original === undefined ? undefined : redactStructuredSecrets(original, secrets, shape)
+  const compact = value === undefined ? undefined : stableStringify(value)
+  if (compact !== undefined) items.push({ type: 'text', text: compact })
+  const originalText = items.flatMap((item) => item.type === 'text' ? [item.text] : [])
+  const safeText = redactSecretTextParts(originalText, secrets)
   let textIndex = 0
+  return {
+    items: items.map((item): ResultItem => item.type === 'text' ? { type: 'text', text: safeText[textIndex++]! } : item),
+    originalText,
+    safeText,
+    structured: compact === undefined ? undefined : { original, value, compact, safeCompact: safeText.at(-1)!, ...shape },
+  }
+}
+
+/** 只写可证实未破坏 JSON 结构的安全树；原始文本镜像在联合脱敏后才从交付投影去除。 */
+function prepareResultFile(projection: ReturnType<typeof prepareResultProjection>, secrets: readonly string[]) {
+  const { structured, originalText, safeText, items } = projection
+  const { original, value, compact, safeCompact, collision, entries, depth } = structured!
+  if (collision || compact !== safeCompact || containsSecret(compact, secrets) || Buffer.byteLength(compact) > FILE_ATTACHMENT_LIMITS.maxFileBytes) {
+    throw new Error('Cannot save an unambiguous redacted JSON result')
+  }
+  const originalCompact = secrets.length ? stableStringify(original) : compact
+  if (originalCompact !== compact) {
+    // 树内替换不能掩盖此前跨伴随块与 JSON 的命中；无法一致投影时不写文件。
+    const rawText = redactSecretTextParts([...originalText.slice(0, -1), originalCompact], secrets)
+    if (rawText.at(-1) !== redactSecrets(originalCompact, secrets) || rawText.slice(0, -1).some((text, index) => text !== safeText[index])) {
+      throw new Error('Cannot safely preserve JSON after cross-block redaction')
+    }
+  }
+  let textIndex = 0
+  const companions = items.slice(0, -1).filter((item) => {
+    if (item.type !== 'text') return true
+    const text = originalText[textIndex++]!
+    // 一次传输的字节数已受限；仅比较完整 JSON 文本块，独立说明不受影响。
+    try { return stableStringify(JSON.parse(text)) !== originalCompact } catch { return true }
+  })
+  let jsonText = compact
+  // 每个元素的缩进及换行开销在序列化前保守估计；放不下则保持紧凑串。
+  if (Buffer.byteLength(compact) + entries * (4 * depth + 8) <= FILE_ATTACHMENT_LIMITS.maxFileBytes) {
+    const pretty = JSON.stringify(value, null, 2)
+    if (!containsSecret(pretty, secrets)) jsonText = pretty
+  }
+  return { jsonText, companions }
+}
+
+/** 引用整体预留预算；伴随文字按 JSON 转义后的字节数截取，允许的图片只填剩余空间。 */
+function projectFileDelivery(toolCallId: string, delivery: SessionFileDelivery, companions: readonly ResultItem[], maxBytes: number,
+  secrets: readonly string[], suppressImages: boolean, staged: NonNullable<McpExecutionResult['stagedFiles']>[number]): McpExecutionResult {
+  const base = JSON.stringify(delivery)
+  if (Buffer.byteLength(base) > maxBytes) throw new Error('File reference exceeds output budget')
+  const textParts: string[] = []
+  const images: Extract<ResultItem, { type: 'image' }>[] = []
+  for (const item of companions) {
+    if (item.type === 'text') textParts.push(item.text)
+    else if (suppressImages || containsSecret(item.mimeType, secrets) || containsSecret(item.data, secrets)) textParts.push('[REDACTED]')
+    else images.push(item)
+  }
+  const text = textParts.filter(Boolean).join('\n')
+  const source = Buffer.from(text)
+  let low = 0
+  let high = Math.min(source.length, maxBytes - Buffer.byteLength(base))
+  let output = base
+  let included = 0
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2)
+    let end = middle
+    while (end > 0 && (source[end]! & 0xc0) === 0x80) end--
+    const candidate = end ? JSON.stringify({ ...delivery, text: source.subarray(0, end).toString('utf8') }) : base
+    if (Buffer.byteLength(candidate) <= maxBytes) {
+      output = candidate
+      included = end
+      low = middle + 1
+    } else high = middle - 1
+  }
+  let remaining = maxBytes - Buffer.byteLength(output)
+  let isTruncated = included < source.length
+  const content: ResultItem[] = [{ type: 'text', text: output }]
+  for (const image of images) {
+    const bytes = Buffer.byteLength(image.data) + Buffer.byteLength(image.mimeType)
+    if (bytes <= remaining) { content.push(image); remaining -= bytes }
+    else isTruncated = true
+  }
+  return { result: { toolCallId, status: 'succeeded', output, isTruncated, durationMs: 0 },
+    content, dispatched: true, stagedFiles: [staged] }
+}
+
+function projectResult(toolCallId: string, isError: boolean, items: readonly ResultItem[], maxOutputBytes: number,
+  secrets: readonly string[], suppressImages: boolean): Pick<McpExecutionResult, 'result' | 'content'> {
   const output: string[] = []
   const content: NonNullable<McpExecutionResult['content']>[number][] = []
   let remainingContentBytes = maxOutputBytes
@@ -1535,9 +1591,8 @@ function projectResult(
 
   for (const item of items) {
     if (item.type === 'text') {
-      const text = safeTextParts[textIndex++]!
-      output.push(text)
-      appendTextContent(text)
+      output.push(item.text)
+      appendTextContent(item.text)
     } else if (item.type === 'image') {
       const safeMimeType = redactSecrets(item.mimeType, secrets)
       const placeholder = `[image:${safeMimeType}]`
@@ -1557,9 +1612,9 @@ function projectResult(
   return {
     result: {
       toolCallId,
-      status: response.isError ? 'failed' : 'succeeded',
+      status: isError ? 'failed' : 'succeeded',
       output: projection.value,
-      ...(response.isError ? { errorCode: 'MCP_TOOL_ERROR' } : {}),
+      ...(isError ? { errorCode: 'MCP_TOOL_ERROR' } : {}),
       isTruncated: isTruncated || projection.truncated,
       durationMs: 0,
     },
@@ -1907,14 +1962,24 @@ function sanitizeMessage(message: string, secrets: readonly string[]): string {
   return truncateUtf8(sanitized, 2 * 1024).value
 }
 
-function redactStructuredSecrets(value: unknown, secrets: readonly string[]): unknown {
+function redactStructuredSecrets(value: unknown, secrets: readonly string[], shape: { collision: boolean; entries: number; depth: number }, depth = 0): unknown {
+  if (depth > 128) throw runtimeError('MCP_RESULT_UNSUPPORTED', 'MCP structured result is too deeply nested')
+  shape.depth = Math.max(shape.depth, depth)
   if (typeof value === 'string') return redactSecrets(value, secrets)
-  if (Array.isArray(value)) return value.map((item) => redactStructuredSecrets(item, secrets))
+  if (Array.isArray(value)) {
+    shape.entries += value.length
+    return value.map((item) => redactStructuredSecrets(item, secrets, shape, depth + 1))
+  }
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [
-      redactSecrets(key, secrets),
-      redactStructuredSecrets(item, secrets),
-    ]))
+    const keys = new Set<string>()
+    const entries = Object.entries(value).map(([key, item]) => {
+      const safeKey = redactSecrets(key, secrets)
+      if (keys.has(safeKey)) shape.collision = true
+      keys.add(safeKey)
+      return [safeKey, redactStructuredSecrets(item, secrets, shape, depth + 1)] as const
+    })
+    shape.entries += entries.length
+    return Object.fromEntries(entries)
   }
   return value
 }

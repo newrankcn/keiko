@@ -42,7 +42,7 @@ export function isAllowedServiceExternal(specifier, externals = SERVICE_EXTERNAL
  * 将已核验的完整服务生产树打包为精简运行布局：
  * 1. 使用仓库锁定的 esbuild 将 cli、extension-host、telemetry worker 与 Pi 随附 worker 分别打包为单文件 ESM；
  * 2. 校验输出 metafile，确保除 Node 内置模块与 SERVICE_EXTERNAL_PACKAGES 外不存在遗漏的外部依赖；
- * 3. 复制 Web、Drizzle SQL、内置 Skill、update-worker.mjs 与许可文件等静态资产；
+ * 3. 复制 Web、Drizzle SQL、内置 Skill、已独立打包的 Worker 与许可等静态资产；
  * 4. 外部原生/工具包由调用方通过 planProductionTree().copyExternalsTo() 单独写入 app/node_modules/。
  *
  * @param {object} options 打包选项
@@ -244,6 +244,15 @@ function copyStaticAppAssets(stagedRoot, outputAppDir) {
     throw new Error(`服务包缺少独立更新协调器：${updateWorker}`);
   }
   fs.copyFileSync(updateWorker, path.join(outputAppDir, 'dist/update-worker.mjs'));
+
+  // 无需重新打包解析器或在生产树安装其依赖；保留旧冻结业务输入的装配能力。
+  if (fs.existsSync(path.join(stagedRoot, 'dist/infrastructure/attachment-document-reader.js'))) {
+    for (const resource of ['dist/attachment-document-worker.mjs', 'dist/attachment-document-NOTICES.md']) {
+      const src = path.join(stagedRoot, resource);
+      if (!fs.existsSync(src)) throw new Error(`服务包缺少文档读取资源：${resource}`);
+      fs.copyFileSync(src, path.join(outputAppDir, resource));
+    }
+  }
 
   for (const relativeDir of ['dist/web', 'drizzle', 'skills']) {
     const src = path.join(stagedRoot, relativeDir);

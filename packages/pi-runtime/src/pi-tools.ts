@@ -27,7 +27,14 @@ import { executeTrackedFileTool, getToolFileChange } from './file-change-trackin
 import { createLocalEditDefinition } from './edit-tool.js'
 import { createLocalFindDefinition, createLocalGrepDefinition, isSmartCaseInsensitive, matchPosixGlob, normalizeFindPattern } from './search-tools.js'
 import { isShellTool } from './tool-timeout.js'
-import type { SkillResourceDescription, Tool, ToolContext, ToolEffect, ToolResult } from '@keiko/protocol'
+import { isSessionFileTarget, parseSessionFilePath } from '@keiko/protocol'
+import type { RunExecutionConfig, SessionFileReaderPort, SessionFileReadRange, SkillResourceDescription, Tool, ToolContext, ToolEffect, ToolResult } from '@keiko/protocol'
+
+/** 受管文件只在本地且当前 Run 开启 MCP 与 read 时可用，不要求宿主工作目录。 */
+export function canReadSessionFiles(config: RunExecutionConfig | undefined): config is RunExecutionConfig {
+  return config?.execution.origin.kind === 'local' && config.toolCapabilities?.mcp !== false &&
+    config.resourceAccess.enabledTools.includes('read') && config.resourceAccess.toolPolicy.read !== 'deny'
+}
 
 type PiToolFactory = (cwd: string) => PiToolDefinition<any, any>
 
@@ -238,12 +245,12 @@ function createKeikoFindDefinition(cwd: string): ReturnType<typeof createLocalFi
  * 命令工具沿用 Pi 的宿主环境继承与跨平台 PATH 处理，但不注入 Pi 会话元数据。
  * 工厂统一提供描述与简介，保证注册目录和模型声明使用相同文案。
  */
-export function createPiTools(): Tool[] {
+export function createPiTools(sessionFiles?: SessionFileReaderPort): Tool[] {
   return factories.map(({ effect, create, description, promptSnippet }) => new PiBuiltinTool(effect, (cwd) => ({
     ...create(cwd),
     description,
     promptSnippet,
-  })))
+  }), create === createKeikoReadDefinition ? sessionFiles : undefined))
 }
 
 /** Pi 工具契约适配器；在 Keiko 授权与持久化边界内装配原生操作及宿主维护的搜索、编辑实现。 */
@@ -254,6 +261,7 @@ export class PiBuiltinTool implements Tool {
   constructor(
     effect: ToolEffect,
     private readonly createDefinition: PiToolFactory,
+    private readonly sessionFiles?: SessionFileReaderPort,
   ) {
     const definition = createDefinition(process.cwd())
     // 内置工具统一使用稳定标识，避免升级 Pi 或调整实现时手工维护版本后缀。
@@ -266,9 +274,28 @@ export class PiBuiltinTool implements Tool {
     }
   }
 
-  /** 返回带 Pi 提示元数据和参数预处理逻辑的工具定义。 */
-  getPiDefinition(cwd: string): PiToolDefinition<any, any> {
-    return this.createDefinition(cwd)
+  /** 是否装配真实的受管 read 后端；用于沙盒声明与 MCP 转存准入。 */
+  get supportsSessionFiles(): boolean { return this.sessionFiles !== undefined }
+
+  /** 沙盒只声明会话文件目标；宿主的普通文件读取描述及参数语义不变。 */
+  getPiDefinition(cwd: string, config?: RunExecutionConfig): PiToolDefinition<any, any> {
+    const definition = this.createDefinition(cwd)
+    if (!this.sessionFiles || !canReadSessionFiles(config)) return definition
+    const sandbox = config.executionMode === 'sandbox'
+    const help = 'Read a committed session file by passing fileRef.path (session-file:/<fileId>) unchanged. The JSON page has text and next; continue with the exact next.offset and next.column until next is null.'
+    return {
+      ...definition,
+      description: sandbox ? help : `${definition.description} ${help}`,
+      ...(sandbox ? { promptSnippet: 'Read committed session files', promptGuidelines: [] } : {}),
+      parameters: {
+        ...definition.parameters,
+        properties: {
+          ...definition.parameters.properties,
+          ...(sandbox ? { path: Type.String({ description: 'Session-file URI from fileRef.path; not a host or container path.' }) } : {}),
+          column: Type.Optional(Type.Integer({ minimum: 0, description: 'Only for session-file: zero-based line column from the preceding page.' })),
+        },
+      },
+    }
   }
 
   /** 授权后执行装配好的工具；会话工具上下文仅在工作目录一致时传入，恢复路径可省略。 */
@@ -279,6 +306,24 @@ export class PiBuiltinTool implements Tool {
     extensionContext?: ExtensionToolContext,
   ): Promise<AgentToolResult<any>> {
     const name = this.definition.name
+    if (name === 'read') {
+      const args = input as { path?: string } & SessionFileReadRange | null
+      const requested = args?.path
+      const config = context.runConfig
+      if (typeof requested === 'string' && isSessionFileTarget(requested)) {
+        if (!this.sessionFiles || !canReadSessionFiles(config) || !context.agentId || !context.runId || !context.sessionId) {
+          throw toolError('TOOL_DENIED', 'Session file reading is not available in this run')
+        }
+        const id = parseSessionFilePath(requested)
+        if (!id) throw toolError('TOOL_ARGUMENT_INVALID', 'Use the exact session-file:/<fileId> from fileRef.path')
+        const { offset, column, limit } = args!
+        const excerpt = await this.sessionFiles.readSessionFile({ agentId: context.agentId, runId: context.runId,
+          sessionId: context.sessionId, executionMode: config.executionMode ?? 'host' }, id, { offset, column, limit }, context.maxOutputBytes, context.signal)
+        const text = JSON.stringify(excerpt)
+        return { content: [{ type: 'text', text }], details: undefined, structuredContent: text }
+      }
+      if (config?.executionMode === 'sandbox') throw toolError('TOOL_DENIED', 'Sandbox read only accepts a session-file URI')
+    }
     const cwd = context.workingDirectory ?? process.cwd()
     const isDirectoryLookup = name === 'ls' || name === 'find'
     let target: string | undefined

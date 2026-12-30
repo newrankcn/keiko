@@ -29,7 +29,7 @@ import {
   createWebTools,
   createMemoryTools,
   createProfileTools,
-  createAttachmentReadTool, createPlanTools,
+  createAttachmentDocumentReadTool, createAttachmentReadTool, createPlanTools,
   createTaskGroupTools,
   createQuestionTool,
   createSandboxTools,
@@ -435,6 +435,9 @@ export class KeikoApp {
         new McpJsonConfigStore(this.paths.mcpConfigFilePath)
       const configuredSandboxSettings = config.sandbox ?? settings.sandbox
       if (config.sandbox) validateSettingsSchema({ version: 1, sandbox: config.sandbox })
+      if (configuredSandboxSettings?.mcpFileDeliveryThresholdBytes !== undefined || settings.sandbox?.mcpFileDeliveryThresholdBytes !== undefined) {
+        this.logger?.log('warn', 'MCP', 'sandbox.mcpFileDeliveryThresholdBytes 已停用；普通和沙盒会话均按 limits.maxToolOutputBytes 转存大结果。')
+      }
       this.sandboxCapabilities = config.sandboxCapabilities ?? new SandboxCapabilityService(configuredSandboxSettings, {
         logger: this.logger,
       })
@@ -630,8 +633,9 @@ export class KeikoApp {
       this.sandboxPool = new LinuxSandboxInterpreterPool(this.paths.runtimePath, this.sandboxCapabilities, this.sandboxFiles)
       this.sandboxCapabilities.installRuntimeCheck(() => this.sandboxPool.ensureEmptyWorkingDirectory())
       this.store.installToolResultFileCommitter(
-        (session, ids) => this.sandboxFiles.commitStagedFilesInTransaction(session, ids),
+        (session, ids, mcp) => this.sandboxFiles.commitStagedFilesInTransaction(session, ids, mcp),
         (session, ids) => this.sandboxFiles.discardStagedFiles(session, ids),
+        (session) => this.sandboxFiles.reclaimRevokedSessionFiles(session),
       )
       this.chatAttachments = new ChatAttachmentService(this.paths, this.agentStores, this.store, this.storageCoordinator, imageModelError, this.sandboxFiles)
       this.channelIngress = new ChannelIngressCoordinator(
@@ -675,8 +679,7 @@ export class KeikoApp {
         catalogLimits: { ...settings.mcpCatalogLimits, ...config.mcpCatalogLimits },
         oauthStore: mcpOAuthStore,
         assertSchemaSupported: assertToolSchemaSupported,
-        sandboxFileStaging: this.sandboxFiles,
-        getSandboxFileDeliveryThresholdBytes: () => this.sandboxCapabilities.getEffectiveLimits().mcpFileDeliveryThresholdBytes,
+        resultFileStaging: this.sandboxFiles,
         onDiagnostic: (serverId, message) => {
           this.logger?.log('warn', 'MCP', `${serverId}: ${message}`)
         },
@@ -744,9 +747,10 @@ export class KeikoApp {
           error: (message, fields) => this.logger?.log('error', typeof fields?.extensionId === 'string' ? `Extension:${fields.extensionId}` : 'Extension', message, fields),
         }, this.telemetry)
       this.toolRuntime = new PiToolRuntime(this.store,
-        [...createPiTools(), ...createWebTools(), ...createTaskGroupTools(this.store), ...createMemoryTools(this.agentMemoryStore, this.store, this.agentHistoryService),
+        [...createPiTools(this.sandboxFiles), ...createWebTools(), ...createTaskGroupTools(this.store), ...createMemoryTools(this.agentMemoryStore, this.store, this.agentHistoryService),
           ...createProfileTools(this.agentProfileService, this.store, this.channelStore), createQuestionTool(),
           createAttachmentReadTool(this.chatAttachments),
+          ...(this.chatAttachments.supportsDocuments ? [createAttachmentDocumentReadTool(this.chatAttachments)] : []),
           ...createPlanTools(this.sessionPlans, this.store, this.channelStore), ...createVaultTools(this.vault),
           ...createSandboxTools(this.sandboxPool, this.sandboxFiles)], this.mcpRuntime, this.telemetry, this.vault, this.extensions.runtime)
 
@@ -781,7 +785,6 @@ export class KeikoApp {
             this.automationScheduler?.wake()
           },
           additionalTools: (execution) => [
-            ...(execution.origin.kind === 'local' ? ['attachment_read'] : []),
             ...(execution.origin.kind === 'local' || execution.origin.kind === 'automation' ? [QUESTION_TOOL_NAME, ...VAULT_TOOL_NAMES] : []),
             ...PROFILE_TOOL_NAMES,
             ...PLAN_TOOL_NAMES,

@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
+import YAML from 'yaml'
 import type {
   KeikoDistributionManifest,
   KeikoDistributionTarget,
@@ -23,6 +24,7 @@ import {
 } from '../../../scripts/native/bundle-service-app.mjs'
 import { planProductionTree } from '../../../scripts/native/production-tree.mjs'
 import {
+  buildDesktopRuntimeConfig,
   buildDesktopTargetOverrides,
   shouldCollectDesktopArtifact,
 } from '../../../scripts/release/desktop.mjs'
@@ -351,6 +353,68 @@ export const hasResize = typeof photon.resize === 'function';
         hasWinOfficialCert: true,
       }),
     ).toEqual({})
+  })
+
+  it('replaces mac.target and avoids duplicating extraResources when merging electron-builder.yml', () => {
+    const baseConfig = YAML.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'apps/desktop/electron-builder.yml'), 'utf8'),
+    ) as Record<string, unknown>
+    const serviceResource = { from: '/tmp/staged-service', to: 'service' }
+
+    const unsignedMac = buildDesktopRuntimeConfig(baseConfig, {
+      version: '0.3.9-alpha.5',
+      outputDir: '/tmp/out',
+      serviceResource,
+      channel: 'alpha',
+      isMac: true,
+      hasMacOfficialCert: false,
+      hasMacNotarize: false,
+      hasWinOfficialCert: false,
+    })
+    expect(unsignedMac.extends).toBeUndefined()
+    expect(unsignedMac.mac.target).toEqual([{ target: 'dmg' }])
+    expect(unsignedMac.mac.identity).toBeNull()
+    expect(unsignedMac.mac.notarize).toBe(false)
+    expect(unsignedMac.mac.extraResources).toEqual([{ from: 'assets/macos/Assets.car', to: 'Assets.car' }])
+    expect(unsignedMac.dmg.writeUpdateInfo).toBeUndefined()
+    expect(unsignedMac.dmg.title).toBe('Keiko')
+    const baseResources = baseConfig.extraResources as Array<{ from: string; to: string }>
+    expect(unsignedMac.extraResources).toEqual([...baseResources, serviceResource])
+    expect(unsignedMac.publish).toEqual({
+      provider: 'github',
+      owner: 'newrankcn',
+      repo: 'keiko',
+      channel: 'alpha',
+    })
+
+    const signedMac = buildDesktopRuntimeConfig(baseConfig, {
+      version: '0.3.9',
+      outputDir: '/tmp/out',
+      serviceResource,
+      channel: 'stable',
+      isMac: true,
+      hasMacOfficialCert: true,
+      hasMacNotarize: true,
+      hasWinOfficialCert: false,
+    })
+    expect(signedMac.mac.target).toEqual([{ target: 'dmg' }, { target: 'zip' }])
+    expect(signedMac.mac.notarize).toBe(true)
+    expect(signedMac.dmg.writeUpdateInfo).toBe(false)
+    expect(signedMac.dmg.title).toBe('Keiko')
+    expect(signedMac.publish.channel).toBe('latest')
+
+    const unsignedWin = buildDesktopRuntimeConfig(baseConfig, {
+      version: '0.3.9-alpha.5',
+      outputDir: '/tmp/out',
+      serviceResource: { from: '/tmp/service.tar', to: 'service.tar' },
+      channel: 'alpha',
+      isMac: false,
+      hasMacOfficialCert: false,
+      hasMacNotarize: false,
+      hasWinOfficialCert: false,
+    })
+    expect(unsignedWin.nsis.differentialPackage).toBe(false)
+    expect(unsignedWin.nsis.include).toBe('build/installer.nsh')
   })
 })
 

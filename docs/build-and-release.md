@@ -66,7 +66,7 @@ pnpm build --from-tag
 
 ## 通用业务构建与依赖快照
 
-业务构建在临时源码副本中按原锁文件冻结安装依赖，再拓扑编译 Gateway/Web 及其依赖，只归档六个业务包。通用阶段仅需 Git、tar、Node/pnpm 及依赖源访问权限，不检查 swiftc、codesign、LLVM，也不调用 SEA 打包。`keiko` 归档包括 `bin.keiko = ./dist/cli.js`、库入口、Web、技能与迁移资源。Gateway 构建还使用锁定的 esbuild 生成仅依赖 Node 内置模块的 `dist/update-worker.mjs`，供完整包的独立更新和卸载任务使用。
+业务构建在临时源码副本中按原锁文件冻结安装依赖，再拓扑编译 Gateway/Web 及其依赖，只归档六个业务包。通用阶段仅需 Git、tar、Node/pnpm 及依赖源访问权限，不检查 swiftc、codesign、LLVM，也不调用 SEA 打包。`keiko` 归档包括 `bin.keiko = ./dist/cli.js`、库入口、Web、技能与迁移资源。Gateway 使用锁定的 esbuild 生成 `dist/update-worker.mjs` 供独立更新和卸载使用，并把 PDF/Excel 的 WASM 与封装打入 `dist/attachment-document-worker.mjs`。完整服务包装配原样复制该 worker 及 `dist/attachment-document-NOTICES.md`；解析不需要另外安装 Office、Python 或平台专用解析库。
 
 Windows 可直接在 PowerShell 中执行 `pnpm build`；归档使用系统自带的 `tar.exe`（bsdtar），macOS 同样使用系统 bsdtar，Linux 使用 GNU tar。Windows 通用业务构建与 tar 参数适配已接入源码，尚未在 Windows 实跑验收；附带 `--target` 时仍只允许 Windows 服务目标，启动器优先复用已装 MSVC C++ 工具，缺少时回退 LLVM。
 

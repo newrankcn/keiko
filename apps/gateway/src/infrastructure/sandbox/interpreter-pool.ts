@@ -55,6 +55,8 @@ interface ResidentInterpreter {
   pendingLineRejecter?: (error: Error) => void
   lineBuffer: string
   readonly closePromise: Promise<void>
+  /** 已暴露给此进程的受管输入；撤销时关闭进程才能清除已打开的 FD 与变量。 */
+  managedInputs: ReadonlySet<string>
 }
 
 const SWEEP_INTERVAL_MS = 30_000
@@ -67,6 +69,7 @@ const RESET_MESSAGES: Readonly<Record<SandboxResetReason, string>> = {
   oom_or_crashed: '计算环境因资源超限或异常退出已重置，内存变量已清空，已保存的文件仍在 /inputs/ 中可重新加载。',
   gateway_restarted: '服务重启后计算环境已重置，内存变量已清空，已保存的文件仍在 /inputs/ 中可重新加载。',
   mode_switched: '智能体执行模式切换后计算环境已重置，内存变量已清空，已保存的文件仍在 /inputs/ 中可重新加载。',
+  inputs_revoked: '部分会话数据已不可用，计算环境已重置。可重新加载当前 /inputs/ 中剩余的数据。',
   capacity_evicted: '计算环境因并发池容量调度已回收重置，内存变量已清空，已保存的文件仍在 /inputs/ 中可重新加载。',
 }
 
@@ -124,7 +127,11 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
 
     try {
       // 解释器仍冻结或尚未启动，先从已提交状态同步本轮可见文件。
-      const messageFilesDir = this.fileStore.prepareMessageFilesDirectory({ id: input.sessionId, agentId: input.agentId })
+      const session = { id: input.sessionId, agentId: input.agentId }
+      const messageFilesDir = this.fileStore.prepareMessageFilesDirectory(session)
+      const projected = await this.fileStore.prepareInputFilesDirectory({ agentId: input.agentId, sessionId: input.sessionId,
+        runId: input.runId, executionMode: 'sandbox' }, input.mcpEnabled === true, input.signal)
+      input.signal.throwIfAborted()
       const pendingResetReason = this.resetNotices.get(input.sessionId)
       let resetNotice: SandboxResetNotice | undefined = pendingResetReason
         ? { reset: true, reason: pendingResetReason, message: RESET_MESSAGES[pendingResetReason] }
@@ -143,6 +150,11 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
         throw Object.assign(new Error('当前会话已有正在执行的沙盒脚本'), { code: 'WORKSPACE_BUSY' })
       }
 
+      if (entry && [...entry.managedInputs].some((id) => !projected.managed.has(id))) {
+        await this.destroyEntry(entry, 'inputs_revoked', false)
+        resetNotice = { reset: true, reason: 'inputs_revoked', message: RESET_MESSAGES.inputs_revoked }
+        entry = undefined
+      }
       if (entry?.paused) {
         if (!this.signalProcessGroup(entry, 'SIGCONT')) {
           // 空闲期间进程若因宿主机 OOM 或外部终止失效，当轮自动销毁并拉起新解释器，避免白失败一轮。
@@ -156,10 +168,11 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
 
       if (!entry) {
         await this.ensurePoolCapacity(limits.maxResidentInterpreters)
-        entry = await this.spawnInterpreter(input.agentId, input.sessionId, messageFilesDir)
+        entry = await this.spawnInterpreter(input.agentId, input.sessionId, messageFilesDir, projected.directory)
         this.interpreters.set(sessionKey, entry)
       }
 
+      entry.managedInputs = projected.managed
       entry.busy = true
 
       try {
@@ -326,12 +339,11 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
     }
   }
 
-  private async spawnInterpreter(agentId: string, sessionId: string, messageFilesDir: string): Promise<ResidentInterpreter> {
+  private async spawnInterpreter(agentId: string, sessionId: string, messageFilesDir: string, sessionFilesDir: string): Promise<ResidentInterpreter> {
     const limits = this.capabilities.getEffectiveLimits()
     const bwrapPath = this.capabilities.getBwrapPath()
     const pythonPath = this.capabilities.getPythonPath()
     const { workerScript } = prepareSandboxRuntime(this.runtimeRoot)
-    const sessionFilesDir = this.fileStore.ensureCommittedFilesDirectory({ id: sessionId, agentId })
     const seccompBpf = buildLinuxX64SeccompBpf()
     const systemMounts = buildLinuxReadOnlySystemMounts(pythonPath)
     const generation = crypto.randomUUID()
@@ -407,6 +419,7 @@ export class LinuxSandboxInterpreterPool implements SandboxExecutorPort {
       closed: false,
       lineBuffer: '',
       closePromise,
+      managedInputs: new Set(),
     }
 
     let infoBuffer = ''

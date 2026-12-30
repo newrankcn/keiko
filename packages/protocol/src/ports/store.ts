@@ -288,6 +288,8 @@ export interface SessionStore {
     result: ToolResult
     toolMessage?: Message
     event: RunEvent
+    /** MCP 暂存文件进入事务前复核调用的取消信号；不写入记录。 */
+    fileCommitSignal?: AbortSignal
     /** todowrite 成功执行时的任务组写入意向；由存储层在同一 SQLite 写事务内校验并提交。 */
     taskGroupWrite?: WriteTaskGroupInput
   }): Promise<ToolResult>

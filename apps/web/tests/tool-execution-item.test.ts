@@ -66,6 +66,13 @@ describe('Code Mode 失败展示', () => {
   })
 })
 
+it('MCP 本地保存失败不提示远端结果未知或自动补做', () => {
+  const html = renderDetails('MCP_RESULT_DELIVERY_FAILED', 'MCP 调用已返回，本地未保存结果文件。')
+  expect(html).toContain('MCP 结果文件未保存')
+  expect(html).toContain('未自动重新调用远端')
+  expect(html).not.toContain('执行结果未知')
+})
+
 describe('工具参数错误与多词搜索展示', () => {
   const grepOutput = 'Tool execution failed: Grep pattern entries must be non-empty strings.'
   const invalidGrep: ConversationToolView = {

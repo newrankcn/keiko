@@ -327,6 +327,66 @@
   }
 }
 
+/* 仅覆盖任务完成提示的 Sonner 插槽，其他 Toast 沿用原有样式。 */
+.task-completed-toast[data-sonner-toast][data-type='success'] {
+  background: var(--popover);
+  border-color: var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-keiko-md);
+  color: var(--popover-foreground);
+  gap: 10px;
+  padding: 10px 12px;
+
+  & [data-icon] {
+    width: 26px;
+    height: 26px;
+    margin: 0;
+    justify-content: center;
+    border-radius: 50%;
+    background: var(--success-muted);
+    color: var(--success);
+  }
+
+  & [data-icon] svg { margin: 0; }
+
+  & [data-title] {
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  & [data-description] {
+    color: var(--muted-foreground);
+    font-size: 12px;
+  }
+
+  & [data-description] > div {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  & [data-description] > div:first-child { color: var(--popover-foreground); }
+
+  & [data-action] {
+    height: 32px;
+    white-space: nowrap;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--muted-foreground);
+  }
+
+  & [data-action]:hover {
+    background: var(--muted);
+    color: var(--popover-foreground);
+  }
+
+  & [data-action]:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+}
+
 /* 细滚动条轻柔圆角外观 */
 .scrollbar-thin {
   scrollbar-width: thin;

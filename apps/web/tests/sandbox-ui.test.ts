@@ -236,7 +236,8 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
     expect(linuxReadyHtml).toContain('2 分钟')
     expect(linuxReadyHtml).toContain('20 分钟 / 2 小时')
     expect(linuxReadyHtml).toContain('4 GiB')
-    expect(linuxReadyHtml).toContain('16 KiB')
+    expect(linuxReadyHtml).not.toContain('MCP 自动转文件阈值')
+    expect(linuxReadyHtml).not.toContain('16 KiB')
     expect(linuxReadyHtml).toContain('重新自检')
     // 只读展示，不允许出现覆盖输入框
     expect(linuxReadyHtml).not.toContain('<input')

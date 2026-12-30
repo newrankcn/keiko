@@ -5,6 +5,7 @@ import { SqliteSessionInputs } from './sqlite-session-inputs.js'
 import { SqliteTaskGroups, type TaskGroupMutationOutcome } from './sqlite-task-groups.js'
 import { assertStoredRecord, insertStoredRecord, bindToolEntry } from './sqlite-record-validation.js'
 import { projectToolContexts, recordToolContexts, resolveToolOrigin, type ToolContextSelection } from './sqlite-tool-context.js'
+import { COMMITTED_SESSION_FILE, failedMcpFileDelivery, revokeSessionFilesForRun, type McpResultFileSource } from './sqlite-session-files.js'
 import { parsePositiveVersion, resourceVersionConflict } from '../../transport/http/concurrency.js'
 import { redactSensitiveText } from '../file-logger.js'
 import {
@@ -17,7 +18,7 @@ import {
 } from '@keiko/protocol'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { acceptMessageAttachments, markSandboxChatAttachmentsDelivered, releaseRemovedAttachments } from './sqlite-chat-attachments.js'
+import { acceptMessageAttachments, isAcceptedAttachmentList, markSandboxChatAttachmentsDelivered, releaseRemovedAttachments } from './sqlite-chat-attachments.js'
 import { QUESTION_TOOL_NAME, QUESTION_LIMITS, parseQuestionItems, parseQuestionResolution, questionResultOutput, type RunQuestion, type QuestionItem, type ResolveQuestionInput } from '@keiko/protocol'
 import type { HistoryBaseline, HistoryBatchInput, HistoryMessage, HistoryNewInput, HistoryPageInput } from '@keiko/protocol'
 import type Database from 'better-sqlite3'
@@ -26,6 +27,8 @@ import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import {
   RUN_EVENT_TYPES,
   parseChatAttachments,
+  createSessionFileRef,
+  parseSessionFilePath,
   parseContentReferences,
   isRunTerminalStatus,
   isRunCancelPending,
@@ -924,7 +927,10 @@ export class SqliteAgentStore {
       assertRunExecutionSnapshot(run.execution)
       assertRunExecutionSessionBinding(run.execution, mapSession(session))
       const execution = run.execution
-      parseChatAttachments(run.attachments, session.executionMode)
+      const existingAttachments = session.executionMode === 'sandbox' && execution.origin.kind === 'local' &&
+        inputRef !== undefined && params.inputRevision !== undefined && isAcceptedAttachmentList(this.sqlite, run.sessionId,
+          (run.attachments ?? []).map((item) => item.id), { kind: 'queued', inputRef, revision: params.inputRevision })
+      parseChatAttachments(run.attachments, existingAttachments ? 'sandbox' : 'host')
       if (run.attachments?.some((item) => item.kind === 'file') && execution.origin.kind !== 'local') {
         throw storageConflict('当前来源不支持聊天文件', 'ATTACHMENT_INVALID')
       }
@@ -1022,7 +1028,7 @@ export class SqliteAgentStore {
           throw storageConflict('Run differs from its claimed inbound source', 'CHANNEL_ROUTE_INVALID')
         }
       }
-      acceptMessageAttachments(this.sqlite, run.sessionId, run.attachments ?? [])
+      acceptMessageAttachments(this.sqlite, run.sessionId, run.attachments ?? [], existingAttachments)
       // 实施目标仅存在于创建事件。没有原始正文或正式首条消息，后续真实引导仍照常提交。
       if (!userMessage) {
         this.insertEvent(createdEvent, transaction as unknown as AgentDatabase)
@@ -1094,7 +1100,8 @@ export class SqliteAgentStore {
         if (!isDeepStrictEqual(requestedIds, attachments.map((item) => item.id))) {
           throw storageConflict('已解析附件与编辑请求不一致', 'ATTACHMENT_INVALID')
         }
-        acceptMessageAttachments(this.sqlite, run.sessionId, attachments)
+        acceptMessageAttachments(this.sqlite, run.sessionId, attachments, isDeepStrictEqual(requestedIds, originalIds))
+        revokeSessionFilesForRun(this.sqlite, run.sessionId, run.id)
         transaction.delete(runQuestions).where(eq(runQuestions.runId, run.id)).run()
         transaction.delete(runEvents).where(and(this.eventRunScope(run.id), inArray(runEvents.type, [...TOOL_CONTEXT_RECORD_TYPES, TASK_GROUP_STATE_RECORD_TYPE, CONVERSATION_CONTEXT_ANCHOR_RECORD_TYPE]))).run()
         transaction.delete(toolInvocations).where(eq(toolInvocations.runId, run.id)).run()
@@ -1819,10 +1826,12 @@ export class SqliteAgentStore {
     toolMessage?: Message
     event: RunEvent
     taskGroupWrite?: WriteTaskGroupInput
-    commitStagedFiles?: (session: Pick<Session, 'id' | 'agentId'>, fileIds: readonly string[]) => readonly import('@keiko/protocol').FileAttachment[]
+    fileCommitSignal?: AbortSignal
+    commitStagedFiles?: (session: Pick<Session, 'id' | 'agentId' | 'executionMode'>, fileIds: readonly string[], mcp?: McpResultFileSource) => readonly import('@keiko/protocol').FileAttachment[]
   }): Promise<ToolResult> {
     const { runId, toolCallId, result, toolMessage, event, taskGroupWrite, commitStagedFiles } = params
-    if (result.toolCallId !== toolCallId || event.runId !== runId || event.type !== 'tool.finished' ||
+    if (result.fileRef !== undefined || (result.stagedFileIds?.length && taskGroupWrite) ||
+        result.toolCallId !== toolCallId || event.runId !== runId || event.type !== 'tool.finished' ||
         (event.data as { toolCallId?: string }).toolCallId !== toolCallId ||
         (toolMessage && (toolMessage.runId !== runId ||
           toolMessage.toolCallId !== toolCallId || toolMessage.role !== 'tool'))) {
@@ -1864,31 +1873,46 @@ export class SqliteAgentStore {
 
       let effectiveResult: ToolResult = result
       if (effectiveResult.stagedFileIds?.length) {
+        const mcp = invocation.name.startsWith('mcp/')
         if (effectiveResult.status !== 'succeeded') {
           effectiveResult = { ...effectiveResult, stagedFileIds: undefined }
-        } else if (isRunCancelPending(run)) {
-          effectiveResult = { ...effectiveResult, stagedFileIds: undefined, status: 'failed', errorCode: 'TOOL_CANCELLED', output: '任务已取消，本次文件未保存' }
-        } else if (commitStagedFiles) {
+        } else if (mcp && params.fileCommitSignal?.reason === 'shutdown') {
+          effectiveResult = failedMcpFileDelivery(result, undefined)
+        } else if (isRunCancelPending(run) || (mcp && params.fileCommitSignal?.aborted)) {
+          effectiveResult = { ...effectiveResult, stagedFileIds: undefined, attachments: undefined, status: 'failed', errorCode: 'TOOL_CANCELLED',
+            output: mcp ? 'MCP 调用已返回，本地未保存结果文件。' : '任务已取消，本次文件未保存' }
+        } else {
+          let committed: readonly import('@keiko/protocol').FileAttachment[] | undefined
           try {
-            const committed = commitStagedFiles(mapSession(session), effectiveResult.stagedFileIds)
-            const mergedAttachments = [...(effectiveResult.attachments ?? []), ...committed]
-            effectiveResult = {
-              ...effectiveResult,
-              stagedFileIds: undefined,
-              ...(mergedAttachments.length ? { attachments: mergedAttachments } : {}),
+            if (!commitStagedFiles) throw new Error('文件存储服务不可用，本次文件未保存')
+            let source: McpResultFileSource | undefined
+            if (mcp) {
+              const { mcpServerId } = projectToolContexts(invocation)
+              if (!mcpServerId || invocation.status !== 'running' || !invocation.startedAt || run.status !== 'running' || session.status !== 'active' ||
+                  this.readRunExecution({ id: runId, sessionId: run.sessionId }, database).origin.kind !== 'local') {
+                throw storageConflict('MCP 暂存不属于本地活动调用', 'STORAGE_CONSISTENCY_ERROR')
+              }
+              source = { runId, toolCallId, canonicalName: invocation.name, serverId: mcpServerId, output: result.output }
             }
+            committed = commitStagedFiles(mapSession(session), effectiveResult.stagedFileIds, source)
           } catch (error: unknown) {
-            const message = error instanceof Error ? error.message : String(error)
-            effectiveResult = {
-              ...effectiveResult,
+            effectiveResult = mcp ? failedMcpFileDelivery(result, error) : {
+              ...result,
               stagedFileIds: undefined,
               status: 'failed',
               errorCode: (error as NodeJS.ErrnoException | null)?.code === 'ATTACHMENT_STORAGE_FULL' ? 'ATTACHMENT_STORAGE_FULL' : 'SANDBOX_FILE_DELIVERY_FAILED',
-              output: message,
+              output: error instanceof Error ? error.message : String(error),
             }
           }
-        } else {
-          effectiveResult = { ...effectiveResult, stagedFileIds: undefined, status: 'failed', errorCode: 'SANDBOX_FILE_DELIVERY_FAILED', output: '沙盒文件存储服务不可用，本次文件未保存' }
+          if (committed) {
+            const mergedAttachments = [...(effectiveResult.attachments ?? []), ...(!mcp || session.executionMode === 'sandbox' ? committed : [])]
+            effectiveResult = {
+              ...effectiveResult,
+              stagedFileIds: undefined,
+              ...(mcp ? { fileRef: createSessionFileRef(committed[0]!.id, committed[0]!.byteSize) } : {}),
+              ...(mergedAttachments.length ? { attachments: mergedAttachments } : {}),
+            }
+          }
         }
       }
       let taskGroupMutation: TaskGroupMutationOutcome | undefined
@@ -1942,6 +1966,10 @@ export class SqliteAgentStore {
       }).where(and(
         eq(toolInvocations.runId, runId), eq(toolInvocations.toolCallId, toolCallId),
       )).returning(TOOL_STATE_SELECTION).all().forEach(assertToolInvocationState)
+      if (confirmed.fileRef && !this.sqlite.prepare(`SELECT 1 FROM attachments WHERE id = ? AND session_id = ? AND ${COMMITTED_SESSION_FILE}`)
+          .get(parseSessionFilePath(confirmed.fileRef.path), run.sessionId)) {
+        throw storageConflict('已提交引用与文件或来源不一致', 'STORAGE_CONSISTENCY_ERROR')
+      }
       this.finishToolTree(runId, rootId, now, database)
       return confirmed
     })
@@ -2606,7 +2634,7 @@ export class SqliteAgentStore {
   }
 
   /** 渠道会话按创建输入区分真实收件和 Web 续聊，目标收件只负责寻址。 */
-  private readRunExecution(row: RunRow, database: AgentDatabase = this.database): RunExecutionSnapshot {
+  private readRunExecution(row: Pick<RunRow, 'id' | 'sessionId'>, database: AgentDatabase = this.database): RunExecutionSnapshot {
     const session = database.select().from(sessions).where(eq(sessions.id, row.sessionId)).get()
     if (!session) throw storageConflict('Run Session is unavailable', 'SESSION_NOT_FOUND')
     const created = database.select({ data: runEvents.data }).from(runEvents).where(and(
@@ -3136,6 +3164,7 @@ function projectToolEvent(event: RunEvent, contents: ContentIndex, sessionId?: s
     const projected: ToolResult = { toolCallId: result.toolCallId, status: result.status, output: result.output,
       isTruncated: result.isTruncated, durationMs: result.durationMs,
       ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+      ...(result.fileRef ? { fileRef: result.fileRef } : {}),
       ...(result.fileChange !== undefined ? { fileChange: result.fileChange === null ? null : {
         path: result.fileChange.path, kind: result.fileChange.kind, additions: result.fileChange.additions,
         deletions: result.fileChange.deletions, patch: result.fileChange.patch, patchTruncated: result.fileChange.patchTruncated,

@@ -21,7 +21,7 @@ import type {
   ToolResult,
   WorkspaceResolver,
 } from '@keiko/protocol'
-import { buildKeikoSessionKey, DEFAULT_AGENT_LIMITS, QUESTION_TOOL_NAME } from '@keiko/protocol'
+import { buildKeikoSessionKey, createSessionFileRef, DEFAULT_AGENT_LIMITS, QUESTION_TOOL_NAME } from '@keiko/protocol'
 import { ApprovalExpiryScheduler } from '../src/approval-expiry-scheduler.js'
 import { PiConversationStore } from '../src/conversation-store.js'
 import { PiRecoveryService } from '../src/recovery.js'
@@ -792,8 +792,11 @@ describe('PiTaskRuntime safe-point drain and shutdown preservation', () => {
 })
 
 describe('使用 Pi 1.10 落盘 Entry 恢复同一 Run', () => {
-  it.each(['approved', 'unknown', 'truncated', 'codemode-only'] as const)('从 %s 检查点恢复', async (checkpoint) => {
+  it.each(['approved', 'unknown', 'truncated', 'codemode-only', 'file-ref'] as const)('从 %s 检查点恢复', async (checkpoint) => {
     const toolCallId = 'call_pending'
+    const mcpName = 'mcp/sales/query'
+    const fileRef = createSessionFileRef('fil_01234567-89ab-4cde-8f01-23456789abcd', 200_000)
+    const fileDelivery = JSON.stringify({ fileRef, text: '独立说明' })
     const args = JSON.stringify({ path: 'out.md', content: 'fixture' })
     const approval: Approval = {
       id: 'appr_legacy', runId: 'run_1', toolCallId, toolName: 'write', argumentsSummary: args,
@@ -810,9 +813,13 @@ describe('使用 Pi 1.10 落盘 Entry 恢复同一 Run', () => {
     const rows = structuredClone(legacyPiSession.entries).map((entry, index) => ({
       entry, sourceRef: String(index + 1), runId: run.id,
     }))
-    if (checkpoint === 'truncated') {
+    if (checkpoint === 'truncated' || checkpoint === 'file-ref') {
       const assistant = rows.find(({ entry }) => entry.message?.role === 'assistant')!.entry.message!
-      assistant.stopReason = 'length'
+      if (checkpoint === 'truncated') assistant.stopReason = 'length'
+      else {
+        execution.toolNames = createToolNameMap(['read', mcpName])
+        assistant.content.find((block) => block.type === 'toolCall' && block.id === toolCallId)!.name = execution.toolNames.toProvider(mcpName)
+      }
     }
     const conversation = new PiConversationStore({
       session: () => ({ id: run.sessionId, createdAt: run.createdAt }),
@@ -846,6 +853,11 @@ describe('使用 Pi 1.10 落盘 Entry 恢复同一 Run', () => {
         runId: run.id, toolCallId, name: 'write', arguments: args,
         status: checkpoint === 'approved' ? 'waiting_approval' : 'running', effect: 'write',
       })
+    } else if (checkpoint === 'file-ref') {
+      await store.recordToolInvocation({ runId: run.id, toolCallId, name: mcpName, arguments: args, status: 'succeeded', effect: 'execute' })
+      await store.saveToolResultAtomic({ runId: run.id, toolCallId, result: { toolCallId, output: fileDelivery, fileRef,
+        status: 'succeeded', isTruncated: false, durationMs: 1 } })
+      // 保留 Pi 的停机占位；只能由已提交引用取代，不能重调 MCP。
     } else {
       // 没有进入宿主执行的调用没有正式工具结果。
       manager.appendContextEdit('cc72ff0a', null)
@@ -879,6 +891,11 @@ describe('使用 Pi 1.10 落盘 Entry 恢复同一 Run', () => {
       ])
     } else {
       expect(invokeTool).not.toHaveBeenCalled()
+    }
+    if (checkpoint === 'file-ref') {
+      expect(results.filter((message) => message.toolCallId === toolCallId)).toMatchObject([
+        { content: [{ type: 'text', text: fileDelivery }], details: { fileRef }, isError: false },
+      ])
     }
     if (checkpoint === 'truncated') expect(harness.invocations.get(toolCallId)?.result?.errorCode).toBe('TOOL_ARGUMENT_INVALID')
     if (checkpoint === 'codemode-only') expect(harness.invocations.get(toolCallId)?.result?.errorCode).toBe('TOOL_DENIED')

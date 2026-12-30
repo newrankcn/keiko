@@ -1,17 +1,29 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULT_NOTIFICATION_PREFERENCES, normalizeNotificationPreferences } from '@keiko/protocol/gateway'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { toast, type Action } from 'sonner'
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  normalizeNotificationPreferences,
+  type NotificationEventPayload,
+} from '@keiko/protocol/gateway'
 
 vi.mock('../src/models/gateway/api.js', () => ({
-  getGatewayInstanceId: () => 'inst-test',
+  getGatewayInstanceId: () => undefined,
   isNotificationsStreamAvailable: () => true,
-  subscribeNotifications: () => () => undefined,
+  subscribeNotifications: vi.fn(() => () => undefined),
 }))
 
+vi.mock('sonner', () => ({
+  toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }),
+}))
+
+import { subscribeNotifications } from '../src/models/gateway/api.js'
 import {
   decideNotificationDelivery,
   detectNotificationCapability,
   extractSessionIdFromPath,
   showBrowserNativeNotification,
+  startNotificationRuntime,
 } from '../src/models/notifications/notification-service.js'
 import {
   computeNotificationBadgeCount,
@@ -58,6 +70,7 @@ afterEach(() => {
   notificationStore.getState().reset()
   notificationStore.getState().setPreferences(DEFAULT_NOTIFICATION_PREFERENCES)
   vi.unstubAllGlobals()
+  vi.clearAllMocks()
   vi.restoreAllMocks()
 })
 
@@ -204,6 +217,128 @@ describe('notification capability detection & delivery policy', () => {
     expect(extractSessionIdFromPath('/sessions/sess%201')).toBe('sess 1')
     expect(extractSessionIdFromPath('/settings/notifications')).toBeNull()
     expect(extractSessionIdFromPath('/')).toBeNull()
+  })
+})
+
+describe('in-app task notifications', () => {
+  const sessionTitle = '项目 · 查询当前 Git 身份配置'
+  const navigateToSession = vi.fn()
+
+  beforeEach(async () => {
+    vi.stubGlobal('Notification', undefined)
+    const runtime = startNotificationRuntime({ initialSessionId: 's1', navigateToSession })
+    onTestFinished(runtime.dispose)
+    // 等待运行时加载初始偏好，再关闭测试中的提示音。
+    await Promise.resolve()
+    notificationStore.getState().setPreferences(normalizeNotificationPreferences({ soundEnabled: false }))
+  })
+
+  function emitEvent(overrides: Partial<NotificationEventPayload> = {}) {
+    vi.mocked(subscribeNotifications).mock.lastCall![0].onEvent({
+      id: 'completed:r2:5',
+      kind: 'run_completed',
+      sessionId: 's2',
+      agentId: 'main',
+      runId: 'r2',
+      sessionTitle,
+      timestamp: '2026-01-01T00:00:00.000Z',
+      summary: '已配置全局 SSH 身份\n  写入 ~/.ssh/config',
+      ...overrides,
+    })
+  }
+
+  function getCompletedToast() {
+    expect(toast.success).toHaveBeenCalledTimes(1)
+    const [title, options] = vi.mocked(toast.success).mock.calls[0]!
+    expect(title).toBe('任务已完成')
+    expect(options).toMatchObject({ duration: 5_000, action: { label: '查看结果' } })
+    const { action, description } = options!
+    return {
+      description: renderToStaticMarkup(typeof description === 'function' ? description() : description),
+      viewResult: () => (action as Action).onClick({} as Parameters<Action['onClick']>[0]),
+    }
+  }
+
+  it('shows the completed status, session name and compact preview with an action to open the session', () => {
+    emitEvent()
+
+    const { description, viewResult } = getCompletedToast()
+    expect(description).toContain(sessionTitle)
+    expect(description).toContain('已配置全局 SSH 身份 写入 ~/.ssh/config')
+    expect(notificationStore.getState().unreadBySession.s2).toBe('run_completed')
+    viewResult()
+    expect(navigateToSession).toHaveBeenCalledExactlyOnceWith('s2', undefined)
+  })
+
+  it('keeps preview hidden on native fallback and opens the specific automation run', () => {
+    const attemptedNative = vi.fn()
+    class ThrowingNotification {
+      static permission: NotificationPermission = 'granted'
+      constructor() {
+        attemptedNative()
+        throw new TypeError('Illegal constructor')
+      }
+    }
+    vi.stubGlobal('Notification', ThrowingNotification)
+    notificationStore.getState().setPreferences(normalizeNotificationPreferences({
+      soundEnabled: false,
+      showPreview: false,
+    }))
+
+    emitEvent({ automationId: 'auto-1' })
+
+    expect(attemptedNative).toHaveBeenCalledTimes(1)
+    const { description, viewResult } = getCompletedToast()
+    expect(description).toContain(sessionTitle)
+    expect(description).not.toContain('已配置全局 SSH 身份')
+    expect(description).not.toContain('点击查看回复结果')
+    viewResult()
+    expect(navigateToSession).toHaveBeenCalledExactlyOnceWith('s2', 'r2')
+  })
+
+  it('shows only the session name below the status when the preview is empty', () => {
+    emitEvent({ sessionTitle: null, summary: ' \n ' })
+
+    const { description } = getCompletedToast()
+    expect(description).toContain('未命名会话')
+    expect(description).not.toContain('点击查看回复结果')
+  })
+
+  it('leaves browser-native completion text unchanged when delivery succeeds', () => {
+    const nativeNotify = vi.fn()
+    class BrowserNotification {
+      static permission: NotificationPermission = 'granted'
+      constructor(title: string, options: NotificationOptions) {
+        nativeNotify(title, options)
+      }
+    }
+    vi.stubGlobal('Notification', BrowserNotification)
+
+    emitEvent()
+
+    expect(nativeNotify).toHaveBeenCalledExactlyOnceWith(`任务已完成 · ${sessionTitle}`, {
+      body: '已配置全局 SSH 身份 写入 ~/.ssh/config',
+      tag: 'completed:r2:5',
+      silent: false,
+    })
+    expect(toast.success).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['run_failed', '任务执行失败', 5_000],
+    ['run_interrupted', '任务已中断', 5_000],
+    ['approval_requested', '需要审批', 8_000],
+    ['question_requested', '等待回答', 8_000],
+  ] as const)('preserves the existing toast for %s', (kind, title, duration) => {
+    emitEvent({ kind, summary: '详情' })
+
+    const notify = kind === 'run_failed' || kind === 'run_interrupted' ? toast.error : toast
+    expect(notify).toHaveBeenCalledExactlyOnceWith(`${title} · ${sessionTitle}`, {
+      description: '详情',
+      duration,
+      action: { label: '查看', onClick: expect.any(Function) },
+    })
+    expect(toast.success).not.toHaveBeenCalled()
   })
 })
 

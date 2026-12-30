@@ -195,6 +195,7 @@ export const GATEWAY_HTTP_ERRORS = {
   MCP_OAUTH_FLOW_NOT_FOUND: { code: 50924, status: 404, message: 'MCP OAuth 授权会话不存在或已过期' },
   MCP_OAUTH_FLOW_CONFLICT: { code: 50925, status: 409, message: 'MCP OAuth 授权会话状态冲突' },
   MCP_OAUTH_CALLBACK_INVALID: { code: 50926, status: 400, message: 'MCP OAuth 回调地址无效或与当前授权会话不匹配' },
+  MCP_RESULT_DELIVERY_FAILED: { code: 50927, status: 500, message: 'MCP 调用已返回，本地未保存结果文件' },
   // 51000–51099：扩展
   EXTENSION_NOT_FOUND: { code: 51001, status: 404, message: '扩展不存在' },
   EXTENSION_METHOD_NOT_FOUND: { code: 51002, status: 404, message: '扩展贡献不存在' },

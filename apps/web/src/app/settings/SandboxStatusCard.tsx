@@ -72,7 +72,6 @@ function buildLimitRows(limits: SandboxEffectiveLimits): ReadonlyArray<{ label: 
       label: '隔离临时目录配额',
       value: `/work ${formatBytes(limits.workTmpfsBytes)} · /outputs ${formatBytes(limits.outputsTmpfsBytes)} · /tmp ${formatBytes(limits.tmpTmpfsBytes)}`,
     },
-    { label: 'MCP 自动转文件阈值', value: formatBytes(limits.mcpFileDeliveryThresholdBytes) },
   ]
 }
 

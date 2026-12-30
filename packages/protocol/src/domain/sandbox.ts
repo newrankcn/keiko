@@ -156,7 +156,7 @@ export interface SandboxEffectiveLimits {
   outputsTmpfsBytes: number
   /** 容器内 /tmp tmpfs 大小上限（字节）。 */
   tmpTmpfsBytes: number
-  /** 沙盒 MCP 结构化结果自动转只读文件的字节阈值（默认 16 KiB）。 */
+  /** @deprecated 仅为旧客户端保留数值，不参与文件交付判定。 */
   mcpFileDeliveryThresholdBytes: number
 }
 
@@ -185,6 +185,7 @@ export interface SandboxSettings {
   workTmpfsBytes?: number
   outputsTmpfsBytes?: number
   tmpTmpfsBytes?: number
+  /** @deprecated 保留旧配置读取和校验；MCP 转存使用本次 Run 的 maxToolOutputBytes。 */
   mcpFileDeliveryThresholdBytes?: number
 }
 
@@ -216,6 +217,7 @@ export const DEFAULT_SANDBOX_SCRIPT_TIMEOUT_MS = 120_000
 export const DEFAULT_SANDBOX_IDLE_TTL_MS = 20 * 60_000
 export const DEFAULT_SANDBOX_MAX_LIFETIME_MS = 2 * 60 * 60_000
 export const DEFAULT_SANDBOX_ADDRESS_SPACE_BYTES = 4 * GIB
+/** @deprecated 仅供旧沙盒状态响应字段兼容。 */
 export const DEFAULT_SANDBOX_MCP_FILE_DELIVERY_THRESHOLD_BYTES = 16 * 1024
 
 function clampInteger(value: number, min: number, max: number): number {
@@ -281,6 +283,7 @@ export type SandboxResetReason =
   | 'oom_or_crashed'
   | 'gateway_restarted'
   | 'mode_switched'
+  | 'inputs_revoked'
   | 'capacity_evicted'
 
 export interface SandboxResetNotice {

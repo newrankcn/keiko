@@ -24,12 +24,15 @@ import type {
 } from '@keiko/protocol'
 import { NOOP_TELEMETRY, type TelemetryPort, type TelemetrySpanHandle, type TelemetryContext, QUESTION_TOOL_NAME, parseQuestionItems } from '@keiko/protocol'
 import {
+  ATTACHMENT_DOCUMENT_TOOL_NAME,
   BUILTIN_TOOL_NAMES,
   DEFAULT_BUILTIN_TOOL_POLICY,
   MEMORY_TOOL_NAMES,
   SANDBOX_TOOL_NAMES,
   TASK_GROUP_TOOL_NAMES,
   VAULT_WRITE_TOOL_NAMES,
+  isSessionFileTarget,
+  parseSessionFilePath,
   resolveAgentToolCapabilities,
   requiresVaultApproval,
   parseSecretBindingApprovalSummary,
@@ -37,6 +40,7 @@ import {
   redactSecretText,
 } from '@keiko/protocol'
 import { toModelToolName } from './tool-name-map.js'
+import { canReadSessionFiles, isPiBuiltinTool } from './pi-tools.js'
 import { getToolFileChange } from './file-change-tracking.js'
 import { isShellTool, resolveToolTimeoutMs } from './tool-timeout.js'
 import { assertJsonValue, validateExtensionValue, EXTENSION_TOOL_PREFIX, type ExtensionToolPort, type ExtensionToolSnapshot, type JsonObject } from '@keiko/protocol/extension/host'
@@ -120,6 +124,17 @@ export class PiToolRuntime {
     return this.tools.get(name)
   }
 
+  /** 仅真实的宿主 read 适配器可装配会话文件后端；扩展不能冒用同名能力。 */
+  hasSessionFileReader(): boolean {
+    const read = this.tools.get('read')
+    return read !== undefined && isPiBuiltinTool(read) && read.supportsSessionFiles
+  }
+
+  /** 当前可声明并授权 read 受管 URI 时，MCP 才能交付文件而非裁剪正文。 */
+  canDeliverMcpResultFile(config: RunContext['config']): boolean {
+    return this.hasSessionFileReader() && canReadSessionFiles(config)
+  }
+
   /** 返回所有内部稳定工具名，用于构建 Provider 协议名称映射。 */
   getNames(): string[] {
     return [...this.tools.keys()]
@@ -186,7 +201,8 @@ export class PiToolRuntime {
     const enabled = new Set(context.config.resourceAccess.enabledTools)
     const policy = context.config.resourceAccess.toolPolicy
     const builtins = [...this.tools.values(), ...(isSandbox ? [] : (context.config.extensionTools ?? []).map((tool) => this.fromExtension(tool)))].filter((tool) => {
-      if (isSandbox && !isToolAllowedInSandbox(tool.definition.name, context)) return false
+      if (isSandbox && (!isToolAllowedInSandbox(tool.definition.name, context) ||
+          tool.definition.name === 'read' && !this.canDeliverMcpResultFile(context.config))) return false
       if (!isSandbox && (SANDBOX_TOOL_NAMES as readonly string[]).includes(tool.definition.name)) return false
       if (tool.definition.name === QUESTION_TOOL_NAME &&
           context.config.execution.origin.kind !== 'local' &&
@@ -425,7 +441,19 @@ export class PiToolRuntime {
     ) {
       policy = 'allow'
     }
-    const inspectedResource = inspectResourceBoundary(call.name, input, context)
+    const requestedPath = call.name === 'read' && isPlainObject(input) ? input.path : undefined
+    const managedRead = isSessionFileTarget(requestedPath)
+    if (call.name === 'read' && (managedRead || isSandbox)) {
+      if (!managedRead || !this.canDeliverMcpResultFile(context.config)) {
+        return result(call.toolCallId, 'This run cannot read the requested file', 'TOOL_DENIED', startedAt)
+      }
+      if (typeof requestedPath !== 'string' || !parseSessionFilePath(requestedPath)) {
+        return result(call.toolCallId, 'Use the exact session-file:/<fileId> from fileRef.path', 'TOOL_ARGUMENT_INVALID', startedAt)
+      }
+    }
+    const inspectedResource: ResourceBoundaryInspection | undefined = managedRead
+      ? { reasons: [], action: 'read', targets: [requestedPath as string] }
+      : inspectResourceBoundary(call.name, input, context)
     const resourceApproval = resolveAccessPolicy(context).mode === 'full'
       ? inspectedResource?.reasons.includes('skill_bundle_read_only') ? inspectedResource : undefined
       : inspectedResource
@@ -693,15 +721,21 @@ export class PiToolRuntime {
       span = this.telemetry.startSpan('keiko.tool.execute', { scope: '@keiko/pi-runtime', kind: 'CLIENT', parent: parent ?? null,
         attributes: { 'keiko.agent.id': context.config.agentId, 'keiko.session.id': context.sessionId, 'keiko.run.id': context.runId,
           'keiko.tool.call_id': call.toolCallId, 'keiko.tool.name': call.name } })
-      const execution = await span.run(() => ready.dispatch(secrets))
+      const execution = await span.run(() => ready.dispatch(secrets, context.onMcpFileDelivery))
       span.end(execution.result.status === 'failed' ? 'ERROR' : 'UNSET', execution.result.errorCode)
       prepared = undefined
-      const rawResult: ToolResult = execution.stagedFiles?.length
-        ? { ...execution.result, stagedFileIds: execution.stagedFiles.map((file) => file.fileId) }
-        : execution.result
+      if (execution.stagedFiles?.length) {
+        // MCP 已联合脱敏并按完整交付包限额；再次替换或截断会破坏宿主生成的引用。
+        return { type: 'result', result: { ...execution.result, durationMs: Date.now() - startedAt,
+          stagedFileIds: execution.stagedFiles.map((file) => file.fileId) }, content: execution.content }
+      }
+      if (execution.result.errorCode === 'MCP_RESULT_DELIVERY_FAILED' || execution.result.errorCode === 'ATTACHMENT_STORAGE_FULL') {
+        // 固定短诊断不属于结果正文预算，即使预算为零也要说明远端已返回、文件未保存。
+        return { type: 'result', result: { ...execution.result, durationMs: Date.now() - startedAt } }
+      }
       return {
         type: 'result',
-        result: truncate(redactToolResult(rawResult, secrets), context.config.limits.maxToolOutputBytes, startedAt),
+        result: truncate(redactToolResult(execution.result, secrets), context.config.limits.maxToolOutputBytes, startedAt),
         content: execution.content?.map((item) => item.type === 'text' ? { ...item, text: redactSecrets(item.text, secrets) } : item),
       }
     } catch (error) {
@@ -764,6 +798,7 @@ export class PiToolRuntime {
       approvalId,
       environmentRef: access.environmentRef,
       mcpSnapshot: context.config.mcp,
+      ...(this.canDeliverMcpResultFile(context.config) ? { mcpResultFileDelivery: true } : {}),
       skillResources: context.skillResources,
       isPublishedSkillPath: context.skillResources ? context.skillBundlePathGuard : undefined,
       toolCallId: call.toolCallId,
@@ -1205,8 +1240,9 @@ const SANDBOX_MEMORY_WRITE_TOOLS = new Set(['memory_write', 'memory_delete'])
  * 无论 Agent 是否处于 full 模式，宿主文件、Shell、网络、Vault、Profile、Plan 与扩展工具均不可被分发。
  */
 function isToolAllowedInSandbox(toolName: string, context: RunContext): boolean {
-  if ((SANDBOX_TOOL_NAMES as readonly string[]).includes(toolName) || toolName === 'attachment_read') return true
+  if ((SANDBOX_TOOL_NAMES as readonly string[]).includes(toolName) || toolName === 'attachment_read' || toolName === ATTACHMENT_DOCUMENT_TOOL_NAME) return true
   const capabilities = context.config.toolCapabilities ?? resolveAgentToolCapabilities('sandbox')
+  if (toolName === 'read') return canReadSessionFiles(context.config)
   if (capabilities.todo && (TASK_GROUP_TOOL_NAMES as readonly string[]).includes(toolName)) return true
   if (capabilities.memoryRead && SANDBOX_MEMORY_READ_TOOLS.has(toolName)) return true
   if (capabilities.memoryWrite && SANDBOX_MEMORY_WRITE_TOOLS.has(toolName)) return true

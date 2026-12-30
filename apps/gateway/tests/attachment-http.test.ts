@@ -1,5 +1,5 @@
 import { statfs } from 'node:fs/promises'
-import { CHAT_ATTACHMENT_LIMITS, CHAT_IMAGE_LIMITS, SANDBOX_CHAT_ATTACHMENT_LIMITS } from '@keiko/protocol'
+import { CHAT_ATTACHMENT_LIMITS, CHAT_DOCUMENT_ATTACHMENT_LIMITS, CHAT_IMAGE_LIMITS } from '@keiko/protocol'
 import Fastify from 'fastify'
 import { describe, expect, it, vi } from 'vitest'
 import { attachmentStorageError, checkAttachmentSpace } from '../src/infrastructure/attachment-space.js'
@@ -22,7 +22,17 @@ describe('附件 HTTP 与磁盘边界', () => {
     expect(attachmentStorageError(other)).toBe(other)
   })
 
-  it('隔离 JSON 和原始字节，下载强制附件，旧限制与完整列表不被分页覆盖', async () => {
+  it('解析器未就绪时，两种消息均不声明可上传文档', async () => {
+    const app = Fastify()
+    registerGatewayResponses(app)
+    await registerAttachmentRoutes(app, { supportsDocuments: false } as never, {} as never)
+    try {
+      expect((await app.inject('/v1/attachments/limits')).json().data).toEqual({ limits: CHAT_IMAGE_LIMITS,
+        attachmentLimits: CHAT_ATTACHMENT_LIMITS, sandboxAttachmentLimits: CHAT_ATTACHMENT_LIMITS })
+    } finally { await app.close() }
+  })
+
+  it('隔离 JSON 和原始字节，下载强制附件，兼容字段与完整列表不被新版覆盖', async () => {
     const app = Fastify()
     registerGatewayResponses(app)
     const file = { id: 'fil_' + crypto.randomUUID(), kind: 'file', fileName: '配置.json', mimeType: 'text/plain' }
@@ -30,14 +40,14 @@ describe('附件 HTTP 与磁盘边界', () => {
     const uploadFromWeb = vi.fn().mockResolvedValue(file).mockRejectedValueOnce(attachmentStorageError({ code: 'EDQUOT' }))
     const listFilePage = vi.fn().mockResolvedValue({ items: [file], nextCursor: file.id })
     const listFiles = vi.fn().mockResolvedValue([file, file])
-    await registerAttachmentRoutes(app, { uploadFromWeb, content: async () => ({ bytes, attachment: file }) } as never,
+    await registerAttachmentRoutes(app, { supportsDocuments: true, uploadFromWeb, content: async () => ({ bytes, attachment: file }) } as never,
       { listFilePage, listFiles } as never)
     try {
       const url = '/v1/sessions/s/attachments'
       const post = () => app.inject({ method: 'POST', url, headers: { 'content-type': 'application/json', 'idempotency-key': 'retry',
         'x-keiko-file-name': encodeURIComponent(file.fileName) }, payload: bytes })
-      expect((await app.inject('/v1/attachments/limits')).json().data).toEqual({ limits: CHAT_IMAGE_LIMITS, attachmentLimits: CHAT_ATTACHMENT_LIMITS,
-        sandboxAttachmentLimits: SANDBOX_CHAT_ATTACHMENT_LIMITS })
+      expect((await app.inject('/v1/attachments/limits')).json().data).toEqual({ limits: CHAT_IMAGE_LIMITS,
+        attachmentLimits: CHAT_DOCUMENT_ATTACHMENT_LIMITS, sandboxAttachmentLimits: CHAT_DOCUMENT_ATTACHMENT_LIMITS })
       const full = await post()
       expect(full.statusCode).toBe(507)
       expect(full.json().code).toBe(51307)

@@ -16,13 +16,67 @@ export const CHAT_ATTACHMENT_LIMITS = {
   file: { encoding: 'utf-8' },
 } as const
 
+/** Desktop/Web 支持经过内容验证的文档，不包含任意 Office 文件或压缩包。 */
+export const CHAT_DOCUMENT_MIME_TYPES = {
+  pdf: 'application/pdf',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  xls: 'application/vnd.ms-excel',
+} as const
+export type ChatDocumentFormat = keyof typeof CHAT_DOCUMENT_MIME_TYPES
+
+/** HTTP 限额视图；旧沙盒响应不含 file，旧普通响应不含 documentMimeTypes。 */
+export interface ChatAttachmentUploadLimits {
+  readonly maxCount: number
+  readonly maxFileBytes: number
+  readonly maxTotalBytes: number
+  readonly image: typeof CHAT_IMAGE_LIMITS
+  readonly file?: { readonly encoding: 'utf-8'; readonly documentMimeTypes?: readonly string[] }
+}
+
+/** 普通与沙盒的新版消息使用相同文档类型和单次预算。 */
+export const CHAT_DOCUMENT_ATTACHMENT_LIMITS = {
+  ...CHAT_ATTACHMENT_LIMITS,
+  file: { ...CHAT_ATTACHMENT_LIMITS.file, documentMimeTypes: Object.values(CHAT_DOCUMENT_MIME_TYPES) },
+} as const
+
+/** 两类本地会话共用的只读文档工具与输出预算。 */
+export const ATTACHMENT_DOCUMENT_TOOL_NAME = 'attachment_document_read'
+export const CHAT_DOCUMENT_READ_LIMITS = {
+  maxOutputBytes: 32 * 1024, maxPages: 10_000, maxRows: 100, maxColumns: 32, maxRowNumber: 1_048_576, maxColumnNumber: 16_384,
+} as const
+
+/** 页码、行列从 1 开始；PDF 文本或工作表列表的续读偏移从 0 开始。 */
+export interface ChatDocumentReadOptions {
+  page?: number
+  offset?: number
+  sheet?: string
+  row?: number
+  column?: number
+  rows?: number
+  columns?: number
+}
+
+export type ChatDocumentCell = string | number | boolean | null | { error: string }
+
+/** 不指定范围时返回目录；只提取文本或单元格值，不执行公式。 */
+export type ChatDocumentReadResult =
+  | { format: 'pdf'; pageCount: number }
+  | { format: 'pdf'; page: number; text: string; noText: boolean; nextOffset: number | null }
+  | { format: 'xlsx' | 'xls'; sheetCount: number; sheets: { name: string; visibility: string }[]; nextOffset: number | null }
+  | { format: 'xlsx' | 'xls'; sheet: string; column: number; rows: { row: number; cells: ChatDocumentCell[]; truncatedColumns?: number[] }[]; nextRow: number | null }
+
+/** 校验资料的实际格式标记，不信任客户端提供的 MIME。 */
+export function isChatDocumentFormat(value: unknown): value is ChatDocumentFormat {
+  return typeof value === 'string' && Object.hasOwn(CHAT_DOCUMENT_MIME_TYPES, value)
+}
+
 /** 通用文件和报告只限制单件，不限制会话历史。 */
 export const FILE_ATTACHMENT_LIMITS = {
   maxFileBytes: 50 * 1024 * 1024,
   maxFileNameLength: 160,
 } as const
 
-/** 沙盒数据文件保留原始字节；视觉子序列仍使用相同的单图、像素和合计限制。 */
+/** 仅用于历史沙盒清单和旧 Gateway 兼容；不用于新版上传或新消息准入。 */
 export const SANDBOX_CHAT_ATTACHMENT_LIMITS = {
   maxCount: CHAT_ATTACHMENT_LIMITS.maxCount,
   maxFileBytes: FILE_ATTACHMENT_LIMITS.maxFileBytes,
@@ -68,7 +122,11 @@ export interface ImageAttachment extends Attachment {
 }
 
 /** 消息只投影公开文件字段，不携带存储路径、来源或上传幂等键。 */
-export interface ChatFileAttachment extends Attachment { kind: 'file' }
+export interface ChatFileAttachment extends Attachment {
+  kind: 'file'
+  /** 仅由宿主在成功验证格式后登记；旧文件宣称相同 MIME 也不自动获得该标记。 */
+  documentFormat?: ChatDocumentFormat
+}
 /** 同一条消息按用户选择顺序排列的附件项，消费时才按 kind 区分。 */
 export type ChatAttachment = ImageAttachment | ChatFileAttachment
 
@@ -124,7 +182,13 @@ export function parseChatAttachmentIds(value: unknown): readonly string[] {
 export function projectChatAttachment(item: Attachment): ChatAttachment {
   const { id, fileName, mimeType, byteSize, sha256 } = item
   const common = { id, fileName, byteSize, sha256 }
-  if (item.kind === 'file' && isFileAttachmentId(id)) return { ...common, kind: 'file', mimeType }
+  if (item.kind === 'file' && isFileAttachmentId(id)) {
+    const { documentFormat } = item as ChatFileAttachment
+    if (documentFormat !== undefined && (!isChatDocumentFormat(documentFormat) || CHAT_DOCUMENT_MIME_TYPES[documentFormat] !== mimeType)) {
+      throw invalidAttachment('附件文档格式与类型不符')
+    }
+    return { ...common, kind: 'file', mimeType, ...(documentFormat ? { documentFormat } : {}) }
+  }
   if (item.kind === 'image' && isImageAttachmentId(id)) {
     const image = item as ImageAttachment
     return { ...common, kind: 'image', mimeType: image.mimeType, width: image.width, height: image.height }
@@ -132,7 +196,7 @@ export function projectChatAttachment(item: Attachment): ChatAttachment {
   throw invalidAttachment('附件 ID 与类型不符')
 }
 
-/** 消息清单的结构与预算校验；无会话上下文的历史读取可使用较宽的沙盒预算，准入仍须按实际模式校验。 */
+/** 新准入使用统一限制；只有读取既有记录或核实为原清单重放时使用历史沙盒预算。 */
 export function parseChatAttachments(value: unknown, mode: 'host' | 'sandbox' = 'host'): readonly ChatAttachment[] {
   if (value === undefined) return []
   if (!Array.isArray(value)) throw invalidAttachment('附件清单格式无效')
@@ -173,7 +237,16 @@ export function sandboxChatFilePath(item: Pick<Attachment, 'id' | 'fileName'>): 
   return `/attachments/${item.id}${suffix}`
 }
 
-/** 以字节而非扩展名判定普通聊天内容。识别出图片头后必须交给解码器。 */
+/** 只识别候选容器，不能据此认定 ZIP/OLE 为 Excel；Gateway 还须验证实际结构。 */
+export function detectChatDocumentFormat(bytes: Uint8Array): ChatDocumentFormat | undefined {
+  const head = String.fromCharCode(...bytes.subarray(0, 8))
+  if (head.startsWith('%PDF-')) return 'pdf'
+  if (head.startsWith('PK\x03\x04')) return 'xlsx'
+  if (head === '\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1') return 'xls'
+  return undefined
+}
+
+/** 文本及旧客户端准入只允许 UTF-8 和候选图片；已分类的文档不能按文本读取。 */
 export function inspectChatBytes(bytes: Uint8Array, name: string): 'image' | 'file' {
   if (hasChatImageHeader(bytes)) return 'image'
   const head = String.fromCharCode(...bytes.subarray(0, 16))
