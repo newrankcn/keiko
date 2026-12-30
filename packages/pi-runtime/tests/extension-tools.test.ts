@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { buildKeikoSessionKey, DEFAULT_AGENT_LIMITS, type AccessMode, type Approval, type RunContext,
+import { AUTOMATION_APPROVAL_REQUIRED, buildAutomationSessionKey, buildKeikoSessionKey, DEFAULT_AGENT_LIMITS, type AccessMode, type Approval, type RunContext,
   type SessionStore, type ToolCall, type ToolEffect, type ToolInvocationRecord } from '@keiko/protocol'
 import { describeExtensionTool, type ExtensionToolPort, type ExtensionToolSnapshot } from '@keiko/protocol/extension/host'
 import { SessionAccessState } from '../src/access-policy.js'
@@ -45,7 +45,7 @@ function fixture(effect: ToolEffect) {
   const runtime = new PiToolRuntime(store as unknown as SessionStore, [], undefined, undefined, undefined, port)
   const call: ToolCall = { toolCallId: 'tool_1', name: snapshot.name, arguments: '{"query":"sample"}' }
   const context = (mode: AccessMode, agentId = 'main'): RunContext => {
-    const sessionKey = buildKeikoSessionKey(agentId, 'keiko', 'desktop', 'local', 'route')
+    const sessionKey = buildKeikoSessionKey(agentId, 'route')
     return { runId: `run_${agentId}`, sessionId: `sess_${agentId}`, signal: new AbortController().signal,
       config: { agentId, modelId: 'test/model', modelConfigFingerprint: 'fp', systemPrompt: '',
         workingDirectory: { path: null, workDirectory: null }, limits: DEFAULT_AGENT_LIMITS,
@@ -95,6 +95,19 @@ describe('PiToolRuntime 的扩展工具可见性与准入', () => {
     const another = { ...f.call, toolCallId: 'tool_2' }
     expect(await f.runtime.invoke(another, context)).toMatchObject({ type: 'approval_required' })
     expect(f.port.invokeTool).toHaveBeenCalledTimes(1)
+  })
+
+  it('无人值守扩展调用需要审批时直接拒绝，不激活或分发 Host', async () => {
+    const f = fixture('write')
+    const context = f.context('auto')
+    const key = buildAutomationSessionKey('main', 'alog_ext')
+    context.config.execution = { version: 1, baseSessionKey: key, runtimeKey: key,
+      origin: { kind: 'automation', source: 'schedule', triggerId: 'alog_ext', automationId: 'auto_ext' } }
+    await expect(f.runtime.invoke(f.call, { ...context, parentToolCallId: 'codemode' }))
+      .resolves.toMatchObject({ type: 'result', result: { errorCode: AUTOMATION_APPROVAL_REQUIRED } })
+    expect(f.store.createApprovalAtomic).not.toHaveBeenCalled()
+    expect(f.port.activateTool).not.toHaveBeenCalled()
+    expect(f.port.invokeTool).not.toHaveBeenCalled()
   })
 
   it('Full 的 Code Mode 子调用免审批，仍确认 running 意图并保留原父调用身份', async () => {

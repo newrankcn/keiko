@@ -35,8 +35,8 @@ function createTempDir(): string {
 function createInputsDb() {
   const db = new Database(':memory:')
   dbs.push(db)
-  db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY);
-  INSERT INTO sessions(id) VALUES ('session-1');
+  db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, session_key TEXT NOT NULL);
+  INSERT INTO sessions(id, session_key) VALUES ('session-1', '${buildKeikoSessionKey('main', 'session-1')}');
   CREATE TABLE run_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, run_id TEXT, seq INTEGER,
     type TEXT NOT NULL, data_id TEXT, timestamp TEXT NOT NULL, data TEXT NOT NULL
@@ -146,6 +146,7 @@ describe('HTTP routes wake waiting_input runs and cancel approval expiry timers'
     const resume = vi.fn(async () => ({ id: 'run_q_1', sessionId: 'sess_1', status: 'running' as const }))
     const app = await createRouteApp({
       store: {
+        getRun: vi.fn(async () => ({ execution: { origin: { kind: 'local' } } }) as Run),
         getQuestion: vi.fn(async () => question),
         resolveQuestionAtomic: vi.fn(async () => resolvedQuestion),
       },

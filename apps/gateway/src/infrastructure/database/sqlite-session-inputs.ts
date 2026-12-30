@@ -13,7 +13,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type Database from 'better-sqlite3'
 import {
   assertSessionRecord, assertSessionInputTransition, conversationRecordId,
-  editCommandSpans, parseSessionInputPayload, parseSessionInputQueueState, parseSessionInputRecord, parseImageAttachmentIds,
+  editCommandSpans, parseSessionKey, parseSessionInputPayload, parseSessionInputQueueState, parseSessionInputRecord, parseImageAttachmentIds,
   type ChatAttachment, type Message, type SessionInputRecord, type SessionInputQueueState,
   type SessionInputSnapshot, type SubmitSessionInput, type WebInputOrigin, type WebReplyStatus, type WebReplyTarget,
 } from '@keiko/protocol'
@@ -382,9 +382,12 @@ export class SqliteSessionInputs {
     }
   }
 
+  /** 只回收正常对话已认领的输入；旧自动化队列记录保留原状，不恢复派发。 */
   recover(): void {
-    const sessions = this.db.prepare('SELECT id FROM sessions').all() as { id: string }[]
-    const rows = sessions.flatMap(({ id }) => this.db.prepare("SELECT CAST(id AS TEXT) AS id, session_id AS sessionId FROM run_events WHERE session_id = ? AND type = 'session.input.dispatching'").all(id) as { id: string; sessionId: string }[])
+    const sessions = this.db.prepare('SELECT id, session_key AS sessionKey FROM sessions').all() as { id: string; sessionKey: string }[]
+    const dispatching = this.db.prepare("SELECT CAST(id AS TEXT) AS id, session_id AS sessionId FROM run_events WHERE session_id = ? AND type = 'session.input.dispatching'")
+    const rows = sessions.flatMap(({ id, sessionKey }) => parseSessionKey(sessionKey).kind === 'automation' ? [] :
+      dispatching.all(id) as { id: string; sessionId: string }[])
     for (const row of rows) {
       const record = this.get(row.id, row.sessionId).record
       const channelSource = this.db.prepare(`SELECT 1 FROM channel_inbox_messages

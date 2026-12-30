@@ -16,22 +16,26 @@ import {
   compactNotificationText,
   conversationRecordId,
 } from '@keiko/protocol'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { acceptMessageAttachments, isAcceptedAttachmentList, markSandboxChatAttachmentsDelivered, releaseRemovedAttachments } from './sqlite-chat-attachments.js'
 import { QUESTION_TOOL_NAME, QUESTION_LIMITS, parseQuestionItems, parseQuestionResolution, questionResultOutput, type RunQuestion, type QuestionItem, type ResolveQuestionInput } from '@keiko/protocol'
 import type { HistoryBaseline, HistoryBatchInput, HistoryMessage, HistoryNewInput, HistoryPageInput } from '@keiko/protocol'
 import type Database from 'better-sqlite3'
+import type { RunState, RunSubmissionReceipt } from '@keiko/protocol'
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lt, max, or, sql } from 'drizzle-orm'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import {
   RUN_EVENT_TYPES,
+  AUTOMATION_RUN_TIMEOUT_MS,
   parseChatAttachments,
   createSessionFileRef,
   parseSessionFilePath,
   parseContentReferences,
   isRunTerminalStatus,
   isRunCancelPending,
+  isAutomationFollowupText,
+  serializeRunSubmissionRequest,
   requiresVaultApproval,
   assertRunExecutionSnapshot,
   assertRunExecutionSessionBinding,
@@ -307,6 +311,15 @@ export class SqliteAgentStore {
     return row ? { ...row, agentId: this.agentId } : null
   }
 
+  /** 只核验日志所指的原 Run 身份与状态，不读取结果或模型历史。 */
+  readAutomationRunState(session: Session, runId: string): (RunState & Pick<Run, 'execution'>) | null {
+    const row = this.database.select({ id: runs.id, sessionId: runs.sessionId, status: runs.status, errorReason: runs.errorReason })
+      .from(runs).where(and(eq(runs.id, runId), eq(runs.sessionId, session.id))).get()
+    if (!row) return null
+    const execution = this.projectAutomationSessionExecution(session, runId, this.readAutomationSessionEvidence(session.id, [runId]).get(runId))
+    return execution.origin.kind === 'automation' ? { ...row, execution, agentId: this.agentId } : null
+  }
+
   async getSession(id: string): Promise<Session | null> {
     const row = this.database.select().from(sessions).where(eq(sessions.id, id)).get()
     return row ? this.withSessionChannel(mapSession(row)) : null
@@ -574,7 +587,6 @@ export class SqliteAgentStore {
         r.updated_at AS updatedAt,
         r.result_code AS errorReason,
         s.title AS sessionTitle,
-        s.session_key AS sessionKey,
         (SELECT json_extract(e.data, '$.automation.automationId') FROM run_events e
           WHERE e.session_id = r.session_id AND e.run_id = r.id AND e.type = 'run.created'
           ORDER BY e.seq ASC LIMIT 1) AS automationId,
@@ -614,7 +626,6 @@ export class SqliteAgentStore {
       updatedAt: string
       errorReason: string | null
       sessionTitle: string | null
-      sessionKey: string
       automationId: string | null
       approvalId: string | null
       approvalToolName: string | null
@@ -629,7 +640,7 @@ export class SqliteAgentStore {
     for (const row of rows) {
       if (this.deletions.find(row.sessionId)) continue
       const sessionTitle = normalizeSessionTitle(row.sessionTitle, 80)
-      const automationId = resolveAttentionAutomationId(row.sessionKey, row.automationId)
+      const automationId = notificationAutomationId(row.automationId)
       if (row.status === 'waiting_approval') {
         const id = row.approvalId ? `approval:${row.approvalId}` : `approval-run:${row.runId}`
         const summary = buildApprovalSummary(row.approvalToolName, row.approvalSummary)
@@ -877,7 +888,7 @@ export class SqliteAgentStore {
   /** 原始输入或方案目标与 Run 同事务提交；实施可同时退出计划模式，但不提交初始聊天消息。 */
   async createRunAtomic(params: {
     run: Run
-    submission?: import('@keiko/protocol').RunSubmissionReceipt
+    submission?: RunSubmissionReceipt
     config: import('@keiko/protocol').RunExecutionConfig
     userMessage?: Message
     createdEvent: RunEvent
@@ -885,6 +896,7 @@ export class SqliteAgentStore {
   }, admission: {
     mcp: boolean
     channel: boolean
+    automationFollowup?: boolean
     /** 事务提交后才登记内存命名任务，回滚不入队。 */
     onSessionTitle?: (job: SessionTitleJob) => void
   } = {
@@ -927,6 +939,13 @@ export class SqliteAgentStore {
       assertRunExecutionSnapshot(run.execution)
       assertRunExecutionSessionBinding(run.execution, mapSession(session))
       const execution = run.execution
+      const followup = execution.origin.kind === 'local' && parseSessionKey(session.sessionKey).kind === 'automation'
+      if (followup && (!admission.automationFollowup || session.status !== 'active' || !userMessage ||
+          !params.submission || params.submission.requestHash !== automationFollowupRequestHash(run.input, execution) ||
+          inputRef !== undefined || params.inputRevision !== undefined || run.planImplementation || data.automation !== undefined ||
+          run.references?.length || run.attachments?.length || run.commandSpans?.length || !isAutomationFollowupText(run.input))) {
+        throw storageConflict('独立自动化输出仅支持经授权的纯文字直发续聊', 'AUTOMATION_SESSION_UNAVAILABLE')
+      }
       const existingAttachments = session.executionMode === 'sandbox' && execution.origin.kind === 'local' &&
         inputRef !== undefined && params.inputRevision !== undefined && isAcceptedAttachmentList(this.sqlite, run.sessionId,
           (run.attachments ?? []).map((item) => item.id), { kind: 'queued', inputRef, revision: params.inputRevision })
@@ -934,7 +953,7 @@ export class SqliteAgentStore {
       if (run.attachments?.some((item) => item.kind === 'file') && execution.origin.kind !== 'local') {
         throw storageConflict('当前来源不支持聊天文件', 'ATTACHMENT_INVALID')
       }
-      if (execution.origin.kind === 'web' || (execution.origin.kind === 'local' && this.inputs.hasPending(run.sessionId))) {
+      if (execution.origin.kind === 'web' || (execution.origin.kind === 'local' && !followup && this.inputs.hasPending(run.sessionId))) {
         if (!inputRef || this.inputs.queue(run.sessionId)?.pausedReason) throw storageConflict('会话仍有待发送消息', 'WORKSPACE_BUSY')
         const pending = this.inputs.get(inputRef, run.sessionId).record
         if (execution.origin.kind === 'web' && (!isDeepStrictEqual(execution.origin, pending.webOrigin) ||
@@ -986,7 +1005,7 @@ export class SqliteAgentStore {
         }
         if (planCommand) transaction.update(sessions).set({ mode: 'plan' }).where(eq(sessions.id, run.sessionId)).run()
       }
-      if (userMessage && execution.origin.kind !== 'automation' && session.title === null && !isPlanModeOnlyRun(run)) {
+      if (userMessage && execution.origin.kind !== 'automation' && !followup && session.title === null && !isPlanModeOnlyRun(run)) {
         // 只为首次实际输入命名；清空已有对话的标题不会重新触发，独立 /plan 不占用首次输入。
         const contents = this.readContentIndex(run.sessionId, transaction as unknown as AgentDatabase)
         const previousInput = transaction.select().from(runs).where(and(
@@ -1057,6 +1076,10 @@ export class SqliteAgentStore {
       const row = transaction.select().from(runs).where(eq(runs.id, params.runId)).get()
       if (!row) throw storageConflict('Run not found', 'RUN_NOT_FOUND')
       const run = this.readRun(row, database)
+      const conflict = params.input.kind === 'edit' ? 'MESSAGE_EDIT_CONFLICT' : 'RUN_CONTINUATION_CONFLICT'
+      if (parseSessionKey(run.execution.baseSessionKey).kind === 'automation') {
+        throw storageConflict('自动化会话不能编辑或重开历史任务', conflict)
+      }
       const previous = this.readRunReopen(run.id, database)
       const originalIds = run.attachments?.map((item) => item.id) ?? []
       const requestedIds = params.input.kind === 'edit' ? params.input.attachmentIds ?? originalIds : originalIds
@@ -1070,7 +1093,6 @@ export class SqliteAgentStore {
         }
         return { run, changed: false }
       }
-      const conflict = params.input.kind === 'edit' ? 'MESSAGE_EDIT_CONFLICT' : 'RUN_CONTINUATION_CONFLICT'
       if (this.inputs.hasPending(run.sessionId)) throw storageConflict('请先处理待发送队列', 'WORKSPACE_BUSY')
       if (params.input.kind === 'edit' && this.sqlite.prepare("SELECT 1 FROM run_events WHERE session_id = ? AND type = 'session.input.delivered' AND json_extract(data, '$.runId') = ? AND json_extract(data, '$.delivery') = 'steer' LIMIT 1").get(run.sessionId, run.id)) {
         throw storageConflict('含引导消息的任务暂不支持整轮编辑', 'MESSAGE_EDIT_CONFLICT')
@@ -1250,6 +1272,11 @@ export class SqliteAgentStore {
         status: runs.status, errorReason: runs.errorReason, sessionId: runs.sessionId, sessionKey: sessions.sessionKey,
       }).from(runs).innerJoin(sessions, eq(sessions.id, runs.sessionId)).where(eq(runs.id, runId)).get()
       if (!current || isRunTerminalStatus(current.status)) return false
+      const automationSession = parseSessionKey(current.sessionKey).kind === 'automation'
+      if ((toStatus === 'waiting_approval' || toStatus === 'waiting_input') && automationSession &&
+          this.readRunExecution({ id: runId, sessionId: current.sessionId }).origin.kind === 'automation') {
+        throw storageConflict('自动化执行不等待人工操作', 'AUTOMATION_STATE_CONFLICT')
+      }
       // 取消意图成立后只允许同一个状态的重试或 cancelled 终态，迟到回调不能改写控制面事实。
       if (
         current.status === 'cancelling' && toStatus !== 'cancelled' &&
@@ -1268,7 +1295,8 @@ export class SqliteAgentStore {
         inArray(runs.status, [...fromStatuses]),
       )).run()
       if (result.changes === 0) return false
-      if (['failed', 'cancelled', 'cancelling'].includes(toStatus) && this.inputs.queue(current.sessionId) && !isSharedChannelSession(current.sessionKey)) {
+      if (['failed', 'cancelled', 'cancelling'].includes(toStatus) && !automationSession &&
+          this.inputs.queue(current.sessionId) && !isSharedChannelSession(current.sessionKey)) {
         this.inputs.pause(current.sessionId, toStatus === 'failed' ? 'RUN_FAILED' : 'USER_CANCELLED')
       }
       if (isRunTerminalStatus(toStatus) || toStatus === 'cancelling') {
@@ -2028,9 +2056,7 @@ export class SqliteAgentStore {
       const run = transaction.select().from(runs).where(eq(runs.id, input.runId)).get()
       const session = run && transaction.select().from(sessions).where(eq(sessions.id, run.sessionId)).get()
       if (!run || !session) throw storageConflict('原任务不存在', 'RUN_NOT_FOUND')
-      assertRunExecutionSessionBinding(this.readRunExecution(run), mapSession(session))
-      const originKind = this.readRunExecution(run).origin.kind
-      if (originKind !== 'local' && originKind !== 'automation') throw storageConflict('本任务不能使用 Web 提问', 'QUESTION_FORBIDDEN')
+      if (this.readRunExecution(run).origin.kind !== 'local') throw storageConflict('本任务不能使用 Web 提问', 'QUESTION_FORBIDDEN')
       const call = transaction.select(TOOL_SELECTION).from(toolInvocations).where(and(eq(toolInvocations.runId, run.id), eq(toolInvocations.toolCallId, input.toolCallId))).get()
       if (!call || call.resultRef || call.name !== QUESTION_TOOL_NAME || call.parentToolCallId ||
           JSON.stringify(parseQuestionItems(JSON.parse(mapToolInvocation(call,
@@ -2086,9 +2112,7 @@ export class SqliteAgentStore {
       mapQuestion(current)
       const run = transaction.select().from(runs).where(eq(runs.id, runId)).get()
       const session = run && transaction.select().from(sessions).where(eq(sessions.id, run.sessionId)).get()
-      const resolveOriginKind = run && session ? this.readRunExecution(run).origin.kind : null
-      if (!run || !session || (resolveOriginKind !== 'local' && resolveOriginKind !== 'automation')) throw storageConflict('问题来源不允许回答', 'QUESTION_FORBIDDEN')
-      assertRunExecutionSessionBinding(this.readRunExecution(run), mapSession(session))
+      if (!run || !session || this.readRunExecution(run).origin.kind !== 'local') throw storageConflict('问题来源不允许回答', 'QUESTION_FORBIDDEN')
       const resolved = parseQuestionResolution(current, input)
       const status = resolved.action === 'answer' ? 'answered' : 'skipped'
       const answers = resolved.action === 'answer' ? resolved.answers : null
@@ -2122,10 +2146,13 @@ export class SqliteAgentStore {
     }
     await this.prepareRun(approval.runId)
     await this.writeTransaction((transaction) => {
-      const run = transaction.select({
-        status: runs.status,
-      }).from(runs).where(eq(runs.id, approval.runId)).get()
+      const run = transaction.select({ status: runs.status, sessionId: runs.sessionId, sessionKey: sessions.sessionKey })
+        .from(runs).innerJoin(sessions, eq(sessions.id, runs.sessionId)).where(eq(runs.id, approval.runId)).get()
       if (!run || isRunTerminalStatus(run.status) || isRunCancelPending(run)) return
+      if (parseSessionKey(run.sessionKey).kind === 'automation' &&
+          this.readRunExecution({ id: approval.runId, sessionId: run.sessionId }).origin.kind === 'automation') {
+        throw storageConflict('自动化执行不创建人工审批', 'AUTOMATION_STATE_CONFLICT')
+      }
       const database = transaction as unknown as AgentDatabase
       const invocation = transaction.select(TOOL_SELECTION).from(toolInvocations).where(and(
         eq(toolInvocations.runId, approval.runId), eq(toolInvocations.toolCallId, approval.toolCallId),
@@ -2302,6 +2329,10 @@ export class SqliteAgentStore {
         throw storageConflict('Session history has expired', 'SESSION_EXPIRED')
       }
       if (current.status === nextStatus) return mapApproval(current)
+      if (parentSession && parseSessionKey(parentSession.sessionKey).kind === 'automation' &&
+          this.readRunExecution({ id: current.runId, sessionId: parentSession.id }).origin.kind === 'automation') {
+        throw storageConflict('自动化执行不等待人工审批', 'AUTOMATION_STATE_CONFLICT')
+      }
       if (current.status !== 'pending') {
         throw storageConflict('Approval cannot be resolved from its current status', 'APPROVAL_CONFLICT')
       }
@@ -2430,6 +2461,20 @@ export class SqliteAgentStore {
     return row?.recordId ?? '0'
   }
 
+  /** 只认最早 running 事件；旧事件按同一固定预算派生，不使用最近接管时间。 */
+  getAutomationRunDeadline(runId: string): number | null {
+    const row = this.sqlite.prepare(`SELECT timestamp, json_extract(data, '$.automationDeadlineAt') AS deadline
+      FROM run_events WHERE session_id = (SELECT session_id FROM runs WHERE id = ?) AND run_id = ?
+        AND type = 'run.status_changed' AND json_extract(data, '$.to') = 'running' ORDER BY seq ASC LIMIT 1`)
+      .get(runId, runId) as { timestamp: string; deadline: string | null } | undefined
+    if (!row) return null
+    const deadline = Date.parse(row.timestamp) + AUTOMATION_RUN_TIMEOUT_MS
+    if (!Number.isFinite(deadline) || (row.deadline !== null && Date.parse(row.deadline) !== deadline)) {
+      throw storageConflict('自动化首次启动事件的截止时间无效', 'STORAGE_CONSISTENCY_ERROR')
+    }
+    return deadline
+  }
+
   /** 只读最新已持久化提示，不扫描全量正文，也不依赖观察是否仍保留。 */
   async getRunObservation(runId: string): Promise<import('@keiko/protocol').TelemetryContext | undefined> {
     const owner = this.sqlite.prepare('SELECT session_id AS sessionId FROM runs WHERE id = ?').get(runId) as { sessionId: string } | undefined
@@ -2471,13 +2516,15 @@ export class SqliteAgentStore {
     contents: ContentIndex,
   ): Run[] {
     if (!selected.length) return []
+    const automationEvidence = sessionKind === 'automation'
+      ? this.readAutomationSessionEvidence(sessionRow.id, selected.map((row) => row.id)) : undefined
     const createdByRun = new Map<string, RunCreatedEventData | undefined>()
     const inputRefs: string[] = []
     for (const row of selected) {
       const runEventsForRow = eventsByRun.get(row.id) ?? []
       const created = runEventsForRow.find((event) => event.type === 'run.created')?.data as RunCreatedEventData | undefined
       createdByRun.set(row.id, created)
-      if (created?.inputRef) inputRefs.push(created.inputRef)
+      if (!automationEvidence && created?.inputRef) inputRefs.push(created.inputRef)
     }
 
     const inboxByEventRef = new Map<string, InboxRow>()
@@ -2526,7 +2573,9 @@ export class SqliteAgentStore {
       const inputRef = created?.inputRef
       const inbound = inputRef ? inboxByEventRef.get(inputRef) : undefined
       let execution: RunExecutionSnapshot
-      if (inbound) {
+      if (automationEvidence) {
+        execution = this.projectAutomationSessionExecution(mappedSession, row.id, automationEvidence.get(row.id), contents)
+      } else if (inbound) {
         if (inbound.session_id !== sessionRow.id) {
           throw storageConflict('Run inbound binding is invalid', 'CHANNEL_ROUTE_INVALID')
         }
@@ -2537,17 +2586,6 @@ export class SqliteAgentStore {
         execution = this.channelExecution(inbound, sessionRow.sessionKey)
       } else if (sessionKind === 'local') {
         execution = { version: 1, runtimeKey: sessionRow.sessionKey, baseSessionKey: sessionRow.sessionKey, origin: { kind: 'local' } }
-      } else if (sessionKind === 'automation') {
-        const auto = created?.automation
-        if (!auto) {
-          throw storageConflict('Automation Run creation event is missing origin metadata', 'STORAGE_CONSISTENCY_ERROR')
-        }
-        execution = {
-          version: 1,
-          runtimeKey: sessionRow.sessionKey,
-          baseSessionKey: sessionRow.sessionKey,
-          origin: { kind: 'automation', automationId: auto.automationId, triggerId: auto.triggerId, source: auto.source },
-        }
       } else {
         const claimed = inputRef ? this.inputs.get(inputRef, sessionRow.id).record : null
         if (!claimed?.webOrigin || claimed.state !== 'delivered' || claimed.delivery !== 'queue' || claimed.runId !== row.id) {
@@ -2633,10 +2671,65 @@ export class SqliteAgentStore {
     return cache
   }
 
+  /** 在单条和批量读取中使用相同的来源证据；只查询创建、直发回执及首条正式消息。 */
+  private readAutomationSessionEvidence(sessionId: string, runIds: readonly string[]): ReadonlyMap<string, readonly SessionRecordEnvelope[]> {
+    const rows = this.sqlite.prepare(`SELECT e.session_id AS sessionId, e.run_id AS runId, e.type, e.seq, e.data_id AS dataId,
+        e.timestamp, e.data, CASE WHEN e.type = 'session.run_submission' THEN EXISTS (
+          SELECT 1 FROM run_events other WHERE other.session_id = e.session_id AND other.type = e.type
+            AND other.data_id = e.data_id AND other.id <> e.id) ELSE 0 END AS duplicateKey
+      FROM run_events e WHERE e.session_id = ? AND e.run_id IN (${runIds.map(() => '?').join(',')})
+      AND (e.type IN ('run.created', 'session.run_submission') OR
+        (e.type = 'message.committed' AND (e.seq = 2 OR json_type(e.data, '$.inputRef') IS NOT NULL)))`)
+      .all(sessionId, ...runIds) as Array<SessionRecordEnvelope & { runId: string; data: string; duplicateKey: number }>
+    const evidence = new Map<string, SessionRecordEnvelope[]>()
+    for (const row of rows) {
+      if (row.duplicateKey) throw storageConflict('直发回执键重复', 'STORAGE_CONSISTENCY_ERROR')
+      const record = { ...row, data: JSON.parse(row.data) as unknown }
+      assertSessionRecord(record)
+      const group = evidence.get(row.runId)
+      if (group) group.push(record)
+      else evidence.set(row.runId, [record])
+    }
+    return evidence
+  }
+
+  /** 有效自动化创建与有效人工直发互斥；缺失元数据不等于人工输入。 */
+  private projectAutomationSessionExecution(session: Session, runId: string, evidence: readonly SessionRecordEnvelope[] = [], contents?: ContentIndex): RunExecutionSnapshot {
+    const createdRows = evidence.filter((record) => record.type === 'run.created')
+    const receipts = evidence.filter((record) => record.type === 'session.run_submission')
+    const commits = evidence.filter((record) => record.type === 'message.committed')
+    const data = createdRows[0]?.data as RunCreatedEventData | undefined
+    const initial = commits[0]?.data as MessageCommittedEventData | undefined
+    const invalid = () => storageConflict('自动化会话中的 Run 来源证据缺失或冲突', 'STORAGE_CONSISTENCY_ERROR')
+    if (createdRows.length !== 1 || createdRows[0]!.seq !== 1 || !data || data.runId !== runId || data.sessionId !== session.id ||
+        data.inputRef !== undefined || data.planImplementation !== undefined || commits.length !== 1 || commits[0]!.seq !== 2 ||
+        initial?.inputRef !== undefined || initial?.messageCommit?.role !== 'user' ||
+        !data.inputSourceRef || initial.messageCommit.sourceRef !== data.inputSourceRef) throw invalid()
+    const base = { version: 1 as const, runtimeKey: session.sessionKey, baseSessionKey: session.sessionKey }
+    if (data.automation !== undefined) {
+      if (receipts.length || !data.automation) throw invalid()
+      const { automationId, triggerId, source } = data.automation
+      const execution = { ...base, origin: { kind: 'automation' as const, automationId, triggerId, source } }
+      try { assertRunExecutionSessionBinding(execution, session) } catch { throw invalid() }
+      return execution
+    }
+    const execution = { ...base, origin: { kind: 'local' as const } }
+    if (receipts.length !== 1) throw invalid()
+    const body = (contents ?? this.readContentIndex(session.id)).get(data.inputSourceRef)
+    if (!body || body.runId !== runId || body.role !== 'user' || !isAutomationFollowupText(body.content) ||
+        body.attachments?.length || body.references?.length || body.commandSpans?.length ||
+        (receipts[0]!.data as RunSubmissionReceipt).requestHash !== automationFollowupRequestHash(body.content, execution)) throw invalid()
+    return execution
+  }
+
   /** 渠道会话按创建输入区分真实收件和 Web 续聊，目标收件只负责寻址。 */
   private readRunExecution(row: Pick<RunRow, 'id' | 'sessionId'>, database: AgentDatabase = this.database): RunExecutionSnapshot {
     const session = database.select().from(sessions).where(eq(sessions.id, row.sessionId)).get()
     if (!session) throw storageConflict('Run Session is unavailable', 'SESSION_NOT_FOUND')
+    const kind = parseSessionKey(session.sessionKey).kind
+    if (kind === 'automation') {
+      return this.projectAutomationSessionExecution(mapSession(session), row.id, this.readAutomationSessionEvidence(row.sessionId, [row.id]).get(row.id))
+    }
     const created = database.select({ data: runEvents.data }).from(runEvents).where(and(
       this.eventRunScope(row.id), eq(runEvents.type, 'run.created'),
     )).orderBy(asc(runEvents.seq)).get()
@@ -2657,20 +2750,8 @@ export class SqliteAgentStore {
       }
       execution = this.channelExecution(inbound)
     } else {
-      const kind = parseSessionKey(session.sessionKey).kind
       if (kind === 'local') {
         execution = { version: 1, runtimeKey: session.sessionKey, baseSessionKey: session.sessionKey, origin: { kind: 'local' } }
-      } else if (kind === 'automation') {
-        const auto = (created?.data as RunCreatedEventData | undefined)?.automation
-        if (!auto) {
-          throw storageConflict('Automation Run creation event is missing origin metadata', 'STORAGE_CONSISTENCY_ERROR')
-        }
-        execution = {
-          version: 1,
-          runtimeKey: session.sessionKey,
-          baseSessionKey: session.sessionKey,
-          origin: { kind: 'automation', automationId: auto.automationId, triggerId: auto.triggerId, source: auto.source },
-        }
       } else {
         const input = inputRef ? this.inputs.get(inputRef, session.id).record : null
         if (!input?.webOrigin || input.state !== 'delivered' || input.delivery !== 'queue' || input.runId !== row.id) {
@@ -2873,10 +2954,10 @@ export class SqliteAgentStore {
           .where(and(this.eventRunScope(event.runId), eq(runEvents.type, 'run.created')))
           .orderBy(asc(runEvents.seq)).get()
         const rawAutoId = (created?.data as RunCreatedEventData | undefined)?.automation?.automationId ?? null
-        automationId = resolveAttentionAutomationId(owner.sessionKey, rawAutoId)
+        automationId = notificationAutomationId(rawAutoId)
       }
-      // 自动化高频正常完成不触发桌面离散弹窗轰炸；审批、提问、失败与中断正常推送。
-      const skipAutomationCompletion = sessionKind === 'automation' && event.type === 'run.completed'
+      // 只抑制调度触发的正常完成；独立会话中的人工续聊仍按普通对话通知。
+      const skipAutomationCompletion = Boolean(automationId) && event.type === 'run.completed'
       const notification = skipAutomationCompletion
         ? null
         : buildNotificationEventPayload({
@@ -3033,13 +3114,8 @@ function buildNotificationEventPayload(params: {
   return null
 }
 
-function resolveAttentionAutomationId(sessionKey: string, fromEvent: string | null): string | undefined {
-  if (typeof fromEvent === 'string' && fromEvent.trim()) return fromEvent.trim()
-  try {
-    const parts = parseSessionKey(sessionKey)
-    if (parts.kind === 'automation' && parts.routeId.startsWith('auto_')) return parts.routeId
-  } catch { /* ignore */ }
-  return undefined
+function notificationAutomationId(fromEvent: string | null): string | undefined {
+  return typeof fromEvent === 'string' && fromEvent.trim() ? fromEvent.trim() : undefined
 }
 
 /** Session 枚举在创建、读取和更新事务内核验；未知 execution_mode 绝不降级推断为 host。 */
@@ -3082,6 +3158,11 @@ function mapSession(row: typeof sessions.$inferSelect): Session {
     permissionMode: row.permissionMode ?? null,
     revision: String(row.version ?? 1),
   }
+}
+
+/** 追问只可能是无附加载荷的本地直发；摘要核对回执确实绑定这条原文。 */
+function automationFollowupRequestHash(input: string, execution: RunExecutionSnapshot): string {
+  return createHash('sha256').update(serializeRunSubmissionRequest({ input, execution })).digest('hex')
 }
 
 /** 单轮与批量快照共用互斥校验；不能将普通消息引用损坏降级为空输入任务。 */

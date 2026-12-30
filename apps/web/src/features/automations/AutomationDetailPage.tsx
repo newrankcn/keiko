@@ -302,6 +302,7 @@ export function AutomationDetailPage({
               variant="outline"
               size="sm"
               disabled={busyAction !== null}
+              title="立即触发一次真实执行，权限和 30 分钟时限与定时执行相同"
               onClick={() => void handleRunNow()}
             >
               <Zap className="h-3.5 w-3.5" aria-hidden="true" />
@@ -495,7 +496,7 @@ export function AutomationDetailPage({
 
             {logs.length === 0 ? (
               <p className="py-10 text-center text-[13px] text-muted-foreground">
-                暂无执行记录，等待下次计划触发或点击上方「立即运行」试跑。
+                暂无执行记录。可等待下次计划触发，或点击「立即运行」触发一次真实执行。
               </p>
             ) : (
               <div className="divide-y divide-border/60 rounded-xl border border-border/70">
@@ -602,7 +603,7 @@ export function AutomationDetailPage({
           <DialogHeader>
             <DialogTitle>永久删除自动化规则</DialogTitle>
             <DialogDescription>
-              删除「{automation?.title}」将同时永久删除其全部执行日志以及关联的自动化会话与对话正文，且不可恢复。确定删除吗？
+              删除「{automation?.title}」将永久删除全部执行日志、关联会话和其中的人工追问，且不可恢复。确定删除吗？
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

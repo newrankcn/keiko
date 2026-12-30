@@ -596,3 +596,8 @@
 [data-keiko-desktop-platform] .desktop-modal-top-inset {
   padding-top: var(--desktop-titlebar-height);
 }
+
+/* 透明上边框让绝对定位的工具栏避开 Windows 原生标题栏，同时保留顶部遮罩。 */
+[data-keiko-desktop-platform="win32"] [data-streamdown="mermaid-fullscreen"] {
+  border-top: var(--desktop-titlebar-height) solid transparent;
+}

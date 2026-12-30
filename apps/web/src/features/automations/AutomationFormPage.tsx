@@ -666,8 +666,8 @@ export function AutomationFormPage({
                     </TooltipTrigger>
                     <TooltipContent side="top" className="max-w-xs leading-relaxed">
                       {isFullAccessAgent
-                        ? '当前智能体为免审批 Full 模式，定时触发后将直接调用工具执行。'
-                        : '当前智能体为自动访问 Auto 模式，敏感操作将等待人工审批。'}
+                        ? '跟随智能体的 Full 权限；仍需逐次审批的操作不会执行。'
+                        : '跟随智能体的 Auto 权限；需要审批的操作不会执行。'}
                     </TooltipContent>
                   </Tooltip>
                 )}
@@ -990,8 +990,8 @@ export function AutomationFormPage({
                     </button>
                   </TooltipTrigger>
                   <TooltipContent side="top" className="max-w-xs space-y-1 leading-relaxed">
-                    <p><strong>独立任务输出</strong>：每次执行创建独立会话，各轮上下文完全隔离。</p>
-                    <p><strong>合并任务输出</strong>：所有轮次共用一个专属会话，历史结论可作为下轮上下文背景。</p>
+                    <p><strong>独立任务输出</strong>：每次执行创建独立会话，安全结束后可在原会话追问。</p>
+                    <p><strong>合并任务输出</strong>：所有轮次共用一个专属会话，历史结论可作为下轮背景，不支持追问。</p>
                   </TooltipContent>
                 </Tooltip>
               </div>
@@ -1034,8 +1034,8 @@ export function AutomationFormPage({
 
               <p className="text-[11.5px] leading-relaxed text-muted-foreground">
                 {sessionMode === 'reuse'
-                  ? '所有轮次共用同一专属会话，历史结论可作为下轮上下文背景。'
-                  : '每次执行创建独立会话并单独记录，各轮上下文完全隔离。'}
+                  ? '所有轮次共用一个会话，历史可作为下轮背景；不支持追问。'
+                  : '每轮在独立会话中运行，安全结束后可追问；追问不会带入下一轮。'}
               </p>
             </div>
 
@@ -1051,8 +1051,9 @@ export function AutomationFormPage({
               </div>
               <p className="text-[12px] leading-relaxed text-muted-foreground">
                 {isFullAccessAgent
-                  ? '跟随所选智能体权限：任务触发后智能体将直接调用工具执行，无需逐次审批，请审慎限定指令边界。'
-                  : '跟随所选智能体权限：只读与安全操作自动放行，涉及敏感副作用的工具将挂起等待人工审批。'}
+                  ? '沿用智能体的 Full 权限；必须逐次审批的操作仍不会执行。请审慎限定任务边界。'
+                  : '沿用智能体的 Auto 权限；模型可尝试已授权的替代方式，不会等待审批或答复。'}
+                定时与立即运行均为无人值守，每轮最多工作 30 分钟。
               </p>
 
               {missingFullAccess && (

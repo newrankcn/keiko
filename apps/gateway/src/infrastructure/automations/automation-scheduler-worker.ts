@@ -1,10 +1,13 @@
 import crypto from 'node:crypto'
 import { createSessionId } from '@keiko/pi-runtime'
 import {
+  AUTOMATION_RUN_BLOCKED,
   buildAutomationSessionKey,
   EXECUTION_CAPACITY_FULL_CODE,
   isRunTerminalStatus,
+  matchesAutomationRun,
   type AutomationLog,
+  type Run,
   type RunExecutionSnapshot,
   type SessionStore,
   type TaskRuntime,
@@ -88,13 +91,17 @@ export class AutomationSchedulerWorker {
           continue
         }
         if (persistedRun) {
+          if (!matchesAutomationRun(log, persistedRun)) {
+            this.markNeedsReview(auto.id, log.id, 'RECONCILE_CONFLICT', '启动对账发现日志与原 Run 不匹配', nowIso)
+            continue
+          }
           const sessionId = persistedRun.sessionId
           if (log.status === 'queued') {
             this.options.store.markLogRunning(log.id, sessionId, persistedRun.id, persistedRun.createdAt)
           }
           if (isRunTerminalStatus(persistedRun.status)) {
             // 旧进程已退出，确认 Agent Run 终态后可直接保守收口并释放执行位。
-            this.settleFromTerminalRun(auto.id, log.id, persistedRun.status, persistedRun.errorReason, sessionId, persistedRun.id, persistedRun.updatedAt || nowIso)
+            await this.settleFromTerminalRun(log, persistedRun, persistedRun.updatedAt || nowIso)
           }
           continue
         }
@@ -272,8 +279,12 @@ export class AutomationSchedulerWorker {
 
     // 若上次崩溃前已预分配 runId 且 Agent 库已创建，直接回填并转入对账，不重复建 Run。
     if (log.runId) {
-      const existingRun = await this.options.sessionStore.getRun(log.runId, auto.agentId).catch(() => null)
+      const existingRun = await this.options.sessionStore.getRun(log.runId, auto.agentId)
       if (existingRun) {
+        if (!matchesAutomationRun(log, existingRun)) {
+          this.markNeedsReview(auto.id, log.id, 'RECONCILE_CONFLICT', '派发对账发现日志与原 Run 不匹配', nowIso)
+          return 'settled'
+        }
         this.options.store.markLogRunning(log.id, existingRun.sessionId, existingRun.id, existingRun.createdAt)
         this.options.service.emitChange({ automationId: auto.id, logId: log.id, reason: 'log_updated', logStatus: 'running' })
         return 'dispatched'
@@ -382,32 +393,52 @@ export class AutomationSchedulerWorker {
 
     const nowIso = new Date(this.now()).toISOString()
     for (const log of runningLogs) {
+      if (log.sessionId && await this.options.isSessionExecutorActive(log.sessionId)) continue
       if (!log.runId || !log.sessionId) {
         this.markNeedsReview(log.automationId, log.id, 'RECONCILE_CONFLICT', '运行中日志缺少会话或 Run 关联', nowIso)
         continue
       }
-      const run = await this.options.sessionStore.getRun(log.runId, log.agentId).catch(() => null)
-      if (!run) {
-        this.markNeedsReview(log.automationId, log.id, 'RECONCILE_CONFLICT', '无法从智能体库读取对应 Run 事实', nowIso)
+      let run
+      try {
+        run = await this.options.sessionStore.getRun(log.runId, log.agentId)
+      } catch (error) {
+        // 读取失败不能证明 Run 缺失；保留执行位，等下次对账确认终态。
+        this.options.logger?.log('warn', 'Automation', 'Could not read Run for reconciliation; will retry', {
+          automationId: log.automationId,
+          logId: log.id,
+          runId: log.runId,
+          errorCode: (error as { code?: string } | null)?.code,
+        })
+        continue
+      }
+      // 读取期间可能接管同一会话；包括关联异常，也不得在物理执行器尚未退出时释放执行位。
+      if (await this.options.isSessionExecutorActive(log.sessionId)) continue
+      if (!run || !matchesAutomationRun(log, run)) {
+        this.markNeedsReview(log.automationId, log.id, 'RECONCILE_CONFLICT', '原 Run 缺失或与日志不匹配，已暂停等待核对', nowIso)
         continue
       }
       if (!isRunTerminalStatus(run.status)) continue
-      // 必须确认进程内物理执行器已完全退出后再释放全局执行位。
-      if (await this.options.isSessionExecutorActive(log.sessionId)) continue
-      this.settleFromTerminalRun(log.automationId, log.id, run.status, run.errorReason, log.sessionId, run.id, nowIso)
+      await this.settleFromTerminalRun(log, run, nowIso)
     }
   }
 
-  private settleFromTerminalRun(
-    automationId: string,
-    logId: string,
-    runStatus: import('@keiko/protocol').RunStatus,
-    errorReason: string | null | undefined,
-    sessionId: string,
-    runId: string,
-    finishedAt: string,
-  ): void {
-    if (errorReason === 'TOOL_OUTCOME_UNKNOWN') {
+  /** 用户停止保留 Run 的取消原因，但不允许未知副作用被取消原因覆盖。 */
+  private async settleFromTerminalRun(log: AutomationLog, run: Run, finishedAt: string): Promise<void> {
+    const { automationId, id: logId } = log
+    const { sessionId, id: runId, status: runStatus, errorReason } = run
+    let unknown = errorReason === 'TOOL_OUTCOME_UNKNOWN'
+    if (!unknown && runStatus === 'cancelled') {
+      try {
+        const calls = await this.options.sessionStore.listToolInvocationsByRun(runId)
+        unknown = calls.some((call) => call.result?.errorCode === 'TOOL_OUTCOME_UNKNOWN')
+      } catch (error) {
+        this.options.logger?.log('warn', 'Automation', 'Could not verify tool outcomes of cancelled automation; will retry', {
+          automationId, logId, runId, errorCode: (error as { code?: string } | null)?.code,
+        })
+        return
+      }
+    }
+    if (unknown) {
       this.options.store.pauseBySystem(
         automationId,
         'TOOL_OUTCOME_UNKNOWN',
@@ -431,8 +462,8 @@ export class AutomationSchedulerWorker {
       })
       return
     }
-    const terminalStatus: 'completed' | 'failed' | 'cancelled' =
-      runStatus === 'completed' || runStatus === 'cancelled' ? runStatus : 'failed'
+    const terminalStatus = errorReason === AUTOMATION_RUN_BLOCKED ? 'blocked'
+      : runStatus === 'completed' || runStatus === 'cancelled' ? runStatus : 'failed'
     this.options.store.settleLog(logId, {
       status: terminalStatus,
       reasonCode: errorReason ?? null,

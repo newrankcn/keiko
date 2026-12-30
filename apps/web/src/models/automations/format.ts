@@ -57,7 +57,7 @@ export const AUTOMATION_LOG_STATUS_META: Readonly<Record<AutomationLogStatus, { 
   cancelled: { label: '已取消', variant: 'outline' },
   skipped: { label: '已跳过', variant: 'secondary' },
   missed: { label: '已错过', variant: 'warning' },
-  blocked: { label: '已阻塞', variant: 'warning' },
+  blocked: { label: '本轮受阻', variant: 'warning' },
   needs_review: { label: '需核对', variant: 'warning' },
 }
 
@@ -342,6 +342,8 @@ export function formatAutomationReasonCode(code: string | null | undefined): str
     MODEL_NOT_FOUND: '目标模型未配置或不可用',
     PROJECT_NOT_FOUND: '关联项目不可用',
     PERMISSION_DENIED: '缺少免审批 Full 模式权限（chat:full_access）',
+    AUTOMATION_RUN_BLOCKED: '必要步骤无法安全完成，打开本轮结果查看原因与下一步',
+    AUTOMATION_RUN_TIMEOUT: '本轮达到 30 分钟，已停止发起新步骤',
     TOOL_OUTCOME_UNKNOWN: '工具副作用结果无法确认，需人工核对',
     BACKUP_RESTORED: '全量备份恢复后暂停待核对',
     RECONCILE_CONFLICT: '重启对账异常，需人工核对',

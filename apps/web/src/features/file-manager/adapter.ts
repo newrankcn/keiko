@@ -114,3 +114,10 @@ export function toRelativeFilePath(rootPath: string, filePath: string): string |
   const relative = normalizedFile.slice(prefix.length)
   return relative || null
 }
+
+/** 相对链接以固定根读取；若根内目标恰以 `~` 或空白开头，保留绝对拼写以避免 Gateway 重新解释。 */
+export function toFileLinkReadPath(root: string, absolutePath: string): string | null {
+  const relative = toRelativeFilePath(root, absolutePath)
+  if (!relative || relative !== relative.trimEnd()) return null
+  return relative === '~' || relative.startsWith('~/') || relative !== relative.trimStart() ? absolutePath : relative
+}

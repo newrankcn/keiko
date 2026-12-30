@@ -238,8 +238,12 @@ CREATE INDEX `idx_automation_logs_history` ON `automation_logs` (`automation_id`
 CREATE INDEX `idx_automation_logs_session` ON `automation_logs` (`session_id`) WHERE "automation_logs"."session_id" IS NOT NULL;
 ```
 
-- `idx_automation_logs_active` 硬保证同一自动化规则最多只有一个排队或运行中的在途执行（定时与手动触发共用执行位）；`finished_at` 仅在 Agent 库 Run 进入终态且进程内物理执行器完全退出后落盘释放。
+- `idx_automation_logs_active` 硬保证同一规则只有一个排队或运行中的触发（定时与立即运行共用执行位）。已创建 Run 的普通收口须核对原 Run 的终态和物理执行器退出后，才能设置 `finished_at` 并释放。结构化受阻复用 `blocked`，普通超时复用 `failed`，副作用结果未知复用 `needs_review`。
 - `idx_automation_logs_schedule_unique` 保证同一定时计划点最多受理一次有效执行；`skipped` 与 `missed` 为独立日志记录，离线任意时长仅写一条 `missed` 日志并直接推进 `next_run_at` 至下一个未来计划点。
+
+固定 30 分钟截止时间随首次进入 `running` 的 Agent 库状态事务写入既有 `run.status_changed.data.automationDeadlineAt`；不使用全局日志派发时间，不覆盖原开始事实。可核对的旧 `running` 事件提供历史起点，不为历史在途 Run 回填新预算。未决审批／问题经既有终态事务关闭。
+
+独立输出以会话路由中的真实 `logId` 关联原自动化 Run，只有安全收口后才能在同一会话继续。人工追问复用 `session.run_submission`、同一 Run 的 `run.created` 和首次 `message.committed`，核对正文与首次请求摘要，不写入新的来源类型、自动化关联或操作者字段。无冲突的有效直发证据才可以投影为 `local`。无需回填或迁移；旧 Gateway 不能读取新出现的 `automation` 与 `local` 混合会话。
 
 ### 2.2 Agent 事实库
 

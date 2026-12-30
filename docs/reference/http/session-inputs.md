@@ -4,6 +4,8 @@
 
 Gateway 声明 `session-input-queue` 能力后，本地会话可在任务运行时提交下一条输入。返回 `canQueueWebInput: true` 的外部会话始终通过此队列追加 Web 文字或图片，不直接创建 Run。HTTP 协议为 v2，普通 JSON 沿用 `{ code, data, msg }`，所有端点要求 Bearer、Origin 和既有就绪门禁。写入需要 `chat:write`，Full 会话投递、编辑及恢复另需 `chat:full_access`。
 
+自动化专属会话不开放入队、编辑/取消待发项、引导、恢复派发或渠道同步。升级前误入队项保留原状，不补发、不阻塞人工续聊。独立输出在原轮安全结束后只允许[纯文字直发](./runs.md#独立自动化输出续聊)，忙时不转投本队列。
+
 ## 选择渠道同步目标
 
 `GET /v1/sessions/:sessionId/reply-targets` 需要 `chat:write` 和 `channel:reply`，返回 `data.targets` 数组。每项包含 `inboxId`、`channelType`、`accountId` 和 `peer: { kind, id }`。Gateway 从当前会话真实创建过 Run 的渠道收件中筛选，按现行路由与访问策略过滤，再按渠道、账号和对端去重。归档会话返回空数组。
@@ -23,7 +25,7 @@ Web 始终回显回答。同步时提交一个 `targetInboxId`，可取候选项
 
 | 位置 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- | --- |
-| path | `sessionId` | string | 是 | 本地会话或保留期内的外部会话 |
+| path | `sessionId` | string | 是 | 本地会话或支持 `canQueueWebInput` 的外部会话 |
 | header | `Idempotency-Key` | string | 是 | 同一次提交的不确定重试复用原值 |
 | body | `input` | string | 是 | 原始正文，可为空；正文、附件、引用至少一项非空 |
 | body | `attachmentIds` | string[] | 否 | 同会话有序附件 ID；最多 8 件、其中图片最多 4 张，不重复，可跨输入复用 |

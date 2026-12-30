@@ -196,14 +196,17 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   private automationGuards?: {
     assertProjectDeletable: (projectId: string) => void
     prepareSessionDeletion: (sessionId: string, sessionKey: string) => (() => void) | null
+    assertFollowupAdmission: (session: Session, operatorId: string, accessMode: import('@keiko/protocol').AccessMode) => void
   }
 
-  /** 注册自动化联防钩子：拦截删项目关联自动化，并校验/收口专属会话手动删除。 */
-  setAutomationGuards(guards: {
-    assertProjectDeletable: (projectId: string) => void
-    prepareSessionDeletion: (sessionId: string, sessionKey: string) => (() => void) | null
-  }): void {
+  /** 注册跨库自动化联防：项目与会话删除、独立输出的直发最终准入。 */
+  setAutomationGuards(guards: NonNullable<StorageFacade['automationGuards']>): void {
     this.automationGuards = guards
+  }
+
+  /** 只查询已知归属的 Agent 库；准入持锁时也可直接使用，不递归获取协调锁。 */
+  readAutomationRunState(session: Session, runId: string): (import('@keiko/protocol').RunState & Pick<Run, 'execution'>) | null {
+    return this.agentForRead(session.agentId)?.readAutomationRunState(session, runId) ?? null
   }
 
   /** 仅由自动化规则改标题时内部同步已绑定的专属会话显示标题。 */
@@ -890,8 +893,15 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
       if (await this.findEntityAgent('run', params.run.id)) {
         throw idConflict('Run ID is already in use')
       }
+      const followup = parseSessionKey(session.sessionKey).kind === 'automation' && params.run.execution.origin.kind === 'local'
+      if (followup) {
+        if (!this.automationGuards || !params.automationFollowupOperatorId || this.getSessionDeletion(session.id)) {
+          throw Object.assign(new Error('独立自动化输出续聊不可用'), { code: 'AUTOMATION_SESSION_UNAVAILABLE' })
+        }
+        this.automationGuards.assertFollowupAdmission(session, params.automationFollowupOperatorId, params.config.accessPolicy.mode)
+      }
       return agent.createRunAtomic(params, {
-        mcp: true, channel: channelSource,
+        mcp: true, channel: channelSource, automationFollowup: followup,
         onSessionTitle: (job) => this.sessionTitleJobs.set(job.sessionId, job),
       }).catch((error) => { throw params.run.attachments?.length ? attachmentStorageError(error) : error })
     })
@@ -1404,6 +1414,11 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
     return session ? this.agent(session.agentId).getLatestSessionRecordId(sessionId) : '0'
   }
 
+  /** 自动化时限只读取原 Run 所属 Agent 库的首次运行事件。 */
+  async getAutomationRunDeadline(runId: string, agentId: string): Promise<number | null> {
+    return this.agent(agentId).getAutomationRunDeadline(runId)
+  }
+
   /** 观察提示仍按业务 owner 路由，观测库不可用不影响读取。 */
   async getRunObservation(runId: string): Promise<import('@keiko/protocol').TelemetryContext | undefined> {
     const run = await this.resolveRunState(runId)
@@ -1440,6 +1455,22 @@ export class StorageFacade implements SessionStore, SessionRouteStore, SessionTi
   async getLastEventSeq(runId: string): Promise<number> {
     const run = await this.resolveRunState(runId)
     return run ? this.agent(run.agentId).getLastEventSeq(runId) : 0
+  }
+
+  /** 规则已关闭新提交；在清理任何会话前，一次复核全部实体、准备操作和未退出的执行器。 */
+  assertAutomationSessionsDeletable(sessionIds: readonly string[]): Promise<void> {
+    return this.coordinator.withAdmission(async () => {
+      this.coordinator.assertAdmissionHealthy()
+      for (const sessionId of sessionIds) {
+        if (await this.isSessionExecutorActive(sessionId)) {
+          throw Object.assign(new Error('关联会话仍有执行或正在准备，未删除任何会话'), { code: 'AUTOMATION_BUSY' })
+        }
+        const session = await this.resolveSession(sessionId)
+        if (session && this.agent(session.agentId).isSessionDeletionBlocked(sessionId, false)) {
+          throw Object.assign(new Error('关联会话仍有未结束任务，未删除任何会话'), { code: 'AUTOMATION_BUSY' })
+        }
+      }
+    })
   }
 
   /** 先持久化共享意图；手动请求仍在本地实体删除后返回，携带 expectedRevision 时先核验乐观锁。 */

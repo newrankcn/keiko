@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   EXECUTION_CAPACITY_FULL_CODE,
   type AgentCatalog,
@@ -31,6 +31,7 @@ interface ControlledFixture {
   service: AutomationService
   worker: AutomationSchedulerWorker
   principal: AuthPrincipal
+  sessionStore: SessionStore
   runs: Map<string, Run>
   sessions: Map<string, Session>
   activeExecutors: Set<string>
@@ -95,6 +96,7 @@ async function createControlledFixture(initialIso: string): Promise<ControlledFi
       return { session: input.session, created: true }
     },
     getRun: async (id: string) => runs.get(id) ?? null,
+    listToolInvocationsByRun: async () => [],
     getRunState: async (id: string) => {
       const r = runs.get(id)
       return r ? { id: r.id, sessionId: r.sessionId, status: r.status, updatedAt: r.updatedAt, errorReason: r.errorReason } : null
@@ -152,6 +154,8 @@ async function createControlledFixture(initialIso: string): Promise<ControlledFi
     agents,
     defaultAgentId: 'main',
     runtime,
+    readOriginalRun: (_session, runId) => runs.get(runId) ?? null,
+    assertSessionsDeletable: async () => undefined,
     isModelAvailable: () => true,
     now: () => nowMs,
   })
@@ -171,6 +175,7 @@ async function createControlledFixture(initialIso: string): Promise<ControlledFi
     service,
     worker,
     principal,
+    sessionStore,
     runs,
     sessions,
     activeExecutors,
@@ -257,6 +262,69 @@ describe('AutomationSchedulerWorker controlled clock invariants', () => {
     expect(logs[0]!.sessionId).toBe(sessionId)
     expect(logs[0]!.runId).not.toBe(firstRunId)
     expect(fx.runs.size).toBe(2)
+  })
+
+  it.each(['TOOL_TIMEOUT', 'MODEL_ERROR'])('retries an unreadable Run and dispatches the next occurrence after %s', async (errorReason) => {
+    const fx = await createControlledFixture('2026-05-01T10:00:00.000Z')
+    await fx.worker.tick()
+    const { automation } = await fx.service.create(fx.principal, {
+      title: '周期失败恢复测试',
+      description: '检查系统状态',
+      agentId: 'main',
+      sessionMode: 'reuse',
+      schedule: { kind: 'interval', every: 5, unit: 'minute' },
+      timeZone: 'UTC',
+      initialStatus: 'enabled',
+    })
+
+    fx.setNow('2026-05-01T10:01:05.000Z')
+    await fx.worker.tick()
+    const first = fx.store.getActiveLog(automation.id)!
+
+    fx.setNow('2026-05-01T10:02:00.000Z')
+    fx.finishRun(first.runId!, 'failed', errorReason)
+    vi.spyOn(fx.sessionStore, 'getRun').mockRejectedValueOnce(Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' }))
+    await fx.worker.tick()
+    expect(fx.store.get(automation.id)).toMatchObject({
+      status: 'enabled', statusReason: null, nextRunAt: '2026-05-01T10:06:00.000Z',
+    })
+    expect(fx.store.getActiveLog(automation.id)).toMatchObject({ id: first.id, status: 'running' })
+
+    fx.setNow('2026-05-01T10:02:05.000Z')
+    await fx.worker.tick()
+    expect(fx.store.getLog(first.id)).toMatchObject({ status: 'failed', reasonCode: errorReason })
+    expect(fx.store.getActiveLog(automation.id)).toBeNull()
+    expect(fx.runs.size).toBe(1)
+
+    fx.setNow('2026-05-01T10:06:05.000Z')
+    await fx.worker.tick()
+    const next = fx.store.getActiveLog(automation.id)
+    expect(next).toMatchObject({ status: 'running', sessionId: first.sessionId, scheduledAt: '2026-05-01T10:06:00.000Z' })
+    expect(next?.runId).not.toBe(first.runId)
+    expect(fx.runs.size).toBe(2)
+  })
+
+  it('still pauses for review when reconciliation confirms the linked Run is missing', async () => {
+    const fx = await createControlledFixture('2026-05-01T10:00:00.000Z')
+    await fx.worker.tick()
+    const { automation } = await fx.service.create(fx.principal, {
+      title: '运行记录缺失测试',
+      description: '检查系统状态',
+      agentId: 'main',
+      schedule: { kind: 'interval', every: 5, unit: 'minute' },
+      timeZone: 'UTC',
+      initialStatus: 'enabled',
+    })
+
+    fx.setNow('2026-05-01T10:01:05.000Z')
+    await fx.worker.tick()
+    const log = fx.store.getActiveLog(automation.id)!
+    fx.runs.delete(log.runId!)
+    fx.releaseExecutor(log.sessionId!)
+
+    await fx.worker.tick()
+    expect(fx.store.get(automation.id)).toMatchObject({ status: 'paused', statusReason: 'RECONCILE_CONFLICT', nextRunAt: null })
+    expect(fx.store.getLog(log.id)).toMatchObject({ status: 'needs_review', reasonCode: 'RECONCILE_CONFLICT' })
   })
 
   it('queues saturated agent without blocking other available agents and deduplicates busy manual run-now', async () => {

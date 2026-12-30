@@ -15,6 +15,13 @@ export type RunState = Pick<Run, 'id' | 'sessionId' | 'agentId' | 'status' | 'er
 /** 本地直发的首次受理身份；仅保存摘要，编辑和继续不能更改原请求的重放结果。 */
 export interface RunSubmissionReceipt { keyHash: string; requestHash: string }
 
+/** 固定受理摘要的序列化顺序；创建与独立输出原文核验必须使用相同表示。 */
+export function serializeRunSubmissionRequest(input: Pick<import('./task-runtime.js').StartRunInput,
+  'input' | 'execution' | 'commandSpans' | 'attachmentIds' | 'references' | 'inputRef' | 'planImplementation'>): string {
+  return JSON.stringify([input.input, ...(input.commandSpans?.length ? [input.commandSpans] : []), input.attachmentIds ?? [],
+    input.references ?? [], input.execution, input.inputRef ?? null, input.planImplementation ?? null])
+}
+
 /** 正式消息的轻量提交索引；不包含历史正文或尚未提交的模型参数。 */
 export interface SessionMessageIndex {
   latestRecordId: string
@@ -183,6 +190,8 @@ export interface SessionStore {
   createRunAtomic(params: {
     run: Run
     submission?: RunSubmissionReceipt
+    /** 仅供独立输出人工续聊的最终鉴权，不写入 Run 或回执。 */
+    automationFollowupOperatorId?: string
     /** 本次装配值仅用于准入校验与标题任务，不写入 Run。 */
     config: RunExecutionConfig
     /** 普通 Run 必填；方案实施不创建正式用户输入。 */
@@ -366,6 +375,8 @@ export interface SessionStore {
   /** 读取会话最新一条公开 Run 事件的精确记录 ID；无事件时返回 "0"。 */
   getLatestSessionRecordId(sessionId: string, agentId?: string): Promise<string>
   getLastEventSeq(runId: string): Promise<number>
+  /** 读取自动化首次 running 的绝对截止时间（毫秒）；没有实际启动事件时返回 null。 */
+  getAutomationRunDeadline?(runId: string, agentId: string): Promise<number | null>
   /** 读取最近宿主观察提示用于恢复 Link；缺失返回 undefined，不访问观察库。 */
   getRunObservation(runId: string): Promise<import('../domain/trace.js').TelemetryContext | undefined>
 }

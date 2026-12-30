@@ -780,12 +780,14 @@ export class KeikoApp {
             this.sessionInputs?.capacityAvailable()
             this.automationScheduler?.wake()
           },
+          automationResumeGuard: (run) => this.automationService.verifyRunResumeEligibility(run),
           onSessionRunSettled: ({ agentId, sessionId }) => {
             void this.sessionInputs?.wakeSession(agentId, sessionId)
             this.automationScheduler?.wake()
           },
           additionalTools: (execution) => [
-            ...(execution.origin.kind === 'local' || execution.origin.kind === 'automation' ? [QUESTION_TOOL_NAME, ...VAULT_TOOL_NAMES] : []),
+            ...(execution.origin.kind === 'local' ? [QUESTION_TOOL_NAME] : []),
+            ...(execution.origin.kind === 'local' || execution.origin.kind === 'automation' ? VAULT_TOOL_NAMES : []),
             ...PROFILE_TOOL_NAMES,
             ...PLAN_TOOL_NAMES,
           ],
@@ -811,6 +813,8 @@ export class KeikoApp {
         agents: this.agents,
         defaultAgentId: defaultId,
         runtime: this.taskRuntime,
+        readOriginalRun: (session, runId) => this.store.readAutomationRunState(session, runId),
+        assertSessionsDeletable: (sessionIds) => this.store.assertAutomationSessionsDeletable(sessionIds),
         optimizer: new PiAutomationDraftOptimizer(modelResolver, this.paths.configPath),
         getSystemTimeZone: () => config.timeZone ?? this.settingsManager?.loadSettings().timeZone ?? 'system',
         syncSessionTitle: (sessionId, title) => this.store.syncAutomationSessionTitle(sessionId, title),
@@ -829,6 +833,8 @@ export class KeikoApp {
         assertProjectDeletable: (projectId) => this.automationService.assertProjectDeletable(projectId),
         prepareSessionDeletion: (sessionId, sessionKey) =>
           this.automationService.prepareAutomationSessionDeletion(sessionId, sessionKey),
+        assertFollowupAdmission: (session, operatorId, accessMode) =>
+          this.automationService.assertFollowupAdmission(session, operatorId, accessMode),
       })
       this.recoveryService = new PiRecoveryService(
         this.store,

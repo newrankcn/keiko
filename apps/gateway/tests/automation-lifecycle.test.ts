@@ -2,7 +2,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import Database from 'better-sqlite3'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Socket } from 'node:net'
+import { EVENT_STREAM_PROTOCOL, EVENT_STREAM_TICKET_PREFIX, type EventStreamServerMessage } from '@keiko/protocol/gateway'
 import {
   buildAutomationSessionKey,
   type AgentCatalog,
@@ -15,12 +17,14 @@ import {
   type StartRunInput,
   type TaskRuntime,
 } from '@keiko/protocol'
-import { PiConversationStore } from '@keiko/pi-runtime'
+import { PiConversationStore, PiTaskRuntime } from '@keiko/pi-runtime'
 import { WorkspaceService } from '@keiko/workspace'
 import { migrateStorage } from '../src/infrastructure/database/storage-initialization.js'
 import { SqliteConversationEntries } from '../src/infrastructure/database/sqlite-conversation-entries.js'
 import { StorageCoordinator } from '../src/infrastructure/database/storage-coordinator.js'
 import { StorageFacade } from '../src/infrastructure/database/storage-facade.js'
+import { SqliteSessionInputs } from '../src/infrastructure/database/sqlite-session-inputs.js'
+import { SessionInputService } from '../src/infrastructure/session-input-service.js'
 import type { SqliteGlobalStore } from '../src/infrastructure/database/sqlite-global-store.js'
 import type { AgentStoreManager } from '../src/infrastructure/database/agent-store-manager.js'
 import { RbacStore } from '../src/infrastructure/rbac/rbac-store.js'
@@ -76,13 +80,15 @@ async function createHttpFixture() {
   const entries = new SqliteConversationEntries(manager, () => undefined)
   const content = new PiConversationStore(entries)
   const activeExecutors = new Set<string>()
+  const coordinator = new StorageCoordinator()
+  let followupRuntime: PiTaskRuntime | undefined
   const facade = new StorageFacade(
     globalStore,
     manager,
-    new StorageCoordinator(),
-    (sessionId) => activeExecutors.has(sessionId),
+    coordinator,
+    (sessionId) => activeExecutors.has(sessionId) || Boolean(followupRuntime?.isSessionActive(sessionId)),
     undefined,
-    () => false,
+    (sessionId) => Boolean(followupRuntime?.isSessionPreparing(sessionId)),
     content,
   )
   const deletions = new Map<string, SessionDeleteArgs>()
@@ -155,9 +161,28 @@ async function createHttpFixture() {
     values: () => agentsMap.values(),
   }
 
+  const workspaceService = new WorkspaceService({ excludedRoots: [] })
+  let prepareFollowup: (() => Promise<void>) | undefined
+  function renewRuntime() {
+    type RuntimeArgs = ConstructorParameters<typeof PiTaskRuntime>
+    followupRuntime = new PiTaskRuntime(facade, {
+      get: () => undefined, getNames: () => [], getVersions: () => ({}), snapshotExtensions: async () => [],
+    } as unknown as RuntimeArgs[1], workspaceService, agents, {} as RuntimeArgs[4], {
+      hasModel: () => true, getModelConfigFingerprint: () => 'fp', getContextWindow: () => 2048,
+      resolve: async () => {
+        await prepareFollowup?.()
+        return { model: { id: 'gpt-5', input: ['text'], reasoning: false } }
+      },
+    } as unknown as RuntimeArgs[5])
+    // 使用真实 Runtime 受理、回执与配置准备；让测试掌握执行段何时结束，不请求模型。
+    vi.spyOn(followupRuntime as unknown as { spawn: () => Promise<void> }, 'spawn').mockResolvedValue(undefined)
+  }
+  renewRuntime()
+  let holdOriginalExecutor = false
   let runCounter = 0
   const runtime = {
     start: async (input: StartRunInput): Promise<RunHandle> => {
+      if (input.execution.origin.kind === 'local') return followupRuntime!.start(input)
       const session = await facade.getSession(input.sessionId)
       if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
       const runId = input.runId ?? `run_${++runCounter}`
@@ -220,8 +245,10 @@ async function createHttpFixture() {
           },
         },
       })
+      if (holdOriginalExecutor) activeExecutors.add(session.id)
       return { runId, sessionId: session.id, status: 'completed', createdAt: now }
     },
+    reopen: (...args: Parameters<TaskRuntime['reopen']>) => followupRuntime!.reopen(...args),
     cancel: async (runId: string): Promise<RunHandle> => {
       const r = await facade.getRun(runId)
       return { runId, sessionId: r?.sessionId ?? '', status: 'cancelled', createdAt: r?.createdAt ?? new Date().toISOString() }
@@ -236,6 +263,8 @@ async function createHttpFixture() {
     agents,
     defaultAgentId: 'main',
     runtime,
+    readOriginalRun: (session, runId) => facade.readAutomationRunState(session, runId),
+    assertSessionsDeletable: (sessionIds) => facade.assertAutomationSessionsDeletable(sessionIds),
     syncSessionTitle: (sessionId, title) => facade.syncAutomationSessionTitle(sessionId, title),
     isModelAvailable: () => true,
   })
@@ -249,11 +278,15 @@ async function createHttpFixture() {
   facade.setAutomationGuards({
     assertProjectDeletable: (projectId) => automationService.assertProjectDeletable(projectId),
     prepareSessionDeletion: (sessionId, sessionKey) => automationService.prepareAutomationSessionDeletion(sessionId, sessionKey),
+    assertFollowupAdmission: (session, operatorId, mode) => automationService.assertFollowupAdmission(session, operatorId, mode),
   })
 
+  const inputs = new SessionInputService(manager, facade, coordinator, content, () => runtime,
+    (sessionId) => activeExecutors.has(sessionId), () => undefined)
   const server = await buildServer({
     store: facade,
-    workspaceService: new WorkspaceService({ excludedRoots: [] }),
+    workspaceService,
+    inputs,
     runtime,
     agentConfig: autoAgent,
     agents,
@@ -275,6 +308,12 @@ async function createHttpFixture() {
 
   return {
     server,
+    mainAgentDb,
+    authService,
+    activeExecutors,
+    renewRuntime,
+    holdOriginalExecutor: (hold: boolean) => { holdOriginalExecutor = hold },
+    setPrepareFollowup: (prepare?: () => Promise<void>) => { prepareFollowup = prepare },
     projectDir,
     facade,
     globalStore,
@@ -289,6 +328,28 @@ async function createHttpFixture() {
     autoAgent,
     fullAgent,
   }
+}
+
+async function runIsolated(fx: Awaited<ReturnType<typeof createHttpFixture>>, ruleId?: string) {
+  if (!ruleId) {
+    const create = await fx.server.inject({ method: 'POST', url: '/v1/automations', headers: { authorization: `Bearer ${fx.operatorToken}` },
+      payload: { title: '独立巡检', description: '输出巡检结果', sessionMode: 'isolated',
+        schedule: { kind: 'interval', every: 10, unit: 'minute' }, timeZone: 'UTC' } })
+    expect(create.statusCode).toBe(201)
+    ruleId = create.json().data.automation.id as string
+  }
+  const { log } = await fx.automationService.runNow(fx.operatorPrincipal, ruleId)
+  await fx.worker.tick()
+  await fx.worker.tick()
+  const execution = fx.automationStore.getLog(log.id)!
+  expect(execution.sessionId).toBeTruthy()
+  expect(execution.runId).toBeTruthy()
+  return { ruleId, log: execution, sessionId: execution.sessionId!, runId: execution.runId! }
+}
+
+function sendFollowup(fx: Awaited<ReturnType<typeof createHttpFixture>>, sessionId: string, key: string, payload: object, token = fx.operatorToken) {
+  return fx.server.inject({ method: 'POST', url: `/v1/sessions/${sessionId}/runs`,
+    headers: { authorization: `Bearer ${token}`, 'idempotency-key': key }, payload })
 }
 
 describe('Automation HTTP lifecycle, RBAC, deletion guards, and recovery', () => {
@@ -479,6 +540,147 @@ describe('Automation HTTP lifecycle, RBAC, deletion guards, and recovery', () =>
     expect(isoLogs).toHaveLength(2)
     expect(isoLogs[0]!.sessionId).not.toBe(isoLogs[1]!.sessionId)
     expect(isoLogs[0]!.runId).not.toBe(isoLogs[1]!.runId)
+  })
+
+  it('unlocks the same live session only after the scheduler settles its original Run', async () => {
+    const fx = await createHttpFixture()
+    fx.holdOriginalExecutor(true)
+    const original = await runIsolated(fx)
+    expect(original.log.status).toBe('running')
+    expect((await fx.facade.getRun(original.runId))?.status).toBe('completed')
+    expect((await sendFollowup(fx, original.sessionId, 'too-soon', { input: '还能补充什么？' })).statusCode).toBe(409)
+
+    const ticket = await fx.server.inject({ method: 'POST', url: '/v1/events/tickets', headers: { authorization: `Bearer ${fx.operatorToken}` } })
+    expect(ticket.statusCode).toBe(200)
+    const socket = new Socket()
+    const events: EventStreamServerMessage[] = []
+    const ws = await fx.server.injectWS('/v1/streams/events', {
+      socket, headers: { 'sec-websocket-protocol': `${EVENT_STREAM_PROTOCOL}, ${EVENT_STREAM_TICKET_PREFIX}${ticket.json().data.ticket}` },
+    }, { onInit(conn) { conn.on('message', (data) => events.push(JSON.parse(data.toString()))) } })
+    cleanups.push(() => { ws.terminate(); socket.destroy() })
+    ws.send(JSON.stringify({ type: 'subscribe', subId: 'this-session', channel: 'session', sessionId: original.sessionId }))
+    ws.send(JSON.stringify({ type: 'subscribe', subId: 'overview', channel: 'sessions.overview' }))
+    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ event: 'session.snapshot',
+      data: expect.objectContaining({ capabilities: expect.objectContaining({ canStartRun: false, automationFollowup: 'not_ready' }) }) })))
+    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ event: 'overview.snapshot' })))
+
+    fx.activeExecutors.delete(original.sessionId)
+    await fx.worker.tick()
+    expect(fx.automationStore.getLog(original.log.id)?.status).toBe('completed')
+    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ event: 'session.state',
+      data: expect.objectContaining({ capabilities: expect.objectContaining({ canStartRun: false, automationFollowup: 'ready' }) }) })))
+    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ event: 'overview.changed',
+      data: expect.objectContaining({ session: expect.objectContaining({ id: original.sessionId,
+        capabilities: expect.objectContaining({ canStartRun: false, automationFollowup: 'ready' }) }) }) })))
+  })
+
+  it('admits one pure-text local Run and replays only the authorized operator receipt across a fresh runtime', async () => {
+    const fx = await createHttpFixture()
+    const original = await runIsolated(fx)
+    const text = { input: '请解释巡检结果。' }
+    expect(original.log.status).toBe('completed')
+    expect((await sendFollowup(fx, original.sessionId, 'token', text, GATEWAY_TOKEN)).statusCode).toBe(403)
+    await fx.authService.createUser({ username: 'other', nickname: 'Other', password: 'Password123!', roleIds: ['auto_operator'] })
+    const otherToken = (await fx.authService.login('other', 'Password123!')).token
+    expect((await sendFollowup(fx, original.sessionId, 'not-owner', text, otherToken)).statusCode).toBe(403)
+    fx.autoAgent.accessMode = 'full'
+    expect((await sendFollowup(fx, original.sessionId, 'no-full', text)).statusCode).toBe(403)
+    fx.autoAgent.accessMode = 'auto'
+    for (const payload of [{ input: '/plan 立即切换' }, { input: '/compact' }, { ...text, attachmentIds: [] }, { ...text, commandSpans: [] }]) {
+      expect((await sendFollowup(fx, original.sessionId, 'invalid', payload)).statusCode).toBe(400)
+    }
+
+    const queue = new SqliteSessionInputs(fx.mainAgentDb)
+    const staleRef = fx.mainAgentDb.transaction(() => queue.enqueue(original.sessionId, { input: '旧错误入队', attachmentIds: [] }, 'old'))()
+    const invalidQueue = await fx.server.inject({ method: 'POST', url: `/v1/sessions/${original.sessionId}/inputs`,
+      headers: { authorization: `Bearer ${fx.operatorToken}`, 'idempotency-key': 'no-queue' }, payload: text })
+    expect(invalidQueue.statusCode).toBe(400)
+
+    const responses = await Promise.all(['first', 'second'].map((key) => sendFollowup(fx, original.sessionId, key, text)))
+    expect(responses.map((response) => response.statusCode).sort()).toEqual([202, 409])
+    const index = responses.findIndex((response) => response.statusCode === 202)
+    const key = ['first', 'second'][index]!
+    const localRunId: string = responses[index]!.json().data.run.runId
+    expect(localRunId).not.toBe(original.runId)
+    expect(queue.get(staleRef).record.state).toBe('queued')
+    fx.renewRuntime()
+    const retry = await sendFollowup(fx, original.sessionId, key, text)
+    expect(retry.statusCode).toBe(202)
+    expect(retry.json().data.run.runId).toBe(localRunId)
+    expect((await sendFollowup(fx, original.sessionId, key, text, fx.adminToken)).statusCode).toBe(409)
+    expect((await sendFollowup(fx, original.sessionId, key, { input: '与原请求不同' })).statusCode).toBe(409)
+    expect(await fx.facade.getRun(localRunId)).toMatchObject({ sessionId: original.sessionId,
+      execution: { origin: { kind: 'local' } }, input: text.input })
+    const snapshot = await fx.facade.getConversationSnapshot(original.sessionId)
+    expect(snapshot?.runs.map(({ run }) => [run.id, run.execution.origin.kind])).toEqual([
+      [original.runId, 'automation'], [localRunId, 'local'],
+    ])
+    expect((await fx.server.inject({ method: 'POST', url: `/v1/runs/${localRunId}/continue`,
+      headers: { authorization: `Bearer ${fx.operatorToken}`, 'idempotency-key': 'no-reopen' } })).statusCode).toBe(409)
+    const next = await runIsolated(fx, original.ruleId)
+    expect(next.sessionId).not.toBe(original.sessionId)
+    expect((await fx.facade.getConversationSnapshot(next.sessionId))?.runs.map(({ run }) => run.id)).toEqual([next.runId])
+    expect(fx.automationStore.getLog(original.log.id)).toEqual(original.log)
+
+    // 错误归属的回执不能用来把没有自动化字段的 Run 误认成人工输入。
+    fx.mainAgentDb.prepare("UPDATE run_events SET session_id = ? WHERE run_id = ? AND type = 'session.run_submission'").run(next.sessionId, localRunId)
+    await expect(fx.facade.getRun(localRunId)).rejects.toMatchObject({ code: 'STORAGE_CONSISTENCY_ERROR' })
+    await expect(fx.facade.getConversationSnapshot(original.sessionId)).rejects.toMatchObject({ code: 'STORAGE_CONSISTENCY_ERROR' })
+    fx.mainAgentDb.prepare("UPDATE run_events SET session_id = ? WHERE run_id = ? AND type = 'session.run_submission'").run(original.sessionId, localRunId)
+    fx.mainAgentDb.prepare("UPDATE run_events SET data = json_remove(data, '$.automation') WHERE run_id = ? AND type = 'run.created'").run(original.runId)
+    await expect(fx.facade.getRun(original.runId)).rejects.toMatchObject({ code: 'STORAGE_CONSISTENCY_ERROR' })
+    await expect(fx.facade.getConversationSnapshot(original.sessionId)).rejects.toMatchObject({ code: 'STORAGE_CONSISTENCY_ERROR' })
+    const unavailable = await fx.server.inject({ method: 'GET', url: '/v1/sessions', headers: { authorization: `Bearer ${fx.operatorToken}` } })
+    expect(unavailable.json().data.sessions).toContainEqual(expect.objectContaining({ id: original.sessionId,
+      capabilities: expect.objectContaining({ automationFollowup: 'needs_review' }) }))
+  })
+
+  it('rejects rule deletion before touching any history while a followup is preparing, active, or exiting', async () => {
+    const fx = await createHttpFixture()
+    const first = await runIsolated(fx)
+    const second = await runIsolated(fx, first.ruleId)
+    const sessionIds = fx.automationStore.listSessionIdsForAutomation(first.ruleId)
+    const sessionId = sessionIds.at(-1)!
+    const revision = fx.automationStore.get(first.ruleId)!.revision
+    const remove = () => fx.server.inject({ method: 'DELETE', url: `/v1/automations/${first.ruleId}`,
+      headers: { authorization: `Bearer ${fx.operatorToken}`, 'if-match': `"${revision}"` } })
+    const stillAllPresent = async () => {
+      for (const id of sessionIds) expect(await fx.facade.getSession(id)).not.toBeNull()
+    }
+
+    let entered!: () => void
+    let release!: () => void
+    const preparing = new Promise<void>((resolve) => { entered = resolve })
+    const released = new Promise<void>((resolve) => { release = resolve })
+    fx.setPrepareFollowup(async () => { entered(); await released })
+    const pending = sendFollowup(fx, sessionId, 'prepared', { input: '追问' })
+    await Promise.race([preparing, pending.then((response) => { throw new Error(response.body) })])
+    try {
+      expect((await remove()).statusCode).toBe(409)
+      await stillAllPresent()
+    } finally { release() }
+    const committed = await pending
+    expect(committed.statusCode).toBe(202)
+    expect((await remove()).statusCode).toBe(409)
+    await stillAllPresent()
+    const localRunId = committed.json().data.run.runId as string
+    await fx.facade.transitionRunStatus({ runId: localRunId, fromStatuses: ['pending'], toStatus: 'cancelled' })
+    fx.activeExecutors.add(sessionId)
+    expect((await remove()).statusCode).toBe(409)
+    await stillAllPresent()
+    fx.activeExecutors.clear()
+
+    const preflight = fx.facade.assertAutomationSessionsDeletable.bind(fx.facade)
+    const checking = new Promise<void>((resolve) => { entered = resolve })
+    const proceed = new Promise<void>((resolve) => { release = resolve })
+    vi.spyOn(fx.facade, 'assertAutomationSessionsDeletable').mockImplementationOnce(async (ids) => { entered(); await proceed; await preflight(ids) })
+    const deleting = remove()
+    await Promise.race([checking, deleting.then((response) => { throw new Error(response.body) })])
+    try { expect((await sendFollowup(fx, second.sessionId, 'during-delete', { input: '不应受理' })).statusCode).toBe(409) }
+    finally { release() }
+    expect((await deleting).statusCode).toBe(200)
+    for (const id of sessionIds) expect(await fx.facade.getSession(id)).toBeNull()
+    expect(await fx.facade.getRun(localRunId)).toBeNull()
   })
 
   it('reconciles preallocated runId without duplication and pauses enabled automations on full backup restore', async () => {

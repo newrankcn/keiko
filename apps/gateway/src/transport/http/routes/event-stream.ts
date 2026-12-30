@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { WebSocket } from '@fastify/websocket'
-import type { SessionStore } from '@keiko/protocol'
+import { parseSessionKey, type SessionStore } from '@keiko/protocol'
 import {
   EVENT_STREAM_MAX_CLIENT_BYTES,
   EVENT_STREAM_MAX_SUBSCRIPTIONS,
@@ -127,26 +127,24 @@ function parseClientMessage(raw: string): EventStreamClientMessage | null {
 async function readOverviewItems(
   store: SessionStore,
   automations?: AutomationService,
+  principal?: AuthPrincipal | null,
   executionContext?: {
     resolveAgent?: (agentId: string) => import('@keiko/protocol').AgentConfig | undefined
     sandboxCapabilities?: import('@keiko/protocol').SandboxCapabilityPort
   },
 ): Promise<readonly SessionListItem[]> {
-  const resolveAutomationId = automations
-    ? (sessionId: string, sessionKey: string) => automations.resolveAutomationIdForSession(sessionId, sessionKey)
-    : undefined
   if (typeof store.listSessionsWithActiveStatus === 'function') {
     const items = await store.listSessionsWithActiveStatus()
     return items.map((session) => ({
       ...session,
-      capabilities: computeSessionCapabilities(session, resolveAutomationId, executionContext),
+      capabilities: computeSessionCapabilities(session, automations, principal, executionContext),
     }))
   }
   const items = await store.listSessions()
   return Promise.all(items.map(async (session) => ({
     ...session,
     activeRunStatus: (await store.getActiveRunBySession(session.id))?.status ?? null,
-    capabilities: computeSessionCapabilities(session, resolveAutomationId, executionContext),
+    capabilities: computeSessionCapabilities(session, automations, principal, executionContext),
   })))
 }
 
@@ -198,25 +196,27 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
     let debounceTimer: ReturnType<typeof setTimeout> | undefined
     const known = new Map<string, string>()
 
-    const unsubscribe = typeof deps.store.subscribeOverviewChanges === 'function'
-      ? deps.store.subscribeOverviewChanges(() => {
-          if (disposed || closed) return
-          dirty = true
-          if (!initialized || flushing || debounceTimer) return
-          debounceTimer = setTimeout(() => {
-            debounceTimer = undefined
-            void flushDiff()
-          }, OVERVIEW_DEBOUNCE_MS)
-          debounceTimer.unref()
-        })
-      : () => undefined
+    const wake = () => {
+      if (disposed || closed) return
+      dirty = true
+      if (!initialized || flushing || debounceTimer) return
+      debounceTimer = setTimeout(() => {
+        debounceTimer = undefined
+        void flushDiff()
+      }, OVERVIEW_DEBOUNCE_MS)
+      debounceTimer.unref()
+    }
+    const unsubscribe = deps.store.subscribeOverviewChanges?.(wake)
+    // 日志在全局库对账，可能晚于原 Run 终态，不能只依赖 Agent 库事件。
+    const unsubscribeAutomation = deps.automations?.subscribe((event) => { if (event.logId) wake() })
 
     const dispose = () => {
       if (disposed) return
       disposed = true
       if (debounceTimer) clearTimeout(debounceTimer)
       debounceTimer = undefined
-      unsubscribe()
+      unsubscribe?.()
+      unsubscribeAutomation?.()
     }
 
     const emitSnapshotBatches = (items: readonly SessionListItem[]): void => {
@@ -251,7 +251,7 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
       try {
         while (dirty && !disposed && !closed) {
           dirty = false
-          const items = await readOverviewItems(deps.store, deps.automations, executionContext)
+          const items = await readOverviewItems(deps.store, deps.automations, grant.authorize(), executionContext)
           if (disposed || closed) return
           const seen = new Set<string>()
           for (const item of items) {
@@ -280,7 +280,7 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
 
     void (async () => {
       try {
-        const items = await readOverviewItems(deps.store, deps.automations, executionContext)
+        const items = await readOverviewItems(deps.store, deps.automations, grant.authorize(), executionContext)
         if (disposed || closed) return
         emitSnapshotBatches(items)
         initialized = true
@@ -300,7 +300,9 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
     let dirtyEvents = false
     let dirtyControl = false
     let draining = false
+    let initialized = false
     let unsubscribe: (() => void) | undefined
+    let unsubscribeAutomation: (() => void) | undefined
     let cursor = afterId ?? '0'
     let inputFingerprint = ''
     let stateFingerprint = ''
@@ -309,7 +311,7 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
       if (disposed) return
       disposed = true
       unsubscribe?.()
-      unsubscribe = undefined
+      unsubscribeAutomation?.()
     }
 
     subscriptions.set(subId, { dispose })
@@ -372,13 +374,7 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
                 ? await deps.store.getCurrentTaskGroup(sessionId)
                 : null
               if (disposed || closed) return
-              const capabilities = computeSessionCapabilities(
-                currentSession,
-                deps.automations
-                  ? (id, key) => deps.automations!.resolveAutomationIdForSession(id, key)
-                  : undefined,
-                executionContext,
-              )
+              const capabilities = computeSessionCapabilities(currentSession, deps.automations, grant.authorize(), executionContext)
               const statePayload = {
                 sessionId,
                 mode: currentSession.mode,
@@ -403,11 +399,17 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
           if (disposed || closed) return
           dirtyEvents = true
           if (!notice?.deltasOnly) dirtyControl = true
-          void drain()
+          if (initialized) void drain()
         }
         unsubscribe = typeof deps.store.subscribeSessionEvents === 'function'
           ? deps.store.subscribeSessionEvents(session.agentId, sessionId, wake)
           : deps.store.subscribeEvents(session.agentId, wake)
+        const sessionKey = parseSessionKey(session.sessionKey)
+        if (sessionKey.kind === 'automation') {
+          unsubscribeAutomation = deps.automations?.subscribe((event) => {
+            if (event.logId === sessionKey.routeId) wake()
+          })
+        }
 
         const [latestRecordId, activeRun, inputQueue, currentTaskGroup] = await Promise.all([
           deps.store.getLatestSessionRecordId(sessionId, session.agentId),
@@ -419,13 +421,7 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
         ])
         if (disposed || closed) return
 
-        const capabilities = computeSessionCapabilities(
-          session,
-          deps.automations
-            ? (id, key) => deps.automations!.resolveAutomationIdForSession(id, key)
-            : undefined,
-          executionContext,
-        )
+        const capabilities = computeSessionCapabilities(session, deps.automations, grant.authorize(), executionContext)
         cursor = afterId ?? latestRecordId
         if (inputQueue) {
           inputFingerprint = JSON.stringify([inputQueue.revision, inputQueue.activeRunId, inputQueue.latestRunId, inputQueue.replies])
@@ -447,6 +443,7 @@ function attachEventStream(socket: WebSocket, grant: EventStreamGrant, deps: Eve
           },
         })
         if (!snapshotSent) return
+        initialized = true
 
         // 若显式传入早于当前水位的 afterId，或快照捕获期间已有新提交，立即追平。
         if (dirtyEvents || dirtyControl || (afterId !== undefined && BigInt(afterId) < BigInt(latestRecordId))) {

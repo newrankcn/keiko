@@ -1,6 +1,8 @@
 import crypto from 'node:crypto'
 import {
   assertRunExecutionSessionBinding,
+  AUTOMATION_RUN_BLOCKED,
+  AUTOMATION_RUN_TIMEOUT,
   isRunTerminalStatus,
   matchesChannelExecutionSnapshot,
   isRunCancelPending,
@@ -24,6 +26,7 @@ import { resolveRunAccessPolicy } from './access-policy.js'
 import { formatErrorDetails, reportRunFailure } from './diagnostics.js'
 import { CODEMODE_TOOL_NAME } from './codemode.js'
 import { ApprovalExpiryScheduler } from './approval-expiry-scheduler.js'
+import { committedAutomationBlock } from './automation-run.js'
 
 /** 启动扫描结果；各数组记录本次实际执行的恢复决策。 */
 export interface PiRecoveryReport {
@@ -251,6 +254,15 @@ export class PiRecoveryService {
       report.failedUnknownRuns.push(run.id)
       return
     }
+    const automation = run.execution.origin.kind === 'automation'
+    const pendingApproval = currentApprovals.find((approval) => approval.status === 'pending')
+    if (automation) {
+      const blocker = committedAutomationBlock(toolInvocations)
+      if (blocker !== undefined || pendingApproval || run.status === 'waiting_approval' || run.status === 'waiting_input') {
+        await this.fail(run, AUTOMATION_RUN_BLOCKED, blocker || '旧执行正在等待人工操作，请更新规则后重新运行。')
+        return
+      }
+    }
     // 先确认同库已知结果；父调用未完成整树收口时仍不能重跑脚本。
     if (toolInvocations.some((tool) => tool.name === CODEMODE_TOOL_NAME &&
         (!tool.result || tool.finishedAt === null || tool.result.errorCode === 'CODEMODE_INTERRUPTED'))) {
@@ -258,7 +270,6 @@ export class PiRecoveryService {
       report.interruptedCodemodeRuns.push(run.id)
       return
     }
-    const pendingApproval = currentApprovals.find((approval) => approval.status === 'pending')
     if (pendingApproval && this.now() >= Date.parse(pendingApproval.expiresAt)) {
       await this.store.expireApprovalAtomic(pendingApproval.id, new Date(this.now()).toISOString())
       await this.fail(run, 'APPROVAL_TIMEOUT')
@@ -292,22 +303,15 @@ export class PiRecoveryService {
       report.failedRecoveryRuns.push({ runId: run.id, errorCode: 'SANDBOX_EXECUTION_MODE_MISMATCH' })
       return
     }
-    if (run.execution.origin.kind === 'automation' && this.automationRecoveryGuard) {
-      const verdict = await this.automationRecoveryGuard(run)
-      if (!verdict.allowResume) {
-        await this.fail(run, verdict.errorReason ?? 'RUN_DEPENDENCY_CHANGED', verdict.errorDetails)
-        report.failedUnknownRuns.push(run.id)
-        return
-      }
-    }
-
+    const deadline = automation ? await this.store.getAutomationRunDeadline?.(run.id, run.agentId) ?? null : null
     const messages = await this.loadRunMessages(run.id)
     const lastMessage = messages.at(-1)
     if (
       lastMessage?.runId === run.id &&
       (!reopened || lastMessage.createdAt >= reopened.timestamp) &&
       lastMessage.role === 'assistant' &&
-      (!lastMessage.toolCalls || lastMessage.toolCalls.length === 0)
+      (!lastMessage.toolCalls || lastMessage.toolCalls.length === 0) &&
+      (deadline === null || Date.parse(lastMessage.createdAt) < deadline)
     ) {
       const result = lastMessage.content.trim()
       if (!result) {
@@ -327,6 +331,23 @@ export class PiRecoveryService {
         })
       }
       return
+    }
+
+    if (automation) {
+      const verdict = await this.automationRecoveryGuard?.(run)
+      if (verdict && !verdict.allowResume) {
+        await this.fail(run, verdict.errorReason ?? 'RUN_DEPENDENCY_CHANGED', verdict.errorDetails)
+        report.failedUnknownRuns.push(run.id)
+        return
+      }
+      if (deadline !== null && this.now() >= deadline) {
+        await this.fail(run, AUTOMATION_RUN_TIMEOUT, '本次自动化执行已达到 30 分钟上限。')
+        return
+      }
+      if (deadline === null && (run.status !== 'pending' || run.modelTurns > 0 || toolInvocations.length > 0)) {
+        await this.fail(run, 'RUN_DEPENDENCY_CHANGED', '无法确认原自动化实际启动时间，未重新发放执行预算。')
+        return
+      }
     }
 
     if (run.status === 'waiting_input') {

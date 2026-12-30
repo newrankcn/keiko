@@ -44,6 +44,8 @@ export interface RightSidebarFileTab {
   readonly path: string
   /** 文件管理器根目录路径；计划文档省略。 */
   readonly root?: string
+  /** 相对链接固定读取根；path 仍保存绝对目标用于去重及文件树联动。 */
+  readonly readRelative?: true
   readonly line?: number
   readonly planId?: string
   /** 显式再次打开计划时递增，复用标签实例但重新读取当前文档。 */
@@ -313,17 +315,17 @@ export function closeRightSidebarTab(state: RightSidebarState, tabId: string): R
 export function navigateFileTab(
   state: RightSidebarState,
   tabId: string,
-  path: string,
-  line?: number,
-  root?: string,
+  target: Pick<RightSidebarFileTab, 'path' | 'line' | 'root' | 'readRelative'>,
   activeSessionId?: string | null,
 ): RightSidebarState {
+  const { path, line, root, readRelative } = target
   const currentIndex = state.tabs.findIndex((tab) => tab.id === tabId)
   if (currentIndex < 0) return state
   const current = state.tabs[currentIndex]!
   if (current.kind !== 'file') return state
 
-  const plan = parseSessionPlanLink(path)
+  // 已解析的相对文件目标不是会话计划地址，即使其绝对路径恰好形似该地址。
+  const plan = readRelative ? null : parseSessionPlanLink(path)
   if (plan) {
     const allowedSessionId = current.sessionId ?? activeSessionId ?? null
     if (plan.sessionId !== allowedSessionId) return state
@@ -346,6 +348,7 @@ export function navigateFileTab(
         kind: 'file',
         path,
         root: root ?? current.root,
+        readRelative,
         line,
         instanceKey: nextId,
       }
@@ -545,6 +548,8 @@ function mergeTabPayload(
   if (existing.kind === 'file' && incoming.kind === 'file') {
     const nextLabel = incoming.label ?? (existing.path === incoming.path || existing.planId && existing.planId === incoming.planId ? existing.label : undefined)
     const nextRoot = incoming.root ?? existing.root
+    const nextReadRelative = incoming.readRelative ??
+      (existing.path === incoming.path && existing.root === nextRoot ? existing.readRelative : undefined)
     const nextInitialMode = incoming.initialMode ?? existing.initialMode
     const nextInstanceKey = existing.instanceKey ?? incoming.instanceKey
     const planReloadKey = incoming.planId ? (existing.planReloadKey ?? 0) + 1 : undefined
@@ -553,6 +558,7 @@ function mergeTabPayload(
       existing.agentId === incoming.agentId &&
       existing.path === incoming.path &&
       existing.root === nextRoot &&
+      existing.readRelative === nextReadRelative &&
       existing.line === incoming.line &&
       existing.planId === incoming.planId &&
       existing.planReloadKey === planReloadKey &&
@@ -565,6 +571,7 @@ function mergeTabPayload(
       ...incoming,
       ...(planReloadKey !== undefined ? { planReloadKey } : {}),
       ...(nextRoot ? { root: nextRoot } : {}),
+      ...(nextReadRelative ? { readRelative: nextReadRelative } : {}),
       ...(nextLabel ? { label: nextLabel } : {}),
       ...(existing.dirty !== undefined ? { dirty: existing.dirty } : {}),
       ...(nextInitialMode ? { initialMode: nextInitialMode } : {}),

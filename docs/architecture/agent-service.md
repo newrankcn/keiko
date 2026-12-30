@@ -168,7 +168,7 @@ Web 从本轮正式 `plan_write` 成功结果生成回复末尾卡片，按计�
 
 外部消息渠道收到精确、独立的 `/stop` 时，宿主只在活动 Run 的原渠道账号、Peer 和发送者与指令一致时，才在接收事务中锁定该 Run 并持久化取消意图，再调用 `TaskRuntime.cancel`。该指令不创建 Session 或 Run、不进入模型上下文；没有可控制的活动 Run 时返回固定提示，重复消息不得影响后续 Run。
 
-Run 不设置总时限。普通模型请求从实际调用流开始，独立执行整轮上限（默认 15 分钟）与连续无有效输出上限（默认 5 分钟）；正文、可见推理和工具参数增量只刷新空闲预算，分别以 `MODEL_TIMEOUT`、`MODEL_IDLE_TIMEOUT` 收口。Pi 压缩不暴露这些增量，只使用整轮上限。单次工具和审批另有独立超时，question 人工答复不设置期限。模型轮数默认不限，`maxModelTurns` 为非负安全整数，`0` 表示不限轮数，正整数启用上限；无论是否限额，轮数仍在每个 Pi `turn_start` 上递增并检查上限，真正发起普通模型流前持久化 `model.request_started`；`Run.modelTurns` 从这些业务事件的最大 `turn` 派生，包含已登记后运行中、失败和中断的轮次，压缩及登记前失败不计，`runs` 不保存轮数副本，Trace 丢失不影响限额。
+普通 Run 不设置总时限；规则触发的自动化另有 30 分钟绝对截止时间。普通模型请求从实际调用流开始，独立执行整轮上限（默认 15 分钟）与连续无有效输出上限（默认 5 分钟）；正文、可见推理和工具参数增量只刷新空闲预算，分别以 `MODEL_TIMEOUT`、`MODEL_IDLE_TIMEOUT` 收口。Pi 压缩不暴露这些增量，只使用整轮上限。单次工具和审批另有独立超时，question 人工答复不设置期限。模型轮数默认不限，`maxModelTurns` 为非负安全整数，`0` 表示不限轮数，正整数启用上限；无论是否限额，轮数仍在每个 Pi `turn_start` 上递增并检查上限，真正发起普通模型流前持久化 `model.request_started`；`Run.modelTurns` 从这些业务事件的最大 `turn` 派生，包含已登记后运行中、失败和中断的轮次，压缩及登记前失败不计，`runs` 不保存轮数副本，Trace 丢失不影响限额。
 
 工具参数生成期间不展示、不统计字符数，不投影或发布进度事件；参数增量仅刷新模型空闲预算。响应完整提交前不创建工具执行意图，不执行工具。请求结束的 `model.request_finished` 记录首段有效输出、生成阶段和整次请求的耗时，缺失用量保持 `null`；观察事件与诊断均不改变 Pi 作为执行内核的边界。
 
@@ -441,7 +441,9 @@ Agent 0004 将旧 `channel_messages` 事务迁移到收件和发件表，保留�
 
 自动化由在线 Gateway 内置的有限批次后台调度器驱动，不引入独立调度智能体，也不复用会话输入队列或通用 `jobs` 表承担 Agent 执行：
 
-- **专属会话与来源**：固定 6 段 canonical SessionKey `agent:<agentId>:keiko:automation:automation:<routeId>`（`reuse` 模式 `routeId = automationId`，复用单一专属会话；`isolated` 模式 `routeId = logId`，每次执行新建独立会话），并在列表中投影 `channel = 'automation'`。Run 的执行快照使用版本化 `origin.kind = 'automation'`（携带 `automationId`、`triggerId`、`source`），写入 `run.created` 事件事实；专属会话只能由自动化入口创建 Run，禁止普通聊天、入队、重命名或修改模型/目录/权限，但支持审批、回答提问、停止与按权限恢复。
-- **权限与工具**：仅真实 RBAC 用户（具备 `automation:manage` 与 `chat:write`）可创建与触发，禁用 `gateway-token`。执行权限实时跟随目标 Agent 当前 `accessMode`（若为 `full`，实时复核创建者是否仍具备 `chat:full_access`）；工具集合与普通本地 Run 一致，仅关闭斜杠命令解析与自动标题生成。
-- **跨库防重与单执行位**：全局库 `automations` 与 `automation_logs`（`user_version = 8`）管理计划游标、单活跃执行位（`UNIQUE(automation_id) WHERE status IN ('queued','running')`）与独立执行/跳过/错过日志，Agent 库不新增表或迁移。后台派发前先在全局日志预分配 `session_id` 与 `run_id`，再经 `getOrCreateSessionByKey` 与 `TaskRuntime.start({ runId })` 提交，利用 Agent 库 `runs.id` 主键实现跨库崩溃幂等；释放执行位同时确认 Agent Run 终态与进程内执行器退出。
-- **恢复与联防门禁**：普通重启在 `PiRecoveryService` 之前先对账未收口日志，恢复阶段对自动化 Run 复核规则状态与创建者当前权限；全量备份恢复启动时将所有启用规则自动暂停（`status_reason = 'BACKUP_RESTORED'`）并将未收口日志标为 `needs_review`，阻断自动补跑或重放。`TOOL_OUTCOME_UNKNOWN` 同样自动暂停规则并标为 `needs_review`。删除项目或删除智能体若存在任意状态关联自动化一律拦截，须先取消关联或经 `DELETE /v1/automations/:automationId` 删除规则及关联会话。
+- **专属会话与来源**：固定 6 段 SessionKey `agent:<agentId>:keiko:automation:automation:<routeId>`。`reuse` 的 `routeId = automationId`，复用会话；`isolated` 的 `routeId = logId`，每次触发另开会话。列表投影 `channel = 'automation'`。规则 Run 以 `run.created.automation` 固定来源 `automation`（含规则 ID、触发 ID、定时或立即运行）；不会因为会话内后续加入普通消息而改变来源。
+- **无人值守与权限**：定时和立即运行共用策略。规则创建、触发要求真实用户、`automation:manage` 和 `chat:write`；Dispatch 和恢复按当前 Agent `accessMode` 复核创建者，Full 另需 `chat:full_access`。不暴露 `question`，所有必须交互审批的调用在审批与分发前拒绝（包括扩展、MCP、Code Mode 子调用及 Full 下的强制审批）。模型可继续尝试已授权路径；必要步骤无法安全完成时可独立调用 `automation_report_blocked`，日志收口为 `blocked`，不暂停周期规则。
+- **截止时间与恢复**：首次实际进入 `running` 的事务记录 `automationDeadlineAt`，首次排队不计，停机与恢复仍使用原时限。到达 30 分钟停止新分发、请求取消在途调用，并优先对账已确认提交与未知副作用。普通超时用 `AUTOMATION_RUN_TIMEOUT`，不改排期；未知副作用用 `TOOL_OUTCOME_UNKNOWN` 暂停规则、标记 `needs_review`，禁止重放。升级后原待批、待答自动化作废未决项并受阻结束；旧在途执行只用可验证的原开始时间，不发新预算。全量备份恢复仍将启用规则置为 `BACKUP_RESTORED` 暂停，并把未收口日志标为 `needs_review`。
+- **跨库防重与单执行位**：全局 `automations`、`automation_logs` 保存计划游标、执行位和台账；在全局日志预分配 `session_id` 与 `run_id` 后创建 Agent 库实体，崩溃后以同一身份对账，不重新创建执行。释放规则执行位前核对原 Run 已终态且执行器已退出。两类 Run 共享全局和智能体的并发上限。
+- **独立输出续聊**：原 Run 与日志绑定可信且安全收口后，规则创建者或管理员（真实登录，有 `chat:write`；Full 另需 `chat:full_access`）可经 `/v1/sessions/:sessionId/runs` 直发纯文字。本轮为同一 Session 中的新 `local` Run；靠同事务直发回执、创建和正式原文验证来源，不占规则执行位，不继承时间限制，可正常审批、提问及恢复。合并输出不开放。自动化会话不开放输入队列、引导、附件、引用、斜杠指令、编辑或重开以及会话设置。日志安全收口通过现有 WebSocket 同步续聊能力。
+- **删除联防**：有关联规则时项目或智能体不可删除。永久删除规则一并删除关联会话和追问；先禁止新提交并预检全部关联会话，任何在途、准备中或尚未退出的执行都会阻止整次删除。单独删除空闲独立会话不修改规则或其他会话。不新增表、列或迁移；旧 Gateway 不能读取含新续聊的混合历史。

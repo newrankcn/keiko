@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { AccessMode, AgentExecutionMode, ContentReference, CommandSpan, Run, Session, SessionInputSnapshot, SessionMode, ThinkingLevel } from '@keiko/protocol/domain'
-import { assertContentReferenceCommand, canSyncWebReply, classifyInput, parseCommandSpans } from '@keiko/protocol/domain'
+import { assertContentReferenceCommand, canSyncWebReply, classifyInput, isAutomationFollowupText, parseCommandSpans } from '@keiko/protocol/domain'
 import { toast } from 'sonner'
 import { prepareDraftReferences } from '../../models/conversation/content-reference-draft.js'
 import { uploadChatAttachments, type LocalConversationAttachment } from '../../models/conversation/chat-attachments.js'
@@ -27,6 +27,8 @@ interface SubmissionOptions {
   sessionMode: SessionMode
   permissionMode: AccessMode | null
   canStartRun: boolean
+  /** 独立自动化输出不走队列；明确拒绝时不消费输入框草稿。 */
+  automationFollowup?: boolean
   /** 方案实施只允许在已加载、可直接发起任务且无待处理输入的本地会话。 */
   canImplementPlan: boolean
   /** 渠道会话总是入队，本地会话在忙碌时排队。 */
@@ -120,6 +122,10 @@ export function useConversationSubmission(options: SubmissionOptions) {
     const isControl = Boolean(editedRun || continuedRun)
     if (previous) { input = previous.input; attachments = previous.attachments; rawReferences = previous.references; commandSpans = previous.commandSpans }
     const count = editedIds?.length ?? editedRun?.attachments?.length ?? attachments.length
+    if (options.automationFollowup && (isControl || count || rawReferences?.length || commandSpans?.length || !isAutomationFollowupText(input))) {
+      toast.error('追问仅支持文字，不支持斜杠指令')
+      return false
+    }
     let references: readonly ContentReference[]
     try {
       commandSpans = parseCommandSpans(input, commandSpans)
@@ -151,7 +157,9 @@ export function useConversationSubmission(options: SubmissionOptions) {
     const prepared = [...attachments]
     let request = isControl ? controlRetry.current : previous?.request
     const targetInboxId = previous ? previous.targetInboxId : canSyncWebReply(input, commandSpans) ? options.targetInboxId : undefined
-    const queued = request?.queued ?? (options.queueInputs && !isControl)
+    const queued = !options.automationFollowup && (request?.queued ?? (options.queueInputs && !isControl))
+    // 收到明确拒绝前，人工续聊草稿仍保留在输入框；未知结果只允许按原键重试。
+    let keepFollowupDraft = Boolean(options.automationFollowup && !previous)
     let local: LocalConversationInput | null = null
     const failLocal = (error: string) => {
       const entry = local
@@ -178,7 +186,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
         const sending = { ...local, status: 'sending' as const }
         if (previous) drafts.updateLocalMessage(key, local.id, () => sending)
         else drafts.addLocalMessage(key, sending)
-        onPresented?.()
+        if (!keepFollowupDraft) onPresented?.()
       }
       if (editedRun && (!target || editedRun.sessionId !== target.id)) throw new Error('编辑消息的会话已变化')
       if (continuedRun && (!target || continuedRun.sessionId !== target.id)) throw new Error('接续对话的会话已变化')
@@ -240,6 +248,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
         : editedRun ? await gatewayClient.editRun(editedRun.id, input, request.key, attachmentIds, references,
           commandSpans.length || editedRun.commandSpans?.length ? commandSpans : undefined)
           : await gatewayClient.startRun(target.id, input, request.key, attachmentIds, references, commandSpans)
+      if (keepFollowupDraft) { onPresented?.(); keepFollowupDraft = false }
       if (isControl) controlRetry.current = undefined
       const store = appStore.getState()
       const submittedSessionId = target.id
@@ -270,10 +279,11 @@ export function useConversationSubmission(options: SubmissionOptions) {
       }
       if (busy) { request = undefined; if (isControl) controlRetry.current = undefined }
       const unknownOutcome = Boolean(request && code !== 'ATTACHMENT_STORAGE_FULL' && (!error.status || error.status >= 500))
+      if (keepFollowupDraft && unknownOutcome) { onPresented?.(); keepFollowupDraft = false }
       const detail = controller.signal.aborted ? '发送已中断，可以重试。' : busy
         ? '当前会话已有未结束的任务，请稍后重试。' : code === 'MODEL_NOT_FOUND'
           ? formatErrorCode(code).detail : unknownOutcome ? '未收到服务端的发送确认，可以重试。' : error.message
-      failLocal(detail)
+      if (!keepFollowupDraft) failLocal(detail)
       if (isCurrent()) {
         updatePending(null)
         if (targetInboxId && targetInboxId === selection.current.targetInboxId && (code === 'CHANNEL_ROUTE_INVALID' || code === 'PERMISSION_DENIED')) {
@@ -281,17 +291,18 @@ export function useConversationSubmission(options: SubmissionOptions) {
         }
         if (busy) {
           options.onBusy(detail)
-          if (!local) toast.error(detail)
+          if (!local || keepFollowupDraft) toast.error(detail)
           void options.refresh().catch(() => undefined)
         } else if (code === 'RUN_CONTINUATION_CONFLICT' || code === 'MESSAGE_EDIT_CONFLICT') {
           toast.error(code === 'RUN_CONTINUATION_CONFLICT' ? '对话已变化，请刷新后继续最后一轮任务' : '消息已变化，请刷新后编辑最后一条用户消息')
           void options.refresh().catch(() => undefined)
-        } else if (!local) toast.error(`发起任务失败：${detail}`)
+        } else if (!local || keepFollowupDraft) toast.error(`发起任务失败：${detail}`)
       }
       return false
     } finally {
-      // 导航或切换设置可能在发出请求前返回，不让转移到时间线的正文消失。
-      failLocal('发送已中断，可以重试。')
+      // 安全拒绝不留下乐观消息；已转移正文的正常发送或未知回执失败仍可从时间线重试。
+      if (keepFollowupDraft && local) drafts.updateLocalMessage(key, local.id, () => null)
+      else failLocal('发送已中断，可以重试。')
       if (alive.current && !pendingRunId.current) updatePending(null)
       inFlight.current = false
       if (uploadController.current === controller) uploadController.current = null

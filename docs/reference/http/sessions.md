@@ -168,7 +168,11 @@ Web 无任务且无附件的 `/plan` 使用该 POST，空白草稿仅保存本�
 
 ## 外部渠道与自动化会话约束
 
-外部渠道及扩展任务会话的 `projectId` 始终为 null；自动化专属会话（固定 6 段 Key `agent:<agentId>:keiko:automation:automation:<routeId>`）允许携带可选 `projectId`，在列表与摘要中投影 `channel = "automation"`，并在 `capabilities` 中返回 `{ canStartRun: false, isAutomation: true, automationId? }`。自动化专属会话不可经由普通聊天入口新建 Run、入队、重命名或修改模型/目录/权限，但支持查看、审批、回答提问、停止与按权限恢复原 Run。
+外部渠道及扩展任务会话的 `projectId` 始终为 null；自动化专属会话（固定 6 段 Key `agent:<agentId>:keiko:automation:automation:<routeId>`）可携带 `projectId`，在列表与摘要中投影 `channel = "automation"`，并返回 `canStartRun: false`、`isAutomation: true` 和可用的 `automationId`。
+
+独立输出的 `capabilities.automationFollowup` 按当前操作者投影：`ready` 表示可信原执行已安全收口，不代表没有活跃的后续 Run；`not_ready` 表示暂未开放；`needs_review` 表示原执行或绑定需核对。合并输出、无资格账号和未绑定的历史会话不返回该能力。REST 与 WebSocket 会话、概览使用同一判断；客户端须结合活跃状态控制发送，最终以[直发准入](./runs.md#独立自动化输出续聊)为准。
+
+自动化会话不开放队列、引导、实施、重命名或模型、目录、权限等会话设置。原规则 Run 可查看、停止和按权限恢复，但不等待审批或答复；独立输出的人工追问可以使用普通审批与提问，不允许编辑或重开终态 Run。
 
 ## 查询
 
@@ -337,7 +341,7 @@ data / 行为说明：`200 OK`，返回 `{ messages: SessionMessageView[] }`；�
 
 列表的 `activeRunStatus` 为当前未结束 Run 的真实状态，无活跃 Run 时为 null，不写入 Session 实体。Desktop 在会话标题旁为 `pending`、`running` 显示旋转 loading 图标；待审批、等待回答、停止中、已中断和终态不旋转。当前会话优先使用对话快照与 SSE 状态；会话列表在进入页面、相关操作完成、回到页面或主动刷新时同步，不定时轮询。宽屏侧栏与窄屏抽屉保持一致。
 
-`canStartRun` 表示可直接创建本地 Run，`canQueueWebInput` 表示可向外部渠道会话提交 Web 文本。同步到渠道另需 `channel:reply` 和可用目标。最终并发在 Run 创建事务内校验。
+`canStartRun` 表示普通本地直发入口，`canQueueWebInput` 表示可向外部渠道会话提交 Web 文本，`automationFollowup` 单独表示独立输出直发追问。同步到渠道另需 `channel:reply` 和可用目标。最终并发在 Run 创建事务内校验。
 
 摘要包含 `id`、`sessionKey`、`projectId`、`channel`、`dmScope`、`modelId`、`thinkingLevel`、`workDirectory`、`messageCount`、`updatedAt`、`status`、`activeRunStatus`、`permissionMode`、`isCurrent` 和 `expiresAt`。消息数包含正式 user、assistant、tool 消息；`status` 为 active / archived；`activeRunStatus` 有未结束 Run 时为其状态，否则为 null。`channel` 从来源事实推导，多个来源显示 `mixed`；无可信来源时为 `null`。历史实体按 ID 查询和删除，不用 Key 猜测目标。
 

@@ -58,14 +58,16 @@ describe('Automation protocol contracts', () => {
     // 禁止伪造自动化来源落到普通本地会话
     expect(() => assertRunExecutionSessionBinding(snapshot, localSession)).toThrow()
 
-    // 禁止普通本地来源落到自动化专属会话
+    // 结构允许人工续聊绑定同一自动化键；只有宿主才能根据日志、回执和操作者授权受理。
     const localSnapshot: RunExecutionSnapshot = {
       version: 1,
       baseSessionKey: automationKey,
       runtimeKey: automationKey,
       origin: { kind: 'local' },
     }
-    expect(() => assertRunExecutionSessionBinding(localSnapshot, autoSession)).toThrow()
+    expect(() => assertRunExecutionSessionBinding(localSnapshot, autoSession)).not.toThrow()
+    expect(() => assertRunExecutionSessionBinding(localSnapshot, localSession)).toThrow()
+    expect(() => assertRunExecutionSessionBinding({ ...localSnapshot, runtimeKey: localKey }, autoSession)).toThrow()
   })
 
   it('validates title/description helpers and manual run eligibility rules', () => {

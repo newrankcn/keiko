@@ -251,7 +251,7 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
                     agentName={agentName}
                     reply={deliveryByRun.get(view.run.id) ?? view.reply}
                     onReply={canReply ? onReplyTo : undefined}
-                    hideApproval={hideApproval}
+                    hideApproval={hideApproval || view.origin?.kind === 'automation'}
                     onApprovalResolved={onApprovalResolved}
                     onOpenFile={onOpenFile}
                     onOpenFileChange={onOpenFileChange}

@@ -1,8 +1,10 @@
-import { memo, useMemo } from 'react'
+import { memo, useMemo, useState } from 'react'
 import type { ConversationRunView, ConversationToolView, ToolFileChange } from '@keiko/protocol/gateway'
 import { ChevronRight, FileDiff, FilePenLine, X } from 'lucide-react'
+import { Button } from '../../ui/button.js'
 import { DiffView } from '../../ui/diff-view.js'
 import { IconButton } from '../../ui/icon-button.js'
+import { MarkdownChangePreview, type MarkdownChangePreviewContext } from './MarkdownChangePreview.js'
 
 /** 按工具实际采集的绝对路径聚合文件差异；不从参数推断修改事实。 */
 function collectChangedFiles(views: readonly ConversationRunView[]) {
@@ -83,13 +85,19 @@ export const RunFileChanges = memo(function RunFileChanges({ views, onOpenFileCh
   </section>
 })
 
-/** 在侧栏展示单文件的历史操作差异；仅使用持久化记录，文件移动或删除不影响已保存的快照。 */
-export function RunFileChangePanel({ views, path, onClose }: {
+/** 差异沿用历史记录；Markdown 预览仅在选中时读取当前正文，不从补丁拼接文件。 */
+export function RunFileChangePanel({ views, path, previewContext, isActive = true, onClose }: {
   views: readonly ConversationRunView[]
   path: string
+  previewContext: MarkdownChangePreviewContext
+  isActive?: boolean
   onClose?: () => void
 }) {
+  const [showPreview, setShowPreview] = useState(false)
   const file = useMemo(() => collectChangedFiles(views).find((item) => item.path === path), [views, path])
+  const recordedPath = file?.calls.at(-1)?.change?.path
+  const markdownPath = recordedPath && /\.(?:md|markdown|mdown)$/i.test(recordedPath) ? recordedPath : undefined
+  const previewPath = showPreview ? markdownPath : undefined
   const fileName = path.replace(/\\/g, '/').split('/').at(-1) || path
   const calls = file?.calls ?? []
   const complete = calls.every((call) => call.change?.additions != null && call.change.deletions != null)
@@ -100,15 +108,22 @@ export function RunFileChangePanel({ views, path, onClose }: {
       <h2 className="min-w-0 flex-1 truncate text-[13px] font-semibold" title={path}>{fileName}</h2>
       {hasStats && <ChangeTotals additions={calls.reduce((sum, call) => sum + (call.change?.additions ?? 0), 0)}
         deletions={calls.reduce((sum, call) => sum + (call.change?.deletions ?? 0), 0)} />}
+      {markdownPath && <div role="group" aria-label="文件视图" className="flex shrink-0 gap-0.5">
+        <Button type="button" variant={showPreview ? 'ghost' : 'secondary'} size="sm" className="px-2" aria-pressed={!showPreview} onClick={() => setShowPreview(false)}>差异</Button>
+        <Button type="button" variant={showPreview ? 'secondary' : 'ghost'} size="sm" className="px-2" aria-pressed={showPreview} onClick={() => setShowPreview(true)}>预览</Button>
+      </div>}
       {onClose && <IconButton aria-label="关闭文件差异" tooltip="关闭文件差异" size="icon-sm" onClick={onClose}>
         <X className="h-4 w-4" />
       </IconButton>}
     </header>
     <div className="shrink-0 space-y-1 border-b border-border/60 px-4 py-2 text-[11px] text-muted-foreground">
       <p className="break-all">{path}</p>
-      <p>本轮修改差异{calls.length > 1 ? ' · 行数按各次操作累计' : ''}{!complete ? ' · 部分操作未记录行数或差异' : ''}</p>
+      {previewPath ? <p>当前文件 · 只读</p> : (
+        <p>本轮修改差异{calls.length > 1 ? ' · 行数按各次操作累计' : ''}{!complete ? ' · 部分操作未记录行数或差异' : ''}</p>
+      )}
     </div>
-    <div className="min-h-0 flex-1 space-y-3 overflow-auto p-4">
+    {previewPath && isActive && <MarkdownChangePreview context={previewContext} path={previewPath} />}
+    <div hidden={Boolean(previewPath)} className="min-h-0 flex-1 space-y-3 overflow-auto p-4">
       {!file && <p className="text-[12px] text-muted-foreground">此任务未记录该文件的修改。</p>}
       {calls.map(({ view, tool, change }, index) => {
         const callTitle = calls.length > 1 ? `第 ${index + 1} 次${tool.name === 'write' ? '写入' : '编辑'}` : undefined

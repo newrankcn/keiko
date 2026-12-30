@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
   AgentCatalog,
+  Message,
   Run,
   RunContext,
   RunExecutionConfig,
@@ -15,7 +16,7 @@ import type {
   ToolResult,
   WorkspaceResolver,
 } from '@keiko/protocol'
-import { DEFAULT_AGENT_LIMITS } from '@keiko/protocol'
+import { AUTOMATION_RUN_TIMEOUT, buildAutomationSessionKey, DEFAULT_AGENT_LIMITS } from '@keiko/protocol'
 import { PiRecoveryService } from '../src/recovery.js'
 import { PiTaskRuntime } from '../src/task-runtime.js'
 import { createToolNameMap } from '../src/tool-name-map.js'
@@ -36,6 +37,10 @@ const LOCAL_EXECUTION: RunExecutionSnapshot = {
   baseSessionKey: 'agent:main:main',
   origin: { kind: 'local' },
 }
+
+const AUTOMATION_KEY = buildAutomationSessionKey('main', 'alog_test')
+const AUTOMATION_EXECUTION: RunExecutionSnapshot = { version: 1, baseSessionKey: AUTOMATION_KEY, runtimeKey: AUTOMATION_KEY,
+  origin: { kind: 'automation', source: 'schedule', automationId: 'auto_test', triggerId: 'alog_test' } }
 
 function makeRun(overrides: Partial<Run> = {}): Run {
   const now = '2026-12-08T00:00:00.000Z'
@@ -123,6 +128,7 @@ function createHarness(options: {
   const run = makeRun()
   const config = makeConfig(options.toolTimeoutMs ?? 1_000)
   const invocations = new Map<string, ToolInvocationRecord>()
+  const messages: Message[] = []
   const transitions: Array<{ toStatus: string; errorReason?: string | null; eventData?: Record<string, unknown> }> = []
   const diagnostics: RunFailureDiagnostic[] = []
   let cancelRequestedAt: string | null = null
@@ -130,6 +136,10 @@ function createHarness(options: {
   const store = {
     getRun: vi.fn(async (id: string) => (id === run.id ? { ...run } : null)),
     getRunReopen: vi.fn(async () => null),
+    getMessagesByRun: vi.fn(async () => messages),
+    saveMessageAtomic: vi.fn(async (message: Message) => { messages.push(message) }),
+    appendEvent: vi.fn(async () => undefined),
+    listApprovalsByRun: vi.fn(async () => []),
     getRunCancelRequest: vi.fn(async () => (cancelRequestedAt ? { timestamp: cancelRequestedAt } : null)),
     getToolInvocation: vi.fn(async (_runId: string, toolCallId: string) => invocations.get(toolCallId) ?? null),
     listToolInvocationsByRun: vi.fn(async () => [...invocations.values()]),
@@ -265,6 +275,9 @@ function createHarness(options: {
     active: Map<string, unknown>
     executionConfigurations: Map<string, { config: RunExecutionConfig }>
     invokeToolWithTimeout(call: ToolCall, context: RunContext): Promise<ToolDispatch>
+    armAutomationDeadline(execution: unknown, deadline: number): void
+    projectEvent(run: Run, event: unknown, execution: unknown, turn: number, attempt: undefined, compaction: undefined, observedAt: string): Promise<void>
+    handleExecutionAbort(run: Run, execution: unknown): Promise<void>
     settleActiveToolInvocations(run: Run): Promise<void>
     settleUnknownSideEffectInvocations(run: Run): Promise<void>
     createTools: (
@@ -338,6 +351,69 @@ describe('@keiko/pi-runtime tool timeout formatting', () => {
     expect(truncated.output).toContain('最后一行关键测试输出')
     expect(truncated.output).toContain('Command timed out after 45000ms and was terminated.')
     expect(truncated.output).not.toContain('\uFFFD')
+  })
+})
+
+describe('@keiko/pi-runtime automation cutoff', () => {
+  it.each([
+    { offset: -1, uncertain: false, expected: 'completed' },
+    { offset: 0, uncertain: false, expected: AUTOMATION_RUN_TIMEOUT },
+    { offset: -1, uncertain: true, expected: 'TOOL_OUTCOME_UNKNOWN' },
+  ])('honors the observed result ($offset ms) without overwriting an unknown tool outcome ($uncertain)', async ({ offset, uncertain, expected }) => {
+    vi.useFakeTimers()
+    const h = createHarness({ invokeTool: vi.fn() })
+    h.run.execution = AUTOMATION_EXECUTION
+    const deadline = Date.now() + 1_000
+    h.runtimeInternals.armAutomationDeadline(h.execution, deadline)
+    if (uncertain) {
+      await h.store.recordToolInvocation({ runId: h.run.id, toolCallId: 'prior-write', name: 'write', arguments: '{}', status: 'running' })
+      const result: ToolResult = { toolCallId: 'prior-write', status: 'failed', errorCode: 'TOOL_OUTCOME_UNKNOWN',
+        output: 'no receipt', isTruncated: false, durationMs: 5 }
+      await h.store.saveToolResultAtomic({ runId: h.run.id, toolCallId: result.toolCallId, result,
+        event: { runId: h.run.id, seq: 0, type: 'tool.finished', timestamp: new Date().toISOString(),
+          data: { toolCallId: result.toolCallId, status: result.status, errorCode: result.errorCode } } })
+    }
+    await vi.advanceTimersByTimeAsync(1_000)
+    await h.runtimeInternals.projectEvent(h.run, { type: 'message_end', message: { role: 'assistant', stopReason: 'stop',
+      content: [{ type: 'text', text: '本轮结果' }] } }, h.execution, 1, undefined, undefined, new Date(deadline + offset).toISOString())
+    if (offset < 0) {
+      expect(h.store.saveMessageAtomic).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ content: '本轮结果' }),
+        expect.objectContaining({ type: 'message.committed' }), { requireNative: true })
+    } else {
+      expect(h.store.saveMessageAtomic).not.toHaveBeenCalled()
+      expect(h.store.appendEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'model.output_discarded',
+        data: { reason: AUTOMATION_RUN_TIMEOUT, partialText: '本轮结果' } }))
+    }
+    await h.runtimeInternals.handleExecutionAbort(h.run, h.execution)
+    expect(h.transitions).toEqual([expected === 'completed'
+      ? { toStatus: 'completed', errorReason: null, eventData: { result: '本轮结果' } }
+      : expect.objectContaining({ toStatus: 'failed', errorReason: expected })])
+  })
+
+  it.each([
+    { dispatched: false, expected: 'TOOL_CANCELLED' },
+    { dispatched: true, expected: 'TOOL_OUTCOME_UNKNOWN' },
+  ])('distinguishes physical dispatch ($dispatched) and tracks the call until exit', async ({ dispatched, expected }) => {
+    vi.useFakeTimers()
+    let finish!: (result: ToolDispatch) => void
+    const harness = createHarness({
+      toolTimeoutMs: 10_000,
+      invokeTool: (_call, context) => {
+        if (dispatched) context.onToolDispatched?.()
+        return new Promise((resolve) => { finish = resolve })
+      },
+    })
+    const automationDeadline = Date.now() + 1_000
+    harness.runtimeInternals.armAutomationDeadline(harness.execution, automationDeadline)
+    const call: ToolCall = { toolCallId: 'cutoff', name: 'write', arguments: '{}' }
+    const result = harness.runtimeInternals.invokeToolWithTimeout(call, { ...harness.context, automationDeadline })
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(harness.execution.controller.signal.reason).toBe('automation-timeout')
+    await expect(result).resolves.toMatchObject({ type: 'result', result: { errorCode: expected } })
+    expect(harness.execution.pendingTools.size).toBe(1)
+    finish({ type: 'result', result: { toolCallId: call.toolCallId, status: 'succeeded', output: 'late', isTruncated: false, durationMs: 1_001 } })
+    await Promise.all(harness.execution.pendingTools)
+    expect(harness.execution.pendingTools.size).toBe(0)
   })
 })
 

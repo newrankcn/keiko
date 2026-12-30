@@ -2,7 +2,7 @@ import React, { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallbac
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
 import type { AccessMode, SessionMode } from '@keiko/protocol'
 import { getDefaultThinkingLevel, getModelThinkingLevels, isRunTerminalStatus } from '@keiko/protocol/domain'
-import type { DeleteFileEntryResult, RenameFileEntryResult, SessionCapabilities, ModelProviderView, ConversationRunView } from '@keiko/protocol/gateway'
+import type { DeleteFileEntryResult, FileDocument, RenameFileEntryResult, SessionCapabilities, ModelProviderView, ConversationRunView } from '@keiko/protocol/gateway'
 import type { Project, Run, RunStatus } from '../../models/types.js'
 import { appStore, selectCurrentAgent, selectSessionWorkingDirectory } from '../../models/workspace/app-store.js'
 import { useStore } from 'zustand'
@@ -48,6 +48,7 @@ import { RunFileChangePanel } from '../../features/conversation/RunFileChanges.j
 import { MessageTimeline } from '../../features/conversation/MessageTimeline.js'
 import { SessionTodoList } from '../../features/conversation/SessionTodoList.js'
 import { QuestionComposer, type QuestionDraft } from '../../features/conversation/QuestionComposer.js'
+import { AutomationFollowupComposer } from '../../features/conversation/AutomationFollowupComposer.js'
 import { PromptComposer, type AvailableModelOption } from '../../features/conversation/PromptComposer.js'
 import type { PromptEditorHandle } from '../../features/conversation/PromptEditor.js'
 import { ProjectManager } from '../../features/project/ProjectManager.js'
@@ -55,7 +56,7 @@ import { SystemDirectoryPicker } from '../../features/directory-picker/SystemDir
 import { ProjectWorktreePicker } from '../../features/project/ProjectWorktreePicker.js'
 import { toast } from 'sonner'
 import { getSessionSource } from '../../models/workspace/session-source.js'
-import { parseLocalFileLink } from '../../ui/file-links.js'
+import { parseLocalFileLink, resolveLocalFileTarget } from '../../ui/file-links.js'
 import { parseSessionPlanLink } from '../../models/workspace/plan-link.js'
 
 import type { SidebarProjectHostActions, SidebarProjectSnapshot } from '@keiko/protocol/extension'
@@ -196,6 +197,20 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     }
   }, [rightSidebar.tabs, rightSidebar.activeTabId])
   const previewDirectory = useStore(appStore, (state) => selectSessionWorkingDirectory(state, sessionId))
+  const resolveLinkedFile = useCallback((href: string, root: string | null, documentRelativePath?: string) => {
+    const link = parseLocalFileLink(href)
+    if (!link) return null
+    if (!canReadFileManager) {
+      toast.error('当前账号缺少文件管理器查看权限（file_manager:read）')
+      return null
+    }
+    const target = resolveLocalFileTarget(link, root, documentRelativePath)
+    if ('error' in target) {
+      toast.error(target.error)
+      return null
+    }
+    return { ...target, root: target.root ?? findMatchingFileRoot(target.path, fileManagerRootsRef.current)?.path }
+  }, [canReadFileManager])
   const handleOpenFile = useCallback((href: string, run: Run) => {
     const state = appStore.getState()
     const session = state.sessions.find((item) => item.id === run.sessionId)
@@ -219,23 +234,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       )
       return
     }
-    const link = parseLocalFileLink(href)
-    if (!link) return
-    if (!canReadFileManager) {
-      toast.error('当前账号缺少文件管理器查看权限（file_manager:read）')
-      return
-    }
-    const matchedRoot = findMatchingFileRoot(link.path, fileManagerRootsRef.current)?.path
+    const target = resolveLinkedFile(href, selectSessionWorkingDirectory(state, session.id))
+    if (!target) return
     setRightSidebar((current) =>
-      openOrFocusTab(current, {
-        id: getFileTabId(link.path),
-        kind: 'file',
-        path: link.path,
-        root: matchedRoot,
-        line: link.line,
-      }),
+      openOrFocusTab(current, { id: getFileTabId(target.path), kind: 'file', ...target }),
     )
-  }, [canReadFileManager])
+  }, [resolveLinkedFile])
   const handleOpenFileChange = useCallback((path: string, views: readonly ConversationRunView[]) => {
     const view = views[views.length - 1]
     if (!view) return
@@ -293,10 +297,14 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const handleToggleRightSidebar = useCallback(() => {
     setRightSidebar(toggleRightSidebarOpen)
   }, [])
-  const handleNavigateFileTab = useCallback((tabId: string, path: string, line?: number) => {
-    const matchedRoot = findMatchingFileRoot(path, fileManagerRootsRef.current)?.path
-    setRightSidebar((current) => navigateFileTab(current, tabId, path, line, matchedRoot, sessionId ?? null))
-  }, [sessionId])
+  const handleNavigateFileTab = useCallback((tabId: string, href: string, source?: Pick<FileDocument, 'root' | 'relativePath'>) => {
+    const target = parseSessionPlanLink(href) ? { path: href } : resolveLinkedFile(
+      href,
+      source?.root ?? selectSessionWorkingDirectory(appStore.getState(), sessionId),
+      source?.relativePath,
+    )
+    if (target) setRightSidebar((current) => navigateFileTab(current, tabId, target, sessionId ?? null))
+  }, [resolveLinkedFile, sessionId])
   const handleFileTabTitleResolved = useCallback((tabId: string, label: string) => {
     setRightSidebar((current) => updateFileTabLabel(current, tabId, label))
   }, [])
@@ -403,8 +411,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     currentSession && (currentSessionCapabilities?.isAutomation || currentSessionSource?.isAutomation),
   )
   const automationRuleId = currentSessionCapabilities?.automationId
+  const automationFollowup = currentSessionCapabilities?.automationFollowup
   const channelQueue = Boolean(currentSessionCapabilities?.canQueueWebInput)
-  const canSubmitInput = Boolean(currentSessionCapabilities?.canStartRun || channelQueue)
+  const canSubmitInput = Boolean(currentSessionCapabilities?.canStartRun || channelQueue || automationFollowup === 'ready')
   const currentAgent = useStore(appStore, selectCurrentAgent)
   const activeRun = useStore(appStore, (state) => state.activeRun)
   const conversationSessionId = useStore(appStore, (state) => state.conversationSessionId)
@@ -662,7 +671,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
         current[session.id]?.canStartRun === session.capabilities.canStartRun &&
         current[session.id]?.canQueueWebInput === session.capabilities.canQueueWebInput &&
         current[session.id]?.isAutomation === session.capabilities.isAutomation &&
-        current[session.id]?.automationId === session.capabilities.automationId
+        current[session.id]?.automationId === session.capabilities.automationId &&
+        current[session.id]?.automationFollowup === session.capabilities.automationFollowup
           ? current
           : { ...current, [session.id]: session.capabilities }
       ))
@@ -691,7 +701,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       current[sessionId]?.canStartRun === capabilities.canStartRun &&
       current[sessionId]?.canQueueWebInput === capabilities.canQueueWebInput &&
       current[sessionId]?.isAutomation === capabilities.isAutomation &&
-      current[sessionId]?.automationId === capabilities.automationId
+      current[sessionId]?.automationId === capabilities.automationId &&
+      current[sessionId]?.automationFollowup === capabilities.automationFollowup
         ? current
         : { ...current, [sessionId]: capabilities },
     )
@@ -759,8 +770,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     modelId: effectiveModelId,
     thinkingLevel: effectiveThinkingLevel,
     canStartRun: canSubmitInput && !sandboxUnavailableForRun && !sandboxModeMismatched,
+    automationFollowup: isAutomationSession,
     canImplementPlan,
-    queueInputs,
+    queueInputs: !isAutomationSession && queueInputs,
     targetInboxId: replies.selected?.inboxId,
     onTargetInvalid: replies.invalidate,
     refresh: refreshSessionData,
@@ -1292,29 +1304,39 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     onResend={submission.resend}
   />
   )
+  const followupQuestion = activeRun?.execution.origin.kind === 'local' && pendingQuestion?.runId === activeRun.id
+    ? pendingQuestion : null
+  const followupBusy = isRunActive || Boolean(inputQueue.snapshot?.activeRunId) || Boolean(submission.pending)
   const composer = isAutomationSession ? (
     <div className="shrink-0">
-      <div hidden={Boolean(pendingQuestion)}>
-        <SessionTodoList key={`todos:${timelineKey}`} sessionId={currentSession?.id ?? null} pendingInput={null} />
+      <div hidden={Boolean(followupQuestion)}>
+        <SessionTodoList key={`todos:${timelineKey}`} sessionId={currentSession?.id ?? null} pendingInput={submission.pending} />
       </div>
-      {pendingQuestion && (
+      {followupQuestion ? (
         <div className="mx-auto max-w-[780px] px-4 pb-3">
           <QuestionComposer
-            key={`${pendingQuestion.runId}:${pendingQuestion.id}`}
-            question={pendingQuestion}
+            key={`${followupQuestion.runId}:${followupQuestion.id}`}
+            question={followupQuestion}
             drafts={questionDrafts.current}
             disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || conversation.isLoading}
             onResolved={conversation.refresh}
             onStop={() => void handleCancelRun()}
           />
         </div>
+      ) : automationFollowup === 'ready' && (
+        <AutomationFollowupComposer draftKey={promptDraftKey} busy={followupBusy}
+          disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || isSessionSyncing ||
+            Boolean(conversation.error) || sandboxUnavailableForRun || sandboxModeMismatched}
+          onSubmit={submission.send} />
       )}
       <div className="border-t border-border/70 bg-card/60 px-4 py-3">
         <div className="mx-auto flex max-w-[780px] flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2 text-[12px] text-muted-foreground">
             <CalendarClock className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
             <span className="truncate">
-              自动化专属会话 · 仅可通过自动化规则定时或手动触发执行，支持在此查看记录、审批与回答提问
+              {automationFollowup === 'needs_review' ? '原执行需要核对，暂不可追问'
+                : automationFollowup === 'not_ready' ? '原执行安全结束后可追问'
+                  : automationFollowup === 'ready' ? '独立自动化输出' : '自动化专属会话 · 由规则定时或手动触发'}
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-2">
@@ -1630,12 +1652,13 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
               root: targetRoot,
               rootLabel,
               path: tab.path,
+              readRelative: tab.readRelative,
               adapter: effectiveFileManagerAdapter,
               line: tab.line,
               initialMode: tab.initialMode,
               isActive: active && !isSandboxMode,
               suspended: isSandboxMode,
-              onNavigate: (nextPath, nextLine) => handleNavigateFileTab(tab.id, nextPath, nextLine),
+              onNavigate: (href, source) => handleNavigateFileTab(tab.id, href, source),
               onDirtyChange: (dirty) => handleFileTabDirtyChange(tab.id, dirty),
               onSaved: () => {
                 setGitRefreshKey((value) => value + 1)
@@ -1654,13 +1677,19 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
         reloadKey: tab.planReloadKey,
         isActive: active,
         onAddReference: canAddReference ? handleAddReference : undefined,
-        onNavigate: (nextPath, nextLine) => handleNavigateFileTab(tab.id, nextPath, nextLine),
+        onNavigate: (href) => handleNavigateFileTab(tab.id, href),
         onTitleResolved: (title) => handleFileTabTitleResolved(tab.id, title),
       }} />
     }
     if (tab.sessionId !== (sessionId ?? null)) return null
     return <InternalRegion key={tab.id} slot="sidebar.right.tab" id="diff" fallback={RunFileChangePanel} props={{
-      views: tab.changeViews, path: tab.path,
+      views: tab.changeViews, path: tab.path, isActive: active,
+      previewContext: {
+        session: currentSession?.id === tab.sessionId && currentSession.agentId === tab.agentId && !currentSessionExpired ? currentSession : null,
+        agent: effectiveAgent,
+        roots: previewDirectory ? workspaceRoots : [],
+        canReadFileManager, canFullAccess,
+      },
     }} />
   }
   const right = isAutomationView ? null : <InternalRegion slot="sidebar.right" fallback={RightSidebar} props={{
