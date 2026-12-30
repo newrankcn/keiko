@@ -3,7 +3,6 @@ import { Code2, Download, Eye, FileText, Loader2, RefreshCw, X } from 'lucide-re
 import { gatewayClient } from '../../models/gateway/api.js'
 import { parseSessionPlanLink } from '../../models/workspace/plan-link.js'
 import { Button } from '../../ui/button.js'
-import { parseLocalFileLink } from '../../ui/file-links.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { MarkdownContent } from '../../ui/MarkdownContent.js'
 import { SelectionReferenceMenu, type AddSelectionReference } from '../conversation/SelectionReferenceMenu.js'
@@ -18,7 +17,8 @@ export interface FilePreviewPanelProps {
   reloadKey?: number
   isActive?: boolean
   onAddReference?: AddSelectionReference
-  onNavigate: (path: string, line?: number) => void
+  /** 计划链接沿用所属会话的工作目录，由宿主解析原始链接。 */
+  onNavigate: (href: string) => void
   onTitleResolved?: (title: string) => void
   onClose?: () => void
 }
@@ -110,16 +110,6 @@ export function FilePreviewPanel({
     ? `${planContent.title}\n文件：${planContent.fileName}\n更新于：${new Date(planContent.updatedAt).toLocaleString()}`
     : '会话计划文档'
   const showDocumentTitle = Boolean(planContent?.title && !hasLeadingMarkdownH1(planContent.content))
-
-  const openLinkedFile = (href: string) => {
-    if (parseSessionPlanLink(href)) {
-      onNavigate(href)
-      return
-    }
-    const link = parseLocalFileLink(href)
-    if (!link) return
-    onNavigate(link.path, link.line)
-  }
 
   const downloadPlan = async () => {
     if (!sessionId || !planContent || downloading) return
@@ -262,7 +252,7 @@ export function FilePreviewPanel({
                   {planContent.title}
                 </h1>
               )}
-              <MarkdownContent variant="document" text={planContent.content} onOpenFile={openLinkedFile} />
+              <MarkdownContent variant="document" text={planContent.content} onOpenFile={onNavigate} />
             </article>
           )}
         </div>

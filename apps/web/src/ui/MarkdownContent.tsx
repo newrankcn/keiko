@@ -30,18 +30,17 @@ const MERMAID_BASE_CONFIG = {
   htmlLabels: false,
   fontFamily: 'Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
 }
-const pluginsByTheme: Record<ResolvedTheme, { cjk: typeof cjk; math: typeof math; mermaid: ReturnType<typeof createMermaidPlugin> }> = {
+const passivePlugins = { cjk, math }
+const pluginsByTheme = {
   light: {
-    cjk,
-    math,
+    ...passivePlugins,
     mermaid: createMermaidPlugin({ config: { ...MERMAID_BASE_CONFIG, theme: 'neutral' } }),
   },
   dark: {
-    cjk,
-    math,
+    ...passivePlugins,
     mermaid: createMermaidPlugin({ config: { ...MERMAID_BASE_CONFIG, theme: 'dark' } }),
   },
-}
+} satisfies Record<ResolvedTheme, NonNullable<StreamdownProps['plugins']>>
 const remend = { katex: true, inlineKatex: false }
 const controls: ControlsConfig = {
   table: false,
@@ -236,6 +235,13 @@ const filterUrl: UrlTransform = (url) => {
 const filterUrlWithFilePreview: UrlTransform = (url, key, node) =>
   key === 'href' && node.tagName === 'a' && parseLocalFileLink(url) ? url : filterUrl(url, key, node)
 
+/** 被动预览只保留用户点击的外链和页内锚点，不向浏览器提供图片或本地链接地址。 */
+const filterPassiveUrl: UrlTransform = (url, key, node) => {
+  if (key !== 'href' || node.tagName !== 'a') return undefined
+  const value = filterUrl(url, key, node)
+  return value && /^(?:#|https?:\/\/|mailto:)/i.test(value) ? value : undefined
+}
+
 function MarkdownLink({ node: _node, href, children, className, ...props }: ComponentProps<'a'> & ExtraProps) {
   const openFile = useContext(OpenFileContext)
   if (!href) return <span>{children}</span>
@@ -268,14 +274,17 @@ function MarkdownLink({ node: _node, href, children, className, ...props }: Comp
   return <a {...props} className={className} href={href} target="_blank" rel="noreferrer noopener">{children}</a>
 }
 
-function MarkdownCode({ node, className, children, ...props }: ComponentProps<'code'> & ExtraProps & { 'data-block'?: string }) {
+function MarkdownCode({ node, className, children, renderMermaid = true, ...props }: ComponentProps<'code'> & ExtraProps & {
+  'data-block'?: string
+  renderMermaid?: boolean
+}) {
   const incomplete = useIsCodeFenceIncomplete()
   if (!props['data-block']) return <code className={className}>{children}</code>
 
   const language = /(?:^|\s)language-([^\s]+)/.exec(className ?? '')?.[1]
   const mermaid = language?.toLowerCase() === 'mermaid'
   // 围栏未闭合时展示源码，避免 Mermaid 为每个流式片段重新布局。
-  if (mermaid && !incomplete) {
+  if (mermaid && !incomplete && renderMermaid) {
     return (
       <div data-reference-excluded="" className="markdown-breakout markdown-breakout-wide">
         <DefaultCode {...props} node={node} className="language-mermaid">{children}</DefaultCode>
@@ -306,6 +315,10 @@ const components: Components = {
     ? <img src={src} alt={alt ?? ''} loading="lazy" className="my-2 max-h-80 max-w-full rounded-xl border border-border" />
     : alt ? <span>{alt}</span> : null,
 }
+const passiveComponents: Components = {
+  ...components,
+  code: (props) => <MarkdownCode {...props} renderMermaid={false} />,
+}
 
 /** 以增量模式显示草稿，正式消息和侧栏共用静态排版。原始 HTML 不进入 DOM，本地路径由宿主预览。 */
 export const MarkdownContent = memo(function MarkdownContent({
@@ -315,6 +328,7 @@ export const MarkdownContent = memo(function MarkdownContent({
   referenceSource = false,
   wideBlocks = false,
   variant = 'chat',
+  passive = false,
 }: {
   text: string
   onOpenFile?: (href: string) => void
@@ -325,6 +339,8 @@ export const MarkdownContent = memo(function MarkdownContent({
   wideBlocks?: boolean
   /** 排版模式：chat 用于紧凑对话流，document 用于计划和 Markdown 文档预览。 */
   variant?: MarkdownVariant
+  /** 不加载图片、运行 Mermaid 或打开本地链接；保留排版和显式点击的外部网页链接。 */
+  passive?: boolean
 }) {
   const { resolvedTheme } = useTheme()
   const deferredText = useDeferredValue(text)
@@ -332,14 +348,15 @@ export const MarkdownContent = memo(function MarkdownContent({
   const displayedText = provisional && text.startsWith(deferredText) ? deferredText : text
   const content = useMemo(() => normalizeLatexMathDelimiters(displayedText), [displayedText])
   const isDocument = variant === 'document'
-  return <OpenFileContext.Provider value={onOpenFile}>
+  return <OpenFileContext.Provider value={passive ? undefined : onOpenFile}>
     <div
       data-reference-source={referenceSource ? '' : undefined}
       className={`conversation-markdown${isDocument ? ' document-markdown' : ''}${wideBlocks ? ' conversation-markdown-wide' : ''} min-w-0 break-words ${isDocument ? 'text-[14px] leading-7' : 'text-[13px] leading-6'}`}
     >
       <Streamdown mode={provisional ? 'streaming' : 'static'} isAnimating={provisional} parseIncompleteMarkdown={provisional}
-        className="space-y-0" controls={controls} translations={translations} plugins={pluginsByTheme[resolvedTheme]} remend={remend} components={components}
-        skipHtml rehypePlugins={rehypePlugins} remarkPlugins={remarkPlugins} urlTransform={onOpenFile ? filterUrlWithFilePreview : filterUrl}>
+        className="space-y-0" controls={controls} translations={translations} plugins={passive ? passivePlugins : pluginsByTheme[resolvedTheme]}
+        remend={remend} components={passive ? passiveComponents : components} skipHtml rehypePlugins={rehypePlugins} remarkPlugins={remarkPlugins}
+        urlTransform={passive ? filterPassiveUrl : onOpenFile ? filterUrlWithFilePreview : filterUrl}>
         {content}
       </Streamdown>
     </div>

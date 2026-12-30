@@ -13,15 +13,14 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { getVersionConflictMessage, isVersionConflictError } from '../../models/gateway/version-conflict.js'
-import { parseSessionPlanLink } from '../../models/workspace/plan-link.js'
 import { Badge } from '../../ui/badge.js'
 import { Button } from '../../ui/button.js'
-import { parseLocalFileLink } from '../../ui/file-links.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { MarkdownContent } from '../../ui/MarkdownContent.js'
 import { VersionConflictBanner } from '../../ui/version-conflict-banner.js'
 import {
   localFileManagerAdapter,
+  toFileLinkReadPath,
   toRelativeFilePath,
   type FileManagerAdapter,
 } from './adapter.js'
@@ -43,6 +42,8 @@ export interface FileEditorPanelProps {
   rootLabel?: string
   /** 目标文件路径（可为相对 root 的路径或位于 root 内的绝对路径）。 */
   path: string
+  /** 相对链接使用根内路径读取；绝对目标仍用于标识文件及定位编辑器。 */
+  readRelative?: true
   /** 文件数据源适配器；省略 writeFile 时自动降级为只读模式。 */
   adapter?: FileManagerAdapter
   /** 可选定位行号（1-based）。 */
@@ -53,7 +54,8 @@ export interface FileEditorPanelProps {
   isActive?: boolean
   /** 切到沙盒时暂停宿主文件读取及保存，保留内存中的编辑草稿。 */
   suspended?: boolean
-  onNavigate?: (path: string, line?: number) => void
+  /** 将 Markdown 原始链接及已读取的文档位置交给宿主解析。 */
+  onNavigate?: (href: string, source: Pick<FileDocument, 'root' | 'relativePath'>) => void
   onDirtyChange?: (dirty: boolean) => void
   onSaved?: () => void
   onClose?: () => void
@@ -67,6 +69,7 @@ export function FileEditorPanel({
   root,
   rootLabel,
   path,
+  readRelative,
   adapter = localFileManagerAdapter,
   line,
   initialMode,
@@ -105,6 +108,7 @@ export function FileEditorPanel({
   savedCallback.current = onSaved
 
   const canRead = Boolean(root)
+  const readPath = root && readRelative ? toFileLinkReadPath(root, path) : path
   const canWrite = Boolean(adapter.writeFile)
   const isEditing = Boolean(canWrite && editing && document && root)
   const dirty = Boolean(isEditing && draft !== savedContent)
@@ -152,16 +156,16 @@ export function FileEditorPanel({
     setLoadError('')
     setSaveError('')
     setVersionConflict(false)
-    setLoading(canRead)
+    setLoading(canRead && readPath !== null)
 
-    if (!root) {
+    if (!root || readPath === null) {
       setDocument(null)
       setFileRevision(null)
-      setLoadError('未指定文件所属根目录，无法读取文件。')
+      setLoadError(root ? '文件不在所选根目录内。' : '未指定文件所属根目录，无法读取文件。')
       return () => controller.abort()
     }
 
-    void adapter.readFile({ root, path }, controller.signal)
+    void adapter.readFile({ root, path: readPath }, controller.signal)
       .then((loaded) => {
         if (controller.signal.aborted) return
         loadedTargetRef.current = { root, relativePath: loaded.relativePath, reloadNonce }
@@ -189,7 +193,7 @@ export function FileEditorPanel({
 
     return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅随目标文件、适配器与显式重载触发读取，避免编辑过程中被无关参数重置。
-  }, [root, path, adapter, canRead, reloadNonce, suspended])
+  }, [root, path, readPath, adapter, canRead, reloadNonce, suspended])
 
   /** 以单文件 SHA-256 ETag（If-Match）保存修改；发生冲突时保留当前草稿并提示刷新合并。 */
   const handleSave = useCallback(async () => {
@@ -254,20 +258,6 @@ export function FileEditorPanel({
     if (loading || saving) return
     if (dirty && !window.confirm('当前文件有未保存的修改，刷新将放弃未保存内容，确定继续？')) return
     setReloadNonce((value) => value + 1)
-  }
-
-  const openLinkedFile = (href: string) => {
-    if (!onNavigate) return
-    if (parseSessionPlanLink(href)) {
-      onNavigate(href)
-      return
-    }
-    const link = parseLocalFileLink(href)
-    const activePath = document?.path ?? path
-    if (!link || !activePath) return
-    const currentPath = activePath.replaceAll('\\', '/')
-    const absolute = link.path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(link.path)
-    onNavigate(absolute ? link.path : `${currentPath.slice(0, currentPath.lastIndexOf('/') + 1)}${link.path}`, link.line)
   }
 
   const displayPath = document?.path ?? path
@@ -477,7 +467,8 @@ export function FileEditorPanel({
                 )}
               </div>
             ) : (
-              <MarkdownContent variant="document" text={draft} onOpenFile={onNavigate ? openLinkedFile : undefined} />
+              <MarkdownContent variant="document" text={draft}
+                onOpenFile={onNavigate ? (href) => onNavigate(href, document) : undefined} />
             )}
           </div>
         </div>

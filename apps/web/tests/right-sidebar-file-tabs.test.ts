@@ -2,6 +2,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { RightSidebarTabBar, getRightSidebarTabElementId } from '../src/features/sidebar-right/RightSidebarTabBar.js'
+import { parseLocalFileLink, resolveLocalFileTarget } from '../src/ui/file-links.js'
 import { TooltipProvider } from '../src/ui/tooltip.js'
 import {
   closeFileTabsForPath,
@@ -86,25 +87,44 @@ describe('RightSidebar file tabs root rename and delete reconciliation', () => {
       label: 'MCP 设置页 / 手动重载',
     })
 
-    const next = navigateFileTab(
-      state,
-      planTabId,
-      'apps/web/src/ui/MarkdownContent.tsx',
-      42,
-      '/Users/dev/keiko',
-      'sess_1',
-    )
+    const root = '/Users/dev/keiko'
+    const path = 'apps/web/src/ui/MarkdownContent.tsx'
+    const target = resolveLocalFileTarget(parseLocalFileLink(`./${path}#L42`)!, root)
+    if ('error' in target) throw new Error(target.error)
+    const next = navigateFileTab(state, planTabId, target, 'sess_1')
 
-    const fileTabId = getFileTabId('apps/web/src/ui/MarkdownContent.tsx')
+    const fileTabId = getFileTabId(`${root}/${path}`)
     expect(next.tabs).toHaveLength(2)
     expect(next.tabs.map((tab) => tab.id)).toEqual([planTabId, fileTabId])
     expect(next.activeTabId).toBe(fileTabId)
     expect(next.tabs[1]).toMatchObject({
-      kind: 'file',
-      path: 'apps/web/src/ui/MarkdownContent.tsx',
-      root: '/Users/dev/keiko',
-      line: 42,
+      kind: 'file', path: `${root}/${path}`, root, readRelative: true, line: 42,
     })
+    expect(navigateFileTab(next, planTabId, { path: `/v1/sessions/sess_2/plans/${planId}` }, 'sess_1')).toBe(next)
+  })
+
+  it('joins file aliases in the same root but does not merge same-named files from different roots', () => {
+    const root = '/Users/dev/keiko'
+    const otherRoot = '/Users/dev/worktree'
+    const path = 'docs/guide.md'
+    const fileId = getFileTabId(`${root}/${path}`)
+    let state = createInitialRightSidebarState()
+
+    for (const [href, base] of [[`./${path}`, root], [`${path}#L12`, root], [path, otherRoot]] as const) {
+      const target = resolveLocalFileTarget(parseLocalFileLink(href)!, base)
+      if ('error' in target) throw new Error(target.error)
+      state = openOrFocusTab(state, { id: getFileTabId(target.path), kind: 'file', ...target })
+    }
+    expect(state.tabs).toMatchObject([
+      { id: fileId, path: `${root}/${path}`, root, readRelative: true, line: 12 },
+      { id: getFileTabId(`${otherRoot}/${path}`), path: `${otherRoot}/${path}`, root: otherRoot },
+    ])
+
+    state = setFileTabDirty(state, fileId, true)
+    const fromTree = openOrFocusTab(state, { id: fileId, kind: 'file', root, path: `${root}/${path}` })
+    expect(fromTree.tabs).toHaveLength(2)
+    expect(fromTree.activeTabId).toBe(fileId)
+    expect(fromTree.tabs[0]).toMatchObject({ id: fileId, dirty: true, readRelative: true })
   })
 
   it('keeps the same plan tab and requests a fresh document each time a plan is reopened', () => {
