@@ -156,6 +156,35 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
     expect(probeFailHtml).toContain('重新自检')
   })
 
+  it.each([
+    ['SANDBOX_BWRAP_MISSING', 'sandbox.bwrapPath'],
+    ['SANDBOX_PYTHON_MISSING', 'sandbox.pythonPath'],
+    ['SANDBOX_BWRAP_UNSUPPORTED', '--info-fd'],
+    ['SANDBOX_USERNS_RESTRICTED', '用户命名空间'],
+    ['SANDBOX_SECCOMP_UNSUPPORTED', 'seccomp 过滤器'],
+    ['SANDBOX_PROBE_FAILED', '[Sandbox]'],
+  ] as const)('自检失败时保留服务端原因，只显示 %s 对应的排查建议', (reasonCode, hint) => {
+    const message = reasonCode === 'SANDBOX_PROBE_FAILED' ? '网络隔离自检未通过。' : '自检失败原因。'
+    applyGatewayCapabilities(baseStatus({
+      platform: 'linux',
+      sandbox: {
+        available: false, status: 'probe_failed', platform: 'linux', arch: 'x64',
+        reasonCode, message, checkedAt: '2026-12-29T09:00:00.000Z',
+      },
+    }))
+    const html = renderToStaticMarkup(createElement(SandboxStatusCard, {
+      capabilities: gatewayCapabilitiesStore.getState(),
+      canProbe: false,
+    }))
+    expect(html).toContain(message)
+    expect(html).toContain(hint)
+    expect(html).not.toContain('放开非特权')
+    expect(html).not.toContain('重新自检')
+    if (reasonCode !== 'SANDBOX_USERNS_RESTRICTED') expect(html).not.toContain('用户命名空间')
+    if (reasonCode !== 'SANDBOX_BWRAP_MISSING') expect(html).not.toContain('安装 bubblewrap')
+    if (reasonCode !== 'SANDBOX_PYTHON_MISSING') expect(html).not.toContain('安装 python3')
+  })
+
   it('renders read-only SandboxStatusCard with runtime packages, auto limits, zero override inputs, and Linux re-probe button', () => {
     const linuxReadyHtml = renderToStaticMarkup(createElement(SandboxStatusCard, {
       capabilities: {

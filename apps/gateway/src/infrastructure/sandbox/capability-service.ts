@@ -14,13 +14,22 @@ import {
   type SandboxRuntimeInfo,
   type SandboxSettings,
 } from '@keiko/protocol'
+import { redactSensitiveText, type FileLogger } from '../file-logger.js'
 import { buildLinuxX64SeccompBpf } from './seccomp-bpf.js'
 
+/** 探针内部结果；diagnostic 只用于服务端日志，不进入对外能力摘要。 */
 export interface LinuxSandboxProbeOutcome {
   ok: boolean
   reasonCode?: SandboxCapabilityReasonCode
   message?: string
   runtime?: SandboxRuntimeInfo
+  diagnostic?: {
+    stage: string
+    exitCode?: number | null
+    signal?: NodeJS.Signals | null
+    errorCode?: string
+    stderr?: string
+  }
 }
 
 export type LinuxSandboxProbeRunner = (options: {
@@ -29,14 +38,16 @@ export type LinuxSandboxProbeRunner = (options: {
   limits: SandboxEffectiveLimits
 }) => Promise<LinuxSandboxProbeOutcome>
 
+/** 实例级自检依赖；启动和手动重检共用同一日志出口。 */
 export interface SandboxCapabilityServiceOptions {
+  logger?: Pick<FileLogger, 'log'>
   /** 测试覆盖平台标识；生产环境省略，直接读取 process.platform。 */
   platform?: string
   /** 测试覆盖架构标识；生产环境省略，直接读取 process.arch。 */
   arch?: string
   /** 测试覆盖宿主机/容器资源事实；生产环境省略，自动只读探测。 */
   resources?: SandboxHostResources
-  /** 测试注入探针执行器；生产环境仅在 Linux x64 且显式启用时执行真实 bwrap 探针。 */
+  /** 测试注入探针执行器；生产环境仅在未显式禁用的 Linux x64 上执行真实 bwrap 探针。 */
   probeRunner?: LinuxSandboxProbeRunner
 }
 
@@ -44,6 +55,7 @@ const DEFAULT_BWRAP_PATH = '/usr/bin/bwrap'
 const DEFAULT_PYTHON_PATH = '/usr/bin/python3'
 const DEFAULT_SEARCH_DIRS = ['/usr/bin', '/usr/local/bin'] as const
 const PROBE_TIMEOUT_MS = 10_000
+const MAX_PROBE_STDERR_CHARS = 4096
 const SANDBOX_DISABLED_MESSAGE = '沙盒模式已在服务端配置中显式关闭（sandbox.enabled = false）。'
 
 /**
@@ -139,6 +151,7 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
   private readonly settings?: SandboxSettings
   private readonly effectiveLimits: SandboxEffectiveLimits
   private readonly probeRunner: LinuxSandboxProbeRunner
+  private readonly logger?: Pick<FileLogger, 'log'>
   private summary: SandboxCapabilitySummary
   private probeInFlight?: Promise<SandboxCapabilitySummary>
   private resolvedBwrapPath?: string
@@ -151,6 +164,7 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
     const resources = options.resources ?? detectSandboxHostResources(this.platform)
     this.effectiveLimits = resolveSandboxRuntimeLimits(resources, settings)
     this.probeRunner = options.probeRunner ?? runRealLinuxSandboxProbe
+    this.logger = options.logger
     this.summary = this.computeInitialSummary()
   }
 
@@ -277,6 +291,9 @@ export class SandboxCapabilityService implements SandboxCapabilityPort {
           effectiveLimits: this.effectiveLimits,
           checkedAt: new Date().toISOString(),
         }
+    if (!outcome.ok) {
+      this.logger?.log('warn', 'Sandbox', `Linux sandbox self-check failed (${this.summary.reasonCode}): ${this.summary.message}`, outcome.diagnostic)
+    }
     return this.getSummary()
   }
 
@@ -397,11 +414,19 @@ export function buildLinuxReadOnlySystemMounts(pythonPath: string): string[] {
   return args
 }
 
+/** 从 stderr 提取有界的单行诊断，去除凭据和路径，避免将文件名误作失败原因。 */
+function sanitizeProbeStderr(stderr: string): string {
+  return redactSensitiveText(stderr)
+    .replace(/(["'])\/[^\r\n]*?\1|\/[^\s"']+/g, '[path]')
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .trim().slice(0, 1024)
+}
+
 /**
  * 真实 Linux x86_64 隔离自检：
  * 1. 验证 bwrap 与 Python 存在且可执行；
  * 2. 以 --unshare-all / --die-with-parent / --new-session / --clearenv / --size --tmpfs / --seccomp / --info-fd 启动无业务探针；
- * 3. 在容器内实测 setsid 被 seccomp EPERM 拒绝、仅含回环网络、无法读取宿主根、tmpfs 可写且有界；
+ * 3. 在沙盒内确认 setsid 与 NETLINK 受限、仅有回环接口、宿主根不可见且能读取资源限额；
  * 4. 在宿主侧实测对 child-pid 进程组发送 SIGSTOP -> SIGCONT -> SIGKILL 后干净退出。
  */
 async function runRealLinuxSandboxProbe(options: {
@@ -413,14 +438,16 @@ async function runRealLinuxSandboxProbe(options: {
     return {
       ok: false,
       reasonCode: 'SANDBOX_BWRAP_MISSING',
-      message: '未找到可用的 bwrap 可执行文件，请安装 bubblewrap 后点击「重新自检」。',
+      message: '未找到可执行的 bwrap，请检查 bubblewrap 是否已安装及其执行权限。',
+      diagnostic: { stage: 'dependencies' },
     }
   }
   if (!isExecutableFile(options.pythonPath)) {
     return {
       ok: false,
       reasonCode: 'SANDBOX_PYTHON_MISSING',
-      message: '未找到可用的预装 Python 3 解释器，请安装 python3 后点击「重新自检」。',
+      message: '未找到可执行的 Python 3，请检查 python3 是否已安装及其执行权限。',
+      diagnostic: { stage: 'dependencies' },
     }
   }
 
@@ -437,8 +464,18 @@ async function runRealLinuxSandboxProbe(options: {
     '  checks["seccomp_netlink"] = False',
     'except OSError as e:',
     '  checks["seccomp_netlink"] = (e.errno == errno.EPERM)',
-    'ifaces = [name for _, name in socket.if_nameindex()]',
-    'checks["net_isolated"] = all(name == "lo" for name in ifaces)',
+    // glibc 枚举接口依赖已被 seccomp 禁用的 NETLINK。只读当前网络命名空间的 procfs，
+    // 要求两行表头后恰有一条有效的 lo 记录；缺失、不可读或多出任何接口都不能通过。
+    'try:',
+    '  with open("/proc/net/dev", "rb") as netdev:',
+    '    header = netdev.readline().startswith(b"Inter-|") and netdev.readline().lstrip().startswith(b"face |")',
+    '    name, _, data = netdev.readline().rpartition(b":")',
+    '    counters = data.split()',
+    '    checks["net_isolated"] = (header and name.strip() == b"lo" and len(counters) == 16',
+    '                              and all(n.isdigit() for n in counters) and not netdev.readline())',
+    'except OSError as e:',
+    '  checks["net_isolated"] = False',
+    '  print("netdev read failed: errno=%s" % e.errno, file=sys.stderr, flush=True)',
     'checks["root_isolated"] = not os.path.exists("/etc/passwd") and os.path.isdir("/tmp")',
     'checks["rlimit_ok"] = isinstance(resource.getrlimit(resource.RLIMIT_AS), tuple)',
     'pkg_specs = [("numpy","numpy"),("pandas","pandas"),("matplotlib","matplotlib"),("scipy","scipy"),("openpyxl","openpyxl"),("seaborn","seaborn"),("pillow","PIL"),("tabulate","tabulate"),("pypdf","pypdf"),("docx","docx")]',
@@ -498,11 +535,30 @@ async function runRealLinuxSandboxProbe(options: {
     let childPid: number | undefined
     let probeChecks: Record<string, boolean> | undefined
     let probeRuntime: SandboxRuntimeInfo | undefined
-    let signalTestStarted = false
+    let signalCheckPassed = false
 
+    /** 失败时仅保留服务端诊断，并终止尚未退出的探针。 */
+    const fail = (
+      stage: string,
+      message: string,
+      reasonCode: SandboxCapabilityReasonCode = 'SANDBOX_PROBE_FAILED',
+      errorCode?: string,
+    ) => {
+      if (settled) return
+      finish({
+        ok: false, reasonCode, message,
+        diagnostic: {
+          stage, exitCode: child.exitCode, signal: child.signalCode,
+          ...(errorCode ? { errorCode } : {}),
+          ...(stderrText ? { stderr: sanitizeProbeStderr(stderrText) } : {}),
+        },
+      })
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL') } catch { /* 进程可能已退出 */ }
+      }
+    }
     const timer = setTimeout(() => {
-      try { child.kill('SIGKILL') } catch { /* ignore */ }
-      finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: 'Linux 沙盒隔离自检超时，请检查宿主机负载后点击「重新自检」。' })
+      fail('timeout', 'Linux 沙盒隔离自检超时，请检查宿主机负载后点击「重新自检」。')
     }, PROBE_TIMEOUT_MS)
     timer.unref()
 
@@ -512,26 +568,23 @@ async function runRealLinuxSandboxProbe(options: {
     }
 
     const maybeRunSignalCheck = () => {
-      if (signalTestStarted || !probeChecks || !childPid) return
-      signalTestStarted = true
-      if (!probeChecks.seccomp_setsid || !probeChecks.seccomp_netlink) {
-        try { child.kill('SIGKILL') } catch { /* ignore */ }
-        finish({ ok: false, reasonCode: 'SANDBOX_SECCOMP_UNSUPPORTED', message: 'Linux 沙盒 seccomp 过滤策略未按预期生效。' })
-        return
+      if (settled || signalCheckPassed || !probeChecks || !childPid) return
+      if (probeChecks.seccomp_setsid !== true || probeChecks.seccomp_netlink !== true) {
+        return fail('seccomp', 'Linux 沙盒 seccomp 过滤策略未按预期生效。', 'SANDBOX_SECCOMP_UNSUPPORTED')
       }
-      if (!probeChecks.net_isolated || !probeChecks.root_isolated || !probeChecks.rlimit_ok) {
-        try { child.kill('SIGKILL') } catch { /* ignore */ }
-        finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: 'Linux 沙盒命名空间或根目录隔离校验未通过。' })
-        return
+      if (probeChecks.net_isolated !== true) {
+        return fail('network', '网络隔离自检未通过，无法确认沙盒内仅有回环接口（lo）。')
       }
+      if (probeChecks.root_isolated !== true) return fail('root', '沙盒根目录隔离校验未通过。')
+      if (probeChecks.rlimit_ok !== true) return fail('rlimit', '沙盒无法读取进程资源限额。')
       try {
         // 实测对容器子进程组 SIGSTOP -> SIGCONT -> SIGKILL 冻结与整组销毁闭环
         process.kill(-childPid, 'SIGSTOP')
         process.kill(-childPid, 'SIGCONT')
         process.kill(childPid, 'SIGKILL')
-      } catch {
-        try { child.kill('SIGKILL') } catch { /* ignore */ }
-        finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: 'Linux 沙盒进程组暂停或终止校验失败。' })
+        signalCheckPassed = true
+      } catch (error) {
+        fail('signals', 'Linux 沙盒进程组暂停或终止校验失败。', 'SANDBOX_PROBE_FAILED', (error as NodeJS.ErrnoException).code)
       }
     }
 
@@ -540,7 +593,7 @@ async function runRealLinuxSandboxProbe(options: {
       infoJson += chunk
       try {
         const parsed = JSON.parse(infoJson) as { 'child-pid'?: unknown }
-        if (typeof parsed['child-pid'] === 'number' && parsed['child-pid'] > 0) {
+        if (typeof parsed['child-pid'] === 'number' && Number.isSafeInteger(parsed['child-pid']) && parsed['child-pid'] > 1) {
           childPid = parsed['child-pid']
           maybeRunSignalCheck()
         }
@@ -551,9 +604,12 @@ async function runRealLinuxSandboxProbe(options: {
 
     child.stdout?.setEncoding('utf8')
     child.stdout?.on('data', (chunk: string) => {
-      stdoutText += chunk
-      const line = stdoutText.split('\n').find((item) => item.startsWith('PROBE_READY:'))
-      if (line && !probeChecks) {
+      if (settled || probeChecks) return
+      // 只解析已收到换行符的完整帧，避免管道分片被误判为 JSON 错误。
+      const lines = (stdoutText + chunk).split('\n')
+      stdoutText = lines.pop() ?? ''
+      const line = lines.find((item) => item.startsWith('PROBE_READY:'))
+      if (line) {
         try {
           const parsed = JSON.parse(line.slice('PROBE_READY:'.length)) as {
             checks?: Record<string, boolean>
@@ -571,51 +627,47 @@ async function runRealLinuxSandboxProbe(options: {
           }
           maybeRunSignalCheck()
         } catch {
-          finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: 'Linux 沙盒探针返回格式无效。' })
+          fail('protocol', 'Linux 沙盒探针返回格式无效。')
         }
       }
     })
 
     child.stderr?.setEncoding('utf8')
     child.stderr?.on('data', (chunk: string) => {
-      if (stderrText.length < 4096) stderrText += chunk
+      stderrText += chunk.slice(0, MAX_PROBE_STDERR_CHARS - stderrText.length)
     })
 
     child.once('error', (error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') {
-        finish({ ok: false, reasonCode: 'SANDBOX_BWRAP_MISSING', message: '未找到可用的 bwrap 可执行文件，请安装 bubblewrap 后点击「重新自检」。' })
-        return
+        return fail('spawn', '无法启动 bwrap，请检查 bubblewrap 是否已安装。', 'SANDBOX_BWRAP_MISSING', error.code)
       }
-      finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: '启动 bwrap 沙盒探针失败，请检查环境后点击「重新自检」。' })
+      const denied = error.code === 'EACCES' || error.code === 'EPERM'
+      fail('spawn', denied ? '无法启动 bwrap，请检查执行权限。' : '启动 bwrap 沙盒探针失败。', 'SANDBOX_PROBE_FAILED', error.code)
     })
 
     child.once('close', () => {
-      if (signalTestStarted && probeChecks) {
+      if (settled) return
+      if (signalCheckPassed) {
         finish({ ok: true, ...(probeRuntime ? { runtime: probeRuntime } : {}) })
         return
       }
-      const lower = stderrText.toLowerCase()
-      if (lower.includes('unprivileged') || lower.includes('user namespace') || lower.includes('operation not permitted') || lower.includes('permission denied')) {
-        finish({
-          ok: false,
-          reasonCode: 'SANDBOX_USERNS_RESTRICTED',
-          message: '当前 Linux 环境禁止非特权用户命名空间（请检查内核 userns 或 AppArmor 配置后点击「重新自检」）。',
-        })
-        return
+      // Python 异常和挂载等操作也会返回 EPERM，不能仅凭权限错误断定 userns 受限。
+      if (/^(?:Traceback \(most recent call last\):|Fatal Python error:|\w+Error:)/m.test(stderrText)) {
+        return fail('python', '沙盒内的 Python 自检脚本执行失败。')
       }
-      if (lower.includes('--size') || lower.includes('unknown option')) {
-        finish({
-          ok: false,
-          reasonCode: 'SANDBOX_BWRAP_UNSUPPORTED',
-          message: '当前 bwrap 版本过低，缺少必要的 --size / --info-fd / --seccomp 支持，请升级后点击「重新自检」。',
-        })
-        return
+      const bwrapLine = stderrText.split('\n').findLast((line) => /^bwrap:(?!\s*warning:)/i.test(line))
+      if (!bwrapLine) return fail('probe', 'Linux 沙盒探针未完成隔离自检。')
+      const bwrap = sanitizeProbeStderr(bwrapLine)
+      if (/\b(?:unknown|unrecognized|unsupported|invalid) option\b/i.test(bwrap)) {
+        return fail('bwrap', '当前 bwrap 不支持自检所需的参数，请升级 bubblewrap。', 'SANDBOX_BWRAP_UNSUPPORTED')
       }
-      if (lower.includes('seccomp')) {
-        finish({ ok: false, reasonCode: 'SANDBOX_SECCOMP_UNSUPPORTED', message: '当前 Linux 环境不支持加载沙盒 seccomp 过滤策略。' })
-        return
+      if (/\bseccomp\b|PR_SET_SECCOMP|CONFIG_SECCOMP/i.test(bwrap)) {
+        return fail('seccomp', '沙盒无法加载 seccomp 过滤策略。', 'SANDBOX_SECCOMP_UNSUPPORTED')
       }
-      finish({ ok: false, reasonCode: 'SANDBOX_PROBE_FAILED', message: 'Linux 本地沙盒隔离自检失败，请排查后点击「重新自检」。' })
+      if (/\b(?:user namespaces?|userns|[ug]id[ _]map)\b|no permissions? to create new namespace|creating new namespace failed: (?:operation not permitted|permission denied)/i.test(bwrap)) {
+        return fail('userns', 'bwrap 创建命名空间受限，请检查用户命名空间、AppArmor 或容器策略。', 'SANDBOX_USERNS_RESTRICTED')
+      }
+      fail('bwrap', 'bwrap 未能启动沙盒隔离环境。')
     })
   })
 }

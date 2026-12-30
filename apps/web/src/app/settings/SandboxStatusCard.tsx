@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { SandboxEffectiveLimits, SandboxPlatform } from '@keiko/protocol/domain'
+import type { SandboxCapabilityReasonCode, SandboxEffectiveLimits, SandboxPlatform } from '@keiko/protocol/domain'
 import { AlertTriangle, Box, CheckCircle2, Loader2, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { isGatewayAuthenticationError, probeSandboxCapabilities } from '../../models/gateway/api.js'
@@ -26,6 +26,24 @@ function formatPlatformLabel(platform: SandboxPlatform | null | undefined): stri
   if (platform === 'darwin') return 'macOS'
   if (platform === 'win32') return 'Windows'
   return '其他系统'
+}
+
+/** 保留 Gateway 的具体错误，只补充对应的排查步骤；未知错误不推断依赖或权限缺失。 */
+function probeFailureHint(reasonCode?: SandboxCapabilityReasonCode): string {
+  switch (reasonCode) {
+    case 'SANDBOX_BWRAP_MISSING':
+      return '如果已安装 bubblewrap，请核对 Gateway 的 PATH 或 sandbox.bwrapPath。'
+    case 'SANDBOX_PYTHON_MISSING':
+      return '如果已安装 python3，请核对 Gateway 的 PATH 或 sandbox.pythonPath。'
+    case 'SANDBOX_BWRAP_UNSUPPORTED':
+      return '请确认 bwrap 支持 --size、--info-fd 和 --seccomp。'
+    case 'SANDBOX_USERNS_RESTRICTED':
+      return '请以 Gateway 运行账号确认所在环境允许创建用户命名空间。'
+    case 'SANDBOX_SECCOMP_UNSUPPORTED':
+      return '请检查宿主机内核和容器策略是否允许加载 seccomp 过滤器。'
+    default:
+      return '请查看 Gateway 日志中对应自检时间的 [Sandbox] 记录。'
+  }
 }
 
 function formatBytes(bytes: number): string {
@@ -207,11 +225,8 @@ export function SandboxStatusCard({
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>{sandboxState.reason}</span>
           </p>
-          {sandbox?.status === 'probe_failed' && (
-            <p className="pl-5 text-muted-foreground">
-              在宿主机安装 <code className="font-mono text-foreground">bubblewrap</code> 与{' '}
-              <code className="font-mono text-foreground">python3</code>（或放开非特权 userns 权限）后，点击右上角「重新自检」即可免重启生效。
-            </p>
+          {sandboxState.kind === 'unavailable' && sandbox?.status === 'probe_failed' && (
+            <p className="pl-5 text-muted-foreground">{probeFailureHint(sandbox.reasonCode)}</p>
           )}
         </div>
       )}

@@ -435,7 +435,9 @@ export class KeikoApp {
         new McpJsonConfigStore(this.paths.mcpConfigFilePath)
       const configuredSandboxSettings = config.sandbox ?? settings.sandbox
       if (config.sandbox) validateSettingsSchema({ version: 1, sandbox: config.sandbox })
-      this.sandboxCapabilities = config.sandboxCapabilities ?? new SandboxCapabilityService(configuredSandboxSettings)
+      this.sandboxCapabilities = config.sandboxCapabilities ?? new SandboxCapabilityService(configuredSandboxSettings, {
+        logger: this.logger,
+      })
 
       this.logStartupStage('agent configuration')
       const hasExplicitAgentConfiguration = Boolean(
@@ -1215,10 +1217,7 @@ export class KeikoApp {
       signal.throwIfAborted()
 
       this.logStartupStage('sandbox capability probe')
-      const sandboxSummary = await this.sandboxCapabilities.initialize()
-      if (!sandboxSummary.available && sandboxSummary.status === 'probe_failed') {
-        this.logger?.log('warn', 'Sandbox', `Linux sandbox self-check failed (${sandboxSummary.reasonCode ?? 'SANDBOX_PROBE_FAILED'}): ${sandboxSummary.message ?? ''}`)
-      }
+      await this.sandboxCapabilities.initialize()
       signal.throwIfAborted()
       await this.sandboxFiles.reconcileOnStartup()
       signal.throwIfAborted()
