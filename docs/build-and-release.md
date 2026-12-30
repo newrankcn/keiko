@@ -19,20 +19,21 @@
 
 ## 分支与发布节奏
 
-仓库采用精简双分支模型（`main` 稳定主干 + `dev` 唯一集成分支），不再维护独立的 `alpha` 常驻分支：
+仓库采用三分支模型（`main` 稳定主干 + `alpha` 预发布分支 + `dev` 日常集成分支），`alpha` 与 `main` 均支持从其他分支直接合并进入：
 
 | 分支 | 定位 | 合入方式 | 发版与 Tag 边界 |
 | --- | --- | --- | --- |
-| `main` | 稳定主干，对应最新正式版 | 仅接受 `dev` 合入或 `hotfix/*` | 仅发布正式版（`vX.Y.Z` → `stable` 通道） |
-| `dev` | 唯一日常集成与预发布主干 | 接受 `feat/*` / `fix/*` 及 `main` 回合 | 仅发布预发布版（`vX.Y.Z-alpha.N` 等 → 对应预发布通道） |
-| `feat/*`、`fix/*` | 从 `dev` 切出的短生命周期分支 | **Squash & Merge** 回 `dev`，合完即删 | 严禁修改包版本号或打发布 tag |
-| `hotfix/*` / `release/0.x` | 线上稳定版紧急修复（常规从 `main` 切出；若 `main` 暂含未发版改动可从稳定 tag 切 `release/0.x`） | 稳定发布后立即普通 Merge 回 `dev` | 仅发布稳定补丁版（`vX.Y.(Z+1)`） |
+| `main` | 稳定主干，对应最新正式版 | 支持 `alpha`、`dev`、`hotfix/*` 及其他分支直接合并进入 | 仅发布正式版（`vX.Y.Z` → `stable` 通道） |
+| `alpha` | 预发布分支，对应 alpha 版本包 | 支持 `dev` 及其他分支直接合并进入 | 仅发布预发布版（`vX.Y.Z-alpha.N` 等 → 对应预发布通道） |
+| `dev` | 日常开发集成分支 | 接受 `feat/*` / `fix/*` 及 `alpha` / `main` 回合 | 不再作为正式预发布发版分支 |
+| `feat/*`、`fix/*` | 短生命周期分支 | 通常 **Squash & Merge** 回 `dev`；按需也可直接合并进 `alpha` 或 `main` | 严禁在功能分支修改包版本号或打发布 tag |
+| `hotfix/*` / `release/0.x` | 线上稳定版紧急修复（常规从 `main` 切出；若 `main` 暂含未发版改动可从稳定 tag 切 `release/0.x`） | 稳定发布后及时普通 Merge 回合 `alpha` 与 `dev` | 仅发布稳定补丁版（`vX.Y.(Z+1)`） |
 
 关键约束：
 
-1. **禁止对 `dev` → `main` 使用 Squash & Merge 或 Rebase**：发布正式版时须采用普通 Merge（Create a merge commit）或 Fast-Forward，并在正式版打 tag 后将 `main`（含正式版本号提交）普通 Merge 回 `dev`，避免两条常驻分支历史双向分叉。
-2. **先推分支、再推 Tag**：`.github/workflows/release.yml` 在触发正式发布（推送 `v*` tag 或手动勾选 `publish=true`）时会校验提交归属——`stable` 须可达自 `origin/main`（或 `origin/release/*`），预发布通道须可达自 `origin/dev`；`workflow_dispatch` 且 `publish=false` 的干跑不受此限制，可在任意分支试跑构建。
-3. **CI 门禁覆盖双主干**：`.github/workflows/ci.yml` 同时校验 `main` 与 `dev` 的 `push` 和 `pull_request`。
+1. **禁止在 `dev`、`alpha`、`main` 三个常驻分支间使用 Squash & Merge 或 Rebase**：常驻分支之间互合须采用普通 Merge（Create a merge commit）或 Fast-Forward，并在发版打 tag 后将发版提交（含版本号更新）按需普通 Merge 回合 `alpha` / `dev`，避免常驻分支历史双向分叉。
+2. **先推分支、再推 Tag**：`.github/workflows/release.yml` 在触发正式发布（推送 `v*` tag 或手动勾选 `publish=true`）时会校验提交归属——`stable` 须可达自 `origin/main`（或 `origin/release/*`），预发布通道须可达自 `origin/alpha`（护栏仅校验提交已合入对应发版分支，不限制合入来源分支）；`workflow_dispatch` 且 `publish=false` 的干跑不受此限制，可在任意分支试跑构建。
+3. **CI 门禁覆盖三主干**：`.github/workflows/ci.yml` 同时校验 `main`、`alpha` 与 `dev` 的 `push` 和 `pull_request`。
 
 ## 准备版本和依赖
 

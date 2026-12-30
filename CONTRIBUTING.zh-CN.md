@@ -128,7 +128,7 @@ pnpm dev
 
 ### 分支与提交规范
 
-1. 仓库采用 **`main`（稳定正式版）+ `dev`（日常集成与预发布）** 双分支模型。常规功能、重构、文档与非紧急修复请从 `dev` 切出职责单一的短生命周期分支（仅线上稳定版紧急热修 `hotfix/*` 从 `main` 切出）：
+1. 仓库采用 **`main`（稳定正式版）+ `alpha`（预发布包）+ `dev`（日常集成）** 三分支模型，`alpha` 与 `main` 均支持其他分支直接合并进入。常规功能、重构、文档与非紧急修复通常从 `dev` 切出职责单一的短生命周期分支：
    ```sh
    git checkout dev
    git checkout -b feat/my-feature
@@ -169,11 +169,11 @@ GitHub Actions（`CI`）在执行 `pnpm run check` 后，还会额外检查 `git
 
 ### 发起 Pull Request 与评审
 
-1. 将分支推送到你的 Fork，并向主仓 `dev` 分支发起 PR（仅线上稳定版紧急热修向 `main` 发起 PR）。
+1. 将分支推送到你的 Fork，并向主仓 `dev` 分支发起 PR（需直接合入发布分支时，也可面向 `alpha` 或 `main` 发起 PR）。
 2. 完整填写 [PR 模板](./.github/PULL_REQUEST_TEMPLATE.md)（变更说明、关联 Issue、验证步骤与自检清单）。
 3. 保持每个 PR 聚焦单一逻辑主题，减少无关文件改动，便于快速 Review。
-4. 确认 GitHub Actions 的 `CI`（覆盖 `dev` 与 `main`）与 `PR Title Check` 全部通过后再请求评审。
-5. 常规 `feat/*` / `fix/*` PR 评审通过后采用 **Squash & Merge** 合入 `dev` 并删除源分支；维护者将 `dev` 合入 `main` 发布正式版（以及 `main` 回合 `dev`）时须使用 **普通 Merge / Fast-Forward**（禁止 Squash），以保持双主干共同祖先不发生历史分叉。
+4. 确认 GitHub Actions 的 `CI`（覆盖 `main`、`alpha` 与 `dev`）与 `PR Title Check` 全部通过后再请求评审。
+5. 常规 `feat/*` / `fix/*` PR 评审通过后采用 **Squash & Merge** 合入 `dev` 并删除源分支；维护者在 `dev`、`alpha`、`main` 等常驻分支之间互合（包括发版晋级与发布后回合）时须使用 **普通 Merge / Fast-Forward**（禁止 Squash），以保持常驻分支共同祖先不发生历史分叉。
 
 > **使用编码 Agent 协作**：若你使用 AI 编码助手参与开发，请确保遵循仓库根目录 [`AGENTS.md`](./AGENTS.md) 中的架构约束与执行边界。
 

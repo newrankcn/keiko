@@ -128,7 +128,7 @@ Please keep these invariants intact — violations will fail CI or block PR revi
 
 ### Branch & Commit Conventions
 
-1. The repository follows a two-branch workflow: **`main`** (stable releases) and **`dev`** (daily integration and prereleases). Create a short-lived focused branch from `dev` for regular features, refactors, docs, and fixes (branch from `main` only for urgent `hotfix/*` patches to the latest stable release):
+1. The repository follows a three-branch workflow: **`main`** (stable releases), **`alpha`** (prerelease packages), and **`dev`** (daily integration). Both `alpha` and `main` allow direct merges from other branches when needed. For regular features, refactors, docs, and fixes, branch from `dev`:
    ```sh
    git checkout dev
    git checkout -b feat/my-feature
@@ -169,11 +169,11 @@ Place unit tests in a sibling `tests/` directory (e.g. `packages/<pkg>/tests/*.t
 
 ### Submitting a Pull Request
 
-1. Push your branch to your fork and open a PR against `dev` (target `main` only for urgent production hotfixes).
+1. Push your branch to your fork and open a PR against `dev` (or directly against `alpha` / `main` when merging into those release branches).
 2. Complete the [PR template](./.github/PULL_REQUEST_TEMPLATE.md) (summary, related issue, verification steps, checklist).
 3. Keep each PR focused on a single logical change to keep review fast and thorough.
-4. Ensure all CI checks (`CI` on `dev`/`main` and `PR Title Check`) pass before requesting review.
-5. Regular `feat/*` and `fix/*` PRs are merged into `dev` via **Squash & Merge** and deleted afterward. When maintainers promote `dev` to `main` for a stable release (or sync `main` back into `dev`), use a **regular merge commit or fast-forward** (never squash) so the two long-lived branches retain shared ancestry.
+4. Ensure all CI checks (`CI` on `main`/`alpha`/`dev` and `PR Title Check`) pass before requesting review.
+5. Regular `feat/*` and `fix/*` PRs are merged into `dev` via **Squash & Merge** and deleted afterward. When merging between the long-lived branches (`dev`, `alpha`, and `main`)—including promoting changes or syncing release commits back—use a **regular merge commit or fast-forward** (never squash) so they retain shared ancestry.
 
 > **Using Coding Agents**: If you use an AI coding assistant on this repository, please follow the repository constraints and execution boundaries documented in [`AGENTS.md`](./AGENTS.md).
 

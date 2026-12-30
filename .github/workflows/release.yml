@@ -103,7 +103,8 @@ jobs:
             }
           }
 
-          // 双分支发布护栏：正式版（stable）仅允许来自 main 或 release/*；预发布通道仅允许来自 dev。
+          // 三分支发布护栏：正式版（stable）仅允许可达自 origin/main 或 origin/release/*；预发布通道仅允许可达自 origin/alpha。
+          // 两个发版分支均支持从其他分支直接合并进入，护栏只校验待发布提交归属。
           // workflow_dispatch 干跑（publish=false）放行任意分支，便于提前验证构建。
           const shouldEnforceBranch = process.env.SHOULD_PUBLISH === 'true'
           if (channel === 'stable') {
@@ -112,7 +113,7 @@ jobs:
             const allowedRefs = listRemoteRefs(['refs/remotes/origin/main', 'refs/remotes/origin/release/*'])
             const matched = allowedRefs.some(isReachableFrom)
             if (!matched) {
-              const message = `Stable release ${tag} must point to a commit reachable from origin/main (or origin/release/*). Merge dev into main and push main before tagging.`
+              const message = `Stable release ${tag} must point to a commit reachable from origin/main (or origin/release/*). Merge your changes into main and push main before tagging.`
               if (shouldEnforceBranch) {
                 console.error(message)
                 process.exit(1)
@@ -120,17 +121,17 @@ jobs:
               console.warn(`[dry-run] ${message}`)
             }
           } else {
-            fetchRemoteRef('+refs/heads/dev:refs/remotes/origin/dev')
-            const allowedRefs = listRemoteRefs(['refs/remotes/origin/dev'])
+            fetchRemoteRef('+refs/heads/alpha:refs/remotes/origin/alpha')
+            const allowedRefs = listRemoteRefs(['refs/remotes/origin/alpha'])
             if (allowedRefs.length === 0) {
-              const message = `Remote branch origin/dev was not found; prerelease ${tag} (channel: ${channel}) must be created on dev.`
+              const message = `Remote branch origin/alpha was not found; prerelease ${tag} (channel: ${channel}) must be created on alpha.`
               if (shouldEnforceBranch) {
                 console.error(message)
                 process.exit(1)
               }
               console.warn(`[dry-run] ${message}`)
             } else if (!allowedRefs.some(isReachableFrom)) {
-              const message = `Prerelease ${tag} (channel: ${channel}) must point to a commit reachable from origin/dev. Merge your changes into dev and push dev before tagging.`
+              const message = `Prerelease ${tag} (channel: ${channel}) must point to a commit reachable from origin/alpha. Merge your changes into alpha and push alpha before tagging.`
               if (shouldEnforceBranch) {
                 console.error(message)
                 process.exit(1)

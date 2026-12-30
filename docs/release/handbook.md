@@ -6,41 +6,44 @@
 
 | 项目 | Alpha（预发布） | Release（正式版） |
 | --- | --- | --- |
-| 目标分支 `BRANCH` | `dev`（功能分支 Squash 合入） | `main`（`dev` **普通 Merge / FF** 合入） |
+| 目标分支 `BRANCH` | `alpha`（支持从 `dev` 或其他分支直接合并进入） | `main`（支持从 `alpha`、`dev` 或其他分支直接合并进入） |
 | 版本 `VERSION` / Tag | `X.Y.Z-alpha.N` / `vX.Y.Z-alpha.N` | `X.Y.Z` / `vX.Y.Z` |
 | CI 自动发布（不含 npm） | Linux 服务包 + GitHub Pre-release + `alpha` 渠道（含 OSS，不动 `install.sh`） | Linux 服务包 + GitHub Release + `stable` 渠道 + `install.sh`（含 OSS） |
-| 额外步骤 | 无 | 前：合入 `dev`；后：`main` 回合 `dev` |
+| 额外步骤 | 发前合并目标分支进 `alpha`；如有独有提交，发后回合 `dev` | 前：合并目标分支进 `main`；后：按需回合 `alpha` 与 `dev` |
 
 > Alpha/Release 的 Tag 发布触发 GitHub/Linux 发行工作流；OSS 是否同步取决于流水线凭据配置。该流程不会发布 npm 六包；npm 发布是独立操作，仅在明确要求发布 npm 包时执行。
 
 **三条铁律**：
-1. **先推分支再推 Tag**：CI 会校验正式版可达自 `origin/main`（或 `origin/release/*`）、预发布可达自 `origin/dev`。
-2. **双主干禁止 Squash / Rebase**：`dev ↔ main` 互合一律普通 Merge 或 Fast-Forward。
+1. **先推分支再推 Tag**：CI 会校验正式版可达自 `origin/main`（或 `origin/release/*`）、预发布可达自 `origin/alpha`。
+2. **常驻分支禁止 Squash / Rebase**：`dev`、`alpha`、`main` 互合一律普通 Merge 或 Fast-Forward。
 3. **打 Tag 防删 `#` 标题**：必加 `--cleanup=verbatim`（手写编辑器用 `git -c core.commentChar=';' tag -a`），打完跑 `pnpm release:notes` 校验。
 
-> 环境：Node `>= 24.18.0`（[`.nvmrc`](../../.nvmrc)）、`pnpm@11.10.0`、工作区干净且 `CI` 通过。多 worktree（`dev/`、`main/`）直接切目录替代 `git checkout`。
+> 环境：Node `>= 24.18.0`（[`.nvmrc`](../../.nvmrc)）、`pnpm@11.10.0`、工作区干净且 `CI` 通过。多 worktree（`dev/`、`alpha/`、`main/`）直接切目录替代 `git checkout`。
 
 ---
 
 ## 一、统一发布流程
 
-> - **发 Alpha**：直接执行 **步骤 2**。
-> - **发 Release**：依次执行 **步骤 1 → 步骤 2 → 步骤 3**。
+> - **发 Alpha**：先执行 **步骤 1（合并至 `alpha`）** → **步骤 2** → 如有独有提交执行 **步骤 3（回合 `dev`）**。
+> - **发 Release**：依次执行 **步骤 1（合并至 `main`） → 步骤 2 → 步骤 3（回合 `alpha` 与 `dev`）**。
 
-### 步骤 1（仅 Release）：将 `dev` 合入 `main`
+### 步骤 1：将待发布分支合入目标发版分支（`alpha` 或 `main`）
 
 ```sh
+BRANCH="alpha"          # Release 改为 main
+SOURCE="origin/dev"     # 按需改为 origin/alpha、origin/feat/* 或其他源分支
+
 git fetch origin --prune --tags
-git checkout main && git pull --ff-only origin main
-git merge --no-ff origin/dev -m "Merge branch 'dev' into main"   # 无分叉也可用 --ff-only，严禁 Squash / Rebase
+git checkout "$BRANCH" && git pull --ff-only origin "$BRANCH"
+git merge --no-ff "$SOURCE" -m "Merge branch '${SOURCE#origin/}' into ${BRANCH}"   # 无分叉也可用 --ff-only；常驻分支间严禁 Squash / Rebase
 ```
 
 ### 步骤 2（通用）：定版、推分支、打 Tag 并触发 GitHub/OSS 发行（不发布 npm）
 
 ```sh
 # 1. 设置参数（按需切换 Alpha / Release）
-BRANCH="dev"              # Release 改为 main
-VERSION="0.3.4-alpha.1"   # Release 改为如 0.3.4
+BRANCH="alpha"            # Release 改为 main
+VERSION="0.3.10-alpha.1"  # Release 改为如 0.3.10
 
 # 2. 同步分支并查看变更（Alpha 对比上一 Tag；Release 对比上一稳定 Tag）
 git fetch origin --prune --tags
@@ -82,12 +85,18 @@ pnpm release:notes
 git push origin "refs/tags/v${VERSION}"
 ```
 
-### 步骤 3（仅 Release）：将 `main` 回合 `dev`
+### 步骤 3（按需）：将发版提交回合常驻分支
+
+- **发 Alpha 后**：如 `alpha` 含有直接合入或仅在 `alpha` 上的修复/版本提交，普通 Merge 回合 `dev`。
+- **发 Release 后**：将 `main`（含正式版号提交）按需普通 Merge 回合 `alpha` 与 `dev`。
 
 ```sh
-git checkout dev && git pull --ff-only origin dev
-git merge origin/main
-git push origin dev
+# 示例：将 main 回合 alpha 与 dev（发 Alpha 后仅需回合 dev）
+for TARGET in alpha dev; do
+  git checkout "$TARGET" && git pull --ff-only origin "$TARGET"
+  git merge origin/main
+  git push origin "$TARGET"
+done
 ```
 
 ---
@@ -108,7 +117,7 @@ git push origin dev
 ## 三、其他场景与排错
 
 - **CI 干跑 / 手动补发**：GitHub Actions → `Release` → `Run workflow`（`publish=false` 干跑，`publish=true` 正式发布）。
-- **紧急热修**：从 `main` 切 `hotfix/*`（或从稳定 Tag 切 `release/0.x`）修复并按正式版发 `vX.Y.(Z+1)`，发完立刻 Merge 回 `dev`。
+- **紧急热修**：从 `main` 切 `hotfix/*`（或从稳定 Tag 切 `release/0.x`）修复并按正式版发 `vX.Y.(Z+1)`，发完及时普通 Merge 回合 `alpha` 与 `dev`。
 - **可选的 npm 六包发布（独立流程）**：仅在明确要求发布 npm 包时，在对应 Tag 提交上执行 `pnpm release:notes && pnpm build --from-tag && pnpm run deploy`（勿用 pnpm 内置 `pnpm deploy`）；此操作不属于 Alpha/Release 的 Tag 发布步骤。
 - **常见排错**：
   - 漏推分支被 CI 拦住：补推对应分支后在 Actions 点 **Re-run**。
