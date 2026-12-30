@@ -25,6 +25,7 @@ import type {
 import { NOOP_TELEMETRY, type TelemetryPort, type TelemetrySpanHandle, type TelemetryContext, QUESTION_TOOL_NAME, parseQuestionItems } from '@keiko/protocol'
 import {
   ATTACHMENT_DOCUMENT_TOOL_NAME,
+  AUTOMATION_APPROVAL_REQUIRED,
   BUILTIN_TOOL_NAMES,
   DEFAULT_BUILTIN_TOOL_POLICY,
   MEMORY_TOOL_NAMES,
@@ -42,6 +43,7 @@ import {
 import { toModelToolName } from './tool-name-map.js'
 import { canReadSessionFiles, isPiBuiltinTool } from './pi-tools.js'
 import { getToolFileChange } from './file-change-tracking.js'
+import { AUTOMATION_BLOCK_TOOL, createAutomationBlockTool } from './automation-run.js'
 import { isShellTool, resolveToolTimeoutMs } from './tool-timeout.js'
 import { assertJsonValue, validateExtensionValue, EXTENSION_TOOL_PREFIX, type ExtensionToolPort, type ExtensionToolSnapshot, type JsonObject } from '@keiko/protocol/extension/host'
 
@@ -107,6 +109,7 @@ export class PiToolRuntime {
     private readonly extensions?: ExtensionToolPort,
   ) {
     for (const tool of tools) this.register(tool)
+    this.register(createAutomationBlockTool())
     if (catalog) this.register(createMcpSearchTool(catalog))
   }
 
@@ -204,9 +207,8 @@ export class PiToolRuntime {
       if (isSandbox && (!isToolAllowedInSandbox(tool.definition.name, context) ||
           tool.definition.name === 'read' && !this.canDeliverMcpResultFile(context.config))) return false
       if (!isSandbox && (SANDBOX_TOOL_NAMES as readonly string[]).includes(tool.definition.name)) return false
-      if (tool.definition.name === QUESTION_TOOL_NAME &&
-          context.config.execution.origin.kind !== 'local' &&
-          context.config.execution.origin.kind !== 'automation') return false
+      if (tool.definition.name === QUESTION_TOOL_NAME && context.config.execution.origin.kind !== 'local') return false
+      if (tool.definition.name === AUTOMATION_BLOCK_TOOL && context.config.execution.origin.kind !== 'automation') return false
       if (tool.definition.name === MCP_SEARCH_TOOL_NAME) return Boolean(context.config.mcp)
       if (!enabled.has(tool.definition.name)) return false
       return resolvePolicy(tool, policy[tool.definition.name], resolveAccessPolicy(context).mode) !== 'deny'
@@ -290,16 +292,21 @@ export class PiToolRuntime {
     if (!isSandbox && (SANDBOX_TOOL_NAMES as readonly string[]).includes(call.name)) {
       return result(call.toolCallId, `Sandbox tool cannot run in host mode: ${call.name}`, 'TOOL_DENIED', startedAt)
     }
-    if (call.name === QUESTION_TOOL_NAME && (
-      context.parentToolCallId ||
-      (context.config.execution.origin.kind !== 'local' && context.config.execution.origin.kind !== 'automation')
-    )) {
-      return result(call.toolCallId, 'Call question directly from a local or automation Web conversation, outside codemode', 'QUESTION_FORBIDDEN', startedAt)
+    const unattended = context.config.execution.origin.kind === 'automation'
+    if (call.name === QUESTION_TOOL_NAME && (context.parentToolCallId || context.config.execution.origin.kind !== 'local')) {
+      return result(call.toolCallId, 'Live questions are only available in an interactive local run, outside Code Mode', 'QUESTION_FORBIDDEN', startedAt)
     }
-    if (context.signal.aborted) {
-      return result(call.toolCallId, 'Tool execution cancelled', 'TOOL_CANCELLED', startedAt)
-    }
+    if (toolDispatchStopped(context)) return result(call.toolCallId, 'Tool was not dispatched', 'TOOL_CANCELLED', startedAt)
     await this.store.assertSessionUsable(context.sessionId)
+    if (call.name === AUTOMATION_BLOCK_TOOL) {
+      if (!unattended || context.parentToolCallId) {
+        return result(call.toolCallId, 'Report a blocker directly, only in an unattended run', 'TOOL_DENIED', startedAt)
+      }
+      const message = (await this.store.getMessagesByRun(context.runId)).findLast((item) => item.role === 'assistant')
+      if (message?.toolCalls?.length !== 1 || message.toolCalls[0]?.toolCallId !== call.toolCallId || message.toolCalls[0]?.name !== call.name) {
+        return result(call.toolCallId, 'Report a blocker as the only call in a complete assistant turn', 'TOOL_ARGUMENT_INVALID', startedAt)
+      }
+    }
 
     // 模式放宽只能取代未决审批，不能覆盖明确拒绝、取消或已过期的原决策。
     let previousApproval = await this.store.getApprovalByToolCall(context.runId, call.toolCallId)
@@ -556,6 +563,7 @@ export class PiToolRuntime {
         ? undefined : approvedId,
     )
     const admission = await this.admitAccess(context, async (): Promise<ToolDispatch | undefined> => {
+      if (toolDispatchStopped(context)) return result(call.toolCallId, 'Tool was not dispatched', 'TOOL_CANCELLED', startedAt)
       if (extension) {
         let current = await this.store.getApprovalByToolCall(context.runId, call.toolCallId)
         if (current?.status === 'pending' && Date.now() >= Date.parse(current.expiresAt)) {
@@ -598,11 +606,12 @@ export class PiToolRuntime {
     try {
       // 意图持久化后的最终分发门禁，防止审批或异步准备期间会话已过期。
       await this.store.assertSessionUsable(context.sessionId)
-      if (context.signal.aborted) return result(call.toolCallId, 'Tool execution cancelled', 'TOOL_CANCELLED', startedAt)
+      if (toolDispatchStopped(context)) return result(call.toolCallId, 'Tool was not dispatched', 'TOOL_CANCELLED', startedAt)
       if (call.name === QUESTION_TOOL_NAME) {
         const question = await this.store.createQuestionAtomic({ runId: context.runId, toolCallId: call.toolCallId, questions: parseQuestionItems(input) })
         return { type: 'input_required', question }
       }
+      context.onToolDispatched?.()
       const outcome = await executor(tool as Tool, input, {
         runConfig: context.config,
         agentId: context.config.agentId,
@@ -661,6 +670,7 @@ export class PiToolRuntime {
     let prepared: PreparedMcpCall | undefined
     let dispatched = false
     try {
+      if (toolDispatchStopped(context)) return result(call.toolCallId, 'MCP tool was not dispatched', 'TOOL_CANCELLED', startedAt)
       const ready = prepared = await tool.prepare(input, this.createToolContext(call, context, approvalId))
       if (context.signal.aborted) {
         return result(call.toolCallId, 'Tool execution cancelled', 'TOOL_CANCELLED', startedAt)
@@ -676,7 +686,7 @@ export class PiToolRuntime {
           if (approval.type === 'approval_required') return approval
           if (approval.result) return { type: 'result', result: approval.result }
         }
-        if (context.signal.aborted) {
+        if (toolDispatchStopped(context)) {
           const timedOut = context.signal.reason === 'tool-timeout'
           return result(
             call.toolCallId,
@@ -716,12 +726,16 @@ export class PiToolRuntime {
         return undefined
       })
       if (admission) return admission
+      if (toolDispatchStopped(context)) return result(call.toolCallId, 'MCP tool was not dispatched', 'TOOL_CANCELLED', startedAt)
       dispatched = true
       authorize.end()
       span = this.telemetry.startSpan('keiko.tool.execute', { scope: '@keiko/pi-runtime', kind: 'CLIENT', parent: parent ?? null,
         attributes: { 'keiko.agent.id': context.config.agentId, 'keiko.session.id': context.sessionId, 'keiko.run.id': context.runId,
           'keiko.tool.call_id': call.toolCallId, 'keiko.tool.name': call.name } })
-      const execution = await span.run(() => ready.dispatch(secrets, context.onMcpFileDelivery))
+      const execution = await span.run(() => {
+        context.onToolDispatched?.()
+        return ready.dispatch(secrets, context.onMcpFileDelivery)
+      })
       span.end(execution.result.status === 'failed' ? 'ERROR' : 'UNSET', execution.result.errorCode)
       prepared = undefined
       if (execution.stagedFiles?.length) {
@@ -872,6 +886,16 @@ export class PiToolRuntime {
       targets?: readonly string[]
     } = { action: tool.definition.effect },
   ): Promise<{ type: 'continue'; result?: ToolResult } | { type: 'approval_required'; approvalId: string }> {
+    if (context.config.execution.origin.kind === 'automation') {
+      const denial = this.createAuthorizationDecision(call, context, 'hard_constraint', undefined, 'deny', ['automation_cannot_wait_for_approval'])
+      await this.recordToolInvocation(context, {
+        runId: context.runId, toolCallId: call.toolCallId, parentToolCallId: context.parentToolCallId,
+        name: call.name, toolVersion: tool.version, arguments: call.arguments, status: 'pending', authorization: denial,
+      }, this.authorizationEvent(context, call, denial))
+      return { type: 'continue', result: failedResult(call.toolCallId,
+        'This action was not executed: it requires live approval. Use an already authorized alternative, omit an optional step, or report a blocker. Do not bypass this restriction.',
+        AUTOMATION_APPROVAL_REQUIRED) }
+    }
     // 审批通过调用记录引用工具身份；创建审批前必须先登记调用及固定版本。
     await this.recordToolInvocation(context, {
       runId: context.runId, toolCallId: call.toolCallId, parentToolCallId: context.parentToolCallId,
@@ -1070,6 +1094,11 @@ function stableStringify(value: unknown): string {
     return `{${Object.keys(value as Record<string, unknown>).sort().map((key) => `${JSON.stringify(key)}:${stableStringify((value as Record<string, unknown>)[key])}`).join(',')}}`
   }
   return JSON.stringify(value)
+}
+
+/** 计时器回调尚未调度时也不允许在截止时间后实际分发。 */
+function toolDispatchStopped(context: RunContext): boolean {
+  return context.signal.aborted || context.automationDeadline !== undefined && Date.now() >= context.automationDeadline
 }
 
 /** 本次执行策略优先，缺省时使用刚装配的当前配置。 */

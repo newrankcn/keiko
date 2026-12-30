@@ -34,8 +34,9 @@ export function requestRunCancellation(db: Database.Database, runId: string, tim
   if (!run || isRunTerminalStatus(run.status) || run.status === 'cancelling' || fromStatuses && !fromStatuses.includes(run.status)) return false
   db.prepare("UPDATE runs SET status = 'cancelling', result_code = ?, updated_at = ? WHERE id = ?").run(reason, timestamp, runId)
   const inputs = new SqliteSessionInputs(db)
-  const sharedChannelSession = isSharedChannelSession(run.sessionKey)
-  if (inputs.queue(run.sessionId) && !sharedChannelSession) inputs.pause(run.sessionId, 'USER_CANCELLED')
+  if (parseSessionKey(run.sessionKey).kind !== 'automation' && !isSharedChannelSession(run.sessionKey) && inputs.queue(run.sessionId)) {
+    inputs.pause(run.sessionId, 'USER_CANCELLED')
+  }
   let seq = (db.prepare('SELECT coalesce(max(seq),0) AS seq FROM run_events WHERE session_id = ? AND run_id = ? AND seq IS NOT NULL')
     .get(run.sessionId, runId) as { seq: number }).seq
   const append = (type: 'question.resolved' | 'task_group.updated' | 'run.cancel_requested', data: unknown) => {

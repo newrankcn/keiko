@@ -96,6 +96,7 @@ async function createControlledFixture(initialIso: string): Promise<ControlledFi
       return { session: input.session, created: true }
     },
     getRun: async (id: string) => runs.get(id) ?? null,
+    listToolInvocationsByRun: async () => [],
     getRunState: async (id: string) => {
       const r = runs.get(id)
       return r ? { id: r.id, sessionId: r.sessionId, status: r.status, updatedAt: r.updatedAt, errorReason: r.errorReason } : null
@@ -153,6 +154,8 @@ async function createControlledFixture(initialIso: string): Promise<ControlledFi
     agents,
     defaultAgentId: 'main',
     runtime,
+    readOriginalRun: (_session, runId) => runs.get(runId) ?? null,
+    assertSessionsDeletable: async () => undefined,
     isModelAvailable: () => true,
     now: () => nowMs,
   })

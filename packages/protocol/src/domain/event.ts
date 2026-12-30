@@ -82,6 +82,8 @@ export interface RunReopenedEventData {
 export interface RunStatusChangedEventData {
   /** 暂停或执行分段的观察关联提示。 */
   observation?: TelemetryContext
+  /** 自动化首次进入 running 时固定的绝对截止时间，恢复不重置。 */
+  automationDeadlineAt?: string
   from: RunStatus
   to: RunStatus
   approvalId?: string

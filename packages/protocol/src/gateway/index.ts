@@ -575,6 +575,8 @@ export interface SessionCapabilities {
   isAutomation?: boolean
   /** 仅自动化专属会话提供所属规则 ID（供会话页只读关联）。 */
   automationId?: string
+  /** 独立输出续聊能力，按当前操作者投影；就绪仍须经过忙碌和写入准入校验。 */
+  automationFollowup?: 'ready' | 'not_ready' | 'needs_review'
 }
 
 /** Session 列表条目；能力仅是服务端计算的入口视图，不写入 Session 实体。 */

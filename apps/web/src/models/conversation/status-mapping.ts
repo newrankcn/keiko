@@ -215,11 +215,21 @@ export function formatErrorCode(errorCode?: string | null): {
     }
   }
 
+  if (errorCode === 'AUTOMATION_RUN_BLOCKED') {
+    return { title: '本轮受阻', detail: '有必要步骤无法安全完成。请查看下方说明，补齐所需信息或调整规则后再运行。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'AUTOMATION_RUN_TIMEOUT') {
+    return { title: '自动化运行超时', detail: '本轮达到 30 分钟，已停止发起新步骤。此前已完成的操作不会回滚。', isUnknownOutcome: false }
+  }
+  if (errorCode === 'AUTOMATION_APPROVAL_REQUIRED') {
+    return { title: '需要审批，未执行', detail: '无人值守执行不能等待人工审批。此调用未执行。', isUnknownOutcome: false }
+  }
+
   if (errorCode.includes('TOOL_OUTCOME_UNKNOWN')) {
     return {
       title: '工具执行结果未知',
       detail:
-        '该操作在服务重启、更新或中断前已发起物理执行但未能确认完成。为防止重复产生副作用，系统未自动重放；请核对实际状态后点击下方「继续对话」接续。',
+        '该操作已发起，但未能确认完成。系统未自动重放；请先核对实际状态，再决定如何继续。',
       isUnknownOutcome: true,
     }
   }
@@ -243,7 +253,7 @@ export function formatErrorCode(errorCode?: string | null): {
   }
 
   if (errorCode.includes('CODEMODE_INTERRUPTED')) {
-    return { title: '工具脚本已中断', detail: '服务重启或更新后未自动重放未完成脚本。已完成的子操作仍然有效，可核对执行记录后点击下方「继续对话」接续。', isUnknownOutcome: false }
+    return { title: '工具脚本已中断', detail: '服务重启或更新后未自动重放未完成的脚本。已完成的子操作仍然有效，请先核对执行记录。', isUnknownOutcome: false }
   }
   if (errorCode.includes('CODEMODE_UNAVAILABLE')) {
     return { title: '工具脚本暂不可用', detail: '脚本沙箱未能加载，可使用普通工具继续任务。', isUnknownOutcome: false }

@@ -528,13 +528,15 @@ Session 列表的只读活动摘要；继承 Session 的可空 `workDirectory`�
 
 ## SessionCapabilities
 
-Session 入口能力；由 Gateway 根据当前路由指针计算。
+Session 入口能力；由 Gateway 根据来源、生命周期及当前操作者计算。
 
 | 字段 | 类型 | 必有 | 说明 |
 | --- | --- | --- | --- |
-| `canStartRun` | `boolean` | 是 | 是否允许通过 `/runs` 直接创建任务 |
+| `canStartRun` | `boolean` | 是 | 是否开放普通本地直发；自动化会话固定为 `false` |
 | `canQueueWebInput` | `boolean` | 否 | 是否允许 Web 在渠道会话通过 `/inputs` 排队续聊 |
-| `canReset` | `boolean` | 是 | 是否允许重置当前主会话 |
+| `isAutomation` | `boolean` | 否 | 是否为自动化专属会话 |
+| `automationId` | `string` | 否 | 关联自动化规则 ID |
+| `automationFollowup` | `ready \| not_ready \| needs_review` | 否 | 有资格操作者的独立输出续聊能力；`ready` 仍需通过并发准入 |
 
 源码：[SessionCapabilities](../../../packages/protocol/src/gateway/index.ts)。
 

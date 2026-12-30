@@ -114,17 +114,19 @@ export class SessionInputService implements SessionInputRuntimePort {
 
   /** 只返回当前会话内仍有权投递的目标；客户端不提交平台地址。 */
   async replyTargets(sessionId: string, operatorId: string): Promise<readonly WebReplyTarget[]> {
-    return this.withSession(sessionId, (session) =>
-      this.channelMessages?.webReplyTargets(session.agentId, session.id, operatorId) ?? [], false, true, undefined, true)
+    return this.withSession(sessionId, (session) => parseSessionKey(session.sessionKey).kind === 'automation'
+      ? [] : this.channelMessages?.webReplyTargets(session.agentId, session.id, operatorId) ?? [], false, true, undefined, true)
   }
 
   /** 外部会话由 HTTP 入口传入已认证的来源，目标复核与入队共享写事务。 */
   async submit(sessionId: string, input: SubmitSessionInput, key: string, web?: WebInputOrigin): Promise<string> {
     if (this.closing) throw busy('服务正在关闭')
     if (input.attachmentIds?.length) {
-      const previous = await this.withSession(sessionId, (session, repository) =>
-        repository.hasSubmission(sessionId, key, parseSessionKey(session.sessionKey).kind === 'local' ? undefined : web?.operatorId),
-      false, !!web, undefined, true)
+      const previous = await this.withSession(sessionId, (session, repository) => {
+        const kind = parseSessionKey(session.sessionKey).kind
+        if (kind === 'automation') throw automationQueueUnavailable()
+        return repository.hasSubmission(sessionId, key, kind === 'local' ? undefined : web?.operatorId)
+      }, false, !!web, undefined, true)
       if (!previous) await this.attachments?.resolve(sessionId, input.attachmentIds, true)
     }
     const ref = await this.withSession(sessionId, (session, repository) => {
@@ -146,7 +148,11 @@ export class SessionInputService implements SessionInputRuntimePort {
   }
 
   async edit(sessionId: string, ref: string, revision: number, input: SubmitSessionInput, operatorId?: string): Promise<void> {
-    if (input.attachmentIds?.length) await this.attachments?.resolve(sessionId, input.attachmentIds, true, { kind: 'edit-input', inputRef: ref, revision })
+    if (input.attachmentIds?.length) {
+      const session = await this.store.getSession(sessionId)
+      if (session && parseSessionKey(session.sessionKey).kind === 'automation') throw automationQueueUnavailable()
+      await this.attachments?.resolve(sessionId, input.attachmentIds, true, { kind: 'edit-input', inputRef: ref, revision })
+    }
     await this.withSession(sessionId, (session, repository) => {
       const origin = this.assertWebInput(session, repository, ref, operatorId)
       if (origin) {
@@ -222,7 +228,7 @@ export class SessionInputService implements SessionInputRuntimePort {
   /** 渠道引导已经认领但未交付时，按原收件结束并保留可操作的图片失败原因。 */
   async release(runId: string, ref: string, errorCode?: string): Promise<void> {
     const run = await this.store.getRun(runId)
-    if (!run) return
+    if (!run || parseSessionKey(run.execution.baseSessionKey).kind === 'automation') return
     const source = this.databases.getDatabase(run.agentId).prepare(`SELECT id FROM channel_inbox_messages
       WHERE message_kind = 'text' AND event_id = ? AND session_id = ? LIMIT 1`)
       .get(conversationRecordId(ref), run.sessionId) as { id: string } | undefined
@@ -261,7 +267,7 @@ export class SessionInputService implements SessionInputRuntimePort {
 
   async settled(sessionId: string, runId: string, options?: { readonly shutdown?: boolean }): Promise<void> {
     const session = await this.store.getSession(sessionId)
-    if (!session) return
+    if (!session || parseSessionKey(session.sessionKey).kind === 'automation') return
     await this.failUnsentChannelSteers(session.agentId, runId)
     await this.coordinator.withAdmission(async () => this.content.transaction(session.agentId, () => this.repository(session.agentId).releaseRun(runId, options)))
   }
@@ -270,13 +276,17 @@ export class SessionInputService implements SessionInputRuntimePort {
   private async failUnsentChannelSteers(agentId: string, runId?: string): Promise<void> {
     if (!this.channelMessages) return
     const db = this.databases.getDatabase(agentId)
-    const rows = db.prepare(`SELECT c.id AS messageId FROM channel_inbox_messages c
+    const rows = db.prepare(`SELECT c.id AS messageId, s.session_key AS sessionKey FROM channel_inbox_messages c
       JOIN run_events e ON e.id = c.event_id AND e.session_id = c.session_id
+      JOIN sessions s ON s.id = c.session_id
       WHERE c.message_kind = 'text'
         AND e.type = 'session.input.dispatching' AND json_extract(e.data, '$.delivery') = 'steer'
-        AND (? IS NULL OR json_extract(e.data, '$.runId') = ?)`).all(runId ?? null, runId ?? null) as { messageId: string }[]
-    for (const row of rows) await this.channelMessages.failBeforeRun({ agentId, messageId: row.messageId,
-      outcomeCode: 'CHANNEL_ROUTE_INVALID', updatedAt: new Date().toISOString() })
+        AND (? IS NULL OR json_extract(e.data, '$.runId') = ?)`).all(runId ?? null, runId ?? null) as { messageId: string; sessionKey: string }[]
+    for (const row of rows) {
+      if (parseSessionKey(row.sessionKey).kind === 'automation') continue
+      await this.channelMessages.failBeforeRun({ agentId, messageId: row.messageId,
+        outcomeCode: 'CHANNEL_ROUTE_INVALID', updatedAt: new Date().toISOString() })
+    }
   }
 
   private repository(agentId: string): SqliteSessionInputs { return new SqliteSessionInputs(this.databases.getDatabase(agentId)) }
@@ -321,6 +331,7 @@ export class SessionInputService implements SessionInputRuntimePort {
       if (writable && !readOnly) this.coordinator.assertAdmissionHealthy()
       const session = await this.store.assertSessionUsableWithinAdmission(sessionId, agentId)
       const parts = parseSessionKey(session.sessionKey)
+      if (parts.kind === 'automation' && !readOnly) throw automationQueueUnavailable()
       if (!allowChannel && parts.kind !== 'local') throw Object.assign(new Error('外部渠道会话不能追加本地输入'), { code: 'SESSION_CHANNEL_MISMATCH' })
       const repository = this.repository(session.agentId)
       const db = this.databases.getDatabase(session.agentId)
@@ -356,11 +367,13 @@ export class SessionInputService implements SessionInputRuntimePort {
     for (const { agentId } of this.databases.listDatabases()) {
       try {
         this.watchAgent(agentId)
-        const rows = this.databases.getDatabase(agentId).prepare(`SELECT session_id AS sessionId
-          FROM run_events INDEXED BY idx_run_events_pending_inputs
-          WHERE session_id IS NOT NULL AND type IN ('session.input.queued', 'session.input.dispatching')
-          GROUP BY session_id ORDER BY MIN(id)`).all() as { sessionId: string }[]
-        for (const { sessionId } of rows) this.watched.get(agentId)!.add(sessionId)
+        const rows = this.databases.getDatabase(agentId).prepare(`SELECT e.session_id AS sessionId, s.session_key AS sessionKey
+          FROM run_events e INDEXED BY idx_run_events_pending_inputs JOIN sessions s ON s.id = e.session_id
+          WHERE e.session_id IS NOT NULL AND e.type IN ('session.input.queued', 'session.input.dispatching')
+          GROUP BY e.session_id ORDER BY MIN(e.id)`).all() as { sessionId: string; sessionKey: string }[]
+        for (const { sessionId, sessionKey } of rows) {
+          if (parseSessionKey(sessionKey).kind !== 'automation') this.watched.get(agentId)!.add(sessionId)
+        }
         this.wakeAgent(agentId)
       } catch (error) { this.onError(error) }
     }
@@ -405,7 +418,8 @@ export class SessionInputService implements SessionInputRuntimePort {
 
   private async drive(agentId: string, sessionId: string): Promise<void> {
     const session = await this.store.getSession(sessionId, agentId)
-    if (this.closing || this.updatePaused || !session || session.agentId !== agentId || !this.repository(agentId).hasDispatchableInput(sessionId)) {
+    if (this.closing || this.updatePaused || !session || session.agentId !== agentId ||
+        parseSessionKey(session.sessionKey).kind === 'automation' || !this.repository(agentId).hasDispatchableInput(sessionId)) {
       if (!this.updatePaused) this.watched.get(agentId)?.delete(sessionId)
       return
     }
@@ -474,3 +488,7 @@ export class SessionInputService implements SessionInputRuntimePort {
 function driveKey(agentId: string, sessionId: string): string { return JSON.stringify([agentId, sessionId]) }
 
 function busy(message: string): Error { return Object.assign(new Error(message), { code: 'WORKSPACE_BUSY' }) }
+
+function automationQueueUnavailable(): Error {
+  return Object.assign(new Error('自动化会话不支持输入队列、引导或渠道同步'), { code: 'SESSION_CHANNEL_MISMATCH' })
+}

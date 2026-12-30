@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
+import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
 import { VAULT_WRITE_TOOL_NAMES, parseSecretBindingApprovalSummary, parseVaultWriteApprovalSummary } from '@keiko/protocol'
 import type { Approval, ApprovalDecision, SessionStore, TaskRuntime, VaultApprovalInput } from '@keiko/protocol'
 import type { VaultService } from '../../../infrastructure/vault-service.js'
@@ -11,10 +12,9 @@ export function registerApprovalRoutes(
     runtime: TaskRuntime
     vault?: VaultService
     onApprovalResolved?: (approvalId: string) => void
-    automations?: import('../../../infrastructure/automations/automation-service.js').AutomationService
   },
 ): void {
-  const { store, runtime, vault, onApprovalResolved, automations } = dependencies
+  const { store, runtime, vault, onApprovalResolved } = dependencies
   const decisionChains = new Map<string, Promise<unknown>>()
 
   /** 同一审批的读取、输入暂存与决策串行执行，后到请求不能覆盖已批准请求的输入。 */
@@ -49,13 +49,8 @@ export function registerApprovalRoutes(
       const run = await store.getRun(approval.runId)
       if (run) {
         await store.assertSessionUsable(run.sessionId)
-        if (body.decision === 'approve' && run.execution.origin.kind === 'automation' && automations) {
-          const verdict = await automations.verifyRunResumeEligibility(run)
-          if (!verdict.allowResume) {
-            throw Object.assign(new Error(verdict.errorDetails ?? '自动化规则当前不允许批准继续执行'), {
-              code: verdict.errorReason ?? 'AUTOMATION_STATE_CONFLICT',
-            })
-          }
+        if (run.execution.origin.kind === 'automation') {
+          throw Object.assign(new Error('自动化执行不等待人工审批'), { code: GATEWAY_ERROR_CODES.AUTOMATION_STATE_CONFLICT })
         }
       }
 

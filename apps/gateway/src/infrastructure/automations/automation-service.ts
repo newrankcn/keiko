@@ -3,10 +3,14 @@ import {
   assertAutomationDescription,
   canManualRunAutomation,
   isAutomationSessionMode,
+  isAutomationFollowupText,
   isRunTerminalStatus,
+  matchesAutomationRun,
   normalizeAgentId,
   normalizeAutomationTitle,
   parseSessionKey,
+  resolveSessionPermissionMode,
+  AUTOMATION_RUN_BLOCKED,
   type AccessMode,
   type AgentCatalog,
   type AgentConfig,
@@ -15,12 +19,16 @@ import {
   type AutomationLog,
   type AutomationStatusReason,
   type Run,
+  type RunHandle,
+  type RunState,
+  type Session,
   type SessionStore,
   type SystemTimeZone,
   type TaskRuntime,
 } from '@keiko/protocol'
 import type {
   AutomationChangeEvent,
+  AuthPrincipalView,
   AutomationListResponse,
   AutomationLogListResponse,
   AutomationLogView,
@@ -34,6 +42,7 @@ import type {
   PreviewAutomationScheduleInput,
   PreviewAutomationScheduleResponse,
   RunAutomationNowResponse,
+  SessionCapabilities,
   UpdateAutomationInput,
 } from '@keiko/protocol/gateway'
 import type { AuthPrincipal } from '../rbac/auth-service.js'
@@ -74,6 +83,10 @@ export interface AutomationServiceDependencies {
   readonly agents: AgentCatalog
   readonly defaultAgentId: string
   readonly runtime: TaskRuntime
+  /** 读取原 Run 的持久归属，不加载完整会话历史，也不重新获取存储准入锁。 */
+  readonly readOriginalRun: (session: Session, runId: string) => (RunState & Pick<Run, 'execution'>) | null
+  /** 由宿主在存储准入锁内检查全部关联会话，不能先逐个删除。 */
+  readonly assertSessionsDeletable: (sessionIds: readonly string[]) => Promise<void>
   readonly optimizer?: AutomationDraftOptimizer
   readonly getSystemTimeZone?: () => SystemTimeZone
   readonly syncSessionTitle?: (sessionId: string, title: string) => Promise<void>
@@ -91,7 +104,9 @@ export class AutomationService {
   private readonly listeners = new Set<(event: AutomationChangeEvent) => void>()
   private readonly idempotencyCache = new Map<string, MemoryIdempotencyEntry<unknown>>()
   private readonly optimizingUsers = new Set<string>()
+  private readonly deletingRules = new Set<string>()
   private readonly deletingRuleSessions = new Set<string>()
+  private readonly submittingFollowups = new Map<string, number>()
   private onWakeScheduler?: () => void
   private readonly now: () => number
 
@@ -127,6 +142,93 @@ export class AutomationService {
       throw serviceError('AUTOMATION_REAL_USER_REQUIRED', '自动化仅支持真实登录账号使用，请先初始化并登录用户账号')
     }
     return principal
+  }
+
+  /** 仅允许真实登录者直发；先登记提交占用，覆盖 Runtime 异步准备之前的删除竞态。 */
+  async startFollowup(principal: AuthPrincipal | undefined, session: Session, input: string, key: string): Promise<RunHandle> {
+    const actor = this.assertRealUser(principal)
+    if (!isAutomationFollowupText(input)) throw serviceError('INVALID_ARGUMENTS', '续聊仅支持纯文字，不支持斜杠指令')
+    const agent = this.deps.agents.get(session.agentId)
+    const accessMode = agent ? resolveSessionPermissionMode(session, agent) : undefined
+    this.requireFollowupReady(session, actor, accessMode)
+    const sessionId = session.id
+    this.submittingFollowups.set(sessionId, (this.submittingFollowups.get(sessionId) ?? 0) + 1)
+    try {
+      return await this.deps.runtime.start({
+        sessionId, input,
+        idempotencyKey: JSON.stringify(['automation.followup', actor.userId, key]),
+        automationFollowupOperatorId: actor.userId,
+        allowFullAccess: actor.isAdmin || actor.permissions.includes('chat:full_access'),
+        execution: { version: 1, runtimeKey: session.sessionKey, baseSessionKey: session.sessionKey, origin: { kind: 'local' } },
+      })
+    } finally {
+      const remaining = this.submittingFollowups.get(sessionId)! - 1
+      if (remaining) this.submittingFollowups.set(sessionId, remaining)
+      else this.submittingFollowups.delete(sessionId)
+    }
+  }
+
+  /** 在写入准入内重新从 RBAC 取操作者资格，不继承规则创建者在自动化运行时的权限。 */
+  assertFollowupAdmission(session: Session, operatorId: string, accessMode: AccessMode): void {
+    this.requireFollowupReady(session, this.deps.rbacStore.getActivePrincipal(operatorId), accessMode)
+  }
+
+  /** 仅对可操作的独立历史投影续聊能力；会话仍不是普通本地创建入口。 */
+  getFollowupCapability(session: Session, principal: AuthPrincipal | null | undefined): SessionCapabilities['automationFollowup'] {
+    if (principal?.kind !== 'user') return undefined
+    const binding = this.findIsolatedOutput(session)
+    if (!binding) return undefined
+    const agent = this.deps.agents.get(session.agentId)
+    if (!this.canFollowUp(principal, binding.automation, agent ? resolveSessionPermissionMode(session, agent) : undefined)) return undefined
+    return this.followupReadiness(session, binding.log)
+  }
+
+  private findIsolatedOutput(session: Session): { automation: Automation; log: AutomationLog } | null {
+    const parts = parseSessionKey(session.sessionKey)
+    if (parts.kind !== 'automation' || parts.agentId !== session.agentId) return null
+    const log = this.deps.store.getLog(parts.routeId)
+    if (!log || log.sessionId !== session.id || log.id === log.automationId) return null
+    const automation = this.deps.store.get(log.automationId)
+    return automation && automation.sessionId !== session.id ? { automation, log } : null
+  }
+
+  private canFollowUp(principal: AuthPrincipalView | null, automation: Automation, mode: AccessMode | undefined): boolean {
+    return principal?.kind === 'user' && (principal.isAdmin || (principal.userId === automation.createdBy &&
+      principal.permissions.includes('chat:write') && (mode !== 'full' || principal.permissions.includes('chat:full_access'))))
+  }
+
+  private followupReadiness(session: Session, log: AutomationLog): NonNullable<SessionCapabilities['automationFollowup']> {
+    if (log.status === 'needs_review' || log.agentId !== session.agentId || log.reasonCode === 'TOOL_OUTCOME_UNKNOWN') return 'needs_review'
+    const agent = this.deps.agents.get(session.agentId)
+    if (!agent || (agent.executionMode ?? 'host') !== (session.executionMode ?? 'host') || session.status !== 'active' ||
+        (session.expiresAt && Date.parse(session.expiresAt) <= Date.now()) || this.deletingRules.has(log.automationId) ||
+        log.status === 'queued' || log.status === 'running' || !log.runId) return 'not_ready'
+    if (this.deps.runtime.getActiveRunActivity?.(log.runId)) return 'not_ready'
+    if (!log.finishedAt || !Number.isFinite(Date.parse(log.finishedAt))) return 'needs_review'
+    const status = log.status === 'blocked' ? 'failed' : log.status
+    if (status !== 'completed' && status !== 'failed' && status !== 'cancelled') return 'not_ready'
+    try {
+      const run = this.deps.readOriginalRun(session, log.runId)
+      return run && run.status === status && run.errorReason !== 'TOOL_OUTCOME_UNKNOWN' && matchesAutomationRun(log, run) &&
+        (log.status !== 'blocked' || run.errorReason === AUTOMATION_RUN_BLOCKED) ? 'ready' : 'needs_review'
+    } catch {
+      return 'needs_review'
+    }
+  }
+
+  private requireFollowupReady(session: Session, principal: AuthPrincipalView | null, accessMode: AccessMode | undefined): void {
+    const binding = this.findIsolatedOutput(session)
+    if (!binding) throw serviceError('SESSION_CHANNEL_MISMATCH', '仅单独输出的自动化会话支持续聊')
+    if (!this.canFollowUp(principal, binding.automation, accessMode)) {
+      throw serviceError('PERMISSION_DENIED', '仅有对话写入权限的规则创建者或管理员可续聊；Full 模式另需免审批权限')
+    }
+    const state = this.followupReadiness(session, binding.log)
+    if (state === 'ready') return
+    if (binding.log.status === 'queued' || binding.log.status === 'running' ||
+        binding.log.runId && this.deps.runtime.getActiveRunActivity?.(binding.log.runId)) {
+      throw serviceError('WORKSPACE_BUSY', '原自动化执行尚未结束，请稍后发送')
+    }
+    throw serviceError('AUTOMATION_SESSION_UNAVAILABLE', state === 'needs_review' ? '原自动化执行需核对，暂不可续聊' : '原自动化执行未安全收口，暂不可续聊')
   }
 
   /**
@@ -259,6 +361,9 @@ export class AutomationService {
         errorReason: log.reasonCode ?? 'BACKUP_RESTORED',
         errorDetails: '该次执行标记为需人工核对，已禁止自动接续',
       }
+    }
+    if (!log || !matchesAutomationRun(log, run) || (log.status !== 'queued' && log.status !== 'running')) {
+      return { allowResume: false, errorReason: 'RECONCILE_CONFLICT', errorDetails: '原执行日志与 Run 不匹配，已阻断恢复' }
     }
     const verdict = await this.verifyCreatorEligibility(automation.createdBy, automation.agentId, automation.projectId)
     if (!verdict.eligible) {
@@ -541,6 +646,7 @@ export class AutomationService {
       }
     }
 
+    this.assertRuleNotDeleting(automationId)
     const updated = this.deps.store.update(
       automationId,
       {
@@ -621,6 +727,7 @@ export class AutomationService {
       )
     }
 
+    this.assertRuleNotDeleting(automationId)
     const updated = this.deps.store.transitionStatus(
       automationId,
       {
@@ -658,6 +765,7 @@ export class AutomationService {
         ? existing.statusReason
         : 'MANUAL_PAUSE'
     const message = reason === 'MANUAL_PAUSE' ? null : existing.statusMessage
+    this.assertRuleNotDeleting(automationId)
     const updated = this.deps.store.transitionStatus(
       automationId,
       {
@@ -684,6 +792,7 @@ export class AutomationService {
     if (!existing) throw serviceError('AUTOMATION_NOT_FOUND', `自动化规则不存在: ${automationId}`)
     assertIsCreator(principal, existing)
     if (existing.status === 'archived') return this.buildView(existing)
+    this.assertRuleNotDeleting(automationId)
     const updated = this.deps.store.transitionStatus(
       automationId,
       {
@@ -724,23 +833,34 @@ export class AutomationService {
       throw serviceError('AUTOMATION_BUSY', '自动化规则仍有未结束的执行任务，无法删除')
     }
 
-    const sessionIds = this.deps.store.listSessionIdsForAutomation(automationId)
-    const deletedSessionIds: string[] = []
-    for (const sessionId of sessionIds) {
-      this.deletingRuleSessions.add(sessionId)
-      try {
-        const deleted = await this.deps.sessionStore.deleteSession(sessionId)
-        if (deleted) deletedSessionIds.push(sessionId)
-      } finally {
-        this.deletingRuleSessions.delete(sessionId)
+    this.assertRuleNotDeleting(automationId)
+    this.deletingRules.add(automationId)
+    try {
+      const sessionIds = this.deps.store.listSessionIdsForAutomation(automationId)
+      if (sessionIds.some((sessionId) => this.submittingFollowups.has(sessionId))) {
+        throw serviceError('AUTOMATION_BUSY', '关联会话有续聊正在提交，未删除任何会话')
       }
+      await this.deps.assertSessionsDeletable(sessionIds)
+      const deletedSessionIds: string[] = []
+      for (const sessionId of sessionIds) {
+        this.deletingRuleSessions.add(sessionId)
+        try {
+          const deleted = await this.deps.sessionStore.deleteSession(sessionId)
+          if (deleted) deletedSessionIds.push(sessionId)
+        } finally {
+          this.deletingRuleSessions.delete(sessionId)
+        }
+      }
+      const deleted = this.deps.store.delete(automationId, expectedRevision)
+      if (deleted) this.emitChange({ automationId, reason: 'deleted' })
+      return { deleted, automationId, deletedSessionIds }
+    } finally {
+      this.deletingRules.delete(automationId)
     }
+  }
 
-    const deleted = this.deps.store.delete(automationId, expectedRevision)
-    if (deleted) {
-      this.emitChange({ automationId, reason: 'deleted' })
-    }
-    return { deleted, automationId, deletedSessionIds }
+  private assertRuleNotDeleting(automationId: string): void {
+    if (this.deletingRules.has(automationId)) throw serviceError('AUTOMATION_BUSY', '自动化规则正在删除')
   }
 
   async runNow(
@@ -789,6 +909,7 @@ export class AutomationService {
       }
     }
 
+    this.assertRuleNotDeleting(automationId)
     const result = this.deps.store.triggerManualRun(automationId, new Date(this.now()).toISOString())
     if (normalizedKey && fingerprint) {
       this.rememberIdempotency(
@@ -893,11 +1014,13 @@ export class AutomationService {
     let parts
     try { parts = parseSessionKey(sessionKey) } catch { return null }
     if (parts.kind !== 'automation') return null
+    if (this.submittingFollowups.has(sessionId)) throw serviceError('SESSION_BUSY', '续聊正在提交，暂不可删除会话')
 
     const automation = this.deps.store.findBySessionId(sessionId)
     if (!automation) return null
+    this.assertRuleNotDeleting(automation.id)
     const active = this.deps.store.getActiveLog(automation.id)
-    if (active && (automation.sessionMode === 'reuse' || active.sessionId === sessionId)) {
+    if (active && (automation.sessionId === sessionId || active.sessionId === sessionId)) {
       throw serviceError('SESSION_BUSY', '关联的自动化任务仍在执行或排队中，请等待结束或先停止')
     }
     if (automation.sessionMode === 'reuse' && automation.sessionId === sessionId) {

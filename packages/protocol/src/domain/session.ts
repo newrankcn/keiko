@@ -1,4 +1,5 @@
 import { isThinkingLevel } from './model.js'
+import { classifyInput } from './command.js'
 import type { AccessMode, AgentConfig, AgentLimits } from './agent.js'
 import { isAutomationOrigin, type AutomationOrigin } from './automation.js'
 import type { ToolCall } from './tool.js'
@@ -66,7 +67,7 @@ export function assertRunExecutionSnapshot(execution: RunExecutionSnapshot): voi
     if (
       execution.runtimeKey !== execution.baseSessionKey ||
       ('dmScope' in execution && execution.dmScope !== undefined) ||
-      baseParts.kind !== 'local'
+      (baseParts.kind !== 'local' && baseParts.kind !== 'automation')
     ) {
       throw invalidExecution('Local execution source or runtime identity is invalid')
     }
@@ -140,7 +141,6 @@ export function assertRunExecutionSessionBinding(
       session.agentId !== sessionParts.agentId ||
       session.agentId !== baseParts.agentId ||
       session.sessionKey !== execution.baseSessionKey ||
-      (execution.origin.kind === 'local' && sessionParts.kind !== 'local') ||
       (execution.origin.kind === 'automation' && sessionParts.kind !== 'automation') ||
       ((execution.origin.kind === 'web' || execution.origin.kind === 'channel') &&
         (sessionParts.kind === 'local' || sessionParts.kind === 'automation'))
@@ -150,6 +150,12 @@ export function assertRunExecutionSessionBinding(
   } catch {
     throw invalidExecution('Run execution does not match its Session binding')
   }
+}
+
+/** 独立自动化输出的直发原文只接受普通文字，不解析聊天控制命令或技能指令。 */
+export function isAutomationFollowupText(input: string): boolean {
+  const { plan, control, skills, invalidSkill } = classifyInput(input)
+  return Boolean(input.trim()) && !plan && !control && skills.length === 0 && !invalidSkill
 }
 
 /** 判断渠道执行快照是否与持久化入站事实逐字段一致。 */

@@ -48,6 +48,7 @@ import { RunFileChangePanel } from '../../features/conversation/RunFileChanges.j
 import { MessageTimeline } from '../../features/conversation/MessageTimeline.js'
 import { SessionTodoList } from '../../features/conversation/SessionTodoList.js'
 import { QuestionComposer, type QuestionDraft } from '../../features/conversation/QuestionComposer.js'
+import { AutomationFollowupComposer } from '../../features/conversation/AutomationFollowupComposer.js'
 import { PromptComposer, type AvailableModelOption } from '../../features/conversation/PromptComposer.js'
 import type { PromptEditorHandle } from '../../features/conversation/PromptEditor.js'
 import { ProjectManager } from '../../features/project/ProjectManager.js'
@@ -403,8 +404,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     currentSession && (currentSessionCapabilities?.isAutomation || currentSessionSource?.isAutomation),
   )
   const automationRuleId = currentSessionCapabilities?.automationId
+  const automationFollowup = currentSessionCapabilities?.automationFollowup
   const channelQueue = Boolean(currentSessionCapabilities?.canQueueWebInput)
-  const canSubmitInput = Boolean(currentSessionCapabilities?.canStartRun || channelQueue)
+  const canSubmitInput = Boolean(currentSessionCapabilities?.canStartRun || channelQueue || automationFollowup === 'ready')
   const currentAgent = useStore(appStore, selectCurrentAgent)
   const activeRun = useStore(appStore, (state) => state.activeRun)
   const conversationSessionId = useStore(appStore, (state) => state.conversationSessionId)
@@ -662,7 +664,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
         current[session.id]?.canStartRun === session.capabilities.canStartRun &&
         current[session.id]?.canQueueWebInput === session.capabilities.canQueueWebInput &&
         current[session.id]?.isAutomation === session.capabilities.isAutomation &&
-        current[session.id]?.automationId === session.capabilities.automationId
+        current[session.id]?.automationId === session.capabilities.automationId &&
+        current[session.id]?.automationFollowup === session.capabilities.automationFollowup
           ? current
           : { ...current, [session.id]: session.capabilities }
       ))
@@ -691,7 +694,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       current[sessionId]?.canStartRun === capabilities.canStartRun &&
       current[sessionId]?.canQueueWebInput === capabilities.canQueueWebInput &&
       current[sessionId]?.isAutomation === capabilities.isAutomation &&
-      current[sessionId]?.automationId === capabilities.automationId
+      current[sessionId]?.automationId === capabilities.automationId &&
+      current[sessionId]?.automationFollowup === capabilities.automationFollowup
         ? current
         : { ...current, [sessionId]: capabilities },
     )
@@ -759,8 +763,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     modelId: effectiveModelId,
     thinkingLevel: effectiveThinkingLevel,
     canStartRun: canSubmitInput && !sandboxUnavailableForRun && !sandboxModeMismatched,
+    automationFollowup: isAutomationSession,
     canImplementPlan,
-    queueInputs,
+    queueInputs: !isAutomationSession && queueInputs,
     targetInboxId: replies.selected?.inboxId,
     onTargetInvalid: replies.invalidate,
     refresh: refreshSessionData,
@@ -1292,29 +1297,39 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     onResend={submission.resend}
   />
   )
+  const followupQuestion = activeRun?.execution.origin.kind === 'local' && pendingQuestion?.runId === activeRun.id
+    ? pendingQuestion : null
+  const followupBusy = isRunActive || Boolean(inputQueue.snapshot?.activeRunId) || Boolean(submission.pending)
   const composer = isAutomationSession ? (
     <div className="shrink-0">
-      <div hidden={Boolean(pendingQuestion)}>
-        <SessionTodoList key={`todos:${timelineKey}`} sessionId={currentSession?.id ?? null} pendingInput={null} />
+      <div hidden={Boolean(followupQuestion)}>
+        <SessionTodoList key={`todos:${timelineKey}`} sessionId={currentSession?.id ?? null} pendingInput={submission.pending} />
       </div>
-      {pendingQuestion && (
+      {followupQuestion ? (
         <div className="mx-auto max-w-[780px] px-4 pb-3">
           <QuestionComposer
-            key={`${pendingQuestion.runId}:${pendingQuestion.id}`}
-            question={pendingQuestion}
+            key={`${followupQuestion.runId}:${followupQuestion.id}`}
+            question={followupQuestion}
             drafts={questionDrafts.current}
             disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || conversation.isLoading}
             onResolved={conversation.refresh}
             onStop={() => void handleCancelRun()}
           />
         </div>
+      ) : automationFollowup === 'ready' && (
+        <AutomationFollowupComposer draftKey={promptDraftKey} busy={followupBusy}
+          disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || isSessionSyncing ||
+            Boolean(conversation.error) || sandboxUnavailableForRun || sandboxModeMismatched}
+          onSubmit={submission.send} />
       )}
       <div className="border-t border-border/70 bg-card/60 px-4 py-3">
         <div className="mx-auto flex max-w-[780px] flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2 text-[12px] text-muted-foreground">
             <CalendarClock className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
             <span className="truncate">
-              自动化专属会话 · 仅可通过自动化规则定时或手动触发执行，支持在此查看记录、审批与回答提问
+              {automationFollowup === 'needs_review' ? '原执行需要核对，暂不可追问'
+                : automationFollowup === 'not_ready' ? '原执行安全结束后可追问'
+                  : automationFollowup === 'ready' ? '独立自动化输出' : '自动化专属会话 · 由规则定时或手动触发'}
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-2">

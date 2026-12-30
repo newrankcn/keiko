@@ -22,6 +22,8 @@ export interface StartRunInput {
   planImplementation?: PlanImplementationTarget
   /** 显式为 false 时，仅允许以 Auto 准入；宿主用于防止 Full 权限在配置准备期间变化。 */
   allowFullAccess?: boolean
+  /** 仅真实登录的独立输出直发入口提供；写入时复核当前权限，不持久化为 Run 来源。 */
+  automationFollowupOperatorId?: string
   /** 已上传到同一会话的有序附件 ID；与文本共同参与幂等判断。 */
   attachmentIds?: readonly string[]
   /** 用户提交的有序引用快照，与正文共同参与幂等判断。 */
@@ -51,8 +53,12 @@ export interface RunContext {
   /** 与 accessPolicy 同时捕获，分发前用于拒绝过时授权。 */
   accessPolicyRevision?: number
   signal: AbortSignal
+  /** 自动化首次启动的墙钟截止时间（毫秒）；真实分发前复核，不能由工具参数延长。 */
+  automationDeadline?: number
   /** 宿主为本次工具调用计算的绝对截止时间；重判权限时沿用，审批结束重新分发时重新计算。 */
   toolDeadline?: string
+  /** 宿主在物理调用前同步标记；进程内区分确定未分发与结果未知，不代替持久意图。 */
+  onToolDispatched?: () => void
   /** 只报告 MCP 已收到结果并选择文件交付，不携带原始结果或凭据。 */
   onMcpFileDelivery?: () => void
   /** 仅宿主从 Pi 可信事件注入，用于子调用审计；不能由工具参数指定。 */
@@ -110,7 +116,7 @@ export interface RuntimeActiveWorkSummary {
 
 /** Gateway 控制 Task 生命周期的端口；具体推理和工具循环由 Pi SDK 实现。 */
 export interface TaskRuntime {
-  /** 原子创建 Run 并在后台启动 Pi AgentSession；同键并发共享创建结果，幂等记录不跨进程保留。 */
+  /** 原子创建 Run 并在后台启动 Pi AgentSession；同键并发合并，本地直发回执跨进程防重。 */
   start(input: StartRunInput): Promise<RunHandle>
   /** 仅用户显式操作可重开最后一个 Run；旧执行器未退出时拒绝，重试按操作键幂等。 */
   reopen(runId: string, input: ReopenRunInput): Promise<RunHandle>

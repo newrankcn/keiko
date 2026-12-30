@@ -56,6 +56,12 @@ export type AutomationStatusReason =
   | 'AGENT_UNAVAILABLE'
   | 'PROJECT_UNAVAILABLE'
 
+/** 从首次实际开始执行算起的固定墙钟预算；首次排队不计入。 */
+export const AUTOMATION_RUN_TIMEOUT_MS = 30 * 60 * 1_000
+export const AUTOMATION_RUN_TIMEOUT = 'AUTOMATION_RUN_TIMEOUT'
+export const AUTOMATION_RUN_BLOCKED = 'AUTOMATION_RUN_BLOCKED'
+export const AUTOMATION_APPROVAL_REQUIRED = 'AUTOMATION_APPROVAL_REQUIRED'
+
 /** 自动化触发来源。 */
 export type AutomationTriggerSource = 'schedule' | 'manual'
 
@@ -77,6 +83,13 @@ export interface AutomationOrigin {
   automationId: string
   triggerId: string
   source: AutomationTriggerSource
+}
+
+/** 核对全局日志与 Agent 库的原 Run，不能把同会话的人工续聊误认为计划执行。 */
+export function matchesAutomationRun(log: AutomationLog, run: Pick<import('./session.js').Run, 'id' | 'sessionId' | 'agentId' | 'execution'>): boolean {
+  const origin = run.execution.origin
+  return run.id === log.runId && run.sessionId === log.sessionId && run.agentId === log.agentId &&
+    origin.kind === 'automation' && origin.automationId === log.automationId && origin.triggerId === log.id && origin.source === log.source
 }
 
 /** 自动化规则领域实体。 */

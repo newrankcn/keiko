@@ -2,9 +2,10 @@ import { updateSessionSettings } from '../../../infrastructure/session-update.js
 import { emptyModelStatistics } from '../../../infrastructure/telemetry/model-statistics.js'
 import { parseIfMatch, setEntityTag } from '../concurrency.js'
 import { createLocalSession } from '../../../infrastructure/session-creation.js'
-import { principalHasPermission } from '../../../infrastructure/rbac/auth-service.js'
+import { principalHasPermission, type AuthPrincipal } from '../../../infrastructure/rbac/auth-service.js'
+import type { AutomationService } from '../../../infrastructure/automations/automation-service.js'
 import { readKeikoVersion } from '../../../infrastructure/keiko-version.js'
-import { GATEWAY_ERROR_CODES, gatewaySuccess, type ConversationSnapshotResponse, type SessionDiagnosticPage, type SessionDiagnosticRun, type SessionModelStatisticsResponse } from '@keiko/protocol/gateway'
+import { GATEWAY_ERROR_CODES, gatewaySuccess, type ConversationSnapshotResponse, type SessionCapabilities, type SessionDiagnosticPage, type SessionDiagnosticRun, type SessionModelStatisticsResponse } from '@keiko/protocol/gateway'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import {
   normalizeAgentId,
@@ -25,20 +26,22 @@ import {
 /** 按会话状态、来源、执行模式一致性与过期时间计算只读入口能力，供 REST 列表与控制面事件流共用。 */
 export function computeSessionCapabilities(
   session: Session,
-  resolveAutomationId?: (sessionId: string, sessionKey: string) => string | undefined,
+  automations?: AutomationService,
+  principal?: AuthPrincipal | null,
   executionContext?: {
     resolveAgent?: (agentId: string) => AgentConfig | undefined
     sandboxCapabilities?: SandboxCapabilityPort
   },
-) {
+): SessionCapabilities {
   const parts = parseSessionKey(session.sessionKey)
   if (parts.kind === 'automation') {
-    const automationId = resolveAutomationId?.(session.id, session.sessionKey)
-      ?? (parts.routeId.startsWith('auto_') ? parts.routeId : undefined)
+    const automationId = automations?.resolveAutomationIdForSession(session.id, session.sessionKey)
+    const automationFollowup = automations?.getFollowupCapability(session, principal)
     return {
       canStartRun: false,
-      isAutomation: true as const,
+      isAutomation: true,
       ...(automationId ? { automationId } : {}),
+      ...(automationFollowup ? { automationFollowup } : {}),
     }
   }
   if (session.expiresAt && Date.parse(session.expiresAt) <= Date.now()) {
@@ -70,7 +73,7 @@ export function registerSessionRoutes(
     agents?: AgentCatalog
     sandboxCapabilities?: SandboxCapabilityPort
     telemetry?: Pick<TraceQueryPort, 'sessionStatistics'>
-    automations?: import('../../../infrastructure/automations/automation-service.js').AutomationService
+    automations?: AutomationService
   },
 ): void {
   const { store } = dependencies
@@ -78,11 +81,8 @@ export function registerSessionRoutes(
   const resolveAgent = (agentId: string): AgentConfig | undefined =>
     dependencies.agents?.get(agentId) ?? (dependencies.agentConfig.id === agentId ? dependencies.agentConfig : undefined)
 
-  const capabilities = (session: Session) => computeSessionCapabilities(
-    session,
-    dependencies.automations
-      ? (sessionId, sessionKey) => dependencies.automations!.resolveAutomationIdForSession(sessionId, sessionKey)
-      : undefined,
+  const capabilities = (session: Session, request: FastifyRequest) => computeSessionCapabilities(
+    session, dependencies.automations, request.authPrincipal,
     { resolveAgent, sandboxCapabilities: dependencies.sandboxCapabilities },
   )
 
@@ -138,7 +138,7 @@ export function registerSessionRoutes(
     const result = await createLocalSession(dependencies, request.body as import('@keiko/protocol/gateway').CreateSessionOptions,
       { idempotencyKey: request.headers['idempotency-key'] as string | undefined })
     setEntityTag(reply, result.session.revision)
-    return reply.status(result.created ? 201 : 200).send({ session: result.session, capabilities: capabilities(result.session) })
+    return reply.status(result.created ? 201 : 200).send({ session: result.session, capabilities: capabilities(result.session, request) })
   }
 
   app.get('/v1/sessions', { config: { authenticatedOnly: true } }, async (request: FastifyRequest) => {
@@ -148,7 +148,7 @@ export function registerSessionRoutes(
       return {
         sessions: items.map((session) => ({
           ...session,
-          capabilities: capabilities(session),
+          capabilities: capabilities(session, request),
         })),
       }
     }
@@ -157,7 +157,7 @@ export function registerSessionRoutes(
       sessions: await Promise.all(items.map(async (session) => ({
         ...session,
         activeRunStatus: (await store.getActiveRunBySession(session.id))?.status ?? null,
-        capabilities: capabilities(session),
+        capabilities: capabilities(session, request),
       }))),
     }
   })
@@ -204,7 +204,7 @@ export function registerSessionRoutes(
     return {
       session,
       activeRunId: activeRun?.sessionId === session.id ? activeRun.id : null,
-      capabilities: capabilities(session),
+      capabilities: capabilities(session, request),
     }
   })
 
@@ -222,7 +222,7 @@ export function registerSessionRoutes(
     return {
       session,
       activeRunId: activeRun?.sessionId === session.id ? activeRun.id : null,
-      capabilities: capabilities(session),
+      capabilities: capabilities(session, request),
     }
   })
 
@@ -289,7 +289,7 @@ export function registerSessionRoutes(
       ...(snapshot.isLatestPage !== undefined ? { isLatestPage: snapshot.isLatestPage } : {}),
       ...(skipStatistics ? { statisticsIncluded: false } : {}),
       contextUsage: { ...statistics.contextUsage, contextWindow: snapshot.contextWindow }, performance: statistics.performance,
-      capabilities: capabilities(snapshot.session) }
+      capabilities: capabilities(snapshot.session, request) }
   })
 
   /** 只定位 Session 归属，不构建历史快照；观察故障作为可重试错误返回。 */

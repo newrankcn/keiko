@@ -68,6 +68,7 @@ import type {
 } from '@keiko/protocol'
 import {
   ATTACHMENT_DOCUMENT_TOOL_NAME, parseChatAttachmentIds, isImageAttachmentId, type ChatAttachment,
+  AUTOMATION_APPROVAL_REQUIRED, AUTOMATION_RUN_BLOCKED, AUTOMATION_RUN_TIMEOUT, AUTOMATION_RUN_TIMEOUT_MS,
   parseContentReferences,
   editContentReferences,
   assertContentReferenceCommand,
@@ -96,9 +97,12 @@ import {
   isStandaloneSessionControlInput,
   isPlanModeOnlyRun,
   isPlanImplementationTarget,
+  isAutomationFollowupText,
+  serializeRunSubmissionRequest,
   requiresVaultApproval,
   EXECUTION_CAPACITY_FULL_CODE,
 } from '@keiko/protocol'
+import { AUTOMATION_BLOCK_TOOL, committedAutomationBlock, createAutomationDeadlineExtension } from './automation-run.js'
 import { RunConcurrencyGate, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_CONCURRENT_RUNS_PER_AGENT,
   type RunConcurrencyGateOptions } from './run-concurrency-gate.js'
 import { SessionExecutionGate } from './session-execution-gate.js'
@@ -163,6 +167,8 @@ interface ActiveExecution {
   confirmHandoff: () => void
   sessionId: string
   startedAt: number
+  automationDeadline?: number
+  automationTimer?: NodeJS.Timeout
   /** 在 spawn 同步登记，确保同 Session 旧执行器物理退出前新执行只等待、不接管。 */
   sessionAdmission: Promise<boolean>
   controller: AbortController
@@ -312,6 +318,8 @@ export interface PiTaskRuntimeOptions {
   telemetry?: TelemetryPort
   /** 宿主维护门禁；新建、准备和恢复执行前复核，取消与停机仍可收口。 */
   assertExecutionAdmission?: () => void
+  /** 自动化恢复准备后再读规则及创建者权限；恢复入口不能绕过宿主联防。 */
+  automationResumeGuard?: (run: Run) => Promise<{ allowResume: boolean; errorReason?: string; errorDetails?: string }>
   /** 宿主为每次普通执行追加当前已注册工具，新建和恢复共用同一装配规则。 */
   additionalTools?: (execution: Run['execution']) => readonly string[]
   /** 已上传附件的宿主读取边界；不授予通用文件工具权限。 */
@@ -529,6 +537,13 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (!session) throw Object.assign(new Error(`Session not found: ${input.sessionId}`), { code: 'SESSION_NOT_FOUND' })
     await this.store.assertSessionUsable(session.id)
     assertRunExecutionSessionBinding(input.execution, session)
+    const automationFollowup = parseSessionKey(session.sessionKey).kind === 'automation' && input.execution.origin.kind === 'local'
+    if (automationFollowup && (!input.automationFollowupOperatorId || !isAutomationFollowupText(input.input) ||
+        input.planImplementation || input.inputRef !== undefined || input.inputRevision !== undefined || input.runId ||
+        input.reservationId || input.requireImmediateCapacity || attachmentIds.length || references.length || commandSpans.length) ||
+        !automationFollowup && input.automationFollowupOperatorId !== undefined) {
+      throw invalidArguments('自动化独立输出仅接受已登录操作者直发的纯文字续聊')
+    }
     if (input.execution.origin.kind === 'automation' && input.runId) {
       const existing = await this.store.getRun(input.runId, session.agentId)
       if (existing) {
@@ -567,8 +582,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     this.pruneRunSubmissions()
     const key = JSON.stringify([input.sessionId, input.idempotencyKey])
     const fingerprint = crypto.createHash('sha256')
-      .update(JSON.stringify([input.input, ...(commandSpans.length ? [commandSpans] : []), attachmentIds, references, input.execution, input.inputRef ?? null,
-        input.planImplementation ?? null])).digest('hex')
+      .update(serializeRunSubmissionRequest({ ...input, commandSpans, attachmentIds, references })).digest('hex')
     const previous = this.runSubmissions.get(key)
     if (previous) {
       if (previous.fingerprint !== fingerprint) {
@@ -620,6 +634,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (receipt && this.store.findRunSubmission) {
       const previous = await this.store.findRunSubmission(session.id, receipt)
       if (previous) return toHandle(previous)
+    }
+    if (input.automationFollowupOperatorId && (this.isSessionActive(session.id) || this.isSessionPreparing(session.id))) {
+      throw Object.assign(new Error('会话仍有执行或正在准备，请稍后发送'), { code: 'WORKSPACE_BUSY' })
     }
     const attachmentIds = input.attachmentIds ?? []
     const preparation = createPreparingOperation()
@@ -673,6 +690,11 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     let access: ReturnType<SessionAccessPolicies['retain']> | undefined
     try {
       const run = await this.requireRun(runId)
+      if (parseSessionKey(run.execution.baseSessionKey).kind === 'automation') {
+        throw Object.assign(new Error('自动化会话不能编辑或重开历史任务'), {
+          code: input.kind === 'edit' ? 'MESSAGE_EDIT_CONFLICT' : 'RUN_CONTINUATION_CONFLICT',
+        })
+      }
       if (run.planImplementation && input.kind === 'edit') {
         throw Object.assign(new Error('方案实施没有可编辑的用户原文'), { code: 'MESSAGE_EDIT_CONFLICT' })
       }
@@ -773,9 +795,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (isRunCancelPending(run)) return this.cancel(runId)
     if (this.active.has(runId)) { await this.active.get(runId)!.handoff; return toHandle(run) }
     const invocations = await this.currentToolInvocations(runId)
-    const unknownEffect = invocations.find((invocation) =>
-      (invocation.status === 'running' || invocation.status === 'unknown') &&
-      this.isSideEffectingInvocation(invocation),
+    const unknownEffect = invocations.find((invocation) => invocation.result?.errorCode === 'TOOL_OUTCOME_UNKNOWN' ||
+      (invocation.status === 'running' || invocation.status === 'unknown') && this.isSideEffectingInvocation(invocation),
     )
     if (unknownEffect) {
       await this.fail(
@@ -789,6 +810,22 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       await this.fail(runId, 'RUN_DEPENDENCY_CHANGED')
       return toHandle(await this.requireRun(runId))
     }
+    let automationDeadline: number | undefined
+    if (run.execution.origin.kind === 'automation') {
+      const blocker = committedAutomationBlock(invocations)
+      const legacyWait = run.status === 'waiting_approval' || run.status === 'waiting_input'
+      const savedDeadline = await this.store.getAutomationRunDeadline?.(run.id, run.agentId) ?? null
+      const missingStart = savedDeadline === null && (run.status !== 'pending' || run.modelTurns > 0 || invocations.length > 0)
+      const errorReason = blocker !== undefined || legacyWait ? AUTOMATION_RUN_BLOCKED
+        : missingStart ? 'RUN_DEPENDENCY_CHANGED'
+          : savedDeadline !== null && Date.now() >= savedDeadline ? AUTOMATION_RUN_TIMEOUT : undefined
+      if (errorReason) {
+        await this.fail(runId, errorReason, blocker ?? (legacyWait ? '旧执行正在等待人工操作，请更新规则后重新运行。'
+          : missingStart ? '无法确认原自动化实际启动时间，未重新发放执行预算。' : '本次自动化执行已达到 30 分钟上限。'))
+        return toHandle(await this.requireRun(runId))
+      }
+      automationDeadline = savedDeadline ?? undefined
+    }
     const session = await this.store.getSession(run.sessionId)
     if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
     const preparation = createPreparingOperation()
@@ -796,15 +833,23 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const access = this.accessPolicies.retain(session.id)
     this.preparing.set(preparationId, preparation)
     this.preparingSessions.set(preparationId, session.id)
+    const timer = automationDeadline === undefined ? undefined : setTimeout(() => preparation.controller.abort('automation-timeout'),
+      Math.max(0, automationDeadline - Date.now())).unref()
     try {
       const agent = { ...this.resolveAgent(session.agentId) }
       while (true) {
         const prepared = await this.prepareConfiguration(run, session,
           agent, { ...DEFAULT_AGENT_LIMITS, ...agent.limits }, preparation.controller, access.state)
         const admitted = await access.state.admit(prepared.accessRevision, async () => {
+          if (run.execution.origin.kind === 'automation') {
+            const verdict = await this.options.automationResumeGuard?.(run)
+            if (verdict && !verdict.allowResume) throw withErrorCode(new Error(verdict.errorDetails ?? '自动化规则不允许恢复'),
+              verdict.errorReason ?? 'RUN_DEPENDENCY_CHANGED')
+          }
+          if (automationDeadline !== undefined && Date.now() >= automationDeadline) preparation.controller.abort('automation-timeout')
           this.assertPreparationActive(preparation.controller.signal)
           if (this.active.has(runId)) return { handoff: this.active.get(runId)!.handoff }
-          return { handoff: this.spawn(runId, run.sessionId, false, prepared) }
+          return { handoff: this.spawn(runId, run.sessionId, false, prepared, undefined, automationDeadline) }
         })
         if (!admitted.accepted) continue
         await admitted.value.handoff
@@ -812,13 +857,20 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       }
     } catch (error) {
       const code = (error as { code?: string }).code
+      if (preparation.controller.signal.reason === 'automation-timeout') {
+        await this.fail(runId, AUTOMATION_RUN_TIMEOUT, '本次自动化执行已达到 30 分钟上限。')
+        return toHandle(await this.requireRun(runId))
+      }
       if (this.stopped || this.drainingSafePoint || preparation.controller.signal.aborted) {
-        await this.store.transitionRunStatus({ runId, fromStatuses: ['pending', 'running'], toStatus: 'interrupted' })
+        if (run.execution.origin.kind !== 'automation' || automationDeadline !== undefined) {
+          await this.store.transitionRunStatus({ runId, fromStatuses: ['pending', 'running'], toStatus: 'interrupted' })
+        }
         return toHandle(await this.requireRun(runId))
       }
       await this.fail(runId, code ?? 'RUN_DEPENDENCY_CHANGED', formatErrorDetails(error))
       return toHandle(await this.requireRun(runId))
     } finally {
+      clearTimeout(timer)
       const releasedSession = this.preparingSessions.get(preparationId)
       this.preparing.delete(preparationId)
       this.preparingSessions.delete(preparationId)
@@ -860,7 +912,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const available = () => !this.stopped && execution?.acceptingInputs &&
       this.active.get(runId)?.token === execution.token && !execution.controller.signal.aborted && execution.session?.isStreaming
     if (!this.options.inputs || !execution || run.status !== 'running' ||
-        !['local', 'channel'].includes(run.execution.origin.kind) || !available()) {
+        !['local', 'channel'].includes(run.execution.origin.kind) ||
+        parseSessionKey(run.execution.baseSessionKey).kind === 'automation' || !available()) {
       throw Object.assign(new Error('当前执行器暂不接受引导，消息继续保留在队列中'), { code: 'WORKSPACE_BUSY' })
     }
     const inputs = this.options.inputs
@@ -1244,7 +1297,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         ]
       : []
     const hostAdditionalTools = (!isManualCompaction ? this.options.additionalTools?.(input.execution) ?? [] : [])
-      .filter((name) => !ATTACHMENT_READ_TOOLS.includes(name) && (toolCapabilities.question || name !== QUESTION_TOOL_NAME))
+      .filter((name) => !ATTACHMENT_READ_TOOLS.includes(name) && ((local && toolCapabilities.question) || name !== QUESTION_TOOL_NAME))
     // 每次执行装配当前规划、记忆和宿主工具；手工压缩不追加。
     scope.resourceAccess.enabledTools = [...new Set([
       ...scope.resourceAccess.enabledTools.filter((name) => name !== QUESTION_TOOL_NAME &&
@@ -1252,6 +1305,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       ...(!isManualCompaction && toolCapabilities.todo ? TASK_GROUP_TOOL_NAMES.filter((name) => Boolean(this.tools.get(name))) : []),
       ...hostMemoryTools,
       ...hostAdditionalTools,
+      ...(isAutomation && thinkingModel.supportsTools !== false ? [AUTOMATION_BLOCK_TOOL] : []),
       ...attachmentTools,
     ])]
     assertAttachmentReadAvailable(input.attachments, scope.resourceAccess, executionMode)
@@ -1292,7 +1346,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
             })}`,
           ] : []),
           ...(input.execution.origin.kind === 'automation' ? [
-            'This run was triggered by an automation rule. Treat previous conversation turns and compaction summaries as background context only, and follow this turn’s prompt as the current instruction.',
+            'This is an unattended automation. Use previous turns and summaries only as background; follow the current task. No live questions or approvals are available. Use reliable context or low-risk assumptions (state them), verify outcomes, and continue via authorized alternatives after an optional step fails. Never bypass a denial, invent consent, or retry an unconfirmed side effect. If essential progress is impossible, report the blocker, completed work, missing information, and next step via automation_report_blocked if available; otherwise explain them in the final reply. The run has a fixed 30-minute budget.',
           ] : []),
           ...(input.execution.origin.kind !== 'local' && input.execution.origin.kind !== 'automation' ? ['This is a messaging session. Ask clarification in your normal text reply; structured question cards are unavailable.'] : []),
           ...(!isManualCompaction && isToolAvailable(scope.resourceAccess, QUESTION_TOOL_NAME) ? ['When an answer is needed to choose the next action, call question directly to show questions in the Web input area and wait. Users may select options and/or write answers; skipped questions do not authorize an action.'] : []),
@@ -1383,6 +1437,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         try {
           created = await this.store.createRunAtomic({
             run, config, submission,
+            ...(input.automationFollowupOperatorId ? { automationFollowupOperatorId: input.automationFollowupOperatorId } : {}),
             inputRevision: input.inputRevision,
             userMessage: run.planImplementation ? undefined : {
               id: `msg_${crypto.randomUUID().slice(0, 8)}`,
@@ -1420,11 +1475,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         }
         if (this.stopped || this.drainingSafePoint || controller.signal.aborted) {
           if (reservationId) this.concurrencyGate.releaseReservation(reservationId)
-          await this.store.transitionRunStatus({
-            runId: created.id,
-            fromStatuses: ['pending'],
-            toStatus: 'interrupted',
-          })
+          // 自动化尚未开始，保留 pending 作为重启后区分首次排队与旧在途的持久事实。
+          if (created.execution.origin.kind !== 'automation') {
+            await this.store.transitionRunStatus({ runId: created.id, fromStatuses: ['pending'], toStatus: 'interrupted' })
+          }
           return toHandle(await this.requireRun(created.id))
         }
         void this.spawn(created.id, created.sessionId, true, prepared, reservationId)
@@ -1443,7 +1497,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
 
   /** 同步登记 Run 执行占用以合并并发入口；工具和事件投影退出后才释放会话占用。 */
   private spawn(runId: string, sessionId: string, isNew: boolean,
-    prepared: PreparedExecution, reservationId?: string): Promise<void> {
+    prepared: PreparedExecution, reservationId?: string, automationDeadline?: number): Promise<void> {
     if (this.active.has(runId)) {
       if (reservationId) this.concurrencyGate.releaseReservation(reservationId)
       return this.active.get(runId)!.handoff
@@ -1484,6 +1538,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     }
     execution.previousObservation = this.telemetry.currentContext()
     this.active.set(runId, execution)
+    if (automationDeadline !== undefined) this.armAutomationDeadline(execution, automationDeadline)
     const token = execution.token
     execution.deltaBuffer = new StreamEventBuffer(runId, this.streamBudget,
       (events) => this.store.appendEvents(events),
@@ -1492,6 +1547,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     execution.promise = this.drive(runId, isNew, execution)
       .catch((error: unknown) => this.handleUnexpectedDriveError(runId, execution, error))
       .finally(async () => {
+        clearTimeout(execution.automationTimer)
         execution.confirmHandoff()
         execution.acceptingInputs = false
         await Promise.allSettled([...execution.inputSubmissions])
@@ -1538,6 +1594,25 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     return handoff
   }
 
+  /** 恢复先于容量等待装好原截止时间；首轮在 running 事务成功后装好。 */
+  private armAutomationDeadline(execution: ActiveExecution, deadline: number): void {
+    execution.automationDeadline = deadline
+    const check = () => {
+      if (this.expireAutomationBudget(execution) || execution.controller.signal.aborted) return
+      execution.automationTimer = setTimeout(check, Math.max(1, Math.min(deadline - Date.now(), AUTOMATION_RUN_TIMEOUT_MS))).unref()
+    }
+    check()
+  }
+
+  private expireAutomationBudget(execution: ActiveExecution): boolean {
+    if (execution.automationDeadline === undefined || Date.now() < execution.automationDeadline) return false
+    if (!execution.controller.signal.aborted) {
+      execution.controller.abort('automation-timeout')
+      void execution.session?.abort().catch(() => undefined)
+    }
+    return true
+  }
+
   /** 接管未结束的 Run；显式重开先恢复 pending，自动驱动不能改写终态。 */
   private async drive(runId: string, isNew: boolean, execution: ActiveExecution): Promise<void> {
     const run = await this.requireRun(runId)
@@ -1573,13 +1648,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (execution.controller.signal.aborted) { await this.handleExecutionAbort(await this.requireRun(runId), execution); return }
     const isManualCompaction = run.execution.origin.kind !== 'automation' && isManualCompactionCommand(run.input, run.commandSpans)
     if (this.stopped || this.drainingSafePoint || execution.controller.signal.reason === 'shutdown') {
-      const latest = await this.store.getRun(runId)
-      if (latest?.status === 'waiting_approval' || latest?.status === 'waiting_input') return
-      await this.store.transitionRunStatus({
-        runId,
-        fromStatuses: ['pending', 'running'],
-        toStatus: 'interrupted',
-      })
+      execution.controller.abort('shutdown')
+      await this.handleExecutionAbort(await this.requireRun(runId), execution)
       return
     }
     execution.turn = run.modelTurns
@@ -1604,13 +1674,22 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       return persisted
     })
     if (!admitted) return
+    this.expireAutomationBudget(execution)
+    if (execution.controller.signal.aborted) return this.handleExecutionAbort(await this.requireRun(runId), execution)
+    const startedAt = Date.now()
+    const firstDeadline = run.execution.origin.kind === 'automation' && execution.automationDeadline === undefined
+      ? startedAt + AUTOMATION_RUN_TIMEOUT_MS : undefined
     const transitioned = await this.store.transitionRunStatus({
       runId,
       fromStatuses: ['pending', 'interrupted', 'waiting_approval', 'waiting_input'],
       toStatus: 'running',
-      event: { runId, seq: 0, type: 'run.status_changed', timestamp: new Date().toISOString(), data: { from: run.status, to: 'running' } },
+      event: { runId, seq: 0, type: 'run.status_changed', timestamp: new Date(startedAt).toISOString(), data: {
+        from: run.status, to: 'running', ...(firstDeadline === undefined ? {} : { automationDeadlineAt: new Date(firstDeadline).toISOString() }),
+      } },
     })
     if (!transitioned) return
+    if (firstDeadline !== undefined) this.armAutomationDeadline(execution, firstDeadline)
+    if (execution.controller.signal.aborted) return this.handleExecutionAbort(await this.requireRun(runId), execution)
     // 独立 /plan 保存模式与固定确认，不启动 Pi AgentSession 或向模型追加指令。
     if (isPlanModeOnlyRun(run)) {
       const result = '已进入计划模式。请描述需求；需要实施时，请先在输入区退出计划模式。'
@@ -1700,6 +1779,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       return
     }
     const startModelRequest = (observeIdle: boolean) => {
+      this.expireAutomationBudget(execution)
       if (execution.controller.signal.aborted) throw withErrorCode(new Error('Run execution stopped'), resolveModelFailureCode(execution.controller.signal))
       execution.modelRequest?.finish()
       const monitor = new ModelRequestMonitor({
@@ -1879,6 +1959,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         execution.controller.abort('cancelled')
         throw Object.assign(new Error('Execution stopped before model dispatch'), { code: 'USER_CANCELLED' })
       }
+      this.expireAutomationBudget(execution)
       if (execution.controller.signal.aborted) throw Object.assign(new Error('Execution stopped before model dispatch'), { code: resolveModelFailureCode(execution.controller.signal) })
       const originalOnResponse = options?.onResponse
       const spanForResponse = execution.compactionAttempt?.span ?? attempt?.span ?? execution.segment
@@ -1956,6 +2037,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       if (execution.eventProjectionError) throw execution.eventProjectionError
       const latest = await this.requireRun(runId)
       if (isRunCancelPending(latest)) return
+      this.expireAutomationBudget(execution)
       if (execution.controller.signal.aborted) {
         await this.handleExecutionAbort(latest, execution)
         return
@@ -2121,6 +2203,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       settingsManager: settings,
       noExtensions: true,
       extensionFactories: [
+        ...(execution.automationDeadline === undefined ? [] : [createAutomationDeadlineExtension(() =>
+          execution.controller.signal.reason === 'automation-timeout' || this.expireAutomationBudget(execution))]),
         // 独立于 config.codemode 装配，确保手动 /compact 与自动压缩都能回收旧 store key。
         createCodemodeStoreCompactionExtension(),
         ...(isToolAvailable(config.resourceAccess, TODO_WRITE_TOOL_NAME)
@@ -2183,6 +2267,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       accessPolicy: run.effectiveAccessPolicy ?? config.accessPolicy,
       accessControl: execution.access,
       signal: execution.controller.signal,
+      automationDeadline: execution.automationDeadline,
       skillResources,
       skillBundlePathGuard: this.skills ? (target) => this.skills!.isPublishedBundlePath(target) : undefined,
     }
@@ -2204,7 +2289,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       interrupted.modified ? undefined : interrupted.projection,
     )
     if (!isNew) {
-      const completion = await this.reconcilePersistedCompletion(manager, run, toolNames)
+      const completion = await this.reconcilePersistedCompletion(manager, run, toolNames, execution.automationDeadline)
       execution.turn = Math.max(execution.turn, (await this.requireRun(run.id)).modelTurns)
       await this.reconcileCodemodeResults(manager, run)
       if (completion) return { type: 'completed', source: 'assistant', ...completion }
@@ -2373,6 +2458,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     manager: SessionManager,
     run: Run,
     toolNames: ToolNameMap,
+    automationDeadline?: number,
   ): Promise<{ result: string } | null> {
     const branch = manager.getBranch()
     const markerIndex = branch.findLastIndex((entry) => getRunMarkerId(entry) === run.id)
@@ -2390,7 +2476,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     for (const entry of messageEntries) {
       if (entry.message.role !== 'assistant') continue
       const assistant = entry.message
-      if (assistant.stopReason === 'error' || assistant.stopReason === 'aborted') continue
+      if (assistant.stopReason === 'error' || assistant.stopReason === 'aborted' ||
+          (automationDeadline !== undefined && !(Date.parse(entry.timestamp) < automationDeadline))) continue
       const content = assistant.content
         .filter((item) => item.type === 'text')
         .map((item) => item.text)
@@ -2423,6 +2510,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       !last ||
       last.message.role !== 'assistant' ||
       (last.message.stopReason !== 'stop' && last.message.stopReason !== 'length') ||
+      (automationDeadline !== undefined && !(Date.parse(last.timestamp) < automationDeadline)) ||
       last.message.content.some((item) => item.type === 'toolCall')
     ) {
       return null
@@ -2477,11 +2565,12 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   }
 
   /** 从提交引用读取本次执行段的最终回答，避免复用继续前的旧答案或 Pi 压缩视图。 */
-  private async getCommittedRunResult(run: Run): Promise<string> {
+  private async getCommittedRunResult(run: Run, deadline?: number): Promise<string> {
     const reopened = await this.store.getRunReopen(run.id)
     const lastAssistant = (await this.loadRunMessages(run.id))
       .findLast((message) => message.role === 'assistant' && (!reopened || message.createdAt >= reopened.timestamp))
-    if (!lastAssistant || (lastAssistant.toolCalls?.length ?? 0) > 0) return ''
+    if (!lastAssistant || (lastAssistant.toolCalls?.length ?? 0) > 0 ||
+        (deadline !== undefined && Date.parse(lastAssistant.createdAt) >= deadline)) return ''
     return lastAssistant.content.trim()
   }
 
@@ -2804,6 +2893,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           : await this.invokeWithApproval(call, context)
         if (dispatch.type !== 'result') throw new Error('Approval did not resolve')
         const result = dispatch.result
+        if (call.name === AUTOMATION_BLOCK_TOOL) result.output = this.sanitizeErrorDetails(result.output)
         if (result.errorCode === 'TOOL_CANCELLED' &&
             (context.signal.reason === 'shutdown' || execution?.controller.signal.reason === 'shutdown')) {
           throw new RunShutdownSuspendedError('read_tool')
@@ -2843,6 +2933,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         manager.appendMessage(result.stagedFileIds?.length || taskGroupWrite
           ? await this.restoreCommittedResult(context.sessionId, context.config.agentId, call.providerName, committed)
           : toPiToolResult(call.toolCallId, call.providerName, committed.output, committed.status === 'failed', dispatch.content))
+        if (call.name === AUTOMATION_BLOCK_TOOL && committed.status === 'succeeded') {
+          throw withErrorCode(new Error(committed.output || '本轮受阻'), AUTOMATION_RUN_BLOCKED)
+        }
         if (committed.errorCode === 'TOOL_OUTCOME_UNKNOWN') {
           throw Object.assign(
             new Error(formatUnknownOutcomeDetails(call.name, committed.output)),
@@ -2966,7 +3059,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           let dispatch: Extract<ToolDispatch, { type: 'result' }>
           let committed: ToolResult
           const isMcpCall = call.name.startsWith('mcp/')
-          const callSignal = isMcpCall && signal && signal !== context.signal
+          const callSignal = (isMcpCall || context.automationDeadline !== undefined) && signal && signal !== context.signal
             ? AbortSignal.any([context.signal, signal]) : signal ?? context.signal
           try {
             dispatch = await this.invokeWithApproval(
@@ -2976,6 +3069,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
             )
             if (dispatch.type !== 'result') throw new Error('Approval did not resolve')
             const result = dispatch.result
+            if (call.name === AUTOMATION_BLOCK_TOOL) result.output = this.sanitizeErrorDetails(result.output)
             // 停机中止只读或未真正进入副作用执行阶段的调用时，不落库 TOOL_CANCELLED，留待重启恢复重新执行。
             if (result.errorCode === 'TOOL_CANCELLED' &&
                 (execution.controller.signal.reason === 'shutdown' || signal?.reason === 'shutdown' || context.signal.reason === 'shutdown')) {
@@ -3022,6 +3116,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
               execution?.controller.abort('tool-outcome-unknown')
               void execution?.session?.abort().catch(() => undefined)
             }
+          }
+          if (call.name === AUTOMATION_BLOCK_TOOL && committed.status === 'succeeded') {
+            execution.controller.abort('automation-blocked')
+            void execution.session?.abort().catch(() => undefined)
           }
           if (committed.errorCode === 'RUN_DEPENDENCY_CHANGED') {
             await this.fail(context.runId, 'RUN_DEPENDENCY_CHANGED')
@@ -3120,6 +3218,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       try {
         await this.recordToolInvocation({ ...call, runId: run.id, status: 'running' })
         const latest = await this.requireRun(run.id)
+        this.expireAutomationBudget(execution)
         if (isRunCancelPending(latest) || isRunTerminalStatus(latest.status) || budget.controller.signal.aborted) {
           throw Object.assign(new Error('Code Mode execution cancelled'), { code: 'TOOL_CANCELLED' })
         }
@@ -3268,10 +3367,17 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     context: RunContext,
     executor?: ToolExecutor,
   ): Promise<Extract<ToolDispatch, { type: 'result' }>> {
+    const execution = this.active.get(context.runId)
+    if (execution) this.expireAutomationBudget(execution)
     let dispatch = await this.invokeToolWithTimeout(call, context, executor)
+    if (dispatch.type !== 'result' && context.config.execution.origin.kind === 'automation') {
+      // 正常准入在创建互动记录前拒绝；兼容实现也不能把自动化带进人工等待循环。
+      return { type: 'result', result: { toolCallId: call.toolCallId, status: 'failed',
+        output: 'This action was not executed: live interaction is unavailable. Use an authorized alternative or report a blocker.',
+        errorCode: AUTOMATION_APPROVAL_REQUIRED, isTruncated: false, durationMs: 0 } }
+    }
     if (dispatch.type === 'input_required') return this.waitForQuestion(dispatch.question, context)
     if (dispatch.type !== 'approval_required') return dispatch
-    const execution = this.active.get(context.runId)
     let approvalId = dispatch.approvalId
     const wait = async () => {
       await this.recordToolInvocation({ runId: context.runId, toolCallId: call.toolCallId, name: call.name, arguments: call.arguments, status: 'waiting_approval' })
@@ -3450,7 +3556,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       })
     }
     const timeoutMs = resolveToolTimeoutMs(context.config.limits.toolTimeoutMs, call)
-    const toolDeadline = new Date(Date.now() + timeoutMs).toISOString()
+    const toolDeadline = new Date(Math.min(Date.now() + timeoutMs, context.automationDeadline ?? Infinity)).toISOString()
     const extension = context.config.extensionTools?.find((tool) => tool.name === call.name)
     const sideEffecting = extension ? extension.effect !== 'read' : this.isSideEffectingTool(call.name)
     const controller = new AbortController()
@@ -3462,7 +3568,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       timedOut = true
       controller.abort('tool-timeout')
     }, timeoutMs)
+    let dispatched = false
     const invoke = () => this.tools.invoke(call, { ...context, toolDeadline, signal: controller.signal,
+      ...(context.automationDeadline !== undefined ? { onToolDispatched: () => { dispatched = true } } : {}),
       ...(call.name.startsWith('mcp/') ? { onMcpFileDelivery: () => { (execution.mcpFileDeliveries ??= new Set()).add(call.toolCallId) } } : {}),
     }, executor)
     const toolStartedAt = Date.now()
@@ -3515,8 +3623,9 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         return { ...dispatch, result: { ...dispatch.result, output: MCP_FILE_NOT_SAVED,
           errorCode: timedOut || controller.signal.reason === 'shutdown' ? 'MCP_RESULT_DELIVERY_FAILED' : 'TOOL_CANCELLED' } }
       }
-      const persisted = await this.store.getToolInvocation(context.runId, call.toolCallId)
-      if (persisted?.status !== 'running') {
+      const possiblyDispatched = context.automationDeadline !== undefined ? dispatched
+        : (await this.store.getToolInvocation(context.runId, call.toolCallId))?.status === 'running'
+      if (!possiblyDispatched) {
         if (!timedOut) return dispatch
         return {
           ...dispatch,
@@ -3744,19 +3853,21 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const message = event.message
       const usage = message.usage
       const hasUsage = typeof usage?.totalTokens === 'number' && usage.totalTokens > 0
+      const pastDeadline = execution.automationDeadline !== undefined && (Date.parse(observedAt) >= execution.automationDeadline ||
+        message.stopReason === 'aborted' && message.errorMessage === AUTOMATION_RUN_TIMEOUT)
       const isFailure = message.stopReason === 'error' || message.stopReason === 'aborted'
       if (modelAttempt) {
         await this.recordModelRequestMetrics(run, eventTurn, modelAttempt, message.stopReason,
-          isFailure ? resolveModelFailureCode(execution.controller.signal, message.errorMessage) : null,
+          pastDeadline ? AUTOMATION_RUN_TIMEOUT : isFailure ? resolveModelFailureCode(execution.controller.signal, message.errorMessage) : null,
           hasUsage ? usage.output : null)
       }
-      if (isFailure) {
+      if (pastDeadline || isFailure) {
         await this.store.appendEvent({
           runId: run.id,
           seq: 0,
           type: 'model.output_discarded',
           timestamp: new Date().toISOString(),
-          data: { reason: this.sanitizeErrorDetails(message.errorMessage ?? message.stopReason),
+          data: { reason: pastDeadline ? AUTOMATION_RUN_TIMEOUT : this.sanitizeErrorDetails(message.errorMessage ?? message.stopReason),
             partialText: message.content.filter((item) => item.type === 'text').map((item) => item.text).join('') || undefined },
         })
         return
@@ -3776,7 +3887,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           }
         })
       const messageId = `msg_${crypto.randomUUID().slice(0, 8)}`
-      const timestamp = new Date().toISOString()
+      const timestamp = execution.automationDeadline === undefined ? new Date().toISOString() : observedAt
       await this.store.saveMessageAtomic(
         { id: messageId, sessionId: run.sessionId, runId: run.id, recordId: '0', role: 'assistant', content, ...(toolCalls.length ? { toolCalls } : {}), createdAt: timestamp },
         { runId: run.id, seq: 0, type: 'message.committed', timestamp, data: { messageId } },
@@ -4096,6 +4207,13 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     await this.store.cancelPendingApprovalsAtomic(runId, new Date().toISOString())
     // 终态前补齐悬空工具结果；副作用已开始的调用保留 OUTCOME_UNKNOWN。
     await this.settleActiveToolInvocations(run, undefined, errorReason)
+    if (run.execution.origin.kind === 'automation' && errorReason !== 'TOOL_OUTCOME_UNKNOWN') {
+      const unknown = (await this.currentToolInvocations(runId)).find((call) => call.result?.errorCode === 'TOOL_OUTCOME_UNKNOWN')
+      if (unknown) {
+        errorReason = 'TOOL_OUTCOME_UNKNOWN'
+        errorDetails = formatUnknownOutcomeDetails(unknown.name, unknown.result?.output)
+      }
+    }
     const latest = await this.store.getRun(runId)
     if (!latest || isRunTerminalStatus(latest.status)) return
     if (execution?.controller.signal.reason === 'cancelled' || execution?.controller.signal.reason === 'shutdown') return
@@ -4161,7 +4279,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const latest = await this.store.getRun(run.id)
       // 审批与提问等待态完整持久化在 SQLite，停机只退出内存轮询器，绝不降级为 interrupted。
       if (latest?.status === 'waiting_approval' || latest?.status === 'waiting_input') return
-      // 计划内停机对本地与渠道会话一视同仁，静默归一化为 interrupted 供启动自动恢复，不发人工恢复事件。
+      if (latest?.status === 'pending' && run.execution.origin.kind === 'automation' && execution.automationDeadline === undefined) return
+      // 其他已接管执行静默归一化为 interrupted 供启动恢复，不发人工恢复事件。
       await this.store.transitionRunStatus({
         runId: run.id,
         fromStatuses: ['pending', 'running'],
@@ -4181,6 +4300,20 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         event: { runId: run.id, seq: 0, type: 'run.cancelled', timestamp: cancelledAt, data: { reason: errorReason } },
       })
       return
+    }
+    if (errorReason === AUTOMATION_RUN_TIMEOUT || errorReason === AUTOMATION_RUN_BLOCKED) {
+      const blocker = committedAutomationBlock(await this.currentToolInvocations(run.id))
+      if (blocker !== undefined) return this.fail(run.id, AUTOMATION_RUN_BLOCKED, blocker || '本轮受阻')
+      if (errorReason === AUTOMATION_RUN_TIMEOUT) {
+        const result = await this.getCommittedRunResult(run, execution.automationDeadline)
+        if (result && await this.dependencyFailureReason(run) !== 'TOOL_OUTCOME_UNKNOWN') {
+          // 完整正文已在截止前提交，超时只打断收口时复用原结果，不重新请求模型。
+          await this.store.transitionRunStatus({ runId: run.id, fromStatuses: ['running'], toStatus: 'completed',
+            event: { runId: run.id, seq: 0, type: 'run.completed', timestamp: new Date().toISOString(), data: { result } } })
+          return
+        }
+        return this.fail(run.id, AUTOMATION_RUN_TIMEOUT, '本次自动化执行已达到 30 分钟上限。')
+      }
     }
     const timeoutDetail = errorReason === 'MODEL_IDLE_TIMEOUT'
       ? `模型连续 ${this.configFor(run).limits.modelIdleTimeoutMs}ms 未返回正文、推理或工具参数增量。`
@@ -4349,7 +4482,8 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         return
       }
       if (reason === 'shutdown' || isRunShutdownSuspendedError(error)) {
-        if (run.status === 'waiting_approval' || run.status === 'waiting_input') return
+        if (run.status === 'waiting_approval' || run.status === 'waiting_input' ||
+            (run.status === 'pending' && run.execution.origin.kind === 'automation' && execution.automationDeadline === undefined)) return
         await this.settleUnknownSideEffectInvocations(run)
         await this.store.transitionRunStatus({
           runId,
@@ -4561,6 +4695,8 @@ function resolveModelFailureCode(signal: AbortSignal, errorMessage?: string): st
   if (signal.reason === 'cancelled') return 'USER_CANCELLED'
   if (signal.reason === 'max-turns') return 'MAX_TURNS_EXCEEDED'
   if (signal.reason === 'tool-outcome-unknown') return 'TOOL_OUTCOME_UNKNOWN'
+  if (signal.reason === 'automation-timeout') return AUTOMATION_RUN_TIMEOUT
+  if (signal.reason === 'automation-blocked') return AUTOMATION_RUN_BLOCKED
   if (signal.reason === 'dependency-changed') return 'RUN_DEPENDENCY_CHANGED'
   if (signal.reason === 'shutdown') return 'RUN_INTERRUPTED'
   return 'MODEL_ERROR'

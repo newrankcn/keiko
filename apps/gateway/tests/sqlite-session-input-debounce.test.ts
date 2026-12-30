@@ -1,11 +1,12 @@
 import Database from 'better-sqlite3'
 import { describe, expect, it } from 'vitest'
+import { buildAutomationSessionKey, buildKeikoSessionKey } from '@keiko/protocol'
 import { SqliteSessionInputs } from '../src/infrastructure/database/sqlite-session-inputs.js'
 
 function createRepository() {
   const db = new Database(':memory:')
-  db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY);
-  INSERT INTO sessions(id) VALUES ('session-1');
+  db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, session_key TEXT NOT NULL);
+  INSERT INTO sessions(id, session_key) VALUES ('session-1', '${buildKeikoSessionKey('main', 'session-1')}');
   CREATE TABLE run_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, run_id TEXT, seq INTEGER,
     type TEXT NOT NULL, data_id TEXT, timestamp TEXT NOT NULL, data TEXT NOT NULL
@@ -157,6 +158,23 @@ describe('SqliteSessionInputs.claimDebounced', () => {
       db.transaction(() => repository.recover())()
       expect(repository.get(recoveryRef, 'session-1').record).toMatchObject({ state: 'failed', delivery: 'queue', runId: null })
       expect(repository.queue('session-1')?.pausedReason).toBeNull()
+    } finally { db.close() }
+  })
+
+  it('leaves a legacy automation queue claim untouched on recovery', () => {
+    const { db, repository } = createRepository()
+    try {
+      const sessionId = 'automation-history'
+      db.prepare('INSERT INTO sessions(id, session_key) VALUES (?, ?)').run(sessionId, buildAutomationSessionKey('main', 'alog_history'))
+      const ref = db.transaction(() => {
+        const ref = repository.enqueue(sessionId, { input: '旧错误入队' }, 'legacy')
+        repository.claim(ref, 1)
+        return ref
+      })()
+      const before = repository.get(ref, sessionId).record
+      db.transaction(() => repository.recover())()
+      expect(before.state).toBe('dispatching')
+      expect(repository.get(ref, sessionId).record).toEqual(before)
     } finally { db.close() }
   })
 

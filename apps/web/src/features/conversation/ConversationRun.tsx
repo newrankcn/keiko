@@ -307,7 +307,7 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
           <div className="font-medium">
             {view.run.errorReason === 'MAX_TURNS_EXCEEDED'
               ? '任务已达到轮数上限'
-              : view.run.errorReason === 'TOOL_OUTCOME_UNKNOWN' || view.run.errorReason === 'CODEMODE_INTERRUPTED'
+              : view.run.errorReason && ['TOOL_OUTCOME_UNKNOWN', 'CODEMODE_INTERRUPTED', 'AUTOMATION_RUN_BLOCKED', 'AUTOMATION_RUN_TIMEOUT'].includes(view.run.errorReason)
                 ? formatErrorCode(view.run.errorReason).title
                 : '任务执行异常终止'}
           </div>
@@ -319,7 +319,7 @@ export const ConversationRun = memo(function ConversationRun({ view, agentName, 
           <div className="break-all select-text">任务 ID：{view.run.id}</div>
           {view.run.errorDetails && <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-background/60 p-2.5 text-[11px] select-text">{view.run.errorDetails}</pre>}
         </div>}
-        {view.run.status === 'cancelled' && <p className="text-[12px] text-muted-foreground">任务已停止，可继续对话。</p>}
+        {view.run.status === 'cancelled' && <p className="text-[12px] text-muted-foreground">任务已停止{onContinue ? '，可继续对话' : ''}。</p>}
         {onContinue && <Button
           size="sm"
           variant={view.run.status === 'failed' && (view.run.errorReason === 'TOOL_OUTCOME_UNKNOWN' || view.run.errorReason === 'CODEMODE_INTERRUPTED') ? 'default' : 'outline'}

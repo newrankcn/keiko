@@ -106,6 +106,12 @@ Run 创建按 `(sessionId, Idempotency-Key)` 在当前 Gateway Runtime 内存中
 
 错误包括 `400 TOOL_NAME_INVALID`、`400 TOOL_NAME_COLLISION`、`404 SESSION_NOT_FOUND`、`404 AGENT_NOT_FOUND`、`404 PROJECT_NOT_FOUND`、`409 WORKING_DIRECTORY_CHANGED`、`409 MCP_VERSION_CONFLICT`、`409 IDEMPOTENCY_CONFLICT`、`409 WORKSPACE_BUSY` 和恢复时的 `RUN_DEPENDENCY_CHANGED`。
 
+### 独立自动化输出续聊
+
+同一 `POST /v1/sessions/:sessionId/runs` 仅对已安全收口的独立输出接受 `{ "input": "请解释本轮结果" }`。须真实登录，为规则创建者或管理员并有 `chat:write`，有效权限为 Full 时另需 `chat:full_access`。不能指定附件、引用、命令标签、斜杠控制指令或渠道同步。合并输出、未绑定会话不开放；原执行仍在运行或退出中、已有活跃或准备中的追问时返回 `409 WORKSPACE_BUSY`，未安全收口或需核对时返回 `409 AUTOMATION_SESSION_UNAVAILABLE`。不会排队或抢占。已获授权的同键重试可在忙碌时返回原回执；键按会话、操作者和此入口隔离，重启后仍去重。
+
+追问使用原 Session 和 SessionKey 的上下文，创建新 `runId`，来源为 `local`；原轮仍为 `automation`。同一事务写入 Run、`run.created`、正式文字与 `session.run_submission`。只有证据一致才将自动化会话中的新直发投影为 `local`；缺失或冲突为 `STORAGE_CONSISTENCY_ERROR`。追问可正常审批、提问、停止或恢复，不支持编辑、继续或实施；不继承原自动化的 30 分钟时限，也不改规则日志或排期。
+
 ### 编辑最后一条用户消息并重新生成
 
 | 项目 | 内容 |
@@ -359,7 +365,9 @@ Gateway 更新或重启后，普通未结束 Run 在会话生命周期、来源�
 
 每次接管按当前 Session.permissionMode 优先、Agent.accessMode 兜底计算访问模式；执行期间支持通过 Session.permissionMode 显式切换，尚未准入工具立即按新策略处理；已进入 running 执行边界的调用保留原快照。首次执行和后续变化通过 `run.access_policy_changed` 记录，首次 `from` 为 null，查询将最近策略投影为 `effectiveAccessPolicy`。尚未接管时该字段可缺失，不从历史配置补造授权。审批决定、工具参数和未知副作用事实继续保留。 当前工具版本、副作用范围或目标与原审批不一致时，该调用返回 `APPROVAL_CONTEXT_CHANGED`，由模型按当前配置发起新调用；不因此拒绝恢复整个 Run。
 
-`limits.maxModelTurns` 默认 `0`，表示不限轮数，正整数表示上限；`modelTurns` 在执行、恢复和继续时累计，编辑重新生成时归零。Run 不设置总时限，仅保留模型、工具及审批的独立超时。恢复读取当前限额，不清零已用轮数，已有审批不重置有效期。达到当前上限以 `MAX_TURNS_EXCEEDED` 失败；终态不可 `/resume`；显式继续使用 `/continue` 并保留原 Run 和已用轮数，若仍达上限须调整限额或发送新消息。
+`limits.maxModelTurns` 默认 `0`，表示不限轮数，正整数表示上限；`modelTurns` 在执行、恢复和继续时累计，编辑重新生成时归零。普通 Run（含独立输出的人工追问）不设置总时限，只保留模型、工具及审批的独立超时。恢复读取当前限额，不清零已用轮数，已有审批不重置有效期。达到当前上限以 `MAX_TURNS_EXCEEDED` 失败；终态不可 `/resume`；显式继续使用 `/continue` 并保留原 Run 和已用轮数，若仍达上限须调整限额或发送新消息。
+
+自动化从首次实际进入 `running` 起最多工作 30 分钟；首次 `run.status_changed` 的 `data.automationDeadlineAt` 保存绝对截止时间，恢复仍沿用。到期停发请求、处理在途调用，超时或受阻的 `run.failed.errorReason` 分别为 `AUTOMATION_RUN_TIMEOUT` 或 `AUTOMATION_RUN_BLOCKED`；未知副作用优先按 `TOOL_OUTCOME_UNKNOWN` 处理。升级时原 `waiting_approval`、`waiting_input` 自动化撤销未决项并收口，不复用普通会话的等待逻辑，详见[自动化接口](./automations.md#无人值守执行)。
 
 SSE `run.access_policy_changed` 携带 `{ from, to }` 两份策略，记录接管及运行期的权限切换；`approval.superseded` 携带 `{ approvalId, reason: "access_mode_full" }`，清除旧待审批提示，不表示用户批准。Full → Auto 时未执行操作重新按 allow / ask / deny 处理；显式拒绝、取消、过期和副作用结果未知均不能通过权限切换绕过。
 

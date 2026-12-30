@@ -66,14 +66,14 @@ export function registerRunRoutes(
     for (const close of streams) close()
   })
 
-  /** 卡片动作与聊天使用同一本地执行和权限门禁，来源一律由宿主构造。 */
-  const localAdmission = async (request: FastifyRequest, sessionId: string) => {
+  /** 聊天和卡片均读取真实会话；只有聊天入口可另行核准独立输出续聊。 */
+  const requireSession = async (sessionId: string): Promise<Session> => {
     const session = await store.getSession(sessionId)
-    if (!session) {
-      throw Object.assign(new Error(`Session not found: ${sessionId}`), {
-        code: 'SESSION_NOT_FOUND',
-      })
-    }
+    if (!session) throw Object.assign(new Error(`Session not found: ${sessionId}`), { code: 'SESSION_NOT_FOUND' })
+    return session
+  }
+
+  const localAdmission = async (request: FastifyRequest, session: Session) => {
     assertSessionFullAccessAllowed(request, session)
     const sessionParts = parseSessionKey(session.sessionKey)
     await store.assertSessionUsable(session.id)
@@ -97,7 +97,7 @@ export function registerRunRoutes(
           !Object.hasOwn(body, 'expectedRevision') || !isPlanImplementationTarget(target)) {
         throw Object.assign(new Error('实施需要合法的方案 ID 和 expectedRevision'), { code: 'INVALID_ARGUMENTS' })
       }
-      const execution = await localAdmission(request, sessionId)
+      const execution = await localAdmission(request, await requireSession(sessionId))
       const allowFullAccess = Boolean(request.authPrincipal && principalHasPermission(request.authPrincipal, 'chat:full_access'))
       // 读取与核版必须在 Runtime 幂等合并之后，避免重放已受理请求时误用新修订。
       const run = await runtime.start({ sessionId, input: '', idempotencyKey, planImplementation: target, execution, allowFullAccess })
@@ -109,12 +109,7 @@ export function registerRunRoutes(
 
   app.post('/v1/sessions/:sessionId/runs', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest, reply: FastifyReply) => {
     const { sessionId } = request.params as { sessionId: string }
-    const idempotencyKey = request.headers['idempotency-key'] as string
-    if (!idempotencyKey) {
-      const err = new Error('Idempotency-Key header is required')
-      ;(err as Error & { code: string }).code = 'MISSING_IDEMPOTENCY_KEY'
-      throw err
-    }
+    const idempotencyKey = requireOperationKey(request)
 
     const body = request.body as { input?: unknown; attachmentIds?: unknown; references?: unknown; commandSpans?: unknown } | undefined
     if (
@@ -127,11 +122,20 @@ export function registerRunRoutes(
       throw err
     }
 
+    const session = await requireSession(sessionId)
+    if (parseSessionKey(session.sessionKey).kind === 'automation' && dependencies.automations) {
+      if (Object.keys(body).length !== 1) {
+        throw Object.assign(new Error('自动化续聊仅接受文字，不支持附件、引用或命令标签'), { code: 'INVALID_ARGUMENTS' })
+      }
+      const run = await dependencies.automations.startFollowup(request.authPrincipal, session, body.input, idempotencyKey)
+      return reply.status(202).send({ run })
+    }
+
     const attachmentIds = parseChatAttachmentIds(body.attachmentIds)
     const commandSpans = parseCommandSpans(body.input, body.commandSpans)
     const references = parseContentReferences(body.references, body.input, commandSpans)
     if (!body.input.trim() && !attachmentIds.length && !references.length) throw Object.assign(new Error('请输入文字、添加附件或引用内容'), { code: 'INVALID_ARGUMENTS' })
-    const execution = await localAdmission(request, sessionId)
+    const execution = await localAdmission(request, session)
     const runHandle = await runtime.start({
       sessionId,
       input: body.input,
@@ -191,7 +195,9 @@ export function registerRunRoutes(
     const { runId, questionId } = request.params as { runId: string; questionId: string }
     const question = await store.getQuestion(runId, questionId)
     if (!question) throw Object.assign(new Error('问题不存在'), { code: 'QUESTION_NOT_FOUND' })
-    await assertAutomationRunResumable(runId)
+    if ((await store.getRun(runId))?.execution.origin.kind === 'automation') {
+      throw Object.assign(new Error('自动化执行不等待人工答复'), { code: GATEWAY_ERROR_CODES.AUTOMATION_STATE_CONFLICT })
+    }
     const resolution = parseQuestionResolution(question, request.body)
     const resolved = await store.resolveQuestionAtomic(runId, questionId, resolution)
     // 重启后保持 waiting_input 的任务不常驻内存轮询器，回答落库后主动唤醒执行器接续上下文。
@@ -358,7 +364,7 @@ function parseEventCursor(value: string | undefined): number {
   return cursor
 }
 
-/** 实施、编辑和继续必须带幂等键，避免网络重试重复执行。 */
+/** 直发、实施、编辑和继续必须带幂等键，避免网络重试重复执行。 */
 function requireOperationKey(request: FastifyRequest): string {
   const key = request.headers['idempotency-key']
   if (typeof key !== 'string' || !key.trim()) throw Object.assign(new Error('Idempotency-Key header is required'), { code: 'MISSING_IDEMPOTENCY_KEY' })
