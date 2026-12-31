@@ -166,18 +166,36 @@ async function publishGitHubChannel(version) {
 const ossTimeouts = ['--connect-timeout', '30', '--read-timeout', '120', '--retry-times', '15'];
 
 function ossDesktopObject(segment, name) {
-  return `oss://${process.env.OSS_BUCKET}/keiko/desktop/${segment}/${name}`;
+  const bucket = process.env.OSS_BUCKET;
+  const key = `keiko/desktop/${segment}/${name}`;
+  return { bucket, key, uri: `oss://${bucket}/${key}` };
 }
 
-async function ossObjectLength(object) {
-  const result = await run('ossutil', ['stat', object, ...ossTimeouts], { capture: true, allowFailure: true });
-  if (result.status !== 0) {
-    if (/(?:NoSuchKey|(?:StatusCode:|HTTP(?:\/[\d.]+)?)\s+404)\b/i.test(`${result.stdout}\n${result.stderr}`)) return null;
-    throw new Error(`无法确认 OSS 对象状态：${object}`);
+/** 只查询对象元数据；明确不存在时返回 null，其他失败保留诊断信息。 */
+export async function ossObjectLength({ bucket, key, uri }) {
+  const { status, stdout, stderr } = await run('ossutil', [
+    'api', 'head-object', '--bucket', bucket, '--key', key,
+    '--output-format', 'json', '--output-query', 'Header."Content-Length"[0]', '--quiet', ...ossTimeouts,
+  ], { capture: true, allowFailure: true });
+  if (status !== 0) {
+    let detail = stderr.trim() || stdout.trim();
+    if (status === 2 && /^Http Status Code: 404\.[ \t]*$/m.test(detail)) {
+      if (/^Error Code: NoSuchKey\.[ \t]*$/m.test(detail)) return null;
+      // HEAD 的 404 可能没有 XML 错误体；要求 OSS 请求 ID，避免把代理的 404 误判成对象不存在。
+      if (/^Error Code: BadErrorResponse\.[ \t]*$/m.test(detail) && /^Request Id: [\w-]+\.[ \t]*$/m.test(detail) &&
+          /^Message: Failed to parse xml from response body due to: EOF\. With part response body \.\.[ \t]*$/m.test(detail)) return null;
+    }
+    for (const secret of [process.env.OSS_ACCESS_KEY_ID, process.env.OSS_ACCESS_KEY_SECRET, process.env.OSS_SESSION_TOKEN, process.env.OSS_STS_TOKEN]) {
+      if (secret) detail = detail.replaceAll(secret, '***');
+    }
+    throw new Error(`无法确认 OSS 对象状态：${uri}（ossutil 退出码 ${status}）：${JSON.stringify(detail.slice(0, 2000) || '无错误输出')}`);
   }
-  const size = /^Content-Length\s*:\s*(\d+)\s*$/im.exec(result.stdout);
-  if (!size) throw new Error(`OSS 对象缺少 Content-Length：${object}`);
-  return Number(size[1]);
+  let value;
+  try { value = JSON.parse(stdout); }
+  catch { throw new Error(`OSS HeadObject 返回无效 JSON：${uri}`); }
+  const size = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
+  if (!Number.isSafeInteger(size)) throw new Error(`OSS 对象缺少有效 Content-Length：${uri}`);
+  return size;
 }
 
 async function withOssDownload(object, operation) {
@@ -197,13 +215,13 @@ async function ossDesktopAssets(version) {
     if (size === null) {
       const checkpoints = path.join(releaseRoot, 'oss-checkpoint', 'desktop-update');
       fs.mkdirSync(checkpoints, { recursive: true });
-      await run('ossutil', ['cp', '-f', path.join(flatDir, asset.file), object, '--acl', 'public-read',
+      await run('ossutil', ['cp', '-f', path.join(flatDir, asset.file), object.uri, '--acl', 'public-read',
         '--cache-control', 'public, max-age=31536000, immutable', '--bigfile-threshold', '10485760',
         '--part-size', '4194304', '--parallel', '6', '--checkpoint-dir', checkpoints, ...ossTimeouts]);
       size = await ossObjectLength(object);
     }
     if (size !== asset.size) throw new Error(`OSS 桌面更新文件缺失或大小不同，不覆盖已发布内容：${asset.file}`);
-    await withOssDownload(object, (file) => assertLocalAsset(file, asset));
+    await withOssDownload(object.uri, (file) => assertLocalAsset(file, asset));
   }
 }
 
@@ -215,9 +233,9 @@ async function publishOssChannel(version) {
   const size = await ossObjectLength(object);
   if (size !== null) {
     if (size > KEIKO_DESKTOP_UPDATE_MANIFEST_MAX) throw new Error('OSS 桌面更新清单过大。');
-    if (!await withOssDownload(object, (file) => shouldAdvance(fs.readFileSync(file), staged))) return;
+    if (!await withOssDownload(object.uri, (file) => shouldAdvance(fs.readFileSync(file), staged))) return;
   }
-  await run('ossutil', ['cp', '-f', staged.local, object, '--acl', 'public-read', '--cache-control', 'no-cache', ...ossTimeouts]);
+  await run('ossutil', ['cp', '-f', staged.local, object.uri, '--acl', 'public-read', '--cache-control', 'no-cache', ...ossTimeouts]);
 }
 
 if (import.meta.main) {

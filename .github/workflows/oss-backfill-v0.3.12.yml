@@ -1,0 +1,75 @@
+name: Backfill Desktop OSS v0.3.12
+
+on:
+  push:
+    branches: [ops/oss-backfill-v0.3.12]
+
+permissions:
+  contents: read
+
+# 与正式发布共用同一组，避免补传与新版本同时写 stable 渠道。
+concurrency:
+  group: release-publish-channels
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  backfill:
+    if: github.repository == 'newrankcn/keiko'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Download and verify the original GitHub Release assets
+        id: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir=.keiko-release/desktop-flat
+          mkdir -p "$dir"
+          gh release download v0.3.12 --repo "$GITHUB_REPOSITORY" --dir "$dir" \
+            --pattern Keiko-0.3.12-win32-x64-setup.exe --pattern Keiko-0.3.12-darwin-arm64.dmg \
+            --pattern latest.yml --pattern latest-mac.yml
+          cd "$dir"
+          sha256sum -c <<'SUMS'
+          12fa9950063170280dffa1b3531983e96c376c355145f256e02b062001fef09c  Keiko-0.3.12-win32-x64-setup.exe
+          cd295af5766a659fbdcc3348abba240bfeffaa3a9d97be73ff45015ed8c17017  Keiko-0.3.12-darwin-arm64.dmg
+          acaddd2db5d54bc44d7dc3e96a52b46ad53f86bf7296bd9a1fe7ef6115e7cfc7  latest.yml
+          7fb470f1cdcc88b62f0bad946798af0871a660b9bbf81c49c42f535c8a830bc3  latest-mac.yml
+          SUMS
+          latest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
+          if [[ "$latest" == v0.3.12 ]]; then
+            echo 'advance_stable=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "GitHub 最新版为 ${latest}，只补版本目录。"
+          fi
+
+      - name: Prepare ossutil v2.4.1
+        run: |
+          archive=ossutil-2.4.1-linux-amd64
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 \
+            "https://gosspublic.alicdn.com/ossutil/v2/2.4.1/${archive}.zip" -o "${RUNNER_TEMP}/ossutil.zip"
+          unzip -q "${RUNNER_TEMP}/ossutil.zip" -d "$RUNNER_TEMP"
+          chmod 755 "${RUNNER_TEMP}/${archive}/ossutil"
+          "${RUNNER_TEMP}/${archive}/ossutil" version
+          echo "${RUNNER_TEMP}/${archive}" >> "$GITHUB_PATH"
+
+      - name: Backfill and verify only the desktop OSS mirror
+        env:
+          ADVANCE_STABLE: ${{ steps.assets.outputs.advance_stable }}
+          OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          OSS_BUCKET: ${{ secrets.ALIYUN_OSS_BUCKET }}
+          OSS_REGION: ${{ secrets.ALIYUN_OSS_REGION }}
+          OSS_ENDPOINT_OVERRIDE: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
+        run: |
+          : "${OSS_ACCESS_KEY_ID:?}" "${OSS_ACCESS_KEY_SECRET:?}" "${OSS_BUCKET:?}" "${OSS_REGION:?}"
+          export OSS_ENDPOINT="${OSS_ENDPOINT_OVERRIDE:-oss-${OSS_REGION}.aliyuncs.com}"
+          node scripts/release/oss-backfill-v0.3.12.mjs
