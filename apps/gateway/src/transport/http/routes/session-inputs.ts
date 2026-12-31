@@ -1,4 +1,4 @@
-import { parseSessionInputPayload, resolveSessionPermissionMode, type AgentCatalog, type AgentConfig, type SessionStore } from '@keiko/protocol'
+import { parseSessionInputPayload, type SessionStore } from '@keiko/protocol'
 import { GATEWAY_ERROR_CODES } from '@keiko/protocol/gateway'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { principalHasPermission } from '../../../infrastructure/rbac/auth-service.js'
@@ -11,17 +11,13 @@ export function registerSessionInputRoutes(
   inputs: SessionInputService,
   store: SessionStore,
   allowedOrigins: readonly string[] = [],
-  agentSource?: { agentConfig?: AgentConfig; agents?: AgentCatalog },
 ): void {
-  /** 阻止无 chat:full_access 的主体在有效模式为 full 的既有会话上投递、编辑、引导或恢复排队执行。 */
-  const assertSessionFullAccessAllowed = async (request: FastifyRequest, sessionId: string): Promise<void> => {
+  /** 队列沿用会话权限；只有显式覆盖为 Full 才要求额外的账号权限。 */
+  const assertExplicitFullAccessAllowed = async (request: FastifyRequest, sessionId: string): Promise<void> => {
     if (request.authPrincipal && principalHasPermission(request.authPrincipal, 'chat:full_access')) return
     const session = await store.getSession(sessionId)
-    if (!session) return
-    const agent = agentSource?.agents?.get(session.agentId)
-      ?? (agentSource?.agentConfig?.id === session.agentId ? agentSource.agentConfig : undefined)
-    if (agent && resolveSessionPermissionMode(session, agent) === 'full') {
-      throw Object.assign(new Error('当前会话处于免审批 Full 模式，账号缺少 chat:full_access 权限，请先将权限模式切换为自动访问'), {
+    if (session?.permissionMode === 'full') {
+      throw Object.assign(new Error('当前会话显式设置为完全访问，账号缺少 chat:full_access 权限'), {
         code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
       })
     }
@@ -96,7 +92,7 @@ export function registerSessionInputRoutes(
     const { sessionId } = request.params as { sessionId: string }
     const key = request.headers['idempotency-key']
     if (typeof key !== 'string' || !key.trim()) throw Object.assign(new Error('Idempotency-Key is required'), { code: 'MISSING_IDEMPOTENCY_KEY' })
-    await assertSessionFullAccessAllowed(request, sessionId)
+    await assertExplicitFullAccessAllowed(request, sessionId)
     const { targetInboxId, ...payload } = object(request.body, ['input', 'attachmentIds', 'references', 'commandSpans', 'targetInboxId'])
     const principal = request.authPrincipal
     if (targetInboxId !== undefined) {
@@ -112,7 +108,7 @@ export function registerSessionInputRoutes(
     const { sessionId, inputRef } = request.params as { sessionId: string; inputRef: string }
     const body = object(request.body, ['revision', 'input', 'attachmentIds', 'references', 'commandSpans'])
     const { revision, ...payload } = body
-    await assertSessionFullAccessAllowed(request, sessionId)
+    await assertExplicitFullAccessAllowed(request, sessionId)
     await inputs.edit(sessionId, inputRef, version(revision), parseSessionInputPayload(payload), request.authPrincipal?.userId)
     return { queue: await inputs.snapshot(sessionId, true) }
   })
@@ -126,14 +122,14 @@ export function registerSessionInputRoutes(
     const { sessionId, inputRef } = request.params as { sessionId: string; inputRef: string }
     const body = object(request.body, ['revision', 'runId'])
     if (typeof body.runId !== 'string' || !body.runId) throw invalid()
-    await assertSessionFullAccessAllowed(request, sessionId)
+    await assertExplicitFullAccessAllowed(request, sessionId)
     await inputs.steer(sessionId, inputRef, version(body.revision), body.runId)
     return reply.status(202).send({ queue: await inputs.snapshot(sessionId) })
   })
   app.post('/v1/sessions/:sessionId/inputs/resume', { config: { requiredPermission: 'chat:write' } }, async (request) => {
     const { sessionId } = request.params as { sessionId: string }
     if (request.body !== undefined) object(request.body, [])
-    await assertSessionFullAccessAllowed(request, sessionId)
+    await assertExplicitFullAccessAllowed(request, sessionId)
     await inputs.resumeQueue(sessionId, request.authPrincipal?.userId)
     return { queue: await inputs.snapshot(sessionId, true) }
   })

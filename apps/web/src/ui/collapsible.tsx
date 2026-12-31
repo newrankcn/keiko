@@ -13,7 +13,7 @@ export const CollapsibleContent = React.forwardRef<
   <CollapsiblePrimitive.CollapsibleContent
     ref={ref}
     className={cn(
-      'overflow-hidden data-[state=open]:animate-keiko-collapsible-down data-[state=closed]:animate-keiko-collapsible-up motion-reduce:animate-none',
+      'overflow-hidden data-[state=open]:animate-keiko-collapsible-down data-[state=closed]:animate-keiko-collapsible-up',
       className,
     )}
     {...props}

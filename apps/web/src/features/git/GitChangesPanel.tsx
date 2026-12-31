@@ -13,6 +13,7 @@ import { Badge } from '../../ui/badge.js'
 import { Button } from '../../ui/button.js'
 import { DiffView } from '../../ui/diff-view.js'
 import { IconButton } from '../../ui/icon-button.js'
+import { resolveScrollBehavior } from '../../ui/utils.js'
 import { GitBatchCommitDialog, type BatchGitRepositoryItem } from './GitBatchCommitDialog.js'
 import { GitCommitDialog } from './GitCommitDialog.js'
 
@@ -141,7 +142,7 @@ export function GitChangesPanel({
     })
     setHighlightedRootPath(focusedRootPath)
     const raf = window.requestAnimationFrame(() => {
-      sectionRefs.current.get(focusedRootPath)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      sectionRefs.current.get(focusedRootPath)?.scrollIntoView({ behavior: resolveScrollBehavior('smooth'), block: 'nearest' })
     })
     const timer = window.setTimeout(() => {
       setHighlightedRootPath((current) => (current === focusedRootPath ? null : current))

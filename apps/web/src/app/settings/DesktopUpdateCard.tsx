@@ -21,10 +21,7 @@ const channels: ReadonlyArray<{ value: KeikoUpdateChannel; label: string; descri
   { value: 'alpha', label: 'Alpha 预览版', description: '获取最新开发预览版本。' },
 ]
 
-/**
- * Electron 桌面端专用的应用更新与原生偏好设置卡片。
- * 根据构建签名状态（signed / unsigned）自适应提供“后台下载并重启安装”或“检测版本并打开下载页”。
- */
+/** 桌面应用更新能力来自主进程的候选状态，不用系统证书状态决定是否允许安装。 */
 export function DesktopUpdateCard({ headingId }: { headingId: string }) {
   const bridge = getDesktopBridge()
   const updateState = useDesktopUpdateState()
@@ -49,8 +46,10 @@ export function DesktopUpdateCard({ headingId }: { headingId: string }) {
 
   if (!bridge) return null
 
-  const busy = updateState?.status === 'checking' || updateState?.status === 'downloading'
-  const isSigned = bridge.signingMode === 'signed'
+  const installing = updateState?.status === 'installing'
+  const busy = updateState?.status === 'checking' || updateState?.status === 'downloading' || installing
+  // 允许连接旧版桌面主进程时仍展示其已有更新入口。
+  const installMode = updateState?.installMode ?? (bridge.signingMode === 'signed' ? 'native' : 'manual')
 
   const savePreferences = async (patch: Partial<KeikoDesktopPreferences>, feedback: string) => {
     setSavingPref(true)
@@ -76,7 +75,7 @@ export function DesktopUpdateCard({ headingId }: { headingId: string }) {
           <div className="flex items-center gap-2">
             <h2 id={headingId} className="scroll-mt-4 text-[14px] font-semibold">桌面应用版本与更新</h2>
             <Badge variant="secondary" className="text-[11px]">
-              {bridge.environment === 'development' ? '开发模式' : isSigned ? '自动更新就绪' : '无证书发行'}
+              {bridge.environment === 'development' ? '开发模式' : installMode === 'manual' ? '手动安装' : '支持应用内更新'}
             </Badge>
           </div>
           <Button
@@ -140,7 +139,14 @@ export function DesktopUpdateCard({ headingId }: { headingId: string }) {
             {(updateState.error || error) && (
               <div className="flex items-start gap-2 rounded-md bg-destructive/10 p-3 text-[13px] text-destructive" role="alert">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{error || updateState.error}</span>
+                <div className="min-w-0 space-y-2">
+                  <p className="break-words">{error || updateState.error}</p>
+                  {updateState.error && !busy && !(updateState.status === 'available' && installMode === 'manual') && (
+                    <Button type="button" variant="outline" size="sm" onClick={() => { void bridge.updater.openDownloadPage() }}>
+                      手动下载安装包
+                    </Button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -151,16 +157,20 @@ export function DesktopUpdateCard({ headingId }: { headingId: string }) {
               </div>
             )}
 
-            {(updateState.status === 'available' || updateState.status === 'downloading' || updateState.status === 'downloaded') && (
+            {(updateState.status === 'available' || updateState.status === 'downloading' || updateState.status === 'downloaded' || installing) && (
               <div className="space-y-3 rounded-md border border-border bg-secondary/40 p-4">
-                <div className="flex items-center gap-2 text-[13px] font-medium">
-                  <ArrowUpCircle className="h-4 w-4 text-primary" aria-hidden="true" />
+                <div className="flex items-center gap-2 text-[13px] font-medium" role="status">
+                  {installing
+                    ? <Loader2 className="h-4 w-4 animate-spin text-primary" aria-hidden="true" />
+                    : <ArrowUpCircle className="h-4 w-4 text-primary" aria-hidden="true" />}
                   <span>
-                    {updateState.status === 'downloaded'
-                      ? `新版本 v${updateState.latestVersion ?? ''} 已下载就绪`
-                      : updateState.status === 'downloading'
-                        ? `正在下载 v${updateState.latestVersion ?? ''}（${updateState.progressPercent ?? 0}%）`
-                        : `发现新版本 v${updateState.latestVersion ?? ''}`}
+                    {installing
+                      ? `正在准备安装 v${updateState.latestVersion ?? ''}…`
+                      : updateState.status === 'downloaded'
+                        ? `新版本 v${updateState.latestVersion ?? ''} 已下载就绪`
+                        : updateState.status === 'downloading'
+                          ? `正在下载 v${updateState.latestVersion ?? ''}（${updateState.progressPercent ?? 0}%）`
+                          : `发现新版本 v${updateState.latestVersion ?? ''}`}
                   </span>
                 </div>
                 {updateState.releaseNotes && (
@@ -176,34 +186,24 @@ export function DesktopUpdateCard({ headingId }: { headingId: string }) {
                     />
                   </div>
                 )}
-                <div className="flex flex-wrap gap-2">
-                  {isSigned ? (
-                    updateState.status === 'downloaded' ? (
+                {!installing && (
+                  <div className="flex flex-wrap gap-2">
+                    {installMode === 'manual' ? (
+                      <Button type="button" className="gap-1.5" onClick={() => { void bridge.updater.openDownloadPage() }}>
+                        <ExternalLink className="h-4 w-4" aria-hidden="true" />
+                        手动下载安装包
+                      </Button>
+                    ) : updateState.status === 'downloaded' ? (
                       <Button type="button" onClick={() => { void bridge.updater.quitAndInstall() }}>
-                        重启并安装更新
+                        重启安装
                       </Button>
                     ) : (
-                      <Button
-                        type="button"
-                        className="gap-1.5"
-                        disabled={updateState.status === 'downloading'}
-                        onClick={() => { void bridge.updater.downloadUpdate() }}
-                      >
+                      <Button type="button" className="gap-1.5" disabled={busy} onClick={() => { void bridge.updater.downloadUpdate() }}>
                         <Download className="h-4 w-4" aria-hidden="true" />
-                        {updateState.status === 'downloading' ? '下载中…' : '后台下载更新'}
+                        {updateState.status === 'downloading' ? '下载中…' : '下载更新'}
                       </Button>
-                    )
-                  ) : (
-                    <Button type="button" className="gap-1.5" onClick={() => { void bridge.updater.openDownloadPage() }}>
-                      <ExternalLink className="h-4 w-4" aria-hidden="true" />
-                      前往下载新版安装包
-                    </Button>
-                  )}
-                </div>
-                {!isSigned && (
-                  <p className="text-[12px] text-muted-foreground">
-                    当前为无证书构建版，请下载对应平台的新版安装包直接覆盖安装，原有 ~/.keiko 业务数据会自动保留。
-                  </p>
+                    )}
+                  </div>
                 )}
               </div>
             )}

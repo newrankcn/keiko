@@ -4,8 +4,13 @@ import type { ModelRequestFinishedEventData } from '../domain/event.js'
 import type { RunAccessControl } from './access-policy.js'
 import type { PlanImplementationTarget } from '../domain/planning.js'
 
+/** 可信聊天宿主的准入约束；为 false 时禁止会话显式覆盖为 Full，不限制智能体默认值。 */
+export interface RunAdmissionOptions {
+  allowExplicitFullAccess?: boolean
+}
+
 /** 创建并启动一次 Run 所需的稳定输入。 */
-export interface StartRunInput {
+export interface StartRunInput extends RunAdmissionOptions {
   sessionId: string
   /** 仅可信宿主预分配的稳定 Run ID（如自动化跨库崩溃防重）；HTTP 客户端不接受此字段。 */
   runId?: string
@@ -20,7 +25,7 @@ export interface StartRunInput {
   input: string
   /** 仅可信宿主通过方案实施入口提供；有目标时原文为空且不能携带聊天载荷。 */
   planImplementation?: PlanImplementationTarget
-  /** 显式为 false 时，仅允许以 Auto 准入；宿主用于防止 Full 权限在配置准备期间变化。 */
+  /** 自动化入口校验有效模式；显式为 false 时，只允许以 Auto 准入。 */
   allowFullAccess?: boolean
   /** 仅真实登录的独立输出直发入口提供；写入时复核当前权限，不持久化为 Run 来源。 */
   automationFollowupOperatorId?: string
@@ -119,9 +124,9 @@ export interface TaskRuntime {
   /** 原子创建 Run 并在后台启动 Pi AgentSession；同键并发合并，本地直发回执跨进程防重。 */
   start(input: StartRunInput): Promise<RunHandle>
   /** 仅用户显式操作可重开最后一个 Run；旧执行器未退出时拒绝，重试按操作键幂等。 */
-  reopen(runId: string, input: ReopenRunInput): Promise<RunHandle>
-  /** 从安全检查点接管 Run，并按当前 Agent 访问模式重判尚未执行的操作。 */
-  resume(runId: string): Promise<RunHandle>
+  reopen(runId: string, input: ReopenRunInput, admission?: RunAdmissionOptions): Promise<RunHandle>
+  /** 从安全检查点接管 Run，并按当前会话与 Agent 的权限重判尚未执行的操作。 */
+  resume(runId: string, admission?: RunAdmissionOptions): Promise<RunHandle>
   /** 等待当前执行段及在途工具物理收口；无活跃执行器时立即返回，不改变 Run 状态。 */
   waitForExecution(runId: string): Promise<void>
   /** 持久化取消原因并中止 Pi AgentSession；不保证物理执行已退出。 */

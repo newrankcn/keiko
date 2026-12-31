@@ -31,18 +31,11 @@ pnpm release:desktop --target darwin-arm64
 pnpm release:desktop --target win32-x64
 ```
 
-输出位于 `release/desktop/<version>/<target>/`（含 `.dmg`、`.zip`、`-setup.exe`、`.blockmap`、`latest-mac.yml` / `latest.yml` 与 `SHA256SUMS`）。
+产物位于 `release/desktop/<version>/<target>/`。macOS 使用 DMG 首装，Windows 使用 NSIS 安装器；签名方式与对应更新产物见[构建与发布](../../docs/build-and-release.md#独立桌面打包)。
 
-### 无证书发布与后续接入正式证书
+## 应用内更新
 
-1. **当前阶段（无证书，零配置）**：
-   - 无需配置任何证书 Secret，GitHub Actions（`.github/workflows/release.yml`）会自动构建 macOS ad-hoc 签名 DMG/ZIP 与 Windows 未签名 NSIS 安装器并上传到 GitHub Releases。
-   - 首次打开如遇系统拦截：
-     - **macOS**：拖入“应用程序”后执行一次 `xattr -cr /Applications/Keiko.app`（或在“系统设置 → 隐私与安全性”点“仍要打开”）。
-     - **Windows**：SmartScreen 提示点击“更多信息 → 仍要运行”。
-   - 应用内更新器识别 `signingMode = 'unsigned'`，仍会自动检测新版本与展示发布说明，点击更新引导打开新版下载页供用户覆盖安装（业务数据 `~/.keiko` 自动保留）。
-2. **后续接入正式证书（零代码改动、无需自建服务）**：
-   - 将证书文件（`.p12` / `.pfx`）转为 Base64 纯文本，填入 GitHub 仓库的 **Settings → Secrets and variables → Actions**：
-     - macOS：`MAC_CSC_LINK`、`MAC_CSC_KEY_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`
-     - Windows：`WIN_CSC_LINK`、`WIN_CSC_KEY_PASSWORD`
-   - 填入后下一次发版自动切换为 `signingMode = 'signed'`，启用正式签名、Apple 公证以及 `electron-updater` 后台差分下载与一键重启安装。
+- **无正式系统证书也可更新**：发版配置独立更新密钥后，macOS Apple Silicon 和 Windows x64 的安装包内置更新公钥。在设置或托盘依次选择「检查更新 → 下载更新 → 重启安装」。下载时可继续使用；确认重启后，等待受管 Gateway 正常退出才交接安装。只更新 App 和随附服务，不停止外部 Gateway，不搬迁业务数据或桌面偏好。
+- **旧版需手动覆盖一次**：已经安装的无证书旧版不包含新更新器。先从官方发布源下载并覆盖首个带公钥的版本；下一正常版本可用时，可以用现有发布源在手边的平台逐步人工验证。配套平台实际升级尚未验收。
+- **不满足条件时手动安装**：例如未配置更新公钥、安装目录不可写、从 DMG 直接运行或 Windows 非当前用户安装。验签失败不会执行安装；如安装失败，可重试或用发布页的同版安装包修复。更新签名不替代 macOS 公证或 Windows Authenticode，不改变 Gatekeeper／SmartScreen 的系统限制。
+- **正式签名版**：继续走 `electron-updater` 和平台代码签名验证，不回退到无证书安装路径。

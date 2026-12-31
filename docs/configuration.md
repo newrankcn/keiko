@@ -4,19 +4,17 @@
 
 发布版本统一维护在根 `package.json` 的 `version` 字段，由维护者通过 `pnpm version:set <完整版本>` 同步写入根清单与六个业务包（或修改根 `package.json` 后执行 `pnpm version:sync` 同步六个业务包）。`pnpm build` 默认读取根 `package.json` 版本生成业务归档；`release:desktop` 的应用版本和 `release:notes` 的标签版本读取同一来源，均校验六包一致，不再传版本参数或回写清单。`pnpm run deploy` 要求代码版本与冻结构建记录一致；服务装配及 OSS 导出继续使用固定记录版本。只编译工作区源码改用 `pnpm build:source`。该规则下次执行命令时生效，不新增 `keiko.json` 字段，无需重启 Gateway。
 
-桌面打包默认自动补齐所选目标的完整服务包：先完成通用业务构建或转交 `.keiko-release/` 固定输入，再执行 `release:desktop`。当前应用版本必须与固定业务记录版本一致，版本不符时须先执行 `pnpm build`，不能只改包版本后复用旧业务归档。目标记录或必要文件缺失时自动装配，已有完整目标校验后复用；嵌入前还核对 `__desktop-console`、浏览器授权路由及其服务端注册入口，缺少时要求重新业务构建。`pnpm build:source` 不刷新固定发行归档。该行为无需新增配置字段，在下次桌面打包时生效，不影响 Gateway 重启边界。
+桌面打包默认自动补齐所选目标的完整服务包：先完成通用业务构建或转交 `.keiko-release/` 固定输入，再执行 `release:desktop`。当前应用版本必须与固定业务记录版本一致，版本不符时须先执行 `pnpm build`，不能只改包版本后复用旧业务归档。目标记录或必要文件缺失时自动装配，已有完整目标校验后复用；嵌入前核对固定服务归档、依赖快照和包内文件清单。`pnpm build:source` 不刷新固定发行归档。该行为无需新增配置字段，在下次桌面打包时生效，不影响 Gateway 重启边界。
 
 Windows 服务启动器按所选架构预检工具链，优先复用既有 VS 环境或通过 `vswhere` 定位已装的 MSVC C++ 工具和标准头文件；仅在子进程调用 `vcvarsall.bat`，不修改系统 PATH。MSVC 显式启用 UTF-8，避免中文注释在系统代码页 936 下报错。缺少完整 MSVC 时回退 PATH 中的 LLVM，Linux/macOS 交叉装配仍使用 LLVM。此规则适用于 `release:service`、桌面自动补齐服务目标及旧原生手工入口，下次打包生效，无需修改 `keiko.json`、重做业务构建或重启 Gateway；尚未实际打包验收。
 
-Windows 桌面 SDK 由源码 `apps/desktop/windows/global.json` 选择，以首个 10.0 正式版 SDK `10.0.100` 为最低基线，`latestMajor` 选择已安装且不低于该基线的最高正式版 SDK，允许跨主/次版本（例如 11.x），不接受预览版。补齐服务包前先在工程目录执行 `dotnet --version` 预检，实际发布读取源码快照中相同的配置；工程目标仍为 `net10.0-windows`，自包含交付运行时仍独立固定为 10.0.0。不修改系统环境，无需重新安装精确的 10.0.100 SDK；下次桌面打包生效，无需重做业务构建或重启 Gateway。SDK 选择已做只读预检，实际桌面打包仍待验收。
-
-桌面目标每次重新打包，允许来源、随附服务、宿主和签名身份变化后覆盖同版本本地产物，并一起替换对应渠道；不再读写 `.keiko-release/desktop-identities/<应用版本>.json`，旧文件无需清理。该规则无需配置开关，下次桌面打包生效；仍核验实际服务输入、签名与产物完整性，其他版本及未选择目标保留。
+当前桌面使用 Electron 打包，不再读取 Windows `.NET` SDK 配置；Windows 安装包使用 NSIS。桌面可以重新打包同版本本地产物，但公开发行后，任何内容变动的同版本桌面更新包都不得覆盖。未选择的本地目标保留；不读写 `.keiko-release/desktop-identities/<应用版本>.json`。
 
 构建与 npm 发布的依赖源由 `pnpm config get registry` 解析当前目录的有效配置，沿用 pnpm 对环境变量、项目/用户/全局配置及默认源的处理；项目根 `.npmrc` 可缺省。认证由 pnpm 使用，构建记录和冻结生产输入仅保存不含凭据的 registry 地址，发布时要求有效源与构建记录一致。配置在每次构建或发布时读取，不新增 `keiko.json` 字段，也无需重启 Gateway。
 
 本地服务构建允许同版本重新生成和替换所选目标，不再读写 `.keiko-release/identities/<版本>.json`；摘要仍用于当前构建输入和产物完整性核对。业务构建输入变化后不沿用旧服务目标记录，未选择的本地产物目录保留。装配脚本或 Node/rg 定义变化不要求重做业务构建，`release:service` 使用当前定义，历史运行环境与装配器摘要仅供溯源。此规则无需配置开关，下一次构建、装配或导出生效，不影响 Gateway 重启边界；npm 发布仍拒绝同版本不同内容。
 
-安装分发与运行归属调整见[统一 npm 分发与桌面启动应用规格](./specs/npm-distribution-and-desktop-launcher.md)。服务入口生命周期、通用 npm 六包构建、完整服务包装配、安装/更新及桌面私有子进程入口已接入源码，尚未完成运行验收；npm 归档与格式 5 构建记录保存在 `.keiko-release/`，完整服务包和渠道清单输出到 `release/`。新版通用安装器和服务事务更新已接源码；原生桌面宿主与启动配置读取已接源码；下面配置随包含这些修改的完整桌面包生效，尚未运行验收。
+安装分发与运行归属调整见[统一 npm 分发与桌面启动应用规格](./specs/npm-distribution-and-desktop-launcher.md)。服务入口生命周期、通用 npm 六包构建、完整服务包装配、安装/更新及桌面私有子进程入口已接入源码，尚未完成运行验收；npm 归档与格式 5 构建记录保存在 `.keiko-release/`，完整服务包和渠道清单输出到 `release/`。新版通用安装器和服务事务更新已接源码；桌面运行环境与偏好以本文的 Electron 桌面说明为准。
 
 完整服务包不增加 `keiko.json` 字段。运行时从固定相对位置读取程序目录中的 `keiko-service.json`，校验目标平台、随附 Node 版本/路径、业务版本、文件内容/大小/权限与依赖快照；校验发生在业务数据库打开前。随附 `rg` 的绝对路径固定为 `KEIKO_RG_PATH`，忽略外部同名覆盖；缺失或损坏时要求修复完整安装，不回退 PATH 或在线补装。子进程 PATH 依次使用随附 Node 目录、包内 bin 和原环境中的绝对目录，保序去重；npm/npx 包内入口也调用随附 Node。
 
@@ -34,7 +32,7 @@ Windows 桌面 SDK 由源码 `apps/desktop/windows/global.json` 选择，以首�
 
 完整卸载使用 `keiko uninstall`，与只注销服务的 `keiko gateway uninstall` 分开；不增加 `keiko.json` 字段或数据库变更。程序根 `service-uninstall.json` 引用外部私有恢复记录，受理后阻止新的安装、更新、启动及业务写入。卸载协调目录位于 Linux `~/.cache/keiko`、macOS `~/Library/Caches/Keiko`、Windows `%LOCALAPPDATA%/Keiko/Cache` 下的 `service-uninstall/runtime/update-runner/<operationId>/`，必须与程序根和业务数据根分离。`operation.json` 保存原安装、调用方和协调器指纹、注销与清理阶段，以及固定程序文件清单。新操作保存受管版本文件的路径和大小，控制文件与历史卸载记录使用摘要。部分清理后仍按原清单恢复。原终端完成服务注销和必要提权，独立系统任务等原 CLI 退出并核对引用后清理；无用户 bus 的 Linux 可提权创建一次性系统任务，以原账号执行。返回受理不表示删除完成，最终读取外部结果；失败按返回的包装器命令恢复。成功清理协调器副本，保留日志、记录及包装器；用户数据、外部目录和外部工具不在删除范围。该卸载链仅接入源码，尚未运行验收。
 
-安装锁的 `owner.json` 以进程指纹及每次持有的 UUID `claimId` 绑定归属，子命令记录须匹配同一次持有。旧记录允许缺省 `claimId`，但无效标识、未知指纹版本及损坏记录不能自动回收。接管死协调器的锁时，先创建同根 `.service-operation-reclaim.lock/`，再重读旧归属并确认子命令退出，避免两个恢复器误删彼此的新锁。恢复保护本身异常残留时停止自动接管；须核对两份 owner、原事务、系统任务与所有登记进程后人工处理，不能仅因某个 PID 消失就删除保护。桌面更新在应用独立状态根复用相同规则，不增加业务配置字段。
+安装锁的 `owner.json` 以进程指纹及每次持有的 UUID `claimId` 绑定归属，子命令记录须匹配同一次持有。旧记录允许缺省 `claimId`，但无效标识、未知指纹版本及损坏记录不能自动回收。接管死协调器的锁时，先创建同根 `.service-operation-reclaim.lock/`，再重读旧归属并确认子命令退出，避免两个恢复器误删彼此的新锁。恢复保护本身异常残留时停止自动接管；须核对两份 owner、原事务、系统任务与所有登记进程后人工处理，不能仅因某个 PID 消失就删除保护。Electron 桌面更新不使用本段的服务事务锁或恢复脚本，也不新增业务配置字段。
 
 Unix 资源预检/解压的子命令额外保存 `processGroupId`。根进程退出不能替代进程组退出；组仍存在或查询权限未知时，保留登记、候选/证书/工具暂存目录及安装锁。超时且根已退出时不再向可能复用的组号发信号，只停止等待其输出并报告未收口；只有确认组为空后才允许清理或接管。普通 npm 资源准备失败同样保留 `.prepare.lock` 与暂存文件，不能直接删锁重试。
 
@@ -44,7 +42,9 @@ Unix 资源预检/解压的子命令额外保存 `processGroupId`。根进程退
 
 桌面模式强制本机回环监听（拒绝 `gateway.bind = 0.0.0.0`），移除 `HOST`/`PORT`/`DB_PATH`/`NODE_OPTIONS`/`ELECTRON_RUN_AS_NODE` 等外部覆盖项；启动、取消、优雅停机重试与主进程异常退出（`stdin` EOF）共用 `GatewayLifecycle`。主窗口直接沙箱加载本机回环 Gateway 控制台，沿用账号初始化（`/setup`）与持久化用户 JWT 认证，不再签发 `#keiko_pair` 或向产品界面暴露长期 Token。同数据目录已有运行中的外部本机 Gateway 时，桌面端提示连接外部服务且退出桌面不停止外部进程。
 
-桌面客户端自身的界面偏好（关闭窗口默认销毁渲染页并托盘保活或直接退出、开机自启、全局唤起快捷键、更新源/通道、窗口位置、网络代理与消息通知偏好 `notifications`）保存在 Electron `userData` 下的 `desktop-settings.json`（不修改 `keiko.json`）；包含用户名密码的代理地址通过 Electron `safeStorage`（macOS Keychain / Windows DPAPI）加密落盘。`notifications` 包含总开关 `enabled`（默认 `true`）、前台触发策略 `triggerPolicy`（`background_or_other_session` / `background_only` / `always`，默认 `background_or_other_session`）、提示音 `soundEnabled`（默认 `true`）、内容预览 `showPreview`（默认 `true`）及 5 类事件子开关（`approvalRequested`、`questionRequested`、`runCompleted`、`runFailed`、`runInterrupted`，默认全开），修改后立即生效并在桌面关闭主窗口进托盘保活后由主进程直接读取用于后台原生通知。Web 浏览器端的同类通知偏好按 Gateway `instanceId` 独立保存在本机 `localStorage`（`keiko.notifications.preferences.v1`），均不随账号跨设备同步。桌面应用打包、无证书发布说明及后续 GitHub Secrets 正式签名配置见 [独立桌面打包](./build-and-release.md#独立桌面打包) 与 [apps/desktop/README.md](../apps/desktop/README.md)。
+桌面客户端自身的界面偏好（关闭窗口默认销毁渲染页并托盘保活或直接退出、开机自启、全局唤起快捷键、更新源/通道、窗口位置、网络代理与消息通知偏好 `notifications`）保存在 Electron `userData` 下的 `desktop-settings.json`（不修改 `keiko.json`）；包含用户名密码的代理地址通过 Electron `safeStorage`（macOS Keychain / Windows DPAPI）加密落盘。`notifications` 包含总开关 `enabled`（默认 `true`）、前台触发策略 `triggerPolicy`（`background_or_other_session` / `background_only` / `always`，默认 `background_or_other_session`）、提示音 `soundEnabled`（默认 `true`）、内容预览 `showPreview`（默认 `true`）及 5 类事件子开关（`approvalRequested`、`questionRequested`、`runCompleted`、`runFailed`、`runInterrupted`，默认全开），修改后立即生效并在桌面关闭主窗口进托盘保活后由主进程直接读取用于后台原生通知。Web 浏览器端的同类通知偏好按 Gateway `instanceId` 独立保存在本机 `localStorage`（`keiko.notifications.preferences.v1`），均不随账号跨设备同步。桌面应用打包与系统签名配置见 [独立桌面打包](./build-and-release.md#独立桌面打包) 与 [apps/desktop/README.md](../apps/desktop/README.md)。
+
+桌面独立更新信任的公钥来自构建时的 `KEIKO_DESKTOP_UPDATE_PUBLIC_KEY`（Ed25519 SPKI PEM）；已安装客户端不从环境、偏好或更新源加载新公钥。`KEIKO_DESKTOP_UPDATE_PRIVATE_KEY` 仅供流水线签名，不能放进任何客户端配置。公钥变更只在重新打包并安装后生效。用户侧沿用「更新源／通道」设置（常规构建默认 GitHub Releases／稳定版，预发布包默认其自身通道），变更不需重启，但会丢弃未交接的候选。暂存更新包位于 Electron `userData/desktop-updates/`，macOS 另在安装位置所在卷暂存应用副本；不写业务数据根。未配置独立密钥且没有正式签名时，只提示手动安装。
 
 如果当前文件只有下面内容：
 
@@ -58,7 +58,7 @@ Unix 资源预检/解压的子命令额外保存 `processGroupId`。根进程退
 
 宿主 JSON 配置文件统一以 `version: 1` 作为首版格式号，包括 `keiko.json`、`mcp.json`、`config/model-credentials.json`、`config/channel-credentials.json`、`config/update.json` 和自动维护的 `config/gateway-identity.json`。MCP 使用当前扁平结构，不接受 `version: 2`，也不自动转换旧文件。扩展自行声明的 `configVersion` 由对应扩展的 Schema 决定。
 
-仅有 `version` 时，Gateway 会创建 ID 为 `main` 的默认 Agent，但不会得到可调用的外部模型；正常 Gateway 使用需要配置 modelProviders，并按供应商要求提供独立模型凭据，或由嵌入式宿主注入模型目录。
+仅有 `version` 时，Gateway 会创建 ID 为 `main` 的默认 Agent，不自动绑定外部模型。可通过 `modelProviders` 配置普通提供商和独立凭据、在交互会话中选择已授权的 Orca 套餐模型，或由嵌入式宿主注入模型目录。
 
 Run 不再持久化整份配置快照。每次新建或恢复执行时，从当前 Session、Agent、模型、项目、MCP、Skill 及源文档装配内存配置；同一次执行期间保持模型、目录、资源与工具集合不变，会话权限可在运行中显式切换。Session 保存模型、思考等级和可空工作目录路径，Run 保存状态和预算进度，编辑与继续复用同一 Run，原始输入保存在所属 Agent SQLite 的 Pi Entry、由创建事件引用，执行来源从 Session 与渠道入站关联派生；不设置 Run 总时限，未知副作用不自动重放。
 
@@ -164,6 +164,7 @@ Gateway 安装、启动和重启会在变更服务或切换原生版本前校验
 | Agent 目录 `USER.md`、`IDENTITY.md`、`SOUL.md`、`AGENTS.md` 和记忆 Markdown | 否 | 每次新建和恢复执行读取；幂等重试只返回原 Run。 |
 | Skill 源文件（含内置指南正文） | 否 | 每次新建和恢复执行重新发现并在内存中引用当前 Bundle。 |
 | `modelProviders` 和模型凭据 | 否 | 后续新建或恢复执行读取当前配置；已开始的请求和 Pi 会话不原地替换。 |
+| Orca Token Plan 授权、换号或解除授权 | 否 | 按实例生效；后续执行从当前授权的本地目录选路，正在执行的请求不切换账号。 |
 | 通过 `POST /v1/agents/:agentId` 保存名称、模型、默认目录和访问模式 | 否 | 全部校验通过后原子保存对应 agents[] 并同步运行时；名称随查询可见，其余供后续新 Run 使用，访问模式也供后续恢复接管使用。 |
 | 通过 `POST /v1/agents` 或 `DELETE /v1/agents/:agentId` 增删智能体 | 否 | 创建先准备目录、档案和数据库，保存后立即可选；删除需预览确认，同步清理专属数据，忙碌目标拒绝，受影响账号停用。 |
 | 通过 `PUT /v1/agents/:agentId/model` 分配模型 | 否 | 同时保存配置和更新运行时默认绑定，后续未指定模型的新 Run 生效。 |
@@ -568,6 +569,20 @@ chmod 600 ~/.keiko/config/model-credentials.json
 
 未配置 Agent 模型且没有可继承的默认模型时，Gateway 仍可启动，包括已声明 `agents` 的情况；运行时和 Agent 查询响应以 `modelId: ""` 表示尚未绑定，不生成 `default-model` 占位 ID，也不回写该空值。显式配置的非空模型 ID 仍须存在且已启用，否则启动返回 `SETTINGS_INVALID`。发起任务时，若会话与 Agent 均未选择可用模型，返回 `MODEL_NOT_FOUND`；可先启动服务，再通过页面或管理 API 完成模型绑定。源码修复需更新产物并重启 Gateway 后生效。
 
+### Orca Token Plan
+
+在「设置 → 提供商管理 → Orca Token Plan」授权后，本实例有对话权限的成员可在消息框按套餐选模，调用扣除授权人的个人积分。套餐目录不写入 `modelProviders`，不能用作 Agent 默认模型。
+
+- **模型 ID**：每个套餐对应一个虚拟提供商 `orca-<packageId>`。会话和设备偏好沿用 `providerId/modelId`，如 `orca-pkg00001/vendor/model-x`。只拆第一个 `/`，上游模型名仍为 `vendor/model-x`。管理接口禁止新建 ID 匹配 `^orca-[0-9a-z]{8}$` 的自定义提供商，其他 `orca-` 前缀的 ID 仍可用。启动时已有的同名自定义提供商优先，即使停用也不改用套餐计费。
+- **换号**：模型 ID 不含授权代次。重新授权或切换账号后，已有会话和排队消息在新账号仍拥有同一套餐和模型时沿用原选择，后续调用扣新授权人的积分。权益缺失时提示重选，不自动切换套餐。新凭据有效并保存后才停用旧授权、异步重试撤销；旧执行器不能借用新授权发起后续请求。
+- **查看额度**：授权或换号成功后同步一次；之后仅在进入 Orca 详情查看额度或点击「刷新」时向 Orca 查询积分、套餐和模型。所有套餐共用同一份余额，显示上次同步时间。刷新失败时保留同一授权下的已有目录；成功返回空列表或明确停用的项目会移除。
+- **对话**：进入工作台和打开选模菜单只读取 Gateway 本地目录。发送消息、工具续轮、压缩、窗口获焦和重启都不主动查询额度；余额和套餐到期时间仅供参考，实际可用性由 Orca 在模型请求时判断。积分不足或模型不可用不会触发后台刷新、重试或自动换模。
+- **凭据**：每个实例只使用 `<dataRoot>/data/orca-token-plan/authorization.json`，由 Gateway 私有管理，不写入 `keiko.json`、普通 API Key 文件、SQLite 或业务备份。正式和开发环境默认分别使用 `~/.keiko` 和 `~/.keiko-dev`；指定相同数据根即沿用同一实例的授权，不另建环境子目录或保存 `environment` 字段。Token 临近过期时随实际请求按需续期，不刷新额度。
+- **推理强度**：消息框只显示 Orca 套餐目录声明的已知档位。优先默认选「中」，否则选最低的可用档位；没有声明时不启用推理控制。旧目录没有档位时可到 Orca 详情刷新；如果已保存的档位不再支持，请重新选择。
+- **本地目录**：同目录的 `catalog.json` 只缓存脱敏的套餐、模型路由和推理档位声明、同步时间及授权绑定信息，不保存积分、Token 或完整上游响应，不随业务备份导出。重启后校验绑定再使用；换号和解除授权时清除并隔离旧目录。没有可用目录时请进入 Orca 详情刷新，不能凭模型名猜测协议。
+
+正式版、开发版和测试版共用 Gateway 内置的 Orca 公开 `client_id`（`7q07JfCEp2QGp74hsZa55HLVmPeJY3be`），不支持通过构建参数、环境变量或 `keiko.json` 覆盖。Keiko 使用设备授权：打开 Orca 验证页，核对或输入 Keiko 显示的用户码，登录并确认；确认后 Gateway 后台完成授权。不用登记回调地址、修改 `gateway.publicUrl`、统一实例挂载路径或暴露公网回调。升级不会清除本地的旧授权记录。旧授权绑定不同 `client_id` 时，Keiko 会提示重新授权，不用新客户端续期旧 Token。
+
 ### Claude 配置与使用
 
 在“设置 → 模型供应商”新增提供商，调用协议选择 `Anthropic Messages (Claude)`，官方 Base URL 为 `https://api.anthropic.com`，填写 Anthropic API Key。切换协议时，界面会替换官方默认地址，已填写的自定义代理地址保留。
@@ -768,7 +783,9 @@ Project 与项目会话已接入源码，管理入口及会话归属规则见[Pr
 
 输入区支持 `@` 引用文件或目录，候选以当前选择的工作目录为起点，按当前会话权限偏好或 Agent 默认的 Auto / Full 模式校验目录资源边界。空搜索列出直属条目，输入名称后在当前浏览目录下有界搜索，可进入子目录缩小范围；不使用工作目录时需先选择目录。候选接口不读取正文，不跟随符号链接，默认跳过 `.git`、`node_modules`、`dist`、`build`、`coverage`、`.next`、`.nuxt`、`.cache`、`.turbo`；单次最多返回 80 项、扫描 5000 条目和 200 个目录，耗时预算 1500ms。以上为宿主固定限制，无新增配置字段或持久化位置。选择后将带引号的绝对路径作为普通文本随本次消息发送，目录保留末尾分隔符；不自动上传或读取内容，不改变 Run 的工具授权。切换会话、Agent、工作目录或访问模式后关闭旧候选，过期请求不回填。
 
-Desktop 输入区的权限策略可选择“跟随智能体”“自动访问（auto）”或“完全访问（full）”。已有会话通过 `POST /v1/sessions/:sessionId` 保存 `permissionMode`，草稿随 `POST /v1/sessions` 提交；值为 null 时按当前 Agent 的 `accessMode` 解析。偏好保存在 Agent SQLite 的 `sessions.permission_mode`，不改写 `keiko.json`。纯权限更新允许在任务运行、等待审批、等待回答、准备执行或存在待处理输入时提交，只作用于当前会话；与模型、目录或工作模式混合提交时，整次请求仍遵守这些字段的空闲限制。过期会话和非当前主会话仍拒绝修改。智能体管理页面及原 Agent 接口继续修改默认模式，不主动替换已接管执行的权限。文件引用、Git 状态、技能及文件预览使用同一会话权限，草稿使用即将保存的偏好。保存失败保留原选择；更新相关产物并重启 Gateway、刷新 Web 后具备此能力，此后的会话权限切换无需重启。
+Desktop/Web 输入区只选择智能体，不提供会话权限切换。新建普通对话不写 `permissionMode` 覆盖，直接继承所选智能体的 `accessMode`，不会因聊天账号没有 `chat:full_access` 而降级或拒绝。智能体按钮用中性灰和红色分别表示自动访问和完全访问，运行中优先显示实际权限；沙盒只提示可用 MCP 的审批状态。智能体默认值在「设置 → 智能体管理 → 访问模式」修改，影响继承此配置的后续新任务和恢复接管，不改变已接管任务的权限。颜色仅用于显示；文件引用、Git、技能和文件预览等直接操作仍受各入口的账号权限及路径约束。
+
+旧会话已保存的权限覆盖不迁移。`POST /v1/sessions/:sessionId` 仍支持更新 `permissionMode`，null 应用当前智能体默认值；主动指定 Full、通过更新恢复到 Full，以及普通聊天操作显式 Full 会话的授权规则见 [RBAC](./reference/http/rbac.md#3-原子权限点目录21-项)。偏好保存在现有的 Agent SQLite `sessions.permission_mode`，不改写 `keiko.json`。纯权限更新允许在任务运行、等待审批、等待回答、准备执行或存在待处理输入时提交，只作用于当前会话；与模型、目录或工作模式混合提交时，整次请求仍遵守这些字段的空闲限制。过期会话和非当前主会话仍拒绝修改。
 
 保存成功后，当前 Run 尚未进入执行边界的工具立即按新权限处理，不重启 Run 或打断模型生成。执行边界是 `running` 工具意图成功落库；已经准入的文件操作、Shell 或 MCP 调用持有原授权快照直到退出，切换不能撤销已发生的操作或收回已启动进程的权限。模型、目录、资源集合和已加载上下文保持本次装配结果。降级 Auto 前核对当前执行目录和附加目录，进入宿主敏感目录时拒绝整次切换，不静默保留 Full。权限状态与修订号驻留内存，工具准入读取内存而非逐次查询数据库；会话偏好、权限变更及审批取代同事务保存，提交后在同一会话门禁内发布内存状态。准备入口和执行器共享该状态，准备期间变更在最终准入重判，必要时重新装配。空闲会话不常驻缓存；最后一个权限更新、准备请求和执行器释放引用后移除状态，执行器须等待全部在途物理调用退出，实际内存回收由 JavaScript GC 完成。
 

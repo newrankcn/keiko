@@ -1,6 +1,6 @@
 import Fastify from 'fastify'
 import { describe, expect, it, vi } from 'vitest'
-import { buildChannelSessionKey, buildKeikoSessionKey, DEFAULT_AGENT_LIMITS, type Session, type SessionPlanPort, type SessionStore, type TaskRuntime } from '@keiko/protocol'
+import { buildChannelSessionKey, buildKeikoSessionKey, DEFAULT_AGENT_LIMITS, type AccessMode, type Session, type SessionPlanPort, type SessionStore, type TaskRuntime } from '@keiko/protocol'
 import { getGatewayHttpError, type ImplementSessionPlanResponse } from '@keiko/protocol/gateway'
 import { registerGatewayResponses } from '../src/transport/http/response.js'
 import { registerRunRoutes } from '../src/transport/http/routes/runs.js'
@@ -13,7 +13,7 @@ const local: Session = { id, agentId: 'main', projectId: null, sessionKey: build
   mode: 'plan', revision: '4', status: 'active', createdAt: '2026-01-01T00:00:00.000Z' }
 const handle = { runId: 'run_1', sessionId: id, status: 'pending' as const }
 
-function setup(session = local) {
+function setup(session = local, accessMode: AccessMode = 'auto') {
   const app = Fastify()
   const registeredPermission = vi.fn()
   app.addHook('onRoute', (route) => {
@@ -27,7 +27,7 @@ function setup(session = local) {
     store: { getSession: readSession, assertSessionUsable: vi.fn(async () => undefined) } as unknown as SessionStore,
     runtime: { start } as unknown as TaskRuntime,
     plans: planService,
-    agentConfig: { id: 'main', modelId: 'test/model', accessMode: 'auto', limits: DEFAULT_AGENT_LIMITS },
+    agentConfig: { id: 'main', modelId: 'test/model', accessMode, limits: DEFAULT_AGENT_LIMITS },
   })
   const post = (payload: Record<string, unknown> = { expectedRevision }, headers: Record<string, string> = { 'idempotency-key': 'once' }) =>
     app.inject({ method: 'POST', url, payload, headers })
@@ -35,8 +35,8 @@ function setup(session = local) {
 }
 
 describe('方案实施 HTTP 入口', () => {
-  it('委托 Runtime 固化执行目标，不传聊天正文；返回当前会话模式和 Run 句柄', async () => {
-    const { app, post, readSession, start, registeredPermission } = setup()
+  it.each(['auto', 'full'] as const)('继承 %s 时可委托 Runtime 固化执行目标，不传聊天正文', async (accessMode) => {
+    const { app, post, readSession, start, registeredPermission } = setup(local, accessMode)
     try {
       expect(registeredPermission).toHaveBeenCalledExactlyOnceWith('chat:write')
       const normal: Session = { ...local, mode: 'normal', revision: '5' }
@@ -46,7 +46,7 @@ describe('方案实施 HTTP 入口', () => {
       expect(response.json<{ data: ImplementSessionPlanResponse }>().data).toEqual({ run: handle, session: normal })
       expect(start).toHaveBeenCalledExactlyOnceWith({ sessionId: id, input: '', planImplementation: { planId, revision: expectedRevision },
         execution: { version: 1, origin: { kind: 'local' }, runtimeKey: local.sessionKey, baseSessionKey: local.sessionKey },
-        idempotencyKey: 'once', allowFullAccess: false })
+        idempotencyKey: 'once', allowExplicitFullAccess: false })
     } finally { await app.close() }
   })
 

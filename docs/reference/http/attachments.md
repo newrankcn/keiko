@@ -5,7 +5,7 @@
 - Gateway 声明 `chat-attachments` 后，Desktop/Web 本地普通和项目会话可选择、拖入或粘贴实际文件，首条消息、普通模式和计划模式均可只发附件。只声明 `chat-images` 的旧 Gateway 仅使用原图片入口；文件或新版 `/plan` 附件任务须升级，不能过滤掉文件后发送。
 - Gateway 声明 `sandbox-chat-attachments` 后，本地沙盒也可从输入框添加图片和文件，使用相同的新版准入。两种模式都在点发送时才创建会话和上传，支持只发附件。不支持沙盒消息附件的旧 Gateway 提示升级，不自动改用独立上传或宿主执行。
 - 新版 PDF、Excel 上传仅供 Desktop/Web 本地会话。渠道入站和渠道 Web 续聊仍只支持已有文字与图片；自动化和扩展不扩大现有附件权限。
-- 所有端点沿用 Bearer、Origin、就绪和会话门禁；上传需要 `chat:write`，投递或编辑 Full 会话还需 `chat:full_access`。扩展使用[类型化 API](../../extensions/api/conversations.md#计划与附件)，不自行拼接路由。
+- 所有端点沿用 Bearer、Origin、就绪和会话门禁；上传需要 `chat:write`。投递或编辑遵循[普通聊天准入](./runs.md)：仅会话显式设置为 Full 时额外要求 `chat:full_access`，继承 Full 默认值不需要。扩展使用[类型化 API](../../extensions/api/conversations.md#计划与附件)，不自行拼接路由。
 
 ## 读取限制
 

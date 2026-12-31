@@ -1,239 +1,298 @@
-import { shell } from 'electron'
+import type { KeyObject } from 'node:crypto'
+import { rmSync } from 'node:fs'
+import path from 'node:path'
+import { app, autoUpdater as electronNativeUpdater, shell } from 'electron'
 import electronUpdater, { type UpdateInfo } from 'electron-updater'
-import type {
-  KeikoDesktopSigningMode,
-  KeikoDesktopUpdateState,
-  KeikoDistributionSourceId,
-  KeikoUpdateChannel,
+import {
+  KEIKO_DESKTOP_UPDATE_TARGETS,
+  readKeikoDesktopUpdatePublicKey,
+  type KeikoDesktopUpdateArtifact,
+  type KeikoDesktopUpdateTarget,
+} from '@keiko/protocol/desktop-update'
+import {
+  compareKeikoVersions,
+  type KeikoDesktopSigningMode,
+  type KeikoDesktopUpdateInstallMode,
+  type KeikoDesktopUpdateState,
+  type KeikoDistributionSourceId,
+  type KeikoUpdateChannel,
 } from '@keiko/protocol/gateway'
-import { isSafeExternalUrl } from './navigation-guard.js'
 import type { DesktopSettingsStore } from './settings.js'
+import {
+  inspectDesktopInstallation, prepareDesktopInstall, UnsupportedDesktopInstallation,
+  type DesktopInstallationContext, type PreparedDesktopInstall,
+} from './update-installation.js'
+import { downloadDesktopUpdate, fetchDesktopUpdateManifest, GITHUB_RELEASES_PAGE, OSS_DESKTOP_FEED_BASE, takeDesktopUpdateResult } from './update-transfer.js'
 
+// electron-vite 只在构建时注入，运行时不读取环境变量中的公钥。
+declare const __KEIKO_DESKTOP_UPDATE_PUBLIC_KEY__: string
 const { autoUpdater } = electronUpdater
+// Node Fetch 的手动跳转返回 Location，由独立更新器逐跳验证。
+const fetchUpdate = globalThis.fetch
 
-const GITHUB_RELEASES_PAGE = 'https://github.com/newrankcn/keiko/releases'
-const OSS_DESKTOP_FEED_BASE = 'https://niop-github-obj.newrank.cn/keiko/desktop'
+interface DesktopUpdaterActions {
+  confirmInstall: (version: string) => Promise<boolean>
+  installAfterStop: (finish: (allowQuit: () => void) => Promise<void>) => Promise<void>
+}
 
-/**
- * 桌面原生更新器（基于 electron-updater）：
- * - 同时支持 GitHub Releases 与 Newrank 阿里云 OSS 国内镜像，以及 stable / beta / alpha 通道；
- * - signed 模式下支持后台差分下载 + 协调 Gateway 优雅停机后 quitAndInstall；
- * - unsigned 模式下正常检查新版本并展示更新说明，点击更新引导打开下载页手动覆盖安装（避免 Squirrel.Mac 无证书报错）。
- */
+/** 管理桌面更新候选；渲染进程只能操作已选源、版本及主进程核验的候选。 */
 export class DesktopUpdater {
   private state: KeikoDesktopUpdateState
   private readonly listeners = new Set<(state: KeikoDesktopUpdateState) => void>()
-  private installing = false
+  private readonly independent?: { key: KeyObject; target: KeikoDesktopUpdateTarget }
+  private readonly defaultMode: KeikoDesktopUpdateInstallMode
+  private artifact?: KeikoDesktopUpdateArtifact
+  private downloadedFile?: string
+  private keepDownloadedFile = false
 
   constructor(
     private readonly currentVersion: string,
-    private readonly signingMode: KeikoDesktopSigningMode,
+    signingMode: KeikoDesktopSigningMode,
     private readonly isPackaged: boolean,
     private readonly settings: DesktopSettingsStore,
-    private readonly beforeQuitForInstall: () => Promise<void>,
+    private readonly installation: DesktopInstallationContext,
+    private readonly actions: DesktopUpdaterActions,
   ) {
-    const prefs = this.settings.getPreferences()
+    const target = KEIKO_DESKTOP_UPDATE_TARGETS.find((item) => item === `${process.platform}-${process.arch}`)
+    const key = __KEIKO_DESKTOP_UPDATE_PUBLIC_KEY__
+    if (isPackaged && signingMode === 'unsigned' && key && target) {
+      this.independent = { key: readKeikoDesktopUpdatePublicKey(key), target }
+    }
+    this.defaultMode = isPackaged && signingMode === 'signed' ? 'native' : this.independent ? 'verified' : 'manual'
+    const prefs = settings.getPreferences()
+    const error = isPackaged ? takeDesktopUpdateResult(installation.userData) : undefined
     this.state = {
-      status: 'idle',
+      status: error ? 'error' : 'idle',
       currentVersion,
       signingMode,
+      installMode: this.defaultMode,
       channel: prefs.updateChannel,
       source: prefs.updateSource,
+      error,
     }
-    this.configureUpdater()
+    if (isPackaged) {
+      autoUpdater.autoDownload = false
+      autoUpdater.autoInstallOnAppQuit = false
+      autoUpdater.disableWebInstaller = true
+      autoUpdater.on('download-progress', (progress) => {
+        if (this.state.installMode === 'native' && this.state.status === 'downloading') this.emitProgress(progress.percent)
+      })
+      // 检查和下载的拒绝由各自操作处理；原生重启另订阅该事件等待交接。
+      autoUpdater.on('error', () => undefined)
+    }
   }
 
-  getState(): KeikoDesktopUpdateState {
-    return { ...this.state }
-  }
+  getState(): KeikoDesktopUpdateState { return { ...this.state } }
 
   subscribe(listener: (state: KeikoDesktopUpdateState) => void): () => void {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
   }
 
-  /** 更新通道或发行源切换后立即同步 feed 配置。 */
+  /** 切换源或通道会立即废弃已下载候选；进行中不接收新的配置。 */
   setFeedConfig(input: { channel?: KeikoUpdateChannel; source?: KeikoDistributionSourceId }): KeikoDesktopUpdateState {
-    const nextPrefs = this.settings.updatePreferences({
+    if (this.busy()) return this.getState()
+    const prefs = this.settings.updatePreferences({
       ...(input.channel ? { updateChannel: input.channel } : {}),
       ...(input.source ? { updateSource: input.source } : {}),
     })
-    this.applyFeedUrl(nextPrefs.updateSource, nextPrefs.updateChannel)
-    this.emit({
-      status: 'idle',
-      channel: nextPrefs.updateChannel,
-      source: nextPrefs.updateSource,
-      latestVersion: undefined,
-      releaseDate: undefined,
-      releaseNotes: undefined,
-      downloadUrl: undefined,
-      progressPercent: undefined,
-      error: undefined,
-    })
+    if (prefs.updateChannel !== this.state.channel || prefs.updateSource !== this.state.source) {
+      this.clearCandidate()
+      this.emit({ status: 'idle', channel: prefs.updateChannel, source: prefs.updateSource, checkedAt: undefined })
+    }
     return this.getState()
   }
 
-  /** 检查是否有可用新版本；开发态不访问远端直接返回当前状态。 */
+  /** 开发态不联网；独立验签清单无效时不回退到不可信安装。 */
   async checkForUpdates(): Promise<KeikoDesktopUpdateState> {
-    if (!this.isPackaged) {
-      this.emit({
-        status: 'not-available',
-        latestVersion: this.currentVersion,
-        checkedAt: new Date().toISOString(),
-        error: undefined,
-      })
-      return this.getState()
-    }
-    const prefs = this.settings.getPreferences()
-    this.applyFeedUrl(prefs.updateSource, prefs.updateChannel)
-    this.emit({ status: 'checking', error: undefined, progressPercent: undefined })
+    if (this.busy()) return this.getState()
+    this.clearCandidate()
+    this.emit({ status: 'checking' })
     try {
-      await autoUpdater.checkForUpdates()
+      if (!this.isPackaged) this.emit({ status: 'not-available', latestVersion: this.currentVersion })
+      else if (!this.independent || !(await this.checkVerifiedFeed(this.independent))) {
+        await this.checkLegacyFeed(this.defaultMode === 'native' ? 'native' : 'manual')
+      }
     } catch (error) {
-      this.emit({
-        status: 'error',
-        error: error instanceof Error ? error.message : '检查桌面更新失败，请稍后重试。',
-        checkedAt: new Date().toISOString(),
-      })
-    }
+      this.emit({ status: 'error', error: errorMessage(error, '检查桌面更新失败，请稍后重试。') })
+    } finally { this.emit({ checkedAt: new Date().toISOString() }) }
     return this.getState()
   }
 
-  /** 仅在 signed 正式签名模式下触发后台下载；无证书模式直接打开下载页。 */
+  /** 下载成功只代表可供确认安装；普通退出时不触发安装。 */
   async downloadUpdate(): Promise<void> {
-    if (this.signingMode !== 'signed') {
-      await this.openDownloadPage()
-      return
-    }
-    if (!this.isPackaged) return
+    if (this.state.status !== 'available' || !this.state.latestVersion || !this.isPackaged) return
+    const { installMode, source, latestVersion } = this.state
+    if (installMode === 'manual') return this.openDownloadPage()
     this.emit({ status: 'downloading', progressPercent: 0, error: undefined })
-    await autoUpdater.downloadUpdate()
-  }
-
-  /** 先等待本地 Gateway 完成优雅停机，再调用 electron-updater 替换应用并重启。 */
-  async quitAndInstall(): Promise<void> {
-    if (this.signingMode !== 'signed' || !this.isPackaged || this.installing) {
-      if (this.signingMode !== 'signed') await this.openDownloadPage()
-      return
-    }
-    this.installing = true
     try {
-      await this.beforeQuitForInstall()
-      autoUpdater.quitAndInstall(false, true)
+      if (installMode === 'verified') {
+        if (!this.artifact) throw new Error('当前没有已验签的桌面更新候选。')
+        this.downloadedFile = await downloadDesktopUpdate(source, latestVersion, this.artifact, this.installation.userData, fetchUpdate,
+          (progress) => this.emitProgress(progress))
+      } else await autoUpdater.downloadUpdate()
+      this.emit({ status: 'downloaded', progressPercent: 100 })
     } catch (error) {
-      this.installing = false
-      this.emit({
-        status: 'error',
-        error: error instanceof Error ? error.message : '停机失败，已取消重启安装。',
-      })
-      throw error
+      this.emit({ status: 'available', progressPercent: undefined, error: errorMessage(error, '下载桌面更新失败，请重试。') })
     }
   }
 
-  /** 在系统浏览器打开对应发行源的下载页面（无证书阶段的标准更新入口）。 */
+  /** 仅在主进程确认、验签候选准备以及受管 Gateway 停机之后允许安装交接。 */
+  async quitAndInstall(): Promise<void> {
+    if (this.state.status !== 'downloaded' || !this.state.latestVersion || !this.isPackaged) return
+    const { installMode, latestVersion } = this.state
+    if (installMode === 'manual') return
+    this.emit({ status: 'installing', error: undefined })
+    let prepared: PreparedDesktopInstall | undefined
+    try {
+      if (!await this.actions.confirmInstall(latestVersion)) {
+        this.emit({ status: 'downloaded' })
+        return
+      }
+      if (installMode === 'native') {
+        await this.actions.installAfterStop(quitWithNativeUpdater)
+        return
+      }
+      if (!this.downloadedFile || !this.artifact) throw new Error('没有已校验的更新文件，请重新下载。')
+      const candidate = await prepareDesktopInstall(this.installation, this.downloadedFile, latestVersion, this.artifact,
+        () => { this.keepDownloadedFile = true })
+      prepared = candidate
+      await this.actions.installAfterStop(async (allowQuit) => {
+        await candidate.handoff()
+        allowQuit()
+        app.quit()
+      })
+    } catch (error) {
+      const canRetryInstall = installMode === 'native' || (prepared !== undefined && !this.keepDownloadedFile)
+      if (!canRetryInstall) this.discardDownload()
+      const message = errorMessage(error, '未能安装桌面更新，请重试。')
+      this.emit({
+        status: canRetryInstall ? 'downloaded' : 'available',
+        ...(error instanceof UnsupportedDesktopInstallation ? { installMode: 'manual' } : {}),
+        error: message,
+      })
+      // 停机失败时业务窗口可能已切换到壳层诊断；托盘同样能重试。
+    } finally {
+      await prepared?.discard().catch((error: unknown) => console.error('[desktop update] 暂存清理失败', error))
+    }
+  }
+
+  /** 手动入口只打开预设发行源；版本来自已验证候选或安全的版本信息。 */
   async openDownloadPage(): Promise<void> {
-    const targetUrl = this.state.downloadUrl || this.resolveDefaultDownloadUrl(this.state.source, this.state.latestVersion)
-    if (isSafeExternalUrl(targetUrl)) {
-      await shell.openExternal(targetUrl)
+    try { await shell.openExternal(this.downloadUrl(this.state.latestVersion)) }
+    catch { this.emit({ error: '无法打开下载页面。' }) }
+  }
+
+  /** 不动已交给平台安装器的文件；失败安装需要保留同版 EXE 供修复。 */
+  dispose(): void { this.discardDownload() }
+
+  private async checkVerifiedFeed(independent: NonNullable<DesktopUpdater['independent']>): Promise<boolean> {
+    const manifest = await fetchDesktopUpdateManifest(this.state.source, this.state.channel, independent.key, fetchUpdate)
+    if (!manifest) return false
+    if (compareKeikoVersions(manifest.version, this.currentVersion) <= 0) {
+      this.emit({ status: 'not-available', latestVersion: this.currentVersion })
+      return true
     }
+    let reason: string | undefined
+    try { await inspectDesktopInstallation(this.installation) }
+    catch (error) { reason = errorMessage(error, '无法确认安装位置。') }
+    this.artifact = manifest.artifacts[independent.target]
+    this.emit({ status: 'available', installMode: reason ? 'manual' : 'verified', latestVersion: manifest.version,
+      downloadUrl: this.downloadUrl(manifest.version), ...(reason ? { error: reason } : {}) })
+    return true
   }
 
-  private configureUpdater(): void {
-    autoUpdater.autoDownload = false
-    autoUpdater.autoInstallOnAppQuit = false
+  private async checkLegacyFeed(installMode: 'native' | 'manual'): Promise<void> {
+    const { channel, source } = this.state
+    const feedChannel = channel === 'stable' ? 'latest' : channel
+    autoUpdater.channel = feedChannel
+    // electron-updater 的 channel setter 会重开 allowDowngrade，必须在设置通道后关闭。
     autoUpdater.allowDowngrade = false
-
-    const prefs = this.settings.getPreferences()
-    this.applyFeedUrl(prefs.updateSource, prefs.updateChannel)
-
-    autoUpdater.on('update-available', (info: UpdateInfo) => {
-      const current = this.settings.getPreferences()
-      this.emit({
-        status: 'available',
-        latestVersion: info.version,
-        releaseDate: info.releaseDate,
-        releaseNotes: formatReleaseNotes(info.releaseNotes),
-        downloadUrl: this.resolveDefaultDownloadUrl(current.updateSource, info.version),
-        checkedAt: new Date().toISOString(),
-        error: undefined,
-      })
-    })
-
-    autoUpdater.on('update-not-available', (info: UpdateInfo) => {
-      this.emit({
-        status: 'not-available',
-        latestVersion: info.version || this.currentVersion,
-        checkedAt: new Date().toISOString(),
-        error: undefined,
-      })
-    })
-
-    autoUpdater.on('download-progress', (progress) => {
-      this.emit({
-        status: 'downloading',
-        progressPercent: Math.max(0, Math.min(100, Math.round(progress.percent))),
-      })
-    })
-
-    autoUpdater.on('update-downloaded', (info: UpdateInfo) => {
-      this.emit({
-        status: 'downloaded',
-        latestVersion: info.version,
-        progressPercent: 100,
-        error: undefined,
-      })
-    })
-
-    autoUpdater.on('error', (error) => {
-      this.emit({
-        status: 'error',
-        error: error instanceof Error ? error.message : String(error),
-        checkedAt: new Date().toISOString(),
-      })
-    })
-  }
-
-  private applyFeedUrl(source: KeikoDistributionSourceId, channel: KeikoUpdateChannel): void {
-    autoUpdater.channel = channel === 'stable' ? 'latest' : channel
     autoUpdater.allowPrerelease = channel !== 'stable'
     if (source === 'newrankcn') {
-      autoUpdater.setFeedURL({
-        provider: 'generic',
-        url: `${OSS_DESKTOP_FEED_BASE}/${channel}`,
-        channel: channel === 'stable' ? 'latest' : channel,
-      })
+      autoUpdater.setFeedURL({ provider: 'generic', url: `${OSS_DESKTOP_FEED_BASE}/${channel}`, channel: feedChannel })
+    } else {
+      autoUpdater.setFeedURL({ provider: 'github', owner: 'newrankcn', repo: 'keiko',
+        releaseType: channel === 'stable' ? 'release' : 'prerelease' })
+    }
+    const result = await autoUpdater.checkForUpdates()
+    const info = result?.updateInfo
+    if (!result?.isUpdateAvailable || !info || compareKeikoVersions(info.version, this.currentVersion) <= 0) {
+      this.emit({ status: 'not-available', installMode, latestVersion: this.currentVersion })
       return
     }
-    autoUpdater.setFeedURL({
-      provider: 'github',
-      owner: 'newrankcn',
-      repo: 'keiko',
-      releaseType: channel === 'stable' ? 'release' : 'prerelease',
-    })
+    this.emit({ status: 'available', installMode, latestVersion: info.version, releaseDate: info.releaseDate,
+      releaseNotes: formatReleaseNotes(info.releaseNotes), downloadUrl: this.downloadUrl(info.version) })
   }
 
-  private resolveDefaultDownloadUrl(source: KeikoDistributionSourceId, version?: string): string {
-    if (source === 'newrankcn' && version) {
-      return `${OSS_DESKTOP_FEED_BASE}/${version}/`
+  private busy(): boolean {
+    return this.state.status === 'checking' || this.state.status === 'downloading' || this.state.status === 'installing'
+  }
+
+  private discardDownload(): void {
+    if (this.downloadedFile && !this.keepDownloadedFile) {
+      try { rmSync(path.dirname(this.downloadedFile), { recursive: true, force: true }) }
+      catch (error) { console.error('[desktop update] 下载清理失败', error) }
     }
-    return version ? `${GITHUB_RELEASES_PAGE}/tag/v${version}` : `${GITHUB_RELEASES_PAGE}/latest`
+    this.downloadedFile = undefined
+    this.keepDownloadedFile = false
+  }
+
+  private clearCandidate(): void {
+    this.discardDownload()
+    this.artifact = undefined
+    this.emit({ installMode: this.defaultMode, latestVersion: undefined, releaseDate: undefined,
+      releaseNotes: undefined, downloadUrl: undefined, progressPercent: undefined, error: undefined })
+  }
+
+  private downloadUrl(version?: string): string {
+    if (!version) return this.state.channel === 'stable' ? `${GITHUB_RELEASES_PAGE}/latest` : GITHUB_RELEASES_PAGE
+    const safe = encodeURIComponent(version)
+    if (this.state.source === 'newrankcn' && (process.arch === 'arm64' || process.arch === 'x64')) {
+      const filename = process.platform === 'darwin' ? `Keiko-${safe}-darwin-${process.arch}.dmg`
+        : process.platform === 'win32' ? `Keiko-${safe}-win32-${process.arch}-setup.exe` : null
+      if (filename) return `${OSS_DESKTOP_FEED_BASE}/${safe}/${filename}`
+    }
+    return `${GITHUB_RELEASES_PAGE}/tag/v${safe}`
+  }
+
+  private emitProgress(progress: number): void {
+    const percent = Math.max(0, Math.min(100, Math.round(progress)))
+    if (Number.isFinite(percent) && percent !== this.state.progressPercent) this.emit({ progressPercent: percent })
   }
 
   private emit(patch: Partial<KeikoDesktopUpdateState>): void {
     this.state = { ...this.state, ...patch }
     for (const listener of [...this.listeners]) {
-      try { listener(this.getState()) } catch { /* 单个订阅方异常不影响状态广播 */ }
+      try { listener(this.getState()) } catch { /* 单个订阅方异常不影响状态广播。 */ }
     }
   }
+}
+
+function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback
+}
+
+/** 继续使用原生平台签名路径；原生 updater 报错时通知主进程恢复旧窗口。 */
+async function quitWithNativeUpdater(allowQuit: () => void): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const onQuit = () => { cleanup(); allowQuit(); resolve() }
+    const onError = (error: Error) => { cleanup(); reject(error) }
+    const cleanup = () => {
+      electronNativeUpdater.removeListener('before-quit-for-update', onQuit)
+      autoUpdater.removeListener('error', onError)
+    }
+    electronNativeUpdater.once('before-quit-for-update', onQuit)
+    autoUpdater.once('error', onError)
+    try { autoUpdater.quitAndInstall(false, true) }
+    catch (error) { cleanup(); reject(error) }
+  })
 }
 
 function formatReleaseNotes(notes: UpdateInfo['releaseNotes']): string | undefined {
   if (typeof notes === 'string') return notes.trim() || undefined
   if (Array.isArray(notes)) {
-    const joined = notes
-      .map((entry) => (typeof entry.note === 'string' ? entry.note.trim() : ''))
-      .filter(Boolean)
-      .join('\n\n')
+    const joined = notes.map((entry) => (typeof entry.note === 'string' ? entry.note.trim() : '')).filter(Boolean).join('\n\n')
     return joined || undefined
   }
   return undefined

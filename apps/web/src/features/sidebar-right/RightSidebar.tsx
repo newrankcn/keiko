@@ -101,7 +101,8 @@ export function RightSidebar({
 
   const openTabIds = useMemo(() => new Set(tabs.map((tab) => tab.id)), [tabs])
 
-  if (!open) return null
+  // 窄屏抽屉由 Sheet 保留到退场结束，以便完成动画和焦点恢复。
+  if (wide && !open) return null
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? null
   const resolvedActiveId = activeTab?.id ?? null
@@ -190,7 +191,7 @@ export function RightSidebar({
 
   return (
     <Sheet
-      open
+      open={open}
       onOpenChange={(value) => {
         if (!value) onCloseSidebar()
       }}

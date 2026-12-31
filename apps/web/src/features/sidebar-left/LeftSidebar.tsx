@@ -6,7 +6,7 @@ import { UserAvatar, getPrincipalDisplayMeta } from '../auth/UserAvatar.js'
 import { LEFT_SIDEBAR_DEFAULT_WIDTH } from '../../models/layout/sidebar-width.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { ScrollArea } from '../../ui/scroll-area.js'
-import { Sheet, SheetContent, SheetDescription, SheetTitle } from '../../ui/sheet.js'
+import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from '../../ui/sheet.js'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -21,6 +21,7 @@ export function LeftSidebar({
   narrow,
   open,
   onOpenChange,
+  onCloseAutoFocus,
   width = LEFT_SIDEBAR_DEFAULT_WIDTH,
   resizeHandle,
   searchQuery,
@@ -32,6 +33,8 @@ export function LeftSidebar({
   children,
 }: {
   narrow: boolean; open: boolean; onOpenChange: (open: boolean) => void
+  /** 窄屏抽屉退场后由宿主决定焦点落点。 */
+  onCloseAutoFocus?: (event: Event) => void
   width?: number; resizeHandle?: ReactNode
   searchQuery: string; setSearchQuery: (query: string) => void; children: ReactNode
   /** 宿主按能力与权限装配的可选「自动化」导航入口。 */
@@ -55,27 +58,35 @@ export function LeftSidebar({
         {!narrow && resizeHandle}
         {/* macOS 桌面端预留与顶栏等高的交通灯安全区与窗口拖拽区，普通浏览器与 Windows 下隐藏。 */}
         <div className={`desktop-mac-sidebar-drag shrink-0 ${narrow ? '' : 'desktop-drag-region'}`} aria-hidden="true" />
-        {/* 1. 顶部搜索框 */}
-        <div className="desktop-mac-sidebar-search px-3 pt-3 pb-2 shrink-0">
-          <div className="relative flex items-center">
-            <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-3 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder="搜索"
-              aria-label="搜索项目与会话"
-              className="w-full h-8 rounded-full border border-border/80 bg-card/80 pl-8.5 pr-7 text-[13px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:bg-card focus:border-border-strong focus:ring-2 focus:ring-ring/15 transition-[border-color,background-color,box-shadow] duration-200 ease-[var(--ease-keiko-out)]"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                aria-label="清除搜索"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-2 rounded-full p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground transition-colors cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+        {/* 1. 顶部搜索框；窄屏抽屉内将关闭按钮放在搜索框右侧同行，避免悬浮按钮与输入及清空键重叠。 */}
+        <div className="desktop-mac-sidebar-search shrink-0 px-3 pb-3 pt-3">
+          <div className="flex items-center gap-2">
+            <div className="group relative flex min-w-0 flex-1 items-center">
+              <Search aria-hidden="true" className="pointer-events-none absolute left-3 size-4 text-muted-foreground group-focus-within:text-foreground" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(event) => setSearchQuery(event.target.value)}
+                placeholder="搜索"
+                aria-label="搜索项目与会话"
+                className="h-9 w-full rounded-xl border border-border bg-card/80 pl-9 pr-8 text-[13px] text-foreground transition-[border-color,background-color,box-shadow] duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] placeholder:text-muted-foreground focus:border-ring/55 focus:bg-card focus:ring-2 focus:ring-ring/15 focus:outline-none motion-reduce:transition-none"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="清除搜索"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2 inline-flex size-6 cursor-pointer items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring/40"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            {narrow && (
+              <SheetClose className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-[scale,background-color,color] duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] hover:bg-accent hover:text-foreground motion-safe:active:scale-95 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30">
+                <X className="h-4 w-4" aria-hidden="true" />
+                <span className="sr-only">关闭抽屉</span>
+              </SheetClose>
             )}
           </div>
         </div>
@@ -85,7 +96,7 @@ export function LeftSidebar({
         <ScrollArea className="flex-1 min-h-0 px-2.5 py-1 [&_[data-radix-scroll-area-viewport]>div]:block!">
           <div className="space-y-5 pb-4">{children}</div>
         </ScrollArea>
-        <div className="min-h-[56px] px-2.5 py-2 border-t border-border/80 flex items-center justify-between gap-1.5 shrink-0">
+        <div className="flex min-h-[56px] shrink-0 items-center justify-between gap-1.5 border-t border-border bg-card/35 px-2.5 py-2">
           <div className="flex min-w-0 flex-1 items-center">
             {principal && displayMeta && onDisconnect ? (
               <DropdownMenu>
@@ -93,7 +104,7 @@ export function LeftSidebar({
                   <button
                     type="button"
                     aria-label="当前账号"
-                    className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-1.5 py-1 text-left hover:bg-accent/70 active:scale-[0.985] motion-reduce:active:scale-100 transition-[transform,background-color] duration-150 ease-[var(--ease-keiko-out)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20"
+                    className="workbench-nav-row flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-xl px-1.5 py-1 text-left hover:bg-accent/70 focus-visible:outline-2 focus-visible:outline-ring/40"
                   >
                     <UserAvatar principal={principal} size="md" />
                     <div className="min-w-0 flex-1">
@@ -177,7 +188,7 @@ export function LeftSidebar({
       </nav>
   )
   return narrow ? <Sheet open={open} onOpenChange={onOpenChange}>
-    <SheetContent side="left" className="p-0 w-[280px]">
+    <SheetContent side="left" hideCloseButton onCloseAutoFocus={onCloseAutoFocus} className="w-[min(280px,100vw)] p-0">
       <SheetTitle className="sr-only">侧栏导航</SheetTitle>
       <SheetDescription className="sr-only">浏览项目和会话</SheetDescription>
       {content}

@@ -62,8 +62,8 @@ describe.each([
       expect((await post(route, payload)).statusCode).toBe(202)
       expect((await replace(route, payload)).statusCode).toBe(route === 'runs' ? 202 : 200)
       if (route === 'runs') {
-        expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(payload))
-        expect(reopen).toHaveBeenCalledExactlyOnceWith(run.runId, { ...payload, kind: 'edit', idempotencyKey: key })
+        expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ...payload, allowExplicitFullAccess: false }))
+        expect(reopen).toHaveBeenCalledExactlyOnceWith(run.runId, { ...payload, kind: 'edit', idempotencyKey: key }, { allowExplicitFullAccess: false })
       } else {
         expect(submit).toHaveBeenCalledExactlyOnceWith(session.id, payload, key, undefined)
         expect(edit).toHaveBeenCalledExactlyOnceWith(session.id, inputRef, 2, payload, undefined)

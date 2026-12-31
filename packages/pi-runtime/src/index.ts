@@ -10,7 +10,8 @@ export { PiRecoveryService } from './recovery.js'
 export type { PiRecoveryReport, PreparedStartupRecovery } from './recovery.js'
 export { ApprovalExpiryScheduler } from './approval-expiry-scheduler.js'
 export { RUN_SHUTDOWN_SUSPENDED_CODE, RunShutdownSuspendedError, isRunShutdownSuspendedError } from './shutdown-signal.js'
-export { getPiThinkingDefaults } from './model-thinking.js'
+export { getPiThinkingDefaults, getOrcaModelDefaults } from './model-thinking.js'
+export { withOrcaModels } from './orca-models.js'
 export { CustomPiModelCatalog, PiModelCatalog, stripReasoningSummary } from './model-catalog.js'
 export type {
   CustomPiModelDefinition,

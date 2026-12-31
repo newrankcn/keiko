@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from 'react'
+import { createContext, useContext, type ReactNode, type Ref } from 'react'
 import { useNavigate } from 'react-router'
 import { ArrowLeft, PanelLeft, ShieldAlert } from 'lucide-react'
 import { useAuth, usePermission } from '../auth/usePermission.js'
@@ -8,6 +8,8 @@ import { IconButton } from '../../ui/icon-button.js'
 
 export interface AutomationsWorkbenchLayout {
   isNarrow: boolean
+  /** 关闭共用导航抽屉后恢复焦点的入口。 */
+  sidebarButtonRef?: Ref<HTMLButtonElement>
   onOpenSidebar?: () => void
 }
 
@@ -46,7 +48,7 @@ export function AutomationsShell({
   const { principal } = useAuth()
   const canManage = usePermission('automation:manage')
   const available = isAutomationsAvailable()
-  const { isNarrow, onOpenSidebar } = useContext(AutomationsWorkbenchLayoutContext)
+  const { isNarrow, sidebarButtonRef, onOpenSidebar } = useContext(AutomationsWorkbenchLayoutContext)
 
   const isRealUser = principal?.kind === 'user'
   const isBlocked = !available || !isRealUser || !canManage
@@ -88,7 +90,9 @@ export function AutomationsShell({
         <div data-desktop-no-drag className="flex min-w-0 items-center gap-2.5">
           {isNarrow && onOpenSidebar && (
             <IconButton
+              ref={sidebarButtonRef}
               aria-label="打开侧栏导航"
+              aria-haspopup="dialog"
               tooltip="打开侧栏导航"
               size="icon-sm"
               onClick={onOpenSidebar}

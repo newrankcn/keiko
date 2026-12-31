@@ -29,13 +29,16 @@ export function SystemUpdateButton({ returnTo, onOpen, tooltipSide = 'top' }: {
 
   if (desktopUpdate) {
     const downloading = desktopUpdate.status === 'downloading'
-    const hasUpdate = desktopUpdate.status === 'available' || desktopUpdate.status === 'downloaded' || downloading
+    const installing = desktopUpdate.status === 'installing'
+    const hasUpdate = desktopUpdate.status === 'available' || desktopUpdate.status === 'downloaded' || downloading || installing
     if (!hasUpdate) return null
-    const description = desktopUpdate.status === 'downloaded'
-      ? `v${desktopUpdate.latestVersion ?? ''} 已就绪，点击重启安装`
-      : downloading
-        ? `正在下载桌面更新（${desktopUpdate.progressPercent ?? 0}%）`
-        : `发现桌面新版本 v${desktopUpdate.latestVersion ?? ''}`
+    const description = installing
+      ? '正在准备安装桌面更新'
+      : desktopUpdate.status === 'downloaded'
+        ? `v${desktopUpdate.latestVersion ?? ''} 已就绪，点击重启安装`
+        : downloading
+          ? `正在下载桌面更新（${desktopUpdate.progressPercent ?? 0}%）`
+          : `发现桌面新版本 v${desktopUpdate.latestVersion ?? ''}`
     return (
       <IconButton
         type="button"
@@ -49,7 +52,7 @@ export function SystemUpdateButton({ returnTo, onOpen, tooltipSide = 'top' }: {
           onOpen?.()
         }}
       >
-        {downloading ? <Loader2 className="size-4 motion-safe:animate-spin" aria-hidden="true" /> : <ArrowUpCircle className="size-4" aria-hidden="true" />}
+        {downloading || installing ? <Loader2 className="size-4 motion-safe:animate-spin" aria-hidden="true" /> : <ArrowUpCircle className="size-4" aria-hidden="true" />}
       </IconButton>
     )
   }

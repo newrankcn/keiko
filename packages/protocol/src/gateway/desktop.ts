@@ -6,7 +6,7 @@ import type { KeikoUpdateChannel } from './update.js'
 /** 桌面运行环境：正式安装包固定走 production（~/.keiko），本地开发固定走 development（~/.keiko-dev）。 */
 export type KeikoDesktopEnvironment = 'production' | 'development'
 
-/** 桌面发行签名状态；构建期固化，决定应用内更新器采用自动安装还是引导下载覆盖。 */
+/** 系统发行签名状态，与 Keiko 独立验签的安装能力分开。 */
 export type KeikoDesktopSigningMode = 'signed' | 'unsigned'
 
 /** 桌面主窗口关闭按钮行为：销毁窗口释放渲染内存并托盘保活，或直接退出整个应用。 */
@@ -38,13 +38,18 @@ export type KeikoDesktopUpdateStatus =
   | 'not-available'
   | 'downloading'
   | 'downloaded'
+  | 'installing'
   | 'error'
+
+/** 当前候选的安装方式；正式签名路径不会回退到独立安装器。 */
+export type KeikoDesktopUpdateInstallMode = 'native' | 'verified' | 'manual'
 
 /** 桌面原生更新器向界面广播的只读状态视图。 */
 export interface KeikoDesktopUpdateState {
   status: KeikoDesktopUpdateStatus
   currentVersion: string
   signingMode: KeikoDesktopSigningMode
+  installMode: KeikoDesktopUpdateInstallMode
   channel: KeikoUpdateChannel
   source: KeikoDistributionSourceId
   latestVersion?: string

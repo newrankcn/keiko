@@ -50,6 +50,7 @@ import type {
   SessionStoragePathResolver,
   StartRunInput,
   ReopenRunInput,
+  RunAdmissionOptions,
   ActiveRunActivitySnapshot,
   RuntimeActiveWorkSummary,
   SystemTimeZone,
@@ -126,7 +127,7 @@ import {
   resolveToolTimeoutMs,
   SHELL_TIMEOUT_TERMINATION_GRACE_MS,
 } from './tool-timeout.js'
-import { resolveRunAccessPolicy, SessionAccessPolicies, type SessionAccessState } from './access-policy.js'
+import { ExplicitFullAccessDenied, resolveRunAccessPolicy, SessionAccessPolicies, type SessionAccessState } from './access-policy.js'
 import {
   CODEMODE_SYSTEM_RULES, CODEMODE_TOOL_NAME, CODEMODE_TOOL_VERSION,
   CodemodeBudget, createCodemodeStoreCompactionExtension, createManagedCodemodeExtension,
@@ -147,6 +148,7 @@ const MCP_FILE_OUTPUT_SCHEMA = Type.Union([Type.String(), Type.Object({
 
 /** 捕获真实请求的计时与参数生成进度；仅供观察，不参与工具分发。 */
 interface ModelAttempt {
+  orcaRequestId?: string
   id: string
   startedAt: string
   monitor?: ModelRequestMonitor
@@ -477,7 +479,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         }
         const updated = await persist(executing ? { runId: executing[0], policy } : undefined)
         if (updated) {
-          lease.state.publish(policy)
+          lease.state.publish(policy, permissionMode)
           if (config) config.accessPolicy = policy
         }
         return updated
@@ -680,7 +682,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   }
 
   /** 显式编辑或继续同一 Run；同键重试只返回当前状态，旧执行器退出前不准入。 */
-  async reopen(runId: string, input: ReopenRunInput): Promise<RunHandle> {
+  async reopen(runId: string, input: ReopenRunInput, admission?: RunAdmissionOptions): Promise<RunHandle> {
     this.options.assertExecutionAdmission?.()
     if (this.stopped || this.drainingSafePoint) throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
     if (!input.idempotencyKey?.trim()) throw invalidArguments('重开操作需要幂等键')
@@ -727,6 +729,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       this.preparing.set(preparationId, preparation)
       this.preparingSessions.set(preparationId, run.sessionId)
       access = this.accessPolicies.retain(run.sessionId)
+      const accessState = access.state
       const session = await this.store.getSession(run.sessionId)
       if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
       await this.store.assertSessionUsable(session.id)
@@ -744,12 +747,13 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const agent = { ...this.resolveAgent(session.agentId) }
       while (true) {
         const prepared = await this.prepareConfiguration(candidate, session, agent,
-          { ...DEFAULT_AGENT_LIMITS, ...agent.limits }, preparation.controller, access.state)
+          { ...DEFAULT_AGENT_LIMITS, ...agent.limits }, preparation.controller, accessState)
         if (attachments?.some((item) => item.kind === 'image') && !(await this.models.resolve(prepared.config.modelId)).model.input.includes('image')) {
           throw Object.assign(new Error('当前模型不支持图片'), { code: 'MODEL_IMAGE_UNSUPPORTED' })
         }
-        const admitted = await access.state.admit(prepared.accessRevision, async () => {
+        const admitted = await accessState.admit(prepared.accessRevision, async () => {
           this.assertPreparationActive(preparation.controller.signal)
+          accessState.assertExplicitFullAccessAllowed(admission?.allowExplicitFullAccess)
           const reopened = await this.store.reopenRunAtomic({ runId, input, attachments, ...prepared })
           const handoff = reopened.changed ? this.spawn(runId, run.sessionId, input.kind === 'edit', prepared) : undefined
           return { handoff }
@@ -776,10 +780,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   }
 
   /** 按当前会话权限偏好恢复安全检查点；已接管的 Run 不重复驱动，终态须显式重开。 */
-  async resume(runId: string): Promise<RunHandle> {
+  async resume(runId: string, admission?: RunAdmissionOptions): Promise<RunHandle> {
     this.options.assertExecutionAdmission?.()
     this.admitting++
-    try { return await this.resumeAdmitted(runId) } finally { this.admitting-- }
+    try { return await this.resumeAdmitted(runId, admission) } finally { this.admitting-- }
   }
 
   /** 供需要安全清理一次性输入的宿主等待真实执行结束，而非仅等待执行器接管。 */
@@ -787,7 +791,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     return this.active.get(runId)?.promise ?? Promise.resolve()
   }
 
-  private async resumeAdmitted(runId: string): Promise<RunHandle> {
+  private async resumeAdmitted(runId: string, admission?: RunAdmissionOptions): Promise<RunHandle> {
     if (this.stopped || this.drainingSafePoint) throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
     const run = await this.requireRun(runId)
     await this.store.assertSessionUsable(run.sessionId)
@@ -828,6 +832,22 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     }
     const session = await this.store.getSession(run.sessionId)
     if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
+    if (session.modelId && this.models.isOrcaModel?.(session.modelId) && await this.hasUnsettledOrcaCall(runId)) {
+      const access = this.accessPolicies.retain(session.id)
+      try {
+        const active = await access.state.exclusive(async () => {
+          // 检查未完成调用期间，会话可能切换到显式 Full；在同一门禁内复核后才允许落终态。
+          if (admission?.allowExplicitFullAccess === false &&
+              (await this.store.getSession(session.id))?.permissionMode === 'full') throw new ExplicitFullAccessDenied()
+          const execution = this.active.get(runId)
+          if (execution) return execution
+          await this.fail(runId, 'ORCA_RESPONSE_INCOMPLETE', '上次 Orca 调用可能已计费，请核对后手动继续。')
+          return undefined
+        })
+        await active?.handoff
+      } finally { access.release() }
+      return toHandle(await this.requireRun(runId))
+    }
     const preparation = createPreparingOperation()
     const preparationId = crypto.randomUUID()
     const access = this.accessPolicies.retain(session.id)
@@ -841,6 +861,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         const prepared = await this.prepareConfiguration(run, session,
           agent, { ...DEFAULT_AGENT_LIMITS, ...agent.limits }, preparation.controller, access.state)
         const admitted = await access.state.admit(prepared.accessRevision, async () => {
+          access.state.assertExplicitFullAccessAllowed(admission?.allowExplicitFullAccess)
           if (run.execution.origin.kind === 'automation') {
             const verdict = await this.options.automationResumeGuard?.(run)
             if (verdict && !verdict.allowResume) throw withErrorCode(new Error(verdict.errorDetails ?? '自动化规则不允许恢复'),
@@ -856,6 +877,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         return toHandle(await this.requireRun(runId))
       }
     } catch (error) {
+      if (error instanceof ExplicitFullAccessDenied) throw error
       const code = (error as { code?: string }).code
       if (preparation.controller.signal.reason === 'automation-timeout') {
         await this.fail(runId, AUTOMATION_RUN_TIMEOUT, '本次自动化执行已达到 30 分钟上限。')
@@ -877,6 +899,22 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       preparation.finish()
       access.release()
       if (releasedSession) this.options.inputs?.available(releasedSession)
+    }
+  }
+
+  /** 重启后，只有已提交助手消息或已完成压缩才是新的安全边界。不能自动重放可能已计费的请求。 */
+  private async hasUnsettledOrcaCall(runId: string): Promise<boolean> {
+    let after = (await this.store.getRunReopen(runId))?.seq ?? 0
+    let pending = false
+    for (;;) {
+      const events = await this.store.getEvents(runId, after, 1000)
+      for (const raw of events) {
+        const event = raw as import('@keiko/protocol').TypedRunEvent
+        if (event.type === 'model.request_started' || event.type === 'context.compacting') pending = true
+        if (event.type === 'context.compacted' || (event.type === 'message.committed' && event.data.message?.role === 'assistant')) pending = false
+      }
+      if (events.length < 1000) return pending
+      after = events.at(-1)!.seq
     }
   }
 
@@ -1083,7 +1121,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const accessSnapshot = await access.exclusive(async () => {
         const latest = await this.store.getSession(sessionId)
         if (!latest) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
-        return access.initialize(resolveRunAccessPolicy(agent, latest))
+        return access.initialize(resolveRunAccessPolicy(agent, latest), latest.permissionMode)
       })
       try { return await this.prepareConfigurationSnapshot(input, session, agent, limits, controller, accessSnapshot) }
       catch (error) {
@@ -1119,7 +1157,12 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     }
     const toolCapabilities = resolveAgentToolCapabilities(executionMode, agent.toolCapabilities)
     const modelId = session.modelId ?? agent.modelId
+    const isOrca = this.models.isOrcaModel?.(modelId)
+    if (isOrca && (!local || !session.modelId || parseSessionKey(session.sessionKey).kind !== 'local')) {
+      throw Object.assign(new Error('Orca 套餐仅支持交互会话，请重新选择模型'), { code: 'ORCA_MODEL_UNAVAILABLE' })
+    }
     if (!modelId || !this.models.hasModel(modelId)) {
+      if (isOrca) throw Object.assign(new Error('当前授权没有此模型，请刷新套餐或重新选择模型'), { code: 'ORCA_MODEL_UNAVAILABLE' })
       throw Object.assign(new Error(`Model is not configured: ${modelId}`), { code: 'MODEL_NOT_FOUND' })
     }
     const modelConfigFingerprint = this.models.getModelConfigFingerprint(modelId)
@@ -1127,6 +1170,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       throw Object.assign(new Error(`Model is not configured: ${modelId}`), { code: 'MODEL_NOT_FOUND' })
     }
     const thinkingModel = await this.models.resolve(modelId)
+    const textOnly = isOrca && thinkingModel.supportsTools !== true
     const supportedThinkingLevels = getSupportedThinkingLevels(thinkingModel.model)
     const thinkingLevel = session.thinkingLevel ?? this.models.getDefaultThinkingLevel?.(modelId) ??
       (supportedThinkingLevels.includes('medium') ? 'medium' : supportedThinkingLevels[0] ?? 'off')
@@ -1189,7 +1233,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         ...(contextDocuments?.memoryEnabled && toolCapabilities.memoryWrite
           ? ['memory_write', 'memory_delete'] : []),
       ]
-      sandboxResourceAccess.enabledTools = [...new Set([
+      sandboxResourceAccess.enabledTools = textOnly ? [] : [...new Set([
         ...sandboxResourceAccess.enabledTools,
         ...(!isManualCompaction && toolCapabilities.todo
           ? TASK_GROUP_TOOL_NAMES.filter((name) => Boolean(this.tools.get(name))) : []),
@@ -1199,7 +1243,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       ])]
       this.assertPreparationActive(controller.signal)
       const toolVersions = this.tools.getVersions(sandboxResourceAccess.enabledTools, [])
-      const rawMcp = !isManualCompaction && toolCapabilities.mcp
+      const rawMcp = !textOnly && !isManualCompaction && toolCapabilities.mcp
         ? await this.mcpSnapshots?.createSnapshot()
         : undefined
       const mcp = rawMcp ? await this.tools.filterSandboxMcpSnapshot(rawMcp) : undefined
@@ -1299,7 +1343,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const hostAdditionalTools = (!isManualCompaction ? this.options.additionalTools?.(input.execution) ?? [] : [])
       .filter((name) => !ATTACHMENT_READ_TOOLS.includes(name) && ((local && toolCapabilities.question) || name !== QUESTION_TOOL_NAME))
     // 每次执行装配当前规划、记忆和宿主工具；手工压缩不追加。
-    scope.resourceAccess.enabledTools = [...new Set([
+    scope.resourceAccess.enabledTools = textOnly ? [] : [...new Set([
       ...scope.resourceAccess.enabledTools.filter((name) => name !== QUESTION_TOOL_NAME &&
         !MEMORY_TOOL_NAMES.includes(name as (typeof MEMORY_TOOL_NAMES)[number]) && !ATTACHMENT_READ_TOOLS.includes(name)),
       ...(!isManualCompaction && toolCapabilities.todo ? TASK_GROUP_TOOL_NAMES.filter((name) => Boolean(this.tools.get(name))) : []),
@@ -1309,14 +1353,14 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       ...attachmentTools,
     ])]
     assertAttachmentReadAvailable(input.attachments, scope.resourceAccess, executionMode)
-    const extensionTools = isManualCompaction ? [] : await this.tools.snapshotExtensions(controller.signal).catch((cause: unknown) => {
+    const extensionTools = isManualCompaction || textOnly ? [] : await this.tools.snapshotExtensions(controller.signal).catch((cause: unknown) => {
       this.assertPreparationActive(controller.signal)
       throw cause
     })
     this.assertPreparationActive(controller.signal)
     scope.resourceAccess.enabledTools = [...scope.resourceAccess.enabledTools, ...extensionTools.map((tool) => tool.name)]
     const toolVersions = this.tools.getVersions(scope.resourceAccess.enabledTools, extensionTools)
-    const mcp = toolCapabilities.mcp ? await this.mcpSnapshots?.createSnapshot() : undefined
+    const mcp = !textOnly && toolCapabilities.mcp ? await this.mcpSnapshots?.createSnapshot() : undefined
     const historicalNames = (await this.store.getSessionMessageIndex(sessionId)).toolNames
     // 在持久化 Run 前核对整个目录，避免开始执行后才发现规范化重名。
     createToolNameMap([
@@ -1324,7 +1368,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       ...extensionTools.map((tool) => tool.name),
       ...(mcp?.servers.flatMap((server) => server.tools.map((tool) => tool.canonicalName)) ?? []),
       ...historicalNames,
-      ...(!isManualCompaction ? [CODEMODE_TOOL_NAME] : []),
+      ...(!isManualCompaction && !textOnly ? [CODEMODE_TOOL_NAME] : []),
     ])
     this.assertPreparationActive(controller.signal)
     const config: RunExecutionConfig = {
@@ -1351,7 +1395,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
           ...(input.execution.origin.kind !== 'local' && input.execution.origin.kind !== 'automation' ? ['This is a messaging session. Ask clarification in your normal text reply; structured question cards are unavailable.'] : []),
           ...(!isManualCompaction && isToolAvailable(scope.resourceAccess, QUESTION_TOOL_NAME) ? ['When an answer is needed to choose the next action, call question directly to show questions in the Web input area and wait. Users may select options and/or write answers; skipped questions do not authorize an action.'] : []),
           ...(!isManualCompaction && isToolAvailable(scope.resourceAccess, 'vault_search') ? [VAULT_SYSTEM_RULES] : []),
-          ...(!isManualCompaction ? [CONVERSATION_PROGRESS_SYSTEM_RULES, CODEMODE_SYSTEM_RULES] : []),
+          ...(!isManualCompaction && !textOnly ? [CONVERSATION_PROGRESS_SYSTEM_RULES, CODEMODE_SYSTEM_RULES] : []),
           ...(skillSnapshot?.entries.length ? [SKILL_SYSTEM_RULES] : []),
           ...(!isManualCompaction && isToolAvailable(scope.resourceAccess, TODO_WRITE_TOOL_NAME) ? [TODO_WRITE_SYSTEM_RULES] : []),
           ...(!isManualCompaction ? [renderMemoryCapabilities(agent.id, contextDocuments, scope.resourceAccess)] : []),
@@ -1368,7 +1412,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       resourceAccess: scope.resourceAccess,
       toolVersions,
       ...(extensionTools.length ? { extensionTools } : {}),
-      ...(!isManualCompaction ? { codemode: { version: 1 as const, toolVersion: CODEMODE_TOOL_VERSION } } : {}),
+      ...(!isManualCompaction && !textOnly ? { codemode: { version: 1 as const, toolVersion: CODEMODE_TOOL_VERSION } } : {}),
       execution: input.execution,
       ...(contextDocuments ? { contextDocuments } : {}),
       ...(mcp ? { mcp } : {}),
@@ -1417,6 +1461,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const { config } = prepared
       const admitted = await access.admit(prepared.accessRevision, async () => {
         this.assertPreparationActive(controller.signal)
+        access.assertExplicitFullAccessAllowed(input.allowExplicitFullAccess)
         if (input.allowFullAccess === false && config.accessPolicy.mode === 'full') {
           throw Object.assign(new Error('当前会话处于免审批 Full 模式，账号缺少 chat:full_access 权限'), { code: 'PERMISSION_DENIED' })
         }
@@ -1656,6 +1701,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const session = await this.store.getSession(run.sessionId)
     if (!session) return this.fail(runId, 'SESSION_NOT_FOUND')
     const config = this.configFor(run)
+    const isOrca = this.models.isOrcaModel?.(config.modelId)
     try {
       assertRunExecutionSessionBinding(run.execution, session)
       assertContextDocuments(config.contextDocuments)
@@ -1966,6 +2012,11 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const wrappedOptions = {
         ...options,
         onResponse: async (response: { status: number; headers: Record<string, string> }, responseModel: typeof model) => {
+          const id = response.headers['x-request-id']
+          if (id && isOrca) {
+            if (attempt) attempt.orcaRequestId = id
+            spanForResponse?.setAttributes({ 'keiko.orca.request_id': id })
+          }
           if (response.status >= 400) {
             const rawRetryAfter = response.headers['retry-after'] ?? response.headers['Retry-After']
             const retryAfter = typeof rawRetryAfter === 'string' && rawRetryAfter.trim()
@@ -1982,7 +2033,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const stream = await (attempt?.span
         ? attempt.span.run(() => streamFunction(model, context, wrappedOptions))
         : streamFunction(model, context, wrappedOptions))
-      return new RetryableModelResponseStream(stream)
+      return new RetryableModelResponseStream(stream, !isOrca)
     }
     try {
       await piSession.bindExtensions({})
@@ -2190,7 +2241,11 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     const currentInput = entries.slice(firstMarker + 1).find((entry) => entry.type === 'message' && entry.message.role === 'user')
     if (currentInput?.type === 'message' && currentInput.message.role === 'user' &&
         !this.matchesAttachmentInput(run, currentInput.message.content)) throw Object.assign(new Error('Persisted attachment input does not match Run'), { code: 'RUN_DEPENDENCY_CHANGED' })
-    const settings = SettingsManager.create(cwd, this.piSettingsDirectory())
+    // 隔离用户全局 cacheWarming、重试和压缩模型覆盖，避免一次授权触发隐式付费请求。
+    const isOrca = this.models.isOrcaModel?.(config.modelId)
+    const settings = isOrca
+      ? SettingsManager.inMemory({ cacheWarming: 'off', retry: { enabled: false, maxRetries: 0 } })
+      : SettingsManager.create(cwd, this.piSettingsDirectory())
     const skillResources = config.skills && this.skills
       ? await this.skills.resolve(config.skills)
       : []
@@ -2279,7 +2334,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     ])
     execution.toolNames = toolNames
     // 恢复和正式消息投影也需要当前 MCP Schema；必须在对齐历史调用前装配完整目录。
-    const customTools = await this.createTools(context, toolNames, execution)
+    const customTools = isOrca && !selection.supportsTools ? [] : await this.createTools(context, toolNames, execution)
     await this.reconcileUncommittedToolResults(manager, run)
     const interrupted = this.reconcileInterruptedContext(manager)
     await this.reconcileAbandonedToolCalls(
@@ -3908,6 +3963,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     if (!latest) return
     const data: ModelRequestFinishedEventData = {
       modelAttemptId: attempt.id, turn, ...timing, finishReason, errorCode, outputTokens,
+      ...(attempt.orcaRequestId ? { orcaRequestId: attempt.orcaRequestId } : {}),
     }
     if (!isRunTerminalStatus(latest.status)) {
       await this.store.appendEvent({ runId: run.id, seq: 0, type: 'model.request_finished',
@@ -4689,7 +4745,11 @@ function isPathWithin(root: string, target: string): boolean {
 }
 
 function resolveModelFailureCode(signal: AbortSignal, errorMessage?: string): string {
-  if (!signal.aborted) return errorMessage?.startsWith('MODEL_EMPTY_RESPONSE:') ? 'MODEL_EMPTY_RESPONSE' : 'MODEL_ERROR'
+  if (!signal.aborted) {
+    const orca = /^(ORCA_[A-Z_]+):/.exec(errorMessage ?? '')
+    if (orca) return orca[1]
+    return errorMessage?.startsWith('MODEL_EMPTY_RESPONSE:') ? 'MODEL_EMPTY_RESPONSE' : 'MODEL_ERROR'
+  }
   if (signal.reason === 'model-timeout') return 'MODEL_TIMEOUT'
   if (signal.reason === 'model-idle-timeout') return 'MODEL_IDLE_TIMEOUT'
   if (signal.reason === 'cancelled') return 'USER_CANCELLED'

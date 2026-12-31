@@ -84,11 +84,11 @@ export function ProjectTree({ snapshot, actions, getProjectActions, sorting, pro
                 <div
                   {...sorting.getItemProps(project.id, projectSortGroup(project.id))}
                   onClick={() => toggleProjectCollapse(project.id)}
-                  className={`group flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl transition-[transform,background-color,color,box-shadow] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.985] motion-reduce:active:scale-100 ${
+                  className={`workbench-nav-row group flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 ${
                     normalizedQuery ? 'cursor-default' : 'cursor-pointer'
                   } ${
                     isDraftForProject
-                      ? 'bg-card text-foreground shadow-[var(--shadow-keiko-sm)] ring-1 ring-border/70 dark:bg-accent dark:ring-border'
+                      ? 'workbench-nav-current'
                       : 'hover:bg-accent/60 text-foreground'
                   }`}
                 >

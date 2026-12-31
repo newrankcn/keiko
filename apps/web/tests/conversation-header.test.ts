@@ -31,6 +31,7 @@ const defaults: ComponentProps<typeof ConversationHeader> = {
   isNarrow: false, onOpenSidebar: noop, currentSession: session, onRename: async () => undefined,
   handleResumeRun: noop, isGatewayHealthy: true, prepareGatewayAndInitialize: noop,
   fileManagerAvailable: true, gitAvailable: true, browserAvailable: true, terminalOpen: false, onToggleTerminal: noop,
+  bottomPanelOpen: false, onToggleBottomPanel: noop,
   rightSidebarOpen: false, activeBuiltinPage: null, onToggleBuiltinTab: noop, onToggleDetails: noop,
 }
 
@@ -107,8 +108,21 @@ describe('会话顶栏的发送状态', () => {
     expect(headerSlot(created, 'session-actions')).toBe(headerSlot(draft, 'session-actions'))
   })
 
+  it('独立标记底部面板的显隐，不把打开空面板当成启动终端', () => {
+    const closed = renderHeader().match(/<button[^>]*aria-label="展开底部面板"[^>]*>/)?.[0]
+    expect(closed).toContain('aria-controls="workbench-bottom-panel"')
+    expect(closed).toContain('aria-expanded="false"')
+
+    const open = renderHeader({ bottomPanelOpen: true })
+    const button = open.match(/<button[^>]*aria-label="收起底部面板"[^>]*>/)?.[0]
+    expect(button).toContain('aria-expanded="true"')
+    expect(button).toContain('bg-accent')
+    expect(menuItems(open)[0]).toContain('aria-expanded="false"')
+    expect(renderHeader({ onToggleBottomPanel: undefined })).not.toContain('workbench-bottom-panel')
+  })
+
   it('菜单只列出可用入口，并标出已打开的面板', () => {
-    const html = renderHeader({ terminalOpen: true, activeBuiltinPage: 'git', fileManagerAvailable: false, browserAvailable: false })
+    const html = renderHeader({ bottomPanelOpen: true, terminalOpen: true, activeBuiltinPage: 'git', fileManagerAvailable: false, browserAvailable: false })
     expect(menuItemLabels(html)).toEqual(['工作区终端', 'Git', '执行链路', '导出会话 JSON'])
     const [terminal, git, trace] = menuItems(html)
     expect(terminal).toContain('aria-expanded="true"')

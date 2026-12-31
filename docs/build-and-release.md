@@ -217,8 +217,23 @@ pnpm release:desktop --target win32-arm64
 
 脚本会校验根 `package.json` 版本与固定业务记录一致，自动复用或装配所选目标的完整服务包并嵌入 Electron 应用（macOS 作为 `extraResources/service/` 目录嵌入以支持 Mach-O 签名；Windows 将服务包整理为单个未压缩 `extraResources/service.tar` 交由外层 7z 一次固实压缩，安装阶段经 `apps/desktop/build/installer.nsh` 的 `customInstall` 钩子调用系统 `tar.exe` 一次性直接解压至 `$INSTDIR\resources\service` 并删除归档，消除 NSIS 对大量小文件的二次拷贝）；构建后钩子 `apps/desktop/build/after-pack.mjs` 会写入 `desktop-build-meta.json`（固化 `signingMode`）、执行 `@electron/fuses` 安全锁位，并在 macOS 下对随附 Mach-O 二进制签名。最终安装包、`.blockmap`、`latest-mac.yml` / `latest.yml` 与 `SHA256SUMS` 输出到 `release/desktop/<版本>/<目标>/`。
 
-- **无证书发版（当前默认）**：不配置任何证书变量即可直接本地打包或在 `.github/workflows/release.yml` 中发布到 GitHub Releases。macOS 自动做 ad-hoc 签名并跳过公证，仅输出 `.dmg` 与 `latest-mac.yml`（跳过 181 MB 级的 `.zip` 与 `.blockmap`）；Windows 输出标准未签名 NSIS 安装器与 `latest.yml`（关闭 `differentialPackage` 跳过无用 `.exe.blockmap`）；过滤 `builder-debug.yml` 等调试文件，应用内更新器自动以 `unsigned` 模式运行（检测版本并引导打开下载页）。
-- **正式签名与公证（后续无缝接入）**：无需修改代码或自建服务，将证书文件（`.p12` / `.pfx`）转成 Base64 文本填入 GitHub Actions Secrets（macOS：`MAC_CSC_LINK`、`MAC_CSC_KEY_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`；Windows：`WIN_CSC_LINK`、`WIN_CSC_KEY_PASSWORD`）后，自动产出正式签名产物并恢复输出 macOS `.zip`/`.zip.blockmap`（同时保持 `dmg.writeUpdateInfo: false` 不生成无用 `.dmg.blockmap`）与 Windows `.exe.blockmap`，启用 `electron-updater` 后台下载与重启安装。
+- **无正式系统证书**：macOS 采用 ad-hoc 签名，不做公证；Windows 输出未签名全量 NSIS 安装器。没有独立更新密钥时只产出手动安装包和旧版检查所需的 YAML，不启用独立安装；配置密钥见下节。
+- **正式系统签名与公证**：证书（`.p12` / `.pfx`）以 Base64 文本配置到 GitHub Actions Secrets（macOS：`MAC_CSC_LINK`、`MAC_CSC_KEY_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`；Windows：`WIN_CSC_LINK`、`WIN_CSC_KEY_PASSWORD`）。产物沿用 macOS `.zip`/`.zip.blockmap` 和 Windows `.exe.blockmap`，正式签名客户端继续使用 `electron-updater`，不回退到无证书路径。
+
+### 独立更新签名
+
+维护者可以在不申请系统证书的情况下，单独配置一对 **Keiko 桌面更新 Ed25519 密钥**。在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中配置：
+
+| 名称 | 存放位置 | 内容与生效范围 |
+| --- | --- | --- |
+| `KEIKO_DESKTOP_UPDATE_PUBLIC_KEY` | Actions variable | SPKI 公钥 PEM（含头尾）。构建时写入 macOS Apple Silicon 和 Windows x64 安装包的主进程代码。 |
+| `KEIKO_DESKTOP_UPDATE_PRIVATE_KEY` | 受保护的 Actions secret | 与公钥匹配的未加密 PKCS#8 私钥 PEM（含头尾）。仅发布任务对桌面更新清单签名，不注入构建进程。 |
+
+使用安全位置保存和备份私钥，不写入源码、日志或客户端。两项须同时配置或同时缺省，单独配置会使发版预检失败。本地 `release:desktop` 仅读公钥环境变量，无需私钥；下载站不能覆盖客户端信任的公钥。当前不支持自动换钥；旧版无证书安装必须手动覆盖到首个内置公钥的版本。
+
+配置后，打包从同次最终 `Keiko.app` 生成 `Keiko-<version>-darwin-arm64.app.tar.gz`（保留可执行位和内部相对链接），Windows 复用完整 `-setup.exe`。macOS 无证书版额外使用 Xcode 命令行工具编译随附的一次性替换助手。两平台的构建记录仅在流水线任务间传递，不对外发布。发布任务核对构建公钥指纹、版本及包摘要，签名清单 `desktop-update-<channel>.json` 绑定版本、通道、平台、签名模式、大小和 SHA-256。首次发布或续发时，各源先确认版本包已上传且摘要一致，再更新 GitHub `channels` Release 或 OSS `keiko/desktop/<channel>/` 下的同名清单。同步同一份清单，不倒退通道，不覆盖内容不同的同版本更新包；重新打包如改变已发包内容，须用新的版本。仅发布服务产物不推进桌面通道。
+
+独立签名只证明包来自 Keiko 发布方，不等同于 Apple Developer ID／公证或 Windows Authenticode。未配置系统证书仍可能收到系统提示。应用内更新源码已接入，未运行平台升级验收；后续可随正常发版逐步手测，不要求单独测试源或预发布版本。
 
 ## npm 发布与续发
 

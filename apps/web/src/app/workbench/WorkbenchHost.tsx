@@ -1,8 +1,8 @@
 import React, { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
-import type { AccessMode, SessionMode } from '@keiko/protocol'
+import type { SessionMode } from '@keiko/protocol'
 import { getDefaultThinkingLevel, getModelThinkingLevels, isRunTerminalStatus } from '@keiko/protocol/domain'
-import type { DeleteFileEntryResult, FileDocument, RenameFileEntryResult, SessionCapabilities, ModelProviderView, ConversationRunView } from '@keiko/protocol/gateway'
+import type { DeleteFileEntryResult, FileDocument, RenameFileEntryResult, SessionCapabilities, ModelProviderView, OrcaModelOption, ConversationRunView } from '@keiko/protocol/gateway'
 import type { Project, Run, RunStatus } from '../../models/types.js'
 import { appStore, selectCurrentAgent, selectSessionWorkingDirectory } from '../../models/workspace/app-store.js'
 import { useStore } from 'zustand'
@@ -23,7 +23,7 @@ import {
   isManagedBrowserAvailable,
   isPlanImplementationAvailable,
   isTerminalAvailable,
-  listModelProviders,
+  listModelProviders, gatewayClient,
 } from '../../models/gateway/api.js'
 import { isVersionConflictError, notifyVersionConflict } from '../../models/gateway/version-conflict.js'
 import { resolveSandboxSelectionState, useGatewayCapabilities } from '../../models/gateway/capabilities-store.js'
@@ -49,7 +49,8 @@ import { MessageTimeline } from '../../features/conversation/MessageTimeline.js'
 import { SessionTodoList } from '../../features/conversation/SessionTodoList.js'
 import { QuestionComposer, type QuestionDraft } from '../../features/conversation/QuestionComposer.js'
 import { AutomationFollowupComposer } from '../../features/conversation/AutomationFollowupComposer.js'
-import { PromptComposer, type AvailableModelOption } from '../../features/conversation/PromptComposer.js'
+import { PromptComposer } from '../../features/conversation/PromptComposer.js'
+import { conversationModels, draftModelId, isOrcaSelection } from '../../features/conversation/conversation-models.js'
 import type { PromptEditorHandle } from '../../features/conversation/PromptEditor.js'
 import { ProjectManager } from '../../features/project/ProjectManager.js'
 import { SystemDirectoryPicker } from '../../features/directory-picker/SystemDirectoryPicker.js'
@@ -122,6 +123,13 @@ const AutomationDetailPage = lazy(() => import('../../features/automations/Autom
 
 export type WorkbenchAutomationView = 'list' | 'create' | 'detail' | 'edit'
 
+/** 抽屉退场后恢复导航按钮的焦点；若其他入口已获得焦点，则由该入口继续处理。 */
+function restoreDrawerFocus(event: Event, button: HTMLButtonElement | null) {
+  if (!button || document.activeElement !== document.body) return
+  event.preventDefault()
+  button.focus({ preventScroll: true })
+}
+
 /** 工作台路由装配入口，连接会话模型与各区域的固定操作。 */
 export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automationView }: {
   /** 鉴权失效时先验证最新凭据，确认失效后卸载任务台并交回登录页。 */
@@ -172,8 +180,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const isWide = windowWidth >= RIGHT_SIDEBAR_MIN_WIDTH
   const isNarrow = windowWidth < LEFT_SIDEBAR_MIN_WIDTH
   const [sessionDrawerOpen, setSessionDrawerOpen] = useState(false)
+  const leftSidebarButtonRef = useRef<HTMLButtonElement>(null)
+  const rightSidebarButtonRef = useRef<HTMLButtonElement>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [rightSidebar, setRightSidebar] = useState(createInitialRightSidebarState)
+  const [bottomPanelOpen, setBottomPanelOpen] = useState(false)
   const [browserExpanded, setBrowserExpanded] = useState(false)
   const [sidebarBrowserHost, setSidebarBrowserHost] = useState<HTMLDivElement | null>(null)
   const [expandedBrowserHost, setExpandedBrowserHost] = useState<HTMLDivElement | null>(null)
@@ -338,10 +349,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const gatewayInitRequest = useRef<{ promise: Promise<void>; verified: boolean } | null>(null)
   const sessionListRequest = useRef<Promise<void> | null>(null)
   const sessionListRefreshAgain = useRef(false)
-  const [isUpdatingPermission, setIsUpdatingPermission] = useState(false)
+  const [isUpdatingModelSettings, setIsUpdatingModelSettings] = useState(false)
   const [draftAgentId, setDraftAgentId] = useState<string>('')
-  const [draftPermissionMode, setDraftPermissionMode] = useState<AccessMode | null>(null)
-  useEffect(() => { setDraftPermissionMode(null) }, [draftAgentId, sessionId])
   const [draftProjectId, setDraftProjectId] = useState<string | null>(null)
   const [draftSessionMode, setDraftSessionMode] = useState<SessionMode>('normal')
   const [isUpdatingSessionMode, setIsUpdatingSessionMode] = useState(false)
@@ -496,45 +505,51 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const effectiveProjectId = currentSession ? currentSession.projectId : draftProjectId
   const effectiveProject = projects.find((p) => p.id === effectiveProjectId)
   const effectiveWorkDirectory = currentSession ? currentSession.workDirectory ?? null : draftWorkDirectory
-  // 无 chat:full_access 权限且目标智能体默认 full 时，草稿默认降级为 auto，避免新会话首次发送被 403 拦截。
-  const effectiveDraftPermissionMode: AccessMode | null =
-    !canFullAccess && draftPermissionMode == null && effectiveAgent?.accessMode === 'full'
-      ? 'auto'
-      : draftPermissionMode
 
   // 选择器只服务于打开时的会话和权限上下文，切换后销毁并取消旧目录请求。
   useEffect(() => { setIsPickingRunDirectory(false) }, [
-    effectiveAgentId, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveDraftPermissionMode, isGatewayHealthy, isAutomationView, isSandboxMode,
+    effectiveAgentId, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveAgent?.accessMode,
+    canFullAccess, isGatewayHealthy, isAutomationView, isSandboxMode,
   ])
   // 切换会话、项目、智能体或显式工作目录后，文件管理器回归对应上下文的默认起点（智能体对话默认回到 ~）。
   useEffect(() => { setCustomFileManagerRoot(null) }, [
     currentSession?.id, effectiveProject?.id, effectiveWorkDirectory, effectiveAgent?.id,
   ])
 
-  // 计算所有启用的可用模型选项
-  const availableModels: AvailableModelOption[] = useMemo(() => {
-    const options: AvailableModelOption[] = []
-    for (const provider of modelProviders) {
-      if (!provider.enabled) continue
-      for (const model of provider.models) {
-        if (!model.enabled) continue
-        options.push({
-          compositeId: `${provider.id}/${model.id}`,
-          label: model.name || model.id,
-          providerName: provider.name || provider.id,
-          supportsImages: model.capabilities.includes('vision'),
-          capabilities: model.capabilities,
-          thinkingLevels: model.thinkingLevels,
-          defaultThinkingLevel: model.defaultThinkingLevel,
-        })
-      }
+  const gatewayCapabilities = useGatewayCapabilities()
+  const allowOrca = gatewayCapabilities.orcaTokenPlan && canWriteChat && isGatewayHealthy &&
+    !isAutomationView && !isAutomationSession && !currentSessionSource?.isExternal
+  const [orcaModels, setOrcaModels] = useState<OrcaModelOption[]>([])
+  const [orcaLoading, setOrcaLoading] = useState(false)
+  const orcaRequest = useRef<AbortController | null>(null)
+  // 进入工作台和打开菜单时仅向 Gateway 读取本地目录，方便看到团队管理员的更新。
+  const readOrcaModels = useCallback(() => {
+    if (!allowOrca || orcaRequest.current) return
+    const controller = new AbortController()
+    orcaRequest.current = controller
+    setOrcaLoading(true)
+    void gatewayClient.listOrcaModels(controller.signal).then((items) => {
+      if (!controller.signal.aborted) setOrcaModels(items)
+    }).catch(() => {
+      // 临时读取失败不清空已有选择；解除授权由成功返回的空目录反映。
+    }).finally(() => {
+      if (orcaRequest.current === controller) { orcaRequest.current = null; setOrcaLoading(false) }
+    })
+  }, [allowOrca])
+  useEffect(() => {
+    if (!allowOrca) { setOrcaModels([]); setOrcaLoading(false); return }
+    readOrcaModels()
+    return () => {
+      orcaRequest.current?.abort()
+      orcaRequest.current = null
     }
-    return options
-  }, [modelProviders])
+  }, [allowOrca, readOrcaModels])
+  const availableModels = useMemo(() => conversationModels(modelProviders, allowOrca ? orcaModels : []),
+    [allowOrca, modelProviders, orcaModels])
 
   // 已有会话使用服务端偏好，草稿才沿用设备上次使用的模型。
-  const lastAvailableModelId = availableModels.some((model) => model.compositeId === lastModelId) ? lastModelId : undefined
-  const effectiveModelId = currentSession ? currentSession.modelId ?? effectiveAgent?.modelId : lastAvailableModelId ?? effectiveAgent?.modelId
+  const effectiveModelId = currentSession ? currentSession.modelId ?? effectiveAgent?.modelId
+    : draftModelId(availableModels, lastModelId, effectiveAgent?.modelId, modelProviders)
   const effectiveModel = availableModels.find((model) => model.compositeId === effectiveModelId)
   const rememberedThinkingLevel = currentSession ? currentSession.thinkingLevel ?? undefined
     : effectiveModelId ? thinkingSelections[effectiveModelId] : undefined
@@ -743,10 +758,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     Boolean(activeRun && !isRunTerminalStatus(activeRun.status))
   const canImplementPlan = Boolean(!isSandboxMode && isPlanImplementationAvailable() && currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun &&
     canWriteChat && isGatewayHealthy && !currentSessionExpired &&
-    (canFullAccess || (currentSession.permissionMode ?? effectiveAgent?.accessMode) !== 'full') &&
+    (canFullAccess || currentSession.permissionMode !== 'full') &&
     inputQueue.snapshot?.sessionId === currentSession.id && !inputQueue.error && !queueInputs && !conversation.isLoading && !conversation.error &&
-    !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode)
-  const gatewayCapabilities = useGatewayCapabilities()
+    !isUpdatingModelSettings && !isUpdatingWorktree && !isUpdatingSessionMode)
   const sandboxState = resolveSandboxSelectionState(gatewayCapabilities)
   const sandboxModeMismatched = Boolean(
     currentSession &&
@@ -766,7 +780,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     projectId: isSandboxMode ? null : draftProjectId,
     workDirectory: isSandboxMode ? null : effectiveWorkDirectory,
     sessionMode: isSandboxMode ? 'normal' : (currentSession?.mode ?? draftSessionMode),
-    permissionMode: (currentSession ? currentSession.permissionMode : effectiveDraftPermissionMode) ?? null,
     modelId: effectiveModelId,
     thinkingLevel: effectiveThinkingLevel,
     canStartRun: canSubmitInput && !sandboxUnavailableForRun && !sandboxModeMismatched,
@@ -807,7 +820,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   /** 进入新会话输入区，支持指定项目或目标智能体恢复尚未发送的草稿。 */
   const handleStartNewSession = (projectId?: string | null, agentId?: string) => {
     setDraftSessionMode('normal')
-    setDraftPermissionMode(null)
     setDraftProjectId(projectId ?? null)
     setDraftWorkDirectory(null)
     if (agentId) {
@@ -845,9 +857,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
 
   /** 保存会话模型后增量刷新窗口与会话统计，清除旧等级以继承新模型默认值。 */
   const handleSelectModel = async (modelId: string) => {
-    if (!effectiveAgentId || isUpdatingPermission) return
+    if (!effectiveAgentId || isUpdatingModelSettings) return
     if (!currentSession) { appStore.getState().setLastModelSelection(modelId); return }
-    setIsUpdatingPermission(true)
+    setIsUpdatingModelSettings(true)
     try {
       const updated = await updateSession(currentSession.id, { modelId, thinkingLevel: null }, currentSession.revision)
       if (alive.current) {
@@ -862,14 +874,14 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
         toast.error(`切换模型失败：${(cause as Error).message}`)
       }
     }
-    finally { if (alive.current) setIsUpdatingPermission(false) }
+    finally { if (alive.current) setIsUpdatingModelSettings(false) }
   }
 
   /** 只在服务端保存成功后显示新的会话思考等级。 */
   const handleSelectThinkingLevel = async (thinkingLevel: import('@keiko/protocol/domain').ThinkingLevel) => {
-    if (!effectiveModelId || isUpdatingPermission) return
+    if (!effectiveModelId || isUpdatingModelSettings) return
     if (!currentSession) { appStore.getState().setLastModelSelection(effectiveModelId, thinkingLevel); return }
-    setIsUpdatingPermission(true)
+    setIsUpdatingModelSettings(true)
     try {
       const updated = await updateSession(currentSession.id, { thinkingLevel }, currentSession.revision)
       if (alive.current) updateSessionInStore(updated)
@@ -880,38 +892,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
         toast.error(`切换思考等级失败：${(cause as Error).message}`)
       }
     }
-    finally { if (alive.current) setIsUpdatingPermission(false) }
-  }
-
-  /** 保存当前会话的权限偏好；草稿随创建提交，null 恢复继承 Agent。 */
-  const handleSelectPermissionMode = async (permissionMode: AccessMode | null) => {
-    if (!effectiveAgent || isUpdatingPermission || submission.pending) return
-    if (!canWriteChat) {
-      toast.error('当前账号缺少会话操作权限（chat:write）')
-      return
-    }
-    const nextEffectiveMode = permissionMode ?? effectiveAgent.accessMode ?? 'auto'
-    if (nextEffectiveMode === 'full' && !canFullAccess) {
-      toast.error('当前账号缺少切换免审批 Full 模式的权限（chat:full_access）')
-      return
-    }
-    if (!currentSession) { setDraftPermissionMode(permissionMode); return }
-    if ((currentSession.permissionMode ?? null) === permissionMode) return
-    setIsUpdatingPermission(true)
-    try {
-      const updated = await updateSession(currentSession.id, { permissionMode }, currentSession.revision)
-      if (!alive.current) return
-      appStore.getState().updateSessionInStore(updated)
-      toast.success(`${permissionMode === null ? '当前会话已恢复跟随智能体权限' : `当前会话已切换为${permissionMode === 'full' ? '完全访问' : '自动访问'}`}，尚未开始执行的工具操作立即生效`)
-    } catch (err) {
-      if (isVersionConflictError(err)) {
-        notifyVersionConflict({ resourceLabel: '会话权限', onRefresh: () => refreshSessionData() })
-      } else {
-        toast.error(`切换会话权限失败: ${(err as Error).message}`)
-      }
-    } finally {
-      if (alive.current) setIsUpdatingPermission(false)
-    }
+    finally { if (alive.current) setIsUpdatingModelSettings(false) }
   }
 
   /** 中止当前正在运行的任务。 */
@@ -1037,8 +1018,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     promptDisabledReason = '会话不存在或已删除，请从侧栏选择会话或新建会话'
   } else if (conversation.error) {
     promptDisabledReason = '会话同步失败，请刷新后重试'
-  } else if (isUpdatingPermission) {
-    promptDisabledReason = '正在保存会话权限，请稍候'
+  } else if (isUpdatingModelSettings) {
+    promptDisabledReason = '正在保存模型设置，请稍候'
   } else if (!isGatewayHealthy) {
     promptDisabledReason = '服务未连接，请先确保本地 Keiko Gateway 已启动'
   } else if (currentSession && currentSessionExpired) {
@@ -1094,23 +1075,22 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   // 有会话路由时等待目标会话加载；Store 已选中会话但路由仍在草稿页时，不再查询草稿目录。
   const gitStatusTargetReady = (sessionId ? currentSession !== null : selectedSessionId === null) &&
     (!effectiveProjectId || effectiveProject !== undefined) && effectiveAgent?.id === effectiveAgentId
-  const gitAccess = useMemo(
-    () => (currentSession ? { sessionId: currentSession.id } : { permissionMode: effectiveDraftPermissionMode }),
-    [currentSession, effectiveDraftPermissionMode],
-  )
+  const directoryAccess = useMemo(() => currentSession ? { sessionId: currentSession.id } : {}, [currentSession])
   const { principal } = useAuth()
   const terminalOwner = principal?.isAdmin && isTerminalAvailable() ? principal.kind + ':' + principal.userId : undefined
   const terminalTarget = useMemo(() => terminalOwner && gitDirectory &&
     effectiveAgent?.id === effectiveAgentId && (!sessionId || currentSession) && (!effectiveProjectId || effectiveProject)
-    ? { agentId: effectiveAgentId, path: gitDirectory, ...gitAccess } : null,
+    ? { agentId: effectiveAgentId, path: gitDirectory, ...directoryAccess } : null,
   [terminalOwner, gitDirectory, effectiveAgent, effectiveAgentId, sessionId,
-    currentSession, effectiveProjectId, effectiveProject, gitAccess])
-  const terminal = useTerminalWorkspace(
-    terminalOwner,
-    isAutomationView || isSandboxMode ? null : terminalTarget,
-    isGatewayHealthy && !currentSessionExpired && !isAutomationView && !isSandboxMode,
+    currentSession, effectiveProjectId, effectiveProject, directoryAccess])
+  const terminal = useTerminalWorkspace({
+    owner: terminalOwner,
+    target: isAutomationView || isSandboxMode ? null : terminalTarget,
+    canCreate: isGatewayHealthy && !currentSessionExpired,
+    panelOpen: bottomPanelOpen,
+    onPanelOpenChange: setBottomPanelOpen,
     onAuthenticationRequired,
-  )
+  })
   const fileManagerAvailable = !isSandboxMode && canReadFileManager && fileManagerRoots.length > 0
   const fileManagerUnavailableReason = !canReadFileManager
     ? ('no-permission' as const)
@@ -1135,13 +1115,16 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const handleDrawerCloseAutoFocus = useCallback((event: Event) => {
     const editor = focusAfterDrawerClose.current
     focusAfterDrawerClose.current = null
-    if (!editor || editor !== promptInputRef.current || editor.disabled) return
-    event.preventDefault()
-    editor.focus()
+    if (editor && editor === promptInputRef.current && !editor.disabled) {
+      event.preventDefault()
+      editor.focus()
+      return
+    }
+    restoreDrawerFocus(event, rightSidebarButtonRef.current)
   }, [])
   const canAddReference = Boolean(currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun && canWriteChat) &&
     isGatewayHealthy && !currentSessionExpired && !conversation.isLoading && !conversation.error &&
-    !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode && !submission.pending
+    !isUpdatingModelSettings && !isUpdatingWorktree && !isUpdatingSessionMode && !submission.pending
   const handleAddReference = useCallback((content: string, comment?: string, planTitle?: string) => {
     const editor = promptInputRef.current
     if (!sessionId || appStore.getState().currentSessionId !== sessionId || !editor || editor.disabled) return false
@@ -1185,6 +1168,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       : '/'
   const left = <InternalRegion slot="sidebar.left" fallback={LeftSidebar} props={{
     narrow: isNarrow, open: sessionDrawerOpen, onOpenChange: setSessionDrawerOpen,
+    onCloseAutoFocus: (event: Event) => restoreDrawerFocus(event, leftSidebarButtonRef.current),
     width: visibleLeftWidth,
     resizeHandle: (
       <SidebarResizeHandle
@@ -1210,9 +1194,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
           navigate('/automations')
           setSessionDrawerOpen(false)
         }}
-        className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-[13px] font-medium transition-[transform,background-color,color,box-shadow] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.985] motion-reduce:active:scale-100 cursor-pointer ${
+        className={`workbench-nav-row flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-[13px] font-medium ${
           isAutomationView
-            ? 'bg-card text-foreground shadow-[var(--shadow-keiko-sm)] ring-1 ring-border/70 dark:bg-accent dark:ring-border'
+            ? 'workbench-nav-current'
             : 'text-foreground/85 hover:bg-accent/70 hover:text-foreground'
         }`}
       >
@@ -1252,11 +1236,13 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const headerRunStatus: RunStatus | undefined = activeRun && activeRun.sessionId === activeSessionId ? activeRun.status
     : submission.pending?.runId && submission.pending.sessionId === activeSessionId ? 'pending' : undefined
   const header = <ConversationHeader isNarrow={isNarrow} onOpenSidebar={() => setSessionDrawerOpen(true)}
+    leftSidebarButtonRef={leftSidebarButtonRef} rightSidebarButtonRef={rightSidebarButtonRef}
     currentSession={currentSession} runStatus={headerRunStatus} effectiveProject={effectiveProject} onRename={handleRenameSession}
     handleResumeRun={handleResumeRun} isGatewayHealthy={isGatewayHealthy} prepareGatewayAndInitialize={prepareGatewayAndInitialize}
-    contextWindow={modelProviders.flatMap((provider) => provider.models
+    contextWindow={effectiveModel?.contextWindow ?? modelProviders.flatMap((provider) => provider.models
       .filter((model) => `${provider.id}/${model.id}` === effectiveModelId))[0]?.contextWindow}
-    terminalOpen={terminal.open} onToggleTerminal={terminal.toggle}
+    terminalOpen={terminal.terminalOpen} onToggleTerminal={terminal.toggle}
+    bottomPanelOpen={terminal.visible} onToggleBottomPanel={terminal.panelAvailable ? () => setBottomPanelOpen(value => !value) : undefined}
     fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} browserAvailable={browserAvailable}
     rightSidebarOpen={rightSidebar.open} rightSidebarDocked={isWide && rightSidebar.open} activeBuiltinPage={activeRightPage}
     onToggleBuiltinTab={handleToggleBuiltinTab} onToggleDetails={handleToggleRightSidebar}
@@ -1268,6 +1254,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     replyToStateRef.current.select(target)
     promptInputRef.current?.focus()
   }, [])
+  const promptDisabled = !canWriteChat || isUpdatingModelSettings || isUpdatingWorktree || isUpdatingSessionMode ||
+    Boolean(conversation.error) || !isGatewayHealthy || sandboxUnavailableForRun || sandboxModeMismatched ||
+    Boolean(sessionId && !currentSession && hasLoadedSessions) ||
+    (currentSession ? (currentSessionExpired || (currentSessionCapabilities !== undefined && !canSubmitInput)) : false)
   const timeline = (
   <MessageTimeline
     key={`timeline:${timelineKey}`}
@@ -1289,16 +1279,17 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     onOpenFileChange={handleOpenFileChange}
     onImplementPlan={canImplementPlan ? submission.implementPlan : undefined}
     currentAgent={effectiveAgent}
+    showInputHint={!promptDisabled && !pendingQuestion && !isAutomationSession}
     hideApproval={currentSessionExpired}
     replies={inputQueue.snapshot?.replies}
     replyTargets={replies.targets}
     onReplyTo={handleReplyTo}
     onAddReference={canAddReference ? handleAddReference : undefined}
-    canEditMessages={canWriteChat && isGatewayHealthy && !hasQueuedInputs && !isUpdatingPermission && !currentSessionExpired &&
+    canEditMessages={canWriteChat && isGatewayHealthy && !hasQueuedInputs && !isUpdatingModelSettings && !currentSessionExpired &&
       !sandboxUnavailableForRun && !sandboxModeMismatched && !!currentSessionCapabilities?.canStartRun}
     onRetrySend={canWriteChat && isGatewayHealthy && !currentSessionExpired && !isSessionSyncing && !replies.loading &&
       !sandboxUnavailableForRun && !sandboxModeMismatched &&
-      !conversation.error && !submission.pending && !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode &&
+      !conversation.error && !submission.pending && !isUpdatingModelSettings && !isUpdatingWorktree && !isUpdatingSessionMode &&
       (currentSession ? canSubmitInput : !sessionId) ? submission.retry : undefined}
     onContinue={submission.continueRun}
     onResend={submission.resend}
@@ -1377,7 +1368,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     queueContent={<SessionInputQueue key={timelineKey}
       snapshot={inputQueue.snapshot} error={inputQueue.error} onSnapshot={inputQueue.accept}
       operatorId={principal?.userId}
-      disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || !canSubmitInput || isUpdatingPermission || sandboxUnavailableForRun || sandboxModeMismatched}
+      disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || !canSubmitInput || isUpdatingModelSettings || sandboxUnavailableForRun || sandboxModeMismatched}
       canSteer={canWriteChat && activeRun?.status === 'running' && activeRun.execution.origin.kind === 'local' && !pendingApproval && !pendingQuestion} />}
     questionContent={pendingQuestion ? <QuestionComposer key={`${pendingQuestion.runId}:${pendingQuestion.id}`}
       question={pendingQuestion} drafts={questionDrafts.current}
@@ -1385,7 +1376,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       onResolved={conversation.refresh} onStop={() => void handleCancelRun()} /> : undefined}
     draftKey={promptDraftKey}
     inputRef={promptInputRef}
-    replyControl={<ChannelReplyControl key={timelineKey} replies={replies} disabled={!!submission.pending || isUpdatingPermission} />}
+    replyControl={<ChannelReplyControl key={timelineKey} replies={replies} disabled={!!submission.pending || isUpdatingModelSettings} />}
     attachmentMode={attachmentMode}
     attachmentUnavailableReason={isSandboxMode && !gatewayCapabilities.sandboxChatAttachments ? '请升级 Gateway 后再添加沙盒会话附件' : undefined}
     sandboxDirectMcpAvailable={gatewayCapabilities.mcpDirectCatalog}
@@ -1393,19 +1384,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     sessionMode={isSandboxMode ? 'normal' : (currentSession ? currentSession.mode : draftSessionMode)}
     onSelectSessionMode={handleSelectSessionMode}
     canSelectSessionMode={!isSandboxMode && canWriteChat && isGatewayHealthy && !currentSessionExpired &&
-      !isUpdatingSessionMode && !isUpdatingWorktree && !isUpdatingPermission && !submission.pending && !hasQueuedInputs}
+      !isUpdatingSessionMode && !isUpdatingWorktree && !isUpdatingModelSettings && !submission.pending && !hasQueuedInputs}
     modelId={effectiveModelId}
     modelSupportsImages={effectiveModel?.supportsImages}
-    disabled={
-      !canWriteChat ||
-      isUpdatingPermission || isUpdatingWorktree || isUpdatingSessionMode ||
-      !!conversation.error ||
-      !isGatewayHealthy ||
-      sandboxUnavailableForRun ||
-      sandboxModeMismatched ||
-      Boolean(sessionId && !currentSession && hasLoadedSessions) ||
-      (currentSession ? (currentSessionExpired || (currentSessionCapabilities !== undefined && !canSubmitInput)) : false)
-    }
+    disabled={promptDisabled}
     disabledReason={!canWriteChat ? '当前账号仅有只读浏览权限，无法发起或修改对话任务' : promptDisabledReason}
     isSyncing={isSessionSyncing || replies.loading || Boolean(submission.pending)}
     isRunning={isRunActive || hasQueuedInputs}
@@ -1420,9 +1402,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     agents={agents}
     currentAgent={effectiveAgent}
     defaultAgentId={defaultAgentId}
-    onSelectAgent={(agentId) => {
+    onSelectAgent={submission.pending ? undefined : (agentId) => {
       const nextAgent = agents.find((a) => a.id === agentId)
-      const nextIsSandbox = nextAgent?.executionMode === 'sandbox'
+      if (!nextAgent) return
+      const nextIsSandbox = nextAgent.executionMode === 'sandbox'
       if (!currentSession) {
         setDraftAgentId(agentId)
         if (nextIsSandbox) {
@@ -1437,26 +1420,23 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
           }
         }
       } else {
-        setDraftAgentId(agentId)
-        setDraftProjectId(nextIsSandbox ? null : (currentSession.projectId ?? null))
-        setDraftWorkDirectory(null)
-        setDraftSessionMode('normal')
-        selectSession(null)
-        toast.info(`已切换至智能体 ${nextAgent?.name || agentId}，可直接输入开始新会话`)
+        const projectUnavailable = nextIsSandbox || Boolean(effectiveProject?.agentId && effectiveProject.agentId !== agentId)
+        handleStartNewSession(projectUnavailable ? null : currentSession.projectId, agentId)
+        toast.info(`已切换至智能体 ${nextAgent.name || agentId}，可直接输入开始新会话`)
       }
     }}
     availableModels={availableModels}
+    onOpenModelMenu={allowOrca ? readOrcaModels : undefined}
+    orcaLoading={orcaLoading}
+    orcaSelected={isOrcaSelection(effectiveModelId, modelProviders)}
     canSelectModelSettings={canWriteChat && !isRunActive && !inputQueue.snapshot?.activeRunId && (!hasPendingDispatch || Boolean(inputQueue.snapshot?.pausedReason))}
     onSelectModel={handleSelectModel}
     thinkingLevel={effectiveThinkingLevel}
     onSelectThinkingLevel={handleSelectThinkingLevel}
     sessionId={currentSession?.id}
-    permissionMode={currentSession ? currentSession.permissionMode : effectiveDraftPermissionMode}
-    effectiveAccessMode={isRunActive ? activeRun?.effectiveAccessPolicy?.mode : undefined}
-    canSelectPermissionMode={canWriteChat && isGatewayHealthy && !currentSessionExpired && !conversation.error &&
-      !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode}
-    allowFullAccess={canFullAccess}
-    onSelectPermissionMode={handleSelectPermissionMode}
+    permissionMode={currentSession?.permissionMode}
+    effectiveAccessMode={activeRun && activeRun.sessionId === currentSession?.id && !isRunTerminalStatus(activeRun.status)
+      ? activeRun.effectiveAccessPolicy?.mode : undefined}
     projects={projects.filter(
       (project) => !project.agentId || project.agentId === effectiveAgentId,
     )}
@@ -1509,7 +1489,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   />
   </>
   const automationsLayout = useMemo(
-    () => ({ isNarrow, onOpenSidebar: () => setSessionDrawerOpen(true) }),
+    () => ({ isNarrow, sidebarButtonRef: leftSidebarButtonRef, onOpenSidebar: () => setSessionDrawerOpen(true) }),
     [isNarrow],
   )
   const main = isAutomationView ? (
@@ -1534,7 +1514,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       </Suspense>
     </AutomationsWorkbenchLayoutContext.Provider>
   ) : (
-    <InternalRegion slot="main" fallback={ConversationPane} props={{ header, timeline, composer, terminal: terminal.panel }} />
+    <InternalRegion slot="main" fallback={ConversationPane} props={{ timeline, composer }} />
   )
   const renderRightTabContent = (tab: RenderableRightSidebarTab, active: boolean) => {
     if (tab.kind === 'builtin') {
@@ -1620,8 +1600,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       }
       // 上下文变化时按 key 重建侧栏，避免沿用旧会话的改动、差异或提交信息；项目文件夹增删由内部增量同步。
       return <InternalRegion slot="sidebar.right.tab" id="git" fallback={GitChangesPanel}
-        key={JSON.stringify([effectiveAgent.id, gitAccess])} props={{
-          agentId: effectiveAgent.id, directory: gitDirectory, roots: workspaceRoots, access: gitAccess,
+        key={JSON.stringify([effectiveAgent.id, directoryAccess])} props={{
+          agentId: effectiveAgent.id, directory: gitDirectory, roots: workspaceRoots, access: directoryAccess,
           modelId: effectiveModelId ?? undefined, isRunning: isRunActive || hasQueuedInputs,
           refreshKey: gitRefreshKey, focusedRootPath: focusedGitRoot?.path ?? null, focusedRootNonce: focusedGitRoot?.nonce ?? 0,
           onChanged: () => setGitRefreshKey((value) => value + 1),
@@ -1736,9 +1716,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     )}
     <InternalRegion slot="overlay" id="session-edit" fallback={SessionDialogs} props={rows.dialogs} />
     {!isSandboxMode && !isAutomationView && isPickingRunDirectory && isGatewayHealthy && effectiveAgent && <InternalRegion slot="overlay" id="directory" fallback={SystemDirectoryPicker}
-      key={JSON.stringify([effectiveAgent.id, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveDraftPermissionMode])} props={{
+      key={JSON.stringify([effectiveAgent.id, currentSession?.id, effectiveProjectId, currentSession?.permissionMode])} props={{
         title: '选择会话工作目录', initialPath: effectiveWorkDirectory ?? effectiveProject?.directory ?? effectiveAgent.workspace,
-        context: { agentId: effectiveAgent.id, ...(currentSession ? { sessionId: currentSession.id } : { permissionMode: effectiveDraftPermissionMode }) },
+        context: { agentId: effectiveAgent.id, ...directoryAccess },
         onSelect: async (path: string) => {
           if (currentSession) await setWorkDirectory(currentSession.id, path)
           else setDraftWorkDirectory(path)
@@ -1748,6 +1728,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     <InternalRegion slot="overlay" id="project" fallback={ProjectManager} props={{
       open: projectManagerOpen, onOpenChange: setProjectManagerOpen, initialProject: projectToEdit, initialAction: projectAction,
       agents, sessions, runStatuses: visibleSessionRunStatuses, DirectoryPicker: SystemDirectoryPicker,
+      onCloseAutoFocus: isNarrow ? (event: Event) => {
+        const button = leftSidebarButtonRef.current
+        if (!button?.isConnected) return
+        event.preventDefault()
+        button.focus({ preventScroll: true })
+      } : undefined,
       onSaved: (project) => setProjects([project, ...appStore.getState().projects.filter((item) => item.id !== project.id)]),
       onDeleted: handleProjectDeleted,
     }} />
@@ -1756,7 +1742,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       newProjectDescription, setNewProjectDescription, effectiveWorkDirectory, isCreatingProject,
     }} />
   </>
-  return <InternalRegion slot="root" fallback={AppFrame} props={{ left, main, right, overlay }} />
+  return <InternalRegion slot="root" fallback={AppFrame} props={{
+    left, header: isAutomationView ? null : header, main, right, overlay,
+    bottom: { open: terminal.visible, onClose: () => setBottomPanelOpen(false), renderContent: terminal.renderContent },
+  }} />
 }
 
 /** 自动化分块加载期间仅在工作台主区显示加载状态，避免闪烁或覆盖左侧导航栏。 */

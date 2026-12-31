@@ -24,6 +24,8 @@ interface ProjectManagerProps {
   runStatuses: Record<string, RunStatus | null>
   onSaved: (project: Project) => void
   onDeleted: (projectId: string) => void
+  /** 窄屏抽屉内触发弹窗时，原按钮随抽屉卸载，交由宿主在关闭后回退焦点。 */
+  onCloseAutoFocus?: (event: Event) => void
   DirectoryPicker: ComponentType<DirectoryPickerProps>
 }
 
@@ -39,7 +41,7 @@ function sessionRunStatus(session: Session, runStatuses: Record<string, RunStatu
 }
 
 /** 项目新建与编辑弹窗；登记现有目录，编辑不改变会话归属。删除时移除空闲归属会话，进行中的关联会话会阻止删除。 */
-export function ProjectManager({ open, onOpenChange, initialProject, initialAction = 'edit', agents, sessions, runStatuses, onSaved, onDeleted, DirectoryPicker }: ProjectManagerProps) {
+export function ProjectManager({ open, onOpenChange, initialProject, initialAction = 'edit', agents, sessions, runStatuses, onSaved, onDeleted, onCloseAutoFocus, DirectoryPicker }: ProjectManagerProps) {
   const [editing, setEditing] = useState<Project | null>(null)
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
@@ -189,7 +191,7 @@ export function ProjectManager({ open, onOpenChange, initialProject, initialActi
   }
 
   return <Dialog open={open} onOpenChange={(value) => { if (!busy) onOpenChange(value) }}>
-    <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto">
+    <DialogContent onCloseAutoFocus={onCloseAutoFocus} className="sm:max-w-2xl max-h-[85vh] overflow-y-auto">
       <DialogHeader>
         <DialogTitle>{deleteTarget ? '删除项目' : initialProject ? '编辑项目' : '新建项目'}</DialogTitle>
         <DialogDescription>{deleteTarget

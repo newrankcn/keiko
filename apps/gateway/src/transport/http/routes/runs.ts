@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type {
   AgentCatalog,
   AgentConfig,
+  RunAdmissionOptions,
   Session,
   SessionStore,
   TaskRuntime,
@@ -11,6 +12,17 @@ import { isPlanImplementationTarget, isRunTerminalStatus, parseSessionKey } from
 import { GATEWAY_ERROR_CODES, type ImplementSessionPlanResponse, type RunEventPage } from '@keiko/protocol/gateway'
 import { principalHasPermission } from '../../../infrastructure/rbac/auth-service.js'
 import { isAllowedOrigin } from '../security.js'
+
+function hasChatFullAccess(request: FastifyRequest): boolean {
+  const principal = request.authPrincipal
+  return Boolean(principal && principalHasPermission(principal, 'chat:full_access'))
+}
+
+function explicitFullAccessDenied(): Error {
+  return Object.assign(new Error('当前会话显式设置为完全访问，账号缺少 chat:full_access 权限'), {
+    code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
+  })
+}
 
 /** 注册 Run 控制、状态查询与可续读 SSE；额外来源与 HTTP 共用已解析的启动白名单。 */
 export function registerRunRoutes(
@@ -27,19 +39,26 @@ export function registerRunRoutes(
 ): void {
   const { store, runtime } = dependencies
 
-  /** 阻止无 chat:full_access 的主体在有效模式为 full 的既有会话上发起或恢复执行。 */
-  const assertSessionFullAccessAllowed = (request: FastifyRequest, session: Session): void => {
-    if (request.authPrincipal && principalHasPermission(request.authPrincipal, 'chat:full_access')) return
-    const agent = dependencies.agents?.get(session.agentId)
-      ?? (dependencies.agentConfig?.id === session.agentId ? dependencies.agentConfig : undefined)
-    if (agent && resolveSessionPermissionMode(session, agent) === 'full') {
-      throw Object.assign(new Error('当前会话处于免审批 Full 模式，账号缺少 chat:full_access 权限，请先将权限模式切换为自动访问'), {
-        code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
-      })
+  /** 自动化恢复保留有效模式校验；普通聊天仅限制显式 Full 会话。 */
+  const runAdmission = async (request: FastifyRequest, runId: string): Promise<RunAdmissionOptions | undefined> => {
+    if (hasChatFullAccess(request)) return undefined
+    const run = await store.getRun(runId)
+    const session = run ? await store.getSession(run.sessionId) : null
+    if (session && parseSessionKey(session.sessionKey).kind === 'automation') {
+      const agent = dependencies.agents?.get(session.agentId)
+        ?? (dependencies.agentConfig?.id === session.agentId ? dependencies.agentConfig : undefined)
+      if (agent && resolveSessionPermissionMode(session, agent) === 'full') {
+        throw Object.assign(new Error('当前自动化会话处于免审批 Full 模式，账号缺少 chat:full_access 权限'), {
+          code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
+        })
+      }
+      return undefined
     }
+    if (session?.permissionMode === 'full') throw explicitFullAccessDenied()
+    return { allowExplicitFullAccess: false }
   }
 
-  /** 校验自动化 Run 唤醒资格（回答提问、手动恢复前复核规则状态与创建者当前权限）。 */
+  /** 手动恢复自动化 Run 前继续复核规则状态与创建者权限。 */
   const assertAutomationRunResumable = async (runId: string): Promise<void> => {
     if (!dependencies.automations) return
     const run = await store.getRun(runId)
@@ -52,13 +71,6 @@ export function registerRunRoutes(
     }
   }
 
-  /** 按 Run 反查所属会话并复用 Full 模式执行校验，覆盖编辑、继续与中断恢复入口。 */
-  const assertRunFullAccessAllowed = async (request: FastifyRequest, runId: string): Promise<void> => {
-    const existingRun = await store.getRun(runId)
-    if (!existingRun) return
-    const session = await store.getSession(existingRun.sessionId)
-    if (session) assertSessionFullAccessAllowed(request, session)
-  }
   let closing = false
   const streams = new Set<() => void>()
   app.addHook('preClose', async () => {
@@ -73,8 +85,8 @@ export function registerRunRoutes(
     return session
   }
 
-  const localAdmission = async (request: FastifyRequest, session: Session) => {
-    assertSessionFullAccessAllowed(request, session)
+  const localAdmission = async (session: Session, allowExplicitFullAccess: boolean) => {
+    if (!allowExplicitFullAccess && session.permissionMode === 'full') throw explicitFullAccessDenied()
     const sessionParts = parseSessionKey(session.sessionKey)
     await store.assertSessionUsable(session.id)
     if (sessionParts.kind !== 'local') {
@@ -97,10 +109,10 @@ export function registerRunRoutes(
           !Object.hasOwn(body, 'expectedRevision') || !isPlanImplementationTarget(target)) {
         throw Object.assign(new Error('实施需要合法的方案 ID 和 expectedRevision'), { code: 'INVALID_ARGUMENTS' })
       }
-      const execution = await localAdmission(request, await requireSession(sessionId))
-      const allowFullAccess = Boolean(request.authPrincipal && principalHasPermission(request.authPrincipal, 'chat:full_access'))
+      const allowExplicitFullAccess = hasChatFullAccess(request)
+      const execution = await localAdmission(await requireSession(sessionId), allowExplicitFullAccess)
       // 读取与核版必须在 Runtime 幂等合并之后，避免重放已受理请求时误用新修订。
-      const run = await runtime.start({ sessionId, input: '', idempotencyKey, planImplementation: target, execution, allowFullAccess })
+      const run = await runtime.start({ sessionId, input: '', idempotencyKey, planImplementation: target, execution, allowExplicitFullAccess })
       const session = await store.getSession(sessionId)
       if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
       return reply.status(202).send({ run, session } satisfies ImplementSessionPlanResponse)
@@ -135,7 +147,8 @@ export function registerRunRoutes(
     const commandSpans = parseCommandSpans(body.input, body.commandSpans)
     const references = parseContentReferences(body.references, body.input, commandSpans)
     if (!body.input.trim() && !attachmentIds.length && !references.length) throw Object.assign(new Error('请输入文字、添加附件或引用内容'), { code: 'INVALID_ARGUMENTS' })
-    const execution = await localAdmission(request, session)
+    const allowExplicitFullAccess = hasChatFullAccess(request)
+    const execution = await localAdmission(session, allowExplicitFullAccess)
     const runHandle = await runtime.start({
       sessionId,
       input: body.input,
@@ -144,6 +157,7 @@ export function registerRunRoutes(
       commandSpans,
       idempotencyKey,
       execution,
+      allowExplicitFullAccess,
     })
 
     reply.status(202).send({ run: runHandle })
@@ -157,12 +171,12 @@ export function registerRunRoutes(
         Object.keys(body).some((key) => key !== 'input' && key !== 'attachmentIds' && key !== 'references' && key !== 'commandSpans')) {
       throw Object.assign(new Error('input string is required'), { code: 'INVALID_ARGUMENTS' })
     }
-    await assertRunFullAccessAllowed(request, runId)
+    const admission = await runAdmission(request, runId)
     const commandSpans = body.commandSpans === undefined ? undefined : parseCommandSpans(body.input, body.commandSpans)
     const handle = await runtime.reopen(runId, { kind: 'edit', input: body.input, idempotencyKey,
       ...(body.attachmentIds !== undefined ? { attachmentIds: parseChatAttachmentIds(body.attachmentIds) } : {}),
       ...(commandSpans !== undefined ? { commandSpans } : {}),
-      ...(body.references !== undefined ? { references: parseContentReferences(body.references, body.input, commandSpans) } : {}) })
+      ...(body.references !== undefined ? { references: parseContentReferences(body.references, body.input, commandSpans) } : {}) }, admission)
     return reply.status(202).send({ run: handle })
   })
 
@@ -172,8 +186,8 @@ export function registerRunRoutes(
     if (request.body !== undefined && (!request.body || typeof request.body !== 'object' || Array.isArray(request.body) || Object.keys(request.body).length)) {
       throw Object.assign(new Error('Continue accepts no input body'), { code: 'INVALID_ARGUMENTS' })
     }
-    await assertRunFullAccessAllowed(request, runId)
-    return reply.status(202).send({ run: await runtime.reopen(runId, { kind: 'continue', idempotencyKey }) })
+    const admission = await runAdmission(request, runId)
+    return reply.status(202).send({ run: await runtime.reopen(runId, { kind: 'continue', idempotencyKey }, admission) })
   })
 
   app.get('/v1/runs/:runId', { config: { authenticatedOnly: true } }, async (request: FastifyRequest) => {
@@ -215,9 +229,9 @@ export function registerRunRoutes(
 
   app.post('/v1/runs/:runId/resume', { config: { requiredPermission: 'chat:write' } }, async (request: FastifyRequest) => {
     const { runId } = request.params as { runId: string }
-    await assertRunFullAccessAllowed(request, runId)
+    const admission = await runAdmission(request, runId)
     await assertAutomationRunResumable(runId)
-    const handle = await runtime.resume(runId)
+    const handle = await runtime.resume(runId, admission)
     return { run: handle }
   })
 

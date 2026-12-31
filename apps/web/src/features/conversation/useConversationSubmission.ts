@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { AccessMode, AgentExecutionMode, ContentReference, CommandSpan, Run, Session, SessionInputSnapshot, SessionMode, ThinkingLevel } from '@keiko/protocol/domain'
+import type { AgentExecutionMode, ContentReference, CommandSpan, Run, Session, SessionInputSnapshot, SessionMode, ThinkingLevel } from '@keiko/protocol/domain'
 import { assertContentReferenceCommand, canSyncWebReply, classifyInput, isAutomationFollowupText, parseCommandSpans } from '@keiko/protocol/domain'
 import { toast } from 'sonner'
 import { prepareDraftReferences } from '../../models/conversation/content-reference-draft.js'
@@ -25,7 +25,6 @@ interface SubmissionOptions {
   projectId: string | null
   workDirectory: string | null
   sessionMode: SessionMode
-  permissionMode: AccessMode | null
   canStartRun: boolean
   /** 独立自动化输出不走队列；明确拒绝时不消费输入框草稿。 */
   automationFollowup?: boolean
@@ -152,7 +151,7 @@ export function useConversationSubmission(options: SubmissionOptions) {
     const isCurrent = () => alive.current && navigation.current.epoch === epoch &&
       appStore.getState().currentSessionId === (target?.id ?? null) &&
       (target !== null || (selection.current.draftKey === options.draftKey && selection.current.agentId === options.agentId &&
-        selection.current.workDirectory === options.workDirectory && selection.current.permissionMode === options.permissionMode))
+        selection.current.workDirectory === options.workDirectory))
     const selectedThinkingLevel = thinkingLevel ?? options.thinkingLevel
     const prepared = [...attachments]
     let request = isControl ? controlRetry.current : previous?.request
@@ -195,11 +194,10 @@ export function useConversationSubmission(options: SubmissionOptions) {
         const expectSandbox = options.expectedExecutionMode === 'sandbox'
         const projectId = expectSandbox ? null : options.projectId
         const effectiveDir = expectSandbox ? null : (workDirectory === undefined ? options.workDirectory : workDirectory)
-        // 不传 executionMode 覆盖值，由 Gateway 按目标智能体自动继承并固化；返回后核对一致才启动 Run。
+        // 访问模式不设会话覆盖，执行环境由 Gateway 按目标智能体固化；返回后核对执行环境才启动 Run。
         const created = await createSession({
           agentId: options.agentId,
           mode: expectSandbox ? 'normal' : options.sessionMode,
-          permissionMode: options.permissionMode,
           modelId: options.modelId ?? null,
           thinkingLevel: selectedThinkingLevel ?? null,
           ...(expectSandbox ? {} : { workDirectory: effectiveDir }),

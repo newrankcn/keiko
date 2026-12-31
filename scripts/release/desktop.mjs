@@ -8,6 +8,7 @@ import {
   releaseRecord,
   readJson,
   readReleaseVersion,
+  run,
   runPnpm,
   releaseTag,
   withReleaseLock,
@@ -20,6 +21,12 @@ import { assembleServiceArtifacts } from './service.mjs';
 import { sha256 } from './dependency-snapshot.mjs';
 import { createTarArchive, distributionFiles, extractTarArchive } from './archive.mjs';
 import { isKeikoDistributionManifest, isKeikoServiceBundleManifest } from '../../packages/protocol/src/gateway/distribution.ts';
+import {
+  KEIKO_DESKTOP_UPDATE_TARGETS,
+  keikoDesktopUpdateArtifactName,
+  readKeikoDesktopUpdatePublicKey,
+} from '../../packages/protocol/src/desktop-update.ts';
+import { DESKTOP_UPDATE_BUILD_RECORD, desktopFileDigest } from './desktop-updates.mjs';
 
 const VALID_TARGETS = ['darwin-arm64', 'darwin-x64', 'win32-x64', 'win32-arm64'];
 const desktopDir = path.join(repo, 'apps/desktop');
@@ -74,12 +81,13 @@ export function buildDesktopTargetOverrides({
  * `electron-builder` 的 `deepAssign` 拼接 `mac.target` / `extraResources` 等数组，
  * 导致未签名 macOS 仍误构建 zip 及冗余 blockmap。
  * @param {Record<string, any>} baseConfig 解析后的 `electron-builder.yml` 基础配置
- * @param {{ version: string; outputDir: string; serviceResource: { from: string; to: string }; channel: string; isMac: boolean; hasMacOfficialCert: boolean; hasMacNotarize: boolean; hasWinOfficialCert: boolean }} options
+ * @param {{ version: string; outputDir: string; serviceResource: { from: string; to: string }; updateHelper?: { from: string; to: string }; channel: string; isMac: boolean; hasMacOfficialCert: boolean; hasMacNotarize: boolean; hasWinOfficialCert: boolean }} options
  */
 export function buildDesktopRuntimeConfig(baseConfig, {
   version,
   outputDir,
   serviceResource,
+  updateHelper,
   channel,
   isMac,
   hasMacOfficialCert,
@@ -103,7 +111,7 @@ export function buildDesktopRuntimeConfig(baseConfig, {
       ...baseConfig.directories,
       output: outputDir,
     },
-    extraResources: [...baseResources, serviceResource],
+    extraResources: [...baseResources, serviceResource, ...(updateHelper ? [updateHelper] : [])],
     ...(overrides.mac ? { mac: { ...baseConfig.mac, ...overrides.mac } } : {}),
     ...(overrides.dmg ? { dmg: { ...baseConfig.dmg, ...overrides.dmg } } : {}),
     ...(overrides.nsis ? { nsis: { ...baseConfig.nsis, ...overrides.nsis } } : {}),
@@ -207,14 +215,65 @@ async function stageVerifiedServiceBundle(record, target, destination) {
   }
 }
 
+/** 读取同次打包的最终应用；Mac 归档须包含已签完的 bundle，不能重签或复用另一份输出。 */
+async function collectDesktopUpdate({ options, builderOut, outputDir, isMac, signingMode, key }) {
+  const name = isMac ? 'Keiko.app' : 'Keiko.exe';
+  const directories = fs.readdirSync(builderOut, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(builderOut, entry.name, name)));
+  if (directories.length !== 1) throw new Error(`预期同次打包只生成一份 ${name}。`);
+  const unpackedDir = path.join(builderOut, directories[0].name);
+  const installedApp = isMac ? path.join(unpackedDir, name) : unpackedDir;
+  const resources = path.join(installedApp, isMac ? 'Contents/Resources' : 'resources');
+  const identity = readJson(path.join(resources, 'desktop-build-meta.json'));
+  if (identity.appVersion !== options.version || identity.target !== options.target ||
+      identity.channel !== options.channel || identity.signingMode !== signingMode) {
+    throw new Error('桌面更新目标与实际打包信息不匹配。');
+  }
+  const file = keikoDesktopUpdateArtifactName(options.version, options.target);
+  const destination = path.join(outputDir, file);
+  if (isMac) {
+    // Electron framework 内有相对符号链接，不能使用只接收普通文件的服务包归档器。
+    await run('/usr/bin/tar', ['-czf', destination, '--disable-copyfile', '--no-xattrs', '--no-acls', '--no-fflags',
+      '--uid', '0', '--gid', '0', '--uname', 'root', '--gname', 'root', '-C', unpackedDir, name]);
+  }
+  const installSize = directoryFileBytes(installedApp) + (isMac ? 0 : fs.statSync(path.join(resources, 'service.tar')).size);
+  const asset = { file, size: fs.statSync(destination).size, sha256: await desktopFileDigest(destination) };
+  fs.writeFileSync(path.join(outputDir, DESKTOP_UPDATE_BUILD_RECORD), `${JSON.stringify({
+    version: options.version,
+    channel: options.channel,
+    target: options.target,
+    keySha256: sha256(key.export({ type: 'spki', format: 'der' })),
+    artifact: { ...asset, signingMode, installSize },
+  })}\n`);
+  return asset;
+}
+
+function directoryFileBytes(directory) {
+  let bytes = 0;
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    const target = path.join(directory, entry.name);
+    if (entry.isDirectory()) bytes += directoryFileBytes(target);
+    else if (entry.isFile()) bytes += fs.statSync(target).size;
+    else if (!entry.isSymbolicLink()) throw new Error('桌面候选包含不支持的文件类型。');
+  }
+  return bytes;
+}
+
 /**
  * 标准 Electron 桌面打包流程（基于 electron-vite + electron-builder）：
  * - 复用固定完整服务包作为 extraResources/service；
  * - 无证书时自动 ad-hoc 签（macOS）或未签名打 NSIS（Windows）；
  * - 注入标准证书环境变量（CSC_LINK / CSC_KEY_PASSWORD / APPLE_ID 等）后自动正式签名与公证；
- * - 输出安装器、.blockmap 与 electron-updater 元数据到 release/desktop/<version>/<target>/。
+ * - 输出安装器、electron-updater 元数据和已启用的独立更新产物到 release/desktop/<version>/<target>/。
  */
 async function buildDesktop(options) {
+  const configuredKey = process.env.KEIKO_DESKTOP_UPDATE_PUBLIC_KEY?.trim();
+  const key = configuredKey && KEIKO_DESKTOP_UPDATE_TARGETS.includes(options.target)
+    ? readKeikoDesktopUpdatePublicKey(configuredKey) : null;
+  if (key && options.channel !== (releaseTag(options.version) === 'latest' ? 'stable' : releaseTag(options.version))) {
+    throw new Error('桌面独立更新通道必须与发版版本一致。');
+  }
+  const publicKey = key ? key.export({ type: 'spki', format: 'pem' }) : '';
   if (!fs.existsSync(releaseRecord)) {
     throw new Error('缺少固定业务构建记录，请先执行 pnpm build。');
   }
@@ -226,7 +285,10 @@ async function buildDesktop(options) {
   await ensureServiceTarget(record, options.target);
 
   // 按拓扑顺序先编译 @keiko/desktop 及其工作区依赖（如 @keiko/protocol），避免干净工作区缺少 dist/ 产物与类型声明。
-  await timed('编译 @keiko/desktop', () => runPnpm(['--filter', '@keiko/desktop...', '-r', 'run', 'build'], { cwd: repo }));
+  await timed('编译 @keiko/desktop', () => runPnpm(['--filter', '@keiko/desktop...', '-r', 'run', 'build'], {
+    cwd: repo,
+    env: { KEIKO_DESKTOP_UPDATE_PUBLIC_KEY: publicKey },
+  }));
 
   const work = fs.mkdtempSync(path.join(releaseRoot, '.desktop-electron-'));
   const stagedService = path.join(work, 'service');
@@ -240,6 +302,15 @@ async function buildDesktop(options) {
     const hasMacNotarize = hasMacOfficialCert && Boolean(process.env.APPLE_ID && process.env.APPLE_APP_SPECIFIC_PASSWORD && process.env.APPLE_TEAM_ID);
     const hasWinOfficialCert = !isMac && Boolean(process.env.CSC_LINK || process.env.WIN_CSC_LINK);
     const isSignedDesktop = isMac ? hasMacNotarize : hasWinOfficialCert;
+    const updateHelper = key && isMac && !isSignedDesktop
+      ? await timed('构建 macOS 一次性更新助手', async () => {
+          const destination = path.join(work, 'keiko-mac-updater');
+          await run('/usr/bin/xcrun', ['clang', '-arch', arch, '-mmacosx-version-min=12.0', '-O2',
+            path.join(desktopDir, 'macos', 'update-helper.c'), '-o', destination]);
+          await run('/usr/bin/codesign', ['--force', '--sign', '-', destination]);
+          return { from: destination, to: 'keiko-mac-updater' };
+        })
+      : undefined;
 
     // Windows NSIS 默认先将 app-64.7z 解压到临时目录再 CopyFiles 二次拷贝；
     // 将随附服务包打包为单个未压缩 service.tar（交由外层 7z 一次固实压缩），
@@ -262,6 +333,7 @@ async function buildDesktop(options) {
       version: options.version,
       outputDir: builderOut,
       serviceResource,
+      updateHelper,
       channel: options.channel,
       isMac,
       hasMacOfficialCert,
@@ -284,6 +356,7 @@ async function buildDesktop(options) {
     const builderEnv = {
       KEIKO_DESKTOP_CHANNEL: options.channel,
       KEIKO_DESKTOP_SOURCE: options.source,
+      KEIKO_DESKTOP_UPDATE_PUBLIC_KEY: publicKey,
     };
 
     await timed(`Electron 打包 (${options.target})`, () =>
@@ -301,11 +374,18 @@ async function buildDesktop(options) {
       const src = path.join(builderOut, entry.name);
       const dst = path.join(outputDir, entry.name);
       fs.copyFileSync(src, dst);
-      const bytes = fs.readFileSync(dst);
-      copied.push({ file: entry.name, size: bytes.length, sha256: sha256(bytes) });
+      copied.push({ file: entry.name, size: fs.statSync(dst).size, sha256: await desktopFileDigest(dst) });
     }
     if (copied.length === 0) {
       throw new Error('electron-builder 未生成任何桌面安装包产物。');
+    }
+
+    const signingStatus = isSignedDesktop ? 'signed' : 'unsigned';
+    if (key) {
+      const asset = await timed('核对桌面独立更新产物', () =>
+        collectDesktopUpdate({ options, builderOut, outputDir, isMac, signingMode: signingStatus, key }),
+      );
+      if (isMac) copied.push(asset);
     }
 
     const sums = copied
@@ -314,7 +394,6 @@ async function buildDesktop(options) {
       .join('');
     fs.writeFileSync(path.join(outputDir, 'SHA256SUMS'), sums, 'utf8');
 
-    const signingStatus = isSignedDesktop ? 'signed' : 'unsigned';
     console.log(`桌面产物已生成：${outputDir}（${signingStatus}，共 ${copied.length} 个文件）；未自动上传或发布。`);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });

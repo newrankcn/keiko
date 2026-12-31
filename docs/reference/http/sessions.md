@@ -32,7 +32,7 @@ Session 是持续对话和 Run 并发互斥单元，固定绑定 `agentId`、不
 | body | `workDirectory` | `string \| null` | 否 | 会话目录绝对路径；普通本地及当前主会话支持，省略保留，null 依次继承所属项目、Agent 默认目录。 |
 | body | `modelId` | `string \| null` | 否 | 会话模型覆盖；新建时 null 或省略均继承当前 Agent 默认模型 |
 | body | `thinkingLevel` | `ThinkingLevel \| null` | 否 | 会话思考等级；新建时 null 或省略均继承当前模型默认值 |
-| body | `permissionMode` | `"auto" \| "full" \| null` | 否 | 会话权限偏好；新建时省略或 null 继承 Agent，复用身份不覆盖已有值。 |
+| body | `permissionMode` | `"auto" \| "full" \| null` | 否 | 新建时省略或 null 继承 Agent；显式 `full` 需要 `chat:full_access`。复用身份不改变已有值。 |
 | body | `mode` | `"normal" \| "plan"` | 否 | 初始工作模式；省略为 normal，复用身份不覆盖当前模式。 |
 | body | `title` | `string \| null` | 否 | 可选初始会话标题；省略时为未命名会话，在首次发起任务时自动从输入生成。 |
 
@@ -156,9 +156,11 @@ Session 返回可空 `workDirectory`，为唯一目录配置。创建时可传�
 
 ## 会话权限偏好
 
-创建普通会话可传 `permissionMode: "auto" | "full" | null`；通过 `POST /v1/sessions/:sessionId` 可在空闲、运行、等待审批、等待回答、准备或存在排队输入时更新权限，null 清除覆盖并应用当前 Agent 默认权限，省略保持原值。复用创建身份不覆盖偏好，显式不同返回 IDEMPOTENCY_CONFLICT。主会话和渠道会话也可保存偏好。与模型、等级、目录或工作模式混合提交时，整次请求仍遵守这些字段的 SESSION_BUSY 限制。过期会话和非当前主会话仍拒绝更新；status 由宿主管理。
+普通会话创建需要 `chat:write`，省略 `permissionMode` 或传 null 时继承智能体默认值，不额外检查 `chat:full_access`。显式设置为 `full`（创建或更新），或在更新时用 null 应用 Full 默认值，仍需要 `chat:full_access`，否则返回 `403 PERMISSION_DENIED`。
 
-保存成功后，当前 Run 尚未准入的工具立即采用新权限。执行准入以 `running` 意图落库为界，已准入的工具继续使用原快照，不中止 Shell 或 MCP 请求；模型生成继续，Code Mode 子调用逐次判断。Auto → Full 取代仍有效的未决审批并重新校验后接续，Full → Auto 重新走 allow / ask / deny；拒绝、取消、过期和未知副作用不能绕过。降级 Auto 与当前实际目录或附加目录的敏感目录约束冲突时返回 PATH_ESCAPE，整次更新保持原值。偏好、当前执行权限事件和审批取代同事务保存，前端通过 SSE 同步实际权限；执行器退出后释放内存状态，下次执行或重启重新加载。文件引用、Git 状态、技能和文件预览采用同一权限上下文。
+通过 `POST /v1/sessions/:sessionId` 可在空闲、运行、等待审批、等待回答、准备或存在排队输入时更新权限，null 清除覆盖并应用当前 Agent 默认权限，省略保持原值。复用创建身份不覆盖偏好，显式不同返回 IDEMPOTENCY_CONFLICT。主会话和渠道会话也可保存偏好。与模型、等级、目录或工作模式混合提交时，整次请求仍遵守这些字段的 SESSION_BUSY 限制。过期会话和非当前主会话仍拒绝更新；status 由宿主管理。
+
+保存成功后，当前 Run 尚未准入的工具立即采用新权限。执行准入以 `running` 意图落库为界，已准入的工具继续使用原快照，不中止 Shell 或 MCP 请求；模型生成继续，Code Mode 子调用逐次判断。Auto → Full 取代仍有效的未决审批并重新校验后接续，Full → Auto 重新走 allow / ask / deny；拒绝、取消、过期和未知副作用不能绕过。降级 Auto 与当前实际目录或附加目录的敏感目录约束冲突时返回 PATH_ESCAPE，整次更新保持原值。偏好、当前执行权限事件和审批取代同事务保存，前端通过 SSE 同步实际权限；执行器退出后释放内存状态，下次执行或重启重新加载。文件引用、Git 状态、技能和文件预览按会话解析后，还要遵守各入口的账号权限及路径约束。
 
 ## 会话工作模式
 

@@ -107,7 +107,7 @@ export function DmScopeGuide({ activeScopes = [] }: { activeScopes?: readonly Dm
           collisionPadding={16}
           className={cn(
             'z-50 w-[448px] max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover/95 p-3.5 text-popover-foreground shadow-[var(--shadow-keiko-float)] backdrop-blur-md',
-            'data-[state=delayed-open]:animate-keiko-popover-in data-[state=instant-open]:animate-keiko-popover-in data-[state=closed]:animate-keiko-popover-out motion-reduce:animate-none',
+            '[transform-origin:var(--radix-tooltip-content-transform-origin)] data-[state=delayed-open]:animate-keiko-popover-in data-[state=instant-open]:animate-keiko-popover-in data-[state=closed]:animate-keiko-popover-out',
           )}
         >
           <div className="mb-2.5 space-y-0.5">

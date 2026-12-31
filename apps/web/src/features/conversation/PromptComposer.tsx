@@ -2,6 +2,7 @@ import { getModelThinkingLevels, getDefaultThinkingLevel, classifyInput, MAX_COM
   type ChatAttachmentUploadLimits, type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
 import { attachmentFormatHint, chatImageModelError, draftAttachmentErrors, inspectDraftAttachment, type AttachmentMode, type DraftAttachment } from '../../models/conversation/chat-attachments.js'
 import type { DraftReference } from '../../models/conversation/content-reference-draft.js'
+import { PromptAgentSelect } from './PromptAgentSelect.js'
 import { PromptModelMenu } from './PromptModelMenu.js'
 import { appStore } from '../../models/workspace/app-store.js'
 import { useStore } from 'zustand'
@@ -13,15 +14,14 @@ import { createUuid } from '../../ui/uuid.js'
 import { gatewayClient, isInlineCommandsAvailable } from '../../models/gateway/api.js'
 import {
   ArrowUp,
-  Bot,
   Box,
   ChevronDown,
   ClipboardList,
   FolderOpen,
   GitBranch,
   Laptop,
+  ListPlus,
   Loader2,
-  Shield,
   Square,
 } from 'lucide-react'
 import type { AgentSummary, Project } from '../../models/types.js'
@@ -35,6 +35,14 @@ import { SlashCommandMenu } from './SlashCommandMenu.js'
 import { PromptAddMenu } from './PromptAddMenu.js'
 import { LocalMessageAttachments } from './MessageAttachments.js'
 import { Badge } from '../../ui/badge.js'
+import { Button } from '../../ui/button.js'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from '../../ui/dropdown-menu.js'
 import { PromptEditor, type PromptEditorHandle } from './PromptEditor.js'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../ui/tooltip.js'
 
@@ -44,6 +52,7 @@ export interface AvailableModelOption {
   /** 显示名称 */
   label: string
   providerName: string
+  contextWindow?: number
   supportsImages?: boolean
   /** 服务端模型配置决定可选等级与默认值。 */
   capabilities: string[]
@@ -55,7 +64,7 @@ interface PromptComposerProps {
   draftKey: string
   /** 选中文本添加引用后，由页面恢复同一个输入框的焦点。 */
   inputRef?: React.RefObject<PromptEditorHandle | null>
-  /** 在原输入卡片内展示答题正文；普通草稿独立保留，权限仍可运行中切换。 */
+  /** 在原输入卡片内展示答题正文；普通草稿独立保留。 */
   questionContent?: React.ReactNode
   queueContent?: React.ReactNode
   replyControl?: React.ReactNode
@@ -86,6 +95,9 @@ interface PromptComposerProps {
   defaultAgentId?: string
   onSelectAgent?: (agentId: string) => void
   availableModels?: AvailableModelOption[]
+  onOpenModelMenu?: () => void
+  orcaLoading?: boolean
+  orcaSelected?: boolean
   /** 当前会话或草稿的模型；未指定时展示 Agent 默认模型。 */
   modelId?: string
   /** 无活动任务且队列暂停时允许手动修正模型与等级；省略时沿用运行状态锁定。 */
@@ -93,17 +105,12 @@ interface PromptComposerProps {
   thinkingLevel?: ThinkingLevel
   onSelectThinkingLevel?: (level: ThinkingLevel) => void | Promise<void>
   onSelectModel?: (compositeModelId: string) => void | Promise<void>
-  /** 已有会话的目录预览从服务端读取权限偏好；草稿使用 permissionMode。 */
+  /** 已有会话的目录预览由服务端按会话和账号校验。 */
   sessionId?: string
-  /** 当前会话或草稿的权限偏好；null 或缺失时展示 Agent 默认值。 */
+  /** 已保存的会话权限；null 或缺失时展示智能体默认值。 */
   permissionMode?: AccessMode | null
-  /** 运行期实际权限优先用于标识；偏好选择仍以服务端保存的 permissionMode 为准。 */
+  /** 运行期实际权限优先用于显示，不用于授权宿主资源。 */
   effectiveAccessMode?: AccessMode
-  /** 权限与发消息能力独立，渠道会话也可以调整正在执行的权限。 */
-  canSelectPermissionMode?: boolean
-  /** 当前账号是否允许将会话切换为免审批 Full 模式（chat:full_access）。 */
-  allowFullAccess?: boolean
-  onSelectPermissionMode?: (permissionMode: AccessMode | null) => Promise<void>
   projects?: Project[]
   /** 当前会话或草稿归属的项目 */
   project?: Project
@@ -143,11 +150,6 @@ function formatDirectoryBasename(dirPath?: string | null): string | null {
   return segments.at(-1) || dirPath
 }
 
-/** 智能体胶囊和原生菜单共用名称回退规则。 */
-function formatAgentOptionLabel(agent: AgentSummary, defaultAgentId?: string): string {
-  return agent.name || (agent.id === defaultAgentId ? '默认智能体' : agent.id)
-}
-
 /** 提取简短模型显示名（去除 providerId/ 前缀）；模型缺失时明确展示未配置状态。 */
 function formatShortModelId(modelId?: string | null): string {
   if (!modelId) return '未配置模型'
@@ -159,7 +161,7 @@ function formatShortModelId(modelId?: string | null): string {
  * 任务指令输入区（Prompt Composer）
  *
  * 采用圆角复合输入卡片与底部状态栏设计：
- * - 上方卡片内含自适应高度输入框与底部胶囊控制栏（+、访问模式、智能体、模型切换、圆形发送/中止按钮）
+ * - 上方卡片内含自适应高度输入框与底部胶囊控制栏（+、智能体及访问状态、模型切换、圆形发送/中止按钮）
  * - 提问正文复用同一卡片，答题期间保留工具栏并禁用配置修改
  * - 下方状态栏展示当前项目/工作目录、本地环境状态、Git 分支与速率指标
  */
@@ -191,6 +193,9 @@ export function PromptComposer({
   defaultAgentId,
   onSelectAgent,
   availableModels = [],
+  onOpenModelMenu,
+  orcaLoading,
+  orcaSelected = false,
   modelId,
   canSelectModelSettings = !isRunning,
   onSelectModel,
@@ -199,9 +204,6 @@ export function PromptComposer({
   sessionId,
   permissionMode,
   effectiveAccessMode,
-  canSelectPermissionMode = !composerDisabled,
-  allowFullAccess = true,
-  onSelectPermissionMode,
   projects = [],
   project,
   worktreeControl,
@@ -236,9 +238,11 @@ export function PromptComposer({
   const allowsFiles = attachmentMode === 'all' || attachmentMode === 'sandbox'
   const currentModelId = modelId ?? currentAgent?.modelId ?? ''
   const currentModel = availableModels.find((model) => model.compositeId === currentModelId)
+  const missingOrca = orcaSelected && !currentModel
   const toolCapabilities = resolveAgentToolCapabilities(isSandbox ? 'sandbox' : 'host', currentAgent?.toolCapabilities)
   const allowSkills = !isSandbox
-  const allowMcp = toolCapabilities.mcp && (!isSandbox || (sandboxDirectMcpAvailable && Boolean(currentModel?.capabilities.includes('tools'))))
+  const allowMcp = toolCapabilities.mcp && (!orcaSelected || Boolean(currentModel?.capabilities.includes('tools'))) &&
+    (!isSandbox || (sandboxDirectMcpAvailable && Boolean(currentModel?.capabilities.includes('tools'))))
   const limitInfo = isGatewayHealthy && limitsResult?.mode === attachmentMode ? limitsResult : null
   const limits = limitInfo?.limits ?? null
   const cannotAddAttachments = attachmentMode === 'off' ? attachmentUnavailableReason ?? '当前会话不支持添加附件'
@@ -247,7 +251,7 @@ export function PromptComposer({
   const fileError = !allowsFiles ? (directoryDisabled ? '当前会话不支持文件附件' : '请升级 Gateway 后再添加文件')
     : currentModel?.capabilities.includes('tools') ? null : '请选用支持工具调用的模型读取文件'
   const errors = draftAttachmentErrors(attachments, limits, fileError, chatImageModelError(modelSupportsImages), cannotAddAttachments)
-  const blocked = attachments.some((item) => item.checking) || errors.some(Boolean) || (attachments.length > 0 && attachmentMode === 'off')
+  const blocked = missingOrca || attachments.some((item) => item.checking) || errors.some(Boolean) || (attachments.length > 0 && attachmentMode === 'off')
   useEffect(() => { setComposerError(null) }, [draftKey, input, attachments, modelId, modelSupportsImages])
   useEffect(() => {
     setLimitsResult(null)
@@ -349,17 +353,8 @@ export function PromptComposer({
       ? '补充消息，Enter 排队发送，Shift + Enter 换行…'
       : `输入消息，/ 选择指令${allowSkills ? '、技能' : ''}${allowMcp ? '或 MCP' : ''}，@ 引用文件…`
 
-  const accessMode = effectiveAccessMode ?? permissionMode ?? currentAgent?.accessMode ?? 'auto'
-  const isFullAccess = accessMode === 'full'
-  const autoAccessLabel = isSandbox ? '按需审批' : '自动访问'
-  const fullAccessLabel = isSandbox ? '免审批' : '完全访问'
-
-  const agentSelectValue = currentAgent?.id ?? defaultAgentId ?? ''
-  const selectedAgent = agents.find((agent) => agent.id === agentSelectValue) ?? agents[0] ?? currentAgent
-  const activeAgentLabel = selectedAgent ? formatAgentOptionLabel(selectedAgent, defaultAgentId) : '默认智能体'
-  const agentSelectDisabled = disabled || isRunning || submitting || agents.length === 0
-
-  const modelLabel = currentModel?.label ?? formatShortModelId(currentModelId)
+  const modelLabel = missingOrca ? (orcaLoading ? '正在读取模型…' : 'Orca 套餐不可用')
+    : currentModel?.label ?? formatShortModelId(currentModelId)
   const thinkingLevels = currentModel ? getModelThinkingLevels(currentModel) : []
   const rememberedThinkingLevel = thinkingLevel
   const selectedThinkingLevel = currentModel
@@ -369,8 +364,8 @@ export function PromptComposer({
 
   // 与服务端保持一致：显式路径优先，其次所属项目和 Agent 默认目录；沙盒会话不绑定任何宿主目录。
   const workingDirectoryPath = isSandbox ? null : (workDirectory ?? project?.directory ?? workspace ?? null)
-  const directoryAccess = sessionId ? { sessionId } : { permissionMode }
-  const inputContextKey = JSON.stringify([draftKey, currentAgent?.id, workingDirectoryPath, accessMode, isSandbox])
+  const directoryAccess = sessionId ? { sessionId } : {}
+  const inputContextKey = JSON.stringify([draftKey, currentAgent?.id, workingDirectoryPath, permissionMode ?? currentAgent?.accessMode, isSandbox])
   const inputMenusDisabled = disabled || submitting || !isGatewayHealthy
   const fileMentions = useFileMentions({
     input, editorRef, agentId: currentAgent?.id, directory: workingDirectoryPath,
@@ -406,24 +401,8 @@ export function PromptComposer({
   const gitBranchLabel = formatGitStatusLabel(primaryGitPath, gitStatus, isGatewayHealthy && Boolean(currentAgent))
   const hasMultipleWorkspaceRoots = effectiveWorkspaceRoots.length > 1
   const [branchMenuOpen, setBranchMenuOpen] = useState(false)
-  const branchMenuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => { setBranchMenuOpen(false) }, [draftKey, gitRootPathsKey])
-  useEffect(() => {
-    if (!branchMenuOpen) return
-    const handlePointerDown = (event: PointerEvent) => {
-      if (!branchMenuRef.current?.contains(event.target as Node)) setBranchMenuOpen(false)
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setBranchMenuOpen(false)
-    }
-    document.addEventListener('pointerdown', handlePointerDown)
-    document.addEventListener('keydown', handleKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown)
-      document.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [branchMenuOpen])
 
   const selectedProject = workDirectory ? projects.find((item) => item.directory === workDirectory) : undefined
   const currentDirectoryLabel = selectedProject?.name ?? formatDirectoryBasename(workDirectory) ??
@@ -462,7 +441,7 @@ export function PromptComposer({
       <div className="max-w-[780px] mx-auto w-full">
         {queueContent}
         {/* 圆角输入主卡片 */}
-        <div className="@container/prompt-composer relative rounded-[24px] border border-border bg-card shadow-[var(--shadow-keiko-md)] focus-within:border-border-strong focus-within:ring-2 focus-within:ring-ring/10 transition-[border-color,box-shadow] duration-200 ease-[var(--ease-keiko-out)]">
+        <div className="@container/prompt-composer relative rounded-[20px] border border-input bg-card shadow-[var(--shadow-keiko-md)] transition-[border-color,box-shadow] duration-[var(--duration-keiko-normal)] ease-[var(--ease-keiko-out)] focus-within:border-ring/55 focus-within:ring-2 focus-within:ring-ring/15 motion-reduce:transition-none">
           {hasQuestion && <div className="border-b border-border">{questionContent}</div>}
           <>
             {sessionMode === 'plan' && <div role="status" className="flex items-center justify-between gap-3 border-b border-border px-4 py-2 text-xs text-muted-foreground">
@@ -482,6 +461,7 @@ export function PromptComposer({
               <LocalMessageAttachments attachments={attachments} errors={errors} disabled={submitting}
                 onRemove={(id) => updateDraft(draftKey, (current) => ({ ...current, attachments: current.attachments.filter((item) => item.id !== id) }))} />
             </div>}
+            {missingOrca && !orcaLoading && <div role="alert" className="px-4 pt-2 text-xs text-destructive">未找到此套餐模型。请重新选模，或联系管理员在提供商管理中刷新 Orca 套餐。</div>}
             {composerError && <div role="alert" className="px-4 pt-2 text-xs text-destructive">{composerError}</div>}
             <FileMentionMenu menu={fileMentions} />
             <SlashCommandMenu menu={slashCommands} />
@@ -502,7 +482,7 @@ export function PromptComposer({
 
           {/* 卡片底部胶囊工具栏 */}
           <div className={`flex flex-wrap items-center gap-x-1.5 gap-y-2 pb-2.5 ${hasQuestion ? 'mx-3 border-t border-border/60 pt-2.5' : 'px-3 pt-1'}`}>
-            {/* 左侧：+ 按钮、访问模式胶囊、智能体胶囊 */}
+            {/* 左侧：+ 按钮、智能体胶囊 */}
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-2">
               <PromptAddMenu
                 agentId={currentAgent?.id}
@@ -524,82 +504,17 @@ export function PromptComposer({
                 onSaveProject={!isSandbox && workDirectory ? onSaveProject : undefined}
               />
 
-              {/* 沙盒内这项只控制现有工具的审批，不授权宿主资源。 */}
-              {(!isSandbox || allowMcp) && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <div className="relative inline-flex min-w-0 max-w-full items-center">
-                      <Shield className={`h-3.5 w-3.5 absolute left-2.5 pointer-events-none ${isFullAccess ? 'text-destructive' : 'text-foreground/80'}`} />
-                      <select
-                        aria-label={isSandbox ? '选择沙盒工具审批策略' : '选择权限策略'}
-                        value={permissionMode ?? 'inherit'}
-                        disabled={!canSelectPermissionMode || !currentAgent || !onSelectPermissionMode}
-                        onChange={(event) => {
-                          const value = event.target.value
-                          if (value === 'inherit') void onSelectPermissionMode?.(null)
-                          else if (value === 'auto' || value === 'full') void onSelectPermissionMode?.(value)
-                        }}
-                        className={`h-7 min-w-0 max-w-full truncate appearance-none rounded-full border pl-7 pr-6 text-[12px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 cursor-pointer transition-[border-color,background-color,color] duration-150 disabled:opacity-50 disabled:cursor-not-allowed ${
-                          isFullAccess
-                            ? 'border-destructive/35 bg-destructive-muted text-destructive hover:border-destructive/50'
-                            : 'border-border bg-secondary/60 text-foreground/85 hover:border-border-strong hover:bg-secondary'
-                        }`}
-                      >
-                        <option
-                          value="inherit"
-                          disabled={!allowFullAccess && currentAgent?.accessMode === 'full'}
-                        >
-                          跟随智能体（{permissionMode == null && effectiveAccessMode ? '本次' : ''}{
-                            (permissionMode == null ? accessMode : currentAgent?.accessMode) === 'full'
-                              ? (allowFullAccess ? fullAccessLabel : `${fullAccessLabel}・无权限`)
-                              : autoAccessLabel
-                          }）
-                        </option>
-                        <option value="auto">{autoAccessLabel}</option>
-                        <option value="full" disabled={!allowFullAccess}>
-                          {allowFullAccess ? fullAccessLabel : `${fullAccessLabel}（无权限）`}
-                        </option>
-                      </select>
-                      <ChevronDown className="h-3 w-3 absolute right-2 pointer-events-none opacity-60" />
-                    </div>
-                  </TooltipTrigger>
-                  <TooltipContent className="text-xs">
-                    {isSandbox ? '只调整已启用工具的审批方式，不开放宿主目录、终端或其他工具。'
-                      : isFullAccess
-                        ? '完全访问：已启用且未禁用的工具自动授权；保存后尚未开始执行的工具操作立即生效'
-                        : '自动访问：按策略请求审批；保存后尚未开始执行的工具操作立即生效'}
-                  </TooltipContent>
-                </Tooltip>
-              )}
-
-              {/* 独立渲染选中项，避免原生选择框按最长选项占宽，同时保留系统菜单。 */}
-              <div
-                title={activeAgentLabel}
-                className={`relative inline-flex h-7 min-w-0 max-w-44 items-center gap-1 rounded-full border border-border bg-secondary/60 pl-2.5 pr-2 text-[12px] font-medium text-foreground/85 transition-[border-color,background-color] duration-150 focus-within:ring-2 focus-within:ring-ring/30 ${
-                  agentSelectDisabled ? 'opacity-50' : 'hover:border-border-strong hover:bg-secondary'
-                }`}
-              >
-                <Bot aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                <span aria-hidden="true" className="min-w-0 truncate">{activeAgentLabel}</span>
-                <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-                <select
-                  aria-label="选择负责的智能体"
-                  value={agents.length === 0 ? '' : agentSelectValue}
-                  disabled={agentSelectDisabled}
-                  onChange={(event) => onSelectAgent?.(event.target.value)}
-                  className="absolute inset-0 size-full cursor-pointer opacity-0 disabled:pointer-events-none"
-                >
-                  {agents.length === 0 ? (
-                    <option value="">{activeAgentLabel}</option>
-                  ) : (
-                    agents.map((agent) => (
-                      <option key={agent.id} value={agent.id}>
-                        {formatAgentOptionLabel(agent, defaultAgentId)}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
+              <PromptAgentSelect
+                agents={agents}
+                currentAgent={currentAgent}
+                defaultAgentId={defaultAgentId}
+                permissionMode={permissionMode}
+                effectiveAccessMode={effectiveAccessMode}
+                isSandbox={isSandbox}
+                allowMcp={allowMcp}
+                disabled={disabled || isRunning || submitting}
+                onSelectAgent={onSelectAgent}
+              />
               {hasQuestion && sessionMode === 'plan' && <span className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-secondary/60 px-2.5 text-xs text-muted-foreground">
                 <ClipboardList aria-hidden="true" className="h-3.5 w-3.5" />计划模式
               </span>}
@@ -610,6 +525,8 @@ export function PromptComposer({
               <PromptModelMenu
                 contextKey={`${draftKey}:${currentAgent?.id}`}
                 models={availableModels}
+                onOpen={onOpenModelMenu}
+                loading={orcaLoading}
                 currentModelId={currentModelId}
                 modelLabel={modelLabel}
                 providerName={currentModel?.providerName}
@@ -620,37 +537,48 @@ export function PromptComposer({
                 onSelectThinkingLevel={(level) => { void onSelectThinkingLevel?.(level) }}
               />
               {canSyncReply && replyControl}
-              {/* 圆形发送或停止按钮 */}
+              {/* 圆形发送、排队发送或停止按钮：运行中由中止承担实心主按钮，排队发送改用描边与独立队列图标区分。 */}
               {(isRunning || hasQuestion) && onCancelRun && (
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <button
+                    <Button
                       type="button"
+                      variant={hasQuestion ? 'destructive' : 'default'}
+                      size="icon-lg"
                       aria-label="中止任务"
                       onClick={onCancelRun}
-                      className={`size-8 shrink-0 rounded-full flex items-center justify-center shadow-[var(--shadow-keiko-sm)] transition-[transform,opacity,background-color] duration-150 ease-[var(--ease-keiko-spring)] hover:scale-105 hover:opacity-90 active:scale-95 motion-reduce:transform-none cursor-pointer ${hasQuestion ? 'bg-destructive text-destructive-foreground' : 'bg-primary text-primary-foreground'}`}
+                      className="shrink-0"
                     >
-                      <Square className="h-3 w-3 fill-current" />
-                    </button>
+                      <Square aria-hidden="true" className="size-3 fill-current" />
+                    </Button>
                   </TooltipTrigger>
                   <TooltipContent>中止当前运行任务</TooltipContent>
                 </Tooltip>
               )}
               <Tooltip>
                   <TooltipTrigger asChild>
-                    <button
+                    <Button
                       type="button"
+                      variant={isRunning ? 'outline' : 'default'}
+                      size="icon-lg"
                       aria-label={isRunning ? '排队发送' : '发送消息'}
+                      aria-busy={submitting}
                       onClick={() => void handleSubmit()}
                       disabled={(!input.trim() && !attachments.length && !references.length) || blocked || disabled || isSyncing || submitting}
-                      className="size-8 shrink-0 rounded-full bg-primary text-primary-foreground shadow-[var(--shadow-keiko-sm)] hover:scale-105 hover:opacity-90 active:scale-95 disabled:scale-100 disabled:bg-accent disabled:text-muted-foreground/60 disabled:shadow-none flex items-center justify-center transition-[transform,background-color,color,opacity,box-shadow] duration-150 ease-[var(--ease-keiko-spring)] motion-reduce:transform-none cursor-pointer disabled:cursor-default"
+                      className={`shrink-0 disabled:pointer-events-auto disabled:cursor-default ${
+                        isRunning
+                          ? 'disabled:opacity-45'
+                          : 'disabled:bg-secondary disabled:text-muted-foreground disabled:opacity-100 disabled:shadow-none'
+                      }`}
                     >
                       {submitting ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
+                      ) : isRunning ? (
+                        <ListPlus aria-hidden="true" className="size-4 stroke-[2]" />
                       ) : (
-                        <ArrowUp className="h-4 w-4 stroke-[2.25]" />
+                        <ArrowUp aria-hidden="true" className="size-4 stroke-[2.25]" />
                       )}
-                    </button>
+                    </Button>
                   </TooltipTrigger>
                   <TooltipContent>{isRunning ? 'Enter 排队发送，Shift + Enter 换行' : 'Enter 发送，Shift + Enter 换行'}</TooltipContent>
                 </Tooltip>
@@ -732,71 +660,64 @@ export function PromptComposer({
 
             {/* 当前工作目录（或多文件夹项目）的只读 Git 分支状态 */}
             {hasMultipleWorkspaceRoots ? (
-              <div ref={branchMenuRef} className="relative min-w-0">
-                <button
-                  type="button"
-                  aria-expanded={branchMenuOpen}
-                  aria-haspopup="menu"
-                  title={`${gitBranchLabel}（共 ${effectiveWorkspaceRoots.length} 个项目文件夹，点击查看全部分支）`}
-                  aria-label={`Git 分支：${gitBranchLabel}，共 ${effectiveWorkspaceRoots.length} 个项目文件夹`}
-                  onClick={() => setBranchMenuOpen((open) => !open)}
-                  className="inline-flex h-7 max-w-[240px] min-w-0 items-center gap-1.5 rounded-lg px-2 text-muted-foreground transition-colors hover:bg-secondary/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
-                >
-                  <GitBranch className="h-4 w-4 shrink-0" />
-                  <span className="truncate">{gitBranchLabel}</span>
-                  <Badge variant="default" className="shrink-0 px-1.5 py-0 font-mono text-[10px] tabular-nums">
-                    +{effectiveWorkspaceRoots.length - 1}
-                  </Badge>
-                  <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${branchMenuOpen ? 'rotate-180' : ''}`} />
-                </button>
-                {branchMenuOpen && (
-                  <div
-                    role="menu"
-                    aria-label="项目文件夹 Git 分支列表"
-                    className="absolute bottom-9 left-0 z-30 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-[var(--shadow-keiko-lg)]"
+              <DropdownMenu open={branchMenuOpen} onOpenChange={setBranchMenuOpen}>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    title={`${gitBranchLabel}（共 ${effectiveWorkspaceRoots.length} 个项目文件夹，点击查看全部分支）`}
+                    aria-label={`Git 分支：${gitBranchLabel}，共 ${effectiveWorkspaceRoots.length} 个项目文件夹`}
+                    className="inline-flex h-7 max-w-[240px] min-w-0 items-center gap-1.5 rounded-lg px-2 text-muted-foreground transition-colors hover:bg-secondary/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
                   >
-                    <div className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] text-muted-foreground">
-                      <span className="font-medium text-foreground">项目文件夹分支</span>
-                      {onFocusGitRoot && <span>点击查看变更</span>}
-                    </div>
-                    <div className="max-h-64 space-y-0.5 overflow-y-auto">
-                      {effectiveWorkspaceRoots.map((root) => {
-                        const status = gitStatuses?.[root.path] ?? null
-                        const statusText = formatGitStatusLabel(root.path, status, isGatewayHealthy && Boolean(currentAgent))
-                        const isRepo = status?.status === 'branch' || status?.status === 'detached'
-                        const label = root.qualifier ?? root.label
-                        return (
-                          <button
-                            key={root.path}
-                            type="button"
-                            role="menuitem"
-                            title={`${root.path} · ${statusText}`}
-                            onClick={() => {
-                              setBranchMenuOpen(false)
-                              onFocusGitRoot?.(root.path)
-                            }}
-                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent/70 focus-visible:bg-accent/70 focus-visible:outline-none"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                <span
-                                  aria-hidden="true"
-                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${isRepo ? 'bg-primary' : 'bg-muted-foreground/50'}`}
-                                />
-                                <span className="truncate text-[12px] font-medium text-foreground">{label}</span>
-                                {root.badge && (
-                                  <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px]">{root.badge}</Badge>
-                                )}
-                              </div>
-                              <div className="truncate pl-3 font-mono text-[11px] text-muted-foreground">{statusText}</div>
+                    <GitBranch className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{gitBranchLabel}</span>
+                    <Badge variant="default" className="shrink-0 px-1.5 py-0 font-mono text-[10px] tabular-nums">
+                      +{effectiveWorkspaceRoots.length - 1}
+                    </Badge>
+                    <ChevronDown aria-hidden="true" className={`size-3 shrink-0 transition-transform duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] motion-reduce:transition-none ${branchMenuOpen ? 'rotate-180' : ''}`} />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  side="top"
+                  align="start"
+                  aria-label="项目文件夹 Git 分支列表"
+                  className="w-72 max-w-[calc(100vw-2rem)] p-2"
+                >
+                  <DropdownMenuLabel className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] font-normal text-muted-foreground">
+                    <span className="font-medium text-foreground">项目文件夹分支</span>
+                    {onFocusGitRoot && <span>点击查看变更</span>}
+                  </DropdownMenuLabel>
+                  <div className="max-h-64 space-y-0.5 overflow-y-auto">
+                    {effectiveWorkspaceRoots.map((root) => {
+                      const status = gitStatuses?.[root.path] ?? null
+                      const statusText = formatGitStatusLabel(root.path, status, isGatewayHealthy && Boolean(currentAgent))
+                      const isRepo = status?.status === 'branch' || status?.status === 'detached'
+                      const label = root.qualifier ?? root.label
+                      return (
+                        <DropdownMenuItem
+                          key={root.path}
+                          title={`${root.path} · ${statusText}`}
+                          onSelect={() => onFocusGitRoot?.(root.path)}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                aria-hidden="true"
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${isRepo ? 'bg-primary' : 'bg-muted-foreground/50'}`}
+                              />
+                              <span className="truncate text-[12px] font-medium text-foreground">{label}</span>
+                              {root.badge && (
+                                <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px]">{root.badge}</Badge>
+                              )}
                             </div>
-                          </button>
-                        )
-                      })}
-                    </div>
+                            <div className="truncate pl-3 font-mono text-[11px] text-muted-foreground">{statusText}</div>
+                          </div>
+                        </DropdownMenuItem>
+                      )
+                    })}
                   </div>
-                )}
-              </div>
+                </DropdownMenuContent>
+              </DropdownMenu>
             ) : (
               <div
                 className="inline-flex h-7 min-w-0 max-w-[200px] items-center gap-1.5 px-1 text-muted-foreground"

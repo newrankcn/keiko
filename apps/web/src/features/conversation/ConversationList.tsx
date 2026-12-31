@@ -63,15 +63,15 @@ export function ConversationList({ snapshot, activeAgentId, onStartNewSession, r
                       [agent.id]: !prev[agent.id],
                     }))
                   }
-                  className={`group flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl cursor-pointer transition-[transform,background-color,color,box-shadow] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.985] motion-reduce:active:scale-100 ${
+                  className={`workbench-nav-row group flex cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 ${
                     isDraftForAgent
-                      ? 'bg-card text-foreground shadow-[var(--shadow-keiko-sm)] ring-1 ring-border/70 dark:bg-accent dark:ring-border'
+                      ? 'workbench-nav-current'
                       : 'hover:bg-accent/60 text-foreground'
                   }`}
                 >
                   <div className="flex flex-1 items-center gap-1.5 min-w-0">
                     <ChevronRight
-                      className={`h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-200 ease-[var(--ease-keiko-spring)] motion-reduce:transition-none ${
+                      className={`h-3.5 w-3.5 shrink-0 text-muted-foreground transition-[rotate] duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] motion-reduce:transition-none ${
                         isCollapsed ? '' : 'rotate-90'
                       }`}
                     />

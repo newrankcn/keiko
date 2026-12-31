@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { app, nativeImage, safeStorage } from 'electron'
+import { app, dialog, nativeImage, safeStorage } from 'electron'
 import type { KeikoDesktopPreferences } from '@keiko/protocol/gateway'
 import { resolveMacDockIconPath } from './desktop-icons.js'
 import { resolveDesktopEnvironment } from './env.js'
@@ -46,7 +46,7 @@ function bootstrapDesktopApp(): void {
   let allowExitNow = false
 
   app.on('second-instance', () => {
-    void windowManager?.showOrCreate()
+    if (!isGracefullyQuitting) void windowManager?.showOrCreate()
   })
 
   // 关闭所有窗口时默认保持常驻（托盘保活 Gateway）；仅显式退出才结束应用。
@@ -55,9 +55,16 @@ function bootstrapDesktopApp(): void {
   })
 
   app.on('activate', () => {
-    if (allowExitNow) return
+    if (isGracefullyQuitting || allowExitNow) return
     void windowManager?.showOrCreate()
   })
+
+  const disposeDesktopUi = () => {
+    notificationMonitor?.stop()
+    shortcutManager?.dispose()
+    trayManager?.destroy()
+    windowManager?.destroy()
+  }
 
   const initiateGracefulQuit = () => {
     if (allowExitNow) return
@@ -68,9 +75,6 @@ function bootstrapDesktopApp(): void {
       try {
         notificationMonitor?.stop()
         await supervisor?.stop()
-        shortcutManager?.dispose()
-        trayManager?.destroy()
-        windowManager?.destroy()
         allowExitNow = true
         app.quit()
       } catch {
@@ -83,7 +87,10 @@ function bootstrapDesktopApp(): void {
   }
 
   app.on('before-quit', (event) => {
-    if (allowExitNow) return
+    if (allowExitNow) {
+      disposeDesktopUi()
+      return
+    }
     event.preventDefault()
     initiateGracefulQuit()
   })
@@ -121,7 +128,7 @@ function bootstrapDesktopApp(): void {
 
     notificationMonitor = new DesktopNotificationMonitor({
       resolveTarget: () => {
-        if (windowManager?.getWindow()) return null
+        if (isGracefullyQuitting || windowManager?.getWindow()) return null
         if (!notifications.isRendererAuthenticated()) return null
         const snapshot = supervisor?.getSnapshot()
         if (!snapshot || snapshot.phase !== 'ready') return null
@@ -149,18 +156,57 @@ function bootstrapDesktopApp(): void {
       runtimeEnv.signingMode,
       app.isPackaged,
       settings,
-      async () => {
-        windowManager?.setQuitting(true)
-        notificationMonitor?.stop()
-        await supervisor?.stop()
-        shortcutManager?.dispose()
-        trayManager?.destroy()
-        windowManager?.destroy()
-        allowExitNow = true
+      {
+        executable: process.execPath,
+        version: app.getVersion(),
+        resourcesDir: process.resourcesPath,
+        userData: app.getPath('userData'),
+        dataRoot: runtimeEnv.dataRoot,
+      },
+      {
+        confirmInstall: async (version) => {
+          const options: Electron.MessageBoxOptions = {
+            type: 'question',
+            message: `重启并安装 Keiko v${version}？`,
+            detail: 'Keiko 会安全停止由此 App 启动的本地服务，再安装并重开。',
+            buttons: ['取消', '重启安装'],
+            defaultId: 1,
+            cancelId: 0,
+            noLink: true,
+          }
+          const win = windowManager?.getWindow()
+          const result = win ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options)
+          return result.response === 1
+        },
+        installAfterStop: async (finish) => {
+          if (isGracefullyQuitting || allowExitNow || !supervisor) throw new Error('Keiko 正在退出，已取消安装。')
+          isGracefullyQuitting = true
+          windowManager?.setQuitting(true)
+          const previous = supervisor.getSnapshot()
+          let stopped = false
+          try {
+            notificationMonitor?.stop()
+            await supervisor.stop({ forUpdate: true })
+            stopped = true
+            await finish(() => { allowExitNow = true })
+          } catch (error) {
+            allowExitNow = false
+            isGracefullyQuitting = false
+            windowManager?.setQuitting(false)
+            if (stopped && (previous.phase === 'starting' || (previous.phase === 'ready' && previous.mode === 'managed'))) {
+              await supervisor.start().catch(console.error)
+            }
+            notificationMonitor?.reconcile()
+            if (supervisor.getSnapshot().phase === 'error') await windowManager?.showShellPage(true)
+            throw error
+          }
+        },
       },
     )
+    app.once('quit', () => updater.dispose())
 
     shortcutManager = new GlobalShortcutManager(() => {
+      if (isGracefullyQuitting) return
       const win = windowManager?.getWindow()
       if (win && win.isVisible() && win.isFocused()) {
         win.hide()
@@ -199,20 +245,20 @@ function bootstrapDesktopApp(): void {
       notifications,
       onPreferencesUpdated: applyPreferencesSideEffects,
       onRetryStart: async () => {
+        if (isGracefullyQuitting) return
         await windowManager?.showShellPage(true)
-        await supervisor?.start()
+        if (!isGracefullyQuitting) await supervisor?.start()
       },
       onAttachExternal: async () => {
+        if (isGracefullyQuitting) return
         supervisor?.attachExternal()
         await windowManager?.loadGatewayConsole()
       },
       onRetryStopAndQuit: initiateGracefulQuit,
       onForceQuit: () => {
-        notificationMonitor?.stop()
+        if (isGracefullyQuitting) return
         supervisor?.forceTerminateManaged()
-        shortcutManager?.dispose()
-        trayManager?.destroy()
-        windowManager?.destroy()
+        disposeDesktopUi()
         allowExitNow = true
         app.exit(0)
       },
@@ -233,11 +279,11 @@ function bootstrapDesktopApp(): void {
 
     // 启动即打开窗口展示轻量启动页，同时异步拉起或探测本地 Gateway。
     await windowManager.showOrCreate()
-    await supervisor.start()
+    if (!isGracefullyQuitting) await supervisor.start()
 
-    // 正式安装包在启动后静默检查一次更新（无证书模式仅检查与提示，绝不触发自动覆盖）。
-    if (app.isPackaged) {
-      setTimeout(() => { void updater.checkForUpdates() }, 8_000).unref()
+    // 启动后静默检查一次；不自动下载安装，也不覆盖上次安装失败的诊断。
+    if (app.isPackaged && updater.getState().status === 'idle') {
+      setTimeout(() => { if (updater.getState().status === 'idle') void updater.checkForUpdates() }, 8_000).unref()
     }
   })
 }

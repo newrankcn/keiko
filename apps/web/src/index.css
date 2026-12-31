@@ -47,6 +47,9 @@
     --shadow-keiko-sm: 0 1px 2px rgba(13, 16, 21, 0.04), 0 1px 3px rgba(13, 16, 21, 0.03);
     --shadow-keiko-md: 0 4px 16px -4px rgba(13, 16, 21, 0.08), 0 2px 6px -2px rgba(13, 16, 21, 0.04);
     --shadow-keiko-float: 0 14px 36px -10px rgba(13, 16, 21, 0.14), 0 4px 12px -4px rgba(13, 16, 21, 0.06);
+    --duration-keiko-fast: 120ms;
+    --duration-keiko-normal: 180ms;
+    --duration-keiko-panel: 220ms;
     --ease-keiko-out: cubic-bezier(0.22, 1, 0.36, 1);
     --ease-keiko-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 
@@ -159,22 +162,24 @@
   --ease-keiko-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 
   --animate-run-dot-bounce: keiko-dot-wave 1.15s var(--ease-keiko-out) infinite;
-  --animate-keiko-overlay-in: keiko-overlay-in 180ms var(--ease-keiko-out) forwards;
-  --animate-keiko-overlay-out: keiko-overlay-out 150ms ease-in forwards;
-  --animate-keiko-dialog-in: keiko-dialog-in 220ms var(--ease-keiko-out) forwards;
-  --animate-keiko-dialog-out: keiko-dialog-out 160ms ease-in forwards;
-  --animate-keiko-popover-in: keiko-popover-in 180ms var(--ease-keiko-out) forwards;
-  --animate-keiko-popover-out: keiko-popover-out 130ms ease-in forwards;
-  --animate-keiko-sheet-in-left: keiko-sheet-in-left 240ms var(--ease-keiko-out) forwards;
-  --animate-keiko-sheet-out-left: keiko-sheet-out-left 180ms ease-in forwards;
-  --animate-keiko-sheet-in-right: keiko-sheet-in-right 240ms var(--ease-keiko-out) forwards;
-  --animate-keiko-sheet-out-right: keiko-sheet-out-right 180ms ease-in forwards;
-  --animate-keiko-sheet-in-top: keiko-sheet-in-top 240ms var(--ease-keiko-out) forwards;
-  --animate-keiko-sheet-out-top: keiko-sheet-out-top 180ms ease-in forwards;
-  --animate-keiko-sheet-in-bottom: keiko-sheet-in-bottom 240ms var(--ease-keiko-out) forwards;
-  --animate-keiko-sheet-out-bottom: keiko-sheet-out-bottom 180ms ease-in forwards;
-  --animate-keiko-collapsible-down: keiko-collapsible-down 220ms var(--ease-keiko-out);
-  --animate-keiko-collapsible-up: keiko-collapsible-up 180ms var(--ease-keiko-out);
+  --animate-keiko-overlay-in: keiko-overlay-in var(--duration-keiko-normal) var(--ease-keiko-out) forwards;
+  --animate-keiko-overlay-out: keiko-overlay-out var(--duration-keiko-normal) ease-in forwards;
+  --animate-keiko-dialog-overlay-out: keiko-overlay-out var(--duration-keiko-fast) ease-in forwards;
+  --animate-keiko-dialog-in: keiko-dialog-in var(--duration-keiko-normal) var(--ease-keiko-out) forwards;
+  --animate-keiko-dialog-out: keiko-dialog-out var(--duration-keiko-fast) ease-in forwards;
+  --animate-keiko-popover-in: keiko-popover-in var(--duration-keiko-fast) var(--ease-keiko-out) forwards;
+  --animate-keiko-popover-out: keiko-popover-out var(--duration-keiko-fast) ease-in forwards;
+  --animate-keiko-sheet-in-left: keiko-sheet-in-left var(--duration-keiko-panel) var(--ease-keiko-out) forwards;
+  --animate-keiko-sheet-out-left: keiko-sheet-out-left var(--duration-keiko-normal) ease-in forwards;
+  --animate-keiko-sheet-in-right: keiko-sheet-in-right var(--duration-keiko-panel) var(--ease-keiko-out) forwards;
+  --animate-keiko-sheet-out-right: keiko-sheet-out-right var(--duration-keiko-normal) ease-in forwards;
+  --animate-keiko-sheet-in-top: keiko-sheet-in-top var(--duration-keiko-panel) var(--ease-keiko-out) forwards;
+  --animate-keiko-sheet-out-top: keiko-sheet-out-top var(--duration-keiko-normal) ease-in forwards;
+  --animate-keiko-sheet-in-bottom: keiko-sheet-in-bottom var(--duration-keiko-panel) var(--ease-keiko-out) forwards;
+  --animate-keiko-sheet-out-bottom: keiko-sheet-out-bottom var(--duration-keiko-normal) ease-in forwards;
+  --animate-keiko-collapsible-down: keiko-collapsible-down var(--duration-keiko-normal) var(--ease-keiko-out);
+  --animate-keiko-collapsible-up: keiko-collapsible-up var(--duration-keiko-normal) var(--ease-keiko-out);
+  --animate-keiko-reveal: keiko-reveal var(--duration-keiko-panel) var(--ease-keiko-out);
   --animate-keiko-flow-dash: keiko-flow-dash 1.2s linear infinite;
 
   /* 圆润流畅的三点波浪，围绕中线柔缓起伏并伴随轻透明度变化。 */
@@ -207,45 +212,50 @@
   @keyframes keiko-dialog-in {
     from {
       opacity: 0;
-      transform: scale(0.95) translateY(8px);
+      transform: translateY(6px) scale(0.985);
     }
     to {
       opacity: 1;
-      transform: scale(1) translateY(0);
+      transform: none;
     }
   }
 
   @keyframes keiko-dialog-out {
     from {
       opacity: 1;
-      transform: scale(1) translateY(0);
+      transform: none;
     }
     to {
       opacity: 0;
-      transform: scale(0.96) translateY(4px);
+      transform: translateY(3px) scale(0.99);
     }
   }
 
   @keyframes keiko-popover-in {
     from {
       opacity: 0;
-      transform: scale(0.96) translateY(3px);
+      transform: scale(0.97);
     }
     to {
       opacity: 1;
-      transform: scale(1) translateY(0);
+      transform: scale(1);
     }
   }
 
   @keyframes keiko-popover-out {
     from {
       opacity: 1;
-      transform: scale(1) translateY(0);
+      transform: scale(1);
     }
     to {
       opacity: 0;
-      transform: scale(0.97) translateY(2px);
+      transform: scale(0.98);
     }
+  }
+
+  @keyframes keiko-reveal {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
   }
 
   @keyframes keiko-sheet-in-left {
@@ -320,11 +330,55 @@
   }
 }
 
-/* 遵循系统“减弱动态效果”偏好，安全降级所有自定义入场/展开动画。 */
+/* 保留浮层动画名，偏好在退场期间改变时仍能触发 animationend 并卸载浮层。 */
 @media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-keiko-fast: 0ms;
+    --duration-keiko-normal: 0ms;
+    --duration-keiko-panel: 0ms;
+  }
+
   *, *::before, *::after {
     scroll-behavior: auto !important;
   }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .workbench-nav-row {
+    transition-property: background-color, color;
+    transition-duration: var(--duration-keiko-fast);
+    transition-timing-function: var(--ease-keiko-out);
+  }
+}
+
+/* 当前会话和草稿入口共用侧栏选中样式；排序提示仍由行的 box-shadow 绘制。 */
+.workbench-nav-current {
+  position: relative;
+  background-color: var(--card);
+  outline: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  outline-offset: -1px;
+  color: var(--foreground);
+}
+
+.dark .workbench-nav-current {
+  background-color: var(--accent);
+  outline-color: var(--border);
+}
+
+.workbench-nav-current::before {
+  position: absolute;
+  inset-block: 7px;
+  inset-inline-start: 0;
+  width: 3px;
+  border-radius: 999px;
+  background-color: var(--primary);
+  pointer-events: none;
+  content: '';
+}
+
+.conversation-welcome-mark {
+  background: linear-gradient(150deg, var(--card) 20%, color-mix(in srgb, var(--foreground) 5%, var(--card)));
+  box-shadow: var(--shadow-keiko-sm), 0 0 0 6px color-mix(in srgb, var(--foreground) 4%, transparent);
 }
 
 /* 仅覆盖任务完成提示的 Sonner 插槽，其他 Toast 沿用原有样式。 */

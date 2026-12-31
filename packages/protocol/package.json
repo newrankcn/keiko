@@ -1,6 +1,6 @@
 {
   "name": "@keiko/protocol",
-  "version": "0.3.11",
+  "version": "0.3.12-alpha.1",
   "description": "Shared domain and gateway contracts for Keiko",
   "license": "Apache-2.0",
   "homepage": "https://github.com/newrankcn/keiko#readme",
@@ -45,6 +45,10 @@
     "./ports": {
       "types": "./dist/ports/index.d.ts",
       "import": "./dist/ports/index.js"
+    },
+    "./desktop-update": {
+      "types": "./dist/desktop-update.d.ts",
+      "import": "./dist/desktop-update.js"
     },
     "./gateway": {
       "types": "./dist/gateway/index.d.ts",

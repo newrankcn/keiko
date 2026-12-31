@@ -1,4 +1,4 @@
-import { NOOP_TELEMETRY, type TelemetryPort } from '@keiko/protocol'
+import { isOrcaModelId, NOOP_TELEMETRY, type TelemetryPort } from '@keiko/protocol'
 import type { SessionTitleGenerator, SessionTitleStore } from '@keiko/protocol'
 
 /** 串行消费当前进程的标题候选；失败保留兜底标题，停机后不恢复未完成任务。 */
@@ -19,6 +19,7 @@ export class SessionTitleWorker {
     private readonly generator: SessionTitleGenerator,
     private readonly onFailure: (code: string) => void,
     private readonly telemetry: TelemetryPort = NOOP_TELEMETRY,
+    private readonly isOrcaModel: (modelId: string) => boolean = isOrcaModelId,
   ) {}
 
   /** ready 后开始有界读取内存候选，至多一个独立模型请求在途。 */
@@ -51,6 +52,7 @@ export class SessionTitleWorker {
   private async runOnce(): Promise<void> {
     const job = await this.store.getSessionTitleJob()
     if (!job || this.stopping || this.updateBlocked()) return
+    if (this.isOrcaModel(job.modelId)) return this.store.finishSessionTitle(job, null)
     const controller = new AbortController()
     this.controller = controller
     const timer = setTimeout(() => controller.abort(Object.assign(new Error('Title generation timed out'), { code: 'MODEL_TIMEOUT' })), 15_000)

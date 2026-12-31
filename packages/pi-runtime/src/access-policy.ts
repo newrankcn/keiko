@@ -5,21 +5,35 @@ export function resolveRunAccessPolicy(agent: AgentConfig, session: Session): Ru
   return { version: 1, mode: resolveSessionPermissionMode(session, agent), rulesVersion: 'agent-access-modes-v1' }
 }
 
+/** 显式覆盖准入拒绝不终结待恢复的 Run。 */
+export class ExplicitFullAccessDenied extends Error {
+  readonly code = 'PERMISSION_DENIED'
+
+  constructor() { super('当前会话显式设置为完全访问，账号缺少 chat:full_access 权限') }
+}
+
 /** 单会话执行期权限；所有发布和工具准入串行，异步准备不持有门禁。 */
 export class SessionAccessState implements RunAccessControl {
   private current?: RunAccessPolicySnapshot
+  private explicitFullOverride = false
   private tail: Promise<void> = Promise.resolve()
 
   /** 仅首次装配初始化；已发布的运行期切换不能被旧准备配置覆盖。 */
-  initialize(policy: RunAccessPolicy): RunAccessPolicySnapshot {
-    if (!this.current) this.publish(policy)
+  initialize(policy: RunAccessPolicy, permissionMode?: Session['permissionMode']): RunAccessPolicySnapshot {
+    if (!this.current) this.publish(policy, permissionMode)
     return this.snapshot()
   }
 
-  /** 首次初始化以外，仅在门禁内且持久化成功后发布；相同有效策略不增加修订号。 */
-  publish(policy: RunAccessPolicy): void {
+  /** 保存成功后发布；同为 Full 时也更新覆盖来源，但不增加工具策略修订号。 */
+  publish(policy: RunAccessPolicy, permissionMode?: Session['permissionMode']): void {
+    this.explicitFullOverride = permissionMode === 'full'
     if (this.current && JSON.stringify(this.current.policy) === JSON.stringify(policy)) return
     this.current = Object.freeze({ revision: (this.current?.revision ?? -1) + 1, policy: Object.freeze({ ...policy }) })
+  }
+
+  /** 正式接管前在会话门禁内复核显式覆盖，不把授权来源写入持久快照。 */
+  assertExplicitFullAccessAllowed(allowed: boolean | undefined): void {
+    if (allowed === false && this.explicitFullOverride) throw new ExplicitFullAccessDenied()
   }
 
   /** 返回稳定快照，已经开始的调用可继续持有旧快照直到退出。 */

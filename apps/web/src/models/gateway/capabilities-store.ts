@@ -22,6 +22,7 @@ export interface GatewayCapabilitiesState {
   inlineReferences: boolean
   planImplementation: boolean
   notificationsStream: boolean
+  orcaTokenPlan: boolean
   automations: boolean
 }
 
@@ -50,6 +51,7 @@ const INITIAL_CAPABILITIES_STATE: GatewayCapabilitiesState = {
   inlineReferences: false,
   planImplementation: false,
   notificationsStream: false,
+  orcaTokenPlan: false,
   automations: false,
 }
 
@@ -76,6 +78,7 @@ export function applyGatewayCapabilities(status: GatewayStatusResponse): void {
     inlineReferences: status.capabilities.includes('inline-references'),
     planImplementation: status.capabilities.includes('plan-implementation'),
     notificationsStream: status.capabilities.includes('notifications-stream'),
+    orcaTokenPlan: status.capabilities.includes('orca-token-plan'),
     automations: status.capabilities.includes('automations'),
   })
 }
