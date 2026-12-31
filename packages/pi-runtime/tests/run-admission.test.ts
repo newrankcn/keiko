@@ -8,13 +8,15 @@ import { PiTaskRuntime } from '../src/task-runtime.js'
 const sessionKey = buildKeikoSessionKey('main', 'run-admission')
 const execution = { version: 1, runtimeKey: sessionKey, baseSessionKey: sessionKey, origin: { kind: 'local' } } as const
 const target = { planId: 'plan_abcdef01-1234-4567-8abc-0123456789ab', revision: 'a'.repeat(64) }
+const orcaModelId = 'orca-pkg00001/model'
 const operations = ['发送', '排队', '实施', '编辑', '继续', '恢复'] as const
 
 /** 只替换存储与模型 I/O，使用真实的配置准备、权限更新和接管门禁。 */
-function setup(operation: (typeof operations)[number], agentMode: AccessMode = 'full', permissionMode: Session['permissionMode'] = null) {
+function setup(operation: (typeof operations)[number], agentMode: AccessMode = 'full',
+  permissionMode: Session['permissionMode'] = null, modelId?: string) {
   const timestamp = '2026-12-25T00:00:00.000Z'
   let session: Session = { id: 'session', sessionKey, agentId: 'main', projectId: null, mode: 'normal',
-    status: 'active', permissionMode, createdAt: timestamp }
+    status: 'active', permissionMode, modelId, createdAt: timestamp }
   const agent: AgentConfig = { id: 'main', modelId: 'mock/model', accessMode: agentMode, limits: DEFAULT_AGENT_LIMITS }
   let run: Run = { id: 'previous', sessionId: session.id, agentId: agent.id, execution, input: '原消息',
     status: operation === '编辑' || operation === '继续' ? 'failed' : 'pending', modelTurns: 0,
@@ -25,6 +27,7 @@ function setup(operation: (typeof operations)[number], agentMode: AccessMode = '
     getSessionMessageIndex: vi.fn(async () => ({ toolNames: [] })),
     getRun: vi.fn(async (id: string) => id === run.id ? { ...run } : null),
     getRunReopen: vi.fn(async () => null),
+    getEvents: vi.fn<SessionStore['getEvents']>(async () => []),
     listToolInvocationsByRun: vi.fn(async () => []),
     createRunAtomic: vi.fn<SessionStore['createRunAtomic']>(async (params) => (run = params.run)),
     reopenRunAtomic: vi.fn<SessionStore['reopenRunAtomic']>(async () => {
@@ -44,7 +47,7 @@ function setup(operation: (typeof operations)[number], agentMode: AccessMode = '
     retainExtensions: () => () => undefined,
   } as unknown as RuntimeArgs[1], { getExcludedRoots: () => [] } as unknown as RuntimeArgs[2], new Map([[agent.id, agent]]),
   {} as RuntimeArgs[4], { hasModel: () => true, getContextWindow: () => 2048, getModelConfigFingerprint: () => 'fp',
-    resolve: resolveModel } as unknown as RuntimeArgs[5], undefined,
+    resolve: resolveModel, isOrcaModel: (id: string) => id === orcaModelId } as unknown as RuntimeArgs[5], undefined,
   { plans: { get: async () => ({ id: target.planId, revision: target.revision }), list: vi.fn(), write: vi.fn() } } as RuntimeArgs[7])
 
   const submit = () => {
@@ -106,6 +109,26 @@ describe('从智能体继承 Run 访问模式', () => {
     await expect(submitted).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
     expect(h.store.createRunAtomic).not.toHaveBeenCalled()
     expect(h.store.reopenRunAtomic).not.toHaveBeenCalled()
+    expect(h.store.persistRunExecutionAtomic).not.toHaveBeenCalled()
+    expect(h.store.transitionRunStatus).not.toHaveBeenCalled()
+    expect(h.store.cancelPendingApprovalsAtomic).not.toHaveBeenCalled()
+  })
+
+  it('检测未完成的套餐调用时切到显式 Full，拒绝恢复且保留原 Run', async () => {
+    const h = setup('恢复', 'full', null, orcaModelId)
+    const scanning = Promise.withResolvers<void>()
+    const proceed = Promise.withResolvers<void>()
+    h.store.getEvents.mockImplementationOnce(async (runId) => {
+      scanning.resolve()
+      await proceed.promise
+      return [{ runId, seq: 1, type: 'model.request_started', timestamp: '2026-12-25T00:00:01.000Z', data: {} }]
+    })
+    const submitted = h.submit()
+    try {
+      await Promise.race([scanning.promise, submitted])
+      await h.updatePermission('full')
+    } finally { proceed.resolve() }
+    await expect(submitted).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
     expect(h.store.persistRunExecutionAtomic).not.toHaveBeenCalled()
     expect(h.store.transitionRunStatus).not.toHaveBeenCalled()
     expect(h.store.cancelPendingApprovalsAtomic).not.toHaveBeenCalled()

@@ -18,8 +18,11 @@ import { AgentConfigurationService, buildAgentSummaryView } from './infrastructu
 import type { FastifyInstance } from 'fastify'
 import { WorkspaceService } from '@keiko/workspace'
 import { McpRuntime } from '@keiko/mcp-runtime'
+import { OrcaAuthorization } from './infrastructure/orca-token-plan/authorization.js'
+import { OrcaCredentials } from './infrastructure/orca-token-plan/credentials.js'
+import { OrcaCatalog } from './infrastructure/orca-token-plan/catalog.js'
 import {
-  PiModelCatalog,
+  PiModelCatalog, withOrcaModels,
   PiConversationStore,
   PiTaskRuntime,
   PiRecoveryService,
@@ -232,6 +235,7 @@ export class KeikoApp {
   /** 整机加密备份导出与待重启恢复协调。 */
   readonly systemBackups: BackupService
   readonly modelProviderService?: ModelProviderService
+  private readonly orca: OrcaCatalog
   readonly mcpServerService: McpServerService
   readonly mcpConfigStore?: McpJsonConfigStore
   readonly mcpRuntime: McpRuntime
@@ -562,10 +566,16 @@ export class KeikoApp {
         this.paths.configPath,
         () => this.modelProviderService?.getPiProviderDefinitions() ?? [],
       )
+      // 既有自定义提供商（包括停用项）保留整个 ID，不能因授权或停用而改走套餐计费。
+      const customProviderIds = new Set(settings.modelProviders?.map((provider) => provider.id))
+      const credentials = new OrcaCredentials(this.paths.dataPath, this.instanceId)
+      this.orca = new OrcaCatalog(new OrcaAuthorization(credentials), undefined, (id) =>
+        customProviderIds.has(id.slice(0, id.indexOf('/'))) || config.modelResolver?.hasModel(id) === true)
+      const chatModels = withOrcaModels(modelResolver, this.paths.configPath, this.orca)
       // 入站预检仅查看目录声明，运行时仍以新建或恢复时的实际模型为准。
       const imageModelError = (agentId: string, sessionModelId?: string | null): ImageInputModelError | undefined => {
         const modelId = sessionModelId ?? agents.get(agentId)?.modelId
-        const supports = modelId ? modelResolver.supportsImageInput(modelId) : undefined
+        const supports = modelId ? chatModels.supportsImageInput(modelId) : undefined
         return supports === undefined ? 'MODEL_NOT_FOUND' : supports ? undefined : 'MODEL_IMAGE_UNSUPPORTED'
       }
       // 未绑定模型的 Agent 允许启动后配置；只校验显式指定或继承的非空模型 ID。
@@ -637,7 +647,8 @@ export class KeikoApp {
         (session, ids) => this.sandboxFiles.discardStagedFiles(session, ids),
         (session) => this.sandboxFiles.reclaimRevokedSessionFiles(session),
       )
-      this.chatAttachments = new ChatAttachmentService(this.paths, this.agentStores, this.store, this.storageCoordinator, imageModelError, this.sandboxFiles)
+      this.chatAttachments = new ChatAttachmentService(this.paths, this.agentStores, this.store, this.storageCoordinator,
+        imageModelError, this.sandboxFiles)
       this.channelIngress = new ChannelIngressCoordinator(
         this.agentStores, this.store, this.storageCoordinator, { attachments: this.chatAttachments, modelError: imageModelError },
       )
@@ -761,7 +772,7 @@ export class KeikoApp {
         this.workspaceService,
         this.agents,
         createSessionStoragePathResolver(this.paths),
-        modelResolver,
+        chatModels,
         this.mcpRuntime,
         {
           conversationStore,
@@ -801,7 +812,7 @@ export class KeikoApp {
         if (executing) return executing
         const agent = this.agents.get(run.agentId)
         const modelId = session.modelId ?? agent?.modelId
-        return modelId ? { modelId, contextWindow: modelResolver.getContextWindow(modelId),
+        return modelId ? { modelId, contextWindow: chatModels.getContextWindow(modelId),
           limits: { ...DEFAULT_AGENT_LIMITS, ...agent?.limits } } : undefined
       }, () => this.taskRuntime.getExecutionConfigurations())
       this.store.installSessionPermissions(this.taskRuntime)
@@ -969,7 +980,7 @@ export class KeikoApp {
       this.sessionCleanupWorker.installMessageCleanup((receipt) => this.channelMaintenanceWorker.enqueueSession(receipt))
       this.sessionTitleWorker = new SessionTitleWorker(this.store,
         new PiSessionTitleGenerator(modelResolver, this.paths.configPath),
-        (code) => this.logger?.log('warn', 'SessionTitle', code), this.telemetry)
+        (code) => this.logger?.log('warn', 'SessionTitle', code), this.telemetry, chatModels.isOrcaModel)
       this.sessionHistoryWorker = new SessionHistoryWorker(this.store, (event, sessionId, code) => {
         this.logger?.log(event === 'failed' || event === 'retry' ? 'warn' : 'info', 'SessionHistory',
           `event=${event} session_id=${sessionId ?? '-'}${code ? ` code=${code}` : ''}`)
@@ -1280,6 +1291,7 @@ export class KeikoApp {
         getGatewayStatus: () => this.getGatewayStatus(),
         isBusinessReady: () => this.businessReady,
         modelProviderService: this.modelProviderService,
+        orca: this.orca,
         mcpServerService: this.mcpServerService,
         channelManager: this.channelManager,
         channelConfiguration: this.channelConfiguration,
@@ -1345,6 +1357,7 @@ export class KeikoApp {
       await this.channelManager.start(signal)
       signal.throwIfAborted()
       this.businessReady = true
+      this.orca.start()
       // 业务就绪后再异步受控派发待恢复 Run（由 RunConcurrencyGate 限流），避免恢复过程阻塞 HTTP/WS 就绪。
       void this.recoveryService.dispatchStartupResumes(preparedRecovery.resumeQueue, signal)
         .catch((error: unknown) => { this.logger?.log('error', 'Recovery', String(error)) })
@@ -1464,6 +1477,7 @@ export class KeikoApp {
         'skill-management',
         'agent-memory',
         'conversation-history',
+        'orca-token-plan',
         ...(this.modelProviderService ? ['model-providers' as const] : []),
         'mcp-management',
         'mcp-direct-catalog',
@@ -1607,6 +1621,7 @@ export class KeikoApp {
     await this.sandboxFiles.stop()
     await this.sessionCleanupWorker.stop()
     await this.channelManager.stop()
+    await this.orca.close()
     await this.mcpRuntime.close()
     const extensionStopFailure = await extensionStop
     if (extensionStopFailure) throw extensionStopFailure

@@ -147,6 +147,8 @@ export interface ModelRequestTiming {
 
 /** 单次模型请求结束的观察数据，不表示 Run 终态，也不携带模型正文或工具参数。 */
 export interface ModelRequestFinishedEventData extends ModelRequestTiming {
+  /** Orca 返回的非敏感调用号，用于与积分账单核对。 */
+  orcaRequestId?: string
   modelAttemptId: string
   turn: number
   finishReason: string

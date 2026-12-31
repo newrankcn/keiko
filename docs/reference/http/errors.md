@@ -272,6 +272,20 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 50812 | `MODEL_EMPTY_RESPONSE` | 502 | 模型未返回可用正文 |
 | 50813 | `MODEL_INVALID_RESPONSE` | 502 | 模型响应格式不合法 |
 | 50814 | `MODEL_CONTEXT_OVERFLOW` | 400 | 模型上下文超过窗口 |
+| 50815 | `ORCA_AUTH_REQUIRED` | 409 | Orca 授权已失效，请在提供商管理中重新授权 |
+| 50816 | `ORCA_MODEL_UNAVAILABLE` | 409 | Orca 授权已变更或套餐模型不可用，请重新选择模型 |
+| 50817 | `ORCA_POINTS_UNAVAILABLE` | 402 | Orca 个人积分不足、已到期或账户不可用 |
+| 50818 | `ORCA_PERMISSION_DENIED` | 403 | Orca 套餐权益或授权范围不足，请检查授权并刷新套餐 |
+| 50819 | `ORCA_REQUEST_FAILED` | 502 | Orca 请求失败，请稍后重试 |
+| 50820 | `ORCA_FLOW_INVALID` | 409 | 授权流程已过期、已结束或不属于当前登录 |
+| 50821 | `ORCA_CALLBACK_REQUIRED` | 409 | 请在 Gateway 所在电脑授权，或配置并登记 HTTPS 对外访问地址 |
+| 50822 | `ORCA_AUTH_FAILED` | 502 | Orca 换码未成功，请重新发起授权 |
+| 50823 | `ORCA_RATE_LIMITED` | 429 | Orca 请求过于频繁，请稍后重试 |
+| 50824 | `ORCA_REQUEST_CONFLICT` | 409 | Orca 请求内容与幂等键冲突 |
+| 50825 | `ORCA_REQUEST_TOO_LARGE` | 413 | Orca 请求超过 32 MiB，请缩短对话或减少附件 |
+| 50826 | `ORCA_INVALID_REQUEST` | 400 | Orca 请求参数不合法 |
+| 50827 | `ORCA_CREDENTIALS_UNAVAILABLE` | 503 | Orca 私有凭据读写失败，请检查本机存储和权限 |
+| 50828 | `ORCA_RESPONSE_INCOMPLETE` | 502 | Orca 响应中断，可能已计费，请核对后再试 |
 
 <a id="50900"></a>
 

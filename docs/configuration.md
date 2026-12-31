@@ -58,7 +58,7 @@ Unix 资源预检/解压的子命令额外保存 `processGroupId`。根进程退
 
 宿主 JSON 配置文件统一以 `version: 1` 作为首版格式号，包括 `keiko.json`、`mcp.json`、`config/model-credentials.json`、`config/channel-credentials.json`、`config/update.json` 和自动维护的 `config/gateway-identity.json`。MCP 使用当前扁平结构，不接受 `version: 2`，也不自动转换旧文件。扩展自行声明的 `configVersion` 由对应扩展的 Schema 决定。
 
-仅有 `version` 时，Gateway 会创建 ID 为 `main` 的默认 Agent，但不会得到可调用的外部模型；正常 Gateway 使用需要配置 modelProviders，并按供应商要求提供独立模型凭据，或由嵌入式宿主注入模型目录。
+仅有 `version` 时，Gateway 会创建 ID 为 `main` 的默认 Agent，不自动绑定外部模型。可通过 `modelProviders` 配置普通提供商和独立凭据、在交互会话中选择已授权的 Orca 套餐模型，或由嵌入式宿主注入模型目录。
 
 Run 不再持久化整份配置快照。每次新建或恢复执行时，从当前 Session、Agent、模型、项目、MCP、Skill 及源文档装配内存配置；同一次执行期间保持模型、目录、资源与工具集合不变，会话权限可在运行中显式切换。Session 保存模型、思考等级和可空工作目录路径，Run 保存状态和预算进度，编辑与继续复用同一 Run，原始输入保存在所属 Agent SQLite 的 Pi Entry、由创建事件引用，执行来源从 Session 与渠道入站关联派生；不设置 Run 总时限，未知副作用不自动重放。
 
@@ -164,6 +164,7 @@ Gateway 安装、启动和重启会在变更服务或切换原生版本前校验
 | Agent 目录 `USER.md`、`IDENTITY.md`、`SOUL.md`、`AGENTS.md` 和记忆 Markdown | 否 | 每次新建和恢复执行读取；幂等重试只返回原 Run。 |
 | Skill 源文件（含内置指南正文） | 否 | 每次新建和恢复执行重新发现并在内存中引用当前 Bundle。 |
 | `modelProviders` 和模型凭据 | 否 | 后续新建或恢复执行读取当前配置；已开始的请求和 Pi 会话不原地替换。 |
+| Orca Token Plan 授权、换号或解除授权 | 否 | 按实例生效；后续执行从当前授权的本地目录选路，正在执行的请求不切换账号。 |
 | 通过 `POST /v1/agents/:agentId` 保存名称、模型、默认目录和访问模式 | 否 | 全部校验通过后原子保存对应 agents[] 并同步运行时；名称随查询可见，其余供后续新 Run 使用，访问模式也供后续恢复接管使用。 |
 | 通过 `POST /v1/agents` 或 `DELETE /v1/agents/:agentId` 增删智能体 | 否 | 创建先准备目录、档案和数据库，保存后立即可选；删除需预览确认，同步清理专属数据，忙碌目标拒绝，受影响账号停用。 |
 | 通过 `PUT /v1/agents/:agentId/model` 分配模型 | 否 | 同时保存配置和更新运行时默认绑定，后续未指定模型的新 Run 生效。 |
@@ -567,6 +568,19 @@ chmod 600 ~/.keiko/config/model-credentials.json
 模型由用户显式选择：在输入框的模型菜单设置当前会话模型，或在“设置 → 模型供应商”将模型分配给 Agent 作为默认值；也可手工配置 `defaultModelId` 或 `agents[].modelId`（重启生效）。即使只有一个已启用模型，启动或新增模型也不会自动绑定。模型缺失时直接提示用户配置或选择可用模型，保留本次输入；已受理队列项后续失败时，处理后点击“继续发送”。
 
 未配置 Agent 模型且没有可继承的默认模型时，Gateway 仍可启动，包括已声明 `agents` 的情况；运行时和 Agent 查询响应以 `modelId: ""` 表示尚未绑定，不生成 `default-model` 占位 ID，也不回写该空值。显式配置的非空模型 ID 仍须存在且已启用，否则启动返回 `SETTINGS_INVALID`。发起任务时，若会话与 Agent 均未选择可用模型，返回 `MODEL_NOT_FOUND`；可先启动服务，再通过页面或管理 API 完成模型绑定。源码修复需更新产物并重启 Gateway 后生效。
+
+### Orca Token Plan
+
+在「设置 → 提供商管理 → Orca Token Plan」授权后，本实例有对话权限的成员可在消息框按套餐选模，调用扣除授权人的个人积分。套餐目录不写入 `modelProviders`，不能用作 Agent 默认模型。
+
+- **模型 ID**：每个套餐对应一个虚拟提供商 `orca-<packageId>`。会话和设备偏好沿用 `providerId/modelId`，如 `orca-pkg00001/vendor/model-x`。只拆第一个 `/`，上游模型名仍为 `vendor/model-x`。管理接口禁止新建 ID 匹配 `^orca-[0-9a-z]{8}$` 的自定义提供商，其他 `orca-` 前缀的 ID 仍可用。启动时已有的同名自定义提供商优先，即使停用也不改用套餐计费。
+- **换号**：模型 ID 不含授权代次。重新授权或切换账号后，已有会话和排队消息在新账号仍拥有同一套餐和模型时沿用原选择，后续调用扣新授权人的积分。权益缺失时提示重选，不自动切换套餐。旧执行器不能借用新授权发起后续请求。
+- **查看额度**：授权或换号成功后同步一次；之后仅在进入 Orca 详情查看额度或点击「刷新」时向 Orca 查询积分、套餐和模型。所有套餐共用同一份余额，显示上次同步时间。刷新失败时保留同一授权下的已有目录；成功返回空列表或明确停用的项目会移除。
+- **对话**：进入工作台和打开选模菜单只读取 Gateway 本地目录。发送消息、工具续轮、压缩、窗口获焦和重启都不主动查询额度；余额和套餐到期时间仅供参考，实际可用性由 Orca 在模型请求时判断。积分不足或模型不可用不会触发后台刷新、重试或自动换模。
+- **凭据**：每个实例只使用 `<dataRoot>/data/orca-token-plan/authorization.json`，由 Gateway 私有管理，不写入 `keiko.json`、普通 API Key 文件、SQLite 或业务备份。正式和开发环境默认分别使用 `~/.keiko` 和 `~/.keiko-dev`；指定相同数据根即沿用同一实例的授权，不另建环境子目录或保存 `environment` 字段。Token 临近过期时随实际请求按需续期，不刷新额度。
+- **本地目录**：同目录的 `catalog.json` 只缓存脱敏的套餐、模型路由声明、同步时间和授权绑定信息，不保存积分、Token 或完整上游响应，不随业务备份导出。重启后校验绑定再使用；换号和解除授权时清除并隔离旧目录。没有可用目录时请进入 Orca 详情刷新，不能凭模型名猜测协议。
+
+正式版、开发版和测试版共用 Gateway 内置的 Orca 公开 `client_id`（`39y53jxo`），不支持通过构建参数、环境变量或 `keiko.json` 覆盖。优先使用已生效的 HTTPS `gateway.publicUrl` 加 `/v1/orca-token-plan/oauth/callback`；否则仅同机直连可用实际回环 IP、监听端口和挂载路径。HTTPS 完整地址或回环主机和路径须预先登记，修改 `gateway.publicUrl` 后须重启 Gateway。
 
 ### Claude 配置与使用
 

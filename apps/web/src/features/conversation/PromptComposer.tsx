@@ -43,6 +43,7 @@ export interface AvailableModelOption {
   /** 显示名称 */
   label: string
   providerName: string
+  contextWindow?: number
   supportsImages?: boolean
   /** 服务端模型配置决定可选等级与默认值。 */
   capabilities: string[]
@@ -85,6 +86,9 @@ interface PromptComposerProps {
   defaultAgentId?: string
   onSelectAgent?: (agentId: string) => void
   availableModels?: AvailableModelOption[]
+  onOpenModelMenu?: () => void
+  orcaLoading?: boolean
+  orcaSelected?: boolean
   /** 当前会话或草稿的模型；未指定时展示 Agent 默认模型。 */
   modelId?: string
   /** 无活动任务且队列暂停时允许手动修正模型与等级；省略时沿用运行状态锁定。 */
@@ -180,6 +184,9 @@ export function PromptComposer({
   defaultAgentId,
   onSelectAgent,
   availableModels = [],
+  onOpenModelMenu,
+  orcaLoading,
+  orcaSelected = false,
   modelId,
   canSelectModelSettings = !isRunning,
   onSelectModel,
@@ -222,9 +229,11 @@ export function PromptComposer({
   const allowsFiles = attachmentMode === 'all' || attachmentMode === 'sandbox'
   const currentModelId = modelId ?? currentAgent?.modelId ?? ''
   const currentModel = availableModels.find((model) => model.compositeId === currentModelId)
+  const missingOrca = orcaSelected && !currentModel
   const toolCapabilities = resolveAgentToolCapabilities(isSandbox ? 'sandbox' : 'host', currentAgent?.toolCapabilities)
   const allowSkills = !isSandbox
-  const allowMcp = toolCapabilities.mcp && (!isSandbox || (sandboxDirectMcpAvailable && Boolean(currentModel?.capabilities.includes('tools'))))
+  const allowMcp = toolCapabilities.mcp && (!orcaSelected || Boolean(currentModel?.capabilities.includes('tools'))) &&
+    (!isSandbox || (sandboxDirectMcpAvailable && Boolean(currentModel?.capabilities.includes('tools'))))
   const limitInfo = isGatewayHealthy && limitsResult?.mode === attachmentMode ? limitsResult : null
   const limits = limitInfo?.limits ?? null
   const cannotAddAttachments = attachmentMode === 'off' ? attachmentUnavailableReason ?? '当前会话不支持添加附件'
@@ -233,7 +242,7 @@ export function PromptComposer({
   const fileError = !allowsFiles ? (directoryDisabled ? '当前会话不支持文件附件' : '请升级 Gateway 后再添加文件')
     : currentModel?.capabilities.includes('tools') ? null : '请选用支持工具调用的模型读取文件'
   const errors = draftAttachmentErrors(attachments, limits, fileError, chatImageModelError(modelSupportsImages), cannotAddAttachments)
-  const blocked = attachments.some((item) => item.checking) || errors.some(Boolean) || (attachments.length > 0 && attachmentMode === 'off')
+  const blocked = missingOrca || attachments.some((item) => item.checking) || errors.some(Boolean) || (attachments.length > 0 && attachmentMode === 'off')
   useEffect(() => { setComposerError(null) }, [draftKey, input, attachments, modelId, modelSupportsImages])
   useEffect(() => {
     setLimitsResult(null)
@@ -335,7 +344,8 @@ export function PromptComposer({
       ? '补充消息，Enter 排队发送，Shift + Enter 换行…'
       : `输入消息，/ 选择指令${allowSkills ? '、技能' : ''}${allowMcp ? '或 MCP' : ''}，@ 引用文件…`
 
-  const modelLabel = currentModel?.label ?? formatShortModelId(currentModelId)
+  const modelLabel = missingOrca ? (orcaLoading ? '正在读取模型…' : 'Orca 套餐不可用')
+    : currentModel?.label ?? formatShortModelId(currentModelId)
   const thinkingLevels = currentModel ? getModelThinkingLevels(currentModel) : []
   const rememberedThinkingLevel = thinkingLevel
   const selectedThinkingLevel = currentModel
@@ -458,6 +468,7 @@ export function PromptComposer({
               <LocalMessageAttachments attachments={attachments} errors={errors} disabled={submitting}
                 onRemove={(id) => updateDraft(draftKey, (current) => ({ ...current, attachments: current.attachments.filter((item) => item.id !== id) }))} />
             </div>}
+            {missingOrca && !orcaLoading && <div role="alert" className="px-4 pt-2 text-xs text-destructive">未找到此套餐模型。请重新选模，或联系管理员在提供商管理中刷新 Orca 套餐。</div>}
             {composerError && <div role="alert" className="px-4 pt-2 text-xs text-destructive">{composerError}</div>}
             <FileMentionMenu menu={fileMentions} />
             <SlashCommandMenu menu={slashCommands} />
@@ -521,6 +532,8 @@ export function PromptComposer({
               <PromptModelMenu
                 contextKey={`${draftKey}:${currentAgent?.id}`}
                 models={availableModels}
+                onOpen={onOpenModelMenu}
+                loading={orcaLoading}
                 currentModelId={currentModelId}
                 modelLabel={modelLabel}
                 providerName={currentModel?.providerName}
