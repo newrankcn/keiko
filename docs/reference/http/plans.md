@@ -112,7 +112,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 路径 | `POST /v1/sessions/:sessionId/plans/:planId/implement` |
-| 权限 | `chat:write`；有效 Full 模式另需 `chat:full_access` |
+| 权限 | `chat:write`；会话显式设置 `permissionMode: "full"` 时另需 `chat:full_access`，继承智能体 Full 默认值时不需要 |
 | 请求头 | Bearer 鉴权、非空 `Idempotency-Key`、`Content-Type: application/json` |
 | 请求体 | 仅 `{ "expectedRevision": "<当前文档的 64 位小写十六进制 revision>" }`；不接收聊天正文、附件、命令、引用、来源或路径 |
 | 成功 | HTTP 202，标准包络的 `data` 为 `{ run: RunHandle, session: Session }`；受理不代表实施完成 |

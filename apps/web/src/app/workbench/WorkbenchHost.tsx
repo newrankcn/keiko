@@ -1,6 +1,6 @@
 import React, { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
-import type { AccessMode, SessionMode } from '@keiko/protocol'
+import type { SessionMode } from '@keiko/protocol'
 import { getDefaultThinkingLevel, getModelThinkingLevels, isRunTerminalStatus } from '@keiko/protocol/domain'
 import type { DeleteFileEntryResult, FileDocument, RenameFileEntryResult, SessionCapabilities, ModelProviderView, ConversationRunView } from '@keiko/protocol/gateway'
 import type { Project, Run, RunStatus } from '../../models/types.js'
@@ -339,10 +339,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const gatewayInitRequest = useRef<{ promise: Promise<void>; verified: boolean } | null>(null)
   const sessionListRequest = useRef<Promise<void> | null>(null)
   const sessionListRefreshAgain = useRef(false)
-  const [isUpdatingPermission, setIsUpdatingPermission] = useState(false)
+  const [isUpdatingModelSettings, setIsUpdatingModelSettings] = useState(false)
   const [draftAgentId, setDraftAgentId] = useState<string>('')
-  const [draftPermissionMode, setDraftPermissionMode] = useState<AccessMode | null>(null)
-  useEffect(() => { setDraftPermissionMode(null) }, [draftAgentId, sessionId])
   const [draftProjectId, setDraftProjectId] = useState<string | null>(null)
   const [draftSessionMode, setDraftSessionMode] = useState<SessionMode>('normal')
   const [isUpdatingSessionMode, setIsUpdatingSessionMode] = useState(false)
@@ -497,15 +495,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const effectiveProjectId = currentSession ? currentSession.projectId : draftProjectId
   const effectiveProject = projects.find((p) => p.id === effectiveProjectId)
   const effectiveWorkDirectory = currentSession ? currentSession.workDirectory ?? null : draftWorkDirectory
-  // 无 chat:full_access 权限且目标智能体默认 full 时，草稿默认降级为 auto，避免新会话首次发送被 403 拦截。
-  const effectiveDraftPermissionMode: AccessMode | null =
-    !canFullAccess && draftPermissionMode == null && effectiveAgent?.accessMode === 'full'
-      ? 'auto'
-      : draftPermissionMode
 
   // 选择器只服务于打开时的会话和权限上下文，切换后销毁并取消旧目录请求。
   useEffect(() => { setIsPickingRunDirectory(false) }, [
-    effectiveAgentId, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveDraftPermissionMode, isGatewayHealthy, isAutomationView, isSandboxMode,
+    effectiveAgentId, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveAgent?.accessMode,
+    canFullAccess, isGatewayHealthy, isAutomationView, isSandboxMode,
   ])
   // 切换会话、项目、智能体或显式工作目录后，文件管理器回归对应上下文的默认起点（智能体对话默认回到 ~）。
   useEffect(() => { setCustomFileManagerRoot(null) }, [
@@ -744,9 +738,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     Boolean(activeRun && !isRunTerminalStatus(activeRun.status))
   const canImplementPlan = Boolean(!isSandboxMode && isPlanImplementationAvailable() && currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun &&
     canWriteChat && isGatewayHealthy && !currentSessionExpired &&
-    (canFullAccess || (currentSession.permissionMode ?? effectiveAgent?.accessMode) !== 'full') &&
+    (canFullAccess || currentSession.permissionMode !== 'full') &&
     inputQueue.snapshot?.sessionId === currentSession.id && !inputQueue.error && !queueInputs && !conversation.isLoading && !conversation.error &&
-    !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode)
+    !isUpdatingModelSettings && !isUpdatingWorktree && !isUpdatingSessionMode)
   const gatewayCapabilities = useGatewayCapabilities()
   const sandboxState = resolveSandboxSelectionState(gatewayCapabilities)
   const sandboxModeMismatched = Boolean(
@@ -767,7 +761,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     projectId: isSandboxMode ? null : draftProjectId,
     workDirectory: isSandboxMode ? null : effectiveWorkDirectory,
     sessionMode: isSandboxMode ? 'normal' : (currentSession?.mode ?? draftSessionMode),
-    permissionMode: (currentSession ? currentSession.permissionMode : effectiveDraftPermissionMode) ?? null,
     modelId: effectiveModelId,
     thinkingLevel: effectiveThinkingLevel,
     canStartRun: canSubmitInput && !sandboxUnavailableForRun && !sandboxModeMismatched,
@@ -808,7 +801,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   /** 进入新会话输入区，支持指定项目或目标智能体恢复尚未发送的草稿。 */
   const handleStartNewSession = (projectId?: string | null, agentId?: string) => {
     setDraftSessionMode('normal')
-    setDraftPermissionMode(null)
     setDraftProjectId(projectId ?? null)
     setDraftWorkDirectory(null)
     if (agentId) {
@@ -846,9 +838,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
 
   /** 保存会话模型后增量刷新窗口与会话统计，清除旧等级以继承新模型默认值。 */
   const handleSelectModel = async (modelId: string) => {
-    if (!effectiveAgentId || isUpdatingPermission) return
+    if (!effectiveAgentId || isUpdatingModelSettings) return
     if (!currentSession) { appStore.getState().setLastModelSelection(modelId); return }
-    setIsUpdatingPermission(true)
+    setIsUpdatingModelSettings(true)
     try {
       const updated = await updateSession(currentSession.id, { modelId, thinkingLevel: null }, currentSession.revision)
       if (alive.current) {
@@ -863,14 +855,14 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
         toast.error(`切换模型失败：${(cause as Error).message}`)
       }
     }
-    finally { if (alive.current) setIsUpdatingPermission(false) }
+    finally { if (alive.current) setIsUpdatingModelSettings(false) }
   }
 
   /** 只在服务端保存成功后显示新的会话思考等级。 */
   const handleSelectThinkingLevel = async (thinkingLevel: import('@keiko/protocol/domain').ThinkingLevel) => {
-    if (!effectiveModelId || isUpdatingPermission) return
+    if (!effectiveModelId || isUpdatingModelSettings) return
     if (!currentSession) { appStore.getState().setLastModelSelection(effectiveModelId, thinkingLevel); return }
-    setIsUpdatingPermission(true)
+    setIsUpdatingModelSettings(true)
     try {
       const updated = await updateSession(currentSession.id, { thinkingLevel }, currentSession.revision)
       if (alive.current) updateSessionInStore(updated)
@@ -881,38 +873,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
         toast.error(`切换思考等级失败：${(cause as Error).message}`)
       }
     }
-    finally { if (alive.current) setIsUpdatingPermission(false) }
-  }
-
-  /** 保存当前会话的权限偏好；草稿随创建提交，null 恢复继承 Agent。 */
-  const handleSelectPermissionMode = async (permissionMode: AccessMode | null) => {
-    if (!effectiveAgent || isUpdatingPermission || submission.pending) return
-    if (!canWriteChat) {
-      toast.error('当前账号缺少会话操作权限（chat:write）')
-      return
-    }
-    const nextEffectiveMode = permissionMode ?? effectiveAgent.accessMode ?? 'auto'
-    if (nextEffectiveMode === 'full' && !canFullAccess) {
-      toast.error('当前账号缺少切换免审批 Full 模式的权限（chat:full_access）')
-      return
-    }
-    if (!currentSession) { setDraftPermissionMode(permissionMode); return }
-    if ((currentSession.permissionMode ?? null) === permissionMode) return
-    setIsUpdatingPermission(true)
-    try {
-      const updated = await updateSession(currentSession.id, { permissionMode }, currentSession.revision)
-      if (!alive.current) return
-      appStore.getState().updateSessionInStore(updated)
-      toast.success(`${permissionMode === null ? '当前会话已恢复跟随智能体权限' : `当前会话已切换为${permissionMode === 'full' ? '完全访问' : '自动访问'}`}，尚未开始执行的工具操作立即生效`)
-    } catch (err) {
-      if (isVersionConflictError(err)) {
-        notifyVersionConflict({ resourceLabel: '会话权限', onRefresh: () => refreshSessionData() })
-      } else {
-        toast.error(`切换会话权限失败: ${(err as Error).message}`)
-      }
-    } finally {
-      if (alive.current) setIsUpdatingPermission(false)
-    }
+    finally { if (alive.current) setIsUpdatingModelSettings(false) }
   }
 
   /** 中止当前正在运行的任务。 */
@@ -1038,8 +999,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     promptDisabledReason = '会话不存在或已删除，请从侧栏选择会话或新建会话'
   } else if (conversation.error) {
     promptDisabledReason = '会话同步失败，请刷新后重试'
-  } else if (isUpdatingPermission) {
-    promptDisabledReason = '正在保存会话权限，请稍候'
+  } else if (isUpdatingModelSettings) {
+    promptDisabledReason = '正在保存模型设置，请稍候'
   } else if (!isGatewayHealthy) {
     promptDisabledReason = '服务未连接，请先确保本地 Keiko Gateway 已启动'
   } else if (currentSession && currentSessionExpired) {
@@ -1095,17 +1056,14 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   // 有会话路由时等待目标会话加载；Store 已选中会话但路由仍在草稿页时，不再查询草稿目录。
   const gitStatusTargetReady = (sessionId ? currentSession !== null : selectedSessionId === null) &&
     (!effectiveProjectId || effectiveProject !== undefined) && effectiveAgent?.id === effectiveAgentId
-  const gitAccess = useMemo(
-    () => (currentSession ? { sessionId: currentSession.id } : { permissionMode: effectiveDraftPermissionMode }),
-    [currentSession, effectiveDraftPermissionMode],
-  )
+  const directoryAccess = useMemo(() => currentSession ? { sessionId: currentSession.id } : {}, [currentSession])
   const { principal } = useAuth()
   const terminalOwner = principal?.isAdmin && isTerminalAvailable() ? principal.kind + ':' + principal.userId : undefined
   const terminalTarget = useMemo(() => terminalOwner && gitDirectory &&
     effectiveAgent?.id === effectiveAgentId && (!sessionId || currentSession) && (!effectiveProjectId || effectiveProject)
-    ? { agentId: effectiveAgentId, path: gitDirectory, ...gitAccess } : null,
+    ? { agentId: effectiveAgentId, path: gitDirectory, ...directoryAccess } : null,
   [terminalOwner, gitDirectory, effectiveAgent, effectiveAgentId, sessionId,
-    currentSession, effectiveProjectId, effectiveProject, gitAccess])
+    currentSession, effectiveProjectId, effectiveProject, directoryAccess])
   const terminal = useTerminalWorkspace({
     owner: terminalOwner,
     target: isAutomationView || isSandboxMode ? null : terminalTarget,
@@ -1144,7 +1102,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   }, [])
   const canAddReference = Boolean(currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun && canWriteChat) &&
     isGatewayHealthy && !currentSessionExpired && !conversation.isLoading && !conversation.error &&
-    !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode && !submission.pending
+    !isUpdatingModelSettings && !isUpdatingWorktree && !isUpdatingSessionMode && !submission.pending
   const handleAddReference = useCallback((content: string, comment?: string, planTitle?: string) => {
     const editor = promptInputRef.current
     if (!sessionId || appStore.getState().currentSessionId !== sessionId || !editor || editor.disabled) return false
@@ -1298,11 +1256,11 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     replyTargets={replies.targets}
     onReplyTo={handleReplyTo}
     onAddReference={canAddReference ? handleAddReference : undefined}
-    canEditMessages={canWriteChat && isGatewayHealthy && !hasQueuedInputs && !isUpdatingPermission && !currentSessionExpired &&
+    canEditMessages={canWriteChat && isGatewayHealthy && !hasQueuedInputs && !isUpdatingModelSettings && !currentSessionExpired &&
       !sandboxUnavailableForRun && !sandboxModeMismatched && !!currentSessionCapabilities?.canStartRun}
     onRetrySend={canWriteChat && isGatewayHealthy && !currentSessionExpired && !isSessionSyncing && !replies.loading &&
       !sandboxUnavailableForRun && !sandboxModeMismatched &&
-      !conversation.error && !submission.pending && !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode &&
+      !conversation.error && !submission.pending && !isUpdatingModelSettings && !isUpdatingWorktree && !isUpdatingSessionMode &&
       (currentSession ? canSubmitInput : !sessionId) ? submission.retry : undefined}
     onContinue={submission.continueRun}
     onResend={submission.resend}
@@ -1381,7 +1339,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     queueContent={<SessionInputQueue key={timelineKey}
       snapshot={inputQueue.snapshot} error={inputQueue.error} onSnapshot={inputQueue.accept}
       operatorId={principal?.userId}
-      disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || !canSubmitInput || isUpdatingPermission || sandboxUnavailableForRun || sandboxModeMismatched}
+      disabled={!canWriteChat || !isGatewayHealthy || currentSessionExpired || !canSubmitInput || isUpdatingModelSettings || sandboxUnavailableForRun || sandboxModeMismatched}
       canSteer={canWriteChat && activeRun?.status === 'running' && activeRun.execution.origin.kind === 'local' && !pendingApproval && !pendingQuestion} />}
     questionContent={pendingQuestion ? <QuestionComposer key={`${pendingQuestion.runId}:${pendingQuestion.id}`}
       question={pendingQuestion} drafts={questionDrafts.current}
@@ -1389,7 +1347,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       onResolved={conversation.refresh} onStop={() => void handleCancelRun()} /> : undefined}
     draftKey={promptDraftKey}
     inputRef={promptInputRef}
-    replyControl={<ChannelReplyControl key={timelineKey} replies={replies} disabled={!!submission.pending || isUpdatingPermission} />}
+    replyControl={<ChannelReplyControl key={timelineKey} replies={replies} disabled={!!submission.pending || isUpdatingModelSettings} />}
     attachmentMode={attachmentMode}
     attachmentUnavailableReason={isSandboxMode && !gatewayCapabilities.sandboxChatAttachments ? '请升级 Gateway 后再添加沙盒会话附件' : undefined}
     sandboxDirectMcpAvailable={gatewayCapabilities.mcpDirectCatalog}
@@ -1397,12 +1355,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     sessionMode={isSandboxMode ? 'normal' : (currentSession ? currentSession.mode : draftSessionMode)}
     onSelectSessionMode={handleSelectSessionMode}
     canSelectSessionMode={!isSandboxMode && canWriteChat && isGatewayHealthy && !currentSessionExpired &&
-      !isUpdatingSessionMode && !isUpdatingWorktree && !isUpdatingPermission && !submission.pending && !hasQueuedInputs}
+      !isUpdatingSessionMode && !isUpdatingWorktree && !isUpdatingModelSettings && !submission.pending && !hasQueuedInputs}
     modelId={effectiveModelId}
     modelSupportsImages={effectiveModel?.supportsImages}
     disabled={
       !canWriteChat ||
-      isUpdatingPermission || isUpdatingWorktree || isUpdatingSessionMode ||
+      isUpdatingModelSettings || isUpdatingWorktree || isUpdatingSessionMode ||
       !!conversation.error ||
       !isGatewayHealthy ||
       sandboxUnavailableForRun ||
@@ -1424,9 +1382,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     agents={agents}
     currentAgent={effectiveAgent}
     defaultAgentId={defaultAgentId}
-    onSelectAgent={(agentId) => {
+    onSelectAgent={submission.pending ? undefined : (agentId) => {
       const nextAgent = agents.find((a) => a.id === agentId)
-      const nextIsSandbox = nextAgent?.executionMode === 'sandbox'
+      if (!nextAgent) return
+      const nextIsSandbox = nextAgent.executionMode === 'sandbox'
       if (!currentSession) {
         setDraftAgentId(agentId)
         if (nextIsSandbox) {
@@ -1441,12 +1400,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
           }
         }
       } else {
-        setDraftAgentId(agentId)
-        setDraftProjectId(nextIsSandbox ? null : (currentSession.projectId ?? null))
-        setDraftWorkDirectory(null)
-        setDraftSessionMode('normal')
-        selectSession(null)
-        toast.info(`已切换至智能体 ${nextAgent?.name || agentId}，可直接输入开始新会话`)
+        const projectUnavailable = nextIsSandbox || Boolean(effectiveProject?.agentId && effectiveProject.agentId !== agentId)
+        handleStartNewSession(projectUnavailable ? null : currentSession.projectId, agentId)
+        toast.info(`已切换至智能体 ${nextAgent.name || agentId}，可直接输入开始新会话`)
       }
     }}
     availableModels={availableModels}
@@ -1455,12 +1411,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     thinkingLevel={effectiveThinkingLevel}
     onSelectThinkingLevel={handleSelectThinkingLevel}
     sessionId={currentSession?.id}
-    permissionMode={currentSession ? currentSession.permissionMode : effectiveDraftPermissionMode}
-    effectiveAccessMode={isRunActive ? activeRun?.effectiveAccessPolicy?.mode : undefined}
-    canSelectPermissionMode={canWriteChat && isGatewayHealthy && !currentSessionExpired && !conversation.error &&
-      !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode}
-    allowFullAccess={canFullAccess}
-    onSelectPermissionMode={handleSelectPermissionMode}
+    permissionMode={currentSession?.permissionMode}
+    effectiveAccessMode={activeRun && activeRun.sessionId === currentSession?.id && !isRunTerminalStatus(activeRun.status)
+      ? activeRun.effectiveAccessPolicy?.mode : undefined}
     projects={projects.filter(
       (project) => !project.agentId || project.agentId === effectiveAgentId,
     )}
@@ -1624,8 +1577,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       }
       // 上下文变化时按 key 重建侧栏，避免沿用旧会话的改动、差异或提交信息；项目文件夹增删由内部增量同步。
       return <InternalRegion slot="sidebar.right.tab" id="git" fallback={GitChangesPanel}
-        key={JSON.stringify([effectiveAgent.id, gitAccess])} props={{
-          agentId: effectiveAgent.id, directory: gitDirectory, roots: workspaceRoots, access: gitAccess,
+        key={JSON.stringify([effectiveAgent.id, directoryAccess])} props={{
+          agentId: effectiveAgent.id, directory: gitDirectory, roots: workspaceRoots, access: directoryAccess,
           modelId: effectiveModelId ?? undefined, isRunning: isRunActive || hasQueuedInputs,
           refreshKey: gitRefreshKey, focusedRootPath: focusedGitRoot?.path ?? null, focusedRootNonce: focusedGitRoot?.nonce ?? 0,
           onChanged: () => setGitRefreshKey((value) => value + 1),
@@ -1740,9 +1693,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     )}
     <InternalRegion slot="overlay" id="session-edit" fallback={SessionDialogs} props={rows.dialogs} />
     {!isSandboxMode && !isAutomationView && isPickingRunDirectory && isGatewayHealthy && effectiveAgent && <InternalRegion slot="overlay" id="directory" fallback={SystemDirectoryPicker}
-      key={JSON.stringify([effectiveAgent.id, currentSession?.id, effectiveProjectId, currentSession?.permissionMode, effectiveDraftPermissionMode])} props={{
+      key={JSON.stringify([effectiveAgent.id, currentSession?.id, effectiveProjectId, currentSession?.permissionMode])} props={{
         title: '选择会话工作目录', initialPath: effectiveWorkDirectory ?? effectiveProject?.directory ?? effectiveAgent.workspace,
-        context: { agentId: effectiveAgent.id, ...(currentSession ? { sessionId: currentSession.id } : { permissionMode: effectiveDraftPermissionMode }) },
+        context: { agentId: effectiveAgent.id, ...directoryAccess },
         onSelect: async (path: string) => {
           if (currentSession) await setWorkDirectory(currentSession.id, path)
           else setDraftWorkDirectory(path)

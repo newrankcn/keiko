@@ -65,6 +65,8 @@
 - **工作台操作（11 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`channel:reply`、`project:write`、`file_manager:read`（高危）、`file_manager:write`（高危，包含上传与按版本覆盖文件）、`git:write`、`browser:view`、`browser:operate`（高危）、`automation:manage`（自动化规则管理，默认授予管理员，不开放给扩展）
 - **设置与系统管理（10 项）**：`agent:manage`、`provider:manage`（含查看明文 `apiKey`）、`mcp:manage`、`channel:manage`、`memory:manage`、`extension:manage`（高危）、`vault:manage`（高危）、`system:manage`（高危）、`user:manage`（高危）、`role:manage`（高危）
 
+普通聊天的 HTTP 入口依旧要求 `chat:write`。会话未覆盖访问模式时，执行按智能体默认值，包括 Full，不另查 `chat:full_access`。有聊天权限的用户因此可以让配置为 Full 的智能体执行免审批操作；只应在聊天使用者均受信任时配置 Full。主动把会话设为 Full、更新时应用 Full 默认值，以及操作显式 Full 会话以发起或接续执行，仍需要 `chat:full_access`。账号直接访问宿主资源、工具审批和扩展的权限检查不因此放宽。
+
 `automation:manage` 仅对真实登录用户（`principal.kind === 'user'`）有效；应急 `gateway-token` 调用自动化接口统一返回 `403 AUTOMATION_REAL_USER_REQUIRED`。创建、编辑、启用与立即运行自动化同时要求 `chat:write`；当目标智能体处于免审批 `full` 模式时，派发与恢复均实时校验创建者的 `chat:full_access` 权限。
 
 `channel:reply` 和 `chat:write` 共同授权查看同步目标及将本轮回答同步到当前会话的一个渠道对端。管理员默认拥有，普通成员需要单独授予。该权限独立于 `channel:manage`，仅供 HTTP 入口使用。实际投递前重新验证操作者权限。

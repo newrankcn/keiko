@@ -50,6 +50,7 @@ import type {
   SessionStoragePathResolver,
   StartRunInput,
   ReopenRunInput,
+  RunAdmissionOptions,
   ActiveRunActivitySnapshot,
   RuntimeActiveWorkSummary,
   SystemTimeZone,
@@ -126,7 +127,7 @@ import {
   resolveToolTimeoutMs,
   SHELL_TIMEOUT_TERMINATION_GRACE_MS,
 } from './tool-timeout.js'
-import { resolveRunAccessPolicy, SessionAccessPolicies, type SessionAccessState } from './access-policy.js'
+import { ExplicitFullAccessDenied, resolveRunAccessPolicy, SessionAccessPolicies, type SessionAccessState } from './access-policy.js'
 import {
   CODEMODE_SYSTEM_RULES, CODEMODE_TOOL_NAME, CODEMODE_TOOL_VERSION,
   CodemodeBudget, createCodemodeStoreCompactionExtension, createManagedCodemodeExtension,
@@ -477,7 +478,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         }
         const updated = await persist(executing ? { runId: executing[0], policy } : undefined)
         if (updated) {
-          lease.state.publish(policy)
+          lease.state.publish(policy, permissionMode)
           if (config) config.accessPolicy = policy
         }
         return updated
@@ -680,7 +681,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   }
 
   /** 显式编辑或继续同一 Run；同键重试只返回当前状态，旧执行器退出前不准入。 */
-  async reopen(runId: string, input: ReopenRunInput): Promise<RunHandle> {
+  async reopen(runId: string, input: ReopenRunInput, admission?: RunAdmissionOptions): Promise<RunHandle> {
     this.options.assertExecutionAdmission?.()
     if (this.stopped || this.drainingSafePoint) throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
     if (!input.idempotencyKey?.trim()) throw invalidArguments('重开操作需要幂等键')
@@ -727,6 +728,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       this.preparing.set(preparationId, preparation)
       this.preparingSessions.set(preparationId, run.sessionId)
       access = this.accessPolicies.retain(run.sessionId)
+      const accessState = access.state
       const session = await this.store.getSession(run.sessionId)
       if (!session) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
       await this.store.assertSessionUsable(session.id)
@@ -744,12 +746,13 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const agent = { ...this.resolveAgent(session.agentId) }
       while (true) {
         const prepared = await this.prepareConfiguration(candidate, session, agent,
-          { ...DEFAULT_AGENT_LIMITS, ...agent.limits }, preparation.controller, access.state)
+          { ...DEFAULT_AGENT_LIMITS, ...agent.limits }, preparation.controller, accessState)
         if (attachments?.some((item) => item.kind === 'image') && !(await this.models.resolve(prepared.config.modelId)).model.input.includes('image')) {
           throw Object.assign(new Error('当前模型不支持图片'), { code: 'MODEL_IMAGE_UNSUPPORTED' })
         }
-        const admitted = await access.state.admit(prepared.accessRevision, async () => {
+        const admitted = await accessState.admit(prepared.accessRevision, async () => {
           this.assertPreparationActive(preparation.controller.signal)
+          accessState.assertExplicitFullAccessAllowed(admission?.allowExplicitFullAccess)
           const reopened = await this.store.reopenRunAtomic({ runId, input, attachments, ...prepared })
           const handoff = reopened.changed ? this.spawn(runId, run.sessionId, input.kind === 'edit', prepared) : undefined
           return { handoff }
@@ -776,10 +779,10 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
   }
 
   /** 按当前会话权限偏好恢复安全检查点；已接管的 Run 不重复驱动，终态须显式重开。 */
-  async resume(runId: string): Promise<RunHandle> {
+  async resume(runId: string, admission?: RunAdmissionOptions): Promise<RunHandle> {
     this.options.assertExecutionAdmission?.()
     this.admitting++
-    try { return await this.resumeAdmitted(runId) } finally { this.admitting-- }
+    try { return await this.resumeAdmitted(runId, admission) } finally { this.admitting-- }
   }
 
   /** 供需要安全清理一次性输入的宿主等待真实执行结束，而非仅等待执行器接管。 */
@@ -787,7 +790,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
     return this.active.get(runId)?.promise ?? Promise.resolve()
   }
 
-  private async resumeAdmitted(runId: string): Promise<RunHandle> {
+  private async resumeAdmitted(runId: string, admission?: RunAdmissionOptions): Promise<RunHandle> {
     if (this.stopped || this.drainingSafePoint) throw Object.assign(new Error('Task runtime has stopped'), { code: 'RUNTIME_STOPPED' })
     const run = await this.requireRun(runId)
     await this.store.assertSessionUsable(run.sessionId)
@@ -841,6 +844,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         const prepared = await this.prepareConfiguration(run, session,
           agent, { ...DEFAULT_AGENT_LIMITS, ...agent.limits }, preparation.controller, access.state)
         const admitted = await access.state.admit(prepared.accessRevision, async () => {
+          access.state.assertExplicitFullAccessAllowed(admission?.allowExplicitFullAccess)
           if (run.execution.origin.kind === 'automation') {
             const verdict = await this.options.automationResumeGuard?.(run)
             if (verdict && !verdict.allowResume) throw withErrorCode(new Error(verdict.errorDetails ?? '自动化规则不允许恢复'),
@@ -856,6 +860,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
         return toHandle(await this.requireRun(runId))
       }
     } catch (error) {
+      if (error instanceof ExplicitFullAccessDenied) throw error
       const code = (error as { code?: string }).code
       if (preparation.controller.signal.reason === 'automation-timeout') {
         await this.fail(runId, AUTOMATION_RUN_TIMEOUT, '本次自动化执行已达到 30 分钟上限。')
@@ -1083,7 +1088,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const accessSnapshot = await access.exclusive(async () => {
         const latest = await this.store.getSession(sessionId)
         if (!latest) throw Object.assign(new Error('Session not found'), { code: 'SESSION_NOT_FOUND' })
-        return access.initialize(resolveRunAccessPolicy(agent, latest))
+        return access.initialize(resolveRunAccessPolicy(agent, latest), latest.permissionMode)
       })
       try { return await this.prepareConfigurationSnapshot(input, session, agent, limits, controller, accessSnapshot) }
       catch (error) {
@@ -1417,6 +1422,7 @@ export class PiTaskRuntime implements TaskRuntime, SessionPermissionRuntimePort 
       const { config } = prepared
       const admitted = await access.admit(prepared.accessRevision, async () => {
         this.assertPreparationActive(controller.signal)
+        access.assertExplicitFullAccessAllowed(input.allowExplicitFullAccess)
         if (input.allowFullAccess === false && config.accessPolicy.mode === 'full') {
           throw Object.assign(new Error('当前会话处于免审批 Full 模式，账号缺少 chat:full_access 权限'), { code: 'PERMISSION_DENIED' })
         }

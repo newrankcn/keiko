@@ -167,7 +167,7 @@ export function AgentSettingsView({
       })
       toast.success(
         field === 'model' ? '默认模型已保存，后续新任务生效'
-          : field === 'access' ? '访问模式已保存，该智能体后续新任务生效'
+          : field === 'access' ? '默认访问模式已保存'
             : field === 'executionMode' ? '执行模式已保存，后续新会话将按新模式创建'
               : '可用工具配置已保存，后续新任务生效',
       )
@@ -402,7 +402,7 @@ export function AgentSettingsView({
                     <span><span className="block text-[13px] font-medium">{label}</span><span className="mt-1 block text-xs leading-5 text-muted-foreground">{description}</span></span>
                   </label>)}
                 </fieldset>
-                <p className="text-xs leading-5 text-muted-foreground">此设置由该智能体的全部会话共享，保存后用于后续新任务；中断任务恢复时也会按最新模式重新判定权限。</p>
+                <p className="text-xs leading-5 text-muted-foreground">未单独设置权限的会话使用此默认值。保存后用于后续新任务和中断任务的恢复，不影响正在运行的任务。</p>
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-xs text-muted-foreground">{accessDirty ? '有未保存的访问模式修改' : `当前模式：${agent.accessMode === 'full' ? '完全访问' : '自动访问'}`}</span>
                   <Button type="button" variant="outline" size="sm" disabled={!accessDirty || !!pending} onClick={() => { void save('access') }} className="shrink-0 gap-1.5">

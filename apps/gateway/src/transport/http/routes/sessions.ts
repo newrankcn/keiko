@@ -8,7 +8,6 @@ import { readKeikoVersion } from '../../../infrastructure/keiko-version.js'
 import { GATEWAY_ERROR_CODES, gatewaySuccess, type ConversationSnapshotResponse, type SessionCapabilities, type SessionDiagnosticPage, type SessionDiagnosticRun, type SessionModelStatisticsResponse } from '@keiko/protocol/gateway'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import {
-  normalizeAgentId,
   parseSessionKey,
   assertRunExecutionSessionBinding,
   projectConversationRun,
@@ -86,29 +85,14 @@ export function registerSessionRoutes(
     { resolveAgent, sandboxCapabilities: dependencies.sandboxCapabilities },
   )
 
-  /** 校验新建会话时的有效权限模式：无论显式传 full 还是经 null/省略继承 full 智能体，均须具备 chat:full_access。 */
+  /** 继承智能体默认值无需附加权限；只有新建时主动指定 Full 才检查。 */
   const assertCreateFullAccessPermission = (request: FastifyRequest, body: unknown): void => {
+    if (!body || typeof body !== 'object' || Array.isArray(body) ||
+        (body as { permissionMode?: unknown }).permissionMode !== 'full') return
     if (request.authPrincipal && principalHasPermission(request.authPrincipal, 'chat:full_access')) return
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return
-    const input = body as { permissionMode?: unknown; agentId?: unknown; sessionKey?: unknown }
-    if (input.permissionMode === 'full') {
-      throw Object.assign(new Error('当前账号缺少切换免审批 Full 模式的权限（chat:full_access）'), {
-        code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
-      })
-    }
-    if (input.permissionMode !== undefined && input.permissionMode !== null) return
-    let targetAgentId = dependencies.agentConfig.id
-    if (typeof input.agentId === 'string' && input.agentId.trim()) {
-      try { targetAgentId = normalizeAgentId(input.agentId.trim()) } catch { return }
-    } else if (typeof input.sessionKey === 'string' && input.sessionKey.trim()) {
-      try { targetAgentId = parseSessionKey(input.sessionKey).agentId } catch { return }
-    }
-    const targetAgent = resolveAgent(targetAgentId)
-    if (targetAgent && resolveSessionPermissionMode({ permissionMode: null }, targetAgent) === 'full') {
-      throw Object.assign(new Error('目标智能体默认为免审批 Full 模式，当前账号缺少 chat:full_access 权限，请显式指定 permissionMode=auto'), {
-        code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
-      })
-    }
+    throw Object.assign(new Error('当前账号缺少切换免审批 Full 模式的权限（chat:full_access）'), {
+      code: GATEWAY_ERROR_CODES.PERMISSION_DENIED,
+    })
   }
 
   /** 校验更新会话权限时的有效模式：显式切 full 或置 null 恢复继承 full 智能体均须具备 chat:full_access。 */

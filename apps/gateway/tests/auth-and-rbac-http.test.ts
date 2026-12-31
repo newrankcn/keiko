@@ -167,6 +167,11 @@ function createFakeDeps(options: {
       runs.set(id, run)
       return run
     },
+    reopen: async (runId: string) => {
+      const existing = runs.get(runId)
+      if (!existing) throw Object.assign(new Error('Run not found'), { code: 'RUN_NOT_FOUND' })
+      return { runId, sessionId: existing.sessionId, status: 'pending' }
+    },
     resume: async (runId: string) => {
       const existing = runs.get(runId)
       return existing ? { ...existing, status: 'running' } : { id: runId, status: 'running' }
@@ -945,7 +950,7 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     expect(GATEWAY_ERROR_CODES.PERMISSION_DENIED).toBe('PERMISSION_DENIED')
   })
 
-  it('blocks P0-1 directory/file-preview full bypass, P1-1 Agent full inheritance bypass, and allows P1-3 vault status read', async () => {
+  it('separates inherited Agent access for chat from explicit Full overrides, direct host access and vault permissions', async () => {
     const env = createFakeDeps()
     const app = await buildServer(env.serverDeps)
     cleanups.push(async () => {
@@ -1025,32 +1030,22 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     })
     expect(adminPreviewFull.statusCode).toBe(200)
 
-    // P1-1a: member 无 chat:full_access，省略 permissionMode 或传 null 绑定 full-agent 均被 403 拦截
-    const inheritCreateOmitted = await app.inject({
-      method: 'POST',
-      url: '/v1/sessions',
-      headers: { authorization: `Bearer ${memberJwt}` },
-      payload: { agentId: 'full-agent' },
+    const createFullAgentSession = (token: string, permissionMode?: AccessMode | null) => app.inject({
+      method: 'POST', url: '/v1/sessions', headers: { authorization: `Bearer ${token}` },
+      payload: { agentId: 'full-agent', ...(permissionMode !== undefined ? { permissionMode } : {}) },
     })
-    expect(inheritCreateOmitted.statusCode).toBe(403)
-    expect(inheritCreateOmitted.json().code).toBe(52301)
+    for (const permissionMode of [undefined, null] as const) {
+      const inherited = await createFullAgentSession(memberJwt, permissionMode)
+      expect(inherited.statusCode).toBe(201)
+      expect(inherited.json().data.session.permissionMode ?? null).toBeNull()
+    }
+    expect((await createFullAgentSession(viewerJwt)).statusCode).toBe(403)
+    expect((await createFullAgentSession(memberJwt, 'full')).json().code).toBe(52301)
 
-    const inheritCreateNull = await app.inject({
-      method: 'POST',
-      url: '/v1/sessions',
-      headers: { authorization: `Bearer ${memberJwt}` },
-      payload: { agentId: 'full-agent', permissionMode: null },
-    })
-    expect(inheritCreateNull.statusCode).toBe(403)
-
-    // P1-1b: member 显式指定 permissionMode=auto 创建会话允许，但后续置 null 恢复继承 full-agent 被 403 拦截
-    const explicitAutoCreate = await app.inject({
-      method: 'POST',
-      url: '/v1/sessions',
-      headers: { authorization: `Bearer ${memberJwt}` },
-      payload: { agentId: 'full-agent', permissionMode: 'auto' },
-    })
+    // 历史 Auto 覆盖和主动清除覆盖的权限边界不变。
+    const explicitAutoCreate = await createFullAgentSession(memberJwt, 'auto')
     expect(explicitAutoCreate.statusCode).toBe(201)
+    expect(explicitAutoCreate.json().data.session.permissionMode).toBe('auto')
     const memberSessionId = explicitAutoCreate.json().data.session.id as string
 
     // 仅有 chat:write 可在 Web 续聊，附带同步目标需要额外授权，来源只取认证主体。
@@ -1076,63 +1071,37 @@ describe('HTTP authentication, JWT lifecycle & RBAC enforcement', () => {
     })
     expect(revertToInherit.statusCode).toBe(403)
 
-    // P1-1c: 管理员创建的 full-agent 继承会话，无 chat:full_access 的 member 无法直接发起 Run、恢复 Run 或恢复输入队列
-    const adminFullSession = await app.inject({
-      method: 'POST',
-      url: '/v1/sessions',
-      headers: { authorization: `Bearer ${adminJwt}` },
-      payload: { agentId: 'full-agent' },
+    const post = (token: string, url: string, payload?: Record<string, unknown>) => app.inject({
+      method: 'POST', url, payload, headers: { authorization: `Bearer ${token}`, 'idempotency-key': url },
     })
-    expect(adminFullSession.statusCode).toBe(201)
-    const adminFullSessionId = adminFullSession.json().data.session.id as string
-
-    const memberRunOnFull = await app.inject({
-      method: 'POST',
-      url: `/v1/sessions/${adminFullSessionId}/runs`,
-      headers: { authorization: `Bearer ${memberJwt}`, 'idempotency-key': 'idem-full-run-1' },
-      payload: { input: 'hello' },
-    })
-    expect(memberRunOnFull.statusCode).toBe(403)
-    expect(memberRunOnFull.json().code).toBe(52301)
-
-    const adminRunOnFull = await app.inject({
-      method: 'POST',
-      url: `/v1/sessions/${adminFullSessionId}/runs`,
-      headers: { authorization: `Bearer ${adminJwt}`, 'idempotency-key': 'idem-full-run-admin-1' },
-      payload: { input: 'hello' },
-    })
-    expect(adminRunOnFull.statusCode).toBe(202)
-    const adminFullRunId = adminRunOnFull.json().data.run.id as string
-
-    const memberResumeRunOnFull = await app.inject({
-      method: 'POST',
-      url: `/v1/runs/${adminFullRunId}/resume`,
-      headers: { authorization: `Bearer ${memberJwt}` },
-    })
-    expect(memberResumeRunOnFull.statusCode).toBe(403)
-    expect(memberResumeRunOnFull.json().code).toBe(52301)
-
-    const adminResumeRunOnFull = await app.inject({
-      method: 'POST',
-      url: `/v1/runs/${adminFullRunId}/resume`,
-      headers: { authorization: `Bearer ${adminJwt}` },
-    })
-    expect(adminResumeRunOnFull.statusCode).toBe(200)
-
-    const memberResumeInputsOnFull = await app.inject({
-      method: 'POST',
-      url: `/v1/sessions/${adminFullSessionId}/inputs/resume`,
-      headers: { authorization: `Bearer ${memberJwt}` },
-    })
-    expect(memberResumeInputsOnFull.statusCode).toBe(403)
-    expect(memberResumeInputsOnFull.json().code).toBe(52301)
-
-    const adminResumeInputsOnFull = await app.inject({
-      method: 'POST',
-      url: `/v1/sessions/${adminFullSessionId}/inputs/resume`,
-      headers: { authorization: `Bearer ${adminJwt}` },
-    })
-    expect(adminResumeInputsOnFull.statusCode).toBe(200)
+    for (const permissionMode of [null, 'full'] as const) {
+      const created = await createFullAgentSession(adminJwt, permissionMode)
+      expect(created.statusCode).toBe(201)
+      const sessionPath = `/v1/sessions/${created.json().data.session.id as string}`
+      const memberStart = await post(memberJwt, `${sessionPath}/runs`, { input: 'hello' })
+      expect(memberStart.statusCode).toBe(permissionMode === 'full' ? 403 : 202)
+      if (permissionMode === 'full') expect(memberStart.json().code).toBe(52301)
+      expect((await post(viewerJwt, `${sessionPath}/runs`, { input: 'hello' })).statusCode).toBe(403)
+      const adminStart = await post(adminJwt, `${sessionPath}/runs`, { input: 'hello' })
+      expect(adminStart.statusCode).toBe(202)
+      const runId = adminStart.json().data.run.id as string
+      const runPath = `/v1/runs/${runId}`
+      const operations = [
+        { url: `${runPath}/input`, payload: { input: 'edited' }, status: 202 },
+        { url: `${runPath}/continue`, status: 202 },
+        { url: `${runPath}/resume`, status: 200 },
+        { url: `${sessionPath}/inputs`, payload: { input: 'queued' }, status: 202 },
+        { url: `${sessionPath}/inputs/1`, payload: { revision: 1, input: 'edited' }, status: 200 },
+        { url: `${sessionPath}/inputs/1/steer`, payload: { revision: 1, runId }, status: 202 },
+        { url: `${sessionPath}/inputs/resume`, status: 200 },
+      ]
+      for (const { url, status, payload } of operations) {
+        const response = await post(memberJwt, url, payload)
+        expect(response.statusCode, url).toBe(permissionMode === 'full' ? 403 : status)
+        if (permissionMode === 'full') expect(response.json().code).toBe(52301)
+        expect((await post(adminJwt, url, payload)).statusCode, url).toBe(status)
+      }
+    }
 
     // P1-3: member 可读取保险库初始化/解锁状态（审批流必需），但不暴露 items 列表且写操作仍 403
     const memberVaultView = await app.inject({

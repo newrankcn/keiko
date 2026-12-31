@@ -2,6 +2,7 @@ import { getModelThinkingLevels, getDefaultThinkingLevel, classifyInput, MAX_COM
   type ChatAttachmentUploadLimits, type SessionMode, type ThinkingLevel } from '@keiko/protocol/domain'
 import { attachmentFormatHint, chatImageModelError, draftAttachmentErrors, inspectDraftAttachment, type AttachmentMode, type DraftAttachment } from '../../models/conversation/chat-attachments.js'
 import type { DraftReference } from '../../models/conversation/content-reference-draft.js'
+import { PromptAgentSelect } from './PromptAgentSelect.js'
 import { PromptModelMenu } from './PromptModelMenu.js'
 import { appStore } from '../../models/workspace/app-store.js'
 import { useStore } from 'zustand'
@@ -13,7 +14,6 @@ import { createUuid } from '../../ui/uuid.js'
 import { gatewayClient, isInlineCommandsAvailable } from '../../models/gateway/api.js'
 import {
   ArrowUp,
-  Bot,
   Box,
   ChevronDown,
   ClipboardList,
@@ -21,7 +21,6 @@ import {
   GitBranch,
   Laptop,
   Loader2,
-  Shield,
   Square,
 } from 'lucide-react'
 import type { AgentSummary, Project } from '../../models/types.js'
@@ -55,7 +54,7 @@ interface PromptComposerProps {
   draftKey: string
   /** 选中文本添加引用后，由页面恢复同一个输入框的焦点。 */
   inputRef?: React.RefObject<PromptEditorHandle | null>
-  /** 在原输入卡片内展示答题正文；普通草稿独立保留，权限仍可运行中切换。 */
+  /** 在原输入卡片内展示答题正文；普通草稿独立保留。 */
   questionContent?: React.ReactNode
   queueContent?: React.ReactNode
   replyControl?: React.ReactNode
@@ -93,17 +92,12 @@ interface PromptComposerProps {
   thinkingLevel?: ThinkingLevel
   onSelectThinkingLevel?: (level: ThinkingLevel) => void | Promise<void>
   onSelectModel?: (compositeModelId: string) => void | Promise<void>
-  /** 已有会话的目录预览从服务端读取权限偏好；草稿使用 permissionMode。 */
+  /** 已有会话的目录预览由服务端按会话和账号校验。 */
   sessionId?: string
-  /** 当前会话或草稿的权限偏好；null 或缺失时展示 Agent 默认值。 */
+  /** 已保存的会话权限；null 或缺失时展示智能体默认值。 */
   permissionMode?: AccessMode | null
-  /** 运行期实际权限优先用于标识；偏好选择仍以服务端保存的 permissionMode 为准。 */
+  /** 运行期实际权限优先用于显示，不用于授权宿主资源。 */
   effectiveAccessMode?: AccessMode
-  /** 权限与发消息能力独立，渠道会话也可以调整正在执行的权限。 */
-  canSelectPermissionMode?: boolean
-  /** 当前账号是否允许将会话切换为免审批 Full 模式（chat:full_access）。 */
-  allowFullAccess?: boolean
-  onSelectPermissionMode?: (permissionMode: AccessMode | null) => Promise<void>
   projects?: Project[]
   /** 当前会话或草稿归属的项目 */
   project?: Project
@@ -143,11 +137,6 @@ function formatDirectoryBasename(dirPath?: string | null): string | null {
   return segments.at(-1) || dirPath
 }
 
-/** 智能体胶囊和原生菜单共用名称回退规则。 */
-function formatAgentOptionLabel(agent: AgentSummary, defaultAgentId?: string): string {
-  return agent.name || (agent.id === defaultAgentId ? '默认智能体' : agent.id)
-}
-
 /** 提取简短模型显示名（去除 providerId/ 前缀）；模型缺失时明确展示未配置状态。 */
 function formatShortModelId(modelId?: string | null): string {
   if (!modelId) return '未配置模型'
@@ -159,7 +148,7 @@ function formatShortModelId(modelId?: string | null): string {
  * 任务指令输入区（Prompt Composer）
  *
  * 采用圆角复合输入卡片与底部状态栏设计：
- * - 上方卡片内含自适应高度输入框与底部胶囊控制栏（+、访问模式、智能体、模型切换、圆形发送/中止按钮）
+ * - 上方卡片内含自适应高度输入框与底部胶囊控制栏（+、智能体及访问状态、模型切换、圆形发送/中止按钮）
  * - 提问正文复用同一卡片，答题期间保留工具栏并禁用配置修改
  * - 下方状态栏展示当前项目/工作目录、本地环境状态、Git 分支与速率指标
  */
@@ -199,9 +188,6 @@ export function PromptComposer({
   sessionId,
   permissionMode,
   effectiveAccessMode,
-  canSelectPermissionMode = !composerDisabled,
-  allowFullAccess = true,
-  onSelectPermissionMode,
   projects = [],
   project,
   worktreeControl,
@@ -349,16 +335,6 @@ export function PromptComposer({
       ? '补充消息，Enter 排队发送，Shift + Enter 换行…'
       : `输入消息，/ 选择指令${allowSkills ? '、技能' : ''}${allowMcp ? '或 MCP' : ''}，@ 引用文件…`
 
-  const accessMode = effectiveAccessMode ?? permissionMode ?? currentAgent?.accessMode ?? 'auto'
-  const isFullAccess = accessMode === 'full'
-  const autoAccessLabel = isSandbox ? '按需审批' : '自动访问'
-  const fullAccessLabel = isSandbox ? '免审批' : '完全访问'
-
-  const agentSelectValue = currentAgent?.id ?? defaultAgentId ?? ''
-  const selectedAgent = agents.find((agent) => agent.id === agentSelectValue) ?? agents[0] ?? currentAgent
-  const activeAgentLabel = selectedAgent ? formatAgentOptionLabel(selectedAgent, defaultAgentId) : '默认智能体'
-  const agentSelectDisabled = disabled || isRunning || submitting || agents.length === 0
-
   const modelLabel = currentModel?.label ?? formatShortModelId(currentModelId)
   const thinkingLevels = currentModel ? getModelThinkingLevels(currentModel) : []
   const rememberedThinkingLevel = thinkingLevel
@@ -369,8 +345,8 @@ export function PromptComposer({
 
   // 与服务端保持一致：显式路径优先，其次所属项目和 Agent 默认目录；沙盒会话不绑定任何宿主目录。
   const workingDirectoryPath = isSandbox ? null : (workDirectory ?? project?.directory ?? workspace ?? null)
-  const directoryAccess = sessionId ? { sessionId } : { permissionMode }
-  const inputContextKey = JSON.stringify([draftKey, currentAgent?.id, workingDirectoryPath, accessMode, isSandbox])
+  const directoryAccess = sessionId ? { sessionId } : {}
+  const inputContextKey = JSON.stringify([draftKey, currentAgent?.id, workingDirectoryPath, permissionMode ?? currentAgent?.accessMode, isSandbox])
   const inputMenusDisabled = disabled || submitting || !isGatewayHealthy
   const fileMentions = useFileMentions({
     input, editorRef, agentId: currentAgent?.id, directory: workingDirectoryPath,
@@ -502,7 +478,7 @@ export function PromptComposer({
 
           {/* 卡片底部胶囊工具栏 */}
           <div className={`flex flex-wrap items-center gap-x-1.5 gap-y-2 pb-2.5 ${hasQuestion ? 'mx-3 border-t border-border/60 pt-2.5' : 'px-3 pt-1'}`}>
-            {/* 左侧：+ 按钮、访问模式胶囊、智能体胶囊 */}
+            {/* 左侧：+ 按钮、智能体胶囊 */}
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-2">
               <PromptAddMenu
                 agentId={currentAgent?.id}
@@ -524,82 +500,17 @@ export function PromptComposer({
                 onSaveProject={!isSandbox && workDirectory ? onSaveProject : undefined}
               />
 
-              {/* 沙盒内这项只控制现有工具的审批，不授权宿主资源。 */}
-              {(!isSandbox || allowMcp) && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <div className="relative inline-flex min-w-0 max-w-full items-center">
-                      <Shield className={`h-3.5 w-3.5 absolute left-2.5 pointer-events-none ${isFullAccess ? 'text-destructive' : 'text-foreground/80'}`} />
-                      <select
-                        aria-label={isSandbox ? '选择沙盒工具审批策略' : '选择权限策略'}
-                        value={permissionMode ?? 'inherit'}
-                        disabled={!canSelectPermissionMode || !currentAgent || !onSelectPermissionMode}
-                        onChange={(event) => {
-                          const value = event.target.value
-                          if (value === 'inherit') void onSelectPermissionMode?.(null)
-                          else if (value === 'auto' || value === 'full') void onSelectPermissionMode?.(value)
-                        }}
-                        className={`h-7 min-w-0 max-w-full truncate appearance-none rounded-full border pl-7 pr-6 text-[12px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 cursor-pointer transition-[border-color,background-color,color] duration-150 disabled:opacity-50 disabled:cursor-not-allowed ${
-                          isFullAccess
-                            ? 'border-destructive/35 bg-destructive-muted text-destructive hover:border-destructive/50'
-                            : 'border-border bg-secondary/60 text-foreground/85 hover:border-border-strong hover:bg-secondary'
-                        }`}
-                      >
-                        <option
-                          value="inherit"
-                          disabled={!allowFullAccess && currentAgent?.accessMode === 'full'}
-                        >
-                          跟随智能体（{permissionMode == null && effectiveAccessMode ? '本次' : ''}{
-                            (permissionMode == null ? accessMode : currentAgent?.accessMode) === 'full'
-                              ? (allowFullAccess ? fullAccessLabel : `${fullAccessLabel}・无权限`)
-                              : autoAccessLabel
-                          }）
-                        </option>
-                        <option value="auto">{autoAccessLabel}</option>
-                        <option value="full" disabled={!allowFullAccess}>
-                          {allowFullAccess ? fullAccessLabel : `${fullAccessLabel}（无权限）`}
-                        </option>
-                      </select>
-                      <ChevronDown className="h-3 w-3 absolute right-2 pointer-events-none opacity-60" />
-                    </div>
-                  </TooltipTrigger>
-                  <TooltipContent className="text-xs">
-                    {isSandbox ? '只调整已启用工具的审批方式，不开放宿主目录、终端或其他工具。'
-                      : isFullAccess
-                        ? '完全访问：已启用且未禁用的工具自动授权；保存后尚未开始执行的工具操作立即生效'
-                        : '自动访问：按策略请求审批；保存后尚未开始执行的工具操作立即生效'}
-                  </TooltipContent>
-                </Tooltip>
-              )}
-
-              {/* 独立渲染选中项，避免原生选择框按最长选项占宽，同时保留系统菜单。 */}
-              <div
-                title={activeAgentLabel}
-                className={`relative inline-flex h-7 min-w-0 max-w-44 items-center gap-1 rounded-full border border-border bg-secondary/60 pl-2.5 pr-2 text-[12px] font-medium text-foreground/85 transition-[border-color,background-color] duration-150 focus-within:ring-2 focus-within:ring-ring/30 ${
-                  agentSelectDisabled ? 'opacity-50' : 'hover:border-border-strong hover:bg-secondary'
-                }`}
-              >
-                <Bot aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                <span aria-hidden="true" className="min-w-0 truncate">{activeAgentLabel}</span>
-                <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-                <select
-                  aria-label="选择负责的智能体"
-                  value={agents.length === 0 ? '' : agentSelectValue}
-                  disabled={agentSelectDisabled}
-                  onChange={(event) => onSelectAgent?.(event.target.value)}
-                  className="absolute inset-0 size-full cursor-pointer opacity-0 disabled:pointer-events-none"
-                >
-                  {agents.length === 0 ? (
-                    <option value="">{activeAgentLabel}</option>
-                  ) : (
-                    agents.map((agent) => (
-                      <option key={agent.id} value={agent.id}>
-                        {formatAgentOptionLabel(agent, defaultAgentId)}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
+              <PromptAgentSelect
+                agents={agents}
+                currentAgent={currentAgent}
+                defaultAgentId={defaultAgentId}
+                permissionMode={permissionMode}
+                effectiveAccessMode={effectiveAccessMode}
+                isSandbox={isSandbox}
+                allowMcp={allowMcp}
+                disabled={disabled || isRunning || submitting}
+                onSelectAgent={onSelectAgent}
+              />
               {hasQuestion && sessionMode === 'plan' && <span className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-secondary/60 px-2.5 text-xs text-muted-foreground">
                 <ClipboardList aria-hidden="true" className="h-3.5 w-3.5" />计划模式
               </span>}

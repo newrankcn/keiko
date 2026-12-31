@@ -2,7 +2,7 @@
 
 > HTTP/SSE 与私有宿主管理传输参考。Extension 作者使用 [类型化 API](../../extensions/README.md)；本文不作为模块导入或路由拼接教程。
 
-Gateway 声明 `session-input-queue` 能力后，本地会话可在任务运行时提交下一条输入。返回 `canQueueWebInput: true` 的外部会话始终通过此队列追加 Web 文字或图片，不直接创建 Run。HTTP 协议为 v2，普通 JSON 沿用 `{ code, data, msg }`，所有端点要求 Bearer、Origin 和既有就绪门禁。写入需要 `chat:write`，Full 会话投递、编辑及恢复另需 `chat:full_access`。
+Gateway 声明 `session-input-queue` 能力后，本地会话可在任务运行时提交下一条输入。返回 `canQueueWebInput: true` 的外部会话始终通过此队列追加 Web 文字或图片，不直接创建 Run。HTTP 协议为 v2，普通 JSON 沿用 `{ code, data, msg }`，所有端点要求 Bearer、Origin 和既有就绪门禁。写入需要 `chat:write`。投递、编辑、引导和恢复派发只有在会话显式设置 `permissionMode: "full"` 时才另需 `chat:full_access`；继承智能体的 Full 默认值不需要该权限。
 
 自动化专属会话不开放入队、编辑/取消待发项、引导、恢复派发或渠道同步。升级前误入队项保留原状，不补发、不阻塞人工续聊。独立输出在原轮安全结束后只允许[纯文字直发](./runs.md#独立自动化输出续聊)，忙时不转投本队列。
 

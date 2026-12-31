@@ -614,7 +614,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     if (deps.plans) registerPlanRoutes(app, deps.plans)
     if (deps.attachments || deps.sandboxFiles) await registerAttachmentRoutes(app, deps.attachments, deps.sandboxFiles)
     registerRunRoutes(app, deps, allowedOrigins)
-    if (deps.inputs) registerSessionInputRoutes(app, deps.inputs, deps.store, allowedOrigins, deps)
+    if (deps.inputs) registerSessionInputRoutes(app, deps.inputs, deps.store, allowedOrigins)
     registerApprovalRoutes(app, deps)
     if (deps.vault) registerVaultRoutes(app, deps.vault)
     if (deps.modelProviderService) {
