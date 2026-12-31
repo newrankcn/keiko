@@ -34,6 +34,7 @@ import { SlashCommandMenu } from './SlashCommandMenu.js'
 import { PromptAddMenu } from './PromptAddMenu.js'
 import { LocalMessageAttachments } from './MessageAttachments.js'
 import { Badge } from '../../ui/badge.js'
+import { Button } from '../../ui/button.js'
 import { PromptEditor, type PromptEditorHandle } from './PromptEditor.js'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../ui/tooltip.js'
 
@@ -448,7 +449,7 @@ export function PromptComposer({
       <div className="max-w-[780px] mx-auto w-full">
         {queueContent}
         {/* 圆角输入主卡片 */}
-        <div className="@container/prompt-composer relative rounded-[24px] border border-border bg-card shadow-[var(--shadow-keiko-md)] focus-within:border-border-strong focus-within:ring-2 focus-within:ring-ring/10 transition-[border-color,box-shadow] duration-200 ease-[var(--ease-keiko-out)]">
+        <div className="@container/prompt-composer relative rounded-[20px] border border-input bg-card shadow-[var(--shadow-keiko-md)] transition-[border-color,box-shadow] duration-[var(--duration-keiko-normal)] ease-[var(--ease-keiko-out)] focus-within:border-workbench-accent focus-within:ring-2 focus-within:ring-workbench-accent/15 motion-reduce:transition-none">
           {hasQuestion && <div className="border-b border-border">{questionContent}</div>}
           <>
             {sessionMode === 'plan' && <div role="status" className="flex items-center justify-between gap-3 border-b border-border px-4 py-2 text-xs text-muted-foreground">
@@ -548,33 +549,37 @@ export function PromptComposer({
               {(isRunning || hasQuestion) && onCancelRun && (
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <button
+                    <Button
                       type="button"
+                      variant={hasQuestion ? 'destructive' : 'outline'}
+                      size="icon-lg"
                       aria-label="中止任务"
                       onClick={onCancelRun}
-                      className={`size-8 shrink-0 rounded-full flex items-center justify-center shadow-[var(--shadow-keiko-sm)] transition-[transform,opacity,background-color] duration-150 ease-[var(--ease-keiko-spring)] hover:scale-105 hover:opacity-90 active:scale-95 motion-reduce:transform-none cursor-pointer ${hasQuestion ? 'bg-destructive text-destructive-foreground' : 'bg-primary text-primary-foreground'}`}
+                      className="shrink-0"
                     >
-                      <Square className="h-3 w-3 fill-current" />
-                    </button>
+                      <Square aria-hidden="true" className="size-3 fill-current" />
+                    </Button>
                   </TooltipTrigger>
                   <TooltipContent>中止当前运行任务</TooltipContent>
                 </Tooltip>
               )}
               <Tooltip>
                   <TooltipTrigger asChild>
-                    <button
+                    <Button
                       type="button"
+                      size="icon-lg"
                       aria-label={isRunning ? '排队发送' : '发送消息'}
+                      aria-busy={submitting}
                       onClick={() => void handleSubmit()}
                       disabled={(!input.trim() && !attachments.length && !references.length) || blocked || disabled || isSyncing || submitting}
-                      className="size-8 shrink-0 rounded-full bg-primary text-primary-foreground shadow-[var(--shadow-keiko-sm)] hover:scale-105 hover:opacity-90 active:scale-95 disabled:scale-100 disabled:bg-accent disabled:text-muted-foreground/60 disabled:shadow-none flex items-center justify-center transition-[transform,background-color,color,opacity,box-shadow] duration-150 ease-[var(--ease-keiko-spring)] motion-reduce:transform-none cursor-pointer disabled:cursor-default"
+                      className="shrink-0 bg-workbench-accent hover:bg-workbench-accent/90 active:bg-workbench-accent/95 focus-visible:ring-workbench-accent/60 disabled:pointer-events-auto disabled:cursor-default disabled:bg-secondary disabled:text-muted-foreground disabled:opacity-100 disabled:shadow-none"
                     >
                       {submitting ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
                       ) : (
-                        <ArrowUp className="h-4 w-4 stroke-[2.25]" />
+                        <ArrowUp aria-hidden="true" className="size-4 stroke-[2.25]" />
                       )}
-                    </button>
+                    </Button>
                   </TooltipTrigger>
                   <TooltipContent>{isRunning ? 'Enter 排队发送，Shift + Enter 换行' : 'Enter 发送，Shift + Enter 换行'}</TooltipContent>
                 </Tooltip>
@@ -671,13 +676,13 @@ export function PromptComposer({
                   <Badge variant="default" className="shrink-0 px-1.5 py-0 font-mono text-[10px] tabular-nums">
                     +{effectiveWorkspaceRoots.length - 1}
                   </Badge>
-                  <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${branchMenuOpen ? 'rotate-180' : ''}`} />
+                  <ChevronDown aria-hidden="true" className={`size-3 shrink-0 transition-transform duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] ${branchMenuOpen ? 'rotate-180' : ''}`} />
                 </button>
                 {branchMenuOpen && (
                   <div
                     role="menu"
                     aria-label="项目文件夹 Git 分支列表"
-                    className="absolute bottom-9 left-0 z-30 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-[var(--shadow-keiko-lg)]"
+                    className="absolute bottom-9 left-0 z-30 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-[var(--shadow-keiko-float)] [transform-origin:bottom_left] motion-safe:animate-keiko-popover-in"
                   >
                     <div className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] text-muted-foreground">
                       <span className="font-medium text-foreground">项目文件夹分支</span>

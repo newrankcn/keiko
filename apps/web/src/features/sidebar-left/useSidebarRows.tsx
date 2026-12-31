@@ -209,7 +209,7 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
     return (
       <div className="group/actions relative flex shrink-0 items-center [@media(hover:none)]:gap-0.5">
         {renderSessionStatusIndicator(indicator)}
-        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity">
+        <div className="flex items-center gap-0.5 opacity-0 transition-opacity duration-[var(--duration-keiko-fast)] focus-within:opacity-100 group-hover:opacity-100 motion-reduce:transition-none [@media(hover:none)]:opacity-100">
           {renderPinButton('sessions', sess.id)}
           {!isAutomation && (
             <IconButton
@@ -252,12 +252,13 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
       <div
         key={sess.id}
         {...sorting.getItemProps(sess.id, sessionSortGroup(sess))}
+        aria-current={isSelected ? 'page' : undefined}
         onClick={() => onSelectSession(sess.id)}
-        className={`group relative flex items-center justify-between gap-1.5 rounded-xl py-1.5 text-[13px] transition-[transform,background-color,color,box-shadow] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.985] motion-reduce:active:scale-100 cursor-pointer ${
+        className={`workbench-nav-row group relative flex cursor-pointer items-center justify-between gap-1.5 rounded-xl py-1.5 text-[13px] ${
           indented ? 'pl-5 pr-2' : 'px-2.5'
         } ${
           isSelected
-            ? 'bg-card text-foreground font-medium shadow-[var(--shadow-keiko-sm)] ring-1 ring-border/70 dark:bg-accent dark:ring-border'
+            ? 'workbench-nav-current font-medium'
             : 'text-foreground/75 hover:bg-accent/60 hover:text-foreground'
         } ${expired ? 'opacity-50' : ''}`}
       >
@@ -290,10 +291,11 @@ export function useSidebarRows(snapshot: SidebarProjectSnapshot, actions: Sideba
       <div
         key={sess.id}
         {...sorting.getItemProps(sess.id, sessionSortGroup(sess))}
+        aria-current={isSelected ? 'page' : undefined}
         onClick={() => onSelectSession(sess.id)}
-        className={`group relative flex items-start gap-1.5 rounded-xl px-2.5 py-2 text-[13px] transition-[transform,background-color,color,box-shadow] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.985] motion-reduce:active:scale-100 cursor-pointer ${
+        className={`workbench-nav-row group relative flex cursor-pointer items-start gap-1.5 rounded-xl px-2.5 py-2 text-[13px] ${
           isSelected
-            ? 'bg-card text-foreground font-medium shadow-[var(--shadow-keiko-sm)] ring-1 ring-border/70 dark:bg-accent dark:ring-border'
+            ? 'workbench-nav-current font-medium'
             : 'text-foreground/75 hover:bg-accent/60 hover:text-foreground'
         } ${expired ? 'opacity-50' : ''}`}
       >

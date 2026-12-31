@@ -4,9 +4,8 @@ import { hasApi, type Api, type Model, type SimpleStreamOptions, type Transcript
 import { streamSimple as responses } from '@earendil-works/pi-ai/api/openai-responses'
 import { streamSimple as completions } from '@earendil-works/pi-ai/api/openai-completions'
 import { streamSimple as messages } from '@earendil-works/pi-ai/api/anthropic-messages'
-import { streamSimple as gemini } from '@earendil-works/pi-ai/api/google-generative-ai'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream'
-import { PiModelCatalog, stripReasoningSummary, type PiModelResolver, type PiProviderDefinition } from './model-catalog.js'
+import { PiModelCatalog, streamGoogleSimple, stripReasoningSummary, type PiModelResolver, type PiProviderDefinition } from './model-catalog.js'
 
 /** 固定调用目录选定的原生协议。厂商 SDK 只做序列化和 SSE 解码，不持有真实 Token。 */
 function nativeStream(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions) {
@@ -17,9 +16,14 @@ function nativeStream(model: Model<Api>, context: TranscriptContext, options: Si
       return await options.onPayload?.(patched, current) ?? patched
     },
   })
-  if (hasApi(model, 'openai-completions')) return completions(model, context, options)
+  if (hasApi(model, 'openai-completions')) {
+    // 套餐明确支持 off、Pi 又没有专属映射时，用 Chat Completions 的 none 显式关闭。
+    const chatModel = model.reasoning && model.thinkingLevelMap?.off === undefined
+      ? { ...model, thinkingLevelMap: { ...model.thinkingLevelMap, off: 'none' } } : model
+    return completions(chatModel, context, options)
+  }
   if (hasApi(model, 'anthropic-messages')) return messages(model, context, options)
-  if (hasApi(model, 'google-generative-ai')) return gemini(model, context, options)
+  if (hasApi(model, 'google-generative-ai')) return streamGoogleSimple(model, context, options)
   throw new Error('Unsupported Orca API')
 }
 

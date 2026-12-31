@@ -13,16 +13,15 @@ it('选模和状态分别只读本地接口，只有显式同步才 POST；授�
   await client.syncOrcaPackages()
   await client.startOrcaOAuth()
   await client.getOrcaFlow('flow/1', signal)
-  await client.updateOrcaFlow('flow/1', 'complete', { proof: 'window-proof' })
-  await client.updateOrcaFlow('flow/1', 'cancel', { proof: 'window-proof' })
+  await client.cancelOrcaFlow('flow/1', { proof: 'window-proof' })
   await client.disconnectOrca()
   expect(fetch.mock.calls.map(([url, init]) => [init?.method ?? 'GET', String(url)])).toEqual([
     ['GET', '/models'], ['GET', '/status'], ['POST', '/sync'], ['POST', '/oauth/start'], ['GET', '/oauth/flows/flow%2F1'],
-    ['POST', '/oauth/flows/flow%2F1/complete'], ['POST', '/oauth/flows/flow%2F1/cancel'], ['POST', '/disconnect'],
+    ['POST', '/oauth/flows/flow%2F1/cancel'], ['POST', '/disconnect'],
   ].map(([method, path]) => [method, `https://team.example/keiko/v1/orca-token-plan${path}`]))
   for (const [url, init] of fetch.mock.calls) {
     expect(new Headers(init?.headers).get('authorization')).toBe('Bearer gateway-user')
-    if (String(url).endsWith('/complete') || String(url).endsWith('/cancel')) expect(JSON.parse(String(init?.body))).toEqual({ proof: 'window-proof' })
+    if (String(url).endsWith('/cancel')) expect(JSON.parse(String(init?.body))).toEqual({ proof: 'window-proof' })
     else expect(init?.body).toBeUndefined()
     if (init?.method !== 'POST') expect(init?.signal).toBe(signal)
   }

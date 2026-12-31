@@ -10,10 +10,10 @@ export const DropdownMenuGroup = DropdownMenuPrimitive.Group
 export const DropdownMenuLabel = DropdownMenuPrimitive.Label
 export const DropdownMenuRadioGroup = DropdownMenuPrimitive.RadioGroup
 
-const panelClassName = 'z-50 max-h-[min(22.5rem,var(--radix-dropdown-menu-content-available-height))] min-w-0 overflow-auto overscroll-contain rounded-2xl border border-border bg-popover/95 backdrop-blur-md p-1.5 text-popover-foreground shadow-[var(--shadow-keiko-float)] scrollbar-thin data-[state=open]:animate-keiko-popover-in data-[state=closed]:animate-keiko-popover-out motion-reduce:animate-none'
-const itemClassName = 'relative flex min-w-0 cursor-default select-none items-center gap-2 rounded-xl px-3 py-2 text-[13px] outline-none transition-colors duration-150 data-highlighted:bg-accent data-highlighted:text-accent-foreground data-disabled:opacity-50'
+const panelClassName = 'z-50 max-h-[min(22.5rem,var(--radix-dropdown-menu-content-available-height))] min-w-0 overflow-auto overscroll-contain rounded-2xl border border-border bg-popover/95 backdrop-blur-md p-1.5 text-popover-foreground shadow-[var(--shadow-keiko-float)] scrollbar-thin [transform-origin:var(--radix-dropdown-menu-content-transform-origin)] data-[state=closed]:pointer-events-none data-[state=open]:animate-keiko-popover-in data-[state=closed]:animate-keiko-popover-out'
+const itemClassName = 'relative flex min-w-0 cursor-default select-none items-center gap-2 rounded-xl px-3 py-2 text-[13px] outline-none transition-colors duration-[var(--duration-keiko-fast)] motion-reduce:transition-none data-highlighted:bg-accent data-highlighted:text-accent-foreground data-disabled:opacity-50'
 
-/** 由 Radix 管理移焦、视口避让和关闭，菜单样式沿用 Keiko 主题。 */
+/** 由 Radix 管理移焦、视口避让和关闭，菜单沿最终定位点展开。 */
 export function DropdownMenuContent({ className, sideOffset = 6, ...props }: ComponentProps<typeof DropdownMenuPrimitive.Content>) {
   return <DropdownMenuPrimitive.Portal>
     <DropdownMenuPrimitive.Content loop collisionPadding={8} sideOffset={sideOffset} className={cn(panelClassName, className)} {...props} />

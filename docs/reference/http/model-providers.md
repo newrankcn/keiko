@@ -4,7 +4,7 @@
 
 本文普通 JSON 响应统一为 `code / data / msg`，成功 `code = 0`。下方响应对象与历史字段说明均指 `data` 内部；[公共对象字段](./schemas.md)与[数字错误码](./errors.md)可直接跳转查阅。
 
-除下述公开 OAuth 回调外，所有接口需要 Gateway Bearer Token；有 JSON 请求体时使用 `Content-Type: application/json`。普通提供商管理支持回显已配置的 API Key；Orca 不返回上游凭据。完整类型见 [Gateway 协议](../../../packages/protocol/src/gateway/index.ts)。
+所有接口需要 Gateway Bearer Token；有 JSON 请求体时使用 `Content-Type: application/json`。普通提供商管理支持回显已配置的 API Key；Orca 不返回上游凭据。完整类型见 [Gateway 协议](../../../packages/protocol/src/gateway/index.ts)。
 
 ## Orca Token Plan
 
@@ -12,19 +12,19 @@
 
 | 方法及路径 | 权限 | 请求及结果 |
 | --- | --- | --- |
-| `GET /status` | `provider:manage` | 本地 `OrcaStatus`，含授权状态、回调地址、待撤销数及上次查询结果；不请求 Orca。 |
-| `POST /oauth/start` | `provider:manage` | `OrcaFlowStart`，含流程 ID、过期时间、授权地址和仅供原窗口临时保管的 `proof`。 |
-| `GET /oauth/flows/:id` | `provider:manage` | 限发起登录，返回 `OrcaFlowView`；不换码、不刷新。 |
-| `GET /oauth/callback` | 公开，禁止 HEAD 代执行 | 校验 `state`、`iss` 和互斥的 `code` / `error`，只接收一次。返回无外部资源的 HTML 提示页，不回显参数；回调无效为 400，不可写时不接收。 |
-| `POST /oauth/flows/:id/complete` | `provider:manage` | 请求 `{ "proof": "…" }`，原登录确认换码，首次成功后同步一次；重复提交仅读取 `OrcaFlowView`。 |
-| `POST /oauth/flows/:id/cancel` | `provider:manage` | 同上提交证明，取消等待并返回 `OrcaFlowView`，不撤销已有授权。 |
+| `GET /status` | `provider:manage` | 本地 `OrcaStatus`，含授权状态、待撤销数及上次查询结果；不请求 Orca。 |
+| `POST /oauth/start` | `provider:manage` | 向 Orca 申请设备授权并启动后台轮询。返回 `OrcaFlowStart`，含流程 ID、过期时间、`userCode`、`verificationUri`、可选的 `verificationUriComplete` 及原窗口的取消证明 `proof`。 |
+| `GET /oauth/flows/:id` | `provider:manage` | 限发起登录，返回本地 `OrcaFlowView`；不换取 Token、不刷新。`syncing` 表示已保存凭据、首次同步中，同步失败不撤回授权。 |
+| `POST /oauth/flows/:id/cancel` | `provider:manage` | 发起登录提交 `{ "proof": "…" }`，取消待确认流程并返回 `OrcaFlowView`，不撤销已提交的授权。 |
 | `POST /sync` | `provider:manage` | 查看额度或手动刷新时查询上游，返回 `OrcaStatus`；同一授权的并发请求合并。 |
 | `POST /disconnect` | `provider:manage` | 先停用本地授权、清理目录，再异步撤销，返回 `OrcaStatus`。 |
-| `GET /models` | `chat:write` | 本地 `{ models: OrcaModelOption[] }`，没有可用目录返回空数组；不含余额、期限、授权代次、回调地址或凭据。 |
+| `GET /models` | `chat:write` | 本地 `{ models: OrcaModelOption[] }`，没有可用目录返回空数组；不含余额、期限、授权代次或凭据。 |
+
+Keiko 不提供 Orca 公开回调或浏览器完成接口。Gateway 按 Orca 的 `interval` 轮询 Token 端点，处理 `slow_down` 和 `Retry-After`；设备码和 Token 不进入浏览器。已提交成功的设备码不再使用，换取结果未知时须重新发起。
 
 `pointsBalance` 为授权人共享余额的精确字符串，未知为 `null`，不按套餐累加。`syncedAt` 为上次同步时间；重启后恢复目录但不恢复余额。整体刷新失败可重新读取 `/status` 查看 `syncFailed` 与上次目录；单个套餐 `unavailable` 表示本次模型查询失败，可能仍有旧模型。成功的空结果会清除对应项目。`authorization: authorized` 不保证积分足够或本次调用一定成功。
 
-对话沿用会话 `modelId`，如 `orca-pkg00001/vendor/model-x`。只拆首个 `/`。禁止新建 ID 匹配 `^orca-[0-9a-z]{8}$` 的普通提供商，已有同名提供商优先，冲突时管理视图标记 `providerConflict`。选模和对话都不触发远端目录查询；Orca 的 401 不等于 Gateway 会话失效，402、403、404 不触发自动刷新或重发。回调登记、换号及本地存储见[配置参考](../../configuration.md#orca-token-plan)。
+对话沿用会话 `modelId`，如 `orca-pkg00001/vendor/model-x`。只拆首个 `/`。禁止新建 ID 匹配 `^orca-[0-9a-z]{8}$` 的普通提供商，已有同名提供商优先，冲突时管理视图标记 `providerConflict`。选模和对话都不触发远端目录查询；Orca 的 401 不等于 Gateway 会话失效，402、403、404 不触发自动刷新或重发。推理档位取自 Orca `thinkingLevels`，只保留已识别的档位，不添加未声明的 `off`。设备授权、换号及本地存储见[配置参考](../../configuration.md#orca-token-plan)。
 
 ## Provider
 

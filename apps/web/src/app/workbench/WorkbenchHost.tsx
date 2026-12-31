@@ -123,6 +123,13 @@ const AutomationDetailPage = lazy(() => import('../../features/automations/Autom
 
 export type WorkbenchAutomationView = 'list' | 'create' | 'detail' | 'edit'
 
+/** 抽屉退场后恢复导航按钮的焦点；若其他入口已获得焦点，则由该入口继续处理。 */
+function restoreDrawerFocus(event: Event, button: HTMLButtonElement | null) {
+  if (!button || document.activeElement !== document.body) return
+  event.preventDefault()
+  button.focus({ preventScroll: true })
+}
+
 /** 工作台路由装配入口，连接会话模型与各区域的固定操作。 */
 export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automationView }: {
   /** 鉴权失效时先验证最新凭据，确认失效后卸载任务台并交回登录页。 */
@@ -173,6 +180,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const isWide = windowWidth >= RIGHT_SIDEBAR_MIN_WIDTH
   const isNarrow = windowWidth < LEFT_SIDEBAR_MIN_WIDTH
   const [sessionDrawerOpen, setSessionDrawerOpen] = useState(false)
+  const leftSidebarButtonRef = useRef<HTMLButtonElement>(null)
+  const rightSidebarButtonRef = useRef<HTMLButtonElement>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [rightSidebar, setRightSidebar] = useState(createInitialRightSidebarState)
   const [bottomPanelOpen, setBottomPanelOpen] = useState(false)
@@ -1106,9 +1115,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const handleDrawerCloseAutoFocus = useCallback((event: Event) => {
     const editor = focusAfterDrawerClose.current
     focusAfterDrawerClose.current = null
-    if (!editor || editor !== promptInputRef.current || editor.disabled) return
-    event.preventDefault()
-    editor.focus()
+    if (editor && editor === promptInputRef.current && !editor.disabled) {
+      event.preventDefault()
+      editor.focus()
+      return
+    }
+    restoreDrawerFocus(event, rightSidebarButtonRef.current)
   }, [])
   const canAddReference = Boolean(currentSession && currentSession.id === selectedSessionId && currentSessionCapabilities?.canStartRun && canWriteChat) &&
     isGatewayHealthy && !currentSessionExpired && !conversation.isLoading && !conversation.error &&
@@ -1156,6 +1168,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       : '/'
   const left = <InternalRegion slot="sidebar.left" fallback={LeftSidebar} props={{
     narrow: isNarrow, open: sessionDrawerOpen, onOpenChange: setSessionDrawerOpen,
+    onCloseAutoFocus: (event: Event) => restoreDrawerFocus(event, leftSidebarButtonRef.current),
     width: visibleLeftWidth,
     resizeHandle: (
       <SidebarResizeHandle
@@ -1181,9 +1194,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
           navigate('/automations')
           setSessionDrawerOpen(false)
         }}
-        className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-[13px] font-medium transition-[transform,background-color,color,box-shadow] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.985] motion-reduce:active:scale-100 cursor-pointer ${
+        className={`workbench-nav-row flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-[13px] font-medium ${
           isAutomationView
-            ? 'bg-card text-foreground shadow-[var(--shadow-keiko-sm)] ring-1 ring-border/70 dark:bg-accent dark:ring-border'
+            ? 'workbench-nav-current'
             : 'text-foreground/85 hover:bg-accent/70 hover:text-foreground'
         }`}
       >
@@ -1223,6 +1236,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const headerRunStatus: RunStatus | undefined = activeRun && activeRun.sessionId === activeSessionId ? activeRun.status
     : submission.pending?.runId && submission.pending.sessionId === activeSessionId ? 'pending' : undefined
   const header = <ConversationHeader isNarrow={isNarrow} onOpenSidebar={() => setSessionDrawerOpen(true)}
+    leftSidebarButtonRef={leftSidebarButtonRef} rightSidebarButtonRef={rightSidebarButtonRef}
     currentSession={currentSession} runStatus={headerRunStatus} effectiveProject={effectiveProject} onRename={handleRenameSession}
     handleResumeRun={handleResumeRun} isGatewayHealthy={isGatewayHealthy} prepareGatewayAndInitialize={prepareGatewayAndInitialize}
     contextWindow={effectiveModel?.contextWindow ?? modelProviders.flatMap((provider) => provider.models
@@ -1240,6 +1254,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     replyToStateRef.current.select(target)
     promptInputRef.current?.focus()
   }, [])
+  const promptDisabled = !canWriteChat || isUpdatingModelSettings || isUpdatingWorktree || isUpdatingSessionMode ||
+    Boolean(conversation.error) || !isGatewayHealthy || sandboxUnavailableForRun || sandboxModeMismatched ||
+    Boolean(sessionId && !currentSession && hasLoadedSessions) ||
+    (currentSession ? (currentSessionExpired || (currentSessionCapabilities !== undefined && !canSubmitInput)) : false)
   const timeline = (
   <MessageTimeline
     key={`timeline:${timelineKey}`}
@@ -1261,6 +1279,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     onOpenFileChange={handleOpenFileChange}
     onImplementPlan={canImplementPlan ? submission.implementPlan : undefined}
     currentAgent={effectiveAgent}
+    showInputHint={!promptDisabled && !pendingQuestion && !isAutomationSession}
     hideApproval={currentSessionExpired}
     replies={inputQueue.snapshot?.replies}
     replyTargets={replies.targets}
@@ -1368,16 +1387,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       !isUpdatingSessionMode && !isUpdatingWorktree && !isUpdatingModelSettings && !submission.pending && !hasQueuedInputs}
     modelId={effectiveModelId}
     modelSupportsImages={effectiveModel?.supportsImages}
-    disabled={
-      !canWriteChat ||
-      isUpdatingModelSettings || isUpdatingWorktree || isUpdatingSessionMode ||
-      !!conversation.error ||
-      !isGatewayHealthy ||
-      sandboxUnavailableForRun ||
-      sandboxModeMismatched ||
-      Boolean(sessionId && !currentSession && hasLoadedSessions) ||
-      (currentSession ? (currentSessionExpired || (currentSessionCapabilities !== undefined && !canSubmitInput)) : false)
-    }
+    disabled={promptDisabled}
     disabledReason={!canWriteChat ? '当前账号仅有只读浏览权限，无法发起或修改对话任务' : promptDisabledReason}
     isSyncing={isSessionSyncing || replies.loading || Boolean(submission.pending)}
     isRunning={isRunActive || hasQueuedInputs}
@@ -1479,7 +1489,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   />
   </>
   const automationsLayout = useMemo(
-    () => ({ isNarrow, onOpenSidebar: () => setSessionDrawerOpen(true) }),
+    () => ({ isNarrow, sidebarButtonRef: leftSidebarButtonRef, onOpenSidebar: () => setSessionDrawerOpen(true) }),
     [isNarrow],
   )
   const main = isAutomationView ? (

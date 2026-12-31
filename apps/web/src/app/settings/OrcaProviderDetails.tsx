@@ -5,7 +5,7 @@ import { parseOrcaModelId } from '@keiko/protocol/domain'
 import type { OrcaFlowStart, OrcaStatus } from '@keiko/protocol/gateway'
 import { gatewayClient } from '../../models/gateway/api.js'
 import { useGatewayCapabilities } from '../../models/gateway/capabilities-store.js'
-import { Button } from '../../ui/button.js'
+import { Button, buttonVariants } from '../../ui/button.js'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../../ui/dialog.js'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../../ui/dropdown-menu.js'
 
@@ -13,7 +13,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 export const ORCA_PROVIDER = Symbol('Orca Token Plan')
 const chargeNotice = '授权后，本实例中可发起对话的成员都能使用你的有效套餐，调用将扣除你的个人积分。已有会话和排队消息如仍能使用原套餐和模型，将沿用原选择。'
 
-/** 只在原窗口内存中持有证明；离开设置页后停止轮询，公开回调不能单独换码。 */
+/** 原窗口临时持有用户短码；离开设置页只停止读取进度，Gateway 继续有界轮询。 */
 export function useOrcaProvider(search: string) {
   const enabled = useGatewayCapabilities().orcaTokenPlan
   const [status, setStatus] = useState<OrcaStatus>()
@@ -38,19 +38,18 @@ export function useOrcaProvider(search: string) {
     return () => controller.abort()
   }, [enabled, load])
 
+  const flowId = flow?.id
+  const flowExpiresAt = flow?.expiresAt
   useEffect(() => {
-    if (!enabled || !flow) return
+    if (!enabled || !flowId || !flowExpiresAt) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     const poll = async () => {
       try {
-        let result = await gatewayClient.getOrcaFlow(flow.id, controller.signal)
+        const result = await gatewayClient.getOrcaFlow(flowId, controller.signal)
         if (controller.signal.aborted) return
-        if (result.status === 'received') {
-          result = await gatewayClient.updateOrcaFlow(flow.id, 'complete', { proof: flow.proof })
-        }
-        if (controller.signal.aborted) return
-        if (['waiting', 'received', 'exchanging'].includes(result.status)) {
+        if (result.status === 'waiting' || result.status === 'syncing') {
+          setFlow((current) => current?.id === flowId && current.status !== result.status ? { ...current, status: result.status } : current)
           timer = setTimeout(poll, 1500)
           return
         }
@@ -59,14 +58,19 @@ export function useOrcaProvider(search: string) {
         else toast.error(result.status === 'expired' ? '授权已过期，请重新发起' : '授权未完成，请重新发起')
       } catch (cause) {
         if (controller.signal.aborted) return
-        toast.error((cause as Error).message)
+        const httpStatus = (cause as { status?: number })?.status
+        if ((!httpStatus || httpStatus === 429 || httpStatus >= 500) && Date.now() < Date.parse(flowExpiresAt)) {
+          timer = setTimeout(poll, 3000)
+          return
+        }
+        toast.error('无法读取授权结果，请刷新查看')
       }
-      setFlow(undefined)
+      setFlow((current) => current?.id === flowId ? undefined : current)
       void load()
     }
     timer = setTimeout(poll, 1000)
     return () => { clearTimeout(timer); controller.abort() }
-  }, [enabled, flow, load])
+  }, [enabled, flowId, flowExpiresAt, load])
 
   // 列表与授权轮询只读本地摘要；刷新不锁住换号、解除授权，也不能覆盖它们的新状态。
   const refresh = useCallback(async () => {
@@ -86,13 +90,12 @@ export function useOrcaProvider(search: string) {
     latest.current++
     try {
       if (action === 'start') {
-        const next = await gatewayClient.startOrcaOAuth()
-        setFlow(next)
-        window.open(next.authorizationUrl, '_blank', 'noopener,noreferrer')
+        setFlow(await gatewayClient.startOrcaOAuth())
       } else if (action === 'cancel') {
-        if (flow) await gatewayClient.updateOrcaFlow(flow.id, 'cancel', { proof: flow.proof })
-        setFlow(undefined)
-        await load()
+        if (flow && (await gatewayClient.cancelOrcaFlow(flow.id, { proof: flow.proof })).status === 'cancelled') {
+          setFlow((current) => current?.id === flow.id ? undefined : current)
+          await load()
+        }
       } else {
         setStatus(await gatewayClient.disconnectOrca())
         setError('')
@@ -107,7 +110,7 @@ export function useOrcaProvider(search: string) {
   const matches = enabled && ('orca token plan 套餐'.includes(q) || status?.packages.some((pkg) =>
     [pkg.name, pkg.packageId, ...pkg.models.flatMap((model) => [model.name, parseOrcaModelId(model.modelId)?.modelId ?? ''])]
       .some((value) => value.toLowerCase().includes(q))))
-  const label = flow || status?.authorizing ? '等待授权' : !status ? (error ? '读取失败' : '正在读取…')
+  const label = flow?.status === 'syncing' ? '正在同步套餐…' : flow || status?.authorizing ? '等待授权' : !status ? (error ? '读取失败' : '正在读取…')
     : status.authorization === 'reauthorize' ? '需重新授权' : status.authorization === 'disconnected' ? '未授权'
       : status.syncFailed ? '已授权 · 同步失败' : `已授权 · ${status.packages.length} 个套餐`
   return { enabled, status, flow, label, matches, error, pending, act, load, refresh, refreshing }
@@ -117,6 +120,8 @@ export function useOrcaProvider(search: string) {
 export function OrcaProviderDetails({ provider }: { provider: ReturnType<typeof useOrcaProvider> }) {
   const { status, flow, label, error, pending, act, load, refresh, refreshing } = provider
   const [confirm, setConfirm] = useState<'start' | 'disconnect'>()
+  const titleRef = useRef<HTMLHeadingElement>(null)
+  const manageRef = useRef<HTMLButtonElement>(null)
   const authorized = status?.authorization === 'authorized'
   const linked = status && status.authorization !== 'disconnected'
   // 详情区每次挂载只消费一次入口；等待本地摘要到达，授权完成则由 Gateway 初始化目录。
@@ -128,15 +133,16 @@ export function OrcaProviderDetails({ provider }: { provider: ReturnType<typeof 
   }, [status, authorized, flow, refreshing, refresh])
   return <>
     <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border px-6">
-      <h2 className="text-sm font-semibold">Orca Token Plan</h2>
+      <h2 ref={titleRef} tabIndex={-1} className="text-sm font-semibold">Orca Token Plan</h2>
       <div className="flex items-center gap-1">
         {!flow && <Button variant="outline" size="sm" disabled={pending || refreshing} onClick={() => authorized ? void refresh() : void load()}>
           <RefreshCw className={`mr-1.5 size-3.5${refreshing ? ' animate-spin' : ''}`} />{refreshing ? '刷新中…' : '刷新'}
         </Button>}
-        {linked && !flow && <DropdownMenu>
-          <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-sm" disabled={pending} aria-label="授权管理"><Ellipsis className="size-4" /></Button></DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuItem disabled={!status.callbackUrl} onSelect={() => setConfirm('start')}>切换账号</DropdownMenuItem>
+        {/* 菜单退场时确认框可能已打开；只让确认框锁定页面点击。 */}
+        {linked && !flow && <DropdownMenu modal={false}>
+          <DropdownMenuTrigger asChild><Button ref={manageRef} variant="ghost" size="icon-sm" disabled={pending} aria-label="授权管理"><Ellipsis className="size-4" /></Button></DropdownMenuTrigger>
+          <DropdownMenuContent align="end" onCloseAutoFocus={(event) => { if (confirm) event.preventDefault() }}>
+            <DropdownMenuItem onSelect={() => setConfirm('start')}>切换账号</DropdownMenuItem>
             <DropdownMenuItem className="text-destructive" onSelect={() => setConfirm('disconnect')}>解除授权</DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>}
@@ -148,25 +154,26 @@ export function OrcaProviderDetails({ provider }: { provider: ReturnType<typeof 
       {status && <>
         <div className="space-y-3">
           <h3 className="font-semibold" aria-live="polite">{label}</h3>
-          {flow ? <>
-            <p className="text-muted-foreground">请在浏览器中确认授权，并保留此窗口。确认后将自动完成授权。</p>
-            <div className="flex gap-2">
-              <Button size="sm" onClick={() => window.open(flow.authorizationUrl, '_blank', 'noopener,noreferrer')}>重新打开授权页</Button>
+          {flow?.status === 'syncing' ? <p className="text-muted-foreground">已授权，正在读取可用套餐和模型。</p> : flow ? <>
+            <p className="text-muted-foreground">打开 Orca，核对或输入下面的用户码，登录并确认授权。</p>
+            <div className="flex items-center gap-2">
+              <span className="text-muted-foreground">用户码</span>
+              <code className="select-all rounded bg-muted px-2 py-1 text-base font-semibold tracking-wider">{flow.userCode}</code>
+              <Button size="icon-sm" variant="ghost" aria-label="复制用户码" onClick={async () => {
+                try { await navigator.clipboard.writeText(flow.userCode); toast.success('用户码已复制') }
+                catch { toast.error('复制失败，请手动复制用户码') }
+              }}><Copy className="size-3.5" /></Button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <a className={buttonVariants({ size: 'sm' })} href={flow.verificationUriComplete ?? flow.verificationUri} target="_blank" rel="noopener noreferrer">
+                <ExternalLink className="mr-1.5 size-3.5" />打开 Orca 授权页
+              </a>
               <Button size="sm" variant="outline" disabled={pending} onClick={() => void act('cancel')}>取消</Button>
             </div>
           </> : !authorized && <>
             <p className="leading-6 text-muted-foreground">{chargeNotice}</p>
-            {status.callbackUrl && <Button disabled={pending} onClick={() => void act('start')}>
-              <ExternalLink className="mr-2 size-4" />{linked ? '重新授权' : '前往 Orca 授权'}
-            </Button>}
+            <Button disabled={pending} onClick={() => void act('start')}>{linked ? '重新授权' : '发起 Orca 授权'}</Button>
           </>}
-          {status.callbackUrl ? <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <span className="shrink-0">回调地址</span><code className="select-all break-all">{status.callbackUrl}</code>
-            <Button size="icon-sm" variant="ghost" className="shrink-0" aria-label="复制回调地址" onClick={async () => {
-              try { await navigator.clipboard.writeText(status.callbackUrl!); toast.success('回调地址已复制') }
-              catch { toast.error('复制失败，请手动复制回调地址') }
-            }}><Copy className="size-3.5" /></Button>
-          </div> : <p className="text-muted-foreground">请在 Gateway 所在电脑上发起授权，或在「系统设置 → 网络访问」配置已登记的 HTTPS 对外地址并重启。</p>}
           {status.pendingRevocations > 0 && <p role="status">旧授权已在本实例停用，正在重试远端撤销。可刷新查看结果。</p>}
         </div>
         {authorized && <>
@@ -194,7 +201,12 @@ export function OrcaProviderDetails({ provider }: { provider: ReturnType<typeof 
       </>}
     </div>
     <Dialog open={Boolean(confirm)} onOpenChange={(open) => { if (!open) setConfirm(undefined) }}>
-      <DialogContent>
+      <DialogContent onCloseAutoFocus={(event) => {
+        event.preventDefault()
+        const trigger = manageRef.current
+        if (trigger && !trigger.disabled) trigger.focus()
+        else titleRef.current?.focus()
+      }}>
         <DialogHeader>
           <DialogTitle>{confirm === 'disconnect' ? '解除 Orca 授权？' : '切换 Orca 账号？'}</DialogTitle>
           <DialogDescription>{confirm === 'disconnect' ? '本实例所有成员将无法继续使用这份授权。已有对话会保留，可切换模型或重新授权。'
@@ -205,7 +217,7 @@ export function OrcaProviderDetails({ provider }: { provider: ReturnType<typeof 
           <Button variant={confirm === 'disconnect' ? 'destructive' : 'default'} onClick={() => {
             if (confirm) void act(confirm)
             setConfirm(undefined)
-          }}>{confirm === 'disconnect' ? '解除授权' : '前往 Orca 授权'}</Button>
+          }}>{confirm === 'disconnect' ? '解除授权' : '发起授权'}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

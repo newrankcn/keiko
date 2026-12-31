@@ -21,6 +21,12 @@ describe('对话套餐模型选择', () => {
     expect(draftModelId([], model.modelId, 'default/x')).toBe(model.modelId)
   })
 
+  it('对话模型保留套餐声明的档位和默认值，不补上未声明的 off', () => {
+    const options = conversationModels([], [{ ...model, capabilities: ['vision', 'reasoning'],
+      thinkingLevels: ['medium', 'high', 'max'], defaultThinkingLevel: 'medium' }])
+    expect(options[0]).toMatchObject({ thinkingLevels: ['medium', 'high', 'max'], defaultThinkingLevel: 'medium' })
+  })
+
   it('同名自定义提供商优先，停用后也不会选中套餐模型', () => {
     expect(isOrcaSelection(model.modelId, [custom])).toBe(false)
     const options = conversationModels([custom], [model])

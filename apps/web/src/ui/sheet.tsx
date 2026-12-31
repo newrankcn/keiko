@@ -15,7 +15,7 @@ export const SheetOverlay = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <SheetPrimitive.Overlay
     className={cn(
-      'fixed inset-0 z-50 bg-overlay backdrop-blur-[3px] data-[state=open]:animate-keiko-overlay-in data-[state=closed]:animate-keiko-overlay-out motion-reduce:animate-none',
+      'fixed inset-0 z-50 bg-overlay backdrop-blur-[3px] data-[state=closed]:pointer-events-none! data-[state=open]:animate-keiko-overlay-in data-[state=closed]:animate-keiko-overlay-out',
       className
     )}
     {...props}
@@ -25,7 +25,7 @@ export const SheetOverlay = React.forwardRef<
 SheetOverlay.displayName = SheetPrimitive.Overlay.displayName
 
 const sheetVariants = cva(
-  'fixed z-50 gap-4 bg-card p-4 shadow-[var(--shadow-keiko-float)] flex flex-col motion-reduce:animate-none',
+  'fixed z-50 flex flex-col gap-4 bg-card p-4 shadow-[var(--shadow-keiko-float)] data-[state=closed]:pointer-events-none',
   {
     variants: {
       side: {
@@ -59,7 +59,7 @@ export const SheetContent = React.forwardRef<
       {...props}
     >
       {children}
-      <SheetPrimitive.Close className="absolute right-3.5 top-3.5 inline-flex size-7 items-center justify-center rounded-full text-muted-foreground transition-[transform,background-color,color] duration-150 ease-[var(--ease-keiko-out)] hover:bg-accent hover:text-foreground active:scale-95 focus:outline-none focus:ring-2 focus:ring-ring/30 cursor-pointer">
+      <SheetPrimitive.Close className="absolute right-3.5 top-3.5 inline-flex size-7 items-center justify-center rounded-full text-muted-foreground transition-[scale,background-color,color] duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] hover:bg-accent hover:text-foreground motion-safe:active:scale-95 motion-reduce:transition-none focus:outline-none focus:ring-2 focus:ring-ring/30 cursor-pointer">
         <X className="h-4 w-4" />
         <span className="sr-only">关闭抽屉</span>
       </SheetPrimitive.Close>

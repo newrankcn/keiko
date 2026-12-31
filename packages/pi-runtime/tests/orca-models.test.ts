@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, it, expect, vi } from 'vitest'
+import { getSupportedThinkingLevels } from '@earendil-works/pi-ai'
 import { isOrcaModelId, type OrcaModelPort, type OrcaRuntimeModel } from '@keiko/protocol'
 import { PiModelCatalog } from '../src/model-catalog.js'
 import { withOrcaModels } from '../src/orca-models.js'
@@ -41,12 +42,15 @@ const sse = (items: unknown[]) => new Response(items.map((event) => {
 }).join(''), {
   headers: { 'Content-Type': 'text/event-stream', 'X-Request-Id': 'req_1' },
 })
-async function setup(api: OrcaRuntimeModel['api']) {
+async function setup(api: OrcaRuntimeModel['api'], thinkingLevels: OrcaRuntimeModel['thinkingLevels'] = []) {
   const dir = await mkdtemp(join(tmpdir(), 'keiko-orca-'))
   cleanup.push(() => rm(dir, { recursive: true, force: true }))
-  const id = 'orca-pkg00001/model-x'
+  const reasoning = thinkingLevels.some((level) => level !== 'off')
+  const upstreamId = reasoning && api === 'google-generative-ai' ? 'gemini-3.1-pro-preview' : 'model-x'
+  const id = `orca-pkg00001/${upstreamId}`
   const selected: OrcaRuntimeModel = { api, generation: 'a'.repeat(32), name: 'Model X', packageName: '研发', modelId: id, baseUrl: 'https://example.invalid/v1',
-    capabilities: ['tools'], thinkingLevels: [], maxOutputTokens: 1024 }
+    capabilities: reasoning ? ['tools', 'reasoning'] : ['tools'], thinkingLevels, maxOutputTokens: 8192,
+    thinkingMode: api === 'anthropic-messages' && reasoning ? 'adaptive' : undefined }
   const invoke = vi.fn<OrcaModelPort['invoke']>(async () => sse(streams[api]))
   const lookup = vi.fn<OrcaModelPort['lookup']>(() => selected)
   const resolver = withOrcaModels(new PiModelCatalog(dir, () => []), dir, { owns: isOrcaModelId, lookup, invoke })
@@ -91,6 +95,24 @@ describe('Orca 原生流', () => {
     }
     expect(onResponse.mock.calls[0][0].headers).toEqual({ 'x-request-id': 'req_1' })
     expect(reply).toMatchObject({ stopReason: 'stop', content: [{ type: 'text', text: 'ok' }], usage: { input: 2, output: 1 } })
+  })
+  it.each([
+    ['openai-responses', { reasoning: { effort: 'max' } }, { reasoning: { effort: 'none' } }],
+    ['openai-chat-completions', { reasoning_effort: 'max' }, { reasoning_effort: 'none' }],
+    ['anthropic-messages', { thinking: { type: 'adaptive' }, output_config: { effort: 'max' } }, { thinking: { type: 'disabled' } }],
+    ['google-generative-ai', { generationConfig: { thinkingConfig: { thinkingLevel: 'MAX' } } }, { generationConfig: { thinkingConfig: { thinkingBudget: 0 } } }],
+  ] as const)('%s 只支持套餐声明的档位，原生请求区分最高档和关闭', async (api, highest, off) => {
+    const levels = ['off', 'high', 'max'] as const
+    const { model, resolver, runtime, invoke, selected } = await setup(api, [...levels])
+    expect(getSupportedThinkingLevels(model)).toEqual(levels)
+    expect(resolver.getDefaultThinkingLevel?.(selected.modelId)).toBe('off')
+    await runtime.completeSimple(model, context, { reasoning: 'max' })
+    await runtime.completeSimple(model, context)
+    expect(invoke).toHaveBeenCalledTimes(2)
+    const [maxPayload, offPayload] = invoke.mock.calls.map(([, body]) => JSON.parse(body))
+    expect(maxPayload).toMatchObject(highest)
+    expect(offPayload).toMatchObject(off)
+    if (api === 'openai-responses') expect(maxPayload.reasoning).not.toHaveProperty('summary')
   })
   it.each(apis)('%s 不重试限流，不泄露上游异常', async (api) => {
     const { model, runtime, invoke } = await setup(api)

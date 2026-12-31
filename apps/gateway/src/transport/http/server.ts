@@ -624,7 +624,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     if (deps.modelProviderService) {
       registerModelProviderRoutes(app, deps.modelProviderService)
     }
-    if (deps.orca) registerOrcaRoutes(app, deps.orca, { publicUrl, getGatewayStatus, writesAllowed, development: deps.allowLocalBrowserDevelopmentOrigins })
+    if (deps.orca) registerOrcaRoutes(app, deps.orca, { writesAllowed, authService: deps.authService })
     if (deps.mcpServerService) registerMcpRoutes(app, deps.mcpServerService, writesAllowed)
     if (deps.extensions) registerExtensionRoutes(app, deps.extensions)
     if (deps.channelManager) registerChannelRoutes(app, deps.channelManager, deps.channelConfiguration)

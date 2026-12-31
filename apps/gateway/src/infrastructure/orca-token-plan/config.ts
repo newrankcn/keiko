@@ -2,11 +2,10 @@ import { getGatewayHttpError, type GatewayHttpErrorName } from '@keiko/protocol/
 
 /** 官方公开客户端，正式、测试和开发版共用。 */
 export const ORCA = {
-  origin: 'https://orca.newrank.cn', issuer: 'https://orca.newrank.cn/api', clientId: '39y53jxo',
+  origin: 'https://orca.newrank.cn', issuer: 'https://orca.newrank.cn/api', clientId: '7q07JfCEp2QGp74hsZa55HLVmPeJY3be',
   scopes: ['packages:read', 'models:read', 'models:invoke'],
 } as const
 export const ORCA_PREFIX = '/v1/orca-token-plan'
-export const ORCA_CALLBACK = `${ORCA_PREFIX}/oauth/callback`
 export const ORCA_MODELS = `${ORCA.origin}/oapi/keiko-models`
 
 /** 只交付协议中登记的错误，不向日志、SDK 或浏览器转发上游正文和原始异常。 */

@@ -17,6 +17,7 @@
 ## 当前产品与实现
 
 - [产品功能全景与控制台指南](./product/overview.md)
+- [对话工作台 UI 与动效优化（首轮源码已完成，待运行验收）](./specs/ui-and-motion-improvements.md)
 - [架构设计规格书](./architecture/agent-service.md)
 - [Pi 文档参考](./architecture/pi-docs.md)
 - [Gateway 安装与服务管理](./gateway-installation.md)

@@ -3,7 +3,7 @@ import { cva, type VariantProps } from 'class-variance-authority'
 import { cn } from './utils.js'
 
 export const buttonVariants = cva(
-  'inline-flex items-center justify-center whitespace-nowrap rounded-xl text-[13px] font-medium transition-[transform,background-color,border-color,color,box-shadow,opacity] duration-150 ease-[var(--ease-keiko-out)] active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 select-none cursor-pointer',
+  'inline-flex items-center justify-center whitespace-nowrap rounded-xl text-[13px] font-medium transition-[transform,scale,background-color,border-color,color,box-shadow,opacity] duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] motion-safe:active:scale-[0.97] motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 select-none cursor-pointer',
   {
     variants: {
       variant: {
@@ -17,7 +17,7 @@ export const buttonVariants = cva(
           'text-foreground hover:bg-accent/75 hover:text-accent-foreground',
         destructive:
           'bg-destructive text-destructive-foreground shadow-[var(--shadow-keiko-sm)] hover:bg-destructive/90',
-        link: 'text-primary underline-offset-4 hover:underline p-0 h-auto active:scale-100',
+        link: 'text-primary underline-offset-4 hover:underline p-0 h-auto motion-safe:active:scale-100',
       },
       size: {
         default: 'h-[36px] px-4 py-1.5',

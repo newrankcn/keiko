@@ -7,7 +7,7 @@ export function FileMentionMenu({ menu }: { menu: ReturnType<typeof useFileMenti
   const title = menu.sessionFiles ? '引用会话文件' : '引用文件或目录'
   return (
     <div
-      className="absolute bottom-full left-0 z-30 mb-2 flex max-h-[min(360px,45dvh)] w-full flex-col overflow-hidden rounded-xl border border-border bg-popover shadow-lg"
+      className="absolute bottom-full left-0 z-30 mb-2 flex max-h-[min(360px,45dvh)] w-full flex-col overflow-hidden rounded-xl border border-border bg-popover shadow-[var(--shadow-keiko-float)] [transform-origin:bottom_center] motion-safe:animate-keiko-popover-in"
       onMouseDown={(event) => event.preventDefault()}
     >
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 text-xs">
@@ -20,7 +20,7 @@ export function FileMentionMenu({ menu }: { menu: ReturnType<typeof useFileMenti
         <button type="button" tabIndex={-1} aria-label="关闭文件选择" onClick={menu.close} className="rounded p-1 hover:bg-secondary"><X className="h-3.5 w-3.5" /></button>
       </div>
       <div id={menu.listId} role="listbox" aria-label={title} aria-busy={menu.loading} className="min-h-0 overflow-y-auto overscroll-contain p-1.5">
-        {menu.loading ? <div role="status" className="flex items-center gap-2 px-3 py-3 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" />{menu.sessionFiles ? '正在查找会话文件…' : '正在查找文件和目录…'}</div>
+        {menu.loading ? <div role="status" className="flex items-center gap-2 px-3 py-3 text-xs text-muted-foreground"><Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />{menu.sessionFiles ? '正在查找会话文件…' : '正在查找文件和目录…'}</div>
           : menu.error ? <div role="status" className="flex items-center justify-between gap-2 px-3 py-3 text-xs text-muted-foreground">
             <span>{menu.error}</span>
             {menu.canSearch && <button type="button" tabIndex={-1} aria-label="重试加载文件" onClick={menu.retry} className="rounded p-1 hover:bg-secondary"><RefreshCw className="h-3.5 w-3.5" /></button>}

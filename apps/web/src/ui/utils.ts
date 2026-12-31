@@ -10,3 +10,10 @@ import { twMerge } from 'tailwind-merge'
 export function cn(...inputs: ClassValue[]): string {
   return twMerge(clsx(inputs))
 }
+
+/** 按滚动时的系统偏好降级显式平滑滚动，供视口跳转和定位使用。 */
+export function resolveScrollBehavior(behavior: ScrollBehavior): ScrollBehavior {
+  return behavior === 'smooth' && globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ? 'auto'
+    : behavior
+}

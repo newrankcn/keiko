@@ -2,7 +2,7 @@ import { isPlanModeOnlyRun, isRunTerminalStatus } from '@keiko/protocol/domain'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ContentReference, CommandSpan, Run, WebReplyStatus, WebReplyTarget } from '@keiko/protocol/domain'
 import type { AgentSummary, ConversationRunView } from '@keiko/protocol/gateway'
-import { Bot, Loader2 } from 'lucide-react'
+import { Loader2 } from 'lucide-react'
 import { useStore } from 'zustand'
 import { replyAddress } from '../../models/conversation/channel-replies.js'
 import { NO_LOCAL_CONVERSATION_MESSAGES } from '../../models/conversation/conversation-submission.js'
@@ -11,6 +11,8 @@ import { shouldScrollToBottomForPendingInput } from '../../models/conversation/m
 import { promptDraftStore } from '../../models/conversation/prompt-draft-store.js'
 import { appStore } from '../../models/workspace/app-store.js'
 import { Button } from '../../ui/button.js'
+import { KeikoLogo } from '../../ui/KeikoLogo.js'
+import { resolveScrollBehavior } from '../../ui/utils.js'
 import {
   MessageScroller,
   MessageScrollerButton,
@@ -51,6 +53,8 @@ interface MessageTimelineProps {
   onOpenFileChange: (path: string, views: readonly ConversationRunView[]) => void
   onImplementPlan?: (planId: string, run: Run) => Promise<boolean>
   currentAgent: AgentSummary | null
+  /** 空白对话只有在输入入口可用时才提示下一步。 */
+  showInputHint: boolean
   hideApproval: boolean
   canEditMessages: boolean
   replies?: readonly WebReplyStatus[]
@@ -155,7 +159,7 @@ const TimelineRunItem = memo(function TimelineRunItem({
 /** 对话细粒度订阅执行快照；自动吸底、上滚脱离、历史前插与视口窗口化由同一滚动容器协作处理。 */
 export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftKey, promotingSessionId, pendingInput, isLoading, isLoadingHistory, isLoadingNewer = false, loadingError, anchorRunId,
   replies, replyTargets, onReplyTo, onLoadHistory, onLoadNewer, onJumpToLatest, onRetry, onApprovalResolved, onOpenFile, onOpenFileChange, onImplementPlan,
-  currentAgent, hideApproval, canEditMessages, onAddReference, onRetrySend, onResend, onContinue }: MessageTimelineProps) {
+  currentAgent, showInputHint, hideApproval, canEditMessages, onAddReference, onRetrySend, onResend, onContinue }: MessageTimelineProps) {
   const storedSessionId = useStore(appStore, (state) => state.conversationSessionId)
   const runs = useStore(appStore, (state) => state.conversationSessionId === sessionId ? state.conversationRuns : EMPTY_RUNS)
   const cursor = useStore(appStore, (state) => state.conversationCursor)
@@ -194,7 +198,7 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
       const target = container.querySelector<HTMLElement>(`[data-conversation-run="${CSS.escape(anchorRunId)}"]`)
       if (target) {
         scrolledAnchorRef.current = key
-        target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        target.scrollIntoView({ behavior: resolveScrollBehavior('smooth'), block: 'center' })
       }
     }, 60)
     return () => window.clearTimeout(timer)
@@ -203,7 +207,8 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
   const editableRun = canEditMessages && runs.every((view) => isRunTerminalStatus(view.run.status)) ? runs.at(-1) : undefined
   const interactionsDisabled = isLoading || Boolean(loadingError) || Boolean(pendingInput)
   // 本地气泡已经出现时不额外插入加载状态；延迟图标避免快速切换空会话时闪现。
-  const awaitingInitialLoad = isLoading && !rows.length
+  const isEmpty = !loadingError && rows.length === 0
+  const awaitingInitialLoad = isLoading && isEmpty
   const [showLoadingSpinner, setShowLoadingSpinner] = useState(false)
   useEffect(() => {
     if (!awaitingInitialLoad) { setShowLoadingSpinner(false); return }
@@ -215,24 +220,30 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
     <MessageScrollerProvider autoScroll={isLatestPage && !anchorRunId} defaultScrollPosition={anchorRunId ? 'start' : 'end'} scrollEdgeThreshold={48}>
       <MessageScroller>
         <MessageScrollerViewport ref={attachViewport} aria-label="对话消息" preserveScrollOnPrepend className="conversation-scroll-viewport px-4 pt-6">
-          <div className="mx-auto max-w-[780px] space-y-6">
+          <div className={`mx-auto max-w-[780px] ${isEmpty ? 'flex min-h-full flex-col' : 'space-y-6'}`}>
             {loadingError && <div role="alert" className="flex items-center justify-between gap-3 rounded-2xl border border-destructive/30 bg-destructive-muted p-3.5 text-[12px] text-destructive">
               <span className="min-w-0 break-words">{loadingError}</span><Button variant="outline" size="sm" onClick={onRetry}>重试</Button>
             </div>}
             {cursor && storedSessionId === sessionId && <div className="flex justify-center">
-              <Button size="sm" variant="ghost" disabled={isLoadingHistory} onClick={() => void onLoadHistory().catch(() => undefined)}>
-                {isLoadingHistory ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : '加载更早对话'}
+              <Button size="sm" variant="ghost" aria-label="加载更早对话" aria-busy={isLoadingHistory} disabled={isLoadingHistory} onClick={() => void onLoadHistory().catch(() => undefined)}>
+                {isLoadingHistory ? <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" /> : '加载更早对话'}
               </Button>
             </div>}
-            {showLoadingSpinner && awaitingInitialLoad && <div role="status" className="flex justify-center text-muted-foreground"><Loader2 className="h-5 w-5 animate-spin" /></div>}
-            {!isLoading && !rows.length && <div className="flex min-h-[40vh] flex-col items-center justify-center text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-border/70 bg-secondary/80 text-foreground shadow-[var(--shadow-keiko-sm)]">
-                <Bot className="h-6 w-6" />
+            {showLoadingSpinner && awaitingInitialLoad && (
+              <div role="status" className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
+                <Loader2 aria-hidden="true" className="size-4 motion-safe:animate-spin" />正在加载对话…
               </div>
-              <h2 className="mt-3.5 text-[18px] font-semibold tracking-tight">{agentName}</h2>
-              <p className="mt-1 text-[13px] text-muted-foreground">有什么可以帮你？</p>
+            )}
+            {!isLoading && isEmpty && <div className="flex flex-1 flex-col items-center justify-center gap-5 px-4 py-8 text-center motion-safe:animate-keiko-reveal">
+              <div className="conversation-welcome-mark flex size-16 shrink-0 items-center justify-center rounded-[22px] border border-workbench-accent/20 text-workbench-accent">
+                <KeikoLogo size={32} variant="mark" />
+              </div>
+              <div className="max-w-full space-y-1.5">
+                <h2 className="text-[clamp(1.25rem,4cqi,1.75rem)] font-semibold tracking-tight [overflow-wrap:anywhere]">{agentName}</h2>
+                {showInputHint && <p className="text-sm text-muted-foreground">在下方输入你想完成的任务。</p>}
+              </div>
             </div>}
-            <MessageScrollerContent className="pb-6">
+            <MessageScrollerContent className={isEmpty ? undefined : 'pb-6'}>
               {rows.map((row) => {
                 if ('message' in row) return <MessageScrollerItem key={row.key} messageId={row.key}>
                   <LocalConversationMessage message={row.message} agentName={agentName} onDismiss={dismiss}
@@ -268,8 +279,8 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
             {!isLatestPage && storedSessionId === sessionId && (
               <div className="flex items-center justify-center gap-2 pb-6">
                 {prevCursor && onLoadNewer && (
-                  <Button size="sm" variant="outline" disabled={isLoadingNewer} onClick={() => void onLoadNewer().catch(() => undefined)}>
-                    {isLoadingNewer ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : '加载更新对话'}
+                  <Button size="sm" variant="outline" aria-label="加载更新对话" aria-busy={isLoadingNewer} disabled={isLoadingNewer} onClick={() => void onLoadNewer().catch(() => undefined)}>
+                    {isLoadingNewer ? <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" /> : '加载更新对话'}
                   </Button>
                 )}
                 {onJumpToLatest && (

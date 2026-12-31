@@ -67,7 +67,7 @@
 
 普通聊天的 HTTP 入口依旧要求 `chat:write`。会话未覆盖访问模式时，执行按智能体默认值，包括 Full，不另查 `chat:full_access`。有聊天权限的用户因此可以让配置为 Full 的智能体执行免审批操作；只应在聊天使用者均受信任时配置 Full。主动把会话设为 Full、更新时应用 Full 默认值，以及操作显式 Full 会话以发起或接续执行，仍需要 `chat:full_access`。账号直接访问宿主资源、工具审批和扩展的权限检查不因此放宽。
 
-[Orca Token Plan](./model-providers.md#orca-token-plan) 复用两个权限：`provider:manage` 管理本实例的授权、换号、解除授权和额度查询，但不能查看 Orca Token；`chat:write` 读取本地套餐选模目录，并可在交互会话中消耗授权人的个人积分，不授予查看余额或刷新目录的权限。只有一次性的 `GET /v1/orca-token-plan/oauth/callback` 公开，不能单独换码；完成或取消流程须复核发起登录、管理权限及原窗口证明。
+[Orca Token Plan](./model-providers.md#orca-token-plan) 复用两个权限：`provider:manage` 管理本实例的授权、换号、解除授权和额度查询，但不能查看 Orca Token；`chat:write` 读取本地套餐选模目录，并可在交互会话中消耗授权人的个人积分，不授予查看余额或刷新目录的权限。没有公开回调。只有发起登录可读本地授权进度，取消还需原窗口证明；Gateway 在后台轮询前及提交新凭据前复核发起登录的管理权限和实例写入状态。
 
 `automation:manage` 仅对真实登录用户（`principal.kind === 'user'`）有效；应急 `gateway-token` 调用自动化接口统一返回 `403 AUTOMATION_REAL_USER_REQUIRED`。创建、编辑、启用与立即运行自动化同时要求 `chat:write`；当目标智能体处于免审批 `full` 模式时，派发与恢复均实时校验创建者的 `chat:full_access` 权限。
 

@@ -95,9 +95,11 @@ export function PromptAddMenu({
           setOpen(!isOpen)
           setQuery('')
         }}
-        className="h-7 w-7 rounded-full border border-border bg-secondary/50 hover:border-border-strong hover:bg-secondary flex items-center justify-center text-muted-foreground hover:text-foreground transition-[transform,border-color,background-color,color] duration-150 ease-[var(--ease-keiko-out)] active:scale-95 motion-reduce:active:scale-100 cursor-pointer disabled:opacity-50"
+        className="flex size-7 cursor-pointer items-center justify-center rounded-full border border-border bg-secondary/50 text-muted-foreground transition-[scale,border-color,background-color,color] duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] hover:border-border-strong hover:bg-secondary hover:text-foreground motion-safe:active:scale-95 motion-reduce:transition-none disabled:opacity-50"
       >
-        {isPickingDirectory ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className={`h-3.5 w-3.5 transition-transform duration-200 ease-[var(--ease-keiko-spring)] ${isOpen ? 'rotate-45' : ''}`} />}
+        {isPickingDirectory
+          ? <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
+          : <Plus aria-hidden="true" className={`size-3.5 transition-transform duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] ${isOpen ? 'rotate-45' : ''}`} />}
       </button>
 
       {isOpen && (
@@ -107,7 +109,7 @@ export function PromptAddMenu({
           role="dialog"
           tabIndex={-1}
           aria-label="添加到消息"
-          className="absolute bottom-9 left-0 z-30 flex max-h-[min(480px,calc(100dvh-180px))] w-[360px] max-w-[calc(100vw-3rem)] flex-col overflow-hidden rounded-2xl border border-border bg-popover/95 backdrop-blur-md shadow-[var(--shadow-keiko-float)] animate-keiko-popover-in motion-reduce:animate-none"
+          className="absolute bottom-9 left-0 z-30 flex max-h-[min(480px,calc(100dvh-180px))] w-[360px] max-w-[calc(100vw-3rem)] flex-col overflow-hidden rounded-2xl border border-border bg-popover/95 backdrop-blur-md shadow-[var(--shadow-keiko-float)] [transform-origin:bottom_left] motion-safe:animate-keiko-popover-in"
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
               event.preventDefault()

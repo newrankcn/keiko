@@ -278,8 +278,7 @@ HTTP 普通 JSON 响应固定为 `{ code, data, msg }`。`code` 为 number：`0`
 | 50818 | `ORCA_PERMISSION_DENIED` | 403 | Orca 套餐权益或授权范围不足，请检查授权并刷新套餐 |
 | 50819 | `ORCA_REQUEST_FAILED` | 502 | Orca 请求失败，请稍后重试 |
 | 50820 | `ORCA_FLOW_INVALID` | 409 | 授权流程已过期、已结束或不属于当前登录 |
-| 50821 | `ORCA_CALLBACK_REQUIRED` | 409 | 请在 Gateway 所在电脑授权，或配置并登记 HTTPS 对外访问地址 |
-| 50822 | `ORCA_AUTH_FAILED` | 502 | Orca 换码未成功，请重新发起授权 |
+| 50822 | `ORCA_AUTH_FAILED` | 502 | Orca 授权未成功，请重新发起 |
 | 50823 | `ORCA_RATE_LIMITED` | 429 | Orca 请求过于频繁，请稍后重试 |
 | 50824 | `ORCA_REQUEST_CONFLICT` | 409 | Orca 请求内容与幂等键冲突 |
 | 50825 | `ORCA_REQUEST_TOO_LARGE` | 413 | Orca 请求超过 32 MiB，请缩短对话或减少附件 |

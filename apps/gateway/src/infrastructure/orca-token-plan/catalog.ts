@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { composeOrcaModelId, DEFAULT_MODEL_MAX_OUTPUT_TOKENS, isOrcaModelId, isValidMaxOutputTokens, parseOrcaModelId,
-  type OrcaModelPort, type OrcaRuntimeModel } from '@keiko/protocol'
+import { composeOrcaModelId, DEFAULT_MODEL_MAX_OUTPUT_TOKENS, getDefaultThinkingLevel, isOrcaModelId, isValidMaxOutputTokens,
+  parseOrcaModelId, THINKING_LEVELS, type OrcaModelPort, type OrcaRuntimeModel } from '@keiko/protocol'
 import type { ModelProviderApi, OrcaModelOption, OrcaPackageView, OrcaStatus } from '@keiko/protocol/gateway'
 import { keikoFetch } from '@keiko/protocol/http'
 import { getOrcaModelDefaults } from '@keiko/pi-runtime'
@@ -38,7 +38,7 @@ interface Snapshot {
 }
 
 function parseModel(pkg: OrcaPackageView, generation: string, value: Record<string, unknown>): OrcaRuntimeModel | undefined {
-  const { id, endpoints, name, maxContextWindow, maxCompletionToken } = value
+  const { id, endpoints, name, maxContextWindow, maxCompletionToken, thinkingLevels: declaredLevels } = value
   if (typeof id !== 'string' || typeof name !== 'string' || !name.trim()) return undefined
   const api = chooseApi(id, endpoints)
   if (!api || (maxCompletionToken && !isValidMaxOutputTokens(maxCompletionToken)) ||
@@ -46,10 +46,14 @@ function parseModel(pkg: OrcaPackageView, generation: string, value: Record<stri
   let modelId: string
   try { modelId = composeOrcaModelId({ packageId: pkg.packageId, modelId: id }) } catch { return undefined }
   const defaults = getOrcaModelDefaults(api, id)
+  // 档位以当前套餐声明为准。仅保留已知值，不用 Pi 目录补齐缺省项或添加 off。
+  const thinkingLevels = Array.isArray(declaredLevels) ? THINKING_LEVELS.filter((level) => declaredLevels.includes(level)) : []
+  const { capabilities } = defaults
+  if (thinkingLevels.some((level) => level !== 'off')) capabilities.push('reasoning')
   return {
     modelId, generation, name, packageName: pkg.name, api,
     baseUrl: api.startsWith('openai-') ? `${ORCA_MODELS}/v1` : api === 'google-generative-ai' ? `${ORCA_MODELS}/v1beta` : ORCA_MODELS,
-    capabilities: defaults.capabilities, thinkingLevels: defaults.thinkingLevels, defaultThinkingLevel: defaults.defaultThinkingLevel,
+    capabilities, thinkingLevels, defaultThinkingLevel: getDefaultThinkingLevel({ capabilities, thinkingLevels }),
     thinkingMode: defaults.thinkingMode, contextWindow: isValidMaxOutputTokens(maxContextWindow) ? maxContextWindow : undefined,
     maxOutputTokens: isValidMaxOutputTokens(maxCompletionToken) ? maxCompletionToken : defaults.maxOutputTokens ?? DEFAULT_MODEL_MAX_OUTPUT_TOKENS,
   }
@@ -62,11 +66,11 @@ function option({ modelId, packageName, name, capabilities, contextWindow, maxOu
 
 /** 只保存已验证的目录声明，不落盘余额、凭据、完整上游响应或运行时能力。 */
 function directoryRows(snapshot: Snapshot, pkg: OrcaPackageView) {
-  return pkg.models.map(({ modelId, name, contextWindow, maxOutputTokens }) => {
+  return pkg.models.map(({ modelId, name, contextWindow, maxOutputTokens, thinkingLevels }) => {
     const { api } = snapshot.models.get(modelId)!
     const { modelId: id } = parseOrcaModelId(modelId)!
     const endpoint = api === 'google-generative-ai' ? geminiPath(id) : paths[api]
-    return { id, name, endpoints: [endpoint], maxContextWindow: contextWindow, maxCompletionToken: maxOutputTokens }
+    return { id, name, endpoints: [endpoint], maxContextWindow: contextWindow, maxCompletionToken: maxOutputTokens, thinkingLevels }
   })
 }
 
@@ -144,10 +148,10 @@ export class OrcaCatalog implements OrcaModelPort {
     return data
   }
 
-  status(callbackUrl: string | null): OrcaStatus {
+  status(): OrcaStatus {
     const data = this.current()
     return {
-      ...this.auth.summary(), authorizing: this.oauth.authorizing, callbackUrl,
+      ...this.auth.summary(), authorizing: this.oauth.authorizing,
       pointsBalance: data?.pointsBalance ?? null, syncedAt: data?.synced == null ? null : new Date(data.synced).toISOString(),
       syncFailed: Boolean(data && this.failed === data.generation), packages: data?.packages ?? [],
     }

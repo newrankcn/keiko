@@ -1434,19 +1434,19 @@ export class KeikoGatewayClient {
     return this.request('/v1/orca-token-plan/status', { signal })
   }
 
-  /** 发起公开客户端授权；由调用窗口临时持有流程证明。 */
+  /** 发起设备授权；调用窗口临时持有用户短码、验证链接和取消证明。 */
   startOrcaOAuth(): Promise<OrcaFlowStart> {
     return this.request('/v1/orca-token-plan/oauth/start', { method: 'POST' })
   }
 
-  /** 同一登录轮询授权进度，回调不会向窗口传递授权码。 */
+  /** 同一登录读取 Gateway 本机进度，不触发上游换取 Token。 */
   getOrcaFlow(id: string, signal?: AbortSignal): Promise<OrcaFlowView> {
     return this.request(`/v1/orca-token-plan/oauth/flows/${encodeURIComponent(id)}`, { signal })
   }
 
-  /** 原窗口确认本次授权或取消等待，证明仅通过正文提交。 */
-  updateOrcaFlow(id: string, action: 'complete' | 'cancel', input: OrcaFlowAction): Promise<OrcaFlowView> {
-    return this.request(`/v1/orca-token-plan/oauth/flows/${encodeURIComponent(id)}/${action}`, {
+  /** 原窗口取消等待，证明仅通过正文提交。 */
+  cancelOrcaFlow(id: string, input: OrcaFlowAction): Promise<OrcaFlowView> {
+    return this.request(`/v1/orca-token-plan/oauth/flows/${encodeURIComponent(id)}/cancel`, {
       method: 'POST', body: JSON.stringify(input),
     })
   }

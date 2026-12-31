@@ -24,7 +24,6 @@ export interface OrcaPackageView {
 export interface OrcaStatus {
   authorization: 'disconnected' | 'authorized' | 'reauthorize'
   authorizing: boolean
-  callbackUrl: string | null
   pendingRevocations: number
   pointsBalance: string | null
   syncedAt: string | null
@@ -33,18 +32,20 @@ export interface OrcaStatus {
   packages: OrcaPackageView[]
 }
 
-/** 轮询只返回状态；回调已到达不代表换码成功。 */
+/** 只读本机授权进度；syncing 表示凭据已保存，Gateway 正在首次同步套餐。 */
 export interface OrcaFlowView {
   id: string
-  status: 'waiting' | 'received' | 'exchanging' | 'completed' | 'cancelled' | 'expired' | 'failed'
+  status: 'waiting' | 'syncing' | 'completed' | 'cancelled' | 'expired' | 'failed'
   expiresAt: string
 }
 
-/** 原窗口仅持有流程证明；不向浏览器传递 PKCE verifier、授权码或用户凭据。 */
+/** 浏览器只收到用户可见的短码和验证页，设备凭据及用户 Token 留在 Gateway。 */
 export interface OrcaFlowStart extends OrcaFlowView {
-  authorizationUrl: string
+  userCode: string
+  verificationUri: string
+  verificationUriComplete?: string
   proof: string
 }
 
-/** 公开回调之外，原窗口必须以同一登录提交短期证明。 */
+/** 原窗口用同一登录和短期证明取消等待；不撤销已经完成的授权。 */
 export interface OrcaFlowAction { proof: string }

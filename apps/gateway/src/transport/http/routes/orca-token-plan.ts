@@ -1,80 +1,49 @@
-import { getGatewayBaseUrl, type GatewayStatusResponse, type OrcaFlowAction } from '@keiko/protocol/gateway'
-import type { FastifyInstance, FastifyRequest } from 'fastify'
-import { ORCA_CALLBACK, ORCA_PREFIX, orcaError } from '../../../infrastructure/orca-token-plan/config.js'
+import type { OrcaFlowAction } from '@keiko/protocol/gateway'
+import type { FastifyInstance } from 'fastify'
+import { ORCA_PREFIX, orcaError } from '../../../infrastructure/orca-token-plan/config.js'
 import type { OrcaCatalog } from '../../../infrastructure/orca-token-plan/catalog.js'
+import { principalHasPermission, type AuthPrincipal, type AuthService } from '../../../infrastructure/rbac/auth-service.js'
 
-/** 地址只来自启动快照。回环需同时匹配直连套接字和浏览器来源，避免将反代误判为同机。 */
-export function orcaCallback(request: FastifyRequest, status: Pick<GatewayStatusResponse, 'port' | 'basePath'>,
-  publicUrl?: string, development = false): string | null {
-  if (publicUrl?.startsWith('https://')) return publicUrl + ORCA_CALLBACK
-  const { localAddress, remoteAddress, localPort } = request.raw.socket
-  const local = localAddress?.replace(/^::ffff:/, '')
-  if (!local || !['127.0.0.1', '::1'].includes(local) || !['127.0.0.1', '::1'].includes(remoteAddress?.replace(/^::ffff:/, '') ?? '') ||
-      !localPort || localPort !== status.port || Object.keys(request.headers).some((key) => key === 'forwarded' || key.startsWith('x-forwarded-'))) return null
-  try {
-    const from = request.headers.origin ?? (request.method === 'GET' ? request.headers.referer : undefined)
-    if (!from) return null
-    const source = new URL(from)
-    const port = Number(source.port || 80)
-    if (source.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(source.hostname) ||
-        (port !== localPort && !(development && port === 16270))) return null
-    return getGatewayBaseUrl({ host: local, port: localPort, basePath: status.basePath }) + ORCA_CALLBACK
-  } catch { return null }
-}
-
-function owner(request: FastifyRequest): string {
-  const principal = request.authPrincipal
+function owner(principal: AuthPrincipal | undefined): string {
   if (!principal) throw orcaError('ORCA_FLOW_INVALID')
   return JSON.stringify([principal.kind, principal.userId, principal.loginId])
 }
 
-/** 除只接收一次性回调的 GET 外，所有流程和管理操作均经过 Gateway 的实时 RBAC。 */
+/** Keiko 没有公开回调。管理路由经实时 RBAC，后台轮询和落盘前复核发起登录及写入状态。 */
 export function registerOrcaRoutes(app: FastifyInstance, service: OrcaCatalog, options: {
-  publicUrl?: string
-  development?: boolean
-  getGatewayStatus: () => GatewayStatusResponse
   writesAllowed: () => boolean
+  authService?: AuthService
 }): void {
-  const manage = { config: { requiredPermission: 'provider:manage' as const } }
-  const callback = (request: FastifyRequest) => orcaCallback(request, options.getGatewayStatus(), options.publicUrl, options.development)
+  const permission = 'provider:manage'
+  const manage = { config: { requiredPermission: permission } } as const
   app.addHook('onRequest', async (request, reply) => {
     if (request.routeOptions.config.gatewayRoutePath?.startsWith(`${ORCA_PREFIX}/`)) reply.header('Cache-Control', 'no-store')
   })
-  app.get(`${ORCA_PREFIX}/status`, manage, async (request) => service.status(callback(request)))
+  app.get(`${ORCA_PREFIX}/status`, manage, async () => service.status())
   app.post(`${ORCA_PREFIX}/oauth/start`, manage, async (request) => {
-    const url = callback(request)
-    if (!url) throw orcaError('ORCA_CALLBACK_REQUIRED')
-    return service.oauth.start(owner(request), url)
+    const login = owner(request.authPrincipal)
+    const bearer = request.headers.authorization
+    const token = bearer?.startsWith('Bearer ') ? bearer.slice('Bearer '.length).trim() : undefined
+    const context = { remoteAddress: request.raw.socket.remoteAddress,
+      clientId: typeof request.headers['x-keiko-client'] === 'string' ? request.headers['x-keiko-client'] : undefined }
+    return service.oauth.start(login, () => {
+      if (!options.writesAllowed()) return false
+      if (!options.authService || !token) return true
+      const principal = options.authService.authenticateBearerToken(token, context)
+      return Boolean(principal && owner(principal) === login && principalHasPermission(principal, permission))
+    })
   })
   app.get<{ Params: { id: string } }>(`${ORCA_PREFIX}/oauth/flows/:id`, manage, async (request) =>
-    service.oauth.poll(owner(request), request.params.id))
-  for (const action of ['complete', 'cancel'] as const) {
-    app.post<{ Params: { id: string }; Body: OrcaFlowAction }>(`${ORCA_PREFIX}/oauth/flows/:id/${action}`, manage, async (request) => {
-      return service.oauth.update(owner(request), request.params.id, request.body?.proof, action)
-    })
-  }
-  app.post(`${ORCA_PREFIX}/sync`, manage, async (request) => {
+    service.oauth.poll(owner(request.authPrincipal), request.params.id))
+  app.post<{ Params: { id: string }; Body: OrcaFlowAction }>(`${ORCA_PREFIX}/oauth/flows/:id/cancel`, manage, async (request) =>
+    service.oauth.cancel(owner(request.authPrincipal), request.params.id, request.body?.proof))
+  app.post(`${ORCA_PREFIX}/sync`, manage, async () => {
     await service.sync()
-    return service.status(callback(request))
+    return service.status()
   })
-  app.post(`${ORCA_PREFIX}/disconnect`, manage, async (request) => {
+  app.post(`${ORCA_PREFIX}/disconnect`, manage, async () => {
     await service.disconnect()
-    return service.status(callback(request))
+    return service.status()
   })
   app.get(`${ORCA_PREFIX}/models`, { config: { requiredPermission: 'chat:write' } }, async () => ({ models: service.models() }))
-  app.get(ORCA_CALLBACK, {
-    exposeHeadRoute: false, config: { publicAuth: true },
-    onSend: async (_request, reply, payload) => {
-      reply.header('Cache-Control', 'no-store').header('Referrer-Policy', 'no-referrer')
-        .header('Content-Security-Policy', "default-src 'none'; base-uri 'none'; frame-ancestors 'none'")
-        .header('X-Content-Type-Options', 'nosniff')
-      return payload
-    },
-  }, async (request, reply) => {
-    const ready = options.writesAllowed()
-    const accepted = ready && service.oauth.receive(request.raw.url ?? '')
-    const text = accepted ? '已收到授权结果，请返回 Keiko 查看。' : '回调无效或已过期，请返回 Keiko 重新授权。'
-    return reply.type('text/html; charset=utf-8').code(!ready ? 503 : accepted ? 200 : 400)
-      .send(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Orca Token Plan</title><p>${text}</p></html>`)
-  })
 }

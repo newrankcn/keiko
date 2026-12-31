@@ -310,7 +310,7 @@ export function createThinkingLevelMap(
 }
 
 /** 允许 Gemini 离散思考等级模型透传 max 档位；xhigh 已由 Pi 1.6.1+ 原生支持并直接透传。 */
-function streamGoogleSimple(
+export function streamGoogleSimple(
   model: Model<Api>,
   context: TranscriptContext,
   options?: SimpleStreamOptions,

@@ -41,7 +41,7 @@ async function setup(isCustomModel?: (id: string) => boolean) {
     const auth = new OrcaAuthorization(new OrcaCredentials(root, 'instance'), token)
     const catalog = new OrcaCatalog(auth, request, isCustomModel)
     cleanup.push(() => catalog.close())
-    return { catalog, authorize: () => auth.exchange('test', 'verifier', () => true) }
+    return { catalog, authorize: () => auth.pollDeviceGrant('test-device', () => true, () => undefined) }
   }
   const instance = open()
   await instance.authorize()
@@ -52,12 +52,12 @@ describe('Orca 套餐同步和实际出站', () => {
   it('只有主动同步才联网；同代次合并请求、翻页、保留精确余额与同名模型，不拼接任意端点', async () => {
     const { catalog, packages, request, getModels } = await setup()
     expect(catalog.models()).toEqual([])
-    expect(catalog.status(null)).toMatchObject({ authorization: 'authorized', pointsBalance: null, syncedAt: null })
+    expect(catalog.status()).toMatchObject({ authorization: 'authorized', pointsBalance: null, syncedAt: null })
     expect(catalog.lookup('orca-pkg00001/a/b')).toBeUndefined()
     expect(request).not.toHaveBeenCalled()
     await Promise.all([catalog.sync(), catalog.sync()])
     const options = catalog.models()
-    const status = catalog.status(null)
+    const status = catalog.status()
     expect(options).toHaveLength(8)
     expect(options[0]).toMatchObject({ name: '同名模型', capabilities: [], maxOutputTokens: 4096, contextWindow: 32768 })
     expect(options[0].modelId).toBe('orca-pkg00001/a/b')
@@ -77,18 +77,49 @@ describe('Orca 套餐同步和实际出站', () => {
     }
     getModels.mockResolvedValueOnce(new Response(null, { status: 503 }))
     await catalog.sync()
-    expect(catalog.status(null).packages[0].unavailable).toBe(true)
+    expect(catalog.status().packages[0].unavailable).toBe(true)
     expect(catalog.models()).toEqual(options)
     await catalog.invoke(catalog.lookup(options[0].modelId)!, body, new AbortController().signal)
     getModels.mockResolvedValueOnce(Response.json({ data: [] }))
     await catalog.sync()
-    expect(catalog.status(null).packages[0]).toMatchObject({ models: [], unavailable: false })
+    expect(catalog.status().packages[0]).toMatchObject({ models: [], unavailable: false })
     expect(catalog.lookup(options[0].modelId)).toBeUndefined()
     expect(catalog.models()).toHaveLength(4)
     packages.length = 0
     await catalog.sync()
-    expect(catalog.status(null)).toMatchObject({ packages: [], pointsBalance: null })
+    expect(catalog.status()).toMatchObject({ packages: [], pointsBalance: null })
     expect(catalog.models()).toEqual([])
+  })
+  it('档位只取 Orca 声明，未知值不影响模型可用性，部分同步失败及重启保持已校验的档位', async () => {
+    const { catalog, packages, request, getModels, open, file } = await setup()
+    packages.length = 1
+    getModels.mockImplementation(async () => Response.json({ data: [
+      { ...chat, thinkingLevels: ['max', 'off', 'medium', 'medium', 'future', null] },
+      { ...models[1], thinkingLevels: ['xhigh', 'high'] },
+      { ...chat, id: 'gpt-5.4' },
+      { ...models[2], thinkingLevels: ['off'] },
+      { ...models[3], thinkingLevels: 'invalid' },
+    ] }))
+    await catalog.sync()
+    const options = catalog.models()
+    expect(options.map(({ thinkingLevels, defaultThinkingLevel }) => [thinkingLevels, defaultThinkingLevel])).toEqual([
+      [['off', 'medium', 'max'], 'medium'], [['high', 'xhigh'], 'high'], [[], 'off'], [['off'], 'off'], [[], 'off'],
+    ])
+    expect(options.map(({ capabilities }) => capabilities.includes('reasoning'))).toEqual([true, true, false, false, false])
+    expect(catalog.lookup(options[0].modelId)).toMatchObject({ thinkingLevels: ['off', 'medium', 'max'], capabilities: ['reasoning'] })
+    getModels.mockResolvedValueOnce(new Response(null, { status: 503 }))
+    await catalog.sync()
+    expect(catalog.status().packages[0].unavailable).toBe(true)
+    expect(catalog.models()).toEqual(options)
+    await catalog.close()
+    const saved = fs.readFileSync(file, 'utf8')
+    expect(saved).toContain('"thinkingLevels":["off","medium","max"]')
+    expect(saved).not.toContain('future')
+    request.mockClear()
+    const restored = open().catalog
+    expect(restored.models()).toEqual(options)
+    expect(restored.lookup(options[1].modelId)?.thinkingLevels).toEqual(['high', 'xhigh'])
+    expect(request).not.toHaveBeenCalled()
   })
   it('四种固定原生路径、唯一鉴权和独立的幂等键', async () => {
     const { catalog, post } = await setup()
@@ -173,7 +204,7 @@ describe('Orca 套餐同步和实际出站', () => {
     await catalog.sync()
     expect(catalog.owns(id)).toBe(false)
     expect(catalog.models().map((option) => option.modelId)).toEqual(models.slice(0, 4).map((model) => `orca-pkg00002/${model.id}`))
-    expect(catalog.status(null).packages[0]).toMatchObject({ providerConflict: true, models: [] })
+    expect(catalog.status().packages[0]).toMatchObject({ providerConflict: true, models: [] })
     expect(catalog.lookup(id)).toBeUndefined()
     expect(post).not.toHaveBeenCalled()
   })
@@ -213,7 +244,7 @@ describe('Orca 套餐同步和实际出站', () => {
     await expect(invoke()).rejects.toMatchObject({ code: 'ORCA_RESPONSE_INCOMPLETE' })
     expect(post).toHaveBeenCalledTimes(1)
     expect(request.mock.calls.map(([, init]) => init?.method)).toEqual(Array(2 + errors.length + 1).fill('POST'))
-    expect(catalog.status(null).syncFailed).toBe(false)
+    expect(catalog.status().syncFailed).toBe(false)
   })
   it('本地零积分、过期时间和一分钟缓存期限不拦截直调，凭据续期不查询积分', async () => {
     vi.useFakeTimers({ now: new Date('2026-01-01T01:00:00Z') })
@@ -229,7 +260,7 @@ describe('Orca 套餐同步和实际出站', () => {
     for (const delay of [61_000, 3_600_000, 1_000]) {
       vi.advanceTimersByTime(delay)
       expect(catalog.models()).toEqual(options)
-      expect(catalog.status(null).pointsBalance).toBe('0.000000')
+      expect(catalog.status().pointsBalance).toBe('0.000000')
       await catalog.invoke(catalog.lookup(options[0].modelId)!, body, signal)
     }
     expect(request.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'POST', 'POST'])
@@ -239,7 +270,7 @@ describe('Orca 套餐同步和实际出站', () => {
   it('额度接口失败或仍在请求时，选模和对话继续使用上次成功的目录；成功刷新再替换', async () => {
     const { catalog, packages, request } = await setup()
     await catalog.sync()
-    const previous = catalog.status(null)
+    const previous = catalog.status()
     const models = catalog.models()
     const pending = Promise.withResolvers<Response>()
     request.mockClear().mockReturnValueOnce(pending.promise)
@@ -248,20 +279,20 @@ describe('Orca 套餐同步和实际出站', () => {
     await invoke()
     pending.resolve(new Response(null, { status: 503 }))
     await expect(work).rejects.toMatchObject({ code: 'ORCA_REQUEST_FAILED' })
-    expect(catalog.status(null)).toEqual({ ...previous, syncFailed: true })
+    expect(catalog.status()).toEqual({ ...previous, syncFailed: true })
     expect(catalog.models()).toEqual(models)
     await invoke()
     expect(request.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST', 'POST'])
     packages[0].pointsBalance = '123.456789'
     await catalog.sync()
-    expect(catalog.status(null)).toMatchObject({ pointsBalance: '123.456789', syncFailed: false })
+    expect(catalog.status()).toMatchObject({ pointsBalance: '123.456789', syncFailed: false })
   })
   it('重启仅恢复脱敏目录，损坏时不猜测端点也不主动补查，手动刷新可以恢复', async () => {
     const { catalog, request, open, file, getModels } = await setup()
     getModels.mockResolvedValueOnce(Response.json({ data: [{ ...chat, privateField: 'hidden' }, ...models] }))
     await catalog.sync()
     const options = catalog.models()
-    const { syncedAt } = catalog.status(null)
+    const { syncedAt } = catalog.status()
     await catalog.close()
     const saved = fs.readFileSync(file, 'utf8')
     expect(saved).not.toMatch(/hidden|untrusted|pointsBalance|0\.000000|capabilities|baseUrl|"a1"|"r1"/)
@@ -269,7 +300,7 @@ describe('Orca 套餐同步和实际出站', () => {
     request.mockClear()
     const restored = open().catalog
     restored.start()
-    expect(restored.status(null)).toMatchObject({ syncedAt, pointsBalance: null })
+    expect(restored.status()).toMatchObject({ syncedAt, pointsBalance: null })
     expect(restored.models()).toEqual(options)
     await restored.invoke(restored.lookup(options[0].modelId)!, body, new AbortController().signal)
     expect(request.mock.calls.map(([, init]) => init?.method)).toEqual(['POST'])
@@ -277,7 +308,7 @@ describe('Orca 套餐同步和实际出站', () => {
     fs.writeFileSync(file, '{')
     const damaged = open().catalog
     expect(damaged.models()).toEqual([])
-    expect(damaged.status(null)).toMatchObject({ authorization: 'authorized', syncedAt: null })
+    expect(damaged.status()).toMatchObject({ authorization: 'authorized', syncedAt: null })
     expect(request).toHaveBeenCalledTimes(1)
     await damaged.sync()
     expect(damaged.models()).toEqual(options)
@@ -303,7 +334,7 @@ describe('Orca 套餐同步和实际出站', () => {
     fs.writeFileSync(file, saved, { mode: 0o600 })
     request.mockClear()
     const next = open().catalog
-    expect(next.status(null)).toMatchObject({ packages: [], authorization: 'authorized', syncFailed: false })
+    expect(next.status()).toMatchObject({ packages: [], authorization: 'authorized', syncFailed: false })
     expect(next.models()).toEqual([])
     expect(request).not.toHaveBeenCalled()
   })

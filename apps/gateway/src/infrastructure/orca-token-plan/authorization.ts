@@ -4,6 +4,40 @@ import type { OrcaStatus } from '@keiko/protocol/gateway'
 import { ORCA, orcaError } from './config.js'
 import { type OrcaCredentials, validToken, type Grant, type Revocation } from './credentials.js'
 
+type DevicePollResult = { status: 'waiting' | 'slow_down' | 'accepted' | 'cancelled' | 'expired' | 'failed' }
+  | { status: 'retry'; retryAfterMs: number }
+
+function verificationUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  try {
+    const url = new URL(value)
+    if (url.protocol === 'https:' && url.origin === ORCA.origin && !url.username && !url.password) return url.href
+  } catch { /* 不转发未经验证的浏览器链接。 */ }
+}
+
+function retryAfterMs(response: Response): number {
+  const value = response.headers.get('retry-after')
+  if (!value) return 0
+  const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now()
+  return Number.isSafeInteger(delay) ? Math.max(0, delay) : 0
+}
+
+async function readGrant(response: Response, started: number, generation: string, previousRefresh?: string): Promise<Grant> {
+  const payload = await response.json()
+  const received = Date.now()
+  const expiresAt = started + payload.expires_in * 1000
+  if (!validToken(payload.access_token) || payload.token_type !== 'Bearer' || typeof payload.scope !== 'string' ||
+      !Number.isSafeInteger(payload.expires_in) || !Number.isSafeInteger(expiresAt) || expiresAt <= received ||
+      (payload.refresh_token !== undefined && !validToken(payload.refresh_token)) ||
+      (previousRefresh && (!payload.refresh_token || payload.refresh_token === previousRefresh))) throw new Error()
+  return {
+    access: payload.access_token, refresh: payload.refresh_token, expiresAt,
+    // 只在下次实际请求时提前续期，避免短期 Token 一签发就进入续期窗口。
+    refreshAt: expiresAt - Math.min(30_000, Math.floor((expiresAt - received) / 10)),
+    clientId: ORCA.clientId, generation, scopes: payload.scope.split(' '),
+  }
+}
+
 /** 切换账号时只把旧授权的撤销凭据留在重试队列。 */
 function retire(grant: Grant): Revocation {
   return {
@@ -17,6 +51,7 @@ export class OrcaAuthorization {
   private tail = Promise.resolve()
   private timer?: NodeJS.Timeout
   private revoking?: Promise<void>
+  private nextDeviceRequest = 0
   private readonly stopped = new AbortController()
 
   constructor(private readonly store: OrcaCredentials, private readonly request: typeof fetch = keikoFetch) {}
@@ -68,52 +103,86 @@ export class OrcaAuthorization {
     return { authorization: this.generation ? 'authorized' : active ? 'reauthorize' : 'disconnected', pendingRevocations: pending.length }
   }
 
-  /** 公开客户端的所有认证请求一律只交表单，不跟随重定向，不接受外部 URL。 */
-  private post(endpoint: 'token' | 'revoke', fields: Record<string, string>): Promise<Response> {
+  /** 公开客户端只向固定端点提交表单，不发送密钥、Cookie 或 Basic 认证，也不跟随重定向。 */
+  private post(endpoint: 'device_authorization' | 'token' | 'revoke', fields: Record<string, string>, clientId: string = ORCA.clientId): Promise<Response> {
     return this.request(`${ORCA.issuer}/oauth2/${endpoint}`, {
-      method: 'POST', body: new URLSearchParams(fields), redirect: 'error', credentials: 'omit',
+      method: 'POST', body: new URLSearchParams({ ...fields, client_id: clientId }), redirect: 'error', credentials: 'omit',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       signal: AbortSignal.any([this.stopped.signal, AbortSignal.timeout(15_000)]),
     })
   }
 
-  private async token(fields: Record<string, string>, generation: string): Promise<Grant> {
+  /** 设备码只留在 Gateway 内存。验证页限 Orca 官方 HTTPS 地址，缺省轮询间隔为 5 秒。 */
+  async requestDeviceAuthorization() {
+    const started = Date.now()
+    if (started < this.nextDeviceRequest) throw orcaError('ORCA_RATE_LIMITED')
+    const response = await this.post('device_authorization', { scope: ORCA.scopes.join(' ') })
+      .catch(() => { throw orcaError('ORCA_AUTH_FAILED') })
+    if (response.status !== 200) {
+      if (response.status === 429) this.nextDeviceRequest = Date.now() + retryAfterMs(response)
+      await response.body?.cancel().catch(() => undefined)
+      throw orcaError(response.status === 429 ? 'ORCA_RATE_LIMITED' : 'ORCA_AUTH_FAILED')
+    }
+    try {
+      const payload = await response.json()
+      const { device_code: deviceCode, user_code: userCode, expires_in: ttl, interval = 5 } = payload
+      const verificationUri = verificationUrl(payload.verification_uri)
+      const verificationUriComplete = verificationUrl(payload.verification_uri_complete)
+      if (!validToken(deviceCode) || typeof userCode !== 'string' || !/^[A-Z]{4}-[A-Z]{4}$/.test(userCode) || !verificationUri ||
+          !Number.isSafeInteger(ttl) || !Number.isSafeInteger(interval) || interval < 1) throw new Error()
+      const expiresAt = started + ttl * 1000
+      const intervalMs = interval * 1000
+      if (!Number.isFinite(new Date(expiresAt).getTime()) || expiresAt <= Date.now() || !Number.isSafeInteger(intervalMs)) throw new Error()
+      return { deviceCode, userCode, verificationUri, verificationUriComplete, expiresAt, intervalMs }
+    } catch { throw orcaError('ORCA_AUTH_FAILED') }
+  }
+
+  /** 单次设备轮询不占用续期锁；仅明确的等待或暂时拒绝才可重试，不重放结果未知的设备码。 */
+  async pollDeviceGrant(deviceCode: string, current: () => boolean, committed: () => void): Promise<DevicePollResult> {
+    const started = Date.now()
+    let grant: Grant
+    try {
+      const response = await this.post('token', { grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code: deviceCode })
+      if (response.status === 400) {
+        const payload = await response.json()
+        switch (payload?.error) {
+          case 'authorization_pending': return { status: 'waiting' }
+          case 'slow_down': return { status: 'slow_down' }
+          case 'access_denied': return { status: 'cancelled' }
+          case 'expired_token': return { status: 'expired' }
+          default: return { status: 'failed' }
+        }
+      }
+      if (response.status !== 200) {
+        await response.body?.cancel()
+        return response.status === 429 || response.status === 500 || response.status === 503
+          ? { status: 'retry', retryAfterMs: retryAfterMs(response) } : { status: 'failed' }
+      }
+      grant = await readGrant(response, started, randomBytes(16).toString('hex'))
+    } catch { return { status: 'failed' } }
+    return this.serialize<DevicePollResult>(async () => {
+      if (!current() || grant.expiresAt <= Date.now() || !ORCA.scopes.every((scope) => grant.scopes.includes(scope))) {
+        const state = this.store.read()
+        this.store.save({ ...state, pending: [...state.pending, retire(grant)] })
+        this.schedule()
+        return { status: 'failed' }
+      }
+      this.replace(grant)
+      committed()
+      return { status: 'accepted' }
+    })
+  }
+
+  private async refreshToken(refreshToken: string, generation: string): Promise<Grant> {
     const started = Date.now()
     try {
-      const response = await this.post('token', { ...fields, client_id: ORCA.clientId })
+      const response = await this.post('token', { grant_type: 'refresh_token', refresh_token: refreshToken })
       if (response.status !== 200) {
         await response.body?.cancel()
         throw new Error()
       }
-      const payload = await response.json()
-      const expiresAt = started + payload.expires_in * 1000
-      const received = Date.now()
-      if (!validToken(payload.access_token) || payload.token_type !== 'Bearer' || typeof payload.scope !== 'string' ||
-          !Number.isSafeInteger(payload.expires_in) || !Number.isSafeInteger(expiresAt) || expiresAt <= received ||
-          (payload.refresh_token !== undefined && !validToken(payload.refresh_token)) ||
-          (fields.refresh_token && (!payload.refresh_token || payload.refresh_token === fields.refresh_token))) throw new Error()
-      return {
-        access: payload.access_token, refresh: payload.refresh_token, expiresAt,
-        // 只在下次实际请求时提前续期，避免短期 Token 一签发就进入续期窗口。
-        refreshAt: expiresAt - Math.min(30_000, Math.floor((expiresAt - received) / 10)),
-        clientId: ORCA.clientId, generation, scopes: payload.scope.split(' '),
-      }
-    } catch { throw orcaError(fields.refresh_token ? 'ORCA_AUTH_REQUIRED' : 'ORCA_AUTH_FAILED') }
-  }
-
-  /** 新凭据验证前不触碰原授权；过期或被取消的迟到结果只能撤销。 */
-  exchange(code: string, verifier: string, current: () => boolean): Promise<void> {
-    return this.serialize(async () => {
-      if (!current()) throw orcaError('ORCA_FLOW_INVALID')
-      const grant = await this.token({ grant_type: 'authorization_code', code, code_verifier: verifier }, randomBytes(16).toString('hex'))
-      const state = this.store.read()
-      if (!current() || !ORCA.scopes.every((scope) => grant.scopes.includes(scope))) {
-        this.store.save({ ...state, pending: [...state.pending, retire(grant)] })
-        this.schedule()
-        throw orcaError('ORCA_AUTH_FAILED')
-      }
-      this.replace(grant)
-    })
+      return await readGrant(response, started, generation, refreshToken)
+    } catch { throw orcaError('ORCA_AUTH_REQUIRED') }
   }
 
   disconnect(): Promise<void> {
@@ -139,7 +208,7 @@ export class OrcaAuthorization {
       try {
         this.store.save({ ...this.store.read(), active: { ...grant, unsafe: true } })
         if (!grant.refresh) throw orcaError('ORCA_AUTH_REQUIRED')
-        const rotated = await this.token({ grant_type: 'refresh_token', refresh_token: grant.refresh }, generation)
+        const rotated = await this.refreshToken(grant.refresh, generation)
         this.store.save({ ...this.store.read(), active: rotated })
         if (!ORCA.scopes.every((required) => rotated.scopes.includes(required))) throw orcaError('ORCA_PERMISSION_DENIED')
         return rotated.access
@@ -189,7 +258,7 @@ export class OrcaAuthorization {
     let done = false
     let delay = Math.min(3_600_000, 5000 * 2 ** Math.min(item.attempts, 10))
     try {
-      const response = await this.post('revoke', { client_id: item.clientId, token: item.token, token_type_hint: item.hint })
+      const response = await this.post('revoke', { token: item.token, token_type_hint: item.hint }, item.clientId)
       done = response.status === 200
       const retry = response.headers.get('retry-after')
       if (retry) {

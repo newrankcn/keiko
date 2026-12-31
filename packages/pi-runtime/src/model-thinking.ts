@@ -24,21 +24,23 @@ export function findOfficialGeminiCompat(modelId: string, baseUrl: string): Mode
   return model?.compat
 }
 
-/** 套餐不手工配置能力；只信任 Pi 原厂对话目录中精确匹配的协议和完整 ID，不按别名后缀猜测。 */
-export function getOrcaModelDefaults(api: ModelProviderApi, id: string): ModelThinkingDefaults & { capabilities: ModelCapability[] } {
+/** 仅按完整 ID 和协议补充 Orca 模型未声明的能力与序列化参数；可选推理档位只由 Orca 决定。 */
+export function getOrcaModelDefaults(api: ModelProviderApi, id: string): Pick<ModelThinkingDefaults, 'thinkingMode' | 'maxOutputTokens'> & { capabilities: ModelCapability[] } {
   const native = api === 'openai-chat-completions' ? 'openai-completions' : api
   const model = catalog.find((item) => item.api === native && item.id === id &&
     ['openai', 'anthropic', 'google', 'deepseek'].includes(item.provider))
   const capabilities: ModelCapability[] = []
-  if (!model) return { capabilities, recognized: false, thinkingLevels: [], defaultThinkingLevel: 'off' as const }
-  const defaults = getPiThinkingDefaults(api, id, model.baseUrl)
+  if (!model) return { capabilities }
   if (model.input.includes('image')) capabilities.push('vision')
-  if (defaults.thinkingLevels.some((level) => level !== 'off')) capabilities.push('reasoning')
   // 原厂声明工具 schema 能力的模型才启用工具；其它模型仍可纯文本对话。
   const compat = model.compat
   if (compat && (('supportsStrictMode' in compat && compat.supportsStrictMode !== undefined) ||
       ('supportsStrictTools' in compat && compat.supportsStrictTools === true))) capabilities.push('tools')
-  return { ...defaults, capabilities }
+  return {
+    capabilities,
+    thinkingMode: model.reasoning && hasApi(model, 'anthropic-messages') ? model.compat?.forceAdaptiveThinking ? 'adaptive' : 'budget' : undefined,
+    maxOutputTokens: isValidMaxOutputTokens(model.maxTokens) ? model.maxTokens : undefined,
+  }
 }
 
 /** 返回模型表单的可填充思考与输出上限设置，未知模型不猜测支持等级、模式或输出上限。 */
