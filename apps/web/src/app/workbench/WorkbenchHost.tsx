@@ -1728,6 +1728,12 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     <InternalRegion slot="overlay" id="project" fallback={ProjectManager} props={{
       open: projectManagerOpen, onOpenChange: setProjectManagerOpen, initialProject: projectToEdit, initialAction: projectAction,
       agents, sessions, runStatuses: visibleSessionRunStatuses, DirectoryPicker: SystemDirectoryPicker,
+      onCloseAutoFocus: isNarrow ? (event: Event) => {
+        const button = leftSidebarButtonRef.current
+        if (!button?.isConnected) return
+        event.preventDefault()
+        button.focus({ preventScroll: true })
+      } : undefined,
       onSaved: (project) => setProjects([project, ...appStore.getState().projects.filter((item) => item.id !== project.id)]),
       onDeleted: handleProjectDeleted,
     }} />

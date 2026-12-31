@@ -6,7 +6,7 @@ import { UserAvatar, getPrincipalDisplayMeta } from '../auth/UserAvatar.js'
 import { LEFT_SIDEBAR_DEFAULT_WIDTH } from '../../models/layout/sidebar-width.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { ScrollArea } from '../../ui/scroll-area.js'
-import { Sheet, SheetContent, SheetDescription, SheetTitle } from '../../ui/sheet.js'
+import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from '../../ui/sheet.js'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -58,27 +58,35 @@ export function LeftSidebar({
         {!narrow && resizeHandle}
         {/* macOS 桌面端预留与顶栏等高的交通灯安全区与窗口拖拽区，普通浏览器与 Windows 下隐藏。 */}
         <div className={`desktop-mac-sidebar-drag shrink-0 ${narrow ? '' : 'desktop-drag-region'}`} aria-hidden="true" />
-        {/* 1. 顶部搜索框 */}
+        {/* 1. 顶部搜索框；窄屏抽屉内将关闭按钮放在搜索框右侧同行，避免悬浮按钮与输入及清空键重叠。 */}
         <div className="desktop-mac-sidebar-search shrink-0 px-3 pb-3 pt-3">
-          <div className="group relative flex items-center">
-            <Search aria-hidden="true" className="pointer-events-none absolute left-3 size-4 text-muted-foreground group-focus-within:text-workbench-accent" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder="搜索"
-              aria-label="搜索项目与会话"
-              className="h-9 w-full rounded-xl border border-border bg-card/80 pl-9 pr-8 text-[13px] text-foreground transition-[border-color,background-color,box-shadow] duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] placeholder:text-muted-foreground focus:border-workbench-accent focus:bg-card focus:ring-2 focus:ring-workbench-accent/15 focus:outline-none motion-reduce:transition-none"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                aria-label="清除搜索"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-2 inline-flex size-6 cursor-pointer items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-workbench-accent"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+          <div className="flex items-center gap-2">
+            <div className="group relative flex min-w-0 flex-1 items-center">
+              <Search aria-hidden="true" className="pointer-events-none absolute left-3 size-4 text-muted-foreground group-focus-within:text-foreground" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(event) => setSearchQuery(event.target.value)}
+                placeholder="搜索"
+                aria-label="搜索项目与会话"
+                className="h-9 w-full rounded-xl border border-border bg-card/80 pl-9 pr-8 text-[13px] text-foreground transition-[border-color,background-color,box-shadow] duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] placeholder:text-muted-foreground focus:border-ring/55 focus:bg-card focus:ring-2 focus:ring-ring/15 focus:outline-none motion-reduce:transition-none"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="清除搜索"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2 inline-flex size-6 cursor-pointer items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring/40"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            {narrow && (
+              <SheetClose className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-[scale,background-color,color] duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] hover:bg-accent hover:text-foreground motion-safe:active:scale-95 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30">
+                <X className="h-4 w-4" aria-hidden="true" />
+                <span className="sr-only">关闭抽屉</span>
+              </SheetClose>
             )}
           </div>
         </div>
@@ -96,7 +104,7 @@ export function LeftSidebar({
                   <button
                     type="button"
                     aria-label="当前账号"
-                    className="workbench-nav-row flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-xl px-1.5 py-1 text-left hover:bg-accent/70 focus-visible:outline-2 focus-visible:outline-workbench-accent"
+                    className="workbench-nav-row flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-xl px-1.5 py-1 text-left hover:bg-accent/70 focus-visible:outline-2 focus-visible:outline-ring/40"
                   >
                     <UserAvatar principal={principal} size="md" />
                     <div className="min-w-0 flex-1">
@@ -180,7 +188,7 @@ export function LeftSidebar({
       </nav>
   )
   return narrow ? <Sheet open={open} onOpenChange={onOpenChange}>
-    <SheetContent side="left" onCloseAutoFocus={onCloseAutoFocus} className="w-[min(280px,100vw)] p-0">
+    <SheetContent side="left" hideCloseButton onCloseAutoFocus={onCloseAutoFocus} className="w-[min(280px,100vw)] p-0">
       <SheetTitle className="sr-only">侧栏导航</SheetTitle>
       <SheetDescription className="sr-only">浏览项目和会话</SheetDescription>
       {content}

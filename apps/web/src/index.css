@@ -35,7 +35,6 @@
     /* 2. 语义与表面扩展 Token */
     --primary-muted: #EEF1F6;
     --brand-accent: #0EA5B7;
-    --workbench-accent: color-mix(in srgb, var(--brand-accent) 72%, var(--foreground));
     --success: #0F8A5F;
     --success-muted: #E9F7F1;
     --warning: #B86E00;
@@ -141,7 +140,6 @@
 
   --color-primary-muted: var(--primary-muted);
   --color-brand-accent: var(--brand-accent);
-  --color-workbench-accent: var(--workbench-accent);
   --color-success: var(--success);
   --color-success-muted: var(--success-muted);
   --color-warning: var(--warning);
@@ -166,6 +164,7 @@
   --animate-run-dot-bounce: keiko-dot-wave 1.15s var(--ease-keiko-out) infinite;
   --animate-keiko-overlay-in: keiko-overlay-in var(--duration-keiko-normal) var(--ease-keiko-out) forwards;
   --animate-keiko-overlay-out: keiko-overlay-out var(--duration-keiko-normal) ease-in forwards;
+  --animate-keiko-dialog-overlay-out: keiko-overlay-out var(--duration-keiko-fast) ease-in forwards;
   --animate-keiko-dialog-in: keiko-dialog-in var(--duration-keiko-normal) var(--ease-keiko-out) forwards;
   --animate-keiko-dialog-out: keiko-dialog-out var(--duration-keiko-fast) ease-in forwards;
   --animate-keiko-popover-in: keiko-popover-in var(--duration-keiko-fast) var(--ease-keiko-out) forwards;
@@ -355,8 +354,15 @@
 /* 当前会话和草稿入口共用侧栏选中样式；排序提示仍由行的 box-shadow 绘制。 */
 .workbench-nav-current {
   position: relative;
-  background-color: color-mix(in srgb, var(--workbench-accent) 11%, var(--sidebar));
+  background-color: var(--card);
+  outline: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  outline-offset: -1px;
   color: var(--foreground);
+}
+
+.dark .workbench-nav-current {
+  background-color: var(--accent);
+  outline-color: var(--border);
 }
 
 .workbench-nav-current::before {
@@ -365,14 +371,14 @@
   inset-inline-start: 0;
   width: 3px;
   border-radius: 999px;
-  background-color: var(--workbench-accent);
+  background-color: var(--primary);
   pointer-events: none;
   content: '';
 }
 
 .conversation-welcome-mark {
-  background: linear-gradient(150deg, var(--card) 20%, color-mix(in srgb, var(--workbench-accent) 13%, var(--card)));
-  box-shadow: var(--shadow-keiko-sm), 0 0 0 7px color-mix(in srgb, var(--workbench-accent) 6%, transparent);
+  background: linear-gradient(150deg, var(--card) 20%, color-mix(in srgb, var(--foreground) 5%, var(--card)));
+  box-shadow: var(--shadow-keiko-sm), 0 0 0 6px color-mix(in srgb, var(--foreground) 4%, transparent);
 }
 
 /* 仅覆盖任务完成提示的 Sonner 插槽，其他 Toast 沿用原有样式。 */

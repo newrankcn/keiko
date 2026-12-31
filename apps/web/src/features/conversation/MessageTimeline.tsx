@@ -235,7 +235,7 @@ export const MessageTimeline = memo(function MessageTimeline({ sessionId, draftK
               </div>
             )}
             {!isLoading && isEmpty && <div className="flex flex-1 flex-col items-center justify-center gap-5 px-4 py-8 text-center motion-safe:animate-keiko-reveal">
-              <div className="conversation-welcome-mark flex size-16 shrink-0 items-center justify-center rounded-[22px] border border-workbench-accent/20 text-workbench-accent">
+              <div className="conversation-welcome-mark flex size-16 shrink-0 items-center justify-center rounded-[22px] border border-border-strong/70 text-foreground">
                 <KeikoLogo size={32} variant="mark" />
               </div>
               <div className="max-w-full space-y-1.5">

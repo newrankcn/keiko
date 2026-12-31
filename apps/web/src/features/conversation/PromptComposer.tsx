@@ -20,6 +20,7 @@ import {
   FolderOpen,
   GitBranch,
   Laptop,
+  ListPlus,
   Loader2,
   Square,
 } from 'lucide-react'
@@ -35,6 +36,13 @@ import { PromptAddMenu } from './PromptAddMenu.js'
 import { LocalMessageAttachments } from './MessageAttachments.js'
 import { Badge } from '../../ui/badge.js'
 import { Button } from '../../ui/button.js'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from '../../ui/dropdown-menu.js'
 import { PromptEditor, type PromptEditorHandle } from './PromptEditor.js'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../ui/tooltip.js'
 
@@ -393,24 +401,8 @@ export function PromptComposer({
   const gitBranchLabel = formatGitStatusLabel(primaryGitPath, gitStatus, isGatewayHealthy && Boolean(currentAgent))
   const hasMultipleWorkspaceRoots = effectiveWorkspaceRoots.length > 1
   const [branchMenuOpen, setBranchMenuOpen] = useState(false)
-  const branchMenuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => { setBranchMenuOpen(false) }, [draftKey, gitRootPathsKey])
-  useEffect(() => {
-    if (!branchMenuOpen) return
-    const handlePointerDown = (event: PointerEvent) => {
-      if (!branchMenuRef.current?.contains(event.target as Node)) setBranchMenuOpen(false)
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setBranchMenuOpen(false)
-    }
-    document.addEventListener('pointerdown', handlePointerDown)
-    document.addEventListener('keydown', handleKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown)
-      document.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [branchMenuOpen])
 
   const selectedProject = workDirectory ? projects.find((item) => item.directory === workDirectory) : undefined
   const currentDirectoryLabel = selectedProject?.name ?? formatDirectoryBasename(workDirectory) ??
@@ -449,7 +441,7 @@ export function PromptComposer({
       <div className="max-w-[780px] mx-auto w-full">
         {queueContent}
         {/* 圆角输入主卡片 */}
-        <div className="@container/prompt-composer relative rounded-[20px] border border-input bg-card shadow-[var(--shadow-keiko-md)] transition-[border-color,box-shadow] duration-[var(--duration-keiko-normal)] ease-[var(--ease-keiko-out)] focus-within:border-workbench-accent focus-within:ring-2 focus-within:ring-workbench-accent/15 motion-reduce:transition-none">
+        <div className="@container/prompt-composer relative rounded-[20px] border border-input bg-card shadow-[var(--shadow-keiko-md)] transition-[border-color,box-shadow] duration-[var(--duration-keiko-normal)] ease-[var(--ease-keiko-out)] focus-within:border-ring/55 focus-within:ring-2 focus-within:ring-ring/15 motion-reduce:transition-none">
           {hasQuestion && <div className="border-b border-border">{questionContent}</div>}
           <>
             {sessionMode === 'plan' && <div role="status" className="flex items-center justify-between gap-3 border-b border-border px-4 py-2 text-xs text-muted-foreground">
@@ -545,13 +537,13 @@ export function PromptComposer({
                 onSelectThinkingLevel={(level) => { void onSelectThinkingLevel?.(level) }}
               />
               {canSyncReply && replyControl}
-              {/* 圆形发送或停止按钮 */}
+              {/* 圆形发送、排队发送或停止按钮：运行中由中止承担实心主按钮，排队发送改用描边与独立队列图标区分。 */}
               {(isRunning || hasQuestion) && onCancelRun && (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button
                       type="button"
-                      variant={hasQuestion ? 'destructive' : 'outline'}
+                      variant={hasQuestion ? 'destructive' : 'default'}
                       size="icon-lg"
                       aria-label="中止任务"
                       onClick={onCancelRun}
@@ -567,15 +559,22 @@ export function PromptComposer({
                   <TooltipTrigger asChild>
                     <Button
                       type="button"
+                      variant={isRunning ? 'outline' : 'default'}
                       size="icon-lg"
                       aria-label={isRunning ? '排队发送' : '发送消息'}
                       aria-busy={submitting}
                       onClick={() => void handleSubmit()}
                       disabled={(!input.trim() && !attachments.length && !references.length) || blocked || disabled || isSyncing || submitting}
-                      className="shrink-0 bg-workbench-accent hover:bg-workbench-accent/90 active:bg-workbench-accent/95 focus-visible:ring-workbench-accent/60 disabled:pointer-events-auto disabled:cursor-default disabled:bg-secondary disabled:text-muted-foreground disabled:opacity-100 disabled:shadow-none"
+                      className={`shrink-0 disabled:pointer-events-auto disabled:cursor-default ${
+                        isRunning
+                          ? 'disabled:opacity-45'
+                          : 'disabled:bg-secondary disabled:text-muted-foreground disabled:opacity-100 disabled:shadow-none'
+                      }`}
                     >
                       {submitting ? (
                         <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
+                      ) : isRunning ? (
+                        <ListPlus aria-hidden="true" className="size-4 stroke-[2]" />
                       ) : (
                         <ArrowUp aria-hidden="true" className="size-4 stroke-[2.25]" />
                       )}
@@ -661,71 +660,64 @@ export function PromptComposer({
 
             {/* 当前工作目录（或多文件夹项目）的只读 Git 分支状态 */}
             {hasMultipleWorkspaceRoots ? (
-              <div ref={branchMenuRef} className="relative min-w-0">
-                <button
-                  type="button"
-                  aria-expanded={branchMenuOpen}
-                  aria-haspopup="menu"
-                  title={`${gitBranchLabel}（共 ${effectiveWorkspaceRoots.length} 个项目文件夹，点击查看全部分支）`}
-                  aria-label={`Git 分支：${gitBranchLabel}，共 ${effectiveWorkspaceRoots.length} 个项目文件夹`}
-                  onClick={() => setBranchMenuOpen((open) => !open)}
-                  className="inline-flex h-7 max-w-[240px] min-w-0 items-center gap-1.5 rounded-lg px-2 text-muted-foreground transition-colors hover:bg-secondary/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
-                >
-                  <GitBranch className="h-4 w-4 shrink-0" />
-                  <span className="truncate">{gitBranchLabel}</span>
-                  <Badge variant="default" className="shrink-0 px-1.5 py-0 font-mono text-[10px] tabular-nums">
-                    +{effectiveWorkspaceRoots.length - 1}
-                  </Badge>
-                  <ChevronDown aria-hidden="true" className={`size-3 shrink-0 transition-transform duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] ${branchMenuOpen ? 'rotate-180' : ''}`} />
-                </button>
-                {branchMenuOpen && (
-                  <div
-                    role="menu"
-                    aria-label="项目文件夹 Git 分支列表"
-                    className="absolute bottom-9 left-0 z-30 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-[var(--shadow-keiko-float)] [transform-origin:bottom_left] motion-safe:animate-keiko-popover-in"
+              <DropdownMenu open={branchMenuOpen} onOpenChange={setBranchMenuOpen}>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    title={`${gitBranchLabel}（共 ${effectiveWorkspaceRoots.length} 个项目文件夹，点击查看全部分支）`}
+                    aria-label={`Git 分支：${gitBranchLabel}，共 ${effectiveWorkspaceRoots.length} 个项目文件夹`}
+                    className="inline-flex h-7 max-w-[240px] min-w-0 items-center gap-1.5 rounded-lg px-2 text-muted-foreground transition-colors hover:bg-secondary/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
                   >
-                    <div className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] text-muted-foreground">
-                      <span className="font-medium text-foreground">项目文件夹分支</span>
-                      {onFocusGitRoot && <span>点击查看变更</span>}
-                    </div>
-                    <div className="max-h-64 space-y-0.5 overflow-y-auto">
-                      {effectiveWorkspaceRoots.map((root) => {
-                        const status = gitStatuses?.[root.path] ?? null
-                        const statusText = formatGitStatusLabel(root.path, status, isGatewayHealthy && Boolean(currentAgent))
-                        const isRepo = status?.status === 'branch' || status?.status === 'detached'
-                        const label = root.qualifier ?? root.label
-                        return (
-                          <button
-                            key={root.path}
-                            type="button"
-                            role="menuitem"
-                            title={`${root.path} · ${statusText}`}
-                            onClick={() => {
-                              setBranchMenuOpen(false)
-                              onFocusGitRoot?.(root.path)
-                            }}
-                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent/70 focus-visible:bg-accent/70 focus-visible:outline-none"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                <span
-                                  aria-hidden="true"
-                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${isRepo ? 'bg-primary' : 'bg-muted-foreground/50'}`}
-                                />
-                                <span className="truncate text-[12px] font-medium text-foreground">{label}</span>
-                                {root.badge && (
-                                  <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px]">{root.badge}</Badge>
-                                )}
-                              </div>
-                              <div className="truncate pl-3 font-mono text-[11px] text-muted-foreground">{statusText}</div>
+                    <GitBranch className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{gitBranchLabel}</span>
+                    <Badge variant="default" className="shrink-0 px-1.5 py-0 font-mono text-[10px] tabular-nums">
+                      +{effectiveWorkspaceRoots.length - 1}
+                    </Badge>
+                    <ChevronDown aria-hidden="true" className={`size-3 shrink-0 transition-transform duration-[var(--duration-keiko-fast)] ease-[var(--ease-keiko-out)] motion-reduce:transition-none ${branchMenuOpen ? 'rotate-180' : ''}`} />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  side="top"
+                  align="start"
+                  aria-label="项目文件夹 Git 分支列表"
+                  className="w-72 max-w-[calc(100vw-2rem)] p-2"
+                >
+                  <DropdownMenuLabel className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] font-normal text-muted-foreground">
+                    <span className="font-medium text-foreground">项目文件夹分支</span>
+                    {onFocusGitRoot && <span>点击查看变更</span>}
+                  </DropdownMenuLabel>
+                  <div className="max-h-64 space-y-0.5 overflow-y-auto">
+                    {effectiveWorkspaceRoots.map((root) => {
+                      const status = gitStatuses?.[root.path] ?? null
+                      const statusText = formatGitStatusLabel(root.path, status, isGatewayHealthy && Boolean(currentAgent))
+                      const isRepo = status?.status === 'branch' || status?.status === 'detached'
+                      const label = root.qualifier ?? root.label
+                      return (
+                        <DropdownMenuItem
+                          key={root.path}
+                          title={`${root.path} · ${statusText}`}
+                          onSelect={() => onFocusGitRoot?.(root.path)}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                aria-hidden="true"
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${isRepo ? 'bg-primary' : 'bg-muted-foreground/50'}`}
+                              />
+                              <span className="truncate text-[12px] font-medium text-foreground">{label}</span>
+                              {root.badge && (
+                                <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px]">{root.badge}</Badge>
+                              )}
                             </div>
-                          </button>
-                        )
-                      })}
-                    </div>
+                            <div className="truncate pl-3 font-mono text-[11px] text-muted-foreground">{statusText}</div>
+                          </div>
+                        </DropdownMenuItem>
+                      )
+                    })}
                   </div>
-                )}
-              </div>
+                </DropdownMenuContent>
+              </DropdownMenu>
             ) : (
               <div
                 className="inline-flex h-7 min-w-0 max-w-[200px] items-center gap-1.5 px-1 text-muted-foreground"
