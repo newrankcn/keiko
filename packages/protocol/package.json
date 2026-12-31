@@ -46,6 +46,10 @@
       "types": "./dist/ports/index.d.ts",
       "import": "./dist/ports/index.js"
     },
+    "./desktop-update": {
+      "types": "./dist/desktop-update.d.ts",
+      "import": "./dist/desktop-update.js"
+    },
     "./gateway": {
       "types": "./dist/gateway/index.d.ts",
       "import": "./dist/gateway/index.js"

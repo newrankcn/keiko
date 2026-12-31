@@ -72,13 +72,12 @@ export class DesktopTrayManager {
     const prefs = this.settings.getPreferences()
     const isReady = snapshot.phase === 'ready'
 
-    const updateLabel = updateState.status === 'downloaded'
-      ? `重启并安装 v${updateState.latestVersion ?? ''}`
-      : updateState.status === 'available'
-        ? `发现新版本 v${updateState.latestVersion ?? ''}`
-        : updateState.status === 'checking'
-          ? '正在检查更新…'
-          : '检查更新'
+    const updateBusy = updateState.status === 'checking' || updateState.status === 'downloading' || updateState.status === 'installing'
+    const updateLabel = updateState.status === 'installing' ? '正在准备安装…'
+      : updateState.status === 'downloaded' ? `重启安装 v${updateState.latestVersion ?? ''}`
+        : updateState.status === 'downloading' ? `正在下载更新（${updateState.progressPercent ?? 0}%）`
+          : updateState.status === 'available' ? `${updateState.installMode === 'manual' ? '前往下载' : '下载更新'} v${updateState.latestVersion ?? ''}`
+            : updateState.status === 'checking' ? '正在检查更新…' : '检查更新'
 
     const notificationCount = this.notificationSummary.totalCount
     const notificationLabel = this.notificationSummary.attentionCount > 0
@@ -119,18 +118,23 @@ export class DesktopTrayManager {
       { type: 'separator' },
       {
         label: updateLabel,
-        enabled: updateState.status !== 'checking' && updateState.status !== 'downloading',
+        enabled: !updateBusy && this.runtimeEnv.isPackaged,
         click: () => {
           if (updateState.status === 'downloaded') {
             void this.updater.quitAndInstall()
           } else if (updateState.status === 'available') {
-            if (updateState.signingMode === 'signed') void this.updater.downloadUpdate()
-            else void this.updater.openDownloadPage()
+            void this.updater.downloadUpdate()
           } else {
             void this.updater.checkForUpdates()
           }
         },
       },
+      ...(updateState.error && !updateBusy ? [
+        { label: updateState.error.split('\n')[0]?.slice(0, 90) ?? '桌面更新失败', enabled: false },
+        ...(updateState.status === 'available' && updateState.installMode === 'manual' ? [] : [{
+          label: '手动下载安装包', click: () => { void this.updater.openDownloadPage() },
+        }]),
+      ] : []),
       {
         label: '开机自动启动',
         type: 'checkbox',

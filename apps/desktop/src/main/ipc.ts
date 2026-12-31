@@ -140,7 +140,13 @@ export function registerDesktopIpc(deps: DesktopIpcDependencies): void {
     'keiko:window:update-preferences',
     { allowGateway: true, allowShell: true },
     (patch: KeikoDesktopPreferencesPatch) => {
-      const updated = deps.settings.updatePreferences(patch ?? {})
+      // 更新源和通道只经更新器变更，避免绕过它的候选废弃与互斥规则。
+      const { updateChannel, updateSource, ...windowPreferences } = patch ?? {}
+      if (updateChannel !== undefined || updateSource !== undefined) {
+        deps.updater.setFeedConfig({ channel: updateChannel, source: updateSource })
+      }
+      const updated = Object.keys(windowPreferences).length
+        ? deps.settings.updatePreferences(windowPreferences) : deps.settings.getPreferences()
       deps.onPreferencesUpdated(updated)
       return updated
     },

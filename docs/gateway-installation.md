@@ -92,14 +92,14 @@ keiko uninstall --scope system --json
 
 卸载结果、日志及恢复包装器位于原账号缓存目录的 `service-uninstall/runtime/update-runner/<operationId>/`。失败保留独立运行环境，按返回的 `resume` 命令恢复；部分清理后的恢复仍使用原固定文件清单，不扩大删除范围。成功后包装器清理临时运行环境，保留诊断记录。用户数据、配置、Token、外部工作目录、系统 Node 及外部工具均不删除；未知文件、被修改的命令和仍被进程引用的程序会阻止清理。普通 npm 仍需先注销服务，再用 npm 移除包；旧安装不由该命令接管。
 
-## 桌面应用（源码已接，尚未运行验收）
+## 桌面应用
 
 ### 桌面安装包下载与首次启动
 
 桌面应用提供 macOS 与 Windows 原生安装包（内含随附服务与运行时，无需预装 Node.js 或 .NET；Linux 请使用上方 CLI/服务安装方式）：
 
 - **国际源（GitHub Releases）**：在 [GitHub Releases](https://github.com/newrankcn/keiko/releases) 选择目标版本并下载对应安装包。
-- **国内镜像源（阿里云 OSS）**：按 `https://niop-github-obj.newrank.cn/keiko/releases/<target>/<version>/<filename>` 下载；对应平台当前最新稳定版本号可从 `https://niop-github-obj.newrank.cn/keiko/releases/<target>/channels/stable.json` 的 `desktop.appVersion` 字段读取。
+- **国内镜像源（阿里云 OSS）**：已同步的桌面版本可按 `https://niop-github-obj.newrank.cn/keiko/desktop/<version>/<filename>` 下载。桌面渠道与 CLI／服务渠道独立。
 
 | 平台 | `<target>` | 安装包文件名（`<filename>`） |
 | --- | --- | --- |
@@ -107,24 +107,18 @@ keiko uninstall --scope system --json
 | Windows（x64） | `win32-x64` | `Keiko-<version>-win32-x64-setup.exe` |
 | Windows（ARM64） | `win32-arm64` | `Keiko-<version>-win32-arm64-setup.exe` |
 
-安装与未签名首次启动放行说明：
+- **macOS**：打开 `.dmg`，将 `Keiko.app` 拖入「应用程序（Applications）」后启动，不从 DMG 直接运行。
+- **Windows**：打开 `-setup.exe`，选择当前用户安装，默认保留原有数据。
 
-- **macOS**：双击 `.dmg` 并将 `Keiko.app` 拖入「应用程序（Applications）」后启动。当前预构建包为未签名（unsigned）构建，如首次启动被系统 Gatekeeper 拦截，可前往 **系统设置 → 隐私与安全性** 点击「仍要打开」，或在终端执行 `xattr -dr com.apple.quarantine /Applications/Keiko.app` 后重新打开。
-- **Windows**：双击运行 `-setup.exe` 完成当前用户安装。如触发 Windows SmartScreen 提示，点击「更多信息 → 仍要运行」继续安装。
+未配置正式系统证书时，macOS Gatekeeper 和 Windows SmartScreen 仍可能提示；请确认安装包来自官方发布源并遵照系统提示。应用内验签不改变系统安全限制。
 
-### 运行机制与更新事务
+### 运行机制与应用更新
 
-桌面由独立 `pnpm release:desktop --target <目标>` 消费已完成的固定服务包构建，应用版本读取代码清单，见[独立桌面打包](./build-and-release.md#独立桌面打包)。macOS 载体为 DMG 内的 Keiko.app，复制到 Applications 后打开；Windows 为当前用户 EXE 安装器，程序和快捷方式不要求终端、外部 Node 或 .NET。缺少正式签名身份的产物明确为 unsigned，不能据此宣称已具备正式分发体验。
+Electron 桌面随附固定 Gateway 与运行时，就绪后在应用窗口显示本机控制台，不依赖系统浏览器或外部 Node／.NET。关闭窗口默认留在托盘；显式退出等待本 App 启动的 Gateway 正常停止，不停止外部 Gateway。业务数据默认仍在 `~/.keiko`，桌面偏好另存于 Electron `userData/desktop-settings.json`，见[配置参考](./configuration.md)。
 
-打开应用只在本次 Gateway 就绪后打开默认浏览器，关闭浏览器不停止服务；菜单栏/托盘可再次打开控制台或复制 Token。Token 只进入显式剪贴板操作，不在 URL 中传递。选择退出会等待所属服务与进程树退出，停机失败可重试；不以隐藏图标表示退出完成。已有同目录服务时先核验归属，用户可选择连接，退出此时只关闭启动应用。
+配置独立签名的无证书版，在 macOS Apple Silicon 和 Windows x64 上可用「检查更新 → 下载更新 → 重启安装」。应用在自身的发布通道检查更高版本，验签、确认安装及受管 Gateway 正常退出后才安装；macOS 由一次性助手原位交换 `.app`，Windows 由 NSIS 更新原用户的原安装目录。正式签名版继续走 `electron-updater` 和系统验签。旧版需先手动覆盖安装一次；路径或权限不支持时提示手动安装，不自动提权。
 
-私有启动配置为 macOS `~/Library/Application Support/Keiko/desktop.json`、Windows `%APPDATA%/Keiko/desktop.json`；字段、私有权限和生效边界见[配置参考](./configuration.md)。桌面不用终端 profile，默认数据仍为 ~/.keiko，不另建数据根绕过实例锁。
-
-桌面页面使用独立应用渠道，应用版本与随附服务版本分别展示；“立即更新”已接独立完整应用事务源码。原应用运行时准备完整候选，准备失败不退出原应用；完成校验后正常停止宿主/guardian 与所属服务，再替换并重开。macOS 在同一父目录保留原 APP；Windows 只升级注册表确认的原账号、原安装根，使用完整 EXE，不单独替换随附服务。已正式签名安装不降为 unsigned，签名团队/发布者必须连续。目录不可写、来源不明或独立任务设施不可用时，页面报告不支持，不隐式提权。
-
-中断后在操作目录 `runtime/update-runner/<operationId>/` 保留日志、独立协调器副本与固定候选。由原账号执行 `resume.sh`（macOS）或 `resume.ps1`（Windows）恢复同一操作；需先确认原任务/子进程已退出，未知启动事实阻塞恢复。应用重开时先检查未完成事务，避免绕过维护门禁；候选可能开库后不自动启动旧程序或降级数据库。源码尚未实际打包、安装或运行验收。
-
-Windows 卸载器要求先退出宿主与 guardian，保留业务数据及私有启动配置；macOS 删除应用前也须先退出。
+更新不清理数据和偏好。交接后失败，可用手边平台的同版发布安装包修复；不自动降级已可能启动过的版本。卸载 Windows 应用或删除 macOS 应用前请先退出。新的独立签名路径已接入源码，真实平台升级仍待随正常发版手测。发布配置见[独立桌面打包](./build-and-release.md#独立桌面打包)。
 
 ## 旧版 SEA/OSS 安装参考
 

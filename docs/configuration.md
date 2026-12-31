@@ -4,19 +4,17 @@
 
 发布版本统一维护在根 `package.json` 的 `version` 字段，由维护者通过 `pnpm version:set <完整版本>` 同步写入根清单与六个业务包（或修改根 `package.json` 后执行 `pnpm version:sync` 同步六个业务包）。`pnpm build` 默认读取根 `package.json` 版本生成业务归档；`release:desktop` 的应用版本和 `release:notes` 的标签版本读取同一来源，均校验六包一致，不再传版本参数或回写清单。`pnpm run deploy` 要求代码版本与冻结构建记录一致；服务装配及 OSS 导出继续使用固定记录版本。只编译工作区源码改用 `pnpm build:source`。该规则下次执行命令时生效，不新增 `keiko.json` 字段，无需重启 Gateway。
 
-桌面打包默认自动补齐所选目标的完整服务包：先完成通用业务构建或转交 `.keiko-release/` 固定输入，再执行 `release:desktop`。当前应用版本必须与固定业务记录版本一致，版本不符时须先执行 `pnpm build`，不能只改包版本后复用旧业务归档。目标记录或必要文件缺失时自动装配，已有完整目标校验后复用；嵌入前还核对 `__desktop-console`、浏览器授权路由及其服务端注册入口，缺少时要求重新业务构建。`pnpm build:source` 不刷新固定发行归档。该行为无需新增配置字段，在下次桌面打包时生效，不影响 Gateway 重启边界。
+桌面打包默认自动补齐所选目标的完整服务包：先完成通用业务构建或转交 `.keiko-release/` 固定输入，再执行 `release:desktop`。当前应用版本必须与固定业务记录版本一致，版本不符时须先执行 `pnpm build`，不能只改包版本后复用旧业务归档。目标记录或必要文件缺失时自动装配，已有完整目标校验后复用；嵌入前核对固定服务归档、依赖快照和包内文件清单。`pnpm build:source` 不刷新固定发行归档。该行为无需新增配置字段，在下次桌面打包时生效，不影响 Gateway 重启边界。
 
 Windows 服务启动器按所选架构预检工具链，优先复用既有 VS 环境或通过 `vswhere` 定位已装的 MSVC C++ 工具和标准头文件；仅在子进程调用 `vcvarsall.bat`，不修改系统 PATH。MSVC 显式启用 UTF-8，避免中文注释在系统代码页 936 下报错。缺少完整 MSVC 时回退 PATH 中的 LLVM，Linux/macOS 交叉装配仍使用 LLVM。此规则适用于 `release:service`、桌面自动补齐服务目标及旧原生手工入口，下次打包生效，无需修改 `keiko.json`、重做业务构建或重启 Gateway；尚未实际打包验收。
 
-Windows 桌面 SDK 由源码 `apps/desktop/windows/global.json` 选择，以首个 10.0 正式版 SDK `10.0.100` 为最低基线，`latestMajor` 选择已安装且不低于该基线的最高正式版 SDK，允许跨主/次版本（例如 11.x），不接受预览版。补齐服务包前先在工程目录执行 `dotnet --version` 预检，实际发布读取源码快照中相同的配置；工程目标仍为 `net10.0-windows`，自包含交付运行时仍独立固定为 10.0.0。不修改系统环境，无需重新安装精确的 10.0.100 SDK；下次桌面打包生效，无需重做业务构建或重启 Gateway。SDK 选择已做只读预检，实际桌面打包仍待验收。
-
-桌面目标每次重新打包，允许来源、随附服务、宿主和签名身份变化后覆盖同版本本地产物，并一起替换对应渠道；不再读写 `.keiko-release/desktop-identities/<应用版本>.json`，旧文件无需清理。该规则无需配置开关，下次桌面打包生效；仍核验实际服务输入、签名与产物完整性，其他版本及未选择目标保留。
+当前桌面使用 Electron 打包，不再读取 Windows `.NET` SDK 配置；Windows 安装包使用 NSIS。桌面可以重新打包同版本本地产物，但公开发行后，任何内容变动的同版本桌面更新包都不得覆盖。未选择的本地目标保留；不读写 `.keiko-release/desktop-identities/<应用版本>.json`。
 
 构建与 npm 发布的依赖源由 `pnpm config get registry` 解析当前目录的有效配置，沿用 pnpm 对环境变量、项目/用户/全局配置及默认源的处理；项目根 `.npmrc` 可缺省。认证由 pnpm 使用，构建记录和冻结生产输入仅保存不含凭据的 registry 地址，发布时要求有效源与构建记录一致。配置在每次构建或发布时读取，不新增 `keiko.json` 字段，也无需重启 Gateway。
 
 本地服务构建允许同版本重新生成和替换所选目标，不再读写 `.keiko-release/identities/<版本>.json`；摘要仍用于当前构建输入和产物完整性核对。业务构建输入变化后不沿用旧服务目标记录，未选择的本地产物目录保留。装配脚本或 Node/rg 定义变化不要求重做业务构建，`release:service` 使用当前定义，历史运行环境与装配器摘要仅供溯源。此规则无需配置开关，下一次构建、装配或导出生效，不影响 Gateway 重启边界；npm 发布仍拒绝同版本不同内容。
 
-安装分发与运行归属调整见[统一 npm 分发与桌面启动应用规格](./specs/npm-distribution-and-desktop-launcher.md)。服务入口生命周期、通用 npm 六包构建、完整服务包装配、安装/更新及桌面私有子进程入口已接入源码，尚未完成运行验收；npm 归档与格式 5 构建记录保存在 `.keiko-release/`，完整服务包和渠道清单输出到 `release/`。新版通用安装器和服务事务更新已接源码；原生桌面宿主与启动配置读取已接源码；下面配置随包含这些修改的完整桌面包生效，尚未运行验收。
+安装分发与运行归属调整见[统一 npm 分发与桌面启动应用规格](./specs/npm-distribution-and-desktop-launcher.md)。服务入口生命周期、通用 npm 六包构建、完整服务包装配、安装/更新及桌面私有子进程入口已接入源码，尚未完成运行验收；npm 归档与格式 5 构建记录保存在 `.keiko-release/`，完整服务包和渠道清单输出到 `release/`。新版通用安装器和服务事务更新已接源码；桌面运行环境与偏好以本文的 Electron 桌面说明为准。
 
 完整服务包不增加 `keiko.json` 字段。运行时从固定相对位置读取程序目录中的 `keiko-service.json`，校验目标平台、随附 Node 版本/路径、业务版本、文件内容/大小/权限与依赖快照；校验发生在业务数据库打开前。随附 `rg` 的绝对路径固定为 `KEIKO_RG_PATH`，忽略外部同名覆盖；缺失或损坏时要求修复完整安装，不回退 PATH 或在线补装。子进程 PATH 依次使用随附 Node 目录、包内 bin 和原环境中的绝对目录，保序去重；npm/npx 包内入口也调用随附 Node。
 
@@ -34,7 +32,7 @@ Windows 桌面 SDK 由源码 `apps/desktop/windows/global.json` 选择，以首�
 
 完整卸载使用 `keiko uninstall`，与只注销服务的 `keiko gateway uninstall` 分开；不增加 `keiko.json` 字段或数据库变更。程序根 `service-uninstall.json` 引用外部私有恢复记录，受理后阻止新的安装、更新、启动及业务写入。卸载协调目录位于 Linux `~/.cache/keiko`、macOS `~/Library/Caches/Keiko`、Windows `%LOCALAPPDATA%/Keiko/Cache` 下的 `service-uninstall/runtime/update-runner/<operationId>/`，必须与程序根和业务数据根分离。`operation.json` 保存原安装、调用方和协调器指纹、注销与清理阶段，以及固定程序文件清单。新操作保存受管版本文件的路径和大小，控制文件与历史卸载记录使用摘要。部分清理后仍按原清单恢复。原终端完成服务注销和必要提权，独立系统任务等原 CLI 退出并核对引用后清理；无用户 bus 的 Linux 可提权创建一次性系统任务，以原账号执行。返回受理不表示删除完成，最终读取外部结果；失败按返回的包装器命令恢复。成功清理协调器副本，保留日志、记录及包装器；用户数据、外部目录和外部工具不在删除范围。该卸载链仅接入源码，尚未运行验收。
 
-安装锁的 `owner.json` 以进程指纹及每次持有的 UUID `claimId` 绑定归属，子命令记录须匹配同一次持有。旧记录允许缺省 `claimId`，但无效标识、未知指纹版本及损坏记录不能自动回收。接管死协调器的锁时，先创建同根 `.service-operation-reclaim.lock/`，再重读旧归属并确认子命令退出，避免两个恢复器误删彼此的新锁。恢复保护本身异常残留时停止自动接管；须核对两份 owner、原事务、系统任务与所有登记进程后人工处理，不能仅因某个 PID 消失就删除保护。桌面更新在应用独立状态根复用相同规则，不增加业务配置字段。
+安装锁的 `owner.json` 以进程指纹及每次持有的 UUID `claimId` 绑定归属，子命令记录须匹配同一次持有。旧记录允许缺省 `claimId`，但无效标识、未知指纹版本及损坏记录不能自动回收。接管死协调器的锁时，先创建同根 `.service-operation-reclaim.lock/`，再重读旧归属并确认子命令退出，避免两个恢复器误删彼此的新锁。恢复保护本身异常残留时停止自动接管；须核对两份 owner、原事务、系统任务与所有登记进程后人工处理，不能仅因某个 PID 消失就删除保护。Electron 桌面更新不使用本段的服务事务锁或恢复脚本，也不新增业务配置字段。
 
 Unix 资源预检/解压的子命令额外保存 `processGroupId`。根进程退出不能替代进程组退出；组仍存在或查询权限未知时，保留登记、候选/证书/工具暂存目录及安装锁。超时且根已退出时不再向可能复用的组号发信号，只停止等待其输出并报告未收口；只有确认组为空后才允许清理或接管。普通 npm 资源准备失败同样保留 `.prepare.lock` 与暂存文件，不能直接删锁重试。
 
@@ -44,7 +42,9 @@ Unix 资源预检/解压的子命令额外保存 `processGroupId`。根进程退
 
 桌面模式强制本机回环监听（拒绝 `gateway.bind = 0.0.0.0`），移除 `HOST`/`PORT`/`DB_PATH`/`NODE_OPTIONS`/`ELECTRON_RUN_AS_NODE` 等外部覆盖项；启动、取消、优雅停机重试与主进程异常退出（`stdin` EOF）共用 `GatewayLifecycle`。主窗口直接沙箱加载本机回环 Gateway 控制台，沿用账号初始化（`/setup`）与持久化用户 JWT 认证，不再签发 `#keiko_pair` 或向产品界面暴露长期 Token。同数据目录已有运行中的外部本机 Gateway 时，桌面端提示连接外部服务且退出桌面不停止外部进程。
 
-桌面客户端自身的界面偏好（关闭窗口默认销毁渲染页并托盘保活或直接退出、开机自启、全局唤起快捷键、更新源/通道、窗口位置、网络代理与消息通知偏好 `notifications`）保存在 Electron `userData` 下的 `desktop-settings.json`（不修改 `keiko.json`）；包含用户名密码的代理地址通过 Electron `safeStorage`（macOS Keychain / Windows DPAPI）加密落盘。`notifications` 包含总开关 `enabled`（默认 `true`）、前台触发策略 `triggerPolicy`（`background_or_other_session` / `background_only` / `always`，默认 `background_or_other_session`）、提示音 `soundEnabled`（默认 `true`）、内容预览 `showPreview`（默认 `true`）及 5 类事件子开关（`approvalRequested`、`questionRequested`、`runCompleted`、`runFailed`、`runInterrupted`，默认全开），修改后立即生效并在桌面关闭主窗口进托盘保活后由主进程直接读取用于后台原生通知。Web 浏览器端的同类通知偏好按 Gateway `instanceId` 独立保存在本机 `localStorage`（`keiko.notifications.preferences.v1`），均不随账号跨设备同步。桌面应用打包、无证书发布说明及后续 GitHub Secrets 正式签名配置见 [独立桌面打包](./build-and-release.md#独立桌面打包) 与 [apps/desktop/README.md](../apps/desktop/README.md)。
+桌面客户端自身的界面偏好（关闭窗口默认销毁渲染页并托盘保活或直接退出、开机自启、全局唤起快捷键、更新源/通道、窗口位置、网络代理与消息通知偏好 `notifications`）保存在 Electron `userData` 下的 `desktop-settings.json`（不修改 `keiko.json`）；包含用户名密码的代理地址通过 Electron `safeStorage`（macOS Keychain / Windows DPAPI）加密落盘。`notifications` 包含总开关 `enabled`（默认 `true`）、前台触发策略 `triggerPolicy`（`background_or_other_session` / `background_only` / `always`，默认 `background_or_other_session`）、提示音 `soundEnabled`（默认 `true`）、内容预览 `showPreview`（默认 `true`）及 5 类事件子开关（`approvalRequested`、`questionRequested`、`runCompleted`、`runFailed`、`runInterrupted`，默认全开），修改后立即生效并在桌面关闭主窗口进托盘保活后由主进程直接读取用于后台原生通知。Web 浏览器端的同类通知偏好按 Gateway `instanceId` 独立保存在本机 `localStorage`（`keiko.notifications.preferences.v1`），均不随账号跨设备同步。桌面应用打包与系统签名配置见 [独立桌面打包](./build-and-release.md#独立桌面打包) 与 [apps/desktop/README.md](../apps/desktop/README.md)。
+
+桌面独立更新信任的公钥来自构建时的 `KEIKO_DESKTOP_UPDATE_PUBLIC_KEY`（Ed25519 SPKI PEM）；已安装客户端不从环境、偏好或更新源加载新公钥。`KEIKO_DESKTOP_UPDATE_PRIVATE_KEY` 仅供流水线签名，不能放进任何客户端配置。公钥变更只在重新打包并安装后生效。用户侧沿用「更新源／通道」设置（常规构建默认 GitHub Releases／稳定版，预发布包默认其自身通道），变更不需重启，但会丢弃未交接的候选。暂存更新包位于 Electron `userData/desktop-updates/`，macOS 另在安装位置所在卷暂存应用副本；不写业务数据根。未配置独立密钥且没有正式签名时，只提示手动安装。
 
 如果当前文件只有下面内容：
 

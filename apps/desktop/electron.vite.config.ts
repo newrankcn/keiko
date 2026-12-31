@@ -12,6 +12,10 @@ const rootDir = path.dirname(fileURLToPath(import.meta.url))
  */
 export default defineConfig({
   main: {
+    // 仅编译期注入公钥，运行时不从环境变量或更新站取信任锚。
+    define: {
+      __KEIKO_DESKTOP_UPDATE_PUBLIC_KEY__: JSON.stringify(process.env.KEIKO_DESKTOP_UPDATE_PUBLIC_KEY ?? ''),
+    },
     build: {
       outDir: 'out/main',
       externalizeDeps: {

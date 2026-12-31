@@ -2111,7 +2111,7 @@ KeikoReleaseChange 包含 `id`（1–128 位小写字母、数字、连字符，
 | `manifestPath` / `manifestSha256` | string | 产品/完整版本/目标下的固定清单路径与 SHA-256 |
 | `manifest` | KeikoDistributionManifest | 格式 1；kind、serviceVersion、可选 appVersion、target、源码/业务/依赖摘要、协议范围、Node/rg 身份、桌面 hostSourceSha256/hostRuntime、artifacts、signing 与 licenses |
 
-artifacts 固定完整归档的 path、size、sha256、purpose（install/update）；不提供组件补装。kind=desktop 的应用版本、服务版本、宿主源码与宿主运行环境分别表达；Windows 另要求 hostFilesSha256 绑定随附宿主/.NET 文件清单。正式签名桌面发行的 signing 同时要求身份参数摘要 identitySha256 与实际叶证书 DER 摘要 certificateSha256，unsigned 不携带证书字段。原生宿主、打包、完整候选校验与独立更新事务均已接源码，尚未运行验收。格式、命名空间、目标或控制协议不符时拒绝。
+artifacts 固定完整归档的 path、size、sha256、purpose（install/update）；不提供组件补装。`kind=desktop` 与其宿主及证书字段是历史原生发行格式；当前 Electron 的[桌面签名清单](../../build-and-release.md#独立更新签名)不使用此 HTTP 契约。格式、命名空间、目标或控制协议不符时拒绝。
 
 ## ApplyKeikoUpdateInput
 

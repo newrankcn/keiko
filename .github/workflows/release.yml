@@ -62,6 +62,13 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Validate desktop update key configuration
+        if: github.event_name == 'push' || inputs.build_desktop == true
+        env:
+          KEIKO_DESKTOP_UPDATE_PUBLIC_KEY: ${{ vars.KEIKO_DESKTOP_UPDATE_PUBLIC_KEY }}
+          HAS_DESKTOP_UPDATE_PRIVATE_KEY: ${{ secrets.KEIKO_DESKTOP_UPDATE_PRIVATE_KEY != '' }}
+        run: node scripts/release/desktop-updates.mjs preflight
+
       - name: Resolve version, validate tag alignment, and select Linux targets
         id: meta
         env:
@@ -297,6 +304,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEIKO_DESKTOP_UPDATE_PUBLIC_KEY: ${{ vars.KEIKO_DESKTOP_UPDATE_PUBLIC_KEY }}
         run: |
           pnpm release:desktop --target darwin-arm64 --channel "${{ needs.build-core.outputs.channel }}"
 
@@ -341,6 +349,7 @@ jobs:
         env:
           CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          KEIKO_DESKTOP_UPDATE_PUBLIC_KEY: ${{ vars.KEIKO_DESKTOP_UPDATE_PUBLIC_KEY }}
         run: |
           pnpm release:desktop --target win32-x64 --channel "${{ needs.build-core.outputs.channel }}"
 
@@ -361,6 +370,11 @@ jobs:
       - build-desktop-windows
     if: always() && needs.build-core.result == 'success' && needs.build-linux.result == 'success' && (needs.build-desktop-mac.result == 'success' || needs.build-desktop-mac.result == 'skipped') && (needs.build-desktop-windows.result == 'success' || needs.build-desktop-windows.result == 'skipped') && (github.event_name == 'push' || inputs.publish == true)
     runs-on: ubuntu-latest
+    # 各 tag 独立构建，但共用滚动渠道；串行执行比较和写入，避免并发旧任务覆盖新指针。
+    concurrency:
+      group: release-publish-channels
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
     steps:
@@ -409,6 +423,7 @@ jobs:
           import fs from 'node:fs'
           import path from 'node:path'
           import YAML from 'yaml'
+          import { DESKTOP_UPDATE_BUILD_RECORD } from './scripts/release/desktop-updates.mjs'
 
           const version = process.env.RELEASE_VERSION
           const desktopRoot = path.join('release', 'desktop', version)
@@ -425,7 +440,7 @@ jobs:
               if (!fileEntry.isFile()) continue
               const src = path.join(targetDir, fileEntry.name)
               // 统一由后续步骤汇总单份 SHA256SUMS，不再发布碎片化的 SHA256SUMS-desktop-*；同时兜底过滤调试与无用 blockmap。
-              if (fileEntry.name === 'SHA256SUMS' || /\.dmg\.blockmap$/i.test(fileEntry.name)) {
+              if (fileEntry.name === 'SHA256SUMS' || fileEntry.name === DESKTOP_UPDATE_BUILD_RECORD || /\.dmg\.blockmap$/i.test(fileEntry.name)) {
                 continue
               }
               if (fileEntry.name.endsWith('.yml')) {
@@ -455,6 +470,13 @@ jobs:
           }
           NODE
 
+      - name: Sign desktop update manifest
+        if: needs.build-desktop-mac.result == 'success' && needs.build-desktop-windows.result == 'success'
+        env:
+          KEIKO_DESKTOP_UPDATE_PUBLIC_KEY: ${{ vars.KEIKO_DESKTOP_UPDATE_PUBLIC_KEY }}
+          KEIKO_DESKTOP_UPDATE_PRIVATE_KEY: ${{ secrets.KEIKO_DESKTOP_UPDATE_PRIVATE_KEY }}
+        run: node scripts/release/desktop-updates.mjs sign "${{ needs.build-core.outputs.version }}"
+
       - name: Fetch existing rolling Linux channel pointers (if present)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -477,9 +499,9 @@ jobs:
       - name: Build unified GitHub Release SHA256SUMS
         run: |
           node --input-type=module <<'NODE'
-          import crypto from 'node:crypto'
           import fs from 'node:fs'
           import path from 'node:path'
+          import { desktopFileDigest } from './scripts/release/desktop-updates.mjs'
 
           const versionDir = path.join('.keiko-release', 'github-release', 'version')
           const desktopDir = path.join('.keiko-release', 'desktop-flat')
@@ -489,7 +511,7 @@ jobs:
             for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
               if (!item.isFile() || item.name === 'SHA256SUMS') continue
               const full = path.join(dir, item.name)
-              const digest = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex')
+              const digest = await desktopFileDigest(full)
               entries.set(item.name, digest)
             }
           }
@@ -531,6 +553,7 @@ jobs:
             HAS_NOTES=true
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
+            node scripts/release/desktop-updates.mjs github-check "${TAG#v}"
             gh release upload "$TAG" .keiko-release/github-release/version/* --clobber
             if [[ "$HAS_NOTES" == "true" ]]; then
               gh release edit "$TAG" --notes-file "$NOTES_FILE"
@@ -550,11 +573,7 @@ jobs:
             fi
             gh release create "$TAG" .keiko-release/github-release/version/* "${CREATE_ARGS[@]}"
           fi
-          shopt -s nullglob
-          DESKTOP_FILES=(.keiko-release/desktop-flat/*)
-          if [[ ${#DESKTOP_FILES[@]} -gt 0 ]]; then
-            gh release upload "$TAG" "${DESKTOP_FILES[@]}" --clobber
-          fi
+          node scripts/release/desktop-updates.mjs github-upload "${TAG#v}"
 
       - name: Update rolling channels release and Linux installer
         env:
@@ -582,6 +601,13 @@ jobs:
               --target "${GITHUB_SHA}"
           fi
           gh release upload channels "${CHANNEL_FILES[@]}" --clobber
+
+      - name: Advance GitHub desktop update channel
+        if: needs.build-desktop-mac.result == 'success' && needs.build-desktop-windows.result == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEIKO_DESKTOP_UPDATE_PUBLIC_KEY: ${{ vars.KEIKO_DESKTOP_UPDATE_PUBLIC_KEY }}
+        run: node scripts/release/desktop-updates.mjs github-channel "${{ needs.build-core.outputs.version }}"
 
       - name: Check Aliyun OSS sync configuration
         id: oss_meta
@@ -665,6 +691,7 @@ jobs:
           OSS_BUCKET: ${{ secrets.ALIYUN_OSS_BUCKET }}
           OSS_REGION: ${{ secrets.ALIYUN_OSS_REGION }}
           OSS_ENDPOINT_OVERRIDE: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
+          KEIKO_DESKTOP_UPDATE_PUBLIC_KEY: ${{ vars.KEIKO_DESKTOP_UPDATE_PUBLIC_KEY }}
         run: |
           export OSS_ENDPOINT="${OSS_ENDPOINT_OVERRIDE:-oss-${OSS_REGION}.aliyuncs.com}"
           echo "Uploading to OSS endpoint: ${OSS_ENDPOINT}"
@@ -677,6 +704,7 @@ jobs:
             local dst="$2"
             local checkpoint_dir="$3"
             local cache_control="$4"
+            shift 4
             local max_attempts=3
             local attempt=1
             mkdir -p "$checkpoint_dir"
@@ -699,7 +727,7 @@ jobs:
                 --read-timeout 120 \
                 --retry-times 15 \
                 --checkpoint-dir "$checkpoint_dir" \
-                "${extra_args[@]}"; then
+                "${extra_args[@]}" "$@"; then
                 return 0
               fi
               if (( attempt == max_attempts )); then
@@ -737,17 +765,21 @@ jobs:
             .keiko-release/oss-checkpoint/channels \
             "no-cache"
 
-          # 4. 如本次包含 Electron 桌面产物，同步至 OSS 桌面镜像目录供国内 electron-updater 与下载使用。
+          # 4. 先核验版本化更新包，再同步旧客户端仍使用的安装包、YAML 等；最后发布独立验签清单。
           if [[ -n "$(ls -A .keiko-release/desktop-flat 2>/dev/null || true)" ]]; then
             VERSION="${{ needs.build-core.outputs.version }}"
+            node scripts/release/desktop-updates.mjs oss-assets "$VERSION"
             oss_cp_with_retry \
               .keiko-release/desktop-flat/ \
               "oss://${OSS_BUCKET}/keiko/desktop/${VERSION}/" \
               .keiko-release/oss-checkpoint/desktop-version \
-              "public, max-age=31536000, immutable"
+              "public, max-age=31536000, immutable" \
+              --exclude "Keiko-${VERSION}-win32-x64-setup.exe" \
+              --exclude "Keiko-${VERSION}-darwin-arm64.app.tar.gz"
             oss_cp_with_retry \
               .keiko-release/desktop-flat/ \
               "oss://${OSS_BUCKET}/keiko/desktop/${CHANNEL}/" \
               .keiko-release/oss-checkpoint/desktop-channel \
-              "no-cache"
+              "no-cache" --exclude "*.app.tar.gz"
+            node scripts/release/desktop-updates.mjs oss-channel "$VERSION"
           fi

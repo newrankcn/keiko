@@ -33,8 +33,10 @@ export interface ExternalGatewayInstance {
   gateway: GatewayStatusResponse
 }
 
-interface PendingRequest<T> {
-  resolve: (value: T) => void
+interface PendingStop {
+  requestId: string
+  acknowledged: boolean
+  resolve: () => void
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
 }
@@ -53,10 +55,11 @@ export class GatewaySupervisor {
   private child: ChildProcessByStdio<Writable, Readable, Readable> | undefined
   private attachedExternal: ExternalGatewayInstance | undefined
   private readonly recentLogs: string[] = []
-  private pendingStop: PendingRequest<void> | undefined
+  private pendingStop: PendingStop | undefined
   private stopInFlight: Promise<void> | undefined
   private startPromise: Promise<void> | undefined
   private childGeneration = 0
+  private managedStopConfirmed = true
 
   constructor(
     private readonly runtimeEnv: DesktopRuntimeEnvironment,
@@ -78,25 +81,26 @@ export class GatewaySupervisor {
 
   /** 启动或探测本机 Gateway；若已有外部健康实例则停在 external-detected 等待用户确认。 */
   async start(): Promise<void> {
-    if (this.snapshot.phase === 'ready' || this.snapshot.phase === 'starting') {
-      return this.startPromise
-    }
-    this.attachedExternal = undefined
-    this.setSnapshot({ phase: 'starting', message: '正在检查本机 Keiko 服务状态…' })
-
-    const external = await probeExternalLocalGateway(this.runtimeEnv.dataRoot)
-    if (external) {
-      this.setSnapshot({ phase: 'external-detected', external })
-      return
-    }
-
-    const run = this.spawnManagedGateway()
+    if (this.startPromise) return this.startPromise
+    if (this.stopInFlight || this.child || this.snapshot.phase === 'ready') return
+    const run = this.startOrDetectGateway()
     this.startPromise = run
     try {
       await run
     } finally {
       if (this.startPromise === run) this.startPromise = undefined
     }
+  }
+
+  private async startOrDetectGateway(): Promise<void> {
+    this.attachedExternal = undefined
+    this.setSnapshot({ phase: 'starting', message: '正在检查本机 Keiko 服务状态…' })
+    const external = await probeExternalLocalGateway(this.runtimeEnv.dataRoot)
+    if (external) {
+      this.setSnapshot({ phase: 'external-detected', external })
+      return
+    }
+    await this.spawnManagedGateway()
   }
 
   /** 用户明确选择连接同数据目录的外部服务；桌面不接管其生命周期，退出桌面也不会停止它。 */
@@ -113,20 +117,20 @@ export class GatewaySupervisor {
     })
   }
 
-  /** 幂等优雅停机；连接外部服务时直接断开引用而不停止外部进程。 */
-  async stop(): Promise<void> {
-    if (this.attachedExternal && !this.child) {
-      this.attachedExternal = undefined
-      this.setSnapshot({ phase: 'idle' })
-      return
-    }
-    const child = this.child
-    if (!child || child.exitCode !== null || child.signalCode !== null) {
-      this.child = undefined
-      this.setSnapshot({ phase: 'idle' })
-      return
-    }
+  /** 幂等优雅停机：须核对本次回执和实际退出；更新不能把上一次异常退出当作正常停机。 */
+  async stop({ forUpdate = false } = {}): Promise<void> {
+    // 启动探测尚未完成时，不能把「尚未生成 child」当作已停机。
+    if (this.startPromise && !this.child) await this.startPromise
     if (this.stopInFlight) return this.stopInFlight
+    if (forUpdate && !this.child && !this.managedStopConfirmed) {
+      throw new Error('上次受管 Gateway 未确认正常退出。请恢复服务后重试，或手动安装。')
+    }
+    if (forUpdate && (this.attachedExternal || this.snapshot.phase === 'external-detected')) return
+    this.attachedExternal = undefined
+    if (!this.child) {
+      this.setSnapshot({ phase: 'idle' })
+      return
+    }
 
     this.setSnapshot({ phase: 'stopping', message: '正在等待活跃任务与本地服务安全退出…' })
     const promise = new Promise<void>((resolve, reject) => {
@@ -143,7 +147,7 @@ export class GatewaySupervisor {
         })
         reject(error)
       }, 30_000)
-      this.pendingStop = { resolve, reject, timer }
+      this.pendingStop = { requestId, acknowledged: false, resolve, reject, timer }
       this.sendCommand({ version: 1, type: 'stop', requestId })
     }).finally(() => {
       this.stopInFlight = undefined
@@ -198,6 +202,7 @@ export class GatewaySupervisor {
       windowsHide: true,
     })
     this.child = child
+    this.managedStopConfirmed = false
     const generation = ++this.childGeneration
 
     const parser = new JsonLineFrameParser<KeikoDesktopEvent>()
@@ -231,6 +236,7 @@ export class GatewaySupervisor {
         }
       })
 
+      child.stdin.on('error', () => { /* 退出／超时状态由实际子进程事件收口。 */ })
       child.stdout.on('data', (chunk: Buffer) => {
         if (this.childGeneration !== generation) return
         try {
@@ -260,25 +266,29 @@ export class GatewaySupervisor {
         finishStart()
       })
 
-      child.once('exit', (code, signal) => {
+      // close 晚于进程 exit 和 stdio 数据；回执和实际退出无论谁先到都能核对。
+      child.once('close', (code, signal) => {
         if (this.childGeneration !== generation) {
           finishStart()
           return
         }
         flushStderrRemainder()
-        if (this.child === child) {
-          this.child = undefined
-        }
-        if (this.pendingStop) {
-          clearTimeout(this.pendingStop.timer)
-          const pending = this.pendingStop
+        if (this.child === child) this.child = undefined
+        const pending = this.pendingStop
+        if (pending) {
+          clearTimeout(pending.timer)
           this.pendingStop = undefined
-          pending.resolve()
-          this.setSnapshot({ phase: 'idle' })
-          finishStart()
-          return
-        }
-        if (this.snapshot.phase === 'error') {
+          if (pending.acknowledged && code === 0 && signal === null) {
+            this.managedStopConfirmed = true
+            this.setSnapshot({ phase: 'idle' })
+            pending.resolve()
+          } else {
+            const error = new Error('未确认 Gateway 正常停机，已取消安装或退出。')
+            this.setSnapshot({ phase: 'error', title: 'Keiko 服务停机失败', message: error.message,
+              canRetryStop: false, recentLogs: [...this.recentLogs] })
+            pending.reject(error)
+          }
+        } else if (this.snapshot.phase === 'error') {
           this.refreshErrorLogs()
         } else if (this.snapshot.phase !== 'idle') {
           this.setSnapshot({
@@ -290,12 +300,6 @@ export class GatewaySupervisor {
           })
         }
         finishStart()
-      })
-
-      child.once('close', () => {
-        if (this.childGeneration !== generation) return
-        flushStderrRemainder()
-        this.refreshErrorLogs()
       })
 
       this.sendCommand({
@@ -315,6 +319,7 @@ export class GatewaySupervisor {
   private handleGatewayEvent(event: KeikoDesktopEvent, finishStart: () => void): void {
     if (!event || event.version !== 1) return
     if (event.type === 'ready') {
+      if (this.pendingStop) return
       const origin = new URL(event.url).origin
       this.setSnapshot({
         phase: 'ready',
@@ -328,12 +333,7 @@ export class GatewaySupervisor {
     }
     if (event.type === 'stopped') {
       if (this.pendingStop) {
-        clearTimeout(this.pendingStop.timer)
-        const pending = this.pendingStop
-        this.pendingStop = undefined
-        pending.resolve()
-        this.setSnapshot({ phase: 'idle' })
-        finishStart()
+        if (event.requestId === this.pendingStop.requestId) this.pendingStop.acknowledged = event.exitCode === 0
         return
       }
       if (this.snapshot.phase === 'error') {
@@ -358,6 +358,7 @@ export class GatewaySupervisor {
     }
     if (event.type === 'failure') {
       if (event.stage === 'stopping') {
+        if (this.pendingStop && event.requestId !== this.pendingStop.requestId) return
         if (this.pendingStop) {
           clearTimeout(this.pendingStop.timer)
           const pending = this.pendingStop
@@ -395,7 +396,9 @@ export class GatewaySupervisor {
   private sendCommand(command: KeikoDesktopCommand): void {
     const child = this.child
     if (!child || child.stdin.destroyed) return
-    child.stdin.write(encodeJsonLineFrame(command))
+    child.stdin.write(encodeJsonLineFrame(command), (error) => {
+      if (error && !child.stdin.destroyed) child.stdin.destroy()
+    })
   }
 
   private pushLog(line: string): void {

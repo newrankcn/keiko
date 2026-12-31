@@ -132,14 +132,18 @@ rl.once('line', () => {
     }
   })
 
-  it('transitions cleanly to idle after explicit stop() on a running gateway', async () => {
+  it.each([0, 1])('only hands off after the stop receipt and a normal child exit (exit code %i)', async (exitCode) => {
     const dir = makeTempDir()
     const dataRoot = path.join(dir, 'data')
     const fakeCli = path.join(dir, 'fake-gateway-ready.mjs')
+    const receipt = path.join(dir, 'receipt')
+    const release = path.join(dir, 'release')
     fs.writeFileSync(
       fakeCli,
       `import readline from 'node:readline'
+import { existsSync, writeFileSync } from 'node:fs'
 const rl = readline.createInterface({ input: process.stdin })
+setTimeout(() => process.exit(2), 6000).unref()
 rl.on('line', (line) => {
   const cmd = JSON.parse(line)
   if (cmd.type === 'start') {
@@ -166,8 +170,10 @@ rl.on('line', (line) => {
       type: 'stopped',
       requestId: cmd.requestId,
       exitCode: 0,
-    }) + '\\n')
-    process.exit(0)
+    }) + '\\n', () => writeFileSync(${JSON.stringify(receipt)}, ''))
+    setInterval(() => {
+      if (existsSync(${JSON.stringify(release)})) process.exit(${exitCode})
+    }, 10)
   }
 })
 `,
@@ -178,8 +184,28 @@ rl.on('line', (line) => {
     await supervisor.start()
     expect(supervisor.getSnapshot().phase).toBe('ready')
 
-    await supervisor.stop()
-    expect(supervisor.getSnapshot().phase).toBe('idle')
+    let handedOff = false
+    const install = supervisor.stop({ forUpdate: true }).then(
+      () => { handedOff = true },
+      (error: unknown) => error,
+    )
+    try {
+      await waitUntil(() => fs.existsSync(receipt))
+      expect(handedOff).toBe(false)
+      expect(supervisor.getSnapshot().phase).toBe('stopping')
+    } finally {
+      fs.writeFileSync(release, '')
+      await install
+    }
+    if (exitCode === 0) {
+      expect(handedOff).toBe(true)
+      expect(supervisor.getSnapshot().phase).toBe('idle')
+    } else {
+      expect(await install).toBeInstanceOf(Error)
+      expect(handedOff).toBe(false)
+      expect(supervisor.getSnapshot().phase).toBe('error')
+      await expect(supervisor.stop({ forUpdate: true })).rejects.toThrow('未确认正常退出')
+    }
   })
 })
 
