@@ -173,18 +173,18 @@ function TerminalPanel({ group, groups, add, toggle, activate, close, onAuthenti
               {pending ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" /> : <SquareTerminal aria-hidden="true" className="size-3.5" />}
               终端 {id}{tabLabels[phase] && <span className="text-muted-foreground">{tabLabels[phase]}</span>}
             </button>
-            <IconButton aria-label={'关闭终端 ' + id} size="icon-sm" className="size-6" onClick={() => requestClose(id)}><X /></IconButton>
+            <IconButton aria-label={'关闭终端 ' + id} size="icon-sm" className="size-6" onClick={() => requestClose(id)}><X className="size-3.5" /></IconButton>
           </div>
         })}
       </div>
-      <IconButton size="icon-sm" aria-label="新建终端" tooltip="新建终端 (Ctrl+Shift+&#96;)" disabled={!add} onClick={add}><Plus /></IconButton>
-      <IconButton size="icon-sm" aria-label="复制选中内容" onClick={() => void current()?.copy()}><Copy /></IconButton>
-      <IconButton size="icon-sm" aria-label="粘贴" disabled={status?.phase !== 'ready'} onClick={() => void current()?.paste()}><ClipboardPaste /></IconButton>
-      <IconButton size="icon-sm" aria-label="清屏" onClick={() => current()?.clear()}><Eraser /></IconButton>
+      <IconButton size="icon-sm" aria-label="新建终端" tooltip="新建终端 (Ctrl+Shift+&#96;)" disabled={!add} onClick={add}><Plus className="size-4" /></IconButton>
+      <IconButton size="icon-sm" aria-label="复制选中内容" onClick={() => void current()?.copy()}><Copy className="size-4" /></IconButton>
+      <IconButton size="icon-sm" aria-label="粘贴" disabled={status?.phase !== 'ready'} onClick={() => void current()?.paste()}><ClipboardPaste className="size-4" /></IconButton>
+      <IconButton size="icon-sm" aria-label="清屏" onClick={() => current()?.clear()}><Eraser className="size-4" /></IconButton>
       <IconButton size="icon-sm" aria-label={maximized ? '还原终端' : '最大化终端'} onClick={() => setMaximized(value => !value)}>
-        {maximized ? <Minimize2 /> : <Maximize2 />}
+        {maximized ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
       </IconButton>
-      <IconButton size="icon-sm" aria-label="收起终端" onClick={toggle}><ChevronDown /></IconButton>
+      <IconButton size="icon-sm" aria-label="收起终端" onClick={toggle}><ChevronDown className="size-4" /></IconButton>
     </div>}
     <div className="min-h-0 flex-1 overflow-hidden px-2 py-1">
       {Array.from(groups.values()).flatMap(item => item.tabs.map(tab => <TerminalSurface key={tab.id}
