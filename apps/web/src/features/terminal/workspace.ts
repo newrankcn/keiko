@@ -30,18 +30,17 @@ export function disposeWorkspaceTerminals(): void {
   }
 }
 
-/** 同一智能体、同一目录共享标签；收起与关闭分开，便于恢复原活动终端。 */
+/** 同一智能体、同一目录共享标签和活动终端，不保存工作台布局状态。 */
 export interface TerminalGroup {
   tabs: TerminalTab[]
   active: number
-  open: boolean
 }
 
 export function workspaceKey(target: TerminalTarget): string {
   return JSON.stringify([target.agentId, target.path])
 }
 
-/** 关闭后台标签不改变焦点；关闭当前标签优先选择右邻，关闭最后一个后移除该组。 */
+/** 关闭后台会话不改变当前项；关闭当前项优先选下一项，再选上一项，关闭最后一项后移除该组。 */
 export function closeTerminal(group: TerminalGroup, id: number): TerminalGroup | undefined {
   const index = group.tabs.findIndex(tab => tab.id === id)
   if (index < 0) return group

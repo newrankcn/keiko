@@ -174,6 +174,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const [sessionDrawerOpen, setSessionDrawerOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [rightSidebar, setRightSidebar] = useState(createInitialRightSidebarState)
+  const [bottomPanelOpen, setBottomPanelOpen] = useState(false)
   const [browserExpanded, setBrowserExpanded] = useState(false)
   const [sidebarBrowserHost, setSidebarBrowserHost] = useState<HTMLDivElement | null>(null)
   const [expandedBrowserHost, setExpandedBrowserHost] = useState<HTMLDivElement | null>(null)
@@ -1105,12 +1106,14 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     ? { agentId: effectiveAgentId, path: gitDirectory, ...gitAccess } : null,
   [terminalOwner, gitDirectory, effectiveAgent, effectiveAgentId, sessionId,
     currentSession, effectiveProjectId, effectiveProject, gitAccess])
-  const terminal = useTerminalWorkspace(
-    terminalOwner,
-    isAutomationView || isSandboxMode ? null : terminalTarget,
-    isGatewayHealthy && !currentSessionExpired && !isAutomationView && !isSandboxMode,
+  const terminal = useTerminalWorkspace({
+    owner: terminalOwner,
+    target: isAutomationView || isSandboxMode ? null : terminalTarget,
+    canCreate: isGatewayHealthy && !currentSessionExpired,
+    panelOpen: bottomPanelOpen,
+    onPanelOpenChange: setBottomPanelOpen,
     onAuthenticationRequired,
-  )
+  })
   const fileManagerAvailable = !isSandboxMode && canReadFileManager && fileManagerRoots.length > 0
   const fileManagerUnavailableReason = !canReadFileManager
     ? ('no-permission' as const)
@@ -1256,7 +1259,8 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     handleResumeRun={handleResumeRun} isGatewayHealthy={isGatewayHealthy} prepareGatewayAndInitialize={prepareGatewayAndInitialize}
     contextWindow={modelProviders.flatMap((provider) => provider.models
       .filter((model) => `${provider.id}/${model.id}` === effectiveModelId))[0]?.contextWindow}
-    terminalOpen={terminal.open} onToggleTerminal={terminal.toggle}
+    terminalOpen={terminal.terminalOpen} onToggleTerminal={terminal.toggle}
+    bottomPanelOpen={terminal.visible} onToggleBottomPanel={terminal.panelAvailable ? () => setBottomPanelOpen(value => !value) : undefined}
     fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} browserAvailable={browserAvailable}
     rightSidebarOpen={rightSidebar.open} rightSidebarDocked={isWide && rightSidebar.open} activeBuiltinPage={activeRightPage}
     onToggleBuiltinTab={handleToggleBuiltinTab} onToggleDetails={handleToggleRightSidebar}
@@ -1534,7 +1538,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       </Suspense>
     </AutomationsWorkbenchLayoutContext.Provider>
   ) : (
-    <InternalRegion slot="main" fallback={ConversationPane} props={{ header, timeline, composer, terminal: terminal.panel }} />
+    <InternalRegion slot="main" fallback={ConversationPane} props={{ timeline, composer }} />
   )
   const renderRightTabContent = (tab: RenderableRightSidebarTab, active: boolean) => {
     if (tab.kind === 'builtin') {
@@ -1756,7 +1760,10 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       newProjectDescription, setNewProjectDescription, effectiveWorkDirectory, isCreatingProject,
     }} />
   </>
-  return <InternalRegion slot="root" fallback={AppFrame} props={{ left, main, right, overlay }} />
+  return <InternalRegion slot="root" fallback={AppFrame} props={{
+    left, header: isAutomationView ? null : header, main, right, overlay,
+    bottom: { open: terminal.visible, onClose: () => setBottomPanelOpen(false), renderContent: terminal.renderContent },
+  }} />
 }
 
 /** 自动化分块加载期间仅在工作台主区显示加载状态，避免闪烁或覆盖左侧导航栏。 */

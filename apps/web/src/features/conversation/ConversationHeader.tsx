@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Project, RunStatus, Session } from '@keiko/protocol/domain'
-import { Activity, Box, Check, FolderGit2, FolderTree, Globe, PanelLeft, PanelRight, Pencil, Play, SquareTerminal, WifiOff, X } from 'lucide-react'
+import { Activity, Box, Check, FolderGit2, FolderTree, Globe, PanelBottom, PanelLeft, PanelRight, Pencil, Play, SquareTerminal, WifiOff, X } from 'lucide-react'
 import type { BuiltinSidebarPageId } from '../../models/layout/right-sidebar.js'
 import { getSessionDisplayTitle } from '../../models/workspace/sidebar.js'
 import { getSessionChannelLabel } from '../../models/workspace/session-source.js'
@@ -10,6 +10,7 @@ import { Button } from '../../ui/button.js'
 import { IconButton } from '../../ui/icon-button.js'
 import { Badge } from '../../ui/badge.js'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../../ui/tooltip.js'
+import { BOTTOM_PANEL_ID } from '../layout/BottomPanel.js'
 import { ContextUsageIndicator } from './ContextUsageIndicator.js'
 import { SessionActionsMenu, type SessionActionTool } from './SessionActionsMenu.js'
 import { SessionFilesButton } from './SessionFilesPanel.js'
@@ -48,7 +49,7 @@ function ConversationHeaderStatus({ runStatus, isGatewayHealthy, onReconnect, on
 export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, runStatus, effectiveProject, onRename,
   handleResumeRun, isGatewayHealthy, prepareGatewayAndInitialize, contextWindow,
   fileManagerAvailable, gitAvailable, browserAvailable, terminalOpen, onToggleTerminal,
-  rightSidebarOpen, rightSidebarDocked = false, activeBuiltinPage, onToggleBuiltinTab, onToggleDetails,
+  bottomPanelOpen, onToggleBottomPanel, rightSidebarOpen, rightSidebarDocked = false, activeBuiltinPage, onToggleBuiltinTab, onToggleDetails,
   isAutomation = false, isSandbox = false, sandboxUnavailable = false }: {
   isNarrow: boolean; onOpenSidebar: () => void; currentSession: Session | null; runStatus?: RunStatus; effectiveProject?: Project
   onRename: (id: string, title: string | null) => Promise<void>; handleResumeRun: () => void
@@ -56,6 +57,7 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ru
   fileManagerAvailable: boolean; gitAvailable: boolean
   browserAvailable: boolean
   terminalOpen: boolean; onToggleTerminal?: () => void
+  bottomPanelOpen: boolean; onToggleBottomPanel?: () => void
   rightSidebarOpen: boolean; rightSidebarDocked?: boolean; activeBuiltinPage: BuiltinSidebarPageId | null
   onToggleBuiltinTab: (pageId: BuiltinSidebarPageId) => void; onToggleDetails: () => void
   isAutomation?: boolean; isSandbox?: boolean; sandboxUnavailable?: boolean
@@ -213,6 +215,12 @@ export function ConversationHeader({ isNarrow, onOpenSidebar, currentSession, ru
       <ContextUsageIndicator contextWindow={contextWindow} />
       {isSandbox && currentSession && <SessionFilesButton key={currentSession.id} sessionId={currentSession.id} isGatewayHealthy={isGatewayHealthy} />}
 
+      {!isSandbox && onToggleBottomPanel && <IconButton type="button" size="icon-sm" tooltipSide="bottom"
+        aria-label={bottomPanelOpen ? '收起底部面板' : '展开底部面板'} aria-controls={BOTTOM_PANEL_ID}
+        aria-expanded={bottomPanelOpen} onClick={onToggleBottomPanel}
+        className={bottomPanelOpen ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'}>
+        <PanelBottom aria-hidden="true" className="size-4" />
+      </IconButton>}
       <IconButton aria-label={rightSidebarOpen ? '收起右侧栏' : '打开右侧栏'} tooltip={rightSidebarOpen ? '收起右侧栏' : '打开右侧栏'} size="icon-sm"
         aria-expanded={rightSidebarOpen} onClick={onToggleDetails}
         className={rightSidebarOpen ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground'}>

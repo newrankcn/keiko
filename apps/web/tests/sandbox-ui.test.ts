@@ -301,6 +301,8 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
       browserAvailable: true,
       terminalOpen: false,
       onToggleTerminal: () => undefined,
+      bottomPanelOpen: false,
+      onToggleBottomPanel: () => undefined,
       rightSidebarOpen: false,
       activeBuiltinPage: null,
       onToggleBuiltinTab: () => undefined,
@@ -309,6 +311,7 @@ describe('Web Gateway capabilities store and sandbox UI safeguards', () => {
     }) }))
     expect(headerHtml).toContain('>沙盒<')
     expect(headerHtml).not.toContain('工作区终端')
+    expect(headerHtml).not.toContain('展开底部面板')
     expect(headerHtml).not.toContain('文件管理器')
     expect(headerHtml).not.toContain('Git')
     expect(headerHtml).toContain('执行链路')
