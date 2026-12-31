@@ -20,6 +20,8 @@ interface PromptModelMenuProps {
   thinkingLevels: readonly ThinkingLevel[]
   thinkingLevel?: ThinkingLevel
   disabled: boolean
+  onOpen?: () => void
+  loading?: boolean
   onSelectModel?: (modelId: string) => void | Promise<void>
   onSelectThinkingLevel: (level: ThinkingLevel) => void
 }
@@ -27,12 +29,12 @@ interface PromptModelMenuProps {
 /** 同一入口下分别选择供应商模型和推理等级，焦点与浮层避让交给 Radix。 */
 export function PromptModelMenu({
   contextKey, models, currentModelId, modelLabel, providerName, thinkingLevels, thinkingLevel, disabled,
-  onSelectModel, onSelectThinkingLevel,
+  onSelectModel, onSelectThinkingLevel, onOpen, loading,
 }: PromptModelMenuProps) {
   const [open, setOpen] = useState(false)
   const canSelectModel = models.length > 0 && Boolean(onSelectModel)
   const canSelectThinking = thinkingLevels.some((level) => level !== 'off')
-  const unavailable = disabled || (!canSelectModel && !canSelectThinking)
+  const unavailable = disabled || (!canSelectModel && !canSelectThinking && !onOpen)
   const thinkingLabel = thinkingLevel ? THINKING_LEVEL_LABELS[thinkingLevel] : '关闭'
   const displayName = providerName ? `${providerName} / ${modelLabel}` : modelLabel
   const triggerLabel = canSelectThinking ? `${displayName}，${thinkingLabel}` : displayName
@@ -56,7 +58,10 @@ export function PromptModelMenu({
   }
 
   return (
-    <DropdownMenu modal={false} open={open && !unavailable} onOpenChange={setOpen}>
+    <DropdownMenu modal={false} open={open && !unavailable} onOpenChange={(next) => {
+      setOpen(next)
+      if (next) onOpen?.()
+    }}>
       <DropdownMenuTrigger type="button" disabled={unavailable} title={triggerTitle}
         aria-label={`模型与推理设置：${triggerLabel}`}
         className={`group flex h-7 max-w-[320px] items-center gap-1.5 rounded-full border border-border bg-secondary/60 px-3 text-[12px] font-medium text-foreground/85 transition-[transform,border-color,background-color] duration-150 ease-[var(--ease-keiko-out)] hover:border-border-strong hover:bg-secondary active:scale-[0.98] motion-reduce:active:scale-100 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-default disabled:opacity-50 ${
@@ -73,7 +78,9 @@ export function PromptModelMenu({
         <DropdownMenuSub>
           <DropdownMenuSubTrigger disabled={!canSelectModel}>
             <span className="shrink-0 font-semibold">模型</span>
-            <span className="ml-auto min-w-0 truncate text-muted-foreground" title={displayName}>{displayName}</span>
+            <span className="ml-auto min-w-0 truncate text-muted-foreground" title={displayName}>
+              {canSelectModel ? displayName : loading ? '正在加载…' : '暂无可用模型'}
+            </span>
           </DropdownMenuSubTrigger>
           <DropdownMenuSubContent aria-label="选择模型" className="w-[18.75rem]">
             <DropdownMenuRadioGroup value={currentModelId} onValueChange={(value) => {

@@ -50,6 +50,10 @@ export interface PiProviderDefinition {
   api: Api
   baseUrl: string
   apiKey?: string
+  /** 仅供动态授权模型的运行配置指纹使用，换号后旧执行不能接管新授权。 */
+  authorizationGeneration?: string
+  /** 仅受信宿主提供；覆盖原生传输但保留 Pi 的模型、上下文和工具语义。 */
+  streamSimple?: CustomPiModelDefinition['streamSimple']
   models: PiModelDefinition[]
 }
 
@@ -65,6 +69,8 @@ export interface PiModelSelection {
 
 /** TaskRuntime 使用的模型目录边界，返回同一快照中的 Pi Runtime 与 Model。 */
 export interface PiModelResolver {
+  /** 按宿主确认的提供商归属选择调用策略；普通模型即使同名也不套用 Orca 限制。 */
+  isOrcaModel?(modelId: string): boolean
   hasModel(modelId: string): boolean
   /** 返回显式上下文上限；未设置上限或模型不存在时返回 undefined。 */
   getContextWindow(modelId: string): number | undefined
@@ -132,6 +138,7 @@ export class PiModelCatalog implements PiModelResolver {
         ...(provider.api === 'openai-responses'
           ? { streamSimple: createOpenAIResponsesStreamSimple(new Map(provider.models.map((model) => [model.providerModelId, model.reasoningSummary ?? 'off']))) }
           : {}),
+        ...(provider.streamSimple ? { streamSimple: provider.streamSimple } : {}),
         models: provider.models.map((model) => ({
           id: model.providerModelId,
           name: model.name,
@@ -403,6 +410,7 @@ function fingerprintProviderModel(
     kind: 'provider',
     supportsTools: model.supportsTools,
     providerId: provider.id,
+    ...(provider.authorizationGeneration ? { authorizationGeneration: provider.authorizationGeneration } : {}),
     api: provider.api,
     baseUrl: provider.baseUrl,
     modelId: model.modelId,

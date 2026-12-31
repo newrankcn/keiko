@@ -1,7 +1,7 @@
 import { hasApi, getSupportedThinkingLevels, type Api, type Model } from '@earendil-works/pi-ai'
 import { getBuiltinModels, getBuiltinProviders } from '@earendil-works/pi-ai/providers/all'
 import { isValidMaxOutputTokens } from '@keiko/protocol'
-import type { ModelThinkingDefaults, ModelProviderApi } from '@keiko/protocol/gateway'
+import type { ModelCapability, ModelThinkingDefaults, ModelProviderApi } from '@keiko/protocol/gateway'
 
 const catalog = getBuiltinProviders().flatMap<Model<Api>>((provider) => getBuiltinModels(provider))
 
@@ -22,6 +22,23 @@ export function findOfficialGeminiCompat(modelId: string, baseUrl: string): Mode
     model.baseUrl.replace(/\/+$/, '') === endpoint,
   )
   return model?.compat
+}
+
+/** 套餐不手工配置能力；只信任 Pi 原厂对话目录中精确匹配的协议和完整 ID，不按别名后缀猜测。 */
+export function getOrcaModelDefaults(api: ModelProviderApi, id: string): ModelThinkingDefaults & { capabilities: ModelCapability[] } {
+  const native = api === 'openai-chat-completions' ? 'openai-completions' : api
+  const model = catalog.find((item) => item.api === native && item.id === id &&
+    ['openai', 'anthropic', 'google', 'deepseek'].includes(item.provider))
+  const capabilities: ModelCapability[] = []
+  if (!model) return { capabilities, recognized: false, thinkingLevels: [], defaultThinkingLevel: 'off' as const }
+  const defaults = getPiThinkingDefaults(api, id, model.baseUrl)
+  if (model.input.includes('image')) capabilities.push('vision')
+  if (defaults.thinkingLevels.some((level) => level !== 'off')) capabilities.push('reasoning')
+  // 原厂声明工具 schema 能力的模型才启用工具；其它模型仍可纯文本对话。
+  const compat = model.compat
+  if (compat && (('supportsStrictMode' in compat && compat.supportsStrictMode !== undefined) ||
+      ('supportsStrictTools' in compat && compat.supportsStrictTools === true))) capabilities.push('tools')
+  return { ...defaults, capabilities }
 }
 
 /** 返回模型表单的可填充思考与输出上限设置，未知模型不猜测支持等级、模式或输出上限。 */

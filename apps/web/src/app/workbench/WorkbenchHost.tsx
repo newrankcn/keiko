@@ -2,7 +2,7 @@ import React, { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallbac
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router'
 import type { AccessMode, SessionMode } from '@keiko/protocol'
 import { getDefaultThinkingLevel, getModelThinkingLevels, isRunTerminalStatus } from '@keiko/protocol/domain'
-import type { DeleteFileEntryResult, FileDocument, RenameFileEntryResult, SessionCapabilities, ModelProviderView, ConversationRunView } from '@keiko/protocol/gateway'
+import type { DeleteFileEntryResult, FileDocument, RenameFileEntryResult, SessionCapabilities, ModelProviderView, OrcaModelOption, ConversationRunView } from '@keiko/protocol/gateway'
 import type { Project, Run, RunStatus } from '../../models/types.js'
 import { appStore, selectCurrentAgent, selectSessionWorkingDirectory } from '../../models/workspace/app-store.js'
 import { useStore } from 'zustand'
@@ -23,7 +23,7 @@ import {
   isManagedBrowserAvailable,
   isPlanImplementationAvailable,
   isTerminalAvailable,
-  listModelProviders,
+  listModelProviders, gatewayClient,
 } from '../../models/gateway/api.js'
 import { isVersionConflictError, notifyVersionConflict } from '../../models/gateway/version-conflict.js'
 import { resolveSandboxSelectionState, useGatewayCapabilities } from '../../models/gateway/capabilities-store.js'
@@ -49,7 +49,8 @@ import { MessageTimeline } from '../../features/conversation/MessageTimeline.js'
 import { SessionTodoList } from '../../features/conversation/SessionTodoList.js'
 import { QuestionComposer, type QuestionDraft } from '../../features/conversation/QuestionComposer.js'
 import { AutomationFollowupComposer } from '../../features/conversation/AutomationFollowupComposer.js'
-import { PromptComposer, type AvailableModelOption } from '../../features/conversation/PromptComposer.js'
+import { PromptComposer } from '../../features/conversation/PromptComposer.js'
+import { conversationModels, draftModelId, isOrcaSelection } from '../../features/conversation/conversation-models.js'
 import type { PromptEditorHandle } from '../../features/conversation/PromptEditor.js'
 import { ProjectManager } from '../../features/project/ProjectManager.js'
 import { SystemDirectoryPicker } from '../../features/directory-picker/SystemDirectoryPicker.js'
@@ -511,30 +512,40 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     currentSession?.id, effectiveProject?.id, effectiveWorkDirectory, effectiveAgent?.id,
   ])
 
-  // 计算所有启用的可用模型选项
-  const availableModels: AvailableModelOption[] = useMemo(() => {
-    const options: AvailableModelOption[] = []
-    for (const provider of modelProviders) {
-      if (!provider.enabled) continue
-      for (const model of provider.models) {
-        if (!model.enabled) continue
-        options.push({
-          compositeId: `${provider.id}/${model.id}`,
-          label: model.name || model.id,
-          providerName: provider.name || provider.id,
-          supportsImages: model.capabilities.includes('vision'),
-          capabilities: model.capabilities,
-          thinkingLevels: model.thinkingLevels,
-          defaultThinkingLevel: model.defaultThinkingLevel,
-        })
-      }
+  const gatewayCapabilities = useGatewayCapabilities()
+  const allowOrca = gatewayCapabilities.orcaTokenPlan && canWriteChat && isGatewayHealthy &&
+    !isAutomationView && !isAutomationSession && !currentSessionSource?.isExternal
+  const [orcaModels, setOrcaModels] = useState<OrcaModelOption[]>([])
+  const [orcaLoading, setOrcaLoading] = useState(false)
+  const orcaRequest = useRef<AbortController | null>(null)
+  // 进入工作台和打开菜单时仅向 Gateway 读取本地目录，方便看到团队管理员的更新。
+  const readOrcaModels = useCallback(() => {
+    if (!allowOrca || orcaRequest.current) return
+    const controller = new AbortController()
+    orcaRequest.current = controller
+    setOrcaLoading(true)
+    void gatewayClient.listOrcaModels(controller.signal).then((items) => {
+      if (!controller.signal.aborted) setOrcaModels(items)
+    }).catch(() => {
+      // 临时读取失败不清空已有选择；解除授权由成功返回的空目录反映。
+    }).finally(() => {
+      if (orcaRequest.current === controller) { orcaRequest.current = null; setOrcaLoading(false) }
+    })
+  }, [allowOrca])
+  useEffect(() => {
+    if (!allowOrca) { setOrcaModels([]); setOrcaLoading(false); return }
+    readOrcaModels()
+    return () => {
+      orcaRequest.current?.abort()
+      orcaRequest.current = null
     }
-    return options
-  }, [modelProviders])
+  }, [allowOrca, readOrcaModels])
+  const availableModels = useMemo(() => conversationModels(modelProviders, allowOrca ? orcaModels : []),
+    [allowOrca, modelProviders, orcaModels])
 
   // 已有会话使用服务端偏好，草稿才沿用设备上次使用的模型。
-  const lastAvailableModelId = availableModels.some((model) => model.compositeId === lastModelId) ? lastModelId : undefined
-  const effectiveModelId = currentSession ? currentSession.modelId ?? effectiveAgent?.modelId : lastAvailableModelId ?? effectiveAgent?.modelId
+  const effectiveModelId = currentSession ? currentSession.modelId ?? effectiveAgent?.modelId
+    : draftModelId(availableModels, lastModelId, effectiveAgent?.modelId, modelProviders)
   const effectiveModel = availableModels.find((model) => model.compositeId === effectiveModelId)
   const rememberedThinkingLevel = currentSession ? currentSession.thinkingLevel ?? undefined
     : effectiveModelId ? thinkingSelections[effectiveModelId] : undefined
@@ -746,7 +757,6 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
     (canFullAccess || (currentSession.permissionMode ?? effectiveAgent?.accessMode) !== 'full') &&
     inputQueue.snapshot?.sessionId === currentSession.id && !inputQueue.error && !queueInputs && !conversation.isLoading && !conversation.error &&
     !isUpdatingPermission && !isUpdatingWorktree && !isUpdatingSessionMode)
-  const gatewayCapabilities = useGatewayCapabilities()
   const sandboxState = resolveSandboxSelectionState(gatewayCapabilities)
   const sandboxModeMismatched = Boolean(
     currentSession &&
@@ -1254,8 +1264,7 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
   const header = <ConversationHeader isNarrow={isNarrow} onOpenSidebar={() => setSessionDrawerOpen(true)}
     currentSession={currentSession} runStatus={headerRunStatus} effectiveProject={effectiveProject} onRename={handleRenameSession}
     handleResumeRun={handleResumeRun} isGatewayHealthy={isGatewayHealthy} prepareGatewayAndInitialize={prepareGatewayAndInitialize}
-    contextWindow={modelProviders.flatMap((provider) => provider.models
-      .filter((model) => `${provider.id}/${model.id}` === effectiveModelId))[0]?.contextWindow}
+    contextWindow={effectiveModel?.contextWindow}
     terminalOpen={terminal.open} onToggleTerminal={terminal.toggle}
     fileManagerAvailable={fileManagerAvailable} gitAvailable={gitAvailable} browserAvailable={browserAvailable}
     rightSidebarOpen={rightSidebar.open} rightSidebarDocked={isWide && rightSidebar.open} activeBuiltinPage={activeRightPage}
@@ -1446,6 +1455,9 @@ export function WorkbenchHost({ onAuthenticationRequired, onDisconnect, automati
       }
     }}
     availableModels={availableModels}
+    onOpenModelMenu={allowOrca ? readOrcaModels : undefined}
+    orcaLoading={orcaLoading}
+    orcaSelected={isOrcaSelection(effectiveModelId, modelProviders)}
     canSelectModelSettings={canWriteChat && !isRunActive && !inputQueue.snapshot?.activeRunId && (!hasPendingDispatch || Boolean(inputQueue.snapshot?.pausedReason))}
     onSelectModel={handleSelectModel}
     thinkingLevel={effectiveThinkingLevel}

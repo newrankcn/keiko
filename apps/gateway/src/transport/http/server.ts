@@ -98,6 +98,8 @@ import type { GitCommitService } from '../../infrastructure/git-commit-service.j
 import { registerAgentConfigurationRoutes } from './routes/agents.js'
 import { buildAgentSummaryView, type AgentConfigurationService } from '../../infrastructure/agent-configuration-service.js'
 import { registerModelProviderRoutes } from './routes/model-providers.js'
+import { registerOrcaRoutes } from './routes/orca-token-plan.js'
+import type { OrcaCatalog } from '../../infrastructure/orca-token-plan/catalog.js'
 import type { ModelProviderService } from '../../infrastructure/model-provider-service.js'
 import type { McpServerService } from '../../infrastructure/mcp-server-service.js'
 import { registerMcpRoutes } from './routes/mcp.js'
@@ -178,6 +180,7 @@ export interface ServerDependencies {
   requireAuth?: boolean
   /** 可选的模型供应商配置服务；内存测试服务器可不装配。 */
   modelProviderService?: ModelProviderService
+  orca?: OrcaCatalog
   /** MCP Server、Catalog 和 Agent 绑定管理服务。 */
   mcpServerService?: McpServerService
   /** 消息渠道状态、门禁与收口控制面。 */
@@ -215,7 +218,7 @@ function safeTokenEqual(actual: string, expected: string): boolean {
 
 function createDefaultGatewayStatus(deps: Pick<
   ServerDependencies,
-  'modelProviderService' | 'agentConfiguration' | 'jobs' | 'agentDeletion' | 'mcpServerService' | 'channelManager' | 'memory' | 'attachments' | 'sandboxFiles' | 'inputs' | 'worktrees' | 'gitCommits' | 'plans' | 'systemSettings' | 'systemUpdates' | 'systemBackups' | 'telemetry' | 'vault' | 'authService' | 'skillManagement' | 'managedBrowser' | 'requireAuth' | 'gatewayToken' | 'automations' | 'sandboxCapabilities'
+  'modelProviderService' | 'orca' | 'agentConfiguration' | 'jobs' | 'agentDeletion' | 'mcpServerService' | 'channelManager' | 'memory' | 'attachments' | 'sandboxFiles' | 'inputs' | 'worktrees' | 'gitCommits' | 'plans' | 'systemSettings' | 'systemUpdates' | 'systemBackups' | 'telemetry' | 'vault' | 'authService' | 'skillManagement' | 'managedBrowser' | 'requireAuth' | 'gatewayToken' | 'automations' | 'sandboxCapabilities'
 >): GatewayStatusResponse {
   const sandbox = deps.sandboxCapabilities?.getSummary()
   return {
@@ -239,6 +242,7 @@ function createDefaultGatewayStatus(deps: Pick<
       'event-stream-ws',
       'notifications-stream',
       'approvals',
+      ...(deps.orca ? ['orca-token-plan' as const] : []),
       ...(deps.vault ? ['secret-vault' as const] : []),
       ...(deps.authService ? ['user-auth' as const] : []),
       'recovery',
@@ -620,6 +624,7 @@ export async function buildServer(deps: ServerDependencies, onCreate?: (server: 
     if (deps.modelProviderService) {
       registerModelProviderRoutes(app, deps.modelProviderService)
     }
+    if (deps.orca) registerOrcaRoutes(app, deps.orca, { publicUrl, getGatewayStatus, writesAllowed, development: deps.allowLocalBrowserDevelopmentOrigins })
     if (deps.mcpServerService) registerMcpRoutes(app, deps.mcpServerService, writesAllowed)
     if (deps.extensions) registerExtensionRoutes(app, deps.extensions)
     if (deps.channelManager) registerChannelRoutes(app, deps.channelManager, deps.channelConfiguration)

@@ -1,3 +1,4 @@
+import { ORCA_PROVIDER, OrcaProviderDetails, useOrcaProvider } from './OrcaProviderDetails.js'
 import { useModelThinking } from './useModelThinking.js'
 import { ModelThinkingFields } from './ModelThinkingFields.js'
 import {
@@ -84,8 +85,9 @@ export function ProviderSettingsView({
   onAgentBindingsChanged,
   searchQuery = '',
 }: ProviderSettingsViewProps) {
+  const orca = useOrcaProvider(searchQuery)
   const [providers, setProviders] = useState<ModelProviderView[]>([])
-  const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null)
+  const [selectedProviderId, setSelectedProviderId] = useState<string | typeof ORCA_PROVIDER | null>(null)
   const [loading, setLoading] = useState(true)
   const [providerEditor, setProviderEditor] = useState<ProviderEditor | null>(null)
   const [modelEditor, setModelEditor] = useState<ModelEditor | null>(null)
@@ -106,7 +108,7 @@ export function ProviderSettingsView({
       const loaded = await listModelProviders()
       setProviders(loaded)
       setSelectedProviderId((current) =>
-        current && loaded.some((provider) => provider.id === current)
+        current && (current === ORCA_PROVIDER || loaded.some((provider) => provider.id === current))
           ? current
           : loaded[0]?.id ?? null,
       )
@@ -132,6 +134,7 @@ export function ProviderSettingsView({
     )
   }, [providers, searchQuery])
 
+  const showOrca = orca.enabled && (selectedProviderId === ORCA_PROVIDER || (!loading && !providers.length))
   const selectedProvider =
     providers.find((provider) => provider.id === selectedProviderId) ?? null
   const activeModelIds = useMemo(() => new Set(agents.map((agent) => agent.modelId)), [agents])
@@ -274,11 +277,18 @@ export function ProviderSettingsView({
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-2 space-y-1">
+          {orca.matches && <button type="button" aria-pressed={showOrca} onClick={() => setSelectedProviderId(ORCA_PROVIDER)}
+            className={`flex min-h-[72px] w-full cursor-pointer flex-col justify-center rounded-lg px-3 py-2.5 text-left transition ${
+              showOrca ? 'bg-accent text-accent-foreground shadow-xs' : 'hover:bg-secondary/70 text-foreground'
+            }`}>
+            <span className="text-[13px] font-semibold">Orca Token Plan</span>
+            <span className="mt-1 text-[11px] text-muted-foreground">{orca.label}</span>
+          </button>}
           {loading ? (
             <div className="flex h-32 items-center justify-center text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin" />
             </div>
-          ) : filteredProviders.length === 0 ? (
+          ) : filteredProviders.length === 0 && !orca.matches ? (
             <div className="p-4 text-center">
               <p className="text-[12px] text-muted-foreground">
                 {searchQuery ? '未找到匹配的提供商' : '暂无提供商配置'}
@@ -367,7 +377,7 @@ export function ProviderSettingsView({
 
       {/* 右侧主区域：选中的提供商模型管理 */}
       <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
-        {selectedProvider ? (
+        {showOrca ? <OrcaProviderDetails provider={orca} /> : selectedProvider ? (
           <>
             {/* 顶栏：标题与操作栏 */}
             <div className="flex h-[48px] shrink-0 items-center justify-between border-b border-border px-6">

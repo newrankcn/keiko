@@ -60,10 +60,12 @@
 
 ## 3. 原子权限点目录（21 项）
 
-所有已认证用户默认具备工作台基础只读浏览能力（查看会话、对话、项目、工作树、Git 差异、智能体、技能与脱敏模型列表）；以下权限控制写操作、敏感读取与后台管理边界：
+所有已认证用户默认具备工作台基础只读浏览能力（查看会话、对话、项目、工作树、Git 差异、智能体、技能与普通提供商的脱敏模型列表）；以下权限控制写操作、敏感读取与后台管理边界：
 
 - **工作台操作（11 项）**：`chat:write`、`chat:approve`、`chat:full_access`（高危）、`channel:reply`、`project:write`、`file_manager:read`（高危）、`file_manager:write`（高危，包含上传与按版本覆盖文件）、`git:write`、`browser:view`、`browser:operate`（高危）、`automation:manage`（自动化规则管理，默认授予管理员，不开放给扩展）
 - **设置与系统管理（10 项）**：`agent:manage`、`provider:manage`（含查看明文 `apiKey`）、`mcp:manage`、`channel:manage`、`memory:manage`、`extension:manage`（高危）、`vault:manage`（高危）、`system:manage`（高危）、`user:manage`（高危）、`role:manage`（高危）
+
+[Orca Token Plan](./model-providers.md#orca-token-plan) 复用两个权限：`provider:manage` 管理本实例的授权、换号、解除授权和额度查询，但不能查看 Orca Token；`chat:write` 读取本地套餐选模目录，并可在交互会话中消耗授权人的个人积分，不授予查看余额或刷新目录的权限。只有一次性的 `GET /v1/orca-token-plan/oauth/callback` 公开，不能单独换码；完成或取消流程须复核发起登录、管理权限及原窗口证明。
 
 `automation:manage` 仅对真实登录用户（`principal.kind === 'user'`）有效；应急 `gateway-token` 调用自动化接口统一返回 `403 AUTOMATION_REAL_USER_REQUIRED`。创建、编辑、启用与立即运行自动化同时要求 `chat:write`；当目标智能体处于免审批 `full` 模式时，派发与恢复均实时校验创建者的 `chat:full_access` 权限。
 

@@ -14,6 +14,7 @@ import { keikoFetch as fetch } from '@keiko/protocol/http'
 import {
   DEFAULT_MODEL_MAX_OUTPUT_TOKENS,
   formatModelName,
+  isOrcaProviderId,
   isThinkingLevel,
   isValidMaxOutputTokens,
   getModelThinkingLevels,
@@ -53,6 +54,9 @@ export class ModelProviderService {
   /** 新建供应商；API Key 与普通设置分别落盘。 */
   createProvider(input: CreateModelProviderInput): ModelProviderView {
     assertOptionalApiKey(input.apiKey)
+    if (isOrcaProviderId(input.id)) {
+      throw serviceError(GATEWAY_ERROR_CODES.MODEL_PROVIDER_CONFLICT, '该提供商 ID 为 Orca 套餐保留，请更换 ID')
+    }
     const providers = this.loadProviders()
     if (providers.some((provider) => provider.id === input.id)) {
       throw serviceError(GATEWAY_ERROR_CODES.MODEL_PROVIDER_CONFLICT, 'Model provider id already exists')

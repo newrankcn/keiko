@@ -116,6 +116,11 @@ import type {
   DeleteFileEntryResult,
   ModelConfigView,
   ModelProviderView,
+  OrcaStatus,
+  OrcaFlowStart,
+  OrcaFlowView,
+  OrcaFlowAction,
+  OrcaModelOption,
   McpOAuthFlowView,
   McpServerView,
   StartMcpOAuthResult,
@@ -1422,6 +1427,44 @@ export class KeikoGatewayClient {
   /** 断开指定 MCP Server 的 OAuth 授权并清理本地保存的 Token 与发现缓存。 */
   async disconnectMcpOAuth(serverId: string): Promise<DisconnectMcpOAuthResult> {
     return this.request(`/v1/mcp/servers/${encodeURIComponent(serverId)}/oauth/disconnect`, { method: 'POST' })
+  }
+
+  /** 读取实例本地的 Orca 授权与套餐摘要，不触发上游查询。 */
+  getOrcaStatus(signal?: AbortSignal): Promise<OrcaStatus> {
+    return this.request('/v1/orca-token-plan/status', { signal })
+  }
+
+  /** 发起公开客户端授权；由调用窗口临时持有流程证明。 */
+  startOrcaOAuth(): Promise<OrcaFlowStart> {
+    return this.request('/v1/orca-token-plan/oauth/start', { method: 'POST' })
+  }
+
+  /** 同一登录轮询授权进度，回调不会向窗口传递授权码。 */
+  getOrcaFlow(id: string, signal?: AbortSignal): Promise<OrcaFlowView> {
+    return this.request(`/v1/orca-token-plan/oauth/flows/${encodeURIComponent(id)}`, { signal })
+  }
+
+  /** 原窗口确认本次授权或取消等待，证明仅通过正文提交。 */
+  updateOrcaFlow(id: string, action: 'complete' | 'cancel', input: OrcaFlowAction): Promise<OrcaFlowView> {
+    return this.request(`/v1/orca-token-plan/oauth/flows/${encodeURIComponent(id)}/${action}`, {
+      method: 'POST', body: JSON.stringify(input),
+    })
+  }
+
+  /** 主动刷新有效套餐、积分及模型。 */
+  syncOrcaPackages(): Promise<OrcaStatus> {
+    return this.request('/v1/orca-token-plan/sync', { method: 'POST' })
+  }
+
+  /** 撤销本实例的授权，远端暂不可用时仍禁用本地调用。 */
+  disconnectOrca(): Promise<OrcaStatus> {
+    return this.request('/v1/orca-token-plan/disconnect', { method: 'POST' })
+  }
+
+  /** 仅获取本地选模目录，不请求管理员视图或刷新远端权益。 */
+  async listOrcaModels(signal?: AbortSignal): Promise<OrcaModelOption[]> {
+    const result = await this.request<{ models: OrcaModelOption[] }>('/v1/orca-token-plan/models', { signal })
+    return result.models
   }
 
   /** 查询脱敏后的模型供应商配置。 */
